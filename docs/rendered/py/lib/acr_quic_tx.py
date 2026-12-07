@@ -729,9 +729,8 @@ def acr_quic_tx__txq_join(ps: list[str]) -> str:
     else:
         return bytes_concat(reverse(ps))
 
-# Take n > 0 bytes from position pos of head onwards, continuing into q and then into the reversed tail rq
-# (reversed once per refill, so amortized O(1) per chunk); pieces holds earlier parts, newest first. A whole
-# unread head chunk is passed through without a copy; an emptied queue leaves head "" and pos 0.
+# Take n > 0 bytes from pos of head on, then from q, then from rq reversed once per refill (amortized O(1) per chunk);
+# pieces holds earlier parts newest first. A whole unread head passes through uncopied; an emptied queue leaves "".
 # local
 def acr_quic_tx__txq_take(head_2: str, pos: int, q: list[str], rq: list[str], n: int, pieces: list[str]) -> AcrQuicTx__TxTake:
     hl = al_len(head_2)

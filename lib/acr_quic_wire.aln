@@ -10,7 +10,8 @@
     vlq-size-at vlq-ok vlq-at vlq-decode vlqs pn-bytes enc-ack max-stream-count zero-run stream-count-at
     dec-ack-ranges dec-lenbytes pn-nonce hp-mask pad-min pad-short-1200 reserved-set QSent make-qsent qsent-pn qsent-time
     qsent-size qsent-frames ChunkTree CkTip SentTree SnTip QStream make-qstream qstream-id qstream-tx-head qstream-tx-pos
-    qstream-tx-q qstream-tx-rq qstream-tx-unsent qstream-tx-off qstream-tx-fin qstream-tx-fin-sent qstream-tx-max qstream-tx-reset qstream-rx-chunks
+    qstream-tx-q qstream-tx-rq qstream-tx-unsent qstream-tx-off qstream-tx-fin qstream-tx-fin-sent qstream-tx-max
+    qstream-tx-reset qstream-rx-chunks
     qstream-rx-off qstream-rx-ready qstream-rx-ready-len qstream-rx-fin qstream-rx-high qstream-rx-max
     qstream-rx-read qstream-rx-reset qstream-fin-delivered qstream-with-tx-off
     qstream-with-tx-fin qstream-with-tx-fin-sent qstream-with-tx-max qstream-with-tx-reset
@@ -317,11 +318,11 @@
     (SnTip)
     (SnNode (l (SentTree f)) (p (QSent f)) (r (SentTree f)) (h i64) (n i64) (tmax i64)))
 
-  ;; One stream: chunked send queue (head chunk, read position in it, forward and reversed tail chunk lists,
-  ;; unsent byte total), send offset/FIN/peer limit/reset, and receive reassembly, readable queue (reversed),
-  ;; final size, highest offset, advertised limit, bytes read and reset code.
+  ;; One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+  ;; offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
   (struct QStream
-    (id i64) (tx-head str) (tx-pos i64) (tx-q (list str)) (tx-rq (list str)) (tx-unsent i64) (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
+    (id i64) (tx-head str) (tx-pos i64) (tx-q (list str)) (tx-rq (list str)) (tx-unsent i64)
+    (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
     (rx-chunks ChunkTree) (rx-off i64) (rx-ready (list str)) (rx-ready-len i64) (rx-fin i64)
     (rx-high i64) (rx-max i64) (rx-read i64) (rx-reset i64) (fin-delivered bool))
 
@@ -785,18 +786,19 @@
     (let ((m (sn-min r)))
       (if (null m) l (sn-join3 l m (sn-drop-min r)))))
 
-  ;; Tree without the packets numbered in [lo, hi]; every packet of st is numbered in (bl, bh), so a subtree
-  ;; whose bounds lie inside the range is dropped whole. O(log n) node rebuilds per range, independent of the
-  ;; number of packets removed, and st itself (eq) when nothing in range is in flight.
-  (def- (sn-cut f) ((st (SentTree f)) (lo i64) (hi i64) (bl i64) (bh i64)) -> (SentTree f)
+  ;; Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+  ;; range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
+  (def- (sn-cut f) ((st (SentTree f)) (lo i64) (hi i64) (a i64) (b i64)) -> (SentTree f)
     (match st
       ((SnNode l q r _ _ _)
-       (let ((k (qsent-pn q)))
+       (let* ((k (qsent-pn q))
+              (lb (if (fx> k a) (fx- k 1) k))
+              (rb (if (fx< k b) (fx+ k 1) k)))
          (cond
-           ((and (fx>= (fx+ bl 1) lo) (fx<= (fx- bh 1) hi)) (SnTip))
-           ((fx< k lo) (let ((r2 (sn-cut r lo hi k bh))) (if (eq r2 r) st (sn-join3 l q r2))))
-           ((fx> k hi) (let ((l2 (sn-cut l lo hi bl k))) (if (eq l2 l) st (sn-join3 l2 q r))))
-           (t (sn-join2 (sn-cut l lo hi bl k) (sn-cut r lo hi k bh))))))
+           ((and (fx>= a lo) (fx<= b hi)) (SnTip))
+           ((fx< k lo) (let ((r2 (sn-cut r lo hi rb b))) (if (eq r2 r) st (sn-join3 l q r2))))
+           ((fx> k hi) (let ((l2 (sn-cut l lo hi a lb))) (if (eq l2 l) st (sn-join3 l2 q r))))
+           (t (sn-join2 (sn-cut l lo hi a lb) (sn-cut r lo hi rb b))))))
       (_ st)))
 
   ;; Tree without every packet that any (hi . lo) range of rs acknowledges: exactly the packets acked-packets

@@ -424,9 +424,8 @@ class AcrQuicWire__SnNode(Generic[F]):
 
 AcrQuicWire__SentTree = AcrQuicWire__SnTip[F] | AcrQuicWire__SnNode[F]
 
-# One stream: chunked send queue (head chunk, read position in it, forward and reversed tail chunk lists,
-# unsent byte total), send offset/FIN/peer limit/reset, and receive reassembly, readable queue (reversed),
-# final size, highest offset, advertised limit, bytes read and reset code.
+# One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+# offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
 @dataclass(frozen=True)
 class AcrQuicWire__QStream:
     id: int
@@ -1227,30 +1226,31 @@ def acr_quic_wire__sn_join2[F](l: AcrQuicWire__SentTree[F], r: AcrQuicWire__Sent
     else:
         return acr_quic_wire__sn_join3(l, m, acr_quic_wire__sn_drop_min(r))
 
-# Tree without the packets numbered in [lo, hi]; every packet of st is numbered in (bl, bh), so a subtree
-# whose bounds lie inside the range is dropped whole. O(log n) node rebuilds per range, independent of the
-# number of packets removed, and st itself (eq) when nothing in range is in flight.
+# Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+# range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
 # local
-def acr_quic_wire__sn_cut[F](st: AcrQuicWire__SentTree[F], lo: int, hi: int, bl: int, bh: int) -> AcrQuicWire__SentTree[F]:
+def acr_quic_wire__sn_cut[F](st: AcrQuicWire__SentTree[F], lo: int, hi: int, a: int, b: int) -> AcrQuicWire__SentTree[F]:
     match st:
         case AcrQuicWire__SnNode(l, q, r, _, _, _):
             k = acr_quic_wire__qsent_pn(q)
-            if ((al_wrap((bl + 1)) >= lo) and (al_wrap((bh - 1)) <= hi)):
+            lb = (al_wrap((k - 1)) if (k > a) else k)
+            rb = (al_wrap((k + 1)) if (k < b) else k)
+            if ((a >= lo) and (b <= hi)):
                 return AcrQuicWire__SnTip()
             elif (k < lo):
-                r2 = acr_quic_wire__sn_cut(r, lo, hi, k, bh)
+                r2 = acr_quic_wire__sn_cut(r, lo, hi, rb, b)
                 if al_eq(r2, r):
                     return st
                 else:
                     return acr_quic_wire__sn_join3(l, q, r2)
             elif (k > hi):
-                l2 = acr_quic_wire__sn_cut(l, lo, hi, bl, k)
+                l2 = acr_quic_wire__sn_cut(l, lo, hi, a, lb)
                 if al_eq(l2, l):
                     return st
                 else:
                     return acr_quic_wire__sn_join3(l2, q, r)
             else:
-                return acr_quic_wire__sn_join2(acr_quic_wire__sn_cut(l, lo, hi, bl, k), acr_quic_wire__sn_cut(r, lo, hi, k, bh))
+                return acr_quic_wire__sn_join2(acr_quic_wire__sn_cut(l, lo, hi, a, lb), acr_quic_wire__sn_cut(r, lo, hi, rb, b))
         case _:
             return st
 
