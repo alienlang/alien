@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_pkg_test.aln -- Test runner for the lib library package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|combust_cea|physio_pk|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|sonar_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|mat_constit] ...
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|combust_cea|physio_pk|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|mat_constit] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|gnss_nav|combust_cea|physio_pk|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|sonar_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|mat_constit] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|gnss_nav|combust_cea|physio_pk|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|cosmo_star|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|mat_constit] ...
 ;;;   ocean_wave Finite-depth waves, spectra and pile loads; strict AIR-L, four-target parity and 51,200 edge trials.
 ;;;   combust_cea Pure NASA-7 gas properties, adiabatic equilibrium, and checked input boundaries.
 ;;;   physio_pk Pure PK/PD, Windkessel, HH/FHN oracles, AIR-L, four-target parity and 52,800 validation trials.
 ;;;   cosmo_star Pure FLRW distances, stellar structure and radiative transfer with AIR-L and cross-target parity.
+;;;   gnss_nav Civil GPS LNAV, WLS/DOP/RAIM and INS/GNSS oracles and review regressions.
 ;;;   proc_eng Pure distillation, reactors, packed beds, RTD and hostile input validation.
 ;;;   semi_tcad Pure silicon band statistics, conservative drift-diffusion, and MOS C-V/IV.
 ;;;   echem_battery Pure kinetics and CV, equivalent circuit fits, and single-particle cell simulation.
@@ -3587,8 +3588,9 @@
          (semi (if (or all-p (equal section "semi_tcad")) (run-semi-tcad repo alien tmp combust) combust))
          (next (if (or all-p (equal section "flight_dyn")) (run-flight-dyn repo alien tmp semi) semi))
          (vib (if (or all-p (equal section "vib_rotor")) (run-vib-rotor repo alien tmp next) next))
-         (turbo (if (or all-p (equal section "turbo_cycle")) (run-turbo-cycle repo alien tmp vib) vib)))
-    (if (or all-p (equal section "cosmo_star")) (run-cosmo-star repo alien tmp turbo) turbo)))
+         (turbo (if (or all-p (equal section "turbo_cycle")) (run-turbo-cycle repo alien tmp vib) vib))
+         (cosmo (if (or all-p (equal section "cosmo_star")) (run-cosmo-star repo alien tmp turbo) turbo)))
+    (if (or all-p (equal section "gnss_nav")) (run-gnss-nav repo alien tmp cosmo) cosmo)))
 
 ;; Counts the displayed package headings, grouped classical modules, and scripting table entries.
 (def- catalog-count (lines apps scripts)
@@ -3965,6 +3967,43 @@
     (->> verified
       (transcript-parity repo alien tmp "cosmo_star" "tests/cosmo_star_test.aln")
       (cosmo-edge repo alien tmp))))
+
+
+;; Runs the deterministic boundary campaign in both native heap modes with measured limits.
+(def- gnss-nav-edge ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "gnss-nav-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c"
+                            "ulimit -v 1048576; \"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (marker "GNSS_EDGE_OK trials=52800 finite=6400 rejected=46400 raises=0 nonfinite_ok=0")
+         (bounds (vec 16777216 536870912 (if measure 65536 0) 45))
+         (built (run-marker-check repo "GNSS strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                    "tests/gnss_nav_edge_test.aln" "--bin" bin) nil nil tally)))
+    (if measure nil (print "[SKIP] GNSS edge RSS: GNU time or sh not found"))
+    (cond ((null (sh/which "timeout")) (progn (print "[SKIP] GNSS edge deadline: timeout not found") built))
+          ((sh/file-p bin)
+           (->> built
+             (run-peak-live-case cmd "GNSS 52,800 trials -O2" "main" marker bounds)
+             (run-peak-live-case (append cmd (list "--gc-size" "65536")) "GNSS 52,800 trials GC64K" "main" marker bounds)))
+          (t built))))
+
+;; Checks strict modules, private records, numeric transcript parity, and hostile dimensions.
+(def- run-gnss-nav ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods (list "gnss_ephem" "gnss_pos" "gnss_ins")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (checked (->> tally
+                    (run-catalog-count repo)
+                    (run-pdf-compiles repo alien tmp mods)
+                    (run-reject-check repo alien tmp "gnss-private-orbit.aln" "GNSS hides its orbit constructor"
+                      "(import gnss_ephem :as g)\n(def main () (g/make-gnssorbit))\n" "not exported")
+                    (run-reject-check repo alien tmp "gnss-private-state.aln" "GNSS hides its ESKF constructor"
+                      "(import gnss_ins :as g)\n(def main () (g/make-gnsseskf 9 nil nil))\n" "not exported")))
+         (verified (if (sh/exec-p ir) (verify-lib-air repo alien tmp ir mods checked)
+                     (progn (print "[SKIP] GNSS AIR-L: alien-ir-verify not found") checked))))
+    (->> verified
+      (transcript-parity repo alien tmp "gnss_nav" "tests/gnss_nav_test.aln")
+      (transcript-parity repo alien tmp "gnss_nav_review" "tests/gnss_nav_review_test.aln")
+      (gnss-nav-edge repo alien tmp))))
 
 
 ;; Check strict modules, private raw constructors, numerical transcript parity, and both hostile-input heaps.
@@ -7575,7 +7614,7 @@
 
 ;; Valid CLI section names accepted by run_pkg_test.aln.
 (def valid-sections ()
-  (list "combust_cea" "physio_pk" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "cosmo_star" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "gnss_nav" "combust_cea" "physio_pk" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "cosmo_star" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
