@@ -45,6 +45,9 @@
            "   (def store-twice ((x s) (k str)) -> i64 !e (+ (store-get x k) (store-get x k))))"
            " (impl (Store2 Mem))"
            " (def demo ((m Mem)) -> i64 (ensures (>= result 0)) (store-twice m \"k\"))")
+      ;; An inline refined scalar return is a contract, not part of the type a trait method's result must match,
+      ;; so a method call in tail position under `-> (i64 pred)` resolves exactly as it does under `-> i64`.
+      (cat st " (def demo ((m Mem)) -> (i64 (>= result 0)) (store-get m \"k\"))")
       ;; Module-scoped effect-parameterized trait, pure+impure impls, and :where generic.
       (cat "(module st (export Store store-get Mem make-Mem Mem-v Disk make-Disk lookup)"
            "   (trait (Store s !e) (store-get ((x s) (k str)) -> i64 !e))"
