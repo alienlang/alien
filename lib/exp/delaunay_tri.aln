@@ -4,11 +4,13 @@
   (import exp.delaunay_pred :as p)
   (import exp.geo_geom :as gg)
   (import exp.geo_tri :as gt)
-  (export DelaunayLimits make-delaunaylimits delaunay-limits delaunay-default-limits delaunay-limits?
+  (export DelaunayLimits delaunay-limits delaunay-default-limits delaunay-limits?
           delaunaylimits-max-vertices delaunaylimits-max-triangles delaunaylimits-max-segments delaunaylimits-max-work
-          Delaunay make-delaunay delaunay-points delaunay-triangles delaunay-halfedges delaunay-hull delaunay-constrained
+          delaunay-work-limit delaunay-vertex-limit
+          Delaunay delaunay-points delaunay-triangles delaunay-halfedges delaunay-hull delaunay-constrained
           Segment make-segment segment-u segment-v
-          delaunay-triangulate delaunay-triangulate-budgeted delaunay-verify delaunay-cdt delaunay-ruppert)
+          delaunay-triangulate delaunay-triangulate-budgeted delaunay-verify delaunay-cdt delaunay-ruppert
+          delaunay-validate-mesh delaunay-cdt-verbatim)
 
   ;; The packed sweep and flip arrays require several lanes per input vertex.
   (struct DelaunayLimits (max-vertices int) (max-triangles int) (max-segments int) (max-work int))
@@ -20,10 +22,21 @@
 
   ;; A scalar must fit both the runtime fixnum domain and the applicable resource cap.
   (def- cap? ((n int) (hi i64)) -> bool (and (fixnump n) (fx> n 0) (fx<= n hi)))
-  ;; Recheck even directly constructed policy records at every operation boundary.
-  (def delaunay-limits? ((l DelaunayLimits)) -> bool
-    (and (cap? (delaunaylimits-max-vertices l) 2000000) (cap? (delaunaylimits-max-triangles l) 5592404)
-         (cap? (delaunaylimits-max-segments l) 33554432) (cap? (delaunaylimits-max-work l) 33554432)))
+  ;; Recheck reader-visible shape and lanes before evaluation of any generated accessor.
+  (def (delaunay-limits? a) ((l a)) -> bool
+    (and (vecp l) (fx= (len l) 5) (equal (vec-ref l 0) '__struct_exp.delaunay_tri/delaunaylimits)
+         (fixnump (vec-ref l 1)) (fixnump (vec-ref l 2)) (fixnump (vec-ref l 3)) (fixnump (vec-ref l 4))
+         (cap? (vec-ref l 1) 2000000) (cap? (vec-ref l 2) 5592404)
+         (cap? (vec-ref l 3) 33554432) (cap? (vec-ref l 4) 33554432)))
+  ;; Recover a typed policy after its exact reader-visible representation has been checked.
+  (def- (as-limits a) ((x a)) -> DelaunayLimits (let ((v (if (eq 0 1) 0 x))) v))
+  ;; Recover a mesh only after checking its aggregate shape and element representations.
+  (def- (as-mesh a) ((x a)) -> Delaunay (let ((v (if (eq 0 1) 0 x))) v))
+  ;; Check packed field kinds before a typed mesh accessor can observe them.
+  (def- (mesh-shape? a) ((x a)) -> bool
+    (and (vecp x) (fx= (len x) 6) (equal (vec-ref x 0) '__struct_exp.delaunay_tri/delaunay)
+         (f64-vecp (vec-ref x 1)) (i32-vecp (vec-ref x 2)) (i32-vecp (vec-ref x 3))
+         (i32-vecp (vec-ref x 4)) (u8-vecp (vec-ref x 5))))
   ;; Build bounds without narrowing wide integer arguments prematurely.
   (def delaunay-limits ((v int) (f int) (s int) (w int)) -> (r/Result DelaunayLimits str)
     (let ((l (make-delaunaylimits v f s w)))
@@ -33,6 +46,12 @@
 
   ;; Narrow an already checked cap; keep even the internal helper total.
   (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+  ;; Invalid policies have no budget; callers may safely reject them before typed access.
+  (def (delaunay-work-limit a) ((l a)) -> i64
+    (if (delaunay-limits? l) (narrow (delaunaylimits-max-work (as-limits l))) 0))
+  ;; Invalid policies admit no input sites.
+  (def (delaunay-vertex-limit a) ((l a)) -> i64
+    (if (delaunay-limits? l) (narrow (delaunaylimits-max-vertices (as-limits l))) 0))
   ;; Number of vertices in an interleaved buffer.
   (def- np ((c f64-vec)) -> i64 (fxshr (len c) 1))
   ;; Ensure all lanes are finite, without allocation or non-tail recursion on large inputs.
@@ -139,12 +158,16 @@
     (if (fx= i (len h)) out
       (hull-next (put out (at h i) (at h (fxmod (fx+ i 1) (len h)))) h (fx+ i 1))))
   ;; Prove a vertex id is in the buffer before doing geometry or following a twin.
-  (def- local-id? ((u i64) (n i64)) -> bool (and (fx>= u 0) (fx< u n)))
+  (def- local-id? ((u int) (n i64)) -> bool (and (fixnump u) (fx>= u 0) (fx< u n)))
+  ;; Reader-sourced packed lanes must pass a fixnum check before a comparison.
+  (def- lane= ((xs i32-vec) (i i64) (expected i64)) -> bool
+    (let ((v (at xs i))) (and (fixnump v) (fx= v expected))))
   ;; Validate one twin or a boundary against the independent weak convex hull.
-  (def- twin? ((f i32-vec) (h i32-vec) (b i32-vec) (e i64) (u i64) (v i64) (twin i64)) -> bool
-    (if (fx= twin -1) (fx= (at b u) v)
-      (and (local-id? twin (len h)) (fx= (at h twin) e)
-           (fx= (at f twin) v) (fx= (at f (next twin)) u) (not (fx= (base e) (base twin))))))
+  (def- twin? ((f i32-vec) (h i32-vec) (b i32-vec) (e i64) (u i64) (v i64) (twin int)) -> bool
+    (and (fixnump twin)
+         (if (fx= twin -1) (or (fx= (len b) 0) (lane= b u v))
+           (and (local-id? twin (len h)) (lane= h twin e)
+                (lane= f twin v) (lane= f (next twin) u) (not (fx= (base e) (base twin)))))))
   ;; Require nonzero CCW faces, reversed twins, matching locks and locally empty circles.
   (def- edge-ok? ((c f64-vec) (f i32-vec) (h i32-vec) (b i32-vec) (l u8-vec) (e i64)) -> bool
     (let* ((u (at f e)) (v (at f (next e))) (w (at f (prev e))) (j (at h e)) (n (np c)) (lock (at l e)))
@@ -188,13 +211,43 @@
       ((fx= i (len ids)) t)
       ((same? c (at ids i) (at ids (fx- i 1))) nil)
       (t (distinct? c ids (fx+ i 1)))))
-  ;; Independently verify a full convex-hull mesh, including constrained-edge exemptions.
-  (def delaunay-verify ((d Delaunay) (l DelaunayLimits)) -> (r/Result bool str)
+  ;; Check a full mesh independently, accounting for locked constraint edges where applicable.
+  (def- verify-full ((d Delaunay) (l DelaunayLimits)) -> bool
     (let ((c (delaunay-points d)))
-      (if (not (input? c l)) (r/Err "delaunay: invalid certificate input")
-        (let ((ids (gg/sort-points-xy c)))
-          (if (and (distinct? c ids 1) (noncollinear? c ids 1) (certify? d (hull c ids) l))
-            (r/Ok t) (r/Err "delaunay: certificate failed"))))))
+      (and (input? c l)
+           (let ((ids (gg/sort-points-xy c)))
+             (and (distinct? c ids 1) (noncollinear? c ids 1) (certify? d (hull c ids) l))))))
+  ;; Public certificate accepts reader values, not just nominally tagged records.
+  (def (delaunay-verify a b) ((d a) (l b)) -> (r/Result bool str)
+    (if (and (mesh-shape? d) (delaunay-limits? l) (verify-full (as-mesh d) (as-limits l)))
+      (r/Ok t) (r/Err "delaunay: certificate failed")))
+
+  ;; Check each retained face and twin. Exposed edges must be locked or part of the original hull.
+  (def- carved-edges? ((d Delaunay) (empty i32-vec) (b i32-vec) (e i64) (seen (map i64 bool))) -> bool
+    (let ((c (delaunay-points d)) (f (delaunay-triangles d)) (h (delaunay-halfedges d)) (l (delaunay-constrained d)))
+      (or (fx= e (len h))
+          (and (edge-ok? c f h empty l e)
+               (let* ((u (at f e)) (v (at f (next e))) (k (directed-key u v)))
+                 (and (not (has seen k))
+                      (or (fx>= (at h e) 0) (fx= (at l e) 1) (fx= (at b u) v))
+                      (carved-edges? d empty b (fx+ e 1) (put seen k t))))))))
+  ;; Bound work before validating the retained submesh of an optionally holed PSLG.
+  (def- verify-carved ((d Delaunay) (l DelaunayLimits)) -> bool
+    (let* ((c (delaunay-points d)) (f (delaunay-triangles d)) (e (len f)))
+      (and (input? c l) (fx> e 0) (fx= (fxmod e 3) 0)
+           (fx<= (fx/ e 3) (narrow (delaunaylimits-max-triangles l)))
+           (fx<= e (narrow (delaunaylimits-max-work l)))
+           (fx= e (len (delaunay-halfedges d))) (fx= e (len (delaunay-constrained d)))
+           (let ((ids (gg/sort-points-xy c)))
+             (and (distinct? c ids 1) (noncollinear? c ids 1)
+                  (carved-edges? d (delaunay-hull d) (hull-next (i32-vec-make (np c) -1) (hull c ids) 0) 0 (map)))))))
+  ;; Prepare safe input for point queries on either a convex or a carved mesh.
+  (def (delaunay-validate-mesh a b) ((raw a) (policy b)) -> (r/Result Delaunay str)
+    (if (and (mesh-shape? raw) (delaunay-limits? policy))
+      (let ((d (as-mesh raw)) (l (as-limits policy)))
+        (if (if (fx= (len (delaunay-hull d)) 0) (verify-carved d l) (verify-full d l))
+          (r/Ok d) (r/Err "delaunay: invalid mesh")))
+      (r/Err "delaunay: invalid mesh or limits")))
 
   ;; A flip arena: [edge count, remaining work, failure], then vertices, then twins.
   (defmacro tv (st e) `(at ,st (fx+ 3 ,e)))
@@ -320,14 +373,15 @@
             (r/Err "delaunay: triangle limit")
             (build-mesh c ids b l fuel nf))))))
   ;; Build and return remaining work so a caller such as Lloyd cannot reset it at each rebuild.
-  (def delaunay-triangulate-budgeted ((c f64-vec) (l DelaunayLimits) (fuel int)) -> (r/Result (pair Delaunay i64) str)
-    (let ((cost (fx* 8 (np c))))
-      (cond ((not (and (fixnump fuel) (fx>= fuel cost) (<= fuel (delaunaylimits-max-work l)))) (r/Err "delaunay: triangulation work limit"))
-            ((not (input? c l)) (r/Err "delaunay: invalid points or limits"))
-            (t (triangulate-prepared (prepare c) l (fx- (narrow fuel) cost))))))
+  (def (delaunay-triangulate-budgeted a) ((c f64-vec) (raw a) (fuel int)) -> (r/Result (pair Delaunay i64) str)
+    (let ((cost (fx* 8 (np c))) (work (delaunay-work-limit raw)))
+      (cond ((not (and (fixnump fuel) (fx>= fuel cost) (fx<= fuel work) (fx> work 0))) (r/Err "delaunay: triangulation work limit"))
+            (t (let ((l (as-limits raw)))
+                 (if (input? c l) (triangulate-prepared (prepare c) l (fx- (narrow fuel) cost))
+                   (r/Err "delaunay: invalid points or limits")))))))
   ;; Triangulate finite interleaved input; duplicate points coalesce in first-occurrence order.
-  (def delaunay-triangulate ((c f64-vec) (l DelaunayLimits)) -> (r/Result Delaunay str)
-    (match (delaunay-triangulate-budgeted c l (delaunaylimits-max-work l))
+  (def (delaunay-triangulate a) ((c f64-vec) (l a)) -> (r/Result Delaunay str)
+    (match (delaunay-triangulate-budgeted c l (delaunay-work-limit l))
       ((r/Err e) (r/Err e)) ((r/Ok z) (r/Ok (car z)))))
 
   ;; Constraints are normalized to pairs of distinct ids in the compacted coordinate buffer.
@@ -337,14 +391,21 @@
 
   ;; Check a public segment endpoint before any fixnum arithmetic or read.
   (def- endpoint? ((i int) (n i64)) -> bool (and (fixnump i) (fx>= i 0) (fx< i n)))
+  ;; Check the raw segment before reading even a nominally typed aggregate lane.
+  (def- (segment-shape? a) ((s a)) -> bool
+    (and (vecp s) (fx= (len s) 3) (equal (vec-ref s 0) '__struct_exp.delaunay_tri/segment)
+         (fixnump (vec-ref s 1)) (fixnump (vec-ref s 2))))
   ;; Check an original PSLG segment and map the endpoints to unique coordinates.
-  (def- raw-edges ((v (vec Segment)) (m i32-vec) (i i64) (out (list Edge))) -> (r/Result (list Edge) str)
+  (def- (raw-edges a) ((v (vec a)) (m i32-vec) (i i64) (out (list Edge))) -> (r/Result (list Edge) str)
     (if (fx= i (len v)) (r/Ok (reverse out))
-      (let* ((s (at v i)) (u (segment-u s)) (v0 (segment-v s)) (n (len m)))
-        (if (not (and (endpoint? u n) (endpoint? v0 n))) (r/Err "delaunay: segment endpoint out of range")
-          (let ((a (at m (narrow u))) (b (at m (narrow v0))))
-            (if (fx= a b) (r/Err "delaunay: zero-length segment")
-              (raw-edges v m (fx+ i 1) (cons (cons a b) out))))))))
+      (let ((s (vec-ref v i)) (n (len m)))
+        (if (and (vecp s) (segment-shape? s))
+          (let ((u (vec-ref s 1)) (v0 (vec-ref s 2)))
+            (if (not (and (fixnump u) (fixnump v0) (endpoint? u n) (endpoint? v0 n))) (r/Err "delaunay: segment endpoint out of range")
+              (let ((a (at m (narrow u))) (b (at m (narrow v0))))
+                (if (fx= a b) (r/Err "delaunay: zero-length segment")
+                  (raw-edges v m (fx+ i 1) (cons (cons a b) out))))))
+          (r/Err "delaunay: invalid segment")))))
   ;; Inclusive bounds with either segment direction and no floating subtraction.
   (def- between? ((x f64) (a f64) (b f64)) -> bool
     (not (or (and (f64< x a) (f64< x b)) (and (f64> x a) (f64> x b)))))
@@ -378,17 +439,18 @@
       (let* ((a (car e)) (k (edge-key (car a) (cdr a))))
         (if (or (fx= left 0) (has seen k)) nil (unique-edges (cdr e) (put seen k t) (fx- left 1))))))
   ;; Normalize constraints after precharging for all original pairs and potential segment-site tests.
-  (def- normalize ((c f64-vec) (ids i32-vec) (v (list Edge)) (out (list Edge)) (left i64) (seen (map i64 bool)))
+  (def- normalize ((c f64-vec) (ids i32-vec) (v (list Edge)) (out (list Edge)) (left i64) (seen (map i64 bool)) (split bool))
     -> (r/Result (list Edge) str)
     (if (null v) (r/Ok (reverse out))
       (let* ((s (car v)) (a (car s)) (b (cdr s)) (rest (cdr v)))
         (if (crosses-any? c s rest) (r/Err "delaunay: crossing segments")
           (let* ((forward (xy< c a b)) (ps (pieces c ids 0 (if forward a b) (if forward b a) nil))
                  (m (unique-edges ps seen left)))
-            (if (null m) (r/Err "delaunay: overlapping segments or split-segment limit")
-              (normalize c ids rest (append ps out) (fx- left (len ps)) m)))))))
+            (cond ((and (not split) (pairp (cdr ps))) (r/Err "delaunay: constraint contains an intervening site"))
+                  ((null m) (r/Err "delaunay: overlapping segments or split-segment limit"))
+                  (t (normalize c ids rest (append ps out) (fx- left (len ps)) m split))))))))
   ;; Check the shape of both optional inputs before allocating mesh scratch.
-  (def- domain-input? ((c f64-vec) (v (vec Segment)) (holes f64-vec) (l DelaunayLimits)) -> bool
+  (def- (domain-input? a) ((c f64-vec) (v (vec a)) (holes f64-vec) (l DelaunayLimits)) -> bool
     (let* ((s (len v)) (h (np holes)) (n (np c)) (work (narrow (delaunaylimits-max-work l))))
       (and (input? c l) (fx<= s (narrow (delaunaylimits-max-segments l))) (fx= (fxand (len holes) 1) 0)
            (fx<= h (narrow (delaunaylimits-max-vertices l)))
@@ -586,25 +648,35 @@
              (if (fx< left cost) (r/Err "delaunay: constraint work limit")
                (solve-domain d ps l (fx- left cost)))))))))
   ;; Validate endpoints, normalize constraints, and pass the remaining work to the mesh builder.
-  (def- prepare-domain ((p0 Prepared) (v (vec Segment)) (holes f64-vec) (bounded bool) (l DelaunayLimits))
+  (def- (prepare-domain a) ((p0 Prepared) (v (vec a)) (holes f64-vec) (bounded bool) (l DelaunayLimits) (split bool))
     -> (r/Result Domain str)
     (match (raw-edges v (prepared-remap p0) 0 nil)
       ((r/Err e) (r/Err e))
       ((r/Ok s)
-       (match (normalize (prepared-points p0) (prepared-order p0) s nil (narrow (delaunaylimits-max-segments l)) (map))
+       (match (normalize (prepared-points p0) (prepared-order p0) s nil (narrow (delaunaylimits-max-segments l)) (map) split)
          ((r/Err e) (r/Err e))
          ((r/Ok es) (r/Ok (make-domain es holes bounded (map))))))))
   ;; The PSLG is specified by original input ids. Hole points are packed x/y pairs.
   ;; With bounded=true, exterior faces are also removed along unlocked hull edges.
-  (def delaunay-cdt ((c f64-vec) (v (vec Segment)) (holes f64-vec) (bounded bool) (l DelaunayLimits)) -> (r/Result Delaunay str)
-    (if (not (domain-input? c v holes l)) (r/Err "delaunay: invalid PSLG input or budget")
-      (let* ((p0 (prepare c)) (s (len v)) (fuel (fx- (narrow (delaunaylimits-max-work l)) (fx* s (fx+ s (np c))))))
-        (match (prepare-domain p0 v holes bounded l)
-          ((r/Err e) (r/Err e))
-          ((r/Ok ps)
-           (match (run-domain p0 ps l fuel)
-             ((r/Err e) (r/Err e))
-             ((r/Ok out) (r/Ok (car out)))))))))
+  (def- (build-cdt a b) ((c f64-vec) (v (vec a)) (holes f64-vec) (bounded bool) (raw b) (split bool)) -> (r/Result Delaunay str)
+    (if (not (delaunay-limits? raw)) (r/Err "delaunay: invalid limits")
+      (let ((l (as-limits raw)))
+        (if (not (domain-input? c v holes l)) (r/Err "delaunay: invalid PSLG input or budget")
+          (let* ((p0 (prepare c)) (s (len v)) (fuel (fx- (narrow (delaunaylimits-max-work l)) (fx* s (fx+ s (np c))))))
+            (match (prepare-domain p0 v holes bounded l split)
+              ((r/Err e) (r/Err e))
+              ((r/Ok ps)
+               (match (run-domain p0 ps l fuel)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok out) (r/Ok (car out)))))))))))
+
+  ;; Triangulate a PSLG, normalizing T-junctions to explicit split segments.
+  (def (delaunay-cdt a b) ((c f64-vec) (v (vec a)) (holes f64-vec) (bounded bool) (raw b)) -> (r/Result Delaunay str)
+    (build-cdt c v holes bounded raw t))
+
+  ;; Require each input segment to appear as one unsplit, locked mesh edge.
+  (def (delaunay-cdt-verbatim a b) ((c f64-vec) (v (vec a)) (holes f64-vec) (bounded bool) (raw b)) -> (r/Result Delaunay str)
+    (build-cdt c v holes bounded raw nil))
 
   ;; Trigonometry is needed only once. The alternating-series remainder is < 1e-17 on [0, 25 degrees].
   (def- quality-sine ((deg f64)) -> f64
@@ -859,11 +931,13 @@
                      ((r/Ok edges) (refine p0 (make-domain edges (domain-holes ps) t (domain-depths ps)) l sine area (fx- fuel cost) t)))))))))
   ;; Prioritize encroached barriers, otherwise insert circumcenters. Seal the convex hull if bounded is false.
   ;; Unachievable angles, unrepresentable insertions, and budget exhaustion return Err, never a partial mesh.
-  (def delaunay-ruppert ((c f64-vec) (v (vec Segment)) (holes f64-vec) (bounded bool) (deg f64) (area f64) (l DelaunayLimits))
+  (def (delaunay-ruppert a b) ((c f64-vec) (v (vec a)) (holes f64-vec) (bounded bool) (deg f64) (area f64) (raw b))
     -> (r/Result Delaunay str)
-    (if (not (and (f64> deg 0.0) (not (f64> deg 25.0)) (f64> area 0.0) (p/finite? area)
-                  (domain-input? c v holes l))) (r/Err "delaunay: invalid refinement input, angle, area, or budget")
-      (let* ((p0 (prepare c)) (s (len v)) (fuel (fx- (narrow (delaunaylimits-max-work l)) (fx* s (fx+ s (np c))))))
-        (match (prepare-domain p0 v holes bounded l)
-          ((r/Err e) (r/Err e))
-          ((r/Ok ps) (start-refinement p0 ps l (quality-sine deg) area fuel)))))))
+    (if (not (and (delaunay-limits? raw) (f64> deg 0.0) (not (f64> deg 25.0)) (f64> area 0.0) (p/finite? area)))
+      (r/Err "delaunay: invalid refinement limits, angle or area")
+      (let ((l (as-limits raw)))
+        (if (not (domain-input? c v holes l)) (r/Err "delaunay: invalid refinement input or budget")
+          (let* ((p0 (prepare c)) (s (len v)) (fuel (fx- (narrow (delaunaylimits-max-work l)) (fx* s (fx+ s (np c))))))
+            (match (prepare-domain p0 v holes bounded l t)
+              ((r/Err e) (r/Err e))
+              ((r/Ok ps) (start-refinement p0 ps l (quality-sine deg) area fuel)))))))))
