@@ -859,7 +859,9 @@ def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacSt
             al_equal(xac_target_name(opts), "x86-64-linux"))
         else "xa-acr-compile-a64-obj-cli"
     )
-    r0 = reverse([compiler, "--call", entry, "--", "--target", xac_target_name(opts), "--out-obj", obj_path])
+    r_base = reverse([compiler, "--call", entry])
+    r_tc = xac_push_opt_flag(r_base, "--strict-types", opts.get("strict-types"))
+    r0 = append([obj_path, "--out-obj", xac_target_name(opts), "--target", "--"], r_tc)
     r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts))
     r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"))
     r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"))

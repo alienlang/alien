@@ -596,8 +596,10 @@
   (let* ((entry (if (or (equal (xac-target-name opts) "x86-64-linux-android") (equal (xac-target-name opts) "x86-64-linux"))
                   "xa-acr-compile-x64-obj-cli"
                   "xa-acr-compile-a64-obj-cli"))
-         (r0 (reverse (list compiler "--call" entry "--" "--target" (xac-target-name opts)
-                            "--out-obj" obj-path)))
+         ;; Typechecking mode is a compiler-wide option, not an argument to the object entry.
+         (r-base (reverse (list compiler "--call" entry)))
+         (r-tc (xac-push-opt-flag r-base "--strict-types" (get opts "strict-types")))
+         (r0 (append (list obj-path "--out-obj" (xac-target-name opts) "--target" "--") r-tc))
          (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
          (r2 (xac-push-opt-kv r1 "--lib-prefix" (get opts "lib-prefix")))
          (r2a (xac-push-opt-kv r2 "--gc-size" (get opts "gc-size")))
