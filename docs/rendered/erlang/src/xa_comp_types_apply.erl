@@ -1185,7 +1185,7 @@ xa_gtyp_apply_call_val(Hn, ArgsOrig, ArgVals0, Env, State, Dyn) ->
                             al_car(Dyn)
                         )) of
                             true -> _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-                            xa_gtrec_op(Hn, ArgsOrig, ArgVals, State, Dyn);
+                            xa_gtyp_rec_upd_keep_neg(Hn, ArgVals, xa_gtrec_op(Hn, ArgsOrig, ArgVals, State, Dyn), State);
                             false -> case (al_truthy(xa_gtyp_std_poly_p(Hn)) andalso
                                 (al_null(al_at(State, 13)) orelse al_null(xa_sb_get_val((" ?user_std:" ++ Hn), St0))) andalso
                                 al_truthy(xa_gtyp_rawsig_untyped_p(Ghit))) of
@@ -1624,7 +1624,12 @@ xa_gtyp_apcv_bi(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc) ->
                                             State,
                                             Dyn
                                         ),
-                                        xa_gtyp_eval_vecset(Hn_1, ArgsOrig, ArgVals, State, Dyn);
+                                        xa_gtyp_upd_keep_neg(
+                                            Hn_1,
+                                            al_cdr(ArgVals),
+                                            xa_gtyp_eval_vecset(Hn_1, ArgsOrig, ArgVals, State, Dyn),
+                                            State
+                                        );
                                         false -> case ((Hn_1 =:= "vec-make") andalso (Argc =:= 2)) of
                                             true -> _Sl_5 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
                                             xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, State, Dyn);
@@ -1776,7 +1781,15 @@ end, Dyn2);
                             false -> case al_truthy(xa_str_in(Hn, "<", "<=", ">", ">=", "=")) of
                                 true -> Dyn2_1 = xa_gtyp_chk_num_ops(Hn, ArgVals, State, Dyn1),
                                 al_cons("bool", Dyn2_1);
-                                false -> al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc)), Dyn1)
+                                false -> case al_truthy(xa_str_in(Hn, "assoc", "member")) of
+                                    true -> xa_gtyp_upd_keep_neg(
+                                        Hn,
+                                        ArgVals,
+                                        al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc)), Dyn1),
+                                        State
+                                    );
+                                    false -> al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc)), Dyn1)
+                                end
                             end
                         end
                     end

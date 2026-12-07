@@ -1192,7 +1192,7 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 				alHead(dyn),
 			)) {
 				_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
-				return xaGtrecOp(hn, args_orig, arg_vals, state, dyn)
+				return xaGtypRecUpdKeepNeg(hn, arg_vals, xaGtrecOp(hn, args_orig, arg_vals, state, dyn), state)
 			} else if (alTruthy(xaGtypStdPolyP(hn)) &&
 				((alVecRef(state, 13) == nil) || (xaSbGetVal(alCat(" ?user_std:", hn), st0) == nil)) &&
 				alTruthy(xaGtypRawsigUntypedP(ghit))) {
@@ -1582,7 +1582,12 @@ func xaGtypApcvBi(hn any, args_orig any, arg_vals any, env any, state any, dyn a
 			state,
 			dyn,
 		)
-		return xaGtypEvalVecset(hn_2, args_orig, arg_vals, state, dyn)
+		return xaGtypUpdKeepNeg(
+			hn_2,
+			alTail(arg_vals),
+			xaGtypEvalVecset(hn_2, args_orig, arg_vals, state, dyn),
+			state,
+		)
 	} else if (alEqual(hn_2, "vec-make") && alEqual(argc, 2)) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
 		return xaGtypEvalVecMake(args_orig, arg_vals, state, dyn)
@@ -1741,6 +1746,8 @@ func xaGtypApcvBiSlow(hn any, args_orig any, arg_vals any, env any, state any, d
 			} else if alTruthy(xaStrIn(hn, "<", "<=", ">", ">=", "=")) {
 				dyn2 := xaGtypChkNumOps(hn, arg_vals, state, dyn1)
 				return alCons("bool", dyn2)
+			} else if alTruthy(xaStrIn(hn, "assoc", "member")) {
+				return xaGtypUpdKeepNeg(hn, arg_vals, alCons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), dyn1), state)
 			} else {
 				return alCons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), dyn1)
 			}

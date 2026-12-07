@@ -695,7 +695,7 @@
                     (or ghit (xa-sb-has-p hn funs)))
                   (car dyn))
                 (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
-                  (xa-gtrec-op hn args_orig arg_vals state dyn)))
+                  (xa-gtyp-rec-upd-keep-neg hn arg_vals (xa-gtrec-op hn args_orig arg_vals state dyn) state)))
                ((and (xa-gtyp-std-poly-p hn)
                      (or (null (vec-ref state 13)) (null (xa-sb-get-val (cat " ?user_std:" hn) st0)))
                      (xa-gtyp-rawsig-untyped-p ghit))
@@ -939,7 +939,7 @@
          (xa-gtyp-eval-vecref hn args_orig arg_vals env state dyn1)))
       ((and (or (equal hn "vec-set") (equal hn "put")) (equal argc 3))
        (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig (xa-gtyp-vecset-strict-exps args_orig arg_vals (car dyn)) state dyn)))
-         (xa-gtyp-eval-vecset hn args_orig arg_vals state dyn)))
+         (xa-gtyp-upd-keep-neg hn (cdr arg_vals) (xa-gtyp-eval-vecset hn args_orig arg_vals state dyn) state)))
       ((and (equal hn "vec-make") (equal argc 2))
        (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
          (xa-gtyp-eval-vec-make args_orig arg_vals state dyn)))
@@ -1020,6 +1020,8 @@
               ((xa-str-in hn "<" "<=" ">" ">=" "=")
                (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                  (cons "bool" dyn2)))
+              ((xa-str-in hn "assoc" "member")
+               (xa-gtyp-upd-keep-neg hn arg_vals (cons (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)) dyn1) state))
               (t
                (cons (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)) dyn1)))))))))
 
