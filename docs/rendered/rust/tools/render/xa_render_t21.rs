@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 31 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -221,10 +221,41 @@ pub fn xar_t21_bor_view(ty: Val, lang: String, kw: Val, env: Val, stbl: Val) -> 
     }
 }
 
-/// Render a borrowed C++20 parameter type as `const T&`, keeping any trailing record block comment outside `&`.
+/// Index of the first ` /* ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
+/// or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap /* record */>` stay put.
+// local
+fn xar_t21_cpp_top_cmt(b: String, i: i64, depth: i64) -> i64 {
+    if (al_wrap((i + 1)) >= b.len()) {
+        -1
+    } else if ((al_at(b, i) == 47) && (al_at(b, al_wrap((i + 1))) == 42)) {
+        if (depth == 0) {
+            if ((i > 0) && (al_at(b, al_wrap((i - 1))) == 32)) {
+                al_wrap((i - 1))
+            } else {
+                i
+            }
+        } else {
+            let e = string_find(b, "*/", al_wrap((i + 2)));
+            if (e < 0) {
+                -1
+            } else {
+                xar_t21_cpp_top_cmt(b, al_wrap((e + 2)), depth)
+            }
+        }
+    } else if ((al_at(b, i) == 60) || (al_at(b, i) == 40)) {
+        xar_t21_cpp_top_cmt(b, al_wrap((i + 1)), al_wrap((depth + 1)))
+    } else if (((al_at(b, i) == 62) && (!((i > 0) && (al_at(b, al_wrap((i - 1))) == 45)))) ||
+        (al_at(b, i) == 41)) {
+        xar_t21_cpp_top_cmt(b, al_wrap((i + 1)), al_wrap((depth - 1)))
+    } else {
+        xar_t21_cpp_top_cmt(b, al_wrap((i + 1)), depth)
+    }
+}
+
+/// Render a borrowed C++20 parameter type as `const T&`, keeping a trailing top-level block comment outside `&`.
 pub fn xar_t21_bor_view_cpp(ty: Val, kw: Val, env: Val, stbl: Val) -> String {
     let b = xar_cpp_render_type(xar_t21_bor_erase(ty), kw, env, stbl);
-    let cpos = string_find(b, " /* ", 0);
+    let cpos = xar_t21_cpp_top_cmt(b, 0, 0);
     if (cpos >= 0) {
         concat("const ", (&b[0..cpos] /* approximate: byte-string sub, panics off a UTF-8 boundary */), "&", (&b[cpos..b.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {

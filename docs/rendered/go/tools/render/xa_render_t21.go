@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 31 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -360,10 +360,40 @@ func xarT21BorView(ty any, lang string, kw any, env any, stbl any) string {
 	}
 }
 
-// Render a borrowed C++20 parameter type as `const T&`, keeping any trailing record block comment outside `&`.
+// Index of the first ` /* ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
+// or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap /* record */>` stay put.
+// local
+func xarT21CppTopCmt(b string, i int64, depth int64) int64 {
+	if (alWrap((i + 1)) >= alLen(b)) {
+		return -1
+	} else if ((alAt(b, i) == 47) && (alAt(b, alWrap((i + 1))) == 42)) {
+		if (depth == 0) {
+			if ((i > 0) && (alAt(b, alWrap((i - 1))) == 32)) {
+				return alWrap((i - 1))
+			} else {
+				return i
+			}
+		} else {
+			e := stringFind(b, "*/", alWrap((i + 2)))
+			if (e < 0) {
+				return -1
+			} else {
+				return xarT21CppTopCmt(b, alWrap((e + 2)), depth)
+			}
+		}
+	} else if ((alAt(b, i) == 60) || (alAt(b, i) == 40)) {
+		return xarT21CppTopCmt(b, alWrap((i + 1)), alWrap((depth + 1)))
+	} else if (((alAt(b, i) == 62) && (!((i > 0) && (alAt(b, alWrap((i - 1))) == 45)))) || (alAt(b, i) == 41)) {
+		return xarT21CppTopCmt(b, alWrap((i + 1)), alWrap((depth - 1)))
+	} else {
+		return xarT21CppTopCmt(b, alWrap((i + 1)), depth)
+	}
+}
+
+// Render a borrowed C++20 parameter type as `const T&`, keeping a trailing top-level block comment outside `&`.
 func xarT21BorViewCpp(ty any, kw any, env any, stbl any) string {
 	b := xarCppRenderType(xarT21BorErase(ty), kw, env, stbl)
-	cpos := stringFind(b, " /* ", 0)
+	cpos := xarT21CppTopCmt(b, 0, 0)
 	if (cpos >= 0) {
 		return alCat("const ", alSub(b, 0, cpos), "&", alSub(b, cpos, alLen(b)))
 	} else {
