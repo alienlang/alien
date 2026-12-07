@@ -267,8 +267,8 @@ function xaCliMain() {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);
-      if (((idx < 1n) || (idx > 51n))) {
-        return xarErr(("invalid --st-case index (expected 1..51): " + sidx));
+      if (((idx < 1n) || (idx > 52n))) {
+        return xarErr(("invalid --st-case index (expected 1..52): " + sidx));
       } else if (al_truthy(xarStRunOne(idx, nth(2n, args)))) {
         return 0n;
       } else {

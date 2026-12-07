@@ -1150,22 +1150,25 @@ xar_go_render_cond(Expr, Env, Stbl) ->
         false -> nil
     end,
     N = xar_proper_list_len(Args),
-    case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
-        true -> ("(!" ++ xar_go_wrap_recv(xar_go_render_cond(al_car(Args), Env, Stbl)) ++ ")");
-        false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
-            true -> xar_fmt_bin_chain(
-                xar_go_render_cond_list(Args, Env, Stbl, nil),
-                case (Hn =:= "and") of
-                    true -> "&&";
-                    false -> "||"
-                end,
-                "\t",
-                96
-            );
-            false -> S = xar_go_render_expr(Expr, Env, Stbl),
-            case al_truthy(xar_static_bool_p(Expr, Env)) of
-                true -> S;
-                false -> ("alTruthy(" ++ S ++ ")")
+    case al_truthy(xar_t18_predicate_p(Expr)) of
+        true -> xar_t18_expr(Expr, Env, Stbl, "go");
+        false -> case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
+            true -> ("(!" ++ xar_go_wrap_recv(xar_go_render_cond(al_car(Args), Env, Stbl)) ++ ")");
+            false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
+                true -> xar_fmt_bin_chain(
+                    xar_go_render_cond_list(Args, Env, Stbl, nil),
+                    case (Hn =:= "and") of
+                        true -> "&&";
+                        false -> "||"
+                    end,
+                    "\t",
+                    96
+                );
+                false -> S = xar_go_render_expr(Expr, Env, Stbl),
+                case al_truthy(xar_static_bool_p(Expr, Env)) of
+                    true -> S;
+                    false -> ("alTruthy(" ++ S ++ ")")
+                end
             end
         end
     end.
@@ -1655,41 +1658,44 @@ xar_go_render_builtin_expr(Expr, Env, Stbl) ->
 
 %% Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 xar_go_render_expr(Expr, Env, Stbl) ->
-    case (Expr =:= nil orelse Expr =:= []) of
-        true -> "nil";
-        false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_env_rmap(Env), nil))) of
-            true -> "true";
-            false -> case is_number(Expr) of
-                true -> xar_go_int_lit(Expr);
-                false -> case is_float(Expr) of
-                    true -> xar_go_f64_lit(Expr);
-                    false -> case is_list(Expr) of
-                        true -> xar_go_escape_str(Expr);
-                        false -> case is_atom(Expr) of
-                            true -> case (al_null(maps:get(al_str(Expr), xar_env_rmap(Env), nil)) andalso
-                                al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl))) of
-                                true -> (xar_go_adt_vname(al_str(Expr), Env, Stbl, xar_env_kw(Env)) ++ "{}");
-                                false -> xar_go_env_lookup(al_str(Expr), Env, Stbl)
-                            end;
-                            false -> case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
-                                true -> xar_fmt_delim(
-                                    "[]any{",
-                                    "}",
-                                    xar_go_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, nil),
-                                    "\t",
-                                    true,
-                                    96
-                                );
-                                false -> case (is_list(Expr) andalso Expr =/= []) of
-                                    true -> Hd = al_car(Expr),
-                                    case is_atom(Hd) of
-                                        true -> xar_go_render_builtin_expr(Expr, Env, Stbl);
-                                        false ->
-                                            Fn = xar_go_wrap_recv(xar_go_render_expr(Hd, Env, Stbl)),
-                                            Vals = xar_go_render_expr_list(al_cdr(Expr), Env, Stbl, nil),
-                                            xar_fmt_delim((Fn ++ "("), ")", Vals, "\t", true, 96)
-                                    end;
-                                    false -> "nil"
+    case al_truthy(xar_t18_marker_p(Expr)) of
+        true -> xar_t18_expr(Expr, Env, Stbl, "go");
+        false -> case (Expr =:= nil orelse Expr =:= []) of
+            true -> "nil";
+            false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_env_rmap(Env), nil))) of
+                true -> "true";
+                false -> case is_number(Expr) of
+                    true -> xar_go_int_lit(Expr);
+                    false -> case is_float(Expr) of
+                        true -> xar_go_f64_lit(Expr);
+                        false -> case is_list(Expr) of
+                            true -> xar_go_escape_str(Expr);
+                            false -> case is_atom(Expr) of
+                                true -> case (al_null(maps:get(al_str(Expr), xar_env_rmap(Env), nil)) andalso
+                                    al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl))) of
+                                    true -> (xar_go_adt_vname(al_str(Expr), Env, Stbl, xar_env_kw(Env)) ++ "{}");
+                                    false -> xar_go_env_lookup(al_str(Expr), Env, Stbl)
+                                end;
+                                false -> case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
+                                    true -> xar_fmt_delim(
+                                        "[]any{",
+                                        "}",
+                                        xar_go_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, nil),
+                                        "\t",
+                                        true,
+                                        96
+                                    );
+                                    false -> case (is_list(Expr) andalso Expr =/= []) of
+                                        true -> Hd = al_car(Expr),
+                                        case is_atom(Hd) of
+                                            true -> xar_go_render_builtin_expr(Expr, Env, Stbl);
+                                            false ->
+                                                Fn = xar_go_wrap_recv(xar_go_render_expr(Hd, Env, Stbl)),
+                                                Vals = xar_go_render_expr_list(al_cdr(Expr), Env, Stbl, nil),
+                                                xar_fmt_delim((Fn ++ "("), ")", Vals, "\t", true, 96)
+                                        end;
+                                        false -> "nil"
+                                    end
                                 end
                             end
                         end

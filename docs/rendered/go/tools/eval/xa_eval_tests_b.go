@@ -158,6 +158,8 @@ func xaeRunSuiteByName(nm any) any {
 		return xaeTestT12()
 	} else if alEqual(nm, "t15") {
 		return xaeTestT15()
+	} else if alEqual(nm, "t18") {
+		return xaeTestT18()
 	} else if alEqual(nm, "parity") {
 		return xaeTestParity()
 	} else {
@@ -3496,7 +3498,7 @@ func xaeRunAllSuites(suites XaeStrList, passed XaeStrList, failed XaeStrList) in
 	}
 }
 
-// Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+// Runs all 20 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeRunSelfTest() int64 {
 	return xaeRunAllSuites(
@@ -3519,6 +3521,7 @@ func xaeRunSelfTest() int64 {
 			"t11",
 			"t12",
 			"t15",
+			"t18",
 			"parity",
 		},
 		nil,

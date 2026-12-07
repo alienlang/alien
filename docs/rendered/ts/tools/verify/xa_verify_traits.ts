@@ -4106,13 +4106,8 @@ export function xanT9cRmapSops(keys: unknown, sops: unknown, rmap: unknown): unk
 export function xanPrepareForms(rawForms0: unknown): unknown {
   const structForms = xanNormStructForms(rawForms0, null);
   return xanLetOk(
-    (nforms(
-      (
-        al_truthy(xanMnormNeededP(structForms, null))
-          ? xanMnormEval(structForms, null)
-          : cons(true, structForms)
-      )
-    ))(
+    t18f(xanT18aDesugar(structForms))(
+      nforms((al_truthy(xanMnormNeededP(t18f, null)) ? xanMnormEval(t18f, null) : cons(true, t18f))),
       flat(xanFlattenModules(nforms)),
       threaded(xanExpandThreadForms(flat)),
       t15f(xanT15Desugar(threaded)),

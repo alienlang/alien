@@ -1313,7 +1313,7 @@ xa_air_rt_w1s_os_io_routines_part_04() ->
                     ],
                     ['sys-void', close, fd],
                     ['if', ['<', wrc, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [ret, [true]]
+                    [ret, ['$alien:sym:true']]
                 ]
             ]
         ],
@@ -1370,7 +1370,7 @@ xa_air_rt_w1s_os_io_routines_part_04() ->
                     ],
                     ['sys-void', close, fd],
                     ['if', ['<', wrc, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [ret, [true]]
+                    [ret, ['$alien:sym:true']]
                 ]
             ]
         ]
@@ -2065,7 +2065,7 @@ xa_air_rt_w1s_os_io_routines_part_08() ->
                                     [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
                                     ['sys-void', munmap, buf, msz],
                                     ['if', ['<', wrc, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ]
                         ]
@@ -2108,7 +2108,7 @@ xa_air_rt_w1s_os_io_routines_part_08() ->
                         [mode, i64, [load, i64, st, 0]],
                         [fsize, i64, [load, i64, st, 8]],
                         [mtime, i64, [load, i64, st, 16]],
-                        [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], [true], [nil]]],
+                        [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], ['$alien:sym:true'], [nil]]],
                         [l1, val, [call, "rt_b_cons", dir_v, [nil]]],
                         [l2, val, [call, "rt_b_cons", ['fix-word', [shl, mode, 3]], l1]],
                         [
@@ -2178,7 +2178,7 @@ xa_air_rt_w1s_os_io_routines_part_09() ->
                         [mode, i64, [load, i64, st, 0]],
                         [fsize, i64, [load, i64, st, 8]],
                         [mtime, i64, [load, i64, st, 16]],
-                        [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], [true], [nil]]],
+                        [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], ['$alien:sym:true'], [nil]]],
                         [l1, val, [call, "rt_b_cons", dir_v, [nil]]],
                         [l2, val, [call, "rt_b_cons", ['fix-word', [shl, mode, 3]], l1]],
                         [
@@ -2263,7 +2263,7 @@ xa_air_rt_w1s_os_io_routines_part_09() ->
                         [wrc, i64, [call, "rt_w1s_write_all_chk", 1, ['+', so, 16], slen]]
                     ],
                     ['if', ['<', wrc, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [ret, [true]]
+                    [ret, ['$alien:sym:true']]
                 ]
             ]
         ]
@@ -2511,7 +2511,7 @@ xa_air_rt_w1s_os_io_routines_part_10() ->
             [
                 'let',
                 [[rc, i64, [sys, mkdirat, -100, ['+', ['-', ['val->i64', path], 2], 16], 493]]],
-                [ret, ['if', ['or', ['==', rc, 0], ['==', rc, -17]], [true], [nil]]]
+                [ret, ['if', ['or', ['==', rc, 0], ['==', rc, -17]], ['$alien:sym:true'], [nil]]]
             ]
         ]
     ].
@@ -2545,7 +2545,7 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
                         ]
                     ]
                 ],
-                [ret, ['if', ['==', rc, 0], [true], [nil]]]
+                [ret, ['if', ['==', rc, 0], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -2559,7 +2559,7 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
             [
                 'let',
                 [[rc, i64, [sys, unlinkat, -100, ['+', ['-', ['val->i64', path], 2], 16], 0]]],
-                [ret, ['if', ['==', rc, 0], [true], [nil]]]
+                [ret, ['if', ['==', rc, 0], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -3490,7 +3490,7 @@ xa_air_rt_w1s_unix_routines_part_04() ->
                             ]
                         ],
                         ['sys-void', close, fd],
-                        [ret, ['if', ['!=', ok, 0], [true], [nil]]]
+                        [ret, ['if', ['!=', ok, 0], ['$alien:sym:true'], [nil]]]
                     ]
                 ]
             ]
@@ -3575,7 +3575,7 @@ xa_air_rt_w1s_unix_routines_part_04() ->
                                         ]
                                     ],
                                     ['sys-void', close, fd],
-                                    [ret, ['if', ['!=', ok, 0], [true], [nil]]]
+                                    [ret, ['if', ['!=', ok, 0], ['$alien:sym:true'], [nil]]]
                                 ]
                             ]
                         ]
@@ -3599,7 +3599,7 @@ xa_air_rt_w1s_unix_routines_part_04() ->
                     [[fd, i64, [call, "rt_w1s_ux_fd_get", [sar, hw, 3], 1]]],
                     ['if', ['<', fd, 0], [ret, [nil]]],
                     ['sys-void', close, fd],
-                    [ret, [true]]
+                    [ret, ['$alien:sym:true']]
                 ]
             ]
         ],
@@ -4183,7 +4183,7 @@ xa_air_rt_w1s_unix_routines_part_08() ->
                                     [store, i64, sp, 0, 0],
                                     [store, i64, sp, 24, ['or', st, 1]],
                                     ['call-void', "rt_w1s_ux_unlock"],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ],
                                 [
                                     'let',
@@ -4191,7 +4191,7 @@ xa_air_rt_w1s_unix_routines_part_08() ->
                                     [memset, sp, 0, 64],
                                     ['call-void', "rt_w1s_ux_unlock"],
                                     ['call-void', "rt_w1s_shm_unmap", base, sz, fd1],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ]
                         ]

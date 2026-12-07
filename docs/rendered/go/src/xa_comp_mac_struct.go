@@ -374,6 +374,8 @@ func xaMacHasMatchLoop(stk any) any {
 			args := alTail(expr)
 			if (symbolp(hd) == nil) {
 				return xaMacHasMatchLoop(xaRevPrependSafe(expr, rem))
+			} else if alTruthy(xaStrIn(alStr(hd), "if-some", "when-some", "if-match", "when-match")) {
+				return true
 			} else {
 				__xar_case_k := hd
 				switch __xar_case_k {
@@ -1794,7 +1796,7 @@ func xaMacDataBuildVmetaIn(tname any, vars any, base any, idx any, acc any, racc
 			panic(alCat("Data error: invalid variant spec in ", tname))
 		} else {
 			vname := func() any { if symbolp(v) { return stringDowncase(alStr(v)) }; return stringDowncase(alStr(alHead(v))) }()
-			if (alEqual(vname, "nil") || alEqual(vname, "t") || alEqual(vname, "_")) {
+			if alTruthy(xaStrIn(vname, "nil", "t", "_", "record", ":")) {
 				panic(alCat("Data error: reserved variant name ", vname))
 			} else {
 				fspecs := func() any { if pairp(v) { return alTail(v) }; return nil }()

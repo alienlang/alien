@@ -571,22 +571,23 @@ export function xaeRecvMatchFirstArmD(pcls: unknown, msg: unknown, menv: unknown
     if ((res === null)) {
       return xaeRecvMatchFirstArmD(tail(pcls), msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d);
     } else {
+      const [alenv, ng0] = xaeT18FinishArmD(tail(res), lenv, genv, d);
       const mg = (
-        ((xaeGenvHotRedef(genv) === 0n) && al_truthy(xaeLenvHasHotBiP(tail(res), lenv)))
-          ? mapPut(genv, 16n, 1n)
-          : genv
+        ((xaeGenvHotRedef(ng0) === 0n) && al_truthy(xaeLenvHasHotBiP(alenv, lenv)))
+          ? mapPut(ng0, 16n, 1n)
+          : ng0
       );
       if ((!al_truthy(hasg))) {
-        return [cons(tail(res), body), mg, skRev, q, null, q0ok];
+        return [cons(alenv, body), mg, skRev, q, null, q0ok];
       } else {
         const saved = xaeRevAppend(skRev, cons(menv, q));
         __xa_recv_stash_put(saved);
-        const [gv, ng] = xaeEvalNtD(guard, tail(res), mg, d);
+        const [gv, ng] = xaeEvalNtD(guard, alenv, mg, d);
         const post = __xa_recv_stash_take();
         const nq0ok = (al_eq(post, saved) ? q0ok : null);
         const [nsk, nq, stolen] = xaeRecvReconcile(post, saved, menv, skRev, q);
         if (al_truthy(gv)) {
-          return [cons(tail(res), body), ng, nsk, nq, stolen, nq0ok];
+          return [cons(alenv, body), ng, nsk, nq, stolen, nq0ok];
         } else if (al_truthy(stolen)) {
           return [null, ng, nsk, nq, true, nq0ok];
         } else {
@@ -1310,9 +1311,10 @@ function xaeEvalMatchD(args: unknown, lenv: unknown, genv: unknown, d: bigint): 
   } else {
     const [scrut, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
     const cls = tail(args);
-    const isAdt = xaeIsAdtMatchP(cls, xaeGenvStructs(ng1));
-    xaeValidateMatchClauses(cls, ng1, isAdt);
-    return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, isAdt, d);
+    const smap = xaeGenvStructs(ng1);
+    const mode = (al_truthy(xaeT18TypedMatchP(cls, smap)) ? sym("typed") : xaeIsAdtMatchP(cls, smap));
+    xaeValidateMatchClauses(cls, ng1, mode, xaeT18LenvTpset(lenv));
+    return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, mode, d);
   }
 }
 
@@ -1657,6 +1659,16 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
     {
       return xaeEvalRecvMatchD(args, lenv, genv, d);
     }
+    case sym("if-some"):
+    case sym("when-some"):
+    {
+      return xaeT18EvalSomeD(stringDowncase(al_str(hd)), args, lenv, genv, d);
+    }
+    case sym("if-match"):
+    case sym("when-match"):
+    {
+      return xaeT18EvalIfmatchD(stringDowncase(al_str(hd)), args, lenv, genv, d);
+    }
     case sym("module"):
     {
       return xaeRaise("Module error: module must be at top level");
@@ -1950,62 +1962,74 @@ export function xaeThreadBadHeadP(hn: unknown): unknown {
                       (
                         al_equal(hn, "recv-match") ||
                         (
-                          al_equal(hn, "let") ||
+                          al_equal(hn, "if-some") ||
                           (
-                            al_equal(hn, "let*") ||
+                            al_equal(hn, "when-some") ||
                             (
-                              al_equal(hn, "par-let") ||
+                              al_equal(hn, "if-match") ||
                               (
-                                al_equal(hn, "mv-let") ||
+                                al_equal(hn, "when-match") ||
                                 (
-                                  al_equal(hn, "bind") ||
+                                  al_equal(hn, "let") ||
                                   (
-                                    al_equal(hn, "lambda") ||
+                                    al_equal(hn, "let*") ||
                                     (
-                                      al_equal(hn, "progn") ||
+                                      al_equal(hn, "par-let") ||
                                       (
-                                        al_equal(hn, "and") ||
+                                        al_equal(hn, "mv-let") ||
                                         (
-                                          al_equal(hn, "or") ||
+                                          al_equal(hn, "bind") ||
                                           (
-                                            al_equal(hn, "def") ||
+                                            al_equal(hn, "lambda") ||
                                             (
-                                              al_equal(hn, "defun") ||
+                                              al_equal(hn, "progn") ||
                                               (
-                                                al_equal(hn, "def-") ||
+                                                al_equal(hn, "and") ||
                                                 (
-                                                  al_equal(hn, "defun-local") ||
+                                                  al_equal(hn, "or") ||
                                                   (
-                                                    al_equal(hn, "struct") ||
+                                                    al_equal(hn, "def") ||
                                                     (
-                                                      al_equal(hn, "defstruct") ||
+                                                      al_equal(hn, "defun") ||
                                                       (
-                                                        al_equal(hn, "data") ||
+                                                        al_equal(hn, "def-") ||
                                                         (
-                                                          al_equal(hn, "module") ||
+                                                          al_equal(hn, "defun-local") ||
                                                           (
-                                                            al_equal(hn, "trait") ||
+                                                            al_equal(hn, "struct") ||
                                                             (
-                                                              al_equal(hn, "impl") ||
+                                                              al_equal(hn, "defstruct") ||
                                                               (
-                                                                al_equal(hn, "import") ||
+                                                                al_equal(hn, "data") ||
                                                                 (
-                                                                  al_equal(hn, "export") ||
+                                                                  al_equal(hn, "module") ||
                                                                   (
-                                                                    al_equal(hn, "setq") ||
+                                                                    al_equal(hn, "trait") ||
                                                                     (
-                                                                      al_equal(hn, "defvar") ||
+                                                                      al_equal(hn, "impl") ||
                                                                       (
-                                                                        al_equal(hn, "while") ||
+                                                                        al_equal(hn, "import") ||
                                                                         (
-                                                                          al_equal(hn, "with-arena") ||
+                                                                          al_equal(hn, "export") ||
                                                                           (
-                                                                            al_equal(hn, "catch-return") ||
+                                                                            al_equal(hn, "setq") ||
                                                                             (
-                                                                              al_equal(hn, "return-val") ||
+                                                                              al_equal(hn, "defvar") ||
                                                                               (
-                                                                                al_equal(hn, "values") ||
-                                                                                (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                al_equal(hn, "while") ||
+                                                                                (
+                                                                                  al_equal(hn, "with-arena") ||
+                                                                                  (
+                                                                                    al_equal(hn, "catch-return") ||
+                                                                                    (
+                                                                                      al_equal(hn, "return-val") ||
+                                                                                      (
+                                                                                        al_equal(hn, "values") ||
+                                                                                        (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                      )
+                                                                                    )
+                                                                                  )
+                                                                                )
                                                                               )
                                                                             )
                                                                           )

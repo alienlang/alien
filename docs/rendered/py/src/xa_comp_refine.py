@@ -2588,7 +2588,10 @@ def xa_ref_desugar_if(forms, ifm):
     else:
         bt = xa_ref_build_tabs(forms, ft)
         top = xa_ref_rw_top(forms, nth(0, bt), nth(1, bt), None)
-        return xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None))
+        return xa_mpat_ref_mark(
+            xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None)),
+            nth(0, bt)
+        )
 
 # Refinement predicate carried by a field spec `(f T pred)`, or nil for a plain field.
 def xa_ref_field_pred(sp):

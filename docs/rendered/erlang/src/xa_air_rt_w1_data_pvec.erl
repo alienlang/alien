@@ -66,7 +66,15 @@ xa_air_rt_w1d_pvec_part_01() ->
                 'let',
                 [[w, i64, ['val->i64', x]]],
                 ['if', ['!=', ['and', w, 7], 5], [ret, [nil]]],
-                [ret, ['if', ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 136], [true], [nil]]]
+                [
+                    ret,
+                    [
+                        'if',
+                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 136],
+                        ['$alien:sym:true'],
+                        [nil]
+                    ]
+                ]
             ]
         ],
         [
@@ -560,7 +568,15 @@ xa_air_rt_w1d_pvec_part_03() ->
                 'let',
                 [[w, i64, ['val->i64', x]]],
                 ['if', ['!=', ['and', w, 7], 5], [ret, [nil]]],
-                [ret, ['if', ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 56], [true], [nil]]]
+                [
+                    ret,
+                    [
+                        'if',
+                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 56],
+                        ['$alien:sym:true'],
+                        [nil]
+                    ]
+                ]
             ]
         ],
         [
@@ -1763,7 +1779,15 @@ xa_air_rt_w1d_pvec_part_09() ->
                 'let',
                 [[w, i64, ['val->i64', x]]],
                 ['if', ['!=', ['and', w, 7], 5], [ret, [nil]]],
-                [ret, ['if', ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 88], [true], [nil]]]
+                [
+                    ret,
+                    [
+                        'if',
+                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 88],
+                        ['$alien:sym:true'],
+                        [nil]
+                    ]
+                ]
             ]
         ],
         [
@@ -2890,7 +2914,15 @@ xa_air_rt_w1d_pvec_part_14() ->
                 'let',
                 [[w, i64, ['val->i64', x]]],
                 ['if', ['!=', ['and', w, 7], 5], [ret, [nil]]],
-                [ret, ['if', ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 184], [true], [nil]]]
+                [
+                    ret,
+                    [
+                        'if',
+                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 184],
+                        ['$alien:sym:true'],
+                        [nil]
+                    ]
+                ]
             ]
         ],
         [
@@ -3688,7 +3720,15 @@ xa_air_rt_w1d_pvec_part_18() ->
                 'let',
                 [[w, i64, ['val->i64', x]]],
                 ['if', ['!=', ['and', w, 7], 5], [ret, [nil]]],
-                [ret, ['if', ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 248], [true], [nil]]]
+                [
+                    ret,
+                    [
+                        'if',
+                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 248],
+                        ['$alien:sym:true'],
+                        [nil]
+                    ]
+                ]
             ]
         ],
         [

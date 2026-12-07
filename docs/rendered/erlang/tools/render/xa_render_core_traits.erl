@@ -578,7 +578,9 @@ xar_stbl_letstar_tys_loop(Bnds, Stbl) ->
 xar_stbl_let_tys(Stbl, Bnds, IsStar, Lang) ->
     case ((Lang =:= "rust") andalso
         (not (Stbl =:= nil orelse Stbl =:= [])) andalso
-        (maps:is_key("__cur_bounds", Stbl) orelse maps:is_key("__has_traits", Stbl))) of
+        (maps:is_key("__cur_bounds", Stbl) orelse
+            maps:is_key("__has_traits", Stbl) orelse
+            maps:is_key("__xar_t18_rust_scope", Stbl))) of
         true ->
             case al_truthy(IsStar) of
                 true -> xar_stbl_letstar_tys_loop(Bnds, Stbl);

@@ -3168,7 +3168,7 @@ xa_rw_need_loop(Kind, Xs, Stk, Mode) ->
                         end
                     end;
                     false -> case (Kind =:= 3) of
-                        true -> case (is_list(X) andalso X =/= []) of
+                        true -> case ((is_list(X) andalso X =/= []) andalso al_null(xa_mpat_rich_p(al_car(X)))) of
                             true -> xa_rw_need_loop(0, al_cdr(X), xa_rw_need_push(3, Rest, Stk), Mode);
                             false -> true
                         end;

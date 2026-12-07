@@ -1792,10 +1792,11 @@ export function xaGtypEvalDiscardArgs(args: unknown, env: unknown, kstk: unknown
 
 /**
  * `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
- * emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+ * emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
  */
 export function xaGtypMfldSpec(args: unknown): unknown {
   if ((pairp(args) &&
+    (xaMtyMarkerSpec(args) === null) &&
     (head(args) === null) &&
     pairp(tail(args)) &&
     pairp(tail(tail(args))) &&
@@ -1852,7 +1853,9 @@ export function xaGtypEvalMfld(rhs: unknown, spec: unknown, env: unknown, kstk: 
  * preserving parameter static types across contract snapshot wrappers.
  */
 export function xaGtypEvalUniq(args: unknown, env: unknown, kstk: unknown, state: unknown, dyn: unknown): unknown {
-  if (al_truthy(xaGtypMfldSpec(args))) {
+  if (al_truthy(xaMtyMarkerSpec(args))) {
+    return xaMtyEval(xaMtyMarkerSpec(args), args, env, kstk, state, dyn);
+  } else if (al_truthy(xaGtypMfldSpec(args))) {
     return xaGtypEvalMfld(nth(1n, args), xaGtypMfldSpec(args), env, kstk, state, dyn);
   } else if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {
     return xaGtypEval(nth(1n, nth(2n, args)), env, kstk, state, dyn);

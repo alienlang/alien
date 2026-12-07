@@ -2011,9 +2011,10 @@ func xaGtypEvalDiscardArgs(args any, env any, kstk any, state any, dyn any) any 
 }
 
 // `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
-// emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+// emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 func xaGtypMfldSpec(args any) any {
 	if (pairp(args) &&
+		(xaMtyMarkerSpec(args) == nil) &&
 		(alHead(args) == nil) &&
 		pairp(alTail(args)) &&
 		pairp(alTail(alTail(args))) &&
@@ -2068,7 +2069,9 @@ func xaGtypEvalMfld(rhs any, spec any, env any, kstk any, state any, dyn any) an
 // Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 // preserving parameter static types across contract snapshot wrappers.
 func xaGtypEvalUniq(args any, env any, kstk any, state any, dyn any) any {
-	if alTruthy(xaGtypMfldSpec(args)) {
+	if alTruthy(xaMtyMarkerSpec(args)) {
+		return xaMtyEval(xaMtyMarkerSpec(args), args, env, kstk, state, dyn)
+	} else if alTruthy(xaGtypMfldSpec(args)) {
 		return xaGtypEvalMfld(nth(1, args), xaGtypMfldSpec(args), env, kstk, state, dyn)
 	} else if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
 		return xaGtypEval(nth(1, nth(2, args)), env, kstk, state, dyn)

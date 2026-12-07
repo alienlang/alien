@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 217 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 225 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_tr_env_ty/2, xa_tr_env_has_p/2, xa_tr_chk_local/1, xa_tr_params_env/2, xa_tr_pat_env/2, xa_tr_ty_args/2, xa_tr_bind_ty_args/3, xa_tr_vecref_head_p/1, xa_tr_vecref_var/1, xa_tr_case_tag_var/1, xa_tr_case_arm_env/3, xa_tr_name_low/1, xa_tr_rawvar_tys/2, xa_tr_meta_tps/2, xa_tr_add_vtags/5, xa_tr_collect_dmeta/2, xa_tr_rawvar_list/2, xa_tr_collect_dmetas/2, xa_tr_ty_head/1, xa_tr_common_field_ty/4, xa_tr_vtag_field/2, xa_tr_dv_field/3, xa_tr_adt_field_ty/3, xa_tr_unbound_loop/3, xa_tr_inst_ty/3, xa_tr_join_ty/2, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_slot_tys/1, xa_tr_pair_tys/1, xa_tr_lit_idx/1, xa_tr_elem_read_head_p/1, xa_tr_elem_read_ty/2, xa_tr_car_ty/1, xa_tr_cdr_ty/1, xa_tr_list_ty_p/1, xa_tr_all_ty_p/2, xa_tr_uniform_ty/2, xa_tr_builtin_ty/2, xa_tr_rec_ty/3, xa_tr_rec_key/2, xa_tr_rec_read_ty/5, xa_tr_call_ty/5, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify_pairs/3, xa_tr_unify1/4, xa_tr_unify_l/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_idents/4, xa_tr_cp_comps/4, xa_tr_zip_env/3, xa_tr_env_tys/3, xa_tr_has_impl_p/4, xa_tr_has_pimpl_p/4, xa_tr_has_cps_p/4, xa_tr_has_traits_p/4, xa_tr_ty_disp_of/2, xa_tr_chk_one_impl/3, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_cp_member_p/2, xa_tr_free_tps/3, xa_tr_syms/2, xa_tr_eff_syms/2, xa_tr_subst_params/3, xa_tr_spec_owner_loop/2, xa_tr_enqueue/7, xa_tr_sub_of/1, xa_tr_abs_p/1, xa_tr_tv_bound_p/3, xa_tr_subst_binder/2, xa_tr_subst_plist/2, xa_tr_rw_args/7, xa_tr_rw_body/6, xa_tr_rw_bnds/8, xa_tr_rw_cls/8, xa_tr_rw_case_cls/7, xa_tr_rw_match_cls/6, xa_tr_chk_args/6, xa_tr_stub_ptys/4, xa_tr_stub_params/3, xa_tr_stub_tmps/3, xa_tr_stub_caps/1, xa_tr_stub_call/4, xa_tr_binder_syms/2, xa_tr_impl_hit/4, xa_tr_rw_method/6, xa_tr_rw_method_1/6, xa_tr_rw_bmethod/11, xa_tr_chk_conc_supers/4, xa_tr_chk_tv_traits/3, xa_tr_chk_abs_traits/3, xa_tr_chk_abs_loop/4, xa_tr_chk_entail/5, xa_tr_rw_generic/6, xa_tr_ty_open_p/2, xa_tr_ty_open_loop/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_rw_bind/7, xa_tr_rw_uniq/6, xa_tr_rw_form/8, xa_tr_lit_ty/1, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_chk_cparams/3, xa_tr_close_bounds/2, xa_tr_close_bounds_loop/3, xa_tr_push_supers/3, xa_tr_cps_with_supers/3, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_macro_names/2, xa_tr_macro_hit/2, xa_tr_macro_hit_ms/4, xa_tr_chk_macro_set/3, xa_tr_chk_macro_collide/2, xa_tr_chk_unqual_imports/3, xa_tr_chk_collisions/2, xa_tr_split_ret/1, xa_tr_rw_prefs/6, xa_tr_rw_ctrs/7, xa_tr_rw_sig_body/8, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_bounds_of/2, xa_tr_low_list/2, xa_tr_abs_tps/3, xa_tr_make_chk/3, xa_tr_drain/3, xa_tr_rw_top/4, xa_tr_rw_top1/3, xa_tr_last_xat/3, xa_tr_gen_qual_names/2, xa_tr_auth_counts/2, xa_tr_auth_priv/2, xa_tr_own_privs/2, xa_tr_auth_mod_loop/5, xa_tr_auth_mod/3, xa_tr_spec_owner_ks/3, xa_tr_own_ks_cons/3, xa_tr_own_ks/3, xa_tr_pass_b/2, xa_tr_pass_b_x/3, xa_mac_seed_struct_meta/2, xa_mac_seed_data_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_expand_macros_seeded_x/5, xa_expand_seeded_pre_b/3, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_std_forms_sn/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_rev_kids/2, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_same_p/2, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_fe_match_pats_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_fe_scan_rev_forms/4, xa_nvl_apply_tagged/2, xa_prep_forms_opts/3, xa_prep_forms_with/2]).
+-export([xa_tr_env_ty/2, xa_tr_env_has_p/2, xa_tr_chk_local/1, xa_tr_params_env/2, xa_tr_pat_env/2, xa_tr_ty_args/2, xa_tr_bind_ty_args/3, xa_tr_vecref_head_p/1, xa_tr_vecref_var/1, xa_tr_case_tag_var/1, xa_tr_case_arm_env/3, xa_tr_name_low/1, xa_tr_rawvar_tys/2, xa_tr_meta_tps/2, xa_tr_add_vtags/5, xa_tr_collect_dmeta/2, xa_tr_rawvar_list/2, xa_tr_collect_dmetas/2, xa_tr_ty_head/1, xa_tr_common_field_ty/4, xa_tr_vtag_field/2, xa_tr_dv_field/3, xa_tr_adt_field_ty/3, xa_tr_unbound_loop/3, xa_tr_inst_ty/3, xa_tr_join_ty/2, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_slot_tys/1, xa_tr_pair_tys/1, xa_tr_lit_idx/1, xa_tr_elem_read_head_p/1, xa_tr_elem_read_ty/2, xa_tr_car_ty/1, xa_tr_cdr_ty/1, xa_tr_list_ty_p/1, xa_tr_all_ty_p/2, xa_tr_uniform_ty/2, xa_tr_builtin_ty/2, xa_tr_rec_ty/3, xa_tr_rec_key/2, xa_tr_rec_read_ty/5, xa_tr_call_ty/5, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify_pairs/3, xa_tr_unify1/4, xa_tr_unify_l/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_idents/4, xa_tr_cp_comps/4, xa_tr_zip_env/3, xa_tr_env_tys/3, xa_tr_has_impl_p/4, xa_tr_has_pimpl_p/4, xa_tr_has_cps_p/4, xa_tr_has_traits_p/4, xa_tr_ty_disp_of/2, xa_tr_chk_one_impl/3, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_cp_member_p/2, xa_tr_free_tps/3, xa_tr_syms/2, xa_tr_eff_syms/2, xa_tr_subst_params/3, xa_tr_spec_owner_loop/2, xa_tr_enqueue/7, xa_tr_sub_of/1, xa_tr_abs_p/1, xa_tr_tv_bound_p/3, xa_tr_subst_binder/2, xa_tr_subst_plist/2, xa_tr_rw_args/7, xa_tr_rw_body/6, xa_tr_rw_bnds/8, xa_tr_rw_cls/8, xa_tr_rw_case_cls/7, xa_tr_rw_match_cls/6, xa_tr_chk_args/6, xa_tr_stub_ptys/4, xa_tr_stub_params/3, xa_tr_stub_tmps/3, xa_tr_stub_caps/1, xa_tr_stub_call/4, xa_tr_binder_syms/2, xa_tr_impl_hit/4, xa_tr_rw_method/6, xa_tr_rw_method_1/6, xa_tr_rw_bmethod/11, xa_tr_chk_conc_supers/4, xa_tr_chk_tv_traits/3, xa_tr_chk_abs_traits/3, xa_tr_chk_abs_loop/4, xa_tr_chk_entail/5, xa_tr_rw_generic/6, xa_tr_ty_open_p/2, xa_tr_ty_open_loop/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_rw_bind/7, xa_tr_rw_uniq/6, xa_tr_rw_mty_marker/6, xa_tr_mty_ty/3, xa_tr_sdx_ty/2, xa_tr_sdx_path/3, xa_tr_sdx_apply/2, xa_tr_mty_clip/2, xa_tr_field_ty/3, xa_tr_rw_uniq_ann/6, xa_tr_rw_form/8, xa_tr_lit_ty/1, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_chk_cparams/3, xa_tr_close_bounds/2, xa_tr_close_bounds_loop/3, xa_tr_push_supers/3, xa_tr_cps_with_supers/3, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_macro_names/2, xa_tr_macro_hit/2, xa_tr_macro_hit_ms/4, xa_tr_chk_macro_set/3, xa_tr_chk_macro_collide/2, xa_tr_chk_unqual_imports/3, xa_tr_chk_collisions/2, xa_tr_split_ret/1, xa_tr_rw_prefs/6, xa_tr_rw_ctrs/7, xa_tr_rw_sig_body/8, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_bounds_of/2, xa_tr_low_list/2, xa_tr_abs_tps/3, xa_tr_make_chk/3, xa_tr_drain/3, xa_tr_rw_top/4, xa_tr_rw_top1/3, xa_tr_last_xat/3, xa_tr_gen_qual_names/2, xa_tr_auth_counts/2, xa_tr_auth_priv/2, xa_tr_own_privs/2, xa_tr_auth_mod_loop/5, xa_tr_auth_mod/3, xa_tr_spec_owner_ks/3, xa_tr_own_ks_cons/3, xa_tr_own_ks/3, xa_tr_pass_b/2, xa_tr_pass_b_x/3, xa_mac_seed_struct_meta/2, xa_mac_seed_data_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_expand_macros_seeded_x/5, xa_expand_seeded_pre_b/3, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_std_forms_sn/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_rev_kids/2, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_same_p/2, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_fe_match_pats_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_fe_scan_rev_forms/4, xa_nvl_apply_tagged/2, xa_prep_forms_opts/3, xa_prep_forms_with/2]).
 
 %% Returns the recorded gradual type of a local binding, or nil when it is unknown.
 xa_tr_env_ty(Nm, Env) ->
@@ -1694,6 +1694,118 @@ xa_tr_rw_bind(Hd, Args, E, Env, Tps, Ctx, St) ->
 %% Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
 %% associated-type projection it carries, and failing closed if an unresolved projection remains.
 xa_tr_rw_uniq(Hd, Args, Env, Tps, Ctx, St) ->
+    case al_truthy(xa_mty_marker_spec(Args)) of
+        true -> xa_tr_rw_mty_marker(Hd, Args, Env, Tps, Ctx, St);
+        false -> xa_tr_rw_uniq_ann(Hd, Args, Env, Tps, Ctx, St)
+    end.
+
+%% Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
+%% patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+xa_tr_rw_mty_marker(Hd, Args, Env, Tps, Ctx, St) ->
+    Spec = xa_mty_marker_spec(Args),
+    Sub = xa_tr_sub_of(Tps),
+    Nspec = case al_truthy(Sub) of
+        true -> xa_trat_subst_sub(Spec, Sub);
+        false -> Spec
+    end,
+    R = xa_tr_rw_expr(al_nth(1, Args), Env, xa_trmp_want_clear(Tps), Ctx, St),
+    [[Hd, nil, al_nth(0, R), nil, [quote, Nspec]], xa_tr_mty_ty(Nspec, al_nth(1, R), Env), al_nth(2, R)].
+
+%% Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
+%% non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+xa_tr_mty_ty(Spec, Ity, Env) ->
+    Hd = al_str(al_car(Spec)),
+    case (Hd =:= "__xa_mty") of
+        true -> xa_tr_mty_clip(Spec, Ity);
+        false -> case (Hd =:= "__xa_nn") of
+            true -> case (xa_mpat_hn(Ity) =:= "?") of
+                true -> al_nth(1, Ity);
+                false -> Ity
+            end;
+            false -> case (Hd =:= "__xa_msrc") of
+                true -> case (al_pairp(al_cdr(Spec)) andalso al_null(al_cdr(al_cdr(Spec)))) of
+                    true -> xa_tr_sdx_ty(al_nth(1, Spec), Env);
+                    false -> nil
+                end;
+                false -> case (Hd =:= "__xa_many") of
+                    true -> nil;
+                    false -> Ity
+                end
+            end
+        end
+    end.
+
+%% Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
+%% marker path down to the root variable is collected, then applied innermost first.
+xa_tr_sdx_ty(Sdx, Env) ->
+    xa_tr_sdx_path(Sdx, nil, Env).
+
+%% Collects the marker path of a descriptor (innermost step first) and types its root.
+xa_tr_sdx_path(Sdx, Ops, Env) ->
+    Spec = case ((is_list(Sdx) andalso Sdx =/= []) andalso (al_car(Sdx) =:= '__xa_uniq')) of
+        true -> xa_mty_marker_spec(al_cdr(Sdx));
+        false -> nil
+    end,
+    case (is_atom(Sdx) andalso (not (Sdx =:= nil orelse Sdx =:= []))) of
+        true -> xa_tr_sdx_apply(Ops, xa_tr_env_ty(al_str(Sdx), Env));
+        false -> case (Spec =:= nil orelse Spec =:= []) of
+            true -> nil;
+            false -> case (al_str(al_car(Spec)) =:= "__xa_mty") of
+                true -> xa_tr_sdx_path(al_nth(2, Sdx), al_cons(Spec, Ops), Env);
+                false -> case (al_str(al_car(Spec)) =:= "__xa_mfld") of
+                    true -> xa_tr_sdx_path(al_nth(1, Spec), al_cons(Spec, Ops), Env);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Applies collected descriptor steps to a root type.
+xa_tr_sdx_apply(Ops, Ty) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Ty;
+        false -> case (al_str(al_car(al_car(Ops))) =:= "__xa_mty") of
+            true -> xa_tr_sdx_apply(al_cdr(Ops), xa_tr_mty_clip(al_car(Ops), Ty));
+            false -> xa_tr_sdx_apply(
+                al_cdr(Ops),
+                xa_tr_field_ty(Ty, al_str(al_nth(2, al_car(Ops))), al_str(al_nth(3, al_car(Ops))))
+            )
+        end
+    end.
+
+%% Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
+%% `ity` without its `?` once an earlier unguarded arm matched `nil`.
+xa_tr_mty_clip(Spec, Ity) ->
+    case al_null((is_atom(al_nth(1, Spec)) andalso (string:lowercase(al_str(al_nth(1, Spec))) =:= "any"))) of
+        true -> al_nth(1, Spec);
+        false -> case ((xa_mpat_hn(Ity) =:= "?") andalso al_truthy(xa_mpat_member_equal_p(["nil"], al_nth(2, Spec)))) of
+            true -> al_nth(1, Ity);
+            false -> Ity
+        end
+    end.
+
+%% Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+xa_tr_field_ty(Ty, K, Mode) ->
+    case al_truthy(xa_rec_type_p(Ty)) of
+        true -> F = assoc(K, xa_rec_p_fields(xa_rec_parse(Ty))),
+        case (F =:= nil orelse F =:= []) of
+            true -> nil;
+            false -> case ((Mode =:= "opt") andalso al_null(al_nth(1, F))) of
+                true -> ['?', al_nth(2, F)];
+                false -> al_nth(2, F)
+            end
+        end;
+        false -> case ((xa_mpat_hn(Ty) =:= "map") andalso (xa_list_len(Ty) =:= 3)) of
+            true -> case (Mode =:= "opt") of
+                true -> ['?', al_nth(2, Ty)];
+                false -> al_nth(2, Ty)
+            end;
+            false -> nil
+        end
+    end.
+
+%% Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+xa_tr_rw_uniq_ann(Hd, Args, Env, Tps, Ctx, St) ->
     Q0 = xa_nth_safe(2, Args),
     Qq = ((is_list(Q0) andalso Q0 =/= []) andalso
         is_atom(al_car(Q0)) andalso
@@ -3884,7 +3996,11 @@ xa_fe_scan_expr(Stk, Flags) ->
                                                 AlCase_3 when AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 68; AlCase_3 =:= 69; AlCase_3 =:= 70; AlCase_3 =:= 73; AlCase_3 =:= 76; AlCase_3 =:= 77; AlCase_3 =:= 79; AlCase_3 =:= 80; AlCase_3 =:= 81; AlCase_3 =:= 82; AlCase_3 =:= 83; AlCase_3 =:= 85; AlCase_3 =:= 86; AlCase_3 =:= 87 -> xa_fe_scan_expr(Rem, xa_fe_scan_form(Hd, string:lowercase(Raw), Args, nil, nil, Flags));
                                                 AlCase_4 when AlCase_4 =:= 97; AlCase_4 =:= 98; AlCase_4 =:= 99; AlCase_4 =:= 100; AlCase_4 =:= 101; AlCase_4 =:= 102; AlCase_4 =:= 105; AlCase_4 =:= 108; AlCase_4 =:= 109; AlCase_4 =:= 111; AlCase_4 =:= 112; AlCase_4 =:= 113; AlCase_4 =:= 114; AlCase_4 =:= 115; AlCase_4 =:= 117; AlCase_4 =:= 118; AlCase_4 =:= 119 -> case al_truthy(xa_str_has_upper_p(Raw, 1, N_6)) of
                                                     true -> xa_fe_scan_expr(Rem, xa_fe_scan_form(Hd, string:lowercase(Raw), Args, nil, nil, Flags));
-                                                    false -> xa_fe_scan_expr(xa_chk_push_proper_list(Args, Rem), Flags)
+                                                    false ->
+                                                        xa_fe_scan_expr(
+                                                            xa_chk_push_proper_list(Args, Rem),
+                                                            xa_fe_flag_set(Flags, 4, xa_mpat_bform_name_p(Raw))
+                                                        )
                                                 end;
                                                 _ -> xa_fe_scan_expr(xa_chk_push_proper_list(Args, Rem), Flags)
                                             end
@@ -4335,7 +4451,11 @@ xa_fe_scan_loop(Stk, Flags) ->
                                 case ((N_1 > 0) andalso
                                     (not (al_at(Raw, 0) =:= 95)) andalso
                                     al_null(xa_str_has_upper_p(Raw, 0, N_1))) of
-                                    true -> xa_fe_scan_loop(xa_chk_push_proper_exprs(Args, nil, Rem), Flags);
+                                    true ->
+                                        xa_fe_scan_loop(
+                                            xa_chk_push_proper_exprs(Args, nil, Rem),
+                                            xa_fe_flag_set(Flags, 4, xa_mpat_bform_name_p(Raw))
+                                        );
                                     false -> xa_fe_scan_form(Hd, string:lowercase(Raw), Args, Istop, Rem, Flags)
                                 end
                             end;

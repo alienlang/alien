@@ -3449,7 +3449,7 @@ func xarStT12SymVecnRefine(td any) any {
 	)
 }
 
-// Dispatch one numbered self-test case (1..51) in an isolated temp directory for `--st-case` worker subprocesses.
+// Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 func xarStRunOne(idx any, td any) any {
 	__xar_case_k := idx
@@ -3556,6 +3556,8 @@ func xarStRunOne(idx any, td any) any {
 		return xarStSwift(td)
 	case 51:
 		return xarStKotlin(td)
+	case 52:
+		return xarStT18(td)
 	default:
 		return nil
 	}
@@ -3714,6 +3716,7 @@ func xarRunSelfTest() any {
 		argv0 := alHead(sysArgv())
 		selfExe := func() any { if (stringp(argv0) && (stringFind(argv0, "/", 0) >= 0)) { return argv0 }; return "/proc/self/exe" }()
 		order := []any{
+			52,
 			15,
 			46,
 			49,
@@ -3769,7 +3772,7 @@ func xarRunSelfTest() any {
 		pids := xarStSpawnWorkers(self(), selfExe, td, 6, nil)
 		rem, pend, active := xarStDispatchInit(pids, order, 0, map[any]any{})
 		rmap := xarStPoolLoop(rem, pend, 6, map[any]any{}, active)
-		allOk, nskip := xarStCollect(1, 51, td, rmap, true, 0)
+		allOk, nskip := xarStCollect(1, 52, td, rmap, true, 0)
 		ms := xarFormatMs((sysTimeNs() - t0))
 		print(alCat("SUMMARY: ", func() any { if alTruthy(allOk) { return "all checks PASS" }; return "FAIL present" }(), "; SKIP=", alStr(nskip), " optional-tool checks skipped (not counted as PASS)"))
 		xarRmTempDir(td)

@@ -1804,7 +1804,7 @@
       forms
       (let* ((bt (xa-ref-build-tabs forms ft))
              (top (xa-ref-rw-top forms (nth 0 bt) (nth 1 bt) nil)))
-        (xa-ref-ctr-add-helpers (xa-ref-rw-lams top (nth 0 bt) (nth 1 bt) nil))))))
+        (xa-mpat-ref-mark (xa-ref-ctr-add-helpers (xa-ref-rw-lams top (nth 0 bt) (nth 1 bt) nil)) (nth 0 bt))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Generated struct and ADT helpers

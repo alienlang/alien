@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 111 fns, 0 structs | 28 effectful]
 -module(alien_mod).
--export([xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_args_loop_d/5, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_bind_params_loop/5, xae_pack_rest_args_loop/5, xae_pack_rest_args/3, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_dvar_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_user_type_name_clash_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_type_has_top_bang_p/1, xae_fn_eff_sym_shape_p/1, xae_fn_eff_list_shape_p/1, xae_fn_eff_shape_p/1, xae_validate_fn_eff_shape/1, xae_validate_fn_eff_list/2, xae_validate_fn_eff/2, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/3, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_vec_len_max/0, xae_vec_len_index_p/2, xae_vec_len_ok_p/1, xae_typed_vec_head_p/1, xae_typed_vec_pfx/1, xae_vec_len_form_p/3, xae_typed_vec_len_form_p/3, xae_eff_sym_shape_p/1, xae_eff_list_elems_shape_p/1, xae_eff_arg_shape_p/1, xae_eff_list_type_arg_p/2, xae_eff_list_shape_p/1, xae_tparam_is_eff_p/1, xae_eff_type_arg_p/2, xae_validate_targ_pos/7, xae_validate_targ_list_pos/7, xae_validate_targ_list_shape/1, xae_parse_tparams_loop/4, xae_parse_tcon_traits/5, xae_parse_tcon_entry/3, xae_parse_fn_tparams_loop/6, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1]).
+-export([xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_args_loop_d/5, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_bind_params_loop/5, xae_pack_rest_args_loop/5, xae_pack_rest_args/3, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_dvar_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/4, xae_eval_match_clauses_d/6, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_user_type_name_clash_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_type_has_top_bang_p/1, xae_fn_eff_sym_shape_p/1, xae_fn_eff_list_shape_p/1, xae_fn_eff_shape_p/1, xae_validate_fn_eff_shape/1, xae_validate_fn_eff_list/2, xae_validate_fn_eff/2, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/3, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_vec_len_max/0, xae_vec_len_index_p/2, xae_vec_len_ok_p/1, xae_typed_vec_head_p/1, xae_typed_vec_pfx/1, xae_vec_len_form_p/3, xae_typed_vec_len_form_p/3, xae_eff_sym_shape_p/1, xae_eff_list_elems_shape_p/1, xae_eff_arg_shape_p/1, xae_eff_list_type_arg_p/2, xae_eff_list_shape_p/1, xae_tparam_is_eff_p/1, xae_eff_type_arg_p/2, xae_validate_targ_pos/7, xae_validate_targ_list_pos/7, xae_validate_targ_list_shape/1, xae_parse_tparams_loop/4, xae_parse_tcon_traits/5, xae_parse_tcon_entry/3, xae_parse_fn_tparams_loop/6, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1]).
 
 %% Skip the actor-state lookup below both non-tail stack limits.
 % -spec xae_depth_limit_p(integer(), list()) -> boolean().
@@ -1257,7 +1257,13 @@ xae_match_pat(Pat, Val, Lenv, Genv) ->
                                                 end;
                                                 false -> case (Hd =:= 'or') of
                                                     true -> xae_match_or_pats(Pargs, Val, Lenv, Genv);
-                                                    false -> xae_match_constructor(Hd, Pargs, Val, Lenv, Genv)
+                                                    false -> case al_truthy(xae_t18_rec_pat_p(Pat)) of
+                                                        true -> xae_t18_match_record(Pat, Val, Lenv, Genv);
+                                                        false -> case al_truthy(xae_t18_ty_pat_p(Pat)) of
+                                                            true -> xae_t18_match_type(Pat, Val, Lenv, Genv);
+                                                            false -> xae_match_constructor(Hd, Pargs, Val, Lenv, Genv)
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -1325,7 +1331,13 @@ xae_pat_check_dups(Pat, Genv, Seen) ->
                         end;
                         false -> case (Hd =:= 'or') of
                             true -> xae_pat_check_dups_or(Pargs, Genv, Seen, Seen);
-                            false -> xae_pat_check_dups_list(Pargs, Genv, Seen)
+                            false -> case al_truthy(xae_t18_rec_pat_p(Pat)) of
+                                true -> xae_t18_pat_dups_rec(Pat, Genv, Seen);
+                                false -> case al_truthy(xae_t18_ty_pat_p(Pat)) of
+                                    true -> xae_pat_check_dups(al_car(xae_t18_parse_ty_pat(Pat)), Genv, Seen);
+                                    false -> xae_pat_check_dups_list(Pargs, Genv, Seen)
+                                end
+                            end
                         end
                     end
                 end
@@ -1355,12 +1367,21 @@ xae_pat_or_vars(Pat, Genv, Acc) ->
                 true -> Acc;
                 false -> case ((al_car(Pat) =:= quote) orelse (al_car(Pat) =:= '__xa_vec_lit')) of
                     true -> Acc;
-                    false -> case (al_car(Pat) =:= 'or') of
-                        true -> case al_pairp(al_cdr(Pat)) of
-                            true -> xae_pat_or_vars(al_car(al_cdr(Pat)), Genv, Acc);
-                            false -> Acc
-                        end;
-                        false -> xae_pat_or_vars_list(al_cdr(Pat), Genv, Acc)
+                    false -> case al_truthy(xae_t18_rec_pat_p(Pat)) of
+                        true -> xae_t18_pat_or_vars_rec(Pat, Genv, Acc);
+                        false -> case al_truthy(xae_t18_ty_pat_p(Pat)) of
+                            true -> case al_pairp(al_cdr(Pat)) of
+                                true -> xae_pat_or_vars(al_car(al_cdr(Pat)), Genv, Acc);
+                                false -> Acc
+                            end;
+                            false -> case (al_car(Pat) =:= 'or') of
+                                true -> case al_pairp(al_cdr(Pat)) of
+                                    true -> xae_pat_or_vars(al_car(al_cdr(Pat)), Genv, Acc);
+                                    false -> Acc
+                                end;
+                                false -> xae_pat_or_vars_list(al_cdr(Pat), Genv, Acc)
+                            end
+                        end
                     end
                 end
             end
@@ -1403,15 +1424,24 @@ xae_pat_check_ors(Pat, Genv) ->
         true -> true;
         false -> case ((al_car(Pat) =:= quote) orelse (al_car(Pat) =:= '__xa_vec_lit')) of
             true -> true;
-            false -> case (al_car(Pat) =:= 'or') of
-                true ->
-                    case (al_null(al_cdr(Pat)) orelse (xae_proper_list_len_loop(al_cdr(Pat), 0) < 0)) of
-                        true -> xae_raise("Match error: invalid or-pattern");
-                        false -> xae_pat_check_or_alts(al_cdr(al_cdr(Pat)), Genv, xae_pat_or_vars(al_car(al_cdr(Pat)), Genv, #{}))
-                    end;
-                false -> true
-            end,
-            xae_pat_check_ors_list(al_cdr(Pat), Genv)
+            false -> case al_truthy(xae_t18_ty_pat_p(Pat)) of
+                true -> case al_pairp(al_cdr(Pat)) of
+                    true -> xae_pat_check_ors(al_car(al_cdr(Pat)), Genv);
+                    false -> true
+                end;
+                false -> case al_truthy(xae_t18_rec_pat_p(Pat)) of
+                    true -> xae_pat_check_ors_list(al_cdr(xae_t18_rec_extract_items(al_cdr(Pat), nil, nil)), Genv);
+                    false -> case (al_car(Pat) =:= 'or') of
+                        true ->
+                            case (al_null(al_cdr(Pat)) orelse (xae_proper_list_len_loop(al_cdr(Pat), 0) < 0)) of
+                                true -> xae_raise("Match error: invalid or-pattern");
+                                false -> xae_pat_check_or_alts(al_cdr(al_cdr(Pat)), Genv, xae_pat_or_vars(al_car(al_cdr(Pat)), Genv, #{}))
+                            end;
+                        false -> true
+                    end,
+                    xae_pat_check_ors_list(al_cdr(Pat), Genv)
+                end
+            end
         end
     end.
 
@@ -1446,23 +1476,24 @@ xae_split_match_clause(Cl) ->
             end
     end.
 
-%% Validates all match arms up front for syntax, duplicate binders, and unreachable arms after ADT wildcards.
-xae_validate_match_clauses(Cls, Genv, IsAdt) ->
+%% Validates all match arms up front for syntax, duplicate binders, T18 patterns, and unreachable arms after ADT wildcards.
+xae_validate_match_clauses(Cls, Genv, IsAdt, Tpset) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> true;
         false -> case (not (is_list(Cls) andalso Cls =/= [])) of
             true -> xae_raise("Malformed match clauses");
             false -> Sc = xae_split_match_clause(al_car(Cls)),
             Pat = al_at(Sc, 0),
-            Npat = xae_norm_top_pat(Pat, IsAdt),
+            Npat = xae_norm_top_pat(Pat, (IsAdt =:= true)),
             xae_pat_check_dups(Npat, Genv, #{}),
             xae_pat_check_ors(Npat, Genv),
-            case (al_truthy(IsAdt) andalso
+            xae_t18_validate_pat_rt(Npat, xae_genv_structs(Genv), Tpset, nil),
+            case ((IsAdt =:= true) andalso
                 (not al_truthy(al_at(Sc, 1))) andalso
                 (Npat =:= '_') andalso
                 al_pairp(al_cdr(Cls))) of
                 true -> xae_raise("Match error: unreachable arm after wildcard");
-                false -> xae_validate_match_clauses(al_cdr(Cls), Genv, IsAdt)
+                false -> xae_validate_match_clauses(al_cdr(Cls), Genv, IsAdt, Tpset)
             end
         end
     end.
@@ -1483,26 +1514,27 @@ xae_eval_match_clauses_d(Scrut, Cls, Lenv, Genv, IsAdt, D) ->
             Hasg = al_at(Sc, 1),
             Guard = al_at(Sc, 2),
             Body = al_at(Sc, 3),
-            Res = xae_match_pat(xae_norm_top_pat(Pat, IsAdt), Scrut, Lenv, Genv),
+            Res = xae_match_pat(xae_norm_top_pat(Pat, (IsAdt =:= true)), Scrut, Lenv, Genv),
             case (Res =:= nil orelse Res =:= []) of
                 true -> xae_eval_match_clauses_d(Scrut, al_cdr(Cls), Lenv, Genv, IsAdt, D);
-                false -> Mg = case ((xae_genv_hot_redef(Genv) =:= 0) andalso al_truthy(xae_lenv_has_hot_bi_p(al_cdr(Res), Lenv))) of
-                    true -> al_put(Genv, 16, 1);
-                    false -> Genv
+                false -> {values, Alenv, Ng0} = xae_t18_finish_arm_d(al_cdr(Res), Lenv, Genv, D),
+                Mg = case ((xae_genv_hot_redef(Ng0) =:= 0) andalso al_truthy(xae_lenv_has_hot_bi_p(Alenv, Lenv))) of
+                    true -> al_put(Ng0, 16, 1);
+                    false -> Ng0
                 end,
                 case (not al_truthy(Hasg)) of
                     true ->
                         case (Body =:= nil orelse Body =:= []) of
                             true -> {values, nil, Mg};
-                            false -> xae_eval_seq_d(Body, al_cdr(Res), Mg, D)
+                            false -> xae_eval_seq_d(Body, Alenv, Mg, D)
                         end;
                     false ->
-                        {values, Gv, Ng} = xae_eval_nt_d(Guard, al_cdr(Res), Mg, D),
+                        {values, Gv, Ng} = xae_eval_nt_d(Guard, Alenv, Mg, D),
                         case al_truthy(Gv) of
                             true ->
                                 case (Body =:= nil orelse Body =:= []) of
                                     true -> {values, nil, Ng};
-                                    false -> xae_eval_seq_d(Body, al_cdr(Res), Ng, D)
+                                    false -> xae_eval_seq_d(Body, Alenv, Ng, D)
                                 end;
                             false -> xae_eval_match_clauses_d(Scrut, al_cdr(Cls), Lenv, Ng, IsAdt, D)
                         end

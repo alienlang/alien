@@ -41,9 +41,12 @@ xae_run_suite_by_name(Nm) ->
                                                                         true -> xae_test_t12();
                                                                         false -> case (Nm =:= "t15") of
                                                                             true -> xae_test_t15();
-                                                                            false -> case (Nm =:= "parity") of
-                                                                                true -> xae_test_parity();
-                                                                                false -> nil
+                                                                            false -> case (Nm =:= "t18") of
+                                                                                true -> xae_test_t18();
+                                                                                false -> case (Nm =:= "parity") of
+                                                                                    true -> xae_test_parity();
+                                                                                    false -> nil
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -2964,7 +2967,7 @@ xae_run_all_suites(Suites, Passed, Failed) ->
             end
     end.
 
-%% Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+%% Runs all 20 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_run_self_test() -> integer().
 xae_run_self_test() ->
@@ -2988,6 +2991,7 @@ xae_run_self_test() ->
             "t11",
             "t12",
             "t15",
+            "t18",
             "parity"
         ],
         nil,

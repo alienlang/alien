@@ -2415,35 +2415,38 @@ xar_cpp_render_cond(Expr, Env, Stbl) ->
         false -> nil
     end,
     N = xar_proper_list_len(Args),
-    case (Expr =:= nil orelse Expr =:= []) of
-        true -> "false";
-        false -> case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
-            true -> ("(!" ++ xar_cpp_wrap_recv(xar_cpp_render_cond(al_car(Args), Env, Stbl)) ++ ")");
-            false -> case ((not al_truthy(Local)) andalso (Hn =:= "and") andalso (N =:= 0)) of
-                true -> "true";
-                false -> case ((not al_truthy(Local)) andalso (Hn =:= "or") andalso (N =:= 0)) of
-                    true -> "false";
-                    false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N =:= 1)) of
-                        true -> xar_cpp_render_cond(al_car(Args), Env, Stbl);
-                        false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
-                            true -> xar_fmt_bin_chain(
-                                xar_cpp_render_cond_list(Args, Env, Stbl, nil),
-                                case (Hn =:= "and") of
-                                    true -> "&&";
-                                    false -> "||"
-                                end,
-                                "  ",
-                                92
-                            );
-                            false -> S = xar_cpp_render_expr(Expr, Env, Stbl),
-                            case (al_truthy(xar_cpp_static_bool_p(Expr, Env, Stbl)) orelse
-                                (is_atom(Expr) andalso
-                                    (not (Stbl =:= nil orelse Stbl =:= [])) andalso
-                                    (maps:get(("__cpp_ltype_" ++ S), Stbl, nil) =:= "bool"))) of
-                                true -> S;
-                                false -> case al_truthy(xar_cpp_expr_is_list_p(Expr, Env, Stbl)) of
-                                    true -> ("(!al_list_empty(" ++ S ++ "))");
-                                    false -> ("al_truthy(" ++ S ++ ")")
+    case al_truthy(xar_t18_predicate_p(Expr)) of
+        true -> xar_t18_expr(Expr, Env, Stbl, "cpp");
+        false -> case (Expr =:= nil orelse Expr =:= []) of
+            true -> "false";
+            false -> case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
+                true -> ("(!" ++ xar_cpp_wrap_recv(xar_cpp_render_cond(al_car(Args), Env, Stbl)) ++ ")");
+                false -> case ((not al_truthy(Local)) andalso (Hn =:= "and") andalso (N =:= 0)) of
+                    true -> "true";
+                    false -> case ((not al_truthy(Local)) andalso (Hn =:= "or") andalso (N =:= 0)) of
+                        true -> "false";
+                        false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N =:= 1)) of
+                            true -> xar_cpp_render_cond(al_car(Args), Env, Stbl);
+                            false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
+                                true -> xar_fmt_bin_chain(
+                                    xar_cpp_render_cond_list(Args, Env, Stbl, nil),
+                                    case (Hn =:= "and") of
+                                        true -> "&&";
+                                        false -> "||"
+                                    end,
+                                    "  ",
+                                    92
+                                );
+                                false -> S = xar_cpp_render_expr(Expr, Env, Stbl),
+                                case (al_truthy(xar_cpp_static_bool_p(Expr, Env, Stbl)) orelse
+                                    (is_atom(Expr) andalso
+                                        (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+                                        (maps:get(("__cpp_ltype_" ++ S), Stbl, nil) =:= "bool"))) of
+                                    true -> S;
+                                    false -> case al_truthy(xar_cpp_expr_is_list_p(Expr, Env, Stbl)) of
+                                        true -> ("(!al_list_empty(" ++ S ++ "))");
+                                        false -> ("al_truthy(" ++ S ++ ")")
+                                    end
                                 end
                             end
                         end
@@ -4048,45 +4051,48 @@ xar_cpp_render_builtin_expr(Expr, Env, Stbl) ->
 
 %% Render any Alien expression in value position to a C++20 expression string.
 xar_cpp_render_expr(Expr, Env, Stbl) ->
-    case (Expr =:= nil orelse Expr =:= []) of
-        true -> "nullptr";
-        false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_env_rmap(Env), nil))) of
-            true -> "true";
-            false -> case is_number(Expr) of
-                true -> xar_cpp_int_lit(Expr);
-                false -> case is_float(Expr) of
-                    true -> xar_cpp_f64_lit(Expr);
-                    false -> case is_list(Expr) of
-                        true -> xar_cpp_escape_str(Expr);
-                        false -> case is_atom(Expr) of
-                            true -> Raw = al_str(Expr),
-                            case (al_truthy(xar_cpp_keyword_sym_p(Raw)) andalso al_null(maps:get(Raw, xar_env_rmap(Env), nil))) of
-                                true -> ("al_sym(" ++ xar_cpp_escape_str(Raw) ++ ")");
-                                false -> case (al_null(maps:get(Raw, xar_env_rmap(Env), nil)) andalso
-                                    al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl))) of
-                                    true -> xar_cpp_render_adt_lit(Raw, nil, Env, Stbl);
-                                    false -> xar_cpp_env_lookup(Raw, Env, Stbl)
-                                end
-                            end;
-                            false -> case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
-                                true -> xar_fmt_delim(
-                                    "std::vector<AlVal>{",
-                                    "}",
-                                    xar_cpp_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, nil),
-                                    "  ",
-                                    true,
-                                    88
-                                );
-                                false -> case (is_list(Expr) andalso Expr =/= []) of
-                                    true -> Hd = al_car(Expr),
-                                    case is_atom(Hd) of
-                                        true -> xar_cpp_render_builtin_expr(Expr, Env, Stbl);
-                                        false ->
-                                            F = xar_cpp_wrap_recv(xar_cpp_render_expr(Hd, Env, Stbl)),
-                                            Vals = xar_cpp_render_expr_list(al_cdr(Expr), Env, Stbl, nil),
-                                            (F ++ "(" ++ string_join(Vals, ", ") ++ ")")
-                                    end;
-                                    false -> xar_cpp_escape_str(format_sexp(Expr))
+    case al_truthy(xar_t18_marker_p(Expr)) of
+        true -> xar_t18_expr(Expr, Env, Stbl, "cpp");
+        false -> case (Expr =:= nil orelse Expr =:= []) of
+            true -> "nullptr";
+            false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_env_rmap(Env), nil))) of
+                true -> "true";
+                false -> case is_number(Expr) of
+                    true -> xar_cpp_int_lit(Expr);
+                    false -> case is_float(Expr) of
+                        true -> xar_cpp_f64_lit(Expr);
+                        false -> case is_list(Expr) of
+                            true -> xar_cpp_escape_str(Expr);
+                            false -> case is_atom(Expr) of
+                                true -> Raw = al_str(Expr),
+                                case (al_truthy(xar_cpp_keyword_sym_p(Raw)) andalso al_null(maps:get(Raw, xar_env_rmap(Env), nil))) of
+                                    true -> ("al_sym(" ++ xar_cpp_escape_str(Raw) ++ ")");
+                                    false -> case (al_null(maps:get(Raw, xar_env_rmap(Env), nil)) andalso
+                                        al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl))) of
+                                        true -> xar_cpp_render_adt_lit(Raw, nil, Env, Stbl);
+                                        false -> xar_cpp_env_lookup(Raw, Env, Stbl)
+                                    end
+                                end;
+                                false -> case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
+                                    true -> xar_fmt_delim(
+                                        "std::vector<AlVal>{",
+                                        "}",
+                                        xar_cpp_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, nil),
+                                        "  ",
+                                        true,
+                                        88
+                                    );
+                                    false -> case (is_list(Expr) andalso Expr =/= []) of
+                                        true -> Hd = al_car(Expr),
+                                        case is_atom(Hd) of
+                                            true -> xar_cpp_render_builtin_expr(Expr, Env, Stbl);
+                                            false ->
+                                                F = xar_cpp_wrap_recv(xar_cpp_render_expr(Hd, Env, Stbl)),
+                                                Vals = xar_cpp_render_expr_list(al_cdr(Expr), Env, Stbl, nil),
+                                                (F ++ "(" ++ string_join(Vals, ", ") ++ ")")
+                                        end;
+                                        false -> xar_cpp_escape_str(format_sexp(Expr))
+                                    end
                                 end
                             end
                         end

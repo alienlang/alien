@@ -1,0 +1,1 @@
+COMPILE-ERROR: Match error: record pattern key must be a keyword symbol, got a

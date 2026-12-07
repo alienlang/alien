@@ -3032,7 +3032,7 @@ pub fn xar_st_t12_sym_vecn_refine(td: Val) -> Val {
     )
 }
 
-/// Dispatch one numbered self-test case (1..51) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -3189,6 +3189,9 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
         51 => {
             xar_st_kotlin(td)
         }
+        52 => {
+            xar_st_t18(td)
+        }
         _ => {
             None
         }
@@ -3334,6 +3337,7 @@ pub fn xar_run_self_test() -> Val {
         let argv0 = head(sys_argv());
         let self_exe = (if (stringp(argv0) && (string_find(argv0, "/", 0) >= 0)) { argv0 } else { "/proc/self/exe" });
         let order = vec![
+            52,
             15,
             46,
             49,
@@ -3389,7 +3393,7 @@ pub fn xar_run_self_test() -> Val {
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 51, td, rmap, true, 0);
+        let (all_ok, nskip) = xar_st_collect(1, 52, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
         print(concat("SUMMARY: ", (if al_truthy(&(all_ok)) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);

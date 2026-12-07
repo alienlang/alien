@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -1585,9 +1587,10 @@ def xa_gtyp_eval_discard_args(args, env, kstk, state, dyn):
         )
 
 # `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
-# emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+# emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 def xa_gtyp_mfld_spec(args):
     if (pairp(args) and
+        (xa_mty_marker_spec(args) is None) and
         (head(args) is None) and
         pairp(tail(args)) and
         pairp(tail(tail(args))) and
@@ -1635,7 +1638,9 @@ def xa_gtyp_eval_mfld(rhs, spec, env, kstk, state, dyn):
 # Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 # preserving parameter static types across contract snapshot wrappers.
 def xa_gtyp_eval_uniq(args, env, kstk, state, dyn):
-    if al_truthy(xa_gtyp_mfld_spec(args)):
+    if al_truthy(xa_mty_marker_spec(args)):
+        return xa_mty_eval(xa_mty_marker_spec(args), args, env, kstk, state, dyn)
+    elif al_truthy(xa_gtyp_mfld_spec(args)):
         return xa_gtyp_eval_mfld(nth(1, args), xa_gtyp_mfld_spec(args), env, kstk, state, dyn)
     elif (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
         return xa_gtyp_eval(nth(1, nth(2, args)), env, kstk, state, dyn)

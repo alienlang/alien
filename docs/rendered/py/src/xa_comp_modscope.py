@@ -6,6 +6,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -153,7 +155,7 @@ def xa_mod_uses_clauses(cs, bnd, patp, stk):
                 (
                     stk
                     if (pairp(c) is None)
-                    else xa_mod_uses_push(xa_list_tail_safe(c, 1), (xa_mod_uses_pat_names(xa_mod_pat_vars(head(c)), bnd) if al_truthy(patp) else bnd), stk)
+                    else xa_mod_uses_push(xa_list_tail_safe(c, 1), (xa_mod_uses_pat_names(xa_mod_pat_vars(head(c)), bnd) if al_truthy(patp) else bnd), (xa_mod_uses_push(xa_mpat_dflt_exprs(head(c)), bnd, stk) if al_truthy(patp) else stk))
                 )
         )(head(cs)))
 

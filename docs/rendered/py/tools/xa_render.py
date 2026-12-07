@@ -228,8 +228,8 @@ def xa_cli_main():
             return xar_err(("invalid --st-case index: " + sidx))
         else:
             idx = al_int(sidx)
-            if ((idx < 1) or (idx > 51)):
-                return xar_err(("invalid --st-case index (expected 1..51): " + sidx))
+            if ((idx < 1) or (idx > 52)):
+                return xar_err(("invalid --st-case index (expected 1..52): " + sidx))
             elif al_truthy(xar_st_run_one(idx, nth(2, args))):
                 return 0
             else:
