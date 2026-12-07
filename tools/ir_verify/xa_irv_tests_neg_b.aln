@@ -985,15 +985,16 @@
       (list (list 11 4 56) (list 0 20))
       (xav-amir-catch-ret-tail-seq 2)
       (list (list 0 12) (list 2 0 5 -64) (list 3 0 8 7) (list 9 "rt_type_err")))
-    ;; 428. neon-1 R35 HIGH-2: 'tcb-based loads outside xav-tc-value-off-p load raw (2): gs:[328] sandbox fuel
+    ;; 428. neon-1 R35 HIGH-2: 'tcb-based loads outside xav-tc-value-off-p load raw (2): gs:[328] sandbox fuel (W7-4: the
+    ;;      budget the runtime set, since guest code may now only tick it down)
     (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-raw" "xfn_r35_428" 1 t
       (list 0 "xfn_r35_428")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 328 1)
+      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 328) (list 12 1 1)
       (list 70 2 0) (list 2 0 2 328) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
     ;; 429. ... also via lea [tcb+320] + disp 8
     (xav-amir-neg "air-mir-neg-r35-h2-tcb-320-plus-8-raw" "xfn_r35_429" 1 t
       (list 0 "xfn_r35_429")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 328 1)
+      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 328) (list 12 1 1)
       (list 70 2 0) (list 14 2 2 320) (list 2 0 2 8) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
       (list 21))
     ;; 430. ... and mv-count gs:[216]
@@ -1025,22 +1026,22 @@
       (list 0 "xfn_r35_434")
       (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 2 0) (list 2 0 2 70016)
       (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
-    ;; 435. ... and lock xchg (op 73) on [tcb+328]
+    ;; 435. ... and lock xchg (op 73) on a raw TC word (W7-4: the mv-count [tcb+216]; [tcb+328] is no longer writable)
     (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-xchg" "xfn_r35_435" 1 t
       (list 0 "xfn_r35_435")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 328 1)
-      (list 70 2 0) (list 4 0 7) (list 73 2 328 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
+      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 216 1)
+      (list 70 2 0) (list 4 0 7) (list 73 2 216 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
       (list 21))
-    ;; 436. ... and lock cmpxchg (op 74) on [tcb+328]
+    ;; 436. ... and lock cmpxchg (op 74) on the raw mv-count [tcb+216] (W7-4)
     (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-cmpxchg" "xfn_r35_436" 1 t
       (list 0 "xfn_r35_436")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 328 1)
-      (list 70 2 0) (list 4 0 7) (list 4 1 7) (list 74 2 328 1) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5)
+      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 216 1)
+      (list 70 2 0) (list 4 0 7) (list 4 1 7) (list 74 2 216 1) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5)
       (list 19 5) (list 21))
     ;; 437. ... and header-untag laundering from [tcb+328]
     (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-untag" "xfn_r35_437" 1 t
       (list 0 "xfn_r35_437")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 328 1)
+      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 328) (list 12 1 1)
       (list 70 2 0) (list 2 0 2 328) (list 14 0 0 -1) (list 2 0 0 0) (list 35 0 8) (list 12 0 8) (list 3 5 -16 0)
       (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
     ;; 438. HIGH-2 sibling: catch-record handler pointer [ctop+24] loads raw (2), never "any"
@@ -1048,11 +1049,11 @@
       (list 0 "xfn_r35_438")
       (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 208) (list 2 0 1 24)
       (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
-    ;; 439. HIGH-2 sibling: lock xadd (op 72) on [tcb+328] loads raw (2)
+    ;; 439. HIGH-2 sibling: lock xadd (op 72) on the raw mv-count [tcb+216] loads raw (2) (W7-4)
     (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-xadd" "xfn_r35_439" 1 t
       (list 0 "xfn_r35_439")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 328 1)
-      (list 70 2 0) (list 4 0 0) (list 72 2 328 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
+      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 216 1)
+      (list 70 2 0) (list 4 0 0) (list 72 2 216 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
       (list 21))
     ;; 440. HIGH-2 sibling: op 44 SIB load with frame-derived index loads raw (2)
     (xav-amir-neg "air-mir-neg-r35-h2-sib-fp-idx-r1" "xfn_r35_440" 1 t
@@ -1463,7 +1464,8 @@
       (list 7 "rt_unwind_return") (list 0 30) (list 4 1 0) (list 15 10 "xjtbl_r30_1") (list 44 11 10 1) (list 60 11)
       (list 0 "xjta_r30_1") (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err") (list 0 12) (list 1 11 0) (list 1 0 5)
       (list 59 11) (list 9 "rt_type_err"))
-    ;; 498. ... (C2) a table word loaded through the lea-rip base
+    ;; 498. ... (C2) a table word loaded through the lea-rip base (W7-4: the handlers below only move the delivered word;
+    ;;      calling it is refused by the closure CFI as well)
     (xav-amir-neg-jtbl "air-mir-neg-r30-h2-jtbl-sib-deliver" "xfn_r30_498" 0 t
       '(("xjtbl_r30_2" "xjta_r30_2"))
       (list 0 "xfn_r30_498") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
@@ -1472,14 +1474,14 @@
       (list 3 2 24 0) (list 71 208 2) (list 4 0 7) (list 10 7 0) (list 5 "e" 30) (list 4 1 0) (list 15 10 "xjtbl_r30_2")
       (list 44 7 10 1) (list 7 "rt_unwind_return") (list 0 30) (list 4 1 0) (list 15 10 "xjtbl_r30_2") (list 44 11 10 1)
       (list 60 11) (list 0 "xjta_r30_2") (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err") (list 0 12) (list 4 1 7) (list 4 2 7) (list 4 9 7) (list 1 11 0)
-      (list 1 0 5) (list 59 11) (list 9 "rt_type_err"))
+      (list 1 0 5) (list 1 0 11) (list 9 "rt_type_err"))
     ;; 499. ... (C3) a 16-byte aligned local label passes a fixnum guard but stays a code label
     (xav-amir-neg-segs "air-mir-neg-r30-h2-aligned-llbl-fxguard" "xfn_r30_499" 0 t
       (list (list 0 "xfn_r30_499") (list 18 5) (list 1 5 4) (list 20 0))
       (xav-amir-catch-enter-seq 12 9 11)
       (list (list 15 7 13) (list 13 7 7) (list 5 "ne" 20) (list 7 "rt_unwind_return") (list 0 20))
       (xav-amir-catch-exit-seq)
-      (list (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 1 7) (list 4 2 7) (list 4 7 7) (list 4 9 7) (list 1 11 0) (list 1 0 5) (list 59 11) (list 9 "rt_type_err")
+      (list (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 1 7) (list 4 2 7) (list 4 7 7) (list 4 9 7) (list 1 11 0) (list 1 0 5) (list 1 0 11) (list 9 "rt_type_err")
        (list 51) (list 0 13) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err")))
     ;; 500. ... (C4) through the inline 11-instruction h.catch-ret tail (k = 2)
     (xav-amir-neg-segs "air-mir-neg-r30-h2-aligned-llbl-inline-tail" "xfn_r30_500" 0 t
@@ -1489,7 +1491,7 @@
        (list 5 "e" "rt_unwind_return") (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10) (list 2 10 9 0)
        (list 71 208 10) (list 2 5 9 8) (list 2 4 9 16) (list 2 11 9 24) (list 1 0 7) (list 60 11) (list 0 20))
       (xav-amir-catch-exit-seq)
-      (list (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 1 7) (list 4 2 7) (list 4 7 7) (list 4 9 7) (list 1 11 0) (list 1 0 5) (list 59 11) (list 9 "rt_type_err")
+      (list (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 1 7) (list 4 2 7) (list 4 7 7) (list 4 9 7) (list 1 11 0) (list 1 0 5) (list 1 0 11) (list 9 "rt_type_err")
        (list 51) (list 0 13) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err")))
     ;; 501. ... (C6) a table word rooted by the handler as a GC value
     (xav-amir-neg-jtbl "air-mir-neg-r30-h2-jtbl-rrip-deliver-r1" "xfn_r30_501" 1 t
@@ -1529,11 +1531,11 @@
       (list 0 "xfn_r30_506") (list 18 5) (list 1 5 4) (list 20 0) (list 4 1 0) (list 15 10 "xjtbl_r30_d1")
       (list 44 0 10 1) (list 9 "rt_val_to_raw_i64") (list 60 0) (list 0 "xjta_r30_d1") (list 4 0 7) (list 1 4 5)
       (list 19 5) (list 21))
-    ;; 507. ... (D2) through call-r
+    ;; 507. ... (D2) through call-r (W7-4: to an exact function entry, a legal indirect call target)
     (xav-amir-neg-jtbl "air-mir-neg-r30-h4-jtbl-callr-clobber" "xfn_r30_507" 0 t
       '(("xjtbl_r30_d2" "xjta_r30_d2"))
       (list 0 "xfn_r30_507") (list 18 5) (list 1 5 4) (list 20 0) (list 4 1 0) (list 15 10 "xjtbl_r30_d2")
-      (list 44 0 10 1) (list 59 7) (list 60 0) (list 0 "xjta_r30_d2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+      (list 44 0 10 1) (list 15 7 "xfn_r30_507") (list 59 7) (list 60 0) (list 0 "xjta_r30_d2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
     ;; 508. ... (D3) a displaced table load reads past the table
     (xav-amir-neg-jtbl "air-mir-neg-r30-h4-jtbl-disp32" "xfn_r30_508" 0 t
       '(("xjtbl_r30_d3" "xjta_r30_d3"))
@@ -2444,6 +2446,290 @@
       (list 1 10 6) (list 36 10 3) (list 1 7 10) (list 37 7 10) (list 1 3 7) (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
 
+;; Negative suite group 40 (W7-4 x86-64 closure CFI: forged indirect targets, closures and laundering channels).
+(def- xav-air-neg-group-40 () -> list
+  (list
+    ;; 694. jmp-r to an integer constant
+    (xav-amir-neg "air-mir-neg-w7-jmpr-const" "xfn_w7c_1" 0 t
+      (list 0 "xfn_w7c_1") (list 4 11 4198400) (list 60 11))
+    ;; 695. call-r to an integer constant
+    (xav-amir-neg "air-mir-neg-w7-callr-const" "xfn_w7c_2" 0 t
+      (list 0 "xfn_w7c_2") (list 18 5) (list 1 5 4) (list 20 0) (list 4 11 4198400) (list 59 11) (list 1 4 5)
+      (list 19 5) (list 21))
+    ;; 696. rt_call_clo with a forged tag-4 constant in rdi
+    (xav-amir-neg "air-mir-neg-w7-callclo-const" "xfn_w7c_3" 0 t
+      (list 0 "xfn_w7c_3") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 4 7 4198404) (list 4 6 0)
+      (list 4 2 0) (list 9 "rt_call_clo") (list 1 4 5) (list 19 5) (list 21))
+    ;; 697. tail jump to rt_call_clo with a forged closure
+    (xav-amir-neg "air-mir-neg-w7-tail-callclo-const" "xfn_w7c_4" 0 t
+      (list 0 "xfn_w7c_4") (list 4 7 4198404) (list 4 6 0) (list 4 2 0) (list 7 "rt_call_clo"))
+    ;; 698. rt_tail_guard to an integer in r11
+    (xav-amir-neg "air-mir-neg-w7-tailguard-const" "xfn_w7c_5" 0 t
+      (list 0 "xfn_w7c_5") (list 4 11 4198400) (list 7 "rt_tail_guard"))
+    ;; 699. rt_alloc_clo around an integer code pointer
+    (xav-amir-neg "air-mir-neg-w7-allocclo-const" "xfn_w7c_6" 0 t
+      (list 0 "xfn_w7c_6") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 4 7 4198400) (list 4 6 0)
+      (list 4 2 1) (list 4 1 7) (list 9 "rt_alloc_clo") (list 1 4 5) (list 19 5) (list 21))
+    ;; 700. a function entry laundered through the heap, offset and jumped to
+    (xav-amir-neg "air-mir-neg-w7-entry-heap-launder" "xfn_w7c_7" 0 t
+      (list 0 "xfn_w7c_7") (list 15 11 "xfn_w7c_7") (list 3 12 0 11) (list 2 11 12 0) (list 11 11 5) (list 60 11))
+    ;; 701. rt_b_funcall staging an ALU-forged closure in argv[0]
+    (xav-amir-neg "air-mir-neg-w7-funcall-argv0-alu" "xfn_w7c_8" 1 t
+      (list 0 "xfn_w7c_8") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 11 7 8) (list 3 5 -16 7)
+      (list 4 7 1) (list 14 6 5 -16) (list 9 "rt_b_funcall") (list 1 4 5) (list 19 5) (list 21))
+    ;; 702. a closure object built inline around a forged code word
+    (xav-amir-neg "air-mir-neg-w7-inline-fake-closure" "xfn_w7c_9" 0 t
+      (list 0 "xfn_w7c_9") (list 15 11 "xfn_w7c_9") (list 14 0 12 4) (list 11 12 16) (list 3 0 4 11) (list 14 1 0 -4)
+      (list 13 1 7) (list 5 "ne" ".Lw7x") (list 2 11 0 4) (list 1 10 0) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 703. a parameter plus an offset passes the tag guard
+    (xav-amir-neg "air-mir-neg-w7-param-offset-closure" "xfn_w7c_10" 0 t
+      (list 0 "xfn_w7c_10") (list 23 7 6) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7)
+      (list 2 11 10 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 704. a real code word with a forged environment r10
+    (xav-amir-neg "air-mir-neg-w7-env-not-guarded" "xfn_w7c_11" 0 t
+      (list 0 "xfn_w7c_11") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 2 11 7 4)
+      (list 4 10 4198404) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 705. the arity word [c+12] used as the code word
+    (xav-amir-neg "air-mir-neg-w7-arity-word-target" "xfn_w7c_12" 0 t
+      (list 0 "xfn_w7c_12") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7) (list 2 11 7 12)
+      (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 706. the guarded register rewritten before its code word is loaded
+    (xav-amir-neg "air-mir-neg-w7-guard-then-clobber" "xfn_w7c_13" 0 t
+      (list 0 "xfn_w7c_13") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 11 7 8) (list 1 10 7)
+      (list 2 11 7 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 707. a code word kept in r11 across a call
+    (xav-amir-neg "air-mir-neg-w7-codeword-across-call" "xfn_w7c_14" 0 t
+      (list 0 "xfn_w7c_14") (list 18 5) (list 1 5 4) (list 20 0) (list 14 11 7 -4) (list 13 11 7)
+      (list 5 "ne" ".Lw7x") (list 1 10 7) (list 2 11 7 4) (list 9 "rt_b_cons") (list 59 11) (list 0 ".Lw7x")
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; 708. a tag-4 constant passes the guard
+    (xav-amir-neg "air-mir-neg-w7-tag4-const-guard" "xfn_w7c_15" 0 t
+      (list 0 "xfn_w7c_15") (list 4 7 4198404) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7)
+      (list 2 11 7 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 709. string bytes read through a static object pointer used as a closure
+    (xav-amir-neg "air-mir-neg-w7-static-bytes-closure" "xfn_w7c_16" 0 t
+      (list 0 "xfn_w7c_16") (list 15 6 "xstr_w7c_16") (list 11 6 2) (list 2 7 6 14) (list 14 11 7 -4) (list 13 11 7)
+      (list 5 "ne" ".Lw7x") (list 1 10 7) (list 2 11 7 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 710. a static closure address plus an offset
+    (xav-amir-neg "air-mir-neg-w7-static-closure-offset" "xfn_w7c_17" 0 t
+      (list 0 "xfn_w7c_17") (list 15 7 "xclo_w7c_17") (list 11 7 4) (list 11 7 64) (list 14 11 7 -4) (list 13 11 7)
+      (list 5 "ne" ".Lw7x") (list 1 10 7) (list 2 11 7 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 711. an ALU-forged value laundered through a frame slot
+    (xav-amir-neg "air-mir-neg-w7-frame-slot-launder" "xfn_w7c_18" 1 t
+      (list 0 "xfn_w7c_18") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 11 7 8) (list 3 5 -16 7)
+      (list 2 6 5 -16) (list 14 11 6 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 6) (list 2 11 6 4)
+      (list 1 4 5) (list 19 5) (list 60 11) (list 0 ".Lw7x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 712. an ALU-forged value laundered through push / pop
+    (xav-amir-neg "air-mir-neg-w7-push-pop-launder" "xfn_w7c_19" 0 t
+      (list 0 "xfn_w7c_19") (list 11 7 8) (list 18 7) (list 19 6) (list 14 11 6 -4) (list 13 11 7)
+      (list 5 "ne" ".Lw7x") (list 1 10 6) (list 2 11 6 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 713. an ALU-forged value laundered through an extra-args TC word
+    (xav-amir-neg "air-mir-neg-w7-tc-word-launder" "xfn_w7c_20" 0 t
+      (list 0 "xfn_w7c_20") (list 11 7 8) (list 71 512 7) (list 70 6 512) (list 14 11 6 -4) (list 13 11 7)
+      (list 5 "ne" ".Lw7x") (list 1 10 6) (list 2 11 6 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 714. an ALU-forged value laundered through an XMM register
+    (xav-amir-neg "air-mir-neg-w7-xmm-launder" "xfn_w7c_21" 0 t
+      (list 0 "xfn_w7c_21") (list 11 7 8) (list 79 0 7) (list 80 6 0) (list 14 11 6 -4) (list 13 11 7)
+      (list 5 "ne" ".Lw7x") (list 1 10 6) (list 2 11 6 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 715. a forged constant selected by cmov
+    (xav-amir-neg "air-mir-neg-w7-cmov-forged" "xfn_w7c_22" 0 t
+      (list 0 "xfn_w7c_22") (list 4 0 4198404) (list 10 6 0) (list 76 "e" 7 0) (list 14 11 7 -4) (list 13 11 7)
+      (list 5 "ne" ".Lw7x") (list 1 10 7) (list 2 11 7 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 716. a forged value on one path of a CFG join
+    (xav-amir-neg "air-mir-neg-w7-merge-forged" "xfn_w7c_23" 0 t
+      (list 0 "xfn_w7c_23") (list 10 6 0) (list 5 "e" ".Lw7a") (list 11 7 8) (list 0 ".Lw7a") (list 14 11 7 -4)
+      (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7) (list 2 11 7 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 717. a guarded frame word overwritten with a forged value before its reload
+    (xav-amir-neg "air-mir-neg-w7-slot-guard-then-store" "xfn_w7c_24" 1 t
+      (list 0 "xfn_w7c_24") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7) (list 2 11 5 -16)
+      (list 31 11 7) (list 10 11 4) (list 5 "ne" ".Lw7x") (list 11 6 8) (list 3 5 -16 6) (list 2 10 5 -16)
+      (list 2 11 10 4) (list 59 11) (list 0 ".Lw7x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 718. the and/cmp tag guard of a frame word holding a forged value
+    (xav-amir-neg "air-mir-neg-w7-slot-guard-forged" "xfn_w7c_25" 1 t
+      (list 0 "xfn_w7c_25") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 11 7 8) (list 3 5 -16 7)
+      (list 2 11 5 -16) (list 31 11 7) (list 10 11 4) (list 5 "ne" ".Lw7x") (list 2 10 5 -16) (list 2 11 10 4)
+      (list 59 11) (list 0 ".Lw7x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 719. rt_b_apply staging an ALU-forged function in argv[0]
+    (xav-amir-neg "air-mir-neg-w7-apply-argv0-alu" "xfn_w7c_26" 1 t
+      (list 0 "xfn_w7c_26") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 11 7 8) (list 3 5 -16 7)
+      (list 4 7 1) (list 14 6 5 -16) (list 9 "rt_b_apply") (list 1 4 5) (list 19 5) (list 21))
+    ;; 720. call-r to the rt_b_funcall dispatcher address (no staged-array check)
+    (xav-amir-neg "air-mir-neg-w7-callr-funcall-label" "xfn_w7c_27" 0 t
+      (list 0 "xfn_w7c_27") (list 18 5) (list 1 5 4) (list 20 0) (list 15 11 "rt_b_funcall") (list 59 11)
+      (list 1 4 5) (list 19 5) (list 21))
+    ;; 721. rt_tail_guard to the rt_b_apply dispatcher address
+    (xav-amir-neg "air-mir-neg-w7-tailguard-apply-label" "xfn_w7c_28" 0 t
+      (list 0 "xfn_w7c_28") (list 15 11 "rt_b_apply") (list 4 0 1) (list 7 "rt_tail_guard"))
+    ;; 722. rt_tail_guard through a code word with a forged environment
+    (xav-amir-neg "air-mir-neg-w7-tailguard-env-forged" "xfn_w7c_29" 0 t
+      (list 0 "xfn_w7c_29") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 2 11 7 4) (list 4 10 7)
+      (list 4 0 1) (list 7 "rt_tail_guard") (list 0 ".Lw7x") (list 21))
+    ;; 723. call-r through a word reloaded from the fuel slot
+    (xav-amir-neg "air-mir-neg-w7-callr-tc-word" "xfn_w7c_30" 0 t
+      (list 0 "xfn_w7c_30") (list 18 5) (list 1 5 4) (list 20 0) (list 70 11 328) (list 59 11) (list 1 4 5)
+      (list 19 5) (list 21))
+    ;; 724. a closure read through an absolute constant address (static bytes at a fixed address)
+    (xav-amir-neg "air-mir-neg-w7-abs-const-load" "xfn_w7c_47" 0 t
+      (list 0 "xfn_w7c_47") (list 4 0 4198400) (list 2 7 0 0) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x")
+      (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw7x") (list 21))
+    ;; 725. rt_b_xa_try running a forged thunk
+    (xav-amir-neg "air-mir-neg-w7-xatry-forged-thunk" "xfn_w7c_48" 0 t
+      (list 0 "xfn_w7c_48") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 4 7 4198404)
+      (list 9 "rt_b_xa_try") (list 1 4 5) (list 19 5) (list 21))
+    ;; 726. rt_b_map_fold applying a forged function
+    (xav-amir-neg "air-mir-neg-w7-mapfold-forged-fn" "xfn_w7c_49" 0 t
+      (list 0 "xfn_w7c_49") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 11 7 8) (list 4 6 7)
+      (list 4 2 7) (list 9 "rt_b_map_fold") (list 1 4 5) (list 19 5) (list 21))
+    ;; 727. rt_b_pfold combining with a forged closure in rsi
+    (xav-amir-neg "air-mir-neg-w7-pfold-forged-combine" "xfn_w7c_50" 0 t
+      (list 0 "xfn_w7c_50") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 4 6 4198404) (list 4 2 7)
+      (list 4 1 7) (list 9 "rt_b_pfold") (list 1 4 5) (list 19 5) (list 21))))
+
+;; Negative suite group 41 (W7-4 x86-64 sandbox fuel integrity: only the compiler fuel tick may write gs:[328]).
+(def- xav-air-neg-group-41 () -> list
+  (list
+    ;; 728. the fuel word reset with an immediate
+    (xav-amir-neg "air-mir-neg-w7-fuel-imm-reset" "xfn_w7c_31" 0 t
+      (list 0 "xfn_w7c_31") (list 150 328 1000000) (list 21))
+    ;; 729. the fuel word reset from a constant register
+    (xav-amir-neg "air-mir-neg-w7-fuel-const-reset" "xfn_w7c_32" 0 t
+      (list 0 "xfn_w7c_32") (list 4 11 1000000) (list 71 328 11) (list 21))
+    ;; 730. the fuel word written through the TC base
+    (xav-amir-neg "air-mir-neg-w7-fuel-tcb-store" "xfn_w7c_33" 0 t
+      (list 0 "xfn_w7c_33") (list 70 11 0) (list 4 1 1000000) (list 3 11 328 1) (list 21))
+    ;; 731. lock xadd raising the fuel through the TC base
+    (xav-amir-neg "air-mir-neg-w7-fuel-tcb-xadd" "xfn_w7c_34" 0 t
+      (list 0 "xfn_w7c_34") (list 70 11 0) (list 4 1 1000000) (list 72 11 328 1) (list 21))
+    ;; 732. lock xchg replacing the fuel through the TC base
+    (xav-amir-neg "air-mir-neg-w7-fuel-tcb-xchg" "xfn_w7c_35" 0 t
+      (list 0 "xfn_w7c_35") (list 70 11 0) (list 4 1 1000000) (list 73 11 328 1) (list 21))
+    ;; 733. a byte store into the fuel word's high byte
+    (xav-amir-neg "air-mir-neg-w7-fuel-tcb-byte" "xfn_w7c_36" 0 t
+      (list 0 "xfn_w7c_36") (list 70 11 0) (list 4 1 127) (list 39 11 335 1) (list 21))
+    ;; 734. mov qword [tcb+328], imm
+    (xav-amir-neg "air-mir-neg-w7-fuel-tcb-imm" "xfn_w7c_37" 0 t
+      (list 0 "xfn_w7c_37") (list 70 11 0) (list 142 11 328 1000000) (list 21))
+    ;; 735. the fuel loaded, raised and stored back
+    (xav-amir-neg "air-mir-neg-w7-fuel-increment" "xfn_w7c_38" 0 t
+      (list 0 "xfn_w7c_38") (list 70 11 328) (list 11 11 1000) (list 71 328 11) (list 21))
+    ;; 736. the fuel stored back unchanged (no decrement)
+    (xav-amir-neg "air-mir-neg-w7-fuel-noop-store" "xfn_w7c_39" 0 t
+      (list 0 "xfn_w7c_39") (list 70 11 328) (list 71 328 11) (list 21))
+    ;; 737. a decremented fuel copy kept across a call (the callee ticks the fuel)
+    (xav-amir-neg "air-mir-neg-w7-fuel-stale-across-call" "xfn_w7c_40" 0 t
+      (list 0 "xfn_w7c_40") (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 70 3 328) (list 12 3 1)
+      (list 9 "rt_val_to_raw_i64") (list 71 328 3) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 738. a second fuel copy loaded before a larger decrement was stored
+    (xav-amir-neg "air-mir-neg-w7-fuel-two-copies" "xfn_w7c_41" 0 t
+      (list 0 "xfn_w7c_41") (list 70 1 328) (list 70 2 328) (list 12 1 100) (list 71 328 1)
+      (list 5 "l" "rt_sandbox_fuel_err") (list 12 2 1) (list 71 328 2) (list 5 "l" "rt_sandbox_fuel_err") (list 21))
+    ;; 739. a zero decrement
+    (xav-amir-neg "air-mir-neg-w7-fuel-sub-zero" "xfn_w7c_42" 0 t
+      (list 0 "xfn_w7c_42") (list 70 11 328) (list 12 11 0) (list 71 328 11) (list 21))
+    ;; 740. a negative decrement (an increment)
+    (xav-amir-neg "air-mir-neg-w7-fuel-sub-negative" "xfn_w7c_43" 0 t
+      (list 0 "xfn_w7c_43") (list 70 11 328) (list 12 11 -5) (list 71 328 11) (list 21))
+    ;; 741. a register subtrahend (any amount, negative included)
+    (xav-amir-neg "air-mir-neg-w7-fuel-sub-reg" "xfn_w7c_44" 0 t
+      (list 0 "xfn_w7c_44") (list 70 11 328) (list 4 1 -1000) (list 24 11 1) (list 71 328 11) (list 21))
+    ;; 742. a forged fuel value on one path of a CFG join
+    (xav-amir-neg "air-mir-neg-w7-fuel-merge-forged" "xfn_w7c_45" 0 t
+      (list 0 "xfn_w7c_45") (list 70 11 328) (list 10 7 0) (list 5 "e" ".Lw7a") (list 4 11 99999) (list 0 ".Lw7a")
+      (list 12 11 1) (list 71 328 11) (list 5 "l" "rt_sandbox_fuel_err") (list 21))
+    ;; 743. a lea decrement, not the compiler's fuel tick
+    (xav-amir-neg "air-mir-neg-w7-fuel-lea-dec" "xfn_w7c_46" 0 t
+      (list 0 "xfn_w7c_46") (list 70 11 328) (list 14 11 11 -1) (list 71 328 11) (list 21))
+    ;; 744. a loop subtracting again from a decremented copy (FD -> FD) toward a signed wraparound
+    (xav-amir-neg "air-mir-neg-w7-fuel-fd-loop-wrap" "xfn_w7c_55" 0 t
+      (list 0 "xfn_w7c_55") (list 70 11 328) (list 0 ".Lw7l") (list 12 11 2147483647) (list 10 7 0)
+      (list 5 "ne" ".Lw7l") (list 71 328 11) (list 5 "l" "rt_sandbox_fuel_err") (list 21))
+    ;; 745. two subtractions in one tick (FD -> FD)
+    (xav-amir-neg "air-mir-neg-w7-fuel-double-sub" "xfn_w7c_56" 0 t
+      (list 0 "xfn_w7c_56") (list 70 11 328) (list 12 11 2147483647) (list 12 11 2147483647) (list 71 328 11)
+      (list 5 "l" "rt_sandbox_fuel_err") (list 21))
+    ;; 746. a fuel tick store without its jl trap (fuel may run past zero and wrap)
+    (xav-amir-neg "air-mir-neg-w7-fuel-store-no-trap" "xfn_w7c_57" 0 t
+      (list 0 "xfn_w7c_57") (list 70 11 328) (list 12 11 2147483647) (list 71 328 11) (list 21))
+    ;; 747. the fuel tick trap reads flags another instruction set
+    (xav-amir-neg "air-mir-neg-w7-fuel-trap-flags-clobbered" "xfn_w7c_58" 0 t
+      (list 0 "xfn_w7c_58") (list 70 11 328) (list 12 11 1) (list 71 328 11) (list 11 1 0)
+      (list 5 "l" "rt_sandbox_fuel_err") (list 21))
+    ;; 748. the fuel tick jl goes to a block that is no rt_sandbox_fuel_err stub
+    (xav-amir-neg "air-mir-neg-w7-fuel-trap-bogus-label" "xfn_w7c_59" 0 t
+      (list 0 "xfn_w7c_59") (list 70 11 328) (list 12 11 1) (list 71 328 11) (list 5 "l" ".Lw7n") (list 21)
+      (list 0 ".Lw7n") (list 21))
+    ;; 749. the fuel store does not directly follow the subtraction whose flags the trap reads
+    (xav-amir-neg "air-mir-neg-w7-fuel-sub-not-adjacent" "xfn_w7c_60" 0 t
+      (list 0 "xfn_w7c_60") (list 70 11 328) (list 12 11 1) (list 4 1 0) (list 71 328 11)
+      (list 5 "l" "rt_sandbox_fuel_err") (list 21))
+    ;; 750. the fuel tick is followed by a jle (not the signed-less jl the compiler emits)
+    (xav-amir-neg "air-mir-neg-w7-fuel-trap-not-jl" "xfn_w7c_61" 0 t
+      (list 0 "xfn_w7c_61") (list 70 11 328) (list 12 11 1) (list 71 328 11) (list 5 "le" "rt_sandbox_fuel_err")
+      (list 21))))
+
+;; Negative suite group 42 (W7-4 x86-64 closure environments and catch deliveries: a closure body is entered only with a guarded closure in r10).
+(def- xav-air-neg-group-42 () -> list
+  (list
+    ;; 751. a closure body entered by a direct tail jump with a forged environment in r10
+    (cons "air-mir-neg-w7-env-direct-tail"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_w7c_51" 0 80 t
+            (list
+              (list 0 "xfn_w7c_51") (list 4 10 4198400) (list 7 "xfn_lam_w7c51")))
+          (list "xfn_lam_w7c51" 0 80 t
+            (list
+              (list 0 "xfn_lam_w7c51") (list 2 7 10 36) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7e")
+              (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw7e") (list 21))))))
+    ;; 752. a closure body called directly with an ALU-forged environment
+    (cons "air-mir-neg-w7-env-direct-call"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_w7c_52" 0 80 t
+            (list
+              (list 0 "xfn_w7c_52") (list 18 5) (list 1 5 4) (list 20 0) (list 11 10 64) (list 9 "xfn_lam_w7c52")
+              (list 1 4 5) (list 19 5) (list 21)))
+          (list "xfn_lam_w7c52" 0 80 t
+            (list
+              (list 0 "xfn_lam_w7c52") (list 2 7 10 36) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7e")
+              (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw7e") (list 21))))))
+    ;; 753. rt_tail_guard to a closure body entry with a forged environment
+    (cons "air-mir-neg-w7-env-tailguard-entry"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_w7c_53" 0 80 t
+            (list
+              (list 0 "xfn_w7c_53") (list 4 10 4198400) (list 15 11 "xfn_lam_w7c53") (list 4 0 1)
+              (list 7 "rt_tail_guard")))
+          (list "xfn_lam_w7c53" 0 80 t
+            (list
+              (list 0 "xfn_lam_w7c53") (list 2 7 10 36) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7e")
+              (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw7e") (list 21))))))
+    ;; 754. call-r to a closure body entry address with a forged environment
+    (cons "air-mir-neg-w7-env-callr-entry"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_w7c_54" 0 80 t
+            (list
+              (list 0 "xfn_w7c_54") (list 18 5) (list 1 5 4) (list 20 0) (list 4 10 4198400)
+              (list 15 11 "xfn_lam_w7c54") (list 59 11) (list 1 4 5) (list 19 5) (list 21)))
+          (list "xfn_lam_w7c54" 0 80 t
+            (list
+              (list 0 "xfn_lam_w7c54") (list 2 7 10 36) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7e")
+              (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw7e") (list 21))))))
+    ;; 755. a forged value delivered by `call rt_unwind_return` stays forged in the handler (its closure call is refused)
+    (cons "air-mir-neg-w7-unwind-call-forged"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_w7c_62" 0 80 t
+            (list
+              (list 0 "xfn_w7c_62") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
+              (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth")
+              (list 7 11) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5)
+              (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 23 7 6) (list 9 "rt_unwind_return")
+              (list 0 12) (list 14 11 0 -4) (list 13 11 7) (list 5 "ne" ".Lw7h") (list 4 1 0) (list 4 2 0) (list 4 9 0)
+              (list 1 10 0) (list 2 11 0 4) (list 59 11) (list 0 ".Lw7h") (list 9 "rt_type_err"))))))))
+
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
   (xav-amir-cat-segs
@@ -2456,4 +2742,5 @@
       (xav-air-neg-group-25) (xav-air-neg-group-26) (xav-air-neg-group-27) (xav-air-neg-group-28)
       (xav-air-neg-group-29) (xav-air-neg-group-30) (xav-air-neg-group-31) (xav-air-neg-group-32)
       (xav-air-neg-group-33) (xav-air-neg-group-34) (xav-air-neg-group-35) (xav-air-neg-group-36)
-      (xav-air-neg-group-37) (xav-air-neg-group-38) (xav-air-neg-group-39)) nil))
+      (xav-air-neg-group-37) (xav-air-neg-group-38) (xav-air-neg-group-39) (xav-air-neg-group-40)
+      (xav-air-neg-group-41) (xav-air-neg-group-42)) nil))

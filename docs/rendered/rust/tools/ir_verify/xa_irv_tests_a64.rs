@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 33 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 36 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3487,6 +3487,805 @@ fn xav_a64_neg_vec_cases() -> Vec<Val> {
     ]
 }
 
+/// Negative W7-4 fixtures (W6-A open R3): the sandbox fuel word [x28 + 328] takes only the compiler fuel tick (the
+/// current fuel minus a positive immediate, stored right after its subs-i and right before its b.lt trap), so guest
+/// code can neither reset nor raise its own budget nor run it past zero into a signed wraparound.
+// local
+fn xav_a64_neg_w7_fuel_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w7-fuel-const-reset",
+            None,
+            xav_a64_dump("xfn_w7a1", vec![
+                vec![sym("lbl"), "xfn_w7a1"],
+                vec![sym("movz"), 16, 1000, 0],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-increment",
+            None,
+            xav_a64_dump("xfn_w7a2", vec![
+                vec![sym("lbl"), "xfn_w7a2"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("add-i"), 16, 16, 1000],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-noop-store",
+            None,
+            xav_a64_dump("xfn_w7a3", vec![
+                vec![sym("lbl"), "xfn_w7a3"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-fp-store",
+            None,
+            xav_a64_dump("xfn_w7a4", vec![vec![sym("lbl"), "xfn_w7a4"], vec![sym("str-d"), 0, 28, 328], vec![sym("ret")]]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-two-copies",
+            None,
+            xav_a64_dump("xfn_w7a5", vec![
+                vec![sym("lbl"), "xfn_w7a5"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("ldr-x"), 17, 28, 328],
+                vec![sym("subs-i"), 16, 16, 100],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("subs-i"), 17, 17, 1],
+                vec![sym("str-x"), 17, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-tc-alias-store",
+            None,
+            xav_a64_dump("xfn_w7a6", vec![
+                vec![sym("lbl"), "xfn_w7a6"],
+                vec![sym("add-i"), 1, 28, 328],
+                vec![sym("movz"), 16, 1000, 0],
+                vec![sym("str-x"), 16, 1, 0],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-sub-zero",
+            None,
+            xav_a64_dump("xfn_w7a7", vec![
+                vec![sym("lbl"), "xfn_w7a7"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 0],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-stale-across-bl",
+            None,
+            xav_a64_dump("xfn_w7a8", vec![
+                vec![sym("lbl"), "xfn_w7a8"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-pair-store",
+            None,
+            xav_a64_dump("xfn_w7a9", vec![vec![sym("lbl"), "xfn_w7a9"], vec![sym("stp-off"), 0, 1, 28, 41], vec![sym("ret")]]),
+            "forbidden write to private TC slot [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-merge-forged",
+            None,
+            xav_a64_dump("xfn_w7a10", vec![
+                vec![sym("lbl"), "xfn_w7a10"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("cbz"), 0, ".Lw7f"],
+                vec![sym("movz"), 16, 9, 0],
+                vec![sym("lbl"), ".Lw7f"],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-sub-reg",
+            None,
+            xav_a64_dump("xfn_w7a11", vec![
+                vec![sym("lbl"), "xfn_w7a11"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("sub-r"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328]"
+        ],
+        vec![
+            "a64-neg-w7-fuel-fd-loop-wrap",
+            None,
+            xav_a64_dump("xfn_w7a12", vec![
+                vec![sym("lbl"), "xfn_w7a12"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("lbl"), ".Lw7l"],
+                vec![sym("subs-i"), 16, 16, 4095],
+                vec![sym("cbnz"), 0, ".Lw7l"],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328] written"
+        ],
+        vec![
+            "a64-neg-w7-fuel-store-no-trap",
+            None,
+            xav_a64_dump("xfn_w7a13", vec![
+                vec![sym("lbl"), "xfn_w7a13"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 4095],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("ret")]
+            ]),
+            "not directly followed by the b.lt"
+        ],
+        vec![
+            "a64-neg-w7-fuel-trap-bogus-label",
+            None,
+            xav_a64_dump("xfn_w7a14", vec![
+                vec![sym("lbl"), "xfn_w7a14"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", ".Lw7n"],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lw7n"],
+                vec![sym("ret")]
+            ]),
+            "not directly followed by the b.lt"
+        ],
+        vec![
+            "a64-neg-w7-fuel-sub-not-adjacent",
+            None,
+            xav_a64_dump("xfn_w7a15", vec![
+                vec![sym("lbl"), "xfn_w7a15"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ]),
+            "not directly after the subs-i"
+        ],
+        vec![
+            "a64-neg-w7-fuel-sub-no-flags",
+            None,
+            xav_a64_dump("xfn_w7a16", vec![
+                vec![sym("lbl"), "xfn_w7a16"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("sub-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ]),
+            "sandbox fuel [x28 + 328] written"
+        ],
+        vec![
+            "a64-neg-w7-fuel-trap-not-lt",
+            None,
+            xav_a64_dump("xfn_w7a17", vec![
+                vec![sym("lbl"), "xfn_w7a17"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "le", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ]),
+            "not directly followed by the b.lt"
+        ]
+    ]
+}
+
+/// Negative W7-4 fixtures (closure environments, the AArch64 X8 port): a function that reads x9 on entry (its closure
+/// environment, an inter-procedural summary) is entered by a direct, conditional or rt_tail_guard transfer only with
+/// a guarded closure in x9.
+// local
+fn xav_a64_neg_w7_env_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w7-env-direct-tail",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e20",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_w7e20"], vec![sym("movz"), 9, 4096, 0], vec![sym("b"), "xfn_lam_w7e20"]]
+                    ],
+                    vec![
+                        "xfn_lam_w7e20",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7e20"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("ldur-x"), 16, 0, 4],
+                            vec![sym("blr"), 16],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w7-env-direct-call",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e21",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w7e21"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("add-i"), 9, 0, 64],
+                            vec![sym("bl"), "xfn_lam_w7e21"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_lam_w7e21",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7e21"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("ldur-x"), 16, 0, 4],
+                            vec![sym("blr"), 16],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w7-env-cond-tail",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e22",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w7e22"],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("cbz"), 0, "xfn_lam_w7e22"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_lam_w7e22",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7e22"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("ldur-x"), 16, 0, 4],
+                            vec![sym("blr"), 16],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w7-env-tailguard-entry",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e23",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w7e23"],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("adr-lbl"), 10, "xfn_lam_w7e23"],
+                            vec![sym("movz"), 11, 1, 0],
+                            vec![sym("b"), "rt_tail_guard"]
+                        ]
+                    ],
+                    vec![
+                        "xfn_lam_w7e23",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7e23"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("ldur-x"), 16, 0, 4],
+                            vec![sym("blr"), 16],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "rt_tail_guard target x10"
+        ],
+        vec![
+            "a64-neg-w7-env-forward",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e24",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_w7e24"], vec![sym("movz"), 9, 4096, 0], vec![sym("b"), "xfn_w7e24f"]]
+                    ],
+                    vec![
+                        "xfn_w7e24f",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_w7e24f"], vec![sym("b"), "xfn_lam_w7e24"]]
+                    ],
+                    vec![
+                        "xfn_lam_w7e24",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7e24"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("ldur-x"), 16, 0, 4],
+                            vec![sym("blr"), 16],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w7-env-spill-reload-read",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e25",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_w7e25"], vec![sym("movz"), 9, 4096, 0], vec![sym("b"), "xfn_lam_w7e25"]]
+                    ],
+                    vec![
+                        "xfn_lam_w7e25",
+                        0,
+                        48,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7e25"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w7-env-spill-w-read",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e26",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_w7e26"], vec![sym("movz"), 9, 4096, 0], vec![sym("b"), "xfn_lam_w7e26"]]
+                    ],
+                    vec![
+                        "xfn_lam_w7e26",
+                        0,
+                        48,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7e26"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldur-w"), 0, 29, -16],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w7-env-spill-alias-read",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e27",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_w7e27"], vec![sym("movz"), 9, 4096, 0], vec![sym("b"), "xfn_lam_w7e27"]]
+                    ],
+                    vec![
+                        "xfn_lam_w7e27",
+                        0,
+                        48,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7e27"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("sub-i"), 1, 29, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldr-x"), 0, 1, 0],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w7-env-spill-tailguard",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7e28",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_w7e28"], vec![sym("movz"), 9, 4096, 0], vec![sym("b"), "xfn_w7e28_fwd"]]
+                    ],
+                    vec![
+                        "xfn_w7e28_fwd",
+                        0,
+                        48,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w7e28_fwd"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("adr-lbl"), 10, "xfn_lam_w7e28"],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("movz"), 11, 1, 0],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("b"), "rt_tail_guard"]
+                        ]
+                    ],
+                    vec![
+                        "xfn_lam_w7e28",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_lam_w7e28"], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ]
+    ]
+}
+
+/// Positive W7-4 fixtures: the compiler fuel tick at an entry, at a loop header, through a copy and through an exact
+/// TC pointer copy, and closure bodies entered with a guarded x9 (Tier A and Tier B).
+// local
+fn xav_a64_w7_fuel_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-w7-fuel-entry-tick",
+            true,
+            xav_a64_dump("xfn_w7ap1", vec![
+                vec![sym("lbl"), "xfn_w7ap1"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w7-fuel-loop-tick",
+            true,
+            xav_a64_dump("xfn_w7ap2", vec![
+                vec![sym("lbl"), "xfn_w7ap2"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("lbl"), ".Lw7h"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("add-i"), 0, 0, 8],
+                vec![sym("cmp-i"), 0, 80],
+                vec![sym("bcond"), "lt", ".Lw7h"],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w7-fuel-copy-tick",
+            true,
+            xav_a64_dump("xfn_w7ap3", vec![
+                vec![sym("lbl"), "xfn_w7ap3"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("mov-rr"), 17, 16],
+                vec![sym("subs-i"), 17, 17, 4],
+                vec![sym("str-x"), 17, 28, 328],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w7-fuel-tc-alias-tick",
+            true,
+            xav_a64_dump("xfn_w7ap4", vec![
+                vec![sym("lbl"), "xfn_w7ap4"],
+                vec![sym("add-i"), 1, 28, 320],
+                vec![sym("ldr-x"), 16, 1, 8],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 1, 8],
+                vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w7-env-self-tail",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_lam_w7ap5",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_lam_w7ap5"],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("cbz"), 0, ".Lq"],
+                            vec![sym("b"), "xfn_lam_w7ap5"],
+                            vec![sym("lbl"), ".Lq"],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            "a64-pos-w7-env-guarded-call",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7ap6",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w7ap6"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lq"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "xfn_lam_w7ap6"],
+                            vec![sym("lbl"), ".Lq"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_lam_w7ap6",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_lam_w7ap6"], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            "a64-pos-w7-env-spill-slowpath",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w7ap7",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w7ap7"],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("b"), "xfn_w7ap7_callee"]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w7ap7_callee",
+                        0,
+                        48,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w7ap7_callee"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 32],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("movz"), 0, 24, 0],
+                            vec![sym("bl"), "rt_alloc"],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("movz"), 0, 0, 0],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
 /// Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 fn xav_a64_run_pos_loop(cases: Vec<Val>, rt_a: Vec<Val>, rt_b: Vec<Val>, cnt: i64) -> (bool, i64, Option<String>) {
@@ -3851,7 +4650,13 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                             xav_a64_neg_w6_a6_cases(),
                                             append(
                                                 xav_a64_neg_w6_b_cases(),
-                                                append(xav_a64_neg_w6_catch_cases(), append(xav_a64_neg_w6_review_cases(), xav_a64_neg_vec_cases()))
+                                                append(
+                                                    xav_a64_neg_w6_catch_cases(),
+                                                    append(
+                                                        xav_a64_neg_w6_review_cases(),
+                                                        append(xav_a64_neg_vec_cases(), append(xav_a64_neg_w7_fuel_cases(), xav_a64_neg_w7_env_cases()))
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -3863,7 +4668,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
             )
         )
     );
-    let poss = append(xav_a64_pos_cases(), append(xav_a64_b4_pos_cases(), xav_a64_w6_pos_cases()));
+    let poss = append(
+        xav_a64_pos_cases(),
+        append(xav_a64_b4_pos_cases(), append(xav_a64_w6_pos_cases(), xav_a64_w7_fuel_pos_cases()))
+    );
     let (okp, np, errp) = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0);
     if okp.is_none() {
         vec![None, 0, np, None, errp]

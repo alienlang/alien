@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/8, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_compute_nhr_set/2, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/7, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_root_word_store_err/4]).
+-export([xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/8, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_compute_nhr_set/2, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/7, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
 
 %% True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 %% `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the
@@ -1089,9 +1089,30 @@ xav_amir_mem_info(Ins) ->
 %%  13: cd            (packed call-clobber word, kept out of fp-map so P3's empty-fpm fast paths survive user calls:
 %%                     bits 0..15 the call-clobbered dead GPR mask, bits 16..19 the multi-value publication word
 %%                     `count | 8*bad`, bit 20 the sticky 'clob-spill marker; xav-amir-clob-dead-step)
+%%  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
+%%                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
+%%                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
 % -spec xav_amir_mk_st(integer(), integer(), integer(), integer(), integer(), integer(), xai_rslots_map(), any(), integer(), integer(), xai_fp_map(), xai_int_int_map(), integer(), integer()) -> xai_amir_st().
 xav_amir_mk_st(Rsp, Nslots, Flags, Amask, R12b, Vk, Rslots, Soffs, Aux, Nfx, Fpm, Ubnds, Um, Cd) ->
-    al_vec([Rsp, Nslots, Flags, Amask, R12b, Vk, Rslots, Soffs, Aux, Nfx, Fpm, Ubnds, Um, Cd]).
+    al_vec([
+        Rsp,
+        Nslots,
+        Flags,
+        Amask,
+        R12b,
+        Vk,
+        Rslots,
+        Soffs,
+        Aux,
+        Nfx,
+        Fpm,
+        Ubnds,
+        Um,
+        Cd,
+        4294967295,
+        0,
+        all
+    ]).
 
 %% Call-clobbered dead GPR mask (bits 0..15) of a packed state slot-13 word (xav-amir-mk-st).
 % @macro
@@ -1127,9 +1148,16 @@ end bor ((Ma bor Mb) band 8)),
     end.
 
 %% Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved/fp/ubnd state.
+%% CFI (Section 9d): the parameters are unforged values, rax and r11 (scratch, no parameter) forged, and r10 a guarded
+%% closure (every verified transfer into a function that reads r10 passes one, xav-amir-cfi-env-err).
 % -spec xav_amir_entry_st() -> xai_amir_st().
 xav_amir_entry_st() ->
-    xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, 0).
+    xav_amir_st_cfi(
+        xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, 0),
+        2049,
+        1024,
+        nil
+    ).
 
 %% Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
 % -spec xav_amir_hdr_has_p(integer(), integer()) -> boolean().
@@ -1882,7 +1910,7 @@ xav_amir_soffs_eq_p(A, B) ->
         end
     end.
 
-%% Check structural equality of two 13-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+%% Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 % -spec xav_amir_st_eq_p(xai_amir_st(), xai_amir_st()) -> boolean().
 xav_amir_st_eq_p(S1, S2) ->
     case (S1 =:= S2) of
@@ -1890,31 +1918,43 @@ xav_amir_st_eq_p(S1, S2) ->
         _ ->
             case (al_at(S1, 0) =:= al_at(S2, 0)) of
                 true ->
-                    case (al_at(S1, 1) =:= al_at(S2, 1)) of
+                    case (al_at(S1, 14) =:= al_at(S2, 14)) of
                         true ->
-                            case (al_at(S1, 2) =:= al_at(S2, 2)) of
+                            case (al_at(S1, 15) =:= al_at(S2, 15)) of
                                 true ->
-                                    case (al_at(S1, 3) =:= al_at(S2, 3)) of
+                                    case al_truthy(xav_cfm_eq_p(al_at(S1, 16), al_at(S2, 16))) of
                                         true ->
-                                            case (al_at(S1, 4) =:= al_at(S2, 4)) of
+                                            case (al_at(S1, 1) =:= al_at(S2, 1)) of
                                                 true ->
-                                                    case (al_at(S1, 5) =:= al_at(S2, 5)) of
+                                                    case (al_at(S1, 2) =:= al_at(S2, 2)) of
                                                         true ->
-                                                            case (al_at(S1, 8) =:= al_at(S2, 8)) of
+                                                            case (al_at(S1, 3) =:= al_at(S2, 3)) of
                                                                 true ->
-                                                                    case (al_at(S1, 9) =:= al_at(S2, 9)) of
+                                                                    case (al_at(S1, 4) =:= al_at(S2, 4)) of
                                                                         true ->
-                                                                            case (al_at(S1, 12) =:= al_at(S2, 12)) of
+                                                                            case (al_at(S1, 5) =:= al_at(S2, 5)) of
                                                                                 true ->
-                                                                                    case (al_at(S1, 13) =:= al_at(S2, 13)) of
+                                                                                    case (al_at(S1, 8) =:= al_at(S2, 8)) of
                                                                                         true ->
-                                                                                            case al_truthy(xav_amir_soffs_eq_p(al_at(S1, 7), al_at(S2, 7))) of
+                                                                                            case (al_at(S1, 9) =:= al_at(S2, 9)) of
                                                                                                 true ->
-                                                                                                    case al_truthy(xav_rslots_eq_p(al_at(S1, 6), al_at(S2, 6))) of
+                                                                                                    case (al_at(S1, 12) =:= al_at(S2, 12)) of
                                                                                                         true ->
-                                                                                                            case al_truthy(xav_fpm_eq_p(al_at(S1, 10), al_at(S2, 10))) of
+                                                                                                            case (al_at(S1, 13) =:= al_at(S2, 13)) of
                                                                                                                 true ->
-                                                                                                                    xav_ubnd_eq_p(al_at(S1, 11), al_at(S1, 12), al_at(S2, 11), al_at(S2, 12));
+                                                                                                                    case al_truthy(xav_amir_soffs_eq_p(al_at(S1, 7), al_at(S2, 7))) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(xav_rslots_eq_p(al_at(S1, 6), al_at(S2, 6))) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xav_fpm_eq_p(al_at(S1, 10), al_at(S2, 10))) of
+                                                                                                                                        true ->
+                                                                                                                                            xav_ubnd_eq_p(al_at(S1, 11), al_at(S1, 12), al_at(S2, 11), al_at(S2, 12));
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
                                                                                                                 false -> nil
                                                                                                             end;
                                                                                                         false -> nil
@@ -1997,6 +2037,7 @@ end bsl 16))),
                                 Mfpm = xav_fpm_merge(Fpm1, Fpm2),
                                 Mcd = xav_cd_join(al_at(Old, 13), al_at(New, 13)),
                                 {values, Mub, Mum} = xav_ubnd_merge(al_at(Old, 11), al_at(Old, 12), al_at(New, 11), al_at(New, 12)),
+                                {values, Mca, Mcb, Mcm} = xav_amir_cfi_join(Old, New),
                                 case ((Mns =:= Ns1) andalso
                                     (Mfl =:= Fl1) andalso
                                     (Mam =:= al_at(Old, 3)) andalso
@@ -2008,9 +2049,18 @@ end bsl 16))),
                                     (Mcd =:= al_at(Old, 13)) andalso
                                     (Mrs =:= al_at(Old, 6)) andalso
                                     (Mfpm =:= Fpm1) andalso
-                                    (Mub =:= al_at(Old, 11))) of
+                                    (Mub =:= al_at(Old, 11)) andalso
+                                    (Mca =:= al_at(Old, 14)) andalso
+                                    (Mcb =:= al_at(Old, 15)) andalso
+                                    (Mcm =:= al_at(Old, 16))) of
                                     true -> {values, true, Old};
-                                    false -> {values, true, xav_amir_mk_st(Rsp1, Mns, Mfl, Mam, Mb1, Mvk, Mrs, al_at(Old, 7), Maux, Mnfx, Mfpm, Mub, Mum, Mcd)}
+                                    false ->
+                                        {values, true, xav_amir_st_cfi(
+    xav_amir_mk_st(Rsp1, Mns, Mfl, Mam, Mb1, Mvk, Mrs, al_at(Old, 7), Maux, Mnfx, Mfpm, Mub, Mum, Mcd),
+    Mca,
+    Mcb,
+    Mcm
+)}
                                 end
                             end
                         end
@@ -2767,7 +2817,9 @@ xav_amir_tc_escape_err(Ins, Fpm) ->
 
 %% True when unprivileged MIR store `ins` (through a 'tcb base, or directly with `gs:` op 71/150) may write the
 %% thread-context bytes `[off, off+w)`: mv-count and mv-marker gs:[216..232) (a write there forgets the multi-value
-%% proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328], extra-args gs:[512..8704),
+%% proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328] only as the direct qword `mov` the
+%% fuel tick makes (whose value xav-amir-cfi-sink-err requires to be the current fuel minus a positive immediate, so
+%% guest code can never reset or raise its budget), extra-args gs:[512..8704),
 %% extra-argc gs:[200] only as an immediate qword count in 0..1024 (every collection scans gs:[512 .. 512 + 8*count) as
 %% roots, so a larger count would make it scan the catch records, the arena stack and memory past the TC block), and,
 %% as the direct qword stores of exactly r12 / r13 that `call.ext` makes, the FFI heap pointer and limit gs:[70016] /
@@ -2787,7 +2839,7 @@ xav_tc_writable_p(Ins, Off, W) ->
         end
     end,
     (((Off >= 216) andalso (End =< 264)) orelse
-        ((Off >= 328) andalso (End =< 336)) orelse
+        ((Op =:= 71) andalso (Off =:= 328)) orelse
         ((Off >= 512) andalso (End =< 8704)) orelse
         ((Off =:= 200) andalso
             (W =:= 8) andalso
@@ -3288,8 +3340,8 @@ xav_fpm_call_clobber(Fpm, Mask, R) ->
 
 %% True when GPR `r` of state `st` may be handed to a catch handler as a catch-return value: no frame or TC provenance,
 %% no local code label or exact label address (fpm keys 36, 37: the handler receives it in an unmarked rax, see
-%% xav-amir-handler-st), no call-clobbered dead value (fpm key 57) and a value the handler may root (tagged or any),
-%% never a raw or uninitialized word.
+%% xav-amir-handler-st), no call-clobbered dead value (state slot 13) and a value the handler may root (tagged or any),
+%% never a raw or uninitialized word (a forged word stays forged in the handler, xav-amir-handler-dlv-cfi).
 % -spec xav_amir_deliver_ok_p(xai_amir_st(), integer()) -> boolean().
 xav_amir_deliver_ok_p(St, R) ->
     Fpm = al_at(St, 10),
@@ -3788,7 +3840,7 @@ xav_amir_llbl_escape_err(Ins, PrevIns, Fpm, L2b) ->
 %% Exact-label-address escape check: "", or why `ins` copies an exact label address (fpm key 37) where the verifier
 %% would lose its mark although it tracks the destination: an XMM register, a frame slot (push, or a store whose base
 %% is rbp, rsp or a frame copy, `be` non-nil) or a thread-context word (a direct `gs:` store, or a store through a TC
-%% pointer, `tcbp` non-nil: the fuel and multi-value words take any value and reload unmarked from the code-free
+%% pointer, `tcbp` non-nil: the multi-value words take any value and reload unmarked from the code-free
 %% allowlist), from which a reload or round trip could take arithmetic unmarked (MED-1: `entry + offset`), or a global
 %% (mov-ripr, whose only target, a profiling counter, mov-rrip reloads raw and unmarked). A store to other memory is
 %% allowed (a closure's code pointer) and reloads untracked, like every word read through an untracked pointer
@@ -3846,21 +3898,26 @@ xav_amir_handler_st(S, RspH, Rest) ->
     end,
     Scd = al_at(S, 13),
     Hcd = xav_cd_pack((326 bor (xav_cd_dead(Scd) band ((3585 bxor 65535) band 65535))), 0, Scd),
-    xav_amir_mk_st(
-        RspH,
-        al_at(S, 1),
-        xav_flag_set(xav_flag_set(xav_flag_clr(al_at(S, 2), 14848), 16384), 448),
-        4096,
+    xav_amir_st_cfi(
+        xav_amir_mk_st(
+            RspH,
+            al_at(S, 1),
+            xav_flag_set(xav_flag_set(xav_flag_clr(al_at(S, 2), 14848), 16384), 448),
+            4096,
+            0,
+            xav_vk_set(xav_vk_clobber_mask_loop(al_at(S, 5), 53198, 0), 0, 1),
+            al_at(S, 6),
+            al_at(S, 7),
+            xav_amir_pack_aux(0, 0, 0),
+            (al_at(S, 9) band 4096),
+            F3,
+            #{},
+            0,
+            Hcd
+        ),
+        4294901758,
         0,
-        xav_vk_set(xav_vk_clobber_mask_loop(al_at(S, 5), 53198, 0), 0, 1),
-        al_at(S, 6),
-        al_at(S, 7),
-        xav_amir_pack_aux(0, 0, 0),
-        (al_at(S, 9) band 4096),
-        F3,
-        #{},
-        0,
-        Hcd
+        al_at(S, 16)
     ).
 
 %% Catch edge of throw point `ins` at index `idx`, stepped from `st` to `nst`: when this function's catch stack (fpm key
@@ -3894,21 +3951,24 @@ xav_amir_throw_edge(Ins, St, Nst, TailP, L2b, FnName, Idx, Edges) ->
                     S = case al_truthy(TailP) of
                         true -> Nst;
                         false -> case (al_truthy(Trap) orelse (Op =:= 9) orelse (Op =:= 59)) of
-                            true -> xav_amir_mk_st(
-                                al_at(Nst, 0),
-                                al_at(Nst, 1),
-                                al_at(Nst, 2),
-                                al_at(Nst, 3),
-                                al_at(Nst, 4),
-                                al_at(Nst, 5),
-                                al_at(Nst, 6),
-                                al_at(Nst, 7),
-                                al_at(Nst, 8),
-                                al_at(Nst, 9),
-                                xav_fpm_call_clobber(FpmSt, 4039, 0),
-                                al_at(Nst, 11),
-                                al_at(Nst, 12),
-                                al_at(Nst, 13)
+                            true -> xav_amir_st_cfi_of(
+                                xav_amir_mk_st(
+                                    al_at(Nst, 0),
+                                    al_at(Nst, 1),
+                                    al_at(Nst, 2),
+                                    al_at(Nst, 3),
+                                    al_at(Nst, 4),
+                                    al_at(Nst, 5),
+                                    al_at(Nst, 6),
+                                    al_at(Nst, 7),
+                                    al_at(Nst, 8),
+                                    al_at(Nst, 9),
+                                    xav_fpm_call_clobber(FpmSt, 4039, 0),
+                                    al_at(Nst, 11),
+                                    al_at(Nst, 12),
+                                    al_at(Nst, 13)
+                                ),
+                                Nst
                             );
                             false -> nil
                         end
@@ -3935,11 +3995,50 @@ xav_amir_throw_edge(Ins, St, Nst, TailP, L2b, FnName, Idx, Edges) ->
                                 (SNhi > 0) andalso
                                 (al_cdr(Top) > al_wrap((-8 * al_wrap((SNhi + 2)))))) of
                                 true -> {values, nil, Edges, (FnName ++ "@" ++ al_str(Idx) ++ ": unwind to saved rsp=" ++ al_str(al_cdr(Top)) ++ " above active GC root slots (nhi=" ++ al_str(SNhi) ++ ")")};
-                                false -> {values, true, al_cons(al_cons(maps:get(xav_lbl_key(al_car(Top)), L2b, nil), xav_amir_handler_st(S, al_cdr(Top), al_cdr(Cs))), Edges), ""}
+                                false -> {values, true, al_cons(al_cons(maps:get(xav_lbl_key(al_car(Top)), L2b, nil), xav_amir_handler_dlv_cfi(
+    xav_amir_handler_st(S, al_cdr(Top), al_cdr(Cs)),
+    case al_truthy(TailP) of
+        true -> Nst;
+        false -> St
+    end,
+    TailP,
+    ((not al_truthy(TailP)) andalso (Tgt =:= "rt_unwind_return"))
+)), Edges), ""}
                             end
                         end
                     end
             end
+    end.
+
+%% Handler entry state `hst` (xav-amir-handler-st) for a delivery from throw state `s` of this function (the state
+%% before the transfer: a `call rt_unwind_return` step already clobbers rdi's marks): rax takes the F/S marks of the
+%% delivered rdi (an rt_unwind_return transfer `uw-p`, or the inline catch-ret tail `tail-p`, which
+%% also delivers rdx, rcx and r8 with their own marks), so a forged word never comes back as a clean value.
+% -spec xav_amir_handler_dlv_cfi(xai_amir_st(), xai_amir_st(), boolean(), boolean()) -> xai_amir_st().
+xav_amir_handler_dlv_cfi(Hst, S, TailP, UwP) ->
+    case (not (al_truthy(TailP) orelse al_truthy(UwP))) of
+        true -> Hst;
+        false ->
+            As = al_at(S, 14),
+            A1 = xav_cfa_put(al_at(Hst, 14), 0, xav_cfi_has_p(As, 0, 7), xav_cfi_has_p(As, 16, 7), nil),
+            A2 = case al_truthy(TailP) of
+                true ->
+                    xav_cfa_put(
+                        xav_cfa_put(
+                            xav_cfa_put(A1, 2, xav_cfi_has_p(As, 0, 2), xav_cfi_has_p(As, 16, 2), nil),
+                            1,
+                            xav_cfi_has_p(As, 0, 1),
+                            xav_cfi_has_p(As, 16, 1),
+                            nil
+                        ),
+                        8,
+                        xav_cfi_has_p(As, 0, 8),
+                        xav_cfi_has_p(As, 16, 8),
+                        nil
+                    );
+                false -> A1
+            end,
+            xav_amir_st_cfi(Hst, A2, al_at(Hst, 15), al_at(Hst, 16))
     end.
 
 %% GC-root check of a store of `w` bytes into the thread context at offset `off` (direct gs: or through the exact TC

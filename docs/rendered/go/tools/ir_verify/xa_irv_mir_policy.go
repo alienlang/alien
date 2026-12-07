@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -53,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -470,21 +472,24 @@ func xavUbndMarkEdges(edges XaiEdgeList, tgtBlk int64, r int64, u int64, acc Xai
 				tgtBlk,
 				r,
 				u,
-				alCons(alCons(b, xavAmirMkSt(
-					alAt(st, 0),
-					alAt(st, 1),
-					alAt(st, 2),
-					alAt(st, 3),
-					alAt(st, 4),
-					alAt(st, 5),
-					alAt(st, 6),
-					alAt(st, 7),
-					alAt(st, 8),
-					alAt(st, 9),
-					alAt(st, 10),
-					nub,
-					num,
-					alAt(st, 13),
+				alCons(alCons(b, xavAmirStCfiOf(
+					xavAmirMkSt(
+						alAt(st, 0),
+						alAt(st, 1),
+						alAt(st, 2),
+						alAt(st, 3),
+						alAt(st, 4),
+						alAt(st, 5),
+						alAt(st, 6),
+						alAt(st, 7),
+						alAt(st, 8),
+						alAt(st, 9),
+						alAt(st, 10),
+						nub,
+						num,
+						alAt(st, 13),
+					),
+					st,
 				)), acc),
 			)
 		} else {
@@ -2481,6 +2486,1052 @@ func xavAmirTgClobErr(st XaiAmirSt, imap XaiInstVec, rtTbls []any, fnName string
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": call-clobbered register ", xavRegName(xavFirstBitLoop(bad, 0)), " forwarded through rt_tail_guard to ", func() any { if stringp(tgLbl) { return tgLbl }; return "<dynamic>" }())
 		}
+	}
+}
+
+// True when bit `r` of the 16-bit mask at bit offset `sh` of the packed CFI word `w` is set.
+func xavCfiHasP(w int64, sh int64, r int64) bool {
+	return ((r >= 0) && (r < 16) && (!((alShr(w, sh) & xavBit(r)) == 0)))
+}
+
+// `cfa` word `a` with GPR `d` re-marked: forged `f`, static-derived `s`, exact user entry address `e`.
+func xavCfaPut(a int64, d int64, f bool, s bool, e bool) int64 {
+	bt := xavBit(d)
+	clr := (a & ((bt | (alWrap(alShl(bt, 16)) | alWrap(alShl(bt, 32)))) ^ -1))
+	return (clr | (func() any { if alTruthy(f) { return bt }; return 0 }() | (func() any { if alTruthy(s) { return alWrap(alShl(bt, 16)) }; return 0 }() | func() any { if alTruthy(e) { return alWrap(alShl(bt, 32)) }; return 0 }())))
+}
+
+// `cfb` word `b` with GPR `d` re-marked: guarded closure `g`, closure code word `w`, current fuel `fl`, current fuel
+// minus a positive immediate `fd` (rax..r11 only).
+func xavCfbPut(b int64, d int64, g bool, w bool, fl bool, fd bool) int64 {
+	bt := xavBit(d)
+	bd := func() any { if (d < 12) { return alWrap(alShl(bt, 48)) }; return 0 }()
+	clr := (b & ((bt | (alWrap(alShl(bt, 16)) | (alWrap(alShl(bt, 32)) | bd))) ^ -1))
+	return (clr | (func() any { if alTruthy(g) { return bt }; return 0 }() | (func() any { if alTruthy(w) { return alWrap(alShl(bt, 16)) }; return 0 }() | (func() any { if alTruthy(fl) { return alWrap(alShl(bt, 32)) }; return 0 }() | func() any { if (alTruthy(fd) && (d < 12)) { return bd }; return 0 }()))))
+}
+
+// F/S bits (1 forged, 2 static-derived) of the memory word at key `k` of map `m`: 3 for the fail-closed 'all.
+func xavCfmGet(m any, k int64) int64 {
+	if (m == nil) {
+		return 0
+	} else if alEq(m, alSym("all")) {
+		return 3
+	} else {
+		return alNarrow[int64](alMapGetOr(m, k, 0))
+	}
+}
+
+// Memory map `m` with the word at key `k` set to F/S bits `v`, removed when 0; 'all stays 'all.
+func xavCfmPut(m any, k int64, v int64) any {
+	if alEq(m, alSym("all")) {
+		return m
+	} else if (v == 0) {
+		if (m == nil) {
+			return m
+		} else if (!(alHas(m, k))) {
+			return m
+		} else if (alLen(m) == 1) {
+			return nil
+		} else {
+			return alDel(m, k)
+		}
+	} else if (m == nil) {
+		return alPut(map[any]any{}, k, v)
+	} else if (alMapGetOr(m, k, 0) == v) {
+		return m
+	} else {
+		return alPut(m, k, v)
+	}
+}
+
+// Memory map `m` with every aligned word from key `k` (8-aligned) below `end` marked forged.
+// local
+func xavCfmTaintLoop(m any, k int64, end int64) any {
+	if (k >= end) {
+		return m
+	} else {
+		return xavCfmTaintLoop(xavCfmPut(m, k, ((xavCfmGet(m, k) & 3) | 1)), alWrap((k + 8)), end)
+	}
+}
+
+// Join of two memory maps at a CFG merge: the union of their words, each with the union of its F/S bits; `a`
+// itself when it already covers `b`.
+func xavCfmMerge(a any, b any) any {
+	if alEq(a, b) {
+		return a
+	} else if (alEq(a, alSym("all")) || alEq(b, alSym("all"))) {
+		return alSym("all")
+	} else if (b == nil) {
+		return xavCfmDropG(a, mapKeys(a), a)
+	} else if (a == nil) {
+		return xavCfmDropG(b, mapKeys(b), b)
+	} else {
+		res := xavCfmMergeLoop(mapKeys(a), a, b, xavCfmMergeLoop(mapKeys(b), b, a, a))
+		if (alLen(res) == 0) {
+			return nil
+		} else {
+			return res
+		}
+	}
+}
+
+// Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+// the guarded-closure bit 4 survives only where both sides carry it.
+// local
+func xavCfmMergeLoop(ks []any, b any, o any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		old := alMapGetOr(acc, k, 0)
+		vb := alGet(b, k)
+		v := (((old | vb) & 3) | ((vb & alMapGetOr(o, k, 0)) & 4))
+		return xavCfmMergeLoop(
+			alTail(ks),
+			b,
+			o,
+			func() any {
+				if (v == old) {
+					return acc
+				} else if (v == 0) {
+					return alDel(acc, k)
+				} else {
+					return alPut(acc, k, v)
+				}
+			}(),
+		)
+	}
+}
+
+// Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
+// none carried it.
+// local
+func xavCfmDropG(m0 any, ks []any, m any) any {
+	if (ks == nil) {
+		if (alLen(m) == 0) {
+			return nil
+		} else {
+			return m
+		}
+	} else {
+		v := alGet(m, alHead(ks))
+		return xavCfmDropG(
+			m0,
+			alTail(ks),
+			func() any {
+				if ((v & 4) == 0) {
+					return m
+				} else if (v == 4) {
+					return alDel(m, alHead(ks))
+				} else {
+					return alPut(m, alHead(ks), (v & 3))
+				}
+			}(),
+		)
+	}
+}
+
+// True when the memory maps `a` and `b` mark the same words with the same bits.
+func xavCfmEqP(a any, b any) bool {
+	if alEq(a, b) {
+		return true
+	} else if ((a == nil) || (b == nil) || alEq(a, alSym("all")) || alEq(b, alSym("all"))) {
+		return nil
+	} else if (!(alLen(a) == alLen(b))) {
+		return nil
+	} else {
+		return xavCfmEqLoop(mapKeys(a), a, b)
+	}
+}
+
+// True when every key of `ks` maps to the same bits in `a` and `b`.
+// local
+func xavCfmEqLoop(ks []any, a any, b any) bool {
+	if (ks == nil) {
+		return true
+	} else if (!(alGet(a, alHead(ks)) == alMapGetOr(b, alHead(ks), -1))) {
+		return nil
+	} else {
+		return xavCfmEqLoop(alTail(ks), a, b)
+	}
+}
+
+// State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16), `st` itself when they are unchanged.
+func xavAmirStCfi(st XaiAmirSt, a int64, b int64, m any) XaiAmirSt {
+	if ((alAt(st, 14) == a) && (alAt(st, 15) == b) && alEq(alAt(st, 16), m)) {
+		return st
+	} else {
+		return []any{
+			alAt(st, 0),
+			alAt(st, 1),
+			alAt(st, 2),
+			alAt(st, 3),
+			alAt(st, 4),
+			alAt(st, 5),
+			alAt(st, 6),
+			alAt(st, 7),
+			alAt(st, 8),
+			alAt(st, 9),
+			alAt(st, 10),
+			alAt(st, 11),
+			alAt(st, 12),
+			alAt(st, 13),
+			a,
+			b,
+			m,
+		}
+	}
+}
+
+// State `dst` carrying the CFI slots of `src`.
+func xavAmirStCfiOf(dst XaiAmirSt, src XaiAmirSt) XaiAmirSt {
+	return xavAmirStCfi(dst, alAt(src, 14), alAt(src, 15), alAt(src, 16))
+}
+
+// CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm), F and S by union, the rest by intersection.
+func xavAmirCfiJoin(old XaiAmirSt, new_2 XaiAmirSt) (any, any, any) {
+	a1 := alAt(old, 14)
+	a2 := alAt(new_2, 14)
+	return (((a1 | a2) & 4294967295) | ((a1 & a2) & alWrap(alShl(65535, 32)))), (alAt(old, 15) & alAt(new_2, 15)), xavCfmMerge(alAt(old, 16), alAt(new_2, 16))
+}
+
+// True when GPR `r` of state `st` may hold a real closure if its low 3 bits are the tag 4: not forged, a value kind
+// (tagged or any), no fresh allocation and no frame, thread-context, local code label or label address provenance.
+func xavAmirCfiEligP(st XaiAmirSt, r int64) bool {
+	fpm := alAt(st, 10)
+	k := xavVkGet(alAt(st, 5), r)
+	return ((r >= 0) &&
+		(r < 16) &&
+		(!(r == 4)) &&
+		(!(r == 5)) &&
+		(!(r == 12)) &&
+		(!(r == 13)) &&
+		(!(alTruthy(xavCfiHasP(alAt(st, 14), 0, r)))) &&
+		((k == 1) || (k == 3)) &&
+		((alAt(st, 3) & xavBit(r)) == 0) &&
+		((alLen(fpm) == 0) ||
+			((!(alHas(fpm, r))) &&
+				(!(alHas(fpm, alWrap((r + 16))))) &&
+				(((alMapGetOr(fpm, 36, 0) | alMapGetOr(fpm, 37, 0)) & xavBit(r)) == 0))))
+}
+
+// Memory-map key of the word at `[base+disp]` in state `st`: its entry-rsp-relative frame address, 2^40 plus its
+// thread-context offset through the exact TC base, or nil (heap or other untracked memory, or an unknown offset).
+func xavAmirCfiMemKey(st XaiAmirSt, base int64, disp any) any {
+	fpm := alAt(st, 10)
+	be := xavFpBaseEa(base, alAt(st, 0), xavFlagPm(alAt(st, 2), 1), fpm)
+	p := xavFpmTcProv(fpm, base)
+	if (!(numberp(disp) && (disp >= -1000000000) && (disp <= 1000000000))) {
+		return nil
+	} else if numberp(be) {
+		return alWrap((be + disp))
+	} else if (pairp(p) && alEq(alHead(p), alSym("tcb")) && numberp(alTail(p))) {
+		return alWrap((1099511627776 + alWrap((alTail(p) + disp))))
+	} else {
+		return nil
+	}
+}
+
+// F/S bits of the qword a load of `[base+disp]` reads in state `st`: an aligned frame word or a thread-context value
+// word its memory-map bits (every raw TC word, the fuel included, is forged), a frame or TC address of unknown offset
+// forged, a word read through a static-data-derived base forged (string bytes and constant pools are no values), and
+// any other heap word clean (the memory-trust boundary: words stored to the heap are not tracked).
+func xavAmirCfiLoadBits(st XaiAmirSt, base int64, disp any) int64 {
+	fpm := alAt(st, 10)
+	be := xavFpBaseEa(base, alAt(st, 0), xavFlagPm(alAt(st, 2), 1), fpm)
+	p := xavFpmTcProv(fpm, base)
+	if (!(numberp(disp) && (disp >= -1000000000) && (disp <= 1000000000))) {
+		return 1
+	} else if numberp(be) {
+		ea := alWrap((be + disp))
+		if ((ea & 7) == 0) {
+			return xavCfmGet(alAt(st, 16), ea)
+		} else {
+			return 1
+		}
+	} else if (!(be == nil)) {
+		return 1
+	} else if (!(p == nil)) {
+		if (pairp(p) &&
+			alEq(alHead(p), alSym("tcb")) &&
+			numberp(alTail(p)) &&
+			alTruthy(xavTcValueOffP(alWrap((alTail(p) + disp))))) {
+			return xavCfmGet(alAt(st, 16), alWrap((1099511627776 + alWrap((alTail(p) + disp)))))
+		} else {
+			return 1
+		}
+	} else if alTruthy(xavCfiHasP(alAt(st, 14), 16, base)) {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// True when a qword SIB load `[base + idx*k]` in state `st` may read a forged word: a frame or thread-context base or
+// index (those words are tracked only at exact offsets), or a static-data or constant-derived base (string bytes,
+// constant pools, absolute addresses); the index is an offset, so a constant index into a value stays clean.
+// local
+func xavAmirCfiSibForgedP(st XaiAmirSt, base int64, idx int64) bool {
+	fpm := alAt(st, 10)
+	rsp := alAt(st, 0)
+	framed := xavFlagPm(alAt(st, 2), 1)
+	return ((!(xavFpBaseEa(base, rsp, framed, fpm) == nil)) ||
+		(!(xavFpBaseEa(idx, rsp, framed, fpm) == nil)) ||
+		(!(xavFpmTcProv(fpm, base) == nil)) ||
+		(!(xavFpmTcProv(fpm, idx) == nil)) ||
+		alTruthy(xavCfiHasP(alAt(st, 14), 16, base)))
+}
+
+// F/S bits a qword store records for source GPR `r` in `cfa` word `a`.
+// local
+func xavCfiSrcBits(a int64, r int64) int64 {
+	return (func() any { if alTruthy(xavCfiHasP(a, 0, r)) { return 1 }; return 0 }() | func() any { if alTruthy(xavCfiHasP(a, 16, r)) { return 2 }; return 0 }())
+}
+
+// F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
+// local
+func xavCfiImmBits(imm any) int64 {
+	if (numberp(imm) && (!f64p(imm)) && alEqual(alMod(imm, 8), 4)) {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
+// below mmap_min_addr, so nil, small fixnums and other small constants that merge with pointers stay clean).
+// local
+func xavCfiAbsImmP(imm any) bool {
+	return (numberp(imm) && (!f64p(imm)) && (imm >= 65536))
+}
+
+// Memory map `m` after a store of `w` bytes at key `k` (nil: untracked memory) whose qword F/S bits are `v` (-1 for
+// a partial, XMM or atomic store): an aligned qword records `v`, anything else marks every touched word forged.
+// local
+func xavCfmStore(m any, k any, w int64, v int64) any {
+	if (k == nil) {
+		return m
+	} else if ((w == 8) && (v >= 0) && ((k & 7) == 0)) {
+		return xavCfmPut(m, k, v)
+	} else {
+		return xavCfmTaintLoop(m, (k & -8), alWrap((k + w)))
+	}
+}
+
+// Memory map after `ins` in state `st` (`a` its pre-state `cfa` word): every store into a tracked frame or
+// thread-context word (push, mov, immediate, partial, XMM, atomic, direct gs:) updates it (xav-cfm-store).
+func xavAmirCfiStoreMap(ins []any, st XaiAmirSt, a int64) any {
+	op := alHead(ins)
+	m := alAt(st, 16)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 18:
+		return xavCfmStore(m, alWrap((alAt(st, 0) - 8)), 8, xavCfiSrcBits(a, xavI1(ins)))
+	case 20:
+		return xavCfmStore(m, alWrap((alAt(st, 0) - 8)), 8, xavCfiImmBits(xavI1(ins)))
+	case 3:
+		return xavCfmStore(m, xavAmirCfiMemKey(st, xavI1(ins), xavI2(ins)), 8, xavCfiSrcBits(a, xavI3(ins)))
+	case 142:
+		return xavCfmStore(m, xavAmirCfiMemKey(st, xavI1(ins), xavI2(ins)), 8, xavCfiImmBits(xavI3(ins)))
+	case 73:
+		return xavCfmStore(m, xavAmirCfiMemKey(st, xavI1(ins), xavI2(ins)), 8, xavCfiSrcBits(a, xavI3(ins)))
+	case 71, 150:
+		off := xavI1(ins)
+		if (!(numberp(off) && (off >= -1000000000) && (off <= 1000000000))) {
+			return m
+		} else {
+			return xavCfmStore(
+				m,
+				alWrap((1099511627776 + off)),
+				8,
+				func() any { if (op == 71) { return xavCfiSrcBits(a, xavI2(ins)) }; return xavCfiImmBits(xavI2(ins)) }(),
+			)
+		}
+	case 39, 136, 144, 72, 74, 96, 98, 107, 115, 122, 128, 151:
+		w := func() any {
+			__xar_case_k_2 := op
+			switch __xar_case_k_2 {
+			case 39:
+				return 1
+			case 144:
+				return 2
+			case 136, 115:
+				return 4
+			case 72, 74, 96:
+				return 8
+			case 98, 151:
+				return 16
+			default:
+				return 32
+			}
+		}()
+		return xavCfmStore(m, xavAmirCfiMemKey(st, xavI1(ins), xavI2(ins)), w, -1)
+	default:
+		return m
+	}
+}
+
+// True when lea-rip label `lbl` is the exact entry of a user function (`xfn_*` / `xfn:*`, bare or behind an object
+// prefix), never a local block label of the current function (xav-amir-code-ref-p) or a runtime routine.
+// local
+func xavAmirCfiEntryLblP(lbl any, l2b XaiStrIntMap) bool {
+	return (stringp(lbl) &&
+		(alTruthy(xavAmirUserNsP(lbl, "xfn_")) || alTruthy(xavAmirUserNsP(lbl, "xfn:"))) &&
+		(!(alTruthy(xavAmirCodeRefP(lbl, l2b)))))
+}
+
+// `(values cfa cfb)` for GPR destination `d` of a load (or the old memory word of xadd / xchg / cmpxchg) of
+// `[base+disp]` in state `st` over defaults `a0`/`b0`: the code word `[c+4]` of a guarded closure `c` (W, forged: a
+// code address is no value), otherwise the word's F/S bits (xav-amir-cfi-load-bits) unless `fx` proves a fixnum, and a
+// guarded closure (G) from a frame word a closure guard marked (memory-map bit 4) that reloads as a value (`dvk`, the
+// destination's value kind after the step: a slot left unscanned across a GC call reloads raw).
+// local
+func xavAmirCfiLoadDst(st XaiAmirSt, a0 int64, b0 int64, d int64, base int64, disp any, fx_2 bool, ext int64, dvk int64) (any, any) {
+	cw := alAnd(
+		alEqual(disp, 4),
+		func() any {
+			return alAnd((ext < 0), func() any { return xavCfiHasP(alAt(st, 15), 0, base) })
+		},
+	)
+	bits := (func() any { if (ext < 0) { return 0 }; return ext }() | xavAmirCfiLoadBits(st, base, disp))
+	g := ((ext < 0) && (!alTruthy(cw)) && ((bits & 5) == 4) && ((dvk == 1) || (dvk == 3)))
+	return xavCfaPut(
+		a0,
+		d,
+		alOr(cw, func() any { return ((!alTruthy(fx_2)) && (!((bits & 1) == 0))) }),
+		(!((bits & 2) == 0)),
+		nil,
+	), xavCfbPut(b0, d, g, cw, nil, nil)
+}
+
+// `(values cfa cfb)` after non-call `ins` (state `st` before it, `nst` after the step, `rmask`/`wmask` its GPR read
+// and write masks): every written GPR loses its G/W/E/FL/FD marks and becomes forged unless `nst` proves it a fixnum,
+// and static-derived when it read a static-derived GPR; copies, cmov, loads, constants (static-derived when they may
+// be an absolute address, xav-cfi-abs-imm-p), lea-sib (static-derived through its base only), rip-relative value loads, static-object and allocation
+// tags and the fuel tick refine that (Section 9d).
+func xavAmirCfiRegs(ins []any, prevIns any, st XaiAmirSt, nst XaiAmirSt, rmask int64, wmask int64, l2b XaiStrIntMap, codeLbls XaiStrSet) any {
+	op := alHead(ins)
+	a := alAt(st, 14)
+	b := alAt(st, 15)
+	wm3 := (wmask | (alWrap(alShl(wmask, 16)) | alWrap(alShl(wmask, 32))))
+	fxp := (alShr(alAt(nst, 8), 16) & 65535)
+	sdef := func() any { if ((alShr(a, 16) & rmask) == 0) { return 0 }; return wmask }()
+	a0 := ((a & (wm3 ^ -1)) | ((wmask & (fxp ^ -1)) | alWrap(alShl(sdef, 16))))
+	b0 := (b & ((wm3 | alWrap(alShl((wmask & 4095), 48))) ^ -1))
+	d := func() any { if ((op == 76) || (op == 140)) { return xavI2(ins) }; return xavI1(ins) }()
+	dfx := alAnd(numberp(d), func() any { return xavCfiHasP(fxp, 0, d) })
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 1:
+		s := xavI2(ins)
+		return alValues(xavCfaPut(a0, d, xavCfiHasP(a, 0, s), xavCfiHasP(a, 16, s), xavCfiHasP(a, 32, s)), xavCfbPut(
+			b0,
+			d,
+			xavCfiHasP(b, 0, s),
+			xavCfiHasP(b, 16, s),
+			xavCfiHasP(b, 32, s),
+			xavCfiHasP(b, 48, s),
+		))
+	case 76:
+		s := xavI3(ins)
+		return alValues(xavCfaPut(
+			a0,
+			d,
+			alOr(xavCfiHasP(a, 0, d), func() any { return xavCfiHasP(a, 0, s) }),
+			alOr(xavCfiHasP(a, 16, d), func() any { return xavCfiHasP(a, 16, s) }),
+			alAnd(xavCfiHasP(a, 32, d), func() any { return xavCfiHasP(a, 32, s) }),
+		), xavCfbPut(
+			b0,
+			d,
+			alAnd(xavCfiHasP(b, 0, d), func() any { return xavCfiHasP(b, 0, s) }),
+			alAnd(xavCfiHasP(b, 16, d), func() any { return xavCfiHasP(b, 16, s) }),
+			alAnd(xavCfiHasP(b, 32, d), func() any { return xavCfiHasP(b, 32, s) }),
+			alAnd(xavCfiHasP(b, 48, d), func() any { return xavCfiHasP(b, 48, s) }),
+		))
+	case 2:
+		return xavAmirCfiLoadDst(st, a0, b0, d, xavI2(ins), xavI3(ins), dfx, -1, xavVkGet(alAt(nst, 5), d))
+	case 44, 187:
+		return alValues(xavCfaPut(
+			a0,
+			d,
+			alAnd((!alTruthy(dfx)), func() any { return xavAmirCfiSibForgedP(st, xavI2(ins), xavI3(ins)) }),
+			nil,
+			nil,
+		), b0)
+	case 72, 73:
+		return xavAmirCfiLoadDst(st, a0, b0, xavI3(ins), xavI1(ins), xavI2(ins), nil, 0, 0)
+	case 74:
+		return xavAmirCfiLoadDst(st, a0, b0, 0, xavI1(ins), xavI2(ins), nil, xavCfiSrcBits(a, 0), 0)
+	case 19:
+		bits := xavCfmGet(alAt(st, 16), alAt(st, 0))
+		return alValues(xavCfaPut(a0, d, ((!alTruthy(dfx)) && (!((bits & 1) == 0))), (!((bits & 2) == 0)), nil), b0)
+	case 70:
+		off := xavI2(ins)
+		bits := func() any { if (numberp(off) && alTruthy(xavTcValueOffP(off))) { return xavCfmGet(alAt(st, 16), alWrap((1099511627776 + off))) }; return 1 }()
+		return alValues(xavCfaPut(a0, d, (!((bits & 1) == 0)), (!((bits & 2) == 0)), nil), xavCfbPut(b0, d, nil, nil, alEqual(off, 328), nil))
+	case 4:
+		return alValues(xavCfaPut(a0, d, (xavCfiImmBits(xavI2(ins)) == 1), xavCfiAbsImmP(xavI2(ins)), nil), b0)
+	case 148:
+		return alValues(xavCfaPut(a0, d, (!alTruthy(dfx)), xavCfiHasP(a, 16, xavI2(ins)), nil), b0)
+	case 16:
+		return alValues(xavCfaPut(a0, d, (!(alTruthy(xavAmirRripValLblP(xavI2(ins), codeLbls)))), nil, nil), b0)
+	case 15:
+		return alValues(xavCfaPut(
+			a0,
+			d,
+			true,
+			xavAmirStaticObjLblP(xavI2(ins), codeLbls),
+			xavAmirCfiEntryLblP(xavI2(ins), l2b),
+		), b0)
+	case 11, 14:
+		return alValues(xavAmirCfiTagA(ins, prevIns, st, a, a0, dfx, codeLbls), xavAmirCfiTickB(ins, b, b0))
+	case 12:
+		return alValues(a0, xavAmirCfiTickB(ins, b, b0))
+	case 24, 27, 163:
+		return alValues(func() any { if alEqual(d, xavI2(ins)) { return xavCfaPut(a0, d, nil, nil, nil) }; return a0 }(), b0)
+	case 71:
+		if alEqual(xavI1(ins), 328) {
+			return alValues(a0, ((b & 4294967295) | alWrap(alShl(xavBit(xavI2(ins)), 32))))
+		} else {
+			return alValues(a0, b0)
+		}
+	default:
+		return alValues(a0, b0)
+	}
+}
+
+// `cfa` word after `add d, imm` (11) or `lea d, [base+disp]` (14) over default `a0`: the static-object tag right
+// after its lea-rip (xav-amir-static-tag-p) is a static value (clean, static-derived), an allocation tag of a fresh
+// nursery object is a clean value unless it is the closure tag 4 (AIR never builds a closure inline), and
+// `lea d, [s+0]` copies s's F/S/E bits.
+// local
+func xavAmirCfiTagA(ins []any, prevIns any, st XaiAmirSt, a int64, a0 int64, dfx bool, codeLbls XaiStrSet) int64 {
+	op := alHead(ins)
+	d := xavI1(ins)
+	base := func() any { if (op == 11) { return d }; return xavI2(ins) }()
+	k := func() any { if (op == 11) { return xavI2(ins) }; return xavI3(ins) }()
+	if (!numberp(k)) {
+		return a0
+	} else if alTruthy(xavAmirStaticTagP(prevIns, base, k, codeLbls)) {
+		return xavCfaPut(a0, d, nil, true, nil)
+	} else if ((!((alAt(st, 3) & xavBit(base)) == 0)) && (!((k & 7) == 0))) {
+		return xavCfaPut(a0, d, ((k & 7) == 4), nil, nil)
+	} else if ((op == 14) && alEqual(k, 0)) {
+		return xavCfaPut(
+			a0,
+			d,
+			alAnd((!alTruthy(dfx)), func() any { return xavCfiHasP(a, 0, base) }),
+			xavCfiHasP(a, 16, base),
+			xavCfiHasP(a, 32, base),
+		)
+	} else {
+		return a0
+	}
+}
+
+// `cfb` word after `sub d, imm` (12) over default `b0`: the sandbox fuel tick makes `d` a decremented fuel copy (FD)
+// when it held the current fuel (FL, never an earlier decrement: one tick, one subtraction) and `imm` is a positive
+// i32.
+// local
+func xavAmirCfiTickB(ins []any, b int64, b0 int64) int64 {
+	d := xavI1(ins)
+	k := xavI2(ins)
+	if ((alHead(ins) == 12) &&
+		numberp(k) &&
+		(!f64p(k)) &&
+		(k >= 1) &&
+		(k <= 2147483647) &&
+		alTruthy(xavCfiHasP(b, 32, d))) {
+		return xavCfbPut(b0, d, nil, nil, nil, true)
+	} else {
+		return b0
+	}
+}
+
+// `(values cfa cfb)` after call `ins` (9 / 59) from state `st`: the caller-saved GPRs (rax, rcx, rdx, rsi, rdi,
+// r8..r11) lose every mark and become forged except the return registers (rax, and rdx/rcx/r8 after a user call that
+// may return several values), rt_tail_guard_chk passes rax through, and no fuel copy survives (the callee ticks it).
+func xavAmirCfiCall(ins []any, st XaiAmirSt) (any, any) {
+	a := alAt(st, 14)
+	tgt := func() any { if (alHead(ins) == 9) { return xavI1(ins) }; return nil }()
+	tgc := alEqual(tgt, "rt_tail_guard_chk")
+	res := (func() any { if alTruthy(tgc) { return 0 }; return 1 }() | func() any {
+		if (alTruthy(xavMvUserCallP(tgt)) &&
+			(!(alEqual(tgt, "rt_b_funcall"))) &&
+			(!(stringp(tgt) && alTruthy(xavStrEndsWithP(tgt, "$f64"))))) {
+			return 262
+		} else {
+			return 0
+		}
+	}())
+	c := func() any { if alTruthy(tgc) { return 4038 }; return 4039 }()
+	c3 := (c | (alWrap(alShl(c, 16)) | alWrap(alShl(c, 32))))
+	return ((a & (c3 ^ -1)) | (c & (res ^ -1))), ((alAt(st, 15) & 4294967295) & ((c | alWrap(alShl(c, 16))) ^ -1))
+}
+
+// State after `ins` stepped from `st` to `nst` (xav-amir-step-inst builds `nst` with fail-closed CFI slots): `nst`
+// with slots 14..16 computed from `st` (xav-amir-cfi-regs, xav-amir-cfi-call, xav-amir-cfi-store-map).
+func xavAmirCfiStep(ins []any, prevIns any, st XaiAmirSt, nst XaiAmirSt, l2b XaiStrIntMap, codeLbls XaiStrSet) XaiAmirSt {
+	op := alHead(ins)
+	if ((op == 9) || (op == 59)) {
+		a, b := xavAmirCfiCall(ins, st)
+		return xavAmirStCfi(nst, a, b, alAt(st, 16))
+	} else {
+		rmask, wmask, _, _ := xavAmirRwMasks(ins)
+		a, b := xavAmirCfiRegs(ins, prevIns, st, nst, rmask, wmask, l2b, codeLbls)
+		return xavAmirStCfi(nst, a, b, xavAmirCfiStoreMap(ins, st, alAt(st, 14)))
+	}
+}
+
+// Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb` words `a`/`b`: "" when it
+// holds the exact address of a user function entry, or the code word of a guarded closure while r10 (the closure
+// environment the callee reads) is a guarded closure too; else why not.
+// local
+func xavAmirCfiTgtErr(tr int64, a int64, b int64, what string) string {
+	if alTruthy(xavCfiHasP(a, 32, tr)) {
+		return ""
+	} else if (alTruthy(xavCfiHasP(b, 16, tr)) && alTruthy(xavCfiHasP(b, 0, 10))) {
+		return ""
+	} else if alTruthy(xavCfiHasP(b, 16, tr)) {
+		return alCat(what, " through ", xavRegName(tr), " with a closure environment r10 that is not a guarded closure")
+	} else {
+		return alCat("unverified ", what, " target ", xavRegName(tr), ": not the code word of a tag-4-guarded closure nor a function entry address")
+	}
+}
+
+// rt_b_funcall / rt_b_apply check: "" unless the staged argv[0] (the closure, a counted frame word at the frame
+// pointer in rsi, verified by xav-amir-staged-window-err) may be forged.
+// local
+func xavAmirCfiArgv0Err(st XaiAmirSt, tgt string) string {
+	fpm := alAt(st, 10)
+	be := func() any { if (alLen(fpm) == 0) { return nil }; return alMapGetOr(fpm, 6, nil) }()
+	if (!(alTruthy(xavAmirStagedCntPosP(st, 7)))) {
+		return ""
+	} else if (!numberp(be)) {
+		return alCat("closure dispatcher ", tgt, " argv[0] is not a tracked frame word")
+	} else if (!((xavCfmGet(alAt(st, 16), be) & 1) == 0)) {
+		return alCat("closure dispatcher ", tgt, " called with a forged closure in argv[0]")
+	} else {
+		return ""
+	}
+}
+
+// GPRs holding a closure that runtime routine `tgt` calls (audited against its AIR routine signature in
+// src/xa_air_rt_w1_data_hamt_b.aln, xa_air_rt_w2_par*.aln, xa_acr_par.aln, xa_acr_runtime.aln and the M4b
+// rt_b_xa_try trampoline): the thunk or function in rdi of rt_b_xa_try, rt_b_map_fold, rt_b_spawn, rt_acr_spawn,
+// rt_b_pmap, rt_b_pmap_vec, rt_acr_pmap, rt_acr_pmap_vec, rt_b_future and rt_acr_future, and both closures (rdi, rsi)
+// of rt_b_pfold and rt_acr_pfold; 0 for every other routine (closures inside heap lists are trusted heap words).
+// local
+func xavAmirRtCloArgMask(tgt any) int64 {
+	if (!stringp(tgt)) {
+		return 0
+	} else if (alEqual(tgt, "rt_b_xa_try") ||
+		alEqual(tgt, "rt_b_map_fold") ||
+		alEqual(tgt, "rt_b_spawn") ||
+		alEqual(tgt, "rt_acr_spawn") ||
+		alEqual(tgt, "rt_b_pmap") ||
+		alEqual(tgt, "rt_b_pmap_vec") ||
+		alEqual(tgt, "rt_acr_pmap") ||
+		alEqual(tgt, "rt_acr_pmap_vec") ||
+		alEqual(tgt, "rt_b_future") ||
+		alEqual(tgt, "rt_acr_future")) {
+		return 128
+	} else if (alEqual(tgt, "rt_b_pfold") || alEqual(tgt, "rt_acr_pfold")) {
+		return 192
+	} else {
+		return 0
+	}
+}
+
+// CFI and fuel sink check of `ins` in state `st` (before it; `jtbl-last` marks a verified jump-table dispatch): every
+// indirect call or jump (call-r, jmp-r, rt_tail_guard's r11) goes to a guarded closure's code word or a function
+// entry, the closure dispatchers get an unforged closure (rt_call_clo* in rdi, rt_b_funcall / rt_b_apply in argv[0],
+// the closure arguments of xav-amir-rt-clo-arg-mask), rt_alloc_clo gets a function entry, and gs:[328] only ever
+// receives the current fuel minus a positive immediate.
+func xavAmirCfiSinkErr(ins []any, st XaiAmirSt, jtblLast bool) string {
+	op := alHead(ins)
+	a := alAt(st, 14)
+	b := alAt(st, 15)
+	if ((op == 59) || (op == 60)) {
+		if ((op == 60) && alTruthy(jtblLast)) {
+			return ""
+		} else {
+			return xavAmirCfiTgtErr(
+				xavI1(ins),
+				a,
+				b,
+				func() any { if (op == 59) { return "call-r" }; return "jmp-r" }(),
+			)
+		}
+	} else if ((op == 71) && alEqual(xavI1(ins), 328)) {
+		if alTruthy(xavCfiHasP(b, 48, xavI2(ins))) {
+			return ""
+		} else {
+			return "sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+		}
+	} else if (!((op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 9))) {
+		return ""
+	} else {
+		tgt := func() any { if ((op == 5) || (op == 6)) { return xavI2(ins) }; return xavI1(ins) }()
+		if (!stringp(tgt)) {
+			return ""
+		} else if alEqual(tgt, "rt_tail_guard") {
+			return xavAmirCfiTgtErr(11, a, b, "rt_tail_guard")
+		} else if (alEqual(tgt, "rt_call_clo") || alEqual(tgt, "rt_call_clo_vec")) {
+			if alTruthy(xavAmirCfiEligP(st, 7)) {
+				return ""
+			} else {
+				return alCat("closure dispatcher ", tgt, " called with a forged closure value in rdi")
+			}
+		} else if alEqual(tgt, "rt_alloc_clo") {
+			if alTruthy(xavCfiHasP(a, 32, 7)) {
+				return ""
+			} else {
+				return "rt_alloc_clo code pointer rdi is not the address of a user function entry"
+			}
+		} else if (alEqual(tgt, "rt_b_funcall") || alEqual(tgt, "rt_b_apply")) {
+			return xavAmirCfiArgv0Err(st, tgt)
+		} else if ((!((xavAmirRtCloArgMask(tgt) & 128) == 0)) && (!(alTruthy(xavAmirCfiEligP(st, 7))))) {
+			return alCat("runtime routine ", tgt, " called with a forged closure value in rdi")
+		} else if ((!((xavAmirRtCloArgMask(tgt) & 64) == 0)) && (!(alTruthy(xavAmirCfiEligP(st, 6))))) {
+			return alCat("runtime routine ", tgt, " called with a forged closure value in rsi")
+		} else {
+			return ""
+		}
+	}
+}
+
+// Successor entered when the closure tag test ending block `[s, e)` (last instruction `i0`) matched (ZF=1: the
+// fallthrough of `ne`, the local target of `e`), or -1.
+// local
+func xavAmirCloMatchBlk(i0 []any, l2b XaiStrIntMap, fallBlk int64) int64 {
+	tgt := xavI2(i0)
+	tk := xavLblKey(tgt)
+	tb := func() any { if alHas(l2b, tk) { return alGet(l2b, tk) }; return -1 }()
+	if (!((alHead(i0) == 5) || (alHead(i0) == 6))) {
+		return -1
+	} else if (alEqual(xavI1(i0), "ne") &&
+		(alTruthy(xavTrapLabelP(tgt)) || ((tb >= 0) && (!(tb == fallBlk))))) {
+		return fallBlk
+	} else if (alEqual(xavI1(i0), "e") && (tb >= 0) && (!(tb == fallBlk))) {
+		return tb
+	} else {
+		return -1
+	}
+}
+
+// True when the last write to GPR `c` in `imap[s..i)` is a constant whose low 3 bits are not the closure tag 4 (so a
+// tag-4 test of it never matches), scanning back with the fail-closed write superset.
+// local
+func xavAmirCloConstP(imap XaiInstVec, s int64, i int64, c int64) bool {
+	if (i < s) {
+		return nil
+	} else {
+		ins := alAt(imap, i)
+		if ((xavGprWriteSuperset(ins) & xavBit(c)) == 0) {
+			return xavAmirCloConstP(imap, s, alWrap((i - 1)), c)
+		} else if ((alHead(ins) == 4) && alEqual(xavI1(ins), c) && numberp(xavI2(ins)) && (!f64p(xavI2(ins)))) {
+			return (!(alEqual(alMod(xavI2(ins), 8), 4)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Closure tag guard ending block `[s, e)` (`eq0` the copy partition at its entry, xav-amir-copy-eq): nil, or
+// `(blk reg mask base disp drop)` for the successor `blk` entered when the low 3 bits matched the tag 4. Register forms
+// `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c (`reg`; `mask` the GPRs then
+// bit-identical to it); `(2 t base disp) (31 t 7) (10 t 4) (5|6 cc L)` tests a frame word (`reg` -1); `drop` is t when
+// c is a block-local constant whose low bits are not 4, so the matching edge is never taken.
+func xavAmirCloGuardInfo(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, eq0 any) any {
+	if (alWrap((e - s)) < 3) {
+		return nil
+	} else {
+		i0 := alAt(imap, alWrap((e - 1)))
+		i1 := alAt(imap, alWrap((e - 2)))
+		i2 := alAt(imap, alWrap((e - 3)))
+		i3 := func() any { if (alWrap((e - 4)) >= s) { return alAt(imap, alWrap((e - 4))) }; return []any{-1} }()
+		leaP := alAnd(
+			(alHead(i2) == 14),
+			func() any {
+				return alAnd(
+					alEqual(xavI3(i2), -4),
+					func() any {
+						return alAnd(
+							(alHead(i1) == 13),
+							func() any {
+								return alAnd(
+									alEqual(xavI2(i1), 7),
+									func() any {
+										return alAnd(
+											alEqual(xavI1(i1), xavI1(i2)),
+											func() any {
+												return alAnd(fixnump(xavI2(i2)), func() any { return (!(alEqual(xavI1(i2), xavI2(i2)))) })
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		andP := alAnd(
+			(!alTruthy(leaP)),
+			func() any {
+				return alAnd(
+					(alHead(i1) == 10),
+					func() any {
+						return alAnd(
+							alEqual(xavI2(i1), 4),
+							func() any {
+								return alAnd(
+									(alHead(i2) == 31),
+									func() any {
+										return alAnd(
+											alEqual(xavI2(i2), 7),
+											func() any {
+												return alAnd(
+													alEqual(xavI1(i1), xavI1(i2)),
+													func() any {
+														return alAnd(
+															((alHead(i3) == 1) || (alHead(i3) == 2)),
+															func() any {
+																return alAnd(
+																	alEqual(xavI1(i3), xavI1(i2)),
+																	func() any {
+																		return alAnd(fixnump(xavI2(i3)), func() any { return (!(alEqual(xavI1(i3), xavI2(i3)))) })
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		blk := func() any { if (alTruthy(leaP) || alTruthy(andP)) { return xavAmirCloMatchBlk(i0, l2b, fallBlk) }; return -1 }()
+		if (blk < 0) {
+			return nil
+		} else if (alTruthy(andP) && (alHead(i3) == 2)) {
+			return []any{blk, -1, 0, xavI2(i3), xavI3(i3), nil}
+		} else {
+			c := xavI2(func() any { if alTruthy(leaP) { return i2 }; return i3 }())
+			lim := alWrap((e - func() any { if alTruthy(leaP) { return 3 }; return 4 }()))
+			vids := xavVidSimLoop(imap, s, alWrap((e - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
+			v := alMapGetOr(vids, c, c)
+			return []any{
+				blk,
+				c,
+				(xavVidMatchMaskLoop(vids, v, v, 0, 0) & 53199),
+				0,
+				0,
+				xavAmirCloConstP(imap, s, alWrap((lim - 1)), c),
+			}
+		}
+	}
+}
+
+// True when the aligned frame word at `[base+disp]` of state `st` may hold a real closure: an unforged memory-map
+// word holding a tagged value (no raw, uninitialized, allocation or call-clobbered slot tag) in a framed function.
+// local
+func xavAmirCfiSlotEligP(st XaiAmirSt, base int64, disp any) bool {
+	framed := xavFlagPm(alAt(st, 2), 1)
+	be := xavFpBaseEa(base, alAt(st, 0), framed, alAt(st, 10))
+	return (alTruthy(framed) &&
+		numberp(be) &&
+		numberp(disp) &&
+		(disp >= -1000000000) &&
+		(disp <= 1000000000) &&
+		alTruthy(func() any {
+			ea := alWrap((be + disp))
+			tag := xavRsGet(alAt(st, 6), alWrap((ea + 8)))
+			return (((ea & 7) == 0) &&
+				(alWrap((ea + 8)) <= -16) &&
+				((xavCfmGet(alAt(st, 16), ea) & 5) == 0) &&
+				((tag == nil) || alEq(tag, alSym("nfx"))))
+		}()))
+}
+
+// Apply closure guard `gi` (xav-amir-clo-guard-info) to `edges`: the matching edge into `(car gi)` is dropped when it is
+// never taken, otherwise a closure-eligible guarded register and its copies become guarded closures (G) and a guarded
+// eligible frame word is marked guarded (memory-map bit 4) for its reloads.
+func xavAmirMarkCloEdges(edges XaiEdgeList, gi any, acc XaiEdgeList) XaiEdgeList {
+	if (edges == nil) {
+		return reverse(acc)
+	} else {
+		ed := alHead(edges)
+		st := alTail(ed)
+		c := nth(1, gi)
+		if (!(alHead(ed) == alHead(gi))) {
+			return xavAmirMarkCloEdges(alTail(edges), gi, alCons(ed, acc))
+		} else if alTruthy(nth(5, gi)) {
+			return xavAmirMarkCloEdges(alTail(edges), gi, acc)
+		} else if ((c >= 0) && alTruthy(xavAmirCfiEligP(st, c))) {
+			return xavAmirMarkCloEdges(
+				alTail(edges),
+				gi,
+				alCons(alCons(alHead(ed), xavAmirStCfi(st, alAt(st, 14), (alAt(st, 15) | (nth(2, gi) | xavBit(c))), alAt(st, 16))), acc),
+			)
+		} else if ((c < 0) && alTruthy(xavAmirCfiSlotEligP(st, nth(3, gi), nth(4, gi)))) {
+			k := xavAmirCfiMemKey(st, nth(3, gi), nth(4, gi))
+			return xavAmirMarkCloEdges(
+				alTail(edges),
+				gi,
+				alCons(alCons(alHead(ed), xavAmirStCfi(
+					st,
+					alAt(st, 14),
+					alAt(st, 15),
+					xavCfmPut(alAt(st, 16), k, (xavCfmGet(alAt(st, 16), k) | 4)),
+				)), acc),
+			)
+		} else {
+			return xavAmirMarkCloEdges(alTail(edges), gi, alCons(ed, acc))
+		}
+	}
+}
+
+// True when the user function `lbl` of this dump reads r10 on entry (its live-on-entry mask, rt-tbls slot 7, computed
+// by xav-amir-compute-interproc): a closure body that takes its captured values from the closure in r10. A function of
+// another unit is verified there, against the same rule for its own callers.
+// local
+func xavAmirEnvReaderP(lbl any, rtTbls []any) bool {
+	amap := func() any { if (xavListLen(rtTbls) >= 8) { return nth(7, rtTbls) }; return nil }()
+	return (stringp(lbl) && (!(amap == nil)) && alHas(amap, lbl) && (!((alGet(amap, lbl) & 1024) == 0)))
+}
+
+// Label that the same-block `lea-rip` feeding GPR `r` at `imap[i]` (scanning back at most `rem` instructions through
+// `mov` and `lea r, [s+0]` copies) materialized, or nil when a label, call, other write or the scan limit comes first.
+// local
+func xavAmirLripSrc(imap XaiInstVec, i int64, r int64, rem int64) any {
+	if ((i < 0) || (rem < 0)) {
+		return nil
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if ((op == 0) || (op == 9) || (op == 59)) {
+			return nil
+		} else if ((xavGprWriteSuperset(ins) & xavBit(r)) == 0) {
+			return xavAmirLripSrc(imap, alWrap((i - 1)), r, alWrap((rem - 1)))
+		} else if ((op == 15) && alEqual(xavI1(ins), r) && stringp(xavI2(ins))) {
+			return xavI2(ins)
+		} else if ((op == 1) && alEqual(xavI1(ins), r) && alTruthy(fixnump(xavI2(ins)))) {
+			return xavAmirLripSrc(imap, alWrap((i - 1)), xavI2(ins), alWrap((rem - 1)))
+		} else if ((op == 14) &&
+			alEqual(xavI1(ins), r) &&
+			alTruthy(fixnump(xavI2(ins))) &&
+			alEqual(xavI3(ins), 0)) {
+			return xavAmirLripSrc(imap, alWrap((i - 1)), xavI2(ins), alWrap((rem - 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
+// (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
+// (an entry's own r10 counts, xav-amir-entry-st). A direct call or jump names its callee; an indirect transfer through
+// an exact entry address (E) is resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+func xavAmirCfiEnvErr(ins []any, st XaiAmirSt, imap XaiInstVec, rtTbls []any, idx int64) string {
+	op := alHead(ins)
+	tgt := func() any {
+		if ((op == 7) || (op == 8) || (op == 9)) {
+			return xavI1(ins)
+		} else if ((op == 5) || (op == 6)) {
+			return xavI2(ins)
+		} else {
+			return nil
+		}
+	}()
+	ireg := func() any {
+		if ((op == 59) || (op == 60)) {
+			return xavI1(ins)
+		} else if alEqual(tgt, "rt_tail_guard") {
+			return 11
+		} else {
+			return -1
+		}
+	}()
+	lbl := func() any {
+		if alTruthy(xavCfiHasP(alAt(st, 15), 0, 10)) {
+			return nil
+		} else if (stringp(tgt) && (!(alTruthy(stringEqAt(tgt, 0, "rt_"))))) {
+			return tgt
+		} else if (alTruthy(fixnump(ireg)) && (ireg >= 0) && alTruthy(xavCfiHasP(alAt(st, 14), 32, ireg))) {
+			l := xavAmirLripSrc(imap, alWrap((idx - 1)), ireg, 24)
+			if (l == nil) {
+				return alSym("unknown")
+			} else {
+				return l
+			}
+		} else {
+			return nil
+		}
+	}()
+	if (alEq(lbl, alSym("unknown")) || (stringp(lbl) && alTruthy(xavAmirEnvReaderP(lbl, rtTbls)))) {
+		return alCat("function ", func() any { if stringp(lbl) { return lbl }; return "<indirect entry>" }(), " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure")
+	} else {
+		return ""
+	}
+}
+
+// True when local label `lbl` of `imap` starts a block whose first instruction calls or jumps to rt_sandbox_fuel_err:
+// the cold fuel-exhaustion stub of a framed loop-header tick (xa-be-x64-emit-sb-fuel-loop).
+// local
+func xavAmirFuelStubP(imap XaiInstVec, lbl any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		ins := alAt(imap, i)
+		return ((alHead(ins) == 0) && alEqual(xavLblKey(xavI1(ins)), xavLblKey(lbl)))
+	}()) {
+		j := xavAmirSkipLblIdx(imap, alWrap((i + 1)), n)
+		return ((j < n) &&
+			alTruthy(func() any {
+				nx := alAt(imap, j)
+				return (((alHead(nx) == 9) || (alHead(nx) == 7)) && alEqual(xavI1(nx), "rt_sandbox_fuel_err"))
+			}()))
+	} else {
+		return xavAmirFuelStubP(imap, lbl, alWrap((i + 1)), n)
+	}
+}
+
+// First index at or after `i` (below `n`) of `imap` that is no label pseudo-instruction.
+// local
+func xavAmirSkipLblIdx(imap XaiInstVec, i int64, n int64) int64 {
+	if ((i < n) && (alHead(alAt(imap, i)) == 0)) {
+		return xavAmirSkipLblIdx(imap, alWrap((i + 1)), n)
+	} else {
+		return i
+	}
+}
+
+// Fuel tick shape check of the fuel store `ins` = `(71 328 r)` at `idx`: "" when the instruction before it is the
+// `sub r, imm` that produced r (its flags reach the check) and the one after it is `jl` to rt_sandbox_fuel_err or to
+// a cold stub calling it (xav-amir-fuel-stub-p), the compiler fuel tick; else why not. Without that trap a guest could
+// keep storing smaller budgets past zero until the signed 64-bit fuel wraps around to a huge positive value.
+func xavAmirFuelTickErr(ins []any, imap XaiInstVec, idx int64) string {
+	n := alLen(imap)
+	r := xavI2(ins)
+	pv := func() any { if (idx > 0) { return alAt(imap, alWrap((idx - 1))) }; return []any{-1} }()
+	nx := func() any { if (alWrap((idx + 1)) < n) { return alAt(imap, alWrap((idx + 1))) }; return []any{-1} }()
+	tgt := func() any { if (alHead(nx) == 5) { return xavI2(nx) }; return nil }()
+	if (!((alHead(pv) == 12) && alEqual(xavI1(pv), r))) {
+		return "sandbox fuel gs:[328] store not directly after the subtraction of its fuel tick"
+	} else if (!((alHead(nx) == 5) &&
+		alEqual(xavI1(nx), "l") &&
+		(alEqual(tgt, "rt_sandbox_fuel_err") || alTruthy(xavAmirFuelStubP(imap, tgt, 0, n))))) {
+		return "sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
+	} else {
+		return ""
 	}
 }
 

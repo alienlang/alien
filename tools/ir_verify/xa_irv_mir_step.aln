@@ -1012,7 +1012,7 @@
               (f3 (if (has fpm 25) (put f2 22 (get fpm 25)) f2))
               (f4 (put f3 10 (xav-fpm-add-off (at st 0) -40))))
          (bind (nub num) (if (fx= (at st 12) 0) (values (at st 11) 0) (xav-ubnd-del-mask (at st 11) (at st 12) 4039))
-           (let ((nst (xav-amir-mk-st (at st 0) (at st 1) (xav-flag-clr (at st 2) 29184)
+           (let* ((nst (xav-amir-mk-st (at st 0) (at st 1) (xav-flag-clr (at st 2) 29184)
                         (fxor (fxand (at st 3) 53256) 4096)
                         (fxand (at st 4) 53256)
                         (xav-vk-clobber-mask-loop (at st 5) 3137 0)
@@ -1020,9 +1020,13 @@
                         (at st 7)
                         (xav-amir-pack-aux 0 (fxand (fxshr (at st 8) 16) 49160) 0)
                         (fxand (at st 9) 62398)
-                        (xav-fpm-catch-changed f4) nub num (at st 13))))
+                        (xav-fpm-catch-changed f4) nub num (at st 13)))
+                 ;; CFI: rdi, rdx, rcx, r8 and r9 come back from the stack as they were; rax, rsi, r10 and r11
+                 ;; are forged, and no caller-saved guard, code-word or entry mark nor any fuel copy survives the call.
+                 (nstc (xav-amir-st-cfi nst (fxor (fxand (at st 14) (fxxor 17347372908544 -1)) 205589569)
+                         (fxand (fxand (at st 15) 4294967295) (fxxor 264703943 -1)) (at st 16))))
              (if (equal derr "")
-               (values t nst catch-edges nil)
+               (values t nstc catch-edges nil)
                (values nil st catch-edges (cat fn-name "@" (str idx) ": " derr)))))))))
     ((and (xav-flag-pm (at st 2) 2048) (fx= (fx+ idx 11) end)
           (xav-amir-catch-ret-tail-p imap idx end)
@@ -1060,25 +1064,29 @@
          (xav-amir-exec-blk (fx+ idx 1) end imap st fn-name meta-ngc is-jtbl jinfo next-tail-k l2b rt-tbls code-lbls catch-edges ins
            cur-vk cur-aux cur-nfx lrip need-ubnd jspan-map)
          (let* ((is-last (fx= idx (fx- end 1)))
+                (pins (if (null lrip) prev-ins (xav-amir-lrip-prev ins prev-ins lrip)))
                 (jberr (if (and (pairp jinfo) (fx= idx (car jinfo)))
                          (xav-amir-jtbl-bounds-err ins st (xav-i1 jinfo) (xav-i2 jinfo) fn-name idx)
                          (xav-amir-pre-step-err ins op st imap lrip jspan-map rt-tbls fn-name idx))))
            (if (not (equal jberr ""))
              (values nil st catch-edges jberr)
              (bind (ok nst0 err)
-               (xav-amir-step-inst ins (if (null lrip) prev-ins (xav-amir-lrip-prev ins prev-ins lrip))
-                 prev-vk prev-aux prev-nfx st fn-name idx meta-ngc (and is-last is-jtbl) l2b rt-tbls code-lbls)
-               (if (null ok)
-                 (values nil st catch-edges err)
+               (xav-amir-step-inst ins pins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc (and is-last is-jtbl) l2b
+                 rt-tbls code-lbls)
+               (if (or (null ok) (not (equal (xav-amir-cfi-sink-err ins st (and is-last is-jtbl)) "")))
+                 (values nil st catch-edges
+                   (if (null ok) err (cat fn-name "@" (str idx) ": " (xav-amir-cfi-sink-err ins st (and is-last is-jtbl)))))
                  (let* ((nst1 (if (fx= (map-len (at nst0 10)) 0) nst0 (xav-amir-llbl-raw-st nst0)))
-                        (nst (if (not need-ubnd)
-                               nst1
-                               (let ((u0 (at nst1 11)) (m0 (at nst1 12)))
-                                 (bind (u1 m1) (xav-ubnd-step-inst ins u0 m0)
-                                   (if (and (fx= m1 m0) (eq u1 u0))
-                                     nst1
-                                     (xav-amir-mk-st (at nst1 0) (at nst1 1) (at nst1 2) (at nst1 3) (at nst1 4)
-                                       (at nst1 5) (at nst1 6) (at nst1 7) (at nst1 8) (at nst1 9) (at nst1 10) u1 m1 (at nst1 13))))))))
+                        (nstu (if (not need-ubnd)
+                                nst1
+                                (let ((u0 (at nst1 11)) (m0 (at nst1 12)))
+                                  (bind (u1 m1) (xav-ubnd-step-inst ins u0 m0)
+                                    (if (and (fx= m1 m0) (eq u1 u0))
+                                      nst1
+                                      (xav-amir-mk-st (at nst1 0) (at nst1 1) (at nst1 2) (at nst1 3) (at nst1 4)
+                                        (at nst1 5) (at nst1 6) (at nst1 7) (at nst1 8) (at nst1 9) (at nst1 10) u1 m1
+                                        (at nst1 13)))))))
+                        (nst (xav-amir-cfi-step ins pins st nstu l2b code-lbls)))
                    (bind (tok ce1 terr)
                      (if (fx= (map-len (at st 10)) 0)
                        (values t catch-edges "")
@@ -1089,9 +1097,11 @@
                                            (fx> (get l2b (xav-lbl-key (xav-i2 ins))) 0))
                                     (cons (cons (get l2b (xav-lbl-key (xav-i2 ins)))
                                                 (xav-amir-handler-st
-                                                  (xav-amir-mk-st (at nst 0) (at nst 1) (at nst 2) (at nst 3) (at nst 4)
-                                                    (at nst 5) (xav-rslots-drop-fx (at nst 6)) (at nst 7) (at nst 8) (at nst 9)
-                                                    (at nst 10) (at nst 11) (at nst 12) (at nst 13))
+                                                  (xav-amir-st-cfi-of
+                                                    (xav-amir-mk-st (at nst 0) (at nst 1) (at nst 2) (at nst 3) (at nst 4)
+                                                      (at nst 5) (xav-rslots-drop-fx (at nst 6)) (at nst 7) (at nst 8)
+                                                      (at nst 9) (at nst 10) (at nst 11) (at nst 12) (at nst 13))
+                                                    nst)
                                                   (at st 0) (if (fx= (map-len (at st 10)) 0) nil (get-or (at st 10) 35 nil))))
                                           ce1)
                                     ce1))
@@ -1105,8 +1115,10 @@
     (and (pairp ent) (stringp (nth 1 ent)) (xav-amir-user-ns-p (nth 1 ent) "xjtbl_"))))
 
 ;; Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
-;; still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
-;; transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
+;; still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
+;; transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
+;; a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+;; has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
 (def- xav-amir-pre-step-err ((ins list) (op i64) (st xai-amir-st) (imap xai-inst-vec) (lrip list)
                              (jspan-map xai-str-int-map) (rt-tbls list) (fn-name str) (idx i64)) -> str
   (cond
@@ -1122,8 +1134,15 @@
           (or (xav-amir-jtbl-lrip-p lrip (xav-i2 ins)) (xav-amir-jtbl-lrip-p lrip (xav-i3 ins))))
      (cat fn-name "@" (str idx) ": unscaled SIB load from a jump table"))
     ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (equal (xav-i1 ins) "rt_tail_guard")
-          (not (fx= (xav-cd-dead (at st 13)) 0)))
+          (not (fx= (xav-cd-dead (at st 13)) 0))
+          (not (equal (xav-amir-tg-clob-err st imap rt-tbls fn-name idx) "")))
      (xav-amir-tg-clob-err st imap rt-tbls fn-name idx))
+    ((and (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 59) (fx= op 60))
+          (not (equal (xav-amir-cfi-env-err ins st imap rt-tbls idx) "")))
+     (cat fn-name "@" (str idx) ": " (xav-amir-cfi-env-err ins st imap rt-tbls idx)))
+    ((and (fx= op 71) (equal (xav-i1 ins) 328) (xav-cfi-has-p (at st 15) 48 (xav-i2 ins))
+          (not (equal (xav-amir-fuel-tick-err ins imap idx) "")))
+     (cat fn-name "@" (str idx) ": " (xav-amir-fuel-tick-err ins imap idx)))
     (t "")))
 
 ;; Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
@@ -1302,11 +1321,13 @@
                                        (or (null rtag) (eq rtag 'nfx) (eq rtag 'fx)))
                                 (xav-rs-put (at st 6) fx-slot 'fx)
                                 (at st 6))))
-                    (xav-amir-mk-st (at st 0) (at st 1) nfl (at st 3)
-                      (at st 4) nvk nrs (at st 7) naux nnfx
-                      (at st 10) (at st 11) (at st 12)
-                      (let ((cd (at st 13)))
-                        (if (and do-mv (not (fx= (fxand cd 262) 0))) (fxand cd (fxxor 262 -1)) cd))))
+                    (xav-amir-st-cfi-of
+                      (xav-amir-mk-st (at st 0) (at st 1) nfl (at st 3)
+                        (at st 4) nvk nrs (at st 7) naux nnfx
+                        (at st 10) (at st 11) (at st 12)
+                        (let ((cd (at st 13)))
+                          (if (and do-mv (not (fx= (fxand cd 262) 0))) (fxand cd (fxxor 262 -1)) cd)))
+                      st))
                   st)))
       (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-blk fx-mask fx-slot z-blk z-mask catch-fall-p mv-fall-p (cons (cons sb est) acc)))))
 
@@ -1384,8 +1405,11 @@
            (st (cdr ed))
            (ned (if (fx= (car ed) cb)
                   (cons (car ed)
-                        (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6)
-                          (at st 7) (at st 8) (at st 9) (xav-fpm-put-facts (at st 10) facts) (at st 11) (at st 12) (at st 13)))
+                        (xav-amir-st-cfi-of
+                          (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6)
+                            (at st 7) (at st 8) (at st 9) (xav-fpm-put-facts (at st 10) facts) (at st 11) (at st 12)
+                            (at st 13))
+                          st))
                   ed)))
       (xav-amir-mark-facts (cdr edges) cb facts (cons ned acc)))))
 
@@ -1433,7 +1457,9 @@
                             (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e))
                             ub-blk ub-reg ub-lim
                             (xav-amir-fallthrough-catch-ptr-p imap s e)
-                            (xav-amir-fallthrough-mv-marker-p imap s e l2b nb1)))))))))))
+                            (xav-amir-fallthrough-mv-marker-p imap s e l2b nb1)
+                            (xav-amir-clo-guard-info imap s e l2b nb1
+                              (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b)))) (if (pairp pre) (car pre) nil)))))))))))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
 ;; fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges with per-block static fact caching.
@@ -1471,7 +1497,8 @@
                         (fx-edges (xav-amir-make-edges-fx succs out-st nb1 (at desc 7) (at desc 8) (at desc 11)
                                     (at desc 9) (at desc 10) (at desc 15) (at desc 16) nil))
                         (ub-blk (at desc 12))
-                        (ub-edges (if (fx< ub-blk 0) fx-edges (xav-ubnd-mark-edges fx-edges ub-blk (at desc 13) (at desc 14) nil)))
+                        (ub-edges0 (if (fx< ub-blk 0) fx-edges (xav-ubnd-mark-edges fx-edges ub-blk (at desc 13) (at desc 14) nil)))
+                        (ub-edges (if (null (at desc 17)) ub-edges0 (xav-amir-mark-clo-edges ub-edges0 (at desc 17) nil)))
                         (all-edges
                           (if (fx= (map-len (at out-st 10)) 0)
                             (if (null cedges) ub-edges (xav-append-fast ub-edges cedges))

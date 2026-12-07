@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1166,8 +1166,29 @@ def xav_amir_mem_info(ins):
 #  13: cd            (packed call-clobber word, kept out of fp-map so P3's empty-fpm fast paths survive user calls:
 #                     bits 0..15 the call-clobbered dead GPR mask, bits 16..19 the multi-value publication word
 #                     `count | 8*bad`, bit 20 the sticky 'clob-spill marker; xav-amir-clob-dead-step)
+#  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
+#                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
+#                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
 def xav_amir_mk_st(rsp: int, nslots: int, flags: int, amask: int, r12b: int, vk: int, rslots: XaiRslotsMap, soffs, aux: int, nfx: int, fpm: XaiFpMap, ubnds: XaiIntIntMap, um: int, cd: int) -> XaiAmirSt:
-    return [rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx, fpm, ubnds, um, cd]
+    return [
+        rsp,
+        nslots,
+        flags,
+        amask,
+        r12b,
+        vk,
+        rslots,
+        soffs,
+        aux,
+        nfx,
+        fpm,
+        ubnds,
+        um,
+        cd,
+        4294967295,
+        0,
+        sym("all")
+    ]
 
 # Call-clobbered dead GPR mask (bits 0..15) of a packed state slot-13 word (xav-amir-mk-st).
 # macro
@@ -1197,8 +1218,15 @@ def xav_cd_join(a: int, b: int) -> int:
         return xav_cd_pack((xav_cd_dead(a) | xav_cd_dead(b)), mv, (a | b))
 
 # Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved/fp/ubnd state.
+# CFI (Section 9d): the parameters are unforged values, rax and r11 (scratch, no parameter) forged, and r10 a guarded
+# closure (every verified transfer into a function that reads r10 passes one, xav-amir-cfi-env-err).
 def xav_amir_entry_st() -> XaiAmirSt:
-    return xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, None, 0, 0, {}, {}, 0, 0)
+    return xav_amir_st_cfi(
+        xav_amir_mk_st(0, 0, 0, 4096, 0, 1515543125, 0, None, 0, 0, {}, {}, 0, 0),
+        2049,
+        1024,
+        None
+    )
 
 # Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
 def xav_amir_hdr_has_p(aux: int, r: int) -> bool:
@@ -1753,7 +1781,7 @@ def xav_amir_soffs_eq_p(a, b) -> bool:
             )
         )
 
-# Check structural equality of two 13-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+# Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 def xav_amir_st_eq_p(s1: XaiAmirSt, s2: XaiAmirSt) -> bool:
     return (
         True
@@ -1771,41 +1799,53 @@ def xav_amir_st_eq_p(s1: XaiAmirSt, s2: XaiAmirSt) -> bool:
                                                 (
                                                     (
                                                         (
-                                                            xav_ubnd_eq_p(al_at(s1, 11), al_at(s1, 12), al_at(s2, 11), al_at(s2, 12))
-                                                            if al_truthy(xav_fpm_eq_p(al_at(s1, 10), al_at(s2, 10)))
+                                                            (
+                                                                (
+                                                                    (
+                                                                        xav_ubnd_eq_p(al_at(s1, 11), al_at(s1, 12), al_at(s2, 11), al_at(s2, 12))
+                                                                        if al_truthy(xav_fpm_eq_p(al_at(s1, 10), al_at(s2, 10)))
+                                                                        else None
+                                                                    )
+                                                                    if al_truthy(xav_rslots_eq_p(al_at(s1, 6), al_at(s2, 6)))
+                                                                    else None
+                                                                )
+                                                                if al_truthy(xav_amir_soffs_eq_p(al_at(s1, 7), al_at(s2, 7)))
+                                                                else None
+                                                            )
+                                                            if al_num_eq(al_at(s1, 13), al_at(s2, 13))
                                                             else None
                                                         )
-                                                        if al_truthy(xav_rslots_eq_p(al_at(s1, 6), al_at(s2, 6)))
+                                                        if al_num_eq(al_at(s1, 12), al_at(s2, 12))
                                                         else None
                                                     )
-                                                    if al_truthy(xav_amir_soffs_eq_p(al_at(s1, 7), al_at(s2, 7)))
+                                                    if al_num_eq(al_at(s1, 9), al_at(s2, 9))
                                                     else None
                                                 )
-                                                if al_num_eq(al_at(s1, 13), al_at(s2, 13))
+                                                if al_num_eq(al_at(s1, 8), al_at(s2, 8))
                                                 else None
                                             )
-                                            if al_num_eq(al_at(s1, 12), al_at(s2, 12))
+                                            if al_num_eq(al_at(s1, 5), al_at(s2, 5))
                                             else None
                                         )
-                                        if al_num_eq(al_at(s1, 9), al_at(s2, 9))
+                                        if al_num_eq(al_at(s1, 4), al_at(s2, 4))
                                         else None
                                     )
-                                    if al_num_eq(al_at(s1, 8), al_at(s2, 8))
+                                    if al_num_eq(al_at(s1, 3), al_at(s2, 3))
                                     else None
                                 )
-                                if al_num_eq(al_at(s1, 5), al_at(s2, 5))
+                                if al_num_eq(al_at(s1, 2), al_at(s2, 2))
                                 else None
                             )
-                            if al_num_eq(al_at(s1, 4), al_at(s2, 4))
+                            if al_num_eq(al_at(s1, 1), al_at(s2, 1))
                             else None
                         )
-                        if al_num_eq(al_at(s1, 3), al_at(s2, 3))
+                        if al_truthy(xav_cfm_eq_p(al_at(s1, 16), al_at(s2, 16)))
                         else None
                     )
-                    if al_num_eq(al_at(s1, 2), al_at(s2, 2))
+                    if al_num_eq(al_at(s1, 15), al_at(s2, 15))
                     else None
                 )
-                if al_num_eq(al_at(s1, 1), al_at(s2, 1))
+                if al_num_eq(al_at(s1, 14), al_at(s2, 14))
                 else None
             )
             if al_num_eq(al_at(s1, 0), al_at(s2, 0))
@@ -1861,6 +1901,7 @@ def xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: str, blk: int) ->
         mfpm = xav_fpm_merge(fpm1, fpm2)
         mcd = xav_cd_join(al_at(old, 13), al_at(new, 13))
         mub, mum = xav_ubnd_merge(al_at(old, 11), al_at(old, 12), al_at(new, 11), al_at(new, 12))
+        mca, mcb, mcm = xav_amir_cfi_join(old, new)
         if (al_num_eq(mns, ns1) and
             al_num_eq(mfl, fl1) and
             al_num_eq(mam, al_at(old, 3)) and
@@ -1872,10 +1913,18 @@ def xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: str, blk: int) ->
             al_num_eq(mcd, al_at(old, 13)) and
             al_eq(mrs, al_at(old, 6)) and
             al_eq(mfpm, fpm1) and
-            al_eq(mub, al_at(old, 11))):
+            al_eq(mub, al_at(old, 11)) and
+            al_num_eq(mca, al_at(old, 14)) and
+            al_num_eq(mcb, al_at(old, 15)) and
+            al_eq(mcm, al_at(old, 16))):
             return (True, old)
         else:
-            return (True, xav_amir_mk_st(rsp1, mns, mfl, mam, mb1, mvk, mrs, al_at(old, 7), maux, mnfx, mfpm, mub, mum, mcd))
+            return (True, xav_amir_st_cfi(
+                xav_amir_mk_st(rsp1, mns, mfl, mam, mb1, mvk, mrs, al_at(old, 7), maux, mnfx, mfpm, mub, mum, mcd),
+                mca,
+                mcb,
+                mcm
+            ))
 
 # Running-count AIR frames (xa-be-x64-gcd, flag bit 1024): mark the slots of rbp-offset range [lo, hi) below the
 # active GC window (slots start at -16) and no deeper than -408 as 'uninit, freshly reserved or left unscanned across
@@ -2518,7 +2567,9 @@ def xav_amir_tc_escape_err(ins: list[Any], fpm: XaiFpMap) -> str:
 
 # True when unprivileged MIR store `ins` (through a 'tcb base, or directly with `gs:` op 71/150) may write the
 # thread-context bytes `[off, off+w)`: mv-count and mv-marker gs:[216..232) (a write there forgets the multi-value
-# proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328], extra-args gs:[512..8704),
+# proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328] only as the direct qword `mov` the
+# fuel tick makes (whose value xav-amir-cfi-sink-err requires to be the current fuel minus a positive immediate, so
+# guest code can never reset or raise its budget), extra-args gs:[512..8704),
 # extra-argc gs:[200] only as an immediate qword count in 0..1024 (every collection scans gs:[512 .. 512 + 8*count) as
 # roots, so a larger count would make it scan the catch records, the arena stack and memory past the TC block), and,
 # as the direct qword stores of exactly r12 / r13 that `call.ext` makes, the FFI heap pointer and limit gs:[70016] /
@@ -2533,7 +2584,7 @@ def xav_tc_writable_p(ins: list[Any], off: int, w: int) -> bool:
     return (
         (al_bool((off >= 216)) and al_bool((end <= 264))) or
         (
-            (al_bool((off >= 328)) and al_bool((end <= 336))) or
+            (al_bool(al_num_eq(op, 71)) and al_bool(al_num_eq(off, 328))) or
             (
                 (al_bool((off >= 512)) and al_bool((end <= 8704))) or
                 (
@@ -2962,8 +3013,8 @@ def xav_fpm_call_clobber(fpm: XaiFpMap, mask: int, r: int) -> XaiFpMap:
 
 # True when GPR `r` of state `st` may be handed to a catch handler as a catch-return value: no frame or TC provenance,
 # no local code label or exact label address (fpm keys 36, 37: the handler receives it in an unmarked rax, see
-# xav-amir-handler-st), no call-clobbered dead value (fpm key 57) and a value the handler may root (tagged or any),
-# never a raw or uninitialized word.
+# xav-amir-handler-st), no call-clobbered dead value (state slot 13) and a value the handler may root (tagged or any),
+# never a raw or uninitialized word (a forged word stays forged in the handler, xav-amir-handler-dlv-cfi).
 def xav_amir_deliver_ok_p(st: XaiAmirSt, r: int) -> bool:
     fpm = al_at(st, 10)
     k = xav_vk_get(al_at(st, 5), r)
@@ -3394,7 +3445,7 @@ def xav_amir_llbl_escape_err(ins: list[Any], prev_ins, fpm: XaiFpMap, l2b: XaiSt
 # Exact-label-address escape check: "", or why `ins` copies an exact label address (fpm key 37) where the verifier
 # would lose its mark although it tracks the destination: an XMM register, a frame slot (push, or a store whose base
 # is rbp, rsp or a frame copy, `be` non-nil) or a thread-context word (a direct `gs:` store, or a store through a TC
-# pointer, `tcbp` non-nil: the fuel and multi-value words take any value and reload unmarked from the code-free
+# pointer, `tcbp` non-nil: the multi-value words take any value and reload unmarked from the code-free
 # allowlist), from which a reload or round trip could take arithmetic unmarked (MED-1: `entry + offset`), or a global
 # (mov-ripr, whose only target, a profiling counter, mov-rrip reloads raw and unmarked). A store to other memory is
 # allowed (a closure's code pointer) and reloads untracked, like every word read through an untracked pointer
@@ -3439,7 +3490,12 @@ def xav_amir_handler_st(s: XaiAmirSt, rsp_h: int, rest: list[Any]) -> XaiAmirSt:
     f3 = (map_put(f2, 35, rest) if pairp(rest) else (map_del(f2, 35) if (35 in f2) else f2))
     scd = al_at(s, 13)
     hcd = xav_cd_pack((326 | (xav_cd_dead(scd) & ((3585 ^ 65535) & 65535))), 0, scd)
-    return xav_amir_mk_st(rsp_h, al_at(s, 1), xav_flag_set(xav_flag_set(xav_flag_clr(al_at(s, 2), 14848), 16384), 448), 4096, 0, xav_vk_set(xav_vk_clobber_mask_loop(al_at(s, 5), 53198, 0), 0, 1), al_at(s, 6), al_at(s, 7), xav_amir_pack_aux(0, 0, 0), (al_at(s, 9) & 4096), f3, {}, 0, hcd)
+    return xav_amir_st_cfi(
+        xav_amir_mk_st(rsp_h, al_at(s, 1), xav_flag_set(xav_flag_set(xav_flag_clr(al_at(s, 2), 14848), 16384), 448), 4096, 0, xav_vk_set(xav_vk_clobber_mask_loop(al_at(s, 5), 53198, 0), 0, 1), al_at(s, 6), al_at(s, 7), xav_amir_pack_aux(0, 0, 0), (al_at(s, 9) & 4096), f3, {}, 0, hcd),
+        4294901758,
+        0,
+        al_at(s, 16)
+    )
 
 # Catch edge of throw point `ins` at index `idx`, stepped from `st` to `nst`: when this function's catch stack (fpm key
 # 35, xav-amir-cstack-step) is non-empty, every call (a callee may execute h.catch-ret) and every call, jump or
@@ -3462,7 +3518,10 @@ def xav_amir_throw_edge(ins: list[Any], st: XaiAmirSt, nst: XaiAmirSt, tail_p: b
             op = head(ins)
             tgt = (xav_i1(ins) if (al_num_eq(op, 9) or al_num_eq(op, 7) or al_num_eq(op, 8)) else (xav_i2(ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else None))
             trap = (xav_trap_label_p(tgt) if (not (tgt is None)) else None)
-            s = (nst if al_truthy(tail_p) else (xav_amir_mk_st(al_at(nst, 0), al_at(nst, 1), al_at(nst, 2), al_at(nst, 3), al_at(nst, 4), al_at(nst, 5), al_at(nst, 6), al_at(nst, 7), al_at(nst, 8), al_at(nst, 9), xav_fpm_call_clobber(fpm_st, 4039, 0), al_at(nst, 11), al_at(nst, 12), al_at(nst, 13)) if (al_truthy(trap) or al_num_eq(op, 9) or al_num_eq(op, 59)) else None))
+            s = (nst if al_truthy(tail_p) else (xav_amir_st_cfi_of(
+                xav_amir_mk_st(al_at(nst, 0), al_at(nst, 1), al_at(nst, 2), al_at(nst, 3), al_at(nst, 4), al_at(nst, 5), al_at(nst, 6), al_at(nst, 7), al_at(nst, 8), al_at(nst, 9), xav_fpm_call_clobber(fpm_st, 4039, 0), al_at(nst, 11), al_at(nst, 12), al_at(nst, 13)),
+                nst
+            ) if (al_truthy(trap) or al_num_eq(op, 9) or al_num_eq(op, 59)) else None))
             top = head(cs)
             s_ns = (0 if (s is None) else al_at(s, 1))
             s_fl = (0 if (s is None) else al_at(s, 2))
@@ -3477,7 +3536,42 @@ def xav_amir_throw_edge(ins: list[Any], st: XaiAmirSt, nst: XaiAmirSt, tail_p: b
                 (tail(top) > al_wrap((-8 * al_wrap((s_nhi + 2)))))):
                 return (None, edges, (fn_name + "@" + str(idx) + ": unwind to saved rsp=" + str(tail(top)) + " above active GC root slots (nhi=" + str(s_nhi) + ")"))
             else:
-                return (True, cons(cons(l2b.get(xav_lbl_key(head(top))), xav_amir_handler_st(s, tail(top), tail(cs))), edges), "")
+                return (True, cons(
+                    cons(
+                        l2b.get(xav_lbl_key(head(top))),
+                        xav_amir_handler_dlv_cfi(xav_amir_handler_st(s, tail(top), tail(cs)), (nst if al_truthy(tail_p) else st), tail_p, (al_bool((not al_truthy(tail_p))) and al_equal(tgt, "rt_unwind_return")))
+                    ),
+                    edges
+                ), "")
+
+# Handler entry state `hst` (xav-amir-handler-st) for a delivery from throw state `s` of this function (the state
+# before the transfer: a `call rt_unwind_return` step already clobbers rdi's marks): rax takes the F/S marks of the
+# delivered rdi (an rt_unwind_return transfer `uw-p`, or the inline catch-ret tail `tail-p`, which
+# also delivers rdx, rcx and r8 with their own marks), so a forged word never comes back as a clean value.
+def xav_amir_handler_dlv_cfi(hst: XaiAmirSt, s: XaiAmirSt, tail_p: bool, uw_p: bool) -> XaiAmirSt:
+    if (not (al_truthy(tail_p) or al_truthy(uw_p))):
+        return hst
+    else:
+        as_ = al_at(s, 14)
+        a1 = xav_cfa_put(al_at(hst, 14), 0, xav_cfi_has_p(as_, 0, 7), xav_cfi_has_p(as_, 16, 7), None)
+        a2 = (
+            xav_cfa_put(
+                xav_cfa_put(
+                    xav_cfa_put(a1, 2, xav_cfi_has_p(as_, 0, 2), xav_cfi_has_p(as_, 16, 2), None),
+                    1,
+                    xav_cfi_has_p(as_, 0, 1),
+                    xav_cfi_has_p(as_, 16, 1),
+                    None
+                ),
+                8,
+                xav_cfi_has_p(as_, 0, 8),
+                xav_cfi_has_p(as_, 16, 8),
+                None
+            )
+            if al_truthy(tail_p)
+            else a1
+        )
+        return xav_amir_st_cfi(hst, a2, al_at(hst, 15), al_at(hst, 16))
 
 # GC-root check of a store of `w` bytes into the thread context at offset `off` (direct gs: or through the exact TC
 # base) by `ins` in value-kind state `vk`: every collection scans mv-roots gs:[232..264) and extra-args
