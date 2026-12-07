@@ -608,6 +608,30 @@ xa_acr_rt_core_tc_pool_get() ->
         ],
         [
             routine,
+            "rt_acr_tc_bump",
+            [[cp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                while,
+                ['==', 0, 0],
+                [
+                    'let*',
+                    [[cur, i64, ['load-acq', i64, ['i64->ptr', cp], 0]], [slot, i64, ['and', cur, 63]]],
+                    ['if', ['or', ['==', cur, 0], ['==', slot, 32]], [ret, 0]],
+                    [
+                        'let-mv',
+                        [['_old', i64], [ok, b1]],
+                        [cas, i64, ['i64->ptr', cp], 0, cur, ['+', cur, 1]],
+                        ['if', ok, [ret, ['+', ['-', cur, slot], ['*', slot, 135168]]]]
+                    ]
+                ]
+            ],
+            [ret, 0]
+        ],
+        [
+            routine,
             "rt_acr_tc_get_ex",
             nil,
             '->',
@@ -619,6 +643,7 @@ xa_acr_rt_core_tc_pool_get() ->
                     [lk, i64, ['sym-addr', "acr_tcp_lock"]],
                     [fp, i64, ['sym-addr', "acr_tcp_free"]],
                     [batches, i64, ['sym-addr', "acr_tcp_batches"]],
+                    [cp, i64, ['sym-addr', "acr_tcp_cur"]],
                     [mslot, i64, [call, "rt_acr_mag_slot", 124088]]
                 ],
                 [
@@ -630,6 +655,15 @@ xa_acr_rt_core_tc_pool_get() ->
                         ['if', ['!=', tc, 0], [ret, tc, 0]]
                     ]
                 ],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['==', ['load-acq', i64, ['i64->ptr', fp], 0], 0],
+                        ['==', ['load-acq', i64, ['i64->ptr', batches], 0], 0]
+                    ],
+                    ['let', [[tc, i64, [call, "rt_acr_tc_bump", cp]]], ['if', ['!=', tc, 0], [ret, tc, 1]]]
+                ],
                 ['call-void', "rt_spin_lock", lk],
                 [
                     'let',
@@ -638,29 +672,21 @@ xa_acr_rt_core_tc_pool_get() ->
                 ],
                 [
                     'let',
-                    [
-                        [cur, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_cur"]], 0]],
-                        ['end', i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_end"]], 0]]
-                    ],
+                    [[tc, i64, [call, "rt_acr_tc_bump", cp]]],
+                    ['if', ['!=', tc, 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret, tc, 1]]]
+                ],
+                [
+                    'let',
+                    [[m, i64, [sys, mmap, 0, 4325376, 3, 34, -1, 0]]],
                     [
                         'if',
-                        ['==', cur, 'end'],
-                        [
-                            'let',
-                            [[m, i64, [sys, mmap, 0, 4325376, 3, 34, -1, 0]]],
-                            [
-                                'if',
-                                ['or', ['<=', m, 0], ['u>', m, -4096]],
-                                [progn, ['call-void', "rt_spin_unlock", lk], [ret, 0, 0]]
-                            ],
-                            ['set!', cur, m],
-                            [impl, ['acr-lib', ['call-void', "rt_acr_lib_track", m, ['or', 4325376, [shl, 1, 62]]]]],
-                            [store, i64, ['i64->ptr', ['sym-addr', "acr_tcp_end"]], 0, ['+', m, 4325376]]
-                        ]
+                        ['or', ['<=', m, 0], ['u>', m, -4096]],
+                        [progn, ['call-void', "rt_spin_unlock", lk], [ret, 0, 0]]
                     ],
-                    [store, i64, ['i64->ptr', ['sym-addr', "acr_tcp_cur"]], 0, ['+', cur, 135168]],
+                    [impl, ['acr-lib', ['call-void', "rt_acr_lib_track", m, ['or', 4325376, [shl, 1, 62]]]]],
+                    ['store-rel', i64, ['i64->ptr', cp], 0, ['+', m, 1]],
                     ['call-void', "rt_spin_unlock", lk],
-                    [ret, cur, 1]
+                    [ret, m, 1]
                 ]
             ]
         ],

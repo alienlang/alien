@@ -1005,27 +1005,35 @@
               ;; the snapshot, then recv checks the kill flag before touching mail or user code.
               (if (!= detach 0) (store i64 (i64->ptr act) 32 0))
               (if (!= sdet 0) (store i64 (i64->ptr act) 40 0))
-              (call-void "rt_spin_lock" w)
-              (if (or (!= (load i64 (i64->ptr act) 168) 0)
-                      (== (load-acq i64 (i64->ptr act) 192) 2))
-                (progn
-                  (call-void "rt_acr_timer_remove_locked" w act)
-                  (store i64 (i64->ptr act) 16 0)
-                  (store i64 (i64->ptr act) 128 0)
-                  (call-void "rt_acr_runq_push_locked" w act)
-                  (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
-                    (set! wake_p 1)))
-                (progn
-                  (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
-                  (store-rel i64 (i64->ptr act) 16 4)
-                  ;; rt_acr_park_timer_locked keys an absolute deadline in the heap or queues a relative one
-                  ;; unarmed; 0 = no heap memory: requeue instead, so recv rechecks it and never oversleeps.
-                  (if (== (call "rt_acr_park_timer_locked" w act park_dl) 0)
-                    (progn
-                      (store i64 (i64->ptr act) 16 0)
-                      (store i64 (i64->ptr act) 128 0)
-                      (call-void "rt_acr_runq_push_locked" w act)))))
-              (call-void "rt_spin_unlock" w)
+              ;; A timer-free park changes no worker-owned queue. The mailbox lock still serializes wake and kill
+              ;; with publication of the off-stack actor. Never skip the worker lock for an existing heap member.
+              (let ((ready i64 (if (or (!= (load i64 (i64->ptr act) 168) 0)
+                                       (== (load-acq i64 (i64->ptr act) 192) 2)) 1 0)))
+                (if (and (> park_dl -2) (<= park_dl 0) (== ready 0) (== (load i64 (i64->ptr act) 144) 0))
+                  (progn
+                    (store i64 (i64->ptr act) 128 0)
+                    (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+                    (store-rel i64 (i64->ptr act) 16 4))
+                  (progn
+                    (call-void "rt_spin_lock" w)
+                    (if (!= ready 0)
+                      (progn
+                        (call-void "rt_acr_timer_remove_locked" w act)
+                        (store i64 (i64->ptr act) 16 0)
+                        (store i64 (i64->ptr act) 128 0)
+                        (call-void "rt_acr_runq_push_locked" w act)
+                        (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
+                          (set! wake_p 1)))
+                      (progn
+                        (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+                        (store-rel i64 (i64->ptr act) 16 4)
+                        ;; On timer allocation failure, requeue so recv rechecks the clock.
+                        (if (== (call "rt_acr_park_timer_locked" w act park_dl) 0)
+                          (progn
+                            (store i64 (i64->ptr act) 16 0)
+                            (store i64 (i64->ptr act) 128 0)
+                            (call-void "rt_acr_runq_push_locked" w act)))))
+                    (call-void "rt_spin_unlock" w))))
               (call-void "rt_spin_unlock" mlk)
               (if (!= detach 0) (call-void "rt_acr_tc_put" atc))
               (if (!= sdet 0)
@@ -1562,10 +1570,14 @@
               (store i64 (i64->ptr (sym-addr "acr_sim_tc_oom")) 0 fail_reattach)))
           (store-rel i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0 slab_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0 nur_bytes)
-          (let* ((max_nur i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 262144 0 262144))
+          ;; A negative cap selects the automatic nursery growth policy; an explicit cap selects size alone.
+          (let* ((raw_nur i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 -1 0 262144))
+                 (max_nur i64 (if (< raw_nur 0) 262144 raw_nur))
                  (main_nur i64 (tc-load nursery-size))
-                 (cap i64 (if (and (> main_nur 0) (< main_nur max_nur)) main_nur max_nur)))
-            (store-rel i64 (i64->ptr (sym-addr "acr_nursery_max")) 0 (if (== slab_en 0) 0 (and cap -16384))))
+                 (cap i64 (if (and (> main_nur 0) (< main_nur max_nur)) main_nur max_nur))
+                 (aligned i64 (and cap -16384)))
+            (store-rel i64 (i64->ptr (sym-addr "acr_nursery_max")) 0
+              (if (== slab_en 0) 0 (if (< raw_nur 0) (- 0 aligned) aligned))))
           (store-rel i64 (i64->ptr (sym-addr "acr_tc_cache")) 0 tc_cache)
           (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ msg_cap 1))
           (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ old_cap 1))

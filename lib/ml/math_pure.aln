@@ -45,10 +45,10 @@
   ;; Inline exact rounding error a * b - p of p = fl(a * b) by Veltkamp splitting, for |a|, |b| < 2^995; the
   ;; arguments must be variables or literals.
   (defmacro mul-err (a b p)
-    `(let* ((ah# (f64- (f64* ,a 134217729.0) (f64- (f64* ,a 134217729.0) ,a)))
-            (al# (f64- ,a (f64- (f64* ,a 134217729.0) (f64- (f64* ,a 134217729.0) ,a))))
-            (bh# (f64- (f64* ,b 134217729.0) (f64- (f64* ,b 134217729.0) ,b)))
-            (bl# (f64- ,b (f64- (f64* ,b 134217729.0) (f64- (f64* ,b 134217729.0) ,b)))))
+    `(let* ((ah# (f64- (f64* 134217729.0 ,a) (f64- (f64* 134217729.0 ,a) ,a)))
+            (al# (f64- ,a (f64- (f64* 134217729.0 ,a) (f64- (f64* 134217729.0 ,a) ,a))))
+            (bh# (f64- (f64* 134217729.0 ,b) (f64- (f64* 134217729.0 ,b) ,b)))
+            (bl# (f64- ,b (f64- (f64* 134217729.0 ,b) (f64- (f64* 134217729.0 ,b) ,b)))))
        (f64+ (f64+ (f64+ (f64- (f64* ah# bh#) ,p) (f64* ah# bl#)) (f64* al# bh#)) (f64* al# bl#))))
 
   ;; Exact 2^e for e in [-1074, 1023]: bits->f64 of a fixnum pattern gives 2^(e - 895) for |e| <= 127.
@@ -58,13 +58,14 @@
       (let ((h (fxshr e 1)))
         (f64* (pow2i h) (pow2i (fx- e h))))))
 
-  ;; Expands descending coefficients into a flat Horner chain with separate multiply and add roundings.
+  ;; Expands descending coefficients into a flat Horner chain with separate multiply and add roundings. The
+  ;; accumulator leads each product (acc x = x acc), so the dying accumulator's register takes it in place.
   (defmacro horner-f64 (acc x seed &rest coefficients)
     (let ((bindings (lambda (self cs rev)
                       (if (null cs)
                         (reverse rev)
                         (self self (cdr cs)
-                          (cons `(,acc (f64+ ,(car cs) (f64* ,x ,acc))) rev))))))
+                          (cons `(,acc (f64+ ,(car cs) (f64* ,acc ,x))) rev))))))
       `(let* ,(bindings bindings coefficients (list (list acc seed))) ,acc)))
 
   ;; Reads the f64 at byte offset off of a table literal (an inline bounds-checked load).
@@ -282,19 +283,19 @@
   ;; comes out +0.0 either way.
   (defmacro exp-parts (x xt sc tmp top body)
     `(let* ((tab# (exp-tab))
-            (ks# (f64+ (f64* ,x 184.6649652337873) 6755399441055744.0))
+            (ks# (f64+ (f64* 184.6649652337873 ,x) 6755399441055744.0))
             (kd# (f64- ks# 6755399441055744.0))
             (k# (shifted-int ks#))
             (r# ,(if (eq xt 'none)
-                   `(f64- (f64- ,x (f64* kd# (exp-c tab# 0))) (f64* kd# (exp-c tab# 1)))
-                   `(f64+ (f64- (f64- ,x (f64* kd# (exp-c tab# 0))) (f64* kd# (exp-c tab# 1))) ,xt)))
+                   `(f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#))
+                   `(f64+ (f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#)) ,xt)))
             (j# (fxshl (fxand k# 127) 4))
             (,top (fxshr k# 7))
             (,sc (tab-f64 tab# (fx+ j# 8)))
             (r2# (f64* r# r#))
             (,tmp (f64+ (f64+ (f64+ (tab-f64 tab# j#) r#)
-                              (f64* r2# (f64+ (exp-c tab# 2) (f64* r# (exp-c tab# 3)))))
-                        (f64* (f64* r2# r2#) (f64+ (exp-c tab# 4) (f64* r# (exp-c tab# 5)))))))
+                              (f64* (f64+ (exp-c tab# 2) (f64* (exp-c tab# 3) r#)) r2#))
+                        (f64* (f64* r2# r2#) (f64+ (exp-c tab# 4) (f64* (exp-c tab# 5) r#))))))
        ,body))
 
   ;; (sc + sc * tmp) * 2^(top - 895) for |top| <= 127, where bits->f64 of a fixnum pattern gives 2^(top - 895).
@@ -359,17 +360,17 @@
   ;; 2^r - 1), then evaluates body; needs |x| < 2^44.
   (defmacro exp2-parts (x sc tmp top body)
     `(let* ((tab# (exp-tab))
-            (ks# (f64+ (f64* ,x 128.0) 6755399441055744.0))
+            (ks# (f64+ (f64* 128.0 ,x) 6755399441055744.0))
             (kd# (f64- ks# 6755399441055744.0))
             (k# (shifted-int ks#))
-            (r# (f64- ,x (f64* kd# (exp-c tab# 6))))
+            (r# (f64- ,x (f64* (exp-c tab# 6) kd#)))
             (j# (fxshl (fxand k# 127) 4))
             (r2# (f64* r# r#))
             (,top (fxshr k# 7))
             (,sc (tab-f64 tab# (fx+ j# 8)))
-            (,tmp (f64+ (f64+ (f64+ (tab-f64 tab# j#) (f64* r# (exp-c tab# 7)))
-                              (f64* r2# (f64+ (exp-c tab# 8) (f64* r# (exp-c tab# 9)))))
-                        (f64* (f64* r2# r2#) (f64+ (exp-c tab# 10) (f64* r# (exp-c tab# 11)))))))
+            (,tmp (f64+ (f64+ (f64+ (tab-f64 tab# j#) (f64* (exp-c tab# 7) r#))
+                              (f64* (f64+ (exp-c tab# 8) (f64* (exp-c tab# 9) r#)) r2#))
+                        (f64* (f64* r2# r2#) (f64+ (exp-c tab# 10) (f64* (exp-c tab# 11) r#))))))
        ,body))
 
   ;; 2^x with IEEE-754 special cases: NaN propagates, +inf from 1024, +0.0 at or below -1075; |x| < 127 (tested as
@@ -396,7 +397,8 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Binds normalized hi + lo = ln(x * 2^ka) (relative error about 2^-66) for x in [2^-127, 2^128), then body.
-  ;; x = 2^k z with z in [0.6875, 1.375) read through the fixnum window; 1/c has at most 9 bits, so
+  ;; x = 2^k z with z in [0.6875, 1.375) read through the fixnum window (z's pattern b - 2^52 k is the low 52 bits
+  ;; of b - 2^52 127.375 plus that offset, one mask and one add off the shifts that give k); 1/c has at most 9 bits, so
   ;; a 21-bit zhi makes z/c - 1 = rhi + rlo exact, and k ln2hi + ln(c) is exact on its 2^-42 grid. The two
   ;; c = 1 buckets around 1 reach r = 2^-7, so the polynomial is fitted on [-0.0056, 0.0079] (absolute 2^-81 there).
   ;; z stays scaled by 2^-895 as read and the table holds 2^895 / c, so every product and split is the exact
@@ -409,29 +411,29 @@
          (let* ((tmp# (fx- b# 573646002536316928))
                 (k# (fxshr tmp# 52))
                 (o# (fxshl (fxand (fxshr tmp# 45) 127) 5))
-                (z# (bits->f64 (fx- b# (fxshl k# 52))))
+                (z# (bits->f64 (fx+ (fxand tmp# 4503599627370495) 573646002536316928)))
                 (invc# (tab-f64 tab# o#))
                 (kd# (f64 (fx+ k# ,ka)))
-                (zc# (f64* z# (log-c tab# 0)))
+                (zc# (f64* (log-c tab# 0) z#))
                 (zhi# (f64- zc# (f64- zc# z#)))
                 (rhi# (f64- (f64* zhi# invc#) (log-c tab# 1)))
                 (rlo# (f64* (f64- z# zhi#) invc#))
                 (r# (f64+ rhi# rlo#))
-                (t1# (f64+ (f64* kd# (log-c tab# 2)) (tab-f64 tab# (fx+ o# 8))))
+                (t1# (f64+ (f64* (log-c tab# 2) kd#) (tab-f64 tab# (fx+ o# 8))))
                 (t2# (f64+ t1# r#))
                 (lo1# (f64+ (f64* kd# (log-c tab# 3)) (tab-f64 tab# (fx+ o# 16))))
                 (lo2# (f64+ (f64- t1# t2#) r#))
-                (arhi2# (f64* rhi# (f64* (log-c tab# 4) rhi#)))
+                (arhi2# (f64* (f64* (log-c tab# 4) rhi#) rhi#))
                 (hi0# (f64+ t2# arhi2#))
-                (lo3# (f64* rlo# (f64* (log-c tab# 4) (f64+ r# rhi#))))
+                (lo3# (f64* rlo# (f64* (log-c tab# 4) (f64+ rhi# r#))))
                 (lo4# (f64+ (f64- t2# hi0#) arhi2#))
                 (r2# (f64* r# r#))
                 (p# (f64* (f64* r2# r#)
-                          (f64+ (f64+ (log-c tab# 5) (f64* r# (log-c tab# 6)))
-                                (f64+ (f64* r2# (f64+ (log-c tab# 7) (f64* r# (log-c tab# 8))))
+                          (f64+ (f64+ (log-c tab# 5) (f64* (log-c tab# 6) r#))
+                                (f64+ (f64* (f64+ (log-c tab# 7) (f64* (log-c tab# 8) r#)) r2#)
                                       (f64* (f64* r2# r2#)
-                                            (f64+ (f64+ (log-c tab# 9) (f64* r# (log-c tab# 10)))
-                                                  (f64* r2# (log-c tab# 11))))))))
+                                            (f64+ (f64+ (log-c tab# 9) (f64* (log-c tab# 10) r#))
+                                                  (f64* (log-c tab# 11) r2#)))))))
                 (lo0# (f64+ (f64+ (f64+ (f64+ lo1# lo2#) lo3#) lo4#) p#))
                 (,hi (f64+ hi0# lo0#))
                 (,lo (f64+ (f64- hi0# ,hi) lo0#)))
@@ -615,12 +617,13 @@
   (defmacro cos-kern (tab r dr)
     `(let* ((z# (f64* ,r ,r))
             (z2# (f64* z# z#))
-            (q# (f64+ (f64+ (trig-c ,tab 9) (f64* z# (trig-c ,tab 10)))
-                      (f64* z2# (f64+ (f64+ (trig-c ,tab 11) (f64* z# (trig-c ,tab 12)))
-                                      (f64* z2# (f64+ (trig-c ,tab 13) (f64* z# (trig-c ,tab 14))))))))
+            (q# (f64+ (f64+ (trig-c ,tab 9) (f64* (trig-c ,tab 10) z#))
+                      (f64* (f64+ (f64+ (trig-c ,tab 11) (f64* (trig-c ,tab 12) z#))
+                                  (f64* (f64+ (trig-c ,tab 13) (f64* (trig-c ,tab 14) z#)) z2#))
+                            z2#)))
             (w# (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) z#))))
        (f64+ w# (f64+ (f64- (f64- (trig-c ,tab 7) w#) (f64* (trig-c ,tab 8) z#))
-                      (f64- (f64* z2# q#) (f64* ,r ,dr))))))
+                      (f64- (f64* q# z2#) (f64* ,r ,dr))))))
 
   ;; Sin and cos weights (+1 0), (0 +1), (-1 0), (0 -1) of quadrants 0..3 (16 bytes per quadrant), then the trig
   ;; kernel constants (read by trig-c).
@@ -644,12 +647,12 @@
   ;; underflow here, so it decides exactly like the absolute values did.
   (def- trig-mid ((x f64) (shift i64)) -> f64
     (let* ((tab (trig-tab))
-           (ks (f64+ (f64* x 0.6366197723675814) 6755399441055744.0))
+           (ks (f64+ (f64* 0.6366197723675814 x) 6755399441055744.0))
            (kd (f64- ks 6755399441055744.0))
-           (t0 (f64- x (f64* kd (trig-c tab 15))))
-           (w (f64* kd (trig-c tab 16)))
+           (t0 (f64- x (f64* (trig-c tab 15) kd)))
+           (w (f64* (trig-c tab 16) kd))
            (y (f64- t0 w))
-           (tt (f64* kd (trig-c tab 17)))
+           (tt (f64* (trig-c tab 17) kd))
            (q (fxand (fx+ (shifted-int ks) shift) 3)))
       (if (f64> (f64* (f64- y tt) (f64+ y tt)) 0.0)
         (quad-kern q y (f64- (f64- t0 y) w))
