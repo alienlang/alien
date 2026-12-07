@@ -158,8 +158,15 @@
     (t "-O1 GC64K")))
 
 ;; Return the standard ML test modes.
-(def ml-modes ()
-  (list 'o1 'o2 'o1gc))
+;; True when fast tier (--fast / ALIEN_ML_FAST=1) is active (-O2 + -O1 GC64K).
+(def- ml-fast-p () -> bool (!io !exec)
+  (equal (or (sh/getenv "ALIEN_ML_FAST") "") "1"))
+
+;; Optimization/GC matrix for ML suites (3 modes in --full; 2 modes -O2/-O1 GC64K in --fast).
+(def ml-modes () (!io !exec)
+  (if (ml-fast-p)
+    (list 'o2 'o1gc)
+    (list 'o1 'o2 'o1gc)))
 
 ;; Run file's main in every mode of modes with optional extra flags, requiring marker.
 (def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)
@@ -2374,51 +2381,159 @@
 (def usage-str () -> str
   "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
 
-;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
+;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8; full runs m0..m4 + m8).
+(def- cpu-ml-sections ((fast bool)) -> (list str)
+  (if fast
+    (list "m0" "m1a" "m1b" "m2b" "m3a" "m3b" "m4")
+    (list "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m8")))
+
+;; Parse leading --fast, --full, --jobs N / -j N flags, returning #(jobs fast-mode rest err).
+;; jobs=0 means unspecified; fast-mode is 'fast, 'full, or 'default.
+(def- parse-ml-flags ((args (list str)) (jobs i64) (fmode sym)) -> (tuple i64 sym (list str) str)
+  (cond
+    ((null args) (vec jobs fmode nil ""))
+    ((equal (car args) "--fast") (parse-ml-flags (cdr args) jobs 'fast))
+    ((equal (car args) "--full") (parse-ml-flags (cdr args) jobs 'full))
+    ((or (equal (car args) "--jobs") (equal (car args) "-j"))
+     (if (null (cdr args))
+       (vec jobs fmode nil "missing integer argument for --jobs")
+       (let ((n (s/parse-uint (cadr args))))
+         (if (or (null n) (fx< n 1) (fx> n 32))
+           (vec jobs fmode nil "invalid --jobs value (expected 1..32)")
+           (parse-ml-flags (cddr args) n fmode)))))
+    (t (vec jobs fmode args ""))))
+
+;; Parse CLI arguments into #(kind section cert-path jobs fmode), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
+  (let* ((fl (parse-ml-flags args 0 'default))
+         (jobs (at fl 0))
+         (fmode (at fl 1))
+         (rest0 (at fl 2))
+         (ferr (at fl 3))
+         (valid-sections (list "all" "cpu" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
     (cond
-      ((null args) (vec 'run "all" ""))
-      ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
-      ((equal (car args) "verify")
-       (let ((rest (cdr args)))
+      ((not (equal ferr "")) (vec 'err "" "" jobs fmode))
+      ((null rest0) (vec 'run "all" "" jobs fmode))
+      ((or (equal (car rest0) "-h") (equal (car rest0) "--help")) (vec 'help "" "" jobs fmode))
+      ((equal (car rest0) "verify")
+       (let ((rest (cdr rest0)))
          (cond
-           ((null rest) (vec 'run "verify" "/tmp/alien_ml_verify_cert.json"))
+           ((null rest) (vec 'run "verify" "/tmp/alien_ml_verify_cert.json" jobs fmode))
            ((and (equal (car rest) "--cert")
                  (pairp (cdr rest))
                  (null (cddr rest))
                  (fx> (len (cadr rest)) 0))
-            (vec 'run "verify" (cadr rest)))
-           (t (vec 'err "" "")))))
-      ((and (null (cdr args)) (member (car args) valid-sections))
-       (vec 'run (car args) ""))
-      (t (vec 'err "" "")))))
+            (vec 'run "verify" (cadr rest) jobs fmode))
+           (t (vec 'err "" "" jobs fmode)))))
+      ((and (null (cdr rest0)) (member (car rest0) valid-sections))
+       (vec 'run (car rest0) "" jobs fmode))
+      (t (vec 'err "" "" jobs fmode)))))
 
-;; Entry point parsing CLI arguments, running selected ML suites, and returning exit status 0 iff zero failures.
-(def xa-cli-main () (!io !fs !fs-ro !exec !try)
+;; Build parallel worker jobs invoking this runner for each ML milestone section.
+(def- build-ml-par-jobs ((self-bin str) (env (list (pair str str))) (cwd str) (fast bool)
+                         (secs (list str)) (acc (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))))
+    -> (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))
+  (if (null secs)
+    (reverse acc)
+    (let* ((sec (car secs))
+           (argv (if fast (list self-bin "--fast" "--jobs" "1" sec) (list self-bin "--full" "--jobs" "1" sec))))
+      (build-ml-par-jobs self-bin env cwd fast (cdr secs)
+                         (cons (vec (vec sec "") argv env cwd 600) acc)))))
+
+;; Collect and print distinct [SKIP] lines from an ML worker's output.
+(def- collect-ml-skips ((lines (list str)) (seen (map str bool)) (nskip i64)) -> (pair (map str bool) i64) !io
+  (if (null lines)
+    (cons seen nskip)
+    (let ((tl (s/trim (car lines))))
+      (if (and (s/starts-with tl "[SKIP]") (not (has seen tl)))
+        (progn
+          (print (cat "  " tl))
+          (collect-ml-skips (cdr lines) (put seen tl t) (fx+ nskip 1)))
+        (collect-ml-skips (cdr lines) seen nskip)))))
+
+;; Report parallel ML milestone worker results in deterministic order, preserving [SKIP] lines.
+(def- report-ml-par ((results (list (tuple (tuple str str) i64 str str i64)))
+                     (passed i64) (failed i64) (seen (map str bool)) (skips i64))
+    -> (tuple i64 i64 i64) !io
+  (if (null results)
+    (vec passed failed skips)
+    (let* ((r (car results))
+           (sec (at (at r 0) 0))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (ms (at r 4)))
+      (if (fx= rc 0)
+        (let* ((_p (print (cat "[PASS] ML suite " sec " (" (str ms) " ms)")))
+               (sk (collect-ml-skips (s/split-lines out) seen skips)))
+          (report-ml-par (cdr results) (fx+ passed 1) failed (car sk) (cdr sk)))
+        (progn
+          (print (cat "[FAIL] ML suite " sec " (rc=" (str rc) ", " (str ms) " ms)"))
+          (print (s/rstrip-nl (cat out "\n" err)))
+          (report-ml-par (cdr results) passed (fx+ failed 1) seen skips))))))
+
+;; Execute CPU milestone suites via sh/run-parallel (respects explicit --jobs 1..32; default 8 when unspecified).
+(def- run-cpu-parallel ((jobs-arg i64) (fast bool)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((start (sys-time-ns))
+         (jobs (if (fx> jobs-arg 0) jobs-arg 8))
+         (secs (cpu-ml-sections fast))
+         (env (list (cons "ALIEN_ML_FAST" (if fast "1" "0"))))
+         (cwd (or (sh/cwd) "."))
+         (jlist (build-ml-par-jobs (car (sys-argv)) env cwd fast secs nil))
+         (_ (print (cat "=== Running " (str (len secs)) " ML CPU suites (jobs="
+                        (str jobs) (if fast ", --fast: m0..m1b,m2b,m3a..m4 (-O2+GC64K)" ", --full: m0..m4,m8") ") ===")))
+         (results (sh/run-parallel jobs jlist))
+         (tally (report-ml-par results 0 0 (map) 0))
+         (skips (at tally 2))
+         (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
+    (print (cat "=== ML CPU Summary: " (str (at tally 0)) " suites passed, " (str (at tally 1))
+                " failed, " (str skips) " distinct skipped checks (" (str ms) " ms) ==="))
+    (cond
+      ((fx> (at tally 1) 0) 1)
+      ((fx> skips 0)
+       (print (cat "All executed ML CPU tests PASSED-WITH-SKIPS (" (str skips) " distinct skipped checks above are NOT verified)"))
+       0)
+      (t 0))))
+
+;; Entry point parsing CLI arguments, running selected ML suites (or parallel cpu suite), and returning 0 iff zero failures.
+(def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
   (let* ((parsed (parse-cli-args (cdr (sys-argv))))
          (kind (at parsed 0))
          (section (at parsed 1))
-         (cert-path (at parsed 2)))
+         (cert-path (at parsed 2))
+         (jobs (at parsed 3))
+         (fmode (at parsed 4))
+         (cur-fast (equal (or (sh/getenv "ALIEN_ML_FAST") "") "1"))
+         (want-fast (cond ((eq fmode 'fast) t) ((eq fmode 'full) nil) (t cur-fast))))
     (cond
       ((eq kind 'help)
        (progn
          (print (usage-str))
-         (print "  m0..m12   Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
-         (print "  m8_llama  Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main across -O1, -O2, GC64K)")
-         (print "  verify    Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
-         (print "  cuda      Live physical NVIDIA GPU silicon certification (--require-gpu, + M14/M11 CUDA parity)")
-         (print "  multigpu  Multi-GPU physical CUDA certification (GAP-6 P2P/NCCL/FSDP/DLPack + Llama-3 70B TP=4)")
-         (print "  m13       Static-plan, scale smoke, PyTorch/FX import, FFI, hybrid TBE, Metal/Vulkan/NEON, Lean 4 proofs, T12 types, A100 parity")
-         (print "  m14       GAP-1..6 (quant MMA, BSHD/cuBLASLt, decode GEMV, CPU BF16 packs, A100 train, multi-GPU/DLPack)")
-         (print "            + ViT-B/16 & OSS framework parity, W34 safety/safetensors, W5 vec4 TBE, GGUF Q8_0 / Q4_0 decode")
-         (print "  m14_parity ViT-B/16, OSS GPU/CPU framework parity, W34 safety/safetensors, and W5 vec4 TBE suites")
-         (print "  fp8       E4M3FN codec, PTX certification, and RecSys runtime tests (CUDA opt-in)")
+         (print "  --fast / --full  Select 2-mode (-O2, GC64K) or full 3-mode (-O1, -O2, GC64K) matrix")
+         (print "  --jobs N         Parallel worker count for cpu suite (1..32; default 8)")
+         (print "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4 in --fast; adds m2a,m8 in --full)")
+         (print "  m0..m12          Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
+         (print "  m8_llama         Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main)")
+         (print "  verify           Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
+         (print "  cuda             Live physical NVIDIA GPU silicon certification (--require-gpu, + M14/M11 CUDA parity)")
+         (print "  multigpu         Multi-GPU physical CUDA certification (GAP-6 P2P/NCCL/FSDP/DLPack + Llama-3 70B TP=4)")
+         (print "  m13              Static-plan, scale smoke, PyTorch/FX import, FFI, hybrid TBE, Metal/Vulkan/NEON, Lean 4 proofs, T12 types, A100 parity")
+         (print "  m14              GAP-1..6 (quant MMA, BSHD/cuBLASLt, decode GEMV, CPU BF16 packs, A100 train, multi-GPU/DLPack)")
+         (print "  m14_parity       ViT-B/16, OSS GPU/CPU framework parity, W34 safety/safetensors, and W5 vec4 TBE suites")
+         (print "  fp8              E4M3FN codec, PTX certification, and RecSys runtime tests (CUDA opt-in)")
          0))
       ((eq kind 'err)
        (progn
          (print-err (usage-str))
          2))
+      ((equal section "cpu")
+       (run-cpu-parallel jobs want-fast))
+      ((and (or (eq fmode 'fast) (eq fmode 'full)) (not (eq want-fast cur-fast)))
+       (let ((r (sh/exec-in-dir (or (sh/cwd) ".") (list (cons "ALIEN_ML_FAST" (if want-fast "1" "0")))
+                  (list (car (sys-argv)) "--jobs" "1" section) "")))
+         (print (s/rstrip-nl (at r 1)))
+         (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) nil)
+         (at r 0)))
       (t
        (let ((repo-dir (resolve-repo-dir)))
          (if (or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/ml/m0_num_test.aln"))))
@@ -2430,7 +2545,7 @@
                (progn
                  (print-err "Error: alien binary not found (set ALIEN_BIN=/path/to/alien)")
                  1)
-               (let ((tmp-dir (sh/mktemp-dir "exp_ml_test")))
+               (let ((tmp-dir (sh/mktemp-dir "ml_test")))
                  (if (null tmp-dir)
                    (progn
                      (print-err "Error: failed to create temporary directory")
@@ -2452,15 +2567,7 @@
                          (print "")
                          (print (cat "=== ML Test Summary: " (str p-cnt) " passed, " (str f-cnt) " failed, " (str s-cnt) " skipped ==="))
                          (cond
-                           ((fx> f-cnt 0)
-                            (print "Some ML tests FAILED!")
-                            1)
-                           ((fx= p-cnt 0)
-                            (print "No ML test PASSED: every selected suite was skipped, so nothing was verified (FAIL)")
-                            1)
-                           ((fx> s-cnt 0)
-                            (print (cat "All executed ML tests PASSED-WITH-SKIPS (" (str s-cnt) " skipped)"))
-                            0)
-                           (t
-                            (print "All executed ML tests PASSED!")
-                            0)))))))))))))))
+                           ((fx> f-cnt 0) (print "Some ML tests FAILED!") 1)
+                           ((fx= p-cnt 0) (print "No ML test PASSED: every selected suite was skipped (FAIL)") 1)
+                           ((fx> s-cnt 0) (print (cat "All executed ML tests PASSED-WITH-SKIPS (" (str s-cnt) " skipped)")) 0)
+                           (t (print "All executed ML tests PASSED!") 0)))))))))))))))
