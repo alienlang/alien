@@ -906,6 +906,19 @@ static bool rt_mtl_v_cast(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                 : rt_metal_cast_f16_to_f32(st->metal, X.s->metal_handle, Y.s->metal_handle, n);
         return rt_mtl_status(st, ms, "MTL_CAST", e);
     }
+#ifdef ALIEN_ML_WITH_VULKAN
+    if (st->vulkan) {
+        if (n == 0u) return true;
+        RtVulkanJob job = {
+            .op = to16 ? RT_VK_CAST_F32_F16 : RT_VK_CAST_F16_F32,
+            .in = { rt_vk_input(X.s, 0, n) },
+            .out = Y.s->host_ptr,
+            .out_bytes = (size_t)n * (to16 ? sizeof(uint16_t) : sizeof(float)),
+            .n = n
+        };
+        return rt_vk_execute(st, &job, e);
+    }
+#endif
     for (uint64_t i = 0; i < n; ++i) {
         if (to16) ((uint16_t *)Y.s->host_ptr)[i] = rt_f32_to_f16(((const float *)X.s->host_ptr)[i]);
         else ((float *)Y.s->host_ptr)[i] = rt_f16_to_f32(((const uint16_t *)X.s->host_ptr)[i]);
@@ -939,6 +952,25 @@ static bool rt_mtl_v_copy(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
         return rt_mtl_status(st, rt_metal_copy_strided_f32(st->metal, S.s->metal_handle, D.s->metal_handle, &c),
                              "MTL_COPY", e);
     }
+#ifdef ALIEN_ML_WITH_VULKAN
+    if (st->vulkan) {
+        uint64_t src_end = c.src_off + (uint64_t)(c.n0 - 1u) * c.src_s0 + (uint64_t)(c.n1 - 1u) * c.src_s1 + (uint64_t)c.n2;
+        uint64_t dst_end = c.dst_off + (uint64_t)(c.n0 - 1u) * c.dst_s0 + (uint64_t)(c.n1 - 1u) * c.dst_s1 + (uint64_t)c.n2;
+        RtVulkanCopy3D vc = {
+            c.n0, c.n1, c.n2,
+            c.src_off, c.src_s0, c.src_s1,
+            c.dst_off, c.dst_s0, c.dst_s1
+        };
+        RtVulkanJob job = {
+            .op = RT_VK_COPY_STRIDED,
+            .in = { rt_vk_input(S.s, 0, (size_t)src_end) },
+            .out = D.s->host_ptr,
+            .out_bytes = (size_t)dst_end * sizeof(float),
+            .copy = vc
+        };
+        return rt_vk_execute(st, &job, e);
+    }
+#endif
     const float *src = (const float *)S.s->host_ptr;
     float *dst = (float *)D.s->host_ptr;
     for (uint64_t i0 = 0; i0 < c.n0; ++i0) {
