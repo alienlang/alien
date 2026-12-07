@@ -26,8 +26,13 @@
   ;; Exact cross of positively scaled Cartesian direction vectors.
   (def- det ((a Dir) (b0 Dir)) -> int (- (* (car a) (cdr b0)) (* (cdr a) (car b0))))
 
-  ;; Orientation is evaluated on rational input vertices, not rounded coordinates.
-  (def- turn ((a b/Point) (b0 b/Point) (c b/Point)) -> int (det (direction a b0) (direction a c)))
+  ;; Orientation is evaluated on rational input vertices, not rounded coordinates (the cross product of the two
+  ;; scaled directions from a, without allocating them).
+  (def- turn ((a b/Point) (b0 b/Point) (c b/Point)) -> int
+    (let* ((u (at a 2)) (x (at a 0)) (y (at a 1)) (v (at b0 2)) (w (at c 2))
+           (ux (- (* (at b0 0) u) (* x v))) (uy (- (* (at b0 1) u) (* y v)))
+           (vx (- (* (at c 0) u) (* x w))) (vy (- (* (at c 1) u) (* y w))))
+      (- (* ux vy) (* uy vx))))
 
   ;; Fill a bounded flat output without large variadic calls or repeated copying.
   (def- (fill a) ((xs (list a)) (v (!vec a)) (i i64)) -> (vec a)
