@@ -39,15 +39,16 @@
           (set! remaining (- remaining 1)))
         (return (- n remaining))))
 
-    ;; Recycles frame 1 and uses the returned frame ID for both free and checksum.
+    ;; Recycle frame 1 and count completed pairs without a separate hot-loop comparison.
     (def l0_frame ((bm (slice u8 mut)) (n i64)) -> i64
-      (let ((sum i64 0))
-        (while (< sum n)
+      (if (<= n 0) (return 0))
+      (let ((remaining i64 n))
+        (while (!= remaining 0)
           (let ((fid i64 (call-leaf phys_alloc_frame bm)))
             (if (!= fid 1) (return -1))
             (if (!= (call-leaf phys_free_frame bm fid) 0) (return -1))
-            (set! sum (+ sum fid))))
-        (return sum)))
+            (set! remaining (- remaining 1))))
+        (return (- n remaining))))
 
     ;; Dispatches to exactly one checksum loop, with no boxed values or safepoints.
     (def l0_run ((a (slice u8 mut)) (b (slice u8 mut)) (sample i64)) -> i64
@@ -63,7 +64,7 @@
       (if (and (= (len name) 5) (= (load-u32 name 0) 1835102822) (= (at name 4) 101)) (return 2)) ; frame
       (return -1))
 
-    ;; Packs mode into two low bits; caps N at UINT32_MAX so ring cursors cannot overflow.
+    ;; Packs mode into two low bits; keeps each run within the 32-bit ring cursor range.
     (def l0_parse ((name (slice u8)) (digits (slice u8))) -> i64
       (let ((mode i64 (call-leaf l0_mode name)) (i i64 0) (n i64 0))
         (if (or (< mode 0) (= (len digits) 0) (> (len digits) 10)) (return -1))
