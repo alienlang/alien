@@ -45,11 +45,25 @@ typedef enum {
     /* This is Lt BGRADA. The row-major B is passed as Lt's first operand. */
     RT_LT_BGRADB = 256,
     /* CR8-W3 pseudo-epilogue: Lt BIAS, then an in-place SiLU on the output (Lt has no SiLU epilogue). */
-    RT_LT_SILU_BIAS = 4 | 0x10000
+    RT_LT_SILU_BIAS = 4 | 0x10000,
+    /* CR10-W1: bias-free activations (Lt RELU / GELU, and Lt NONE + in-place SiLU) for POP_LT_GEMM. */
+    RT_LT_RELU = 2,
+    RT_LT_GELU = 32,
+    RT_LT_SILU = 1 | 0x10000
 } RtLtEpilogue;
 
 /* The cuBLASLt epilogue that realizes ep (pseudo-epilogues map to the Lt part they run). */
-static uint32_t rt_lt_native_epilogue(RtLtEpilogue ep) { return ep == RT_LT_SILU_BIAS ? (uint32_t)RT_LT_BIAS : (uint32_t)ep; }
+static uint32_t rt_lt_native_epilogue(RtLtEpilogue ep) {
+    return ep == RT_LT_SILU_BIAS ? (uint32_t)RT_LT_BIAS : ep == RT_LT_SILU ? (uint32_t)RT_LT_NONE : (uint32_t)ep;
+}
+
+/* CR10-W1: true when ep reads (or, for the bgrad epilogues, writes) a length-N bias operand. */
+static bool rt_lt_ep_takes_bias(RtLtEpilogue ep) {
+    return ep != RT_LT_NONE && ep != RT_LT_RELU && ep != RT_LT_GELU && ep != RT_LT_SILU;
+}
+
+/* CR10-W1: true when ep finishes with the in-place SiLU kernel (or the fused SiLU mma kernels). */
+static bool rt_lt_ep_has_silu(RtLtEpilogue ep) { return ep == RT_LT_SILU_BIAS || ep == RT_LT_SILU; }
 
 /* rt_cuda_plan_ops.h: lazy plan_recsys module load (outside capture). */
 static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *errbuf, size_t errsz);
@@ -522,7 +536,8 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     if (first + 1 >= count || output_elems > RT_LT_TUNE_MAX_FMA / (uint64_t)key.k ||
         output_elems * key.k < RT_LT_TUNE_MIN_FMA ||
         (key.ep != RT_LT_NONE && key.ep != RT_LT_BIAS && key.ep != RT_LT_RELU_BIAS &&
-         key.ep != RT_LT_GELU_BIAS && key.ep != RT_LT_SILU_BIAS) ||
+         key.ep != RT_LT_GELU_BIAS && key.ep != RT_LT_SILU_BIAS && key.ep != RT_LT_RELU &&
+         key.ep != RT_LT_GELU && key.ep != RT_LT_SILU) ||
         !rt_lt_tune_events(st))
         return first;
     uint64_t elems = (uint64_t)(key.m - 1) * key.ldc + key.n;
@@ -855,7 +870,7 @@ static RtLtEpilogue rt_lt_parse_epilogue_ex(const char *name, int *tf32_out) {
         *tf32_out = 1;
     }
     static const struct { const char *name; RtLtEpilogue ep; } epilogues[] = {
-        {"none", RT_LT_NONE}, {"bias", RT_LT_BIAS},
+        {"none", RT_LT_NONE}, {"bias", RT_LT_BIAS}, {"relu", RT_LT_RELU}, {"gelu", RT_LT_GELU}, {"silu", RT_LT_SILU},
         {"relu_bias", RT_LT_RELU_BIAS}, {"relu_aux_bias", RT_LT_RELU_AUX_BIAS},
         {"gelu_bias", RT_LT_GELU_BIAS}, {"gelu_aux_bias", RT_LT_GELU_AUX_BIAS}, {"silu_bias", RT_LT_SILU_BIAS},
         {"bgradb", RT_LT_BGRADB}, {"drelu_bgrad", RT_LT_DRELU_BGRAD}, {"dgelu_bgrad", RT_LT_DGELU_BGRAD}
@@ -2003,34 +2018,20 @@ static int rt_lt_silu_gemm_launch(RtState *st, RtLtKey key, int tile, unsigned i
     return 1;
 }
 
-/* Returns 1 on success, -1 for a rejected request, and 0 for another verb. */
-static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                     char *errcode, char *errbuf, size_t errsz) {
-    bool prepare = strcmp(verb, "LT_GEMM_PREPARE") == 0;
-    if (!prepare && strcmp(verb, "LT_GEMM") != 0) return 0;
-
-    RtLtKey key = {0};
-    uint64_t ah, bh, dh, biash, auxh;
-    if (ntoks != 14 || !(key.ep = rt_lt_parse_epilogue_ex(toks[3], &key.tf32)) ||
-        !rt_parse_u64(toks[4], &ah) || !rt_parse_u64(toks[5], &bh) || !rt_parse_u64(toks[6], &dh) ||
-        !rt_parse_int(toks[7], &key.m) || !rt_parse_int(toks[8], &key.n) || !rt_parse_int(toks[9], &key.k) ||
-        !rt_parse_int(toks[10], &key.ta) || !rt_parse_int(toks[11], &key.tb) ||
-        !rt_parse_u64(toks[12], &biash) || !rt_parse_u64(toks[13], &auxh)) {
-        strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "%s expects ep A B D M N K ta tb bias aux", verb);
-        return -1;
-    }
+/* CR10-W1: one validated cuBLASLt GEMM (or, with prepare, only its warm-up) shared by the LT_GEMM verb
+ * and the POP_LT_GEMM plan op. key carries m/n/k/ta/tb/ep/tf32 (dtype comes from a); bias_given / aux_given
+ * say whether the caller named those operands. Returns 1 on success and -1 with errcode set. *launched
+ * (optional) reports whether device work was enqueued, so a caller may take another route only when
+ * nothing ran (a launch failure marks any capture failed and must never be retried another way). */
+static int rt_cublaslt_exec(RtState *st, RtLtKey key, bool prepare, RtSlot *a, RtSlot *b, RtSlot *d,
+                            RtSlot *bias, RtSlot *aux, bool bias_given, bool aux_given, bool *launched,
+                            char *errcode, char *errbuf, size_t errsz) {
+    if (launched) *launched = false;
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
         strcpy(errcode, "ERR_UNSUPPORTED");
         snprintf(errbuf, errsz, "cuBLASLt requires a physical CUDA backend");
         return -1;
     }
-
-    RtSlot *a = rt_lookup_handle(st, ah);
-    RtSlot *b = rt_lookup_handle(st, bh);
-    RtSlot *d = rt_lookup_handle(st, dh);
-    RtSlot *bias = rt_lookup_handle(st, biash);
-    RtSlot *aux = rt_lookup_handle(st, auxh);
     if (key.m <= 0 || key.n <= 0 || key.k <= 0 || (key.ta & ~1) || (key.tb & ~1) ||
         !a || (a->dtype != DT_F32 && a->dtype != DT_F16 && a->dtype != DT_BF16)) {
         strcpy(errcode, "ERR_INVALID_ARG");
@@ -2051,8 +2052,8 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
     if (!rt_lt_slot_fits(a, key.dtype, (int64_t)key.m * key.k) ||
         !rt_lt_slot_fits(b, key.dtype, (int64_t)key.k * key.n) ||
         !rt_lt_slot_fits(d, key.dtype, (int64_t)key.m * key.n) ||
-        (key.ep != RT_LT_NONE ? !rt_lt_slot_fits(bias, key.dtype, key.n) : biash != 0) ||
-        (aux_ld ? !rt_lt_slot_fits(aux, relu_aux ? DT_U8 : key.dtype, aux_len) : auxh != 0) ||
+        (rt_lt_ep_takes_bias(key.ep) ? !rt_lt_slot_fits(bias, key.dtype, key.n) : bias_given) ||
+        (aux_ld ? !rt_lt_slot_fits(aux, relu_aux ? DT_U8 : key.dtype, aux_len) : aux_given) ||
         d == a || d == b || d == bias || d == aux ||
         (bias_out && (bias == a || bias == b || bias == aux)) ||
         (aux_out && (aux == a || aux == b || aux == bias))) {
@@ -2077,6 +2078,7 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
     unsigned int silu_gx = 0, silu_gy = 0;
     if (rt_lt_silu_gemm_eligible(key, &silu_tile, &silu_gx, &silu_gy) && rt_lt_silu_gemm_ensure(st)) {
         if (prepare) return 1;
+        if (launched) *launched = true;
         return rt_lt_silu_gemm_launch(st, key, silu_tile, silu_gx, silu_gy, a, b, bias, d, errcode, errbuf, errsz);
     }
     RtLtStreamBufs *bufs = NULL;
@@ -2118,7 +2120,7 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
     }
     hit->used = ++lt->clock;
     /* The SiLU half of silu_bias lives in the plan_recsys module, which only loads outside capture. */
-    if (key.ep == RT_LT_SILU_BIAS && !st->cu.is_capturing &&
+    if (rt_lt_ep_has_silu(key.ep) && !st->cu.is_capturing &&
         !rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz))
         return -1;
     if (prepare) {
@@ -2134,6 +2136,7 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         return -1;
     }
     const void *first = (const void *)(uintptr_t)b->dev_ptr;
+    if (launched) *launched = true;
     if (hit->transpose_input) {
         const float alpha = 1.0f, beta = 0.0f;
         void *transposed = (void *)(uintptr_t)transpose->ptr;
@@ -2159,12 +2162,34 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         return -1;
     }
     st->cublas_calls++;
-    if (key.ep == RT_LT_SILU_BIAS &&
+    if (rt_lt_ep_has_silu(key.ep) &&
         !rt_cr8_silu_inplace(st, d->dev_ptr, (int64_t)key.m * key.n, key.dtype, errcode, errbuf, errsz)) {
         rt_cgraph_mark_failed(st);
         return -1;
     }
     return 1;
+}
+
+/* Returns 1 on success, -1 for a rejected request, and 0 for another verb. */
+static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+                                     char *errcode, char *errbuf, size_t errsz) {
+    bool prepare = strcmp(verb, "LT_GEMM_PREPARE") == 0;
+    if (!prepare && strcmp(verb, "LT_GEMM") != 0) return 0;
+
+    RtLtKey key = {0};
+    uint64_t ah, bh, dh, biash, auxh;
+    if (ntoks != 14 || !(key.ep = rt_lt_parse_epilogue_ex(toks[3], &key.tf32)) ||
+        !rt_parse_u64(toks[4], &ah) || !rt_parse_u64(toks[5], &bh) || !rt_parse_u64(toks[6], &dh) ||
+        !rt_parse_int(toks[7], &key.m) || !rt_parse_int(toks[8], &key.n) || !rt_parse_int(toks[9], &key.k) ||
+        !rt_parse_int(toks[10], &key.ta) || !rt_parse_int(toks[11], &key.tb) ||
+        !rt_parse_u64(toks[12], &biash) || !rt_parse_u64(toks[13], &auxh)) {
+        strcpy(errcode, "ERR_PARSE");
+        snprintf(errbuf, errsz, "%s expects ep A B D M N K ta tb bias aux", verb);
+        return -1;
+    }
+    return rt_cublaslt_exec(st, key, prepare, rt_lookup_handle(st, ah), rt_lookup_handle(st, bh),
+                            rt_lookup_handle(st, dh), rt_lookup_handle(st, biash), rt_lookup_handle(st, auxh),
+                            biash != 0, auxh != 0, NULL, errcode, errbuf, errsz);
 }
 
 #endif
