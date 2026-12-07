@@ -402,7 +402,34 @@
   ;; 5. Policy-Checked Record-Field Prompt Projection & SSE Streaming (infer_openai)
   ;; ---------------------------------------------------------------------------
 
-  ;; Build a context snippet from ONLY policy-admitted PURP-AI-ASSIST fields.
+  ;; Byte length of the UTF-8 line break U+0085 (C2 85), U+2028 (E2 80 A8) or U+2029 (E2 80 A9) at s[i], else 0.
+  (def- unicode-break-len ((s str) (i i64) (n i64) (b i64)) -> i64
+    (cond
+      ((and (fx= b 194) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 133)) 2)
+      ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128)
+            (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 168) (fx= b2 169))))
+       3)
+      (t 0)))
+
+  ;; Breaks every "<|" special-token opener (all Llama-3 and ChatML delimiters start with it) and folds each C0 control
+  ;; byte (CR, LF, NUL, VT, FF, ...), DEL and the Unicode line breaks U+0085, U+2028 and U+2029 to one space while
+  ;; copying s[i..n), so record text can neither open a chat turn nor forge another "field: value" line for any line
+  ;; splitter or C-string tokenizer.
+  (def- prompt-safe-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse (cons (sub s start n) acc)))
+      (let* ((b (byte s i)) (k (if (or (fx< b 32) (fx= b 127)) 1 (unicode-break-len s i n b))))
+        (cond
+          ((fx> k 0) (prompt-safe-loop s (fx+ i k) n (fx+ i k) (cons " " (cons (sub s start i) acc))))
+          ((and (fx= b 60) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 124))
+           (prompt-safe-loop s (fx+ i 1) n (fx+ i 1) (cons "< " (cons (sub s start i) acc))))
+          (t (prompt-safe-loop s (fx+ i 1) n start acc))))))
+
+  ;; Neutralized copy of record-derived prompt text (see prompt-safe-loop).
+  (def- prompt-safe-text ((s str)) -> str
+    (prompt-safe-loop s 0 (len s) 0 nil))
+
+  ;; Build a context snippet from ONLY policy-admitted PURP-AI-ASSIST fields (names and values neutralized).
   (def- build-field-context-loop ((pol pol/PrivacyPolicy) (viewer pol/ViewerAuth) (oid i64)
                                   (cm i64) (row-map (map str str)) (fields (list str)) (acc str))
       -> (res/Result str str)
@@ -414,10 +441,11 @@
           (let ((v (get-or row-map f "")))
             (build-field-context-loop
               pol viewer oid cm row-map (cdr fields)
-              (cat acc (if (fx= (len acc) 0) "" "\n") f ": " v)))))))
+              (cat acc (if (fx= (len acc) 0) "" "\n") (prompt-safe-text f) ": " (prompt-safe-text v))))))))
 
   ;; Build a formatted Llama-3 or ChatML prompt from ONLY privacy-checked record fields.
   ;; Scope note: certifies record-field projection; free-text system/instruction strings are caller text.
+  ;; Record names and values cannot inject template delimiters or extra context lines (prompt-safe-text).
   (def mvc-ai-build-chat-prompt ((policy pol/PrivacyPolicy) (viewer pol/ViewerAuth)
                                  (smeta pol/SubjectMeta) (row-map (map str str))
                                  (allowed-fields (list str)) (system-prompt str)
@@ -440,14 +468,18 @@
               (res/Ok (oai/format-chat-template template-style msgs)))))))))
 
   ;; Stream generated token strings through exp.ml.infer_openai UTF-8 stop-buffer -> OpenAI SSE chunks.
+  ;; The first content chunk carries role "assistant" even when the stop buffer held every token until the flush, and a
+  ;; stream with no content at all (no tokens, or a stop string at byte 0) opens with an empty assistant-role chunk.
   (def- stream-tokens-loop ((req-id str) (created i64) (model str) (toks (list str))
                             (sb oai/StopBufferState) (first bool) (acc (list str))) -> (list str)
     (if (or (null toks) (oai/stopbufferstate-stopped sb))
       (let* ((fl (oai/stop-buffer-flush sb))
              (tail (cdr fl))
-             (acc1 (if (fx> (len tail) 0)
-                     (cons (oai/format-chat-sse-chunk req-id created model nil tail nil) acc)
-                     acc))
+             (acc1 (cond
+                     ((fx> (len tail) 0)
+                      (cons (oai/format-chat-sse-chunk req-id created model (if first "assistant" nil) tail nil) acc))
+                     (first (cons (oai/format-chat-sse-chunk req-id created model "assistant" "" nil) acc))
+                     (t acc)))
              (fin (oai/format-chat-sse-chunk req-id created model nil nil "stop"))
              (done (oai/format-sse-done)))
         (reverse (cons done (cons fin acc1))))
