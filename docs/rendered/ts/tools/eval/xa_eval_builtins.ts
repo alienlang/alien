@@ -2910,6 +2910,8 @@ export function xaeModRwType(texpr: unknown, tpset: unknown, env: unknown): unkn
     }
   } else if (al_truthy(xaeT12QuoteTypeP(texpr))) {
     return texpr;
+  } else if (al_truthy(xaeT18bDynFormP(texpr))) {
+    return xaeT18bModRwDynType(texpr, tpset, env);
   } else if (al_truthy(xaeT15RecordFormP(texpr))) {
     return xaeT15ModRwRecord(texpr, tpset, env);
   } else if ((al_truthy(xaeT12RefineShapeP(texpr)) &&

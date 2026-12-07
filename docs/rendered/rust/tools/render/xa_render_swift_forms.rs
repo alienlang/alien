@@ -1557,8 +1557,10 @@ fn xar_sw_trait_methods(ms: Val, lvl: i64, env: Val, stbl: Val, kw: Val, tpset: 
 /// Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols).
 // local
 fn xar_sw_render_trait_env(f: Val, lvl: i64, env: Val, stbl: Val) -> String {
-    if al_truthy(&(xar_t15_trait_p(f))) {
-        xar_t15_sw_render_trait(f, lvl, env, stbl)
+    if al_truthy(&(xar_t18b_trait_is_dyn_p(f))) {
+        xar_t18b_sw_dyn_trait(f, lvl, env, stbl)
+    } else if al_truthy(&(xar_t15_trait_p(f))) {
+        concat(xar_t18b_trait_eff_comment(f, concat(xar_sw_indent(lvl), "// ")), xar_t15_sw_render_trait(f, lvl, env, stbl))
     } else {
         let (traw, tyvar) = xar_trait_hdr(f);
         let kw = xar_env_kw(env);
@@ -1566,7 +1568,7 @@ fn xar_sw_render_trait_env(f: Val, lvl: i64, env: Val, stbl: Val) -> String {
         let tname = xar_sw_lookup_pascal(traw, env, stbl, kw);
         let tpset = (if (tyvar == "") { None } else { map_put(HashMap::new(), tyvar, "Self") });
         let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
-        concat(pad, "protocol ", tname, " {\n", xar_sw_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None), pad, "}\n\n")
+        concat(xar_t18b_trait_eff_comment(f, concat(pad, "// ")), pad, "protocol ", tname, " {\n", xar_sw_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None), pad, "}\n\n")
     }
 }
 

@@ -1795,7 +1795,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                 )
                                                 if al_truthy(string_eq_at(m, 0, "(__xa_tgen_none "))
                                                 else None
-                                            ) if al_equal(h, "__xa_tgen_none") else ((al_equal(m, "(__xa_xif_feat \"t15\")") and al_bool(al_num_eq(xal_list_len(f), 2))) if al_equal(h, "__xa_xif_feat") else ((
+                                            ) if al_equal(h, "__xa_tgen_none") else ((al_bool(al_num_eq(xal_list_len(f), 2)) if al_truthy(xal_t18_feat_marker_p(m)) else None) if al_equal(h, "__xa_xif_feat") else ((
                                                 (
                                                     (
                                                         (
@@ -1843,14 +1843,22 @@ def xal_xif_sym_list_p(xs) -> bool:
     else:
         return None
 
-# Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
+# Check one def header type-parameter entry: a bare `a`/`!e` symbol, a `(a Trait ...)` constraint, or a constraint with list effect args like `(Store a (!io !fs))`.
 def xal_xif_hdr_tparam_p(x) -> bool:
     return (
         True
         if (symbolp(x) and (not (x is None)))
         else (
             (
-                (xal_xif_sym_list_p(x) if pairp(tail(x)) else None)
+                (
+                    (
+                        (xal_t18_hdr_entry_args_p(tail(x)) if (not (head(x) is None)) else None)
+                        if symbolp(head(x))
+                        else None
+                    )
+                    if pairp(tail(x))
+                    else None
+                )
                 if al_truthy(xal_xif_proper_list_p(x))
                 else None
             )
@@ -1859,10 +1867,15 @@ def xal_xif_hdr_tparam_p(x) -> bool:
         )
     )
 
-# Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
+# Check a def header's type-parameter list, accepting trait-constrained entries and Wave-T15/T18 `:where` tails beside plain tparams.
 def xal_xif_hdr_tparam_list_p(xs) -> bool:
     if (xs is None):
         return True
+    elif (pairp(xs) and
+        symbolp(head(xs)) and
+        (not (head(xs) is None)) and
+        al_equal(string_downcase(str(head(xs))), ":where")):
+        return xal_t15_where_p(tail(xs))
     elif (pairp(xs) and al_truthy(xal_xif_hdr_tparam_p(head(xs)))):
         return xal_xif_hdr_tparam_list_p(tail(xs))
     else:
@@ -2174,6 +2187,12 @@ def xal_xif_records_ok_p(stk, n: int) -> bool:
             if al_truthy(xal_xif_rec_items_ok_p(tail(head(stk)), None))
             else None
         )
+    elif al_truthy(xal_t18_dyn_head_p(head(head(stk)))):
+        return (
+            xal_xif_records_ok_p(xal_t18_dyn_push_types(head(stk), tail(stk)), al_wrap((n + 1)))
+            if al_truthy(xal_t18_dyn_type_p(head(stk)))
+            else None
+        )
     else:
         return xal_xif_records_ok_p(xal_xif_push_elems(head(stk), tail(stk)), al_wrap((n + 1)))
 
@@ -2324,7 +2343,10 @@ def xal_xif_parse_sig(body: str):
 # Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
 def xal_xif_parse_loop(text: str, pos: int, n: int, seen_t: bool, trigs: XalStrlist, metas: XalStrlist, sigs: XalVeclist):
     if (pos >= n):
-        return ([trigs, reverse(metas), reverse(sigs)], None)
+        if al_truthy(xal_t18_iface_meta_ok_p(metas)):
+            return ([trigs, reverse(metas), reverse(sigs)], None)
+        else:
+            return (None, "Malformed interface metadata line")
     else:
         e = xal_xif_line_end(text, pos, n)
         nxt = al_wrap((e + 1))

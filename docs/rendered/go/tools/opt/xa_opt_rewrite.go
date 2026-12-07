@@ -1138,6 +1138,8 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 			return expr, nil, true, nil, nil
 		} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let"))) && (xaoProperListLen(expr) >= 3)) {
 			return xaoOptRecLet(hd, expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
+		} else if alEq(hd, alSym("pack-dyn")) {
+			return xaoT18bOptPack(expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
 		} else if alEq(hd, alSym("par-let")) {
 			return expr, nil, true, nil, nil
 		} else if (alEq(hd, alSym("future")) && alTruthy(xaoListLenEqFast(expr, 2))) {
@@ -2288,7 +2290,10 @@ func xaoCollectTopShadow(forms []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
 			} else if alTruthy(xaoOptTraitFormP(f)) {
 				return xaoCollectTopShadow(
 					alTail(forms),
-					xaoShadowTraitMembers(alTail(alTail(f)), xaoPutSymType(acc, alHead(alHead(alTail(f))))),
+					xaoShadowTraitMembers(
+						alTail(alTail(f)),
+						xaoPutSymType(xaoT18bShadowTrait(f, acc), alHead(alHead(alTail(f)))),
+					),
 				)
 			} else if alTruthy(xaoOptImplFormP(f)) {
 				return xaoCollectTopShadow(alTail(forms), xaoCollectTopShadow(alTail(alTail(f)), acc))
@@ -3164,6 +3169,8 @@ func xaoOptOneTopFormA(f any, laws any, maxIters any, nodeCap any, impureFns any
 )
 			return alValues(alCons(alSym("module"), alCons(alHead(alTail(f)), mobody)), alAt(mcnts, 0), alAt(mcnts, 1), alAt(mcnts, 2), mcrecs)
 		}
+	} else if alTruthy(xaoT18bPreserveImplP(f, topShadow)) {
+		return alValues(f, xaoCountDefuns(xaoImplMemberForms(f), 0), 0, 0, nil)
 	} else if alTruthy(xaoOptImplFormP(f)) {
 		implShadow := xaoShadowMerge(topShadow, xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}))
 		ibody, icnts, icrecs := xaoOptImplMembersLoop(

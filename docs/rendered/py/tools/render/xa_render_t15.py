@@ -1385,6 +1385,8 @@ def xar_t15_expr(x, want, st):
     elif (al_equal(h, "case") or al_equal(h, "match")):
         e, _ty = xar_t15_expr(head(tail(x)), None, st)
         return (cons(head(x), cons(e, xar_t15_walk_clauses(tail(tail(x)), want, st, h, None))), want)
+    elif al_truthy(xar_t18b_dyn_form_p(h)):
+        return xar_t18b_walk_t15_dyn(x, (lambda e: (lambda e2, _t: e2)(*(xar_t15_expr(e, None, st)))))
     else:
         return xar_t15_ordinary_expr(x, want, st)
 

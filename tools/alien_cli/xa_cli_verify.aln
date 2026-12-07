@@ -443,14 +443,20 @@
        (equal (string-downcase (str (car f))) "impl")
        (pairp (cdr f)) (pairp (car (cdr f)))))
 
-;; Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
-;; parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
-;; `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
-;; `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
+;; Ignore symbol and grouped effect arguments when counting value type targets in an impl application.
+(def- xac-impl-has-type-target-p ((args any)) -> bool
+  (and (pairp args)
+       (if (or (null (car args)) (xac-fn-eff-sym-p (car args) t)
+               (and (pairp (car args)) (xac-fn-eff-list-p (car args))))
+         (xac-impl-has-type-target-p (cdr args))
+         t)))
+
+;; Require a value target in a proper trait application, ignoring its trailing effects.
 (def xac-impl-constrained-p ((f any)) -> bool
   (and (xac-is-impl-form-p f) (pairp (cdr f)) (pairp (cddr f))
        (let ((y (car (cddr f))))
-         (and (pairp y) (symbolp (car y)) (not (null (car y))) (fx>= (xac-proper-list-len-loop y 0) 1)
+         (and (pairp y) (symbolp (car y)) (not (null (car y))) (fx>= (xac-proper-list-len-loop y 0) 2)
+              (xac-impl-has-type-target-p (cdr y))
               (let ((h (string-downcase (str (car y)))))
                 (not (or (equal h "def") (equal h "defun") (equal h "def-") (equal h "defun-local")
                          (and (fx> (len h) 0) (fx= (at h 0) 58)))))))))

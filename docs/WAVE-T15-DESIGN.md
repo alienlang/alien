@@ -1371,7 +1371,8 @@ Every doc change runs `./tools/scripts/sync-doc-links.aln --check` (zero errors,
 ## 11. Non-Goals, Risks and Rejected Alternatives
 
 **Non-goals this wave:** functional dependencies (associated types cover the use case); impl specialization or
-overlap with priorities; default associated types; first-class trait objects; records as impl targets;
+overlap with priorities; default associated types; first-class trait objects (specified and implemented by Wave-T18 as
+explicit `(dyn Trait)` existentials, see `docs/WAVE-T18-DESIGN.md` Section 4); records as impl targets;
 closed-world elision of record field guards (planned perf follow-up once the checker records, per `def-`, that no
 call site passes a gradual value into a record parameter); higher-kinded projections.
 

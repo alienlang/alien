@@ -537,6 +537,7 @@
        (xar-t12-refine-decorate (xar-cpp-render-type-tp (xar-t12-refine-base ty) kw env stbl tpset)
          (xar-t12-refine-note ty) "cpp"))
       ((xar-t15-record-p ty) (xar-t15-render-record ty "cpp" kw env stbl eff-tp))
+      ((xar-t18b-dyn-type-p ty) (xar-t18b-render-dyn-type ty "cpp" kw env stbl eff-tp))
       (owner (xar-cpp-render-projection ty owner kw env stbl eff-tp))
       ((symbolp ty)
        (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
@@ -926,7 +927,7 @@
 ;; plain overloads, so the concept states exactly the call expressions a conforming type must support.
 (def xar-cpp-render-trait-env (f env stbl)
   (if (xar-t15-trait-p f)
-    (xar-t15-cpp-render-trait f env stbl)
+    (cat (xar-t18b-trait-eff-comment f "// ") (xar-t15-cpp-render-trait f env stbl) (xar-t18b-cpp-dyn-companion f env stbl))
     (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
@@ -945,6 +946,7 @@
            (sup-pfx (if (null sups) "" (cat (string-join sups " && ") (if (fx= (len reqs) 0) "" " && ")))))
       (cat (if (fx= (len protos) 0) "" (cat protos "\n"))
         "// " (xar-cpp-sanitize-comment (xar-trait-note cname) nil) "\n"
+        (xar-t18b-trait-eff-comment f "// ")
         (if (null sups) "" (cat "// Supertraits: every " cname " type also satisfies " (string-join sups ", ") ".\n"))
         "template <typename " tv ">\n"
         (cond
@@ -956,7 +958,8 @@
         (if (null (xar-trait-defaults f))
           ""
           (cat "// Default methods " (string-join (xar-trait-default-lows f) ", ")
-            ": an impl omitting one forwards to its shared constrained template.\n\n")))))))
+            ": an impl omitting one forwards to its shared constrained template.\n\n"))
+        (xar-t18b-cpp-dyn-companion f env stbl))))))
 
 ;; Spell a parameterized impl's constraints as `Eq<A> && Show<B>` for its requires note.
 (def xar-cpp-cons-note (cs stbl kw) -> str
@@ -2144,9 +2147,13 @@
     (("al_head(al_tail(al_tail(" ")))") 1 "caddr")
     ((and (equal hn "list") (fx= n 0)) "nullptr")
     ((equal hn "list")
-     (xar-fmt-delim "al_list(" ")" (xar-cpp-render-expr-list args env stbl nil) "  " nil 88))
+     (let ((de (xar-t18b-cpp-dyn-list-elem args env stbl)))
+       (if (not (null de))
+         (xar-fmt-delim (cat "std::vector<" de ">{") "}" (xar-cpp-render-expr-list args env stbl nil) "  " t 88)
+         (xar-fmt-delim "al_list(" ")" (xar-cpp-render-expr-list args env stbl nil) "  " nil 88))))
     ((or (equal hn "vec") (equal hn "pvec"))
-     (xar-fmt-delim "std::vector<AlVal>{" "}" (xar-cpp-render-expr-list args env stbl nil) "  " t 88))
+     (let ((de (xar-t18b-cpp-dyn-list-elem args env stbl)))
+       (xar-fmt-delim (cat "std::vector<" (if (null de) "AlVal" de) ">{") "}" (xar-cpp-render-expr-list args env stbl nil) "  " t 88)))
     ((and (equal hn "make-map") (fx= n 0)) "AlMap{}")
     ((equal hn "map") (xar-cpp-render-map-expr args env stbl))
     ((and (equal hn "funcall") (fx>= n 1))
@@ -2210,6 +2217,10 @@
     (xar-cge-m-cond hn n (xar-cpp-m-call args env stbl)
       ((equal hn "__xar_t15_call")
        (xar-t15-cpp-render-call args env stbl))
+      ((equal hn "__xar_t18b_dyn_pack")
+       (xar-t18b-cpp-dyn-pack args env stbl))
+      ((equal hn "__xar_t18b_dyn_call")
+       (xar-t18b-cpp-dyn-call args env stbl))
       ((and (not (xar-cpp-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-cpp-render-user-call hn args env stbl))
       ((equal hn "quote")

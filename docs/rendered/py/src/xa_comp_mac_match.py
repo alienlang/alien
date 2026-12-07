@@ -2841,7 +2841,8 @@ def xa_mac_thread_bad_head_p(hn):
         "if-some",
         "when-some",
         "if-match",
-        "when-match"
+        "when-match",
+        "pack-dyn"
     )
 
 # Validates every `->>` pipeline step is a callable symbol or proper list with a non-special-form head.

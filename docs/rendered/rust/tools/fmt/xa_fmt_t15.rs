@@ -84,22 +84,27 @@ pub fn xaf_t15_pimpl_hdr_p(a0: Vec<Val>, a1: Vec<Val>) -> bool {
                         if (!al_truthy(&(xaf_defun_head_p(h1)))) {
                             if (!al_truthy(&(xaf_t15_kw_sym_p(h1)))) {
                                 al_or(
-                                    xaf_impl_cons_shape_p(a0),
-                                    || if al_eq(al_at(a0, 0), sym("list")) {
-                                        if pairp(al_at(a0, 1)) {
-                                            if pairp(tail(al_at(a0, 1))) {
-                                                {
-                                                    let vset = xaf_t15_bare_tyvar_set(al_at(a0, 1), HashMap::new());
-                                                    if (!vset.is_none()) {
-                                                        xaf_any_p(
-                                                            tail(al_at(a1, 1)),
-                                                            (|it| {
-                                                                xaf_t15_node_uses_var_p(xaf_item_node(it), vset)
-                                                            })
-                                                        )
-                                                    } else {
-                                                        None
+                                    xaf_t18b_impl_prefix_p(a0),
+                                    || al_or(
+                                        xaf_impl_cons_shape_p(a0),
+                                        || if al_eq(al_at(a0, 0), sym("list")) {
+                                            if pairp(al_at(a0, 1)) {
+                                                if pairp(tail(al_at(a0, 1))) {
+                                                    {
+                                                        let vset = xaf_t15_bare_tyvar_set(al_at(a0, 1), HashMap::new());
+                                                        if (!vset.is_none()) {
+                                                            xaf_any_p(
+                                                                tail(al_at(a1, 1)),
+                                                                (|it| {
+                                                                    xaf_t15_node_uses_var_p(xaf_item_node(it), vset)
+                                                                })
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
                                                     }
+                                                } else {
+                                                    None
                                                 }
                                             } else {
                                                 None
@@ -107,9 +112,7 @@ pub fn xaf_t15_pimpl_hdr_p(a0: Vec<Val>, a1: Vec<Val>) -> bool {
                                         } else {
                                             None
                                         }
-                                    } else {
-                                        None
-                                    }
+                                    )
                                 )
                             } else {
                                 None
@@ -256,7 +259,8 @@ pub fn xaf_t15_xform_where_hdr(hdr_nd: Val, bound: Val) -> Val {
         let (_pre, w_it, ctrs) = xaf_t15_split_where(al_at(hdr_nd, 1), None);
         if ((!w_it.is_none()) &&
             pairp(ctrs) &&
-            al_truthy(&(xaf_node_over_col_p(hdr_nd, bound.get("__xaf_src__"), 80)))) {
+            (al_truthy(&(xaf_node_over_col_p(hdr_nd, bound.get("__xaf_src__"), 80))) ||
+                al_truthy(&(xaf_t18b_trait_hdr_change_p(ctrs, bound))))) {
             (true, xaf_t15_mk_where_hdr_node(al_at(hdr_nd, 1), al_at(hdr_nd, 2)))
         } else {
             (None, hdr_nd)
@@ -318,7 +322,7 @@ fn xaf_t15_emit_where_ctrs(src: Val, ctrs: Val, ccol: Val, acc: Val) -> Val {
     } else {
         let it = head(ctrs);
         let tr = xaf_emit_triv(xaf_item_triv(it), ccol, None);
-        let bs = xaf_emit_item_body(src, it, ccol);
+        let bs = xaf_t18b_emit_trait_hdr_item(src, it, ccol);
         xaf_t15_emit_where_ctrs(src, tail(ctrs), ccol, cons(concat("\n", tr, xaf_spaces(ccol), bs), acc))
     }
 }
@@ -328,12 +332,15 @@ fn xaf_t15_emit_where_ctrs(src: Val, ctrs: Val, ccol: Val, acc: Val) -> Val {
 pub fn xaf_t15_emit_where_hdr(src: Val, nd: Val, col: Val) -> Val {
     let items = al_at(nd, 1);
     let trail = al_at(nd, 2);
+    let flat = xaf_t18b_flat_effect_header(src, nd, col);
     let inl = if trail.is_none() {
         xaf_emit_inline_args(src, items, al_wrap((col + 1)), None)
     } else {
         None
     };
-    if ((!inl.is_none()) && ((col + 1 + inl.len()) <= 80)) {
+    if ((!flat.is_none()) && (al_wrap((col + flat.len())) <= 80)) {
+        flat
+    } else if ((!inl.is_none()) && ((col + 1 + inl.len()) <= 80)) {
         concat("(", (&inl[1..inl.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ")")
     } else {
         let (pre, w_it, ctrs) = xaf_t15_split_where(items, None);
@@ -350,7 +357,7 @@ pub fn xaf_t15_emit_where_hdr(src: Val, nd: Val, col: Val) -> Val {
                 xaf_item_triv(w_it).is_none() &&
                 xaf_item_triv(c0).is_none() &&
                 (xaf_item_eol(w_it).len() == 0)) {
-            xaf_emit_item_body(src, c0, on_same_col)
+            xaf_t18b_emit_trait_hdr_item(src, c0, on_same_col)
         } else {
             None
         };
@@ -365,7 +372,7 @@ pub fn xaf_t15_emit_where_hdr(src: Val, nd: Val, col: Val) -> Val {
             let wcol = al_wrap((col + 2));
             let wtr = xaf_emit_triv(xaf_item_triv(w_it), wcol, None);
             let ccol = al_wrap((wcol + al_wrap((w_s.len() + 1))));
-            let c0_s = xaf_emit_item_body(src, c0, ccol);
+            let c0_s = xaf_t18b_emit_trait_hdr_item(src, c0, ccol);
             let rest_s = xaf_t15_emit_where_ctrs(src, tail(ctrs), ccol, None);
             xaf_emit_close(concat("(", pre_s, "\n", wtr, xaf_spaces(wcol), w_s, " ", c0_s, rest_s), trail, ccol)
         }

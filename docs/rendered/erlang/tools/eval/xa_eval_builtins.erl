@@ -2802,37 +2802,40 @@ xae_mod_rw_type(Texpr, Tpset, Env) ->
             end;
             false -> case al_truthy(xae_t12_quote_type_p(Texpr)) of
                 true -> Texpr;
-                false -> case al_truthy(xae_t15_record_form_p(Texpr)) of
-                    true -> xae_t15_mod_rw_record(Texpr, Tpset, Env);
-                    false -> case (al_truthy(xae_t12_refine_shape_p(Texpr)) andalso
-                        al_truthy(xae_t12_mod_refine_base_p(al_car(Texpr), Tpset, Env))) of
-                        true -> al_cons(xae_mod_rw_type(al_car(Texpr), Tpset, Env), al_cdr(Texpr));
-                        false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso (xae_proper_list_len_loop(Texpr, 0) >= 0)) of
-                            true -> Hd = al_car(Texpr),
-                            Args = al_cdr(Texpr),
-                            case (is_atom(Hd) andalso
-                                (not (Hd =:= nil orelse Hd =:= [])) andalso
-                                al_truthy(begin
-                                    Hs = string:lowercase(al_str(Hd)),
-                                    ((Hs =:= "fn") orelse (Hs =:= "function"))
-                                end) andalso
-                                (is_list(Args) andalso Args =/= []) andalso
-                                al_pairp(al_cdr(Args)) andalso
-                                (al_null(al_cdr(al_cdr(Args))) orelse al_null(al_cdr(al_cdr(al_cdr(Args)))))) of
-                                true ->
-                                    Ps = al_car(Args),
-                                    Rps = case ((is_list(Ps) andalso Ps =/= []) andalso (xae_proper_list_len_loop(Ps, 0) >= 0)) of
-                                        true -> xae_mod_rw_type_list(Ps, Tpset, Env, nil);
-                                        false -> xae_mod_rw_type(Ps, Tpset, Env)
-                                    end,
-                                    Rret = xae_mod_rw_type(al_car(al_cdr(Args)), Tpset, Env),
-                                    case al_null(al_cdr(al_cdr(Args))) of
-                                        true -> [Hd, Rps, Rret];
-                                        false -> [Hd, Rps, Rret, al_nth(2, Args)]
-                                    end;
-                                false -> xae_mod_rw_type_list(Texpr, Tpset, Env, nil)
-                            end;
-                            false -> Texpr
+                false -> case al_truthy(xae_t18b_dyn_form_p(Texpr)) of
+                    true -> xae_t18b_mod_rw_dyn_type(Texpr, Tpset, Env);
+                    false -> case al_truthy(xae_t15_record_form_p(Texpr)) of
+                        true -> xae_t15_mod_rw_record(Texpr, Tpset, Env);
+                        false -> case (al_truthy(xae_t12_refine_shape_p(Texpr)) andalso
+                            al_truthy(xae_t12_mod_refine_base_p(al_car(Texpr), Tpset, Env))) of
+                            true -> al_cons(xae_mod_rw_type(al_car(Texpr), Tpset, Env), al_cdr(Texpr));
+                            false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso (xae_proper_list_len_loop(Texpr, 0) >= 0)) of
+                                true -> Hd = al_car(Texpr),
+                                Args = al_cdr(Texpr),
+                                case (is_atom(Hd) andalso
+                                    (not (Hd =:= nil orelse Hd =:= [])) andalso
+                                    al_truthy(begin
+                                        Hs = string:lowercase(al_str(Hd)),
+                                        ((Hs =:= "fn") orelse (Hs =:= "function"))
+                                    end) andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    al_pairp(al_cdr(Args)) andalso
+                                    (al_null(al_cdr(al_cdr(Args))) orelse al_null(al_cdr(al_cdr(al_cdr(Args)))))) of
+                                    true ->
+                                        Ps = al_car(Args),
+                                        Rps = case ((is_list(Ps) andalso Ps =/= []) andalso (xae_proper_list_len_loop(Ps, 0) >= 0)) of
+                                            true -> xae_mod_rw_type_list(Ps, Tpset, Env, nil);
+                                            false -> xae_mod_rw_type(Ps, Tpset, Env)
+                                        end,
+                                        Rret = xae_mod_rw_type(al_car(al_cdr(Args)), Tpset, Env),
+                                        case al_null(al_cdr(al_cdr(Args))) of
+                                            true -> [Hd, Rps, Rret];
+                                            false -> [Hd, Rps, Rret, al_nth(2, Args)]
+                                        end;
+                                    false -> xae_mod_rw_type_list(Texpr, Tpset, Env, nil)
+                                end;
+                                false -> Texpr
+                            end
                         end
                     end
                 end

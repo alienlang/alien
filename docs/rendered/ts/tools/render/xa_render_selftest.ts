@@ -3212,7 +3212,8 @@ export function xarStContainersAndHelpers(td: unknown): unknown {
             : ("py=" + al_str(pyOk) + ":" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js=" + al_str(jsOk) + ":" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)) + " ts=" + al_str(tsOk) + " rs=" + al_str(rsOk) + " go=" + al_str(goOk) + ":" + goFmtErr + " erl=" + al_str(erlOk) + ":" + erlcErr + " cmp=" + al_str(cmpOk) + " sh=" + al_str(shOk))
         ));
         const okT15 = xarT15TestRun(td);
-        return (al_truthy(okOrig) ? okT15 : null);
+        const okT18b = xarT18bTestRun(td);
+        return (al_truthy(okOrig) ? (al_truthy(okT15) ? okT18b : null) : null);
       })());
     })());
   }

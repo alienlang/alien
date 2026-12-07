@@ -952,14 +952,14 @@ Supertraits, default methods, and parameterized impls build on that core:
 - **Static monomorphization & zero runtime overhead**:
   - Trait dispatch is resolved completely at compile time by monomorphization.
   - Each concrete instantiation of a constrained generic calls the matching `impl`'s function directly: there is no runtime dictionary, no vtable, and zero runtime dispatch overhead.
-  - Because traits exist only as compile-time constraints, **trait values are not first class**: a trait name cannot be used as a runtime value type, stored in a collection, or returned as an existential trait object.
+  - A bare trait name is a compile-time constraint, not a value type. A runtime trait object is written explicitly as an object-safe existential `(dyn Trait)` built with `pack-dyn` (see [`dyn` Existentials](#dyn-existentials-dyn-pack-dyn)); every other trait call stays a direct, monomorphized call.
 - **Constraint rules & what is rejected**:
   - **Missing `impl`**: Calling a constrained generic at a concrete type with no `impl` for a required trait is a compile error.
   - **Unknown trait**: Naming an undeclared trait in an `impl` header or a constraint list `(a Unknown)` is rejected statically.
   - **Incomplete or mismatched `impl`**: Omitting a method the trait declares without a default, defining a method the trait does not declare, or mismatching the trait's method arity or parameter/return types for that concrete type is rejected.
   - **Duplicate declarations**: Declaring the same `trait` name twice or providing two `impl` blocks for the same `(Trait ConcreteType)` pair is rejected.
   - **Malformed forms**: A `trait` header with zero or more than one type variable, a bodyless `trait` method header written in `def` form, an `impl` member that is not a `def` form, a `:super` naming an undeclared trait or forming a cycle, and a non-concrete type in a non-parameterized `impl` header are rejected. (A `trait` member that carries a body is a default method, not an error; see **Default trait methods** above.)
-  - **First-class trait values**: Writing a trait name in a value-type position (parameter type, return type, `struct`/`data` field, or container element) instead of a constraint on a type variable is rejected.
+  - **Bare trait names as value types**: Writing a trait name in a value-type position (parameter type, return type, `struct`/`data` field, or container element) instead of a constraint on a type variable is rejected; write `(dyn Trait)` for a trait object.
   - **Unconstrained method use**: Calling a trait method on a type variable that does not carry that trait constraint is rejected.
 - **Supertraits (`:super`)**: A trait header may require other traits ahead of its own methods: `(trait (Ord a) :super (Eq a) ...)` for one supertrait and `(trait (Ord a) :super ((Eq a) (Show a)) ...)` for several. Every named supertrait must already be declared, supertrait cycles are rejected, and registering `(impl (Ord Point) ...)` requires the supertrait impls (`(impl (Eq Point) ...)`) to exist first. Supertrait constraints are granted **transitively** on a constrained generic, so `(def (dedup (a Ord)) ...)` may call `Eq` and `Show` methods on `a` without naming those traits, while methods of unrelated traits stay rejected.
 - **Default trait methods**: A `(trait ...)` body may hold a full `(def m (params) -> R body...)` instead of a bodyless header. An `impl` that omits `m` inherits the default; one that defines `m` overrides it; and completeness checking counts a defaulted method as satisfied. A default body may call the trait's other methods and its supertraits' methods on the same type variable, so `(def neq ((x a) (y a)) -> bool (not (eqv x y)))` is written once and inherited by every impl. A default is still subject to the ordinary signature, arity, and effect checks.
@@ -1009,6 +1009,79 @@ A trait may declare associated types with `(:type Elem)` or `(:type Elem Show ..
 - **Member namespace**: Associated type names share the program-wide trait member namespace with method names, so collisions with methods, builtin types, `record`, structs, ADTs, aliases, or macros are rejected. In modules, `(:type Elem)` exports and qualifies as `m/Elem`.
 - **Binding rules**: An associated type binding must be a closed type over the impl's own variables with no uniqueness `!` annotation (concrete function effects such as `!io` and `!pure` remain valid), no undeclared effect/length/row variable, and no refined type alias.
 - **Zero runtime cost**: Projections normalize statically during monomorphization under a shared work budget and active cycle detector before typechecking.
+
+### Effect-Polymorphic Traits
+
+A trait header may declare **effect parameters** after its type parameters, `(trait (Store s !e) ...)`, and its method clauses (and the effect slot of any `fn` type in a method signature) may name them. Each impl binds them positionally after its type targets: `(impl (Store Mem) ...)` binds every effect parameter to `!pure`, `(impl (Store Disk !fs) ...)` to `!fs`, and `(impl (Store Db (!io !fs)) ...)` to a capability set. A parameterized impl may keep an effect parameter open when a `:where` constraint determines it.
+
+```lisp
+(trait (Store s !e)
+  (store-get ((x s) (k str)) -> (? str) !e)
+  (store-put ((x s) (k str) (v str)) -> s !e))
+
+(struct Mem (m (map str str)))
+(struct Disk (dir str))
+(struct (Cached s) (inner s) (hot (map str str)))
+
+(impl (Store Mem)
+  (def store-get ((x Mem) (k str)) -> (? str) (get (Mem-m x) k))
+  (def store-put ((x Mem) (k str) (v str)) -> Mem (make-Mem (put (Mem-m x) k v))))
+
+(impl (Store Disk !fs)
+  (def store-get ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) "/" k)))
+  (def store-put ((x Disk) (k str) (v str)) -> Disk !fs (progn (write-file (cat (Disk-dir x) "/" k) v) x)))
+
+(impl (s !e :where (Store s !e)) (Store (Cached s) !e)
+  (def store-get ((x (Cached s)) (k str)) -> (? str) !e
+    (let ((h (get (Cached-hot x) k))) (if h h (store-get (Cached-inner x) k))))
+  (def store-put ((x (Cached s)) (k str) (v str)) -> (Cached s) !e
+    (make-Cached (store-put (Cached-inner x) k v) (put (Cached-hot x) k v))))
+
+(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e
+  (let ((v (store-get st k))) (if v v "")))
+
+(def main () -> str (lookup (store-put (make-Mem (map)) "k" "v1") "k"))
+```
+
+- **Declarations**: effect parameters follow the type parameters (at least one type parameter is required), carry no trait constraints and are declared once. A method clause may name only capabilities, `!pure` and the trait's declared effect parameters (`Trait error: undeclared effect variable !x in method m of trait t`), and an effect parameter no method uses is rejected.
+- **Normal form**: effect clauses compare as sorted, de-duplicated capability sets with `!pure` dropped, so `(!e !io)` with `!e := !pure` is `!io`. Each impl method must declare the trait's clause under the impl's effect substitution.
+- **Variance**: each effect parameter is covariant when it occurs only in method clauses, returned `fn` types and builtin containers of them, contravariant when only in `fn` parameter types, and invariant when both, when it is an argument of a user `struct`, `data` or `dyn` type (whose own parameter may be contravariant), or when it is passed to a supertrait.
+- **Supertraits**: a `:super` entry may pass effect arguments after its type arguments, `(trait (Sub s !e) :super (Base s !e) ...)`, naming capabilities or the declaring trait's own effect parameters. A template constrained by `:where (Sub a !e)` then calls `Base` methods at the mapped effects.
+- **Coherence**: effect arguments never take part in overlap, so one `(Trait, Types)` instance has exactly one effect set. A concrete impl may not use an effect variable, a parameterized impl's effect parameters must each be determined by a `:where` constraint, and the shorthand `(a Store)` on an effect-parameterized trait is rejected in favor of `:where (Store a !e)`.
+- **Constraints and specialization**: `:where (Store a E)` with a concrete `E` is checked against the instance's effects by the parameter's variance (subset, superset or equality). A header effect parameter named in a constraint is **determined**: each specialization substitutes the instance's effects for it, so `(lookup (make-Mem ...) k)` calls a pure `lookup__xat_mem` and `(lookup (make-Disk ...) k)` an `!fs` `lookup__xat_disk` that a pure caller cannot call. Specialization names stay type-only; the template's abstract check copy keeps the parameter symbolic.
+
+### `dyn` Existentials (`dyn`, `pack-dyn`)
+
+`(dyn Trait)`, `(dyn (Trait E ...))` and `(dyn (Seq (= (Elem) i64)))` are types of runtime trait objects over an **object-safe** trait: exactly one type parameter, every method taking `Self` as its first parameter and mentioning it nowhere else, every associated type a method uses bound in the `dyn` type, and object-safe supertraits (whose methods the object answers too). Missing effect arguments are `!pure`; `!dyn` is never one. Values are built only by the explicit coercion `(pack-dyn spec expr)`, checked against the receiver's impl by effect variance and associated-type equality; a value of the impl type is never coerced implicitly, and `any` never casts into a `dyn` type.
+
+```lisp
+(trait (Source s !e)
+  (read-key ((x s) (k str)) -> (? str) !e))
+
+(struct Mem (m (map str str)))
+(struct Disk (dir str))
+
+(impl (Source Mem)
+  (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))
+
+(impl (Source Disk !fs)
+  (def read-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) "/" k))))
+
+(def total ((xs (list (dyn (Source !fs)))) (k str) (acc i64)) -> i64 !fs
+  (if (null xs) acc
+      (total (cdr xs) k (+ acc (len (or (read-key (car xs) k) ""))))))
+
+(def main () -> i64 (!io !fs)
+  (progn (write-file "/tmp/dyn_demo_k" "hello")
+    (total (list (pack-dyn (Source !fs) (make-Mem (map "dyn_demo_k" "abc")))
+                 (pack-dyn (Source !fs) (make-Disk "/tmp")))
+           "dyn_demo_k" 0)))
+```
+
+- **Representation**: one immutable vector per pack, `#(tag self thunk ...)`, slot 0 the tag of an unnameable metadata-only struct, slot 1 the receiver and one statically allocated thunk per method in depth-first pre-order over the supertraits (first visit wins). Zero new runtime tags; a forged value reaching a `dyn`-typed boundary fails the struct header guard.
+- **Effects**: each `dyn` call is charged its method's effects at the `dyn` type's effect arguments (each thunk declares only its own method's effects), packing never needs `!dyn`, and a module that packs an effectful instance publishes its escape flag (`EFF_ESCAPE`) so an untyped dynamic call elsewhere still needs `!dyn` (or fails to link across units). `(dyn (Source !pure))` flows into `(dyn (Source !fs))` exactly when the effect parameter is covariant.
+- **Opacity**: a `dyn` value supports only trait method calls, passing, storing and returning (as a list or vector element or a map value). Structural readers and comparisons (`at`, `vec-ref`, `elt`, `nth`, `len`, `vec-len`, `equal`, `eq`, `hash`, ...), keyed operations with it as the target or key (`put`, `get`, `has`, `del`, `vec-set`, a `map` literal key) and the same uses through a union or optional are rejected (`dyn values are opaque; call a trait method of t`). Inside a function generic in the value's type the value is simply abstract.
+- **Packing in lambdas and templates**: `pack-dyn` inside a `lambda` still needs no `!dyn`; inside a constrained template the operand's type variable must carry the trait.
 
 ### Typed Structural Records (`record`)
 
@@ -2003,6 +2076,6 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1538)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1539)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

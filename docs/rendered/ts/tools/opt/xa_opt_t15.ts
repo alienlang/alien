@@ -164,6 +164,8 @@ function xaoT15ImplTargetsOkP(ts: unknown, n: bigint): boolean {
     return al_bool((n >= 1n));
   } else if ((!pairp(ts))) {
     return null;
+  } else if (al_truthy(xaoT18bEffArgP(head(ts)))) {
+    return ((n >= 1n) ? xaoT18bEffTailP(ts) : null);
   } else if (al_truthy(xaoT15ImplTargetOkP(head(ts)))) {
     return xaoT15ImplTargetsOkP(tail(ts), al_wrap((n + 1n)));
   } else {
@@ -213,7 +215,10 @@ export function xaoT15PimplFormP(f: unknown): boolean {
           ? (
             al_truthy(xaoT15PimplShapeP(f))
               ? (
-                al_truthy(xaoT15PimplDeclsOkP(head(tail(f)), new Map(), 0n))
+                al_truthy(al_or(
+                  xaoT15PimplDeclsOkP(head(tail(f)), new Map(), 0n),
+                  () => xaoFnHdrValidP(cons(sym("impl"), head(tail(f))))
+                ))
                   ? xaoT15ImplHeadOkP(nth(2n, f))
                   : null
               )
@@ -307,7 +312,7 @@ export function xaoT15TraitFormP(f: unknown): boolean {
                           ? (
                             al_truthy(xaoT15TvarP(head(head(tail(f)))))
                               ? (
-                                al_truthy(xaoT15TvarsOkP(tail(head(tail(f))), new Map(), 0n, 1n))
+                                al_truthy(xaoT18bTraitParamsOkP(tail(head(tail(f))), new Map(), null))
                                   ? xaoT15TraitBodyOkP(tail(tail(f)))
                                   : null
                               )
@@ -438,7 +443,7 @@ export function xaoT15ConstraintOkP(c: unknown): boolean {
                   )
                   : null
               )
-              : (al_truthy(xaoT15CheadP(head(c))) ? xaoT15CtypesOkP(tail(c), 0n) : null)
+              : (al_truthy(xaoT15CheadP(head(c))) ? xaoT18bTraitArgsOkP(tail(c), xaoT15CtypeOkP, null) : null)
           )
           : null
       )
@@ -1151,6 +1156,8 @@ export function xaoT15LgExpr(e: unknown, shadow: unknown, intVars: unknown, impu
     return cons(e, 0n);
   } else if ((!symbolp(head(e)))) {
     return xaoT15LgList(e, shadow, intVars, impureFns);
+  } else if (al_eq(head(e), sym("pack-dyn"))) {
+    return xaoT18bLitgetPack(e, shadow, intVars, impureFns);
   } else if (al_truthy(xaoT15LgOpaqueHeadP(head(e)))) {
     return cons(e, 0n);
   } else if (al_truthy(member(head(e), [sym("let"), sym("let*"), sym("par-let")]))) {

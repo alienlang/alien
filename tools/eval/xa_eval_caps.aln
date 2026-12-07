@@ -86,7 +86,7 @@
 ;; #(concrete-mask effect-param-indices): a call narrows to the clause's concrete capabilities plus the effects of
 ;; the arguments bound to its effect variables (`xae-caps-resolve`), or keeps the caller's context when the clause
 ;; or an argument's effects are unknown.
-(def xae-caps-of-def (after1 effset eps (typed bool) params)
+(def xae-caps-of-def (after1 effset eps (typed bool) params wcons)
   (let ((spec (xae-caps-clause after1)))
     (if (null eps)
       (xae-caps-spec-mask spec (map) typed)
@@ -94,8 +94,29 @@
             (idxs (xae-caps-eff-idxs params effset 0 nil)))
         (cond
           ((or (null spec) (fx< conc 0)) -1)
+          ((xae-caps-unbound-var-p (if (pairp spec) spec (list spec)) params effset)
+           (vec conc idxs (xae-t18b-caps-wspec wcons params effset nil)))
           ((null idxs) conc)
           (t (vec conc idxs)))))))
+
+;; True when a clause names an effect variable no parameter annotation mentions: one a Wave-T18 `:where` constraint
+;; determines from the instance's effects (`(def (f a !e :where (Store a !e)) ...)`). The call then narrows to the
+;; clause's concrete capabilities plus the effects of the instances the constraints select for the arguments
+;; (`xae-t18b-caps-wspec-ub`), never to the caller's whole context.
+(def xae-caps-unbound-var-p (xs params effset) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (symbolp (car xs)) (not (null (car xs))) (has effset (string-downcase (str (car xs))))
+          (not (xae-caps-params-mention-p params (string-downcase (str (car xs))))))
+     t)
+    (t (xae-caps-unbound-var-p (cdr xs) params effset))))
+
+;; True when some parameter annotation mentions the effect variable named `v`.
+(def xae-caps-params-mention-p (ps (v str)) -> bool
+  (cond
+    ((not (pairp ps)) nil)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (xae-caps-mentions-p (list (cadr (car ps))) (put (map) v t))) t)
+    (t (xae-caps-params-mention-p (cdr ps) v))))
 
 ;; OR of the concrete capabilities of a clause, skipping its effect variables, or -1 for an unknown capability.
 (def xae-caps-concrete (spec effset) -> i64
@@ -159,7 +180,13 @@
 ;; Narrowing of a call: an int stays itself; an effect-polymorphic record `#(concrete idxs)` becomes its concrete
 ;; capabilities plus the effect upper bounds of the arguments at `idxs`, or -1 when one of them is unknown.
 (def xae-caps-resolve (c arg-vals genv) -> i64
-  (if (not (vecp c)) c (xae-caps-resolve-idxs (at c 1) arg-vals 0 genv (at c 0))))
+  (cond
+    ((not (vecp c)) c)
+    ((fx> (len c) 2)
+     (let ((u (xae-caps-resolve-idxs (at c 1) arg-vals 0 genv (at c 0))))
+       (if (fx< u 0) (fxor (at c 0) (xae-t18b-caps-wspec-ub (at c 2) arg-vals genv))
+         (fxor u (xae-t18b-caps-wspec-ub (at c 2) arg-vals genv)))))
+    (t (xae-caps-resolve-idxs (at c 1) arg-vals 0 genv (at c 0)))))
 
 ;; Worker of `xae-caps-resolve` over the effect-parameter indices.
 (def xae-caps-resolve-idxs (idxs args (i i64) genv (acc i64)) -> i64

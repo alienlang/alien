@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1365,10 +1365,33 @@ func xaModRwTypeEval(texpr any, tpset any, env any, kstk any) any {
 		} else {
 			return xaModRwTypeCont(xaModRwSym(texpr, tpset, true, env), tpset, env, kstk)
 		}
+	} else if (pairp(texpr) &&
+		symbolp(alHead(texpr)) &&
+		alEqual(stringDowncase(alStr(alHead(texpr))), "dyn") &&
+		pairp(alTail(texpr)) &&
+		(alTail(alTail(texpr)) == nil)) {
+		return xaModRwTypeCont(
+			[]any{alHead(texpr), xaModRwDynSpec(nth(1, texpr), tpset, env)},
+			tpset,
+			env,
+			kstk,
+		)
 	} else if (pairp(texpr) && alTruthy(xaProperListP(texpr))) {
 		return xaModRwTypeList(texpr, tpset, env, kstk)
 	} else {
 		return xaModRwTypeCont(texpr, tpset, env, kstk)
+	}
+}
+
+// Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
+// types (effect arguments stay as written) through the type scope.
+func xaModRwDynSpec(spec any, tpset any, env any) any {
+	if symbolp(spec) {
+		return xaModRwSym(spec, nil, nil, env)
+	} else if (pairp(spec) && alTruthy(xaProperListP(spec)) && symbolp(alHead(spec))) {
+		return alCons(xaModRwSym(alHead(spec), nil, nil, env), xaModRwTypeAll(alTail(spec), tpset, env, nil))
+	} else {
+		return spec
 	}
 }
 
@@ -3262,6 +3285,13 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 				alEqual(hn, "future") ||
 				alEqual(hn, "->>")) {
 				return xaModRwExprList(args, lex, env, alCons([]any{1, []any{hd}}, kstk))
+			} else if (alEqual(hn, "pack-dyn") && pairp(args)) {
+				return xaModRwExprList(
+					alTail(args),
+					lex,
+					env,
+					alCons([]any{1, []any{hd, xaModRwDynSpec(alHead(args), xaNthSafe(11, env), env)}}, kstk),
+				)
 			} else if alEqual(hn, "__xa_setq") {
 				v := xaModRwSym(alHead(args), lex, nil, env)
 				return xaModRwExprList(alTail(args), lex, env, alCons([]any{1, []any{hd, v}}, kstk))

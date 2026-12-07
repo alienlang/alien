@@ -856,7 +856,9 @@ function xarGoTraitMethods(ms, env, stbl, kw, tpset, acc) {
  */
 function xarGoRenderTraitEnv(f, env, stbl) {
   if (al_truthy(xarT15TraitP(f))) {
-    return xarT15GoRenderTrait(f, env, stbl);
+    return (xarT18bTraitEffComment(f, "// ") + xarT15GoRenderTrait(f, env, stbl) + xarT18bGoT15DynIface(f, env, stbl));
+  } else if (al_truthy(xarT18bTraitIsDynP(f))) {
+    return xarT18bGoDynTrait(f, env, stbl);
   } else {
     const [traw, tyvar] = xarTraitHdr(f);
     const kw = xarEnvKw(env);
@@ -871,7 +873,7 @@ function xarGoRenderTraitEnv(f, env, stbl) {
         return ("\t" + xarGoTraitNameIn(r, env, stbl, kw) + (al_equal(tv, "") ? "" : ("[" + tv + "]")) + "\n");
       })
     );
-    return ("// " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + "type " + tname + (al_equal(tv, "") ? "" : ("[" + tv + " any]")) + " interface {\n" + bytesConcat(sups) + body + "}\n\n" + xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset));
+    return ("// " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + xarT18bTraitEffComment(f, "// ") + "type " + tname + (al_equal(tv, "") ? "" : ("[" + tv + " any]")) + " interface {\n" + bytesConcat(sups) + body + "}\n\n" + xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset));
   }
 }
 
@@ -1033,13 +1035,10 @@ function xarGoForwarderClauses(recs, tkey, mlow, fnames, vn, env, stbl, kw, acc)
     const vlen = xarTySizedLen(ty);
     const lchk = ((vlen >= 0n) ? (" && len(" + vn + ".(" + gty + ")) == " + al_str(vlen)) : "");
     const [params, _hr, _rt] = xarDefSigParts(d);
+    const pclause = xarT18bGoPstructFwdClause(f, d, tkey, mlow, fnames, vn, last, ienv, stbl, kw);
     const call = (fn + "(" + xarGoAssertArgs(fnames, params, ienv, stblA, kw, null) + ")");
     return xarGoForwarderClauses(tail(recs), tkey, mlow, fnames, vn, env, stbl, kw, cons(
-      (
-        al_truthy(last)
-          ? ("\treturn " + call + "\n")
-          : ("\tif _, ok := " + vn + ".(" + gty + "); ok" + lchk + " {\n" + "\t\treturn " + call + "\n\t}\n")
-      ),
+      ((!(pclause === null)) ? pclause : (al_truthy(last) ? ("\treturn " + call + "\n") : ("\tif _, ok := " + vn + ".(" + gty + "); ok" + lchk + " {\n" + "\t\treturn " + call + "\n\t}\n"))),
       acc
     ));
   }
@@ -1195,7 +1194,7 @@ function xarGoImplTyLabel(ty, env, stbl) {
  */
 function xarGoRenderImplEnv(f, env, stbl) {
   if (al_truthy(xarT15ImplP(f, env, stbl))) {
-    return xarT15GoRenderImpl(f, env, stbl);
+    return (xarT15GoRenderImpl(f, env, stbl) + xarT18bGoDynImplExtra(f, env, stbl));
   } else {
     const [traw, ty] = xarImplHdr(f);
     const kw = xarEnvKw(env);
@@ -1226,6 +1225,7 @@ function xarGoRenderImplEnv(f, env, stbl) {
     );
     const bodies = xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, null);
     const tf = xarTraitFormOf(tkey, stbl);
+    const isDyn = ((!(tf === null)) ? xarT18bTraitIsDynP(tf) : null);
     const recs = xarTraitImplRecs(tkey, stbl);
     const gen = (
       (tf === null)
@@ -1238,39 +1238,45 @@ function xarGoRenderImplEnv(f, env, stbl) {
     const tystr = xarGoRenderType(ty, kw, env, stblIp);
     const embeds = ((tf === null) ? null : xarGoImplEmbeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw));
     const conf = (
-      ((tf === null) || (!(cs === null)))
+      ((tf === null) || (!(cs === null)) || al_truthy(isDyn))
         ? ""
         : ("var _ " + tname + (al_truthy(gen) ? ("[" + tystr + "]") : "") + " = " + recv0 + "{}\n\n")
     );
+    const dynExtra = (al_truthy(isDyn) ? xarT18bGoDynImplExtra(f, env, stbl) : "");
+    const pstructExtra = xarT18bGoPstructMethods(f, tkey, base, tvars, stblIp, env, stbl, kw);
     const fwd = (
       al_truthy(xarImplIsLastRecP(f, cm, recs))
         ? xarGoTraitForwarders(xarTraitMethodLows(tf, xarTraitImpls(tkey, stbl)), tkey, tf, recs, env, stbl, kw, null)
         : ""
     );
-    return (bodies + "// " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + "type " + recv0 + (
-      (tvars === null)
+    return (bodies + pstructExtra + "// " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + (
+      al_truthy(isDyn)
         ? ""
-        : ("[" + stringJoin(
-          xarMapList(
-            tvars,
-            ((v) => {
-              return (v + " any");
-            })
-          ),
-          ", "
-        ) + "]")
-    ) + (
-      (embeds === null)
-        ? " struct{}\n\n"
-        : (" struct {\n" + bytesConcat(
-          xarMapList(
-            embeds,
-            ((e) => {
-              return ("\t" + e + "\n");
-            })
-          )
-        ) + "}\n\n")
-    ) + xarGoImplMethods(ds, recv, base, env, stblIp, kw, null) + conf + fwd);
+        : ("type " + recv0 + (
+          (tvars === null)
+            ? ""
+            : ("[" + stringJoin(
+              xarMapList(
+                tvars,
+                ((v) => {
+                  return (v + " any");
+                })
+              ),
+              ", "
+            ) + "]")
+        ) + (
+          (embeds === null)
+            ? " struct{}\n\n"
+            : (" struct {\n" + bytesConcat(
+              xarMapList(
+                embeds,
+                ((e) => {
+                  return ("\t" + e + "\n");
+                })
+              )
+            ) + "}\n\n")
+        ) + xarGoImplMethods(ds, recv, base, env, stblIp, kw, null))
+    ) + conf + dynExtra + fwd);
   }
 }
 

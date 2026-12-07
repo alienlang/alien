@@ -1521,7 +1521,9 @@ func xaTrImplHit(tlow any, dty any, hn any, ctx any) any {
 // among that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`). A structured
 // receiver with no impl of its own shape goes to the parameterized impl of its constructor.
 func xaTrRwMethod(hn any, args any, tys any, tps any, ctx any, st any) any {
-	if alTruthy(xaTrmpMpTrecP(xaTrmpTrec(alTail(xaAvlGet(alCat("m:", hn), ctx)), ctx))) {
+	if alTruthy(xaTrdynRecvP(tys)) {
+		return xaTrdynRwCall(hn, args, tys, ctx, st)
+	} else if alTruthy(xaTrmpMpTrecP(xaTrmpTrec(alTail(xaAvlGet(alCat("m:", hn), ctx)), ctx))) {
 		return xaTrmpRwMethod(hn, args, tys, tps, ctx, st)
 	} else {
 		return xaTrRwMethod1(hn, args, tys, tps, ctx, st)
@@ -1960,8 +1962,12 @@ func xaTrRwForm(hd any, hn any, args any, e any, env any, tps any, ctx any, st a
 	} else if alTruthy(xaStrIn(hn, "progn", "with-arena", "catch-return")) {
 		r := xaTrRwBody(args, env, tps, ctx, st, nil)
 		return []any{alCons(hd, nth(0, r)), nth(1, r), nth(2, r)}
+	} else if (alEqual(hn, "__xa_uniq") && alTruthy(xaTrdynMspec(args))) {
+		return xaTrdynRwMarker(hd, args, st)
 	} else if alEqual(hn, "__xa_uniq") {
 		return xaTrRwUniq(hd, args, env, tps, ctx, st)
+	} else if (alEqual(hn, "pack-dyn") && alTruthy(xaTrdynPackFormP(alCons(hd, args)))) {
+		return xaTrdynRwPack(args, env, tps, ctx, st)
 	} else {
 		return xaTrRwCall(hn, e, env, tps, ctx, st)
 	}
@@ -2122,7 +2128,15 @@ func xaTrAddSig(f any, ctx any) any {
 	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
 	ret := func() any { if alTruthy(nth(0, sig)) { return nth(1, sig) }; return nil }()
 	_c := xaTrChkCparams(cps0, fname, ctx)
-	gc := func() any { if alTruthy(xaTrBimplNameP(fname)) { return []any{cps0, nil, nil} }; return xaTrmpGenericCons(hdr, fname, alltp, cps0, nth(2, f), ret, ctx) }()
+	_sh := xaTrefChkShorthand(cps0, fname, ctx)
+	gc := func() any {
+		if (alTruthy(xaTrBimplNameP(fname)) &&
+			(alAnd(pairp(hdr), func() any { return xaTrmpSplitWhere(alTail(hdr)) }) == nil)) {
+			return []any{cps0, nil, nil}
+		} else {
+			return xaTrmpGenericCons(hdr, fname, alltp, cps0, nth(2, f), ret, ctx)
+		}
+	}()
 	cps1 := alHead(gc)
 	if ((cps1 == nil) && (xaTrBimplNameP(fname) == nil)) {
 		return xaAvlPut(
@@ -2153,6 +2167,7 @@ func xaTrAddSig(f any, ctx any) any {
 				eps,
 				nth(1, gc),
 				nth(2, gc),
+				xaTrefHdrEcons(hdr, eps, fname, ctx),
 			},
 			ctx,
 		)
@@ -2467,14 +2482,16 @@ func xaTrMakeSpec(it any, ctx any, st any) any {
 		ctx,
 	)
 	rest := func() any { if (benv == nil) { return xaTrFreeTps(nth(10, g), cps, nil) }; return nil }()
-	hps := xaAppendFast(xaTrSyms(rest, nil), xaTrEffSyms(nth(11, g), nil))
-	nps := xaTrSubstParams(nth(2, g), tyenv, nil)
+	effenv := xaTrefSpecEffenv(xaNthSafe(14, g), xaTrefBangNames(nth(11, g), nil), tyenv, fnlow, ctx)
+	gp := xaTrefSpecParts(g, effenv)
+	hps := xaAppendFast(xaTrSyms(rest, nil), xaTrEffSyms(xaTrefUndet(nth(11, g), effenv, nil), nil))
+	nps := xaTrSubstParams(nth(0, gp), tyenv, nil)
 	nhdr := func() any { if (hps == nil) { return alSym(nth(1, it)) }; return alCons(alSym(nth(1, it)), hps) }()
-	spl := func() any { if alTruthy(nth(3, g)) { return xaTrSplitRet(nth(4, g)) }; return alCons(nil, nil) }()
+	spl := func() any { if alTruthy(nth(3, g)) { return xaTrSplitRet(nth(1, gp)) }; return alCons(nil, nil) }()
 	rty := xaTratSubstSub(alHead(spl), tyenv)
 	r := xaTrRwSigBody(
 		nps,
-		nth(7, g),
+		nth(3, gp),
 		xaTrParamsEnv(nps, nil),
 		rty,
 		alTail(spl),
@@ -2483,7 +2500,7 @@ func xaTrMakeSpec(it any, ctx any, st any) any {
 		[]any{nth(0, st), nth(1, st), nth(3, it)},
 	)
 	ret := func() any { if (alTail(spl) == nil) { return rty }; return []any{rty, nth(1, r)} }()
-	tail := func() any { if alTruthy(nth(5, g)) { return alCons(nth(6, g), nth(2, r)) }; return nth(2, r) }()
+	tail := func() any { if (alTruthy(nth(5, g)) && (xaTrefPureSymP(nth(2, gp)) == nil)) { return alCons(nth(2, gp), nth(2, r)) }; return nth(2, r) }()
 	full := func() any { if alTruthy(nth(3, g)) { return alCons(alSym("->"), alCons(ret, tail)) }; return tail }()
 	st2 := nth(3, r)
 	return alCons(alCons(nth(0, g), alCons(nhdr, alCons(nth(0, r), full))), []any{nth(0, st2), nth(1, st2), nth(2, st)})
@@ -2779,7 +2796,7 @@ func xaTrPassBX(forms00 any, extra any, ctx0 any) any {
 	r := xaTrRwTop(forms, ctx, []any{nil, nil, 0}, nil)
 	d := xaTrDrain(nth(1, r), ctx, nil)
 	seen := nth(0, alTail(d))
-	out := xaAppendFast(nth(0, r), alHead(d))
+	out := xaAppendFast(nth(0, r), xaAppendFast(alHead(d), xaTrdynThunkForms(seen)))
 	return xaTrAuthMod(
 		func() any { if (extra == nil) { return out }; return xaAppendFast(out, xaTgxChkStubs(out, extra, ctx)) }(),
 		ctx,
@@ -2997,9 +3014,12 @@ func xaExpandSeededPreB(forms0 any, ifm any, force any) any {
 		},
 	)
 	pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, xaTratRefinedSeedInto(forms0, xaTrSeedCtx(ifm, nil))) }; return nil }()
-	forms := xaExpandTypeAliasesIf(
-		func() any { if alTruthy(need) { return alHead(pa) }; return forms0 }(),
-		ifm,
+	forms := xaTrdynPostAlias(
+		xaExpandTypeAliasesIf(
+			func() any { if alTruthy(need) { return alHead(pa) }; return forms0 }(),
+			ifm,
+		),
+		func() any { if alTruthy(need) { return alTail(pa) }; return nil }(),
 	)
 	seed := xaMacSeedMetas(ifm, nil, nil)
 	alltp := func() any {

@@ -236,7 +236,7 @@ func xaeT15ChkDeclTypeName(raw string, errpfx string) bool {
 	_sp := xaeT15ChkNoLeadSpace(raw)
 	low := stringDowncase(raw)
 	base := alTail(xaeSplitModPrefix(low))
-	if (alEqual(base, "record") || alTruthy(xaeT15KwSymP(base))) {
+	if (alEqual(base, "record") || alEqual(base, "dyn") || alTruthy(xaeT15KwSymP(base))) {
 		return xaeRaise(alCat(errpfx, ": invalid type name ", raw))
 	} else {
 		return true
@@ -331,18 +331,12 @@ func xaeT15MergeUnaryWcons(wcons any, tpset any, cns any) any {
 		return cns
 	} else {
 		w := alHead(wcons)
-		if (alEq(alAt(w, 0), alSym("trait")) &&
-			pairp(alAt(w, 2)) &&
-			(alTail(alAt(w, 2)) == nil) &&
-			symbolp(alHead(alAt(w, 2))) &&
-			(!(alHead(alAt(w, 2)) == nil)) &&
-			alHas(tpset, stringDowncase(alStr(alHead(alAt(w, 2)))))) {
-			tp := stringDowncase(alStr(alHead(alAt(w, 2))))
-			tr := alAt(w, 1)
-			return xaeT15MergeUnaryWcons(alTail(wcons), tpset, xaeT15AddCnsTrait(tp, tr, cns))
-		} else {
-			return xaeT15MergeUnaryWcons(alTail(wcons), tpset, cns)
-		}
+		tp := xaeT18bUnaryWconTp(w, tpset)
+		return xaeT15MergeUnaryWcons(
+			alTail(wcons),
+			tpset,
+			func() any { if (tp == nil) { return cns }; return xaeT15AddCnsTrait(tp, alAt(w, 1), cns) }(),
+		)
 	}
 }
 
@@ -898,7 +892,7 @@ func xaeT15RecRefinePreds(texpr any, smap any, tpset any, to_2 any) any {
 // qualifies both bare `Elem` and `(Elem c)` projections to `m/Elem` inside and outside the module.
 func xaeT15ModAddTraitAssocs(f any, typmap any) any {
 	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
-	ar := func() any { if (pairp(hdr) && alTruthy(xaeProperListP(hdr))) { return alWrap((xaeProperListLenLoop(hdr, 0) - 1)) }; return 1 }()
+	ar := func() any { if (pairp(hdr) && alTruthy(xaeProperListP(hdr))) { return xaeT18bHdrTpCount(alTail(hdr)) }; return 1 }()
 	items := func() any { if pairp(alTail(f)) { return xaeTraitBodyItems(alTail(alTail(f))) }; return nil }()
 	return xaeT15ModAddAssocsLoop(items, ar, typmap)
 }
@@ -1115,7 +1109,7 @@ func xaeT15PrescanAssocs(forms any, smap any) any {
 			pairp(alHead(alTail(f))) &&
 			symbolp(alHead(alHead(alTail(f))))) {
 			tname := stringDowncase(alStr(alHead(alHead(alTail(f)))))
-			ar := alWrap((xaeProperListLenLoop(alHead(alTail(f)), 0) - 1))
+			ar := xaeT18bHdrTpCount(alTail(alHead(alTail(f))))
 			items := xaeTraitBodyItems(alTail(alTail(f)))
 			return xaeT15PrescanAssocs(alTail(forms), xaeT15PrescanTraitAssocs(items, tname, ar, smap))
 		} else {
@@ -1566,6 +1560,7 @@ func xaeT15ParseTraitMethod(item any, tname string, tps any, tpset any, amap any
 			return xaeRaise(alCat("Trait error: method ", mlow, " of trait ", tname, " may not name a parameter result"))
 		} else {
 			_rn := xaeChkReservedName(alSym(mlow))
+			_ef := xaeT18bChkMethodEff(eff, map[any]any{}, mlow, tname)
 			params := xaeT15ExpandParamsAssoc(params0, amap, tps, nil)
 			ret := xaeT15ExpandBareAssoc(ret0, amap, tps)
 			_pc := xaeTraitChkParams(params, mlow, tname, smap, tpset)
@@ -2134,6 +2129,7 @@ func xaeT15InstallImplDefs(dfs any, trec any, tname string, key string, btp any,
 						nil,
 						alOr(hasRet, func() any { return xaeCapsTypedParamsP(paramsRaw) }),
 						paramsRaw,
+						nil,
 					),
 				)
 				ng := xaeEnvDefineGlobal(xaeImplFnSym(tname, key, mnm), clo, genv)
@@ -2559,7 +2555,7 @@ func xaeT15CollectLoop(forms any, smap any, traits any, impls any, methods any, 
 			pairp(alHead(alTail(f))) &&
 			symbolp(alHead(alHead(alTail(f))))) {
 			tnm := stringDowncase(alStr(alHead(alHead(alTail(f)))))
-			tps := xaeT15SymsLow(alTail(alHead(alTail(f))), nil)
+			tps := xaeT18bStripEffSyms(alTail(alHead(alTail(f))))
 			body := alTail(alTail(f))
 			hasSup := alAnd(
 				pairp(body),
@@ -2584,25 +2580,15 @@ func xaeT15CollectLoop(forms any, smap any, traits any, impls any, methods any, 
 		} else if (alEqual(h, "impl") && pairp(alTail(f))) {
 			ni := xaeT15ScanImplRec(xaeT15rChkRecTargets(alTail(f), smap), smap, impls)
 			return xaeT15CollectLoop(alTail(forms), smap, traits, ni, methods, fsigs)
-		} else if ((alEqual(h, "struct") || alEqual(h, "defstruct")) &&
-			pairp(alTail(f)) &&
-			symbolp(alHead(alTail(f))) &&
-			(!(alHead(alTail(f)) == nil))) {
-			sn := stringDowncase(alStr(alHead(alTail(f))))
-			mp := xaeSplitModPrefix(sn)
-			mk := alCat(alHead(mp), "make-", alTail(mp))
+		} else if ((alEqual(h, "struct") || alEqual(h, "defstruct")) && pairp(alTail(f))) {
 			return xaeT15CollectLoop(
 				alTail(forms),
-				xaeT15rRegStruct(f, alPut(smap, alSym(alCat("__t15_ctor:", mk)), alSym(sn))),
+				xaeT15rRegStruct(f, xaeT18bRegStructCtor(f, smap)),
 				traits,
 				impls,
 				methods,
 				fsigs,
 			)
-		} else if ((alEqual(h, "struct") || alEqual(h, "defstruct")) &&
-			pairp(alTail(f)) &&
-			pairp(alHead(alTail(f)))) {
-			return xaeT15CollectLoop(alTail(forms), xaeT15rRegStruct(f, smap), traits, impls, methods, fsigs)
 		} else if (alEqual(h, "data") &&
 			pairp(alTail(f)) &&
 			symbolp(alHead(alTail(f))) &&
@@ -2759,7 +2745,7 @@ func xaeT15ScanImplRec(args any, smap any, impls any) any {
 		return impls
 	} else {
 		tnm := stringDowncase(alStr(alHead(hdr)))
-		targs := alTail(hdr)
+		targs := xaeT18bStripEffArgs(alTail(hdr))
 		abinds := xaeT15ScanAssocBinds(items, map[any]any{})
 		key := xaeT15RawImplKey(targs, itpset, nil)
 		old := alMapGetOr(impls, tnm, nil)
@@ -3189,7 +3175,7 @@ func xaeT15RecAuditDef(f any, ctx any) bool {
 	hasRet := xaeReturnArrowP(after)
 	want := func() any { if alTruthy(hasRet) { return xaeT15StaticTy(alHead(alTail(after)), smap, tpset) }; return nil }()
 	after1 := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
-	rem := xaeSplitDefunCap(after1, alAt(hinfo, 4))
+	rem := func() any { if (pairp(after1) && pairp(alTail(after1)) && alTruthy(xaeTraitCapFormP(alHead(after1)))) { return alTail(after1) }; return after1 }()
 	cinfo := xaeSplitContractsLoop(rem, nil, nil, nil)
 	body := alAt(cinfo, 3)
 	{
@@ -3332,6 +3318,13 @@ func xaeT15RecExprTy(e any, env any, want any, ctx any) any {
 		args := alTail(e)
 		if alEqual(h, "quote") {
 			return "sym"
+		} else if alEqual(h, "pack-dyn") {
+			if (pairp(args) && pairp(alTail(args))) {
+				xaeT15RecExprTy(alHead(alTail(args)), env, nil, ctx)
+			} else {
+				alSym("any")
+			}
+			return alSym("any")
 		} else if (alEqual(h, "quasiquote") || alEqual(h, "__xa_vec_lit")) {
 			return alSym("any")
 		} else if alEqual(h, "map") {
@@ -4521,7 +4514,7 @@ func xaeT15ChkWhereCall(wcons any, binds any, fnm string, ctx any) bool {
 			}
 		} else {
 			tnm := alAt(c, 1)
-			cargs := xaeT15SubstProjList(alAt(c, 2), binds, ctx, 0, nil)
+			cargs := xaeT15SubstProjList(xaeT18bStripEffArgs(alAt(c, 2)), binds, ctx, 0, nil)
 			hit := xaeT15SelectImpl(tnm, cargs, ctx)
 			if (hit == nil) {
 				return xaeRaise(alCat("Type error: types ", xaeFormatSexp(cargs), " do not implement trait ", tnm))
@@ -4863,6 +4856,8 @@ func xaeT15StampExpr(e any, env any, want any, scope any, ctx any) any {
 		w := xaeT15UnwrapOptWant(want)
 		if (alEqual(h, "quote") || alEqual(h, "quasiquote") || alEqual(h, "__xa_vec_lit")) {
 			return e
+		} else if (alEqual(h, "pack-dyn") && pairp(args) && pairp(alTail(args))) {
+			return []any{alHead(e), alHead(args), xaeT15StampExpr(alHead(alTail(args)), env, nil, scope, ctx)}
 		} else if (alEqual(h, "let") || alEqual(h, "let*") || alEqual(h, "par-let")) {
 			if pairp(args) {
 				nb, env2 := xaeT15StampLetBnds(alHead(args), env, env, alEqual(h, "let*"), scope, ctx, nil)

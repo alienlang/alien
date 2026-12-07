@@ -3160,7 +3160,8 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                     concat("py=", py_ok.to_string(), ":", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", js_ok.to_string(), ":", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), " ts=", ts_ok.to_string(), " rs=", rs_ok.to_string(), " go=", go_ok.to_string(), ":", go_fmt_err, " erl=", erl_ok.to_string(), ":", erlc_err, " cmp=", cmp_ok.to_string(), " sh=", sh_ok.to_string())
                 });
                 let ok_t15 = xar_t15_test_run(td);
-                (if al_truthy(&(ok_orig)) { ok_t15 } else { None })
+                let ok_t18b = xar_t18b_test_run(td);
+                (if al_truthy(&(ok_orig)) { (if al_truthy(&(ok_t15)) { ok_t18b } else { None }) } else { None })
             })
         })
     }

@@ -1028,17 +1028,19 @@
 
 ;; Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols).
 (def- xar-sw-render-trait-env (f (lvl i64) env stbl) -> str
-  (if (xar-t15-trait-p f)
-    (xar-t15-sw-render-trait f lvl env stbl)
-    (bind (traw tyvar) (xar-trait-hdr f)
+  (cond
+    ((xar-t18b-trait-is-dyn-p f) (xar-t18b-sw-dyn-trait f lvl env stbl))
+    ((xar-t15-trait-p f) (cat (xar-t18b-trait-eff-comment f (cat (xar-sw-indent lvl) "// ")) (xar-t15-sw-render-trait f lvl env stbl)))
+    (t (bind (traw tyvar) (xar-trait-hdr f)
       (let* ((kw (xar-env-kw env))
              (pad (xar-sw-indent lvl))
              (tname (xar-sw-lookup-pascal traw env stbl kw))
              (tpset (if (equal tyvar "") nil (put (map) tyvar "Self")))
              (stbl-tp (xar-stbl-with-tpset stbl tpset)))
-        (cat pad "protocol " tname " {\n"
+        (cat (xar-t18b-trait-eff-comment f (cat pad "// "))
+          pad "protocol " tname " {\n"
           (xar-sw-trait-methods (xar-trait-methods f) (fx+ lvl 1) env stbl-tp kw tpset nil)
-          pad "}\n\n")))))
+          pad "}\n\n"))))))
 
 ;; Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses).
 (def- xar-sw-render-impl-env (f (lvl i64) (in-mod bool) env stbl) -> str

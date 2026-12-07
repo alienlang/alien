@@ -1023,6 +1023,8 @@ function xarErlRenderType(ty0, env, stbl, tpset) {
     return xarErlRenderType(xarT12RefineBase(ty), env, stbl, tpset);
   } else if (al_truthy(xarT15RecordP(ty))) {
     return xarT15RenderRecord(ty, "erl", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT18bDynTypeP(ty))) {
+    return xarT18bRenderDynType(ty, "erl", kw, env, stbl, effTp);
   } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
     return "term()";
   } else if (symbolp(ty)) {
@@ -3251,6 +3253,8 @@ function xarErlCallExpr(expr, env, stbl, inSeq, lvl) {
     xarErlMCall(args, env, stbl),
     (al_equal(hn, "__xar_t15_call"))(xarT15ErlRenderCall(args, env, stbl, lvl)),
     (al_equal(hn, "__xar_t15_generic"))(xarT15ErlRenderGeneric(args, env, stbl, lvl)),
+    (al_equal(hn, "__xar_t18b_dyn_pack"))(xarT18bErlDynPack(args, env, stbl)),
+    (al_equal(hn, "__xar_t18b_dyn_call"))(xarT18bErlDynCall(args, env, stbl)),
     (al_bool((!al_truthy(xarSpecialHeadP(hn)))) && al_bool((!(lhit === null))))(
       (() => {
         const [avals0, u1] = xarErlExprList(args, env, stbl, null);

@@ -1378,6 +1378,12 @@ func xaeT12Walk(e any, env any, noms any, smap any, fsigs any) any {
 		args := alTail(e)
 		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "quasiquote")) {
 			return true
+		} else if alEqual(hn, "pack-dyn") {
+			if (pairp(args) && pairp(alTail(args))) {
+				return xaeT12Walk(alHead(alTail(args)), env, noms, smap, fsigs)
+			} else {
+				return true
+			}
 		} else if (alEqual(hn, "def") ||
 			alEqual(hn, "def-") ||
 			alEqual(hn, "defun") ||

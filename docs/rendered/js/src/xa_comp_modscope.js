@@ -1142,6 +1142,7 @@ function xaXaoIfaceWithXme(forms0, extforms) {
   );
   const items = (pairp(extforms) ? head(extforms) : null);
   const _ok = xaXaoChkIfitems(items);
+  const _t18 = xaTrefChkItemsT18(items, null, null);
   const ifm = xaXifPickItemMetas(items, null);
   return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)), true);
 }

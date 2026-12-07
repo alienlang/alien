@@ -460,6 +460,8 @@ export function xarInferArgTy(arg: unknown, stbl: unknown): unknown {
     const args = tail(arg);
     if (al_equal(hn, "__xar_t15_call")) {
       return nth(5n, head(tail(arg)));
+    } else if (al_truthy(xarT18bDynFormP(hn))) {
+      return xarT18bMarkerTy(arg);
     } else if ((al_equal(hn, "cdr") && pairp(args))) {
       return xarT15PairItemType(head(args), 1n, stbl);
     } else if (((al_equal(hn, "at") ||
@@ -1393,26 +1395,9 @@ export function xarImplFormP(f: unknown): boolean {
   );
 }
 
-/** Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl. */
+/** Recognize the Wave-T11 constraint list `((a Ord) (b))` or Wave-T18B `(s !e :where ...)` that opens a parameterized impl. */
 export function xarImplConsShapeP(x: unknown): boolean {
-  return (
-    pairp(x)
-      ? (
-        al_truthy(xarProperListP(x))
-          ? xarAllP(
-            x,
-            ((c) => {
-              return (
-                (symbolp(c) && (!al_truthy(xarT15KeywordP(c))))
-                  ? true
-                  : (pairp(c) ? (symbolp(head(c)) ? xarAllSymsP(tail(c)) : null) : null)
-              );
-            })
-          )
-          : null
-      )
-      : null
-  );
+  return xarT18bImplConsShapeP(x);
 }
 
 /** True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`. */
@@ -1432,7 +1417,7 @@ function xarImplHdrForm(f: unknown): unknown {
 
 /** Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one. */
 export function xarImplCons(f: unknown): unknown {
-  return xarT15ImplParams(f);
+  return xarT18bImplParams(f);
 }
 
 /** Split an impl header into `(values trait-raw type-expr)`. */

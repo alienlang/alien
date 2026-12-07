@@ -1619,6 +1619,8 @@ pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
                 pairp(tail(args)) &&
                 pairp(tail(tail(args)))) {
                 xae_t18_mod_rw_ifmatch(hd, hn, args, lex, env)
+            } else if (hn == "pack-dyn") {
+                xae_t18b_mod_rw_pack_dyn(hd, args, lex, env)
             } else if ((hn == "if") ||
                 (hn == "and") ||
                 (hn == "or") ||
@@ -1764,6 +1766,8 @@ pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val, tpse
         let n = xae_proper_list_len_loop(args, 0);
         if al_truthy(&(xae_t15_record_head_p(s))) {
             true
+        } else if (s == "dyn") {
+            (n == 1)
         } else if (al_truthy(&(is_bang)) && (s == "vec")) {
             (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
         } else if (al_truthy(&(is_bang)) && (s == "map")) {
@@ -1829,7 +1833,13 @@ pub fn xae_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
                     let ts = string_downcase(t0.to_string());
                     (
                         (ts == "values") ||
-                        ((ts == "fn") || ((ts == "function") || ((ts == "struct") || ((ts == "?") || (ts == "tuple")))))
+                        (
+                            (ts == "fn") ||
+                            (
+                                (ts == "function") ||
+                                ((ts == "struct") || ((ts == "dyn") || ((ts == "?") || (ts == "tuple"))))
+                            )
+                        )
                     )
                 }
             } else {
@@ -1852,6 +1862,7 @@ pub fn xae_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
                 (ts == "fn") ||
                 (ts == "function") ||
                 (ts == "struct") ||
+                (ts == "dyn") ||
                 (ts == "?") ||
                 (ts == "tuple")) {
                 xae_mod_rw_type(rawret, tpset, env)
@@ -2312,6 +2323,10 @@ pub fn xae_mod_rw_impl_form(f: Val, env: Val) -> Val {
 /// Type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
 pub fn xae_mod_cs_tp_set(cs: Val, acc: XaeStrSet) -> XaeStrSet {
     if (!pairp(cs)) {
+        acc
+    } else if (symbolp(head(cs)) &&
+        (!head(cs).is_none()) &&
+        (string_downcase(head(cs).to_string()) == ":where")) {
         acc
     } else {
         xae_mod_cs_tp_set(tail(cs), (if (symbolp(head(cs)) && (!head(cs).is_none())) { map_put(acc, string_downcase(head(cs).to_string()), true) } else { (if (pairp(head(cs)) && symbolp(head(head(cs))) && (!head(head(cs)).is_none())) { map_put(acc, string_downcase(head(head(cs)).to_string()), true) } else { acc }) }))

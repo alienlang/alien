@@ -94,26 +94,29 @@ def xaf_t15_pimpl_hdr_p(a0: list[Any], a1: list[Any]) -> bool:
                             (
                                 (
                                     al_or(
-                                        xaf_impl_cons_shape_p(a0),
-                                        lambda: (
-                                            (
+                                        xaf_t18b_impl_prefix_p(a0),
+                                        lambda: al_or(
+                                            xaf_impl_cons_shape_p(a0),
+                                            lambda: (
                                                 (
                                                     (
-                                                        lambda vset:
-                                                            (
-                                                                xaf_any_p(tail(al_at(a1, 1)), (lambda it: xaf_t15_node_uses_var_p(xaf_item_node(it), vset)))
-                                                                if (not (vset is None))
-                                                                else None
-                                                            )
-                                                    )(xaf_t15_bare_tyvar_set(al_at(a0, 1), {}))
-                                                    if pairp(tail(al_at(a0, 1)))
+                                                        (
+                                                            lambda vset:
+                                                                (
+                                                                    xaf_any_p(tail(al_at(a1, 1)), (lambda it: xaf_t15_node_uses_var_p(xaf_item_node(it), vset)))
+                                                                    if (not (vset is None))
+                                                                    else None
+                                                                )
+                                                        )(xaf_t15_bare_tyvar_set(al_at(a0, 1), {}))
+                                                        if pairp(tail(al_at(a0, 1)))
+                                                        else None
+                                                    )
+                                                    if pairp(al_at(a0, 1))
                                                     else None
                                                 )
-                                                if pairp(al_at(a0, 1))
+                                                if al_eq(al_at(a0, 0), sym("list"))
                                                 else None
                                             )
-                                            if al_eq(al_at(a0, 0), sym("list"))
-                                            else None
                                         )
                                     )
                                     if (not al_truthy(xaf_t15_kw_sym_p(h1)))
@@ -238,7 +241,8 @@ def xaf_t15_xform_where_hdr(hdr_nd, bound):
         _pre, w_it, ctrs = xaf_t15_split_where(al_at(hdr_nd, 1), None)
         if ((not (w_it is None)) and
             pairp(ctrs) and
-            al_truthy(xaf_node_over_col_p(hdr_nd, bound.get("__xaf_src__"), 80))):
+            (al_truthy(xaf_node_over_col_p(hdr_nd, bound.get("__xaf_src__"), 80)) or
+                al_truthy(xaf_t18b_trait_hdr_change_p(ctrs, bound)))):
             return (True, xaf_t15_mk_where_hdr_node(al_at(hdr_nd, 1), al_at(hdr_nd, 2)))
         else:
             return (None, hdr_nd)
@@ -292,7 +296,7 @@ def xaf_t15_emit_where_ctrs(src, ctrs, ccol, acc):
     else:
         it = head(ctrs)
         tr = xaf_emit_triv(xaf_item_triv(it), ccol, None)
-        bs = xaf_emit_item_body(src, it, ccol)
+        bs = xaf_t18b_emit_trait_hdr_item(src, it, ccol)
         return xaf_t15_emit_where_ctrs(src, tail(ctrs), ccol, cons(("\n" + tr + xaf_spaces(ccol) + bs), acc))
 
 # Pretty-print a generic `def` header `(name tp ... :where c1 c2 ...)` inline when <= 80 cols, else one
@@ -300,8 +304,11 @@ def xaf_t15_emit_where_ctrs(src, ctrs, ccol, acc):
 def xaf_t15_emit_where_hdr(src, nd, col):
     items = al_at(nd, 1)
     trail = al_at(nd, 2)
+    flat = xaf_t18b_flat_effect_header(src, nd, col)
     inl = (xaf_emit_inline_args(src, items, al_wrap((col + 1)), None) if (trail is None) else None)
-    if ((not (inl is None)) and ((col + 1 + al_len(inl)) <= 80)):
+    if ((not (flat is None)) and (al_wrap((col + al_len(flat))) <= 80)):
+        return flat
+    elif ((not (inl is None)) and ((col + 1 + al_len(inl)) <= 80)):
         return ("(" + al_sub(inl, 1, al_len(inl)) + ")")
     else:
         pre, w_it, ctrs = xaf_t15_split_where(items, None)
@@ -315,7 +322,7 @@ def xaf_t15_emit_where_hdr(src, nd, col):
         c0 = head(ctrs)
         on_same_col = (col + 3 + al_len(pre_s) + al_len(w_s))
         c0_same = (
-            xaf_emit_item_body(src, c0, on_same_col)
+            xaf_t18b_emit_trait_hdr_item(src, c0, on_same_col)
             if ((not (pre_inl is None)) and
                 (xaf_item_triv(w_it) is None) and
                 (xaf_item_triv(c0) is None) and
@@ -336,7 +343,7 @@ def xaf_t15_emit_where_hdr(src, nd, col):
             wcol = al_wrap((col + 2))
             wtr = xaf_emit_triv(xaf_item_triv(w_it), wcol, None)
             ccol = al_wrap((wcol + al_wrap((al_len(w_s) + 1))))
-            c0_s = xaf_emit_item_body(src, c0, ccol)
+            c0_s = xaf_t18b_emit_trait_hdr_item(src, c0, ccol)
             rest_s = xaf_t15_emit_where_ctrs(src, tail(ctrs), ccol, None)
             return xaf_emit_close(
                 ("(" + pre_s + "\n" + wtr + xaf_spaces(wcol) + w_s + " " + c0_s + rest_s),

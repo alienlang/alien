@@ -1890,8 +1890,11 @@ def xaf_t2_bad_tmpl_head_p(hd):
                                                                                     else al_or(
                                                                                         xaf_trait_impl_head_p(hn),
                                                                                         lambda: (
-                                                                                            al_equal(hn, "quote") or
-                                                                                            (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))
+                                                                                            al_equal(hn, "pack-dyn") or
+                                                                                            (
+                                                                                                al_equal(hn, "quote") or
+                                                                                                (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -3652,7 +3655,12 @@ def xaf_xform_trait_impl_form(nd, hn, items, bound, flags):
     if al_truthy(xaf_t15_no_fold_trait_impl_p(hn, hdr, members))
     else flags
 ), None, None)
-    return xaf_ret_list_if(chg, cons(head(items), xaf_append(hdr, ms)), al_at(nd, 2), nd)
+    return xaf_ret_list_if(
+        (chg if al_truthy(chg) else xaf_t18b_trait_hdr_change_p(hdr, bound)),
+        cons(head(items), xaf_append(hdr, ms)),
+        al_at(nd, 2),
+        nd
+    )
 
 # Top-level CST node transformer; folds discovered templates in preorder before descending.
 def xaf_xform_node(nd, bound, flags):
@@ -3903,7 +3911,9 @@ def xaf_xform_node_inner(nd, bound, flags):
                         else:
                             return xaf_xform_call_default(nd, items, bound, flags)
                     elif al_equal(__xar_case_k, 112):
-                        if (al_equal(hn, "par-let") and (xaf_list_len(items) >= 3)):
+                        if al_equal(hn, "pack-dyn"):
+                            return xaf_t18b_xform_pack(nd, items, bound, flags)
+                        elif (al_equal(hn, "par-let") and (xaf_list_len(items) >= 3)):
                             return xaf_xform_let_form(nd, hn, bound, flags)
                         else:
                             return xaf_xform_call_default(nd, items, bound, flags)

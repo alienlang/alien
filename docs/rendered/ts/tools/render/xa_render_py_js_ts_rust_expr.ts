@@ -2087,7 +2087,7 @@ function xarRenderCompoundCall(expr: unknown, hd: unknown, hn: string, args: unk
     );
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
     const vals1 = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang)) : vals0);
-    const vals = ((!(btv === null)) ? xarRustCloneBoundArgsTyped(args, vals1, stbl, null) : ((al_equal(lang, "rust") &&
+    const vals = ((!(btv === null)) ? xarT18bRustBoundArgs(rawHd, xarRustCloneBoundArgsTyped(args, vals1, stbl, null), env, stbl) : ((al_equal(lang, "rust") &&
       (!(stbl === null)) &&
       ((xarEnvRmap(env).get(rawHd) ?? null) === null) &&
       ((stbl.has("__has_traits") &&
@@ -2112,6 +2112,10 @@ export function xarRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown,
     return (xarRenderExpr(head(args), env, stbl, lang) + ".clone()");
   } else if (al_equal(hn, "__xar_t15_generic")) {
     return xarT15PjtrGeneric(args, env, stbl, lang);
+  } else if (al_equal(hn, "__xar_t18b_dyn_pack")) {
+    return xarT18bPjtrDynPack(args, env, stbl, lang);
+  } else if (al_equal(hn, "__xar_t18b_dyn_call")) {
+    return xarT18bPjtrDynCall(args, env, stbl, lang);
   } else if (((!al_truthy(xarSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
     const vals1 = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) : vals0);

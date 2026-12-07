@@ -289,10 +289,20 @@ xar_ts_ext_fwd_decls(Mlows, Tkey, Stbl, Kw, Acc) ->
 %% Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
 %% TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 xar_render_trait_env(F, Env, Stbl, Lang) ->
-    case al_truthy(xar_t15_trait_p(F)) of
-        true -> xar_t15_pjtr_trait(F, Env, Stbl, Lang);
-        false ->
-            {values, Traw, Tyvar} = xar_trait_hdr(F),
+    case ((Lang =:= "rust") andalso al_truthy(xar_t18b_trait_is_dyn_p(F))) of
+        true -> xar_t18b_rust_dyn_trait(F, Env, Stbl);
+        false -> case al_truthy(xar_t15_trait_p(F)) of
+            true -> (xar_t18b_trait_eff_comment(
+    F,
+    case (Lang =:= "py") of
+        true -> "# ";
+        false -> "// "
+    end
+) ++ xar_t15_pjtr_trait(F, Env, Stbl, Lang) ++ case (Lang =:= "ts") of
+    true -> xar_t18b_ts_dyn_iface(F, Env, Stbl);
+    false -> ""
+end);
+            false -> {values, Traw, Tyvar} = xar_trait_hdr(F),
             Kw = xar_env_kw(Env),
             Cm = xar_env_curmod(Env),
             Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
@@ -319,7 +329,7 @@ end)
                 end end,
             Dcomp = xar_trait_defaults_companion(F, Tname, Env, Stbl, Lang, Kw),
             case (Lang =:= "py") of
-                true -> ("# " ++ Note ++ "\n" ++ "class " ++ Tname ++ case (Tv =:= "") of
+                true -> ("# " ++ Note ++ "\n" ++ xar_t18b_trait_eff_comment(F, "# ") ++ "class " ++ Tname ++ case (Tv =:= "") of
     true -> "";
     false -> ("[" ++ Tv ++ "]")
 end ++ "(" ++ case (Sups =:= nil orelse Sups =:= []) of
@@ -330,7 +340,7 @@ end ++ "Protocol):\n" ++ case (al_len(Body) =:= 0) of
     false -> Body
 end ++ "\n");
                 false -> case (Lang =:= "js") of
-                    true -> ("/**\n * " ++ Note ++ "\n" ++ case (Tv =:= "") of
+                    true -> ("/**\n * " ++ Note ++ "\n" ++ xar_t18b_trait_eff_comment(F, " * ") ++ case (Tv =:= "") of
     true -> "";
     false -> (" * @template " ++ Tv ++ "\n")
 end ++ " * @typedef {Object} " ++ Tname ++ "\n" ++ bytes_concat(
@@ -351,13 +361,13 @@ end ++ " * @typedef {Object} " ++ Tname ++ "\n" ++ bytes_concat(
                             true -> xar_ts_ext_fwd_decls(xar_trait_method_lows(F, xar_trait_impls(Tkey, Stbl)), Tkey, Stbl, Kw, nil);
                             false -> ""
                         end,
-                        ("/** " ++ Note ++ " */\n" ++ "export interface " ++ Tname ++ case (Tv =:= "") of
+                        ("/** " ++ Note ++ " */\n" ++ xar_t18b_trait_eff_comment(F, "// ") ++ "export interface " ++ Tname ++ case (Tv =:= "") of
     true -> "";
     false -> ("<" ++ Tv ++ " = unknown>")
 end ++ case (Sups =:= nil orelse Sups =:= []) of
     true -> "";
     false -> (" extends " ++ string_join(xar_map_list(Sups, SupApp), ", "))
-end ++ " {\n" ++ Body ++ "}\n\n" ++ Dcomp ++ case (al_len(ExtDecls) =:= 0) of
+end ++ " {\n" ++ Body ++ "}\n\n" ++ xar_t18b_ts_dyn_iface(F, Env, Stbl) ++ Dcomp ++ case (al_len(ExtDecls) =:= 0) of
     true -> "";
     false -> (ExtDecls ++ "\n")
 end);
@@ -367,13 +377,14 @@ end);
                             true -> xar_rust_trait_forwarders(Tkey, Env, Stbl);
                             false -> ""
                         end,
-                        ("// " ++ Note ++ "\n" ++ "pub trait " ++ Tname ++ case (Sups =:= nil orelse Sups =:= []) of
+                        ("// " ++ Note ++ "\n" ++ xar_t18b_trait_eff_comment(F, "// ") ++ "pub trait " ++ Tname ++ case (Sups =:= nil orelse Sups =:= []) of
     true -> "";
     false -> (": " ++ string_join(Sups, " + "))
 end ++ " {\n" ++ Body ++ "}\n\n" ++ Fwd)
                     end
                 end
             end
+        end
     end.
 
 %% Identifier-safe label of an impl's concrete type resolved in `env`/`stbl` (`i64`, `m_pt`, `n_pt`),
@@ -1671,7 +1682,7 @@ xar_rust_generic_forwarder(Mlow, Decl, Tf, Tkey, Env, Stbl, Kw) ->
 end ++ ">(" ++ xar_pjtr_m_fmt_fields(Pn, Pt, "Val", "", "", ", ", nil) ++ ") -> " ++ case al_truthy(HasRet) of
     true -> xar_render_type_in(Ret, "rust", Kw, Env, StblTp);
     false -> "Val"
-end ++ " {\n    " ++ Tv ++ "::" ++ Nm ++ "(" ++ string_join(Pn, ", ") ++ ")\n}\n\n").
+end ++ " {\n    " ++ xar_t18b_rust_fwd_call(Tf, Tv, Nm, Pn) ++ "\n}\n\n").
 
 %% Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
 %% per-impl free function when the trait was never declared, or `<T as Trait>::m` when it was.
@@ -1737,10 +1748,12 @@ xar_trim_trailing_blank(S) ->
 %% `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
 %% constrained generic classes, factories or `impl<...>` blocks.
 xar_render_impl_env(F, Env, Stbl, Lang) ->
-    case al_truthy(xar_t15_impl_p(F, Env, Stbl)) of
-        true -> xar_t15_pjtr_impl(F, Env, Stbl, Lang);
-        false ->
-            {values, Traw, Ty} = xar_impl_hdr(F),
+    case ((Lang =:= "rust") andalso
+        al_truthy(xar_t18b_tkey_is_dyn_p(xar_resolve_trait_key_env(al_str(xar_t15_impl_trait(F)), Env, Stbl), Stbl))) of
+        true -> xar_t18b_rust_dyn_impl(F, Env, Stbl);
+        false -> case al_truthy(xar_t15_impl_p(F, Env, Stbl)) of
+            true -> xar_t15_pjtr_impl(F, Env, Stbl, Lang);
+            false -> {values, Traw, Ty} = xar_impl_hdr(F),
             Kw = xar_env_kw(Env),
             Cm = xar_env_curmod(Env),
             Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
@@ -1819,6 +1832,7 @@ end ++ "};\n\n" ++ Fwd);
                     end
                 end
             end
+        end
     end.
 
 %% Emit `this.field = field;` constructor assignments for a frozen JS struct class.

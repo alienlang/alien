@@ -400,6 +400,7 @@
           (cond
             ((not (symbolp hd))
              (xao-collect-setq-vars-loop (xao-push-vec-or-pair e rem) acc))
+            ((and (eq hd 'pack-dyn) (pairp (cdr e))) (xao-collect-setq-vars-loop (xao-push-vec-or-pair (cddr e) rem) acc))
             ((and (eq hd 'setq) (pairp (cdr e)) (symbolp (cadr e)))
              (xao-collect-setq-vars-loop
                (xao-push-vec-or-pair (cddr e) rem)
@@ -1005,7 +1006,7 @@
 (def xao-reserved-type-alias-name-p ((s str)) -> bool
   (or (xao-builtin-type-name-p s) (xao-builtin-type-ctor-p s)
       (equal s "_") (equal s "data") (equal s "module")
-      (equal s "import") (equal s "type") (equal s "record")
+      (equal s "import") (equal s "type") (equal s "record") (equal s "dyn") (equal s "pack-dyn")
       (xao-t15-space-name-p s)))
 
 ;; Explicit-stack validator checking well-formedness, arity, effect specs, length-indexed vectors, and declaration-aware expansion.
@@ -1104,6 +1105,10 @@
        (if (and (xao-sym-lit-type-pos-p intarg) (xao-sym-lit-type-p expr))
          (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)
          nil))
+      ((equal s "dyn")
+       (let ((payload (xao-t18b-dyn-types args)))
+         (and (not (eq payload 'bad))
+              (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al payload 'field subst visiting depth cur-al rem) tpset epset allow-user aliases))))
       ((xao-t15-rec-head-p hd)
        (let ((fts (xao-t15-rec-app-fields expr intarg tpset)))
          (if (eq fts 'bad)

@@ -1271,6 +1271,7 @@ fn xa_gtyp_apcv_gen_check(hn: Val, args_orig: Val, arg_vals: Val, env: Val, stat
 // local
 fn xa_gtyp_apcv_bi(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val, argc: Val) -> Val {
     let hn_2 = xa_bi_name(hn);
+    let _dop = xa_trdyn_bi_opaque(hn_2, arg_vals, state, dyn_);
     let fast_bi = xa_gtyp_apcv_fast_bi(hn_2, argc, arg_vals, state);
     if (!(al_eq(fast_bi, sym("slow")))) {
         cons(fast_bi, dyn_)
@@ -1354,7 +1355,7 @@ fn xa_gtyp_apcv_fast_bi(hn: Val, argc: Val, arg_vals: Val, state: Val) -> Val {
             }
             101 => {
                 if ((argc == 2) && ((hn == "eq") || (hn == "equal"))) {
-                    "bool"
+                    xa_trdyn_eq_chk(arg_vals, state, "bool")
                 } else {
                     sym("slow")
                 }
@@ -1736,7 +1737,8 @@ pub fn xa_gtyp_mfld_spec(args: Val) -> Val {
             pairp(nth(1, q)) &&
             symbolp(head(nth(1, q))) &&
             pairp(tail(nth(1, q))) &&
-            stringp(nth(1, nth(1, q)))) {
+            stringp(nth(1, nth(1, q))) &&
+            xa_trdyn_mspec(args).is_none()) {
             nth(1, q)
         } else {
             None
@@ -1777,6 +1779,8 @@ pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, d
 pub fn xa_gtyp_eval_uniq(args: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
     if al_truthy(&(xa_mty_marker_spec(args))) {
         xa_mty_eval(xa_mty_marker_spec(args), args, env, kstk, state, dyn_)
+    } else if al_truthy(&(xa_trdyn_mspec(args))) {
+        xa_trdyn_eval_marker(args, env, kstk, state, dyn_)
     } else if al_truthy(&(xa_gtyp_mfld_spec(args))) {
         xa_gtyp_eval_mfld(nth(1, args), xa_gtyp_mfld_spec(args), env, kstk, state, dyn_)
     } else if (pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(&(xa_cc_copy_tag_p(nth(2, args))))) {

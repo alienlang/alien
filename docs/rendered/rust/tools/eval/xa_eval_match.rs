@@ -1417,6 +1417,12 @@ pub fn xae_smv_walk(e: Val, ctx: Val) -> Val {
             let hn = string_downcase(head(e).to_string());
             if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 true
+            } else if (hn == "pack-dyn") {
+                if (pairp(args) && pairp(tail(args))) {
+                    xae_smv_walk(head(tail(args)), ctx)
+                } else {
+                    true
+                }
             } else if ((hn == "let") || (hn == "let*")) {
                 if pairp(args) {
                     xae_smv_walk_bnds(head(args), ctx);
@@ -2408,6 +2414,7 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     } else {
         true;
     }
+    xae_t18b_audit_program(expanded_t15, smap2);
     (v, ng)
 }
 

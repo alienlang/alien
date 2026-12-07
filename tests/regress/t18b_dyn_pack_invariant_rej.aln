@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B2: a callback method makes the effect parameter invariant, so a pure instance cannot be packed
+;; at !io (it could otherwise be handed an !io callback).
+(trait (Each s !e) (each ((x s) (f (fn (str) i64 !e))) -> i64 !e))
+(struct Bag (xs (list str)))
+(impl (Each Bag) (def each ((x Bag) (f (fn (str) i64 !pure))) -> i64 (len (Bag-xs x))))
+(def main () -> i64 !io (each (pack-dyn (Each !io) (make-Bag (list "a"))) (lambda ((s str)) -> i64 !io (progn (print s) 1))))

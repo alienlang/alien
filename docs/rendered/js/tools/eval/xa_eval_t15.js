@@ -114,7 +114,7 @@ function xaeT15ChkDeclTypeName(raw, errpfx) {
   const _sp = xaeT15ChkNoLeadSpace(raw);
   const low = stringDowncase(raw);
   const base = tail(xaeSplitModPrefix(low));
-  if ((al_equal(base, "record") || al_truthy(xaeT15KwSymP(base)))) {
+  if ((al_equal(base, "record") || al_equal(base, "dyn") || al_truthy(xaeT15KwSymP(base)))) {
     return xaeRaise((errpfx + ": invalid type name " + raw));
   } else {
     return true;
@@ -219,18 +219,8 @@ function xaeT15MergeUnaryWcons(wcons, tpset, cns) {
     return cns;
   } else {
     const w = head(wcons);
-    if ((al_eq(al_at(w, 0n), sym("trait")) &&
-      pairp(al_at(w, 2n)) &&
-      (tail(al_at(w, 2n)) === null) &&
-      symbolp(head(al_at(w, 2n))) &&
-      (!(head(al_at(w, 2n)) === null)) &&
-      tpset.has(stringDowncase(al_str(head(al_at(w, 2n))))))) {
-      const tp = stringDowncase(al_str(head(al_at(w, 2n))));
-      const tr = al_at(w, 1n);
-      return xaeT15MergeUnaryWcons(tail(wcons), tpset, xaeT15AddCnsTrait(tp, tr, cns));
-    } else {
-      return xaeT15MergeUnaryWcons(tail(wcons), tpset, cns);
-    }
+    const tp = xaeT18bUnaryWconTp(w, tpset);
+    return xaeT15MergeUnaryWcons(tail(wcons), tpset, ((tp === null) ? cns : xaeT15AddCnsTrait(tp, al_at(w, 1n), cns)));
   }
 }
 
@@ -777,11 +767,7 @@ function xaeT15RecRefinePreds(texpr, smap, tpset, to_2) {
  */
 function xaeT15ModAddTraitAssocs(f, typmap) {
   const hdr = (pairp(tail(f)) ? head(tail(f)) : null);
-  const ar = (
-    (pairp(hdr) && al_truthy(xaeProperListP(hdr)))
-      ? al_wrap((xaeProperListLenLoop(hdr, 0n) - 1n))
-      : 1n
-  );
+  const ar = ((pairp(hdr) && al_truthy(xaeProperListP(hdr))) ? xaeT18bHdrTpCount(tail(hdr)) : 1n);
   const items = (pairp(tail(f)) ? xaeTraitBodyItems(tail(tail(f))) : null);
   return xaeT15ModAddAssocsLoop(items, ar, typmap);
 }
@@ -1022,7 +1008,7 @@ function xaeT15PrescanAssocs(forms, smap) {
       pairp(head(tail(f))) &&
       symbolp(head(head(tail(f)))))) {
       const tname = stringDowncase(al_str(head(head(tail(f)))));
-      const ar = al_wrap((xaeProperListLenLoop(head(tail(f)), 0n) - 1n));
+      const ar = xaeT18bHdrTpCount(tail(head(tail(f))));
       const items = xaeTraitBodyItems(tail(tail(f)));
       return xaeT15PrescanAssocs(tail(forms), xaeT15PrescanTraitAssocs(items, tname, ar, smap));
     } else {
@@ -1462,6 +1448,7 @@ function xaeT15ParseTraitMethod(item, tname, tps, tpset, amap, seen, smap) {
       return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " may not name a parameter result"));
     } else {
       const _rn = xaeChkReservedName(stringToSymbol(mlow));
+      const _ef = xaeT18bChkMethodEff(eff, new Map(), mlow, tname);
       const params = xaeT15ExpandParamsAssoc(params0, amap, tps, null);
       const ret = xaeT15ExpandBareAssoc(ret0, amap, tps);
       const _pc = xaeTraitChkParams(params, mlow, tname, smap, tpset);
@@ -2017,7 +2004,8 @@ function xaeT15InstallImplDefs(dfs, trec, tname, key, btp, abinds, genv, tbl) {
             new Map(),
             null,
             (al_truthy(hasRet) ? hasRet : xaeCapsTypedParamsP(paramsRaw)),
-            paramsRaw
+            paramsRaw,
+            null
           )
         );
         const ng = xaeEnvDefineGlobal(xaeImplFnSym(tname, key, mnm), clo, genv);
@@ -2435,7 +2423,7 @@ function xaeT15CollectLoop(forms, smap, traits, impls, methods, fsigs) {
     const h = ((pairp(f) && symbolp(head(f)) && (!(head(f) === null))) ? stringDowncase(al_str(head(f))) : "");
     if ((al_equal(h, "trait") && pairp(tail(f)) && pairp(head(tail(f))) && symbolp(head(head(tail(f)))))) {
       const tnm = stringDowncase(al_str(head(head(tail(f)))));
-      const tps = xaeT15SymsLow(tail(head(tail(f))), null);
+      const tps = xaeT18bStripEffSyms(tail(head(tail(f))));
       const body = tail(tail(f));
       const hasSup = (pairp(body) ? (al_truthy(xaeSuperKwP(head(body))) ? pairp(tail(body)) : null) : null);
       const supEs = (al_truthy(hasSup) ? xaeSuperSpecEntries(head(tail(body))) : null);
@@ -2448,16 +2436,8 @@ function xaeT15CollectLoop(forms, smap, traits, impls, methods, fsigs) {
     } else if ((al_equal(h, "impl") && pairp(tail(f)))) {
       const ni = xaeT15ScanImplRec(xaeT15rChkRecTargets(tail(f), smap), smap, impls);
       return xaeT15CollectLoop(tail(forms), smap, traits, ni, methods, fsigs);
-    } else if (((al_equal(h, "struct") || al_equal(h, "defstruct")) &&
-      pairp(tail(f)) &&
-      symbolp(head(tail(f))) &&
-      (!(head(tail(f)) === null)))) {
-      const sn = stringDowncase(al_str(head(tail(f))));
-      const mp = xaeSplitModPrefix(sn);
-      const mk = (head(mp) + "make-" + tail(mp));
-      return xaeT15CollectLoop(tail(forms), xaeT15rRegStruct(f, mapPut(smap, stringToSymbol(("__t15_ctor:" + mk)), stringToSymbol(sn))), traits, impls, methods, fsigs);
-    } else if (((al_equal(h, "struct") || al_equal(h, "defstruct")) && pairp(tail(f)) && pairp(head(tail(f))))) {
-      return xaeT15CollectLoop(tail(forms), xaeT15rRegStruct(f, smap), traits, impls, methods, fsigs);
+    } else if (((al_equal(h, "struct") || al_equal(h, "defstruct")) && pairp(tail(f)))) {
+      return xaeT15CollectLoop(tail(forms), xaeT15rRegStruct(f, xaeT18bRegStructCtor(f, smap)), traits, impls, methods, fsigs);
     } else if ((al_equal(h, "data") && pairp(tail(f)) && symbolp(head(tail(f))) && (!(head(tail(f)) === null)))) {
       const dn = stringDowncase(al_str(head(tail(f))));
       const smap2 = xaeT15RegDataCtors(tail(tail(f)), dn, smap);
@@ -2589,7 +2569,7 @@ function xaeT15ScanImplRec(args, smap, impls) {
     return impls;
   } else {
     const tnm = stringDowncase(al_str(head(hdr)));
-    const targs = tail(hdr);
+    const targs = xaeT18bStripEffArgs(tail(hdr));
     const abinds = xaeT15ScanAssocBinds(items, new Map());
     const key = xaeT15RawImplKey(targs, itpset, null);
     const old = al_map_get_or(impls, tnm, null);
@@ -3005,7 +2985,11 @@ function xaeT15RecAuditDef(f, ctx) {
   const hasRet = xaeReturnArrowP(after);
   const want = (al_truthy(hasRet) ? xaeT15StaticTy(head(tail(after)), smap, tpset) : null);
   const after1 = (al_truthy(hasRet) ? tail(tail(after)) : after);
-  const rem = xaeSplitDefunCap(after1, al_at(hinfo, 4n));
+  const rem = (
+    (pairp(after1) && pairp(tail(after1)) && al_truthy(xaeTraitCapFormP(head(after1))))
+      ? tail(after1)
+      : after1
+  );
   const cinfo = xaeSplitContractsLoop(rem, null, null, null);
   const body = al_at(cinfo, 3n);
   {
@@ -3129,6 +3113,13 @@ function xaeT15RecExprTy(e, env, want, ctx) {
     const args = tail(e);
     if (al_equal(h, "quote")) {
       return "sym";
+    } else if (al_equal(h, "pack-dyn")) {
+      if ((pairp(args) && pairp(tail(args)))) {
+        xaeT15RecExprTy(head(tail(args)), env, null, ctx);
+      } else {
+        sym("any");
+      }
+      return sym("any");
     } else if ((al_equal(h, "quasiquote") || al_equal(h, "__xa_vec_lit"))) {
       return sym("any");
     } else if (al_equal(h, "map")) {
@@ -4255,7 +4246,7 @@ function xaeT15ChkWhereCall(wcons, binds, fnm, ctx) {
       }
     } else {
       const tnm = al_at(c, 1n);
-      const cargs = xaeT15SubstProjList(al_at(c, 2n), binds, ctx, 0n, null);
+      const cargs = xaeT15SubstProjList(xaeT18bStripEffArgs(al_at(c, 2n)), binds, ctx, 0n, null);
       const hit = xaeT15SelectImpl(tnm, cargs, ctx);
       if ((hit === null)) {
         return xaeRaise(("Type error: types " + xaeFormatSexp(cargs) + " do not implement trait " + tnm));
@@ -4596,6 +4587,8 @@ function xaeT15StampExpr(e, env, want, scope, ctx) {
     const w = xaeT15UnwrapOptWant(want);
     if ((al_equal(h, "quote") || al_equal(h, "quasiquote") || al_equal(h, "__xa_vec_lit"))) {
       return e;
+    } else if ((al_equal(h, "pack-dyn") && pairp(args) && pairp(tail(args)))) {
+      return [head(e), head(args), xaeT15StampExpr(head(tail(args)), env, null, scope, ctx)];
     } else if ((al_equal(h, "let") || al_equal(h, "let*") || al_equal(h, "par-let"))) {
       if (pairp(args)) {
         const [nb, env2] = xaeT15StampLetBnds(head(args), env, env, al_equal(h, "let*"), scope, ctx, null);
