@@ -19,6 +19,7 @@
       "bench/cosmo_star/alien_arm.aln" "bench/cosmo_star/run.aln"
       "bench/gnss_nav/alien_arm.aln" "bench/gnss_nav/run.aln"
       "bench/pelec_motor/alien_arm.aln" "bench/pelec_motor/run.aln"
+      "bench/cryst_xrd/alien_arm.aln" "bench/cryst_xrd/run.aln"
       "bench/flight_dyn/alien_arm.aln" "bench/flight_dyn/run.aln"
       "bench/mat_constit/alien_arm.aln" "bench/mat_constit/run.aln"
       "bench/vib_rotor/alien_arm.aln" "bench/vib_rotor/run.aln"
@@ -155,6 +156,7 @@
       "tests/plasma_mhd_edge_test.aln" "tests/plasma_mhd_review_test.aln"
       "tests/combust_cea_test.aln" "tests/combust_cea_edge_test.aln" "tests/combust_cea_review_test.aln"
       "tests/semi_tcad_test.aln" "tests/semi_tcad_edge_test.aln"
+      "tests/cryst_xrd_test.aln" "tests/cryst_xrd_edge_test.aln"
       "tests/echem_battery_test.aln" "tests/echem_battery_edge_test.aln"
       "tests/echem_battery_review_test.aln" "tests/power_grid_test.aln"
       "tests/power_grid_edge_test.aln" "tests/power_grid_review_test.aln"
@@ -451,6 +453,7 @@
       (pkg-job "lib-heat-transfer-test" (list "heat_transfer"))
       (pkg-job "lib-combust-cea-test" (list "combust_cea"))
       (pkg-job "lib-semi-tcad-test" (list "semi_tcad"))
+      (pkg-job "lib-cryst-xrd-test" (list "cryst_xrd"))
       (pkg-job "lib-echem-battery-test" (list "echem_battery"))
       (pkg-job "lib-sph-xpbd-test" (list "sph_xpbd"))
       (pkg-job "lib-color-cie-test" (list "color_cie"))
