@@ -3860,7 +3860,7 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
     }
   } else if (al_equal(argc, 2n)) {
     if ((al_truthy(xaWordPure2P(hname)) ||
-      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u64-be", "ffi-read-u8", "ffi-zeroize!")))) {
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
       return 1n;
     } else {
       return 0n;
@@ -3950,6 +3950,8 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
       const sr = xaTypBuiltinRetStr(hname, argc);
       if ((!(al_equal(sr, 0n)))) {
         return sr;
+      } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-u64-be"))) {
+        return "int";
       } else if (((al_equal(argc, 1n) && al_truthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
         al_truthy(xaStrbufUpdateP(hname, argc)))) {
         return "strbuf";

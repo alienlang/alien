@@ -4170,7 +4170,6 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 				"ffi-read-i32",
 				"ffi-read-u32",
 				"ffi-read-u32-be",
-				"ffi-read-u64-be",
 				"ffi-read-u8",
 				"ffi-zeroize!",
 			))) {
@@ -4360,6 +4359,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 			sr := xaTypBuiltinRetStr(hname, argc)
 			if (!(alEqual(sr, 0))) {
 				return sr
+			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-u64-be")) {
+				return "int"
 			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
 				alTruthy(xaStrbufUpdateP(hname, argc))) {
 				return "strbuf"
