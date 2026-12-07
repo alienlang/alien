@@ -4,7 +4,7 @@
 ;;; Builds the Typed Alien-S kernel image and the C VMM in WORK, runs every arm interleaved on CPU, verifies
 ;;; that all Layer-0 arms agree on each checksum, prints the tables and optionally writes OUT_JSON.
 ;;; BASELINE_WORK (a previous WORK) adds its Alien-S image as the interleaved "before" arms; the literal
-;;; "plain" instead builds the same handlers without call-leaf inlining (the original build) in WORK/plain.
+;;; "plain" instead builds the same handlers without call-leaf inlining in WORK/plain.
 ;;; Without /dev/kvm (or with ALIEN_KVM_BENCH_NO_KVM=1) the guest arms report [SKIP] and the direct-call and
 ;;; host Linux syscall arms still run. ALIEN_KVM_BENCH_PROCS (default 3) independent VMM processes are pooled,
 ;;; since host page placement shifts in-guest medians by a few cycles from one process to the next.
@@ -36,23 +36,92 @@
         (print-err (cat (str argv) ": " (at r 1) (at r 2)))
         (error (cat "benchmark subprocess exited " (str (at r 0))))))))
 
-;; Emits the Typed Alien-S syscall handlers with the currently assembled compiler in build `mode`
-;; ("inline-opt-align64" by default, "plain" for the un-inlined baseline), returning the image path.
-(def- build-aos ((work str) (mode str)) -> str (!fs-ro !fs !exec !io)
-  (let* ((src (cat work "/emit.aln"))
-         (driver (cat work "/emit"))
-         (elf (cat work "/aos.elf"))
-         (offsets (cat work "/offsets.txt")))
+;; K1's public artifacts, with the ELF last so it is never the first published file.
+(def- image-files () -> (list str)
+  (list "/aos-x64.mir" "/aos-a64.mir" "/offsets.txt" "/aos.elf"))
+
+;; Unlinks old artifacts without following final symlinks, failing if any existing path cannot be removed.
+(def- unlink-image-files ((dir str) (files (list str))) -> nil (!fs-ro !fs)
+  (if (null files)
+    nil
+    (let ((p (cat dir (car files))))
+      (if (or (sys-unlink p) (null (sys-lstat p)))
+        (unlink-image-files dir (cdr files))
+        (error (cat "cannot unlink stale K1 artifact: " p))))))
+
+;; Removes the runnable ELF before the sidecars and refuses symlinked comparison directories.
+(def- clear-image ((dir str)) -> nil (!fs-ro !fs)
+  (if (sh/symlink-p dir) (error (cat "symlinked K1 build directory: " dir)))
+  (unlink-image-files dir (reverse (image-files))))
+
+;; Unlinks a stale OUT_JSON path without following a final symlink, failing if it exists and cannot be removed.
+(def- unlink-out ((out (? str))) -> nil (!fs-ro !fs)
+  (if (and out (not (equal out "")))
+    (if (or (sys-unlink out) (null (sys-lstat out)))
+      nil
+      (error (cat "cannot unlink stale OUT_JSON: " out)))
+    nil))
+
+;; Clears stale K1 artifacts (and plain subdir when requested) plus any stale OUT_JSON upfront.
+(def- clear-outputs ((dir str) (plain bool) (out (? str))) -> nil (!fs-ro !fs)
+  (unlink-out out)
+  (clear-image dir)
+  (if plain (clear-image (cat dir "/plain")))
+  nil)
+
+;; Compiles the staging and byte-binding entrypoints from the currently assembled compiler.
+(def- build-emitter ((stage str)) -> str (!fs-ro !fs !exec !io)
+  (let ((src (cat stage "/emit.aln")) (driver (cat stage "/emit")))
     (write-file src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                        (read-file "tests/alien_s_os_selftest.aln") "\n"
                                        (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                                        (read-file "bench/alien_os/kvm/kvm_os_kernels.aln"))))
     (run 600 (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                    "--aln-file-arg" src "--out-elf" driver))
-    (if (not (equal (s/trim (run 300 (list driver "--call" "xa-os-kvm-emit-mode" "--args" (str (list elf offsets mode)))))
-                    "\"ok\""))
-      (error "could not emit the Alien-S kernel image"))
-    elf))
+    driver))
+
+;; Accepts a staged image only after the emitter verifies both MIRs and binds the ELF and offset bytes.
+(def- stage-image ((driver str) (stage str) (mode str)) -> nil (!fs-ro !exec !io)
+  (let ((argv (list driver "--call" "xa-os-kvm-gated-stage" "--args" (str (list stage mode)))))
+    (if (not (equal (s/trim (run 300 argv)) "\"ok\""))
+      (error "K1 gated emitter did not report success")))
+  (print (cat "K1 " mode " --strict-unpriv: x86-64 28/28, AArch64 28/28; ELF and ordered offsets bound"))
+  nil)
+
+;; Publishes verified sidecars followed by the bound ELF, with same-filesystem renames.
+(def- publish-image ((stage str) (out str) (files (list str))) -> nil !fs
+  (if (null files)
+    nil
+    (let ((f (car files)))
+      (if (sys-rename (cat stage f) (cat out f))
+        (publish-image stage out (cdr files))
+        (error (cat "cannot publish K1 artifact: " f))))))
+
+;; Gates all requested builds together, including a locally compiled plain comparison image.
+(def- build-images ((work str) (plain bool)) -> nil (!fs-ro !fs !exec !io !try)
+  (let* ((mktemp (or (sh/sys-which "mktemp") "mktemp"))
+         (stage (s/trim (run 30 (list mktemp "-d" "--" (cat work "/.k1.XXXXXXXX")))))
+         (plain-out (cat work "/plain"))
+         (plain-stage (cat stage "/plain"))
+         (r (xa-try (lambda ()
+                      (let ((driver (build-emitter stage)))
+                        (stage-image driver stage "inline-opt-align64")
+                        (if plain
+                          (progn
+                            (if (not (and (sh/mkdir-p plain-out) (sh/mkdir-p plain-stage)))
+                              (error "cannot create plain K1 build directory"))
+                            (stage-image driver plain-stage "plain")))
+                        (publish-image stage work (image-files))
+                        (if plain (publish-image plain-stage plain-out (image-files)))
+                        nil))))
+         (cleaned (sh/rm-rf stage)))
+    (if (or (not cleaned) (not (eq (at r 0) 'ok)))
+      (progn
+        (clear-image work)
+        (if plain (clear-image plain-out))
+        (if (not cleaned) (print-err (cat "cannot clean private K1 staging directory: " stage)))
+        (error (if (eq (at r 0) 'ok) "K1 staging cleanup failed" (at r 1)))))
+    nil))
 
 ;; One parsed SAMPLE line: raw cycles and wall nanoseconds keyed by "group kind arm".
 (struct Sample (key str) (group str) (kind str) (arm str) (iters i64) (syscalls i64) (cycles i64) (ns i64) (sum str))
@@ -282,25 +351,17 @@
     ((s/starts-with (str (car keys)) pfx) (count-prefix (cdr keys) pfx (+ n 1)))
     (t (count-prefix (cdr keys) pfx n))))
 
-;; Builds the un-inlined baseline image in WORK/plain, reusing the emitter compiled for WORK.
-(def- build-plain ((work str)) -> str (!fs-ro !fs !exec !io)
-  (let ((dir (cat work "/plain")))
-    (if (not (sh/mkdir-p dir)) (error (cat "cannot create " dir)))
-    (if (not (equal (s/trim (run 300 (list (cat work "/emit") "--call" "xa-os-kvm-emit-mode" "--args"
-                                           (str (list (cat dir "/aos.elf") (cat dir "/offsets.txt") "plain")))))
-                    "\"ok\""))
-      (error "could not emit the plain Alien-S kernel image"))
-    dir))
-
-;; Builds both binaries, runs the VMM once and reports; returns the process exit code.
+;; Builds the C host first, then the gated Alien images; runs the requested interleaved processes.
 (def- benchmark ((work str) (rounds i64) (iters i64) (cpu i64) (out (? str)) (baseline (? str))) -> i64
-  (!fs-ro !fs !exec !io)
+  (!fs-ro !fs !exec !io !try)
   (let* ((gcc (or (sh/which "gcc") "gcc"))
          (vmm (cat work "/kvm_os_bench"))
-         (aos (build-aos work "inline-opt-align64"))
-         (baseline (if (equal baseline "plain") (build-plain work) baseline))
+         (aos (cat work "/aos.elf"))
+         (plain (equal baseline "plain"))
+         (baseline (if plain (cat work "/plain") baseline))
          (_ (run 300 (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector"
                            "bench/alien_os/kvm/kvm_os_bench.c" "-o" vmm)))
+         (_ (build-images work plain))
          (extra (if baseline (list (cat baseline "/aos.elf") (cat baseline "/offsets.txt")) nil))
          (no-kvm (if (equal (sh/getenv-or "ALIEN_KVM_BENCH_NO_KVM" "") "1") (list "--no-kvm") nil))
          (argv (append (list vmm aos (cat work "/offsets.txt") (str rounds) (str iters) (str cpu)) extra no-kvm))
@@ -324,8 +385,35 @@
         (print (cat "wrote " out))))
     0))
 
-;; Checks the arguments and required tools, then runs the benchmark in the caller's scratch directory.
-(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+;; Probes the same system directories used by bare sys-exec in the compiled emitter and cleanup.
+(def- system-exe ((name str)) -> bool !fs-ro
+  (or (sh/exec-p (cat "/usr/bin/" name)) (sh/exec-p (cat "/bin/" name)) (sh/exec-p (cat "/usr/local/bin/" name))))
+
+;; Requires a distinct trusted baseline directory with both files, or builds a verified local plain control.
+(def- baseline-ok ((work str) (baseline (? str))) -> bool (!fs-ro !exec)
+  (or (null baseline) (equal baseline "plain")
+      (and (sh/file-p (cat baseline "/aos.elf")) (sh/file-p (cat baseline "/offsets.txt"))
+           (let ((path (sh/realpath baseline))) (and path (not (equal path work)))))))
+
+;; Validates required tools and baseline after stale outputs have been cleared, then runs the benchmark.
+(def- run-in-work ((work str) (rounds i64) (iters i64) (cpu i64) (out (? str)) (baseline (? str))) -> i64
+  (!fs-ro !fs !exec !io !try)
+  (let ((plain (equal baseline "plain")))
+    (clear-outputs work plain out)
+    (cond
+      ((not (sh/exec-p "./build/alien-ir-verify"))
+       (print-err "K1 MIR gate: build/alien-ir-verify missing or not executable") 1)
+      ((not (baseline-ok work baseline))
+       (print-err "BASELINE_WORK must be \"plain\" or a distinct WORK directory with aos.elf and offsets.txt") 2)
+      ((not (system-exe "timeout")) (print "[SKIP] AlienOS KVM benchmark: system timeout not found") 0)
+      ((not (system-exe "rm")) (print "[SKIP] AlienOS KVM benchmark: system rm not found") 0)
+      ((null (sh/which "gcc")) (print "[SKIP] AlienOS KVM benchmark: gcc not found") 0)
+      ((null (sh/sys-which "mktemp")) (print "[SKIP] AlienOS KVM benchmark: mktemp not found") 0)
+      ((not (sh/exec-p "./build/alien-compiler")) (print "[SKIP] AlienOS KVM benchmark: build/alien-compiler not found") 0)
+      (t (benchmark work rounds iters cpu out baseline)))))
+
+;; Checks arguments, clears stale outputs upfront, and runs the build gate in the caller's scratch directory.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
   (let* ((args (cdr (sys-argv)))
          (count (length args))
          (num (lambda (i d) (if (> count i) (s/parse-uint (nth i args)) d)))
@@ -333,16 +421,26 @@
          (iters (funcall num 2 1000000))
          (cpu (funcall num 3 3))
          (out (if (> count 4) (nth 4 args) nil))
-         (baseline (if (> count 5) (nth 5 args) nil)))
+         (baseline (if (> count 5) (nth 5 args) nil))
+         (plain (equal baseline "plain")))
     (cond
-      ((or (< count 1) (> count 6) (null rounds) (< rounds 1) (> rounds 99) (null iters) (< iters 1000)
-           (> iters 50000000) (null cpu))
+      ((or (< count 1) (> count 6) (equal (car args) "") (null rounds) (< rounds 1) (> rounds 99) (null iters)
+           (< iters 1000) (> iters 50000000) (null cpu) (and out (equal out "")))
        (print-err "Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln WORK [ROUNDS [ITERS [CPU [OUT_JSON [BASELINE_WORK]]]]]")
        2)
-      ((null (sh/which "gcc")) (print "[SKIP] AlienOS KVM benchmark: gcc not found") 0)
-      ((null (sh/which "timeout")) (print "[SKIP] AlienOS KVM benchmark: timeout not found") 0)
-      ((not (sh/exec-p "./build/alien-compiler")) (print "[SKIP] AlienOS KVM benchmark: build/alien-compiler not found") 0)
-      ((and baseline (not (equal baseline "plain")) (not (sh/file-p (cat baseline "/aos.elf"))))
-       (print-err "BASELINE_WORK must be \"plain\" or a previous WORK directory containing aos.elf") 2)
-      ((not (sh/mkdir-p (car args))) (print-err (cat "cannot create " (car args))) 2)
-      (t (benchmark (sh/realpath (car args)) rounds iters cpu out baseline)))))
+      ((sh/symlink-p (car args))
+       (if (and out (not (s/starts-with out (cat (car args) "/")))) (unlink-out out))
+       (print-err (cat "symlinked K1 build directory: " (car args))) 2)
+      ((not (system-exe "readlink"))
+       (clear-outputs (car args) plain out)
+       (print "[SKIP] AlienOS KVM benchmark: system readlink not found") 0)
+      ((not (sh/mkdir-p (car args)))
+       (clear-outputs (car args) plain out)
+       (print-err (cat "cannot create " (car args))) 2)
+      (t
+       (let ((work (sh/realpath (car args))))
+         (if work
+           (run-in-work work rounds iters cpu out baseline)
+           (progn
+             (clear-outputs (car args) plain out)
+             (print-err (cat "cannot resolve " (car args))) 2)))))))
