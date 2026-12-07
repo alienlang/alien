@@ -1562,9 +1562,9 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **2.56x faster** (`982` vs `384 GF/s`) and fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`).
-- **Training & KV decode:** Runs MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`) and GPT-2 KV decode **2.52x faster** (`0.106` vs `0.266 ms/tok`).
+- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.093 ms` vs `56.0`–`1,620 ms`).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (`1041` vs `411 GF/s`) and fused RMSNorm+GELU **2.36x faster** (`0.014` vs `0.033 ms`).
+- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (`1.52` vs `4.39 ms`) and GPT-2 KV decode **2.68x faster** (`0.104` vs `0.278 ms/tok`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <details>
@@ -1575,15 +1575,15 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 
 | Workload | **Alien-ML** | PyTorch (`2.15.0+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
 |---|---:|---:|---:|---:|---:|
-| `gemm_f32_256` (single) | **0.034 ms (982 GF/s)** | 0.087 ms (384 GF/s) | **2.56x faster single** | 6.00 MiB | 232.1 MiB |
-| `gemm_f32_256` (batch-8) | **0.204 ms (1319 GF/s)** | 0.504 ms (532 GF/s) | **2.48x faster batch-8** | 6.00 MiB | 232.1 MiB |
-| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.077 ms** | 0.121 ms | **1.57x faster eager** | 0.44 MiB | 411.2 MiB |
-| `fused_rmsnorm_gelu_block` (fused) | **0.016 ms** (29 -> 1 launches) | 0.032 ms | **1.98x faster fused** | 0.44 MiB | 411.2 MiB |
-| `fused_rmsnorm_gelu_block` (graph compile) | **0.087 ms** | 2,938 ms | **33,579x faster** | 0.44 MiB | 411.2 MiB |
-| `cold_compile_plan` (1st) | **0.098 ms** | 867.7 ms | **8,847x faster** | 0 B | 419.3 MiB |
-| `cold_compile_plan` (median) | **0.027 ms** | 57.0 ms | **2,128x faster** | 0 B | 419.3 MiB |
-| `gpt2_kv_decode` (16 tok) | **0.106 ms/tok (9,466 tok/s)** | 0.266 ms/tok (3,757 tok/s) | **2.52x faster** (1.57x vs recompute) | 0.51 MiB | 411.2 MiB |
-| `minigpt_step_small` (64 tok/step) | **1.84 ms (34,865 tok/s)** | 4.85 ms (13,209 tok/s) | **2.64x faster** | 2.63 MiB | 310.7 MiB |
+| `gemm_f32_256` (single) | **0.032 ms (1041 GF/s)** | 0.082 ms (411 GF/s) | **2.53x faster single** | 6.00 MiB | 232.2 MiB |
+| `gemm_f32_256` (batch-8) | **0.210 ms (1279 GF/s)** | 0.456 ms (588 GF/s) | **2.18x faster batch-8** | 6.00 MiB | 232.2 MiB |
+| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.053 ms** | 0.104 ms | **1.96x faster eager** | 0.44 MiB | 399.3 MiB |
+| `fused_rmsnorm_gelu_block` (fused) | **0.014 ms** (29 -> 1 launches) | 0.033 ms | **2.36x faster fused** | 0.44 MiB | 399.3 MiB |
+| `fused_rmsnorm_gelu_block` (graph compile) | **0.093 ms** | 1,620 ms | **17,485x faster** | 0.44 MiB | 399.3 MiB |
+| `cold_compile_plan` (1st) | **0.091 ms** | 59.6 ms | **651x faster** | 0 B | 404.6 MiB |
+| `cold_compile_plan` (median) | **0.027 ms** | 56.0 ms | **2,094x faster** | 0 B | 404.6 MiB |
+| `gpt2_kv_decode` (16 tok) | **0.104 ms/tok (9,646 tok/s)** | 0.278 ms/tok (3,599 tok/s) | **2.68x faster** (1.55x vs recompute) | 0.51 MiB | 399.3 MiB |
+| `minigpt_step_small` (64 tok/step) | **1.52 ms (42,129 tok/s)** | 4.39 ms (14,594 tok/s) | **2.89x faster** | 2.63 MiB | 310.8 MiB |
 
 *Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
 
@@ -1591,15 +1591,15 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 
 | Inference Mode / Feature | Metric | Storage / Speedup | Notes |
 |---|---|---:|---|
-| FP32 | 0.15 ms TTFT / 0.04 ms TPOT (27,750 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
-| Q8_0 | 0.14 ms TTFT / 0.03 ms TPOT (35,391 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
-| Q8_VNNI | 0.12 ms TTFT / 0.02 ms TPOT (**42,547 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
-| **Q4_G32** | 0.15 ms TTFT / 0.03 ms TPOT (33,332 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
-| **Radix Prefix Cache** (32-tok prefix) | 0.64 ms cold -> **0.08 ms** warm TTFT | **7.58x faster** | 87% lower warm TTFT |
-| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.98 ms indep -> **1.18 ms** fork | **1.68x faster** | Copy-on-write KV sharing |
-| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.29 ms vs **0.82 ms** FP32 ref (12 tok) | 0.64x | Exact speculative-decode parity verified |
+| FP32 | 0.15 ms TTFT / 0.04 ms TPOT (27,371 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
+| Q8_0 | 0.15 ms TTFT / 0.03 ms TPOT (34,080 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
+| Q8_VNNI | 0.12 ms TTFT / 0.02 ms TPOT (**44,369 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
+| **Q4_G32** | 0.15 ms TTFT / 0.03 ms TPOT (34,057 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
+| **Radix Prefix Cache** (32-tok prefix) | 0.58 ms cold -> **0.07 ms** warm TTFT | **7.81x faster** | 87% lower warm TTFT |
+| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.45 ms indep -> **1.07 ms** fork | **1.36x faster** | Copy-on-write KV sharing |
+| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.28 ms vs **0.74 ms** FP32 ref (12 tok) | 0.58x | Exact speculative-decode parity verified |
 
-*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `a7fe4640b`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `8a54bab3f`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
 </details>
@@ -1610,7 +1610,7 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 </p>
 
 <!-- BENCH:ML_INFER_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **7.58x** with radix prefix caching (`0.08` vs `0.64 ms`), and speeds up CoW fork rollouts by **1.68x** (`1.18` vs `1.98 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **7.81x** with radix prefix caching (`0.07` vs `0.58 ms`), and speeds up CoW fork rollouts by **1.36x** (`1.07` vs `1.45 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
 ### Scale CPU LLM Inference Scorecard (192-vCPU AMD EPYC-Genoa, GAP-4/4b)

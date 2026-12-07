@@ -54,7 +54,7 @@ build/alien -O2 --strict-types --lib-dir lib --file tools/dw/alien_dw.aln --out-
 # 4. Zero-dependency native contract verifier on pure AlienDW invariants (7 contracts, 20 VCs)
 build/alien --strict-types --caps none --file lib/exp/dw/verify_dw.aln --verify-native --json
 
-# 5. Mechanized Lean 4.36.0 proofs (66/66 zero-sorry theorems; requires lean)
+# 5. Mechanized Lean 4.36.0 proofs (86 public / 90 total zero-sorry theorems; requires lean)
 build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
 ```
 
