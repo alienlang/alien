@@ -2,7 +2,7 @@
 <title>AlienDB Wave 13 Pay-For-What-You-Use Architecture</title>
 <rect x="0.5" y="0.5" width="399" height="1378" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
 <text x="18.0" y="43.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#e6edf3" data-role="heading">AlienDB Wave 13 Architecture</text>
-<text x="18.0" y="66.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9198a1" data-role="note">67 modules · 44,136 LOC · 67/67</text>
+<text x="18.0" y="66.6" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9198a1" data-role="note">70 modules · 45,710 LOC · 70/70</text>
 <text x="18.0" y="86.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9198a1" data-role="note">--strict-types -O2</text>
 <text x="18.0" y="105.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9198a1" data-role="note">AlienQL only: SQL is rendered for export,</text>
 <text x="18.0" y="125.4" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9198a1" data-role="note">never executed</text>
@@ -35,7 +35,7 @@
 <circle cx="27.0" cy="573.3" r="2.6" fill="#2dd4bf"/>
 <text x="36.0" y="578.3" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#c9d1d9" data-role="body">Network: acr_alnr_srv (ALNR v1)</text>
 <rect x="24.0" y="587.3" width="172.2" height="24.5" rx="5" fill="#0d1117" stroke="#2dd4bf" stroke-width="0.9"/>
-<text x="110.1" y="604.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" text-anchor="middle" fill="#e6edf3" data-role="badge">99.1 KiB gz wasm32</text>
+<text x="110.1" y="604.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" text-anchor="middle" fill="#e6edf3" data-role="badge">89.8 KiB gz wasm32</text>
 <rect x="202.2" y="587.3" width="128.8" height="24.5" rx="5" fill="#0d1117" stroke="#2dd4bf" stroke-width="0.9"/>
 <text x="266.7" y="604.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" text-anchor="middle" fill="#e6edf3" data-role="badge">&lt; 100 KiB cap</text>
 <rect x="24.0" y="617.8" width="172.2" height="24.5" rx="5" fill="#0d1117" stroke="#2dd4bf" stroke-width="0.9"/>
@@ -47,7 +47,7 @@
 <rect x="12.0" y="714.1" width="376.0" height="362.1" rx="9" fill="#1a1530" stroke="#a78bfa" stroke-width="1.6"/>
 <rect x="24.0" y="726.1" width="68.1" height="22.4" rx="5" fill="#2e2650"/>
 <text x="58.0" y="742.3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" text-anchor="middle" fill="#c4b5fd" data-role="badge">OPT-IN</text>
-<text x="24.0" y="776.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#e6edf3" data-role="heading">Opt-In: 42 modules</text>
+<text x="24.0" y="776.1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#e6edf3" data-role="heading">Opt-In: 45 modules</text>
 <circle cx="27.0" cy="795.8" r="2.6" fill="#a78bfa"/>
 <text x="36.0" y="800.8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#c4b5fd" data-role="body">26,801 LOC, linked only when your</text>
 <text x="36.0" y="821.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#c4b5fd" data-role="body">program imports them</text>

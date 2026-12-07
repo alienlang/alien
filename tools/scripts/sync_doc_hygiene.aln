@@ -462,6 +462,30 @@
         (equal doc-rel "AGENTS.md")
         (s/starts-with doc-rel "docs/")))
 
+  ;; Returns t when byte b continues a preceding path segment (ident, "/", "-", or ".").
+  (def- sdh-path-prefix-byte-p ((b i64)) -> bool
+    (or (sdh-ident-byte-p b) (fx= b 47) (fx= b 45) (fx= b 46)))
+
+  ;; Returns t when "lib/exp/" at idx starts a repo-relative path (col 0, non-path delimiter, or "./" prefix).
+  (def- sdh-lib-exp-start-ok-p ((line str) (idx i64)) -> bool
+    (cond
+      ((fx= idx 0) t)
+      ((not (sdh-path-prefix-byte-p (byte line (fx- idx 1)))) t)
+      ((and (fx>= idx 2) (string-eq-at line (fx- idx 2) "./"))
+       (or (fx= idx 2) (not (sdh-path-prefix-byte-p (byte line (fx- idx 3))))))
+      (t nil)))
+
+  ;; Returns true when line contains a repo-relative pre-flattening "lib/exp/" path other than "lib/exp/mobile/".
+  (def- sdh-has-non-mobile-lib-exp-loop ((line str) (pos i64)) -> bool
+    (let ((idx (string-find line "lib/exp/" pos)))
+      (if (fx< idx 0)
+        nil
+        (let* ((ok-before (sdh-lib-exp-start-ok-p line idx))
+               (is-mob (string-eq-at line (fx+ idx 8) "mobile/")))
+          (if (and ok-before (not is-mob))
+            t
+            (sdh-has-non-mobile-lib-exp-loop line (fx+ idx 8)))))))
+
   ;; Accumulates [STALE-PATH] diagnostics for pre-migration CLI and renamed-subsystem paths on one Markdown line.
   (def- sdh-check-stale-paths ((doc-rel str) (ln i64) (line str) (errs-rev (list str))) -> (list str)
     (if (sdh-agents-migration-row-p doc-rel line)
@@ -494,10 +518,13 @@
                    e7))
              (e9 (if (sdh-has-bounded-substr-loop line "ext/mobile/" 0)
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'ext/mobile/' (use 'ext/touch/')") e8)
-                   e8)))
-        (if (sdh-ci-contains line "exp-mobile.md")
-          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'EXP-MOBILE.md' (use 'TOUCH.md')") e9)
-          e9))))
+                   e8))
+             (e10 (if (sdh-ci-contains line "exp-mobile.md")
+                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'EXP-MOBILE.md' (use 'TOUCH.md')") e9)
+                    e9)))
+        (if (sdh-has-non-mobile-lib-exp-loop line 0)
+          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-flattening path 'lib/exp/' (use 'lib/')") e10)
+          e10))))
 
   ;; Scans line[i..n) to check whether every byte is a Markdown table separator char (| - : space tab CR) with at least one | and -.
   (def- sdh-md-table-sep-loop ((line str) (i i64) (n i64) (has-pipe bool) (has-dash bool)) -> bool
