@@ -599,13 +599,36 @@
     (if (null k) st (vec (put (at st 0) k v) (at st 1) (at st 2) (at st 3)))))
 
 ;; Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
-;; the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere.
+;; the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+;; (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+;; read from it is widened to carry no known constant bits that could prune a reachable branch.
 (def xcb-tc-path-load ((c xai-cfg-map) st (off i64) (where str))
   (let* ((k (xcb-tc-key off))
          (v (if (null k) nil (get (at st 0) k))))
-    (if (or (null v) (xct-top-like-p v))
-      (xct-tc-load c off where)
-      (values c v))))
+    (cond
+      ((and (not (null v)) (not (xct-top-like-p v))) (values c v))
+      ((null k) (xct-tc-load c off where))
+      (t (bind (c1 gv) (xct-tc-load c off where) (values c1 (xct-tc-widen gv (xct-tc-val-slot-p off))))))))
+
+;; Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+;; value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+;; Every other known bit, non-negativity and object position is dropped.
+(def xct-tc-widen (v (slot-p bool))
+  (let ((rs (cond
+              ((not (null (xct-so v))) (xct-unk-rs))
+              (slot-p (xct-rs v))
+              (t nil))))
+    (if (and slot-p (xct-fixnum-p v))
+      (xct-mk (xct-s v) 7 0 nil (xct-fx v) rs nil)
+      (xct-mk (xct-s v) 0 0 nil (if slot-p (xct-fx v) nil) rs nil))))
+
+;; Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+;; its prologue reloads them exactly (the "gs" fallback is widened).
+(def xcb-seed-tc-args (st (avs list) (i i64) (nreg i64))
+  (cond
+    ((null avs) st)
+    ((fx< i nreg) (xcb-seed-tc-args st (cdr avs) (fx+ i 1) nreg))
+    (t (xcb-seed-tc-args (xcb-tc-path-store st (fx+ 512 (fx* 8 (fx- i nreg))) (car avs)) (cdr avs) (fx+ i 1) nreg))))
 
 ;; True when v carries no more information than fail-closed top (what a join with a path lacking the key yields).
 (def xct-top-like-p (v) -> bool
@@ -1064,7 +1087,7 @@
              (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (xct-new-ctx declass) "mfns" mfns) "mnames" mnames) "rt" rt-tbls) "gs" (map)) arch))))
                (bind (c1a avs) (xct-entry-args-loop c0 kinds 0 idxs ovr nil)
                  (let* ((c1 (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)))
-                        (viols (reverse (get (xcb-rounds c1 lbl (if (equal arch "a64") (xca-entry-state avs) (xcb-entry-state avs)) 0) "viol"))))
+                        (viols (reverse (get (xcb-rounds c1 lbl (xcb-seed-tc-args (if (equal arch "a64") (xca-entry-state avs) (xcb-entry-state avs)) avs 0 (xcb-nreg arch)) 0) "viol"))))
                    (values (null viols) (if (null viols) "OK" (car viols)) viols)))))))))))
 
 ;; Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
