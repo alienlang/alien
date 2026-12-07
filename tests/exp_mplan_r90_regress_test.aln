@@ -1,0 +1,83 @@
+;;; Regression pins for short straight hops under a large turning radius and for exact collision contacts.
+(import result :as r)
+(import exp.mplan_curves :as c)
+(import exp.mplan_rrt :as p)
+
+;; Keep packed fixtures readable without boxed lists in the solver calls.
+(defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+;; A straight hop of four units ahead of an unrotated start, at a radius from 1e6 up to 1e18.
+(def- hop-ok? ((radius f64) (rs bool)) -> bool
+  (let* ((a (fv 0.0 0.0 0.0)) (b (fv 4.0 0.0 0.0))
+         (q (if rs (c/mplan-rs-shortest a b radius) (c/mplan-dubins-shortest a b radius))))
+    (match q
+      ((r/Err _) nil)
+      ((r/Ok cv)
+       (match (c/mplan-curve-data cv)
+         ((r/Err _) nil)
+         ((r/Ok d)
+          (and (equal (at d 0) "LSL") (f64= (at d 3) 4.0)
+               (equal (c/mplan-curve-replay cv) (r/Ok b))
+               (equal (if rs (c/mplan-rs-sample cv 2.0) (c/mplan-dubins-sample cv 2.0)) (r/Ok (fv 2.0 0.0 0.0))))))))))
+
+;; Both planners at four radii; each bit of the result is one pinned query.
+(def- hops ((i i64) (mask i64)) -> i64
+  (if (fx= i 8) mask
+    (let* ((radius (case (fxshr i 1) ((0) 1.0e6) ((1) 1.0e12) ((2) 1.0e15) (else 1.0e18))))
+      (hops (fx+ i 1) (if (hop-ok? radius (fx= (fxand i 1) 1)) (fxor mask (fxshl 1 i)) mask)))))
+
+;; Reversing straight back four units is the chord for Reeds-Shepp, never a collapsed S-curve.
+(def- reverse-hop? () -> bool
+  (match (c/mplan-rs-shortest (fv 0.0 0.0 0.0) (fv -4.0 0.0 0.0) 1.0e12)
+    ((r/Err _) nil)
+    ((r/Ok cv) (match (c/mplan-curve-data cv)
+      ((r/Err _) nil)
+      ((r/Ok d) (and (f64= (at d 3) 4.0) (equal (c/mplan-curve-replay cv) (r/Ok (fv -4.0 0.0 0.0)))))))))
+
+;; With a unit radius a 4e-12 hop is still the exact chord, not an LSR 2.2e-5 short of it.
+(def- unit-hop? () -> bool
+  (match (c/mplan-dubins-shortest (fv 0.0 0.0 0.0) (fv 4.0e-12 0.0 0.0) 1.0)
+    ((r/Err _) nil)
+    ((r/Ok cv) (match (c/mplan-curve-data cv)
+      ((r/Err _) nil)
+      ((r/Ok d) (and (f64= (at d 3) 4.0e-12) (equal (c/mplan-curve-replay cv) (r/Ok (fv 4.0e-12 0.0 0.0)))))))))
+
+;; One closed obstacle in a large free square; the segment result is nil when blocked.
+(def- clear-with ((o (r/Result p/MplanObstacle str)) (a f64-vec) (b f64-vec)) -> (? sym)
+  (let ((d (len a)))
+    (match o
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (match (p/mplan-space (f64-vec-make d -1.0e6) (f64-vec-make d 1.0e6) (vec x))
+         ((r/Err _) nil)
+         ((r/Ok s) (match (p/mplan-segment-clear s a b) ((r/Ok v) (if v 'clear 'blocked)) ((r/Err _) nil))))))))
+
+;; Point obstacles exactly on the segment, a wall corner, a point box, a tangent ball and a corner pass.
+(def- contacts () -> (vec (? sym))
+  (vec (clear-with (p/mplan-sphere (fv -95000.0 125000.0) 0.0) (fv -80000.0 -40000.0) (fv -100000.0 180000.0))
+       (clear-with (p/mplan-sphere (fv 0.0 353000.0 350000.0) 0.0) (fv 0.0 370000.0 400000.0) (fv 0.0 200000.0 -100000.0))
+       (clear-with (p/mplan-box (fv 0.5 4.0) (fv 1.0 4.0)) (fv -2.915057859864869 -1.1) (fv 31.235520738783816 49.89999999999999))
+       (clear-with (p/mplan-box (fv -11.700000000000001 3.0) (fv -11.700000000000001 3.0))
+                   (fv -6.6000000000000005 -9.0) (fv -21.900000000000002 27.0))
+       (clear-with (p/mplan-sphere (fv 5.0 1.0) 1.0) (fv 0.0 0.0) (fv 10.0 0.0))
+       (clear-with (p/mplan-sphere (fv 5.0 1.0) 0.9999999999999999) (fv 0.0 0.0) (fv 10.0 0.0))
+       (clear-with (p/mplan-box (fv 3.0 -1.0) (fv 5.0 0.3)) (fv 0.0 0.0) (fv 10.0 1.0))))
+
+;; A shortcut must keep the detour around a point obstacle lying exactly on the direct segment.
+(def- shortcut-detour () -> i64
+  (match (p/mplan-sphere (fv -95000.0 125000.0) 0.0)
+    ((r/Err _) -1)
+    ((r/Ok o)
+     (match (p/mplan-space (fv -200000.0 -200000.0) (fv 0.0 200000.0) (vec o))
+       ((r/Err _) -1)
+       ((r/Ok s)
+        (match (p/mplan-shortcut s (list (fv -80000.0 -40000.0) (fv -70000.0 100000.0) (fv -100000.0 180000.0))
+                 (c/mplan-default-limits))
+          ((r/Err _) -1) ((r/Ok xs) (len xs))))))))
+
+;; Report every pinned family without short circuiting on the first failure.
+(def main () -> str
+  (let* ((m (hops 0 0)) (rv (reverse-hop?)) (u (unit-hop?)) (k (contacts)) (sc (shortcut-detour))
+         (want (vec 'blocked 'blocked 'blocked 'blocked 'blocked 'clear 'clear)))
+    (cat "straight_mask=" (str m) " reverse=" (str rv) " unit=" (str u) " contacts=" (str k) " shortcut_points=" (str sc)
+      (if (and (fx= m 255) rv u (equal k want) (fx= sc 3)) " ALL_TESTS_PASSED" " REGRESSION_FAILED"))))
