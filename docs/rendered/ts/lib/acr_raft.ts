@@ -296,13 +296,13 @@ export namespace acr_raft {
   }
 
   /**
-   * Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
+   * Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term.
    * so replicas rarely split votes.
    */
   // local
-  function electionTicks(st: RaftNodeState, n: bigint): bigint {
+  function electionTicks(st: RaftNodeState, n: bigint, hasStore: boolean): bigint {
     const slots = ((n > 0n) ? n : 1n);
-    return al_wrap((rw.minElectionTicks() + al_wrap((2n * al_mod(al_wrap((raftnodestateId(st) + al_wrap((3n * raftnodestateTerm(st))))), slots)))));
+    return al_wrap((rw.minElectionTicksFor(hasStore) + al_wrap((rw.electionStaggerFor(hasStore) * al_mod(al_wrap((raftnodestateId(st) + al_wrap((3n * raftnodestateTerm(st))))), slots)))));
   }
 
   /** Return true when votes form a strict majority of total replicas. */
@@ -1721,7 +1721,7 @@ export namespace acr_raft {
       const term = __xar_m.term;
       const lastIndex = __xar_m.lastIndex;
       const lastTerm = __xar_m.lastTerm;
-      if ((raftnodertLeaderIdle(rt) < rw.minElectionTicks())) {
+      if ((raftnodertLeaderIdle(rt) < rw.minElectionTicksFor(al_bool((!(raftnodertStore(rt) === null)))))) {
         return rt;
       } else {
         const r = raftRequestVote(st, from, term, lastTerm, lastIndex);
@@ -1852,10 +1852,7 @@ export namespace acr_raft {
     const tag = al_at(cmd, 0n);
     const nid = rs.parseNodeId(al_at(cmd, 1n));
     const vs = raftnodertVoters(rt);
-    if ((!al_truthy(raftReadReady(st)))) {
-      send(replyTo, RaftReply(ref, ResNotLeader(raftnodestateId(st))));
-      return rt;
-    } else if (((raftnodertConfigIndex(rt) > raftnodestateCommitIndex(st)) ||
+    if (((raftnodertConfigIndex(rt) > raftnodestateCommitIndex(st)) ||
       (nid < 0n) ||
       (al_eq(tag, sym("cfg-add")) && al_truthy(rs.votersHas(vs, nid))) ||
       (al_eq(tag, sym("cfg-rem")) && ((!(al_truthy(rs.votersHas(vs, nid)))) || (al_len(vs) <= 1n))))) {
@@ -1876,6 +1873,7 @@ export namespace acr_raft {
       const entry = (raftnodestateLog(st1).get(idx) ?? null);
       const pw = makeRaftpendwrite(raftnodestateTerm(st1), replyTo, ref);
       const rt1 = setSt(rt, raftnodertWithSt(st1), raftnodertWithVoters(vs1), raftnodertWithConfigIndex(idx), raftnodertWithN(al_len(vs1)), raftnodertWithPendW(mapPut(raftnodertPendW(rt), idx, pw)));
+      const _hb = ((!(raftnodertStore(rt) === null)) ? broadcastAppend(rt, null) : true);
       const mpr = persistMeta(rt1);
       const apr = (al_truthy(mpr[1]) ? persistAppend(mpr[0], [entry]) : mpr);
       if ((!al_truthy(apr[1]))) {
@@ -1902,7 +1900,10 @@ export namespace acr_raft {
       const __xar_m = req;
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ClientWrite")) {
         const cmd = __xar_m.cmd;
-        if (al_truthy(configCmdP(cmd))) {
+        if ((!al_truthy(raftReadReady(st)))) {
+          send(replyTo, RaftReply(ref, ResNotLeader(raftnodestateId(st))));
+          return rt;
+        } else if (al_truthy(configCmdP(cmd))) {
           return handleConfigWrite(rt, replyTo, ref, cmd);
         } else {
           const st1 = raftClientAppend(st, cmd);
@@ -2143,7 +2144,7 @@ export namespace acr_raft {
       if ((!al_truthy(rr[1]))) {
         return cons(rr[0], null);
       } else {
-        const rt1 = setSt(rr[0], raftnodertWithDown(null), raftnodertWithAcked(new Map()), raftnodertWithLeaderHint(-1n), raftnodertWithIdle(0n), raftnodertWithLeaderIdle(rw.minElectionTicks()));
+        const rt1 = setSt(rr[0], raftnodertWithDown(null), raftnodertWithAcked(new Map()), raftnodertWithLeaderHint(-1n), raftnodertWithIdle(0n), raftnodertWithLeaderIdle(rw.minElectionTicksFor(true)));
         announce(rt1);
         return cons(rt1, true);
       }
@@ -2198,7 +2199,7 @@ export namespace acr_raft {
         const rt0 = raftnodertWithLeaderIdle(rt, lidle);
         if ((!(al_truthy(rs.votersHas(vs, raftnodestateId(st)))))) {
           return rt0;
-        } else if ((idle >= electionTicks(st, al_len(vs)))) {
+        } else if ((idle >= electionTicks(st, al_len(vs), al_bool((!(raftnodertStore(rt) === null)))))) {
           return startElection(raftnodertWithIdle(rt0, 0n));
         } else {
           return raftnodertWithIdle(rt0, idle);
@@ -2402,7 +2403,7 @@ export namespace acr_raft {
       null,
       null,
       0n,
-      rw.minElectionTicks(),
+      rw.minElectionTicksFor(al_bool((!(store === null)))),
       null,
       vs,
       vs,
