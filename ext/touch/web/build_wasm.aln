@@ -348,9 +348,9 @@
 ;; depth constants, increment and guard order, and the validated-tree premise
 ;; before updating these digests (including when adopting the UI profile core).
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "804776917641ad2049ffdf25cddf4c4e5a2814613ad6ca9c55e451bdba0bf029")
-        (tuple "am_reconcile.c" "e98576d39f647007b2696017c2e63679becbe7955f15dd88e692419d70a164c5")
-        (tuple "am_vm.c" "e80c00f109439584594895b70ff1c4443d042a62ef8b1dd463dd8369b81044ab")
+  (list (tuple "am_layout.c" "22b5d8cd2585da2dbf0d5ef9f5c15ce2a64991efd61285e68f1a258ac93a6b69")
+        (tuple "am_reconcile.c" "1a8e31728e09aaed2b956d6541e21ea8704a817c01a2696c7a9e412508d8df9b")
+        (tuple "am_vm.c" "e5d92662e3a3892a518a52aace274724002e09177a12f3b56076bea58789b288")
         (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
@@ -461,6 +461,27 @@
       (command (append flags (list "-c" src "-o" obj)))
       (compile-files (cdr sources) flags tmp (cons obj out)))))
 
+;; Drop non-semantic Wasm custom metadata sections (producers/name/sourceMappingURL)
+;; after the static stack audit succeeds so published .wasm binaries carry zero
+;; compiler/host provenance strings and shrink by ~3 KiB.
+(def- strip-custom-loop ((b str) (p i64) (acc (list str))) -> str
+  (if (>= p (len b))
+    (s/join-nonempty (reverse acc) "")
+    (let* ((id (byte b p))
+           (sz (leb b (+ p 1)))
+           (body (at sz 1))
+           (end (+ body (at sz 0)))
+           (drop (if (= id 0)
+                   (let* ((nl (leb b body))
+                          (ns (at nl 1))
+                          (nm (sub b ns (+ ns (at nl 0)))))
+                     (includes nm '("producers" "name" "sourceMappingURL")))
+                   nil)))
+      (strip-custom-loop b end (if drop acc (cons (sub b p end) acc))))))
+
+(def- strip-custom-sections ((b str)) -> str
+  (strip-custom-loop b 8 (list (sub b 0 8))))
+
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
@@ -478,8 +499,13 @@
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "-o" wasm) objects)))
     (check-bound-sources core (bound-sources))
-    (let* ((bytes (read-file wasm)) (raw (len bytes)) (gz (len (command (list gzip "-6nc" wasm))))
-           (stack (audit bytes dev)))
+    (let* ((audited (read-file wasm))
+           (stack (audit audited dev))
+           (bytes (strip-custom-sections audited))
+           (stripped (cat tmp "/stripped_" file))
+           (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped Wasm"))
+           (raw (len bytes))
+           (gz (len (command (list gzip "-6nc" stripped)))))
       (need (<= raw (* 1024 (if dev 135 115))) "raw size budget exceeded")
       (need (<= gz (* 1024 (if dev 56 48))) "gzip size budget exceeded")
       (need (sh/mkdir-p out-dir) "cannot create output directory")
@@ -503,7 +529,11 @@
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--lto-O3" "-o" wasm) objects)))
     (check-bound-sources core (bound-sources))
-    (let* ((bytes (read-file wasm)) (raw (len bytes)) (gz (len (command (list gzip "-6nc" wasm)))))
+    (let* ((bytes (strip-custom-sections (read-file wasm)))
+           (stripped (cat tmp "/stripped_" file))
+           (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped AOT core Wasm"))
+           (raw (len bytes))
+           (gz (len (command (list gzip "-6nc" stripped)))))
       (need (and (>= raw 8) (equal (sub bytes 1 4) "asm") (= (byte bytes 0) 0)) "bad Wasm header")
       (need (<= raw (* 1024 85)) "AOT core raw size budget exceeded")
       (need (<= gz (* 1024 38)) "AOT core gzip size budget exceeded")

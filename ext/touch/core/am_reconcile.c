@@ -35,7 +35,15 @@ static uint32_t fen_prefix(const uint32_t *fen, int64_t pos) {
 
 uint32_t am_lis_moves(const uint32_t *old_pos, uint32_t m, uint32_t *out_k,
                       uint32_t *out_ti, uint32_t *scratch) {
-    if (m == 0U) return 0;
+    if (m <= 1U) return 0;
+    bool strictly_inc = true;
+    for (uint32_t k = 1U; k < m; ++k) {
+        if (old_pos[k] <= old_pos[k - 1U]) {
+            strictly_inc = false;
+            break;
+        }
+    }
+    if (strictly_inc) return 0;
     uint32_t *tails = scratch;
     uint32_t *prev = tails + m;
     uint32_t *in_lis = prev + m;
@@ -614,14 +622,22 @@ static int v_children(Rec *R, uint32_t idx, void *arg) {
     if (am_ctx_charge_work(R->ctx, (int64_t)cn) != AM_OK) return AM_ERR_FUEL;
     if (!e->full && P->match != 0U) {
         const AmTNode *O = &R->on[P->match - 1U];
-        /* Pre-count matched children: skips LIS planner setup when a parent
-         * contains no surviving children (append-only inserts / rebuilds) or
-         * only one (nothing to reorder). */
+        /* Pre-scan matched children: skips LIS scratch allocation entirely when
+         * fewer than 2 survive OR surviving match indices are already strictly
+         * increasing (rank[] is strictly monotone on surviving old indices, so
+         * 0 MOVE_CHILD ops are needed). */
         uint32_t matched = 0;
+        uint32_t prev_match = 0;
+        bool in_order = true;
         for (uint32_t i = 0; i < cn; ++i) {
-            if (R->nn[P->first_child + i].match != 0U) matched += 1U;
+            uint32_t mi = R->nn[P->first_child + i].match;
+            if (mi != 0U) {
+                matched += 1U;
+                if (mi <= prev_match) in_order = false;
+                prev_match = mi;
+            }
         }
-        if (matched >= 2U) {
+        if (matched >= 2U && !in_order) {
             AmArena *s = &R->app->scratch;
             size_t mark = s->used;
             uint32_t *rank = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)(O->child_count + 1U));
@@ -761,9 +777,19 @@ static int rec_sort_ids(Rec *R, bool full) {
     if (rc != AM_OK) return rc;
     if (oa.pos != N) return AM_ERR_INVALID;
     if (full || N < 2U) return AM_OK;
+    AmTNode *nn = R->nn;
+    bool sorted = true;
+    uint32_t prev_id = nn[R->order[0]].node_id;
+    uint32_t max_id = prev_id;
+    for (uint32_t i = 1U; i < N; ++i) {
+        uint32_t id = nn[R->order[i]].node_id;
+        if (id < prev_id) sorted = false;
+        if (id > max_id) max_id = id;
+        prev_id = id;
+    }
+    if (sorted) return AM_OK;
     /* Insertion sort for small trees: zero scratch bytes and no bucket init. */
     if (N <= 32U) {
-        AmTNode *nn = R->nn;
         for (uint32_t i = 1U; i < N; ++i) {
             uint32_t x = R->order[i];
             uint32_t xi = nn[x].node_id;
@@ -780,18 +806,26 @@ static int rec_sort_ids(Rec *R, bool full) {
     uint32_t *tmp = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)(N + 1U));
     if (tmp == NULL) return AM_ERR_OOM;
     uint32_t cnt[257];
-    /* 4-pass LSD radix on 8-bit digits: 4 * (257*4) bytes of counter init vs
-     * the previous 2 * (65537*4) = 524KB. */
+    uint32_t *src = R->order;
+    uint32_t *dst = tmp;
+    /* Active-byte LSD radix on 8-bit digits with pointer ping-pong. */
     for (uint32_t pass = 0; pass < 4U; ++pass) {
         uint32_t shift = pass * 8U;
+        if (pass > 0U && (max_id >> shift) == 0U) break;
         for (uint32_t i = 0; i < 257U; ++i) cnt[i] = 0;
-        for (uint32_t i = 0; i < N; ++i) cnt[((R->nn[R->order[i]].node_id >> shift) & 0xFFU) + 1U] += 1U;
+        for (uint32_t i = 0; i < N; ++i) cnt[((nn[src[i]].node_id >> shift) & 0xFFU) + 1U] += 1U;
         for (uint32_t i = 0; i < 256U; ++i) cnt[i + 1U] += cnt[i];
         for (uint32_t i = 0; i < N; ++i) {
-            uint32_t b = (R->nn[R->order[i]].node_id >> shift) & 0xFFU;
-            tmp[cnt[b]++] = R->order[i];
+            uint32_t idx = src[i];
+            uint32_t b = (nn[idx].node_id >> shift) & 0xFFU;
+            dst[cnt[b]++] = idx;
         }
-        for (uint32_t i = 0; i < N; ++i) R->order[i] = tmp[i];
+        uint32_t *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src != R->order) {
+        am_memcpy(R->order, src, (size_t)N * sizeof(uint32_t));
     }
     s->used = mark;
     return AM_OK;
@@ -901,15 +935,18 @@ static void rec_setup(Rec *R, AmApp *app, uint8_t *ob, uint8_t *nb) {
 /* Turn entry points                                                         */
 /* ========================================================================= */
 
-/* Writer-derived conservative FULL_RESET wire upper bound (ALIEN-UI-DESIGN §3.1). Every
- * AM_VIEW_SCROLL_VIEW also emits a 17-byte AM_BP_SCROLL_RESTORE in a FULL_RESET (rec_emit),
- * which the per-node CREATE + INSERT_CHILD + SET_FRAME budget does not cover. */
-static size_t rec_reset_wire_bound(const Rec *R) {
-    size_t node_count = R->nh->node_count;
-    size_t total_i32 = 0, total_str = 0, total_str_bytes = 0, total_binds = 0, total_lazy = 0;
-    size_t total_scroll = 0;
+/* Single-pass O(N) exact FULL_RESET metrics + conservative §3.1 wire bound.
+ * Computes the exact op count, exact AMBP wire byte count, and exact work charge
+ * that rec_emit(&R, &w, true) would produce, avoiding redundant rec_finalize(true)
+ * + 8-pass count-only rec_emit(true) on every incremental frame. */
+static void rec_reset_metrics(const Rec *R, size_t *out_ops, size_t *out_bytes,
+                              size_t *out_bound, int64_t *out_work) {
+    size_t N = R->nh->node_count;
+    size_t total_children = 0, total_i32 = 0, total_str = 0, total_str_bytes = 0;
+    size_t total_binds = 0, total_lazy = 0, total_scroll = 0;
     for (uint32_t i = 0; i < R->nh->node_count; ++i) {
         const AmTNode *n = &R->nn[i];
+        total_children += n->child_count;
         if (n->kind == AM_VIEW_LAZY_LIST) total_lazy += 1U;
         if (n->kind == AM_VIEW_SCROLL_VIEW) total_scroll += 1U;
         total_binds += n->bind_count;
@@ -929,14 +966,28 @@ static size_t rec_reset_wire_bound(const Rec *R) {
         const AmTPresent *pr = (const AmTPresent *)(const void *)(R->nb + R->nh->present_off);
         for (uint32_t i = 0; i < present_count; ++i) total_present_title_bytes += pr[i].title_len;
     }
-    return (size_t)AM_AMBP_HDR_SIZE + 8U
-         + node_count * (6U + 13U + 21U)
-         + total_i32 * 11U
-         + total_str * 9U + total_str_bytes
-         + total_binds * 10U
-         + total_lazy * 57U
-         + total_scroll * 17U
-         + present_count * 12U + total_present_title_bytes;
+    size_t has_root = (R->nh->main_root != 0U) ? 1U : 0U;
+    *out_ops = N + has_root + 1U + total_children + total_i32 + total_str +
+               total_binds + N + total_lazy + total_scroll;
+    *out_bytes = (size_t)AM_AMBP_HDR_SIZE
+               + N * (6U + 21U)
+               + has_root * 5U
+               + 2U + present_count * 11U + total_present_title_bytes
+               + total_children * 13U
+               + total_i32 * 11U
+               + total_str * 9U + total_str_bytes
+               + total_binds * 10U
+               + total_lazy * 57U
+               + total_scroll * 17U;
+    *out_bound = (size_t)AM_AMBP_HDR_SIZE + 8U
+               + N * (6U + 13U + 21U)
+               + total_i32 * 11U
+               + total_str * 9U + total_str_bytes
+               + total_binds * 10U
+               + total_lazy * 57U
+               + total_scroll * 17U
+               + present_count * 12U + total_present_title_bytes;
+    *out_work = (int64_t)total_children + 3 * (int64_t)N;
 }
 
 int am_reconcile_emit(AmApp *app) {
@@ -957,22 +1008,20 @@ int am_reconcile_emit(AmApp *app) {
     bool want_full = t->want_full_reset || R.ob == NULL ||
                      app->committed_frame_seq + 1U >= AM_ROLLOVER_LIMIT;
     bool need_reset = false;
-    /* always-resettable pre-check (+ §3.1 writer-derived FULL_RESET size guard on UI_V1) */
-    size_t reset_bound = (app->profile == AM_PROFILE_UI_V1) ? rec_reset_wire_bound(&R) : 0U;
-    if ((rc = rec_finalize(&R, true, &need_reset)) != AM_OK) return rc;
-    AmPw w;
-    am_pw_begin(&w, NULL, app->cfg.patch_buf_bytes, true);
-    if ((rc = rec_emit(&R, &w, true)) != AM_OK) return rc;
-    /* count_only measured the exact totals (pw_reserve): a reset over AM_MAX_PATCH_OPS is a frame limit
-     * even when its bytes overflow too; the pure engine applies the same rule (run-reconcile-pass). */
-    if (w.overflow) {
-        if (app->profile == AM_PROFILE_UI_V1 && w.ops <= AM_MAX_PATCH_OPS &&
+    /* Always-resettable pre-check in O(N) (+ §3.1 writer-derived FULL_RESET size guard on UI_V1). */
+    size_t reset_ops = 0, reset_bytes = 0, reset_bound = 0;
+    int64_t reset_work = 0;
+    rec_reset_metrics(&R, &reset_ops, &reset_bytes, &reset_bound, &reset_work);
+    if (am_ctx_charge_work(R.ctx, reset_work) != AM_OK) return AM_ERR_FUEL;
+    if (reset_ops > AM_MAX_PATCH_OPS || reset_bytes > app->cfg.patch_buf_bytes) {
+        if (app->profile == AM_PROFILE_UI_V1 && reset_ops <= AM_MAX_PATCH_OPS &&
             reset_bound > app->cfg.patch_buf_bytes) {
             return AM_ERR_OOM;
         }
         return AM_ERR_FRAME_LIMIT;
     }
 
+    AmPw w;
     bool full = want_full;
     if (!full) {
         rc = rec_finalize(&R, false, &need_reset);

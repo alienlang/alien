@@ -93,6 +93,28 @@ static inline AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_
     return h;
 }
 
+/* Allocates a headered object whose caller immediately initializes all payload_len bytes.
+ * Only the 0..7 trailing 8-byte alignment pad bytes are zeroed so the arena remains
+ * deterministic with zero redundant memset traffic. */
+static inline AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
+    size_t aligned = am_align8((size_t)payload_len);
+    size_t total = 8U + aligned;
+    if (total > a->cap - a->used) {
+        return NULL;
+    }
+    AmObjHdr *h = (AmObjHdr *)(void *)(a->base + a->used);
+    a->used += total;
+    h->kind_tag = kind_tag;
+    h->arena_id = a->arena_id;
+    h->flags = 0;
+    h->payload_len = payload_len;
+    size_t pad = aligned - (size_t)payload_len;
+    if (pad != 0U) {
+        am_memset((uint8_t *)h + 8U + payload_len, 0, pad);
+    }
+    return h;
+}
+
 static inline size_t am_obj_total_bytes(const AmObjHdr *h) {
     return 8U + am_align8((size_t)h->payload_len);
 }

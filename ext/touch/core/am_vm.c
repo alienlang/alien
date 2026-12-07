@@ -60,6 +60,16 @@ static AmObjHdr *rt_alloc(AmExecCtx *ctx, uint8_t kind, uint64_t payload, int *e
     return h;
 }
 
+static AmObjHdr *rt_alloc_uninit(AmExecCtx *ctx, uint8_t kind, uint64_t payload, int *err) {
+    if (payload > 0xFFFFFFF0ULL) {
+        rt_err(ctx, err, AM_ERR_OOM);
+        return NULL;
+    }
+    AmObjHdr *h = am_arena_alloc_obj_uninit(ctx->arena, kind, (uint32_t)payload);
+    if (h == NULL) rt_err(ctx, err, AM_ERR_OOM);
+    return h;
+}
+
 /* ========================================================================= */
 /* Strings                                                                   */
 /* ========================================================================= */
@@ -68,7 +78,7 @@ AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *
     if (am_ctx_charge_work(ctx, 1 + (int64_t)(byte_len / 16U)) != AM_OK) return rt_err(ctx, err, AM_ERR_FUEL);
     if (byte_len != 0U && utf8 == NULL) return rt_err(ctx, err, AM_ERR_INVALID);
     if (!am_utf8_valid(utf8, byte_len)) return rt_err(ctx, err, AM_ERR_UTF8);
-    AmObjHdr *h = rt_alloc(ctx, AM_TAG_STR, byte_len, err);
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_STR, byte_len, err);
     if (h == NULL) return AM_NIL;
     if (byte_len != 0U) am_memcpy((uint8_t *)h + 8, utf8, byte_len);
     rt_ok(err);
@@ -145,7 +155,7 @@ AmVal am_rt_str_cat(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {
     }
     uint64_t total = (uint64_t)la + lb;
     if (am_ctx_charge_work(ctx, 1 + (int64_t)(total / 16U)) != AM_OK) return rt_err(ctx, err, AM_ERR_FUEL);
-    AmObjHdr *h = rt_alloc(ctx, AM_TAG_STR, total, err);
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_STR, total, err);
     if (h == NULL) return AM_NIL;
     /* re-resolve after allocation (arena never moves, pointers stay valid) */
     am_memcpy((uint8_t *)h + 8, pa, la);
@@ -182,7 +192,13 @@ AmVal am_rt_str_from_int(AmExecCtx *ctx, int64_t n, int *err) {
         tmp[sizeof(tmp) - 1U - len] = '-';
         len += 1U;
     }
-    return am_rt_mk_str(ctx, tmp + sizeof(tmp) - len, len, err);
+    /* Pure ASCII [0-9-] (len <= 20): charge identical work and skip UTF-8 validation. */
+    if (am_ctx_charge_work(ctx, 1 + (int64_t)(len / 16U)) != AM_OK) return rt_err(ctx, err, AM_ERR_FUEL);
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_STR, len, err);
+    if (h == NULL) return AM_NIL;
+    am_memcpy((uint8_t *)h + 8, tmp + sizeof(tmp) - len, len);
+    rt_ok(err);
+    return am_val_make_ptr(h, AM_TAG_STR);
 }
 
 int64_t am_rt_str_byte_len(AmExecCtx *ctx, AmVal s, int *err) {
@@ -232,7 +248,7 @@ bool am_rt_str_eq(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {
 
 AmVal am_rt_mk_pair(AmExecCtx *ctx, AmVal car, AmVal cdr, int *err) {
     if (am_ctx_charge_work(ctx, 1) != AM_OK) return rt_err(ctx, err, AM_ERR_FUEL);
-    AmObjHdr *h = rt_alloc(ctx, AM_TAG_PAIR, 16U, err);
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_PAIR, 16U, err);
     if (h == NULL) return AM_NIL;
     AmPairObj *p = (AmPairObj *)h;
     p->car = car;
@@ -258,7 +274,7 @@ AmVal am_rt_cdr(AmExecCtx *ctx, AmVal p, int *err) {
 AmVal am_rt_mk_vec(AmExecCtx *ctx, const AmVal *elems, uint32_t count, int *err) {
     if (am_ctx_charge_work(ctx, 1 + (int64_t)count) != AM_OK) return rt_err(ctx, err, AM_ERR_FUEL);
     if (count != 0U && elems == NULL) return rt_err(ctx, err, AM_ERR_INVALID);
-    AmObjHdr *h = rt_alloc(ctx, AM_TAG_VEC, 8ULL * count, err);
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VEC, 8ULL * count, err);
     if (h == NULL) return AM_NIL;
     AmVal *dst = am_vec_elems(h);
     for (uint32_t i = 0; i < count; ++i) dst[i] = elems[i];
@@ -294,10 +310,11 @@ static AmVal vec_copy_range(AmExecCtx *ctx, AmVal v, uint32_t start, uint32_t en
     uint32_t count = end - start;
     uint64_t total = (uint64_t)count + extra;
     if (am_ctx_charge_work(ctx, 1 + (int64_t)total) != AM_OK) return rt_err(ctx, err, AM_ERR_FUEL);
-    AmObjHdr *h = rt_alloc(ctx, AM_TAG_VEC, 8ULL * total, err);
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VEC, 8ULL * total, err);
     if (h == NULL) return AM_NIL;
     AmVal *dst = am_vec_elems(h);
     for (uint32_t i = 0; i < count; ++i) dst[i] = el[start + i];
+    for (uint32_t i = 0; i < extra; ++i) dst[count + i] = AM_NIL;
     rt_ok(err);
     return am_val_make_ptr(h, AM_TAG_VEC);
 }
@@ -336,7 +353,7 @@ AmVal am_rt_mk_struct(AmExecCtx *ctx, uint32_t type_tag, const AmVal *fields,
     if (count > 65535U) return rt_err(ctx, err, AM_ERR_INVALID);
     if (count != 0U && fields == NULL) return rt_err(ctx, err, AM_ERR_INVALID);
     if (am_ctx_charge_work(ctx, 1 + (int64_t)count) != AM_OK) return rt_err(ctx, err, AM_ERR_FUEL);
-    AmObjHdr *h = rt_alloc(ctx, AM_TAG_STRUCT, 8ULL + 8ULL * count, err);
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_STRUCT, 8ULL + 8ULL * count, err);
     if (h == NULL) return AM_NIL;
     AmStructObj *s = (AmStructObj *)h;
     s->type_tag = type_tag;
@@ -397,8 +414,10 @@ static bool vn_size_ok(int64_t v, bool allow_auto) {
 }
 
 static int vn_parse_style(AmExecCtx *ctx, AmVal sv, AmLayoutStyle *s) {
-    vn_default_style(s);
-    if (sv == AM_NIL) return AM_OK;
+    if (sv == AM_NIL) {
+        vn_default_style(s);
+        return AM_OK;
+    }
     AmVal *el;
     uint32_t n;
     if (!am_val_get_vec(ctx, sv, &el, &n) || n != AM_VN_STYLE_FIELDS) return AM_ERR_INVALID;
@@ -432,6 +451,7 @@ static int vn_parse_style(AmExecCtx *ctx, AmVal sv, AmLayoutStyle *s) {
     s->align_items = (uint8_t)f[14];
     s->justify = (uint8_t)f[15];
     s->align_self = (uint8_t)f[16];
+    s->_pad0 = 0;
     if (s->max_w_q4 < s->min_w_q4) s->max_w_q4 = s->min_w_q4;
     if (s->max_h_q4 < s->min_h_q4) s->max_h_q4 = s->min_h_q4;
     return AM_OK;
@@ -615,11 +635,15 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     }
 
     size_t base = am_align8(sizeof(AmVNodeObj) - 8U);
-    size_t payload = base + am_align8(np * sizeof(AmPropEntry)) +
-                     am_align8(nb * sizeof(AmBindEntry)) + 8U * (size_t)cn;
-    AmObjHdr *h = rt_alloc(ctx, AM_TAG_VNODE, payload, err);
+    size_t props_raw = np * sizeof(AmPropEntry);
+    size_t props_al = am_align8(props_raw);
+    size_t binds_raw = nb * sizeof(AmBindEntry);
+    size_t binds_al = am_align8(binds_raw);
+    size_t payload = base + props_al + binds_al + 8U * (size_t)cn;
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VNODE, payload, err);
     if (h == NULL) return AM_NIL;
     AmVNodeObj *vn = (AmVNodeObj *)h;
+    am_memset((uint8_t *)h + 8U, 0, base);
     uint8_t *cursor = (uint8_t *)h + 8U + base;
     vn->kind = k;
     vn->prop_count = (uint8_t)np;
@@ -637,9 +661,11 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     vn->scroll_jump_seq = jseq;
     vn->style = style;
     vn->props = (AmPropEntry *)(void *)cursor;
-    cursor += am_align8(np * sizeof(AmPropEntry));
+    if (props_al > props_raw) am_memset(cursor + props_raw, 0, props_al - props_raw);
+    cursor += props_al;
     vn->binds = (AmBindEntry *)(void *)cursor;
-    cursor += am_align8(nb * sizeof(AmBindEntry));
+    if (binds_al > binds_raw) am_memset(cursor + binds_raw, 0, binds_al - binds_raw);
+    cursor += binds_al;
     vn->children = (AmVal *)(void *)cursor;
     for (uint32_t i = 0; i < np; ++i) vn->props[i] = props[i];
     for (uint32_t i = 0; i < nb; ++i) vn->binds[i] = binds[i];
