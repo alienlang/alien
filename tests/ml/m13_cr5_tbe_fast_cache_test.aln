@@ -65,7 +65,7 @@
             "    RtTbeFastFns fn;\n"
             "    memset(&fn, 0, sizeof fn);\n"
             "    char ec[64] = { 0 }, eb[256] = { 0 };\n"
-            "    int r = rt_tbe_fast_select(st, true, &fn, ec, eb, sizeof eb);\n"
+            "    int r = rt_tbe_fast_select(st, true, false, &fn, ec, eb, sizeof eb);\n"
             "    CUfunction all[] = { fn.fwd4, fn.fwd8, fn.owner, fn.keys, fn.hist, fn.scan, fn.scatter, fn.heads,\n"
             "                         fn.upd4, fn.upd8, fn.long4, fn.long8 };\n"
             "    for (size_t i = 0; r == 1 && i < sizeof all / sizeof all[0]; ++i)\n"
