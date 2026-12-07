@@ -251,10 +251,39 @@
          (bad (r/err-p (ray/seis-spherical-traveltime m nil 10.0 0.0 0.0 5.0 'reflected 1 (ray/seis-default-limits)))))
     (cons bad (cat "spherical reflection rejects on-interface endpoint=" (str bad) "\n"))))
 
+;; Check that a dispersion solve fails closed specifically on unresolved group velocity.
+(def- unresolved-group? ((res (r/Result f64-vec str))) -> bool
+  (match res
+    ((r/Err why) (equal why "seis: unresolved group velocity"))
+    ((r/Ok _v) nil)))
+
+;; Steep sedimentary-basin Airy resonances require refined group-velocity bracketing (c/U > 30),
+;; while near-cutoff Rayleigh overtone corners must fail closed rather than emit biased slopes.
+(def- steep-basin-group () -> Report
+  (let* ((basin (packed 0.05 0.6 0.2 1.8 100.0 6.0 3.5 2.7))
+         (clay (packed 0.03 0.4 0.1 1.6 100.0 6.0 3.5 2.7))
+         (ext100 (packed 0.01 0.2 0.05 1.5 100.0 8.0 5.0 3.3))
+         (l (ray/seis-default-limits))
+         (cut-clay (unresolved-group? (dsp/seis-rayleigh-dispersion clay (packed 2.4848821999051034) 2 4096 l)))
+         (cut-ext (unresolved-group? (dsp/seis-rayleigh-dispersion ext100 (packed 3.747273096299645) 2 4096 l))))
+    (expect ((vb (dsp/seis-love-dispersion basin (packed 1.0) 0 256 l))
+             (vc (dsp/seis-love-dispersion clay (packed 0.84) 0 512 l))
+             (vr (dsp/seis-rayleigh-dispersion clay (packed 0.84) 0 2048 l)))
+      (join (report "basin Love Airy phase at 1 Hz" (abs (f64- (at vb 0) 1.390872462614237)) 1e-12)
+        (join (report "basin Love Airy group at 1 Hz" (abs (f64- (at vb 1) 0.0454795867623286)) 3e-8)
+          (join (report "clay Love Airy phase at 0.84 Hz" (abs (f64- (at vc 0) 0.7049289459045829)) 1e-12)
+            (join (report "clay Love Airy group at 0.84 Hz" (abs (f64- (at vc 1) 0.0157638935526403)) 3e-8)
+              (join (report "clay Rayleigh Airy phase at 0.84 Hz" (abs (f64- (at vr 0) 1.3145322963214741)) 1e-12)
+                (join (report "clay Rayleigh Airy group at 0.84 Hz" (abs (f64- (at vr 1) 0.0341988717285065)) 3e-8)
+                  (join (cons cut-clay (cat "clay Rayleigh mode 2 near-cutoff fails closed=" (str cut-clay) "\n"))
+                    (join (cons cut-ext (cat "ext100 Rayleigh mode 2 near-cutoff fails closed=" (str cut-ext) "\n"))
+                      (join (digest "basin Love Airy" vb)
+                        (join (digest "clay Love Airy" vc) (digest "clay Rayleigh Airy" vr))))))))))))))
+
 ;; Run all checked oracles and emit the exact transcript only when all acceptance criteria pass.
 (def main () -> str
   (let* ((base (join (join (join (travel) (spherical)) (join (scattering) (scattering-matrix)))
                      (join (join (love) (rayleigh)) (join (location) (focal)))))
-         (dispersion (join (lvz-group t) (join (lvz-group nil) (lvz-phase))))
+         (dispersion (join (lvz-group t) (join (lvz-group nil) (join (lvz-phase) (steep-basin-group)))))
          (x (join base (join dispersion (join (join (noisy-location nil) (noisy-location t)) (reflection-endpoint))))))
     (cat (cdr x) (if (car x) "ALL_TESTS_PASSED" "SEIS_ORACLE_FAILURE"))))
