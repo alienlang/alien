@@ -3659,9 +3659,13 @@ static bool rt_cfo_adam_mv(RtCfoCtx *c, bool second) {
     if (nrm) {
         if (!rt_cfo_scalar(c, nrm, &norm)) return false;
         if (!(max_norm >= 0.0)) return rt_cfo_fail(c, "ERR_INVALID_ARG", "max_norm must be non-negative");
-        /* optim.aln scale-grad-tree: t-min(1, max / (norm + 1e-6)) with NaN propagation. */
-        double r = max_norm / (norm + 1e-6);
-        a.f1 = isnan(r) ? r : (r < 1.0 ? r : 1.0);
+        /* optim.aln scale-grad-tree: +Inf max_norm means no clipping (coef=1.0), else min(1, max/(norm+1e-6)). */
+        if (isfinite(max_norm)) {
+            double r = max_norm / (norm + 1e-6);
+            a.f1 = isnan(r) ? r : (r < 1.0 ? r : 1.0);
+        } else {
+            a.f1 = 1.0;
+        }
         a.f2 = 1.0;
     }
     RtSlot *o = NULL;
