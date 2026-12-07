@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 2 structs | 22 effectful]
+// [Alien pure view (rust) | 110 fns, 2 structs | 22 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -63,25 +63,19 @@ pub mod acr_http_parse {
         TlsBufErr(tls::Tlsconnection, String),
     }
 
-    /// Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
-    // local
-    fn ows_byte_p(b: i64) -> bool {
-        ((b == 32) || ((b == 9) || ((b == 13) || (b == 10))))
-    }
-
     /// Lowercase field bytes without building and concatenating intermediate lists of chunks.
     // local
     fn ascii_lower(s: String) -> String {
         bytes_ascii_downcase(s)
     }
 
-    /// Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops).
+    /// Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
     // local
     fn trim_left_idx(s: String, i: i64, n: i64) -> i64 {
         if ((i >= n) ||
             al_truthy(&({
                 let b = al_at(s, i);
-                ((b > 32) || (!al_truthy(&(ows_byte_p(b)))))
+                ((b > 32) || (!((b == 32) || (b == 9) || (b == 13) || (b == 10))))
             }))) {
             i
         } else {
@@ -89,13 +83,13 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx).
+    /// Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
     // local
     fn trim_right_idx(s: String, lo: i64, hi: i64) -> i64 {
         if ((hi <= lo) ||
             al_truthy(&({
                 let b = al_at(s, al_wrap((hi - 1)));
-                ((b > 32) || (!al_truthy(&(ows_byte_p(b)))))
+                ((b > 32) || (!((b == 32) || (b == 9) || (b == 13) || (b == 10))))
             }))) {
             hi
         } else {

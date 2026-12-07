@@ -10,9 +10,11 @@
     (planes f64-vec) (spheres f64-vec))
   ;; Four vertex slots accommodate signed dihedral and signed volume as well as distance.
   (struct XpbdConstraint (kind sym) (a int) (b int) (c int) (d int) (rest f64) (compliance f64) (basis f64-vec))
-  ;; Validated state shared by the inner solver; dt is the substep duration.
+  ;; Validated state shared by the inner solver; dt is the substep duration. Rows are also flattened by field:
+  ;; kind 0 distance, 1 dihedral, 2 other; vertex slots; rest values; compliance over the squared substep.
   (struct Solve (cons (vec XpbdConstraint)) (mass f64-vec) (gravity f64-vec) (planes f64-vec) (spheres f64-vec)
-    (dt f64) (damping f64) (substeps i64) (iters i64))
+    (dt f64) (damping f64) (substeps i64) (iters i64) (kind i32-vec) (ia i32-vec) (ib i32-vec) (ic i32-vec) (id i32-vec)
+    (rest f64-vec) (alpha f64-vec))
   ;; Cartesian arithmetic helper, private to the solver.
   (struct XYZ (x f64) (y f64) (z f64))
 
@@ -25,9 +27,11 @@
   (def- scaled? ((x f64)) -> bool (between? -1.0e20 x 1.0e20))
   ;; Public step settings are exact integers but must narrow before entering a loop.
   (def- (count? a) ((x a)) -> bool (and (fixnump x) (fx> x 0) (fx<= x 33554432)))
-  ;; Check all lanes, with no reinterpretation of boxed or reader-forged values.
+  ;; Check all lanes against the scaled? range, with no reinterpretation of boxed or reader-forged values.
   (def- scaled-buffer? ((x f64-vec) (i i64)) -> bool
-    (or (fx= i (len x)) (and (scaled? (f64-vec-ref x i)) (scaled-buffer? x (fx+ i 1)))))
+    (or (fx>= i (len x))
+      (let ((v (f64-vec-ref x i)))
+        (and (or (f64> v -1.0e20) (f64= v -1.0e20)) (or (f64< v 1.0e20) (f64= v 1.0e20)) (scaled-buffer? x (fx+ i 1))))))
   ;; Pins have zero inverse mass; other particles have finite positive weights.
   (def- weights? ((w f64-vec) (i i64)) -> bool
     (or (fx= i (len w)) (and (between? 0.0 (f64-vec-ref w i) 1.0e20) (weights? w (fx+ i 1)))))
@@ -199,78 +203,225 @@
   ;; Return a scalar multiplier update; a fully pinned/singular constraint does no work.
   (def- delta-lambda ((err f64) (q2 f64) (alpha f64) (old f64)) -> f64
     (if (f64> q2 0.0) (f64/ (f64- (f64- 0.0 err) (f64* alpha old)) (f64+ q2 alpha)) 0.0))
+  ;; Weighted squared gradient norm of one constraint row, in the association order of the generic solver.
+  (defmacro grad-norm (wa ax ay az wb bx by bz wc cx cy cz wd dx dy dz)
+    `(f64+ (f64+ (f64* ,wa (f64+ (f64+ (f64* ,ax ,ax) (f64* ,ay ,ay)) (f64* ,az ,az)))
+                 (f64* ,wb (f64+ (f64+ (f64* ,bx ,bx) (f64* ,by ,by)) (f64* ,bz ,bz))))
+       (f64+ (f64* ,wc (f64+ (f64+ (f64* ,cx ,cx) (f64* ,cy ,cy)) (f64* ,cz ,cz)))
+             (f64* ,wd (f64+ (f64+ (f64* ,dx ,dx) (f64* ,dy ,dy)) (f64* ,dz ,dz))))))
+  ;; Move vertex id by (m * dl) * g, leaving pins bit-for-bit in place.
+  (defmacro shift (p id m dl gx gy gz)
+    `(let* (((p# !f64-vec) ,p) (m# ,m) (k# (fx* 3 ,id)))
+       (if (f64= m# 0.0) p#
+         (let* ((s# (f64* m# ,dl)) (x# (f64+ (f64-vec-ref p# k#) (f64* s# ,gx)))
+                (y# (f64+ (f64-vec-ref p# (fx+ k# 1)) (f64* s# ,gy))) (z# (f64+ (f64-vec-ref p# (fx+ k# 2)) (f64* s# ,gz))))
+           (f64-vec-set (f64-vec-set (f64-vec-set p# k# x#) (fx+ k# 1) y#) (fx+ k# 2) z#)))))
 
-  ;; Gauss-Seidel update with lambda accumulation within the current substep.
-  (def- apply-constraint ((s Solve) (p !f64-vec) (l !f64-vec) (j i64) (it i64) (dt2 f64)) -> f64-vec
+  ;; The shortest signed representative of an angle difference, as wrap computes it, inline on the hinge chain.
+  (defmacro wrapped (x)
+    `(let ((x# ,x))
+       (cond ((f64> x# 3.141592653589793) (f64- x# 6.283185307179586))
+             ((f64< x# -3.141592653589793) (f64+ x# 6.283185307179586)) (else x#))))
+  ;; The arctangent series of exp.orbit_kepler, repeated operation for operation so hinge angles stay raw f64
+  ;; values instead of crossing a boxed module boundary; every result is bit-identical to orbit-atan2's.
+  (defmacro hinge-series (v)
+    `(let* ((x# ,v) (z# (f64* x# x#)))
+      (->> -0.037037037037037035
+        (f64* z#) (f64+ 0.04)
+        (f64* z#) (f64+ -0.043478260869565216)
+        (f64* z#) (f64+ 0.047619047619047616)
+        (f64* z#) (f64+ -0.05263157894736842)
+        (f64* z#) (f64+ 0.058823529411764705)
+        (f64* z#) (f64+ -0.06666666666666667)
+        (f64* z#) (f64+ 0.07692307692307693)
+        (f64* z#) (f64+ -0.09090909090909091)
+        (f64* z#) (f64+ 0.1111111111111111)
+        (f64* z#) (f64+ -0.14285714285714285)
+        (f64* z#) (f64+ 0.2)
+        (f64* z#) (f64+ -0.3333333333333333)
+        (f64* z#) (f64+ 1.0) (f64* x#))))
+  ;; First-octant reduction about pi/6, as in orbit-atan2.
+  (defmacro hinge-unit (v)
+    `(let ((x# ,v))
+       (if (f64> x# 0.2679491924311227)
+         (f64+ 0.5235987755982989
+           (hinge-series (f64/ (f64- (f64* 1.7320508075688772 x#) 1.0) (f64+ 1.7320508075688772 x#))))
+         (f64* 1.0 (hinge-series x#)))))
+  ;; Four-quadrant angle with orbit-atan2's branches: NaNs propagate and the zero vector maps to zero. Past the
+  ;; NaN test, x * 1.0 is exactly x, and keeps both arguments in raw f64 registers.
+  (def- hinge-atan2 ((y f64) (x f64)) -> f64
+    (if (not (and (f64= x x) (f64= y y))) (f64/ 0.0 0.0)
+      (let* ((a (if (f64< y 0.0) (f64* y -1.0) (f64* y 1.0))) (b (if (f64< x 0.0) (f64* x -1.0) (f64* x 1.0)))
+             (q (cond ((f64> a b) (f64- 1.5707963267948966 (hinge-unit (f64/ b a))))
+                      ((f64= b 0.0) 0.0) (t (f64* 1.0 (hinge-unit (f64/ a b))))))
+             (p (if (f64< x 0.0) (f64- 3.141592653589793 q) q)))
+        (if (f64< y 0.0) (f64* -1.0 p) p))))
+
+  ;; Gauss-Seidel step of one row from its error and four gradients: the multiplier update, the four weighted
+  ;; vertex shifts, then the next row. Multipliers are only read by later sweeps of the substep, so the last
+  ;; sweep leaves them unwritten.
+  (defmacro row-step (s p l j it a b c d err ax ay az bx by bz cx cy cz dx dy dz)
+    `(let* ((ax# ,ax) (ay# ,ay) (az# ,az) (bx# ,bx) (by# ,by) (bz# ,bz) (cx# ,cx) (cy# ,cy) (cz# ,cz)
+            (dx# ,dx) (dy# ,dy) (dz# ,dz) (wa# (f64-vec-ref w ,a)) (wb# (f64-vec-ref w ,b))
+            (wc# (if (fx< ,c 0) 0.0 (f64-vec-ref w ,c))) (wd# (if (fx< ,d 0) 0.0 (f64-vec-ref w ,d)))
+            (l0# (f64-vec-ref ,l ,j)) (al# (f64-vec-ref alpha ,j))
+            (q2# (grad-norm wa# ax# ay# az# wb# bx# by# bz# wc# cx# cy# cz# wd# dx# dy# dz#))
+            (dl# (if (f64> q2# 0.0) (f64/ (f64- (f64- 0.0 ,err) (f64* al# l0#)) (f64+ q2# al#)) 0.0)))
+       (if (f64= dl# 0.0) (sweeps ,s kind ia ib ic id w rest alpha ,p ,l (fx+ ,j 1) ,it)
+         (let (((q# !f64-vec) (shift (shift (shift (shift ,p ,a wa# dl# ax# ay# az#) ,b wb# dl# bx# by# bz#)
+                                       ,c wc# dl# cx# cy# cz#) ,d wd# dl# dx# dy# dz#)))
+           (if (fx= ,it 1) (sweeps ,s kind ia ib ic id w rest alpha q# ,l (fx+ ,j 1) ,it)
+             (sweeps ,s kind ia ib ic id w rest alpha q# (f64-vec-set ,l ,j (f64+ l0# dl#)) (fx+ ,j 1) ,it))))))
+  ;; Scalar distance row: the gradients of |xa-xb| - L0 from distance-grad, without heap vectors. A coincident
+  ;; pair has zero gradients, hence a zero multiplier update, so it moves to the next row.
+  (defmacro distance-row (s p l j it)
+    `(let* ((a# (i32-vec-ref ia ,j)) (b# (i32-vec-ref ib ,j)) (a3# (fx* 3 a#)) (b3# (fx* 3 b#))
+            (ex# (f64- (f64-vec-ref ,p a3#) (f64-vec-ref ,p b3#)))
+            (ey# (f64- (f64-vec-ref ,p (fx+ a3# 1)) (f64-vec-ref ,p (fx+ b3# 1))))
+            (ez# (f64- (f64-vec-ref ,p (fx+ a3# 2)) (f64-vec-ref ,p (fx+ b3# 2))))
+            (n# (f64sqrt (f64+ (f64+ (f64* ex# ex#) (f64* ey# ey#)) (f64* ez# ez#)))) (inv# (f64/ 1.0 n#))
+            (gx# (f64* inv# ex#)) (gy# (f64* inv# ey#)) (gz# (f64* inv# ez#)))
+       (if (not (f64> n# 1.0e-90)) (sweeps ,s kind ia ib ic id w rest alpha ,p ,l (fx+ ,j 1) ,it)
+         (row-step ,s ,p ,l ,j ,it a# b# -1 -1 (f64- n# (f64-vec-ref rest ,j)) gx# gy# gz#
+           (f64* -1.0 gx#) (f64* -1.0 gy#) (f64* -1.0 gz#) 0.0 0.0 0.0 0.0 0.0 0.0))))
+  ;; Scalar signed-dihedral row with the analytic derivatives of dihedral-grad. A degenerate hinge has zero error
+  ;; and gradients, hence a zero multiplier update, so it moves to the next row.
+  (defmacro dihedral-row (s p l j it)
+    `(let* ((a# (i32-vec-ref ia ,j)) (b# (i32-vec-ref ib ,j)) (c# (i32-vec-ref ic ,j)) (d# (i32-vec-ref id ,j)) (ia# (fx* 3 a#)) (ib# (fx* 3 b#)) (ic# (fx* 3 c#)) (id# (fx* 3 d#))
+            (px# (f64-vec-ref ,p ia#)) (py# (f64-vec-ref ,p (fx+ ia# 1))) (pz# (f64-vec-ref ,p (fx+ ia# 2)))
+            (ex# (f64- (f64-vec-ref ,p ib#) px#)) (ey# (f64- (f64-vec-ref ,p (fx+ ib# 1)) py#))
+            (ez# (f64- (f64-vec-ref ,p (fx+ ib# 2)) pz#)) (ux# (f64- (f64-vec-ref ,p ic#) px#))
+            (uy# (f64- (f64-vec-ref ,p (fx+ ic# 1)) py#)) (uz# (f64- (f64-vec-ref ,p (fx+ ic# 2)) pz#))
+            (vx# (f64- (f64-vec-ref ,p id#) px#)) (vy# (f64- (f64-vec-ref ,p (fx+ id# 1)) py#))
+            (vz# (f64- (f64-vec-ref ,p (fx+ id# 2)) pz#))
+            (ax# (f64- (f64* ey# uz#) (f64* ez# uy#))) (ay# (f64- (f64* ez# ux#) (f64* ex# uz#)))
+            (az# (f64- (f64* ex# uy#) (f64* ey# ux#))) (bx# (f64- (f64* vy# ez#) (f64* vz# ey#)))
+            (by# (f64- (f64* vz# ex#) (f64* vx# ez#))) (bz# (f64- (f64* vx# ey#) (f64* vy# ex#)))
+            (a2# (f64+ (f64+ (f64* ax# ax#) (f64* ay# ay#)) (f64* az# az#)))
+            (b2# (f64+ (f64+ (f64* bx# bx#) (f64* by# by#)) (f64* bz# bz#)))
+            (l2# (f64+ (f64+ (f64* ex# ex#) (f64* ey# ey#)) (f64* ez# ez#)))
+            (n# (f64sqrt l2#)) (fa# (f64/ 1.0 (f64sqrt a2#))) (fb# (f64/ 1.0 (f64sqrt b2#))) (fl# (f64/ 1.0 n#))
+            (sx# (f64* fa# ax#)) (sy# (f64* fa# ay#)) (sz# (f64* fa# az#))
+            (tx# (f64* fb# bx#)) (ty# (f64* fb# by#)) (tz# (f64* fb# bz#))
+            (kc# (f64/ (f64- 0.0 n#) a2#)) (kd# (f64/ (f64- 0.0 n#) b2#))
+            (cx# (f64* kc# ax#)) (cy# (f64* kc# ay#)) (cz# (f64* kc# az#))
+            (dx# (f64* kd# bx#)) (dy# (f64* kd# by#)) (dz# (f64* kd# bz#))
+            (mu# (f64/ (f64- 0.0 (f64+ (f64+ (f64* ux# ex#) (f64* uy# ey#)) (f64* uz# ez#))) l2#))
+            (mv# (f64/ (f64- 0.0 (f64+ (f64+ (f64* vx# ex#) (f64* vy# ey#)) (f64* vz# ez#))) l2#))
+            (gx# (f64+ (f64* mu# cx#) (f64* mv# dx#))) (gy# (f64+ (f64* mu# cy#) (f64* mv# dy#)))
+            (gz# (f64+ (f64* mu# cz#) (f64* mv# dz#))))
+       (if (not (and (f64> l2# 1.0e-100) (f64> a2# 1.0e-100) (f64> b2# 1.0e-100)))
+         (sweeps ,s kind ia ib ic id w rest alpha ,p ,l (fx+ ,j 1) ,it)
+         (row-step ,s ,p ,l ,j ,it a# b# c# d#
+           (wrapped (f64- (hinge-atan2
+                         (f64+ (f64+ (f64* (f64* fl# ex#) (f64- (f64* sy# tz#) (f64* sz# ty#)))
+                                     (f64* (f64* fl# ey#) (f64- (f64* sz# tx#) (f64* sx# tz#))))
+                           (f64* (f64* fl# ez#) (f64- (f64* sx# ty#) (f64* sy# tx#))))
+                         (f64+ (f64+ (f64* sx# tx#) (f64* sy# ty#)) (f64* sz# tz#)))
+                   (f64-vec-ref rest ,j)))
+           (f64* -1.0 (f64+ gx# (f64+ cx# dx#))) (f64* -1.0 (f64+ gy# (f64+ cy# dy#))) (f64* -1.0 (f64+ gz# (f64+ cz# dz#)))
+           gx# gy# gz# cx# cy# cz# dx# dy# dz#))))
+
+  ;; Gauss-Seidel update through the generic XYZ gradients, for volume and Neo-Hookean rows.
+  (def- apply-constraint ((s Solve) (p !f64-vec) (l !f64-vec) (j i64) (it i64)) -> f64-vec
     (let* ((q (at (solve-cons s) j)) (w (solve-mass s)) (lambda0 (f64-vec-ref l j))
            (a (narrow (xpbdconstraint-a q))) (b (narrow (xpbdconstraint-b q))) (c (narrow (xpbdconstraint-c q)))
            (d (narrow (xpbdconstraint-d q))) (kind (xpbdconstraint-kind q))
-           (wa (weight w a)) (wb (weight w b)) (wc (weight w c)) (wd (weight w d))
-           (alpha (f64/ (xpbdconstraint-compliance q) dt2)))
+           (wa (weight w a)) (wb (weight w b)) (wc (weight w c)) (wd (weight w d)) (alpha (f64-vec-ref (solve-alpha s) j)))
       (bind (err ga gb gc gd) (gradients p kind a b c d (xpbdconstraint-rest q) (xpbdconstraint-basis q))
         (let* ((q2 (f64+ (f64+ (f64* wa (dot ga ga)) (f64* wb (dot gb gb)))
                      (f64+ (f64* wc (dot gc gc)) (f64* wd (dot gd gd)))))
                (dl (delta-lambda err q2 alpha lambda0)))
-          (if (f64= dl 0.0) (sweeps s p l (fx+ j 1) it dt2)
-            (sweeps s (displace (displace (displace (displace p a wa dl ga) b wb dl gb) c wc dl gc) d wd dl gd)
-              (f64-vec-set l j (f64+ lambda0 dl)) (fx+ j 1) it dt2))))))
+          (if (f64= dl 0.0) (sweep-on s p l (fx+ j 1) it)
+            (sweep-on s (displace (displace (displace (displace p a wa dl ga) b wb dl gb) c wc dl gc) d wd dl gd)
+              (f64-vec-set l j (f64+ lambda0 dl)) (fx+ j 1) it))))))
 
-  ;; Project points in the negative half-space onto the collider surface.
-  (def- planes ((p XYZ) (v f64-vec) (i i64)) -> XYZ
-    (if (fx= i (len v)) p
-      (let* ((n (xyz-at v i)) (d (f64- (f64-vec-ref v (fx+ i 3)) (dot n p))))
-        (planes (if (f64> d 0.0) (v+ p (scale (f64/ d (dot n n)) n)) p) v (fx+ i 4)))))
-  ;; Load XYZ from an absolute lane offset for four-lane collider rows.
-  (def- xyz-at ((v f64-vec) (i i64)) -> XYZ
-    (make-xyz (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1)) (f64-vec-ref v (fx+ i 2))))
-  ;; Sphere center has no normal; pick the deterministic +X direction at coincidence.
-  (def- spheres ((p XYZ) (v f64-vec) (i i64)) -> XYZ
-    (if (fx= i (len v)) p
-      (let* ((c (xyz-at v i)) (d (v- p c)) (n (f64sqrt (dot d d))) (radius (f64-vec-ref v (fx+ i 3))))
-        (spheres (if (f64< n radius)
-                    (v+ c (if (f64> n 1.0e-90) (scale (f64/ radius n) d) (make-xyz radius 0.0 0.0))) p)
-          v (fx+ i 4)))))
+  ;; Project a point out of every plane in order (rows are unit normal and offset), then store it.
+  (def- planes ((s Solve) (p !f64-vec) (i i64) (k i64) (x f64) (y f64) (z f64)) -> !f64-vec
+    (let ((v (solve-planes s)))
+      (if (fx>= k (len v)) (let ((j (fx* 3 i))) (f64-vec-set (f64-vec-set (f64-vec-set p j x) (fx+ j 1) y) (fx+ j 2) z))
+        (let* ((nx (f64-vec-ref v k)) (ny (f64-vec-ref v (fx+ k 1))) (nz (f64-vec-ref v (fx+ k 2)))
+               (d (f64- (f64-vec-ref v (fx+ k 3)) (f64+ (f64+ (f64* nx x) (f64* ny y)) (f64* nz z)))))
+          (if (f64> d 0.0)
+            (let ((f (f64/ d (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz)))))
+              (planes s p i (fx+ k 4) (f64+ x (f64* f nx)) (f64+ y (f64* f ny)) (f64+ z (f64* f nz))))
+            (planes s p i (fx+ k 4) x y z))))))
+  ;; Push a point out of every sphere in order, picking the deterministic +X direction at a center, then planes.
+  (def- spheres ((s Solve) (p !f64-vec) (i i64) (k i64) (x f64) (y f64) (z f64)) -> !f64-vec
+    (let ((v (solve-spheres s)))
+      (if (fx>= k (len v)) (planes s p i 0 x y z)
+        (let* ((cx (f64-vec-ref v k)) (cy (f64-vec-ref v (fx+ k 1))) (cz (f64-vec-ref v (fx+ k 2)))
+               (dx (f64- x cx)) (dy (f64- y cy)) (dz (f64- z cz)) (n (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+               (r (f64-vec-ref v (fx+ k 3))))
+          (cond ((not (f64< n r)) (spheres s p i (fx+ k 4) x y z))
+                ((f64> n 1.0e-90) (let ((f (f64/ r n))) (spheres s p i (fx+ k 4) (f64+ cx (f64* f dx)) (f64+ cy (f64* f dy)) (f64+ cz (f64* f dz)))))
+                (t (spheres s p i (fx+ k 4) (f64+ cx r) (f64+ cy 0.0) (f64+ cz 0.0))))))))
   ;; Revisit contacts after each constraint sweep; pins are not moved by colliders.
   (def- contacts ((s Solve) (p !f64-vec) (i i64) (n i64)) -> !f64-vec
     (cond
       ((fx= i n) p)
       ((f64= (f64-vec-ref (solve-mass s) i) 0.0) (contacts s p (fx+ i 1) n))
-      (t
-       (let* ((x (xyz p i)) (q (planes (spheres x (solve-spheres s) 0) (solve-planes s) 0)))
-         (contacts s (write-xyz p i q) (fx+ i 1) n)))))
-  ;; Run all sequential constraints, then rebuild contact constraints for each sweep.
-  (def- sweeps ((s Solve) (p !f64-vec) (l !f64-vec) (j i64) (it i64) (dt2 f64)) -> f64-vec
+      (t (let* ((j (fx* 3 i)) (x (f64-vec-ref p j)) (y (f64-vec-ref p (fx+ j 1))) (z (f64-vec-ref p (fx+ j 2))))
+           (contacts s (spheres s p i 0 x y z) (fx+ i 1) n)))))
+  ;; Run all sequential constraints, then rebuild contact constraints for each sweep. The flattened row fields
+  ;; are loop parameters, named as the row macros expect.
+  (def- sweeps ((s Solve) (kind &i32-vec) (ia &i32-vec) (ib &i32-vec) (ic &i32-vec) (id &i32-vec) (w &f64-vec)
+                (rest &f64-vec) (alpha &f64-vec) (p !f64-vec) (l !f64-vec) (j i64) (it i64)) -> f64-vec
     (cond ((fx= it 0) p)
-      ((fx= j (len (solve-cons s)))
+      ((fx>= j (len kind))
         (if (and (fx= (len (solve-planes s)) 0) (fx= (len (solve-spheres s)) 0))
-          (sweeps s p l 0 (fx- it 1) dt2)
-          (sweeps s (contacts s p 0 (len (solve-mass s))) l 0 (fx- it 1) dt2)))
-      (else (apply-constraint s p l j it dt2))))
+          (sweeps s kind ia ib ic id w rest alpha p l 0 (fx- it 1))
+          (sweeps s kind ia ib ic id w rest alpha (contacts s p 0 (len w)) l 0 (fx- it 1))))
+      (else (case (i32-vec-ref kind j)
+              ((0) (distance-row s p l j it)) ((1) (dihedral-row s p l j it)) (else (apply-constraint s p l j it))))))
+  ;; Continue the sweep from a row handled outside the scalar loop body.
+  (def- sweep-on ((s Solve) (p !f64-vec) (l !f64-vec) (j i64) (it i64)) -> f64-vec
+    (sweeps s (solve-kind s) (solve-ia s) (solve-ib s) (solve-ic s) (solve-id s) (solve-mass s) (solve-rest s) (solve-alpha s)
+      p l j it))
   ;; Apply external acceleration to predicted points, leaving pins in place.
-  (def- predict ((s Solve) (p f64-vec) (v f64-vec) (out !f64-vec) (i i64) (n i64) (kick XYZ)) -> !f64-vec
+  (def- predict ((s Solve) (p &f64-vec) (v &f64-vec) (out !f64-vec) (i i64) (n i64) (kx f64) (ky f64) (kz f64)) -> !f64-vec
     (if (fx= i n) out
-      (let* ((x (xyz p i)) (q (if (f64= (f64-vec-ref (solve-mass s) i) 0.0) x
-                  (v+ x (scale (solve-dt s) (v+ (xyz v i) kick))))))
-        (predict s p v (write-xyz out i q) (fx+ i 1) n kick))))
+      (let* ((j (fx* 3 i)) (dt (solve-dt s)) (x (f64-vec-ref p j)) (y (f64-vec-ref p (fx+ j 1))) (z (f64-vec-ref p (fx+ j 2))))
+        (predict s p v
+          (if (f64= (f64-vec-ref (solve-mass s) i) 0.0) (f64-vec-set (f64-vec-set (f64-vec-set out j x) (fx+ j 1) y) (fx+ j 2) z)
+            (f64-vec-set (f64-vec-set (f64-vec-set out j (f64+ x (f64* dt (f64+ (f64-vec-ref v j) kx))))
+                           (fx+ j 1) (f64+ y (f64* dt (f64+ (f64-vec-ref v (fx+ j 1)) ky))))
+              (fx+ j 2) (f64+ z (f64* dt (f64+ (f64-vec-ref v (fx+ j 2)) kz)))))
+          (fx+ i 1) n kx ky kz))))
   ;; Damping is per unit time; reconstruct velocity only after the final constraint projection.
-  (def- reconstruct ((s Solve) (p f64-vec) (q f64-vec) (out !f64-vec) (i i64) (n i64) (gain f64)) -> f64-vec
+  (def- reconstruct ((s Solve) (p &f64-vec) (q &f64-vec) (out !f64-vec) (i i64) (n i64) (gain f64)) -> f64-vec
     (cond
       ((fx= i n) out)
-      ((f64= (f64-vec-ref (solve-mass s) i) 0.0)
-       (reconstruct s p q out (fx+ i 1) n gain))
-      (t
-       (reconstruct s p q (write-xyz out i (scale gain (v- (xyz q i) (xyz p i)))) (fx+ i 1) n gain))))
+      ((f64= (f64-vec-ref (solve-mass s) i) 0.0) (reconstruct s p q out (fx+ i 1) n gain))
+      (t (let ((j (fx* 3 i)))
+           (reconstruct s p q (f64-vec-set (f64-vec-set (f64-vec-set out j (f64* gain (f64- (f64-vec-ref q j) (f64-vec-ref p j))))
+                                             (fx+ j 1) (f64* gain (f64- (f64-vec-ref q (fx+ j 1)) (f64-vec-ref p (fx+ j 1)))))
+                                (fx+ j 2) (f64* gain (f64- (f64-vec-ref q (fx+ j 2)) (f64-vec-ref p (fx+ j 2)))))
+             (fx+ i 1) n gain)))))
   ;; Reset multipliers at each new substep, not between projection iterations.
   (def- integrate ((s Solve) (p f64-vec) (v f64-vec) (left i64) (sub i64)) -> (r/Result (pair f64-vec f64-vec) str)
     (if (fx= left 0) (r/Ok (cons p v))
-      (let* ((dt (solve-dt s)) (n (len (solve-mass s))) (l (len p))
-             ((pred !f64-vec) (predict s p v (f64-vec-make l 0.0) 0 n (scale dt (xyz (solve-gravity s) 0))))
-             (q (sweeps s pred (f64-vec-make (len (solve-cons s)) 0.0) 0 (solve-iters s) (f64* dt dt)))
+      (let* ((dt (solve-dt s)) (n (len (solve-mass s))) (l (len p)) (g (solve-gravity s))
+             ((pred !f64-vec) (predict s p v (f64-vec-make l 0.0) 0 n (f64* dt (f64-vec-ref g 0)) (f64* dt (f64-vec-ref g 1))
+                                (f64* dt (f64-vec-ref g 2))))
+             (q (sweep-on s pred (f64-vec-make (len (solve-cons s)) 0.0) 0 (solve-iters s)))
              (u (reconstruct s p q (f64-vec-make l 0.0) 0 n (solve-damping s))))
         (if (and (scaled-buffer? q 0) (scaled-buffer? u 0))
           (if (fx= sub 1) (integrate s q u (fx- left 1) (solve-substeps s)) (integrate s q u left (fx- sub 1)))
           (r/Err "xpbd: integration left the supported numeric scale")))))
 
+  ;; Copy each validated row into per-field vectors no longer than the row list, dividing its compliance by the
+  ;; squared substep exactly as every sweep did, then build the solver state.
+  (def- flatten ((cs (vec XpbdConstraint)) (w f64-vec) (g f64-vec) (planes f64-vec) (spheres f64-vec) (dt f64) (gain f64)
+                 (s i64) (it i64) (j i64) (kind !i32-vec) (ia !i32-vec) (ib !i32-vec) (ic !i32-vec) (id !i32-vec)
+                 (rest !f64-vec) (alpha !f64-vec)) -> Solve
+    (if (fx>= j (len cs)) (make-solve cs w g planes spheres dt gain s it kind ia ib ic id rest alpha)
+      (let* ((q (at cs j)) (k (xpbdconstraint-kind q)))
+        (flatten cs w g planes spheres dt gain s it (fx+ j 1)
+          (i32-vec-set kind j (cond ((eq k 'distance) 0) ((eq k 'dihedral) 1) (t 2)))
+          (i32-vec-set ia j (narrow (xpbdconstraint-a q))) (i32-vec-set ib j (narrow (xpbdconstraint-b q)))
+          (i32-vec-set ic j (narrow (xpbdconstraint-c q))) (i32-vec-set id j (narrow (xpbdconstraint-d q)))
+          (f64-vec-set rest j (xpbdconstraint-rest q)) (f64-vec-set alpha j (f64/ (xpbdconstraint-compliance q) (f64* dt dt)))))))
   ;; Validate every record and index before a solver workspace is allocated.
   (def- (constraints? a) ((x (vec a)) (i i64) (n i64)) -> bool
     (or (fx= i (len x)) (and (constraint? (at x i) n) (constraints? x (fx+ i 1) n))))
@@ -292,7 +443,9 @@
               (let* ((dt (f64/ (xpbdconfig-dt c) (f64 s)))
                      (gain (f64/ 1.0 (f64* dt (f64+ 1.0 (f64* dt (xpbdconfig-damping c))))))
                      ((cs (vec XpbdConstraint)) (checked qs))
-                     (solver (make-solve cs w (xpbdconfig-gravity c) planes spheres dt gain s it)))
+                     (solver (flatten cs w (xpbdconfig-gravity c) planes spheres dt gain s it 0 (i32-vec-make q 0)
+                               (i32-vec-make q 0) (i32-vec-make q 0) (i32-vec-make q 0) (i32-vec-make q 0)
+                               (f64-vec-make q 0.0) (f64-vec-make q 0.0))))
                 (integrate solver p v (fx+ steps 0) s))
               (r/Err "xpbd: invalid state, constraint, iterations or work budget")))
           (r/Err "xpbd: invalid state extent, policy or configuration")))))

@@ -46,48 +46,86 @@
   (def- a-row ((tab Tab) (s i64)) -> f64-vec
     (cond ((fx= s 1) (at tab 0)) ((fx= s 2) (at tab 1)) ((fx= s 3) (at tab 2)) ((fx= s 4) (at tab 3)) (t (at tab 4))))
 
-  ;; Coefficient-weighted sum of lane i over the stage list (oldest first): sum_j c[j] K_j[i] in ascending j (the
-  ;; order of numpy's K^T c), skipping zero coefficients.
-  (def- comb-at ((ks (list f64-vec)) (c f64-vec) (i i64) (j i64) (acc f64)) -> f64
-    (if (or (null ks) (fx>= j (f64-vec-len c)))
-      acc
+  ;; Stage input lanes out[i] = y[i] + (sum_j c[j] K_j[i]) * h (scipy rk_step's y + dy, the sum in ascending j as
+  ;; numpy's K^T c forms it, zero coefficients skipped) as one loop over (lane i, stage j), with K_j at lanes
+  ;; j n .. j n + n - 1 of the flat stage workspace kf (n = len(y)). ok sums x - x over the outputs, so a lane that
+  ;; overflows returns the empty vector.
+  (def- stage-in ((kf &f64-vec) (c f64-vec) (y f64-vec) (h f64) (out !f64-vec) (i i64) (j i64) (acc f64) (ok f64)) -> f64-vec
+    (if (fx< j (f64-vec-len c))
       (let ((cj (f64-vec-ref c j)))
-        (comb-at (cdr ks) c i (fx+ j 1) (if (f64= cj 0.0) acc (f64+ acc (f64* cj (f64-vec-ref (car ks) i))))))))
+        (stage-in kf c y h out i (fx+ j 1)
+          (if (f64= cj 0.0) acc (f64+ acc (f64* cj (f64-vec-ref kf (fx+ (fx* j (f64-vec-len y)) i))))) ok))
+      (let* ((x (f64+ (f64-vec-ref y i) (f64* acc h))) (ok1 (f64+ ok (f64- x x))) (i1 (fx+ i 1)))
+        (cond
+          ((fx< i1 (f64-vec-len y)) (stage-in kf c y h (f64-vec-set out i x) i1 0 0.0 ok1))
+          ((f64= ok1 0.0) (f64-vec-set out i x))
+          (t (f64-vec-make 0 0.0))))))
 
-  ;; Stage input lanes out[i] = y[i] + (sum_j c[j] K_j[i]) * h (scipy rk_step's y + dy) for lanes i..n-1.
-  (def- stage-in ((ks (list f64-vec)) (c f64-vec) (y f64-vec) (h f64) (out !f64-vec) (i i64)) -> f64-vec
-    (if (fx>= i (f64-vec-len y))
-      out
-      (stage-in ks c y h (f64-vec-set out i (f64+ (f64-vec-ref y i) (f64* (comb-at ks c i 0 0.0) h))) (fx+ i 1))))
+  ;; Lane i of the embedded error estimate, (sum_j c[j] K_j[i]) * h over the flat stage workspace (comb order).
+  (def- err-lane ((kf f64-vec) (c f64-vec) (h f64) (i i64) (j i64) (p i64) (n i64) (acc f64)) -> f64
+    (if (fx< j (f64-vec-len c))
+      (let ((cj (f64-vec-ref c j)))
+        (err-lane kf c h i (fx+ j 1) (fx+ p n) n (if (f64= cj 0.0) acc (f64+ acc (f64* cj (f64-vec-ref kf p))))))
+      (f64* acc h)))
 
   ;; Lanes out[i] = (sum_j c[j] K_j[i]) * h (the embedded error estimate) for lanes i..n-1.
-  (def- comb-scaled ((ks (list f64-vec)) (c f64-vec) (h f64) (out !f64-vec) (i i64)) -> f64-vec
-    (if (fx>= i (f64-vec-len out))
-      out
-      (comb-scaled ks c h (f64-vec-set out i (f64* (comb-at ks c i 0 0.0) h)) (fx+ i 1))))
+  (def- comb-scaled ((kf f64-vec) (c f64-vec) (h f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out (comb-scaled kf c h (f64-vec-set out i (err-lane kf c h i 0 i n 0.0)) (fx+ i 1) n)))
 
-  ;; Evaluates stages s..5 (ks holds K0..K(s-1) oldest first), then y_new and the FSAL stage K6, with scalar lane
-  ;; loops (no per-stage vector temporaries). Returns Some (y-new . ks-all), or None when a stage state overflows
-  ;; (f is not called on it) or a stage value is unusable, plus the calls made.
-  (def- rk-stages ((f oc/OdeFn) (tab Tab) (tc f64) (y f64-vec) (h f64) (n i64) (s i64) (ks (list f64-vec)) (nfev i64))
-      -> (pair (res/Option (pair f64-vec (list f64-vec))) i64)
-    (if (fx> s 5)
-      (let ((y1 (stage-in ks (at tab 5) y h (f64-vec-make n 0.0) 0)))
-        (if (not (oc/vec-finite-p y1))
-          (cons (res/None) nfev)
-          (match (oc/call-rhs f (f64+ tc h) y1 n)
-            ((res/None) (cons (res/None) (fx+ nfev 1)))
-            ((res/Some k6) (cons (res/Some (cons y1 (append ks (list k6)))) (fx+ nfev 1))))))
-      (let ((ys (stage-in ks (a-row tab s) y h (f64-vec-make n 0.0) 0)))
-        (if (not (oc/vec-finite-p ys))
-          (cons (res/None) nfev)
-          (match (oc/call-rhs f (f64+ tc (f64* (f64-vec-ref (at tab 6) s) h)) ys n)
-            ((res/None) (cons (res/None) (fx+ nfev 1)))
-            ((res/Some k) (rk-stages f tab tc y h n (fx+ s 1) (append ks (list k)) (fx+ nfev 1))))))))
+  ;; Sum of squared ratios e[i] / (atol + rtol max(|y[i]|, |y1[i]|)) over lanes i..n-1 of the error estimate e (the
+  ;; lanes of comb-scaled), in exp.ode_core/err-norm's order and arithmetic (0 / 0 counts as 0), without forming e or
+  ;; the scale vector.
+  (def- err-sq ((kf f64-vec) (c f64-vec) (h f64) (y f64-vec) (y1 f64-vec) (rtol f64) (atol f64) (i i64) (n i64) (acc f64))
+      -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((e (err-lane kf c h i 0 i n 0.0))
+             (s (f64+ atol (f64* (oc/maxf (oc/absf (f64-vec-ref y i)) (oc/absf (f64-vec-ref y1 i))) rtol)))
+             (q (if (and (f64= e 0.0) (f64= s 0.0)) 0.0 (f64/ e s))))
+        (err-sq kf c h y y1 rtol atol (fx+ i 1) n (f64+ acc (f64* q q))))))
+
+  ;; Copies an n-lane stage value into the flat workspace at lane off, returning the empty vector unless every lane
+  ;; is finite (with the caller's length check, exp.ode_core/rhs-ok-p's test): ok sums x - x.
+  (def- put-stage ((kf !f64-vec) (k f64-vec) (off i64) (i i64) (n i64) (ok f64)) -> !f64-vec
+    (cond
+      ((fx< i n)
+       (let ((x (f64-vec-ref k i))) (put-stage (f64-vec-set kf (fx+ off i) x) k off (fx+ i 1) n (f64+ ok (f64- x x)))))
+      ((f64= ok 0.0) kf)
+      (t (f64-vec-make 0 0.0))))
+
+  ;; Evaluates stages s..5 (lanes 0 .. s n - 1 of kf hold K0..K(s-1)), then y_new and the FSAL stage K6, with scalar
+  ;; lane loops into one flat stage workspace. Returns Some #(y-new stages K6), or None when a stage state overflows
+  ;; (f is not called on it) or a stage value is unusable (exp.ode_core/call-rhs's test), plus the calls made.
+  (def- rk-stages ((f oc/OdeFn) (tab Tab) (tc f64) (y f64-vec) (h f64) (n i64) (s i64) (kf !f64-vec) (nfev i64))
+      -> (pair (res/Option (tuple f64-vec f64-vec f64-vec)) i64)
+    (let* ((last (fx> s 5)) (ys (stage-in kf (if last (at tab 5) (a-row tab s)) y h (f64-vec-make n 0.0) 0 0 0.0 0.0)))
+      (if (fx= (f64-vec-len ys) 0)
+        (cons (res/None) nfev)
+        (let ((k (f (if last (f64+ tc h) (f64+ tc (f64* (f64-vec-ref (at tab 6) s) h))) ys)))
+          (if (not (fx= (f64-vec-len k) n))
+            (cons (res/None) (fx+ nfev 1))
+            (let (((kf1 !f64-vec) (put-stage kf k (fx* (if last 6 s) n) 0 n 0.0)))
+              (cond
+                ((fx= (f64-vec-len kf1) 0) (cons (res/None) (fx+ nfev 1)))
+                (last (let (((out (tuple f64-vec f64-vec f64-vec)) (vec ys kf1 k))) (cons (res/Some out) (fx+ nfev 1))))
+                (t (rk-stages f tab tc y h n (fx+ s 1) kf1 (fx+ nfev 1))))))))))
+
+  ;; Stages K_j..K6 of the flat workspace as their own vectors, oldest first, for the dense-output combinations.
+  (def- stage-list ((kf f64-vec) (j i64) (n i64)) -> (list f64-vec)
+    (if (fx> j 6) nil (cons (put-stage (f64-vec-make n 0.0) (slice-stage kf j n) 0 0 n 0.0) (stage-list kf (fx+ j 1) n))))
+
+  ;; Lanes j n .. j n + n - 1 of the flat workspace as a fresh vector.
+  (def- slice-stage ((kf f64-vec) (j i64) (n i64)) -> f64-vec
+    (copy-lanes kf (fx* j n) (f64-vec-make n 0.0) 0 n))
+
+  ;; Copies n lanes of src from lane off into out.
+  (def- copy-lanes ((src f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (copy-lanes src off (f64-vec-set out i (f64-vec-ref src (fx+ off i))) (fx+ i 1) n)))
 
   ;; Shampine 4th-order dense output y_old + h * (Q0 x + Q1 x^2 + Q2 x^3 + Q3 x^4) with Q = K^T P.
-  (def- dense-eval ((tab Tab) (ks (list f64-vec)) (yold f64-vec) (h f64) (x f64) (n i64)) -> f64-vec
-    (let* ((q0 (oc/lincomb ks (at tab 8) 0 (f64-vec-make n 0.0)))
+  (def- dense-eval ((tab Tab) (kf f64-vec) (yold f64-vec) (h f64) (x f64) (n i64)) -> f64-vec
+    (let* ((ks (stage-list kf 0 n))
+           (q0 (oc/lincomb ks (at tab 8) 0 (f64-vec-make n 0.0)))
            (q1 (oc/lincomb ks (at tab 9) 0 (f64-vec-make n 0.0)))
            (q2 (oc/lincomb ks (at tab 10) 0 (f64-vec-make n 0.0)))
            (q3 (oc/lincomb ks (at tab 11) 0 (f64-vec-make n 0.0)))
@@ -98,7 +136,7 @@
       (f64-vec-axpy h acc (f64-vec-scale yold 1.0))))
 
   ;; Emits dense output rows for every t-eval lane from ti that lies at or before t-new (direction dir).
-  (def- emit-teval ((tab Tab) (te f64-vec) (ti i64) (told f64) (tnew f64) (dir f64) (ks (list f64-vec)) (yold f64-vec)
+  (def- emit-teval ((tab Tab) (te f64-vec) (ti i64) (told f64) (tnew f64) (dir f64) (ks f64-vec) (yold f64-vec)
                     (ynew f64-vec) (n i64) (rows (list f64-vec)) (nrows i64)) -> (tuple i64 (list f64-vec) i64)
     (if (or (fx>= ti (f64-vec-len te)) (f64> (f64* dir (f64- (f64-vec-ref te ti) tnew)) 0.0))
       (vec ti rows nrows)
@@ -108,8 +146,16 @@
         (emit-teval tab te (fx+ ti 1) told tnew dir ks yold ynew n (cons row rows) (fx+ nrows 1)))))
 
   ;; Error estimate h * sum_s E_s K_s.
-  (def- err-vec ((tab Tab) (ks (list f64-vec)) (h f64) (n i64)) -> f64-vec
-    (comb-scaled ks (at tab 7) h (f64-vec-make n 0.0) 0))
+  (def- err-vec ((tab Tab) (kf f64-vec) (h f64) (n i64)) -> f64-vec
+    (comb-scaled kf (at tab 7) h (f64-vec-make n 0.0) 0 n))
+
+  ;; exp.ode_core/err-norm of the error estimate against y and y1: err-sq's one pass when its sum lies in rms-norm's
+  ;; direct range (the same sqrt(ss) / sqrt(n)), otherwise err-norm on the materialized estimate.
+  (def- step-error ((tab Tab) (kf f64-vec) (h f64) (y f64-vec) (y1 f64-vec) (rtol f64) (atol f64)) -> f64
+    (let* ((n (f64-vec-len y)) (ss (err-sq kf (at tab 7) h y y1 rtol atol 0 n 0.0)))
+      (if (or (and (oc/finite-p ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
+        (f64/ (f64sqrt ss) (f64sqrt (f64 n)))
+        (oc/err-norm (err-vec tab kf h n) y y1 rtol atol))))
 
   ;; Step growth factor after an accepted step: scipy's min(10, 0.9 err^-1/5) when beta = 0 (a Newton fifth root),
   ;; otherwise the DOPRI5 PI rule 0.9 err^-(1/5 - 0.75 beta) errold^beta, clamped to [0.2, 10].
@@ -164,14 +210,14 @@
          (let* ((tn0 (f64+ tc (f64* habs dir)))
                 (tn (if (f64> (f64* dir (f64- tn0 t1)) 0.0) t1 tn0))
                 (h (f64- tn tc))
-                (sr (rk-stages f tab tc y h n 1 (list fy) nfev))
-                ((opt (res/Option (pair f64-vec (list f64-vec)))) (car sr)))
+                (sr (rk-stages f tab tc y h n 1 (put-stage (f64-vec-make (fx* 7 n) 0.0) fy 0 0 n 0.0) nfev))
+                ((opt (res/Option (tuple f64-vec f64-vec f64-vec))) (car sr)))
            (match opt
              ((res/None)
               (rk-loop f tab t1 dir opts te n (vec tc y fy (f64* (oc/absf h) 0.2) (at st 4) t)
                        (vec (fx+ (at ct 0) 1) nacc (fx+ nrej 1) (cdr sr) (at ct 4) nrows) rows ts))
              ((res/Some yk)
-              (rk-judge f tab t1 dir opts te n st ct rows ts tn h (car yk) (cdr yk) (cdr sr)))))))))
+              (rk-judge f tab t1 dir opts te n st ct rows ts tn h (at yk 0) (at yk 1) (at yk 2) (cdr sr)))))))))
 
   ;; True iff the k newest output rows are finite (a dense-output row can overflow even when the step is finite).
   (def- rows-finite-p ((rows (list f64-vec)) (k i64)) -> bool
@@ -184,9 +230,9 @@
   ;; rejects the step instead).
   (def- rk-judge ((f oc/OdeFn) (tab Tab) (t1 f64) (dir f64) (opts oc/OdeOpts) (te f64-vec) (n i64)
                   (st St) (ct Ct) (rows (list f64-vec)) (ts (list f64)) (tn f64) (h f64)
-                  (y1 f64-vec) (ks (list f64-vec)) (nfev i64)) -> oc/OdeResult
+                  (y1 f64-vec) (ks f64-vec) (k6 f64-vec) (nfev i64)) -> oc/OdeResult
     (let* ((tc (at st 0)) (y (at st 1)) (habs (oc/absf h)) (beta (oc/odeopts-beta opts))
-           (err (oc/err-norm (err-vec tab ks h n) y y1 (oc/odeopts-rtol opts) (oc/odeopts-atol opts)))
+           (err (step-error tab ks h y y1 (oc/odeopts-rtol opts) (oc/odeopts-atol opts)))
            (att (fx+ (at ct 0) 1)))
       (if (f64< err 1.0)
         (let* ((fac0 (accept-factor err (at st 4) beta))
@@ -201,7 +247,7 @@
                       (vec att (at ct 1) (fx+ (at ct 2) 1) nfev (at ct 4) (at ct 5)) rows ts))
             ((fx> (fx* (at em 2) n) (oc/ode-max-out))
              (pack rows ts (at ct 5) n 4 nfev (at ct 1) (at ct 2)))
-            (t (rk-loop f tab t1 dir opts te n (vec tn y1 (nth 6 ks) (f64* habs fac) (oc/maxf err 1.0e-4) nil)
+            (t (rk-loop f tab t1 dir opts te n (vec tn y1 k6 (f64* habs fac) (oc/maxf err 1.0e-4) nil)
                         (vec att (fx+ (at ct 1) 1) (at ct 2) nfev (at em 0) (at em 2)) (at em 1) ts1))))
         (rk-loop f tab t1 dir opts te n (vec tc y (at st 2) (f64* habs (reject-factor err beta)) (at st 4) t)
                  (vec att (at ct 1) (fx+ (at ct 2) 1) nfev (at ct 4) (at ct 5)) rows ts))))

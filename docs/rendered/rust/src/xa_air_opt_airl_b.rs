@@ -4342,7 +4342,15 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn),
 /// and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
-    xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(fn0))))))))
+    let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(fn0))));
+    let f1 = xa_air_opt_licm_fn(f0);
+    let caps1 = xa_air_fn_caps(f1);
+    let f2 = if ((!(al_eq(f1, f0))) && numberp(caps1) && (!((caps1 & 512) == 0))) {
+        xa_air_opt_l_fn_core(f1)
+    } else {
+        f1
+    };
+    xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(f2)))
 }
 
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
@@ -4396,15 +4404,28 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
     } else {
         cons(sp_blks, None)
     };
-    let sp_blks2 = head(sp2);
-    let sp2_nb = sp_blks2.len();
-    let sp2_grown = (!(sp2_nb == sp_nb));
-    let blkidx2 = if al_truthy(&(sp2_grown)) {
-        xa_air_opt_l_build_blkidx(sp_blks2, 0, sp2_nb, HashMap::new())
+    let sp_blks2a = head(sp2);
+    let sp2a_nb = sp_blks2a.len();
+    let sp2_grown = (!(sp2a_nb == sp_nb));
+    let blkidx2a = if al_truthy(&(sp2_grown)) {
+        xa_air_opt_l_build_blkidx(sp_blks2a, 0, sp2a_nb, HashMap::new())
     } else {
         blkidx1
     };
-    let valtbl2 = if al_truthy(&(sp2_grown)) {
+    let sp3 = if al_truthy(&(sp2_grown)) {
+        xa_air_opt_l_sb_pos_core(sp_blks2a, blkidx2a, None, has_hnd, has_hcase)
+    } else {
+        cons(sp_blks2a, None)
+    };
+    let sp_blks2 = head(sp3);
+    let sp2_nb = sp_blks2.len();
+    let sp3_grown = (!(sp2_nb == sp2a_nb));
+    let blkidx2 = if al_truthy(&(sp3_grown)) {
+        xa_air_opt_l_build_blkidx(sp_blks2, 0, sp2_nb, HashMap::new())
+    } else {
+        blkidx2a
+    };
+    let valtbl2 = if (al_truthy(&(sp2_grown)) || al_truthy(&(sp3_grown))) {
         {
             let vr2 = xa_air_opt_rebuild_vt_loop(sp_blks2, 0, sp2_nb, HashMap::new(), None, 0);
             if vr2.is_none() {
@@ -4416,12 +4437,16 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
     } else {
         valtbl1
     };
-    let tr0 = if (al_truthy(&(tail(sp))) || al_truthy(&(tail(sp2)))) {
+    let tr0 = if (al_truthy(&(tail(sp))) || al_truthy(&(tail(sp2))) || al_truthy(&(tail(sp3)))) {
         xa_air_opt_l_jump_thread_core_opt(sp_blks2, has_hcase)
     } else {
         cons(sp_blks2, None)
     };
-    let rr1 = (if (al_truthy(&(tail(sp))) || al_truthy(&(tail(sp2)))) { None } else { rr0 });
+    let rr1 = if (al_truthy(&(tail(sp))) || al_truthy(&(tail(sp2))) || al_truthy(&(tail(sp3)))) {
+        None
+    } else {
+        rr0
+    };
     let sc = if (sp2_nb <= 1) {
         vec![
             head(tr0),

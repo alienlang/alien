@@ -250,35 +250,123 @@
             (r/Err "sph: query outside grid or support")))
         (r/Err "sph: invalid grid or query"))))
 
-  ;; Count a checked row without taking a dependency on a boxed list length primitive.
-  (def- row-count ((xs (list i64)) (n i64)) -> i64
-    (if (null xs) n (row-count (cdr xs) (fx+ n 1))))
+  ;; Range code of the reachable stencil offsets on one axis: (lo + 1) | (hi + 1) << 2. In a 2h cell only the
+  ;; column on the near side of the cell middle can hold a point within h: the 2^-10 cell margin dwarfs the
+  ;; rounding of x / 2h over the validated 1e8 h extent, so a column left out holds no point within the radius.
+  (def- reach ((x f64) (w f64) (cell i64)) -> i64
+    (let ((f (f64- (f64/ x w) (f64 cell))))
+      (fx+ (if (f64> f 0.5009765625) 1 0) (if (f64< f 0.4990234375) 4 8))))
 
-  ;; Flatten one neighborhood into caller-owned packed storage.
-  (def- write-row ((xs (list i64)) (i i64) (ids !i32-vec)) -> !i32-vec
-    (if (null xs) ids (write-row (cdr xs) (fx+ i 1) (i32-vec-set ids i (car xs)))))
+  ;; Sum the candidates of the 3^d stencil buckets around one cell, the checks scan-cells debits for its rows.
+  (def- cell-cost ((o &i32-vec) (mask i64) (x i64) (y i64) (z i64) (dx i64) (dy i64) (dz i64) (top i64) (sum i64)) -> i64
+    (if (fx> dz top) sum
+      (let* ((b (bucket (fx+ x dx) (fx+ y dy) (fx+ z dz) mask)) (s (fx+ sum (fx- (i32-vec-ref o (fx+ b 1)) (i32-vec-ref o b)))))
+        (cond ((fx< dx 1) (cell-cost o mask x y z (fx+ dx 1) dy dz top s))
+              ((fx< dy 1) (cell-cost o mask x y z -1 (fx+ dy 1) dz top s))
+              (t (cell-cost o mask x y z -1 -1 (fx+ dz 1) top s))))))
 
-  ;; Rows were collected in reverse, so each is written at its recorded start.
-  (def- write-rows ((xs (list (list i64))) (off i32-vec) (i i64) (ids !i32-vec)) -> i32-vec
-    (if (null xs) ids (write-rows (cdr xs) off (fx- i 1) (write-row (car xs) (i32-vec-ref off i) ids))))
+  ;; Total the checks of every row. A row's debit depends only on its cell, so rows are visited in bucket order
+  ;; and each run of one cell is costed once; pz starts outside every validated cell coordinate.
+  (def- debits ((o &i32-vec) (c &i32-vec) (ids &i32-vec) (d i64) (mask i64) (s i64) (px i64) (py i64) (pz i64)
+                (each i64) (sum i64)) -> i64
+    (if (fx>= s (len ids)) sum
+      (let* ((b (fx* d (i32-vec-ref ids s))) (x (i32-vec-ref c b)) (y (i32-vec-ref c (fx+ b 1)))
+             (z (if (fx= d 3) (i32-vec-ref c (fx+ b 2)) 0)))
+        (if (and (fx= x px) (fx= y py) (fx= z pz)) (debits o c ids d mask (fx+ s 1) px py pz each (fx+ sum each))
+          (let ((e (cell-cost o mask x y z -1 -1 (if (fx= d 3) -1 0) (if (fx= d 3) 1 0) 0)))
+            (debits o c ids d mask (fx+ s 1) x y z e (fx+ sum e)))))))
 
-  ;; Stop before growing a graph past either the lane or traversal limit.
-  (def- graph-rows ((g SphGrid) (d i64) (rr f64) (i i64) (n i64) (used i64) (lanes i64) (checks i64)
-                   (rows (list (list i64))) (off !i32-vec)) -> (r/Result (pair i32-vec i32-vec) str)
-    (if (fx= i n)
-      (let* ((done (i32-vec-set off n used)) (ids (write-rows rows done (fx- n 1) (i32-vec-make used 0))))
-        (r/Ok (cons done ids)))
-      (bind (left hits) (scan-cells g d i rr 0 checks nil)
-        (let ((total (fx+ used (row-count hits 0))))
-          (if (and (fx>= left 0) (fx<= total lanes))
-            (graph-rows g d rr (fx+ i 1) n total lanes left (cons (reverse hits) rows) (i32-vec-set off i used))
-            (r/Err "sph: neighborhood budget exceeded"))))))
+  ;; Copy the points into bucket order so that span scans read contiguous lanes.
+  (def- sorted ((p &f64-vec) (ids &i32-vec) (d i64) (s i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= s n) out
+      (let* ((b (fx* d (i32-vec-ref ids s))) (a (fx* d s))
+             ((o !f64-vec) (f64-vec-set (f64-vec-set out a (f64-vec-ref p b)) (fx+ a 1) (f64-vec-ref p (fx+ b 1)))))
+        (sorted p ids d (fx+ s 1) n (if (fx= d 3) (f64-vec-set o (fx+ a 2) (f64-vec-ref p (fx+ b 2))) o)))))
 
-  ;; Build a complete checked CSR graph using the same radius predicate as public queries.
+  ;; Copy the written prefix of the row buffer.
+  (def- copy-ids ((src &i32-vec) (k i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= k n) dst (copy-ids src (fx+ k 1) n (i32-vec-set dst k (i32-vec-ref src k)))))
+
+  ;; Make room for one cell's candidates, doubling, but never past the most IDs an accepted graph can hold.
+  (def- room ((out !i32-vec) (used i64) (need i64) (most i64)) -> !i32-vec
+    (let* ((want (fx+ used need)) (goal (if (fx< want most) want most)))
+      (if (fx<= goal (len out)) out
+        (let ((twice (fx* 2 (len out))))
+          (copy-ids out 0 used (i32-vec-make (if (fx< goal twice) (if (fx< twice most) twice most) goal) -1))))))
+
+  ;; All 2D rows in one loop: lanes [q, e) of the bucket-ordered copy are the candidates of cell (cx, cy), which is
+  ;; offset (dx, dy) of row i's cell inside the axis ranges packed in r. A hit past the most IDs an accepted graph
+  ;; can hold can only exceed the lane budget, so it fails at once.
+  (def- csr2 ((g SphGrid) (sp &f64-vec) (c &i32-vec) (ids &i32-vec) (x f64) (y f64) (rr f64) (w f64) (cx i64) (cy i64)
+              (q i64) (e i64) (i i64) (r i64) (dx i64) (dy i64) (at i64) (most i64) (lanes i64) (off !i32-vec) (out !i32-vec))
+    -> (r/Result (pair i32-vec i32-vec) str)
+    (if (fx< q e)
+      (let* ((u (f64- x (f64-vec-ref sp q))) (v (f64- y (f64-vec-ref sp (fx+ q 1)))))
+        (if (f64> (f64+ (f64* u u) (f64* v v)) rr) (csr2 g sp c ids x y rr w cx cy (fx+ q 2) e i r dx dy at most lanes off out)
+          (let* ((j (i32-vec-ref ids (fxshr q 1))) (b (fx* 2 j)))
+            (cond ((not (and (fx= (i32-vec-ref c b) cx) (fx= (i32-vec-ref c (fx+ b 1)) cy)))
+                   (csr2 g sp c ids x y rr w cx cy (fx+ q 2) e i r dx dy at most lanes off out))
+                  ((fx< at (len out))
+                   (csr2 g sp c ids x y rr w cx cy (fx+ q 2) e i r dx dy (fx+ at 1) most lanes off (i32-vec-set out at j)))
+                  (t (r/Err "sph: neighborhood budget exceeded"))))))
+      (let* ((more-x (fx< dx (fx- (fxand (fxshr r 2) 3) 1))) (more-y (fx< dy (fx- (fxand (fxshr r 6) 3) 1)))
+             (next (if (or more-x more-y) i (fx+ i 1))))
+        (if (fx= next (fx- (len off) 1))
+          (r/Ok (cons (i32-vec-set off next at) (bytes-to-i32-vec (bytes-from-tvec out 0 at) 0 at)))
+          (let* ((p (sphgrid-points g)) (a (fx* 2 next))
+                 (code (if (fx= next i) r
+                         (fxor (reach (f64-vec-ref p a) w (i32-vec-ref c a))
+                           (fxor (fxshl (reach (f64-vec-ref p (fx+ a 1)) w (i32-vec-ref c (fx+ a 1))) 4) 1280))))
+                 (nx (cond (more-x (fx+ dx 1)) (t (fx- (fxand code 3) 1))))
+                 (ny (cond (more-x dy) (more-y (fx+ dy 1)) (t (fx- (fxand (fxshr code 4) 3) 1))))
+                 (kx (fx+ (i32-vec-ref c a) nx)) (ky (fx+ (i32-vec-ref c (fx+ a 1)) ny))
+                 (o (sphgrid-offsets g)) (bk (bucket kx ky 0 (fx- (len o) 2))) (k (i32-vec-ref o bk)) (ke (i32-vec-ref o (fx+ bk 1))))
+            (csr2 g sp c ids (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) rr w kx ky (fx* 2 k) (fx* 2 ke) next code nx ny at most lanes
+              (if (fx= next i) off (i32-vec-set off next at)) (room out at (fx- ke k) most)))))))
+
+  ;; The 3D form of csr2 over lanes q = 3k, with the summation order of in-radius? and the comparison of same-cell?.
+  (def- csr3 ((g SphGrid) (sp &f64-vec) (c &i32-vec) (ids &i32-vec) (x f64) (y f64) (z f64) (rr f64) (w f64) (cx i64)
+              (cy i64) (cz i64) (q i64) (e i64) (i i64) (r i64) (dx i64) (dy i64) (dz i64) (at i64) (most i64) (lanes i64)
+              (off !i32-vec) (out !i32-vec)) -> (r/Result (pair i32-vec i32-vec) str)
+    (if (fx< q e)
+      (let* ((u (f64- x (f64-vec-ref sp q))) (v (f64- y (f64-vec-ref sp (fx+ q 1)))) (t (f64- z (f64-vec-ref sp (fx+ q 2)))))
+        (if (f64> (f64+ (f64+ (f64* u u) (f64* v v)) (f64* t t)) rr)
+          (csr3 g sp c ids x y z rr w cx cy cz (fx+ q 3) e i r dx dy dz at most lanes off out)
+          (let* ((j (i32-vec-ref ids (fx/ q 3))) (b (fx* 3 j)))
+            (cond ((not (and (fx= (i32-vec-ref c b) cx) (fx= (i32-vec-ref c (fx+ b 1)) cy) (fx= (i32-vec-ref c (fx+ b 2)) cz)))
+                   (csr3 g sp c ids x y z rr w cx cy cz (fx+ q 3) e i r dx dy dz at most lanes off out))
+                  ((fx< at (len out))
+                   (csr3 g sp c ids x y z rr w cx cy cz (fx+ q 3) e i r dx dy dz (fx+ at 1) most lanes off (i32-vec-set out at j)))
+                  (else (r/Err "sph: neighborhood budget exceeded"))))))
+      (let* ((more-x (fx< dx (fx- (fxand (fxshr r 2) 3) 1))) (more-y (fx< dy (fx- (fxand (fxshr r 6) 3) 1)))
+             (more-z (fx< dz (fx- (fxand (fxshr r 10) 3) 1))) (next (if (or more-x more-y more-z) i (fx+ i 1))))
+        (if (fx= next (fx- (len off) 1))
+          (r/Ok (cons (i32-vec-set off next at) (bytes-to-i32-vec (bytes-from-tvec out 0 at) 0 at)))
+          (let* ((p (sphgrid-points g)) (a (fx* 3 next))
+                 (code (if (fx= next i) r
+                         (fxor (reach (f64-vec-ref p a) w (i32-vec-ref c a))
+                           (fxor (fxshl (reach (f64-vec-ref p (fx+ a 1)) w (i32-vec-ref c (fx+ a 1))) 4)
+                             (fxshl (reach (f64-vec-ref p (fx+ a 2)) w (i32-vec-ref c (fx+ a 2))) 8)))))
+                 (nx (if more-x (fx+ dx 1) (fx- (fxand code 3) 1)))
+                 (ny (cond (more-x dy) (more-y (fx+ dy 1)) (else (fx- (fxand (fxshr code 4) 3) 1))))
+                 (nz (cond ((or more-x more-y) dz) (more-z (fx+ dz 1)) (else (fx- (fxand (fxshr code 8) 3) 1))))
+                 (kx (fx+ (i32-vec-ref c a) nx)) (ky (fx+ (i32-vec-ref c (fx+ a 1)) ny)) (kz (fx+ (i32-vec-ref c (fx+ a 2)) nz))
+                 (o (sphgrid-offsets g)) (bk (bucket kx ky kz (fx- (len o) 2))) (k (i32-vec-ref o bk)) (ke (i32-vec-ref o (fx+ bk 1))))
+            (csr3 g sp c ids (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) (f64-vec-ref p (fx+ a 2)) rr w kx ky kz (fx* 3 k) (fx* 3 ke)
+              next code nx ny nz at most lanes (if (fx= next i) off (i32-vec-set off next at)) (room out at (fx- ke k) most)))))))
+
+  ;; Build a complete checked CSR graph using the same radius predicate and stencil order as public queries.
   (def (sph-neighbor-graph a) ((p f64-vec) (dim int) (h f64) (lim a)) -> (r/Result (pair i32-vec i32-vec) str)
     (match (sph-grid-build p dim h lim)
       ((r/Err err) (r/Err err))
       ((r/Ok g)
         (bind (lanes checks steps iters) (sph-budgets lim)
-          (let* ((n (len (sphgrid-ids g))) (d (fx/ (len p) n)))
-            (graph-rows g d (f64* h h) 0 n 0 lanes checks nil (i32-vec-make (fx+ n 1) 0))))))))
+          (let* ((n (len (sphgrid-ids g))) (d (fx/ (len p) n)) (mask (fx- (len (sphgrid-offsets g)) 2))
+                 (most (if (fx< lanes checks) lanes checks)) (start (fx* n (fx* 16 d))))
+            (if (fx> (debits (sphgrid-offsets g) (sphgrid-cells g) (sphgrid-ids g) d mask 0 1099511627776 0 0 0 0) checks)
+              (r/Err "sph: neighborhood budget exceeded")
+              (let* ((sp (sorted p (sphgrid-ids g) d 0 n (f64-vec-make (len p) 0.0))) (rr (f64* h h)) (w (f64* 2.0 h))
+                    ((off !i32-vec) (i32-vec-make (fx+ n 1) 0)) ((out !i32-vec) (i32-vec-make (if (fx< start most) start most) -1)))
+                (if (fx= d 2)
+                  (csr2 g sp (sphgrid-cells g) (sphgrid-ids g) 0.0 0.0 rr w 0 0 0 0 -1 0 0 0 0 most lanes off out)
+                  (csr3 g sp (sphgrid-cells g) (sphgrid-ids g) 0.0 0.0 0.0 rr w 0 0 0 0 0 -1 0 0 0 0 0 most lanes off out))))))))))

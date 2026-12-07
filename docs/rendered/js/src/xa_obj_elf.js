@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 96 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 105 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1089,6 +1089,119 @@ function xaObjElfFilterLocals(defs, gseen, acc) {
   }
 }
 
+/** True for a `func` symbol in .text that names a code entry (not a `.L*` block or private label). */
+function xaObjElfEntryFuncP(d) {
+  const nm = xaObjSymName(d);
+  return (
+    al_bool((xaObjElfSymType(xaObjSymKind(d)) === 2n)) &&
+    (
+      al_bool((xaObjElfSecShndx(xaObjSymSec(d)) === 1n)) &&
+      (stringp(nm) && al_bool((!((al_len(nm) >= 1n) && (al_at(nm, 0n) === 46n)))))
+    )
+  );
+}
+
+/** Offsets of the code-entry `func` symbols of `defs`, prepended to `acc`. */
+function xaObjElfFuncOffs(defs, acc) {
+  if ((defs === null)) {
+    return acc;
+  } else if (al_truthy(xaObjElfEntryFuncP(head(defs)))) {
+    return xaObjElfFuncOffs(tail(defs), cons(xaObjSymOff(head(defs)), acc));
+  } else {
+    return xaObjElfFuncOffs(tail(defs), acc);
+  }
+}
+
+/** Merge two ascending integer lists, dropping duplicates. */
+function xaObjElfMergeInts(a, b, acc) {
+  if ((a === null)) {
+    return xaRevPrepend(acc, b);
+  } else if ((b === null)) {
+    return xaRevPrepend(acc, a);
+  } else if ((head(a) < head(b))) {
+    return xaObjElfMergeInts(tail(a), b, cons(head(a), acc));
+  } else if ((head(a) > head(b))) {
+    return xaObjElfMergeInts(a, tail(b), cons(head(b), acc));
+  } else {
+    return xaObjElfMergeInts(tail(a), tail(b), cons(head(a), acc));
+  }
+}
+
+/** One pairwise merge pass over a list of ascending runs. */
+function xaObjElfMergeRuns(runs, acc) {
+  if ((runs === null)) {
+    return reverse(acc);
+  } else if ((tail(runs) === null)) {
+    return reverse(cons(head(runs), acc));
+  } else {
+    return xaObjElfMergeRuns(tail(tail(runs)), cons(xaObjElfMergeInts(head(runs), head(tail(runs)), null), acc));
+  }
+}
+
+/** Bottom-up merge sort of a run list down to one ascending run. */
+function xaObjElfSortRuns(runs) {
+  if ((runs === null)) {
+    return null;
+  } else if ((tail(runs) === null)) {
+    return head(runs);
+  } else {
+    return xaObjElfSortRuns(xaObjElfMergeRuns(runs, null));
+  }
+}
+
+/** Ascending, duplicate-free copy of the integer list `xs` (singleton runs merged bottom-up). */
+function xaObjElfSortInts(xs) {
+  return xaObjElfSortRuns(xaObjElfSingletons(xs, null));
+}
+
+/** The singleton runs `((x) ...)` of list `xs`. */
+function xaObjElfSingletons(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaObjElfSingletons(tail(xs), cons([head(xs)], acc));
+  }
+}
+
+/** Map each offset of ascending list `starts` to the next one, the last to `end`. */
+function xaObjElfNextMap(starts, end, m) {
+  if ((starts === null)) {
+    return m;
+  } else if ((tail(starts) === null)) {
+    return mapPut(m, head(starts), end);
+  } else {
+    return xaObjElfNextMap(tail(starts), end, mapPut(m, head(starts), head(tail(starts))));
+  }
+}
+
+/**
+ * `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
+ * extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
+ */
+function xaObjElfSizeFuncs(defs, nxt, acc) {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(defs);
+    const nx = (
+      (al_equal(xaObjSymSize(d), 0n) && al_truthy(xaObjElfEntryFuncP(d)))
+        ? (nxt.get(xaObjSymOff(d)) ?? null)
+        : null
+    );
+    return xaObjElfSizeFuncs(tail(defs), nxt, cons(
+      (
+        (numberp(nx) && (nx > xaObjSymOff(d)))
+          ? xaAppendFast(
+            [nth(0n, d), nth(1n, d), nth(2n, d), (nx - xaObjSymOff(d)), nth(4n, d)],
+            tail(tail(tail(tail(tail(d)))))
+          )
+          : d
+      ),
+      acc
+    ));
+  }
+}
+
 /**
  * Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
  * Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
@@ -1119,7 +1232,8 @@ function xaObjElfEmit(bundle) {
   const localM = xaObjElfIndexLocals(localDefs, textSz, dataSz, bssSz, new Map());
   const gseen = xaObjElfCheckGlobals(globalDefs, textSz, dataSz, bssSz, new Map());
   const __2 = xaObjElfCheckExts(extSyms, gseen);
-  const emitLocals = xaObjElfFilterLocals(localDefs, gseen, null);
+  const nxt = xaObjElfNextMap(xaObjElfSortInts(xaObjElfFuncOffs(localDefs, xaObjElfFuncOffs(globalDefs, null))), textSz, new Map());
+  const emitLocals = xaObjElfSizeFuncs(xaObjElfFilterLocals(localDefs, gseen, null), nxt, null);
   const strSt0 = [new Map(), 1n, [bytesByte(0n)], 1n, null];
   const sym0 = (() => {
     const __th_1 = [null, 0n, null];
@@ -1130,7 +1244,7 @@ function xaObjElfEmit(bundle) {
   })();
   const locR = xaObjElfEmitDefSymsBlk(emitLocals, 0n, sym0, strSt0);
   const firstGlobal = al_wrap((4n + xaListLen(emitLocals)));
-  const globR = xaObjElfEmitDefSymsBlk(globalDefs, 1n, head(locR), tail(locR));
+  const globR = xaObjElfEmitDefSymsBlk(xaObjElfSizeFuncs(globalDefs, nxt, null), 1n, head(locR), tail(locR));
   const extStart = al_wrap((firstGlobal + xaListLen(globalDefs)));
   const extR = xaObjElfEmitExtSymsBlk(extSyms, extStart, new Map(), head(globR), tail(globR));
   const extIdxM = nth(0n, extR);

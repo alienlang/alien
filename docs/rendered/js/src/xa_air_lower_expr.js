@@ -320,7 +320,7 @@ function xaAirLEvalCallControl(hd, hn, argc, args, env, fnSigs, inTail, wantMv, 
       const thnB = head(brt);
       const bre = xaAirLFreshBlk("els_", tail(brt));
       const elsB = head(bre);
-      const st1 = tail(bre);
+      const st1 = xaAirOptKbSpGuard(tst, env, thnB, tail(bre));
       return xaAirLEvalCond(
         tst,
         env,
@@ -1568,7 +1568,7 @@ function xaAirLContArgsNext(vres, fr, rem, st) {
   const cdata = nth(5n, fr);
   const lastVs = nth(6n, fr);
   if ((todo === null)) {
-    return xaAirLFinishArgs(ctag, cdata, xaAppendFast(reverse(done), lastVs), env, rem, st);
+    return xaAirOptKbSpCall(ctag, cdata, xaAppendFast(reverse(done), lastVs), env, rem, st);
   } else {
     return xaAirLEval(head(todo), env, null, 1n, cons([sym("args-next"), tail(todo), env, done, ctag, cdata, lastVs], rem), st);
   }
@@ -1747,7 +1747,7 @@ function xaAirLContCondVal(vres, fr, rem, st) {
   const env = nth(3n, fr);
   const rsym = ((xaListLen(fr) > 4n) ? nth(4n, fr) : null);
   const okind = ((xaListLen(fr) > 5n) ? nth(5n, fr) : null);
-  const rc = xaAirLEmit1("c", "b1", "h.null?", [[sym("var"), tv]], st);
+  const rc = xaAirLEmit1("c", "b1", "h.null?", [[sym("var"), tv]], xaAirOptKbSpNarrow(tv, tb, fb, st));
   const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(rc), fb, tb, tail(rc)), tail(rc));
   const rinfo = (((!(rsym === null)) && (!(okind === null))) ? [tb, rsym, tv, okind] : null);
   return xaAirLCont([sym("cond-done"), rinfo, true, true, env, env], rem, st1);
@@ -1762,7 +1762,7 @@ function xaAirLContCondNull(vres, fr, rem, st) {
   const env = nth(3n, fr);
   const rsym = ((xaListLen(fr) > 4n) ? nth(4n, fr) : null);
   const okind = ((xaListLen(fr) > 5n) ? nth(5n, fr) : null);
-  const rc = xaAirLEmit1("c", "b1", "h.null?", [[sym("var"), tv]], st);
+  const rc = xaAirLEmit1("c", "b1", "h.null?", [[sym("var"), tv]], xaAirOptKbSpNarrow(tv, fb, tb, st));
   const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(rc), tb, fb, tail(rc)), tail(rc));
   const rinfo = (((!(rsym === null)) && (!(okind === null))) ? [fb, rsym, tv, okind] : null);
   return xaAirLCont([sym("cond-done"), rinfo, true, true, env, env], rem, st1);
@@ -2748,6 +2748,8 @@ function xaAirLCont(vres, kstk, st) {
       return xaAirLContCatchEnd(vres, fr, rem, st);
     } else if (al_eq(tag, sym("ret-val-done"))) {
       return xaAirLContRetValDone(vres, rem, st);
+    } else if (al_eq(tag, sym("sp-call"))) {
+      return xaAirOptKbSpCallDone(vres, fr, rem, st);
     } else if (al_eq(tag, sym("plain-vec-p"))) {
       return xaAirLEmitPlainVecP(nth(1n, vres), nth(1n, fr), nth(2n, fr), rem, st);
     } else if (al_eq(tag, sym("raw-struct-p"))) {

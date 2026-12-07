@@ -531,21 +531,17 @@
   (def telemetry-init ((active-version i64)) -> ServeTelemetry
     (make-servetelemetry 0 0 0 0 0 0 0 active-version (pvec-empty) 512 0 0))
 
-  ;; Appends one non-negative latency sample (microseconds) into the bounded ring buffer.
-  (def- ring-push ((buf (pvec i64)) (cap i64) (head i64) (cnt i64)
-                   (sample i64)) -> (tuple (pvec i64) i64 i64)
-    (let ((s (if (fx< sample 0) 0 sample)))
-      (if (fx< cnt cap)
-        (vec (pvec-push buf s) (fxmod (fx+ head 1) cap) (fx+ cnt 1))
-        (vec (pvec-set buf head s) (fxmod (fx+ head 1) cap) cnt))))
-
-  ;; Inserts a list of latency samples into the ring buffer.
+  ;; Inserts a list of latency samples into the ring buffer without per-sample tuple allocations.
   (def- ring-push-all ((buf (pvec i64)) (cap i64) (head i64) (cnt i64)
                        (xs (list i64))) -> (tuple (pvec i64) i64 i64)
     (if (null xs)
       (vec buf head cnt)
-      (let ((st (ring-push buf cap head cnt (car xs))))
-        (ring-push-all (at st 0) cap (at st 1) (at st 2) (cdr xs)))))
+      (let* ((raw (car xs))
+             (s (if (fx< raw 0) 0 raw))
+             (nh (fxmod (fx+ head 1) cap)))
+        (if (fx< cnt cap)
+          (ring-push-all (pvec-push buf s) cap nh (fx+ cnt 1) (cdr xs))
+          (ring-push-all (pvec-set buf head s) cap nh cnt (cdr xs))))))
 
   ;; Emit a telemetry copy in constructor order, substituting only the named field overrides.
   (defmacro telemetry-copy (source &rest overrides)
