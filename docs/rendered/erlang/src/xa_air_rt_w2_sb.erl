@@ -29,6 +29,14 @@ xa_air_rt_w2s_concat(Parts) ->
 %% isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
 xa_air_rt_w2s_data() ->
     [
+        [
+            data,
+            "rt_vdso_clock_clo",
+            "raw",
+            [32, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        ],
+        [data, "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"],
+        [data, "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime"],
         [data, "rt_d_w2s_ok", "string", "ok"],
         [data, "rt_d_w2s_err", "string", "err"],
         [data, "rt_d_w2s_jit_comp", "string", "xa-jit-compile"],
