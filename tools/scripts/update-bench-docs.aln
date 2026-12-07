@@ -12,12 +12,13 @@
 ;;;   - bench/web/mvc/results.json
 ;;;   - bench/dw/results.json
 ;;;   - bench/ml/results_a100_infer.json
+;;;   - bench/ml/results_a100_multigpu.json
 ;;;   - bench/alien_os/{results,kvm_md_results,density_results}.json
 ;;;   - bench/crypto/results.json
 ;;;
-;;; Generates 130 self-contained publication-grade SVG charts (12 combined under
-;;; docs/assets/bench-*.svg + 118 responsive Light/Dark per-panel SVGs under
-;;; docs/assets/bench/) and updates 4 Markdown files (134 managed outputs total):
+;;; Generates 132 self-contained publication-grade SVG charts (12 combined under
+;;; docs/assets/bench-*.svg + 120 responsive Light/Dark per-panel SVGs under
+;;; docs/assets/bench/) and updates 4 Markdown files (136 managed outputs total):
 ;;;
 ;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
 ;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
@@ -450,7 +451,7 @@
         r
         (load-optional-inputs (cdr specs) (put acc (at sp 0) (cdr r)))))))
 
-;; Generates all 130 SVG charts (12 combined + 118 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
+;; Generates all 132 SVG charts (12 combined + 120 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
 (def- generate-all-artifacts (assets-dir results opt-maps)
   (let* ((verif (get opt-maps "verif"))
          (conc (get opt-maps "conc"))
@@ -570,8 +571,7 @@
                                (cons (sh/path-join root "README.md")
                                      (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
                                            "HIGHLIGHTS_CONC"
-                                           "HEADLINE_TABLE"
-                                           "ML_BENCH_SUMMARY"))
+                                           "HEADLINE_TABLE"))
                                (cons (sh/path-join root "docs/benchmarks.md")
                                      (list "STEADY_SUMMARY" "STEADY_TABLE"
                                            "CONCURRENCY_TABLE" "CONCURRENCY_SUMMARY"
@@ -614,6 +614,7 @@
                   (list "web-results" 'str nil nil "Path to AlienWeb benchmark results JSON (the default file is optional)")
                   (list "dw-results" 'str nil nil "Path to AlienDW benchmark results JSON (the default file is optional)")
                   (list "ml-a100-results" 'str nil nil "Path to Alien-ML A100 inference results JSON (the default file is optional)")
+                  (list "ml-multigpu-results" 'str nil nil "Path to Alien-ML 4xA100 multi-GPU results JSON (the default file is optional)")
                   (list "os-results" 'str nil nil "Path to AlienOS core benchmark results JSON (the default file is optional)")
                   (list "os-kvm-results" 'str nil nil "Path to AlienOS /dev/kvm benchmark results JSON (the default file is optional)")
                   (list "os-density-results" 'str nil nil "Path to AlienOS density benchmark results JSON (the default file is optional)")
@@ -658,6 +659,7 @@
                           (vec "web" "web-results" "bench/web/results.json" "Web results")
                           (vec "dw" "dw-results" "bench/dw/results.json" "DW results")
                           (vec "ml_a100" "ml-a100-results" "bench/ml/results_a100_infer.json" "A100 ML results")
+                          (vec "ml_multigpu" "ml-multigpu-results" "bench/ml/results_a100_multigpu.json" "A100 multi-GPU ML results")
                           (vec "os" "os-results" "bench/alien_os/results.json" "AlienOS results")
                           (vec "os_kvm" "os-kvm-results" "bench/alien_os/kvm_md_results.json" "AlienOS KVM results")
                           (vec "os_density" "os-density-results" "bench/alien_os/density_results.json" "AlienOS density results")
