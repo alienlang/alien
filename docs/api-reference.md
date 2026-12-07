@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **16 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the standard **`Option`/`Result` libraries** ([`lib/result.aln`](../lib/result.aln), [`lib/result_io.aln`](../lib/result_io.aln)), and opt-in packages in [`lib/`](../lib/SCRIPTING.md). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
+Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **15 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the standard **`Option`/`Result` libraries** ([`lib/result.aln`](../lib/result.aln), [`lib/result_io.aln`](../lib/result_io.aln)), and opt-in packages in [`lib/`](../lib/SCRIPTING.md). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
 
 ## Table of Contents
 
@@ -42,7 +42,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
 - [10. Zero-Libc Linux Syscalls, File Descriptors, `io_uring`, `mmap-file` & IPC](#10-zero-libc-linux-syscalls-file-descriptors-io_uring-mmap-file--ipc)
-- [11. Standard Pure Macro Library (`lib/macros.aln`, `16` Macros)](#11-standard-pure-macro-library-libmacrosaln-16-macros)
+- [11. Standard Pure Macro Library (`lib/macros.aln`, `15` Macros)](#11-standard-pure-macro-library-libmacrosaln-15-macros)
 - [12. Standard Option & Result Libraries (`lib/result.aln`, `lib/result_io.aln`)](#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
 - [13. Opt-in Package Tier (`lib/`)](#13-opt-in-package-tier-lib)
 
@@ -145,7 +145,7 @@ Wave-T18 Pillar A pattern heads and binding builtins (see [Language Guide: Recor
 | `if-match` | `(if-match pattern expr then [else])` | `pure` | One-pattern `match` with binders scoped over `then`. |
 | `when-match` | `(when-match pattern expr body ...)` | `pure` | `if-match` with a `nil` else. |
 
-The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-16-macros) `if-let` / `when-let` keep their behavior; the four builtins need no import and are reserved names.
+The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-15-macros) `if-let` / `when-let` keep their behavior; the four builtins need no import and are reserved names.
 
 ---
 
@@ -399,7 +399,7 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 |---|---|---|---|
 | [`f64`](../src/xa_air_rt_w1_num.aln#L805) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1306)). |
 | [`f64->int`](../src/xa_air_rt_w1_num.aln#L774) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
-| [`f64->str`](../src/xa_air_rt_w1_num.aln#L1077) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1914)). |
+| [`f64->str`](../src/xa_air_rt_w1_num.aln#L1077) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L2040)). |
 | [`f64p`](../src/xa_air_rt_w1_num.aln#L761) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
 | [`f64+`](../src/xa_air_lower.aln#L1859) | `(f64+ a b)` | `pure` | IEEE-754 addition. |
 | [`f64-`](../src/xa_air_lower.aln#L1860) | `(f64- a b)` | `pure` | IEEE-754 subtraction. |
@@ -415,18 +415,18 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f64-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L2884) | `(f64-vec-make n fill)` | `pure` | Allocate an `n`-lane `f64` vector with every lane `fill` (an `f64` keeps its exact bits, `-0.0` and NaN payloads included; an integer, BigInts included, converts like `f64-vec-set`). `0 <= n <= 33554432`; a zero fill is one `memset`. Raises `Expected integer` for a non-integer count, `Vector size out of range` past the cap, and `expected an f64 value` for a non-number fill. A literal count `N` infers `(f64-vec N)`; the result is a fresh `!f64-vec`. |
+| [`f64-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L2854) | `(f64-vec-make n fill)` | `pure` | Allocate an `n`-lane `f64` vector with every lane `fill` (an `f64` keeps its exact bits, `-0.0` and NaN payloads included; an integer, BigInts included, converts like `f64-vec-set`). `0 <= n <= 33554432`; a zero fill is one `memset`. Raises `Expected integer` for a non-integer count, `Vector size out of range` past the cap, and `expected an f64 value` for a non-number fill. A literal count `N` infers `(f64-vec N)`; the result is a fresh `!f64-vec`. |
 | [`f64-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L305) | `(f64-vec-from-list xs)` | `pure` | Build an `f64-vec` from a list of `f64` or integers (integers converted to `f64`). |
 | [`f64-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L290) | `(f64-vecp x)` | `pure` | `t` iff `x` is an `f64-vec` (distinct header subtag; prints `#<f64-vec:N>`, never a string). |
 | [`f64-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L296) | `(f64-vec-len v)` | `pure` | Number of `f64` lanes in `v`. |
 | [`f64-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L331) | `(f64-vec-ref v i)` | `pure` | Read lane `i` as `f64`. |
 | [`f64-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L360) | `(f64-vec-set v i val)` | `pure` | Functional update at lane `i` (`val` may be `f64` or integer; in-place FBIP on `!f64-vec`). |
-| [`f64-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L816) | `(f64-vec-dot a b)` | `pure` | 4×-unrolled AVX2+FMA3 dot product returning `f64` (no box when the result feeds `f64` arithmetic or an `f64-vec` lane). |
+| [`f64-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L813) | `(f64-vec-dot a b)` | `pure` | 4×-unrolled AVX2+FMA3 dot product returning `f64` (no box when the result feeds `f64` arithmetic or an `f64-vec` lane; the call never collects, so a caller keeps no GC frame for it). |
 | [`f64-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L698) | `(f64-vec-add a b)` | `pure` | Element-wise `a[i] + b[i]` returning a new `f64-vec`. |
 | [`f64-vec-mul`](../src/xa_air_rt_w1_data_pvec.aln#L748) | `(f64-vec-mul a b)` | `pure` | Element-wise `a[i] * b[i]` returning a new `f64-vec`. |
-| [`f64-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L800) | `(f64-vec-scale v s)` | `pure` | Scale every lane by `s` (**`s` must be `f64`**, not integer). |
-| [`f64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L656) | `(f64-vec-sum v)` | `pure` | Sum of all lanes returning `f64` (no box when the result feeds `f64` arithmetic or an `f64-vec` lane). |
-| [`f64-vec-axpy`](../src/xa_air_rt_w1_data_pvec.aln#L856) | `(f64-vec-axpy a x y)` | `pure` | Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; FBIP in-place in `-O2`). The result is always unique: a `!f64-vec` `y` is updated in place, and a shared `y` is never written (the result is a fresh vector), so the result can bind to a `!f64-vec`. |
+| [`f64-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L802) | `(f64-vec-scale v s)` | `pure` | Scale every lane by `s` (**`s` must be `f64`**, not integer; a computed or proven `f64` `s` is passed unboxed). |
+| [`f64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L656) | `(f64-vec-sum v)` | `pure` | Sum of all lanes returning `f64` (no box when the result feeds `f64` arithmetic or an `f64-vec` lane; the call never collects, so a caller keeps no GC frame for it). |
+| [`f64-vec-axpy`](../src/xa_air_rt_w1_data_pvec.aln#L855) | `(f64-vec-axpy a x y)` | `pure` | Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; a computed or proven `f64` `a` is passed unboxed; FBIP in-place in `-O2`). The result is always unique: a `!f64-vec` `y` is updated in place, and a shared `y` is never written (the result is a fresh vector), so the result can bind to a `!f64-vec`. |
 
 ### Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)
 
@@ -454,16 +454,16 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f32-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L937) | `(f32-vec-make n fill)` | `pure` | Allocate an `n`-lane IEEE `f32` vector initialized to `fill`. |
-| [`f32-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L984) | `(f32-vec-from-list xs)` | `pure` | Build an `f32-vec` from a list of `f64`/numeric values (narrowed to `f32`). |
-| [`f32-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L907) | `(f32-vecp x)` | `pure` | `t` iff `x` is an `f32-vec`. |
-| [`f32-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L913) | `(f32-vec-len v)` | `pure` | Number of `f32` lanes in `v`. |
-| [`f32-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1016) | `(f32-vec-ref v i)` | `pure` | Read lane `i` widened to `f64`. |
-| [`f32-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1045) | `(f32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!f32-vec`). |
-| [`f32-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L1368) | `(f32-vec-add a b)` | `pure` | Element-wise IEEE `f32` addition (`inf` on `f32` overflow). |
-| [`f32-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L1417) | `(f32-vec-scale v s)` | `pure` | Element-wise IEEE `f32` scaling (`inf` on `f32` overflow). |
-| [`f32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1439) | `(f32-vec-dot a b)` | `pure` | Dot product returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path (AVX2, scalar tail, SSE2 fallback). |
-| [`f32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1316) | `(f32-vec-sum v)` | `pure` | Sum returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path. |
+| [`f32-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L907) | `(f32-vec-make n fill)` | `pure` | Allocate an `n`-lane IEEE `f32` vector initialized to `fill`. |
+| [`f32-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L954) | `(f32-vec-from-list xs)` | `pure` | Build an `f32-vec` from a list of `f64`/numeric values (narrowed to `f32`). |
+| [`f32-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L877) | `(f32-vecp x)` | `pure` | `t` iff `x` is an `f32-vec`. |
+| [`f32-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L883) | `(f32-vec-len v)` | `pure` | Number of `f32` lanes in `v`. |
+| [`f32-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L986) | `(f32-vec-ref v i)` | `pure` | Read lane `i` widened to `f64`. |
+| [`f32-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1015) | `(f32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!f32-vec`). |
+| [`f32-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L1338) | `(f32-vec-add a b)` | `pure` | Element-wise IEEE `f32` addition (`inf` on `f32` overflow). |
+| [`f32-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L1387) | `(f32-vec-scale v s)` | `pure` | Element-wise IEEE `f32` scaling (`inf` on `f32` overflow). |
+| [`f32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1409) | `(f32-vec-dot a b)` | `pure` | Dot product returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path (AVX2, scalar tail, SSE2 fallback). |
+| [`f32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1286) | `(f32-vec-sum v)` | `pure` | Sum returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path. |
 
 ### `f32` Gather-Dot, Best-First Beam & Compact-Code Primitives (`12`)
 
@@ -483,11 +483,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 | [`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2649) | `(f32-vec-dot-batch q fl dim stride ids off cnt out)` | `pure` | `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`. |
 | [`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2678) | `(f32-vec-dot-rows q fl dim stride start cnt out)` | `pure` | As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`. |
 | [`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2704) | `(f32-vec-dot-at a ao b bo dim)` | `pure` | Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`. |
-| [`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2800) | `(f64-beam-reset s b k ccap)` | `pure` | Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots. |
-| [`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2815) | `(f64-beam-merge s ko ids io cnt b skip)` | `pure` | Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection. |
-| [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2832) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
-| [`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2846) | `(f64-beam-sort s b m)` | `pure` | Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search. |
-| [`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2951) | `(f32-beam-step s b q fl stride ids off cnt skip sl)` | `pure` | One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over). |
+| [`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2790) | `(f64-beam-reset s b k ccap)` | `pure` | Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots. |
+| [`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2805) | `(f64-beam-merge s ko ids io cnt b skip)` | `pure` | Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection. |
+| [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2822) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
+| [`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2836) | `(f64-beam-sort s b m)` | `pure` | Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search. |
+| [`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2941) | `(f32-beam-step s b q fl stride ids off cnt skip sl)` | `pure` | One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over). |
 | [`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L1856) | `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)` | `pure` | Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it. |
 | [`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1574) | `(f32-beam-search s b q fl stride g gb gs skip sl)` | `pure` | A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`. |
 | [`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1710) | `(u8-vec-hamming-rows q codes nb start cnt out)` | `pure` | `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`. |
@@ -497,29 +497,29 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`i32-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1494) | `(i32-vec-make n fill)` | `pure` | Allocate an `n`-lane signed 32-bit vector initialized to `fill`. |
-| [`i32-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1539) | `(i32-vec-from-list xs)` | `pure` | Build an `i32-vec` from a list of integers. |
-| [`i32-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L1464) | `(i32-vecp x)` | `pure` | `t` iff `x` is an `i32-vec`. |
-| [`i32-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L1470) | `(i32-vec-len v)` | `pure` | Number of `i32` lanes in `v`. |
-| [`i32-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1571) | `(i32-vec-ref v i)` | `pure` | Read lane `i` as a signed integer. |
-| [`i32-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1599) | `(i32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!i32-vec`). |
-| [`i32-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L1741) | `(i32-vec-add a b)` | `pure` | Element-wise addition **wrapping 32-bit lanes modulo `2^32`**. |
-| [`i32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1817) | `(i32-vec-dot a b)` | `pure` | Dot product returning an **exact arbitrary-precision integer**. |
-| [`i32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1709) | `(i32-vec-sum v)` | `pure` | Sum of all lanes returning an **exact arbitrary-precision integer**. |
+| [`i32-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1464) | `(i32-vec-make n fill)` | `pure` | Allocate an `n`-lane signed 32-bit vector initialized to `fill`. |
+| [`i32-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1509) | `(i32-vec-from-list xs)` | `pure` | Build an `i32-vec` from a list of integers. |
+| [`i32-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L1434) | `(i32-vecp x)` | `pure` | `t` iff `x` is an `i32-vec`. |
+| [`i32-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L1440) | `(i32-vec-len v)` | `pure` | Number of `i32` lanes in `v`. |
+| [`i32-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1541) | `(i32-vec-ref v i)` | `pure` | Read lane `i` as a signed integer. |
+| [`i32-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1569) | `(i32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!i32-vec`). |
+| [`i32-vec-add`](../src/xa_air_rt_w1_data_pvec.aln#L1711) | `(i32-vec-add a b)` | `pure` | Element-wise addition **wrapping 32-bit lanes modulo `2^32`**. |
+| [`i32-vec-dot`](../src/xa_air_rt_w1_data_pvec.aln#L1787) | `(i32-vec-dot a b)` | `pure` | Dot product returning an **exact arbitrary-precision integer**. |
+| [`i32-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1679) | `(i32-vec-sum v)` | `pure` | Sum of all lanes returning an **exact arbitrary-precision integer**. |
 
 ### Packed 32-Wide AVX2 `u8-vec` (`9`)
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1868) | `(u8-vec-make n fill)` | `pure` | Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`). |
-| [`u8-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1917) | `(u8-vec-from-list xs)` | `pure` | Build a `u8-vec` from a list of byte integers. |
-| [`u8-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L1839) | `(u8-vecp x)` | `pure` | `t` iff `x` is a `u8-vec`. |
-| [`u8-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L1845) | `(u8-vec-len v)` | `pure` | Number of bytes in `v`. |
-| [`u8-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1944) | `(u8-vec-ref v i)` | `pure` | Read unsigned byte (`0..255`) at index `i`. |
-| [`u8-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1977) | `(u8-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!u8-vec`). |
+| [`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1838) | `(u8-vec-make n fill)` | `pure` | Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`). |
+| [`u8-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1887) | `(u8-vec-from-list xs)` | `pure` | Build a `u8-vec` from a list of byte integers. |
+| [`u8-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L1809) | `(u8-vecp x)` | `pure` | `t` iff `x` is a `u8-vec`. |
+| [`u8-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L1815) | `(u8-vec-len v)` | `pure` | Number of bytes in `v`. |
+| [`u8-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1914) | `(u8-vec-ref v i)` | `pure` | Read unsigned byte (`0..255`) at index `i`. |
+| [`u8-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1947) | `(u8-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!u8-vec`). |
 | `u8-vec-copy-str` | `(u8-vec-copy-str v offset s)` | `pure` | Replace `len(s)` bytes at a nonnegative offset. Shared vectors are unchanged; an affine destination can be reused. The entire range must fit before any byte is written. |
-| [`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L2130) | `(u8-vec-find v byte start)` | `pure` | 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent. |
-| [`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L2117) | `(u8-vec-sum v)` | `pure` | Exact sum of all bytes in `v`. |
+| [`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L2100) | `(u8-vec-find v byte start)` | `pure` | 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent. |
+| [`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L2087) | `(u8-vec-sum v)` | `pure` | Exact sum of all bytes in `v`. |
 
 ### Vectorized Analytics, Filter, Scatter & Radix Kernels (`15`)
 
@@ -874,13 +874,13 @@ Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval
 
 ---
 
-## 11. Standard Pure Macro Library ([`lib/macros.aln`](../lib/macros.aln), `16` Macros)
+## 11. Standard Pure Macro Library ([`lib/macros.aln`](../lib/macros.aln), `15` Macros)
 
-[`lib/macros.aln`](../lib/macros.aln) provides 16 pure, hygienic control-flow, threading, error-propagation, nominal-typing, and monadic-composition macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
+[`lib/macros.aln`](../lib/macros.aln) provides 15 pure, hygienic control-flow, threading, error-propagation, and monadic-composition macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
 
 ```lisp
-(import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, let-result, newtype, do-with, ...
-(import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), (m/newtype ...), (m/do-with ...), etc.
+(import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, let-result, do-with, ...
+(import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), (m/do-with ...), etc.
 ```
 
 Compile with `--lib-dir lib`:
@@ -891,22 +891,21 @@ build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
 
 | Macro | Syntax | Semantics |
 |---|---|---|
-| [`when`](../lib/macros.aln#L326) | `(when cond body...)` | If `cond` is non-`nil`, evaluates `body...` in a `progn` and returns the last value; otherwise returns `nil`. |
-| [`unless`](../lib/macros.aln#L330) | `(unless cond body...)` | If `cond` is `nil`, evaluates `body...` in a `progn`; otherwise returns `nil`. |
-| [`if-let`](../lib/macros.aln#L335) | `(if-let (var expr) then [else])` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `then`, otherwise evaluates `else` (or `nil`). |
-| [`when-let`](../lib/macros.aln#L346) | `(when-let (var expr) body...)` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `body...`, otherwise returns `nil`. |
-| [`->`](../lib/macros.aln#L353) | `(-> x step1 step2 ...)` | Thread-first pipeline: inserts the running value as the **first** argument of each step (`step` may be a symbol `f` -> `(f acc)` or a call `(f a ...)` -> `(f acc a ...)`). |
-| [`doto`](../lib/macros.aln#L357) | `(doto expr step1 step2 ...)` | Evaluates `expr` once, threads its value as the first argument through each step for side effects/checks, and returns the original value of `expr`. |
-| [`let-ok`](../lib/macros.aln#L365) | `(let-ok ((v1 e1) (v2 e2) ...) body...)` | Short-circuiting result-unwrapping `let*`: accepts `(cons 'ok val)`, `(cons t val)`, or `(vec 'ok val)` and binds `val`; immediately returns `(cons 'err ...)`, `(cons nil ...)`, or `(vec 'err ...)` on error; raises an error on any other shape. |
-| [`cond-let`](../lib/macros.aln#L372) | `(cond-let (var expr body...) ... (else body...))` | Tries clauses in order; the first clause whose `expr` is non-`nil` binds `var` and evaluates `body...` (or returns the value if `body...` is empty). Optional `(else ...)` must be last. |
-| [`some->`](../lib/macros.aln#L376) | `(some-> x step1 step2 ...)` | Nil-short-circuiting thread-first pipeline: stops and returns `nil` as soon as `x` or any step evaluates to `nil`. |
-| [`as->`](../lib/macros.aln#L382) | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
-| [`cond->`](../lib/macros.aln#L394) | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
-| [`and-let*`](../lib/macros.aln#L411) | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
-| [`let-result`](../lib/macros.aln#L421) | `(let-result [(OkCtor ErrCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Result` ADTs. Defaults to `result/Ok` and `result/Err` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(OkCtor ErrCtor)` pair for custom/module-local `Result` types. Short-circuits and returns the matched `Err` value directly without re-invoking `ErrCtor`; requires a non-empty `body`. |
-| [`let-some`](../lib/macros.aln#L427) | `(let-some [(SomeCtor NoneCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Option` ADTs. Defaults to `result/Some` and `result/None` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(SomeCtor NoneCtor)` pair for custom/module-local `Option` types. Short-circuits and returns the matched `None` value directly without re-invoking `NoneCtor`; requires a non-empty `body`. |
-| [`newtype`](../lib/macros.aln#L433) | `(newtype Name BaseType [field])` or `(newtype (Name tp...) BaseType [field])` | Top-level macro expanding to a single-field nominal `(struct ... ((field BaseType)))` (default field `val`; unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` for `i64`/`f64`). Rejects field name `p` (collision with `<name>-p`), `_`, and invalid/duplicate type params. Inside `(module ...)`, write `(struct ...)` directly. |
-| [`do-with`](../lib/macros.aln#L454) | `(do-with bind-fn ((v1 e1) ...) body...)` | Haskell-style generic `do`-notation over any binary `bind-fn` (`option-and-then`, `result-and-then`, custom monads). Right-folds bindings into `(bind-fn e (lambda (v) ...))`, maps `_` discards to fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including on empty bindings). Requires a non-empty `body`. |
+| [`when`](../lib/macros.aln#L278) | `(when cond body...)` | If `cond` is non-`nil`, evaluates `body...` in a `progn` and returns the last value; otherwise returns `nil`. |
+| [`unless`](../lib/macros.aln#L282) | `(unless cond body...)` | If `cond` is `nil`, evaluates `body...` in a `progn`; otherwise returns `nil`. |
+| [`if-let`](../lib/macros.aln#L287) | `(if-let (var expr) then [else])` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `then`, otherwise evaluates `else` (or `nil`). |
+| [`when-let`](../lib/macros.aln#L298) | `(when-let (var expr) body...)` | Evaluates `expr` once; if non-`nil`, binds `var` and evaluates `body...`, otherwise returns `nil`. |
+| [`->`](../lib/macros.aln#L305) | `(-> x step1 step2 ...)` | Thread-first pipeline: inserts the running value as the **first** argument of each step (`step` may be a symbol `f` -> `(f acc)` or a call `(f a ...)` -> `(f acc a ...)`). |
+| [`doto`](../lib/macros.aln#L309) | `(doto expr step1 step2 ...)` | Evaluates `expr` once, threads its value as the first argument through each step for side effects/checks, and returns the original value of `expr`. |
+| [`let-ok`](../lib/macros.aln#L317) | `(let-ok ((v1 e1) (v2 e2) ...) body...)` | Short-circuiting result-unwrapping `let*`: accepts `(cons 'ok val)`, `(cons t val)`, or `(vec 'ok val)` and binds `val`; immediately returns `(cons 'err ...)`, `(cons nil ...)`, or `(vec 'err ...)` on error; raises an error on any other shape. |
+| [`cond-let`](../lib/macros.aln#L324) | `(cond-let (var expr body...) ... (else body...))` | Tries clauses in order; the first clause whose `expr` is non-`nil` binds `var` and evaluates `body...` (or returns the value if `body...` is empty). Optional `(else ...)` must be last. |
+| [`some->`](../lib/macros.aln#L328) | `(some-> x step1 step2 ...)` | Nil-short-circuiting thread-first pipeline: stops and returns `nil` as soon as `x` or any step evaluates to `nil`. |
+| [`as->`](../lib/macros.aln#L334) | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
+| [`cond->`](../lib/macros.aln#L346) | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
+| [`and-let*`](../lib/macros.aln#L363) | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
+| [`let-result`](../lib/macros.aln#L373) | `(let-result [(OkCtor ErrCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Result` ADTs. Defaults to `result/Ok` and `result/Err` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(OkCtor ErrCtor)` pair for custom/module-local `Result` types. Short-circuits and returns the matched `Err` value directly without re-invoking `ErrCtor`; requires a non-empty `body`. |
+| [`let-some`](../lib/macros.aln#L379) | `(let-some [(SomeCtor NoneCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Option` ADTs. Defaults to `result/Some` and `result/None` (from [`lib/result.aln`](../lib/result.aln)), or accepts an explicit leading `(SomeCtor NoneCtor)` pair for custom/module-local `Option` types. Short-circuits and returns the matched `None` value directly without re-invoking `NoneCtor`; requires a non-empty `body`. |
+| [`do-with`](../lib/macros.aln#L385) | `(do-with bind-fn ((v1 e1) ...) body...)` | Haskell-style generic `do`-notation over any binary `bind-fn` (`option-and-then`, `result-and-then`, custom monads). Right-folds bindings into `(bind-fn e (lambda (v) ...))`, maps `_` discards to fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including on empty bindings). Requires a non-empty `body`. |
 
 `let-result` and `let-some` treat `_` as an ordinary lexical binding, just like `let`. In `do-with`, `_` instead discards the payload. For macros with a binding name (such as `if-let`), avoid names already imported unqualified: module resolution runs before macro expansion and can qualify those names. Use `(import result :as r)` or a different local name.
 

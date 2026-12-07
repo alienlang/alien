@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 17 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([demo/0, al_toplevel/0]).
--export_type([scoremap/0, optscore/0, scorecard/0, parseout/0, jobreq/0, eventpayload/0, demoatom/0, demorow/0]).
+-export([demo/0]).
+-export_type([scoremap/0, optscore/0, scorecard/0, parseout/0, jobreq/0, eventpayload/0, demoatom/0, demorow/0, score/0]).
 
 %% Map associating string keys with 64-bit integer scores for lookup demos.
 -type scoremap() :: #{string() => integer()}.
@@ -26,6 +26,8 @@
 
 %% Strict top-level entry in the demo summary list.
 -type demorow() :: atom() | list(demoatom()).
+
+-opaque score() :: integer().
 
 %% Increments a number by 1; used as a bare-symbol step in some-> demos.
 % local
@@ -424,7 +426,7 @@ demo() ->
     K = as_to_(3, n, (n + 7), (n * 2), (100 - n)),
     L = cond_to_(10, (2 > 1), 5, (2 < 1), 99, true, fun dbl/1),
     M = and_let_star_((x(lookup_pos(Scores, "alpha")))(y(safe_half(x))), (x + y)),
-    Nt = score_val(make_score(42)),
+    Nt = 42,
     Lr = let_result((x(check_pos_res(7)))(y(check_pos_res((x + 3)))), result:ok((y * 2))),
     Ls = let_some((x(lookup_pos_opt(Scores, "alpha")))(y(result:some(5))), result:some((x + y))),
     Dw = do_with(
@@ -465,9 +467,6 @@ demo() ->
     R5 = ['card-label', al_at(Card, 0), boosted, Boosted, 'split-sum', SplitSum],
     R6 = demo_t18a(Scores),
     ['macros-ok', R1, R2, R3, R4, R5, R6].
-
-al_toplevel() ->
-    newtype(score, i64).
 
 %% Alien semantics helpers
 

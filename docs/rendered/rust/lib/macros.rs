@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15,7 +15,7 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 pub mod macros {
-    // export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
+    // export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, do-with
 
     /// Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists.
     // local
@@ -301,7 +301,7 @@ pub mod macros {
                 (
                     (string_find(low, "|", 0) >= 0) ||
                     (string_find(
-                        "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+                        "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/do-with|",
                         concat("|", concat(low, "|")),
                         0
                     ) < 0)
@@ -416,124 +416,6 @@ pub mod macros {
             } else {
                 vec![sym("let"), vec![b], vec![sym("if"), var, expand_and_let(rem, body), None]]
             }
-        }
-    }
-
-    /// Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
-    // local
-    fn valid_type_ident_p(s: Val) -> Val {
-        if al_truthy(&(valid_binder_p(s))) {
-            {
-                let low = string_downcase(s.to_string());
-                (
-                    (string_find(low, "|", 0) >= 0) ||
-                    (string_find(
-                        "|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
-                        concat("|", concat(low, "|")),
-                        0
-                    ) < 0)
-                )
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
-    // local
-    fn check_newtype_tparams(ps: Val, seen: Val) -> Val {
-        if ps.is_none() {
-            true
-        } else {
-            let tp = head(ps);
-            let low = if al_truthy(&(valid_type_ident_p(tp))) {
-                string_downcase(tp.to_string())
-            } else {
-                panic!("{}", concat("newtype: invalid type parameter ", format_sexp(tp)))
-            };
-            if al_truthy(&(member(low, seen))) {
-                panic!("{}", concat("newtype: duplicate type parameter ", format_sexp(tp)));
-            } else {
-                check_newtype_tparams(tail(ps), cons(low, seen))
-            }
-        }
-    }
-
-    /// Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params.
-    // local
-    fn check_newtype_hdr(hdr: Val) -> Val {
-        if symbolp(hdr) {
-            if al_truthy(&(valid_type_ident_p(hdr))) {
-                true
-            } else {
-                panic!("{}", concat("newtype: invalid type name ", format_sexp(hdr)));
-            }
-        } else if (pairp(hdr) && al_truthy(&(proper_list_p(hdr))) && al_truthy(&(valid_type_ident_p(head(hdr))))) {
-            if pairp(tail(hdr)) {
-                check_newtype_tparams(tail(hdr), vec![string_downcase(head(hdr).to_string())])
-            } else {
-                panic!("{}", concat("newtype: generic type header expects at least 1 type parameter ", format_sexp(hdr)));
-            }
-        } else {
-            panic!("{}", concat("newtype: invalid type header ", format_sexp(hdr)));
-        }
-    }
-
-    /// Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
-    // local
-    fn valid_type_sym_p(s: Val) -> Val {
-        if symbolp(s) {
-            {
-                let low = string_downcase(s.to_string());
-                let n = low.len();
-                if (n > 0) {
-                    if (!(low == "_")) {
-                        if (!(al_at(low, 0) == 47)) {
-                            if (!(al_at(low, (n - 1)) == 47)) {
-                                if (al_at(low, 0) == 33) {
-                                    if (n > 1) {
-                                        {
-                                            let base = (&low[1..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                                            let p = try_parse_lisp(base);
-                                            if (!(base == "_")) {
-                                                if (!(al_at(base, 0) == 47)) {
-                                                    if al_eq(al_at(p, 0), sym("ok")) {
-                                                        if (al_at(p, 1) == vec![string_to_symbol(base)]) {
-                                                            valid_sym_p(string_to_symbol(base))
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    valid_sym_p(s)
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
         }
     }
 
@@ -713,33 +595,6 @@ pub mod macros {
     pub fn let_some(arg1: Val, rest: Val) -> Val {
         let p = parse_adt_let(arg1, rest, "result/Some", "result/None", "let-some");
         expand_let_some(nth(2, p), nth(3, p), sym("o#"), 0, nth(0, p), nth(1, p))
-    }
-
-    /// Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
-    /// write (struct Name ((field BaseType))) directly since modules expand before user macros).
-    // macro
-    pub fn newtype(hdr: Val, base_type: Val, rest: Val) -> Val {
-        let _h = check_newtype_hdr(hdr);
-        let _t = if (al_truthy(&(valid_type_sym_p(base_type))) ||
-                (pairp(base_type) &&
-                    al_truthy(&(proper_list_p(base_type))) &&
-                    al_truthy(&(valid_type_sym_p(head(base_type)))) &&
-                    pairp(tail(base_type)))) {
-            true
-        } else {
-            panic!("{}", concat("newtype: invalid base type ", format_sexp(base_type)))
-        };
-        let field = (if rest.is_none() { sym("val") } else { (if (pairp(rest) && tail(rest).is_none()) { {
-            let f = head(rest);
-            if (al_truthy(&(valid_binder_p(f))) &&
-                (!(f.to_string() == "_")) &&
-                (!(string_downcase(f.to_string()) == "p"))) {
-                f
-            } else {
-                panic!("{}", concat("newtype: invalid field name ", format_sexp(f)));
-            }
-        } } else { panic!("{}", "newtype: expected (newtype Name BaseType [field-name])") }) });
-        vec![sym("struct"), hdr, vec![vec![field, base_type]]]
     }
 
     /// Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,

@@ -115,6 +115,7 @@
     (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
     (equal hn "return-val") (equal hn "values") (equal hn "future") (equal hn "map")
     (equal hn "->>") (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+    (equal hn "newtype")
     (and (>= (len hn) 5) (equal (sub hn 0 5) "__xa_"))
     (and (>= (len hn) 6) (equal (sub hn 0 6) "__xam_"))
     (and (>= (len hn) 7) (equal (sub hn 0 7) "xa-std-"))
@@ -2006,8 +2007,22 @@
                (out (xa-umac-prune-dead-helpers out1 hset)))
           (cons t (cons out (xa-umac-out-privmap hasm out0))))))))
 
-;; Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
+;; Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
+;; or `(nil . err-msg)`, with macro-generated newtype declarations desugared too.
 (def xa-expand-user-macros-try (forms0) (!try !jit)
+  (let ((dtry (xa-try (lambda () (xa-nt-desugar-forms forms0)))))
+    (if (not (equal (at dtry 0) 'ok))
+      (cons nil (if (stringp (at dtry 1)) (at dtry 1) (format-sexp (at dtry 1))))
+      (let ((r (xa-expand-user-macros-try-core (at dtry 1))))
+        (if (null (car r))
+          r
+          (let ((etry (xa-try (lambda () (xa-nt-desugar-forms (car (cdr r)))))))
+            (if (equal (at etry 0) 'ok)
+              (cons t (cons (at etry 1) (cdr (cdr r))))
+              (cons nil (if (stringp (at etry 1)) (at etry 1) (format-sexp (at etry 1)))))))))))
+
+;; Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
+(def xa-expand-user-macros-try-core (forms0) (!try !jit)
   (let ((htry (xa-try (lambda () (xa-umac-has-defmacro-p forms0)))))
     (cond
       ((not (equal (at htry 0) 'ok))
@@ -2048,14 +2063,14 @@
 ;; Expand user macros (field type names of sibling XIF metadata `ifm` recognized), raising a compile error on failure;
 ;; returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 (def xa-expand-user-macros-pm (forms0 allow-stash ifm) !jit
-  (let* ((forms1 forms0)
+  (let* ((forms1 (xa-nt-desugar-forms forms0))
          (spm nil))
     (if (null (xa-umac-has-defmacro-p forms1))
       (let ((_chkx (xa-umac-chk-no-xam-defs forms1)))
         (cons forms1 spm))
       (let ((r (xa-expand-user-macros-safe-opts forms1 allow-stash ifm)))
         (if (car r)
-          (cons (car (cdr r)) (if (null (cdr (cdr r))) spm (cdr (cdr r))))
+          (cons (xa-nt-desugar-forms (car (cdr r))) (if (null (cdr (cdr r))) spm (cdr (cdr r))))
           (error (cat "Macro expansion error: " (cdr r))))))))
 
 ;; Expand user macros after recognizing field type names supplied by sibling XIF metadata.

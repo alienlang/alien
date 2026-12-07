@@ -2586,7 +2586,7 @@ func xaAirPrepCmodHead(forms any, capsStr any, shk any, prof any, pure any, o2 a
 	strictTc := alEq(tcMode, alSym("strict"))
 	noTc := ((!alTruthy(strictTc)) && (!(tcMode == nil)))
 	cflags := xaCflagsWithMt(xaCflagsWithTc(cflags0, noTc, strictTc), mtOpts)
-	upm := func() any { if alTruthy(preP) { return alCons(forms, func() any { if alEq(preP, true) { return nil }; return preP }()) }; return xaExpandUserMacrosPm(forms, allowStash, nil) }()
+	upm := func() any { if alTruthy(preP) { return alCons(xaNtDesugarForms(forms), func() any { if alEq(preP, true) { return nil }; return preP }()) }; return xaExpandUserMacrosPm(forms, allowStash, nil) }()
 	uforms := alHead(upm)
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd)
@@ -2651,9 +2651,7 @@ func xaAirMtStdRoots(mtOpts any, mod any, stdRoots any) any {
 // strip and later steps here raise, so only a caller that falls back to the canonical order may defer.
 // !caps: (!jit !try)
 func xaAirPrepCmodTail(mod1c any, mres0 any, o2 any, preDone any, deferGtyp any) any {
-	mod1pre := func() any { if alTruthy(o2) { return xaO2PrecheckModWith(mod1c, mres0) }; return mod1c }()
-	mod1t := func() any { if alTruthy(o2) { return nth(0, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) }; return mod1pre }()
-	tr := xaInferTypesModCore(mod1t, (!alTruthy(preDone)), true, deferGtyp)
+	tr := xaNteStage(mod1c, mres0, o2, preDone, deferGtyp)
 	return alCons(xaTraceCacheRetcounts(alHead(tr)), alTail(tr))
 }
 

@@ -2325,11 +2325,12 @@ pub fn xae_sym_set_loop(stk: Vec<Val>, acc: XaeStrSet) -> XaeStrSet {
 /// compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
-    let forms = xae_t18c_erase_forms(xae_norm_f64_lits(forms0), None);
-    let _pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(forms, None, None));
-    let _nxam = (if al_truthy(&(xae_has_defmacro_p(forms))) { xae_mac_chk_no_xam(forms) } else { true });
-    let hasmac = xae_has_defmacro_p(forms);
-    let _pv0 = (if al_truthy(&(hasmac)) { xae_pvi_forms(forms) } else { xae_prevalidate(forms) });
+    let forms0a = xae_t18c_erase_forms(xae_norm_f64_lits(forms0), None);
+    let _pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(forms0a, None, None));
+    let _nxam = (if al_truthy(&(xae_has_defmacro_p(forms0a))) { xae_mac_chk_no_xam(forms0a) } else { true });
+    let hasmac = xae_has_defmacro_p(forms0a);
+    let _pv0 = (if al_truthy(&(hasmac)) { xae_pvi_forms(forms0a) } else { xae_prevalidate(forms0a) });
+    let forms = xae_t21a_desugar_forms(forms0a);
     let hasm = xae_mod_has_forms_p(forms);
     let mres = if al_truthy(&(hasm)) {
         xae_expand_modules_with_privs_u(forms)
@@ -2393,12 +2394,13 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     } else {
         true
     };
-    let expanded = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
+    let expanded_pre = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
         xae_mod_enforce_privs_loop(stripped, privmap, true, authcounts2, None)
     } else {
         expanded1
     };
-    let _pv1 = (if al_truthy(&(hasmac)) { xae_prevalidate(expanded) } else { true });
+    let _pv1 = (if al_truthy(&(hasmac)) { xae_prevalidate(expanded_pre) } else { true });
+    let expanded = (if al_truthy(&(hasmac)) { xae_t21a_desugar_forms(expanded_pre) } else { expanded_pre });
     let smap1 = xae_t15_prescan_assocs(expanded, xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv)));
     let _smv = xae_smv_program(expanded, smap1);
     let _tchk = xae_validate_top_types(expanded, smap1);

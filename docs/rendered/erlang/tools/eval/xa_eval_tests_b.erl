@@ -49,9 +49,12 @@ xae_run_suite_by_name(Nm) ->
                                                                                         true -> xae_test_t18b();
                                                                                         false -> case (Nm =:= "t21c") of
                                                                                             true -> xae_test_t21c();
-                                                                                            false -> case (Nm =:= "parity") of
-                                                                                                true -> xae_test_parity();
-                                                                                                false -> nil
+                                                                                            false -> case (Nm =:= "t21a") of
+                                                                                                true -> xae_test_t21a();
+                                                                                                false -> case (Nm =:= "parity") of
+                                                                                                    true -> xae_test_parity();
+                                                                                                    false -> nil
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -3004,6 +3007,7 @@ xae_run_self_test() ->
             "t18c",
             "t18b",
             "t21c",
+            "t21a",
             "parity"
         ],
         nil,

@@ -836,7 +836,10 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 		rem := alTail(forms)
 		if (pairp(f) && symbolp(alHead(f))) {
 			hn := alStr(alHead(f))
-			if (alEqual(hn, "defstruct") || alEqual(hn, "struct")) {
+			if alTruthy(xaNtCarrierP(f)) {
+				r := xaMacRwGenPreds(xaNtExpandDecl(f, stbl, acc), acc, stbl, gid, nil)
+				return xaMacTopNext(rem, stbl, alTail(r), alHead(r), acc, lim, cnt)
+			} else if (alEqual(hn, "defstruct") || alEqual(hn, "struct")) {
 				r := xaMacRwGenPreds(xaMacExpandDefstruct(f, stbl, acc), acc, stbl, gid, nil)
 				return xaMacTopNext(rem, stbl, alTail(r), alHead(r), acc, lim, cnt)
 			} else if alEqual(hn, "data") {
@@ -848,7 +851,8 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 				alEqual(hn, "__xa_mod_priv_meta") ||
 				alEqual(hn, "__xa_struct_meta") ||
 				alEqual(hn, "__xa_data_meta") ||
-				alEqual(hn, "__xa_type_meta")) {
+				alEqual(hn, "__xa_type_meta") ||
+				alEqual(hn, "__xa_newtype_meta")) {
 				return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 			} else if alEqual(hn, "__xa_mod_top") {
 				inner := nth(2, f)
@@ -967,6 +971,12 @@ func xaInternalOpNameP(hn any) any {
 		"__xa_par_vec",
 		"__xa_par_ref",
 		"__xa_ffi_cb",
+		"__xa_ntbase",
+		"__xa_ntu",
+		"__xa_ntb",
+		"__xa_ntwrap",
+		"__xa_ntunwrap",
+		"__xa_newtype_meta",
 	)
 }
 
@@ -2179,7 +2189,7 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any, allowStash
 			alEqual(hn, "struct") ||
 			alEqual(hn, "data") ||
 			alEqual(hn, "type"))) {
-		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
+		_dok := xaChkDeclLoop(xaChkPushList(xaNtDeclArgs(hn, args), nil))
 		return xaCheckInternalLoop(rem, allowStash)
 	} else if (alTruthy(istop) && alEqual(hn, "export")) {
 		return xaCheckInternalLoop(xaChkSymsOrExprs(args, nil, rem), allowStash)
@@ -2271,7 +2281,7 @@ func xaChkIntSymsLoop(stk any, allowStash any) any {
 				} else if alTruthy(xaChkBadOpHeadOpts(hn, allowStash)) {
 					panic(alCat("Forbidden internal compiler op in user code: ", alStr(hd)))
 				} else {
-					return xaChkIntSymsLoop(xaChkPushList(tl, rem), allowStash)
+					return xaChkIntSymsLoop(xaChkPushList(xaNtDeclArgs(hn, tl), rem), allowStash)
 				}
 			} else {
 				return xaChkIntSymsLoop(xaChkPushList(e, rem), allowStash)
@@ -3119,6 +3129,7 @@ func xaPureTopSkipP(hn any) any {
 		alEqual(hn, "__xa_struct_meta") ||
 		alEqual(hn, "__xa_data_meta") ||
 		alEqual(hn, "__xa_type_meta") ||
+		alEqual(hn, "__xa_newtype_meta") ||
 		alEqual(hn, "__xa_mod_priv_meta"))
 }
 

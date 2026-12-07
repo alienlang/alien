@@ -1831,7 +1831,9 @@ def xa_type_fbip_base_p(s):
 
 # Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix.
 def xa_type_is_unique_p(typ):
-    if (symbolp(typ) or stringp(typ)):
+    if al_truthy(xa_nt_ntu_p(typ)):
+        return True
+    elif (symbolp(typ) or stringp(typ)):
         s = (typ if stringp(typ) else str(typ))
         return (al_bool((al_len(s) > 0)) and al_equal(al_at(s, 0), 33))
     elif (pairp(typ) and symbolp(head(typ))):
@@ -1842,7 +1844,9 @@ def xa_type_is_unique_p(typ):
 
 # Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations.
 def xa_type_unique_base(typ):
-    if (symbolp(typ) or stringp(typ)):
+    if al_truthy(xa_nt_ntu_p(typ)):
+        return xa_type_unique_base(nth(2, typ))
+    elif (symbolp(typ) or stringp(typ)):
         s = (typ if stringp(typ) else str(typ))
         base = (string_downcase(al_sub(s, 1, al_len(s))) if (al_len(s) > 1) else "")
         if al_truthy(xa_type_fbip_base_p(base)):
@@ -2456,7 +2460,9 @@ def xa_is_type_expr_loop(stk, stbl, isstypes, tpset, allow_alltp, strict):
         expr = head(head(stk))
         intarg = tail(head(stk))
         rem = tail(stk)
-        if ((intarg is None) and al_truthy(xa_bor_type_p(expr))):
+        if ((intarg is None) and (al_truthy(xa_nt_ntu_p(expr)) or al_truthy(xa_nt_marker_p(expr)))):
+            return xa_is_type_expr_loop(cons(cons(nth(1, expr), None), rem), stbl, isstypes, tpset, allow_alltp, strict)
+        elif ((intarg is None) and al_truthy(xa_bor_type_p(expr))):
             return xa_is_type_expr_loop(cons(cons(xa_bor_erase(expr), None), rem), stbl, isstypes, tpset, allow_alltp, strict)
         elif symbolp(expr):
             s = string_downcase(str(expr))
@@ -2676,7 +2682,17 @@ def xa_norm_type_validate_app(expr, intarg, rem, stbl, isstypes, tpset, allow_al
     args = tail(expr)
     td = xa_lookup_tdecl_info(hs, stbl, isstypes)
     got = xa_list_len(args)
-    if al_truthy(xa_bor_type_p(expr)):
+    if al_equal(hs, "__xa_ntbase"):
+        return xa_norm_type_validate_core(cons(cons(head(args), None), rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+    elif (al_truthy(intarg) and al_truthy(xa_str_in(hs, "__xa_ntu", "__xa_ntb"))):
+        raise RuntimeError((
+    xa_bor_pos_msg()
+    if al_equal(hs, "__xa_ntb")
+    else "Type error: uniqueness annotation ! is only allowed at top level"
+))
+    elif al_truthy(xa_str_in(hs, "__xa_ntu", "__xa_ntb")):
+        return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+    elif al_truthy(xa_bor_type_p(expr)):
         _bb = (raise_err(xa_bor_pos_msg()) if al_truthy(intarg) else xa_bor_base(expr))
         return xa_norm_type_validate_core(cons(cons(xa_bor_erase(expr), None), rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
     elif al_truthy(xa_rec_type_p(expr)):
@@ -2914,6 +2930,12 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
         return 0
     elif (al_equal(typ, 0) or al_equal(typ, 1)):
         return typ
+    elif al_truthy(xa_nt_marker_p(typ)):
+        return xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
+    elif (al_truthy(xa_nt_ntu_p(typ)) or al_truthy(xa_nt_ntb_p(typ))):
+        return xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
+    elif (not (xa_nt_code_of_raw(typ, stbl) is None)):
+        return xa_nt_norm_code(typ, stbl)
     elif al_truthy(xa_bor_type_p(typ)):
         return xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
     elif (not (xa_vecn_parse(typ) is None)):
@@ -3036,6 +3058,8 @@ def xa_typ_name(typ):
         return "any"
     elif al_equal(typ, 1):
         return "i64"
+    elif al_truthy(xa_nt_code_p(typ)):
+        return xa_nt_code_name(typ)
     elif stringp(typ):
         if al_truthy(xa_sym_lit_p(typ)):
             return xa_sym_disp(typ)
@@ -3196,7 +3220,8 @@ def xa_typ_struct_nf(sname, mod):
 def xa_typ_all_f64_fields_loop(ftypes, cnt):
     if (ftypes is None):
         return (al_bool((cnt > 0)) and al_bool((cnt <= 6)))
-    elif al_equal(head(ftypes), "f64"):
+    elif (al_equal(head(ftypes), "f64") or
+        (al_truthy(xa_nt_code_p(head(ftypes))) and al_equal(xa_nt_code_cls(head(ftypes)), "f"))):
         if (cnt >= 6):
             return None
         else:
@@ -3246,7 +3271,9 @@ def xa_typ_struct_all_f64_p(st, mod):
 def xa_typ_all_i64_fields_loop(ftypes, cnt):
     if (ftypes is None):
         return (al_bool((cnt > 0)) and al_bool((cnt <= 6)))
-    elif (al_equal(head(ftypes), 1) or al_equal(head(ftypes), "i64")):
+    elif (al_equal(head(ftypes), 1) or
+        al_equal(head(ftypes), "i64") or
+        (al_truthy(xa_nt_code_p(head(ftypes))) and al_equal(xa_nt_code_cls(head(ftypes)), "i"))):
         if (cnt >= 6):
             return None
         else:

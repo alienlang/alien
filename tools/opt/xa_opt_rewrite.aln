@@ -950,6 +950,8 @@
                    (xao-collect-taint-decls-al (cdr forms)
                      (xao-taints-fields (str sn-sym) fields acc1 aliases tps raw)
                      aliases)))))
+            ((eq hd 'newtype)
+             (xao-collect-taint-decls-al (cdr forms) (xao-t21a-taint-newtype f acc aliases) aliases))
             ((eq hd 'data)
              (if (xao-proper-list-p (cddr f))
                (xao-collect-taint-decls-al (cdr forms)
@@ -1047,6 +1049,8 @@
                            (xao-shadow-struct-fields-uncertain sn extra
                              (xao-shadow-struct-fields sn (list (car fields)) m3)))))
                    (xao-collect-top-shadow (cdr forms) m4)))))
+            ((eq hd 'newtype)
+             (xao-collect-top-shadow (cdr forms) (xao-t21a-shadow-newtype f acc)))
             ((eq hd 'data)
              (let ((tn-sym (xao-type-hdr-name (cadr f))))
                (if (null tn-sym)

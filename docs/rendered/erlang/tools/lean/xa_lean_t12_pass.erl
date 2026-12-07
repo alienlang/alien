@@ -391,71 +391,81 @@ xal_t12_field_binder() ->
 % -spec xal_t12_rw_field_type(any(), #{any() => any()}, any()) -> list(any()).
 xal_t12_rw_field_type(Ty, Amap, Tmap) ->
     B = xal_t12_field_binder(),
+    NtHit = case al_truthy(xal_t21a_ntbase_p(Ty)) of
+        true -> nil;
+        false -> xal_t21a_field_ntref(Ty, Amap, B)
+    end,
     Serr = xal_t12_symtype_error(Ty),
     Al = xal_t12_lookup_alias(Ty, Amap, Tmap),
-    case (not (Serr =:= nil orelse Serr =:= [])) of
-        true -> al_vec([nil, Serr]);
-        false -> case ((not (Al =:= nil orelse Al =:= [])) andalso (al_car(Al) =:= symset)) of
-            true -> al_vec([
-                ok,
-                al_cdr(Al),
-                B,
-                [xal_t12_symset_fact(xal_t12_symset_members(xal_t12_symset_kind(al_cdr(Al))), B, nil)]
-            ]);
-            false -> case ((not (Al =:= nil orelse Al =:= [])) andalso (al_car(Al) =:= ctr)) of
-                true -> al_vec([
-                    nil,
-                    ("Lean verify error: refined container " ++ al_str(Ty) ++ " is only modelled at function parameter and return boundaries")
-                ]);
-                false -> case (not (Al =:= nil orelse Al =:= [])) of
-                    true -> R = xal_t12_resolve_refine(al_cdr(Al), Amap, Tmap, al_put(#{}, Ty, true), 32),
-                    case al_null(al_car(R)) of
-                        true -> al_vec([nil, al_cdr(R)]);
-                        false -> al_vec([ok, al_car(al_cdr(R)), al_car(al_cdr(al_cdr(Al))), al_cdr(al_cdr(R))])
-                    end;
-                    false -> case ((is_list(Ty) andalso Ty =/= []) andalso
-                        al_truthy(xal_proper_list_p(Ty)) andalso
-                        (xal_proper_list_len(Ty) =:= 2) andalso
-                        is_atom(al_car(Ty)) andalso
-                        (string:lowercase(al_str(al_car(Ty))) =:= "?") andalso
-                        (not al_null(xal_t12_lookup_alias(al_car(al_cdr(Ty)), Amap, Tmap))) andalso
-                        (al_car(xal_t12_lookup_alias(al_car(al_cdr(Ty)), Amap, Tmap)) =:= refine)) of
-                        true -> Inner = al_car(al_cdr(Ty)),
-                        Ial = xal_t12_lookup_alias(Inner, Amap, Tmap),
-                        R_1 = xal_t12_resolve_refine(al_cdr(Ial), Amap, Tmap, al_put(#{}, Inner, true), 32),
-                        case al_null(al_car(R_1)) of
-                            true -> al_vec([nil, al_cdr(R_1)]);
-                            false ->
-                                al_vec([
-                                    ok,
-                                    ['?', al_car(al_cdr(R_1))],
-                                    al_car(al_cdr(al_cdr(Ial))),
-                                    [['if', [null, al_car(al_cdr(al_cdr(Ial)))], true, xal_t12_conj(al_cdr(al_cdr(R_1)))]]
-                                ])
-                        end;
-                        false -> case (not al_null(xal_t12_symset_kind(Ty))) of
-                            true -> al_vec([ok, Ty, B, [xal_t12_symset_fact(xal_t12_symset_members(xal_t12_symset_kind(Ty)), B, nil)]]);
-                            false -> case (al_truthy(xal_t12_refine_form_p(Ty, Tmap)) andalso
-                                (not al_null(xal_t12_lookup_alias(al_car(Ty), Amap, Tmap))) andalso
-                                (al_car(xal_t12_lookup_alias(al_car(Ty), Amap, Tmap)) =:= refine)) of
-                                true -> al_vec([
-                                    nil,
-                                    ("Type error: inline refined field may not refine the refinement alias " ++ al_str(al_car(Ty)) ++ "; declare a named (type ...) chain instead")
-                                ]);
-                                false -> case (al_truthy(xal_t12_refine_form_p(Ty, Tmap)) andalso
-                                    (not al_null(xal_t12_refine_open_error(Ty)))) of
-                                    true -> al_vec([nil, xal_t12_refine_open_error(Ty)]);
-                                    false -> case al_truthy(xal_t12_refine_form_p(Ty, Tmap)) of
-                                        true -> R_2 = xal_t12_resolve_refine(Ty, Amap, Tmap, #{}, 32),
-                                        case al_null(al_car(R_2)) of
-                                            true -> al_vec([nil, al_cdr(R_2)]);
-                                            false -> al_vec([ok, al_car(al_cdr(R_2)), al_car(al_cdr(Ty)), al_cdr(al_cdr(R_2))])
-                                        end;
-                                        false -> case al_truthy(xal_t12_refine_zero_pred_p(Ty, Tmap)) of
-                                            true -> al_vec([nil, ("Type error: refined field declares a binder but no predicate: " ++ format_sexp(Ty))]);
-                                            false -> case (not al_null(xal_t18_check_field_ctr(Ty, Amap, Tmap))) of
-                                                true -> al_vec([nil, xal_t18_check_field_ctr(Ty, Amap, Tmap)]);
-                                                false -> al_vec([ok, Ty, nil, nil])
+    case al_truthy(xal_t21a_ntbase_p(Ty)) of
+        true -> xal_t21a_rw_ntbase(Ty, Amap, Tmap);
+        false -> case (not (NtHit =:= nil orelse NtHit =:= [])) of
+            true -> NtHit;
+            false -> case (not (Serr =:= nil orelse Serr =:= [])) of
+                true -> al_vec([nil, Serr]);
+                false -> case ((not (Al =:= nil orelse Al =:= [])) andalso (al_car(Al) =:= symset)) of
+                    true -> al_vec([
+                        ok,
+                        al_cdr(Al),
+                        B,
+                        [xal_t12_symset_fact(xal_t12_symset_members(xal_t12_symset_kind(al_cdr(Al))), B, nil)]
+                    ]);
+                    false -> case ((not (Al =:= nil orelse Al =:= [])) andalso (al_car(Al) =:= ctr)) of
+                        true -> al_vec([
+                            nil,
+                            ("Lean verify error: refined container " ++ al_str(Ty) ++ " is only modelled at function parameter and return boundaries")
+                        ]);
+                        false -> case (not (Al =:= nil orelse Al =:= [])) of
+                            true -> R = xal_t12_resolve_refine(al_cdr(Al), Amap, Tmap, al_put(#{}, Ty, true), 32),
+                            case al_null(al_car(R)) of
+                                true -> al_vec([nil, al_cdr(R)]);
+                                false -> al_vec([ok, al_car(al_cdr(R)), al_car(al_cdr(al_cdr(Al))), al_cdr(al_cdr(R))])
+                            end;
+                            false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+                                al_truthy(xal_proper_list_p(Ty)) andalso
+                                (xal_proper_list_len(Ty) =:= 2) andalso
+                                is_atom(al_car(Ty)) andalso
+                                (string:lowercase(al_str(al_car(Ty))) =:= "?") andalso
+                                (not al_null(xal_t12_lookup_alias(al_car(al_cdr(Ty)), Amap, Tmap))) andalso
+                                (al_car(xal_t12_lookup_alias(al_car(al_cdr(Ty)), Amap, Tmap)) =:= refine)) of
+                                true -> Inner = al_car(al_cdr(Ty)),
+                                Ial = xal_t12_lookup_alias(Inner, Amap, Tmap),
+                                R_1 = xal_t12_resolve_refine(al_cdr(Ial), Amap, Tmap, al_put(#{}, Inner, true), 32),
+                                case al_null(al_car(R_1)) of
+                                    true -> al_vec([nil, al_cdr(R_1)]);
+                                    false ->
+                                        al_vec([
+                                            ok,
+                                            ['?', al_car(al_cdr(R_1))],
+                                            al_car(al_cdr(al_cdr(Ial))),
+                                            [['if', [null, al_car(al_cdr(al_cdr(Ial)))], true, xal_t12_conj(al_cdr(al_cdr(R_1)))]]
+                                        ])
+                                end;
+                                false -> case (not al_null(xal_t12_symset_kind(Ty))) of
+                                    true -> al_vec([ok, Ty, B, [xal_t12_symset_fact(xal_t12_symset_members(xal_t12_symset_kind(Ty)), B, nil)]]);
+                                    false -> case (al_truthy(xal_t12_refine_form_p(Ty, Tmap)) andalso
+                                        (not al_null(xal_t12_lookup_alias(al_car(Ty), Amap, Tmap))) andalso
+                                        (al_car(xal_t12_lookup_alias(al_car(Ty), Amap, Tmap)) =:= refine)) of
+                                        true -> al_vec([
+                                            nil,
+                                            ("Type error: inline refined field may not refine the refinement alias " ++ al_str(al_car(Ty)) ++ "; declare a named (type ...) chain instead")
+                                        ]);
+                                        false -> case (al_truthy(xal_t12_refine_form_p(Ty, Tmap)) andalso
+                                            (not al_null(xal_t12_refine_open_error(Ty)))) of
+                                            true -> al_vec([nil, xal_t12_refine_open_error(Ty)]);
+                                            false -> case al_truthy(xal_t12_refine_form_p(Ty, Tmap)) of
+                                                true -> R_2 = xal_t12_resolve_refine(Ty, Amap, Tmap, #{}, 32),
+                                                case al_null(al_car(R_2)) of
+                                                    true -> al_vec([nil, al_cdr(R_2)]);
+                                                    false -> al_vec([ok, al_car(al_cdr(R_2)), al_car(al_cdr(Ty)), al_cdr(al_cdr(R_2))])
+                                                end;
+                                                false -> case al_truthy(xal_t12_refine_zero_pred_p(Ty, Tmap)) of
+                                                    true -> al_vec([nil, ("Type error: refined field declares a binder but no predicate: " ++ format_sexp(Ty))]);
+                                                    false -> case (not al_null(xal_t18_check_field_ctr(Ty, Amap, Tmap))) of
+                                                        true -> al_vec([nil, xal_t18_check_field_ctr(Ty, Amap, Tmap)]);
+                                                        false -> al_vec([ok, Ty, nil, nil])
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -2182,7 +2192,7 @@ xal_t12_desugar_forms(Forms) ->
                 true -> xal_t12_err(Pre);
                 false ->
                     xal_let_ok(
-                        (d1(xal_t12_pass_decls(Forms, Amap, Tmap, nil, #{}, #{})))(),
+                        (d1(xal_t12_pass_decls(Forms, xal_t21a_with_ntrefs(Forms, Amap, Tmap), Tmap, nil, #{}, #{})))(),
                         begin
                             Forms1 = al_at(d1, 0),
                             Srefs = al_at(d1, 1),
@@ -2514,7 +2524,14 @@ xal_t12_ctor_ref_names(Forms) ->
     case al_null(al_car(Ar)) of
         true -> #{};
         false ->
-            D1 = xal_t12_pass_decls(Forms, xal_t12_forward_aliases(Forms, al_cdr(Ar), 8), Tmap, nil, #{}, #{}),
+            D1 = xal_t12_pass_decls(
+                Forms,
+                xal_t21a_with_ntrefs(Forms, xal_t12_forward_aliases(Forms, al_cdr(Ar), 8), Tmap),
+                Tmap,
+                nil,
+                #{},
+                #{}
+            ),
             case al_null(al_car(D1)) of
                 true -> #{};
                 false -> xal_t12_keys_set(maps:keys(al_at(al_cdr(D1), 2)), #{})

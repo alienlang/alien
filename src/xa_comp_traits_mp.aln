@@ -952,7 +952,7 @@
       (xa-trmp-field-tys (cdr fs) tvs adt ctx
         (cons (cond
                 ((and (pairp f) (pairp (cdr f)) (or (null adt) (null (xa-trmp-field-ty-head-p (car f) ctx))))
-                 (xa-tr-exp-ty (nth 1 f) tvs ctx))
+                 (xa-tr-exp-ty (xa-nt-strip-marker (nth 1 f)) tvs ctx))
                 ((and (pairp f) (pairp (cdr f))) (xa-tr-exp-ty f tvs ctx))
                 ((and adt (symbolp f) (not (null f)) (or (xa-prim-type-name-p (string-downcase (str f)))
                    (xa-str-in-list-p (string-downcase (str f)) tvs) (xa-sb-has-p (cat "ty:" (string-downcase (str f))) ctx)))

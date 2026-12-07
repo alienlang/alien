@@ -3710,6 +3710,8 @@ function xaO2PreCheckCall(hn, args, argc, lex, rem, funs, globs, cspec, intop) {
     return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop);
   } else if ((!(xaSbHasP(hn, lex) === null))) {
     return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop);
+  } else if ((al_truthy(xaNtCastHeadP(hn)) && al_equal(argc, 2n))) {
+    return xaO2PreLoop(xaPushExprsWith(lex, rem, tail(args)), funs, globs, cspec, intop);
   } else if (al_truthy(xaO2PreSpecialCallP(hn, argc))) {
     return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop);
   } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -450,9 +450,20 @@ func xanT9cMtsFix(cands any, cur any, fuel any) any {
 	}
 }
 
-// Declared struct and data types this verifier models exactly, keyed by canonical name.
-func xanT9cMts(forms any) any {
-	cands := xanT9cMtsCands(forms, map[any]any{})
+// Adds the Wave-T21 newtypes over a modelled scalar (`xan-t21a-nominal-scalars`) as field-free candidates, so
+// `(impl (Trait UserId) ...)`, a struct field of such a type and the `dyn` ADT a `(pack-dyn Trait (make-port p))`
+// generates all resolve on the newtype's own nominal key.
+func xanT9cMtsAddNominal(ks any, cands any) any {
+	if (ks == nil) {
+		return cands
+	} else {
+		return xanT9cMtsAddNominal(alTail(ks), alPut(cands, alHead(ks), nil))
+	}
+}
+
+// Declared struct and data types (plus the nominal newtypes `nts`) this verifier models exactly, keyed by name.
+func xanT9cMts(forms any, nts any) any {
+	cands := xanT9cMtsAddNominal(mapKeys(nts), xanT9cMtsCands(forms, map[any]any{}))
 	ks := mapKeys(cands)
 	return xanT9cMtsFix(cands, xanT9cMtsSeed(ks, map[any]any{}), xanProperListLen(ks))
 }
@@ -4413,8 +4424,9 @@ func xanT9cPickTraits(forms any, want any, acc any) any {
 
 // Desugar Wave-T9C traits, impls, and constrained generics into ordinary verifiable functions, or fail closed.
 // It runs after module flattening and thread expansion, so every trait, impl, method and constrained generic
-// it sees already carries its module-qualified name and every threaded receiver is explicit.
-func xanT9cDesugar(forms0 any) any {
+// it sees already carries its module-qualified name and every threaded receiver is explicit. `nts` holds the newtypes
+// over a modelled scalar, which carry impls on their own nominal key.
+func xanT9cDesugar(forms0 any, nts any) any {
 	if (!alTruthy(xanT9cPresentP(forms0))) {
 		return alCons(true, forms0)
 	} else {
@@ -4426,7 +4438,7 @@ func xanT9cDesugar(forms0 any) any {
 				if (!(bad == nil)) {
 					return xanErrCat("Reserved Wave-T9C name is not allowed in source: ", bad)
 				} else {
-					mts := xanT9cMts(forms)
+					mts := xanT9cMts(forms, nts)
 					sops := xanT9cSops(forms, map[any]any{})
 					return xanLetOk(
 						c(
@@ -4552,15 +4564,17 @@ func xanPrepareForms(rawForms0 any) any {
 // Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`).
 func xanPrepareForms1(rawForms0 any) any {
 	structForms := xanNormStructForms(rawForms0, nil)
+	nts := xanT21aNominalScalars(structForms)
 	return xanLetOk(
-		t18f(xanT18aDesugar(structForms))(
+		t21af(xanT21aDesugar(structForms))(
+			t18f(xanT18aDesugar(t21af)),
 			nforms(func() any { if alTruthy(xanMnormNeededP(t18f, nil)) { return xanMnormEval(t18f, nil) }; return alCons(true, t18f) }()),
 			flat(xanFlattenModules(nforms)),
 			threaded(xanExpandThreadForms(flat)),
-			t21f(func() any { if alTruthy(xat21HasDynP([]any{threaded})) { return xanT21DynDesugar(threaded, nforms, xanT18bComputeReach(threaded)) }; return alCons(true, threaded) }()),
+			t21f(func() any { if alTruthy(xat21HasDynP([]any{threaded})) { return xanT21DynDesugar(threaded, nforms, xanT18bComputeReach(threaded), nts) }; return alCons(true, threaded) }()),
 			t18bf(xanT18bDesugar(t21f)),
 			t15f(xanT15Desugar(t18bf)),
-			forms(xanT9cDesugar(t15f)),
+			forms(xanT9cDesugar(t15f, nts)),
 			tav(xanCollectTypeArities(forms, map[any]any{}, map[any]any{}, nil, map[any]any{})),
 			rr(xanT12CollectRefines(alAt(tav, 2), alAt(tav, 0), alAt(tav, 1), map[any]any{})),
 			rawmap(xanT12InheritRefines(alAt(tav, 2), xanT12MaxRefDepth(), alTail(rr), alHead(rr))),

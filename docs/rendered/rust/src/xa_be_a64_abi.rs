@@ -334,7 +334,13 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                     (rt_name == "rt_b_string_length") ||
                     (
                         (rt_name == "rt_b_bytes_skip_ws") ||
-                        ((rt_name == "rt_arena_unwind_to") || (rt_name == "rt_b_recv_deadline"))
+                        (
+                            (rt_name == "rt_arena_unwind_to") ||
+                            (
+                                (rt_name == "rt_b_recv_deadline") ||
+                                ((rt_name == "rt_b_f64_vec_sum_u") || (rt_name == "rt_b_f64_vec_dot_u"))
+                            )
+                        )
                     )
                 )
             }
@@ -747,6 +753,8 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
                 3
             } else if (rt_name == "rt_jit_invoke_tramp") {
                 7
+            } else if (rt_name == "rt_b_f64_vec_axpy_u") {
+                2
             } else {
                 -1
             }
@@ -757,7 +765,8 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
             } else if ((rt_name == "rt_b_shm_ring_attach") ||
                 (rt_name == "rt_b_slice_to_string") ||
                 (rt_name == "rt_b_slice_to_symbol") ||
-                (rt_name == "rt_b_string_downcase")) {
+                (rt_name == "rt_b_string_downcase") ||
+                (rt_name == "rt_b_f64_vec_scale_u")) {
                 1
             } else if ((rt_name == "rt_b_bytes_scan_atom") ||
                 (rt_name == "rt_b_map_get_sym_raw") ||
@@ -794,6 +803,8 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
                 (rt_name == "rt_b_i32_vec_from_list") ||
                 (rt_name == "rt_b_i64_vec_from_list")) {
                 1
+            } else if (rt_name == "rt_fbip_f64_vec_axpy_u") {
+                2
             } else if (rt_name == "rt_sha256_blocks_shani") {
                 3
             } else {

@@ -2600,6 +2600,8 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
               } else if (al_equal(hn, "__xa_setq")) {
                 const s1 = (pairp(tail(args)) ? cons(cons(nth(1n, args), bnd), rem) : rem);
                 return xaFncapScanLoop(s1, funs, xaFncapStUniqBit(st, 4n), effctx);
+              } else if ((al_truthy(xaNtCastHeadP(hn)) && pairp(tail(args)))) {
+                return xaFncapScanLoop(cons(cons(nth(1n, args), bnd), rem), funs, st, effctx);
               } else if (al_equal(hn, "__xa_uniq")) {
                 const s1 = (pairp(tail(args)) ? cons(cons(nth(1n, args), bnd), rem) : rem);
                 const b1 = ((pairp(args) && (!(head(args) === null))) ? 1n : 0n);

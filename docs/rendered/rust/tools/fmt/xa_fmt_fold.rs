@@ -1072,6 +1072,10 @@ pub fn xaf_collect_scope_defs(items: Val, topdefs: Val, mcnts: Val) -> Val {
                     xaf_add_struct_form_defs(sn, hdr_nd, tail(tail(xs)), topdefs)
                 };
                 xaf_collect_scope_defs(tail(items), t2, mcnts)
+            } else if ((hn == "newtype") && pairp(tail(xs))) {
+                let sn = xaf_type_hdr_name(xaf_item_node(head(tail(xs))));
+                let t2 = (if sn.is_none() { topdefs } else { xaf_t21a_add_newtype_defs(sn, tail(tail(xs)), topdefs) });
+                xaf_collect_scope_defs(tail(items), t2, mcnts)
             } else if ((hn == "data") && pairp(tail(xs))) {
                 let dn = xaf_type_hdr_name(xaf_item_node(head(tail(xs))));
                 let t1 = if dn.is_none() {
@@ -1119,7 +1123,6 @@ pub fn xaf_macros_exports_list() -> XafStrlist {
         "and-let*",
         "let-result",
         "let-some",
-        "newtype",
         "do-with"
     ]
 }
@@ -4358,6 +4361,17 @@ pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
                                     (None, nd)
                                 } else {
                                     xaf_xform_data_form(nd, items, bound, flags)
+                                }
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        110 => {
+                            if (hn == "newtype") {
+                                if al_truthy(&(xaf_decl_shadowed_p(hn, bound))) {
+                                    (None, nd)
+                                } else {
+                                    xaf_t21a_xform_newtype(nd, items, bound, flags)
                                 }
                             } else {
                                 xaf_xform_call_default(nd, items, bound, flags)

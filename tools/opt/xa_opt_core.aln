@@ -891,7 +891,7 @@
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "module")
+      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype") (equal hn "module")
       (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
@@ -1127,7 +1127,7 @@
                (t
                 (let ((hn (string-downcase (str (car f)))))
                   (cond
-                    ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data")
+                    ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype")
                          (equal hn "type") (equal hn "import") (equal hn "export"))
                      nil)
                     ((and (equal hn "module") (pairp (cdr f)))
@@ -1185,7 +1185,7 @@
         (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
         (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
         (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-        (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data")
+        (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype")
         (equal hn "module") (equal hn "import") (equal hn "export") (equal hn "law")
         (equal hn "bidi-law") (equal hn "verify-theorem") (equal hn "requires")
         (equal hn "ensures") (equal hn "decreases") (equal hn "setq") (equal hn "defvar")

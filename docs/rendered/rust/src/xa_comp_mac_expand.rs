@@ -690,7 +690,10 @@ pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim:
         let rem = tail(forms);
         if (pairp(f) && symbolp(head(f))) {
             let hn = head(f).to_string();
-            if ((hn == "defstruct") || (hn == "struct")) {
+            if al_truthy(&(xa_nt_carrier_p(f))) {
+                let r = xa_mac_rw_gen_preds(xa_nt_expand_decl(f, stbl, acc), acc, stbl, gid, None);
+                xa_mac_top_next(rem, stbl, tail(r), head(r), acc, lim, cnt)
+            } else if ((hn == "defstruct") || (hn == "struct")) {
                 let r = xa_mac_rw_gen_preds(xa_mac_expand_defstruct(f, stbl, acc), acc, stbl, gid, None);
                 xa_mac_top_next(rem, stbl, tail(r), head(r), acc, lim, cnt)
             } else if (hn == "data") {
@@ -702,7 +705,8 @@ pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim:
                 (hn == "__xa_mod_priv_meta") ||
                 (hn == "__xa_struct_meta") ||
                 (hn == "__xa_data_meta") ||
-                (hn == "__xa_type_meta")) {
+                (hn == "__xa_type_meta") ||
+                (hn == "__xa_newtype_meta")) {
                 xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             } else if (hn == "__xa_mod_top") {
                 let inner = nth(2, f);
@@ -813,7 +817,13 @@ pub fn xa_internal_op_name_p(hn: Val) -> Val {
         "__xa_future",
         "__xa_par_vec",
         "__xa_par_ref",
-        "__xa_ffi_cb"
+        "__xa_ffi_cb",
+        "__xa_ntbase",
+        "__xa_ntu",
+        "__xa_ntb",
+        "__xa_ntwrap",
+        "__xa_ntunwrap",
+        "__xa_newtype_meta"
     )
 }
 
@@ -2021,7 +2031,7 @@ pub fn xa_chk_internal_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val,
         }
     } else if (al_truthy(&(istop)) &&
         ((hn == "defstruct") || (hn == "struct") || (hn == "data") || (hn == "type"))) {
-        let _dok = xa_chk_decl_loop(xa_chk_push_list(args, None));
+        let _dok = xa_chk_decl_loop(xa_chk_push_list(xa_nt_decl_args(hn, args), None));
         xa_check_internal_loop(rem, allow_stash)
     } else if (al_truthy(&(istop)) && (hn == "export")) {
         xa_check_internal_loop(xa_chk_syms_or_exprs(args, None, rem), allow_stash)
@@ -2110,7 +2120,7 @@ pub fn xa_chk_int_syms_loop(stk: Val, allow_stash: Val) -> Val {
                 } else if al_truthy(&(xa_chk_bad_op_head_opts(hn, allow_stash))) {
                     panic!("{}", concat("Forbidden internal compiler op in user code: ", hd.to_string()));
                 } else {
-                    xa_chk_int_syms_loop(xa_chk_push_list(tl, rem), allow_stash)
+                    xa_chk_int_syms_loop(xa_chk_push_list(xa_nt_decl_args(hn, tl), rem), allow_stash)
                 }
             } else {
                 xa_chk_int_syms_loop(xa_chk_push_list(e, rem), allow_stash)
@@ -2921,7 +2931,10 @@ pub fn xa_pure_top_skip_p(hn: Val) -> Val {
                                     (hn == "type") ||
                                     (
                                         (hn == "__xa_struct_meta") ||
-                                        ((hn == "__xa_data_meta") || ((hn == "__xa_type_meta") || (hn == "__xa_mod_priv_meta")))
+                                        (
+                                            (hn == "__xa_data_meta") ||
+                                            ((hn == "__xa_type_meta") || ((hn == "__xa_newtype_meta") || (hn == "__xa_mod_priv_meta")))
+                                        )
                                     )
                                 )
                             )

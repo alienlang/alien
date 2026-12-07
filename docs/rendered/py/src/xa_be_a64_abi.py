@@ -353,7 +353,13 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                 al_equal(rt_name, "rt_b_string_length") or
                 (
                     al_equal(rt_name, "rt_b_bytes_skip_ws") or
-                    (al_equal(rt_name, "rt_arena_unwind_to") or al_equal(rt_name, "rt_b_recv_deadline"))
+                    (
+                        al_equal(rt_name, "rt_arena_unwind_to") or
+                        (
+                            al_equal(rt_name, "rt_b_recv_deadline") or
+                            (al_equal(rt_name, "rt_b_f64_vec_sum_u") or al_equal(rt_name, "rt_b_f64_vec_dot_u"))
+                        )
+                    )
                 )
             )
         elif al_equal(__xar_case_k, 19):
@@ -732,6 +738,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             return 3
         elif al_equal(rt_name, "rt_jit_invoke_tramp"):
             return 7
+        elif al_equal(rt_name, "rt_b_f64_vec_axpy_u"):
+            return 2
         else:
             return -1
     elif al_equal(__xar_case_k, 20):
@@ -740,7 +748,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
         elif (al_equal(rt_name, "rt_b_shm_ring_attach") or
             al_equal(rt_name, "rt_b_slice_to_string") or
             al_equal(rt_name, "rt_b_slice_to_symbol") or
-            al_equal(rt_name, "rt_b_string_downcase")):
+            al_equal(rt_name, "rt_b_string_downcase") or
+            al_equal(rt_name, "rt_b_f64_vec_scale_u")):
             return 1
         elif (al_equal(rt_name, "rt_b_bytes_scan_atom") or
             al_equal(rt_name, "rt_b_map_get_sym_raw") or
@@ -773,6 +782,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_i32_vec_from_list") or
             al_equal(rt_name, "rt_b_i64_vec_from_list")):
             return 1
+        elif al_equal(rt_name, "rt_fbip_f64_vec_axpy_u"):
+            return 2
         elif al_equal(rt_name, "rt_sha256_blocks_shani"):
             return 3
         else:

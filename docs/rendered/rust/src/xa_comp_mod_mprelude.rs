@@ -2258,7 +2258,7 @@ pub fn xa_air_prep_cmod_head(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
     let no_tc = ((!al_truthy(&(strict_tc))) && (!tc_mode.is_none()));
     let cflags = xa_cflags_with_mt(xa_cflags_with_tc(cflags0, no_tc, strict_tc), mt_opts);
     let upm = if al_truthy(&(pre_p)) {
-        cons(forms, (if al_eq(pre_p, true) { None } else { pre_p }))
+        cons(xa_nt_desugar_forms(forms), (if al_eq(pre_p, true) { None } else { pre_p }))
     } else {
         xa_expand_user_macros_pm(forms, allow_stash, None)
     };
@@ -2322,13 +2322,7 @@ pub fn xa_air_mt_std_roots(mt_opts: Val, mod_: Val, std_roots: Val) -> Val {
 /// strip and later steps here raise, so only a caller that falls back to the canonical order may defer.
 // !caps: (!jit !try)
 pub fn xa_air_prep_cmod_tail(mod1c: Val, mres0: Val, o2: Val, pre_done: Val, defer_gtyp: Val) -> Val {
-    let mod1pre = (if al_truthy(&(o2)) { xa_o2_precheck_mod_with(mod1c, mres0) } else { mod1c });
-    let mod1t = if al_truthy(&(o2)) {
-        nth(0, xa_o2_transform_mod_mres_opts(mod1pre, mres0, pre_done))
-    } else {
-        mod1pre
-    };
-    let tr = xa_infer_types_mod_core(mod1t, (!al_truthy(&(pre_done))), true, defer_gtyp);
+    let tr = xa_nte_stage(mod1c, mres0, o2, pre_done, defer_gtyp);
     cons(xa_trace_cache_retcounts(head(tr)), tail(tr))
 }
 

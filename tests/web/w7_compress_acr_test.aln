@@ -97,7 +97,8 @@
          (chk "304 has selected weak tag, Vary, no coding" (and (status-p nm 304) (equal (wire-field nm "etag") "W/\"r\"")
            (equal (wire-field nm "vary") "Accept-Encoding") (null (wire-field nm "content-encoding"))))
          (chk "412 keeps Set-Cookie" (and (status-p fail 412) (equal (wire-field fail "set-cookie") "sample=1")))
-         ;; §1.4: existing bodyless HEAD wire framing, asserted unchanged, not conformant GET length.
+         ;; §1.4: this handler itself declares an empty HEAD body (RespEmpty), so 0 is its own length; MVC HEADs
+         ;; carry the GET length as RespHeadLen since Wave 7.5 (tests/mvc/mvc_w75_range_head_test.aln).
          (chk "uncertified HEAD stays 200 without a tag" (and (status-p empty 200) (null (wire-field empty "etag"))
            (null (wire-field empty "content-encoding")) (equal (wire-field empty "content-length") "0"))))))
 

@@ -3874,6 +3874,7 @@ func xarCppRenderCompoundCall(expr any, hn string, args any, n int64, env any, s
 			alEqual(hn, "recv-match") ||
 			alEqual(hn, "setq") ||
 			alEqual(hn, "while"))(xarCppRenderIife(expr, env, stbl)),
+		(xarT21aCallP(hn, env, stbl))(xarT21aCppCall(hn, args, env, stbl)),
 		(xarAdtCtorHeadP(hn, env, stbl))(xarCppRenderAdtLit(hn, args, env, stbl)),
 		t(
 			func() any {

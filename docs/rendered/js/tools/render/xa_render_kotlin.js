@@ -1668,6 +1668,8 @@ function xarKtRenderBuiltinExpr(expr, env, stbl) {
     const std = xarKtRenderStdBuiltin(hn, args, n, env, stbl);
     if ((!(std === null))) {
       return std;
+    } else if (al_truthy(xarT21aCallP(hn, env, stbl))) {
+      return xarT21aKtCall(hn, args, env, stbl);
     } else {
       const sa = xarKtTryStructOrAdtCall(hn, args, n, env, stbl);
       if ((!(sa === null))) {

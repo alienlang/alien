@@ -639,6 +639,8 @@ func xarCompactTopFormCtxB(f any, topBound any, stbl any, modCtx any) any {
 			(flen >= 3) &&
 			(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return f
+		} else if alTruthy(xarT21aNewtypeFormP(f)) {
+			return f
 		} else if alTruthy(xarStrEq2(hn, "export", "import")) {
 			return f
 		} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
@@ -1316,6 +1318,8 @@ func xarCsCollectTopfnsLoop(forms any, acc any) any {
 					a2 := xarCsAddStructFields(sn, fnames, a1)
 					return xarCsCollectTopfnsLoop(rem, a2)
 				}
+			} else if alTruthy(xarT21aNewtypeFormP(f)) {
+				return xarCsCollectTopfnsLoop(rem, xarT21aCompactAddTopfns(f, acc))
 			} else if (alEq(alHead(f), alSym("data")) && pairp(alTail(f))) {
 				_, draw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 				if (alLen(draw) == 0) {

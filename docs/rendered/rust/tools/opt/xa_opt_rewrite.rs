@@ -1363,6 +1363,8 @@ pub fn xao_collect_taint_decls_al(forms: Vec<Val>, acc: XaoSymAnyMap, aliases: V
                     };
                     xao_collect_taint_decls_al(tail(forms), xao_taints_fields(sn_sym.to_string(), fields, acc1, aliases, tps, raw), aliases)
                 }
+            } else if al_eq(hd, sym("newtype")) {
+                xao_collect_taint_decls_al(tail(forms), xao_t21a_taint_newtype(f, acc, aliases), aliases)
             } else if al_eq(hd, sym("data")) {
                 if al_truthy(&(xao_proper_list_p(tail(tail(f))))) {
                     xao_collect_taint_decls_al(tail(forms), xao_taints_data_variants(tail(tail(f)), acc, aliases, xao_hdr_tparam_names(head(tail(f)))), aliases)
@@ -1485,6 +1487,8 @@ pub fn xao_collect_top_shadow(forms: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniq
                     };
                     xao_collect_top_shadow(tail(forms), m4)
                 }
+            } else if al_eq(hd, sym("newtype")) {
+                xao_collect_top_shadow(tail(forms), xao_t21a_shadow_newtype(f, acc))
             } else if al_eq(hd, sym("data")) {
                 let tn_sym = xao_type_hdr_name(head(tail(f)));
                 if tn_sym.is_none() {

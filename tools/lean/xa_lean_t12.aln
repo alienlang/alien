@@ -676,11 +676,11 @@
 (def xal-t14-ref-kind ((ty any) (tp-env any) (smap any) (dmap any)) -> any
   (let* ((base (xal-type-kind-in (cadr ty) tp-env smap dmap nil))
          (binder (car (cddr ty)))
-         (vt (if (or (eq base 'int) (eq base 'str) (xal-t12-symish-p base))
+         (vt (if (or (eq base 'int) (eq base 'str) (xal-t12-symish-p base) (xal-t21a-nt-kind-p base smap))
                (put (map) binder base)
                nil))
          (pred (if (null vt) nil
-                 (xal-contract-prop (xal-t12-conj (cdr (cddr ty))) vt (map) (vec smap dmap nil nil)))))
+                 (xal-contract-prop (xal-t12-conj (cdr (cddr ty))) vt (map) (xal-t21a-ref-tenv base smap dmap)))))
     (if (null pred)
       nil
       (list 't14-ref base (cat "(fun " (xal-lean-var binder) " => " pred ")")))))

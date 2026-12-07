@@ -460,7 +460,16 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                                                                                                         (rt_name == "rt_b_f64_vec_len") ||
                                                                                                         (
                                                                                                             (rt_name == "rt_b_f32_vec_len") ||
-                                                                                                            ((rt_name == "rt_b_f64_lt") || ((rt_name == "rt_b_f64_gt") || (rt_name == "rt_b_f64_eq")))
+                                                                                                            (
+                                                                                                                (rt_name == "rt_b_f64_lt") ||
+                                                                                                                (
+                                                                                                                    (rt_name == "rt_b_f64_gt") ||
+                                                                                                                    (
+                                                                                                                        (rt_name == "rt_b_f64_eq") ||
+                                                                                                                        ((rt_name == "rt_b_f64_vec_sum_u") || (rt_name == "rt_b_f64_vec_dot_u"))
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )
@@ -759,10 +768,13 @@ pub fn xa_be_x64_rt_fixed_arity_b_lo(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_f64_vec_len") ||
                 (rt_name == "rt_b_f64_vec_sum") ||
                 (rt_name == "rt_b_f64_vec_sum_u") ||
+                (rt_name == "rt_b_f64_vec_scale_u") ||
                 (rt_name == "rt_b_f32_vec_from_list") ||
                 (rt_name == "rt_b_f32_vec_len") ||
                 (rt_name == "rt_b_f32_vec_sum")) {
                 1
+            } else if (rt_name == "rt_b_f64_vec_axpy_u") {
+                2
             } else if ((rt_name == "rt_b_f64_vec_axpy") ||
                 (rt_name == "rt_b_f64_vec_set") ||
                 (rt_name == "rt_b_f32_vec_set")) {
@@ -1118,6 +1130,8 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 (rt_name == "rt_fbip_ffi_read_f64_vec_into") ||
                 (rt_name == "rt_ffi_f64_dot_ptr_u")) {
                 3
+            } else if (rt_name == "rt_fbip_f64_vec_axpy_u") {
+                2
             } else if ((rt_name == "rt_ffi_leb128_dec_bmi2") || (rt_name == "rt_ffi_leb128_enc_bmi2")) {
                 5
             } else {

@@ -647,13 +647,29 @@
                     " nb0=" (str nb0) " nb1=" (str nb1) " total=" (str total)))
           (cons cs2 nil))))))
 
-;; Execute Fuzz 4 (50-seed 2PC fault matrix with CAS aborts + pre/post-decision crash recovery).
-(def- run-fuzz-2pc ((work str)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((bp (fx+ 43000 (fxmod (fx/ (sys-time-ns) 1000) 8000)))
-         (p0 bp)
+;; Try up to `tries` adjacent port pairs so parallel test runs never flake on an occupied ephemeral port.
+(def- start-2pc-pair ((work str) (bp i64) (tries i64)) -> (tuple i64 i64 (? (pid tpc/TwoPcPartCmd)) (? (pid tpc/TwoPcPartCmd))) (!io !fs !fs-ro !try !actors)
+  (let* ((p0 bp)
          (p1 (fx+ bp 1))
          (s0 (tpc/part-start (cat work "/shard0") p0))
-         (s1 (tpc/part-start (cat work "/shard1") p1)))
+         (s1 (if (null s0) nil (tpc/part-start (cat work "/shard1") p1))))
+    (cond
+      ((and (not (null s0)) (not (null s1))) (vec p0 p1 s0 s1))
+      (t
+       (progn
+         (if (not (null s0)) (tpc/part-stop "127.0.0.1" p0 3000) nil)
+         (if (fx<= tries 1)
+           (vec p0 p1 nil nil)
+           (start-2pc-pair work (fx+ 20000 (fxmod (fx+ bp 137) 9000)) (fx- tries 1))))))))
+
+;; Execute Fuzz 4 (50-seed 2PC fault matrix with CAS aborts + pre/post-decision crash recovery).
+(def- run-fuzz-2pc ((work str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((bp (fx+ 20000 (fxmod (fx/ (sys-time-ns) 1000) 9000)))
+         (pair-res (start-2pc-pair work bp 8))
+         (p0 (at pair-res 0))
+         (p1 (at pair-res 1))
+         (s0 (at pair-res 2))
+         (s1 (at pair-res 3)))
     (if (or (null s0) (null s1))
       (chk "fuzz4-start-shards" nil)
       (let* ((_w (sleep-ms 150))

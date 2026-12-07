@@ -769,7 +769,7 @@ pub fn xao_t15_reg_assoc(forms: Val, mpfx: String, aliases: Val) -> Val {
 // local
 fn xao_t15_space_decl_p(f: Val) -> bool {
     if pairp(f) {
-        if al_truthy(&(member(head(f), vec![sym("struct"), sym("defstruct"), sym("data"), sym("type")]))) {
+        if al_truthy(&(member(head(f), vec![sym("struct"), sym("defstruct"), sym("data"), sym("type"), sym("newtype")]))) {
             if pairp(tail(f)) {
                 {
                     let h = (if pairp(head(tail(f))) { head(head(tail(f))) } else { head(tail(f)) });

@@ -1055,14 +1055,21 @@ pub mod acr_h3 {
         }
     }
 
-    /// Response header fields for r.
+    /// Response header fields for r. A HEAD response sends no content (RFC 9110 8.6): a strict decimal content-length
+    /// supplied by the handler is the GET length it reports; without one the body length is used when a body was
+    /// supplied, and content-length is omitted for an empty body.
     // local
-    fn response_fields(r: H3Response) -> Vec<(String, String)> {
+    fn response_fields(r: H3Response, head_2: bool) -> Vec<(String, String)> {
         let body = h3response_body(r);
         let st = h3response_status(r);
         let bare = ((st == 204) || (st == 304));
         let uhs = h3response_headers(r);
-        let cl = (if al_truthy(&(bare)) { None } else { vec![cons("content-length", body.len().to_string())] });
+        let hcl = if al_truthy(&(head_2)) {
+            parse_dec(h3_header_get(lower_headers(uhs, None), "content-length"), 0, 0)
+        } else {
+            -1
+        };
+        let cl = (if al_truthy(&(bare)) { None } else { (if (hcl >= 0) { vec![cons("content-length", hcl.to_string())] } else { (if (al_truthy(&(head_2)) && (body.len() == 0)) { None } else { vec![cons("content-length", body.len().to_string())] }) }) });
         if uhs.is_none() {
             cons(cons(":status", st.to_string()), cl)
         } else {
@@ -1087,7 +1094,7 @@ pub mod acr_h3 {
     /// Wire form of a response using static-only QPACK encoding.
     // local
     fn response_wire(r: H3Response, head_2: bool) -> String {
-        response_wire_blk(r, head_2, qpack_encode_field_section(response_fields(r)))
+        response_wire_blk(r, head_2, qpack_encode_field_section(response_fields(r, head_2)))
     }
 
     /// H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
@@ -2136,13 +2143,17 @@ pub mod acr_h3 {
             let resp = handler(req);
             let head_2 = (h3request_method(req) == "HEAD");
             let enc_blk = if al_truthy(&(qpack_on)) {
-                qpack_rpc_enc_opt(owner, sid, response_fields(resp))
+                qpack_rpc_enc_opt(owner, sid, response_fields(resp, head_2))
             } else {
                 None
             };
             let enc_ok = ((!al_truthy(&(qpack_on))) || (!enc_blk.is_none()));
             let out = if al_truthy(&(qpack_on)) {
-                response_wire_blk(resp, head_2, (if enc_blk.is_none() { qpack_encode_field_section(response_fields(resp)) } else { enc_blk }))
+                response_wire_blk(resp, head_2, if enc_blk.is_none() {
+                    qpack_encode_field_section(response_fields(resp, head_2))
+                } else {
+                    enc_blk
+                })
             } else {
                 response_wire(resp, head_2)
             };

@@ -2149,7 +2149,10 @@ function xatRunPhase0(cfg) {
         const badTr = xatAuditTailRec(forms);
         const badNs = xatAppendList(xatCheckNsLoop(names, null), xatCheckTypeNsLoop(tnames, null));
         const borG = xatPhase0T21Selfcheck(rawForms);
-        const t18g = al_or(xatPhase0T18cGuardSelfcheck(), () => xatPhase0T18cBorrowGuard(rawForms));
+        const t18g = al_or(
+          xatPhase0T18cGuardSelfcheck(),
+          () => al_or(xatPhase0T18cBorrowGuard(rawForms), () => xatPhase0T21aGuard(rawForms))
+        );
         if (al_truthy(borG)) {
           return ("Phase 0 linear length source guard: " + borG);
         } else if (al_truthy(t18g)) {

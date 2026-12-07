@@ -1191,6 +1191,7 @@ fn xar_t18_walk(e: Val, index: HashMap<Val, Val>, used: HashMap<Val, Val>, lang:
             al_eq(h, sym("struct")) ||
             al_eq(h, sym("defstruct")) ||
             al_eq(h, sym("data")) ||
+            al_eq(h, sym("newtype")) ||
             al_eq(h, sym("import")) ||
             al_eq(h, sym("export"))) {
             e

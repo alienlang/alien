@@ -2136,7 +2136,9 @@ function xaTypeFbipBaseP(s) {
 
 /** Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix. */
 function xaTypeIsUniqueP(typ) {
-  if ((symbolp(typ) || stringp(typ))) {
+  if (al_truthy(xaNtNtuP(typ))) {
+    return true;
+  } else if ((symbolp(typ) || stringp(typ))) {
     const s = (stringp(typ) ? typ : al_str(typ));
     return (al_bool((al_len(s) > 0n)) && al_equal(al_at(s, 0n), 33n));
   } else if ((pairp(typ) && symbolp(head(typ)))) {
@@ -2149,7 +2151,9 @@ function xaTypeIsUniqueP(typ) {
 
 /** Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations. */
 function xaTypeUniqueBase(typ) {
-  if ((symbolp(typ) || stringp(typ))) {
+  if (al_truthy(xaNtNtuP(typ))) {
+    return xaTypeUniqueBase(nth(2n, typ));
+  } else if ((symbolp(typ) || stringp(typ))) {
     const s = (stringp(typ) ? typ : al_str(typ));
     const base = ((al_len(s) > 1n) ? stringDowncase(al_sub(s, 1n, al_len(s))) : "");
     if (al_truthy(xaTypeFbipBaseP(base))) {
@@ -2893,7 +2897,9 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
     const expr = head(head(stk));
     const intarg = tail(head(stk));
     const rem = tail(stk);
-    if (((intarg === null) && al_truthy(xaBorTypeP(expr)))) {
+    if (((intarg === null) && (al_truthy(xaNtNtuP(expr)) || al_truthy(xaNtMarkerP(expr))))) {
+      return xaIsTypeExprLoop(cons(cons(nth(1n, expr), null), rem), stbl, isstypes, tpset, allow_alltp, strict);
+    } else if (((intarg === null) && al_truthy(xaBorTypeP(expr)))) {
       return xaIsTypeExprLoop(cons(cons(xaBorErase(expr), null), rem), stbl, isstypes, tpset, allow_alltp, strict);
     } else if (symbolp(expr)) {
       const s = stringDowncase(al_str(expr));
@@ -3146,7 +3152,17 @@ function xaNormTypeValidateApp(expr, intarg, rem, stbl, isstypes, tpset, allow_a
   const args = tail(expr);
   const td = xaLookupTdeclInfo(hs, stbl, isstypes);
   const got = xaListLen(args);
-  if (al_truthy(xaBorTypeP(expr))) {
+  if (al_equal(hs, "__xa_ntbase")) {
+    return xaNormTypeValidateCore(cons(cons(head(args), null), rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+  } else if ((al_truthy(intarg) && al_truthy(xaStrIn(hs, "__xa_ntu", "__xa_ntb")))) {
+    throw new Error((
+  al_equal(hs, "__xa_ntb")
+    ? xaBorPosMsg()
+    : "Type error: uniqueness annotation ! is only allowed at top level"
+));
+  } else if (al_truthy(xaStrIn(hs, "__xa_ntu", "__xa_ntb"))) {
+    return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+  } else if (al_truthy(xaBorTypeP(expr))) {
     const _bb = (al_truthy(intarg) ? (() => { throw new Error(xaBorPosMsg()); })() : xaBorBase(expr));
     return xaNormTypeValidateCore(cons(cons(xaBorErase(expr), null), rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
   } else if (al_truthy(xaRecTypeP(expr))) {
@@ -3435,6 +3451,12 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
     return 0n;
   } else if ((al_equal(typ, 0n) || al_equal(typ, 1n))) {
     return typ;
+  } else if (al_truthy(xaNtMarkerP(typ))) {
+    return xaNormTypeIn(nth(1n, typ), stbl, isstypes, tpset, allow_alltp);
+  } else if ((al_truthy(xaNtNtuP(typ)) || al_truthy(xaNtNtbP(typ)))) {
+    return xaNormTypeIn(nth(1n, typ), stbl, isstypes, tpset, allow_alltp);
+  } else if ((!(xaNtCodeOfRaw(typ, stbl) === null))) {
+    return xaNtNormCode(typ, stbl);
   } else if (al_truthy(xaBorTypeP(typ))) {
     return xaNormTypeIn(xaBorErase(typ), stbl, isstypes, tpset, allow_alltp);
   } else if ((!(xaVecnParse(typ) === null))) {
@@ -3564,6 +3586,8 @@ function xaTypName(typ) {
     return "any";
   } else if (al_equal(typ, 1n)) {
     return "i64";
+  } else if (al_truthy(xaNtCodeP(typ))) {
+    return xaNtCodeName(typ);
   } else if (stringp(typ)) {
     if (al_truthy(xaSymLitP(typ))) {
       return xaSymDisp(typ);
@@ -3755,7 +3779,8 @@ function xaTypStructNf(sname, mod) {
 function xaTypAllF64FieldsLoop(ftypes, cnt) {
   if ((ftypes === null)) {
     return (al_bool((cnt > 0n)) && al_bool((cnt <= 6n)));
-  } else if (al_equal(head(ftypes), "f64")) {
+  } else if ((al_equal(head(ftypes), "f64") ||
+    (al_truthy(xaNtCodeP(head(ftypes))) && al_equal(xaNtCodeCls(head(ftypes)), "f")))) {
     if ((cnt >= 6n)) {
       return null;
     } else {
@@ -3816,7 +3841,9 @@ function xaTypStructAllF64P(st, mod) {
 function xaTypAllI64FieldsLoop(ftypes, cnt) {
   if ((ftypes === null)) {
     return (al_bool((cnt > 0n)) && al_bool((cnt <= 6n)));
-  } else if ((al_equal(head(ftypes), 1n) || al_equal(head(ftypes), "i64"))) {
+  } else if ((al_equal(head(ftypes), 1n) ||
+    al_equal(head(ftypes), "i64") ||
+    (al_truthy(xaNtCodeP(head(ftypes))) && al_equal(xaNtCodeCls(head(ftypes)), "i")))) {
     if ((cnt >= 6n)) {
       return null;
     } else {

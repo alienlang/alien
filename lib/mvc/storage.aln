@@ -8,6 +8,7 @@
   (import mvc.migrate :as mig)
   (import mvc.service_net :as wire)
   (import web.types :as wt)
+  (import web.http_cond :as hc)
   (import web.upload :as up)
   (import path :as path)
   (import crypto :as crypto)
@@ -16,7 +17,7 @@
   (import acr_net :as net)
   (export StorageBackend storage-local-init storage-memory-init storage-s3-init storage-stop
     StoredBlob storedblob-key storedblob-filename storedblob-mime
-    storage-upload-webreq! storage-stream-upload-fd! storage-get! storage-download! storage-delete!
+    storage-upload-webreq! storage-stream-upload-fd! storage-get! storage-download! storage-download-range! storage-delete!
     StorageSweepCursor storage-local-sweep-page! storage-local-sweep-orphans!)
 
   (data MemReply (MemStored (ref i64) (result (res/Result bool sc/StorageErr))) (MemBytes (ref i64) (value (? str))))
@@ -28,6 +29,12 @@
     (MemoryStore (max-total-bytes i64) (actor-pid (pid MemStoreCmd)) (active active/ActiveUploads))
     (S3SigV4Store (cfg sc/S3SigningCfg) (ca str) (timeout-ms i64) (active active/ActiveUploads)))
   (struct StoredBlob (key sc/ObjectKey) (filename str) (mime str))
+  ;; Data-only download outcome built under the read lease (HEAD size, verified full body, slice, or 416 total).
+  (data DownloadReply (DlHead (total i64)) (DlFull (bytes str)) (DlPartial (start i64) (end i64) (total i64) (bytes str))
+    (DlUnsat (total i64)))
+  ;; Outcome of a ranged backend read: the served slice, an unsatisfiable range of total bytes, or the whole body
+  ;; (the range was ignored) still to be digest-verified by the caller.
+  (data RangeRead (RangeBytes (start i64) (end i64) (total i64) (bytes str)) (RangeUnsat (total i64)) (RangeWhole (bytes str)))
   ;; A cursor holds only the unvisited entries in the current shard and its ancestors.
   (struct SweepFrame (dir str) (level i64) (entries (list str)))
   (struct StorageSweepCursor (active active/ActiveUploads) (tenant i64) (frames (list SweepFrame)))
@@ -143,17 +150,52 @@
       (let* ((remain (fx- size i)) (chunk (fd-pread fd (if (fx< remain 65536) remain 65536) i)))
         (if (equal chunk "") nil (read-chunks fd size (fx+ i (len chunk)) (cons chunk acc))))))
 
-  ;; Only a regular, non-symlink leaf can be opened. The threat model excludes active hostile local mutation.
-  (def- local-read ((root str) (key sc/ObjectKey) (cap i64)) -> (? str) (!fs !fs-ro !try)
+  ;; Only a regular, non-symlink leaf can be opened (fd, or -1). The threat model excludes active hostile local mutation.
+  (def- local-open ((root str) (key sc/ObjectKey)) -> i64 (!fs !fs-ro !try)
     (let* ((dir (local-parent root key nil)) (path (if dir (child dir (leaf key)) "")))
-      (if (or (null dir) (not (fx= (fxand (local-mode path) 61440) 32768))) nil
-        (let ((fd (fd-open path 64 0)))
-          (if (fx< fd 0) nil
-            (let* ((r (res/from-try (xa-try (lambda () -> (? str)
-                          (let ((n (fd-size fd)))
-                            (if (and (fx>= n 0) (fx<= n cap)) (read-chunks fd n 0 nil) nil))))))
-                   (closed (fd-close fd)))
-              (if (fx= closed 0) (match r ((res/Ok bytes) bytes) (_ nil)) nil)))))))
+      (if (or (null dir) (not (fx= (fxand (local-mode path) 61440) 32768))) -1 (fd-open path 64 0))))
+
+  ;; Read the whole verified-size leaf within cap.
+  (def- local-read ((root str) (key sc/ObjectKey) (cap i64)) -> (? str) (!fs !fs-ro !try)
+    (let ((fd (local-open root key)))
+      (if (fx< fd 0) nil
+        (let* ((r (res/from-try (xa-try (lambda () -> (? str)
+                      (let ((n (fd-size fd)))
+                        (if (and (fx>= n 0) (fx<= n cap)) (read-chunks fd n 0 nil) nil))))))
+               (closed (fd-close fd)))
+          (if (fx= closed 0) (match r ((res/Ok bytes) bytes) (_ nil)) nil)))))
+
+  ;; Size of a local leaf from fstat alone (zero bytes read), or -1.
+  (def- local-size ((root str) (key sc/ObjectKey)) -> i64 (!fs !fs-ro !try)
+    (let ((fd (local-open root key)))
+      (if (fx< fd 0) -1
+        (let* ((r (res/from-try (xa-try (lambda () -> i64 (fd-size fd))))) (closed (fd-close fd)))
+          (match r ((res/Ok n) (if (fx= closed 0) n -1)) (_ -1))))))
+
+  ;; Read exactly n bytes from offset off with bounded positional reads; nil on a short read.
+  (def- read-span ((fd i64) (off i64) (n i64) (acc (list str))) -> (? str) !fs-ro
+    (if (fx<= n 0) (bytes-concat (reverse acc))
+      (let ((chunk (fd-pread fd (if (fx< n 65536) n 65536) off)))
+        (if (or (equal chunk "") (fx> (len chunk) n)) nil (read-span fd (fx+ off (len chunk)) (fx- n (len chunk)) (cons chunk acc))))))
+
+  ;; Resolve spec against the fstat size, then pread only the served slice (at most cap bytes, never the whole file).
+  (def- fd-range ((fd i64) (cap i64) (spec hc/RangeSpec)) -> (? RangeRead) !fs-ro
+    (let ((total (fd-size fd)))
+      (if (fx< total 0) nil
+        (match (hc/range-resolve spec total)
+          ((hc/RangeNotSatisfiable) (RangeUnsat total))
+          ((hc/RangeNone) (RangeWhole ""))
+          ((hc/RangeOk st en)
+           (let ((e1 (sc/storage-range-clamp st en cap)))
+             (if (fx< e1 st) nil
+               (let ((b (read-span fd st (fx+ (fx- e1 st) 1) nil))) (if (null b) nil (RangeBytes st e1 total b))))))))))
+
+  ;; Seek-and-read one range of a local leaf under the read cap.
+  (def- local-range ((root str) (key sc/ObjectKey) (cap i64) (spec hc/RangeSpec)) -> (? RangeRead) (!fs !fs-ro !try)
+    (let ((fd (local-open root key)))
+      (if (fx< fd 0) nil
+        (let* ((r (res/from-try (xa-try (lambda () -> (? RangeRead) (fd-range fd cap spec))))) (closed (fd-close fd)))
+          (if (fx= closed 0) (match r ((res/Ok v) v) (_ nil)) nil)))))
 
   ;; Unlink exactly the validated path, not a symlink target or replacement generation.
   (def- local-unlink ((root str) (key sc/ObjectKey)) -> bool (!fs !fs-ro !try)
@@ -178,13 +220,18 @@
   ;; Send the exact canonical target and managed headers, with exclusive PUT and no redirects.
   (def- s3-request ((repo mdl/MvcRepo) (cfg sc/S3SigningCfg) (ca str) (timeout i64) (method str) (key sc/ObjectKey) (bytes str))
       -> (? wire/ServiceHttpReply) (!io !fs-ro !actors !try)
+    (s3-request-x repo cfg ca timeout method key bytes (if (equal method "PUT") (list (cons "if-none-match" "*")) nil)))
+
+  ;; s3-request with explicit extra signed headers (e.g. a validated Range); only GET reads a body.
+  (def- s3-request-x ((repo mdl/MvcRepo) (cfg sc/S3SigningCfg) (ca str) (timeout i64) (method str) (key sc/ObjectKey) (bytes str)
+                      (extra (list (pair str str))))
+      -> (? wire/ServiceHttpReply) (!io !fs-ro !actors !try)
     (match (mdl/repo-now-ms repo)
       ((res/Err _) nil)
       ((res/Ok now)
        (let ((date (amz-date now)))
          (if (null date) nil
-           (match (sc/s3-sigv4-sign-request cfg method (sc/storage-object-path key) nil
-                     (if (equal method "PUT") (list (cons "if-none-match" "*")) nil) bytes date)
+           (match (sc/s3-sigv4-sign-request cfg method (sc/storage-object-path key) nil extra bytes date)
              ((res/Err _) nil)
              ((res/Ok req)
               (let* ((dl (wire/service-deadline timeout)) (host (sc/signeds3request-host req)) (port (sc/s3signingcfg-port cfg))
@@ -386,18 +433,159 @@
       -> (res/Result str sc/StorageErr) (!io !fs !fs-ro !try !actors)
     (match (guarded-read repo b tenant key) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (cdr r)))))
 
+  ;; Committed (filename . mime) of a blob row, or nil when either column is malformed.
+  (def- row-meta ((row dbt/DbRow)) -> (? (pair str str))
+    (let ((v (dbt/dbrow-vals row)))
+      (match (at v 3)
+        ((dbt/DbText name) (match (at v 4) ((dbt/DbText mime) (cons name mime)) (_ nil)))
+        (_ nil))))
+
   ;; Serve a verified attachment using the committed MIME and filename, never caller-supplied metadata.
   (def storage-download! ((repo mdl/MvcRepo) (b StorageBackend) (tenant i64) (key sc/ObjectKey))
       -> (res/Result wt/WebResp sc/StorageErr) (!io !fs !fs-ro !try !actors)
     (match (guarded-read repo b tenant key)
       ((res/Err e) (res/Err e))
       ((res/Ok r)
-       (let ((v (dbt/dbrow-vals (car r))))
-         (match (at v 3)
-           ((dbt/DbText name)
-            (match (at v 4) ((dbt/DbText mime) (res/Ok (sc/storage-download-resp mime name (cdr r))))
-              (_ (fail 500 "invalid stored mime"))))
-           (_ (fail 500 "invalid stored filename")))))))
+       (let ((m (row-meta (car r))))
+         (if (null m) (fail 500 "invalid stored filename or mime")
+           (res/Ok (sc/storage-download-resp (cdr m) (car m) (cdr r))))))))
+
+  ;; One field of an origin reply as a string ("" when absent or repeated).
+  (def- reply-field ((r wire/ServiceHttpReply) (name str)) -> str
+    (let ((v (get (wire/servicehttpreply-headers r) name))) (if (stringp v) v "")))
+
+  ;; Blob size without reading any body bytes: fstat for LocalFs, the held value for Memory, S3 HEAD otherwise; -1
+  ;; when missing.
+  (def- blob-size ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey)) -> i64 (!io !fs !fs-ro !try !actors)
+    (match b
+      ((LocalFsStore root _ _) (local-size root key))
+      ((MemoryStore _ _ _) (let ((bytes (get! repo b key))) (if (null bytes) -1 (len bytes))))
+      ((S3SigV4Store cfg ca timeout _)
+       (let ((r (s3-request repo cfg ca timeout "HEAD" key "")))
+         (if (and r (fx= (wire/servicehttpreply-status r) 200))
+           (let ((n (wt/parse-nonneg-i64-strict (reply-field r "content-length")))) (if (null n) -1 n))
+           -1)))))
+
+  ;; Accept an origin 206 only when its Content-Range is exactly what spec resolves to and the body matches it.
+  (def- s3-partial ((spec hc/RangeSpec) (r wire/ServiceHttpReply)) -> (? RangeRead)
+    (let ((cr (hc/content-range-parse (reply-field r "content-range"))) (body (wire/servicehttpreply-body r)))
+      (if (null cr) nil
+        (let ((a (at cr 0)) (z (at cr 1)) (total (at cr 2)))
+          (match (hc/range-resolve spec total)
+            ((hc/RangeOk s e) (if (and (fx= s a) (fx= e z) (fx= (len body) (fx+ (fx- z a) 1))) (RangeBytes a z total body) nil))
+            (_ nil))))))
+
+  ;; Accept an origin 416 only when its "bytes */total" really makes spec unsatisfiable; a non-zero suffix of an
+  ;; empty blob becomes the (digest-verified) empty full body, as on LocalFs and Memory.
+  (def- s3-unsat ((spec hc/RangeSpec) (r wire/ServiceHttpReply)) -> (? RangeRead)
+    (let ((total (hc/content-range-unsatisfied-parse (reply-field r "content-range"))))
+      (if (null total) nil
+        (match (hc/range-resolve spec total)
+          ((hc/RangeNotSatisfiable) (RangeUnsat total))
+          ((hc/RangeNone) (if (fx= total 0) (RangeWhole "") nil))
+          (_ nil)))))
+
+  ;; An origin 200 that ignored the Range: still a 416 when spec is unsatisfiable for the verified body (so bytes=-0
+  ;; or a start past the end answers as on LocalFs and Memory), otherwise the full body for full-reply to verify.
+  (def- s3-whole ((key sc/ObjectKey) (spec hc/RangeSpec) (body str)) -> (? RangeRead)
+    (match (hc/range-resolve spec (len body))
+      ((hc/RangeNotSatisfiable) (if (equal (digest body) (sc/objectkey-sha256-hex key)) (RangeUnsat (len body)) nil))
+      (_ (RangeWhole body))))
+
+  ;; Forward a capped, validated Range on the signed GET; any reply other than a consistent 206, 416 or a full 200
+  ;; fails closed.
+  (def- s3-range ((repo mdl/MvcRepo) (cfg sc/S3SigningCfg) (ca str) (timeout i64) (key sc/ObjectKey) (spec hc/RangeSpec))
+      -> (? RangeRead) (!io !fs-ro !actors !try)
+    (let ((capped (sc/storage-range-spec-cap spec (wt/WEB-HARD-BODY-BYTES))))
+      (if (null capped) nil
+        (let ((r (s3-request-x repo cfg ca timeout "GET" key "" (list (cons "range" (hc/range-spec-render capped))))))
+          (if (null r) nil
+            (case (wire/servicehttpreply-status r)
+              (200 (s3-whole key capped (wire/servicehttpreply-body r)))
+              (206 (s3-partial capped r))
+              (416 (s3-unsat capped r))
+              (else nil)))))))
+
+  ;; Ranged read per backend: LocalFs seeks and reads only the slice, Memory slices its verified value, S3 forwards
+  ;; the Range to the origin.
+  (def- range-read ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey) (spec hc/RangeSpec))
+      -> (? RangeRead) (!io !fs !fs-ro !try !actors)
+    (match b
+      ((LocalFsStore root cap _) (local-range root key cap spec))
+      ((MemoryStore _ _ _)
+       (let ((bytes (get! repo b key)))
+         (if (or (null bytes) (not (equal (digest bytes) (sc/objectkey-sha256-hex key)))) nil
+           (match (hc/range-resolve spec (len bytes))
+             ((hc/RangeOk s e) (RangeBytes s e (len bytes) (sub bytes s (fx+ e 1))))
+             ((hc/RangeNotSatisfiable) (RangeUnsat (len bytes)))
+             ((hc/RangeNone) (RangeWhole bytes))))))
+      ((S3SigV4Store cfg ca timeout _) (s3-range repo cfg ca timeout key spec))))
+
+  ;; Verified full body (bytes nil fetches them from the backend first) as a DlFull reply.
+  (def- full-reply ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey) (have (? str)))
+      -> (res/Result DownloadReply sc/StorageErr) (!io !fs !fs-ro !try !actors)
+    (let ((bytes (if (null have) (get! repo b key) have)))
+      (if (and bytes (equal (digest bytes) (sc/objectkey-sha256-hex key)))
+        (res/Ok (DlFull bytes))
+        (fail 500 "blob is missing or failed SHA-256 verification"))))
+
+  ;; Answer an authorized download plan while the read lease is held.
+  (def- plan-reply ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey) (plan sc/DownloadPlan))
+      -> (res/Result DownloadReply sc/StorageErr) (!io !fs !fs-ro !try !actors)
+    (match plan
+      ((sc/PlanHead)
+       (let ((total (blob-size repo b key))) (if (fx< total 0) (fail 500 "blob is missing") (res/Ok (DlHead total)))))
+      ((sc/PlanFull) (full-reply repo b key nil))
+      ((sc/PlanRange spec)
+       (let ((rr (range-read repo b key spec)))
+         (if (null rr) (fail 500 "blob range read failed")
+           (match rr
+             ((RangeBytes s e total bytes) (res/Ok (DlPartial s e total bytes)))
+             ((RangeUnsat total) (res/Ok (DlUnsat total)))
+             ((RangeWhole bytes) (full-reply repo b key bytes))))))))
+
+  ;; Owner check under the lease, then the planned data-only reply with the committed (filename . mime).
+  (def- download-leased ((repo mdl/MvcRepo) (b StorageBackend) (tenant i64) (key sc/ObjectKey) (plan sc/DownloadPlan))
+      -> (res/Result (pair (pair str str) DownloadReply) sc/StorageErr) (!io !fs !fs-ro !try !actors)
+    (match (find-row repo tenant key)
+      ((res/Err e) (res/Err e))
+      ((res/Ok row)
+       (let ((m (row-meta row)))
+         (if (null m) (fail 500 "invalid stored filename or mime")
+           (match (plan-reply repo b key plan)
+             ((res/Err e) (res/Err e))
+             ((res/Ok reply) (res/Ok (cons m reply)))))))))
+
+  ;; Hold a read lease across the owner check and backend read, releasing it even if a primitive throws.
+  (def- guarded-download ((repo mdl/MvcRepo) (backend StorageBackend) (tenant i64) (key sc/ObjectKey) (plan sc/DownloadPlan))
+      -> (res/Result (pair (pair str str) DownloadReply) sc/StorageErr) (!io !fs !fs-ro !try !actors)
+    (let* ((a (registry backend)) (ref (active/begin! a key)))
+      (if (null ref) (fail 503 "storage registry unavailable")
+        (let ((r (res/from-try (xa-try (lambda () (download-leased repo backend tenant key plan))))))
+          (active/end! a ref)
+          (match r ((res/Ok result) result) ((res/Err _) (fail 500 "blob read failed")))))))
+
+  ;; Build the wire response of a data-only reply outside the lease (WebResp is never carried across xa-try).
+  (def- reply-resp ((meta (pair str str)) (etag str) (reply DownloadReply)) -> wt/WebResp
+    (match reply
+      ((DlHead total) (sc/storage-download-head-resp (cdr meta) (car meta) etag total))
+      ((DlFull bytes) (sc/storage-download-full-resp (cdr meta) (car meta) etag bytes))
+      ((DlPartial s e total bytes) (sc/storage-download-partial-resp (cdr meta) (car meta) etag s e total bytes))
+      ((DlUnsat total) (sc/storage-download-unsatisfiable-resp total))))
+
+  ;; RFC 9110 GET/HEAD download with single byte ranges (additive to storage-download!): HEAD reports the size with
+  ;; zero body bytes read, a valid Range whose If-Range (if any) strongly matches the blob ETag is 206 or 416, and
+  ;; anything else is the digest-verified full 200; replies carry Accept-Ranges: bytes. A 206 is read straight from
+  ;; the immutable content-addressed generation (LocalFs pread of the slice only), so it skips the whole-blob digest.
+  (def storage-download-range! ((repo mdl/MvcRepo) (b StorageBackend) (tenant i64) (key sc/ObjectKey) (req wt/WebReq))
+      -> (res/Result wt/WebResp sc/StorageErr) (!io !fs !fs-ro !try !actors)
+    (let ((m (wt/webreq-method req)) (etag (sc/storage-blob-etag key)))
+      (cond
+        ((not (owned-key-p tenant key)) (fail 404 "blob not found"))
+        ((not (or (equal m "GET") (equal m "HEAD"))) (fail 405 "download requires GET or HEAD"))
+        (t (match (guarded-download repo b tenant key (sc/storage-download-plan req etag))
+             ((res/Err e) (res/Err e))
+             ((res/Ok r) (res/Ok (reply-resp (car r) etag (cdr r)))))))))
 
   ;; After tombstone, wait briefly for readers. Local files still busy are collected by a later sweep.
   (def- remove-bytes! ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey) (attempts i64))

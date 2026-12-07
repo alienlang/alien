@@ -60,6 +60,7 @@ import com.alien.touch.AlienNavTransition;
 import com.alien.touch.AlienViewBackend;
 import com.alien.touch.AmProtocol;
 
+import java.util.HashMap;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -437,6 +438,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final View[] spacerPool = new View[32];
     private int spacerPoolCount = 0;
     private final LruCache<String, MeasuredSize> measureTextCache = new LruCache<String, MeasuredSize>(256);
+    private static final int MAX_DRAWABLE_ID_CACHE = 256;
+    private final HashMap<String, Integer> drawableIdCache = new HashMap<String, Integer>(32);
 
     private float density;
     private float fontScale;
@@ -517,7 +520,41 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (changed) {
             measureTextCache.evictAll();
         }
+        drawableIdCache.clear();
         return changed;
+    }
+
+    /** Resolve a drawable resource ID with an O(1) cache (misses cached as 0). */
+    private int resolveDrawableId(String resName) {
+        if (resName == null || resName.isEmpty()) {
+            return 0;
+        }
+        Integer cached = drawableIdCache.get(resName);
+        if (cached != null) {
+            return cached.intValue();
+        }
+        int resId = context.getResources().getIdentifier(
+            resName, "drawable", context.getPackageName());
+        if (drawableIdCache.size() >= MAX_DRAWABLE_ID_CACHE) {
+            drawableIdCache.clear();
+        }
+        drawableIdCache.put(resName, Integer.valueOf(resId));
+        return resId;
+    }
+
+    /** Resolve an "icon:<name>" asset ID without per-bind String normalization on cache hits. */
+    private int resolveIconDrawableId(String iconAssetId) {
+        Integer cached = drawableIdCache.get(iconAssetId);
+        if (cached != null) {
+            return cached.intValue();
+        }
+        String resName = "ic_" + iconAssetId.substring(5).replace('.', '_');
+        int resId = resolveDrawableId(resName);
+        if (drawableIdCache.size() >= MAX_DRAWABLE_ID_CACHE) {
+            drawableIdCache.clear();
+        }
+        drawableIdCache.put(iconAssetId, Integer.valueOf(resId));
+        return resId;
     }
 
     public float getFontScale() {
@@ -1177,6 +1214,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         spacerPoolCount = 0;
         measureTextCache.evictAll();
+        drawableIdCache.clear();
     }
 
     @Override
@@ -1708,8 +1746,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         ImageView iv = (ImageView) rec.view;
         if (rec.imagePlaceholder != null && !rec.imagePlaceholder.isEmpty()
                 && AlienImageUriValidator.isValidAssetId(rec.imagePlaceholder)) {
-            int resId = context.getResources().getIdentifier(
-                rec.imagePlaceholder, "drawable", context.getPackageName());
+            int resId = resolveDrawableId(rec.imagePlaceholder);
             if (resId != 0) {
                 iv.setImageResource(resId);
                 return;
@@ -2701,9 +2738,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 if (v instanceof ImageView && text.startsWith("icon:")) {
                     ImageView iv = (ImageView) v;
                     rec.isIcon = true;
-                    String resName = "ic_" + text.substring(5).replace('.', '_');
-                    int resId = context.getResources().getIdentifier(
-                        resName, "drawable", context.getPackageName());
+                    int resId = resolveIconDrawableId(text);
                     iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                     if (resId != 0) {
                         iv.setImageResource(resId);
@@ -2724,8 +2759,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     if (text.isEmpty()) {
                         iv.setImageDrawable(null);
                     } else {
-                        int resId = context.getResources().getIdentifier(
-                            text, "drawable", context.getPackageName());
+                        int resId = resolveDrawableId(text);
                         if (resId != 0) {
                             iv.setImageResource(resId);
                         } else {

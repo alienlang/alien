@@ -2075,3 +2075,5 @@ end AlienDwProofs
 #print axioms AlienDwProofs.htap_all_chunks_schema_compat_sound
 #print axioms AlienDwProofs.topn_non_nan_total_order_trichotomy
 #print axioms AlienDwProofs.topn_non_nan_cutoff_pruning_sound
+#print axioms AlienDwProofs.sumCaseInt_fold_shift
+#print axioms AlienDwProofs.sumFilteredInt_fold_shift

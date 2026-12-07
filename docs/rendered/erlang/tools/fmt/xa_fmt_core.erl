@@ -786,6 +786,7 @@ xaf_thread_bad_head_p(Hn) ->
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
         (Hn =:= "data") orelse
+        (Hn =:= "newtype") orelse
         (Hn =:= "module") orelse
         (Hn =:= "trait") orelse
         (Hn =:= "impl") orelse
@@ -1136,7 +1137,7 @@ xaf_collect_scope_types(Items, Owner, Acc) ->
                                 false -> al_put(Acc, Tname, al_vec([xaf_type_hdr_tparams(HdrNd), xaf_item_node(al_nth(2, Xs)), Owner, Tname]))
                             end
                         );
-                        false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data")) andalso
+                        false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "newtype")) andalso
                             al_pairp(al_cdr(Xs))) of
                             true -> HdrNd_1 = xaf_item_node(al_car(al_cdr(Xs))),
                             Sname = xaf_type_hdr_name(HdrNd_1),
@@ -1339,6 +1340,7 @@ xaf_collect_evars_items(Items, Acc) ->
                                     (Hn =:= "struct") orelse
                                     (Hn =:= "defstruct") orelse
                                     (Hn =:= "data") orelse
+                                    (Hn =:= "newtype") orelse
                                     (Hn =:= "def") orelse
                                     (Hn =:= "def-") orelse
                                     (Hn =:= "defun") orelse

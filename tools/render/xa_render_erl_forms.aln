@@ -415,7 +415,7 @@
                    (xar-erl-collect-type-aliases-loop (cddr f) menv stbl cpfx 0 builtins seen nil)
                  (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen1
                    (xar-rev-append sub-entries acc)))))
-            ((and (equal hn "type") (fx>= flen 3)
+            ((and (or (equal hn "type") (equal hn "newtype")) (fx>= flen 3)
                   (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
              (bind (_tsym traw tparams0) (xar-split-type-hdr (cadr f))
                (bind (tparams _evs) (xar-partition-tparams tparams0)
@@ -425,12 +425,16 @@
                         (arity (xar-proper-list-len tparams))
                         (ta-key (cat tatom "/" (str arity)))
                         (pos-key (cat pos-pfx (str idx)))
-                        (dup-tp (xar-erl-tparams-dup-p tparams (map))))
+                        (dup-tp (xar-erl-tparams-dup-p tparams (map)))
+                        (raw-tgt (car (cddr f)))
+                        (tgt (if (equal hn "newtype")
+                               (bind (bc _a) (xar-t21a-unwrap-base raw-tgt stbl (xar-env-to-mod-ctx env)) bc)
+                               raw-tgt)))
                    (if (or dup-tp (has seen ta-key) (has builtins ta-key))
                      (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen acc)
                      (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins
                        (put seen ta-key t)
-                       (cons (vec ta-key pos-key tparams (car (cddr f)) env tparams0) acc)))))))
+                       (cons (vec ta-key pos-key tparams tgt env tparams0) acc)))))))
             (t
              (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen acc))))))))
 
@@ -556,6 +560,9 @@
             ((and (equal hn "type") (fx>= flen 3)
                   (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
              (let ((tdecl (xar-erl-render-type-alias f env stbl doc annotate (cat pos-pfx (str idx)))))
+               (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc (cons tdecl type-acc) fn-acc top-acc)))
+            ((xar-t21a-newtype-form-p f)
+             (let ((tdecl (xar-t21a-render-erl-decl f env stbl doc annotate (cat pos-pfx (str idx)))))
                (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc (cons tdecl type-acc) fn-acc top-acc)))
             ((and (equal hn "defvar") (fx>= flen 2) (symbolp (cadr f)))
              (let* ((raw (str (cadr f)))

@@ -178,9 +178,13 @@
        (cond
          ((xae-sym-bang-p texpr)
           (cond
+            ((and (fx> (len s) 1) (has smap (sym (cat "__nt_erased:" (sub s 1 (len s))))))
+             (xae-t21a-validate-qual-sym nil (sub s 1 (len s)) smap intarg))
             (intarg (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
             ((equal s "!record") (xae-raise "Type error: !record must be applied as (!record (:k T) ...)"))
             (t (progn (xae-check-bang-type texpr) t))))
+         ((and (xae-t21a-sym-amp-p texpr) (has smap (sym (cat "__nt_erased:" (sub s 1 (len s))))))
+          (xae-t21a-validate-qual-sym t (sub s 1 (len s)) smap intarg))
          ((xae-atomic-type-sym-p texpr)
           (if (and intarg (or (equal s "t") (equal s "nil") (equal s "_")))
             (xae-raise (cat "Type error: invalid type argument " s))
@@ -202,10 +206,14 @@
        (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr)))
        (let* ((hd (car texpr))
               (args (cdr texpr))
+              (raw-h (string-downcase (str hd)))
               (isb (xae-sym-bang-p hd))
-              (s (if isb (xae-check-bang-type hd) (string-downcase (str hd))))
+              (isa (xae-t21a-sym-amp-p hd))
+              (is-qnt (and (or isb isa) (fx> (len raw-h) 1) (has smap (sym (cat "__nt_erased:" (sub raw-h 1 (len raw-h)))))))
+              (s (cond (is-qnt (sub raw-h 1 (len raw-h))) (isb (xae-check-bang-type hd)) (t raw-h)))
               (n (xae-proper-list-len-loop args 0)))
          (cond
+           (is-qnt (xae-t21a-validate-qual-app isa s args smap tpset effset intarg))
            ((xae-t12-quote-type-p texpr) (progn (xae-t12-chk-singleton texpr) t))
            ((xae-t15-record-head-p s) (xae-t15-validate-record texpr smap tpset effset intarg isb 0))
            ((xae-t12-refine-p texpr smap tpset) (xae-t12-validate-refine texpr smap tpset effset))
@@ -465,7 +473,7 @@
                   (values (if (symbolp et) (list hd et) et) (fx+ 1 esz) b1))
                 (values texpr 1 b0)))
              ((equal hs "dyn") (xae-t18b-expand-dyn-in texpr smap tpset submap visiting b0))
-             ((xae-eff-arg-shape-p hd)
+             ((and (xae-eff-arg-shape-p hd) (not (xae-t21a-qual-nt-head-p hd smap)))
               (let* ((se (xae-subst-eff-elems texpr submap nil))
                      (sz (if (pairp se) (fx+ 1 (xae-proper-list-len-loop se 0)) 1)))
                 (if (fx< budget sz)
@@ -748,7 +756,7 @@
 (def xae-type-expr-p (expr smap tpset)
   (cond
     ((symbolp expr)
-     (let ((s (xae-unbang-type-str expr)))
+     (let ((s (if (xae-t21a-sym-amp-p expr) (sub (string-downcase (str expr)) 1 (len (str expr))) (xae-unbang-type-str expr))))
        (or (xae-atomic-type-sym-p expr)
            (and (xae-sym-bang-p expr) (xae-type-fbip-base-p s))
            (has tpset (string-downcase (str expr)))
@@ -773,6 +781,10 @@
           (and (fx= n 2) (xae-type-expr-list-p args smap tpset)))
          ((and is-bang (xae-typed-vec-head-p s))
           (and (fx= n 1) (xae-vec-len-ok-p (car args))))
+         ((and (or is-bang (xae-t21a-sym-amp-p hd)) (xae-t21a-qual-nt-head-p hd smap))
+          (let* ((nt (sub raw-s 1 (len raw-s)))
+                 (ar (xae-lookup-tdecl-arity nt smap)))
+            (and (not (null ar)) (fx> ar 0) (fx= n ar) (xae-targ-list-p args smap tpset))))
          (is-bang nil)
          ((equal s "vec")
           (and (or (fx= n 1) (and (fx= n 2) (xae-vec-len-ok-p (cadr args))))
@@ -1181,10 +1193,12 @@
 ;; declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
 ;; alias already does and as the compiler and `lib/semver.aln` expect; every other name is unaffected.
 (def xae-norm-sym-type-in ((s str) smap)
-  (if (and (or (equal s "num") (equal s "number"))
-           (not (null (get smap (sym (cat "__typ_decl:" s))))))
-    (xae-struct-pt s)
-    (xae-norm-sym-type s)))
+  (cond
+    ((has smap (sym (cat "__nt_erased:" s))) (get smap (sym (cat "__nt_erased:" s))))
+    ((and (or (equal s "num") (equal s "number"))
+          (not (null (get smap (sym (cat "__typ_decl:" s))))))
+     (xae-struct-pt s))
+    (t (xae-norm-sym-type s))))
 
 ;; Checks whether a runtime descriptor value is a string starting with the given prefix.
 (def xae-str-pfx-p (s (pfx str)) -> bool
@@ -1276,7 +1290,7 @@
       ((symbolp typ)
        (let ((s (string-downcase (str typ))))
          (cond
-           ((and (fx> (len s) 1) (fx= (at s 0) 33))
+           ((and (fx> (len s) 1) (or (fx= (at s 0) 33) (and (fx= (at s 0) 38) (has smap (sym (cat "__nt_erased:" (sub s 1 (len s))))))))
             (xae-norm-sym-type-in (sub s 1 (len s)) smap))
            ((has tpset s) 0)
            (t (xae-norm-sym-type-in s smap)))))
@@ -1315,6 +1329,9 @@
            ((and (equal hs "struct") (pairp (cdr typ)) (symbolp (cadr typ)))
             (xae-struct-pt (string-downcase (str (cadr typ)))))
            ((equal hs "dyn") (xae-t18b-norm-dyn typ smap))
+           ((has smap (sym (cat "__nt_erased:" hs))) (get smap (sym (cat "__nt_erased:" hs))))
+           ((and (xae-t21a-sym-amp-p (car typ)) (has smap (sym (cat "__nt_erased:" (sub hs 1 (len hs))))))
+            (get smap (sym (cat "__nt_erased:" (sub hs 1 (len hs))))))
            (t (xae-struct-pt hs)))))
       (t 0))))
 
@@ -1705,6 +1722,7 @@
 (def xae-defstruct-raw-fields (r2 tpset smap)
   (cond
     ((null r2) nil)
+    ((xae-t21a-carrier-r2-p r2) (xae-t21a-unwrap-carrier-r2 r2))
     ((and (null (cdr r2)) (or (null (car r2)) (pairp (car r2))))
      (let ((f0 (car r2)))
        (cond
@@ -1834,8 +1852,10 @@
 
 ;; Evaluates (struct/defstruct ...), registering metadata and binding constructor, predicate, accessors, and updaters.
 (def xae-eval-defstruct (args genv)
-  (if (not (pairp args))
-    (xae-raise "defstruct requires struct name")
+  (cond
+    ((not (pairp args)) (xae-raise "defstruct requires struct name"))
+    ((xae-t21a-carrier-args-p args) (xae-t21a-eval-newtype args genv))
+    (t
     (let* ((hinfo (xae-parse-type-hdr (car args) "Struct error"))
            (nstr (at hinfo 0))
            (_dchk (xae-chk-struct-redecl nstr (xae-genv-structs genv)))
@@ -1895,7 +1915,7 @@
                    nil g2 (str predsym))
                  g2))
            (g4 (xae-defstruct-fields-loop nstr fields 1 g3 pts cpts rawi64 fupds (xae-t12-tscope tpset))))
-      (values sname g4))))
+      (values sname g4)))))
 
 ;; Index of a string in a list of strings, or -1.
 (def xae-str-index ((s str) xs (i i64)) -> i64

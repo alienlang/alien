@@ -307,8 +307,9 @@
     (t (xat21-last-slash s (fx+ i 1) last))))
 
 ;; Fresh empty declaration table:
-;; 0 traits, 1 impls (list), 2 structs, 3 datas, 4 aliases, 5 defs, 6 makers, 7 ctors, 8 method->trait.
-(def xat21-empty-st () (vec (map) nil (map) (map) (map) (map) (map) (map) (map)))
+;; 0 traits, 1 impls (list), 2 structs, 3 datas, 4 aliases, 5 defs, 6 makers, 7 ctors, 8 method->trait,
+;; 9 nominal aliases (Wave-T21 newtypes over a scalar, kept as their own type keys).
+(def xat21-empty-st () (vec (map) nil (map) (map) (map) (map) (map) (map) (map) (map)))
 
 ;; Register one trait and its method names.
 (def xat21-add-trait (st f)
@@ -369,7 +370,11 @@
       (xat21-collect-b (cdr forms) (if (null ir) st (put st 1 (cons ir (at st 1))))))))
 
 ;; Declaration table of a flattened program.
-(def xat21-collect (forms) (xat21-collect-b forms (xat21-collect-a forms (xat21-empty-st))))
+(def xat21-collect (forms) (xat21-collect-nt forms (map)))
+
+;; Declaration table of a flattened program whose 0-arity aliases named in `nts` are nominal newtypes: they keep
+;; their own type key (never expanded to the base) and count as ground, so dispatch matches the compiler's.
+(def xat21-collect-nt (forms nts) (xat21-collect-b forms (xat21-collect-a forms (put (xat21-empty-st) 9 nts))))
 
 ;;; ============================================================================
 ;;; Section 3: Types (aliases, keys, type variables, D5 contents)
@@ -398,7 +403,7 @@
     ((fx<= fuel 0) ty)
     ((xat21-name-p ty)
      (let ((a (get-or (at st 4) (xat21-lc ty) nil)))
-       (if (and (not (null a)) (null (at a 1)))
+       (if (and (not (null a)) (null (at a 1)) (not (has (at st 9) (xat21-lc ty))))
          (xat21-norm-ty (xat21-unrefine (at a 2)) st (fx- fuel 1))
          ty)))
     ((and (pairp ty) (xat21-plist-p ty) (xat21-name-p (car ty)) (has (at st 4) (xat21-lc (car ty)))
@@ -1213,7 +1218,7 @@
     ((xat21-name-p ty)
      (let ((s (xat21-lc ty)))
        (or (equal s "i64") (equal s "int") (equal s "str") (equal s "bool") (equal s "sym") (equal s "f64")
-           (equal s "num") (equal s "any") (xat21-type-head-p ty) (has (at st 2) s) (has (at st 3) s))))
+           (equal s "num") (equal s "any") (xat21-type-head-p ty) (has (at st 2) s) (has (at st 3) s) (has (at st 9) s))))
     ((pairp ty) (and (xat21-ground-p (car ty) st) (xat21-ground-p (cdr ty) st)))
     (t nil)))
 
@@ -1681,10 +1686,13 @@
 ;; module flattening (exports, imports and impl records for D6/D7); `reach` maps the lowercased names of reached
 ;; defs (nil: every def is reached). Returns `(cons t forms)` or `(cons nil diagnostic)`; a program with no reached
 ;; `dyn` is returned unchanged so the Wave-T18 checks keep their messages for unmodelled shapes.
-(def xat21-dyn-desugar (forms pre reach)
+(def xat21-dyn-desugar (forms pre reach) (xat21-dyn-desugar-nt forms pre reach (map)))
+
+;; `xat21-dyn-desugar` with the nominal newtype aliases `nts` (lowercased names) kept as distinct packed types.
+(def xat21-dyn-desugar-nt (forms pre reach nts)
   (if (not (xat21-has-dyn-p (list forms)))
     (cons t forms)
-    (let* ((st (xat21-collect forms))
+    (let* ((st (xat21-collect-nt forms nts))
            (w1 (xat21-walk-all forms st reach (map) (vec nil nil) nil nil nil)))
       (if (null (at w1 3))
         (cons t forms)
@@ -1696,12 +1704,13 @@
                  (body (xat21-finish-forms (at w2 0) (at w2 2) st (at tab 0) (at tab 2) nil))
                  (gf (xat21-gen-forms (at tab 1) nil nil))
                  (out (xat21-app (car gf) (xat21-app body (xat21-rw-dyn-list (cdr gf) st (at tab 0) nil))))
-                 (idx (xat21-cg-index out (xat21-collect out) (map) (map))))
+                 (idx (xat21-cg-index out (xat21-collect-nt out nts) (map) (map))))
             (xat21-let-ok ((_d8 (xat21-chk-d8 (map-keys (car idx)) idx)))
               (cons t out))))))))
 
-;; `alien-verify` entry (Section 5.1): closed-world dyn elimination before the Wave-T18 pass.
-(def xan-t21-dyn-desugar (forms pre reach) (xat21-dyn-desugar forms pre reach))
+;; `alien-verify` entry (Section 5.1): closed-world dyn elimination before the Wave-T18 pass; `nts` names the Wave-T21
+;; newtypes over a scalar, which `alien-verify` models as 0-arity aliases but packs as their own nominal types.
+(def xan-t21-dyn-desugar (forms pre reach nts) (xat21-dyn-desugar-nt forms pre reach nts))
 
 ;;; ============================================================================
 ;;; Section 12: Anonymous inline refinements and `let` / `lambda` predicates (Sections 5.4 and 5.5)

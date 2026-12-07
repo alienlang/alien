@@ -2485,7 +2485,10 @@ def xal_emit_struct(srec, smap, dmap):
     p_def = (("@[simp] def " + p_lname + " : AVal -> AVal\n" + "  | AVal.rawStruct 0 " + xal_lean_str(tag) + " [" + xal_join(wilds, ", ") + "] => aTrue\n" + "  | _ => AVal.nil\n") if al_truthy(is_raw_i64) else (("@[simp] def " + p_lname + " : AVal -> AVal\n" + "  | AVal.rawStruct 1 " + xal_lean_str(tag) + " [" + xal_join(wilds, ", ") + "] => aTrue\n" + "  | _ => AVal.nil\n") if al_truthy(is_raw_f64) else ("@[simp] def " + p_lname + " : AVal -> AVal\n" + "  | AVal.vec [" + xal_join(pat_elems, ", ") + "] => aTrue\n" + "  | _ => AVal.nil\n")))
     gpred = xal_struct_guard_pred(sn, srec)
     fdefs = xal_struct_acc_fns(sn, gpred, fields, ftypes, allow_big, tenv_s, 1, None)
-    return (sdef + mk_def + p_def + fdefs + "\n")
+    if al_truthy(xal_t21a_nt_srec_p(srec)):
+        return (sdef + xal_t21a_emit_nt_aval(srec, smap, dmap))
+    else:
+        return (sdef + mk_def + p_def + fdefs + "\n")
 
 # Formats an ADT variant's fields as Lean `(field : Type)` ctor params, renaming a binder that spells a type
 # parameter (it would capture it in the result type, e.g. `(Err (err err))`; fields are positional).

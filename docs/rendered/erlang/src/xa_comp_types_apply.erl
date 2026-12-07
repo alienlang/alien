@@ -1396,6 +1396,7 @@ xa_gtyp_apcv_plain(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Grhit, Curfn, F
         true -> xa_gtyp_chk_strict_lam_args(ArgsOrig, Ptypes, State, Dyn);
         false -> true
     end,
+    _Nt = xa_nt_gchk_call(Hn, Argc, ArgVals, State, Dyn),
     Dyn1 = case al_truthy(xa_gtyp_gen_pred_call_p(Hn, Argc, State)) of
         true -> Dyn;
         false -> case (al_truthy(Hasf) andalso
@@ -1589,67 +1590,74 @@ xa_gtyp_apcv_gen_check(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Rawps, Rawr
 xa_gtyp_apcv_bi(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc) ->
     Hn_1 = xa_bi_name(Hn),
     _Dop = xa_trdyn_bi_opaque(Hn_1, ArgVals, State, Dyn),
-    FastBi = xa_gtyp_apcv_fast_bi(Hn_1, Argc, ArgVals, State),
-    case (not (FastBi =:= slow)) of
-        true -> al_cons(FastBi, Dyn);
-        false -> case ((Hn_1 =:= "error") orelse (Hn_1 =:= "__xa_contract_fail")) of
-            true -> _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-            al_cons("__err__", Dyn);
-            false -> case (Hn_1 =:= "not") of
-                true -> _Sl_1 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-                al_cons("bool", Dyn);
-                false -> case ((Hn_1 =:= "vec") orelse
-                    (Hn_1 =:= "__xa_raw_f64_struct") orelse
-                    (Hn_1 =:= "__xa_raw_i64_struct")) of
-                    true -> _Sl_2 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-                    xa_gtyp_eval_vec(Hn_1, ArgsOrig, ArgVals, State, Dyn);
-                    false -> case (Hn_1 =:= "__xa_raw_f64_ref") of
-                        true -> al_cons("f64", Dyn);
-                        false -> case (Hn_1 =:= "__xa_raw_i64_ref") of
-                            true -> al_cons("i64", Dyn);
-                            false -> case ((Hn_1 =:= "__xa_plain_vec_p") orelse
-                                (Hn_1 =:= "__xa_raw_f64_struct_p") orelse
-                                (Hn_1 =:= "__xa_raw_i64_struct_p")) of
-                                true -> al_cons("bool", Dyn);
-                                false -> case (((Hn_1 =:= "vec-ref") orelse (Hn_1 =:= "at")) andalso (Argc =:= 2)) of
-                                    true -> _Sl_3 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-                                    Dyn1 = case (Hn_1 =:= "at") of
-                                        true -> xa_gtyp_chk_bi_args(Hn_1, Argc, ArgVals, 0, State, Dyn);
-                                        false -> Dyn
-                                    end,
-                                    xa_gtyp_eval_vecref(Hn_1, ArgsOrig, ArgVals, Env, State, Dyn1);
-                                    false -> case (((Hn_1 =:= "vec-set") orelse (Hn_1 =:= "put")) andalso (Argc =:= 3)) of
-                                        true -> _Sl_4 = xa_gtyp_chk_strict_lam_args(
-                                            ArgsOrig,
-                                            xa_gtyp_vecset_strict_exps(ArgsOrig, ArgVals, al_car(Dyn)),
-                                            State,
-                                            Dyn
-                                        ),
-                                        xa_gtyp_upd_keep_neg(
-                                            Hn_1,
-                                            al_cdr(ArgVals),
-                                            xa_gtyp_eval_vecset(Hn_1, ArgsOrig, ArgVals, State, Dyn),
-                                            State
-                                        );
-                                        false -> case ((Hn_1 =:= "vec-make") andalso (Argc =:= 2)) of
-                                            true -> _Sl_5 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-                                            xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, Env, State, Dyn);
-                                            false -> case al_truthy(xa_vlu_bi_p(Hn_1, Argc)) of
-                                                true -> _Sl_6 = case (Hn_1 =:= "vec-push") of
-                                                    true -> true;
-                                                    false -> xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn)
-                                                end,
-                                                xa_vlu_eval_bi(Hn_1, Argc, ArgsOrig, ArgVals, Env, State, Dyn);
-                                                false -> case al_truthy(xa_gtyp_packed_bi_p(Hn_1, Argc)) of
-                                                    true -> _Sl_7 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-                                                    Pres = xa_gtyp_eval_packed_vecn(Hn_1, Argc, ArgsOrig, ArgVals, Env, State, Dyn),
-                                                    case (not (Pres =:= nil orelse Pres =:= [])) of
-                                                        true -> Pres;
-                                                        false ->
-                                                            Dyn1_1 = xa_gtyp_chk_bi_args(Hn_1, Argc, ArgVals, 0, State, Dyn),
-                                                            al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn_1, Argc)), Dyn1_1)
-                                                    end;
-                                                    false -> xa_gtyp_apcv_bi_slow(Hn_1, ArgsOrig, ArgVals, Env, State, Dyn, Argc)
+    _Nte = xa_nt_gchk_call(Hn_1, Argc, ArgVals, State, Dyn),
+    FastBi = case al_truthy(xa_nt_cast_head_p(Hn_1)) of
+        true -> slow;
+        false -> xa_gtyp_apcv_fast_bi(Hn_1, Argc, ArgVals, State)
+    end,
+    case al_truthy(xa_nt_cast_head_p(Hn_1)) of
+        true -> al_cons(xa_nt_gcast_term(ArgsOrig, State), Dyn);
+        false -> case (not (FastBi =:= slow)) of
+            true -> al_cons(FastBi, Dyn);
+            false -> case ((Hn_1 =:= "error") orelse (Hn_1 =:= "__xa_contract_fail")) of
+                true -> _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
+                al_cons("__err__", Dyn);
+                false -> case (Hn_1 =:= "not") of
+                    true -> _Sl_1 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
+                    al_cons("bool", Dyn);
+                    false -> case ((Hn_1 =:= "vec") orelse
+                        (Hn_1 =:= "__xa_raw_f64_struct") orelse
+                        (Hn_1 =:= "__xa_raw_i64_struct")) of
+                        true -> _Sl_2 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
+                        xa_gtyp_eval_vec(Hn_1, ArgsOrig, ArgVals, State, Dyn);
+                        false -> case (Hn_1 =:= "__xa_raw_f64_ref") of
+                            true -> al_cons("f64", Dyn);
+                            false -> case (Hn_1 =:= "__xa_raw_i64_ref") of
+                                true -> al_cons("i64", Dyn);
+                                false -> case ((Hn_1 =:= "__xa_plain_vec_p") orelse
+                                    (Hn_1 =:= "__xa_raw_f64_struct_p") orelse
+                                    (Hn_1 =:= "__xa_raw_i64_struct_p")) of
+                                    true -> al_cons("bool", Dyn);
+                                    false -> case (((Hn_1 =:= "vec-ref") orelse (Hn_1 =:= "at")) andalso (Argc =:= 2)) of
+                                        true -> _Sl_3 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
+                                        Dyn1 = case (Hn_1 =:= "at") of
+                                            true -> xa_gtyp_chk_bi_args(Hn_1, Argc, ArgVals, 0, State, Dyn);
+                                            false -> Dyn
+                                        end,
+                                        xa_gtyp_eval_vecref(Hn_1, ArgsOrig, ArgVals, Env, State, Dyn1);
+                                        false -> case (((Hn_1 =:= "vec-set") orelse (Hn_1 =:= "put")) andalso (Argc =:= 3)) of
+                                            true -> _Sl_4 = xa_gtyp_chk_strict_lam_args(
+                                                ArgsOrig,
+                                                xa_gtyp_vecset_strict_exps(ArgsOrig, ArgVals, al_car(Dyn)),
+                                                State,
+                                                Dyn
+                                            ),
+                                            xa_gtyp_upd_keep_neg(
+                                                Hn_1,
+                                                al_cdr(ArgVals),
+                                                xa_gtyp_eval_vecset(Hn_1, ArgsOrig, ArgVals, State, Dyn),
+                                                State
+                                            );
+                                            false -> case ((Hn_1 =:= "vec-make") andalso (Argc =:= 2)) of
+                                                true -> _Sl_5 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
+                                                xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, Env, State, Dyn);
+                                                false -> case al_truthy(xa_vlu_bi_p(Hn_1, Argc)) of
+                                                    true -> _Sl_6 = case (Hn_1 =:= "vec-push") of
+                                                        true -> true;
+                                                        false -> xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn)
+                                                    end,
+                                                    xa_vlu_eval_bi(Hn_1, Argc, ArgsOrig, ArgVals, Env, State, Dyn);
+                                                    false -> case al_truthy(xa_gtyp_packed_bi_p(Hn_1, Argc)) of
+                                                        true -> _Sl_7 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
+                                                        Pres = xa_gtyp_eval_packed_vecn(Hn_1, Argc, ArgsOrig, ArgVals, Env, State, Dyn),
+                                                        case (not (Pres =:= nil orelse Pres =:= [])) of
+                                                            true -> Pres;
+                                                            false ->
+                                                                Dyn1_1 = xa_gtyp_chk_bi_args(Hn_1, Argc, ArgVals, 0, State, Dyn),
+                                                                al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn_1, Argc)), Dyn1_1)
+                                                        end;
+                                                        false -> xa_gtyp_apcv_bi_slow(Hn_1, ArgsOrig, ArgVals, Env, State, Dyn, Argc)
+                                                    end
                                                 end
                                             end
                                         end

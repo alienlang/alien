@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 25 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 package alien
 
@@ -2656,7 +2656,31 @@ func xacPreludeThmP(tname string) bool {
 		alEqual(tname, "aF32VecLenTyped_scale") ||
 		alTruthy(xacStrStartsWithP(tname, "__xal_inv_")) ||
 		alTruthy(xacPreludeT18AP(tname)) ||
-		alTruthy(xacPreludeT18BP(tname)))
+		alTruthy(xacPreludeT18BP(tname)) ||
+		alTruthy(xacPreludeT21cP(tname)))
+}
+
+// Identify the Wave-T21C Lean 4 prelude length lemmas of the vector append/push/sub/take/drop/tail builtins,
+// emitted into every extraction and so excluded from user theorem counts.
+// local
+func xacPreludeT21cP(tname string) bool {
+	return (alEqual(tname, "aVecAppend_vec_len") ||
+		alEqual(tname, "aVecAppend_i64_len") ||
+		alEqual(tname, "aVecAppend_i32_len") ||
+		alEqual(tname, "aVecAppend_u8_len") ||
+		alEqual(tname, "aVecPush_vec_len") ||
+		alEqual(tname, "aVecPush_i64_len") ||
+		alEqual(tname, "aVecPush_i32_len") ||
+		alEqual(tname, "aVecPush_u8_len") ||
+		alEqual(tname, "aVecSub_vec_len") ||
+		alEqual(tname, "aVecSub_i64_len") ||
+		alEqual(tname, "aVecAppendChecked_length") ||
+		alEqual(tname, "aVecPushChecked_length") ||
+		alEqual(tname, "aVecPushIntChecked_length") ||
+		alEqual(tname, "aVecSubChecked_length") ||
+		alEqual(tname, "aVecTakeChecked_length") ||
+		alEqual(tname, "aVecDropChecked_length") ||
+		alEqual(tname, "aVecTailChecked_length"))
 }
 
 // Identify Wave-T18D Lean 4 prelude helper theorems (first half) excluded from user theorem counts.

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 55 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 46 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -45,16 +45,6 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
-}
-function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
-  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
-  return m.has(k) ? m.get(k) : d;
-}
-function al_vec_get_or(v: any, i: any, d: any): any { // negative i counts from the end; out of range returns default
-  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
-  const idx = al_idx(i);
-  const k = idx < 0 ? v.length + idx : idx;
-  return (k >= 0 && k < v.length) ? v[k] : d;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -621,7 +611,7 @@ export function xalT21DefsLinksTypes(defs: unknown, links: unknown, acc: unknown
   }
 }
 
-/** Extracts the type-position worklist of a parsed XIF1 metadata record `f`. */
+/** Extracts the type-position worklist of a parsed XIF1 metadata record `f` (a `__xa_newtype_meta` contributes its base type). */
 export function xalT21MetaFormTypes(f: unknown): unknown {
   const h = stringDowncase(al_str(head(f)));
   const ml = xalListLen(f);
@@ -663,6 +653,12 @@ export function xalT21MetaFormTypes(f: unknown): unknown {
     return xalT21DefsLinksTypes(((ml >= 7n) ? nth(6n, f) : null), ((ml >= 8n) ? nth(7n, f) : null), null);
   } else if (al_equal(h, "__xa_tdef_meta")) {
     return xalT21DefsLinksTypes(((ml >= 5n) ? [nth(4n, f)] : null), ((ml >= 6n) ? nth(5n, f) : null), null);
+  } else if (al_equal(h, "__xa_newtype_meta")) {
+    if ((ml >= 5n)) {
+      return [nth(4n, f)];
+    } else {
+      return null;
+    }
   } else {
     return null;
   }
@@ -804,123 +800,6 @@ export function xalT21IfaceOkP(metas: XalStrlist, sigs: XalVeclist): boolean {
   );
 }
 
-/** Classifies one producer interface record: `2` (has `t21` marker), `1` (valid without `t21`), or `-1` (missing `t21`). */
-export function xalT21ProducerStatus(rec: readonly unknown[]): bigint {
-  const metas = al_at(rec, 1n);
-  const sigs = al_at(rec, 2n);
-  if (al_truthy(xalT15MemberP(xalT21MarkerStr(), metas))) {
-    return 2n;
-  } else if ((al_truthy(xalT21MetasNeedMarkerP(metas)) || al_truthy(xalT21SigsNeedMarkerP(sigs)))) {
-    return -1n;
-  } else {
-    return 1n;
-  }
-}
-
-/** Builds the per-producer Wave-T21 status cache (`idx -> 1|2|-1`) stored in `ictx` slot 6. */
-export function xalT21StatusMap(imap: XalIdxvecmap, ks: XalIntlist, acc: XalIdxintmap): XalIdxintmap {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const u = head(ks);
-    const rec = (imap.get(u) ?? null);
-    return xalT21StatusMap(imap, tail(ks), mapPut(acc, u, (al_truthy(rec) ? xalT21ProducerStatus(rec) : 1n)));
-  }
-}
-
-/** Formats the exact Section 7.1 missing-marker diagnostic for producer unit `u`. */
-export function xalT21MissingErr(u: bigint): string {
-  return ("cross-unit interface of " + al_str(u) + " uses Wave-T21 records without the t21 marker");
-}
-
-/** Validates producer `u` directly against `imap` before flattening metadata, raising on a missing `t21` marker. */
-export function xalT21ChkProducer(u: bigint, imap: XalIdxvecmap): boolean {
-  const rec = (imap.get(u) ?? null);
-  if ((al_truthy(rec) && (xalT21ProducerStatus(rec) === -1n))) {
-    throw new Error(xalT21MissingErr(u));
-  } else {
-    return true;
-  }
-}
-
-/** Validates producer `u` using the cached status map in `ictx` slot 6 (or `imap`), raising on a missing `t21` marker. */
-export function xalT21ChkProducerCtx(u: bigint, ictx: readonly unknown[]): boolean {
-  const stmap = al_vec_get_or(ictx, 6n, null);
-  if ((stmap === null)) {
-    return xalT21ChkProducer(u, al_at(ictx, 0n));
-  } else if ((al_map_get_or(stmap, u, 1n) === -1n)) {
-    throw new Error(xalT21MissingErr(u));
-  } else {
-    return true;
-  }
-}
-
-/** True when producer `u`'s interface carries `(__xa_xif_feat "t21")`. */
-export function xalT21ProducerHasMarkerP(u: bigint, ictx: readonly unknown[]): boolean {
-  const stmap = al_vec_get_or(ictx, 6n, null);
-  if ((stmap === null)) {
-    const rec = ((al_at(ictx, 0n)).get(u) ?? null);
-    return ((!(rec === null)) ? xalT15MemberP(xalT21MarkerStr(), al_at(rec, 1n)) : null);
-  } else {
-    return al_bool((al_map_get_or(stmap, u, 1n) === 2n));
-  }
-}
-
-/** Partitions sorted signature names by their producing unit index, adding every signature producer to `pset`. */
-export function xalT21GroupSigs(snames: XalStrlist, smap: XalVecmap, pset: XalIdxset, psigs: ReadonlyMap<bigint, XalStrlist>): unknown {
-  if ((snames === null)) {
-    return cons(pset, psigs);
-  } else {
-    const nm = head(snames);
-    const rec = (smap.get(nm) ?? null);
-    const u = al_at(rec, 0n);
-    return xalT21GroupSigs(tail(snames), smap, mapPut(pset, u, true), mapPut(psigs, u, cons(nm, al_map_get_or(psigs, u, null))));
-  }
-}
-
-/** Emits `(xif-unit <idx> <t21-p>)` followed by that producer's metadata and sorted signatures for each producer in `pids`. */
-export function xalT21EmitGroups(pids: XalIntlist, mset: XalIdxset, psigs: ReadonlyMap<bigint, XalStrlist>, ictx: readonly unknown[], acc: XalStrlist): XalStrlist {
-  if ((pids === null)) {
-    return acc;
-  } else {
-    const u = head(pids);
-    const _chk = xalT21ChkProducerCtx(u, ictx);
-    const imap = al_at(ictx, 0n);
-    const smap = al_at(ictx, 2n);
-    const umRev = (mset.has(u) ? xalXifMetaItemsOne(al_at((imap.get(u) ?? null), 1n), null) : null);
-    const usRev = xalXifSigItems(reverse(al_map_get_or(psigs, u, null)), smap, null);
-    if (((umRev === null) && (usRev === null))) {
-      return xalT21EmitGroups(tail(pids), mset, psigs, ictx, acc);
-    } else {
-      const hdr = ("(xif-unit " + al_str(u) + (al_truthy(xalT21ProducerHasMarkerP(u, ictx)) ? " t)\n" : " nil)\n"));
-      return xalT21EmitGroups(tail(pids), mset, psigs, ictx, append(usRev, append(umRev, cons(hdr, acc))));
-    }
-  }
-}
-
-/** Shared producer-grouped serializer for `xal-xif-meta-text-for` (phase-2 metadata imports; pins stay outside groups). */
-export function xalT21MetaTextFor(mods: XalIdxset, ictx: readonly unknown[]): string {
-  const pids = xalXifSortFx(mapKeys(mods));
-  const items = ((pids === null) ? null : xalT21EmitGroups(pids, mods, new Map(), ictx, null));
-  if ((items === null)) {
-    return "";
-  } else {
-    return bytesConcat(cons("(", append(reverse(items), [")\n"])));
-  }
-}
-
-/** Shared producer-grouped serializer for `xal-xif-text-of` (both metadata and signatures grouped per producer; `xif-ustd` outside). */
-export function xalT21TextOf(mods: XalIdxset, snames: XalStrlist, uItems: XalStrlist, ictx: readonly unknown[]): string {
-  const sg = xalT21GroupSigs(snames, al_at(ictx, 2n), mods, new Map());
-  const pids = xalXifSortFx(mapKeys(head(sg)));
-  const gItems = ((pids === null) ? null : xalT21EmitGroups(pids, mods, tail(sg), ictx, null));
-  if (((gItems === null) && (uItems === null))) {
-    return "";
-  } else {
-    return bytesConcat(cons("(", append(reverse(gItems), append(reverse(uItems), [")\n"]))));
-  }
-}
-
 /** Verifies linear-length grammar, budgets, canonical bounds, record C9 rejection, and `t21` marker validation. */
 export function xalT21StGrammar(): string | null {
   const okStubs = [
@@ -949,9 +828,17 @@ export function xalT21StGrammar(): string | null {
     return "Self-test failed: XIF1 rejected a valid Pillar C linear-length stub";
   } else if ((!(al_truthy(xalT21StAllStubsP(badStubs, null))))) {
     return "Self-test failed: XIF1 accepted an invalid Pillar C linear-length stub";
+  } else if ((!((xalErrOf(xalXifParse(xalT21StNtXif("(+ 2 3)"))) === null) &&
+    al_truthy(xalErrOf(xalXifParse(xalT21StNtXif("(* 1048576 (* 2 3))"))))))) {
+    return "Self-test failed: XIF1 newtype base type skipped Pillar C linear-length validation";
   } else {
     return null;
   }
+}
+
+/** One-newtype XIF1 interface (marker plus a `__xa_newtype_meta` whose base is `(vec i64 <len>)`). */
+export function xalT21StNtXif(lenSrc: string): string {
+  return ("XIF1\nT big\nM (__xa_xif_feat \"t21\")\nM (__xa_newtype_meta \"big\" 0 () (vec i64 " + lenSrc + ") \"val\" nil)\n");
 }
 
 /** Checks that every stub in `xs` matches expected validity `want`. */
@@ -1034,7 +921,7 @@ export function xalT21StProvenance(): string | null {
   );
   const errMiBad = xaTry(
     (() => {
-      return xalXifMetaItems([0n], imapMBad, null);
+      return xalXifMetaItems([0n], ictxMBad, null);
     })
   );
   const errSelBad = xaTry(

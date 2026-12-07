@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; A type pattern on a newtype tests its base representation when the other members are disjoint.
+(newtype UserId i64)
+(def- f ((x (or UserId str))) -> i64 (match x ((: u UserId) (userid-val u)) ((: s str) (len s))))
+(def main () (list (f (make-userid 5)) (f "abc")))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -4980,8 +4980,11 @@ def xa_air_rt_w1n_flt_routines():
     return xa_append_fast(xa_air_rt_w1n_flt_part_1(), __th_9)
 
 # Raw-f64 reductions of `f64-vec-sum` and `f64-vec-dot` (the boxed rt_b_f64_vec_sum / rt_b_f64_vec_dot box these
-# results): the exact kind and length checks, sandbox charge and 4-chunk AVX2/FMA reduction, returned in an f64
-# register. H2L calls them directly so a result that feeds unboxed f64 arithmetic is never boxed.
+# results), returned in an f64 register. The entries do the exact kind and length checks, then tail-call the chunk
+# kernel for a vector below 16384 lanes outside sandbox mode 2, so they need no frame; a larger or sandboxed vector
+# takes the `_big` routine (sandbox charge, then the same kernel or the fixed 4-chunk AVX2/FMA reduction). H2L calls
+# the entries directly, and both backends treat them as non-collecting call sites (only their raising paths allocate),
+# so a result that feeds unboxed f64 arithmetic is never boxed and the caller needs no GC frame for the call.
 def xa_air_rt_w1n_f64v_red_routines():
     return [
         [
@@ -4990,92 +4993,103 @@ def xa_air_rt_w1n_f64v_red_routines():
             [[sym("v"), sym("val")]],
             sym("->"),
             [sym("f64")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
                 [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
                 [
                     sym("if"),
-                    [sym("!="), [sym("and"), sym("w"), 7], 5],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("w")], [sym("ret"), [sym("f"), 0.0]]]
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("and"), sym("w"), 7], 5],
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248],
+                            56
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_w1n_err_not_f64v_f64", sym("w")]
                 ],
                 [
                     sym("let"),
-                    [[sym("ov"), sym("i64"), [sym("-"), sym("w"), 5]]],
+                    [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 8]]],
                     [
                         sym("if"),
-                        [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], 248], 56],
-                        [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("w")], [sym("ret"), [sym("f"), 0.0]]]
+                        [sym("or"), [sym(">="), sym("n"), 16384], [sym("=="), [sym("tc-load"), sym("sandbox")], 2]],
+                        [sym("tailcall"), "rt_w1n_f64_sum_u_big", sym("v"), sym("n")]
                     ],
                     [
-                        sym("let"),
+                        sym("tailcall"),
+                        "rt_w1d_f64_sum_chunk",
+                        sym("v"),
+                        0,
+                        sym("n"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_f64_sum_u_big",
+            [[sym("v"), sym("val")], [sym("n"), sym("i64")]],
+            sym("->"),
+            [sym("f64")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("n"), 1]]
+            ],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("has_avx"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("<"), sym("n"), 16384],
+                    [sym("tailcall"), "rt_w1d_f64_sum_chunk", sym("v"), 0, sym("n"), sym("has_avx")]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("ch"), sym("i64"), [sym("and"), [sym("shr"), sym("n"), 2], -8]],
                         [
-                            [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 8]],
-                            [sym("acc"), sym("f64"), [sym("f"), 0.0]]
+                            sym("c0"),
+                            sym("f64"),
+                            [sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), 0, sym("ch"), sym("has_avx")]
                         ],
                         [
-                            sym("if"),
-                            [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                            [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("n"), 1]]
+                            sym("c1"),
+                            sym("f64"),
+                            [sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), sym("ch"), sym("ch"), sym("has_avx")]
                         ],
                         [
-                            sym("let"),
+                            sym("c2"),
+                            sym("f64"),
+                            [sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), [sym("*"), sym("ch"), 2], sym("ch"), sym("has_avx")]
+                        ],
+                        [sym("s3"), sym("i64"), [sym("*"), sym("ch"), 3]],
+                        [
+                            sym("c3"),
+                            sym("f64"),
                             [
-                                [
-                                    sym("has_avx"),
-                                    sym("i64"),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0]
-                                ]
-                            ],
-                            [
-                                sym("if"),
-                                [sym(">="), sym("n"), 16384],
-                                [
-                                    sym("let*"),
-                                    [
-                                        [sym("ch"), sym("i64"), [sym("and"), [sym("shr"), sym("n"), 2], -8]],
-                                        [
-                                            sym("c0"),
-                                            sym("f64"),
-                                            [sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), 0, sym("ch"), sym("has_avx")]
-                                        ],
-                                        [
-                                            sym("c1"),
-                                            sym("f64"),
-                                            [sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), sym("ch"), sym("ch"), sym("has_avx")]
-                                        ],
-                                        [
-                                            sym("c2"),
-                                            sym("f64"),
-                                            [sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), [sym("*"), sym("ch"), 2], sym("ch"), sym("has_avx")]
-                                        ],
-                                        [sym("s3"), sym("i64"), [sym("*"), sym("ch"), 3]],
-                                        [
-                                            sym("c3"),
-                                            sym("f64"),
-                                            [
-                                                sym("call"),
-                                                "rt_w1d_f64_sum_chunk",
-                                                sym("v"),
-                                                sym("s3"),
-                                                [sym("-"), sym("n"), sym("s3")],
-                                                sym("has_avx")
-                                            ]
-                                        ]
-                                    ],
-                                    [
-                                        sym("set!"),
-                                        sym("acc"),
-                                        [sym("fadd"), [sym("fadd"), sym("c0"), sym("c1")], [sym("fadd"), sym("c2"), sym("c3")]]
-                                    ]
-                                ],
-                                [
-                                    sym("set!"),
-                                    sym("acc"),
-                                    [sym("call"), "rt_w1d_f64_sum_chunk", sym("v"), 0, sym("n"), sym("has_avx")]
-                                ]
+                                sym("call"),
+                                "rt_w1d_f64_sum_chunk",
+                                sym("v"),
+                                sym("s3"),
+                                [sym("-"), sym("n"), sym("s3")],
+                                sym("has_avx")
                             ]
-                        ],
-                        [sym("ret"), sym("acc")]
+                        ]
+                    ],
+                    [
+                        sym("ret"),
+                        [sym("fadd"), [sym("fadd"), sym("c0"), sym("c1")], [sym("fadd"), sym("c2"), sym("c3")]]
                     ]
                 ]
             ]
@@ -5086,6 +5100,7 @@ def xa_air_rt_w1n_f64v_red_routines():
             [[sym("a"), sym("val")], [sym("b"), sym("val")]],
             sym("->"),
             [sym("f64")],
+            [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
                 [
@@ -5103,7 +5118,7 @@ def xa_air_rt_w1n_f64v_red_routines():
                             56
                         ]
                     ],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("wa")], [sym("ret"), [sym("f"), 0.0]]]
+                    [sym("tailcall"), "rt_w1n_err_not_f64v_f64", sym("wa")]
                 ],
                 [
                     sym("if"),
@@ -5116,101 +5131,489 @@ def xa_air_rt_w1n_f64v_red_routines():
                             56
                         ]
                     ],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("wb")], [sym("ret"), [sym("f"), 0.0]]]
+                    [sym("tailcall"), "rt_w1n_err_not_f64v_f64", sym("wb")]
+                ],
+                [
+                    sym("let"),
+                    [[sym("na"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5]], 8]]],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("na"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5]], 8]],
+                        [sym("tailcall"), "rt_w1n_prim_oob_f64"]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym(">="), sym("na"), 16384], [sym("=="), [sym("tc-load"), sym("sandbox")], 2]],
+                        [sym("tailcall"), "rt_w1n_f64_dot_u_big", sym("a"), sym("b"), sym("na")]
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_w1d_f64_dot_chunk",
+                        sym("a"),
+                        sym("b"),
+                        0,
+                        sym("na"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_f64_dot_u_big",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")], [sym("na"), sym("i64")]],
+            sym("->"),
+            [sym("f64")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("na"), 1]]
+            ],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("has_avx"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("<"), sym("na"), 16384],
+                    [sym("tailcall"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), 0, sym("na"), sym("has_avx")]
                 ],
                 [
                     sym("let*"),
                     [
-                        [sym("na"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5]], 8]],
-                        [sym("nb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5]], 8]]
+                        [sym("ch"), sym("i64"), [sym("and"), [sym("shr"), sym("na"), 2], -8]],
+                        [
+                            sym("c0"),
+                            sym("f64"),
+                            [sym("call"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), 0, sym("ch"), sym("has_avx")]
+                        ],
+                        [
+                            sym("c1"),
+                            sym("f64"),
+                            [sym("call"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), sym("ch"), sym("ch"), sym("has_avx")]
+                        ],
+                        [
+                            sym("c2"),
+                            sym("f64"),
+                            [
+                                sym("call"),
+                                "rt_w1d_f64_dot_chunk",
+                                sym("a"),
+                                sym("b"),
+                                [sym("*"), sym("ch"), 2],
+                                sym("ch"),
+                                sym("has_avx")
+                            ]
+                        ],
+                        [sym("s3"), sym("i64"), [sym("*"), sym("ch"), 3]],
+                        [
+                            sym("c3"),
+                            sym("f64"),
+                            [
+                                sym("call"),
+                                "rt_w1d_f64_dot_chunk",
+                                sym("a"),
+                                sym("b"),
+                                sym("s3"),
+                                [sym("-"), sym("na"), sym("s3")],
+                                sym("has_avx")
+                            ]
+                        ]
                     ],
                     [
+                        sym("ret"),
+                        [sym("fadd"), [sym("fadd"), sym("c0"), sym("c1")], [sym("fadd"), sym("c2"), sym("c3")]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_err_not_f64v_f64",
+            [[sym("w"), sym("i64")]],
+            sym("->"),
+            [sym("f64")],
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_err_not_f64v", sym("w")],
+            [sym("ret"), [sym("f"), 0.0]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_prim_oob_f64",
+            None,
+            sym("->"),
+            [sym("f64")],
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_prim_oob"],
+            [sym("ret"), [sym("f"), 0.0]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_err_not_f64_val",
+            [[sym("w"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_err_not_f64", sym("w")],
+            [sym("ret"), [None]]
+        ]
+    ]
+
+# Unboxed-scalar `f64-vec-axpy` and `f64-vec-scale` entries. H2L calls them when the scalar operand is a proven or
+# unboxed f64, so the boxed routines' scalar check could not fail and the caller never boxes it; the boxed routines
+# check their scalar in their own order, then tail-call these. The lane kernels hand back the result vector, so the
+# in-place axpy needs no frame on its in-place path.
+def xa_air_rt_w1n_f64v_blas_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_b_f64_vec_axpy_u",
+            [[sym("sc"), sym("f64")], [sym("x"), sym("val")], [sym("y"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("wx"), sym("i64"), [sym("val->i64"), sym("x")]],
+                    [sym("wy"), sym("i64"), [sym("val->i64"), sym("y")]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("and"), sym("wx"), 7], 5],
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wx"), 5]], 0], 248],
+                            56
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wx")]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("and"), sym("wy"), 7], 5],
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wy"), 5]], 0], 248],
+                            56
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wy")]
+                ],
+                [
+                    sym("let"),
+                    [[sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wx"), 5]], 8]]],
+                    [
                         sym("if"),
-                        [sym("!="), sym("na"), sym("nb")],
-                        [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [sym("f"), 0.0]]]
+                        [sym("!="), sym("nx"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wy"), 5]], 8]],
+                        [sym("tailcall"), "rt_prim_oob_val"]
                     ],
                     [
                         sym("if"),
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                        [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("na"), 1]]
+                        [sym("tailcall"), "rt_w1n_f64_vec_axpy_u_slow", sym("sc"), sym("x"), sym("y"), sym("nx")]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("totb"), sym("i64"), [sym("+"), 16, [sym("shl"), sym("nx"), 3]]],
+                            [sym("cur"), sym("i64"), [sym("hp-get")]],
+                            [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("u<"), sym("nxt"), sym("cur")], [sym("u>"), sym("nxt"), [sym("hl-get")]]],
+                            [sym("tailcall"), "rt_w1n_f64_vec_axpy_u_slow", sym("sc"), sym("x"), sym("y"), sym("nx")]
+                        ],
+                        [sym("hp-set"), sym("nxt")],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("cur")],
+                            0,
+                            [sym("or"), [sym("shl"), sym("totb"), 8], 56]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8, sym("nx")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("has_avx"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0]
+                                ]
+                            ],
+                            [
+                                sym("tailcall"),
+                                "rt_w1d_f64_axpy_lanes",
+                                [sym("+"), sym("cur"), 16],
+                                [sym("+"), sym("wx"), 11],
+                                [sym("+"), sym("wy"), 11],
+                                [sym("if"), [sym("!="), sym("has_avx"), 0], [sym("shr"), sym("nx"), 2], 0],
+                                [sym("if"), [sym("!="), sym("has_avx"), 0], [sym("and"), sym("nx"), 3], sym("nx")],
+                                sym("sc"),
+                                [sym("i64->val"), [sym("or"), sym("cur"), 5]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_f64_vec_axpy_u_slow",
+            [[sym("sc"), sym("f64")], [sym("x"), sym("val")], [sym("y"), sym("val")], [sym("nx"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("nx"), 1]]
+            ],
+            [
+                sym("let*"),
+                [
+                    [sym("totb"), sym("i64"), [sym("+"), 16, [sym("*"), sym("nx"), 8]]],
+                    [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+                    [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]],
+                    [
+                        sym("has_avx"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0]
+                    ]
+                ],
+                [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 56]],
+                [sym("store"), sym("i64"), sym("pp"), 8, sym("nx")],
+                [
+                    sym("tailcall"),
+                    "rt_w1d_f64_axpy_lanes",
+                    [sym("+"), sym("p"), 16],
+                    [sym("+"), [sym("val->i64"), sym("x")], 11],
+                    [sym("+"), [sym("val->i64"), sym("y")], 11],
+                    [sym("if"), [sym("!="), sym("has_avx"), 0], [sym("shr"), sym("nx"), 2], 0],
+                    [sym("if"), [sym("!="), sym("has_avx"), 0], [sym("and"), sym("nx"), 3], sym("nx")],
+                    sym("sc"),
+                    [sym("i64->val"), [sym("or"), sym("p"), 5]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_fbip_f64_vec_axpy_u",
+            [[sym("sc"), sym("f64")], [sym("x"), sym("val")], [sym("y"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_b_f64_vec_axpy_u", sym("sc"), sym("x"), sym("y")]
+            ],
+            [
+                sym("let"),
+                [
+                    [sym("wx"), sym("i64"), [sym("val->i64"), sym("x")]],
+                    [sym("wy"), sym("i64"), [sym("val->i64"), sym("y")]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("and"), sym("wx"), 7], 5],
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wx"), 5]], 0], 248],
+                            56
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wx")]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("and"), sym("wy"), 7], 5],
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wy"), 5]], 0], 248],
+                            56
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wy")]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("oy"), sym("i64"), [sym("-"), sym("wy"), 5]],
+                        [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
+                        [sym("ab"), sym("i64"), [sym("tc-load"), sym("arena-base")]],
+                        [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
+                        [sym("lo"), sym("i64"), [sym("select"), [sym("u<"), sym("ns"), sym("ab")], sym("ab"), sym("ns")]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("or"), [sym("u<"), sym("oy"), sym("lo")], [sym("u>="), sym("oy"), sym("ne")]],
+                            [
+                                sym("or"),
+                                [sym("!="), sym("ab"), 0],
+                                [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                                [
+                                    sym("and"),
+                                    [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                                    [sym("!="), [sym("tc-load"), sym("sandbox")], 3]
+                                ],
+                                [sym("u<"), sym("oy"), [sym("tc-load"), sym("old-start")]],
+                                [sym("u>="), sym("oy"), [sym("tc-load"), sym("old-bump")]]
+                            ]
+                        ],
+                        [sym("tailcall"), "rt_b_f64_vec_axpy_u", sym("sc"), sym("x"), sym("y")]
                     ],
                     [
                         sym("let"),
                         [
+                            [sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wx"), 5]], 8]],
                             [
                                 sym("has_avx"),
                                 sym("i64"),
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0]
-                            ],
-                            [sym("acc"), sym("f64"), [sym("f"), 0.0]]
+                            ]
                         ],
                         [
                             sym("if"),
-                            [sym(">="), sym("na"), 16384],
-                            [
-                                sym("let*"),
-                                [
-                                    [sym("ch"), sym("i64"), [sym("and"), [sym("shr"), sym("na"), 2], -8]],
-                                    [
-                                        sym("c0"),
-                                        sym("f64"),
-                                        [sym("call"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), 0, sym("ch"), sym("has_avx")]
-                                    ],
-                                    [
-                                        sym("c1"),
-                                        sym("f64"),
-                                        [sym("call"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), sym("ch"), sym("ch"), sym("has_avx")]
-                                    ],
-                                    [
-                                        sym("c2"),
-                                        sym("f64"),
-                                        [
-                                            sym("call"),
-                                            "rt_w1d_f64_dot_chunk",
-                                            sym("a"),
-                                            sym("b"),
-                                            [sym("*"), sym("ch"), 2],
-                                            sym("ch"),
-                                            sym("has_avx")
-                                        ]
-                                    ],
-                                    [sym("s3"), sym("i64"), [sym("*"), sym("ch"), 3]],
-                                    [
-                                        sym("c3"),
-                                        sym("f64"),
-                                        [
-                                            sym("call"),
-                                            "rt_w1d_f64_dot_chunk",
-                                            sym("a"),
-                                            sym("b"),
-                                            sym("s3"),
-                                            [sym("-"), sym("na"), sym("s3")],
-                                            sym("has_avx")
-                                        ]
-                                    ]
-                                ],
-                                [
-                                    sym("set!"),
-                                    sym("acc"),
-                                    [sym("fadd"), [sym("fadd"), sym("c0"), sym("c1")], [sym("fadd"), sym("c2"), sym("c3")]]
-                                ]
-                            ],
-                            [
-                                sym("set!"),
-                                sym("acc"),
-                                [sym("call"), "rt_w1d_f64_dot_chunk", sym("a"), sym("b"), 0, sym("na"), sym("has_avx")]
-                            ]
+                            [sym("!="), sym("nx"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("oy")], 8]],
+                            [sym("tailcall"), "rt_prim_oob_val"]
                         ],
-                        [sym("ret"), sym("acc")]
+                        [
+                            sym("tailcall"),
+                            "rt_w1d_f64_axpy_lanes",
+                            [sym("+"), sym("wy"), 11],
+                            [sym("+"), sym("wx"), 11],
+                            [sym("+"), sym("wy"), 11],
+                            [sym("if"), [sym("!="), sym("has_avx"), 0], [sym("shr"), sym("nx"), 2], 0],
+                            [sym("if"), [sym("!="), sym("has_avx"), 0], [sym("and"), sym("nx"), 3], sym("nx")],
+                            sym("sc"),
+                            sym("y")
+                        ]
                     ]
                 ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_f64_vec_scale_u",
+            [[sym("v"), sym("val")], [sym("sc"), sym("f64")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("let"),
+                [[sym("wv"), sym("i64"), [sym("val->i64"), sym("v")]]],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("and"), sym("wv"), 7], 5],
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5]], 0], 248],
+                            56
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wv")]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5]], 8]],
+                        [sym("totb"), sym("i64"), [sym("+"), 16, [sym("shl"), sym("n"), 3]]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                        [sym("tailcall"), "rt_w1n_f64_vec_scale_u_slow", sym("v"), sym("sc"), sym("n")]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("cur"), sym("i64"), [sym("hp-get")]],
+                            [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("u<"), sym("nxt"), sym("cur")], [sym("u>"), sym("nxt"), [sym("hl-get")]]],
+                            [sym("tailcall"), "rt_w1n_f64_vec_scale_u_slow", sym("v"), sym("sc"), sym("n")]
+                        ],
+                        [sym("hp-set"), sym("nxt")],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("cur")],
+                            0,
+                            [sym("or"), [sym("shl"), sym("totb"), 8], 56]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8, sym("n")],
+                        [
+                            sym("call-void"),
+                            "rt_w1d_f64_scale_lanes",
+                            [sym("+"), sym("cur"), 16],
+                            [sym("+"), sym("wv"), 11],
+                            sym("n"),
+                            sym("sc")
+                        ],
+                        [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_f64_vec_scale_u_slow",
+            [[sym("v"), sym("val")], [sym("sc"), sym("f64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("n"), 1]]
+            ],
+            [
+                sym("let*"),
+                [
+                    [sym("totb"), sym("i64"), [sym("+"), 16, [sym("*"), sym("n"), 8]]],
+                    [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+                    [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+                ],
+                [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 56]],
+                [sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                [
+                    sym("call-void"),
+                    "rt_w1d_f64_scale_lanes",
+                    [sym("+"), sym("p"), 16],
+                    [sym("+"), [sym("val->i64"), sym("v")], 11],
+                    sym("n"),
+                    sym("sc")
+                ],
+                [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
             ]
         ]
     ]
 
-# The f64 binary-op routines followed by the raw-f64 f64-vec reductions.
+# The f64 binary-op routines followed by the raw-f64 f64-vec reductions and unboxed-scalar BLAS-1 entries.
 def xa_air_rt_w1n_f64_ops():
-    return append(xa_air_rt_w1n_f64_binops(), xa_air_rt_w1n_f64v_red_routines())
+    return append(
+        xa_air_rt_w1n_f64_binops(),
+        append(xa_air_rt_w1n_f64v_red_routines(), xa_air_rt_w1n_f64v_blas_routines())
+    )
 
 # Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
 # fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.

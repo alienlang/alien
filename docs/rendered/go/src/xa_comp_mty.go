@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 85 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 87 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -273,7 +273,9 @@ func xaMtyNomClasses(nm any, st0 any) any {
 
 // Classes a base-type string occupies.
 func xaMtyBaseClasses(m any, st0 any) any {
-	if alTruthy(xaStrIn(m, "i64", "fixnum")) {
+	if alTruthy(xaNtCodeP(m)) {
+		return xaMtyNtClasses(xaNtCodeName(m), st0)
+	} else if alTruthy(xaStrIn(m, "i64", "fixnum")) {
 		return []any{"FIX"}
 	} else if alTruthy(xaStrIn(m, "int", "integer")) {
 		return []any{"FIX", "BIG"}
@@ -308,6 +310,34 @@ func xaMtyBaseClasses(m any, st0 any) any {
 	}
 }
 
+// Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+func xaMtyNtClasses(n any, st0 any) any {
+	c := xaNteNameCode(n, st0)
+	if alEqual(c, 0) {
+		return []any{"ANY"}
+	} else if alEqual(c, 1) {
+		return xaMtyBaseClasses("i64", st0)
+	} else if stringp(c) {
+		return xaMtyBaseClasses(c, st0)
+	} else {
+		return []any{"ANY"}
+	}
+}
+
+// Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+func xaMtyNtMayP(n any, m any, cls any, cx any) any {
+	c := xaNteNameCode(n, nth(1, cx))
+	if alEqual(c, 0) {
+		return true
+	} else if alEqual(c, 1) {
+		return xaMtyStrMayP("i64", m, cls, cx)
+	} else if stringp(c) {
+		return xaMtyStrMayP(c, m, cls, cx)
+	} else {
+		return true
+	}
+}
+
 // Runtime classes of one member; unknown and parametric members are `"ANY"`.
 func xaMtyClasses(m any, st0 any) any {
 	if (m == nil) {
@@ -316,7 +346,9 @@ func xaMtyClasses(m any, st0 any) any {
 		return xaMtyBaseClasses(m, st0)
 	} else if (pairp(m) && alEqual(alHead(m), "g")) {
 		nm := nth(1, m)
-		if alTruthy(xaGtrecNameP(nm)) {
+		if (!(xaNtRep(nm, st0) == nil)) {
+			return xaMtyNtClasses(nm, st0)
+		} else if alTruthy(xaGtrecNameP(nm)) {
 			return []any{"R"}
 		} else if alEqual(nm, "list") {
 			return []any{"NIL", "PAIR"}
@@ -471,6 +503,10 @@ func xaMtyExactLoop(stk any, cx any) any {
 			return xaMtyExactLoop(rem, cx)
 		} else if (pairp(d) && (alEqual(alHead(d), "?") || alEqual(alHead(d), "or"))) {
 			return xaMtyExactLoop(xaAppendFast(xaMtyMembers(d, nth(0, cx)), rem), cx)
+		} else if alTruthy(xaNtCodeP(d)) {
+			return nil
+		} else if (pairp(d) && alEqual(alHead(d), "g") && (!(xaNtRep(nth(1, d), nth(1, cx)) == nil))) {
+			return nil
 		} else if stringp(d) {
 			if alTruthy(xaTypIsStructP(d)) {
 				tm := xaSbGetVal(alCat(" ?typmeta:", alSub(d, 7, alLen(d))), nth(1, cx))
@@ -574,7 +610,9 @@ func xaMtyNomMayP(nm any, m any, cls any, cx any) any {
 
 // Predicate inclusion for a base-type string member `tm` of a pattern type.
 func xaMtyStrMayP(tm any, m any, cls any, cx any) any {
-	if alTruthy(xaStrIn(tm, "i64", "fixnum")) {
+	if alTruthy(xaNtCodeP(tm)) {
+		return xaMtyNtMayP(xaNtCodeName(tm), m, cls, cx)
+	} else if alTruthy(xaStrIn(tm, "i64", "fixnum")) {
 		return alEqual(cls, "FIX")
 	} else if alTruthy(xaStrIn(tm, "int", "integer")) {
 		return xaStrIn(cls, "FIX", "BIG")
@@ -688,6 +726,8 @@ func xaMtyTmMayP(tm any, m any, cls any, cx any) any {
 			return xaStrIn(cls, "MAP", "R")
 		} else if alTruthy(xaStrIn(nm, "pid", "future")) {
 			return alEqual(cls, alCat("K:", nm))
+		} else if (!(xaNtRep(nm, nth(1, cx)) == nil)) {
+			return xaMtyNtMayP(nm, m, cls, cx)
 		} else {
 			return xaMtyNomMayP(nm, m, cls, cx)
 		}

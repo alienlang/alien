@@ -30,6 +30,7 @@
 (import dw.aql)
 (import dw.aql_exec_vec)
 (import dw.aql_exec_ext)
+(import dw.aql_exec_fast :as fast)
 (import dw.aql_exec_par)
 (import dw.aql_session)
 (import dw.sql_render)
@@ -2219,6 +2220,83 @@
          (_rm (xa-try (lambda () (sys-unlink fp)))))
     ok))
 
+;; Keep exact floating bits (including signed zero) when comparing the two Q1 accumulator layouts.
+(def- w8b-q1-cell-key ((v dw.schema/DwVal)) -> str
+  (match v
+    ((dw.schema/DwValF64 f) (str (f64->bits f)))
+    (_ (str v))))
+
+;; Compare each projected cell and ignore the reference's trailing SUM(tax).
+(def- w8b-q1-row-bits-p ((a (pvec dw.schema/DwVal)) (b (pvec dw.schema/DwVal)) (i i64) (n i64)) -> bool
+  (or (fx= i n)
+      (and (equal (w8b-q1-cell-key (pvec-ref a i)) (w8b-q1-cell-key (pvec-ref b i)))
+           (w8b-q1-row-bits-p a b (fx+ i 1) n))))
+
+;; Check every group, not just the first row, before accepting accumulator parity.
+(def- w8b-q1-rows-bits-p ((a (list (pvec dw.schema/DwVal))) (b (list (pvec dw.schema/DwVal)))) -> bool
+  (cond
+    ((null a) (null b))
+    ((null b) nil)
+    (t (let ((n (pvec-len (car a))))
+         (and (fx= (pvec-len (car b)) (fx+ n 1))
+              (w8b-q1-row-bits-p (car a) (car b) 0 n)
+              (w8b-q1-rows-bits-p (cdr a) (cdr b)))))))
+
+;; Keep fully accepted and residual-filter work items in the same typed vector.
+(def- w8b-q1-item ((ch dw.column/DwChunk) (pred (? dw.plan/DwPred))) -> (pair dw.column/DwChunk (? dw.plan/DwPred))
+  (cons ch pred))
+
+;; Verify that the slice used the intended layout and accepted exactly the expected rows.
+(def- w8b-q1-slice-ok ((acc fast/D2Q1Acc) (packed bool) (want i64)) -> bool
+  (let* ((cnt (fast/d2q1acc-cnt acc)) (groups (len cnt)))
+    (and (fx> groups 0)
+         (fx= (len (fast/d2q1acc-stax acc)) (if packed 0 groups))
+         (fx= (i64-vec-sum cnt) want))))
+
+;; Check the raw slice layout before finalization or merge can hide a fallback.
+(def- w8b-q1-fused-rows ((tab dw.column/DwTable) (q str) (split bool) (packed bool) (matched i64))
+                         -> (? (list (pvec dw.schema/DwVal)))
+  (match (dw.aql/dw-aql-parse-plan (put (make-map) "li" tab) q)
+    ((result/Ok bound)
+     (match (dw.aql/dwaqlbound-plan bound)
+       ((dw.plan/PlanHashAgg (dw.plan/PlanScan _ _ pred) gcs aggs)
+        (let ((plan (fast/dw-fast-plan-d2-q1 tab pred gcs aggs)))
+          (if (or (null plan) (null pred)) nil
+            (let* ((st (pvec-ref (dw.column/dwtable-stripes tab) 0))
+                   (ch (pvec-ref (dw.column/dwstripe-chunks st) 0))
+                   (nr (dw.column/dwchunk-rows ch))
+                   (work (pvec-push (pvec-push (pvec-empty) (w8b-q1-item ch nil)) (w8b-q1-item ch pred))))
+              (cond
+                ((or (fx<= matched 0) (fx>= matched nr)) nil)
+                (split
+                 (let ((all (fast/dw-fast-d2-q1-slice plan work 0 1))
+                       (filtered (fast/dw-fast-d2-q1-slice plan work 1 2)))
+                   (if (and (w8b-q1-slice-ok all packed nr) (w8b-q1-slice-ok filtered packed matched))
+                     (fast/dw-fast-d2-q1-finalize plan (fast/dw-fast-d2-q1-merge plan (list all filtered)))
+                     nil)))
+                (t
+                 (let ((acc (fast/dw-fast-d2-q1-slice plan work 0 2)))
+                   (if (w8b-q1-slice-ok acc packed (fx+ nr matched))
+                     (fast/dw-fast-d2-q1-finalize plan acc)
+                     nil))))))))
+       (_ nil)))
+    (_ nil)))
+
+;; SUM(tx) forces the unpacked layout with identical matching rows, partitioning and shared outputs.
+(def- w8b-packed-q1-ok ((tab dw.column/DwTable)) -> bool
+  (let* ((cutoff 950)
+         ;; The fixture has one row per dt starting at zero.
+         (matched (fx+ cutoff 1))
+         (prefix (cat "(query :from li :where (<= dt " (str cutoff) ") :group (rf ls) :select "
+                      "((sum dt) (sum ep) (sum (* ep (- 1.0 dc))) (sum (* (* ep (- 1.0 dc)) (+ 1.0 tx))) (sum dc) (count *)"))
+         (packed (cat prefix "))")) (generic (cat prefix " (sum tx)))"))
+         (a (w8b-q1-fused-rows tab packed nil t matched))
+         (b (w8b-q1-fused-rows tab packed t t matched)))
+    (and (fx= (length a) 6) (fx= (length b) 6)
+         (w8b-q1-rows-bits-p a (w8b-q1-fused-rows tab generic nil nil matched))
+         (w8b-q1-rows-bits-p b (w8b-q1-fused-rows tab generic t nil matched)))))
+
+;; Exercise footer-only reads, pruning, and fused aggregation on the same Snappy fixture.
 (def- test-w8b-parquet-pushdown-uring () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
          (cfg (dw.schema/dw-default-config))
@@ -2287,9 +2365,10 @@
          (colfree-ok (match (dw.parquet_scan/dw-parquet-query-file-stats 4 cfg fp "li" "(query :from li :select (1))")
                        ((result/Ok pr) (fx= (length (dw.aql/dwaqlresult-rows (car pr))) 1200))
                        ((result/Err _) nil)))
+         (packed-ok (w8b-packed-q1-ok tbl))
          (_rm (xa-try (lambda () (sys-unlink fp)))))
     (check "w8b-parquet-pushdown-uring"
-           (and meta-ok prune-ok q1-ok sess-ok colfree-ok (w8b-r63-projection-ok) (w8b-r63-hostile-int64-ok)
+           (and meta-ok prune-ok q1-ok packed-ok sess-ok colfree-ok (w8b-r63-projection-ok) (w8b-r63-hostile-int64-ok)
                 (w8b-r63-dict-claim-ok)))))
 
 ;; Wave 10 audit regressions: bitset span bounds & HTAP all-chunks/FixedF32/Dec64/row-sum schema checks.

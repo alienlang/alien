@@ -1125,6 +1125,7 @@ fn xa_gtyp_apcv_plain(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: V
     } else {
         true
     };
+    let _nt = xa_nt_gchk_call(hn, argc, arg_vals, state, dyn_);
     let dyn1 = (if al_truthy(&(xa_gtyp_gen_pred_call_p(hn, argc, state))) { dyn_ } else { (if (al_truthy(&(hasf)) && (argc == par) && (fnent.is_none() || (al_at(fnent, 4)).is_none())) { {
         let la = if (fnent.is_none() || al_truthy(&(al_at(fnent, 3)))) {
             xa_gtyp_lit_args(args_orig, arg_vals, ptypes, env, state, dyn_, None)
@@ -1266,8 +1267,15 @@ fn xa_gtyp_apcv_gen_check(hn: Val, args_orig: Val, arg_vals: Val, env: Val, stat
 fn xa_gtyp_apcv_bi(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val, argc: Val) -> Val {
     let hn_2 = xa_bi_name(hn);
     let _dop = xa_trdyn_bi_opaque(hn_2, arg_vals, state, dyn_);
-    let fast_bi = xa_gtyp_apcv_fast_bi(hn_2, argc, arg_vals, state);
-    if (!(al_eq(fast_bi, sym("slow")))) {
+    let _nte = xa_nt_gchk_call(hn_2, argc, arg_vals, state, dyn_);
+    let fast_bi = if al_truthy(&(xa_nt_cast_head_p(hn_2))) {
+        sym("slow")
+    } else {
+        xa_gtyp_apcv_fast_bi(hn_2, argc, arg_vals, state)
+    };
+    if al_truthy(&(xa_nt_cast_head_p(hn_2))) {
+        cons(xa_nt_gcast_term(args_orig, state), dyn_)
+    } else if (!(al_eq(fast_bi, sym("slow")))) {
         cons(fast_bi, dyn_)
     } else if ((hn_2 == "error") || (hn_2 == "__xa_contract_fail")) {
         let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);

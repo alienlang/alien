@@ -475,6 +475,9 @@
         ((and (pairp f) (symbolp (car f)))
          (let ((hn (str (car f))))
            (cond
+             ((xa-nt-carrier-p f)
+              (let ((r (xa-mac-rw-gen-preds (xa-nt-expand-decl f stbl acc) acc stbl gid nil)))
+                (xa-mac-top-next rem stbl (cdr r) (car r) acc lim cnt)))
              ((or (equal hn "defstruct") (equal hn "struct"))
               (let ((r (xa-mac-rw-gen-preds (xa-mac-expand-defstruct f stbl acc) acc stbl gid nil)))
                 (xa-mac-top-next rem stbl (cdr r) (car r) acc lim cnt)))
@@ -482,7 +485,8 @@
               (let ((r (xa-mac-rw-gen-preds (xa-mac-expand-data f stbl acc) acc stbl gid nil)))
                 (xa-mac-top-next rem stbl (cdr r) (car r) acc lim cnt)))
              ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta")
-                (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta") (equal hn "__xa_type_meta"))
+                (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta") (equal hn "__xa_type_meta")
+                (equal hn "__xa_newtype_meta"))
               (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt))
              ((equal hn "__xa_mod_top")
               (let ((inner (nth 2 f)))
@@ -552,7 +556,7 @@
     "__xa_contract_assert" "__xa_contract_check"
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
     "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"
-    "__xa_ffi_cb"))
+    "__xa_ffi_cb" "__xa_ntbase" "__xa_ntu" "__xa_ntb" "__xa_ntwrap" "__xa_ntunwrap" "__xa_newtype_meta"))
 
 ;; Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
 (def xa-chk-licm-pfx-p (s)
@@ -1341,7 +1345,7 @@
          (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash))))
     ((and istop
        (or (equal hn "defstruct") (equal hn "struct") (equal hn "data") (equal hn "type")))
-     (let ((_dok (xa-chk-decl-loop (xa-chk-push-list args nil))))
+     (let ((_dok (xa-chk-decl-loop (xa-chk-push-list (xa-nt-decl-args hn args) nil))))
        (xa-check-internal-loop rem allow-stash)))
     ((and istop (equal hn "export"))
      (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem) allow-stash))
@@ -1412,7 +1416,7 @@
                     (xa-chk-int-syms-loop rem allow-stash)))
                  ((xa-chk-bad-op-head-opts hn allow-stash)
                   (error (cat "Forbidden internal compiler op in user code: " (str hd))))
-                 (t (xa-chk-int-syms-loop (xa-chk-push-list tl rem) allow-stash))))
+                 (t (xa-chk-int-syms-loop (xa-chk-push-list (xa-nt-decl-args hn tl) rem) allow-stash))))
              (xa-chk-int-syms-loop (xa-chk-push-list e rem) allow-stash))))))))
 
 ;; Post-module/macro guard ensuring expanded code introduces no forbidden `__xa_*` references
@@ -2022,6 +2026,7 @@
     (equal hn "__xa_struct_meta")
     (equal hn "__xa_data_meta")
     (equal hn "__xa_type_meta")
+    (equal hn "__xa_newtype_meta")
     (equal hn "__xa_mod_priv_meta")))
 
 ;; Explicit-stack `--pure` syntax gate rejecting imperative forms (`defvar`, `setq`, `while`) and typed

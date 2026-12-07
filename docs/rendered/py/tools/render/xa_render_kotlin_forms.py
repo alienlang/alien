@@ -1411,6 +1411,8 @@ def xar_kt_render_top_form(f, lvl: int, env, stbl, annotate, docmap, doc_pfx, id
             (flen >= 3) and
             (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
             return xar_kt_render_type_alias_env(f, lvl, env, stbl)
+        elif al_truthy(xar_t21a_newtype_form_p(f)):
+            return xar_t21a_render_kt_decl(f, lvl, env, stbl)
         elif (al_equal(hn, "defvar") and (flen >= 2) and symbolp(head(tail(f)))):
             vnm = xar_kt_sanitize_ident(str(head(tail(f))), xar_env_kw(env))
             vval = (xar_kt_render_expr(head(tail(tail(f))), env, stbl) if (flen >= 3) else "null")

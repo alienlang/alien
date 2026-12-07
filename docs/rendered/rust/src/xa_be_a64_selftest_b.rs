@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 43 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -89,6 +89,38 @@ pub fn xa_be_a64_cmp0_tst_case(tail_2: Val) -> Val {
             tail_2
         )
     )
+}
+
+/// Regression: the forward pass drops label 34's repeated `cmp x9, x23` (its only edge already set those flags), so
+/// the backward pass must keep `lsl + cmp + b.le 34` unfused: a swapped `cmp-r-lsl` would invert what 34's reader sees.
+pub fn xa_be_a64_shcmp_reuse_selftest() -> Val {
+    let out = xa_be_a64_peephole(
+        vec![
+            vec![sym("lbl"), "shcmp_reuse"],
+            vec![sym("ldur-x"), 4, 19, 3],
+            vec![sym("ubfm"), 9, 4, 61, 60],
+            vec![sym("cmp-r"), 9, 23],
+            vec![sym("bcond"), "le", 34],
+            vec![sym("movn"), 0, 63, 0],
+            vec![sym("b"), 44],
+            vec![sym("lbl"), 34],
+            vec![sym("cmp-r"), 9, 23],
+            vec![sym("bcond"), "lt", 35],
+            vec![sym("movn"), 0, 31, 0],
+            vec![sym("b"), 44],
+            vec![sym("lbl"), 35],
+            vec![sym("movz"), 0, 8, 0],
+            vec![sym("lbl"), 44],
+            vec![sym("ret")]
+        ]
+    );
+    if ((!(al_truthy(&(xa_be_a64_ir_has_op_p(out, sym("cmp-r-lsl")))))) &&
+        al_truthy(&(xa_be_a64_ir_has_exact_op_p(out, vec![sym("cmp-r"), 9, 23]))) &&
+        al_truthy(&(xa_be_a64_ir_has_exact_op_p(out, vec![sym("bcond"), "le", 34])))) {
+        true
+    } else {
+        panic!("{}", concat("a64 shifted-compare flag-reuse selftest failed: ", format_sexp(out)));
+    }
 }
 
 /// Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
@@ -1637,6 +1669,7 @@ pub fn xa_be_a64_selftest() -> Val {
         al_truthy(&(xa_be_a64_r2_codegen_selftest())) &&
         al_truthy(&(xa_be_a64_r3_codegen_selftest())) &&
         al_truthy(&(xa_be_a64_cmp0_tst_selftest())) &&
+        al_truthy(&(xa_be_a64_shcmp_reuse_selftest())) &&
         al_truthy(&(xa_be_a64_r12_selftest())) &&
         head(bad_chk).is_none() &&
         head(bad_big).is_none() &&
@@ -3163,19 +3196,30 @@ fn xa_be_a64_selftest_r4_perf_codegen_checks(lmod: Val, cmod0: Val, fmap: Val, i
                                                                                                                                     if al_truthy(&(xa_be_a64_rt_nogc_p("rt_ryu_ent_mv"))) {
                                                                                                                                         if al_truthy(&(xa_be_a64_rt_nogc_p("rt_ffi_read_i64_fx"))) {
                                                                                                                                             if al_truthy(&(xa_be_a64_rt_nogc_p("rt_ffi_read_leb128_to"))) {
-                                                                                                                                                (
-                                                                                                                                                    (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_int")))) &&
-                                                                                                                                                    (
-                                                                                                                                                        (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_f64_to_int")))) &&
+                                                                                                                                                if al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_f64_vec_dot_u"))) {
+                                                                                                                                                    if al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_f64_vec_sum_u"))) {
                                                                                                                                                         (
-                                                                                                                                                            (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_string_to_number")))) &&
+                                                                                                                                                            (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_fbip_f64_vec_axpy_u")))) &&
                                                                                                                                                             (
-                                                                                                                                                                (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_string_ref")))) &&
-                                                                                                                                                                (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_elt"))))
+                                                                                                                                                                (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_int")))) &&
+                                                                                                                                                                (
+                                                                                                                                                                    (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_f64_to_int")))) &&
+                                                                                                                                                                    (
+                                                                                                                                                                        (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_string_to_number")))) &&
+                                                                                                                                                                        (
+                                                                                                                                                                            (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_string_ref")))) &&
+                                                                                                                                                                            (!al_truthy(&(xa_be_a64_rt_nogc_p("rt_b_elt"))))
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
-                                                                                                                                                    )
-                                                                                                                                                )
+                                                                                                                                                    } else {
+                                                                                                                                                        None
+                                                                                                                                                    }
+                                                                                                                                                } else {
+                                                                                                                                                    None
+                                                                                                                                                }
                                                                                                                                             } else {
                                                                                                                                                 None
                                                                                                                                             }

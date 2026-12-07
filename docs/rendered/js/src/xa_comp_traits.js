@@ -1307,7 +1307,7 @@ function xaTrAddFields(owner, fields, tvs, ctx) {
   } else {
     const fl = head(fields);
     const fname = (symbolp(fl) ? stringDowncase(al_str(fl)) : ((pairp(fl) && symbolp(head(fl))) ? stringDowncase(al_str(head(fl))) : null));
-    const fty = ((pairp(fl) && pairp(tail(fl))) ? xaTrExpTy(nth(1n, fl), tvs, ctx) : null);
+    const fty = ((pairp(fl) && pairp(tail(fl))) ? xaTrExpTy(xaNtStripMarker(nth(1n, fl)), tvs, ctx) : null);
     const ctx1 = ((fname === null) ? ctx : xaAvlPut(("acc:" + (owner + ("-" + fname))), fty, ctx));
     return xaTrAddFields(owner, tail(fields), tvs, ctx1);
   }

@@ -1042,6 +1042,7 @@ def xar_t18_walk(e, index: dict[Any, Any], used: dict[Any, Any], lang: str):
             al_eq(h, sym("struct")) or
             al_eq(h, sym("defstruct")) or
             al_eq(h, sym("data")) or
+            al_eq(h, sym("newtype")) or
             al_eq(h, sym("import")) or
             al_eq(h, sym("export"))):
             return e

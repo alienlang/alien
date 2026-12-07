@@ -34,7 +34,7 @@
     srv-worker-assign srv-worker-cancel srv-worker-done srv-worker-down srv-worker-idle-exit srv-stop-workers
     srv-worker-verdict srv-small-job-p H2SrvMgrReply H2OutBuf h2outbuf-bytes h2outbuf-evs outbuf-new outbuf-push
     outbuf-defer outbuf-drop-bytes outbuf-wire outbuf-fits-p outbuf-full-p outbuf-idle-p
-    outbuf-data-limit H2RespHpCache resp-hpack-encode)
+    outbuf-data-limit H2RespHpCache resp-hpack-encode H2WSendInfo srv-send-resp)
   (import acr_net :as net)
   (import acr_h2_hpack)
 
@@ -72,6 +72,7 @@
     (H2WSendReq (sid i64) (method str) (path str) (scheme str) (authority str)
       (headers (map str str)) (body str))
     (H2WSendResp (sid i64) (status i64) (headers (map str str)) (body str))
+    (H2WSendInfo (sid i64) (headers (map str str)))
     (H2WWindowUpdate (sid i64) (inc i64))
     (H2WPeerSettings (max-frame i64) (init-win i64) (hdr-tbl i64))
     (H2WCancelStream (sid i64))
@@ -831,4 +832,22 @@
              (reg (map-to-header-pairs headers (map-keys headers) nil))
              (enc (acr-h2-hpack-encode hp (cons (cons ":status" sts) reg) t))
              (hp1 (cdr enc)))
-        (vec (car enc) hp1 (if (eq hp1 hp) (make-h2resphpcache st headers hp1 (car enc)) rc))))))
+        (vec (car enc) hp1 (if (eq hp1 hp) (make-h2resphpcache st headers hp1 (car enc)) rc)))))
+
+  ;; Fields of the interim RFC 8297 103 Early Hints HEADERS frame a handler requested through the reserved
+  ;; :early-hints key (comma-joined Link values), or nil when absent, empty, or the final status is 304, 4xx or 5xx.
+  (def- resp-early-hints-info ((st i64) (headers (map str str))) -> (? (map str str))
+    (let ((v (get headers ":early-hints")))
+      (if (and (stringp v) (fx> (len v) 0) (fx>= st 200) (fx<= st 399) (not (fx= st 304))) (map "link" v) nil)))
+
+  ;; The final response fields without the reserved :early-hints key (zero copy when it is absent).
+  (def- resp-strip-early-hints ((headers (map str str))) -> (map str str)
+    (if (has headers ":early-hints") (del headers ":early-hints") headers))
+
+  ;; Queue a handler response on the writer: the interim 103 Early Hints HEADERS frame first when requested
+  ;; (no END_STREAM), then the final HEADERS and DATA.
+  (def srv-send-resp ((writer (pid H2WriterCmd)) (sid i64) (status i64) (headers (map str str)) (body str)) -> bool !actors
+    (when-some (info (resp-early-hints-info status headers))
+      (send writer (H2WSendInfo sid info)))
+    (send writer (H2WSendResp sid status (resp-strip-early-hints headers) body))
+    t))

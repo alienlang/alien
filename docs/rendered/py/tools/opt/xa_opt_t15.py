@@ -713,7 +713,7 @@ def xao_t15_space_decl_p(f) -> bool:
                 if pairp(tail(f))
                 else None
             )
-            if al_truthy(member(head(f), [sym("struct"), sym("defstruct"), sym("data"), sym("type")]))
+            if al_truthy(member(head(f), [sym("struct"), sym("defstruct"), sym("data"), sym("type"), sym("newtype")]))
             else None
         )
         if pairp(f)

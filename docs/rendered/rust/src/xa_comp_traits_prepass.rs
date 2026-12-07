@@ -509,6 +509,13 @@ pub fn xa_scan_pre_metas_loop(forms: Val, mod_: Val, instd: Val, genleft: Val, s
             };
             let nf = (if (pairp(tail(tail(f))) && numberp(nth(2, f))) { nth(2, f) } else { 0 });
             xa_scan_pre_metas_loop(tail(forms), m2, instd, (if al_truthy(&(strict_p)) { (2 + (2 * nf)) } else { 0 }), strict_p)
+        } else if (pairp(f) && (head(f) == sym("__xa_newtype_meta"))) {
+            let m2 = if (al_truthy(&(strict_p)) && instd.is_none()) {
+                xa_scan_pre_st_cons(" ?user_types", nth(1, f), mod_)
+            } else {
+                mod_
+            };
+            xa_scan_pre_metas_loop(tail(forms), m2, instd, (if al_truthy(&(strict_p)) { xa_nt_genfn_count(f, mod_) } else { 0 }), strict_p)
         } else if (pairp(f) && (head(f) == sym("__xa_data_meta"))) {
             let m1 = xa_scan_pre_data_meta(f, mod_);
             let m2 = if (al_truthy(&(strict_p)) && instd.is_none()) {
@@ -598,7 +605,7 @@ pub fn xa_scan_pre_metas(forms: Val, mod00: Val) -> Val {
     };
     let strict_p = xa_cmod_strict_types_p(mod_);
     let mod0 = (if al_truthy(&(strict_p)) { xa_scan_pre_mark_gen(mod_) } else { mod_ });
-    xa_scan_pre_metas_loop(forms, mod0, None, 0, strict_p)
+    xa_scan_pre_metas_loop(forms, xa_nt_scan_seed(forms, mod0), None, 0, strict_p)
 }
 
 /// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
@@ -694,7 +701,8 @@ pub fn xa_scan_top_raw(forms: Val, mod_: Val) -> Val {
                     (head(f) == sym("__xa_type_meta")) ||
                     (head(f) == sym("__xa_mod_priv_meta")) ||
                     (head(f) == sym("__xa_std_begin")) ||
-                    (head(f) == sym("__xa_std_end")))) {
+                    (head(f) == sym("__xa_std_end")) ||
+                    (head(f) == sym("__xa_newtype_meta")))) {
                 xa_scan_top_raw(rem, mod_)
             } else if (pairp(f) && (head(f) == sym("__xa_data_meta"))) {
                 xa_scan_top_raw(rem, mod_)
@@ -798,6 +806,7 @@ pub fn xa_scan_cb_rewrite_top(f: Val) -> Val {
         al_eq(head(f), sym("__xa_struct_meta")) ||
         al_eq(head(f), sym("__xa_type_meta")) ||
         al_eq(head(f), sym("__xa_data_meta")) ||
+        al_eq(head(f), sym("__xa_newtype_meta")) ||
         al_eq(head(f), sym("__xa_mod_priv_meta")) ||
         al_eq(head(f), sym("__xa_std_begin")) ||
         al_eq(head(f), sym("__xa_std_end"))) {

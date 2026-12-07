@@ -1523,7 +1523,12 @@ function xaUqEvalFnArgs(args, idx, pu, fname, env, dead, uid, kstk, state) {
   } else {
     const pt = ((pu === null) ? null : head(pu));
     const rpu = ((pu === null) ? null : tail(pu));
-    return xaUqEval(head(args), (al_truthy(xaBorSlotP(pt)) ? symbolp(head(args)) : null), env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1n), rpu, fname, env], kstk), state);
+    const a0 = (
+      al_truthy(xaBorSlotP(pt))
+        ? head(xaNtUnprojArgs([head(args)], xaNthSafe(4n, state), null))
+        : head(args)
+    );
+    return xaUqEval(a0, (al_truthy(xaBorSlotP(pt)) ? symbolp(a0) : null), env, dead, uid, cons([sym("call-arg"), pt, tail(args), (idx + 1n), rpu, fname, env], kstk), state);
   }
 }
 
@@ -1572,17 +1577,19 @@ function xaUqEvalRoArgsLoop(args, env, dead, uid, kstk, state) {
 }
 
 /** Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption. */
-function xaUqEvalRoArgs(args, env, dead, uid, kstk, state) {
+function xaUqEvalRoArgs(args0, env, dead, uid, kstk, state) {
+  const args = xaNtUnprojArgs(args0, xaNthSafe(4n, state), null);
   const bs = xaUqCollectRoBorrows(args, env, null);
   return xaUqEvalRoArgsLoop(args, env, dead, uid, ((bs === null) ? kstk : cons([sym("chk-borrows"), bs], kstk)), state);
 }
 
 /**
- * Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
- * position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+ * Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only (a newtype field projection `(buf-val b)`
+ * borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
+ * `!T` owners), guards `v` against sibling consumption, and returns fresh.
  */
 function xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state) {
-  const roArg = [nth(0n, args)];
+  const roArg = xaNtUnprojArgs([nth(0n, args)], xaNthSafe(4n, state), null);
   const bs = xaUqCollectRoBorrows(roArg, env, null);
   const rbase = xaUqVecxResBase(args, env);
   const k1 = cons([sym("ret-fresh"), rbase], kstk);
@@ -1595,7 +1602,9 @@ function xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state) {
  * read-only borrows, updaters, and fresh constructors.
  */
 function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
-  if (al_equal(hn, "__xa_par_vec")) {
+  if ((al_truthy(xaNtCastHeadP(hn)) && pairp(tail(args)))) {
+    return xaUqEval(nth(1n, args), borrowP, env, dead, uid, kstk, state);
+  } else if (al_equal(hn, "__xa_par_vec")) {
     return xaUqEvalFnArgs(args, 0n, null, hn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state);
   } else if (al_equal(hn, "__xa_par_ref")) {
     if (al_equal(xaListLen(args), 2n)) {
@@ -1620,7 +1629,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
       if (((al_equal(bhn, "map-get-or") || al_equal(bhn, "get-or") || al_equal(bhn, "vec-get-or")) &&
         al_equal(xaListLen(args), 3n) &&
         (al_truthy(isBi) || (stypes === null) || (xaSbGetVal((" ?user_std:" + bhn), stypes) === null)))) {
-        const roPair = [nth(0n, args), nth(1n, args)];
+        const roPair = cons(head(xaNtUnprojArgs([nth(0n, args)], stypes, null)), [nth(1n, args)]);
         const bs = xaUqCollectRoBorrows(roPair, env, null);
         const k1 = cons([sym("ret-shared")], kstk);
         const k2 = ((bs === null) ? k1 : cons([sym("chk-borrows"), bs], k1));

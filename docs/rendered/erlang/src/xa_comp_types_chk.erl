@@ -169,7 +169,8 @@ xa_gtyp_eval_sym(Expr, Env, State, Dyn) ->
         end;
         false -> case (Expr =:= true) of
             true -> al_cons("bool", Dyn);
-            false -> xa_gtyp_fn_ref_type(Nm, State, Dyn)
+            false -> _N = xa_nt_chk_pred_value(Nm, al_at(State, 3)),
+            xa_gtyp_fn_ref_type(Nm, State, Dyn)
         end
     end.
 
@@ -785,6 +786,10 @@ xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn) ->
     Er = xa_gtyp_eval(Expr, Env, nil, State, Dyn),
     Tr = al_car(Er),
     Dyn1 = al_cdr(Er),
+    _Nt = case (Exp =:= nil orelse Exp =:= []) of
+        true -> true;
+        false -> xa_nt_gchk_refined(Tr, Exp, State, Dyn1)
+    end,
     case ((Exp =:= nil orelse Exp =:= []) andalso al_null(xa_gtyp_eff_claim_neg_p(Tr, al_car(Dyn1)))) of
         true -> Dyn1;
         false ->
@@ -3757,7 +3762,8 @@ xa_infer_types_mod_core(Mod, DoChk, DoF64abi, Defer) ->
     Fixp0 = xa_cmod_xcmfixparams(Mod),
     case ((Hasexp =:= nil orelse Hasexp =:= []) andalso
         (UntypedHo =:= nil orelse UntypedHo =:= []) andalso
-        al_null(xa_cmod_o2_p(Mod))) of
+        al_null(xa_cmod_o2_p(Mod)) andalso
+        al_null(xa_nte_needed_p(St0pre))) of
         true ->
             case (Fixp0 =:= nil orelse Fixp0 =:= []) of
                 true -> [Mod];
@@ -3890,12 +3896,17 @@ xa_infer_types_mod_core(Mod, DoChk, DoF64abi, Defer) ->
                 true ->
                     V_1 = al_cdr(al_cdr(al_cdr(Mod))),
                     Mod1_1 = xa_cmod_with_v(Mod, al_put(V_1, 17, al_cdr(Synced_1))),
-                    Mod2 = xa_cmod_set_typtbl(Mod1_1, [Ft2, St0]),
+                    Mod2 = case (al_truthy(xa_nte_needed_p(St0)) andalso al_null(xa_sb_has_p(" ?nt_erased", St0))) of
+                        true -> xa_nte_finish(xa_nte_cmod_with(Mod1_1, Ft2, St0));
+                        false -> xa_cmod_set_typtbl(Mod1_1, [Ft2, St0])
+                    end,
                     Mod3 = xa_strip_let_ann_mod(Mod2),
-                    al_cons(case (al_truthy(DoF64abi) andalso (Notc =:= nil orelse Notc =:= [])) of
-    true -> xa_o2_attach_f64abi(Mod3);
-    false -> Mod3
-end, al_cdr(Okc));
+                    al_cons(xa_nte_assert_done(
+    case (al_truthy(DoF64abi) andalso (Notc =:= nil orelse Notc =:= [])) of
+        true -> xa_o2_attach_f64abi(Mod3);
+        false -> Mod3
+    end
+), al_cdr(Okc));
                 false -> [Mod]
             end
     end.

@@ -1887,7 +1887,11 @@ pub fn xae_mod_type_expr_list_p(xs: Val, typs: Val, aliases: Val, modmap: Val, t
 /// Module-pass predicate distinguishing valid type expressions from return-type refinement pairs (T pred).
 pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val, tpset: Val) -> Val {
     if symbolp(expr) {
-        let ls = xae_unbang_type_str(expr);
+        let ls = if al_truthy(&(xae_t21a_sym_amp_p(expr))) {
+            (&string_downcase(expr.to_string())[1..expr.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            xae_unbang_type_str(expr)
+        };
         al_or(
             xae_atomic_type_sym_p(expr),
             || al_or(
@@ -1936,6 +1940,12 @@ pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val, tpse
             (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
         } else if (al_truthy(&(is_bang)) && al_truthy(&(xae_typed_vec_head_p(s)))) {
             (if (n == 1) { xae_vec_len_ok_p(head(args)) } else { None })
+        } else if ((al_truthy(&(is_bang)) || al_truthy(&(xae_t21a_sym_amp_p(hd)))) &&
+            al_truthy(&({
+                let ar = xae_mod_lookup_type_arity((&raw_s[1..raw_s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), typs, aliases, modmap);
+                ((!ar.is_none()) && ((ar > 0) && (n == ar)))
+            }))) {
+            xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset)
         } else if al_truthy(&(is_bang)) {
             None
         } else if (s == "vec") {
@@ -3226,7 +3236,9 @@ pub fn xae_mod_gen_sfields(hdr: Val, r2: Val, decls: Val) -> Val {
 /// (`xae-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters
 /// (xa-mod-gen-sure-type-p).
 pub fn xae_mod_gen_sure_type_p(x: Val, hdr: Val, decls: Val) -> bool {
-    if pairp(x) {
+    if al_truthy(&(xae_t21a_ntbase_p(x))) {
+        true
+    } else if pairp(x) {
         if symbolp(head(x)) {
             (if (!head(x).is_none()) { xae_proper_list_p(x) } else { None })
         } else {
@@ -4580,7 +4592,7 @@ pub fn xae_prescan_collect_loop(forms: Val, smap: Val, sd_seen: Val, al_seen: Va
                     if al_seen.contains_key(nm) {
                         xae_raise(concat("Type error: duplicate type definition ", nm))
                     } else {
-                        xae_prescan_collect_loop(tail(forms), map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), 0), map_put(sd_seen, nm, true), al_seen, al_names)
+                        xae_prescan_collect_loop(tail(forms), xae_t21a_prescan_carrier(f, nm, None, map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), 0)), map_put(sd_seen, nm, true), al_seen, al_names)
                     }
                 } else if (pairp(hdr) &&
                     symbolp(head(hdr)) &&
@@ -4592,9 +4604,14 @@ pub fn xae_prescan_collect_loop(forms: Val, smap: Val, sd_seen: Val, al_seen: Va
                     if al_seen.contains_key(nm) {
                         xae_raise(concat("Type error: duplicate type definition ", nm))
                     } else {
-                        xae_prescan_collect_loop(tail(forms), xae_smap_add_all_tparams(
-                            map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), string_to_symbol(concat("__typ_params:", nm)), reverse(tps)),
-                            tps
+                        xae_prescan_collect_loop(tail(forms), xae_t21a_prescan_carrier(
+                            f,
+                            nm,
+                            reverse(tps),
+                            xae_smap_add_all_tparams(
+                                map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), string_to_symbol(concat("__typ_params:", nm)), reverse(tps)),
+                                tps
+                            )
                         ), map_put(sd_seen, nm, true), al_seen, al_names)
                     }
                 } else {
@@ -4671,6 +4688,6 @@ pub fn xae_prescan_type_decls_loop(forms: Val, smap: Val) -> Val {
     } else {
         true;
     }
-    sm1
+    xae_t21a_finalize_prescan(reverse(al_map_get_or(sm1, sym("__nt_names"), None)), sm1)
 }
 

@@ -88,7 +88,7 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 /** Strict top-level entry in the demo summary list. */
 /** @typedef {(string | readonly DemoAtom[])} DemoRow */
 
-newtype(score, i64);
+/** @typedef {bigint} Score */
 
 /** Increments a number by 1; used as a bare-symbol step in some-> demos. */
 // local
@@ -438,7 +438,7 @@ function demo() {
   const k = asTo(3n, n, (n + 7n), (n * 2n), (100n - n));
   const l = condTo(10n, al_bool((2n > 1n)), 5n, al_bool((2n < 1n)), 99n, true, dbl);
   const m = andLetStar((x(lookupPos(scores, "alpha")))(y(safeHalf(x))), (x + y));
-  const nt = scoreVal(makeScore(42n));
+  const nt = 42n;
   const lr = (() => {
     // let-result: short-circuits on Err
     const x = unwrapOk(checkPosRes(7n));

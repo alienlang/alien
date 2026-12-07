@@ -513,6 +513,8 @@ pub fn xar_compact_top_form_ctx_b(f: Val, top_bound: Val, stbl: Val, mod_ctx: Va
             (flen >= 3) &&
             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
             f
+        } else if al_truthy(&(xar_t21a_newtype_form_p(f))) {
+            f
         } else if al_truthy(&(xar_str_eq2(hn, "export", "import"))) {
             f
         } else if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
@@ -1191,6 +1193,8 @@ pub fn xar_cs_collect_topfns_loop(forms: Val, acc: Val) -> Val {
                     let a2 = xar_cs_add_struct_fields(sn, fnames, a1);
                     xar_cs_collect_topfns_loop(rem, a2)
                 }
+            } else if al_truthy(&(xar_t21a_newtype_form_p(f))) {
+                xar_cs_collect_topfns_loop(rem, xar_t21a_compact_add_topfns(f, acc))
             } else if (al_eq(head(f), sym("data")) && pairp(tail(f))) {
                 let (_dsym, draw, _tps) = xar_split_type_hdr(head(tail(f)));
                 if (draw.len() == 0) {

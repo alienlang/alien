@@ -1526,7 +1526,7 @@
          (if (and (pairp e) (>= (xa-list-len e) 6) (pairp (nth 5 e))) (xa-xao-t21-def-types (nth 5 e) acc) acc))))
     (t acc)))
 
-;; Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+;; Extracts the type-position worklist of one XIF1 metadata record `m` (a `__xa_newtype_meta` contributes its base type) for Pillar C validation and `t21` marker checks.
 (def xa-xao-t21-meta-types (m)
   (let ((mh (string-downcase (str (car m))))
         (ml (xa-list-len m)))
@@ -1552,6 +1552,7 @@
        (xa-xao-t21-defs-links-types (if (>= ml 7) (nth 6 m) nil) (if (>= ml 8) (nth 7 m) nil) nil))
       ((equal mh "__xa_tdef_meta")
        (xa-xao-t21-defs-links-types (if (>= ml 5) (list (nth 4 m)) nil) (if (>= ml 6) (nth 5 m) nil) nil))
+      ((equal mh "__xa_newtype_meta") (if (>= ml 5) (list (nth 4 m)) nil))
       (t nil))))
 
 ;; Validates any Pillar C compound lengths in metadata form `m` and returns true when `m` requires the `t21` marker.
@@ -1595,6 +1596,7 @@
                               (xa-tgx-valid-meta-p m))
                          (and (equal mh "__xa_tgen_none") (xa-tgx-valid-none-p m))
                          (and (xa-trxu-meta-p m) (xa-trxu-valid-meta-p m))
+                         (and (equal mh "__xa_newtype_meta") (xa-nte-valid-meta-p m))
                          (and (equal mh "__xa_xif_feat")
                               (or (equal (cdr m) (list "t15"))
                                   (equal (cdr m) (list "t18"))
@@ -1663,7 +1665,7 @@
      (let* ((_ok1 (xa-xao-chk-extalist (car extforms)))
             (raw-items (car (cdr extforms)))
             (_ok2 (xa-xao-chk-ifitems raw-items))
-            (items (xa-xao-drop-unit-items raw-items nil))
+            (items (xa-nte-items raw-items))
             (_t18 (xa-tref-chk-items-t18 items nil nil)))
        (cons (car extforms) items)))
     (t (error "Malformed XAO extforms: unexpected trailing forms"))))
@@ -1793,7 +1795,7 @@
 ;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 (def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
-         (unit (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
+         (unit (xa-nt-unit forms0 xme-p))
          (mforms (xa-expand-program-if (car unit) ifm))
          (privmap (xa-mod-unit-privmap (car unit) ifm (cdr unit)))
          (_pchk (xa-check-pure-syntax mforms))

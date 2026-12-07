@@ -247,7 +247,7 @@ xat_check_p17b(CliBin, Comp, Td) ->
                         false -> xat_checks(
                             a__ok(
                                 CliBin("--verify", "--file", LpVok, "--json"),
-                                ("\"ok\":true")("\"stage\":\"verify\"", "\"contracts\":1", "\"theorems\":1", "\"sorry\":0", "\"lean_exit\":0"),
+                                ("\"ok\":true")("\"stage\":\"verify\"", "\"contracts\":1,", "\"theorems\":1,", "\"sorry\":0", "\"lean_exit\":0"),
                                 "Phase17B --verify inline-refinement ok"
                             ),
                             a__fail_out(
@@ -3921,6 +3921,7 @@ xat_run_phase21_body(Dm, Cfg, Td) ->
                     xat_p21_thread_run(Dm, Comp, EvalBin, Td),
                     xat_p21_fmt_cli_run(maps:get("cli", Cfg, nil), Td),
                     xat_p21_defmacro_run(Dm, Cfg, Td),
+                    xat_t21a_run(Cfg, Td),
                     xat_p21_seed_check(Bp1)
                 ]
             )

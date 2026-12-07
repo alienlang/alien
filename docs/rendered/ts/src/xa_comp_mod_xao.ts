@@ -2223,7 +2223,7 @@ export function xaXaoT21DefsLinksTypes(defs: unknown, links: unknown, acc: unkno
   }
 }
 
-/** Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks. */
+/** Extracts the type-position worklist of one XIF1 metadata record `m` (a `__xa_newtype_meta` contributes its base type) for Pillar C validation and `t21` marker checks. */
 export function xaXaoT21MetaTypes(m: unknown): unknown {
   const mh = stringDowncase(al_str(head(m)));
   const ml = xaListLen(m);
@@ -2265,6 +2265,12 @@ export function xaXaoT21MetaTypes(m: unknown): unknown {
     return xaXaoT21DefsLinksTypes(((ml >= 7n) ? nth(6n, m) : null), ((ml >= 8n) ? nth(7n, m) : null), null);
   } else if (al_equal(mh, "__xa_tdef_meta")) {
     return xaXaoT21DefsLinksTypes(((ml >= 5n) ? [nth(4n, m)] : null), ((ml >= 6n) ? nth(5n, m) : null), null);
+  } else if (al_equal(mh, "__xa_newtype_meta")) {
+    if ((ml >= 5n)) {
+      return [nth(4n, m)];
+    } else {
+      return null;
+    }
   } else {
     return null;
   }
@@ -2348,9 +2354,12 @@ export function xaXaoChkMetaItemP(it: unknown, inGrp: unknown, grpT21: unknown):
                                               (al_equal(mh, "__xa_tgen_none") ? xaTgxValidNoneP(m) : null),
                                               () => al_or(
                                                 (al_truthy(xaTrxuMetaP(m)) ? xaTrxuValidMetaP(m) : null),
-                                                () => (
-                                                  al_equal(mh, "__xa_xif_feat") &&
-                                                  (al_equal(tail(m), ["t15"]) || (al_equal(tail(m), ["t18"]) || al_equal(tail(m), ["t21"])))
+                                                () => al_or(
+                                                  (al_equal(mh, "__xa_newtype_meta") ? xaNteValidMetaP(m) : null),
+                                                  () => (
+                                                    al_equal(mh, "__xa_xif_feat") &&
+                                                    (al_equal(tail(m), ["t15"]) || (al_equal(tail(m), ["t18"]) || al_equal(tail(m), ["t21"])))
+                                                  )
                                                 )
                                               )
                                             )
@@ -2489,7 +2498,7 @@ export function xaXaoUnpackExtforms(extforms: unknown): unknown {
     const _ok1 = xaXaoChkExtalist(head(extforms));
     const rawItems = head(tail(extforms));
     const _ok2 = xaXaoChkIfitems(rawItems);
-    const items = xaXaoDropUnitItems(rawItems, null);
+    const items = xaNteItems(rawItems);
     const _t18 = xaTrefChkItemsT18(items, null, null);
     return cons(head(extforms), items);
   } else {
@@ -2661,7 +2670,7 @@ export function xaXaoOptHooksA64(localSet: unknown, force_2: unknown): unknown {
 /** @caps (!jit !io !try) */
 export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist: unknown, forcehooks: unknown, ifitems: unknown, xao7P: unknown, xmeP: unknown): unknown {
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const unit = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
+  const unit = xaNtUnit(forms0, xmeP);
   const mforms = xaExpandProgramIf(head(unit), ifm);
   const privmap = xaModUnitPrivmap(head(unit), ifm, tail(unit));
   const _pchk = xaCheckPureSyntax(mforms);

@@ -1,0 +1,1140 @@
+// [Alien pure view (ts) | 50 fns, 0 structs | 1 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Unforgeable marker function tagging the base type of a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`. */
+export function xaeT21aNtbaseTag(): unknown {
+  return null;
+}
+
+/** True when `x` is a carrier base wrapper `(<xae-t21a-ntbase-tag> Base)`. */
+export function xaeT21aNtbaseP(x: unknown): boolean {
+  return (
+    pairp(x) &&
+    (al_eq(head(x), xaeT21aNtbaseTag) && (pairp(tail(x)) && al_bool((tail(tail(x)) === null))))
+  );
+}
+
+/** True when a struct field-spec list `r2` is a single newtype carrier field `((field (<tag> Base)))`. */
+export function xaeT21aCarrierR2P(r2: unknown): boolean {
+  return (
+    pairp(r2)
+      ? (
+        (tail(r2) === null)
+          ? (() => {
+            const f0 = head(r2);
+            return (
+              pairp(f0)
+                ? (
+                  symbolp(head(f0))
+                    ? (
+                      (!(head(f0) === null))
+                        ? (pairp(tail(f0)) ? ((tail(tail(f0)) === null) ? xaeT21aNtbaseP(head(tail(f0))) : null) : null)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** True when `args` of a `(struct ...)` form is a desugared newtype carrier `(Hdr (field (<tag> Base)))`. */
+export function xaeT21aCarrierArgsP(args: unknown): boolean {
+  return (pairp(args) ? xaeT21aCarrierR2P(tail(args)) : null);
+}
+
+/** True when top-level form `f` is a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`. */
+export function xaeT21aCarrierP(f: unknown): boolean {
+  return (
+    pairp(f)
+      ? (
+        symbolp(head(f))
+          ? (
+            (!(head(f) === null))
+              ? (al_equal(stringDowncase(al_str(head(f))), "struct") ? xaeT21aCarrierArgsP(tail(f)) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Unwrap a carrier field list `((field (<tag> Base)))` to `((field Base))` for generic struct field readers. */
+export function xaeT21aUnwrapCarrierR2(r2: unknown): unknown {
+  const f0 = head(r2);
+  return [[head(f0), head(tail(head(tail(f0))))]];
+}
+
+/** Record newtype base metadata into `smap` during type prescanning when `f` is a desugared newtype carrier. */
+export function xaeT21aPrescanCarrier(f: unknown, nm: string, tps: unknown, smap: unknown): unknown {
+  if ((!al_truthy(xaeT21aCarrierP(f)))) {
+    return smap;
+  } else {
+    const f0 = nth(2n, f);
+    const field = head(f0);
+    const base = head(tail(head(tail(f0))));
+    const prev = al_map_get_or(smap, sym("__nt_names"), null);
+    return mapPut(mapPut(smap, stringToSymbol(("__nt_base:" + nm)), [tps, base, field]), sym("__nt_names"), cons(nm, prev));
+  }
+}
+
+/** Rejects non-symbols, booleans, keywords, `!`-prefixed names, reader forms, and internal prefixes. */
+// local
+function xaeT21aValidSymP(s: unknown): boolean {
+  if (((symbolp(s) === null) || (s === null) || al_eq(s, true))) {
+    return null;
+  } else {
+    const low = stringDowncase(al_str(s));
+    const n = al_len(low);
+    if ((n === 0n)) {
+      return null;
+    } else if ((al_equal(low, "nil") || al_equal(low, "t"))) {
+      return null;
+    } else if (((al_at(low, 0n) === 58n) || (al_at(low, 0n) === 33n))) {
+      return null;
+    } else if ((al_equal(low, "&rest") ||
+      al_equal(low, "quote") ||
+      al_equal(low, "quasiquote") ||
+      al_equal(low, "unquote") ||
+      al_equal(low, "unquote-splicing"))) {
+      return null;
+    } else if ((al_truthy(xaeStrPfxP(low, "__xa_")) ||
+      al_truthy(xaeStrPfxP(low, "__xam_")) ||
+      al_truthy(xaeStrPfxP(low, "xa-std-")))) {
+      return null;
+    } else {
+      return true;
+    }
+  }
+}
+
+/** Restricts `xae-t21a-valid-sym-p` to unqualified local binder names (no `/`). */
+// local
+function xaeT21aValidBinderP(s: unknown): boolean {
+  return (al_truthy(xaeT21aValidSymP(s)) ? al_bool((stringFind(al_str(s), "/", 0n) < 0n)) : null);
+}
+
+/** Legal user type or type-parameter identifier: excludes builtins, `_`, and declaration keywords. */
+// local
+function xaeT21aValidTypeIdentP(s: unknown): boolean {
+  return (
+    al_truthy(xaeT21aValidBinderP(s))
+      ? (() => {
+        const low = stringDowncase(al_str(s));
+        return (
+          al_bool((stringFind(low, "|", 0n) >= 0n)) ||
+          al_bool((stringFind(
+            "|any|t|nil|_|?|or|tuple|future|i64|int|num|number|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|strbuf|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|defstruct|data|type|newtype|trait|impl|record|dyn|pack-dyn|module|import|export|",
+            ("|" + low + "|"),
+            0n
+          ) < 0n))
+        );
+      })()
+      : null
+  );
+}
+
+/** Legal `!e` effect parameter in a newtype header (excludes capabilities, `!pure`, `!unique`, and FBIP bases). */
+// local
+function xaeT21aValidEffParamP(s: unknown): boolean {
+  return (
+    symbolp(s)
+      ? (
+        (!(s === null))
+          ? (
+            (!(al_eq(s, true)))
+              ? (() => {
+                const low = stringDowncase(al_str(s));
+                const n = al_len(low);
+                return (
+                  (n > 1n)
+                    ? (
+                      (al_at(low, 0n) === 33n)
+                        ? (
+                          (stringFind(low, "/", 0n) < 0n)
+                            ? (() => {
+                              const tail_2 = al_sub(low, 1n, n);
+                              return (
+                                (!(al_equal(tail_2, "pure")))
+                                  ? (
+                                    (!(al_equal(tail_2, "unique")))
+                                      ? (
+                                        (!al_truthy(xaeCapNameValidP(tail_2)))
+                                          ? (
+                                            (!al_truthy(xaeTypeFbipBaseP(tail_2)))
+                                              ? (
+                                                (!(al_equal(tail_2, "record")))
+                                                  ? ((!(al_equal(tail_2, "strbuf"))) ? xaeT21aValidBinderP(stringToSymbol(tail_2)) : null)
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              );
+                            })()
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Legal base-type symbol: plain or qualified non-reserved symbols, or `!`-prefixed valid symbols (rejecting `!nil`, `!123`). */
+// local
+function xaeT21aValidTypeSymP(s: unknown): boolean {
+  return (
+    symbolp(s)
+      ? (
+        (!(s === null))
+          ? (
+            (!(al_eq(s, true)))
+              ? (() => {
+                const low = stringDowncase(al_str(s));
+                const n = al_len(low);
+                return (
+                  (n > 0n)
+                    ? (
+                      (!(al_equal(low, "_")))
+                        ? (
+                          (!(al_at(low, 0n) === 47n))
+                            ? (
+                              (!(al_at(low, al_wrap((n - 1n))) === 47n))
+                                ? (
+                                  (al_at(low, 0n) === 33n)
+                                    ? (
+                                      (n > 1n)
+                                        ? (() => {
+                                          const base = al_sub(low, 1n, n);
+                                          const p = tryParseLisp(base);
+                                          return (
+                                            (!(al_equal(base, "_")))
+                                              ? (
+                                                (!(al_at(base, 0n) === 47n))
+                                                  ? (
+                                                    al_eq(al_at(p, 0n), sym("ok"))
+                                                      ? (al_equal(al_at(p, 1n), [stringToSymbol(base)]) ? xaeT21aValidSymP(stringToSymbol(base)) : null)
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          );
+                                        })()
+                                        : null
+                                    )
+                                    : xaeT21aValidSymP(s)
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Validates newtype header parameters and rejects duplicates (case-insensitively, including the type name). */
+// local
+function xaeT21aCheckTparams(ps: unknown, seen: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const tp = head(ps);
+    const ok = al_or(xaeT21aValidTypeIdentP(tp), () => xaeT21aValidEffParamP(tp));
+    const low = (
+      al_truthy(ok)
+        ? stringDowncase(al_str(tp))
+        : xaeRaise(("newtype: invalid type parameter " + xaeFormatSexp(tp)))
+    );
+    if (seen.has(low)) {
+      return xaeRaise(("newtype: duplicate type parameter " + xaeFormatSexp(tp)));
+    } else {
+      return xaeT21aCheckTparams(tail(ps), mapPut(seen, low, true), cons(low, acc));
+    }
+  }
+}
+
+/** Validates a newtype header (`Name` or `(Name tp1 ...)`), returning the list of lowercased parameter names. */
+// local
+function xaeT21aCheckHdr(hdr: unknown): unknown {
+  if ((symbolp(hdr) && (!(hdr === null)))) {
+    if (al_truthy(xaeT21aValidTypeIdentP(hdr))) {
+      return null;
+    } else {
+      return xaeRaise(("newtype: invalid type name " + xaeFormatSexp(hdr)));
+    }
+  } else if ((pairp(hdr) && al_truthy(xaeProperListP(hdr)) && al_truthy(xaeT21aValidTypeIdentP(head(hdr))))) {
+    if (pairp(tail(hdr))) {
+      return xaeT21aCheckTparams(tail(hdr), mapPut(new Map(), stringDowncase(al_str(head(hdr))), true), null);
+    } else {
+      return xaeRaise(("newtype: generic type header expects at least 1 type parameter " + xaeFormatSexp(hdr)));
+    }
+  } else {
+    return xaeRaise(("newtype: invalid type header " + xaeFormatSexp(hdr)));
+  }
+}
+
+/** Raises message 17 if any symbol inside a vector length expression names a header type parameter in `tpset`. */
+// local
+function xaeT21aChkLenExpr(e: unknown, tpset: unknown): boolean {
+  if ((symbolp(e) && (!(e === null)))) {
+    const low = stringDowncase(al_str(e));
+    if (tpset.has(low)) {
+      return xaeRaise(("newtype: length parameter " + low + " is not supported in a newtype header"));
+    } else {
+      return true;
+    }
+  } else if (pairp(e)) {
+    xaeT21aChkLenExpr(head(e), tpset);
+    return xaeT21aChkLenExpr(tail(e), tpset);
+  } else {
+    return true;
+  }
+}
+
+/** Recursively scans a newtype base type for any header type parameter used as a vector length index (message 17). */
+// local
+function xaeT21aChkNoLenParam(ty: unknown, tpset: unknown): boolean {
+  if ((!(pairp(ty) && al_truthy(xaeProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null))))) {
+    return true;
+  } else {
+    const hs = xaeUnbangTypeStr(head(ty));
+    const args = tail(ty);
+    const n = xaeProperListLenLoop(args, 0n);
+    if (((al_equal(hs, "vec") || al_equal(hs, "vector")) && (n === 2n))) {
+      xaeT21aChkNoLenParam(head(args), tpset);
+      return xaeT21aChkLenExpr(head(tail(args)), tpset);
+    } else if ((al_truthy(xaeTypedVecHeadP(hs)) && (n === 1n))) {
+      return xaeT21aChkLenExpr(head(args), tpset);
+    } else {
+      return xaeT21aChkNoLenList(args, tpset);
+    }
+  }
+}
+
+/** Helper walking child type expressions for `xae-t21a-chk-no-len-param`. */
+// local
+function xaeT21aChkNoLenList(xs: unknown, tpset: unknown): boolean {
+  if ((!pairp(xs))) {
+    return true;
+  } else {
+    xaeT21aChkNoLenParam(head(xs), tpset);
+    return xaeT21aChkNoLenList(tail(xs), tpset);
+  }
+}
+
+/** Validates a `(newtype Hdr Base [field])` form (messages 1-8 and 17) and emits `(struct Hdr (field (<tag> Base)))`. */
+// local
+function xaeT21aDesugarOne(f: unknown): unknown {
+  if (((!al_truthy(xaeProperListP(f))) || (!pairp(tail(f))) || (!pairp(tail(tail(f)))))) {
+    return xaeRaise("newtype: expected (newtype Name BaseType [field-name])");
+  } else {
+    const hdr = head(tail(f));
+    const base = nth(2n, f);
+    const rest = tail(tail(tail(f)));
+    const tps = xaeT21aCheckHdr(hdr);
+    const _bt = (
+      (al_truthy(xaeT21aValidTypeSymP(base)) ||
+        (pairp(base) &&
+          al_truthy(xaeProperListP(base)) &&
+          al_truthy(xaeT21aValidTypeSymP(head(base))) &&
+          pairp(tail(base))))
+        ? true
+        : xaeRaise(("newtype: invalid base type " + xaeFormatSexp(base)))
+    );
+    const field = ((rest === null) ? sym("val") : ((pairp(rest) && (tail(rest) === null)) ? (() => {
+      const fn = head(rest);
+      if ((al_truthy(xaeT21aValidBinderP(fn)) &&
+        (!(al_equal(al_str(fn), "_"))) &&
+        (!(al_equal(stringDowncase(al_str(fn)), "p"))))) {
+        return fn;
+      } else {
+        return xaeRaise(("newtype: invalid field name " + xaeFormatSexp(fn)));
+      }
+    })() : xaeRaise("newtype: expected (newtype Name BaseType [field-name])")));
+    const _nl = ((tps === null) ? true : xaeT21aChkNoLenParam(base, xaeTparamSet(tps, new Map())));
+    return [sym("struct"), hdr, [field, [xaeT21aNtbaseTag, base]]];
+  }
+}
+
+/** True when `hd` names `newtype`, `macros/newtype`, or `<alias>/newtype` for an active `macros` alias in `maliases`. */
+// local
+function xaeT21aNewtypeHeadP(hd: unknown, maliases: unknown): boolean {
+  return (
+    symbolp(hd)
+      ? (
+        (!(hd === null))
+          ? (() => {
+            const s = stringDowncase(al_str(hd));
+            return (
+              al_equal(s, "newtype") ||
+              (
+                al_bool((al_len(s) > 8n)) &&
+                (
+                  al_equal(al_sub(s, al_wrap((al_len(s) - 8n)), al_len(s)), "/newtype") &&
+                  al_bool(maliases.has(al_sub(s, 0n, al_wrap((al_len(s) - 8n)))))
+                )
+              )
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** True when `forms` defines an explicit `(module macros ...)` declaration. */
+// local
+function xaeT21aHasMacrosModP(forms: unknown): boolean {
+  if ((!pairp(forms))) {
+    return null;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      (!(head(f) === null)) &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
+      pairp(tail(f)) &&
+      symbolp(head(tail(f))) &&
+      (!(head(tail(f)) === null)) &&
+      al_equal(stringDowncase(al_str(head(tail(f)))), "macros"))) {
+      return true;
+    } else {
+      return xaeT21aHasMacrosModP(tail(forms));
+    }
+  }
+}
+
+/** Extract the `:as` alias from an `(import macros ...)` form, returning `(is-macros-import . alias-or-nil)`. */
+// local
+function xaeT21aParseMacrosImport(f: unknown): unknown {
+  if ((pairp(f) &&
+    symbolp(head(f)) &&
+    (!(head(f) === null)) &&
+    al_equal(stringDowncase(al_str(head(f))), "import") &&
+    pairp(tail(f)) &&
+    symbolp(head(tail(f))) &&
+    (!(head(tail(f)) === null)) &&
+    al_equal(stringDowncase(al_str(head(tail(f)))), "macros") &&
+    al_truthy(xaeProperListP(f)))) {
+    return cons(true, xaeT21aFindAsAlias(tail(tail(f))));
+  } else {
+    return cons(null, null);
+  }
+}
+
+/** Scan import option list for `:as <sym>` and return the lowercased alias string or nil. */
+// local
+function xaeT21aFindAsAlias(opts: unknown): unknown {
+  if ((!pairp(opts))) {
+    return null;
+  } else if ((symbolp(head(opts)) &&
+    (!(head(opts) === null)) &&
+    al_equal(stringDowncase(al_str(head(opts))), ":as") &&
+    pairp(tail(opts)) &&
+    symbolp(head(tail(opts))) &&
+    (!(head(tail(opts)) === null)))) {
+    return stringDowncase(al_str(head(tail(opts))));
+  } else {
+    return xaeT21aFindAsAlias(tail(opts));
+  }
+}
+
+/** Walk `let`/`let*`/`par-let` binding initializers (skipping binding pair heads like `(newtype 5)`) for `xae-t21a-chk-nested`. */
+// local
+function xaeT21aChkNestedBnds(bnds: unknown, maliases: unknown): boolean {
+  if ((!pairp(bnds))) {
+    return true;
+  } else {
+    const b = head(bnds);
+    if ((pairp(b) && pairp(tail(b)))) {
+      xaeT21aChkNestedList(tail(b), maliases);
+    } else {
+      true;
+    }
+    return xaeT21aChkNestedBnds(tail(bnds), maliases);
+  }
+}
+
+/**
+ * Reject any nested `(newtype Name Base ...)` declaration (2+ args) in expression position (message 9),
+ * while allowing binders, parameters, and 1-arg forms named `newtype`.
+ */
+// local
+function xaeT21aChkNested(e: unknown, maliases: unknown): boolean {
+  if ((!pairp(e))) {
+    return true;
+  } else {
+    const hd = head(e);
+    if ((symbolp(hd) && (!(hd === null)))) {
+      const hn = stringDowncase(al_str(hd));
+      if ((al_equal(hn, "quote") ||
+        al_equal(hn, "quasiquote") ||
+        al_equal(hn, "__xa_vec_lit") ||
+        al_equal(hn, "defmacro") ||
+        al_equal(hn, "struct") ||
+        al_equal(hn, "defstruct") ||
+        al_equal(hn, "data") ||
+        al_equal(hn, "type"))) {
+        return true;
+      } else if (((al_equal(hn, "def") ||
+          al_equal(hn, "def-") ||
+          al_equal(hn, "defun") ||
+          al_equal(hn, "defun-local")) &&
+        pairp(tail(e)) &&
+        pairp(tail(tail(e))))) {
+        return xaeT21aChkNestedList(tail(tail(tail(e))), maliases);
+      } else if ((al_equal(hn, "lambda") && pairp(tail(e)))) {
+        return xaeT21aChkNestedList(tail(tail(e)), maliases);
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(tail(e)))) {
+        xaeT21aChkNestedBnds(head(tail(e)), maliases);
+        return xaeT21aChkNestedList(tail(tail(e)), maliases);
+      } else if ((al_truthy(xaeT21aNewtypeHeadP(hd, maliases)) && pairp(tail(e)) && pairp(tail(tail(e))))) {
+        return xaeRaise("newtype: a newtype declaration is only allowed at top level or directly inside a module");
+      } else {
+        return xaeT21aChkNestedList(tail(e), maliases);
+      }
+    } else {
+      xaeT21aChkNested(hd, maliases);
+      return xaeT21aChkNestedList(tail(e), maliases);
+    }
+  }
+}
+
+/** Walk a list of sub-expressions for `xae-t21a-chk-nested`. */
+// local
+function xaeT21aChkNestedList(xs: unknown, maliases: unknown): boolean {
+  if ((!pairp(xs))) {
+    return true;
+  } else {
+    xaeT21aChkNested(head(xs), maliases);
+    return xaeT21aChkNestedList(tail(xs), maliases);
+  }
+}
+
+/** Desugar one scope's forms (top level or module body), returning `(values out-forms found-newtype-p)`. */
+// local
+function xaeT21aDesugarScope(forms: unknown, maliases: unknown, hasMm: boolean, inMod: boolean, acc: unknown, found: boolean): unknown {
+  if ((!pairp(forms))) {
+    return [reverse(acc), found];
+  } else {
+    const f = head(forms);
+    if ((!pairp(f))) {
+      return xaeT21aDesugarScope(tail(forms), maliases, hasMm, inMod, cons(f, acc), found);
+    } else if (al_truthy(xaeT21aNewtypeHeadP(head(f), maliases))) {
+      return xaeT21aDesugarScope(tail(forms), maliases, hasMm, inMod, cons(xaeT21aDesugarOne(f), acc), true);
+    } else if (((!al_truthy(inMod)) &&
+      symbolp(head(f)) &&
+      (!(head(f) === null)) &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
+      pairp(tail(f)) &&
+      al_truthy(xaeProperListP(f)))) {
+      const [mbody, mfound] = xaeT21aDesugarScope(tail(tail(f)), mapPut(new Map(), "macros", true), hasMm, true, null, null);
+      const mbody2 = ((al_truthy(mfound) && (!al_truthy(hasMm))) ? xaeT21aStripMacrosImports(mbody, null) : mbody);
+      return xaeT21aDesugarScope(tail(forms), maliases, hasMm, inMod, cons(cons(head(f), cons(head(tail(f)), mbody2)), acc), (al_truthy(found) ? found : mfound));
+    } else {
+      const mi = xaeT21aParseMacrosImport(f);
+      if (al_truthy(head(mi))) {
+        const ma2 = ((tail(mi) === null) ? maliases : mapPut(maliases, tail(mi), true));
+        return xaeT21aDesugarScope(tail(forms), ma2, hasMm, inMod, cons(f, acc), found);
+      } else {
+        xaeT21aChkNested(f, maliases);
+        return xaeT21aDesugarScope(tail(forms), maliases, hasMm, inMod, cons(f, acc), found);
+      }
+    }
+  }
+}
+
+/** Drop synthetic `(import macros ...)` directives when no `(module macros ...)` is defined and newtype was used. */
+// local
+function xaeT21aStripMacrosImports(forms: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return reverse(acc);
+  } else {
+    const mi = xaeT21aParseMacrosImport(head(forms));
+    return xaeT21aStripMacrosImports(tail(forms), (al_truthy(head(mi)) ? acc : cons(head(forms), acc)));
+  }
+}
+
+/** Entry point called by `xae-eval-program` to desugar compiler-native `newtype` declarations across top level and modules. */
+export function xaeT21aDesugarForms(forms: unknown): unknown {
+  const hasMm = xaeT21aHasMacrosModP(forms);
+  const [out, found] = xaeT21aDesugarScope(forms, mapPut(new Map(), "macros", true), hasMm, null, null, null);
+  if ((al_truthy(found) && (!al_truthy(hasMm)))) {
+    return xaeT21aStripMacrosImports(out, null);
+  } else {
+    return out;
+  }
+}
+
+/** Extract the base target newtype name of `ty` (unwrapping refinements, `!`, and type aliases), or nil if non-newtype. */
+// local
+function xaeT21aBaseTarget(ty: unknown, tpset: unknown, smap: unknown, depth: bigint): unknown {
+  if ((depth > 32n)) {
+    return null;
+  } else if ((symbolp(ty) && (!(ty === null)))) {
+    const s = xaeUnbangTypeStr(ty);
+    if (tpset.has(s)) {
+      return null;
+    } else if (smap.has(stringToSymbol(("__nt_base:" + s)))) {
+      return s;
+    } else if ((!(xaeLookupAlias(s, smap) === null))) {
+      const ar = xaeLookupAlias(s, smap);
+      if ((al_at(ar, 0n) === null)) {
+        return xaeT21aBaseTarget(al_at(ar, 1n), new Map(), smap, al_wrap((depth + 1n)));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+    const hs = xaeUnbangTypeStr(head(ty));
+    if (smap.has(stringToSymbol(("__nt_base:" + hs)))) {
+      return hs;
+    } else if (al_truthy(xaeT12RefineP(ty, smap, tpset))) {
+      return xaeT21aBaseTarget(head(ty), tpset, smap, al_wrap((depth + 1n)));
+    } else if ((!(xaeLookupAlias(hs, smap) === null))) {
+      const ar = xaeLookupAlias(hs, smap);
+      return xaeT21aBaseTarget(al_at(ar, 1n), xaeTparamSet(al_at(ar, 0n), new Map()), smap, al_wrap((depth + 1n)));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Slice an ordered cycle path starting at `target`, returning `("a" "b" ... "a")`. */
+// local
+function xaeT21aCycleSlice(path: XaeStrList, target: string): XaeStrList {
+  if ((!pairp(path))) {
+    return [target];
+  } else if (al_equal(head(path), target)) {
+    return append(path, [target]);
+  } else {
+    return xaeT21aCycleSlice(tail(path), target);
+  }
+}
+
+/** True when `target` already appears in `path`. */
+// local
+function xaeT21aInPathP(path: XaeStrList, target: string): boolean {
+  return (
+    pairp(path)
+      ? (al_equal(head(path), target) ? true : xaeT21aInPathP(tail(path), target))
+      : null
+  );
+}
+
+/** Follow newtype base links from `nm`, raising message 16 on any cycle. */
+// local
+function xaeT21aCheckOneCycle(nm: string, path: XaeStrList, smap: unknown): boolean {
+  const rec = (smap.get(stringToSymbol(("__nt_base:" + nm))) ?? null);
+  if ((rec === null)) {
+    return true;
+  } else {
+    const tpset = xaeTparamSet(al_at(rec, 0n), new Map());
+    const nxt = xaeT21aBaseTarget(al_at(rec, 1n), tpset, smap, 0n);
+    if ((nxt === null)) {
+      return true;
+    } else if (al_truthy(xaeT21aInPathP(path, nxt))) {
+      return xaeRaise(("newtype: cyclic newtype definition " + stringJoin(xaeT21aCycleSlice(path, nxt), " -> ")));
+    } else {
+      return xaeT21aCheckOneCycle(nxt, append(path, [nxt]), smap);
+    }
+  }
+}
+
+/** True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype). */
+// local
+function xaeT21aBaseAffineP(ty: unknown, tpset: unknown, smap: unknown, depth: bigint): boolean {
+  if ((depth > 32n)) {
+    return null;
+  } else if ((symbolp(ty) && (!(ty === null)))) {
+    return al_or(
+      xaeSymBangP(ty),
+      () => (() => {
+        const s = stringDowncase(al_str(ty));
+        if (tpset.has(s)) {
+          return null;
+        } else {
+          const rec = (smap.get(stringToSymbol(("__nt_base:" + s))) ?? null);
+          if ((rec === null)) {
+            return null;
+          } else {
+            return xaeT21aBaseAffineP(al_at(rec, 1n), xaeTparamSet(al_at(rec, 0n), new Map()), smap, al_wrap((depth + 1n)));
+          }
+        }
+      })()
+    );
+  } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+    return al_or(
+      xaeSymBangP(head(ty)),
+      () => (() => {
+        const hs = stringDowncase(al_str(head(ty)));
+        const rec = (smap.get(stringToSymbol(("__nt_base:" + hs))) ?? null);
+        if ((rec === null)) {
+          return null;
+        } else {
+          return xaeT21aBaseAffineP(al_at(rec, 1n), xaeTparamSet(al_at(rec, 0n), new Map()), smap, al_wrap((depth + 1n)));
+        }
+      })()
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Compute and memoize the erased runtime descriptor `__nt_erased:<nm>` for one newtype (after cycle checks). */
+// local
+function xaeT21aEraseOne(nm: string, smap: unknown): unknown {
+  const ek = stringToSymbol(("__nt_erased:" + nm));
+  if (smap.has(ek)) {
+    return smap;
+  } else {
+    const rec = (smap.get(stringToSymbol(("__nt_base:" + nm))) ?? null);
+    if ((rec === null)) {
+      return smap;
+    } else {
+      const tpset = xaeTparamSet(al_at(rec, 0n), new Map());
+      const base = al_at(rec, 1n);
+      const nxt = xaeT21aBaseTarget(base, tpset, smap, 0n);
+      const sm1 = ((nxt === null) ? smap : xaeT21aEraseOne(nxt, smap));
+      const pt = xaeNormType(base, tpset, sm1);
+      const aff = xaeT21aBaseAffineP(base, tpset, sm1, 0n);
+      return mapPut(mapPut(sm1, ek, pt), stringToSymbol(("__nt_affine:" + nm)), aff);
+    }
+  }
+}
+
+/** Check all prescanned newtypes for cycles (message 16) and populate `__nt_erased:<n>` and `__nt_affine:<n>`. */
+export function xaeT21aFinalizePrescan(ntNames: unknown, smap: unknown): unknown {
+  if ((ntNames === null)) {
+    return smap;
+  } else {
+    const _chk = xaeT21aCheckCyclesAll(ntNames, smap);
+    return xaeT21aEraseAll(ntNames, smap);
+  }
+}
+
+/** Helper running cycle detection over all prescanned newtype names. */
+// local
+function xaeT21aCheckCyclesAll(nms: unknown, smap: unknown): boolean {
+  if ((!pairp(nms))) {
+    return true;
+  } else {
+    xaeT21aCheckOneCycle(head(nms), [head(nms)], smap);
+    return xaeT21aCheckCyclesAll(tail(nms), smap);
+  }
+}
+
+/** Helper computing erased runtime descriptors for all prescanned newtype names. */
+// local
+function xaeT21aEraseAll(nms: unknown, smap: unknown): unknown {
+  if ((!pairp(nms))) {
+    return smap;
+  } else {
+    return xaeT21aEraseAll(tail(nms), xaeT21aEraseOne(head(nms), smap));
+  }
+}
+
+/** True when `x` is a `&`-prefixed borrow type symbol (`&Buf`, `&Ids`), excluding `&rest` and `&open`. */
+export function xaeT21aSymAmpP(x: unknown): boolean {
+  return (
+    symbolp(x)
+      ? (
+        (!(x === null))
+          ? (() => {
+            const s = stringDowncase(al_str(x));
+            return (
+              al_bool((al_len(s) > 1n)) &&
+              (
+                al_bool((al_at(s, 0n) === 38n)) &&
+                (al_bool((!(al_equal(s, "&rest")))) && al_bool((!(al_equal(s, "&open")))))
+              )
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** True when `hd` is a `!`- or `&`-prefixed symbol whose tail names a declared newtype in `smap`. */
+export function xaeT21aQualNtHeadP(hd: unknown, smap: unknown): boolean {
+  return (
+    al_truthy(al_or(xaeSymBangP(hd), () => xaeT21aSymAmpP(hd)))
+      ? (() => {
+        const s = stringDowncase(al_str(hd));
+        return (
+          al_bool((al_len(s) > 1n)) &&
+          al_bool(smap.has(stringToSymbol(("__nt_erased:" + al_sub(s, 1n, al_len(s))))))
+        );
+      })()
+      : null
+  );
+}
+
+/** Human-readable erased base name of declared newtype `nm` in `smap` for diagnostics 14 and 15. */
+export function xaeT21aErasedName(nm: string, smap: unknown): string {
+  const pt = (smap.get(stringToSymbol(("__nt_erased:" + nm))) ?? null);
+  if (al_equal(pt, 1n)) {
+    return "i64";
+  } else if (al_equal(pt, 0n)) {
+    return "any";
+  } else if (pairp(pt)) {
+    if (al_truthy(xaeOrPtP(pt))) {
+      return "or";
+    } else if (al_truthy(xaeOptPtP(pt))) {
+      return "?";
+    } else {
+      return al_str(head(pt));
+    }
+  } else if (stringp(pt)) {
+    if (al_truthy(xaeStrPfxP(pt, "opt:"))) {
+      return ("(? " + al_sub(pt, 4n, al_len(pt)) + ")");
+    } else if (al_truthy(xaeStrPfxP(pt, "tup:"))) {
+      return "tuple";
+    } else if (al_truthy(xaeStrPfxP(pt, "sym:"))) {
+      return ("'" + al_sub(pt, 4n, al_len(pt)));
+    } else {
+      return pt;
+    }
+  } else {
+    return "any";
+  }
+}
+
+/** Raise diagnostic 14 (`!N`) or 15 (`&N`) when newtype `tail` does not erase to an FBIP container base. */
+// local
+function xaeT21aRaiseBadQual(isAmp: boolean, tail_2: string, smap: unknown): unknown {
+  const bn = xaeT21aErasedName(tail_2, smap);
+  if (al_truthy(isAmp)) {
+    return xaeRaise(("Type error: &" + tail_2 + " is not a borrow type: newtype " + tail_2 + " erases to " + bn + ", which has no borrowed form"));
+  } else {
+    return xaeRaise(("Type error: !" + tail_2 + " is not a unique type: newtype " + tail_2 + " erases to " + bn + ", which has no unique form"));
+  }
+}
+
+/** Validate a bare `!N` or `&N` newtype annotation, enforcing FBIP base eligibility, top-level placement, and 0-arity. */
+export function xaeT21aValidateQualSym(isAmp: boolean, tail_2: string, smap: unknown, intarg: unknown): boolean {
+  if (((!al_truthy(isAmp)) && al_truthy(intarg))) {
+    return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level");
+  } else if ((al_truthy(isAmp) && al_truthy(intarg))) {
+    return xaeRaise(("Type error: unknown type &" + tail_2));
+  } else if ((!(al_truthy(xaeT21aBangNtOkP(tail_2, smap))))) {
+    return xaeT21aRaiseBadQual(isAmp, tail_2, smap);
+  } else {
+    const ar = xaeLookupTdeclArity(tail_2, smap);
+    if (((!(ar === null)) && (ar === 0n))) {
+      return true;
+    } else {
+      return xaeRaise(("Type error: type " + tail_2 + " expects " + al_str(ar) + ((ar === 1n) ? " type argument, got 0" : " type arguments, got 0")));
+    }
+  }
+}
+
+/** Validate a parameterized `(!N a ...)` or `(&N a ...)` newtype annotation, enforcing FBIP base, arity, and args. */
+export function xaeT21aValidateQualApp(isAmp: boolean, tail_2: string, args: unknown, smap: unknown, tpset: unknown, effset: unknown, intarg: unknown): boolean {
+  if (((!al_truthy(isAmp)) && al_truthy(intarg))) {
+    return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level");
+  } else if ((al_truthy(isAmp) && al_truthy(intarg))) {
+    return xaeRaise(("Type error: unknown parameterized type &" + tail_2));
+  } else if ((!(al_truthy(xaeT21aBangNtOkP(tail_2, smap))))) {
+    return xaeT21aRaiseBadQual(isAmp, tail_2, smap);
+  } else {
+    const ar = xaeLookupTdeclArity(tail_2, smap);
+    const n = xaeProperListLenLoop(args, 0n);
+    if (((ar === null) || (!(n === ar)))) {
+      return xaeRaise(("Type error: type " + tail_2 + " expects " + al_str(ar) + ((ar === 1n) ? " type argument, got " : " type arguments, got ") + al_str(n)));
+    } else {
+      return xaeValidateTargListPos(args, xaeLookupTdeclParams(tail_2, smap), null, tail_2, smap, tpset, effset);
+    }
+  }
+}
+
+/** Rewrite a `!`- or `&`-prefixed type symbol inside a module, qualifying non-builtin user newtype names. */
+export function xaeT21aModRwQualSym(texpr: unknown, tpset: unknown, env: unknown): unknown {
+  const s = al_str(texpr);
+  const low = stringDowncase(s);
+  const n = al_len(s);
+  if (((n <= 1n) || tpset.has(low))) {
+    return texpr;
+  } else {
+    const pfx = al_sub(s, 0n, 1n);
+    const tail_2 = al_sub(s, 1n, n);
+    const tlow = al_sub(low, 1n, n);
+    if ((al_truthy(xaeTypeFbipBaseP(tlow)) ||
+      al_equal(tlow, "record") ||
+      al_equal(tlow, "strbuf") ||
+      al_equal(tlow, "rest") ||
+      al_equal(tlow, "open") ||
+      al_equal(tlow, "pure") ||
+      al_truthy(xaeCapNameValidP(tlow)))) {
+      return texpr;
+    } else {
+      const rw = xaeModRwSym(stringToSymbol(tail_2), tpset, true, env);
+      if (al_equal(stringDowncase(al_str(rw)), tlow)) {
+        return texpr;
+      } else {
+        return stringToSymbol((pfx + al_str(rw)));
+      }
+    }
+  }
+}
+
+/** Extract a let/let* typed binding variable while permitting `!N` / `(!N ...)` newtypes validated by `smap`. */
+export function xaeT21aExtractBindLhs(lhs: unknown, smap: unknown): unknown {
+  if (symbolp(lhs)) {
+    return lhs;
+  } else if ((pairp(lhs) && symbolp(head(lhs)) && pairp(tail(lhs)) && (tail(tail(lhs)) === null))) {
+    const ty = head(tail(lhs));
+    if (((symbolp(ty) && al_truthy(xaeT21aQualNtHeadP(ty, smap))) ||
+      (pairp(ty) && symbolp(head(ty)) && al_truthy(xaeT21aQualNtHeadP(head(ty), smap))))) {
+      return head(lhs);
+    } else {
+      return xaeExtractBindLhs(lhs);
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when `s` (without leading `!`) names a declared newtype whose erased base is an FBIP container type. */
+export function xaeT21aBangNtOkP(s: string, smap: unknown): boolean {
+  if ((!(smap.has(stringToSymbol(("__nt_erased:" + s)))))) {
+    return null;
+  } else {
+    const pt = (smap.get(stringToSymbol(("__nt_erased:" + s))) ?? null);
+    return (
+      stringp(pt)
+        ? al_or(
+          xaeTypeFbipBaseP(pt),
+          () => (
+            al_equal(pt, "strbuf")
+              ? true
+              : al_or(
+                xaeStrPfxP(pt, "rec:"),
+                () => al_or(
+                  xaeStrPfxP(pt, "vecn:"),
+                  () => al_or(
+                    xaeStrPfxP(pt, "i64vn:"),
+                    () => al_or(
+                      xaeStrPfxP(pt, "f64vn:"),
+                      () => al_or(
+                        xaeStrPfxP(pt, "f32vn:"),
+                        () => al_or(xaeStrPfxP(pt, "i32vn:"), () => xaeStrPfxP(pt, "u8vn:"))
+                      )
+                    )
+                  )
+                )
+              )
+          )
+        )
+        : null
+    );
+  }
+}
+
+/** True when lowercase name `low` is a declared newtype in `smap`. */
+export function xaeT21aIsNewtypeP(low: string, smap: unknown): boolean {
+  return al_bool(smap.has(stringToSymbol(("__nt_erased:" + low))));
+}
+
+/**
+ * Evaluates a type-pattern runtime test `(: p N)` for declared newtype `low` using its erased base representation
+ * (strict `bool` matching `xae-t18-leaf-test`, `t` when base erases to `any`, else `xae-type-ok-p`).
+ */
+export function xaeT21aTypePatTest(low: string, val: unknown, smap: unknown): boolean {
+  const pt = (smap.get(stringToSymbol(("__nt_erased:" + low))) ?? null);
+  if ((al_equal(pt, "bool") || al_equal(pt, "opt:bool"))) {
+    return (al_eq(val, true) || al_bool((val === null)));
+  } else {
+    return xaeTypeOkP(pt, val, smap);
+  }
+}
+
+/** Internal evaluator form `(__xae_b_nt_ok_p base-pt expr)` implementing `<n>-p` as the base representation test. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeT21aEvalNtOkP(args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  const [v, ng1] = xaeEvalNtD(head(tail(args)), lenv, genv, d);
+  return [xaeTypeOkP(head(args), v, xaeGenvStructs(ng1)), ng1];
+}
+
+/** Evaluates a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`, binding erased guarded identity helpers. */
+export function xaeT21aEvalNewtype(args: unknown, genv: unknown): unknown {
+  const hinfo = xaeParseTypeHdr(head(args), "Struct error");
+  const nstr = al_at(hinfo, 0n);
+  const _dchk = xaeChkStructRedecl(nstr, xaeGenvStructs(genv));
+  const ntparams = al_at(hinfo, 1n);
+  const tparams = al_at(hinfo, 2n);
+  const tpset = xaeTparamSet(tparams, new Map());
+  const sname = stringToSymbol(nstr);
+  const f0 = head(tail(args));
+  const fieldSym = head(f0);
+  const fstr = stringDowncase(al_str(fieldSym));
+  const base = head(tail(head(tail(f0))));
+  const smap = xaeGenvStructs(genv);
+  const smap0 = xaeSmapAddAllTparams(
+    mapPut(mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + nstr)), ntparams), stringToSymbol(("__typ_params:" + nstr)), tparams), stringToSymbol(("__stype:" + nstr)), true),
+    tparams
+  );
+  const rawFields = [[fieldSym, base]];
+  const _vbase = xaeStripParamTypes(rawFields, "newtype", smap0, tpset);
+  const basePt = (
+    smap0.has(stringToSymbol(("__nt_erased:" + nstr)))
+      ? (smap0.get(stringToSymbol(("__nt_erased:" + nstr))) ?? null)
+      : xaeNormType(base, tpset, smap0)
+  );
+  const isAff = al_map_get_or(smap0, stringToSymbol(("__nt_affine:" + nstr)), xaeT21aBaseAffineP(base, tpset, smap0, 0n));
+  const freqs = xaeT12FieldReqs(rawFields, [fieldSym], smap0, tpset);
+  const fupds = xaeT12FieldUpdReqs(rawFields, smap0, tpset);
+  const fens = xaeT12PredsFor(base, smap0, tpset, sym("result"));
+  const tsc = xaeT12Tscope(tpset);
+  const mp = xaeSplitModPrefix(nstr);
+  const mksym = stringToSymbol((head(mp) + "make-" + tail(mp)));
+  const accsym = stringToSymbol((nstr + "-" + fstr));
+  const updsym = stringToSymbol((nstr + "-with-" + fstr));
+  const predsym = stringToSymbol((nstr + "-p"));
+  const _rm = xaeChkReservedName(mksym);
+  const _ra = xaeChkReservedName(accsym);
+  const _ru = xaeChkReservedName(updsym);
+  const _rp = xaeChkReservedName(predsym);
+  const g1 = xaeGenvWithStructs(genv, smap0);
+  const g2 = xaeEnvDefineGlobal(
+    mksym,
+    xaeMakeCloT(
+      [fieldSym],
+      [fieldSym],
+      tsc,
+      g1,
+      al_str(mksym),
+      freqs,
+      null,
+      null,
+      xaeOptPts([basePt]),
+      null
+    ),
+    g1
+  );
+  const g3 = xaeEnvDefineGlobal(
+    accsym,
+    xaeMakeCloT(
+      [sym("__xa_sv")],
+      [sym("__xa_sv")],
+      tsc,
+      g2,
+      al_str(accsym),
+      null,
+      fens,
+      null,
+      xaeOptPts([basePt]),
+      null
+    ),
+    g2
+  );
+  const g4 = xaeEnvDefineGlobal(
+    updsym,
+    xaeMakeCloT(
+      [sym("__xa_sv"), sym("__xa_snv")],
+      [sym("__xa_snv")],
+      tsc,
+      g3,
+      al_str(updsym),
+      (pairp(fupds) ? head(fupds) : null),
+      null,
+      null,
+      xaeOptPts([basePt, basePt]),
+      null
+    ),
+    g3
+  );
+  const g5 = (
+    al_truthy(isAff)
+      ? g4
+      : xaeEnvDefineGlobal(
+        predsym,
+        xaeMakeClo([sym("v")], [[sym("__xae_b_nt_ok_p"), basePt, sym("v")]], null, g4, al_str(predsym)),
+        g4
+      )
+  );
+  return [sname, g5];
+}
+

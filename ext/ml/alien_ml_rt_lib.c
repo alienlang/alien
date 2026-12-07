@@ -306,16 +306,40 @@ static int32_t ffi_enter(RtFfiState *handle, bool allow_closed, RtState **out) {
     return ffi_enter_ex(handle, allow_closed, true, out);
 }
 
+/* Detaches any deferred external deleters from st so they run after g_ffi_mu is released. */
+static void ffi_take_ext_defers(RtState *st, RtExtDefer **out_arr, int *out_n) {
+    *out_arr = NULL;
+    *out_n = 0;
+    if (st == NULL || st->n_ext_defers <= 0) return;
+    *out_arr = st->ext_defers;
+    *out_n = st->n_ext_defers;
+    st->ext_defers = NULL;
+    st->n_ext_defers = 0;
+    st->cap_ext_defers = 0;
+}
+
+static void ffi_run_ext_defers(RtExtDefer *arr, int n) {
+    if (arr == NULL) return;
+    for (int i = 0; i < n; ++i) {
+        if (arr[i].fn) arr[i].fn(arr[i].ctx);
+    }
+    free(arr);
+}
+
 /* Unlocks and returns rc, so call sites read `return ffi_leave(rc);`. A failed call ends an open CUDA
  * Graph capture, as send_err and the SHM binary frames do (the graph would silently lack its work). */
 static int32_t ffi_leave(int32_t rc) {
     RtState *st = g_ffi_active_slot != NULL ? g_ffi_active_slot->st : NULL;
     if (rc < 0 && st != NULL) (void)rt_cgraph_abort_capture(st);
+    RtExtDefer *defers = NULL;
+    int n_defers = 0;
+    ffi_take_ext_defers(st, &defers, &n_defers);
     ffi_unbind_cuda(st);
     g_wire_st = NULL;
     g_rt_reg_owner = NULL;
     g_ffi_active_slot = NULL;
     ffi_unlock();
+    ffi_run_ext_defers(defers, n_defers);
     return rc;
 }
 
@@ -777,6 +801,11 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     if (rc != RT_FFI_OK) return rc;
     FfiCtxSlot *slot = g_ffi_active_slot;
     (void)rt_cgraph_abort_capture(st); /* a departed client cannot finish its capture, as in main() */
+    if (st->is_cuda && st->dlpack_stream_active) {
+        if (st->cu.loaded && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.stream);
+        st->cu.stream = st->dlpack_saved_stream;
+        st->dlpack_stream_active = false;
+    }
     /* rt_cleanup_all_ex unbinds the session context (leaving NULL) and closes the session's driver handle. The
      * calling thread gets the binding it had on entry back, also when that was the session's own primary
      * context and the host still holds it (PyTorch on the same GPU). */
@@ -789,6 +818,11 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     bool was_singleton = slot->is_singleton;
     bool is_last = (g_ffi_live_count <= 1);
     rt_cleanup_all_ex(st, -1, -1, is_last);
+    RtExtDefer *defers = NULL;
+    int n_defers = 0;
+    ffi_take_ext_defers(st, &defers, &n_defers);
+    free(st->ext_defers);
+    st->ext_defers = NULL;
     ffi_cuda_rebind(&keep, prev_known, prev_ctx);
     g_ffi_ctx_swapped = false;
     g_ffi_prev_known = false;
@@ -812,6 +846,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
         if (!rt_sigbus_uninstall()) ffi_pin_library();
     }
     ffi_unlock();
+    ffi_run_ext_defers(defers, n_defers);
     return RT_FFI_OK;
 }
 
@@ -1286,6 +1321,9 @@ RT_FFI_API int32_t alien_ml_ffi_dlpack_export(RtFfiState *handle, uint64_t h, in
     /* A Metal slot's host_ptr is the CPU view of an MTLBuffer: rt_dl_detach would hand it to free(). */
     if (s->is_metal) {
         return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_INVALID_ARG Metal tensors cannot be exported as DLPack"));
+    }
+    if (s->is_external) {
+        return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_INVALID_ARG external tensors cannot be re-exported as DLPack"));
     }
     int64_t prod = 1;
     int64_t dims[8];
@@ -1775,6 +1813,8 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
     (void)rt_sigbus_uninstall();
     pthread_mutex_unlock(&g_ffi_mu);
 }
+
+#include "alien_ml_dlpack.c"
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
 #if defined(__linux__)

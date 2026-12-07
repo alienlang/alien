@@ -421,7 +421,13 @@ function xaBeA64RtNogcP(rtName) {
           al_equal(rtName, "rt_b_string_length") ||
           (
             al_equal(rtName, "rt_b_bytes_skip_ws") ||
-            (al_equal(rtName, "rt_arena_unwind_to") || al_equal(rtName, "rt_b_recv_deadline"))
+            (
+              al_equal(rtName, "rt_arena_unwind_to") ||
+              (
+                al_equal(rtName, "rt_b_recv_deadline") ||
+                (al_equal(rtName, "rt_b_f64_vec_sum_u") || al_equal(rtName, "rt_b_f64_vec_dot_u"))
+              )
+            )
           )
         );
       }
@@ -861,6 +867,8 @@ function xaBeA64RtFixedArity1G2(rtName) {
         return 3n;
       } else if (al_equal(rtName, "rt_jit_invoke_tramp")) {
         return 7n;
+      } else if (al_equal(rtName, "rt_b_f64_vec_axpy_u")) {
+        return 2n;
       } else {
         return -1n;
       }
@@ -872,7 +880,8 @@ function xaBeA64RtFixedArity1G2(rtName) {
       } else if ((al_equal(rtName, "rt_b_shm_ring_attach") ||
         al_equal(rtName, "rt_b_slice_to_string") ||
         al_equal(rtName, "rt_b_slice_to_symbol") ||
-        al_equal(rtName, "rt_b_string_downcase"))) {
+        al_equal(rtName, "rt_b_string_downcase") ||
+        al_equal(rtName, "rt_b_f64_vec_scale_u"))) {
         return 1n;
       } else if ((al_equal(rtName, "rt_b_bytes_scan_atom") ||
         al_equal(rtName, "rt_b_map_get_sym_raw") ||
@@ -911,6 +920,8 @@ function xaBeA64RtFixedArity1G2(rtName) {
         al_equal(rtName, "rt_b_i32_vec_from_list") ||
         al_equal(rtName, "rt_b_i64_vec_from_list"))) {
         return 1n;
+      } else if (al_equal(rtName, "rt_fbip_f64_vec_axpy_u")) {
+        return 2n;
       } else if (al_equal(rtName, "rt_sha256_blocks_shani")) {
         return 3n;
       } else {

@@ -1910,7 +1910,7 @@ def xar_go_render_builtin_expr(expr, env, stbl):
                 )
             )
         )
-    )(xar_go_render_iife(expr, env, stbl)), (xar_adt_ctor_head_p(hn, env, stbl))(xar_go_render_adt_lit(hn, args, env, stbl)), t(xar_go_render_user_call(hn, args, env, stbl)))
+    )(xar_go_render_iife(expr, env, stbl)), (xar_adt_ctor_head_p(hn, env, stbl))(xar_go_render_adt_lit(hn, args, env, stbl)), (xar_t21a_call_p(hn, env, stbl))(xar_t21a_go_call(hn, args, env, stbl)), t(xar_go_render_user_call(hn, args, env, stbl)))
 
 # Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 def xar_go_render_expr(expr, env, stbl):

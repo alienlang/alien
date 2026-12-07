@@ -1081,6 +1081,7 @@ def xa_gtyp_apcv_plain(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, cu
     hasf = (al_bool((not (fnent is None))) or al_bool((not (fhit is None))))
     par = (al_at(fnent, 0) if (not (fnent is None)) else xa_list_len(ptypes))
     _sl = (xa_gtyp_chk_strict_lam_args(args_orig, ptypes, state, dyn) if al_truthy(state[10]) else True)
+    _nt = xa_nt_gchk_call(hn, argc, arg_vals, state, dyn)
     dyn1 = (dyn if al_truthy(xa_gtyp_gen_pred_call_p(hn, argc, state)) else ((
         lambda la:
             (
@@ -1212,8 +1213,15 @@ def xa_gtyp_apcv_gen_check(hn, args_orig, arg_vals, env, state, dyn, argc, rawps
 def xa_gtyp_apcv_bi(hn, args_orig, arg_vals, env, state, dyn, argc):
     hn_2 = xa_bi_name(hn)
     _dop = xa_trdyn_bi_opaque(hn_2, arg_vals, state, dyn)
-    fast_bi = xa_gtyp_apcv_fast_bi(hn_2, argc, arg_vals, state)
-    if (not al_eq(fast_bi, sym("slow"))):
+    _nte = xa_nt_gchk_call(hn_2, argc, arg_vals, state, dyn)
+    fast_bi = (
+        sym("slow")
+        if al_truthy(xa_nt_cast_head_p(hn_2))
+        else xa_gtyp_apcv_fast_bi(hn_2, argc, arg_vals, state)
+    )
+    if al_truthy(xa_nt_cast_head_p(hn_2)):
+        return cons(xa_nt_gcast_term(args_orig, state), dyn)
+    elif (not al_eq(fast_bi, sym("slow"))):
         return cons(fast_bi, dyn)
     elif (al_equal(hn_2, "error") or al_equal(hn_2, "__xa_contract_fail")):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)

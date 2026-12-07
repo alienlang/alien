@@ -1524,7 +1524,19 @@
     (equal tname "aF32VecLenTyped_scale")
     (xac-str-starts-with-p tname "__xal_inv_")
     (xac-prelude-t18-a-p tname)
-    (xac-prelude-t18-b-p tname)))
+    (xac-prelude-t18-b-p tname)
+    (xac-prelude-t21c-p tname)))
+
+;; Identify the Wave-T21C Lean 4 prelude length lemmas of the vector append/push/sub/take/drop/tail builtins,
+;; emitted into every extraction and so excluded from user theorem counts.
+(def- xac-prelude-t21c-p ((tname str)) -> bool
+  (or (equal tname "aVecAppend_vec_len") (equal tname "aVecAppend_i64_len") (equal tname "aVecAppend_i32_len")
+      (equal tname "aVecAppend_u8_len") (equal tname "aVecPush_vec_len") (equal tname "aVecPush_i64_len")
+      (equal tname "aVecPush_i32_len") (equal tname "aVecPush_u8_len") (equal tname "aVecSub_vec_len")
+      (equal tname "aVecSub_i64_len") (equal tname "aVecAppendChecked_length") (equal tname "aVecPushChecked_length")
+      (equal tname "aVecPushIntChecked_length") (equal tname "aVecSubChecked_length")
+      (equal tname "aVecTakeChecked_length") (equal tname "aVecDropChecked_length")
+      (equal tname "aVecTailChecked_length")))
 
 ;; Identify Wave-T18D Lean 4 prelude helper theorems (first half) excluded from user theorem counts.
 (def- xac-prelude-t18-a-p ((tname str)) -> bool

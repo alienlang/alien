@@ -1996,7 +1996,10 @@ xa_gtyp_nth_front_loop(I, Xs, Acc) ->
 %% and then with all non-covariant arguments partitioned first. Under `--strict-types` a successful fit then goes through
 %% `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol.
 xa_gtyp_chk_arg_pairs(Hn, Args, Exps, State, Dyn) ->
-    R = xa_gtyp_arg_pairs_fit(Args, Exps, Dyn, 0),
+    R = case al_truthy(xa_nt_gchk_refined_args(Args, Exps, State, Dyn)) of
+        true -> xa_gtyp_arg_pairs_fit(Args, Exps, Dyn, 0);
+        false -> nil
+    end,
     case (al_car(R) < 0) of
         true -> xa_gtyp_strict_pid_fix(Hn, Args, Exps, State, al_cdr(R));
         false ->

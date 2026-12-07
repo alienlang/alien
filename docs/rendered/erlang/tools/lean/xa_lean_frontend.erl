@@ -2124,14 +2124,18 @@ xal_struct_raw_f64_p(Srec) ->
 
 %% Emits the Lean `AVal -> Bool` runtime type-guard predicate matching AOT's subtag check for struct `sn` (152/120/104).
 xal_struct_guard_pred(Sn, Srec) ->
-    Tag = xal_lean_str(("__struct_" ++ al_str(Sn))),
-    Nf = al_str(xal_proper_list_len(al_at(Srec, 1))),
-    case al_truthy(xal_struct_raw_i64_p(Srec)) of
-        true -> ("(aIsRawStruct 0 " ++ Tag ++ " " ++ Nf ++ ")");
-        false -> case al_truthy(xal_struct_raw_f64_p(Srec)) of
-            true -> ("(aIsRawStruct 1 " ++ Tag ++ " " ++ Nf ++ ")");
-            false -> ("(aIsBoxedStruct " ++ Tag ++ " " ++ Nf ++ ")")
-        end
+    case al_truthy(xal_t21a_nt_srec_p(Srec)) of
+        true -> xal_t21a_nt_guard_pred(Srec);
+        false ->
+            Tag = xal_lean_str(("__struct_" ++ al_str(Sn))),
+            Nf = al_str(xal_proper_list_len(al_at(Srec, 1))),
+            case al_truthy(xal_struct_raw_i64_p(Srec)) of
+                true -> ("(aIsRawStruct 0 " ++ Tag ++ " " ++ Nf ++ ")");
+                false -> case al_truthy(xal_struct_raw_f64_p(Srec)) of
+                    true -> ("(aIsRawStruct 1 " ++ Tag ++ " " ++ Nf ++ ")");
+                    false -> ("(aIsBoxedStruct " ++ Tag ++ " " ++ Nf ++ ")")
+                end
+            end
     end.
 
 %% Strips one or more leading `(? ...)` nullable wrappers, returning `(cons is-opt inner-type)`.
@@ -3618,17 +3622,22 @@ xal_parse_defstruct_form_with(F, Tmap) ->
                     Eparams = al_at(Hdr, 3),
                     R2 = al_cdr(al_cdr(F)),
                     Raw = xal_defstruct_raw_fields_with(R2, Tmap, Tparams),
-                    Pres = xal_parse_param_list(Raw),
-                    case (al_null(al_car(Pres)) orelse (not al_null(al_at(al_cdr(Pres), 3)))) of
-                        true -> nil;
+                    NtSr = xal_t21a_parse_nt_struct(Sn, Raw, Tparams, Eparams, AllParams),
+                    case (not (NtSr =:= nil orelse NtSr =:= [])) of
+                        true -> NtSr;
                         false ->
-                            Info = al_cdr(Pres),
-                            HasT = case al_at(Info, 2) of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                _ ->
-                                    (not (AllParams =:= nil orelse AllParams =:= []))
-                            end,
-                            al_vec([Sn, al_at(Info, 0), al_at(Info, 1), HasT, Tparams, Eparams, AllParams])
+                            Pres = xal_parse_param_list(Raw),
+                            case (al_null(al_car(Pres)) orelse (not al_null(al_at(al_cdr(Pres), 3)))) of
+                                true -> nil;
+                                false ->
+                                    Info = al_cdr(Pres),
+                                    HasT = case al_at(Info, 2) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            (not (AllParams =:= nil orelse AllParams =:= []))
+                                    end,
+                                    al_vec([Sn, al_at(Info, 0), al_at(Info, 1), HasT, Tparams, Eparams, AllParams])
+                            end
                     end
             end;
         false -> nil

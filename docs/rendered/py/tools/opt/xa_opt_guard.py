@@ -579,12 +579,15 @@ def xao_mg_decl_head_p(hd: str) -> bool:
                     (
                         al_eq(hd, sym("data")) or
                         (
-                            al_eq(hd, sym("type")) or
+                            al_eq(hd, sym("newtype")) or
                             (
-                                al_eq(hd, sym("module")) or
+                                al_eq(hd, sym("type")) or
                                 (
-                                    al_eq(hd, sym("import")) or
-                                    (al_eq(hd, sym("export")) or (al_eq(hd, sym("trait")) or al_eq(hd, sym("impl"))))
+                                    al_eq(hd, sym("module")) or
+                                    (
+                                        al_eq(hd, sym("import")) or
+                                        (al_eq(hd, sym("export")) or (al_eq(hd, sym("trait")) or al_eq(hd, sym("impl"))))
+                                    )
                                 )
                             )
                         )

@@ -164,13 +164,7 @@ export function xaAirPrepCmodMtStash(forms: unknown, capsStr: unknown, shk: unkn
   const mod1c = xaCheckCapsMod((((shk === null) || (xaCmodCaps(mod1s) === null)) ? mod1s : xaCheckFnCapsMod(mod1s, true)));
   const mres0 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), null) : null);
   const prety = (al_truthy(o2) ? xaO2PrecheckTypesWith(mod1c, mres0) : null);
-  const mod1pre = (al_truthy(o2) ? xaO2PrecheckModWith(mod1c, mres0) : mod1c);
-  const mod1t = (
-    al_truthy(o2)
-      ? nth(0n, xaO2TransformModMresOpts(mod1pre, mres0, al_bool((!(prety === null)))))
-      : mod1pre
-  );
-  return xaTraceCacheRetcounts(xaInferTypesModOpts(mod1t, al_bool((prety === null)), true));
+  return xaTraceCacheRetcounts(head(xaNteStage(mod1c, mres0, o2, al_bool((!(prety === null))), null)));
 }
 
 /**

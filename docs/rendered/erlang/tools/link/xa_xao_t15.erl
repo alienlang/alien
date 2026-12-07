@@ -468,7 +468,7 @@ xal_t15_impl2_p(F) ->
         false -> nil
     end.
 
-%% `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
+%% `xal-xif-valid-meta-p` arm for Wave-T15/T18/T21 heads: meta2 records, newtype metadata, and the feature marker.
 % -spec xal_xif_valid_meta2_p(string(), string(), any()) -> boolean().
 xal_xif_valid_meta2_p(H, M, F) ->
     case (H =:= "__xa_trait_meta2") of
@@ -483,9 +483,12 @@ xal_xif_valid_meta2_p(H, M, F) ->
                     xal_t15_impl2_p(F);
                 false -> nil
             end;
-            false -> case (H =:= "__xa_xif_feat") of
-                true -> xal_t18_feat_marker_p(M);
-                false -> nil
+            false -> case (H =:= "__xa_newtype_meta") of
+                true -> xal_t21a_meta_p(M, F);
+                false -> case (H =:= "__xa_xif_feat") of
+                    true -> xal_t18_feat_marker_p(M);
+                    false -> nil
+                end
             end
         end
     end.

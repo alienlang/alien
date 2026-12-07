@@ -1071,8 +1071,8 @@ pub fn xa_mod_rw_type_list(xs: Val, tpset: Val, env: Val, kstk: Val) -> Val {
 pub fn xa_mod_rw_type_eval(texpr: Val, tpset: Val, env: Val, kstk: Val) -> Val {
     if symbolp(texpr) {
         let s = texpr.to_string();
-        if ((s.len() > 0) && (al_at(s, 0) == 33)) {
-            xa_mod_rw_type_cont(texpr, tpset, env, kstk)
+        if ((s.len() > 1) && ((al_at(s, 0) == 33) || (al_at(s, 0) == 38))) {
+            xa_mod_rw_type_cont(xa_nt_mod_rw_prefixed(texpr, tpset, env), tpset, env, kstk)
         } else {
             xa_mod_rw_type_cont(xa_mod_rw_sym(texpr, tpset, true, env), tpset, env, kstk)
         }

@@ -27,7 +27,7 @@ Alien gives you four concurrency tiers over one immutable language. Pick the sim
 | **Sequential pure** | Plain `def`, `with-arena`, `!T` FBIP, AVX2/NEON SIMD | *(none)* | Single OS thread (+ auto 4-chunk SIMD for `>= 128 KB` vectors) | 1 thread, 32 MiB nursery | CLI tools, compilers, parsers, numeric kernels, formally verified pure code (`--verify`) |
 | **Pure fork-join** | `par-let`, `pmap-vec`, `pfold`, `par-run`, `future`/`force`, borrowed `pmap` | *(none)* (`pmap`: `!actors`) | Stock OS worker pool or ACR green actors | Stock `pmap` borrows read-only inputs; `<= 126` items without `mmap` | Deterministic CPU-bound batch parallelism, divide-and-conquer, map-reduce |
 | **Stock OS-thread actors** | `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `node-listen`/`node-connect` | `!actors` (plus `!net` for remote nodes) | 1 Linux `clone` OS thread per actor (default `build/alien`) | `256 KB` nursery + `2 MiB` guarded stack per actor; tens to hundreds of actors | Small actor scripts (`<= 16` actors), actor programs that need `xa-jit-*` or `mmap-file` |
-| **ACR M:N green actors** | Core actor ops + `node-listen`/`node-connect` + Wave-T7 `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O | `!actors` (plus `!io`/`!net`/`!fs` as needed) | M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64) | `16 KiB` initial nursery + `256 KiB` guarded stack (`~0.89 KiB/actor` VmHWM at 50k live in slab mode (`7061532c1`), `0.71 KiB/actor` at 500k live (Wave 12F `d8a53c549`)) | Hundreds to 500k+ concurrent actors, high-fanout HTTP/HTTPS/TCP/UDP/Unix servers, distributed nodes, fault-tolerant supervision trees, preemptive fairness, rapid actor churn |
+| **ACR M:N green actors** | Core actor ops + `node-listen`/`node-connect` + Wave-T7 `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O | `!actors` (plus `!io`/`!net`/`!fs` as needed) | M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64) | `16 KiB` initial nursery + `256 KiB` guarded stack (`~0.89 KiB/actor` VmHWM at 50k live in slab mode, `0.66 KiB/actor` at 500k live in the [protocol and scale scorecard](../bench/acr/proto_bench/README.md)) | Hundreds to 500k+ concurrent actors, high-fanout HTTP/HTTPS/TCP/UDP/Unix servers, distributed nodes, fault-tolerant supervision trees, preemptive fairness, rapid actor churn |
 
 Default stock builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime code and pay **zero runtime overhead**.
 
@@ -651,11 +651,11 @@ These measurements were recorded on Linux x86-64 (`-O2`); the auto-generated 6-l
 Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `34878c955`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
-> In the [six-language concurrency scorecard](../bench/acr/conc_bench/README.md) (`7061532c1`), Alien leads four actor workloads at matched counts and repeated-request HTTP/1.1 (**603.1k req/s**), for **5/6** wins. On `http_ka_varied`, Alien reaches **642.4k req/s** (**1.40x** Rust `459.8k` and **2.95x-5.57x** Erlang/Go/Node), trailing only C `epoll` (**668.5k req/s**) by 3.9%.
+> The [six-language harness](../bench/acr/conc_bench/README.md) measures both repeated and unique request IDs. In the run above, Alien led both HTTP/1.1 workloads and all four actor workloads at matched counts.
 
 ### ACR vs. Stock OS Threads & Scale
 
-The table above covers actors and both HTTP/1.1 keep-alive workloads. For TLS, gRPC, Raft, larger actor counts, and an Alien-only HTTP/3 showcase, see the [protocol and scale scorecard](../bench/acr/proto_bench/README.md). The [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) reports separate stock OS-thread and Linux `io_uring` comparisons.
+The separate [protocol and scale scorecard](../bench/acr/proto_bench/README.md) verifies ten default workloads, including full and resumed TLS 1.3 handshakes, gRPC, Raft, up to 500,000 live actors, and an Alien-only HTTP/3 showcase. The [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) reports separate stock OS-thread and Linux `io_uring` comparisons.
 
 ### Multicore Work-Stealing, `epoll` Reactor & Cross-Arch Gates
 

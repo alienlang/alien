@@ -1973,6 +1973,7 @@ fn xar_t15_walk_form(f: Val, st: Val) -> Val {
         xar_t15_walk_type_decl(f)
     } else if (al_truthy(&(xar_trait_form_p(f))) ||
         (h == "export") ||
+        (h == "newtype") ||
         (h == "defmacro") ||
         al_truthy(&(xar_str_eq2(h, "defextern", "defvar")))) {
         f

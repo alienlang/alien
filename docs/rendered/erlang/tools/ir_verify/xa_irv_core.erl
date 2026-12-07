@@ -1431,6 +1431,8 @@ xav_rt_strict_noalloc_set() ->
             "rt_b_nth",
             "rt_b_assoc",
             "rt_b_member",
+            "rt_b_f64_vec_sum_u",
+            "rt_b_f64_vec_dot_u",
             "rt_b_map_get",
             "rt_b_map_has",
             "rt_b_map_get_raw",

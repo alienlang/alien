@@ -1310,7 +1310,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_f32_vec_from_list") ||
                 (nm == "rt_b_f32_vec_len") ||
                 (nm == "rt_b_f32_vec_sum") ||
-                (nm == "rt_b_f64_to_bits")) {
+                (nm == "rt_b_f64_to_bits") ||
+                (nm == "rt_b_f64_vec_scale_u")) {
                 1
             } else if ((nm == "rt_b_f64_vec_axpy") ||
                 (nm == "rt_b_f64_vec_set") ||

@@ -1,0 +1,73 @@
+;;; Regressions for boxed LNAV records, tiny QR pivots, and near-zero mean anomaly.
+(import result :as r)
+(import gnss_ephem :as ep)
+(import gnss_pos :as pos)
+(import gnss_ins :as ins)
+
+;; Packs fixed-size test vectors without an external fixture.
+(defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+;; Runs the public propagation boundary against a correctly shaped but malformed orbit.
+(def- (reject-orbit a) ((v a)) -> str
+  (match (ep/gnss-clock 0.0 0.0 0.0 0.0 0.0)
+    ((r/Err _) "CLOCK_FAIL")
+    ((r/Ok c) (if (r/err-p (ep/gnss-sat-ecef v c 0.1)) "REJECTED" "ACCEPTED"))))
+
+;; A full-length raw reader value has a symbol where sqrt(A) should be a double.
+(def boxed-first () -> str
+  (reject-orbit (car (parse-lisp
+    "#(__struct_gnss_ephem/gnssorbit malformed 0.015 0.0 0.1 0.0 0.0 1.0 -8e-9 0.9 0.0 0.0 0.0 0.0 0.0 0.0 0.0)"))))
+
+;; A full-length vec-set forgery replaces the final harmonic with an integer.
+(def boxed-last () -> str
+  (reject-orbit (vec-set (car (parse-lisp
+    "#(__struct_gnss_ephem/gnssorbit 5150.0 0.015 0.0 0.1 0.0 0.0 1.0 -8e-9 0.9 0.0 0.0 0.0 0.0 0.0 0.0 0.0)"))
+    16 1)))
+
+;; A representable first pivot with an unrepresentable square must not spoil later rows.
+(def tiny-pivot () -> str
+  (let* ((lim (ep/gnss-default-limits))
+         (near (pos/gnss-dop (fv 1.0e-200 0.0 1.0 1.0 0.0 0.0 0.0 1.0 0.0 -1.0 -1.0 -1.0) lim))
+         (base (pos/gnss-dop (fv 0.0 0.0 1.0 1.0 0.0 0.0 0.0 1.0 0.0 -1.0 -1.0 -1.0) lim)))
+    (match near
+      ((r/Err why) (cat "PIVOT_FAIL " why))
+      ((r/Ok v)
+       (match base
+         ((r/Err why) (cat "REFERENCE_FAIL " why))
+         ((r/Ok ref)
+          (let ((gdop (f64-vec-ref v 0)) (expected (f64-vec-ref ref 0)))
+            (if (and (f64< (f64- gdop expected) 1.0e-14) (f64< (f64- expected gdop) 1.0e-14))
+              (cat "PIVOT_OK " (str gdop)) (cat "PIVOT_ERROR " (str gdop))))))))))
+
+;; Tests relative, not merely absolute, accuracy in the linear regime of elliptic Kepler.
+(def tiny-mean () -> str
+  (match (ep/gnss-kepler 0.9999999999999999 1.0e-100)
+    ((r/Err why) why)
+    ((r/Ok v)
+     (match (ep/gnss-kepler 0.875 -1.0e-320)
+       ((r/Err why) why)
+       ((r/Ok subnormal)
+        (let ((ratio (f64/ v 9.007199254740992e-85)))
+          (cat (if (and (f64< 0.999999999999999 ratio) (f64< ratio 1.000000000000001)
+                        (f64= subnormal (f64* -8.0 1.0e-320))) "MEAN_OK " "MEAN_FAIL ")
+               (str v) " " (str subnormal))))))))
+
+;; Nonzenith southern-latitude delay and nonzero height gravity use independent 80-digit references.
+(def constants () -> str
+  (match (ep/gnss-niell -0.7853981633974483 2500.0 760.0 286.0 8.0 0.10 170.0)
+    ((r/Err why) why)
+    ((r/Ok v)
+     (match (ins/gnss-somigliana-g -0.7853981633974483 2500.0)
+       ((r/Err why) why)
+       ((r/Ok g)
+        (let ((s (f64-vec-ref v 2)))
+          (if (and (f64< (f64- s 16.56326624985821) 1.0e-13) (f64< (f64- 16.56326624985821 s) 1.0e-13)
+                   (f64< (f64- g 9.7984884166413) 1.0e-13) (f64< (f64- 9.7984884166413 g) 1.0e-13))
+            (cat "CONSTANTS_OK " (str s) " " (str g)) (cat "CONSTANTS_FAIL " (str s) " " (str g)))))))))
+
+;; Emits a single exact transcript once all the independent regression checks pass.
+(def main () -> str
+  (let* ((one (boxed-first)) (last (boxed-last)) (p (tiny-pivot)) (m (tiny-mean)) (c (constants))
+         (ok (and (equal one "REJECTED") (equal last "REJECTED") (equal (sub p 0 8) "PIVOT_OK")
+                  (equal (sub m 0 7) "MEAN_OK") (equal (sub c 0 12) "CONSTANTS_OK"))))
+    (cat (if ok "ALL_TESTS_PASSED gnss_nav_review " "GNSS_REVIEW_FAIL ") one " " last " " p " " m " " c)))

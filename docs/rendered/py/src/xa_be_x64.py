@@ -433,7 +433,13 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
                                                                                                         al_equal(rt_name, "rt_b_f32_vec_len") or
                                                                                                         (
                                                                                                             al_equal(rt_name, "rt_b_f64_lt") or
-                                                                                                            (al_equal(rt_name, "rt_b_f64_gt") or al_equal(rt_name, "rt_b_f64_eq"))
+                                                                                                            (
+                                                                                                                al_equal(rt_name, "rt_b_f64_gt") or
+                                                                                                                (
+                                                                                                                    al_equal(rt_name, "rt_b_f64_eq") or
+                                                                                                                    (al_equal(rt_name, "rt_b_f64_vec_sum_u") or al_equal(rt_name, "rt_b_f64_vec_dot_u"))
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )
@@ -712,10 +718,13 @@ def xa_be_x64_rt_fixed_arity_b_lo(rt_name, c5):
             al_equal(rt_name, "rt_b_f64_vec_len") or
             al_equal(rt_name, "rt_b_f64_vec_sum") or
             al_equal(rt_name, "rt_b_f64_vec_sum_u") or
+            al_equal(rt_name, "rt_b_f64_vec_scale_u") or
             al_equal(rt_name, "rt_b_f32_vec_from_list") or
             al_equal(rt_name, "rt_b_f32_vec_len") or
             al_equal(rt_name, "rt_b_f32_vec_sum")):
             return 1
+        elif al_equal(rt_name, "rt_b_f64_vec_axpy_u"):
+            return 2
         elif (al_equal(rt_name, "rt_b_f64_vec_axpy") or
             al_equal(rt_name, "rt_b_f64_vec_set") or
             al_equal(rt_name, "rt_b_f32_vec_set")):
@@ -1027,6 +1036,8 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_fbip_ffi_read_f64_vec_into") or
             al_equal(rt_name, "rt_ffi_f64_dot_ptr_u")):
             return 3
+        elif al_equal(rt_name, "rt_fbip_f64_vec_axpy_u"):
+            return 2
         elif (al_equal(rt_name, "rt_ffi_leb128_dec_bmi2") or al_equal(rt_name, "rt_ffi_leb128_enc_bmi2")):
             return 5
         else:

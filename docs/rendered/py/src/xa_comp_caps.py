@@ -2126,6 +2126,8 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                         elif al_equal(hn, "__xa_setq"):
                             s1 = (cons(cons(nth(1, args), bnd), rem) if pairp(tail(args)) else rem)
                             return xa_fncap_scan_loop(s1, funs, xa_fncap_st_uniq_bit(st, 4), effctx)
+                        elif (al_truthy(xa_nt_cast_head_p(hn)) and pairp(tail(args))):
+                            return xa_fncap_scan_loop(cons(cons(nth(1, args), bnd), rem), funs, st, effctx)
                         elif al_equal(hn, "__xa_uniq"):
                             s1 = (cons(cons(nth(1, args), bnd), rem) if pairp(tail(args)) else rem)
                             b1 = (1 if (pairp(args) and (not (head(args) is None))) else 0)

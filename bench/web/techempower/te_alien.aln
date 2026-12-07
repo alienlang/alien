@@ -1,7 +1,8 @@
 ;;; TechEmpower-style HTTP/1.1 over volatile AlienDB storage. Both tables are seeded by one db.store MVCC commit.
 ;;; Fortunes are read from that immutable snapshot. World is copied into db.dense tables: the native main thread
-;;; owns the authoritative copy and commits every update batch, and four replica actors serve reads. A committed batch
-;;; is enqueued at every replica before its client is answered, so any read that starts after a response sees it.
+;;; owns the authoritative copy and commits queued update requests as one ordered group, and four replica actors serve
+;;; reads. A committed group is enqueued at every replica before any of its clients is answered, so any read that starts
+;;; after a response sees it.
 (import result :as res)
 (import acr_net :as net)
 (import db.store :as db)
@@ -103,23 +104,56 @@
 (def- broadcast ((ps (list (pid Command))) (kv i64-vec)) -> bool !actors
   (if (null ps) t (progn (send (car ps) (WorldDelta kv)) (broadcast (cdr ps) kv))))
 
-;; Read each sampled row, then commit all replacements as one batch and publish it to every replica.
-(def- stage-updates ((st !i64-vec) (n i64) (j i64) (rng i64) (kv !i64-vec) (sb !strbuf) (reply (pid Reply))
-                     (ps (list (pid Command))))
-  -> bool !actors
-  (if (fx= j n)
-    (let* ((v0 (dense/dense-version st)) ((batch i64-vec) kv) ((s1 !i64-vec) (dense/dense-set-batch st 1 batch)))
-      (if (fx= (dense/dense-version s1) (fx+ v0 1))
-        (progn (broadcast ps batch) (send reply (WorldRows (strbuf-to-str sb))) (writer s1 rng ps))
-        (progn (send reply (WriteFailed)) (writer s1 rng ps))))
-    (let* ((s (next-rng rng)) (id (dense/dense-ref st (world-id s) 0)) (s2 (next-rng s)) (v (world-id s2))
-           ((k1 !i64-vec) (i64-vec-set kv (fx* 2 j) id)))
-      (stage-updates st n (fx+ j 1) s2 (i64-vec-set k1 (fx+ (fx* 2 j) 1) v) (pack-row! sb id v) reply ps))))
+;; Stop draining once a group holds this many rows, so its broadcast batch stays within one pooled 4 KiB message node.
+(def- group-rows () -> i64 160)
 
-;; Own the authoritative World table on the unpreempted native main thread; update batches commit here in one order.
+;; Fill one request's (key, value) pairs at kv words off.. in sample order, then stage the rest of the group.
+(def- stage-updates ((st !i64-vec) (n i64) (off i64) (rng i64) (kv !i64-vec) (sb !strbuf) (reply (pid Reply))
+                     (qs (list (pair i64 (pid Reply)))) (outs (list (pair (pid Reply) str))) (ps (list (pid Command))))
+  -> bool !actors
+  (if (fx= n 0)
+    (stage-group st rng kv off qs (cons (cons reply (strbuf-to-str sb)) outs) ps)
+    (let* ((s (next-rng rng)) (id (dense/dense-ref st (world-id s) 0)) (s2 (next-rng s)) (v (world-id s2))
+           ((k1 !i64-vec) (i64-vec-set kv off id)))
+      (stage-updates st (fx- n 1) (fx+ off 2) s2 (i64-vec-set k1 (fx+ off 1) v) (pack-row! sb id v) reply qs outs ps))))
+
+;; Stage every queued request in arrival order into one batch, so a later duplicate key keeps the later value.
+(def- stage-group ((st !i64-vec) (rng i64) (kv !i64-vec) (off i64) (qs (list (pair i64 (pid Reply))))
+                   (outs (list (pair (pid Reply) str))) (ps (list (pid Command))))
+  -> bool !actors
+  (if (null qs)
+    (commit-group st rng kv (reverse outs) ps)
+    (let ((n (car (car qs))))
+      (stage-updates st n off rng kv (strbuf-new (fx* n 4)) (cdr (car qs)) (cdr qs) outs ps))))
+
+;; Answer every caller of a group in arrival order, each with its own rows or the shared failure.
+(def- reply-all ((outs (list (pair (pid Reply) str))) (ok bool)) -> bool !actors
+  (if (null outs) t
+    (progn (send (car (car outs)) (if ok (WorldRows (cdr (car outs))) (WriteFailed))) (reply-all (cdr outs) ok))))
+
+;; Commit the whole group as one batch, enqueue it once at every replica, and only then answer its callers.
+(def- commit-group ((st !i64-vec) (rng i64) (kv !i64-vec) (outs (list (pair (pid Reply) str))) (ps (list (pid Command))))
+  -> bool !actors
+  (let* ((v0 (dense/dense-version st)) ((batch i64-vec) kv) ((s1 !i64-vec) (dense/dense-set-batch st 1 batch))
+         (ok (fx= (dense/dense-version s1) (fx+ v0 1))))
+    (if ok (broadcast ps batch) nil)
+    (reply-all outs ok)
+    (writer s1 rng ps)))
+
+;; Take requests already queued behind the first one, up to the group row cap, without waiting on an empty mailbox.
+(def- drain ((st !i64-vec) (rng i64) (ps (list (pid Command))) (qs (list (pair i64 (pid Reply)))) (total i64))
+  -> bool !actors
+  (if (fx>= total (group-rows))
+    (stage-group st rng (i64-vec-make (fx* 2 total) 0) 0 (reverse qs) nil ps)
+    (recv-match
+      ((WorldRequest _ n reply) (drain st rng ps (cons (cons n reply) qs) (fx+ total n)))
+      ((WorldDelta _) (drain st rng ps qs total))
+      ((:after 0) (stage-group st rng (i64-vec-make (fx* 2 total) 0) 0 (reverse qs) nil ps)))))
+
+;; Own the authoritative World table on the unpreempted native main thread; update groups commit here in one order.
 (def- writer ((st !i64-vec) (rng i64) (ps (list (pid Command)))) -> bool !actors
   (recv-match
-    ((WorldRequest _ n reply) (stage-updates st n 0 rng (i64-vec-make (fx* 2 n) 0) (strbuf-new (fx* n 4)) reply ps))
+    ((WorldRequest _ n reply) (drain st rng ps (list (cons n reply)) n))
     ((WorldDelta _) (writer st rng ps))))
 
 ;; Load a private copy of the committed World table into this actor, failing closed on a sparse table.
@@ -171,18 +205,26 @@
     (if (fx= j (len rows)) (strbuf-push-byte! next 93)
       (rows-json! (strbuf-push-byte! next 44) rows j))))
 
-;; Treat missing, malformed or non-positive counts as one and clamp at 500.
-(def- count-loop ((s str) (i i64) (n i64)) -> i64
-  (if (fx= i (len s)) (if (fx= n 0) 1 n)
-    (let* ((encoded (and (fx= (byte s i) 37) (fx<= (fx+ i 3) (len s)) (fx= (byte s (fx+ i 1)) 51)))
+;; Treat missing, malformed or non-positive counts in s[i..end) as one and clamp at 500.
+(def- count-loop ((s str) (i i64) (end i64) (n i64)) -> i64
+  (if (fx= i end) (if (fx= n 0) 1 n)
+    (let* ((encoded (and (fx= (byte s i) 37) (fx<= (fx+ i 3) end) (fx= (byte s (fx+ i 1)) 51)))
            (d (fx- (byte s (if encoded (fx+ i 2) i)) 48)))
       (if (or (fx< d 0) (fx> d 9)) 1
-        (let ((v (fx+ (fx* n 10) d))) (count-loop s (fx+ i (if encoded 3 1)) (if (fx> v 500) 500 v)))))))
+        (let ((v (fx+ (fx* n 10) d))) (count-loop s (fx+ i (if encoded 3 1)) end (if (fx> v 500) 500 v)))))))
 
-;; Scan the first queries parameter using AlienWeb's raw-query lookup.
+;; Parse the first queries parameter in place, with the same key matching as wt/req-query-get but no value copy.
+(def- count-scan ((q str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n) 1
+    (let* ((amp (bytes-find-byte q pos 38)) (end (if (fx< amp 0) n amp)) (eq0 (bytes-find-byte q pos 61))
+           (has-eq (and (fx>= eq0 pos) (fx< eq0 end))))
+      (if (and (fx= (fx- (if has-eq eq0 end) pos) 7) (string-eq-at q pos "queries"))
+        (if has-eq (count-loop q (fx+ eq0 1) end 0) 1)
+        (count-scan q (fx+ end 1) n)))))
+
+;; Read the request's queries count straight from its raw query string.
 (def- count-for ((req wt/WebReq)) -> i64
-  (let ((s (wt/req-query-get req "queries")))
-    (if (null s) 1 (count-loop s 0 0))))
+  (let ((q (wt/webreq-raw-query req))) (count-scan q 0 (len q))))
 
 ;; Route IDs distinguish single-row JSON from the two array operations.
 (def- routes () -> wr/Router
@@ -230,11 +272,15 @@
          ((fx= route 5) (world-response w route (count-for req) headers))
          (t (world-response (pick-replica rs) route (if (fx= route 2) 1 (count-for req)) headers)))))))
 
+;; Start replica k far from the others in the Park-Miller cycle; chained seeds would replay shifted copies of one stream.
+(def- replica-seed ((rng i64) (k i64)) -> i64
+  (fx+ 1 (fxmod (fx+ rng (fx* k 536870909)) 2147483646)))
+
 ;; Spawn K read replicas, each loading its own copy of the committed World table and seeding its own RNG.
 (def- spawn-replicas ((world db/DbSnap) (k i64) (rng i64) (acc (list (pid Command)))) -> (list (pid Command)) !actors
   (if (fx= k 0) acc
-    (let (((p (pid Command)) (spawn (lambda () (replica (load-world world) rng)) nil)))
-      (spawn-replicas world (fx- k 1) (next-rng rng) (cons p acc)))))
+    (let (((p (pid Command)) (spawn (lambda () (replica (load-world world) (replica-seed rng k))) nil)))
+      (spawn-replicas world (fx- k 1) rng (cons p acc)))))
 
 ;; Keep only one named table in a snapshot that is captured by other actors.
 (def- only-table ((snap db/DbSnap) (drop i64) (name str)) -> db/DbSnap

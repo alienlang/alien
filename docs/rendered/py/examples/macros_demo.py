@@ -1,5 +1,6 @@
 # [Alien pure view (python) | 17 fns, 0 structs | 1 effectful]
 from __future__ import annotations
+from typing import Any, NewType
 from typing import Annotated, Any
 def cons(a, b): return (a, b)
 # Alien semantics helpers used below
@@ -73,7 +74,7 @@ type DemoAtom = str | int | list[int] | tuple[str, ParseOut] | None
 # Strict top-level entry in the demo summary list.
 type DemoRow = str | list[DemoAtom]
 
-newtype(score, i64)
+Score = NewType("Score", int)
 
 # Increments a number by 1; used as a bare-symbol step in some-> demos.
 # local
@@ -378,7 +379,7 @@ def demo() -> list[DemoRow]:
     k = as_to_(3, n, (n + 7), (n * 2), (100 - n))
     l = cond_to_(10, al_bool((2 > 1)), 5, al_bool((2 < 1)), 99, True, dbl)
     m = and_let_star_((x(lookup_pos(scores, "alpha")))(y(safe_half(x))), (x + y))
-    nt = score_val(make_score(42))
+    nt = Score(42)
     lr = (
         lambda x:
             (lambda y: result.ok((y * 2)))(unwrap_ok(check_pos_res((x + 3))))

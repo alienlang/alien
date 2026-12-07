@@ -2090,7 +2090,7 @@ func xaeModTypeExprListP(xs any, typs any, aliases any, modmap any, tpset any) a
 // Module-pass predicate distinguishing valid type expressions from return-type refinement pairs (T pred).
 func xaeModTypeExprP(expr any, typs any, aliases any, modmap any, tpset any) any {
 	if symbolp(expr) {
-		ls := xaeUnbangTypeStr(expr)
+		ls := func() any { if alTruthy(xaeT21aSymAmpP(expr)) { return alSub(stringDowncase(alStr(expr)), 1, alLen(alStr(expr))) }; return xaeUnbangTypeStr(expr) }()
 		return alOr(
 			xaeAtomicTypeSymP(expr),
 			func() any {
@@ -2146,6 +2146,12 @@ func xaeModTypeExprP(expr any, typs any, aliases any, modmap any, tpset any) any
 			return alAnd((n == 2), func() any { return xaeModTypeExprListP(args, typs, aliases, modmap, tpset) })
 		} else if (alTruthy(isBang) && alTruthy(xaeTypedVecHeadP(s))) {
 			return alAnd((n == 1), func() any { return xaeVecLenOkP(alHead(args)) })
+		} else if ((alTruthy(isBang) || alTruthy(xaeT21aSymAmpP(hd))) &&
+			alTruthy(func() any {
+				ar := xaeModLookupTypeArity(alSub(rawS, 1, alLen(rawS)), typs, aliases, modmap)
+				return ((!(ar == nil)) && (ar > 0) && (n == ar))
+			}())) {
+			return xaeModTypeExprListP(args, typs, aliases, modmap, tpset)
 		} else if alTruthy(isBang) {
 			return nil
 		} else if alEqual(s, "vec") {
@@ -3575,7 +3581,9 @@ func xaeModGenSfields(hdr any, r2 any, decls any) any {
 // (`xae-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters
 // (xa-mod-gen-sure-type-p).
 func xaeModGenSureTypeP(x any, hdr any, decls any) bool {
-	if pairp(x) {
+	if alTruthy(xaeT21aNtbaseP(x)) {
+		return true
+	} else if pairp(x) {
 		return (symbolp(alHead(x)) && (!(alHead(x) == nil)) && alTruthy(xaeProperListP(x)))
 	} else if (symbolp(x) && (!(x == nil))) {
 		s := stringDowncase(alStr(x))
@@ -4873,7 +4881,7 @@ func xaePrescanCollectLoop(forms any, smap any, sdSeen any, alSeen any, alNames 
 					} else {
 						return xaePrescanCollectLoop(
 							alTail(forms),
-							alPut(smap, alSym(alCat("__typ_decl:", nm)), 0),
+							xaeT21aPrescanCarrier(f, nm, nil, alPut(smap, alSym(alCat("__typ_decl:", nm)), 0)),
 							alPut(sdSeen, nm, true),
 							alSeen,
 							alNames,
@@ -4891,9 +4899,14 @@ func xaePrescanCollectLoop(forms any, smap any, sdSeen any, alSeen any, alNames 
 					} else {
 						return xaePrescanCollectLoop(
 							alTail(forms),
-							xaeSmapAddAllTparams(
-								alPut(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), alSym(alCat("__typ_params:", nm)), reverse(tps)),
-								tps,
+							xaeT21aPrescanCarrier(
+								f,
+								nm,
+								reverse(tps),
+								xaeSmapAddAllTparams(
+									alPut(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), alSym(alCat("__typ_params:", nm)), reverse(tps)),
+									tps,
+								),
 							),
 							alPut(sdSeen, nm, true),
 							alSeen,
@@ -4973,6 +4986,6 @@ func xaePrescanTypeDeclsLoop(forms any, smap any) any {
 	} else {
 		_ = true
 	}
-	return sm1
+	return xaeT21aFinalizePrescan(reverse(alMapGetOr(sm1, alSym("__nt_names"), nil)), sm1)
 }
 

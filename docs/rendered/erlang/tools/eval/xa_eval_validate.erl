@@ -1584,6 +1584,7 @@ xae_mac_reserved_p(Hn) ->
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
         (Hn =:= "data") orelse
+        (Hn =:= "newtype") orelse
         (Hn =:= "type") orelse
         (Hn =:= "trait") orelse
         (Hn =:= "impl") orelse

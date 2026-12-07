@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; A generic newtype over a unique container is affine.
+(newtype (ABuf a) (!vec a))
+(def upd ((b (ABuf i64))) -> (ABuf i64) (make-abuf (vec-set (abuf-val b) 0 99)))
+(def main () (vec-ref (abuf-val (upd (make-abuf (vec 10 20)))) 0))

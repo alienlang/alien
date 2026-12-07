@@ -1679,6 +1679,20 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
     {
       return xaeT12eEvalRefAllD(args, lenv, genv, d);
     }
+    case sym("__xae_b_nt_ok_p"):
+    {
+      return xaeT21aEvalNtOkP(args, lenv, genv, d);
+    }
+    case sym("newtype"):
+    {
+      if ((al_truthy(xaeLenvFind(hd, lenv)) || xaeGenvBindings(genv).has(hd))) {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      } else if ((pairp(args) && pairp(tail(args)))) {
+        return xaeRaise("newtype: a newtype declaration is only allowed at top level or directly inside a module");
+      } else {
+        return xaeEvalNontopDeclD(hd, args, lenv, genv, d);
+      }
+    }
     case sym("match"):
     {
       return xaeEvalMatchD(args, lenv, genv, d);
@@ -2031,32 +2045,35 @@ function xaeThreadBadHeadP(hn) {
                                                               (
                                                                 al_equal(hn, "data") ||
                                                                 (
-                                                                  al_equal(hn, "module") ||
+                                                                  al_equal(hn, "newtype") ||
                                                                   (
-                                                                    al_equal(hn, "trait") ||
+                                                                    al_equal(hn, "module") ||
                                                                     (
-                                                                      al_equal(hn, "impl") ||
+                                                                      al_equal(hn, "trait") ||
                                                                       (
-                                                                        al_equal(hn, "pack-dyn") ||
+                                                                        al_equal(hn, "impl") ||
                                                                         (
-                                                                          al_equal(hn, "import") ||
+                                                                          al_equal(hn, "pack-dyn") ||
                                                                           (
-                                                                            al_equal(hn, "export") ||
+                                                                            al_equal(hn, "import") ||
                                                                             (
-                                                                              al_equal(hn, "setq") ||
+                                                                              al_equal(hn, "export") ||
                                                                               (
-                                                                                al_equal(hn, "defvar") ||
+                                                                                al_equal(hn, "setq") ||
                                                                                 (
-                                                                                  al_equal(hn, "while") ||
+                                                                                  al_equal(hn, "defvar") ||
                                                                                   (
-                                                                                    al_equal(hn, "with-arena") ||
+                                                                                    al_equal(hn, "while") ||
                                                                                     (
-                                                                                      al_equal(hn, "catch-return") ||
+                                                                                      al_equal(hn, "with-arena") ||
                                                                                       (
-                                                                                        al_equal(hn, "return-val") ||
+                                                                                        al_equal(hn, "catch-return") ||
                                                                                         (
-                                                                                          al_equal(hn, "values") ||
-                                                                                          (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                          al_equal(hn, "return-val") ||
+                                                                                          (
+                                                                                            al_equal(hn, "values") ||
+                                                                                            (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                          )
                                                                                         )
                                                                                       )
                                                                                     )

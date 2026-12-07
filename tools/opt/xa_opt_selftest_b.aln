@@ -2037,6 +2037,7 @@
              (xao-st-test-t18 laws)
              (xao-st-test-t18b laws)
              (xao-st-test-t21 laws)
+             (xao-st-test-t21a laws)
              (xao-st-finish-lean-chain chain certs)))
          (ms (xao-format-ms (- (sys-time-ns) t0))))
     (progn

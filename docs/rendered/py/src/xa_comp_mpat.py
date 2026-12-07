@@ -654,6 +654,8 @@ def xa_mpat_tt_eval(rt, v, stbl, gid, kstk):
         return xa_trdyn_pat_untestable(string_downcase(str(rt)))
     elif (pairp(rt) and symbolp(head(rt)) and al_truthy(xa_trdyn_name_p(string_downcase(str(head(rt)))))):
         return xa_trdyn_pat_untestable(string_downcase(str(head(rt))))
+    elif (not (xa_nt_step_name(rt, stbl) is None)):
+        return xa_mpat_tt_cont(xa_nt_rep_test(v, head(xa_nt_rep(xa_nt_step_name(rt, stbl), stbl)), stbl), stbl, gid, kstk)
     elif symbolp(rt):
         r = xa_mpat_tt_name(rt, v, stbl, gid)
         return xa_mpat_tt_cont(head(r), stbl, tail(r), kstk)

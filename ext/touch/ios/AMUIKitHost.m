@@ -6,6 +6,7 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 
 #elif defined(__APPLE__)
 #include "AMUIKitHost.h"
+#include "am_uikit_node_map.h"
 #include "../core/am_native_service_val.h"
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -163,11 +164,12 @@ static UIFontWeight weight(int32_t w) {
 @implementation AMUIKitDismissControl
 @end
 
-@interface AMUIKitViewController () <UITextFieldDelegate, UIScrollViewDelegate>
+@interface AMUIKitViewController () <UITextFieldDelegate, UIScrollViewDelegate> {
+@package
+  AMUIKitNodeMap _nodes;
+}
 @property(nonatomic) AmIosHost *alienHost;
 @property(nonatomic) uint32_t uiProfile;
-@property(nonatomic, strong)
-    NSMutableDictionary<NSNumber *, AMUIKitNode *> *nodes;
 @property(nonatomic, strong) UIView *rootNodeView;
 @property(nonatomic, strong) NSMutableArray<UIView *> *modalViews;
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *modalScreenIds;
@@ -222,12 +224,12 @@ static AMUIKitViewController *VC(void *p) {
   return (__bridge AMUIKitViewController *)p;
 }
 static AMUIKitNode *N(AMUIKitViewController *v, uint32_t i) {
-  return v.nodes[@(i)];
+  return v ? node_map_get(&v->_nodes, i) : nil;
 }
 static char nodeIdKey;
 static AMUIKitNode *nodeForView(AMUIKitViewController *vc, UIView *v) {
   NSNumber *key = v ? objc_getAssociatedObject(v, &nodeIdKey) : nil;
-  AMUIKitNode *n = key ? vc.nodes[key] : nil;
+  AMUIKitNode *n = key ? N(vc, key.unsignedIntValue) : nil;
   return n.view == v ? n : nil;
 }
 static void applyFont(AMUIKitNode *n) {
@@ -384,7 +386,8 @@ static int ui_reset(void *c) {
   BOOL wasSuppressed = v.suppressCallbacks;
   v.suppressCallbacks = YES;
   v.suppressAnimations = YES;
-  for (AMUIKitNode *n in v.nodes.allValues) {
+  AMUIKitNode *n;
+  for (uint32_t i = 0; (n = node_map_next(&v->_nodes, &i));) {
     if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
     [n.view removeFromSuperview];
   }
@@ -394,7 +397,7 @@ static int ui_reset(void *c) {
   [v.presentedSheets removeAllObjects];
   for (UIView *overlay in v.modalViews)
     [overlay removeFromSuperview];
-  [v.nodes removeAllObjects];
+  node_map_clear(&v->_nodes);
   [v.modalViews removeAllObjects];
   [v.modalScreenIds removeAllObjects];
   [v.boxPool removeAllObjects];
@@ -436,8 +439,10 @@ static void resetPooledView(UIView *v) {
 }
 static int ui_create(void *c, uint32_t id, AmViewKind k) {
   AMUIKitViewController *vc = VC(c);
-  if (N(vc, id))
+  if (!id || N(vc, id))
     return AM_ERR_INVALID;
+  if (!node_map_reserve_insert(&vc->_nodes))
+    return AM_ERR_OOM;
   UIView *v = nil;
   BOOL needsFont = NO;
   switch (k) {
@@ -525,9 +530,8 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   n.scaleQ8 = am_prop_i32_default(AM_PROP_SCALE_Q8);
   n.mountGen = ++vc.nextMountGen;
   n.committedText = @"";
-  NSNumber *key = @(id);
-  vc.nodes[key] = n;
-  objc_setAssociatedObject(v, &nodeIdKey, key, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  node_map_add(&vc->_nodes, id, n);
+  objc_setAssociatedObject(v, &nodeIdKey, @(id), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   if (needsFont) {
     applyFont(n);
   }
@@ -561,7 +565,7 @@ static int ui_destroy(void *c, uint32_t id) {
       [v.boxPool addObject:n.view];
     }
   }
-  [v.nodes removeObjectForKey:@(id)];
+  node_map_erase(&v->_nodes, id);
   return AM_OK;
 }
 static NSString *sfSymbolForIcon(NSString *name) {
@@ -716,8 +720,9 @@ static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL
   }
   vc.view.backgroundColor = canvas;
   n.view.backgroundColor = canvas;
-  if (styleChanged && vc.nodes) {
-    for (AMUIKitNode *other in vc.nodes.allValues) {
+  if (styleChanged) {
+    AMUIKitNode *other;
+    for (uint32_t i = 0; (other = node_map_next(&vc->_nodes, &i));) {
       if (other != n && [other.chromeRole isEqualToString:@"chrome:card"]) {
         updateChromeCardAppearance(other, dark);
       }
@@ -1982,7 +1987,6 @@ AMUIKitOps am_uikit_host_ops(void) {
                      slabConfig:(const AmSlabConfig *)cfg {
   if ((self = [super init])) {
     _uiProfile = profile;
-    _nodes = [NSMutableDictionary new];
     _modalViews = [NSMutableArray new];
     _modalScreenIds = [NSMutableArray new];
     _presentedSheets = [NSMutableArray new];
@@ -2324,7 +2328,8 @@ AMUIKitOps am_uikit_host_ops(void) {
    * dispatch_async path still clears it on the next runloop tick in the
    * common case. */
   _themeSwitching = NO;
-  for (AMUIKitNode *n in _nodes.allValues)
+  AMUIKitNode *n;
+  for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));)
     applyFont(n);
   int r = am_ios_host_invalidate_measure_env(_alienHost);
   if (r == AM_OK)
@@ -2464,7 +2469,8 @@ AMUIKitOps am_uikit_host_ops(void) {
     [self sendScrollForNode:n logicalY:pending];
 }
 - (UIScrollView *)primaryScrollView {
-  for (AMUIKitNode *n in _nodes.allValues)
+  AMUIKitNode *n;
+  for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));)
     if ([n.view isKindOfClass:UIScrollView.class])
       return (UIScrollView *)n.view;
   return nil;
@@ -2484,6 +2490,7 @@ AMUIKitOps am_uikit_host_ops(void) {
   [_imageSession invalidateAndCancel];
   if (_alienHost)
     am_ios_host_destroy(_alienHost);
+  node_map_dispose(&_nodes);
 }
 @end
 

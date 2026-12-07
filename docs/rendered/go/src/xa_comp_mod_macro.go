@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 17 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 18 effectful]
 // effects: xa-jit-call=2
 package alien
 
@@ -352,6 +352,7 @@ func xaUmacReservedP(hn any) any {
 		alEqual(hn, "when-some") ||
 		alEqual(hn, "if-match") ||
 		alEqual(hn, "when-match") ||
+		alEqual(hn, "newtype") ||
 		((alLen(hn) >= 5) && alEqual(alSub(hn, 0, 5), "__xa_")) ||
 		((alLen(hn) >= 6) && alEqual(alSub(hn, 0, 6), "__xam_")) ||
 		((alLen(hn) >= 7) && alEqual(alSub(hn, 0, 7), "xa-std-")) ||
@@ -3291,9 +3292,39 @@ func xaExpandUserMacrosSafeOpts(forms0 any, allowStash any, ifm any) any {
 	}
 }
 
-// Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
+// Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
+// or `(nil . err-msg)`, with macro-generated newtype declarations desugared too.
 // !caps: (!try !jit)
 func xaExpandUserMacrosTry(forms0 any) any {
+	dtry := xaTry(
+		func() any {
+			return xaNtDesugarForms(forms0)
+		},
+	)
+	if (!(alEqual(alAt(dtry, 0), alSym("ok")))) {
+		return alCons(nil, func() any { if stringp(alAt(dtry, 1)) { return alAt(dtry, 1) }; return formatSexp(alAt(dtry, 1)) }())
+	} else {
+		r := xaExpandUserMacrosTryCore(alAt(dtry, 1))
+		if (alHead(r) == nil) {
+			return r
+		} else {
+			etry := xaTry(
+				func() any {
+					return xaNtDesugarForms(alHead(alTail(r)))
+				},
+			)
+			if alEqual(alAt(etry, 0), alSym("ok")) {
+				return alCons(true, alCons(alAt(etry, 1), alTail(alTail(r))))
+			} else {
+				return alCons(nil, func() any { if stringp(alAt(etry, 1)) { return alAt(etry, 1) }; return formatSexp(alAt(etry, 1)) }())
+			}
+		}
+	}
+}
+
+// Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
+// !caps: (!try !jit)
+func xaExpandUserMacrosTryCore(forms0 any) any {
 	htry := xaTry(
 		func() any {
 			return xaUmacHasDefmacroP(forms0)
@@ -3361,7 +3392,7 @@ func xaExpandUserMacrosOpts(forms0 any, allowStash any) any {
 // returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 // !caps: !jit
 func xaExpandUserMacrosPm(forms0 any, allowStash any, ifm any) any {
-	forms1 := forms0
+	forms1 := xaNtDesugarForms(forms0)
 	spm := nil
 	if (xaUmacHasDefmacroP(forms1) == nil) {
 		_chkx := xaUmacChkNoXamDefs(forms1)
@@ -3369,7 +3400,7 @@ func xaExpandUserMacrosPm(forms0 any, allowStash any, ifm any) any {
 	} else {
 		r := xaExpandUserMacrosSafeOpts(forms1, allowStash, ifm)
 		if alTruthy(alHead(r)) {
-			return alCons(alHead(alTail(r)), func() any { if (alTail(alTail(r)) == nil) { return spm }; return alTail(alTail(r)) }())
+			return alCons(xaNtDesugarForms(alHead(alTail(r))), func() any { if (alTail(alTail(r)) == nil) { return spm }; return alTail(alTail(r)) }())
 		} else {
 			panic(alCat("Macro expansion error: ", alTail(r)))
 		}

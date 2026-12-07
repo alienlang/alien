@@ -284,7 +284,7 @@ end);
 xae_t18_builtin_leaf_p(S) ->
     al_pairp(xae_t18_leaf_test(S, nil)).
 
-%% Tests `val` against a nominal struct or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
+%% Tests `val` against a nominal struct, newtype, or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
 % local
 xae_t18_nominal_test(Nm, Val, Smap) ->
     St = xae_struct_lookup(Nm, Smap),
@@ -293,10 +293,11 @@ xae_t18_nominal_test(Nm, Val, Smap) ->
         false ->
             Low = string:lowercase(al_str(Nm)),
             Dt = maps:get(al_sym(("__dtype:" ++ Low)), Smap, nil),
-            case (Dt =:= nil orelse Dt =:= []) of
-                true -> unknown;
-                false ->
-                    al_cons(ok, case al_truthy(xae_plain_vec_p(Val)) of
+            case al_truthy(xae_t21a_is_newtype_p(Low, Smap)) of
+                true -> al_cons(ok, xae_t21a_type_pat_test(Low, Val, Smap));
+                false -> case (Dt =:= nil orelse Dt =:= []) of
+                    true -> unknown;
+                    false -> al_cons(ok, case al_truthy(xae_plain_vec_p(Val)) of
     true ->
         case (al_len(Val) >= 1) of
             true ->
@@ -320,6 +321,7 @@ xae_t18_nominal_test(Nm, Val, Smap) ->
         end;
     false -> nil
 end)
+                end
             end
     end.
 
@@ -593,6 +595,7 @@ xae_t18_rt_type_valid_p(RawTy, Smap, Tpset) ->
                 false -> case al_truthy(xae_t18_builtin_leaf_p(Low)) of
                     true -> true;
                     false -> case ((not al_null(xae_struct_lookup(Ty, Smap))) orelse
+                        al_truthy(xae_t21a_is_newtype_p(Low, Smap)) orelse
                         (not al_null(maps:get(al_sym(("__dtype:" ++ Low)), Smap, nil)))) of
                         true -> true;
                         false -> xae_raise(("Match error: type pattern cannot test " ++ xae_format_sexp(RawTy)))
@@ -603,8 +606,15 @@ xae_t18_rt_type_valid_p(RawTy, Smap, Tpset) ->
                 true -> xae_t18_chk_compound_ty(
                     Ty,
                     RawTy,
-                    fun(Hs) -> ((not al_null(xae_struct_lookup(al_sym(Hs), Smap))) orelse
-                            (not al_null(maps:get(al_sym(("__dtype:" ++ Hs)), Smap, nil)))) end,
+                    fun(Hs) -> case (not al_null(xae_struct_lookup(al_sym(Hs), Smap))) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case xae_t21a_is_newtype_p(Hs, Smap) of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        (not al_null(maps:get(al_sym(("__dtype:" ++ Hs)), Smap, nil)))
+                                end
+                        end end,
                     fun(X) -> xae_t12_refine_p(X, Smap, Tpset) end,
                     fun(Sub) -> xae_t18_rt_type_valid_p(Sub, Smap, Tpset) end
                 );
@@ -634,6 +644,7 @@ xae_t18_smv_type_valid_p(RawTy, Tbl, Fntps) ->
                     false -> case ((not al_null(maps:get(("s:" ++ Low), Tbl, nil))) orelse
                         (not al_null(maps:get(("d:" ++ Low), Tbl, nil))) orelse
                         (not al_null(xae_struct_lookup(Ty, Smap))) orelse
+                        al_truthy(xae_t21a_is_newtype_p(Low, Smap)) orelse
                         (not al_null(maps:get(al_sym(("__dtype:" ++ Low)), Smap, nil)))) of
                         true -> true;
                         false -> xae_raise(("Match error: type pattern cannot test " ++ xae_format_sexp(RawTy)))
@@ -644,10 +655,23 @@ xae_t18_smv_type_valid_p(RawTy, Tbl, Fntps) ->
                 true -> xae_t18_chk_compound_ty(
                     Ty,
                     RawTy,
-                    fun(Hs) -> ((not al_null(maps:get(("s:" ++ Hs), Tbl, nil))) orelse
-                            (not al_null(maps:get(("d:" ++ Hs), Tbl, nil))) orelse
-                            (not al_null(xae_struct_lookup(al_sym(Hs), Smap))) orelse
-                            (not al_null(maps:get(al_sym(("__dtype:" ++ Hs)), Smap, nil)))) end,
+                    fun(Hs) -> case (not al_null(maps:get(("s:" ++ Hs), Tbl, nil))) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case (not al_null(maps:get(("d:" ++ Hs), Tbl, nil))) of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        case (not al_null(xae_struct_lookup(al_sym(Hs), Smap))) of
+                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                            _ ->
+                                                case xae_t21a_is_newtype_p(Hs, Smap) of
+                                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                    _ ->
+                                                        (not al_null(maps:get(al_sym(("__dtype:" ++ Hs)), Smap, nil)))
+                                                end
+                                        end
+                                end
+                        end end,
                     fun(X) -> case (al_len(Smap) > 0) of true -> xae_t12_refine_p(X, Smap, Fntps); false -> nil end end,
                     fun(Subt) -> xae_t18_smv_type_valid_p(Subt, Tbl, Fntps) end
                 );

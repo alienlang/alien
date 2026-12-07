@@ -354,9 +354,14 @@ def xal_t12_field_binder() -> str:
 # local
 def xal_t12_rw_field_type(ty: Any, amap: dict[Any, Any], tmap: Any) -> list[Any]:
     b = xal_t12_field_binder()
+    nt_hit = (None if al_truthy(xal_t21a_ntbase_p(ty)) else xal_t21a_field_ntref(ty, amap, b))
     serr = xal_t12_symtype_error(ty)
     al = xal_t12_lookup_alias(ty, amap, tmap)
-    if (not (serr is None)):
+    if al_truthy(xal_t21a_ntbase_p(ty)):
+        return xal_t21a_rw_ntbase(ty, amap, tmap)
+    elif (not (nt_hit is None)):
+        return nt_hit
+    elif (not (serr is None)):
         return [None, serr]
     elif ((not (al is None)) and al_eq(head(al), sym("symset"))):
         return [
@@ -1601,7 +1606,7 @@ def xal_t12_desugar_forms(forms: Any) -> tuple[bool, Any]:
                                                     xal_t12_err(pre)
                                                     if (not (pre is None))
                                                     else xal_let_ok(
-                                                        (d1(xal_t12_pass_decls(forms, amap, tmap, None, {}, {})))(),
+                                                        (d1(xal_t12_pass_decls(forms, xal_t21a_with_ntrefs(forms, amap, tmap), tmap, None, {}, {})))(),
                                                         (
                                                             lambda forms1, srefs, crefs:
                                                                 xal_t12_pass_defuns(forms1, amap, tmap, srefs, crefs, xal_t12_collect_decls(forms1, {}), xal_t12_collect_lvsigs(forms1, {}), None)
@@ -1840,7 +1845,7 @@ def xal_t12_ctor_ref_names(forms: Any) -> dict[Any, bool]:
     if (head(ar) is None):
         return {}
     else:
-        d1 = xal_t12_pass_decls(forms, xal_t12_forward_aliases(forms, tail(ar), 8), tmap, None, {}, {})
+        d1 = xal_t12_pass_decls(forms, xal_t21a_with_ntrefs(forms, xal_t12_forward_aliases(forms, tail(ar), 8), tmap), tmap, None, {}, {})
         if (head(d1) is None):
             return {}
         else:

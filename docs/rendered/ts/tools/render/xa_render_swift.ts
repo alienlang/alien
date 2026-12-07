@@ -1613,6 +1613,8 @@ function xarSwRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown): str
     const std = xarSwRenderStdBuiltin(hn, args, n, env, stbl);
     if ((!(std === null))) {
       return std;
+    } else if (al_truthy(xarT21aCallP(hn, env, stbl))) {
+      return xarT21aSwCall(hn, args, env, stbl);
     } else {
       const sa = xarSwTryStructOrAdtCall(hn, args, n, env, stbl);
       if ((!(sa === null))) {

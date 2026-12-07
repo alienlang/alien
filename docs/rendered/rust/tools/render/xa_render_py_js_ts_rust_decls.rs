@@ -2890,27 +2890,30 @@ pub fn xar_top_decl_form_p(f: Val) -> Val {
                                 (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
                             true
                         } else {
-                            if (hn == "export") {
-                                true
-                            } else {
-                                if (hn == "import") {
+                            al_or(
+                                xar_t21a_newtype_form_p(f),
+                                || if (hn == "export") {
                                     true
                                 } else {
-                                    if (hn == "extern-c") {
+                                    if (hn == "import") {
                                         true
                                     } else {
-                                        if (hn == "export-c") {
+                                        if (hn == "extern-c") {
                                             true
                                         } else {
-                                            if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
+                                            if (hn == "export-c") {
                                                 true
                                             } else {
-                                                al_or(xar_trait_form_p(f), || xar_impl_form_p(f))
+                                                if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
+                                                    true
+                                                } else {
+                                                    al_or(xar_trait_form_p(f), || xar_impl_form_p(f))
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
+                            )
                         }
                     }
                 )
@@ -2945,6 +2948,8 @@ pub fn xar_render_top_form_env(f: Val, env: Val, stbl: Val, lang: Val, annotate:
             (flen >= 3) &&
             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
             xar_render_type_alias_env(f, env, stbl, lang)
+        } else if al_truthy(&(xar_t21a_newtype_form_p(f))) {
+            xar_t21a_render_pjtr_decl(f, env, stbl, lang)
         } else if (hn == "export") {
             xar_render_export(tail(f), lang)
         } else if (hn == "extern-c") {

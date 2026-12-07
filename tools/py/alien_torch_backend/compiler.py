@@ -1,0 +1,1812 @@
+"""Generic OSS torch.compile(backend="alien") Core-ATen FX compiler.
+
+Pipeline:
+  1. TorchDynamo captures FX graph -> aot_module_simplified decomposes into Core ATen ops
+     and generates both Forward and Backward FX graphs automatically.
+  2. CapabilityBasedPartitioner splits the graph into maximal Alien-supported CUDA subgraphs,
+     cleanly falling back unsupported ops (custom ops, sparse TBE, RNG, CPU ops) to PyTorch.
+  3. Each Alien subgraph is lowered per concrete shape/dtype bucket:
+       - Zero-copy view elision (view/reshape/unsqueeze/squeeze/alias/transpose-into-GEMM)
+       - GEMM / AddMM / BMM + bias/activation/residual epilogue fusion (cuBLASLt / POP_GEMM_EPI)
+       - Greedy multi-op elementwise DAG fusion into a single zero-spill SM_80 PTX kernel
+       - Single-pass warp-shuffle LayerNorm / Softmax / LogSoftmax / Axis Reductions / Multi-Cat
+  4. Executed in-process via libalien_ml_rt.so alien_ml_dlpack_plan_run_ptrs() directly on
+     torch.cuda.current_stream() with automatic CUDA Graph capture & static weight binding.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import math
+import operator
+import os
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+import torch
+import torch.fx as fx
+from torch._decomp import core_aten_decompositions, get_decompositions
+from torch._functorch.aot_autograd import aot_module_simplified
+from functorch.compile import make_boxed_func
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
+from torch.fx.passes.operator_support import OperatorSupport
+from torch.fx.passes.shape_prop import ShapeProp
+
+from . import ptx_codegen as ptx
+from .runtime import (
+    RT_DLPACK_ARG_STATIC,
+    RT_DLPACK_RUN_ASYNC,
+    RT_DLPACK_RUN_NO_CGRAPH,
+    TORCH_TO_RT_DTYPE,
+    TORCH_TO_RT_NAME,
+    AlienDeviceSession,
+    RtDlPtrArg,
+    get_session,
+)
+
+aten = torch.ops.aten
+
+
+@dataclass
+class AlienBackendConfig:
+    enable_cgraph: bool = True
+    min_partition_ops: int = 1
+    enable_ew_fusion: bool = True
+    enable_gemm_epilogue: bool = True
+    verbose: bool = False
+    debug_fallback_raise: bool = False
+
+
+_GLOBAL_STATS: Dict[str, int] = {
+    "subgraphs_compiled": 0,
+    "plans_built": 0,
+    "plans_reused": 0,
+    "fallbacks": 0,
+    "ew_kernels_fused": 0,
+    "gemm_epilogues_fused": 0,
+}
+
+
+def get_stats() -> Dict[str, int]:
+    return dict(_GLOBAL_STATS)
+
+
+def reset_stats() -> None:
+    for k in _GLOBAL_STATS:
+        _GLOBAL_STATS[k] = 0
+
+
+# ---------------------------------------------------------------------------
+# Supported Core-ATen Op Classification
+# ---------------------------------------------------------------------------
+
+_VIEW_OPS = {
+    aten.view.default,
+    aten._unsafe_view.default,
+    aten.reshape.default,
+    aten.unsqueeze.default,
+    aten.squeeze.default,
+    aten.squeeze.dim,
+    aten.squeeze.dims,
+    aten.alias.default,
+    aten.detach.default,
+}
+
+_UNARY_EW_OPS = {
+    aten.neg.default: "neg",
+    aten.abs.default: "abs",
+    aten.exp.default: "exp",
+    aten.log.default: "log",
+    aten.log1p.default: "log1p",
+    aten.sqrt.default: "sqrt",
+    aten.rsqrt.default: "rsqrt",
+    aten.reciprocal.default: "reciprocal",
+    aten.sin.default: "sin",
+    aten.cos.default: "cos",
+    aten.relu.default: "relu",
+    aten.silu.default: "silu",
+    aten.sigmoid.default: "sigmoid",
+    aten.tanh.default: "tanh",
+    aten.gelu.default: "gelu",
+    aten.leaky_relu.default: "leaky_relu",
+    aten.clamp.default: "clamp",
+    aten.clamp_min.default: "clamp",
+    aten.clamp_max.default: "clamp",
+    aten.isnan.default: "isnan",
+    aten.logical_not.default: "logical_not",
+    aten._to_copy.default: "cast",
+    aten.clone.default: "clone",
+}
+
+_BINARY_EW_OPS = {
+    aten.add.Tensor: "add",
+    aten.add.Scalar: "add",
+    aten.sub.Tensor: "sub",
+    aten.sub.Scalar: "sub",
+    aten.rsub.Scalar: "rsub",
+    aten.mul.Tensor: "mul",
+    aten.mul.Scalar: "mul",
+    aten.div.Tensor: "div",
+    aten.div.Scalar: "div",
+    aten.pow.Tensor_Scalar: "pow",
+    aten.pow.Tensor_Tensor: "pow",
+    aten.maximum.default: "maximum",
+    aten.minimum.default: "minimum",
+    aten.eq.Tensor: "eq",
+    aten.eq.Scalar: "eq",
+    aten.ne.Tensor: "ne",
+    aten.ne.Scalar: "ne",
+    aten.lt.Tensor: "lt",
+    aten.lt.Scalar: "lt",
+    aten.le.Tensor: "le",
+    aten.le.Scalar: "le",
+    aten.gt.Tensor: "gt",
+    aten.gt.Scalar: "gt",
+    aten.ge.Tensor: "ge",
+    aten.ge.Scalar: "ge",
+    aten.threshold_backward.default: "threshold_backward",
+    aten.silu_backward.default: "silu_backward",
+    aten.sigmoid_backward.default: "sigmoid_backward",
+    aten.tanh_backward.default: "tanh_backward",
+    aten.gelu_backward.default: "gelu_backward",
+    aten.leaky_relu_backward.default: "leaky_relu_backward",
+}
+
+_TERNARY_EW_OPS = {
+    aten.where.self: "where",
+    aten.lerp.Scalar: "lerp",
+    aten.lerp.Tensor: "lerp",
+    aten.addcmul.default: "addcmul",
+}
+
+_LAYOUT_OPS = {
+    aten.t.default,
+    aten.transpose.int,
+    aten.permute.default,
+    aten.expand.default,
+    aten.slice.Tensor,
+    aten.select.int,
+}
+
+_REDUCE_OPS = {
+    aten.sum.dim_IntList,
+    aten.sum.default,
+    aten.mean.dim,
+    aten.mean.default,
+    aten.amax.default,
+    aten.amin.default,
+}
+
+_SUPPORTED_DTYPES = {torch.float32, torch.bfloat16, torch.float16, torch.int32, torch.int64, torch.bool}
+_FLOAT_DTYPES = {torch.float32, torch.bfloat16, torch.float16}
+_EW_DTYPES = {torch.float32, torch.bfloat16, torch.float16, torch.bool}
+
+
+def _meta_val(node: fx.Node) -> Any:
+    return node.meta.get("val", None)
+
+
+def _is_cuda_tensor_val(v: Any) -> bool:
+    return (
+        isinstance(v, torch.Tensor)
+        and v.device.type == "cuda"
+        and v.dtype in _SUPPORTED_DTYPES
+        and all(isinstance(s, (int, torch.SymInt)) for s in v.shape)
+    )
+
+
+def _iter_node_tensors(node: fx.Node) -> List[torch.Tensor]:
+    out: List[torch.Tensor] = []
+    v = _meta_val(node)
+    if isinstance(v, torch.Tensor):
+        out.append(v)
+    elif isinstance(v, (tuple, list)):
+        out.extend(it for it in v if isinstance(it, torch.Tensor))
+    for arg in node.all_input_nodes:
+        av = _meta_val(arg)
+        if isinstance(av, torch.Tensor):
+            out.append(av)
+        elif isinstance(av, (tuple, list)):
+            out.extend(it for it in av if isinstance(it, torch.Tensor))
+    return out
+
+
+def _node_same_cuda_device(node: fx.Node) -> bool:
+    ts = _iter_node_tensors(node)
+    if not ts:
+        return True
+    dev0 = ts[0].device.index
+    return all(t.device.index == dev0 for t in ts)
+
+
+def _node_all_cuda_tensors(node: fx.Node) -> bool:
+    v = _meta_val(node)
+    if v is None:
+        return False
+    if isinstance(v, torch.Tensor):
+        return _is_cuda_tensor_val(v)
+    if isinstance(v, (tuple, list)):
+        any_t = False
+        for item in v:
+            if item is None:
+                continue
+            if not _is_cuda_tensor_val(item):
+                return False
+            any_t = True
+        return any_t
+    return False
+
+
+def _inputs_supported_cuda(node: fx.Node) -> bool:
+    for arg in node.all_input_nodes:
+        v = _meta_val(arg)
+        if isinstance(v, torch.Tensor):
+            if not _is_cuda_tensor_val(v):
+                return False
+        elif isinstance(v, (tuple, list)):
+            for item in v:
+                if item is not None and not _is_cuda_tensor_val(item):
+                    return False
+    return True
+
+
+def _is_ew_node(node: fx.Node) -> bool:
+    if node.op != "call_function":
+        return False
+    t = node.target
+    if t in _UNARY_EW_OPS or t in _BINARY_EW_OPS or t in _TERNARY_EW_OPS:
+        if t == aten.div.Tensor and node.kwargs.get("rounding_mode") is not None:
+            return False
+        if t == aten.div.Scalar and node.kwargs.get("rounding_mode") is not None:
+            return False
+        if t in (aten.add.Tensor, aten.sub.Tensor, aten.add.Scalar, aten.sub.Scalar, aten.rsub.Scalar):
+            if float(node.kwargs.get("alpha", 1.0)) != 1.0:
+                return False
+        v = _meta_val(node)
+        if not isinstance(v, torch.Tensor) or v.dtype not in _EW_DTYPES:
+            return False
+        for arg in node.all_input_nodes:
+            av = _meta_val(arg)
+            if isinstance(av, torch.Tensor) and av.dtype not in _EW_DTYPES:
+                return False
+        return True
+    return False
+
+
+class AlienOperatorSupport(OperatorSupport):
+    """Identifies Core ATen nodes that Alien can lower into a CUDA-Graphed RtCompiledPlan."""
+
+    def is_node_supported(self, submodules: Any, node: fx.Node) -> bool:
+        if node.op != "call_function":
+            return False
+        t = node.target
+        if t is operator.getitem:
+            src = node.args[0]
+            if not isinstance(src, fx.Node) or src.op != "call_function":
+                return False
+            if src.target in (
+                aten.native_layer_norm.default,
+                aten.native_layer_norm_backward.default,
+                aten.split.Tensor,
+                aten.split_with_sizes.default,
+            ):
+                return _meta_val(node) is not None and _is_cuda_tensor_val(_meta_val(node))
+            return False
+
+        if not _node_all_cuda_tensors(node) or not _inputs_supported_cuda(node) or not _node_same_cuda_device(node):
+            return False
+        v = _meta_val(node)
+        if isinstance(v, torch.Tensor):
+            num = v.numel()
+            if isinstance(num, int) and num == 0:
+                return False
+
+        if t in (aten.mm.default, aten.addmm.default, aten.bmm.default):
+            if t == aten.addmm.default:
+                if float(node.kwargs.get("beta", 1.0)) != 1.0 or float(node.kwargs.get("alpha", 1.0)) != 1.0:
+                    return False
+            return isinstance(v, torch.Tensor) and v.dtype in _FLOAT_DTYPES
+        if t in _VIEW_OPS:
+            return True
+        if t in _LAYOUT_OPS:
+            return isinstance(v, torch.Tensor) and len(v.shape) <= 6
+        if _is_ew_node(node):
+            return isinstance(v, torch.Tensor) and len(v.shape) <= 6
+        if t == aten.cat.default:
+            tensors = node.args[0]
+            if not isinstance(tensors, (list, tuple)) or len(tensors) < 1 or len(tensors) > 64:
+                return False
+            if not isinstance(v, torch.Tensor):
+                return False
+            return all(
+                _is_cuda_tensor_val(_meta_val(x)) and _meta_val(x).dtype == v.dtype
+                for x in tensors if isinstance(x, fx.Node)
+            )
+        if t in (aten.split.Tensor, aten.split_with_sizes.default):
+            return True
+        if t == aten.native_layer_norm.default:
+            x_v = _meta_val(node.args[0])
+            norm_shape = node.args[1]
+            return isinstance(x_v, torch.Tensor) and x_v.dtype in _FLOAT_DTYPES and len(norm_shape) == 1
+        if t == aten.native_layer_norm_backward.default:
+            x_v = _meta_val(node.args[1])
+            norm_shape = node.args[2]
+            return isinstance(x_v, torch.Tensor) and x_v.dtype in _FLOAT_DTYPES and len(norm_shape) == 1
+        if t in (aten._softmax.default, aten._log_softmax.default, aten._softmax_backward_data.default):
+            x_v = _meta_val(node.args[0])
+            if not isinstance(x_v, torch.Tensor) or x_v.dtype not in _FLOAT_DTYPES:
+                return False
+            dim = int(node.args[1]) if t != aten._softmax_backward_data.default else int(node.args[2])
+            if dim < 0:
+                dim += x_v.ndim
+            return dim == x_v.ndim - 1
+        if t in _REDUCE_OPS:
+            x_v = _meta_val(node.args[0])
+            return isinstance(x_v, torch.Tensor) and x_v.dtype in _FLOAT_DTYPES
+        if t == aten.embedding.default:
+            w_v = _meta_val(node.args[0])
+            i_v = _meta_val(node.args[1])
+            return (
+                isinstance(w_v, torch.Tensor)
+                and w_v.dtype in _FLOAT_DTYPES
+                and isinstance(i_v, torch.Tensor)
+                and i_v.dtype in (torch.int32, torch.int64)
+            )
+        if t in (aten.full.default, aten.full_like.default, aten.zeros_like.default, aten.ones_like.default):
+            return isinstance(v, torch.Tensor) and v.dtype in _SUPPORTED_DTYPES
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Tensor Representation Inside Plan Lowering
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PlanTensor:
+    ref: str                 # "p:<i>" or "r:<op_idx>"
+    shape: Tuple[int, ...]
+    strides: Tuple[int, ...]
+    offset: int
+    dtype: torch.dtype
+
+    @property
+    def numel(self) -> int:
+        n = 1
+        for d in self.shape:
+            n *= d
+        return n
+
+    @property
+    def rt_dtype(self) -> str:
+        return TORCH_TO_RT_NAME[self.dtype]
+
+    @property
+    def is_contiguous(self) -> bool:
+        if self.offset != 0:
+            return False
+        exp = 1
+        for d, s in zip(reversed(self.shape), reversed(self.strides)):
+            if d > 1 and s != exp:
+                return False
+            exp *= max(1, d)
+        return True
+
+
+def _contig_strides(shape: Tuple[int, ...]) -> Tuple[int, ...]:
+    out = [1] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        out[i] = acc
+        acc *= max(1, shape[i])
+    return tuple(out)
+
+
+def _broadcast_strides(src_shape: Tuple[int, ...], src_strides: Tuple[int, ...], out_shape: Tuple[int, ...]) -> Tuple[int, ...]:
+    pad = len(out_shape) - len(src_shape)
+    assert pad >= 0
+    res: List[int] = [0] * pad
+    for d_in, s_in, d_out in zip(src_shape, src_strides, out_shape[pad:]):
+        if d_in == d_out:
+            res.append(0 if d_in == 1 else s_in)
+        elif d_in == 1:
+            res.append(0)
+        else:
+            raise ValueError(f"Cannot broadcast {src_shape} to {out_shape}")
+    return tuple(res)
+
+
+class PlanBuilder:
+    """Builds an Alien PLAN_CREATE_INLINE command string and manages PTX kernel loading."""
+
+    def __init__(self, sess: AlienDeviceSession, n_inputs: int) -> None:
+        self.sess = sess
+        self.n_inputs = n_inputs
+        self.ops: List[str] = []
+        self.reg_numels: Dict[int, int] = {}
+
+    def add_op(self, op_str: str, numel: Optional[int] = None) -> int:
+        idx = len(self.ops)
+        self.ops.append(op_str)
+        if numel is not None:
+            self.reg_numels[idx] = numel
+        return idx
+
+    def alloc(self, dtype: torch.dtype, shape: Tuple[int, ...]) -> PlanTensor:
+        numel = math.prod(shape) if shape else 1
+        dt_name = TORCH_TO_RT_NAME[dtype]
+        reg = self.add_op(f"ALLOC {dt_name} {numel} UNINIT", numel=numel)
+        return PlanTensor(f"r:{reg}", shape, _contig_strides(shape), 0, dtype)
+
+    def launch(self, kid: int, gx: int, bx: int, args: Sequence[str], gy: int = 1) -> int:
+        arg_str = " ".join(args)
+        return self.add_op(f"KERNEL_LAUNCH {kid} {gx} {gy} 1 {bx} 1 1 0 {len(args)} {arg_str}")
+
+    def ensure_contiguous(self, t: PlanTensor) -> PlanTensor:
+        same_size = True
+        if t.ref.startswith("r:"):
+            rn = self.reg_numels.get(int(t.ref[2:]))
+            if rn is not None and rn != t.numel:
+                same_size = False
+        if t.is_contiguous and same_size:
+            return t
+        out = self.alloc(t.dtype, t.shape)
+        kname, kptx = ptx.emit_strided_copy_ptx(t.rt_dtype, t.shape, t.strides, t.offset)
+        kid = self.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+        gx = max(1, min(16384, (t.numel + 255) // 256))
+        self.launch(
+            kid, gx, 256,
+            [f"r:{t.rt_dtype}:{t.ref}", f"w:{out.rt_dtype}:{out.ref}", f"s:i64:{t.numel}"],
+        )
+        return out
+
+    def build_plan_inline(self, out_regs: Sequence[int]) -> str:
+        header = f"INPUTS {self.n_inputs};OUTPUTS {len(out_regs)} " + " ".join(str(r) for r in out_regs)
+        return f"{header};NOPS {len(self.ops)};" + ";".join(self.ops)
+
+
+# ---------------------------------------------------------------------------
+# Subgraph Lowerer (FX Graph -> Compiled Alien Plan)
+# ---------------------------------------------------------------------------
+
+def _as_2d_gemm_input(pb: PlanBuilder, t: PlanTensor) -> Tuple[PlanTensor, bool]:
+    """Returns (contiguous_base, transposed_flag) for a 2D GEMM operand."""
+    assert len(t.shape) == 2
+    m, n = t.shape
+    if t.is_contiguous:
+        return t, False
+    # Exact 2D transpose view: strides == (1, m), offset == 0
+    if t.offset == 0 and t.strides == (1, m):
+        base = PlanTensor(t.ref, (n, m), (m, 1), 0, t.dtype)
+        return base, True
+    return pb.ensure_contiguous(t), False
+
+
+def _as_3d_bmm_input(pb: PlanBuilder, t: PlanTensor) -> Tuple[PlanTensor, bool]:
+    """Returns (contiguous_base, transposed_last2_flag) for a 3D BMM operand."""
+    assert len(t.shape) == 3
+    b, m, n = t.shape
+    if t.is_contiguous:
+        return t, False
+    if t.offset == 0 and t.strides == (m * n, 1, m):
+        base = PlanTensor(t.ref, (b, n, m), (m * n, m, 1), 0, t.dtype)
+        return base, True
+    return pb.ensure_contiguous(t), False
+
+
+def _resolve_scalar(arg: Any, int_env: Dict[fx.Node, int]) -> Any:
+    if isinstance(arg, fx.Node) and arg in int_env:
+        return int_env[arg]
+    return arg
+
+
+def _extract_ew_op(node: fx.Node, val_map: Dict[fx.Node, int], add_const: Callable[[float], int],
+                   add_input: Callable[[fx.Node], int], out_shape: Tuple[int, ...],
+                   ops_out: List[Tuple], next_vid: List[int], int_env: Dict[fx.Node, int]) -> int:
+    """Translates one FX elementwise node into fused PTX SSA op(s)."""
+
+    def _get(arg: Any) -> int:
+        if isinstance(arg, fx.Node):
+            if arg in int_env:
+                return add_const(float(int_env[arg]))
+            if arg in val_map:
+                return val_map[arg]
+            vid = add_input(arg)
+            val_map[arg] = vid
+            return vid
+        if isinstance(arg, bool):
+            return add_const(1.0 if arg else 0.0)
+        return add_const(float(arg))
+
+    def _new_vid() -> int:
+        v = next_vid[0]
+        next_vid[0] += 1
+        return v
+
+    t = node.target
+    if t in _UNARY_EW_OPS:
+        op_name = _UNARY_EW_OPS[t]
+        src_v = _get(node.args[0])
+        if op_name == "clone":
+            return src_v
+        dst = _new_vid()
+        if op_name == "gelu":
+            approx = node.kwargs.get("approximate", "none")
+            ops_out.append(("unary", dst, "gelu_tanh" if approx == "tanh" else "gelu", src_v, ()))
+        elif op_name == "leaky_relu":
+            slope = float(node.args[1]) if len(node.args) > 1 else 0.01
+            ops_out.append(("unary", dst, "leaky_relu", src_v, (slope,)))
+        elif op_name == "clamp":
+            if t == aten.clamp.default:
+                lo = float(node.args[1]) if len(node.args) > 1 and node.args[1] is not None else None
+                hi = float(node.args[2]) if len(node.args) > 2 and node.args[2] is not None else None
+            elif t == aten.clamp_min.default:
+                lo, hi = float(node.args[1]), None
+            else:
+                lo, hi = None, float(node.args[1])
+            ops_out.append(("unary", dst, "clamp", src_v, (lo, hi)))
+        elif op_name == "cast":
+            target_dt = TORCH_TO_RT_NAME[_meta_val(node).dtype]
+            ops_out.append(("unary", dst, "cast", src_v, (target_dt,)))
+        else:
+            ops_out.append(("unary", dst, op_name, src_v, ()))
+        return dst
+
+    if t in _BINARY_EW_OPS:
+        op_name = _BINARY_EW_OPS[t]
+        if t == aten.pow.Tensor_Scalar and not isinstance(node.args[1], fx.Node):
+            exp_v = float(node.args[1])
+            lhs_v = _get(node.args[0])
+            if exp_v == 2.0:
+                dst = _new_vid()
+                ops_out.append(("unary", dst, "square", lhs_v, ()))
+                return dst
+            if exp_v == 3.0:
+                sq = _new_vid()
+                ops_out.append(("unary", sq, "square", lhs_v, ()))
+                dst = _new_vid()
+                ops_out.append(("binary", dst, "mul", sq, lhs_v, ()))
+                return dst
+            if exp_v == 0.5:
+                dst = _new_vid()
+                ops_out.append(("unary", dst, "sqrt", lhs_v, ()))
+                return dst
+            if exp_v == -0.5:
+                dst = _new_vid()
+                ops_out.append(("unary", dst, "rsqrt", lhs_v, ()))
+                return dst
+            if exp_v == -1.0:
+                dst = _new_vid()
+                ops_out.append(("unary", dst, "reciprocal", lhs_v, ()))
+                return dst
+            if exp_v == -2.0:
+                sq = _new_vid()
+                ops_out.append(("unary", sq, "square", lhs_v, ()))
+                dst = _new_vid()
+                ops_out.append(("unary", dst, "reciprocal", sq, ()))
+                return dst
+            if exp_v == 1.0:
+                return lhs_v
+            if exp_v == 0.0:
+                return add_const(1.0)
+        lhs_v = _get(node.args[0])
+        rhs_v = _get(node.args[1])
+        dst = _new_vid()
+        if op_name == "rsub":
+            ops_out.append(("binary", dst, "sub", rhs_v, lhs_v, ()))
+        elif op_name == "threshold_backward":
+            thr = float(node.args[2]) if len(node.args) > 2 else 0.0
+            ops_out.append(("binary", dst, "threshold_backward", lhs_v, rhs_v, (thr,)))
+        elif op_name == "leaky_relu_backward":
+            slope = float(node.args[2]) if len(node.args) > 2 else 0.01
+            ops_out.append(("binary", dst, "leaky_relu_backward", lhs_v, rhs_v, (slope,)))
+        elif op_name == "gelu_backward":
+            approx = node.kwargs.get("approximate", "none")
+            ops_out.append(("binary", dst, "gelu_tanh_backward" if approx == "tanh" else "gelu_backward", lhs_v, rhs_v, ()))
+        else:
+            ops_out.append(("binary", dst, op_name, lhs_v, rhs_v, ()))
+        return dst
+
+    if t in _TERNARY_EW_OPS:
+        op_name = _TERNARY_EW_OPS[t]
+        a_v = _get(node.args[0])
+        b_v = _get(node.args[1])
+        c_v = _get(node.args[2])
+        dst = _new_vid()
+        if op_name == "addcmul":
+            val = float(node.kwargs.get("value", 1.0))
+            if val != 1.0:
+                scaled = _new_vid()
+                cv = add_const(val)
+                ops_out.append(("binary", scaled, "mul", b_v, cv, ()))
+                b_v = scaled
+        ops_out.append(("ternary", dst, op_name, a_v, b_v, c_v))
+        return dst
+
+    raise ValueError(f"Unexpected EW target: {t}")
+
+
+def _lower_ew_group(
+    pb: PlanBuilder,
+    group: List[fx.Node],
+    env: Dict[fx.Node, PlanTensor],
+    external_outputs: List[fx.Node],
+    int_env: Dict[fx.Node, int],
+) -> None:
+    """Compiles a fused group of elementwise FX nodes into ONE PTX kernel launch."""
+    out_shape = tuple(int(d) for d in _meta_val(group[-1]).shape)
+    total_elems = math.prod(out_shape) if out_shape else 1
+    group_set = set(group)
+
+    in_nodes: List[fx.Node] = []
+    in_index: Dict[fx.Node, int] = {}
+    in_tensors: List[PlanTensor] = []
+    in_specs: List[Tuple[str, Tuple[int, ...]]] = []
+    ops_out: List[Tuple] = []
+    val_map: Dict[fx.Node, int] = {}
+    next_vid = [0]
+
+    def _new_vid() -> int:
+        v = next_vid[0]
+        next_vid[0] += 1
+        return v
+
+    def _add_const(c: float) -> int:
+        vid = _new_vid()
+        ops_out.append(("const", vid, c))
+        return vid
+
+    def _add_input(n: fx.Node) -> int:
+        pt = env[n]
+        if pt.offset != 0:
+            pt = pb.ensure_contiguous(pt)
+            env[n] = pt
+        if n not in in_index:
+            in_index[n] = len(in_nodes)
+            in_nodes.append(n)
+            in_tensors.append(pt)
+            bcast_st = _broadcast_strides(pt.shape, pt.strides, out_shape)
+            in_specs.append((pt.rt_dtype, bcast_st))
+        vid = _new_vid()
+        ops_out.append(("load", vid, in_index[n]))
+        return vid
+
+    for n in group:
+        val_map[n] = _extract_ew_op(n, val_map, _add_const, _add_input, out_shape, ops_out, next_vid, int_env)
+
+    # Check Alien's RT_MAX_KERNEL_ARGS limit (48 total args: n_in + n_out + 1 <= 48)
+    assert len(in_tensors) + len(external_outputs) + 1 <= 48
+
+    out_pts: List[PlanTensor] = []
+    out_specs: List[Tuple[str, int]] = []
+    for onode in external_outputs:
+        odt = _meta_val(onode).dtype
+        opt = pb.alloc(odt, out_shape)
+        out_pts.append(opt)
+        out_specs.append((opt.rt_dtype, val_map[onode]))
+        env[onode] = opt
+
+    sig = repr((in_specs, out_specs, ops_out, out_shape)).encode("utf-8")
+    kname = f"alien_ew_{hashlib.sha256(sig).hexdigest()[:12]}"
+    kptx = ptx.emit_fused_ew_ptx(kname, in_specs, out_specs, ops_out, out_shape)
+    kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+    gx = max(1, min(16384, (total_elems + 255) // 256))
+    kargs = [f"r:{t.rt_dtype}:{t.ref}" for t in in_tensors]
+    kargs.extend(f"w:{t.rt_dtype}:{t.ref}" for t in out_pts)
+    kargs.append(f"s:i64:{total_elems}")
+    pb.launch(kid, gx, 256, kargs)
+    if len(group) > 1:
+        _GLOBAL_STATS["ew_kernels_fused"] += 1
+
+
+def _lower_view_or_layout(
+    pb: PlanBuilder, node: fx.Node, env: Dict[fx.Node, PlanTensor], int_env: Dict[fx.Node, int]
+) -> None:
+    t = node.target
+    src = env[node.args[0]]
+    out_meta = _meta_val(node)
+    out_shape = tuple(int(d) for d in out_meta.shape)
+
+    if t in _VIEW_OPS:
+        if t in (aten.view.default, aten._unsafe_view.default, aten.reshape.default):
+            base = pb.ensure_contiguous(src)
+            env[node] = PlanTensor(base.ref, out_shape, _contig_strides(out_shape), 0, out_meta.dtype)
+            return
+        if t == aten.unsqueeze.default:
+            dim = int(node.args[1])
+            if dim < 0:
+                dim += len(src.shape) + 1
+            new_st = list(src.strides)
+            ins_st = src.strides[dim] * src.shape[dim] if dim < len(src.shape) else 1
+            new_st.insert(dim, ins_st)
+            env[node] = PlanTensor(src.ref, out_shape, tuple(new_st), src.offset, src.dtype)
+            return
+        if t in (aten.squeeze.default, aten.squeeze.dim, aten.squeeze.dims):
+            if t == aten.squeeze.default:
+                keep = [i for i, d in enumerate(src.shape) if d != 1]
+            elif t == aten.squeeze.dim:
+                d0 = int(node.args[1])
+                if d0 < 0:
+                    d0 += len(src.shape)
+                keep = [i for i in range(len(src.shape)) if not (i == d0 and src.shape[i] == 1)]
+            else:
+                dims = {int(d) % len(src.shape) for d in node.args[1]} if src.shape else set()
+                keep = [i for i in range(len(src.shape)) if not (i in dims and src.shape[i] == 1)]
+            new_st = tuple(src.strides[i] for i in keep)
+            env[node] = PlanTensor(src.ref, out_shape, new_st, src.offset, src.dtype)
+            return
+        env[node] = src
+        return
+
+    if t == aten.t.default:
+        assert len(src.shape) == 2
+        env[node] = PlanTensor(src.ref, (src.shape[1], src.shape[0]), (src.strides[1], src.strides[0]), src.offset, src.dtype)
+        return
+    if t == aten.transpose.int:
+        d0, d1 = int(node.args[1]), int(node.args[2])
+        ndim = len(src.shape)
+        if d0 < 0:
+            d0 += ndim
+        if d1 < 0:
+            d1 += ndim
+        sh, st = list(src.shape), list(src.strides)
+        sh[d0], sh[d1] = sh[d1], sh[d0]
+        st[d0], st[d1] = st[d1], st[d0]
+        env[node] = PlanTensor(src.ref, tuple(sh), tuple(st), src.offset, src.dtype)
+        return
+    if t == aten.permute.default:
+        dims = [int(d) % len(src.shape) for d in node.args[1]]
+        sh = tuple(src.shape[d] for d in dims)
+        st = tuple(src.strides[d] for d in dims)
+        env[node] = PlanTensor(src.ref, sh, st, src.offset, src.dtype)
+        return
+    if t == aten.expand.default:
+        bcast_st = _broadcast_strides(src.shape, src.strides, out_shape)
+        env[node] = PlanTensor(src.ref, out_shape, bcast_st, src.offset, src.dtype)
+        return
+    if t == aten.slice.Tensor:
+        dim = int(_resolve_scalar(node.args[1], int_env)) if len(node.args) > 1 else 0
+        if dim < 0:
+            dim += len(src.shape)
+        size = src.shape[dim]
+        start = 0 if len(node.args) <= 2 or node.args[2] is None else int(_resolve_scalar(node.args[2], int_env))
+        step = 1 if len(node.args) <= 4 or node.args[4] is None else int(_resolve_scalar(node.args[4], int_env))
+        if start < 0:
+            start = max(0, start + size)
+        start = min(start, size)
+        new_off = src.offset + start * src.strides[dim]
+        new_st = list(src.strides)
+        new_st[dim] = src.strides[dim] * step
+        env[node] = PlanTensor(src.ref, out_shape, tuple(new_st), new_off, src.dtype)
+        return
+    if t == aten.select.int:
+        dim = int(_resolve_scalar(node.args[1], int_env))
+        if dim < 0:
+            dim += len(src.shape)
+        idx = int(_resolve_scalar(node.args[2], int_env))
+        if idx < 0:
+            idx += src.shape[dim]
+        new_off = src.offset + idx * src.strides[dim]
+        new_st = tuple(src.strides[i] for i in range(len(src.shape)) if i != dim)
+        env[node] = PlanTensor(src.ref, out_shape, new_st, new_off, src.dtype)
+        return
+    raise ValueError(f"Unsupported layout op: {t}")
+
+
+def _lower_gemm_like(
+    pb: PlanBuilder,
+    node: fx.Node,
+    env: Dict[fx.Node, PlanTensor],
+    consumed: Set[fx.Node],
+    enable_epilogue: bool,
+) -> None:
+    t = node.target
+    if t == aten.bmm.default:
+        a_base, ta = _as_3d_bmm_input(pb, env[node.args[0]])
+        b_base, tb = _as_3d_bmm_input(pb, env[node.args[1]])
+        B, M, K = env[node.args[0]].shape
+        N = env[node.args[1]].shape[2]
+        reg = pb.add_op(f"BMM {a_base.ref} {b_base.ref} {B} {M} {N} {K} {int(ta)} {int(tb)}", numel=B * M * N)
+        env[node] = PlanTensor(f"r:{reg}", (B, M, N), _contig_strides((B, M, N)), 0, a_base.dtype)
+        return
+
+    bias_pt: Optional[PlanTensor] = None
+    if t == aten.addmm.default:
+        bias_raw = env[node.args[0]]
+        if bias_raw.numel == env[node.args[2]].shape[1] and len(bias_raw.shape) == 1:
+            bias_pt = pb.ensure_contiguous(bias_raw)
+        a_raw, b_raw = env[node.args[1]], env[node.args[2]]
+    else:
+        a_raw, b_raw = env[node.args[0]], env[node.args[1]]
+
+    a_base, ta = _as_2d_gemm_input(pb, a_raw)
+    b_base, tb = _as_2d_gemm_input(pb, b_raw)
+    M, K = a_raw.shape
+    N = b_raw.shape[1]
+    dt = a_base.dtype
+
+    # Try fusing single-consumer bias add and/or activation (relu/silu/gelu/sigmoid/tanh).
+    tail_node = node
+    act_name = "none"
+    res_pt: Optional[PlanTensor] = None
+
+    if enable_epilogue and len(tail_node.users) == 1:
+        u = next(iter(tail_node.users))
+        if bias_pt is None and u.op == "call_function" and u.target == aten.add.Tensor and float(u.kwargs.get("alpha", 1.0)) == 1.0:
+            other = u.args[1] if u.args[0] is tail_node else u.args[0]
+            if isinstance(other, fx.Node) and other in env:
+                ov = env[other]
+                if ov.dtype == dt and ov.shape == (N,):
+                    bias_pt = pb.ensure_contiguous(ov)
+                    consumed.add(u)
+                    tail_node = u
+
+    # Do NOT fuse trailing activation when addmm has a non-1D bias (otherwise act would apply before 2D bias).
+    can_fuse_act = enable_epilogue and (t != aten.addmm.default or bias_pt is not None)
+    if can_fuse_act and len(tail_node.users) == 1:
+        u = next(iter(tail_node.users))
+        if u.op == "call_function" and u.target in (
+            aten.relu.default, aten.silu.default, aten.sigmoid.default, aten.tanh.default, aten.gelu.default
+        ):
+            if u.target == aten.gelu.default:
+                act_name = "gelu_tanh" if u.kwargs.get("approximate", "none") == "tanh" else "gelu"
+            else:
+                act_name = _UNARY_EW_OPS[u.target]
+            consumed.add(u)
+            tail_node = u
+
+    # Fast path 1: First-class CR10-W1 POP_LT_GEMM (cuBLASLt + fused sm_80 mma.sync BF16/FP16/FP32 GEMM+bias+act)
+    lt_supported_act = act_name in ("none", "relu", "silu", "gelu_tanh")
+    if (
+        M > 0 and N > 0 and K > 0
+        and dt in (torch.float32, torch.bfloat16, torch.float16)
+        and lt_supported_act
+        and (bias_pt is not None or act_name != "none")
+        and (t != aten.addmm.default or bias_pt is not None)
+    ):
+        base_act = "gelu" if act_name == "gelu_tanh" else act_name
+        if bias_pt is not None:
+            ep = "bias" if base_act == "none" else f"{base_act}_bias"
+            b_ref = bias_pt.ref
+        else:
+            ep = base_act
+            b_ref = "none"
+        if dt == torch.float32 and bool(torch.backends.cuda.matmul.allow_tf32):
+            ep = f"{ep}_tf32"
+        reg = pb.add_op(f"LT_GEMM {ep} {a_base.ref} {b_base.ref} {b_ref} {M} {N} {K} {int(ta)} {int(tb)}", numel=M * N)
+        out_pt = PlanTensor(f"r:{reg}", (M, N), _contig_strides((M, N)), 0, dt)
+        env[tail_node] = out_pt
+        if tail_node is not node:
+            env[node] = out_pt
+        _GLOBAL_STATS["gemm_epilogues_fused"] += 1
+        return
+
+    # Plain cuBLASLt GEMM (FP32 / BF16 / FP16)
+    gemm_reg = pb.add_op(f"GEMM {a_base.ref} {b_base.ref} {M} {N} {K} {int(ta)} {int(tb)}", numel=M * N)
+    gemm_pt = PlanTensor(f"r:{gemm_reg}", (M, N), _contig_strides((M, N)), 0, dt)
+
+    # Handle non-1D addmm bias (rare 2D bias) via residual add
+    if t == aten.addmm.default and bias_pt is None:
+        raw_b = env[node.args[0]]
+        if raw_b.shape == (M, N):
+            res_pt = pb.ensure_contiguous(raw_b)
+        else:
+            # Broadcasted bias (e.g. (1, N)): reshape to 1D if possible
+            if raw_b.numel == N:
+                bias_pt = PlanTensor(pb.ensure_contiguous(raw_b).ref, (N,), (1,), 0, dt)
+            else:
+                res_pt = pb.ensure_contiguous(
+                    PlanTensor(raw_b.ref, (M, N), _broadcast_strides(raw_b.shape, raw_b.strides, (M, N)), raw_b.offset, dt)
+                )
+
+    if bias_pt is not None or act_name != "none" or res_pt is not None:
+        out_pt = pb.alloc(dt, (M, N))
+        kname, kptx = ptx.emit_bias_act_res_ptx(
+            out_pt.rt_dtype, act_name, bias_pt is not None, res_pt is not None
+        )
+        kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+        gx = max(1, min(4096, (M * N + 255) // 256))
+        kargs = [f"r:{gemm_pt.rt_dtype}:{gemm_pt.ref}"]
+        if bias_pt is not None:
+            kargs.append(f"r:{bias_pt.rt_dtype}:{bias_pt.ref}")
+        if res_pt is not None:
+            kargs.append(f"r:{res_pt.rt_dtype}:{res_pt.ref}")
+        kargs.extend([f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{M * N}", f"s:i64:{N}"])
+        pb.launch(kid, gx, 256, kargs)
+        env[tail_node] = out_pt
+        if tail_node is not node:
+            env[node] = out_pt
+        _GLOBAL_STATS["gemm_epilogues_fused"] += 1
+        return
+
+    env[node] = gemm_pt
+
+
+def _lower_special_op(
+    pb: PlanBuilder,
+    node: fx.Node,
+    env: Dict[fx.Node, PlanTensor],
+    tuple_env: Dict[fx.Node, Tuple[Optional[PlanTensor], ...]],
+    int_env: Dict[fx.Node, int],
+) -> None:
+    t = node.target
+    if t is operator.getitem:
+        src_node, idx = node.args[0], int(node.args[1])
+        env[node] = tuple_env[src_node][idx]
+        return
+
+    if t in (aten.full.default, aten.full_like.default, aten.zeros_like.default, aten.ones_like.default):
+        out_meta = _meta_val(node)
+        shape = tuple(int(d) for d in out_meta.shape)
+        numel = math.prod(shape) if shape else 1
+        dt_name = TORCH_TO_RT_NAME[out_meta.dtype]
+        if t == aten.zeros_like.default:
+            val = 0
+        elif t == aten.ones_like.default:
+            val = 1
+        else:
+            val = _resolve_scalar(node.args[1], int_env)
+        if out_meta.dtype in (torch.float32, torch.bfloat16, torch.float16):
+            vtok = ptx.f32_scalar_tok(float(val)) if out_meta.dtype == torch.float32 else str(float(val))
+        elif out_meta.dtype == torch.bool:
+            vtok = "1" if bool(val) else "0"
+        else:
+            vtok = str(int(val))
+        reg = pb.add_op(f"FILL {dt_name} {numel} {vtok}", numel=numel)
+        env[node] = PlanTensor(f"r:{reg}", shape, _contig_strides(shape), 0, out_meta.dtype)
+        return
+
+    if t == aten.cat.default:
+        in_nodes = list(node.args[0])
+        dim = int(node.args[1]) if len(node.args) > 1 else 0
+        out_meta = _meta_val(node)
+        out_shape = tuple(int(d) for d in out_meta.shape)
+        if dim < 0:
+            dim += len(out_shape)
+        pts = [pb.ensure_contiguous(env[n]) for n in in_nodes]
+        if len(pts) == 1:
+            env[node] = pts[0]
+            return
+        inner = math.prod(out_shape[dim + 1:]) if dim + 1 < len(out_shape) else 1
+        # Chunk into groups of <= 16 tensors per fused multi-cat launch (RT_MAX_KERNEL_ARGS = 48).
+        cur = pts
+        while len(cur) > 1:
+            next_cur: List[PlanTensor] = []
+            for start in range(0, len(cur), 16):
+                batch = cur[start:start + 16]
+                if len(batch) == 1:
+                    next_cur.append(batch[0])
+                    continue
+                widths = [p.shape[dim] * inner for p in batch]
+                cat_shape = list(out_shape)
+                cat_shape[dim] = sum(p.shape[dim] for p in batch)
+                cat_shape_t = tuple(cat_shape)
+                out_pt = pb.alloc(out_meta.dtype, cat_shape_t)
+                kname, kptx = ptx.emit_concat_multi_ptx(out_pt.rt_dtype, widths)
+                kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                gx = max(1, min(4096, (out_pt.numel + 255) // 256))
+                kargs = [f"r:{p.rt_dtype}:{p.ref}" for p in batch]
+                kargs.extend([f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{out_pt.numel}"])
+                pb.launch(kid, gx, 256, kargs)
+                next_cur.append(out_pt)
+            cur = next_cur
+        env[node] = cur[0]
+        return
+
+    if t in (aten.split.Tensor, aten.split_with_sizes.default):
+        src = env[node.args[0]]
+        dim = int(_resolve_scalar(node.args[2], int_env)) if len(node.args) > 2 else 0
+        if dim < 0:
+            dim += len(src.shape)
+        if t == aten.split.Tensor:
+            sz = int(_resolve_scalar(node.args[1], int_env))
+            total = src.shape[dim]
+            sizes = [sz] * (total // sz) + ([total % sz] if total % sz else [])
+        else:
+            sizes = [int(_resolve_scalar(s, int_env)) for s in node.args[1]]
+        outs: List[PlanTensor] = []
+        off = src.offset
+        for s in sizes:
+            sh = list(src.shape)
+            sh[dim] = s
+            outs.append(PlanTensor(src.ref, tuple(sh), src.strides, off, src.dtype))
+            off += s * src.strides[dim]
+        tuple_env[node] = tuple(outs)
+        return
+
+    if t == aten.native_layer_norm.default:
+        x = pb.ensure_contiguous(env[node.args[0]])
+        norm_shape = node.args[1]
+        w_arg = node.args[2] if len(node.args) > 2 else None
+        b_arg = node.args[3] if len(node.args) > 3 else None
+        eps = float(node.args[4]) if len(node.args) > 4 else 1e-5
+        cols = int(norm_shape[0])
+        rows = x.numel // cols
+        w_pt = pb.ensure_contiguous(env[w_arg]) if isinstance(w_arg, fx.Node) else None
+        b_pt = pb.ensure_contiguous(env[b_arg]) if isinstance(b_arg, fx.Node) else None
+        y_pt = pb.alloc(x.dtype, x.shape)
+        mr_shape = x.shape[:-1] + (1,)
+        m_pt = pb.alloc(torch.float32, mr_shape)
+        r_pt = pb.alloc(torch.float32, mr_shape)
+        kname, kptx = ptx.emit_layernorm_fwd_ptx(x.rt_dtype, w_pt is not None, b_pt is not None)
+        kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+        kargs = [f"r:{x.rt_dtype}:{x.ref}"]
+        if w_pt is not None:
+            kargs.append(f"r:{w_pt.rt_dtype}:{w_pt.ref}")
+        if b_pt is not None:
+            kargs.append(f"r:{b_pt.rt_dtype}:{b_pt.ref}")
+        kargs.extend([
+            f"w:{y_pt.rt_dtype}:{y_pt.ref}",
+            f"w:f32:{m_pt.ref}",
+            f"w:f32:{r_pt.ref}",
+            f"s:i64:{rows}",
+            f"s:i64:{cols}",
+            f"s:f32:{ptx.f32_scalar_tok(eps)}",
+        ])
+        pb.launch(kid, rows, 256, kargs)
+        tuple_env[node] = (y_pt, m_pt, r_pt)
+        return
+
+    if t == aten.native_layer_norm_backward.default:
+        dy = pb.ensure_contiguous(env[node.args[0]])
+        x = pb.ensure_contiguous(env[node.args[1]])
+        cols = int(node.args[2][0])
+        rows = x.numel // cols
+        mean_pt = pb.ensure_contiguous(env[node.args[3]])
+        rstd_pt = pb.ensure_contiguous(env[node.args[4]])
+        w_arg = node.args[5]
+        w_pt = pb.ensure_contiguous(env[w_arg]) if isinstance(w_arg, fx.Node) else None
+        mask = list(node.args[7])
+        dx_pt: Optional[PlanTensor] = None
+        dw_pt: Optional[PlanTensor] = None
+        db_pt: Optional[PlanTensor] = None
+        if mask[0]:
+            dx_pt = pb.alloc(x.dtype, x.shape)
+            kname, kptx = ptx.emit_layernorm_bwd_dx_ptx(x.rt_dtype, w_pt is not None)
+            kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+            kargs = [
+                f"r:{dy.rt_dtype}:{dy.ref}",
+                f"r:{x.rt_dtype}:{x.ref}",
+                f"r:f32:{mean_pt.ref}",
+                f"r:f32:{rstd_pt.ref}",
+            ]
+            if w_pt is not None:
+                kargs.append(f"r:{w_pt.rt_dtype}:{w_pt.ref}")
+            kargs.extend([f"w:{dx_pt.rt_dtype}:{dx_pt.ref}", f"s:i64:{rows}", f"s:i64:{cols}"])
+            pb.launch(kid, rows, 256, kargs)
+        if mask[1] or mask[2]:
+            dw_pt = pb.alloc(x.dtype, (cols,)) if mask[1] else None
+            db_pt = pb.alloc(x.dtype, (cols,)) if mask[2] else None
+            gx = max(1, (cols + 31) // 32)
+            if rows >= 2048 and gx < 48:
+                # 2-stage deterministic split-row reduction saturates all GPU SMs with 0 atomics!
+                n_splits = min(32, max(8, min(128 // gx, rows // 256)))
+                pdw = pb.alloc(torch.float32, (n_splits, cols)) if mask[1] else None
+                pdb = pb.alloc(torch.float32, (n_splits, cols)) if mask[2] else None
+                kname, kptx = ptx.emit_layernorm_bwd_dwdb_split_ptx(x.rt_dtype, bool(mask[1]), bool(mask[2]))
+                kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                kargs = [
+                    f"r:{dy.rt_dtype}:{dy.ref}",
+                    f"r:{x.rt_dtype}:{x.ref}",
+                    f"r:f32:{mean_pt.ref}",
+                    f"r:f32:{rstd_pt.ref}",
+                ]
+                if pdw is not None:
+                    kargs.append(f"w:f32:{pdw.ref}")
+                if pdb is not None:
+                    kargs.append(f"w:f32:{pdb.ref}")
+                kargs.extend([f"s:i64:{rows}", f"s:i64:{cols}"])
+                pb.launch(kid, gx, 256, kargs, gy=n_splits)
+                k2name, k2ptx = ptx.emit_reduce_col_ptx("sum", "f32", x.rt_dtype)
+                k2id = pb.sess.load_ptx(k2name, 256, 1, 1, 0, k2ptx)
+                if pdw is not None and dw_pt is not None:
+                    pb.launch(k2id, gx, 256, [f"r:f32:{pdw.ref}", f"w:{dw_pt.rt_dtype}:{dw_pt.ref}", f"s:i64:{n_splits}", f"s:i64:{cols}"])
+                if pdb is not None and db_pt is not None:
+                    pb.launch(k2id, gx, 256, [f"r:f32:{pdb.ref}", f"w:{db_pt.rt_dtype}:{db_pt.ref}", f"s:i64:{n_splits}", f"s:i64:{cols}"])
+            else:
+                kname, kptx = ptx.emit_layernorm_bwd_dwdb_ptx(x.rt_dtype, bool(mask[1]), bool(mask[2]))
+                kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                kargs = [
+                    f"r:{dy.rt_dtype}:{dy.ref}",
+                    f"r:{x.rt_dtype}:{x.ref}",
+                    f"r:f32:{mean_pt.ref}",
+                    f"r:f32:{rstd_pt.ref}",
+                ]
+                if dw_pt is not None:
+                    kargs.append(f"w:{dw_pt.rt_dtype}:{dw_pt.ref}")
+                if db_pt is not None:
+                    kargs.append(f"w:{db_pt.rt_dtype}:{db_pt.ref}")
+                kargs.extend([f"s:i64:{rows}", f"s:i64:{cols}"])
+                pb.launch(kid, gx, 256, kargs)
+        tuple_env[node] = (dx_pt, dw_pt, db_pt)
+        return
+
+    if t in (aten._softmax.default, aten._log_softmax.default):
+        x = pb.ensure_contiguous(env[node.args[0]])
+        cols = x.shape[-1]
+        rows = x.numel // cols
+        out_pt = pb.alloc(x.dtype, x.shape)
+        kname, kptx = ptx.emit_softmax_fwd_ptx(x.rt_dtype, t == aten._log_softmax.default)
+        kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+        pb.launch(kid, rows, 256, [f"r:{x.rt_dtype}:{x.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{rows}", f"s:i64:{cols}"])
+        env[node] = out_pt
+        return
+
+    if t == aten._softmax_backward_data.default:
+        dy = pb.ensure_contiguous(env[node.args[0]])
+        y = pb.ensure_contiguous(env[node.args[1]])
+        cols = y.shape[-1]
+        rows = y.numel // cols
+        dx = pb.alloc(y.dtype, y.shape)
+        kname, kptx = ptx.emit_softmax_bwd_ptx(y.rt_dtype)
+        kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+        pb.launch(kid, rows, 256, [f"r:{dy.rt_dtype}:{dy.ref}", f"r:{y.rt_dtype}:{y.ref}", f"w:{dx.rt_dtype}:{dx.ref}", f"s:i64:{rows}", f"s:i64:{cols}"])
+        env[node] = dx
+        return
+
+    if t in _REDUCE_OPS:
+        x = pb.ensure_contiguous(env[node.args[0]])
+        out_meta = _meta_val(node)
+        out_shape = tuple(int(d) for d in out_meta.shape)
+        if t in (aten.sum.default, aten.mean.default):
+            dims = list(range(len(x.shape)))
+        else:
+            raw_dims = node.args[1] if len(node.args) > 1 and node.args[1] else list(range(len(x.shape)))
+            dims = sorted({int(d) % len(x.shape) for d in raw_dims})
+        op_name = (
+            "sum" if t in (aten.sum.dim_IntList, aten.sum.default)
+            else "mean" if t in (aten.mean.dim, aten.mean.default)
+            else "amax" if t == aten.amax.default else "amin"
+        )
+        # Fast path: full-tensor reduction to scalar in ONE warp-shuffle launch!
+        if len(dims) == len(x.shape) and op_name in ("sum", "mean", "amax"):
+            out_pt = pb.alloc(out_meta.dtype, out_shape)
+            kname, kptx = ptx.emit_reduce_last_ptx(op_name, x.rt_dtype, out_pt.rt_dtype)
+            kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+            pb.launch(kid, 1, 256, [f"r:{x.rt_dtype}:{x.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", "s:i64:1", f"s:i64:{x.numel}"])
+            env[node] = PlanTensor(out_pt.ref, out_shape, _contig_strides(out_shape), 0, out_meta.dtype)
+            return
+        cur = x
+        # Reduce dimensions from highest index to lowest so remaining indices stay valid.
+        for idx_i, d in enumerate(reversed(dims)):
+            is_last_step = idx_i == len(dims) - 1
+            outer = math.prod(cur.shape[:d]) if d > 0 else 1
+            red_len = cur.shape[d]
+            inner = math.prod(cur.shape[d + 1:]) if d + 1 < len(cur.shape) else 1
+            step_shape = cur.shape[:d] + cur.shape[d + 1:]
+            step_dt = out_meta.dtype if is_last_step else torch.float32
+            out_pt = pb.alloc(step_dt, step_shape if not is_last_step else out_shape)
+            if inner == 1 and op_name in ("sum", "mean", "amax"):
+                kname, kptx = ptx.emit_reduce_last_ptx(op_name, cur.rt_dtype, out_pt.rt_dtype)
+                kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                pb.launch(kid, outer, 256, [f"r:{cur.rt_dtype}:{cur.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{outer}", f"s:i64:{red_len}"])
+            elif outer == 1 and red_len >= 16:
+                gx = max(1, (inner + 31) // 32)
+                if red_len >= 2048 and gx < 48 and op_name in ("sum", "amax", "amin"):
+                    n_splits = min(32, max(8, min(128 // gx, red_len // 256)))
+                    part_pt = pb.alloc(torch.float32, (n_splits, inner))
+                    k1name, k1ptx = ptx.emit_reduce_col_split_ptx(op_name, cur.rt_dtype)
+                    k1id = pb.sess.load_ptx(k1name, 256, 1, 1, 0, k1ptx)
+                    pb.launch(k1id, gx, 256, [f"r:{cur.rt_dtype}:{cur.ref}", f"w:f32:{part_pt.ref}", f"s:i64:{red_len}", f"s:i64:{inner}"], gy=n_splits)
+                    k2name, k2ptx = ptx.emit_reduce_col_ptx(op_name, "f32", out_pt.rt_dtype)
+                    k2id = pb.sess.load_ptx(k2name, 256, 1, 1, 0, k2ptx)
+                    pb.launch(k2id, gx, 256, [f"r:f32:{part_pt.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{n_splits}", f"s:i64:{inner}"])
+                else:
+                    kname, kptx = ptx.emit_reduce_col_ptx(op_name, cur.rt_dtype, out_pt.rt_dtype)
+                    kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                    pb.launch(kid, gx, 256, [f"r:{cur.rt_dtype}:{cur.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{red_len}", f"s:i64:{inner}"])
+            else:
+                kname, kptx = ptx.emit_reduce_axis_ptx(op_name, cur.rt_dtype, out_pt.rt_dtype)
+                kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                gx = max(1, (outer * inner + 255) // 256)
+                pb.launch(kid, gx, 256, [f"r:{cur.rt_dtype}:{cur.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{outer}", f"s:i64:{red_len}", f"s:i64:{inner}"])
+            cur = out_pt
+        env[node] = PlanTensor(cur.ref, out_shape, _contig_strides(out_shape), 0, out_meta.dtype)
+        return
+
+    if t == aten.embedding.default:
+        w = pb.ensure_contiguous(env[node.args[0]])
+        idx = pb.ensure_contiguous(env[node.args[1]])
+        dim = w.shape[1]
+        out_shape = idx.shape + (dim,)
+        out_pt = pb.alloc(w.dtype, out_shape)
+        kname, kptx = ptx.emit_embedding_fwd_ptx(w.rt_dtype, idx.rt_dtype)
+        kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+        gx = max(1, min(4096, (out_pt.numel + 255) // 256))
+        pb.launch(kid, gx, 256, [f"r:{w.rt_dtype}:{w.ref}", f"r:{idx.rt_dtype}:{idx.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{out_pt.numel}", f"s:i64:{dim}"])
+        env[node] = out_pt
+        return
+
+    raise ValueError(f"Unsupported special op: {t}")
+
+
+# ---------------------------------------------------------------------------
+# Compiled Plan Wrapper & Shape-Bucketed Subgraph Runner
+# ---------------------------------------------------------------------------
+
+class _CompiledBucket:
+    def __init__(
+        self,
+        sess: AlienDeviceSession,
+        plan_id: Optional[int],
+        n_in: int,
+        in_dtypes: List[int],
+        in_torch_dtypes: List[torch.dtype],
+        in_numels: List[int],
+        in_shapes: List[Tuple[int, ...]],
+        in_strides: List[Tuple[int, ...]],
+        in_need_contig: List[bool],
+        out_specs: List[Tuple],
+        enable_cgraph: bool,
+        dev_idx: int,
+    ) -> None:
+        self.sess = sess
+        self.plan_id = plan_id
+        self.n_in = n_in
+        self.tensor_arg_indices: List[int] = list(range(n_in))
+        self.int_arg_checks: List[Tuple[int, int]] = []
+        self.dev_idx = dev_idx
+        self.dev = torch.device("cuda", dev_idx)
+        self.in_torch_dtypes = in_torch_dtypes
+        self.in_shapes = in_shapes
+        self.in_strides = in_strides
+        self.in_need_contig = in_need_contig
+        self.out_specs = out_specs
+        self.n_plan_out = sum(1 for spec in out_specs if spec[0] == "plan")
+        self.in_args = (RtDlPtrArg * max(1, n_in))()
+        for i in range(n_in):
+            self.in_args[i].numel = in_numels[i]
+            self.in_args[i].dtype = in_dtypes[i]
+            self.in_args[i].flags = 0
+        self.out_args = (RtDlPtrArg * max(1, self.n_plan_out))()
+
+        # Pre-compute 256B-aligned output slab layout grouped by dtype (1 as_strided per output, 0 slices!).
+        plan_dts = {spec[3] for spec in out_specs if spec[0] == "plan"}
+        self._single_dt = next(iter(plan_dts)) if len(plan_dts) == 1 else None
+        self._use_slab = self.n_plan_out >= 3 and self._single_dt is not None
+        self._slab_views: List[Tuple[int, int, Tuple[int, ...], Tuple[int, ...]]] = []
+        slab_elems = 0
+        if self._single_dt is not None:
+            eb = ptx.DTYPE_BYTES[TORCH_TO_RT_NAME[self._single_dt]]
+            align_elems = max(1, 256 // eb)
+        else:
+            eb = 4
+            align_elems = 64
+        p_idx = 0
+        total_out_bytes = 0
+        for spec in out_specs:
+            if spec[0] == "plan":
+                _, _, shape, dt = spec
+                numel = math.prod(shape) if shape else 1
+                self.out_args[p_idx].numel = numel
+                self.out_args[p_idx].dtype = TORCH_TO_RT_DTYPE[dt]
+                self.out_args[p_idx].flags = 0
+                total_out_bytes += numel * ptx.DTYPE_BYTES[TORCH_TO_RT_NAME[dt]]
+                self._slab_views.append((slab_elems, slab_elems * eb, shape, _contig_strides(shape)))
+                slab_elems = ((slab_elems + numel + align_elems - 1) // align_elems) * align_elems
+                p_idx += 1
+        self._slab_elems = slab_elems
+        # Skip CUDA Graph staging on giant dynamic-IO subgraphs where D2D copy cost dominates launch overhead.
+        cg_max_mb = int(os.environ.get("ALIEN_TORCH_CG_MAX_IO_MB", "64"))
+        use_cg = enable_cgraph and (cg_max_mb <= 0 or total_out_bytes <= (cg_max_mb << 20))
+        self.run_flags = RT_DLPACK_RUN_ASYNC if use_cg else (RT_DLPACK_RUN_ASYNC | RT_DLPACK_RUN_NO_CGRAPH)
+        self._prev_ptrs: List[int] = [0] * n_in
+        self._prev_objs: List[Any] = [None] * n_in
+        self._stable_hits: List[int] = [0] * n_in
+        self._dyn_indices: List[int] = list(range(n_in))
+        self._static_indices: List[int] = []
+        self._calls = 0
+
+    def __del__(self) -> None:
+        if getattr(self, "plan_id", None) is not None:
+            try:
+                self.sess.free_plan(self.plan_id)
+            except Exception:
+                pass
+            self.plan_id = None
+
+    def __call__(self, args: Tuple[Any, ...]) -> Any:
+        t_args = tuple(args[k] for k in self.tensor_arg_indices) if len(self.tensor_arg_indices) != len(args) else args
+        in_arr = self.in_args
+        need_contig = self.in_need_contig
+        prev_ptrs = self._prev_ptrs
+        prev_objs = self._prev_objs
+        keep_alive: List[torch.Tensor] = []
+
+        if self._calls < 3:
+            self._calls += 1
+            stable_hits = self._stable_hits
+            for i in range(self.n_in):
+                t = t_args[i]
+                is_param = isinstance(t, torch.nn.Parameter)
+                if need_contig[i] and not t.is_contiguous():
+                    t = t.contiguous()
+                    keep_alive.append(t)
+                ptr = t.data_ptr()
+                in_arr[i].dev_ptr = ptr
+                if (ptr == prev_ptrs[i] and not need_contig[i]) or (self._calls == 1 and is_param and not need_contig[i]):
+                    if ptr == prev_ptrs[i]:
+                        stable_hits[i] += 1
+                    else:
+                        prev_ptrs[i] = ptr
+                    in_arr[i].flags = RT_DLPACK_ARG_STATIC
+                else:
+                    prev_ptrs[i] = ptr
+                    stable_hits[i] = 0
+                    in_arr[i].flags = 0
+                prev_objs[i] = t
+            if self._calls == 3:
+                self._static_indices = [i for i in range(self.n_in) if stable_hits[i] >= 2 and not need_contig[i]]
+                self._dyn_indices = [i for i in range(self.n_in) if i not in self._static_indices]
+                # Release references to dynamic activation tensors so they are never pinned in GPU HBM.
+                for i in self._dyn_indices:
+                    prev_objs[i] = None
+                    in_arr[i].flags = 0
+        else:
+            # Verify data_ptr() even when object identity matches (catches FSDP/ZeRO in-place storage swaps).
+            for i in self._static_indices:
+                t = t_args[i]
+                ptr = t.data_ptr()
+                if ptr != prev_ptrs[i] or t is not prev_objs[i]:
+                    in_arr[i].dev_ptr = ptr
+                    if ptr != prev_ptrs[i]:
+                        prev_ptrs[i] = ptr
+                        in_arr[i].flags = 0
+                    prev_objs[i] = t
+            for i in self._dyn_indices:
+                t = t_args[i]
+                if need_contig[i] and not t.is_contiguous():
+                    t = t.contiguous()
+                    keep_alive.append(t)
+                in_arr[i].dev_ptr = t.data_ptr()
+
+        out_arr = self.out_args
+        results: List[torch.Tensor] = []
+        if self._use_slab and self._slab_elems > 0:
+            slab = torch.empty(self._slab_elems, dtype=self._single_dt, device=self.dev)
+            base_ptr = slab.data_ptr()
+            as_strided = slab.as_strided
+            slab_views = self._slab_views
+            p_idx = 0
+            for spec in self.out_specs:
+                kind = spec[0]
+                if kind == "plan":
+                    el_off, byte_off, shape, strides = slab_views[p_idx]
+                    out_arr[p_idx].dev_ptr = base_ptr + byte_off
+                    results.append(as_strided(shape, strides, el_off))
+                    p_idx += 1
+                elif kind == "plan_alias":
+                    _, res_i, shape, strides, rel_off = spec
+                    src = results[res_i]
+                    results.append(src.as_strided(shape, strides, src.storage_offset() + rel_off))
+                elif kind == "view":
+                    _, src_i, shape, strides, rel_off = spec
+                    src = t_args[src_i]
+                    results.append(src.as_strided(shape, strides, src.storage_offset() + rel_off))
+                else:
+                    _, src_i, shape, _ = spec
+                    results.append(t_args[src_i].reshape(shape))
+        else:
+            dev = self.dev
+            p_idx = 0
+            for spec in self.out_specs:
+                kind = spec[0]
+                if kind == "plan":
+                    _, _, shape, dt = spec
+                    t_out = torch.empty(shape, dtype=dt, device=dev)
+                    out_arr[p_idx].dev_ptr = t_out.data_ptr()
+                    results.append(t_out)
+                    p_idx += 1
+                elif kind == "plan_alias":
+                    _, res_i, shape, strides, rel_off = spec
+                    src = results[res_i]
+                    results.append(src.as_strided(shape, strides, src.storage_offset() + rel_off))
+                elif kind == "view":
+                    _, src_i, shape, strides, rel_off = spec
+                    src = t_args[src_i]
+                    results.append(src.as_strided(shape, strides, src.storage_offset() + rel_off))
+                else:
+                    _, src_i, shape, _ = spec
+                    results.append(t_args[src_i].reshape(shape))
+
+        if self.plan_id is not None and self.n_plan_out > 0:
+            cu_stream = torch._C._cuda_getCurrentRawStream(self.dev_idx)
+            if self._calls <= 1:
+                # Release idle PyTorch CachingAllocator blocks before first-run CUDA Graph capture.
+                if torch.cuda.memory_reserved(self.dev_idx) - torch.cuda.memory_allocated(self.dev_idx) > (256 << 20):
+                    torch.cuda.empty_cache()
+            try:
+                self.sess.run_plan_ptrs(
+                    self.plan_id, cu_stream, in_arr, self.n_in, out_arr, self.n_plan_out, self.run_flags
+                )
+            except RuntimeError as exc:
+                if "ERR_OOM" in str(exc) or "allocation failed" in str(exc):
+                    torch.cuda.empty_cache()
+                    self.sess.run_plan_ptrs(
+                        self.plan_id, cu_stream, in_arr, self.n_in, out_arr, self.n_plan_out, self.run_flags
+                    )
+                else:
+                    raise
+        return results[0] if len(results) == 1 else tuple(results)
+
+
+class AlienSubgraphModule(torch.nn.Module):
+    """Shape-bucketed compiled Alien subgraph embedded in a partitioned FX GraphModule."""
+
+    def __init__(self, gm: fx.GraphModule, cfg: AlienBackendConfig) -> None:
+        super().__init__()
+        self.gm = gm
+        self.cfg = cfg
+        self._buckets: Dict[Tuple, _CompiledBucket] = {}
+        self._last_bucket: Optional[_CompiledBucket] = None
+        self._last_n_in: int = -1
+        self._eager_fallback = False
+        _GLOBAL_STATS["subgraphs_compiled"] += 1
+
+    def _compile_bucket(self, args: Tuple[Any, ...]) -> _CompiledBucket:
+        tensor_arg_indices = [i for i, a in enumerate(args) if isinstance(a, torch.Tensor)]
+        int_arg_checks = [(i, int(a)) for i, a in enumerate(args) if isinstance(a, int)]
+        dev = args[tensor_arg_indices[0]].device
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        sess = get_session(dev)
+        sess.sync_tf32(bool(torch.backends.cuda.matmul.allow_tf32))
+
+        placeholders = [n for n in self.gm.graph.nodes if n.op == "placeholder"]
+        need_reprop = any(
+            isinstance(a, int)
+            or not isinstance(_meta_val(ph), torch.Tensor)
+            or any(not isinstance(s, int) for s in _meta_val(ph).shape)
+            or tuple(_meta_val(ph).shape) != tuple(a.shape)
+            for ph, a in zip(placeholders, args)
+        )
+        if need_reprop:
+            with FakeTensorMode() as fake_mode:
+                fake_args = [fake_mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args]
+                ShapeProp(self.gm).propagate(*fake_args)
+                for n in self.gm.graph.nodes:
+                    tm = n.meta.get("tensor_meta")
+                    if tm is not None and isinstance(getattr(tm, "shape", None), torch.Size):
+                        n.meta["val"] = fake_mode.from_tensor(
+                            torch.empty(tm.shape, dtype=tm.dtype, device="meta")
+                        )
+                    elif isinstance(tm, (tuple, list)):
+                        n.meta["val"] = tuple(
+                            fake_mode.from_tensor(torch.empty(it.shape, dtype=it.dtype, device="meta"))
+                            if (it is not None and isinstance(getattr(it, "shape", None), torch.Size)) else None
+                            for it in tm
+                        )
+        pb = PlanBuilder(sess, len(tensor_arg_indices))
+        env: Dict[fx.Node, PlanTensor] = {}
+        tuple_env: Dict[fx.Node, Tuple[Optional[PlanTensor], ...]] = {}
+        int_env: Dict[fx.Node, int] = {}
+        in_dtypes: List[int] = []
+        in_torch_dtypes: List[torch.dtype] = []
+        in_numels: List[int] = []
+        in_shapes: List[Tuple[int, ...]] = []
+        in_strides: List[Tuple[int, ...]] = []
+        in_need_contig: List[bool] = []
+        p_slot = 0
+        for ph, val in zip(placeholders, args):
+            if not isinstance(val, torch.Tensor):
+                if isinstance(val, int):
+                    int_env[ph] = int(val)
+                continue
+            tensor = val
+            sh = tuple(int(d) for d in tensor.shape)
+            st = tuple(int(s) for s in tensor.stride())
+            is_contig = tensor.is_contiguous()
+            is_2d_t = (len(sh) == 2 and st == (1, sh[0]))
+            is_3d_t = (len(sh) == 3 and st == (sh[1] * sh[2], 1, sh[1]))
+            if is_contig or is_2d_t or is_3d_t:
+                env[ph] = PlanTensor(f"p:{p_slot}", sh, st, 0, tensor.dtype)
+                in_need_contig.append(False)
+            else:
+                env[ph] = PlanTensor(f"p:{p_slot}", sh, _contig_strides(sh), 0, tensor.dtype)
+                in_need_contig.append(True)
+            in_dtypes.append(TORCH_TO_RT_DTYPE[tensor.dtype])
+            in_torch_dtypes.append(tensor.dtype)
+            in_numels.append(tensor.numel())
+            in_shapes.append(sh)
+            in_strides.append(st)
+            p_slot += 1
+
+        nodes = [n for n in self.gm.graph.nodes if n.op == "call_function"]
+        out_node = next(n for n in self.gm.graph.nodes if n.op == "output")
+        raw_outs = out_node.args[0]
+        single_out = isinstance(raw_outs, fx.Node)
+        out_list: List[fx.Node] = [raw_outs] if single_out else list(raw_outs)
+        graph_out_set = set(out_list)
+
+        consumed: Set[fx.Node] = set()
+        i = 0
+        while i < len(nodes):
+            n = nodes[i]
+            if n in consumed:
+                i += 1
+                continue
+            if n.target in _VIEW_OPS or n.target in _LAYOUT_OPS:
+                _lower_view_or_layout(pb, n, env, int_env)
+                i += 1
+                continue
+            if n.target in (aten.mm.default, aten.addmm.default, aten.bmm.default):
+                _lower_gemm_like(pb, n, env, consumed, self.cfg.enable_gemm_epilogue)
+                i += 1
+                continue
+            if _is_ew_node(n):
+                if not self.cfg.enable_ew_fusion:
+                    _lower_ew_group(pb, [n], env, [n], int_env)
+                    i += 1
+                    continue
+                group: List[fx.Node] = [n]
+                group_shape = tuple(int(d) for d in _meta_val(n).shape)
+                ext_inputs: Set[fx.Node] = {a for a in n.all_input_nodes if a not in group and a not in int_env}
+                j = i + 1
+                while j < len(nodes):
+                    cand = nodes[j]
+                    if cand in consumed or not _is_ew_node(cand):
+                        break
+                    cand_shape = tuple(int(d) for d in _meta_val(cand).shape)
+                    if cand_shape != group_shape:
+                        break
+                    new_ext = ext_inputs | {a for a in cand.all_input_nodes if a not in group and a is not cand and a not in int_env}
+                    if len(new_ext) + len(group) + 2 > 44:
+                        break
+                    group.append(cand)
+                    ext_inputs = new_ext
+                    j += 1
+                group_set = set(group)
+                ext_outs = [
+                    gn for gn in group
+                    if gn in graph_out_set or any(u not in group_set for u in gn.users)
+                ]
+                if not ext_outs:
+                    ext_outs = [group[-1]]
+                _lower_ew_group(pb, group, env, ext_outs, int_env)
+                i = j
+                continue
+            _lower_special_op(pb, n, env, tuple_env, int_env)
+            i += 1
+
+        out_specs: List[Tuple] = []
+        plan_out_regs: List[int] = []
+        reg_to_res_idx: Dict[int, int] = {}
+        for onode in out_list:
+            pt = env[onode]
+            if pt.ref.startswith("p:"):
+                in_i = int(pt.ref[2:])
+                in_is_contig = (in_strides[in_i] == _contig_strides(in_shapes[in_i]))
+                if pt.is_contiguous and pt.numel == in_numels[in_i] and in_is_contig and not in_need_contig[in_i]:
+                    out_specs.append(("input", in_i, pt.shape, pt.dtype))
+                elif not in_need_contig[in_i]:
+                    out_specs.append(("view", in_i, pt.shape, pt.strides, pt.offset))
+                else:
+                    cpt = pb.ensure_contiguous(pt)
+                    reg_i = int(cpt.ref[2:])
+                    if reg_i in reg_to_res_idx:
+                        out_specs.append(("plan_alias", reg_to_res_idx[reg_i], cpt.shape, cpt.strides, 0))
+                    else:
+                        p_idx = len(plan_out_regs)
+                        plan_out_regs.append(reg_i)
+                        reg_to_res_idx[reg_i] = len(out_specs)
+                        out_specs.append(("plan", p_idx, cpt.shape, cpt.dtype))
+            else:
+                raw_reg = int(pt.ref[2:])
+                if raw_reg in reg_to_res_idx:
+                    out_specs.append(("plan_alias", reg_to_res_idx[raw_reg], pt.shape, pt.strides, pt.offset))
+                else:
+                    cpt = pb.ensure_contiguous(pt)
+                    reg_i = int(cpt.ref[2:])
+                    if reg_i in reg_to_res_idx:
+                        out_specs.append(("plan_alias", reg_to_res_idx[reg_i], cpt.shape, cpt.strides, 0))
+                    else:
+                        p_idx = len(plan_out_regs)
+                        plan_out_regs.append(reg_i)
+                        reg_to_res_idx[reg_i] = len(out_specs)
+                        out_specs.append(("plan", p_idx, cpt.shape, cpt.dtype))
+
+        plan_id: Optional[int] = None
+        if plan_out_regs and pb.ops:
+            plan_inline = pb.build_plan_inline(plan_out_regs)
+            plan_id = sess.create_plan(plan_inline)
+            _GLOBAL_STATS["plans_built"] += 1
+
+        bucket = _CompiledBucket(
+            sess=sess,
+            plan_id=plan_id,
+            n_in=len(tensor_arg_indices),
+            in_dtypes=in_dtypes,
+            in_torch_dtypes=in_torch_dtypes,
+            in_numels=in_numels,
+            in_shapes=in_shapes,
+            in_strides=in_strides,
+            in_need_contig=in_need_contig,
+            out_specs=out_specs,
+            enable_cgraph=self.cfg.enable_cgraph,
+            dev_idx=dev_idx,
+        )
+        bucket.tensor_arg_indices = tensor_arg_indices
+        bucket.int_arg_checks = int_arg_checks
+        return bucket
+
+    def forward(self, *args: Any) -> Any:
+        if self._eager_fallback or not args:
+            return self.gm(*args)
+        b = self._last_bucket
+        if b is not None and len(args) == self._last_n_in:
+            ok = True
+            for idx, exp_v in b.int_arg_checks:
+                if args[idx] != exp_v:
+                    ok = False
+                    break
+            if ok:
+                t_idx = b.tensor_arg_indices
+                dev_i = b.dev_idx
+                in_dts = b.in_torch_dtypes
+                for i in b._dyn_indices:
+                    a = args[t_idx[i]]
+                    if (
+                        not isinstance(a, torch.Tensor)
+                        or not a.is_cuda
+                        or a.get_device() != dev_i
+                        or a.dtype != in_dts[i]
+                        or a.shape != b.in_shapes[i]
+                        or a.stride() != b.in_strides[i]
+                    ):
+                        ok = False
+                        break
+            if ok:
+                t_idx = b.tensor_arg_indices
+                dev_i = b.dev_idx
+                in_dts = b.in_torch_dtypes
+                for i in b._static_indices:
+                    a = args[t_idx[i]]
+                    if (
+                        not isinstance(a, torch.Tensor)
+                        or not a.is_cuda
+                        or a.get_device() != dev_i
+                        or a.dtype != in_dts[i]
+                        or a.shape != b.in_shapes[i]
+                        or a.stride() != b.in_strides[i]
+                    ):
+                        ok = False
+                        break
+            if ok:
+                _GLOBAL_STATS["plans_reused"] += 1
+                return b(args)
+
+        key = tuple(
+            (a.get_device(), a.dtype, a.shape, a.stride()) if isinstance(a, torch.Tensor) else ("int", a)
+            for a in args
+        )
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            if not all((isinstance(a, torch.Tensor) and a.is_cuda) or isinstance(a, int) for a in args):
+                return self.gm(*args)
+            t_devs = {a.get_device() for a in args if isinstance(a, torch.Tensor)}
+            if len(t_devs) != 1:
+                return self.gm(*args)
+            try:
+                bucket = self._compile_bucket(args)
+                self._buckets[key] = bucket
+            except Exception:
+                _GLOBAL_STATS["fallbacks"] += 1
+                if self.cfg.debug_fallback_raise:
+                    raise
+                self._eager_fallback = True
+                return self.gm(*args)
+        else:
+            _GLOBAL_STATS["plans_reused"] += 1
+        self._last_bucket = bucket
+        self._last_n_in = len(args)
+        return bucket(args)
+
+
+# ---------------------------------------------------------------------------
+# Public torch.compile Backend Entrypoint
+# ---------------------------------------------------------------------------
+
+def _build_decompositions() -> Dict[Any, Callable]:
+    decomps = dict(core_aten_decompositions())
+    # Decompose high-level ops commonly seen in RecSys/MLP/Transformer graphs into Core ATen.
+    extra = get_decompositions([
+        aten.binary_cross_entropy_with_logits.default,
+        aten.binary_cross_entropy.default,
+        aten.hardsigmoid.default,
+        aten.hardswish.default,
+        aten.mish.default,
+        aten.elu.default,
+        aten.elu_backward.default,
+        aten.mse_loss.default,
+        aten.smooth_l1_loss.default,
+        aten.huber_loss.default,
+        aten.dropout.default,
+    ])
+    decomps.update(extra)
+    # Keep native_layer_norm, _softmax, _log_softmax, addmm, mm, bmm, gelu intact for fused kernels!
+    for keep in (
+        aten.native_layer_norm.default,
+        aten.native_layer_norm_backward.default,
+        aten._softmax.default,
+        aten._log_softmax.default,
+        aten._softmax_backward_data.default,
+        aten.addmm.default,
+        aten.mm.default,
+        aten.bmm.default,
+        aten.gelu.default,
+        aten.gelu_backward.default,
+        aten.silu.default,
+        aten.silu_backward.default,
+        aten.sigmoid.default,
+        aten.sigmoid_backward.default,
+        aten.tanh.default,
+        aten.tanh_backward.default,
+        aten.relu.default,
+        aten.threshold_backward.default,
+        aten.embedding.default,
+    ):
+        decomps.pop(keep, None)
+    return decomps
+
+
+def _compile_fx_partitioned(gm: fx.GraphModule, example_inputs: Sequence[Any], cfg: AlienBackendConfig) -> fx.GraphModule:
+    # Only partition if at least one CUDA tensor exists in the graph.
+    has_cuda = any(isinstance(x, torch.Tensor) and x.is_cuda for x in example_inputs)
+    if not has_cuda:
+        return gm
+
+    part = CapabilityBasedPartitioner(
+        gm,
+        AlienOperatorSupport(),
+        allows_single_node_partition=(cfg.min_partition_ops <= 1),
+    )
+    partitions = part.propose_partitions()
+    if cfg.min_partition_ops > 1:
+        partitions = [p for p in partitions if len(p.nodes) >= cfg.min_partition_ops]
+    if not partitions:
+        return gm
+
+    fused_gm = part.fuse_partitions(partitions)
+    for node in list(fused_gm.graph.nodes):
+        if node.op == "call_module":
+            submod = fused_gm.get_submodule(node.target)
+            if isinstance(submod, fx.GraphModule):
+                # Re-attach meta['val'] onto subgraph nodes? fuse_partitions preserves node.meta!
+                wrapped = AlienSubgraphModule(submod, cfg)
+                setattr(fused_gm, node.target, wrapped)
+    fused_gm.recompile()
+    return fused_gm
+
+
+def alien_backend(
+    gm: fx.GraphModule,
+    example_inputs: Sequence[Any],
+    *,
+    options: Optional[Dict[str, Any]] = None,
+) -> Callable:
+    """Generic OSS torch.compile(backend="alien") compiler entrypoint."""
+    opts = options or {}
+    cfg = AlienBackendConfig(
+        enable_cgraph=bool(opts.get("enable_cgraph", os.environ.get("ALIEN_TORCH_CGRAPH", "1") != "0")),
+        min_partition_ops=int(opts.get("min_partition_ops", int(os.environ.get("ALIEN_TORCH_MIN_OPS", "1")))),
+        enable_ew_fusion=bool(opts.get("enable_ew_fusion", True)),
+        enable_gemm_epilogue=bool(opts.get("enable_gemm_epilogue", True)),
+        verbose=bool(opts.get("verbose", os.environ.get("ALIEN_TORCH_VERBOSE", "0") == "1")),
+        debug_fallback_raise=bool(opts.get("debug_fallback_raise", os.environ.get("ALIEN_TORCH_RAISE", "0") == "1")),
+    )
+
+    decomps = _build_decompositions()
+
+    def fw_compiler(fw_gm: fx.GraphModule, fw_inputs: Sequence[Any]) -> Callable:
+        return make_boxed_func(_compile_fx_partitioned(fw_gm, fw_inputs, cfg))
+
+    def bw_compiler(bw_gm: fx.GraphModule, bw_inputs: Sequence[Any]) -> Callable:
+        return make_boxed_func(_compile_fx_partitioned(bw_gm, bw_inputs, cfg))
+
+    return aot_module_simplified(
+        gm,
+        example_inputs,
+        fw_compiler=fw_compiler,
+        bw_compiler=bw_compiler,
+        decompositions=decomps,
+    )

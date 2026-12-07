@@ -60,6 +60,16 @@
          (xaire-ok* ((rs (xaire-call-packed-rt bname (xaire-packed-rt-spec bname) vals st)))
            (xaire-ok* ((fv (xaire-rt-unbox-f64 (car rs) dgen mem)))
              (values t (list (xaire-mk-f64 fv)))))))
+      ;; The unboxed-scalar f64-vec-axpy / f64-vec-scale entries H2L calls: the boxed routine on the boxed scalar.
+      (("rt_b_f64_vec_axpy_u" "rt_fbip_f64_vec_axpy_u" "rt_b_f64_vec_scale_u")
+       (let* ((scale-p (equal rname "rt_b_f64_vec_scale_u"))
+              (bname (if scale-p "rt_b_f64_vec_scale" "rt_b_f64_vec_axpy"))
+              (fv (if (= (xaire-list-len vals) (if scale-p 2 3)) (xaire-unwrap-f64 (nth (if scale-p 1 0) vals)) nil)))
+         (if (not (f64p fv))
+           (xaire-trap "type" (cat rname " expects its operands and an f64 scalar"))
+           (let ((bv (xaire-wrap-arena fv astk)))
+             (xaire-call-packed-rt bname (xaire-packed-rt-spec bname)
+               (if scale-p (list (car vals) bv) (cons bv (cdr vals))) st)))))
       (("rt_val_to_i64" "rt_val_to_raw_i64")
        (xaire-req-arity 1 rname vals
          (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))

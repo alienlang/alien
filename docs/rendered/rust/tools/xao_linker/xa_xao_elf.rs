@@ -538,6 +538,7 @@ fn xal_scan_atom_head(s: String, e: i64, n: i64, depth: i64, hst: i64, hkind: i6
             xal_scan_loop(s, e, n, depth, None, 7, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, "export"))
         } else if ((tok == "struct") ||
             (tok == "defstruct") ||
+            (tok == "newtype") ||
             (tok == "data") ||
             (tok == "type") ||
             (tok == "trait") ||

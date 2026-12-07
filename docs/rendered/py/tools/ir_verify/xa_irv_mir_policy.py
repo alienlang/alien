@@ -1107,7 +1107,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_f32_vec_from_list") or
             al_equal(nm, "rt_b_f32_vec_len") or
             al_equal(nm, "rt_b_f32_vec_sum") or
-            al_equal(nm, "rt_b_f64_to_bits")):
+            al_equal(nm, "rt_b_f64_to_bits") or
+            al_equal(nm, "rt_b_f64_vec_scale_u")):
             return 1
         elif (al_equal(nm, "rt_b_f64_vec_axpy") or
             al_equal(nm, "rt_b_f64_vec_set") or

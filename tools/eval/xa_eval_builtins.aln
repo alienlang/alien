@@ -1357,7 +1357,7 @@
        (cond
          ((null f0) nil)
          ((and (symbolp (car f0)) (pairp (cdr f0)) (null (cddr f0))
-               (xae-mod-field-texpr-p (cadr f0) tpset typmap))
+               (or (xae-t21a-ntbase-p (cadr f0)) (xae-mod-field-texpr-p (cadr f0) tpset typmap)))
           (list f0))
          (t f0))))
     (t r2)))
@@ -1894,9 +1894,10 @@
     ((null texpr) nil)
     ((symbolp texpr)
      (let ((s (str texpr)))
-       (if (and (fx> (len s) 0) (fx= (at s 0) 33))
-         texpr
+       (if (and (fx> (len s) 0) (or (fx= (at s 0) 33) (fx= (at s 0) 38)))
+         (xae-t21a-mod-rw-qual-sym texpr tpset env)
          (xae-mod-rw-sym texpr tpset t env))))
+    ((xae-t21a-ntbase-p texpr) (list xae-t21a-ntbase-tag (xae-mod-rw-type (cadr texpr) tpset env)))
     ((xae-t12-quote-type-p texpr) texpr)
     ((xae-t18b-dyn-form-p texpr) (xae-t18b-mod-rw-dyn-type texpr tpset env))
     ((xae-t15-record-form-p texpr) (xae-t15-mod-rw-record texpr tpset env (map)))

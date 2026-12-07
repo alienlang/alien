@@ -91,10 +91,8 @@
                     mod1s
                     (xa-check-fn-caps-mod mod1s t))))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
-         (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil))
-         (mod1pre (if o2 (xa-o2-precheck-mod-with mod1c mres0) mod1c))
-         (mod1t (if o2 (nth 0 (xa-o2-transform-mod-mres-opts mod1pre mres0 (not (null prety)))) mod1pre)))
-    (xa-trace-cache-retcounts (xa-infer-types-mod-opts mod1t (null prety) t))))
+         (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
+    (xa-trace-cache-retcounts (car (xa-nte-stage mod1c mres0 o2 (not (null prety)) nil)))))
 
 ;; Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
 ;; BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num / rt_w2p_alloc_vec_nil)

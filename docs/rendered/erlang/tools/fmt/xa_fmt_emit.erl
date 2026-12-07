@@ -629,7 +629,10 @@ xaf_emit_list_node(Src, Nd, Col) ->
                                                                                     true -> Flat;
                                                                                     false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
                                                                                 end;
-                                                                                false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
+                                                                                false -> case (al_vec_get_or(Nd, 6, nil) =:= 't21a-newtype') of
+                                                                                    true -> xaf_t21a_emit_newtype(Src, Nd, HdS, Args, Trail, Col);
+                                                                                    false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1131,6 +1134,7 @@ xaf_stream_prescan(Src, I, N, Decls, Ldefs, HasUq) ->
                                                                 (Hn =:= "struct") orelse
                                                                 (Hn =:= "defstruct") orelse
                                                                 (Hn =:= "data") orelse
+                                                                (Hn =:= "newtype") orelse
                                                                 (Hn =:= "trait") orelse
                                                                 (Hn =:= "impl")) of
                                                                 true -> xaf_prescan_decl(Src, P, N, Decls, Ldefs, HasUq);

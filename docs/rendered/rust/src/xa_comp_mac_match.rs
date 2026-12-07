@@ -3295,7 +3295,8 @@ pub fn xa_mac_thread_bad_head_p(hn: Val) -> Val {
         "when-some",
         "if-match",
         "when-match",
-        "pack-dyn"
+        "pack-dyn",
+        "newtype"
     )
 }
 

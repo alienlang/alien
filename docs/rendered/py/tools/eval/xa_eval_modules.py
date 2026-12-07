@@ -1716,7 +1716,11 @@ def xae_mod_type_expr_list_p(xs, typs, aliases, modmap, tpset):
 # Module-pass predicate distinguishing valid type expressions from return-type refinement pairs (T pred).
 def xae_mod_type_expr_p(expr, typs, aliases, modmap, tpset):
     if symbolp(expr):
-        ls = xae_unbang_type_str(expr)
+        ls = (
+            al_sub(string_downcase(str(expr)), 1, al_len(str(expr)))
+            if al_truthy(xae_t21a_sym_amp_p(expr))
+            else xae_unbang_type_str(expr)
+        )
         return al_or(
             xae_atomic_type_sym_p(expr),
             lambda: al_or(
@@ -1761,6 +1765,12 @@ def xae_mod_type_expr_p(expr, typs, aliases, modmap, tpset):
             return (xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) if al_num_eq(n, 2) else None)
         elif (al_truthy(is_bang) and al_truthy(xae_typed_vec_head_p(s))):
             return (xae_vec_len_ok_p(head(args)) if al_num_eq(n, 1) else None)
+        elif ((al_truthy(is_bang) or al_truthy(xae_t21a_sym_amp_p(hd))) and
+            al_truthy((
+                lambda ar:
+                    (al_bool((not (ar is None))) and (al_bool((ar > 0)) and al_bool(al_num_eq(n, ar))))
+            )(xae_mod_lookup_type_arity(al_sub(raw_s, 1, al_len(raw_s)), typs, aliases, modmap)))):
+            return xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset)
         elif al_truthy(is_bang):
             return None
         elif al_equal(s, "vec"):
@@ -2893,7 +2903,9 @@ def xae_mod_gen_sfields(hdr, r2, decls):
 # (`xae-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters
 # (xa-mod-gen-sure-type-p).
 def xae_mod_gen_sure_type_p(x, hdr, decls) -> bool:
-    if pairp(x):
+    if al_truthy(xae_t21a_ntbase_p(x)):
+        return True
+    elif pairp(x):
         return ((xae_proper_list_p(x) if (not (head(x) is None)) else None) if symbolp(head(x)) else None)
     elif (symbolp(x) and (not (x is None))):
         s = string_downcase(str(x))
@@ -4017,7 +4029,7 @@ def xae_prescan_collect_loop(forms, smap, sd_seen, al_seen, al_names):
                     if (nm in al_seen):
                         return xae_raise(("Type error: duplicate type definition " + nm))
                     else:
-                        return xae_prescan_collect_loop(tail(forms), map_put(smap, string_to_symbol(("__typ_decl:" + nm)), 0), map_put(sd_seen, nm, True), al_seen, al_names)
+                        return xae_prescan_collect_loop(tail(forms), xae_t21a_prescan_carrier(f, nm, None, map_put(smap, string_to_symbol(("__typ_decl:" + nm)), 0)), map_put(sd_seen, nm, True), al_seen, al_names)
                 elif (pairp(hdr) and
                     symbolp(head(hdr)) and
                     (not (head(hdr) is None)) and
@@ -4028,9 +4040,14 @@ def xae_prescan_collect_loop(forms, smap, sd_seen, al_seen, al_names):
                     if (nm in al_seen):
                         return xae_raise(("Type error: duplicate type definition " + nm))
                     else:
-                        return xae_prescan_collect_loop(tail(forms), xae_smap_add_all_tparams(
-                            map_put(map_put(smap, string_to_symbol(("__typ_decl:" + nm)), ar), string_to_symbol(("__typ_params:" + nm)), reverse(tps)),
-                            tps
+                        return xae_prescan_collect_loop(tail(forms), xae_t21a_prescan_carrier(
+                            f,
+                            nm,
+                            reverse(tps),
+                            xae_smap_add_all_tparams(
+                                map_put(map_put(smap, string_to_symbol(("__typ_decl:" + nm)), ar), string_to_symbol(("__typ_params:" + nm)), reverse(tps)),
+                                tps
+                            )
                         ), map_put(sd_seen, nm, True), al_seen, al_names)
                 else:
                     return xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
@@ -4090,5 +4107,5 @@ def xae_prescan_type_decls_loop(forms, smap):
         xae_prescan_validate_aliases(al_names, sm1)
     else:
         True
-    return sm1
+    return xae_t21a_finalize_prescan(reverse(al_map_get_or(sm1, sym("__nt_names"), None)), sm1)
 

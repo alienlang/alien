@@ -772,6 +772,8 @@ export function xaMpatTtEval(rt: unknown, v: unknown, stbl: unknown, gid: unknow
     return xaTrdynPatUntestable(stringDowncase(al_str(rt)));
   } else if ((pairp(rt) && symbolp(head(rt)) && al_truthy(xaTrdynNameP(stringDowncase(al_str(head(rt))))))) {
     return xaTrdynPatUntestable(stringDowncase(al_str(head(rt))));
+  } else if ((!(xaNtStepName(rt, stbl) === null))) {
+    return xaMpatTtCont(xaNtRepTest(v, head(xaNtRep(xaNtStepName(rt, stbl), stbl)), stbl), stbl, gid, kstk);
   } else if (symbolp(rt)) {
     const r = xaMpatTtName(rt, v, stbl, gid);
     return xaMpatTtCont(head(r), stbl, tail(r), kstk);

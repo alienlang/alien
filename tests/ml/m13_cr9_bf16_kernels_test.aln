@@ -168,6 +168,11 @@
 (def- kload! ((sess rt/RtSession) (label str) (ast any)) -> i64 (!io !fs !net !try)
   (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label (lw/ln-kernel-verified ast)) nil))))
 
+;; Loads the 16-bit LayerNorm forward that serves dt at width d (lw/ln-warp-fwd-ast-for: CR10 for d % 4 = 0,
+;; CR9 otherwise).
+(def- k16! ((gpu rt/RtSession) (dt sym) (d i64) (biased bool)) -> i64 (!io !fs !net !try)
+  (kload! gpu (cat (str dt) (if biased " bias " " ") (str d)) (lw/ln-warp-fwd-ast-for biased dt d)))
+
 ;; Formats an f64 launch scalar bit-exactly.
 (def- f64-tok ((v f64)) -> str
   (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 v))))
@@ -231,13 +236,13 @@
              (ulp-diff-bytes dt a b (fx+ i 1) n (fx+ cnt 1) (if (fx> ad max-ulp) ad max-ulp))))))))
 
 ;; Compares 16-bit LayerNorm against CR6 f32 rounded to dt (exact 16-bit ULP check: <= 1 ULP everywhere).
-(def- ln-case! ((gpu rt/RtSession) (k16 i64) (k32 i64) (dt sym) (n i64) (d i64) (biased bool) (bad i64)) -> bool
+(def- ln-case! ((gpu rt/RtSession) (k32 i64) (dt sym) (n i64) (d i64) (biased bool) (bad i64)) -> bool
   (!io !fs !fs-ro !net !try)
   (let* ((hx (up! gpu dt (rnd-bad (fx+ d 51) (fx* n d) 3.0 (if (fx> bad 0) (fx+ d 3) -1) bad)))
          (hw (up! gpu dt (rnd-bad 52 d 1.5 -1 0))) (hb (up! gpu dt (rnd-bad 53 d 0.5 -1 0)))
          (xf (down! gpu dt hx)) (wf (down! gpu dt hw)) (bf (down! gpu dt hb))
          (gx (up! gpu 'f32 xf)) (gw (up! gpu 'f32 wf)) (gb (up! gpu 'f32 bf))
-         (b16 (ln-run-bytes! gpu k16 dt n d 1.0e-5 biased (if biased (list hx hw hb) (list hx hw))))
+         (b16 (ln-run-bytes! gpu (k16! gpu dt d biased) dt n d 1.0e-5 biased (if biased (list hx hw hb) (list hx hw))))
          (y32 (ln-run-f32! gpu k32 n d 1.0e-5 biased (if biased (list gx gw gb) (list gx gw))))
          (h32 (up! gpu dt y32)) (want (ok "want" (rt/rt-download-bytes gpu h32)))
          (dd (ulp-diff-bytes dt b16 want 0 (fx* n d) 0 0))
@@ -252,22 +257,18 @@
 
 ;; Gate 2: BF16/FP16 LayerNorm accuracy & replay across narrow, medium, wide, unaligned, NaN/Inf.
 (def- gate-ln! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((kb (kload! gpu "bf16" (lw/ln-warp-fwd-ast-dt nil 'bf16)))
-         (kbb (kload! gpu "bf16 bias" (lw/ln-warp-fwd-ast-dt t 'bf16)))
-         (kh (kload! gpu "f16" (lw/ln-warp-fwd-ast-dt nil 'f16)))
-         (khb (kload! gpu "f16 bias" (lw/ln-warp-fwd-ast-dt t 'f16)))
-         (kf (kload! gpu "f32" (lw/ln-warp-fwd-ast nil)))
+  (let* ((kf (kload! gpu "f32" (lw/ln-warp-fwd-ast nil)))
          (kfb (kload! gpu "f32 bias" (lw/ln-warp-fwd-ast t))))
-    (and (ln-case! gpu kbb kfb 'bf16 300 64 t 0)
-         (ln-case! gpu khb kfb 'f16 513 128 t 0)
-         (ln-case! gpu kbb kfb 'bf16 37 130 t 0)
-         (ln-case! gpu kb kf 'bf16 1000 256 nil 0)
-         (ln-case! gpu kbb kfb 'bf16 4096 256 t 0)
-         (ln-case! gpu kbb kfb 'bf16 512 512 t 0)
-         (ln-case! gpu khb kfb 'f16 256 1024 t 0)
-         (ln-case! gpu kb kf 'bf16 5 4098 nil 0)
-         (ln-case! gpu kbb kfb 'bf16 40 64 t 1)
-         (ln-case! gpu kh kf 'f16 40 300 nil 2))))
+    (and (ln-case! gpu kfb 'bf16 300 64 t 0)
+         (ln-case! gpu kfb 'f16 513 128 t 0)
+         (ln-case! gpu kfb 'bf16 37 130 t 0)
+         (ln-case! gpu kf 'bf16 1000 256 nil 0)
+         (ln-case! gpu kfb 'bf16 4096 256 t 0)
+         (ln-case! gpu kfb 'bf16 512 512 t 0)
+         (ln-case! gpu kfb 'f16 256 1024 t 0)
+         (ln-case! gpu kf 'bf16 5 4098 nil 0)
+         (ln-case! gpu kfb 'bf16 40 64 t 1)
+         (ln-case! gpu kf 'f16 40 300 nil 2))))
 
 ;; Golden f64 SiLU(x).
 (def- silu-f64 ((x f64)) -> f64

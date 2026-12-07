@@ -1909,7 +1909,7 @@ def xal_run_miss_build(user_paths, fstats, src_map, mkey, plan_path, manifest_pa
     )
     rt_pid = (spawn(xal_rt_compile_worker, [self(), rt_job]) if (al_truthy(rt_job) and (nw > 1)) else None)
     rt_seq_job = (rt_job if (al_truthy(rt_job) and (nw <= 1)) else None)
-    pres = xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq_job, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_scan0, tc_mode)
+    pres = xal_t21a_run_pipe((lambda : xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq_job, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_scan0, tc_mode)))
     rt_err = xal_join_rt_actor(rt_pid)
     pipe_err = al_at(pres, 4)
     if al_truthy(pipe_err):

@@ -4443,33 +4443,36 @@ xa_o2_pre_check_call(Hn, Args, Argc, Lex, Rem, Funs, Globs, Cspec, Intop) ->
         xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);
         false -> case (not al_null(xa_sb_has_p(Hn, Lex))) of
             true -> xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);
-            false -> case al_truthy(xa_o2_pre_special_call_p(Hn, Argc)) of
-                true -> xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);
-                false -> Fhit = xa_sb_get(Hn, Funs),
-                case al_null((Fhit =:= nil orelse Fhit =:= [])) of
-                    true ->
-                        Frec = al_cdr(Fhit),
-                        Ar = al_nth(1, Frec),
-                        _Ac_1 = case (Ar < 0) of
-                            true -> true;
-                            false -> xa_arity_check(Hn, al_cons(Ar, Ar), Argc)
-                        end,
-                        case (Argc > 1030) of
-                            true -> error("Too many call arguments (max 1030)");
-                            false -> xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop)
-                        end;
-                    false ->
-                        Bn = xa_bi_name(Hn),
-                        Binfo = xa_builtin_info(Bn),
-                        case al_null((Binfo =:= nil orelse Binfo =:= [])) of
-                            true -> _Cg = xa_o2_pre_call_cap_guard(Bn, Args, Cspec),
-                            _Ac_2 = xa_arity_check(Bn, xa_builtin_arity_range(Bn, al_car(Binfo)), Argc),
-                            xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);
-                            false -> case ((Hn =:= "t") orelse (Hn =:= "nil")) of
-                                true -> xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);
-                                false -> error(("Unbound variable: " ++ Hn))
+            false -> case (al_truthy(xa_nt_cast_head_p(Hn)) andalso (Argc =:= 2)) of
+                true -> xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, al_cdr(Args)), Funs, Globs, Cspec, Intop);
+                false -> case al_truthy(xa_o2_pre_special_call_p(Hn, Argc)) of
+                    true -> xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);
+                    false -> Fhit = xa_sb_get(Hn, Funs),
+                    case al_null((Fhit =:= nil orelse Fhit =:= [])) of
+                        true ->
+                            Frec = al_cdr(Fhit),
+                            Ar = al_nth(1, Frec),
+                            _Ac_1 = case (Ar < 0) of
+                                true -> true;
+                                false -> xa_arity_check(Hn, al_cons(Ar, Ar), Argc)
+                            end,
+                            case (Argc > 1030) of
+                                true -> error("Too many call arguments (max 1030)");
+                                false -> xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop)
+                            end;
+                        false ->
+                            Bn = xa_bi_name(Hn),
+                            Binfo = xa_builtin_info(Bn),
+                            case al_null((Binfo =:= nil orelse Binfo =:= [])) of
+                                true -> _Cg = xa_o2_pre_call_cap_guard(Bn, Args, Cspec),
+                                _Ac_2 = xa_arity_check(Bn, xa_builtin_arity_range(Bn, al_car(Binfo)), Argc),
+                                xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);
+                                false -> case ((Hn =:= "t") orelse (Hn =:= "nil")) of
+                                    true -> xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);
+                                    false -> error(("Unbound variable: " ++ Hn))
+                                end
                             end
-                        end
+                    end
                 end
             end
         end

@@ -848,9 +848,9 @@ def xa_expand_program_pm(forms0, ifm):
         _nchk = xa_mod_chk_nested_modimp(forms)
         hasm = xa_mod_has_forms_p(forms)
         if (hasm is None):
-            return cons(forms, spm)
+            return cons(xa_nt_desugar_forms(forms), spm)
         else:
-            ex = xa_expand_modules_if(forms, ifm)
+            ex = xa_expand_modules_if(xa_nt_desugar_forms(forms), ifm)
             pm = nth(1, xa_mod_find_privmeta(ex, None, None, None, None))
             return cons(xa_mod_enforce_privs(ex), (spm if (pm is None) else pm))
 
@@ -919,7 +919,7 @@ def xa_xao_iface_with_xme(forms0, extforms):
     )
     items0 = (head(extforms) if pairp(extforms) else None)
     _ok = xa_xao_chk_ifitems(items0)
-    items = xa_xao_drop_unit_items(items0, None)
+    items = xa_nte_items(items0)
     _t18 = xa_tref_chk_items_t18(items, None, None)
     ifm = xa_xif_pick_item_metas(items, None)
     return xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), al_bool((ifm is None)), True)

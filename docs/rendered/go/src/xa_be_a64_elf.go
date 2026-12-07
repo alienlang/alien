@@ -3518,7 +3518,18 @@ func xaBeA64PeepholeCoreSv(irList any, safeSlotMin any, hasJtblP any, callUseM a
 			nil,
 		)
 		ir2d := xaBeA64PeepStripDeadBlks(ir2)
-		ir3 := xaBeA64PeepDceRetarget(ir2d, nth(1, info), callUseM)
+		flagM2 := nth(
+			1,
+			xaBeA64PeepLabelInfoEx(
+				ir2d,
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+			),
+		)
+		ir3 := xaBeA64PeepDceRetarget(ir2d, flagM2, callUseM)
 		return xaBeA64PeepMvclrOpt(ir3, svM)
 	}
 }

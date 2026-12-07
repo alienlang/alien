@@ -1732,11 +1732,15 @@
          (fn-map (xa-be-x64-st-nhr-fn "nhr_map" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_b_map_get"))))
          (fn-ar (xa-be-x64-st-nhr-fn "nhr_ar" (list (xa-be-x64-st-nhr-ins 'l.arena.enter nil))))
          (fn-badcall (xa-be-x64-st-nhr-fn "nhr_badcall" (list (xa-be-x64-st-nhr-ins 'call "nhr_eq"))))
-         (m (xa-be-x64-compute-nhr-fns (list fn-pure fn-okcall fn-sbuf fn-eq fn-map fn-ar fn-badcall))))
+         ;; the raw-f64 reductions are non-collecting leaves; the in-place axpy may allocate a fresh vector
+         (fn-dot (xa-be-x64-st-nhr-fn "nhr_dot" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_b_f64_vec_dot_u")
+                                                      (xa-be-x64-st-nhr-ins 'call.rt "rt_b_f64_vec_sum_u"))))
+         (fn-axpy (xa-be-x64-st-nhr-fn "nhr_axpy" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_fbip_f64_vec_axpy_u"))))
+         (m (xa-be-x64-compute-nhr-fns (list fn-pure fn-okcall fn-sbuf fn-eq fn-map fn-ar fn-badcall fn-dot fn-axpy))))
     (if (and m (has m "nhr_pure") (has m "nhr_okcall")
              (not (has m "nhr_sbuf")) (not (has m "nhr_eq"))
              (not (has m "nhr_map")) (not (has m "nhr_ar"))
-             (not (has m "nhr_badcall")))
+             (not (has m "nhr_badcall")) (has m "nhr_dot") (not (has m "nhr_axpy")))
       t
       (error "x64 selftest: no-heap-regs hardening regression"))))
 

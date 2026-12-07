@@ -57,6 +57,7 @@ pub fn xan_run_self_test() -> Val {
     let p30 = xan_st_t18a_patterns();
     let pt18c = xan_st_t18c_borrows();
     let pt21 = xan_st_t21_dyn_refines();
+    let pt21a = xan_st_t21a_newtypes();
     let ok = if al_truthy(&(p1)) {
         if al_truthy(&(p2)) {
             if al_truthy(&(p3)) {
@@ -86,7 +87,11 @@ pub fn xan_run_self_test() -> Val {
                                                                                                             if al_truthy(&(p27)) {
                                                                                                                 if al_truthy(&(p28)) {
                                                                                                                     if al_truthy(&(p29)) {
-                                                                                                                        (if al_truthy(&(p30)) { (if al_truthy(&(pt18c)) { pt21 } else { None }) } else { None })
+                                                                                                                        if al_truthy(&(p30)) {
+                                                                                                                            (if al_truthy(&(pt18c)) { (if al_truthy(&(pt21)) { pt21a } else { None }) } else { None })
+                                                                                                                        } else {
+                                                                                                                            None
+                                                                                                                        }
                                                                                                                     } else {
                                                                                                                         None
                                                                                                                     }

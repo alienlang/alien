@@ -1080,6 +1080,8 @@
         ((and (equal hn "type") (fx>= flen 3)
               (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
          (xar-kt-render-type-alias-env f lvl env stbl))
+        ((xar-t21a-newtype-form-p f)
+         (xar-t21a-render-kt-decl f lvl env stbl))
         ((and (equal hn "defvar") (fx>= flen 2) (symbolp (cadr f)))
          (let ((vnm (xar-kt-sanitize-ident (str (cadr f)) (xar-env-kw env)))
                (vval (if (fx>= flen 3) (xar-kt-render-expr (car (cddr f)) env stbl) "null")))

@@ -413,8 +413,8 @@ func xatCheckP17b(cliBin any, comp any, td any) any {
 							cliBin("--verify", "--file", lpVok, "--json"),
 							"\"ok\":true"(
 								"\"stage\":\"verify\"",
-								"\"contracts\":1",
-								"\"theorems\":1",
+								"\"contracts\":1,",
+								"\"theorems\":1,",
 								"\"sorry\":0",
 								"\"lean_exit\":0",
 							),
@@ -4488,6 +4488,7 @@ func xatRunPhase21Body(dm any, cfg any, td any) any {
 					xatP21ThreadRun(dm, comp, evalBin, td),
 					xatP21FmtCliRun(alGet(cfg, "cli"), td),
 					xatP21DefmacroRun(dm, cfg, td),
+					xatT21aRun(cfg, td),
 					xatP21SeedCheck(bp1),
 				},
 			)

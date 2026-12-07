@@ -1898,7 +1898,7 @@ def xa_xao_t21_defs_links_types(defs, links, acc):
     else:
         return acc
 
-# Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+# Extracts the type-position worklist of one XIF1 metadata record `m` (a `__xa_newtype_meta` contributes its base type) for Pillar C validation and `t21` marker checks.
 def xa_xao_t21_meta_types(m):
     mh = string_downcase(str(head(m)))
     ml = xa_list_len(m)
@@ -1936,6 +1936,11 @@ def xa_xao_t21_meta_types(m):
         return xa_xao_t21_defs_links_types((nth(6, m) if (ml >= 7) else None), (nth(7, m) if (ml >= 8) else None), None)
     elif al_equal(mh, "__xa_tdef_meta"):
         return xa_xao_t21_defs_links_types(([nth(4, m)] if (ml >= 5) else None), (nth(5, m) if (ml >= 6) else None), None)
+    elif al_equal(mh, "__xa_newtype_meta"):
+        if (ml >= 5):
+            return [nth(4, m)]
+        else:
+            return None
     else:
         return None
 
@@ -2004,9 +2009,12 @@ def xa_xao_chk_meta_item_p(it, in_grp, grp_t21):
                                                                         (xa_tgx_valid_none_p(m) if al_equal(mh, "__xa_tgen_none") else None),
                                                                         lambda: al_or(
                                                                             (xa_trxu_valid_meta_p(m) if al_truthy(xa_trxu_meta_p(m)) else None),
-                                                                            lambda: (
-                                                                                al_equal(mh, "__xa_xif_feat") and
-                                                                                (al_equal(tail(m), ["t15"]) or (al_equal(tail(m), ["t18"]) or al_equal(tail(m), ["t21"])))
+                                                                            lambda: al_or(
+                                                                                (xa_nte_valid_meta_p(m) if al_equal(mh, "__xa_newtype_meta") else None),
+                                                                                lambda: (
+                                                                                    al_equal(mh, "__xa_xif_feat") and
+                                                                                    (al_equal(tail(m), ["t15"]) or (al_equal(tail(m), ["t18"]) or al_equal(tail(m), ["t21"])))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -2139,7 +2147,7 @@ def xa_xao_unpack_extforms(extforms):
         _ok1 = xa_xao_chk_extalist(head(extforms))
         raw_items = head(tail(extforms))
         _ok2 = xa_xao_chk_ifitems(raw_items)
-        items = xa_xao_drop_unit_items(raw_items, None)
+        items = xa_nte_items(raw_items)
         _t18 = xa_tref_chk_items_t18(items, None, None)
         return cons(head(extforms), items)
     else:
@@ -2282,7 +2290,7 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
 # !caps: (!jit !io !try)
 def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p, xme_p):
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    unit = (xa_mod_xao_privmeta(forms0) if al_truthy(xme_p) else cons(forms0, None))
+    unit = xa_nt_unit(forms0, xme_p)
     mforms = xa_expand_program_if(head(unit), ifm)
     privmap = xa_mod_unit_privmap(head(unit), ifm, tail(unit))
     _pchk = xa_check_pure_syntax(mforms)

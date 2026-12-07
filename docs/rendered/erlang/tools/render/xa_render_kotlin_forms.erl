@@ -2018,32 +2018,35 @@ xar_kt_render_top_form(F, Lvl, Env, Stbl, Annotate, Docmap, DocPfx, Idx) ->
                             (is_atom(al_car(al_cdr(F))) orelse
                                 (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
                             true -> xar_kt_render_type_alias_env(F, Lvl, Env, Stbl);
-                            false -> case ((Hn =:= "defvar") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                true -> Vnm = xar_kt_sanitize_ident(al_str(al_car(al_cdr(F))), xar_env_kw(Env)),
-                                Vval = case (Flen >= 3) of
-                                    true -> xar_kt_render_expr(al_car(al_cdr(al_cdr(F))), Env, Stbl);
-                                    false -> "null"
-                                end,
-                                (Pad ++ "var " ++ Vnm ++ " = " ++ Vval ++ "\n\n");
-                                false -> case (Hn =:= "export") of
-                                    true -> (Pad ++ "// export: " ++ xar_sanitize_comment(string_join(xar_export_names(al_cdr(F), nil), ", "), nil) ++ "\n\n");
-                                    false -> case (Hn =:= "extern-c") of
-                                        true -> xar_kt_indent_block(xar_render_extern_c(F, Env, "kotlin"), Pad);
-                                        false -> case (Hn =:= "export-c") of
-                                            true -> xar_kt_indent_block(xar_render_export_c(F, Env, "kotlin"), Pad);
-                                            false -> case (Hn =:= "import") of
-                                                true -> xar_kt_render_import(al_cdr(F), Lvl, Stbl);
-                                                false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                                    true -> Cpfx = case (DocPfx =:= "t:") of
-                                                        true -> ("m:" ++ al_str(Idx) ++ ":");
-                                                        false -> ""
-                                                    end,
-                                                    xar_kt_render_module_env(F, Lvl, Env, Stbl, Annotate, Docmap, Cpfx);
-                                                    false -> case al_truthy(xar_trait_form_p(F)) of
-                                                        true -> xar_kt_render_trait_env(F, Lvl, Env, Stbl);
-                                                        false -> case al_truthy(xar_impl_form_p(F)) of
-                                                            true -> xar_kt_render_impl_env(F, Lvl, Env, Stbl);
-                                                            false -> xar_kt_render_bare_top(F, Lvl, Idx, Env, Stbl)
+                            false -> case al_truthy(xar_t21a_newtype_form_p(F)) of
+                                true -> xar_t21a_render_kt_decl(F, Lvl, Env, Stbl);
+                                false -> case ((Hn =:= "defvar") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                    true -> Vnm = xar_kt_sanitize_ident(al_str(al_car(al_cdr(F))), xar_env_kw(Env)),
+                                    Vval = case (Flen >= 3) of
+                                        true -> xar_kt_render_expr(al_car(al_cdr(al_cdr(F))), Env, Stbl);
+                                        false -> "null"
+                                    end,
+                                    (Pad ++ "var " ++ Vnm ++ " = " ++ Vval ++ "\n\n");
+                                    false -> case (Hn =:= "export") of
+                                        true -> (Pad ++ "// export: " ++ xar_sanitize_comment(string_join(xar_export_names(al_cdr(F), nil), ", "), nil) ++ "\n\n");
+                                        false -> case (Hn =:= "extern-c") of
+                                            true -> xar_kt_indent_block(xar_render_extern_c(F, Env, "kotlin"), Pad);
+                                            false -> case (Hn =:= "export-c") of
+                                                true -> xar_kt_indent_block(xar_render_export_c(F, Env, "kotlin"), Pad);
+                                                false -> case (Hn =:= "import") of
+                                                    true -> xar_kt_render_import(al_cdr(F), Lvl, Stbl);
+                                                    false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                        true -> Cpfx = case (DocPfx =:= "t:") of
+                                                            true -> ("m:" ++ al_str(Idx) ++ ":");
+                                                            false -> ""
+                                                        end,
+                                                        xar_kt_render_module_env(F, Lvl, Env, Stbl, Annotate, Docmap, Cpfx);
+                                                        false -> case al_truthy(xar_trait_form_p(F)) of
+                                                            true -> xar_kt_render_trait_env(F, Lvl, Env, Stbl);
+                                                            false -> case al_truthy(xar_impl_form_p(F)) of
+                                                                true -> xar_kt_render_impl_env(F, Lvl, Env, Stbl);
+                                                                false -> xar_kt_render_bare_top(F, Lvl, Idx, Env, Stbl)
+                                                            end
                                                         end
                                                     end
                                                 end

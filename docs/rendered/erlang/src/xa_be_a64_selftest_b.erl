@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 42 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 43 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -73,6 +73,36 @@ xa_be_a64_parcopy_mixed_selftest() ->
 %% Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
 xa_be_a64_cmp0_tst_case(Tail) ->
     xa_be_a64_peephole(([[lbl, "cmp0_fn"], ['and-bm', 9, 10, 0, 0], ['cmp-i', 9, 0]] ++ Tail)).
+
+%% Regression: the forward pass drops label 34's repeated `cmp x9, x23` (its only edge already set those flags), so
+%% the backward pass must keep `lsl + cmp + b.le 34` unfused: a swapped `cmp-r-lsl` would invert what 34's reader sees.
+xa_be_a64_shcmp_reuse_selftest() ->
+    Out = xa_be_a64_peephole(
+        [
+            [lbl, "shcmp_reuse"],
+            ['ldur-x', 4, 19, 3],
+            [ubfm, 9, 4, 61, 60],
+            ['cmp-r', 9, 23],
+            [bcond, "le", 34],
+            [movn, 0, 63, 0],
+            [b, 44],
+            [lbl, 34],
+            ['cmp-r', 9, 23],
+            [bcond, "lt", 35],
+            [movn, 0, 31, 0],
+            [b, 44],
+            [lbl, 35],
+            [movz, 0, 8, 0],
+            [lbl, 44],
+            [ret]
+        ]
+    ),
+    case ((not al_truthy(xa_be_a64_ir_has_op_p(Out, 'cmp-r-lsl'))) andalso
+        al_truthy(xa_be_a64_ir_has_exact_op_p(Out, ['cmp-r', 9, 23])) andalso
+        al_truthy(xa_be_a64_ir_has_exact_op_p(Out, [bcond, "le", 34]))) of
+        true -> true;
+        false -> error(("a64 shifted-compare flag-reuse selftest failed: " ++ format_sexp(Out)))
+    end.
 
 %% Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
 %% carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
@@ -1480,6 +1510,7 @@ xa_be_a64_selftest() ->
         al_truthy(xa_be_a64_r2_codegen_selftest()) andalso
         al_truthy(xa_be_a64_r3_codegen_selftest()) andalso
         al_truthy(xa_be_a64_cmp0_tst_selftest()) andalso
+        al_truthy(xa_be_a64_shcmp_reuse_selftest()) andalso
         al_truthy(xa_be_a64_r12_selftest()) andalso
         al_null(al_car(BadChk)) andalso
         al_null(al_car(BadBig)) andalso
@@ -2714,11 +2745,20 @@ xa_be_a64_selftest_r4_perf_codegen_checks(Lmod, Cmod0, Fmap, Irs, IrArith, IrReg
                                                                                                                                                                                                                                                                                 true ->
                                                                                                                                                                                                                                                                                     case al_truthy(xa_be_a64_rt_nogc_p("rt_ffi_read_leb128_to")) of
                                                                                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                                                                                            ((not al_truthy(xa_be_a64_rt_nogc_p("rt_b_int"))) andalso
-                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_f64_to_int"))) andalso
-                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_string_to_number"))) andalso
-                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_string_ref"))) andalso
-                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_elt"))));
+                                                                                                                                                                                                                                                                                            case al_truthy(xa_be_a64_rt_nogc_p("rt_b_f64_vec_dot_u")) of
+                                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                                    case al_truthy(xa_be_a64_rt_nogc_p("rt_b_f64_vec_sum_u")) of
+                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                            ((not al_truthy(xa_be_a64_rt_nogc_p("rt_fbip_f64_vec_axpy_u"))) andalso
+                                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_int"))) andalso
+                                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_f64_to_int"))) andalso
+                                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_string_to_number"))) andalso
+                                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_string_ref"))) andalso
+                                                                                                                                                                                                                                                                                                                (not al_truthy(xa_be_a64_rt_nogc_p("rt_b_elt"))));
+                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                                            end;
                                                                                                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                                                                                                     end;
                                                                                                                                                                                                                                                                                 false -> nil

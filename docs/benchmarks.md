@@ -203,7 +203,7 @@ Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, 
 
 </details>
 
-> In the [six-language concurrency scorecard](../bench/acr/conc_bench/README.md) (`7061532c1`, 192-CPU Genoa), Alien leads **5/6** workloads at matched counts. It leads repeated-request `http_ka` (**603.1k req/s** vs C `596.1k` / Rust `447.1k`); on unique-request-ID `http_ka_varied`, it reaches **642.4k req/s** (**1.40x** Rust `459.8k`, **2.95x-5.57x** Erlang/Go/Node) and trails only C `epoll` (**668.5k req/s**) by 3.9%. The [Wave 12F protocol and scale scorecard](../bench/acr/proto_bench/README.md) (`d8a53c549`) covers TLS, gRPC, Raft, larger actor counts, and an Alien-only HTTP/3 showcase.
+> The separate [protocol and scale scorecard](../bench/acr/proto_bench/README.md) records 155 checksum-verified samples across ten default workloads, including fresh and resumed TLS 1.3, gRPC over TLS and h2c, Raft, up to 500,000 live actors, and an Alien-only HTTP/3 showcase. The `https-psk` rates include each language's native client.
 
 ---
 
@@ -394,6 +394,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
+  - In a separate [6M-row direct-on-disk Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln), packing the per-group price totals reduced Snappy PQ4 from **37.85 ms to 33.51 ms** (11.4% lower latency). These are medians of 20 interleaved process runs per build, pinned to CPUs 0–7. All five queries matched in every result cell and in scan statistics.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -403,11 +404,11 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite**:
-  - 60 FPS live captures comparing 1-line hot reload (`25.9 ms` iOS / `25.6 ms` Android vs `2.79 s` `swiftc` / `5.98 s` Android SDK), 10K scroll, and touch-to-frame latency.
+  - 60 FPS live captures comparing 1-line hot reload (`13.42 ms` iOS / `2.19 ms` edit-to-patch & `10.4 ms` over `adb` Android vs `3.12 s` `swiftc` / `10.50 s` Android SDK), 10K scroll (`284.3 us` iOS / `540.0 us` Android p50), and touch-to-frame latency (`106.8 us` iOS / `245.5 us` Android p50).
   - Raw timings: [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json).
   - Visuals & docs: [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**:
-  - `/json`, `/db`, `/queries?queries=20`, `/fortunes`, and `/updates?queries=20` across AlienWeb + AlienDB, Go, Bun, Node.js, and Python + SQLite.
+  - `/json` (`357.9k`), `/db` (`276.7k`), `/queries?queries=20` (`174.8k`), `/fortunes` (`215.4k`), and `/updates?queries=20` (`151.9k`, 1.33x Bun & Go medians) across AlienWeb + AlienDB, Go, Bun, Node.js, and Python + SQLite (highest medians on all 5 endpoints under ~120 host load; `/updates` ranges overlap with Bun and Go, see controlled interleaved A/B in README).
   - See [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
 - **AlienOS (IPC, Layer-0, Bare-Metal `/dev/kvm` Ring-0 & Multi-Domain MMU, K4 1,000-Domain Density & KVM Cold Boot)**:
   - **IPC & Layer-0**: Pinned IPC (`142.0 ns` vs Go `373.3 ns`, `2.63x`), 4-CPU fan-out (`10.10M` vs `6.81M` req/s, `1.48x`), supervised recovery (`3.65 us`), Layer-0 controls beating GCC `-O3` (`ring` `-9.1%`, `frame` `-4.6%`).
@@ -458,7 +459,7 @@ Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 7`, 5 interl
   - `sha256_64k` **1,449 MB/s** (`1.00x` OpenSSL `1,446`, `1.00x` Go `1,446`); `sha3_256_16k` **368 MB/s** (**1.17x** Go `314`, `0.85x` OpenSSL `434`); `sha512_64k` **643 MB/s** (`0.78x` OpenSSL `824`, `0.89x` Go `722`).
   - `aes128gcm_16k` **2,264 MB/s** (~5.2 GB/s single-pass VAES seal; `0.97x` Go `2,331`, `0.30x` OpenSSL `7,590`); `aes256gcm_16k` **1,964 MB/s** (`0.92x` Go `2,128`, `0.29x` OpenSSL `6,666`); `chacha20poly1305_16k` **1,188 MB/s** (`0.72x` OpenSSL `1,646`; Go stdlib skips).
   - Constant-time ECC (`x25519` **10,127 ops/s**, `ed25519_sign` **20,469 ops/s**, `p256_sign` **13,904 ops/s**) and AEAD continue hardening toward OpenSSL assembly.
-- **Security disclaimer (new & still hardening):** Alien's built-in cryptography stack is new and still hardening. It is internally verified with **1,870** public (**2,000** total) Lean 4 `0 sorry` proofs, **85,647** live OpenSSL differential checks, and two-level constant-time taint analysis (`make verify-crypto`), but it has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
+- **Security disclaimer (new & still hardening):** Alien's built-in cryptography stack is new and still hardening. It is internally verified with **2,006** public (**2,136** total; `1,870` / `2,000` in the pre-Wave-T21C Audit Scope v2.0 baseline) Lean 4 `0 sorry` proofs, **86,487** live OpenSSL differential checks, and two-level constant-time taint analysis (`make verify-crypto`), but it has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
 
 ---
 

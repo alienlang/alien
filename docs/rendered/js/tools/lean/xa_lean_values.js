@@ -3125,7 +3125,11 @@ function xalEmitStruct(srec, smap, dmap) {
   const pDef = (al_truthy(isRawI64) ? ("@[simp] def " + pLname + " : AVal -> AVal\n" + "  | AVal.rawStruct 0 " + xalLeanStr(tag) + " [" + xalJoin(wilds, ", ") + "] => aTrue\n" + "  | _ => AVal.nil\n") : (al_truthy(isRawF64) ? ("@[simp] def " + pLname + " : AVal -> AVal\n" + "  | AVal.rawStruct 1 " + xalLeanStr(tag) + " [" + xalJoin(wilds, ", ") + "] => aTrue\n" + "  | _ => AVal.nil\n") : ("@[simp] def " + pLname + " : AVal -> AVal\n" + "  | AVal.vec [" + xalJoin(patElems, ", ") + "] => aTrue\n" + "  | _ => AVal.nil\n")));
   const gpred = xalStructGuardPred(sn, srec);
   const fdefs = xalStructAccFns(sn, gpred, fields, ftypes, allowBig, tenvS, 1n, null);
-  return (sdef + mkDef + pDef + fdefs + "\n");
+  if (al_truthy(xalT21aNtSrecP(srec))) {
+    return (sdef + xalT21aEmitNtAval(srec, smap, dmap));
+  } else {
+    return (sdef + mkDef + pDef + fdefs + "\n");
+  }
 }
 
 /**

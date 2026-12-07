@@ -1089,27 +1089,21 @@ function xaBeX64SimdIntCmpgt(ety: unknown, st: unknown): unknown {
   return xaBeX64Emit([76n, "g", 0n, 11n], __th_4);
 }
 
-/** Emit scalar emulation for one SIMD lane (f32 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2. */
+/**
+ * Emit scalar emulation for one SIMD lane (f32, f64 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2; an op
+ * the lane type has no emulation for fails closed instead of falling into another op's sequence.
+ */
 export function xaBeX64SimdLaneStep(opstr: unknown, ety: unknown, off: unknown, tmp0: unknown, tmp1: unknown, tmp2: unknown, tx: unknown, t2: unknown, st: unknown): unknown {
   const dA = al_wrap((tmp0 + off));
   const dB = al_wrap((tmp1 + off));
   const dC = al_wrap((tmp2 + off));
-  if (al_equal(ety, "f64")) {
-    return st;
+  const fopc = xaBeX64SimdFltLaneOpc(opstr, ety);
+  if ((!(fopc === null))) {
+    return xaBeX64SimdFltLaneBinop(fopc, ety, dA, dB, tx, t2, st);
+  } else if (al_equal(ety, "f64")) {
+    throw new Error(("x64 SIMD: no f64 lane emulation for " + opstr));
   } else if (al_equal(ety, "f32")) {
-    if (al_equal(opstr, "v.add")) {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit([114n, tx, 5n, dA], __th_1);
-      const __th_3 = xaBeX64Emit([114n, t2, 5n, dB], __th_2);
-      const __th_4 = xaBeX64Emit([118n, tx, t2], __th_3);
-      return xaBeX64Emit([115n, 5n, dA, tx], __th_4);
-    } else if (al_equal(opstr, "v.mul")) {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit([114n, tx, 5n, dA], __th_1);
-      const __th_3 = xaBeX64Emit([114n, t2, 5n, dB], __th_2);
-      const __th_4 = xaBeX64Emit([119n, tx, t2], __th_3);
-      return xaBeX64Emit([115n, 5n, dA, tx], __th_4);
-    } else if (al_equal(opstr, "v.fma")) {
+    if (al_equal(opstr, "v.fma")) {
       const __th_1 = st;
       const __th_2 = xaBeX64Emit([114n, tx, 5n, dA], __th_1);
       const __th_3 = xaBeX64Emit([114n, t2, 5n, dB], __th_2);
@@ -1121,7 +1115,7 @@ export function xaBeX64SimdLaneStep(opstr: unknown, ety: unknown, off: unknown, 
       const __th_9 = xaBeX64Emit([86n, tx, t2], __th_8);
       const __th_10 = xaBeX64Emit([117n, tx, tx], __th_9);
       return xaBeX64Emit([115n, 5n, dA, tx], __th_10);
-    } else {
+    } else if ((al_equal(opstr, "v.cmpeq") || al_equal(opstr, "v.cmpgt"))) {
       const lfR = xaBeX64NewLbl(".Lvf32cf_", st);
       const lf = head(lfR);
       const ldnR = xaBeX64NewLbl(".Lvf32cd_", tail(lfR));
@@ -1150,6 +1144,8 @@ export function xaBeX64SimdLaneStep(opstr: unknown, ety: unknown, off: unknown, 
       const __th_5 = xaBeX64Emit([4n, 11n, 0n], __th_4);
       const __th_6 = xaBeX64Emit([0n, ldn], __th_5);
       return xaBeX64Emit([136n, 5n, dA, 11n], __th_6);
+    } else {
+      throw new Error(("x64 SIMD: no f32 lane emulation for " + opstr));
     }
   } else {
     const ldIns = (al_equal(ety, "i8") ? 38n : (al_equal(ety, "i32") ? 135n : 2n));
@@ -1177,7 +1173,7 @@ export function xaBeX64SimdLaneStep(opstr: unknown, ety: unknown, off: unknown, 
         })()
         : xaBeX64Emit([ldIns, 11n, 5n, dB], s1)
     );
-    const s3 = (al_equal(opstr, "v.add") ? xaBeX64Emit([23n, 0n, 11n], s2) : (al_equal(opstr, "v.mul") ? xaBeX64Emit([37n, 0n, 11n], s2) : (al_equal(opstr, "v.fma") ? (() => {
+    const s3 = (al_equal(opstr, "v.add") ? xaBeX64Emit([23n, 0n, 11n], s2) : (al_equal(opstr, "v.sub") ? xaBeX64Emit([24n, 0n, 11n], s2) : (al_equal(opstr, "v.mul") ? xaBeX64Emit([37n, 0n, 11n], s2) : (al_equal(opstr, "v.fma") ? (() => {
       const s3a = xaBeX64Emit([37n, 0n, 11n], s2);
       if (al_equal(ety, "i16")) {
         const __th_1 = s3a;
@@ -1191,13 +1187,13 @@ export function xaBeX64SimdLaneStep(opstr: unknown, ety: unknown, off: unknown, 
         const __th_2 = xaBeX64Emit([ldIns, 11n, 5n, dC], __th_1);
         return xaBeX64Emit([23n, 0n, 11n], __th_2);
       }
-    })() : (al_equal(opstr, "v.cmpgt") ? xaBeX64SimdIntCmpgt(ety, s2) : ((al_equal(opstr, "v.min") || al_equal(opstr, "v.max")) ? xaBeX64SimdIntMinmax(opstr, ety, s2) : (() => {
+    })() : (al_equal(opstr, "v.cmpgt") ? xaBeX64SimdIntCmpgt(ety, s2) : ((al_equal(opstr, "v.min") || al_equal(opstr, "v.max")) ? xaBeX64SimdIntMinmax(opstr, ety, s2) : (al_equal(opstr, "v.cmpeq") ? (() => {
       const __th_1 = s2;
       const __th_2 = xaBeX64Emit([22n, 0n, 11n], __th_1);
       const __th_3 = xaBeX64Emit([4n, 0n, 0n], __th_2);
       const __th_4 = xaBeX64Emit([4n, 11n, -1n], __th_3);
       return xaBeX64Emit([76n, "e", 0n, 11n], __th_4);
-    })())))));
+    })() : (() => { throw new Error(("x64 SIMD: no integer lane emulation for " + opstr)); })())))))));
     if (al_equal(ety, "i8")) {
       return xaBeX64Emit([39n, 5n, dA, 0n], s3);
     } else if (al_equal(ety, "i16")) {

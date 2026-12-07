@@ -506,13 +506,15 @@ function xalT15Impl2P(f) {
   );
 }
 
-/** `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker. */
+/** `xal-xif-valid-meta-p` arm for Wave-T15/T18/T21 heads: meta2 records, newtype metadata, and the feature marker. */
 /** @param {string} h @param {string} m @returns {boolean} */
 function xalXifValidMeta2P(h, m, f) {
   if (al_equal(h, "__xa_trait_meta2")) {
     return (al_truthy(stringEqAt(m, 0n, "(__xa_trait_meta2 ")) ? xalT15Trait2P(f) : null);
   } else if (al_equal(h, "__xa_impl_meta2")) {
     return (al_truthy(stringEqAt(m, 0n, "(__xa_impl_meta2 ")) ? xalT15Impl2P(f) : null);
+  } else if (al_equal(h, "__xa_newtype_meta")) {
+    return xalT21aMetaP(m, f);
   } else if (al_equal(h, "__xa_xif_feat")) {
     return xalT18FeatMarkerP(m);
   } else {

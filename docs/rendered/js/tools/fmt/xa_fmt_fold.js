@@ -1124,6 +1124,10 @@ function xafCollectScopeDefs(items, topdefs, mcnts) {
         const sn = xafTypeHdrName(hdrNd);
         const t2 = ((sn === null) ? topdefs : xafAddStructFormDefs(sn, hdrNd, tail(tail(xs)), topdefs));
         return xafCollectScopeDefs(tail(items), t2, mcnts);
+      } else if ((al_equal(hn, "newtype") && pairp(tail(xs)))) {
+        const sn = xafTypeHdrName(xafItemNode(head(tail(xs))));
+        const t2 = ((sn === null) ? topdefs : xafT21aAddNewtypeDefs(sn, tail(tail(xs)), topdefs));
+        return xafCollectScopeDefs(tail(items), t2, mcnts);
       } else if ((al_equal(hn, "data") && pairp(tail(xs)))) {
         const dn = xafTypeHdrName(xafItemNode(head(tail(xs))));
         const t1 = ((dn === null) ? topdefs : mapPut(mapPut(topdefs, dn, true), (dn + "-p"), true));
@@ -1169,7 +1173,6 @@ function xafMacrosExportsList() {
     "and-let*",
     "let-result",
     "let-some",
-    "newtype",
     "do-with"
   ];
 }
@@ -4384,6 +4387,18 @@ function xafXformNodeInner(nd, bound, flags) {
                   return [null, nd];
                 } else {
                   return xafXformDataForm(nd, items, bound, flags);
+                }
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 110n:
+            {
+              if (al_equal(hn, "newtype")) {
+                if (al_truthy(xafDeclShadowedP(hn, bound))) {
+                  return [null, nd];
+                } else {
+                  return xafT21aXformNewtype(nd, items, bound, flags);
                 }
               } else {
                 return xafXformCallDefault(nd, items, bound, flags);

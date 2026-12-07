@@ -512,12 +512,14 @@ func xalT15Impl2P(f any) bool {
 		}()))
 }
 
-// `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
+// `xal-xif-valid-meta-p` arm for Wave-T15/T18/T21 heads: meta2 records, newtype metadata, and the feature marker.
 func xalXifValidMeta2P(h string, m string, f any) bool {
 	if alEqual(h, "__xa_trait_meta2") {
 		return (alTruthy(stringEqAt(m, 0, "(__xa_trait_meta2 ")) && alTruthy(xalT15Trait2P(f)))
 	} else if alEqual(h, "__xa_impl_meta2") {
 		return (alTruthy(stringEqAt(m, 0, "(__xa_impl_meta2 ")) && alTruthy(xalT15Impl2P(f)))
+	} else if alEqual(h, "__xa_newtype_meta") {
+		return xalT21aMetaP(m, f)
 	} else if alEqual(h, "__xa_xif_feat") {
 		return xalT18FeatMarkerP(m)
 	} else {

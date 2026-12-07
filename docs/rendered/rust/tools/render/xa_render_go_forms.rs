@@ -1487,10 +1487,14 @@ pub fn xar_go_render_top_form(f: Val, env: Val, stbl: Val, annotate: Val, docmap
             (flen >= 2) &&
             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
             xar_go_render_data_env(f, env, stbl)
-        } else if ((hn == "type") &&
+        } else if (((hn == "type") || (hn == "newtype")) &&
             (flen >= 3) &&
             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
-            xar_go_render_type_alias_env(f, env, stbl)
+            if (hn == "newtype") {
+                xar_t21a_render_go_decl(f, env, stbl)
+            } else {
+                xar_go_render_type_alias_env(f, env, stbl)
+            }
         } else if ((hn == "defvar") && (flen >= 2) && symbolp(head(tail(f)))) {
             let vnm = xar_go_sanitize_ident(head(tail(f)).to_string(), xar_env_kw(env));
             let vval = (if (flen >= 3) { xar_go_render_expr(head(tail(tail(f))), env, stbl) } else { "nil" });

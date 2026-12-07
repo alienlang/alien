@@ -2123,7 +2123,8 @@ export function xaeModRawStructFields(r2: unknown, tpset: unknown, typmap: unkno
     } else if ((symbolp(head(f0)) &&
       pairp(tail(f0)) &&
       (tail(tail(f0)) === null) &&
-      al_truthy(xaeModFieldTexprP(head(tail(f0)), tpset, typmap)))) {
+      (al_truthy(xaeT21aNtbaseP(head(tail(f0)))) ||
+        al_truthy(xaeModFieldTexprP(head(tail(f0)), tpset, typmap))))) {
       return [f0];
     } else {
       return f0;
@@ -2910,11 +2911,13 @@ export function xaeModRwType(texpr: unknown, tpset: unknown, env: unknown): unkn
     return null;
   } else if (symbolp(texpr)) {
     const s = al_str(texpr);
-    if (((al_len(s) > 0n) && (al_at(s, 0n) === 33n))) {
-      return texpr;
+    if (((al_len(s) > 0n) && ((al_at(s, 0n) === 33n) || (al_at(s, 0n) === 38n)))) {
+      return xaeT21aModRwQualSym(texpr, tpset, env);
     } else {
       return xaeModRwSym(texpr, tpset, true, env);
     }
+  } else if (al_truthy(xaeT21aNtbaseP(texpr))) {
+    return [xaeT21aNtbaseTag, xaeModRwType(head(tail(texpr)), tpset, env)];
   } else if (al_truthy(xaeT12QuoteTypeP(texpr))) {
     return texpr;
   } else if (al_truthy(xaeT18bDynFormP(texpr))) {

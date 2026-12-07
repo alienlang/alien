@@ -1555,6 +1555,7 @@ func xaoThreadBadHeadP(hn string) bool {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
+		alEqual(hn, "newtype") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
@@ -1971,6 +1972,7 @@ func xaoCheckThreadTop(forms any, macros any) any {
 				if (alEqual(hn, "struct") ||
 					alEqual(hn, "defstruct") ||
 					alEqual(hn, "data") ||
+					alEqual(hn, "newtype") ||
 					alEqual(hn, "type") ||
 					alEqual(hn, "import") ||
 					alEqual(hn, "export")) {
@@ -2084,6 +2086,7 @@ func xaoMacroReservedP(s any) bool {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
+		alEqual(hn, "newtype") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||

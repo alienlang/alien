@@ -717,66 +717,74 @@ xa_mpat_tt_eval(Rt, V, Stbl, Gid, Kstk) ->
                 is_atom(al_car(Rt)) andalso
                 al_truthy(xa_trdyn_name_p(string:lowercase(al_str(al_car(Rt)))))) of
                 true -> xa_trdyn_pat_untestable(string:lowercase(al_str(al_car(Rt))));
-                false -> case is_atom(Rt) of
-                    true -> R = xa_mpat_tt_name(Rt, V, Stbl, Gid),
-                    xa_mpat_tt_cont(al_car(R), Stbl, al_cdr(R), Kstk);
-                    false -> case ((is_list(Rt) andalso Rt =/= []) andalso is_atom(al_car(Rt)) andalso (not al_null(al_car(Rt)))) of
-                        true -> Hs = string:lowercase(al_str(al_car(Rt))),
-                        case (Hs =:= "quote") of
-                            true -> xa_mpat_tt_cont(xa_sym_guard_ast(V, xa_sym_type_quote_name(Rt)), Stbl, Gid, Kstk);
-                            false -> case (Hs =:= "or") of
-                                true -> case al_null(al_cdr(Rt)) of
-                                    true -> xa_mpat_tt_cont(nil, Stbl, Gid, Kstk);
-                                    false -> xa_mpat_tt_eval(al_nth(1, Rt), V, Stbl, Gid, al_cons(["or", nil, al_cdr(al_cdr(Rt)), V], Kstk))
-                                end;
-                                false -> case (Hs =:= "?") of
-                                    true -> case al_pairp(al_cdr(Rt)) of
-                                        true -> xa_mpat_tt_eval(al_nth(1, Rt), V, Stbl, Gid, al_cons(["opt", V], Kstk));
-                                        false -> xa_mpat_untestable(Rt)
+                false -> case (not al_null(xa_nt_step_name(Rt, Stbl))) of
+                    true -> xa_mpat_tt_cont(
+                        xa_nt_rep_test(V, al_car(xa_nt_rep(xa_nt_step_name(Rt, Stbl), Stbl)), Stbl),
+                        Stbl,
+                        Gid,
+                        Kstk
+                    );
+                    false -> case is_atom(Rt) of
+                        true -> R = xa_mpat_tt_name(Rt, V, Stbl, Gid),
+                        xa_mpat_tt_cont(al_car(R), Stbl, al_cdr(R), Kstk);
+                        false -> case ((is_list(Rt) andalso Rt =/= []) andalso is_atom(al_car(Rt)) andalso (not al_null(al_car(Rt)))) of
+                            true -> Hs = string:lowercase(al_str(al_car(Rt))),
+                            case (Hs =:= "quote") of
+                                true -> xa_mpat_tt_cont(xa_sym_guard_ast(V, xa_sym_type_quote_name(Rt)), Stbl, Gid, Kstk);
+                                false -> case (Hs =:= "or") of
+                                    true -> case al_null(al_cdr(Rt)) of
+                                        true -> xa_mpat_tt_cont(nil, Stbl, Gid, Kstk);
+                                        false -> xa_mpat_tt_eval(al_nth(1, Rt), V, Stbl, Gid, al_cons(["or", nil, al_cdr(al_cdr(Rt)), V], Kstk))
                                     end;
-                                    false -> case al_truthy(xa_rec_type_p(Rt)) of
-                                        true -> xa_mpat_tt_rec_start(Rt, V, Stbl, Gid, Kstk);
-                                        false -> case (Hs =:= "__xa_refined") of
-                                            true -> xa_mpat_tt_eval(al_nth(1, Rt), V, Stbl, Gid, Kstk);
-                                            false -> case ((Hs =:= "struct") andalso
-                                                al_pairp(al_cdr(Rt)) andalso
-                                                is_atom(al_nth(1, Rt)) andalso
-                                                al_null(al_cdr(al_cdr(Rt)))) of
+                                    false -> case (Hs =:= "?") of
+                                        true -> case al_pairp(al_cdr(Rt)) of
+                                            true -> xa_mpat_tt_eval(al_nth(1, Rt), V, Stbl, Gid, al_cons(["opt", V], Kstk));
+                                            false -> xa_mpat_untestable(Rt)
+                                        end;
+                                        false -> case al_truthy(xa_rec_type_p(Rt)) of
+                                            true -> xa_mpat_tt_rec_start(Rt, V, Stbl, Gid, Kstk);
+                                            false -> case (Hs =:= "__xa_refined") of
                                                 true -> xa_mpat_tt_eval(al_nth(1, Rt), V, Stbl, Gid, Kstk);
-                                                false -> case (not al_null(xa_vecn_parse(Rt))) of
-                                                    true -> Vk = al_nth(0, xa_vecn_parse(Rt)),
-                                                    xa_mpat_tt_cont(
-                                                        case (Vk =:= "vec") of
-                                                            true -> ['__xa_b_vecp', V];
-                                                            false -> xa_mpat_tt_prim(Vk, V)
-                                                        end,
-                                                        Stbl,
-                                                        Gid,
-                                                        Kstk
-                                                    );
-                                                    false -> case al_truthy(xa_type_is_unique_p(Rt)) of
-                                                        true -> xa_mpat_tt_eval(al_sym(xa_type_unique_base(Rt)), V, Stbl, Gid, Kstk);
-                                                        false -> case al_truthy(xa_mpat_refine_form_p(Rt)) of
-                                                            true -> xa_mpat_tt_eval(al_car(Rt), V, Stbl, Gid, Kstk);
-                                                            false -> case al_truthy(xa_str_in(
-                                                                Hs,
-                                                                "vec",
-                                                                "vector",
-                                                                "list",
-                                                                "map",
-                                                                "pvec",
-                                                                "pair",
-                                                                "tuple",
-                                                                "pid",
-                                                                "future",
-                                                                "fn",
-                                                                "function"
-                                                            )) of
-                                                                true -> xa_mpat_tt_cont(xa_mpat_tt_prim(Hs, V), Stbl, Gid, Kstk);
-                                                                false -> Nom = xa_mpat_tt_nominal(Hs, V, Stbl, Gid),
-                                                                case (Nom =:= nil orelse Nom =:= []) of
-                                                                    true -> xa_mpat_untestable(Rt);
-                                                                    false -> xa_mpat_tt_cont(al_car(Nom), Stbl, al_cdr(Nom), Kstk)
+                                                false -> case ((Hs =:= "struct") andalso
+                                                    al_pairp(al_cdr(Rt)) andalso
+                                                    is_atom(al_nth(1, Rt)) andalso
+                                                    al_null(al_cdr(al_cdr(Rt)))) of
+                                                    true -> xa_mpat_tt_eval(al_nth(1, Rt), V, Stbl, Gid, Kstk);
+                                                    false -> case (not al_null(xa_vecn_parse(Rt))) of
+                                                        true -> Vk = al_nth(0, xa_vecn_parse(Rt)),
+                                                        xa_mpat_tt_cont(
+                                                            case (Vk =:= "vec") of
+                                                                true -> ['__xa_b_vecp', V];
+                                                                false -> xa_mpat_tt_prim(Vk, V)
+                                                            end,
+                                                            Stbl,
+                                                            Gid,
+                                                            Kstk
+                                                        );
+                                                        false -> case al_truthy(xa_type_is_unique_p(Rt)) of
+                                                            true -> xa_mpat_tt_eval(al_sym(xa_type_unique_base(Rt)), V, Stbl, Gid, Kstk);
+                                                            false -> case al_truthy(xa_mpat_refine_form_p(Rt)) of
+                                                                true -> xa_mpat_tt_eval(al_car(Rt), V, Stbl, Gid, Kstk);
+                                                                false -> case al_truthy(xa_str_in(
+                                                                    Hs,
+                                                                    "vec",
+                                                                    "vector",
+                                                                    "list",
+                                                                    "map",
+                                                                    "pvec",
+                                                                    "pair",
+                                                                    "tuple",
+                                                                    "pid",
+                                                                    "future",
+                                                                    "fn",
+                                                                    "function"
+                                                                )) of
+                                                                    true -> xa_mpat_tt_cont(xa_mpat_tt_prim(Hs, V), Stbl, Gid, Kstk);
+                                                                    false -> Nom = xa_mpat_tt_nominal(Hs, V, Stbl, Gid),
+                                                                    case (Nom =:= nil orelse Nom =:= []) of
+                                                                        true -> xa_mpat_untestable(Rt);
+                                                                        false -> xa_mpat_tt_cont(al_car(Nom), Stbl, al_cdr(Nom), Kstk)
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -786,9 +794,9 @@ xa_mpat_tt_eval(Rt, V, Stbl, Gid, Kstk) ->
                                         end
                                     end
                                 end
-                            end
-                        end;
-                        false -> xa_mpat_untestable(Rt)
+                            end;
+                            false -> xa_mpat_untestable(Rt)
+                        end
                     end
                 end
             end

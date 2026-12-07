@@ -1800,8 +1800,9 @@
                                                      " erl=" (str erl-ok) ":" erlc-err
                                                      " cmp=" (str cmp-ok) " sh=" (str sh-ok)))))
                                    (ok-t15 (xar-t15-test-run td))
-                                   (ok-t18b (xar-t18b-test-run td)))
-                              (and ok-orig ok-t15 ok-t18b)))))))))
+                                   (ok-t18b (xar-t18b-test-run td))
+                                   (ok-t21a (xar-t21a-test-run td)))
+                              (and ok-orig ok-t15 ok-t18b ok-t21a)))))))))
 
 ;; R4-10: match or-patterns with bindings (py/js/ts/rust + expr + guarded), nested cons-patterns, Rust non-ADT fallback.
 (def xar-st-r4-10-match (td) (!io !fs !exec)

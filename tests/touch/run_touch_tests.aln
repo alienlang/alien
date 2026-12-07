@@ -597,6 +597,9 @@
       "tests/touch/test_aot_arm64_minimal.aln"
       "tests/touch/test_r80_arm64_m4_fuzz.aln"
       "tests/touch/test_touch_mvc.aln"
+      "tests/touch/test_touch_mvc_sync.aln"
+      "tests/touch/test_touch_offline_sync.aln"
+      "tests/touch/test_touch_bench_charts.aln"
       "tests/touch/ui_v1_native_fixture.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/r15_textfield.aln"
@@ -938,6 +941,41 @@
                    1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 f6)))))))))
 
+
+;; Compile and run a pure/host AlienTouch regression with explicit capability flags and exact final return value check.
+(def- alien-regress-checked ((dir str) (label str) (name str) (caps str) (want-ret str)) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (cat dir "/" name))
+         (cr (sh/exec-cmd (list "build/alien" "--strict-types" "--caps" caps "--lib-dir" "lib"
+                                "--file" (cat "tests/touch/" name ".aln") "--bin" bin) "")))
+    (if (not (= (at cr 0) 0))
+      (progn
+        (print-err (cat "[FAIL] " label ": compile failed (rc=" (str (at cr 0)) ")"))
+        (print-err (at cr 2))
+        1)
+      (let* ((rr (sh/exec-cmd (list bin "--call" "main") ""))
+             (out (s/trim (at rr 1)))
+             (lines (s/split-lines out))
+             (last (if (null lines) "" (s/trim (car (reverse lines)))))
+             (bad (or (not (= (at rr 0) 0))
+                      (s/contains out "[FAIL]")
+                      (not (equal last want-ret)))))
+        (if bad
+          (progn
+            (print-err (cat "[FAIL] " label ": rc=" (str (at rr 0)) " ret=" last " (expected " want-ret ")"))
+            (print-err (cat out "
+" (at rr 2)))
+            1)
+          (progn
+            (print (cat "[PASS] " label))
+            0))))))
+
+;; Run MVC offline-sync and benchmark-chart AlienTouch suites with exact capability and return-value checks.
+(def- mvc-sync-and-charts-suite ((r48 str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a (alien-regress-checked r48 "AlienMVC mobile sync (touch.mvc)" "test_touch_mvc_sync" "io,fs,fs-ro,actors,try" "42"))
+         (b (alien-regress-checked r48 "AlienTouch offline sync (touch.offline_sync)" "test_touch_offline_sync" "fs-ro,io,try" "0"))
+         (c (alien-regress-checked r48 "AlienTouch benchmark chart renderer" "test_touch_bench_charts" "fs,fs-ro,io,exec,actors,try" "0")))
+    (+ a (+ b c))))
+
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
@@ -1011,8 +1049,9 @@
                 (list "build/alien-run" "--no-cache"
                       "tests/touch/test_aot_arm64_minimal.aln"
                       (cat root "/aot_arm64"))))
-         ;; AlienMVC for Mobile pure core & declarative view macro verification.
-         (f25 (alien-regress r48 "AlienMVC for Mobile seams (touch.mvc)" "test_touch_mvc"))
+         ;; AlienMVC for Mobile pure core, offline-sync & chart renderer verification.
+         (f25 (+ (alien-regress r48 "AlienMVC for Mobile seams (touch.mvc)" "test_touch_mvc")
+                 (mvc-sync-and-charts-suite r48)))
          ;; Differential hot-reload rollback, schema-reset, Valgrind & release symbol gate.
          (f26 (diff-reload-suite r15))
          ;; R101: direct ARM64 AOT zero divisors trap AM_ERR_DIV_ZERO and out-of-range literal products stay checked.
