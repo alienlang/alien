@@ -69,12 +69,13 @@ pub mod acr_raft {
         RaftNodeState { id, term, role, voted_for, log, last_index, last_term, commit_index, last_applied, snapshot_index, snapshot_term, snapshot_kv, kv, next_index, match_index, alive }
     }
 
-    /// Typed result payload returned to a client for one correlated request reference.
+    /// Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted).
     #[derive(Debug, Clone, PartialEq)]
     pub enum RaftResult {
         ResBool(bool),
         ResVal(Option<String>),
         ResNotLeader(i64),
+        ResNotReady,
         ResLeader(i64),
         ResState(Option<RaftNodeState>),
         ResVoters(Vec<i64>),
@@ -1911,13 +1912,7 @@ pub mod acr_raft {
             match req {
                 acr_raft::RaftClientReq::ClientWrite(cmd) => {
                     if (!al_truthy(&(raft_read_ready(st)))) {
-                        send(
-                            reply_to,
-                            acr_raft::RaftReplyControl::RaftReply(
-                                ref_,
-                                acr_raft::RaftResult::ResNotLeader(raftnodestate_id(st))
-                            )
-                        );
+                        send(reply_to, acr_raft::RaftReplyControl::RaftReply(ref_, acr_raft::RaftResult::ResNotReady));
                         rt
                     } else if al_truthy(&(config_cmd_p(cmd))) {
                         handle_config_write(rt, reply_to, ref_, cmd)
@@ -3006,8 +3001,8 @@ pub mod acr_raft {
         }
     }
 
-    /// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
-    /// untargeted calls retry redirects while budget remains.
+    /// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
+    /// remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
     // local
     // !caps: !actors
     fn client_call(cluster: RaftCluster, target: i64, req: RaftClientReq, budget: i64) -> Option<RaftResult> {
@@ -3023,11 +3018,13 @@ pub mod acr_raft {
             let res = await_reply(ref__2, budget);
             if res.is_none() {
                 None
-            } else if ((target < 0) &&
-                (budget > 20) &&
+            } else if ((budget > 20) &&
                 al_truthy(&({
                     match res {
                         acr_raft::RaftResult::ResNotLeader(_) => {
+                            (target < 0)
+                        }
+                        acr_raft::RaftResult::ResNotReady => {
                             true
                         }
                         _ => {
