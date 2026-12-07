@@ -638,12 +638,6 @@
          (checked-vector (recover m u (f64-vec-make (fx* 12 (len (structmodel-members m))) 0.0) 0))
          (r/Err "struct: invalid displacement vector")))))
 
-  ;; Rejects non-positive or roundoff-sized energy pivots relative to their original DOF diagonal.
-  (def- healthy-pivots? ((a &f64-vec) (l &f64-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let* ((j (fx* i (fx+ n 1))) (d (f64-vec-ref l j)) (ref (f64-vec-ref a j)))
-        (and (f64> d (f64* 1.0e-7 (f64sqrt ref))) (healthy-pivots? a l (fx+ i 1) n)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Left-looking row Cholesky, bit-identical to exp.linalg_decomp chol on an n-by-n operator: the same
   ;; validation order and messages, the same 32-lane panel width for every f64-vec-dot and the same
@@ -766,7 +760,122 @@
   (def- chol-pack ((rows (vec f64-vec)) (dst !f64-vec) (r i64) (n i64)) -> f64-vec
     (if (fx>= r n) dst (chol-pack rows (lc/copy-f64-into (at rows r) 0 dst (fx* r n) 0 (fx+ r 1)) (fx+ r 1) n)))
 
-  ;; Validates and factors a row-major n-by-n operator exactly as (ld/chol (lc/make-matrix n n k)) does.
+  ;; ---------------------------------------------------------------------------
+  ;; Two-pass normalized inverse iteration, the well-posedness bound every accepted factor must meet. Rows of the
+  ;; first 32-lane panel run blocked scalar sweeps over the packed factor; each later row takes one panel-wide SIMD
+  ;; dot or saxpy over its factored row, which is panel(i, n) lanes wide and zero past lane i.
+  ;; ---------------------------------------------------------------------------
+
+  ;; One LINPACK greedy step: e_i = +-1 opposes the sign of s, so |w_i| = (sqrt(K_ii) + |s|) / L_ii. A pivot of at
+  ;; most 1e-7 * sqrt(K_ii), a roundoff-sized energy, yields NaN instead.
+  (def- greedy ((s f64) (b f64) (d f64)) -> f64
+    (if (f64> d (f64* 1.0e-7 b)) (f64/ (if (f64< s 0.0) (f64- b s) (f64- 0.0 (f64+ b s))) d) (f64/ 0.0 0.0)))
+
+  ;; Greedy-sign forward substitution L*w = D^(1/2)*e over rows [i, end), three rows per sweep so each w_j load
+  ;; feeds three dot products; the result is bit-identical to one dot-row per row.
+  (def- forward ((a &f64-vec) (l &f64-vec) (w !f64-vec) (i i64) (end i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 3) end) (let* ((p (fx* i n)) (q (fx+ p n))) (forward3 a l w i end n p q (fx+ q n) 0 0.0 0.0 0.0)))
+      ((fx< i end)
+       (let ((p (fx* i n)))
+         (forward a l (f64-vec-set w i (greedy (dot-row l w p 0 i 0.0) (f64sqrt (f64-vec-ref a (fx+ p i)))
+                                         (f64-vec-ref l (fx+ p i))))
+           (fx+ i 1) end n)))
+      (t w)))
+
+  ;; Dots rows i..i+2 (offsets p0..p2) with w[0..i), then takes their three greedy steps in row order.
+  (def- forward3 ((a &f64-vec) (l &f64-vec) (w !f64-vec) (i i64) (end i64) (n i64) (p0 i64) (p1 i64) (p2 i64)
+                  (j i64) (s0 f64) (s1 f64) (s2 f64)) -> !f64-vec
+    (if (fx>= j i)
+      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2))
+             (x0 (greedy s0 (f64sqrt (f64-vec-ref a (fx+ p0 i))) (f64-vec-ref l (fx+ p0 i))))
+             (x1 (greedy (f64+ s1 (f64* (f64-vec-ref l (fx+ p1 i)) x0)) (f64sqrt (f64-vec-ref a (fx+ p1 i1)))
+                   (f64-vec-ref l (fx+ p1 i1))))
+             (x2 (greedy (f64+ (f64+ s2 (f64* (f64-vec-ref l (fx+ p2 i)) x0)) (f64* (f64-vec-ref l (fx+ p2 i1)) x1))
+                   (f64sqrt (f64-vec-ref a (fx+ p2 i2))) (f64-vec-ref l (fx+ p2 i2)))))
+        (forward a l (f64-vec-set (f64-vec-set (f64-vec-set w i x0) i1 x1) i2 x2) (fx+ i 3) end n))
+      (let ((v (f64-vec-ref w j)))
+        (forward3 a l w i end n p0 p1 p2 (fx+ j 1) (f64+ s0 (f64* (f64-vec-ref l (fx+ p0 j)) v))
+          (f64+ s1 (f64* (f64-vec-ref l (fx+ p1 j)) v)) (f64+ s2 (f64* (f64-vec-ref l (fx+ p2 j)) v))))))
+
+  ;; Row-major saxpy z[j..m) -= L[row p, j] * t, reading the factor row contiguously.
+  (def- back-axpy ((l &f64-vec) (z !f64-vec) (p i64) (j i64) (m i64) (t f64)) -> !f64-vec
+    (if (fx>= j m) z
+      (back-axpy l (f64-vec-set z j (f64- (f64-vec-ref z j) (f64* (f64-vec-ref l (fx+ p j)) t))) p (fx+ j 1) m t)))
+
+  ;; Four row-major saxpys in one sweep over z[j..m), subtracting rows p0..p3 in solve order.
+  (def- back-axpy4 ((l &f64-vec) (z !f64-vec) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (j i64) (m i64)
+                    (t0 f64) (t1 f64) (t2 f64) (t3 f64)) -> !f64-vec
+    (if (fx>= j m) z
+      (back-axpy4 l (f64-vec-set z j (f64- (f64- (f64- (f64- (f64-vec-ref z j) (f64* (f64-vec-ref l (fx+ p0 j)) t0))
+                                                     (f64* (f64-vec-ref l (fx+ p1 j)) t1))
+                                               (f64* (f64-vec-ref l (fx+ p2 j)) t2))
+                                         (f64* (f64-vec-ref l (fx+ p3 j)) t3)))
+        p0 p1 p2 p3 (fx+ j 1) m t0 t1 t2 t3)))
+
+  ;; Back-solves L^T*z = v in place from the last row up, four rows per sweep, and returns ||y||^2 for
+  ;; y_i = sqrt(K_ii)*z_i; the result is bit-identical to one back-axpy per row.
+  (def- back-energy ((a &f64-vec) (l &f64-vec) (z !f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (cond
+      ((fx>= i 3)
+       (let* ((p0 (fx* i n)) (p1 (fx- p0 n)) (p2 (fx- p1 n)) (p3 (fx- p2 n))
+              (i1 (fx- i 1)) (i2 (fx- i 2)) (i3 (fx- i 3))
+              (z0 (f64/ (f64-vec-ref z i) (f64-vec-ref l (fx+ p0 i))))
+              (z1 (f64/ (f64- (f64-vec-ref z i1) (f64* (f64-vec-ref l (fx+ p0 i1)) z0)) (f64-vec-ref l (fx+ p1 i1))))
+              (z2 (f64/ (f64- (f64- (f64-vec-ref z i2) (f64* (f64-vec-ref l (fx+ p0 i2)) z0))
+                              (f64* (f64-vec-ref l (fx+ p1 i2)) z1))
+                    (f64-vec-ref l (fx+ p2 i2))))
+              (z3 (f64/ (f64- (f64- (f64- (f64-vec-ref z i3) (f64* (f64-vec-ref l (fx+ p0 i3)) z0))
+                                    (f64* (f64-vec-ref l (fx+ p1 i3)) z1))
+                              (f64* (f64-vec-ref l (fx+ p2 i3)) z2))
+                    (f64-vec-ref l (fx+ p3 i3))))
+              (y0 (f64* (f64sqrt (f64-vec-ref a (fx+ p0 i))) z0)) (y1 (f64* (f64sqrt (f64-vec-ref a (fx+ p1 i1))) z1))
+              (y2 (f64* (f64sqrt (f64-vec-ref a (fx+ p2 i2))) z2)) (y3 (f64* (f64sqrt (f64-vec-ref a (fx+ p3 i3))) z3)))
+         (back-energy a l (back-axpy4 l z p0 p1 p2 p3 0 i3 z0 z1 z2 z3) (fx- i 4) n
+           (f64+ (f64+ (f64+ (f64+ acc (f64* y0 y0)) (f64* y1 y1)) (f64* y2 y2)) (f64* y3 y3)))))
+      ((fx>= i 0)
+       (let* ((p (fx* i n)) (zi (f64/ (f64-vec-ref z i) (f64-vec-ref l (fx+ p i))))
+              (yi (f64* (f64sqrt (f64-vec-ref a (fx+ p i))) zi)))
+         (back-energy a l (back-axpy l z p 0 i zi) (fx- i 1) n (f64+ acc (f64* yi yi)))))
+      (t acc)))
+
+  ;; Rows from the second panel on take one SIMD dot each instead: lanes i.. of w are still zero when row i is
+  ;; dotted, so the panel dot sums only the terms L[i, j] * w[j] with j < i.
+  (def- forward-rows ((a &f64-vec) (rows (vec f64-vec)) (w !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let* ((li (at rows i)) ((g !f64-vec) (grown w (f64-vec-len li)))
+             (x (greedy (f64-vec-dot li g) (f64sqrt (f64-vec-ref a (fx* i (fx+ n 1)))) (f64-vec-ref li i))))
+        (forward-rows a rows (f64-vec-set g i x) (fx+ i 1) n))))
+
+  ;; The matching back-solve from row i down: one SIMD saxpy z -= z_i * L[i, :] per row over its panel, cutting z to
+  ;; that width (lanes i.. are spent), then back-energy for the first panel; accumulates ||y||^2 as back-energy does.
+  (def- back-rows ((a &f64-vec) (l &f64-vec) (rows (vec f64-vec)) (z !f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx< i 32) (back-energy a l z i n acc)
+      (let* ((li (at rows i)) (m (f64-vec-len li))
+             ((g !f64-vec) (if (fx= (f64-vec-len z) m) z (lc/copy-f64-into z 0 (f64-vec-make m 0.0) 0 0 m)))
+             (zi (f64/ (f64-vec-ref g i) (f64-vec-ref li i)))
+             (yi (f64* (f64sqrt (f64-vec-ref a (fx* i (fx+ n 1)))) zi)))
+        (back-rows a l rows (f64-vec-axpy (f64- 0.0 zi) li g) (fx- i 1) n (f64+ acc (f64* yi yi))))))
+
+  ;; Divides w by m = ||w||_inf in place, accumulating q = ||w_hat||^2, then accepts only when the back-solve
+  ;; energy ||y||^2 stays below 2^45 * q.
+  (def- normalized ((a &f64-vec) (l &f64-vec) (rows (vec f64-vec)) (w !f64-vec) (m f64) (i i64) (n i64) (q f64))
+    -> bool
+    (if (fx>= i n)
+      (f64< (back-rows a l rows w (fx- n 1) n 0.0) (f64* 35184372088832.0 q))
+      (let ((x (f64/ (f64-vec-ref w i) m)))
+        (normalized a l rows (f64-vec-set w i x) m (fx+ i 1) n (f64+ q (f64* x x))))))
+
+  ;; Two-pass normalized inverse iteration for S = D^(-1/2)*K*D^(-1/2): w = L^-1*D^(1/2)*e, then y = S^-1*e/m.
+  ;; Since L_s^T*y = w_hat, (y^T*S*y)/(y^T*y) = q/||y||^2 >= lambda_min(S), so rejection needs lambda_min(S) <= 2^-45
+  ;; at any n, and a null-vector share c of e still yields about c^2/lambda^2. Overflow fails closed as NaN or inf.
+  (def- well-posed? ((a &f64-vec) (l &f64-vec) (rows (vec f64-vec)) (n i64)) -> bool
+    (let* ((end (panel 0 n)) ((w !f64-vec) (forward-rows a rows (forward a l (f64-vec-make end 0.0) 0 end n) end n))
+           (m (inf-loop w 0 n 0.0)))
+      (and (finite? m) (f64> m 0.0) (normalized a l rows w m 0 n 0.0))))
+
+  ;; Validates and factors a row-major n-by-n operator exactly as (ld/chol (lc/make-matrix n n k)) does, then returns
+  ;; the packed factor only if it meets the two-pass bound. pivot already rejects a non-finite row.
   (def- factor ((k f64-vec) (n i64)) -> (r/Result f64-vec str)
     (let ((tot (lc/checked-mul-max n n 16777216)))
       (cond
@@ -778,19 +887,17 @@
         ((not (symmetric? k n 0 0)) (r/Err "linalg: matrix is not symmetric positive definite"))
         (t (match (chol-rows k (vec-make n (f64-vec-make 0 0.0)) 0 n)
              ((r/Err msg) (r/Err msg))
-             ((r/Ok rows) (r/Ok (chol-pack rows (f64-vec-scale k 0.0) 0 n))))))))
+             ((r/Ok rows)
+              (let ((l (chol-pack rows (f64-vec-scale k 0.0) 0 n)))
+                (if (well-posed? k l rows n) (r/Ok l) (r/Err "struct: singular or ill-conditioned operator")))))))))
 
-  ;; Factors a finite symmetric operator, failing closed on an elastic mechanism.
+  ;; Factors a finite symmetric operator, failing closed on an elastic mechanism. A mechanism's roundoff pivot
+  ;; can exceed any fixed share of its diagonal (1.6e-8 for a stiff/soft two-bar hanger), and one forward pass
+  ;; can cancel against its null vector (a 4-node hinge), so factor also enforces the two-pass bound.
   (def (struct-cholesky a) ((k f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
     (match (struct-limit-check lim n 0)
       ((r/Err msg) (r/Err msg))
-      ((r/Ok _)
-        (let (((dim i64) (narrow n)))
-          (match (factor k dim)
-            ((r/Err msg) (r/Err msg))
-            ((r/Ok l)
-             (if (and (lc/f64-vec-all-finite-p l) (healthy-pivots? k l 0 dim)) (r/Ok l)
-               (r/Err "struct: singular or ill-conditioned operator"))))))))
+      ((r/Ok _) (let (((dim i64) (narrow n))) (factor k dim)))))
 
   ;; Solves a bounded, pre-factored positive-definite system without refactorizing it.
   (def (struct-factor-solve a) ((l f64-vec) (f f64-vec) (lim a)) -> (r/Result f64-vec str)
