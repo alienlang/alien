@@ -2782,7 +2782,9 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/stoch/alien_arm.aln",
         "bench/stoch/run.aln",
         "bench/quantum/alien_arm.aln",
-        "bench/quantum/run.aln"
+        "bench/quantum/run.aln",
+        "bench/netflow/alien_arm.aln",
+        "bench/netflow/run.aln"
     ]
 }
 
@@ -3134,7 +3136,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_ecc_coding_edge_test.aln",
         "tests/exp_nurbs_test.aln",
         "tests/exp_nurbs_edge_test.aln",
-        "tests/exp_nurbs_review_test.aln"
+        "tests/exp_nurbs_review_test.aln",
+        "tests/exp_netflow_test.aln",
+        "tests/exp_netflow_edge_test.aln"
     ]
 }
 
@@ -3399,7 +3403,8 @@ fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["control"]), env_s, wd, None),
         xrt_cmd_job("exp-wavelet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["wavelet"]), env_s, wd, None),
         xrt_cmd_job("exp-stoch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["stoch"]), env_s, wd, None),
-        xrt_cmd_job("exp-quantum-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quantum"]), env_s, wd, None)
+        xrt_cmd_job("exp-quantum-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quantum"]), env_s, wd, None),
+        xrt_cmd_job("exp-netflow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["netflow"]), env_s, wd, None)
     ]
 }
 
