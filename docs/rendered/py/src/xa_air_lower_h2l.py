@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -39,20 +39,22 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
     raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 11-slot cold
+# State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 # Hot slots:
 #  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-#  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (11 slots)
+#  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
 # Cold slots:
 #  0: used-vals      1: used-blks       2: subst           3: cur-src
 #  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
 #  8: trap-type (nil or (cons bid src))
 #  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 # 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
+# 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 def xa_air_h2l_mk_st(used_vals, used_blks, subst):
-    return [0, None, None, 0, None, [used_vals, used_blks, subst, None, {}, {}, {}, {}, None, None, None]]
+    return [0, None, None, 0, None, [used_vals, used_blks, subst, None, {}, {}, {}, {}, None, None, None, {}]]
 
 # Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
 def xa_air_h2l_st_vid(st):
@@ -151,7 +153,7 @@ def xa_air_h2l_st_set_src(st, src):
 # Install the precomputed SSA `kind-map` and module `data-kind-map` into the H->L state.
 def xa_air_h2l_st_set_kinds(st, kind_map, data_map):
     c = st[5]
-    return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], kind_map, data_map, c[6], c[7], c[8], c[9], c[10]])
+    return xa_air_h2l_st_with_cold(st, [c[0], c[1], c[2], c[3], kind_map, data_map, c[6], c[7], c[8], c[9], c[10], c[11]])
 
 # Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 def xa_air_h2l_st_set_f64map(st, f64map):
@@ -196,6 +198,505 @@ def xa_air_h2l_st_vs(st):
 def xa_air_h2l_st_set_vs(st, vs):
     c = st[5]
     return xa_air_h2l_st_with_cold(st, vec_set(c, 9, vs))
+
+# Read the set of values whose lowering made them fixnums by construction (xa-air-h2l-note-fxw).
+def xa_air_h2l_st_fxw(st):
+    return st[5][11]
+
+# True when instruction `ins` defines `w` with its low 3 bits zero by construction: a left shift by 3 or more, or an
+# `l.and` or `l.mul` with an immediate multiple of 8. alien-ir-verify proves the same results fixnums (GC-root rule
+# R1) from the machine code alone, without the compiler's facts.
+def xa_air_h2l_tag0_def_p(ins, w):
+    ds = xa_air_inst_dsts(ins)
+    op = str(xa_air_inst_op(ins))
+    args = xa_air_inst_args(ins)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                lambda a0, a1:
+                                    ((
+                                        (
+                                            al_bool(((xa_air_v_op_arg1(a1) & 63) >= 3))
+                                            if al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(a1)))
+                                            else None
+                                        )
+                                        if al_eq(xa_air_v_op_tag(a1), sym("imm-i"))
+                                        else None
+                                    ) if al_equal(op, "l.shl") else ((
+                                        (al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and al_bool(al_num_eq((xa_air_v_op_arg1(a1) % 8), 0))) or
+                                        (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and al_bool(al_num_eq((xa_air_v_op_arg1(a0) % 8), 0)))
+                                    ) if (al_equal(op, "l.and") or al_equal(op, "l.mul")) else None))
+                            )(head(args), nth(1, args))
+                            if pairp(tail(args))
+                            else None
+                        )
+                        if pairp(args)
+                        else None
+                    )
+                    if al_equal(str(xa_air_v_dst_type(head(ds))), "i64")
+                    else None
+                )
+                if al_equal(xa_air_v_dst_name(head(ds)), w)
+                else None
+            )
+            if (tail(ds) is None)
+            else None
+        )
+        if pairp(ds)
+        else None
+    )
+
+# Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
+# just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
+# the state. A product keeps such a value as its tagged factor (xa-air-h2l-mul-untag-b-p).
+def xa_air_h2l_note_fxw(dname, op, args, st):
+    if (al_equal(op, "l.fix.word") and
+        pairp(args) and
+        al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+        pairp(xa_air_h2l_st_insts(st)) and
+        al_truthy(xa_air_h2l_tag0_def_p(head(xa_air_h2l_st_insts(st)), xa_air_v_op_arg1(head(args))))):
+        c = st[5]
+        return xa_air_h2l_st_with_cold(st, vec_set(c, 11, map_put(c[11], dname, True)))
+    else:
+        return st
+
+# True when operand `opnd` of a fixnum product carries a tag witness alien-ir-verify sees in the machine code: this
+# lowering tag-checks it (`fix` nil: not statically proven) or it is a fixnum by construction (xa-air-h2l-note-fxw).
+def xa_air_h2l_mul_witness_p(opnd, fix, st):
+    return (
+        al_bool((not al_truthy(fix))) or
+        (
+            al_eq(xa_air_v_op_tag(opnd), sym("var")) and
+            al_bool((xa_air_v_op_arg1(opnd) in xa_air_h2l_st_fxw(st)))
+        )
+    )
+
+# True when a product of two variable fixnums untags its second operand instead of its first. `(w >> 3) * v` is
+# tag-correct only when `v` is a fixnum, so the tagged factor must be the operand with a visible witness whenever
+# only one has one. Untagging a fixnum by construction (`x << 3`) lets strength reduction fold `(x << 3) >> 3` to
+# the raw `x`, leaving a raw times a fact-trusted factor that alien-ir-verify cannot prove a fixnum (R1) when the
+# product is live across a GC call, such as the cold call of an inline `bytes-u64-at`.
+def xa_air_h2l_mul_untag_b_p(a_op, b_op, a_fix, b_fix, st):
+    return (
+        xa_air_h2l_mul_witness_p(a_op, a_fix, st)
+        if (not al_truthy(xa_air_h2l_mul_witness_p(b_op, b_fix, st)))
+        else None
+    )
+
+# Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter.
+def xa_air_l_r1w_def(vn, fn):
+    blocks = xa_air_fn_blocks(fn)
+    ve = xa_air_v_val_entry(vn, xa_air_fn_valtbl(fn))
+    b = (-1 if (ve is None) else nth(3, ve))
+    i = (-1 if (ve is None) else nth(4, ve))
+    if ((not numberp(b)) or (not numberp(i)) or (b < 0) or (i < 0) or (b >= xa_air_v_nblks(blocks))):
+        return None
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, b))
+        d = (xa_air_v_inst_at(insts, i) if (i < xa_air_v_ninsts(insts)) else None)
+        ds = (None if (d is None) else xa_air_inst_dsts(d))
+        if (pairp(ds) and al_equal(xa_air_v_dst_name(head(ds)), vn)):
+            return d
+        else:
+            return None
+
+# True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
+# remembered-set slow path is a call) or any AIR-H op.
+def xa_air_l_r1w_call_ins_p(ins):
+    o = str(xa_air_inst_op(ins))
+    return al_or(
+        xa_air_v_any_call_op_p(o),
+        lambda: al_or(
+            string_eq_at(o, 0, "l.alloc"),
+            lambda: (True if al_equal(o, "l.store.wb") else string_eq_at(o, 0, "h."))
+        )
+    )
+
+# True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p.
+def xa_air_l_r1w_calls_p(insts, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy(xa_air_l_r1w_call_ins_p(al_vec_ref(insts, i))):
+        return True
+    else:
+        return xa_air_l_r1w_calls_p(insts, al_wrap((i + 1)), n)
+
+# Block names a terminator's operands `args` target (`blk-ref` operands and the targets of `sw-arm` operands).
+def xa_air_l_r1w_targets(args, acc):
+    if (args is None):
+        return acc
+    elif al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref")):
+        return xa_air_l_r1w_targets(tail(args), cons(xa_air_v_op_arg1(head(args)), acc))
+    elif al_eq(xa_air_v_op_tag(head(args)), sym("sw-arm")):
+        return xa_air_l_r1w_targets(tail(args), cons(xa_air_v_op_arg1(nth(2, head(args))), acc))
+    else:
+        return xa_air_l_r1w_targets(tail(args), acc)
+
+# xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`.
+def xa_air_l_r1w_preds_add(ts, b, m):
+    if (ts is None):
+        return m
+    else:
+        e = m.get(head(ts))
+        return xa_air_l_r1w_preds_add(tail(ts), b, map_put(m, head(ts), (cons(1, b) if (e is None) else cons(al_wrap((head(e) + 1)), b))))
+
+# Names of the handler blocks `h.catch.enter` instructions of `insts[i..n)` name (implicit unwind edges).
+def xa_air_l_r1w_catch_targets(insts, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        ins = al_vec_ref(insts, i)
+        return xa_air_l_r1w_catch_targets(insts, al_wrap((i + 1)), n, (
+            xa_air_l_r1w_targets(xa_air_inst_args(ins), acc)
+            if al_equal(str(xa_air_inst_op(ins)), "h.catch.enter")
+            else acc
+        ))
+
+# Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
+# edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
+def xa_air_l_r1w_preds(blocks, b, nb, m):
+    if (b >= nb):
+        return m
+    else:
+        blk = al_vec_ref(blocks, b)
+        tm = xa_air_blk_term(blk)
+        insts = xa_air_blk_insts(blk)
+        ts = (xa_air_l_r1w_targets(xa_air_term_args(tm), None) if pairp(tm) else None)
+        return xa_air_l_r1w_preds(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_preds_add(xa_air_l_r1w_catch_targets(insts, 0, al_len(insts), ts), b, m))
+
+# True when SSA var `vn` is defined before position `j` of block `b` with no instruction that may call in between
+# (xa-air-l-r1w-call-ins-p): in `b` itself, or in one of up to `k` unique predecessors reached through call-free blocks.
+def xa_air_l_r1w_local_p(vn, b, j, fn, preds, k):
+    blocks = xa_air_fn_blocks(fn)
+    ve = xa_air_v_val_entry(vn, xa_air_fn_valtbl(fn))
+    db = (-1 if (ve is None) else nth(3, ve))
+    di = (-1 if (ve is None) else nth(4, ve))
+    insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+    here = (numberp(db) and al_bool(al_num_eq(db, b)))
+    if (not numberp(di)):
+        return None
+    elif al_truthy(xa_air_l_r1w_calls_p(insts, (al_wrap((di + 1)) if al_truthy(here) else 0), j)):
+        return None
+    elif al_truthy(here):
+        return al_bool((di < j))
+    elif (k <= 0):
+        return None
+    else:
+        e = preds.get(xa_air_blk_name(al_vec_ref(blocks, b)))
+        return (
+            (
+                (
+                    xa_air_l_r1w_local_p(vn, tail(e), al_len(xa_air_blk_insts(al_vec_ref(blocks, tail(e)))), fn, preds, al_wrap((k - 1)))
+                    if (tail(e) >= 0)
+                    else None
+                )
+                if al_num_eq(head(e), 1)
+                else None
+            )
+            if (not (e is None))
+            else None
+        )
+
+# True when product factor `op` of the multiply at `insts[j]` of block `b` is a fixnum word alien-ir-verify proves
+# whatever the register allocation: a constant multiple of 8, or an i64 left shift by 3 or more or `l.and` / `l.mul`
+# by a multiple of 8 defined with no call before the multiply (xa-air-l-r1w-local-p; the proof then survives every
+# move, spill and reload).
+def xa_air_l_r1w_built_p(op, b, j, fn, preds):
+    if al_eq(xa_air_v_op_tag(op), sym("imm-i")):
+        n = xa_air_v_op_arg1(op)
+        return (numberp(n) and (al_bool((not f64p(n))) and al_bool(al_num_eq((n % 8), 0))))
+    elif al_eq(xa_air_v_op_tag(op), sym("var")):
+        d = xa_air_l_r1w_def(xa_air_v_op_arg1(op), fn)
+        return (
+            (
+                xa_air_l_r1w_local_p(xa_air_v_op_arg1(op), b, j, fn, preds, 4)
+                if al_truthy(xa_air_h2l_tag0_def_p(d, xa_air_v_op_arg1(op)))
+                else None
+            )
+            if (not (d is None))
+            else None
+        )
+    else:
+        return None
+
+# True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
+# backend fuses into a one-operand multiply that carries no fixnum proof.
+def xa_air_l_r1w_mulh_next_p(insts, j):
+    return (
+        (
+            lambda nx:
+                (
+                    al_equal(xa_air_inst_args(nx), xa_air_inst_args(al_vec_ref(insts, j)))
+                    if al_truthy(xa_air_l_r1w_eq2(str(xa_air_inst_op(nx)), "l.mulh", "l.umulh"))
+                    else None
+                )
+        )(al_vec_ref(insts, al_wrap((j + 1))))
+        if (al_wrap((j + 1)) < al_len(insts))
+        else None
+    )
+
+# True when string `s` equals `a` or `b`.
+def xa_air_l_r1w_eq2(s, a, b):
+    return (al_equal(s, a) or al_equal(s, b))
+
+# True when the `l.mul` / `l.mul.ovf` at `insts[j]` of block `b` has a register-allocation-proof fixnum factor
+# (xa-air-l-r1w-built-p) and no fused high multiply (xa-air-l-r1w-mulh-next-p): its product is a proven fixnum.
+def xa_air_l_r1w_mul_ok_p(insts, j, b, fn, preds):
+    a = xa_air_inst_args(al_vec_ref(insts, j))
+    return (
+        (
+            (
+                al_or(
+                    xa_air_l_r1w_built_p(nth(0, a), b, j, fn, preds),
+                    lambda: xa_air_l_r1w_built_p(nth(1, a), b, j, fn, preds)
+                )
+                if (not al_truthy(xa_air_l_r1w_mulh_next_p(insts, j)))
+                else None
+            )
+            if pairp(tail(a))
+            else None
+        )
+        if pairp(a)
+        else None
+    )
+
+# True when operand `op` is a var in the tainted set `tm`.
+def xa_air_l_r1w_tainted_op_p(op, tm):
+    return (al_eq(xa_air_v_op_tag(op), sym("var")) and al_bool((xa_air_v_op_arg1(op) in tm)))
+
+# True when some operand of `args` is tainted (xa-air-l-r1w-tainted-op-p).
+def xa_air_l_r1w_any_tainted_p(args, tm):
+    if (args is None):
+        return None
+    elif al_truthy(xa_air_l_r1w_tainted_op_p(head(args), tm)):
+        return True
+    else:
+        return xa_air_l_r1w_any_tainted_p(tail(args), tm)
+
+# True when `ins` re-establishes a fixnum proof whatever its inputs: an `l.and` with an immediate multiple of 8 or a
+# left shift by an immediate 3 or more.
+def xa_air_l_r1w_clears_p(ins):
+    op = str(xa_air_inst_op(ins))
+    a = xa_air_inst_args(ins)
+    return (
+        (
+            (
+                lambda c:
+                    (
+                        (
+                            (
+                                (
+                                    True
+                                    if (al_equal(op, "l.and") and al_num_eq((xa_air_v_op_arg1(c) % 8), 0))
+                                    else (
+                                        (
+                                            al_bool(((xa_air_v_op_arg1(c) & 63) >= 3))
+                                            if al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(c)))
+                                            else None
+                                        )
+                                        if al_equal(op, "l.shl")
+                                        else None
+                                    )
+                                )
+                                if (not f64p(xa_air_v_op_arg1(c)))
+                                else None
+                            )
+                            if numberp(xa_air_v_op_arg1(c))
+                            else None
+                        )
+                        if al_eq(xa_air_v_op_tag(c), sym("imm-i"))
+                        else None
+                    )
+            )(nth(1, a))
+            if pairp(tail(a))
+            else None
+        )
+        if pairp(a)
+        else None
+    )
+
+# True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
+# (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
+# operand. A tainted value may be a raw word to alien-ir-verify.
+def xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm):
+    ins = al_vec_ref(insts, j)
+    ds = xa_air_inst_dsts(ins)
+    op = str(xa_air_inst_op(ins))
+    return (
+        (
+            (al_bool((not al_truthy(xa_air_l_r1w_mul_ok_p(insts, j, b, fn, preds)))) if al_truthy(xa_air_l_r1w_eq2(op, "l.mul", "l.mul.ovf")) else (None if al_truthy(xa_air_l_r1w_clears_p(ins)) else (xa_air_l_r1w_any_tainted_p(xa_air_inst_args(ins), tm) if al_truthy(string_eq_at(op, 0, "l.")) else None)))
+            if al_equal(str(xa_air_v_dst_type(head(ds))), "i64")
+            else None
+        )
+        if pairp(ds)
+        else None
+    )
+
+# Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
+def xa_air_l_r1w_taint_insts(insts, j, n, b, fn, preds, tm):
+    if (j >= n):
+        return tm
+    else:
+        return xa_air_l_r1w_taint_insts(insts, al_wrap((j + 1)), n, b, fn, preds, (
+            map_put(tm, xa_air_v_dst_name(head(xa_air_inst_dsts(al_vec_ref(insts, j)))), True)
+            if al_truthy(xa_air_l_r1w_taints_p(insts, j, b, fn, preds, tm))
+            else tm
+        ))
+
+# Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
+def xa_air_l_r1w_taint_params(params, vals, tm):
+    if ((params is None) or (vals is None)):
+        return tm
+    else:
+        return xa_air_l_r1w_taint_params(tail(params), tail(vals), (
+            map_put(tm, xa_air_v_param_name(head(params)), True)
+            if (al_equal(str(xa_air_v_param_type(head(params))), "i64") and
+                al_truthy(xa_air_l_r1w_tainted_op_p(head(vals), tm)))
+            else tm
+        ))
+
+# Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets).
+def xa_air_l_r1w_taint_edges(args, fn, tm):
+    if (args is None):
+        return tm
+    else:
+        a = head(args)
+        br = (a if al_eq(xa_air_v_op_tag(a), sym("blk-ref")) else (nth(2, a) if al_eq(xa_air_v_op_tag(a), sym("sw-arm")) else None))
+        bi = (None if (br is None) else xa_air_fn_blkidx(fn).get(xa_air_v_op_arg1(br)))
+        return xa_air_l_r1w_taint_edges(tail(args), fn, (
+            xa_air_l_r1w_taint_params(xa_air_blk_params(al_vec_ref(xa_air_fn_blocks(fn), bi)), nth(2, br), tm)
+            if numberp(bi)
+            else tm
+        ))
+
+# One pass of the taint analysis over `blocks[b..nb)`.
+def xa_air_l_r1w_taint_blks(blocks, b, nb, fn, preds, tm):
+    if (b >= nb):
+        return tm
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        tm1 = xa_air_l_r1w_taint_insts(insts, 0, al_len(insts), b, fn, preds, tm)
+        term = xa_air_blk_term(blk)
+        return xa_air_l_r1w_taint_blks(blocks, al_wrap((b + 1)), nb, fn, preds, (xa_air_l_r1w_taint_edges(xa_air_term_args(term), fn, tm1) if pairp(term) else tm1))
+
+# Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
+def xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, tm):
+    tm1 = xa_air_l_r1w_taint_blks(blocks, 0, nb, fn, preds, tm)
+    if al_num_eq(al_len(tm1), al_len(tm)):
+        return tm1
+    else:
+        return xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, tm1)
+
+# `attrs` without its `tag0` entries.
+def xa_air_l_r1w_drop_tag0(attrs, acc):
+    if (attrs is None):
+        return reverse(acc)
+    elif (pairp(head(attrs)) and al_equal(str(head(head(attrs))), "tag0")):
+        return xa_air_l_r1w_drop_tag0(tail(attrs), acc)
+    else:
+        return xa_air_l_r1w_drop_tag0(tail(attrs), cons(head(attrs), acc))
+
+# True when `ins` is an `l.fix.word` carrying `tag0` whose operand is tainted in `tm`.
+def xa_air_l_r1w_strip_p(ins, tm):
+    return (
+        (
+            (
+                xa_air_l_r1w_tainted_op_p(head(xa_air_inst_args(ins)), tm)
+                if pairp(xa_air_inst_args(ins))
+                else None
+            )
+            if al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "tag0"))
+            else None
+        )
+        if al_equal(str(xa_air_inst_op(ins)), "l.fix.word")
+        else None
+    )
+
+# Instructions of one block with the `tag0` of every tainted `l.fix.word` dropped, or nil when none is.
+def xa_air_l_r1w_insts(insts, i, n, tm, acc, chg):
+    if (i >= n):
+        if al_truthy(chg):
+            return xa_air_list_to_vec(reverse(acc))
+        else:
+            return None
+    else:
+        ins = al_vec_ref(insts, i)
+        if al_truthy(xa_air_l_r1w_strip_p(ins, tm)):
+            return xa_air_l_r1w_insts(insts, al_wrap((i + 1)), n, tm, cons(
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    xa_air_inst_op(ins),
+                    xa_air_inst_args(ins),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_l_r1w_drop_tag0(xa_air_inst_attrs(ins), None)
+                ),
+                acc
+            ), True)
+        else:
+            return xa_air_l_r1w_insts(insts, al_wrap((i + 1)), n, tm, cons(ins, acc), chg)
+
+# Blocks `blocks[b..)` rewritten by xa-air-l-r1w-insts onto `acc`, with `chg` true once any block changed.
+def xa_air_l_r1w_blks(blocks, b, nb, tm, acc, chg):
+    if (b >= nb):
+        if al_truthy(chg):
+            return xa_air_list_to_vec(reverse(acc))
+        else:
+            return None
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        ni = xa_air_l_r1w_insts(insts, 0, al_len(insts), tm, None, None)
+        return xa_air_l_r1w_blks(blocks, al_wrap((b + 1)), nb, tm, cons(
+            (
+                blk
+                if (ni is None)
+                else xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    ni,
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+            ),
+            acc
+        ), (chg if al_truthy(chg) else al_bool((not (ni is None)))))
+
+# GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
+# Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
+# built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
+# shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+def xa_air_l_r1w_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = xa_air_v_nblks(blocks)
+    if al_num_eq(nb, 0):
+        return fn
+    else:
+        preds0 = map_put({}, xa_air_blk_name(blocks[0]), cons(1, -1))
+        preds = xa_air_l_r1w_preds(blocks, 0, nb, preds0)
+        tm = xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, {})
+        nbs = (None if al_num_eq(al_len(tm), 0) else xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None))
+        if (nbs is None):
+            return fn
+        else:
+            return xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                xa_air_fn_params(fn),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                nbs,
+                xa_air_fn_valtbl(fn),
+                xa_air_fn_valord(fn),
+                xa_air_fn_blkidx(fn),
+                xa_air_fn_attrs(fn)
+            )
 
 # Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 def xa_air_h2l_fresh_val(st):
@@ -266,9 +767,10 @@ def xa_air_h2l_emit(dsts, op, args, attrs, st):
 def xa_air_h2l_emit_facts(dsts, op, args, facts, attrs, st):
     return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, op, args, facts, xa_air_h2l_st_src(st), attrs), st)
 
-# Emit a single-destination AIR-L instruction writing into an already-named SSA variable.
+# Emit a single-destination AIR-L instruction writing into an already-named SSA variable (noting a fixnum built by
+# construction, xa-air-h2l-note-fxw).
 def xa_air_h2l_emit_dst(dname, ty, op, args, attrs, st):
-    return xa_air_h2l_emit([[dname, ty]], op, args, attrs, st)
+    return xa_air_h2l_emit([[dname, ty]], op, args, attrs, xa_air_h2l_note_fxw(dname, op, args, st))
 
 # Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes.
 def xa_air_h2l_emit_fresh(ty, op, args, st):
@@ -1245,7 +1747,8 @@ def xa_air_h2l_emit_fx_divisible(x, d, dst, st):
     return xa_air_h2l_emit_dst(dst, "b1", "l.ule", [[sym("var"), head(rr)], [sym("imm-i"), al_div(18446744073709551615, d)]], None, tail(rr))
 
 # Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
-# integer operations.
+# integer operations. A product of two variables untags the operand without a visible tag witness
+# (xa-air-h2l-mul-untag-b-p), so its tagged factor is the checked or by-construction one.
 def xa_air_h2l_emit_fx(op, a_op, b_op, dst, attrs, a_fix, b_fix, a_const, b_const, st):
     gr = xa_air_h2l_guard_fx2(a_op, b_op, a_fix, b_fix, a_const, b_const, st)
     wa_op = nth(0, gr)
@@ -1267,9 +1770,12 @@ def xa_air_h2l_emit_fx(op, a_op, b_op, dst, attrs, a_fix, b_fix, a_const, b_cons
             lambda sr:
                 xa_air_h2l_emit_fresh("i64", "l.mul", [[sym("var"), head(sr)], [sym("imm-i"), (tail(b_const) * 8)]], tail(sr))
         )(xa_air_h2l_emit_fresh("i64", "l.sar", [wa_op, [sym("imm-i"), 3]], st1)) if ((not (b_const is None)) and al_truthy(xa_air_h2l_mul_untag_p(wa_op, tail(b_const), a_fix))) else (xa_air_h2l_emit_fresh("i64", "l.mul", [wa_op, [sym("imm-i"), tail(b_const)]], st1) if (not (b_const is None)) else (
-            lambda aur:
-                xa_air_h2l_emit_fresh("i64", "l.mul", [[sym("var"), head(aur)], wb_op], tail(aur))
-        )(xa_air_h2l_emit_fresh("i64", "l.sar", [wa_op, [sym("imm-i"), 3]], st1))))))
+            lambda sw:
+                (
+                    lambda ur:
+                        xa_air_h2l_emit_fresh("i64", "l.mul", [[sym("var"), head(ur)], (wa_op if al_truthy(sw) else wb_op)], tail(ur))
+                )(xa_air_h2l_emit_fresh("i64", "l.sar", [(wb_op if al_truthy(sw) else wa_op), [sym("imm-i"), 3]], st1))
+        )(xa_air_h2l_mul_untag_b_p(a_op, b_op, a_fix, b_fix, st1))))))
         return xa_air_h2l_emit_dst(dst, "val", "l.fix.word", [[sym("var"), head(rr)]], t0_attrs, tail(rr))
     elif al_equal(op, "h.fx.shl"):
         sr = (
@@ -1384,7 +1890,8 @@ def xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_cons
     return cons(rw, __th_2)
 
 # Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
-# runtime fallback (`rt_add2`/`sub2`/`mul2`).
+# runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
+# first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 def xa_air_h2l_emit_gen_arith(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_const, st):
     ovf_op = nth(0, info)
     rt_lbl = nth(1, info)
@@ -1417,7 +1924,16 @@ def xa_air_h2l_emit_gen_arith(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_co
                 )(head(brf))
         )(xa_air_h2l_fresh_blk(tail(brj)))
     )
-    bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, wa_op, wb_op, a_const, b_const, al_bool((ok_v is None)), oblk, sblk, src, st2)
+    sw = (
+        (
+            (xa_air_h2l_mul_untag_b_p(a_op, b_op, a_fix, b_fix, st2) if (b_const is None) else None)
+            if (a_const is None)
+            else None
+        )
+        if al_truthy(is_mul)
+        else None
+    )
+    bdr = xa_air_h2l_emit_gen_arith_body(ovf_op, is_mul, (wb_op if al_truthy(sw) else wa_op), (wa_op if al_truthy(sw) else wb_op), a_const, b_const, al_bool((ok_v is None)), oblk, sblk, src, st2)
     rw = head(bdr)
     st5 = tail(bdr)
     st6 = xa_air_h2l_open_blk(oblk, None, None, st5)

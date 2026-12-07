@@ -33998,19 +33998,20 @@
 ;;; 8. Target-Neutral AIR-H -> AIR-L Legalization Pass (xa-air-h2l-*)
 ;;; ============================================================================
 
-;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 11-slot cold
+;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 ;; Hot slots:
 ;;  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (11 slots)
+;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
 ;; Cold slots:
 ;;  0: used-vals      1: used-blks       2: subst           3: cur-src
 ;;  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
 ;;  8: trap-type (nil or (cons bid src))
 ;;  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 ;; 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
+;; 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 (def xa-air-h2l-mk-st (used-vals used-blks subst)
   (vec 0 nil nil 0 nil
-    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil)))
+    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map))))
 
 ;; Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
 (def xa-air-h2l-st-vid (st) (vec-ref st 0))
@@ -34082,7 +34083,7 @@
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
       (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) kind-map
-        data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10)))))
+        data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)))))
 
 ;; Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 (def xa-air-h2l-st-set-f64map (st f64map)
@@ -34129,6 +34130,317 @@
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
       (vec-set c 9 vs))))
+
+;; Read the set of values whose lowering made them fixnums by construction (xa-air-h2l-note-fxw).
+(def xa-air-h2l-st-fxw (st) (vec-ref (vec-ref st 5) 11))
+
+;; True when instruction `ins` defines `w` with its low 3 bits zero by construction: a left shift by 3 or more, or an
+;; `l.and` or `l.mul` with an immediate multiple of 8. alien-ir-verify proves the same results fixnums (GC-root rule
+;; R1) from the machine code alone, without the compiler's facts.
+(def xa-air-h2l-tag0-def-p (ins w)
+  (let ((ds (xa-air-inst-dsts ins))
+        (op (str (xa-air-inst-op ins)))
+        (args (xa-air-inst-args ins)))
+    (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) w)
+         (equal (str (xa-air-v-dst-type (car ds))) "i64")
+         (pairp args) (pairp (cdr args))
+         (let ((a0 (car args)) (a1 (nth 1 args)))
+           (cond
+             ((equal op "l.shl")
+              (and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a1))
+                   (fx>= (fxand (xa-air-v-op-arg1 a1) 63) 3)))
+             ((or (equal op "l.and") (equal op "l.mul"))
+              (or (and (eq (xa-air-v-op-tag a1) 'imm-i) (= (mod (xa-air-v-op-arg1 a1) 8) 0))
+                  (and (eq (xa-air-v-op-tag a0) 'imm-i) (= (mod (xa-air-v-op-arg1 a0) 8) 0))))
+             (t nil))))))
+
+;; Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
+;; just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
+;; the state. A product keeps such a value as its tagged factor (xa-air-h2l-mul-untag-b-p).
+(def xa-air-h2l-note-fxw (dname op args st)
+  (if (and (equal op "l.fix.word") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
+           (pairp (xa-air-h2l-st-insts st))
+           (xa-air-h2l-tag0-def-p (car (xa-air-h2l-st-insts st)) (xa-air-v-op-arg1 (car args))))
+    (let ((c (vec-ref st 5)))
+      (xa-air-h2l-st-with-cold st (vec-set c 11 (put (vec-ref c 11) dname t))))
+    st))
+
+;; True when operand `opnd` of a fixnum product carries a tag witness alien-ir-verify sees in the machine code: this
+;; lowering tag-checks it (`fix` nil: not statically proven) or it is a fixnum by construction (xa-air-h2l-note-fxw).
+(def xa-air-h2l-mul-witness-p (opnd fix st)
+  (or (not fix)
+      (and (eq (xa-air-v-op-tag opnd) 'var) (has (xa-air-h2l-st-fxw st) (xa-air-v-op-arg1 opnd)))))
+
+;; True when a product of two variable fixnums untags its second operand instead of its first. `(w >> 3) * v` is
+;; tag-correct only when `v` is a fixnum, so the tagged factor must be the operand with a visible witness whenever
+;; only one has one. Untagging a fixnum by construction (`x << 3`) lets strength reduction fold `(x << 3) >> 3` to
+;; the raw `x`, leaving a raw times a fact-trusted factor that alien-ir-verify cannot prove a fixnum (R1) when the
+;; product is live across a GC call, such as the cold call of an inline `bytes-u64-at`.
+(def xa-air-h2l-mul-untag-b-p (a-op b-op a-fix b-fix st)
+  (and (not (xa-air-h2l-mul-witness-p b-op b-fix st)) (xa-air-h2l-mul-witness-p a-op a-fix st)))
+
+;;; R1 product witness legalization (final AIR-L of a function, right before instruction selection)
+
+;; Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter.
+(def xa-air-l-r1w-def (vn fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (ve (xa-air-v-val-entry vn (xa-air-fn-valtbl fn)))
+         (b (if (null ve) -1 (nth 3 ve)))
+         (i (if (null ve) -1 (nth 4 ve))))
+    (if (or (not (numberp b)) (not (numberp i)) (fx< b 0) (fx< i 0) (fx>= b (xa-air-v-nblks blocks)))
+      nil
+      (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks b)))
+             (d (if (fx< i (xa-air-v-ninsts insts)) (xa-air-v-inst-at insts i) nil))
+             (ds (if (null d) nil (xa-air-inst-dsts d))))
+        (if (and (pairp ds) (equal (xa-air-v-dst-name (car ds)) vn)) d nil)))))
+
+;; True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
+;; remembered-set slow path is a call) or any AIR-H op.
+(def xa-air-l-r1w-call-ins-p (ins)
+  (let ((o (str (xa-air-inst-op ins))))
+    (or (xa-air-v-any-call-op-p o) (string-eq-at o 0 "l.alloc") (equal o "l.store.wb") (string-eq-at o 0 "h."))))
+
+;; True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p.
+(def xa-air-l-r1w-calls-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-l-r1w-call-ins-p (vec-ref insts i)) t)
+    (t (xa-air-l-r1w-calls-p insts (fx+ i 1) n))))
+
+;; Block names a terminator's operands `args` target (`blk-ref` operands and the targets of `sw-arm` operands).
+(def xa-air-l-r1w-targets (args acc)
+  (cond
+    ((null args) acc)
+    ((eq (xa-air-v-op-tag (car args)) 'blk-ref) (xa-air-l-r1w-targets (cdr args) (cons (xa-air-v-op-arg1 (car args)) acc)))
+    ((eq (xa-air-v-op-tag (car args)) 'sw-arm)
+     (xa-air-l-r1w-targets (cdr args) (cons (xa-air-v-op-arg1 (nth 2 (car args))) acc)))
+    (t (xa-air-l-r1w-targets (cdr args) acc))))
+
+;; xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`.
+(def xa-air-l-r1w-preds-add (ts b m)
+  (if (null ts)
+    m
+    (let ((e (get m (car ts))))
+      (xa-air-l-r1w-preds-add (cdr ts) b (put m (car ts) (if (null e) (cons 1 b) (cons (fx+ (car e) 1) b)))))))
+
+;; Names of the handler blocks `h.catch.enter` instructions of `insts[i..n)` name (implicit unwind edges).
+(def xa-air-l-r1w-catch-targets (insts i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((ins (vec-ref insts i)))
+      (xa-air-l-r1w-catch-targets insts (fx+ i 1) n
+        (if (equal (str (xa-air-inst-op ins)) "h.catch.enter")
+          (xa-air-l-r1w-targets (xa-air-inst-args ins) acc)
+          acc)))))
+
+;; Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
+;; edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
+(def xa-air-l-r1w-preds (blocks b nb m)
+  (if (fx>= b nb)
+    m
+    (let* ((blk (vec-ref blocks b))
+           (tm (xa-air-blk-term blk))
+           (insts (xa-air-blk-insts blk))
+           (ts (if (pairp tm) (xa-air-l-r1w-targets (xa-air-term-args tm) nil) nil)))
+      (xa-air-l-r1w-preds blocks (fx+ b 1) nb
+        (xa-air-l-r1w-preds-add (xa-air-l-r1w-catch-targets insts 0 (vec-len insts) ts) b m)))))
+
+;; True when SSA var `vn` is defined before position `j` of block `b` with no instruction that may call in between
+;; (xa-air-l-r1w-call-ins-p): in `b` itself, or in one of up to `k` unique predecessors reached through call-free blocks.
+(def xa-air-l-r1w-local-p (vn b j fn preds k)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (ve (xa-air-v-val-entry vn (xa-air-fn-valtbl fn)))
+         (db (if (null ve) -1 (nth 3 ve)))
+         (di (if (null ve) -1 (nth 4 ve)))
+         (insts (xa-air-blk-insts (vec-ref blocks b)))
+         (here (and (numberp db) (fx= db b))))
+    (cond
+      ((not (numberp di)) nil)
+      ((xa-air-l-r1w-calls-p insts (if here (fx+ di 1) 0) j) nil)
+      (here (fx< di j))
+      ((fx<= k 0) nil)
+      (t
+       (let ((e (get preds (xa-air-blk-name (vec-ref blocks b)))))
+         (and (not (null e)) (fx= (car e) 1) (fx>= (cdr e) 0)
+              (xa-air-l-r1w-local-p vn (cdr e) (vec-len (xa-air-blk-insts (vec-ref blocks (cdr e)))) fn preds
+                (fx- k 1))))))))
+
+;; True when product factor `op` of the multiply at `insts[j]` of block `b` is a fixnum word alien-ir-verify proves
+;; whatever the register allocation: a constant multiple of 8, or an i64 left shift by 3 or more or `l.and` / `l.mul`
+;; by a multiple of 8 defined with no call before the multiply (xa-air-l-r1w-local-p; the proof then survives every
+;; move, spill and reload).
+(def xa-air-l-r1w-built-p (op b j fn preds)
+  (cond
+    ((eq (xa-air-v-op-tag op) 'imm-i)
+     (let ((n (xa-air-v-op-arg1 op))) (and (numberp n) (not (f64p n)) (= (mod n 8) 0))))
+    ((eq (xa-air-v-op-tag op) 'var)
+     (let ((d (xa-air-l-r1w-def (xa-air-v-op-arg1 op) fn)))
+       (and (not (null d)) (xa-air-h2l-tag0-def-p d (xa-air-v-op-arg1 op))
+            (xa-air-l-r1w-local-p (xa-air-v-op-arg1 op) b j fn preds 4))))
+    (t nil)))
+
+;; True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
+;; backend fuses into a one-operand multiply that carries no fixnum proof.
+(def xa-air-l-r1w-mulh-next-p (insts j)
+  (and (fx< (fx+ j 1) (vec-len insts))
+       (let ((nx (vec-ref insts (fx+ j 1))))
+         (and (xa-air-l-r1w-eq2 (str (xa-air-inst-op nx)) "l.mulh" "l.umulh")
+              (equal (xa-air-inst-args nx) (xa-air-inst-args (vec-ref insts j)))))))
+
+;; True when string `s` equals `a` or `b`.
+(def xa-air-l-r1w-eq2 (s a b)
+  (or (equal s a) (equal s b)))
+
+;; True when the `l.mul` / `l.mul.ovf` at `insts[j]` of block `b` has a register-allocation-proof fixnum factor
+;; (xa-air-l-r1w-built-p) and no fused high multiply (xa-air-l-r1w-mulh-next-p): its product is a proven fixnum.
+(def xa-air-l-r1w-mul-ok-p (insts j b fn preds)
+  (let ((a (xa-air-inst-args (vec-ref insts j))))
+    (and (pairp a) (pairp (cdr a)) (not (xa-air-l-r1w-mulh-next-p insts j))
+         (or (xa-air-l-r1w-built-p (nth 0 a) b j fn preds) (xa-air-l-r1w-built-p (nth 1 a) b j fn preds)))))
+
+;; True when operand `op` is a var in the tainted set `tm`.
+(def xa-air-l-r1w-tainted-op-p (op tm)
+  (and (eq (xa-air-v-op-tag op) 'var) (has tm (xa-air-v-op-arg1 op))))
+
+;; True when some operand of `args` is tainted (xa-air-l-r1w-tainted-op-p).
+(def xa-air-l-r1w-any-tainted-p (args tm)
+  (cond
+    ((null args) nil)
+    ((xa-air-l-r1w-tainted-op-p (car args) tm) t)
+    (t (xa-air-l-r1w-any-tainted-p (cdr args) tm))))
+
+;; True when `ins` re-establishes a fixnum proof whatever its inputs: an `l.and` with an immediate multiple of 8 or a
+;; left shift by an immediate 3 or more.
+(def xa-air-l-r1w-clears-p (ins)
+  (let ((op (str (xa-air-inst-op ins)))
+        (a (xa-air-inst-args ins)))
+    (and (pairp a) (pairp (cdr a))
+         (let ((c (nth 1 a)))
+           (and (eq (xa-air-v-op-tag c) 'imm-i) (numberp (xa-air-v-op-arg1 c)) (not (f64p (xa-air-v-op-arg1 c)))
+                (or (and (equal op "l.and") (= (mod (xa-air-v-op-arg1 c) 8) 0))
+                    (and (equal op "l.shl") (xa-air-l-fixnum-fits (xa-air-v-op-arg1 c))
+                         (fx>= (fxand (xa-air-v-op-arg1 c) 63) 3))))))))
+
+;; True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
+;; (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
+;; operand. A tainted value may be a raw word to alien-ir-verify.
+(def xa-air-l-r1w-taints-p (insts j b fn preds tm)
+  (let* ((ins (vec-ref insts j))
+         (ds (xa-air-inst-dsts ins))
+         (op (str (xa-air-inst-op ins))))
+    (and (pairp ds) (equal (str (xa-air-v-dst-type (car ds))) "i64")
+         (cond
+           ((xa-air-l-r1w-eq2 op "l.mul" "l.mul.ovf") (not (xa-air-l-r1w-mul-ok-p insts j b fn preds)))
+           ((xa-air-l-r1w-clears-p ins) nil)
+           ((string-eq-at op 0 "l.") (xa-air-l-r1w-any-tainted-p (xa-air-inst-args ins) tm))
+           (t nil)))))
+
+;; Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
+(def xa-air-l-r1w-taint-insts (insts j n b fn preds tm)
+  (if (fx>= j n)
+    tm
+    (xa-air-l-r1w-taint-insts insts (fx+ j 1) n b fn preds
+      (if (xa-air-l-r1w-taints-p insts j b fn preds tm)
+        (put tm (xa-air-v-dst-name (car (xa-air-inst-dsts (vec-ref insts j)))) t)
+        tm))))
+
+;; Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
+(def xa-air-l-r1w-taint-params (params vals tm)
+  (if (or (null params) (null vals))
+    tm
+    (xa-air-l-r1w-taint-params (cdr params) (cdr vals)
+      (if (and (equal (str (xa-air-v-param-type (car params))) "i64") (xa-air-l-r1w-tainted-op-p (car vals) tm))
+        (put tm (xa-air-v-param-name (car params)) t)
+        tm))))
+
+;; Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets).
+(def xa-air-l-r1w-taint-edges (args fn tm)
+  (if (null args)
+    tm
+    (let* ((a (car args))
+           (br (cond ((eq (xa-air-v-op-tag a) 'blk-ref) a) ((eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a)) (t nil)))
+           (bi (if (null br) nil (get (xa-air-fn-blkidx fn) (xa-air-v-op-arg1 br)))))
+      (xa-air-l-r1w-taint-edges (cdr args) fn
+        (if (numberp bi)
+          (xa-air-l-r1w-taint-params (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) bi)) (nth 2 br) tm)
+          tm)))))
+
+;; One pass of the taint analysis over `blocks[b..nb)`.
+(def xa-air-l-r1w-taint-blks (blocks b nb fn preds tm)
+  (if (fx>= b nb)
+    tm
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (tm1 (xa-air-l-r1w-taint-insts insts 0 (vec-len insts) b fn preds tm))
+           (term (xa-air-blk-term blk)))
+      (xa-air-l-r1w-taint-blks blocks (fx+ b 1) nb fn preds
+        (if (pairp term) (xa-air-l-r1w-taint-edges (xa-air-term-args term) fn tm1) tm1)))))
+
+;; Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
+(def xa-air-l-r1w-taint-fix (blocks nb fn preds tm)
+  (let ((tm1 (xa-air-l-r1w-taint-blks blocks 0 nb fn preds tm)))
+    (if (fx= (map-len tm1) (map-len tm)) tm1 (xa-air-l-r1w-taint-fix blocks nb fn preds tm1))))
+
+;; `attrs` without its `tag0` entries.
+(def xa-air-l-r1w-drop-tag0 (attrs acc)
+  (cond
+    ((null attrs) (reverse acc))
+    ((and (pairp (car attrs)) (equal (str (car (car attrs))) "tag0")) (xa-air-l-r1w-drop-tag0 (cdr attrs) acc))
+    (t (xa-air-l-r1w-drop-tag0 (cdr attrs) (cons (car attrs) acc)))))
+
+;; True when `ins` is an `l.fix.word` carrying `tag0` whose operand is tainted in `tm`.
+(def xa-air-l-r1w-strip-p (ins tm)
+  (and (equal (str (xa-air-inst-op ins)) "l.fix.word")
+       (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0")
+       (pairp (xa-air-inst-args ins))
+       (xa-air-l-r1w-tainted-op-p (car (xa-air-inst-args ins)) tm)))
+
+;; Instructions of one block with the `tag0` of every tainted `l.fix.word` dropped, or nil when none is.
+(def xa-air-l-r1w-insts (insts i n tm acc chg)
+  (if (fx>= i n)
+    (if chg (xa-air-list-to-vec (reverse acc)) nil)
+    (let ((ins (vec-ref insts i)))
+      (if (xa-air-l-r1w-strip-p ins tm)
+        (xa-air-l-r1w-insts insts (fx+ i 1) n tm
+          (cons (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins) (xa-air-inst-facts ins)
+                  (xa-air-inst-src ins) (xa-air-l-r1w-drop-tag0 (xa-air-inst-attrs ins) nil))
+            acc)
+          t)
+        (xa-air-l-r1w-insts insts (fx+ i 1) n tm (cons ins acc) chg)))))
+
+;; Blocks `blocks[b..)` rewritten by xa-air-l-r1w-insts onto `acc`, with `chg` true once any block changed.
+(def xa-air-l-r1w-blks (blocks b nb tm acc chg)
+  (if (fx>= b nb)
+    (if chg (xa-air-list-to-vec (reverse acc)) nil)
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (ni (xa-air-l-r1w-insts insts 0 (vec-len insts) tm nil nil)))
+      (xa-air-l-r1w-blks blocks (fx+ b 1) nb tm
+        (cons (if (null ni)
+                blk
+                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni
+                  (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
+          acc)
+        (or chg (not (null ni)))))))
+
+;; GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
+;; Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
+;; built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
+;; shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+(def xa-air-l-r1w-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (xa-air-v-nblks blocks)))
+    (if (fx= nb 0)
+      fn
+      (let* ((preds0 (put (map) (xa-air-blk-name (vec-ref blocks 0)) (cons 1 -1)))
+             (preds (xa-air-l-r1w-preds blocks 0 nb preds0))
+             (tm (xa-air-l-r1w-taint-fix blocks nb fn preds (map)))
+             (nbs (if (fx= (map-len tm) 0) nil (xa-air-l-r1w-blks blocks 0 nb tm nil nil))))
+        (if (null nbs)
+          fn
+          (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+            (xa-air-fn-caps fn) nbs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+            (xa-air-fn-attrs fn)))))))
 
 ;; Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 (def xa-air-h2l-fresh-val (st)
@@ -34198,9 +34510,10 @@
 (def xa-air-h2l-emit-facts (dsts op args facts attrs st)
   (xa-air-h2l-emit-inst (xa-air-mk-inst dsts op args facts (xa-air-h2l-st-src st) attrs) st))
 
-;; Emit a single-destination AIR-L instruction writing into an already-named SSA variable.
+;; Emit a single-destination AIR-L instruction writing into an already-named SSA variable (noting a fixnum built by
+;; construction, xa-air-h2l-note-fxw).
 (def xa-air-h2l-emit-dst (dname ty op args attrs st)
-  (xa-air-h2l-emit (list (list dname ty)) op args attrs st))
+  (xa-air-h2l-emit (list (list dname ty)) op args attrs (xa-air-h2l-note-fxw dname op args st)))
 
 ;; Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes.
 (def xa-air-h2l-emit-fresh (ty op args st)
@@ -34923,7 +35236,8 @@
       (cdr rr))))
 
 ;; Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
-;; integer operations.
+;; integer operations. A product of two variables untags the operand without a visible tag witness
+;; (xa-air-h2l-mul-untag-b-p), so its tagged factor is the checked or by-construction one.
 (def xa-air-h2l-emit-fx (op a-op b-op dst attrs a-fix b-fix a-const b-const st)
   (let* ((gr (xa-air-h2l-guard-fx2 a-op b-op a-fix b-fix a-const b-const st))
          (wa-op (nth 0 gr))
@@ -34951,8 +35265,9 @@
                    ((not (null b-const))
                     (xa-air-h2l-emit-fresh "i64" "l.mul" (list wa-op (list 'imm-i (cdr b-const))) st1))
                    (t
-                    (let ((aur (xa-air-h2l-emit-fresh "i64" "l.sar" (list wa-op (list 'imm-i 3)) st1)))
-                      (xa-air-h2l-emit-fresh "i64" "l.mul" (list (list 'var (car aur)) wb-op) (cdr aur)))))))
+                    (let* ((sw (xa-air-h2l-mul-untag-b-p a-op b-op a-fix b-fix st1))
+                           (ur (xa-air-h2l-emit-fresh "i64" "l.sar" (list (if sw wb-op wa-op) (list 'imm-i 3)) st1)))
+                      (xa-air-h2l-emit-fresh "i64" "l.mul" (list (list 'var (car ur)) (if sw wa-op wb-op)) (cdr ur)))))))
          (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car rr))) t0-attrs (cdr rr))))
       ((equal op "h.fx.shl")
        (let* ((sr (if (not (null b-const))
@@ -35043,7 +35358,8 @@
       (cons rw))))
 
 ;; Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
-;; runtime fallback (`rt_add2`/`sub2`/`mul2`).
+;; runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
+;; first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 (def xa-air-h2l-emit-gen-arith (info a-op b-op dst a-fix b-fix a-const b-const st)
   (let* ((ovf-op (nth 0 info))
          (rt-lbl (nth 1 info))
@@ -35068,7 +35384,9 @@
                        (fblk (car brf))
                        (s0 (xa-air-h2l-close-blk (xa-air-h2l-br-term ok-v fblk nil sblk nil src) (cdr brf))))
                   (xa-air-h2l-open-blk fblk nil nil s0))))
-         (bdr (xa-air-h2l-emit-gen-arith-body ovf-op is-mul wa-op wb-op a-const b-const (null ok-v) oblk sblk src st2))
+         (sw (and is-mul (null a-const) (null b-const) (xa-air-h2l-mul-untag-b-p a-op b-op a-fix b-fix st2)))
+         (bdr (xa-air-h2l-emit-gen-arith-body ovf-op is-mul (if sw wb-op wa-op) (if sw wa-op wb-op) a-const b-const
+                (null ok-v) oblk sblk src st2))
          (rw (car bdr))
          (st5 (cdr bdr))
          (st6 (xa-air-h2l-open-blk oblk nil nil st5))
@@ -174348,9 +174666,11 @@ mF U2 ^ !mF0 xA8w
 (def xa-be-x64-ra-remat (air-fn0 fast-ra-p check-p target nogc-fns)
   (xa-be-x64-ra-remat-ipra air-fn0 fast-ra-p check-p target nogc-fns nil))
 
-;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
-(def xa-be-x64-ra-remat-ipra (air-fn0 fast-ra-p check-p target nogc-fns ipra-m)
-  (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
+;; function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+(def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m)
+  (let* ((air-fn0 (xa-air-l-r1w-fn air-fn00))
+         (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc air-fn target nogc-fns) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
@@ -202226,9 +202546,11 @@ mF U2 ^ !mF0 xA8w
           ir1
           (xa-be-a64-rot-apply (car rc) (cdr rc) nil))))))
 
-;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers.
-(def xa-be-a64-ra-remat-nhr-ipra (air-fn0 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m)
-  (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
+;; after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+(def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m)
+  (let* ((air-fn0 (xa-air-l-r1w-fn air-fn00))
+         (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr air-fn target fn-lbl-map nhr-m) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
