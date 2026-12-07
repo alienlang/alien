@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_alien_s_s2_p1c_fuzz.aln -- Typed Alien-S S2 (MMIO, I/O fences) + P1c differential fuzz vs a C oracle
 ;;; Usage: [COMPILER=build/alien-compiler] [S2P1C_SEED=1] [S2P1C_BATCHES=8] [S2P1C_INPUTS=16 (max 60)] [S2P1C_JOBS=16]
-;;;        [S2P1C_MUTANT=name] ./tests/run_alien_s_s2_p1c_fuzz.aln [work-dir]
+;;;        [S2P1C_MUTANT=name] [ALIEN_SANITIZER_CC=clang] ./tests/run_alien_s_s2_p1c_fuzz.aln [work-dir]
 ;;; Generates S2P1C_BATCHES x 256 random Typed Alien-S leaves aimed at checked MMIO (alignment, bounds, u32 value range,
 ;;; adjacent same-address accesses), I/O fences across transitive call-leaf chains, P1c loop versioning and invariant
 ;;; hoisting, read-modify-write fusion, proven-nonzero tzcnt and eager compare-and-return, plus their C translation.
@@ -742,7 +742,7 @@
   (let* ((dir (sh/mktemp-dir "s2p1c-san"))
          (_w (write-file (cat dir "/t.c") "int main(void) { return 0; }\n"))
          (san (list "-O2" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
-         (clang (let ((c (sh/which "clang.par"))) (if (null c) (sh/which "clang") c)))
+         (clang (let ((c (env-or "ALIEN_SANITIZER_CC" ""))) (if (equal c "") (sh/which "clang") c)))
          (r (cond
               ((san-links-p gcc san dir) (cons gcc san))
               ((and (not (null clang)) (san-links-p clang san dir))

@@ -4483,7 +4483,7 @@
 ;; queries, sanitize) over a freshly generated fixture with leak detection on; [SKIP] when no compiler links a
 ;; sanitizer build.
 (def run-html5-c-sanitizer ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let ((cc (sanitizer-cc (list (env-nonempty-nil "ALIEN_SANITIZER_CC") (sh/which "clang.par") (sh/which "clang") (sh/which "cc")
+  (let ((cc (sanitizer-cc (list (env-nonempty-nil "ALIEN_SANITIZER_CC") (sh/which "clang") (sh/which "cc")
                                 (sh/which "gcc")) tmp-dir)))
     (if (null cc)
       (progn (print "[SKIP] bench/html5 C baseline under ASan/LSan/UBSan: no compiler links -fsanitize=address,undefined") tally)
@@ -5355,7 +5355,7 @@
 
 ;; Runs the bench/raft C baseline under ASan, LSan and UBSan; [SKIP] when no compiler links a sanitizer build.
 (def run-raft-c-sanitizer ((repo-dir str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let ((cc (sanitizer-cc (list (env-nonempty-nil "ALIEN_SANITIZER_CC") (sh/which "clang.par")
+  (let ((cc (sanitizer-cc (list (env-nonempty-nil "ALIEN_SANITIZER_CC")
                                 (sh/which "clang") (sh/which "cc") (sh/which "gcc")) tmp-dir)))
     (if (null cc)
       (progn (print "[SKIP] bench/raft C baseline under ASan/LSan/UBSan: no compiler links -fsanitize=address,undefined") tally)

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_alien_s_s1_fuzz.aln -- Typed Alien-S S1 differential fuzz: x86-64 + AArch64 vs a C reference oracle
-;;; Usage: [COMPILER=build/alien-compiler] [S1_FUZZ_SCALE=1] [S1_FUZZ_SEED=1] ./tests/run_alien_s_s1_fuzz.aln [work-dir]
+;;; Usage: [COMPILER=build/alien-compiler] [S1_FUZZ_SCALE=1] [S1_FUZZ_SEED=1] [ALIEN_SANITIZER_CC=clang] ./tests/run_alien_s_s1_fuzz.aln [work-dir]
 ;;; Builds tests/alien_s_s1_fuzz_test.aln into a driver, runs its static checks, emits o0/opt/fast-RA ELFs for
 ;;; x86-64 and AArch64, builds tests/alien_s_s1_fuzz_ref.c with gcc -O2 and clang -fsanitize=address,undefined,
 ;;; and requires byte-identical stdout plus exit code (0, or 99 for a trap) on every deterministic case line.
@@ -571,17 +571,28 @@
          (ok (and (not (null pre)) (= (at (sh/exec-cmd (append pre (list "/bin/true")) "") 0) 0))))
     (if ok pre (progn (print "[SKIP] S1 fuzz memory cap: systemd-run user scope not available") nil))))
 
+;; Sanitizer oracle compiler: $ALIEN_SANITIZER_CC, else clang, kept only if it links an ASan+UBSan program, so a
+;; compiler without sanitizer runtimes reports SKIP rather than a reference-build FAIL.
+(def- san-cc ((work str)) -> (? str) (!fs-ro !fs !io !exec)
+  (let* ((env (env-nonempty "ALIEN_SANITIZER_CC" "")) (cc (if (equal env "") (sh/which "clang") env))
+         (src (cat work "/san_probe.c")) (bin (cat work "/san_probe")))
+    (cond ((null cc) (progn (print "[SKIP] S1 fuzz clang ASan+UBSan reference: clang not found") nil))
+          ((and (write-file src "int main(void) { return 0; }\n")
+                (= (at (sh/exec-cmd (list cc "-fsanitize=address,undefined" "-o" bin src) "") 0) 0)) cc)
+          (t (progn (print (cat "[SKIP] S1 fuzz clang ASan+UBSan reference: " cc " links no sanitizer runtime"
+                                " (set ALIEN_SANITIZER_CC)")) nil)))))
+
 ;; Builds the C references, runs every job over all cases in one parallel shell, and checks the logs.
 (def- run-jobs ((work str) (qemu (? str)) (scale any)) -> bool (!fs-ro !fs !io !exec)
   (let* ((cases (all-cases scale (rp-count scale)))
          (cases-file (cat work "/cases.txt"))
          (_w (write-file cases-file (cat (string-join cases "\n") "\n")))
          (gcc (sh/which "gcc"))
-         (clang (let ((c (sh/which "clang.par"))) (if (null c) (sh/which "clang") c)))
+         (clang (san-cc work))
          (ref-gcc (build-ref gcc (list "-O2" "-std=c11" "-Wall" (rp-define work)) (cat work "/ref-gcc") "gcc -O2"))
-         (ref-san (build-ref clang (list "-O1" "-g" "-std=c11" "-Wall" (rp-define work)
-                                         "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
-                    (cat work "/ref-san") "clang ASan+UBSan"))
+         (ref-san (if (null clang) nil
+                    (build-ref clang (list "-O1" "-g" "-std=c11" "-Wall" (rp-define work) "-fsanitize=address,undefined"
+                                           "-fno-sanitize-recover=all") (cat work "/ref-san") "clang ASan+UBSan")))
          (jobs (job-list work ref-gcc ref-san qemu))
          (script (cat "ASAN_OPTIONS=detect_leaks=1:exitcode=86; export ASAN_OPTIONS\n"
                       "UBSAN_OPTIONS=halt_on_error=1:exitcode=87; export UBSAN_OPTIONS\n"
