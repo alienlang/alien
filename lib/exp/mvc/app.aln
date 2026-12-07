@@ -1465,7 +1465,7 @@
                                ((maint (pid sym)) (spawn (lambda () -> bool (maintenance-loop s wall 0 0)) nil))
                                (bd (make-bootdeferred cfg p k s routes gate dc))
                                (cell-init (if (null orig-host) nil (build-bound-origin bd orig orig-host)))
-                               (fixed-rt (if (null cell-init) nil (assemble-unified-runtime bd cell-init)))
+                               ((fixed-rt (? Runtime)) (if (null cell-init) nil (assemble-unified-runtime bd cell-init)))
                                ((cell (pid RtCellCmd)) (spawn (lambda () -> bool (rt-cell-loop cell-init nil nil)) nil)))
                           (res/Ok (make-mvcruntimehandle cell rt-tag epoch-tag orig fixed-rt bd shards revoke pool maint))))))))))))))))
 
