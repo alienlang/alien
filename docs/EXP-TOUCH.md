@@ -1,8 +1,8 @@
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-touch-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/alien-touch-icon.svg">
-    <img src="assets/alien-touch-icon.svg" alt="AlienTouch icon" width="44">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-touch-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-touch-banner-light.svg">
+    <img src="assets/alien-touch-banner-light.svg" alt="AlienTouch: Native Cross-Platform UI Framework" width="440">
   </picture>
 </p>
 

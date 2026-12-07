@@ -1,8 +1,8 @@
-<p align="center">
+<p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-lockup-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/alien-lockup-light.svg">
-    <img alt="Alien (Agent Language: Immutable, Effect-safe, Native)" src="assets/alien-lockup-light.svg" width="520">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-lang-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-lang-banner-light.svg">
+    <img src="assets/alien-lang-banner-light.svg" alt="Alien Language: Pure Native S-Expression Compiler" width="440">
   </picture>
 </p>
 
