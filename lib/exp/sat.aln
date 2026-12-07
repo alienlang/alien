@@ -54,7 +54,7 @@
   ;; Validates proper clause shape and every raw literal; -1 is malformed, -2 is oversized.
   ;; The heterogeneous box exposes the raw value to tag checks without a premature list guard.
   (def- (count-lits a) ((input a) (n i64) (used i64) (limit i64)) -> i64
-    (let ((xs (vec-ref (vec 0 input) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec 0 input) k__))))
       (cond
       ((null xs) used)
       ((not (pairp xs)) -1)
@@ -66,7 +66,7 @@
 
   ;; Rejects malformed tails, even after a clause that already determines satisfiability.
   (def- (count-clauses a) ((input a) (n i64) (k i64) (used i64) (max-c i64) (max-l i64)) -> Counts
-    (let ((xs (vec-ref (vec 0 input) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec 0 input) k__))))
       (cond
       ((null xs) (make-counts k used ""))
       ((not (pairp xs)) (make-counts k used "invalid-clauses"))
@@ -156,7 +156,7 @@
   ;; Validates untrusted CNF values and clamps caller budgets before any allocation by size.
   (def (sat-solve-opts a b) ((raw-n a) (raw-cnf b) (opts SatOpts)) -> SatResult
     (let ((nvars (if (numberp raw-n) (int raw-n) -1))
-          (clauses (vec-ref (vec 0 raw-cnf) 1)))
+          (clauses (let ((k__ 1)) (vec-ref (vec 0 raw-cnf) k__))))
       (cond
       ((< nvars 0) (Unknown "invalid-nvars"))
       ((or (< (satopts-max-vars opts) 0) (< (satopts-max-clauses opts) 0)
@@ -177,7 +177,7 @@
 
   ;; Builds a dense assignment from exactly one signed literal per variable, in variable order.
   (def- (read-model b) ((input b) (v i64) (n i64) (a !i64-vec)) -> !i64-vec
-    (let ((xs (vec-ref (vec 0 input) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec 0 input) k__))))
       (cond
       ((fx> v n) (put a 0 (if (null xs) 1 0)))
       ((not (pairp xs)) a)
@@ -201,7 +201,7 @@
   ;; Checks a total signed model in O(variables + raw CNF size) time.
   (def (sat-verify-model a b c) ((raw-n a) (raw-cnf b) (model c)) -> bool
     (let ((nvars (if (numberp raw-n) (int raw-n) -1))
-          (clauses (vec-ref (vec 0 raw-cnf) 1)))
+          (clauses (let ((k__ 1)) (vec-ref (vec 0 raw-cnf) k__))))
       (and (in-range nvars 0 (hard-vars))
          (fx= (len (counts-problem (count-clauses clauses nvars 0 0 (hard-clauses) (hard-lits)))) 0)
          (let ((a (read-model model 1 nvars (i64-vec-make (fx+ nvars 1) 0))))
@@ -212,8 +212,8 @@
   ;; formula and the earlier lemmas.
   (def (sat-verify-rup a b c) ((raw-n a) (raw-cnf b) (raw-proof c)) -> bool
     (let ((nvars (if (numberp raw-n) (int raw-n) -1))
-          (clauses (vec-ref (vec 0 raw-cnf) 1))
-          (proof (vec-ref (vec 0 raw-proof) 1)))
+          (clauses (let ((k__ 1)) (vec-ref (vec 0 raw-cnf) k__)))
+          (proof (let ((k__ 1)) (vec-ref (vec 0 raw-proof) k__))))
       (and (in-range nvars 0 (hard-vars))
          (let* ((cs (count-clauses clauses nvars 0 0 (hard-clauses) (hard-lits)))
                 (ps (count-clauses proof nvars 0 0 (proof-max-clauses) (proof-max-lits))))
@@ -304,7 +304,7 @@
   ;; Formats a valid bounded CNF without dropping or renumbering literals.
   (def (dimacs-format a b) ((raw-n a) (raw-cnf b)) -> (r/Result str str)
     (let ((nvars (if (numberp raw-n) (int raw-n) -1))
-          (clauses (vec-ref (vec 0 raw-cnf) 1)))
+          (clauses (let ((k__ 1)) (vec-ref (vec 0 raw-cnf) k__))))
       (if (not (in-range nvars 0 (hard-vars))) (r/Err "dimacs: invalid variable count")
       (let ((cs (count-clauses clauses nvars 0 0 (hard-clauses) (hard-lits))))
         (if (fx> (len (counts-problem cs)) 0) (r/Err (cat "dimacs: " (counts-problem cs)))

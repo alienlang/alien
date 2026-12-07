@@ -20,7 +20,7 @@
   (struct Info (xx f64) (xy f64) (xz f64) (yy f64) (yz f64) (zz f64))
 
   ;; Erases a type only for explicit runtime layout checks before field access.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Safely extracts (mu, sigma, xi, loglik, se) even if the caller passes a forged value.
   (def (dist-evt-fit-data a) ((raw a)) -> (r/Result (tuple f64 f64 f64 f64 f64-vec) str)

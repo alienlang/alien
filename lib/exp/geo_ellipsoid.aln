@@ -159,7 +159,7 @@
   (def geo-hypot ((x f64) (y f64)) -> f64 (let ((v (hypot-k x y))) v))
 
   ;; Views a boxed value after checking its runtime tag or scalar kind.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
   ;; The axes and their squares must remain well inside the binary64 exponent range.
   (def- shape? ((a f64) (f f64)) -> bool
     (and (le 1.0e-100 a) (le a 1.0e100) (f64< (absm f) 0.1)))

@@ -23,7 +23,7 @@
   (defmacro state6 (x y z u v w) `(f64-vec-from-list (list ,x ,y ,z ,u ,v ,w)))
 
   ;; Refine a type only after checking the runtime tag, arity, and element representation.
-  (def- (narrow a b) ((v a)) -> b (at (vec 0 v) 1))
+  (def- (narrow a b) ((v a)) -> b (let ((k 1)) (at (vec 0 v) k)))
 
   ;; Check each physical field before accessor calls on untrusted structs.
   (def- (body-fields? a) ((v (vec a)) (i i64)) -> bool

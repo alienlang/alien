@@ -107,7 +107,7 @@
         (dense-loop y0 y1 z1 z2 a b c (f64-vec-set v i out) (fx+ i 1) n))))
 
   ;; Reifies a type already checked by a representation predicate.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Validates even reader-forged fields before any generated accessor can see them.
   (def- (read-interval a) ((step a)) -> (r/Result RadauStep str)
