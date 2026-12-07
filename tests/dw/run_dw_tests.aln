@@ -872,12 +872,12 @@
                     (match (exp.dw.format/dw-stripe-decode sc-lz enc (exp.dw.format/TrustWarehouse))
                       ((result/Err _) nil)
                       ((result/Ok dec) (fx= (exp.dw.column/dwstripe-rows dec) 10))))))
-         ;; 9. Opus H1 regression: raw 64-bit 0x7FFF_FFFF_FFFF_FFFF (> 61-bit fixnum) MUST NOT be fixnump!
+         ;; 9. Review H1 regression: raw 64-bit 0x7FFF_FFFF_FFFF_FFFF (> 61-bit fixnum) MUST NOT be fixnump!
          (raw-max64 (bytes-concat (list (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
                                         (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 127))))
          (big-iv (bytes-to-i64-vec raw-max64 0 1))
          (fix61-ok (not (fixnump (i64-vec-ref big-iv 0))))
-         ;; 10. Opus M1/M3 regressions: pack-cond rejects negative bv; mul-add1 bit-exact across AVX2 & tail lanes!
+         ;; 10. Review M1/M3 regressions: pack-cond rejects negative bv; mul-add1 bit-exact across AVX2 & tail lanes!
          (pk-neg-trapped
            (match (result/from-try
                     (xa-try (lambda () -> i32-vec
@@ -1979,7 +1979,7 @@
                            ((result/Ok r1) (fx> (len (exp.dw.sql_render/renderedsql-sql r1)) 30))
                            ((result/Err _) nil)))
                         ((result/Err _) nil))))
-         ;; 6. Codex adversarial hardening: window F32 SUM, window i61 overflow, CAST(str AS f64) error, semi-join residual _l/_r!
+         ;; 6. Adversarial-review hardening: window F32 SUM, window i61 overflow, CAST(str AS f64) error, semi-join residual _l/_r!
          (sc-s (match (exp.dw.schema/dw-make-schema "s"
                         (exp.dw.schema/dw-pvec-from-list
                           (list (exp.dw.schema/make-dwcoldef "k" (exp.dw.schema/DwI64) nil)
