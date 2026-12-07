@@ -4773,7 +4773,9 @@ xa_air_opt_l_sbpos_rt_gated_p(Rtn) ->
         (Rtn =:= "rt_ffi_write_leb128") orelse
         (Rtn =:= "rt_ffi_write_zigzag") orelse
         (Rtn =:= "rt_ffi_write_zigzag_from") orelse
-        (Rtn =:= "rt_ffi_write_zigzag_array")).
+        (Rtn =:= "rt_ffi_write_zigzag_array") orelse
+        (Rtn =:= "rt_ffi_write_bytes") orelse
+        (Rtn =:= "rt_ffi_write_i64_dec")).
 
 %% True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
@@ -4850,7 +4852,7 @@ xa_air_opt_l_sbpos_safe_op_p(Op) ->
                                                         (Op =:= "l.lt") orelse
                                                         (Op =:= "l.le"));
                                                     false -> case (C2 =:= 109) of
-                                                        true -> ((Op =:= "l.mul") orelse (Op =:= "l.mul.ovf"));
+                                                        true -> ((Op =:= "l.mul") orelse (Op =:= "l.mul.ovf") orelse (Op =:= "l.memcpy"));
                                                         false -> case (C2 =:= 110) of
                                                             true -> ((Op =:= "l.ne") orelse (Op =:= "l.neg") orelse (Op =:= "l.not") orelse (Op =:= "l.nop"));
                                                             false -> case (C2 =:= 111) of
@@ -5043,6 +5045,8 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
                             (Rtn =:= "rt_ffi_write_f64") orelse
                             (Rtn =:= "rt_ffi_write_leb128") orelse
                             (Rtn =:= "rt_ffi_write_zigzag") orelse
+                            (Rtn =:= "rt_ffi_write_bytes") orelse
+                            (Rtn =:= "rt_ffi_write_i64_dec") orelse
                             (Rtn =:= "rt_ffi_ptr_add")) of
                             true -> al_put(NzM, P1, true);
                             false -> NzM
@@ -5069,6 +5073,8 @@ xa_air_opt_l_sbpos_rt_fix_ret_p(Rtn) ->
         (Rtn =:= "rt_ffi_write_zigzag") orelse
         (Rtn =:= "rt_ffi_write_zigzag_from") orelse
         (Rtn =:= "rt_ffi_write_zigzag_array") orelse
+        (Rtn =:= "rt_ffi_write_bytes") orelse
+        (Rtn =:= "rt_ffi_write_i64_dec") orelse
         (Rtn =:= "rt_ffi_find_json_special") orelse
         (Rtn =:= "rt_ffi_skip_json_ws")).
 

@@ -2782,7 +2782,8 @@ def xa_air_opt_l_hdr_clone_insts(insts, i, n, dpfx, sm, acc):
         )
         return xa_air_opt_l_hdr_clone_insts(insts, al_wrap((i + 1)), n, dpfx, map_put(sm, onm, [sym("var"), nnm]), cons(nins, acc))
 
-# Checks if block `b-body` (with 0 params) is a 2-inst Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`.
+# Checks if block `b-body` (with 0 params) ends with a Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`
+# preceded only by pure trap-free scalar ops (`xa-air-opt-l-hdr-pure-insts-p`).
 # local
 def xa_air_opt_l_hdr_sb_body_p(blocks, blkidx, b_body):
     if ((b_body is None) or (b_body <= 0)):
@@ -2790,15 +2791,18 @@ def xa_air_opt_l_hdr_sb_body_p(blocks, blkidx, b_body):
     else:
         blk = al_vec_ref(blocks, b_body)
         insts = xa_air_blk_insts(blk)
+        ni = al_len(insts)
         term = xa_air_blk_term(blk)
         if ((not (xa_air_blk_params(blk) is None)) or
-            (not al_num_eq(al_len(insts), 2)) or
+            (ni < 2) or
+            (ni > 8) or
             (term is None) or
-            (not al_equal(str(xa_air_term_op(term)), "br"))):
+            (not al_equal(str(xa_air_term_op(term)), "br")) or
+            (not al_truthy(xa_air_opt_l_hdr_pure_insts_p(insts, 0, al_wrap((ni - 2)))))):
             return None
         else:
-            i0 = insts[0]
-            i1 = insts[1]
+            i0 = al_vec_ref(insts, al_wrap((ni - 2)))
+            i1 = al_vec_ref(insts, al_wrap((ni - 1)))
             d0s = xa_air_inst_dsts(i0)
             d1s = xa_air_inst_dsts(i1)
             vsb = (xa_air_v_dst_name(head(d0s)) if (pairp(d0s) and (tail(d0s) is None)) else None)

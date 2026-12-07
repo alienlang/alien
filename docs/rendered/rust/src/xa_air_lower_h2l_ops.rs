@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -558,6 +558,109 @@ pub fn xa_air_h2l_guard(cmp: Val, args: Val, fail: Val, src: Val, st: Val) -> Va
     let __th_1 = tail(next);
     let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(test), head(next), None, fail, None, src), __th_1);
     xa_air_h2l_open_blk(head(next), None, None, __th_2)
+}
+
+/// Guard an inline FFI base pointer (and optional byte offset) as fixnums with `wp > 0` (and `wp + wo > 0`),
+/// branching to `fail` on any edge case and returning `(cons ptr-var st)` in the open fast block.
+// local
+fn xa_air_h2l_emit_ffi_ptr_guard(p_op: Val, off_op: Val, kp: Val, koff: Val, fail: Val, src: Val, st: Val) -> Val {
+    let s0 = (if al_truthy(&(kp)) { st } else { xa_air_h2l_emit_fix_guard(p_op, fail, src, st) });
+    let wpr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![p_op], s0);
+    let s1 = xa_air_h2l_guard("l.gt", vec![vec![sym("var"), head(wpr)], vec![sym("imm-i"), 0]], fail, src, tail(wpr));
+    if off_op.is_none() {
+        let sr = xa_air_h2l_emit_fresh("i64", "l.shr", vec![vec![sym("var"), head(wpr)], vec![sym("imm-i"), 3]], s1);
+        xa_air_h2l_emit_fresh_attrs(
+            "ptr",
+            "l.i64.to.ptr",
+            vec![vec![sym("var"), head(sr)]],
+            vec![vec!["cap", "ffi"]],
+            tail(sr)
+        )
+    } else {
+        let s2 = (if al_truthy(&(koff)) { s1 } else { xa_air_h2l_emit_fix_guard(off_op, fail, src, s1) });
+        let wor = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![off_op], s2);
+        let sumr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.add",
+            vec![vec![sym("var"), head(wpr)], vec![sym("var"), head(wor)]],
+            tail(wor)
+        );
+        let s3 = xa_air_h2l_guard("l.gt", vec![vec![sym("var"), head(sumr)], vec![sym("imm-i"), 0]], fail, src, tail(sumr));
+        let sr = xa_air_h2l_emit_fresh("i64", "l.shr", vec![vec![sym("var"), head(sumr)], vec![sym("imm-i"), 3]], s3);
+        xa_air_h2l_emit_fresh_attrs(
+            "ptr",
+            "l.i64.to.ptr",
+            vec![vec![sym("var"), head(sr)]],
+            vec![vec!["cap", "ffi"]],
+            tail(sr)
+        )
+    }
+}
+
+/// Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
+/// `(tc.load sandbox == 2)` and address guards, falling back to the cold runtime routine on edge cases.
+// local
+fn xa_air_h2l_emit_ffi_copy(copy_at_p: Val, args: Val, orig_args: Val, klen: Val, valtbl: Val, blocks: Val, kmap: Val, dst: Val, attrs: Val, st0: Val) -> Val {
+    let src = xa_air_h2l_st_src(st0);
+    let slow = xa_air_h2l_fresh_blk(st0);
+    let fail = head(slow);
+    let join = xa_air_h2l_fresh_blk(tail(slow));
+    let sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
+        tail(join)
+    );
+    let sbc = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]],
+        tail(sbm)
+    );
+    let sbo = xa_air_h2l_fresh_blk(tail(sbc));
+    let s0 = {
+        let __th_1 = tail(sbo);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(sbc), fail, None, head(sbo), None, src), __th_1);
+        xa_air_h2l_open_blk(head(sbo), None, None, __th_2)
+    };
+    let kd = xa_air_h2l_arg_fix_p(1, None, orig_args, args, kmap, valtbl, blocks);
+    let kdo = if al_truthy(&(copy_at_p)) {
+        xa_air_h2l_arg_fix_p(2, None, orig_args, args, kmap, valtbl, blocks)
+    } else {
+        None
+    };
+    let ks = xa_air_h2l_arg_fix_p((if al_truthy(&(copy_at_p)) { 3 } else { 2 }), None, orig_args, args, kmap, valtbl, blocks);
+    let kso = if al_truthy(&(copy_at_p)) {
+        xa_air_h2l_arg_fix_p(4, None, orig_args, args, kmap, valtbl, blocks)
+    } else {
+        None
+    };
+    let dr = xa_air_h2l_emit_ffi_ptr_guard(nth(1, args), (if al_truthy(&(copy_at_p)) { nth(2, args) } else { None }), kd, kdo, fail, src, s0);
+    let sr = xa_air_h2l_emit_ffi_ptr_guard(nth((if al_truthy(&(copy_at_p)) { 3 } else { 2 }), args), (if al_truthy(&(copy_at_p)) { nth(4, args) } else { None }), ks, kso, fail, src, tail(dr));
+    let s1 = if (klen > 0) {
+        xa_air_h2l_emit_facts(
+            None,
+            "l.memcpy",
+            vec![vec![sym("var"), head(dr)], vec![sym("var"), head(sr)], vec![sym("imm-i"), klen]],
+            None,
+            None,
+            tail(sr)
+        )
+    } else {
+        tail(sr)
+    };
+    let res = xa_air_h2l_emit_fresh("val", "h.const", vec![vec![sym("imm-i"), klen]], s1);
+    let s2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(res)], src), tail(res));
+    let s3 = xa_air_h2l_open_blk(fail, None, vec!["cold"], s2);
+    let ret = xa_air_h2l_emit_fresh_attrs(
+        "val",
+        "call.rt",
+        args,
+        (if attrs.is_none() { vec![vec!["cap", "ffi"]] } else { attrs }),
+        s3
+    );
+    let s4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(ret)], src), tail(ret));
+    xa_air_h2l_open_blk(head(join), vec![vec![dst, "val", None]], None, s4)
 }
 
 /// Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
@@ -4041,6 +4144,43 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
         (d0ty == "f64") &&
         al_truthy(&(xa_air_h2l_op_may_be_kind_p(nth(0, args), kmap, valtbl, blocks, "f64")))) {
         xa_air_h2l_lower_f64_unbox_op(orig_args, args, st0, kmap, dst, has_a0, ak0)
+    } else if ((op == "call.rt") &&
+        pairp(dsts) &&
+        tail(dsts).is_none() &&
+        (d0ty.is_none() || (d0ty == "val")) &&
+        pairp(args) &&
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) &&
+        al_truthy(&({
+            let cn = (xa_air_v_op_arg1(nth(0, args))).to_string();
+            al_or(
+                if (cn == "rt_ffi_memcpy") {
+                    if (xa_list_len(args) == 4) {
+                        {
+                            let kc = xa_air_h2l_const_fixnum(nth(3, args), valtbl, blocks);
+                            ((!kc.is_none()) && ((tail(kc) >= 0) && (tail(kc) <= 64)))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                },
+                || if (cn == "rt_ffi_copy_at") {
+                    if (xa_list_len(args) == 6) {
+                        {
+                            let kc = xa_air_h2l_const_fixnum(nth(5, args), valtbl, blocks);
+                            ((!kc.is_none()) && ((tail(kc) >= 0) && (tail(kc) <= 64)))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            )
+        }))) {
+        let cat_p = ((xa_air_v_op_arg1(nth(0, args))).to_string() == "rt_ffi_copy_at");
+        xa_air_h2l_emit_ffi_copy(cat_p, args, orig_args, tail(xa_air_h2l_const_fixnum(nth((if al_truthy(&(cat_p)) { 5 } else { 3 }), args), valtbl, blocks)), valtbl, blocks, kmap, dst, attrs, st0)
     } else if ((op == "call.rt") &&
         pairp(dsts) &&
         tail(dsts).is_none() &&

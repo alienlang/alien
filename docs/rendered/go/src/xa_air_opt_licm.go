@@ -3958,7 +3958,8 @@ func xaAirOptLHdrCloneInsts(insts any, i any, n any, dpfx any, sm any, acc any) 
 	}
 }
 
-// Checks if block `b-body` (with 0 params) is a 2-inst Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`.
+// Checks if block `b-body` (with 0 params) ends with a Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`
+// preceded only by pure trap-free scalar ops (`xa-air-opt-l-hdr-pure-insts-p`).
 // local
 func xaAirOptLHdrSbBodyP(blocks any, blkidx any, bBody any) any {
 	if ((bBody == nil) || (bBody <= 0)) {
@@ -3966,15 +3967,18 @@ func xaAirOptLHdrSbBodyP(blocks any, blkidx any, bBody any) any {
 	} else {
 		blk := alVecRef(blocks, bBody)
 		insts := xaAirBlkInsts(blk)
+		ni := alLen(insts)
 		term := xaAirBlkTerm(blk)
 		if ((!(xaAirBlkParams(blk) == nil)) ||
-			(!(alLen(insts) == 2)) ||
+			(ni < 2) ||
+			(ni > 8) ||
 			(term == nil) ||
-			(!(alEqual(alStr(xaAirTermOp(term)), "br")))) {
+			(!(alEqual(alStr(xaAirTermOp(term)), "br"))) ||
+			(!(alTruthy(xaAirOptLHdrPureInstsP(insts, 0, alWrap((ni - 2))))))) {
 			return nil
 		} else {
-			i0 := alVecRef(insts, 0)
-			i1 := alVecRef(insts, 1)
+			i0 := alVecRef(insts, alWrap((ni - 2)))
+			i1 := alVecRef(insts, alWrap((ni - 1)))
 			d0s := xaAirInstDsts(i0)
 			d1s := xaAirInstDsts(i1)
 			vsb := func() any { if (pairp(d0s) && (alTail(d0s) == nil)) { return xaAirVDstName(alHead(d0s)) }; return nil }()
