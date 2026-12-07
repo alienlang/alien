@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -883,7 +883,8 @@ pub fn xa_be_x64_vec_info(vty: Val) -> Val {
     }
 }
 
-/// Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot.
+/// Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot (a folded
+/// displacement, xa-be-x64-vsib-fold-fn, rides on the final load).
 pub fn xa_be_x64_emit_v_load(d0_xloc: Val, d0_ty: Val, rem: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let vi = xa_be_x64_vec_info(d0_ty);
     let tb = nth(3, vi);
@@ -892,13 +893,14 @@ pub fn xa_be_x64_emit_v_load(d0_xloc: Val, d0_ty: Val, rem: Val, loc_map: Val, v
     let areg = xa_be_x64_pick_gpr_temp(None);
     let tmp0 = xa_be_x64_fr_tmp0(fr);
     let tmp1 = xa_be_x64_fr_tmp1(fr);
+    let d = xa_be_x64_v_ext_disp(tail(tail(rem)));
     let s0 = (if (dx < 0) { xa_be_x64_emit(vec![98, 5, tmp0, tx], st) } else { st });
     let s1 = {
         let __th_1 = s0;
         let __th_2 = xa_be_x64_emit(vec![3, 5, tmp1, areg], __th_1);
         let __th_3 = xa_be_x64_emit_addr_add(areg, nth(0, rem), nth(1, rem), loc_map, vmap, fr, data_map, __th_2);
         let __th_4 = xa_be_x64_emit(
-            (if (tb <= 4) { vec![114, tx, areg, 0] } else { (if (tb <= 8) { vec![95, tx, areg, 0] } else { vec![97, tx, areg, 0] }) }),
+            (if (tb <= 4) { vec![114, tx, areg, d] } else { (if (tb <= 8) { vec![95, tx, areg, d] } else { vec![97, tx, areg, d] }) }),
             __th_3
         );
         let __th_5 = xa_be_x64_emit(vec![2, areg, 5, tmp1], __th_4);
@@ -911,7 +913,7 @@ pub fn xa_be_x64_emit_v_load(d0_xloc: Val, d0_ty: Val, rem: Val, loc_map: Val, v
     }
 }
 
-/// Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand.
+/// Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand (with any folded displacement).
 pub fn xa_be_x64_emit_v_store(vty: Val, rem: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let vi = xa_be_x64_vec_info(vty);
     let tb = nth(3, vi);
@@ -919,13 +921,14 @@ pub fn xa_be_x64_emit_v_store(vty: Val, rem: Val, loc_map: Val, vmap: Val, fr: V
     let areg = xa_be_x64_pick_gpr_temp(None);
     let tmp0 = xa_be_x64_fr_tmp0(fr);
     let tmp1 = xa_be_x64_fr_tmp1(fr);
+    let d = xa_be_x64_v_ext_disp(tail(tail(tail(rem))));
     let __th_1 = st;
     let __th_2 = xa_be_x64_emit(vec![98, 5, tmp0, tx], __th_1);
     let __th_3 = xa_be_x64_emit(vec![3, 5, tmp1, areg], __th_2);
     let __th_4 = xa_be_x64_emit_addr_add(areg, nth(0, rem), nth(1, rem), loc_map, vmap, fr, data_map, __th_3);
     let __th_5 = xa_be_x64_load_op_xmm(nth(2, rem), tx, loc_map, vmap, fr, data_map, __th_4);
     let __th_6 = xa_be_x64_emit(
-        (if (tb <= 4) { vec![115, areg, 0, tx] } else { (if (tb <= 8) { vec![96, areg, 0, tx] } else { vec![98, areg, 0, tx] }) }),
+        (if (tb <= 4) { vec![115, areg, d, tx] } else { (if (tb <= 8) { vec![96, areg, d, tx] } else { vec![98, areg, d, tx] }) }),
         __th_5
     );
     let __th_7 = xa_be_x64_emit(vec![2, areg, 5, tmp1], __th_6);
@@ -2054,26 +2057,6 @@ pub fn xa_be_x64_v_bytes(vty: Val) -> Val {
     }
 }
 
-/// Resolve a register-resident SIMD address `base + off` (base in a GPR) to `(list base-reg disp st)`: an i32
-/// immediate offset folds into the displacement, a GPR offset is summed into scratch r11 with one lea. Returns nil
-/// when the base or offset is not register-resident, leaving the memory-staged lowering to handle it.
-pub fn xa_be_x64_v_addr(op_base: Val, op_off: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
-    let bg = xa_be_x64_sel_op_gpr(op_base, loc_map, vmap, fr);
-    if (bg < 0) {
-        None
-    } else if (al_eq(xa_air_v_op_tag(op_off), sym("imm-i")) &&
-        al_truthy(&(xa_be_x64_i32_fits(xa_air_v_op_arg1(op_off))))) {
-        vec![bg, xa_air_v_op_arg1(op_off), st]
-    } else {
-        let og = xa_be_x64_sel_op_gpr(op_off, loc_map, vmap, fr);
-        if ((og < 0) || (og == 4)) {
-            None
-        } else {
-            vec![11, 0, xa_be_x64_emit(vec![148, 11, bg, og, 0, 0], st)]
-        }
-    }
-}
-
 /// Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
 /// for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
 pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
@@ -2300,15 +2283,11 @@ pub fn xa_be_x64_emit_v_fast(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, va
         let tb = nth(3, vi);
         let dx = xa_be_x64_op_xmm_id(d0_xloc);
         let opc = (if (tb == 32) { (if al_truthy(&(fl)) { 106 } else { 127 }) } else { (if (tb == 16) { (if al_truthy(&(fl)) { 97 } else { 81 }) } else { None }) });
-        let ad = if (opc.is_none() || (dx < 0)) {
+        if (opc.is_none() || (dx < 0)) {
             None
         } else {
-            xa_be_x64_v_addr(nth(0, rem), nth(1, rem), loc_map, vmap, fr, st)
-        };
-        if ad.is_none() {
-            None
-        } else {
-            xa_be_x64_emit(vec![opc, dx, nth(0, ad), nth(1, ad)], nth(2, ad))
+            let ad = xa_be_x64_v_mem_addr(nth(0, rem), nth(1, rem), tail(tail(rem)), loc_map, vmap, fr, st);
+            xa_be_x64_v_mem_emit(ad, opc, dx, xa_be_x64_v_kind(tb, fl), None)
         }
     } else if (opstr == "v.store") {
         let vty = if al_truthy(&(has_ty)) {
@@ -2321,15 +2300,11 @@ pub fn xa_be_x64_emit_v_fast(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, va
         let tb = xa_be_x64_v_bytes(vty);
         let sx = xa_be_x64_v_op_xid(nth(2, rem), loc_map, vmap, fr);
         let opc = (if (tb == 32) { (if al_truthy(&(fl)) { 107 } else { 128 }) } else { (if (tb == 16) { (if al_truthy(&(fl)) { 98 } else { 151 }) } else { None }) });
-        let ad = if (opc.is_none() || (sx < 0)) {
+        if (opc.is_none() || (sx < 0)) {
             None
         } else {
-            xa_be_x64_v_addr(nth(0, rem), nth(1, rem), loc_map, vmap, fr, st)
-        };
-        if ad.is_none() {
-            None
-        } else {
-            xa_be_x64_emit(vec![opc, nth(0, ad), nth(1, ad), sx], nth(2, ad))
+            let ad = xa_be_x64_v_mem_addr(nth(0, rem), nth(1, rem), tail(tail(tail(rem))), loc_map, vmap, fr, st);
+            xa_be_x64_v_mem_emit(ad, opc, sx, xa_be_x64_v_kind(tb, fl), true)
         }
     } else if ((opstr == "v.add") ||
         (opstr == "v.sub") ||

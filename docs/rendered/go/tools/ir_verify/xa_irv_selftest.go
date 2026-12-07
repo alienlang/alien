@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 85 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 86 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 package alien
 
@@ -1338,7 +1338,7 @@ func xavAirMirPosGroup02() []any {
 	}
 }
 
-// Positive MIR fixtures 03, entries 32-50 of xav-air-mir-positive-tests, in original suite order.
+// Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 // local
 func xavAirMirPosGroup03() []any {
 	return []any{
@@ -1713,6 +1713,23 @@ func xavAirMirPosGroup03() []any {
 			[]any{196, 15, 12, 13, 0, 3},
 			[]any{197, 8, 13, 12, -8, 2},
 			[]any{197, 9, 7, 1, 0, 1},
+			[]any{1, 0, 7},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-sibvec",
+			"xfn_sibvec_pos_1",
+			0,
+			true,
+			[]any{0, "xfn_sibvec_pos_1"},
+			[]any{210, 0, 7, 6, 0, 0, 0},
+			[]any{210, 15, 12, 13, 8, 3, 1},
+			[]any{210, 8, 13, 12, -129, 0, 2},
+			[]any{210, 9, 7, 1, 4096, 3, 3},
+			[]any{211, 7, 6, 15, 0, 0, 0},
+			[]any{211, 7, 6, 8, 127, 3, 1},
+			[]any{211, 6, 7, 0, -128, 0, 2},
+			[]any{211, 6, 7, 9, 128, 3, 3},
 			[]any{1, 0, 7},
 			[]any{21},
 		),
@@ -4395,7 +4412,7 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..209: 182"),
+		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..211: 182"),
 		alCons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
 		alCons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -4816,6 +4833,25 @@ func xavAirNegExpectedGroup16() XaiStrPairList {
 	}
 }
 
+// Expected rejection reasons of negative group 50 (the SIB vector moves 210 / 211).
+// local
+func xavAirNegExpectedGroup17() XaiStrPairList {
+	return []any{
+		alCons("air-mir-neg-sibvec-rsp-index", "xfn_sibvec_1021@2: forbidden rsp (reg 4) as SIB index in op 210"),
+		alCons("air-mir-neg-sibvec-st-rsp-index", "xfn_sibvec_1022@2: forbidden rsp (reg 4) as SIB index in op 211"),
+		alCons("air-mir-neg-sibvec-kind", "xfn_sibvec_1023@2: invalid SIB vector move operand in op 210"),
+		alCons("air-mir-neg-sibvec-scale", "xfn_sibvec_1024@2: invalid SIB vector move operand in op 211"),
+		alCons("air-mir-neg-sibvec-arity", "xfn_sibvec_1025@2: invalid SIB vector move operand in op 210"),
+		alCons("air-mir-neg-sibvec-float-kind", "xfn_sibvec_1026@2: invalid SIB vector move operand in op 211"),
+		alCons("air-mir-neg-sibvec-handler-xmm", "xfn_sibvec_1027@25: frame, thread-context or code-label word escapes into an XMM register"),
+		alCons("air-mir-neg-sibvec-frame-xmm", "xfn_sibvec_1028@25: frame, thread-context or code-label word escapes into an XMM register"),
+		alCons("air-mir-neg-sibvec-jtbl-xmm", "xfn_sibvec_1029@6: unscaled SIB load from a jump table"),
+		alCons("air-mir-neg-sibvec-frame-base-store", "xfn_sibvec_1030@6: forbidden SIB store via rcx"),
+		alCons("air-mir-neg-sibvec-frame-index-store", "xfn_sibvec_1031@6: forbidden SIB store with frame-derived index"),
+		alCons("air-mir-neg-sibvec-tc-store", "xfn_sibvec_1032@6: forbidden SIB store into the thread context"),
+	}
+}
+
 // Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 // case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 func xavAirNegExpected() XaiStrPairList {
@@ -4837,6 +4873,7 @@ func xavAirNegExpected() XaiStrPairList {
 			xavAirNegExpectedGroup14(),
 			xavAirNegExpectedGroup15(),
 			xavAirNegExpectedGroup16(),
+			xavAirNegExpectedGroup17(),
 		},
 		nil,
 	)
@@ -5082,7 +5119,7 @@ func xavStShapeErrors(rtTbls []any) *string {
 // check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 func xavAirMirPosCount() int64 {
-	return 121
+	return 122
 }
 
 // First string of `xs` already in `seen` (a repeated fixture name), or nil.

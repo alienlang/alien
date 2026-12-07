@@ -918,7 +918,7 @@ function xavAmirRtDataLblP(lbl) {
  * Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
  * Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
  * minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
- * SSE SIB movsd/movss 196/197; rejects Win64
+ * SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
  * probe 182); label ops route to `xav-amir-check-inst-labels`.
  */
 /** @template V @param {string} fnName @param {bigint} idx @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
@@ -930,12 +930,12 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 209n) ||
+      (op > 211n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..209: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..211: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1034,6 +1034,27 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
             (nth(5n, ins) <= 3n)))) {
             return (fnName + "@" + al_str(idx) + ": invalid SSE SIB load operand in op " + al_str(op));
           } else if ((xavI3(ins) === 4n)) {
+            return (fnName + "@" + al_str(idx) + ": forbidden rsp (reg 4) as SIB index in op " + al_str(op));
+          } else {
+            return null;
+          }
+        }
+        case 210n:
+        case 211n:
+        {
+          if ((!((alen === 7n) &&
+            al_truthy(xavRegOkP(xavI1(ins))) &&
+            al_truthy(xavRegOkP(xavI2(ins))) &&
+            al_truthy(xavRegOkP(xavI3(ins))) &&
+            al_truthy(xavI32OkP(xavI4(ins))) &&
+            al_truthy(fixnump(xavI5(ins))) &&
+            (xavI5(ins) >= 0n) &&
+            (xavI5(ins) <= 3n) &&
+            al_truthy(fixnump(nth(6n, ins))) &&
+            (nth(6n, ins) >= 0n) &&
+            (nth(6n, ins) <= 3n)))) {
+            return (fnName + "@" + al_str(idx) + ": invalid SIB vector move operand in op " + al_str(op));
+          } else if ((((op === 211n) ? xavI2(ins) : xavI3(ins)) === 4n)) {
             return (fnName + "@" + al_str(idx) + ": forbidden rsp (reg 4) as SIB index in op " + al_str(op));
           } else {
             return null;

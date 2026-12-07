@@ -2819,6 +2819,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/p13_simd_lane_emul_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "x64-sib-vec", "", vec![
+            repo,
+            need_cd,
+            "x64sibvec",
+            xrt_aln_script(repo, "tests/compiler/x64_sib_vec_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "mt6-licm-remat", "", vec![
             repo,
             need_cd,
