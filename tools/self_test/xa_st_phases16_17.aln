@@ -1888,7 +1888,7 @@
     (list (cat "p16e_rej_int_prun_" opt-lbl) "(def f () (__xa_par_run (vec)))\n" (list opt-flag) (list "Forbidden internal") (cat "Phase16E-rej-int-prun-" opt-lbl))
     (list (cat "p16e_rej_int_fut_" opt-lbl) "(def f () (__xa_future (lambda () 1)))\n" (list opt-flag) (list "Forbidden internal") (cat "Phase16E-rej-int-fut-" opt-lbl))
     (list (cat "p16e_rej_parlet_nonu_" opt-lbl) "(def f () (let ((s (vec 1 2))) (par-let (((v !vec) s)) (at v 0))))\n" (list opt-flag) (list "Uniqueness error") (cat "Phase16E-rej-parlet-nonuniq-" opt-lbl))
-    (list (cat "p16e_rej_parlet_capu_" opt-lbl) "(def f ((v !vec)) (par-let ((a (at v 0)) (b 1)) (+ a b)))\n" (list opt-flag) (list "Uniqueness error") (cat "Phase16E-rej-parlet-capuniq-" opt-lbl))
+    (list (cat "p16e_rej_parlet_capu_" opt-lbl) "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n" (list opt-flag) (list "cannot consume or update the outer unique variable") (cat "Phase16E-rej-parlet-capuniq-" opt-lbl))
     (list (cat "p16e_rej_parlet_dup_" opt-lbl) "(def f () (par-let ((x 1) (x 2)) x))\n" (list opt-flag) (list "Duplicate binding") (cat "Phase16E-rej-parlet-dup-" opt-lbl))))
 
 ;; Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 30 rejects.
