@@ -1,0 +1,64 @@
+;;; R77 regressions: diffuse rank decisions must ignore cancellation residue in the diffuse factor.
+(import result :as r)
+(import exp.ssm_kalman :as k)
+
+;; Exact limits (kappa -> infinity, rational arithmetic) of the diffuse log density, rank and last filtered mean.
+(type Oracle (tuple f64 i64 f64-vec))
+
+;; Absolute difference helper for the oracle tolerances.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Compares one diffuse run with its exact oracle; a spurious pivot changes the rank and adds about +37 nats.
+(def- matches? ((res (r/Result k/SsmDiffuse str)) (want Oracle) (n i64) (steps i64)) -> bool
+  (match res
+    ((r/Err _) nil)
+    ((r/Ok z)
+     (let ((means (at z 2)) (mean (at want 2)) (off (fx* (fx- steps 1) n)))
+       (and (= (at z 1) (at want 1))
+         (f64< (fabs (f64- (at z 0) (at want 0))) 1.0e-12)
+         (close? means mean off 0 n))))))
+
+;; Checks the final filtered mean componentwise against the exact rational oracle.
+(def- close? ((got f64-vec) (want f64-vec) (off i64) (i i64) (n i64)) -> bool
+  (or (fx= i n)
+    (and (f64< (fabs (f64- (f64-vec-ref got (fx+ off i)) (f64-vec-ref want i))) 1.0e-12)
+      (close? got want off (fx+ i 1) n))))
+
+;; F = u v' annihilates the direction H leaves diffuse, so F B is pure rounding noise at t = 1.
+(def- annihilated ((lim k/SsmLimits) (y f64-vec) (mask u8-vec) (steps i64) (want Oracle)) -> bool
+  (let* ((f (f64-vec-from-list (list -0.125 0.125 -0.5 0.5))) (h (f64-vec-from-list (list 1.0 -1.0)))
+         (zero (f64-vec-make 4 0.0)) (eye (f64-vec-from-list (list 1.0 0.0 0.0 1.0))))
+    (match (k/ssm-model 2 1 f h zero (f64-vec-make 1 1.0) (f64-vec-make 2 0.0) zero lim)
+      ((r/Err _) nil)
+      ((r/Ok m) (matches? (k/ssm-kalman-diffuse m eye y mask steps lim) want 2 steps)))))
+
+;; A common factor observed on every channel: after the first pivot only reflection residue is left in the frame.
+(def- common-factor ((lim k/SsmLimits) (n i64) (w f64) (y f64-vec) (want Oracle)) -> bool
+  (let* ((nn (fx* n n)) (f (f64-vec-make nn w)) (eye (eye-matrix n (f64-vec-make nn 0.0) 0))
+         (zero (f64-vec-make nn 0.0)) (mask (observed-last n (u8-vec-make (fx* 2 n) 0) 0)))
+    (match (k/ssm-model n n f eye zero eye (f64-vec-make n 0.0) zero lim)
+      ((r/Err _) nil)
+      ((r/Ok m) (matches? (k/ssm-kalman-diffuse m eye y mask 2 lim) want n 2)))))
+
+;; Builds an identity matrix for the common-factor fixture.
+(def- eye-matrix ((n i64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i n) out (eye-matrix n (f64-vec-set out (fx* i (fx+ n 1)) 1.0) (fx+ i 1))))
+
+;; Observes every channel in the second frame only, so the first prediction already mixes all diffuse columns.
+(def- observed-last ((n i64) (out !u8-vec) (i i64)) -> u8-vec
+  (if (fx= i n) out (observed-last n (u8-vec-set out (fx+ n i) 1) (fx+ i 1))))
+
+;; Prints each family independently so a before/after build proves every regression.
+(def main () -> str
+  (let* ((lim (k/ssm-default-limits)) (nan (f64/ 0.0 0.0))
+         (a (annihilated lim (f64-vec-from-list (list 2.0 1.0)) (u8-vec-make 2 1) 2
+              (vec -2.2776360958576163 1 (f64-vec-from-list (list -0.2602739726027397 -1.0410958904109588)))))
+         (gap (annihilated lim (f64-vec-from-list (list 2.0 nan 1.0)) (u8-vec-from-list (list 1 0 1)) 3
+                (vec -2.447533691824333 1 (f64-vec-from-list (list -0.09839597797462293 -0.39358391189849173)))))
+         (two (common-factor lim 2 0.5 (f64-vec-from-list (list nan nan 2.0 1.0))
+                (vec -2.087877066409334 1 (f64-vec-from-list (list 1.5 1.5)))))
+         (three (common-factor lim 3 0.3333333333333333 (f64-vec-from-list (list nan nan nan 2.0 1.0 -0.5))
+                  (vec -4.340148932947358 1
+                    (f64-vec-from-list (list 0.8333333333333334 0.8333333333333334 0.8333333333333334))))))
+    (cat "SSM_R77 annihilated=" (str a) " annihilated-gap=" (str gap) " common-2=" (str two) " common-3=" (str three)
+      (if (and a gap two three) " SSM_R77_OK ALL_TESTS_PASSED" ""))))
