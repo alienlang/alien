@@ -1104,9 +1104,14 @@ static int32_t ffi_copy_out(RtState *st, RtSlot *s, void *dst, size_t nbytes) {
     return RT_FFI_OK;
 }
 
-/* Shared in-place overwrite body used by alien_ml_ffi_write, alien_ml_ffi_upload_direct, and upload_multi_into. */
+/* Shared in-place overwrite body used by alien_ml_ffi_write, alien_ml_ffi_upload_direct, and upload_multi_into.
+ * Like the daemon's in-place bulk uploads (rt_bulk_invalidate) and SAFETENSORS_LOAD_INTO, an overwrite retires
+ * every CPU_WPACK snapshot built from (or stored in) this slot, so a later GEMM never reads stale packed weights,
+ * and drops the hybrid TBE dense-prefix fence, which only holds while no RPC mutates a tensor. */
 static int32_t ffi_write_slot_locked(RtState *st, RtSlot *s, const void *src, uint64_t nbytes) {
     if (nbytes == 0) return RT_FFI_OK;
+    ht_dense_invalidate(st);
+    if (!s->is_cuda) rt_wpack_invalidate_slot(st, rt_make_handle((int)(s - st->slots), s->gen), s->host_ptr);
     if (s->is_cuda) {
         if (st->cu.is_capturing && !rt_cuda_upload_capturable((size_t)nbytes)) {
             return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_UPLOAD);

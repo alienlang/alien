@@ -1848,6 +1848,8 @@
         nil "main" "M13_CR11_BWD_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_dcn_vec8_test" "tests/ml/m13_cr11_dcn_vec8_test.aln"
         nil "main" "M13_CR11_DCN_VEC8_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_bp_bug25_recsys_test" "tests/ml/m13_bp_bug25_recsys_test.aln"
+        nil "main" "[PASS] m13_bp_bug25_recsys_test" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"
