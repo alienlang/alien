@@ -283,7 +283,7 @@ def xa_be_wasm_asm_step(form):
     elif (pairp(form) and symbolp(head(form))):
         h = string_downcase(str(head(form)))
         a = tail(form)
-        return xa_be_wasm_str_case(h, "lget"([cons(sym("xa-obj-wasm-local-get"), a)]), "lset"([cons(sym("xa-obj-wasm-local-set"), a)]), "ltee"([cons(sym("xa-obj-wasm-local-tee"), a)]), "gget"([cons(sym("xa-obj-wasm-global-get"), a)]), "gset"([cons(sym("xa-obj-wasm-global-set"), a)]), "i32"([cons(sym("xa-obj-wasm-i32-const"), a)]), "i64"([cons(sym("xa-obj-wasm-i64-const"), a)]), "f64b"([cons(sym("xa-obj-wasm-f64-const-bits"), a)]), "op"([cons(sym("xa-obj-wasm-op"), a)]), "mem"([cons(sym("xa-obj-wasm-mem"), a)]), "call"([cons(sym("xa-obj-wasm-call"), a)]), "call-fn"([[sym("xa-obj-wasm-call"), [sym("xa-be-wasm-fidx"), head(a), head(tail(a))]]]), "rcall"([cons(sym("xa-obj-wasm-return-call"), a)]), "icall"([cons(sym("xa-obj-wasm-call-indirect"), a)]), "ricall"([cons(sym("xa-obj-wasm-return-call-indirect"), a)]), "if"([cons(sym("xa-obj-wasm-if"), a)]), "else"([[sym("xa-obj-wasm-else")]]), "end"([[sym("xa-obj-wasm-end")]]), "br"([cons(sym("xa-obj-wasm-br"), a)]), "drop"([[sym("xa-obj-wasm-drop")]]), "ret"([[sym("xa-obj-wasm-return")]]), "unreach"([[sym("xa-obj-wasm-unreachable")]]), "select"([[sym("xa-obj-wasm-select")]]), "try"([cons(sym("xa-obj-wasm-try"), a)]), "catch"([cons(sym("xa-obj-wasm-catch"), a)]), "catch-all"([[sym("xa-obj-wasm-catch-all")]]), "rethrow"([cons(sym("xa-obj-wasm-rethrow"), a)]), "throw"([cons(sym("xa-obj-wasm-throw"), a)]), "mcopy"([[sym("xa-obj-wasm-memory-copy")]]), "mfill"([[sym("xa-obj-wasm-memory-fill")]]), "msize"([[sym("xa-obj-wasm-memory-size")]]), "mgrow"([[sym("xa-obj-wasm-memory-grow")]]), "trap-if"(
+        return xa_be_wasm_str_case(h, "lget"([cons(sym("xa-obj-wasm-local-get"), a)]), "lset"([cons(sym("xa-obj-wasm-local-set"), a)]), "ltee"([cons(sym("xa-obj-wasm-local-tee"), a)]), "gget"([cons(sym("xa-obj-wasm-global-get"), a)]), "gset"([cons(sym("xa-obj-wasm-global-set"), a)]), "i32"([cons(sym("xa-obj-wasm-i32-const"), a)]), "i64"([cons(sym("xa-obj-wasm-i64-const"), a)]), "f64b"([cons(sym("xa-obj-wasm-f64-const-bits"), a)]), "op"([cons(sym("xa-obj-wasm-op"), a)]), "mem"([cons(sym("xa-obj-wasm-mem"), a)]), "call"([cons(sym("xa-obj-wasm-call"), a)]), "call-fn"([[sym("xa-obj-wasm-call"), [sym("xa-be-wasm-fidx"), head(a), head(tail(a))]]]), "rcall"([cons(sym("xa-be-wasm-rcall"), a)]), "icall"([cons(sym("xa-obj-wasm-call-indirect"), a)]), "ricall"([cons(sym("xa-be-wasm-ricall"), a)]), "if"([cons(sym("xa-obj-wasm-if"), a)]), "else"([[sym("xa-obj-wasm-else")]]), "end"([[sym("xa-obj-wasm-end")]]), "br"([cons(sym("xa-obj-wasm-br"), a)]), "drop"([[sym("xa-obj-wasm-drop")]]), "ret"([[sym("xa-obj-wasm-return")]]), "unreach"([[sym("xa-obj-wasm-unreachable")]]), "select"([[sym("xa-obj-wasm-select")]]), "try"([cons(sym("xa-obj-wasm-try"), a)]), "catch"([cons(sym("xa-obj-wasm-catch"), a)]), "catch-all"([[sym("xa-obj-wasm-catch-all")]]), "rethrow"([cons(sym("xa-obj-wasm-rethrow"), a)]), "throw"([cons(sym("xa-obj-wasm-throw"), a)]), "mcopy"([[sym("xa-obj-wasm-memory-copy")]]), "mfill"([[sym("xa-obj-wasm-memory-fill")]]), "msize"([[sym("xa-obj-wasm-memory-size")]]), "mgrow"([[sym("xa-obj-wasm-memory-grow")]]), "trap-if"(
             [
                 [sym("xa-obj-wasm-if"), 64],
                 [sym("xa-obj-wasm-call"), [sym("xa-be-wasm-fidx"), head(a), head(tail(a))]],
@@ -1924,7 +1924,7 @@ def xa_be_wasm_stub_body(nm, mc):
     return xa_be_wasm_str_case(nm, "rt_gc_entry"([None, xa_obj_wasm_call(xa_be_wasm_fidx("rt_gc_run", mc), None)]), "rt_call_clo"(
         [
             [126],
-            xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, map_put({}, "ta", 3), mc), ricall(xa_be_wasm_clo_type()))
+            xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, map_put({}, "ta", 3), mc), ricall(xa_be_wasm_clo_type(), mc))
         ]
     ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([None, xa_obj_wasm_unreachable(None)]), "rt_crc32c_hw"([None, xa_obj_wasm_i64_const(0, None)]), "rt_clone_thread"([None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"([[126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0))]), "rt_wasm_memory_grow"(
         [
@@ -2019,7 +2019,12 @@ def xa_be_wasm_pro0_body(ng, mc):
 
 # Bodies of outlined memory, shadow-frame, and bump-allocator helper stubs.
 def xa_be_wasm_compact_stub_body(nm, mc):
-    return xa_be_wasm_str_case(nm, "__wasm_ld64"(xa_be_wasm_ld64_k_body(0, mc)), "__wasm_ld64_o"([None, xa_be_wasm_asm(None, lget(0), lget(1), op(124), rcall(xa_be_wasm_fidx("__wasm_ld64", mc)))]), "__wasm_ld64_m5"(xa_be_wasm_ld64_k_body(-5, mc)), "__wasm_ld64_3"(xa_be_wasm_ld64_k_body(3, mc)), "__wasm_ld64_6"(xa_be_wasm_ld64_k_body(6, mc)), "__wasm_ld64_7"(xa_be_wasm_ld64_k_body(7, mc)), "__wasm_ld64_8"(xa_be_wasm_ld64_k_body(8, mc)), "__wasm_ld64_11"(xa_be_wasm_ld64_k_body(11, mc)), "__wasm_ld64_14"(xa_be_wasm_ld64_k_body(14, mc)), "__wasm_ld64_15"(xa_be_wasm_ld64_k_body(15, mc)), "__wasm_ld64_16"(xa_be_wasm_ld64_k_body(16, mc)), "__wasm_ld64_19"(xa_be_wasm_ld64_k_body(19, mc)), "__wasm_ld64_24"(xa_be_wasm_ld64_k_body(24, mc)), "__wasm_ld64_27"(xa_be_wasm_ld64_k_body(27, mc)), "__wasm_ld8"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk1", mc), mem(48, 0, 0))]), "__wasm_ld8_o"([None, xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk1", mc), mem(48, 0, 0))]), "__wasm_st8"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk1", mc), lget(1), mem(60, 0, 0))]), "__wasm_st8_o"(
+    return xa_be_wasm_str_case(nm, "__wasm_ld64"(xa_be_wasm_ld64_k_body(0, mc)), "__wasm_ld64_o"(
+        [
+            None,
+            xa_be_wasm_asm(None, lget(0), lget(1), op(124), rcall(xa_be_wasm_fidx("__wasm_ld64", mc), mc))
+        ]
+    ), "__wasm_ld64_m5"(xa_be_wasm_ld64_k_body(-5, mc)), "__wasm_ld64_3"(xa_be_wasm_ld64_k_body(3, mc)), "__wasm_ld64_6"(xa_be_wasm_ld64_k_body(6, mc)), "__wasm_ld64_7"(xa_be_wasm_ld64_k_body(7, mc)), "__wasm_ld64_8"(xa_be_wasm_ld64_k_body(8, mc)), "__wasm_ld64_11"(xa_be_wasm_ld64_k_body(11, mc)), "__wasm_ld64_14"(xa_be_wasm_ld64_k_body(14, mc)), "__wasm_ld64_15"(xa_be_wasm_ld64_k_body(15, mc)), "__wasm_ld64_16"(xa_be_wasm_ld64_k_body(16, mc)), "__wasm_ld64_19"(xa_be_wasm_ld64_k_body(19, mc)), "__wasm_ld64_24"(xa_be_wasm_ld64_k_body(24, mc)), "__wasm_ld64_27"(xa_be_wasm_ld64_k_body(27, mc)), "__wasm_ld8"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk1", mc), mem(48, 0, 0))]), "__wasm_ld8_o"([None, xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk1", mc), mem(48, 0, 0))]), "__wasm_st8"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk1", mc), lget(1), mem(60, 0, 0))]), "__wasm_st8_o"(
         [
             None,
             xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk1", mc), lget(2), mem(60, 0, 0))
@@ -2027,7 +2032,7 @@ def xa_be_wasm_compact_stub_body(nm, mc):
     ), "__wasm_st64"(xa_be_wasm_st64_k_body(0, mc)), "__wasm_st64_o"(
         [
             None,
-            xa_be_wasm_asm(None, lget(0), lget(1), op(124), lget(2), rcall(xa_be_wasm_fidx("__wasm_st64", mc)))
+            xa_be_wasm_asm(None, lget(0), lget(1), op(124), lget(2), rcall(xa_be_wasm_fidx("__wasm_st64", mc), mc))
         ]
     ), "__wasm_st64_8"(xa_be_wasm_st64_k_body(8, mc)), "__wasm_st64_16"(xa_be_wasm_st64_k_body(16, mc)), "__wasm_st64_24"(xa_be_wasm_st64_k_body(24, mc)), "__wasm_st64_32"(xa_be_wasm_st64_k_body(32, mc)), "__wasm_chk1"(xa_be_wasm_chk_body(1, mc)), "__wasm_chk2"(xa_be_wasm_chk_body(2, mc)), "__wasm_chk4"(xa_be_wasm_chk_body(4, mc)), "__wasm_chk8"(xa_be_wasm_chk_body(8, mc)), "__wasm_chk16"(xa_be_wasm_chk_body(16, mc)), "__wasm_chk16_off"(
         [
@@ -2146,7 +2151,7 @@ def xa_be_wasm_thunk_body(nm, mc):
         a0 = xa_be_wasm_asm(None, lget(2), i32(n), op(71), if_(64), lget(0), lget(2), op(173), call_fn("rt_err_arity_clo", mc), unreach(), end(), lget(0), gset(xa_be_wasm_g_clo()))
         a1 = xa_be_wasm_thunk_args(ptys, 0, a0)
         if ((not al_truthy(nth(4, info))) and (not (rvt is None)) and al_num_eq(rvt, 126)):
-            return xa_obj_wasm_return_call(nth(0, info), a1)
+            return xa_be_wasm_rcall(nth(0, info), mc, a1)
         else:
             return xa_be_wasm_thunk_ret(rvt, xa_be_wasm_call_legacy(info, xa_obj_wasm_call(nth(0, info), a1)))
 
@@ -2874,7 +2879,7 @@ def xa_be_wasm_ffi_pvts(ps, acc):
         return xa_be_wasm_ffi_pvts(tail(ps), cons(xa_be_wasm_ffi_vt(tail(head(ps))), acc))
 
 # Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-# ("no-eh", "no-simd", "compact", "strip", "min-pages"); nil when unset, so the defaults stay byte-identical.
+# ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
 def xa_be_wasm_o(mc, k):
     o = mc.get("wo")
     if (o is None):
@@ -2885,7 +2890,9 @@ def xa_be_wasm_o(mc, k):
 # Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
 # save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
 # yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
-# runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag.
+# runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
+# exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
+# top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 def xa_be_wasm_helper_guard(sv, bt, body, dflt, mc):
     if al_truthy(xa_be_wasm_o(mc, "no-eh")):
         return xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), xa_be_wasm_acc_append(body), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3347,7 +3347,26 @@ func xaBeWasmRetguard(attrs any) any {
 	return xaBeA64RetguardCode(attrs)
 }
 
-// Lower tailcall / tailcall.u: wasm `return_call` when result types match, else call + return.
+// Tail call f: `return_call`, or `call` + `return` under --wasm-no-tail-call (hosts without the tail-call proposal).
+func xaBeWasmRcall(f any, mc any, acc any) any {
+	if alTruthy(xaBeWasmO(mc, "no-tail-call")) {
+		return xaObjWasmReturn(xaObjWasmCall(f, acc))
+	} else {
+		return xaObjWasmReturnCall(f, acc)
+	}
+}
+
+// Tail call through the closure table at type ty: `return_call_indirect`, or `call_indirect` + `return`.
+func xaBeWasmRicall(ty any, mc any, acc any) any {
+	if alTruthy(xaBeWasmO(mc, "no-tail-call")) {
+		return xaObjWasmReturn(xaObjWasmCallIndirect(ty, acc))
+	} else {
+		return xaObjWasmReturnCallIndirect(ty, acc)
+	}
+}
+
+// Lower tailcall / tailcall.u: wasm `return_call` (call + return under --wasm-no-tail-call) when result types
+// match, else call + return.
 func xaBeWasmEmitTailcall(tm any, fx any, mc any, acc any) any {
 	args := xaAirTermArgs(tm)
 	nm := xaAirVCalleeName(args)
@@ -3358,7 +3377,7 @@ func xaBeWasmEmitTailcall(tm any, fx any, mc any, acc any) any {
 	tg := xaBeWasmRetguard(xaAirTermAttrs(tm))
 	if (alTruthy(same) && (tg == nil) && (!(alTruthy(xaBeWasmVariadicP(nm, mc))))) {
 		r := xaBeWasmOps(alTail(args), xaBeWasmInfoPvts(info), fx, mc, acc)
-		return alCons(xaObjWasmReturnCall(nth(0, info), xaBeWasmEpi(fx, alTail(r), alHead(r))), alTail(r))
+		return alCons(xaBeWasmRcall(nth(0, info), alTail(r), xaBeWasmEpi(fx, alTail(r), alHead(r))), alTail(r))
 	} else {
 		cr := xaBeWasmEmitCallCore(nm, alTail(args), fx, mc, acc)
 		return alCons(xaBeWasmGuardRet(tg, nth(2, cr), fx, nth(1, cr), xaBeWasmCallLegacy(info, nth(0, cr))), nth(1, cr))
@@ -3414,7 +3433,7 @@ func xaBeWasmEmitTailcallClo(tm any, fx any, mc any, acc any) any {
 	r1 := func() any { if alTruthy(tailP) { return xaBeWasmStageTail(cargs, 0, fx, mc, acc) }; return xaBeWasmStage(cargs, 0, fx, mc, acc) }()
 	r2 := xaBeWasmCloCallee(alHead(args), argc, tailP, fx, alTail(r1), alHead(r1))
 	if alTruthy(tailP) {
-		return alCons(xaObjWasmReturnCallIndirect(xaBeWasmCloType(), xaBeWasmEpi(fx, alTail(r2), alHead(r2))), alTail(r2))
+		return alCons(xaBeWasmRicall(xaBeWasmCloType(), alTail(r2), xaBeWasmEpi(fx, alTail(r2), alHead(r2))), alTail(r2))
 	} else {
 		return alCons(xaBeWasmGuardRet(tg, 126, fx, alTail(r2), xaObjWasmCallIndirect(xaBeWasmCloType(), alHead(r2))), alTail(r2))
 	}
@@ -4241,7 +4260,7 @@ func xaBeWasmAllocPro(nm any, mc any, acc any) any {
 		__th_2 := xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_1)
 		__th_3 := xaObjWasmIf(64, __th_2)
 		__th_4 := xaObjWasmLocalGet(0, __th_3)
-		__th_5 := xaObjWasmReturnCall(xaBeWasmFidx("rt_alloc_slow", mc), __th_4)
+		__th_5 := xaBeWasmRcall(xaBeWasmFidx("rt_alloc_slow", mc), mc, __th_4)
 		return xaObjWasmEnd(__th_5)
 	} else if alEqual(nm, "rt_b_cons") {
 		__th_1 := acc
@@ -4249,7 +4268,7 @@ func xaBeWasmAllocPro(nm any, mc any, acc any) any {
 		__th_3 := xaObjWasmIf(64, __th_2)
 		__th_4 := xaObjWasmLocalGet(0, __th_3)
 		__th_5 := xaObjWasmLocalGet(1, __th_4)
-		__th_6 := xaObjWasmReturnCall(xaBeWasmFidx("rt_cons_slow", mc), __th_5)
+		__th_6 := xaBeWasmRcall(xaBeWasmFidx("rt_cons_slow", mc), mc, __th_5)
 		return xaObjWasmEnd(__th_6)
 	} else if alEqual(nm, "rt_alloc_slow") {
 		__th_1 := acc
@@ -4470,11 +4489,11 @@ func xaBeWasmNsSplit(ins any, nm any, bi any, i any, vt any, acc any) any {
 	hi := alCat(alStr(nm), "%hi")
 	ty := []any{alSym("imm-type"), "i64"}
 	base := nth(1, args)
+	vt0 := func() any { if alTruthy(imm) { return vt }; return xaBeWasmMput(tmp, []any{tmp, "i64", nil}, vt) }()
 	vt1 := func() any {
-		__th_1 := vt
-		__th_2 := xaBeWasmMput(tmp, []any{tmp, "i64", nil}, __th_1)
-		__th_3 := xaBeWasmMput(lo, []any{lo, "i64", nil}, __th_2)
-		return xaBeWasmMput(hi, []any{hi, "i64", nil}, __th_3)
+		__th_1 := vt0
+		__th_2 := xaBeWasmMput(lo, []any{lo, "i64", nil}, __th_1)
+		return xaBeWasmMput(hi, []any{hi, "i64", nil}, __th_2)
 	}()
 	return alCons(func() any { if alTruthy(ld) { return alCons(xaAirMkInst([]any{[]any{hi, "i64"}}, "l.load", []any{ty, base, off8}, nil, nil, nil), alCons(xaAirMkInst([]any{[]any{lo, "i64"}}, "l.load", []any{ty, base, off}, nil, nil, nil), pre)) }; return alCons(xaAirMkInst(nil, "l.store", []any{ty, base, off8, []any{alSym("var"), hi}}, nil, nil, nil), alCons(xaAirMkInst(nil, "l.store", []any{ty, base, off, []any{alSym("var"), lo}}, nil, nil, nil), pre)) }(), vt1)
 }
