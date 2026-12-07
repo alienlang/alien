@@ -1,0 +1,100 @@
+;; regress: modes=o2,noa64
+;; Packed-put writable flags at -O2 (src/xa_air_opt_pwf.aln), checked on r16_pwf_post_branch_oldspace's loops and on
+;; copies of two of them here. (1) `--emit-air-l -O2` of that test: the loops with more than six loop-carried values
+;; whose every trip stores (wide-fmax, wide-arms with a store in each arm, sw-wide, u8-mm, gc-wide) and the stores
+;; behind a `case` jump table (sw-loop, sw-wide) test one loop-carried flag (a `pwfc-` header flag tested by `l.eq`)
+;; instead of probing ownership on every trip, while wide-some, which stores on some trips only, keeps its checks.
+;; (2) This binary re-runs itself under a 64 KiB heap with --gc-stats, where its 32 KiB vectors are old-space
+;; objects from the start: 20,000 more trips of the wide post-store-branch loops allocate under 1 KiB more (a
+;; slow-path store would box its f64 on every trip).
+
+;; Table of lanes below m drawn from a linear congruential sequence seeded with s.
+(def- mkidx ((o !i32-vec) (i i64) (m i64) (s i64)) -> !i32-vec
+  (if (fx>= i (len o))
+    o
+    (mkidx (i32-vec-set o i (fxmod s m)) (fx+ i 1) m (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))))
+
+;; Scatter-add with seven more loop-carried values and a running maximum selected after the store.
+(def- wide-fmax ((v !f64-vec) (idx i32-vec) (i i64) (n i64) (a f64) (b f64) (c f64) (d f64) (mx f64)) -> !f64-vec
+  (if (fx>= i n)
+    (f64-vec-set v 0 (f64+ mx (f64+ a (f64+ b (f64+ c d)))))
+    (let* ((k (i32-vec-ref idx (fxand i 1023)))
+           (x (f64+ (f64-vec-ref v k) a))
+           ((v2 !f64-vec) (f64-vec-set v k x)))
+      (wide-fmax v2 idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25) (f64+ d 0.125) (if (f64> x mx) x mx)))))
+
+;; Wide loop storing in both arms of the branch.
+(def- wide-arms ((v !f64-vec) (idx i32-vec) (i i64) (n i64) (a f64) (b f64) (c f64) (d f64) (mx f64)) -> !f64-vec
+  (if (fx>= i n)
+    (f64-vec-set v 0 (f64+ mx (f64+ a (f64+ b (f64+ c d)))))
+    (let* ((k (i32-vec-ref idx (fxand i 1023)))
+           (x (f64+ (f64-vec-ref v k) a)))
+      (if (f64> x mx)
+        (wide-arms (f64-vec-set v k x) idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25) (f64+ d 0.125) x)
+        (wide-arms (f64-vec-set v k (f64* x 0.5)) idx (fx+ i 1) n (f64+ a 0.5) (f64* b 0.999) (f64- c 0.25)
+          (f64+ d 0.125) mx)))))
+
+;; Lane 7 of the 4096-lane vector after loop k (0 wide-fmax, else wide-arms) ran n trips.
+(def probe ((k i64) (n i64)) -> f64
+  (let* ((idx (mkidx (i32-vec-make 1024 0) 0 4096 7))
+         ((v !f64-vec) (f64-vec-make 4096 0.25)))
+    (if (fx= k 0)
+      (f64-vec-ref (wide-fmax v idx 0 n 1.0 2.0 3.0 4.0 0.0) 7)
+      (f64-vec-ref (wide-arms v idx 0 n 1.0 2.0 3.0 4.0 0.0) 7))))
+
+;; Decimal number starting at index i of s, accumulated onto acc.
+(def- num-at ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (if (and (fx>= c 48) (fx<= c 57)) (num-at s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc)))
+
+;; The ALLOC_BYTES total of --gc-stats output s, or -1 when absent.
+(def- alloc-of ((s str)) -> i64
+  (let ((i (string-find s "ALLOC_BYTES=" 0)))
+    (if (fx< i 0) -1 (num-at s (fx+ i 12) 0))))
+
+;; ALLOC_BYTES of this binary running probe k for n trips under a 64 KiB heap, or -1 when the run fails.
+(def- run-alloc ((k i64) (n i64)) -> i64 (!exec !io)
+  (let ((r (sys-exec (list (car (sys-argv)) "--gc-size" "65536" "--gc-stats" "--call" "probe" "--args"
+                           (cat "(" (str k) " " (str n) ")"))
+                     "")))
+    (if (fx= (nth 0 r) 0) (alloc-of (nth 2 r)) -1)))
+
+;; True when 20,000 more trips of probe k allocate under 1 KiB more.
+(def- flat ((k i64)) -> bool (!exec !io)
+  (let ((a1 (run-alloc k 20000)) (a2 (run-alloc k 40000)))
+    (and (fx>= a1 0) (fx>= a2 0) (fx< (fx- a2 a1) 1024))))
+
+;; The text of function `name` in AIR-L dump `txt` (up to the next function), or "" when absent.
+(def- fn-text ((txt str) (name str)) -> str
+  (let ((i (string-find txt (cat "\n  (func " name " ") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find txt "\n  (func " (fx+ i 1))))
+        (sub txt i (if (fx< j 0) (len txt) j))))))
+
+;; Number of occurrences of pat in s from index i.
+(def- count-of ((s str) (pat str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find s pat i)))
+    (if (fx< j 0) acc (count-of s pat (fx+ j 1) (fx+ acc 1)))))
+
+;; True when function `name` of dump `txt` carries a loop flag (`pwfc-`) and tests a flag at least `want` times.
+(def- flagged ((txt str) (name str) (want i64)) -> bool
+  (let ((f (fn-text txt name)))
+    (and (fx> (len f) 0) (fx>= (string-find f "pwfc-" 0) 0) (fx>= (count-of f "(l.eq pwf_" 0 0) want))))
+
+;; True when function `name` of dump `txt` exists and carries no loop flag.
+(def- unflagged ((txt str) (name str)) -> bool
+  (let ((f (fn-text txt name)))
+    (and (fx> (len f) 0) (fx< (string-find f "pwfc-" 0) 0))))
+
+;; Flag checks on the -O2 AIR-L of r16_pwf_post_branch_oldspace, or a list of nil when the dump fails.
+(def- flag-checks () -> list !exec
+  (let* ((r (sys-exec (list "./build/alien" "--file" "tests/regress/r16_pwf_post_branch_oldspace.aln" "-O2"
+                            "--emit-air-l") ""))
+         (txt (if (fx= (nth 0 r) 0) (nth 1 r) "")))
+    (list (flagged txt "wide-fmax" 2) (flagged txt "wide-arms" 2) (flagged txt "sw-loop" 2) (flagged txt "sw-wide" 2)
+          (flagged txt "u8-mm" 2) (flagged txt "gc-wide" 1) (unflagged txt "wide-some"))))
+
+;; Entry point: the flag checks, then the allocation checks.
+(def main () (!exec !io)
+  (list (flag-checks) (flat 0) (flat 1)))
