@@ -2862,7 +2862,147 @@
          (divz (w10-parity-ref cfg tabs (ch "da" "ak" "db" "gk" " :where (> (/ k (- g 2)) 300)") -1)))
     (check "w10e-multi-probe-inner-chain" (and three dup nullb empty total nontot divz))))
 
-;; Run all M1a through Wave 10 verification suites.
+;; ---------------------------------------------------------------------------
+;; Suite 31: Wave 10 parallel Top-K / DISTINCT / dict-histogram fast-path parity (multi-chunk table)
+;; ---------------------------------------------------------------------------
+
+;; Skewed uid: every key in 0..2999 four times, then key 100+j gets j+1 extra rows (unique Top-10 counts).
+(def- w10-uid ((g i64)) -> i64
+  (if (fx< g 12000) (fxmod g 3000) (w10-tri-key (fx- g 12000) 0 1)))
+
+;; Map offset o into the triangular extra-row layout (key 100+j owns j+1 slots; spill-over goes to keys 0..11).
+(def- w10-tri-key ((o i64) (j i64) (w i64)) -> i64
+  (cond ((fx>= j 23) (fxmod o 12)) ((fx< o w) (fx+ 100 j)) (t (w10-tri-key (fx- o w) (fx+ j 1) (fx+ w 1)))))
+
+;; Dict code with strictly increasing frequency: position (g mod 78) falls in triangular band k (k+1 slots).
+(def- w10-sp-code ((r i64) (k i64)) -> i64
+  (if (fx< r (fx+ k 1)) k (w10-sp-code (fx- r (fx+ k 1)) (fx+ k 1))))
+
+;; Fill one w10 chunk of n rows starting at global row base.
+(def- w10-fill ((base i64) (koff i64) (i i64) (n i64) (uv !i64-vec) (rv !i32-vec) (sv !i32-vec) (av !f64-vec)
+                (dict (pvec str))) -> dw.column/DwChunk
+  (if (fx>= i n)
+    (dw.column/make-dwchunk n
+      (dw.schema/dw-pvec-from-list
+        (list (dw.column/ChunkI64 uv nil) (dw.column/ChunkI32 rv nil)
+              (dw.column/ChunkStrDict sv dict nil) (dw.column/ChunkF64 av nil))))
+    (let* ((g (fx+ base i)) (u0 (w10-uid g)) (u (fx+ u0 koff)) (code (w10-sp-code (fxmod g 78) 0)))
+      (w10-fill base koff (fx+ i 1) n (i64-vec-set uv i u) (i32-vec-set rv i (fx+ (fxmod u0 200) koff))
+                (i32-vec-set sv i (if (fx= (fxmod base 2048) 0) code (fx- 11 code)))
+                (f64-vec-set av i (f64* 0.5 (f64 (fxmod (fx* g 7) 41)))) dict))))
+
+;; Build stripes of 4 x 1024-row chunks over 12288 rows; koff shifts every uid and reg key (nonzero group minimum).
+(def- w10-stripes ((sc dw.schema/DwSchema) (dict (pvec str)) (koff i64) (base i64) (acc (pvec dw.column/DwStripe)))
+                  -> (pvec dw.column/DwStripe)
+  (if (fx>= base 12288) acc
+    (let* ((rev (dw.schema/dw-pvec-from-list (reverse (dw.schema/dw-pvec-to-list dict))))
+           (chs (dw.schema/dw-pvec-from-list
+                 (list (w10-fill base koff 0 1024 (i64-vec-make 1024 0) (i32-vec-make 1024 0) (i32-vec-make 1024 0) (dw.schema/dw-make-f64-vec-mut 1024 0.0) dict)
+                       (w10-fill (fx+ base 1024) koff 0 1024 (i64-vec-make 1024 0) (i32-vec-make 1024 0) (i32-vec-make 1024 0) (dw.schema/dw-make-f64-vec-mut 1024 0.0) rev)
+                       (w10-fill (fx+ base 2048) koff 0 1024 (i64-vec-make 1024 0) (i32-vec-make 1024 0) (i32-vec-make 1024 0) (dw.schema/dw-make-f64-vec-mut 1024 0.0) dict)
+                       (w10-fill (fx+ base 3072) koff 0 1024 (i64-vec-make 1024 0) (i32-vec-make 1024 0) (i32-vec-make 1024 0) (dw.schema/dw-make-f64-vec-mut 1024 0.0) rev)))))
+      (w10-stripes sc dict koff (fx+ base 4096) (pvec-push acc (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0))))))
+
+;; Parallel band-merge Top-K, dense COUNT(DISTINCT), low-card histogram and same-column dict LIKE histogram paths
+;; must return exactly the ref_eval rows on a 12-chunk table.
+(def- test-w10-par-fast-paths () -> i64 (!io !actors)
+  (match (dw.schema/dw-make-schema "h"
+           (dw.schema/dw-pvec-from-list
+             (list (dw.schema/make-dwcoldef "uid" (dw.schema/DwI64) nil)
+                   (dw.schema/make-dwcoldef "reg" (dw.schema/DwI32) nil)
+                   (dw.schema/make-dwcoldef "sp" (dw.schema/DwStrDict) nil)
+                   (dw.schema/make-dwcoldef "amt" (dw.schema/DwF64) nil)))
+           (pvec-empty))
+    ((result/Err _) (check "w10-par-fast-paths" nil))
+    ((result/Ok sc)
+     (let* ((dict (dw.schema/dw-pvec-from-list (list "" "alpha" "beta" "gamma" "delta" "kappa" "omega" "sigma" "zeta" "theta" "iota" "rho")))
+            (tbl (dw.column/dw-table-from-stripes sc (w10-stripes sc dict 0 0 (pvec-empty))))
+            (tbl7 (dw.column/dw-table-from-stripes sc (w10-stripes sc dict 7 0 (pvec-empty))))
+            (tabs (map-put (map-put (make-map) "h" tbl) "h7" tbl7))
+            (cfg (dw.schema/dw-default-config))
+            (q (lambda ((a str)) -> bool (w7-check-aql-parity cfg tabs a))))
+       (check "w10-par-fast-paths"
+              (and (w10-prefix-ok) (w10-q4-ok)
+                   (q "(query :from h7 :group (uid) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
+                   (q "(query :from h7 :group (reg) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
+                   (q "(query :from h7 :group (uid) :select ((as (count *) c)) :order ((asc c)) :limit 10 :offset 3)")
+                   (q "(query :from h7 :select ((count-distinct uid) (count-distinct reg)))")
+                   (q "(query :from h :group (uid) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
+                   (q "(query :from h :group (uid) :select ((as (count *) c) (as (sum amt) s)) :order ((desc s)) :limit 10)")
+                   (q "(query :from h :where (> amt 3.0) :group (uid) :select ((as (count *) c) (as (sum amt) s)) :order ((desc s)) :limit 10)")
+                   (q "(query :from h :select ((count-distinct uid) (count-distinct reg)))")
+                   (q "(query :from h :group (uid) :select ((as (count *) c)) :order ((asc c)) :limit 10 :offset 3)")
+                   (q "(query :from h :group (reg) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
+                   (q "(query :from h :group (sp) :select ((as (count *) c)) :order ((desc c)) :limit 10)")
+                   (q "(query :from h :where (!= sp \"\") :group (sp) :select ((as (count *) c)) :order ((desc c)) :limit 5)")
+                   (q "(query :from h :where (like sp \"%a%\") :group (sp) :select ((as (count *) c)) :order ((desc c)) :limit 10)")))))))
+
+;; Check both sides of the prefix word boundaries, including a short row with a shared leading word.
+(def- w10-prefix-ok () -> bool
+  (match (dw.schema/dw-make-schema "raw"
+           (dw.schema/dw-pvec-from-list
+             (list (dw.schema/make-dwcoldef "tag" (dw.schema/DwStrView) nil)
+                   (dw.schema/make-dwcoldef "amt" (dw.schema/DwF64) nil)))
+           (pvec-empty))
+    ((result/Err _) nil)
+    ((result/Ok sc)
+     (let* ((tags (dw.schema/dw-pvec-from-list (list "abcdefg" "abcdefg1" "abcdefg1234567" "abcdefg12345678" "abcdefgx")))
+            (col (dw.column/dw-col-make-str-view tags nil))
+            (amt (dw.column/ChunkF64 (f64-vec-from-list (list 1.0 2.0 4.0 8.0 16.0)) nil))
+            (ch (dw.column/make-dwchunk 5 (dw.schema/dw-pvec-from-list (list col amt))))
+            (st (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0))
+            (tbl (dw.column/dw-table-from-stripes sc (pvec-push (pvec-empty) st)))
+            (q (lambda ((p str) (n i64) (sum f64)) -> bool
+                 (match (dw.exec_agg/dw-exec-q10-str-view-prefix tbl 0 1 p)
+                   ((result/Ok x) (and (fx= (car x) n) (f64= (cdr x) sum)))
+                   ((result/Err _) nil)))))
+       (and (q "abcdefg" 5 31.0) (q "abcdefg1" 3 14.0)
+            (q "abcdefg1234567" 2 12.0) (q "abcdefg12345678" 1 8.0))))))
+
+;; Build a null-free 3-column table from rows of i64-like values (DwValI64 for i64/ts, DwValI32/DwValF64 per type).
+(def- w10-rows-tbl ((sc dw.schema/DwSchema) (rows (list (pvec dw.schema/DwVal)))) -> dw.column/DwTable
+  (dw.column/dw-build-table-from-rows (dw.schema/dw-sbbf-make-table) sc (dw.schema/dw-pvec-from-list rows) 0))
+
+;; Dense parallel Q4 on a chunk straddling the t0 zone boundary (null-free ts0 probe and build loops),
+;; plus a min-tier above every user (all -1 LUT, no qualifying pre-count) must equal the serial join.
+(def- w10-q4-ok () -> bool (!actors)
+  (let* ((mk (lambda ((xs (list dw.schema/DwVal))) -> (pvec dw.schema/DwVal) (dw.schema/dw-pvec-from-list xs)))
+         (ev-sc (dw.schema/dw-make-schema "q4e"
+                  (dw.schema/dw-pvec-from-list (list (dw.schema/make-dwcoldef "ts" (dw.schema/DwTsUs) nil)
+                            (dw.schema/make-dwcoldef "uid" (dw.schema/DwI64) nil)
+                            (dw.schema/make-dwcoldef "amt" (dw.schema/DwF64) nil)))
+                  (pvec-empty)))
+         (u-sc (dw.schema/dw-make-schema "q4u"
+                 (dw.schema/dw-pvec-from-list (list (dw.schema/make-dwcoldef "uid" (dw.schema/DwI64) nil)
+                           (dw.schema/make-dwcoldef "seg" (dw.schema/DwI32) nil)
+                           (dw.schema/make-dwcoldef "tier" (dw.schema/DwI32) nil)))
+                 (pvec-empty)))
+         (ev (lambda ((ts i64) (u i64) (a f64)) -> (pvec dw.schema/DwVal)
+               (mk (list (dw.schema/DwValI64 ts) (dw.schema/DwValI64 u) (dw.schema/DwValF64 a)))))
+         (us (lambda ((u i64) (sg i64) (tr i64)) -> (pvec dw.schema/DwVal)
+               (mk (list (dw.schema/DwValI64 u) (dw.schema/DwValI32 sg) (dw.schema/DwValI32 tr))))))
+    (match (cons ev-sc u-sc)
+      ((cons (result/Ok esc) (result/Ok usc))
+       (let* ((evt (w10-rows-tbl esc (list (ev 5 0 1.5) (ev 15 0 2.5) (ev 25 2 4.0) (ev 8 3 8.0) (ev 30 1 16.0) (ev 40 3 32.0))))
+              (ut (w10-rows-tbl usc (list (us 0 1 3) (us 1 2 1) (us 2 3 2) (us 3 1 5))))
+              (cfg (dw.schema/dw-default-config))
+              (sb (dw.schema/dw-sbbf-make-table))
+              (same (lambda ((mt i64)) -> bool
+                      (let ((a (dw.exec_join/dw-exec-q4-star-join sb cfg evt ut 0 1 2 0 1 2 mt 10 8))
+                            (b (dw.exec_par/dw-par-q4-star-join sb cfg evt ut 0 1 2 0 1 2 mt 10 8 1))
+                            (c (dw.exec_par/dw-par-q4-star-join sb cfg evt ut 0 1 2 0 1 2 mt 10 8 4)))
+                        (and (equal (car a) (car b)) (equal (cdr a) (cdr b))
+                             (equal (car a) (car c)) (equal (cdr a) (cdr c))))))
+              (p (dw.exec_par/dw-par-q4-star-join sb cfg evt ut 0 1 2 0 1 2 2 10 8 4))
+              (z (dw.exec_par/dw-par-q4-star-join sb cfg evt ut 0 1 2 0 1 2 9 10 8 4)))
+         (and (same 2) (same 9)
+              (fx= (i64-vec-ref (car p) 1) 2) (f64= (f64-vec-ref (cdr p) 1) 34.5)
+              (fx= (i64-vec-ref (car p) 3) 1) (f64= (f64-vec-ref (cdr p) 3) 4.0)
+              (fx= (i64-vec-ref (car p) 2) 0)
+              (fx= (i64-vec-ref (car z) 1) 0) (fx= (i64-vec-ref (car z) 3) 0) (f64= (f64-vec-ref (cdr z) 1) 0.0))))
+      (_ nil))))
+
+;; Run the M1a through Wave 10 verification suites.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -2895,6 +3035,7 @@
          (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 (fx+ p20 (fx+ p21 (fx+ p22 (fx+ p23 (fx+ p24 (fx+ p25 (fx+ p26 p27)))))))))))))))))))))))))))
          (p29 (test-w10d-sorted-key-split-cd))
          (p30 (test-w10e-multi-probe-chain))
-         (passed (fx+ tot (fx+ p28 (fx+ p29 p30)))))
-    (print "ALIEN-DW M1a-W10 TEST SUITE:" passed "/ 30 PASS")
-    (if (fx= passed 30) 0 1)))
+         (p31 (test-w10-par-fast-paths))
+         (passed (fx+ tot (fx+ p28 (fx+ p29 (fx+ p30 p31))))))
+    (print "ALIEN-DW M1a-W10 TEST SUITE:" passed "/ 31 PASS")
+    (if (fx= passed 31) 0 1)))
