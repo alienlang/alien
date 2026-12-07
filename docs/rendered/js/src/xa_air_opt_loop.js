@@ -3935,8 +3935,8 @@ function xaAirOptLoopPhase(kind, fn, done, cnt, left) {
 }
 
 /**
- * Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
- * wasm32, marked `no-loop-vec`), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
+ * Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
+ * target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
  * serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
  */
 function xaAirOptLoopPhases(fn) {
@@ -4134,7 +4134,7 @@ function xaAirOptLoopStV2Src() {
  * parse error message.
  */
 function xaAirOptLoopStMod() {
-  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + (xaAirOptLoopStV2Src() + (xaAirOptLoopStWfSrc() + (xaAirOptLvStSrc() + ")\n"))))));
+  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + (xaAirOptLoopStV2Src() + (xaAirOptLoopStWfSrc() + ")\n")))));
   const pr = xaAirParseStr(src);
   if (al_truthy(xaAirErrP(pr))) {
     return tail(pr);
@@ -4286,8 +4286,7 @@ function xaAirOptLoopSelftest() {
           xaAirOptLoopStAttrNovec(m0, "lp_fsub", "acr-preempt", "v.sub"),
           "loop-acr-nomap"
         ),
-        xaAirOptLoopStWfChecks(m),
-        xaAirOptLvStChecks(m)
+        xaAirOptLoopStWfChecks(m)
       ],
       null
     );

@@ -4537,8 +4537,8 @@ xa_air_opt_loop_phase(Kind, Fn, Done, Cnt, Left) ->
             end
     end.
 
-%% Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
-%% wasm32, marked `no-loop-vec`), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
+%% Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
+%% target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
 %% serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
 xa_air_opt_loop_phases(Fn) ->
     F0 = xa_air_opt_loop_prop_facts(Fn),
@@ -4771,7 +4771,7 @@ xa_air_opt_loop_st_v2_src() ->
 %% Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
 %% parse error message.
 xa_air_opt_loop_st_mod() ->
-    Src = ("(air-module loop_st (attrs privileged)\n" ++ (xa_air_opt_loop_st_bce_src() ++ (xa_air_opt_loop_st_sr_src() ++ (xa_air_opt_loop_st_v2_src() ++ (xa_air_opt_loop_st_wf_src() ++ (xa_air_opt_lv_st_src() ++ ")\n")))))),
+    Src = ("(air-module loop_st (attrs privileged)\n" ++ (xa_air_opt_loop_st_bce_src() ++ (xa_air_opt_loop_st_sr_src() ++ (xa_air_opt_loop_st_v2_src() ++ (xa_air_opt_loop_st_wf_src() ++ ")\n"))))),
     Pr = xa_air_parse_str(Src),
     case al_truthy(xa_air_err_p(Pr)) of
         true -> al_cdr(Pr);
@@ -4918,8 +4918,7 @@ xa_air_opt_loop_selftest() ->
                         xa_air_opt_loop_st_attr_novec(M0, "lp_fsub", "acr-preempt", "v.sub"),
                         "loop-acr-nomap"
                     ),
-                    xa_air_opt_loop_st_wf_checks(M),
-                    xa_air_opt_lv_st_checks(M)
+                    xa_air_opt_loop_st_wf_checks(M)
                 ],
                 nil
             )

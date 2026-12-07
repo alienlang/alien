@@ -4716,14 +4716,14 @@ function xaAirLScanCmod(cmod0, topFn, extSigs) {
 }
 
 /**
- * Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
- * (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
+ * Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
+ * else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
  */
 function xaAirLLoopOptApply(sd, cmod) {
   if ((!al_truthy(xaCmodO2P(cmod)))) {
     return sd;
   } else {
-    const tag = (al_truthy(xaTgtWasmP(xaCmodTargetDesc(cmod))) ? sym("no-vec") : (al_truthy(xaCmodAcrPreemptP(cmod)) ? sym("acr-preempt") : true));
+    const tag = (al_truthy(xaCmodAcrPreemptP(cmod)) ? sym("acr-preempt") : true);
     return cons(nth(0n, sd), cons(xaAirLLoopOptDefs(nth(1n, sd), tag, null), tail(tail(sd))));
   }
 }

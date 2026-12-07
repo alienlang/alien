@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 242 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 254 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4340,6 +4340,363 @@ pub fn xa_be_wasm_opt_fixture_bytes() -> Val {
 pub fn xa_be_wasm_opt_selftest_cli() -> Val {
     let av = xa_obj_cli_after_dd(sys_argv());
     xa_obj_write_file(head(av), xa_be_wasm_opt_fixture_bytes());
+    0
+}
+
+/// The six 128-bit lane shapes of the SIMD128 fixture, in slot-group order.
+pub fn xa_be_wasm_simd_fx_tys() -> Val {
+    vec![
+        vec![sym("vec"), sym("i8"), 16],
+        vec![sym("vec"), sym("i16"), 8],
+        vec![sym("vec"), sym("i32"), 4],
+        vec![sym("vec"), sym("i64"), 2],
+        vec![sym("vec"), sym("f32"), 4],
+        vec![sym("vec"), sym("f64"), 2]
+    ]
+}
+
+/// Fixture SSA name `<pfx><t>_<k>` for type group t and item k.
+pub fn xa_be_wasm_simd_fx_nm(pfx: Val, t: Val, k: Val) -> Val {
+    string_to_symbol(concat(pfx, concat(t.to_string(), concat("_", k.to_string()))))
+}
+
+/// Store a scalar fixture result r of element type ety in slot (integers sign-extended to i64 first).
+pub fn xa_be_wasm_simd_fx_sstore(r: Val, ety: Val, t: Val, k: Val, slot: Val, acc: Val) -> Val {
+    if ((ety == "f32") || (ety == "f64")) {
+        cons(
+            vec![
+                sym("l.store"),
+                vec![sym("type"), string_to_symbol(ety)],
+                sym("po"),
+                vec![sym("i"), al_wrap((16 * slot))],
+                r
+            ],
+            acc
+        )
+    } else {
+        let x = xa_be_wasm_simd_fx_nm("x", t, k);
+        let __th_1 = acc;
+        let __th_2 = cons(
+            vec![sym("="), vec![x, sym("i64")], vec![sym("l.sext"), vec![sym("type"), sym("i64")], r]],
+            __th_1
+        );
+        cons(
+            vec![
+                sym("l.store"),
+                vec![sym("type"), sym("i64")],
+                sym("po"),
+                vec![sym("i"), al_wrap((16 * slot))],
+                x
+            ],
+            __th_2
+        )
+    }
+}
+
+/// Binary ops of one lane shape (slots 16t .. 16t+9), then fma (16t+10, integer lanes or host-fma float lanes).
+pub fn xa_be_wasm_simd_fx_bins(t: Val, vty: Val, ops: Val, k: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        let f = xa_be_wasm_simd_fx_nm("r", t, k);
+        let a = xa_be_wasm_simd_fx_nm("a", t, 0);
+        let __th_1 = acc;
+        let __th_2 = cons(
+            vec![
+                sym("="),
+                vec![f, vty],
+                vec![sym("v.fma"), a, xa_be_wasm_simd_fx_nm("a", t, 1), xa_be_wasm_simd_fx_nm("a", t, 2)]
+            ],
+            __th_1
+        );
+        cons(
+            vec![
+                sym("v.store"),
+                vec![sym("type"), vty],
+                sym("po"),
+                vec![sym("i"), al_wrap((16 * al_wrap((al_wrap((16 * t)) + k))))],
+                f
+            ],
+            __th_2
+        )
+    } else {
+        let r = xa_be_wasm_simd_fx_nm("r", t, k);
+        xa_be_wasm_simd_fx_bins(t, vty, tail(ops), al_wrap((k + 1)), {
+            let __th_1 = acc;
+            let __th_2 = cons(
+                vec![
+                    sym("="),
+                    vec![r, vty],
+                    vec![head(ops), xa_be_wasm_simd_fx_nm("a", t, 0), xa_be_wasm_simd_fx_nm("a", t, 1)]
+                ],
+                __th_1
+            );
+            cons(
+                vec![
+                    sym("v.store"),
+                    vec![sym("type"), vty],
+                    sym("po"),
+                    vec![sym("i"), al_wrap((16 * al_wrap((al_wrap((16 * t)) + k))))],
+                    r
+                ],
+                __th_2
+            )
+        })
+    }
+}
+
+/// Lane-shape group t: loads, binary ops and fma, movemask (16t+11), reduce add/min/max (16t+12..14) and the last
+/// lane's extract (16t+15).
+pub fn xa_be_wasm_simd_fx_group(t: Val, vty: Val, acc: Val) -> Val {
+    let ety = (nth(1, vty)).to_string();
+    let ty = vec![sym("type"), vty];
+    let a = xa_be_wasm_simd_fx_nm("a", t, 0);
+    let a0 = {
+        let __th_1 = acc;
+        let __th_2 = cons(vec![sym("="), vec![a, vty], vec![sym("v.load"), ty, sym("pa"), vec![sym("i"), 0]]], __th_1);
+        let __th_3 = cons(
+            vec![
+                sym("="),
+                vec![xa_be_wasm_simd_fx_nm("a", t, 1), vty],
+                vec![sym("v.load"), ty, sym("pa"), vec![sym("i"), 16]]
+            ],
+            __th_2
+        );
+        cons(
+            vec![
+                sym("="),
+                vec![xa_be_wasm_simd_fx_nm("a", t, 2), vty],
+                vec![sym("v.load"), ty, sym("pa"), vec![sym("i"), 32]]
+            ],
+            __th_3
+        )
+    };
+    let a1 = xa_be_wasm_simd_fx_bins(t, vty, vec![
+        sym("v.add"),
+        sym("v.sub"),
+        sym("v.mul"),
+        sym("v.min"),
+        sym("v.max"),
+        sym("v.cmpeq"),
+        sym("v.cmpgt"),
+        sym("v.and"),
+        sym("v.or"),
+        sym("v.xor")
+    ], 0, a0);
+    let m = xa_be_wasm_simd_fx_nm("m", t, 0);
+    let a2 = {
+        let __th_1 = a1;
+        let __th_2 = cons(vec![sym("="), vec![m, sym("i64")], vec![sym("v.movemask"), ty, a]], __th_1);
+        cons(
+            vec![
+                sym("l.store"),
+                vec![sym("type"), sym("i64")],
+                sym("po"),
+                vec![sym("i"), al_wrap((16 * al_wrap((al_wrap((16 * t)) + 11))))],
+                m
+            ],
+            __th_2
+        )
+    };
+    let a3 = xa_be_wasm_simd_fx_reds(t, vty, a, vec![sym("add"), sym("min"), sym("max")], 12, a2);
+    let e = xa_be_wasm_simd_fx_nm("e", t, 0);
+    let a4 = cons(
+        vec![
+            sym("="),
+            vec![e, nth(1, vty)],
+            vec![
+                sym("v.extract"),
+                vec![sym("type"), nth(1, vty)],
+                a,
+                vec![sym("i"), al_wrap((nth(2, vty) - 1))]
+            ]
+        ],
+        a3
+    );
+    xa_be_wasm_simd_fx_sstore(e, ety, t, 99, al_wrap((al_wrap((16 * t)) + 15)), a4)
+}
+
+/// v.reduce of vector a with each reduction in rops, results in consecutive slots from 16t + k.
+pub fn xa_be_wasm_simd_fx_reds(t: Val, vty: Val, a: Val, rops: Val, k: Val, acc: Val) -> Val {
+    if rops.is_none() {
+        acc
+    } else {
+        let r = xa_be_wasm_simd_fx_nm("q", t, k);
+        xa_be_wasm_simd_fx_reds(t, vty, a, tail(rops), al_wrap((k + 1)), xa_be_wasm_simd_fx_sstore(r, (nth(1, vty)).to_string(), t, k, (if (k < 20) { al_wrap((al_wrap((16 * t)) + k)) } else { al_wrap((96 + k)) }), cons(
+            vec![
+                sym("="),
+                vec![r, nth(1, vty)],
+                vec![sym("v.reduce"), vec![sym("sym"), head(rops)], vec![sym("type"), vty], a]
+            ],
+            acc
+        )))
+    }
+}
+
+/// Slots 96..: broadcast of a loaded scalar (96+t) and of an immediate (102+t), the two widenings (110, 111) and
+/// integer reduce mul/and/or/xor plus float reduce mul (k 20.. maps to slot 96 + k).
+pub fn xa_be_wasm_simd_fx_misc(tys: Val, t: Val, acc: Val) -> Val {
+    if tys.is_none() {
+        let __th_1 = acc;
+        let __th_2 = xa_be_wasm_simd_fx_widen(2, 3, 110, __th_1);
+        xa_be_wasm_simd_fx_widen(4, 5, 111, __th_2)
+    } else {
+        let vty = head(tys);
+        let ety = nth(1, vty);
+        let fl = (al_eq(ety, sym("f32")) || al_eq(ety, sym("f64")));
+        let s = xa_be_wasm_simd_fx_nm("s", t, 0);
+        let b = xa_be_wasm_simd_fx_nm("b", t, 0);
+        let c = xa_be_wasm_simd_fx_nm("b", t, 1);
+        let sty = (if al_truthy(&(fl)) { ety } else { sym("i64") });
+        let __th_1 = {
+            let __th_1 = acc;
+            let __th_2 = cons(
+                vec![
+                    sym("="),
+                    vec![s, sty],
+                    vec![sym("l.load"), vec![sym("type"), sty], sym("pa"), vec![sym("i"), 0]]
+                ],
+                __th_1
+            );
+            let __th_3 = cons(vec![sym("="), vec![b, vty], vec![sym("v.broadcast"), vec![sym("type"), vty], s]], __th_2);
+            let __th_4 = cons(
+                vec![
+                    sym("v.store"),
+                    vec![sym("type"), vty],
+                    sym("po"),
+                    vec![sym("i"), al_wrap((16 * al_wrap((96 + t))))],
+                    b
+                ],
+                __th_3
+            );
+            let __th_5 = cons(
+                vec![
+                    sym("="),
+                    vec![c, vty],
+                    vec![
+                        sym("v.broadcast"),
+                        vec![sym("type"), vty],
+                        (if al_truthy(&(fl)) { vec![sym("f"), 3] } else { vec![sym("i"), -5] })
+                    ]
+                ],
+                __th_4
+            );
+            cons(
+                vec![
+                    sym("v.store"),
+                    vec![sym("type"), vty],
+                    sym("po"),
+                    vec![sym("i"), al_wrap((16 * al_wrap((102 + t))))],
+                    c
+                ],
+                __th_5
+            )
+        };
+        let __th_2 = xa_be_wasm_simd_fx_reds(t, vty, xa_be_wasm_simd_fx_nm("a", t, 0), if al_truthy(&(fl)) {
+            vec![sym("mul")]
+        } else {
+            vec![sym("mul"), sym("and"), sym("or"), sym("xor")]
+        }, al_wrap((20 + al_wrap((4 * t)))), __th_1);
+        xa_be_wasm_simd_fx_misc(tail(tys), al_wrap((t + 1)), __th_2)
+    }
+}
+
+/// v.widen of group ts's vector a into group td's lane shape, stored in slot.
+pub fn xa_be_wasm_simd_fx_widen(ts: Val, td: Val, slot: Val, acc: Val) -> Val {
+    let w = xa_be_wasm_simd_fx_nm("w", ts, 0);
+    let vty = nth(td, xa_be_wasm_simd_fx_tys());
+    let __th_1 = acc;
+    let __th_2 = cons(
+        vec![
+            sym("="),
+            vec![w, vty],
+            vec![sym("v.widen"), vec![sym("type"), vty], xa_be_wasm_simd_fx_nm("a", ts, 0)]
+        ],
+        __th_1
+    );
+    cons(
+        vec![sym("v.store"), vec![sym("type"), vty], sym("po"), vec![sym("i"), al_wrap((16 * slot))], w],
+        __th_2
+    )
+}
+
+/// Walk the six lane-shape groups for xa-be-wasm-simd-fixture.
+pub fn xa_be_wasm_simd_fx_groups(tys: Val, t: Val, acc: Val) -> Val {
+    if tys.is_none() {
+        acc
+    } else {
+        xa_be_wasm_simd_fx_groups(tail(tys), al_wrap((t + 1)), xa_be_wasm_simd_fx_group(t, head(tys), acc))
+    }
+}
+
+/// The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above).
+pub fn xa_be_wasm_simd_fixture() -> Val {
+    let pre = vec![
+        vec![sym("="), vec![sym("pa"), sym("ptr")], vec![sym("l.i64.to.ptr"), vec![sym("i"), 4096]]],
+        vec![sym("="), vec![sym("po"), sym("ptr")], vec![sym("l.i64.to.ptr"), vec![sym("i"), 8192]]]
+    ];
+    let body = xa_be_wasm_simd_fx_misc(xa_be_wasm_simd_fx_tys(), 0, xa_be_wasm_simd_fx_groups(xa_be_wasm_simd_fx_tys(), 0, reverse(pre)));
+    vec![
+        sym("air-module"),
+        sym("wasmsimd"),
+        vec![sym("attrs"), sym("privileged")],
+        vec![
+            sym("func"),
+            sym("simd_run"),
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), vec![sym("effects"), sym("read"), sym("write")]],
+            append(
+                vec![sym("block"), sym("entry"), None],
+                reverse(cons(vec![sym("ret"), vec![sym("i"), 0]], body))
+            )
+        ]
+    ]
+}
+
+/// Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
+/// host.fma (rt_wasm_fma, function 1).
+pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
+    let parsed = xa_air_parse_mod(xa_be_wasm_simd_fixture());
+    let m = (if al_truthy(&(xa_air_err_p(parsed))) { panic!("{}", tail(parsed)) } else { tail(parsed) });
+    let check = xa_air_verify_mod_opts(m, true);
+    let fn_ = if al_truthy(&(head(check))) {
+        head(xa_air_mod_funcs(m))
+    } else {
+        panic!("{}", xa_air_drv_join_errs(nth(1, check), ""))
+    };
+    let mc = map_put(map_put(HashMap::new(), "nogc", HashMap::new()), "fns", map_put(HashMap::new(), "rt_wasm_fma", vec![1]));
+    let fx = xa_be_wasm_mk_fx(fn_, None, None, None, mc);
+    let r = xa_be_wasm_emit_body(fn_, fx, mc);
+    let pp = xa_obj_wasm_pp_body(reverse(head(r)), 0, reverse(fx.get("ltypes")), vec![126], 0);
+    xa_obj_wasm_emit(
+        vec![
+            cons(
+                sym("types"),
+                vec![vec![None, vec![126]], vec![vec![124, 124, 124], vec![124]], vec![None, None]]
+            ),
+            cons(sym("imports"), vec![vec!["host", "trap", 2], vec!["host", "fma", 1]]),
+            cons(
+                sym("funcs"),
+                vec![
+                    vec![
+                        0,
+                        nth(2, pp),
+                        xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 2, HashMap::new()), nth(3, pp), None)
+                    ]
+                ]
+            ),
+            cons(sym("memory"), vec![1, 1]),
+            cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0)),
+            cons(sym("exports"), vec![vec!["simd_run", 0, 2], vec!["memory", 2, 0]])
+        ]
+    )
+}
+
+/// Write the SIMD128 fixture from the test driver (`--call xa-be-wasm-simd-selftest-cli -- OUT.wasm`).
+// !caps: (!io !fs)
+pub fn xa_be_wasm_simd_selftest_cli() -> Val {
+    let av = xa_obj_cli_after_dd(sys_argv());
+    xa_obj_write_file(head(av), xa_be_wasm_simd_fixture_bytes());
     0
 }
 

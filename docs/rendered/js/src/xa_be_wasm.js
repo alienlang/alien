@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 242 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 254 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4269,6 +4269,295 @@ function xaBeWasmOptFixtureBytes() {
 function xaBeWasmOptSelftestCli() {
   const av = xaObjCliAfterDd(sysArgv());
   xaObjWriteFile(head(av), xaBeWasmOptFixtureBytes());
+  return 0n;
+}
+
+/** The six 128-bit lane shapes of the SIMD128 fixture, in slot-group order. */
+function xaBeWasmSimdFxTys() {
+  return [
+    [sym("vec"), sym("i8"), 16n],
+    [sym("vec"), sym("i16"), 8n],
+    [sym("vec"), sym("i32"), 4n],
+    [sym("vec"), sym("i64"), 2n],
+    [sym("vec"), sym("f32"), 4n],
+    [sym("vec"), sym("f64"), 2n]
+  ];
+}
+
+/** Fixture SSA name `<pfx><t>_<k>` for type group t and item k. */
+function xaBeWasmSimdFxNm(pfx, t, k) {
+  return stringToSymbol((pfx + (al_str(t) + ("_" + al_str(k)))));
+}
+
+/** Store a scalar fixture result r of element type ety in slot (integers sign-extended to i64 first). */
+function xaBeWasmSimdFxSstore(r, ety, t, k, slot, acc) {
+  if ((al_equal(ety, "f32") || al_equal(ety, "f64"))) {
+    return cons(
+      [
+        sym("l.store"),
+        [sym("type"), stringToSymbol(ety)],
+        sym("po"),
+        [sym("i"), al_wrap((16n * slot))],
+        r
+      ],
+      acc
+    );
+  } else {
+    const x = xaBeWasmSimdFxNm("x", t, k);
+    const __th_1 = acc;
+    const __th_2 = cons([sym("="), [x, sym("i64")], [sym("l.sext"), [sym("type"), sym("i64")], r]], __th_1);
+    return cons(
+      [sym("l.store"), [sym("type"), sym("i64")], sym("po"), [sym("i"), al_wrap((16n * slot))], x],
+      __th_2
+    );
+  }
+}
+
+/** Binary ops of one lane shape (slots 16t .. 16t+9), then fma (16t+10, integer lanes or host-fma float lanes). */
+function xaBeWasmSimdFxBins(t, vty, ops, k, acc) {
+  if ((ops === null)) {
+    const f = xaBeWasmSimdFxNm("r", t, k);
+    const a = xaBeWasmSimdFxNm("a", t, 0n);
+    const __th_1 = acc;
+    const __th_2 = cons(
+      [sym("="), [f, vty], [sym("v.fma"), a, xaBeWasmSimdFxNm("a", t, 1n), xaBeWasmSimdFxNm("a", t, 2n)]],
+      __th_1
+    );
+    return cons(
+      [
+        sym("v.store"),
+        [sym("type"), vty],
+        sym("po"),
+        [sym("i"), al_wrap((16n * al_wrap((al_wrap((16n * t)) + k))))],
+        f
+      ],
+      __th_2
+    );
+  } else {
+    const r = xaBeWasmSimdFxNm("r", t, k);
+    return xaBeWasmSimdFxBins(t, vty, tail(ops), al_wrap((k + 1n)), (() => {
+      const __th_1 = acc;
+      const __th_2 = cons(
+        [sym("="), [r, vty], [head(ops), xaBeWasmSimdFxNm("a", t, 0n), xaBeWasmSimdFxNm("a", t, 1n)]],
+        __th_1
+      );
+      return cons(
+        [
+          sym("v.store"),
+          [sym("type"), vty],
+          sym("po"),
+          [sym("i"), al_wrap((16n * al_wrap((al_wrap((16n * t)) + k))))],
+          r
+        ],
+        __th_2
+      );
+    })());
+  }
+}
+
+/**
+ * Lane-shape group t: loads, binary ops and fma, movemask (16t+11), reduce add/min/max (16t+12..14) and the last
+ * lane's extract (16t+15).
+ */
+function xaBeWasmSimdFxGroup(t, vty, acc) {
+  const ety = al_str(nth(1n, vty));
+  const ty = [sym("type"), vty];
+  const a = xaBeWasmSimdFxNm("a", t, 0n);
+  const a0 = (() => {
+    const __th_1 = acc;
+    const __th_2 = cons([sym("="), [a, vty], [sym("v.load"), ty, sym("pa"), [sym("i"), 0n]]], __th_1);
+    const __th_3 = cons(
+      [sym("="), [xaBeWasmSimdFxNm("a", t, 1n), vty], [sym("v.load"), ty, sym("pa"), [sym("i"), 16n]]],
+      __th_2
+    );
+    return cons(
+      [sym("="), [xaBeWasmSimdFxNm("a", t, 2n), vty], [sym("v.load"), ty, sym("pa"), [sym("i"), 32n]]],
+      __th_3
+    );
+  })();
+  const a1 = xaBeWasmSimdFxBins(t, vty, [
+    sym("v.add"),
+    sym("v.sub"),
+    sym("v.mul"),
+    sym("v.min"),
+    sym("v.max"),
+    sym("v.cmpeq"),
+    sym("v.cmpgt"),
+    sym("v.and"),
+    sym("v.or"),
+    sym("v.xor")
+  ], 0n, a0);
+  const m = xaBeWasmSimdFxNm("m", t, 0n);
+  const a2 = (() => {
+    const __th_1 = a1;
+    const __th_2 = cons([sym("="), [m, sym("i64")], [sym("v.movemask"), ty, a]], __th_1);
+    return cons(
+      [
+        sym("l.store"),
+        [sym("type"), sym("i64")],
+        sym("po"),
+        [sym("i"), al_wrap((16n * al_wrap((al_wrap((16n * t)) + 11n))))],
+        m
+      ],
+      __th_2
+    );
+  })();
+  const a3 = xaBeWasmSimdFxReds(t, vty, a, [sym("add"), sym("min"), sym("max")], 12n, a2);
+  const e = xaBeWasmSimdFxNm("e", t, 0n);
+  const a4 = cons(
+    [
+      sym("="),
+      [e, nth(1n, vty)],
+      [sym("v.extract"), [sym("type"), nth(1n, vty)], a, [sym("i"), al_wrap((nth(2n, vty) - 1n))]]
+    ],
+    a3
+  );
+  return xaBeWasmSimdFxSstore(e, ety, t, 99n, al_wrap((al_wrap((16n * t)) + 15n)), a4);
+}
+
+/** v.reduce of vector a with each reduction in rops, results in consecutive slots from 16t + k. */
+function xaBeWasmSimdFxReds(t, vty, a, rops, k, acc) {
+  if ((rops === null)) {
+    return acc;
+  } else {
+    const r = xaBeWasmSimdFxNm("q", t, k);
+    return xaBeWasmSimdFxReds(t, vty, a, tail(rops), al_wrap((k + 1n)), xaBeWasmSimdFxSstore(r, al_str(nth(1n, vty)), t, k, ((k < 20n) ? al_wrap((al_wrap((16n * t)) + k)) : al_wrap((96n + k))), cons(
+      [sym("="), [r, nth(1n, vty)], [sym("v.reduce"), [sym("sym"), head(rops)], [sym("type"), vty], a]],
+      acc
+    )));
+  }
+}
+
+/**
+ * Slots 96..: broadcast of a loaded scalar (96+t) and of an immediate (102+t), the two widenings (110, 111) and
+ * integer reduce mul/and/or/xor plus float reduce mul (k 20.. maps to slot 96 + k).
+ */
+function xaBeWasmSimdFxMisc(tys, t, acc) {
+  if ((tys === null)) {
+    const __th_1 = acc;
+    const __th_2 = xaBeWasmSimdFxWiden(2n, 3n, 110n, __th_1);
+    return xaBeWasmSimdFxWiden(4n, 5n, 111n, __th_2);
+  } else {
+    const vty = head(tys);
+    const ety = nth(1n, vty);
+    const fl = (al_eq(ety, sym("f32")) || al_eq(ety, sym("f64")));
+    const s = xaBeWasmSimdFxNm("s", t, 0n);
+    const b = xaBeWasmSimdFxNm("b", t, 0n);
+    const c = xaBeWasmSimdFxNm("b", t, 1n);
+    const sty = (al_truthy(fl) ? ety : sym("i64"));
+    const __th_1 = (() => {
+      const __th_1 = acc;
+      const __th_2 = cons([sym("="), [s, sty], [sym("l.load"), [sym("type"), sty], sym("pa"), [sym("i"), 0n]]], __th_1);
+      const __th_3 = cons([sym("="), [b, vty], [sym("v.broadcast"), [sym("type"), vty], s]], __th_2);
+      const __th_4 = cons(
+        [sym("v.store"), [sym("type"), vty], sym("po"), [sym("i"), al_wrap((16n * al_wrap((96n + t))))], b],
+        __th_3
+      );
+      const __th_5 = cons(
+        [
+          sym("="),
+          [c, vty],
+          [sym("v.broadcast"), [sym("type"), vty], (al_truthy(fl) ? [sym("f"), 3n] : [sym("i"), -5n])]
+        ],
+        __th_4
+      );
+      return cons(
+        [sym("v.store"), [sym("type"), vty], sym("po"), [sym("i"), al_wrap((16n * al_wrap((102n + t))))], c],
+        __th_5
+      );
+    })();
+    const __th_2 = xaBeWasmSimdFxReds(t, vty, xaBeWasmSimdFxNm("a", t, 0n), (al_truthy(fl) ? [sym("mul")] : [sym("mul"), sym("and"), sym("or"), sym("xor")]), al_wrap((20n + al_wrap((4n * t)))), __th_1);
+    return xaBeWasmSimdFxMisc(tail(tys), al_wrap((t + 1n)), __th_2);
+  }
+}
+
+/** v.widen of group ts's vector a into group td's lane shape, stored in slot. */
+function xaBeWasmSimdFxWiden(ts, td, slot, acc) {
+  const w = xaBeWasmSimdFxNm("w", ts, 0n);
+  const vty = nth(td, xaBeWasmSimdFxTys());
+  const __th_1 = acc;
+  const __th_2 = cons(
+    [sym("="), [w, vty], [sym("v.widen"), [sym("type"), vty], xaBeWasmSimdFxNm("a", ts, 0n)]],
+    __th_1
+  );
+  return cons([sym("v.store"), [sym("type"), vty], sym("po"), [sym("i"), al_wrap((16n * slot))], w], __th_2);
+}
+
+/** Walk the six lane-shape groups for xa-be-wasm-simd-fixture. */
+function xaBeWasmSimdFxGroups(tys, t, acc) {
+  if ((tys === null)) {
+    return acc;
+  } else {
+    return xaBeWasmSimdFxGroups(tail(tys), al_wrap((t + 1n)), xaBeWasmSimdFxGroup(t, head(tys), acc));
+  }
+}
+
+/** The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above). */
+function xaBeWasmSimdFixture() {
+  const pre = [
+    [sym("="), [sym("pa"), sym("ptr")], [sym("l.i64.to.ptr"), [sym("i"), 4096n]]],
+    [sym("="), [sym("po"), sym("ptr")], [sym("l.i64.to.ptr"), [sym("i"), 8192n]]]
+  ];
+  const body = xaBeWasmSimdFxMisc(xaBeWasmSimdFxTys(), 0n, xaBeWasmSimdFxGroups(xaBeWasmSimdFxTys(), 0n, reverse(pre)));
+  return [
+    sym("air-module"),
+    sym("wasmsimd"),
+    [sym("attrs"), sym("privileged")],
+    [
+      sym("func"),
+      sym("simd_run"),
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
+      append([sym("block"), sym("entry"), null], reverse(cons([sym("ret"), [sym("i"), 0n]], body)))
+    ]
+  ];
+}
+
+/**
+ * Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
+ * host.fma (rt_wasm_fma, function 1).
+ */
+function xaBeWasmSimdFixtureBytes() {
+  const parsed = xaAirParseMod(xaBeWasmSimdFixture());
+  const m = (al_truthy(xaAirErrP(parsed)) ? (() => { throw new Error(tail(parsed)); })() : tail(parsed));
+  const check = xaAirVerifyModOpts(m, true);
+  const fn = (
+    al_truthy(head(check))
+      ? head(xaAirModFuncs(m))
+      : (() => { throw new Error(xaAirDrvJoinErrs(nth(1n, check), "")); })()
+  );
+  const mc = mapPut(mapPut(new Map(), "nogc", new Map()), "fns", mapPut(new Map(), "rt_wasm_fma", [1n]));
+  const fx_2 = xaBeWasmMkFx(fn, null, null, null, mc);
+  const r = xaBeWasmEmitBody(fn, fx_2, mc);
+  const pp = xaObjWasmPpBody(reverse(head(r)), 0n, reverse((fx_2.get("ltypes") ?? null)), [126n], 0n);
+  return xaObjWasmEmit(
+    [
+      cons(sym("types"), [[null, [126n]], [[124n, 124n, 124n], [124n]], [null, null]]),
+      cons(sym("imports"), [["host", "trap", 2n], ["host", "fma", 1n]]),
+      cons(
+        sym("funcs"),
+        [
+          [
+            0n,
+            nth(2n, pp),
+            xaObjWasmPpFix(nth(0n, pp), xaObjWasmPpImpMap(0n, 2n, new Map()), nth(3n, pp), null)
+          ]
+        ]
+      ),
+      cons(sym("memory"), [1n, 1n]),
+      cons(sym("globals"), xaBeWasmGlobals(61440n, 0n, 0n)),
+      cons(sym("exports"), [["simd_run", 0n, 2n], ["memory", 2n, 0n]])
+    ]
+  );
+}
+
+/** Write the SIMD128 fixture from the test driver (`--call xa-be-wasm-simd-selftest-cli -- OUT.wasm`). */
+/** @caps (!io !fs) */
+function xaBeWasmSimdSelftestCli() {
+  const av = xaObjCliAfterDd(sysArgv());
+  xaObjWriteFile(head(av), xaBeWasmSimdFixtureBytes());
   return 0n;
 }
 

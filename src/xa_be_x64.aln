@@ -1426,8 +1426,8 @@
       ((null tag) st)
       (t (error (cat "x64: GPR store to unsupported location " (format-sexp xloc)))))))
 
-;; Load a resolved operand into an XMM register, preserving full 128-bit lanes via tmp3
-;; when the function uses SIMD (since movsd only copies the low 64 bits).
+;; Load a resolved operand into an XMM register, copying all 128 bits with a register `movdqa` when the function
+;; uses SIMD (movsd only copies the low 64 bits; a stack round trip would sit on every loop-carried vector).
 (def xa-be-x64-load-xmm (xloc xreg fr st)
   (let ((tag (car xloc))
         (val (cdr xloc)))
@@ -1435,11 +1435,7 @@
       ((eq tag 'xmm)
        (cond
          ((fx= val xreg) st)
-         ((xa-be-x64-fr-has-simd fr)
-          (let ((tmp3 (xa-be-x64-fr-tmp3 fr)))
-            (->> st
-              (xa-be-x64-emit (list 98 5 tmp3 val))
-              (xa-be-x64-emit (list 97 xreg 5 tmp3)))))
+         ((xa-be-x64-fr-has-simd fr) (xa-be-x64-emit (list 152 xreg val) st))
          (t (xa-be-x64-emit (list 94 xreg val) st))))
       ((eq tag 'mem)
        (xa-be-x64-emit (list 95 xreg 5 val) st))

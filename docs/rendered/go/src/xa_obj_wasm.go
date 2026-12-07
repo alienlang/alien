@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -460,6 +460,21 @@ func xaObjWasmMemoryGrow(acc any) any {
 // Emit a 0xFC-prefixed opcode (saturating truncation and bulk memory) with sub-opcode `sub`.
 func xaObjWasmFc(sub any, acc any) any {
 	return xaObjWasmUleb(sub, alCons(252, acc))
+}
+
+// Emit a 0xFD-prefixed SIMD128 opcode with sub-opcode `sub` (ULEB-encoded, so sub-opcodes >= 128 take two bytes).
+func xaObjWasmSimd(sub any, acc any) any {
+	return xaObjWasmUleb(sub, alCons(253, acc))
+}
+
+// Emit a SIMD128 lane instruction (`extract_lane` / `replace_lane`) with its one-byte lane index.
+func xaObjWasmSimdLane(sub any, lane any, acc any) any {
+	return alCons((lane & 255), xaObjWasmSimd(sub, acc))
+}
+
+// Emit `v128.const` (or `i8x16.shuffle` when sub is 13) followed by the 16 raw immediate bytes of list bs.
+func xaObjWasmSimdBytes(sub any, bs any, acc any) any {
+	return xaObjWasmBs(bs, xaObjWasmSimd(sub, acc))
 }
 
 // Emit `memory.copy 0 0`.
@@ -939,7 +954,27 @@ func xaObjWasmPpCopyLebs(xs any, k any, acc any) any {
 	}
 }
 
-// Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction.
+// Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
+// stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
+// (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
+func xaObjWasmPpCopySimd(sub any, xs any, acc any) any {
+	if ((sub <= 11) || (sub == 92) || (sub == 93)) {
+		return xaObjWasmPpCopyLebs(xs, 2, acc)
+	} else if ((sub == 12) || (sub == 13)) {
+		return xaObjWasmPpCopyN(xs, 16, acc)
+	} else if ((sub >= 21) && (sub <= 34)) {
+		return xaObjWasmPpCopyN(xs, 1, acc)
+	} else if ((sub >= 84) && (sub <= 91)) {
+		r := xaObjWasmPpCopyLebs(xs, 2, acc)
+		return xaObjWasmPpCopyN(alHead(r), 1, alTail(r))
+	} else if (sub <= 255) {
+		return alCons(xs, acc)
+	} else {
+		panic(alCat("xa-obj-wasm: undecodable SIMD128 opcode ", alStr(sub)))
+	}
+}
+
+// Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (SIMD128) instruction.
 func xaObjWasmPpCopyPrefixed(op any, xs any, acc any) any {
 	sv := xaObjWasmPpUleb(xs, 0, 1)
 	sub := alHead(sv)
@@ -955,8 +990,8 @@ func xaObjWasmPpCopyPrefixed(op any, xs any, acc any) any {
 		return xaObjWasmPpCopyN(alHead(r), 2, alTail(r))
 	} else if ((op == 252) && (sub == 11)) {
 		return xaObjWasmPpCopyN(alHead(r), 1, alTail(r))
-	} else if ((op == 253) && (sub <= 11)) {
-		return xaObjWasmPpCopyLebs(alHead(r), 2, alTail(r))
+	} else if (op == 253) {
+		return xaObjWasmPpCopySimd(sub, alHead(r), alTail(r))
 	} else {
 		panic(alCat("xa-obj-wasm: undecodable prefixed opcode ", alStr(op), " ", alStr(sub)))
 	}
@@ -1934,6 +1969,31 @@ func xaObjWasmPpSelftest() any {
 				[]any{32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26},
 			},
 			[]any{
+				"simd-const",
+				xaObjWasmPpRun([]any{253, 12, 33, 0, 32, 0, 34, 1, 33, 1, 32, 1, 33, 2, 32, 2, 34, 3, 26}, nil),
+				[]any{253, 12, 33, 0, 32, 0, 34, 1, 33, 1, 32, 1, 33, 2, 32, 2, 34, 3, 26},
+			},
+			[]any{
+				"simd-lane",
+				xaObjWasmPpRun([]any{32, 0, 253, 27, 32, 33, 1, 32, 1, 26}, nil),
+				[]any{32, 0, 253, 27, 32, 26},
+			},
+			[]any{
+				"simd-wide-sub",
+				xaObjWasmPpRun([]any{32, 0, 32, 1, 253, 174, 1, 33, 2, 32, 2, 26}, nil),
+				[]any{32, 0, 32, 1, 253, 174, 1, 26},
+			},
+			[]any{
+				"simd-memarg",
+				xaObjWasmPpRun([]any{32, 0, 253, 0, 4, 33, 33, 1, 32, 1, 26}, nil),
+				[]any{32, 0, 253, 0, 4, 33, 26},
+			},
+			[]any{
+				"simd-load-lane",
+				xaObjWasmPpRun([]any{32, 0, 32, 1, 253, 84, 0, 0, 32, 33, 2, 32, 2, 26}, nil),
+				[]any{32, 0, 32, 1, 253, 84, 0, 0, 32, 26},
+			},
+			[]any{
 				"shake-ref-func",
 				nth(
 					2,
@@ -2008,7 +2068,7 @@ func xaObjWasmPpCopySelftest() any {
 func xaObjWasmPpSelftestCli() any {
 	bad := xaAppendFast(xaObjWasmPpSelftest(), xaObjWasmPpCopySelftest())
 	if (bad == nil) {
-		print("[PASS] wasm body post-pass self-test (29 cases)")
+		print("[PASS] wasm body post-pass self-test (34 cases)")
 		return 0
 	} else {
 		panic(alCat("wasm body post-pass self-test failed: ", formatSexp(bad)))

@@ -1587,11 +1587,21 @@
                  (xa-be-wasm-reload xs fx))
                mc)))
       ("h.arena.exit" (xa-be-wasm-emit-arena-exit ins bi ii fx mc acc))
+      (("v.add" "v.sub" "v.mul" "v.min" "v.max" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
+       (xa-be-wasm-emit-vbin ins op fx mc acc))
+      ("v.fma" (xa-be-wasm-emit-vfma ins fx mc acc))
+      ("v.broadcast" (xa-be-wasm-emit-vbcast ins fx mc acc))
+      ("v.extract" (xa-be-wasm-emit-vextract ins fx mc acc))
+      ("v.movemask" (xa-be-wasm-emit-vmovemask ins fx mc acc))
+      ("v.widen" (xa-be-wasm-emit-vwiden ins fx mc acc))
+      ("v.reduce" (xa-be-wasm-emit-vreduce ins fx mc acc))
       ("v.load"
-       (let ((r (xa-be-wasm-addr (nth 1 args) (nth 2 args) 16 fx mc acc)))
+       (let* ((_vi (xa-be-wasm-vinfo (xa-air-v-dst-type (car dsts))))
+              (r (xa-be-wasm-addr (nth 1 args) (nth 2 args) 16 fx mc acc)))
          (cons (xa-be-wasm-set d0 123 fx (xa-be-wasm-load-ty "vec" (car r))) (cdr r))))
       ("v.store"
-       (let* ((r0 (xa-be-wasm-addr (nth 1 args) (nth 2 args) 16 fx mc acc))
+       (let* ((_vi (xa-be-wasm-vinfo (xa-be-wasm-vop-ty (nth 3 args) fx)))
+              (r0 (xa-be-wasm-addr (nth 1 args) (nth 2 args) 16 fx mc acc))
               (r1 (xa-be-wasm-op (nth 3 args) 123 nil fx (cdr r0) (car r0))))
          (cons (xa-be-wasm-store-ty "vec" (car r1)) (cdr r1))))
       (else (error (cat "unsupported on wasm32: AIR-L op " op))))))
@@ -2004,7 +2014,7 @@
       (equal op "h.arena.exit") (equal op "h.mv.call")
       (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo")
       (equal op "call.ext") (equal op "call.ext.raw")
-      (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper")
+      (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper") (xa-be-wasm-simd-op-p op)
       (and (fx>= (len op) 2) (equal (sub op 0 2) "l.")
            (not (null (xa-air-op-info op))) (not (equal op "l.alloca.dyn"))
            (not (equal op "l.load.vol")) (not (equal op "l.store.vol")))))
@@ -2041,6 +2051,8 @@
            (args (xa-air-inst-args ins))
            (m (cond
                 ((not (xa-be-wasm-op-supported-p op)) (cat "AIR-L op " op))
+                ((and (or (equal op "v.load") (equal op "v.store")) (xa-be-wasm-v-wide-p args))
+                 (cat op " of a vector that is not 128 bits wide"))
                 ((and (equal op "l.fence") (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins)))
                  "native hardware I/O fence")
                 ((equal op "call.ext.raw") (cat "native-only call.ext.raw " (str (xa-air-v-op-arg1 (car args)))))
@@ -2458,3 +2470,271 @@
     (cons acc mc)
     (let ((r (xa-be-wasm-compile-fn (car fns) dm flm rt-p mc)))
       (xa-be-wasm-compile-fns (cdr fns) dm flm rt-p (cdr r) (cons (car r) acc)))))
+
+;;; ============================================================================
+;;; 8. SIMD128 (v128) lowering
+;;; ============================================================================
+
+;; (ety lanes lane-bytes bytes) of a 16-byte AIR vector type, failing closed on any other type or width: wasm32
+;; SIMD128 has only 128-bit vectors (256-bit AIR vectors are x86-64 AVX only).
+(def xa-be-wasm-vinfo (vty)
+  (if (and (pairp vty) (eq (car vty) 'vec) (fx= (nth 3 (xa-be-a64-vec-info vty)) 16))
+    (xa-be-a64-vec-info vty)
+    (error (cat "unsupported on wasm32: " (cat (format-sexp vty) " is not a 128-bit vector type")))))
+
+;; Declared AIR type of operand op (a vector variable's (vec T N) type).
+(def xa-be-wasm-vop-ty (op fx) (xa-air-v-op-type op (get fx "valtbl")))
+
+;; Whether a lane element type is f32 or f64.
+(def xa-be-wasm-vfl-p (ety) (or (equal ety "f32") (equal ety "f64")))
+
+;; SIMD128 sub-opcode of a lane-wise binary AIR op on element type ety, or nil where the op needs an expansion
+;; (float and i64 min/max, i8 multiply). Integer compares and min/max are signed.
+(def xa-be-wasm-vbin-code (op ety)
+  (let ((k (cond ((equal ety "i8") 0) ((equal ety "i16") 1) ((equal ety "i32") 2) ((equal ety "i64") 3)
+                 ((equal ety "f32") 4) (t 5))))
+    (xa-be-wasm-str-case op
+      ("v.add" (nth k (list 110 142 174 206 228 240)))
+      ("v.sub" (nth k (list 113 145 177 209 229 241)))
+      ("v.mul" (nth k (list nil 149 181 213 230 242)))
+      ("v.cmpeq" (nth k (list 35 45 55 214 65 71)))
+      ("v.cmpgt" (nth k (list 39 49 59 217 68 74)))
+      ("v.min" (nth k (list 118 150 182 nil nil nil)))
+      ("v.max" (nth k (list 120 152 184 nil nil nil)))
+      ("v.and" 78)
+      ("v.or" 80)
+      ("v.xor" 81)
+      (else nil))))
+
+;; Push vector operands x then y and apply SIMD128 sub-opcode code. Returns (acc . mc).
+(def xa-be-wasm-vpush2 (x y code fx mc acc)
+  (let* ((r0 (xa-be-wasm-op x 123 nil fx mc acc))
+         (r1 (xa-be-wasm-op y 123 nil fx (cdr r0) (car r0))))
+    (cons (xa-obj-wasm-simd code (car r1)) (cdr r1))))
+
+;; pmin/pmax sub-opcode for f32/f64 lanes, applied to (b, a): pmin(b, a) = (a < b) ? a : b and pmax(b, a) =
+;; (a > b) ? a : b, exactly AIR float v.min/v.max (b on NaN or equal lanes, like minps/maxps with a as destination).
+(def xa-be-wasm-vfmm-code (min-p ety)
+  (cond
+    ((equal ety "f32") (if min-p 234 235))
+    (min-p 246)
+    (t 247)))
+
+;; i64x2 signed min/max: v128.bitselect(a, b, i64x2.gt_s(b, a)) for min, bitselect(a, b, gt_s(a, b)) for max.
+(def xa-be-wasm-emit-v-i64mm (min-p a b fx mc acc)
+  (let* ((r0 (xa-be-wasm-op a 123 nil fx mc acc))
+         (r1 (xa-be-wasm-op b 123 nil fx (cdr r0) (car r0)))
+         (r2 (if min-p
+               (xa-be-wasm-vpush2 b a 217 fx (cdr r1) (car r1))
+               (xa-be-wasm-vpush2 a b 217 fx (cdr r1) (car r1)))))
+    (cons (xa-obj-wasm-simd 82 (car r2)) (cdr r2))))
+
+;; i8x16 wrapping multiply: the even (low) bytes of the i16x8.extmul_low/high_i8x16_s products, by one shuffle.
+(def xa-be-wasm-emit-v-i8mul (a b fx mc acc)
+  (let* ((r0 (xa-be-wasm-vpush2 a b 156 fx mc acc))
+         (r1 (xa-be-wasm-vpush2 a b 157 fx (cdr r0) (car r0))))
+    (cons (xa-obj-wasm-simd-bytes 13 (list 0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30) (car r1)) (cdr r1))))
+
+;; Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+;; the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
+(def xa-be-wasm-emit-vbin (ins op fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (a (nth 0 args))
+         (b (nth 1 args))
+         (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
+         (ety (nth 0 (xa-be-wasm-vinfo (xa-be-wasm-vop-ty a fx))))
+         (code (xa-be-wasm-vbin-code op ety))
+         (mm (or (equal op "v.min") (equal op "v.max")))
+         (r (cond
+              ((not (null code)) (xa-be-wasm-vpush2 a b code fx mc acc))
+              ((and mm (xa-be-wasm-vfl-p ety)) (xa-be-wasm-vpush2 b a (xa-be-wasm-vfmm-code (equal op "v.min") ety) fx mc acc))
+              ((and mm (equal ety "i64")) (xa-be-wasm-emit-v-i64mm (equal op "v.min") a b fx mc acc))
+              ((and (equal op "v.mul") (equal ety "i8")) (xa-be-wasm-emit-v-i8mul a b fx mc acc))
+              (t (error (cat "unsupported on wasm32: " (cat op (cat " on " ety))))))))
+    (cons (xa-be-wasm-set d0 123 fx (car r)) (cdr r))))
+
+;; Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
+(def xa-be-wasm-vlane-f64 (op ety k fx mc acc)
+  (let ((r (xa-be-wasm-op op 123 nil fx mc acc)))
+    (cons (if (equal ety "f32") (cons 187 (xa-obj-wasm-simd-lane 31 k (car r))) (xa-obj-wasm-simd-lane 33 k (car r)))
+          (cdr r))))
+
+;; Push lane k of integer vector op as an i64, sign-extended from the lane width. Returns (acc . mc).
+(def xa-be-wasm-vlane-i64 (op ety k fx mc acc)
+  (let ((r (xa-be-wasm-op op 123 nil fx mc acc)))
+    (cons (xa-be-wasm-str-case ety
+            ("i8" (cons 172 (xa-obj-wasm-simd-lane 21 k (car r))))
+            ("i16" (cons 172 (xa-obj-wasm-simd-lane 24 k (car r))))
+            ("i32" (cons 172 (xa-obj-wasm-simd-lane 27 k (car r))))
+            (else (xa-obj-wasm-simd-lane 29 k (car r))))
+          (cdr r))))
+
+;; Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
+;; (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
+(def xa-be-wasm-vfma-lanes (args ety k n fx mc acc)
+  (if (fx>= k n)
+    (cons acc mc)
+    (let* ((f32p (equal ety "f32"))
+           (ra (xa-be-wasm-vlane-f64 (nth 0 args) ety k fx mc acc))
+           (rb (xa-be-wasm-vlane-f64 (nth 1 args) ety k fx (cdr ra) (car ra)))
+           (rc (xa-be-wasm-vlane-f64 (nth 2 args) ety k fx (cdr rb) (car rb)))
+           (a1 (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_wasm_fma" (cdr rc))) (car rc)))
+           (a2 (xa-obj-wasm-simd-lane (if f32p 32 34) k (if f32p (cons 182 a1) a1))))
+      (xa-be-wasm-vfma-lanes args ety (fx+ k 1) n fx (cdr rc) a2))))
+
+;; Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane.
+(def xa-be-wasm-emit-vfma (ins fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
+         (vi (xa-be-wasm-vinfo (xa-be-wasm-vop-ty (nth 0 args) fx)))
+         (ety (nth 0 vi))
+         (r (if (xa-be-wasm-vfl-p ety)
+              (let ((r0 (xa-be-wasm-op (nth 0 args) 123 nil fx mc acc)))
+                (xa-be-wasm-vfma-lanes args ety 0 (nth 1 vi) fx (cdr r0) (car r0)))
+              (let* ((r0 (if (equal ety "i8")
+                           (xa-be-wasm-emit-v-i8mul (nth 0 args) (nth 1 args) fx mc acc)
+                           (xa-be-wasm-vpush2 (nth 0 args) (nth 1 args) (xa-be-wasm-vbin-code "v.mul" ety) fx mc acc)))
+                     (r1 (xa-be-wasm-op (nth 2 args) 123 nil fx (cdr r0) (car r0))))
+                (cons (xa-obj-wasm-simd (xa-be-wasm-vbin-code "v.add" ety) (car r1)) (cdr r1))))))
+    (cons (xa-be-wasm-set d0 123 fx (car r)) (cdr r))))
+
+;; Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes).
+(def xa-be-wasm-vconst-rep (v eb n acc)
+  (if (fx<= n 0) acc (xa-be-wasm-vconst-rep v eb (fx- n 1) (xa-obj-wasm-le v eb acc))))
+
+;; Lower v.broadcast: an integer immediate on integer lanes becomes v128.const (the low lane bits of the value), any
+;; other source a splat (i64 sources wrapped to i32 for i8/i16/i32 lanes, which keeps the low lane bits exactly).
+(def xa-be-wasm-emit-vbcast (ins fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (has-ty (eq (xa-air-v-op-tag (car args)) 'imm-type))
+         (src (if has-ty (nth 1 args) (car args)))
+         (d (car (xa-air-inst-dsts ins)))
+         (vi (xa-be-wasm-vinfo (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-dst-type d))))
+         (ety (nth 0 vi))
+         (fl (xa-be-wasm-vfl-p ety))
+         (r (if (and (eq (xa-air-v-op-tag src) 'imm-i) (not fl))
+              (cons (xa-be-wasm-vconst-rep (xa-air-v-op-arg1 src) (nth 2 vi) (nth 1 vi) (xa-obj-wasm-simd 12 acc)) mc)
+              (let* ((r0 (xa-be-wasm-op src (cond ((equal ety "f64") 124) ((equal ety "f32") 125) (t 126)) nil fx mc acc))
+                     (a0 (if (or fl (equal ety "i64")) (car r0) (cons 167 (car r0)))))
+                (cons (xa-obj-wasm-simd (xa-be-wasm-str-case ety ("i8" 15) ("i16" 16) ("i32" 17) ("i64" 18) ("f32" 19) (else 20)) a0)
+                      (cdr r0))))))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name d) 123 fx (car r)) (cdr r))))
+
+;; Lower v.extract of scalar lane k: integer lanes sign-extended into the i64 local (the canonical narrow form, as
+;; AArch64 SMOV), float lanes into their f32/f64 local. Vector-part extraction needs a 256-bit source and fails closed.
+(def xa-be-wasm-emit-vextract (ins fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (rem (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (cdr args) args))
+         (src (nth 0 rem))
+         (k (xa-air-v-op-arg1 (nth 1 rem)))
+         (d (car (xa-air-inst-dsts ins)))
+         (vi (xa-be-wasm-vinfo (xa-be-wasm-vop-ty src fx)))
+         (ety (nth 0 vi))
+         (chk (if (or (pairp (xa-air-v-dst-type d)) (not (numberp k)) (fx< k 0) (fx>= k (nth 1 vi)))
+                (error (cat "unsupported on wasm32: v.extract lane " (format-sexp (nth 1 rem))))
+                t))
+         (r (if (xa-be-wasm-vfl-p ety)
+              (xa-be-wasm-op src 123 nil fx mc acc)
+              (xa-be-wasm-vlane-i64 src ety k fx mc acc)))
+         (pr (cond
+               ((equal ety "f32") (cons 125 (xa-obj-wasm-simd-lane 31 k (car r))))
+               ((equal ety "f64") (cons 124 (xa-obj-wasm-simd-lane 33 k (car r))))
+               (t (cons 126 (car r))))))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name d) (car pr) fx (cdr pr)) (cdr r))))
+
+;; Lower v.movemask: the lane sign bits in lane order (bit i from lane i, like pmovmskb / movmskps) through
+;; i8x16/i16x8/i32x4/i64x2.bitmask, zero-extended to the i64 destination.
+(def xa-be-wasm-emit-vmovemask (ins fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (src (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (nth 1 args) (car args)))
+         (ety (nth 0 (xa-be-wasm-vinfo (xa-be-wasm-vop-ty src fx))))
+         (code (cond ((equal ety "i8") 100) ((equal ety "i16") 132) ((or (equal ety "i32") (equal ety "f32")) 164) (t 196)))
+         (r (xa-be-wasm-op src 123 nil fx mc acc)))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) 126 fx (cons 173 (xa-obj-wasm-simd code (car r))))
+          (cdr r))))
+
+;; Lower v.widen of the low lanes to double width (the verified forms): i64x2.extend_low_i32x4_s for i32 -> i64 and
+;; f64x2.promote_low_f32x4 for f32 -> f64.
+(def xa-be-wasm-emit-vwiden (ins fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (has-ty (eq (xa-air-v-op-tag (car args)) 'imm-type))
+         (src (if has-ty (nth 1 args) (car args)))
+         (d (car (xa-air-inst-dsts ins)))
+         (dety (nth 0 (xa-be-wasm-vinfo (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-dst-type d)))))
+         (sety (nth 0 (xa-be-wasm-vinfo (xa-be-wasm-vop-ty src fx))))
+         (code (cond
+                 ((and (equal dety "i64") (equal sety "i32")) 199)
+                 ((and (equal dety "f64") (equal sety "f32")) 95)
+                 (t (error (cat "unsupported on wasm32: v.widen " (cat sety (cat " -> " dety)))))))
+         (r (xa-be-wasm-op src 123 nil fx mc acc)))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name d) 123 fx (xa-obj-wasm-simd code (car r))) (cdr r))))
+
+;; Fold integer lanes k..n-1 of src into the i64 accumulator local tb with reduction rop (min/max select the lane
+;; on lane < acc / lane > acc, as the AArch64 csel fold).
+(def xa-be-wasm-vred-i (rop src ety k n fx mc acc)
+  (if (fx>= k n)
+    (cons acc mc)
+    (let* ((tb (get fx "tb"))
+           (tc (get fx "tc"))
+           (r (xa-be-wasm-vlane-i64 src ety k fx mc acc))
+           (a1 (if (or (equal rop "min") (equal rop "max"))
+                 (xa-be-wasm-asm (car r) (lset tc) (lget tc) (lget tb) (lget tc) (lget tb)
+                   (op (if (equal rop "min") 83 85)) (select) (lset tb))
+                 (xa-be-wasm-asm (car r) (lget tb)
+                   (op (xa-be-wasm-str-case rop ("mul" 126) ("and" 131) ("or" 132) ("xor" 133) ("add" 124)
+                         (else (error (cat "unsupported on wasm32: v.reduce " rop)))))
+                   (lset tb)))))
+      (xa-be-wasm-vred-i rop src ety (fx+ k 1) n fx (cdr r) a1))))
+
+;; Fold float lanes k..n-1 of src into the f64 accumulator local tf: add/mul in lane order, min/max keeping a NaN
+;; accumulator, else taking a NaN lane, else the ordered min/max (the AArch64 kit's fold, bit for bit).
+(def xa-be-wasm-vred-f (rop src ety k n fx mc acc)
+  (if (fx>= k n)
+    (cons acc mc)
+    (let* ((tf (get fx "tf"))
+           (tf2 (get fx "tf2"))
+           (r (xa-be-wasm-vlane-f64 src ety k fx mc acc))
+           (a1 (if (or (equal rop "min") (equal rop "max"))
+                 (xa-be-wasm-asm (car r) (lset tf2) (lget tf) (lget tf2) (lget tf) (lget tf) (op 98)
+                   (lget tf) (lget tf2) (op (if (equal rop "min") 101 102)) (op 114) (select) (lset tf))
+                 (xa-be-wasm-asm (car r) (lset tf2) (lget tf) (lget tf2)
+                   (op (xa-be-wasm-str-case rop ("mul" 162) ("add" 160)
+                         (else (error (cat "unsupported on wasm32: v.reduce " rop)))))
+                   (lset tf)))))
+      (xa-be-wasm-vred-f rop src ety (fx+ k 1) n fx (cdr r) a1))))
+
+;; Lower v.reduce (add mul and or xor min max, default add) of all lanes in lane order: integer lanes in i64 then
+;; wrapped to the lane width, float lanes in f64 with one final rounding for f32.
+(def xa-be-wasm-emit-vreduce (ins fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (has-rop (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+         (rop (if has-rop (string-downcase (str (xa-air-v-op-arg1 (car args)))) "add"))
+         (rem (if has-rop (cdr args) args))
+         (src (if (eq (xa-air-v-op-tag (car rem)) 'imm-type) (nth 1 rem) (car rem)))
+         (vi (xa-be-wasm-vinfo (xa-be-wasm-vop-ty src fx)))
+         (ety (nth 0 vi))
+         (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins)))))
+    (if (xa-be-wasm-vfl-p ety)
+      (let* ((tf (get fx "tf"))
+             (r0 (xa-be-wasm-vlane-f64 src ety 0 fx mc acc))
+             (r1 (xa-be-wasm-vred-f rop src ety 1 (nth 1 vi) fx (cdr r0) (xa-obj-wasm-local-set tf (car r0))))
+             (a2 (xa-obj-wasm-local-get tf (car r1))))
+        (cons (if (equal ety "f32") (xa-be-wasm-set d0 125 fx (cons 182 a2)) (xa-be-wasm-set d0 124 fx a2)) (cdr r1)))
+      (let* ((tb (get fx "tb"))
+             (r0 (xa-be-wasm-vlane-i64 src ety 0 fx mc acc))
+             (r1 (xa-be-wasm-vred-i rop src ety 1 (nth 1 vi) fx (cdr r0) (xa-obj-wasm-local-set tb (car r0)))))
+        (cons (xa-be-wasm-set d0 126 fx (xa-be-wasm-wrap ety (xa-obj-wasm-local-get tb (car r1)))) (cdr r1))))))
+
+;; SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
+(def xa-be-wasm-simd-op-p (op)
+  (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")
+      (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.cmpeq") (equal op "v.cmpgt")
+      (equal op "v.fma") (equal op "v.broadcast") (equal op "v.extract") (equal op "v.movemask")
+      (equal op "v.widen") (equal op "v.reduce")))
+
+;; Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
+;; access in one v128 load or store.
+(def xa-be-wasm-v-wide-p (args)
+  (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)
+       (let ((ty (xa-air-v-op-arg1 (car args))))
+         (not (and (pairp ty) (eq (car ty) 'vec) (fx= (nth 3 (xa-be-a64-vec-info ty)) 16))))))

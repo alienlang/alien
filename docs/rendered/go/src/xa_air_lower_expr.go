@@ -3623,7 +3623,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 }
 
 // Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
-// (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
+// (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 func xaAirLDefFnAttrs(defItem any, retcnt any) any {
 	lo := func() any { if (xaListLen(defItem) > 14) { return nth(14, defItem) }; return nil }()
 	a0 := func() any {

@@ -2978,7 +2978,7 @@ def xa_air_l_lower_def(def_item, st):
             return cons(xa_air_ok(fn), st2)
 
 # Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
-# (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
+# (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 def xa_air_l_def_fn_attrs(def_item, retcnt):
     lo = (nth(14, def_item) if (xa_list_len(def_item) > 14) else None)
     a0 = (["loop-opt", "no-loop-vec"] if al_eq(lo, sym("no-vec")) else (["loop-opt", "acr-preempt"] if al_eq(lo, sym("acr-preempt")) else (["loop-opt"] if (not (lo is None)) else None)))
