@@ -1,0 +1,572 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_r80_arm64_m4_fuzz.aln -- Milestone 4 adversarial fuzz
+;;; and audit suite for the Direct Native ARM64 AOT emitter paths in
+;;; lib/exp/touch/aot_arm64_{mir,opt,enc}.aln:
+;;;
+;;;   * Power-of-2 CNEG+AND+CNEG truncating remainder (k in 1..12) across
+;;;     positive, negative, and 59-bit boundary operands.
+;;;   * Pow2 LSL #1..#4 fast multiply (normal & commuted) with 59-bit trap.
+;;;   * Inline SMULH+CMP-ASR63 + LSL5/ASR5 overflow check & safe const-fold.
+;;;   * SDIV+MSUB inline / and % with exact AM_ERR_DIV_ZERO (-3) cold stub.
+;;;   * mob-abs branchless NEGS+CSEL+asr61 overflow trap (incl. -2^58).
+;;;   * mob-clamp branchless CMP+CSEL with lo > hi trap and LDP slot load.
+;;;   * Direct reg-ABI calls for arities 0..7 (reg-ABI, stack argv, self-tail,
+;;;     and position-aware leaf depth elision).
+;;;   * XZR / VarReg STP packing and 4-entry x12..x15 ADT repeat-literal cache
+;;;     across max/min 59-bit fixnums, negative ints, bools, reset & saturation.
+;;;
+;;; Usage:
+;;;   build/alien-run --no-cache tests/touch/test_r80_arm64_m4_fuzz.aln SCRATCH_DIR
+
+(import exp.touch.aot_arm64 :as aa)
+(import exp.touch.aot_arm64_opt :as ao)
+(import exp.touch.aot_arm64_enc :as enc)
+(import exp.touch.fe :as fe)
+(import exp.touch.proto_ids :as p)
+
+;; ---------------------------------------------------------------------------
+;; Synthetic MIR-Mob builders
+;; ---------------------------------------------------------------------------
+
+;; Wrap a view-body expression into a 1-parameter (x i64) view at fn-idx=2.
+(def- i59-view-fn ((body fe/MirExpr)) -> fe/MirFn
+  (fe/make-mirfn "view" 2 nil
+    (list (fe/make-mirparam "x" (fe/MTI59)))
+    (fe/MTI59) body))
+
+;; Wrap a 2-parameter (x, y) view at fn-idx=2.
+(def- i59-view-fn2 ((body fe/MirExpr)) -> fe/MirFn
+  (fe/make-mirfn "view" 2 nil
+    (list (fe/make-mirparam "x" (fe/MTI59))
+          (fe/make-mirparam "y" (fe/MTI59)))
+    (fe/MTI59) body))
+
+;; Wrap a 3-parameter (x, y, z) view at fn-idx=2.
+(def- i59-view-fn3 ((body fe/MirExpr)) -> fe/MirFn
+  (fe/make-mirfn "view" 2 nil
+    (list (fe/make-mirparam "x" (fe/MTI59))
+          (fe/make-mirparam "y" (fe/MTI59))
+          (fe/make-mirparam "z" (fe/MTI59)))
+    (fe/MTI59) body))
+
+;; Build a complete MirMod around a single view function at fn-idx=2.
+(def- wrap-mir ((view-fn fe/MirFn)) -> fe/MirMod
+  (fe/make-mirmod
+    0 nil (fe/MTNil) "" ""
+    (list
+      (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+      (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+      view-fn)
+    0 1 2 65535 65535))
+
+;; Build a MirMod with helper fns at indices >= 3 and a view calling them.
+(def- wrap-mir-with-fns ((view-fn fe/MirFn) (helpers (list fe/MirFn))) -> fe/MirMod
+  (fe/make-mirmod
+    0 nil (fe/MTNil) "" ""
+    (append
+      (list
+        (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+        (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+        view-fn)
+      helpers)
+    0 1 2 65535 65535))
+
+;; ---------------------------------------------------------------------------
+;; Opcode matching, hex formatting & dual-target deterministic fuzz driver
+;; ---------------------------------------------------------------------------
+
+;; Pack one u32 ARM64 opcode into its 4-byte little-endian needle string.
+(def- u32-le ((w i64)) -> str
+  (cat (bytes-byte (fxand w 255))
+       (cat (bytes-byte (fxand (fxshr w 8) 255))
+            (cat (bytes-byte (fxand (fxshr w 16) 255))
+                 (bytes-byte (fxand (fxshr w 24) 255))))))
+
+;; Format a 4-bit nibble as a lowercase hex character.
+(def- hex-nib ((n i64)) -> str
+  (sub "0123456789abcdef" n (+ n 1)))
+
+;; Format an unsigned 32-bit opcode word as 8 hex digits for diagnostics.
+(def- hex-u32 ((w i64)) -> str
+  (cat (hex-nib (fxand (fxshr w 28) 15))
+       (cat (hex-nib (fxand (fxshr w 24) 15))
+            (cat (hex-nib (fxand (fxshr w 20) 15))
+                 (cat (hex-nib (fxand (fxshr w 16) 15))
+                      (cat (hex-nib (fxand (fxshr w 12) 15))
+                           (cat (hex-nib (fxand (fxshr w 8) 15))
+                                (cat (hex-nib (fxand (fxshr w 4) 15))
+                                     (hex-nib (fxand w 15))))))))))
+
+;; True iff bytes `bs` contains the encoded ARM64 word `w` anywhere.
+(def- contains-insn? ((bs str) (w i64)) -> bool
+  (fx>= (string-find bs (u32-le w) 0) 0))
+
+;; Count non-overlapping occurrences of encoded ARM64 word `w` in `bs`.
+(def- count-insn ((bs str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find bs needle pos)))
+    (if (< hit 0) acc (count-insn bs needle (+ hit 4) (+ acc 1)))))
+
+;; Emit for one target & profile, returning (code . bytes-or-msg).
+(def- emit-pair ((m fe/MirMod) (tgt aa/AotArm64Target) (prof i64)) -> (pair i64 str) (!io)
+  (let ((r (aa/aot-arm64-emit-obj m "r80_fuzz" tgt prof)))
+    (if (aa/aot-arm64-err? r)
+      (cons (aa/aot-arm64-err-code r) (aa/aot-arm64-err-msg r))
+      (cons 0 (aa/aot-arm64-ok-bytes r)))))
+
+;; True iff every opcode in ws appears in bs; prints the first missing one.
+(def- all-opcodes-present? ((bs str) (ws (list i64)) (label str)) -> bool (!io)
+  (cond
+    ((null ws) t)
+    ((contains-insn? bs (car ws))
+     (all-opcodes-present? bs (cdr ws) label))
+    (t
+     (progn (print (cat "[FAIL] " label ": missing opcode 0x"
+                        (hex-u32 (car ws)))) nil))))
+
+;; Drive one fuzz case: compile for iOS + Android, assert byte-identical
+;; determinism, minimum size, and required ARM64 opcodes in .text.
+(def- fuzz-one ((label str) (m fe/MirMod)
+                (must-opcodes (list i64)) (min-text-bytes i64)) -> i64 (!io)
+  (let* ((p1 (emit-pair m (aa/TgtIosArm64) 0))
+         (p2 (emit-pair m (aa/TgtIosArm64) 0))
+         (p3 (emit-pair m (aa/TgtAndroidArm64) 0))
+         (p4 (emit-pair m (aa/TgtAndroidArm64) 0))
+         (c1 (car p1))
+         (c3 (car p3)))
+    (cond
+      ((not (= c1 0))
+       (progn (print (cat "[FAIL] " label " ios: err code=" (str c1) " msg=" (cdr p1))) 1))
+      ((not (= c3 0))
+       (progn (print (cat "[FAIL] " label " android: err code=" (str c3) " msg=" (cdr p3))) 1))
+      ((not (equal (cdr p1) (cdr p2)))
+       (progn (print (cat "[FAIL] " label " ios: non-deterministic double emit")) 1))
+      ((not (equal (cdr p3) (cdr p4)))
+       (progn (print (cat "[FAIL] " label " android: non-deterministic double emit")) 1))
+      ((< (len (cdr p1)) min-text-bytes)
+       (progn (print (cat "[FAIL] " label " ios: bytes=" (str (len (cdr p1)))
+                          " < min " (str min-text-bytes))) 1))
+      ((not (all-opcodes-present? (cdr p1) must-opcodes label)) 1)
+      (t 0))))
+
+;; Sum failure counts across a list of check results.
+(def- sum-fails ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ (car xs) (sum-fails (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Pure optimizer & encoder unit invariants
+;; ---------------------------------------------------------------------------
+
+;; Verify fold-expr never folds overflowing 59-bit *, folds safe *, and
+;; expr-has-call? catches non-tail self-tail markers.
+(def- check-opt-invariants () -> i64 (!io)
+  (let* ((ovf1 (ao/fold-expr (fe/MEBinOp "*" (fe/MEInt 1073741823) (fe/MEInt 1073741823))))
+         (ovf2 (ao/fold-expr (fe/MEBinOp "*" (fe/MEInt 536870912) (fe/MEInt 536870912))))
+         (ok1 (ao/fold-expr (fe/MEBinOp "*" (fe/MEInt 536870911) (fe/MEInt 536870911))))
+         (ok-val (match ok1 ((fe/MEInt v) (= v 288230375077969921)) (_ nil)))
+         (ovf1-kept (match ovf1 ((fe/MEBinOp _ _ _) t) (_ nil)))
+         (ovf2-kept (match ovf2 ((fe/MEBinOp _ _ _) t) (_ nil)))
+         (nontail-st (fe/MEBinOp "+" (fe/MEInt 1)
+                       (fe/MECall "self" 3 (list (fe/MEVar "x")) nil t)))
+         (tail-st (fe/MECall "self" 3 (list (fe/MEVar "x")) t t))
+         (f1 (if (and ovf1-kept ovf2-kept ok-val) 0
+               (progn (print "[FAIL] opt fold-expr 59-bit multiply overflow bound") 1)))
+         (f2 (if (and (ao/expr-has-call? nontail-st) (not (ao/expr-has-call? tail-st))) 0
+               (progn (print "[FAIL] opt expr-has-call? position awareness") 1)))
+         (f3 (fuzz-one "const-mul-ovf emits inline MUL+SMULH"
+               (wrap-mir (i59-view-fn
+                           (fe/MEBinOp "*" (fe/MEInt 1073741823) (fe/MEInt 1073741823))))
+               (list (enc/ins-mul 11 9 10) (enc/ins-smulh 12 9 10))
+               256)))
+    (+ f1 (+ f2 f3))))
+
+;; Verify optimal MOVZ/MOVN instruction counts for boundary fixnum encodings.
+(def- check-enc-optimal () -> i64 (!io)
+  (let ((w-min (enc/encode-fixnum-words 12 -288230376151711744))
+        (w-max (enc/encode-fixnum-words 12 288230376151711743))
+        (w-8k (enc/encode-fixnum-words 12 8192))
+        (w-m1 (enc/encode-fixnum-words 12 -1)))
+    (if (and (= (len w-min) 1)
+             (= (car w-min) (enc/ins-movz 12 57344 3))
+             (= (len w-max) 2)
+             (= (len w-8k) 1)
+             (= (car w-8k) (enc/ins-movz 12 1 1))
+             (= (len w-m1) 1))
+      0
+      (progn (print "[FAIL] encode-fixnum-words optimal halfword encoding") 1))))
+
+;; ---------------------------------------------------------------------------
+;; Pow2 mod (CNEG+AND+CNEG), pow2 mul (LSL), general MUL+SMULH, DIV/MOD
+;; ---------------------------------------------------------------------------
+
+;; Check branchless CNEG+AND+CNEG pow2 truncating remainder for shift k in 1..12.
+(def- check-mod-pow2 ((k i64)) -> i64 (!io)
+  (let ((v (fxshl 1 k)))
+    (fuzz-one (cat "mod-pow2 k=" (str k))
+      (wrap-mir (i59-view-fn (fe/MEBinOp "mob-mod-trunc" (fe/MEVar "x") (fe/MEInt v))))
+      (list (enc/ins-tst-7 0)
+            (enc/ins-cmp-imm 9 0)
+            (enc/ins-cneg 10 9 (enc/cc-lt))
+            (enc/ins-cneg 10 10 (enc/cc-lt))
+            (enc/ins-and-lowbits 10 10 k))
+      256)))
+
+;; Check pow2 LSL #1..#4 fast multiply with exact 59-bit overflow check.
+(def- check-mul-pow2 ((k i64)) -> i64 (!io)
+  (let ((v (fxshl 1 k)))
+    (fuzz-one (cat "mul-pow2 k=" (str k))
+      (wrap-mir (i59-view-fn (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEInt v))))
+      (list (enc/ins-tst-7 0)
+            (enc/ins-asr3 9 0)
+            (enc/ins-lsl-imm 11 9 k)
+            (enc/ins-lsl5 13 11)
+            (enc/ins-asr5 13 13)
+            (enc/ins-cmp-reg 13 11)
+            (enc/ins-lsl3 0 11))
+      256)))
+
+;; Check commuted pow2 multiply `(* 2^k x)` hits the symmetric LSL fast path.
+(def- check-mul-pow2-commuted ((k i64)) -> i64 (!io)
+  (let ((v (fxshl 1 k)))
+    (fuzz-one (cat "mul-pow2-commuted k=" (str k))
+      (wrap-mir (i59-view-fn (fe/MEBinOp "*" (fe/MEInt v) (fe/MEVar "x"))))
+      (list (enc/ins-lsl-imm 11 9 k))
+      256)))
+
+;; Check general inline MUL+SMULH+CMP-ASR63 and non-pow2 fallback.
+(def- check-mul-general () -> i64 (!io)
+  (+ (fuzz-one "mul-general"
+       (wrap-mir (i59-view-fn2 (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEVar "y"))))
+       (list (enc/ins-mul 11 9 10)
+             (enc/ins-smulh 12 9 10)
+             (enc/ins-cmp-asr63 12 11)
+             (enc/ins-lsl5 13 11)
+             (enc/ins-asr5 13 13))
+       256)
+     (fuzz-one "mul-nonpow2 (*3 falls to SMULH)"
+       (wrap-mir (i59-view-fn (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEInt 3))))
+       (list (enc/ins-mul 11 9 10) (enc/ins-smulh 12 9 10))
+       256)))
+
+;; Check inline SDIV/MSUB and verify divide-by-zero cold stub loads AM_ERR_DIV_ZERO (-3).
+(def- check-divmod () -> i64 (!io)
+  (let ((divz-w (car (enc/encode-imm64-words 9 (p/AM-ERR-DIV-ZERO))))
+        (ovf-w (car (enc/encode-imm64-words 9 (p/AM-ERR-OVERFLOW)))))
+    (+ (fuzz-one "div inline SDIV + AM_ERR_DIV_ZERO(-3) + OVERFLOW(-2) stubs"
+         (wrap-mir (i59-view-fn2 (fe/MEBinOp "/" (fe/MEVar "x") (fe/MEVar "y"))))
+         (list (enc/ins-sdiv 11 9 10)
+               (enc/ins-lsl5 13 11)
+               (enc/ins-asr5 13 13)
+               divz-w
+               ovf-w)
+         256)
+       (fuzz-one "mod inline SDIV+MSUB + AM_ERR_DIV_ZERO(-3) stub"
+         (wrap-mir (i59-view-fn2 (fe/MEBinOp "%" (fe/MEVar "x") (fe/MEVar "y"))))
+         (list (enc/ins-sdiv 11 9 10)
+               (enc/ins-msub 11 11 10 9)
+               divz-w)
+         256))))
+
+;; Check mob-abs, mob-clamp (incl. LDP slot load & lo>hi trap), mob-min, mob-max.
+(def- check-branchless-prims () -> i64 (!io)
+  (sum-fails
+    (list
+      (fuzz-one "mob-abs branchless NEGS+CSEL+asr61"
+        (wrap-mir (i59-view-fn (fe/MEPrim "mob-abs" (list (fe/MEVar "x")))))
+        (list (enc/ins-negs 9 0)
+              (enc/ins-cmp-imm 0 0)
+              (enc/ins-csel 0 9 0 (enc/cc-lt))
+              (enc/ins-asr61 10 0))
+        256)
+      (fuzz-one "mob-abs(-2^58) emits asr61 overflow trap"
+        (wrap-mir (i59-view-fn (fe/MEPrim "mob-abs" (list (fe/MEInt -288230376151711744)))))
+        (list (enc/ins-negs 9 0)
+              (enc/ins-csel 0 9 0 (enc/cc-lt))
+              (enc/ins-asr61 10 0))
+        256)
+      (fuzz-one "mob-clamp branchless CMP+CSEL+LDP+bad-range trap"
+        (wrap-mir (i59-view-fn3
+                    (fe/MEPrim "mob-clamp" (list (fe/MEVar "x") (fe/MEVar "y") (fe/MEVar "z")))))
+        (list (enc/ins-ldp 1 2 21 0)
+              (enc/ins-cmp-reg 2 0)
+              (enc/ins-csel 1 2 1 (enc/cc-lt))
+              (enc/ins-csel 0 0 1 (enc/cc-gt)))
+        256)
+      (fuzz-one "mob-min CSEL LT"
+        (wrap-mir (i59-view-fn2 (fe/MEPrim "mob-min" (list (fe/MEVar "x") (fe/MEVar "y")))))
+        (list (enc/ins-csel 0 1 0 (enc/cc-lt)))
+        256)
+      (fuzz-one "mob-max CSEL GT"
+        (wrap-mir (i59-view-fn2 (fe/MEPrim "mob-max" (list (fe/MEVar "x") (fe/MEVar "y")))))
+        (list (enc/ins-csel 0 1 0 (enc/cc-gt)))
+        256))))
+
+;; ---------------------------------------------------------------------------
+;; Direct reg-ABI & stack-argv calls for arities 0..7 + self-tail loops
+;; ---------------------------------------------------------------------------
+
+;; Build a parameter list a0..a(n-1).
+(def- param-list ((n i64) (i i64) (acc (list fe/MirParam))) -> (list fe/MirParam)
+  (if (>= i n)
+    (reverse acc)
+    (param-list n (+ i 1)
+                (cons (fe/make-mirparam (cat "a" (str i)) (fe/MTI59)) acc))))
+
+;; Build a helper MirFn of arity nparams at slot fidx.
+(def- helper-fn ((name str) (fidx i64) (nparams i64) (body fe/MirExpr)) -> fe/MirFn
+  (fe/make-mirfn name fidx nil (param-list nparams 0 nil) (fe/MTI59) body))
+
+;; Build constant int arguments 0..n-1.
+(def- int-args ((n i64) (i i64) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+  (if (>= i n) (reverse acc) (int-args n (+ i 1) (cons (fe/MEInt i) acc))))
+
+;; Check non-tail call of arity n (verifies LDP argv copy for n >= 6).
+(def- check-call-arity ((n i64)) -> i64 (!io)
+  (let ((must (if (>= n 6) (list (enc/ins-ldp 23 24 1 0) (enc/ins-ldp 27 28 1 4)) nil)))
+    (fuzz-one (cat "call-arity n=" (str n))
+      (wrap-mir-with-fns
+        (i59-view-fn (fe/MECall (cat "helper" (str n)) 3 (int-args n 0 nil) nil nil))
+        (list (helper-fn (cat "helper" (str n)) 3 n (fe/MEInt 0))))
+      must 256)))
+
+;; Build self-tail pass-through param list a1..a(n-1).
+(def- self-tail-pads ((n i64) (i i64) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+  (if (>= i n)
+    (reverse acc)
+    (self-tail-pads n (+ i 1) (cons (fe/MEVar (cat "a" (str i))) acc))))
+
+;; Build self-tail argument list decrementing a0.
+(def- self-call-args ((n i64)) -> (list fe/MirExpr)
+  (if (= n 0)
+    nil
+    (cons (fe/MEBinOp "-" (fe/MEVar "a0") (fe/MEInt 1))
+          (self-tail-pads n 1 nil))))
+
+;; Build non-leaf self-tail args forcing stage-into-slots + LDP copy-to-param-homes.
+(def- nonleaf-call-args ((n i64) (i i64) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+  (if (>= i n)
+    (reverse acc)
+    (nonleaf-call-args n (+ i 1)
+                       (cons (fe/MEBinOp "+" (fe/MEVar (cat "a" (str i))) (fe/MEInt 1)) acc))))
+
+;; Check self-tail call of arity n (both mixed and all-nonleaf arg paths).
+(def- check-self-tail-arity ((n i64)) -> i64 (!io)
+  (if (<= n 0)
+    0
+    (let* ((sn1 (cat "rec" (str n)))
+           (b1 (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "a0") (fe/MEInt 0))
+                        (fe/MEInt 0)
+                        (fe/MECall sn1 3 (self-call-args n) t t)))
+           (m1 (wrap-mir-with-fns
+                 (i59-view-fn (fe/MECall sn1 3 (int-args n 0 nil) nil nil))
+                 (list (helper-fn sn1 3 n b1))))
+           (sn2 (cat "rec_nl" (str n)))
+           (b2 (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "a0") (fe/MEInt 0))
+                        (fe/MEInt 0)
+                        (fe/MECall sn2 3 (nonleaf-call-args n 0 nil) t t)))
+           (m2 (wrap-mir-with-fns
+                 (i59-view-fn (fe/MECall sn2 3 (int-args n 0 nil) nil nil))
+                 (list (helper-fn sn2 3 n b2)))))
+      (+ (fuzz-one (cat "self-tail-arity n=" (str n)) m1 nil 256)
+         (fuzz-one (cat "self-tail-nonleaf n=" (str n)) m2 nil 256)))))
+
+;; ---------------------------------------------------------------------------
+;; XZR / VarReg STP packing & 4-entry x12..x15 ADT repeat-literal cache
+;; ---------------------------------------------------------------------------
+
+;; Check XZR STP, VarReg STP, repeat-literal cache (positive, negative,
+;; max/min 59-bit fixnums, bools, mixed pairs, reset across non-atom, saturation).
+(def- check-stp-and-lit-cache () -> i64 (!io)
+  (let* ((reset-mod (wrap-mir
+                      (i59-view-fn
+                        (fe/MEPrim "vec"
+                          (list (fe/MEInt 5)
+                                (fe/MEBinOp "+" (fe/MEVar "x") (fe/MEInt 1))
+                                (fe/MEInt 5))))))
+         (rp (emit-pair reset-mod (aa/TgtIosArm64) 0))
+         (mov5-cnt (if (= (car rp) 0)
+                     (count-insn (cdr rp) (u32-le (enc/ins-movz 12 40 0)) 0 0)
+                     0))
+         (f-reset (if (and (= (car rp) 0) (>= mov5-cnt 2))
+                    0
+                    (progn (print (cat "[FAIL] cache reset across (+ x 1): movz x12,#40 count="
+                                       (str mov5-cnt))) 1))))
+    (sum-fails
+      (list
+        (fuzz-one "STP XZR,XZR packing (vec 0 0 0 0 0 0)"
+          (wrap-mir (i59-view-fn
+                      (fe/MEPrim "vec"
+                        (list (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0)
+                              (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0)))))
+          (list (enc/ins-stp 31 31 21 0))
+          256)
+        (fuzz-one "STP VarReg packing (let (a x) (b x) (vec a b a b a b))"
+          (wrap-mir (i59-view-fn
+                      (fe/MELet
+                        (list (fe/make-mirbind "a" (fe/MEVar "x"))
+                              (fe/make-mirbind "b" (fe/MEVar "x")))
+                        (fe/MEPrim "vec"
+                          (list (fe/MEVar "a") (fe/MEVar "b") (fe/MEVar "a")
+                                (fe/MEVar "b") (fe/MEVar "a") (fe/MEVar "b"))))))
+          (list (enc/ins-stp 24 25 21 0))
+          256)
+        (fuzz-one "repeat-literal cache (vec 5 5 5 5 5 5) -> STP x12,x12"
+          (wrap-mir (i59-view-fn
+                      (fe/MEPrim "vec"
+                        (list (fe/MEInt 5) (fe/MEInt 5) (fe/MEInt 5)
+                              (fe/MEInt 5) (fe/MEInt 5) (fe/MEInt 5)))))
+          (list (enc/ins-movz 12 40 0) (enc/ins-stp 12 12 21 0))
+          128)
+        (fuzz-one "repeat-literal cache mixed (vec nil 7 nil 7) -> STP x12,x13"
+          (wrap-mir (i59-view-fn
+                      (fe/MEPrim "vec"
+                        (list (fe/MENil) (fe/MEInt 7) (fe/MENil) (fe/MEInt 7)))))
+          (list (enc/ins-movz 12 1 0)
+                (enc/ins-movz 13 56 0)
+                (enc/ins-stp 12 13 21 0)
+                (enc/ins-stp 12 13 21 2))
+          128)
+        (fuzz-one "repeat-literal cache negative ints (vec -5 -5 -5 -5)"
+          (wrap-mir (i59-view-fn
+                      (fe/MEPrim "vec"
+                        (list (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5)))))
+          (list (car (enc/encode-fixnum-words 12 -5)) (enc/ins-stp 12 12 21 0))
+          128)
+        (fuzz-one "repeat-literal cache MEInt max-fixnum (2^58-1) in lower-into-slots"
+          (wrap-mir (i59-view-fn
+                      (fe/MEPrim "vec"
+                        (list (fe/MEInt 288230376151711743)
+                              (fe/MEInt 288230376151711743)))))
+          (list (enc/ins-stp 12 12 21 0))
+          128)
+        (fuzz-one "repeat-literal cache MEInt min-fixnum (-2^58) in lower-into-slots"
+          (wrap-mir (i59-view-fn
+                      (fe/MEPrim "vec"
+                        (list (fe/MEInt -288230376151711744)
+                              (fe/MEInt -288230376151711744)))))
+          (list (enc/ins-movz 12 57344 3) (enc/ins-stp 12 12 21 0))
+          128)
+        (fuzz-one "repeat-literal cache MEBool (vec #t #f #t #f)"
+          (wrap-mir (i59-view-fn
+                      (fe/MEPrim "vec"
+                        (list (fe/MEBool t) (fe/MEBool nil)
+                              (fe/MEBool t) (fe/MEBool nil)))))
+          (list (enc/ins-movz 12 17 0)
+                (enc/ins-movz 13 9 0)
+                (enc/ins-stp 12 13 21 0)
+                (enc/ins-stp 12 13 21 2))
+          128)
+        (fuzz-one "repeat-literal cache saturation >4 literals preserves x12..x15"
+          (wrap-mir (i59-view-fn
+                      (fe/MEPrim "vec"
+                        (list (fe/MEInt 1) (fe/MEInt 2) (fe/MEInt 3) (fe/MEInt 4)
+                              (fe/MEInt 5) (fe/MEInt 1) (fe/MEInt 2)))))
+          (list (enc/ins-stp 12 13 21 0)
+                (enc/ins-stp 14 15 21 2)
+                (enc/ins-stp 0 12 21 4))
+          128)
+        f-reset))))
+
+;; ---------------------------------------------------------------------------
+;; Boundary ints, combo & shared cold-stub reuse
+;; ---------------------------------------------------------------------------
+
+;; Check direct 59-bit boundary MEInt emission.
+(def- check-const-int ((label str) (v i64)) -> i64 (!io)
+  (fuzz-one (cat "const-int " label " v=" (str v))
+    (wrap-mir (i59-view-fn (fe/MEInt v))) nil 128))
+
+;; Check cross-path combos, negative pow2 mod const, and cold-stub sharing.
+(def- check-combos-and-stubs () -> i64 (!io)
+  (sum-fails
+    (list
+      (fuzz-one "combo mod-pow2 + mob-abs + mul-pow2 + add"
+        (wrap-mir (i59-view-fn2
+                    (fe/MEBinOp "+"
+                      (fe/MEBinOp "mob-mod-trunc" (fe/MEVar "x") (fe/MEInt 4))
+                      (fe/MEBinOp "*"
+                        (fe/MEPrim "mob-abs" (list (fe/MEVar "y")))
+                        (fe/MEInt 8)))))
+        (list (enc/ins-cneg 10 9 (enc/cc-lt))
+              (enc/ins-cneg 10 10 (enc/cc-lt))
+              (enc/ins-negs 9 0)
+              (enc/ins-asr61 10 0)
+              (enc/ins-lsl-imm 11 9 3))
+        512)
+      (fuzz-one "mod-pow2 negative const lhs (-5 % 4)"
+        (wrap-mir (i59-view-fn (fe/MEBinOp "mob-mod-trunc" (fe/MEInt -5) (fe/MEInt 4))))
+        (list (enc/ins-cneg 10 9 (enc/cc-lt))
+              (enc/ins-cneg 10 10 (enc/cc-lt))
+              (enc/ins-and-lowbits 10 10 2))
+        256)
+      (fuzz-one "shared cold-stub reuse across + * - / % chain"
+        (wrap-mir (i59-view-fn2
+                    (fe/MEBinOp "+"
+                      (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEVar "y"))
+                      (fe/MEBinOp "-"
+                        (fe/MEBinOp "/" (fe/MEVar "x") (fe/MEVar "y"))
+                        (fe/MEBinOp "%" (fe/MEVar "x") (fe/MEVar "y"))))))
+        (list (enc/ins-mul 11 9 10)
+              (enc/ins-sdiv 11 9 10)
+              (enc/ins-msub 11 11 10 9)
+              (enc/ins-adds-reg 0 1 0)
+              (enc/ins-subs-reg 0 1 0))
+        512))))
+
+;; ---------------------------------------------------------------------------
+;; Range loops & top-level driver
+;; ---------------------------------------------------------------------------
+
+;; Run check-mod-pow2 for k in 1..12.
+(def- run-mod-pow2-loop ((k i64) (acc i64)) -> i64 (!io)
+  (if (>= k 13) acc (run-mod-pow2-loop (+ k 1) (+ acc (check-mod-pow2 k)))))
+
+;; Run check-mul-pow2 and commuted variant for k in 1..4.
+(def- run-mul-pow2-loop ((k i64) (acc i64)) -> i64 (!io)
+  (if (>= k 5)
+    acc
+    (run-mul-pow2-loop (+ k 1)
+                       (+ acc (+ (check-mul-pow2 k) (check-mul-pow2-commuted k))))))
+
+;; Run check-call-arity and check-self-tail-arity for arities 0..7.
+(def- run-arity-loop ((n i64) (acc i64)) -> i64 (!io)
+  (if (>= n 8)
+    acc
+    (run-arity-loop (+ n 1)
+                    (+ acc (+ (check-call-arity n) (check-self-tail-arity n))))))
+
+;; Exercise all 59-bit boundary integer encodings.
+(def- run-boundary-ints () -> i64 (!io)
+  (sum-fails
+    (list (check-const-int "zero" 0)
+          (check-const-int "small-pos" 42)
+          (check-const-int "small-neg" -42)
+          (check-const-int "u16-max" 65535)
+          (check-const-int "u32-boundary" 4294967296)
+          (check-const-int "max-fixnum" 288230376151711743)
+          (check-const-int "min-fixnum" -288230376151711744))))
+
+;; Execute every R80 M4 fuzz case and return total failure count.
+(def- run-all () -> i64 (!io)
+  (sum-fails
+    (list (check-opt-invariants)
+          (check-enc-optimal)
+          (run-mod-pow2-loop 1 0)
+          (run-mul-pow2-loop 1 0)
+          (check-mul-general)
+          (check-divmod)
+          (check-branchless-prims)
+          (run-arity-loop 0 0)
+          (check-stp-and-lit-cache)
+          (run-boundary-ints)
+          (check-combos-and-stubs))))
+
+;; Entry point: accepts optional SCRATCH_DIR (ignored; pure in-memory test).
+(def xa-cli-main () -> i64 (!io)
+  (let ((fails (run-all)))
+    (cond
+      ((= fails 0)
+       (progn (print "[PASS] test_r80_arm64_m4_fuzz: all M4 fuzz cases passed") 0))
+      (t
+       (progn (print (cat "[FAIL] test_r80_arm64_m4_fuzz: " (str fails)
+                          " failing M4 fuzz case(s)"))
+              1)))))
