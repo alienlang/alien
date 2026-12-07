@@ -2634,6 +2634,8 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
 // local
 fn xrt_fmt_check_bench_files() -> Val {
     vec![
+        "bench/bvp_colloc/alien_arm.aln",
+        "bench/bvp_colloc/run.aln",
         "bench/sat/run.aln",
         "bench/sat/sat_alien.aln",
         "bench/sat/dlx_alien.aln",
@@ -2822,6 +2824,10 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_specfn_edge_test.aln",
         "tests/exp_quad_cubature_test.aln",
         "tests/exp_quad_cubature_edge_test.aln",
+        "tests/exp_bvp_colloc_test.aln",
+        "tests/exp_bvp_colloc_edge_test.aln",
+        "tests/exp_specfn_test.aln",
+        "tests/exp_specfn_edge_test.aln",
         "tests/exp_pcloud_icp_test.aln",
         "tests/exp_pcloud_icp_edge_test.aln",
         "tests/exp_pcloud_scaling_test.aln",
@@ -3391,6 +3397,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 // local
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
+        xrt_cmd_job("exp-bvp-colloc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bvp_colloc"]), env_s, wd, None),
         xrt_cmd_job("exp-specfn-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["specfn"]), env_s, wd, None),
         xrt_cmd_job("exp-quad-nd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quad_nd"]), env_s, wd, None),
         xrt_cmd_job("exp-interp-rbf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["interp_rbf"]), env_s, wd, None),
