@@ -1,0 +1,289 @@
+;;; Opt-in incremental AlienDB to AlienDW CDC. Each signed PK range owns one
+;;; immutable stripe. A committed micro-batch repacks only touched ranges.
+(module db.dw_live_bridge
+  (export LiveHtapBridge live-open live-table live-watermark live-apply-ops live-apply-snap live-apply-wal
+    live-query-exact)
+
+  (import result :as r)
+  (import db.types :as dt)
+  (import db.store :as st)
+  (import db.branch :as br)
+  (import db.btree :as bt)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.db_bridge :as bridge)
+  (import dw.aql :as aql)
+  (import dw.ref_eval :as ref)
+
+  ;; Keep enough lineage to reject stale predecessors, plus persistent partition roots.
+  (struct LiveHtapBridge (snap st/DbSnap) (tid i64) (source-schema dt/TableSchema)
+    (table c/DwTable) (fast-i64 bool) (partitions (map i64 c/DwStripe)) (order bt/OrdTree))
+
+  ;; Pin the published analytical view at the same LSN as the OLTP source root.
+  (def live-table ((b LiveHtapBridge)) -> c/DwTable (livehtapbridge-table b))
+
+  ;; Use the warehouse's canonical row-order reduction when exact floating-point
+  ;; parity matters. The normal vectorized executor may reduce floats per chunk.
+  (def live-query-exact ((b LiveHtapBridge) (query str)) -> (r/Result aql/DwAqlResult s/DwErr)
+    (let* ((table (live-table b)) (tabs (put (map) (s/dwschema-name (c/dwtable-schema table)) table)))
+      (match (aql/dw-aql-parse-plan tabs query)
+        ((r/Err e) (r/Err e))
+        ((r/Ok bound)
+         (match (ref/dw-ref-eval-plan (s/dw-default-config) tabs (aql/dwaqlbound-plan bound))
+           ((r/Err e) (r/Err e))
+           ((r/Ok rows) (r/Ok (aql/make-dwaqlresult (aql/dwaqlbound-col-names bound) rows))))))))
+
+  ;; Report the last completely applied source LSN, not a count of CDC events.
+  (def live-watermark ((b LiveHtapBridge)) -> i64 (st/dbsnap-lsn (livehtapbridge-snap b)))
+
+  ;; A partition spans 512 signed PKs, including at each fixnum boundary.
+  (def- partition ((pk i64)) -> i64 (fxshr pk 9))
+
+  ;; Retrieve the schema without a generic error leaking across the warehouse boundary.
+  (def- source-schema ((snap st/DbSnap) (tid i64)) -> (r/Result dt/TableSchema s/DwErr)
+    (match (st/db-table-by-id snap tid)
+      ((r/Err e) (r/Err (s/DwErrNotFound (dt/db-err-msg e))))
+      ((r/Ok td) (r/Ok (st/tabledata-schema td)))))
+
+  ;; Check whether every column maps to a non-null packed integer column.
+  (def- packed-schema-p ((cols (list dt/ColDef))) -> bool
+    (or (null cols)
+        (and (not (dt/coldef-nullable (car cols)))
+             (or (eq (dt/coldef-type (car cols)) 'i64) (eq (dt/coldef-type (car cols)) 'int))
+             (packed-schema-p (cdr cols)))))
+
+  ;; Reject a schema/value mismatch instead of silently manufacturing zero or NULL.
+  (def- cell ((col s/DwColDef) (value dt/DbVal)) -> (? s/DwVal)
+    (let ((ty (s/dwcoldef-type col)))
+      (match value
+        (dt/DbNull (if (s/dwcoldef-nullable col) (s/DwValNull) nil))
+        ((dt/DbInt x) (match ty (s/DwI64 (s/DwValI64 x)) (s/DwF64 (s/DwValF64 (f64 x))) (_ nil)))
+        ((dt/DbReal x) (match ty (s/DwF64 (s/DwValF64 x)) (_ nil)))
+        ((dt/DbBool x) (match ty (s/DwBool (s/DwValBool x)) (_ nil)))
+        ((dt/DbText x) (match ty (s/DwStrView (s/DwValStr x)) (_ nil)))
+        ((dt/DbBytes x) (match ty (s/DwBytes (s/DwValBytes x)) (_ nil))))))
+
+  ;; Convert the heterogeneous fallback through canonical DwVal representations.
+  (def- map-row ((cols (pvec s/DwColDef)) (vals (vec dt/DbVal)) (i i64) (out (pvec s/DwVal)))
+      -> (? (pvec s/DwVal))
+    (if (fx= i (pvec-len cols)) out
+      (let ((v (cell (pvec-ref cols i) (at vals i))))
+        (if (null v) nil (map-row cols vals (fx+ i 1) (pvec-push out v))))))
+
+  ;; Require that the physical integer key agrees with the key used by CDC and ordered scans.
+  (def- pk-valid ((row dt/DbRow) (pk-col i64)) -> bool
+    (match (at (dt/dbrow-vals row) pk-col)
+      ((dt/DbInt x) (fx= x (dt/dbrow-pk row))) (_ nil)))
+
+  ;; Validate the integer keys and map all heterogeneous rows in their existing order.
+  (def- map-rows ((sc s/DwSchema) (rows (list dt/DbRow)) (pk i64) (out (pvec (pvec s/DwVal))))
+      -> (r/Result (pvec (pvec s/DwVal)) s/DwErr)
+    (if (null rows) (r/Ok out)
+      (let* ((row (car rows)) (vals (dt/dbrow-vals row)) (cols (s/dwschema-cols sc))
+             (v (if (and (fx= (len vals) (pvec-len cols)) (pk-valid row pk))
+                  (map-row cols vals 0 (pvec-empty)) nil)))
+        (if (null v) (r/Err (s/DwErrTypeError "row does not match live bridge schema or integer PK"))
+          (map-rows sc (cdr rows) pk (pvec-push out v))))))
+
+  ;; Read one integer column directly into a packed vector, skipping DwVal boxing.
+  (def- pack-i64 ((rows (list dt/DbRow)) (col i64) (ncols i64) (pk bool) (i i64) (out !i64-vec)) -> (? i64-vec)
+    (if (null rows) out
+      (let* ((row (car rows)) (vs (dt/dbrow-vals row)))
+        (if (not (fx= (len vs) ncols)) nil
+          (match (at vs col)
+            ((dt/DbInt v)
+             (if (and pk (not (fx= v (dt/dbrow-pk row)))) nil
+               (pack-i64 (cdr rows) col ncols pk (fx+ i 1) (put out i v))))
+            (_ nil))))))
+
+  ;; Use the native column chunks for the common integer fact-table case.
+  (def- pack-cols ((rows (list dt/DbRow)) (n i64) (pk i64) (col i64) (ncols i64) (out (pvec c/DwColChunk)))
+      -> (r/Result (pvec c/DwColChunk) s/DwErr)
+    (if (fx= col ncols) (r/Ok out)
+      (let ((data (pack-i64 rows col ncols (fx= col pk) 0 (i64-vec-make n 0))))
+        (if (null data) (r/Err (s/DwErrTypeError "non-integer value or mismatched PK in integer stripe"))
+          (pack-cols rows n pk (fx+ col 1) ncols (pvec-push out (c/ChunkI64 data nil)))))))
+
+  ;; Build one immutable stripe using standard chunk, zone-map and DictLocal conventions.
+  ;; Live stripes omit Bloom filters; reads still use zone-map pruning.
+  (def- pack-stripe ((sc s/DwSchema) (rows (list dt/DbRow)) (fast bool)) -> (r/Result c/DwStripe s/DwErr)
+    (let* ((pk (pvec-ref (s/dwschema-pk-cols sc) 0)) (n (len rows)) (no-bloom (i64-vec-make 0 0)))
+      (if fast
+        (match (pack-cols rows n pk 0 (s/dw-schema-col-count sc) (pvec-empty))
+          ((r/Err e) (r/Err e))
+          ((r/Ok cols)
+           (r/Ok (c/dw-stripe-from-chunks no-bloom sc (pvec-push (pvec-empty) (c/make-dwchunk n cols)) 0))))
+        (match (map-rows sc rows pk (pvec-empty))
+          ((r/Err e) (r/Err e))
+          ((r/Ok data)
+           (r/Ok (pvec-ref (c/dwtable-stripes (c/dw-build-table-from-rows no-bloom sc data 0)) 0)))))))
+
+  ;; Add a partition ID to a deterministic ordered index.
+  (def- ordered-add ((order bt/OrdTree) (key i64)) -> bt/OrdTree
+    (bt/ord-insert order (dt/DbInt key) key))
+
+  ;; Assemble only the stripe spine, reusing all packed slabs not modified by the batch.
+  (def- stripes ((order bt/OrdTree) (parts (map i64 c/DwStripe)) (out (pvec c/DwStripe))) -> (pvec c/DwStripe)
+    (match order
+      (bt/OrdEmpty out)
+      ((bt/OrdNode _ _ key left right)
+       (stripes right parts (pvec-push (stripes left parts out) (get parts (bt/ordkey-pk key)))))))
+
+  ;; Package the sorted stripes and make the exact source LSN visible atomically.
+  (def- publish ((snap st/DbSnap) (tid i64) (source dt/TableSchema) (sc s/DwSchema) (fast bool)
+                 (parts (map i64 c/DwStripe)) (order bt/OrdTree)) -> (r/Result LiveHtapBridge s/DwErr)
+    (let ((table (c/dw-table-from-stripes sc (stripes order parts (pvec-empty)))))
+      (if (not (fx= (c/dwtable-total-rows table) (st/db-snap-count snap tid)))
+        (r/Err (s/DwErrCdcGap "CDC partition row count differs from source"))
+        (r/Ok (make-livehtapbridge snap tid source table fast parts order)))))
+
+  ;; Split the ascending snapshot stream at a partition boundary without rescanning it.
+  (def- split ((xs (list dt/DbRow)) (key i64) (out (list dt/DbRow))) -> (pair (list dt/DbRow) (list dt/DbRow))
+    (if (or (null xs) (not (fx= (partition (dt/dbrow-pk (car xs))) key))) (cons (reverse out) xs)
+      (split (cdr xs) key (cons (car xs) out))))
+
+  ;; Bootstrap once by scanning the source in signed PK order and packing each populated range.
+  (def- bootstrap ((snap st/DbSnap) (tid i64) (source dt/TableSchema) (sc s/DwSchema) (fast bool)
+      (xs (list dt/DbRow)) (parts (map i64 c/DwStripe)) (order bt/OrdTree)) -> (r/Result LiveHtapBridge s/DwErr)
+    (if (null xs) (publish snap tid source sc fast parts order)
+      (let* ((key (partition (dt/dbrow-pk (car xs)))) (pr (split xs key nil)))
+        (match (pack-stripe sc (car pr) fast)
+          ((r/Err e) (r/Err e))
+          ((r/Ok stripe) (bootstrap snap tid source sc fast (cdr pr) (put parts key stripe) (ordered-add order key)))))))
+
+  ;; Open a typed warehouse projection of an immutable integer-PK source snapshot.
+  (def live-open ((snap st/DbSnap) (tid i64)) -> (r/Result LiveHtapBridge s/DwErr)
+    (match (source-schema snap tid)
+      ((r/Err e) (r/Err e))
+      ((r/Ok source)
+       (match (bridge/dw-db-map-schema source)
+         ((r/Err e) (r/Err e))
+         ((r/Ok sc)
+          (let* ((idx (pvec-ref (s/dwschema-pk-cols sc) 0)) (ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) idx))))
+            (match ty
+              (s/DwI64 (bootstrap snap tid source sc (packed-schema-p (dt/tableschema-cols source))
+                         (st/db-snap-all-rows snap tid) (map) (bt/ord-empty)))
+              (_ (r/Err (s/DwErrUnsupported "live CDC requires an integer primary key"))))))))))
+
+  ;; Fence source identity, schema and commit order. Each committed transaction
+  ;; advances both LSN and tx-id; replaying the same pinned root is a no-op.
+  (def- validate-next ((b LiveHtapBridge) (next st/DbSnap)) -> (r/Result bool s/DwErr)
+    (let ((old (livehtapbridge-snap b)))
+      (cond
+        ((eq old next) (r/Ok nil))
+        ((not (equal (st/dbsnap-db-uuid old) (st/dbsnap-db-uuid next)))
+         (r/Err (s/DwErrSourceMismatch "live CDC source UUID changed")))
+        ((or (not (dt/db-u60-valid-p (st/dbsnap-lsn next))) (not (dt/db-u60-valid-p (st/dbsnap-tx-id next)))
+             (fx<= (st/dbsnap-lsn next) (st/dbsnap-lsn old)) (fx<= (st/dbsnap-tx-id next) (st/dbsnap-tx-id old)))
+         (r/Err (s/DwErrCdcGap "live CDC target is not a newer committed snapshot")))
+        (t
+         (match (source-schema next (livehtapbridge-tid b))
+           ((r/Err e) (r/Err e))
+           ((r/Ok sc)
+            (if (equal sc (livehtapbridge-source-schema b)) (r/Ok t)
+              (r/Err (s/DwErrUnsupported "live CDC schema changed; reopen from a new baseline")))))))))
+
+  ;; Coalesce committed writes by partition. Reject a mismatched watched-table PUT key or DDL.
+  (def- dirty-ops ((tid i64) (ops (list st/TxnOp)) (out (!map i64 bool))) -> (? (map i64 bool))
+    (if (null ops) out
+      (match (car ops)
+        ((st/TxnPut t0 pk row)
+         (cond ((not (fx= t0 tid)) (dirty-ops tid (cdr ops) out))
+               ((not (fx= pk (dt/dbrow-pk row))) nil)
+               (t (dirty-ops tid (cdr ops) (put out (partition pk) t)))))
+        ((st/TxnDel t0 pk)
+         (dirty-ops tid (cdr ops) (if (fx= t0 tid) (put out (partition pk) t) out)))
+        ((st/TxnSchemaReg sc)
+         (if (fx= tid (dt/tableschema-id sc)) nil (dirty-ops tid (cdr ops) out))))))
+
+  ;; Project the watched table only, so snapshot CDC never diffs unrelated row roots.
+  (def- watched ((snap st/DbSnap) (tid i64) (name str)) -> st/DbSnap
+    (st/make-dbsnap (st/dbsnap-db-uuid snap) (st/dbsnap-tx-id snap) (st/dbsnap-lsn snap)
+      (put (map) tid (get (st/dbsnap-tables snap) tid)) (put (map) name tid)))
+
+  ;; Detect source advances that did not touch the watched table's rows.
+  (def- shared-rows ((b LiveHtapBridge) (next st/DbSnap)) -> bool
+    (let* ((tid (livehtapbridge-tid b))
+           (old (get (st/dbsnap-tables (livehtapbridge-snap b)) tid))
+           (after (get (st/dbsnap-tables next) tid)))
+      (eq (st/tabledata-rows old) (st/tabledata-rows after))))
+
+  ;; Advance the watermark without revisiting the columnar spine when no rows changed.
+  (def- advance ((b LiveHtapBridge) (snap st/DbSnap)) -> LiveHtapBridge
+    (make-livehtapbridge snap (livehtapbridge-tid b) (livehtapbridge-source-schema b)
+      (live-table b) (livehtapbridge-fast-i64 b) (livehtapbridge-partitions b) (livehtapbridge-order b)))
+
+  ;; Translate structural deltas to ranges without applying any unchanged rows.
+  (def- dirty-diff ((tid i64) (xs (list br/RowChange)) (out (!map i64 bool))) -> (map i64 bool)
+    (if (null xs) out
+      (let ((key (match (car xs)
+                   ((br/Inserted t0 row) (if (fx= t0 tid) (partition (dt/dbrow-pk row)) nil))
+                   ((br/Updated t0 _ row) (if (fx= t0 tid) (partition (dt/dbrow-pk row)) nil))
+                   ((br/Deleted t0 row) (if (fx= t0 tid) (partition (dt/dbrow-pk row)) nil)))))
+        (dirty-diff tid (cdr xs) (if (null key) out (put out key t))))))
+
+  ;; Reload dirty ranges from the exact post-commit snapshot and remove emptied stripes.
+  (def- repack ((b LiveHtapBridge) (snap st/DbSnap) (sc s/DwSchema) (keys (list i64))
+                (parts (map i64 c/DwStripe)) (order bt/OrdTree)) -> (r/Result LiveHtapBridge s/DwErr)
+    (let ((tid (livehtapbridge-tid b)) (fast (livehtapbridge-fast-i64 b)))
+      (if (null keys) (publish snap tid (livehtapbridge-source-schema b) sc fast parts order)
+        (let* ((key (car keys)) (lo (fxshl key 9)) (rows (st/db-pk-range snap tid lo (fx+ lo 511) -1)))
+          (if (null rows)
+            (repack b snap sc (cdr keys) (del parts key) (bt/ord-delete order (dt/DbInt key) key))
+            (match (pack-stripe sc rows fast)
+              ((r/Err e) (r/Err e))
+              ((r/Ok stripe) (repack b snap sc (cdr keys) (put parts key stripe)
+                (if (has parts key) order (ordered-add order key))))))))))
+
+  ;; Repack just the listed keys, or share the entire warehouse for an empty delta.
+  (def- apply-dirty ((b LiveHtapBridge) (next st/DbSnap) (keys (list i64))) -> (r/Result LiveHtapBridge s/DwErr)
+    (if (null keys) (r/Ok (advance b next))
+      (repack b next (c/dwtable-schema (live-table b)) keys
+        (livehtapbridge-partitions b) (livehtapbridge-order b))))
+
+  ;; Consume a trusted, complete range of committed TxnOps (e.g. from the writer).
+  ;; The caller guarantees that ops covers every write between prev and next.
+  ;; Use live-apply-snap or live-apply-wal when that guarantee is unavailable.
+  (def live-apply-ops ((b LiveHtapBridge) (prev st/DbSnap) (next st/DbSnap) (ops (list st/TxnOp)))
+      -> (r/Result LiveHtapBridge s/DwErr)
+    (if (not (eq prev (livehtapbridge-snap b)))
+      (r/Err (s/DwErrCdcGap "live CDC predecessor must be the exact pinned source snapshot"))
+      (match (validate-next b next)
+        ((r/Err e) (r/Err e))
+        ((r/Ok newer)
+         (if (not newer) (r/Ok b)
+           (let ((dirty (dirty-ops (livehtapbridge-tid b) ops (map))))
+             (cond
+               ((null dirty) (r/Err (s/DwErrInvalidArg "CDC PUT key mismatch or watched table DDL")))
+               ((shared-rows b next) (r/Ok (advance b next)))
+               ((fx= (len dirty) 0) (r/Err (s/DwErrCdcGap "source rows changed without any watched-table ops")))
+               (t (apply-dirty b next (map-keys dirty))))))))))
+
+  ;; Synchronize to an authoritative same-source snapshot using the exact row diff.
+  ;; DbSnap has no predecessor pointer: callers select the source branch. To require
+  ;; a pinned predecessor, use live-apply-ops or validated WAL replay.
+  (def live-apply-snap ((b LiveHtapBridge) (next st/DbSnap)) -> (r/Result LiveHtapBridge s/DwErr)
+    (match (validate-next b next)
+      ((r/Err e) (r/Err e))
+      ((r/Ok newer)
+       (cond
+         ((not newer) (r/Ok b))
+         ((shared-rows b next) (r/Ok (advance b next)))
+         (t
+          (let* ((tid (livehtapbridge-tid b)) (name (dt/tableschema-name (livehtapbridge-source-schema b)))
+                 (a (watched (livehtapbridge-snap b) tid name)) (z (watched next tid name)))
+            (apply-dirty b next (map-keys (dirty-diff tid (br/branch-diff a z) (map))))))))))
+
+  ;; Poll a header plus WAL suffix beginning after the current LSN. Adapt wal-replay
+  ;; to return its committed snapshot and byte boundary; leave reads and rollover to the caller.
+  (def live-apply-wal ((b LiveHtapBridge) (epoch i64) (bytes str)
+      (replay (fn (st/DbSnap i64 str) (r/Result (pair st/DbSnap i64) dt/DbErr))))
+      -> (r/Result (pair LiveHtapBridge i64) s/DwErr)
+    (match (replay (livehtapbridge-snap b) epoch bytes)
+      ((r/Err e) (r/Err (s/DwErrInvalidArg (dt/db-err-msg e))))
+      ((r/Ok committed)
+       (if (or (fx< (cdr committed) 0) (fx> (cdr committed) (len bytes)))
+         (r/Err (s/DwErrInvalidArg "WAL committed byte boundary outside input"))
+         (match (live-apply-snap b (car committed))
+           ((r/Err e) (r/Err e))
+           ((r/Ok next) (r/Ok (cons next (cdr committed))))))))))

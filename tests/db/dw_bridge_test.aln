@@ -2,13 +2,13 @@
 ;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/dw_bridge_test.aln --run main
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as dbst)
-(import exp.dw.schema :as dws)
-(import exp.dw.column :as dwc)
-(import exp.dw.db_bridge :as dwb)
-(import exp.db.dw_bridge :as br)
-(import exp.testkit :as tk)
+(import db.types :as dbt)
+(import db.store :as dbst)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.db_bridge :as dwb)
+(import db.dw_bridge :as br)
+(import testkit :as tk)
 
 ;; Print failure diagnostic and return nil when assertion ok is false.
 (def- chk ((name str) (ok bool)) -> bool !io

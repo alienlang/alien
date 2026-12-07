@@ -4,8 +4,8 @@
 ;;; proves tc-r15 2-root GC + xa-try LIVE on Linux (-O1 == -O2 with counted collections), and exercises SysV FFI v2 LIVE
 ;;; with gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror (16-arg extern-c/export-c, callbacks, reentrant GC).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Record one test check into (pass fail skip) counters and print PASS/FAIL line.
 (def w4-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io

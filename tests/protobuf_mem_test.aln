@@ -1,0 +1,129 @@
+;;; tests/protobuf_mem_test.aln -- Bounds the peak live heap of protobuf on 1-16 MB inputs
+;;;
+;;; Each exported case decodes, encodes, prints or parses one large input and returns PB_MEM_OK when the result is
+;;; exact. tests/run_pkg_test.aln builds this file once per mode and runs every case in its own process with
+;;; --gc-stats, requiring PEAK_LIVE <= 96 MiB. A message kept four 32-slot persistent vectors (1.4 KB live even when
+;;; empty), so 499,000 empty submessages decoded from 1 MB peaked at 714 MB (898 MB encoding them, 762 MB printing
+;;; them); the size tree added a vector per message, the text printer a list cell and string per line, the schema
+;;; lexer a struct and string per token (1.55 GB for 16 MB of semicolons) and adjacent string literals a list cell and
+;;; string each (404 MB for 8M empty literals). main runs every case in one process as a
+;;; plain functional check. Compile with `--strict-types --caps none`.
+
+(import protobuf :as pb)
+(import result :as res)
+
+;; Repeats string x k times by doubling.
+(def- rep ((x str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) x)
+    ((fx= (fxand k 1) 0) (rep (cat x x) (fxshr k 1)))
+    (t (cat x (rep (cat x x) (fxshr k 1))))))
+
+;; PB_MEM_OK when ok holds, else a failure naming the case.
+(def- verdict ((ok bool) (label str)) -> str
+  (if ok "PB_MEM_OK" (cat "FAIL: " label)))
+
+;; The test schema: recursive children, a message-valued map, packed numbers, strings and bytes.
+(def- schema () -> pb/PbSchema
+  (match (pb/pb-schema-parse
+           "syntax = \"proto3\"; message N { repeated N kids = 1; map<int32, N> mm = 2; repeated int64 vs = 3; repeated string ss = 4; bytes blob = 5; int32 v = 6; }")
+    ((res/Ok s) s)
+    ((res/Err e) (error e))))
+
+;; Tag byte and one-byte length of a field-num record of n payload bytes (n < 128).
+(def- rec ((num i64) (payload str)) -> str
+  (cat (bytes-byte (fx+ (fx* num 8) 2)) (bytes-byte (len payload)) payload))
+
+;; Length-delimited record with a varint length prefix.
+(def- lrec ((num i64) (payload str)) -> str
+  (cat (bytes-byte (fx+ (fx* num 8) 2)) (pb/pb-encode-varint (pb/pb-u64 0 (len payload))) payload))
+
+;; 499,000 empty child records (998,000 bytes).
+(def- empty-kids () -> str
+  (rep (rec 1 "") 499000))
+
+;; n map entries i -> {v: 7} (four records each: the entry, its key, its message value and v).
+(def- map-msgs ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat acc)
+    (map-msgs (fx+ i 1) n (cons (rec 2 (cat (bytes-byte 8) (pb/pb-encode-varint (pb/pb-u64 0 i)) (rec 2 (cat (bytes-byte 48) (bytes-byte 7))))) acc))))
+
+;; Decodes b as N with the default limits (raises on error, so a failure is visible).
+(def- dec ((b str)) -> pb/PbMsg
+  (match (pb/pb-decode-msg (schema) "N" b)
+    ((res/Ok m) m)
+    ((res/Err e) (error e))))
+
+;; True when r is Ok with exactly n bytes.
+(def- ok-len? ((r (res/Result str str)) (n i64)) -> bool
+  (match r
+    ((res/Ok x) (fx= (len x) n))
+    ((res/Err _) nil)))
+
+;; Decodes 499,000 empty submessages (1 MB): 714 MB before.
+(def pb-dec-kids () -> str
+  (verdict (fx= (pb/pb-msg-size (dec (empty-kids))) 998000) "decode 499k empty submessages"))
+
+;; Decodes and re-encodes 499,000 empty submessages deterministically: 898 MB before.
+(def pb-enc-kids () -> str
+  (verdict (ok-len? (pb/pb-encode-deterministic (schema) (dec (empty-kids))) 998000) "encode 499k empty submessages"))
+
+;; Prints 499,000 empty submessages as 4,491,000 bytes of text: 762 MB before.
+(def pb-txt-kids () -> str
+  (verdict (ok-len? (pb/pb-to-text (schema) (dec (empty-kids))) 4491000) "text of 499k empty submessages"))
+
+;; Decodes, encodes in insertion order and prints 120,000 message-valued map entries (480,000 records).
+(def pb-map-msgs () -> str
+  (let ((m (dec (map-msgs 0 120000 nil))))
+    (verdict (and (ok-len? (pb/pb-encode-msg (schema) m) (pb/pb-msg-size m)) (pb/pb-has (schema) m "mm")
+                  (match (pb/pb-to-text (schema) m) ((res/Ok x) (fx> (len x) 4000000)) ((res/Err _) nil)))
+             "120k message-valued map entries")))
+
+;; Encodes and prints 480,000 packed 10-byte varints (4.8 MB) and 3,360,000 bytes of text.
+(def pb-packed () -> str
+  (let ((m (dec (lrec 3 (rep (pb/pb-encode-varint (pb/pb-u64 4294967295 4294967295)) 480000)))))
+    (verdict (and (ok-len? (pb/pb-encode-deterministic (schema) m) 4800005) (ok-len? (pb/pb-to-text (schema) m) 3360000))
+             "480k packed varints")))
+
+;; Encodes and prints 5,000 strings of 2,600 bytes (13 MB). Each string push copied the whole output buffer before
+;; (tests/protobuf_dos_time.aln times the quadratic case), so this stays small enough to finish if that returns.
+(def pb-strings () -> str
+  (let ((m (dec (rep (lrec 4 (rep "s" 2600)) 5000))))
+    (verdict (and (ok-len? (pb/pb-encode-deterministic (schema) m) 13015000) (ok-len? (pb/pb-to-text (schema) m) 13035000))
+             "5k strings of 2,600 bytes")))
+
+;; Prints a 16 MB bytes field.
+(def pb-blob () -> str
+  (verdict (ok-len? (pb/pb-to-text (schema) (dec (lrec 5 (rep "abcdefgh" 2000000)))) 16000009) "16 MB bytes field text"))
+
+;; Parses 16 MB of empty statements: 1.55 GB before.
+(def pb-schema-semis () -> str
+  (verdict (match (pb/pb-schema-parse (cat "syntax = \"proto3\";" (rep ";" 16000000))) ((res/Ok _) t) ((res/Err _) nil))
+           "16 MB schema of semicolons"))
+
+;; Parses 8,000,000 lines of empty statements (16 MB) and reports a late error on its last line.
+(def pb-schema-lines () -> str
+  (verdict (match (pb/pb-schema-parse (cat "syntax = \"proto3\";" (rep ";\n" 7999990) "message"))
+             ((res/Ok _) nil)
+             ((res/Err e) (string-eq-at e 0 "protobuf: schema line 7999991:")))
+           "16 MB schema of short lines"))
+
+;; Parses an option value of 8,000,000 adjacent empty string literals (16 MB): a list of the literals peaked at 404 MB.
+(def pb-schema-strs () -> str
+  (verdict (match (pb/pb-schema-parse (cat "syntax = \"proto3\"; option x = " (rep "\"\"" 8000000) "; message A {}"))
+             ((res/Ok s) (equal (pb/pb-schema-message-names s) (list "A")))
+             ((res/Err _) nil))
+           "16 MB of adjacent empty string literals"))
+
+;; The first failing case's message, or PB_MEM_OK when every case passes.
+(def- run-all ((cases (list (fn () str)))) -> str
+  (if (null cases)
+    "PB_MEM_OK"
+    (let ((r (funcall (car cases))))
+      (if (equal r "PB_MEM_OK") (run-all (cdr cases)) r))))
+
+;; Runs every case in one process (heap bounds are checked per case by tests/run_pkg_test.aln).
+(def main () -> str
+  (run-all (list pb-dec-kids pb-enc-kids pb-txt-kids pb-map-msgs pb-packed pb-strings pb-blob pb-schema-semis
+                 pb-schema-lines pb-schema-strs)))

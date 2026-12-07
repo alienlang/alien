@@ -3,8 +3,8 @@
 **Status:** Approved v2.14 (Contract v1.0, unanimously converged across 3 independent adversarial reviews: 0 Critical, 0 High, 0 Medium)  
 **Owner:** Unified UI Architecture (`docs/ALIEN-UI-DESIGN.md`, `examples/alienpic/`, cross-platform integration)  
 **Companion Specifications:**
-- [`docs/EXP-TOUCH.md`](./EXP-TOUCH.md) (AlienTouch Wave 1–2 frozen wire contracts)
-- `docs/EXP-TOUCH-WAVE3.md` (Wave 3 widgets, platform services, direct ARM64 AOT; companion draft)
+- [`docs/TOUCH.md`](./TOUCH.md) (AlienTouch Wave 1–2 frozen wire contracts)
+- `docs/TOUCH-WAVE3.md` (Wave 3 widgets, platform services, direct ARM64 AOT; companion draft)
 - [`docs/ALIEN-WEB-DESIGN.md`](./ALIEN-WEB-DESIGN.md) (AlienWeb pure-Alien HTTP/SSR/RPC/live-views server)
 - [`docs/MULTI-TARGET.md`](./MULTI-TARGET.md) (Multi-target `wasm32-web` compilation)
 
@@ -13,8 +13,8 @@
 ## 1. Executive Summary & Three-Engine Lane Split
 
 Alien has two complementary UI/Web subsystems:
-1. **AlienTouch (`lib/exp/touch/`, `ext/touch/`)**: a deterministic, freestanding C11 UI engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`, `am_reload`) plus AOT C11 and direct ARM64 backends driving real native **UIKit** (iOS) and **Android Views** over frozen binary wire protocols (`AMBC v1`, `AMBP v1`, `AMEV v1`, `AMEF v1`, `AMMQ/AMMR v1`, `AMST v1`).
-2. **AlienWeb (`lib/exp/web/`)**: a pure-Alien HTTP/1.1 + TLS 1.3 + `ALNR v1` RPC + SSR HTML + `exp.web.live` server with strict CSP/CSRF/cookie hardening and `--target wasm32-web` typed browser RPC clients (see `docs/ALIEN-WEB-DESIGN.md` for server benchmarks).
+1. **AlienTouch (`lib/touch/`, `ext/touch/`)**: a deterministic, freestanding C11 UI engine (`am_vm`, `am_layout`, `am_reconcile`, `am_codec`, `am_runtime`, `am_reload`) plus AOT C11 and direct ARM64 backends driving real native **UIKit** (iOS) and **Android Views** over frozen binary wire protocols (`AMBC v1`, `AMBP v1`, `AMEV v1`, `AMEF v1`, `AMMQ/AMMR v1`, `AMST v1`).
+2. **AlienWeb (`lib/web/`)**: a pure-Alien HTTP/1.1 + TLS 1.3 + `ALNR v1` RPC + SSR HTML + `web.live` server with strict CSP/CSRF/cookie hardening and `--target wasm32-web` typed browser RPC clients (see `docs/ALIEN-WEB-DESIGN.md` for server benchmarks).
 
 ### 1.1 Reproducible Measured Baselines vs. v1 Release Budgets
 
@@ -34,17 +34,17 @@ Alien has two complementary UI/Web subsystems:
 
 | Lane | Engine | Primary Use Cases | Why This Lane |
 |---|---|---|---|
-| **Lane 1: Document & Server Web** | **AlienWeb** (`lib/exp/web/`: SSR HTML, `exp.web.live`, `ALNR v1`/JSON RPC) | Content sites, SEO pages, docs, auth/cookies/CSRF, CRUD dashboards, APIs | Native HTML/CSS layout (Grid/media queries/RTL/text selection) + high-throughput Alien HTTP/RPC server (`docs/ALIEN-WEB-DESIGN.md`). Never force document sites through fixed-frame `q4` layout. |
+| **Lane 1: Document & Server Web** | **AlienWeb** (`lib/web/`: SSR HTML, `web.live`, `ALNR v1`/JSON RPC) | Content sites, SEO pages, docs, auth/cookies/CSRF, CRUD dashboards, APIs | Native HTML/CSS layout (Grid/media queries/RTL/text selection) + high-throughput Alien HTTP/RPC server (`docs/ALIEN-WEB-DESIGN.md`). Never force document sites through fixed-frame `q4` layout. |
 | **Lane 2: Cross-Platform Apps & Interactive Islands** | **Alien-UI** (`ext/touch/core/` on iOS UIKit, Android Views, and Web `alien_touch_vm.wasm` + thin JS `AMBP v1` DOM host) | Single-source iOS + Android + Web apps (**AlienPic**), 10K-photo virtualized feeds, offline-first PWAs, zero-device browser playground, sandboxed SDUI widgets | One `.aln` app (`<= 12 KiB` `.ambc`), identical integer Flexbox/LazyList layout algorithm with host-supplied font metrics, `<= 85 KiB` gzipped web shell, 100% static GitHub Pages compatible, `<= 35 ms` p95 watcher-event-to-commit dev WS reload. |
-| **Lane 3: Heavy Browser Compute & Typed RPC** | **Alien `--target wasm32-web`** (`lib/exp/web/wasm_rpc.aln`, parsers, codecs) | Typed `ALNR v1` browser clients, Markdown/crypto/ML compute modules | Full Alien language (floats, closures, maps) without UI reconciler overhead. |
+| **Lane 3: Heavy Browser Compute & Typed RPC** | **Alien `--target wasm32-web`** (`lib/web/wasm_rpc.aln`, parsers, codecs) | Typed `ALNR v1` browser clients, Markdown/crypto/ML compute modules | Full Alien language (floats, closures, maps) without UI reconciler overhead. |
 
 **Explicit Scope Deferrals (v2):** Production AOT-to-Wasm (`-DALIEN_TOUCH_EMBED_AOT` targeting `wasm32`) and `native.media_pick` (handle-based binary media transfer) are deferred to v2. v1 standardizes on `alien_touch_vm.wasm` for Web alongside VM + AOT C11 + Direct ARM64 on iOS/Android.
 
 ### 1.3 Hard Repository Invariants
 
-- **Zero core compiler (`src/`) or core stdlib (`lib/*.aln` outside `lib/exp/`) modifications.**
+- **Zero core compiler (`src/`) or core stdlib (`lib/*.aln` outside `lib/`) modifications.**
 - **Zero breaking changes** to `AM_PROFILE_LEGACY_V1` (Wave 1–2) or `AM_PROFILE_WAVE3_V1` (Wave 3).
-- **100% pure `--caps none --strict-types`** for all new `lib/exp/touch/*.aln` and `lib/exp/web/` core modules (zero `!dyn`).
+- **100% pure `--caps none --strict-types`** for all new `lib/touch/*.aln` and `lib/web/` core modules (zero `!dyn`).
 - **Four-engine differential parity** (`app.aln` pure reference, `am_vm.c`, `aot_c11.aln`, `aot_arm64.aln`) given identical `AMEV` and `AMMR` wire inputs.
 - **Wave R0 module hygiene:** new `lib/**/*.aln <= 2,000 LOC`, new functions `<= 150 LOC`, `alien-fmt --check` and `./build/alien-test --only 0` clean.
 - **Release strip invariant:** `-DALIEN_TOUCH_RELEASE` builds (iOS, Android, and Release `.wasm`) contain zero hot-reload symbols or exports, and static web bundles exclude dev hot-reload modules completely.
@@ -53,7 +53,7 @@ Alien has two complementary UI/Web subsystems:
 
 ## 2. Profile & Protocol Extensions (`AM_PROFILE_UI_V1`)
 
-All Alien-UI protocol additions are strictly additive over Wave 1–2 (`ext/touch/core/am_protocol.h`) and Wave 3 (`docs/EXP-TOUCH-WAVE3.md` §A), gated behind a new immutable profile enum **`AM_PROFILE_UI_V1 = 2`**.
+All Alien-UI protocol additions are strictly additive over Wave 1–2 (`ext/touch/core/am_protocol.h`) and Wave 3 (`docs/TOUCH-WAVE3.md` §A), gated behind a new immutable profile enum **`AM_PROFILE_UI_V1 = 2`**.
 
 ### 2.1 Profile Admission & Bindability Matrix (Enforced at Every Boundary)
 
@@ -72,7 +72,7 @@ All Alien-UI protocol additions are strictly additive over Wave 1–2 (`ext/touc
 6. **Host patch decode (`iOS`/`Android`/`Web`):** Each host binds its negotiated `profile` at `AmApp` creation and rejects any view kind, prop ID, or bound event kind outside that negotiated profile during Phase 1 validation (§4.2).
 
 **Single Source of Truth Codegen (Delivered in Phase 0 Freeze):**
-`lib/exp/touch/proto_ids.aln` is the single authoritative registry (including all status codes: `AM_OK=0`, `AM_STATUS_MEASURE_PENDING=1`, `AM_STATUS_PATCH_PENDING=2`, `AM_ERR_INVALID=-1`, `AM_ERR_OOM=-7`, `AM_ERR_PENDING=-16`, `AM_ERR_EFFECTS_PENDING=-17`, `AM_ERR_EFFECT_CAP=-19`, `AM_ERR_BUSY=-21`, `AM_ERR_VERIFY=-22`, `AM_ERR_CAP_DENIED=-23`, `AM_ERR_UTF8=-24`, `AM_ERR_POLICY_DENIED=-25`, `AM_ERR_DISPATCH_FAILED=-26`, `AM_ERR_CANCELLED=-30`, `AM_ERR_UNAVAILABLE=-31`). `lib/exp/touch/gen_proto_ids.aln` (`--check` CI gate) generates/verifies the synchronized constant blocks and explicit profile-admission predicates in `ext/touch/core/am_protocol.h`, `ext/touch/android/.../AmProtocol.java`, and `ext/touch/web/am_web_protocol.mjs`.
+`lib/touch/proto_ids.aln` is the single authoritative registry (including all status codes: `AM_OK=0`, `AM_STATUS_MEASURE_PENDING=1`, `AM_STATUS_PATCH_PENDING=2`, `AM_ERR_INVALID=-1`, `AM_ERR_OOM=-7`, `AM_ERR_PENDING=-16`, `AM_ERR_EFFECTS_PENDING=-17`, `AM_ERR_EFFECT_CAP=-19`, `AM_ERR_BUSY=-21`, `AM_ERR_VERIFY=-22`, `AM_ERR_CAP_DENIED=-23`, `AM_ERR_UTF8=-24`, `AM_ERR_POLICY_DENIED=-25`, `AM_ERR_DISPATCH_FAILED=-26`, `AM_ERR_CANCELLED=-30`, `AM_ERR_UNAVAILABLE=-31`). `lib/touch/gen_proto_ids.aln` (`--check` CI gate) generates/verifies the synchronized constant blocks and explicit profile-admission predicates in `ext/touch/core/am_protocol.h`, `ext/touch/android/.../AmProtocol.java`, and `ext/touch/web/am_web_protocol.mjs`.
 
 ### 2.2 Complete Non-Colliding Protocol Registry (`AM_PROFILE_UI_V1`)
 
@@ -118,7 +118,7 @@ Wave 1–2 owns `1..17`. Wave 3 owns `18..22`. Alien-UI v1 allocates **`23..29`*
    - Hit-testing uses OS/browser presented hit-testing.
    - **`AM_EV_DOUBLE_TAP.(x_q4, y_q4)`:** Captured at the tap event instant by inverting the target node's current committed (model) transform chain into the target's untransformed layout box.
    - **`AM_EV_PINCH.(focal_x_q4, focal_y_q4)`:** Captured in the target node's untransformed layout box by inverting the committed transform chain **captured at `phase = 0 (begin)`** (`s0`, `rot0`, frozen for the gesture session). Both coordinates are **signed Q4**.
-   - **Normative Fixed-Point Pinch-Anchor Calculation (`lib/exp/touch/dsl.aln`):**
+   - **Normative Fixed-Point Pinch-Anchor Calculation (`lib/touch/dsl.aln`):**
      Helper `(pinch-translate-delta t0x t0y s0 rot0 scale_q8 min_s_q8 max_s_q8 f0x f0y dfx dfy w_q4 h_q4)` takes begin translation `(t0x, t0y)`, begin scale `s0` (Q8), begin rotation `rot0` (Q4 deg), relative `AM_EV_PINCH.arg0` `scale_q8` (Q8, `256 = 1.0x`), **effective app scale clamp bounds `[min_s_q8, max_s_q8]`** (clamped within `[16, 4096]`; e.g., `[256, 1024]` for AlienPic feed cards so translation ALWAYS solves for the exact rendered scale!), begin focal `(f0x, f0y)`, focal drift `(dfx, dfy)`, and node layout dimensions `(w_q4, h_q4)`, returning **`(s_eff, tx_q4, ty_q4)`** using exact 59-bit signed integers (preserving half-Q4 centers for odd `w_q4`/`h_q4` via Q5 doubling):
      1. Clamp bounds safely into `[16, 4096]`: `lo = clamp(min_s_q8, 16, 4096)`, `hi = clamp(max_s_q8, 16, 4096)`; if `lo > hi`, swap `(lo, hi) = (hi, lo)` (total, trap-free). Compute effective rendered scale `s_eff = clamp(trunc_div(s0 * scale_q8, 256), lo, hi)`.
      2. Unrotated Q5 displacement (exact for odd `w_q4`/`h_q4` since `2 * center = w_q4`):
@@ -178,7 +178,7 @@ All events share the frozen 44-byte `AMEV` record header (`am_codec.c`) and the 
    - **Exact post-`FULL_RESET` execution order (applies to EVERY successful `FULL_RESET` publication: both clean non-recovery reload/reset AND recovery reset!):** (1) Phase 4 dispatches committed Phase 2 FIFO effects (`permit = null` on recovery), (2) the host executes all enqueued post-reset cancel turn(s), (3) fresh user input resumes! Apps MUST ALSO treat `phase = 0 (begin)` as a full reset of prior gesture state.
 4. **Coalescing & Sync Event Ordering:** Coalesce **only `phase = 1 (change)`** to at most 1 per vsync frame. Before executing any direct synchronous DOM event inside its handler, the Web host synchronously flushes any pending rAF-coalesced continuous events (`SCROLL`/`PINCH`/`PAN`) as their own preceding turn (with `activationPermit = null`, §2.2.E.5), then **revalidates** that the direct event's target node and binding are still live after the flush before running the direct turn.
 5. **TAP vs. DOUBLE_TAP Arbitration:** When a node binds BOTH `AM_EV_TAP` and `AM_EV_DOUBLE_TAP`, `AM_EV_TAP` is deferred until double-tap recognition fails (`require(toFail:)` on iOS, `OnDoubleTapListener.onSingleTapConfirmed` on Android, `300 ms` / `24 px` window on Web; OS double-tap timeouts are a permitted platform variation). When a node binds only `AM_EV_TAP`, `TAP` fires immediately (`0 ms`). **Activation-sensitive controls (Share, Copy Link, Open URL) MUST bind `TAP` only.**
-6. **Frontend ADT Lowering (`lib/exp/touch/fe*.aln`):** Read-only pattern-match ADT constructors `EvPinch`, `EvPan`, `EvDoubleTap`, `EvNativeEvent` under `AM_EVENT_TYPE_ID = 0x7D00` per Wave 3 §A.6 (`MEMkStruct(32000, ...)` stays unconditionally rejected).
+6. **Frontend ADT Lowering (`lib/touch/fe*.aln`):** Read-only pattern-match ADT constructors `EvPinch`, `EvPan`, `EvDoubleTap`, `EvNativeEvent` under `AM_EVENT_TYPE_ID = 0x7D00` per Wave 3 §A.6 (`MEMkStruct(32000, ...)` stays unconditionally rejected).
 
 #### E. Effects (`AM_EFF_NATIVE = 6`), Capability (`AM_CAP_NATIVE = 0x20U`) & Delivery Contract
 
@@ -541,7 +541,7 @@ Six focused ES modules (`<= 24 KiB` gzip combined, zero npm/bundler deps, zero i
 
 ---
 
-## 6. Ergonomic Declarative UI DSL (`lib/exp/touch/dsl.aln`)
+## 6. Ergonomic Declarative UI DSL (`lib/touch/dsl.aln`)
 
 Pure `--caps none --strict-types` helper module (`<= 600 LOC`, every function `<= 80 LOC`) emitting exact `VNode`/`Prop`/`Style`/`Bind` structs:
 - `(pt n)` -> `(* n 16)`.
@@ -557,7 +557,7 @@ Pure `--caps none --strict-types` helper module (`<= 600 LOC`, every function `<
 
 ### 7.1 Two Explicit, Tested CSP Deployment Profiles
 
-1. **Profile A (AlienWeb HTTP Response Header CSP; `lib/exp/web/mw.aln`, explicit opt-in `allow-wasm-eval = t`):**
+1. **Profile A (AlienWeb HTTP Response Header CSP; `lib/web/mw.aln`, explicit opt-in `allow-wasm-eval = t`):**
    - Default AlienWeb CSP (`allow-wasm-eval = nil`) is **completely unchanged**.
    - Opt-in (`allow-wasm-eval = t`) emits:
      ```http
@@ -570,10 +570,10 @@ Pure `--caps none --strict-types` helper module (`<= 600 LOC`, every function `<
    ```
    - Omits `'strict-dynamic'` and nonces; header-only `frame-ancestors` is ignored in `<meta>`. Zero inline `<script>`/`<style>`, CSSOM `el.style.*` only.
 
-### 7.2 AlienWeb Static Hosting & Hardened Dev Hot-Reload (`lib/exp/web/`)
+### 7.2 AlienWeb Static Hosting & Hardened Dev Hot-Reload (`lib/web/`)
 
-- **`lib/exp/web/static_bundle.aln`:** Serves verified static bundles via `AssetManifest` / `RespAsset` with exact MIME + `nosniff`, zero COOP/COEP requirement.
-- **`lib/exp/web/dev_reload.aln` (Dev-Mode ONLY; never registered in production binaries):**
+- **`lib/web/static_bundle.aln`:** Serves verified static bundles via `AssetManifest` / `RespAsset` with exact MIME + `nosniff`, zero COOP/COEP requirement.
+- **`lib/web/dev_reload.aln` (Dev-Mode ONLY; never registered in production binaries):**
   - Loopback-only (`127.0.0.1:<P>`, optional `[::1]:<P>`), zero proxy forwarding.
   - Enforces BOTH strict `Host` allowlist (`localhost:<P>`, `127.0.0.1:<P>`, `[::1]:<P>`) on all dev HTTP/WS routes AND strict `Origin` allowlist on `GET /__alien_dev/ws` (rejects missing, `null`, or mismatched `Origin`).
   - Subprotocol `alien-dev-v1`; max concurrent clients `8`; rejects all client application messages and caps cumulative fragmented client message bytes at `<= 1 KiB` (closing with WS `1009`).
@@ -631,7 +631,7 @@ Pure `--caps none --strict-types` helper module (`<= 600 LOC`, every function `<
 
 ### 8.1 Unified Cross-Platform App (`examples/alienpic/alienpic.aln`)
 
-Single Alien source written with `lib/exp/touch/dsl.aln` targeting `AM_PROFILE_UI_V1` (`<= 12 KiB` `.ambc` + native AOT C11/ARM64):
+Single Alien source written with `lib/touch/dsl.aln` targeting `AM_PROFILE_UI_V1` (`<= 12 KiB` `.ambc` + native AOT C11/ARM64):
 1. **10,000-Photo Virtualized Feed (`LazyList` on `AM_SLAB_FEED`):** 6 curated alien-world artworks (`photo_0..5`, generated from `alien-logo.svg` via `gen_alien_photos.c`) cycled across 10,000 posts.
 2. **Instagram-Style Transient Pinch-to-Zoom + 120 Hz Spring Animations:**
    - Each card wraps its inner transformed `AM_VIEW_IMAGE` inside a **fixed, untransformed clipping container (`p-clip`)**.
@@ -658,7 +658,7 @@ Single Alien source written with `lib/exp/touch/dsl.aln` targeting `AM_PROFILE_U
 
 **Phase 0 (Contract Freeze, completed and verified BEFORE Slice M1/M2/W implementation starts):**
 1. Converged `docs/ALIEN-UI-DESIGN.md` (Contract v1.0).
-2. `lib/exp/touch/proto_ids.aln` + `lib/exp/touch/gen_proto_ids.aln --check` generating synchronized constants, status codes, and profile-admission predicates for `am_protocol.h`, `AmProtocol.java`, and `am_web_protocol.mjs`.
+2. `lib/touch/proto_ids.aln` + `lib/touch/gen_proto_ids.aln --check` generating synchronized constants, status codes, and profile-admission predicates for `am_protocol.h`, `AmProtocol.java`, and `am_web_protocol.mjs`.
 3. Executable golden fixture file `tests/touch/golden_ui_v1_vectors.json` covering profiles `0/1/2`, hole `10`, `AMEV` `15..18` (including negative `PINCH` focal points, `str_len==0 -> ""`, and all silent per-event ingress drops returning `step == 1` or `2`, never `0`), `T*R*S` 3-host golden point `(100, 40) -> (140.000, 12.679)` relative to frame origin, `pinch-translate-delta` (`s0 ∈ {256, 512} × rot0 ∈ {0°, 30°, 90°, -37.5°, 135.25°, 359.5°, -360°}`, moving focal, odd dimensions, nonzero `t0` saturation, inverted clamp bounds, and AlienPic `[256, 1024]` clamp limits), no-op-state & effect-only turns returning `1` or `2`, `AM_EFF_NATIVE` framing, flat JSON duplicate/raw-surrogate rejection, and `https_url` vectors (`https://example.com?q=a/b`, `https://example.com/@zorp` ACCEPT vs `https://user@example.com/` & IPv4/IPv6 REJECT).
 
 ```text
@@ -675,7 +675,7 @@ Phase 0 (Contract Freeze: Slice U + Slice M review):
        │         │
        │         └──► [Slice W: Web/Wasm & AlienWeb] (web owner)
        │                ext/touch/web/ (am_wasm_exports.c + 6 JS modules + dev client + sw.js),
-       │                lib/exp/web/ (mw.aln allow-wasm-eval, static_bundle.aln, dev_reload.aln)
+       │                lib/web/ (mw.aln allow-wasm-eval, static_bundle.aln, dev_reload.aln)
        │
        └──────────────► [Slice U: AlienPic E2E Integration] (ui owner)
                         Consumes BOTH Slice M2 AND Slice W:
@@ -685,12 +685,12 @@ Phase 0 (Contract Freeze: Slice U + Slice M review):
 
 ### 9.2 Independent Acceptance Gates
 
-1. **Slice M1 + M2 (mobile owner: `ext/touch/core/`, `lib/exp/touch/`, `ext/touch/ios/`, `ext/touch/android/`, `tests/touch/`):**
+1. **Slice M1 + M2 (mobile owner: `ext/touch/core/`, `lib/touch/`, `ext/touch/ios/`, `ext/touch/android/`, `tests/touch/`):**
    - Four-engine differential parity (`app.aln == am_vm == aot_c11 == aot_arm64`) under fixed `AMMR` inputs on all `golden_ui_v1_vectors.json` cases (including silent per-event ingress drops, identical-state turns, and effect-only turns returning `2`).
    - `AM_SLAB_WIDGET` exact byte gate (`< 1 MiB`), unconditional `8,193 B` aggregate `NATIVE_CONFIG` rejection (even when exact reset `< 32 KiB`), property test `reset_bound >= exact_count_only` + exact-fit / `+1 B` overflow, `widget_140_nodes_reset`, `widget_pool_overflow_recovery`, and `dsl.aln` golden tests (`rgba(255,...)`, negative `pinch-fx`, `pinch-translate-delta` with `[256, 1024]` clamp & `30°` Q16 rotation, `pan-vx`/`pan-vy`).
    - ASan/UBSan + `wasm32` freestanding guard + remote Apple Silicon iOS Simulator UIKit/SwiftUI containment, `didAttemptToDismiss`, `T*R*S` golden point `(140.000, 12.679)`, medium/large sheet reachability at actual native detents & leak test + Wave R0 `./build/alien-test --only 0` + cross-model review.
 
-2. **Slice W (web owner: `ext/touch/web/`, `lib/exp/web/{mw.aln,static_bundle.aln,dev_reload.aln}`, `tests/web/`):**
+2. **Slice W (web owner: `ext/touch/web/`, `lib/web/{mw.aln,static_bundle.aln,dev_reload.aln}`, `tests/web/`):**
    - **Node 22 Wire, Stack & Fault-Injection Suite:** Byte-identical `AMBP` vs LP64 C11 on fixed `AMMR` stubs; Release 0-import / exact 18-fn+`memory` / `<= 48 KiB` gzip & Dev `<= 56 KiB` gzip audits; fresh-instance `memory.size` (`22/57/110` Rel, `23/59/116` Dev) + destroy/reinit high-water + `init` OOM unchanged-`instance_gen` tests; snapshot 32-byte `AmWasmOut` invariance across every illegal `(export × state)` pair AND overlapping-invalid-condition & malformed-payload vectors; fail-closed linked call-graph stack gate (`<= 192 KiB` on `256 KiB` stack) + live **256-level deep tree & 256-deep VM recursion** test; fault injection at `!has_tree` -> `FAULTED`, Phase 2 empty-read skip-ACK / clean-ACK / initial read error / probe error / unproven final ACK -> `FAULTED` without dispatching staged FIFO or entering recovery, Phase 3 throw (before & after clearing an active recognizer) + cancel-enqueue failure preserving `preResetActiveGestures` atomically + **clean non-recovery `FULL_RESET` with active gesture and fresh input already queued (drains cancels before fresh input)** + **two consecutive `FULL_RESET`s without an intervening `begin` (no duplicate cancel)** + exact 2-attempt recovery -> `FAULTED`, 3-in-10s validation breaker -> `FAULTED`, ANY escaping Wasm exception (`RuntimeError`/`RangeError`) zero-export discard, partial factory create & retained `updateConfig` throw cleanup; loopback WS binary reload (`<= 35 ms` p95 watcher-event-to-commit, atomic subscribe+snapshot race, `sessionId`/`socketId` isolation, `> 1 KiB` cumulative frame close `1009`).
    - **Real Browser Headless Suite (Playwright Chromium + WebKit + Firefox for `<a>.click()`):** Live DOM rendering; grapheme text wrapping + cache-miss `frame_w != max_w` reflow + `"\u200B"` + `document.fonts`/DPR re-arm; `LazyList` 10K unscaled + `> 5M px` scaled fractional-extent exact-bottom + no-patch scroll transform update + keyboard scroll echo test; real touch pinch/pan vs vertical scroll; FIFO flushed rAF turns (`permit = null`) + scripted `el.click()` rejection under active browser activation + single-use `activationPermit` multi-effect exhaustion; `T*R*S` golden point `(140.000, 12.679)`; Web sheet exact `safe_top + 54px` geometry + bottom reachability at `medium`/`large` + modal history tests (**declined pop, stacked `2 -> 1`, Back-driven final close without double-Back, Escape close, open -> close -> open -> close within one `popstate` latency, racing traversal landing on stale marker during cleanup while modal reopened, Forward onto stale marker, reload/bfcache `pageshow.persisted` with `modalCount == 0`, `modalCount > 0` reclaiming stale marker in place + Back close, AND `modalCount > 0` on non-modal base + Back close**); loopback watcher-event-to-rAF-callback `<= 55 ms` p95; both CSP profiles zero violations; XSS/URL/JSON raw-surrogate fuzz; static zero-WS-attempt check; **multi-generation `sw.js` tests** (Tab 1 on `N` receives exact `<N>` bytes after BOTH `N+1` AND `N+2` activate; `ALIEN_PIN_GEN` while `N+1` is waiting does NOT prune `N+1`; **rollback `N -> N+1 -> redeploy N` with concurrent prune contending on `"alienpic-sw-state"` Web Lock, rollback waiting `> 24 h` before prune/activate/offline launch, AND incomplete reinstall of a previously-ready generation expiring cleanly after `24 h`**; **install paused after last staging write while reservation expires & prunes before step 3** aborts cleanly without publishing deleted pointer; **concurrent unpinned first subresource requests for `N` and `N+1`** serve only winning generation and return `503` for loser; **eviction of cache resolved via `gen_cache[N]` while network already serves newer `N+1`** pins to `N+1` in passthrough mode, triggers `registration.update()`, loads `./v/N+1/...` with zero `503` (including when `gen_cache[N+1]` points to an evicted cache while old worker `N` is still active!), **verifies SHA-256 and rejects tampered responses on a post-activation passthrough miss**, and once `N+1` activates with a verified cache hit upgrades to `mode = "cached"` for full offline serving on the same tab; **same-generation cache replacement + orphan-delete interleaving during pinned older-gen lookup** succeeds with zero false `503`; **boot-message-first `ALIEN_PIN_GEN`** creates `{gen, ts, mode: "cached"}` without overwriting an existing passthrough pin; **empty-`clientId` requests** (allowed `activeGen` routed through `gen_cache[activeGen]` vs foreign `503`, both asserting zero `client_pin` writes); **missing `gen_cache[g]` pointer while URL exists in a private staging cache** returns `503` (zero global cache leak); **pointer swap/retirement during active-gen re-hydration** serves verified bytes without recreating a retired cache; **crash-interruption tests at install step 1/2/3 boundaries** preserve single-blob `./__sw_state.json` consistency; **navigation paused between lookup and pin write** serialized under `"alienpic-sw-state"` + paused before client enumeration preserves `N` via 30 s grace window; failed reinstall cleans up orphaned `stageName` & `pending_gen` without touching live cache; cross-generation `./v/<N+1>/...` request from tab pinned to `N` returns `503` without overwriting `N` pin; bogus `<gen>` returns `503` without creating cache; SHA-256 tamper rejection; offline cold launch)!
    - Wave R0 `./build/alien-test --only 0` + cross-model review.
@@ -720,4 +720,4 @@ Phase 0 (Contract Freeze: Slice U + Slice M review):
 
 ## Building Multi-Platform Apps with Universal AlienMVC
 
-Alien-UI (`AM_PROFILE_UI_V1`) serves as the interactive UI engine underneath **[Universal AlienMVC](ALIEN-MVC-GUIDE.md)**: shared `defschema` / `Changeset` / `UniversalRoute` / `SyncDelta` domain logic and `defui-view` views compile directly to AlienTouch `VNode`s on iOS, Android, and Web PWA, and to validated `DisplayList` frames on Native Desktop (`exp.mvc.desktop`) and AlienOS (`exp.mvc.os`). See the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**, and **[Universal AlienPic (`examples/alienpic/mvc/`)](../examples/alienpic/mvc/README.md)**.
+Alien-UI (`AM_PROFILE_UI_V1`) serves as the interactive UI engine underneath **[Universal AlienMVC](ALIEN-MVC-GUIDE.md)**: shared `defschema` / `Changeset` / `UniversalRoute` / `SyncDelta` domain logic and `defui-view` views compile directly to AlienTouch `VNode`s on iOS, Android, and Web PWA, and to validated `DisplayList` frames on Native Desktop (`mvc.desktop`) and AlienOS (`mvc.os`). See the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**, and **[Universal AlienPic (`examples/alienpic/mvc/`)](../examples/alienpic/mvc/README.md)**.

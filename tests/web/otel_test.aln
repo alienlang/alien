@@ -1,11 +1,11 @@
-;;; tests/web/otel_test.aln -- Pure (--caps none --strict-types) test suite for exp.web.otel
+;;; tests/web/otel_test.aln -- Pure (--caps none --strict-types) test suite for web.otel
 ;;; Run with:
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/otel_test.aln --run main
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/otel_test.aln --run main
 
 (import result :as res)
-(import exp.web.types :as wt)
-(import exp.web.otel :as otel)
+(import web.types :as wt)
+(import web.otel :as otel)
 
 ;; Fail loudly with label if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool
@@ -279,7 +279,7 @@
         (and (fx>= (string-find neg-txt "http_request_duration_seconds_sum 0.000000\n" 0) 0)
              (fx>= (string-find neg-txt "http_request_duration_seconds_bucket{le=\"0.0005\"} 1\n" 0) 0))))))
 
-;; Run all exp.web.otel tests.
+;; Run all web.otel tests.
 (def main () -> i64
   (if (and (test-traceparent) (test-otel-middleware) (test-prometheus-metrics) (test-probes)
            (test-w4-traceparent-versions) (test-w4-tracestate) (test-w4-cardinality-and-duration))

@@ -1,0 +1,104 @@
+;;; Internal cotangent construction for indexed and ragged tensor operations.
+;;; Activity checks and gradient accumulation stay in ml.autograd.
+
+(module ml.autograd_index
+  (import ml.shape :as sh)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (export slice-cotangent gather-cotangent scatter-add-cotangent
+          jagged-to-padded-cotangent padded-to-jagged-cotangent embedding-bag-weight-cotangent)
+
+  ;; Skips the unsliced leading dimensions to find the extent of the selected axis.
+  (def- drop-axis-prefix ((xs (list i64)) (idx i64)) -> (list i64)
+    (if (fx= idx 0)
+      xs
+      (drop-axis-prefix (cdr xs) (fx- idx 1))))
+
+  ;; Restores a reversed axis prefix directly onto the modified suffix.
+  (def- rev-prepend-i64 ((rev-pfx (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev-pfx)
+      tail
+      (rev-prepend-i64 (cdr rev-pfx) (cons (car rev-pfx) tail))))
+
+  ;; Saves the index prefix in reverse while seeking the dimension to replace.
+  (def- set-nth-i64-loop ((xs (list i64)) (idx i64) (val i64) (acc (list i64))) -> (list i64)
+    (if (fx= idx 0)
+      (rev-prepend-i64 acc (cons val (cdr xs)))
+      (set-nth-i64-loop (cdr xs) (fx- idx 1) val (cons (car xs) acc))))
+
+  ;; Builds the shape of a zero-padding block by changing just the sliced axis.
+  (def- set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
+    (set-nth-i64-loop xs idx val nil))
+
+  ;; Pulls a cotangent back to the per-sample weights of a weighted CSR bag: entry k is
+  ;; dot(rows-v[values[k]], rows-b[bag(k)]), and 0 for entries outside [offsets[0], offsets[B]).
+  (def- embedding-bag-weight-cotangent ((rows-v ten/Tensor) (rows-b ten/Tensor) (vals ten/Tensor) (offs ten/Tensor)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype rows-v))
+           (l (ten/tensor-numel vals))
+           (b (fx- (ten/tensor-numel offs) 1))
+           (vsh (ten/tensor-shape rows-v))
+           (d (cadr vsh)))
+      ;; With no bags, rows or columns every entry is unused (or the forward already rejected it).
+      (if (or (fx= l 0) (fx<= b 0) (fx= d 0) (fx= (car vsh) 0))
+        (ten/tensor-zeros (list l) dt)
+        (let* ((kk (ten/tensor-arange l (ten/tensor-dtype offs)))
+               (bag0 (ops/t-bucketize kk (ten/t-slice offs 0 1 (fx+ b 1)) t))
+               (before (ops/t-lt kk (ten/t-expand (ten/t-slice offs 0 0 1) (list l))))
+               (none (ten/tensor-full (list l) 'i64 b))
+               (bag (ops/t-where before none bag0))
+               (valid (ops/t-lt bag none))
+               (rb (ops/t-embedding (ops/t-concat (list rows-b (ten/tensor-zeros (list 1 d) dt)) 0) bag))
+               (rv (ops/t-embedding rows-v (ops/t-where valid vals (ten/tensor-zeros (list l) (ten/tensor-dtype vals)))))
+               (dots (ops/t-sum (ops/t-mul rv rb) 1 nil)))
+          (ops/t-where valid dots (ten/tensor-zeros (list l) dt))))))
+
+  ;; Restores the unsliced shape by padding dout with zeros along the selected axis.
+  (def- slice-cotangent ((x ten/Tensor) (attrs any) (dt sym) (dout ten/Tensor)) -> ten/Tensor
+    (let* ((xsh (ten/tensor-shape x))
+           (r (ten/tensor-rank x))
+           (raw-ax (car attrs))
+           (ax (if (fx< raw-ax 0) (fx+ r raw-ax) raw-ax))
+           (dim-sz (car (drop-axis-prefix xsh ax)))
+           (raw-start (car (cdr attrs)))
+           (raw-end (car (cdr (cdr attrs))))
+           (start (if (fx< raw-start 0) (fx+ dim-sz raw-start) raw-start))
+           (end (if (fx< raw-end 0) (fx+ dim-sz raw-end) raw-end))
+           (after-sz (fx- dim-sz end))
+           (tail (if (fx> after-sz 0)
+                   (list (ten/tensor-zeros (set-nth-i64 xsh ax after-sz) dt))
+                   '()))
+           (mid (cons dout tail))
+           (parts (if (fx> start 0)
+                    (cons (ten/tensor-zeros (set-nth-i64 xsh ax start) dt) mid)
+                    mid)))
+      (if (null (cdr parts)) dout (ops/t-concat parts ax))))
+
+  ;; Scatters dout back to the active table, summing repeated indices.
+  (def- gather-cotangent ((table ten/Tensor) (idx ten/Tensor) (dout ten/Tensor)) -> ten/Tensor
+    (let* ((tsh (ten/tensor-shape table))
+           (rows (car tsh))
+           (cols (sh/shape-numel (cdr tsh)))
+           (m (ten/tensor-numel idx))
+           (flat-idx (ten/t-reshape (ten/t-contiguous idx) (list m)))
+           (flat-dout (ten/t-reshape (ten/t-contiguous dout) (list m cols))))
+      (ten/t-reshape (ops/t-scatter-add rows flat-idx flat-dout) tsh)))
+
+  ;; Gathers dout for the active source rows of a scatter-add.
+  (def- scatter-add-cotangent ((src ten/Tensor) (idx ten/Tensor) (dout ten/Tensor)) -> ten/Tensor
+    (let* ((m (ten/tensor-numel idx))
+           (flat-idx (ten/t-reshape (ten/t-contiguous idx) (list m))))
+      (ten/t-reshape (ops/t-embedding dout flat-idx) (ten/tensor-shape src))))
+
+  ;; Pulls back a padded cotangent to the jagged values, skipping the dual op for empty inputs.
+  (def- jagged-to-padded-cotangent ((vals ten/Tensor) (offs ten/Tensor) (dout ten/Tensor)) -> ten/Tensor
+    (let ((vsh (ten/tensor-shape vals)))
+      (if (fx= (ten/tensor-numel vals) 0)
+        (ten/tensor-zeros vsh (ten/tensor-dtype vals))
+        (ops/t-padded-to-jagged dout offs (car vsh)))))
+
+  ;; Pulls back a jagged cotangent to the dense input; the dual op rejects some empty shapes.
+  (def- padded-to-jagged-cotangent ((dense ten/Tensor) (offs ten/Tensor) (dout ten/Tensor)) -> ten/Tensor
+    (let ((dsh (ten/tensor-shape dense)))
+      (if (fx= (ten/tensor-numel dense) 0)
+        (ten/tensor-zeros dsh (ten/tensor-dtype dense))
+        (ops/t-jagged-to-padded dout offs (cadr dsh) 0.0)))))

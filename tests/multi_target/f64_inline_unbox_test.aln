@@ -13,8 +13,8 @@
 ;;;   5. `alien-ir-verify --file` accepts both regression sources, for x86-64 and (`--arch aarch64`) AArch64 MIR.
 ;;; Usage: ./tests/multi_target/f64_inline_unbox_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Prints one PASS/FAIL line and returns `ok`.
 (def- fiu-check ((label str) (ok bool)) -> bool !io

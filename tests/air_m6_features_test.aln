@@ -10,9 +10,9 @@
 ;;; AArch64 runs need qemu-aarch64 and the stage0_vm.c checks need cc; each prints [SKIP] when its tool is missing.
 ;;; Usage: PATH="$PWD/build:$PATH" ./tests/air_m6_features_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.json :as json)
+(import str :as s)
+(import sh :as sh)
+(import json :as json)
 
 ;; ============================================================================
 ;; Context, reporting, and process helpers

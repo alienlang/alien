@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; From the repo root: run_density_bench.aln ABS_WORK [ROUNDS]. Builds and output stay in ABS_WORK.
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as json)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as json)
 (import density.density_chart :as chart)
 
 ;; Base CPU for the four-core benchmark affinity window (`ALIEN_DENSITY_CPU_BASE`, default 36).

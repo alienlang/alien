@@ -13,12 +13,12 @@
 ;;;   build/alien --lib-dir lib --file bench/ml/bench_llama4_maverick.aln --out-elf /tmp/bl4
 ;;;   /tmp/bl4 --call main -- --mode gen --weights /abs/ckpt --spec spec.json --out out.json
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.dist_4gpu :as d4)
-(import exp.ml.llama4_maverick_tp8 :as l4)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.llama4_maverick_tp8 :as l4)
 
 ;; Unwraps an (ok . v) reply or raises with the phase name.
 (def- must ((what str) (answer (pair sym any))) -> any

@@ -7,9 +7,9 @@
 ;;; checksum, prints the tables and optionally writes OUT_JSON and OUT_SVG. Without /dev/kvm (or with
 ;;; ALIEN_KVM_MD_NO_KVM=1) the guest arms report [SKIP]; the single-address-space and host arms still run.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as j)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
 
 ;; Workloads in report order.
 (def- workloads () -> (list str)

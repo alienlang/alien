@@ -8,13 +8,13 @@
 ;;;   /tmp/bpc1 -- --base-rt <path-to-before-alien-ml-rt> \
 ;;;             --py <path-to-python3-with-torch> --reps 7 --threads 8
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.tbe_rt :as tbrt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.tbe_rt :as tbrt)
 
 ;; Unwraps (ok . v) or fails with label.
 (def- assert-ok ((label str) (r any)) -> any

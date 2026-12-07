@@ -9,8 +9,8 @@
 ;;; fixture with both back ends, links them into tests/touch/test_r79_aot_branch_work.c and runs it
 ;;; natively, under trapping UBSan (clang) and under Valgrind, printing [SKIP] for a missing tool.
 
-(import exp.touch.bc_emit :as bc)
-(import exp.touch.aot_c11 :as aot)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
 
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)

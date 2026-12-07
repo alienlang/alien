@@ -4,9 +4,9 @@
 ;;; the SIMD builtins live in tests/db/vector_oob_test.aln (they need !try).
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.vector :as vec)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.vector :as vec)
 
 ;; Test assertion helper: the name documents the check; the result is the check itself (pure, no output).
 (def- chk ((name str) (ok bool)) -> bool

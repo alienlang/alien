@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Run from the repository root. Set ALIEN_WASM_BASELINE to a pre-wave CLI for matched size and timing.
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Run a preflighted tool, preserving diagnostics if it fails.
 (def- p12-run ((args (list str))) -> str !exec

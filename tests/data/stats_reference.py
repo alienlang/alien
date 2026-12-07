@@ -1,4 +1,4 @@
-"""Generate a pure Alien program comparing exp.stats to live numerical references.
+"""Generate a pure Alien program comparing stats to live numerical references.
 
 This is an optional reference generator, not a dependency of the pure test suite.
 """
@@ -83,7 +83,7 @@ def closed_beta_ppf(p, a, b):
     return float((Decimal(p).ln() / Decimal(a)).exp())
 
 
-# R84: exp.stats t-tests on samples of very different magnitude (per-sample rescaling), paired offsets shared within
+# R84: stats t-tests on samples of very different magnitude (per-sample rescaling), paired offsets shared within
 # a pair (differences formed before rescaling), and beta-ppf upper tails just above 1 - p. Exact references need
 # only the Python standard library.
 for kind in ("welch-t-test", "student-t-test"):
@@ -183,8 +183,8 @@ else:
                 checks.append(("coefficient", f"(f64-vec-ref (s/linearmodel-coefficients {expr}) {j})", ref, 1e-10))
 
 print('''(import result :as res)
-(import exp.stats :as s)
-(import exp.stats_num :as n)
+(import stats :as s)
+(import stats_num :as n)
 (def (unwrap a) ((x (res/Result a str))) -> a
   (match x ((res/Ok v) v) ((res/Err e) (error e))))
 (def- check ((label str) (x f64) (want f64) (tol f64) (worst f64)) -> f64

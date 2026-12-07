@@ -1929,6 +1929,139 @@ theorem aAllMapPairs_mono (P Q : AVal -> Bool) (h : ∀ x, P x = true → Q x = 
 theorem aAllMapVals_mono (P Q : AVal -> Bool) (h : ∀ x, P x = true → Q x = true) (m : AVal)
     (hm : aAllMapVals P m = true) : aAllMapVals Q m = true := by
   cases m with | map kvs => exact aAllMapPairs_mono P Q h kvs hm | _ => simp [aAllMapVals] at hm
+@[simp] def aVecAppend : AVal -> AVal -> AVal
+  | AVal.vec xs, AVal.vec ys => if xs.length + ys.length ≤ 33554432 then AVal.vec (xs ++ ys) else AVal.err "oob"
+  | AVal.i64vec xs, AVal.i64vec ys => if xs.length + ys.length ≤ 33554432 then AVal.i64vec (xs ++ ys) else AVal.err "oob"
+  | AVal.i32vec xs, AVal.i32vec ys => if xs.length + ys.length ≤ 134217724 then AVal.i32vec (xs ++ ys) else AVal.err "oob"
+  | AVal.u8vec xs, AVal.u8vec ys => if xs.length + ys.length ≤ 268435456 then AVal.u8vec (xs ++ ys) else AVal.err "oob"
+  | AVal.f32vec xs, AVal.f32vec ys => if xs.length + ys.length ≤ 134217724 then AVal.f32vec (xs ++ ys) else AVal.err "oob"
+  | AVal.f64vec xs, AVal.f64vec ys => if xs.length + ys.length ≤ 33554432 then AVal.f64vec (xs ++ ys) else AVal.err "oob"
+  | _, _ => AVal.err "type"
+@[simp] def aVecPush : AVal -> AVal -> AVal
+  | AVal.vec xs, x => if xs.length + 1 ≤ 33554432 then AVal.vec (xs ++ [x]) else AVal.err "oob"
+  | AVal.i64vec xs, AVal.int n =>
+    if -9223372036854775808 ≤ n ∧ n ≤ 9223372036854775807 then
+      if xs.length + 1 ≤ 33554432 then AVal.i64vec (xs ++ [n]) else AVal.err "oob"
+    else AVal.err "type"
+  | AVal.i32vec xs, AVal.int n =>
+    if -2147483648 ≤ n ∧ n ≤ 2147483647 then
+      if xs.length + 1 ≤ 134217724 then AVal.i32vec (xs ++ [n]) else AVal.err "oob"
+    else AVal.err "i32-range"
+  | AVal.u8vec xs, AVal.int n =>
+    if 0 ≤ n ∧ n ≤ 255 then
+      if xs.length + 1 ≤ 268435456 then AVal.u8vec (xs ++ [n]) else AVal.err "oob"
+    else AVal.err "u8-range"
+  | AVal.f32vec xs, x =>
+    if aIsNum x then
+      if xs.length + 1 ≤ 134217724 then AVal.f32vec (xs ++ [aValToF32Bits x]) else AVal.err "oob"
+    else AVal.err "type"
+  | AVal.f64vec xs, x =>
+    if aIsNum x then
+      if xs.length + 1 ≤ 33554432 then AVal.f64vec (xs ++ [aValToF64Bits x]) else AVal.err "oob"
+    else AVal.err "type"
+  | _, _ => AVal.err "type"
+@[simp] def aVecSub : AVal -> AVal -> AVal -> AVal
+  | AVal.vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.i64vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.i64vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.i32vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.i32vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.u8vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.u8vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.f32vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.f32vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | AVal.f64vec xs, AVal.int lo, AVal.int hi =>
+    if 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length then AVal.f64vec ((xs.drop lo.toNat).take (hi - lo).toNat) else AVal.err "oob"
+  | _, _, _ => AVal.err "type"
+@[simp] def aVecTake (v k : AVal) : AVal := aVecSub v (AVal.int 0) k
+@[simp] def aVecDrop (v k : AVal) : AVal := aVecSub v k (aLen v)
+@[simp] def aVecTail (v : AVal) : AVal := aVecSub v (AVal.int 1) (aLen v)
+theorem aVecAppend_vec_len (xs ys : List AVal) (h : xs.length + ys.length ≤ 33554432) :
+    aLen (aVecAppend (AVal.vec xs) (AVal.vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by
+  simp [aVecAppend, h, aLen]
+theorem aVecAppend_i64_len (xs ys : List Int) (h : xs.length + ys.length ≤ 33554432) :
+    aLen (aVecAppend (AVal.i64vec xs) (AVal.i64vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by
+  simp [aVecAppend, h, aLen]
+theorem aVecAppend_i32_len (xs ys : List Int) (h : xs.length + ys.length ≤ 134217724) :
+    aLen (aVecAppend (AVal.i32vec xs) (AVal.i32vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by
+  simp [aVecAppend, h, aLen]
+theorem aVecAppend_u8_len (xs ys : List Int) (h : xs.length + ys.length ≤ 268435456) :
+    aLen (aVecAppend (AVal.u8vec xs) (AVal.u8vec ys)) = AVal.int (Int.ofNat xs.length + Int.ofNat ys.length) := by
+  simp [aVecAppend, h, aLen]
+theorem aVecPush_vec_len (xs : List AVal) (x : AVal) (h : xs.length + 1 ≤ 33554432) :
+    aLen (aVecPush (AVal.vec xs) x) = AVal.int (Int.ofNat xs.length + 1) := by
+  simp [aVecPush, h, aLen]
+theorem aVecPush_i64_len (xs : List Int) (n : Int)
+    (hr : -9223372036854775808 ≤ n ∧ n ≤ 9223372036854775807) (h : xs.length + 1 ≤ 33554432) :
+    aLen (aVecPush (AVal.i64vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by
+  simp [aVecPush, hr, h, aLen]
+theorem aVecPush_i32_len (xs : List Int) (n : Int)
+    (hr : -2147483648 ≤ n ∧ n ≤ 2147483647) (h : xs.length + 1 ≤ 134217724) :
+    aLen (aVecPush (AVal.i32vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by
+  simp [aVecPush, hr, h, aLen]
+theorem aVecPush_u8_len (xs : List Int) (n : Int)
+    (hr : 0 ≤ n ∧ n ≤ 255) (h : xs.length + 1 ≤ 268435456) :
+    aLen (aVecPush (AVal.u8vec xs) (AVal.int n)) = AVal.int (Int.ofNat xs.length + 1) := by
+  simp [aVecPush, hr, h, aLen]
+theorem aVecSub_vec_len (xs : List AVal) (lo hi : Int)
+    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :
+    aLen (aVecSub (AVal.vec xs) (AVal.int lo) (AVal.int hi)) = AVal.int (hi - lo) := by
+  simp only [Int.ofNat_eq_natCast] at h; simp [aVecSub, h, aLen]; omega
+theorem aVecSub_i64_len (xs : List Int) (lo hi : Int)
+    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :
+    aLen (aVecSub (AVal.i64vec xs) (AVal.int lo) (AVal.int hi)) = AVal.int (hi - lo) := by
+  simp only [Int.ofNat_eq_natCast] at h; simp [aVecSub, h, aLen]; omega
+def aVecAppendChecked {α : Type} (cap : Int) (xs ys : List α)
+    (_h_size : Int.ofNat xs.length + Int.ofNat ys.length ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs ++ ys
+@[simp] theorem aVecAppendChecked_length {α : Type} (cap : Int) (xs ys : List α)
+    (h : Int.ofNat xs.length + Int.ofNat ys.length ≤ cap) :
+    (aVecAppendChecked cap xs ys h).length = xs.length + ys.length := by
+  simp [aVecAppendChecked]
+def aVecPushChecked {α : Type} (cap : Int) (xs : List α) (x : α)
+    (_h_size : Int.ofNat xs.length + 1 ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs ++ [x]
+@[simp] theorem aVecPushChecked_length {α : Type} (cap : Int) (xs : List α) (x : α)
+    (h : Int.ofNat xs.length + 1 ≤ cap) :
+    (aVecPushChecked cap xs x h).length = xs.length + 1 := by
+  simp [aVecPushChecked]
+def aVecPushIntChecked (cap lo hi : Int) (xs : List Int) (x : Int)
+    (_h_size : Int.ofNat xs.length + 1 ≤ cap := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega))
+    (_h_elem : lo ≤ x ∧ x ≤ hi := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List Int :=
+  xs ++ [x]
+@[simp] theorem aVecPushIntChecked_length (cap lo hi : Int) (xs : List Int) (x : Int)
+    (hs : Int.ofNat xs.length + 1 ≤ cap) (he : lo ≤ x ∧ x ≤ hi) :
+    (aVecPushIntChecked cap lo hi xs x hs he).length = xs.length + 1 := by
+  simp [aVecPushIntChecked]
+def aVecSubChecked {α : Type} (xs : List α) (lo hi : Int)
+    (_h_bounds : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  (xs.drop lo.toNat).take (hi - lo).toNat
+@[simp] theorem aVecSubChecked_length {α : Type} (xs : List α) (lo hi : Int)
+    (h : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ Int.ofNat xs.length) :
+    (aVecSubChecked xs lo hi h).length = (hi - lo).toNat := by
+  simp only [aVecSubChecked, List.length_take, List.length_drop]; simp only [Int.ofNat_eq_natCast] at *; omega
+def aVecTakeChecked {α : Type} (xs : List α) (k : Int)
+    (_h_bounds : 0 ≤ k ∧ k ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs.take k.toNat
+@[simp] theorem aVecTakeChecked_length {α : Type} (xs : List α) (k : Int)
+    (h : 0 ≤ k ∧ k ≤ Int.ofNat xs.length) :
+    (aVecTakeChecked xs k h).length = k.toNat := by
+  simp only [aVecTakeChecked, List.length_take]; simp only [Int.ofNat_eq_natCast] at *; omega
+def aVecDropChecked {α : Type} (xs : List α) (k : Int)
+    (_h_bounds : 0 ≤ k ∧ k ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs.drop k.toNat
+@[simp] theorem aVecDropChecked_length {α : Type} (xs : List α) (k : Int)
+    (h : 0 ≤ k ∧ k ≤ Int.ofNat xs.length) :
+    (aVecDropChecked xs k h).length = xs.length - k.toNat := by
+  simp only [aVecDropChecked, List.length_drop]
+def aVecTailChecked {α : Type} (xs : List α)
+    (_h_nonempty : 1 ≤ Int.ofNat xs.length := by first | omega | ((try simp [Int.ofNat_eq_natCast]); (try simp_all [Int.ofNat_eq_natCast]); all_goals omega)) : List α :=
+  xs.drop 1
+@[simp] theorem aVecTailChecked_length {α : Type} (xs : List α)
+    (h : 1 ≤ Int.ofNat xs.length) :
+    (aVecTailChecked xs h).length = xs.length - 1 := by
+  simp only [aVecTailChecked, List.length_drop]
 inductive ResultOption (a : Type) where
   | result_none : ResultOption a
   | result_some (val : a) : ResultOption a
@@ -1939,7 +2072,7 @@ inductive ResultResult (ok : Type) (err : Type) where
   | result_err (__xal_f_err : err) : ResultResult ok err
   deriving Repr, DecidableEq
 
-structure ExpPrivacyPolicyFieldprivacyrule where
+structure PrivacyPolicyFieldprivacyrule where
   name : List UInt8
   vis : Int
   purposes : Int
@@ -1947,159 +2080,159 @@ structure ExpPrivacyPolicyFieldprivacyrule where
   req_consent : Bool
   deriving Repr, DecidableEq
 
-@[simp] def exp_privacy_policy_make_fieldprivacyrule (__xal_var_name : AVal) (__xal_var_vis : AVal) (__xal_var_purposes : AVal) (__xal_var_req_45_roles : AVal) (__xal_var_req_45_consent : AVal) : AVal := (aGuardTy (aIsStr __xal_var_name) __xal_var_name (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_purposes) (aGuard (aIn61 __xal_var_req_45_roles) (AVal.vec [AVal.sym "__struct_exp.privacy.policy/fieldprivacyrule", __xal_var_name, __xal_var_vis, __xal_var_purposes, __xal_var_req_45_roles, __xal_var_req_45_consent])))))
-@[simp] def exp_privacy_policy_fieldprivacyrule_p : AVal -> AVal
-  | AVal.vec [AVal.sym "__struct_exp.privacy.policy/fieldprivacyrule", _, _, _, _, _] => aTrue
+@[simp] def privacy_policy_make_fieldprivacyrule (__xal_var_name : AVal) (__xal_var_vis : AVal) (__xal_var_purposes : AVal) (__xal_var_req_45_roles : AVal) (__xal_var_req_45_consent : AVal) : AVal := (aGuardTy (aIsStr __xal_var_name) __xal_var_name (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_purposes) (aGuard (aIn61 __xal_var_req_45_roles) (AVal.vec [AVal.sym "__struct_privacy.policy/fieldprivacyrule", __xal_var_name, __xal_var_vis, __xal_var_purposes, __xal_var_req_45_roles, __xal_var_req_45_consent])))))
+@[simp] def privacy_policy_fieldprivacyrule_p : AVal -> AVal
+  | AVal.vec [AVal.sym "__struct_privacy.policy/fieldprivacyrule", _, _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def exp_privacy_policy_fieldprivacyrule_name (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
-@[simp] def exp_privacy_policy_fieldprivacyrule_with_name (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 1) nv))
-@[simp] def exp_privacy_policy_fieldprivacyrule_vis (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aRet61 (aVecRef v (AVal.int 2)))
-@[simp] def exp_privacy_policy_fieldprivacyrule_with_vis (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 2) nv))
-@[simp] def exp_privacy_policy_fieldprivacyrule_purposes (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aRet61 (aVecRef v (AVal.int 3)))
-@[simp] def exp_privacy_policy_fieldprivacyrule_with_purposes (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
-@[simp] def exp_privacy_policy_fieldprivacyrule_req_roles (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aRet61 (aVecRef v (AVal.int 4)))
-@[simp] def exp_privacy_policy_fieldprivacyrule_with_req_roles (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 4) nv))
-@[simp] def exp_privacy_policy_fieldprivacyrule_req_consent (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 5) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aVecRef v (AVal.int 5))
-@[simp] def exp_privacy_policy_fieldprivacyrule_with_req_consent (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/fieldprivacyrule" 5) v) v (aVecSet v (AVal.int 5) nv)
+@[simp] def privacy_policy_fieldprivacyrule_name (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
+@[simp] def privacy_policy_fieldprivacyrule_with_name (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 1) nv))
+@[simp] def privacy_policy_fieldprivacyrule_vis (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aRet61 (aVecRef v (AVal.int 2)))
+@[simp] def privacy_policy_fieldprivacyrule_with_vis (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 2) nv))
+@[simp] def privacy_policy_fieldprivacyrule_purposes (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aRet61 (aVecRef v (AVal.int 3)))
+@[simp] def privacy_policy_fieldprivacyrule_with_purposes (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
+@[simp] def privacy_policy_fieldprivacyrule_req_roles (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aRet61 (aVecRef v (AVal.int 4)))
+@[simp] def privacy_policy_fieldprivacyrule_with_req_roles (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 4) nv))
+@[simp] def privacy_policy_fieldprivacyrule_req_consent (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 5) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aVecRef v (AVal.int 5))
+@[simp] def privacy_policy_fieldprivacyrule_with_req_consent (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/fieldprivacyrule" 5) v) v (aVecSet v (AVal.int 5) nv)
 
-structure ExpPrivacyPolicyPrivacypolicy where
+structure PrivacyPolicyPrivacypolicy where
   name : List UInt8
   table_id : Int
   owner_field : List UInt8
-  rules : List ExpPrivacyPolicyFieldprivacyrule
+  rules : List PrivacyPolicyFieldprivacyrule
   deriving Repr, DecidableEq
 
-@[simp] def exp_privacy_policy_make_privacypolicy (__xal_var_name : AVal) (__xal_var_table_45_id : AVal) (__xal_var_owner_45_field : AVal) (__xal_var_rules : AVal) : AVal := (aGuardTy (aIsStr __xal_var_name) __xal_var_name (aGuard (aIn61 __xal_var_table_45_id) (aGuardTy (aIsStr __xal_var_owner_45_field) __xal_var_owner_45_field (aGuardTy (aIsList __xal_var_rules) __xal_var_rules (AVal.vec [AVal.sym "__struct_exp.privacy.policy/privacypolicy", __xal_var_name, __xal_var_table_45_id, __xal_var_owner_45_field, __xal_var_rules])))))
-@[simp] def exp_privacy_policy_privacypolicy_p : AVal -> AVal
-  | AVal.vec [AVal.sym "__struct_exp.privacy.policy/privacypolicy", _, _, _, _] => aTrue
+@[simp] def privacy_policy_make_privacypolicy (__xal_var_name : AVal) (__xal_var_table_45_id : AVal) (__xal_var_owner_45_field : AVal) (__xal_var_rules : AVal) : AVal := (aGuardTy (aIsStr __xal_var_name) __xal_var_name (aGuard (aIn61 __xal_var_table_45_id) (aGuardTy (aIsStr __xal_var_owner_45_field) __xal_var_owner_45_field (aGuardTy (aIsList __xal_var_rules) __xal_var_rules (AVal.vec [AVal.sym "__struct_privacy.policy/privacypolicy", __xal_var_name, __xal_var_table_45_id, __xal_var_owner_45_field, __xal_var_rules])))))
+@[simp] def privacy_policy_privacypolicy_p : AVal -> AVal
+  | AVal.vec [AVal.sym "__struct_privacy.policy/privacypolicy", _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def exp_privacy_policy_privacypolicy_name (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/privacypolicy" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
-@[simp] def exp_privacy_policy_privacypolicy_with_name (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/privacypolicy" 4) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 1) nv))
-@[simp] def exp_privacy_policy_privacypolicy_table_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/privacypolicy" 4) v) v (aRet61 (aVecRef v (AVal.int 2)))
-@[simp] def exp_privacy_policy_privacypolicy_with_table_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/privacypolicy" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 2) nv))
-@[simp] def exp_privacy_policy_privacypolicy_owner_field (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/privacypolicy" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 3)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
-@[simp] def exp_privacy_policy_privacypolicy_with_owner_field (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/privacypolicy" 4) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 3) nv))
-@[simp] def exp_privacy_policy_privacypolicy_rules (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/privacypolicy" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsList __xal_ret) __xal_ret __xal_ret))
-@[simp] def exp_privacy_policy_privacypolicy_with_rules (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/privacypolicy" 4) v) v (aGuardTy (aIsList nv) nv (aVecSet v (AVal.int 4) nv))
+@[simp] def privacy_policy_privacypolicy_name (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/privacypolicy" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
+@[simp] def privacy_policy_privacypolicy_with_name (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/privacypolicy" 4) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 1) nv))
+@[simp] def privacy_policy_privacypolicy_table_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/privacypolicy" 4) v) v (aRet61 (aVecRef v (AVal.int 2)))
+@[simp] def privacy_policy_privacypolicy_with_table_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/privacypolicy" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 2) nv))
+@[simp] def privacy_policy_privacypolicy_owner_field (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/privacypolicy" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 3)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
+@[simp] def privacy_policy_privacypolicy_with_owner_field (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/privacypolicy" 4) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 3) nv))
+@[simp] def privacy_policy_privacypolicy_rules (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/privacypolicy" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsList __xal_ret) __xal_ret __xal_ret))
+@[simp] def privacy_policy_privacypolicy_with_rules (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/privacypolicy" 4) v) v (aGuardTy (aIsList nv) nv (aVecSet v (AVal.int 4) nv))
 
-structure ExpPrivacyPolicyViewerauth where
+structure PrivacyPolicyViewerauth where
   viewer_id : Int
   viewer_roles : Int
   deriving Repr, DecidableEq
 
-@[simp] def exp_privacy_policy_make_viewerauth (__xal_var_viewer_45_id : AVal) (__xal_var_viewer_45_roles : AVal) : AVal := (aGuard (aIn64 __xal_var_viewer_45_id) (aGuard (aIn64 __xal_var_viewer_45_roles) (AVal.rawStruct 0 "__struct_exp.privacy.policy/viewerauth" [__xal_var_viewer_45_id, __xal_var_viewer_45_roles])))
-@[simp] def exp_privacy_policy_viewerauth_p : AVal -> AVal
-  | AVal.rawStruct 0 "__struct_exp.privacy.policy/viewerauth" [_, _] => aTrue
+@[simp] def privacy_policy_make_viewerauth (__xal_var_viewer_45_id : AVal) (__xal_var_viewer_45_roles : AVal) : AVal := (aGuard (aIn64 __xal_var_viewer_45_id) (aGuard (aIn64 __xal_var_viewer_45_roles) (AVal.rawStruct 0 "__struct_privacy.policy/viewerauth" [__xal_var_viewer_45_id, __xal_var_viewer_45_roles])))
+@[simp] def privacy_policy_viewerauth_p : AVal -> AVal
+  | AVal.rawStruct 0 "__struct_privacy.policy/viewerauth" [_, _] => aTrue
   | _ => AVal.nil
-@[simp] def exp_privacy_policy_viewerauth_viewer_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsRawStruct 0 "__struct_exp.privacy.policy/viewerauth" 2) v) v (aVecRef v (AVal.int 1))
-@[simp] def exp_privacy_policy_viewerauth_with_viewer_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsRawStruct 0 "__struct_exp.privacy.policy/viewerauth" 2) v) v (aGuard (aIn64 nv) (aVecSet v (AVal.int 1) nv))
-@[simp] def exp_privacy_policy_viewerauth_viewer_roles (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsRawStruct 0 "__struct_exp.privacy.policy/viewerauth" 2) v) v (aVecRef v (AVal.int 2))
-@[simp] def exp_privacy_policy_viewerauth_with_viewer_roles (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsRawStruct 0 "__struct_exp.privacy.policy/viewerauth" 2) v) v (aGuard (aIn64 nv) (aVecSet v (AVal.int 2) nv))
+@[simp] def privacy_policy_viewerauth_viewer_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsRawStruct 0 "__struct_privacy.policy/viewerauth" 2) v) v (aVecRef v (AVal.int 1))
+@[simp] def privacy_policy_viewerauth_with_viewer_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsRawStruct 0 "__struct_privacy.policy/viewerauth" 2) v) v (aGuard (aIn64 nv) (aVecSet v (AVal.int 1) nv))
+@[simp] def privacy_policy_viewerauth_viewer_roles (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsRawStruct 0 "__struct_privacy.policy/viewerauth" 2) v) v (aVecRef v (AVal.int 2))
+@[simp] def privacy_policy_viewerauth_with_viewer_roles (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsRawStruct 0 "__struct_privacy.policy/viewerauth" 2) v) v (aGuard (aIn64 nv) (aVecSet v (AVal.int 2) nv))
 
-structure ExpPrivacyPolicySubjectmeta where
+structure PrivacyPolicySubjectmeta where
   owner_id : Int
   consent_mask : Int
   consent_epoch : Int
   erased : Bool
   deriving Repr, DecidableEq
 
-@[simp] def exp_privacy_policy_make_subjectmeta (__xal_var_owner_45_id : AVal) (__xal_var_consent_45_mask : AVal) (__xal_var_consent_45_epoch : AVal) (__xal_var_erased : AVal) : AVal := (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_consent_45_mask) (aGuard (aIn61 __xal_var_consent_45_epoch) (AVal.vec [AVal.sym "__struct_exp.privacy.policy/subjectmeta", __xal_var_owner_45_id, __xal_var_consent_45_mask, __xal_var_consent_45_epoch, __xal_var_erased]))))
-@[simp] def exp_privacy_policy_subjectmeta_p : AVal -> AVal
-  | AVal.vec [AVal.sym "__struct_exp.privacy.policy/subjectmeta", _, _, _, _] => aTrue
+@[simp] def privacy_policy_make_subjectmeta (__xal_var_owner_45_id : AVal) (__xal_var_consent_45_mask : AVal) (__xal_var_consent_45_epoch : AVal) (__xal_var_erased : AVal) : AVal := (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_consent_45_mask) (aGuard (aIn61 __xal_var_consent_45_epoch) (AVal.vec [AVal.sym "__struct_privacy.policy/subjectmeta", __xal_var_owner_45_id, __xal_var_consent_45_mask, __xal_var_consent_45_epoch, __xal_var_erased]))))
+@[simp] def privacy_policy_subjectmeta_p : AVal -> AVal
+  | AVal.vec [AVal.sym "__struct_privacy.policy/subjectmeta", _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def exp_privacy_policy_subjectmeta_owner_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/subjectmeta" 4) v) v (aRet61 (aVecRef v (AVal.int 1)))
-@[simp] def exp_privacy_policy_subjectmeta_with_owner_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/subjectmeta" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
-@[simp] def exp_privacy_policy_subjectmeta_consent_mask (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/subjectmeta" 4) v) v (aRet61 (aVecRef v (AVal.int 2)))
-@[simp] def exp_privacy_policy_subjectmeta_with_consent_mask (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/subjectmeta" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 2) nv))
-@[simp] def exp_privacy_policy_subjectmeta_consent_epoch (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/subjectmeta" 4) v) v (aRet61 (aVecRef v (AVal.int 3)))
-@[simp] def exp_privacy_policy_subjectmeta_with_consent_epoch (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/subjectmeta" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
-@[simp] def exp_privacy_policy_subjectmeta_erased (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/subjectmeta" 4) v) v (aVecRef v (AVal.int 4))
-@[simp] def exp_privacy_policy_subjectmeta_with_erased (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_exp.privacy.policy/subjectmeta" 4) v) v (aVecSet v (AVal.int 4) nv)
+@[simp] def privacy_policy_subjectmeta_owner_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/subjectmeta" 4) v) v (aRet61 (aVecRef v (AVal.int 1)))
+@[simp] def privacy_policy_subjectmeta_with_owner_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/subjectmeta" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
+@[simp] def privacy_policy_subjectmeta_consent_mask (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/subjectmeta" 4) v) v (aRet61 (aVecRef v (AVal.int 2)))
+@[simp] def privacy_policy_subjectmeta_with_consent_mask (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/subjectmeta" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 2) nv))
+@[simp] def privacy_policy_subjectmeta_consent_epoch (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/subjectmeta" 4) v) v (aRet61 (aVecRef v (AVal.int 3)))
+@[simp] def privacy_policy_subjectmeta_with_consent_epoch (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/subjectmeta" 4) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
+@[simp] def privacy_policy_subjectmeta_erased (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/subjectmeta" 4) v) v (aVecRef v (AVal.int 4))
+@[simp] def privacy_policy_subjectmeta_with_erased (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_privacy.policy/subjectmeta" 4) v) v (aVecSet v (AVal.int 4) nv)
 
 /-- Alien type: (p : Int) -> Bool -/
-def exp_privacy_policy_privacy_single_purpose_p (__xal_var_p : AVal) : AVal :=
+def privacy_policy_privacy_single_purpose_p (__xal_var_p : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_p) (let __xal_or := (aFxEq __xal_var_p (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_p (AVal.int 2)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_p (AVal.int 4)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_p (AVal.int 8)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_p (AVal.int 16)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_p (AVal.int 32))))))))
 
-@[simp] def exp_privacy_policy_privacy_single_purpose_p_typed (__xal_var_p : Int) : Bool :=
+@[simp] def privacy_policy_privacy_single_purpose_p_typed (__xal_var_p : Int) : Bool :=
   ((((((decide ((aFxWrap __xal_var_p) = (aFxWrap 1))) || (decide ((aFxWrap __xal_var_p) = (aFxWrap 2)))) || (decide ((aFxWrap __xal_var_p) = (aFxWrap 4)))) || (decide ((aFxWrap __xal_var_p) = (aFxWrap 8)))) || (decide ((aFxWrap __xal_var_p) = (aFxWrap 16)))) || (decide ((aFxWrap __xal_var_p) = (aFxWrap 32))))
 
 /-- Alien type: (id : Int) -> Bool -/
-def exp_privacy_policy_privacy_valid_id_p (__xal_var_id : AVal) : AVal :=
+def privacy_policy_privacy_valid_id_p (__xal_var_id : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_id) (if aTruth (aFxGe __xal_var_id (AVal.int 1)) then (aFxLe __xal_var_id (AVal.int 4503599627370495)) else AVal.nil))
 
-@[simp] def exp_privacy_policy_privacy_valid_id_p_typed (__xal_var_id : Int) : Bool :=
+@[simp] def privacy_policy_privacy_valid_id_p_typed (__xal_var_id : Int) : Bool :=
   ((decide ((aFxWrap __xal_var_id) >= (aFxWrap 1))) && (decide ((aFxWrap __xal_var_id) <= (aFxWrap 4503599627370495))))
 
 /-- Alien type: (m : Int) -> Bool -/
-def exp_privacy_policy_privacy_valid_purp_mask_p (__xal_var_m : AVal) : AVal :=
+def privacy_policy_privacy_valid_purp_mask_p (__xal_var_m : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_m) (if aTruth (aFxGe __xal_var_m (AVal.int 0)) then (aFxLe __xal_var_m (AVal.int 63)) else AVal.nil))
 
-@[simp] def exp_privacy_policy_privacy_valid_purp_mask_p_typed (__xal_var_m : Int) : Bool :=
+@[simp] def privacy_policy_privacy_valid_purp_mask_p_typed (__xal_var_m : Int) : Bool :=
   ((decide ((aFxWrap __xal_var_m) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_m) <= (aFxWrap 63))))
 
 /-- Alien type: (m : Int) -> Bool -/
-def exp_privacy_policy_privacy_valid_role_mask_p (__xal_var_m : AVal) : AVal :=
+def privacy_policy_privacy_valid_role_mask_p (__xal_var_m : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_m) (if aTruth (aFxGe __xal_var_m (AVal.int 0)) then (aFxLe __xal_var_m (AVal.int 1073741823)) else AVal.nil))
 
-@[simp] def exp_privacy_policy_privacy_valid_role_mask_p_typed (__xal_var_m : Int) : Bool :=
+@[simp] def privacy_policy_privacy_valid_role_mask_p_typed (__xal_var_m : Int) : Bool :=
   ((decide ((aFxWrap __xal_var_m) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_m) <= (aFxWrap 1073741823))))
 
 /-- Alien type: (vis : Int) -> (viewer_id : Int) -> (owner_id : Int) -> (viewer_roles : Int) -> (req_roles : Int) -> Bool -/
-def exp_privacy_policy_privacy_vis_code_ok (__xal_var_vis : AVal) (__xal_var_viewer_45_id : AVal) (__xal_var_owner_45_id : AVal) (__xal_var_viewer_45_roles : AVal) (__xal_var_req_45_roles : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_viewer_45_id) (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_viewer_45_roles) (aGuard (aIn61 __xal_var_req_45_roles) (if aTruth (aNot (if aTruth (exp_privacy_policy_privacy_valid_role_mask_p __xal_var_viewer_45_roles) then (exp_privacy_policy_privacy_valid_role_mask_p __xal_var_req_45_roles) else AVal.nil)) then AVal.nil else (if aTruth (aFxEq __xal_var_vis (AVal.int 0)) then aTrue else (if aTruth (aFxEq __xal_var_vis (AVal.int 1)) then (exp_privacy_policy_privacy_valid_id_p __xal_var_viewer_45_id) else (if aTruth (aFxEq __xal_var_vis (AVal.int 2)) then (if aTruth (exp_privacy_policy_privacy_valid_id_p __xal_var_viewer_45_id) then (if aTruth (exp_privacy_policy_privacy_valid_id_p __xal_var_owner_45_id) then (aFxEq __xal_var_viewer_45_id __xal_var_owner_45_id) else AVal.nil) else AVal.nil) else (if aTruth (aFxEq __xal_var_vis (AVal.int 3)) then (if aTruth (exp_privacy_policy_privacy_valid_id_p __xal_var_viewer_45_id) then (let __xal_or := (if aTruth (exp_privacy_policy_privacy_valid_id_p __xal_var_owner_45_id) then (aFxEq __xal_var_viewer_45_id __xal_var_owner_45_id) else AVal.nil); if aTruth __xal_or then __xal_or else (if aTruth (aFxGt __xal_var_req_45_roles (AVal.int 0)) then (aFxEq (aFxAnd __xal_var_viewer_45_roles __xal_var_req_45_roles) __xal_var_req_45_roles) else AVal.nil)) else AVal.nil) else (if aTruth (aFxEq __xal_var_vis (AVal.int 4)) then (if aTruth (exp_privacy_policy_privacy_valid_id_p __xal_var_viewer_45_id) then (if aTruth (aFxGt __xal_var_req_45_roles (AVal.int 0)) then (aFxEq (aFxAnd __xal_var_viewer_45_roles __xal_var_req_45_roles) __xal_var_req_45_roles) else AVal.nil) else AVal.nil) else AVal.nil)))))))))))
+def privacy_policy_privacy_vis_code_ok (__xal_var_vis : AVal) (__xal_var_viewer_45_id : AVal) (__xal_var_owner_45_id : AVal) (__xal_var_viewer_45_roles : AVal) (__xal_var_req_45_roles : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_viewer_45_id) (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_viewer_45_roles) (aGuard (aIn61 __xal_var_req_45_roles) (if aTruth (aNot (if aTruth (privacy_policy_privacy_valid_role_mask_p __xal_var_viewer_45_roles) then (privacy_policy_privacy_valid_role_mask_p __xal_var_req_45_roles) else AVal.nil)) then AVal.nil else (if aTruth (aFxEq __xal_var_vis (AVal.int 0)) then aTrue else (if aTruth (aFxEq __xal_var_vis (AVal.int 1)) then (privacy_policy_privacy_valid_id_p __xal_var_viewer_45_id) else (if aTruth (aFxEq __xal_var_vis (AVal.int 2)) then (if aTruth (privacy_policy_privacy_valid_id_p __xal_var_viewer_45_id) then (if aTruth (privacy_policy_privacy_valid_id_p __xal_var_owner_45_id) then (aFxEq __xal_var_viewer_45_id __xal_var_owner_45_id) else AVal.nil) else AVal.nil) else (if aTruth (aFxEq __xal_var_vis (AVal.int 3)) then (if aTruth (privacy_policy_privacy_valid_id_p __xal_var_viewer_45_id) then (let __xal_or := (if aTruth (privacy_policy_privacy_valid_id_p __xal_var_owner_45_id) then (aFxEq __xal_var_viewer_45_id __xal_var_owner_45_id) else AVal.nil); if aTruth __xal_or then __xal_or else (if aTruth (aFxGt __xal_var_req_45_roles (AVal.int 0)) then (aFxEq (aFxAnd __xal_var_viewer_45_roles __xal_var_req_45_roles) __xal_var_req_45_roles) else AVal.nil)) else AVal.nil) else (if aTruth (aFxEq __xal_var_vis (AVal.int 4)) then (if aTruth (privacy_policy_privacy_valid_id_p __xal_var_viewer_45_id) then (if aTruth (aFxGt __xal_var_req_45_roles (AVal.int 0)) then (aFxEq (aFxAnd __xal_var_viewer_45_roles __xal_var_req_45_roles) __xal_var_req_45_roles) else AVal.nil) else AVal.nil) else AVal.nil)))))))))))
 
-def exp_privacy_policy_privacy_vis_code_ok_typed (__xal_var_vis : Int) (__xal_var_viewer_45_id : Int) (__xal_var_owner_45_id : Int) (__xal_var_viewer_45_roles : Int) (__xal_var_req_45_roles : Int) : Bool :=
-  (if _h : (!(if _h : (exp_privacy_policy_privacy_valid_role_mask_p_typed __xal_var_viewer_45_roles) then (exp_privacy_policy_privacy_valid_role_mask_p_typed __xal_var_req_45_roles) else false)) then false else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 0) then true else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 1) then (exp_privacy_policy_privacy_valid_id_p_typed __xal_var_viewer_45_id) else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 2) then (if _h : (exp_privacy_policy_privacy_valid_id_p_typed __xal_var_viewer_45_id) then (if _h : (exp_privacy_policy_privacy_valid_id_p_typed __xal_var_owner_45_id) then (decide ((aFxWrap __xal_var_viewer_45_id) = (aFxWrap __xal_var_owner_45_id))) else false) else false) else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 3) then (if _h : (exp_privacy_policy_privacy_valid_id_p_typed __xal_var_viewer_45_id) then (((exp_privacy_policy_privacy_valid_id_p_typed __xal_var_owner_45_id) && (decide ((aFxWrap __xal_var_viewer_45_id) = (aFxWrap __xal_var_owner_45_id)))) || ((decide ((aFxWrap __xal_var_req_45_roles) > (aFxWrap 0))) && (decide ((aFxWrap (aFxAndInt __xal_var_viewer_45_roles __xal_var_req_45_roles)) = (aFxWrap __xal_var_req_45_roles))))) else false) else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 4) then (((exp_privacy_policy_privacy_valid_id_p_typed __xal_var_viewer_45_id) && (decide ((aFxWrap __xal_var_req_45_roles) > (aFxWrap 0)))) && (decide ((aFxWrap (aFxAndInt __xal_var_viewer_45_roles __xal_var_req_45_roles)) = (aFxWrap __xal_var_req_45_roles)))) else false))))))
+def privacy_policy_privacy_vis_code_ok_typed (__xal_var_vis : Int) (__xal_var_viewer_45_id : Int) (__xal_var_owner_45_id : Int) (__xal_var_viewer_45_roles : Int) (__xal_var_req_45_roles : Int) : Bool :=
+  (if _h : (!(if _h : (privacy_policy_privacy_valid_role_mask_p_typed __xal_var_viewer_45_roles) then (privacy_policy_privacy_valid_role_mask_p_typed __xal_var_req_45_roles) else false)) then false else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 0) then true else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 1) then (privacy_policy_privacy_valid_id_p_typed __xal_var_viewer_45_id) else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 2) then (if _h : (privacy_policy_privacy_valid_id_p_typed __xal_var_viewer_45_id) then (if _h : (privacy_policy_privacy_valid_id_p_typed __xal_var_owner_45_id) then (decide ((aFxWrap __xal_var_viewer_45_id) = (aFxWrap __xal_var_owner_45_id))) else false) else false) else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 3) then (if _h : (privacy_policy_privacy_valid_id_p_typed __xal_var_viewer_45_id) then (((privacy_policy_privacy_valid_id_p_typed __xal_var_owner_45_id) && (decide ((aFxWrap __xal_var_viewer_45_id) = (aFxWrap __xal_var_owner_45_id)))) || ((decide ((aFxWrap __xal_var_req_45_roles) > (aFxWrap 0))) && (decide ((aFxWrap (aFxAndInt __xal_var_viewer_45_roles __xal_var_req_45_roles)) = (aFxWrap __xal_var_req_45_roles))))) else false) else (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 4) then (((privacy_policy_privacy_valid_id_p_typed __xal_var_viewer_45_id) && (decide ((aFxWrap __xal_var_req_45_roles) > (aFxWrap 0)))) && (decide ((aFxWrap (aFxAndInt __xal_var_viewer_45_roles __xal_var_req_45_roles)) = (aFxWrap __xal_var_req_45_roles)))) else false))))))
 
 /-- Alien type: (allowed_purposes : Int) -> (req_purpose : Int) -> Bool -/
-def exp_privacy_policy_privacy_purpose_ok (__xal_var_allowed_45_purposes : AVal) (__xal_var_req_45_purpose : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_allowed_45_purposes) (aGuard (aIn61 __xal_var_req_45_purpose) (if aTruth (exp_privacy_policy_privacy_valid_purp_mask_p __xal_var_allowed_45_purposes) then (if aTruth (exp_privacy_policy_privacy_single_purpose_p __xal_var_req_45_purpose) then (aFxEq (aFxAnd __xal_var_allowed_45_purposes __xal_var_req_45_purpose) __xal_var_req_45_purpose) else AVal.nil) else AVal.nil)))
+def privacy_policy_privacy_purpose_ok (__xal_var_allowed_45_purposes : AVal) (__xal_var_req_45_purpose : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_allowed_45_purposes) (aGuard (aIn61 __xal_var_req_45_purpose) (if aTruth (privacy_policy_privacy_valid_purp_mask_p __xal_var_allowed_45_purposes) then (if aTruth (privacy_policy_privacy_single_purpose_p __xal_var_req_45_purpose) then (aFxEq (aFxAnd __xal_var_allowed_45_purposes __xal_var_req_45_purpose) __xal_var_req_45_purpose) else AVal.nil) else AVal.nil)))
 
-@[simp] def exp_privacy_policy_privacy_purpose_ok_typed (__xal_var_allowed_45_purposes : Int) (__xal_var_req_45_purpose : Int) : Bool :=
-  (if _h : (exp_privacy_policy_privacy_valid_purp_mask_p_typed __xal_var_allowed_45_purposes) then (if _h : (exp_privacy_policy_privacy_single_purpose_p_typed __xal_var_req_45_purpose) then (decide ((aFxWrap (aFxAndInt __xal_var_allowed_45_purposes __xal_var_req_45_purpose)) = (aFxWrap __xal_var_req_45_purpose))) else false) else false)
+@[simp] def privacy_policy_privacy_purpose_ok_typed (__xal_var_allowed_45_purposes : Int) (__xal_var_req_45_purpose : Int) : Bool :=
+  (if _h : (privacy_policy_privacy_valid_purp_mask_p_typed __xal_var_allowed_45_purposes) then (if _h : (privacy_policy_privacy_single_purpose_p_typed __xal_var_req_45_purpose) then (decide ((aFxWrap (aFxAndInt __xal_var_allowed_45_purposes __xal_var_req_45_purpose)) = (aFxWrap __xal_var_req_45_purpose))) else false) else false)
 
 /-- Alien type: (req_consent : Int) -> (consent_mask : Int) -> (req_purpose : Int) -> Bool -/
-def exp_privacy_policy_privacy_consent_ok (__xal_var_req_45_consent : AVal) (__xal_var_consent_45_mask : AVal) (__xal_var_req_45_purpose : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_req_45_consent) (aGuard (aIn61 __xal_var_consent_45_mask) (aGuard (aIn61 __xal_var_req_45_purpose) (if aTruth (aNot (if aTruth (exp_privacy_policy_privacy_single_purpose_p __xal_var_req_45_purpose) then (if aTruth (exp_privacy_policy_privacy_valid_purp_mask_p __xal_var_consent_45_mask) then (let __xal_or := (aFxEq __xal_var_req_45_consent (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_req_45_consent (AVal.int 1))) else AVal.nil) else AVal.nil)) then AVal.nil else (if aTruth (let __xal_or := (aFxEq __xal_var_req_45_consent (AVal.int 0)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_req_45_purpose (AVal.int 1)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_req_45_purpose (AVal.int 32)))) then aTrue else (aFxEq (aFxAnd __xal_var_consent_45_mask __xal_var_req_45_purpose) __xal_var_req_45_purpose))))))
+def privacy_policy_privacy_consent_ok (__xal_var_req_45_consent : AVal) (__xal_var_consent_45_mask : AVal) (__xal_var_req_45_purpose : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_req_45_consent) (aGuard (aIn61 __xal_var_consent_45_mask) (aGuard (aIn61 __xal_var_req_45_purpose) (if aTruth (aNot (if aTruth (privacy_policy_privacy_single_purpose_p __xal_var_req_45_purpose) then (if aTruth (privacy_policy_privacy_valid_purp_mask_p __xal_var_consent_45_mask) then (let __xal_or := (aFxEq __xal_var_req_45_consent (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_req_45_consent (AVal.int 1))) else AVal.nil) else AVal.nil)) then AVal.nil else (if aTruth (let __xal_or := (aFxEq __xal_var_req_45_consent (AVal.int 0)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_req_45_purpose (AVal.int 1)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_req_45_purpose (AVal.int 32)))) then aTrue else (aFxEq (aFxAnd __xal_var_consent_45_mask __xal_var_req_45_purpose) __xal_var_req_45_purpose))))))
 
-def exp_privacy_policy_privacy_consent_ok_typed (__xal_var_req_45_consent : Int) (__xal_var_consent_45_mask : Int) (__xal_var_req_45_purpose : Int) : Bool :=
-  (if _h : (!(if _h : (exp_privacy_policy_privacy_single_purpose_p_typed __xal_var_req_45_purpose) then (if _h : (exp_privacy_policy_privacy_valid_purp_mask_p_typed __xal_var_consent_45_mask) then ((decide ((aFxWrap __xal_var_req_45_consent) = (aFxWrap 0))) || (decide ((aFxWrap __xal_var_req_45_consent) = (aFxWrap 1)))) else false) else false)) then false else (if _h : (((decide ((aFxWrap __xal_var_req_45_consent) = (aFxWrap 0))) || (decide ((aFxWrap __xal_var_req_45_purpose) = (aFxWrap 1)))) || (decide ((aFxWrap __xal_var_req_45_purpose) = (aFxWrap 32)))) then true else (decide ((aFxWrap (aFxAndInt __xal_var_consent_45_mask __xal_var_req_45_purpose)) = (aFxWrap __xal_var_req_45_purpose)))))
+def privacy_policy_privacy_consent_ok_typed (__xal_var_req_45_consent : Int) (__xal_var_consent_45_mask : Int) (__xal_var_req_45_purpose : Int) : Bool :=
+  (if _h : (!(if _h : (privacy_policy_privacy_single_purpose_p_typed __xal_var_req_45_purpose) then (if _h : (privacy_policy_privacy_valid_purp_mask_p_typed __xal_var_consent_45_mask) then ((decide ((aFxWrap __xal_var_req_45_consent) = (aFxWrap 0))) || (decide ((aFxWrap __xal_var_req_45_consent) = (aFxWrap 1)))) else false) else false)) then false else (if _h : (((decide ((aFxWrap __xal_var_req_45_consent) = (aFxWrap 0))) || (decide ((aFxWrap __xal_var_req_45_purpose) = (aFxWrap 1)))) || (decide ((aFxWrap __xal_var_req_45_purpose) = (aFxWrap 32)))) then true else (decide ((aFxWrap (aFxAndInt __xal_var_consent_45_mask __xal_var_req_45_purpose)) = (aFxWrap __xal_var_req_45_purpose)))))
 
 /-- Alien type: (vis : Int) -> (allowed_purposes : Int) -> (req_roles : Int) -> (req_consent : Int) -> (viewer_id : Int) -> (owner_id : Int) -> (viewer_roles : Int) -> (req_purpose : Int) -> (subject_consent_mask : Int) -> Bool -/
-def exp_privacy_policy_privacy_field_allowed_core (__xal_var_vis : AVal) (__xal_var_allowed_45_purposes : AVal) (__xal_var_req_45_roles : AVal) (__xal_var_req_45_consent : AVal) (__xal_var_viewer_45_id : AVal) (__xal_var_owner_45_id : AVal) (__xal_var_viewer_45_roles : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_allowed_45_purposes) (aGuard (aIn61 __xal_var_req_45_roles) (aGuard (aIn61 __xal_var_req_45_consent) (aGuard (aIn61 __xal_var_viewer_45_id) (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_viewer_45_roles) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (if aTruth (exp_privacy_policy_privacy_vis_code_ok __xal_var_vis __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_roles) then (if aTruth (exp_privacy_policy_privacy_purpose_ok __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (exp_privacy_policy_privacy_consent_ok __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else AVal.nil) else AVal.nil))))))))))
+def privacy_policy_privacy_field_allowed_core (__xal_var_vis : AVal) (__xal_var_allowed_45_purposes : AVal) (__xal_var_req_45_roles : AVal) (__xal_var_req_45_consent : AVal) (__xal_var_viewer_45_id : AVal) (__xal_var_owner_45_id : AVal) (__xal_var_viewer_45_roles : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_allowed_45_purposes) (aGuard (aIn61 __xal_var_req_45_roles) (aGuard (aIn61 __xal_var_req_45_consent) (aGuard (aIn61 __xal_var_viewer_45_id) (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_viewer_45_roles) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (if aTruth (privacy_policy_privacy_vis_code_ok __xal_var_vis __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_roles) then (if aTruth (privacy_policy_privacy_purpose_ok __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (privacy_policy_privacy_consent_ok __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else AVal.nil) else AVal.nil))))))))))
 
-@[simp] def exp_privacy_policy_privacy_field_allowed_core_typed (__xal_var_vis : Int) (__xal_var_allowed_45_purposes : Int) (__xal_var_req_45_roles : Int) (__xal_var_req_45_consent : Int) (__xal_var_viewer_45_id : Int) (__xal_var_owner_45_id : Int) (__xal_var_viewer_45_roles : Int) (__xal_var_req_45_purpose : Int) (__xal_var_subject_45_consent_45_mask : Int) : Bool :=
-  (if _h : (exp_privacy_policy_privacy_vis_code_ok_typed __xal_var_vis __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_roles) then (if _h : (exp_privacy_policy_privacy_purpose_ok_typed __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (exp_privacy_policy_privacy_consent_ok_typed __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else false) else false)
-
-/-- Alien type: (vis : Int) -> (allowed_purposes : Int) -> (req_consent : Int) -> (req_purpose : Int) -> (subject_consent_mask : Int) -> Bool -/
-def exp_privacy_policy_privacy_public_sink_allowed_core (__xal_var_vis : AVal) (__xal_var_allowed_45_purposes : AVal) (__xal_var_req_45_consent : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_allowed_45_purposes) (aGuard (aIn61 __xal_var_req_45_consent) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (if aTruth (aFxEq __xal_var_vis (AVal.int 0)) then (if aTruth (exp_privacy_policy_privacy_purpose_ok __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (exp_privacy_policy_privacy_consent_ok __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else AVal.nil) else AVal.nil))))))
-
-@[simp] def exp_privacy_policy_privacy_public_sink_allowed_core_typed (__xal_var_vis : Int) (__xal_var_allowed_45_purposes : Int) (__xal_var_req_45_consent : Int) (__xal_var_req_45_purpose : Int) (__xal_var_subject_45_consent_45_mask : Int) : Bool :=
-  (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 0) then (if _h : (exp_privacy_policy_privacy_purpose_ok_typed __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (exp_privacy_policy_privacy_consent_ok_typed __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else false) else false)
+@[simp] def privacy_policy_privacy_field_allowed_core_typed (__xal_var_vis : Int) (__xal_var_allowed_45_purposes : Int) (__xal_var_req_45_roles : Int) (__xal_var_req_45_consent : Int) (__xal_var_viewer_45_id : Int) (__xal_var_owner_45_id : Int) (__xal_var_viewer_45_roles : Int) (__xal_var_req_45_purpose : Int) (__xal_var_subject_45_consent_45_mask : Int) : Bool :=
+  (if _h : (privacy_policy_privacy_vis_code_ok_typed __xal_var_vis __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_roles) then (if _h : (privacy_policy_privacy_purpose_ok_typed __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (privacy_policy_privacy_consent_ok_typed __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else false) else false)
 
 /-- Alien type: (vis : Int) -> (allowed_purposes : Int) -> (req_consent : Int) -> (req_purpose : Int) -> (subject_consent_mask : Int) -> Bool -/
-def exp_privacy_policy_privacy_shared_export_allowed_core (__xal_var_vis : AVal) (__xal_var_allowed_45_purposes : AVal) (__xal_var_req_45_consent : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_allowed_45_purposes) (aGuard (aIn61 __xal_var_req_45_consent) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (if aTruth (let __xal_or := (aFxEq __xal_var_vis (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_vis (AVal.int 1))) then (if aTruth (exp_privacy_policy_privacy_purpose_ok __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (exp_privacy_policy_privacy_consent_ok __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else AVal.nil) else AVal.nil))))))
+def privacy_policy_privacy_public_sink_allowed_core (__xal_var_vis : AVal) (__xal_var_allowed_45_purposes : AVal) (__xal_var_req_45_consent : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_allowed_45_purposes) (aGuard (aIn61 __xal_var_req_45_consent) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (if aTruth (aFxEq __xal_var_vis (AVal.int 0)) then (if aTruth (privacy_policy_privacy_purpose_ok __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (privacy_policy_privacy_consent_ok __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else AVal.nil) else AVal.nil))))))
 
-@[simp] def exp_privacy_policy_privacy_shared_export_allowed_core_typed (__xal_var_vis : Int) (__xal_var_allowed_45_purposes : Int) (__xal_var_req_45_consent : Int) (__xal_var_req_45_purpose : Int) (__xal_var_subject_45_consent_45_mask : Int) : Bool :=
-  (if _h : ((decide ((aFxWrap __xal_var_vis) = (aFxWrap 0))) || (decide ((aFxWrap __xal_var_vis) = (aFxWrap 1)))) then (if _h : (exp_privacy_policy_privacy_purpose_ok_typed __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (exp_privacy_policy_privacy_consent_ok_typed __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else false) else false)
+@[simp] def privacy_policy_privacy_public_sink_allowed_core_typed (__xal_var_vis : Int) (__xal_var_allowed_45_purposes : Int) (__xal_var_req_45_consent : Int) (__xal_var_req_45_purpose : Int) (__xal_var_subject_45_consent_45_mask : Int) : Bool :=
+  (if _h : (aFxWrap __xal_var_vis) = (aFxWrap 0) then (if _h : (privacy_policy_privacy_purpose_ok_typed __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (privacy_policy_privacy_consent_ok_typed __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else false) else false)
+
+/-- Alien type: (vis : Int) -> (allowed_purposes : Int) -> (req_consent : Int) -> (req_purpose : Int) -> (subject_consent_mask : Int) -> Bool -/
+def privacy_policy_privacy_shared_export_allowed_core (__xal_var_vis : AVal) (__xal_var_allowed_45_purposes : AVal) (__xal_var_req_45_consent : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_vis) (aGuard (aIn61 __xal_var_allowed_45_purposes) (aGuard (aIn61 __xal_var_req_45_consent) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (if aTruth (let __xal_or := (aFxEq __xal_var_vis (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_vis (AVal.int 1))) then (if aTruth (privacy_policy_privacy_purpose_ok __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (privacy_policy_privacy_consent_ok __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else AVal.nil) else AVal.nil))))))
+
+@[simp] def privacy_policy_privacy_shared_export_allowed_core_typed (__xal_var_vis : Int) (__xal_var_allowed_45_purposes : Int) (__xal_var_req_45_consent : Int) (__xal_var_req_45_purpose : Int) (__xal_var_subject_45_consent_45_mask : Int) : Bool :=
+  (if _h : ((decide ((aFxWrap __xal_var_vis) = (aFxWrap 0))) || (decide ((aFxWrap __xal_var_vis) = (aFxWrap 1)))) then (if _h : (privacy_policy_privacy_purpose_ok_typed __xal_var_allowed_45_purposes __xal_var_req_45_purpose) then (privacy_policy_privacy_consent_ok_typed __xal_var_req_45_consent __xal_var_subject_45_consent_45_mask __xal_var_req_45_purpose) else false) else false)
 
 mutual
 /-- Alien type: (rules_enc : List AVal) -> (k : List UInt8) -> (viewer_id : Int) -> (owner_id : Int) -> (viewer_roles : Int) -> (req_purpose : Int) -> (subject_consent_mask : Int) -> Bool -/
-def exp_privacy_policy_rule_enc_allows_key (fuel : Nat) (__xal_var_rules_45_enc : AVal) (__xal_var_k : AVal) (__xal_var_viewer_45_id : AVal) (__xal_var_owner_45_id : AVal) (__xal_var_viewer_45_roles : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
+def privacy_policy_rule_enc_allows_key (fuel : Nat) (__xal_var_rules_45_enc : AVal) (__xal_var_k : AVal) (__xal_var_viewer_45_id : AVal) (__xal_var_owner_45_id : AVal) (__xal_var_viewer_45_roles : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
   match fuel with
   | 0 => AVal.nil
   | fuel + 1 =>
-    (aGuardTy (aIsList __xal_var_rules_45_enc) __xal_var_rules_45_enc (aGuardTy (aIsStr __xal_var_k) __xal_var_k (aGuard (aIn61 __xal_var_viewer_45_id) (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_viewer_45_roles) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (if aTruth (aNull __xal_var_rules_45_enc) then AVal.nil else (let __xal_var_r := (aCar __xal_var_rules_45_enc); (let __xal_var_rname := (aCar __xal_var_r); (let __xal_var_d1 := (aCdr __xal_var_r); (let __xal_var_d2 := (aCdr __xal_var_d1); (let __xal_var_d3 := (aCdr __xal_var_d2); (if aTruth (aEqual __xal_var_rname __xal_var_k) then (exp_privacy_policy_privacy_field_allowed_core (aCar __xal_var_d1) (aCar __xal_var_d2) (aCar __xal_var_d3) (aCdr __xal_var_d3) __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_purpose __xal_var_subject_45_consent_45_mask) else (exp_privacy_policy_rule_enc_allows_key fuel (aCdr __xal_var_rules_45_enc) __xal_var_k __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_purpose __xal_var_subject_45_consent_45_mask)))))))))))))))
+    (aGuardTy (aIsList __xal_var_rules_45_enc) __xal_var_rules_45_enc (aGuardTy (aIsStr __xal_var_k) __xal_var_k (aGuard (aIn61 __xal_var_viewer_45_id) (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_viewer_45_roles) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (if aTruth (aNull __xal_var_rules_45_enc) then AVal.nil else (let __xal_var_r := (aCar __xal_var_rules_45_enc); (let __xal_var_rname := (aCar __xal_var_r); (let __xal_var_d1 := (aCdr __xal_var_r); (let __xal_var_d2 := (aCdr __xal_var_d1); (let __xal_var_d3 := (aCdr __xal_var_d2); (if aTruth (aEqual __xal_var_rname __xal_var_k) then (privacy_policy_privacy_field_allowed_core (aCar __xal_var_d1) (aCar __xal_var_d2) (aCar __xal_var_d3) (aCdr __xal_var_d3) __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_purpose __xal_var_subject_45_consent_45_mask) else (privacy_policy_rule_enc_allows_key fuel (aCdr __xal_var_rules_45_enc) __xal_var_k __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_purpose __xal_var_subject_45_consent_45_mask)))))))))))))))
 
 /-- Alien type: (rules_enc : List AVal) -> (pairs : List AVal) -> (viewer_id : Int) -> (owner_id : Int) -> (viewer_roles : Int) -> (req_purpose : Int) -> (subject_consent_mask : Int) -> List AVal -/
-def exp_privacy_policy_privacy_filter_field_pairs (fuel : Nat) (__xal_var_rules_45_enc : AVal) (__xal_var_pairs : AVal) (__xal_var_viewer_45_id : AVal) (__xal_var_owner_45_id : AVal) (__xal_var_viewer_45_roles : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
+def privacy_policy_privacy_filter_field_pairs (fuel : Nat) (__xal_var_rules_45_enc : AVal) (__xal_var_pairs : AVal) (__xal_var_viewer_45_id : AVal) (__xal_var_owner_45_id : AVal) (__xal_var_viewer_45_roles : AVal) (__xal_var_req_45_purpose : AVal) (__xal_var_subject_45_consent_45_mask : AVal) : AVal :=
   match fuel with
   | 0 => AVal.nil
   | fuel + 1 =>
-    (aGuardTy (aIsList __xal_var_rules_45_enc) __xal_var_rules_45_enc (aGuardTy (aIsList __xal_var_pairs) __xal_var_pairs (aGuard (aIn61 __xal_var_viewer_45_id) (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_viewer_45_roles) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (let __xal_ret := (if aTruth (aNull __xal_var_pairs) then AVal.nil else (let __xal_var_kv := (aCar __xal_var_pairs); (let __xal_var_rest := (exp_privacy_policy_privacy_filter_field_pairs fuel __xal_var_rules_45_enc (aCdr __xal_var_pairs) __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_purpose __xal_var_subject_45_consent_45_mask); (if aTruth (exp_privacy_policy_rule_enc_allows_key fuel __xal_var_rules_45_enc (aCar __xal_var_kv) __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_purpose __xal_var_subject_45_consent_45_mask) then (aCons __xal_var_kv __xal_var_rest) else __xal_var_rest)))); (aGuardTy (aIsList __xal_ret) __xal_ret __xal_ret)))))))))
+    (aGuardTy (aIsList __xal_var_rules_45_enc) __xal_var_rules_45_enc (aGuardTy (aIsList __xal_var_pairs) __xal_var_pairs (aGuard (aIn61 __xal_var_viewer_45_id) (aGuard (aIn61 __xal_var_owner_45_id) (aGuard (aIn61 __xal_var_viewer_45_roles) (aGuard (aIn61 __xal_var_req_45_purpose) (aGuard (aIn61 __xal_var_subject_45_consent_45_mask) (let __xal_ret := (if aTruth (aNull __xal_var_pairs) then AVal.nil else (let __xal_var_kv := (aCar __xal_var_pairs); (let __xal_var_rest := (privacy_policy_privacy_filter_field_pairs fuel __xal_var_rules_45_enc (aCdr __xal_var_pairs) __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_purpose __xal_var_subject_45_consent_45_mask); (if aTruth (privacy_policy_rule_enc_allows_key fuel __xal_var_rules_45_enc (aCar __xal_var_kv) __xal_var_viewer_45_id __xal_var_owner_45_id __xal_var_viewer_45_roles __xal_var_req_45_purpose __xal_var_subject_45_consent_45_mask) then (aCons __xal_var_kv __xal_var_rest) else __xal_var_rest)))); (aGuardTy (aIsList __xal_ret) __xal_ret __xal_ret)))))))))
 
 end
 

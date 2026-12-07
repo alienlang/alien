@@ -1,12 +1,12 @@
 ;;; examples/ml/guide/guide_06_cuda_gpu.aln -- Portable CPU/CUDA runtime, rt-info & with-ml-epoch
 
-(import exp.str :as strx)
-(import exp.ml.tensor :as ten)
-(import exp.ml.gpu_fe :as gpu)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import str :as strx)
+(import ml.tensor :as ten)
+(import ml.gpu_fe :as gpu)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; Unwraps an (ok . val) pair or fails with a contextual error.
 (def unwrap (label res)

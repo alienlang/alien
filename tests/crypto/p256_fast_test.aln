@@ -1,4 +1,4 @@
-;;; tests/crypto/p256_fast_test.aln -- Conformance and differential suite for exp.crypto_p256
+;;; tests/crypto/p256_fast_test.aln -- Conformance and differential suite for crypto_p256
 ;;;
 ;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
 ;;; Checks RFC 6979 A.2.5 P-256/SHA-256 vectors, every precomputed comb and verification table entry
@@ -7,8 +7,8 @@
 ;;; r/s = 0 or N rejections, infinity, off-curve and malformed SEC1 keys), and the public limb API
 ;;; (p256-fe-*, p256-scalar-*, including the constant-time safegcd inverses) against exact BigInt references.
 
-(import exp.crypto :as c)
-(import exp.crypto_p256 :as p)
+(import crypto :as c)
+(import crypto_p256 :as p)
 (import result :as res)
 
 ;; Tally of checks executed and failure messages (newest first).

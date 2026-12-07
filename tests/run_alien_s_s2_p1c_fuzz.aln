@@ -10,8 +10,8 @@
 ;;; transcript (parameters, result, data hash or trap marker) must equal gcc -O2 and gcc -O2 -fsanitize=undefined
 ;;; oracles byte for byte. S2P1C_MUTANT applies one named compiler mutation (mutation-score mode: the run must FAIL).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def- env-or ((name str) (fallback str)) -> str !exec

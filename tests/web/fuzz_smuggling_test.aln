@@ -1,5 +1,5 @@
 ;;; tests/web/fuzz_smuggling_test.aln -- Live TCP HTTP/1.1 smuggling/parser stress & ALNR v1 binary frame fuzzer
-;;; Drives exp.web.server and exp.web.rpc_net over real loopback sockets with hand-built hostile wire bytes:
+;;; Drives web.server and web.rpc_net over real loopback sockets with hand-built hostile wire bytes:
 ;;; CL/TE desync, duplicate/negative/hex/overflow Content-Length, obs-fold, bare LF, CTL/DEL bytes, Host and
 ;;; Authorization duplication, Expect handling, dot-segment paths, 1-byte trickle writes, 413/414/417/431/505
 ;;; limits, and ALNR wrong magic/version/oversize/even-stream/PING/GOAWAY/mid-frame EOF. Ends with liveness checks.
@@ -9,12 +9,12 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.web.types :as wt)
-(import exp.web.router :as wr)
-(import exp.web.aln_rpc :as alnr)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.server :as srv)
-(import exp.web.rpc_net :as rnet)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.server :as srv)
+(import web.rpc_net :as rnet)
 
 ;; Fail loudly with the failing probe label.
 (def- chk ((label str) (ok bool)) -> bool
@@ -80,7 +80,7 @@
   (if (fx<= n 0) (strbuf-to-str sb) (many-hdrs (fx- n 1) (strbuf-push-str! sb (cat "X-H" (str n) ": v\r\n")))))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Live HTTP/1.1 smuggling corpus against exp.web.server
+;; 1. Live HTTP/1.1 smuggling corpus against web.server
 ;; ---------------------------------------------------------------------------
 
 ;; Router-backed handler: /hi/:name greets, /echo/* echoes path and body, everything else 404/405.
@@ -257,7 +257,7 @@
             (chk "w5-s1-status-1000-rejected-500" (fx= (status-of r1000) 500)))))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Live ALNR v1 binary frame fuzzer against exp.web.rpc_net
+;; 2. Live ALNR v1 binary frame fuzzer against web.rpc_net
 ;; ---------------------------------------------------------------------------
 
 ;; Encode an unsigned 16-bit little-endian value.

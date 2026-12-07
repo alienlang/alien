@@ -2,15 +2,15 @@
 ;;; Run with: build/alien --lib-dir lib --file tests/db/run_db_tests.aln --run main
 
 (import result :as res)
-(import exp.testkit :as tk)
-(import exp.db.types :as dbt)
-(import exp.db.btree :as bt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.db.chaos_disk :as cd)
-(import exp.db.sql_render :as sr)
-(import exp.db.dsl :as dsl)
-(import exp.db.storage :as stor)
+(import testkit :as tk)
+(import db.types :as dbt)
+(import db.btree :as bt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.chaos_disk :as cd)
+(import db.sql_render :as sr)
+(import db.dsl :as dsl)
+(import db.storage :as stor)
 (import acr_crdt :as crdt)
 
 (dsl/deftable Account

@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Deterministic state-machine property checks for the browser demo's pure kernel and shell.
 
-(import exp.json :as json)
-(import exp.str :as s)
+(import json :as json)
+(import str :as s)
 (import os_kernel :as k)
 (import os_shell :as shell)
 (import os_snapshot :as wire)

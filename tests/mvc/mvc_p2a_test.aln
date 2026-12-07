@@ -9,19 +9,19 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.mvc.core :as core)
-(import exp.mvc.changeset :as chg)
-(import exp.mvc.schema :as schema)
-(import exp.mvc.migrate :as mig)
-(import exp.mvc.model :as mdl)
-(import exp.mvc.rowpack :as rpk)
-(import exp.mvc.job :as job)
-(import exp.mvc.app :as app)
-(import exp.mvc.router :as router)
-(import exp.mvc.types :as mvc)
-(import exp.web.proxy :as proxy)
+(import db.types :as dbt)
+(import db.store :as st)
+(import mvc.core :as core)
+(import mvc.changeset :as chg)
+(import mvc.schema :as schema)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.rowpack :as rpk)
+(import mvc.job :as job)
+(import mvc.app :as app)
+(import mvc.router :as router)
+(import mvc.types :as mvc)
+(import web.proxy :as proxy)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Test Models & Migrations
@@ -902,7 +902,7 @@
       (chk "r2-stop-clean" _stop))))
 
 ;; ---------------------------------------------------------------------------
-;; 6b. Audit: hostile packed read replies (exp.mvc.rowpack and the packed typed decoders)
+;; 6b. Audit: hostile packed read replies (mvc.rowpack and the packed typed decoders)
 ;; ---------------------------------------------------------------------------
 
 ;; True iff e is RepoErrInternal (the packed decoders' verdict on malformed reply framing).

@@ -10,15 +10,15 @@
 ;;; Run from repo root on GPU 1 inside flock:
 ;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_cr10_bf16_pure_fusion.aln --bin /tmp/b && /tmp/b --call main
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.recsys :as rec)
-(import exp.ml.exec_rt :as xr)
-(import exp.ml.bf16_lower :as bl)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.recsys :as rec)
+(import ml.exec_rt :as xr)
+(import ml.bf16_lower :as bl)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the benchmark with a descriptive label.
 (def- check ((label str) (pass bool)) -> bool

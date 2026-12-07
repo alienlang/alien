@@ -5,8 +5,8 @@
 ;;;   ./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln
 ;;;   ./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check
 
-(import exp.sjson :as j)
-(import exp.sh :as sh)
+(import sjson :as j)
+(import sh :as sh)
 
 (def- mget (m k) (if (and (mapp m) (has m k)) (get m k) nil))
 

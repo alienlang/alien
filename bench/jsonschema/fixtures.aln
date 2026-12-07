@@ -7,8 +7,8 @@
 ;;; multiples of 0.25 below 10^6, strings are ASCII without escapes, so every comparator prints identical canonical
 ;;; JSON.
 
-(import exp.jsonpath :as jp)
-(import exp.sh :as sh)
+(import jsonpath :as jp)
+(import sh :as sh)
 (import result :as res)
 
 ;; Next state of a 31-bit linear congruential generator.

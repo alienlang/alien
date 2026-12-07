@@ -1,4 +1,4 @@
-;;; tests/ml/m12_opt8_fused_autograd_test.aln -- Fused CPU backward hints in exp.ml.autograd (ML-OPT8)
+;;; tests/ml/m12_opt8_fused_autograd_test.aln -- Fused CPU backward hints in ml.autograd (ML-OPT8)
 ;;; Checks that reverse-mode AD annotates the cotangents of every CpuFusion-annotated f32 composite
 ;;; (rmsnorm, layernorm, softmax, swiglu, rope, causal and decode SDPA, cross-entropy) with its
 ;;; CPU_*_BWD verb, and that the flattened rank-2-weight matmul VJP is exact. For each case it compares
@@ -10,17 +10,17 @@
 ;;; Run from repo root:
 ;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/m12_opt8_fused_autograd_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.num :as num)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, data generation and pure helpers

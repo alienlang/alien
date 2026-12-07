@@ -12,9 +12,9 @@
 ;;; Run from the repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_bp_bug20_recsys_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Reports a failing assertion and aborts the test run.
 (def- check ((label str) (ok bool)) -> bool

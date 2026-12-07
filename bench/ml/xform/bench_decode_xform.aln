@@ -26,11 +26,11 @@
 ;;;   out-dir (optional, "-" = none) receives alien_prefill.f32 / alien_decode.f32 / result.json;
 ;;;   the last argument selects the GEMM layout policy (default tune).
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.bin_codec :as bc)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.bin_codec :as bc)
 
 ;; Prompt length shared with the PyTorch reference (prefill rows).
 (def- prompt-len () -> i64 8)

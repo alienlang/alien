@@ -5,7 +5,7 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_linear :as lin)
-(import exp.str :as s)
+(import str :as s)
 
 ;; Fail the fixture at the first broken protocol invariant.
 (def- check ((label str) (ok bool)) -> bool

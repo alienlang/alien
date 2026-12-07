@@ -1,7 +1,7 @@
 ;; regress: modes=o1,noa64
 ;; Neon-3 R73 HIGH-1 regression: 1-slot vector boxed S-exp walker under `--strict-types`:
 ;; - Bind-and-retest narrowing (`(let ((r (cdr e))) (if (pairp r) ...))`) compiles and runs cleanly under `--strict-types`
-;;   at both -O1 and -O2 (the pattern used by `exp.db.sql_render/render-check-sexp` and `exp.db.sql_compat/chk-eval`).
+;;   at both -O1 and -O2 (the pattern used by `db.sql_render/render-check-sexp` and `db.sql_compat/chk-eval`).
 ;; - Chained un-bound `(cdr (cdr e))` on an opaque rigid derived element is rejected under `--strict-types` (keeping
 ;;   rigid container elements opaque) while still compiling in default gradual mode.
 

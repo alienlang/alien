@@ -1,0 +1,113 @@
+;;; Regressions for exact-zero contours and scale-safe closed-mesh processing.
+(import geom3d_core :as g)
+(import geom3d_cube :as cube)
+(import geom3d_mesh :as p)
+(import geom3d_orient :as o)
+(import geom3d_sdf :as s)
+(import mesh :as m)
+(import result :as r)
+
+;; The third incident face at a zero node must participate in fan-root selection.
+(def review-corner () -> bool
+  (let* ((body (s/SdfTranslate (g/make-point3 0.0 0.5 0.0) (s/SdfBox (g/make-point3 1.5 1.0 1.5))))
+         (tube (s/SdfTranslate (g/make-point3 0.0 1.0 0.0) (s/SdfBox (g/make-point3 0.5 1.0 0.5))))
+         (notch (s/SdfTranslate (g/make-point3 0.0 0.0 1.0) (s/SdfBox (g/make-point3 0.5 0.5 1.0))))
+         (f (s/SdfSubtract body (s/SdfUnion tube notch))) (l (g/geom3d-default-limits)))
+    (match (s/geom3d-marching-cubes f (g/make-point3 -2.0 -2.0 -2.0) (g/make-point3 2.0 3.0 3.0) 5 6 6 l)
+      ((r/Err e) (error e))
+      ((r/Ok mesh)
+       (match (p/geom3d-mesh-props mesh l) ((r/Err e) (error e)) ((r/Ok props) (= (p/meshprops-euler props) 0)))))))
+
+;; Compare both compact buffers, so success cannot hide an orphan or a changed surface.
+(def- same-mesh? ((actual (r/Result m/Mesh str)) (reference m/Mesh)) -> bool
+  (match actual
+    ((r/Err e) (error e))
+    ((r/Ok mesh) (and (equal (m/mesh-positions mesh) (m/mesh-positions reference))
+                      (equal (m/mesh-tris mesh) (m/mesh-tris reference))))))
+;; A point-size sampled cavity neither consumes a vertex slot nor opens the outer box.
+(def review-orphan () -> bool
+  (let* ((lo (g/make-point3 -3.0 -3.0 -3.0)) (hi (g/make-point3 3.0 3.0 3.0))
+         (l (g/geom3d-default-limits)) (box (s/SdfBox (g/make-point3 2.0 2.0 2.0)))
+         (cavity (s/SdfTranslate (g/make-point3 0.1 0.0 0.0) (s/SdfSphere 0.1))) (f (s/SdfSubtract box cavity)))
+    (match (s/geom3d-marching-cubes box lo hi 7 7 7 l)
+      ((r/Err e) (error e))
+      ((r/Ok reference)
+       (let ((cap (g/make-geom3dlimits (m/mesh-vertex-count reference) 1000 1000 10000)))
+         (and (same-mesh? (s/geom3d-marching-cubes f lo hi 7 7 7 l) reference)
+              (same-mesh? (s/geom3d-marching-cubes f lo hi 7 7 7 cap) reference)))))))
+
+;; Normals are representable at this scale, but products of their lengths are not.
+(def- tiny () -> m/Mesh
+  (m/mesh-icosphere 0.0 0.0 0.0 1.0e-85 1))
+;; Check directed twins and vertex links after processing a tiny, positive-volume mesh.
+(def- tiny-output? ((out m/Mesh) (faces i64) (l g/Geom3dLimits)) -> bool
+  (and (fx= (m/mesh-tri-count out) faces)
+       (match (p/geom3d-mesh-props out l)
+         ((r/Err e) (error e)) ((r/Ok props) (and (= (p/meshprops-euler props) 2) (f64> (p/meshprops-volume props) 0.0))))))
+;; The Taubin winding check must not flatten valid faces in its comparison arithmetic.
+(def review-tiny-taubin () -> bool
+  (let ((l (g/geom3d-default-limits)))
+    (match (p/geom3d-taubin-smooth (tiny) 0.5 -0.53 1 l)
+      ((r/Err e) (error e)) ((r/Ok out) (tiny-output? out 80 l)))))
+;; QEM must still find legal collapses when the normal dot product needs scaling.
+(def review-tiny-qem () -> bool
+  (let ((l (g/geom3d-default-limits)))
+    (match (p/geom3d-qem-decimate (tiny) 20 l)
+      ((r/Err e) (error e)) ((r/Ok out) (tiny-output? out 20 l)))))
+
+;; Compare normalized enclosed volume against an unshifted decimation of the same sphere.
+(def- decimated-ratio ((offset f64)) -> f64
+  (let* ((l (g/geom3d-default-limits)) (m0 (m/mesh-icosphere offset offset offset 1.0 2)))
+    (match (p/geom3d-mesh-props m0 l)
+      ((r/Err e) (error e))
+      ((r/Ok initial)
+       (match (p/geom3d-qem-decimate m0 64 l)
+         ((r/Err e) (error e))
+         ((r/Ok out)
+          (match (p/geom3d-mesh-props out l)
+            ((r/Err e) (error e))
+            ((r/Ok final) (f64/ (p/meshprops-volume final) (p/meshprops-volume initial))))))))))
+;; Large offsets must not dominate QEM's squared residuals.
+(def review-qem-offset () -> bool
+  (let* ((a (decimated-ratio 0.0)) (b (decimated-ratio 1.0e11)))
+    (if (f64< (g/absf (f64- a b)) 0.015) t (error (cat "QEM volume ratios " (str a) " vs " (str b))))))
+
+;; Sphere centered on the y=lo face of an interior z-plane to exercise the y=0 boundary check.
+(def- yface-sdf ((pt g/Point3)) -> f64
+  (let ((x (g/point3-x pt)) (y (f64+ (g/point3-y pt) 1.0)) (z (g/point3-z pt)))
+    (f64- (f64sqrt (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))) 0.3)))
+
+;; Negative samples on the y=lo face of interior z-planes must fail with the boundary error.
+(def review-cube-yface () -> bool
+  (let ((lo (g/make-point3 -1.0 -1.0 -1.0)) (hi (g/make-point3 1.0 1.0 1.0)) (l (g/geom3d-default-limits)))
+    (match (cube/extract yface-sdf 1 lo hi 5 5 5 l)
+      ((r/Ok _) (error "expected boundary rejection on y=lo face"))
+      ((r/Err e) (if (equal e "geom3d: SDF crosses the grid boundary") t (error e))))))
+
+;; Exported low-level index/sample helpers must validate indices, lengths, finiteness, and boundaries cleanly.
+(def review-validated-exports () -> bool
+  (let* ((lo (g/make-point3 -1.0 -1.0 -1.0)) (hi (g/make-point3 1.0 1.0 1.0)) (l (g/geom3d-default-limits))
+         (g0 (cube/grid-prepare lo hi 3 3 3 1 l))
+         (pts (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)))
+         (pts-nan (f64-vec-from-list (list (f64/ 0.0 0.0) 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)))
+         (big (* 1000000000000 1000000000000)))
+    (if (null g0) (error "grid-prepare failed")
+      (and (match (o/sign3-at pts 0 1 2 3) ((r/Ok v) (= v 1)) ((r/Err _) nil))
+           (match (o/sign3-at pts 0 1 2 99) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/sign3-at pts -1 1 2 3) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/sign3-at pts big 1 2 3) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/sign3-at pts-nan 0 1 2 3) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/collinear-at? pts 0 1 2) ((r/Ok b) (not b)) ((r/Err _) nil))
+           (match (o/collinear-at? pts 0 1 99) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/collinear-at? pts -1 1 2) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/collinear-at? pts big 1 2) ((r/Err _) t) ((r/Ok _) nil))
+           (match (o/collinear-at? pts-nan 0 1 2) ((r/Err _) t) ((r/Ok _) nil))
+           (match (cube/extract-samples (f64-vec-make 5 1.0) g0 l) ((r/Err _) t) ((r/Ok _) nil))
+           (match (cube/extract-samples (f64-vec-make 27 (f64/ 0.0 0.0)) g0 l) ((r/Err _) t) ((r/Ok _) nil))
+           (match (cube/extract-samples (f64-vec-make 27 -1.0) g0 l) ((r/Err _) t) ((r/Ok _) nil))))))
+
+;; The package gate runs the same regression entry on both native and AArch64 binaries.
+(def main () -> str
+  (if (and (review-corner) (review-orphan) (review-tiny-taubin) (review-tiny-qem) (review-qem-offset)
+           (review-cube-yface) (review-validated-exports))
+    "GEOM3D_REVIEW_OK ALL_TESTS_PASSED" (error "geometry review regression")))

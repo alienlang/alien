@@ -3,22 +3,22 @@
 ;;; For interleaved A/B checkpoint timings, build both versions with -O2 and call checkpoint-encode-bench
 ;;; with --args '(262144 6 3)' (elements, repetitions, backing offset). Compare the SHA-256 line.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.dist :as dist)
-(import exp.ml.exec_rt :as ex)
-(import exp.ml.mixed_precision :as mp)
-(import exp.ml.nn :as nn)
-(import exp.ml.num :as num)
-(import exp.ml.ops :as ops)
-(import exp.ml.optim :as opt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.trainer :as tr)
-(import exp.ml.trainer_core :as tc)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.bin_codec :as bc)
+(import ml.ckpt :as ckpt)
+(import ml.dist :as dist)
+(import ml.exec_rt :as ex)
+(import ml.mixed_precision :as mp)
+(import ml.nn :as nn)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.trainer :as tr)
+(import ml.trainer_core :as tc)
 
 ;; Stops on the first assertion failure and names the failing case.
 (def- check ((label str) (pass bool)) -> any

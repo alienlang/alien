@@ -256,7 +256,7 @@
 
 ;; Glob patterns: globstar, braces, classes, single-byte wildcards and anchored literals.
 (def- glob-patterns () -> str
-  (cat "src/**/*.aln\n**/*.{rs,go}\ndocs/*.md\n**/test_*.py\nlib/exp/[a-m]*.aln\n**/?.txt\nbuild/**\n*.json\n"
+  (cat "src/**/*.aln\n**/*.{rs,go}\ndocs/*.md\n**/test_*.py\nlib/[a-m]*.aln\n**/?.txt\nbuild/**\n*.json\n"
        "**/node_modules/**\nassets/**/*.{png,jpg,svg}\nsrc/*/mod.rs\n**/.github/workflows/*.yml\n"))
 
 ;; One synthetic repository path.
@@ -269,7 +269,7 @@
       (3 (cat "docs/guide_" n ".md"))
       (4 (cat "docs/api/v" d "/ref_" n ".md"))
       (5 (cat "tests/unit_" d "/test_" n ".py"))
-      (6 (cat "lib/exp/" (pick (vec "json" "glob" "semver" "sse" "parquet" "zstd" "cbor") r) "_" n ".aln"))
+      (6 (cat "lib/" (pick (vec "json" "glob" "semver" "sse" "parquet" "zstd" "cbor") r) "_" n ".aln"))
       (7 (cat "data/" d "/" (pick (vec "a" "b" "z") r) ".txt"))
       (8 (cat "build/out/obj_" n ".o"))
       (9 (cat "config_" n ".json"))

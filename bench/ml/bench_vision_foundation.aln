@@ -4,11 +4,11 @@
 ;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_vision_foundation.aln --run main -- \
 ;;;     [--clip-dir /tmp/ckpts/clip_vit_h14] [--dino-dir /tmp/ckpts/dinov2_vit_b14_reg4] [--dtype f16|bf16]
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.vision_foundation :as vf)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_xform_ops :as xf)
+(import ml.llama3_serve :as l3)
+(import ml.vision_foundation :as vf)
 
 ;; Unwraps an (ok . v) pair or raises.
 (def must (name res)

@@ -3,18 +3,18 @@
 ;;; Each check reproduces a bug found by the cycle-2 hunt and fails on the pre-fix code.
 ;;; ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
 
-(import exp.sh :as sh)
-(import exp.str :as strx)
-(import exp.ml.ann :as ann)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.lora :as lora)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.quant :as q)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.dist :as dist)
-(import exp.ml.dist_4gpu :as d4)
+(import sh :as sh)
+(import str :as strx)
+(import ml.ann :as ann)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.lora :as lora)
+(import ml.infer_model :as mdl)
+(import ml.quant :as q)
+(import ml.plan_opt_rt :as popt)
+(import ml.dist :as dist)
+(import ml.dist_4gpu :as d4)
 
 ;; Fails with both sides when a regression value differs from the fixed behavior.
 (def- same ((where str) (expected any) (actual any)) -> bool

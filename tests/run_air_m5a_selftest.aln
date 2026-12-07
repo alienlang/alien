@@ -7,9 +7,9 @@
 ;;;   COMPILER=build/alien-compiler
 ;;;   ALIEN=build/alien
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; ---------------------------------------------------------------------------
 ;; Small pure & filesystem helpers (zero xa-try so safe inside with-temp-dir)

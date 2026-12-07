@@ -2,25 +2,25 @@
 ;;; examples/alienpic/playground/train_playground_models.aln -- Pure-Alien Offline Pack & Model Trainer
 ;;; Generates all canonical ALNDW1 Warehouse packs (starter 2,200 rows + full 50,200 rows + offline
 ;;; sealed_engagement_test.alndw), trains pretrained RecSys models (DCNv2 engagement_ranker + 2-head
-;;; virality_predictor via exp.ml.autograd + AdamW) into ALNM1 kind=1, and trains a Pre-Norm RoPE
-;;; SwiGLU Mini-GPT agentic tool-router (exp.ml.nn + exp.ml.bpe) quantized to q8_row into ALNM1 kind=2.
+;;; virality_predictor via ml.autograd + AdamW) into ALNM1 kind=1, and trains a Pre-Norm RoPE
+;;; SwiGLU Mini-GPT agentic tool-router (ml.nn + ml.bpe) quantized to q8_row into ALNM1 kind=2.
 
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.json :as json)
-(import exp.dw.schema :as dws)
-(import exp.dw.column :as dwc)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.bpe :as bpe)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import sh :as sh)
+(import json :as json)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.bpe :as bpe)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 (import wh_schema :as whs)
 (import alnm_codec :as alnm)
 
@@ -571,7 +571,7 @@
                 t)))
       (rt-gpt-loop! sess cfg ks (at res 1) (at res 2) x y (fx+ step 1) total))))
 
-;; Replace ASCII spaces and newlines with "<|endoftext|>" so exp.ml.bpe/bpe-train performs GPT-2 style
+;; Replace ASCII spaces and newlines with "<|endoftext|>" so ml.bpe/bpe-train performs GPT-2 style
 ;; pre-tokenization (merging whole domain words & JSON keys without ever merging across word boundaries!).
 (def- split-words-bpe-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
   (if (fx>= i n)

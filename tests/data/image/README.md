@@ -1,6 +1,6 @@
 # Vendored Image Test Fixtures (`tests/data/image/`)
 
-This directory holds 38 small PNG and JPEG fixtures (56 KiB total) verified byte-exact by `tests/exp_image_scale_test.aln`.
+This directory holds 38 small PNG and JPEG fixtures (56 KiB total) verified byte-exact by `tests/image_scale_test.aln`.
 
 ## PngSuite Fixtures (22 files)
 

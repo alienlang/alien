@@ -1,6 +1,6 @@
 // bench/touch/comparators/android-native/PulseFeedActivity.kt
 //
-// Standalone Android Kotlin `pulse_feed` comparator for the docs/EXP-TOUCH.md
+// Standalone Android Kotlin `pulse_feed` comparator for the docs/TOUCH.md
 // §9 matched device benchmark (Pixel 120 Hz). Uses the stock RecyclerView
 // adapter + ViewHolder pattern over the same 10,000-row virtualized feed +
 // header + filter switch + search EditText + row-tap bump counter.

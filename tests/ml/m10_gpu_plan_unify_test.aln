@@ -13,18 +13,18 @@
 ;;;        - ALIEN_ML_PLAN_CGRAPH=0 forces cgraph=0.
 ;;;        - UNIQUE_CONSECUTIVE forces cgraph=0 regardless of env.
 ;;;        - PLAN_FREE cleanly releases every CUDA Graph / VRAM buffer (ASan).
-;;;   (4) The real embedded PTX run by exp.ml.ptx_interp (after an exact syntactic
+;;;   (4) The real embedded PTX run by ml.ptx_interp (after an exact syntactic
 ;;;       normalization) and the mock-CUDA daemon both match the CPU daemon bit for bit
 ;;;       on NaN/Inf/-0.0/zero-row edge cases (bucketize, argsort, RowWiseAdagrad, EmbeddingBag),
 ;;;       a scalar-built CPU daemon matches the native one (4b), and a captured CUDA Graph
 ;;;       plan replays bit-identically to the CPU plan (4c).
-(import exp.ml.runtime :as rt)
-(import exp.ml.ptx_interp :as pi)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.num :as num)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import ml.bin_codec :as bc)
+(import ml.num :as num)
+(import sh :as sh)
+(import str :as s)
 
 ;; Resolves a ptxas binary without ANY hardcoded proprietary path. Callers may
 ;; point us at one via ALIEN_ML_PTXAS or PTXAS_BIN; otherwise we fall back to
@@ -813,7 +813,7 @@
     t))
 
 ;; Compiles the daemon with ASan+UBSan to prove PLAN_FREE leaks zero VRAM. rt-build-daemon builds only with a compiler
-;; exp.san_probe proved can build sanitized programs, so a host without sanitizer runtimes reports
+;; san_probe proved can build sanitized programs, so a host without sanitizer runtimes reports
 ;; (no-sanitizer . reason) and [SKIP]s, while a real compile error in the sanitized build fails.
 (def- cuda-asan-no-leak! ((mock-so str) (tmpdir str)) -> bool
   (!io !fs !fs-ro !net !exec !try)
@@ -836,7 +836,7 @@
          t)))))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 4: the real embedded PTX executed by exp.ml.ptx_interp, bit-for-bit
+;; Gate 4: the real embedded PTX executed by ml.ptx_interp, bit-for-bit
 ;; against the CPU rt_op_* reference, plus mock-CUDA vs CPU daemon parity.
 ;; ---------------------------------------------------------------------------
 
@@ -862,7 +862,7 @@
     (t (join-with-at (cdr xs) sep (cat acc sep (car xs))))))
 
 ;; Expands each ".param .ty name" into ptx_parse form; every .u64 (pointer) param gains an
-;; unused "__len" s64 param so exp.ml.ptx_interp can bind it as a (pointer, length) slice.
+;; unused "__len" s64 param so ml.ptx_interp can bind it as a (pointer, length) slice.
 (def- norm-params ((raw (list str)) (acc (list str))) -> (list str)
   (if (null raw)
     (reverse acc)

@@ -1,6 +1,6 @@
 {
   "track": "W13-3",
-  "benchmark": "Multi-shard distributed AlienQL over live ALNR TCP shard processes (exp.db.acr_dist_aql_alnr)",
+  "benchmark": "Multi-shard distributed AlienQL over live ALNR TCP shard processes (db.acr_dist_aql_alnr)",
   "method": "40000 KV rows (id, val, ver) range-partitioned over N independent shard processes; 4 concurrent query sessions x 12 queries per run, median of 3 runs; latency percentiles over every query; filtered_scan = val < -4950 OR val > 4956 over all rows merged in pk order; group_by = floor(val / 1000) COUNT/SUM/MIN/MAX partials; topk = ORDER BY val DESC LIMIT 10 with a k-way merge; rrf = 2 pushed-down rankings (depth 20) fused 1 / (60 + rank) top 10; every query result compared with the single-node reference (exact parity)",
   "host_cpus": 192,
   "host_load_avg_1m_at_end": 51.11,

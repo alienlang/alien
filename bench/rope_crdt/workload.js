@@ -1,4 +1,4 @@
-// bench/rope_crdt/workload.js -- Node.js arm of the exp.rope / exp.crdt_rga benchmark (same algorithms as Alien).
+// bench/rope_crdt/workload.js -- Node.js arm of the rope / crdt_rga benchmark (same algorithms as Alien).
 // Usage: node workload.js rope | rga   (prints "ms=<kernel ms> sha256=<digest> ..." like the Alien arm)
 "use strict";
 const crypto = require("crypto");

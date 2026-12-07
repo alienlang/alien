@@ -3,7 +3,7 @@ import ChaChaGhashAesProofs
 
 /-
   AesCtExtractedProof: proofs about the alien-lean extraction of the bitsliced constant-time AES core of
-  lib/exp/crypto_aes_ct.aln (`AesCtExtracted.lean`: `aes-ct-sub-word`, `shift-rows`, `rot-r1`, `rot-r2`,
+  lib/crypto_aes_ct.aln (`AesCtExtracted.lean`: `aes-ct-sub-word`, `shift-rows`, `rot-r1`, `rot-r2`,
   `mix-out`, `rcon-next`), stated directly over the extracted `_typed` definitions and their 61-bit fixnum
   operations (`aFxAndInt`, `aFxShrInt`, ... with `aFxWrap`). Init-only Lean 4; every finite check is a
   kernel-checked `decide +kernel` (no `native_decide`). The FIPS 197 table `sb`, GF(2^8) multiplication
@@ -135,18 +135,18 @@ theorem R2n_lt (p : Nat) : R2n p < 2 ^ 48 :=
   Nat.or_lt_two_pow (and_lt _ _ _ (by decide)) (and_lt _ _ _ (by decide))
 
 /-- `rot-r1` never wraps on a 48-bit plane: every extracted fixnum step is the exact Nat operation. -/
-theorem rot_r1_exact (p : Nat) (hp : p < 2 ^ 48) : exp_crypto_aes_ct_rot_r1_typed (p : Int) = (R1n p : Int) := by
+theorem rot_r1_exact (p : Nat) (hp : p < 2 ^ 48) : crypto_aes_ct_rot_r1_typed (p : Int) = (R1n p : Int) := by
   have h60 := lt60 p hp
-  unfold exp_crypto_aes_ct_rot_r1_typed
+  unfold crypto_aes_ct_rot_r1_typed
   rw [shr_nat p 4 h60 (by decide) (by decide), and_nat _ _ (shr_lt _ _ h60) (by decide) (by decide),
     shl_nat p 12 h60 (by decide) (by decide) (shl_lt60 _ _ (by decide) hp),
     and_nat _ _ (shl_lt60 _ _ (by decide) hp) (by decide) (by decide),
     or_nat _ _ (and_lt _ _ _ (by decide)) (and_lt _ _ _ (by decide))]
   rfl
 
-theorem rot_r2_exact (p : Nat) (hp : p < 2 ^ 48) : exp_crypto_aes_ct_rot_r2_typed (p : Int) = (R2n p : Int) := by
+theorem rot_r2_exact (p : Nat) (hp : p < 2 ^ 48) : crypto_aes_ct_rot_r2_typed (p : Int) = (R2n p : Int) := by
   have h60 := lt60 p hp
-  unfold exp_crypto_aes_ct_rot_r2_typed
+  unfold crypto_aes_ct_rot_r2_typed
   rw [shr_nat p 8 h60 (by decide) (by decide), and_nat _ _ (shr_lt _ _ h60) (by decide) (by decide),
     shl_nat p 8 h60 (by decide) (by decide) (shl_lt60 _ _ (by decide) hp),
     and_nat _ _ (shl_lt60 _ _ (by decide) hp) (by decide) (by decide),
@@ -156,8 +156,8 @@ theorem rot_r2_exact (p : Nat) (hp : p < 2 ^ 48) : exp_crypto_aes_ct_rot_r2_type
 /-- `mix-out` is three exact XORs on 48-bit planes. -/
 theorem mix_out_exact (xt v tt rk : Nat) (hx : xt < 2 ^ 48) (hv : v < 2 ^ 48) (ht : tt < 2 ^ 48)
     (hr : rk < 2 ^ 48) :
-    exp_crypto_aes_ct_mix_out_typed xt v tt rk = ((xt ^^^ v) ^^^ (R2n tt ^^^ rk) : Nat) := by
-  unfold exp_crypto_aes_ct_mix_out_typed
+    crypto_aes_ct_mix_out_typed xt v tt rk = ((xt ^^^ v) ^^^ (R2n tt ^^^ rk) : Nat) := by
+  unfold crypto_aes_ct_mix_out_typed
   rw [rot_r2_exact tt ht, xor_nat _ _ (lt60 _ hx) (lt60 _ hv), xor_nat _ _ (lt60 _ (R2n_lt tt)) (lt60 _ hr),
     xor_nat _ _ (lt60 _ (Nat.xor_lt_two_pow hx hv)) (lt60 _ (Nat.xor_lt_two_pow (R2n_lt tt) hr))]
 
@@ -328,13 +328,13 @@ theorem pl_phi (k : Nat) (hk : k < 8) (S : Nat) (hS : S < 2 ^ 384) : pl (phi S) 
 
 /-! ## The extracted helpers compose to the `ct-mix-round` planes -/
 
-/-- The MixColumns + AddRoundKey body of `ct-mix-round` in lib/exp/crypto_aes_ct.aln, over the extracted
+/-- The MixColumns + AddRoundKey body of `ct-mix-round` in lib/crypto_aes_ct.aln, over the extracted
   `rot-r1`, `mix-out` and the extracted `fxxor` semantics. `ct-mix-round` itself returns eight values, which
   alien-lean models only inside `bind`, so its eight-way wiring is written out here line for line. -/
 def ctMixRound (u rk : Nat → Int) (k : Nat) : Int :=
-  let v := fun j => exp_crypto_aes_ct_rot_r1_typed (u j)
+  let v := fun j => crypto_aes_ct_rot_r1_typed (u j)
   let t := fun j => aFxXorInt (u j) (v j)
-  let mo := fun xt j => exp_crypto_aes_ct_mix_out_typed xt (v j) (t j) (rk j)
+  let mo := fun xt j => crypto_aes_ct_mix_out_typed xt (v j) (t j) (rk j)
   match k with
   | 0 => mo (t 7) 0
   | 1 => mo (aFxXorInt (t 0) (t 7)) 1
@@ -351,7 +351,7 @@ theorem R1x_lt (p : Nat) : R1x p < 2 ^ 48 := by rw [← R1n_eq]; exact R1n_lt p
 
 theorem ctMixRound_nat (S : Nat) (rk : Nat → Nat) (hrk : ∀ j, rk j < 2 ^ 48) (k : Nat) (hk : k < 8) :
     ctMixRound (fun j => (pl S j : Int)) (fun j => (rk j : Int)) k = ((mixK S k ^^^ rk k : Nat) : Int) := by
-  have hv : ∀ j, exp_crypto_aes_ct_rot_r1_typed (pl S j : Int) = (R1x (pl S j) : Int) := fun j => by
+  have hv : ∀ j, crypto_aes_ct_rot_r1_typed (pl S j : Int) = (R1x (pl S j) : Int) := fun j => by
     rw [rot_r1_exact _ (pl_lt S j), R1n_eq]
   have htl : ∀ j, pl S j ^^^ R1x (pl S j) < 2 ^ 48 := fun j => Nat.xor_lt_two_pow (pl_lt S j) (R1x_lt _)
   have ht : ∀ j, aFxXorInt (pl S j : Int) (R1x (pl S j) : Int) = ((pl S j ^^^ R1x (pl S j) : Nat) : Int) :=
@@ -359,7 +359,7 @@ theorem ctMixRound_nat (S : Nat) (rk : Nat → Nat) (hrk : ∀ j, rk j < 2 ^ 48)
   have h7 : ∀ j, aFxXorInt ((pl S j ^^^ R1x (pl S j) : Nat) : Int) ((pl S 7 ^^^ R1x (pl S 7) : Nat) : Int) =
       (((pl S j ^^^ R1x (pl S j)) ^^^ (pl S 7 ^^^ R1x (pl S 7)) : Nat) : Int) :=
     fun j => xor_nat _ _ (lt60 _ (htl j)) (lt60 _ (htl 7))
-  have hmo : ∀ (x : Nat), x < 2 ^ 48 → ∀ j, exp_crypto_aes_ct_mix_out_typed (x : Int) (R1x (pl S j) : Int)
+  have hmo : ∀ (x : Nat), x < 2 ^ 48 → ∀ j, crypto_aes_ct_mix_out_typed (x : Int) (R1x (pl S j) : Int)
       ((pl S j ^^^ R1x (pl S j) : Nat) : Int) (rk j : Int) =
       (((x ^^^ R1x (pl S j)) ^^^ R2x (pl S j ^^^ R1x (pl S j))) ^^^ rk j : Nat) := fun x hx j => by
     rw [mix_out_exact _ _ _ _ hx (R1x_lt _) (htl j) (hrk j), R2n_eq, Nat.xor_assoc (x ^^^ _)]
@@ -445,12 +445,12 @@ theorem sr_basis : ∀ j, j < 48 → SRx (2 ^ j) = srSpec (2 ^ j) := by decide +
 /-- The extracted `shift-rows` is exactly the FIPS 197 ShiftRows bit permutation on every 48-bit plane, and
   none of its fixnum shifts, masks or ORs wraps. -/
 theorem shift_rows_spec (p : Nat) (hp : p < 2 ^ 48) :
-    exp_crypto_aes_ct_shift_rows_typed (p : Int) = (srSpec p : Int) := by
+    crypto_aes_ct_shift_rows_typed (p : Int) = (srSpec p : Int) := by
   have h60 := lt60 p hp
   have hand : ∀ (x : Nat) (m : Int), x < 2 ^ 60 → 0 ≤ m → m < 2 ^ 48 →
       aFxAndInt (x : Int) m = ((x &&& m.toNat : Nat) : Int) :=
     fun x m hx h0 hm => and_nat x m hx h0 (Int.lt_of_lt_of_le hm (by decide))
-  unfold exp_crypto_aes_ct_shift_rows_typed
+  unfold crypto_aes_ct_shift_rows_typed
   rw [hand p _ h60 (by decide) (by decide),
     shr_nat p 1 h60 (by decide) (by decide), hand _ _ (shr_lt _ _ h60) (by decide) (by decide),
     shl_nat p 3 h60 (by decide) (by decide) (shl_lt60 _ _ (by decide) hp),
@@ -518,7 +518,7 @@ def subWordSpec (w : Nat) : Nat := xsum (fun i => sb ((w >>> (8 * i)) &&& 255) <
 /-- Every byte value in every lane (other lanes zero) goes through the extracted 113-gate circuit to its
   S-box image, including `S(0) = 0x63` in the idle lanes. Kernel-checked for all 1024 inputs. -/
 theorem sub_word_lanes : ∀ i, i < 4 → ∀ b, b < 256 →
-    exp_crypto_aes_ct_aes_ct_sub_word_typed ((b <<< (8 * i) : Nat) : Int) = (subWordSpec (b <<< (8 * i)) : Int) := by
+    crypto_aes_ct_aes_ct_sub_word_typed ((b <<< (8 * i) : Nat) : Int) = (subWordSpec (b <<< (8 * i)) : Int) := by
   decide +kernel
 
 /-- Four distinct bytes per word (`b`, `b ^ 0x55`, `b ^ 0xAA`, `b ^ 0xFF`): every lane sees all 256 values
@@ -526,12 +526,12 @@ theorem sub_word_lanes : ∀ i, i < 4 → ∀ b, b < 256 →
 def mixW (b : Nat) : Nat := b ||| ((b ^^^ 85) <<< 8) ||| ((b ^^^ 170) <<< 16) ||| ((b ^^^ 255) <<< 24)
 
 theorem sub_word_mixed : ∀ b, b < 256 →
-    exp_crypto_aes_ct_aes_ct_sub_word_typed (mixW b : Int) = (subWordSpec (mixW b) : Int) := by
+    crypto_aes_ct_aes_ct_sub_word_typed (mixW b : Int) = (subWordSpec (mixW b) : Int) := by
   decide +kernel
 
 /-- Byte form: the extracted circuit maps every byte `b` (lane 0) to the algebraic `affine (b^-1)`. -/
 theorem sub_word_sbox (b : Nat) (hb : b < 256) :
-    exp_crypto_aes_ct_aes_ct_sub_word_typed (b : Int) % 256 = (sboxSpec b : Int) := by
+    crypto_aes_ct_aes_ct_sub_word_typed (b : Int) % 256 = (sboxSpec b : Int) := by
   have h := sub_word_lanes 0 (by decide) b hb
   have hs : ∀ c, c < 256 → (subWordSpec c : Int) % 256 = (sboxSpec c : Int) := by decide +kernel
   simp only [Nat.mul_zero, Nat.shiftLeft_zero] at h
@@ -542,17 +542,17 @@ theorem sub_word_sbox (b : Nat) (hb : b < 256) :
 /-- Inverse of `xtime`: an odd image came from a byte with its top bit set. -/
 def xtInv (c : Nat) : Nat := if c % 2 = 1 then ((c ^^^ 27) >>> 1) ||| 128 else c >>> 1
 
-theorem rcon_next_xt : ∀ a : Nat, a < 256 → exp_crypto_aes_ct_rcon_next_typed (a : Int) = (xt a : Int) := by
+theorem rcon_next_xt : ∀ a : Nat, a < 256 → crypto_aes_ct_rcon_next_typed (a : Int) = (xt a : Int) := by
   decide +kernel
 
 /-- The extracted branch-free `xtime` is multiplication by `x` modulo `x^8 + x^4 + x^3 + x + 1` on every byte. -/
-theorem rcon_next_gf (a : Nat) (ha : a < 256) : exp_crypto_aes_ct_rcon_next_typed (a : Int) = (gf8mul 2 a : Int) := by
+theorem rcon_next_gf (a : Nat) (ha : a < 256) : crypto_aes_ct_rcon_next_typed (a : Int) = (gf8mul 2 a : Int) := by
   rw [rcon_next_xt a ha, (xtime_exact a ha).2.2]
 
 /-- The extracted `xtime` is GF(2)-linear on bytes. -/
 theorem rcon_next_linear (a b : Nat) (ha : a < 256) (hb : b < 256) :
-    exp_crypto_aes_ct_rcon_next_typed ((a ^^^ b : Nat) : Int) =
-      aFxXorInt (exp_crypto_aes_ct_rcon_next_typed a) (exp_crypto_aes_ct_rcon_next_typed b) := by
+    crypto_aes_ct_rcon_next_typed ((a ^^^ b : Nat) : Int) =
+      aFxXorInt (crypto_aes_ct_rcon_next_typed a) (crypto_aes_ct_rcon_next_typed b) := by
   rw [rcon_next_xt _ (Nat.xor_lt_two_pow (n := 8) ha hb), rcon_next_xt a ha, rcon_next_xt b hb, xt_xor,
     xor_nat _ _ (Nat.lt_trans (xt_lt a) (by decide)) (Nat.lt_trans (xt_lt b) (by decide))]
 
@@ -560,7 +560,7 @@ theorem xt_bijective : ∀ a, a < 256 → xtInv (xt a) = a ∧ xt (xtInv a) = a 
 
 /-- The extracted `xtime` is a bijection on bytes (multiplication by the unit `x`). -/
 theorem rcon_next_bijective (a b : Nat) (ha : a < 256) (hb : b < 256)
-    (h : exp_crypto_aes_ct_rcon_next_typed (a : Int) = exp_crypto_aes_ct_rcon_next_typed (b : Int)) : a = b := by
+    (h : crypto_aes_ct_rcon_next_typed (a : Int) = crypto_aes_ct_rcon_next_typed (b : Int)) : a = b := by
   rw [rcon_next_xt a ha, rcon_next_xt b hb] at h
   have h' : xt a = xt b := Int.ofNat.inj h
   rw [← (xt_bijective a ha).1, ← (xt_bijective b hb).1, h']

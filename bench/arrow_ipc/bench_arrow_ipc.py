@@ -1,4 +1,4 @@
-"""pyarrow side of the Arrow IPC head-to-head with exp.arrow_ipc (bench/arrow_ipc/bench_arrow_ipc.aln).
+"""pyarrow side of the Arrow IPC head-to-head with arrow_ipc (bench/arrow_ipc/bench_arrow_ipc.aln).
 
 Modes: read-file (memory-map the file, then read every batch; Arrow C++ maps lazily and copies nothing),
 read-osfile (read the file through pa.OSFile, which loads the buffers), read-bytes (read every batch from bytes

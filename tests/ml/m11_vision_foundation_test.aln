@@ -18,15 +18,15 @@
 ;;;      Recall@10 >= 0.99, ANN < 0.2 ms, E2E < 2 ms, exact Top-1 scene retrieval) & 0 VRAM leaks
 ;;; Prints M11_VISION_FOUNDATION_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.vision_foundation :as vf)
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.llama3_serve :as l3)
+(import ml.vision_foundation :as vf)
 
 ;; Unwraps an (ok . v) pair or raises with context.
 (def must (name res)

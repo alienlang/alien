@@ -5,11 +5,11 @@
 ;;; PERF_C2_M/N/K select shape; for the 4-layer MLP set N to 256, 512 or 1024 (M=1, K=N).
 ;;; PERF_C2_ITERS selects timed repetitions; PERF_C2_REGIME is hot (default) or parked (5 ms gap).
 ;;; Use the default pool spin time when comparing the two regimes.
-(import exp.ml.featprep :as fp)
-(import exp.ml.featprep_rt :as prep)
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.featprep :as fp)
+(import ml.featprep_rt :as prep)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
 
 ;; Makes benchmark errors loud instead of recording failed calls as fast results.
 (def- ok ((r (pair sym any))) -> any

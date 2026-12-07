@@ -5,13 +5,13 @@
 ;;; attention (BF16 and FP8 KV, split-KV parity, ring-buffer wraparound), bit-exact CUDA Graph
 ;;; vs eager parity, hostile overflow/bounds/aliasing probes, and optional real checkpoint checks.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_cublaslt :as lt)
-(import exp.ml.gemma4_nvfp4_serve :as g4)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.gemma4_nvfp4_serve :as g4)
 
 ;; Unwraps an (ok . val) pair or raises with context label.
 (def- ok! ((ctx str) (r (pair sym any))) -> any !try

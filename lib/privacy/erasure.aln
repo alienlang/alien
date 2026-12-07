@@ -1,0 +1,478 @@
+;;; lib/privacy/erasure.aln -- Durable Cross-Layer Erasure & Consent-Withdrawal Journal
+;;; Level-2 module: imports ONLY result, json, db.{types,store,storage}, privacy.policy.
+;;; ZERO dw.*, ZERO ml.*, ZERO !actors, zero !dyn, Wave R0 compliant.
+
+(module privacy.erasure
+  (export
+    PRIVACY-ERASED-TABLE-ID PRIVACY-JOURNAL-TABLE-ID
+    SINK-SYNC SINK-DW SINK-ML
+    CleanupTarget make-cleanuptarget cleanuptarget-table-id cleanuptarget-pk
+    CleanupIntent make-cleanupintent cleanupintent-intent-id cleanupintent-subject-id
+    cleanupintent-kind cleanupintent-epoch cleanupintent-revoked-purpose
+    cleanupintent-targets cleanupintent-required-sinks cleanupintent-acked-sinks
+    ErasureReceipt make-erasurereceipt erasurereceipt-intent-id erasurereceipt-subject-id
+    erasurereceipt-epoch erasurereceipt-oltp-deleted erasurereceipt-required-sinks
+    erasurereceipt-acked-sinks erasurereceipt-receipt-sha256
+    privacy-erased-table-schema privacy-journal-table-schema
+    privacy-erasure-ensure-tables-mem privacy-erasure-ensure-tables-disk
+    privacy-scan-table-all privacy-is-erased-p privacy-erasure-epoch
+    privacy-load-pending-intents privacy-has-pending-sink-p
+    privacy-load-intent-by-id privacy-intent-has-target-p
+    privacy-begin-erasure-mem privacy-begin-erasure-disk
+    privacy-begin-consent-revoke-mem privacy-begin-consent-revoke-disk
+    privacy-ack-cleanup-sink-mem privacy-ack-cleanup-sink-disk
+    privacy-consent-revoke-still-active-p
+    privacy-issue-receipt)
+
+  (import result :as res)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.storage :as stg)
+  (import privacy.policy :as pol)
+
+  ;; Reserved table IDs (disjoint from app tables 10..15 and desktop sync table 65500).
+  (def PRIVACY-ERASED-TABLE-ID () -> i64 65510)
+  (def PRIVACY-JOURNAL-TABLE-ID () -> i64 65511)
+
+  ;; Sink bitmask flags tracked in `_privacy_cleanup_journal`.
+  (def SINK-SYNC () -> i64 1)
+  (def SINK-DW () -> i64 2)
+  (def SINK-ML () -> i64 4)
+
+  ;; One persisted (table-id, pk) target row captured inside a cleanup intent.
+  (struct CleanupTarget
+    (table-id i64)
+    (pk i64))
+
+  ;; One durable cleanup journal row (erasure or per-purpose consent revocation).
+  (struct CleanupIntent
+    (intent-id i64)
+    (subject-id i64)
+    (kind str)
+    (epoch i64)
+    (revoked-purpose i64)
+    (targets (list CleanupTarget))
+    (required-sinks i64)
+    (acked-sinks i64))
+
+  ;; Deterministic SHA-256 integrity receipt issued ONLY once all required sinks ack.
+  (struct ErasureReceipt
+    (intent-id i64)
+    (subject-id i64)
+    (epoch i64)
+    (oltp-deleted i64)
+    (required-sinks i64)
+    (acked-sinks i64)
+    (receipt-sha256 str))
+
+  ;; Schema for table 65510 `_privacy_erased_subjects` (PK = subject_id).
+  (def privacy-erased-table-schema () -> dbt/TableSchema
+    (dbt/make-tableschema
+      (PRIVACY-ERASED-TABLE-ID) "_privacy_erased_subjects" 1 "subject_id"
+      (list (dbt/make-coldef "subject_id" 'i64 nil "")
+            (dbt/make-coldef "erasure_epoch" 'i64 nil ""))
+      nil 'full))
+
+  ;; Schema for table 65511 `_privacy_cleanup_journal` (PK = intent_id).
+  (def privacy-journal-table-schema () -> dbt/TableSchema
+    (dbt/make-tableschema
+      (PRIVACY-JOURNAL-TABLE-ID) "_privacy_cleanup_journal" 1 "intent_id"
+      (list (dbt/make-coldef "intent_id" 'i64 nil "")
+            (dbt/make-coldef "subject_id" 'i64 nil "")
+            (dbt/make-coldef "kind" 'str nil "")
+            (dbt/make-coldef "intent_epoch" 'i64 nil "")
+            (dbt/make-coldef "revoked_purpose_bit" 'i64 nil "")
+            (dbt/make-coldef "targets_json" 'str nil "")
+            (dbt/make-coldef "required_sinks_mask" 'i64 nil "")
+            (dbt/make-coldef "acked_sinks_mask" 'i64 nil ""))
+      nil 'full))
+
+  ;; Encode CleanupTarget list into canonical JSON array of {"t":tid,"k":pk}.
+  (def- targets->json-loop ((ts (list CleanupTarget)) (first bool) (acc str)) -> str
+    (if (null ts)
+      (cat acc "]")
+      (let ((t0 (car ts)))
+        (targets->json-loop
+          (cdr ts) nil
+          (cat acc (if first "" ",")
+               "{\"t\":" (str (cleanuptarget-table-id t0))
+               ",\"k\":" (str (cleanuptarget-pk t0)) "}")))))
+
+  ;; Encode target list as canonical JSON string.
+  (def- encode-targets-json ((ts (list CleanupTarget))) -> str
+    (targets->json-loop ts t "["))
+
+  ;; Exact fixnum stored under key k of a decoded target object, or nil when absent or not an integer: two distinct
+  ;; fallbacks expose a missing key, and fixnump rejects floats (json/get-int passes in-range floats through).
+  (def- (target-fixnum-field v) ((el v) (k str)) -> (? i64)
+    (let ((a (json/get-int el k 0)) (b (json/get-int el k 1)))
+      (if (and (fixnump a) (fixnump b) (fx= a b)) a nil)))
+
+  ;; Decode vector of {"t":tid,"k":pk} JSON objects into CleanupTarget list. Every fixnum round-trips (AlienDB row
+  ;; PKs may be negative), so a persisted target is never silently dropped from the sink cleanup worklist.
+  (def- (decode-targets-loop v) ((xs (vec v)) (i i64) (n i64) (acc (list CleanupTarget)))
+      -> (list CleanupTarget)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((el (at xs i)))
+        (if (mapp el)
+          (let ((tv (target-fixnum-field el "t"))
+                (kv (target-fixnum-field el "k")))
+            (if (and (not (null tv)) (not (null kv)))
+              (decode-targets-loop xs (fx+ i 1) n (cons (make-cleanuptarget tv kv) acc))
+              (decode-targets-loop xs (fx+ i 1) n acc)))
+          (decode-targets-loop xs (fx+ i 1) n acc)))))
+
+  ;; Decode persisted targets_json back into CleanupTarget list.
+  (def- decode-targets-json ((raw str)) -> (list CleanupTarget)
+    (let ((r (json/parse-unique raw)))
+      (if (and (car r) (vecp (cdr r)))
+        (decode-targets-loop (cdr r) 0 (len (cdr r)) nil)
+        nil)))
+
+  ;; Extract i64 column from a DbRow (returns 0 on mismatch).
+  (def- row-i64 ((r dbt/DbRow) (idx i64)) -> i64
+    (match (at (dbt/dbrow-vals r) idx) ((dbt/DbInt v) v) (_ 0)))
+
+  ;; Extract str column from a DbRow (returns "" on mismatch).
+  (def- row-str ((r dbt/DbRow) (idx i64)) -> str
+    (match (at (dbt/dbrow-vals r) idx) ((dbt/DbText s) s) (_ "")))
+
+  ;; Decode a table-65511 DbRow into a CleanupIntent.
+  (def- row->intent ((r dbt/DbRow)) -> CleanupIntent
+    (make-cleanupintent
+      (row-i64 r 0) (row-i64 r 1) (row-str r 2) (row-i64 r 3) (row-i64 r 4)
+      (decode-targets-json (row-str r 5)) (row-i64 r 6) (row-i64 r 7)))
+
+  ;; Encode a CleanupIntent into a table-65511 DbRow.
+  (def- intent->row ((it CleanupIntent)) -> dbt/DbRow
+    (dbt/make-dbrow
+      (cleanupintent-intent-id it)
+      (vec (dbt/DbInt (cleanupintent-intent-id it))
+           (dbt/DbInt (cleanupintent-subject-id it))
+           (dbt/DbText (cleanupintent-kind it))
+           (dbt/DbInt (cleanupintent-epoch it))
+           (dbt/DbInt (cleanupintent-revoked-purpose it))
+           (dbt/DbText (encode-targets-json (cleanupintent-targets it)))
+           (dbt/DbInt (cleanupintent-required-sinks it))
+           (dbt/DbInt (cleanupintent-acked-sinks it)))))
+
+  ;; Pure txn step ensuring both reserved privacy tables exist.
+  (def- ensure-tables-txn ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (let ((tx1 (match (st/db-table-by-id (st/dbtxn-staging-snap tx) (PRIVACY-ERASED-TABLE-ID))
+                 ((res/Ok _) (res/Ok tx))
+                 ((res/Err _) (st/db-txn-create-table tx (privacy-erased-table-schema))))))
+      (match tx1
+        ((res/Err e) (res/Err e))
+        ((res/Ok t1)
+         (match (st/db-table-by-id (st/dbtxn-staging-snap t1) (PRIVACY-JOURNAL-TABLE-ID))
+           ((res/Ok _) (res/Ok (cons t1 t)))
+           ((res/Err _)
+            (match (st/db-txn-create-table t1 (privacy-journal-table-schema))
+              ((res/Err e) (res/Err e))
+              ((res/Ok t2) (res/Ok (cons t2 t))))))))))
+
+  ;; Ensure reserved privacy tables 65510 & 65511 exist on an in-memory DbEngine.
+  (def privacy-erasure-ensure-tables-mem ((eng st/DbEngine)) -> (res/Result st/DbEngine str)
+    (match (st/db-exec-txn eng ensure-tables-txn)
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok r) (res/Ok (at r 0)))))
+
+  ;; Ensure reserved privacy tables 65510 & 65511 exist on a durable DiskDb.
+  (def privacy-erasure-ensure-tables-disk ((ddb stg/DiskDb))
+      -> (pair stg/DiskDb (res/Result bool str)) (!fs !try)
+    (match (stg/disk-db-exec-txn-checked ddb ensure-tables-txn)
+      ((stg/DiskTxnOk d1 _)
+       (if (stg/diskdb-fenced-p d1)
+         (cons d1 (res/Err "privacy-erasure: DiskDb fenced after ensure-tables"))
+         (cons d1 (res/Ok t))))
+      ((stg/DiskTxnErr d1 e) (cons d1 (res/Err (dbt/db-err-msg e))))))
+
+  ;; True iff subject-id is present in durable table 65510 `_privacy_erased_subjects`.
+  (def privacy-is-erased-p ((snap st/DbSnap) (subject-id i64)) -> bool
+    (if (not (pol/privacy-valid-id-p subject-id))
+      nil
+      (match (st/db-table-by-id snap (PRIVACY-ERASED-TABLE-ID))
+        ((res/Err _) nil)
+        ((res/Ok _)
+         (not (null (st/db-pk-range snap (PRIVACY-ERASED-TABLE-ID) subject-id subject-id 1)))))))
+
+  ;; Return the erasure epoch for subject-id (0 if not erased).
+  (def privacy-erasure-epoch ((snap st/DbSnap) (subject-id i64)) -> i64
+    (if (not (pol/privacy-valid-id-p subject-id))
+      0
+      (match (st/db-table-by-id snap (PRIVACY-ERASED-TABLE-ID))
+        ((res/Err _) 0)
+        ((res/Ok _)
+         (let ((rows (st/db-pk-range snap (PRIVACY-ERASED-TABLE-ID) subject-id subject-id 1)))
+           (if (null rows) 0 (row-i64 (car rows) 1)))))))
+
+  ;; Filter journal rows to intents whose acked_sinks does not yet cover required_sinks.
+  (def- filter-pending-loop ((rs (list dbt/DbRow)) (sink-bit i64) (acc (list CleanupIntent)))
+      -> (list CleanupIntent)
+    (if (null rs)
+      (reverse acc)
+      (let* ((it (row->intent (car rs)))
+             (req (cleanupintent-required-sinks it))
+             (ack (cleanupintent-acked-sinks it))
+             (pending
+               (if (fx> sink-bit 0)
+                 (and (fx= (fxand req sink-bit) sink-bit)
+                      (not (fx= (fxand ack sink-bit) sink-bit)))
+                 (not (fx= (fxand ack req) req)))))
+        (filter-pending-loop (cdr rs) sink-bit (if pending (cons it acc) acc)))))
+
+  ;; Find the maximum PK in a non-empty DbRow page.
+  (def- page-max-pk ((rs (list dbt/DbRow)) (mx i64)) -> i64
+    (if (null rs) mx
+      (let ((pk (dbt/dbrow-pk (car rs))))
+        (page-max-pk (cdr rs) (if (fx> pk mx) pk mx)))))
+
+  ;; Prepend page elements in reverse into rev-acc (O(N) total across arbitrarily many pages).
+  (def- rev-prepend-rows ((xs (list dbt/DbRow)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (null xs) acc (rev-prepend-rows (cdr xs) (cons (car xs) acc))))
+
+  ;; Lowest AlienDB row key: row PKs span the whole 61-bit fixnum domain (they are not principal IDs, so they may be
+  ;; negative or exceed 2^52 - 1).
+  (def- PK-SCAN-MIN () -> i64 (fx- -1152921504606846975 1))
+  ;; Highest AlienDB row key (2^60 - 1).
+  (def- PK-SCAN-MAX () -> i64 1152921504606846975)
+
+  ;; Paginate db-pk-range across an entire table: every 61-bit row key, page size 4096, O(N) rev-accumulate.
+  (def- scan-table-all-paged ((snap st/DbSnap) (tid i64) (lo-pk i64) (rev-acc (list dbt/DbRow)))
+      -> (list dbt/DbRow)
+    (let ((page (st/db-pk-range snap tid lo-pk (PK-SCAN-MAX) 4096)))
+      (if (null page)
+        (reverse rev-acc)
+        (let* ((acc1 (rev-prepend-rows page rev-acc))
+               (mx (page-max-pk page lo-pk)))
+          (if (or (fx< (len page) 4096) (fx>= mx (PK-SCAN-MAX)))
+            (reverse acc1)
+            (scan-table-all-paged snap tid (fx+ mx 1) acc1))))))
+
+  ;; Exported O(N) paginated full-table scan over every row key (no fixed row or key-range cutoff), so app erasure
+  ;; collectors see rows with negative or large PKs too.
+  (def privacy-scan-table-all ((snap st/DbSnap) (tid i64)) -> (list dbt/DbRow)
+    (match (st/db-table-by-id snap tid)
+      ((res/Err _) nil)
+      ((res/Ok _) (scan-table-all-paged snap tid (PK-SCAN-MIN) nil))))
+
+  ;; Load all un-drained CleanupIntents (pass sink-bit = 0 for all pending, or SINK-SYNC/DW/ML).
+  (def privacy-load-pending-intents ((snap st/DbSnap) (sink-bit i64)) -> (list CleanupIntent)
+    (match (st/db-table-by-id snap (PRIVACY-JOURNAL-TABLE-ID))
+      ((res/Err _) nil)
+      ((res/Ok _)
+       (let ((rows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) (PK-SCAN-MIN) nil)))
+         (filter-pending-loop rows sink-bit nil)))))
+
+  ;; True iff ANY un-drained intent requires sink-bit (used for `dw-drain-pending` live fence).
+  (def privacy-has-pending-sink-p ((snap st/DbSnap) (sink-bit i64)) -> bool
+    (not (null (privacy-load-pending-intents snap sink-bit))))
+
+  ;; Load a single CleanupIntent by intent-id (nil if absent).
+  (def privacy-load-intent-by-id ((snap st/DbSnap) (intent-id i64)) -> (? CleanupIntent)
+    (match (st/db-table-by-id snap (PRIVACY-JOURNAL-TABLE-ID))
+      ((res/Err _) nil)
+      ((res/Ok _)
+       (let ((rows (st/db-pk-range snap (PRIVACY-JOURNAL-TABLE-ID) intent-id intent-id 1)))
+         (if (null rows) nil (row->intent (car rows)))))))
+
+  ;; True iff target list contains exact (table-id, pk).
+  (def- targets-contain-p ((ts (list CleanupTarget)) (tid i64) (pk i64)) -> bool
+    (and (not (null ts))
+         (or (and (fx= (cleanuptarget-table-id (car ts)) tid)
+                  (fx= (cleanuptarget-pk (car ts)) pk))
+             (targets-contain-p (cdr ts) tid pk))))
+
+  ;; True iff committed intent authorizes cleanup/deletion of (table-id, pk).
+  (def privacy-intent-has-target-p ((it CleanupIntent) (table-id i64) (pk i64)) -> bool
+    (targets-contain-p (cleanupintent-targets it) table-id pk))
+
+  ;; True iff a "consent_revoke" intent is still active against live subject consent-mask.
+  (def privacy-consent-revoke-still-active-p ((it CleanupIntent) (live-consent-mask i64)) -> bool
+    (let ((rp (cleanupintent-revoked-purpose it)))
+      (and (equal (cleanupintent-kind it) "consent_revoke")
+           (pol/privacy-single-purpose-p rp)
+           (or (not (pol/privacy-valid-purp-mask-p live-consent-mask))
+               (fx= (fxand live-consent-mask rp) 0)))))
+
+  ;; Compute next monotonic journal intent_id from current snapshot.
+  (def- next-intent-id-loop ((rs (list dbt/DbRow)) (mx i64)) -> i64
+    (if (null rs)
+      (fx+ mx 1)
+      (let ((id (row-i64 (car rs) 0)))
+        (next-intent-id-loop (cdr rs) (if (fx> id mx) id mx)))))
+
+  ;; Reject targets referencing reserved privacy/sync tables (65500, 65510, 65511).
+  (def- reserved-table-p ((tid i64)) -> bool
+    (or (fx= tid 65500) (fx= tid (PRIVACY-ERASED-TABLE-ID)) (fx= tid (PRIVACY-JOURNAL-TABLE-ID))))
+
+  ;; Delete every CleanupTarget row inside one AlienDB transaction.
+  ;; Rejects reserved tables and propagates every error except DbErrNotFound (already deleted).
+  (def- delete-targets-txn ((tx st/DbTxn) (ts (list CleanupTarget)) (cnt i64))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (null ts)
+      (res/Ok (cons tx cnt))
+      (let* ((tg (car ts))
+             (tid (cleanuptarget-table-id tg))
+             (pk (cleanuptarget-pk tg)))
+        (if (reserved-table-p tid)
+          (res/Err (dbt/DbErrConstraint "privacy-erasure: cannot target reserved privacy/sync table"))
+          (match (st/db-txn-get tx tid pk)
+            ((res/Err (dbt/DbErrNotFound _)) (delete-targets-txn tx (cdr ts) cnt))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (match (st/db-txn-del (car pr) tid pk)
+               ((res/Err e) (res/Err e))
+               ((res/Ok tx1) (delete-targets-txn tx1 (cdr ts) (fx+ cnt 1))))))))))
+
+  ;; Pure transaction body for atomic OLTP erasure.
+  (def- make-begin-erasure-txn ((subject-id i64) (targets (list CleanupTarget)) (required-sinks i64))
+      -> (fn (st/DbTxn) (res/Result (pair st/DbTxn (pair CleanupIntent i64)) dbt/DbErr))
+    (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn (pair CleanupIntent i64)) dbt/DbErr)
+      (cond
+        ((not (pol/privacy-valid-id-p subject-id))
+         (res/Err (dbt/DbErrConstraint "privacy-erasure: invalid subject-id")))
+        ((or (fx< required-sinks 0) (fx> required-sinks 7))
+         (res/Err (dbt/DbErrConstraint "privacy-erasure: required-sinks must be in 0..7")))
+        (t
+         (let* ((snap (st/dbtxn-staging-snap tx))
+                (prev-ep (privacy-erasure-epoch snap subject-id))
+                (ep (fx+ prev-ep 1))
+                (erow (dbt/make-dbrow subject-id (vec (dbt/DbInt subject-id) (dbt/DbInt ep))))
+                (jrows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) (PK-SCAN-MIN) nil))
+                (iid (next-intent-id-loop jrows 0))
+                (intent (make-cleanupintent iid subject-id "erasure" ep 0 targets required-sinks 0)))
+           (match (st/db-txn-put tx (PRIVACY-ERASED-TABLE-ID) erow)
+             ((res/Err e) (res/Err e))
+             ((res/Ok tx1)
+              (match (st/db-txn-put tx1 (PRIVACY-JOURNAL-TABLE-ID) (intent->row intent))
+                ((res/Err e) (res/Err e))
+                ((res/Ok tx2)
+                 (match (delete-targets-txn tx2 targets 0)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok pr) (res/Ok (cons (car pr) (cons intent (cdr pr)))))))))))))))
+
+  ;; Execute atomic OLTP erasure on an in-memory DbEngine.
+  (def privacy-begin-erasure-mem ((eng st/DbEngine) (subject-id i64)
+                                  (targets (list CleanupTarget)) (required-sinks i64))
+      -> (res/Result (tuple st/DbEngine CleanupIntent i64) str)
+    (match (st/db-exec-txn eng (make-begin-erasure-txn subject-id targets required-sinks))
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok r)
+       (let ((pr (at r 1)))
+         (res/Ok (vec (at r 0) (car pr) (cdr pr)))))))
+
+  ;; Execute atomic OLTP erasure on a durable DiskDb via disk-db-exec-txn-checked.
+  (def privacy-begin-erasure-disk ((ddb stg/DiskDb) (subject-id i64)
+                                   (targets (list CleanupTarget)) (required-sinks i64))
+      -> (pair stg/DiskDb (res/Result (pair CleanupIntent i64) str)) (!fs !try)
+    (match (stg/disk-db-exec-txn-checked ddb (make-begin-erasure-txn subject-id targets required-sinks))
+      ((stg/DiskTxnOk d1 pr)
+       (if (stg/diskdb-fenced-p d1)
+         (cons d1 (res/Err "privacy-erasure: DiskDb fenced after begin-erasure"))
+         (cons d1 (res/Ok pr))))
+      ((stg/DiskTxnErr d1 e) (cons d1 (res/Err (dbt/db-err-msg e))))))
+
+  ;; Pure transaction body recording one per-purpose consent revocation intent.
+  (def- make-consent-revoke-txn ((subject-id i64) (consent-epoch i64) (revoked-purpose-bit i64)
+                                 (targets (list CleanupTarget)) (required-sinks i64))
+      -> (fn (st/DbTxn) (res/Result (pair st/DbTxn CleanupIntent) dbt/DbErr))
+    (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn CleanupIntent) dbt/DbErr)
+      (cond
+        ((not (pol/privacy-valid-id-p subject-id))
+         (res/Err (dbt/DbErrConstraint "privacy-consent-revoke: invalid subject-id")))
+        ((not (or (fx= revoked-purpose-bit 2) (fx= revoked-purpose-bit 4) (fx= revoked-purpose-bit 8)))
+         (res/Err (dbt/DbErrConstraint "privacy-consent-revoke: revoked purpose must be ANALYTICS(2), ML_RANKING(4), or ML_TRAINING(8)")))
+        ((or (fx< required-sinks 0) (fx> required-sinks 7))
+         (res/Err (dbt/DbErrConstraint "privacy-consent-revoke: required-sinks must be in 0..7")))
+        (t
+         (let* ((snap (st/dbtxn-staging-snap tx))
+                (jrows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) (PK-SCAN-MIN) nil))
+                (iid (next-intent-id-loop jrows 0))
+                (intent (make-cleanupintent iid subject-id "consent_revoke"
+                                            consent-epoch revoked-purpose-bit
+                                            targets required-sinks 0)))
+           (match (st/db-txn-put tx (PRIVACY-JOURNAL-TABLE-ID) (intent->row intent))
+             ((res/Err e) (res/Err e))
+             ((res/Ok tx1) (res/Ok (cons tx1 intent)))))))))
+
+  ;; Record a consent-revocation intent on an in-memory DbEngine.
+  (def privacy-begin-consent-revoke-mem ((eng st/DbEngine) (subject-id i64) (consent-epoch i64)
+                                         (revoked-purpose-bit i64) (targets (list CleanupTarget))
+                                         (required-sinks i64))
+      -> (res/Result (pair st/DbEngine CleanupIntent) str)
+    (match (st/db-exec-txn eng (make-consent-revoke-txn subject-id consent-epoch
+                                                        revoked-purpose-bit targets required-sinks))
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok r) (res/Ok (cons (at r 0) (at r 1))))))
+
+  ;; Record a consent-revocation intent on a durable DiskDb.
+  (def privacy-begin-consent-revoke-disk ((ddb stg/DiskDb) (subject-id i64) (consent-epoch i64)
+                                          (revoked-purpose-bit i64) (targets (list CleanupTarget))
+                                          (required-sinks i64))
+      -> (pair stg/DiskDb (res/Result CleanupIntent str)) (!fs !try)
+    (match (stg/disk-db-exec-txn-checked
+             ddb (make-consent-revoke-txn subject-id consent-epoch
+                                          revoked-purpose-bit targets required-sinks))
+      ((stg/DiskTxnOk d1 it)
+       (if (stg/diskdb-fenced-p d1)
+         (cons d1 (res/Err "privacy-consent-revoke: DiskDb fenced"))
+         (cons d1 (res/Ok it))))
+      ((stg/DiskTxnErr d1 e) (cons d1 (res/Err (dbt/db-err-msg e))))))
+
+  ;; Pure txn body acknowledging one registered sink bit (idempotent bitmask OR).
+  (def- make-ack-sink-txn ((intent-id i64) (sink-bit i64))
+      -> (fn (st/DbTxn) (res/Result (pair st/DbTxn CleanupIntent) dbt/DbErr))
+    (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn CleanupIntent) dbt/DbErr)
+      (if (not (or (fx= sink-bit 1) (fx= sink-bit 2) (fx= sink-bit 4)))
+        (res/Err (dbt/DbErrConstraint "privacy-ack-sink: sink-bit must be 1, 2, or 4"))
+        (match (st/db-txn-get tx (PRIVACY-JOURNAL-TABLE-ID) intent-id)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (let* ((it (row->intent (cdr pr)))
+                  (ack1 (fxor (cleanupintent-acked-sinks it) sink-bit))
+                  (it1 (cleanupintent-with-acked-sinks it ack1)))
+             (match (st/db-txn-put (car pr) (PRIVACY-JOURNAL-TABLE-ID) (intent->row it1))
+               ((res/Err e) (res/Err e))
+               ((res/Ok tx1) (res/Ok (cons tx1 it1))))))))))
+
+  ;; Acknowledge a completed sink on an in-memory DbEngine.
+  (def privacy-ack-cleanup-sink-mem ((eng st/DbEngine) (intent-id i64) (sink-bit i64))
+      -> (res/Result (pair st/DbEngine CleanupIntent) str)
+    (match (st/db-exec-txn eng (make-ack-sink-txn intent-id sink-bit))
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok r) (res/Ok (cons (at r 0) (at r 1))))))
+
+  ;; Acknowledge a completed sink on a durable DiskDb.
+  (def privacy-ack-cleanup-sink-disk ((ddb stg/DiskDb) (intent-id i64) (sink-bit i64))
+      -> (pair stg/DiskDb (res/Result CleanupIntent str)) (!fs !try)
+    (match (stg/disk-db-exec-txn-checked ddb (make-ack-sink-txn intent-id sink-bit))
+      ((stg/DiskTxnOk d1 it)
+       (if (stg/diskdb-fenced-p d1)
+         (cons d1 (res/Err "privacy-ack-sink: DiskDb fenced"))
+         (cons d1 (res/Ok it))))
+      ((stg/DiskTxnErr d1 e) (cons d1 (res/Err (dbt/db-err-msg e))))))
+
+  ;; Issue an ErasureReceipt ONLY once acked_sinks covers required_sinks (fails closed otherwise).
+  ;; Note: receipt-sha256 is a deterministic SHA-256 integrity digest (not a signed MAC).
+  (def privacy-issue-receipt ((it CleanupIntent) (oltp-deleted i64)) -> (res/Result ErasureReceipt str)
+    (let ((req (cleanupintent-required-sinks it))
+          (ack (cleanupintent-acked-sinks it)))
+      (if (not (fx= (fxand ack req) req))
+        (res/Err (cat "privacy-issue-receipt: pending sinks remain (req="
+                      (str req) ", ack=" (str ack) ")"))
+        (let ((dig (pol/privacy-sha256-hex (cat "erasure-rcpt-v1|"
+                                (str (cleanupintent-intent-id it)) "|"
+                                (str (cleanupintent-subject-id it)) "|"
+                                (cleanupintent-kind it) "|"
+                                (str (cleanupintent-epoch it)) "|"
+                                (str oltp-deleted) "|"
+                                (str req) "|" (str ack)))))
+          (res/Ok (make-erasurereceipt
+                    (cleanupintent-intent-id it)
+                    (cleanupintent-subject-id it)
+                    (cleanupintent-epoch it)
+                    oltp-deleted req ack dig))))))
+)

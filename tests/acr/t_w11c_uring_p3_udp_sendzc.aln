@@ -6,7 +6,7 @@
 
 (import acr_net :as net)
 (import acr_supervisor :as sup)
-(import exp.str :as s)
+(import str :as s)
 
 ;; Fail at the first invariant violation with a fixture-specific diagnostic.
 (def- assert-ok ((label str) (ok any)) -> bool

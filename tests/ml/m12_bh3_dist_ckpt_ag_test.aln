@@ -3,22 +3,22 @@
 ;;; Run from repo root:
 ;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/m12_bh3_dist_ckpt_ag_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as opt)
-(import exp.ml.mixed_precision :as mprec)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.dist :as dist)
-(import exp.ml.trainer_core :as tc)
-(import exp.ml.trainer :as tr)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.mixed_precision :as mprec)
+(import ml.ckpt :as ckpt)
+(import ml.dist :as dist)
+(import ml.trainer_core :as tc)
+(import ml.trainer :as tr)
+(import ml.cuda_graph :as cg)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; Returns t if x is within tol of y.
 (def- close-p ((x f64) (y f64) (tol f64)) -> bool

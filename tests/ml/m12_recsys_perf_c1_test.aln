@@ -14,16 +14,16 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_recsys_perf_c1_test.aln --run main
 ;;; Optional env: ALIEN_ML_RT=<path-to-daemon> (e.g. Clang ASan+UBSan build).
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.ann :as ann)
-(import exp.ml.ann_rt :as art)
-(import exp.ml.tbe_rt :as tbrt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
+(import ml.tbe_rt :as tbrt)
 
 ;; Unwraps (ok . v) or fails with the step name.
 (def assert-ok ((name str) (res any)) -> any
@@ -79,7 +79,7 @@
     bad
     (diff-f32-f32 a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) bad (fx+ bad 1)))))
 
-;; Asserts daemon ANN result equals pure exp.ml.ann result bit-for-bit.
+;; Asserts daemon ANN result equals pure ml.ann result bit-for-bit.
 (def assert-ann-exact ((name str) (got any) (ref any) (cnt i64)) -> bool
   (let ((lb (diff-i64 (cdr got) (cdr ref) 0 cnt 0))
         (db (diff-f32-f64 (car got) (car ref) 0 cnt 0)))

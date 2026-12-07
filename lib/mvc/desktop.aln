@@ -1,0 +1,229 @@
+;;; lib/mvc/desktop.aln -- Offline-first Native Desktop MVC host over a SINGLE authoritative
+;;; db.storage/DiskDb root, mvc.display (RGBA/PNG + SHA-256 pixel cache + unconditional
+;;; hit-binding refresh), and mvc.sync (SyncCursor + SyncOutbox persisted atomically in reserved
+;;; table ID 65500, disjoint from user tables 10..65499).
+;;; Effects: !fs !fs-ro !io !try. Zero global mutable state, Wave R0 compliant.
+
+(module mvc.desktop
+  (export
+    DESKTOP-SYNC-TABLE-ID DESKTOP-DB-MAX-ROWS DESKTOP-DB-CKPT-THRESH
+    DesktopSession desktopsession-p desktopsession-ddb desktopsession-dir
+    desktopsession-mode desktopsession-w-px desktopsession-h-px
+    desktopsession-frame-seq desktopsession-frame desktopsession-canvas
+    desktopsession-last-fp desktopsession-fenced
+    desktop-sync-schema desktop-open-or-create desktop-exec-txn
+    desktop-ensure-sync-table desktop-save-sync-json desktop-load-sync-json
+    desktop-render desktop-click desktop-close)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.storage :as stg)
+  (import ttf :as ttf)
+  (import raster :as raster)
+  (import touch.ui :as ui)
+  (import touch.layout :as mlay)
+  (import browser.limits :as blim)
+  (import mvc.core :as core)
+  (import mvc.display :as disp)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants, Reserved Sync Table & Authoritative Session Struct
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reserved desktop local sync metadata table ID (disjoint from user/app tables 10..65499).
+  (def DESKTOP-SYNC-TABLE-ID () -> i64 65500)
+  (def DESKTOP-DB-MAX-ROWS () -> i64 1000000)
+  (def DESKTOP-DB-CKPT-THRESH () -> i64 4194304)
+
+  ;; Authoritative native desktop MVC session (ONE DiskDb root; no duplicate unsynced DbEngine).
+  (struct DesktopSession
+    (ddb stg/DiskDb)
+    (dir str)
+    (mode stg/DurabilityMode)
+    (w-px i64)
+    (h-px i64)
+    (frame-seq i64)
+    (frame (? disp/DisplayFrame))
+    (canvas (? raster/Canvas))
+    (last-fp str)
+    (fenced bool))
+
+  ;; TableSchema for reserved table 65500 (_mvc_desktop_sync: pk=1 -> sync JSON blob).
+  (def desktop-sync-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (DESKTOP-SYNC-TABLE-ID) "_mvc_desktop_sync" 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "blob" 'str nil ""))
+      nil 'local))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Strict Empty-Dir-Only Open / Create & Checked Both-Branch Transactions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scan directory entries (excluding "." and "..") returning #(has-manifest has-other).
+  (def- scan-dir-entries ((ents (list str)) (has-man bool) (has-other bool)) -> (pair bool bool)
+    (if (null ents)
+      (cons has-man has-other)
+      (let ((e (car ents)))
+        (cond
+          ((or (equal e ".") (equal e "..")) (scan-dir-entries (cdr ents) has-man has-other))
+          ((equal e "MANIFEST") (scan-dir-entries (cdr ents) t has-other))
+          (t (scan-dir-entries (cdr ents) has-man t))))))
+
+  ;; Open existing DiskDb via 4-arg disk-db-open-mode OR create ONLY on a genuinely empty directory
+  ;; (zero non-dot entries from checked sys-readdir; partial manifest-less dirs fail closed!).
+  ;; For DurableMemory, creates an in-memory DiskDb without touching disk.
+  (def desktop-open-or-create ((dir str) (mode stg/DurabilityMode) (db-uuid str)
+                               (w-px i64) (h-px i64)) -> (res/Result DesktopSession str) (!fs !fs-ro !try)
+    (match mode
+      ((stg/DurableMemory)
+       (match (stg/disk-db-create dir db-uuid mode (DESKTOP-DB-MAX-ROWS) (DESKTOP-DB-CKPT-THRESH))
+         ((res/Err e) (res/Err (dbt/db-err-msg e)))
+         ((res/Ok ddb)
+          (res/Ok (make-desktopsession ddb dir mode w-px h-px 0 nil nil "" (stg/diskdb-fenced-p ddb))))))
+      (_
+       (let ((rd (xa-try (lambda () -> (? (list str)) (sys-readdir dir)))))
+         (if (or (not (vecp rd)) (not (eq (at rd 0) 'ok)))
+           (res/Err (cat "desktop-db: failed to inspect directory " dir))
+           (let ((ents (at rd 1)))
+             (if (null ents)
+               ;; Empty directory (zero entries) -> create cleanly (retry open once if concurrent race).
+               (match (stg/disk-db-create dir db-uuid mode (DESKTOP-DB-MAX-ROWS) (DESKTOP-DB-CKPT-THRESH))
+                 ((res/Ok ddb)
+                  (res/Ok (make-desktopsession ddb dir mode w-px h-px 0 nil nil "" (stg/diskdb-fenced-p ddb))))
+                 ((res/Err e)
+                  (match (stg/disk-db-open-mode dir (DESKTOP-DB-MAX-ROWS) (DESKTOP-DB-CKPT-THRESH) mode)
+                    ((res/Ok ddb2)
+                     (res/Ok (make-desktopsession ddb2 dir mode w-px h-px 0 nil nil "" (stg/diskdb-fenced-p ddb2))))
+                    ((res/Err _) (res/Err (dbt/db-err-msg e))))))
+               (let* ((sc (scan-dir-entries ents nil nil))
+                      (has-man (car sc))
+                      (has-other (cdr sc)))
+                 (cond
+                   (has-man
+                    (match (stg/disk-db-open-mode dir (DESKTOP-DB-MAX-ROWS) (DESKTOP-DB-CKPT-THRESH) mode)
+                      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                      ((res/Ok ddb)
+                       (res/Ok (make-desktopsession ddb dir mode w-px h-px 0 nil nil "" (stg/diskdb-fenced-p ddb))))))
+                   (has-other
+                    (res/Err "desktop-db: refusing to initialize non-empty directory lacking MANIFEST"))
+                   (t
+                    (match (stg/disk-db-create dir db-uuid mode (DESKTOP-DB-MAX-ROWS) (DESKTOP-DB-CKPT-THRESH))
+                      ((res/Ok ddb)
+                       (res/Ok (make-desktopsession ddb dir mode w-px h-px 0 nil nil "" (stg/diskdb-fenced-p ddb))))
+                      ((res/Err e)
+                       (match (stg/disk-db-open-mode dir (DESKTOP-DB-MAX-ROWS) (DESKTOP-DB-CKPT-THRESH) mode)
+                         ((res/Ok ddb2)
+                          (res/Ok (make-desktopsession ddb2 dir mode w-px h-px 0 nil nil "" (stg/diskdb-fenced-p ddb2))))
+                         ((res/Err _) (res/Err (dbt/db-err-msg e))))))))))))))))
+
+  ;; Execute an atomic multi-table transaction on the single authoritative DiskDb root,
+  ;; ALWAYS adopting the returned replacement handle on BOTH DiskTxnOk AND DiskTxnErr and checking fencing.
+  (def (desktop-exec-txn a) ((sess DesktopSession)
+                             (f (fn (st/DbTxn) (res/Result (pair st/DbTxn a) dbt/DbErr))))
+      -> (pair DesktopSession (res/Result a core/RepoErr)) (!fs !try)
+    (if (desktopsession-fenced sess)
+      (cons sess (res/Err (core/RepoErrFenced "desktop-db: handle already fenced")))
+      (match (stg/disk-db-exec-txn-checked (desktopsession-ddb sess) f)
+        ((stg/DiskTxnOk ddb1 val)
+         (let* ((fenced (stg/diskdb-fenced-p ddb1))
+                (s1 (desktopsession-with-fenced (desktopsession-with-ddb sess ddb1) fenced)))
+           (if fenced
+             (cons s1 (res/Err (core/RepoErrFenced "desktop-db: committed then fenced")))
+             (cons s1 (res/Ok val)))))
+        ((stg/DiskTxnErr ddb1 err)
+         (let* ((fenced (stg/diskdb-fenced-p ddb1))
+                (s1 (desktopsession-with-fenced (desktopsession-with-ddb sess ddb1) fenced)))
+           (if fenced
+             (cons s1 (res/Err (core/RepoErrFenced (cat "uncertain fenced write: " (dbt/db-err-msg err)))))
+             (cons s1 (res/Err (core/RepoErrConflict (dbt/db-err-msg err))))))))))
+
+  ;; Ensure reserved sync metadata table 65500 exists inside DiskDb.
+  (def desktop-ensure-sync-table ((sess DesktopSession))
+      -> (pair DesktopSession (res/Result bool core/RepoErr)) (!fs !try)
+    (match (st/db-table-by-id (stg/diskdb-snap (desktopsession-ddb sess)) (DESKTOP-SYNC-TABLE-ID))
+      ((res/Ok _) (cons sess (res/Ok t)))
+      ((res/Err _)
+       (desktop-exec-txn sess
+         (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+           (match (st/db-txn-create-table tx (desktop-sync-schema))
+             ((res/Err e) (res/Err e))
+             ((res/Ok tx1) (res/Ok (cons tx1 t)))))))))
+
+  ;; Persist serialized SyncCursor + SyncOutbox JSON inside reserved table 65500 (pk = 1).
+  (def desktop-save-sync-json ((sess DesktopSession) (blob str))
+      -> (pair DesktopSession (res/Result bool core/RepoErr)) (!fs !try)
+    (let ((r0 (desktop-ensure-sync-table sess)))
+      (match (cdr r0)
+        ((res/Err e) r0)
+        ((res/Ok _)
+         (desktop-exec-txn (car r0)
+           (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+             (let ((row (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText blob)))))
+               (match (st/db-txn-put tx (DESKTOP-SYNC-TABLE-ID) row)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tx1) (res/Ok (cons tx1 t)))))))))))
+
+  ;; Load persisted sync JSON from reserved table 65500 (nil when absent).
+  (def desktop-load-sync-json ((sess DesktopSession)) -> (? str)
+    (let ((snap (stg/diskdb-snap (desktopsession-ddb sess))))
+      (match (st/db-snap-get snap (DESKTOP-SYNC-TABLE-ID) 1)
+        ((res/Err _) nil)
+        ((res/Ok row)
+         (if (null row)
+           nil
+           (match (at (dbt/dbrow-vals row) 1)
+             ((dbt/DbText s) s)
+             (_ nil)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Display Rendering (SHA-256 Pixel Cache + Unconditional Hit-Binding Refresh)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build DisplayFrame, skip full-frame rasterization when SHA-256 fingerprint matches, and
+  ;; UNCONDITIONALLY swap in the new (frame-seq, DisplayFrame) so handler-only updates work immediately!
+  (def desktop-render ((sess DesktopSession) (root ui/VNode) (bg-rgba i64) (ctx mlay/LayoutCtx)
+                       (font (? ttf/TtfFont)) (font-tag str) (limits blim/BrowserLimits))
+      -> (res/Result (pair DesktopSession bool) str)
+    (let ((next-seq (fx+ (desktopsession-frame-seq sess) 1)))
+      (match (disp/mvc-display-build root (desktopsession-w-px sess) (desktopsession-h-px sess)
+               bg-rgba next-seq "desktop" 1 ctx font-tag limits)
+        ((res/Err e) (res/Err e))
+        ((res/Ok df)
+         (let ((fp (disp/displayframe-fingerprint df)))
+           (if (and (equal fp (desktopsession-last-fp sess)) (not (null (desktopsession-canvas sess))))
+             ;; Pixels identical -> skip rasterization, but ALWAYS update frame-seq + DisplayFrame hit-bindings!
+             (res/Ok (cons (desktopsession-with-frame (desktopsession-with-frame-seq sess next-seq) df) nil))
+             (match (disp/mvc-display-render-rgba df font limits)
+               ((res/Err e) (res/Err e))
+               ((res/Ok cv)
+                (let* ((s1 (desktopsession-with-frame-seq sess next-seq))
+                       (s2 (desktopsession-with-frame s1 df))
+                       (s3 (desktopsession-with-canvas s2 cv))
+                       (s4 (desktopsession-with-last-fp s3 fp)))
+                  (res/Ok (cons s4 t)))))))))))
+
+  ;; Hit-test committed desktop frame at pointer (x-px, y-px).
+  (def desktop-click ((sess DesktopSession) (x-px i64) (y-px i64)) -> (? disp/DisplayHitBinding)
+    (let ((df (desktopsession-frame sess)))
+      (if (null df) nil (disp/mvc-display-hit-test df x-px y-px))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Safe Shutdown: Checkpoint + Fence Check + Unconditional Checked Close
+  ;; ---------------------------------------------------------------------------
+
+  (def desktop-close ((sess DesktopSession)) -> (res/Result bool str) (!fs !try)
+    (let ((ddb (desktopsession-ddb sess)))
+      (match (stg/disk-db-checkpoint ddb)
+        ((res/Ok ddb1)
+         (let ((fenced (stg/diskdb-fenced-p ddb1))
+               (closed (stg/disk-db-close ddb1)))
+           (cond
+             ((and fenced (not closed)) (res/Err "desktop-db: fenced after checkpoint and close failed"))
+             (fenced (res/Err "desktop-db: fenced after checkpoint"))
+             ((not closed) (res/Err "desktop-db: disk-db-close returned false"))
+             (t (res/Ok t)))))
+        ((res/Err e)
+         (let ((closed (stg/disk-db-close ddb)))
+           (res/Err (cat "desktop-db: checkpoint failed (" (dbt/db-err-msg e) ")"
+                         (if closed "" "; close also failed")))))))))

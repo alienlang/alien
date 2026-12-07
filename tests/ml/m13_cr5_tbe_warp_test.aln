@@ -14,9 +14,9 @@
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr5_tbe_warp_test.aln --run main
 ;;; (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one from ext/ml).
 
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (ok bool)) -> bool

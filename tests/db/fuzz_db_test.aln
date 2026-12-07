@@ -2,14 +2,14 @@
 ;;; Exercises persistent indexes, binary recovery, SI schedules, SQL rendering, AQL aggregates, and AlienGraph invariants.
 
 (import result :as res)
-(import exp.testkit :as tk)
-(import exp.db.types :as dbt)
-(import exp.db.btree :as bt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.db.sql_render :as sr)
-(import exp.db.aql :as aq)
-(import exp.db.graph :as gr)
+(import testkit :as tk)
+(import db.types :as dbt)
+(import db.btree :as bt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.sql_render :as sr)
+(import db.aql :as aq)
+(import db.graph :as gr)
 
 ;; Report one failed invariant without aborting the remaining fuzz phases.
 (def- check ((label str) (ok bool)) -> bool !io

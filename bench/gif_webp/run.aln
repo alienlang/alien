@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; Head-to-head pinned, interleaved, SHA-256-verified benchmark for GIF89a, VP8L WebP, and BMP24/32.
 ;;; Usage: ./bench/gif_webp/run.aln <scratch-dir> [cpu] [rounds]
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.bench :as stat)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
+(import san_probe :as sp)
 
 ;; Resolves an external executable, preferring unwrapped system node/python3 binaries over telemetry wrappers.
 (def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)
@@ -61,7 +61,7 @@
         (verify-decode t0 (cdr arms) dir cpu wl got)
         (error (cat "SHA-256 mismatch on " wl " for " a ": " got " vs " want))))))
 
-;; Verifies GIF encoder outputs by decoding every arm's GIF with both Go image/gif and Alien exp.gif.
+;; Verifies GIF encoder outputs by decoding every arm's GIF with both Go image/gif and Alien gif.
 (def- verify-gif-enc ((t0 Tools) (arms (list str)) (dir str) (cpu str)) -> str !exec
   (if (null arms) "ALL_DECODED_BY_GO_AND_ALIEN"
     (let* ((a (car arms)) (_ (run-arm t0 a dir cpu "gif-enc-512" "verify"))

@@ -1,0 +1,378 @@
+;;; lib/mvc/os.aln -- Universal AlienMVC AlienOS capability-isolated 2-user-domain (4-domain manifest) runner over
+;;; unmodified os + os_ref + os_ref_life.
+;;; Enforces disjoint os-run invocations for untrusted `app` vs separate `compositor` (blocking
+;;; os-switch-role escalation), least-privilege manifest (rights = 3 R|W on /app, zero G/K revoke
+;;; right, /etc immutable, allowed_dst = ["compositor"]), FileCap CAS persistence (<= 65,536 B
+;;; whole-snapshot cap), renderable CompactDisplayFrame zero-copy os-send-move + os-release-frame,
+;;; 2-phase (frame-seq, hit-idx) click handoff with needs-repaint preservation, and executable
+;;; ERR_ARG / ERR_PATH / ERR_RIGHTS / ERR_MOVED isolation proofs.
+;;; 100% pure (--caps none), zero !dyn, Wave R0 compliant (wraps os_ref kernel state map).
+
+(module mvc.os
+  (export
+    OS-MVC-MAX-STATE-BYTES OS-MVC-APP-VFS-RIGHTS OS-MVC-ISOLATION-G-RIGHTS
+    OsMvcSession osmvc-session-kst osmvc-session-frame-seq
+    osmvc-session-validated osmvc-session-canvas osmvc-session-needs-repaint
+    OsCompositorOut make-oscompositorout oscompositorout-p
+    oscompositorout-ok oscompositorout-err oscompositorout-session
+    oscompositorout-frame oscompositorout-canvas oscompositorout-run
+    OsStepOut make-osstepout osstepout-p osstepout-ok osstepout-err
+    osstepout-session osstepout-app-run osstepout-comp-out
+    OsIsoProof make-osisoproof osisoproof-p
+    osisoproof-switch-denied osisoproof-path-denied osisoproof-ro-denied
+    osisoproof-moved-denied osisoproof-comp-painted osisoproof-all-ok
+    os-mvc-filename-ok-p os-mvc-manifest-json os-mvc-boot
+    os-mvc-save-state os-mvc-load-state os-mvc-submit-frame
+    os-mvc-run-app os-mvc-run-compositor os-mvc-step
+    os-mvc-verify-isolation)
+
+  (import result :as res)
+  (import json :as json)
+  (import ttf :as ttf)
+  (import raster :as raster)
+  (import os_sys :as y)
+  (import os_ref :as r)
+  (import os_ref_life :as life)
+  (import os :as os)
+  (import browser.limits :as blim)
+  (import browser.paint :as paint)
+  (import mvc.display :as disp)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Frozen Constants, Generic Session Handle & Result Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; AlienOS os_vfs per-file cap (whole-snapshot admission check).
+  (def OS-MVC-MAX-STATE-BYTES () -> i64 65536)
+  ;; Least-privilege app VFS rights: R (1) | W (2) = 3 (ZERO Grant bit 32, ZERO Revoke bit 64).
+  (def OS-MVC-APP-VFS-RIGHTS () -> i64 3)
+  ;; Separate isolation-fixture rights: R (1) | W (2) | G (32) = 35 ONLY to exercise os-attenuate-ro.
+  (def OS-MVC-ISOLATION-G-RIGHTS () -> i64 35)
+
+  ;; Concrete AlienOS MVC session wrapping os_ref kernel state, committed compositor frame, and repaint latch.
+  (struct OsMvcSession
+    (kst (map str any))
+    (frame-seq i64)
+    (validated (? paint/ValidatedFrame))
+    (canvas (? raster/Canvas))
+    (needs-repaint bool)
+    (app-vfs-rights i64))
+
+  (def osmvc-session-kst ((s OsMvcSession)) -> (map str any) (osmvcsession-kst s))
+  (def osmvc-session-frame-seq ((s OsMvcSession)) -> i64 (osmvcsession-frame-seq s))
+  (def osmvc-session-validated ((s OsMvcSession)) -> (? paint/ValidatedFrame) (osmvcsession-validated s))
+  (def osmvc-session-canvas ((s OsMvcSession)) -> (? raster/Canvas) (osmvcsession-canvas s))
+  (def osmvc-session-needs-repaint ((s OsMvcSession)) -> bool (osmvcsession-needs-repaint s))
+
+  ;; Outcome of one disjoint compositor os-run + untrusted frame decode/validate/paint pass.
+  (struct OsCompositorOut
+    (ok bool)
+    (err str)
+    (session OsMvcSession)
+    (frame (? disp/CompactFrameOut))
+    (canvas (? raster/Canvas))
+    (run (? os/RunOut)))
+
+  ;; Outcome of one full 2-phase interactive turn (app os-run + compositor os-run + kernel ref-drain).
+  (struct OsStepOut
+    (ok bool)
+    (err str)
+    (session OsMvcSession)
+    (app-run (? os/RunOut))
+    (comp-out (? OsCompositorOut)))
+
+  ;; Result of live capability-isolation verification on os-ref-driver.
+  (struct OsIsoProof
+    (switch-denied bool)
+    (path-denied bool)
+    (ro-denied bool)
+    (moved-denied bool)
+    (comp-painted bool)
+    (all-ok bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Least-Privilege 4-Domain Manifest & Boot
+  ;; ---------------------------------------------------------------------------
+
+  (def- fname-byte-ok-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 46) (fx= b 95) (fx= b 45)))
+
+  (def- fname-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (fname-byte-ok-p (byte s i)) (fname-loop s (fx+ i 1) n))))
+
+  ;; Strict relative /app filename validator: ^[a-z0-9._-]{1,48}$ excluding "." and "..".
+  (def os-mvc-filename-ok-p ((fname str)) -> bool
+    (let ((n (len fname)))
+      (and (fx>= n 1) (fx<= n 48) (not (equal fname ".")) (not (equal fname ".."))
+           (fname-loop fname 0 n))))
+
+  ;; Build least-privilege 4-domain, 4-object manifest JSON for os_ref.
+  (def os-mvc-manifest-json ((initial-files (map str str)) (app-vfs-rights i64)) -> str
+    (let ((files0 (put initial-files "/etc/policy" "immutable=1")))
+      (cat "{\"domains\":["
+           "{\"name\":\"kernel\",\"sup\":\"\",\"role\":\"microkernel\"},"
+           "{\"name\":\"init\",\"sup\":\"kernel\",\"role\":\"supervisor\"},"
+           "{\"name\":\"app\",\"sup\":\"init\",\"role\":\"untrusted\"},"
+           "{\"name\":\"compositor\",\"sup\":\"init\",\"role\":\"service\"}"
+           "],\"objects\":["
+           "{\"id\":\"o1\",\"kind\":\"vfs\",\"name\":\"appfs\",\"owner\":\"kernel\"},"
+           "{\"id\":\"o2\",\"kind\":\"ipc-chan\",\"name\":\"display-bus\",\"owner\":\"kernel\","
+           "\"allowed_dst\":[\"compositor\"],\"max_bytes\":4096},"
+           "{\"id\":\"o3\",\"kind\":\"clock\",\"name\":\"clk0\",\"owner\":\"kernel\"},"
+           "{\"id\":\"o4\",\"kind\":\"sysinfo\",\"name\":\"sysinfo\",\"owner\":\"kernel\"}"
+           "],\"default_caps\":["
+           "{\"obj\":\"o1\",\"owner\":\"app\",\"rights\":" (str app-vfs-rights) ",\"prefix\":\"/app\"},"
+           "{\"obj\":\"o2\",\"owner\":\"app\",\"rights\":" (str (y/os-right-s)) ",\"prefix\":\"\"},"
+           "{\"obj\":\"o2\",\"owner\":\"compositor\",\"rights\":" (str (y/os-right-v)) ",\"prefix\":\"\"}"
+           "],\"immutable_prefixes\":[\"/etc\"],\"initial_vfs\":" (json/stringify files0)
+           ",\"quota_file\":" (str (OS-MVC-MAX-STATE-BYTES))
+           ",\"quota_total\":4194304,\"max_files\":256,\"framed_ro\":false}")))
+
+  ;; Boot a fresh AlienOS MVC session with least-privilege rights (app gets R|W = 3 on /app, zero G/K).
+  (def- boot-with-rights ((initial-files (map str str)) (vfs-rights i64))
+      -> (res/Result OsMvcSession str)
+    (let ((mp (json/parse (os-mvc-manifest-json initial-files vfs-rights))))
+      (if (not (car mp))
+        (res/Err (str (cdr mp)))
+        (let ((br (r/ref-boot 1 0 (cdr mp))))
+          (if (not (at br 0))
+            (res/Err (str (at br 1)))
+            (res/Ok (make-osmvcsession (at br 1) 0 nil nil nil vfs-rights)))))))
+
+  (def os-mvc-boot ((initial-files (map str str))) -> (res/Result OsMvcSession str)
+    (boot-with-rights initial-files (OS-MVC-APP-VFS-RIGHTS)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Tier-1 OsProg Helpers (FileCap CAS Persistence & Linear Frame Submit)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Persist state bytes under /app/<fname> using FileCap CAS (whole-snapshot <= 65,536 B).
+  (def os-mvc-save-state ((dir os/DirCap) (fname str) (payload str) (k (fn (os/OsRes) os/OsProg))) -> os/OsProg
+    (cond
+      ((not (os-mvc-filename-ok-p fname))
+       (k (os/make-osres nil nil (y/os-err "ERR_PATH" "invalid /app state filename"))))
+      ((fx> (len payload) (OS-MVC-MAX-STATE-BYTES))
+       (k (os/make-osres nil nil (y/os-err "ERR_QUOTA" "whole snapshot exceeds 65536 B"))))
+      (t
+       (os/os-try (op (os/os-open-at dir fname (OS-MVC-APP-VFS-RIGHTS)))
+         (if (os/osres-ok op)
+           (os/os-do (os/os-write (os/osres-val op) payload) k)
+           (if (equal (os/os-err-code (os/osres-err op)) "ERR_ENOENT")
+             (os/os-try (cr (os/os-create-at dir fname))
+               (if (not (os/osres-ok cr))
+                 (k cr)
+                 (os/os-do (os/os-write (os/osres-val cr) payload) k)))
+             (k op)))))))
+
+  ;; Load persisted state bytes from /app/<fname> via injected DirCap.
+  (def os-mvc-load-state ((dir os/DirCap) (fname str) (k (fn (os/OsRes) os/OsProg))) -> os/OsProg
+    (if (not (os-mvc-filename-ok-p fname))
+      (k (os/make-osres nil nil (y/os-err "ERR_PATH" "invalid /app state filename")))
+      (os/os-try (op (os/os-open-at dir fname (y/os-right-r)))
+        (if (not (os/osres-ok op))
+          (k op)
+          (os/os-do (os/os-read (os/osres-val op)) k)))))
+
+  ;; Encode DisplayFrame -> allocate linear FrameCap -> os-send-move to compositor.
+  ;; On send failure (ERR_LIMIT/ERR_DST/ERR_SIZE), releases the linear frame cleanly so no slot leaks.
+  (def os-mvc-submit-frame ((tx os/TxCap) (df disp/DisplayFrame) (k (fn (os/OsRes) os/OsProg))) -> os/OsProg
+    (match (disp/mvc-display-encode-frame df)
+      ((res/Err e) (k (os/make-osres nil nil (y/os-err "ERR_SIZE" e))))
+      ((res/Ok raw)
+       (os/os-try (al (os/os-alloc-frame "mvc-frame" raw))
+         (if (not (os/osres-ok al))
+           (k al)
+           (let ((fcap (os/osres-val al)))
+             (os/os-try (sm (os/os-send-move tx fcap))
+               (if (os/osres-ok sm)
+                 (k (os/make-osres t fcap ""))
+                 (os/os-try (_ (os/os-release-frame fcap))
+                   (k sm))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Disjoint os-run Launchers (App Domain vs Separate Compositor Domain)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Launch ONLY the untrusted `app` role in its own os-run (zero compositor role in launch map!).
+  (def os-mvc-run-app ((sess OsMvcSession) (spec os/AppSpec) (args (list str)) (fuel i64))
+      -> (pair OsMvcSession (res/Result os/RunOut str))
+    (let* ((drv (life/os-ref-driver))
+           (kst0 (osmvcsession-kst sess))
+           (vfs-r (osmvcsession-app-vfs-rights sess))
+           (p-app (r/ref-principal-of kst0 "app"))
+           (gjson (cat "[{\"name\":\"root\",\"kind\":\"dir\",\"slot\":\"c1\",\"mask\":" (str vfs-r)
+                       ",\"path\":\"/app\"},"
+                       "{\"name\":\"tx\",\"kind\":\"tx\",\"slot\":\"c2\",\"mask\":" (str (y/os-right-s))
+                       ",\"dst\":\"compositor\"},"
+                       "{\"name\":\"clock\",\"kind\":\"clock\",\"mask\":5},"
+                       "{\"name\":\"console\",\"kind\":\"console\",\"mask\":2}]"))
+           (gs (cdr (json/parse gjson)))
+           (row (put (put (put (cdr (json/parse "{}")) "role" "app") "principal" p-app) "grants" gs))
+           (lr (os/os-launch drv kst0 (list row))))
+      (if (not (at lr 1))
+        (cons sess (res/Err (str (at lr 2))))
+        (let* ((out (os/os-run drv (at lr 0) (at lr 2) spec args fuel))
+               (dr (life/ref-drain (os/runout-kst out)))
+               (sess1 (osmvcsession-with-kst sess (at dr 0))))
+          (cons sess1 (res/Ok out))))))
+
+  ;; Pure compositor OsProg: receives ONE linear frame, reads bytes, releases frame, exits with bytes in msg.
+  (def- compositor-recv-main ((ctx os/AppCtx)) -> os/OsProg
+    (let ((rx (os/os-bag-rx ctx "rx")))
+      (if (null rx)
+        (os/os-exit 1 (y/os-err "ERR_KIND" "missing rx grant"))
+        (os/os-try (rv (os/os-recv rx))
+          (if (not (os/osres-ok rv))
+            (os/os-exit 1 (os/osres-err rv))
+            (let ((fcap (os/osres-val rv)))
+              (if (null fcap)
+                (os/os-exit 2 "NO_FRAME")
+                (os/os-try (rd (os/os-read-frame fcap))
+                  (if (not (os/osres-ok rd))
+                    (os/os-try (_ (os/os-release-frame fcap))
+                      (os/os-exit 1 (os/osres-err rd)))
+                    (let ((payload (str (os/osres-val rd))))
+                      (os/os-try (_ (os/os-release-frame fcap))
+                        (os/os-exit 0 payload))))))))))))
+
+  (def- compositor-app-spec () -> os/AppSpec
+    (os/make-appspec "mvc-compositor" "Receive, release, and hand off compact DisplayFrame"
+      '("compositor") compositor-recv-main))
+
+  ;; Launch ONLY the `compositor` role in a separate os-run (zero VFS caps!), decode untrusted frame
+  ;; with strict trusted viewport/geometry/HIT-ACTION admission, validate, and paint RGBA canvas.
+  (def os-mvc-run-compositor ((sess OsMvcSession) (limits blim/BrowserLimits)
+                              (trusted-max-w i64) (trusted-max-h i64)
+                              (font (? ttf/TtfFont)) (fuel i64)) -> OsCompositorOut
+    (let* ((drv (life/os-ref-driver))
+           (kst0 (osmvcsession-kst sess))
+           (p-comp (r/ref-principal-of kst0 "compositor"))
+           (p-app (r/ref-principal-of kst0 "app"))
+           (gjson (cat "[{\"name\":\"rx\",\"kind\":\"rx\",\"slot\":\"c3\",\"mask\":" (str (y/os-right-v))
+                       "},{\"name\":\"console\",\"kind\":\"console\",\"mask\":2}]"))
+           (gs (cdr (json/parse gjson)))
+           (row (put (put (put (cdr (json/parse "{}")) "role" "compositor") "principal" p-comp) "grants" gs))
+           (lr (os/os-launch drv kst0 (list row))))
+      (if (not (at lr 1))
+        (make-oscompositorout nil (str (at lr 2)) (osmvcsession-with-needs-repaint sess t) nil nil nil)
+        (let* ((out (os/os-run drv (at lr 0) (at lr 2) (compositor-app-spec) nil fuel))
+               (dr (life/ref-drain (os/runout-kst out)))
+               (sess-k (osmvcsession-with-kst sess (at dr 0))))
+          (if (not (fx= (os/runout-code out) 0))
+            (make-oscompositorout nil (os/runout-msg out)
+              (osmvcsession-with-needs-repaint sess-k t) nil nil out)
+            (match (disp/mvc-display-decode-frame (os/runout-msg out) "app" (y/principal-gen p-app)
+                     limits trusted-max-w trusted-max-h)
+              ((res/Err e)
+               (make-oscompositorout nil e (osmvcsession-with-needs-repaint sess-k t) nil nil out))
+              ((res/Ok cf)
+               (match (paint/compositor-paint-rgba (disp/compactframeout-validated cf)
+                        (disp/compactframeout-w-px cf) (disp/compactframeout-h-px cf)
+                        (disp/compactframeout-bg-rgba cf) font limits)
+                 ((res/Err e)
+                  (make-oscompositorout nil e (osmvcsession-with-needs-repaint sess-k t) cf nil out))
+                 ((res/Ok cv)
+                  (let ((sess2 (make-osmvcsession (osmvcsession-kst sess-k)
+                                 (disp/compactframeout-frame-seq cf)
+                                 (disp/compactframeout-validated cf) cv nil
+                                 (osmvcsession-app-vfs-rights sess-k))))
+                    (make-oscompositorout t "" sess2 cf cv out)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Two-Phase Interactive Turn (Click -> (frame-seq, hit-idx) -> App -> Compositor)
+  ;; ---------------------------------------------------------------------------
+
+  (def os-mvc-step ((sess OsMvcSession) (spec os/AppSpec) (click-x-px i64) (click-y-px i64)
+                    (extra-args (list str)) (limits blim/BrowserLimits)
+                    (trusted-max-w i64) (trusted-max-h i64) (font (? ttf/TtfFont))) -> OsStepOut
+    (let* ((vf (osmvcsession-validated sess))
+           (hit (if (and (not (null vf)) (fx>= click-x-px 0) (fx>= click-y-px 0))
+                  (paint/compositor-hit-test vf (fx* click-x-px 16) (fx* click-y-px 16))
+                  nil))
+           (args (if (null hit)
+                   extra-args
+                   (append (list "click" (str (osmvcsession-frame-seq sess))
+                                 (str (paint/hitentry-target-idx hit)))
+                           extra-args)))
+           (ar (os-mvc-run-app sess spec args 256))
+           (sess1 (car ar)))
+      (match (cdr ar)
+        ((res/Err e)
+         (make-osstepout nil e (osmvcsession-with-needs-repaint sess1 t) nil nil))
+        ((res/Ok app-out)
+         (if (not (fx= (os/runout-code app-out) 0))
+           (make-osstepout nil (os/runout-msg app-out)
+             (osmvcsession-with-needs-repaint sess1 t) app-out nil)
+           (let ((cout (os-mvc-run-compositor sess1 limits trusted-max-w trusted-max-h font 128)))
+             (make-osstepout (oscompositorout-ok cout) (oscompositorout-err cout)
+               (oscompositorout-session cout) app-out cout)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Executable Capability-Isolation Proof Suite
+  ;; ---------------------------------------------------------------------------
+
+  (def- iso-app-main ((ctx os/AppCtx)) -> os/OsProg
+    (let ((root (os/os-bag-dir ctx "root")) (tx (os/os-bag-tx ctx "tx")))
+      (if (or (null root) (null tx))
+        (os/os-exit 1 "missing grants")
+        (os/os-try (sw (os/os-switch-role "compositor"))
+          (os/os-try (tr (os/os-open-at root "../etc/policy" 1))
+            (let ((frame-json "{\"v\":1,\"seq\":1,\"w\":64,\"h\":64,\"bg\":255,\"mh\":0,\"c\":[[\"r\",0,0,1024,1024,4278190335]]}"))
+              (os/os-try (al (os/os-alloc-frame "iso-frame" frame-json))
+                (if (not (os/osres-ok al))
+                  (os/os-exit 1 (os/osres-err al))
+                  (let ((fc (os/osres-val al)))
+                    (os/os-try (sm (os/os-send-move tx fc))
+                      (os/os-try (r1 (os/os-read-frame fc))
+                        (os/os-try (r2 (os/os-send-move tx fc))
+                          (let ((sw-ok (and (not (os/osres-ok sw)) (equal (os/os-err-code (os/osres-err sw)) "ERR_ARG")))
+                                (tr-ok (and (not (os/osres-ok tr)) (equal (os/os-err-code (os/osres-err tr)) "ERR_PATH")))
+                                (mv-ok (and (os/osres-ok sm)
+                                            (not (os/osres-ok r1)) (equal (os/os-err-code (os/osres-err r1)) "ERR_MOVED")
+                                            (not (os/osres-ok r2)) (equal (os/os-err-code (os/osres-err r2)) "ERR_MOVED"))))
+                            (os/os-exit (if (and sw-ok tr-ok mv-ok) 0 1)
+                              (cat (if sw-ok "S" "-") (if tr-ok "P" "-") (if mv-ok "M" "-"))))))))))))))))
+
+  ;; Separate G-granted fixture ONLY for proving os-attenuate-ro -> ERR_RIGHTS on write.
+  (def- iso-ro-main ((ctx os/AppCtx)) -> os/OsProg
+    (let ((root (os/os-bag-dir ctx "root")))
+      (if (null root)
+        (os/os-exit 1 "missing root")
+        (os/os-try (ro (os/os-attenuate-ro root))
+          (if (not (os/osres-ok ro))
+            (os/os-exit 1 (os/osres-err ro))
+            (os/os-try (op (os/os-open-at (os/osres-val ro) "seed.json" 3))
+              (if (not (os/osres-ok op))
+                (if (equal (os/os-err-code (os/osres-err op)) "ERR_RIGHTS")
+                  (os/os-exit 0 "RO_DENIED")
+                  (os/os-exit 1 (os/osres-err op)))
+                (os/os-try (wr (os/os-write (os/osres-val op) "overwrite"))
+                  (if (and (not (os/osres-ok wr)) (equal (os/os-err-code (os/osres-err wr)) "ERR_RIGHTS"))
+                    (os/os-exit 0 "RO_DENIED")
+                    (os/os-exit 1 "RO_NOT_DENIED"))))))))))
+
+  ;; Prove all 5 AlienOS MVC isolation properties live on os-ref-driver.
+  (def os-mvc-verify-isolation () -> OsIsoProof
+    (let* ((b1 (os-mvc-boot (map "/app/seed.json" "{}")))
+           (b2 (boot-with-rights (map "/app/seed.json" "{}") (OS-MVC-ISOLATION-G-RIGHTS))))
+      (match b1
+        ((res/Err _) (make-osisoproof nil nil nil nil nil nil))
+        ((res/Ok s1)
+         (let* ((spec1 (os/make-appspec "iso-probe" "probe" '("app") iso-app-main))
+                (st (os-mvc-step s1 spec1 -1 -1 nil (blim/browser-default-limits) 256 256 nil))
+                (ar (osstepout-app-run st))
+                (msg (if (null ar) "" (os/runout-msg ar)))
+                (sw-ok (and (fx>= (len msg) 3) (fx= (byte msg 0) 83)))
+                (tr-ok (and (fx>= (len msg) 3) (fx= (byte msg 1) 80)))
+                (mv-ok (and (fx>= (len msg) 3) (fx= (byte msg 2) 77)))
+                (cp-ok (and (osstepout-ok st) (not (null (osmvcsession-canvas (osstepout-session st))))))
+                (ro-ok (match b2
+                         ((res/Err _) nil)
+                         ((res/Ok s2)
+                          (let ((r2 (os-mvc-run-app s2 (os/make-appspec "iso-ro" "ro" '("app") iso-ro-main) nil 64)))
+                            (match (cdr r2)
+                              ((res/Ok ro) (fx= (os/runout-code ro) 0))
+                              ((res/Err _) nil)))))))
+           (make-osisoproof sw-ok tr-ok ro-ok mv-ok cp-ok
+             (and sw-ok tr-ok ro-ok mv-ok cp-ok))))))))

@@ -11,12 +11,12 @@
 ;;; removed on exit (graceful shutdown, then pkill -9 as a safety net) and lingering processes are counted by pgrep.
 (import result :as res)
 (import acr_net :as net)
-(import exp.db.types :as dbt)
-(import exp.db.aql :as aq)
-(import exp.db.acr_alnr_srv :as rpc)
-(import exp.db.acr_dist_alnr :as da)
-(import exp.db.acr_dist_alnr_node :as dn)
-(import exp.db.acr_dist_aql_alnr :as daq)
+(import db.types :as dbt)
+(import db.aql :as aq)
+(import db.acr_alnr_srv :as rpc)
+(import db.acr_dist_alnr :as da)
+(import db.acr_dist_alnr_node :as dn)
+(import db.acr_dist_aql_alnr :as daq)
 
 ;; Abort on a failed assertion, keeping the invariant name in the error.
 (def- check ((label str) (ok bool)) -> bool !io

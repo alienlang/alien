@@ -1,0 +1,76 @@
+;;; Review regressions. Root and stage pins were independently rounded from decimal arithmetic.
+(import result :as r)
+(import proc_distill :as d)
+(import proc_packed :as p)
+(import proc_reactor :as c)
+
+;; Use the same packed lane representation as the public solvers.
+(defmacro fv (xs) `(f64-vec-from-list (list ,@xs)))
+;; Compare unboxed binary64 lanes, rejecting NaN through the ordered comparison.
+(defmacro near (x y tol)
+  `(let ((delta# (f64- ,x ,y))) (and (f64< delta# ,tol) (f64> delta# (f64- 0.0 ,tol)))))
+
+;; Heat transfer vanishes at zero space time and scales with space time otherwise.
+(def- cooling? () -> bool
+  (match (c/proc-rate 0.8 400.0 300.0 120.0 0.1 500.0)
+    ((r/Ok rate)
+     (match (list (c/proc-cstr-steady rate 1 0.0) (c/proc-cstr-steady rate 1 10.0))
+       ((list (r/Ok (list z)) (r/Ok (list h)))
+        (let ((x (f64-vec-ref h 0)) (temp (f64-vec-ref h 1)))
+          (and (f64= (f64-vec-ref z 0) 0.0) (f64= (f64-vec-ref z 1) 300.0)
+            (near x 0.7653836762272732 1e-14)
+            (near temp (f64+ (f64+ 300.0 (f64* 120.0 x)) (f64- 500.0 temp)) 1e-12))))
+       (_ nil)))
+    (_ nil)))
+
+;; Check the hot roots even where one binary64 ulp changes the raw residual by more than 1e-13.
+(def- ignition? () -> bool
+  (match (c/proc-rate 26489122129.84347 10000.0 300.0 220.0 0.0 300.0)
+    ((r/Ok rate)
+     (match (list (c/proc-cstr-steady rate 1 100.0) (c/proc-cstr-steady rate 1 183.75))
+       ((list (r/Ok (list a b h)) (r/Ok (list h2)))
+        (and (near (f64-vec-ref a 0) 0.011569714486749129 1e-15)
+          (near (f64-vec-ref b 0) 0.1235250880853754 1e-15)
+          (near (f64-vec-ref h 0) 0.9999150794915046 2e-16)
+          (near (f64-vec-ref h2 0) 0.9999537975252738 2e-16)
+          (near (f64-vec-ref h 3) 0.0 2e-12) (near (f64-vec-ref h2 3) 0.0 2e-12)))
+       (_ nil)))
+    (_ nil)))
+
+;; Nearly equal volatilities need an adjacent-float certificate, including for vapor-rich feed.
+(def- close-boilers? () -> bool
+  (let ((lim (p/proc-default-limits)) (alpha (fv (1.12 1.0))) (z (fv (0.5 0.5)))
+        (xd (fv (0.8 0.2))) (xb (fv (0.2 0.8))))
+    (match (list (d/proc-fenske-underwood lim alpha z xd xb 0 1 1.0)
+             (d/proc-fenske-underwood lim alpha z xd xb 0 1 -10.0))
+      ((list (r/Ok a) (r/Ok b))
+       (and (near (f64-vec-ref a 1) 1.0566037735849056 2.3e-16)
+         (near (f64-vec-ref b 1) 1.0866126660802788 2.3e-16)
+         (f64< (f64-vec-ref a 3) 6e-14) (f64< (f64-vec-ref b 3) 6e-14)))
+      (_ nil))))
+
+;; The feed-crossing tray solves the stripping-side efficiency equation below the q intersection.
+(def- feed-stage? () -> bool
+  (let ((lim (p/proc-default-limits)))
+    (match (list (d/proc-mccabe-thiele lim 2.5 0.9 0.1 0.5 1.0 3.0 0.5 nil)
+             (d/proc-mccabe-thiele lim 2.5 0.9 0.1 0.5 1.0 3.0 0.3 nil))
+      ((list (r/Ok a) (r/Ok b)) (and (near a 12.810571679365053 1e-13) (near b 21.529825906700122 1e-13)))
+      (_ nil))))
+
+;; Buoyancy is used only on the ordinate. Zero removal must return canonical positive zeros.
+(def- flooding? () -> bool
+  (let* ((lim (p/proc-default-limits)) (chart (fv (0.125 4.0 0.5 1.0)))
+         (zero (f64/ -1.0 (f64/ 1.0 0.0))))
+    (match (list (p/proc-eckert-flood lim chart 0.25 2.0 1.0 1.0 1.0 1.0)
+             (p/proc-eckert-flood lim chart 0.25 4.0 1.0 1.0 1.0 1.0)
+             (p/proc-packed-height 1.0 zero 2.0))
+      ((list (r/Ok a) (r/Ok b) (r/Ok h))
+       (and (near a 1.6817928305074292 1e-14) (near b 3.4641016151377544 1e-14)
+         (= (f64->bits (car h)) 0) (= (f64->bits (cdr h)) 0)))
+      (_ nil))))
+
+;; Print every verdict so the same witnesses prove individual failures against the original modules.
+(def main () -> str
+  (let* ((a (cooling?)) (b (ignition?)) (c0 (close-boilers?)) (d0 (feed-stage?)) (e (flooding?))
+         (text (cat "cooling=" (str a) " ignition=" (str b) " underwood=" (str c0) " murphree=" (str d0) " eckert=" (str e))))
+    (if (and a b c0 d0 e) (cat text "\nALL_TESTS_PASSED") text)))

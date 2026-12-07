@@ -1,8 +1,8 @@
 ;;; tests/db/r93_sql_storage_regress_test.aln -- Round 93+ regressions for AlienDB SQL rendering (render only)
 ;;; Run with: build/alien --lib-dir lib --file tests/db/r93_sql_storage_regress_test.aln --run main
 ;;;
-;;; AlienDB executes AlienQL only; exp.db.sql_render emits SQL for external databases and exports. Kept regressions:
-;;; (1) exp.db.sql_render quoted only a short keyword list, so a column named left, with, when, unique, cross,
+;;; AlienDB executes AlienQL only; db.sql_render emits SQL for external databases and exports. Kept regressions:
+;;; (1) db.sql_render quoted only a short keyword list, so a column named left, with, when, unique, cross,
 ;;;     using, glob, cast or full was rendered bare (and to, window, grant broke PostgreSQL DDL).
 ;;; (3) Round 95: if and raise went unquoted, and CHECK string, f64 and t/nil literals rendered inconsistently.
 ;;; (4) Round 97: db-render-ddl emitted a bare CHECK atom without parentheses (CHECK active, CHECK TRUE), which sqlite3
@@ -11,9 +11,9 @@
 ;;;     standard_conforming_strings off reads as an escape (\' ends no string), so render now refuses it.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.sql_render :as sr)
-(import exp.testkit :as tk)
+(import db.types :as dbt)
+(import db.sql_render :as sr)
+(import testkit :as tk)
 
 ;; Prints a failure line for name unless ok holds, returning ok.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -49,7 +49,7 @@
 (def- reserved-cols-loop ((names (list str)) (ok bool)) -> bool !io
   (if (null names) ok (reserved-cols-loop (cdr names) (and (reserved-col-ok (car names)) ok))))
 
-;; Section 1: reserved identifiers of exp.sql, PostgreSQL and SQLite are quoted wherever they are rendered.
+;; Section 1: reserved identifiers of sql, PostgreSQL and SQLite are quoted wherever they are rendered.
 (def- test-reserved-identifiers () -> bool !io
   (let ((names (list "left" "right" "full" "with" "when" "then" "else" "unique" "cross" "using" "glob" "cast"
                      "to" "window" "grant" "for" "only" "column" "analyze" "transaction" "if" "raise")))

@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; W7B regression: v.cmpgt (x86-64 SSE2 pcmpgtb + AArch64), RIP-relative .data v.bcast, and rt_fatal_str nogc.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Run argv and return stdout, failing fast with full diagnostics on non-zero exit.
 (def- w7b-run ((argv (list str))) -> str (!io !exec)

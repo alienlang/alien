@@ -1,4 +1,4 @@
-;;; tests/web/proxy_unified_test.aln -- Pure unit & live ACR loopback tests for exp.web.proxy and exp.web.unified
+;;; tests/web/proxy_unified_test.aln -- Pure unit & live ACR loopback tests for web.proxy and web.unified
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/proxy_unified_test.aln --run main
 
@@ -8,12 +8,12 @@
 (import acr_grpc_tls :as gt)
 (import acr_h2 :as h2)
 (import acr_h3 :as h3)
-(import exp.web.types :as wt)
-(import exp.web.router :as wr)
-(import exp.web.server :as srv)
-(import exp.web.h3_server :as h3s)
-(import exp.web.proxy :as proxy)
-(import exp.web.unified :as uni)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.server :as srv)
+(import web.h3_server :as h3s)
+(import web.proxy :as proxy)
+(import web.unified :as uni)
 
 ;; Fail immediately with a clear diagnostic when an assertion does not hold.
 (def- chk ((label str) (ok bool)) -> bool
@@ -872,7 +872,7 @@
     (chk "uni-drain-stopped-fast-after" (and (null dc-after) (fx< el2-ms 500)))
     6))
 
-;; Run all pure unit tests and live ACR loopback tests for exp.web.proxy and exp.web.unified.
+;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((n1 (test-ip-cidr-pure))
          (n2 (test-untrusted-spoofing))

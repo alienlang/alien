@@ -14,7 +14,7 @@
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
-#include "../exp_xlang/sha256_c.h"
+#include "../xlang/sha256_c.h"
 #pragma GCC diagnostic pop
 
 static void fail(const char *m) { fprintf(stderr, "baseline.c: %s\n", m); exit(EXIT_FAILURE); }

@@ -1,6 +1,6 @@
 /-
   MlDsaNttExtractedProof: [Extracted Source Bridge] for the FIPS 204 ML-DSA core of
-  `lib/exp/crypto_mldsa_ntt.aln` (`q = 8380417`).
+  `lib/crypto_mldsa_ntt.aln` (`q = 8380417`).
 
   The executable definitions come from the imported `MlDsaNttExtracted` module. These proofs check
   their semantics; source regeneration and byte-for-byte comparison are separate checks. The two

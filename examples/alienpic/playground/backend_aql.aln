@@ -1,6 +1,6 @@
 ;;; examples/alienpic/playground/backend_aql.aln -- Pure wasm32-web AlienQL (AQL) engine for AlienDB
 ;;; 100% pure (--caps none --strict-types). AlienDB executes AlienQL (AQL) only; SQL text exists
-;;; strictly as rendered export output via exp.db.sql_render. Supports:
+;;; strictly as rendered export output via db.sql_render. Supports:
 ;;;   - (tables)
 ;;;   - (query :from <table> [:where <pred>] [:group (<col>...)] [:select (<item>...)]
 ;;;            [:order ((asc|desc <col>)...)] [:limit <n>])
@@ -17,10 +17,10 @@
     aql-is-read-only-p run-aql-stmt)
 
   (import result :as res)
-  (import exp.db.types :as dbt)
-  (import exp.db.store :as dbs)
-  (import exp.db.aql :as aql)
-  (import exp.db.sql_render :as sr)
+  (import db.types :as dbt)
+  (import db.store :as dbs)
+  (import db.aql :as aql)
+  (import db.sql_render :as sr)
 
   ;; Result returned by executing one interactive AlienQL statement against AlienDB.
   (struct AqlRes
@@ -45,7 +45,7 @@
     (val AqlSexp)
     (pos i64))
 
-  ;; Extended AQL predicate combining exp.db.aql AqlPred with case-insensitive LIKE/ILIKE.
+  ;; Extended AQL predicate combining db.aql AqlPred with case-insensitive LIKE/ILIKE.
   (data DbPred
     (PBase (p aql/AqlPred))
     (PLike (col i64) (pat str))
@@ -290,7 +290,7 @@
         (trail (and (fx>= hl-len sub-len) (string-eq-at hl 0 subp)))
         (t (equal hl subp)))))
 
-  ;; Evaluate a DbPred over one value vector using exp.db.aql/aql-pred-eval.
+  ;; Evaluate a DbPred over one value vector using db.aql/aql-pred-eval.
   (def- eval-db-pred ((p DbPred) (row (vec dbt/DbVal))) -> bool
     (match p
       ((PBase ap) (fx= (aql/aql-pred-eval ap row) 1))
@@ -649,7 +649,7 @@
   (def- vec-to-strs ((v (vec dbt/DbVal)) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n) (reverse acc) (vec-to-strs v (fx+ i 1) n (cons (dbval-str (at v i)) acc))))
 
-  ;; Evaluate one AggItem over a group's rows using exp.db.aql/aql-agg.
+  ;; Evaluate one AggItem over a group's rows using db.aql/aql-agg.
   (def- eval-agg-item ((rows (list (vec dbt/DbVal))) (it AggItem)) -> (res/Result dbt/DbVal str)
     (let ((k (aggitem-kind it))
           (ci (aggitem-col it)))
@@ -729,7 +729,7 @@
            (res/Err "aql: invalid :select item")))
         (_ (res/Err "aql: :select item must be column name")))))
 
-  ;; Render optional export-only SQL + EXPLAIN via exp.db.sql_render for a non-grouped query.
+  ;; Render optional export-only SQL + EXPLAIN via db.sql_render for a non-grouped query.
   (def- render-export-sql ((d sr/SqlDialect) (sch dbt/TableSchema) (tname str) (sel-cols (list str))
                            (rpred (? sr/PredExpr)) (ospecs (list sr/OrderSpec)) (lim i64))
       -> (vec any)
@@ -741,7 +741,7 @@
           ((res/Err _) (vec "" nil exp-s))
           ((res/Ok rs) (vec (sr/renderedsql-sql rs) (dbvals-to-strs (sr/renderedsql-params rs) nil) exp-s))))))
 
-  ;; Execute a parsed (query ...) against AlienDB via exp.db.aql (+ render-only SQL export via exp.db.sql_render).
+  ;; Execute a parsed (query ...) against AlienDB via db.aql (+ render-only SQL export via db.sql_render).
   (def- exec-query ((eng dbs/DbEngine) (xs (list AqlSexp)) (dialect sr/SqlDialect) (render-only bool))
       -> (res/Result AqlRes str)
     (let ((snap (dbs/dbengine-snap eng)))
@@ -774,7 +774,7 @@
                          (exec-query-plain eng snap sch tid cols tname sxs (qclauses-order-xs qc)
                                            (qclauses-lim qc) pred rpred dialect render-only))))))))))))))
 
-  ;; Execute a non-grouped query via exp.db.aql + render export SQL via exp.db.sql_render.
+  ;; Execute a non-grouped query via db.aql + render export SQL via db.sql_render.
   (def- exec-query-plain ((eng dbs/DbEngine) (snap dbs/DbSnap) (sch dbt/TableSchema) (tid i64)
                           (cols (list dbt/ColDef)) (tname str) (sxs (list AqlSexp))
                           (oxs (list AqlSexp)) (lim i64) (pred DbPred) (rpred (? sr/PredExpr))
@@ -810,7 +810,7 @@
                             (out-rows (vec-rows-to-strs proj nil)))
                        (res/Ok (make-aqlres sel-cols out-rows (len out-rows) eng nil rsql rparams rexpl))))))))))))))
 
-  ;; Execute a grouped or global-aggregate query via exp.db.aql/aql-agg.
+  ;; Execute a grouped or global-aggregate query via db.aql/aql-agg.
   (def- exec-query-agg ((eng dbs/DbEngine) (snap dbs/DbSnap) (tid i64) (cols (list dbt/ColDef))
                         (tname str) (gcols (list str)) (sxs (list AqlSexp)) (oxs (list AqlSexp))
                         (lim i64) (pred DbPred) (render-only bool)) -> (res/Result AqlRes str)
@@ -890,7 +890,7 @@
              (_ (res/Err "aql: render-sql expects (query ...)"))))))
       (t (res/Err "aql: render-sql expects (render-sql [:postgres|:sqlite] (query ...))"))))
 
-  ;; Execute (render-ddl [:postgres|:sqlite] <table>) using exp.db.sql_render/db-render-ddl.
+  ;; Execute (render-ddl [:postgres|:sqlite] <table>) using db.sql_render/db-render-ddl.
   (def- exec-render-ddl ((eng dbs/DbEngine) (args (list AqlSexp))) -> (res/Result AqlRes str)
     (let* ((snap (dbs/dbengine-snap eng))
            (pr (cond

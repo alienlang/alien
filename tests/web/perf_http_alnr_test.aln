@@ -4,13 +4,13 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.web.aln_rpc :as alnr)
-(import exp.web.html :as wh)
-(import exp.web.router :as wr)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.rpc_net :as rnet)
-(import exp.web.server :as srv)
-(import exp.web.types :as wt)
+(import web.aln_rpc :as alnr)
+(import web.html :as wh)
+(import web.router :as wr)
+(import web.rpc_dsl :as rpc)
+(import web.rpc_net :as rnet)
+(import web.server :as srv)
+(import web.types :as wt)
 
 ;; Fail with the name of the violated wire contract.
 (def- check ((label str) (ok bool)) -> bool

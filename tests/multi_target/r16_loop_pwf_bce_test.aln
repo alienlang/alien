@@ -19,9 +19,9 @@
 ;;; Missing optional tools print [SKIP]. Usage: [COMPILER=...] [ALIEN=...] [EVAL=...] [IRV=...] \
 ;;;   ./tests/multi_target/r16_loop_pwf_bce_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

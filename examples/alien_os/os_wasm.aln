@@ -4,7 +4,7 @@
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --lib-dir examples/alien_os \
 ;;;          --file examples/alien_os/os_wasm.aln --out-obj alien_os.wasm
 
-(import exp.json :as json)
+(import json :as json)
 (import os_kernel :as k)
 (import os_shell :as sh)
 (import os_snapshot :as snapshot)

@@ -717,7 +717,7 @@ rowvar      ::= a header type parameter used only after &open (one role per para
   type-application walker `xao-type-expr-app-step` (`tools/opt/xa_opt_pure.aln`). One declaration collides: the
   test fixture `(struct Record (hi Score) (env Env))` in `tools/eval/xa_eval_tests_b.aln`, renamed to `RecordT` in
   Phase B0. `record` stays legal as a function name (`(def- record ...)` in `lib/acr_chaos.aln`,
-  `lib/exp/web/h3_server.aln` and five tests): type and value namespaces are separate.
+  `lib/web/h3_server.aln` and five tests): type and value namespaces are separate.
 - `record` and `!record` join `xa-ref-param-head-p` (`src/xa_comp_refine.aln`), so the refinement desugar reads a
   record (or a record-valued alias such as `Config`) as a compound type instead of misreading `(:port Port)` as a
   refinement spec.
@@ -1352,11 +1352,11 @@ compile-time and runtime performance round.
 | `lib/acr_http.aln` | `hrec` erasure helper `(map sym u) -> (map sym v)`; response and connection-state maps built with `':status`, `':headers`, `':body`, `':fd`, `':keep-alive`, `':timeout-ms`, `':ok`, `':no-body`, `':raw`, `':streamed`, `':lfd`, `':listeners`, `':port`, `':sup`, `':reaper`, `':acceptors` | `(type HttpResp (record (:status i64) (:headers (map str str)) (:body str)))`, `ConnState`, `ServerHandle` records; delete `hrec` |
 | `lib/acr_h2.aln` | `H2Val` ADT wrapper (`H2VInt`, `H2VStr`, `H2VHdrs`) so one map can hold mixed values; `h2-map-str` / `h2-map-i64` / `h2-map-hdrs` | `H2Resp` / `H2Req` records; delete the wrapper ADT and its three extractors |
 | `lib/acr_http_client.aln`, `lib/acr_http_parse.aln`, `lib/acr_observer.aln`, `lib/acr_tls_msg.aln` | keyword-key option and request maps | records for options and parsed messages |
-| `lib/exp/ml/serve_gpu.aln` | `req ':path ':method ':body ':headers`, `resp ':status ':body`, options `(map ':acceptors 4 ':max-body-bytes ...)` | shared `HttpReq` / `HttpResp` records from `lib/acr_http.aln`; `ServeOpts` record |
+| `lib/ml/serve_gpu.aln` | `req ':path ':method ':body ':headers`, `resp ':status ':body`, options `(map ':acceptors 4 ':max-body-bytes ...)` | shared `HttpReq` / `HttpResp` records from `lib/acr_http.aln`; `ServeOpts` record |
 | `examples/ml/serve_llm.aln`, `examples/ml/serve_recsys.aln`, `examples/ml/loadgen_recsys.aln` | same request/response maps, `(map ':read-timeout-ms 5000)` | the same records |
-| `lib/exp/str.aln` | module-exported `(trait (Ord a) ...)` | add `Eq` / `Show` supertraits where they remove duplicated comparators; `(Convert a str)` for the number and symbol formatters |
-| `lib/exp/ml/tensor.aln`, `lib/exp/ml/num.aln`, `lib/exp/ml/quant.aln` | per-dtype conversion helpers | `(trait (Cast a b) ...)` over the packed vector kinds with concrete tuple impls |
-| `lib/exp/graph.aln`, `lib/exp/ml/graph.aln` | container-specific traversal helpers | `(trait (Seq c) (:type Elem) ...)` over `list`, `vec`, `pvec` |
+| `lib/str.aln` | module-exported `(trait (Ord a) ...)` | add `Eq` / `Show` supertraits where they remove duplicated comparators; `(Convert a str)` for the number and symbol formatters |
+| `lib/ml/tensor.aln`, `lib/ml/num.aln`, `lib/ml/quant.aln` | per-dtype conversion helpers | `(trait (Cast a b) ...)` over the packed vector kinds with concrete tuple impls |
+| `lib/graph.aln`, `lib/ml/graph.aln` | container-specific traversal helpers | `(trait (Seq c) (:type Elem) ...)` over `list`, `vec`, `pvec` |
 | `examples/traits_demo.aln` | Wave-T9C/T11 showcase | add a multi-parameter section, an associated type section and a records section, wired into `make examples` |
 
 ## 10. Documentation Updates

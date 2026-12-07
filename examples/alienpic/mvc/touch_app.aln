@@ -4,14 +4,14 @@
 ;;; 100% pure core (--caps none --strict-types for library logic; main uses !io only for status print).
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.layout :as mlay)
-(import exp.mvc.universal :as u)
-(import exp.mvc.sync :as sy)
-(import exp.mvc.display :as disp)
+(import db.types :as dbt)
+(import db.store :as st)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as mlay)
+(import mvc.universal :as u)
+(import mvc.sync :as sy)
+(import mvc.display :as disp)
 (import alienpic_schema :as aps)
 (import alienpic_store :as apdb)
 

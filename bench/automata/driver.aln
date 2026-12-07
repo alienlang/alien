@@ -1,9 +1,9 @@
 ;;; Shared benchmark fixtures and Alien workload arm. Timed regions exclude fixture I/O and untimed index builds.
 (import result :as r)
-(import exp.suffix_array :as sa)
-(import exp.fm_index :as fm)
-(import exp.aho_corasick :as ac)
-(import exp.fst :as fst)
+(import suffix_array :as sa)
+(import fm_index :as fm)
+(import aho_corasick :as ac)
+(import fst :as fst)
 
 ;; Makes failures in the native implementation visible to the checksum gate.
 (def- (ok a) ((v (r/Result a str))) -> a

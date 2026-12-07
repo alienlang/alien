@@ -1,4 +1,4 @@
-"""bench/scicomp/baseline_scipy.py -- Python / SciPy baseline for the exp.sparse / exp.ode / exp.interp benchmark.
+"""bench/scicomp/baseline_scipy.py -- Python / SciPy baseline for the sparse / ode / interp benchmark.
 
 Usage: python3 baseline_scipy.py <workload> <reps>
 Uses scipy.sparse (CSR SpMV, Jacobi-preconditioned cg), scipy.integrate.solve_ivp (Radau with the analytic Jacobian

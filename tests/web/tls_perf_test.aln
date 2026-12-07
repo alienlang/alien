@@ -7,9 +7,9 @@
 (import acr_tls :as tls)
 (import acr_grpc :as grpc)
 (import acr_h2 :as h2)
-(import exp.crypto :as crypto)
-(import exp.web.tls_split :as ts)
-(import exp.web.types :as wt)
+(import crypto :as crypto)
+(import web.tls_split :as ts)
+(import web.types :as wt)
 
 ;; Stop at the first unexpected protocol result so a failed request cannot appear to pass.
 (def- check ((label str) (ok bool)) -> bool !io

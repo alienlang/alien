@@ -19,10 +19,10 @@
 ;;; (or set ALIEN_BENCH_PY). --parity-only 1 runs just the PyTorch parity checks (used by
 ;;; tests/ml/m12_gpu_plan_recsys_test.aln). The Alien daemon is built from this tree (rt-build-daemon).
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
 
 ;; Unwraps (ok . v) or raises with a label.
 (def- must-ok ((name str) (res any)) -> any

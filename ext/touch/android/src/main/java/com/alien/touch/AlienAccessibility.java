@@ -4,7 +4,7 @@ package com.alien.touch;
  * Pure Wave 3 accessibility semantics shared between the live
  * AndroidViewBackend TalkBack AccessibilityDelegate and headless tests.
  * Implements the exact role/trait/hidden rules from
- * docs/EXP-TOUCH-WAVE3.md section A.5.5:
+ * docs/TOUCH-WAVE3.md section A.5.5:
  *
  * <ul>
  *   <li>Role strings are exact, case-sensitive; TEXT_FIELD and TOGGLE admit

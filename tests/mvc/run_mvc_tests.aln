@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; From the checkout: make test-mvc, or build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.testkit :as tk)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
 
 ;; Name, source and required macro diagnostic for a compile-rejection fixture.
 (type negative (tuple str str str))
@@ -15,15 +15,15 @@
 ;; Only count a negative test if its own macro rejected the source.
 (def- negative-cases () -> (list negative)
   (let ((controller
-          (cat "(import exp.mvc.controller :as c)\n(import exp.mvc.types :as m)\n"
+          (cat "(import mvc.controller :as c)\n(import mvc.types :as m)\n"
                "(def deny ((ctx m/MvcCtx)) -> m/MvcBeforeOutcome (m/mvc-halt (c/render-status 403 \"Denied\")))\n"))
         (action "(:action destroy ((ctx m/MvcCtx)) -> m/MvcResp (c/render-status 200 \"OK\"))")
-        (app "(import exp.mvc.app :as app)\n(app/defapp Boot (:routes routes dispatch) ")
-        (schema "(import exp.mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64) (:col title str :permit (create) "))
+        (app "(import mvc.app :as app)\n(app/defapp Boot (:routes routes dispatch) ")
+        (schema "(import mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64) (:col title str :permit (create) "))
     (list
-      (vec "defview disallowed tag" "(import exp.mvc.view :as v)\n(v/defview probe () (:script \"text\"))"
+      (vec "defview disallowed tag" "(import mvc.view :as v)\n(v/defview probe () (:script \"text\"))"
            "mvc-html: disallowed tag")
-      (vec "defview nested form" "(import exp.mvc.view :as v)\n(v/defview probe () (:form (:div (:form))))"
+      (vec "defview nested form" "(import mvc.view :as v)\n(v/defview probe () (:form (:div (:form))))"
            "mvc-html: nested form")
       (vec "defcontroller unknown :only action"
            (cat controller "(c/defcontroller Probe ((deps i64)) (:before deny :only (destory)) " action ")")
@@ -32,7 +32,7 @@
            (cat controller "(c/defcontroller Probe ((deps i64)) " action " (:before deny :except (destroy destory)))")
            "defcontroller: unknown action in :only/:except destory")
       (vec "defroutes bearer-scope mismatch"
-           (cat "(import exp.mvc.router :as r)\n(import exp.mvc.types :as m)\n(import exp.mvc.controller :as c)\n"
+           (cat "(import mvc.router :as r)\n(import mvc.types :as m)\n(import mvc.controller :as c)\n"
                 "(def Probe-index ((deps i64) (ctx m/MvcCtx)) -> m/MvcResp (c/render-status 200 \"OK\"))\n"
                 "(r/defroutes probe ((deps i64)) (:scope \"/api\" :auth :bearer"
                 " (:get \"/items\" (Probe index) :as items :auth :session)))")
@@ -41,7 +41,7 @@
       (vec "defschema rejects duplicate :expose" (cat schema ":expose t :expose nil))") "defschema: duplicate option :expose")
       (vec "defschema rejects exposed secret" (cat schema ":expose t :secret t))") "defschema: :secret t conflicts with :expose t")
       (vec "defschema rejects :secret on primary key"
-        "(import exp.mvc.schema :as s) (s/defschema Entry (:table-id 10) (:pk id i64 :secret t))" "defschema: unknown option :secret")
+        "(import mvc.schema :as s) (s/defschema Entry (:table-id 10) (:pk id i64 :secret t))" "defschema: unknown option :secret")
       (vec "defapp unknown key" (cat app "(:bogus 1))") "defapp: unknown clause :bogus")
       (vec "defapp duplicate key" (cat app "(:routes routes dispatch))") "defapp: duplicate clause :routes")
       (vec "defapp :secret with :secret-env"
@@ -50,9 +50,9 @@
 
 ;; Exercise aliased imports, all four public macro families, and local names that could capture expansions.
 (def- smoke-source () -> str
-  (cat "(import exp.mvc.core :as m)\n(import exp.mvc.changeset :as ch)\n(import exp.mvc.schema :as db)\n"
-       "(import exp.mvc.view :as v)\n(import exp.mvc.router :as r)\n(import exp.mvc.controller :as c)\n"
-       "(import exp.mvc.types :as mt)\n(import exp.web.html :as html)\n(import result :as res)\n"
+  (cat "(import mvc.core :as m)\n(import mvc.changeset :as ch)\n(import mvc.schema :as db)\n"
+       "(import mvc.view :as v)\n(import mvc.router :as r)\n(import mvc.controller :as c)\n"
+       "(import mvc.types :as mt)\n(import web.html :as html)\n(import result :as res)\n"
        "(def- cs-for-create ((n i64)) -> i64 n)\n"
        "(db/defschema Entry (:table-id 10) (:pk id i64) (:col title str :permit (create) :expose t))\n"
        "(v/defview page ((title str)) (:p title))\n"
@@ -177,7 +177,7 @@
   (if (null libs) failed
     (let* ((name (car libs)) (obj (sh/path-join dir (cat name ".wasm")))
            (r (alien env nil (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
-                               "--file" (cat "lib/exp/mvc/" name ".aln") "--out-obj" obj)))
+                               "--file" (cat "lib/mvc/" name ".aln") "--out-obj" obj)))
            (ok (and (fx= (at r 0) 0) (sh/file-p obj) (fx> (sh/file-size obj) 0))))
       (run-wasm env dir (cdr libs) (report (cat "wasm32-web " name ".aln") ok r failed)))))
 
@@ -256,7 +256,7 @@
              (f0 (run-wasm env dir wasm e))
              (f (let* ((obj (sh/path-join dir "privacy_policy.wasm"))
                        (r (alien env nil (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
-                                           "--file" "lib/exp/privacy/policy.aln" "--out-obj" obj)))
+                                           "--file" "lib/privacy/policy.aln" "--out-obj" obj)))
                        (ok (and (fx= (at r 0) 0) (sh/file-p obj) (fx> (sh/file-size obj) 0))))
                   (report "wasm32-web privacy/policy.aln" ok r f0)))
              (g (run-smoke env dir find f))

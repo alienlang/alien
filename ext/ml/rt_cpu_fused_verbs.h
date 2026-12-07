@@ -45,7 +45,7 @@
  * are read-only and each verb writes a fresh output slot, so passing the same handle for
  * several inputs (self-attention q == k == v, swiglu(x, x), softmax_bwd(y, y)) is valid.
  *
- * Numerics follow lib/exp/ml/ops.aln and optim.aln: normalization statistics are
+ * Numerics follow lib/ml/ops.aln and optim.aln: normalization statistics are
  * accumulated in f64 and, like norm-accum-dtype, the f32 normalization arithmetic
  * ((x - mean) * rstd * w + b, and both dx formulas) stays in f64 until one final cast.
  * RoPE tables reproduce rope-tables (phase dtype selection, base^(-2k/D)); clipping

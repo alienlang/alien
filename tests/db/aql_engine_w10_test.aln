@@ -1,22 +1,22 @@
 ;;; tests/db/aql_engine_w10_test.aln -- Wave 10 AlienQL (AQL) engine, composite index and SQL-rendering tests
-;;; Covers exp.db.cidx (IEEE-754 / signed-int / NUL-free key order, seeks, prefix and range scans, UNIQUE,
-;;; TxnOp maintenance), exp.db.aql (PK / secondary / composite access, three-valued predicates, pipeline,
+;;; Covers db.cidx (IEEE-754 / signed-int / NUL-free key order, seeks, prefix and range scans, UNIQUE,
+;;; TxnOp maintenance), db.aql (PK / secondary / composite access, three-valued predicates, pipeline,
 ;;; overflow-checked aggregates and SIMD sums, grouped aggregates, windows, hash vs sort-merge joins with
-;;; -0.0 == +0.0, materialized views, HNSW / BM25 / RRF / JSONB / graph composition) and exp.db.sql_render
+;;; -0.0 == +0.0, materialized views, HNSW / BM25 / RRF / JSONB / graph composition) and db.sql_render
 ;;; (rendering only). Every section is pure; main is the shell.
 ;;; Run with: build/alien --lib-dir lib --file tests/db/aql_engine_w10_test.aln --run main -O2 --strict-types
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.cidx :as cx)
-(import exp.db.aql :as aq)
-(import exp.db.aql_multi :as aqm)
-(import exp.db.sql_render :as sr)
-(import exp.db.vector :as vec)
-(import exp.db.fts :as fts)
-(import exp.db.jsonb :as jb)
-(import exp.db.graph :as gr)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.cidx :as cx)
+(import db.aql :as aq)
+(import db.aql_multi :as aqm)
+(import db.sql_render :as sr)
+(import db.vector :as vec)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.graph :as gr)
 
 ;; Failed-check names of one check: nil when ok holds, else the check's name.
 (def- ck ((name str) (ok bool)) -> (list str)

@@ -1,4 +1,4 @@
-;;; tests/touch/test_r79_vnode_admission.aln -- BugSwarm R79 (Opus-Rev2) exp.touch/C core VNode admission parity.
+;;; tests/touch/test_r79_vnode_admission.aln -- BugSwarm R79 (Opus-Rev2) touch/C core VNode admission parity.
 ;;;
 ;;; am_vm.c am_rt_mk_vnode is the normative VNode admission of the am_vm and aot_c11 legs; the pure mirror (the
 ;;; native_alien leg: lay/layout-tree then rec/reconcile-trees) skipped seven of its rules, so one view diverged:
@@ -25,11 +25,11 @@
 ;;; must reproduce the C engine's status and AMBP hex byte for byte. Build with `--lib-dir lib --strict-types
 ;;; --caps io` and run `--call main` (exit 0 and a PASS line).
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.layout :as lay)
-(import exp.touch.reconcile :as rec)
-(import exp.touch.codec :as cod)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as lay)
+(import touch.reconcile :as rec)
+(import touch.codec :as cod)
 (import result :as res)
 
 ;; Render every byte as exactly two lowercase hex digits.
@@ -404,5 +404,5 @@
 (def main () -> i64 !io
   (let ((fails (check-cases 0 (append (expected-a) (append (expected-b) (expected-r80))))))
     (if (= fails 0)
-      (progn (print "[PASS] R79 exp.touch VNode admission == C core (59 cases, byte-identical)") 0)
+      (progn (print "[PASS] R79 touch VNode admission == C core (59 cases, byte-identical)") 0)
       (error (cat "FAIL R79: " (str fails) " frame(s) differ from the C core")))))

@@ -13,7 +13,7 @@
  *      (AM_ERR_VIEWPORT_ROWS, AM_ERR_NO_ROW_RENDERER) and renders, builds and fills its rows in turn (a row deeper than
  *      AM_MAX_TREE_DEPTH is INVALID before the next row is rendered), list by list in node index order (lay_fill
  *      numbers a node's children as one block before filling each of them), and only then lay_rows lays rows out.
- * The pure exp.touch engine checked styles nowhere, reported a 257-level view as mounted or AM_ERR_STACK, admitted
+ * The pure touch engine checked styles nowhere, reported a 257-level view as mounted or AM_ERR_STACK, admitted
  * presentation screens and checked the screen count only around laying out the main tree, charged NATIVE_CONFIG
  * bytes and screen entries after every layout pass, and windowed, rendered and filled each lazy list while laying
  * out its depth-first position, so a layout error in one root masked a construction or fill error in another (R58

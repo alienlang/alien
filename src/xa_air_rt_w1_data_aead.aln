@@ -1164,7 +1164,7 @@
 ;;; 6. ML-DSA / ML-KEM number-theoretic transform builtin (`i64-vec-ntt`)
 ;;; ----------------------------------------------------------------------------
 
-;; FIPS 204 centered Montgomery twiddles 1753^BitRev8(i) * 2^32 mod q (index 0 unused), as in exp.crypto_mldsa_ntt.
+;; FIPS 204 centered Montgomery twiddles 1753^BitRev8(i) * 2^32 mod q (index 0 unused), as in crypto_mldsa_ntt.
 (def xa-air-rt-w1d-pq-mldsa-zetas ()
   '(-4186625 25847 -2608894 -518909 237124 -777960 -876248 466468 1826347 2353451 -359251 -2091905 3119733
     -2884855 3111497 2680103 2725464 1024112 -1079900 3585928 -549488 -1119584 2619752 -2108549 -2118186 -3859737
@@ -1187,7 +1187,7 @@
     472078 -426683 1723600 -1803090 1910376 -1667432 -1104333 -260646 -3833893 -2939036 -2235985 -420899 -2286327
     183443 -976891 1612842 -3545687 -554416 3919660 -48306 -1362209 3937738 1400424 -846154 1976782))
 
-;; FIPS 203 centered Montgomery twiddles 17^BitRev7(i) * 2^16 mod q, as in exp.crypto_mlkem_ntt.
+;; FIPS 203 centered Montgomery twiddles 17^BitRev7(i) * 2^16 mod q, as in crypto_mlkem_ntt.
 (def xa-air-rt-w1d-pq-mlkem-zetas ()
   '(-1044 -758 -359 -1517 1493 1422 287 202 -171 622 1577 182 962 -1202 -1474 1468 573 -1325 264 383 -829
     1458 -1602 -130 -681 1017 732 608 -1542 411 -205 -1571 1223 652 -552 1015 -1293 1491 -282 -1544 516 -8
@@ -1271,10 +1271,10 @@
 
 ;; Portable constant-time transforms over one 256-coefficient polynomial of raw i64 lanes at vp. Every loop bound,
 ;; index and twiddle depends only on public layer counters; the arithmetic is the exact sequence of the matching
-;; exp.crypto_mldsa_ntt / exp.crypto_mlkem_ntt functions, so the results are bit-identical.
+;; crypto_mldsa_ntt / crypto_mlkem_ntt functions, so the results are bit-identical.
 (def- xa-air-rt-w1d-pq-ntt-sw ()
   '(
-    ;; FIPS 204 forward NTT (exp.crypto_mldsa_ntt/ntt-at): Cooley-Tukey layers 128..1, reduce32 on every output.
+    ;; FIPS 204 forward NTT (crypto_mldsa_ntt/ntt-at): Cooley-Tukey layers 128..1, reduce32 on every output.
     (routine "rt_w1d_mldsa_ntt" ((vp i64)) -> ()
       (attrs noguard)
       (let ((p ptr (i64->ptr vp))
@@ -1300,7 +1300,7 @@
               (set! start (+ start (shl step 1)))))
           (set! step (shr step 1)))))
 
-    ;; FIPS 204 inverse NTT (exp.crypto_mldsa_ntt/invntt-at): Gentleman-Sande layers 1..128 with the negated
+    ;; FIPS 204 inverse NTT (crypto_mldsa_ntt/invntt-at): Gentleman-Sande layers 1..128 with the negated
     ;; twiddles in reverse order, then the Montgomery scale by 41978.
     (routine "rt_w1d_mldsa_invntt" ((vp i64)) -> ()
       (attrs noguard)
@@ -1334,7 +1334,7 @@
             (store i64 p (shl i 3) (sar (- x (* t0 8380417)) 32)))
           (set! i (+ i 1)))))
 
-    ;; FIPS 203 forward NTT (exp.crypto_mlkem_ntt/ntt-at): Cooley-Tukey layers 128..2 without intermediate
+    ;; FIPS 203 forward NTT (crypto_mlkem_ntt/ntt-at): Cooley-Tukey layers 128..2 without intermediate
     ;; reduction, then Barrett on every coefficient.
     (routine "rt_w1d_mlkem_ntt" ((vp i64)) -> ()
       (attrs noguard)
@@ -1363,7 +1363,7 @@
             (store i64 p (shl i 3) (- x (* (sar (+ (* x 20159) 33554432) 26) 3329))))
           (set! i (+ i 1)))))
 
-    ;; FIPS 203 inverse NTT (exp.crypto_mlkem_ntt/invntt-at): Gentleman-Sande layers 2..64 with Barrett on the sums
+    ;; FIPS 203 inverse NTT (crypto_mlkem_ntt/invntt-at): Gentleman-Sande layers 2..64 with Barrett on the sums
     ;; of layers 8 and 32, then layer 128 fused with the Montgomery scale (1441 on sums, 1397 on differences).
     (routine "rt_w1d_mlkem_invntt" ((vp i64)) -> ()
       (attrs noguard)
@@ -1492,8 +1492,8 @@
   ))
 
 ;; NTT-domain products (`i64-vec-pqmul`): every i64 product and sum is wrapped to 61 bits (sar (shl x 3) 3) before each
-;; shift, so the results equal the wrapping fixnum arithmetic of exp.crypto_mldsa_ntt/product-at and the deferred
-;; BaseCaseMultiply of exp.crypto_mlkem_ntt/basemul-acc-at bit for bit on every input; loop bounds, offsets and twiddles
+;; shift, so the results equal the wrapping fixnum arithmetic of crypto_mldsa_ntt/product-at and the deferred
+;; BaseCaseMultiply of crypto_mlkem_ntt/basemul-acc-at bit for bit on every input; loop bounds, offsets and twiddles
 ;; are public.
 (def- xa-air-rt-w1d-pqmul-sw ()
   '(

@@ -1,5 +1,5 @@
 /*
- * ext/touch/core/am_layout.c -- Integer Flexbox (EXP-TOUCH 4.1), SCROLL_VIEW
+ * ext/touch/core/am_layout.c -- Integer Flexbox (TOUCH 4.1), SCROLL_VIEW
  * content height, window-relative LazyList windowing (4.2), and the
  * measure_env_gen-bound text measurement cache with chunked AMMQ suspension.
  *
@@ -214,7 +214,7 @@ int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t g
 }
 
 /* ========================================================================= */
-/* LazyList window kernel (EXP-TOUCH 4.2 steps 1-4)                         */
+/* LazyList window kernel (TOUCH 4.2 steps 1-4)                         */
 /* ========================================================================= */
 
 int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {

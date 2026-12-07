@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; Run from the repository root. All binaries/results go in the caller's work directory.
 
-(import exp.bench :as b)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as s)
+(import bench :as b)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
 (import os_chart :as chart)
 
 ;; Launch bounded, preflighted tools. Failure is not a skipped sample.

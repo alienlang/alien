@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; Alien -O2 worker for the regex, CSV, template, and datetime cross-language benchmarks.
 
-(import exp.regex :as rx)
-(import exp.csv :as csv)
-(import exp.template :as tpl)
-(import exp.datetime :as dt)
-(import exp.crypto :as crypto)
-(import exp.str :as s)
+(import regex :as rx)
+(import csv :as csv)
+(import template :as tpl)
+(import datetime :as dt)
+(import crypto :as crypto)
+(import str :as s)
 (import result :as r)
 
 ;; Inline Result unwrap macro so benchmark timing measures library work, not generic wrapper calls.

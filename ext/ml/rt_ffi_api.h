@@ -9,7 +9,7 @@
  * AF_UNIX socket, no SHM ring and no second process.
  *
  * Callers:
- *   - Alien programs through `(extern-c ...)` (lib/exp/ml/runtime_ffi.aln, linked with
+ *   - Alien programs through `(extern-c ...)` (lib/ml/runtime_ffi.aln, linked with
  *     `--link-exe <bin> --link-lib alien_ml_rt --link-dir <dir>`).
  *   - Python / PyTorch through ctypes: alien_ml_ffi_upload from a compact CPU buffer, and zero-copy export
  *     of a runtime tensor through alien_ml_ffi_dlpack_export (a legacy DLPack DLManagedTensor, wrapped in

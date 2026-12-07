@@ -22,10 +22,10 @@
 ;;; Every disk path lives in a mktemp -d scratch directory that is removed afterwards (in-storage-scratch).
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.db.pager :as pg)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.pager :as pg)
 
 ;; Write one line to stdout.
 (def- say ((s str)) -> bool !io
@@ -738,7 +738,7 @@
 
 ;; Run every suite and return 0 when all pass.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((_h (say "exp.db.pager bulk load + exp.db.wal fast-path frames (Wave 8)"))
+  (let* ((_h (say "db.pager bulk load + db.wal fast-path frames (Wave 8)"))
          (a (in-storage-scratch "edge" (lambda ((w str)) -> bool (edge-suite w))))
          (b0 (in-storage-scratch "wide" (lambda ((w str)) -> bool (wide-suite w))))
          (b (in-storage-scratch "large" (lambda ((w str)) -> bool (large-suite w))))

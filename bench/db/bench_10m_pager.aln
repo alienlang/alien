@@ -1,4 +1,4 @@
-;;; bench/db/bench_10m_pager.aln -- 10M-row variable-schema exp.db.pager_schema table in a 16 MiB buffer pool
+;;; bench/db/bench_10m_pager.aln -- 10M-row variable-schema db.pager_schema table in a 16 MiB buffer pool
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file bench/db/bench_10m_pager.aln --run main --args '(10000000)'
 ;;; Entry points (each takes the row count): main (heap.dat layout, 16 MiB bounded pool, covering index on ts; pairs
 ;;; with RocksDB), mmap (inline table, pschema-open-inline: every row lives in the primary B+Tree leaves, pager.db and
@@ -20,9 +20,9 @@
 ;;;   reopen  close, reopen from disk and re-check 1,000 random rows
 ;;; VmHWM (peak resident set) is read from /proc/self/status at the end and printed with the pool size.
 
-(import exp.db.pager_schema :as ps)
-(import exp.db.pager :as pg)
-(import exp.db.types :as dbt)
+(import db.pager_schema :as ps)
+(import db.pager :as pg)
+(import db.types :as dbt)
 
 ;; Buffer-pool frames: 4,096 x 4 KiB = 16 MiB for the whole table (primary and secondary index pages).
 (def- pool-frames () -> i64 4096)

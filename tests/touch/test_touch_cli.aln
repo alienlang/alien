@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Accumulate failures so an APK setup error does not hide a broken watch loop.
 (def- check ((ok bool) (label str)) -> i64 !io

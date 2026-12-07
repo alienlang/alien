@@ -15,15 +15,15 @@
 ;;;       NaN/Inf/-0.0 propagation, invalid M/N/K=0 rejection, and CUDA Graph capture/replay
 ;;;       bitwise determinism.
 
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.num :as num)
-(import exp.ml.ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.fuse_rt :as frt)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
 
 ;; Shape and dispatch descriptor for one FP32 GEMM parity case.
 (struct Gcase

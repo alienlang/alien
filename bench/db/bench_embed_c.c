@@ -1,10 +1,10 @@
 /* bench/db/bench_embed_c.c -- Head-to-head embedded C-ABI AlienDB vs SQLite3 -O3 benchmark
  *
- * Links the x86-64 --lib .o from lib/exp/db/embed_c.aln directly into the same process
+ * Links the x86-64 --lib .o from lib/db/embed_c.aln directly into the same process
  * as SQLite3, calling alien_lib_init -> alndb_* -> alien_lib_shutdown.
  *
  * Build (Linux x86-64):
- *   build/alien -O2 --lib --lib-dir lib --file lib/exp/db/embed_c.aln \
+ *   build/alien -O2 --lib --lib-dir lib --file lib/db/embed_c.aln \
  *     --out-obj /tmp/embed.o --emit-header /tmp/alndb.h
  *   cc -O3 -I/tmp bench/db/bench_embed_c.c /tmp/embed.o \
  *     /lib64/libsqlite3.so.0 -pthread -lm -o /tmp/bench_embed_c

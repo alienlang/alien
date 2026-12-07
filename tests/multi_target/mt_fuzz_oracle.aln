@@ -7,8 +7,8 @@
 ;;; Usage: mt_fuzz_oracle.aln [--seed N] [--iters N] [--repro-dir DIR]
 ;;; Env: ALIEN_REPO (checkout), MT_FUZZ_SCRATCH (parent of the per-run private temp dir; default ${TMPDIR:-/tmp}).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Deterministic LCG PRNG step (31-bit positive state).
 (def rng-next ((st i64)) -> i64

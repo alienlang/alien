@@ -11,9 +11,9 @@
 ;;;      Neon #17 peephole EFLAGS, #18 privileged fix-effects, #19 movdqu-mx frameless check).
 ;;; Usage: ./tests/run_air_m3_selftest.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty-or (name fallback) !exec

@@ -18,16 +18,16 @@
 ;;;   build/alien --lib-dir lib --file bench/ml/bench_elastic_ft_8gpu.aln --bin /tmp/bench_eft_8gpu
 ;;;   /tmp/bench_eft_8gpu --call main -- --part all --ckpt-dir /tmp/ckpts/llama3_3_70b --rt build/alien-ml-rt
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_streams :as cst)
-(import exp.ml.llm_pretrain_4gpu :as pt)
-(import exp.ml.fsdp2_8gpu :as f2)
-(import exp.ml.llama3_qlora :as ql)
-(import exp.ml.llama3_70b_qlora :as ql70)
-(import exp.ml.elastic_ft_8gpu :as eft)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_streams :as cst)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.fsdp2_8gpu :as f2)
+(import ml.llama3_qlora :as ql)
+(import ml.llama3_70b_qlora :as ql70)
+(import ml.elastic_ft_8gpu :as eft)
 
 ;; Unwraps an (ok . v) result or raises a labelled error.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

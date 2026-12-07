@@ -9,11 +9,11 @@
 
 (import acr_http :as http)
 (import acr_net :as net)
-(import exp.str :as strx)
-(import exp.sjson :as j)
-(import exp.sse :as sse)
-(import exp.ml.sampling :as samp)
-(import exp.ml.infer_openai :as oai)
+(import str :as strx)
+(import sjson :as j)
+(import sse :as sse)
+(import ml.sampling :as samp)
+(import ml.infer_openai :as oai)
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic byte-level generator (simulates model output)

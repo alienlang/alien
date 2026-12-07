@@ -33,7 +33,7 @@ static uint32_t ld(const unsigned char *b) {
 static void u32(Buffer *b, uint32_t n) {
     const unsigned char x[] = {n, n >> 8, n >> 16, n >> 24}; append(b, x, 4);
 }
-#include "../exp_xlang/uri_c.h"
+#include "../xlang/uri_c.h"
 
 typedef struct { uint32_t u,v,w; } Edge;
 typedef struct { uint32_t *off,*to,*cap,*ids,k; } CSR;

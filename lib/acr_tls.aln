@@ -6,15 +6,15 @@
 ;;; Secret X25519 and Ed25519 scalar multiplications use masked selection. Base-point multiplications (Ed25519 keys,
 ;;; signatures and the [s]B half of verification, and X25519 key generation through the Edwards map) read a
 ;;; compile-time radix-16 comb table with full masked row scans. Ed25519 scalar reduction mod L uses the
-;;; constant-time fixed-limb exp.crypto_scalar25519 arithmetic. ECDSA-P256 signing (a fixed-length Montgomery
+;;; constant-time fixed-limb crypto_scalar25519 arithmetic. ECDSA-P256 signing (a fixed-length Montgomery
 ;;; ladder over exact BigInts) and public signature verification use variable-time BigInt arithmetic. AES is
-;;; the table-free bitsliced exp.crypto_aes_ct cipher (Boyar-Peralta S-box circuit, no secret-indexed loads);
+;;; the table-free bitsliced crypto_aes_ct cipher (Boyar-Peralta S-box circuit, no secret-indexed loads);
 ;;; GHASH (masked integer-multiply carry-less products), ChaCha20, Poly1305 and every tag/Finished comparison
 ;;; are table-free and branch-free over secret data.
 ;;; Record ciphers keep their state in unrolled locals and read inputs in place, so a block allocates only
 ;;; its output buffer and an AEAD call never copies the whole record. Application records are sliced out of a read-ahead
 ;;; buffer carried in TLSConnection, so queued records cost one socket read between them instead of two per record.
-;;; Key exchange is X25519 or the X25519MLKEM768 hybrid (lib/exp/crypto_mlkem.aln). Connection states are single-owner:
+;;; Key exchange is X25519 or the X25519MLKEM768 hybrid (lib/crypto_mlkem.aln). Connection states are single-owner:
 ;;; every read and write advances a per-socket runtime owner epoch, so stale copies and handed-off states fail closed.
 ;;; Built on lib/acr_net.aln (epoll reactor) and lib/acr_supervisor.aln. Helpers live in
 ;;; lib/acr_tls_crypto.aln (primitives and constant tables), lib/acr_tls_asn1.aln (PEM, DER, X.509), lib/acr_tls_msg.aln (records,
@@ -44,8 +44,8 @@
     acr-https-request acr-https-request-pinned acr-https-request-ca)
   (import acr_net)
   (import acr_tls_crypto)
-  (import exp.crypto_field25519)
-  (import exp.crypto_scalar25519)
+  (import crypto_field25519)
+  (import crypto_scalar25519)
   (import acr_tls_asn1)
   (import acr_tls_msg)
   (import acr_tls_psk)
@@ -355,7 +355,7 @@
   ;; Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
   ;; (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
   ;; masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
-  ;; constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
+  ;; constant-time fixed-limb crypto_scalar25519 arithmetic (no BigInt, no secret branches).
   (def- ed-sign-core ((seed str) (pub (? str)) (msg str)) -> str
     (let* ((expanded (ed-expand-secret seed))
            (a (car expanded))

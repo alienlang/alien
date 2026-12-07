@@ -13,7 +13,7 @@
 ;;; and prints 16 KiB seal/open MB/s. It returns "HW_AEAD_V2 PASS checks=<n>" or raises with every failure.
 ;;; tests/crypto/hw_aead_v2_driver.aln runs the full sweep on every target against a live OpenSSL oracle.
 
-(import exp.crypto :as c)
+(import crypto :as c)
 (import result :as res)
 
 ;; Count of checks run and failure messages (newest first).

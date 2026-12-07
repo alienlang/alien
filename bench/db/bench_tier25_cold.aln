@@ -1,12 +1,12 @@
 ;;; Build: build/alien -O2 --lib-dir lib --file bench/db/bench_tier25_cold.aln --bin <path>
 ;;; Run: <path> --call main (Linux; a fresh query process reports its own --gc-stats).
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.tier25 :as cold)
-(import exp.db.tier25_auto :as t25)
+(import sh :as sh)
+(import str :as s)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.tier25 :as cold)
+(import db.tier25_auto :as t25)
 
 ;; Emit a typed storage failure instead of continuing a misleading benchmark.
 (def- (ok a) ((r (res/Result a dbt/DbErr))) -> a

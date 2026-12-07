@@ -2,10 +2,10 @@
 ;;; Run with: build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/wasm_rpc_srv.aln --out-elf ...
 
 (import result :as res)
-(import exp.web.types :as wt)
-(import exp.web.aln_rpc :as alnr)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.server :as srv)
+(import web.types :as wt)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.server :as srv)
 
 ;; Multiply a signed 61-bit i64 ABV1 payload by 3 (rejecting trailing bytes or 61-bit overflow) and return 8-byte LE.
 (def- triple-handler ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)

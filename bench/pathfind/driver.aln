@@ -1,8 +1,8 @@
 ;;; bench/pathfind/driver.aln -- Alien benchmark arm and fixture generator for bench/pathfind/run.aln.
-;;; Uses exp.pathfind directly on a 512x512 room/pillar grid (200 A* + 200 JPS queries) and a
+;;; Uses pathfind directly on a 512x512 room/pillar grid (200 A* + 200 JPS queries) and a
 ;;; 50,000-node / 199,100-edge directed planar road network (200 Bidir Dijkstra + 2,000 CH queries).
 (import result :as r)
-(import exp.pathfind :as pf)
+(import pathfind :as pf)
 
 ;; Unwraps an Ok Result or aborts the benchmark driver with diagnostic context.
 (def- (ok a) ((x (r/Result a str)) (msg str)) -> a

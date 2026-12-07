@@ -4,19 +4,19 @@
 ;;; HashJoins, CTEs (WITH), Window functions (ROW_NUMBER/RANK/DENSE_RANK/LAG/LEAD/SUM), Set Ops (UNION/INTERSECT/EXCEPT),
 ;;; and ORDER BY + LIMIT + OFFSET.
 ;;; Asserts 100% bit-exact parity across:
-;;;   Oracle 1: exp.dw.ref_eval (row reference oracle)
-;;;   Oracle 2: exp.dw.aql_exec_vec (vectorized single-thread)
-;;;   Oracle 3: exp.dw.aql_exec_par (T=4 parallel morsel executor)
+;;;   Oracle 1: dw.ref_eval (row reference oracle)
+;;;   Oracle 2: dw.aql_exec_vec (vectorized single-thread)
+;;;   Oracle 3: dw.aql_exec_par (T=4 parallel morsel executor)
 ;;; AND prints JSON lines of (sql, params, expected_rows) so bench/dw/fuzz_w8d_4oracle.py verifies Oracle 4: DuckDB 1.4.5!
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.aql :as aql)
-(import exp.dw.ref_eval :as re)
-(import exp.dw.aql_exec_vec :as av)
-(import exp.dw.aql_exec_par :as ap)
-(import exp.dw.sql_render :as sr)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.aql :as aql)
+(import dw.ref_eval :as re)
+(import dw.aql_exec_vec :as av)
+(import dw.aql_exec_par :as ap)
+(import dw.sql_render :as sr)
 
 ;; Deterministic LCG PRNG (61-bit safe).
 (def- lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))

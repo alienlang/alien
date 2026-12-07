@@ -10,20 +10,20 @@
 ;;; (also passes with --acr; every disk test runs in an exception-safe mktemp -d scratch directory).
 
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.vector :as vec)
-(import exp.db.vector_acr :as va)
-(import exp.db.vector_quant :as vq)
-(import exp.db.tier25 :as t25)
-(import exp.db.tier25_auto :as ta)
-(import exp.db.dw_bridge :as br)
-(import exp.dw.schema :as dws)
-(import exp.db.graph :as gr)
-(import exp.db.acr_2pc :as tpc)
-(import exp.db.acr_cdc_durable :as cdc)
-(import exp.db.pager :as pg)
+(import sh :as sh)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.vector :as vec)
+(import db.vector_acr :as va)
+(import db.vector_quant :as vq)
+(import db.tier25 :as t25)
+(import db.tier25_auto :as ta)
+(import db.dw_bridge :as br)
+(import dw.schema :as dws)
+(import db.graph :as gr)
+(import db.acr_2pc :as tpc)
+(import db.acr_cdc_durable :as cdc)
+(import db.pager :as pg)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Assertion, PRNG, mutation & scratch helpers
@@ -676,8 +676,8 @@
 ;; Source of the --acr driver exercising acr_elastic argument edges and graph_acr self-loops / pagination.
 (def- acr-driver-src () -> str
   (cat
-    "(import result :as res)\n(import acr_raft :as raft)\n(import exp.db.acr_elastic :as el)\n"
-    "(import exp.db.graph_acr :as ga)\n"
+    "(import result :as res)\n(import acr_raft :as raft)\n(import db.acr_elastic :as el)\n"
+    "(import db.graph_acr :as ga)\n"
     "(def- assert! ((c bool) (msg str)) -> bool !io (if c t (error (cat \"FAIL: \" msg))))\n"
     "(def- (err? a) ((r (res/Result a str))) -> bool (match r ((res/Err _) t) (_ nil)))\n"
     "(def- (ok? a) ((r (res/Result a str))) -> bool (match r ((res/Ok _) t) (_ nil)))\n"
@@ -724,7 +724,7 @@
 ;; capacity, slot reuse and an exhausted subscription directory.
 (def- reactive-driver-src () -> str
   (cat
-    "(import exp.db.embed_reactive :as react)\n(import exp.db.embed_c :as ec)\n"
+    "(import db.embed_reactive :as react)\n(import db.embed_c :as ec)\n"
     "(def- embed-c-ok () -> bool\n"
     "  (let ((mx 1152921504606846975))\n"
     "    (and (fx= (ec/alndb-bench-pk-500k 0 10) 0) (fx= (ec/alndb-bench-pk-500k -1 10) 0)\n"
@@ -792,8 +792,8 @@
 
 ;; AArch64 X1: embed_c and embed_reactive build as --lib objects for aarch64-linux and aarch64-apple-darwin.
 (def- test-aarch64-libs ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (aarch64-loop dir (list (cons "aarch64-linux" "lib/exp/db/embed_c.aln") (cons "aarch64-linux" "lib/exp/db/embed_reactive.aln")
-                          (cons "aarch64-apple-darwin" "lib/exp/db/embed_c.aln") (cons "aarch64-apple-darwin" "lib/exp/db/embed_reactive.aln"))
+  (aarch64-loop dir (list (cons "aarch64-linux" "lib/db/embed_c.aln") (cons "aarch64-linux" "lib/db/embed_reactive.aln")
+                          (cons "aarch64-apple-darwin" "lib/db/embed_c.aln") (cons "aarch64-apple-darwin" "lib/db/embed_reactive.aln"))
     0))
 
 ;; Build each (target . source) pair as a --lib object, asserting a clean non-empty object file.

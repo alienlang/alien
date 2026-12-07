@@ -1,0 +1,738 @@
+;;; lib/ml/qwen3_omni_enc.aln -- Qwen3-Omni Thinker audio & vision encoders (Wave 5)
+;;;
+;;; Native omni-modal front ends of Qwen3-Omni-30B-A3B-Instruct on sm_80+ GPUs:
+;;;   audio   16 kHz PCM -> Whisper 128-bin log-mel (OMNI_MEL, reflect-padded Hann STFT on device) ->
+;;;           chunked (100-frame) 3x Conv2d(3x3, s2) + exact GELU (OMNI_AUDIO_CONV1, OMNI_IM2COL_S2 +
+;;;           cuBLASLt) -> conv_out -> per-chunk sinusoid positions -> 32-layer pre-LN encoder with
+;;;           104-token block-diagonal attention (OMNI_WIN_ATTN) -> ln_post -> proj1 -> GELU -> proj2,
+;;;           captured into one CUDA Graph per audio length.
+;;;   vision  27-layer BF16 ViT (2D RoPE, HF-exact BF16 bilinear 48x48 pos-embed (OMNI_VIT_POS), FA2) + DeepStack
+;;;           mergers at blocks [8, 16, 24], captured into one CUDA Graph per resolution (VLM_ verbs).
+;;; Shared OmniConfig parsing (thinker_config of config.json) lives here as well.
+
+(module ml.qwen3_omni_enc
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import ml.runtime :as rt)
+  (import ml.safetensors :as st)
+  (import ml.cuda_graph :as cg)
+  (import ml.llama3_serve :as l3)
+  (export OmniConfig make-omniconfig
+          omniconfig-a-layers omniconfig-a-dim omniconfig-a-heads omniconfig-a-ffn omniconfig-a-mels
+          omniconfig-a-ds omniconfig-a-chunk omniconfig-a-win omniconfig-a-out
+          omniconfig-v-depth omniconfig-v-dim omniconfig-v-ffn omniconfig-v-heads omniconfig-v-hd
+          omniconfig-v-patch omniconfig-v-tpatch omniconfig-v-merge omniconfig-v-npos omniconfig-v-grid
+          omniconfig-v-out omniconfig-v-ds
+          omniconfig-t-layers omniconfig-t-dim omniconfig-t-heads omniconfig-t-kv omniconfig-t-hd
+          omniconfig-t-mffn omniconfig-t-experts omniconfig-t-topk omniconfig-t-vocab omniconfig-t-theta
+          omniconfig-t-eps omniconfig-mrope-h omniconfig-mrope-w
+          omniconfig-audio-tok omniconfig-audio-start omniconfig-audio-end
+          omniconfig-img-tok omniconfig-vis-start omniconfig-vis-end
+          omni-config-30b omni-config-tiny omni-parse-config-json omni-audio-out-len omni-enc-param-specs
+          omni-j omni-ok! omni-zalloc! omni-gen-specs!
+          OmniEnc omnienc-cfg omnienc-handles omnienc-audio-bytes omnienc-vit-bytes
+          omni-enc-load-fid! omni-enc-free!
+          OmniAudioPlan omniaudioplan-n omniaudioplan-frames omniaudioplan-n-audio omniaudioplan-wav
+          omniaudioplan-mel omniaudioplan-out omniaudioplan-gid
+          omni-wav-probe! omni-audio-plan-new! omni-audio-load-wav! omni-audio-run! omni-audio-plan-free!
+          OmniVitPlan omnivitplan-vis-out omnivitplan-ds-outs omnivitplan-rgb-in omnivitplan-grid-h
+          omnivitplan-grid-w omnivitplan-n-vis omnivitplan-gid
+          omni-vit-plan-new! omni-vit-run-rgb! omni-vit-plan-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Qwen3-Omni Thinker architecture: audio tower (a-*), vision tower (v-*), MoE decoder (t-*), token ids.
+  (struct OmniConfig
+    (a-layers i64) (a-dim i64) (a-heads i64) (a-ffn i64) (a-mels i64) (a-ds i64) (a-chunk i64) (a-win i64)
+    (a-out i64)
+    (v-depth i64) (v-dim i64) (v-ffn i64) (v-heads i64) (v-hd i64) (v-patch i64) (v-tpatch i64) (v-merge i64)
+    (v-npos i64) (v-grid i64) (v-out i64) (v-ds (list i64))
+    (t-layers i64) (t-dim i64) (t-heads i64) (t-kv i64) (t-hd i64) (t-mffn i64) (t-experts i64) (t-topk i64)
+    (t-vocab i64) (t-theta f64) (t-eps f64) (mrope-h i64) (mrope-w i64)
+    (audio-tok i64) (audio-start i64) (audio-end i64) (img-tok i64) (vis-start i64) (vis-end i64))
+
+  ;; Canonical Qwen3-Omni-30B-A3B-Instruct Thinker configuration.
+  (def omni-config-30b () -> OmniConfig
+    (make-omniconfig 32 1280 20 5120 128 480 100 8 2048
+                     27 1152 4304 16 72 16 2 2 2304 48 2048 (list 8 16 24)
+                     48 2048 32 4 128 768 128 8 152064 1000000.0 0.000001 20 20
+                     151675 151669 151670 151655 151652 151653))
+
+  ;; Compact synthetic Omni configuration for fast GPU unit & parity tests (2 audio windows of 26 rows).
+  (def omni-config-tiny () -> OmniConfig
+    (make-omniconfig 2 128 2 256 16 32 100 2 256
+                     4 128 256 4 32 4 2 2 16 4 256 (list 1 2 3)
+                     2 256 4 2 128 128 8 4 512 1000000.0 0.000001 10 10
+                     500 501 502 503 504 505))
+
+  ;; Integer square root for perfect squares.
+  (def- isqrt ((n i64) (k i64)) -> i64
+    (if (fx>= (fx* k k) n) k (isqrt n (fx+ k 1))))
+
+  ;; Converts a JSON vec or list of integers into (list i64).
+  (def- jint-list ((xs any)) -> (list i64)
+    (cond ((vecp xs) (jint-vec xs 0 (len xs) nil))
+          ((pairp xs) (cons (if (numberp (car xs)) (car xs) 0) (jint-list (cdr xs))))
+          (t nil)))
+
+  ;; Extracts integers from a flat JSON vector into (list i64).
+  (def- jint-vec ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (let ((e (at v i))) (jint-vec v (fx+ i 1) n (cons (if (numberp e) e 0) acc)))))
+
+  ;; Parses a HuggingFace Qwen3-Omni config.json (thinker_config) into (ok . OmniConfig) or (err . msg).
+  (def omni-parse-config-json ((src str)) -> (pair sym any)
+    (let ((dec (sj/decode src)))
+      (if (not (eq (car dec) 'ok))
+        dec
+        (let* ((m (cdr dec)) (th (if (mapp m) (map-get-or m "thinker_config" nil) nil)))
+          (if (not (mapp th))
+            (cons 'err "omni-parse-config-json: missing thinker_config")
+            (let ((ac (map-get-or th "audio_config" nil)) (vc (map-get-or th "vision_config" nil))
+                  (tc (map-get-or th "text_config" nil)))
+              (if (or (not (mapp ac)) (not (mapp vc)) (not (mapp tc)))
+                (cons 'err "omni-parse-config-json: missing audio_config, vision_config or text_config")
+                (parse-maps th ac vc tc))))))))
+
+  ;; Validated OmniConfig from the thinker, audio, vision and text config maps.
+  (def- parse-maps ((th any) (ac any) (vc any) (tc any)) -> (pair sym any)
+    (let* ((ad (sj/jget-int ac "d_model" 0)) (ah (sj/jget-int ac "encoder_attention_heads" 0))
+           (nw (sj/jget-int ac "n_window" 50)) (nwi (sj/jget-int ac "n_window_infer" 800))
+           (vdim (sj/jget-int vc "hidden_size" 0)) (vh (sj/jget-int vc "num_heads" 0))
+           (vnpos (sj/jget-int vc "num_position_embeddings" 2304))
+           (rs (map-get-or tc "rope_scaling" nil))
+           (ms (if (mapp rs) (jint-list (map-get-or rs "mrope_section" nil)) nil))
+           (c (make-omniconfig
+                (sj/jget-int ac "encoder_layers" 0) ad ah (sj/jget-int ac "encoder_ffn_dim" 0)
+                (sj/jget-int ac "num_mel_bins" 128) (sj/jget-int ac "downsample_hidden_size" 480)
+                (fx* 2 nw) (if (fx> nw 0) (fx/ nwi (fx* 2 nw)) 0) (sj/jget-int ac "output_dim" 0)
+                (sj/jget-int vc "depth" 0) vdim (sj/jget-int vc "intermediate_size" 0) vh
+                (if (fx> vh 0) (fx/ vdim vh) 0) (sj/jget-int vc "patch_size" 16)
+                (sj/jget-int vc "temporal_patch_size" 2) (sj/jget-int vc "spatial_merge_size" 2) vnpos
+                (isqrt vnpos 1) (sj/jget-int vc "out_hidden_size" 0)
+                (jint-list (map-get-or vc "deepstack_visual_indexes" nil))
+                (sj/jget-int tc "num_hidden_layers" 0) (sj/jget-int tc "hidden_size" 0)
+                (sj/jget-int tc "num_attention_heads" 0) (sj/jget-int tc "num_key_value_heads" 0)
+                (sj/jget-int tc "head_dim" 128) (sj/jget-int tc "moe_intermediate_size" 0)
+                (sj/jget-int tc "num_experts" 0) (sj/jget-int tc "num_experts_per_tok" 0)
+                (sj/jget-int tc "vocab_size" 0) (sj/jget-f64 tc "rope_theta" 1000000.0)
+                (sj/jget-f64 tc "rms_norm_eps" 0.000001)
+                (if (fx>= (length ms) 3) (nth 1 ms) 20) (if (fx>= (length ms) 3) (nth 2 ms) 20)
+                (sj/jget-int th "audio_token_id" 151675) (sj/jget-int th "audio_start_token_id" 151669)
+                (sj/jget-int th "audio_end_token_id" 151670) (sj/jget-int th "image_token_id" 151655)
+                (sj/jget-int th "vision_start_token_id" 151652) (sj/jget-int th "vision_end_token_id" 151653))))
+      (if (config-ok c) (cons 'ok c) (cons 'err "omni-parse-config-json: invalid audio/vision/text dimensions"))))
+
+  ;; Structural validity of a parsed configuration (kernel constraints included).
+  (def- config-ok ((c OmniConfig)) -> bool
+    (and (fx>= (omniconfig-a-layers c) 1) (fx= (fx* (omniconfig-a-heads c) 64) (omniconfig-a-dim c))
+         (fx>= (omniconfig-a-mels c) 3) (fx>= (omniconfig-a-chunk c) 8) (fx>= (omniconfig-a-win c) 1)
+         (fx<= (fx* (omni-audio-out-len (omniconfig-a-chunk c) (omniconfig-a-chunk c)) (omniconfig-a-win c)) 128)
+         (fx= (omniconfig-a-out c) (omniconfig-t-dim c))
+         (fx>= (omniconfig-v-depth c) 1) (fx>= (omniconfig-v-hd c) 4) (fx= (omniconfig-v-out c) (omniconfig-t-dim c))
+         (fx>= (omniconfig-t-layers c) 1) (fx= (fxmod (omniconfig-t-dim c) 128) 0)
+         (fx= (fxmod (omniconfig-t-mffn c) 128) 0) (fx>= (omniconfig-t-mffn c) 128)
+         (fx>= (omniconfig-t-experts c) 1) (fx>= (omniconfig-t-topk c) 1)
+         (fx<= (omniconfig-t-topk c) (omniconfig-t-experts c)) (fx>= (omniconfig-t-vocab c) 1)))
+
+  ;; Floor-halving output length of one 3x3 / stride-2 / pad-1 conv (0 stays 0).
+  (def- half-len ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx+ (fx/ (fx- n 1) 2) 1)))
+
+  ;; Audio tokens for t mel frames with chunk-frame chunks (HF _get_feat_extract_output_lengths).
+  (def omni-audio-out-len ((t0 i64) (chunk i64)) -> i64
+    (fx+ (fx* (fx/ t0 chunk) (half-len (half-len (half-len chunk))))
+         (half-len (half-len (half-len (fxmod t0 chunk))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small helpers (shared with ml.qwen3_omni_serve)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Joins command tokens with spaces.
+  (def omni-j ((xs (list any))) -> str
+    (string-join (map-str xs) " "))
+
+  ;; Converts each element to a string.
+  (def- map-str ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
+
+  ;; Unwraps an (ok . v) result or raises with context.
+  (def omni-ok! ((what str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "qwen3_omni: " what ": " (str (cdr r))))))
+
+  ;; Allocates and zero-fills a device slot.
+  (def omni-zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((h (l3/l3-alloc! sess dt n)))
+      (l3/l3-call! sess (omni-j (list "XFORM_ZERO" h n)))
+      h))
+
+  ;; Product of a shape list.
+  (def- prod ((xs (list i64))) -> i64
+    (if (null xs) 1 (fx* (car xs) (prod (cdr xs)))))
+
+  ;; Generates deterministic Philox bf16 tensors (name shape mean std) into safetensors writer wid.
+  (def omni-gen-specs! ((sess rt/RtSession) (wid i64) (ps (list any)) (seed i64) (idx i64)) -> bool (!io !net !try)
+    (if (null ps)
+      t
+      (let* ((p (car ps)) (h (l3/l3-alloc! sess "bf16" (prod (nth 1 p)))))
+        (l3/l3-call! sess (omni-j (list "L3_RANDN" h seed idx (nth 2 p) (nth 3 p))))
+        (omni-ok! "save add" (st/st-save-add! sess wid (nth 0 p) (nth 1 p) h))
+        (omni-gen-specs! sess wid (cdr ps) seed (fx+ idx 1)))))
+
+  ;; Index of x in xs, or -1.
+  (def- list-index ((xs (list i64)) (x i64) (i i64)) -> i64
+    (cond ((null xs) -1) ((fx= (car xs) x) i) (t (list-index (cdr xs) x (fx+ i 1)))))
+
+  ;; Audio tower / vision tower tensor name helpers.
+  (def- aname ((suffix str)) -> str (cat "thinker.audio_tower." suffix))
+  (def- alname ((l i64) (suffix str)) -> str (cat "thinker.audio_tower.layers." (str l) "." suffix))
+  (def- vname ((suffix str)) -> str (cat "thinker.visual." suffix))
+  (def- vbname ((l i64) (suffix str)) -> str (cat "thinker.visual.blocks." (str l) "." suffix))
+
+  ;; Patch input dim (3 * temporal_patch * patch^2) and merged ViT dim (v-dim * merge^2).
+  (def- patch-dim ((c OmniConfig)) -> i64
+    (fx* 3 (fx* (omniconfig-v-tpatch c) (fx* (omniconfig-v-patch c) (omniconfig-v-patch c)))))
+  (def- merged-dim ((c OmniConfig)) -> i64
+    (fx* (omniconfig-v-dim c) (fx* (omniconfig-v-merge c) (omniconfig-v-merge c))))
+
+  ;; Smallest FlashAttention-2 head dim in {32, 64, 128} that fits d.
+  (def- fa-pad-dim ((d i64)) -> i64
+    (cond ((fx<= d 32) 32) ((fx<= d 64) 64) (t 128)))
+
+  ;; Conv_out input width: downsample channels * (mel bins halved three times).
+  (def- conv-out-in ((c OmniConfig)) -> i64
+    (fx* (omniconfig-a-ds c) (half-len (half-len (half-len (omniconfig-a-mels c))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Synthetic encoder parameter specs (HF Qwen3-Omni names)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Audio encoder layer specs for layers l..n-1.
+  (def- audio-layer-specs ((c OmniConfig) (l i64) (acc (list any))) -> (list any)
+    (if (fx>= l (omniconfig-a-layers c))
+      acc
+      (let* ((d (omniconfig-a-dim c)) (f (omniconfig-a-ffn c))
+             (ps (list (list (alname l "self_attn_layer_norm.weight") (list d) 1.0 0.05)
+                       (list (alname l "self_attn_layer_norm.bias") (list d) 0.0 0.02)
+                       (list (alname l "self_attn.q_proj.weight") (list d d) 0.0 0.03)
+                       (list (alname l "self_attn.q_proj.bias") (list d) 0.0 0.02)
+                       (list (alname l "self_attn.k_proj.weight") (list d d) 0.0 0.03)
+                       (list (alname l "self_attn.k_proj.bias") (list d) 0.0 0.02)
+                       (list (alname l "self_attn.v_proj.weight") (list d d) 0.0 0.03)
+                       (list (alname l "self_attn.v_proj.bias") (list d) 0.0 0.02)
+                       (list (alname l "self_attn.out_proj.weight") (list d d) 0.0 0.03)
+                       (list (alname l "self_attn.out_proj.bias") (list d) 0.0 0.02)
+                       (list (alname l "final_layer_norm.weight") (list d) 1.0 0.05)
+                       (list (alname l "final_layer_norm.bias") (list d) 0.0 0.02)
+                       (list (alname l "fc1.weight") (list f d) 0.0 0.03)
+                       (list (alname l "fc1.bias") (list f) 0.0 0.02)
+                       (list (alname l "fc2.weight") (list d f) 0.0 0.03)
+                       (list (alname l "fc2.bias") (list d) 0.0 0.02))))
+        (audio-layer-specs c (fx+ l 1) (append acc ps)))))
+
+  ;; ViT block specs for blocks l..depth-1.
+  (def- vit-block-specs ((c OmniConfig) (l i64) (acc (list any))) -> (list any)
+    (if (fx>= l (omniconfig-v-depth c))
+      acc
+      (let* ((d (omniconfig-v-dim c)) (f (omniconfig-v-ffn c))
+             (ps (list (list (vbname l "norm1.weight") (list d) 1.0 0.05) (list (vbname l "norm1.bias") (list d) 0.0 0.01)
+                       (list (vbname l "attn.qkv.weight") (list (fx* 3 d) d) 0.0 0.02)
+                       (list (vbname l "attn.qkv.bias") (list (fx* 3 d)) 0.0 0.01)
+                       (list (vbname l "attn.proj.weight") (list d d) 0.0 0.02) (list (vbname l "attn.proj.bias") (list d) 0.0 0.01)
+                       (list (vbname l "norm2.weight") (list d) 1.0 0.05) (list (vbname l "norm2.bias") (list d) 0.0 0.01)
+                       (list (vbname l "mlp.linear_fc1.weight") (list f d) 0.0 0.02)
+                       (list (vbname l "mlp.linear_fc1.bias") (list f) 0.0 0.01)
+                       (list (vbname l "mlp.linear_fc2.weight") (list d f) 0.0 0.02)
+                       (list (vbname l "mlp.linear_fc2.bias") (list d) 0.0 0.01))))
+        (vit-block-specs c (fx+ l 1) (append acc ps)))))
+
+  ;; Patch merger specs (ln_q, mlp.0, mlp.2) under pfx.
+  (def- merger-specs ((pfx str) (nd i64) (md i64) (od i64)) -> (list any)
+    (list (list (cat pfx ".ln_q.weight") (list nd) 1.0 0.05) (list (cat pfx ".ln_q.bias") (list nd) 0.0 0.01)
+          (list (cat pfx ".mlp.0.weight") (list md md) 0.0 0.02) (list (cat pfx ".mlp.0.bias") (list md) 0.0 0.01)
+          (list (cat pfx ".mlp.2.weight") (list od md) 0.0 0.02) (list (cat pfx ".mlp.2.bias") (list od) 0.0 0.01)))
+
+  ;; DeepStack merger specs k..n-1.
+  (def- ds-merger-specs ((c OmniConfig) (k i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx>= k n)
+      acc
+      (ds-merger-specs c (fx+ k 1) n (append acc (merger-specs (vname (cat "merger_list." (str k))) (merged-dim c)
+                                                               (merged-dim c) (omniconfig-v-out c))))))
+
+  ;; Full audio-tower + vision-tower parameter spec list (name shape mean std).
+  (def omni-enc-param-specs ((c OmniConfig)) -> (list any)
+    (let* ((ad (omniconfig-a-dim c)) (ds (omniconfig-a-ds c)) (vd (omniconfig-v-dim c))
+           (ahead (list (list (aname "conv2d1.weight") (list ds 1 3 3) 0.0 0.2) (list (aname "conv2d1.bias") (list ds) 0.0 0.02)
+                        (list (aname "conv2d2.weight") (list ds ds 3 3) 0.0 0.03) (list (aname "conv2d2.bias") (list ds) 0.0 0.02)
+                        (list (aname "conv2d3.weight") (list ds ds 3 3) 0.0 0.03) (list (aname "conv2d3.bias") (list ds) 0.0 0.02)
+                        (list (aname "conv_out.weight") (list ad (conv-out-in c)) 0.0 0.03)))
+           (atail (list (list (aname "ln_post.weight") (list ad) 1.0 0.05) (list (aname "ln_post.bias") (list ad) 0.0 0.02)
+                        (list (aname "proj1.weight") (list ad ad) 0.0 0.03) (list (aname "proj1.bias") (list ad) 0.0 0.02)
+                        (list (aname "proj2.weight") (list (omniconfig-a-out c) ad) 0.0 0.03)
+                        (list (aname "proj2.bias") (list (omniconfig-a-out c)) 0.0 0.02)))
+           (vhead (list (list (vname "patch_embed.proj.weight")
+                              (list vd 3 (omniconfig-v-tpatch c) (omniconfig-v-patch c) (omniconfig-v-patch c)) 0.0 0.02)
+                        (list (vname "patch_embed.proj.bias") (list vd) 0.0 0.01)
+                        (list (vname "pos_embed.weight") (list (omniconfig-v-npos c) vd) 0.0 0.02))))
+      (append ahead (append (audio-layer-specs c 0 nil)
+                            (append atail (append vhead (append (vit-block-specs c 0 nil)
+                                                                (append (merger-specs (vname "merger") vd (merged-dim c)
+                                                                                      (omniconfig-v-out c))
+                                                                        (ds-merger-specs c 0 (length (omniconfig-v-ds c))
+                                                                                         nil)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Encoder weights
+  ;; ---------------------------------------------------------------------------
+
+  ;; One pre-LN audio encoder layer (BF16).
+  (struct OmniALayer
+    (n1w i64) (n1b i64) (qw i64) (qb i64) (kw i64) (kb i64) (vw i64) (vb i64) (ow i64) (ob i64)
+    (n2w i64) (n2b i64) (f1w i64) (f1b i64) (f2w i64) (f2b i64))
+
+  ;; One BF16 ViT block.
+  (struct OmniVBlock
+    (n1w i64) (n1b i64) (qkvw i64) (qkvb i64) (projw i64) (projb i64)
+    (n2w i64) (n2b i64) (fc1w i64) (fc1b i64) (fc2w i64) (fc2b i64))
+
+  ;; One 2x2 patch merger (ln_q + mlp.0 + GELU + mlp.2).
+  (struct OmniMerger (nw i64) (nb i64) (fc1w i64) (fc1b i64) (fc2w i64) (fc2b i64))
+
+  ;; Loaded audio + vision towers.
+  (struct OmniEnc
+    (cfg OmniConfig)
+    (c1w i64) (c1b i64) (c2w i64) (c2b i64) (c3w i64) (c3b i64) (cow i64)
+    (a-layers (list OmniALayer))
+    (lnw i64) (lnb i64) (p1w i64) (p1b i64) (p2w i64) (p2b i64)
+    (patch-w i64) (patch-b i64) (pos-embed i64)
+    (v-blocks (list OmniVBlock)) (merger OmniMerger) (ds-mergers (list OmniMerger))
+    (handles (list i64))
+    (audio-bytes i64) (vit-bytes i64))
+
+  ;; Loads one BF16 tensor by name.
+  (def- ld! ((sess rt/RtSession) (fid i64) (name str)) -> i64 (!io !net !try)
+    (omni-ok! name (st/st-load! sess fid name "bf16")))
+
+  ;; Loads one named tensor of audio layer l / ViT block l.
+  (def- ald! ((sess rt/RtSession) (fid i64) (l i64) (sfx str)) -> i64 (!io !net !try) (ld! sess fid (alname l sfx)))
+  (def- vld! ((sess rt/RtSession) (fid i64) (l i64) (sfx str)) -> i64 (!io !net !try) (ld! sess fid (vbname l sfx)))
+
+  ;; Loads audio layers l..n-1.
+  (def- load-a-layers ((sess rt/RtSession) (fid i64) (c OmniConfig) (l i64) (acc (list OmniALayer)))
+    -> (list OmniALayer) (!io !net !try)
+    (if (fx>= l (omniconfig-a-layers c))
+      (reverse acc)
+      (load-a-layers sess fid c (fx+ l 1)
+                     (cons (make-omnialayer (ald! sess fid l "self_attn_layer_norm.weight") (ald! sess fid l "self_attn_layer_norm.bias")
+                                            (ald! sess fid l "self_attn.q_proj.weight") (ald! sess fid l "self_attn.q_proj.bias")
+                                            (ald! sess fid l "self_attn.k_proj.weight") (ald! sess fid l "self_attn.k_proj.bias")
+                                            (ald! sess fid l "self_attn.v_proj.weight") (ald! sess fid l "self_attn.v_proj.bias")
+                                            (ald! sess fid l "self_attn.out_proj.weight") (ald! sess fid l "self_attn.out_proj.bias")
+                                            (ald! sess fid l "final_layer_norm.weight") (ald! sess fid l "final_layer_norm.bias")
+                                            (ald! sess fid l "fc1.weight") (ald! sess fid l "fc1.bias")
+                                            (ald! sess fid l "fc2.weight") (ald! sess fid l "fc2.bias"))
+                           acc))))
+
+  ;; Loads ViT blocks l..depth-1.
+  (def- load-v-blocks ((sess rt/RtSession) (fid i64) (c OmniConfig) (l i64) (acc (list OmniVBlock)))
+    -> (list OmniVBlock) (!io !net !try)
+    (if (fx>= l (omniconfig-v-depth c))
+      (reverse acc)
+      (load-v-blocks sess fid c (fx+ l 1)
+                     (cons (make-omnivblock (vld! sess fid l "norm1.weight") (vld! sess fid l "norm1.bias")
+                                            (vld! sess fid l "attn.qkv.weight") (vld! sess fid l "attn.qkv.bias")
+                                            (vld! sess fid l "attn.proj.weight") (vld! sess fid l "attn.proj.bias")
+                                            (vld! sess fid l "norm2.weight") (vld! sess fid l "norm2.bias")
+                                            (vld! sess fid l "mlp.linear_fc1.weight") (vld! sess fid l "mlp.linear_fc1.bias")
+                                            (vld! sess fid l "mlp.linear_fc2.weight") (vld! sess fid l "mlp.linear_fc2.bias"))
+                           acc))))
+
+  ;; Loads one patch merger under pfx.
+  (def- load-merger! ((sess rt/RtSession) (fid i64) (pfx str)) -> OmniMerger (!io !net !try)
+    (make-omnimerger (ld! sess fid (cat pfx ".ln_q.weight")) (ld! sess fid (cat pfx ".ln_q.bias"))
+                     (ld! sess fid (cat pfx ".mlp.0.weight")) (ld! sess fid (cat pfx ".mlp.0.bias"))
+                     (ld! sess fid (cat pfx ".mlp.2.weight")) (ld! sess fid (cat pfx ".mlp.2.bias"))))
+
+  ;; Loads DeepStack mergers k..n-1.
+  (def- load-ds ((sess rt/RtSession) (fid i64) (k i64) (n i64) (acc (list OmniMerger))) -> (list OmniMerger)
+    (!io !net !try)
+    (if (fx>= k n) (reverse acc) (load-ds sess fid (fx+ k 1) n (cons (load-merger! sess fid (vname (cat "merger_list." (str k)))) acc))))
+
+  ;; Device handles of audio layers, ViT blocks and mergers.
+  (def- a-layer-hs ((x OmniALayer)) -> (list i64)
+    (list (omnialayer-n1w x) (omnialayer-n1b x) (omnialayer-qw x) (omnialayer-qb x) (omnialayer-kw x) (omnialayer-kb x)
+          (omnialayer-vw x) (omnialayer-vb x) (omnialayer-ow x) (omnialayer-ob x) (omnialayer-n2w x) (omnialayer-n2b x)
+          (omnialayer-f1w x) (omnialayer-f1b x) (omnialayer-f2w x) (omnialayer-f2b x)))
+  (def- v-block-hs ((x OmniVBlock)) -> (list i64)
+    (list (omnivblock-n1w x) (omnivblock-n1b x) (omnivblock-qkvw x) (omnivblock-qkvb x) (omnivblock-projw x)
+          (omnivblock-projb x) (omnivblock-n2w x) (omnivblock-n2b x) (omnivblock-fc1w x) (omnivblock-fc1b x)
+          (omnivblock-fc2w x) (omnivblock-fc2b x)))
+  (def- merger-hs ((m OmniMerger)) -> (list i64)
+    (list (omnimerger-nw m) (omnimerger-nb m) (omnimerger-fc1w m) (omnimerger-fc1b m) (omnimerger-fc2w m) (omnimerger-fc2b m)))
+
+  ;; Handles of every audio layer, ViT block and merger in a list.
+  (def- a-layers-hs ((xs (list OmniALayer))) -> (list i64)
+    (if (null xs) nil (append (a-layer-hs (car xs)) (a-layers-hs (cdr xs)))))
+  (def- v-blocks-hs ((xs (list OmniVBlock))) -> (list i64)
+    (if (null xs) nil (append (v-block-hs (car xs)) (v-blocks-hs (cdr xs)))))
+  (def- mergers-hs ((xs (list OmniMerger))) -> (list i64)
+    (if (null xs) nil (append (merger-hs (car xs)) (mergers-hs (cdr xs)))))
+
+  ;; Resident BF16 bytes of the audio tower and of the vision tower.
+  (def- enc-bytes ((c OmniConfig)) -> (pair i64 i64)
+    (let* ((ad (omniconfig-a-dim c)) (af (omniconfig-a-ffn c)) (ds (omniconfig-a-ds c))
+           (a-layer (fx+ (fx* 4 (fx* ad ad)) (fx+ (fx* 2 (fx* ad af)) (fx+ (fx* 9 ad) af))))
+           (a-tot (fx+ (fx* (omniconfig-a-layers c) a-layer)
+                       (fx+ (fx+ (fx* 10 ds) (fx* 2 (fx* 9 (fx* ds ds)))) (fx+ (fx* ad (conv-out-in c))
+                                                                            (fx+ (fx* ad ad) (fx* ad (omniconfig-a-out c)))))))
+           (vd (omniconfig-v-dim c)) (vf (omniconfig-v-ffn c)) (md (merged-dim c)) (od (omniconfig-v-out c))
+           (v-blk (fx+ (fx* 4 (fx* vd vd)) (fx+ (fx* 2 (fx* vd vf)) (fx+ (fx* 9 vd) vf))))
+           (v-mrg (fx+ (fx* md md) (fx+ (fx* od md) (fx+ md od))))
+           (v-tot (fx+ (fx* (omniconfig-v-depth c) v-blk)
+                       (fx+ (fx* (fx+ 1 (length (omniconfig-v-ds c))) v-mrg)
+                            (fx+ (fx* vd (patch-dim c)) (fx* (omniconfig-v-npos c) vd))))))
+      (cons (fx* 2 a-tot) (fx* 2 v-tot))))
+
+  ;; Loads both encoders from an open safetensors fid (caller owns the epoch): OmniEnc.
+  (def omni-enc-load-fid! ((sess rt/RtSession) (c OmniConfig) (fid i64)) -> OmniEnc (!io !net !try)
+    (let* ((_p (l3/l3-call! sess "VLM_PREPARE")) (_o (l3/l3-call! sess "OMNI_PREPARE"))
+           (c1w (ld! sess fid (aname "conv2d1.weight"))) (c1b (ld! sess fid (aname "conv2d1.bias")))
+           (c2w (ld! sess fid (aname "conv2d2.weight"))) (c2b (ld! sess fid (aname "conv2d2.bias")))
+           (c3w (ld! sess fid (aname "conv2d3.weight"))) (c3b (ld! sess fid (aname "conv2d3.bias")))
+           (cow (ld! sess fid (aname "conv_out.weight")))
+           (als (load-a-layers sess fid c 0 nil))
+           (lnw (ld! sess fid (aname "ln_post.weight"))) (lnb (ld! sess fid (aname "ln_post.bias")))
+           (p1w (ld! sess fid (aname "proj1.weight"))) (p1b (ld! sess fid (aname "proj1.bias")))
+           (p2w (ld! sess fid (aname "proj2.weight"))) (p2b (ld! sess fid (aname "proj2.bias")))
+           (pw (ld! sess fid (vname "patch_embed.proj.weight"))) (pb (ld! sess fid (vname "patch_embed.proj.bias")))
+           (pe (ld! sess fid (vname "pos_embed.weight")))
+           (vbs (load-v-blocks sess fid c 0 nil))
+           (mrg (load-merger! sess fid (vname "merger")))
+           (dsm (load-ds sess fid 0 (length (omniconfig-v-ds c)) nil))
+           (hs (append (list c1w c1b c2w c2b c3w c3b cow lnw lnb p1w p1b p2w p2b pw pb pe)
+                       (append (a-layers-hs als)
+                               (append (v-blocks-hs vbs) (append (merger-hs mrg) (mergers-hs dsm))))))
+           (bs (enc-bytes c)))
+      (make-omnienc c c1w c1b c2w c2b c3w c3b cow als lnw lnb p1w p1b p2w p2b pw pb pe vbs mrg dsm hs (car bs) (cdr bs))))
+
+  ;; Releases every encoder weight slot.
+  (def omni-enc-free! ((sess rt/RtSession) (e OmniEnc)) -> bool (!io !net !try)
+    (l3/l3-free-all! sess (omnienc-handles e)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Audio tower plan (one CUDA Graph per sample count)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Preallocated audio-tower workspace for one wav length n (samples at 16 kHz).
+  (struct OmniAudioPlan
+    (enc OmniEnc)
+    (n i64) (frames i64) (nch i64) (h1 i64) (w1 i64) (h2 i64) (w2 i64) (h3 i64) (w3 i64) (n-audio i64) (win i64)
+    (wav i64) (fb i64) (mel i64) (melb i64) (c1 i64) (col2 i64) (c2 i64) (col3 i64) (c3 i64) (feat i64)
+    (x i64) (xn i64) (q i64) (k i64) (v i64) (attn i64) (proj i64) (ffh i64) (p1 i64) (out i64)
+    (gid i64)
+    (handles (list i64)))
+
+  ;; Front end: log-mel, three chunked stride-2 convs, conv_out and per-chunk sinusoid positions.
+  (def- audio-front-ops! ((sess rt/RtSession) (p OmniAudioPlan)) -> bool (!io !net !try)
+    (let* ((e (omniaudioplan-enc p)) (c (omnienc-cfg e)) (nm (omniconfig-a-mels c)) (ds (omniconfig-a-ds c))
+           (nch (omniaudioplan-nch p)) (t0 (omniaudioplan-frames p))
+           (r2 (fx* nch (fx* (omniaudioplan-h2 p) (omniaudioplan-w2 p))))
+           (r3 (fx* nch (fx* (omniaudioplan-h3 p) (omniaudioplan-w3 p)))) (k9 (fx* 9 ds)))
+      (l3/l3-call! sess (omni-j (list "OMNI_MEL" (omniaudioplan-wav p) (omniaudioplan-fb p) (omniaudioplan-mel p)
+                                      (omniaudioplan-melb p) (omniaudioplan-n p) t0 nm)))
+      (l3/l3-call! sess (omni-j (list "OMNI_AUDIO_CONV1" (omniaudioplan-melb p) (omnienc-c1w e) (omnienc-c1b e)
+                                      (omniaudioplan-c1 p) t0 nm (omniconfig-a-chunk c) ds)))
+      (l3/l3-call! sess (omni-j (list "OMNI_IM2COL_S2" (omniaudioplan-c1 p) (omniaudioplan-col2 p) nch
+                                      (omniaudioplan-h1 p) (omniaudioplan-w1 p) ds 0)))
+      (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" (omniaudioplan-col2 p) (omnienc-c2w e) (omniaudioplan-c2 p)
+                                      r2 ds k9 0 1 (omnienc-c2b e) 0)))
+      (l3/l3-call! sess (omni-j (list "OMNI_IM2COL_S2" (omniaudioplan-c2 p) (omniaudioplan-col3 p) nch
+                                      (omniaudioplan-h2 p) (omniaudioplan-w2 p) ds 1)))
+      (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" (omniaudioplan-col3 p) (omnienc-c3w e) (omniaudioplan-c3 p)
+                                      r3 ds k9 0 1 (omnienc-c3b e) 0)))
+      (l3/l3-call! sess (omni-j (list "OMNI_FEAT_CF" (omniaudioplan-c3 p) (omniaudioplan-feat p) nch
+                                      (omniaudioplan-h3 p) (omniaudioplan-w3 p) ds)))
+      (l3/l3-call! sess (omni-j (list "LT_GEMM" "none" (omniaudioplan-feat p) (omnienc-cow e) (omniaudioplan-x p)
+                                      (fx* nch (omniaudioplan-w3 p)) (omniconfig-a-dim c) (conv-out-in c) 0 1 0 0)))
+      (l3/l3-call! sess (omni-j (list "OMNI_AUDIO_POS" (omniaudioplan-x p) (omniaudioplan-n-audio p) (omniconfig-a-dim c)
+                                      (omniaudioplan-w3 p))))
+      t))
+
+  ;; Emits encoder layers ls (pre-LN attention + GELU MLP); xn already holds LN1(x) of the first layer.
+  (def- audio-layers-ops! ((sess rt/RtSession) (p OmniAudioPlan) (ls (list OmniALayer))) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let* ((e (omniaudioplan-enc p)) (c (omnienc-cfg e)) (ly (car ls)) (n (omniaudioplan-n-audio p))
+             (d (omniconfig-a-dim c)) (f (omniconfig-a-ffn c)) (x (omniaudioplan-x p)) (xn (omniaudioplan-xn p))
+             (proj (omniaudioplan-proj p)) (h (omniaudioplan-ffh p))
+             (nw (if (null (cdr ls)) (omnienc-lnw e) (omnialayer-n1w (car (cdr ls)))))
+             (nb (if (null (cdr ls)) (omnienc-lnb e) (omnialayer-n1b (car (cdr ls))))))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" xn (omnialayer-qw ly) (omniaudioplan-q p) n d d 0 1 (omnialayer-qb ly) 0)))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" xn (omnialayer-kw ly) (omniaudioplan-k p) n d d 0 1 (omnialayer-kb ly) 0)))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" xn (omnialayer-vw ly) (omniaudioplan-v p) n d d 0 1 (omnialayer-vb ly) 0)))
+        (l3/l3-call! sess (omni-j (list "OMNI_WIN_ATTN" (omniaudioplan-q p) (omniaudioplan-k p) (omniaudioplan-v p)
+                                        (omniaudioplan-attn p) n (omniconfig-a-heads c) d (omniaudioplan-win p))))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" (omniaudioplan-attn p) (omnialayer-ow ly) proj n d d 0 1 (omnialayer-ob ly) 0)))
+        (l3/l3-call! sess (omni-j (list "XFORM_LAYERNORM_FWD" x proj 0 (omnialayer-n2w ly) (omnialayer-n2b ly) x xn n d 0.00001)))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" xn (omnialayer-f1w ly) h n f d 0 1 (omnialayer-f1b ly) 0)))
+        (l3/l3-call! sess (omni-j (list "XFORM_BIAS_ACT" h 0 0 h n f 1)))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" h (omnialayer-f2w ly) proj n d f 0 1 (omnialayer-f2b ly) 0)))
+        (l3/l3-call! sess (omni-j (list "XFORM_LAYERNORM_FWD" x proj 0 nw nb x xn n d 0.00001)))
+        (audio-layers-ops! sess p (cdr ls)))))
+
+  ;; Full audio tower: front end, encoder layers, ln_post (fused above), proj1, GELU, proj2.
+  (def- audio-ops! ((sess rt/RtSession) (p OmniAudioPlan)) -> bool (!io !net !try)
+    (let* ((e (omniaudioplan-enc p)) (c (omnienc-cfg e)) (n (omniaudioplan-n-audio p)) (d (omniconfig-a-dim c))
+           (l0 (car (omnienc-a-layers e))))
+      (audio-front-ops! sess p)
+      (l3/l3-call! sess (omni-j (list "XFORM_LAYERNORM_FWD" (omniaudioplan-x p) 0 0 (omnialayer-n1w l0) (omnialayer-n1b l0)
+                                      0 (omniaudioplan-xn p) n d 0.00001)))
+      (audio-layers-ops! sess p (omnienc-a-layers e))
+      (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" (omniaudioplan-xn p) (omnienc-p1w e) (omniaudioplan-p1 p) n d d 0 1
+                                      (omnienc-p1b e) 0)))
+      (l3/l3-call! sess (omni-j (list "XFORM_BIAS_ACT" (omniaudioplan-p1 p) 0 0 (omniaudioplan-p1 p) n d 1)))
+      (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" (omniaudioplan-p1 p) (omnienc-p2w e) (omniaudioplan-out p) n
+                                      (omniconfig-a-out c) d 0 1 (omnienc-p2b e) 0)))
+      t))
+
+  ;; Returns plan p with graph id gid.
+  (def- audio-set-gid ((p OmniAudioPlan) (gid i64)) -> OmniAudioPlan
+    (make-omniaudioplan (omniaudioplan-enc p) (omniaudioplan-n p) (omniaudioplan-frames p) (omniaudioplan-nch p)
+                        (omniaudioplan-h1 p) (omniaudioplan-w1 p) (omniaudioplan-h2 p) (omniaudioplan-w2 p)
+                        (omniaudioplan-h3 p) (omniaudioplan-w3 p) (omniaudioplan-n-audio p) (omniaudioplan-win p)
+                        (omniaudioplan-wav p) (omniaudioplan-fb p) (omniaudioplan-mel p) (omniaudioplan-melb p)
+                        (omniaudioplan-c1 p) (omniaudioplan-col2 p) (omniaudioplan-c2 p) (omniaudioplan-col3 p)
+                        (omniaudioplan-c3 p) (omniaudioplan-feat p) (omniaudioplan-x p) (omniaudioplan-xn p)
+                        (omniaudioplan-q p) (omniaudioplan-k p) (omniaudioplan-v p) (omniaudioplan-attn p)
+                        (omniaudioplan-proj p) (omniaudioplan-ffh p) (omniaudioplan-p1 p) (omniaudioplan-out p)
+                        gid (omniaudioplan-handles p)))
+
+  ;; Creates an audio-tower plan for n samples (16 kHz) and optionally captures its CUDA Graph: (ok . plan).
+  (def omni-audio-plan-new! ((sess rt/RtSession) (e OmniEnc) (n i64) (use-graph bool)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((_e (rt/rt-epoch-push sess))
+           (r (xa-try (lambda () (audio-plan-build sess e n use-graph)))))
+      (if (eq (at r 0) 'ok)
+        (let ((p (rt/rt-epoch-pop sess (omniaudioplan-handles (at r 1))))) (if (eq (car p) 'err) p (cons 'ok (at r 1))))
+        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Allocates the audio workspace, builds the mel bank, warms up cuBLASLt and captures the graph.
+  (def- audio-plan-build ((sess rt/RtSession) (e OmniEnc) (n i64) (use-graph bool)) -> OmniAudioPlan (!io !fs !net !try)
+    (if (or (fx< n 401) (fx> n 9600000)) (error "qwen3_omni: audio must hold 401 .. 9,600,000 samples (16 kHz)") nil)
+    (let* ((_t (l3/l3-call! sess "L3_TRIM_POOL"))
+           (c (omnienc-cfg e)) (nm (omniconfig-a-mels c)) (ck (omniconfig-a-chunk c)) (ds (omniconfig-a-ds c))
+           (d (omniconfig-a-dim c)) (t0 (fx/ n 160)) (nch (fx/ (fx+ t0 (fx- ck 1)) ck)) (w0 (if (fx< t0 ck) t0 ck))
+           (h1 (half-len nm)) (w1 (half-len w0)) (h2 (half-len h1)) (w2 (half-len w1)) (h3 (half-len h2)) (w3 (half-len w2))
+           (na (omni-audio-out-len t0 ck)) (win (fx* (omni-audio-out-len w0 ck) (omniconfig-a-win c)))
+           (wav (omni-zalloc! sess "f32" n)) (fb (l3/l3-alloc! sess "f32" (fx* 201 nm)))
+           (_fb (l3/l3-call! sess (omni-j (list "OMNI_MEL_FILTERS" fb 400 nm 16000 8000))))
+           (mel (omni-zalloc! sess "f32" (fx* nm t0))) (melb (omni-zalloc! sess "bf16" (fx* nm t0)))
+           (c1 (omni-zalloc! sess "bf16" (fx* nch (fx* h1 (fx* w1 ds)))))
+           (r2 (fx* nch (fx* h2 w2))) (r3 (fx* nch (fx* h3 w3)))
+           (col2 (omni-zalloc! sess "bf16" (fx* r2 (fx* 9 ds)))) (c2 (omni-zalloc! sess "bf16" (fx* r2 ds)))
+           (col3 (omni-zalloc! sess "bf16" (fx* r3 (fx* 9 ds)))) (c3 (omni-zalloc! sess "bf16" (fx* r3 ds)))
+           (feat (omni-zalloc! sess "bf16" (fx* (fx* nch w3) (conv-out-in c))))
+           (x (omni-zalloc! sess "bf16" (fx* (fx* nch w3) d))) (xn (omni-zalloc! sess "bf16" (fx* na d)))
+           (q (omni-zalloc! sess "bf16" (fx* na d))) (k (omni-zalloc! sess "bf16" (fx* na d)))
+           (v (omni-zalloc! sess "bf16" (fx* na d))) (attn (omni-zalloc! sess "bf16" (fx* na d)))
+           (proj (omni-zalloc! sess "bf16" (fx* na d))) (ffh (omni-zalloc! sess "bf16" (fx* na (omniconfig-a-ffn c))))
+           (p1 (omni-zalloc! sess "bf16" (fx* na d))) (out (omni-zalloc! sess "bf16" (fx* na (omniconfig-a-out c))))
+           (hs (list wav fb mel melb c1 col2 c2 col3 c3 feat x xn q k v attn proj ffh p1 out))
+           (p0 (make-omniaudioplan e n t0 nch h1 w1 h2 w2 h3 w3 na win wav fb mel melb c1 col2 c2 col3 c3 feat
+                                   x xn q k v attn proj ffh p1 out 0 hs)))
+      (audio-ops! sess p0)
+      (l3/l3-call! sess "SYNC")
+      (if (not use-graph)
+        p0
+        (let* ((_b (omni-ok! "audio graph begin" (cg/cg-begin! sess)))
+               (_r (audio-ops! sess p0))
+               (gid (omni-ok! "audio graph end" (cg/cg-end! sess))))
+          (audio-set-gid p0 gid)))))
+
+  ;; Sample count and rate of a mono PCM16 / f32 WAV (decoded into a scratch slot of up to 600 s at 16 kHz).
+  (def omni-wav-probe! ((sess rt/RtSession) (path str)) -> (pair i64 i64) (!io !net !try)
+    (let* ((h (l3/l3-alloc! sess "f32" 9600000))
+           (r (l3/l3-x! sess (cat "OMNI_WAV_LOAD " (st/st-pct-encode path) " " (str h))))
+           (_f (l3/l3-call! sess (cat "FREE " (str h)))))
+      (if (eq (car r) 'err)
+        (error (cat "qwen3_omni: cannot read WAV " path ": " (str (cdr r))))
+        (let ((parts (s/split-ws (cdr r))))
+          (cons (s/parse-int-strict (car parts)) (s/parse-int-strict (nth 1 parts)))))))
+
+  ;; Loads a 16 kHz mono WAV into the plan's wav slot (sample count must equal the plan's n): bool.
+  (def omni-audio-load-wav! ((sess rt/RtSession) (p OmniAudioPlan) (path str)) -> bool (!io !net !try)
+    (let* ((parts (s/split-ws (l3/l3-call! sess (cat "OMNI_WAV_LOAD " (st/st-pct-encode path) " " (str (omniaudioplan-wav p))))))
+           (ns (s/parse-int-strict (car parts))) (rate (s/parse-int-strict (nth 1 parts))))
+      (if (or (null ns) (not (fx= ns (omniaudioplan-n p))) (null rate) (not (fx= rate 16000)))
+        (error (cat "qwen3_omni: " path " must be a 16 kHz mono WAV of " (str (omniaudioplan-n p)) " samples"))
+        t)))
+
+  ;; Runs the audio tower on the plan's wav slot (graph replay when captured).
+  (def omni-audio-run! ((sess rt/RtSession) (p OmniAudioPlan)) -> bool (!io !net !try)
+    (if (fx> (omniaudioplan-gid p) 0)
+      (progn (omni-ok! "audio graph run" (cg/cg-run! sess (omniaudioplan-gid p) nil 1)) t)
+      (audio-ops! sess p)))
+
+  ;; Frees the audio plan's graph and workspace.
+  (def omni-audio-plan-free! ((sess rt/RtSession) (p OmniAudioPlan)) -> bool (!io !net !try)
+    (if (fx> (omniaudioplan-gid p) 0) (omni-ok! "audio graph free" (cg/cg-free! sess (omniaudioplan-gid p))) nil)
+    (l3/l3-free-all! sess (omniaudioplan-handles p)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Vision tower plan (27-layer ViT + DeepStack, one CUDA Graph per resolution)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Preallocated ViT workspace for one image resolution.
+  (struct OmniVitPlan
+    (enc OmniEnc)
+    (height i64) (width i64) (grid-h i64) (grid-w i64) (n-patches i64) (n-vis i64) (d-pad i64)
+    (rgb-in i64) (patches i64) (v-cos i64) (v-sin i64)
+    (x i64) (xn i64) (qkv i64) (q-pad i64) (k-pad i64) (v-pad i64) (o-pad i64) (lse i64)
+    (attn i64) (proj i64) (mlp-h i64) (m-norm i64) (m-h i64)
+    (vis-out i64) (ds-outs (list i64))
+    (gid i64)
+    (handles (list i64)))
+
+  ;; Runs one patch merger (pre-shuffle or DeepStack post-shuffle) into dst [n_vis, out_dim].
+  (def- run-merger! ((sess rt/RtSession) (c OmniConfig) (mg OmniMerger) (src i64) (mn i64) (mh i64) (dst i64)
+                     (nv i64) (post bool) (pre-normed bool)) -> bool (!io !net !try)
+    (let* ((md (merged-dim c)) (od (omniconfig-v-out c))
+           (in-h (cond (pre-normed src)
+                       (post (progn (l3/l3-call! sess (omni-j (list "XFORM_LAYERNORM_FWD" src 0 0 (omnimerger-nw mg)
+                                                                    (omnimerger-nb mg) 0 mn nv md 0.000001)))
+                                    mn))
+                       (t (progn (l3/l3-call! sess (omni-j (list "XFORM_LAYERNORM_FWD" src 0 0 (omnimerger-nw mg)
+                                                                 (omnimerger-nb mg) 0 mn
+                                                                 (fx* nv (fx* (omniconfig-v-merge c) (omniconfig-v-merge c)))
+                                                                 (omniconfig-v-dim c) 0.000001)))
+                                 mn)))))
+      (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" in-h (omnimerger-fc1w mg) mh nv md md 0 1 (omnimerger-fc1b mg) 0)))
+      (l3/l3-call! sess (omni-j (list "XFORM_BIAS_ACT" mh 0 0 mh nv md 1)))
+      (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" mh (omnimerger-fc2w mg) dst nv od md 0 1 (omnimerger-fc2b mg) 0)))
+      t))
+
+  ;; Emits ViT blocks bs (starting at block l) plus DeepStack and final mergers.
+  (def- vit-blocks-ops! ((sess rt/RtSession) (p OmniVitPlan) (bs (list OmniVBlock)) (l i64)) -> bool (!io !net !try)
+    (if (null bs)
+      t
+      (let* ((e (omnivitplan-enc p)) (c (omnienc-cfg e)) (b (car bs))
+             (np (omnivitplan-n-patches p)) (nv (omnivitplan-n-vis p)) (vd (omniconfig-v-dim c))
+             (vh (omniconfig-v-heads c)) (vhd (omniconfig-v-hd c)) (dp (omnivitplan-d-pad p))
+             (x (omnivitplan-x p)) (xn (omnivitplan-xn p)) (proj (omnivitplan-proj p))
+             (ds-i (list-index (omniconfig-v-ds c) l 0)) (last (null (cdr bs))))
+        (if (fx= l 0)
+          (l3/l3-call! sess (omni-j (list "XFORM_LAYERNORM_FWD" x 0 0 (omnivblock-n1w b) (omnivblock-n1b b) 0 xn np vd 0.000001)))
+          nil)
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" xn (omnivblock-qkvw b) (omnivitplan-qkv p) np (fx* 3 vd) vd 0 1
+                                        (omnivblock-qkvb b) 0)))
+        (l3/l3-call! sess (omni-j (list "VLM_VIT_QKV_ROPE_PAD_BF16" (omnivitplan-qkv p) (omnivitplan-v-cos p)
+                                        (omnivitplan-v-sin p) (omnivitplan-q-pad p) (omnivitplan-k-pad p)
+                                        (omnivitplan-v-pad p) np vh vhd dp)))
+        (l3/l3-call! sess (omni-j (list "FLASH_ATTN_FWD" (omnivitplan-q-pad p) (omnivitplan-k-pad p) (omnivitplan-v-pad p)
+                                        (omnivitplan-o-pad p) (omnivitplan-lse p) 0 1 vh vh np np dp
+                                        (f64/ 1.0 (f64sqrt (f64 vhd))) 0)))
+        (l3/l3-call! sess (omni-j (list "VLM_VIT_ATTN_UNPAD_BF16" (omnivitplan-o-pad p) (omnivitplan-attn p) np vh vhd dp)))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" (omnivitplan-attn p) (omnivblock-projw b) proj np vd vd 0 1
+                                        (omnivblock-projb b) 0)))
+        (l3/l3-call! sess (omni-j (list "XFORM_LAYERNORM_FWD" x proj 0 (omnivblock-n2w b) (omnivblock-n2b b) x xn np vd 0.000001)))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "gelu_bias" xn (omnivblock-fc1w b) (omnivitplan-mlp-h p) np
+                                        (omniconfig-v-ffn c) vd 0 1 (omnivblock-fc1b b) 0)))
+        (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" (omnivitplan-mlp-h p) (omnivblock-fc2w b) proj np vd
+                                        (omniconfig-v-ffn c) 0 1 (omnivblock-fc2b b) 0)))
+        (let ((nw (if last (omnimerger-nw (omnienc-merger e)) (omnivblock-n1w (car (cdr bs)))))
+              (nb (if last (omnimerger-nb (omnienc-merger e)) (omnivblock-n1b (car (cdr bs))))))
+          (l3/l3-call! sess (omni-j (list "XFORM_LAYERNORM_FWD" x proj 0 nw nb x xn np vd 0.000001))))
+        (if (fx>= ds-i 0)
+          (run-merger! sess c (nth ds-i (omnienc-ds-mergers e)) x (omnivitplan-m-norm p) (omnivitplan-m-h p)
+                       (nth ds-i (omnivitplan-ds-outs p)) nv t nil)
+          nil)
+        (if last
+          (run-merger! sess c (omnienc-merger e) xn (omnivitplan-m-norm p) (omnivitplan-m-h p) (omnivitplan-vis-out p)
+                       nv nil t)
+          (vit-blocks-ops! sess p (cdr bs) (fx+ l 1))))))
+
+  ;; Full ViT forward from RGB u8 bytes in rgb-in.
+  (def- vit-ops! ((sess rt/RtSession) (p OmniVitPlan)) -> bool (!io !net !try)
+    (let* ((e (omnivitplan-enc p)) (c (omnienc-cfg e)) (np (omnivitplan-n-patches p)))
+      (l3/l3-call! sess (omni-j (list "VLM_PATCHIFY_RGB_BF16" (omnivitplan-rgb-in p) (omnivitplan-patches p)
+                                      (omnivitplan-height p) (omnivitplan-width p) (omniconfig-v-patch c)
+                                      (omniconfig-v-tpatch c) (omniconfig-v-merge c))))
+      (l3/l3-call! sess (omni-j (list "LT_GEMM" "bias" (omnivitplan-patches p) (omnienc-patch-w e) (omnivitplan-x p) np
+                                      (omniconfig-v-dim c) (patch-dim c) 0 1 (omnienc-patch-b e) 0)))
+      (l3/l3-call! sess (omni-j (list "OMNI_VIT_POS" (omnivitplan-x p) (omnienc-pos-embed e) (omnivitplan-grid-h p)
+                                      (omnivitplan-grid-w p) (omniconfig-v-merge c) (omniconfig-v-grid c) (omniconfig-v-dim c))))
+      (vit-blocks-ops! sess p (omnienc-v-blocks e) 0)))
+
+  ;; Allocates n bf16 buffers of numel elements.
+  (def- alloc-bf16s ((sess rt/RtSession) (n i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
+    (if (fx<= n 0) acc (alloc-bf16s sess (fx- n 1) numel (cons (omni-zalloc! sess "bf16" numel) acc))))
+
+  ;; Returns plan p with graph id gid.
+  (def- vit-set-gid ((p OmniVitPlan) (gid i64)) -> OmniVitPlan
+    (make-omnivitplan (omnivitplan-enc p) (omnivitplan-height p) (omnivitplan-width p) (omnivitplan-grid-h p)
+                      (omnivitplan-grid-w p) (omnivitplan-n-patches p) (omnivitplan-n-vis p) (omnivitplan-d-pad p)
+                      (omnivitplan-rgb-in p) (omnivitplan-patches p) (omnivitplan-v-cos p) (omnivitplan-v-sin p)
+                      (omnivitplan-x p) (omnivitplan-xn p) (omnivitplan-qkv p) (omnivitplan-q-pad p) (omnivitplan-k-pad p)
+                      (omnivitplan-v-pad p) (omnivitplan-o-pad p) (omnivitplan-lse p) (omnivitplan-attn p)
+                      (omnivitplan-proj p) (omnivitplan-mlp-h p) (omnivitplan-m-norm p) (omnivitplan-m-h p)
+                      (omnivitplan-vis-out p) (omnivitplan-ds-outs p) gid (omnivitplan-handles p)))
+
+  ;; Creates a ViT plan for an h x w RGB image and optionally captures its CUDA Graph: (ok . plan).
+  (def omni-vit-plan-new! ((sess rt/RtSession) (e OmniEnc) (h i64) (w i64) (use-graph bool)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let* ((_e (rt/rt-epoch-push sess))
+           (r (xa-try (lambda () (vit-plan-build sess e h w use-graph)))))
+      (if (eq (at r 0) 'ok)
+        (let ((p (rt/rt-epoch-pop sess (omnivitplan-handles (at r 1))))) (if (eq (car p) 'err) p (cons 'ok (at r 1))))
+        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Allocates the ViT workspace, 2D-RoPE table, warms up, and captures the graph.
+  (def- vit-plan-build ((sess rt/RtSession) (e OmniEnc) (h i64) (w i64) (use-graph bool)) -> OmniVitPlan (!io !fs !net !try)
+    (let* ((c (omnienc-cfg e)) (ps (omniconfig-v-patch c)) (ms (omniconfig-v-merge c)) (fac (fx* ps ms))
+           (_chk (if (or (fx< h fac) (fx< w fac) (not (fx= (fxmod h fac) 0)) (not (fx= (fxmod w fac) 0)) (fx> h 4096) (fx> w 4096))
+                   (error "qwen3_omni: image H and W must be positive multiples of patch * merge (<= 4096)")
+                   nil))
+           (_t (l3/l3-call! sess "L3_TRIM_POOL"))
+           (gh (fx/ h ps)) (gw (fx/ w ps)) (np (fx* gh gw)) (nv (fx/ np (fx* ms ms)))
+           (vd (omniconfig-v-dim c)) (vh (omniconfig-v-heads c)) (vhd (omniconfig-v-hd c)) (dp (fa-pad-dim vhd))
+           (od (omniconfig-v-out c)) (mdim (merged-dim c))
+           (rgb (l3/l3-alloc! sess "u8" (fx* h (fx* w 3)))) (patches (omni-zalloc! sess "bf16" (fx* np (patch-dim c))))
+           (vcos (l3/l3-alloc! sess "f32" (fx* np (fx/ vhd 2)))) (vsin (l3/l3-alloc! sess "f32" (fx* np (fx/ vhd 2))))
+           (_rt (l3/l3-call! sess (omni-j (list "VLM_VIT_ROPE_TABLE" vcos vsin 1 gh gw ms vhd 10000.0))))
+           (x (omni-zalloc! sess "bf16" (fx* np vd))) (xn (omni-zalloc! sess "bf16" (fx* np vd)))
+           (qkv (omni-zalloc! sess "bf16" (fx* np (fx* 3 vd))))
+           (qp (omni-zalloc! sess "bf16" (fx* vh (fx* np dp)))) (kp (omni-zalloc! sess "bf16" (fx* vh (fx* np dp))))
+           (vp (omni-zalloc! sess "bf16" (fx* vh (fx* np dp)))) (op (omni-zalloc! sess "bf16" (fx* vh (fx* np dp))))
+           (lse (omni-zalloc! sess "f32" (fx* vh np)))
+           (attn (omni-zalloc! sess "bf16" (fx* np vd))) (proj (omni-zalloc! sess "bf16" (fx* np vd)))
+           (mlph (omni-zalloc! sess "bf16" (fx* np (omniconfig-v-ffn c))))
+           (mn (omni-zalloc! sess "bf16" (fx* nv mdim))) (mh (omni-zalloc! sess "bf16" (fx* nv mdim)))
+           (vout (omni-zalloc! sess "bf16" (fx* nv od)))
+           (dso (alloc-bf16s sess (length (omniconfig-v-ds c)) (fx* nv od) nil))
+           (hs (append dso (list rgb patches vcos vsin x xn qkv qp kp vp op lse attn proj mlph mn mh vout)))
+           (p0 (make-omnivitplan e h w gh gw np nv dp rgb patches vcos vsin x xn qkv qp kp vp op lse attn proj mlph
+                                 mn mh vout dso 0 hs)))
+      (omni-ok! "flash prepare" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE"))
+      (vit-ops! sess p0)
+      (l3/l3-call! sess "SYNC")
+      (if (not use-graph)
+        p0
+        (let* ((_b (omni-ok! "vit graph begin" (cg/cg-begin! sess)))
+               (_r (vit-ops! sess p0))
+               (gid (omni-ok! "vit graph end" (cg/cg-end! sess))))
+          (vit-set-gid p0 gid)))))
+
+  ;; Runs the ViT from RGB u8 bytes (copied from rgb-src into rgb-in when it is another slot).
+  (def omni-vit-run-rgb! ((sess rt/RtSession) (p OmniVitPlan) (rgb-src i64)) -> bool (!io !net !try)
+    (if (and (fx> rgb-src 0) (not (fx= rgb-src (omnivitplan-rgb-in p))))
+      (l3/l3-call! sess (cat "COPY_INTO " (str rgb-src) " " (str (omnivitplan-rgb-in p))))
+      nil)
+    (if (fx> (omnivitplan-gid p) 0)
+      (progn (omni-ok! "vit graph run" (cg/cg-run! sess (omnivitplan-gid p) nil 1)) t)
+      (vit-ops! sess p)))
+
+  ;; Frees the ViT plan's graph and workspace.
+  (def omni-vit-plan-free! ((sess rt/RtSession) (p OmniVitPlan)) -> bool (!io !net !try)
+    (if (fx> (omnivitplan-gid p) 0) (omni-ok! "vit graph free" (cg/cg-free! sess (omnivitplan-gid p))) nil)
+    (l3/l3-free-all! sess (omnivitplan-handles p))))

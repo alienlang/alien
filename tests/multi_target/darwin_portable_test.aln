@@ -6,8 +6,8 @@
 ;;; Exit 0 means the named subset passed, 1 means failure, 77 means unsupported host/phase.
 ;;; The caller owns the existing private work directory and its cleanup. No shared build outputs are written.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Execute only a preflighted executable, preserving stdout and stderr for diagnostics.
 (def- dpt-run ((argv (list str))) -> (vec any) (!fs-ro !exec)

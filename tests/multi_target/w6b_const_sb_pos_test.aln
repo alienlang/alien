@@ -14,8 +14,8 @@
 ;;;      `alien-ir-verify --file`, and `-O1 == -O2 == --gc-size 65536 == AArch64 -O2` parity.
 ;;; Usage: ./tests/multi_target/w6b_const_sb_pos_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Alien test program exercising streaming FFI chain, diamond call/store barriers, and loop fixpoint.
 (def- w6b-source () -> str

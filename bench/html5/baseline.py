@@ -3,7 +3,7 @@
 
 Tokenizes with the standard library html.parser (character references decoded by convert_charrefs) and builds the
 same arena DOM as baseline.c over the benchmark document profile, with a right-to-left CSS selector matcher and
-the allowlist rules of exp.html5_sanitize. Usage: baseline.py <dir> <parse|query|sanitize> <verify|time>
+the allowlist rules of html5_sanitize. Usage: baseline.py <dir> <parse|query|sanitize> <verify|time>
 """
 import re
 import sys

@@ -4,7 +4,7 @@
 ;;;   ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/acr/build-a64.aln [compiler]
 ;;; Optional argument: the compiler executable (default: build/alien-compiler).
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Run one checked subprocess and assert exact exit code and optional expected stdout.
 (def acr-a64-expect (argv code output) (!io !exec)

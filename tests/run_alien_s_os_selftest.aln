@@ -2,8 +2,8 @@
 ;;; tests/run_alien_s_os_selftest.aln -- Build and run Phase S1 Typed Alien-S & Layer-0 OS primitives self-test
 ;;; Usage: [COMPILER=build/alien-compiler] ./tests/run_alien_s_os_selftest.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def- env-nonempty ((name str) (fallback str)) -> str !exec

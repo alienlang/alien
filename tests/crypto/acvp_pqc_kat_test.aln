@@ -4,11 +4,11 @@
 ;;; hextest-entropy / hexcontext-string), and every rejection class was confirmed to be rejected there too. The
 ;;; vectors are generated locally in the ACVP test-group shapes (keyGen, encapDecap, sigGen, sigVer); this is not an
 ;;; ACVP certificate. Pure (--strict-types --caps none); `main` returns ALL_TESTS_PASSED.
-(import exp.crypto :as c)
-(import exp.crypto_sha3 :as s3)
-(import exp.crypto_mlkem :as k)
-(import exp.crypto_mldsa :as m)
-(import exp.crypto_slhdsa :as slh)
+(import crypto :as c)
+(import crypto_sha3 :as s3)
+(import crypto_mlkem :as k)
+(import crypto_mldsa :as m)
+(import crypto_slhdsa :as slh)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------

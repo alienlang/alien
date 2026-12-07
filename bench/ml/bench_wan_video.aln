@@ -15,12 +15,12 @@
 ;;; parity, and writes the side-by-side Alien vs PyTorch filmstrip <out-dir>/wan22_filmstrip.png.
 ;;; --pt runs bench/ml/bench_wan_video_pt.py bench (PyTorch eager + torch.compile, $PYTHON3).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.wan_video_serve :as wv)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.wan_video_serve :as wv)
 
 ;; Unwraps (ok . v) or raises.
 (def must (name res)

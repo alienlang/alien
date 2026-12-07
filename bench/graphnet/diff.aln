@@ -1,10 +1,10 @@
 ;;; Differential workload: each invocation emits one line per case, preserving Result tags and error text.
 (import result :as r)
-(import exp.graph :as g)
-(import exp.uri :as u)
-(import exp.cidr :as c)
-(import exp.mime :as m)
-(import exp.cron :as cr)
+(import graph :as g)
+(import uri :as u)
+(import cidr :as c)
+(import mime :as m)
+(import cron :as cr)
 
 ;; Fixed-seed variation independent of host and target word size.
 (def- mix ((i i64) (salt i64)) -> i64

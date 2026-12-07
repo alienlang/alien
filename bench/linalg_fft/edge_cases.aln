@@ -1,7 +1,7 @@
 ;;; Numerical regressions for cache panels and parallel placement exercised by the benchmark.
-(import exp.fft :as fft)
-(import exp.linalg :as la)
-(import exp.ml.bin_codec :as bc)
+(import fft :as fft)
+(import linalg :as la)
+(import ml.bin_codec :as bc)
 (import result :as r)
 
 ;; Checks the IEEE representation, including the sign of zero.

@@ -7,12 +7,12 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_featprep_and_mmap_sigbus_r16_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.featprep_rt :as prep)
-(import exp.ml.runtime :as rt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.featprep_rt :as prep)
+(import ml.runtime :as rt)
 
 ;; Unwraps (ok . val) or raises a diagnostic failure.
 (def- ok! ((where str) (r (pair sym any))) -> any

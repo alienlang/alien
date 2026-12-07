@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/db/r92_pager_fault_test.aln -- Opus-Rev1 rounds 92 and 94 fault-path regressions for exp.db.pager.
+;;; tests/db/r92_pager_fault_test.aln -- Opus-Rev1 rounds 92 and 94 fault-path regressions for db.pager.
 ;;; Run with: build/alien-run tests/db/r92_pager_fault_test.aln
 ;;; 1. A failed page read (fd-pread raises on EIO or EBADF) unwound through pager-get as an uncaught "File I/O error"
 ;;;    that lost the state with its fds and flock; it must set PG-ERR-IO, and a reopen must see every row.
@@ -30,8 +30,8 @@
 ;;;    comes up short (pread64 returning 0) anywhere in pager-open is an error or a full recovery, never a truncated
 ;;;    WAL or a fall back to the older meta slot; a failed or short read of an interrupted first open is PG-ERR-IO.
 
-(import exp.db.pager :as pg)
-(import exp.sh :as sh)
+(import db.pager :as pg)
+(import sh :as sh)
 
 ;; Prints a labelled failure; returns ok-p so checks chain with `and`.
 (def- r92-chk ((label str) (ok-p bool)) -> bool !io

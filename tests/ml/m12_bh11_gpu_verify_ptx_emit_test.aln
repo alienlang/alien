@@ -1,10 +1,10 @@
 ;;; BH11 regressions for GPU lowering and verified shape math.
 ;;; Run with: build/alien -O1 --lib-dir lib --file tests/ml/m12_bh11_gpu_verify_ptx_emit_test.aln --run main
 
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.ptx_emit :as pe)
-(import exp.ml.shape :as sh)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.ptx_emit :as pe)
+(import ml.shape :as sh)
 
 ;; Fail with a case name rather than hiding a regression behind a success sentinel.
 (def- check ((name str) (pass bool)) -> bool
