@@ -444,6 +444,11 @@ int os_block_sector(uint32_t sector, int write, void *buf) {
     return 0;
 }
 
+/* Replay borrows the DMA payload only until the next request on this single polled queue. */
+const uint8_t *os_block_read4k(uint32_t sector) {
+    return disk_request(sector, 0, 1) == 0 ? dma + DMA_PAYLOAD : NULL;
+}
+
 /* A benchmark/quirk boot can exclude replay from startup, but not from any FS access. */
 int os_fs_ensure(void) {
     if (!fs_attempted) {
@@ -565,8 +570,9 @@ static int storage_command(const char *cmd, char *args) {
     if (!svc && !(cmd[0] == 'f' && cmd[1] == 's' && cmd[2] == '-')) return 0;
     const char *sub = cmd + 3;
     if (!svc && eq(sub, "status") && !*args) {
-        if (os_fs_ensure() < 0 || !blk) print("fs unavailable\n");
+        if (os_fs_ensure() < 0) print("fs unavailable\n");
         else if (alienfs_write_failed()) print("fs write-failed\n");
+        else if (!blk) print("fs cached: device unavailable\n");
         else if (alienfs_recovered() == ALIENFS_RECOVERED_FORMAT) print("fs ready: recovered torn superblock\n");
         else print(alienfs_recovered() == ALIENFS_RECOVERED_TAIL ? "fs ready: recovered torn tail\n" : "fs ready\n");
         return 1;
