@@ -42,8 +42,8 @@
     (rule CssRule)
     (sel (? csp/CssSelector)))
 
-  ;; Trim leading/trailing ASCII whitespace.
-  (def- ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13)))
+  ;; Trim leading/trailing CSS whitespace: space, tab, LF, CR and FF (CSS Syntax 3 reads CR and FF as LF).
+  (def- ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 12) (= b 13)))
   (def- trim-l ((s str) (i i64) (n i64)) -> i64 (if (and (< i n) (ws? (byte s i))) (trim-l s (+ i 1) n) i))
   (def- trim-r ((s str) (i i64)) -> i64 (if (and (> i 0) (ws? (byte s (- i 1)))) (trim-r s (- i 1)) i))
   (def- trim ((s str)) -> str (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n))) (if (>= a b) "" (sub s a b))))
@@ -96,7 +96,7 @@
       (let ((h (hex-run-end s (+ i 1) n (+ i 7))))
         (cond
           ((and (< (+ h 1) n) (= (byte s h) 13) (= (byte s (+ h 1)) 10)) (+ h 2))
-          ((and (< h n) (or (ws? (byte s h)) (= (byte s h) 12))) (+ h 1))
+          ((and (< h n) (ws? (byte s h))) (+ h 1))
           (t h)))
       (+ i 2)))
 
@@ -302,52 +302,72 @@
     (let ((d (css-unescape-go u 0 (len u) (strbuf-new (len u)))))
       (if (> (len d) 0) (cons d acc) acc)))
 
-  ;; acc plus every string argument of the function whose `(` ends just before i (to its matching `)`), each as a URL:
-  ;; CSS Images 4 image-set() and CSS Values 4 src() name URLs with plain strings.
-  (def- arg-string-urls ((s str) (i i64) (n i64) (depth i64) (acc (list str))) -> (list str)
-    (if (or (>= i n) (<= depth 0))
-      acc
+  ;; True when the innermost URL-context entry of ctx (`extract-all-urls-loop`) makes string tokens URLs.
+  (def- url-ctx? ((ctx (list i64))) -> bool
+    (and (not (null ctx)) (= (fxand (car ctx) 1) 1)))
+
+  ;; ctx once a function opens to depth d with string tokens as URLs (url? t) or not; an entry is added only when that
+  ;; changes the context, so plain nesting costs no memory.
+  (def- ctx-enter ((ctx (list i64)) (d i64) (url? bool)) -> (list i64)
+    (if (if url? (url-ctx? ctx) (not (url-ctx? ctx))) ctx (cons (+ (* d 2) (if url? 1 0)) ctx)))
+
+  ;; ctx once a closing bracket leaves depth d: the entry of a function opened deeper ends with that function.
+  (def- ctx-leave ((ctx (list i64)) (d i64)) -> (list i64)
+    (if (and (not (null ctx)) (> (fxshr (car ctx) 1) d)) (cdr ctx) ctx))
+
+  ;; Extract ALL url(...), image-set()/src() string and @import "..." URLs from a CSS slice for complete security
+  ;; mediation (M1 fix), in one linear pass and in source order. Strings, escapes and identifiers are read as whole
+  ;; tokens, as the block scanners read them, so quoted text such as "url(" neither hides nor invents a URL, `u\72l(`
+  ;; and `@\69mport` still count, and a `url(` with no `)` ends nothing. depth counts the open brackets of every kind
+  ;; (as `split-top` does) and ctx lists, innermost first, each depth inside a function that changed whether string
+  ;; tokens are URLs: the entry is that depth times 2, plus 1 when they are.
+  (def- extract-all-urls-loop ((s str) (i i64) (n i64) (depth i64) (ctx (list i64)) (acc (list str))) -> (list str)
+    (if (>= i n)
+      (reverse acc)
       (let ((b (byte s i)))
         (cond
           ((or (= b 34) (= b 39))
-           (arg-string-urls s (skip-css-string s (+ i 1) n b) n depth (cons-url (string-body s i n) acc)))
-          ((or (= b 40) (= b 91) (= b 123)) (arg-string-urls s (+ i 1) n (+ depth 1) acc))
-          ((or (= b 41) (= b 93) (= b 125)) (arg-string-urls s (+ i 1) n (- depth 1) acc))
-          (t (arg-string-urls s (atom-end s i n) n depth acc))))))
+           (extract-all-urls-loop s (skip-css-string s (+ i 1) n b) n depth ctx
+                                  (if (url-ctx? ctx) (cons-url (string-body s i n) acc) acc)))
+          ((or (= b 40) (= b 91) (= b 123)) (extract-all-urls-loop s (+ i 1) n (+ depth 1) ctx acc))
+          ((or (= b 41) (= b 93) (= b 125))
+           (let ((d (if (> depth 0) (- depth 1) 0)))
+             (extract-all-urls-loop s (+ i 1) n d (ctx-leave ctx d) acc)))
+          ((and (= b 64) (< (+ i 1) n) (ident-start? s (+ i 1) n))
+           ;; At-keyword: `@import "..."` records its string; its url(...) form is read by the identifier rule.
+           (let* ((e (ident-end s (+ i 1) n))
+                  (j (trim-l s e n)))
+             (if (and (ident-is? s (+ i 1) e "import") (< j n) (or (= (byte s j) 34) (= (byte s j) 39)))
+               (extract-all-urls-loop s (skip-css-string s (+ j 1) n (byte s j)) n depth ctx
+                                      (cons-url (string-body s j n) acc))
+               (extract-all-urls-loop s e n depth ctx acc))))
+          ((ident-start? s i n) (extract-ident-urls s i (ident-end s i n) n depth ctx acc))
+          (t (extract-all-urls-loop s (atom-end s i n) n depth ctx acc))))))
 
-  ;; Extract ALL url(...), image-set()/src() string and @import "..." URLs from a CSS slice for complete security
-  ;; mediation (M1 fix). Strings, escapes and identifiers are read as whole tokens, as the block scanners read them, so
-  ;; quoted text such as "url(" neither hides nor invents a URL, `u\72l(` and `@\69mport` still count, and a `url(`
-  ;; with no `)` ends nothing.
-  (def- extract-all-urls-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  ;; `extract-all-urls-loop` step for the identifier s[i, e): url(...) records its URL; image-set(),
+  ;; -webkit-image-set() and src() make their string arguments URLs (CSS Images 4, CSS Values 4) and type() (a MIME
+  ;; type) does not; any other function keeps its parent's context, so a var() fallback inside image-set() counts.
+  (def- extract-ident-urls ((s str) (i i64) (e i64) (n i64) (depth i64) (ctx (list i64)) (acc (list str)))
+      -> (list str)
     (cond
-      ((>= i n) (reverse acc))
-      ((and (= (byte s i) 64) (< (+ i 1) n) (ident-start? s (+ i 1) n))
-       ;; At-keyword: `@import "..."` records its string; its url(...) form is read by the identifier rule.
-       (let* ((e (ident-end s (+ i 1) n))
-              (j (trim-l s e n)))
-         (if (and (ident-is? s (+ i 1) e "import") (< j n) (or (= (byte s j) 34) (= (byte s j) 39)))
-           (extract-all-urls-loop s (skip-css-string s (+ j 1) n (byte s j)) n (cons-url (string-body s j n) acc))
-           (extract-all-urls-loop s e n acc))))
-      ((ident-start? s i n)
-       (let ((e (ident-end s i n)))
-         (cond
-           ((not (and (< e n) (= (byte s e) 40))) (extract-all-urls-loop s e n acc))
-           ((ident-is? s i e "url")
-            ;; A quoted argument is its string; an unquoted one runs to its first unescaped `)` (or the end).
-            (let ((j (trim-l s (+ e 1) n)))
-              (if (and (< j n) (or (= (byte s j) 34) (= (byte s j) 39)))
-                (extract-all-urls-loop s (skip-css-string s (+ j 1) n (byte s j)) n (cons-url (string-body s j n) acc))
-                (let ((rp (url-rp s j n)))
-                  (extract-all-urls-loop s (if (< rp n) (+ rp 1) n) n (cons-url (trim (sub s j rp)) acc))))))
-           ;; Its url(...) arguments are read on by this loop; its string arguments are collected here.
-           ((or (ident-is? s i e "image-set") (ident-is? s i e "-webkit-image-set") (ident-is? s i e "src"))
-            (extract-all-urls-loop s (+ e 1) n (arg-string-urls s (+ e 1) n 1 acc)))
-           (t (extract-all-urls-loop s e n acc)))))
-      (t (extract-all-urls-loop s (atom-end s i n) n acc))))
+      ((not (and (< e n) (= (byte s e) 40))) (extract-all-urls-loop s e n depth ctx acc))
+      ((ident-is? s i e "url")
+       ;; A quoted argument is recorded once here and skipped (the function stays open); an unquoted one runs to its
+       ;; first unescaped `)` (or the end).
+       (let ((j (trim-l s (+ e 1) n)))
+         (if (and (< j n) (or (= (byte s j) 34) (= (byte s j) 39)))
+           (extract-all-urls-loop s (skip-css-string s (+ j 1) n (byte s j)) n (+ depth 1) ctx
+                                  (cons-url (string-body s j n) acc))
+           (let ((rp (url-rp s j n)))
+             (extract-all-urls-loop s (if (< rp n) (+ rp 1) n) n depth ctx (cons-url (trim (sub s j rp)) acc))))))
+      ((or (ident-is? s i e "image-set") (ident-is? s i e "-webkit-image-set") (ident-is? s i e "src"))
+       (extract-all-urls-loop s (+ e 1) n (+ depth 1) (ctx-enter ctx (+ depth 1) t) acc))
+      ((ident-is? s i e "type") (extract-all-urls-loop s (+ e 1) n (+ depth 1) (ctx-enter ctx (+ depth 1) nil) acc))
+      (t (extract-all-urls-loop s e n depth ctx acc))))
 
+  ;; Every URL the CSS slice s names, in source order (`extract-all-urls-loop`).
   (def- extract-all-urls ((s str)) -> (list str)
-    (extract-all-urls-loop s 0 (len s) nil))
+    (extract-all-urls-loop s 0 (len s) 0 nil nil))
 
   ;; Parse semicolon-separated declarations inside `{ ... }` or inline `style="..."`.
   (def- parse-decls-loop ((items (list str)) (decls (list CssDecl)) (urls (list str)))
