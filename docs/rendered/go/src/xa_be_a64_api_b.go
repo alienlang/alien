@@ -3403,6 +3403,20 @@ func xaBeA64PostPeepLoop(xs any, lblM any, linM any, callUseM any, singleRetP an
 				singleRetP,
 				alCons(br, alCons([]any{alSym("subs-i"), r, r, k}, acc)),
 			)
+		} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("neg-r")) || alEq(op, alSym("mvn-r"))) &&
+			pairp(r1) &&
+			alEq(alHead(alHead(r1)), alSym("csel")) &&
+			(!(xaBeA64PeepFoldCselOp(ins, alHead(r1)) == nil)) &&
+			(alEqual(nth(1, alHead(r1)), nth(1, ins)) ||
+				alTruthy(xaBeA64PpDeadAfterP(nth(1, ins), alTail(r1), lblM, linM, callUseM, singleRetP, 12)))) {
+			return xaBeA64PostPeepLoop(
+				alTail(r1),
+				lblM,
+				linM,
+				callUseM,
+				singleRetP,
+				alCons(xaBeA64PeepFoldCselOp(ins, alHead(r1)), acc),
+			)
 		} else {
 			return xaBeA64PostPeepLoop(r1, lblM, linM, callUseM, singleRetP, alCons(ins, acc))
 		}
@@ -3710,11 +3724,16 @@ func xaBeA64CompactStripLoop(xs any, proSeen any, acc any) any {
 	}
 }
 
-// Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves down to bare `stp/mov x29,sp ... ldp/ret`.
+// Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves: elide the entire `x29`/`x30`
+// frame for pure zero-call leaves, or strip the empty 16B slot down to bare `stp/mov x29,sp ... ldp/ret`.
 // local
-func xaBeA64CompactRawFrame(ir any, noTcP any, noguardP any, hasFp any, ipraLblM any) any {
-	if (alTruthy(noTcP) &&
+func xaBeA64CompactRawFrame(ir any, noTcP any, noguardP any, countedP any, hasFp any, ipraLblM any) any {
+	ir0 := xaBeA64ElidePureLeafFrame(ir, noTcP, noguardP, countedP, hasFp)
+	if (!(alEq(ir0, ir))) {
+		return ir0
+	} else if (alTruthy(noTcP) &&
 		alTruthy(noguardP) &&
+		(!alTruthy(countedP)) &&
 		(!alTruthy(hasFp)) &&
 		alTruthy(xaBeA64CompactScan(ir, ipraLblM, 0))) {
 		return xaBeA64CompactStripLoop(ir, nil, nil)
@@ -4045,7 +4064,7 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		newCmod := alTail(swRes)
 		nGcSlots := xaBeA64FrNTot(fr)
 		totBytes := xaBeA64FrTotBelow(fr)
-		irList := xaBeA64CompactRawFrame(irPp, noTcP, noguardP, hasFp, ipraLblM)
+		irList := xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM)
 		minGuard := func() any { if alTruthy(xaBeA64FrFramelessP(fr)) { return 0 }; return alWrap((totBytes + 16)) }()
 		chk := func() any { if alTruthy(checkP) { return xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard) }; return alCons(true, nil) }()
 		if (alHead(chk) == nil) {
