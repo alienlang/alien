@@ -1049,6 +1049,17 @@
     (if (fx= i nr) out
       (tighten-all-u cs wf (put out i (tighten-row-u cs wf nr nc i 0 0.0)) nr nc (fx+ i 1))))
 
+  ;; Return (min . max) of slice src[off..off+k-1] for minimax square dual recentering.
+  (def- dual-minmax ((src f64-vec) (off i64) (i i64) (k i64) (mn f64) (mx f64)) -> (pair f64 f64)
+    (if (fx= i k) (cons mn mx)
+      (let ((x (f64-vec-ref src (fx+ off i))))
+        (dual-minmax src off (fx+ i 1) k (if (f64< x mn) x mn) (if (f64> x mx) x mx)))))
+
+  ;; Copy src[off..off+k-1] shifted by +delta into a fresh f64-vec.
+  (def- shift-dual ((src f64-vec) (off i64) (delta f64) (out !f64-vec) (i i64) (k i64)) -> !f64-vec
+    (if (fx= i k) out
+      (shift-dual src off delta (put out i (f64+ (f64-vec-ref src (fx+ off i)) delta)) (fx+ i 1) k)))
+
   ;; Unscale dual vector by pow2 (with sign negation for maximize) and verify all lanes stay finite.
   (def- unscale-dual ((src f64-vec) (off i64) (scale f64) (neg bool) (out !f64-vec) (i i64) (k i64))
       -> (r/Result f64-vec str)
@@ -1058,6 +1069,42 @@
         (if (finite-f64? val)
           (unscale-dual src off scale neg (put out i val) (fx+ i 1) k)
           (r/Err "netflow: unscaled f64 dual potential overflow")))))
+
+  ;; Unscale both dual vectors, falling back to exact minimax gauge shift (u+d, v-d) on square overflow.
+  (def- unscale-dual-pair ((usrc f64-vec) (uoff i64) (vsrc f64-vec) (voff i64)
+                           (r0 i64) (c0 i64) (scale f64) (neg bool))
+      -> (r/Result (pair f64-vec f64-vec) str)
+    (match (unscale-dual usrc uoff scale neg (f64-vec-make r0 0.0) 0 r0)
+      ((r/Ok u)
+       (match (unscale-dual vsrc voff scale neg (f64-vec-make c0 0.0) 0 c0)
+         ((r/Ok v) (r/Ok (cons u v)))
+         ((r/Err e)
+          (if (not (fx= r0 c0)) (r/Err e)
+            (recenter-unscale-square usrc uoff vsrc voff r0 scale neg)))))
+      ((r/Err e)
+       (if (not (fx= r0 c0)) (r/Err e)
+         (recenter-unscale-square usrc uoff vsrc voff r0 scale neg)))))
+
+  ;; Recenter square duals by exact minimax shift delta minimizing max(|u+d|, |v-d|) before unscaling.
+  (def- recenter-unscale-square ((usrc f64-vec) (uoff i64) (vsrc f64-vec) (voff i64)
+                                 (n i64) (scale f64) (neg bool))
+      -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((u0 (f64-vec-ref usrc uoff)) (v0 (f64-vec-ref vsrc voff))
+           (umm (dual-minmax usrc uoff 1 n u0 u0))
+           (vmm (dual-minmax vsrc voff 1 n v0 v0))
+           (nu-min (f64- 0.0 (car umm))) (u-max (cdr umm))
+           (nv-min (f64- 0.0 (car vmm))) (v-max (cdr vmm))
+           (dec (if (f64> nu-min v-max) nu-min v-max))
+           (inc (if (f64> u-max nv-min) u-max nv-min))
+           (delta (f64* 0.5 (f64- dec inc)))
+           (us2 (shift-dual usrc uoff delta (f64-vec-make n 0.0) 0 n))
+           (vs2 (shift-dual vsrc voff (f64- 0.0 delta) (f64-vec-make n 0.0) 0 n)))
+      (match (unscale-dual us2 0 scale neg (f64-vec-make n 0.0) 0 n)
+        ((r/Err e) (r/Err e))
+        ((r/Ok u)
+         (match (unscale-dual vs2 0 scale neg (f64-vec-make n 0.0) 0 n)
+           ((r/Err e) (r/Err e))
+           ((r/Ok v) (r/Ok (cons u v))))))))
 
   ;; Verify all f64 dual lanes are finite and satisfy sign constraint (non-positive for min, non-negative for max).
   (def- f64-dual-sign? ((a f64-vec) (nonneg bool) (i i64) (n i64)) -> bool
@@ -1087,7 +1134,7 @@
       (let* ((c (f64* (f64-vec-ref costs (fx+ (fx* i cols) j)) inv-s))
              (vj (f64* (f64-vec-ref v j) inv-s))
              (lhs (f64+ ui vj))
-             (tol (if (f64= sc-mx 0.0) 0.0 (f64* 1.0e-10 (f64+ 1.0 (abs-f64 c)))))
+             (tol (if (f64= sc-mx 0.0) 0.0 (f64* 1.0e-10 (f64+ sc-mx (abs-f64 c)))))
              (ok (if maximize (f64-ge (f64+ lhs tol) c) (f64-le (f64- lhs tol) c))))
         (if ok (cert-f64-dual-row costs u v cols maximize inv-s sc-mx i ui (fx+ j 1)) nil))))
 
@@ -1149,7 +1196,7 @@
                 ((r/Err e) (r/Err e))
                 ((r/Ok sv)
                  (let* ((dsum (f64+ su sv)) (sc-obj (at mc 2))
-                        (gap-tol (if (f64= sc-mx 0.0) 0.0 (f64* 1.0e-9 (f64+ 1.0 (f64 nr))))))
+                        (gap-tol (if (f64= sc-mx 0.0) 0.0 (f64* (f64* 1.0e-9 (f64+ 1.0 (f64 nr))) sc-mx))))
                    (if (and (fx= (at mc 0) nr) (verify-bip-right rm cm 0 r0 c0)
                             (f64-le (abs-f64 (f64- dsum sc-obj)) gap-tol)
                             (cert-f64-dual costs u v r0 c0 maximize inv-s sc-mx 0))
@@ -1201,12 +1248,10 @@
                                        (copy-i32-seg wi 0 (i32-vec-make r0 -1) 0 r0)))
                                  (cm (if trans (copy-i32-seg wi 0 (i32-vec-make c0 -1) 0 c0)
                                        (copy-i32-seg wi nr (i32-vec-make c0 -1) 0 c0))))
-                            (match (unscale-dual (if trans wf us) (if trans nr 0) pow2 maximize (f64-vec-make r0 0.0) 0 r0)
+                            (match (unscale-dual-pair (if trans wf us) (if trans nr 0)
+                                     (if trans us wf) (if trans 0 nr) r0 c0 pow2 maximize)
                               ((r/Err e) (r/Err e))
-                              ((r/Ok u)
-                               (match (unscale-dual (if trans us wf) (if trans 0 nr) pow2 maximize (f64-vec-make c0 0.0) 0 c0)
-                                 ((r/Err e) (r/Err e))
-                                 ((r/Ok v) (finish-f64-lsa costs r0 c0 nr maximize mx pow2 inv-s rm cm u v)))))))))))))))))))
+                              ((r/Ok uv) (finish-f64-lsa costs r0 c0 nr maximize mx pow2 inv-s rm cm (car uv) (cdr uv))))))))))))))))))
 
   ;; Public verifier rejecting forged structs and checking scale-safe f64 assignment duality.
   (def (netflow-verify-assignment-f64 a) ((res a) (costs f64-vec) (rows int) (cols int) (maximize bool)) -> bool
@@ -1227,8 +1272,8 @@
             ((r/Ok mx)
              (let* ((nr (if (fx< r0 c0) r0 c0))
                     (sc (if (f64= mx 0.0) (cons 1.0 1.0) (f64-pow2-scale mx)))
-                    (pow2 (car sc)) (inv-s (cdr sc))
-                    (tot-tol (if (f64= mx 0.0) 0.0 (f64* 1.0e-10 (f64+ 1.0 (f64 nr))))))
+                    (pow2 (car sc)) (inv-s (cdr sc)) (sc-mx (f64* mx inv-s))
+                    (tot-tol (if (f64= sc-mx 0.0) 0.0 (f64* (f64* 1.0e-10 (f64+ 1.0 (f64 nr))) sc-mx))))
                (match (finish-f64-lsa costs r0 c0 nr maximize mx pow2 inv-s rm cm u v)
                  ((r/Err _) nil)
                  ((r/Ok ok) (f64-le (abs-f64 (f64- (f64* (assignmentf64result-total-cost ok) inv-s) (f64* tot inv-s)))
