@@ -12,7 +12,7 @@
           ref-new-slot ref-mint-slot ref-cap-derive ref-cap-revoke ref-cap-inspect ref-fs-read ref-fs-stat
           ref-fs-write ref-fs-list ref-dom-info ref-clock-ns ref-yield ref-irq-register ref-irq-ack
           ref-arg-str ref-arg-int ref-arity-p ref-limit ref-principal-of ref-chain-err ref-mint-defaults ref-kind-gate
-          ref-vec-drop-first)
+          ref-vec-drop-first ref-frame-num)
 
   (import exp.str :as s)
   (import exp.json :as json)
@@ -51,6 +51,15 @@
   ;; Exact counter argument `i`, or -1 when absent or out of range.
   (def ref-arg-int ((args (vec any)) (i i64)) -> i64
     (if (and (fx< i (len args)) (y/os-ctr-p (at args i))) (at args i) -1))
+
+  ;; Canonical positive frame number of `f<n>` (`1 <= n <= 2^52 - 1`, no leading zeros), or -1.
+  (def ref-frame-num ((fid str)) -> i64
+    (if (and (fx>= (len fid) 2) (fx<= (len fid) 17) (fx= (byte fid 0) 102))
+      (let ((d (sub fid 1 (len fid))))
+        (if (and (s/digits-p d) (not (fx= (byte d 0) 48)))
+          (let ((n (string-to-number d))) (if (y/os-ctr-p n) n -1))
+          -1))
+      -1))
 
   ;; Read a retention limit from the state.
   (def ref-limit ((st (map str any)) (key str)) -> i64
@@ -280,7 +289,8 @@
   ;; "" when one slot record is live against its owner generation, boot and object epoch.
   (def- slot-live-err ((st (map str any)) (c (map str any))) -> str
     (let ((d (ref-dom st (get c "owner"))) (o (ref-obj st (get c "obj"))))
-      (cond ((not (eq (get c "active") t)) (y/os-err "ERR_REVOKED" (cat "slot " (get c "id") " revoked")))
+      (cond ((or (not (eq (get c "active") t)) (eq (get-or c "slot_retired" nil) t))
+             (y/os-err "ERR_REVOKED" (cat "slot " (get c "id") " revoked")))
             ((or (not (fx= (get c "boot_id") (get st "boot_id"))) (null d) (not (fx= (get c "owner_gen") (get d "gen")))
                  (equal (get d "state") "FAILED"))
              (y/os-err "ERR_STALE" (cat "slot " (get c "id") " owner generation or boot changed")))
@@ -319,12 +329,17 @@
             ((and (equal (get (ref-obj st (get c "obj")) "kind") "vfs") (not (v/os-vfs-under-p arg (get c "prefix"))))
              (y/os-err "ERR_PATH" (cat "path outside slot prefix " (get c "prefix"))))
             ((and one (not (equal arg (get c "arg")))) (y/os-err "ERR_ONESHOT" "argument does not match one-shot scope"))
+            ((and one (fx< (y/os-ctr-next (get c "slot_epoch")) 0)) (y/os-err "ERR_LIMIT" "slot epoch exhausted"))
             (t ""))))
 
   ;; Consume a one-shot slot after its authorized use (no-op for durable slots).
   (def ref-consume ((st (map str any)) (c (map str any))) -> (map str any)
     (if (fx= (get c "flags") 0) st
-      (ci/deactivate-slot st (put (put c "active" nil) "slot_epoch" (fx+ (get c "slot_epoch") 1)))))
+      (let* ((ne (y/os-ctr-next (get c "slot_epoch")))
+             (c1 (if (fx< ne 0)
+                   (put (put c "active" nil) "slot_retired" t)
+                   (put (put c "active" nil) "slot_epoch" ne))))
+        (ci/deactivate-slot st c1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Slot table: minting, eviction, derive, revoke, inspect
@@ -390,10 +405,14 @@
              (y/os-err "ERR_PATH" "child prefix must lie under the parent prefix"))
             ((and (not (equal kind "vfs")) (not (equal prefix ""))) (y/os-err "ERR_ARG" "prefix only applies to vfs objects"))
             ((and (fx= flags 0) (not (equal arg ""))) (y/os-err "ERR_ARG" "durable slots take no one-shot argument"))
+            ((and (fx= flags 1) (not (or (equal kind "vfs") (equal kind "ipc-chan"))))
+             (y/os-err "ERR_ONESHOT" "one-shot slots only apply to vfs and ipc-chan objects"))
             ((and (fx= flags 1) (equal arg "")) (y/os-err "ERR_ARG" "one-shot slots need an argument"))
             ((and (fx= flags 1) (equal kind "vfs") (not (and (v/os-vfs-canon-p arg) (v/os-vfs-under-p arg cpre))))
              (y/os-err "ERR_PATH" "one-shot path outside the prefix"))
-            ((and (fx= flags 1) (equal kind "ipc-chan") (fx< (y/os-handle-gen arg) 0)) (y/os-err "ERR_ARG" "one-shot channel arg must be a frame handle"))
+            ((and (fx= flags 1) (equal kind "ipc-chan")
+                  (or (fx< (ref-frame-num (y/os-handle-fid arg)) 1) (fx< (y/os-handle-gen arg) 0)))
+             (y/os-err "ERR_ARG" "one-shot channel arg must be a frame handle"))
             (t ""))))
 
   ;; Use the live owner index for the per-domain derive quota of section 9.3.
@@ -409,15 +428,16 @@
 
   ;; cap_derive: monotonic attenuation of rights and prefix, optional one-shot.
   (def ref-cap-derive ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (if (not (and (ref-arity-p args 6) (fixnump (at args 2)) (fixnump (at args 3)) (stringp (at args 4)) (stringp (at args 5))))
+    (if (not (and (ref-arity-p args 6) (stringp (at args 0)) (stringp (at args 1)) (fixnump (at args 2))
+                  (fixnump (at args 3)) (stringp (at args 4)) (stringp (at args 5))))
       (y/os-fail st "ERR_ARG" "cap_derive slot to mask flags arg prefix")
-      (let* ((chk0 (ref-slot-check st p (ref-arg-str args 0) 0))
+      (let* ((chk0 (ref-slot-check st p (at args 0) 0))
              (chk (cond ((not (at chk0 0)) chk0)
                         ((not (fx= (get (at chk0 1) "flags") 0)) (vec nil (y/os-err "ERR_ONESHOT" "one-shot slots cannot delegate")))
                         ((fx= (fxand (get (at chk0 1) "rights") 32) 0) (vec nil (y/os-err "ERR_RIGHTS" "derive needs the GRANT right")))
                         (t chk0))))
         (if (not (at chk 0)) (vec st nil (at chk 1))
-          (let* ((pc (at chk 1)) (to (ref-arg-str args 1)) (mask (at args 2)) (flags (at args 3))
+          (let* ((pc (at chk 1)) (to (at args 1)) (mask (at args 2)) (flags (at args 3))
                  (arg (at args 4)) (prefix (at args 5)) (e (derive-err st pc to mask flags arg prefix)))
             (if (not (equal e "")) (vec st nil e)
               (let* ((rights (if (fx= flags 1) (fxand (fxand (get pc "rights") mask) 159) (fxand (get pc "rights") mask)))
@@ -429,18 +449,20 @@
 
   ;; cap_revoke: `"slot"` deactivates one slot; `"obj"` bumps the object epoch (needs K and an unnarrowed prefix).
   (def ref-cap-revoke ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let* ((mode (ref-arg-str args 1)) (chk (ref-slot-check st p (ref-arg-str args 0) (if (equal mode "obj") 64 0))))
-      (cond ((not (and (ref-arity-p args 2) (or (equal mode "slot") (equal mode "obj")))) (y/os-fail st "ERR_ARG" "cap_revoke slot slot|obj"))
-            ((and (not (at chk 0))
-                  (not (and (equal mode "slot") (or (owned-p st p (ref-arg-str args 0))
-                                                    (and (ref-operator-p p) (has (get st "caps") (ref-arg-str args 0)))
-                                                    (grantor-p st (ref-arg-str args 0) (y/principal-dom p) 9)))))
-             (vec st nil (at chk 1)))
-            ((equal mode "slot") (revoke-slot st p (get (get st "caps") (ref-arg-str args 0))))
-            ((not (fx= (get (at chk 1) "flags") 0)) (y/os-fail st "ERR_ONESHOT" "one-shot slots cannot revoke objects"))
-            ((not (or (equal (get (at chk 1) "prefix") "/") (equal (get (at chk 1) "prefix") "")))
-             (y/os-fail st "ERR_RIGHTS" "revoke-obj needs an unnarrowed prefix"))
-            (t (revoke-obj st p (at chk 1))))))
+    (if (not (and (ref-arity-p args 2) (stringp (at args 0)) (stringp (at args 1))
+                  (or (equal (at args 1) "slot") (equal (at args 1) "obj"))))
+      (y/os-fail st "ERR_ARG" "cap_revoke slot slot|obj")
+      (let* ((cid (at args 0)) (mode (at args 1)) (chk (ref-slot-check st p cid (if (equal mode "obj") 64 0))))
+        (cond ((and (not (at chk 0))
+                    (not (and (equal mode "slot") (or (owned-p st p cid)
+                                                      (and (ref-operator-p p) (has (get st "caps") cid))
+                                                      (grantor-p st cid (y/principal-dom p) 9)))))
+               (vec st nil (at chk 1)))
+              ((equal mode "slot") (revoke-slot st p (get (get st "caps") cid)))
+              ((not (fx= (get (at chk 1) "flags") 0)) (y/os-fail st "ERR_ONESHOT" "one-shot slots cannot revoke objects"))
+              ((not (or (equal (get (at chk 1) "prefix") "/") (equal (get (at chk 1) "prefix") "")))
+               (y/os-fail st "ERR_RIGHTS" "revoke-obj needs an unnarrowed prefix"))
+              (t (revoke-obj st p (at chk 1)))))))
 
   ;; True when a valid ancestor of slot `cid` is owned by `dom` (the grantor chain may revoke).
   (def- grantor-p ((st (map str any)) (cid str) (dom str) (budget i64)) -> bool
@@ -454,9 +476,13 @@
     (let ((c (get-or (get st "caps") cid nil)))
       (and (mapp c) (equal (get c "owner") (y/principal-dom p)))))
 
-  ;; Deactivate one slot; an operator revoking a hydrated default cap records a hydration mark.
+  ;; Deactivate one slot and record operator revocation of a hydrated default. At the 52-bit
+  ;; `slot_epoch` ceiling, permanently retire the slot so revocation stays fail-safe without overflow.
   (def- revoke-slot ((st (map str any)) (p y/Principal) (c (map str any))) -> (vec any)
-    (let* ((c1 (put (put c "active" nil) "slot_epoch" (fx+ (get c "slot_epoch") 1)))
+    (let* ((ne (y/os-ctr-next (get c "slot_epoch")))
+           (c1 (if (fx< ne 0)
+                 (put (put c "active" nil) "slot_retired" t)
+                 (put (put c "active" nil) "slot_epoch" ne)))
            (st1 (ci/deactivate-slot st c1))
            (st2 (if (and (ref-operator-p p) (fx>= (get c "hyd") 0))
                   (put st1 "op_revoked_slots" (put (get st1 "op_revoked_slots") (cat (get c "owner") "#" (str (get c "hyd"))) t))
@@ -473,14 +499,15 @@
 
   ;; cap_inspect: describe a slot the caller owns, valid or not.
   (def ref-cap-inspect ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let* ((cid (ref-arg-str args 0)) (c (get-or (get st "caps") cid nil)))
-      (cond ((not (ref-arity-p args 1)) (y/os-fail st "ERR_ARG" "cap_inspect slot"))
-            ((null c) (y/os-fail st "ERR_REVOKED" (cat "no slot " (s/trunc cid 32 ""))))
-            ((not (equal (get c "owner") (y/principal-dom p))) (y/os-fail st "ERR_PERM" "slot not owned by caller"))
-            (t (let ((e (ref-chain-err st c 9)))
-                 (y/os-ok st (map "slot" cid "obj" (get c "obj") "rights" (get c "rights") "prefix" (get c "prefix")
-                                  "flags" (get c "flags") "epoch" (get c "obj_epoch") "gen" (get c "owner_gen")
-                                  "valid" (equal e "") "reason" (if (equal e "") "OK" (y/os-err-code e)))))))))
+    (if (not (and (ref-arity-p args 1) (stringp (at args 0))))
+      (y/os-fail st "ERR_ARG" "cap_inspect slot")
+      (let* ((cid (at args 0)) (c (get-or (get st "caps") cid nil)))
+        (cond ((null c) (y/os-fail st "ERR_REVOKED" (cat "no slot " (s/trunc cid 32 ""))))
+              ((not (equal (get c "owner") (y/principal-dom p))) (y/os-fail st "ERR_PERM" "slot not owned by caller"))
+              (t (let ((e (ref-chain-err st c 9)))
+                   (y/os-ok st (map "slot" cid "obj" (get c "obj") "rights" (get c "rights") "prefix" (get c "prefix")
+                                    "flags" (get c "flags") "epoch" (get c "obj_epoch") "gen" (get c "owner_gen")
+                                    "valid" (equal e "") "reason" (if (equal e "") "OK" (y/os-err-code e))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; VFS service
@@ -497,25 +524,29 @@
 
   ;; fs_read slot path (R; consumes a one-shot slot).
   (def ref-fs-read ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (if (ref-arity-p args 2) (fs-gate st p (ref-arg-str args 0) (ref-arg-str args 1) 1 t) (vec nil (y/os-err "ERR_ARG" "fs_read slot path")))))
+    (let ((g (if (and (ref-arity-p args 2) (stringp (at args 0)) (stringp (at args 1)))
+               (fs-gate st p (at args 0) (at args 1) 1 t) (vec nil (y/os-err "ERR_ARG" "fs_read slot path")))))
       (if (not (at g 0)) (vec st nil (at g 1))
-        (let ((r (v/os-vfs-read (get st "vfs") (ref-arg-str args 1))))
+        (let ((r (v/os-vfs-read (get st "vfs") (at args 1))))
           (if (at r 0) (vec (ref-consume st (at g 1)) t (at r 1)) (vec st nil (at r 1)))))))
 
   ;; fs_stat slot path (R or W; durable slots only).
   (def ref-fs-stat ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let* ((cid (ref-arg-str args 0)) (path (ref-arg-str args 1))
-           (g0 (if (ref-arity-p args 2) (fs-gate st p cid path 1 nil) (vec nil (y/os-err "ERR_ARG" "fs_stat slot path"))))
-           (g (if (and (not (at g0 0)) (equal (y/os-err-code (at g0 1)) "ERR_RIGHTS")) (fs-gate st p cid path 2 nil) g0)))
-      (if (not (at g 0)) (vec st nil (at g 1))
-        (let ((r (v/os-vfs-stat (get st "vfs") path)))
-          (vec st (at r 0) (at r 1))))))
+    (if (not (and (ref-arity-p args 2) (stringp (at args 0)) (stringp (at args 1))))
+      (y/os-fail st "ERR_ARG" "fs_stat slot path")
+      (let* ((cid (at args 0)) (path (at args 1))
+             (g0 (fs-gate st p cid path 1 nil))
+             (g (if (and (not (at g0 0)) (equal (y/os-err-code (at g0 1)) "ERR_RIGHTS")) (fs-gate st p cid path 2 nil) g0)))
+        (if (not (at g 0)) (vec st nil (at g 1))
+          (let ((r (v/os-vfs-stat (get st "vfs") path)))
+            (vec st (at r 0) (at r 1)))))))
 
   ;; fs_write slot path data boot expected_rev create (W; CAS; consumes a one-shot slot).
   (def ref-fs-write ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (if (and (ref-arity-p args 6) (stringp (at args 2)) (fixnump (at args 3)) (fixnump (at args 4))
+    (let ((g (if (and (ref-arity-p args 6) (stringp (at args 0)) (stringp (at args 1)) (stringp (at args 2))
+                      (fixnump (at args 3)) (fixnump (at args 4))
                       (or (eq (at args 5) t) (null (at args 5)) (json/json-bool-p (at args 5))))
-               (fs-gate st p (ref-arg-str args 0) (ref-arg-str args 1) 2 t)
+               (fs-gate st p (at args 0) (at args 1) 2 t)
                (vec nil (y/os-err "ERR_ARG" "fs_write slot path data boot rev create")))))
       (cond ((not (at g 0)) (vec st nil (at g 1)))
             ((not (fx= (at args 3) (get st "boot_id"))) (y/os-fail st "ERR_CAS" "boot id mismatch"))
@@ -528,9 +559,10 @@
 
   ;; fs_list slot path (R; durable slots only).
   (def ref-fs-list ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (if (ref-arity-p args 2) (fs-gate st p (ref-arg-str args 0) (ref-arg-str args 1) 1 nil) (vec nil (y/os-err "ERR_ARG" "fs_list slot path")))))
+    (let ((g (if (and (ref-arity-p args 2) (stringp (at args 0)) (stringp (at args 1)))
+               (fs-gate st p (at args 0) (at args 1) 1 nil) (vec nil (y/os-err "ERR_ARG" "fs_list slot path")))))
       (if (not (at g 0)) (vec st nil (at g 1))
-        (let ((r (v/os-vfs-list (get st "vfs") (ref-arg-str args 1))))
+        (let ((r (v/os-vfs-list (get st "vfs") (at args 1))))
           (vec st (at r 0) (at r 1))))))
 
   ;; ---------------------------------------------------------------------------
@@ -554,7 +586,8 @@
 
   ;; dom_info slot (R on a sysinfo object).
   (def ref-dom-info ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (if (ref-arity-p args 1) (ref-kind-gate st p (ref-arg-str args 0) 1 "sysinfo") (vec nil (y/os-err "ERR_ARG" "dom_info slot")))))
+    (let ((g (if (and (ref-arity-p args 1) (stringp (at args 0)))
+               (ref-kind-gate st p (at args 0) 1 "sysinfo") (vec nil (y/os-err "ERR_ARG" "dom_info slot")))))
       (if (not (at g 0)) (vec st nil (at g 1))
         (y/os-ok st (dom-rows (s/sort-strings (map-keys (get st "doms"))) (get st "doms") nil)))))
 
@@ -573,7 +606,8 @@
 
   ;; irq_register slot (I on an irq object).
   (def ref-irq-register ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (if (ref-arity-p args 1) (ref-kind-gate st p (ref-arg-str args 0) 128 "irq") (vec nil (y/os-err "ERR_ARG" "irq_register slot")))))
+    (let ((g (if (and (ref-arity-p args 1) (stringp (at args 0)))
+               (ref-kind-gate st p (at args 0) 128 "irq") (vec nil (y/os-err "ERR_ARG" "irq_register slot")))))
       (if (not (at g 0)) (vec st nil (at g 1))
         (let ((oid (get (at g 1) "obj")))
           (y/os-ok (put st "irqs" (put (get st "irqs") oid (map "dom" (y/principal-dom p) "gen" (y/principal-gen p) "acks" 0)))
@@ -581,9 +615,12 @@
 
   ;; irq_ack slot: the caller instance must hold the registration for the slot's object.
   (def ref-irq-ack ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((g (if (ref-arity-p args 1) (ref-kind-gate st p (ref-arg-str args 0) 128 "irq") (vec nil (y/os-err "ERR_ARG" "irq_ack slot")))))
+    (let ((g (if (and (ref-arity-p args 1) (stringp (at args 0)))
+               (ref-kind-gate st p (at args 0) 128 "irq") (vec nil (y/os-err "ERR_ARG" "irq_ack slot")))))
       (if (not (at g 0)) (vec st nil (at g 1))
         (let* ((oid (get (at g 1) "obj")) (r (get-or (get st "irqs") oid nil)))
           (if (or (null r) (not (equal (get r "dom") (y/principal-dom p))) (not (fx= (get r "gen") (y/principal-gen p))))
             (y/os-fail st "ERR_STATE" "irq not registered by caller")
-            (y/os-ok (put st "irqs" (put (get st "irqs") oid (put r "acks" (fx+ (get r "acks") 1)))) t)))))))
+            (let ((na (y/os-ctr-next (get r "acks"))))
+              (if (fx< na 0) (y/os-fail st "ERR_LIMIT" "irq ack counter exhausted")
+                (y/os-ok (put st "irqs" (put (get st "irqs") oid (put r "acks" na))) t)))))))))

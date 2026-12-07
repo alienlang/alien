@@ -42,11 +42,17 @@
         (cat acc name " " (str (- (xa-lbl-get-val name tbl) 4194304)) "\n")))))
 
 ;; Build modes: "plain" (the original packed build), "inline" (call-leaf inlining), "inline-opt" (inlining
-;; plus the AIR-L optimizer); a "-align" suffix starts every routine on a 16-byte boundary like gcc.
+;; plus the AIR-L optimizer); "-align" starts every routine on a 16-byte boundary and "-align64" on a
+;; 64-byte cache-line boundary (matching KHANDLER's aligned(64) on the C handlers).
 (def xa-os-kvm-mode-p (mode flag)
   (cond
-    ((equal flag "inline") (or (equal mode "inline") (equal mode "inline-align") (xa-os-kvm-mode-p mode "opt")))
-    ((equal flag "opt") (or (equal mode "inline-opt") (equal mode "inline-opt-align")))
+    ((equal flag "inline")
+     (or (equal mode "inline") (equal mode "inline-align") (equal mode "inline-align64")
+         (xa-os-kvm-mode-p mode "opt")))
+    ((equal flag "opt")
+     (or (equal mode "inline-opt") (equal mode "inline-opt-align") (equal mode "inline-opt-align64")))
+    ((equal flag "align64")
+     (or (equal mode "plain-align64") (equal mode "inline-align64") (equal mode "inline-opt-align64")))
     (t (or (equal mode "plain-align") (equal mode "inline-align") (equal mode "inline-opt-align")))))
 
 ;; Lowers and verifies the kernel, then applies the mode's inlining and optimization, re-verifying the result.
@@ -63,6 +69,103 @@
     (align (xa-os-kvm-flatten (cdr fn-irs) align (xa-append-fast acc (cons (list 51) (car fn-irs)))))
     (t (xa-os-kvm-flatten (cdr fn-irs) align (xa-append-fast acc (car fn-irs))))))
 
+;; Collects routine names in emission order.
+(def xa-os-kvm-routine-names (routines acc)
+  (if (null routines)
+    (reverse acc)
+    (xa-os-kvm-routine-names (cdr routines) (cons (car (xa-air-rt-parse-routine-hdr (car routines))) acc))))
+
+;; True when `ins` is an align32 directive `(191)` or explicit NOP pad `(191 n)`.
+(def xa-os-kvm-align32-op-p (ins)
+  (and (pairp ins) (numberp (car ins)) (not (f64p (car ins))) (= (car ins) 191)))
+
+;; Strips leading `(191)` and `(191 n)` padding ops, returning `(body pad-bytes saw-align dirty-pre)`.
+;; `pad-bytes` is the exact fixed NOP padding after the first bare `(191)`; `dirty-pre` flags a fixed pad
+;; before the first bare `(191)` or a malformed `(191 ...)` entry so the caller normalizes before sizing.
+(def xa-os-kvm-strip-pad64 (ir pad saw-align dirty-pre)
+  (if (and (pairp ir) (xa-os-kvm-align32-op-p (car ir)))
+    (let ((ins (car ir)))
+      (cond
+        ((null (cdr ins))
+         (if saw-align
+           (xa-os-kvm-strip-pad64 (cdr ir) (+ pad (xa-align32-pad pad)) t dirty-pre)
+           (xa-os-kvm-strip-pad64 (cdr ir) 0 t (or dirty-pre (> pad 0)))))
+        ((and (pairp (cdr ins)) (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins)))
+              (>= (nth 1 ins) 0) (< (nth 1 ins) 1048576))
+         (xa-os-kvm-strip-pad64 (cdr ir) (+ pad (nth 1 ins)) saw-align dirty-pre))
+        (t (xa-os-kvm-strip-pad64 (cdr ir) pad saw-align t))))
+    (list ir pad saw-align dirty-pre)))
+
+;; True when `ir` already begins with the canonical legal prefix for `need-pad` directly before `body`.
+(def xa-os-kvm-pad64-canon-p (ir body need-pad)
+  (if need-pad
+    (and (pairp ir) (equal (car ir) '(191))
+         (pairp (cdr ir)) (equal (cadr ir) '(191 16))
+         (pairp (cddr ir)) (equal (car (cddr ir)) '(191 16))
+         (eq (cdr (cddr ir)) body))
+    (and (pairp ir) (equal (car ir) '(191))
+         (eq (cdr ir) body))))
+
+;; Builds the canonical align32 plus optional legal 32-byte NOP pad `(191 16) (191 16)` (each operand <= 31).
+(def xa-os-kvm-pad64-build (body need-pad)
+  (if need-pad
+    (cons (list 191) (cons (list 191 16) (cons (list 191 16) body)))
+    (cons (list 191) body)))
+
+;; Precedes every routine IR list with one leading align32 directive, stripping any pre-existing pad ops first.
+(def xa-os-kvm-wrap32 (fn-irs acc)
+  (if (null fn-irs)
+    (reverse acc)
+    (let ((info (xa-os-kvm-strip-pad64 (car fn-irs) 0 nil nil)))
+      (xa-os-kvm-wrap32 (cdr fn-irs) (cons (cons (list 191) (car info)) acc)))))
+
+;; Computes the canonical 64-byte-aligned IR for one routine after stripping any pre-existing pad (including
+;; legacy `(191 32)` or stacked stale pads), returning `(changed . new-ir)`.
+(def xa-os-kvm-pad64-one (ir off)
+  (let* ((info (xa-os-kvm-strip-pad64 ir 0 nil nil))
+         (body (nth 0 info))
+         (pad (nth 1 info))
+         (dirty-pre (nth 3 info))
+         (raw-base (- off pad)))
+    (if (or dirty-pre (< raw-base 0))
+      (cons t (xa-os-kvm-pad64-build body nil))
+      (let* ((base32 (+ raw-base (xa-align32-pad raw-base)))
+             (need-pad (not (= (fxand base32 63) 0))))
+        (if (xa-os-kvm-pad64-canon-p ir body need-pad)
+          (cons nil ir)
+          (cons t (xa-os-kvm-pad64-build body need-pad)))))))
+
+;; Updates the first routine whose leading pad is misaligned or stale/non-canonical, returning `(changed . fn-irs)`.
+(def xa-os-kvm-pad64-step (fn-irs names tbl done acc)
+  (cond
+    ((and (null fn-irs) (null names)) (cons done (reverse acc)))
+    ((or (null fn-irs) (null names)) (error "align64 routine/name count mismatch"))
+    (done (xa-os-kvm-pad64-step (cdr fn-irs) (cdr names) tbl t (cons (car fn-irs) acc)))
+    (t
+     (let* ((off (- (xa-lbl-get-val (car names) tbl) 4194304))
+            (one (xa-os-kvm-pad64-one (car fn-irs) off)))
+       (xa-os-kvm-pad64-step (cdr fn-irs) (cdr names) tbl (car one) (cons (cdr one) acc))))))
+
+;; Verifies that every routine starts on a 64-byte cache-line boundary, failing closed otherwise.
+(def xa-os-kvm-verify-align64 (names tbl)
+  (if (null names)
+    t
+    (let ((off (- (xa-lbl-get-val (car names) tbl) 4194304)))
+      (if (= (fxand off 63) 0)
+        (xa-os-kvm-verify-align64 (cdr names) tbl)
+        (error (cat "align64 failed for " (car names) " at offset " (str off)))))))
+
+;; Emits ELF core with every routine aligned to a 64-byte cache-line boundary after jump relaxation.
+(def xa-os-kvm-emit-core64 (fn-irs names entry trap fuel)
+  (let* ((ir (xa-os-kvm-flatten fn-irs nil nil))
+         (core (xa-emit-elf-core (append entry ir trap) nil 0))
+         (tbl (nth 4 core))
+         (step (xa-os-kvm-pad64-step fn-irs names tbl nil nil)))
+    (cond
+      ((null (car step)) (progn (xa-os-kvm-verify-align64 names tbl) core))
+      ((<= fuel 0) (error "align64 did not converge"))
+      (t (xa-os-kvm-emit-core64 (cdr step) names entry trap (- fuel 1))))))
+
 ;; Runs the AIR-L optimizer, failing closed on an optimizer error.
 (def xa-os-kvm-opt (m)
   (let ((r (xa-air-opt-l-mod m)))
@@ -77,7 +180,7 @@
 
 ;; Emits position-independent x86-64 text; a bounds trap re-enters the Ring-0 stub as syscall 60 (fatal).
 (def xa-os-kvm-emit (out offsets) !fs-rw
-  (xa-os-kvm-emit-mode out offsets "inline-opt-align"))
+  (xa-os-kvm-emit-mode out offsets "inline-opt-align64"))
 
 ;; xa-os-kvm-emit with an explicit build mode (see xa-os-kvm-mode-p).
 (def xa-os-kvm-emit-mode (out offsets mode) !fs-rw
@@ -86,10 +189,15 @@
          (m (xa-os-kvm-build-mod routines mode))
          (labels (xa-os-s-build-labels routines (map)))
          (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
-         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) (xa-os-kvm-mode-p mode "align") nil)))
+         (fn-irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
          (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
          (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
-         (core (xa-emit-elf-core (append entry ir trap) nil 0)))
+         (core (if (xa-os-kvm-mode-p mode "align64")
+                 (xa-os-kvm-emit-core64 (xa-os-kvm-wrap32 fn-irs nil)
+                                        (xa-os-kvm-routine-names routines nil)
+                                        entry trap (+ (* 2 (xa-list-len routines)) 4))
+                 (let ((ir (xa-os-kvm-flatten fn-irs (xa-os-kvm-mode-p mode "align") nil)))
+                   (xa-emit-elf-core (append entry ir trap) nil 0)))))
     (xa-write-elf-raw out (cons (nth 1 core) (car core)))
     (write-file offsets (xa-os-kvm-offsets routines (nth 4 core) ""))
     "ok"))

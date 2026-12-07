@@ -32,7 +32,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
   - **Highlights:** AlienQL-only lakehouse beating DuckDB/ClickHouse/Polars/DataFusion across Core, ClickBench & 22/22 TPC-H SF1; 1B-row 8xA100 Q6 in 1.86 ms & 10B-row (480 GB) in 1.98 s; 11.7x GPU OLAP->ML; 86 Lean proofs.
 - **[7. Operating System (AlienOS)](#7-operating-system-alienos)** ([API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Design](docs/ALIEN-OS-DESIGN.md))
   - **Replaces:** C microkernels, Go/Node IPC glue, POSIX ambient authority
-  - **Highlights:** 5/5 `/dev/kvm` Ring-0 syscalls match/beat C `-O3`; CR3+PCID IPC 10.1x Linux; 1,000 domains in 1.18 ms (118x Linux); 865 us warm KVM boot.
+  - **Highlights:** Four of five `/dev/kvm` Ring-0 workloads beat C `-O3` in the recorded run; `cap_check` is near parity; CR3+PCID IPC is 10.1x Linux; 1,000 KVM domains are ready in 24 ms; 865 us warm KVM boot.
 
 > **Try the Full Alien Stack in Your Browser (Zero Server):** Launch the **[AlienPic Wasm Playground](https://yariv.github.io/alien/playground/)** ([README](examples/alienpic/playground/README.md) · [Design](docs/ALIENPIC-PLAYGROUND-DESIGN.md)).
 > Runs real Alien-UI, AlienWeb, AlienDB, AlienDW, live Alien-ML training, and quantized Mini-GPT 100% client-side in WebAssembly.
@@ -710,8 +710,8 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
 
 - **Ring-0/Ring-3, hardware-MMU & 1,000-domain density speed:**
   - **Layer-0 & ACR vs C/Go:** Beats Go on IPC (**2.63x**, 142 ns) and 4-CPU fan-out (**1.48x**); Layer-0 `Alien-S` beats GCC `-O3` on two-ring IPC (9.1%) and frame alloc/free (4.6%; [results](bench/alien_os/results.json)).
-  - **Hardware `/dev/kvm`:** **5/5** Ring-0 syscalls match/beat C `-O3` ([KVM](bench/alien_os/kvm_results.json)); CR3+PCID IPC is **10.1x** Linux (`0.99x` C), fault+respawn **106x**, VirtIO-MMIO **1.75x-5.16x** `O_DIRECT` ([MMU](bench/alien_os/kvm_md_results.json)).
-  - **1,000-domain density ([results](bench/alien_os/density_results.json)):** Launches 1,000 L2 domains in **1.18 ms** (118x Linux, `2.34 MiB` PSS), serves **2.66M req/s** 4-stage RPC (83x), and recovers 100-fault storms in **1.14 ms** (26.9x).
+  - **Hardware `/dev/kvm`:** Four of five functional Ring-0 workloads beat the fastest C `-O3` control in the recorded run; `cap_check` is within 1% ([method and results](bench/alien_os/kvm/README.md)). CR3+PCID IPC is **10.1x** Linux (`0.99x` C), fault+respawn **106x**, VirtIO-MMIO **1.75x-5.16x** `O_DIRECT` ([MMU](bench/alien_os/kvm_md_results.json)).
+  - **1,000-domain density ([method and results](bench/alien_os/density/README.md)):** Hardware-isolated KVM domains are ready in **24 ms** vs **146 ms** for Linux processes. ACR beats Go on matched mailbox **sweep time only** at one and four workers. Go launches faster, uses lower PSS, and wins the separate full-batch sweep. The matched ACR runs set `ALIEN_ACR_BUDGET=200` and `ALIEN_ACR_TC_CACHE=1024`, plus `ALIEN_ACR_WORK_STEAL=0` at four workers. Go uses default `GOGC` and scheduler settings apart from the matched `GOMAXPROCS`.
 - **Zero ambient authority by construction:** Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, `TxCap`/`RxCap`, `FrameCap`, `ClockCap`, `ConsoleCap`), rights attenuation, and linear IPC frames (`ERR_MOVED`).
   - Identical app code runs across the pure reference kernel (`exp.os_ref`), zero-import Wasm32 kernel, and scoped POSIX adapter (`exp.os_host`).
 - **Bootable x86-64 & Wasm32 kernels:** PVH/Multiboot2 ELF with `virtio-mmio` boots in **865 us** warm / **2.57 ms** cold KVM ([Boot Guide](docs/ALIEN-OS-BOOT.md)); `745 KB` Wasm32 kernel runs 10 domains in the [Playground](examples/alienpic/playground/README.md).
@@ -827,22 +827,7 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-4-light.svg"><img src="docs/assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
 </p>
 
-<details>
-<summary>Full /dev/kvm Ring-3 -> Ring-0 cycle & ns table</summary>
-
-| Bare-Metal `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET` (200k iters x 27 pooled rounds) | Alien-S (Ring 0) | Bare-Metal C `-O3` (Ring 0) | vs. C `-O3` | Host Linux Syscall Context\* |
-|---|---:|---:|---:|---:|
-| **Null `SYSCALL`/`SYSRET`** (`hw_floor`: `46.1` cyc) | 52.5 cyc (`33.9 ns`) | 52.3 cyc (`33.8 ns`) | **1.00x** | `getpid`: 90.7 cyc |
-| **`pte_map`** (64-bit page-table entry map) | **47.8 cyc** (`30.9 ns`) | 53.6 cyc (`34.6 ns`) | **11% faster** | `mprotect` 4 KiB: 644.9 cyc |
-| **`ipc_send_recv`** (bounded ring send + receive) | **96.0 cyc** (`62.0 ns`) | 99.9 cyc (`64.6 ns`) | **4% faster** | `eventfd` w+r: 248.5 cyc |
-| **`frame_alloc_free`** (bitmap frame allocator) | **109.1 cyc** (`70.5 ns`) | 109.6 cyc (`70.8 ns`) | **0.99x (faster)** | `mmap`+`munmap`: 3,017.6 cyc |
-| **`cap_mint_check_revoke`** | **142.3 cyc** (`91.9 ns`) | 143.0 cyc (`92.4 ns`) | **0.99x (faster)** | — |
-| **`cap_check`** (capability lookup & rights check) | **52.6 cyc** (`34.0 ns`) | 52.7 cyc (`34.0 ns`) | **1.00x (parity)** | `fcntl(F_GETFD)`: 106.5 cyc |
-
-*\*Honest isolation-layer note: Alien-S and bare-metal C run identical Ring-0 handlers behind the same `SYSCALL`/`SYSRET` entry stub and bounds checks (`bench/alien_os/kvm/README.md`).*
-*Host Linux syscalls traverse a full general-purpose kernel and are shown for context; similarly, ACR actor heaps, Linux processes, and Node Workers are distinct isolation boundaries.*
-
-</details>
+See the [Ring-0 benchmark method](bench/alien_os/kvm/README.md) and [per-arm samples](bench/alien_os/kvm_results.json) for cycles, nanoseconds, and both C controls. The Alien-S and C handlers do the same work behind a shared `SYSCALL`/`SYSRET` entry stub; host Linux syscalls provide context, not an equivalent isolation or workload comparison.
 
 **Deep links:** [AlienOS App API & SDK](docs/ALIEN-OS-API.md) · [Bare-Metal x86-64 Boot](docs/ALIEN-OS-BOOT.md) · [Three-Layer Architecture](docs/ALIEN-OS-DESIGN.md#2-three-layer-alienos-architecture) ·
 [Typed Alien-S Layer-0 Primitives](docs/ALIEN-S.md) · [Stateful Wasm32 Kernel](examples/alien_os/os_wasm_live.aln) · [IPC & Scheduler Benchmarks](bench/alien_os/README.md) ·

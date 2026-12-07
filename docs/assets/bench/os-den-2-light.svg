@@ -1,30 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 240" width="390" height="240" role="img" aria-label="1,000 Domains: Live PSS Footprint">
   <title>1,000 Domains: Live PSS Footprint</title>
-  <desc>Live PSS memory footprint for 1,000 endpoints across AlienOS, Go, Linux, and C.</desc>
+  <desc>Live PSS for 1,000 endpoints. Linux PSS omits VmPTE and host kernel stacks; KVM PSS includes guest page tables.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
   <rect x="2.0" y="2.0" width="382.0" height="236.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">1,000 Domains: Live PSS Footprint</text>
   <text x="16.0" y="39.0" font-size="10" fill="#57606a">Resident memory (MiB) · Lower is better</text>
   <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienOS L2 / ACR</text>
-  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">2.34 MiB</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">2.26 MiB</text>
   <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="63.5" width="34.9" height="9.5" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="63.5" width="33.7" height="9.5" rx="3" fill="#0f766e"/>
   <text x="16.0" y="86.0" font-size="10.6" font-weight="600" fill="#57606a">Go goroutines</text>
-  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">5.08 MiB</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">5.10 MiB</text>
   <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="91.5" width="75.7" height="9.5" rx="3" fill="#0284c7"/>
+  <rect x="16.0" y="91.5" width="75.9" height="9.5" rx="3" fill="#0284c7"/>
   <text x="16.0" y="114.0" font-size="10.6" font-weight="600" fill="#57606a">Linux processes</text>
-  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">6.60 MiB</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">6.68 MiB</text>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="119.5" width="98.3" height="9.5" rx="3" fill="#b45309"/>
+  <rect x="16.0" y="119.5" width="99.5" height="9.5" rx="3" fill="#b45309"/>
   <text x="16.0" y="142.0" font-size="10.6" font-weight="600" fill="#57606a">C pthreads</text>
-  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">8.44 MiB</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">8.43 MiB</text>
   <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="147.5" width="125.7" height="9.5" rx="3" fill="#475569"/>
+  <rect x="16.0" y="147.5" width="125.6" height="9.5" rx="3" fill="#475569"/>
   <text x="16.0" y="170.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienOS L1 / KVM (HW-MMU)</text>
   <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">23.77 MiB</text>
   <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#14b8a6"/>
   <rect x="16.0" y="208.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="193.0" y="222.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">2.17x less RAM vs Go · 2.82x vs Linux · 3.61x vs pthreads</text>
+  <text x="193.0" y="222.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">PSS relative to ACR: Go 2.25x · Linux 2.96x · pthreads 3.73x</text>
 </svg>
