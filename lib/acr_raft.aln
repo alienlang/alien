@@ -65,11 +65,12 @@
     (match-index (map i64 i64))
     (alive bool))
 
-  ;; Typed result payload returned to a client for one correlated request reference.
+  ;; Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted).
   (data RaftResult
     (ResBool (ok bool))
     (ResVal (val (? str)))
     (ResNotLeader (hint i64))
+    (ResNotReady)
     (ResLeader (leader-id i64))
     (ResState (st (? RaftNodeState)))
     (ResVoters (voters (list i64)))
@@ -1226,7 +1227,7 @@
           ((ClientWrite cmd)
            (cond
              ((not (raft-read-ready st))
-              (send reply-to (RaftReply ref (ResNotLeader (raftnodestate-id st))))
+              (send reply-to (RaftReply ref (ResNotReady)))
               rt)
              ((config-cmd-p cmd)
               (handle-config-write rt reply-to ref cmd))
@@ -1811,8 +1812,8 @@
     (recv-match
       ((:after ms) t)))
 
-  ;; Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
-  ;; untargeted calls retry redirects while budget remains.
+  ;; Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
+  ;; remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
   (def- client-call ((cluster RaftCluster) (target i64) (req RaftClientReq)
                      (budget i64)) -> (? RaftResult) !actors
     (let ((ref (new-ref cluster)))
@@ -1824,9 +1825,10 @@
           (let ((res (await-reply ref budget)))
             (cond
               ((null res) nil)
-              ((and (fx< target 0) (fx> budget 20)
+              ((and (fx> budget 20)
                     (match res
-                      ((ResNotLeader _) t)
+                      ((ResNotLeader _) (fx< target 0))
+                      ((ResNotReady) t)
                       (_ nil)))
                (sleep-ms 15)
                (client-call cluster target req (fx- budget 20)))
