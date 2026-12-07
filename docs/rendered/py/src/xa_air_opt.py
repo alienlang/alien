@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -868,6 +868,140 @@ def xa_air_opt_rpo_has_hcase_p(rpo, blocks: list[Any]) -> bool:
             return True
         else:
             return xa_air_opt_rpo_has_hcase_p(tail(rpo), blocks)
+
+# True for a packed `f64` / `f32` vector setter routine (in place or copying): it reads only the `f64` payload of its
+# lane value (the third argument) and stores it raw.
+def xa_air_opt_fset_rt_p(rtn):
+    return (
+        al_equal(rtn, "rt_fbip_f64_vec_set") or
+        (
+            al_equal(rtn, "rt_b_f64_vec_set") or
+            (al_equal(rtn, "rt_fbip_f32_vec_set") or al_equal(rtn, "rt_b_f32_vec_set"))
+        )
+    )
+
+# The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
+# name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
+# `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
+# targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+def xa_air_opt_edge_fed_params(blocks, nb, bps, ok):
+    if (al_truthy(xa_air_opt_efp_bail_p(blocks, 0, nb)) or
+        al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb))):
+        return ok
+    else:
+        cs = xa_air_opt_efp_cands(blocks, 1, nb, ok, {})
+        inc = xa_air_opt_efp_incoming(blocks, 0, nb, bps, {})
+        return xa_air_opt_efp_merge(map_keys(cs), xa_air_opt_efp_fix(map_keys(cs), cs, inc, ok, None), ok)
+
+# True when a block of `blocks` from `b` holds an `h.case` or `h.catch.enter`.
+# local
+def xa_air_opt_efp_bail_p(blocks, b, nb):
+    if (b >= nb):
+        return None
+    elif al_truthy((
+        lambda ins:
+            al_or(xa_air_opt_insts_has_hcase_p(ins, 0, al_len(ins)), lambda: xa_air_opt_efp_catch_p(ins, 0))
+    )(xa_air_blk_insts(al_vec_ref(blocks, b)))):
+        return True
+    else:
+        return xa_air_opt_efp_bail_p(blocks, al_wrap((b + 1)), nb)
+
+# True when an instruction of `ins` from `i` is an `h.catch.enter`.
+# local
+def xa_air_opt_efp_catch_p(ins, i):
+    if (i >= al_len(ins)):
+        return None
+    elif al_equal(str(xa_air_inst_op(al_vec_ref(ins, i))), "h.catch.enter"):
+        return True
+    else:
+        return xa_air_opt_efp_catch_p(ins, al_wrap((i + 1)))
+
+# The `val` parameters of `blocks` from `b` not in `ok`, as a set.
+# local
+def xa_air_opt_efp_cands(blocks, b, nb, ok, acc):
+    if (b >= nb):
+        return acc
+    else:
+        return xa_air_opt_efp_cands(blocks, al_wrap((b + 1)), nb, ok, xa_air_opt_efp_cand_ps(xa_air_blk_params(al_vec_ref(blocks, b)), ok, acc))
+
+# xa-air-opt-efp-cands over one parameter list.
+# local
+def xa_air_opt_efp_cand_ps(ps, ok, acc):
+    if (ps is None):
+        return acc
+    elif (al_equal(str(nth(1, head(ps))), "val") and (not (nth(0, head(ps)) in ok))):
+        return xa_air_opt_efp_cand_ps(tail(ps), ok, map_put(acc, nth(0, head(ps)), True))
+    else:
+        return xa_air_opt_efp_cand_ps(tail(ps), ok, acc)
+
+# Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters).
+# local
+def xa_air_opt_efp_incoming(blocks, b, nb, bps, acc):
+    if (b >= nb):
+        return acc
+    else:
+        term = xa_air_blk_term(al_vec_ref(blocks, b))
+        return xa_air_opt_efp_incoming(blocks, al_wrap((b + 1)), nb, bps, (acc if (term is None) else xa_air_opt_efp_ops(xa_air_term_args(term), bps, acc)))
+
+# Adds the edges of a terminator operand list `ops` (`blk-ref`, also inside `sw-arm`) to the incoming map `acc`.
+# local
+def xa_air_opt_efp_ops(ops, bps, acc):
+    if (ops is None):
+        return acc
+    else:
+        o = head(ops)
+        if (pairp(o) and al_eq(head(o), sym("blk-ref"))):
+            return xa_air_opt_efp_ops(tail(ops), bps, xa_air_opt_efp_edge(nth(2, o), bps.get(nth(1, o)), acc))
+        elif (pairp(o) and al_eq(head(o), sym("sw-arm"))):
+            return xa_air_opt_efp_ops(cons(nth(2, o), tail(ops)), bps, acc)
+        else:
+            return xa_air_opt_efp_ops(tail(ops), bps, acc)
+
+# Adds each edge argument of `args` to the incoming operands of its parameter in `ps`; a parameter left without an
+# argument gets a nil operand, which no name matches.
+# local
+def xa_air_opt_efp_edge(args, ps, acc):
+    if (not pairp(ps)):
+        return acc
+    else:
+        p = nth(0, head(ps))
+        return xa_air_opt_efp_edge((tail(args) if pairp(args) else None), tail(ps), map_put(acc, p, cons((head(args) if pairp(args) else None), acc.get(p))))
+
+# True when every operand of `ops` is a variable named in `ok` or in the candidate set `cs`.
+# local
+def xa_air_opt_efp_all_p(ops, cs, ok):
+    if (ops is None):
+        return True
+    elif (pairp(head(ops)) and
+        al_eq(head(head(ops)), sym("var")) and
+        ((nth(1, head(ops)) in ok) or (nth(1, head(ops)) in cs))):
+        return xa_air_opt_efp_all_p(tail(ops), cs, ok)
+    else:
+        return None
+
+# Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
+# until a pass drops nothing (`chg`). Returns the final candidate set.
+# local
+def xa_air_opt_efp_fix(ks, cs, inc, ok, chg):
+    if (ks is None):
+        if al_truthy(chg):
+            return xa_air_opt_efp_fix(map_keys(cs), cs, inc, ok, None)
+        else:
+            return cs
+    elif al_truthy(xa_air_opt_efp_all_p(inc.get(head(ks)), cs, ok)):
+        return xa_air_opt_efp_fix(tail(ks), cs, inc, ok, chg)
+    else:
+        return xa_air_opt_efp_fix(tail(ks), map_del(cs, head(ks)), inc, ok, True)
+
+# `ok` plus the names of `ks` that the final candidate set `cs` holds.
+# local
+def xa_air_opt_efp_merge(ks, cs, ok):
+    if (ks is None):
+        return ok
+    elif (head(ks) in cs):
+        return xa_air_opt_efp_merge(tail(ks), cs, map_put(ok, head(ks), True))
+    else:
+        return xa_air_opt_efp_merge(tail(ks), cs, ok)
 
 # Checks in O(B) whether any block carries the "handler" attribute (required for h.catch.enter targets).
 def xa_air_opt_has_handler_p(blocks, b, nb):

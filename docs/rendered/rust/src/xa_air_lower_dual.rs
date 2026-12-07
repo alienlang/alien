@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 68 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -237,18 +237,6 @@ pub fn xa_air_l_dual_cands(defs: Val, locals: Val, exports: Val, fn_sigs: Val, c
     }
 }
 
-/// The functions the M4b inliner may inline into their callers (xa-air-m4b-inline-plan) when this compile runs it, at
-/// -O2 on x86-64 without `--caps`; else an empty map (an AArch64 build names its target, xa-be-a64-cmod-with-tgt).
-pub fn xa_air_l_dual_thin(cmod: Val) -> Val {
-    if (al_truthy(&(xa_cmod_o2_p(cmod))) &&
-        xa_cmod_caps(cmod).is_none() &&
-        al_truthy(&(xa_tgt_x64_p(xa_cmod_target_desc(cmod))))) {
-        xa_air_m4b_inline_plan(cmod)
-    } else {
-        HashMap::new()
-    }
-}
-
 /// Map `m` with the entries of `src` named by `ks` added.
 pub fn xa_air_l_dual_merge(ks: Val, src: Val, m: Val) -> Val {
     if ks.is_none() {
@@ -320,7 +308,7 @@ pub fn xa_air_l_dual_finish(defs: Val, sqs: Val, sr: Val, dset: Val, fn_sigs: Va
     let sh = xa_air_l_dual_shared_set(rel);
     let tr = xa_air_l_dual_tail_reach(map_keys(dset), xa_air_l_dual_tail_callees(rel, fn_sigs, HashMap::new()), HashMap::new());
     let eu = xa_air_l_dual_filter(map_keys(dset), esc, None, esc);
-    let live = xa_air_l_dual_live(map_keys(dset), ctx[12], xa_air_l_dual_thin(cmod), ctx[2], dset, xa_air_l_dual_merge(map_keys(esc), esc, sh), defs, HashMap::new());
+    let live = xa_air_l_dual_filter(map_keys(dset), ctx[12], true, HashMap::new());
     let outer = xa_air_l_dual_filter(map_keys(xa_air_l_dual_filter(map_keys(dset), ctx[12], None, HashMap::new())), esc, None, HashMap::new());
     let fs = xa_air_l_rcc_apply(
         defs,
@@ -371,50 +359,6 @@ pub fn xa_air_l_dual_tail_reach(ks: Val, tm: Val, seen: Val) -> Val {
     } else {
         let cs = xa_sb_get_val(head(ks), tm);
         xa_air_l_dual_tail_reach((if cs.is_none() { tail(ks) } else { xa_append_fast(map_keys(cs), tail(ks)) }), tm, xa_sb_put(head(ks), true, seen))
-    }
-}
-
-/// The candidates among `ks` with a recorded direct call (set `called`), as a set. One the thin inliner takes (`thin`,
-/// xa-air-l-dual-thin) is left to it unless its worker would take every `f64` argument raw (each guard proven at every
-/// direct call, per `proofs`) and return a raw `f64` (a single `f64` return guard, not in `boxed`, the escaped or
-/// possibly shared ones): inlining removes the boxes its worker would keep, and a call costs more than an inlined body.
-pub fn xa_air_l_dual_live(ks: Val, called: Val, thin: Val, proofs: Val, dset: Val, boxed: Val, defs: Val, acc: Val) -> Val {
-    if ks.is_none() {
-        acc
-    } else {
-        let nm = head(ks);
-        xa_air_l_dual_live(tail(ks), called, thin, proofs, dset, boxed, defs, if (al_truthy(&(xa_sb_has_p(nm, called))) &&
-                ((!(al_truthy(&(xa_sb_has_p(nm, thin))))) ||
-                    (al_truthy(&(xa_air_l_dual_proven_p(xa_sb_get_val(nm, dset), xa_sb_get_val(nm, proofs)))) &&
-                        (!(al_truthy(&(xa_sb_has_p(nm, boxed))))) &&
-                        al_truthy(&(xa_air_l_dual_ret_f64_p(nm, defs)))))) {
-            xa_sb_put(nm, true, acc)
-        } else {
-            acc
-        })
-    }
-}
-
-/// True when the definition named `nm` in `defs` has a single `f64` return guard.
-pub fn xa_air_l_dual_ret_f64_p(nm: Val, defs: Val) -> Val {
-    if defs.is_none() {
-        None
-    } else if (nth(0, head(defs)) == nm) {
-        let rg = nth(7, head(defs));
-        ((nth(2, head(defs)) == 1) && (pairp(rg) && (tail(rg).is_none() && (head(rg) == "f64"))))
-    } else {
-        xa_air_l_dual_ret_f64_p(nm, tail(defs))
-    }
-}
-
-/// True when every `f64` guard of `gs` has a `t` proof in the aligned list `pf`.
-pub fn xa_air_l_dual_proven_p(gs: Val, pf: Val) -> Val {
-    if (!pairp(gs)) {
-        true
-    } else if ((head(gs) == "f64") && (!(pairp(pf) && al_truthy(&(head(pf)))))) {
-        None
-    } else {
-        xa_air_l_dual_proven_p(tail(gs), (if pairp(pf) { tail(pf) } else { None }))
     }
 }
 
