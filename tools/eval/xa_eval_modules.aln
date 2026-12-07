@@ -383,7 +383,7 @@
   (xae-mtp-list-loop xs sc mlex env nil))
 
 ;; names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
-;; typed pairs (name type [default]) and unquote holes
+;; typed pairs (name type [default]) whose name may be an unquote hole, and unquote holes
 (def xae-mtp-params-ok (ps)
   (cond
     ((null ps) t)
@@ -393,7 +393,8 @@
      (let ((p (car ps)))
        (if (or (symbolp p)
                (xae-mtp-hole-p p)
-               (and (pairp p) (symbolp (car p)) (pairp (cdr p)) (xae-proper-list-p p) (<= (xae-proper-list-len-loop p 0) 3)))
+               (and (pairp p) (or (symbolp (car p)) (xae-mtp-hole-p (car p))) (pairp (cdr p)) (xae-proper-list-p p)
+                    (<= (xae-proper-list-len-loop p 0) 3)))
          (xae-mtp-params-ok (cdr ps))
          nil)))))
 
@@ -473,14 +474,26 @@
     ((pairp hdr) (xae-mtp-rw-hdr-list hdr mlex env nil))
     (t hdr)))
 
-;; Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope.
+;; Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope. A
+;; refinement spec, behind `(? ...)` / `(values ...)` or heading a two-element `(T pred)`, goes through
+;; `xae-mtp-rw-rtype` with `result` in scope, as `xae-mod-rw-ret-sig` and the compiler's `xa-mtp-ret` read it: rewritten
+;; as a plain type, its module helper stayed bare and called a top-level function of the same name at the use site. A
+;; compound head is tested before an unquoted `pred`, so `-> ((i64 p (pos-p p)) ,pred)` qualifies `m/pos-p` too, and it
+;; needs a predicate-shaped `pred` (a call form, a hole or `result` that no type parameter or 0-arity type hides, never a
+;; quoted datum), as `xae-split-ret-refinement-tp` does. Every predicate sees `result` (`rsc`), also from a `lambda`,
+;; whose scope lacks it: a module's `(def- result ...)` turned a lambda's `(Pos (< result 10))` into the private
+;; `m/result`. Behind a hole head `(,ty p0)`, a call form `p0` is a predicate only as the compiler's
+;; `xa-mtp-ret-refined-p` reads one (`xae-mtp-pred-call-p`), whether or not it mentions `result`, else a type argument
+;; read with `xae-mtp-rw-rtype`: rewritten as code, `(Box i64)` met a parameter `Box`, `(list i64)` a private `i64`, and
+;; `(Box Result)` or `(i64 result (pos-p result))` crashed. A record is no `(T pred)`.
 (def xae-mtp-rw-ret (rawret sc mlex env)
   (if (xae-mtp-hole-p rawret)
     (xae-mtp-hole rawret mlex env)
     (let* ((typs (xae-mod-all-types-map env))
            (aliases (at env 5))
            (modmap (at env 6))
-           (tpset (xae-mod-env-tpset env)))
+           (tpset (xae-mod-env-tpset env))
+           (rsc (put sc "result" t)))
       (if (and (pairp rawret) (fx= (xae-proper-list-len-loop rawret 0) 2))
         (let* ((t0 (car rawret))
                (p0 (cadr rawret))
@@ -490,25 +503,32 @@
                (t0-non-atomic (and (symbolp t0) (not (null t0))
                                    (let ((ts (string-downcase (str t0))))
                                      (or (equal ts "values") (equal ts "fn") (equal ts "function")
-                                         (equal ts "struct") (equal ts "?") (equal ts "tuple")))))
+                                         (equal ts "struct") (equal ts "?") (equal ts "tuple") (xae-t15-record-head-p ts)))))
                (has-res (and (not res-tp) (xae-ret-mentions-result-p p0))))
           (cond
+            ((and (pairp t0) (not (xae-mtp-hole-p t0))
+                  (or (and (pairp p0) (not (xae-t12-quote-type-p p0))) (and (eq p0 'result) (not res-tp) (not res-ty))))
+             (list (xae-mtp-rw-rtype t0 mlex env rsc) (xae-mtp-sub p0 rsc mlex env)))
             ((xae-mtp-hole-p p0)
              (xae-mtp-rw-type rawret mlex env))
             ((and (not res-tp) (not res-ty) (not t0-non-atomic) (eq p0 'result))
-             (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 sc mlex env)))
+             (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 rsc mlex env)))
             ((not (pairp p0))
              (xae-mtp-rw-type rawret mlex env))
+            ((xae-mtp-hole-p t0)
+             (if (xae-mtp-pred-call-p p0 typs aliases modmap tpset)
+               (list (xae-mtp-hole t0 mlex env) (xae-mtp-sub p0 rsc mlex env))
+               (xae-mtp-rw-rtype rawret mlex env rsc)))
             ((and (symbolp t0) (not (null t0)))
              (let ((ts (string-downcase (str t0))))
                (cond
-                 ((or (equal ts "values") (equal ts "fn") (equal ts "function") (equal ts "struct")
-                      (equal ts "?") (equal ts "tuple"))
+                 ((or (equal ts "values") (equal ts "?") (xae-t15-record-head-p ts)) (xae-mtp-rw-rtype rawret mlex env rsc))
+                 ((or (equal ts "fn") (equal ts "function") (equal ts "struct") (equal ts "tuple"))
                   (xae-mtp-rw-type rawret mlex env))
                  ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                       (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
                   (if (or has-res (xae-ret-pred-head-p p0))
-                    (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 sc mlex env))
+                    (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 rsc mlex env))
                     (xae-mtp-rw-type rawret mlex env)))
                  (t
                   (let ((ar (xae-mod-lookup-type-arity ts typs aliases modmap)))
@@ -519,14 +539,47 @@
                                (xae-mod-type-expr-p p0 typs aliases modmap tpset))
                           (xae-mtp-rw-type rawret mlex env))
                          (has-res
-                          (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 sc mlex env)))
+                          (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 rsc mlex env)))
                          (t (xae-mtp-rw-type rawret mlex env))))
                       ((xae-mod-type-expr-p rawret typs aliases modmap tpset)
                        (xae-mtp-rw-type rawret mlex env))
-                      (t (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 sc mlex env)))))))))
+                      (t (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 rsc mlex env)))))))))
             (t
-             (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 sc mlex env)))))
-        (xae-mtp-rw-type rawret mlex env)))))
+             (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 rsc mlex env)))))
+        (xae-mtp-rw-rtype rawret mlex env rsc)))))
+
+;; True when the call form `p0` behind a hole return head `(,ty p0)` is a predicate rather than a type argument, as the
+;; compiler's `xa-mtp-ret-refined-p` reads it: a predicate-head call other than an `(or ...)` union of types
+;; (`xae-mtp-or-type-p`), or a call whose head names no type (`xa-mtp-type-call-p`): it is a symbol, no builtin or `!`
+;; type, no `record`, no keyword (a `(:k T)` field item), no `quote` / `opt`, no type parameter and no type the module
+;; sees.
+(def xae-mtp-pred-call-p (p0 typs aliases modmap tpset) -> bool
+  (let* ((h (car p0))
+         (s (if (and (symbolp h) (not (null h))) (string-downcase (str h)) "")))
+    (cond
+      ((xae-ret-pred-head-p p0) (not (xae-mtp-or-type-p p0 typs aliases modmap)))
+      ((equal s "") nil)
+      (t (not (or (xae-sym-bang-p h) (xae-known-type-sym-p h) (xae-t15-record-head-p s) (xae-t15-kw-sym-p s)
+                  (equal s "quote") (equal s "opt") (equal s "or")
+                  (has tpset s) (not (null (xae-mod-lookup-type-arity s typs aliases modmap)))))))))
+
+;; True for an `(or T1 T2 ...)` union of types: every member `nil`, a symbol, a quoted singleton, a nested union or an
+;; application of a builtin or parameterized module type, never a predicate call. Mirrors `xa-ret-or-type-union-p`.
+(def xae-mtp-or-type-p (p0 typs aliases modmap) -> bool
+  (and (xae-or-head-p p0) (xae-proper-list-p p0) (fx>= (xae-proper-list-len-loop (cdr p0) 0) 2)
+       (xae-mtp-or-args-p (cdr p0) typs aliases modmap)))
+
+;; Member loop of `xae-mtp-or-type-p`.
+(def xae-mtp-or-args-p (xs typs aliases modmap) -> bool
+  (if (not (pairp xs))
+    t
+    (let ((a (car xs)))
+      (and (or (null a) (symbolp a) (xae-t12-quote-type-p a) (xae-mtp-or-type-p a typs aliases modmap)
+               (and (pairp a) (symbolp (car a)) (not (null (car a))) (not (xae-ret-pred-head-p a))
+                    (or (xae-known-type-sym-p (car a)) (xae-sym-bang-p (car a))
+                        (let ((ar (xae-mod-lookup-type-arity (string-downcase (str (car a))) typs aliases modmap)))
+                          (and (not (null ar)) (fx> ar 0))))))
+           (xae-mtp-or-args-p (cdr xs) typs aliases modmap)))))
 
 ;; Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
 (def xae-mtp-params-scope (ps sc)
@@ -534,7 +587,8 @@
     sc
     (xae-mtp-params-scope (cdr ps) (xae-mtp-bind (car ps) sc))))
 
-;; Rewrites template parameter types, in-scope refinements, and unquote holes.
+;; Rewrites template parameter types, in-scope refinements, and unquote holes, an unquoted typed name `(,p T)`
+;; included (in the macro's lexical environment, as the compiler's `xa-mtp-params-loop` does).
 (def xae-mtp-params-loop (ps sc mlex env acc)
   (cond
     ((null ps) (reverse acc))
@@ -547,9 +601,10 @@
            (cond
              ((xae-mtp-hole-p p) (xae-mtp-hole p mlex env))
              ((pairp p)
-              (if (pairp (cdr (cdr p)))
-                (list (car p) (xae-mtp-rw-type (nth 1 p) mlex env) (xae-mtp-sub (nth 2 p) sc mlex env))
-                (list (car p) (xae-mtp-rw-type (nth 1 p) mlex env))))
+              (let ((pn (if (xae-mtp-hole-p (car p)) (xae-mtp-hole (car p) mlex env) (car p))))
+                (if (pairp (cdr (cdr p)))
+                  (list pn (xae-mtp-rw-rtype (nth 1 p) mlex env sc) (xae-mtp-sub (nth 2 p) sc mlex env))
+                  (list pn (xae-mtp-rw-rtype (nth 1 p) mlex env sc)))))
              (t p))
            acc))))))
 
@@ -568,7 +623,7 @@
                         (pairp (cdr after)) (pairp (cddr after)))))
       (if hasret
         (cons (car f) (cons (car pr) (cons (car after)
-          (cons (xae-mtp-rw-type (cadr after) mlex env)
+          (cons (xae-mtp-rw-ret (cadr after) (cdr pr) mlex env)
                 (xae-mtp-list (cddr after) (cdr pr) mlex env)))))
         (cons (car f) (cons (car pr) (xae-mtp-list after (cdr pr) mlex env)))))
     (xae-mtp-opaque f mlex env)))
@@ -642,12 +697,13 @@
                (xae-mtp-hole-p b)
                (and (pairp b) (xae-proper-list-p b) (pairp (cdr b)) (null (cdr (cdr b)))
                     (or (symbolp (car b)) (xae-mtp-hole-p (car b))
-                        (and (pairp (car b)) (symbolp (car (car b))) (pairp (cdr (car b)))
-                             (null (cdr (cdr (car b))))))))
+                        (and (pairp (car b)) (or (symbolp (car (car b))) (xae-mtp-hole-p (car (car b))))
+                             (pairp (cdr (car b))) (null (cdr (cdr (car b))))))))
          (xae-mtp-bnds-ok (cdr bnds))
          nil)))))
 
-;; rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
+;; rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
+;; sees the binder itself as well (`xae-mod-rw-bnd-pair`).
 (def xae-mtp-bnds-loop (bnds sc isstar nsc mlex env acc)
   (cond
     ((null (pairp bnds)) (cons (reverse acc) nsc))
@@ -661,7 +717,9 @@
                  (init (xae-mtp-sub (nth 1 b) (if isstar nsc sc) mlex env))
                  (nlhs (cond
                          ((xae-mtp-hole-p lhs) (xae-mtp-hole lhs mlex env))
-                         ((pairp lhs) (list (car lhs) (xae-mtp-rw-type (nth 1 lhs) mlex env)))
+                         ((pairp lhs)
+                          (list (if (xae-mtp-hole-p (car lhs)) (xae-mtp-hole (car lhs) mlex env) (car lhs))
+                            (xae-mtp-rw-rtype (nth 1 lhs) mlex env (xae-mtp-bind lhs (if isstar nsc sc)))))
                          (t lhs))))
             (xae-mtp-bnds-loop (cdr bnds) sc isstar (xae-mtp-bind lhs nsc) mlex env (cons (list nlhs init) acc))))
          (t (xae-mtp-bnds-loop (cdr bnds) sc isstar (xae-mtp-bind b nsc) mlex env (cons b acc))))))))
@@ -955,7 +1013,7 @@
                                   (equal (string-downcase (str (car after))) "->")
                                   (pairp (cdr after)))))
                 (if hasret
-                  (let ((nret (xae-mod-rw-type (cadr after) (xae-mod-env-tpset env) env)))
+                  (let ((nret (xae-mod-rw-ret-sig (cadr after) nlex env)))
                     (cons hd (cons nparams (cons (car after) (cons nret (xae-mod-rw-exprs (cddr after) nlex env))))))
                   (cons hd (cons nparams (xae-mod-rw-exprs after nlex env))))))
              ((and (equal hn "case") (pairp args) (xae-mod-all-proper-pairs-p (cdr args)))
@@ -1087,7 +1145,12 @@
                  (xae-mod-type-expr-list-p args typs aliases modmap tpset)))))))
     (t nil)))
 
-;; Rewrites a function's -> return type and optional refinement predicate (binding result in scope).
+;; Rewrites a function's -> return type and optional refinement predicate (binding result in scope). A compound head
+;; (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped `pred` (a call
+;; form, never a quoted datum, or a `result` that no type parameter or 0-arity type hides) is a refinement whose head
+;; keeps the parameters and `result` in scope too, as the compiler's `xa-mod-rw-ret-sig` reads it: qualified with an
+;; empty scope, a parameter `lim` read by `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
+;; A record return keeps that scope for its field specs (`xae-mod-rw-type-lex`).
 (def xae-mod-rw-ret-sig (rawret lex env)
   (let* ((typs (xae-mod-all-types-map env))
          (aliases (at env 5))
@@ -1103,9 +1166,13 @@
              (t0-non-atomic (and (symbolp t0) (not (null t0))
                                  (let ((ts (string-downcase (str t0))))
                                    (or (equal ts "values") (equal ts "fn") (equal ts "function")
-                                       (equal ts "struct") (equal ts "dyn") (equal ts "?") (equal ts "tuple")))))
+                                       (equal ts "struct") (equal ts "dyn") (equal ts "?") (equal ts "tuple")
+                                       (xae-t15-record-head-p ts)))))
              (has-res (and (not res-tp) (xae-ret-mentions-result-p p0))))
         (cond
+          ((and (pairp t0)
+                (or (and (pairp p0) (not (xae-t12-quote-type-p p0))) (and (eq p0 'result) (not res-tp) (not res-ty))))
+           (list (xae-mod-rw-type-lex t0 tpset env (put lex "result" t)) (xae-mod-rw-expr p0 (put lex "result" t) env)))
           ((and (not res-tp) (not res-ty) (not t0-non-atomic) (eq p0 'result))
            (list (xae-mod-rw-type t0 tpset env) (xae-mod-rw-expr p0 (put lex "result" t) env)))
           ((not (pairp p0))
@@ -1113,8 +1180,9 @@
           ((and (symbolp t0) (not (null t0)))
            (let ((ts (string-downcase (str t0))))
              (cond
-               ((or (equal ts "values") (equal ts "fn") (equal ts "function") (equal ts "struct")
-                    (equal ts "dyn") (equal ts "?") (equal ts "tuple"))
+               ((or (equal ts "values") (equal ts "?") (xae-t15-record-head-p ts))
+                (xae-mod-rw-type-lex rawret tpset env (put lex "result" t)))
+               ((or (equal ts "fn") (equal ts "function") (equal ts "struct") (equal ts "dyn") (equal ts "tuple"))
                 (xae-mod-rw-type rawret tpset env))
                ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                     (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
@@ -1137,7 +1205,7 @@
                     (t (list (xae-mod-rw-type t0 tpset env) (xae-mod-rw-expr p0 (put lex "result" t) env)))))))))
           (t
            (list (xae-mod-rw-type t0 tpset env) (xae-mod-rw-expr p0 (put lex "result" t) env)))))
-      (xae-mod-rw-type rawret tpset env))))
+      (xae-mod-rw-type-lex rawret tpset env (put lex "result" t)))))
 
 ;; Rewrites leading requires/decreases/ensures contract clauses (binding result in ensures) followed by body forms.
 (def xae-mod-rw-contracts-body (xs lex env acc)
@@ -1159,7 +1227,7 @@
 ;; the same environment in macro-time mode: templates are qualified and flowing helpers are called through their copies
 (def xae-mod-env-mt (env)
   (vec (at env 0) (at env 1) (at env 2) (at env 3) (at env 4) (at env 5)
-       (at env 6) t (at env 8) (at env 9) (at env 10) (xae-mod-env-tpset env)))
+       (at env 6) t (at env 8) (at env 9) (at env 10) (xae-mod-env-tpset env) (vec-get-or env 12 (map))))
 
 ;; names of the module's function definitions that some flowing position names (they get a macro-time copy)
 (def xae-mfl-copyset (forms fv acc)
@@ -1213,7 +1281,9 @@
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
          (xae-mod-rw-struct-fields (cdr fields) tpset env
-           (cons (cons (car sp) (cons (xae-mod-rw-type (cadr sp) tpset env) (cddr sp))) acc))
+           (cons (cons (car sp) (cons (xae-mod-rw-type-lex (cadr sp) tpset env (xae-t12-field-lex sp))
+                                      (xae-t12-mod-rw-field-tail sp env)))
+                 acc))
          (xae-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc)))))))
 
 ;; Prepends the reversed accumulator onto tail (restoring source order before an improper tail).
@@ -1285,12 +1355,14 @@
         (xae-mod-rw-trait-ctrs (cdr cs) lex env (cons c acc))))))
 
 ;; Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
-;; the trait validator to report.
+;; the trait validator to report. The return goes through `xae-mod-rw-ret-sig`, as an impl method's does (`tpset` rides
+;; on the env): read as a plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became
+;; `m/pos-p`, and every impl was rejected for returning a different type.
 (def xae-mod-rw-trait-msig (rest lex tpset env)
   (if (not (and (pairp rest) (symbolp (car rest)) (not (null (car rest)))
              (equal (string-downcase (str (car rest))) "->") (pairp (cdr rest))))
     rest
-    (let* ((nret (xae-mod-rw-type (cadr rest) tpset env))
+    (let* ((nret (xae-mod-rw-ret-sig (cadr rest) lex (xae-mod-env-with-tpset env tpset)))
            (tail (cddr rest))
            (has (and (pairp tail) (xae-trait-cap-form-p (car tail))))
            (ctrs (xae-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))
@@ -1500,11 +1572,13 @@
                     (mrec (get (at env 6) mname))
                     (mfl (xae-mfl-module (cddr f)))
                     (menv (vec mname (at mrec 1) (at mrec 2) (at mrec 3) (map) (map) (at env 6) nil (cdr mfl) (car mfl)
-                            (if (fx= (len (car mfl)) 0) (map) (xae-mfl-copyset (cddr f) (car mfl) (map))))))
+                            (if (fx= (len (car mfl)) 0) (map) (xae-mfl-copyset (cddr f) (car mfl) (map))) (map)
+                            outer-types)))
                (xae-mod-rw-top-list-u outer-types (cddr f) menv (cons (cons env (cdr forms)) stk) acc)))
             ((equal hn "import")
              (let* ((res (xae-mod-process-import f curmod (at env 1) (at env 4) (at env 5) (at env 6)))
-                    (nenv (vec curmod (at env 1) (at env 2) (at env 3) (car res) (cdr res) (at env 6) nil (at env 8) (at env 9) (at env 10))))
+                    (nenv (vec curmod (at env 1) (at env 2) (at env 3) (car res) (cdr res) (at env 6) nil (at env 8) (at env 9)
+                            (at env 10) (vec-get-or env 11 (map)) (vec-get-or env 12 (map)))))
                (xae-mod-rw-top-list-u outer-types (cdr forms) nenv stk acc)))
             ((equal hn "export")
              (if (null curmod)
@@ -2190,7 +2264,8 @@
          (privmap (xae-mod-build-privmap-loop (map-keys modmap) modmap (map)))
          (topdefs (xae-mod-top-decl-defs forms modmap (at col 2) (at col 1)))
          (topmfl (if (fx= (len modmap) 0) (cons (map) nil) (xae-mfl-module forms)))
-         (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil (cdr topmfl) (car topmfl) (map)))
+         (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil (cdr topmfl) (car topmfl) (map) (map)
+                 outer-types))
          (rwp (xae-mod-rw-top-list-u outer-types forms env0 nil nil))
          (authcounts (if (fx= (len modmap) 0) (map) (xae-mod-build-authcounts (car rwp) (map)))))
     (vec (car rwp) privmap (cdr rwp) authcounts modmap)))

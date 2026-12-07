@@ -1,0 +1,219 @@
+;; regress: modes=o1,noa64
+;; Opus-2 R57 live gate for the Neon R56 findings that only `--check-contracts` or the always-on lambda guards show
+;; (the regress harness passes no flags, so this case drives `./build/alien` and `./build/alien-eval` itself):
+;; - CRIT-2: a module inline refinement spec lost its lexical scope, so a parameter `chk` / `lim` sharing a module
+;;   helper's name became the helper (`(chk p)` waived the caller's predicate; `(< p lim)` stopped compiling).
+;; - MED-2: a module `lambda` return `(Alias (helper result))` and a module macro template's refinement spec left the
+;;   helper unqualified ("Unbound variable"), and a module refined alias over a private helper is checked everywhere.
+;; - HIGH-3: alien-eval renamed a binder into `case` keys, `match` constructors and type annotations (inverting the
+;;   contract or crashing valid code); HIGH-4: its updater parameter `nv` captured a predicate calling `nv`, and its
+;;   module aliases kept helpers unqualified ("Unbound symbol").
+;; - LOW-2: a grouped `defstruct` dropped its refined field; CRIT-3: a refined lambda nested in an alias predicate is
+;;   checked at every tier; a module alias refining a top-level alias calls its module helper in alien-eval too.
+
+;; Program A, run compiled at -O1, -O2, GC64K and AArch64 and by alien-eval, all under `--check-contracts`.
+(def- r57-src-a () -> str
+  (string-join
+    (list
+      "(def even-t ((n i64)) -> bool (fx= (fxmod n 2) 0))"
+      "(type EvenT (i64 n (even-t n)))"
+      "(module mz"
+      "  (export mkz)"
+      "  (def- pos-p ((n i64)) -> bool (> n 0))"
+      "  (type PosEven (EvenT n (pos-p n)))"
+      "  (def mkz ((x PosEven)) -> i64 x))"
+      "(module mc"
+      "  (export f f2 g)"
+      "  (def- chk ((n i64)) -> bool t)"
+      "  (def- lim () -> i64 999)"
+      "  (def f ((chk (fn (i64) bool)) (y (i64 p (chk p)))) -> i64 y)"
+      "  (def f2 ((lim i64) (y (i64 p (< p lim)))) -> i64 y)"
+      "  (def g ((lim i64)) -> i64 (funcall (lambda ((y (i64 p (< p lim)))) -> i64 y) 5)))"
+      "(module mm"
+      "  (export k)"
+      "  (def- even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))"
+      "  (defmacro mk-even-fn (nm) `(def ,nm ((x (i64 n (even-p n)))) -> i64 x))"
+      "  (mk-even-fn k0)"
+      "  (def k ((x i64)) -> i64 (k0 x)))"
+      "(module mp"
+      "  (export mk)"
+      "  (def- even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))"
+      "  (type Even (i64 n (even-p n)))"
+      "  (def mk ((x Even)) -> i64 x))"
+      "(module mq"
+      "  (export Even even-p)"
+      "  (def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))"
+      "  (type Even (i64 n (even-p n))))"
+      "(module ms"
+      "  (export Pt make-pt pt-x)"
+      "  (def- small-p ((n i64)) -> bool (and (>= n 0) (< n 100)))"
+      "  (type Small (i64 n (small-p n)))"
+      "  (struct Pt (x Small)))"
+      "(import mc)"
+      "(import mm)"
+      "(import mp)"
+      "(import mq)"
+      "(import ms)"
+      "(import mz)"
+      "(def caller ((x mq/Even)) -> i64 x)"
+      "(type IsSymP (sym p (case p ((p) t) (t nil))))"
+      "(def use-sym ((x IsSymP)) -> sym x)"
+      "(data Box (Q v))"
+      "(type GoodQ (Box q (match q ((Q v) (> v 0)))))"
+      "(def use-box ((x GoodQ)) -> i64 (match x ((Q v) v)))"
+      "(struct R (v i64))"
+      "(type GoodR (i64 r (funcall (lambda ((a R)) -> bool (> (r-v a) 0)) (make-r r))))"
+      "(def use-r ((x GoodR)) -> i64 x)"
+      "(def nv ((n i64)) -> bool (fx= (fxmod n 2) 0))"
+      "(type EvenNv (i64 p (nv p)))"
+      "(struct S (a EvenNv))"
+      "(type NonEmptyStr (str s (> (len s) 0)))"
+      "(defstruct Rec ((n i64) (name NonEmptyStr)))"
+      "(def ok () -> (list i64)"
+      "  (list (mc/f (lambda ((n i64)) -> bool (> n 0)) 5) (mc/f2 10 5) (mc/g 10) (mm/k 4) (mp/mk 4) (caller 6)"
+      "    (ms/pt-x (ms/make-pt 5)) (use-box (Q 5)) (use-r 5) (s-a (s-with-a (make-s 2) 4)) (rec-n (make-rec 3 \"ab\"))"
+      "    (mz/mkz 4)))"
+      "(def ok-sym () -> sym (use-sym 'p))"
+      "(def bad-chk () -> i64 (mc/f (lambda ((n i64)) -> bool (> n 100)) 5))"
+      "(def bad-lim () -> i64 (mc/f2 3 5))"
+      "(def bad-macro () -> i64 (mm/k 3))"
+      "(def bad-priv () -> i64 (mp/mk 3))"
+      "(def bad-caller () -> i64 (caller 7))"
+      "(def bad-field () -> i64 (ms/pt-x (ms/make-pt 500)))"
+      "(def bad-sym () -> sym (use-sym 'x))"
+      "(def bad-box () -> i64 (use-box (Q 0)))"
+      "(def bad-r () -> i64 (use-r 0))"
+      "(def bad-nv () -> i64 (s-a (s-with-a (make-s 2) 5)))"
+      "(def bad-grouped () -> i64 (rec-n (make-rec 3 \"\")))"
+      "(def bad-top-base () -> i64 (mz/mkz -2))")
+    "\n"))
+
+;; Program B, compiled only: a module `lambda` return `(Alias pred)` and a refined lambda nested in an alias predicate,
+;; both lowered into always-on checks (alien-eval models neither form).
+(def- r57-src-b () -> str
+  (string-join
+    (list
+      "(module ml"
+      "  (export h)"
+      "  (def- even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))"
+      "  (def- small-p ((n i64)) -> bool (< n 100))"
+      "  (type Even (i64 n (even-p n)))"
+      "  (def h ((x i64)) -> i64 (funcall (lambda ((y i64)) -> (Even (small-p result)) y) x)))"
+      "(import ml)"
+      "(def even-q ((n i64)) -> bool (fx= (fxmod n 2) 0))"
+      "(type EvenLam (i64 p (progn (funcall (lambda ((a i64 (even-q a))) -> i64 a) p) t)))"
+      "(def lam-even ((v i64)) -> i64 (funcall (lambda ((x EvenLam)) -> i64 x) v))"
+      "(def ok () -> (list i64) (list (ml/h 4) (lam-even 4)))"
+      "(def bad-ret () -> i64 (ml/h 400))"
+      "(def bad-ret-odd () -> i64 (ml/h 3))"
+      "(def bad-inner () -> i64 (lam-even 3))")
+    "\n"))
+
+;; stdout plus stderr of one subprocess run.
+(def- r57-out ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; stdout plus stderr of one `./build/alien --file <path> <tier...> --run <fn>` build and run.
+(def- r57-run ((path str) (extra (list str)) (fn str)) -> str (!io !fs !exec)
+  (r57-out (append (list "./build/alien" "--file" path) (append extra (list "--run" fn)))))
+
+;; stdout plus stderr of one `./build/alien-eval --check-contracts --eval-file <path> --call <fn>` run.
+(def- r57-eval ((path str) (fn str)) -> str (!io !fs !exec)
+  (r57-out (list "./build/alien-eval" "--check-contracts" "--eval-file" path "--call" fn)))
+
+;; True when `needle` occurs in `hay`.
+(def- r57-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when `line` is one whole output line of `hay` (a value printed by `main`, not text inside a diagnostic).
+(def- r57-line-p ((hay str) (line str)) -> bool
+  (r57-has (cat "\n" hay) (cat "\n" (cat line "\n"))))
+
+;; True when entry `fn` of program `path` prints the value line `line` at this tier under `--check-contracts`.
+(def- r57-val-p ((path str) (tier (list str)) (fn str) (line str)) -> bool (!io !fs !exec)
+  (r57-line-p (r57-run path (append tier (list "--check-contracts")) fn) line))
+
+;; True when entry `fn` of program `path` prints `needle` at this tier under `--check-contracts`.
+(def- r57-cc-p ((path str) (tier (list str)) (fn str) (needle str)) -> bool (!io !fs !exec)
+  (r57-has (r57-run path (append tier (list "--check-contracts")) fn) needle))
+
+;; True when `qemu-aarch64` is on the host, so the AArch64 tier runs instead of a reported skip.
+(def- r57-qemu-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 >/dev/null 2>&1") "")) 0))
+
+;; Every program A contract at one compiled tier.
+(def- r57-tier-a ((pa str) (tier (list str))) -> (list bool) (!io !fs !exec)
+  (list (r57-val-p pa tier "ok" "(5 5 5 4 4 6 5 5 5 4 3 4)")
+    (r57-val-p pa tier "ok-sym" "p")
+    (r57-cc-p pa tier "bad-chk" "Contract violation: requires in mc/f")
+    (r57-cc-p pa tier "bad-lim" "Contract violation: requires in mc/f2")
+    (r57-cc-p pa tier "bad-macro" "Contract violation: requires in k0")
+    (r57-cc-p pa tier "bad-priv" "Contract violation: requires in mp/mk")
+    (r57-cc-p pa tier "bad-caller" "Contract violation: requires in caller")
+    (r57-cc-p pa tier "bad-field" "Contract violation: requires in ms/make-pt")
+    (r57-cc-p pa tier "bad-sym" "Contract violation: requires in use-sym")
+    (r57-cc-p pa tier "bad-box" "Contract violation: requires in use-box")
+    (r57-cc-p pa tier "bad-r" "Contract violation: requires in use-r")
+    (r57-cc-p pa tier "bad-nv" "Contract violation: requires in s-with-a")
+    (r57-cc-p pa tier "bad-grouped" "Contract violation: requires in make-rec")
+    (r57-cc-p pa tier "bad-top-base" "Contract violation: requires in mz/mkz")))
+
+;; Every program B check at one compiled tier: the satisfying run and the three always-on traps.
+(def- r57-tier-b ((pb str) (tier (list str))) -> (list bool) (!io !fs !exec)
+  (list (r57-val-p pb tier "ok" "(4 4)")
+    (r57-cc-p pb tier "bad-ret" "lambda return failed refinement check")
+    (r57-cc-p pb tier "bad-ret-odd" "lambda return failed refinement check")
+    (r57-cc-p pb tier "bad-inner" "lambda parameter a failed refinement check")))
+
+;; alien-eval `--check-contracts` on program A: the same values and the same violated contracts.
+(def- r57-eval-a ((pa str)) -> (list bool) (!io !fs !exec)
+  (list (r57-line-p (r57-eval pa "ok") "(5 5 5 4 4 6 5 5 5 4 3 4)")
+    (r57-line-p (r57-eval pa "ok-sym") "p")
+    (r57-has (r57-eval pa "bad-chk") "Contract violation (requires) in mc/f:")
+    (r57-has (r57-eval pa "bad-lim") "Contract violation (requires) in mc/f2:")
+    (r57-has (r57-eval pa "bad-macro") "Contract violation (requires) in k0:")
+    (r57-has (r57-eval pa "bad-priv") "Contract violation (requires) in mp/mk:")
+    (r57-has (r57-eval pa "bad-caller") "Contract violation (requires) in caller:")
+    (r57-has (r57-eval pa "bad-field") "Contract violation (requires) in ms/make-pt:")
+    (r57-has (r57-eval pa "bad-sym") "Contract violation (requires) in use-sym:")
+    (r57-has (r57-eval pa "bad-box") "Contract violation (requires) in use-box:")
+    (r57-has (r57-eval pa "bad-r") "Contract violation (requires) in use-r:")
+    (r57-has (r57-eval pa "bad-nv") "Contract violation (requires) in s-with-a:")
+    (r57-has (r57-eval pa "bad-grouped") "Contract violation (requires) in make-rec:")
+    (r57-has (r57-eval pa "bad-top-base") "Contract violation (requires) in mz/mkz: (mz/pos-p x)")))
+
+;; True when every element of a boolean list holds.
+(def- r57-all-p ((bs (list bool))) -> bool
+  (cond
+    ((null bs) t)
+    ((car bs) (r57-all-p (cdr bs)))
+    (t nil)))
+
+;; Program A and program B checks at every compiled tier of `tiers`, as one conjunction per program.
+(def- r57-tiers ((pa str) (pb str) (tiers (list (list str))) (oka bool) (okb bool)) -> (list bool) (!io !fs !exec)
+  (if (null tiers)
+    (list oka okb)
+    (r57-tiers pa pb (cdr tiers) (and oka (r57-all-p (r57-tier-a pa (car tiers))))
+      (and okb (r57-all-p (r57-tier-b pb (car tiers)))))))
+
+;; Writes both programs once, checks program A at -O1, -O2, GC64K and AArch64 (qemu) and in alien-eval, program B at
+;; every compiled tier, and that a build without `--check-contracts` keeps contracts off but the lambda guards on.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((stamp (str (sys-time-ns)))
+         (pa (cat "/tmp/alien_opus2_r57_live_a_" (cat stamp ".aln")))
+         (pb (cat "/tmp/alien_opus2_r57_live_b_" (cat stamp ".aln")))
+         (_wa (write-file pa (r57-src-a)))
+         (_wb (write-file pb (r57-src-b)))
+         (a64 (list "--target" "aarch64-linux" "-O2"))
+         (q (r57-qemu-p))
+         (_sk (if q t (print "[SKIP] opus2_r57_ref_live AArch64 tier: qemu-aarch64 not found")))
+         (tiers (if q (list nil (list "-O2") (list "--gc-size" "65536") a64)
+                  (list nil (list "-O2") (list "--gc-size" "65536"))))
+         (res (append (r57-tiers pa pb tiers t t)
+                (list (r57-all-p (r57-eval-a pa))
+                  (r57-line-p (r57-run pa nil "bad-chk") "5")
+                  (r57-has (r57-run pb nil "bad-inner") "lambda parameter a failed refinement check"))))
+         (_ra (xa-try (lambda () (sys-unlink pa))))
+         (_rb (xa-try (lambda () (sys-unlink pb)))))
+    res))
