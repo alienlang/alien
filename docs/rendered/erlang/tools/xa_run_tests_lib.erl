@@ -12,6 +12,8 @@
 % -spec xrt_fmt_check_bench_files() -> list(string()).
 xrt_fmt_check_bench_files() ->
     [
+        "bench/combust_cea/alien_arm.aln",
+        "bench/combust_cea/run.aln",
         "bench/turbo_cycle/alien_arm.aln",
         "bench/turbo_cycle/run.aln",
         "bench/ocean_wave/alien_arm.aln",
@@ -288,6 +290,9 @@ xrt_fmt_check_test_files_a() ->
         "tests/plasma_mhd_test.aln",
         "tests/plasma_mhd_edge_test.aln",
         "tests/plasma_mhd_review_test.aln",
+        "tests/combust_cea_test.aln",
+        "tests/combust_cea_edge_test.aln",
+        "tests/combust_cea_review_test.aln",
         "tests/semi_tcad_test.aln",
         "tests/semi_tcad_edge_test.aln",
         "tests/echem_battery_test.aln",
@@ -835,6 +840,7 @@ xrt_wave1_lib_jobs_b() ->
         pkg_job("lib-flight-dyn-test", ["flight_dyn"]),
         pkg_job("lib-vib-rotor-test", ["vib_rotor"]),
         pkg_job("lib-heat-transfer-test", ["heat_transfer"]),
+        pkg_job("lib-combust-cea-test", ["combust_cea"]),
         pkg_job("lib-semi-tcad-test", ["semi_tcad"]),
         pkg_job("lib-echem-battery-test", ["echem_battery"]),
         pkg_job("lib-sph-xpbd-test", ["sph_xpbd"]),

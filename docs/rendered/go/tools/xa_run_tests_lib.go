@@ -11,6 +11,8 @@ type XrtLibJobSpec = []any
 // Formatter manifest for benchmark sources, in the runner's original order.
 func xrtFmtCheckBenchFiles() []string {
 	return []any{
+		"bench/combust_cea/alien_arm.aln",
+		"bench/combust_cea/run.aln",
 		"bench/turbo_cycle/alien_arm.aln",
 		"bench/turbo_cycle/run.aln",
 		"bench/ocean_wave/alien_arm.aln",
@@ -287,6 +289,9 @@ func xrtFmtCheckTestFilesA() []any {
 		"tests/plasma_mhd_test.aln",
 		"tests/plasma_mhd_edge_test.aln",
 		"tests/plasma_mhd_review_test.aln",
+		"tests/combust_cea_test.aln",
+		"tests/combust_cea_edge_test.aln",
+		"tests/combust_cea_review_test.aln",
 		"tests/semi_tcad_test.aln",
 		"tests/semi_tcad_edge_test.aln",
 		"tests/echem_battery_test.aln",
@@ -839,6 +844,7 @@ func xrtWave1LibJobsB() []XrtLibJobSpec {
 		pkgJob("lib-flight-dyn-test", []any{"flight_dyn"}),
 		pkgJob("lib-vib-rotor-test", []any{"vib_rotor"}),
 		pkgJob("lib-heat-transfer-test", []any{"heat_transfer"}),
+		pkgJob("lib-combust-cea-test", []any{"combust_cea"}),
 		pkgJob("lib-semi-tcad-test", []any{"semi_tcad"}),
 		pkgJob("lib-echem-battery-test", []any{"echem_battery"}),
 		pkgJob("lib-sph-xpbd-test", []any{"sph_xpbd"}),

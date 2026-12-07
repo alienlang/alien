@@ -11,6 +11,7 @@
   ;; Formatter manifest for benchmark sources, in the runner's original order.
   (def xrt-fmt-check-bench-files () -> (list str)
     (list
+      "bench/combust_cea/alien_arm.aln" "bench/combust_cea/run.aln"
       "bench/turbo_cycle/alien_arm.aln" "bench/turbo_cycle/run.aln"
       "bench/ocean_wave/alien_arm.aln" "bench/ocean_wave/run.aln"
       "bench/flight_dyn/alien_arm.aln" "bench/flight_dyn/run.aln"
@@ -147,6 +148,7 @@
     "tests/optics_ray_test.aln"
     "tests/optics_ray_edge_test.aln" "tests/plasma_mhd_test.aln"
       "tests/plasma_mhd_edge_test.aln" "tests/plasma_mhd_review_test.aln"
+      "tests/combust_cea_test.aln" "tests/combust_cea_edge_test.aln" "tests/combust_cea_review_test.aln"
       "tests/semi_tcad_test.aln" "tests/semi_tcad_edge_test.aln"
       "tests/echem_battery_test.aln" "tests/echem_battery_edge_test.aln"
       "tests/echem_battery_review_test.aln" "tests/power_grid_test.aln"
@@ -437,6 +439,7 @@
       (pkg-job "lib-flight-dyn-test" (list "flight_dyn"))
       (pkg-job "lib-vib-rotor-test" (list "vib_rotor"))
       (pkg-job "lib-heat-transfer-test" (list "heat_transfer"))
+      (pkg-job "lib-combust-cea-test" (list "combust_cea"))
       (pkg-job "lib-semi-tcad-test" (list "semi_tcad"))
       (pkg-job "lib-echem-battery-test" (list "echem_battery"))
       (pkg-job "lib-sph-xpbd-test" (list "sph_xpbd"))

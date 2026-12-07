@@ -9,6 +9,8 @@ pub mod xa_run_tests_lib {
     /// Formatter manifest for benchmark sources, in the runner's original order.
     pub fn xrt_fmt_check_bench_files() -> Vec<String> {
         vec![
+            "bench/combust_cea/alien_arm.aln",
+            "bench/combust_cea/run.aln",
             "bench/turbo_cycle/alien_arm.aln",
             "bench/turbo_cycle/run.aln",
             "bench/ocean_wave/alien_arm.aln",
@@ -285,6 +287,9 @@ pub mod xa_run_tests_lib {
             "tests/plasma_mhd_test.aln",
             "tests/plasma_mhd_edge_test.aln",
             "tests/plasma_mhd_review_test.aln",
+            "tests/combust_cea_test.aln",
+            "tests/combust_cea_edge_test.aln",
+            "tests/combust_cea_review_test.aln",
             "tests/semi_tcad_test.aln",
             "tests/semi_tcad_edge_test.aln",
             "tests/echem_battery_test.aln",
@@ -835,6 +840,7 @@ pub mod xa_run_tests_lib {
             pkg_job("lib-flight-dyn-test", vec!["flight_dyn"]),
             pkg_job("lib-vib-rotor-test", vec!["vib_rotor"]),
             pkg_job("lib-heat-transfer-test", vec!["heat_transfer"]),
+            pkg_job("lib-combust-cea-test", vec!["combust_cea"]),
             pkg_job("lib-semi-tcad-test", vec!["semi_tcad"]),
             pkg_job("lib-echem-battery-test", vec!["echem_battery"]),
             pkg_job("lib-sph-xpbd-test", vec!["sph_xpbd"]),

@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_pkg_test.aln -- Test runner for the lib library package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|mat_constit] ...
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|mat_constit] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|combust_cea|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery|mat_constit] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_pkg_test.aln [all|combust_cea|semi_tcad|turbo_cycle|flight_dyn|proc_eng|vib_rotor|heat_transfer|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|ocean_wave|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|optics_ray|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery|mat_constit] ...
 ;;;   ocean_wave Finite-depth waves, spectra and pile loads; strict AIR-L, four-target parity and 51,200 edge trials.
+;;;   combust_cea Pure NASA-7 gas properties, adiabatic equilibrium, and checked input boundaries.
 ;;;   proc_eng Pure distillation, reactors, packed beds, RTD and hostile input validation.
 ;;;   semi_tcad Pure silicon band statistics, conservative drift-diffusion, and MOS C-V/IV.
 ;;;   echem_battery Pure kinetics and CV, equivalent circuit fits, and single-particle cell simulation.
@@ -3580,7 +3581,8 @@
 ;; Dispatches the selected physical modeling suites without expanding the section chain.
 (def- run-entry-physics ((repo str) (alien str) (tmp str) (section str) (all-p bool) (tally (pair i64 i64)))
   -> (pair i64 i64) (!io !fs !exec)
-  (let* ((semi (if (or all-p (equal section "semi_tcad")) (run-semi-tcad repo alien tmp tally) tally))
+  (let* ((combust (if (or all-p (equal section "combust_cea")) (run-combust-cea repo alien tmp tally) tally))
+         (semi (if (or all-p (equal section "semi_tcad")) (run-semi-tcad repo alien tmp combust) combust))
          (next (if (or all-p (equal section "flight_dyn")) (run-flight-dyn repo alien tmp semi) semi))
          (vib (if (or all-p (equal section "vib_rotor")) (run-vib-rotor repo alien tmp next) next)))
     (if (or all-p (equal section "turbo_cycle")) (run-turbo-cycle repo alien tmp vib) vib)))
@@ -6536,6 +6538,35 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "power grid 57,200 trials GC64K" "main" mark bounds))
       built)))
 
+;; Verifies strict builds, AIR-L, constructor privacy, exact transcript parity, and bounded edge cases.
+(def- run-combust-cea ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods '("combust_nasa" "combust_flame")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (timer (sh/find-gnu-time)) (shell (sh/which "sh")) (bin (sh/path-join tmp "combust-edge"))
+         (timed (and (stringp timer) (stringp shell)))
+         (argv (if timed (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 4194304 536870912 (if timed 65536 0) 30))
+         (mark "COMBUST_EDGE_OK trials=54400 valid=6400 rejected=48000 raises=0 nonfinite_ok=0")
+         (base (->> tally
+                 (run-catalog-count repo)
+                 (run-pdf-compiles repo alien tmp mods)
+                 (run-reject-check repo alien tmp "combust-limits-private.aln" "combust limits constructor is private"
+                   "(import combust_flame :as f) (def main () (f/make-combustlimits 24 96))" "not exported")
+                 (run-reject-check repo alien tmp "combust-species-private.aln" "combust species constructor is private"
+                   "(import combust_nasa :as n) (def main () (n/make-combustspecies 0))" "not exported")
+                 (transcript-parity repo alien tmp "combust_cea" "tests/combust_cea_test.aln")
+                 (transcript-parity repo alien tmp "combust_cea_review" "tests/combust_cea_review_test.aln")))
+         (checked (if (sh/exec-p ir) (run-pure-module-air repo alien tmp ir mods base)
+                    (progn (print "[SKIP] combust_cea AIR-L: alien-ir-verify not found") base)))
+         (built (run-marker-check repo "combust_cea strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/combust_cea_edge_test.aln" "--bin" bin) nil nil checked)))
+    (if timed nil (print "[SKIP] combust_cea edge RSS: GNU time or sh not found"))
+    (if (fx= (cdr built) (cdr checked))
+      (->> built
+        (run-peak-live-case argv "combust_cea edge -O2" "main" mark bounds)
+        (run-peak-live-case (append argv (list "--gc-size" "65536")) "combust_cea edge GC64K" "main" mark bounds))
+      built)))
+
 ;; Verifies strict compilation, raw constructor privacy, exact transcript parity and bounded validation.
 (def- run-semi-tcad ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((mods '("semi_band" "semi_dd" "semi_mos")) (ir (sh/path-join repo "build/alien-ir-verify"))
@@ -7435,7 +7466,7 @@
 
 ;; Valid CLI section names accepted by run_pkg_test.aln.
 (def valid-sections ()
-  (list "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "combust_cea" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
