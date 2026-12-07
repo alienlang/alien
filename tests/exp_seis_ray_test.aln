@@ -258,27 +258,36 @@
     ((r/Ok _v) nil)))
 
 ;; Steep sedimentary-basin Airy resonances require refined group-velocity bracketing (c/U > 30),
-;; while near-cutoff Rayleigh overtone corners must fail closed rather than emit biased slopes.
+;; while near-cutoff Rayleigh overtone corners must either pass the h vs h/2 gate accurately or fail closed.
 (def- steep-basin-group () -> Report
   (let* ((basin (packed 0.05 0.6 0.2 1.8 100.0 6.0 3.5 2.7))
          (clay (packed 0.03 0.4 0.1 1.6 100.0 6.0 3.5 2.7))
+         (sed2 (packed 0.02 0.5 0.15 1.7 0.05 1.2 0.5 1.9 100.0 6.0 3.5 2.7))
          (ext100 (packed 0.01 0.2 0.05 1.5 100.0 8.0 5.0 3.3))
          (l (ray/seis-default-limits))
          (cut-clay (unresolved-group? (dsp/seis-rayleigh-dispersion clay (packed 2.4848821999051034) 2 4096 l)))
-         (cut-ext (unresolved-group? (dsp/seis-rayleigh-dispersion ext100 (packed 3.747273096299645) 2 4096 l))))
+         (cut-ext (unresolved-group? (dsp/seis-rayleigh-dispersion ext100 (packed 3.747273096299645) 2 4096 l)))
+         (cut-sed2 (unresolved-group? (dsp/seis-rayleigh-dispersion sed2 (packed 2.8579720465606817) 2 4096 l))))
     (expect ((vb (dsp/seis-love-dispersion basin (packed 1.0) 0 256 l))
              (vc (dsp/seis-love-dispersion clay (packed 0.84) 0 512 l))
-             (vr (dsp/seis-rayleigh-dispersion clay (packed 0.84) 0 2048 l)))
+             (vr (dsp/seis-rayleigh-dispersion clay (packed 0.84) 0 2048 l))
+             (vs (dsp/seis-rayleigh-dispersion sed2 (packed 2.858239809491337) 2 4096 l))
+             (vm (dsp/seis-rayleigh-dispersion clay (packed 0.8346687406431652) 1 4096 l)))
       (join (report "basin Love Airy phase at 1 Hz" (abs (f64- (at vb 0) 1.390872462614237)) 1e-12)
         (join (report "basin Love Airy group at 1 Hz" (abs (f64- (at vb 1) 0.0454795867623286)) 3e-8)
           (join (report "clay Love Airy phase at 0.84 Hz" (abs (f64- (at vc 0) 0.7049289459045829)) 1e-12)
             (join (report "clay Love Airy group at 0.84 Hz" (abs (f64- (at vc 1) 0.0157638935526403)) 3e-8)
               (join (report "clay Rayleigh Airy phase at 0.84 Hz" (abs (f64- (at vr 0) 1.3145322963214741)) 1e-12)
                 (join (report "clay Rayleigh Airy group at 0.84 Hz" (abs (f64- (at vr 1) 0.0341988717285065)) 3e-8)
-                  (join (cons cut-clay (cat "clay Rayleigh mode 2 near-cutoff fails closed=" (str cut-clay) "\n"))
-                    (join (cons cut-ext (cat "ext100 Rayleigh mode 2 near-cutoff fails closed=" (str cut-ext) "\n"))
-                      (join (digest "basin Love Airy" vb)
-                        (join (digest "clay Love Airy" vc) (digest "clay Rayleigh Airy" vr))))))))))))))
+                  (join (report "sed2 Rayleigh mode 2 near-cutoff group" (abs (f64- (at vs 1) 0.44399290394248575)) 3e-8)
+                    (join (report "clay Rayleigh mode 1 near-cutoff group" (abs (f64- (at vm 1) 3.3049543017301382)) 3e-8)
+                      (join (cons cut-clay (cat "clay Rayleigh mode 2 near-cutoff fails closed=" (str cut-clay) "\n"))
+                        (join (cons cut-ext (cat "ext100 Rayleigh mode 2 near-cutoff fails closed=" (str cut-ext) "\n"))
+                          (join (cons cut-sed2 (cat "sed2 Rayleigh mode 2 near-cutoff fails closed=" (str cut-sed2) "\n"))
+                            (join (digest "basin Love Airy" vb)
+                              (join (digest "clay Love Airy" vc)
+                                (join (digest "clay Rayleigh Airy" vr)
+                                  (join (digest "sed2 near-cutoff" vs) (digest "clay m1 near-cutoff" vm)))))))))))))))))))
 
 ;; Run all checked oracles and emit the exact transcript only when all acceptance criteria pass.
 (def main () -> str
