@@ -1,0 +1,102 @@
+;;; Regressions for Black-Scholes values whose discounted legs overflow binary64 or whose far-tail terms underflow:
+;;; before the fix an indeterminate inf * 0 leg was clamped into a price of 0 and a subnormal Phi(z) times a huge
+;;; leg lost every digit, so each check below returned 0, a 4x error or a wrong implied volatility. Every expected
+;;; value comes from a 400-digit reference evaluation of the same closed form.
+(import result :as res)
+(import quant :as qt)
+(import quant_bs :as bs)
+(import quant_math :as qm)
+
+;; Fails with a labelled message unless ok holds.
+(def- want ((ok bool) (what str)) -> bool
+  (or ok (error (cat "regression: " what))))
+
+;; The Ok value of a scalar result, or a failure naming the Err.
+(def- okv ((r (res/Result f64 str)) (what str)) -> f64
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "regression: " what " returned Err: " e)))))
+
+;; True when the result is an Err.
+(def- err? ((r (res/Result f64 str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; |x - ref| <= tol * |ref| (NaN fails).
+(def- rel? ((x f64) (ref f64) (tol f64)) -> bool
+  (not (f64> (qm/abs-f (f64- x ref)) (f64* tol (qm/abs-f ref)))))
+
+;; One overflowed discounted leg: the out-of-the-money side still prices from its logarithm.
+(def check-overflow-leg () -> str
+  (progn
+    (want (rel? (okv (qt/bs-price 'call 1.0e8 10429005.624178413 1.7558767410850749 -700.0 -1.0e-300 1000.0) "call") 1.0e8 1.0e-12)
+          "call with K e^(-rT) overflowing is S, not 0")
+    (want (rel? (okv (qt/bs-price 'put 1.0 1.0 1.0e6 0.0 -0.3 2.0) "put") 1.0 1.0e-12)
+          "put with S e^(-qT) overflowing is K, not 0")
+    (want (rel? (bs/bs-value t 1.0e8 10429005.624178413 1.7558767410850749 -700.0 -1.0e-300 1000.0) 1.0e8 1.0e-12)
+          "bs-value agrees with bs-price")
+    "overflow-leg"))
+
+;; Both legs overflow: a finite price is computed and an overflowing price is an Err, never 0.
+(def check-overflow-both () -> str
+  (progn
+    (want (rel? (okv (qt/bs-price 'put 1.7976931348623157e308 1.797693134862314e308 0.25 50.0 -0.05 1.0e150) "put")
+                6.6993788234586922e302 1.0e-12)
+          "put with both legs overflowing")
+    (want (err? (qt/bs-price 'call 50.0 50.0 30.0 -50.0 -700.0 0.5)) "a price beyond binary64 is an Err")
+    "overflow-both"))
+
+;; sigma sqrt(T) overflowing to +inf gives the infinite-volatility limits S e^(-qT) and K e^(-rT).
+(def check-infinite-sd () -> str
+  (progn
+    (want (rel? (okv (qt/bs-price 'call 100.0 100.0 1.0e300 0.0 0.0 1.0e200) "call") 100.0 1.0e-14) "call limit")
+    (want (rel? (okv (qt/bs-price 'put 100.0 100.0 1.0e300 0.0 0.0 1.0e200) "put") 100.0 1.0e-14) "put limit")
+    "infinite-sd"))
+
+;; Far-tail terms below Phi(-37.5) are formed in log space instead of from a subnormal or zero Phi.
+(def check-deep-tail () -> str
+  (let ((p (okv (qt/bs-price 'put 1.0 1.0 0.5 3.747797408402292 -700.0 15.001357508000996) "put")))
+    (want (rel? (okv (qt/bs-price 'call 1.0e-8 4.1100206008649817e192 2.0 0.3 -0.3 7.7489421919593156) "call")
+                2.3036801626734506e-301 1.0e-11)
+          "deep out-of-the-money call is not 4.3x too large")
+    (want (rel? p 1.3695750165325682e-172 1.0e-11) "deep out-of-the-money put is not 0")
+    (want (match (qt/bs-greeks 'put 1.0 1.0 0.5 3.747797408402292 -700.0 15.001357508000996)
+            ((res/Ok g) (f64= (qt/bsgreeks-price g) p)) ((res/Err _) nil))
+          "bs-greeks price matches bs-price")
+    "deep-tail"))
+
+;; Implied volatility inverts the corrected far-tail price.
+(def check-deep-tail-iv () -> str
+  (progn
+    (want (rel? (okv (qt/bs-implied-vol 'call 1.0e-8 4.1100206008649817e192 2.0 0.3 -0.3 1.0e-300) "call")
+                7.7554862739239078795 1.0e-12)
+          "call implied volatility of a 1e-300 price")
+    (want (rel? (okv (qt/bs-implied-vol 'put 1.0 1.0 0.5 3.747797408402292 -700.0 1.3695750165325682e-172) "put")
+                15.001357508000996 1.0e-12)
+          "put implied volatility round trip")
+    "deep-tail-iv"))
+
+;; The geometric Asian forward and the knocked-in barrier vanilla share the corrected legs.
+(def check-asian-barrier () -> str
+  (progn
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 1.0e300 1.0e300 30.0 4.657942036197163 -1.0e-300 2.0 252) "asian")
+                1.4098769040984576e229 1.0e-12)
+          "Asian put with an overflowing forward")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 100.0 50.0 1.0e6 -1.0e-300 -0.05 0.5 1) "asian 1") 50.0 1.0e-12)
+          "one-fixing Asian put")
+    (want (rel? (okv (qt/bs-barrier-price 'call 'down-in 100.0 127.30855508682156 100.000000000001 1.0307657895827016 -700.0
+                       -0.48799669138063084 1.0e150) "barrier")
+                165.36918856954966986 1.0e-12)
+          "knocked-in barrier pays the vanilla")
+    "asian-barrier"))
+
+;; A lattice node whose spot overflows to +inf keeps its former value (logs that are not finite take the old path).
+(def check-lattice-node () -> str
+  (progn
+    (want (rel? (okv (qt/crr-price-bbsr 'put 'european 1.0e-8 1.6973465148551293e-8 0.25 -0.05 0.3 1000.0 10) "bbsr")
+                1.7186965057398995e-8 1.0e-12)
+          "BBSR put with overflowing lattice nodes")
+    "lattice-node"))
+
+;; Runs every check.
+(def main () -> str
+  (let ((ids (list (check-overflow-leg) (check-overflow-both) (check-infinite-sd) (check-deep-tail) (check-deep-tail-iv)
+                   (check-asian-barrier) (check-lattice-node))))
+    (cat "QUANT_R111_OK checks=" (str (length ids)) " ALL_TESTS_PASSED")))
