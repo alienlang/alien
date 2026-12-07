@@ -6454,8 +6454,10 @@ def xa_acr_upb_zc_write_routines():
                                 sym("or"),
                                 [sym("=="), sym("rc"), -1000],
                                 [sym("=="), sym("rc"), -11],
+                                [sym("=="), sym("rc"), -12],
                                 [sym("=="), sym("rc"), -22],
-                                [sym("=="), sym("rc"), -95]
+                                [sym("=="), sym("rc"), -95],
+                                [sym("=="), sym("rc"), -105]
                             ],
                             [
                                 sym("progn"),

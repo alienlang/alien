@@ -1648,7 +1648,9 @@ function xaAcrReactorRtDepSigs(sigs) {
   const __th_27 = xaSbPut("rt_acr_signal_sleeping_peer", null, __th_26);
   const __th_28 = xaSbPut("rt_acr_wake_batch_on_worker", ["i64"], __th_27);
   const __th_29 = xaSbPut("rt_acr_dio_stat_fd", ["i64"], __th_28);
-  return xaSbPut("rt_acr_dio_detach_cstr", ["i64", "i64"], __th_29);
+  const __th_30 = xaSbPut("rt_acr_dio_detach_cstr", ["i64", "i64"], __th_29);
+  const __th_31 = xaSbPut("rt_acr_pagesz", ["i64"], __th_30);
+  return xaSbPut("rt_acr_madvise", ["i64"], __th_31);
 }
 
 /**
