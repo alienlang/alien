@@ -741,7 +741,7 @@
   (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
     (cond
       ((and (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
-       (let ((cl (string-find line "-->" (fx+ i 4))))
+       (let ((cl (string-find line "-->" (fx+ i 2))))
          (if (fx>= cl 0) (fx+ cl 3) -1)))
       ((and (or (fx= i 0) (not (sdh-ident-byte-p (byte line (fx- i 1)))))
             (fx< (fx+ i 1) n))
@@ -821,7 +821,7 @@
                      (sub line i (sdh-scan-ident-end line (fx+ num-pos 1) n)))
                     ((and had-sep
                           (fx= kw-len 4)
-                          (or (fx= d0 84) (fx= d0 116))
+                          (or (fx= d0 84) (fx= d0 116) (fx= d0 82) (fx= d0 114))
                           (fx< (fx+ num-pos 1) n)
                           (let ((d1 (byte line (fx+ num-pos 1))))
                             (and (fx>= d1 48) (fx<= d1 57))))
@@ -835,7 +835,7 @@
       (let ((b (byte line i)))
         (cond
           ((and (fx= b 92) (fx< (fx+ i 1) n)
-                (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
+                (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96) (fx= nx 60))))
            (sdh-line-sprint-label-loop line (fx+ i 2) n))
           ((fx= b 96)
            (let* ((end-run (sdh-skip-byte-run line i n 96))
@@ -869,8 +869,63 @@
       (sdh-line-sprint-label-loop line 0 (len line))
       nil))
 
+  ;; Checks whether line[j..end) consists solely of ASCII space bytes (excluding tabs and text).
+  (def- sdh-spaces-only-p ((line str) (j i64) (end i64)) -> bool
+    (cond
+      ((fx>= j end) t)
+      ((fx= (byte line j) 32) (sdh-spaces-only-p line (fx+ j 1) end))
+      (t nil)))
+
+  ;; Returns t when "<!--" at i may open a CommonMark type-2 multi-line HTML comment block (0 to 3 leading spaces only).
+  (def- sdh-block-comment-open-p ((line str) (i i64)) -> bool
+    (and (fx<= i 3) (sdh-spaces-only-p line 0 i)))
+
+  ;; Scans line[i..n) outside inline code spans to strip HTML comments across line boundaries, returning #(visible-text next-in-comment).
+  (def- sdh-strip-html-comments-loop ((line str) (i i64) (n i64) (in-comm bool) (acc (list str))) -> (vec any)
+    (cond
+      ((fx>= i n) (vec (bytes-concat (reverse acc)) in-comm))
+      (in-comm
+       (let ((cl (string-find line "-->" i)))
+         (if (fx< cl 0)
+           (vec (bytes-concat (reverse acc)) t)
+           (sdh-strip-html-comments-loop line (fx+ cl 3) n nil acc))))
+      (t
+       (let ((b (byte line i)))
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n)
+                 (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96) (fx= nx 60))))
+            (sdh-strip-html-comments-loop line (fx+ i 2) n nil (cons (sub line i (fx+ i 2)) acc)))
+           ((fx= b 96)
+            (let* ((end-run (sdh-skip-byte-run line i n 96))
+                   (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i)))
+                   (nxt (if (fx>= close-bt 0) close-bt end-run)))
+              (sdh-strip-html-comments-loop line nxt n nil (cons (sub line i nxt) acc))))
+           ((and (fx= b 60) (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
+            (let ((cl (string-find line "-->" (fx+ i 2))))
+              (cond
+                ((fx>= cl 0)
+                 (sdh-strip-html-comments-loop line (fx+ cl 3) n nil (cons " " acc)))
+                ((sdh-block-comment-open-p line i)
+                 (vec (bytes-concat (reverse acc)) t))
+                (t
+                 (sdh-strip-html-comments-loop line (fx+ i 4) n nil (cons "<!--" acc))))))
+           (t
+            (let ((next-lt (bytes-find-byte line (fx+ i 1) 60))
+                  (next-bt (bytes-find-byte line (fx+ i 1) 96))
+                  (next-bs (bytes-find-byte line (fx+ i 1) 92)))
+              (let* ((j1 (if (and (fx>= next-lt 0) (fx< next-lt n)) next-lt n))
+                     (j2 (if (and (fx>= next-bt 0) (fx< next-bt j1)) next-bt j1))
+                     (j3 (if (and (fx>= next-bs 0) (fx< next-bs j2)) next-bs j2)))
+                (sdh-strip-html-comments-loop line j3 n nil (cons (sub line i j3) acc))))))))))
+
+  ;; Strips single-line and multi-line HTML comments from one non-fence line, returning #(visible-text next-in-comment).
+  (def- sdh-strip-html-comments ((line str) (in-comm bool)) -> (vec any)
+    (if (and (not in-comm) (fx< (string-find line "<!--" 0) 0))
+      (vec line nil)
+      (sdh-strip-html-comments-loop line 0 (len line) in-comm nil)))
+
   ;; Runs prose em-dash, README table/timeless, BENCH marker pairing, OSS IP, and pre-migration path guards over one Markdown file's lines.
-  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state bench-open
+  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool) bench-open
                                  (bench-seen (map str i64)) (ip-toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
       (let ((ef (if (null bench-open)
@@ -880,10 +935,13 @@
                         errs-rev))))
         (reverse ef))
       (let* ((line (car lines))
-             (fr (sdh-step-fence line fence-state))
+             (fr (if in-comm (vec nil fence-state nil) (sdh-step-fence line fence-state)))
              (in-fence (at fr 0))
              (next-fence (at fr 1))
              (in-shell (at fr 2))
+             (cr (if (not in-fence) (sdh-strip-html-comments line in-comm) (vec line in-comm)))
+             (vis-line (at cr 0))
+             (next-comm (at cr 1))
              (e1 (if (and (not in-fence) (sdh-line-has-prose-mdash-p line))
                    (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) outside empty table cell")
                          errs-rev)
@@ -893,7 +951,7 @@
                          e1)
                    e1))
              (e2b (if (and (not in-fence) (equal doc-rel "README.md"))
-                    (let ((lbl (sdh-line-sprint-label line)))
+                    (let ((lbl (sdh-line-sprint-label vis-line)))
                       (if (null lbl)
                         e2
                         (cons (cat "[README-TIMELESS] " doc-rel ":" (str ln)
@@ -910,11 +968,11 @@
              (e4 (if (or (not in-fence) in-shell)
                    (sdh-check-stale-paths doc-rel ln line e3)
                    e3)))
-        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-bench next-seen ip-toks e4))))
+        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm next-bench next-seen ip-toks e4))))
 
   ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
   (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
-    (sdh-check-md-lines-loop doc-rel lines 1 nil nil (map) (append (sdh-md-ip-tokens) extra-toks) nil))
+    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil (map) (append (sdh-md-ip-tokens) extra-toks) nil))
 
   ;; Pure entry point auditing one Markdown document for prose em dashes, generic internal tokens, and stale paths.
   (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)
