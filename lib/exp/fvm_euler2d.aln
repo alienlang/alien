@@ -1,0 +1,264 @@
+;;; Unsplit finite-volume Euler and hydrostatic shallow water on rectangular Cartesian grids.
+
+(module exp.fvm_euler2d
+  (export FvmEvolution2 fvmevolution2-cells fvmevolution2-time fvmevolution2-steps
+          fvm-euler2d-init fvm-euler2d-run fvm-shallow2d-run)
+  (import result :as r)
+  (import exp.fvm_riemann :as f)
+  (import exp.fvm_euler1d :as one)
+
+  ;; Report the accepted physical time and step count, not the originally requested budget.
+  (struct FvmEvolution2 (cells f64-vec) (time f64) (steps int))
+
+  ;; Internal, validated geometry and physics. Only water mode uses the bed buffer.
+  (struct Grid (nx i64) (ny i64) (stride i64) (bcx sym) (bcy sym) (limiter sym)
+    (coef f64) (water bool) (bed f64-vec))
+
+  ;; Decode ideal-gas pressures or wet shallow-water primitives from contiguous conserved cells.
+  (def- primitive ((a Grid) (d f64) (mx f64) (my f64) (e f64)) -> (values bool f64 f64 f64)
+    (if (and (f/fvm-ge d 1e-101) (f/fvm-le d 1e101) (f/fvm-finite? mx) (f/fvm-finite? my) (f/fvm-finite? e))
+      (let* ((u (f64/ mx d)) (v (f64/ my d))
+             (p (if (grid-water a) d
+                  (f64* (f64- (grid-coef a) 1.0) (f64- e (f64* 0.5 (f64+ (f64* u mx) (f64* v my))))))))
+        (values (f/fvm-gas? d u v p) u v p)) (values nil 0.0 0.0 0.0)))
+
+  ;; The lane count is validated by the grid constructor before any call here.
+  (def- store ((q !f64-vec) (k i64) (n i64) (d f64) (mx f64) (my f64) (e f64)) -> !f64-vec
+    (let* (((qd !f64-vec) (f64-vec-set q k d)) ((qx !f64-vec) (f64-vec-set qd (fx+ k 1) mx))
+           ((qy !f64-vec) (f64-vec-set qx (fx+ k 2) my)))
+      (if (fx= n 3) qy (f64-vec-set qy (fx+ k 3) e))))
+
+  ;; Convert Euler input primitives, rejecting a conserved round trip that would lose pressure.
+  (def- initialize ((q f64-vec) (a Grid) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len q)) (r/Ok out)
+      (let ((d (f64-vec-ref q i)) (u (f64-vec-ref q (fx+ i 1))) (v (f64-vec-ref q (fx+ i 2))) (p (f64-vec-ref q (fx+ i 3))))
+        (if (f/fvm-gas? d u v p)
+          (let* ((mx (f64* d u)) (my (f64* d v))
+                 (e (f64+ (f64/ p (f64- (grid-coef a) 1.0)) (f64* 0.5 (f64+ (f64* u mx) (f64* v my))))))
+            (bind (ok u0 v0 p0) (primitive a d mx my e)
+              (if ok (initialize q a (fx+ i 4) (store out i 4 d mx my e))
+                (r/Err "fvm2: initial state loses pressure in conserved variables"))))
+          (r/Err "fvm2: invalid primitive initial state")))))
+
+  ;; Require at least four cells on both axes and enough space for every packed field.
+  (def- (shape? pol) ((q f64-vec) (nx int) (ny int) (stride i64) (lim pol)) -> bool
+    (and (fixnump nx) (fixnump ny) (fx>= ny 4) (f/fvm-shape? nx ny stride lim)
+         (fx= (len q) (fx* stride (fx* nx ny)))))
+
+  ;; Initialize a packed (density, u, v, pressure) Euler grid in conserved coordinates.
+  (def (fvm-euler2d-init pol) ((q f64-vec) (nx int) (ny int) (g f64) (lim pol)) -> (r/Result f64-vec str)
+    (if (and (shape? q nx ny 4 lim) (f/fvm-gamma? g))
+      (initialize q (make-grid 0 0 4 'outflow 'outflow 'minmod g nil (f64-vec-make 0 0.0)) 0 (f64-vec-make (len q) 0.0))
+      (r/Err "fvm2: invalid shape, limit or gamma")))
+
+  ;; Load the optional energy lane without touching the next cell in a three-lane grid.
+  (def- e-lane ((q f64-vec) (a Grid) (k i64)) -> f64
+    (if (grid-water a) 0.0 (f64-vec-ref q (fx+ k 3))))
+
+  ;; Map an internal stencil to a signed cell index; -(i+1) denotes reflection.
+  (def- ghost ((i i64) (n i64) (bc sym)) -> i64
+    (cond ((fx< i 0) (cond ((eq bc 'periodic) (fx+ i n)) ((eq bc 'reflective) i) (t 0)))
+      ((fx>= i n) (cond ((eq bc 'periodic) (fx- i n)) ((eq bc 'reflective) (fx- i (fx* 2 n))) (t (fx- n 1))))
+      (t i)))
+
+  ;; Earlier validation covers every input cell; decode without rescanning its physical bounds at each face.
+  (def- sample ((q f64-vec) (a Grid) (i i64) (j i64) (vert bool)) -> (values f64 f64 f64 f64 f64)
+    (let* ((w (grid-nx a)) (n (if vert (grid-ny a) w)) (bc (if vert (grid-bcy a) (grid-bcx a)))
+           (b (ghost i n bc)) (flip (fx< b 0)) (m (if flip (fx- -1 b) b))
+           (idx (if vert (fx+ j (fx* m w)) (fx+ m (fx* j w)))) (k (fx* (grid-stride a) idx))
+           (d (f64-vec-ref q k)) (mx (f64-vec-ref q (fx+ k 1))) (my (f64-vec-ref q (fx+ k 2)))
+           (u (f64/ mx d)) (v (f64/ my d)) (vn (if vert v u)) (vt (if vert u v))
+           (normal (if flip (f64* -1.0 vn) vn)))
+      (if (grid-water a)
+        (let ((bed (f64-vec-ref (grid-bed a) idx))) (values d normal vt (f64+ d bed) bed))
+        (values d normal vt
+          (f64* (f64- (grid-coef a) 1.0) (f64- (f64-vec-ref q (fx+ k 3)) (f64* 0.5 (f64+ (f64* u mx) (f64* v my))))) 0.0))))
+
+  ;; Use the same limiter on both sides of a face so mirror symmetries remain exact.
+  (def- extrapolate ((l f64) (c f64) (r0 f64) (s f64) (lim sym)) -> f64
+    (f64+ c (f64* s (one/fvm-tvd-slope (f64- c l) (f64- r0 c) lim))))
+
+  ;; MUSCL reconstruction is in primitives for Euler and free-surface elevation for water.
+  (def- trace ((q f64-vec) (a Grid) (i i64) (j i64) (vert bool) (s f64)) -> (values f64 f64 f64 f64 f64)
+    (bind (dl ul vl pl bl) (sample q a (fx- i 1) j vert)
+      (bind (d u v p bed) (sample q a i j vert)
+        (bind (dr ur vr pr br) (sample q a (fx+ i 1) j vert)
+          (let* ((lim (grid-limiter a)) (pn (extrapolate pl p pr s lim)) (un (extrapolate ul u ur s lim))
+                 (vn (extrapolate vl v vr s lim))
+                 (dn (if (grid-water a) (f64+ d (f64- pn p)) (extrapolate dl d dr s lim))))
+            (if (f/fvm-gas? dn un vn (if (grid-water a) dn pn)) (values dn un vn pn bed)
+              (values d u v p bed)))))))
+
+  ;; Hydrostatic pressure in the same operation order for flux and source terms.
+  (def- hydro ((g f64) (h f64)) -> f64 (f64* (f64* (f64* 0.5 g) h) h))
+
+  ;; Compute a physical shallow-water normal flux, including the exactly dry state.
+  (def- wet-flux ((g f64) (h f64) (un f64) (ut f64)) -> (values f64 f64 f64)
+    (let ((j (f64* h un))) (values j (f64+ (f64* j un) (hydro g h)) (f64* j ut))))
+
+  ;; HLL scalar flux; avoid the product of both wave speeds in the numerator.
+  (def- hll-lane ((a f64) (b f64) (c f64) (ql f64) (qr f64) (fl f64) (fr f64)) -> f64
+    (f64+ (f64+ (f64* a fl) (f64* b fr)) (f64* c (f64- qr ql))))
+
+  ;; Use HLL acoustic bounds (including dry fronts) and HLLC upwinding for the tangential contact.
+  (def- water-flux ((g f64) (hl f64) (ul f64) (vl f64) (hr f64) (ur f64) (vr f64)) -> (values f64 f64 f64)
+    (cond ((and (f64= hl hr) (f64= ul ur)) (wet-flux g hl ul (if (f/fvm-ge ul 0.0) vl vr)))
+      (t (let* ((cl (f64sqrt (f64* g hl))) (cr (f64sqrt (f64* g hr)))
+                (sl (if (f64= hl 0.0) (f64- ur (f64* 2.0 cr)) (f/fvm-min (f64- ul cl) (f64- ur cr))))
+                (sr (if (f64= hr 0.0) (f64+ ul (f64* 2.0 cl)) (f/fvm-max (f64+ ul cl) (f64+ ur cr)))))
+           (cond ((f/fvm-ge sl 0.0) (wet-flux g hl ul vl)) ((f/fvm-le sr 0.0) (wet-flux g hr ur vr))
+             (t (let* ((a (f64/ sr (f64- sr sl))) (b (f64/ (f64- 0.0 sl) (f64- sr sl))) (c (f64* sl a)))
+                  (bind (ml nl tl) (wet-flux g hl ul vl)
+                    (bind (mr nr tr) (wet-flux g hr ur vr)
+                      (let ((m (hll-lane a b c hl hr ml mr)))
+                        (values m (hll-lane a b c ml mr nl nr) (f64* m (if (f/fvm-ge m 0.0) vl vr)))))))))))))
+
+  ;; Subtract the pressure of the trimmed column before restoring the local pressure.
+  ;; At lake-at-rest the resulting two momentum fluxes are exactly their own hydrostatic pressures.
+  (def- water-face ((g f64) (dl f64) (ul f64) (vl f64) (pl f64) (bl f64)
+                    (dr f64) (ur f64) (vr f64) (pr f64) (br f64)) -> (values bool f64 f64 f64 f64 f64)
+    (let* ((bed (f/fvm-max bl br)) (hl (if (f64= bl bed) dl (f/fvm-max 0.0 (f64- pl bed))))
+           (hr (if (f64= br bed) dr (f/fvm-max 0.0 (f64- pr bed)))))
+      (bind (m n tr) (water-flux g hl (if (f64> hl 0.0) ul 0.0) vl hr (if (f64> hr 0.0) ur 0.0) vr)
+        (let ((l (f64+ (f64- n (hydro g hl)) (hydro g dl))) (r0 (f64+ (f64- n (hydro g hr)) (hydro g dr))))
+          (values (and (f/fvm-finite? m) (f/fvm-finite? tr) (f/fvm-finite? l) (f/fvm-finite? r0)) m l r0 tr 0.0)))))
+
+  ;; Compute an oriented face once per sweep, with distinct bed corrections for each water column.
+  (def- face ((q f64-vec) (a Grid) (i i64) (j i64) (vert bool)) -> (values bool f64 f64 f64 f64 f64)
+    (let* ((n (if vert (grid-ny a) (grid-nx a))) (bc (if vert (grid-bcy a) (grid-bcx a)))
+           (k (if (and (fx= i n) (eq bc 'periodic)) 0 i)))
+      (bind (dl ul vl pl bl) (trace q a (fx- k 1) j vert 0.5)
+        (bind (dr ur vr pr br) (trace q a k j vert -0.5)
+          (if (grid-water a) (water-face (grid-coef a) dl ul vl pl bl dr ur vr pr br)
+            (bind (ok m n0 tr e) (f/fvm-normal-flux dl ul vl pl dr ur vr pr (grid-coef a))
+              (values ok m n0 n0 tr e)))))))
+
+  ;; Conservative RK stage in fixed x-then-y arithmetic order.
+  (def- update ((base f64-vec) (q f64-vec) (k i64) (x f64) (y f64) (rx f64) (ry f64) (w f64)) -> f64
+    (let ((next (f64+ (f64-vec-ref q k) (f64+ (f64* rx x) (f64* ry y)))))
+      (if (f64= w 1.0) next
+        (let ((q0 (f64-vec-ref base k))) (f64+ q0 (f64* w (f64- next q0)))))))
+
+  ;; Update a row using a single x-face evaluation shared by its two neighboring cells.
+  (def- row ((base f64-vec) (q f64-vec) (a Grid) (x i64) (y i64) (k i64) (o i64)
+             (rx f64) (ry f64) (w f64) (m f64) (j f64) (tr f64) (e f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= x (grid-nx a)) out
+      (bind (okx mr jr jl trr er) (face q a (fx+ x 1) y nil)
+        (bind (okb mb jb js tb eb) (face q a y x t)
+          (bind (okt mt jt jn tt et) (face q a (fx+ y 1) x t)
+            (let* ((s (grid-stride a))
+                   (d (update base q k (f64- m mr) (f64- mb mt) rx ry w))
+                   (qx (update base q (fx+ k 1) (f64- j jr) (f64- tb tt) rx ry w))
+                   (qy (update base q (fx+ k 2) (f64- tr trr) (f64- js jt) rx ry w))
+                   (en (if (grid-water a) 0.0 (update base q (fx+ k 3) (f64- e er) (f64- eb et) rx ry w))))
+              (bind (good u0 v0 p0) (primitive a d qx qy en)
+                (if (and okx okb okt good)
+                  (row base q a (fx+ x 1) y (fx+ k s) (fx+ o s) rx ry w mr jl trr er (store out o s d qx qy en))
+                  (f64-vec-make 0 0.0)))))))))
+
+  ;; Process an ordered strip of rows using a caller-owned contiguous output slice.
+  (def- strip ((base f64-vec) (q f64-vec) (a Grid) (y i64) (end i64) (o i64)
+               (rx f64) (ry f64) (w f64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= y end) (r/Ok out)
+      (let ((width (fx* (grid-nx a) (grid-stride a))))
+        (bind (ok m jl jr tr e) (face q a 0 y nil)
+          (if (not ok) (r/Err "fvm2: nonfinite boundary flux")
+            (let (((next !f64-vec) (row base q a 0 y (fx* y width) o rx ry w m jr tr e out)))
+              (if (fx= (len next) 0) (r/Err "fvm2: stage lost positivity or representable flux")
+                (strip base q a (fx+ y 1) end (fx+ o width) rx ry w next))))))))
+
+  ;; Give each pmap worker a nonempty row interval, up to the selected number of bands.
+  (def- jobs ((i i64) (n i64) (h i64) (x (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx< i 0) (apply vec x)
+      (jobs (fx- i 1) n h (cons (cons (fx/ (fx* i h) n) (fx/ (fx* (fx+ i 1) h) n)) x))))
+
+  ;; Copy the packed buffer in storage order, without changing the values produced by each worker.
+  (def- copy ((src f64-vec) (out !f64-vec) (i i64) (k i64)) -> !f64-vec
+    (if (fx= i (len src)) out
+      (copy src (f64-vec-set out k (f64-vec-ref src i)) (fx+ i 1) (fx+ k 1))))
+
+  ;; All workers must succeed before a stage can become visible.
+  (def- join ((parts (vec (r/Result f64-vec str))) (i i64) (k i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len parts)) (r/Ok out)
+      (match (at parts i)
+        ((r/Err e) (r/Err e)) ((r/Ok v) (join parts (fx+ i 1) (fx+ k (len v)) (copy v out 0 k))))))
+
+  ;; For a serial or parallel stage, execute exactly the same row kernel.
+  (def- stage ((base f64-vec) (q f64-vec) (a Grid) (rx f64) (ry f64) (w f64) (n i64)) -> (r/Result f64-vec str)
+    (if (fx= n 1)
+      (strip base q a 0 (grid-ny a) 0 rx ry w (f64-vec-make (len q) 0.0))
+      (let* ((spans (jobs (fx- n 1) n (grid-ny a) nil)) (width (fx* (grid-nx a) (grid-stride a)))
+             (parts (pmap-vec (lambda ((p (pair i64 i64))) -> (r/Result f64-vec str)
+                                (strip base q a (car p) (cdr p) 0 rx ry w
+                                  (f64-vec-make (fx* width (fx- (cdr p) (car p))) 0.0))) spans)))
+        (join parts 0 0 (f64-vec-make (len q) 0.0)))))
+
+  ;; Use the SSP convex combinations for the requested temporal order.
+  (def- step ((q f64-vec) (a Grid) (rx f64) (ry f64) (rk i64) (n i64)) -> (r/Result f64-vec str)
+    (match (stage q q a rx ry 1.0 n)
+      ((r/Err e) (r/Err e))
+      ((r/Ok first) (if (fx= rk 2) (stage q first a rx ry 0.5 n)
+                      (match (stage q first a rx ry 0.25 n)
+                        ((r/Err e) (r/Err e)) ((r/Ok second) (stage q second a rx ry 0.6666666666666666 n)))))))
+
+  ;; The unsplit CFL uses the sum of directional local spectral radii divided by spacings.
+  (def- speed ((q f64-vec) (a Grid) (dx f64) (dy f64) (i i64) (hi f64)) -> f64
+    (if (fx= i (len q)) hi
+      (let ((d (f64-vec-ref q i)) (g (grid-coef a)))
+        (bind (ok u v p) (primitive a d (f64-vec-ref q (fx+ i 1)) (f64-vec-ref q (fx+ i 2)) (e-lane q a i))
+          (if ok
+            (let* ((c (f64sqrt (f64* g (if (grid-water a) d (f64/ p d)))))
+                   (sx (f64/ (f64+ (f/fvm-abs u) c) dx)) (sy (f64/ (f64+ (f/fvm-abs v) c) dy)))
+              (speed q a dx dy (fx+ i (grid-stride a)) (f/fvm-max hi (f64+ sx sy)))) -1.0)))))
+
+  ;; Refuse invalid bathymetry before any stage allocations, even for zero requested steps.
+  (def- bed-ok? ((b f64-vec) (i i64)) -> bool
+    (or (fx= i (len b)) (and (f/fvm-le (f/fvm-abs (f64-vec-ref b i)) 1e101) (bed-ok? b (fx+ i 1)))))
+
+  ;; Retry the entire stage, not a subset of cells, when a high-order update loses positivity.
+  (def- retry ((q f64-vec) (a Grid) (dx f64) (dy f64) (dt f64) (rk i64) (n i64) (left i64))
+      -> (values (r/Result f64-vec str) f64)
+    (if (or (fx= left 0) (not (f64> dt 0.0))) (values (r/Err "fvm2: positivity retries exhausted") 0.0)
+      (match (step q a (f64/ dt dx) (f64/ dt dy) rk n)
+        ((r/Ok next) (values (r/Ok next) dt))
+        ((r/Err _) (retry q a dx dy (f64* 0.5 dt) rk n (fx- left 1))))))
+
+  ;; Advance until the first of the requested step or physical time ceilings.
+  (def- march ((q f64-vec) (a Grid) (dx f64) (dy f64) (cfl f64) (rk i64) (n i64)
+               (i i64) (limit i64) (time f64) (end f64)) -> (r/Result FvmEvolution2 str)
+    (let ((rate (speed q a dx dy 0 0.0)))
+      (cond ((not (and (f64> rate 0.0) (f/fvm-finite? rate))) (r/Err "fvm2: inadmissible conserved state or CFL rate"))
+        ((or (fx= i limit) (f/fvm-ge time end)) (r/Ok (make-fvmevolution2 q time i)))
+        (t (let* ((remain (f64- end time)) (dt (f/fvm-min remain (f64/ cfl rate))))
+             (bind (out used) (retry q a dx dy dt rk n 17)
+               (match out
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok next) (let ((now (if (f64= used remain) end (f64+ time used))))
+                                (if (f64> now time) (march next a dx dy cfl rk n (fx+ i 1) limit now end)
+                                  (r/Err "fvm2: timestep cannot advance time")))))))))))
+
+  ;; Validate every numerical control before work; wide control integers cannot reach fixnum operations.
+  (def- (controls? pol) ((dx f64) (dy f64) (cfl f64) (bx sym) (by sym) (s sym) (rk int) (bands int)
+                    (steps int) (end f64) (lim pol)) -> bool
+    (and (fixnump steps) (f/fvm-steps? steps lim) (fixnump rk) (or (fx= rk 2) (fx= rk 3))
+         (fixnump bands) (fx>= bands 1) (fx<= bands 8) (f/fvm-boundary? bx) (f/fvm-boundary? by) (f/fvm-limit? s)
+         (f/fvm-ge dx 1e-101) (f/fvm-le dx 1e101) (f/fvm-ge dy 1e-101) (f/fvm-le dy 1e101) (f64> cfl 0.0) (f64< cfl 1.0)
+         (f/fvm-finite? end) (f/fvm-ge end 0.0)))
+
+  ;; Evolve packed (density, x-momentum, y-momentum, energy) on a rectangular Euler grid.
+  (def (fvm-euler2d-run pol) ((q f64-vec) (nx int) (ny int) (dx f64) (dy f64) (g f64) (cfl f64) (bx sym) (by sym)
+                        (limiter sym) (rk int) (bands int) (steps int) (end f64) (lim pol)) -> (r/Result FvmEvolution2 str)
+    (if (and (fixnump nx) (fixnump ny) (shape? q nx ny 4 lim) (f/fvm-gamma? g)
+             (controls? dx dy cfl bx by limiter rk bands steps end lim) (fixnump rk) (fixnump bands) (fixnump steps))
+      (march q (make-grid nx ny 4 bx by limiter g nil (f64-vec-make 0 0.0)) dx dy cfl rk (if (fx< bands ny) bands ny) 0 steps 0.0 end)
+      (r/Err "fvm2: invalid Euler grid or controls")))
+
+  ;; Evolve packed (depth, x-discharge, y-discharge) with piecewise-constant bed elevation and HLL.
+  (def (fvm-shallow2d-run pol) ((q f64-vec) (bed f64-vec) (nx int) (ny int) (dx f64) (dy f64) (g f64) (cfl f64)
+                          (bx sym) (by sym) (limiter sym) (rk int) (bands int) (steps int) (end f64) (lim pol))
+      -> (r/Result FvmEvolution2 str)
+    (if (and (fixnump nx) (fixnump ny) (shape? q nx ny 3 lim) (f/fvm-ge g 1e-101) (f/fvm-le g 1e101)
+             (controls? dx dy cfl bx by limiter rk bands steps end lim) (fixnump rk) (fixnump bands) (fixnump steps)
+             (fx= (len bed) (fx* nx ny)) (bed-ok? bed 0))
+      (march q (make-grid nx ny 3 bx by limiter g t bed) dx dy cfl rk (if (fx< bands ny) bands ny) 0 steps 0.0 end)
+      (r/Err "fvm2: invalid shallow-water grid, bed or controls"))))

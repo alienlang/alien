@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt] ...
 ;;;   (default: all)
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   gp_bo  Strict pure Gaussian process and Bayesian optimization oracles, SHA-256 target parity, and 51,200 invalid inputs per heap mode.
@@ -8,6 +8,7 @@
 ;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
 ;;;   stoch Pure Itô SDE (Euler-Maruyama, Milstein, Platen SRK, pmap-vec ensembles) and Gillespie/Gibson-Bruck/Tau-Leaping SSA oracles, SHA-256 parity across all targets, and 60,000 wide-int/edge/absorbing trials at -O2/GC64K.
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
+;;;   fvm_euler  Pure compressible Euler and shallow-water oracles, mode/ISA/strip parity, and 56,000 validation trials.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
 ;;;   control Pure state-space c2d/Bode/PID, DARE/CARE LQR/LQG, and ADMM MPC oracles, SHA-256 parity, and 50k hostile trials.
 ;;;   multigrid Pure geometric and algebraic solvers, Galerkin audits and wide-int validation.
@@ -4228,6 +4229,35 @@
       (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.cfd 56,000 validation trials" "tests/exp_cfd_edge_test.aln" args
         (list "main") "CFD_EDGE_OK 56000 trials, zero raises, 1747 finite valid cases" (mem-limits 33554432 536870912 0) (list 'o2 'o2gc)))))
 
+;; Pin the raw transcript across one and eight allowed CPUs, including the pmap strip path.
+(def- run-fvm-cores ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((ts (sh/which "taskset")) (bin (sh/path-join tmp-dir "fvm_cores"))
+         (available (and (not (null ts)) (fx= (at (sh/exec-in-dir repo-dir nil (list ts "-c" "0-7" "true") "") 0) 0))))
+    (if (not available)
+      (progn (print "[SKIP] exp.fvm 1-core vs 8-core parity: taskset or CPUs 0-7 unavailable") tally)
+      (->> tally
+        (run-marker-check repo-dir "exp.fvm 1c/8c parity build"
+          (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_fvm_euler_test.aln" "--bin" bin) nil nil)
+        (run-marker-check repo-dir "exp.fvm serial and eight row strips on 1 CPU" (list ts "-c" "0" bin "--call" "main") nil "FVM_OK d3b14c6fa56dd3160a2b2bd34d626690f036da63f1d317132264351613864c41")
+        (run-marker-check repo-dir "exp.fvm serial and eight row strips on 8 CPUs" (list ts "-c" "0-7" bin "--call" "main") nil "FVM_OK d3b14c6fa56dd3160a2b2bd34d626690f036da63f1d317132264351613864c41")))))
+
+;; Independently check strict builds, parity, convergence and bounded hostile inputs.
+(def- run-fvm-euler ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+  (let ((args (list "--strict-types" "--caps" "none")) (suite "tests/exp_fvm_euler_test.aln"))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (scicomp-compiles repo-dir alien tmp-dir (list "fvm_riemann" "fvm_euler1d" "fvm_euler2d"))
+      (run-reject-check repo-dir alien tmp-dir "fvm-opaque-limits.aln" "exp.fvm allocation policy constructor is private"
+        "(import exp.fvm_riemann :as f)\n(def main () (f/make-fvmlimits 32 8))\n" "not exported")
+      (run-modes repo-dir alien "exp.fvm exact gas, positivity, wet balance and strip oracles" suite args "ALL_TESTS_PASSED" (all-modes))
+      (transcript-parity repo-dir alien tmp-dir "exp_fvm_euler" suite)
+      (run-modes-call repo-dir alien "exp.fvm full-period WENO and vortex convergence" suite args "accuracy" nil "FVM_ACCURACY_OK" (list 'o2))
+      (run-fvm-cores repo-dir alien tmp-dir)
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.fvm 56,000 edge and wide-int trials" "tests/exp_fvm_euler_edge_test.aln" args
+        (list "main") "FVM_EDGE_OK trials=56000 finite=858 rejected=55142 raises=0" (mem-limits 4194304 134217728 0) (list 'o2 'o2gc)))))
+
 ;; Marker of the pinned exp.quant digest shared by every mode, target and core count.
 (def- quant-digest-marker () -> str
   "QUANT_DIGEST=ba086b4f0f6a38b98ad62ae6c0a5019bd178ab9f702d22b9d8f7015999e288c2 DIGEST_OK")
@@ -4824,7 +4854,8 @@
          (t89 (if (or all-p (equal section "datalog")) (run-datalog repo-dir alien tmp-dir t88) t88))
          (cf (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t89) t89))
          (ct (if (or all-p (equal section "cfd")) (run-cfd repo-dir alien tmp-dir cf) cf))
-         (st (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir ct) ct))
+         (fv (if (or all-p (equal section "fvm_euler")) (run-fvm-euler repo-dir alien tmp-dir ct) ct))
+         (st (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir fv) fv))
          (wt (if (or all-p (equal section "wavelet")) (run-wavelet repo-dir alien tmp-dir st) st)))
     (if (or all-p (equal section "stoch")) (run-stoch repo-dir alien tmp-dir wt) wt)))
 
@@ -5136,7 +5167,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "survival" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "survival" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -5219,7 +5250,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

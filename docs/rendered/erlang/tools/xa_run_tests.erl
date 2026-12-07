@@ -2796,6 +2796,8 @@ xrt_fmt_check_bench_files() ->
         "bench/fem/alien.aln",
         "bench/cfd/run.aln",
         "bench/cfd/alien.aln",
+        "bench/fvm_euler/run.aln",
+        "bench/fvm_euler/alien.aln",
         "bench/gp_bo/run.aln",
         "bench/gp_bo/alien.aln",
         "bench/spectral_pde/run.aln",
@@ -2897,6 +2899,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_spectral_pde_test.aln",
         "tests/exp_spectral_pde_edge_test.aln",
         "tests/exp_cfd_ns_regress_test.aln",
+        "tests/exp_fvm_euler_test.aln",
+        "tests/exp_fvm_euler_edge_test.aln",
         "tests/exp_sparse_direct_test.aln",
         "tests/exp_sparse_direct_edge_test.aln",
         "tests/exp_multigrid_test.aln",
@@ -3842,6 +3846,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-cfd-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cfd"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-fvm-euler-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fvm_euler"]),
             EnvS,
             Wd,
             nil
