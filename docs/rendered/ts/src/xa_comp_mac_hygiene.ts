@@ -302,8 +302,8 @@ export function xaModAddDataVarDefs(vname: unknown, fspecs: unknown, defmap: unk
 }
 
 /**
- * Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
- * (an improper variant list is left to the post-expansion `data` validator).
+ * Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
+ * rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
  */
 export function xaModAddDataVars(tname: unknown, vars: unknown, defmap: unknown, adtset: unknown, mname: unknown): unknown {
   if ((!pairp(vars))) {
@@ -313,6 +313,7 @@ export function xaModAddDataVars(tname: unknown, vars: unknown, defmap: unknown,
     const vsym = (symbolp(v) ? v : (pairp(v) ? head(v) : null));
     const vn = xaModCheckNoSlashSym(vsym, ("variant of " + tname));
     const fspecs = (symbolp(v) ? null : tail(v));
+    const _fchk = xaModChkNoSlashNames(fspecs);
     const d1 = xaAvlPut(vn, true, xaAvlPut((vn + "-p"), true, defmap));
     const d2 = xaModAddDataVarDefs(vn, fspecs, d1);
     const a1 = xaAvlPut(vn, ((fspecs === null) ? sym("nullary") : sym("ctor")), adtset);
@@ -561,7 +562,7 @@ export function xaModScanImpDecls(impform: unknown, modExptyps: unknown, decls: 
 
 /**
  * Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
- * nested modules.
+ * nested modules and a `/` in a definition, type, trait, variant or field name.
  */
 export function xaModScanBody(body: unknown, mname: unknown, exps: unknown, defmap: unknown, typmap: unknown, adtset: unknown, fieldDecls: unknown, modExptyps: unknown): unknown {
   if ((body === null)) {
@@ -618,6 +619,7 @@ export function xaModScanBody(body: unknown, mname: unknown, exps: unknown, defm
           const tpset = xaStrListToAvl(nth(2n, hinfo), null);
           const stbl = xaModPutTdecls(xaAvlKeysStk([typmap], null), typmap, fieldDecls);
           const fields = xaMacStructFieldsInWith(f, stbl, tpset);
+          const _fchk = xaModChkNoSlashNames(fields);
           const d0 = xaAvlPut(sname, true, xaAvlPut(("make-" + sname), true, xaAvlPut((sname + "-p"), true, defmap)));
           const d1 = xaModAddStructDefs(sname, fields, d0);
           return xaModScanBody(tail(body), mname, exps, d1, xaAvlPut(sname, nth(1n, hinfo), typmap), adtset, fieldDecls, modExptyps);

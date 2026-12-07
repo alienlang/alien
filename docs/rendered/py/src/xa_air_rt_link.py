@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1889,7 +1889,8 @@ def xa_air_rt_jit_filter_keys(xs, acc):
         x = head(xs)
         return xa_air_rt_jit_filter_keys(tail(xs), (acc if al_truthy(xa_air_rt_jit_skip_key_p(x)) else cons(x, acc)))
 
-# Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
+# Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
+# every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
 def xa_air_rt_jit_syms_from(lmap):
     bclo = xa_air_rt_bclo_table()
     tramps = [
@@ -2202,7 +2203,8 @@ def xa_air_rt_m4b_str_in_p(s, xs):
         return xa_air_rt_m4b_str_in_p(s, tail(xs))
 
 # Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
-# and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
+# that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call, that the JIT
+# symbol list exports no raw-memory, --lib or PAL symbol, and that the BMI2 probe matches its ALIEN_NO_BMI2 key.
 def xa_air_rt_m4b_selftest():
     m_x64 = xa_air_rt_full_mod("x86-64")
     m_a64 = xa_air_rt_full_mod("aarch64")
@@ -2257,10 +2259,79 @@ def xa_air_rt_m4b_selftest():
     stale = xa_air_rt_m4b_stale_pads(tramp_ir, pads, None)
     e4 = (cons(("m4b unwind landing pads not found: " + str(pads)), e3) if (not (al_truthy(xa_air_rt_m4b_str_in_p("rt_sb_catch", pads)) and
         al_truthy(xa_air_rt_m4b_str_in_p("rt_try_catch", pads)))) else (e3 if (stale is None) else cons(("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " + str(stale)), e3)))
-    if (e4 is None):
+    leaks = xa_air_rt_jit_raw_leaks(xa_air_rt_jit_syms_from(lmap), None)
+    e5a = (
+        e4
+        if (leaks is None)
+        else cons(("rt_jit_symtab exports raw-memory/--lib/PAL symbols: " + str(leaks)), e4)
+    )
+    probe = [
+        "rt_b_sys_fd_pread_ptr",
+        "rt_clo_sys_fd_writev_ptr",
+        "rt_clo_pal_mmap",
+        "rt_fbip_lib_init",
+        "rt_w1x_ffi_peek",
+        "rt_b_sys_fd_read",
+        "rt_w1s_mmap_anon",
+        "rt_calibrate_ptr"
+    ]
+    plk = xa_air_rt_jit_raw_leaks(probe, None)
+    e5 = (
+        e5a
+        if al_equal(plk, [
+            "rt_b_sys_fd_pread_ptr",
+            "rt_clo_sys_fd_writev_ptr",
+            "rt_clo_pal_mmap",
+            "rt_fbip_lib_init",
+            "rt_w1x_ffi_peek"
+        ])
+        else cons(("xa-air-rt-jit-raw-leaks misses Phase 23 raw-symbol shapes: " + str(plk)), e5a)
+    )
+    bkey = xa_rt_bmi2_probe_key(xa_rt_ffi_bmi2_x64_ir(), 0, None, 0)
+    e6 = (
+        e5
+        if al_equal(bkey, "ALIEN_NO_BMI2=")
+        else cons(("rt_ffi_bmi2_probe env key is not ALIEN_NO_BMI2=: " + str(bkey)), e5)
+    )
+    if (e6 is None):
         return [True, "xa-air-rt-m4b-selftest", xa_list_len(xa_air_mod_funcs(m_x64))]
     else:
-        return [None, "xa-air-rt-m4b-selftest", reverse(e4)]
+        return [None, "xa-air-rt-m4b-selftest", reverse(e6)]
+
+# JIT-exported names (in order) that `xa-air-rt-jit-raw-leak-p` flags; nil when `rt_jit_symtab` is clean.
+def xa_air_rt_jit_raw_leaks(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        s = head(xs)
+        return xa_air_rt_jit_raw_leaks(tail(xs), (cons(s, acc) if al_truthy(xa_air_rt_jit_raw_leak_p(s)) else acc))
+
+# Whether JIT-exported name `s` reaches raw-memory, --lib or PAL code: a skip-listed name, any name containing the
+# `_ffi_`, `_pal_` or `_lib_` marker (escaped namespaces such as `rt_fbip_ffi_*` or `rt_clo_pal_*` carry them too), or
+# any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 opus_r16 jit_symtab scan's pattern).
+def xa_air_rt_jit_raw_leak_p(s):
+    return al_or(
+        xa_air_rt_jit_skip_key_p(s),
+        lambda: (
+            stringp(s) and
+            (
+                al_bool((string_find(s, "_ffi_", 0) >= 0)) or
+                (
+                    al_bool((string_find(s, "_pal_", 0) >= 0)) or
+                    (
+                        al_bool((string_find(s, "_lib_", 0) >= 0)) or
+                        (
+                            (
+                                al_bool(al_num_eq(string_find(s, "rt_b_sys_fd_", 0), 0)) or
+                                al_bool(al_num_eq(string_find(s, "rt_clo_sys_fd_", 0), 0))
+                            ) and
+                            (al_bool((al_len(s) >= 4)) and al_equal(al_sub(s, al_wrap((al_len(s) - 4)), al_len(s)), "_ptr"))
+                        )
+                    )
+                )
+            )
+        )
+    )
 
 # Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot.
 def xa_air_rt_check_gc_nogc_slots(fns, names, errs):

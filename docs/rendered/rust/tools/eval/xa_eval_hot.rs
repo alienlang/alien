@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 40 effectful]
+// [Alien pure view (rust) | 90 fns, 0 structs | 42 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1201,7 +1201,9 @@ fn xae_eval_catch_return_d(args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     (v, xae_genv_with_caps(xae_unsync_depth(genv, g_sync, ng1), xae_genv_caps(genv)))
 }
 
-/// Declare an extern-c binding whose body reports unsupported foreign execution.
+/// Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
+/// name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
+/// under `__xae_ffi:<name>`.
 // local
 fn xae_eval_extern_c(args: Val, genv: Val) -> Val {
     if (!(pairp(args) && symbolp(head(args)) && pairp(tail(args)) && stringp(head(tail(args))))) {
@@ -1211,6 +1213,19 @@ fn xae_eval_extern_c(args: Val, genv: Val) -> Val {
         let csym = head(tail(args));
         let _rsv = xae_chk_reserved_name(aname);
         let _trm = xae_chk_not_trait_method(aname, xae_genv_structs(genv));
+        let key = concat("__xae_ffi:", string_downcase(aname.to_string()));
+        let tl = tail(tail(args));
+        let sig = vec![
+            csym,
+            (if (pairp(tl) && pairp(tail(tl)) && pairp(tail(tail(tl)))) { nth(2, tl) } else { None }),
+            xae_ffi_param_types((if pairp(tl) { head(tl) } else { None }), None)
+        ];
+        let prev = al_map_get_or(xae_genv_structs(genv), string_to_symbol(key), None);
+        let _dup = if (prev.is_none() || (prev == sig)) {
+            true
+        } else {
+            xae_raise(concat("FFI error: duplicate extern-c binding ", aname.to_string(), " with a different C symbol or signature"))
+        };
         let msg = concat("FFI error: cannot execute extern-c function '", aname.to_string(), "' (\"", csym, "\") in alien-eval interpreter (compile with --out-obj)");
         let clo = xae_make_clo_tr(
             vec![sym("_ffi_args")],
@@ -1226,7 +1241,19 @@ fn xae_eval_extern_c(args: Val, genv: Val) -> Val {
             0
         );
         let ng = xae_env_define_global(aname, clo, genv);
-        (aname, ng)
+        (aname, xae_genv_with_structs(ng, xae_xat_put(xae_genv_structs(ng), key, sig)))
+    }
+}
+
+/// The types of an extern-c parameter list `((p ty) ...)`, in order (names do not take part in a signature).
+pub fn xae_ffi_param_types(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        reverse(acc)
+    } else {
+        xae_ffi_param_types(tail(ps), cons(
+            (if (pairp(head(ps)) && pairp(tail(head(ps)))) { head(tail(head(ps))) } else { head(ps) }),
+            acc
+        ))
     }
 }
 
@@ -1445,23 +1472,11 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         } else {
             return vec![xae_ret_sentinel, v, ng1];
         }
-    } else if __xar_case_k == sym("defun") || __xar_case_k == sym("defun-local") || __xar_case_k == sym("def") || __xar_case_k == sym("def-") {
-        xae_eval_def_form(args, lenv, genv)
     } else if __xar_case_k == sym("export") {
         xae_check_sym_list(args, "export");
         (None, genv)
-    } else if __xar_case_k == sym("extern-c") {
-        xae_eval_extern_c(args, genv)
-    } else if __xar_case_k == sym("export-c") {
-        xae_eval_export_c(args, genv)
-    } else if __xar_case_k == sym("defstruct") || __xar_case_k == sym("struct") {
-        xae_eval_defstruct(args, genv)
-    } else if __xar_case_k == sym("data") {
-        xae_eval_data(args, genv)
-    } else if __xar_case_k == sym("trait") {
-        xae_eval_trait(args, genv)
-    } else if __xar_case_k == sym("impl") {
-        xae_eval_impl(args, genv)
+    } else if __xar_case_k == sym("defun") || __xar_case_k == sym("defun-local") || __xar_case_k == sym("def") || __xar_case_k == sym("def-") || __xar_case_k == sym("extern-c") || __xar_case_k == sym("export-c") || __xar_case_k == sym("defstruct") || __xar_case_k == sym("struct") || __xar_case_k == sym("data") || __xar_case_k == sym("trait") || __xar_case_k == sym("impl") {
+        xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
     } else if __xar_case_k == sym("pack-dyn") {
         xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
     } else if __xar_case_k == sym("__xae_b_tcon_chk") {
@@ -1939,7 +1954,51 @@ pub fn xae_eval_top_progn(forms: Val, genv: Val, last: Val) -> Val {
     }
 }
 
-/// Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
+/// Whether `hd` heads a definition, struct, data, trait, impl or FFI declaration, which only top level declares.
+pub fn xae_top_decl_head_p(hd: Val) -> bool {
+    let __xar_case_k = hd;
+    if __xar_case_k == sym("defun") || __xar_case_k == sym("defun-local") || __xar_case_k == sym("def") || __xar_case_k == sym("def-") || __xar_case_k == sym("extern-c") || __xar_case_k == sym("export-c") || __xar_case_k == sym("defstruct") || __xar_case_k == sym("struct") || __xar_case_k == sym("data") || __xar_case_k == sym("trait") || __xar_case_k == sym("impl") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Runs a top-level declaration (`xae-top-decl-head-p`) with its handler.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_eval_top_decl(hd: Val, args: Val, genv: Val) -> Val {
+    let __xar_case_k = hd;
+    if __xar_case_k == sym("defun") || __xar_case_k == sym("defun-local") || __xar_case_k == sym("def") || __xar_case_k == sym("def-") {
+        xae_eval_def_form(args, None, genv)
+    } else if __xar_case_k == sym("extern-c") {
+        xae_eval_extern_c(args, genv)
+    } else if __xar_case_k == sym("export-c") {
+        xae_eval_export_c(args, genv)
+    } else if __xar_case_k == sym("defstruct") || __xar_case_k == sym("struct") {
+        xae_eval_defstruct(args, genv)
+    } else if __xar_case_k == sym("data") {
+        xae_eval_data(args, genv)
+    } else if __xar_case_k == sym("trait") {
+        xae_eval_trait(args, genv)
+    } else {
+        xae_eval_impl(args, genv)
+    }
+}
+
+/// A declaration head below top level declares nothing: the compiler reads the form as a call, so a local or global
+/// function of that name is called and an unbound head raises the compiler's own diagnostic.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_eval_nontop_decl_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
+    if (al_truthy(&(xae_lenv_find(hd, lenv))) || xae_genv_bindings(genv).contains_key(hd)) {
+        xae_eval_call_slow(hd, args, lenv, genv, d)
+    } else {
+        xae_raise(concat("Unbound variable: ", hd.to_string()))
+    }
+}
+
+/// Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level declarations.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval(expr: Val, genv: Val) -> Val {
     if (pairp(expr) && symbolp(head(expr)) && al_eq(head(expr), sym("type"))) {
@@ -1949,6 +2008,8 @@ pub fn xae_eval(expr: Val, genv: Val) -> Val {
         al_eq(head(expr), sym("progn")) &&
         al_truthy(&(xae_proper_list_p(expr)))) {
         xae_eval_top_progn(tail(expr), genv, None)
+    } else if (pairp(expr) && symbolp(head(expr)) && al_truthy(&(xae_top_decl_head_p(head(expr))))) {
+        xae_eval_top_decl(head(expr), tail(expr), genv)
     } else {
         let smap = xae_genv_structs(genv);
         if ((!al_truthy(&(xae_xat_decl_head_p(expr)))) &&

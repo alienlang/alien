@@ -1763,8 +1763,9 @@ pub fn xae_mod_add_data_var_defs(vname: String, fspecs: Val, defmap: XaeStrSet) 
     }
 }
 
-/// Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
-/// improper variant list or field list is left to the expanded `data` validator, matching the compiler).
+/// Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl, rejecting a
+/// `/` in a variant or field name (an improper variant list or field list is left to the expanded `data` validator,
+/// matching the compiler).
 pub fn xae_mod_add_data_vars(tname: String, vars: Val, defmap: XaeStrSet, adtset: HashMap<String, Symbol>) -> (XaeStrSet, HashMap<String, Symbol>) {
     if (!pairp(vars)) {
         cons(defmap, adtset)
@@ -1773,6 +1774,7 @@ pub fn xae_mod_add_data_vars(tname: String, vars: Val, defmap: XaeStrSet, adtset
         let vsym = (if symbolp(v) { v } else { (if pairp(v) { head(v) } else { None }) });
         let vn = xae_mod_check_no_slash_sym(vsym, concat("variant of ", tname));
         let fspecs = (if symbolp(v) { None } else { tail(v) });
+        let _fchk = xae_mod_chk_no_slash_names(fspecs);
         let d1 = map_put(map_put(defmap, vn, true), concat(vn, "-p"), true);
         let d2 = xae_mod_add_data_var_defs(vn, fspecs, d1);
         let a1 = map_put(adtset, vn, (if fspecs.is_none() { sym("nullary") } else { sym("ctor") }));
@@ -2039,7 +2041,8 @@ pub fn xae_mod_prescan_types(forms: Val, acc: Val) -> Val {
     }
 }
 
-/// Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested modules/defvar.
+/// Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested
+/// modules/defvar and a `/` in a definition, type, variant or field name.
 pub fn xae_mod_scan_body(field_types: Val, mod_exptyps: Val, body: Val, mname: Val, exps: Val, defmap: Val, typmap: Val, adtset: Val) -> Val {
     if body.is_none() {
         vec![reverse(exps), defmap, typmap, adtset]
@@ -2111,6 +2114,7 @@ pub fn xae_mod_scan_body(field_types: Val, mod_exptyps: Val, body: Val, mname: V
                     };
                     let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
                     let fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, map_merge(field_types, typmap));
+                    let _fchk = xae_mod_chk_no_slash_names(fields);
                     let d0 = map_put(map_put(map_put(defmap, sname, true), concat("make-", sname), true), concat(sname, "-p"), true);
                     let d1 = xae_mod_add_struct_defs(sname, fields, d0);
                     xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, d1, map_put(typmap, sname, ntparams), adtset)
