@@ -213,7 +213,7 @@
     (let* ((j (fx+ last-up 1)) (up (sum-probs pi 0 j 0.0 0.0)) (down (sum-probs pi j (len pi) 0.0 0.0))
            (freq (f64* (at pi last-up) (f64* (f64 k) rate)))
            (mtbf (f64/ up freq)) (mttr (f64/ down freq)))
-      (if (and (positive? freq) (nonnegative? mtbf) (nonnegative? mttr))
+      (if (and (positive? freq) (positive? mtbf) (positive? mttr))
         (r/Ok (make-repairavailability up down mtbf mttr freq pi))
         (r/Err "availability: no representable up/down crossing flux"))))
 

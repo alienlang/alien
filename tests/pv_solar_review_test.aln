@@ -80,6 +80,31 @@
       (f64= (f64-vec-ref rear 0) 70.0)
       (close? (f64-vec-ref rear 3) (ok (s/pv-aoi-cos 80.0 125.0 (f64-vec-ref rear 1) (f64-vec-ref rear 2))) 2e-15))))
 
+;; Bypassed no-shunt cells whose knee rounds to IL+I0 still keep a negative active-side slope.
+(def case6 () -> bool
+  (let* ((l (a/pv-default-limits)) (inf (f64/ 1.0 0.0))
+         (c9 (ok (d/pv-sde 9.0 1e-10 0.005 inf 0.02585))) (c5 (ok (d/pv-sde 5.0 1e-10 0.005 inf 0.02585)))
+         (c4 (ok (d/pv-sde 4.0 1e-10 0.005 inf 0.02585))) (c2 (ok (d/pv-sde 2.0 1e-10 0.005 inf 0.02585)))
+         (s4 (ok (a/pv-string (vec c5 c5 c5 c4) (f64-vec-make 4 0.7) l)))
+         (s6 (ok (a/pv-string (vec c9 c9 c9 c5 c4 c2) (f64-vec-make 6 0.7) l)))
+         (m4 (ok (a/pv-string-mpp s4 l))) (m6 (ok (a/pv-string-mpp s6 l)))
+         (arr (ok (a/pv-array-mpp (vec s4 s4) l))))
+    (and (fx= (len (cdr m4)) 2) (close? (f64-vec-ref (car m4) 2) 8.801884377190367 1e-9)
+         (fx= (len (cdr m6)) 3) (close? (f64-vec-ref (car m6) 2) 8.795711107149328 1e-9)
+         (close? (f64-vec-ref arr 2) 17.603768754380734 1e-8)
+         (finite-lanes? (car m4) 0) (finite-peaks? (cdr m4))
+         (finite-lanes? (car m6) 0) (finite-peaks? (cdr m6)) (finite-lanes? arr 0))))
+
+;; Grazing Martin-Ruiz IAM at huge ar stays on the cos(aoi) asymptote without subnormal underflow.
+(def case7 () -> bool
+  (let* ((a1 (bits->f64 (- (f64->bits 90.0) 1))) (a2 89.9999999999999)
+         (r1 (ok (s/pv-iam-martin-ruiz a1 1e308))) (r1m (ok (s/pv-iam-martin-ruiz a1 1.7976931348623157e308)))
+         (r1ref (ok (s/pv-iam-martin-ruiz a1 1e10)))
+         (r2 (ok (s/pv-iam-martin-ruiz a2 1.7976931348623157e308)))
+         (r2ref (ok (s/pv-iam-martin-ruiz a2 1e10))))
+    (and (f64> r1 0.0) (f64> r1m 0.0) (close? (f64/ r1 r1ref) 1.0 1e-9)
+         (close? (f64/ r1m r1ref) 1.0 1e-9) (close? (f64/ r2 r2ref) 1.0 1e-9))))
+
 ;; Runs every review regression and provides a stable parity marker.
 (def main () -> str
   (cond ((not (case1)) (error "PV review: no-shunt string bracket"))
@@ -87,4 +112,6 @@
     ((not (case3)) (error "PV review: zero-strength second diode"))
     ((not (case4)) (error "PV review: stiff diode power"))
     ((not (case5)) (error "PV review: tracker and atan2"))
-    (t "ALL_TESTS_PASSED PV_REVIEW_OK cases=5")))
+    ((not (case6)) (error "PV review: bypassed no-shunt string/array MPP"))
+    ((not (case7)) (error "PV review: Martin-Ruiz large-ar grazing incidence"))
+    (t "ALL_TESTS_PASSED PV_REVIEW_OK cases=7")))

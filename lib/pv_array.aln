@@ -136,7 +136,7 @@
           (match (d/pv-sde-voltage-slope (at (pvstring-cells s) j) i)
             ((r/Ok vd) (curve s k i right (fx+ j 1) (f64+ v (car vd)) (f64+ dv (cdr vd))))
             ((r/Err _) (if (ge knee 0.0)
-                         (curve s k i right (fx+ j 1) (f64- v drop) dv)
+                         (curve s k i right (fx+ j 1) (f64- v drop) (if (f64= i 0.0) dv (f64/ -1.0 0.0)))
                          (values (f64/ -1.0 0.0) (f64/ -1.0 0.0)))))))))
 
   ;; Validates a string before a direct electrical query or MPP setup.
