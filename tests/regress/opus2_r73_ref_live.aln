@@ -62,7 +62,7 @@
 (type OkRec (record (:k (i64 p (fx> (funcall (lambda ((x i64)) -> (Port (> result 0)) x) p) 0)))))
 (def f ((r OkRec) (y i64)) -> i64 (get r ':k))
 (def main () -> i64 (f (map ':k 5) 99))"
-        "=5" "=5" "=5" "=5" "=5" "port expects 0 type arguments, got 1" "port expects 0 type arguments, got 1" "=5" "*" "*"
+        "=5" "=5" "=5" "=5" "=5" "=5" "=5" "=5" "*" "*"
         "=5" "=5" "=ret=5 exit=0" "=ret=5 exit=0"))))
 
 ;; R72 HIGH-2 programs: types and wrappers behind a module macro template's hole head, beside a decoy `pos-p`.
@@ -187,13 +187,13 @@
 (def main () -> i64 (let (((r (RecG i64)) (map ':k 3 ':v 1))) (get r ':k)))")
         "3" lb el)
       (list "h3-reclam-let" (cat ev (cat rm "(def main () -> i64 (let (((r RecLam) (map ':k 3))) (get r ':k)))"))
-        "=3" lz lz lz lz "=3" "=3" "=3" "*" "*" "=3" "=3" "=ret=3 exit=0" lz)
+        "=3" lz lz lz lz "=3" lz "=3" "*" "*" "=3" "=3" "=ret=3 exit=0" lz)
       (list "h3-reclam-lambda"
         (cat ev (cat rm "(def main () -> i64 (funcall (lambda ((r RecLam)) -> i64 (get r ':k)) (map ':k 3)))"))
-        lz lz lz lz lz "=3" "=3" lz "*" "*" lz lz lz lz)
+        lz lz lz lz lz lz lz lz "*" "*" lz lz lz lz)
       (list "h3-reclam-def" (cat ev (cat rm "(def f ((r RecLam)) -> i64 (get r ':k))
 (def main () -> i64 (f (map ':k 3)))"))
-        "=3" lz lz lz lz "=3" "=3" "=3" "*" "*" "=3" "=3" "=ret=3 exit=0" lz)
+        "=3" lz lz lz lz "=3" lz "=3" "*" "*" "=3" "=3" "=ret=3 exit=0" lz)
       (r73-rej "h3-recloop"
         "(type RecLoop (record (:k (i64 p (let (((r RecLoop) (map ':k p))) t)))))
 (def f ((r RecLoop)) -> i64 (get r ':k))

@@ -2465,14 +2465,20 @@ xae_t12_fv_push_lam_refs(Ps, Rest, Sc, Smap, Stk) ->
         false -> case ((is_list(Rr) andalso Rr =/= []) andalso
             al_truthy(xae_proper_list_p(Rr)) andalso
             (xae_proper_list_len_loop(Rr, 0) =:= 2) andalso
-            is_atom(al_car(Rr)) andalso
-            (not al_null(al_car(Rr))) andalso
-            al_truthy(begin
-                Ar = xae_lookup_tdecl_arity(string:lowercase(al_str(al_car(Rr))), Smap),
-                ((not (Ar =:= nil orelse Ar =:= [])) andalso (Ar =:= 0))
-            end) andalso
+            (al_pairp(al_car(Rr)) orelse
+                (is_atom(al_car(Rr)) andalso
+                    (not al_null(al_car(Rr))) andalso
+                    al_truthy(begin
+                        Ar = xae_lookup_tdecl_arity(string:lowercase(al_str(al_car(Rr))), Smap),
+                        ((not (Ar =:= nil orelse Ar =:= [])) andalso (Ar =:= 0))
+                    end))) andalso
             al_truthy(xae_t12_ret_pred_form_p(al_car(al_cdr(Rr)), Smap, #{}))) of
-            true -> al_cons(al_cons(al_car(al_cdr(Rr)), al_put(Sc, "result", true)), Stk);
+            true -> xae_t12_fv_push_spec(
+                al_car(Rr),
+                Sc,
+                Smap,
+                al_cons(al_cons(al_car(al_cdr(Rr)), al_put(Sc, "result", true)), Stk)
+            );
             false -> xae_t12_fv_push_spec(Rr, Sc, Smap, Stk)
         end
     end,
