@@ -151,7 +151,7 @@
       (let* ((n (f64 (len u))) (w (f64/ length n)) (s (f64-vec-dot u u)) (p (f64* w s)))
         (checked-scalar
           (if (and (normal? w) (e/spde-plain-sum? s) (normal? p)) (f64sqrt p)
-            (f64* (e/spde-scaled-rms (e/spde-sumsq u (f64-vec-make 0 0.0)) n) (f64sqrt length)))))))
+            (e/spde-scaled-norm (e/spde-sumsq u (f64-vec-make 0 0.0)) n length))))))
 
   ;; Check both complex lanes, including records constructed outside the solver.
   (def- valid-complex? ((v Cv) (length f64) (lim SpectralPdeLimits)) -> bool
