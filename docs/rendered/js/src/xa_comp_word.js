@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 60 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -83,6 +83,10 @@ function xaWordBuiltinInfo(name) {
     return [4n, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
   } else if (al_equal(name, "bytes-keccak-f1600")) {
     return [1n, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"];
+  } else if (al_equal(name, "bytes-sha512")) {
+    return [1n, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"];
+  } else if (al_equal(name, "bytes-sha384")) {
+    return [1n, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"];
   } else if (al_equal(name, "bytes-keccak-absorb")) {
     return [3n, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"];
   } else if (al_equal(name, "bytes-keccak-sponge")) {
@@ -169,6 +173,11 @@ function xaWordKeccakP(hn, argc) {
   }
 }
 
+/** The one-argument SHA-2 builtins `(bytes-sha512 s)` and `(bytes-sha384 s)`. */
+function xaWordSha512P(hn) {
+  return xaStrIn(hn, "bytes-sha512", "bytes-sha384");
+}
+
 /**
  * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
  * f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
@@ -200,6 +209,8 @@ function xaWordRetType(hn, argc) {
   } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
     return "f64";
   } else if (al_truthy(xaWordKeccakP(hn, argc))) {
+    return "str";
+  } else if ((al_equal(argc, 1n) && al_truthy(xaWordSha512P(hn)))) {
     return "str";
   } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
     return "i64-vec";
@@ -249,6 +260,8 @@ function xaWordArgType(hn, argc, idx) {
     } else {
       return 1n;
     }
+  } else if ((al_equal(argc, 1n) && al_truthy(xaWordSha512P(hn)))) {
+    return "str";
   } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
     if (al_equal(idx, 0n)) {
       return "i64-vec";
@@ -294,7 +307,9 @@ function xaWordRtKind(rtn) {
     "rt_fbip_strbuf_to_str",
     "rt_b_bytes_keccak_f1600",
     "rt_b_bytes_keccak_absorb",
-    "rt_b_bytes_keccak_sponge"
+    "rt_b_bytes_keccak_sponge",
+    "rt_b_bytes_sha512",
+    "rt_b_bytes_sha384"
   ))) {
     return "string";
   } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
@@ -402,7 +417,7 @@ function xaWordRtArity2P(rtn) {
 /**
  * Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
  * casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
- * `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
+ * `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
  */
 function xaWordRtArity1P(rtn) {
   return al_or(
@@ -420,7 +435,10 @@ function xaWordRtArity1P(rtn) {
       "rt_aead_aes128_gcm_hw",
       "rt_aead_aes256_gcm_hw",
       "rt_aead_chacha20_avx2",
-      "rt_b_bytes_keccak_f1600"
+      "rt_b_bytes_keccak_f1600",
+      "rt_b_bytes_sha512",
+      "rt_b_bytes_sha384",
+      "rt_sha512_hw_probe"
     )
   );
 }
@@ -438,7 +456,10 @@ function xaWordRtArity3P(rtn) {
   return al_equal(rtn, "rt_b_bytes_keccak_absorb");
 }
 
-/** Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open. */
+/**
+ * Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
+ * Keccak sponge, the NTT and the SHA-512 hardware compressor.
+ */
 function xaWordRtArity4P(rtn) {
   return xaStrIn(
     rtn,
@@ -453,7 +474,8 @@ function xaWordRtArity4P(rtn) {
     "rt_b_bytes_chacha20_poly1305_open",
     "rt_b_bytes_keccak_sponge",
     "rt_b_i64_vec_ntt",
-    "rt_fbip_i64_vec_ntt"
+    "rt_fbip_i64_vec_ntt",
+    "rt_sha512_blocks_hw"
   );
 }
 
