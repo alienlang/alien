@@ -93,7 +93,8 @@
   ;;   3 = cold stub: *err != 0 -> x0 = AM_NIL; B .epi
   ;;   4 = cold stub: *err = AM_ERR_INVALID; x0 = AM_NIL; B .epi
   ;;   5 = cold stub: *err = AM_ERR_OVERFLOW; x0 = AM_NIL; B .epi
-  ;; cold-flags bitmask: bit 0 = err_ret, bit 1 = trap_inv, bit 2 = trap_ovf.
+  ;;   6..9 = fuel/stack stubs and body entry; 10 = cold stub: *err = AM_ERR_DIV_ZERO
+  ;; cold-flags bitmask: bit 0 = err_ret, bit 1 = trap_inv, bit 2 = trap_ovf, bit 3 = trap_div0.
   (struct FnEmit
     (words-rev (list i64))
     (wlen i64)
@@ -966,11 +967,12 @@
       (emit-w s13 (enc/ins-lsl3 0 11))))
 
   ;; Inline exact 59-bit truncating div/rem: x1 / x0 or x1 % x0 -> x0 (ZERO C calls!).
+  ;; A zero divisor traps AM_ERR_DIV_ZERO (shared stub 10), exactly like am_mob_div_trunc in the VM.
   (def- emit-inline-divmod ((st FnEmit) (is-mod bool)) -> FnEmit
     (let* ((s1 (emit-w st (enc/ins-orr-reg 9 1 0)))
            (s2 (emit-w s1 (enc/ins-tst-7 9)))
            (s3 (emit-br-trap-inv s2 (enc/cc-ne)))
-           (s4 (emit-cbz (mark-cold s3 2) 0 t 4))
+           (s4 (emit-cbz (mark-cold s3 8) 0 t 10))
            (s5 (emit-w s4 (enc/ins-asr3 9 1)))
            (s6 (emit-w s5 (enc/ins-asr3 10 0)))
            (s7 (emit-w s6 (enc/ins-sdiv 11 9 10))))
@@ -1513,7 +1515,7 @@
       (if p3 s6 (emit-w s6 (enc/ins-ldp 27 28 base off2)))))
 
   ;; Emit only referenced shared cold stubs after RET (zero hot-path overhead).
-  ;; Labels: 3=err_ret, 4=trap_inv, 5=trap_ovf, 6=trap_fuel_leave, 7=trap_fuel_noleave, 8=trap_stack_noleave.
+  ;; Labels: 3=err_ret, 4=trap_inv, 5=trap_ovf, 6=trap_fuel_leave, 7=trap_fuel_noleave, 8=trap_stack_noleave, 10=trap_div0.
   (def- emit-ctx-trap-w ((st FnEmit) (code i64)) -> FnEmit
     (let* ((r1 (alloc-lbl st)) (s1 (car r1)) (has-trap (cdr r1))
            (s2 (emit-imm64 s1 9 code))
@@ -1535,10 +1537,17 @@
                         (t2 (emit-w t1 (enc/ins-str-w 9 20 0)))
                         (t3 (emit-w t2 (enc/ins-movz 0 1 0))))
                    (emit-b t3 1))))
-           (s3 (if (= (fxand flags 4) 0)
-                 s2
-                 (let* ((t0 (bind-lbl s2 5))
-                        (t1 (emit-imm64 t0 9 (p/AM-ERR-OVERFLOW)))
+           (s2b (if (= (fxand flags 4) 0)
+                  s2
+                  (let* ((t0 (bind-lbl s2 5))
+                         (t1 (emit-imm64 t0 9 (p/AM-ERR-OVERFLOW)))
+                         (t2 (emit-w t1 (enc/ins-str-w 9 20 0)))
+                         (t3 (emit-w t2 (enc/ins-movz 0 1 0))))
+                    (emit-b t3 1))))
+           (s3 (if (= (fxand flags 8) 0)
+                 s2b
+                 (let* ((t0 (bind-lbl s2b 10))
+                        (t1 (emit-imm64 t0 9 (p/AM-ERR-DIV-ZERO)))
                         (t2 (emit-w t1 (enc/ins-str-w 9 20 0)))
                         (t3 (emit-w t2 (enc/ins-movz 0 1 0))))
                    (emit-b t3 1))))
@@ -1637,8 +1646,8 @@
            (body-opt (opt/fold-expr (fe/mirfn-body f)))
            (has-tail (opt/expr-has-self-tail? body-opt))
            (has-call (opt/expr-has-call? body-opt))
-           ;; Labels 0..9 reserved; dynamic labels start at 10.
-           (st0 (make-fnemit nil 0 base-widx 10 (map) nil nil nil stack-np stack-np pmask pmask 0 np mp))
+           ;; Labels 0..10 reserved; dynamic labels start at 11.
+           (st0 (make-fnemit nil 0 base-widx 11 (map) nil nil nil stack-np stack-np pmask pmask 0 np mp))
            ;; Label 0: self-tail backedge (only charges fuel when has-tail; entry jumps directly to body!).
            (st1 (if has-tail
                   (let* ((t0 (bind-lbl st0 0))
