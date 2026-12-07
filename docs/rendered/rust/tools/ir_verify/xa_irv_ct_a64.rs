@@ -808,7 +808,7 @@ pub fn xca_step_adr(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 /// Floating-point scalar/vector mnemonics (variable latency on subnormals and division: a sink on secrets).
 pub fn xca_float_op_p(op: Val) -> bool {
     let __xar_case_k = op;
-    if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-faddp-d") {
+    if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-faddp-d") {
         true
     } else {
         None
@@ -819,7 +819,7 @@ pub fn xca_float_op_p(op: Val) -> bool {
 pub fn xca_simd_srcs(ins: Vec<Val>) -> Vec<Val> {
     let op = head(ins);
     let __xar_case_k = op;
-    if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") {
+    if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") {
         vec![xca_v(nth(3, ins)), xca_v(nth(4, ins))]
     } else if __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-bsl") {
         vec![xca_v(nth(2, ins)), xca_v(nth(3, ins)), xca_v(nth(4, ins))]

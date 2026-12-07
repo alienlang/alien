@@ -1657,12 +1657,12 @@ func xaAirOptLvMapExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx 
 			(!(l1 == nil)) &&
 			(alEq(alHead(l0), alSym("vec")) || alEq(alHead(l1), alSym("vec")))) {
 			return []any{alSym("bin"), vop, l0, l1}
-		} else if ((alEqual(ety, "f64") || alEqual(ety, "f32")) &&
+		} else if (alEqual(ety, "f64") &&
 			alEqual(op, "l.fadd") &&
 			(!(l1 == nil)) &&
 			alEq(alHead(l1), alSym("vec"))) {
 			return xaAirOptLvMatchAxpy(nth(0, args), nth(1, l1), ety, kind, sc, nil, lp, iv, fx)
-		} else if ((alEqual(ety, "f64") || alEqual(ety, "f32")) &&
+		} else if (alEqual(ety, "f64") &&
 			alEqual(op, "l.fadd") &&
 			(!(l0 == nil)) &&
 			alEq(alHead(l0), alSym("vec"))) {
@@ -1694,10 +1694,11 @@ func xaAirOptLvMatchI32Mul(a0 any, a1 any, lp any, iv any, fx any) any {
 	}
 }
 
-// Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])`, preserving scalar operand order for
-// IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
+// Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])` for `f64` only (scalar `f32` saxpy
+// widens to `f64` before adding and rounds once, whereas `mulps+addps` rounds the intermediate product), preserving
+// scalar operand order for IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
 func xaAirOptLvMatchAxpy(mulOp any, bVec any, ety any, kind any, sc int64, addSwap any, lp any, iv any, fx any) any {
-	if (!(alEqual(xaAirOptLoopDefOp(mulOp, fx), "l.fmul"))) {
+	if ((!(alEqual(ety, "f64"))) || (!(alEqual(xaAirOptLoopDefOp(mulOp, fx), "l.fmul")))) {
 		return nil
 	} else {
 		ma := xaAirOptLoopDefArgs(mulOp, fx)
@@ -3408,8 +3409,9 @@ func xaAirOptLvIntMmExit(veNm any, lp any, dps any, spec any, vty any, fx any, t
 	}
 }
 
-// Recognizes an `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block `br l.fcmp`):
-// returns `#(ety vop src aidx cidx acc-first-p)` or nil.
+// Recognizes an element-first `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block
+// `br l.fcmp`): returns `#(ety vop src aidx cidx)` or nil. Accumulator-first forms are refused because a NaN element
+// can overwrite `acc` and later be washed out by a subsequent element, making reduction order observable.
 func xaAirOptLvMatchFltMm(lp any, iv any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	blkidx := alVecRef(fx, 1)
@@ -3435,7 +3437,7 @@ func xaAirOptLvMatchFltMm2b(lp any, iv any, fx any) any {
 	return xaAirOptLvFindFmm2Param(hps, 0, lp, iv, fx)
 }
 
-// Scans header params for a 2-block `f64` `l.fmin`/`l.fmax` accumulator.
+// Scans header params for a 2-block element-first `f64` `l.fmin`/`l.fmax` accumulator (`l.fmin x acc`).
 func xaAirOptLvFindFmm2Param(hps any, k int64, lp any, iv any, fx any) any {
 	if (hps == nil) {
 		return nil
@@ -3467,22 +3469,13 @@ func xaAirOptLvFindFmm2Param(hps any, k int64, lp any, iv any, fx any) any {
 			} else {
 				a0 := nth(0, args)
 				a1 := nth(1, args)
-				accFirst := alEqual(a0, []any{alSym("var"), pn})
-				xop := func() any {
-					if alTruthy(accFirst) {
-						return a1
-					} else if alEqual(a1, []any{alSym("var"), pn}) {
-						return a0
-					} else {
-						return nil
-					}
-				}()
+				xop := func() any { if alEqual(a1, []any{alSym("var"), pn}) { return a0 }; return nil }()
 				s64 := func() any { if (xop == nil) { return nil }; return xaAirOptLvLoadxOp(xop, "f64", 8, 11, "f64-vec", lp, iv, fx) }()
 				s32 := func() any { if ((xop == nil) || (!(s64 == nil))) { return nil }; return xaAirOptLvF32Load(xop, lp, iv, fx) }()
 				if (!(s64 == nil)) {
-					return []any{"f64", vop, s64, k, -1, accFirst}
+					return []any{"f64", vop, s64, k, -1}
 				} else if (!(s32 == nil)) {
-					return []any{"f32", vop, s32, k, -1, accFirst}
+					return []any{"f32", vop, s32, k, -1}
 				} else {
 					return nil
 				}
@@ -3491,7 +3484,7 @@ func xaAirOptLvFindFmm2Param(hps any, k int64, lp any, iv any, fx any) any {
 	}
 }
 
-// Matches a 3-block `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache companion param `cidx`).
+// Matches a 3-block element-first `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache param `cidx`).
 func xaAirOptLvMatchFltMm3b(tblk any, lp any, iv any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	lbid := alVecRef(lp, 3)
@@ -3539,12 +3532,12 @@ func xaAirOptLvMatchFltMm3b(tblk any, lp any, iv any, fx any) any {
 				}
 			}()
 			dir := func() any { if (xop == nil) { return nil }; return xaAirOptLvMmDir(cc, nth(1, fa), nth(2, fa), xop, []any{alSym("var"), anm}, fIsA) }()
-			s64 := func() any { if (dir == nil) { return nil }; return xaAirOptLvLoadxOp(xop, "f64", 8, 11, "f64-vec", lp, iv, fx) }()
-			s32 := func() any { if ((dir == nil) || (!(s64 == nil))) { return nil }; return xaAirOptLvF32Load(xop, lp, iv, fx) }()
+			s64 := func() any { if ((dir == nil) || alTruthy(alTail(dir))) { return nil }; return xaAirOptLvLoadxOp(xop, "f64", 8, 11, "f64-vec", lp, iv, fx) }()
+			s32 := func() any { if ((dir == nil) || alTruthy(alTail(dir)) || (!(s64 == nil))) { return nil }; return xaAirOptLvF32Load(xop, lp, iv, fx) }()
 			if (!(s64 == nil)) {
-				return []any{"f64", alHead(dir), s64, aidx, cidx, alTail(dir)}
+				return []any{"f64", alHead(dir), s64, aidx, cidx}
 			} else if (!(s32 == nil)) {
-				return []any{"f32", alHead(dir), s32, aidx, cidx, alTail(dir)}
+				return []any{"f32", alHead(dir), s32, aidx, cidx}
 			} else {
 				return nil
 			}
@@ -3654,7 +3647,7 @@ func xaAirOptLvEmitFltMm(fn any, fx any, lp any, iv any, spec any) any {
 	}
 }
 
-// Builds the `f32`/`f64` `min`/`max` reduction loop body preserving exact scalar operand order: returns `(blk . taken)`.
+// Builds the element-first `f32`/`f64` `min`/`max` reduction loop body (`v.min`/`v.max ld acc`): returns `(blk . taken)`.
 func xaAirOptLvFltMmBody(vbNm any, vhNm any, hvars any, evars any, xv any, msrc any, iv any, spec any, vty any, lanes int64, fx any, taken any) any {
 	sc := func() any { if (lanes == 4) { return 4 }; return 8 }()
 	ms0 := xaAirOptLoopMs(taken)
@@ -3667,8 +3660,14 @@ func xaAirOptLvFltMmBody(vbNm any, vhNm any, hvars any, evars any, xv any, msrc 
 		[]any{[]any{alSym("imm-type"), vty}, msrc, alHead(off)},
 		fx,
 	)
-	args := func() any { if alTruthy(alVecRef(spec, 5)) { return []any{nth(0, evars), alHead(ld)} }; return []any{alHead(ld), nth(0, evars)} }()
-	va2 := xaAirOptLoopEmit(alTail(ld), "lv_va", vty, alVecRef(spec, 1), args, fx)
+	va2 := xaAirOptLoopEmit(
+		alTail(ld),
+		"lv_va",
+		vty,
+		alVecRef(spec, 1),
+		[]any{alHead(ld), nth(0, evars)},
+		fx,
+	)
 	in := xaAirOptLvStepIv(xv, iv, lanes, alTail(va2), fx)
 	args1 := xaAirOptLvSetNth(hvars, alVecRef(iv, 0), alHead(in), 0, nil)
 	blk := xaAirMkBlk(
@@ -3682,8 +3681,8 @@ func xaAirOptLvFltMmBody(vbNm any, vhNm any, hvars any, evars any, xv any, msrc 
 	return alCons(blk, alVecRef(alTail(in), 1))
 }
 
-// Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines with `acc` using `sop` (`l.fmin`/`l.fmax`).
-func xaAirOptLvFltMmLane(vop any, k int64, f32P any, sop any, accFirst any, acc any, ms any, fx any) any {
+// Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines element-first with `acc` via `l.fmin`/`l.fmax`.
+func xaAirOptLvFltMmLane(vop any, k int64, f32P any, sop any, acc any, ms any, fx any) any {
 	e0 := xaAirOptLoopEmit(
 		ms,
 		"lv_el",
@@ -3697,17 +3696,15 @@ func xaAirOptLvFltMmLane(vop any, k int64, f32P any, sop any, accFirst any, acc 
 		fx,
 	)
 	ef := func() any { if alTruthy(f32P) { return xaAirOptLoopEmit(alTail(e0), "lv_ew", "f64", "l.cvt.f64.f32", []any{alHead(e0)}, fx) }; return e0 }()
-	args := func() any { if alTruthy(accFirst) { return []any{acc, alHead(ef)} }; return []any{alHead(ef), acc} }()
-	return xaAirOptLoopEmit(alTail(ef), "lv_rd", "f64", sop, args, fx)
+	return xaAirOptLoopEmit(alTail(ef), "lv_rd", "f64", sop, []any{alHead(ef), acc}, fx)
 }
 
-// Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero/NaN fallback exit block.
+// Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero fallback exit block.
 func xaAirOptLvFltMmExit(veNm any, lp any, dps any, spec any, vty any, fx any, taken any) any {
 	f32P := alEqual(alVecRef(spec, 0), "f32")
 	sop := func() any { if alEqual(alVecRef(spec, 1), "v.min") { return "l.fmin" }; return "l.fmax" }()
 	aidx := alVecRef(spec, 3)
 	cidx := alVecRef(spec, 4)
-	af := alVecRef(spec, 5)
 	hps := xaAirBlkParams(alVecRef(alVecRef(fx, 0), alVecRef(lp, 0)))
 	r := xaAirOptLoopNameVals(hps, fx, map[any]any{}, taken)
 	eps0 := xaAirOptLoopRenParams(hps, alHead(r), nil)
@@ -3715,12 +3712,12 @@ func xaAirOptLvFltMmExit(veNm any, lp any, dps any, spec any, vty any, fx any, t
 	vaN := xaAirOptLicmFresh("lv_ea", "_", 0, alVecRef(fx, 2), alTail(r))
 	ms0 := xaAirOptLoopMs(alPut(alTail(r), vaN, true))
 	vop := []any{alSym("var"), vaN}
-	r0 := xaAirOptLvFltMmLane(vop, 0, f32P, sop, af, nth(aidx, hvs), ms0, fx)
-	r1 := xaAirOptLvFltMmLane(vop, 1, f32P, sop, af, alHead(r0), alTail(r0), fx)
+	r0 := xaAirOptLvFltMmLane(vop, 0, f32P, sop, nth(aidx, hvs), ms0, fx)
+	r1 := xaAirOptLvFltMmLane(vop, 1, f32P, sop, alHead(r0), alTail(r0), fx)
 	rf := func() any {
 		if alTruthy(f32P) {
-			r2 := xaAirOptLvFltMmLane(vop, 2, true, sop, af, alHead(r1), alTail(r1), fx)
-			return xaAirOptLvFltMmLane(vop, 3, true, sop, af, alHead(r2), alTail(r2), fx)
+			r2 := xaAirOptLvFltMmLane(vop, 2, true, sop, alHead(r1), alTail(r1), fx)
+			return xaAirOptLvFltMmLane(vop, 3, true, sop, alHead(r2), alTail(r2), fx)
 		} else {
 			return r1
 		}
@@ -3733,46 +3730,7 @@ func xaAirOptLvFltMmExit(veNm any, lp any, dps any, spec any, vty any, fx any, t
 		[]any{[]any{alSym("imm-sym"), "oeq"}, alHead(rf), []any{alSym("imm-f"), "0.0"}},
 		fx,
 	)
-	bad := func() any {
-		if alTruthy(af) {
-			cn := xaAirOptLoopEmit(
-				alTail(cz),
-				"lv_cn",
-				"b1",
-				"l.fcmp",
-				[]any{[]any{alSym("imm-sym"), "uno"}, alHead(rf), alHead(rf)},
-				fx,
-			)
-			z0 := xaAirOptLoopEmit(
-				alTail(cn),
-				"lv_z0",
-				"i64",
-				"l.zext",
-				[]any{[]any{alSym("imm-type"), "i64"}, alHead(cz)},
-				fx,
-			)
-			z1 := xaAirOptLoopEmit(
-				alTail(z0),
-				"lv_z1",
-				"i64",
-				"l.zext",
-				[]any{[]any{alSym("imm-type"), "i64"}, alHead(cn)},
-				fx,
-			)
-			bo := xaAirOptLoopEmit(alTail(z1), "lv_bo", "i64", "l.or", []any{alHead(z0), alHead(z1)}, fx)
-			return xaAirOptLoopEmit(
-				alTail(bo),
-				"lv_bd",
-				"b1",
-				"l.ne",
-				[]any{alHead(bo), []any{alSym("imm-i"), 0}},
-				fx,
-			)
-		} else {
-			return cz
-		}
-	}()
-	cnil := func() any { if (cidx >= 0) { return xaAirOptLoopEmit(alTail(bad), "lv_nl", "val", "h.const", []any{[]any{alSym("imm-nil")}}, fx) }; return alCons(nil, alTail(bad)) }()
+	cnil := func() any { if (cidx >= 0) { return xaAirOptLoopEmit(alTail(cz), "lv_nl", "val", "h.const", []any{[]any{alSym("imm-nil")}}, fx) }; return alCons(nil, alTail(cz)) }()
 	rem1 := xaAirOptLvSetNth(hvs, aidx, alHead(rf), 0, nil)
 	rem2 := func() any { if (cidx >= 0) { return xaAirOptLvSetNth(rem1, cidx, alHead(cnil), 0, nil) }; return rem1 }()
 	return xaAirMkBlk(
@@ -3783,7 +3741,7 @@ func xaAirOptLvFltMmExit(veNm any, lp any, dps any, spec any, vty any, fx any, t
 		xaAirMkTerm(
 			"br",
 			[]any{
-				alHead(bad),
+				alHead(cz),
 				[]any{alSym("blk-ref"), alVecRef(lp, 5), dps},
 				[]any{alSym("blk-ref"), alVecRef(lp, 5), rem2},
 			},
