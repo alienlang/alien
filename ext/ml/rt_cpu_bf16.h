@@ -1489,6 +1489,36 @@ static inline void rt_hstu_store_f32_to_bf16_row(const float *src, uint16_t *dst
 
 #endif /* RT_CPU_HAS_AVX512_BF16 */
 
+static void rt_hstu_qk_tile_causal_bf16(const uint16_t *A_base, const uint16_t *B_base,
+                                        int64_t row_st, int m, int n, int64_t diag, int64_t D,
+                                        float *C_tile) {
+#if RT_CPU_HAS_AVX512_BF16
+    /* vdpbf16ps does not raise FP exceptions, and callers mask out j >= diag + r. */
+    (void)diag;
+    rt_hstu_qk_tile_bf16(A_base, B_base, row_st, m, n, D, C_tile);
+#else
+    if (diag >= (int64_t)n) {
+        rt_hstu_qk_tile_bf16(A_base, B_base, row_st, m, n, D, C_tile);
+        return;
+    }
+    for (int r = 0; r < m; ++r) {
+        const uint16_t *ar = A_base + (int64_t)r * row_st;
+        float *cr = C_tile + r * 32;
+        int64_t v = diag + r;
+        int j_valid = (v <= 0) ? 0 : ((v >= (int64_t)n) ? n : (int)v);
+        for (int j = 0; j < j_valid; ++j) {
+            const uint16_t *bj = B_base + (int64_t)j * row_st;
+            float acc = 0.0f;
+            for (int64_t d = 0; d < D; ++d) {
+                acc += rt_bf16_to_f32(ar[d]) * rt_bf16_to_f32(bj[d]);
+            }
+            cr[j] = acc;
+        }
+        for (int j = j_valid; j < 32; ++j) cr[j] = 0.0f;
+    }
+#endif
+}
+
 /* Only diagonal causal tiles need an explicit mask for non-finite RHS values.
  * Test bf16 exponent bits directly, skipping the scalar scan for full vectors. */
 static bool rt_hstu_bf16_rhs_nonfinite(const uint16_t *rhs, int64_t stride, int rows, int64_t d) {
