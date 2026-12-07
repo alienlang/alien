@@ -2,8 +2,8 @@
 ;;; A Parquet footer is untrusted input: statistics.null_count = 0 on a column that holds NULLs, min/max narrower than
 ;;; the data, absent statistics, or encoding_stats claiming dictionary-only pages for a high-cardinality PLAIN string
 ;;; column must not crash a query or change its answer. Every on-disk query equals in-memory AQL over the same rows at
-;;; nw = 1 and nw = 2, and metadata-only aggregates over +/-Inf match the reference evaluator. main prints
-;;; DW_W8B_FOOTER_OK on success.
+;;; nw = 1 and nw = 2, and metadata-only aggregates over +/-Inf and in-memory star joins over 61-bit extreme keys match
+;;; the reference evaluator. main prints DW_W8B_FOOTER_OK on success.
 
 (import result :as res)
 (import exp.sh :as sh)
@@ -283,12 +283,66 @@
          (all-ok (list (check "meta infinity: vec == reference" (equal (str (avec/dw-vec-eval-plan cfg tabs pl)) want))
                        (check "meta infinity: par == reference" (equal (str (apar/dw-par-eval-plan 2 cfg tabs pl)) want)))))))))
 
+;; Row (dk, v) of a star-join table: an i64 key and an i64 dimension group value or f64 fact amount.
+(def- kv-row ((dk i64) (v s/DwVal)) -> (pvec s/DwVal) (s/dw-pvec-from-list (list (s/DwValI64 dk) v)))
+
+;; In-memory table nm with columns dk (i64) and vname of type vty over rows.
+(def- kv-table ((nm str) (vname str) (vty s/DwType) (rows (list (pvec s/DwVal)))) -> c/DwTable
+  (match (s/dw-make-schema nm (s/dw-pvec-from-list (list (s/make-dwcoldef "dk" (s/DwI64) nil) (s/make-dwcoldef vname vty nil)))
+                           (pvec-empty))
+    ((res/Ok sc) (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (s/dw-pvec-from-list rows) 0))
+    ((res/Err _) (error "schema"))))
+
+;; True iff executor result got (an abort is a failure) equals the reference answer want.
+(def- same-res-p ((got (res/Result (res/Result (list (pvec s/DwVal)) s/DwErr) str))
+                  (want (res/Result (list (pvec s/DwVal)) s/DwErr))) -> bool (!io)
+  (match got
+    ((res/Err m) (progn (print "  abort:" m) nil))
+    ((res/Ok r) (equal (str r) (str want)))))
+
+;; Star join fact JOIN dim grouped by dim.seg must equal the reference evaluator (ngroups groups) on vec and par.
+(def- star-extreme-p ((name str) (dims (list (pvec s/DwVal))) (facts (list (pvec s/DwVal))) (ngroups i64)) -> bool
+    (!io !actors !try)
+  (let* ((cfg (s/dw-default-config))
+         (tabs (map-put (map-put (make-map) "dim" (kv-table "dim" "seg" (s/DwI64) dims))
+                        "fact" (kv-table "fact" "amt" (s/DwF64) facts)))
+         (q (cat "(query :from fact :join ((inner dim :on (= fact.dk dim.dk))) :group (dim.seg) "
+                 ":select ((col dim.seg) (count *) (sum fact.amt)) :order ((asc 0)))")))
+    (match (aql/dw-aql-parse-plan tabs q)
+      ((res/Err _) (check (cat name ": parse") nil))
+      ((res/Ok bnd)
+       (let* ((pl (aql/dwaqlbound-plan bnd))
+              (want (ref/dw-ref-eval-plan cfg tabs pl))
+              (vr (res/from-try (xa-try (lambda () -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+                                          (avec/dw-vec-eval-plan cfg tabs pl)))))
+              (pr (res/from-try (xa-try (lambda () -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+                                          (apar/dw-par-eval-plan 2 cfg tabs pl))))))
+         (all-ok (list (check (cat name ": reference groups")
+                              (match want ((res/Ok rows) (fx= (length rows) ngroups)) ((res/Err _) nil)))
+                       (check (cat name ": vec == reference") (same-res-p vr want))
+                       (check (cat name ": par == reference") (same-res-p pr want)))))))))
+
+;; The fast star-join build sized its DirectArrays from raw fixnum spans: dim.seg in {DW-I61-MIN, DW-I61-MAX} wrapped
+;; smax - smin (Index out of bounds), and dim.dk in {DW-I61-MIN, 0} wrapped kmax - kmin (Vector size out of range).
+(def- test-star-extreme-keys () -> bool (!io !actors !try)
+  (let ((lo (s/DW-I61-MIN)) (hi (s/DW-I61-MAX)))
+    (all-ok (list (star-extreme-p "star join dim.seg in {DW-I61-MIN, DW-I61-MAX}"
+                                  (list (kv-row 1 (s/DwValI64 lo)) (kv-row 2 (s/DwValI64 hi)))
+                                  (list (kv-row 1 (s/DwValF64 1.0)) (kv-row 2 (s/DwValF64 2.0)) (kv-row 1 (s/DwValF64 3.0))
+                                        (kv-row 3 (s/DwValF64 4.0)))
+                                  2)
+                  (star-extreme-p "star join dim.dk in {DW-I61-MIN, 0}"
+                                  (list (kv-row lo (s/DwValI64 1)) (kv-row 0 (s/DwValI64 2)))
+                                  (list (kv-row lo (s/DwValF64 1.0)) (kv-row 0 (s/DwValF64 2.0)) (kv-row 0 (s/DwValF64 3.0))
+                                        (kv-row 5 (s/DwValF64 4.0)))
+                                  2)))))
+
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
     (lambda ((dir str)) -> i64
       (if (all-ok (list (test-dict-cardinality dir) (test-null-count-strdict dir) (test-null-count-i32 dir)
                         (test-null-count-d2q1 dir) (test-narrow-minmax dir) (test-absent-and-honest-stats dir)
-                        (test-meta-infinity)))
+                        (test-meta-infinity) (test-star-extreme-keys)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
