@@ -1,0 +1,113 @@
+;; regress: modes=o1,noa64
+;; Sol-4 R89 live gate: an `--xao-cache` unit whose refinement desugaring appends the refined-container `pvec` loop
+;; (`__xa_ref_all_pvec`, which reads elements through the private stdlib readers `xa-pvec-len` / `xa-pvec-ref`) compiles,
+;; links and runs as the whole-program build does. The source never names those readers, so `alien-link`'s reference
+;; scan lists no extern for them, and the unit compile failed with `Unbound variable: xa-pvec-len` on x86-64 and AArch64
+;; alike. The cases cover a `(pvec Port)` parameter, a `lambda` whose `(pvec (i64 p ...))` return guard passes or traps
+;; on a later element, the same guard inside a module, and two manifest units that each define the loop, at the XAO
+;; tiers x86-64, x86-64 GC64K and AArch64 (qemu), against the whole-program output.
+
+;; Case table: a name, the units of one program (`main` in the last) and the expected output: `=V` is a whole output
+;; line, anything else a substring.
+(def- r89-cases () -> (list (list any))
+  (let ((port "(type Port (i64 p (and (>= p 1) (<= p 65535))))\n")
+        (lam (lambda ((y str)) -> str
+               (cat "(def f ((x i64)) -> i64\n  (pvec-len (funcall (lambda ((y i64)) -> (pvec (i64 p (> p 0)))\n"
+                 (cat "    (pvec-push (pvec-push (pvec-empty) 7) y)) x)))\n(def main () -> i64 (f " (cat y "))\n")))))
+        (trap "lambda return failed refinement check"))
+    (list
+      (list "param-push"
+        (list (cat port "(def w-push ((xs (pvec Port)) (v i64)) -> (pvec i64) (pvec-push xs v))
+(def main () -> i64 (pvec-len (w-push (pvec-push (pvec-empty) 1) 19)))\n"))
+        "=2")
+      (list "lam-ok" (list (funcall lam "5")) "=2")
+      (list "lam-bad" (list (funcall lam "-5")) trap)
+      (list "mod-lam"
+        (list "(module m
+  (export f)
+  (def f ((x i64)) -> i64
+    (pvec-len (funcall (lambda ((y i64)) -> (pvec (i64 p (> p 0))) (pvec-push (pvec-empty) y)) x))))
+(import m)
+(def main () -> i64 (m/f 3))\n")
+        "=1")
+      (list "two-unit-ok" (list (r89-u1) (r89-u2 "40")) "=44")
+      (list "two-unit-bad" (list (r89-u1) (r89-u2 "400")) trap))))
+
+;; First unit of the two-unit cases: a refined `pvec` parameter and a `lambda` guard of its own.
+(def- r89-u1 () -> str
+  "(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(def w-push ((xs (pvec Port)) (v i64)) -> (pvec i64) (pvec-push xs v))
+(def g ((x i64)) -> i64
+  (pvec-len (funcall (lambda ((y i64)) -> (pvec (i64 p (> p 0))) (pvec-push (pvec-push (pvec-empty) 7) y)) x)))\n")
+
+;; Second unit, whose own guard admits elements below 100 and checks `(h v)`.
+(def- r89-u2 ((v str)) -> str
+  (cat "(def h ((x i64)) -> i64
+  (pvec-ref (funcall (lambda ((y i64)) -> (pvec (i64 q (< q 100))) (pvec-push (pvec-push (pvec-empty) 3) y)) x) 1))
+(def main () -> i64 (+ (g 5) (+ (h " (cat v ") (pvec-len (w-push (pvec-push (pvec-empty) 1) 2)))))\n")))
+
+;; stdout plus stderr of one subprocess run.
+(def- r89-out ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- r89-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when the output `out` meets the expectation `e` (see `r89-cases`).
+(def- r89-meets-p ((out str) (e str)) -> bool
+  (if (and (> (len e) 0) (string-eq-at e 0 "="))
+    (r89-has (cat "\n" out) (cat "\n" (cat (sub e 1 (len e)) "\n")))
+    (r89-has out e)))
+
+;; True when `qemu-aarch64` is on the host, so the AArch64 tier runs instead of a reported skip.
+(def- r89-qemu-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 >/dev/null 2>&1") "")) 0))
+
+;; Writes the units of one case under `base` and returns the input flags of the CLI: `--file` for one unit, else
+;; `--aln-manifest` with one unit path per line.
+(def- r89-inputs ((units (list str)) (base str)) -> (list str) !fs
+  (if (null (cdr units))
+    (let ((p (cat base ".aln")))
+      (progn (write-file p (car units)) (list "--file" p)))
+    (let* ((p1 (cat base "_u1.aln")) (p2 (cat base "_u2.aln")) (m (cat base ".manifest")))
+      (progn (write-file p1 (car units)) (write-file p2 (nth 1 units)) (write-file m (cat p1 (cat "\n" (cat p2 "\n"))))
+        (list "--aln-manifest" m)))))
+
+;; Tier `i` of one case: 0 the whole-program build (single-unit cases only), 1 XAO x86-64, 2 XAO x86-64 with a 64 KiB
+;; nursery, 3 XAO AArch64 under qemu, each with its own cache directory under `xd`.
+(def- r89-argv ((i i64) (in (list str)) (xd str)) -> (list str)
+  (cond
+    ((fx= i 0) (append (list "./build/alien" "--lib-dir" "lib") (append in (list "--run" "main"))))
+    ((fx= i 1) (append (list "./build/alien" "--lib-dir" "lib") (append in (list "--xao-cache" (cat xd "/x64") "--run" "main"))))
+    ((fx= i 2)
+     (append (list "./build/alien" "--lib-dir" "lib" "--gc-size" "65536")
+       (append in (list "--xao-cache" (cat xd "/x64") "--run" "main"))))
+    (t (append (list "./build/alien" "--lib-dir" "lib" "--target" "aarch64-linux")
+         (append in (list "--xao-cache" (cat xd "/a64") "--run" "main"))))))
+
+;; Labels `name/T<i>` of the tiers from `i` on whose output misses the case's expectation, pushed onto `acc`.
+(def- r89-tier-fails ((c (list any)) (in (list str)) (xd str) (q bool) (i i64) (acc (list str))) -> (list str) (!io !fs !exec)
+  (cond
+    ((fx> i 3) acc)
+    ((or (and (fx= i 3) (not q)) (and (fx= i 0) (not (null (cdr (nth 1 c)))))) (r89-tier-fails c in xd q (+ i 1) acc))
+    ((r89-meets-p (r89-out (r89-argv i in xd)) (nth 2 c)) (r89-tier-fails c in xd q (+ i 1) acc))
+    (t (r89-tier-fails c in xd q (+ i 1) (cons (cat (car c) (cat "/T" (str i))) acc)))))
+
+;; Every failing `name/T<i>` label of the cases `cs`, the units of the k-th written under `xd/c<k>`.
+(def- r89-all-fails ((cs (list (list any))) (xd str) (q bool) (k i64) (acc (list str))) -> (list str) (!io !fs !exec)
+  (if (null cs)
+    (reverse acc)
+    (let ((in (r89-inputs (nth 1 (car cs)) (cat xd (cat "/c" (str k))))))
+      (r89-all-fails (cdr cs) xd q (+ k 1) (r89-tier-fails (car cs) in xd q 0 acc)))))
+
+;; Runs every case at every tier and returns `(all-passed failing-labels)`.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((xd (cat "/tmp/alien_sol4_r89_xao_pvec_" (str (sys-time-ns))))
+         (_d (sys-mkdir xd))
+         (q (r89-qemu-p))
+         (_sk (if q t (print "[SKIP] sol4_r89_xao_pvec_ctr_live AArch64 tier: qemu-aarch64 not found")))
+         (fails (r89-all-fails (r89-cases) xd q 0 nil))
+         (_x (sys-exec (list "/bin/rm" "-rf" "--" xd) "")))
+    (list (null fails) fails)))
