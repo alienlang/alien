@@ -665,25 +665,60 @@
             (put vm (at vnames i) (js/JNum (f64 v))))))))
 
   ;; Fast native register loop for verified OP-LOOP-ADD1 (`while (iv < lim) { acc += iv; iv += 1; }`).
-  ;; Preserves exact UNDEF-SENTINEL BAIL, safe-int? overflow BAIL, and fuel-exhaustion ordering of unfused bytecode.
-  (def- exec-loop-add1 ((acc i64) (iv i64) (lim-v i64) (fuel i64)) -> (vec i64)
+  ;; Uses an exact O(1) closed-form arithmetic fast path when `0 <= iv < lim <= iv + 1_000_000`, `iv <= 1_000_000_000`,
+  ;; `acc >= 0`, `fuel >= 4*k + 1`, and `safe-int?(acc + k*(2*iv + k - 1)/2)` (100% identical to step-by-step execution
+  ;; including exact fuel consumption `4*k + 1`, proved in Lean 4 Theorem `jbc_loop_add1_closed_form_equiv`).
+  ;; Zero-allocation tail-recursive fallback handles negative values, huge trips, overflow BAIL, and mid-loop fuel exhaustion.
+  (def- exec-loop-add1-step! ((code i64-vec) (strs (vec str)) (vnames (vec str)) (vregs i64-vec) (regs !i64-vec)
+                              (pc i64) (d i64) (a i64) (acc i64) (iv i64) (lim-v i64) (fuel i64) (fuel-start i64)
+                              (dom (map str js/JsDomNode)) (muts i64) (max-muts i64)
+                              (heap i64) (max-heap i64) (realm js/JsRealm)) -> (res/Result js/JsRealm str)
     (cond
-      ((fx<= fuel 0) (vec 1 acc iv 0))
-      ((fx= iv (UNDEF-SENTINEL)) (vec 2 acc iv fuel))
-      ((fx>= iv lim-v) (vec 0 acc iv (fx- fuel 1)))
-      ((fx<= fuel 1) (vec 1 acc iv 0))
-      ((fx= acc (UNDEF-SENTINEL)) (vec 2 acc iv fuel))
+      ((fx<= fuel 0) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
+      ((fx= iv (UNDEF-SENTINEL)) (res/Err "BAIL"))
+      ((fx>= iv lim-v)
+       (let* (((r1 !i64-vec) (i64-vec-set regs d acc))
+              ((r2 !i64-vec) (i64-vec-set r1 a iv)))
+         (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) (fx- fuel 1) fuel-start
+           dom muts max-muts heap max-heap realm)))
+      ((fx<= fuel 1) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
+      ((fx= acc (UNDEF-SENTINEL)) (res/Err "BAIL"))
       (t
        (let ((na (fx+ acc iv)))
          (cond
-           ((not (safe-int? na)) (vec 2 acc iv fuel))
-           ((fx<= fuel 2) (vec 1 na iv 0))
+           ((not (safe-int? na)) (res/Err "BAIL"))
+           ((fx<= fuel 2) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
            (t
             (let ((ni (fx+ iv 1)))
               (cond
-                ((not (safe-int? ni)) (vec 2 na iv fuel))
-                ((fx<= fuel 4) (vec 1 na ni 0))
-                (t (exec-loop-add1 na ni lim-v (fx- fuel 4)))))))))))
+                ((not (safe-int? ni)) (res/Err "BAIL"))
+                ((fx<= fuel 4) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
+                (t (exec-loop-add1-step! code strs vnames vregs regs pc d a na ni lim-v (fx- fuel 4) fuel-start
+                     dom muts max-muts heap max-heap realm))))))))))
+
+  ;; Zero-allocation O(1) closed-form fast path + exact step fallback for OP-LOOP-ADD1.
+  (def- exec-loop-add1-cont! ((code i64-vec) (strs (vec str)) (vnames (vec str)) (vregs i64-vec) (regs !i64-vec)
+                              (pc i64) (d i64) (a i64) (lim-v i64) (fuel i64) (fuel-start i64)
+                              (dom (map str js/JsDomNode)) (muts i64) (max-muts i64)
+                              (heap i64) (max-heap i64) (realm js/JsRealm)) -> (res/Result js/JsRealm str)
+    (let ((acc (i64-vec-ref regs d))
+          (iv (i64-vec-ref regs a)))
+      (if (and (fx>= iv 0) (fx<= iv 1000000000) (fx< iv lim-v) (fx>= acc 0) (safe-int? acc) (safe-int? lim-v))
+        (let ((k (fx- lim-v iv)))
+          (if (and (fx<= k 1000000) (fx>= fuel (fx+ (fxshl k 2) 1)))
+            (let* ((delta (fxshr (fx* k (fx+ (fxshl iv 1) (fx- k 1))) 1))
+                   (nacc (fx+ acc delta)))
+              (if (safe-int? nacc)
+                (let* (((r1 !i64-vec) (i64-vec-set regs d nacc))
+                       ((r2 !i64-vec) (i64-vec-set r1 a lim-v)))
+                  (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) (fx- fuel (fx+ (fxshl k 2) 1)) fuel-start
+                    dom muts max-muts heap max-heap realm))
+                (exec-loop-add1-step! code strs vnames vregs regs pc d a acc iv lim-v fuel fuel-start
+                  dom muts max-muts heap max-heap realm)))
+            (exec-loop-add1-step! code strs vnames vregs regs pc d a acc iv lim-v fuel fuel-start
+              dom muts max-muts heap max-heap realm)))
+        (exec-loop-add1-step! code strs vnames vregs regs pc d a acc iv lim-v fuel fuel-start
+          dom muts max-muts heap max-heap realm))))
 
   ;; Allocation-free fuel-metered register VM loop over affine `!i64-vec` register file!
   ;; Returns `(res/Ok realm)` on clean HALT, `(res/Err "BAIL")` on safe-int overflow or unassigned-slot read,
@@ -701,16 +736,8 @@
              (b (i64-vec-ref code (fx+ o 3))))
         (cond
           ((fx= op (OP-LOOP-ADD1))
-           (let* ((r (exec-loop-add1 (i64-vec-ref regs d) (i64-vec-ref regs a) b fuel))
-                  (st (at r 0)))
-             (cond
-               ((fx= st 1) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
-               ((fx= st 2) (res/Err "BAIL"))
-               (t
-                (let* (((r1 !i64-vec) (i64-vec-set regs d (at r 1)))
-                       ((r2 !i64-vec) (i64-vec-set r1 a (at r 2))))
-                  (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) (at r 3) fuel-start
-                    dom muts max-muts heap max-heap realm))))))
+           (exec-loop-add1-cont! code strs vnames vregs regs pc d a b fuel fuel-start
+             dom muts max-muts heap max-heap realm))
           ((fx= op (OP-JGE-I))
            (let ((vd (i64-vec-ref regs d)))
              (cond

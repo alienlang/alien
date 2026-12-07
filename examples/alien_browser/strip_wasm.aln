@@ -1,0 +1,62 @@
+;;; examples/alien_browser/strip_wasm.aln -- Pure-Alien Wasm32 Custom-Section Stripper (Zero Dependencies)
+;;; Strips optional custom sections (`id == 0`: `name`, `producers`, `sourceMappingURL`) from linked
+;;; executable `.wasm` modules (not relocatable `.o` objects) while enforcing the `\0asm\1\0\0\0` header
+;;; and exact 5-byte u32 LEB128 section length encoding.
+;;; Usage:
+;;;   ./build/alien-run examples/alien_browser/strip_wasm.aln <in.wasm> <out.wasm>
+
+;; Read unsigned 32-bit LEB128 integer (max 5 bytes, 5th byte <= 0x0F with continuation bit 0) at offset `i`.
+;; Returns `(cons value next-i)` or `(cons -1 -1)` on malformed/over-wide LEB128.
+(def- read-uleb ((s str) (i i64) (n i64) (val i64) (sh i64)) -> (pair i64 i64)
+  (if (or (fx>= i n) (fx> sh 28))
+    (cons -1 -1)
+    (let ((b (byte s i)))
+      (if (and (fx= sh 28) (not (fx= (fxand b 240) 0)))
+        (cons -1 -1)
+        (let ((v (fxor val (fxshl (fxand b 127) sh))))
+          (if (fx= (fxand b 128) 0)
+            (cons v (fx+ i 1))
+            (read-uleb s (fx+ i 1) n v (fx+ sh 7))))))))
+
+;; Copy all non-custom sections (`id != 0`) into `!strbuf`, dropping debug/name/producers custom sections.
+(def- strip-sections-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (? str)
+  (if (fx>= i n)
+    (if (fx= i n) (strbuf-to-str sb) nil)
+    (let* ((sid (byte s i))
+           (p (read-uleb s (fx+ i 1) n 0 0))
+           (sz (car p))
+           (body (cdr p)))
+      (if (or (fx< sz 0) (fx< body 0) (fx> (fx+ body sz) n))
+        nil
+        (let ((end (fx+ body sz)))
+          (if (fx= sid 0)
+            (strip-sections-loop s end n sb)
+            (strip-sections-loop s end n (strbuf-push-slice! sb s i end))))))))
+
+;; Strip all custom sections (`id == 0`) from a valid WebAssembly binary module.
+(def strip-wasm-custom-sections ((raw str)) -> (? str)
+  (let ((n (len raw)))
+    (if (or (fx< n 8)
+            (not (fx= (byte raw 0) 0)) (not (fx= (byte raw 1) 97))
+            (not (fx= (byte raw 2) 115)) (not (fx= (byte raw 3) 109))
+            (not (fx= (byte raw 4) 1)) (not (fx= (byte raw 5) 0))
+            (not (fx= (byte raw 6) 0)) (not (fx= (byte raw 7) 0)))
+      nil
+      (let (((sb !strbuf) (strbuf-push-slice! (strbuf-new n) raw 0 8)))
+        (strip-sections-loop raw 8 n sb)))))
+
+(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (len args) 2))
+      (progn (print-err "usage: strip_wasm.aln <in.wasm> <out.wasm>\n") 2)
+      (let* ((in-path (car args))
+             (out-path (car (cdr args)))
+             (raw (read-file in-path))
+             (out (strip-wasm-custom-sections raw)))
+        (if (null out)
+          (progn (print-err (cat "ERROR: invalid Wasm32 binary: " in-path "\n")) 1)
+          (progn
+            (write-file out-path out)
+            (print (cat "Stripped " in-path ": " (str (len raw)) " B -> " (str (len out))
+                        " B (-" (str (fx- (len raw) (len out))) " B)\n"))
+            0))))))
