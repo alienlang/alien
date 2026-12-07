@@ -4,6 +4,7 @@
 (module exp.stoch_sde
   (import result :as r)
   (import exp.ml.math_pure :as m)
+  (import exp.stats_num :as num)
   (export StochLimits stoch-limits stoch-default-limits stoch-limits-valid?
           stochlimits-max-lanes stochlimits-max-dim stochlimits-max-paths stochlimits-max-steps
           stochlimits-max-species stochlimits-max-reactions stochlimits-max-events
@@ -1522,11 +1523,21 @@
   (def- sum-f64 ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc (sum-f64 v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
 
-  ;; Two-pass sum of squared deviations around mean.
-  (def- sum-sq-dev ((v f64-vec) (mu f64) (i i64) (n i64) (acc f64)) -> f64
+  ;; Sum of lanes shifted by x0 in exact power-of-two units sc, for columns beyond [1e-100, 1e100] in magnitude.
+  (def- sum-shifted ((v f64-vec) (x0 f64) (sc f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc (sum-shifted v x0 sc (fx+ i 1) n (f64+ acc (f64- (f64* sc (f64-vec-ref v i)) (f64* sc x0))))))
+
+  ;; Column mean; extreme magnitudes use exact power-of-two units shifted by the first lane, so n states near DBL_MAX
+  ;; cannot overflow the sum and a constant column keeps an exact mean (its rounding noise squared used to overflow).
+  (def- col-mean ((col f64-vec) (n i64) (sc f64)) -> f64
+    (if (f64= sc 1.0) (f64/ (sum-f64 col 0 n 0.0) (f64 n))
+      (let ((x0 (f64-vec-ref col 0))) (f64+ x0 (f64/ (f64/ (sum-shifted col x0 sc 0 n 0.0) (f64 n)) sc)))))
+
+  ;; Two-pass sum of squared deviations around mean, in the same exact power-of-two units sc.
+  (def- sum-sq-dev ((v f64-vec) (mu f64) (sc f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc
-      (let ((e (f64- (f64-vec-ref v i) mu)))
-        (sum-sq-dev v mu (fx+ i 1) n (f64+ acc (f64* e e))))))
+      (let ((e (f64- (f64* sc (f64-vec-ref v i)) (f64* sc mu))))
+        (sum-sq-dev v mu sc (fx+ i 1) n (f64+ acc (f64* e e))))))
 
   ;; Computes per-dimension mean, sample variance, and q05/q50/q95 from gathered terminal states.
   (def- col-stats-loop ((term f64-vec) (d i64) (n i64) (j i64)
@@ -1535,8 +1546,9 @@
     (if (fx= j d)
       (make-colstats means vars q05s q50s q95s)
       (let* ((col (extract-col term j d 0 n (f64-vec-make n 0.0)))
-             (mu (f64/ (sum-f64 col 0 n 0.0) (f64 n)))
-             (vr (if (fx> n 1) (f64/ (sum-sq-dev col mu 0 n 0.0) (f64 (fx- n 1))) 0.0))
+             (sc (num/unit-scale (vec-max-abs col 0 n 0.0)))
+             (mu (col-mean col n sc))
+             (vr (if (fx> n 1) (f64/ (f64/ (f64/ (sum-sq-dev col mu sc 0 n 0.0) (f64 (fx- n 1))) sc) sc) 0.0))
              (s (sort-f64 col)))
         (col-stats-loop term d n (fx+ j 1)
                         (f64-vec-set means j mu) (f64-vec-set vars j vr)
@@ -1550,13 +1562,35 @@
       (let ((v (f64-vec-ref fpts i)))
         (fpt-sum fpts (fx+ i 1) n (if (f64ge? v 0.0) (f64+ acc v) acc)))))
 
-  ;; Two-pass sum of squared deviations among hitting paths.
-  (def- fpt-sq-dev ((fpts f64-vec) (mu f64) (i i64) (n i64) (acc f64)) -> f64
+  ;; Largest hitting time (0.0 when no path hit; misses are stored as -1.0).
+  (def- fpt-max ((fpts f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc (let ((v (f64-vec-ref fpts i))) (fpt-max fpts (fx+ i 1) n (if (f64> v acc) v acc)))))
+
+  ;; Sum of hitting times shifted by top in exact power-of-two units sc.
+  (def- fpt-shifted ((fpts f64-vec) (top f64) (sc f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc
+      (let ((v (f64-vec-ref fpts i)))
+        (fpt-shifted fpts top sc (fx+ i 1) n (if (f64ge? v 0.0) (f64+ acc (f64- (f64* sc v) (f64* sc top))) acc)))))
+
+  ;; Mean hitting time; times beyond [1e-100, 1e100] are summed around the largest one in exact power-of-two units,
+  ;; so 1000 hits at 1.5e306 neither overflow the sum nor leave rounding noise whose square overflows the variance.
+  (def- fpt-mean ((fpts f64-vec) (n i64) (hits i64) (sc f64)) -> f64
+    (if (f64= sc 1.0) (f64/ (fpt-sum fpts 0 n 0.0) (f64 hits))
+      (let ((top (fpt-max fpts 0 n 0.0))) (f64+ top (f64/ (f64/ (fpt-shifted fpts top sc 0 n 0.0) (f64 hits)) sc)))))
+
+  ;; Two-pass sum of squared deviations among hitting paths, in the exact power-of-two units sc of fpt-mean.
+  (def- fpt-sq-dev ((fpts f64-vec) (mu f64) (sc f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc
       (let ((v (f64-vec-ref fpts i)))
         (if (f64ge? v 0.0)
-          (let ((e (f64- v mu))) (fpt-sq-dev fpts mu (fx+ i 1) n (f64+ acc (f64* e e))))
-          (fpt-sq-dev fpts mu (fx+ i 1) n acc)))))
+          (let ((e (f64- (f64* sc v) (f64* sc mu)))) (fpt-sq-dev fpts mu sc (fx+ i 1) n (f64+ acc (f64* e e))))
+          (fpt-sq-dev fpts mu sc (fx+ i 1) n acc)))))
+
+  ;; (mean . sample variance) of the hitting times, with the scaled sums of fpt-mean for extreme time steps.
+  (def- fpt-moments ((fpts f64-vec) (n i64) (hits i64)) -> (pair f64 f64)
+    (let* ((sc (num/unit-scale (fpt-max fpts 0 n 0.0)))
+           (mfpt (if (fx> hits 0) (fpt-mean fpts n hits sc) 0.0)))
+      (cons mfpt (if (fx> hits 1) (f64/ (f64/ (f64/ (fpt-sq-dev fpts mfpt sc 0 n 0.0) (f64 (fx- hits 1))) sc) sc) 0.0))))
 
   ;; Reduces chunk outputs into a validated EnsembleStats struct.
   (def- finalize-ensemble ((parts (vec ChunkOut)) (nc i64) (d i64) (n i64)) -> (r/Result EnsembleStats str)
@@ -1570,8 +1604,7 @@
                (cols (col-stats-loop term d n 0 (f64-vec-make d 0.0) (f64-vec-make d 0.0)
                                      (f64-vec-make d 0.0) (f64-vec-make d 0.0) (f64-vec-make d 0.0)))
                (hprob (f64/ (f64 hits) (f64 n)))
-               (mfpt (if (fx> hits 0) (f64/ (fpt-sum fpts 0 n 0.0) (f64 hits)) 0.0))
-               (vfpt (if (fx> hits 1) (f64/ (fpt-sq-dev fpts mfpt 0 n 0.0) (f64 (fx- hits 1))) 0.0)))
+               (fm (fpt-moments fpts n hits)) (mfpt (car fm)) (vfpt (cdr fm)))
           (if (and (stoch-lanes-finite? (colstats-means cols)) (stoch-lanes-finite? (colstats-vars cols))
                    (stoch-lanes-finite? (colstats-q05s cols)) (stoch-lanes-finite? (colstats-q50s cols))
                    (stoch-lanes-finite? (colstats-q95s cols))
@@ -1737,11 +1770,16 @@
           (collect-hits fpts (fx+ i 1) n (fx+ k 1) (f64-vec-set out k v))
           (collect-hits fpts (fx+ i 1) n k out)))))
 
-  ;; Computes censored mean E[min(tau, T)] across all paths.
-  (def- censored-sum ((fpts f64-vec) (t-max f64) (i i64) (n i64) (acc f64)) -> f64
+  ;; Computes the censored sum of min(tau, T) across all paths in exact power-of-two units sc.
+  (def- censored-sum ((fpts f64-vec) (t-max f64) (sc f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc
       (let ((v (f64-vec-ref fpts i)))
-        (censored-sum fpts t-max (fx+ i 1) n (f64+ acc (if (f64ge? v 0.0) v t-max))))))
+        (censored-sum fpts t-max sc (fx+ i 1) n (f64+ acc (f64* sc (if (f64ge? v 0.0) v t-max)))))))
+
+  ;; Censored mean E[min(tau, T)]; a horizon T beyond [1e-100, 1e100] is summed in exact power-of-two units
+  ;; (sc = 1 otherwise, bit-identical), so n paths near DBL_MAX cannot overflow the sum.
+  (def- censored-mean ((fpts f64-vec) (t-max f64) (n i64)) -> f64
+    (let ((sc (num/unit-scale t-max))) (f64/ (f64/ (censored-sum fpts t-max sc 0 n 0.0) (f64 n)) sc)))
 
   ;; Runs barrier-stopping Ornstein-Uhlenbeck first-passage Monte Carlo with bit-exact serial == 1c == 8c parity.
   (def stoch-ou-first-passage-par ((x0 f64) (theta f64) (mu f64) (sigma f64) (barrier f64) (barrier-up bool)
@@ -1785,9 +1823,8 @@
                   (fpts (car fp-pair))
                   (hits (cdr fp-pair))
                   (hprob (f64/ (f64 hits) (f64 n)))
-                  (mfpt (if (fx> hits 0) (f64/ (fpt-sum fpts 0 n 0.0) (f64 hits)) 0.0))
-                  (vfpt (if (fx> hits 1) (f64/ (fpt-sq-dev fpts mfpt 0 n 0.0) (f64 (fx- hits 1))) 0.0))
-                  (mcens (f64/ (censored-sum fpts t-max 0 n 0.0) (f64 n)))
+                  (fm (fpt-moments fpts n hits)) (mfpt (car fm)) (vfpt (cdr fm))
+                  (mcens (censored-mean fpts t-max n))
                   (q50 (if (fx> hits 0)
                          (let ((hs (sort-f64 (collect-hits fpts 0 n 0 (f64-vec-make hits 0.0)))))
                            (sorted-quantile hs hits 0.5))
