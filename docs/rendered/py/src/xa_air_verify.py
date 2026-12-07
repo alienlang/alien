@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3986,6 +3986,139 @@ def xa_air_v_rt_returns_val_p(cname, fn_map):
     else:
         return None
 
+# Checks a tail call's `(attr ret-guard K)`: `rt_tail_guard` checks and returns one tagged value, so K must be a known
+# guard kind and the caller must return exactly one `val` (not var-results).
+def xa_air_v_check_tailcall_rg(rk, opstr, fn_map, fn_rets, fn_name, blk_name, src, errs):
+    cur_fn = xa_sb_get_val(fn_name, fn_map)
+    vr_p = (None if (cur_fn is None) else xa_air_v_has_attr_p(xa_air_fn_attrs(cur_fn), "var-results"))
+    if (not al_truthy(xa_air_v_ret_guard_kind_valid_p(rk))):
+        return xa_air_v_push_err(errs, fn_name, blk_name, src, ("Invalid ret-guard kind on " + opstr))
+    elif (al_truthy(vr_p) or
+        (not (pairp(fn_rets) and
+            (tail(fn_rets) is None) and
+            al_truthy(xa_air_v_type_is_p(head(fn_rets), "val"))))):
+        return xa_air_v_push_err(
+            errs,
+            fn_name,
+            blk_name,
+            src,
+            (opstr + " ret-guard requires single val return signature")
+        )
+    else:
+        return errs
+
+# Checks that the results `cre-ts` of an unguarded tail callee `cname` (a module function) are results the caller can
+# hand back unchanged: identical types, or no more `val`s than an all-`val` caller returns.
+def xa_air_v_check_tailcall_rets(cname, cre_ts, fn_rets, fn_name, blk_name, src, opstr, errs):
+    if (al_truthy(xa_air_v_all_val_types_p(cre_ts)) and
+        al_truthy(xa_air_v_all_val_types_p(fn_rets)) and
+        (xa_list_len(cre_ts) <= xa_list_len(fn_rets))):
+        return errs
+    else:
+        return xa_air_v_check_type_lists_match(cre_ts, fn_rets, 0, cname, fn_name, blk_name, src, opstr, errs)
+
+# Checks a direct `tailcall`/`tailcall.u` to module function `callee`: its parameter types, and results the caller can
+# hand back unchanged (xa-air-v-check-tailcall-rets; all `val` behind a `ret-guard`).
+def xa_air_v_check_tailcall_direct(cname, callee, args, rg_a, valtbl, fn_rets, fn_name, blk_name, src, opstr, errs):
+    eb = xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, errs)
+    cre_ts = xa_air_fn_rets(callee)
+    if (not (rg_a is None)):
+        if al_truthy(xa_air_v_all_val_types_p(cre_ts)):
+            return eb
+        else:
+            return xa_air_v_push_err(
+                eb,
+                fn_name,
+                blk_name,
+                src,
+                xa_cat4(opstr, " to ", cname, " ret-guard callee must return val results")
+            )
+    else:
+        return xa_air_v_check_tailcall_rets(cname, cre_ts, fn_rets, fn_name, blk_name, src, opstr, eb)
+
+# True when the `tailcall.rt` target `cname` outside the module is a runtime routine returning tagged values: a closure
+# dispatcher or an `rt_b_*` builtin other than `rt_b_error`, which never returns.
+def xa_air_v_rt_tagged_val_name_p(cname):
+    return (
+        stringp(cname) and
+        (
+            al_bool((not al_equal(cname, "rt_b_error"))) and
+            (
+                al_equal(cname, "rt_call_clo") or
+                (
+                    al_equal(cname, "rt_call_clo_vec") or
+                    (al_bool((al_len(cname) >= 5)) and al_equal(al_sub(cname, 0, 5), "rt_b_"))
+                )
+            )
+        )
+    )
+
+# Error text for a closure or tagged-`val` runtime tail call from a caller whose results are not one or more `val`s.
+def xa_air_v_tailcall_val_ret_msg(head_2, fn_rets):
+    return (head_2 + (
+        " requires an all-val caller return signature (the caller returns no values)"
+        if (fn_rets is None)
+        else " requires an all-val caller return signature"
+    ))
+
+# Verifies a tail-call terminator: its TC extra arguments, its `ret-guard`, a direct or module-defined `tailcall.rt`
+# callee's signature, and the caller's results for a closure or tagged-`val` runtime target: the caller hands them back
+# unchanged, so its results must be one or more `val`s (not an unboxed `f64`, not none).
+def xa_air_v_check_tailcall_term(term, opstr, args, valtbl, fn_map, fn_rets, fn_name, blk_name, src, errs):
+    xargs = ((
+        tail(tail(args))
+        if (al_equal(xa_air_v_callee_name(args), "rt_b_funcall") and pairp(args) and pairp(tail(args)))
+        else None
+    ) if al_equal(opstr, "tailcall.rt") else (tail(args) if pairp(args) else None))
+    exqw = (0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0))
+    ea0 = xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, errs)
+    rg_a = xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard")
+    ea = (
+        ea0
+        if (rg_a is None)
+        else xa_air_v_check_tailcall_rg(tail(rg_a), opstr, fn_map, fn_rets, fn_name, blk_name, src, ea0)
+    )
+    cname = xa_air_v_callee_name(args)
+    callee = (None if (cname is None) else xa_sb_get_val(cname, fn_map))
+    if (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")):
+        if (callee is None):
+            return ea
+        else:
+            return xa_air_v_check_tailcall_direct(cname, callee, args, rg_a, valtbl, fn_rets, fn_name, blk_name, src, opstr, ea)
+    elif (al_equal(opstr, "tailcall.rt") and (not (rg_a is None))):
+        if al_truthy(xa_air_v_rt_returns_val_p(cname, fn_map)):
+            return ea
+        else:
+            return xa_air_v_push_err(
+                ea,
+                fn_name,
+                blk_name,
+                src,
+                ("tailcall.rt ret-guard target must return tagged val: " + str(cname))
+            )
+    elif (al_equal(opstr, "tailcall.rt") and (not (callee is None))):
+        return xa_air_v_check_tailcall_rets(cname, xa_air_fn_rets(callee), fn_rets, fn_name, blk_name, src, opstr, ea)
+    elif ((not (rg_a is None)) or (pairp(fn_rets) and al_truthy(xa_air_v_all_val_types_p(fn_rets)))):
+        return ea
+    elif al_equal(opstr, "tailcall.clo"):
+        return xa_air_v_push_err(
+            ea,
+            fn_name,
+            blk_name,
+            src,
+            xa_air_v_tailcall_val_ret_msg("tailcall.clo", fn_rets)
+        )
+    elif (al_equal(opstr, "tailcall.rt") and al_truthy(xa_air_v_rt_tagged_val_name_p(cname))):
+        return xa_air_v_push_err(
+            ea,
+            fn_name,
+            blk_name,
+            src,
+            xa_air_v_tailcall_val_ret_msg(("tailcall.rt to " + cname), fn_rets)
+        )
+    else:
+        return ea
+
 # Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
 def xa_air_v_check_term_struct(term, blocks, blkidx, valtbl, data_map, fn_map, fn_rets, fn_name, blk_name, errs):
     if (term is None):
@@ -4129,97 +4262,7 @@ def xa_air_v_check_term_struct(term, blocks, blkidx, valtbl, data_map, fn_map, f
             )(xa_air_v_op_type(head(args), valtbl))
             if pairp(args)
             else e2
-        ) if al_equal(opstr, "switch") else (xa_air_v_check_trap_term(args, fn_name, blk_name, src, e2) if al_equal(opstr, "trap") else ((
-            lambda xargs:
-                (
-                    lambda exqw:
-                        (
-                            lambda ea0:
-                                (
-                                    lambda rg_a:
-                                        (
-                                            lambda ea:
-                                                ((
-                                                    lambda cname:
-                                                        (
-                                                            lambda callee:
-                                                                (
-                                                                    ea
-                                                                    if (callee is None)
-                                                                    else (
-                                                                        lambda eb:
-                                                                            (
-                                                                                (
-                                                                                    eb
-                                                                                    if al_truthy(xa_air_v_all_val_types_p(xa_air_fn_rets(callee)))
-                                                                                    else xa_air_v_push_err(
-                                                                                        eb,
-                                                                                        fn_name,
-                                                                                        blk_name,
-                                                                                        src,
-                                                                                        xa_cat4(opstr, " to ", cname, " ret-guard callee must return val results")
-                                                                                    )
-                                                                                )
-                                                                                if (not (rg_a is None))
-                                                                                else (
-                                                                                    lambda cre_ts:
-                                                                                        (
-                                                                                            eb
-                                                                                            if (al_truthy(xa_air_v_all_val_types_p(cre_ts)) and
-                                                                                                al_truthy(xa_air_v_all_val_types_p(fn_rets)) and
-                                                                                                (xa_list_len(cre_ts) <= xa_list_len(fn_rets)))
-                                                                                            else xa_air_v_check_type_lists_match(cre_ts, fn_rets, 0, cname, fn_name, blk_name, src, opstr, eb)
-                                                                                        )
-                                                                                )(xa_air_fn_rets(callee))
-                                                                            )
-                                                                    )(xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, ea))
-                                                                )
-                                                        )((None if (cname is None) else xa_sb_get_val(cname, fn_map)))
-                                                )(xa_air_v_callee_name(args)) if (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")) else ((
-                                                    lambda cname:
-                                                        (
-                                                            ea
-                                                            if al_truthy(xa_air_v_rt_returns_val_p(cname, fn_map))
-                                                            else xa_air_v_push_err(
-                                                                ea,
-                                                                fn_name,
-                                                                blk_name,
-                                                                src,
-                                                                ("tailcall.rt ret-guard target must return tagged val: " + str(cname))
-                                                            )
-                                                        )
-                                                )(xa_air_v_callee_name(args)) if (al_equal(opstr, "tailcall.rt") and (not (rg_a is None))) else ea))
-                                        )((
-                                                ea0
-                                                if (rg_a is None)
-                                                else (
-                                                    lambda rk:
-                                                        (
-                                                            lambda cur_fn:
-                                                                (
-                                                                    lambda vr_p:
-                                                                        (xa_air_v_push_err(ea0, fn_name, blk_name, src, ("Invalid ret-guard kind on " + opstr)) if (not al_truthy(xa_air_v_ret_guard_kind_valid_p(rk))) else (xa_air_v_push_err(
-                                                                            ea0,
-                                                                            fn_name,
-                                                                            blk_name,
-                                                                            src,
-                                                                            (opstr + " ret-guard requires single val return signature")
-                                                                        ) if (al_truthy(vr_p) or
-                                                                            (not (pairp(fn_rets) and
-                                                                                (tail(fn_rets) is None) and
-                                                                                al_truthy(xa_air_v_type_is_p(head(fn_rets), "val"))))) else ea0))
-                                                                )((None if (cur_fn is None) else xa_air_v_has_attr_p(xa_air_fn_attrs(cur_fn), "var-results")))
-                                                        )(xa_sb_get_val(fn_name, fn_map))
-                                                )(tail(rg_a))
-                                            ))
-                                )(xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard"))
-                        )(xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e2))
-                )((0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0)))
-        )(((
-                tail(tail(args))
-                if (al_equal(xa_air_v_callee_name(args), "rt_b_funcall") and pairp(args) and pairp(tail(args)))
-                else None
-            ) if al_equal(opstr, "tailcall.rt") else (tail(args) if pairp(args) else None))) if al_truthy(xa_air_v_tailcall_op_p(opstr)) else e2)))))))
+        ) if al_equal(opstr, "switch") else (xa_air_v_check_trap_term(args, fn_name, blk_name, src, e2) if al_equal(opstr, "trap") else (xa_air_v_check_tailcall_term(term, opstr, args, valtbl, fn_map, fn_rets, fn_name, blk_name, src, e2) if al_truthy(xa_air_v_tailcall_op_p(opstr)) else e2)))))))
         return e3
 
 # Iterates over all basic blocks to verify blkidx consistency, block params, instructions, and terminators.

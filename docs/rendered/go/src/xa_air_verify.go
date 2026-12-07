@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3798,6 +3798,159 @@ func xaAirVRtReturnsValP(cname any, fnMap any) any {
 	}
 }
 
+// Checks a tail call's `(attr ret-guard K)`: `rt_tail_guard` checks and returns one tagged value, so K must be a known
+// guard kind and the caller must return exactly one `val` (not var-results).
+func xaAirVCheckTailcallRg(rk any, opstr any, fnMap any, fnRets any, fnName any, blkName any, src any, errs any) any {
+	curFn := xaSbGetVal(fnName, fnMap)
+	vrP := func() any { if (curFn == nil) { return nil }; return xaAirVHasAttrP(xaAirFnAttrs(curFn), "var-results") }()
+	if (!alTruthy(xaAirVRetGuardKindValidP(rk))) {
+		return xaAirVPushErr(errs, fnName, blkName, src, alCat("Invalid ret-guard kind on ", opstr))
+	} else if (alTruthy(vrP) ||
+		(!(pairp(fnRets) && (alTail(fnRets) == nil) && alTruthy(xaAirVTypeIsP(alHead(fnRets), "val"))))) {
+		return xaAirVPushErr(
+			errs,
+			fnName,
+			blkName,
+			src,
+			alCat(opstr, " ret-guard requires single val return signature"),
+		)
+	} else {
+		return errs
+	}
+}
+
+// Checks that the results `cre-ts` of an unguarded tail callee `cname` (a module function) are results the caller can
+// hand back unchanged: identical types, or no more `val`s than an all-`val` caller returns.
+func xaAirVCheckTailcallRets(cname any, creTs any, fnRets any, fnName any, blkName any, src any, opstr any, errs any) any {
+	if (alTruthy(xaAirVAllValTypesP(creTs)) &&
+		alTruthy(xaAirVAllValTypesP(fnRets)) &&
+		(xaListLen(creTs) <= xaListLen(fnRets))) {
+		return errs
+	} else {
+		return xaAirVCheckTypeListsMatch(creTs, fnRets, 0, cname, fnName, blkName, src, opstr, errs)
+	}
+}
+
+// Checks a direct `tailcall`/`tailcall.u` to module function `callee`: its parameter types, and results the caller can
+// hand back unchanged (xa-air-v-check-tailcall-rets; all `val` behind a `ret-guard`).
+func xaAirVCheckTailcallDirect(cname any, callee any, args any, rgA any, valtbl any, fnRets any, fnName any, blkName any, src any, opstr any, errs any) any {
+	eb := xaAirVCheckCallSigArgs(
+		alTail(args),
+		xaAirFnParams(callee),
+		0,
+		cname,
+		valtbl,
+		fnName,
+		blkName,
+		src,
+		opstr,
+		errs,
+	)
+	creTs := xaAirFnRets(callee)
+	if (!(rgA == nil)) {
+		if alTruthy(xaAirVAllValTypesP(creTs)) {
+			return eb
+		} else {
+			return xaAirVPushErr(
+				eb,
+				fnName,
+				blkName,
+				src,
+				xaCat4(opstr, " to ", cname, " ret-guard callee must return val results"),
+			)
+		}
+	} else {
+		return xaAirVCheckTailcallRets(cname, creTs, fnRets, fnName, blkName, src, opstr, eb)
+	}
+}
+
+// True when the `tailcall.rt` target `cname` outside the module is a runtime routine returning tagged values: a closure
+// dispatcher or an `rt_b_*` builtin other than `rt_b_error`, which never returns.
+func xaAirVRtTaggedValNameP(cname any) any {
+	return (stringp(cname) &&
+		(!(alEqual(cname, "rt_b_error"))) &&
+		(alEqual(cname, "rt_call_clo") ||
+			alEqual(cname, "rt_call_clo_vec") ||
+			((alLen(cname) >= 5) && alEqual(alSub(cname, 0, 5), "rt_b_"))))
+}
+
+// Error text for a closure or tagged-`val` runtime tail call from a caller whose results are not one or more `val`s.
+func xaAirVTailcallValRetMsg(head any, fnRets any) any {
+	return alCat(head, func() any { if (fnRets == nil) { return " requires an all-val caller return signature (the caller returns no values)" }; return " requires an all-val caller return signature" }())
+}
+
+// Verifies a tail-call terminator: its TC extra arguments, its `ret-guard`, a direct or module-defined `tailcall.rt`
+// callee's signature, and the caller's results for a closure or tagged-`val` runtime target: the caller hands them back
+// unchanged, so its results must be one or more `val`s (not an unboxed `f64`, not none).
+func xaAirVCheckTailcallTerm(term any, opstr any, args any, valtbl any, fnMap any, fnRets any, fnName any, blkName any, src any, errs any) any {
+	xargs := func() any {
+		if alEqual(opstr, "tailcall.rt") {
+			if (alEqual(xaAirVCalleeName(args), "rt_b_funcall") && pairp(args) && pairp(alTail(args))) {
+				return alTail(alTail(args))
+			} else {
+				return nil
+			}
+		} else if pairp(args) {
+			return alTail(args)
+		} else {
+			return nil
+		}
+	}()
+	exqw := func() any { if (xargs == nil) { return 0 }; return xaAirVExtraQwordsOps(xargs, valtbl, 0, 0, 0) }()
+	ea0 := xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, errs)
+	rgA := xaAirVGetAttr(xaAirTermAttrs(term), "ret-guard")
+	ea := func() any { if (rgA == nil) { return ea0 }; return xaAirVCheckTailcallRg(alTail(rgA), opstr, fnMap, fnRets, fnName, blkName, src, ea0) }()
+	cname := xaAirVCalleeName(args)
+	callee := func() any { if (cname == nil) { return nil }; return xaSbGetVal(cname, fnMap) }()
+	if (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) {
+		if (callee == nil) {
+			return ea
+		} else {
+			return xaAirVCheckTailcallDirect(
+				cname,
+				callee,
+				args,
+				rgA,
+				valtbl,
+				fnRets,
+				fnName,
+				blkName,
+				src,
+				opstr,
+				ea,
+			)
+		}
+	} else if (alEqual(opstr, "tailcall.rt") && (!(rgA == nil))) {
+		if alTruthy(xaAirVRtReturnsValP(cname, fnMap)) {
+			return ea
+		} else {
+			return xaAirVPushErr(
+				ea,
+				fnName,
+				blkName,
+				src,
+				alCat("tailcall.rt ret-guard target must return tagged val: ", alStr(cname)),
+			)
+		}
+	} else if (alEqual(opstr, "tailcall.rt") && (!(callee == nil))) {
+		return xaAirVCheckTailcallRets(cname, xaAirFnRets(callee), fnRets, fnName, blkName, src, opstr, ea)
+	} else if ((!(rgA == nil)) || (pairp(fnRets) && alTruthy(xaAirVAllValTypesP(fnRets)))) {
+		return ea
+	} else if alEqual(opstr, "tailcall.clo") {
+		return xaAirVPushErr(ea, fnName, blkName, src, xaAirVTailcallValRetMsg("tailcall.clo", fnRets))
+	} else if (alEqual(opstr, "tailcall.rt") && alTruthy(xaAirVRtTaggedValNameP(cname))) {
+		return xaAirVPushErr(
+			ea,
+			fnName,
+			blkName,
+			src,
+			xaAirVTailcallValRetMsg(alCat("tailcall.rt to ", cname), fnRets),
+		)
+	} else {
+		return ea
+	}
+}
+
 // Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
 func xaAirVCheckTermStruct(term any, blocks any, blkidx any, valtbl any, dataMap any, fnMap any, fnRets any, fnName any, blkName any, errs any) any {
 	if (term == nil) {
@@ -3946,102 +4099,7 @@ func xaAirVCheckTermStruct(term any, blocks any, blkidx any, valtbl any, dataMap
 			} else if alEqual(opstr, "trap") {
 				return xaAirVCheckTrapTerm(args, fnName, blkName, src, e2)
 			} else if alTruthy(xaAirVTailcallOpP(opstr)) {
-				xargs := func() any {
-					if alEqual(opstr, "tailcall.rt") {
-						if (alEqual(xaAirVCalleeName(args), "rt_b_funcall") && pairp(args) && pairp(alTail(args))) {
-							return alTail(alTail(args))
-						} else {
-							return nil
-						}
-					} else if pairp(args) {
-						return alTail(args)
-					} else {
-						return nil
-					}
-				}()
-				exqw := func() any { if (xargs == nil) { return 0 }; return xaAirVExtraQwordsOps(xargs, valtbl, 0, 0, 0) }()
-				ea0 := xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e2)
-				rgA := xaAirVGetAttr(xaAirTermAttrs(term), "ret-guard")
-				ea := func() any {
-					if (rgA == nil) {
-						return ea0
-					} else {
-						rk := alTail(rgA)
-						curFn := xaSbGetVal(fnName, fnMap)
-						vrP := func() any { if (curFn == nil) { return nil }; return xaAirVHasAttrP(xaAirFnAttrs(curFn), "var-results") }()
-						if (!alTruthy(xaAirVRetGuardKindValidP(rk))) {
-							return xaAirVPushErr(ea0, fnName, blkName, src, alCat("Invalid ret-guard kind on ", opstr))
-						} else if (alTruthy(vrP) ||
-							(!(pairp(fnRets) && (alTail(fnRets) == nil) && alTruthy(xaAirVTypeIsP(alHead(fnRets), "val"))))) {
-							return xaAirVPushErr(
-								ea0,
-								fnName,
-								blkName,
-								src,
-								alCat(opstr, " ret-guard requires single val return signature"),
-							)
-						} else {
-							return ea0
-						}
-					}
-				}()
-				if (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) {
-					cname := xaAirVCalleeName(args)
-					callee := func() any { if (cname == nil) { return nil }; return xaSbGetVal(cname, fnMap) }()
-					if (callee == nil) {
-						return ea
-					} else {
-						eb := xaAirVCheckCallSigArgs(
-							alTail(args),
-							xaAirFnParams(callee),
-							0,
-							cname,
-							valtbl,
-							fnName,
-							blkName,
-							src,
-							opstr,
-							ea,
-						)
-						if (!(rgA == nil)) {
-							if alTruthy(xaAirVAllValTypesP(xaAirFnRets(callee))) {
-								return eb
-							} else {
-								return xaAirVPushErr(
-									eb,
-									fnName,
-									blkName,
-									src,
-									xaCat4(opstr, " to ", cname, " ret-guard callee must return val results"),
-								)
-							}
-						} else {
-							creTs := xaAirFnRets(callee)
-							if (alTruthy(xaAirVAllValTypesP(creTs)) &&
-								alTruthy(xaAirVAllValTypesP(fnRets)) &&
-								(xaListLen(creTs) <= xaListLen(fnRets))) {
-								return eb
-							} else {
-								return xaAirVCheckTypeListsMatch(creTs, fnRets, 0, cname, fnName, blkName, src, opstr, eb)
-							}
-						}
-					}
-				} else if (alEqual(opstr, "tailcall.rt") && (!(rgA == nil))) {
-					cname := xaAirVCalleeName(args)
-					if alTruthy(xaAirVRtReturnsValP(cname, fnMap)) {
-						return ea
-					} else {
-						return xaAirVPushErr(
-							ea,
-							fnName,
-							blkName,
-							src,
-							alCat("tailcall.rt ret-guard target must return tagged val: ", alStr(cname)),
-						)
-					}
-				} else {
-					return ea
-				}
+				return xaAirVCheckTailcallTerm(term, opstr, args, valtbl, fnMap, fnRets, fnName, blkName, src, e2)
 			} else {
 				return e2
 			}

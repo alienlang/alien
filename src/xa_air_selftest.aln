@@ -2649,7 +2649,64 @@
                     (list "term-has-no-order" (cat prefix "(ret (ord io-seq)))))")))))
     (xa-air-m4a-check-reject-all bad nil (xa-air-m4a-check-pass-all good nil errs))))
 
-;; End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
+;; Tail calls hand the callee's results to the caller's caller unchanged, so a closure or `rt_b_*` target (tagged
+;; `val`s) and a direct or module-defined `tailcall.rt` callee must match the caller's return types: a raw `f64` return
+;; (the unboxed convention) or no results take neither a `ret-guard` nor a `val` result, while `val` callers, matching
+;; raw tail calls and the never-returning `rt_b_error` stay legal.
+(def xa-air-m4a-tailcall-stage (errs)
+  (let* ((eff "(attrs (effects read write alloc move hp trap div noreturn))")
+         (g-val (cat "(func g ((y val)) -> (val) " eff " (block entry ((y val)) (ret y)))"))
+         (g-f64 (cat "(func g ((y f64)) -> (f64) " eff " (block entry ((y f64)) (ret y)))"))
+         (r-f64 (cat "(func rt_raw_f64 ((y f64)) -> (f64) " eff " (block entry ((y f64)) (ret y)))"))
+         (r-i64 (cat "(func rt_raw_i64 ((y i64)) -> (i64) " eff " (block entry ((y i64)) (ret y)))"))
+         (r-val2 (cat "(func rt_val2 ((y val)) -> (val val) " eff " (block entry ((y val)) (ret y y)))"))
+         (fv (cat "(func f ((c val) (x val)) -> (f64) " eff " (block entry ((c val) (x val)) "))
+         (vv (cat "(func f ((c val) (x val)) -> (val) " eff " (block entry ((c val) (x val)) "))
+         (v0 (cat "(func f ((c val) (x val)) -> () " eff " (block entry ((c val) (x val)) "))
+         (bad
+           (list
+             (list "tcclo-guard-raw-f64-ret" (cat "(air-module m " fv "(tailcall.clo c x (attr ret-guard \"f64\") (attr pure t)))))")
+               "tailcall.clo ret-guard requires single val return signature")
+             (list "tcclo-raw-f64-ret" (cat "(air-module m " fv "(tailcall.clo c x (attr pure t)))))")
+               "tailcall.clo requires an all-val caller return signature")
+             (list "tcclo-void-ret" (cat "(air-module m " v0 "(tailcall.clo c x (attr pure t)))))")
+               "tailcall.clo requires an all-val caller return signature (the caller returns no values)")
+             (list "tcrt-funcall-raw-f64-ret" (cat "(air-module m " fv "(tailcall.rt (sym rt_b_funcall) c x))))")
+               "tailcall.rt to rt_b_funcall requires an all-val caller return signature")
+             (list "tcrt-funcall-void-ret" (cat "(air-module m " v0 "(tailcall.rt (sym rt_b_funcall) c x))))")
+               "tailcall.rt to rt_b_funcall requires an all-val caller return signature (the caller returns no values)")
+             (list "tcrt-apply-guard-raw-f64-ret"
+               (cat "(air-module m " fv "(tailcall.rt (sym rt_b_apply) c x (attr ret-guard \"f64\")))))")
+               "tailcall.rt ret-guard requires single val return signature")
+             (list "tcrt-module-raw-f64-callee-val-ret"
+               (cat "(air-module m " r-f64 " (func f ((x f64)) -> (val) " eff " (block entry ((x f64)) (tailcall.rt (sym rt_raw_f64) x))))")
+               "tailcall.rt to rt_raw_f64 ret #0 does not match caller return type")
+             (list "tcrt-module-raw-i64-callee-f64-ret"
+               (cat "(air-module m " r-i64 " (func f ((x i64)) -> (f64) " eff " (block entry ((x i64)) (tailcall.rt (sym rt_raw_i64) x))))")
+               "tailcall.rt to rt_raw_i64 ret #0 does not match caller return type")
+             (list "tcrt-module-val2-callee-val-ret"
+               (cat "(air-module m " r-val2 " (func f ((x val)) -> (val) " eff " (block entry ((x val)) (tailcall.rt (sym rt_val2) x))))")
+               "tailcall.rt to rt_val2 return arity does not match caller")
+             (list "tc-val-callee-raw-f64-ret" (cat "(air-module m " g-val " " fv "(tailcall (sym g) x))))")
+               "tailcall to g ret #0 does not match caller return type")
+             (list "tc-raw-f64-callee-val-ret"
+               (cat "(air-module m " g-f64 " (func f ((x f64)) -> (val) " eff " (block entry ((x f64)) (tailcall (sym g) x))))")
+               "tailcall to g ret #0 does not match caller return type")))
+         (good
+           (list
+             (list "tcclo-guard-val-ret" (cat "(air-module m " vv "(tailcall.clo c x (attr ret-guard \"f64\") (attr pure t)))))"))
+             (list "tcrt-funcall-val-ret" (cat "(air-module m " vv "(tailcall.rt (sym rt_b_funcall) c x))))"))
+             (list "tcrt-error-void-ret" (cat "(air-module m " v0 "(tailcall.rt (sym rt_b_error) c x))))"))
+             (list "tcrt-module-raw-f64-callee-raw-f64-ret"
+               (cat "(air-module m " r-f64 " (func f ((x f64)) -> (f64) " eff " (block entry ((x f64)) (tailcall.rt (sym rt_raw_f64) x))))"))
+             (list "tcrt-module-val-callee-val2-ret"
+               (cat "(air-module m " g-val " (func f ((x val)) -> (val val) " eff " (block entry ((x val)) (tailcall.rt (sym g) x))))"))
+             (list "tc-raw-f64-callee-raw-f64-ret"
+               (cat "(air-module m " g-f64 " (func f ((x f64)) -> (f64) " eff " (block entry ((x f64)) (tailcall (sym g) x))))")))))
+    (xa-air-m4a-check-pass-all good nil (xa-air-m4a-check-reject-msg bad nil errs))))
+
+;; End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
+;; and tail-call return signatures.
 (def xa-air-m4a-selftest ()
   (let* ((e0 (xa-air-m4a-check-tc-slots
                (list (list "thread-kind" 8) (list "old-alt-start" 64) (list "old-alt-end" 72)
@@ -2660,5 +2717,5 @@
                      (list "efw" 66560))
                nil))
          (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
-         (e9 (xa-air-m4a-mmio-stage e8)))
+         (e9 (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8))))
     (if (null e9) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e9)))))

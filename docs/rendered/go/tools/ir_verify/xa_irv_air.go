@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3844,10 +3844,49 @@ func xavAirRtReturnsValP(cn *string, sigm map[string]any) bool {
 	}
 }
 
+// Whether a tailcall.rt target outside the module returns tagged values (xa-air-v-rt-tagged-val-name-p): a closure
+// dispatcher or an rt_b_* builtin other than rt_b_error, which never returns.
+// local
+func xavAirRtTaggedValNameP(cn *string) bool {
+	return (stringp(cn) &&
+		(!(alEqual(cn, "rt_b_error"))) &&
+		(alEqual(cn, "rt_call_clo") ||
+			alEqual(cn, "rt_call_clo_vec") ||
+			((alLen(cn) >= 5) && alEqual(alSub(cn, 0, 5), "rt_b_"))))
+}
+
+// Results `crets` of an unguarded tail callee (a direct or module-defined tailcall.rt target) the caller can hand back
+// unchanged (xa-air-v-check-tailcall-rets): identical types, or no more vals than an all-val caller returns.
+// local
+func xavAirTailRetsErr(op string, cn any, crets any, frets any) *string {
+	if (alTruthy(xavAirAllValTysP(crets)) &&
+		alTruthy(xavAirAllValTysP(frets)) &&
+		(xavListLen(crets) <= xavListLen(frets))) {
+		return nil
+	} else if alEqual(crets, frets) {
+		return nil
+	} else {
+		return alCat(op, " to ", xavAirTyName(cn), " return types do not match the caller's result types")
+	}
+}
+
+// Error for a closure or tagged-val runtime tail call unless the caller returns one or more vals.
+// local
+func xavAirTailValRetErr(head string, frets any) *string {
+	if (pairp(frets) && alTruthy(xavAirAllValTysP(frets))) {
+		return nil
+	} else if (frets == nil) {
+		return alCat(head, " requires an all-val caller return signature (the caller returns no values)")
+	} else {
+		return alCat(head, " requires an all-val caller return signature")
+	}
+}
+
 // Tail-call typing (xa-air-v-check-term-struct): a direct tail call names a module function, passes its parameter
-// types and returns the caller's result types (an all-val callee may return fewer than an all-val caller); a
-// closure tail call takes val callee/arguments and needs an all-val caller return signature; a `ret-guard` needs a
-// valid kind, a single-val caller and a val-returning target.
+// types and returns the caller's result types (an all-val callee may return fewer than an all-val caller), as does an
+// unguarded tailcall.rt to a module function; a closure tail call takes val callee/arguments and needs a caller that
+// returns one or more vals, as does a tailcall.rt to a tagged-val runtime target; a `ret-guard` needs a valid kind, a
+// single-val caller and a val-returning target.
 func xavAirTailcallTypesErr(op string, args any, cls any, env []any) *string {
 	valTy := alAt(env, 2)
 	frets := alAt(env, 4)
@@ -3855,6 +3894,7 @@ func xavAirTailcallTypesErr(op string, args any, cls any, env []any) *string {
 	directP := (alEqual(op, "tailcall") || alEqual(op, "tailcall.u"))
 	sig := xavAirDirectSig(op, args, alAt(env, 1))
 	cn := xavAirCalleeName(args)
+	rtSig := func() any { if (alEqual(op, "tailcall.rt") && (!(cn == nil))) { return alMapGetOr(alAt(env, 1), cn, nil) }; return nil }()
 	if (alTruthy(alHead(rg)) && (!alTruthy(xavAirRetGuardKindP(alTail(rg))))) {
 		return alCat("Invalid ret-guard kind on ", op)
 	} else if (alTruthy(alHead(rg)) &&
@@ -3867,36 +3907,26 @@ func xavAirTailcallTypesErr(op string, args any, cls any, env []any) *string {
 		return alOr(
 			xavAirOpndsMatchErr(alTail(args), alHead(sig), valTy, alCat(op, " argument"), 0, nil),
 			func() any {
-				return func() any {
-					if alTruthy(alHead(rg)) {
-						if alTruthy(xavAirAllValTysP(alTail(sig))) {
-							return nil
-						} else {
-							return alCat(op, " to ", xavAirTyName(cn), " ret-guard callee must return val results")
-						}
-					} else if (alTruthy(xavAirAllValTysP(alTail(sig))) &&
-						alTruthy(xavAirAllValTysP(frets)) &&
-						(xavListLen(alTail(sig)) <= xavListLen(frets))) {
-						return nil
-					} else if alEqual(alTail(sig), frets) {
-						return nil
-					} else {
-						return alCat(op, " to ", xavAirTyName(cn), " return types do not match the caller's result types")
-					}
-				}()
+				return func() any { if alTruthy(alHead(rg)) { return func() any { if alTruthy(xavAirAllValTysP(alTail(sig))) { return nil }; return alCat(op, " to ", xavAirTyName(cn), " ret-guard callee must return val results") }() }; return xavAirTailRetsErr(op, cn, alTail(sig), frets) }()
 			},
 		)
 	} else if alEqual(op, "tailcall.clo") {
 		return alOr(
 			xavAirOpndsInErr(args, "val", valTy, op, 0),
 			func() any {
-				return func() any { if alTruthy(xavAirAllValTysP(frets)) { return nil }; return "tailcall.clo requires an all-val caller return signature" }()
+				return func() any { if alTruthy(alHead(rg)) { return nil }; return xavAirTailValRetErr(op, frets) }()
 			},
 		)
 	} else if (alTruthy(alHead(rg)) &&
 		alEqual(op, "tailcall.rt") &&
 		(!(alTruthy(xavAirRtReturnsValP(cn, alAt(env, 1)))))) {
 		return alCat("tailcall.rt ret-guard target must return tagged val: ", xavAirTyName(cn))
+	} else if (alTruthy(alHead(rg)) || (!(alEqual(op, "tailcall.rt")))) {
+		return nil
+	} else if (!(rtSig == nil)) {
+		return xavAirTailRetsErr(op, cn, alTail(rtSig), frets)
+	} else if alTruthy(xavAirRtTaggedValNameP(cn)) {
+		return xavAirTailValRetErr(alCat("tailcall.rt to ", xavAirTyName(cn)), frets)
 	} else {
 		return nil
 	}

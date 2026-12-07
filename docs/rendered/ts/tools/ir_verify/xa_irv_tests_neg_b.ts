@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 27 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -10667,6 +10667,288 @@ function xavAirNegGroup44(): readonly unknown[] {
   ];
 }
 
+/**
+ * Negative suite group 45 (tail-call result typing: a raw `f64` or empty return cannot take the result of a
+ * ret-guarded or tagged-val tail call, and direct and module-defined tailcall.rt callees must return the caller's types).
+ */
+// local
+function xavAirNegGroup45(): readonly unknown[] {
+  return [
+    cons(
+      "air-neg-tcclo-guard-raw-f64-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          [sym("f64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [
+              sym("tailcall.clo"),
+              sym("c"),
+              sym("x"),
+              [sym("attr"), sym("ret-guard"), "f64"],
+              [sym("attr"), sym("pure"), true]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tcclo-raw-f64-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          [sym("f64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [sym("tailcall.clo"), sym("c"), sym("x"), [sym("attr"), sym("pure"), true]]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tcrt-funcall-raw-f64-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          [sym("f64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("rt_b_funcall")], sym("c"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tcrt-apply-guard-raw-f64-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          [sym("f64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [
+              sym("tailcall.rt"),
+              [sym("sym"), sym("rt_b_apply")],
+              sym("c"),
+              sym("x"),
+              [sym("attr"), sym("ret-guard"), "f64"]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tc-val-callee-raw-f64-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("g"),
+          [[sym("y"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("f64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("tailcall"), [sym("sym"), sym("g")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tc-raw-f64-callee-val-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("g"),
+          [[sym("y"), sym("f64")]],
+          sym("->"),
+          [sym("f64")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("f64")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("f64")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("f64")]],
+            [sym("tailcall"), [sym("sym"), sym("g")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tcrt-module-raw-f64-callee-val-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("rt_raw_f64"),
+          [[sym("y"), sym("f64")]],
+          sym("->"),
+          [sym("f64")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("f64")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("f64")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("f64")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("rt_raw_f64")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tcrt-module-raw-i64-callee-f64-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("rt_raw_i64"),
+          [[sym("y"), sym("i64")]],
+          sym("->"),
+          [sym("i64")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("i64")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("i64")]],
+          sym("->"),
+          [sym("f64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("i64")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("rt_raw_i64")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tcrt-module-val2-callee-val-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("rt_val2"),
+          [[sym("y"), sym("val")]],
+          sym("->"),
+          [sym("val"), sym("val")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("val")]], [sym("ret"), sym("y"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("rt_val2")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tcclo-void-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          null,
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [sym("tailcall.clo"), sym("c"), sym("x"), [sym("attr"), sym("pure"), true]]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-tcrt-funcall-void-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+          sym("->"),
+          null,
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("val")]],
+            [sym("tailcall.rt"), [sym("sym"), sym("rt_b_funcall")], sym("c"), sym("x")]
+          ]
+        ]
+      ]
+    )
+  ];
+}
+
 /** Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases. */
 export function xavAirNegativeTests(): unknown {
   return xavAmirCatSegs(
@@ -10723,7 +11005,8 @@ export function xavAirNegativeTests(): unknown {
       xavAirNegativeTestsR73Low1Low2(),
       xavAirNegativeTestsR75Low2(),
       xavAirNegGroup43(),
-      xavAirNegGroup44()
+      xavAirNegGroup44(),
+      xavAirNegGroup45()
     ],
     null
   );

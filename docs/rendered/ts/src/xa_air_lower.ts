@@ -4365,13 +4365,16 @@ export function xaAirLApplyRetguardsLoop(rvars: unknown, rguards: unknown, st: u
 /**
  * Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
  * `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation, which `(pid M)` normalizes into),
- * or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard).
+ * or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard, and
+ * any raw `f64` return, whose caller reads an FP register that no tagged-`val` tail callee writes).
  */
 export function xaAirLTailRetguardKind(st: unknown): unknown {
   const rcnt = xaAirLStRetcnt(st);
   const rguards = xaAirLStRetguards(st);
   if (((rcnt < 0n) && (rguards === null))) {
     return null;
+  } else if (al_equal(xaAirLRccCurRty(st), "f64")) {
+    return sym("unsupported");
   } else if ((rcnt === 1n)) {
     if ((rguards === null)) {
       return "any";
