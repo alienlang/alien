@@ -98,6 +98,39 @@
              (near (f64-vec-ref zg 1) (f64/ 1e-3 1.01e-6) 1e-5 "grounded Z0 imag"))
       "floating-Z0:3x32-bus empty, weak ground inverted" (error "floating zero-sequence sentinel"))))
 
+;; Three buses joined by a short bus tie (x = 2e-4) and a normal line (x = 0.1); shunt g at bus 2 is the only ground.
+(def- tie3 ((g f64) (lim c/PowerLimits)) -> f64-vec
+  (ok (ac/power-build-ybus 3 (f64-vec-set (f64-vec-make 27 0.0) 22 g) (vec 0 1 1 2)
+        (f64-vec-from-list '(2e-5 2e-4 0.0 1.0 0.0 0.0 0.01 0.1 0.0 1.0 0.0 0.0)) lim) "bus-tie Ybus"))
+
+;; Stamps one series branch r + jx between buses a and b.
+(def- series ((y !f64-vec) (n i64) (a i64) (b i64) (r f64) (x f64)) -> !f64-vec
+  (let* ((d (f64+ (f64* r r) (f64* x x))) (g (f64/ r d)) (bb (f64/ (f64- 0.0 x) d)))
+    (cadd (cadd (cadd (cadd y n a a g bb) n b b g bb) n a b (f64- 0.0 g) (f64- 0.0 bb)) n b a (f64- 0.0 g) (f64- 0.0 bb))))
+
+;; Each floating 32-bus ring with a 5000:1 bus tie across buses 0-1 keeps the empty Z0 sentinel and rejects SLG.
+(def- tied-empty? ((seeds (list i64)) (y1 f64-vec) (pre f64-vec) (lim c/PowerLimits)) -> bool
+  (or (null seeds)
+      (let* ((y0 (series (floating (f64-vec-make 2048 0.0) 32 0 (car seeds)) 32 0 1 2e-6 2e-5))
+             (z (ok (sc/power-sequence-zbus 32 y0 y1 y1 lim) "tied Zbus")) (z0 (sc/powersequence-zero z))
+             (z1 (sc/powersequence-pos z)))
+        (and (fx= (len z0) 0) (r/err-p (sc/power-fault-solve 'slg 3 z0 z1 z1 pre 0.0 0.0 lim))
+             (tied-empty? (cdr seeds) y1 pre lim)))))
+
+;; A stiff bus tie leaks O(n eps max|Y|) elimination noise into its weak neighbor's column, which once passed that
+;; column's own singular floor (3-bus 500:1: Z0 ~ 2.5e12, SLG accepted); a 1e6 pu ground resistance must still invert.
+(def stiff-tie () -> str
+  (let* ((lim (c/power-default-limits)) (y1 (tie3 0.5 lim)) (pre (f64-vec-from-list '(1.0 0.0 1.0 0.0 1.0 0.0)))
+         (z (ok (sc/power-sequence-zbus 3 (tie3 0.0 lim) y1 y1 lim) "bus-tie Zbus"))
+         (z0 (sc/powersequence-zero z)) (z1 (sc/powersequence-pos z))
+         (zg (sc/powersequence-zero (ok (sc/power-sequence-zbus 3 (tie3 1e-6 lim) y1 y1 lim) "grounded bus-tie Zbus")))
+         (p1 (per-bus (floating (f64-vec-make 2048 0.0) 32 0 7) 32 0 0.5 -5.0)))
+    (if (and (fx= (len z0) 0) (r/err-p (sc/power-fault-solve 'slg 2 z0 z1 z1 pre 0.0 0.0 lim))
+             (r/ok-p (sc/power-fault-solve 'll 2 z0 z1 z1 pre 0.0 0.0 lim))
+             (fx= (len zg) 18) (near (f64-vec-ref zg 16) 1e6 1.0 "1e6 pu ground Z0")
+             (tied-empty? '(1 2 3) p1 (flat-start (f64-vec-make 64 0.0) 0) lim))
+      "stiff-tie:3-bus 500:1 and 3x32-bus 5000:1 empty, 1e6 pu ground inverted" (error "stiff bus-tie zero-sequence sentinel"))))
+
 ;; Builds the equal-reactance triangle with independent thermal limits on two edges.
 (def- lines ((a f64) (b f64)) -> f64-vec
   (f64-vec-from-list (list 0.0 0.1 0.0 1.0 0.0 a 0.0 0.1 0.0 1.0 0.0 b 0.0 0.1 0.0 1.0 0.0 0.0)))
@@ -188,7 +221,7 @@
              (regulated (ok (ac/power-ac-fdpf k bus e br t 1e-13 160 lim) "XB AVR")))
       "AVR:NR/XB preserve healthy PV" (error "AVR limit regression"))))
 
-;; All seven named probes must complete for the cross-target transcript to pass.
+;; All eight named probes must complete for the cross-target transcript to pass.
 (def main () -> str
-  (cat (passive) " " (scaled) " " (full-rank) " " (pinned-bounds) " " (ungrounded) " " (floating-zero) " " (avr)
-    " ALL_TESTS_PASSED"))
+  (cat (passive) " " (scaled) " " (full-rank) " " (pinned-bounds) " " (ungrounded) " " (floating-zero) " " (stiff-tie)
+    " " (avr) " ALL_TESTS_PASSED"))
