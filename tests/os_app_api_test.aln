@@ -1440,6 +1440,30 @@
     (check (and (not (null ev)) (mapp (ci/current (at ev 0))) (not (has (get (at ev 0) "caps") osc)))
            "live index evicts retired oneshot cleanly")))
 
+;; Negative argument indices return the fallback without failing type guards, and failed derive-oneshot rolls back fs_stat.
+(def- test-sdk-arg-and-oneshot-rollback () -> any
+  (let* ((ctx (os/make-appctx "main" (list "only") (map)))
+         (_ (check (and (equal (os/os-arg-or ctx 0 "fb") "only") (equal (os/os-arg-or ctx 1 "fb") "fb")
+                        (equal (os/os-arg-or ctx -1 "fb") "fb") (equal (os/os-arg-or ctx -999 "fb") "fb"))
+                   "os-arg-or handles negative and out-of-range indices safely"))
+         (os-drv (y/make-osdriver "oneshot-fail" 1
+                   (lambda ((k any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+                     (cond ((equal op "fs_stat")
+                            (vec (map "n" (fx+ (get k "n") 1) "fx" (vec (map "id" "st1"))) t (map "rev" 7 "size" 5)))
+                           ((equal op "cap_derive") (vec k nil (y/os-err "ERR_LIMIT" "derive table full")))
+                           (t (vec k nil (y/os-err "ERR_NOSYS" op)))))
+                   (lambda ((k any)) -> (vec any) (vec (put k "fx" (vec)) (get-or k "fx" (vec))))))
+         (p (y/make-principal 1 "shell" 0))
+         (launch (map "main" (vec p (map "root" (os/make-dircap "c1" "/" 35)))))
+         (spec (os/make-appspec "os-rb" "" (list "main")
+                 (lambda ((c os/AppCtx)) -> os/OsProg
+                   (os/os-try (rr (os/os-derive-oneshot (os/os-bag-dir c "root") 1 "etc/motd"))
+                     (os/os-exit 0 (os/os-err-code (os/osres-err rr)))))))
+         (out (os/os-run os-drv (map "n" 0 "fx" (vec)) launch spec nil 10)))
+    (check (and (fx= (os/runout-code out) 0) (equal (os/runout-msg out) "ERR_LIMIT")
+                (fx= (get (os/runout-kst out) "n") 0) (fx= (len (os/runout-effects out)) 0))
+           "failed derive-oneshot rolls back fs_stat state and effects atomically")))
+
 ;; Compile `examples/alien_os/os_wasm.aln` and verify 0 imports, size probe `(0, 0) <= -2`, and null-buffer rejection `-1`.
 (def- test-wasm-null-buf-guard ((root str)) -> any (!io !fs-ro !fs !try !exec)
   (let ((nd (sh/exec-cmd (list "/bin/sh" "-c" "command -v node 2>/dev/null || true") "")))
@@ -1679,7 +1703,7 @@
     (test-evict-quota) (test-counters) (test-json-shapes) (test-broker-refresh) (test-broker-resume) (test-snapshot-bound)
     (test-snapshot-cursor-type) (test-service-snapshot-index-boundary) (test-host-mount-depth)
     (test-scheduler-regress) (test-sdk-role-intersection-and-launch) (test-sdk-borrowed-slot-identity)
-    (test-sdk-hkey-and-bag-isolation) (test-sdk-consistency-and-limits)
+    (test-sdk-hkey-and-bag-isolation) (test-sdk-consistency-and-limits) (test-sdk-arg-and-oneshot-rollback)
     (test-host-clobber) (test-host-loaded-alias) (test-host-count-quota) (test-host-directory-listing)
     (test-handles-args-and-limits) (test-canonical-handle-gen) (test-oneshot-kind-precedence) (test-slot-liveness-parity)
     (test-exhausted-revoke-durable) (test-exhausted-revoke-oneshot) (test-retired-live-index)
