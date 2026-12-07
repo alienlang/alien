@@ -2340,7 +2340,9 @@
       (list "--strict-types" "--caps" "none") "DW_W6D_R58_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_w6d_r58" "tests/dw/dw_w6d_r58_regress_test.aln")
     (run-modes repo-dir alien "dw_w6d_r58 spill regressions" "tests/dw/dw_w6d_r58_spill_test.aln" nil
-      "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED" (all-modes))))
+      "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "dw_w8d wasm32 edge OLAP (Node+Bun)" "tests/dw/dw_w8d_wasm32_test.aln" nil
+      "DW_W8D_WASM32_OK ALL_TESTS_PASSED" (list 'o2))))
 
 ;; Section png: zero-caps strict compile of exp.png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.
 (def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)

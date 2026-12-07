@@ -43,6 +43,7 @@
 (import exp.dw.multimodal)
 (import exp.ml.gpu_ir)
 (import exp.dw.gpu_kernels)
+(import exp.dw.gpu_plan)
 (import exp.dw.codec_iceberg)
 (import exp.dw.db_bridge)
 (import exp.search)
@@ -1753,11 +1754,22 @@
          (hagg-ok (match (exp.dw.exec_spill/dw-spill-hash-agg-i64-f64 spdir 8 (car lpr) (cdr lpr))
                     ((result/Ok pr) (and (fx= (car pr) 50) (f64= (cdr pr) 400.0) (null (sys-readdir spdir))))
                     ((result/Err _) nil)))
-         ;; 3. Wave 7C GPU ML PTX kernels k10 (feature_pack_f32) & k11 (linear_sgd_grad_f32) static verification!
-         (k10 (exp.dw.gpu_kernels/dw-gpu-feature-pack-f32-kernel))
-         (k11 (exp.dw.gpu_kernels/dw-gpu-linear-sgd-grad-f32-kernel))
-         (gpu-ok (and (match k10 ((result/Ok k) (result/ok-p (exp.dw.gpu_kernels/dw-gpu-emit-ptx k 'sm_80))) (_ nil))
-                      (match k11 ((result/Ok k) (result/ok-p (exp.dw.gpu_kernels/dw-gpu-emit-ptx k 'sm_80))) (_ nil)))))
+         ;; 3. Wave 7C + Wave 8C GPU PTX kernels k10..k16 (16/16 total!) static sm_80/sm_90 verification & gpu_plan router!
+         (gpu-ok (and (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-feature-pack-f32-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-linear-sgd-grad-f32-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-hll-sketch-i64-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-topk-extract-f64-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-win-tile-prefix-f64-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-dict-filter-hist-kernel))
+                      (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-mlp-fwd-bwd-f32-kernel))
+                      (equal (exp.dw.gpu_plan/dw-gpu-plan-route
+                               (exp.dw.plan/PlanHashAgg (exp.dw.plan/PlanScan "t" (pvec-empty) nil)
+                                                        (pvec-empty)
+                                                        (pvec-push (pvec-empty) (exp.dw.aql/aql-count-distinct 0 "cd"))))
+                             "gpu_hll")
+                      (equal (exp.dw.gpu_plan/dw-gpu-plan-route
+                               (exp.dw.plan/PlanWindow (exp.dw.plan/PlanScan "t" (pvec-empty) nil) (pvec-empty)))
+                             "gpu_win"))))
     (check "w7-alnr-spill-gpu-ml" (and alnr-ok http-ok hagg-ok gpu-ok))))
 
 ;; ---------------------------------------------------------------------------
