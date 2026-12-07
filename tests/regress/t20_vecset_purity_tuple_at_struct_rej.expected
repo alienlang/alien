@@ -1,0 +1,1 @@
+COMPILE-ERROR: at cannot type an element of (or struct:box str), which holds a value owing an effect obligation

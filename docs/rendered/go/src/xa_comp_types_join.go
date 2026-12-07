@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -239,7 +239,13 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		}
 	} else if (alTruthy(xaGtrecTermP(d1)) || alTruthy(xaGtrecTermP(d2))) {
 		jr := xaGtrecJoin(d1, d2, dyn, strictP)
-		return xaGtypJoinCont(alHead(jr), kstk, alTail(jr), n1, strictP)
+		return xaGtypJoinCont(
+			xaGtypJoinKeepNeg(alHead(jr), d1, d2, alHead(alTail(jr))),
+			kstk,
+			alTail(jr),
+			n1,
+			strictP,
+		)
 	} else if (pairp(d1) && alEqual(alHead(d1), "eff") && pairp(d2) && alEqual(alHead(d2), "eff")) {
 		if alEqual(xaGtypFmtEff(d1), xaGtypFmtEff(d2)) {
 			return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
@@ -249,14 +255,20 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	} else if (alTruthy(xaGtypOrP(d1)) || alTruthy(xaGtypOrP(d2)) || (!(xaSymJoinGen(d1, d2) == nil))) {
 		return xaGtypJoinCont(xaSymJoinOr(d1, d2), kstk, dyn, n1, strictP)
 	} else if (alTruthy(xaGtypVnP(d1)) || alTruthy(xaGtypVnP(d2))) {
-		return xaGtypJoinCont(xaGtypJoinVn(d1, d2, subst), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(
+			xaGtypJoinKeepNeg(xaGtypJoinVn(d1, d2, subst), d1, d2, subst),
+			kstk,
+			dyn,
+			n1,
+			strictP,
+		)
 	} else if (stringp(d1) && stringp(d2)) {
 		return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinStrs(d1, d2), d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if (pairp(d1) && pairp(d2) && alEqual(alHead(d1), "tp") && alEqual(alHead(d2), "tp")) {
 		return xaGtypJoinCont(xaGtypJoinTpTp(d1, d2), kstk, dyn, n1, strictP)
 	} else if ((alTruthy(xaGtypVecTpP(d1)) && alTruthy(xaGtypVecAnyP(d2, subst))) ||
 		(alTruthy(xaGtypVecTpP(d2)) && alTruthy(xaGtypVecAnyP(d1, subst)))) {
-		return xaGtypJoinCont("vec", kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinKeepNeg("vec", d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if alTruthy(xaGtypPidSplitP(d1, d2, subst)) {
 		return xaGtypJoinCont(xaGtypMkOr([]any{d1, d2}), kstk, dyn, n1, strictP)
 	} else if (pairp(d1) &&
@@ -330,7 +342,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 					(xaGtypClaimBotP([]any{d1}, subst) == nil)) {
 					return d1
 				} else {
-					return xaGtypNormBase(d2)
+					return xaGtypJoinKeepNeg(xaGtypNormBase(d2), d1, d2, subst)
 				}
 			}(),
 			kstk,
@@ -351,7 +363,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 					(xaGtypClaimBotP([]any{d2}, subst) == nil)) {
 					return d2
 				} else {
-					return xaGtypNormBase(d1)
+					return xaGtypJoinKeepNeg(xaGtypNormBase(d1), d1, d2, subst)
 				}
 			}(),
 			kstk,
@@ -2727,7 +2739,8 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 			}
 		} else {
 			jr := xaGtypJoinList(ts, dyn1)
-			if (alEqual(alHead(jr), "__het__") && alTruthy(xaGtypTypeHasEffP(ts))) {
+			if (alEqual(alHead(jr), "__het__") &&
+				(alTruthy(xaGtypTypeHasEffP(ts)) || alTruthy(xaGtypAnyNegP(ts, alHead(alTail(jr)))))) {
 				return alCons(xaGtypMkOr(xaGtypResolveList(ts, alHead(alTail(jr)), nil)), alTail(jr))
 			} else {
 				return alCons(func() any { if alEqual(alHead(jr), "__het__") { return nil }; return alHead(jr) }(), alTail(jr))
@@ -2761,7 +2774,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 		return alCons("nil", dyn1)
 	} else if (alEqual(t0, "vec") || alTruthy(xaGtypVecTpP(t0))) {
 		dyn1 := xaGtypChkArgPairs(hn, []any{nth(1, arg_vals)}, []any{"i64"}, state, dyn)
-		return alCons(nil, dyn1)
+		return xaGtypVecrefNegChk(hn, t0, idx, state, alCons(nil, dyn1))
 	} else if (pairp(t0) && alEqual(alHead(t0), "tp")) {
 		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(func() any { if alEqual(hn, "at") { return " expected indexable, got " }; return " expected vec, got " }(), xaGtypFmtEval(t0, alHead(dyn), nil)))))))
 	} else if (alEqual(hn, "at") &&
@@ -2967,6 +2980,126 @@ func xaGtypFitsAllSlots(ts any, tval any, dyn any) any {
 	}
 }
 
+// Obligations a vector update keeps: those of the container `t0` (a heterogeneous vector's own, a tuple's obligated
+// slots, or `t0` itself, as a type parameter marked owing one in a generic re-check) and of the stored value `tval`
+// (`xa-gtyp-het-obl-collect`); nil when none owes a negative effect claim.
+func xaGtypVecsetObl(t0 any, tval any, subst any) any {
+	own := func() any {
+		if (pairp(t0) && alEqual(alHead(t0), "h")) {
+			return xaGtypHetOwnObl(t0, subst)
+		} else if (pairp(t0) && alEqual(alHead(t0), "g") && alEqual(nth(1, t0), "tuple")) {
+			return xaGtypHetOblCollect(nth(2, t0), subst, nil)
+		} else {
+			return xaGtypHetOblCollect([]any{t0}, subst, nil)
+		}
+	}()
+	return xaGtypHetOblUnion(own, xaGtypHetOblCollect([]any{tval}, subst, nil))
+}
+
+// Type of a `vec-set`/`put` that widens `t0` to the bare vector `wide`: an element-less heterogeneous vector owing
+// the obligations `xa-gtyp-vecset-obl` collects, so `(vec-set (vec 1 "a") 0 pure-g)` reads back no `any`.
+func xaGtypVecsetWiden(t0 any, tval any, wide any, subst any) any {
+	obl := xaGtypVecsetObl(t0, tval, subst)
+	if pairp(obl) {
+		return xaGtypMkH("vec", nil, obl)
+	} else {
+		return wide
+	}
+}
+
+// First type of `ts` owing a negative effect obligation (`xa-gtyp-eff-claim-neg-p`), else nil.
+func xaGtypFirstNeg(ts any, subst any) any {
+	if (ts == nil) {
+		return nil
+	} else if alTruthy(xaGtypEffClaimNegP(alHead(ts), subst)) {
+		return alHead(ts)
+	} else {
+		return xaGtypFirstNeg(alTail(ts), subst)
+	}
+}
+
+// Refuses a container update `hn` storing the types `ts` into a slot of type `r` when one of them owes a negative
+// effect obligation that `r` does not (a bare `map`, an `any` container or a `"__het__"` slot reads it back as `any`).
+// A slot demanding bottom where the obligation was owed accepts nothing there, so it stands (`xa-gtyp-join-keep-neg`).
+func xaGtypNegKeptChk(hn any, ts any, r any, state any, subst any) any {
+	bad := xaGtypFirstNeg(ts, subst)
+	if ((bad == nil) ||
+		alTruthy(xaGtypEffClaimNegP(r, subst)) ||
+		alTruthy(xaGtypBotPosLoop([]any{alCons(r, nil)}, subst, 0, nil))) {
+		return true
+	} else {
+		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": ", alCat(hn, alCat(" would widen ", alCat(xaGtypFmtEval(bad, subst, nil), ", which owes an effect obligation, to any (give the container a precise element type)")))))))
+	}
+}
+
+// Answer `res` (`(type . dyn)`) of a container update `hn` storing `ts`, checked by `xa-gtyp-neg-kept-chk` against
+// the answer's own type (an `"__err__"` answer stands).
+func xaGtypUpdKeepNeg(hn any, ts any, res any, state any) any {
+	if (alEqual(alHead(res), "__err__") || alTruthy(xaGtypHasErrP(ts))) {
+		return res
+	} else {
+		_k := xaGtypNegKeptChk(hn, ts, alHead(res), state, alHead(alTail(res)))
+		return res
+	}
+}
+
+// True when a type of `ts` is the diverging `"__err__"`: the update never returns, so nothing is stored.
+func xaGtypHasErrP(ts any) any {
+	if (ts == nil) {
+		return nil
+	} else if alEqual(alHead(ts), "__err__") {
+		return true
+	} else {
+		return xaGtypHasErrP(alTail(ts))
+	}
+}
+
+// Record-site answer `res`: a `put`/`map-put`/`map-merge` is checked by `xa-gtyp-upd-keep-neg` over every argument, so
+// a record widened to a bare `map` keeps no obligation it cannot owe, and a `get`/`get-or` read (dynamic key into an
+// open record) by `xa-gtyp-neg-kept-chk` over the record and default, so neither is read back as `any`.
+func xaGtypRecUpdKeepNeg(hn any, arg_vals any, res any, state any) any {
+	if alTruthy(xaStrIn(hn, "put", "map-put", "map-merge")) {
+		return xaGtypUpdKeepNeg(hn, arg_vals, res, state)
+	} else if (alTruthy(xaStrIn(hn, "get", "map-get", "get-or", "map-get-or")) && (alHead(res) == nil)) {
+		_k := xaGtypNegKeptChk(
+			hn,
+			alCons(alHead(arg_vals), alTail(alTail(arg_vals))),
+			alHead(res),
+			state,
+			alHead(alTail(res)),
+		)
+		return res
+	} else {
+		return res
+	}
+}
+
+// `xa-gtyp-put-inferred-map` with each new key and value slot checked (`xa-gtyp-neg-kept-chk`) against the stored
+// key or value and the builder's old slot, so neither obligation is widened to `"__het__"`.
+func xaGtypPutInferredMapChk(hn any, margs any, tk any, tv any, state any, dyn any) any {
+	res := xaGtypPutInferredMap(margs, tk, tv, dyn)
+	r := alHead(res)
+	subst := alHead(alTail(res))
+	sl := func() any { if (pairp(r) && alTruthy(xaStrIn(alHead(r), "m", "g")) && alEqual(xaListLen(nth(2, r)), 2)) { return nth(2, r) }; return []any{r, r} }()
+	_k := xaGtypNegKeptChk(hn, []any{tk, nth(0, margs)}, nth(0, sl), state, subst)
+	_v := xaGtypNegKeptChk(hn, []any{tv, nth(1, margs)}, nth(1, sl), state, subst)
+	return res
+}
+
+// `map-merge` of two inferred map builders with slot types `a0`/`a1` (key, value): joins each slot (`"__het__"`
+// when the join fails) and refuses (`xa-gtyp-neg-kept-chk`) a slot whose join drops an obligation one side owes.
+func xaGtypMergeInferredMaps(hn any, a0 any, a1 any, state any, dyn any) any {
+	jk := xaGtypJoin2Strict(nth(0, a0), nth(0, a1), dyn, true)
+	nk := func() any { if (alHead(jk) == nil) { return "__het__" }; return alHead(jk) }()
+	dyn1 := alTail(jk)
+	jv := xaGtypJoin2Strict(nth(1, a0), nth(1, a1), dyn1, true)
+	nv := func() any { if (alHead(jv) == nil) { return "__het__" }; return alHead(jv) }()
+	dyn2 := alTail(jv)
+	_k := xaGtypNegKeptChk(hn, []any{nth(0, a0), nth(0, a1)}, nk, state, alHead(dyn2))
+	_v := xaGtypNegKeptChk(hn, []any{nth(1, a0), nth(1, a1)}, nv, state, alHead(dyn2))
+	return alCons(xaGtypResolveEval([]any{"m", "map", []any{nk, nv}}, alHead(dyn2), nil), dyn2)
+}
+
 // Types `vec-set`/`put` updates by collection kind, checking parameterized element types and struct fields; an updated
 // element, slot, key or value type keeps its bottom slots filled from the stored value (`xa-gtyp-bot-keep`).
 func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) any {
@@ -3042,7 +3175,7 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 					nil,
 				), alTail(fr))
 			} else {
-				return alCons([]any{"g", "vec", []any{nil}}, dyn1)
+				return alCons(xaGtypVecsetWiden(t0, tval, []any{"g", "vec", []any{nil}}, alHead(dyn1)), dyn1)
 			}
 		}
 	} else if (pairp(t0) &&
@@ -3061,13 +3194,18 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 		alTruthy(xaGtypVecTpP(t0)) ||
 		(pairp(t0) && alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "vec"))) {
 		dyn2 := xaGtypChkArgPairs(hn, []any{t1}, []any{"i64"}, state, dyn)
-		return alCons(func() any { if alTruthy(xaGtypVecTpP(t0)) { return []any{"g", "vec", []any{nil}} }; return "vec" }(), dyn2)
+		return alCons(xaGtypVecsetWiden(
+			t0,
+			tval,
+			func() any { if alTruthy(xaGtypVecTpP(t0)) { return []any{"g", "vec", []any{nil}} }; return "vec" }(),
+			alHead(dyn2),
+		), dyn2)
 	} else if (pairp(t0) &&
 		alEqual(alHead(t0), "m") &&
 		alEqual(nth(1, t0), "map") &&
 		alEqual(xaListLen(nth(2, t0)), 2)) {
 		if alEqual(hn, "put") {
-			return xaGtypPutInferredMap(nth(2, t0), t1, tval, dyn)
+			return xaGtypPutInferredMapChk(hn, nth(2, t0), t1, tval, state, dyn)
 		} else {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to vec-set expected vec, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 		}
@@ -3127,7 +3265,7 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 	} else if alTruthy(xaTypIsStructP(t0)) {
 		return xaGtypEvalVecsetStruct(hn, t0, alSub(t0, 7, alLen(t0)), nil, idx, t1, tval, state, dyn)
 	} else {
-		return alCons(func() any { if alEqual(hn, "vec-set") { return "vec" }; return t0 }(), dyn)
+		return alCons(func() any { if alEqual(hn, "vec-set") { return xaGtypVecsetWiden(t0, tval, "vec", alHead(dyn)) }; return t0 }(), dyn)
 	}
 }
 
@@ -3962,6 +4100,7 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 			dyn1 := alCons(alHead(dyn), (gid + 2))
 			dyn1a := xaGtypChkArgPairs(hn, []any{nth(0, arg_vals), nth(1, arg_vals)}, []any{mexp, uk}, state, dyn1)
 			if alTruthy(xaGtypGetorElemAnyP(tm, uv, alHead(dyn), alHead(dyn1a))) {
+				_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
 				return alCons(nil, dyn1a)
 			} else {
 				return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, (gid + 1), state, dyn1a)
@@ -3983,6 +4122,7 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 					return xaGtypTupleGetorSlot(hn, tdef, nth(ridx, ts), state, dyn1)
 				}
 			} else {
+				_k := xaGtypNegKeptChk(hn, []any{t0, tdef}, nil, state, alHead(dyn1))
 				return alCons(nil, dyn1)
 			}
 		} else {
@@ -3998,6 +4138,7 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 				dyn1,
 			)
 			if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
+				_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
 				return alCons(nil, dyn1a)
 			} else {
 				return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, gid, state, dyn1a)
@@ -4017,6 +4158,7 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 			dyn1,
 		)
 		if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
+			_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
 			return alCons(nil, dyn1a)
 		} else {
 			return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, gid, state, dyn1a)
@@ -4035,6 +4177,7 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 			dyn1 := alCons(alHead(dyn), (gid + 1))
 			dyn1a := xaGtypChkArgPairs(hn, []any{nth(0, arg_vals)}, []any{lexp}, state, dyn1)
 			if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
+				_k := xaGtypNegKeptChk(hn, []any{nth(1, arg_vals)}, nil, state, alHead(dyn1a))
 				return alCons(nil, dyn1a)
 			} else {
 				return xaGtypChkGetorDef(hn, nth(1, arg_vals), uv, gid, state, dyn1a)
