@@ -62,17 +62,23 @@
     (and (bio-valid-limits? l) (fx<= (len s) (budget-lane (biolimits-max-bytes l))) (fx>= i 0) (fx<= i (len s))
          (or (fx= i 0) (fx= i (len s)) (fx= (byte s (fx- i 1)) 10))))
 
-  ;; Definition lines and BED text cannot contain control bytes or non-ASCII bytes (4-byte unrolled).
+  ;; Single-byte printable tail scan over [i, end) (single-latch #505 BCE).
+  (def- printable-tail? ((s str) (i i64) (end i64) (min-byte i64)) -> bool
+    (if (fx>= i end) t
+      (let ((c (byte s i)))
+        (and (fx>= c min-byte) (fx<= c 126) (printable-tail? s (fx+ i 1) end min-byte)))))
+
+  ;; Single-latch 4-byte bulk printable scan over [i, lim) for #505 multi-affine BCE, then tail.
+  (def- printable-4? ((s str) (i i64) (lim i64) (end i64) (min-byte i64)) -> bool
+    (if (fx>= i lim) (printable-tail? s i end min-byte)
+      (let ((c0 (byte s i)) (c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))) (c3 (byte s (fx+ i 3))))
+        (and (fx>= c0 min-byte) (fx<= c0 126) (fx>= c1 min-byte) (fx<= c1 126)
+             (fx>= c2 min-byte) (fx<= c2 126) (fx>= c3 min-byte) (fx<= c3 126)
+             (printable-4? s (fx+ i 4) lim end min-byte)))))
+
+  ;; Definition lines and BED text cannot contain control bytes or non-ASCII bytes.
   (def- printable? ((s str) (i i64) (end i64) (min-byte i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let ((c0 (byte s i)) (c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))) (c3 (byte s (fx+ i 3))))
-         (and (fx>= c0 min-byte) (fx<= c0 126) (fx>= c1 min-byte) (fx<= c1 126)
-              (fx>= c2 min-byte) (fx<= c2 126) (fx>= c3 min-byte) (fx<= c3 126)
-              (printable? s (fx+ i 4) end min-byte))))
-      ((fx= i end) t)
-      (t (let ((c (byte s i)))
-           (and (fx>= c min-byte) (fx<= c 126) (printable? s (fx+ i 1) end min-byte))))))
+    (printable-4? s i (fx- end 3) end min-byte))
 
   ;; Require a nonempty identifier before any optional description.
   (def- header? ((s str) (start i64) (end i64)) -> bool
@@ -83,15 +89,20 @@
     `(let* ((rb-c ,c) (rb-u (fxand rb-c 223)))
        (or (and (fx>= rb-u 65) (fx<= rb-u 90)) (fx= rb-c 42) (fx= rb-c 45) (fx= rb-c 46))))
 
-  ;; Sequence records admit nucleotide and protein letters plus common gap/stop symbols (4-byte unrolled).
+  ;; Single-byte residue tail scan over [i, end).
+  (def- residues-tail? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t (and (residue-byte? (byte s i)) (residues-tail? s (fx+ i 1) end))))
+
+  ;; Single-latch 4-byte bulk residue scan over [i, lim) for #505 multi-affine BCE, then tail.
+  (def- residues-4? ((s str) (i i64) (lim i64) (end i64)) -> bool
+    (if (fx>= i lim) (residues-tail? s i end)
+      (and (residue-byte? (byte s i)) (residue-byte? (byte s (fx+ i 1)))
+           (residue-byte? (byte s (fx+ i 2))) (residue-byte? (byte s (fx+ i 3)))
+           (residues-4? s (fx+ i 4) lim end))))
+
+  ;; Sequence records admit nucleotide and protein letters plus common gap/stop symbols.
   (def- residues? ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (and (residue-byte? (byte s i)) (residue-byte? (byte s (fx+ i 1)))
-            (residue-byte? (byte s (fx+ i 2))) (residue-byte? (byte s (fx+ i 3)))
-            (residues? s (fx+ i 4) end)))
-      ((fx= i end) t)
-      (t (and (residue-byte? (byte s i)) (residues? s (fx+ i 1) end)))))
+    (residues-4? s i (fx- end 3) end))
 
   ;; Scan forward once, appending only validated FASTA payload lines.
   (def- fasta-body ((s str) (i i64) (out !strbuf)) -> (r/Result (pair str i64) str)
