@@ -1,0 +1,151 @@
+;;; Seven bounded reproductions for the stiff solver numerical review.
+(import result :as r)
+(import macros)
+(import exp.stiff_core :as s)
+(import exp.stiff_radau :as rad)
+(import exp.stiff_bdf :as bdf)
+(import exp.stiff_dae :as dae)
+(import exp.ode_core :as oc)
+
+;; Deliberately crosses the reader boundary with an object that is not a pair.
+(def review-lu () -> bool
+  (r/err-p (s/lu-solve (car (parse-lisp "#(bogus factor)")) (f64-vec-make 1 1.0) -1 -1 1)))
+
+;; An equation may be written in tiny units without making an inconsistent state acceptable.
+(def- scaled-init ((_time f64) (y f64-vec)) -> f64-vec
+  (f64-vec-make 1 (f64* 1.0e-100 (f64- (f64-vec-ref y 0) 2.0))))
+
+;; A growing differential coordinate drives an algebraic square root at large scale.
+(def- big-dae ((_time f64) (y f64-vec)) -> f64-vec
+  (let ((z (f64-vec-ref y 1)))
+    (f64-vec-from-list (list 1.0e10 (f64- (f64* z z) (f64-vec-ref y 0))))))
+
+;; A loose-tolerance run should not chase a dimensionful 1e-13 residual for this cubic constraint.
+(def- cubic-dae ((_time f64) (y f64-vec)) -> f64-vec
+  (let ((z (f64-vec-ref y 1)))
+    (f64-vec-from-list (list 1000.0 (f64- (f64+ (f64* z (f64* z z)) z) (f64-vec-ref y 0))))))
+
+;; Linear constraint at a magnitude where absolute 1e-13 can be below one representable residual unit.
+(def- linear-dae ((_time f64) (y f64-vec)) -> f64-vec
+  (f64-vec-from-list (list 0.25 (f64- (f64* 1.3 (f64-vec-ref y 0)) (f64* 0.7 (f64-vec-ref y 1))))))
+
+;; A checked solve should finish without pathological retries and obey the supplied residual bound.
+(def- checks-dae ((rhs s/Rhs) (guess f64-vec) (rtol f64) (atol f64) (bound f64)) -> bool
+  (r/result-unwrap-or
+    (let-result ((o (s/stiff-tolerances rtol atol)) (lim (s/stiff-limits 1024 200)))
+      (let ((mass (f64-vec-from-list (list 1.0 0.0))))
+        (let-result ((y (dae/stiff-dae-init rhs 0.0 guess mass lim))
+                     (fit (rad/stiff-radau rhs 0.0 1.0 y mass o lim))
+                     (g (dae/stiff-dae-residual rhs 1.0 (at fit 1) mass lim)))
+          (r/Ok (and (f64= (at fit 0) 1.0) (f64< g bound) (< (+ (at fit 2) (at fit 3)) 100)))))) nil))
+
+;; Absolute equation units do not determine initialization or step success.
+(def review-scale () -> bool
+  (let* ((lim (s/stiff-default-limits)) (start (f64-vec-make 1 0.0)) (mass (f64-vec-make 1 0.0))
+         (init (dae/stiff-dae-init scaled-init 0.0 start mass lim)))
+    (and (r/result-unwrap-or (r/result-map init (lambda ((v f64-vec)) -> bool
+                                 (f64< (oc/absf (f64- (f64-vec-ref v 0) 2.0)) 1.0e-12))) nil)
+      (checks-dae linear-dae (f64-vec-from-list (list 1.0e5 1.8e5)) 1.0e-10 1.0e-12 1.0e-5)
+      (checks-dae big-dae (f64-vec-from-list (list 1.0e10 9.0e4)) 1.0e-10 1.0e-12 1.0e-4)
+      (checks-dae cubic-dae (f64-vec-from-list (list 2.0 1.0)) 1.0e-4 1.0e-6 0.01))))
+
+;; Constant ODE used to isolate the clock and step policy from truncation error.
+(def- zero ((_time f64) (y f64-vec)) -> f64-vec (f64-vec-make (f64-vec-len y) 0.0))
+
+;; Unit slope makes the actual final state sensitive to incomplete integration.
+(def- unit ((_time f64) (y f64-vec)) -> f64-vec (f64-vec-make (f64-vec-len y) 1.0))
+
+;; Selects identity mass without allocating any matrix lanes.
+(def- no-mass () -> f64-vec (f64-vec-make 0 0.0))
+
+;; Verifies the reported time, one numerical lane and actual step count.
+(def- endpoint ((out (r/Result s/StiffRun str)) (time f64) (value f64) (tol f64)) -> bool
+  (match out
+    ((r/Err _) nil)
+    ((r/Ok v) (and (f64= (at v 0) time) (> (at v 2) 0)
+                (f64< (oc/absf (f64- (f64-vec-ref (at v 1) 0) value)) tol)))))
+
+;; Both integrators land on the final endpoint when the remainder is shorter than hmin.
+(def review-step () -> bool
+  (r/result-unwrap-or
+    (let-result ((fixed (s/stiff-options 1.0e-4 1.0e-6 0.3 0.3 0.3))
+                 (one-tenth (s/stiff-options 1.0e-4 1.0e-6 0.1 0.1 0.1))
+                 (binary (s/stiff-options 1.0e-4 1.0e-6 0.0625 0.0625 0.0625))
+                 (adaptive (s/stiff-options 1.0e-4 1.0e-6 0.05 0.05 0.1)))
+      (let ((lim (s/stiff-default-limits)) (y (f64-vec-make 1 0.0)))
+        (r/Ok (and (endpoint (bdf/stiff-bdf unit 0.0 1.0 y fixed lim) 1.0 1.0 1.0e-12)
+                (endpoint (bdf/stiff-bdf unit 0.0 1.0 y binary lim) 1.0 1.0 1.0e-12)
+                (endpoint (rad/stiff-radau unit 0.0 1.0 y (no-mass) fixed lim) 1.0 1.0 1.0e-12)
+                (endpoint (rad/stiff-radau unit 0.0 1.0 y (no-mass) one-tenth lim) 1.0 1.0 1.0e-12)
+                (endpoint (rad/stiff-radau unit 0.0 1.02 y (no-mass) adaptive lim) 1.02 1.02 1.0e-12)
+                (endpoint (bdf/stiff-bdf unit 0.0 1.02 y adaptive lim) 1.02 1.02 1.0e-12))))) nil))
+
+;; Places an exact zero at both ends of the very first automatic step.
+(def- nearby-zeros ((time f64) (_y f64-vec)) -> f64 (f64* time (f64- time 0.001)))
+
+;; Makes every accepted fixed-step endpoint a distinct root.
+(def- next-zeros ((time f64) (_y f64-vec)) -> f64
+  (f64* (f64* time (f64- time 1.0)) (f64* (f64- time 2.0) (f64- time 3.0))))
+
+;; Checks both the number and the exact clock value of every returned event.
+(def- exact-hits? ((hits (list dae/StiffEvent)) (times (list f64))) -> bool
+  (if (null times) (null hits)
+    (and (not (null hits)) (f64= (car (car hits)) (car times)) (exact-hits? (cdr hits) (cdr times)))))
+
+;; Initial zero and immediately following exact zeros are distinct hits.
+(def review-zeros () -> bool
+  (r/result-unwrap-or
+    (let-result ((o (s/stiff-tolerances 1.0e-6 1.0e-8)) (fixed (s/stiff-options 1.0e-6 1.0e-8 1.0 1.0 1.0)))
+      (let ((lim (s/stiff-default-limits)) (y (f64-vec-make 1 0.0)))
+        (let-result ((a (dae/stiff-solve-events zero nearby-zeros nil 1.0e-15 0.0 0.004 y (no-mass) o lim))
+                     (b (dae/stiff-solve-events zero next-zeros nil 1.0e-15 0.0 3.0 y (no-mass) fixed lim)))
+          (r/Ok (and (exact-hits? (cdr a) (list 0.0 0.001)) (exact-hits? (cdr b) (list 0.0 1.0 2.0 3.0))))))) nil))
+
+;; The starting clocks are larger than an automatic 1e-6 or 1e-3 step can advance.
+(def review-clock () -> bool
+  (let ((lim (s/stiff-default-limits)) (y (f64-vec-make 1 0.25)))
+    (r/result-unwrap-or
+      (let-result ((o (s/stiff-tolerances 1.0e-6 1.0e-8)))
+        (r/Ok (and (endpoint (bdf/stiff-bdf zero 1.0e12 0.0 y o lim) 0.0 0.25 1.0e-14)
+                (endpoint (rad/stiff-radau zero 1.0e14 2.0e14 y (no-mass) o lim) 2.0e14 0.25 1.0e-14)))) nil)))
+
+;; Derivative near y=1e-80 is modest, despite extreme coefficients and state units.
+(def- tiny-rhs ((_time f64) (y f64-vec)) -> f64-vec
+  (let ((x (f64-vec-ref y 0))) (f64-vec-make 1 (f64* -1.0e80 (f64* x x)))))
+
+;; A finite-difference perturbation must not swamp a scale of 1e-80.
+(def review-probe () -> bool
+  (let ((lim (s/stiff-default-limits)) (y (f64-vec-make 1 1.0e-80)))
+    (r/result-unwrap-or
+      (let-result ((o (s/stiff-tolerances 1.0e-10 1.0e-92)))
+        (r/Ok (and (endpoint (rad/stiff-radau tiny-rhs 0.0 1.0 y (no-mass) o lim) 1.0 5.0e-81 2.0e-89)
+                (endpoint (bdf/stiff-bdf tiny-rhs 0.0 1.0 y o lim) 1.0 5.0e-81 2.0e-89)))) nil)))
+
+;; A projectile starts on the event surface but does not terminate until it returns.
+(def- projectile ((_time f64) (y f64-vec)) -> f64-vec
+  (f64-vec-from-list (list (f64-vec-ref y 1) -9.81)))
+
+;; An invalid initial output can never be hidden by a zero event.
+(def- wrong-rhs ((_time f64) (_y f64-vec)) -> f64-vec (f64-vec-make 0 0.0))
+
+;; Selects projectile height or a constant zero on the diagnostic calls.
+(def- height ((_time f64) (y f64-vec)) -> f64 (f64-vec-ref y 0))
+
+;; Records the launch time but still validates the initial equations and stops at the later impact.
+(def review-initial-event () -> bool
+  (let ((lim (s/stiff-default-limits)) (y (f64-vec-from-list (list 0.0 10.0))))
+    (r/result-unwrap-or
+      (let-result ((o (s/stiff-tolerances 1.0e-10 1.0e-12)))
+        (let-result ((e (dae/stiff-solve-events projectile height t 1.0e-14 0.0 3.0 y (no-mass) o lim)))
+          (let ((hits (cdr e)) (actual (at (car e) 0)))
+            (r/Ok (and (fx= (len hits) 2) (f64= (car (car hits)) 0.0)
+                    (f64< (oc/absf (f64- actual (f64/ 20.0 9.81))) 1.0e-12)
+                    (r/err-p (dae/stiff-solve-events wrong-rhs height t 1.0e-14 0.0 3.0 y (no-mass) o lim))
+                    (r/err-p (dae/stiff-solve-events wrong-rhs height t 1.0e-14 0.0 0.0 y (no-mass) o lim))
+                    (r/err-p (dae/stiff-solve-events unit height t 1.0e-14 0.0 0.0 y
+                                (f64-vec-from-list (list 1.0 0.0)) o lim))))))) nil)))
+
+;; Every reproduction runs separately as well, so an old raise cannot mask later failures.
+(def main () -> str
+  (if (and (review-lu) (review-scale) (review-step) (review-zeros) (review-clock) (review-probe) (review-initial-event))
+    "STIFF_DAE_REVIEW_OK ALL_TESTS_PASSED" "FAIL stiff DAE review"))

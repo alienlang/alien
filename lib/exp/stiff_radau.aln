@@ -1,0 +1,458 @@
+;;; Three-stage, fifth-order Radau IIA for stiff ODEs and constant-mass index-1 DAEs.
+;;; With q=sqrt(6), the exact rows of A are ((88-7q)/360, (296-169q)/1800, (-2+3q)/225),
+;;; ((296+169q)/1800, (88+7q)/360, (-2-3q)/225), and ((16-q)/36, (16+q)/36, 1/9).
+;;; Only the rounded eigensystem of A^-1 is needed by the paired Newton solves below.
+(module exp.stiff_radau
+  (import result :as r)
+  (import macros)
+  (import exp.stiff_core :as s)
+  (import exp.ode_core :as oc)
+  (import exp.ml.num :as n)
+  (export RadauStep stiff-radau-interval stiff-radau-dense stiff-radau stiff-radau-jac stiff-radau-fold stiff-radau-check-start)
+
+  ;; A cubic collocation interval, stored as endpoint states and two interior stage increments.
+  (struct RadauStep (start f64) (end f64) (initial f64-vec) (final f64-vec) (z1 f64-vec) (z2 f64-vec))
+
+  ;; Real collocation abscissae: (4 +/- sqrt(6))/10 and 1.
+  (def- c1 () -> f64 0.1550510257216822)
+
+  ;; The second interior collocation node.
+  (def- c2 () -> f64 0.6449489742783178)
+
+  ;; The real eigenvalue of the inverse tableau.
+  (def- gamma () -> f64 3.637834252744496)
+
+  ;; The real part of the conjugate eigenpair of the inverse tableau.
+  (def- alpha () -> f64 2.6810828736277523)
+
+  ;; The imaginary part for the convention W2 + i W3.
+  (def- beta () -> f64 -3.050430199247411)
+
+  ;; Computes a fixed three-term linear combination with the same operation order on both ISAs.
+  (def- mix ((a f64) (x f64) (b f64) (y f64) (c f64) (z f64)) -> f64
+    (f64+ (f64+ (f64* a x) (f64* b y)) (f64* c z)))
+
+  ;; Evaluates the cubic Lagrange basis function at x with the other three nodes as roots.
+  (def- basis ((x f64) (a f64) (b f64) (c f64)) -> f64
+    (f64* (f64* (f64/ x a) (f64/ (f64- x b) (f64- a b))) (f64/ (f64- x c) (f64- a c))))
+
+  ;; Collocates y0, y0+z1, y0+z2, y1, without adding endpoint roundoff twice.
+  (def- dense-loop ((y0 f64-vec) (y1 f64-vec) (z1 f64-vec) (z2 f64-vec) (a f64) (b f64) (c f64)
+                   (v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) v
+      (let* ((y (f64-vec-ref y0 i)) (z (f64- (f64-vec-ref y1 i) y))
+             (out (f64+ y (mix a (f64-vec-ref z1 i) b (f64-vec-ref z2 i) c z))))
+        (dense-loop y0 y1 z1 z2 a b c (f64-vec-set v i out) (fx+ i 1) n))))
+
+  ;; Reifies a type already checked by a representation predicate.
+  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+
+  ;; Validates even reader-forged fields before any generated accessor can see them.
+  (def- (read-interval a) ((step a)) -> (r/Result RadauStep str)
+    (if (not (and (vecp step) (fx= (len step) 7) (eq (at step 0) '__struct_exp.stiff_radau/radaustep)
+               (f64p (at step 1)) (f64p (at step 2)) (f64-vecp (at step 3)) (f64-vecp (at step 4))
+               (f64-vecp (at step 5)) (f64-vecp (at step 6))))
+      (r/Err "radau: malformed dense interval")
+      (let* ((a (f64 (at step 1))) (b (f64 (at step 2)))
+             ((y0 f64-vec) (narrow (at step 3))) ((y1 f64-vec) (narrow (at step 4)))
+             ((z1 f64-vec) (narrow (at step 5))) ((z2 f64-vec) (narrow (at step 6)))
+             (n (f64-vec-len y0)))
+        (if (and (s/valid-span? a b) (not (f64= a b)) (s/finite-state? y0 33554432)
+              (oc/rhs-ok-p y1 n) (oc/rhs-ok-p z1 n) (oc/rhs-ok-p z2 n))
+          (r/Ok (make-radaustep a b y0 y1 z1 z2))
+          (r/Err "radau: invalid dense interval")))))
+
+  ;; Exposes checked start/end times and states, in integration order.
+  (def (stiff-radau-interval a) ((interval a)) -> (r/Result (tuple f64 f64 f64-vec f64-vec) str)
+    (match (read-interval interval)
+      ((r/Err e) (r/Err e))
+      ((r/Ok v) (let (((out (tuple f64 f64 f64-vec f64-vec))
+                      (vec (radaustep-start v) (radaustep-end v) (radaustep-initial v) (radaustep-final v))))
+                  (r/Ok out)))))
+
+  ;; Samples the cubic only inside a validated interval, in either direction.
+  (def (stiff-radau-dense a) ((interval a) (time f64)) -> (r/Result f64-vec str)
+    (match (read-interval interval)
+      ((r/Err e) (r/Err e))
+      ((r/Ok v)
+       (let* ((a (radaustep-start v)) (b (radaustep-end v)) (y0 (radaustep-initial v)) (y1 (radaustep-final v))
+              (n (f64-vec-len y0)))
+         (cond
+           ((not (and (oc/finite-p time) (n/f64-ge time (oc/minf a b)) (n/f64-le time (oc/maxf a b))))
+            (r/Err "radau: sample time is outside the interval"))
+           ((f64= time a) (r/Ok y0))
+           ((f64= time b) (r/Ok y1))
+           (t (let* ((x (f64/ (f64- time a) (f64- b a)))
+                     (y (dense-loop y0 y1 (radaustep-z1 v) (radaustep-z2 v) (basis x (c1) (c2) 1.0)
+                          (basis x (c2) (c1) 1.0) (basis x 1.0 (c1) (c2)) (f64-vec-make n 0.0) 0 n)))
+                (if (oc/vec-finite-p y) (r/Ok y) (r/Err "radau: nonfinite dense output")))))))))
+
+  ;; Diagonal and identity forms never access off-diagonal storage.
+  (def- mass-at ((mass f64-vec) (i i64) (j i64) (n i64)) -> f64
+    (let ((sz (f64-vec-len mass)))
+      (cond ((fx= sz 0) (if (fx= i j) 1.0 0.0))
+        ((fx= sz n) (if (fx= i j) (f64-vec-ref mass i) 0.0))
+        (t (f64-vec-ref mass (fx+ (fx* i n) j))))))
+
+  ;; Builds gamma M - h J or (alpha+i beta) M - h J from the same frozen Jacobian.
+  (def- matrix-loop ((j f64-vec) (mass f64-vec) (h f64) (n i64) (complex? bool) (v !f64-vec) (k i64) (nn i64))
+      -> f64-vec
+    (if (fx= k nn) v
+      (let* ((i (fx/ k n)) (a (mass-at mass i (fx- k (fx* i n)) n)) (b (f64* h (f64-vec-ref j k))))
+        (matrix-loop j mass h n complex?
+          (if complex?
+            (f64-vec-set (f64-vec-set v (fx* 2 k) (f64- (f64* (alpha) a) b)) (fx+ (fx* 2 k) 1) (f64* (beta) a))
+            (f64-vec-set v k (f64- (f64* (gamma) a) b))) (fx+ k 1) nn))))
+
+  ;; Factor cache is keyed by the signed step and is invalidated when J changes.
+  (type Factors (tuple f64 s/Lu s/Lu))
+
+  ;; Factorizes only n real and n complex unknowns, never the coupled 3n system.
+  (def- refactor ((j f64-vec) (mass f64-vec) (h f64) (n i64) (cap i64)) -> (r/Option Factors)
+    (let ((nn (fx* n n)))
+      (match (s/lu-factor (matrix-loop j mass h n nil (f64-vec-make nn 0.0) 0 nn) n -1 -1 1 cap)
+        ((r/Err _e) (r/None))
+        ((r/Ok re)
+         (match (s/lu-factor (matrix-loop j mass h n t (f64-vec-make (fx* 2 nn) 0.0) 0 nn) n -1 -1 2 cap)
+           ((r/Err _e) (r/None))
+           ((r/Ok co) (let (((out Factors) (vec h re co))) (r/Some out))))))))
+
+  ;; Accumulates a row product in a fixed order for dense mass matrices.
+  (def- mass-dot ((mass f64-vec) (x f64-vec) (off i64) (j i64) (n i64) (stride i64) (acc f64)) -> f64
+    (if (fx= j n) acc
+      (mass-dot mass x off (fx+ j 1) n stride
+        (f64+ acc (f64* (f64-vec-ref mass (fx+ off j)) (f64-vec-ref x (fx* j stride)))))))
+
+  ;; Multiplies M by a vector or by both lanes of an interleaved complex vector.
+  (def- mass-mul ((mass f64-vec) (x f64-vec) (v !f64-vec) (i i64) (n i64) (stride i64)) -> f64-vec
+    (if (fx= i (fx* n stride)) v
+      (let* ((k (fx/ i stride)) (sz (f64-vec-len mass))
+             (out (if (fx= sz n) (f64* (f64-vec-ref mass k) (f64-vec-ref x i))
+                    (mass-dot mass x (fx* k n) 0 n stride 0.0))))
+        ;; For the odd complex lane, use the shifted dot kernel rather than the real lane.
+        (mass-mul mass x (f64-vec-set v i (if (and (fx> sz n) (fx= stride 2) (fx= (fx- i (fx* k 2)) 1))
+                  (mass-dot-im mass x (fx* k n) 0 n 0.0) out)) (fx+ i 1) n stride))))
+
+  ;; Multiplies a dense mass row by the imaginary lanes only.
+  (def- mass-dot-im ((mass f64-vec) (x f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx= j n) acc
+      (mass-dot-im mass x off (fx+ j 1) n
+        (f64+ acc (f64* (f64-vec-ref mass (fx+ off j)) (f64-vec-ref x (fx+ (fx* j 2) 1)))))))
+
+  ;; The identity mass is a zero-copy path.
+  (def- apply-mass ((mass f64-vec) (x f64-vec) (n i64) (stride i64)) -> f64-vec
+    (if (fx= (f64-vec-len mass) 0) x (mass-mul mass x (f64-vec-make (fx* n stride) 0.0) 0 n stride)))
+
+  ;; Newton unknowns in diagonal coordinates: W1 real and W2+iW3 interleaved.
+  (type W (pair f64-vec f64-vec))
+
+  ;; Stage triples used both for callback results and for collocation increments.
+  (type Triple (tuple f64-vec f64-vec f64-vec))
+
+  ;; Multiplies one row of T by the diagonal-coordinate stages.
+  (def- transform ((w W) (a f64) (b f64) (c f64) (v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) v
+      (let ((j (fx* 2 i)))
+        (transform w a b c (f64-vec-set v i (mix a (f64-vec-ref (car w) i) b (f64-vec-ref (cdr w) j)
+          c (f64-vec-ref (cdr w) (fx+ j 1)))) (fx+ i 1) n))))
+
+  ;; Last row of T is [1,1,0], which gives the stiffly accurate endpoint increment.
+  (def- stages ((w W) (n i64)) -> Triple
+    (vec (transform w 0.09443876248897524 -0.1412552950209542 0.03002919410514742 (f64-vec-make n 0.0) 0 n)
+      (transform w 0.2502131229653333 0.20412935229379994 -0.3829421127572619 (f64-vec-make n 0.0) 0 n)
+      (transform w 1.0 1.0 0.0 (f64-vec-make n 0.0) 0 n)))
+
+  ;; Adds states or corrections without relying on a platform-specific FMA path.
+  (def- add-loop ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (add-loop a b (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
+
+  ;; Produces one fresh corrected vector.
+  (def- add ((a f64-vec) (b f64-vec)) -> f64-vec
+    (let ((n (f64-vec-len a))) (add-loop a b (f64-vec-make n 0.0) 0 n)))
+
+  ;; Calls the RHS at the two interior nodes and the exact rounded step endpoint.
+  (def- stage-rhs ((f s/Rhs) (t0 f64) (t1 f64) (y f64-vec) (z Triple)) -> (r/Result Triple str)
+    (let ((h (f64- t1 t0)))
+      (match (s/finite-rhs f (f64+ t0 (f64* (c1) h)) (add y (at z 0)))
+        ((r/Err e) (r/Err e))
+        ((r/Ok f1) (match (s/finite-rhs f (f64+ t0 (f64* (c2) h)) (add y (at z 1)))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok f2) (match (s/finite-rhs f t1 (add y (at z 2)))
+                                 ((r/Err e) (r/Err e))
+                                 ((r/Ok f3) (let (((out Triple) (vec f1 f2 f3))) (r/Ok out))))))))))
+
+  ;; Left-multiplies the stage residual by the real row of T^-1.
+  (def- residual-real ((f Triple) (mw f64-vec) (h f64) (v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) v
+      (let ((u (mix 4.178718591551904 (f64-vec-ref (at f 0) i) 0.32768282076106237 (f64-vec-ref (at f 1) i)
+                 0.5233764454994495 (f64-vec-ref (at f 2) i))))
+        (residual-real f mw h (f64-vec-set v i (f64- (f64* h u) (f64* (gamma) (f64-vec-ref mw i)))) (fx+ i 1) n))))
+
+  ;; Forms h * (T^-1 F)_C - (alpha+i beta) M W_C in paired lanes.
+  (def- residual-complex ((f Triple) (mw f64-vec) (h f64) (v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) v
+      (let* ((j (fx* 2 i)) (k (fx+ j 1)) (x (f64-vec-ref (at f 0) i))
+             (y (f64-vec-ref (at f 1) i)) (z (f64-vec-ref (at f 2) i))
+             (a (f64-vec-ref mw j)) (b (f64-vec-ref mw k))
+             (re (f64- (f64* h (mix -4.178718591551904 x -0.32768282076106237 y 0.47662355450055044 z))
+                    (f64- (f64* (alpha) a) (f64* (beta) b))))
+             (im (f64- (f64* h (mix 0.5028726349457868 x -2.571926949855605 y 0.5960392048282249 z))
+                    (f64+ (f64* (alpha) b) (f64* (beta) a)))))
+        (residual-complex f mw h (f64-vec-set (f64-vec-set v j re) k im) (fx+ i 1) n))))
+
+  ;; Solves the two independent simplified Newton equations for a full diagonal-coordinate update.
+  (def- correction ((fac Factors) (w W) (fs Triple) (mass f64-vec) (n i64)) -> (r/Option W)
+    (let ((h (at fac 0)))
+      (match (s/lu-solve (at fac 1) (residual-real fs (apply-mass mass (car w) n 1) h (f64-vec-make n 0.0) 0 n) -1 -1 1)
+        ((r/Err _e) (r/None))
+        ((r/Ok d1)
+         (match (s/lu-solve (at fac 2)
+                  (residual-complex fs (apply-mass mass (cdr w) n 2) h (f64-vec-make (fx* 2 n) 0.0) 0 n) -1 -1 2)
+           ((r/Err _e) (r/None))
+           ((r/Ok dc) (r/Some (cons d1 dc))))))))
+
+  ;; Computes a max norm in physical stage coordinates, not in the eigenvector basis.
+  (def- correction-size ((d Triple) (y f64-vec) (o s/Controls)) -> f64
+    (let ((rtol (at o 0)) (atol (at o 1)))
+      (oc/maxf (oc/err-norm (at d 0) y y rtol atol)
+        (oc/maxf (oc/err-norm (at d 1) y y rtol atol) (oc/err-norm (at d 2) y y rtol atol)))))
+
+  ;; Newton state, including options shared across iterations without reconstructing records.
+  (type StageProblem (tuple s/Rhs f64-vec f64 f64 f64-vec s/Controls))
+
+  ;; Modified Newton with a correction-ratio bound on the remaining geometric tail.
+  (def- newton ((pb StageProblem) (fac Factors) (w W) (prev f64) (k i64) (n i64))
+      -> (r/Result (r/Option (pair Triple i64)) str)
+    (let* ((y (at pb 1)) (o (at pb 5)) (tol (oc/maxf (f64/ 2.220446049250313e-15 (at o 0))
+                                                  (oc/minf 0.03 (f64sqrt (at o 0)))))
+           (z (stages w n)))
+      (match (stage-rhs (at pb 0) (at pb 2) (at pb 3) y z)
+        ((r/Err e) (r/Err e))
+        ((r/Ok fs)
+         (match (correction fac w fs (at pb 4) n)
+           ((r/None) (r/Ok (r/None)))
+           ((r/Some dw)
+            (let* ((size (correction-size (stages dw n) y o)) (rate (if (fx= k 1) 0.0 (f64/ size prev)))
+                   (next (cons (add (car w) (car dw)) (add (cdr w) (cdr dw)))))
+              (cond
+                ((not (and (oc/finite-p size) (oc/vec-finite-p (car next)) (oc/vec-finite-p (cdr next)))) (r/Ok (r/None)))
+                ((or (f64= size 0.0) (and (fx> k 1) (f64< rate 1.0) (n/f64-le (f64* rate size) (f64* tol (f64- 1.0 rate)))))
+                 (r/Ok (r/Some (cons (stages next n) k))))
+                ((or (fx= k 8) (and (fx> k 2) (n/f64-ge rate 1.0))) (r/Ok (r/None)))
+                (t (newton pb fac next size (fx+ k 1) n))))))))))
+
+  ;; The third-order embedded estimator uses E = [(-13-7 sqrt(6))/3, (-13+7 sqrt(6))/3, -1/3].
+  (def- embedded ((z Triple) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (embedded z (f64-vec-set out i (mix -10.048809399827414 (f64-vec-ref (at z 0) i)
+                   1.382142733160748 (f64-vec-ref (at z 1) i) -0.3333333333333333 (f64-vec-ref (at z 2) i))) (fx+ i 1) n)))
+
+  ;; Forms h*f + M*E*Z without an explicit h division, including for singular mass matrices.
+  (def- error-rhs ((f f64-vec) (mz f64-vec) (h f64) (v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) v
+      (error-rhs f mz h (f64-vec-set v i (f64+ (f64* h (f64-vec-ref f i)) (f64-vec-ref mz i))) (fx+ i 1) n)))
+
+  ;; Refines a rejected start-up estimate using the same real factor, as in the Hairer-Wanner estimator.
+  (def- estimate ((pb StageProblem) (fac Factors) (z Triple) (f0 f64-vec) (yn f64-vec) (retry bool) (n i64)) -> (r/Result f64 str)
+    (let* ((y (at pb 1)) (h (at fac 0)) (o (at pb 5)) (mz (apply-mass (at pb 4) (embedded z (f64-vec-make n 0.0) 0 n) n 1)))
+      (match (s/lu-solve (at fac 1) (error-rhs f0 mz h (f64-vec-make n 0.0) 0 n) -1 -1 1)
+        ((r/Err _e) (r/Ok (oc/inf-f64)))
+        ((r/Ok err)
+         (let ((size (oc/err-norm err y yn (at o 0) (at o 1))))
+           (if (not (and retry (f64> size 1.0) (oc/vec-finite-p (add y err)))) (r/Ok size)
+             (match (s/finite-rhs (at pb 0) (at pb 2) (add y err))
+               ((r/Err _e) (r/Ok size))
+               ((r/Ok fp) (match (s/lu-solve (at fac 1) (error-rhs fp mz h (f64-vec-make n 0.0) 0 n) -1 -1 1)
+                            ((r/Err _e) (r/Ok size))
+                            ((r/Ok q) (r/Ok (oc/err-norm q y yn (at o 0) (at o 1)))))))))))))
+
+  ;; Counts explicit zero rows as algebraic equations (diagonal input needs only one lane per row).
+  (def- zero-row? ((mass f64-vec) (off i64) (j i64) (n i64)) -> bool
+    (or (fx= j n) (and (f64= (f64-vec-ref mass (fx+ off j)) 0.0) (zero-row? mass off (fx+ j 1) n))))
+
+  ;; Checks an algebraic row in state units, not in arbitrary equation units.
+  (def- constraints? ((mass f64-vec) (f f64-vec) (y f64-vec) (j f64-vec) (o s/Controls) (i i64) (n i64)) -> bool
+    (let ((k (f64-vec-len mass)))
+      (or (fx= k 0) (fx= i n)
+        (and (or (not (if (fx= k n) (f64= (f64-vec-ref mass i) 0.0) (zero-row? mass (fx* i n) 0 n)))
+               (let ((tol (oc/minf 1.0 (s/newton-tolerance (at o 0)))))
+                 (s/consistent-row? j y i (f64-vec-ref f i) (f64* tol (at o 0)) (f64* tol (at o 1)))))
+          (constraints? mass f y j o (fx+ i 1) n)))))
+
+  ;; Records a candidate with its local error, final derivative and measured Newton effort.
+  (type Candidate (tuple RadauStep f64 f64-vec i64))
+
+  ;; Produces a finite, constraint-consistent endpoint or requests a smaller step.
+  (def- candidate ((pb StageProblem) (fac Factors) (f0 f64-vec) (j f64-vec) (retry bool) (n i64)) -> (r/Result (r/Option Candidate) str)
+    (let ((w (cons (f64-vec-make n 0.0) (f64-vec-make (fx* 2 n) 0.0))))
+      (match (newton pb fac w 0.0 1 n)
+        ((r/Err e) (r/Err e))
+        ((r/Ok nf)
+         (match nf
+           ((r/None) (r/Ok (r/None)))
+           ((r/Some fit)
+            (let* ((z (car fit)) (yn (add (at pb 1) (at z 2))))
+              (match (s/finite-rhs (at pb 0) (at pb 3) yn)
+                ((r/Err e) (r/Err e))
+                ((r/Ok fn)
+                 (if (not (constraints? (at pb 4) fn yn j (at pb 5) 0 n)) (r/Ok (r/None))
+                   (match (estimate pb fac z f0 yn retry n)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok err)
+                      (let* ((step (make-radaustep (at pb 2) (at pb 3) (at pb 1) yn (at z 0) (at z 1)))
+                             ((out Candidate) (vec step err fn (cdr fit))))
+                        (r/Ok (r/Some out)))))))))))))))
+
+  ;; Time-step and factor state. A positive Jacobian age permits one refresh before rejecting.
+  (type State (tuple f64 f64-vec f64-vec f64 f64 f64 f64-vec i64 (r/Option Factors)))
+
+  ;; Accepted steps, rejected steps, Jacobians, and paired factorizations.
+  (type Counts (tuple i64 i64 i64 i64))
+
+  ;; Immutable problem data; the callback mode is fixed for the whole solve.
+  (type Problem (tuple s/Rhs s/Rhs bool f64 f64-vec s/Controls i64 i64))
+
+  ;; The observer sees only accepted collocation steps; its state never affects error control.
+  (type (Observer a) (fn (RadauStep a) (r/Result (pair bool a) str)))
+
+  ;; Gustafsson's predictor reduces growth after a rejected step or falling error efficiency.
+  (def- predict ((h f64) (prev-h f64) (err f64) (prev-e f64) (iters i64) (rejected bool)) -> f64
+    (let* ((safe (f64/ 8.5 (f64 (fx+ 8 iters)))) (e (oc/maxf err 1.0e-16))
+           (inv (f64/ 1.0 (f64sqrt (f64sqrt e))))
+           (p (if (and (f64> prev-h 0.0) (f64> prev-e 0.0))
+                (oc/minf 1.0 (f64* (f64/ h prev-h) (f64sqrt (f64sqrt (f64/ prev-e e))))) 1.0)))
+      (oc/maxf 0.2 (oc/minf (if rejected 1.0 8.0) (f64* safe (f64* p inv))))))
+
+  ;; Final publication uses the checked endpoint constructor and preserves the observer payload.
+  (def- (finish a) ((time f64) (y f64-vec) (ct Counts) (acc a)) -> (r/Result (pair s/StiffRun a) str)
+    (match (s/stiff-run time y (at ct 0) (at ct 1) (at ct 2) (at ct 3))
+      ((r/Err e) (r/Err e))
+      ((r/Ok out) (r/Ok (cons out acc)))))
+
+  ;; Invalidates only LU on an ordinary step rejection; singular/stale Newton can refresh J first.
+  (def- (reject-step a) ((pb Problem) (st State) (ct Counts) (observe (Observer a)) (acc a) (h f64) (factor f64))
+      -> (r/Result (pair s/StiffRun a) str)
+    (radau-loop pb (vec (at st 0) (at st 1) (at st 2) (f64* h factor) (at st 4) (at st 5) (at st 6) (at st 7) (r/None))
+      (vec (at ct 0) (fx+ 1 (at ct 1)) (at ct 2) (at ct 3)) observe acc t))
+
+  ;; Reuses a fresh factor at unchanged h, otherwise refactors the same frozen J.
+  (def- factors ((cache (r/Option Factors)) (j f64-vec) (mass f64-vec) (h f64) (n i64) (cap i64))
+      -> (pair (r/Option Factors) i64)
+    (match cache
+      ((r/Some q) (if (f64= h (at q 0)) (cons cache 0) (cons (refactor j mass h n cap) 1)))
+      ((r/None) (cons (refactor j mass h n cap) 1))))
+
+  ;; Refreshes J at the current base point using the already validated RHS there.
+  (def- refresh ((pb Problem) (st State)) -> (r/Result f64-vec str)
+    (s/jacobian (at pb 0) (at pb 1) (at pb 2) (at st 0) (at st 1) (at st 2) -1 -1 (at pb 6) (at (at pb 5) 1)))
+
+  ;; Advances the observer and the error controller only after a candidate is accepted.
+  (def- (accept-step a) ((pb Problem) (st State) (ct Counts) (observe (Observer a)) (acc a)
+                         (can Candidate) (fac Factors) (h f64) (rejected bool)) -> (r/Result (pair s/StiffRun a) str)
+    (let* ((step (at can 0)) (time (radaustep-end step)) (yn (radaustep-final step)) (err (at can 1)) (iters (at can 3))
+           (ct1 (vec (fx+ (at ct 0) 1) (at ct 1) (at ct 2) (at ct 3)))
+           (ratio (predict h (at st 4) err (at st 5) iters rejected))
+           (o (at pb 5)) (hold (and (n/f64-ge ratio 1.0) (f64< ratio 1.2)))
+           (h1 (s/next-step o (if hold h (f64* h ratio)))))
+      (match (observe step acc)
+        ((r/Err e) (r/Err e))
+        ((r/Ok out)
+         (if (or (car out) (f64= time (at pb 3))) (finish time yn ct1 (cdr out))
+           (radau-loop pb (vec time yn (at can 2) h1 h err (at st 6) (if (fx>= iters 5) -1 (fx+ 1 (at st 7)))
+                            (if (f64= h1 h) (r/Some fac) (r/None))) ct1 observe (cdr out) nil))))))
+
+  ;; A stale J is retried at the same h before a genuine step rejection consumes the next attempt.
+  (def- (trial a) ((pb Problem) (st State) (ct Counts) (observe (Observer a)) (acc a)
+                   (t1 f64) (rejected bool)) -> (r/Result (pair s/StiffRun a) str)
+    (let* ((z (f64- t1 (at st 0))) (h (oc/absf z)) (n (f64-vec-len (at st 1)))
+           (c (factors (at st 8) (at st 6) (at pb 4) z n (at pb 6)))
+           (ct1 (vec (at ct 0) (at ct 1) (at ct 2) (fx+ (at ct 3) (cdr c))))
+           (p (vec (at pb 0) (at st 1) (at st 0) t1 (at pb 4) (at pb 5))))
+      (match (car c)
+        ((r/None) (retry-newton pb st ct1 observe acc h rejected))
+        ((r/Some lu)
+         (match (candidate p lu (at st 2) (at st 6) (or rejected (fx= (at ct 0) 0)) n)
+           ((r/Err e) (r/Err e))
+           ((r/Ok attempt)
+            (match attempt
+              ((r/None) (retry-newton pb st ct1 observe acc h rejected))
+              ((r/Some can)
+               (let ((err (at can 1)))
+                 (if (and (oc/finite-p err) (n/f64-le err 1.0)) (accept-step pb st ct1 observe acc can lu h rejected)
+                   (reject-step pb st ct1 observe acc h
+                     (if (oc/finite-p err) (oc/minf 0.8 (predict h (at st 4) err (at st 5) (at can 3) t)) 0.2))))))))))))
+
+  ;; A refresh attempt is bounded: at age zero a failure must shrink h.
+  (def- (retry-newton a) ((pb Problem) (st State) (ct Counts) (observe (Observer a)) (acc a) (h f64) (rejected bool))
+      -> (r/Result (pair s/StiffRun a) str)
+    (if (fx> (at st 7) 0)
+      (radau-loop pb (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) -1 (r/None)) ct observe acc rejected)
+      (reject-step pb st ct observe acc h 0.5)))
+
+  ;; Bounds attempts and rejects a step that cannot advance the clock.
+  (def- (radau-loop a) ((pb Problem) (st State) (ct Counts) (observe (Observer a)) (acc a) (rejected bool))
+      -> (r/Result (pair s/StiffRun a) str)
+    (let* ((t0 (at st 0)) (te (at pb 3)) (h (at st 3))
+           (t1 (s/step-end t0 te h)))
+      (cond
+        ((fx>= (fx+ (at ct 0) (at ct 1)) (at pb 7)) (r/Err "radau: step limit reached"))
+        ((s/underflow? t0 t1 te h (at (at pb 5) 3) (at ct 0)) (r/Err "radau: step underflow"))
+        ((fx< (at st 7) 0)
+         (match (refresh pb st)
+           ((r/Err e) (r/Err e))
+           ((r/Ok j) (trial pb (vec t0 (at st 1) (at st 2) h (at st 4) (at st 5) j 0 (r/None))
+                       (vec (at ct 0) (at ct 1) (fx+ (at ct 2) 1) (at ct 3)) observe acc t1 rejected))))
+        (t (trial pb st ct observe acc t1 rejected)))))
+
+  ;; Validates the time, mass layout and dense Newton workspace before evaluating any callback.
+  (def- valid-input? ((t0 f64) (t1 f64) (y f64-vec) (mass f64-vec) (cap i64)) -> bool
+    (let* ((n (f64-vec-len y)) (nn (fx* n n)) (sz (f64-vec-len mass)))
+      (and (s/valid-span? t0 t1) (fx> n 0) (fx<= (fx* 2 nn) cap)
+        (or (fx= sz 0) (fx= sz n) (fx= sz nn)) (oc/vec-finite-p y) (oc/vec-finite-p mass))))
+
+  ;; Builds the first Jacobian and checks explicit algebraic rows before taking a step.
+  (def- initial-data ((pb Problem) (time f64) (y f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let ((o (at pb 5)))
+      (let-result ((f0 (s/finite-rhs (at pb 0) time y))
+                   (j (s/jacobian (at pb 0) (at pb 1) (at pb 2) time y f0 -1 -1 (at pb 6) (at o 1))))
+        (if (constraints? (at pb 4) f0 y j o 0 (f64-vec-len y)) (r/Ok (cons f0 j))
+          (r/Err "radau: inconsistent algebraic initial state")))))
+
+  ;; Lets a zero-duration event solve validate its starting state without taking a step.
+  (def (stiff-radau-check-start a b) ((f s/Rhs) (jf s/Rhs) (exact bool) (time f64) (y f64-vec) (mass f64-vec)
+                                    (options a) (limits b)) -> (r/Result bool str)
+    (let ((cap (s/limits-lanes limits)))
+      (if (not (valid-input? time time y mass cap)) (r/Err "radau: invalid time, state, mass or workspace limit")
+        (let-result ((o (s/checked-options options))
+                     (_data (initial-data (vec f jf exact time mass o cap (s/limits-steps limits)) time y)))
+          (r/Ok t)))))
+
+  ;; Advances M y'=f with an optional exact Jacobian and an accepted-step observer.
+  (def (stiff-radau-fold a b c) ((f s/Rhs) (jf s/Rhs) (exact bool) (t0 f64) (t1 f64) (y f64-vec) (mass f64-vec)
+                                 (options a) (limits b) (observe (Observer c)) (acc c)) -> (r/Result (pair s/StiffRun c) str)
+    (let ((cap (s/limits-lanes limits)) (steps (s/limits-steps limits)))
+      (if (not (valid-input? t0 t1 y mass cap)) (r/Err "radau: invalid time, state, mass or workspace limit")
+        (let-result ((o (s/checked-options options)))
+          (if (f64= t0 t1) (finish t0 y (vec 0 0 0 0) acc)
+            (let* (((pb Problem) (vec f jf exact t1 mass o cap steps)) (h (s/initial-step t0 t1 o 0.001)))
+              (let-result ((data (initial-data pb t0 y)))
+                (radau-loop pb (vec t0 y (car data) h 0.0 0.0 (cdr data) 0 (r/None))
+                  (vec 0 0 1 0) observe acc nil))))))))
+
+  ;; Discards dense steps when only the endpoint is requested.
+  (def- discard ((_step RadauStep) (_acc bool)) -> (r/Result (pair bool bool) str) (r/Ok (cons nil nil)))
+
+  ;; Finite-difference Jacobian, with empty mass for identity, n lanes for diagonal or n*n lanes for dense.
+  (def (stiff-radau a b) ((f s/Rhs) (t0 f64) (t1 f64) (y f64-vec) (mass f64-vec) (options a) (limits b)) -> (r/Result s/StiffRun str)
+    (match (stiff-radau-fold f f nil t0 t1 y mass options limits discard nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok out) (r/Ok (car out)))))
+
+  ;; Exact row-major Jacobian, with the same mass and endpoint semantics as stiff-radau.
+  (def (stiff-radau-jac a b) ((f s/Rhs) (jf s/Rhs) (t0 f64) (t1 f64) (y f64-vec) (mass f64-vec)
+                             (options a) (limits b)) -> (r/Result s/StiffRun str)
+    (match (stiff-radau-fold f jf t t0 t1 y mass options limits discard nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok out) (r/Ok (car out)))))
+)
