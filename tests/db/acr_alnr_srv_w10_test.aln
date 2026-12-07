@@ -1,6 +1,8 @@
 ;;; Live ALNR v1 loopback coverage with a private scratch database per run.
 ;;; Use --run main with alien, or invoke the standalone --bin output with --call main.
 (import acr_net :as net)
+(import acr_tls :as tls)
+(import exp.db.acr_mtls :as mtls)
 (import exp.db.acr_alnr_srv :as rpc)
 (import exp.db.storage :as disk)
 (import exp.db.store :as st)
@@ -112,10 +114,69 @@
          (w (net/acr-tcp-write-opt c h 2000)) (r (net/acr-tcp-read-opt c 1 2000)) (_ (net/acr-tcp-close c)))
     (and (not (null w)) (fx= w 13) (not (null r)) (fx= (len r) 0))))
 
+;; Fill the rest of a 40-byte TRANSFER whose first i61 is deliberately noncanonical.
+(def- alnr-invalid-tail () -> str (cat (bytes-u64 1) (bytes-u64 1) (bytes-u64 1) (bytes-u64 1)))
+
+;; Check ordered mixed pipeline results and all-envelope validation before writes.
+(def- pipeline ((c i64)) -> bool !io
+  (let* ((w (entry 3 (put-body 1 2 7)))
+         (read-row (entry 2 (rpc/alnr-del-body 1 2)))
+         (_ (call c 12 20 (cat (bytes-u32 2) w (entry 12 "")) 2))
+         (_ (call c 12 21 (cat (bytes-u32 1) w "extra") 2))
+         (_ (call c 2 22 (rpc/alnr-del-body 1 2) 1))
+         (_ (call c 7 25 (cat (bytes-u32 1) (bytes-u32 268435456) (alnr-invalid-tail)) 2))
+         (r (call c 12 23 (cat (bytes-u32 5) w (entry 3 (put-body 99 1 3)) read-row
+                            (entry 7 "short") (entry 4 (rpc/alnr-del-body 1 2))) 0))
+         (row (db-ok (dbt/enc-dbrow 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 7))))))
+         (_ (call c 2 24 (rpc/alnr-del-body 1 2) 1)))
+    (check "PIPELINE validates envelopes, isolates errors, and preserves typed reply order"
+      (equal r (cat (bytes-u32 5) (entry 3 (bytes-byte 0)) (entry 3 (bytes-byte 1))
+                 (entry 2 (cat (bytes-byte 0) row)) (entry 7 (bytes-byte 2)) (entry 4 (bytes-byte 0)))))))
+
+;; Deliver a fragmented header followed by multiple frames in one write.
+(def- buffered ((c i64)) -> bool !io
+  (let* ((a (rpc/alnr-frame 1 101 "")) (b (rpc/alnr-frame 1 102 ""))
+         (n (net/acr-tcp-write-opt c (sub a 0 5) 2000))
+         (m (net/acr-tcp-write-opt c (cat (sub a 5 (len a)) b) 2000))
+         (r (rpc/alnr-read-frame c 2000)) (s (rpc/alnr-read-frame c 2000)))
+    (check "TCP retains successor frames across fragmented and coalesced reads"
+      (and (equal n 5) (equal m 21) (equal r (rpc/alnr-frame 1 101 (bytes-byte 0)))
+        (equal s (rpc/alnr-frame 1 102 (bytes-byte 0)))))))
+
+;; Preserve the same dispatch path behind pinned TLS and authenticated client PSKs.
+(def- tls-dispatch ((fd i64) (cert (pair str str)) (keys (map str str)) (srv rpc/AlnrServer))
+    -> bool (!io !actors !try !fs-ro)
+  (mtls/mtls-serve-once fd (car cert) (cdr cert) keys 5000
+    (lambda ((_peer str) (frame str)) -> str (rpc/alnr-srv-dispatch srv frame))))
+
+;; Handle the denied and accepted sessions on the same listener, then reap it.
+(def- tls-worker ((fd i64) (cert (pair str str)) (key str) (srv rpc/AlnrServer) (parent (pid bool)))
+    -> bool (!io !actors !try !fs-ro)
+  (let* ((keys (put (map) "loopback" key))
+         (bad (tls-dispatch fd cert keys srv)) (good (tls-dispatch fd cert keys srv))
+         (_ (net/acr-tcp-close fd)))
+    (send parent (and (not bad) good))))
+
+;; An unauthorized write must not reach the database; an authorized GET returns a real row.
+(def- test-mtls ((srv rpc/AlnrServer) (c i64)) -> bool (!io !actors !try !fs-ro)
+  (let* ((cert (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car cert)))
+         (lp (net/acr-tcp-listen-opt 0)) (key (sys-random-bytes 32)))
+    (if (or (null pin) (null lp) (not (fx= (len key) 32))) (error "mTLS setup failed")
+      (let* ((_ (spawn tls-worker (list (car lp) cert key srv (self))))
+             (bad (mtls/mtls-call "127.0.0.1" (cdr lp) pin "loopback" (cat (bytes-byte (fxxor 1 (byte key 0))) (sub key 1 32))
+                    (rpc/alnr-frame 3 44 (put-body 1 27 100)) 5000))
+             (good (mtls/mtls-call "127.0.0.1" (cdr lp) pin "loopback" key
+                     (rpc/alnr-frame 2 45 (rpc/alnr-del-body 1 1)) 5000))
+             (served (recv-match (b b) ((:after 6000) nil)))
+             (_ (call c 2 46 (rpc/alnr-del-body 1 27) 1)) (b (put-body 1 1 0)))
+        (check "live mTLS authenticates before ALNR dispatch and returns typed GET"
+          (and served (res/err-p bad)
+            (equal good (res/Ok (rpc/alnr-frame 2 45 (cat (bytes-byte 0) (sub b 4 (len b))))))))))))
+
 ;; Check shutdown flush + WAL reopen separately from checkpointing.
 (def- run-live ((dir str)) -> bool (!fs !fs-ro !io !actors !try)
   (let* ((s (start dir)) (p (rpc/alnrserver-port s)) (c (connect p))
-         (_crud (crud c)) (_ck (call c 9 12 "" 0))
+         (_crud (crud c)) (_pipe (pipeline c)) (_tcp (buffered c)) (_tls (test-mtls s c)) (_ck (call c 9 12 "" 0))
          (_b (call c 10 13 (bytes-byte 1) 0)) (_a (call c 10 14 (bytes-byte 2) 0))
          (_l (launch p 0)) (_j (check "all eight TCP clients committed" (joined 8)))
          (_dup (call c 7 15 (rpc/alnr-transfer-body 1 1 1 123 0) 3))
@@ -134,10 +195,14 @@
 (def- crash-child ((dir str)) -> i64 (!fs !fs-ro !io !actors !try)
   (let* ((s (start dir)) (_ (print (rpc/alnrserver-port s))) (_ (read-line))) 0))
 
-;; Commit two signed transfers in strict mode and leave them only in the WAL.
+;; Commit two strict transactions in one WAL group and leave both only in the WAL.
 (def- crash-writes ((c i64)) -> bool !io
-  (let* ((_ (call c 7 1 (rpc/alnr-transfer-body 1 1 1 2 160) 0))
-         (_ (call c 7 2 (rpc/alnr-transfer-body 1 1 1 -2 161) 0))) t))
+  (let* ((down (entry 7 (rpc/alnr-transfer-body 1 1 1 -2 -1152921504606846976)))
+         (up (entry 7 (rpc/alnr-transfer-body 1 1 1 2 1152921504606846975)))
+         (r (call c 12 1 (cat (bytes-u32 2) down up) 0)) (stats (call c 11 2 "" 0)))
+    (and (equal r (cat (bytes-u32 2) (entry 7 (bytes-byte 0)) (entry 7 (bytes-byte 0))))
+      (fx= (bytes-u32-at stats 0) 2) (fx= (bytes-u32-at stats 8) 1)
+      (fx= (bytes-u32-at stats 24) 0) (fx= (bytes-u32-at stats 32) 2))))
 
 ;; Exercise crash/restart in a new process; proc-wait closes stdin and always reaps it.
 (def- crash-recovery ((exe str) (dir str)) -> bool (!exec !fs !fs-ro !io !actors !try)
@@ -147,7 +212,7 @@
                              (writes (xa-try (lambda () (crash-writes c)))) (_ (net/acr-tcp-close c)))
                         (and (vecp writes) (eq (at writes 0) 'ok) (at writes 1))))))
          (rc (proc-wait h))
-         (_ (check "strict transfers acknowledged before abrupt exit"
+         (_ (check "two strict transfers acknowledged in one WAL group before abrupt exit"
               (and (fx= rc 0) (vecp r) (eq (at r 0) 'ok) (at r 1))))
          (s (start dir)) (c (connect (rpc/alnrserver-port s)))
          (_verify (check "process crash recovers exact committed rows and balances" (conserved c 162)))

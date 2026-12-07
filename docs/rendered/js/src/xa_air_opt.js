@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 225 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2268,6 +2268,131 @@ function xaAirOptHFactsNonNilP(flist) {
       return (al_bool((tg >= 0n)) && al_bool((!(tg === 7n))));
     })()
   );
+}
+
+/**
+ * Records the branch-condition descriptors the AIR-H fact pass reads from `cond-m`, keyed by each result's SSA name:
+ * `h.eq` as `('eq a b)` (its true edge shares the operands' facts), and the raw low-tag chain of the `case` type
+ * dispatch, `(l.val.bits x)` as `('bits x-op)` and `(l.and bits 7)` as `('lowtag x-op)`, so a test of that tag folds.
+ */
+function xaAirOptHNoteCondSrc(condM, opstr, d0, args) {
+  if ((!(stringp(d0) && pairp(args)))) {
+    return condM;
+  } else {
+    const n = al_len(opstr);
+    if (((n === 4n) &&
+      al_equal(opstr, "h.eq") &&
+      pairp(tail(args)) &&
+      (al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) || al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))))) {
+      return mapPut(condM, d0, [sym("eq"), nth(0n, args), nth(1n, args)]);
+    } else if (((n === 10n) && al_equal(opstr, "l.val.bits") && (tail(args) === null))) {
+      return mapPut(condM, d0, [sym("bits"), head(args)]);
+    } else if (((n === 5n) && al_equal(opstr, "l.and"))) {
+      const vk = xaAirOptLKgfVarImm(args);
+      const src = ((pairp(vk) && al_equal(tail(vk), 7n)) ? (condM.get(head(vk)) ?? null) : null);
+      if ((pairp(src) && al_eq(head(src), sym("bits")))) {
+        return mapPut(condM, d0, [sym("lowtag"), nth(1n, src)]);
+      } else {
+        return condM;
+      }
+    } else {
+      return condM;
+    }
+  }
+}
+
+/** `(x-op . k)` for an `l.eq` / `l.ne` comparing the low tag recorded for `x-op` with the constant `k`, else nil. */
+function xaAirOptHLowtagTest(condM, args) {
+  const vk = xaAirOptLKgfVarImm(args);
+  const src = (pairp(vk) ? (condM.get(head(vk)) ?? null) : null);
+  if ((pairp(src) && al_eq(head(src), sym("lowtag")))) {
+    return cons(nth(1n, src), tail(vk));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Classifies the tests the AIR-H fact pass can decide, only when their operand spines support the specialized
+ * paths: `h.check`, `h.is`, `h.null?`, and a raw low-tag `l.eq` / `l.ne` (xa-air-opt-h-lowtag-test).
+ */
+function xaAirOptHFactsInstClass(opstr, dsts, args, condM) {
+  if ((!(pairp(dsts) && pairp(args)))) {
+    return null;
+  } else if ((al_equal(opstr, "h.check") && pairp(tail(args)))) {
+    return sym("check");
+  } else if ((al_equal(opstr, "h.is") && pairp(tail(args)))) {
+    return sym("is");
+  } else if (al_equal(opstr, "h.null?")) {
+    return sym("null");
+  } else if (((al_equal(opstr, "l.eq") || al_equal(opstr, "l.ne")) &&
+    pairp(xaAirOptHLowtagTest(condM, args)))) {
+    return sym("lowtag");
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `(x-op . kind)` of a classified test: the tested operand with the queried kind (`h.is`), nil (`h.null?`), or for a
+ * raw low-tag test the pair `(k . eq-p)` of the constant compared against and whether the test is an `l.eq`.
+ */
+function xaAirOptHFactsTestSpec(class_, opstr, args, condM) {
+  if (al_eq(class_, sym("is"))) {
+    return cons(nth(1n, args), xaAirVOpArg1(nth(0n, args)));
+  } else if (al_eq(class_, sym("lowtag"))) {
+    const lt = xaAirOptHLowtagTest(condM, args);
+    return cons(head(lt), cons(tail(lt), al_equal(opstr, "l.eq")));
+  } else {
+    return cons(nth(0n, args), null);
+  }
+}
+
+/**
+ * Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it. A raw low-tag test folds
+ * either way once the facts name the operand's tag (xa-air-opt-h-facts-known-tag), as a decided `h.is` does.
+ */
+function xaAirOptHFactsTestTruth(class_, xf, kind) {
+  if (al_eq(class_, sym("is"))) {
+    if (al_truthy(xaAirOptHFactsSatisfyP(xf, kind))) {
+      return true;
+    } else if (al_truthy(xaAirOptHFactsDisjointP(xf, kind))) {
+      return null;
+    } else {
+      return sym("unknown");
+    }
+  } else if (al_eq(class_, sym("lowtag"))) {
+    const tg = xaAirOptHFactsKnownTag(xf);
+    if ((tg < 0n)) {
+      return sym("unknown");
+    } else if (al_truthy(tail(kind))) {
+      return al_equal(tg, head(kind));
+    } else {
+      return al_bool((!(al_equal(tg, head(kind)))));
+    }
+  } else if (al_truthy(xaAirOptHFactsIsNilP(xf))) {
+    return true;
+  } else if (al_truthy(xaAirOptHFactsNonNilP(xf))) {
+    return null;
+  } else {
+    return sym("unknown");
+  }
+}
+
+/**
+ * Records the variable tested by an unfolded `h.is` or `h.null?` so its outgoing edges can learn different facts; an
+ * unfolded raw low-tag test records nothing.
+ */
+function xaAirOptHFactsTestSource(class_, condM, d0, xOp, kind) {
+  if ((!(al_eq(xaAirVOpTag(xOp), sym("var"))))) {
+    return condM;
+  } else if (al_eq(class_, sym("is"))) {
+    return mapPut(condM, d0, [sym("is"), kind, xaAirVOpArg1(xOp)]);
+  } else if (al_eq(class_, sym("null"))) {
+    return mapPut(condM, d0, [sym("null"), xaAirVOpArg1(xOp)]);
+  } else {
+    return condM;
+  }
 }
 
 /** Single-pass reverse-RPO use-count DCE (max 2 passes if loop-carried; reuses updated uses-m) */
