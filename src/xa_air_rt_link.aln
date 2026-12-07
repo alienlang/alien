@@ -115,6 +115,8 @@
     (xa-sb-put "rt_aead_aes128_gcm_hw" (list "rt_aead_aes128_gcm_hw" nil 1))
     (xa-sb-put "rt_aead_aes256_gcm_hw" (list "rt_aead_aes256_gcm_hw" nil 1))
     (xa-sb-put "rt_aead_chacha20_avx2" (list "rt_aead_chacha20_avx2" nil 1))
+    (xa-sb-put "rt_sha512_hw_probe" (list "rt_sha512_hw_probe" nil 1))
+    (xa-sb-put "rt_sha512_blocks_hw" (list "rt_sha512_blocks_hw" nil 4))
     (xa-sb-put "rt_ffi_bmi2_probe" (list "rt_ffi_bmi2_probe" nil 1))
     (xa-sb-put "rt_ffi_leb128_dec_bmi2" (list "rt_ffi_leb128_dec_bmi2" nil 5))
     (xa-sb-put "rt_ffi_leb128_enc_bmi2" (list "rt_ffi_leb128_enc_bmi2" nil 5))))
@@ -364,7 +366,7 @@
                  ("bytes_aes128_gcm_seal" 4) ("bytes_aes128_gcm_open" 4)
                  ("bytes_aes256_gcm_seal" 4) ("bytes_aes256_gcm_open" 4)
                  ("bytes_chacha20_poly1305_seal" 4) ("bytes_chacha20_poly1305_open" 4)
-                 ("bytes_keccak_f1600" 1) ("bytes_keccak_absorb" 3) ("bytes_keccak_sponge" 4) ("i64_vec_ntt" 4)
+                 ("bytes_sha512" 1) ("bytes_sha384" 1) ("bytes_keccak_f1600" 1) ("bytes_keccak_absorb" 3) ("bytes_keccak_sponge" 4) ("i64_vec_ntt" 4)
                  ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1))
                m3)))
     m4))
@@ -1267,6 +1269,7 @@
                        "rt_sha256_blocks_shani" "rt_crc32c_hw"
                        "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                        "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
+                       "rt_sha512_hw_probe" "rt_sha512_blocks_hw"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"

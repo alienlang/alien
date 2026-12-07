@@ -1016,6 +1016,26 @@
     (v-rbit (xa-be-a64-dproc2-word 1851807744 a1 a2 0))
     (v-zip1-d (xa-be-a64-dproc2-word 1321220096 a1 a2 a3))
     (v-ins-s (xa-be-a64-v-copy-word 1308630016 32 a1 a2 a3))
+    ;; ARMv8.2 SHA-512 (FEAT_SHA512) for the SHA-512 leaf: (v-sha512h qd qn vm) / (v-sha512h2 qd qn vm) /
+    ;; (v-sha512su1 vd vn vm) on 2D, (v-sha512su0 vd vn); (v-rev64 vd vn): REV64 Vd.16B.
+    (v-sha512h (xa-be-a64-dproc2-word 3462430720 a1 a2 a3))
+    (v-sha512h2 (xa-be-a64-dproc2-word 3462431744 a1 a2 a3))
+    (v-sha512su1 (xa-be-a64-dproc2-word 3462432768 a1 a2 a3))
+    (v-sha512su0 (xa-be-a64-dproc2-word 3468722176 a1 a2 0))
+    (v-rev64 (xa-be-a64-dproc2-word 1310722048 a1 a2 0))
+    ;; NEON 4S rotates for the ChaCha20 leaf: (v-rev32-h vd vn) = REV32 Vd.8H (rotate 16); (v-shl-s4 vd vn n) =
+    ;; SHL Vd.4S, #n; (v-sri-s4 vd vn n) = SRI Vd.4S, #n (1..32).
+    (v-rev32-h (xa-be-a64-dproc2-word 1851787264 a1 a2 0))
+    (v-shl-s4 (xa-be-a64-dproc2-word (fxor 1325421568 (fxshl (+ 32 (xa-be-a64-chk-u a3 31 "shl imm")) 16)) a1 a2 0))
+    (v-sri-s4 (xa-be-a64-dproc2-word (fxor 1862288384 (fxshl (- 64 (xa-be-a64-chk-u a3 32 "sri imm")) 16)) a1 a2 0))
+    ;; 4x4 word transpose for the ChaCha20 leaf: (v-zip1-s4 / v-zip2-s4 vd vn vm) = ZIP1 / ZIP2 Vd.4S and
+    ;; (v-zip2-d vd vn vm) = ZIP2 Vd.2D (= {Vn.D[1], Vm.D[1]}).
+    (v-zip1-s4 (xa-be-a64-dproc2-word 1317025792 a1 a2 a3))
+    (v-zip2-s4 (xa-be-a64-dproc2-word 1317042176 a1 a2 a3))
+    (v-zip2-d (xa-be-a64-dproc2-word 1321236480 a1 a2 a3))
+    ;; 64-bit add with carry: (adcs xd xn xm) sets flags, (adc xd xn xm) does not.
+    (adcs (xa-be-a64-dproc2-word 3120562176 a1 a2 a3))
+    (adc (xa-be-a64-dproc2-word 2583691264 a1 a2 a3))
     (else (error (cat "Unknown AArch64 opcode: " (str op))))))
 
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)
