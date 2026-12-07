@@ -1858,7 +1858,13 @@
     (cons "air-mir-neg-r85b-lrip-dash-pfx"
       "xfn_r85b4@2: forbidden lea-rip of a label outside the user code and static data namespaces: o-5_xfn:evil")
     (cons "air-mir-neg-r85b-sclo-pfxlam-noncanon"
-      "xfn_r85b5@1: static closure record o5a1_xclo_lam_foo of a function this dump does not define")))
+      "xfn_r85b5@1: static closure record o5a1_xclo_lam_foo of a function this dump does not define")
+    (cons "air-mir-neg-r85c-mid-xfn-colon-lbl"
+      "xfn:r85cg@5: forbidden label definition outside the user code namespaces: xfn:mid")
+    (cons "air-mir-neg-r85c-mid-xfn-pfx-lbl"
+      "xfn_r85c2@1: forbidden label definition outside the user code namespaces: o5a1_xfn_mid")
+    (cons "air-mir-neg-r85c-xaotop-reader"
+      "xfn_xa_top_o9c3_: root entrypoint reads r10 as its closure environment on entry, but no verified caller in this dump passes it one")))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
