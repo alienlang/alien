@@ -26,7 +26,7 @@
           crdtlimits-max-ops crdtlimits-max-op-bytes crdtlimits-max-frame-bytes crdt-default-limits rga-new rga-new-with
           rga-replica rga-text rga-len rga-element-count rga-vclock rga-clock rga-pending-count rga-limits rga-insert
           rga-delete rga-apply-op rga-apply-ops rga-merge rga-diff-since rga-diff-since-with rga-ops rga-equal rga-digest rga-check
-          rga-op-replica rga-op-seq rga-op-lamport rga-op-span rga-op-check)
+          rga-op-replica rga-op-seq rga-op-lamport rga-op-span rga-op-check rga-check-selftest)
 
   ;; ---------------------------------------------------------------------------
   ;; Types and limits
@@ -57,13 +57,13 @@
   ;; Limits: elements per document, pending ops, ops per wire frame, text bytes per insert op and wire frame bytes.
   (struct CrdtLimits (max-elements i64) (max-pending i64) (max-ops i64) (max-op-bytes i64) (max-frame-bytes i64))
 
-  ;; Replica state: local replica id, Lamport clock, per-replica integrated seqs, chunks of blocks in document order,
-  ;; block serial -> (chunk << 24 | block), element id -> block serial, delete records, pending ops keyed by
-  ;; (replica, seq), pending counts per replica, pending ops and pending insert code points (each reserves an
-  ;; element against max-elements), visible and total element counts, and limits.
-  (struct RgaText (replica i64) (clock i64) (vc (map i64 i64)) (chunks (vec Chunk)) (bpos i64-vec) (where (map i64 (pvec i64)))
-          (dels (map i64 DelRec)) (pending (map i64 RgaOp)) (prep (map i64 i64)) (npend i64) (npins i64) (nvis i64)
-          (nall i64) (lim CrdtLimits))
+  ;; Replica state: local replica id, Lamport clock, per-replica integrated seqs and last Lamport stamps, chunks of
+  ;; blocks in document order, block serial -> (chunk << 24 | block), element id -> block serial, delete records,
+  ;; pending ops keyed by (replica, seq), pending counts per replica, pending ops and pending insert code points
+  ;; (each reserves an element against max-elements), visible and total element counts, and limits.
+  (struct RgaText (replica i64) (clock i64) (vc (map i64 i64)) (rlam (map i64 i64)) (chunks (vec Chunk)) (bpos i64-vec)
+          (where (map i64 (pvec i64))) (dels (map i64 DelRec)) (pending (map i64 RgaOp)) (prep (map i64 i64)) (npend i64)
+          (npins i64) (nvis i64) (nall i64) (lim CrdtLimits))
 
   ;; Default limits: 1M elements, 256K pending ops, 1M ops per frame, 1 MiB per insert op, 64 MiB per frame.
   (def crdt-default-limits () -> CrdtLimits
@@ -89,7 +89,7 @@
   ;; Empty document for replica r under lim (Err when r is out of range).
   (def rga-new-with ((lim CrdtLimits) (r i64)) -> (res/Result RgaText str)
     (if (cr/crdt-valid-replica-p r)
-      (res/Ok (make-rgatext r 0 (map) (vec) (i64-vec-make 0 0) (map) (map) (map) (map) 0 0 0 0 lim))
+      (res/Ok (make-rgatext r 0 (map) (map) (vec) (i64-vec-make 0 0) (map) (map) (map) (map) 0 0 0 0 lim))
       (res/Err "crdt: replica id out of range")))
 
   ;; Empty document for replica r under the default limits.
@@ -153,6 +153,10 @@
   ;; Lamport stamp of a packed key.
   (def- key-l ((k i64)) -> i64
     (fxshr k 24))
+
+  ;; Replica of a packed key.
+  (def- key-r ((k i64)) -> i64
+    (fxand k (cr/crdt-max-replica)))
 
   ;; Replica of an op.
   (def rga-op-replica ((op RgaOp)) -> i64
@@ -457,7 +461,9 @@
 
   ;; State bookkeeping after integrating seqs up to last of replica r with top stamp l.
   (def- advance ((d RgaText) (r i64) (last i64) (l i64)) -> RgaText
-    (rgatext-with-clock (rgatext-with-vc d (put (rgatext-vc d) r last)) (if (fx> l (rgatext-clock d)) l (rgatext-clock d))))
+    (rgatext-with-clock
+      (rgatext-with-rlam (rgatext-with-vc d (put (rgatext-vc d) r last)) (put (rgatext-rlam d) r l))
+      (if (fx> l (rgatext-clock d)) l (rgatext-clock d))))
 
   ;; Integrates a ready, validated insert whose stamp exceeds its origin's (q: the origin's position, or 'ready for
   ;; the document start).
@@ -476,13 +482,14 @@
     (advance (rgatext-with-dels (if (pos-p q) (kill-at d q) d) (put (rgatext-dels d) (pid r s) (make-delrec x l))) r s l))
 
   ;; Readiness of a validated op whose seqs do not straddle the integrated prefix (see trim-op): 'dup (already
-  ;; integrated), 'bad (breaks causality), 'wait (seq gap or missing origin/target), 'ready (origin is the document
-  ;; start) or the position of its origin or target (ready).
+  ;; integrated), 'bad (breaks causality or per-replica Lamport monotonicity), 'wait (seq gap or missing origin/target),
+  ;; 'ready (origin is the document start) or the position of its origin or target (ready).
   (def- readiness ((d RgaText) (op RgaOp)) -> (or sym Pos)
     (let* ((r (rga-op-replica op)) (s (rga-op-seq op)) (k (rga-op-span op)) (have (get-or (rgatext-vc d) r 0)))
       (cond
         ((fx<= (fx+ s (fx- k 1)) have) 'dup)
         ((fx<= s have) 'bad)
+        ((fx<= (rga-op-lamport op) (get-or (rgatext-rlam d) r 0)) 'bad)
         ((fx> s (fx+ have 1)) 'wait)
         (t (let* ((dep (match op ((RgaIns _r _s _l o _t) o) ((RgaDel _r _s _l x) x)))
                   (q (if (fx= dep 0) nil (find-elem d dep))))
@@ -832,8 +839,8 @@
   ;; Invariant checking
   ;; ---------------------------------------------------------------------------
 
-  ;; Checks block sizes and counts, the serial and element indexes, totals and that every element follows its
-  ;; origin: nil when all hold, else the first violation.
+  ;; Checks block sizes and counts, the serial and element indexes, totals, rlam consistency, tombstone/delete agreement,
+  ;; key replica fields, RGA sibling/subtree order, pending op validity, and per-replica seq/stamp order.
   (def rga-check ((d RgaText)) -> (? str)
     (let* ((xs (doc-elems d))
            (bad-blk (check-chunks d 0)))
@@ -842,21 +849,86 @@
         ((not (fx= (length xs) (rgatext-nall d))) "element total")
         ((not (fx= (live-list xs 0) (rgatext-nvis d))) "visible total")
         ((not (fx= (where-count (rgatext-where d)) (rgatext-nall d))) "element index size")
-        (t (let ((pe (check-pending d (map-keys (rgatext-pending d)) 0 0)))
-             (if (null pe) (check-origins xs (map)) pe))))))
+        ((not (fx= (len (rgatext-rlam d)) (len (rgatext-vc d)))) "rlam size")
+        (t (let ((re (check-rlam d (map-keys (rgatext-vc d)))))
+             (if (not (null re)) re
+               (match (check-del-rlam d (map-keys (rgatext-dels d)) (map))
+                 ((res/Err de) de)
+                 ((res/Ok targets)
+                  (let ((ve (check-vc-total d (map-keys (rgatext-vc d)) 0
+                              (fx+ (rgatext-nall d) (len (rgatext-dels d))))))
+                    (if (not (null ve)) ve
+                      (let ((pe (check-pending d (map-keys (rgatext-pending d)) 0 0 (map))))
+                        (if (not (null pe)) pe
+                          (match (check-origins d xs targets (map) (list (cons 0 0)))
+                            ((res/Err e) e)
+                            ((res/Ok seen) (check-replica-order d seen (map-keys (rgatext-vc d)))))))))))))))))
 
-  ;; Pending bookkeeping violation (a queued seq already integrated, or counts that do not match), or nil.
-  (def- check-pending ((d RgaText) (ks (list i64)) (n i64) (ni i64)) -> (? str)
+  ;; Violation when sum_r vc[r] does not equal nall + len(dels) or any entry is non-positive, or nil.
+  (def- check-vc-total ((d RgaText) (rs (list i64)) (acc i64) (want i64)) -> (? str)
+    (if (null rs)
+      (if (fx= acc want) nil "vc total")
+      (let ((s (get-or (rgatext-vc d) (car rs) 0)))
+        (cond
+          ((fx<= s 0) "vc non-positive")
+          ((fx> s (fx- want acc)) "vc total")
+          (t (check-vc-total d (cdr rs) (fx+ acc s) want))))))
+
+  ;; Violation when rlam[r] does not match the integrated Lamport stamp of seq vc[r] or exceeds clock, or nil.
+  (def- check-rlam ((d RgaText) (rs (list i64))) -> (? str)
+    (if (null rs)
+      nil
+      (let* ((r (car rs)) (s (get-or (rgatext-vc d) r 0)) (rl (get (rgatext-rlam d) r)) (id (pid r s)))
+        (cond
+          ((or (fx<= s 0) (null rl)) "rlam missing")
+          ((fx> rl (rgatext-clock d)) "rlam exceeds clock")
+          (t (let ((dr (get (rgatext-dels d) id)))
+               (if (not (null dr))
+                 (if (fx= rl (delrec-lamport dr)) (check-rlam d (cdr rs)) "rlam mismatch")
+                 (let ((q (find-elem d id)))
+                   (cond
+                     ((null q) "vc tail missing")
+                     ((not (fx= rl (key-l (elem-key (elem-at d q))))) "rlam mismatch")
+                     (t (check-rlam d (cdr rs))))))))))))
+
+  ;; Validates integrated delete records (vc range, element collision, rlam bound) and collects targeted element ids.
+  (def- check-del-rlam ((d RgaText) (ks (list i64)) (targets (map i64 bool))) -> (res/Result (map i64 bool) str)
+    (if (null ks)
+      (res/Ok targets)
+      (let* ((id (car ks)) (r (pid-r id)) (s (pid-s id)) (dr (get (rgatext-dels d) id)))
+        (cond
+          ((null dr) (res/Err "delete index"))
+          ((or (fx< s 1) (fx> s (get-or (rgatext-vc d) r 0))) (res/Err "delete seq exceeds vc"))
+          ((not (null (where-get (rgatext-where d) id))) (res/Err "delete id collides with element"))
+          ((fx> (delrec-lamport dr) (get-or (rgatext-rlam d) r 0)) (res/Err "delete stamp exceeds rlam"))
+          (t (check-del-rlam d (cdr ks) (put targets (delrec-target dr) t)))))))
+
+  ;; True when every replica in ks has the same pending count in got and want.
+  (def- prep-match? ((ks (list i64)) (got (map i64 i64)) (want (map i64 i64))) -> bool
+    (or (null ks)
+      (and (fx= (get-or got (car ks) 0) (get-or want (car ks) 0)) (prep-match? (cdr ks) got want))))
+
+  ;; Pending bookkeeping violation (stale seq, stale/undrained next op, malformed entry, or mismatched counts), or nil.
+  (def- check-pending ((d RgaText) (ks (list i64)) (n i64) (ni i64) (pc (map i64 i64))) -> (? str)
     (if (null ks)
       (cond
         ((not (fx= n (rgatext-npend d))) "pending count")
         ((not (fx= ni (rgatext-npins d))) "pending insert count")
+        ((or (not (fx= (len pc) (len (rgatext-prep d)))) (not (prep-match? (map-keys pc) pc (rgatext-prep d))))
+         "pending replica count")
         (t nil))
-      (let ((op (get (rgatext-pending d) (car ks))))
+      (let* ((k (car ks)) (r (pid-r k)) (s (pid-s k)) (have (get-or (rgatext-vc d) r 0))
+             (op (get (rgatext-pending d) k)))
         (cond
           ((null op) "pending index")
-          ((fx<= (pid-s (car ks)) (get-or (rgatext-vc d) (pid-r (car ks)) 0)) "stale pending op")
-          (t (check-pending d (cdr ks) (fx+ n 1) (if (ins-p op) (fx+ ni 1) ni)))))))
+          ((not (fx= k (pid (rga-op-replica op) (rga-op-seq op)))) "pending key mismatch")
+          ((or (not (null (rga-op-check (rgatext-lim d) op))) (not (fx= (rga-op-span op) 1))) "malformed pending op")
+          ((fx<= s have) "stale pending op")
+          ((and (fx= s (fx+ have 1)) (fx<= (rga-op-lamport op) (get-or (rgatext-rlam d) r 0)))
+           "pending op stamp not above rlam")
+          ((and (fx= s (fx+ have 1)) (not (eq (readiness d op) 'wait))) "undrained pending op")
+          (t (check-pending d (cdr ks) (fx+ n 1) (if (ins-p op) (fx+ ni 1) ni)
+               (put pc r (fx+ (get-or pc r 0) 1))))))))
 
   ;; Live elements of xs plus acc.
   (def- live-list ((xs (list Elem)) (acc i64)) -> i64
@@ -874,32 +946,163 @@
             ((not (fx= (chunk-vis c) (blks-vis bs 0 0))) "chunk visible count")
             (t (check-chunks d (fx+ ci 1))))))))
 
-  ;; Violation among blocks bs[i..] of chunk ci (size, visible count, serial table, element index), or nil.
+  ;; Violation among blocks bs[i..] of chunk ci (size, packed ids, visible count, serial table, payloads, index), or nil.
   (def- check-blocks ((d RgaText) (bs (vec Blk)) (ci i64) (i i64)) -> (? str)
     (if (fx>= i (len bs))
       nil
-      (let ((b (vec-ref bs i)))
+      (let* ((b (vec-ref bs i)) (els (blk-els b)) (ids (blk-ids b)))
         (cond
-          ((or (fx= (len (blk-els b)) 0) (fx> (len (blk-els b)) (bmax))) "block size")
-          ((not (fx= (blk-vis b) (live-count (blk-els b) 0 (len (blk-els b)) 0))) "block visible count")
+          ((or (fx= (len els) 0) (fx> (len els) (bmax))) "block size")
+          ((not (fx= (len ids) (len els))) "block id table size")
+          ((not (fx= (blk-vis b) (live-count els 0 (len els) 0))) "block visible count")
           ((not (fx= (i64-vec-ref (rgatext-bpos d) (blk-serial b)) (fxor (fxshl ci 24) i))) "block serial table")
-          ((not (els-indexed (blk-els b) 0 (blk-serial b) (rgatext-where d))) "element index")
-          (t (check-blocks d bs ci (fx+ i 1)))))))
+          (t (let ((ee (check-blk-elems els ids 0 (blk-serial b) (rgatext-where d))))
+               (if (not (null ee)) ee (check-blocks d bs ci (fx+ i 1)))))))))
 
-  ;; True when els[j..] all map to serial ser.
-  (def- els-indexed ((els (vec Elem)) (j i64) (ser i64) (w (map i64 (pvec i64)))) -> bool
-    (cond
-      ((fx>= j (len els)) t)
-      ((not (equal (where-get w (elem-id (vec-ref els j))) ser)) nil)
-      (t (els-indexed els (fx+ j 1) ser w))))
-
-  ;; Violation when some element precedes its origin or carries a stamp not above it, or nil.
-  (def- check-origins ((xs (list Elem)) (seen (map i64 i64))) -> (? str)
-    (if (null xs)
+  ;; Violation among elements els[j..] (packed id match, single valid UTF-8 code point payload, element index), or nil.
+  (def- check-blk-elems ((els (vec Elem)) (ids i64-vec) (j i64) (ser i64) (w (map i64 (pvec i64)))) -> (? str)
+    (if (fx>= j (len els))
       nil
-      (let* ((x (car xs)) (o (elem-origin x)))
+      (let* ((el (vec-ref els j)) (id (elem-id el)) (ch (elem-ch el)))
         (cond
-          ((and (not (fx= o 0)) (not (has seen o))) "element before its origin")
-          ((and (not (fx= o 0)) (fx<= (key-l (elem-key x)) (get-or seen o 0))) "element stamp not above its origin")
-          (t (check-origins (cdr xs) (put seen (elem-id x) (key-l (elem-key x)))))))))
+          ((not (fx= (i64-vec-ref ids j) id)) "block id mismatch")
+          ((or (fx= (len ch) 0) (not (rope-valid-utf8-p ch)) (not (fx= (cp-count ch 0 0) 1))) "element payload invalid")
+          ((not (equal (where-get w id) ser)) "element index")
+          (t (check-blk-elems els ids (fx+ j 1) ser w))))))
+
+  ;; Pops closed ancestor subtrees from the RGA preorder stack until origin o is at the top, or nil if closed.
+  (def- pop-to-origin ((stk (list (pair i64 i64))) (o i64)) -> (list (pair i64 i64))
+    (cond
+      ((null stk) nil)
+      ((fx= (car (car stk)) o) stk)
+      (t (pop-to-origin (cdr stk) o))))
+
+  ;; Validates element causal order, key replica, tombstone/delete agreement, RGA sibling/subtree order, vc and rlam bounds.
+  (def- check-origins ((d RgaText) (xs (list Elem)) (targets (map i64 bool)) (seen (map i64 i64))
+                       (stk (list (pair i64 i64)))) -> (res/Result (map i64 i64) str)
+    (if (null xs)
+      (res/Ok seen)
+      (let* ((x (car xs)) (id (elem-id x)) (r (pid-r id)) (s (pid-s id))
+             (o (elem-origin x)) (k (elem-key x)) (l (key-l k)) (dead (elem-dead x)) (targeted (has targets id)))
+        (cond
+          ((or (fx< l 1) (not (fx= (key-r k) r)) (not (fx= k (pkey l r)))) (res/Err "element key replica mismatch"))
+          ((and targeted (not dead)) (res/Err "deleted element still visible"))
+          ((and dead (not targeted)) (res/Err "tombstone without delete record"))
+          ((and (not (fx= o 0)) (not (has seen o))) (res/Err "element before its origin"))
+          ((and (not (fx= o 0)) (fx<= l (get-or seen o 0))) (res/Err "element stamp not above its origin"))
+          ((or (fx< s 1) (fx> s (get-or (rgatext-vc d) r 0))) (res/Err "element seq exceeds vc"))
+          ((fx> l (get-or (rgatext-rlam d) r 0)) (res/Err "element stamp exceeds rlam"))
+          (t (let ((st (pop-to-origin stk o)))
+               (cond
+                 ((null st) (res/Err "element outside origin subtree"))
+                 ((and (fx> (cdr (car st)) 0) (not (fx< k (cdr (car st))))) (res/Err "siblings out of order"))
+                 (t (check-origins d (cdr xs) targets (put seen id l)
+                      (cons (cons id 0) (cons (cons o k) (cdr st))))))))))))
+
+  ;; Verifies that each replica's integrated ops cover seqs 1..vc[r] without overlap and with strictly increasing stamps.
+  (def- check-replica-order ((d RgaText) (seen (map i64 i64)) (rs (list i64))) -> (? str)
+    (if (null rs)
+      nil
+      (let* ((r (car rs)) (last (get-or (rgatext-vc d) r 0))
+             (e (check-replica-seqs d seen r 1 last 0)))
+        (if (not (null e)) e (check-replica-order d seen (cdr rs))))))
+
+  ;; Walks seqs s..last of replica r checking disjoint element/delete coverage, delete target causality and strict stamp growth.
+  (def- check-replica-seqs ((d RgaText) (seen (map i64 i64)) (r i64) (s i64) (last i64) (prev i64)) -> (? str)
+    (if (fx> s last)
+      (if (fx= prev (get-or (rgatext-rlam d) r 0)) nil "rlam mismatch")
+      (let* ((id (pid r s)) (el (get seen id)) (dr (get (rgatext-dels d) id)))
+        (cond
+          ((and (not (null el)) (not (null dr))) "delete id collides with element")
+          ((and (null el) (null dr)) "vc seq missing")
+          ((not (null el))
+           (if (fx<= el prev) "replica stamp not strictly increasing"
+             (check-replica-seqs d seen r (fx+ s 1) last el)))
+          (t (let ((dl (delrec-lamport dr)) (tl (get seen (delrec-target dr))))
+               (cond
+                 ((null tl) "delete target missing")
+                 ((fx<= dl tl) "delete stamp not above target")
+                 ((fx<= dl prev) "replica stamp not strictly increasing")
+                 (t (check-replica-seqs d seen r (fx+ s 1) last dl)))))))))
+
+  ;; Replaces block 0 of chunk 0 and shifts block, chunk and document visible counts by dvis (selftest helper).
+  (def- st-with-blk0 ((d RgaText) (b Blk) (dvis i64)) -> RgaText
+    (let* ((c (vec-ref (rgatext-chunks d) 0))
+           (nc (make-chunk (vec-set (chunk-blks c) 0 b) (fx+ (chunk-vis c) dvis))))
+      (rgatext-with-nvis (rgatext-with-chunks d (vec-set (rgatext-chunks d) 0 nc)) (fx+ (rgatext-nvis d) dvis))))
+
+  ;; Replaces element k of block 0 with e and shifts visible counts by dvis (selftest helper).
+  (def- st-set-el ((d RgaText) (k i64) (e Elem) (dvis i64)) -> RgaText
+    (let ((b (blk-at (rgatext-chunks d) 0 0)))
+      (st-with-blk0 d (make-blk (blk-serial b) (blk-ids b) (vec-set (blk-els b) k e) (fx+ (blk-vis b) dvis)) dvis)))
+
+  ;; Permutes the elements and packed ids of block 0 by perm (selftest helper).
+  (def- st-permute ((d RgaText) (perm (list i64))) -> RgaText
+    (let* ((b (blk-at (rgatext-chunks d) 0 0)) (els (blk-els b)) (ids (blk-ids b))
+           (nels (apply vec (st-pick-els els perm nil)))
+           (nids (i64-vec-from-list (st-pick-ids ids perm nil))))
+      (st-with-blk0 d (make-blk (blk-serial b) nids nels (blk-vis b)) 0)))
+
+  ;; Selects elements from els by index list perm (selftest helper).
+  (def- st-pick-els ((els (vec Elem)) (perm (list i64)) (acc (list Elem))) -> (list Elem)
+    (if (null perm) (reverse acc) (st-pick-els els (cdr perm) (cons (vec-ref els (car perm)) acc))))
+
+  ;; Selects packed ids from ids by index list perm (selftest helper).
+  (def- st-pick-ids ((ids i64-vec) (perm (list i64)) (acc (list i64))) -> (list i64)
+    (if (null perm) (reverse acc) (st-pick-ids ids (cdr perm) (cons (i64-vec-ref ids (car perm)) acc))))
+
+  ;; Replaces only the packed id table of block 0 (selftest helper).
+  (def- st-with-ids ((d RgaText) (ids (list i64))) -> RgaText
+    (let ((b (blk-at (rgatext-chunks d) 0 0)))
+      (st-with-blk0 d (make-blk (blk-serial b) (i64-vec-from-list ids) (blk-els b) (blk-vis b)) 0)))
+
+  ;; Injects one forged pending op with consistent prep, npend and npins counts (selftest helper).
+  (def- st-with-pend ((d RgaText) (r i64) (s i64) (op RgaOp)) -> RgaText
+    (rgatext-with-npins
+      (rgatext-with-npend
+        (rgatext-with-prep (rgatext-with-pending d (put (rgatext-pending d) (pid r s) op))
+                           (put (rgatext-prep d) r 1))
+        1)
+      1))
+
+  ;; Runs internal rga-check forged-state checks without exposing struct constructors; returns nil on pass or the first error.
+  (def rga-check-selftest () -> (? str)
+    (match (rga-new 9)
+      ((res/Err e) e)
+      ((res/Ok d0)
+       (match (rga-apply-ops d0 (list (RgaIns 1 1 10 0 "ab") (RgaIns 2 1 11 0 "c")
+                                      (RgaDel 1 3 13 (pid 1 1)) (RgaIns 2 2 14 (pid 2 1) "d")))
+         ((res/Err e) e)
+         ((res/Ok d)
+          (let* ((els (blk-els (blk-at (rgatext-chunks d) 0 0)))
+                 (a (vec-ref els 2)) (b (vec-ref els 3)))
+            (cond
+              ((not (null (rga-check d))) "honest baseline failed rga-check")
+              ((not (equal (rga-check (st-set-el d 2 (elem-with-dead a nil) 1)) "deleted element still visible"))
+               "F1 missed visible deleted element")
+              ((not (equal (rga-check (st-set-el d 3 (elem-with-dead b t) -1)) "tombstone without delete record"))
+               "F2 missed orphan tombstone")
+              ((not (equal (rga-check (st-permute d (list 2 3 0 1))) "siblings out of order"))
+               "F3 missed out-of-order siblings")
+              ((not (equal (rga-check (st-permute d (list 0 2 1 3))) "element outside origin subtree"))
+               "F3b missed interleaved origin subtrees")
+              ((not (equal (rga-check (st-set-el d 3 (elem-with-key b (pkey 11 2)) 0)) "element key replica mismatch"))
+               "F4 missed key replica mismatch")
+              ((not (equal (rga-check (st-with-pend d 2 3 (RgaIns 2 3 5 0 "z"))) "pending op stamp not above rlam"))
+               "F5 missed stale pending op stamp")
+              ((not (equal (rga-check (st-with-pend d 2 2 (RgaIns 2 2 20 0 "z"))) "stale pending op"))
+               "F6 missed already-integrated pending op")
+              ((not (equal (rga-check (st-with-ids d (list (pid 1 2) (pid 2 2) (pid 1 1) (pid 2 1)))) "block id mismatch"))
+               "G1c missed non-tail blk-ids swap")
+              ((not (equal (rga-check (st-with-ids d (list (pid 9 9) (pid 2 2) (pid 1 1) (pid 1 2)))) "block id mismatch"))
+               "G1d missed forged blk-ids slot")
+              ((not (equal (rga-check (st-with-ids d (list (pid 2 1) (pid 2 2)))) "block id table size"))
+               "G1e missed blk-ids length mismatch")
+              ((not (equal (rga-check (st-set-el d 3 (elem-with-ch b "xy") 0)) "element payload invalid"))
+               "G2 missed multi-codepoint payload")
+              ((not (equal (rga-check (st-set-el d 3 (elem-with-ch b "") 0)) "element payload invalid"))
+               "G2b missed empty payload")
+              ((not (equal (rga-check (st-set-el d 3 (elem-with-ch b (bytes-byte 255)) 0)) "element payload invalid"))
+               "G2c missed invalid UTF-8 payload")
+              (t nil))))))))
   )
