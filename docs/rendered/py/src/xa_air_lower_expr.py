@@ -270,7 +270,7 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             thn_b = head(brt)
             bre = xa_air_l_fresh_blk("els_", tail(brt))
             els_b = head(bre)
-            st1 = tail(bre)
+            st1 = xa_air_opt_kb_sp_guard(tst, env, thn_b, tail(bre))
             return xa_air_l_eval_cond(
                 tst,
                 env,
@@ -1415,7 +1415,7 @@ def xa_air_l_cont_args_next(vres, fr, rem, st):
     cdata = nth(5, fr)
     last_vs = nth(6, fr)
     if (todo is None):
-        return xa_air_l_finish_args(ctag, cdata, xa_append_fast(reverse(done), last_vs), env, rem, st)
+        return xa_air_opt_kb_sp_call(ctag, cdata, xa_append_fast(reverse(done), last_vs), env, rem, st)
     else:
         return xa_air_l_eval(head(todo), env, None, 1, cons([sym("args-next"), tail(todo), env, done, ctag, cdata, last_vs], rem), st)
 
@@ -1587,7 +1587,7 @@ def xa_air_l_cont_cond_val(vres, fr, rem, st):
     env = nth(3, fr)
     rsym = (nth(4, fr) if (xa_list_len(fr) > 4) else None)
     okind = (nth(5, fr) if (xa_list_len(fr) > 5) else None)
-    rc = xa_air_l_emit1("c", "b1", "h.null?", [[sym("var"), tv]], st)
+    rc = xa_air_l_emit1("c", "b1", "h.null?", [[sym("var"), tv]], xa_air_opt_kb_sp_narrow(tv, tb, fb, st))
     st1 = xa_air_l_close_blk(xa_air_l_br_term(head(rc), fb, tb, tail(rc)), tail(rc))
     rinfo = ([tb, rsym, tv, okind] if ((not (rsym is None)) and (not (okind is None))) else None)
     return xa_air_l_cont([sym("cond-done"), rinfo, True, True, env, env], rem, st1)
@@ -1601,7 +1601,7 @@ def xa_air_l_cont_cond_null(vres, fr, rem, st):
     env = nth(3, fr)
     rsym = (nth(4, fr) if (xa_list_len(fr) > 4) else None)
     okind = (nth(5, fr) if (xa_list_len(fr) > 5) else None)
-    rc = xa_air_l_emit1("c", "b1", "h.null?", [[sym("var"), tv]], st)
+    rc = xa_air_l_emit1("c", "b1", "h.null?", [[sym("var"), tv]], xa_air_opt_kb_sp_narrow(tv, fb, tb, st))
     st1 = xa_air_l_close_blk(xa_air_l_br_term(head(rc), tb, fb, tail(rc)), tail(rc))
     rinfo = ([fb, rsym, tv, okind] if ((not (rsym is None)) and (not (okind is None))) else None)
     return xa_air_l_cont([sym("cond-done"), rinfo, True, True, env, env], rem, st1)
@@ -2584,6 +2584,8 @@ def xa_air_l_cont(vres, kstk, st):
             return xa_air_l_cont_catch_end(vres, fr, rem, st)
         elif al_eq(tag, sym("ret-val-done")):
             return xa_air_l_cont_ret_val_done(vres, rem, st)
+        elif al_eq(tag, sym("sp-call")):
+            return xa_air_opt_kb_sp_call_done(vres, fr, rem, st)
         elif al_eq(tag, sym("plain-vec-p")):
             return xa_air_l_emit_plain_vec_p(nth(1, vres), nth(1, fr), nth(2, fr), rem, st)
         elif al_eq(tag, sym("raw-struct-p")):

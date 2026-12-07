@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 35 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -251,6 +251,41 @@ def xa_obj_coff_push_u16_list(xs, acc):
     else:
         return xa_obj_coff_push_u16_list(tail(xs), xa_obj_elf_push_u16(head(xs), acc))
 
+# True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
+def xa_obj_coff_uop_offs_ok_p(ops, pro_sz):
+    if (ops is None):
+        return True
+    elif al_truthy((lambda o: (numberp(o) and (al_bool((o >= 0)) and al_bool((o <= pro_sz)))))(nth(1, head(ops)))):
+        return xa_obj_coff_uop_offs_ok_p(tail(ops), pro_sz)
+    else:
+        return None
+
+# Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
+# (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
+# otherwise make the OS unwinder misread every frame of that function.
+def xa_obj_coff_check_unwind(entries, prev_end, text_sz):
+    if (entries is None):
+        return True
+    else:
+        e = head(entries)
+        st = nth(1, e)
+        en = nth(2, e)
+        pro = nth(3, e)
+        ops = nth(4, e)
+        nm = str(nth(0, e))
+        if (not (numberp(st) and numberp(en) and (st >= prev_end) and (st < en) and (en <= text_sz))):
+            raise RuntimeError(("xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: " + nm))
+        elif (not (numberp(pro) and
+            (pro >= 0) and
+            (pro <= 255) and
+            (pro <= al_wrap((en - st))) and
+            al_truthy(xa_obj_coff_uop_offs_ok_p(ops, pro)))):
+            raise RuntimeError(("xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " + nm))
+        elif (xa_list_len(xa_obj_coff_encode_uops_loop(reverse(ops), True, None)) > 255):
+            raise RuntimeError(("xa-obj-coff-emit: Win64 unwind code count exceeds 255: " + nm))
+        else:
+            return xa_obj_coff_check_unwind(tail(entries), en, text_sz)
+
 # Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
 # Section symbol indices: .text = 0, .xdata = 8.
 def xa_obj_coff_build_unwind_loop(entries, xrev, xoff, prev, poff, prel_rev):
@@ -476,6 +511,7 @@ def xa_obj_coff_emit(bundle):
     globals_in = xa_obj_b_globals(bundle)
     exts_in = xa_obj_b_exts(bundle)
     unw_in = (nth(15, bundle) if (xa_list_len(bundle) > 15) else None)
+    _ = xa_obj_coff_check_unwind(unw_in, 0, text_sz)
     unw_res = xa_obj_coff_build_unwind_loop(unw_in, None, 0, None, 0, None)
     xdata_bytes = nth(0, unw_res)
     xdata_sz = nth(1, unw_res)

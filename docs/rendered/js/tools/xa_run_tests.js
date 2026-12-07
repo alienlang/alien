@@ -3017,6 +3017,7 @@ function xrtFmtCheckTestFiles() {
     "tests/multi_target/p10_a64_codegen_w2_test.aln",
     "tests/multi_target/p10_mt_apple_android_ml_test.aln",
     "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
+    "tests/compiler/p12_typefacts_debug_compat_test.aln",
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
     "tests/act2_oom_check.aln",
@@ -3478,7 +3479,14 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       xrtAlnScript(repo, "tests/compiler/p11_autovec_v4_wasm_simd_test.aln", null),
       envS
     ]),
-    xrtMkJob(sym("temp-cmd"), "p11-ra-loop-opt", "", [repo, needCd, "p11rlo", xrtAlnScript(repo, "tests/compiler/p11_ra_loop_opt_test.aln", null), envS])
+    xrtMkJob(sym("temp-cmd"), "p11-ra-loop-opt", "", [repo, needCd, "p11rlo", xrtAlnScript(repo, "tests/compiler/p11_ra_loop_opt_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p12-typefacts-debug-compat", "", [
+      repo,
+      needCd,
+      "p12tdc",
+      xrtAlnScript(repo, "tests/compiler/p12_typefacts_debug_compat_test.aln", null),
+      envS
+    ])
   ];
 }
 

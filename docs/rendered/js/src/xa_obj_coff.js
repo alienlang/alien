@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 35 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -301,6 +301,51 @@ function xaObjCoffPushU16List(xs, acc) {
   }
 }
 
+/** True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte). */
+function xaObjCoffUopOffsOkP(ops, proSz) {
+  if ((ops === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const o = nth(1n, head(ops));
+    return (numberp(o) && (al_bool((o >= 0n)) && al_bool((o <= proSz))));
+  })())) {
+    return xaObjCoffUopOffsOkP(tail(ops), proSz);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
+ * (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
+ * otherwise make the OS unwinder misread every frame of that function.
+ */
+function xaObjCoffCheckUnwind(entries, prevEnd, textSz) {
+  if ((entries === null)) {
+    return true;
+  } else {
+    const e = head(entries);
+    const st = nth(1n, e);
+    const en = nth(2n, e);
+    const pro = nth(3n, e);
+    const ops = nth(4n, e);
+    const nm = al_str(nth(0n, e));
+    if ((!(numberp(st) && numberp(en) && (st >= prevEnd) && (st < en) && (en <= textSz)))) {
+      throw new Error(("xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: " + nm));
+    } else if ((!(numberp(pro) &&
+      (pro >= 0n) &&
+      (pro <= 255n) &&
+      (pro <= al_wrap((en - st))) &&
+      al_truthy(xaObjCoffUopOffsOkP(ops, pro))))) {
+      throw new Error(("xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " + nm));
+    } else if ((xaListLen(xaObjCoffEncodeUopsLoop(reverse(ops), true, null)) > 255n)) {
+      throw new Error(("xa-obj-coff-emit: Win64 unwind code count exceeds 255: " + nm));
+    } else {
+      return xaObjCoffCheckUnwind(tail(entries), en, textSz);
+    }
+  }
+}
+
 /**
  * Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
  * Section symbol indices: .text = 0, .xdata = 8.
@@ -553,6 +598,7 @@ function xaObjCoffEmit(bundle) {
   const globalsIn = xaObjBGlobals(bundle);
   const extsIn = xaObjBExts(bundle);
   const unwIn = ((xaListLen(bundle) > 15n) ? nth(15n, bundle) : null);
+  const _ = xaObjCoffCheckUnwind(unwIn, 0n, textSz);
   const unwRes = xaObjCoffBuildUnwindLoop(unwIn, null, 0n, null, 0n, null);
   const xdataBytes = nth(0n, unwRes);
   const xdataSz = nth(1n, unwRes);
