@@ -2891,6 +2891,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/poly2d/run.aln",
 		"bench/gopt/alien_arm.aln",
 		"bench/gopt/run.aln",
+		"bench/heat_transfer/alien_arm.aln",
+		"bench/heat_transfer/run.aln",
 		"bench/manifold/alien_arm.aln",
 		"bench/manifold/run.aln",
 		"bench/bvp_colloc/alien_arm.aln",
@@ -3139,6 +3141,9 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_manifold_tsne_test.aln",
 		"tests/exp_manifold_tsne_edge_test.aln",
 		"tests/exp_manifold_review_test.aln",
+		"tests/exp_heat_transfer_test.aln",
+		"tests/exp_heat_transfer_edge_test.aln",
+		"tests/exp_heat_transfer_review_test.aln",
 		"tests/exp_quad_cubature_test.aln",
 		"tests/exp_quad_cubature_edge_test.aln",
 		"tests/exp_bvp_colloc_test.aln",
@@ -4292,6 +4297,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 // local
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
+		xrtCmdJob(
+			"exp-heat-transfer-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"heat_transfer"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"exp-echem-battery-test",
 			"",
