@@ -264,7 +264,7 @@
          (r (abba-raw sess (list (ln-line k32 'f32 x32 w32 b32 y32 rows cols)) (list (ln-line k16 'bf16 x16 w16 b16 y16 rows cols))
                       iters rounds nil nil)))
     (free-all! sess (list x32 w32 b32 y32 x16 w16 b16 y16))
-    (print (cat "layernorm: " (str rows) " x " (str cols) " with bias (f64 statistics)"))
+    (print (cat "layernorm: " (str rows) " x " (str cols) " with bias (f32: f64 stats, bf16: f32 warp stats)"))
     (list (report "layernorm" "fwd  " (car r) (cadr r) 0.0))))
 
 ;; ---------------------------------------------------------------------------

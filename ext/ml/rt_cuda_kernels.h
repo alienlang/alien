@@ -59,6 +59,8 @@ static void rt_cuda_sanitize_name(char *dst, size_t dst_sz, const char *src) {
     }
 }
 
+static bool rt_cuda_cast_ensure(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
+
 static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
                          char *errbuf, size_t errsz) {
     if (device_id < 0) {
@@ -261,6 +263,8 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
 
     /* Non-fatal: cuBLAS fast path is optional */
     (void)rt_cublas_init(st);
+    /* CR9-W1: load the CAST kernels now; a CUDA Graph capture cannot load a module later. */
+    (void)rt_cuda_cast_ensure(st);
     return true;
 }
 
@@ -272,6 +276,7 @@ static void rt_cgraph_shutdown_all_prepare(RtState *st); /* rt_cuda_graph.h */
 static void rt_tbe_fast_unbind(const RtState *st); /* rt_cuda_tbe_fast.h */
 static void rt_hstu_fast_unbind(const RtState *st); /* rt_cuda_hstu_fast.h (CR6-W2) */
 static void rt_topk_fast_unbind(const RtState *st); /* rt_cuda_topk_fast.h (CR7-W2) */
+static void rt_cuda_cast_unbind(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
@@ -289,6 +294,7 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_cublas_shutdown(st);
         rt_cublaslt_shutdown(st);
         /* 4. Built-in PTX modules and engine state. */
+        rt_cuda_cast_unbind(st); /* CR9-W1 */
         if (st->cu.half_mod) {
             st->cu.cuModuleUnload(st->cu.half_mod);
             st->cu.half_mod = NULL;
@@ -1646,29 +1652,38 @@ static bool rt_cuda_ensure_half_mod(RtState *st, char *errcode, char *errbuf, si
     return true;
 }
 
-static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, RtSlot *src,
+#include "rt_cuda_cast.h" /* CR9-W1: bit-exact vectorized f32 / bf16 / f16 CAST kernels. */
+
+/* The legacy half-module kernel of a (src, dst) pair and its vector shift; false for an unsupported pair. */
+static bool rt_cuda_half_legacy_fn(const RtState *st, RtDtype src, RtDtype dst, CUfunction *fn, unsigned int *vec_shift) {
+    *fn = NULL;
+    *vec_shift = 0u;
+    if (src == DT_F32 && dst == DT_BF16)       { *fn = st->cu.fn_f32_to_bf16; *vec_shift = 3u; }
+    else if (src == DT_BF16 && dst == DT_F32)  { *fn = st->cu.fn_bf16_to_f32; *vec_shift = 2u; }
+    else if (src == DT_F32 && dst == DT_F16)   { *fn = st->cu.fn_f32_to_f16;  *vec_shift = 3u; }
+    else if (src == DT_F16 && dst == DT_F32)   { *fn = st->cu.fn_f16_to_f32;  *vec_shift = 2u; }
+    else if (src == DT_F64 && dst == DT_BF16)  *fn = st->cu.fn_f64_to_bf16;
+    else if (src == DT_BF16 && dst == DT_F64)  *fn = st->cu.fn_bf16_to_f64;
+    else if (src == DT_F64 && dst == DT_F16)   *fn = st->cu.fn_f64_to_f16;
+    else if (src == DT_F16 && dst == DT_F64)   *fn = st->cu.fn_f16_to_f64;
+    else if (src == DT_BF16 && dst == DT_F16)  *fn = st->cu.fn_bf16_to_f16;
+    else if (src == DT_F16 && dst == DT_BF16)  *fn = st->cu.fn_f16_to_bf16;
+    else if ((src == DT_BF16 && dst == DT_BF16) ||
+             (src == DT_F16  && dst == DT_F16)) { *fn = st->cu.fn_copy_u16; *vec_shift = 3u; }
+    else return false;
+    return true;
+}
+
+static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, const RtSlot *src,
                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!src || !src->is_cuda) {
         if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half cast requires CUDA slot");
         return false;
     }
-    if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
     CUfunction fn = NULL;
     unsigned int vec_shift = 0u;
-    if (src->dtype == DT_F32 && dst_dt == DT_BF16)      { fn = st->cu.fn_f32_to_bf16; vec_shift = 3u; }
-    else if (src->dtype == DT_BF16 && dst_dt == DT_F32) { fn = st->cu.fn_bf16_to_f32; vec_shift = 2u; }
-    else if (src->dtype == DT_F32 && dst_dt == DT_F16)  { fn = st->cu.fn_f32_to_f16;  vec_shift = 3u; }
-    else if (src->dtype == DT_F16 && dst_dt == DT_F32)  { fn = st->cu.fn_f16_to_f32;  vec_shift = 2u; }
-    else if (src->dtype == DT_F64 && dst_dt == DT_BF16) fn = st->cu.fn_f64_to_bf16;
-    else if (src->dtype == DT_BF16 && dst_dt == DT_F64) fn = st->cu.fn_bf16_to_f64;
-    else if (src->dtype == DT_F64 && dst_dt == DT_F16)  fn = st->cu.fn_f64_to_f16;
-    else if (src->dtype == DT_F16 && dst_dt == DT_F64)  fn = st->cu.fn_f16_to_f64;
-    else if (src->dtype == DT_BF16 && dst_dt == DT_F16) fn = st->cu.fn_bf16_to_f16;
-    else if (src->dtype == DT_F16 && dst_dt == DT_BF16) fn = st->cu.fn_f16_to_bf16;
-    else if ((src->dtype == DT_BF16 && dst_dt == DT_BF16) ||
-             (src->dtype == DT_F16  && dst_dt == DT_F16)) { fn = st->cu.fn_copy_u16; vec_shift = 3u; }
-    else {
+    if (!rt_cuda_half_legacy_fn(st, src->dtype, dst_dt, &fn, &vec_shift)) {
         if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA half cast dtypes");
         return false;
@@ -1678,10 +1693,26 @@ static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, RtSlot *src,
         if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
     }
-    if (src->numel == 0) return true;
     uint64_t n = (uint64_t)src->numel;
     CUdeviceptr in_p = src->dev_ptr;
     CUdeviceptr out_p = st->slots[out_slot].dev_ptr;
+    /* CR9-W1: f32 / bf16 / f16 pairs run the CPU-bit-exact kernels of the module preloaded at rt_cuda_init,
+     * BEFORE any half-module load: a first CAST inside CGRAPH_BEGIN ... CGRAPH_END must not load a module. */
+    int cast_rc = rt_cuda_cast_launch(st, src->dtype, dst_dt, in_p, out_p, n, errcode, errbuf, errsz);
+    if (cast_rc > 0) return true;
+    if (cast_rc < 0) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        return false;
+    }
+    if (n == 0) return true;
+    /* Legacy fallback (ALIEN_ML_CUDA_CAST=0, f64 pairs, same-dtype 16-bit copies): the half module. */
+    if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        return false;
+    }
+    (void)rt_cuda_half_legacy_fn(st, src->dtype, dst_dt, &fn, &vec_shift);
     void *params[3] = { &in_p, &out_p, &n };
     unsigned int bx = 256u;
     uint64_t work = (vec_shift > 0u) ? ((n >> vec_shift) > 0 ? (n >> vec_shift) : 1ULL) : n;

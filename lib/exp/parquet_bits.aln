@@ -98,11 +98,12 @@
                 totg)
                ((fx> totg 0) (fx- totg 1))
                (t 0)))
+           (orig (if (fx> ng 0) (i64-vec-ref out i) 0))
            ((v !i64-vec) (unpack-w12 s q out i 0 ng mx)))
       (if (and (fx> ng 0) (fx< (i64-vec-ref v i) 0))
         (let ((badg (fx- -1000 (i64-vec-ref v i))))
           (unpack s (fx+ q (fx* badg 12)) 12 4095 mx 0 (fx+ i (fxshl badg 3)) stop
-                  (if (fx= badg 0) v (i64-vec-set v i (fxand (bytes-u32-at s q) 4095))) first))
+                  (i64-vec-set v i (if (fx= badg 0) orig (fxand (bytes-u32-at s q) 4095))) first))
         (unpack s (fx+ q (fx* ng 12)) 12 4095 mx 0 (fx+ i (fxshl ng 3)) stop v first))))
 
   ;; Even widths 8..14 align at the fourth value: uses two direct bytes-u56-at loads whenever 7 bytes remain in s

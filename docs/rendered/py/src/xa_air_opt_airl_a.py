@@ -2699,7 +2699,13 @@ def xa_air_opt_l_sbpos_rt_gated_p(rtn):
                                                                                                     al_equal(rtn, "rt_ffi_write_leb128") or
                                                                                                     (
                                                                                                         al_equal(rtn, "rt_ffi_write_zigzag") or
-                                                                                                        (al_equal(rtn, "rt_ffi_write_zigzag_from") or al_equal(rtn, "rt_ffi_write_zigzag_array"))
+                                                                                                        (
+                                                                                                            al_equal(rtn, "rt_ffi_write_zigzag_from") or
+                                                                                                            (
+                                                                                                                al_equal(rtn, "rt_ffi_write_zigzag_array") or
+                                                                                                                (al_equal(rtn, "rt_ffi_write_bytes") or al_equal(rtn, "rt_ffi_write_i64_dec"))
+                                                                                                            )
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )
@@ -2854,7 +2860,7 @@ def xa_air_opt_l_sbpos_safe_op_p(op):
                 )
             )
         elif al_num_eq(c2, 109):
-            return (al_equal(op, "l.mul") or al_equal(op, "l.mul.ovf"))
+            return (al_equal(op, "l.mul") or (al_equal(op, "l.mul.ovf") or al_equal(op, "l.memcpy")))
         elif al_num_eq(c2, 110):
             return (
                 al_equal(op, "l.ne") or
@@ -3041,6 +3047,8 @@ def xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_m):
         al_equal(rtn, "rt_ffi_write_f64") or
         al_equal(rtn, "rt_ffi_write_leb128") or
         al_equal(rtn, "rt_ffi_write_zigzag") or
+        al_equal(rtn, "rt_ffi_write_bytes") or
+        al_equal(rtn, "rt_ffi_write_i64_dec") or
         al_equal(rtn, "rt_ffi_ptr_add")):
         return map_put(nz_m, p1, True)
     else:
@@ -3076,7 +3084,13 @@ def xa_air_opt_l_sbpos_rt_fix_ret_p(rtn):
                                                         al_equal(rtn, "rt_ffi_write_zigzag_from") or
                                                         (
                                                             al_equal(rtn, "rt_ffi_write_zigzag_array") or
-                                                            (al_equal(rtn, "rt_ffi_find_json_special") or al_equal(rtn, "rt_ffi_skip_json_ws"))
+                                                            (
+                                                                al_equal(rtn, "rt_ffi_write_bytes") or
+                                                                (
+                                                                    al_equal(rtn, "rt_ffi_write_i64_dec") or
+                                                                    (al_equal(rtn, "rt_ffi_find_json_special") or al_equal(rtn, "rt_ffi_skip_json_ws"))
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

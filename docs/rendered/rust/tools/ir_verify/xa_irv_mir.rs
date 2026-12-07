@@ -65,29 +65,29 @@ fn xav_amir_rt_reserved_lbl_p(lbl: Val) -> bool {
     }
 }
 
-/// True when a dump may define the string label `lbl` in .text: the AIR x86-64 backend names user code only with
-/// function entries (`xfn_<id>`, `xfn_lam_<id>`, `xfn___air_top_init`, `xfn:<name>`), the jump-table arm and default
-/// labels (`xjta_*`, `xjtd_*`) and numeric block labels, and hand-written MIR may add local `.L*` labels outside the
-/// runtime's dot namespaces (xav-amir-rt-reserved-lbl-p) that do not spell a numeric label's `.L#<n>` key; every other
-/// name (`main`, `alien_*`, and the .data objects `xstr_*`, `xclo_*`, `xjtbl_*`, `xsym_*`, `xq_*`, `xbig_*`, `xbx_*`,
-/// `xpc_*`, ...) would share the one assembler label table with a definition outside the dump.
+/// True when a dump may define the string label `lbl` in .text: function entries (`xfn_*`, `xfn:*`, bare or behind an
+/// XAO object prefix, xav-amir-user-ns-p) are admitted only as a function's first label (`entry-p`); later labels must
+/// be jump-table arm/default labels (`xjta_*`, `xjtd_*`), local `.L*` labels outside the runtime's dot namespaces
+/// (xav-amir-rt-reserved-lbl-p) without `#`, or numeric block labels. Disallowing mid-function `xfn_*` / `xfn:*`
+/// definitions prevents another unit from entering mid-body via `lea-rip` + `jmp-r` past entry guards.
 // local
-fn xav_amir_text_lbl_ok_p(lbl: Val) -> bool {
+fn xav_amir_text_lbl_ok_p(lbl: Val, entry_p: bool) -> bool {
     if stringp(lbl) {
         al_or(
-            xav_str_starts_with_p(lbl, "xfn_"),
+            if al_truthy(&(entry_p)) {
+                al_or(xav_amir_user_ns_p(lbl, "xfn_"), || xav_amir_user_ns_p(lbl, "xfn:"))
+            } else {
+                None
+            },
             || al_or(
-                xav_str_starts_with_p(lbl, "xfn:"),
+                xav_str_starts_with_p(lbl, "xjta_"),
                 || al_or(
-                    xav_str_starts_with_p(lbl, "xjta_"),
-                    || al_or(
-                        xav_str_starts_with_p(lbl, "xjtd_"),
-                        || if al_truthy(&(xav_str_starts_with_p(lbl, ".L"))) {
-                            (!(al_truthy(&(xav_str_contains_p(lbl, "#")))))
-                        } else {
-                            None
-                        }
-                    )
+                    xav_str_starts_with_p(lbl, "xjtd_"),
+                    || if al_truthy(&(xav_str_starts_with_p(lbl, ".L"))) {
+                        (!(al_truthy(&(xav_str_contains_p(lbl, "#")))))
+                    } else {
+                        None
+                    }
                 )
             )
         )
@@ -464,7 +464,8 @@ fn xav_amir_static_obj_lbl_p(lbl: Val, code_lbls: XaiStrSet) -> bool {
 
 /// True when lea-rip (op 15) may materialize label `lbl`, the classes AIR MIR takes the address of: a label of the
 /// current function (local-lbls: a catch handler, jump-table arm or the own entry), a function entry of the dump or, by
-/// name, of another unit (`xfn_*` / `xfn:*`), a jump table (`xjtbl_*`), a static data object
+/// name, an externally callable entry of another unit (xav-env-ext-call-p: `xfn:*`, `<pfx>xfn:*`, non-lambda
+/// `<pfx>xfn_*`; never bare `xfn_*` or any `xfn_lam_*`), a jump table (`xjtbl_*`), a static data object
 /// (xav-amir-static-obj-lbl-p) and the two dispatchers a ret-guarded `tailcall.rt` hands rt_tail_guard in r11
 /// (rt_b_apply, rt_b_funcall). Never any other runtime routine or data word (`rt_sa_main_tc`, `rt_val_t`,
 /// `rt_has_fsgsbase`, `rt_b_cons`, ...), a value slot or counter (`xsym_*`, `xq_*`, `xpc_*`), a runtime-reserved
@@ -488,10 +489,7 @@ fn xav_amir_lrip_lbl_ok_p<V>(lbl: Val, local_lbls: HashMap<String, V>, fn_entrie
         al_truthy(&(xav_amir_rt_reserved_lbl_p(lbl)))) {
         None
     } else {
-        al_or(
-            xav_amir_user_ns_p(lbl, "xfn_"),
-            || al_or(xav_amir_user_ns_p(lbl, "xfn:"), || xav_amir_user_ns_p(lbl, "xjtbl_"))
-        )
+        al_or(xav_env_ext_call_p(lbl), || xav_amir_user_ns_p(lbl, "xjtbl_"))
     }
 }
 
@@ -1068,7 +1066,7 @@ fn xav_amir_check_inst_labels<V>(ins: Vec<Val>, fn_name: String, idx: i64, local
             } else if ((alen == 2) &&
                 stringp(xav_i1(ins)) &&
                 (!(al_truthy(&(string_eq_at(xav_i1(ins), 0, "rt_"))))) &&
-                (!al_truthy(&(xav_amir_text_lbl_ok_p(xav_i1(ins)))))) {
+                (!(al_truthy(&(xav_amir_text_lbl_ok_p(xav_i1(ins), (idx == 0))))))) {
                 concat(fn_name, "@", idx.to_string(), ": forbidden label definition outside the user code namespaces: ", xav_i1(ins).to_string())
             } else {
                 xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)

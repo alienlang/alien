@@ -20,6 +20,7 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
    - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
    - [5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload](#53-multi-gpu-4xa100-40gb-pcie-collectives-tp2tp4-dp4-fsdp--zero-copy-dlpack-offload)
    - [Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW](#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw)
+     - [Built-in Cryptography (`exp.crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)](#built-in-cryptography-expcrypto-pqc--classical-vs-openssl-359--go-1273)
 6. [Workload 5: Lean 4 Formal Verifiability](#6-workload-5-lean-4-formal-verifiability)
 7. [Token Efficiency, Code & Binary Footprint](#7-token-efficiency-code--binary-footprint)
    - [7.1 Agent Token Efficiency & Code Compactness](#71-agent-token-efficiency--code-compactness)
@@ -34,12 +35,12 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers on this page are a point-in-time snapshot and may continue to improve as optimizations land.
 
-All combined and responsive Light/Dark charts plus auto-generated tables in Sections 2–7 (including AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100 GPU) are built by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln).
+All combined and responsive Light/Dark charts plus auto-generated tables in Sections 2–7 (including built-in cryptography, AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100 GPU) are built by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln).
 
-Pure Alien (zero Python) managing 130 outputs: 12 combined SVGs, 114 responsive Light/Dark per-panel SVGs, and 4 Markdown files:
+Pure Alien (zero Python) managing 132 outputs: 12 combined SVGs, 116 responsive Light/Dark per-panel SVGs, and 4 Markdown files:
 
-- **13 source benchmark JSONs**:
-  - Core, concurrency & ML: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json).
+- **14 source benchmark JSONs**:
+  - Core, concurrency, crypto & ML: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/crypto/results.json`](../bench/crypto/results.json), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json).
   - Stack suites: [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/web/techempower/results.json`](../bench/web/techempower/results.json), [`bench/web/mvc/results.json`](../bench/web/mvc/results.json), [`bench/dw/results.json`](../bench/dw/results.json).
   - AlienOS: [`bench/alien_os/results.json`](../bench/alien_os/results.json), [`bench/alien_os/kvm_md_results.json`](../bench/alien_os/kvm_md_results.json), [`bench/alien_os/density_results.json`](../bench/alien_os/density_results.json).
   - Formal verification: [`bench/verify/verif_results.json`](../bench/verify/verif_results.json).
@@ -215,7 +216,6 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-1-light.svg"><img src="assets/bench/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-2-light.svg"><img src="assets/bench/ml-2-light.svg" alt="Alien-ML vs PyTorch CPU: Graph Plan Compile (ms)" width="390"></picture>
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
@@ -414,7 +414,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   - **K3 multi-domain hardware-MMU `/dev/kvm` microkernel**: `353.6 cyc` CR3+PCID IPC (`0.99x` C / `10.1x` Linux `pipe2`), `#PF` demand paging (`4.8x` Linux / `1.00x` C), fault+respawn (`106x` Linux), polled SMP IPC (`4.3%` faster than C `-O3`).
   - **K4 1,000-domain density**: hardware KVM reaches READY in `23.7 ms` (`6.18x` Linux `146.1 ms`; fresh spot-check `25.28` vs `142.88 ms`, `5.65x`). The suite also includes 4-stage closed-loop RPC and a 100-fault recovery storm.
   - **Equal-width ACR vs Go ([`acr_go_results.json`](../bench/alien_os/density/acr_go_results.json))**: Compact ACR uses `1.83x-3.39x` less READY PSS than Go (44/44 paired rounds), Hot ACR beats Go on 1w/4w matched sweeps (`1.20x`/`1.75x`: `0.357`/`0.218 ms` vs `0.427`/`0.383 ms`), and Default ACR leads 1w full batch (`0.307` vs `0.416 ms`, `1.36x`), while Go still leads 4w full batch (`0.512` vs `0.684 ms`).
-  - **KVM boot & SMP/Net**: `203.5 us` selective dirty-page warm reset (`221.2 us` to `ps`, `78.3 us` restore-only) / `761.5 us` full warm / `1.67 ms` cold KVM; **7/7** 1/2/4-vCPU SMP + `virtio-net` direct-call leaves beat GCC `-O3` (`0.933x` 31-round geomean; [SMP + Net guide](ALIEN-OS-SMP-NET.md), [`smp_net_results.json`](../bench/alien_os/smp_net_results.json), [`bench-os-smp-net.svg`](assets/bench-os-smp-net.svg)); **190** public (`245` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)).
+  - **KVM boot & SMP/Net**: `203.5 us` selective dirty-page warm reset (`221.2 us` to `ps`, `78.3 us` restore-only) / `761.5 us` full warm / `1.67 ms` cold KVM; **7/7** 1/2/4-vCPU SMP + `virtio-net` direct-call leaves beat GCC `-O3` (`0.933x` 31-round geomean; [SMP + Net guide](ALIEN-OS-SMP-NET.md), [`smp_net_results.json`](../bench/alien_os/smp_net_results.json), [`bench-os-smp-net.svg`](assets/bench-os-smp-net.svg)); **194** public (`290` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)).
   - **IPC & KVM reports**: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
   - **Multi-domain report**: [`bench/alien_os/kvm_md/README.md`](../bench/alien_os/kvm_md/README.md) ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)).
   - **Density report**: [`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md) ([`density_results.json`](../bench/alien_os/density_results.json)).
@@ -440,6 +440,24 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-3-light.svg"><img src="assets/bench/os-den-3-light.svg" alt="AlienOS: 50k 4-Stage RPC Throughput" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-4-light.svg"><img src="assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
 </p>
+
+#### Built-in Cryptography (`exp.crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
+
+Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 7`, 5 interleaved rounds, SHA-256 digest-matched before timing across all 16 OpenSSL and 15 Go workloads; raw JSON: [`bench/crypto/results.json`](../bench/crypto/results.json), methodology and full gap table: [`bench/crypto/README.md`](../bench/crypto/README.md), architecture and assurance matrix: [`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md)):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto-1-light.svg"><img src="assets/bench/crypto-1-light.svg" alt="Alien Crypto: Post-Quantum ML-KEM-768 and ML-DSA-65 vs OpenSSL and Go (ops/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto-2-light.svg"><img src="assets/bench/crypto-2-light.svg" alt="Alien Crypto: Classical Hashes and AEAD vs OpenSSL and Go (MB/s)" width="390"></picture>
+</p>
+
+- **Post-quantum ML-KEM-768 & ML-DSA-65 (ops/s, expanded keys matching OpenSSL `EVP_PKEY` and Go key objects):**
+  - `mlkem768_keygen` **34,485 ops/s** (**1.63x** OpenSSL `21,174`, **2.28x** Go `15,102`), `mlkem768_encaps` **64,089 ops/s** (**1.89x** OpenSSL `33,885`, **4.35x** Go `14,731`), `mlkem768_decaps` **40,135 ops/s** (**1.83x** OpenSSL `21,892`, **2.69x** Go `14,931`).
+  - `mldsa65_verify` **13,448 ops/s** (**2.55x** OpenSSL `5,280`, **1.23x** Go `10,920`); `mldsa65_sign` **1,297 ops/s** (**1.30x** OpenSSL `999`, `0.95x` Go `1,358`).
+- **Classical hashes, AEAD & ECC (MB/s or ops/s; AEAD rows time 16 KiB seal + open pairs):**
+  - `sha256_64k` **1,449 MB/s** (`1.00x` OpenSSL `1,446`, `1.00x` Go `1,446`); `sha3_256_16k` **368 MB/s** (**1.17x** Go `314`, `0.85x` OpenSSL `434`); `sha512_64k` **643 MB/s** (`0.78x` OpenSSL `824`, `0.89x` Go `722`).
+  - `aes128gcm_16k` **2,264 MB/s** (~5.2 GB/s single-pass VAES seal; `0.97x` Go `2,331`, `0.30x` OpenSSL `7,590`); `aes256gcm_16k` **1,964 MB/s** (`0.92x` Go `2,128`, `0.29x` OpenSSL `6,666`); `chacha20poly1305_16k` **1,188 MB/s** (`0.72x` OpenSSL `1,646`; Go stdlib skips).
+  - Constant-time ECC (`x25519` **10,127 ops/s**, `ed25519_sign` **20,469 ops/s**, `p256_sign` **13,904 ops/s**) and AEAD continue hardening toward OpenSSL assembly.
+- **Security disclaimer (new & still hardening):** Alien's built-in cryptography stack is new and still hardening. It is internally verified with **1,870** public (**2,000** total) Lean 4 `0 sorry` proofs, **85,647** live OpenSSL differential checks, and two-level constant-time taint analysis (`make verify-crypto`), but it has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
 
 ---
 
@@ -535,11 +553,11 @@ Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/life
 
 ### 7.2 Code & Compiled Binary Footprint
 
-Total source size and compiled binary/bytecode footprint across all 7 languages. Alien emits standalone, fully static zero-libc ELF64 executables that need only the Linux kernel.
+Alien compiles to compact, standalone static zero-libc native ELF64 executables (`355–380 KB`), smaller than every other native-compiling language in the suite except dynamically-linked C (`66 KB`), and `~15x` smaller than Go (`5.65 MB`) and `~28x` smaller than Rust (`10.78 MB`). Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather than a standalone native binary.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-1-light.svg"><img src="assets/bench/code-1-light.svg" alt="Source Size: Total LOC and Est. Tokens" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-2-light.svg"><img src="assets/bench/code-2-light.svg" alt="Compiled Binary / Bytecode Footprint" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-2-light.svg"><img src="assets/bench/code-2-light.svg" alt="Standalone Native Binary Size" width="390"></picture>
 </p>
 
 <details>
@@ -551,7 +569,7 @@ Total source size and compiled binary/bytecode footprint across all 7 languages.
 | **Alien (`-O1`)** | **48.73 ms** | 48.70 ms | **354.7 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
 | **Alien (`-O2`)** | **84.98 ms** | 84.13 ms | **380.4 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
 | Go (`go1.27.3`) | 67.38 ms | 60.39 ms | 5.65 MB | dynamic (1 libs) | 3,182 | 76.1 KB | ~19,025 |
-| Erlang (`erlc`, BEAM OTP 26) | 814.83 ms | 800.37 ms | 38.0 KB | BEAM OTP 26 | 1,642 | 65.3 KB | ~16,336 |
+| Erlang (`erlc`, BEAM OTP 26) | 814.83 ms | 800.37 ms | 38.0 KB (.beam) | BEAM OTP 26 (VM required) | 1,642 | 65.3 KB | ~16,336 |
 | C11 (`gcc -O0`) | 155.30 ms | 154.99 ms | 71.9 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
 | C11 (`gcc -O2`) | 778.23 ms | 765.85 ms | 65.7 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
 | Rust (`rustc -O0`) | 517.03 ms | 515.87 ms | 11.22 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
@@ -617,7 +635,7 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 
 ## 10. Reproducing & Auto-Updating
 
-Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 130 managed outputs (12 combined SVGs, 114 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`).
+Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 132 managed outputs (12 combined SVGs, 116 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`).
 
 For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
@@ -627,7 +645,7 @@ make bench                                                             # Workloa
 ./bench/acr/conc_bench/run_conc_bench.sh                               # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
 ./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (matched 8-thread CPU run; updates docs if path resolves to <repo>/bench/ml/results.json)
 make verify                                                            # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
-make update-bench-docs                                                 # Regenerate all 130 managed outputs (12 combined SVGs + 114 responsive Light/Dark SVGs + 4 Markdown docs)
+make update-bench-docs                                                 # Regenerate all 132 managed outputs (12 combined SVGs + 116 responsive Light/Dark SVGs + 4 Markdown docs)
 ```
 
 Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):

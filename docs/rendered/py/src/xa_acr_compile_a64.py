@@ -1002,7 +1002,7 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, d
         data_norm = nth(1, shaken)
         merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw))
         merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw))
-        opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "aarch64", merged_sigs)
+        opt_fns0 = xa_air_rt_lower_routines(opt_rforms, nth(3, shaken), merged_sigs)
         opt_fns = xa_air_l_fix_effects_opts(opt_fns0, True)
         _asm_ok = xa_acr_a64_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man))
         opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, ["privileged"])
@@ -1048,7 +1048,13 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, d
             opt_pl = (raise_err(tail(opt_res)) if al_truthy(xa_air_err_p(opt_res)) else tail(opt_res))
             opt_chunks = nth(0, opt_pl)
             cmod2 = xa_be_a64_cmod_reset_code(nth(1, opt_pl))
-            asm_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(a64_asm_ir, 0, xa_be_a64_stream_new(0, None)))
+            asm_chunk = xa_be_a64_stream_finish_chunk(
+                xa_be_a64_stream_add_fn_ir(
+                    xa_acr_shake_asm(a64_asm_ir, sym("lbl"), shaken),
+                    0,
+                    xa_be_a64_stream_new(0, None)
+                )
+            )
             ipr = xa_be_a64_init_program_ir(cmod2, top_fn, fn_lbl_map)
             modf = head(ipr)
             init_ir = tail(ipr)

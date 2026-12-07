@@ -142,13 +142,13 @@
       (and (>= ns nf) (equal (sub src (- ns nf) ns) suf))))
 
   ;; Run sequential before-action guards fail-closed; first BeforeHalt skips remaining guards and action.
-  (def (run-before-actions ctx resp) ((guards (list (fn (ctx) (mvcc/BeforeOutcome ctx resp))))
-                                      (c ctx)
-                                      (action (fn (ctx) resp))) -> resp
+  (def (run-before-actions ctx resp !e) ((guards (list (fn (ctx) (mvcc/BeforeOutcome ctx resp) !e)))
+                                         (c ctx)
+                                         (action (fn (ctx) resp !e))) -> resp !e
     (if (null guards)
-      (action c)
+      (funcall action c)
       (let ((g (car guards)))
-        (match (g c)
+        (match (funcall g c)
           ((mvcc/BeforeHalt r) r)
           ((mvcc/BeforeContinue c1) (run-before-actions (cdr guards) c1 action))))))
 

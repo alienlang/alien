@@ -769,7 +769,7 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val, caps_str: Va
         let data_norm = nth(1, shaken);
         let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
         let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
-        let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "x86-64", merged_sigs);
+        let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, nth(3, shaken), merged_sigs);
         let opt_fns = xa_air_l_fix_effects_opts(opt_fns0, true);
         let _asm_ok = xa_acr_c_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));
         let opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, vec!["privileged"]);
@@ -788,7 +788,8 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val, caps_str: Va
             let opr = xa_acr_c_compile_opt_fns(opt_fns, opt_data, merged_lbls, opt_dm, cmod0d, sst2);
             let cmod_opt = xa_cmod_upd(head(opr), _code, None);
             let sst_opt0 = tail(opr);
-            let sst_opt = (if asm_norm.is_none() { sst_opt0 } else { xa_stream_add_ir(asm_norm, 4194304, sst_opt0) });
+            let asm_live = xa_acr_shake_asm(asm_norm, 0, shaken);
+            let sst_opt = (if asm_live.is_none() { sst_opt0 } else { xa_stream_add_ir(asm_live, 4194304, sst_opt0) });
             let f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod_opt), None, None);
             let fpr = xa_acr_c_compile_user_fns(head(f_sp), xa_air_mod_data(lmod1), fn_lbl_map, data_map, cmod_opt, o2_p, preempt_p, sst_opt, 0);
             let cmod1 = xa_cmod_upd(nth(0, fpr), _code, None);

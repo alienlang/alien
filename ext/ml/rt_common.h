@@ -1735,17 +1735,10 @@ static inline void rt_sha256_hex(RtSha256 *c, char out[65]) {
     out[64] = '\0';
 }
 
-/* Forward declarations shared between modules */
-static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_init,
-                            uint64_t *out_h, char *errbuf, size_t errsz);
-static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h, char *errbuf, size_t errsz);
-static void rt_free_slot_idx(RtState *st, int slot);
-static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, size_t *out_len);
-static bool rt_write_file_all(int fd, const void *buf, size_t len);
+/* Forward declarations for pool helpers defined later in this header. The cross-module
+ * slot/file/stream forward declarations live after the include guard (see the end of file). */
 static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx);
 static void rt_pool_destroy(RtPool *p);
-static void rt_cuda_streams_sync_comm(RtState *st);
-static void rt_cuda_streams_shutdown(RtState *st);
 
 /* Linux can have a kernel CPU mask larger than the libc cpu_set_t. Retry with
  * a larger mask only in that case; online CPUs are a fallback, not the limit. */
@@ -2194,7 +2187,7 @@ static inline int rt_pool_gemv_workers(const RtPool *p, int cap, double work,
     return (int)(work / parked_macs_per_thread);
 }
 
-static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) {
+RT_MAYBE_UNUSED static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) {
     if (!fn) return;
     if (!p || max_threads <= 1) {
         fn(ctx, 0, 1);
@@ -2390,3 +2383,23 @@ static const char ALIEN_KERNEL_PROLOGUE[] =
 "}\n\n";
 
 #endif /* ALIEN_ML_RT_COMMON_H */
+
+/* Forward declarations shared between modules, defined in alien_ml_rt.c and rt_cuda_streams.h.
+ * GCC reports "declared static but never defined" at end of TU regardless of attributes or
+ * pragmas, so a harness that includes only this header (directly from its main file, include
+ * level 1) skips them. Any nested include (alien_ml_rt.c, rt_interact_ops.h, ...) emits them exactly
+ * once, even when this header was already included directly. A harness that includes this header
+ * directly and then a header that calls these without including rt_common.h itself (rt_gemm.h,
+ * rt_ops.h, ...) must either define its own stubs first or define RT_COMMON_WANT_FWD_DECLS. */
+#if !defined(ALIEN_ML_RT_COMMON_FWD_H) && \
+    (defined(RT_COMMON_WANT_FWD_DECLS) || !defined(__INCLUDE_LEVEL__) || __INCLUDE_LEVEL__ > 1)
+#define ALIEN_ML_RT_COMMON_FWD_H
+static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_init,
+                            uint64_t *out_h, char *errbuf, size_t errsz);
+static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h, char *errbuf, size_t errsz);
+static void rt_free_slot_idx(RtState *st, int slot);
+static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, size_t *out_len);
+static bool rt_write_file_all(int fd, const void *buf, size_t len);
+static void rt_cuda_streams_sync_comm(RtState *st);
+static void rt_cuda_streams_shutdown(RtState *st);
+#endif /* ALIEN_ML_RT_COMMON_FWD_H */

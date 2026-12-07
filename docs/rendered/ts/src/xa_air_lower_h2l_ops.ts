@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 97 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -488,6 +488,77 @@ export function xaAirH2lGuard(cmp: unknown, args: unknown, fail: unknown, src: u
   const __th_1 = tail(next);
   const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(test), head(next), null, fail, null, src), __th_1);
   return xaAirH2lOpenBlk(head(next), null, null, __th_2);
+}
+
+/**
+ * Guard an inline FFI base pointer (and optional byte offset) as fixnums with `wp > 0` (and `wp + wo > 0`),
+ * branching to `fail` on any edge case and returning `(cons ptr-var st)` in the open fast block.
+ */
+// local
+function xaAirH2lEmitFfiPtrGuard(pOp: unknown, offOp: unknown, kp: unknown, koff: unknown, fail: unknown, src: unknown, st: unknown): unknown {
+  const s0 = (al_truthy(kp) ? st : xaAirH2lEmitFixGuard(pOp, fail, src, st));
+  const wpr = xaAirH2lEmitFresh("i64", "l.val.bits", [pOp], s0);
+  const s1 = xaAirH2lGuard("l.gt", [[sym("var"), head(wpr)], [sym("imm-i"), 0n]], fail, src, tail(wpr));
+  if ((offOp === null)) {
+    const sr = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(wpr)], [sym("imm-i"), 3n]], s1);
+    return xaAirH2lEmitFreshAttrs("ptr", "l.i64.to.ptr", [[sym("var"), head(sr)]], [["cap", "ffi"]], tail(sr));
+  } else {
+    const s2 = (al_truthy(koff) ? s1 : xaAirH2lEmitFixGuard(offOp, fail, src, s1));
+    const wor = xaAirH2lEmitFresh("i64", "l.val.bits", [offOp], s2);
+    const sumr = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(wpr)], [sym("var"), head(wor)]], tail(wor));
+    const s3 = xaAirH2lGuard("l.gt", [[sym("var"), head(sumr)], [sym("imm-i"), 0n]], fail, src, tail(sumr));
+    const sr = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(sumr)], [sym("imm-i"), 3n]], s3);
+    return xaAirH2lEmitFreshAttrs("ptr", "l.i64.to.ptr", [[sym("var"), head(sr)]], [["cap", "ffi"]], tail(sr));
+  }
+}
+
+/**
+ * Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
+ * `(tc.load sandbox == 2)` and address guards, falling back to the cold runtime routine on edge cases.
+ */
+// local
+function xaAirH2lEmitFfiCopy(copyAtP: unknown, args: unknown, origArgs: unknown, klen: unknown, valtbl: unknown, blocks: unknown, kmap: unknown, dst: unknown, attrs: unknown, st0: unknown): unknown {
+  const src = xaAirH2lStSrc(st0);
+  const slow = xaAirH2lFreshBlk(st0);
+  const fail = head(slow);
+  const join = xaAirH2lFreshBlk(tail(slow));
+  const sbm = xaAirH2lEmitFresh(
+    "i64",
+    "l.tc.load",
+    [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+    tail(join)
+  );
+  const sbc = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], tail(sbm));
+  const sbo = xaAirH2lFreshBlk(tail(sbc));
+  const s0 = (() => {
+    const __th_1 = tail(sbo);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(sbc), fail, null, head(sbo), null, src), __th_1);
+    return xaAirH2lOpenBlk(head(sbo), null, null, __th_2);
+  })();
+  const kd = xaAirH2lArgFixP(1n, null, origArgs, args, kmap, valtbl, blocks);
+  const kdo = (al_truthy(copyAtP) ? xaAirH2lArgFixP(2n, null, origArgs, args, kmap, valtbl, blocks) : null);
+  const ks = xaAirH2lArgFixP((al_truthy(copyAtP) ? 3n : 2n), null, origArgs, args, kmap, valtbl, blocks);
+  const kso = (al_truthy(copyAtP) ? xaAirH2lArgFixP(4n, null, origArgs, args, kmap, valtbl, blocks) : null);
+  const dr = xaAirH2lEmitFfiPtrGuard(nth(1n, args), (al_truthy(copyAtP) ? nth(2n, args) : null), kd, kdo, fail, src, s0);
+  const sr = xaAirH2lEmitFfiPtrGuard(nth((al_truthy(copyAtP) ? 3n : 2n), args), (al_truthy(copyAtP) ? nth(4n, args) : null), ks, kso, fail, src, tail(dr));
+  const s1 = (
+    (klen > 0n)
+      ? xaAirH2lEmitFacts(
+        null,
+        "l.memcpy",
+        [[sym("var"), head(dr)], [sym("var"), head(sr)], [sym("imm-i"), klen]],
+        null,
+        null,
+        tail(sr)
+      )
+      : tail(sr)
+  );
+  const res = xaAirH2lEmitFresh("val", "h.const", [[sym("imm-i"), klen]], s1);
+  const s2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(res)], src), tail(res));
+  const s3 = xaAirH2lOpenBlk(fail, null, ["cold"], s2);
+  const ret = xaAirH2lEmitFreshAttrs("val", "call.rt", args, ((attrs === null) ? [["cap", "ffi"]] : attrs), s3);
+  const s4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
+  return xaAirH2lOpenBlk(head(join), [[dst, "val", null]], null, s4);
 }
 
 /**
@@ -3175,6 +3246,43 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
     al_equal(d0ty, "f64") &&
     al_truthy(xaAirH2lOpMayBeKindP(nth(0n, args), kmap, valtbl, blocks, "f64")))) {
     return xaAirH2lLowerF64UnboxOp(origArgs, args, st0, kmap, dst, hasA0, ak0);
+  } else if ((al_equal(op, "call.rt") &&
+    pairp(dsts) &&
+    (tail(dsts) === null) &&
+    ((d0ty === null) || al_equal(d0ty, "val")) &&
+    pairp(args) &&
+    al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")) &&
+    al_truthy((() => {
+      const cn = al_str(xaAirVOpArg1(nth(0n, args)));
+      return al_or(
+        (
+          al_equal(cn, "rt_ffi_memcpy")
+            ? (
+              (xaListLen(args) === 4n)
+                ? (() => {
+                  const kc = xaAirH2lConstFixnum(nth(3n, args), valtbl, blocks);
+                  return (al_bool((!(kc === null))) && (al_bool((tail(kc) >= 0n)) && al_bool((tail(kc) <= 64n))));
+                })()
+                : null
+            )
+            : null
+        ),
+        () => (
+          al_equal(cn, "rt_ffi_copy_at")
+            ? (
+              (xaListLen(args) === 6n)
+                ? (() => {
+                  const kc = xaAirH2lConstFixnum(nth(5n, args), valtbl, blocks);
+                  return (al_bool((!(kc === null))) && (al_bool((tail(kc) >= 0n)) && al_bool((tail(kc) <= 64n))));
+                })()
+                : null
+            )
+            : null
+        )
+      );
+    })()))) {
+    const catP = al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "rt_ffi_copy_at");
+    return xaAirH2lEmitFfiCopy(catP, args, origArgs, tail(xaAirH2lConstFixnum(nth((al_truthy(catP) ? 5n : 3n), args), valtbl, blocks)), valtbl, blocks, kmap, dst, attrs, st0);
   } else if ((al_equal(op, "call.rt") &&
     pairp(dsts) &&
     (tail(dsts) === null) &&

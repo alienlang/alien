@@ -639,11 +639,12 @@
         ;; Once marked dead under the mailbox lock, this list can only shrink.
         (if (!= (load-acq i64 (i64->ptr act) 176) 0)
           (call-void "rt_acr_propagate_links" act is_err))
-        (let ((lid_r i64 (and (load i64 (i64->ptr act) 0) 4294967295)))
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_rwatch_cnt")) 0) 0)
-            (call-void "rt_acr_rwatch_on_exit" lid_r is_err))
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_rmon_head")) 0) 0)
-            (call-void "rt_acr_rmon_purge_watcher" lid_r)))
+        (impl (acr-no-node (progn)) (portable
+          (let ((lid_r i64 (and (load i64 (i64->ptr act) 0) 4294967295)))
+            (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_rwatch_cnt")) 0) 0)
+              (call-void "rt_acr_rwatch_on_exit" lid_r is_err))
+            (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_rmon_head")) 0) 0)
+              (call-void "rt_acr_rmon_purge_watcher" lid_r)))))
         (if (or (!= imon 0) (!= mons 0))
           (let* ((nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
                  (lid i64 (and (load i64 (i64->ptr act) 0) 4294967295))
@@ -779,13 +780,14 @@
     (if (!= wake_peer_t 0)
       (call-void "rt_acr_wake_sleeping_peer" w))
     ;; Periodic non-blocking integrated epoll shard poll under CPU saturation (plus peer steal-poll every 64 ticks).
-    (if (and (!= act 0) (== sim 0) (== (and tk 7) 0)
-             (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0) 0))
-      (progn
-        (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
-          (call-void "rt_acr_reactor_poll_shard" w 0 0 0 0))
-        (if (== (and tk 63) 0)
-          (call-void "rt_acr_reactor_steal_poll_peers" w 0 0 0))))))
+    (impl (acr-no-reactor (progn)) (portable
+      (if (and (!= act 0) (== sim 0) (== (and tk 7) 0)
+               (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0) 0))
+        (progn
+          (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
+            (call-void "rt_acr_reactor_poll_shard" w 0 0 0 0))
+          (if (== (and tk 63) 0)
+            (call-void "rt_acr_reactor_steal_poll_peers" w 0 0 0))))))))
 
 ;; Build the idle recheck and sleep path.
 (def- xa-acr-rt-sched-worker-idle ()
@@ -793,9 +795,10 @@
   ;; flushes batched TC-attached delta, publishes w+176 = smode, rechecks local runq, shard waiters,
   ;; stealable peers, busy peer shards, bounds timeout for backlog/linger/busy-peers, and reclaims idle slabs.
   '(if (== act 0)
-    (let* ((wseq_s i64 (load-acq i64 (i64->ptr w) 32))
-           (has_wsh i64 (if (== sim 0) (call "rt_acr_reactor_shard_has_waiters" w) 0))
-           (smode i64 (if (!= has_wsh 0) 2 1)))
+    (let ((wseq_s i64 (load-acq i64 (i64->ptr w) 32)) (smode i64 1))
+      (impl (acr-no-reactor (progn)) (portable
+        (if (and (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
+          (set! smode 2))))
       ;; --acr --lib shutdown: an idle worker exits once rt_acr_lib_stop_threads raised the stop flag.
       (impl (acr-lib (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) (break))))
       (let* ((tdp ptr (i64->ptr (+ (load i64 (i64->ptr w) 48) 124112)))
@@ -818,10 +821,11 @@
               (continue))))
         ;; Dekker recheck for futex mode: if an epoll waiter arrived on our shard before cas(w+176, 0, 1),
         ;; abort futex sleep and loop to enter smode=2 (epoll_pwait).
-        (if (and (== smode 1) (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
-          (progn
-            (store-rel i64 (i64->ptr w) 176 0)
-            (continue)))
+        (impl (acr-no-reactor (progn)) (portable
+          (if (and (== smode 1) (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
+            (progn
+              (store-rel i64 (i64->ptr w) 176 0)
+              (continue)))))
         (let* ((lg_p i64 (+ (load i64 (i64->ptr w) 48) 124080))
                (lg i64 (load i64 (i64->ptr lg_p) 0))
                (mw i64 (if (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0) 0)
@@ -832,17 +836,17 @@
               (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 1)
               (fence)))
           (set! act (call "rt_acr_try_steal" w))
-          (if (and (== act 0) (== sim 0))
-            (progn
-              (store i64 (i64->ptr oa_i) 0 0)
-              (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
-              (set! act (load i64 (i64->ptr oa_i) 0))))
+          (impl (acr-no-reactor (progn)) (portable
+            (if (and (== act 0) (== sim 0))
+              (progn
+                (store i64 (i64->ptr oa_i) 0 0)
+                (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
+                (set! act (load i64 (i64->ptr oa_i) 0))))))
           (if (!= act 0)
             (progn
               (if (!= cand 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1))
               (store-rel i64 (i64->ptr w) 176 0))
             (let* ((seen i64 (load i64 (i64->ptr w) 168))
-                   (pdl i64 (load i64 (i64->ptr pdl_i) 0))
                    ;; A thief tracking a peer backlog or a stalled runnext actor (w+168 bit 1, set by
                    ;; rt_acr_try_steal) or still lingering after an idle wake naps at most 250 us, so it can rob
                    ;; once the backlog has persisted even if no enqueue wakes it.
@@ -855,8 +859,10 @@
                                               probing)
                                            0))
                                 1 0)))
-              (if (and (> pdl 0) (or (== min_dl 0) (< pdl min_dl)))
-                (set! min_dl pdl))
+              (impl (acr-no-reactor (progn)) (portable
+                (let ((pdl i64 (load i64 (i64->ptr pdl_i) 0)))
+                  (if (and (> pdl 0) (or (== min_dl 0) (< pdl min_dl)))
+                    (set! min_dl pdl)))))
               ;; Heading for an unbounded sleep: leave the probing role only now, already counted as a sleeper
               ;; (a handoff producer never sees this worker in neither count), then read every peer's runnext
               ;; under its lock, since a runnext handoff samples both counts without a fence
@@ -891,7 +897,7 @@
                     (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
               (set! ran 0)
               (if (== smode 2)
-                (progn
+                (impl (acr-no-reactor (progn)) (portable
                   (store i64 (i64->ptr oa_i) 0 0)
                   (call-void "rt_acr_reactor_poll_shard" w 1 min_dl 1 oa_i)
                   (if (!= cand 0)
@@ -900,7 +906,7 @@
                       (store i64 (i64->ptr lg_p) 0 4)))
                   (store-rel i64 (i64->ptr w) 176 0)
                   (set! act (load i64 (i64->ptr oa_i) 0))
-                  (if (== act 0) (continue)))
+                  (if (== act 0) (continue))))
                 (progn
                   (if (> min_dl 0)
                     (let* ((sec i64 (udiv min_dl 1000000000))
@@ -1061,27 +1067,31 @@
   ;; prober burn a third of a core. At most one worker spins: each newly idle one takes over acr_idle_spinner and an
   ;; older spinner stops at once, since the worker that ran last most likely owns the next message's recipient. Several
   ;; spinners would only hold CPUs (and native main, an OS thread outside the pool) off the one serial critical path.
-  '(if (and (== act 0) (!= ran 0) (== sim 0)
-            (== (call "rt_acr_reactor_shard_has_waiters" w) 0)
-            (== (load i64 (i64->ptr pdl_i) 0) 0))
-    (let ((sp i64 0)
-          (spa i64 (sym-addr "acr_idle_spinner")))
-      (xchg i64 (i64->ptr spa) 0 w)
-      (while (< sp 4096)
-        (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
-                (!= (load-acq i64 (i64->ptr w) 8) 0)
-                (!= (load-acq i64 (i64->ptr spa) 0) w)) (break))
-        (spin-hint)
-        (if (== (and sp 255) 255)
-          (progn
-            (set! act (call "rt_acr_try_steal" w))
-            (if (!= act 0) (break))))
-        (set! sp (+ sp 1)))
-      (let-mv ((_sp_old i64) (_sp_ok b1)) (cas i64 (i64->ptr spa) 0 w 0)
-        (if (and (== act 0)
-                 (or (!= (load-acq i64 (i64->ptr w) 80) 0)
-                     (!= (load-acq i64 (i64->ptr w) 8) 0)))
-          (continue))))))
+  '(if (and (== act 0) (!= ran 0) (== sim 0))
+    (let ((spin_ok i64 1))
+      (impl (acr-no-reactor (progn)) (portable
+        (if (or (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
+                (!= (load i64 (i64->ptr pdl_i) 0) 0))
+          (set! spin_ok 0))))
+      (if (!= spin_ok 0)
+        (let ((sp i64 0)
+              (spa i64 (sym-addr "acr_idle_spinner")))
+          (xchg i64 (i64->ptr spa) 0 w)
+          (while (< sp 4096)
+            (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
+                    (!= (load-acq i64 (i64->ptr w) 8) 0)
+                    (!= (load-acq i64 (i64->ptr spa) 0) w)) (break))
+            (spin-hint)
+            (if (== (and sp 255) 255)
+              (progn
+                (set! act (call "rt_acr_try_steal" w))
+                (if (!= act 0) (break))))
+            (set! sp (+ sp 1)))
+          (let-mv ((_sp_old i64) (_sp_ok b1)) (cas i64 (i64->ptr spa) 0 w 0)
+            (if (and (== act 0)
+                     (or (!= (load-acq i64 (i64->ptr w) 80) 0)
+                         (!= (load-acq i64 (i64->ptr w) 8) 0)))
+              (continue))))))))
 
 ;; Assemble the worker loop with the original lexical scopes.
 (def- xa-acr-rt-sched-worker-loop ()
@@ -1091,14 +1101,17 @@
       (attrs noguard)
       (let ((tc i64 (tc-load base))
             (ts_i i64 (ptr->i64 (alloca 16)))
-            (oa_i i64 (ptr->i64 (alloca 8)))
-            (pdl_i i64 (ptr->i64 (alloca 8)))
+            (oa_i i64 0)
+            (pdl_i i64 0)
             ;; 1 while this idle worker is counted in acr_idle_nappers (from its first nap until it runs an actor or
             ;; sleeps without bound).
             (probing i64 0)
             ;; 1 once this worker has run an actor since it last slept: only then is a burst of follow-up work likely
             ;; enough to be worth the adaptive spin (a worker back from a nap or an idle wake just probes and naps).
             (ran i64 0))
+        (impl (acr-no-reactor (progn)) (portable
+          (set! oa_i (ptr->i64 (alloca 8)))
+          (set! pdl_i (ptr->i64 (alloca 8)))))
         (store i64 (i64->ptr w) 48 tc)
         (store i64 (i64->ptr (+ tc 122888)) 0 0)
         (store i64 (i64->ptr (+ tc 122896)) 0 w)
@@ -1112,20 +1125,7 @@
                 (sim i64 (load i64 (i64->ptr w) 184)))
             (call-void "rt_spin_lock" w)
             ,(xa-acr-rt-sched-worker-select)
-            ;; When local runq is empty, poll our integrated epoll shard and busy peers' shards before stealing/sleeping.
-            (store i64 (i64->ptr pdl_i) 0 0)
-            (if (and (== act 0) (== sim 0))
-              (progn
-                (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
-                  (progn
-                    (store i64 (i64->ptr oa_i) 0 0)
-                    (call-void "rt_acr_reactor_poll_shard" w 0 0 1 oa_i)
-                    (set! act (load i64 (i64->ptr oa_i) 0))))
-                (if (== act 0)
-                  (progn
-                    (store i64 (i64->ptr oa_i) 0 0)
-                    (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
-                    (set! act (load i64 (i64->ptr oa_i) 0))))))
+            ,(xa-acr-rt-sched-worker-poll)
             ;; Work-stealing: when local runq is empty, probe victims (rt_acr_try_steal gates on depth and progress).
             (if (== act 0)
               (set! act (call "rt_acr_try_steal" w)))
@@ -2816,6 +2816,23 @@
             (call-void "rt_acr_wake_stat" 0)
             (if (!= pairs 0) (call-void "rt_acr_wake_stat" 1))
             (if (!= rr 0) (call-void "rt_acr_wake_stat" 2))))))))
+
+;; Poll local and peer shards before stealing work; closed actor-only images have no shard deadlines.
+(def- xa-acr-rt-sched-worker-poll ()
+  '(impl (acr-no-reactor (progn)) (portable
+    (store i64 (i64->ptr pdl_i) 0 0)
+    (if (and (== act 0) (== sim 0))
+      (progn
+        (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
+          (progn
+            (store i64 (i64->ptr oa_i) 0 0)
+            (call-void "rt_acr_reactor_poll_shard" w 0 0 1 oa_i)
+            (set! act (load i64 (i64->ptr oa_i) 0))))
+        (if (== act 0)
+          (progn
+            (store i64 (i64->ptr oa_i) 0 0)
+            (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
+            (set! act (load i64 (i64->ptr oa_i) 0)))))))))
 
 ;; Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
 ;; lazy scheduler startup, green-actor entry/catch, and preemption slow path.
