@@ -183,18 +183,19 @@
     (kids (list A11yNode))
     (st BuildSt))
 
-  ;; Build a map of LayoutBox node-id -> RectQ4 so A11yTree binds rects by ID (never brittle positional zip!).
-  (def- index-lbox-rects ((lb lay/LayoutBox) (depth i64) (max-d i64) (acc (map i64 lay/RectQ4))) -> (map i64 lay/RectQ4)
-    (if (fx> depth max-d)
-      acc
-      (let ((m1 (put acc (lay/layoutbox-node-id lb) (lay/layoutbox-rect lb))))
-        (index-lbox-kids (lay/layoutbox-children lb) (fx+ depth 1) max-d m1))))
+  ;; True for the zero-area childless stub layout emits for a media-cond node whose query does not match
+  ;; (`display: none`): such a node and its whole subtree are excluded from the Accessibility Tree.
+  (def- media-hidden-box? ((nd ast/AmlNode) (lb lay/LayoutBox)) -> bool
+    (let ((rc (lay/layoutbox-rect lb)))
+      (and (not (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-MEDIA-COND)) 0))
+           (null (lay/layoutbox-children lb))
+           (fx<= (lay/rectq4-w rc) 0) (fx<= (lay/rectq4-h rc) 0))))
 
-  (def- index-lbox-kids ((cs (list lay/LayoutBox)) (depth i64) (max-d i64)
-                         (acc (map i64 lay/RectQ4))) -> (map i64 lay/RectQ4)
-    (if (null cs) acc (index-lbox-kids (cdr cs) depth max-d (index-lbox-rects (car cs) depth max-d acc))))
-
-  (def- build-node ((nd ast/AmlNode) (rect-map (map i64 lay/RectQ4)) (title str)
+  ;; Build one A11yNode from an AmlNode and the LayoutBox layout produced for it. Rects come from that box, and
+  ;; children pair with layout children only when layout descended into them (layout skips presentational
+  ;; children of leaf kinds), so a rect can never drift onto another node. Only controls with a laid-out,
+  ;; nonzero-area box are focusable: a hidden or zero-size control could take focus with no visible ring.
+  (def- build-node ((nd ast/AmlNode) (lb lay/LayoutBox) (title str)
                     (depth i64) (max-d i64) (max-n i64) (st BuildSt)) -> BuildNodeRes
     (let* ((id (buildst-next-id st))
            (k (ast/amlnode-kind nd))
@@ -203,37 +204,43 @@
            (nm (compute-acc-name nd title))
            (dis? (not (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-DISABLED)) 0)))
            (chk? (not (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-CHECKED)) 0)))
-           (foc? (and (kind-focusable? k) (not dis?)))
+           (rc (lay/layoutbox-rect lb))
+           (foc? (and (kind-focusable? k) (not dis?) (fx> (lay/rectq4-w rc) 0) (fx> (lay/rectq4-h rc) 0)))
            (aid (if (and (ast/node-kind-is-interactive? k) (not dis?))
                   (ast/amlnode-action-id nd)
                   (ast/SENTINEL-ACTION-NONE)))
            (hlvl (kind-heading-level k))
-           (rc (if (has rect-map id) (get rect-map id) (lay/make-rectq4 0 0 0 0)))
            (st1 (make-buildst (fx+ id 1)
                   (if foc? (cons id (buildst-focus-rev st)) (buildst-focus-rev st))
                   (buildst-by-id st)))
-           (kr (if (or (fx>= depth max-d) (fx>= (buildst-next-id st1) max-n))
+           (kids (ast/amlnode-children nd))
+           (lkids (lay/layoutbox-children lb))
+           (kr (if (or (fx>= depth max-d) (fx>= (buildst-next-id st1) max-n) (not (fx= (len kids) (len lkids))))
                  (make-buildkidsres nil st1)
-                 (build-kids (ast/amlnode-children nd) rect-map title (fx+ depth 1) max-d max-n st1 nil)))
+                 (build-kids kids lkids title (fx+ depth 1) max-d max-n st1 nil)))
            (an (make-a11ynode id role rname nm foc? aid hlvl chk? dis? rc (buildkidsres-kids kr)))
            (st2 (buildkidsres-st kr))
            (st3 (make-buildst (buildst-next-id st2) (buildst-focus-rev st2) (put (buildst-by-id st2) id an))))
       (make-buildnoderes an st3)))
 
-  (def- build-kids ((nds (list ast/AmlNode)) (rect-map (map i64 lay/RectQ4)) (title str)
+  ;; Build the children of one node from the pairwise AmlNode / LayoutBox child lists, dropping media-hidden subtrees.
+  (def- build-kids ((nds (list ast/AmlNode)) (lbs (list lay/LayoutBox)) (title str)
                     (depth i64) (max-d i64) (max-n i64) (st BuildSt) (acc (list A11yNode))) -> BuildKidsRes
-    (if (or (null nds) (fx>= (buildst-next-id st) max-n))
-      (make-buildkidsres (reverse acc) st)
-      (let ((nr (build-node (car nds) rect-map title depth max-d max-n st)))
-        (build-kids (cdr nds) rect-map title depth max-d max-n (buildnoderes-st nr)
-          (cons (buildnoderes-node nr) acc)))))
+    (cond
+      ((or (null nds) (null lbs) (fx>= (buildst-next-id st) max-n))
+       (make-buildkidsres (reverse acc) st))
+      ((media-hidden-box? (car nds) (car lbs))
+       (build-kids (cdr nds) (cdr lbs) title depth max-d max-n st acc))
+      (t
+       (let ((nr (build-node (car nds) (car lbs) title depth max-d max-n st)))
+         (build-kids (cdr nds) (cdr lbs) title depth max-d max-n (buildnoderes-st nr)
+           (cons (buildnoderes-node nr) acc))))))
 
-  ;; Build complete bounded Accessibility Tree from an audited AmlDoc and its LayoutBox (joined by node-id!).
+  ;; Build the bounded Accessibility Tree of an audited AmlDoc by walking it together with its LayoutBox tree.
   (def a11y-build-tree ((doc ast/AmlDoc) (lbox lay/LayoutBox) (limits lim/BrowserLimits)) -> A11yTree
     (let* ((l (lim/browser-clamp-limits limits))
            (title (ast/amlmeta-title (ast/amldoc-meta doc)))
-           (rmap (index-lbox-rects lbox 0 (lim/browserlimits-max-depth l) (map)))
-           (res (build-node (ast/amldoc-root doc) rmap title 0
+           (res (build-node (ast/amldoc-root doc) lbox title 0
                   (lim/browserlimits-max-depth l) (lim/browserlimits-max-nodes l)
                   (make-buildst 0 nil (map))))
            (st (buildnoderes-st res))
