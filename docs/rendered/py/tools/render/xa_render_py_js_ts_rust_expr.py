@@ -611,12 +611,16 @@ def xar_prelude_rust(used):
             ("al_list_head_or" in used))
         else ""
     ) + (
-        ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
+        ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
         if ("al_truthy" in used)
         else ""
     ) + (
         "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n"
         if ("al_or" in used)
+        else ""
+    ) + (
+        "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }\n"
+        if ("al_vec_ref" in used)
         else ""
     ) + (
         "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n"
@@ -1668,7 +1672,7 @@ def xar_render_primitive_call(expr, hd, hn: str, args, n: int, env, stbl, lang: 
             lang,
             ("sum(" + v + ")"),
             ((xar_wrap_recv(v) + ".reduce((a, b) => a + b, 0n)") if al_equal(hn, "i64-vec-sum") else ((xar_wrap_recv(v) + ".reduce((a, b) => a + BigInt(b), 0n)") if al_truthy(xar_str_eq2(hn, "i32-vec-sum", "u8-vec-sum")) else (xar_wrap_recv(v) + ".reduce((a, b) => a + b, 0)"))),
-            (xar_wrap_recv(v) + ".iter().sum()")
+            ((xar_wrap_recv(v) + ".iter().copied().sum::<i64>()") if al_equal(hn, "i64-vec-sum") else ((xar_wrap_recv(v) + ".iter().copied().sum::<f64>()") if al_equal(hn, "f64-vec-sum") else ((xar_wrap_recv(v) + ".iter().copied().sum::<f32>()") if al_equal(hn, "f32-vec-sum") else (xar_wrap_recv(v) + ".iter().map(|&x| x as i64).sum::<i64>()"))))
         )
     elif (al_truthy(xar_str_eq2(hn, "map-get", "get")) and al_num_eq(n, 2)):
         return xar_t15_pjtr_render_get(args, env, stbl, lang)
@@ -1811,7 +1815,13 @@ def xar_render_compound_call(expr, hd, hn: str, args, n: int, env, stbl, lang: s
         )
         vals0 = xar_render_expr_list(args, env, stbl, lang, None)
         vals1 = (
-            xar_rust_pack_args(vals0, xar_varfn_call_k(raw_hd, env, stbl, lang))
+            (
+                lambda vp:
+                    (
+                        lambda bslots:
+                            (vp if (bslots is None) else xar_t21_rust_bor_call_args(args, vp, bslots, stbl, None))
+                    )(xar_t21_rust_bor_slots(raw_hd, env, stbl))
+            )(xar_rust_pack_args(vals0, xar_varfn_call_k(raw_hd, env, stbl, lang)))
             if al_equal(lang, "rust")
             else vals0
         )
@@ -1850,7 +1860,13 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
     elif ((not al_truthy(xar_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
         vals0 = xar_render_expr_list(args, env, stbl, lang, None)
         vals1 = (
-            xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang))
+            (
+                lambda vp:
+                    (
+                        lambda bslots:
+                            (vp if (bslots is None) else xar_t21_rust_bor_call_args(args, vp, bslots, stbl, None))
+                    )(xar_t21_rust_bor_slots(hn, env, stbl))
+            )(xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang)))
             if al_equal(lang, "rust")
             else vals0
         )

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 34 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4383,77 +4383,6 @@ function xaAirRtW1dBytesPart09() {
   ];
 }
 
-/** Alien-S expression for exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons. */
-// local
-function xaAirRtW1dDlen8(x) {
-  return [
-    sym("if"),
-    [sym("u<"), x, 10000n],
-    [
-      sym("if"),
-      [sym("u<"), x, 100n],
-      [sym("if"), [sym("u<"), x, 10n], 1n, 2n],
-      [sym("if"), [sym("u<"), x, 1000n], 3n, 4n]
-    ],
-    [
-      sym("if"),
-      [sym("u<"), x, 1000000n],
-      [sym("if"), [sym("u<"), x, 100000n], 5n, 6n],
-      [sym("if"), [sym("u<"), x, 10000000n], 7n, 8n]
-    ]
-  ];
-}
-
-/** Alien-S statement storing exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` via SWAR8. */
-// local
-function xaAirRtW1dPutD8(dst, x, d) {
-  return [
-    sym("if"),
-    [sym("=="), d, 1n],
-    [sym("store"), sym("i8"), dst, 0n, [sym("trunc"), sym("i8"), [sym("+"), x, 48n]]],
-    [
-      sym("let*"),
-      append(
-        xaAirRtW1nSwar8Binds(x, sym("sw_o")),
-        [[sym("sw_r"), sym("i64"), [sym("shr"), sym("sw_o"), [sym("shl"), [sym("-"), 8n, d], 3n]]]]
-      ),
-      [
-        sym("if"),
-        [sym("=="), d, 8n],
-        [sym("store"), sym("i64"), dst, 0n, sym("sw_r")],
-        [
-          sym("if"),
-          [sym("u>="), d, 4n],
-          [
-            sym("let"),
-            [[sym("sh4"), sym("i64"), [sym("shl"), [sym("-"), d, 4n], 3n]]],
-            [sym("store"), sym("i32"), dst, 0n, [sym("trunc"), sym("i32"), sym("sw_r")]],
-            [
-              sym("store"),
-              sym("i32"),
-              dst,
-              [sym("-"), d, 4n],
-              [sym("trunc"), sym("i32"), [sym("shr"), sym("sw_r"), sym("sh4")]]
-            ]
-          ],
-          [
-            sym("let"),
-            [[sym("sh2"), sym("i64"), [sym("shl"), [sym("-"), d, 2n], 3n]]],
-            [sym("store"), sym("i16"), dst, 0n, [sym("trunc"), sym("i16"), sym("sw_r")]],
-            [
-              sym("store"),
-              sym("i16"),
-              dst,
-              [sym("-"), d, 2n],
-              [sym("trunc"), sym("i16"), [sym("shr"), sym("sw_r"), sym("sh2")]]
-            ]
-          ]
-        ]
-      ]
-    ]
-  ];
-}
-
 /**
  * Part 10 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
  * `rt_w1d_strbuf_push_i64` .. `rt_b_strbuf_to_str` (4 routines), verbatim in template order.
@@ -4481,7 +4410,7 @@ function xaAirRtW1dBytesPart10() {
           [
             sym("let*"),
             [
-              [sym("d"), sym("i64"), xaAirRtW1dDlen8(sym("m"))],
+              [sym("d"), sym("i64"), xaAirRtW1nDlen8(sym("m"))],
               [sym("count"), sym("i64"), [sym("+"), sym("d"), sym("neg")]]
             ],
             [
@@ -4496,7 +4425,11 @@ function xaAirRtW1dBytesPart10() {
                   [sym("!="), sym("neg"), 0n],
                   [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19n], [sym("trunc"), sym("i8"), 45n]]
                 ],
-                xaAirRtW1dPutD8([sym("ptr+"), sym("p"), [sym("+"), [sym("+"), sym("n"), 19n], sym("neg")]], sym("m"), sym("d")),
+                xaAirRtW1nPutD8(
+                  [sym("ptr+"), sym("p"), [sym("+"), [sym("+"), sym("n"), 19n], sym("neg")]],
+                  sym("m"),
+                  sym("d")
+                ),
                 [sym("store"), sym("i64"), sym("p"), 3n, [sym("+"), sym("n"), sym("count")]],
                 [sym("ret"), sym("out")]
               ]
@@ -4510,7 +4443,7 @@ function xaAirRtW1dBytesPart10() {
               [
                 [sym("hi"), sym("i64"), [sym("shr"), [sym("umulh"), sym("m"), -6067343680855748867n], 26n]],
                 [sym("lo"), sym("i64"), [sym("-"), sym("m"), [sym("*"), sym("hi"), 100000000n]]],
-                [sym("hd"), sym("i64"), xaAirRtW1dDlen8(sym("hi"))],
+                [sym("hd"), sym("i64"), xaAirRtW1nDlen8(sym("hi"))],
                 [sym("count"), sym("i64"), [sym("+"), [sym("+"), sym("hd"), 8n], sym("neg")]]
               ],
               [
@@ -4536,7 +4469,7 @@ function xaAirRtW1dBytesPart10() {
                     [sym("!="), sym("neg"), 0n],
                     [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19n], [sym("trunc"), sym("i8"), 45n]]
                   ],
-                  xaAirRtW1dPutD8(sym("dp"), sym("hi"), sym("hd")),
+                  xaAirRtW1nPutD8(sym("dp"), sym("hi"), sym("hd")),
                   [
                     sym("let*"),
                     xaAirRtW1nSwar8Binds(sym("lo"), sym("dw_lo")),
@@ -4589,7 +4522,7 @@ function xaAirRtW1dBytesPart10() {
                     [sym("!="), sym("neg"), 0n],
                     [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19n], [sym("trunc"), sym("i8"), 45n]]
                   ],
-                  xaAirRtW1dPutD8(sym("dp"), sym("top"), sym("td")),
+                  xaAirRtW1nPutD8(sym("dp"), sym("top"), sym("td")),
                   [
                     sym("let*"),
                     xaAirRtW1nSwar8Binds(sym("mid"), sym("dw_mid")),
@@ -4698,7 +4631,7 @@ function xaAirRtW1dBytesPart10() {
               [
                 sym("let*"),
                 [
-                  [sym("d"), sym("i64"), xaAirRtW1dDlen8(sym("m"))],
+                  [sym("d"), sym("i64"), xaAirRtW1nDlen8(sym("m"))],
                   [sym("count"), sym("i64"), [sym("+"), sym("d"), sym("neg")]]
                 ],
                 [
@@ -4711,7 +4644,11 @@ function xaAirRtW1dBytesPart10() {
                   [sym("!="), sym("neg"), 0n],
                   [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19n], [sym("trunc"), sym("i8"), 45n]]
                 ],
-                xaAirRtW1dPutD8([sym("ptr+"), sym("p"), [sym("+"), [sym("+"), sym("n"), 19n], sym("neg")]], sym("m"), sym("d")),
+                xaAirRtW1nPutD8(
+                  [sym("ptr+"), sym("p"), [sym("+"), [sym("+"), sym("n"), 19n], sym("neg")]],
+                  sym("m"),
+                  sym("d")
+                ),
                 [sym("store"), sym("i64"), sym("p"), 3n, [sym("+"), sym("n"), sym("count")]],
                 [sym("ret"), sym("sb")]
               ],
@@ -4723,7 +4660,7 @@ function xaAirRtW1dBytesPart10() {
                   [
                     [sym("hi"), sym("i64"), [sym("shr"), [sym("umulh"), sym("m"), -6067343680855748867n], 26n]],
                     [sym("lo"), sym("i64"), [sym("-"), sym("m"), [sym("*"), sym("hi"), 100000000n]]],
-                    [sym("hd"), sym("i64"), xaAirRtW1dDlen8(sym("hi"))],
+                    [sym("hd"), sym("i64"), xaAirRtW1nDlen8(sym("hi"))],
                     [sym("count"), sym("i64"), [sym("+"), [sym("+"), sym("hd"), 8n], sym("neg")]]
                   ],
                   [
@@ -4739,7 +4676,7 @@ function xaAirRtW1dBytesPart10() {
                       [sym("!="), sym("neg"), 0n],
                       [sym("store"), sym("i8"), sym("p"), [sym("+"), sym("n"), 19n], [sym("trunc"), sym("i8"), 45n]]
                     ],
-                    xaAirRtW1dPutD8(sym("dp"), sym("hi"), sym("hd")),
+                    xaAirRtW1nPutD8(sym("dp"), sym("hi"), sym("hd")),
                     [
                       sym("let*"),
                       xaAirRtW1nSwar8Binds(sym("lo"), sym("dw_lo")),

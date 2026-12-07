@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar B: all 5 packed vector families read-borrowed inside par-let, each updated in place afterwards.
+
+;; Reads all five packed vector families across parallel branches, then updates index 0 of each in place.
+(def main ()
+  (let* (((vi !i64-vec) (i64-vec-from-list '(1 2 3)))
+         ((vf !f64-vec) (f64-vec-from-list '(1.5 2.5)))
+         ((vf32 !f32-vec) (f32-vec-from-list '(2.0 3.0)))
+         ((vi32 !i32-vec) (i32-vec-from-list '(4 5)))
+         ((vu8 !u8-vec) (u8-vec-from-list '(6 7)))
+         (res (par-let ((si (i64-vec-sum vi))
+                        (sf (f64->int (f64-vec-sum vf)))
+                        (sf32 (f64->int (f32-vec-sum vf32)))
+                        (si32 (i32-vec-sum vi32))
+                        (su8 (u8-vec-sum vu8)))
+                (list si sf sf32 si32 su8)))
+         ((vi2 !i64-vec) (i64-vec-set vi 0 (nth 0 res)))
+         ((vf2 !f64-vec) (f64-vec-set vf 0 9.0))
+         ((vf32b !f32-vec) (f32-vec-set vf32 0 8.0))
+         ((vi32b !i32-vec) (i32-vec-set vi32 0 (nth 3 res)))
+         ((vu8b !u8-vec) (u8-vec-set vu8 0 (nth 4 res))))
+    (list res (i64-vec-ref vi2 0) (f64->int (f64-vec-ref vf2 0))
+      (f64->int (f32-vec-ref vf32b 0)) (i32-vec-ref vi32b 0) (u8-vec-ref vu8b 0))))

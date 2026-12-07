@@ -1878,6 +1878,7 @@ def xa_be_x64_selftest():
     _mmio_check = xa_be_x64_mmio_selftest()
     _crf_demote_check = xa_be_x64_crf_demote_selftest()
     _nhr_harden_check = xa_be_x64_nhr_harden_selftest()
+    _dss_nhr_check = xa_be_x64_dss_nhr_selftest()
     _word_abi_check = xa_word_abi_selftest()
     abi_vec = xa_be_x64_rt_abi("rt_b_vec")
     abi_cons = xa_be_x64_rt_abi("rt_b_cons")
@@ -4738,34 +4739,26 @@ def xa_be_x64_selftest_c9(s):
                                         (
                                             (
                                                 (
-                                                    (
-                                                        (
-                                                            xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, [9, "rt_call_clo"])
-                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, [59, 11]))
-                                                            else None
-                                                        )
-                                                        if al_truthy(xa_be_x64_ir_has_op_p(r3_mem_ir, 38))
-                                                        else None
-                                                    )
-                                                    if al_truthy(xa_be_x64_ir_has_cmp_imm_p(r3_mem_ir, 64))
+                                                    xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, [9, "rt_call_clo"])
+                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, [59, 11]))
                                                     else None
                                                 )
-                                                if al_truthy(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 39))
+                                                if al_truthy(xa_be_x64_ir_has_op_p(r3_mem_ir, 38))
                                                 else None
                                             )
-                                            if al_truthy(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 38))
+                                            if al_truthy(xa_be_x64_ir_has_cmp_imm_p(r3_mem_ir, 64))
                                             else None
                                         )
-                                        if al_truthy(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 136))
+                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, [3, 7, 7, 1]))
                                         else None
                                     )
-                                    if al_truthy(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 135))
+                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, [3, 7, 0, 11]))
                                     else None
                                 )
-                                if al_truthy(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 3))
+                                if al_truthy(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, [2, 1, 6, 7]))
                                 else None
                             )
-                            if al_truthy(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 2))
+                            if al_truthy(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, [2, 11, 6, 0]))
                             else None
                         )
                         if (not al_truthy(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 54)))

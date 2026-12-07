@@ -42,7 +42,7 @@
          (f64* az#) (f64+ -0.3333333333333333)
          (f64* az#) (f64+ 1.0) (f64* ax#))))
 
-  ;; First-octant reduction macro for private unboxed atan2 eliminating function call overhead.
+  ;; First-octant reduction macro for bit-exact Horner atan2 eliminating function call overhead.
   (defmacro atan-unit-m (x)
     `(let ((au# ,x))
        (if (f64> au# 0.2679491924311227)
@@ -69,10 +69,8 @@
 
   ;; Exact rounding error a * b - p of p = fl(a * b) via Veltkamp splitting, matching exp.ml.math_pure.
   (defmacro mul-err (a b p)
-    `(let* ((ah# (f64- (f64* ,a 134217729.0) (f64- (f64* ,a 134217729.0) ,a)))
-            (al# (f64- ,a (f64- (f64* ,a 134217729.0) (f64- (f64* ,a 134217729.0) ,a))))
-            (bh# (f64- (f64* ,b 134217729.0) (f64- (f64* ,b 134217729.0) ,b)))
-            (bl# (f64- ,b (f64- (f64* ,b 134217729.0) (f64- (f64* ,b 134217729.0) ,b)))))
+    `(let* ((ac# (f64* ,a 134217729.0)) (ah# (f64- ac# (f64- ac# ,a))) (al# (f64- ,a ah#))
+            (bc# (f64* ,b 134217729.0)) (bh# (f64- bc# (f64- bc# ,b))) (bl# (f64- ,b bh#)))
        (f64+ (f64+ (f64+ (f64- (f64* ah# bh#) ,p) (f64* ah# bl#)) (f64* al# bh#)) (f64* al# bl#))))
 
   ;; 2^(j/128) table (tail, value * 2^895) matching exp.ml.math_pure bit-for-bit.
@@ -372,8 +370,8 @@
                    (f64* q) (f64+ 0.075)
                    (f64* q) (f64+ -0.16666666666666666)
                    (f64* q) (f64+ 1.0)))))
-      ((f64> z 1.0e150) (f64+ (math/log (f64* 1.0 z)) 0.6931471805599453))
-      (t (f64* 1.0 (math/log (f64+ z (f64sqrt (f64+ 1.0 (f64* z z)))))))))
+      ((f64> z 1.0e150) (f64+ (log-u z) 0.6931471805599453))
+      (t (log-u (f64+ z (f64sqrt (f64+ 1.0 (f64* z z))))))))
 
   ;; Nondimensional time of flight given pre-multiplied mp = m * pi; Battin removes the parabolic singularity at x = 1.
   (def- tof-mp ((x f64) (ll f64) (d f64) (mp f64)) -> f64
@@ -406,7 +404,7 @@
                            (f64* (f64* (f64* 6.0 dl3#) dl2#) (f64* (f64* ,d ,x) (f64* diy2# diy3#)))) ,u)))
        ,@body))
 
-  ;; Inline elliptic-only multi-rev tof using precomputed mp = m * pi (eliminates m * pi and dead hyperbolic branch).
+  ;; Inline elliptic-only multi-rev tof (bit-exact).
   (defmacro tof-el-mp (x ll d mp y u)
     `(let ((te# (eta-m (f64* ,ll ,x) ,y ,d)))
        (if (f64> ,x 0.8)
@@ -418,7 +416,7 @@
          (let* ((tw# (f64sqrt ,u)) (tpsi# (atan2-pos-y (f64* te# tw#) (f64+ (f64* ,x ,y) (f64* ,ll ,u)))))
            (f64/ (f64- (f64/ (f64+ tpsi# ,mp) tw#) (x-minus-ly-m ,x ,ll ,y ,d)) ,u)))))
 
-  ;; Inline zero-revolution time of flight (mp = 0, eliminates m*pi and m=0 branch).
+  ;; Inline zero-revolution time of flight (bit-exact).
   (defmacro tof-zero-yu (x ll d y u)
     `(let ((te# (eta-m (f64* ,ll ,x) ,y ,d)))
        (cond
@@ -433,7 +431,7 @@
          (t (let* ((tw# (f64sqrt (f64* ,u -1.0))) (tpsi# (asinh-pos (f64* te# tw#))))
               (f64/ (f64- (x-minus-ly-m ,x ,ll ,y ,d) (f64/ tpsi# tw#)) (f64* -1.0 ,u)))))))
 
-  ;; Inline Householder-3 update reusing already-computed y, u, time, and delta = time - target.
+  ;; Inline Householder-3 update matching exact division rounding.
   (defmacro householder-yu (x y u time delta ll d)
     `(with-derivatives-yu ,x ,ll ,d ,y ,u ,time hd1# hd2# hd3#
        (let* ((hn# (f64/ ,delta hd1#)) (hq# (f64* hn# (f64/ hd2# hd1#)))
@@ -565,30 +563,25 @@
              (let ((start (if (and (f64> seed xmin) (f64< seed 1.0)) seed (f64* 0.5 (f64+ xmin 1.0)))))
                (solve-multi start xmin 1.0 target ll d mp nil budget)))))))
 
-  ;; Fused multi-revolution minimum finder passing (xmin, tmin) straight to finish-multi using precomputed mp = m * pi.
-  (def- minimum-solve ((x f64) (lo f64) (hi f64) (target f64) (ll f64) (d f64) (mp f64) (m f64)
-                       (left bool) (rem i64) (budget i64)) -> f64
+  ;; Lean 6-f64-param multi-revolution minimum finder keeping exact division rounding (returns xmin or -2.0).
+  (def- minimum-x ((x f64) (lo f64) (hi f64) (ll f64) (d f64) (mp f64) (rem i64)) -> f64
     (let* ((y (aux-m x ll d)) (u (f64* (f64- 1.0 x) (f64+ 1.0 x)))
            (time (tof-el-mp x ll d mp y u)))
       (with-derivatives-yu x ll d y u time a b c
         (if (f64< (ab-v a) (f64* 3.0e-15 time))
-          (finish-multi x time target ll d m mp left budget)
+          x
           (if (fx= rem 0) -2.0
             (let* ((ab1 (f64/ a b))
                    (next (f64- x (f64/ ab1 (f64- 1.0 (f64* 0.5 (f64* ab1 (f64/ c b))))))))
               (if (f64< a 0.0)
                 (if (and (f64> next x) (f64< next hi))
-                  (minimum-solve next x hi target ll d mp m left (fx- rem 1) budget)
+                  (minimum-x next x hi ll d mp (fx- rem 1))
                   (let ((mid (f64* 0.5 (f64+ x hi))))
-                    (if (or (f64= mid x) (f64= mid hi))
-                      (finish-multi mid (tof mid ll d m) target ll d m mp left budget)
-                      (minimum-solve mid x hi target ll d mp m left (fx- rem 1) budget))))
+                    (if (or (f64= mid x) (f64= mid hi)) mid (minimum-x mid x hi ll d mp (fx- rem 1)))))
                 (if (and (f64> next lo) (f64< next x))
-                  (minimum-solve next lo x target ll d mp m left (fx- rem 1) budget)
+                  (minimum-x next lo x ll d mp (fx- rem 1))
                   (let ((mid (f64* 0.5 (f64+ lo x))))
-                    (if (or (f64= mid lo) (f64= mid x))
-                      (finish-multi mid (tof mid ll d m) target ll d m mp left budget)
-                      (minimum-solve mid lo x target ll d mp m left (fx- rem 1) budget)))))))))))
+                    (if (or (f64= mid lo) (f64= mid x)) mid (minimum-x mid lo x ll d mp (fx- rem 1))))))))))))
 
   ;; A negative sentinel below -1 means no finite solution on the requested branch.
   (def- find-x ((target f64) (ll f64) (d f64) (m f64) (left bool) (budget i64)) -> f64
@@ -605,7 +598,9 @@
       (t
        (let ((mp (f64* m 3.141592653589793)))
          (if (f64< target mp) -2.0
-           (minimum-solve 0.1 0.0 1.0 target ll d mp m left budget budget))))))
+           (let ((xmin (minimum-x 0.1 0.0 1.0 ll d mp budget)))
+             (if (f64< xmin -1.0) -2.0
+               (finish-multi xmin (tof-mp xmin ll d mp) target ll d m mp left budget))))))))
 
   ;; Maps internal error sentinel codes back to exact public Lambert error messages.
   (def- lambert-err-msg ((code f64)) -> str
@@ -696,10 +691,10 @@
         (let ((m (i64-vec-ref revs i)))
           (and (fixnump m) (fx>= m 0) (fx<= m 33554432) (counts-valid? revs (fx+ i 1) n)))))
 
-  ;; Solve each batch record directly inside this loop-opt function for zero f64 boxing.
+  ;; Solve each batch record directly via bit-exact transfer-row-m for zero f64 boxing and scalar parity.
   (def- batch ((rows f64-vec) (revs i64-vec) (sqrt-mu f64) (pro bool) (left bool) (budget i64)
                (i i64) (n i64) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx= i n) (r/Ok out)
+    (if (fx>= i n) (r/Ok out)
       (let ((m (i64-vec-ref revs i)))
         (if (not (fixnump m)) (r/Err "orbit: wide Lambert revolution count")
           (let* ((ooff (fx* i 6)) (roff (fx* i 7)) (mi (fx+ m 0))

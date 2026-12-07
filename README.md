@@ -783,7 +783,7 @@ ORDER BY region ASC;
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **464 KB** zero-import Wasm32 browser kernel.
 - **Formally verified & hardened:**
   - **194 public (290 total)** Init-only Lean 4.36.0 microkernel proofs + **106** extracted declarations (**0 `sorry`**; [Formal Proofs](docs/ALIEN-OS-FORMAL.md)).
-  - Hardened by **1,349** negative MIR exploit tests and a **200k-step** differential fuzzer.
+  - Hardened by **1,412** negative MIR exploit tests and a **200k-step** differential fuzzer.
 
 **Start here:** **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
 

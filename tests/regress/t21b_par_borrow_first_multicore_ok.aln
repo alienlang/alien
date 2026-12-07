@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar B (I4): first par-let in the process triggers rt_w2p_enter_multicore major GC on young borrowed !T values.
+
+;; Borrows freshly allocated young !i64-vec and !vec on the very first multicore entry, then updates both in place.
+(def main ()
+  (let* (((vi !i64-vec) (i64-vec-from-list '(10 20 30)))
+         ((vb (!vec i64)) (vec 1 2 3))
+         (sums (par-let ((si (i64-vec-sum vi))
+                         (sb (fx+ (vec-ref vb 0) (fx+ (vec-ref vb 1) (vec-ref vb 2)))))
+                 (list si sb)))
+         ((vi2 !i64-vec) (i64-vec-set vi 0 100))
+         ((vb2 (!vec i64)) (vec-set vb 0 200)))
+    (list (car sums) (cadr sums) (i64-vec-ref vi2 0) (vec-ref vb2 0))))

@@ -8,6 +8,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -122,13 +123,14 @@ pub fn xar_erl_render_defun(form: Val, is_local: Val, is_macro: Val, env0: Val, 
     } else {
         concat("% !unique: ", xar_sanitize_comment(string_join(uniq_all, ", "), None), "\n")
     };
+    let bor_cmt = xar_t21_bor_comment(params, pnames, "% &borrow: ");
     let dec_s = xar_erl_render_decreases(decs, env1, stbl_tp, None);
     let (req_lines, u1) = xar_erl_render_asserts(reqs, "requires", env1, stbl_tp, None);
     let env2 = xar_erl_env_with_used(env1, u1);
     let req_pfx = (if req_lines.is_none() { "" } else { concat(string_join(req_lines, ",\n"), ",\n") });
     if ens.is_none() {
         let (bstr, _u2) = xar_erl_render_body(body, env2, stbl_tp, true, 1);
-        concat(ann, doc, loc_cmt, cap_cmt, uniq_cmt, req_cmt, spec_cmt, fn_name, "(", string_join(pnames, ", "), ") ->\n", dec_s, req_pfx, "    ", bstr, ".\n\n")
+        concat(ann, doc, loc_cmt, cap_cmt, uniq_cmt, bor_cmt, req_cmt, spec_cmt, fn_name, "(", string_join(pnames, ", "), ") ->\n", dec_s, req_pfx, "    ", bstr, ".\n\n")
     } else {
         let (rvar, env3) = xar_erl_fresh_tmp("Result", env2);
         let (bstr, u2) = xar_erl_render_body(body, env3, stbl_tp, None, 1);
@@ -143,7 +145,7 @@ pub fn xar_erl_render_defun(form: Val, is_local: Val, is_macro: Val, env0: Val, 
             xar_erl_env_vars(env3)
         );
         let (ens_lines, _u3) = xar_erl_render_asserts(ens, "ensures", ens_env, stbl_tp, None);
-        concat(ann, doc, loc_cmt, cap_cmt, uniq_cmt, req_cmt, spec_cmt, fn_name, "(", string_join(pnames, ", "), ") ->\n", dec_s, req_pfx, "    ", rvar, " = ", bstr, ",\n", string_join(ens_lines, ",\n"), ",\n", "    ", rvar, ".\n\n")
+        concat(ann, doc, loc_cmt, cap_cmt, uniq_cmt, bor_cmt, req_cmt, spec_cmt, fn_name, "(", string_join(pnames, ", "), ") ->\n", dec_s, req_pfx, "    ", rvar, " = ", bstr, ",\n", string_join(ens_lines, ",\n"), ",\n", "    ", rvar, ".\n\n")
     }
 }
 

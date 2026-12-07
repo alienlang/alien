@@ -588,7 +588,7 @@ xarCgeMTwin(
         const [nm, env2] = xarLEnvAllocWild(sym_2, env);
         const tys = (
           al_truthy(hasTy)
-            ? (xarLPick(xarLRenderType, xarLRenderParamType))(ty, kw, env, stbl)
+            ? (xarLPick(xarLRenderType, xarLRenderParamType))(xarLPick(xarT21BorErase(ty), ty), kw, env, stbl)
             : xarLPick("any", "auto")
         );
         const naccP = (al_truthy(hasPred) ? cons(pred, accP) : accP);
@@ -750,6 +750,7 @@ function xarGoRenderDefunEnv(form, kindTag, env0, stbl) {
         ? ""
         : ("// !unique: " + xarSanitizeComment(stringJoin(uniqAll, ", "), null) + "\n")
     );
+    const borCmt = xarT21BorComment(params, pnames0, "// &borrow: ");
     const decS = xarGoRenderContractComments(decs, "decreases", env1, stblFn, null);
     const reqS = xarGoRenderContractAsserts(reqs, "requires", env1, stblFn, null);
     const pstr = xarGoFmtParams(pnames, ptypes, hasRest, null);
@@ -762,7 +763,7 @@ function xarGoRenderDefunEnv(form, kindTag, env0, stbl) {
       );
       return (resBind + xarGoRenderContractAsserts(ens, "ensures", envEns, stblFn, null) + "\treturn " + resNm + "\n");
     })()));
-    return (kindCmt + reqNote + capCmt + uniqCmt + "func " + fnName + tdecl + "(" + pstr + ")" + retSp + " {\n" + decS + reqS + bstr + "}\n\n");
+    return (kindCmt + reqNote + capCmt + uniqCmt + borCmt + "func " + fnName + tdecl + "(" + pstr + ")" + retSp + " {\n" + decS + reqS + bstr + "}\n\n");
   }
 }
 

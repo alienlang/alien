@@ -715,11 +715,15 @@ function xarPreludeRust(used) {
       : ""
   ) + (
     used.has("al_truthy")
-      ? ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
+      ? ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
       : ""
   ) + (
     used.has("al_or")
       ? "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n"
+      : ""
+  ) + (
+    used.has("al_vec_ref")
+      ? "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }\n"
       : ""
   ) + (
     used.has("al_div")
@@ -1950,7 +1954,7 @@ function xarRenderPrimitiveCall(expr, hd, hn, args, n, env, stbl, lang) {
       lang,
       ("sum(" + v + ")"),
       (al_equal(hn, "i64-vec-sum") ? (xarWrapRecv(v) + ".reduce((a, b) => a + b, 0n)") : (al_truthy(xarStrEq2(hn, "i32-vec-sum", "u8-vec-sum")) ? (xarWrapRecv(v) + ".reduce((a, b) => a + BigInt(b), 0n)") : (xarWrapRecv(v) + ".reduce((a, b) => a + b, 0)"))),
-      (xarWrapRecv(v) + ".iter().sum()")
+      (al_equal(hn, "i64-vec-sum") ? (xarWrapRecv(v) + ".iter().copied().sum::<i64>()") : (al_equal(hn, "f64-vec-sum") ? (xarWrapRecv(v) + ".iter().copied().sum::<f64>()") : (al_equal(hn, "f32-vec-sum") ? (xarWrapRecv(v) + ".iter().copied().sum::<f32>()") : (xarWrapRecv(v) + ".iter().map(|&x| x as i64).sum::<i64>()"))))
     );
   } else if ((al_truthy(xarStrEq2(hn, "map-get", "get")) && (n === 2n))) {
     return xarT15PjtrRenderGet(args, env, stbl, lang);
@@ -2097,7 +2101,19 @@ function xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang) {
         : xarEnvLookupInOpt(rawHd, env, stbl, lang, null)
     );
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
-    const vals1 = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang)) : vals0);
+    const vals1 = (
+      al_equal(lang, "rust")
+        ? (() => {
+          const vp = xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang));
+          const bslots = xarT21RustBorSlots(rawHd, env, stbl);
+          if ((bslots === null)) {
+            return vp;
+          } else {
+            return xarT21RustBorCallArgs(args, vp, bslots, stbl, null);
+          }
+        })()
+        : vals0
+    );
     const vals = ((!(btv === null)) ? xarT18bRustBoundArgs(rawHd, xarRustCloneBoundArgsTyped(args, vals1, stbl, null), env, stbl) : ((al_equal(lang, "rust") &&
       (!(stbl === null)) &&
       ((xarEnvRmap(env).get(rawHd) ?? null) === null) &&
@@ -2129,7 +2145,19 @@ function xarRenderBuiltinExpr(expr, env, stbl, lang) {
     return xarT18bPjtrDynCall(args, env, stbl, lang);
   } else if (((!al_truthy(xarSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
-    const vals1 = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) : vals0);
+    const vals1 = (
+      al_equal(lang, "rust")
+        ? (() => {
+          const vp = xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang));
+          const bslots = xarT21RustBorSlots(hn, env, stbl);
+          if ((bslots === null)) {
+            return vp;
+          } else {
+            return xarT21RustBorCallArgs(args, vp, bslots, stbl, null);
+          }
+        })()
+        : vals0
+    );
     const vals = (
       (al_equal(lang, "rust") && al_truthy(xarT15PjtrRustWhereFnP(hn, env, stbl)))
         ? xarRustCoerceTraitStrArgs(args, vals1, stbl, null)

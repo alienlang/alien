@@ -245,6 +245,7 @@ typedef struct {
     PqDecode decode[PQ_COLS];
     PqView views[PQ_COLS];
     PqBuf meta, input, raw;
+    const void *owner; /* opening in-process context (g_rt_reg_owner), NULL in the daemon */
 } PqReader;
 typedef enum {
     PQ_OK, PQ_INVALID, PQ_ALLOC, PQ_IO, PQ_CHANGED, PQ_SCHEMA, PQ_TYPE, PQ_CODEC,
@@ -1534,6 +1535,12 @@ static uint64_t pq_next_id = 1;
 static void pq_cleanup(void) {
     for (size_t i = 0; i < PQ_OPEN_MAX; ++i) pq_destroy(&pq_readers[i]);
 }
+/* Closes the readers one in-process context opened (its destroy while other contexts stay live). */
+static void pq_cleanup_owner(const void *owner) {
+    for (size_t i = 0; i < PQ_OPEN_MAX; ++i) {
+        if (pq_readers[i].id && pq_readers[i].owner == owner) pq_destroy(&pq_readers[i]);
+    }
+}
 static PqStatus pq_open_path(PqReader *r, bool arrow, const char *path) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return PQ_IO;
@@ -1687,7 +1694,11 @@ static bool pq_dispatch(RtState *st, int fd, uint64_t req, const char *verb, cha
         for (size_t i = 0; i < PQ_OPEN_MAX; ++i) if (!pq_readers[i].id) {
             PqStatus s = pq_open_path(&pq_readers[i], arrow, path);
             if (s != PQ_OK) pq_error(fd, req, s, arrow, true);
-            else { pq_readers[i].id = pq_next_id++; send_ok_u64(fd, req, pq_readers[i].id); }
+            else {
+                pq_readers[i].id = pq_next_id++;
+                pq_readers[i].owner = g_rt_reg_owner;
+                send_ok_u64(fd, req, pq_readers[i].id);
+            }
             return true;
         }
         send_err(fd, req, 0, "ERR_ALLOC", "too many open columnar readers");
@@ -1697,7 +1708,7 @@ static bool pq_dispatch(RtState *st, int fd, uint64_t req, const char *verb, cha
     if (!rt_parse_u64(tokens[0], &id) || !id) goto args;
     for (size_t i = 0; i < PQ_OPEN_MAX; ++i) {
         PqReader *r = &pq_readers[i];
-        if (r->id != id || r->arrow != arrow) continue;
+        if (r->id != id || r->arrow != arrow || r->owner != g_rt_reg_owner) continue;
         if (close_p) { pq_destroy(r); send_ok(fd, req, NULL); }
         else if (schema) pq_schema_reply(fd, req, r);
         else {

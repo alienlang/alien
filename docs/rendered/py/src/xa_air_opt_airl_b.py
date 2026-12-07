@@ -3834,7 +3834,10 @@ def xa_air_opt_l_fn(fn0):
     caps1 = xa_air_fn_caps(f1)
     f2 = (
         xa_air_opt_l_fn_core(f1)
-        if ((not al_eq(f1, f0)) and numberp(caps1) and (not al_num_eq((caps1 & 512), 0)))
+        if ((not al_eq(f1, f0)) and
+            numberp(caps1) and
+            (not al_num_eq((caps1 & 512), 0)) and
+            (not al_num_eq(al_len(xa_air_fn_blocks(f1)), al_len(xa_air_fn_blocks(f0)))))
         else f1
     )
     return xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(f2)))

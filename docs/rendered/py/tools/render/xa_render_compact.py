@@ -2045,39 +2045,45 @@ def xar_render_program_dispatch(forms, lang, annotate, cases, docmap):
                                 (
                                     lambda stbl0:
                                         (
-                                            lambda stbl:
+                                            lambda stbl1:
                                                 (
-                                                    lambda banner0:
+                                                    lambda stbl:
                                                         (
-                                                            lambda body:
+                                                            lambda banner0:
                                                                 (
-                                                                    lambda banner:
+                                                                    lambda body:
                                                                         (
-                                                                            lambda prelude:
+                                                                            lambda banner1:
                                                                                 (
-                                                                                    lambda out:
-                                                                                        [out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
-                                                                                )(xar_fix_bytes((banner if al_num_eq(al_len(body), 0) else (banner + prelude + "\n" + body)), lang))
-                                                                        )((xar_t11_num_prelude(lang, stbl) + xar_render_prelude(body, lang)))
-                                                                )((
-                                                                        (banner0 + "from __future__ import annotations\n")
-                                                                        if (al_equal(lang, "py") and
-                                                                            (not al_truthy(xar_str_contains_p(banner0, "from __future__ import annotations"))) and
-                                                                            al_truthy(xar_py_needs_future_ann_p(body, stbl)))
-                                                                        else banner0
+                                                                                    lambda banner:
+                                                                                        (
+                                                                                            lambda prelude:
+                                                                                                (
+                                                                                                    lambda out:
+                                                                                                        [out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
+                                                                                                )(xar_fix_bytes((banner if al_num_eq(al_len(body), 0) else (banner + prelude + "\n" + body)), lang))
+                                                                                        )((xar_t11_num_prelude(lang, stbl) + xar_render_prelude(body, lang)))
+                                                                                )(((banner1 + xar_t21_py_bor_imports(body)) if al_equal(lang, "py") else banner1))
+                                                                        )((
+                                                                                (banner0 + "from __future__ import annotations\n")
+                                                                                if (al_equal(lang, "py") and
+                                                                                    (not al_truthy(xar_str_contains_p(banner0, "from __future__ import annotations"))) and
+                                                                                    al_truthy(xar_py_needs_future_ann_p(body, stbl)))
+                                                                                else banner0
+                                                                            ))
+                                                                )(xar_render_top_loop_env(
+                                                                        forms_2,
+                                                                        stbl,
+                                                                        lang,
+                                                                        annotate,
+                                                                        xar_env_seed_top_defs_in(forms_2, xar_env_empty_s(lang, stbl), stbl, lang),
+                                                                        docmap,
+                                                                        "t:",
+                                                                        0,
+                                                                        None
                                                                     ))
-                                                        )(xar_render_top_loop_env(
-                                                                forms_2,
-                                                                stbl,
-                                                                lang,
-                                                                annotate,
-                                                                xar_env_seed_top_defs_in(forms_2, xar_env_empty_s(lang, stbl), stbl, lang),
-                                                                docmap,
-                                                                "t:",
-                                                                0,
-                                                                None
-                                                            ))
-                                                )(xar_render_banner(stats, lang))
+                                                        )(xar_render_banner(stats, lang))
+                                                )((xar_t21_prescan_borfns(forms_2, stbl1, None) if al_equal(lang, "rust") else stbl1))
                                         )((xar_ts_prescan_imports(forms_2, stbl0) if al_equal(lang, "ts") else stbl0))
                                 )(xar_t11_stbl(stbl00, info, lang))
                         )(xar_fix_pascal_collisions(map_put(al_at(stats, 7), ("__kw_" + lang), xar_build_mangle(forms_2, lang, al_at(stats, 7)))))

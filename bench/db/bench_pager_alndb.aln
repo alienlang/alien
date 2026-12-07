@@ -11,7 +11,11 @@
 ;;; rows (pager-put-batch for the 10,000-row loads, the key-sorted pager-update-batch for the 1,000-row updates), the
 ;;; same per-commit batching as the RocksDB baseline's WriteBatch; every row is WAL-logged either way and each commit
 ;;; is one OS write.
-;;; A third scattered run opens the pager with exp.db.pager_mmap (pager-mmap-open: pager.db mapped read-only, the
+;;; Two more scattered runs repeat both with pager-open-wb (a 32,768-row write buffer whose region is borrowed from the
+;;; same 4,096-frame pool, so the memory budget stays 16 MiB): every put is still WAL-logged as it is made and durable
+;;; at its commit, reads see every put, and the load and update phases each end, inside their timings, with the buffer
+;;; applied to the tree and a commit.
+;;; A further scattered run opens the pager with exp.db.pager_mmap (pager-mmap-open: pager.db mapped read-only, the
 ;;; same 16 MiB pool for writes): batch load, a checkpoint that remaps the grown file (timed on its own), then gets and
 ;;; scans through pager-mmap-get / pager-mmap-scan (the LMDB-style read path) and the same update batches.
 ;;; Reported separately on a second fresh database (never substituted for the scattered load above): bulk, the same
@@ -160,13 +164,19 @@
 ;; Phase timings (ns) and the state after running all four phases over n rows on the pager in dir.
 (struct Phases (load i64) (get i64) (scan i64) (update i64) (pages i64) (height i64) (err i64) (rc i64) (getchk i64))
 
+;; Apply a write buffer (a no-op without one) and commit: the end of a write-buffered phase, inside its timing.
+(def- wb-done ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+  (pg/pager-commit (pg/pager-wb-flush st)))
+
 ;; Run load (n rows), gets (gets lookups), 10,000 scans and 200,000 updates on a fresh pager in dir, printing a line
 ;; per phase, then close it. With batch the load goes through pager-put-batch and the update through
-;; pager-update-batch, one batch per commit.
-(def- run-phases ((dir str) (n i64) (gets i64) (batch bool)) -> Phases (!io !fs !fs-ro !try)
-  (let* (((s0 !i64-vec) (pg/pager-open dir (pool-frames) 0))
+;; pager-update-batch, one batch per commit. With wb the pager is opened with pager-open-wb (a 32,768-row write buffer
+;; borrowed from the same 16 MiB pool; every put is still WAL-logged and durable at its commit), and the load and the
+;; update each end with the buffer applied to the tree and a commit, inside their timings.
+(def- run-phases ((dir str) (n i64) (gets i64) (batch bool) (wb bool)) -> Phases (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (if wb (pg/pager-open-wb dir (pool-frames) 0 32768) (pg/pager-open dir (pool-frames) 0)))
          (t0 (sys-time-ns))
-         ((s1 !i64-vec) (if batch (load-batch-loop s0 0 n) (load-loop s0 0 n)))
+         ((s1 !i64-vec) (wb-done (if batch (load-batch-loop s0 0 n) (load-loop s0 0 n))))
          (t1 (sys-time-ns))
          ((s1r !i64-vec) (report "load" (fx- t1 t0) n (i64-vec-ref s1 (pg/pager-ix-rows)) s1))
          (t2 (sys-time-ns))
@@ -179,7 +189,7 @@
          (t5 (sys-time-ns))
          ((s3r !i64-vec) (report "scan10kx100" (fx- t5 t4) 10000 (i64-vec-ref s3 (pg/pager-ix-scan-n)) s3))
          (t6 (sys-time-ns))
-         ((s4 !i64-vec) (if batch (update-batch-loop s3r 0 200000 n) (update-loop s3r 0 200000 n)))
+         ((s4 !i64-vec) (wb-done (if batch (update-batch-loop s3r 0 200000 n) (update-loop s3r 0 200000 n))))
          (t7 (sys-time-ns))
          ((s4r !i64-vec) (report "update200k" (fx- t7 t6) 200000 (i64-vec-ref s4 (pg/pager-ix-rows)) s4))
          (pages (i64-vec-ref s4r (pg/pager-ix-npages)))
@@ -255,12 +265,25 @@
          (rc (pg/pager-close s2r)))
     (make-bulkphases (fx- t1 t0) (fx- tc1 tc0) (fx- t3 t2) chk pages ht err rc)))
 
+;; Print one arm's summary line (phase latencies, page count, height and error register).
+(def- print-arm ((tag str) (p Phases)) -> bool !io
+  (let ((_ (print (cat tag " | load1M=" (fmt-ms (phases-load p)) " ms | get1M=" (fmt-ms (phases-get p)) " ms | scan10kx100="
+                       (fmt-ms (phases-scan p)) " ms | update200k=" (fmt-ms (phases-update p)) " ms | pages="
+                       (str (phases-pages p)) " height=" (str (phases-height p)) " err=" (str (phases-err p))))))
+    t))
+
+;; True when an arm closed cleanly, error-free, with the reference get checksum chk.
+(def- arm-ok-p ((p Phases) (chk i64)) -> bool
+  (and (fx= (phases-rc p) 0) (fx= (phases-err p) 0) (fx= (phases-getchk p) chk)))
+
 ;; Run the four 1,000,000-row phases on a fresh database in a mktemp -d directory, then the separate sorted bulk
 ;; phase on a second fresh database, and print latencies and checksums.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dir (scratch-dir))
-         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") 1000000 1000000 nil)))
-         (pb (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/dbb") 1000000 1000000 t)))
+         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") 1000000 1000000 nil nil)))
+         (pb (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/dbb") 1000000 1000000 t nil)))
+         (pw (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/dbw") 1000000 1000000 nil t)))
+         (pwb (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/dbwb") 1000000 1000000 t t)))
          (pm (if (fx= (len dir) 0) (error "mktemp -d failed") (run-mmap (cat dir "/dbm") 1000000 1000000)))
          (bp (if (fx= (len dir) 0) (error "mktemp -d failed") (run-bulk (cat dir "/bulk") 1000000 1000000)))
          (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
@@ -279,6 +302,8 @@
                   (fmt-ms (phases-update pb)) " ms | pages=" (str (phases-pages pb)) " ("
                   (str (fx/ (fx* (phases-pages pb) 4) 1024)) " MiB) height=" (str (phases-height pb)) " err="
                   (str (phases-err pb))))
+      (print-arm "AlienDB Pager write-buffered (-O2, 16 MiB pool incl. a 32,768-row write buffer, single pager-put / commit per 10,000)" pw)
+      (print-arm "AlienDB Pager write-buffered batch (-O2, 16 MiB pool incl. a 32,768-row write buffer, put-batch / update-batch per commit)" pwb)
       (print (cat "AlienDB Pager mmap (-O2, 16 MiB pool for writes, pager.db mapped read-only, put-batch / update-batch per commit) | load1M="
                   (fmt-ms (phases-load pm)) " ms | get1M=" (fmt-ms (phases-get pm)) " ms | scan10kx100=" (fmt-ms (phases-scan pm))
                   " ms | update200k=" (fmt-ms (phases-update pm)) " ms | pages=" (str (phases-pages pm)) " height="
@@ -286,9 +311,9 @@
       (if (and (fx= (phases-rc p) 0) (fx= (phases-rc pb) 0) (fx= (phases-err pb) 0) (fx= (bulkphases-rc bp) 0)
                (fx= (bulkphases-err bp) 0) (fx= (bulkphases-chk bp) (phases-getchk p))
                (fx= (phases-getchk pb) (phases-getchk p)) (fx= (phases-rc pm) 0) (fx= (phases-err pm) 0)
-               (fx= (phases-getchk pm) (phases-getchk p)))
+               (fx= (phases-getchk pm) (phases-getchk p)) (arm-ok-p pw (phases-getchk p)) (arm-ok-p pwb (phases-getchk p)))
         0
-        (let ((_ (print "FAIL: a bulk-, batch- or mmap-run get checksum differs from the scattered-load one"))) 1)))))
+        (let ((_ (print "FAIL: a bulk-, batch-, write-buffered or mmap-run get checksum differs from the scattered-load one"))) 1)))))
 
 ;; Larger-than-pool scaling run over n rows (default 2,000,000) in the same 16 MiB pool: per-phase throughput, the
 ;; dataset / pool ratio, and a leak probe (the lowest free fd before the open and after the close must match, so no
@@ -298,7 +323,7 @@
          (dir (scratch-dir))
          (fd0 (next-fd))
          (_h (print (cat "AlienDB Pager scaling: " (str n) " rows, " (str (pool-frames)) "-frame (16 MiB) pool")))
-         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") n 1000000 nil)))
+         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") n 1000000 nil nil)))
          (fd1 (next-fd))
          (_rm (sys-exec (list "rm" "-rf" "--" dir) ""))
          (pages (phases-pages p))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 58 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2496,6 +2496,60 @@ func xaBeX64CrfDemoteSelftest() any {
 		return true
 	} else {
 		panic("x64 selftest: CRF cs->r11 demotion regression")
+	}
+}
+
+// Fixture: a framed allocation-free leaf after the forward peephole folded its epilogue reloads of the never-written
+// `r12`/`r13`, behind a prologue `push-i hdr`. It saves `rbx` (reloaded), `r12`, `r13` and a scratch `rbx` copy at
+// `-56` (never read), then guard-traps to rt_err_i64_val.
+// local
+func xaBeX64StDssNhrIr(hdr any) any {
+	return []any{
+		[]any{0, "f_nhr"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, hdr},
+		[]any{12, 4, 56},
+		[]any{3, 5, -16, 3},
+		[]any{3, 5, -40, 12},
+		[]any{3, 5, -48, 13},
+		[]any{3, 5, -56, 3},
+		[]any{13, 6, 7},
+		[]any{5, "ne", 1},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+		[]any{0, 1},
+		[]any{1, 7, 6},
+		[]any{9, "rt_err_i64_val"},
+		[]any{75},
+	}
+}
+
+// Dead-slot-store elimination over xa-be-x64-st-dss-nhr-ir `hdr`: the kept-store flags of slots -40, -48 and -56.
+// local
+func xaBeX64StDssNhrKept(hdr any) any {
+	ir := xaBeX64StDssNhrIr(hdr)
+	out := xaBeX64DssFilter(ir, -8, -1000000000, xaBeX64DssScan(ir, map[any]any{}), nil)
+	return []any{
+		xaBeX64IrHasExactOpP(out, []any{3, 5, -40, 12}),
+		xaBeX64IrHasExactOpP(out, []any{3, 5, -48, 13}),
+		xaBeX64IrHasExactOpP(out, []any{3, 5, -56, 3}),
+	}
+}
+
+// Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
+// makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
+// them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+func xaBeX64DssNhrSelftest() any {
+	if (alEqual(xaBeX64StDssNhrKept(1515870806), []any{true, true, nil}) &&
+		alEqual(xaBeX64StDssNhrKept(1515870800), []any{true, nil, nil}) &&
+		alEqual(xaBeX64StDssNhrKept(1515870726), []any{nil, true, nil}) &&
+		alEqual(xaBeX64StDssNhrKept(0), []any{nil, nil, nil})) {
+		return true
+	} else {
+		panic("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
 	}
 }
 

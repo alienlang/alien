@@ -746,7 +746,9 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_map_get_sym_raw") or
             al_equal(rt_name, "rt_b_map_has_sym_raw")):
             return 2
-        elif (al_equal(rt_name, "rt_b_bytes_find_byte") or al_equal(rt_name, "rt_b_bytes_patch_u32")):
+        elif (al_equal(rt_name, "rt_b_bytes_find_byte") or
+            al_equal(rt_name, "rt_b_bytes_patch_u32") or
+            al_equal(rt_name, "rt_ffi_f64_dot_ptr_u")):
             return 3
         elif al_equal(rt_name, "rt_map_get_str_range"):
             return 4
@@ -2146,7 +2148,13 @@ def xa_be_a64_load_const_reg(op, reg, box_int_p, data_map, st):
                 return xa_be_a64_emit([sym("adr-ldr-x"), reg, lbl], st1)
             elif al_equal(kind, "f64"):
                 s = (f64_to_str(payload) if f64p(payload) else str(payload))
-                return xa_be_a64_load_const_reg([sym("imm-f"), s], reg, box_int_p, data_map, st)
+                if (al_truthy(box_int_p) and f64p(payload) and (xa_be_a64_float_special_bits(s) is None)):
+                    pair = xa_be_a64_data_quote(kind, a1, payload, nth(2, st))
+                    lbl = xa_obj_sym("xq_", head(pair), tail(pair))
+                    st1 = [nth(0, st), nth(1, st), tail(pair)]
+                    return xa_be_a64_emit([sym("adr-ldr-x"), reg, lbl], st1)
+                else:
+                    return xa_be_a64_load_const_reg([sym("imm-f"), s], reg, box_int_p, data_map, st)
             elif (al_equal(kind, "u8-vec") or al_equal(kind, "i32-vec") or al_equal(kind, "i64-vec")):
                 lp = xa_be_a64_new_data_lbl("xba_dtv_", st)
                 lbl = head(lp)

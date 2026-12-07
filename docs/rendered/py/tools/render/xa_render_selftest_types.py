@@ -3246,7 +3246,7 @@ def xar_run_self_test():
     else:
         _pf = xar_preflight_td(td)
         t0 = sys_time_ns()
-        t18c_ok = xar_st_t18c_borrows()
+        t18c_ok = xar_st_t18c_borrows(td)
         argv0 = head(sys_argv())
         self_exe = (argv0 if (stringp(argv0) and (string_find(argv0, "/", 0) >= 0)) else "/proc/self/exe")
         order = [

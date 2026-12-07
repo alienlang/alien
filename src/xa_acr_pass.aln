@@ -1001,7 +1001,8 @@
 ;; insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
 ;; Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 (def xa-acr-audit-and-rewrite-mod (lmod cmod0b bclo-refs0 preempt-p)
-  (let* ((_d0 (xa-acr-p-audit-sexp-stk (list (xa-air-mod-data lmod)) "lmod-data"))
+  (let* ((_bchk (if (null cmod0b) t (xa-borp-acr-reject cmod0b)))
+         (_d0 (xa-acr-p-audit-sexp-stk (list (xa-air-mod-data lmod)) "lmod-data"))
          (_d1 (if (null cmod0b)
                 t
                 (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmdata cmod0b)) "cmod-data")))
@@ -1238,6 +1239,7 @@
 ;; fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
 (def xa-acr-front (forms o2-p preempt-p jit-msg) (!jit !io !try)
   (let* ((cmod00 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
+         (_bchk (xa-borp-acr-reject cmod00))
          (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod00) cmod00))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))

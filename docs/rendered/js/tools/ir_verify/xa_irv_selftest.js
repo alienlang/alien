@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 81 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 82 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1282,7 +1282,11 @@ function xavAirMirPosGroup09() {
           ["xfn:q", 0n, 80n, true, [[0n, "xfn:q"], [4n, 0n, 7n], [21n]]]
         ]
       ]
-    )
+    ),
+    xavAmirPos("air-mir-pos-r86-fx-guard-spill-je", "xfn_r86p1", 2n, true, [0n, "xfn_r86p1"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 1n, 7n], [3n, 5n, -56n, 1n], [13n, 1n, 7n], [5n, "e", 1n], [7n, 9n], [0n, 1n], [2n, 0n, 5n, -56n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r86-fx-guard-spill-jne", "xfn_r86p2", 2n, true, [0n, "xfn_r86p2"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 1n, 7n], [3n, 5n, -56n, 1n], [13n, 1n, 7n], [5n, "ne", 9n], [2n, 0n, 5n, -56n], [12n, 0n, 8n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r86-setcc-zero-reuse", "xfn_r86p3", 2n, true, [0n, "xfn_r86p3"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [10n, 7n, 7n], [140n, "e", 6n], [141n, 6n], [5n, "e", 9n], [3n, 5n, -24n, 6n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r86-setcc-zero-negated", "xfn_r86p4", 2n, true, [0n, "xfn_r86p4"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [10n, 7n, 7n], [140n, "ne", 6n], [141n, 6n], [5n, "e", 1n], [7n, 9n], [0n, 1n], [3n, 5n, -24n, 6n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
   ];
 }
 
@@ -3877,7 +3881,7 @@ function xavAirNegExpectedGroup06() {
       "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     ),
     cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..206: 182"),
+    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..207: 182"),
     cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
     cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
     cons(
@@ -5198,6 +5202,45 @@ function xavAirNegExpectedGroup15() {
 }
 
 /**
+ * Expected rejection reasons of the R86 negative group 49 (a fixnum guard proves only the slot it reloads or spills, on
+ * its ZF=1 edge; a zero-extended setcc proves zero only where its condition is false).
+ */
+// local
+/** @returns {XaiStrPairList} */
+function xavAirNegExpectedGroup16() {
+  return [
+    cons(
+      "air-mir-neg-r86-fx-guard-spill-other-reg",
+      "xfn_r86n1@15: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-r86-fx-guard-spill-other-slot",
+      "xfn_r86n2@16: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-r86-fx-guard-spill-raw-slot",
+      "xfn_r86n3@15: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-r86-fx-guard-spill-polarity",
+      "xfn_r86n4@16: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-r86-setcc-zero-polarity",
+      "xfn_r86n5@14: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-r86-setcc-zero-other-reg",
+      "xfn_r86n6@12: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-r86-setcc-zero-no-movzx",
+      "xfn_r86n7@11: R1 violation: raw/uninit value live in GC-root slot"
+    )
+  ];
+}
+
+/**
  * Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
  * case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
  */
@@ -5219,7 +5262,8 @@ function xavAirNegExpected() {
       xavAirNegExpectedGroup12(),
       xavAirNegExpectedGroup13(),
       xavAirNegExpectedGroup14(),
-      xavAirNegExpectedGroup15()
+      xavAirNegExpectedGroup15(),
+      xavAirNegExpectedGroup16()
     ],
     null
   );
@@ -5480,7 +5524,7 @@ function xavStShapeErrors(rtTbls) {
 // local
 /** @returns {bigint} */
 function xavAirMirPosCount() {
-  return 117n;
+  return 121n;
 }
 
 /** First string of `xs` already in `seen` (a repeated fixture name), or nil. */

@@ -4248,6 +4248,9 @@ func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
 				alEqual(hn, "f64-vec-ref") ||
 				alEqual(hn, "f32-vec-ref") ||
 				alEqual(hn, "f64-vec-dot") ||
+				alEqual(hn, "ffi-read-f64") ||
+				alEqual(hn, "ffi-read-f32") ||
+				alEqual(hn, "ffi-f64-dot-ptr") ||
 				alEqual(hn, "f32-vec-dot") ||
 				alEqual(hn, "f32-vec-dot-at"))
 		}
@@ -4446,7 +4449,10 @@ func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) an
 // True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 // (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
 func xaAirLRccFsetP(hn any, args any, fnSigs any) any {
-	return ((alEqual(hn, "f64-vec-set") || alEqual(hn, "f32-vec-set")) &&
+	return ((alEqual(hn, "f64-vec-set") ||
+			alEqual(hn, "f32-vec-set") ||
+			alEqual(hn, "ffi-write-f64") ||
+			alEqual(hn, "ffi-write-f32")) &&
 		(!(alTruthy(xaSbHasP(hn, fnSigs)))) &&
 		pairp(args) &&
 		pairp(alTail(args)) &&

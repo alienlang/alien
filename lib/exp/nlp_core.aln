@@ -9,7 +9,7 @@
     nlp-result-iterations nlp-result-converged
     problem-parts options-tol options-iters limits-cells
     parts-n parts-meq parts-mineq parts-lo parts-hi parts-exact-first parts-exact-hess
-    eval-obj eval-grad eval-cons eval-jac eval-hess kkt-core vfinite? inf-f64 obj-scale)
+    eval-obj eval-grad eval-cons eval-jac eval-hess kkt-core vfinite? inf-f64 obj-scale cert-cap)
 
   ;; Dense budgets: variables, total constraints, and lanes of the largest packed workspace.
   (struct NlpLimits (vars int) (cons int) (cells int))
@@ -156,6 +156,24 @@
   ;; Power-of-two objective scale from the starting gradient norm: above 100 into (50, 100], below 1 into [1, 2).
   (def obj-scale ((g0 f64)) -> f64
     (cond ((f64> g0 100.0) (scale-down 1.0 g0 0)) ((and (f64> g0 0.0) (f64< g0 1.0)) (scale-up 1.0 g0 0)) (t 1.0)))
+
+  ;; Highest certificate grade a multiplier set admits (1 multiplier-scaled, 0 unscaled only, -1 none), all in user units:
+  ;; w = max_j (sum_i |J_ij| |y_i| + |zl_j| + |zu_j|), g = |grad f|_inf and gf = max(g, tol / max(1, sf)). Exact
+  ;; derivatives always admit the unscaled test; difference derivatives keep the cancellation tiers 1e6 and 1e8 of
+  ;; w / max(min(1, 1 / sf), g). A multiplier-scaled pass also needs dual and comp <= 1e-4 gf with either kind, and
+  ;; w <= 1e10 gf with exact ones: multipliers drifting along dependent rows inflate the IPOPT scale without bound (rows
+  ;; with a small Jacobian keep w small while they drift), so beyond those limits its tolerance certifies nothing about
+  ;; stationarity. A NaN or infinite w, g, dual, comp, sf or gf admits only what exact derivatives always admit.
+  (def cert-cap ((exact bool) (w f64) (g f64) (dual f64) (comp f64) (tol f64) (sf f64)) -> i64
+    (let* ((gf (maxf g (f64/ tol (maxf 1.0 sf)))) (small (and (le? dual (f64* 1.0e-4 gf)) (le? comp (f64* 1.0e-4 gf)))))
+      (cond
+        ((not (and (finite? w) (finite? g) (finite? dual) (finite? comp) (finite? sf) (finite? gf))) (if exact 0 -1))
+        (exact (if (and small (le? w (f64* 1.0e10 gf))) 1 0))
+        (t (let ((k (f64/ w (maxf (minf 1.0 (f64/ 1.0 sf)) g))))
+             (cond ((not (le? k 1.0e8)) -1) ((or (f64> k 1.0e6) (not small)) 0) (t 1)))))))
+
+  ;; a <= b; false when either is NaN.
+  (def- le? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
 
   ;; Halves the scale until s*g <= 100, at most 60 times.
   (def- scale-down ((s f64) (g f64) (k i64)) -> f64

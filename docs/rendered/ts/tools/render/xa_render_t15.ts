@@ -253,7 +253,13 @@ export function xarT15WitnessRaw(trait: unknown, patterns: unknown): string {
 
 /** Identify record type syntax before generic application handling or uniqueness erasure. */
 export function xarT15RecordP(ty: unknown): boolean {
-  return (pairp(ty) && (al_eq(head(ty), sym("record")) || al_eq(head(ty), sym("!record"))));
+  return (
+    pairp(ty) &&
+    (
+      al_eq(head(ty), sym("record")) ||
+      (al_eq(head(ty), sym("!record")) || al_eq(head(ty), sym("&record")))
+    )
+  );
 }
 
 /** Distinguish an optional field from a required field whose value can be nil. */

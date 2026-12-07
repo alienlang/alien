@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 36 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 34 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_f32_red_x64/3, xa_air_rt_w1d_bytes_routines/0]).
 
@@ -2575,50 +2575,6 @@ xa_air_rt_w1d_bytes_part_09() ->
         ]
     ].
 
-%% Alien-S expression for exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons.
-% local
-xa_air_rt_w1d_dlen8(X) ->
-    [
-        'if',
-        ['u<', X, 10000],
-        ['if', ['u<', X, 100], ['if', ['u<', X, 10], 1, 2], ['if', ['u<', X, 1000], 3, 4]],
-        ['if', ['u<', X, 1000000], ['if', ['u<', X, 100000], 5, 6], ['if', ['u<', X, 10000000], 7, 8]]
-    ].
-
-%% Alien-S statement storing exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` via SWAR8.
-% local
-xa_air_rt_w1d_put_d8(Dst, X, D) ->
-    [
-        'if',
-        ['==', D, 1],
-        [store, i8, Dst, 0, [trunc, i8, ['+', X, 48]]],
-        [
-            'let*',
-            (xa_air_rt_w1n_swar8_binds(X, sw_o) ++ [[sw_r, i64, [shr, sw_o, [shl, ['-', 8, D], 3]]]]),
-            [
-                'if',
-                ['==', D, 8],
-                [store, i64, Dst, 0, sw_r],
-                [
-                    'if',
-                    ['u>=', D, 4],
-                    [
-                        'let',
-                        [[sh4, i64, [shl, ['-', D, 4], 3]]],
-                        [store, i32, Dst, 0, [trunc, i32, sw_r]],
-                        [store, i32, Dst, ['-', D, 4], [trunc, i32, [shr, sw_r, sh4]]]
-                    ],
-                    [
-                        'let',
-                        [[sh2, i64, [shl, ['-', D, 2], 3]]],
-                        [store, i16, Dst, 0, [trunc, i16, sw_r]],
-                        [store, i16, Dst, ['-', D, 2], [trunc, i16, [shr, sw_r, sh2]]]
-                    ]
-                ]
-            ]
-        ]
-    ].
-
 %% Part 10 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
 %% `rt_w1d_strbuf_push_i64` .. `rt_b_strbuf_to_str` (4 routines), verbatim in template order.
 % local
@@ -2643,7 +2599,7 @@ xa_air_rt_w1d_bytes_part_10() ->
                     ['u<', m, 100000000],
                     [
                         'let*',
-                        [[d, i64, xa_air_rt_w1d_dlen8(m)], [count, i64, ['+', d, neg]]],
+                        [[d, i64, xa_air_rt_w1n_dlen8(m)], [count, i64, ['+', d, neg]]],
                         [
                             'let-mv',
                             [[out, val], [n, i64]],
@@ -2652,7 +2608,7 @@ xa_air_rt_w1d_bytes_part_10() ->
                                 'let',
                                 [[p, ptr, ['i64->ptr', ['val->i64', out]]]],
                                 ['if', ['!=', neg, 0], [store, i8, p, ['+', n, 19], [trunc, i8, 45]]],
-                                xa_air_rt_w1d_put_d8(['ptr+', p, ['+', ['+', n, 19], neg]], m, d),
+                                xa_air_rt_w1n_put_d8(['ptr+', p, ['+', ['+', n, 19], neg]], m, d),
                                 [store, i64, p, 3, ['+', n, count]],
                                 [ret, out]
                             ]
@@ -2666,7 +2622,7 @@ xa_air_rt_w1d_bytes_part_10() ->
                             [
                                 [hi, i64, [shr, [umulh, m, -6067343680855748867], 26]],
                                 [lo, i64, ['-', m, ['*', hi, 100000000]]],
-                                [hd, i64, xa_air_rt_w1d_dlen8(hi)],
+                                [hd, i64, xa_air_rt_w1n_dlen8(hi)],
                                 [count, i64, ['+', ['+', hd, 8], neg]]
                             ],
                             [
@@ -2680,7 +2636,7 @@ xa_air_rt_w1d_bytes_part_10() ->
                                         [dp, ptr, ['ptr+', ['i64->ptr', ['val->i64', out]], ['+', ['+', n, 19], neg]]]
                                     ],
                                     ['if', ['!=', neg, 0], [store, i8, p, ['+', n, 19], [trunc, i8, 45]]],
-                                    xa_air_rt_w1d_put_d8(dp, hi, hd),
+                                    xa_air_rt_w1n_put_d8(dp, hi, hd),
                                     ['let*', xa_air_rt_w1n_swar8_binds(lo, dw_lo), [store, i64, dp, hd, dw_lo]],
                                     [store, i64, p, 3, ['+', n, count]],
                                     [ret, out]
@@ -2708,7 +2664,7 @@ xa_air_rt_w1d_bytes_part_10() ->
                                         [dp, ptr, ['ptr+', ['i64->ptr', ['val->i64', out]], ['+', ['+', n, 19], neg]]]
                                     ],
                                     ['if', ['!=', neg, 0], [store, i8, p, ['+', n, 19], [trunc, i8, 45]]],
-                                    xa_air_rt_w1d_put_d8(dp, top, td),
+                                    xa_air_rt_w1n_put_d8(dp, top, td),
                                     ['let*', xa_air_rt_w1n_swar8_binds(mid, dw_mid), [store, i64, dp, td, dw_mid]],
                                     ['let*', xa_air_rt_w1n_swar8_binds(lo, dw_lo), [store, i64, dp, ['+', td, 8], dw_lo]],
                                     [store, i64, p, 3, ['+', n, count]],
@@ -2794,10 +2750,10 @@ xa_air_rt_w1d_bytes_part_10() ->
                             ['u<', m, 100000000],
                             [
                                 'let*',
-                                [[d, i64, xa_air_rt_w1d_dlen8(m)], [count, i64, ['+', d, neg]]],
+                                [[d, i64, xa_air_rt_w1n_dlen8(m)], [count, i64, ['+', d, neg]]],
                                 ['if', ['u>', ['+', n, count], cap], [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]],
                                 ['if', ['!=', neg, 0], [store, i8, p, ['+', n, 19], [trunc, i8, 45]]],
-                                xa_air_rt_w1d_put_d8(['ptr+', p, ['+', ['+', n, 19], neg]], m, d),
+                                xa_air_rt_w1n_put_d8(['ptr+', p, ['+', ['+', n, 19], neg]], m, d),
                                 [store, i64, p, 3, ['+', n, count]],
                                 [ret, sb]
                             ],
@@ -2809,7 +2765,7 @@ xa_air_rt_w1d_bytes_part_10() ->
                                     [
                                         [hi, i64, [shr, [umulh, m, -6067343680855748867], 26]],
                                         [lo, i64, ['-', m, ['*', hi, 100000000]]],
-                                        [hd, i64, xa_air_rt_w1d_dlen8(hi)],
+                                        [hd, i64, xa_air_rt_w1n_dlen8(hi)],
                                         [count, i64, ['+', ['+', hd, 8], neg]]
                                     ],
                                     ['if', ['u>', ['+', n, count], cap], [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]],
@@ -2817,7 +2773,7 @@ xa_air_rt_w1d_bytes_part_10() ->
                                         'let',
                                         [[dp, ptr, ['ptr+', p, ['+', ['+', n, 19], neg]]]],
                                         ['if', ['!=', neg, 0], [store, i8, p, ['+', n, 19], [trunc, i8, 45]]],
-                                        xa_air_rt_w1d_put_d8(dp, hi, hd),
+                                        xa_air_rt_w1n_put_d8(dp, hi, hd),
                                         ['let*', xa_air_rt_w1n_swar8_binds(lo, dw_lo), [store, i64, dp, hd, dw_lo]],
                                         [store, i64, p, 3, ['+', n, count]],
                                         [ret, sb]

@@ -142,7 +142,7 @@
       "(def- wait-fds-settled ((target i64) (tries i64)) -> i64 (!fs-ro !actors)\n"
       "  (let ((n (open-fd-count)))\n"
       "    (if (or (fx<= n target) (fx<= tries 0)) n (progn (recv-timeout 20) (wait-fds-settled target (fx- tries 1))))))\n"
-      "(def- (ok-handler v w) ((req (map sym v))) -> (map sym w) !actors\n"
+      "(def- ok-handler ((req http/HttpReq)) -> http/HttpResp !actors\n"
       "  (if (equal (get req ':path) \"/slow\") (progn (recv-timeout 160) (http/acr-http-text 200 \"slow\")) (http/acr-http-text 200 \"ok\")))\n"
       "(def- burst-worker ((pool (pid http/HttpPoolCmd)) (port i64) (n i64) (me (pid i64)) (ok i64)) -> bool (!io !actors)\n"
       "  (if (fx<= n 0)\n"
@@ -222,7 +222,7 @@
       "(def- wait-fds-settled ((target i64) (tries i64)) -> i64 (!fs-ro !actors)\n"
       "  (let ((n (open-fd-count)))\n"
       "    (if (or (fx<= n target) (fx<= tries 0)) n (progn (recv-timeout 20) (wait-fds-settled target (fx- tries 1))))))\n"
-      "(def- (ok-handler v w) ((req (map sym v))) -> (map sym w) !actors\n"
+      "(def- ok-handler ((req http/HttpReq)) -> http/HttpResp !actors\n"
       "  (if (equal (get req ':path) \"/slow\") (progn (recv-timeout 60) (http/acr-http-text 200 \"s\")) (http/acr-http-text 200 \"ok\")))\n"
       "(def- raw-checkout ((pool (pid http/HttpPoolCmd)) (key str) (ttl-ms i64)) -> (pair i64 (? i64)) (!io !actors)\n"
       "  (let* ((nonce (net/acr-monotonic-ns))\n"
@@ -296,7 +296,7 @@
 (def- prepare-pool-leak-lib! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
   (let* ((ldir (sh/path-join tmpdir "pool_lib"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" ldir) ""))
-         (_cp (sh/exec-cmd (list "sh" "-c" "cp lib/acr_*.aln \"\$1\"" "--" ldir) ""))
+         (_cp (sh/exec-cmd (list "sh" "-c" "cp -R lib/. \"\$1\"" "--" ldir) ""))
          (src (read-file "lib/acr_http.aln"))
          (needle "          HttpPoolCmd\n")
          (repl (cat "          HttpPoolCmd\n"

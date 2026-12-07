@@ -1060,7 +1060,9 @@ function xaAirM4bInlineThinCands(names, funs, counts, utbl, privs, acc) {
         : null
     );
     return xaAirM4bInlineThinCands(tail(names), funs, counts, utbl, privs, (
-      (al_truthy(cost) && (nth(1n, cost) === 0n) && (head(cost) <= 16n))
+      (al_truthy(cost) &&
+        (nth(1n, cost) === 0n) &&
+        (head(cost) <= (al_truthy(xaSbHasP(name, privs)) ? 28n : 16n)))
         ? mapPut(acc, name, (al_truthy(xaSbHasP(name, privs)) ? 0n : -1n))
         : acc
     ));
@@ -1326,15 +1328,15 @@ function xaAirM4bInlinePlanDuals(names, sigs, acc) {
 }
 
 /**
- * Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
- * or a wrapper forwarding to its module's private kernel).
+ * Thin AIR budget: a normalized private `def-` inlinee of at most 20 instructions over at most 10 blocks (or an
+ * exported cross-module thin callee of at most 8 instructions over at most 8 blocks).
  */
 // local
-function xaAirM4bThinFitsP(fn) {
+function xaAirM4bThinFitsP(fn, privP) {
   const blocks = xaAirFnBlocks(fn);
   return (
-    al_bool((al_len(blocks) <= 8n)) &&
-    al_bool((xaAirOptHInlineCountInstsBlks(blocks, 0n, al_len(blocks), 0n) <= 8n))
+    al_bool((al_len(blocks) <= (al_truthy(privP) ? 10n : 8n))) &&
+    al_bool((xaAirOptHInlineCountInstsBlks(blocks, 0n, al_len(blocks), 0n) <= (al_truthy(privP) ? 20n : 8n)))
   );
 }
 
@@ -1349,8 +1351,9 @@ function xaAirM4bInlineThinSplit(names, cands, plan, acc, thin) {
   } else {
     const nm = head(names);
     const fn = (cands.get(nm) ?? null);
-    const tp = xaAirM4bThinFitsP(fn);
-    return xaAirM4bInlineThinSplit(tail(names), cands, plan, ((al_truthy(tp) || ((plan.get(nm) ?? null) > 0n)) ? mapPut(acc, nm, fn) : acc), (al_truthy(tp) ? mapPut(thin, nm, true) : thin));
+    const pv = (plan.get(nm) ?? null);
+    const tp = xaAirM4bThinFitsP(fn, (numberp(pv) && al_bool((pv >= 0n))));
+    return xaAirM4bInlineThinSplit(tail(names), cands, plan, ((al_truthy(tp) || (numberp(pv) && (pv > 0n))) ? mapPut(acc, nm, fn) : acc), (al_truthy(tp) ? mapPut(thin, nm, true) : thin));
   }
 }
 
@@ -1366,24 +1369,22 @@ function xaAirM4bInlineSubMap(names, m, keep, acc) {
   }
 }
 
-/**
- * Collapse thin-to-thin chains (an exported wrapper forwarding to a thin kernel) once, keeping an expanded body only
- * while it stays within twice the thin budget (16 instructions over 12 blocks), so a call site inlines the whole chain
- * in one pass.
- */
+/** Collapse thin-to-thin chains once, keeping an expanded body within the private (28/14) or exported (16/12) cap. */
 // local
-function xaAirM4bInlineThinChain(names, cands, thin, tcands, acc) {
+function xaAirM4bInlineThinChain(names, cands, thin, tcands, plan, acc) {
   if ((names === null)) {
     return acc;
   } else {
     const nm = head(names);
     const fn = (cands.get(nm) ?? null);
+    const pv = (plan.get(nm) ?? null);
+    const privP = (numberp(pv) && al_bool((pv >= 0n)));
     const nf = (thin.has(nm) ? head(xaAirM4bInlineAirFns([fn], tcands, thin, null)) : fn);
     const nbs = xaAirFnBlocks(nf);
-    return xaAirM4bInlineThinChain(tail(names), cands, thin, tcands, mapPut(acc, nm, (
+    return xaAirM4bInlineThinChain(tail(names), cands, thin, tcands, plan, mapPut(acc, nm, (
       ((!(al_eq(nf, fn))) &&
-        (al_len(nbs) <= 12n) &&
-        (xaAirOptHInlineCountInstsBlks(nbs, 0n, al_len(nbs), 0n) <= 16n))
+        (al_len(nbs) <= (al_truthy(privP) ? 14n : 12n)) &&
+        (xaAirOptHInlineCountInstsBlks(nbs, 0n, al_len(nbs), 0n) <= (al_truthy(privP) ? 28n : 16n)))
         ? nf
         : fn
     )));
@@ -1403,7 +1404,7 @@ function xaAirM4bInlineFinalCands(cands0, plan) {
     return ct;
   } else {
     return cons(
-      xaAirM4bInlineThinChain(mapKeys(cands), cands, thin, xaAirM4bInlineSubMap(mapKeys(cands), cands, thin, new Map()), new Map()),
+      xaAirM4bInlineThinChain(mapKeys(cands), cands, thin, xaAirM4bInlineSubMap(mapKeys(cands), cands, thin, new Map()), plan, new Map()),
       thin
     );
   }

@@ -188,17 +188,12 @@
 
   ;; Returns the qubit count of a Statevector.
   (def qsv-num-qubits ((s Statevector)) -> int (statevector-n-qubits s))
-
   ;; Returns the Hilbert-space dimension 2^n of a Statevector (0 if malformed or forged).
-  (def (qsv-dim a) ((raw a)) -> int
-    (if (qsv-valid? raw) (fxshl 1 (to-fx (statevector-n-qubits (narrow raw)))) 0))
-
+  (def (qsv-dim a) ((raw a)) -> int (if (qsv-valid? raw) (fxshl 1 (to-fx (statevector-n-qubits (narrow raw)))) 0))
   ;; Returns the real amplitude plane of a Statevector.
   (def qsv-re ((s Statevector)) -> f64-vec (statevector-re s))
-
   ;; Returns the imaginary amplitude plane of a Statevector.
   (def qsv-im ((s Statevector)) -> f64-vec (statevector-im s))
-
   ;; Returns the attached QuantumLimits policy of a Statevector.
   (def qsv-limits ((s Statevector)) -> QuantumLimits (statevector-limits s))
 
@@ -367,27 +362,43 @@
     (cons (copy-span! buf 0 (f64-vec-make dim 0.0) 0 0 dim)
           (copy-span! buf dim (f64-vec-make dim 0.0) 0 0 dim)))
 
-  ;; 2x two-latch check-free Hadamard loop on [i0..end) paired with i0 + s0 (zero xmm spills!).
-  (def- h-inner! ((v !f64-vec) (i0 i64) (end i64) (s0 i64) (s1 i64) (c f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i0 2) end)
-       (let* ((i1 (fx+ i0 1)) (j0 (fx+ i0 s0)) (j1 (fx+ i0 s1))
-              (a0 (f64-vec-ref v i0)) (b0 (f64-vec-ref v j0))
-              (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1)))
-         (h-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i0 (f64* (f64+ a0 b0) c))
-                                                         j0 (f64* (f64- a0 b0) c))
-                                             i1 (f64* (f64+ a1 b1) c))
-                                j1 (f64* (f64- a1 b1) c))
-                   (fx+ i0 2) end s0 s1 c)))
-      ((fx< i0 end)
-       (let* ((i1 (fx+ i0 s0)) (a (f64-vec-ref v i0)) (b (f64-vec-ref v i1)))
-         (h-inner! (f64-vec-set (f64-vec-set v i0 (f64* (f64+ a b) c)) i1 (f64* (f64- a b) c))
-                   (fx+ i0 1) end s0 s1 c)))
-      (t v)))
+  ;; Body macro for 4x check-free Hadamard with literal stride s and step (no root def- expansion).
+  (defmacro h-4x-body (fn-name s-expr step-lit)
+    `(cond
+       ((fx<= (fx+ i0 4) end)
+        (let* ((i1 (fx+ i0 1)) (i2 (fx+ i0 2)) (i3 (fx+ i0 3))
+               (j0 (fx+ i0 ,s-expr)) (j1 (fx+ j0 1)) (j2 (fx+ j0 2)) (j3 (fx+ j0 3))
+               (a0 (f64-vec-ref v i0)) (b0 (f64-vec-ref v j0)) (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1))
+               (a2 (f64-vec-ref v i2)) (b2 (f64-vec-ref v j2)) (a3 (f64-vec-ref v i3)) (b3 (f64-vec-ref v j3))
+               ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i0 (f64* (f64+ a0 b0) c))
+                                                                    j0 (f64* (f64- a0 b0) c))
+                                                        i1 (f64* (f64+ a1 b1) c)) j1 (f64* (f64- a1 b1) c))))
+          (,fn-name (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v1 i2 (f64* (f64+ a2 b2) c))
+                                                           j2 (f64* (f64- a2 b2) c))
+                                              i3 (f64* (f64+ a3 b3) c)) j3 (f64* (f64- a3 b3) c))
+                    (fx+ i0 ,step-lit) end ,@(if (symbolp s-expr) (list s-expr) nil) c)))
+       ((fx< i0 end)
+        (let* ((i1 (fx+ i0 ,s-expr)) (a (f64-vec-ref v i0)) (b (f64-vec-ref v i1)))
+          (,fn-name (f64-vec-set (f64-vec-set v i0 (f64* (f64+ a b) c)) i1 (f64* (f64- a b) c))
+                    (fx+ i0 ,(if (fx= step-lit 4) 1 step-lit)) end ,@(if (symbolp s-expr) (list s-expr) nil) c)))
+       (t v)))
+
+  ;; 4x two-latch check-free Hadamard loop on [i0..end) paired with i0 + s0 (4 int params -> zero spills!).
+  (def- h-inner! ((v !f64-vec) (i0 i64) (end i64) (s0 i64) (c f64)) -> !f64-vec (h-4x-body h-inner! s0 4))
+
+  ;; Single-pass check-free Hadamard for s=4 (step 8 -> 1 call across whole buffer!).
+  (def- h-q2! ((v !f64-vec) (i0 i64) (end i64) (c f64)) -> !f64-vec (h-4x-body h-q2! 4 8))
+
+  ;; Single-pass check-free Hadamard for s=8 (step 16 -> 2 calls across whole buffer!).
+  (def- h-q3! ((v !f64-vec) (i0 i64) (end i64) (c f64)) -> !f64-vec (h-4x-body h-q3! 8 16))
 
   ;; Applies Hadamard on stride s across both re and im halves of buf[0..2*dim).
   (def- h-buf! ((v !f64-vec) (base i64) (end i64) (s i64) (step i64) (c f64)) -> !f64-vec
-    (if (fx>= base end) v (h-buf! (h-inner! v base (fx+ base s) s (fx+ s 1) c) (fx+ base step) end s step c)))
+    (cond
+      ((fx= s 4) (h-q2! v base end c))
+      ((fx= s 8) (h-q3! (h-q3! v base end c) (fx+ base 4) end c))
+      ((fx>= base end) v)
+      (t (h-buf! (h-inner! v base (fx+ base s) s c) (fx+ base step) end s step c))))
 
   ;; Single-pass 2-pair two-latch check-free Hadamard for qubit 0 (s=1, zero xmm spills).
   (def- h-q0! ((v !f64-vec) (i i64) (end i64) (c f64)) -> !f64-vec
@@ -415,77 +426,68 @@
          (h-q1! (f64-vec-set (f64-vec-set v i (f64* (f64+ a b) c)) i2 (f64* (f64- a b) c)) (fx+ i 4) end c)))
       (t v)))
 
-  ;; 2x two-latch check-free swap loop on [i0..end) paired with i0 + d0 (zero spills!).
-  (def- x-inner! ((v !f64-vec) (i0 i64) (end i64) (d0 i64) (d1 i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i0 2) end)
-       (let* ((i1 (fx+ i0 1)) (j0 (fx+ i0 d0)) (j1 (fx+ i0 d1))
-              (a0 (f64-vec-ref v i0)) (b0 (f64-vec-ref v j0))
-              (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1)))
-         (x-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i0 b0) j0 a0) i1 b1) j1 a1)
-                   (fx+ i0 2) end d0 d1)))
-      ((fx< i0 end)
-       (let* ((i1 (fx+ i0 d0)) (a (f64-vec-ref v i0)) (b (f64-vec-ref v i1)))
-         (x-inner! (f64-vec-set (f64-vec-set v i0 b) i1 a) (fx+ i0 1) end d0 d1)))
-      (t v)))
+  ;; Body macro for 4x check-free swap loop with literal step (4 int params -> zero spills, no root def-!).
+  (defmacro x-4x-body (fn-name step-lit)
+    `(cond
+       ((fx<= (fx+ i 4) end)
+        (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+               (j0 (fx+ i d0)) (j1 (fx+ j0 1)) (j2 (fx+ j0 2)) (j3 (fx+ j0 3))
+               (a0 (f64-vec-ref v i)) (b0 (f64-vec-ref v j0)) (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1))
+               (a2 (f64-vec-ref v i2)) (b2 (f64-vec-ref v j2)) (a3 (f64-vec-ref v i3)) (b3 (f64-vec-ref v j3))
+               ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i b0) j0 a0) i1 b1) j1 a1)))
+          (,fn-name (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v1 i2 b2) j2 a2) i3 b3) j3 a3)
+                    (fx+ i ,step-lit) end d0)))
+       ((fx< i end)
+        (let* ((j (fx+ i d0)) (a (f64-vec-ref v i)) (b (f64-vec-ref v j)))
+          (,fn-name (f64-vec-set (f64-vec-set v i b) j a) (fx+ i ,(if (fx= step-lit 4) 1 step-lit)) end d0)))
+       (t v)))
+
+  ;; 4x two-latch check-free swap loop on [i..end) paired with i + d0 (4 int params -> zero spills!).
+  (def- x-inner! ((v !f64-vec) (i i64) (end i64) (d0 i64)) -> !f64-vec (x-4x-body x-inner! 4))
 
   ;; Flat stride-2 swap loop (2 stores -> BCE!) for slo=1 (bit 0).
   (def- x-s1! ((v !f64-vec) (i i64) (end i64) (delta i64)) -> !f64-vec
-    (if (fx>= i end)
-      v
+    (if (fx>= i end) v
       (let* ((j (fx+ i delta)) (a (f64-vec-ref v i)) (b (f64-vec-ref v j)))
         (x-s1! (f64-vec-set (f64-vec-set v i b) j a) (fx+ i 2) end delta))))
 
-  ;; Single-pass two-latch check-free stride-4 swap loop for slo=2 (bit 1, 2 pairs per iter).
-  (def- x-s2! ((v !f64-vec) (i i64) (end i64) (d0 i64) (d1 i64)) -> !f64-vec
+  ;; Single-pass two-latch check-free stride-4 swap loop for slo=2 (4 int params -> zero spills!).
+  (def- x-s2! ((v !f64-vec) (i i64) (end i64) (d0 i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 2) end)
-       (let* ((i1 (fx+ i 1)) (j0 (fx+ i d0)) (j1 (fx+ i d1))
-              (a0 (f64-vec-ref v i)) (b0 (f64-vec-ref v j0))
-              (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1)))
-         (x-s2! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i b0) j0 a0) i1 b1) j1 a1)
-                (fx+ i 4) end d0 d1)))
+       (let* ((i1 (fx+ i 1)) (j0 (fx+ i d0)) (j1 (fx+ j0 1))
+              (a0 (f64-vec-ref v i)) (b0 (f64-vec-ref v j0)) (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1)))
+         (x-s2! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i b0) j0 a0) i1 b1) j1 a1) (fx+ i 4) end d0)))
       ((fx< i end)
        (let* ((j (fx+ i d0)) (a (f64-vec-ref v i)) (b (f64-vec-ref v j)))
-         (x-s2! (f64-vec-set (f64-vec-set v i b) j a) (fx+ i 4) end d0 d1)))
+         (x-s2! (f64-vec-set (f64-vec-set v i b) j a) (fx+ i 4) end d0)))
       (t v)))
 
-  ;; Single-pass two-latch check-free stride-8 swap loop for slo=4 (bit 2, 4 pairs per iter).
-  (def- x-s4! ((v !f64-vec) (i i64) (end i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-              (j0 (fx+ i d0)) (j1 (fx+ i d1)) (j2 (fx+ i d2)) (j3 (fx+ i d3))
-              (a0 (f64-vec-ref v i)) (b0 (f64-vec-ref v j0)) (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1))
-              (a2 (f64-vec-ref v i2)) (b2 (f64-vec-ref v j2)) (a3 (f64-vec-ref v i3)) (b3 (f64-vec-ref v j3))
-              ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i b0) j0 a0) i1 b1) j1 a1)))
-         (x-s4! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v1 i2 b2) j2 a2) i3 b3) j3 a3)
-                (fx+ i 8) end d0 d1 d2 d3)))
-      ((fx< i end)
-       (let* ((j (fx+ i d0)) (a (f64-vec-ref v i)) (b (f64-vec-ref v j)))
-         (x-s4! (f64-vec-set (f64-vec-set v i b) j a) (fx+ i 8) end d0 d1 d2 d3)))
-      (t v)))
+  ;; Single-pass two-latch check-free stride-8 swap loop for slo=4 (4 int params -> zero spills!).
+  (def- x-s4! ((v !f64-vec) (i i64) (end i64) (d0 i64)) -> !f64-vec (x-4x-body x-s4! 8))
 
-  ;; Single-pair stride-4/8 swaps (2 stores -> BCE!) for CNOT with shi=2,4.
+  ;; Two-latch check-free stride-16 swap loop for slo=8 (4 int params -> 2 calls instead of 16,384!).
+  (def- x-s8! ((v !f64-vec) (i i64) (end i64) (d0 i64)) -> !f64-vec (x-4x-body x-s8! 16))
+
+  ;; Single-pair stride-4 swap (2 stores -> BCE!) for CNOT with shi=2.
   (def- x-step4! ((v !f64-vec) (i i64) (end i64) (delta i64)) -> !f64-vec
-    (if (fx>= i end) v
-      (let* ((j (fx+ i delta)) (a (f64-vec-ref v i)) (b (f64-vec-ref v j)))
-        (x-step4! (f64-vec-set (f64-vec-set v i b) j a) (fx+ i 4) end delta))))
+    (if (fx>= i end) v (let* ((j (fx+ i delta)) (a (f64-vec-ref v i)) (b (f64-vec-ref v j)))
+                         (x-step4! (f64-vec-set (f64-vec-set v i b) j a) (fx+ i 4) end delta))))
 
   ;; Single-pair stride-8 swap (2 stores -> BCE!) for CNOT with shi=4.
   (def- x-step8! ((v !f64-vec) (i i64) (end i64) (delta i64)) -> !f64-vec
-    (if (fx>= i end) v
-      (let* ((j (fx+ i delta)) (a (f64-vec-ref v i)) (b (f64-vec-ref v j)))
-        (x-step8! (f64-vec-set (f64-vec-set v i b) j a) (fx+ i 8) end delta))))
+    (if (fx>= i end) v (let* ((j (fx+ i delta)) (a (f64-vec-ref v i)) (b (f64-vec-ref v j)))
+                         (x-step8! (f64-vec-set (f64-vec-set v i b) j a) (fx+ i 8) end delta))))
 
-  ;; Applies Pauli-X swap across both re and im halves of buf[0..2*dim) using single-pass check-free traces.
+  ;; Applies Pauli-X swap across both re and im halves of buf[0..2*dim) using zero-spill 4x check-free traces.
   (def- x-buf! ((v !f64-vec) (base i64) (end i64) (s i64) (step i64)) -> !f64-vec
     (cond
       ((fx= s 1) (x-s1! v base end 1))
-      ((fx= s 2) (x-s2! v base end 2 3))
-      ((fx= s 4) (x-s4! v base end 4 5 6 7))
+      ((fx= s 2) (x-s2! v base end 2))
+      ((fx= s 4) (x-s4! v base end 4))
+      ((fx= s 8) (x-s8! (x-s8! v base end 8) (fx+ base 4) end 8))
       ((fx>= base end) v)
-      (t (x-buf! (x-inner! v base (fx+ base s) s (fx+ s 1)) (fx+ base step) end s step))))
+      (t (x-buf! (x-inner! v base (fx+ base s) s) (fx+ base step) end s step))))
 
   ;; Inner negation loop on [i..end) (1 store -> SSE2 SIMD!).
   (def- neg-inner! ((v !f64-vec) (i i64) (end i64)) -> !f64-vec
@@ -495,24 +497,36 @@
   (def- z-buf! ((v !f64-vec) (base i64) (end i64) (s i64) (step i64)) -> !f64-vec
     (if (fx>= base end) v (z-buf! (neg-inner! v (fx+ base s) (fx+ base step)) (fx+ base step) end s step)))
 
-  ;; 2x two-latch check-free Ry rotation on [i0..end) paired with i0 + s0 (zero xmm spills!).
-  (def- ry-inner! ((v !f64-vec) (i0 i64) (end i64) (s0 i64) (s1 i64) (c f64) (sn f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i0 2) end)
-       (let* ((i1 (fx+ i0 1)) (j0 (fx+ i0 s0)) (j1 (fx+ i0 s1))
-              (a0 (f64-vec-ref v i0)) (b0 (f64-vec-ref v j0))
-              (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1)))
-         (ry-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i0 (f64- (f64* c a0) (f64* sn b0)))
-                                                          j0 (f64+ (f64* sn a0) (f64* c b0)))
-                                              i1 (f64- (f64* c a1) (f64* sn b1)))
-                                 j1 (f64+ (f64* sn a1) (f64* c b1)))
-                    (fx+ i0 2) end s0 s1 c sn)))
-      ((fx< i0 end)
-       (let* ((i1 (fx+ i0 s0)) (a (f64-vec-ref v i0)) (b (f64-vec-ref v i1)))
-         (ry-inner! (f64-vec-set (f64-vec-set v i0 (f64- (f64* c a) (f64* sn b)))
-                                 i1 (f64+ (f64* sn a) (f64* c b)))
-                    (fx+ i0 1) end s0 s1 c sn)))
-      (t v)))
+  ;; Body macro for 4x check-free Ry rotation with literal stride s and step (no root def-!).
+  (defmacro ry-4x-body (fn-name s-expr step-lit)
+    `(cond
+       ((fx<= (fx+ i0 4) end)
+        (let* ((i1 (fx+ i0 1)) (i2 (fx+ i0 2)) (i3 (fx+ i0 3))
+               (j0 (fx+ i0 ,s-expr)) (j1 (fx+ j0 1)) (j2 (fx+ j0 2)) (j3 (fx+ j0 3))
+               (a0 (f64-vec-ref v i0)) (b0 (f64-vec-ref v j0)) (a1 (f64-vec-ref v i1)) (b1 (f64-vec-ref v j1))
+               (a2 (f64-vec-ref v i2)) (b2 (f64-vec-ref v j2)) (a3 (f64-vec-ref v i3)) (b3 (f64-vec-ref v j3))
+               ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i0 (f64- (f64* c a0) (f64* sn b0)))
+                                                                    j0 (f64+ (f64* sn a0) (f64* c b0)))
+                                                        i1 (f64- (f64* c a1) (f64* sn b1)))
+                                           j1 (f64+ (f64* sn a1) (f64* c b1)))))
+          (,fn-name (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v1 i2 (f64- (f64* c a2) (f64* sn b2)))
+                                                           j2 (f64+ (f64* sn a2) (f64* c b2)))
+                                              i3 (f64- (f64* c a3) (f64* sn b3))) j3 (f64+ (f64* sn a3) (f64* c b3)))
+                    (fx+ i0 ,step-lit) end ,@(if (symbolp s-expr) (list s-expr) nil) c sn)))
+       ((fx< i0 end)
+        (let* ((i1 (fx+ i0 ,s-expr)) (a (f64-vec-ref v i0)) (b (f64-vec-ref v i1)))
+          (,fn-name (f64-vec-set (f64-vec-set v i0 (f64- (f64* c a) (f64* sn b))) i1 (f64+ (f64* sn a) (f64* c b)))
+                    (fx+ i0 ,(if (fx= step-lit 4) 1 step-lit)) end ,@(if (symbolp s-expr) (list s-expr) nil) c sn)))
+       (t v)))
+
+  ;; 4x two-latch check-free Ry rotation on [i0..end) paired with i0 + s0 (4 int params -> zero spills!).
+  (def- ry-inner! ((v !f64-vec) (i0 i64) (end i64) (s0 i64) (c f64) (sn f64)) -> !f64-vec (ry-4x-body ry-inner! s0 4))
+
+  ;; Single-pass check-free Ry for s=4 (step 8 -> 1 call across whole buffer!).
+  (def- ry-s4! ((v !f64-vec) (i0 i64) (end i64) (c f64) (sn f64)) -> !f64-vec (ry-4x-body ry-s4! 4 8))
+
+  ;; Single-pass check-free Ry for s=8 (step 16 -> 2 calls across whole buffer!).
+  (def- ry-s8! ((v !f64-vec) (i0 i64) (end i64) (c f64) (sn f64)) -> !f64-vec (ry-4x-body ry-s8! 8 16))
 
   ;; Single-pass 2-pair two-latch check-free Ry loop for qubit 0 (s=1, zero xmm spills).
   (def- ry-s1! ((v !f64-vec) (i i64) (end i64) (c f64) (sn f64)) -> !f64-vec
@@ -546,84 +560,81 @@
                               i2 (f64+ (f64* sn a) (f64* c b))) (fx+ i 4) end c sn)))
       (t v)))
 
-  ;; Applies Ry(theta) across both re and im halves of buf[0..2*dim) using zero-spill 2x check-free traces.
+  ;; Applies Ry(theta) across both re and im halves of buf[0..2*dim) using zero-spill 4x check-free traces.
   (def- ry-buf! ((v !f64-vec) (base i64) (end i64) (s i64) (step i64) (c f64) (sn f64)) -> !f64-vec
     (cond
       ((fx= s 1) (ry-s1! v base end c sn))
       ((fx= s 2) (ry-s2! v base end c sn))
+      ((fx= s 4) (ry-s4! v base end c sn))
+      ((fx= s 8) (ry-s8! (ry-s8! v base end c sn) (fx+ base 4) end c sn))
       ((fx>= base end) v)
-      (t (ry-buf! (ry-inner! v base (fx+ base s) s (fx+ s 1) c sn) (fx+ base step) end s step c sn))))
+      (t (ry-buf! (ry-inner! v base (fx+ base s) s c sn) (fx+ base step) end s step c sn))))
 
-  ;; 2x two-latch check-free complex phase rotation (re[i], im[i]) *= (c + i*sn) (zero xmm spills!).
-  (def- rot1-inner! ((buf !f64-vec) (i i64) (end i64) (d0 i64) (d1 i64) (c f64) (sn f64)) -> !f64-vec
+  ;; Body macro for 4x check-free complex phase rotation with literal step (4 int params -> zero spills!).
+  (defmacro rot1-4x-body (fn-name step-lit)
+    `(cond
+       ((fx<= (fx+ i 4) end)
+        (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+               (j0 (fx+ i d0)) (j1 (fx+ j0 1)) (j2 (fx+ j0 2)) (j3 (fx+ j0 3))
+               (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0)) (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1))
+               (r2 (f64-vec-ref buf i2)) (x2 (f64-vec-ref buf j2)) (r3 (f64-vec-ref buf i3)) (x3 (f64-vec-ref buf j3))
+               ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
+                                                                    j0 (f64+ (f64* sn r0) (f64* c x0)))
+                                                        i1 (f64- (f64* c r1) (f64* sn x1)))
+                                           j1 (f64+ (f64* sn r1) (f64* c x1)))))
+          (,fn-name (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b1 i2 (f64- (f64* c r2) (f64* sn x2)))
+                                                           j2 (f64+ (f64* sn r2) (f64* c x2)))
+                                              i3 (f64- (f64* c r3) (f64* sn x3))) j3 (f64+ (f64* sn r3) (f64* c x3)))
+                    (fx+ i ,step-lit) end d0 c sn)))
+       ((fx< i end)
+        (let* ((j (fx+ i d0)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j)))
+          (,fn-name (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0))) j (f64+ (f64* sn r0) (f64* c x0)))
+                    (fx+ i ,(if (fx= step-lit 4) 1 step-lit)) end d0 c sn)))
+       (t buf)))
+
+  ;; 4x two-latch check-free complex phase rotation (re[i], im[i]) *= (c + i*sn) (4 int params -> zero spills!).
+  (def- rot1-inner! ((buf !f64-vec) (i i64) (end i64) (d0 i64) (c f64) (sn f64)) -> !f64-vec
+    (rot1-4x-body rot1-inner! 4))
+
+  ;; Single-pass 2-pair two-latch check-free stride-2 phase rotation for slo=1 (bit 0).
+  (def- rot1-s1! ((buf !f64-vec) (i i64) (end i64) (dim i64) (c f64) (sn f64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ i 2) end)
-       (let* ((i1 (fx+ i 1)) (j0 (fx+ i d0)) (j1 (fx+ i d1))
-              (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0))
-              (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1)))
-         (rot1-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
-                                                             j0 (f64+ (f64* sn r0) (f64* c x0)))
-                                                i1 (f64- (f64* c r1) (f64* sn x1)))
-                                   j1 (f64+ (f64* sn r1) (f64* c x1)))
-                      (fx+ i 2) end d0 d1 c sn)))
+      ((fx<= (fx+ i 4) end)
+       (let* ((i2 (fx+ i 2)) (j0 (fx+ i dim)) (j2 (fx+ j0 2))
+              (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0)) (r1 (f64-vec-ref buf i2)) (x1 (f64-vec-ref buf j2)))
+         (rot1-s1! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
+                                                          j0 (f64+ (f64* sn r0) (f64* c x0)))
+                                             i2 (f64- (f64* c r1) (f64* sn x1))) j2 (f64+ (f64* sn r1) (f64* c x1)))
+                   (fx+ i 4) end dim c sn)))
       ((fx< i end)
-       (let* ((j (fx+ i d0)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j)))
-         (rot1-inner! (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
-                                   j (f64+ (f64* sn r0) (f64* c x0)))
-                      (fx+ i 1) end d0 d1 c sn)))
+       (let* ((j (fx+ i dim)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j)))
+         (rot1-s1! (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
+                                j (f64+ (f64* sn r0) (f64* c x0))) (fx+ i 2) end dim c sn)))
       (t buf)))
 
-  ;; Flat stride-2 complex phase rotation (2 stores -> BCE!) for slo=1 (bit 0).
-  (def- rot1-s1! ((buf !f64-vec) (i i64) (end i64) (dim i64) (c f64) (sn f64)) -> !f64-vec
-    (if (fx>= i end)
-      buf
-      (let* ((j (fx+ i dim)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j)))
-        (rot1-s1! (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
-                               j (f64+ (f64* sn r0) (f64* c x0)))
-                  (fx+ i 2) end dim c sn))))
-
-  ;; Single-pass two-latch check-free stride-4 complex phase rotation for slo=2 (bit 1, 2 lanes per iter).
-  (def- rot1-s2! ((buf !f64-vec) (i i64) (end i64) (d0 i64) (d1 i64) (c f64) (sn f64)) -> !f64-vec
+  ;; Single-pass two-latch check-free stride-4 complex phase rotation for slo=2 (4 int params -> zero spills!).
+  (def- rot1-s2! ((buf !f64-vec) (i i64) (end i64) (d0 i64) (c f64) (sn f64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 2) end)
-       (let* ((i1 (fx+ i 1)) (j0 (fx+ i d0)) (j1 (fx+ i d1))
-              (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0))
-              (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1)))
+       (let* ((i1 (fx+ i 1)) (j0 (fx+ i d0)) (j1 (fx+ j0 1))
+              (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0)) (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1)))
          (rot1-s2! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
                                                           j0 (f64+ (f64* sn r0) (f64* c x0)))
-                                             i1 (f64- (f64* c r1) (f64* sn x1)))
-                                j1 (f64+ (f64* sn r1) (f64* c x1)))
-                   (fx+ i 4) end d0 d1 c sn)))
+                                             i1 (f64- (f64* c r1) (f64* sn x1))) j1 (f64+ (f64* sn r1) (f64* c x1)))
+                   (fx+ i 4) end d0 c sn)))
       ((fx< i end)
        (let* ((j (fx+ i d0)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j)))
          (rot1-s2! (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
-                                j (f64+ (f64* sn r0) (f64* c x0)))
-                   (fx+ i 4) end d0 d1 c sn)))
+                                j (f64+ (f64* sn r0) (f64* c x0))) (fx+ i 4) end d0 c sn)))
       (t buf)))
 
-  ;; Single-pass two-latch check-free stride-8 complex phase rotation for slo=4 (bit 2, 4 lanes per iter).
-  (def- rot1-s4! ((buf !f64-vec) (i i64) (end i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64) (c f64) (sn f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-              (j0 (fx+ i d0)) (j1 (fx+ i d1)) (j2 (fx+ i d2)) (j3 (fx+ i d3))
-              (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0)) (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1))
-              (r2 (f64-vec-ref buf i2)) (x2 (f64-vec-ref buf j2)) (r3 (f64-vec-ref buf i3)) (x3 (f64-vec-ref buf j3))
-              ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
-                                                                   j0 (f64+ (f64* sn r0) (f64* c x0)))
-                                                       i1 (f64- (f64* c r1) (f64* sn x1)))
-                                          j1 (f64+ (f64* sn r1) (f64* c x1)))))
-         (rot1-s4! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b1 i2 (f64- (f64* c r2) (f64* sn x2)))
-                                                          j2 (f64+ (f64* sn r2) (f64* c x2)))
-                                             i3 (f64- (f64* c r3) (f64* sn x3)))
-                                j3 (f64+ (f64* sn r3) (f64* c x3)))
-                   (fx+ i 8) end d0 d1 d2 d3 c sn)))
-      ((fx< i end)
-       (let* ((j (fx+ i d0)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j)))
-         (rot1-s4! (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
-                                j (f64+ (f64* sn r0) (f64* c x0)))
-                   (fx+ i 8) end d0 d1 d2 d3 c sn)))
-      (t buf)))
+  ;; Single-pass two-latch check-free stride-8 complex phase rotation for slo=4 (4 int params -> zero spills!).
+  (def- rot1-s4! ((buf !f64-vec) (i i64) (end i64) (d0 i64) (c f64) (sn f64)) -> !f64-vec
+    (rot1-4x-body rot1-s4! 8))
+
+  ;; Two-latch check-free stride-16 complex phase rotation for slo=8 (4 int params -> 2 calls instead of 16,384!).
+  (def- rot1-s8! ((buf !f64-vec) (i i64) (end i64) (d0 i64) (c f64) (sn f64)) -> !f64-vec
+    (rot1-4x-body rot1-s8! 16))
 
   ;; Single-lane stride-4 phase rotation (2 stores -> BCE!) for CP with shi=2.
   (def- rot1-step4! ((buf !f64-vec) (i i64) (end i64) (dim i64) (c f64) (sn f64)) -> !f64-vec
@@ -639,30 +650,31 @@
         (rot1-step8! (f64-vec-set (f64-vec-set buf i (f64- (f64* c r0) (f64* sn x0)))
                                   j (f64+ (f64* sn r0) (f64* c x0))) (fx+ i 8) end dim c sn))))
 
-  ;; Outer loop applying complex phase (c + i*sn) on bit=1 blocks across [0..dim) using zero-spill 2x traces.
+  ;; Outer loop applying complex phase (c + i*sn) on bit=1 blocks across [0..dim) using zero-spill 4x traces.
   (def- rot1-buf! ((buf !f64-vec) (base i64) (dim i64) (s i64) (step i64) (c f64) (sn f64)) -> !f64-vec
     (cond
       ((fx= s 1) (rot1-s1! buf 1 dim dim c sn))
-      ((fx= s 2) (rot1-s2! buf 2 dim dim (fx+ dim 1) c sn))
-      ((fx= s 4) (rot1-s4! buf 4 dim dim (fx+ dim 1) (fx+ dim 2) (fx+ dim 3) c sn))
+      ((fx= s 2) (rot1-s2! buf 2 dim dim c sn))
+      ((fx= s 4) (rot1-s4! buf 4 dim dim c sn))
+      ((fx= s 8) (rot1-s8! (rot1-s8! buf 8 dim dim c sn) 12 dim dim c sn))
       ((fx>= base dim) buf)
-      (t (rot1-buf! (rot1-inner! buf (fx+ base s) (fx+ base step) dim (fx+ dim 1) c sn)
-                    (fx+ base step) dim s step c sn))))
+      (t (rot1-buf! (rot1-inner! buf (fx+ base s) (fx+ base step) dim c sn) (fx+ base step) dim s step c sn))))
 
   ;; Outer Rz(theta) loop over [0..dim) delegating bit-0 to bit-exact rot1(c, -sn) and bit-1 to rot1(c, +sn).
   (def- rz-buf! ((buf !f64-vec) (base i64) (dim i64) (s i64) (step i64) (c f64) (sn f64)) -> !f64-vec
-    (let ((nsn (f64- 0.0 sn)) (d1 (fx+ dim 1)))
+    (let ((nsn (f64- 0.0 sn)))
       (cond
         ((fx= s 1) (rot1-s1! (rot1-s1! buf 0 dim dim c nsn) 1 dim dim c sn))
-        ((fx= s 2) (rot1-s2! (rot1-s2! buf 0 dim dim d1 c nsn) 2 dim dim d1 c sn))
-        ((fx= s 4)
-         (let ((d2 (fx+ dim 2)) (d3 (fx+ dim 3)))
-           (rot1-s4! (rot1-s4! buf 0 dim dim d1 d2 d3 c nsn) 4 dim dim d1 d2 d3 c sn)))
+        ((fx= s 2) (rot1-s2! (rot1-s2! buf 0 dim dim c nsn) 2 dim dim c sn))
+        ((fx= s 4) (rot1-s4! (rot1-s4! buf 0 dim dim c nsn) 4 dim dim c sn))
+        ((fx= s 8)
+         (let (((b1 !f64-vec) (rot1-s8! (rot1-s8! buf 0 dim dim c nsn) 4 dim dim c nsn)))
+           (rot1-s8! (rot1-s8! b1 8 dim dim c sn) 12 dim dim c sn)))
         ((fx>= base dim) buf)
         (t
          (let* ((mid (fx+ base s)) (nxt (fx+ base step))
-                ((b1 !f64-vec) (rot1-inner! buf base mid dim d1 c nsn)))
-           (rz-buf! (rot1-inner! b1 mid nxt dim d1 c sn) nxt dim s step c sn))))))
+                ((b1 !f64-vec) (rot1-inner! buf base mid dim c nsn)))
+           (rz-buf! (rot1-inner! b1 mid nxt dim c sn) nxt dim s step c sn))))))
 
   ;; Inner S (dg=nil) or Sdg (dg=t) loop over bit=1 range [i..end) (5 register params).
   (def- s-inner! ((buf !f64-vec) (i i64) (end i64) (dim i64) (dg bool)) -> !f64-vec
@@ -692,39 +704,29 @@
 
   ;; Outer Pauli-Y loop over [0..dim).
   (def- y-buf! ((buf !f64-vec) (base i64) (dim i64) (s i64) (step i64)) -> !f64-vec
-    (if (fx>= base dim)
-      buf
-      (y-buf! (y-inner! buf base (fx+ base s) s dim (fx+ s dim)) (fx+ base step) dim s step)))
+    (if (fx>= base dim) buf (y-buf! (y-inner! buf base (fx+ base s) s dim (fx+ s dim)) (fx+ base step) dim s step)))
 
   ;; Inner Rx(theta) loop with hoisted sd=s+dim enabling full BCE.
   (def- rx-inner! ((buf !f64-vec) (i0 i64) (end i64) (s i64) (dim i64) (sd i64) (c f64) (sn f64)) -> !f64-vec
-    (if (fx>= i0 end)
-      buf
+    (if (fx>= i0 end) buf
       (let* ((i1 (fx+ i0 s)) (j0 (fx+ i0 dim)) (j1 (fx+ i0 sd))
-             (r0 (f64-vec-ref buf i0)) (x0 (f64-vec-ref buf j0))
-             (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1)))
-        (rx-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf
-                                                                      i0 (f64+ (f64* c r0) (f64* sn x1)))
+             (r0 (f64-vec-ref buf i0)) (x0 (f64-vec-ref buf j0)) (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1)))
+        (rx-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i0 (f64+ (f64* c r0) (f64* sn x1)))
                                                           j0 (f64- (f64* c x0) (f64* sn r1)))
                                              i1 (f64+ (f64* c r1) (f64* sn x0)))
-                                j1 (f64- (f64* c x1) (f64* sn r0)))
-                   (fx+ i0 1) end s dim sd c sn))))
+                                j1 (f64- (f64* c x1) (f64* sn r0))) (fx+ i0 1) end s dim sd c sn))))
 
   ;; Outer Rx(theta) loop over [0..dim).
   (def- rx-buf! ((buf !f64-vec) (base i64) (dim i64) (s i64) (step i64) (c f64) (sn f64)) -> !f64-vec
-    (if (fx>= base dim)
-      buf
+    (if (fx>= base dim) buf
       (rx-buf! (rx-inner! buf base (fx+ base s) s dim (fx+ s dim) c sn) (fx+ base step) dim s step c sn)))
 
   ;; Inner U3 loop with hoisted sd=s+dim enabling full BCE.
   (def- u3-inner! ((buf !f64-vec) (i0 i64) (end i64) (s i64) (dim i64) (sd i64)
-                   (u00r f64) (u01r f64) (u01i f64) (u10r f64) (u10i f64) (u11r f64) (u11i f64))
-    -> !f64-vec
-    (if (fx>= i0 end)
-      buf
+                   (u00r f64) (u01r f64) (u01i f64) (u10r f64) (u10i f64) (u11r f64) (u11i f64)) -> !f64-vec
+    (if (fx>= i0 end) buf
       (let* ((i1 (fx+ i0 s)) (j0 (fx+ i0 dim)) (j1 (fx+ i0 sd))
-             (r0 (f64-vec-ref buf i0)) (x0 (f64-vec-ref buf j0))
-             (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1))
+             (r0 (f64-vec-ref buf i0)) (x0 (f64-vec-ref buf j0)) (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1))
              (nr0 (f64+ (f64* u00r r0) (f64- (f64* u01r r1) (f64* u01i x1))))
              (nx0 (f64+ (f64* u00r x0) (f64+ (f64* u01r x1) (f64* u01i r1))))
              (nr1 (f64+ (f64- (f64* u10r r0) (f64* u10i x0)) (f64- (f64* u11r r1) (f64* u11i x1))))
@@ -735,45 +737,39 @@
   ;; Outer U3 loop over [0..dim).
   (def- u3-buf! ((buf !f64-vec) (base i64) (dim i64) (s i64) (step i64)
                  (u00r f64) (u01r f64) (u01i f64) (u10r f64) (u10i f64) (u11r f64) (u11i f64)) -> !f64-vec
-    (if (fx>= base dim)
-      buf
+    (if (fx>= base dim) buf
       (u3-buf! (u3-inner! buf base (fx+ base s) s dim (fx+ s dim) u00r u01r u01i u10r u10i u11r u11i)
                (fx+ base step) dim s step u00r u01r u01i u10r u10i u11r u11i)))
 
-  ;; Middle loop for two-qubit CNOT/SWAP pair swaps across one plane using zero-spill 2x check-free traces.
+  ;; Middle loop for two-qubit CNOT/SWAP pair swaps across one plane using zero-spill 4x check-free traces.
   (def- swap-mid! ((v !f64-vec) (blo i64) (hi-end i64) (slo i64) (step-lo i64) (delta i64)) -> !f64-vec
     (cond
       ((fx= slo 1) (x-s1! v blo hi-end delta))
-      ((fx= slo 2) (x-s2! v blo hi-end delta (fx+ delta 1)))
-      ((fx= slo 4) (x-s4! v blo hi-end delta (fx+ delta 1) (fx+ delta 2) (fx+ delta 3)))
+      ((fx= slo 2) (x-s2! v blo hi-end delta))
+      ((fx= slo 4) (x-s4! v blo hi-end delta))
+      ((fx= slo 8) (x-s8! (x-s8! v blo hi-end delta) (fx+ blo 4) hi-end delta))
       ((fx>= blo hi-end) v)
-      (t (swap-mid! (x-inner! v blo (fx+ blo slo) delta (fx+ delta 1))
-                    (fx+ blo step-lo) hi-end slo step-lo delta))))
+      (t (swap-mid! (x-inner! v blo (fx+ blo slo) delta) (fx+ blo step-lo) hi-end slo step-lo delta))))
 
   ;; Outer loop for branch-free CNOT/SWAP across one plane [off..off+dim).
   (def- swap2-plane! ((v !f64-vec) (bhi i64) (end i64) (shi i64) (step-hi i64)
                       (off-lo i64) (slo i64) (step-lo i64) (delta i64)) -> !f64-vec
-    (if (fx>= bhi end)
-      v
+    (if (fx>= bhi end) v
       (swap2-plane! (swap-mid! v (fx+ bhi off-lo) (fx+ bhi shi) slo step-lo delta)
                     (fx+ bhi step-hi) end shi step-hi off-lo slo step-lo delta)))
 
   ;; Applies CNOT(ctrl, targ) across both re and im halves of buf with flat BCE fast paths for shi=2,4.
   (def- cnot-buf! ((buf !f64-vec) (dim i64) (ctrl i64) (targ i64)) -> !f64-vec
     (let* ((hi (if (fx> ctrl targ) ctrl targ)) (lo (if (fx> ctrl targ) targ ctrl))
-           (shi (fxshl 1 hi)) (slo (fxshl 1 lo))
-           (off-hi (if (fx= ctrl hi) shi 0)) (off-lo (if (fx= ctrl lo) slo 0))
-           (st (fxshl 1 targ)) (d2 (fxshl dim 1)))
+           (shi (fxshl 1 hi)) (slo (fxshl 1 lo)) (st (fxshl 1 targ)) (d2 (fxshl dim 1))
+           (off-hi (if (fx= ctrl hi) shi 0)) (off-lo (if (fx= ctrl lo) slo 0)))
       (cond
         ((fx= shi 2) (x-step4! buf (fx+ off-hi off-lo) d2 st))
         ((fx= shi 4)
          (let ((st0 (fx+ off-hi off-lo)))
-           (if (fx= slo 1)
-             (x-step8! (x-step8! buf st0 d2 st) (fx+ st0 2) d2 st)
-             (x-step8! (x-step8! buf st0 d2 st) (fx+ st0 1) d2 st))))
-        (t
-         (let (((b1 !f64-vec) (swap2-plane! buf off-hi dim shi (fxshl shi 1) off-lo slo (fxshl slo 1) st)))
-           (swap2-plane! b1 (fx+ dim off-hi) d2 shi (fxshl shi 1) off-lo slo (fxshl slo 1) st))))))
+           (x-step8! (x-step8! buf st0 d2 st) (fx+ st0 (if (fx= slo 1) 2 1)) d2 st)))
+        (t (let (((b1 !f64-vec) (swap2-plane! buf off-hi dim shi (fxshl shi 1) off-lo slo (fxshl slo 1) st)))
+             (swap2-plane! b1 (fx+ dim off-hi) d2 shi (fxshl shi 1) off-lo slo (fxshl slo 1) st))))))
 
   ;; Applies SWAP(a, b) across both re and im halves of buf.
   (def- swap-buf! ((buf !f64-vec) (dim i64) (a i64) (b i64)) -> !f64-vec
@@ -784,56 +780,45 @@
 
   ;; Middle loop for two-qubit CZ negation across one plane.
   (def- cz-mid! ((v !f64-vec) (blo i64) (hi-end i64) (slo i64) (step-lo i64)) -> !f64-vec
-    (if (fx>= blo hi-end)
-      v
-      (cz-mid! (neg-inner! v blo (fx+ blo slo)) (fx+ blo step-lo) hi-end slo step-lo)))
+    (if (fx>= blo hi-end) v (cz-mid! (neg-inner! v blo (fx+ blo slo)) (fx+ blo step-lo) hi-end slo step-lo)))
 
   ;; Outer loop for CZ negation across one plane [off..off+dim).
   (def- cz-plane! ((v !f64-vec) (bhi i64) (end i64) (shi i64) (step-hi i64) (slo i64) (step-lo i64)) -> !f64-vec
-    (if (fx>= bhi end)
-      v
-      (cz-plane! (cz-mid! v (fx+ bhi slo) (fx+ bhi shi) slo step-lo)
-                 (fx+ bhi step-hi) end shi step-hi slo step-lo)))
+    (if (fx>= bhi end) v
+      (cz-plane! (cz-mid! v (fx+ bhi slo) (fx+ bhi shi) slo step-lo) (fx+ bhi step-hi) end shi step-hi slo step-lo)))
 
   ;; Applies CZ(q0, q1) across both re and im halves of buf.
   (def- cz-buf! ((buf !f64-vec) (dim i64) (q0 i64) (q1 i64)) -> !f64-vec
-    (let* ((hi (if (fx> q0 q1) q0 q1)) (lo (if (fx> q0 q1) q1 q0))
-           (shi (fxshl 1 hi)) (slo (fxshl 1 lo))
+    (let* ((hi (if (fx> q0 q1) q0 q1)) (lo (if (fx> q0 q1) q1 q0)) (shi (fxshl 1 hi)) (slo (fxshl 1 lo))
            ((b1 !f64-vec) (cz-plane! buf shi dim shi (fxshl shi 1) slo (fxshl slo 1))))
       (cz-plane! b1 (fx+ dim shi) (fxshl dim 1) shi (fxshl shi 1) slo (fxshl slo 1))))
 
-  ;; Middle loop for branch-free controlled-phase CP dispatching zero-spill 2x check-free traces.
-  (def- cp-mid! ((buf !f64-vec) (blo i64) (hi-end i64) (slo i64) (step-lo i64) (dim i64) (c f64) (sn f64))
-    -> !f64-vec
+  ;; Middle loop for branch-free controlled-phase CP dispatching zero-spill 4x check-free traces.
+  (def- cp-mid! ((buf !f64-vec) (blo i64) (hi-end i64) (slo i64) (step-lo i64) (dim i64) (c f64) (sn f64)) -> !f64-vec
     (cond
       ((fx= slo 1) (rot1-s1! buf blo hi-end dim c sn))
-      ((fx= slo 2) (rot1-s2! buf blo hi-end dim (fx+ dim 1) c sn))
-      ((fx= slo 4) (rot1-s4! buf blo hi-end dim (fx+ dim 1) (fx+ dim 2) (fx+ dim 3) c sn))
+      ((fx= slo 2) (rot1-s2! buf blo hi-end dim c sn))
+      ((fx= slo 4) (rot1-s4! buf blo hi-end dim c sn))
+      ((fx= slo 8) (rot1-s8! (rot1-s8! buf blo hi-end dim c sn) (fx+ blo 4) hi-end dim c sn))
       ((fx>= blo hi-end) buf)
-      (t (cp-mid! (rot1-inner! buf blo (fx+ blo slo) dim (fx+ dim 1) c sn)
-                  (fx+ blo step-lo) hi-end slo step-lo dim c sn))))
+      (t (cp-mid! (rot1-inner! buf blo (fx+ blo slo) dim c sn) (fx+ blo step-lo) hi-end slo step-lo dim c sn))))
 
   ;; Outer loop for branch-free controlled-phase CP with flat BCE fast paths for shi=2,4.
-  (def- cp-outer! ((buf !f64-vec) (bhi i64) (dim i64) (shi i64) (step-hi i64)
-                   (slo i64) (step-lo i64) (c f64) (sn f64)) -> !f64-vec
+  (def- cp-outer! ((buf !f64-vec) (bhi i64) (dim i64) (shi i64) (step-hi i64) (slo i64) (step-lo i64)
+                   (c f64) (sn f64)) -> !f64-vec
     (cond
       ((fx= shi 2) (rot1-step4! buf 3 dim dim c sn))
-      ((fx= shi 4)
-       (if (fx= slo 1)
-         (rot1-step8! (rot1-step8! buf 5 dim dim c sn) 7 dim dim c sn)
-         (rot1-step8! (rot1-step8! buf 6 dim dim c sn) 7 dim dim c sn)))
+      ((fx= shi 4) (rot1-step8! (rot1-step8! buf (if (fx= slo 1) 5 6) dim dim c sn) 7 dim dim c sn))
       ((fx>= bhi dim) buf)
       (t (cp-outer! (cp-mid! buf (fx+ bhi slo) (fx+ bhi shi) slo step-lo dim c sn)
                     (fx+ bhi step-hi) dim shi step-hi slo step-lo c sn))))
 
-  ;; Middle loop for branch-free CRz delegating to paired 2x check-free rot1-inner!(c, -sn) and rot1-inner!(c, +sn).
+  ;; Middle loop for branch-free CRz delegating to paired 4x check-free rot1-inner!(c, -sn) and rot1-inner!(c, +sn).
   (def- crz-mid! ((buf !f64-vec) (blo i64) (hi-end i64) (slo i64) (step-lo i64)
                   (st i64) (dim i64) (c f64) (sn f64)) -> !f64-vec
-    (if (fx>= blo hi-end)
-      buf
-      (let* ((d1 (fx+ dim 1))
-             ((b1 !f64-vec) (rot1-inner! buf blo (fx+ blo slo) dim d1 c (f64- 0.0 sn))))
-        (crz-mid! (rot1-inner! b1 (fx+ blo st) (fx+ (fx+ blo st) slo) dim d1 c sn)
+    (if (fx>= blo hi-end) buf
+      (let (((b1 !f64-vec) (rot1-inner! buf blo (fx+ blo slo) dim c (f64- 0.0 sn))))
+        (crz-mid! (rot1-inner! b1 (fx+ blo st) (fx+ (fx+ blo st) slo) dim c sn)
                   (fx+ blo step-lo) hi-end slo step-lo st dim c sn))))
 
   ;; Outer loop for branch-free CRz over the dim/4 (ctrl=1, targ=0/1) pairs.
@@ -876,15 +861,14 @@
 
   ;; Applies one block-constant high diagonal 1-qubit gate on buf[0..2*dim) using precomputed (c, sn).
   (def- apply-hi-diag! ((k sym) (c f64) (sn f64) (on bool) (buf !f64-vec) (dim i64)) -> !f64-vec
-    (let ((d1 (fx+ dim 1)))
-      (case k
-        ((z) (if on (neg-inner! buf 0 (fxshl dim 1)) buf))
-        ((s) (if on (s-inner! buf 0 dim dim nil) buf))
-        ((sdg) (if on (s-inner! buf 0 dim dim t) buf))
-        ((tgate) (if on (rot1-inner! buf 0 dim dim d1 (inv-sqrt2) (inv-sqrt2)) buf))
-        ((tdg) (if on (rot1-inner! buf 0 dim dim d1 (inv-sqrt2) (f64- 0.0 (inv-sqrt2))) buf))
-        ((phase) (if on (rot1-inner! buf 0 dim dim d1 c sn) buf))
-        (else (rot1-inner! buf 0 dim dim d1 c (if on sn (f64- 0.0 sn)))))))
+    (case k
+      ((z) (if on (neg-inner! buf 0 (fxshl dim 1)) buf))
+      ((s) (if on (s-inner! buf 0 dim dim nil) buf))
+      ((sdg) (if on (s-inner! buf 0 dim dim t) buf))
+      ((tgate) (if on (rot1-inner! buf 0 dim dim (inv-sqrt2) (inv-sqrt2)) buf))
+      ((tdg) (if on (rot1-inner! buf 0 dim dim (inv-sqrt2) (f64- 0.0 (inv-sqrt2))) buf))
+      ((phase) (if on (rot1-inner! buf 0 dim dim c sn) buf))
+      (else (rot1-inner! buf 0 dim dim c (if on sn (f64- 0.0 sn))))))
 
   ;; Applies one validated local 1-qubit gate on buf[0..2*dim) using precomputed (c, sn).
   (def- apply-1q-buf! ((k sym) (q0 i64) (a0 f64) (a1 f64) (a2 f64) (c f64) (sn f64)
@@ -919,7 +903,7 @@
     (cond
       ((and (fx>= q0 local-n) (fx>= q1 local-n))
        (if (and (blk-bit? blk-id q0 local-n) (blk-bit? blk-id q1 local-n))
-         (rot1-inner! buf 0 dim dim (fx+ dim 1) c sn) buf))
+         (rot1-inner! buf 0 dim dim c sn) buf))
       ((fx>= q0 local-n)
        (if (blk-bit? blk-id q0 local-n)
          (let ((s (fxshl 1 q1))) (rot1-buf! buf 0 dim s (fxshl s 1) c sn)) buf))
@@ -937,7 +921,7 @@
     (cond
       ((and (fx>= q0 local-n) (fx>= q1 local-n))
        (if (blk-bit? blk-id q0 local-n)
-         (rot1-inner! buf 0 dim dim (fx+ dim 1) c (if (blk-bit? blk-id q1 local-n) sn (f64- 0.0 sn)))
+         (rot1-inner! buf 0 dim dim c (if (blk-bit? blk-id q1 local-n) sn (f64- 0.0 sn)))
          buf))
       ((fx>= q0 local-n)
        (if (blk-bit? blk-id q0 local-n)
@@ -992,38 +976,77 @@
             ((fx< c0 local-n) (cnot-buf! buf dim c0 targ))
             (t (cnot-buf! buf dim c1 targ)))))))
 
-  ;; 2-gate sequential complex phase rotation in registers (4 int + 4 f64 params, 2 stores -> 100% BCE!).
+  ;; 2x two-latch check-free 2-gate sequential phase rotation (all loads before stores -> zero checks, zero spills!).
   (def- rot2-inner! ((buf !f64-vec) (i i64) (end i64) (dim i64)
                      (c0 f64) (s0 f64) (c1 f64) (s1 f64)) -> !f64-vec
-    (if (fx>= i end)
-      buf
-      (let* ((j (fx+ i dim)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j))
-             (r1 (f64- (f64* c0 r0) (f64* s0 x0))) (x1 (f64+ (f64* s0 r0) (f64* c0 x0)))
-             (r2 (f64- (f64* c1 r1) (f64* s1 x1))) (x2 (f64+ (f64* s1 r1) (f64* c1 x1))))
-        (rot2-inner! (f64-vec-set (f64-vec-set buf i r2) j x2) (fx+ i 1) end dim c0 s0 c1 s1))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((i1 (fx+ i 1)) (j0 (fx+ i dim)) (j1 (fx+ j0 1))
+              (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0))
+              (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1))
+              (a0 (f64- (f64* c0 r0) (f64* s0 x0))) (b0 (f64+ (f64* s0 r0) (f64* c0 x0)))
+              (a1 (f64- (f64* c0 r1) (f64* s0 x1))) (b1 (f64+ (f64* s0 r1) (f64* c0 x1))))
+         (rot2-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64- (f64* c1 a0) (f64* s1 b0)))
+                                                             j0 (f64+ (f64* s1 a0) (f64* c1 b0)))
+                                                i1 (f64- (f64* c1 a1) (f64* s1 b1)))
+                                   j1 (f64+ (f64* s1 a1) (f64* c1 b1))) (fx+ i 2) end dim c0 s0 c1 s1)))
+      ((fx< i end)
+       (let* ((j (fx+ i dim)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j))
+              (a0 (f64- (f64* c0 r0) (f64* s0 x0))) (b0 (f64+ (f64* s0 r0) (f64* c0 x0))))
+         (rot2-inner! (f64-vec-set (f64-vec-set buf i (f64- (f64* c1 a0) (f64* s1 b0)))
+                                   j (f64+ (f64* s1 a0) (f64* c1 b0))) (fx+ i 1) end dim c0 s0 c1 s1)))
+      (t buf)))
 
-  ;; 3-gate sequential complex phase rotation in registers (4 int + 6 f64 params, 2 stores -> 100% BCE!).
+  ;; 2x two-latch check-free 3-gate sequential phase rotation (all loads before stores -> zero checks, zero spills!).
   (def- rot3-inner! ((buf !f64-vec) (i i64) (end i64) (dim i64)
                      (c0 f64) (s0 f64) (c1 f64) (s1 f64) (c2 f64) (s2 f64)) -> !f64-vec
-    (if (fx>= i end)
-      buf
-      (let* ((j (fx+ i dim)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j))
-             (r1 (f64- (f64* c0 r0) (f64* s0 x0))) (x1 (f64+ (f64* s0 r0) (f64* c0 x0)))
-             (r2 (f64- (f64* c1 r1) (f64* s1 x1))) (x2 (f64+ (f64* s1 r1) (f64* c1 x1)))
-             (r3 (f64- (f64* c2 r2) (f64* s2 x2))) (x3 (f64+ (f64* s2 r2) (f64* c2 x2))))
-        (rot3-inner! (f64-vec-set (f64-vec-set buf i r3) j x3) (fx+ i 1) end dim c0 s0 c1 s1 c2 s2))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((i1 (fx+ i 1)) (j0 (fx+ i dim)) (j1 (fx+ j0 1))
+              (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0))
+              (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1))
+              (a0 (f64- (f64* c0 r0) (f64* s0 x0))) (b0 (f64+ (f64* s0 r0) (f64* c0 x0)))
+              (p0 (f64- (f64* c1 a0) (f64* s1 b0))) (q0 (f64+ (f64* s1 a0) (f64* c1 b0)))
+              (a1 (f64- (f64* c0 r1) (f64* s0 x1))) (b1 (f64+ (f64* s0 r1) (f64* c0 x1)))
+              (p1 (f64- (f64* c1 a1) (f64* s1 b1))) (q1 (f64+ (f64* s1 a1) (f64* c1 b1))))
+         (rot3-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64- (f64* c2 p0) (f64* s2 q0)))
+                                                             j0 (f64+ (f64* s2 p0) (f64* c2 q0)))
+                                                i1 (f64- (f64* c2 p1) (f64* s2 q1)))
+                                   j1 (f64+ (f64* s2 p1) (f64* c2 q1))) (fx+ i 2) end dim c0 s0 c1 s1 c2 s2)))
+      ((fx< i end)
+       (let* ((j (fx+ i dim)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j))
+              (r1 (f64- (f64* c0 r0) (f64* s0 x0))) (x1 (f64+ (f64* s0 r0) (f64* c0 x0)))
+              (r2 (f64- (f64* c1 r1) (f64* s1 x1))) (x2 (f64+ (f64* s1 r1) (f64* c1 x1))))
+         (rot3-inner! (f64-vec-set (f64-vec-set buf i (f64- (f64* c2 r2) (f64* s2 x2)))
+                                   j (f64+ (f64* s2 r2) (f64* c2 x2))) (fx+ i 1) end dim c0 s0 c1 s1 c2 s2)))
+      (t buf)))
 
-  ;; 4-gate sequential complex phase rotation in registers (4 int + 8 f64 params, 2 stores -> 100% BCE!).
+  ;; 2x two-latch check-free 4-gate sequential phase rotation (all loads before stores -> zero checks, zero spills!).
   (def- rot4-inner! ((buf !f64-vec) (i i64) (end i64) (dim i64)
                      (c0 f64) (s0 f64) (c1 f64) (s1 f64) (c2 f64) (s2 f64) (c3 f64) (s3 f64)) -> !f64-vec
-    (if (fx>= i end)
-      buf
-      (let* ((j (fx+ i dim)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j))
-             (r1 (f64- (f64* c0 r0) (f64* s0 x0))) (x1 (f64+ (f64* s0 r0) (f64* c0 x0)))
-             (r2 (f64- (f64* c1 r1) (f64* s1 x1))) (x2 (f64+ (f64* s1 r1) (f64* c1 x1)))
-             (r3 (f64- (f64* c2 r2) (f64* s2 x2))) (x3 (f64+ (f64* s2 r2) (f64* c2 x2)))
-             (r4 (f64- (f64* c3 r3) (f64* s3 x3))) (x4 (f64+ (f64* s3 r3) (f64* c3 x3))))
-        (rot4-inner! (f64-vec-set (f64-vec-set buf i r4) j x4) (fx+ i 1) end dim c0 s0 c1 s1 c2 s2 c3 s3))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((i1 (fx+ i 1)) (j0 (fx+ i dim)) (j1 (fx+ j0 1))
+              (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j0))
+              (r1 (f64-vec-ref buf i1)) (x1 (f64-vec-ref buf j1))
+              (a0 (f64- (f64* c0 r0) (f64* s0 x0))) (b0 (f64+ (f64* s0 r0) (f64* c0 x0)))
+              (p0 (f64- (f64* c1 a0) (f64* s1 b0))) (q0 (f64+ (f64* s1 a0) (f64* c1 b0)))
+              (u0 (f64- (f64* c2 p0) (f64* s2 q0))) (v0 (f64+ (f64* s2 p0) (f64* c2 q0)))
+              (a1 (f64- (f64* c0 r1) (f64* s0 x1))) (b1 (f64+ (f64* s0 r1) (f64* c0 x1)))
+              (p1 (f64- (f64* c1 a1) (f64* s1 b1))) (q1 (f64+ (f64* s1 a1) (f64* c1 b1)))
+              (u1 (f64- (f64* c2 p1) (f64* s2 q1))) (v1 (f64+ (f64* s2 p1) (f64* c2 q1))))
+         (rot4-inner! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64- (f64* c3 u0) (f64* s3 v0)))
+                                                             j0 (f64+ (f64* s3 u0) (f64* c3 v0)))
+                                                i1 (f64- (f64* c3 u1) (f64* s3 v1)))
+                                   j1 (f64+ (f64* s3 u1) (f64* c3 v1))) (fx+ i 2) end dim c0 s0 c1 s1 c2 s2 c3 s3)))
+      ((fx< i end)
+       (let* ((j (fx+ i dim)) (r0 (f64-vec-ref buf i)) (x0 (f64-vec-ref buf j))
+              (r1 (f64- (f64* c0 r0) (f64* s0 x0))) (x1 (f64+ (f64* s0 r0) (f64* c0 x0)))
+              (r2 (f64- (f64* c1 r1) (f64* s1 x1))) (x2 (f64+ (f64* s1 r1) (f64* c1 x1)))
+              (r3 (f64- (f64* c2 r2) (f64* s2 x2))) (x3 (f64+ (f64* s2 r2) (f64* c2 x2))))
+         (rot4-inner! (f64-vec-set (f64-vec-set buf i (f64- (f64* c3 r3) (f64* s3 x3)))
+                                   j (f64+ (f64* s3 r3) (f64* c3 x3))) (fx+ i 1) end dim c0 s0 c1 s1 c2 s2 c3 s3)))
+      (t buf)))
 
   ;; Returns t iff gate g is a diagonal phase gate (cp/rz/phase/tgate/tdg) with all local qubits >= 4 (bs >= 16).
   (def- fusible-diag? ((g QGate) (local-n i64)) -> bool
@@ -1064,24 +1087,23 @@
   ;; Dispatches 1..4 active rotations in exact order (0 -> 1 -> 2 -> 3) over [off..end).
   (def- rot-dispatch4! ((buf !f64-vec) (off i64) (end i64) (dim i64) (bits i64)
                         (c0 f64) (s0 f64) (c1 f64) (s1 f64) (c2 f64) (s2 f64) (c3 f64) (s3 f64)) -> !f64-vec
-    (let ((d1 (fx+ dim 1)))
-      (case bits
-        ((0) buf)
-        ((1) (rot1-inner! buf off end dim d1 c0 s0))
-        ((2) (rot1-inner! buf off end dim d1 c1 s1))
-        ((4) (rot1-inner! buf off end dim d1 c2 s2))
-        ((8) (rot1-inner! buf off end dim d1 c3 s3))
-        ((3) (rot2-inner! buf off end dim c0 s0 c1 s1))
-        ((5) (rot2-inner! buf off end dim c0 s0 c2 s2))
-        ((6) (rot2-inner! buf off end dim c1 s1 c2 s2))
-        ((9) (rot2-inner! buf off end dim c0 s0 c3 s3))
-        ((10) (rot2-inner! buf off end dim c1 s1 c3 s3))
-        ((12) (rot2-inner! buf off end dim c2 s2 c3 s3))
-        ((7) (rot3-inner! buf off end dim c0 s0 c1 s1 c2 s2))
-        ((11) (rot3-inner! buf off end dim c0 s0 c1 s1 c3 s3))
-        ((13) (rot3-inner! buf off end dim c0 s0 c2 s2 c3 s3))
-        ((14) (rot3-inner! buf off end dim c1 s1 c2 s2 c3 s3))
-        (else (rot4-inner! buf off end dim c0 s0 c1 s1 c2 s2 c3 s3)))))
+    (case bits
+      ((0) buf)
+      ((1) (rot1-inner! buf off end dim c0 s0))
+      ((2) (rot1-inner! buf off end dim c1 s1))
+      ((4) (rot1-inner! buf off end dim c2 s2))
+      ((8) (rot1-inner! buf off end dim c3 s3))
+      ((3) (rot2-inner! buf off end dim c0 s0 c1 s1))
+      ((5) (rot2-inner! buf off end dim c0 s0 c2 s2))
+      ((6) (rot2-inner! buf off end dim c1 s1 c2 s2))
+      ((9) (rot2-inner! buf off end dim c0 s0 c3 s3))
+      ((10) (rot2-inner! buf off end dim c1 s1 c3 s3))
+      ((12) (rot2-inner! buf off end dim c2 s2 c3 s3))
+      ((7) (rot3-inner! buf off end dim c0 s0 c1 s1 c2 s2))
+      ((11) (rot3-inner! buf off end dim c0 s0 c1 s1 c3 s3))
+      ((13) (rot3-inner! buf off end dim c0 s0 c2 s2 c3 s3))
+      ((14) (rot3-inner! buf off end dim c1 s1 c2 s2 c3 s3))
+      (else (rot4-inner! buf off end dim c0 s0 c1 s1 c2 s2 c3 s3))))
 
   ;; Sweeps contiguous spans of size bs across [off..dim), fusing up to 4 diagonal phase gates in one pass!
   (def- diag-fuse-loop! ((buf !f64-vec) (off i64) (dim i64) (bs i64)
@@ -1245,40 +1267,29 @@
 
   ;; Applies Ry row 0 (c*v0 - sn*v1) branch-free across [i..end) (1 store -> 128-bit SSE2 SIMD!).
   (def- ry-boundary-lo! ((v0 f64-vec) (v1 f64-vec) (out !f64-vec) (i i64) (end i64) (c f64) (sn f64)) -> !f64-vec
-    (if (fx>= i end)
-      out
-      (ry-boundary-lo! v0 v1
-                       (f64-vec-set out i (f64- (f64* c (f64-vec-ref v0 i)) (f64* sn (f64-vec-ref v1 i))))
+    (if (fx>= i end) out
+      (ry-boundary-lo! v0 v1 (f64-vec-set out i (f64- (f64* c (f64-vec-ref v0 i)) (f64* sn (f64-vec-ref v1 i))))
                        (fx+ i 1) end c sn)))
 
   ;; Applies Ry row 1 (sn*v0 + c*v1) branch-free across [i..end) (1 store -> 128-bit SSE2 SIMD!).
   (def- ry-boundary-hi! ((v0 f64-vec) (v1 f64-vec) (out !f64-vec) (i i64) (end i64) (c f64) (sn f64)) -> !f64-vec
-    (if (fx>= i end)
-      out
-      (ry-boundary-hi! v0 v1
-                       (f64-vec-set out i (f64+ (f64* sn (f64-vec-ref v0 i)) (f64* c (f64-vec-ref v1 i))))
+    (if (fx>= i end) out
+      (ry-boundary-hi! v0 v1 (f64-vec-set out i (f64+ (f64* sn (f64-vec-ref v0 i)) (f64* c (f64-vec-ref v1 i))))
                        (fx+ i 1) end c sn)))
 
   ;; Applies Hadamard row 0 ((v0 + v1) * c) branch-free across [i..end) (1 store -> 128-bit SSE2 SIMD!).
   (def- h-boundary-add! ((v0 f64-vec) (v1 f64-vec) (out !f64-vec) (i i64) (end i64) (c f64)) -> !f64-vec
-    (if (fx>= i end)
-      out
-      (h-boundary-add! v0 v1
-                       (f64-vec-set out i (f64* (f64+ (f64-vec-ref v0 i) (f64-vec-ref v1 i)) c))
-                       (fx+ i 1) end c)))
+    (if (fx>= i end) out
+      (h-boundary-add! v0 v1 (f64-vec-set out i (f64* (f64+ (f64-vec-ref v0 i) (f64-vec-ref v1 i)) c)) (fx+ i 1) end c)))
 
   ;; Applies Hadamard row 1 ((v0 - v1) * c) branch-free across [i..end) (1 store -> 128-bit SSE2 SIMD!).
   (def- h-boundary-sub! ((v0 f64-vec) (v1 f64-vec) (out !f64-vec) (i i64) (end i64) (c f64)) -> !f64-vec
-    (if (fx>= i end)
-      out
-      (h-boundary-sub! v0 v1
-                       (f64-vec-set out i (f64* (f64- (f64-vec-ref v0 i) (f64-vec-ref v1 i)) c))
-                       (fx+ i 1) end c)))
+    (if (fx>= i end) out
+      (h-boundary-sub! v0 v1 (f64-vec-set out i (f64* (f64- (f64-vec-ref v0 i) (f64-vec-ref v1 i)) c)) (fx+ i 1) end c)))
 
   ;; Applies Pauli-Y on a boundary qubit q0 >= local-n for block b, returning a unique !f64-vec.
   (def- y-boundary-buf! ((src f64-vec) (out !f64-vec) (i i64) (blk i64) (hi bool)) -> !f64-vec
-    (if (fx>= i blk)
-      out
+    (if (fx>= i blk) out
       (let* ((j (fx+ i blk)) (r0 (f64-vec-ref src i)) (x0 (f64-vec-ref src j)))
         (y-boundary-buf! src (f64-vec-set (f64-vec-set out i (if hi (f64- 0.0 x0) x0))
                                           j (if hi r0 (f64- 0.0 r0))) (fx+ i 1) blk hi))))
@@ -1307,28 +1318,49 @@
              (lincomb-buf! v0 v1 (f64-vec-make b2 0.0) 0 blk (f64* cp st) (f64* sp st) (f64* cpl ct) (f64* spl ct))
              (u3-row0-buf! v0 v1 (f64-vec-make b2 0.0) 0 blk ct (f64- 0.0 (f64* cl st)) (f64- 0.0 (f64* sl st)))))))))
 
+  ;; Strided 128-bit SIMD span selector for single-bit mask s >= 16 across [0..2*blk).
+  (def- cond-select-s! ((self &f64-vec) (part &f64-vec) (out !f64-vec) (base i64) (end i64) (s i64) (step i64)) -> !f64-vec
+    (if (fx>= base end) out
+      (cond-select-s! self part (copy-span! part (fx+ base s) (copy-span! self base out base 0 s) (fx+ base s) 0 s)
+                      (fx+ base step) end s step)))
+
   ;; Selects lane i and i+blk from partner when (i & cmask) == cmask, else from self, returning !f64-vec.
   (def- cond-select-buf! ((self f64-vec) (part f64-vec) (out !f64-vec) (i i64) (blk i64) (cmask i64)) -> !f64-vec
-    (if (fx>= i blk)
-      out
-      (let* ((j (fx+ i blk)) (hit (fx= (fxand i cmask) cmask))
-             (vr (if hit (f64-vec-ref part i) (f64-vec-ref self i)))
-             (vx (if hit (f64-vec-ref part j) (f64-vec-ref self j))))
-        (cond-select-buf! self part (f64-vec-set (f64-vec-set out i vr) j vx) (fx+ i 1) blk cmask))))
+    (cond
+      ((and (fx= i 0) (fx>= cmask 16) (fx= (fxand cmask (fx- cmask 1)) 0))
+       (cond-select-s! self part out 0 (fxshl blk 1) cmask (fxshl cmask 1)))
+      ((fx>= i blk) out)
+      (t
+       (let* ((j (fx+ i blk)) (hit (fx= (fxand i cmask) cmask)))
+         (cond-select-buf! self part (f64-vec-set (f64-vec-set out i (if hit (f64-vec-ref part i) (f64-vec-ref self i)))
+                                                  j (if hit (f64-vec-ref part j) (f64-vec-ref self j)))
+                           (fx+ i 1) blk cmask)))))
+
+  ;; Strided 128-bit SIMD mixed swap for lbit >= 16 across [0..2*blk).
+  (def- swap-mixed-s! ((self &f64-vec) (part &f64-vec) (out !f64-vec) (base i64) (end i64) (s i64) (step i64) (hi-on bool))
+    -> !f64-vec
+    (if (fx>= base end) out
+      (let* ((b1 (fx+ base s))
+             ((o1 !f64-vec) (if hi-on (copy-span! part b1 out base 0 s) (copy-span! self base out base 0 s))))
+        (swap-mixed-s! self part (if hi-on (copy-span! self b1 o1 b1 0 s) (copy-span! part base o1 b1 0 s))
+                       (fx+ base step) end s step hi-on))))
 
   ;; Swaps local bit lo with high bit hi across combined [re|im] output block b and its partner, returning !f64-vec.
   (def- swap-mixed-buf! ((self f64-vec) (part f64-vec) (out !f64-vec) (i i64) (blk i64)
                          (lbit i64) (hi-on bool)) -> !f64-vec
-    (if (fx>= i blk)
-      out
-      (let* ((j (fx+ i blk)) (lon (not (fx= (fxand i lbit) 0)))
-             (vr (cond ((and (not hi-on) lon) (f64-vec-ref part (fx- i lbit)))
-                       ((and hi-on (not lon)) (f64-vec-ref part (fx+ i lbit)))
-                       (t (f64-vec-ref self i))))
-             (vx (cond ((and (not hi-on) lon) (f64-vec-ref part (fx- j lbit)))
-                       ((and hi-on (not lon)) (f64-vec-ref part (fx+ j lbit)))
-                       (t (f64-vec-ref self j)))))
-        (swap-mixed-buf! self part (f64-vec-set (f64-vec-set out i vr) j vx) (fx+ i 1) blk lbit hi-on))))
+    (cond
+      ((and (fx= i 0) (fx>= lbit 16))
+       (swap-mixed-s! self part out 0 (fxshl blk 1) lbit (fxshl lbit 1) hi-on))
+      ((fx>= i blk) out)
+      (t
+       (let* ((j (fx+ i blk)) (lon (not (fx= (fxand i lbit) 0)))
+              (vr (cond ((and (not hi-on) lon) (f64-vec-ref part (fx- i lbit)))
+                        ((and hi-on (not lon)) (f64-vec-ref part (fx+ i lbit)))
+                        (t (f64-vec-ref self i))))
+              (vx (cond ((and (not hi-on) lon) (f64-vec-ref part (fx- j lbit)))
+                        ((and hi-on (not lon)) (f64-vec-ref part (fx+ j lbit)))
+                        (t (f64-vec-ref self j)))))
+         (swap-mixed-buf! self part (f64-vec-set (f64-vec-set out i vr) j vx) (fx+ i 1) blk lbit hi-on)))))
 
   ;; Returns t iff boundary gate g is a pure permutation of the 8 block pointers (zero data copies needed!).
   (def- gate-block-perm? ((g QGate) (local-n i64)) -> bool
@@ -1538,9 +1570,7 @@
 
   ;; Builds QFT H + CP layers for j = n-1 down to 0.
   (def- qft-layers ((j i64) (acc (list QGate))) -> (list QGate)
-    (if (fx< j 0)
-      acc
-      (qft-layers (fx- j 1) (qft-cp-loop j (fx- j 1) (f64* 0.5 (pi-f64)) (cons (qgate-h j) acc)))))
+    (if (fx< j 0) acc (qft-layers (fx- j 1) (qft-cp-loop j (fx- j 1) (f64* 0.5 (pi-f64)) (cons (qgate-h j) acc)))))
 
   ;; Appends bit-reversal SWAP(j, n-1-j) gates for j = 0..n/2-1.
   (def- qft-swaps ((j i64) (half i64) (n i64) (acc (list QGate))) -> (list QGate)
@@ -1550,16 +1580,12 @@
   (def qsv-qft-circuit ((n-qubits int)) -> (r/Result (vec QGate) str)
     (if (not (and (fixnump n-qubits) (fx>= (to-fx n-qubits) 1) (fx<= (to-fx n-qubits) 25)))
       (r/Err "qsv: invalid n-qubits for QFT")
-      (let* ((n (to-fx n-qubits))
-             (gs (qft-swaps 0 (fxshr n 1) n (qft-layers (fx- n 1) nil))))
-        (r/Ok (apply vec (reverse gs))))))
+      (let ((n (to-fx n-qubits))) (r/Ok (apply vec (reverse (qft-swaps 0 (fxshr n 1) n (qft-layers (fx- n 1) nil))))))))
 
   ;; Appends inverse controlled-phase rotations CP(k, j, -pi / 2^(j-k)) for k = 0..j-1.
   (def- iqft-cp-loop ((j i64) (k i64) (acc (list QGate))) -> (list QGate)
-    (if (fx>= k j)
-      acc
-      (let ((ang (f64/ (f64- 0.0 (pi-f64)) (f64 (fxshl 1 (fx- j k))))))
-        (iqft-cp-loop j (fx+ k 1) (cons (qgate-cp k j ang) acc)))))
+    (if (fx>= k j) acc
+      (iqft-cp-loop j (fx+ k 1) (cons (qgate-cp k j (f64/ (f64- 0.0 (pi-f64)) (f64 (fxshl 1 (fx- j k))))) acc))))
 
   ;; Builds inverse QFT layers for j = 0..n-1.
   (def- iqft-layers ((j i64) (n i64) (acc (list QGate))) -> (list QGate)
@@ -1569,10 +1595,7 @@
   (def qsv-iqft-circuit ((n-qubits int)) -> (r/Result (vec QGate) str)
     (if (not (and (fixnump n-qubits) (fx>= (to-fx n-qubits) 1) (fx<= (to-fx n-qubits) 25)))
       (r/Err "qsv: invalid n-qubits for IQFT")
-      (let* ((n (to-fx n-qubits))
-             (sw (qft-swaps 0 (fxshr n 1) n nil))
-             (gs (iqft-layers 0 n sw)))
-        (r/Ok (apply vec (reverse gs))))))
+      (let ((n (to-fx n-qubits))) (r/Ok (apply vec (reverse (iqft-layers 0 n (qft-swaps 0 (fxshr n 1) n nil))))))))
 
   ;; Shared QFT/IQFT executor preserving full wide-int validation in qsv-run-circuit-par.
   (def- (run-qft-common a) ((raw-sv a) (inv bool) (par bool) (workers int)) -> (r/Result Statevector str)
@@ -1861,69 +1884,51 @@
 
   ;; Returns squared L2 norm ||psi||_2^2 of a validated Statevector.
   (def (qsv-norm2 a) ((raw-sv a)) -> (r/Result f64 str)
-    (match (qsv-validate raw-sv)
-      ((r/Err e) (r/Err e))
-      ((r/Ok s)
-       (let ((n2 (sv-norm2-raw (statevector-re s) (statevector-im s))))
-         (if (q-finite? n2) (r/Ok n2) (r/Err "qsv: norm2 overflow"))))))
+    (match (qsv-validate raw-sv) ((r/Err e) (r/Err e))
+      ((r/Ok s) (let ((n2 (sv-norm2-raw (statevector-re s) (statevector-im s))))
+                  (if (q-finite? n2) (r/Ok n2) (r/Err "qsv: norm2 overflow"))))))
 
   ;; Returns Euclidean norm ||psi||_2 of a validated Statevector.
   (def (qsv-norm a) ((raw-sv a)) -> (r/Result f64 str)
-    (match (qsv-norm2 raw-sv)
-      ((r/Err e) (r/Err e))
-      ((r/Ok n2) (r/Ok (f64sqrt (if (f64< n2 0.0) 0.0 n2))))))
+    (match (qsv-norm2 raw-sv) ((r/Err e) (r/Err e)) ((r/Ok n2) (r/Ok (f64sqrt (if (f64< n2 0.0) 0.0 n2))))))
 
   ;; Fills Born measurement probabilities p[i] = re[i]^2 + im[i]^2.
   (def- probs-loop! ((re f64-vec) (im f64-vec) (out !f64-vec) (i i64) (dim i64)) -> f64-vec
-    (if (fx>= i dim)
-      out
+    (if (fx>= i dim) out
       (let ((r0 (f64-vec-ref re i)) (x0 (f64-vec-ref im i)))
         (probs-loop! re im (f64-vec-set out i (f64+ (f64* r0 r0) (f64* x0 x0))) (fx+ i 1) dim))))
 
   ;; Returns the length-2^n Born probability vector of a validated Statevector.
   (def (qsv-probs a) ((raw-sv a)) -> (r/Result f64-vec str)
-    (match (qsv-validate raw-sv)
-      ((r/Err e) (r/Err e))
-      ((r/Ok s)
-       (let* ((dim (fxshl 1 (to-fx (statevector-n-qubits s))))
-              (ps (probs-loop! (statevector-re s) (statevector-im s) (f64-vec-make dim 0.0) 0 dim)))
-         (if (q-finite-vec? ps) (r/Ok ps) (r/Err "qsv: probability overflow"))))))
+    (match (qsv-validate raw-sv) ((r/Err e) (r/Err e))
+      ((r/Ok s) (let* ((dim (fxshl 1 (to-fx (statevector-n-qubits s))))
+                       (ps (probs-loop! (statevector-re s) (statevector-im s) (f64-vec-make dim 0.0) 0 dim)))
+                  (if (q-finite-vec? ps) (r/Ok ps) (r/Err "qsv: probability overflow"))))))
 
   ;; Returns complex inner product <a|b> = (Re . Im) of two same-dimension Statevectors.
   (def (qsv-inner-product a b) ((raw-a a) (raw-b b)) -> (r/Result (pair f64 f64) str)
-    (match (qsv-validate raw-a)
-      ((r/Err e) (r/Err e))
+    (match (qsv-validate raw-a) ((r/Err e) (r/Err e))
       ((r/Ok sa)
-       (match (qsv-validate raw-b)
-         ((r/Err e) (r/Err e))
+       (match (qsv-validate raw-b) ((r/Err e) (r/Err e))
          ((r/Ok sb)
           (if (not (fx= (to-fx (statevector-n-qubits sa)) (to-fx (statevector-n-qubits sb))))
             (r/Err "qsv: statevector qubit count mismatch")
-            (let* ((ar (statevector-re sa)) (ai (statevector-im sa))
-                   (br (statevector-re sb)) (bi (statevector-im sb))
+            (let* ((ar (statevector-re sa)) (ai (statevector-im sa)) (br (statevector-re sb)) (bi (statevector-im sb))
                    (rr (f64+ (f64-vec-dot ar br) (f64-vec-dot ai bi)))
                    (ri (f64- (f64-vec-dot ar bi) (f64-vec-dot ai br))))
-              (if (and (q-finite? rr) (q-finite? ri))
-                (r/Ok (cons rr ri))
-                (r/Err "qsv: inner product overflow")))))))))
+              (if (and (q-finite? rr) (q-finite? ri)) (r/Ok (cons rr ri)) (r/Err "qsv: inner product overflow")))))))))
 
   ;; Returns pure-state fidelity |<a|b>|^2 in [0.0, 1.0].
   (def (qsv-fidelity a b) ((raw-a a) (raw-b b)) -> (r/Result f64 str)
-    (match (qsv-inner-product raw-a raw-b)
-      ((r/Err e) (r/Err e))
-      ((r/Ok ip)
-       (let ((f (f64+ (f64* (car ip) (car ip)) (f64* (cdr ip) (cdr ip)))))
-         (if (q-finite? f) (r/Ok f) (r/Err "qsv: fidelity overflow"))))))
+    (match (qsv-inner-product raw-a raw-b) ((r/Err e) (r/Err e))
+      ((r/Ok ip) (let ((f (f64+ (f64* (car ip) (car ip)) (f64* (cdr ip) (cdr ip)))))
+                   (if (q-finite? f) (r/Ok f) (r/Err "qsv: fidelity overflow"))))))
 
   ;; Directly sums Born probabilities (p0, p1) for qubit bit mask bit so zero-amplitude branches stay exact 0.0.
-  (def- prob01-loop ((re f64-vec) (im f64-vec) (i i64) (dim i64) (bit i64) (p0 f64) (p1 f64))
-    -> (values f64 f64)
-    (if (fx>= i dim)
-      (values p0 p1)
-      (let* ((r0 (f64-vec-ref re i)) (x0 (f64-vec-ref im i))
-             (w (f64+ (f64* r0 r0) (f64* x0 x0))))
-        (if (fx= (fxand i bit) 0)
-          (prob01-loop re im (fx+ i 1) dim bit (f64+ p0 w) p1)
+  (def- prob01-loop ((re f64-vec) (im f64-vec) (i i64) (dim i64) (bit i64) (p0 f64) (p1 f64)) -> (values f64 f64)
+    (if (fx>= i dim) (values p0 p1)
+      (let* ((r0 (f64-vec-ref re i)) (x0 (f64-vec-ref im i)) (w (f64+ (f64* r0 r0) (f64* x0 x0))))
+        (if (fx= (fxand i bit) 0) (prob01-loop re im (fx+ i 1) dim bit (f64+ p0 w) p1)
           (prob01-loop re im (fx+ i 1) dim bit p0 (f64+ p1 w))))))
 
   ;; Projects and renormalizes one amplitude plane onto (i & bit) == want-bit.
@@ -1938,23 +1943,18 @@
   (def (qsv-measure-qubit a) ((raw-sv a) (q int) (seed int)) -> (r/Result QsvMeasureResult str)
     (if (not (and (fixnump q) (fixnump seed)))
       (r/Err "qsv: qubit index or seed outside fixnum range")
-      (match (qsv-validate raw-sv)
-        ((r/Err e) (r/Err e))
+      (match (qsv-validate raw-sv) ((r/Err e) (r/Err e))
         ((r/Ok s)
          (let ((n (to-fx (statevector-n-qubits s))) (qi (to-fx q)))
-           (if (not (q-in-range? qi n))
-             (r/Err "qsv: qubit index out of bounds")
-             (let* ((dim (fxshl 1 n)) (bit (fxshl 1 qi))
-                    (re (statevector-re s)) (im (statevector-im s)))
+           (if (not (q-in-range? qi n)) (r/Err "qsv: qubit index out of bounds")
+             (let* ((dim (fxshl 1 n)) (bit (fxshl 1 qi)) (re (statevector-re s)) (im (statevector-im s)))
                (bind ((p0 f64) (p1 f64)) (prob01-loop re im 0 dim bit 0.0 0.0)
                  (let ((tot (f64+ p0 p1)))
                    (if (not (and (q-finite? tot) (f64> tot 1.0e-300)))
                      (r/Err "qsv: cannot measure zero-norm statevector")
                      (let* ((u (car (q-prng-f64 (to-fx seed))))
                             (out (if (and (f64> p0 0.0) (or (not (f64> p1 0.0)) (f64< (f64* u tot) p0))) 0 1))
-                            (pk (if (fx= out 0) p0 p1))
-                            (want-bit (if (fx= out 0) 0 bit))
-                            (inv (f64/ 1.0 (f64sqrt pk)))
+                            (pk (if (fx= out 0) p0 p1)) (want-bit (if (fx= out 0) 0 bit)) (inv (f64/ 1.0 (f64sqrt pk)))
                             (nre (collapse-plane! re (f64-vec-make dim 0.0) 0 dim bit want-bit inv))
                             (nim (collapse-plane! im (f64-vec-make dim 0.0) 0 dim bit want-bit inv)))
                        (r/Ok (make-qsvmeasureresult out (f64/ pk tot)
@@ -1982,17 +1982,13 @@
   (def (qsv-measure-shots a) ((raw-sv a) (shots int) (seed int)) -> (r/Result i64-vec str)
     (if (not (and (fixnump shots) (fixnump seed)))
       (r/Err "qsv: shots or seed outside fixnum range")
-      (match (qsv-validate raw-sv)
-        ((r/Err e) (r/Err e))
+      (match (qsv-validate raw-sv) ((r/Err e) (r/Err e))
         ((r/Ok s)
          (let ((sh (to-fx shots)) (maxs (to-fx (quantumlimits-max-shots (statevector-limits s)))))
-           (if (or (fx< sh 1) (fx> sh maxs))
-             (r/Err "qsv: shots out of range")
+           (if (or (fx< sh 1) (fx> sh maxs)) (r/Err "qsv: shots out of range")
              (let* ((dim (fxshl 1 (to-fx (statevector-n-qubits s))))
-                    (built (build-cdf! (statevector-re s) (statevector-im s)
-                                       (f64-vec-make dim 0.0) 0 dim 0.0))
+                    (built (build-cdf! (statevector-re s) (statevector-im s) (f64-vec-make dim 0.0) 0 dim 0.0))
                     (cdf (car built)) (tot (cdr built)))
                (if (not (and (q-finite? tot) (f64> tot 1.0e-300)))
                  (r/Err "qsv: cannot sample zero-norm statevector")
-                 (r/Ok (sample-shots-loop! cdf tot (fx- dim 1) (i64-vec-make sh 0)
-                                           0 sh (to-fx seed))))))))))))
+                 (r/Ok (sample-shots-loop! cdf tot (fx- dim 1) (i64-vec-make sh 0) 0 sh (to-fx seed))))))))))))

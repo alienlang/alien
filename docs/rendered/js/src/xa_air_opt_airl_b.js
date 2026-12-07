@@ -4439,7 +4439,10 @@ function xaAirOptLFn(fn0) {
   const f1 = xaAirOptLicmFn(f0);
   const caps1 = xaAirFnCaps(f1);
   const f2 = (
-    ((!(al_eq(f1, f0))) && numberp(caps1) && (!((caps1 & 512n) === 0n)))
+    ((!(al_eq(f1, f0))) &&
+      numberp(caps1) &&
+      (!((caps1 & 512n) === 0n)) &&
+      (!(al_len(xaAirFnBlocks(f1)) === al_len(xaAirFnBlocks(f0)))))
       ? xaAirOptLFnCore(f1)
       : f1
   );

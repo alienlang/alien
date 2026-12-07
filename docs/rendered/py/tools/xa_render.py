@@ -179,7 +179,7 @@ def xar_run_render_file(opts: dict[Any, Any]) -> int:
                 )(*((
                         xar_render_compact_src(src, tail(pres), opts)
                         if al_equal(lang, "compact")
-                        else xar_render_program_src(src, xar_t18c_erase_forms(tail(pres), None), lang, want_ann)
+                        else xar_render_program_src(src, tail(pres), lang, want_ann)
                     ))))
             )
             if (not (vecp(tr) and al_eq(al_at(tr, 0), sym("ok")))):
