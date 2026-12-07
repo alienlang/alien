@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Local names that could capture dual-entry calls: a parameter named like its function's raw worker still lets the
+;; boxed wrapper reach the worker, and a function that binds an f64 builtin name (a parameter, a `let` or `lambda`
+;; binder, a `match` pattern variable) keeps the boxed convention, so a call of that local hands back the caller's own
+;; float, as the evaluator does, instead of a re-boxed raw parameter.
+(module r16sh
+  (export Opt Som Non f-shadow f-letsh f-lamsh f-match)
+  (data Opt (Som (v any)) (Non))
+  ;; Calls the parameter named f64+ (not the builtin) on x.
+  (def f-shadow ((x f64) (f64+ any)) -> f64 (f64+ x 0.0))
+  ;; Calls a local named f64* (not the builtin) on x.
+  (def f-letsh ((x f64)) -> f64 (let ((f64* (lambda (a b) a))) (f64* x 2.0)))
+  ;; Calls a lambda whose parameter named f64- (not the builtin) is the first-element function.
+  (def f-lamsh ((x f64)) -> f64 ((lambda (f64-) (f64- x 1.0)) (lambda (a b) a)))
+  ;; Calls the function a `match` pattern binds to f64/ (not the builtin) on x.
+  (def f-match ((x f64) (o Opt)) -> f64 (match o ((Som f64/) (f64/ x 3.0)) (Non x))))
+(import r16sh :as m)
+;; Doubles its parameter, which is named like this function's raw worker.
+(def foo ((__air_lam_foo_f64 f64)) -> f64 (f64* __air_lam_foo_f64 2.0))
+;; Identity, to use a function as a value.
+(def- id (x) x)
+;; Squares x (a fresh float).
+(def- sq ((x f64)) -> f64 (f64* x x))
+;; The worker-name results, whether each result is `eq` to x, then the values.
+(def main ()
+  (let* ((x (sq 1.5))
+         (first (lambda (a b) a)))
+    (list (foo 3.0) (funcall (id foo) 3.0)
+          (eq (m/f-shadow x first) x) (eq (m/f-letsh x) x) (eq (m/f-lamsh x) x) (eq (m/f-match x (m/Som first)) x)
+          (eq (m/f-match x (m/Non)) x)
+          (list (m/f-shadow x first) (m/f-letsh x) (m/f-lamsh x) (m/f-match x (m/Som first))))))

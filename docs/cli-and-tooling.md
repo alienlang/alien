@@ -317,7 +317,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - Verification & extraction: `--verify`, `--verify-native`, `--lean`
   - Source/IR/tooling utilities: `--fmt` (`--fmt-in-place`/`--fmt-check`), `--xao-cache` / `--auto-xao`, `--emit-air` / `--emit-air-l`, `--expand-macros` (`--macroexpand`), `--render`, `--setup-git-diff`, `--reader-self-test`, standalone `--assemble`
   - Daemon lifecycle commands: `--daemon-start`, `--daemon-stop`, `--daemon-status` *(pass `--no-typecheck` per request on `--fast` or `--eval-fast` instead)*
-- **`-O2 --no-typecheck` parity**: Conservatively disables type-assumed guard elision so runtime safety and `-O1 == -O2` guard parity remain preserved. At every tier, `--no-typecheck` also turns off closed-world `def-` guard elision and the unboxed `f64` internal calling convention.
+- **`-O2 --no-typecheck` parity**: Conservatively disables type-assumed guard elision so runtime safety and `-O1 == -O2` guard parity remain preserved. At every tier, `--no-typecheck` also turns off closed-world `def-` guard elision and the unboxed `f64` internal calling convention, including the dual entries of exported `f64` functions.
 - **Runtime safety invariant**: `--no-typecheck` **never** disables memory safety, runtime parameter/return/struct/`pvec`/`opt:*`/`tup:N`/`future` guards, `!T` uniqueness checks, `--caps` capability isolation, or W^X / `seccomp-bpf` sandbox limits.
 
 ### `--strict-types` Reference & Compatibility

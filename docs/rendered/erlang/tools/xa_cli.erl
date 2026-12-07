@@ -22,6 +22,7 @@ xac_compiler_modules() ->
         "xa_air_lower_plan.aln",
         "xa_air_lower_expr.aln",
         "xa_air_lower_mod.aln",
+        "xa_air_lower_dual.aln",
         "xa_air_lower_h2l.aln",
         "xa_air_lower_h2l_ops.aln",
         "xa_air_lower_h2l_flow.aln",

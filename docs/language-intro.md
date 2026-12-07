@@ -60,7 +60,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
   - Run untrusted or agent-generated code with zero ambient authority via [Tier-1 in-process W^X, fuel, and memory limits](verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox) (`--sandbox`).
   - Isolate higher-risk code inside [Tier-2 OS-isolated `seccomp-bpf` subprocesses](verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit) (`--safe-jit`).
 - **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 15 Native Tools)**:
-  - The entire 178-module compiler (`157` core + `20` opt-in ACR), all 15 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
+  - The entire 179-module compiler (`159` core + `20` opt-in ACR), all 15 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
   - Every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
 - **Full Stack on One Language (`exp.*`, `0` Core Bytes Added)**:
   - Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](ALIEN-DB-GUIDE.md)), web servers and RPC ([AlienWeb](ALIEN-WEB-GUIDE.md)), native iOS/Android UI ([AlienTouch](EXP-TOUCH.md)), full-stack ML ([Alien-ML](ML-GUIDE.md)), and columnar analytics ([AlienDW](ALIEN-DW-GUIDE.md)).
@@ -94,7 +94,7 @@ See the **[Language Guide](language-guide.md#execution--checking-tradeoff-contin
             -> static ELF64 · ELF64/Mach-O/COFF .o · .wasm/WASI · XAO7 · W^X JIT
 ```
 
-One compiler (174 Stage-0 Alien modules under [`src/`](../src/): 154 core + 20 opt-in ACR) lowers user code and the runtime through a single pipeline with no external assembler, linker, or libc for default Linux ELF64 executables or `.o`/`.obj`/`.wasm` emission:
+One compiler (179 Stage-0 Alien modules under [`src/`](../src/): 159 core + 20 opt-in ACR) lowers user code and the runtime through a single pipeline with no external assembler, linker, or libc for default Linux ELF64 executables or `.o`/`.obj`/`.wasm` emission:
 
 - **[10 supported targets](MULTI-TARGET.md#1-supported-targets--default-static-invariant) across 3 architectures**:
   - `x86-64-linux`, `aarch64-linux`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-linux-android`, `x86-64-linux-android`, `x86-64-pc-windows-msvc`, `wasm32-unknown-unknown`, and `wasm32-wasi`.

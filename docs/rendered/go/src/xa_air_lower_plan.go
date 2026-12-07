@@ -2568,19 +2568,21 @@ func xaAirLPlanCallOpts(fnName any, argc any, args any, env any, fnSigs any, inT
 		} else if (argc > 1030) {
 			return xaAirErr("Too many call arguments (max 1030)")
 		} else {
+			wn := xaAirLDualTarget(sig)
+			s := func() any { if (wn == nil) { return sig }; return xaSbGetVal(wn, fnSigs) }()
 			return xaAirOk(
 				[]any{
 					alSym("call-fn"),
 					[]any{
-						fnName,
+						func() any { if (wn == nil) { return fnName }; return wn }(),
 						retcnt,
 						fcaps,
 						inTail,
 						wantMv,
-						nth(3, sig),
-						nth(4, sig),
-						func() any { if (xaListLen(sig) > 5) { return nth(5, sig) }; return nil }(),
-						func() any { if ((xaListLen(sig) > 7) && alEq(nth(6, sig), alSym("sacc"))) { return nth(7, sig) }; return nil }(),
+						nth(3, s),
+						nth(4, s),
+						func() any { if (xaListLen(s) > 5) { return nth(5, s) }; return nil }(),
+						func() any { if ((xaListLen(s) > 7) && alEq(nth(6, s), alSym("sacc"))) { return nth(7, s) }; return nil }(),
 					},
 				},
 			)

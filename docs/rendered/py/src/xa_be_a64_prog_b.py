@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 0 structs | 7 effectful]
+# [Alien pure view (python) | 127 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1053,10 +1053,30 @@ def xa_be_a64_build_elf_from_air_opts(forms, caps_str, shk, prof, pure, o2, cont
         xa_be_a64_cli_lse_p()
     ), prof)
 
-# Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+# Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
 # fused parallel pipeline for >=64 definitions.
 # !caps: (!jit !io !try)
-def xa_be_a64_build_elf_from_cmod(cmod0, prof):
+def xa_be_a64_build_elf_from_cmod(cmod, prof):
+    return xa_be_a64_build_elf_from_cmod_tgt(xa_be_a64_cmod_with_tgt(cmod), prof)
+
+# `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
+# xa-air-l-dual-thin, which expects the x86-64 -O2 inliner only on x86-64) see the ISA being compiled.
+def xa_be_a64_cmod_with_tgt(cmod):
+    mo = xa_cmod_mt_opts(cmod)
+    if (pairp(mo) and (not (nth(0, mo) is None))):
+        return cmod
+    else:
+        return xa_cmod_set_cflags(
+            cmod,
+            xa_cflags_with_mt(
+                xa_cmod_cflags(cmod),
+                cons(xa_tgt_lookup("aarch64-linux"), (tail(mo) if pairp(mo) else [None, None, "", 0, 0]))
+            )
+        )
+
+# Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
+# !caps: (!jit !io !try)
+def xa_be_a64_build_elf_from_cmod_tgt(cmod0, prof):
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)

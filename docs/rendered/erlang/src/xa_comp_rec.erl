@@ -2006,7 +2006,7 @@ xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps) ->
     Names = al_cdr(Ir),
     Bottoms = xa_air_l_cw_bot_kinds(Names, #{}),
     Eh = al_cons(Elig, Hyps),
-    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, Bottoms, #{}, nil, nil, #{}, #{}, Eh, #{}]),
+    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, Bottoms, #{}, nil, nil, #{}, #{}, Eh, #{}, #{}]),
     Fx = xa_air_l_cw_fix(
         Names,
         Bottoms,
@@ -2028,6 +2028,7 @@ xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps) ->
         al_at(Ctx1, 8),
         al_at(Ctx1, 9),
         Eh,
+        #{},
         #{}
     ]),
     case al_null(al_cdr(Fx)) of

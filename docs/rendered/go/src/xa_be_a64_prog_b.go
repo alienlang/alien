@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 127 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1186,10 +1186,33 @@ func xaBeA64BuildElfFromAirOpts(forms any, capsStr any, shk any, prof any, pure 
 	)
 }
 
-// Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+// Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
 // fused parallel pipeline for >=64 definitions.
 // !caps: (!jit !io !try)
-func xaBeA64BuildElfFromCmod(cmod0 any, prof any) any {
+func xaBeA64BuildElfFromCmod(cmod any, prof any) any {
+	return xaBeA64BuildElfFromCmodTgt(xaBeA64CmodWithTgt(cmod), prof)
+}
+
+// `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
+// xa-air-l-dual-thin, which expects the x86-64 -O2 inliner only on x86-64) see the ISA being compiled.
+func xaBeA64CmodWithTgt(cmod any) any {
+	mo := xaCmodMtOpts(cmod)
+	if (pairp(mo) && (!(nth(0, mo) == nil))) {
+		return cmod
+	} else {
+		return xaCmodSetCflags(
+			cmod,
+			xaCflagsWithMt(
+				xaCmodCflags(cmod),
+				alCons(xaTgtLookup("aarch64-linux"), func() any { if pairp(mo) { return alTail(mo) }; return []any{nil, nil, "", 0, 0} }()),
+			),
+		)
+	}
+}
+
+// Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
+// !caps: (!jit !io !try)
+func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
