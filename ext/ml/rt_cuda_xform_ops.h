@@ -1628,6 +1628,165 @@ extern "C" __global__ void alien_xf_norm_fwd_v4(const void *x, const void *r, co
     }
     h_st4(y, base, (dt >> 6) & 1, o);
 }
+
+// Fused (residual-add +) RMSNorm / LayerNorm forward, 8 columns per thread.
+// Handles D up to 8192 (1024 threads * 8 elements). Same args as norm_fwd_v4.
+extern "C" __global__ void alien_xf_norm_fwd_v8(const void *x, const void *r, const void *rbias,
+                                                const void *w, const void *b, void *xsum, void *y,
+                                                float *inv_out, int M, int D, float eps, int dt, int ln) {
+    __shared__ float sh[32];
+    int row = blockIdx.x;
+    int j0 = threadIdx.x << 3;
+    bool on = j0 < D;
+    i64 base = (i64)row * D + j0;
+    float va[4] = {0,0,0,0}, vb[4] = {0,0,0,0};
+    float s1 = 0.f;
+    if (on) {
+        h_ld4(x, base, dt & 1, va);
+        h_ld4(x, base + 4, dt & 1, vb);
+        if (r) {
+            float t[4];
+            h_ld4(r, base, (dt >> 1) & 1, t);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) va[k] += t[k];
+            h_ld4(r, base + 4, (dt >> 1) & 1, t);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) vb[k] += t[k];
+        }
+        if (rbias) {
+            float t[4];
+            h_ld4(rbias, j0, (dt >> 2) & 1, t);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) va[k] += t[k];
+            h_ld4(rbias, j0 + 4, (dt >> 2) & 1, t);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) vb[k] += t[k];
+        }
+        if (xsum) {
+            h_st4(xsum, base, (dt >> 5) & 1, va);
+            h_st4(xsum, base + 4, (dt >> 5) & 1, vb);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) s1 += va[k] + vb[k];
+    }
+    float mean = 0.f;
+    if (ln) {
+        mean = h_block_sum(s1, sh) / (float)D;
+        __syncthreads();
+    }
+    float ss = 0.f;
+    if (on) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float ca = va[k] - mean, cb = vb[k] - mean;
+            ss += ca * ca + cb * cb;
+        }
+    }
+    float tot = h_block_sum(ss, sh);
+    float inv = rsqrtf(tot / (float)D + eps);
+    if (inv_out && threadIdx.x == 0) inv_out[row] = inv;
+    if (!on) return;
+    float wa[4] = {1,1,1,1}, wb[4] = {1,1,1,1}, ba[4] = {0,0,0,0}, bb[4] = {0,0,0,0}, oa[4], ob[4];
+    if (w) { h_ld4(w, j0, (dt >> 3) & 1, wa); h_ld4(w, j0 + 4, (dt >> 3) & 1, wb); }
+    if (b) { h_ld4(b, j0, (dt >> 4) & 1, ba); h_ld4(b, j0 + 4, (dt >> 4) & 1, bb); }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        oa[k] = (va[k] - mean) * inv;
+        ob[k] = (vb[k] - mean) * inv;
+        if (w) { oa[k] *= wa[k]; ob[k] *= wb[k]; }
+        if (b) { oa[k] += ba[k]; ob[k] += bb[k]; }
+    }
+    h_st4(y, base, (dt >> 6) & 1, oa);
+    h_st4(y, base + 4, (dt >> 6) & 1, ob);
+}
+
+// RMSNorm backward dx, 8 elements per thread.
+extern "C" __global__ void alien_xf_rmsnorm_dx_v8(const void *dy, const void *x, const void *w,
+                                                   const float *inv, const void *dres, void *dx,
+                                                   void *dx2, int M, int D, int dt) {
+    __shared__ float sh[32];
+    int row = blockIdx.x;
+    if (row >= M) return;
+    int j0 = threadIdx.x << 3;
+    bool on = j0 < D;
+    i64 base = (i64)row * D + j0;
+    float iv = inv[row];
+    float dya[4]={0,0,0,0}, dyb[4]={0,0,0,0};
+    float xa[4]={0,0,0,0}, xb[4]={0,0,0,0};
+    float wa[4]={1,1,1,1}, wb[4]={1,1,1,1};
+    float dot = 0.f;
+    if (on) {
+        h_ld4(dy, base, dt & 1, dya);
+        h_ld4(dy, base + 4, dt & 1, dyb);
+        h_ld4(x, base, (dt >> 1) & 1, xa);
+        h_ld4(x, base + 4, (dt >> 1) & 1, xb);
+        if (w) { h_ld4(w, j0, (dt >> 2) & 1, wa); h_ld4(w, j0 + 4, (dt >> 2) & 1, wb); }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float ga = dya[k] * wa[k], gb = dyb[k] * wb[k];
+            float xha = xa[k] * iv, xhb = xb[k] * iv;
+            dot += ga * xha + gb * xhb;
+        }
+    }
+    float mean_dot = h_block_sum(dot, sh) / (float)D;
+    if (!on) return;
+    float oa[4], ob[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float ga = dya[k] * wa[k], gb = dyb[k] * wb[k];
+        float xha = xa[k] * iv, xhb = xb[k] * iv;
+        oa[k] = iv * (ga - xha * mean_dot);
+        ob[k] = iv * (gb - xhb * mean_dot);
+    }
+    if (dres) {
+        float ra[4], rb[4];
+        h_ld4(dres, base, (dt >> 3) & 1, ra);
+        h_ld4(dres, base + 4, (dt >> 3) & 1, rb);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { oa[k] += ra[k]; ob[k] += rb[k]; }
+    }
+    h_st4(dx, base, (dt >> 4) & 1, oa);
+    h_st4(dx, base + 4, (dt >> 4) & 1, ob);
+    if (dx2) {
+        h_st4(dx2, base, (dt >> 5) & 1, oa);
+        h_st4(dx2, base + 4, (dt >> 5) & 1, ob);
+    }
+}
+
+// RMSNorm backward dw, 8 elements per thread. No early return before __syncthreads.
+extern "C" __global__ void alien_xf_rmsnorm_dw_v8(const void *dy, const void *x, const float *inv,
+                                                   float *dw, int M, int D, int rows, int dt) {
+    __shared__ float part[8][260]; // +4 padding avoids 4-way bank conflicts
+    int col0 = (blockIdx.x * 32 + threadIdx.x) << 3;
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    if (col0 < D) {
+        int row0 = blockIdx.y * rows, row_end = row0 + rows;
+        if (row_end > M) row_end = M;
+        for (int r = row0 + (int)threadIdx.y; r < row_end; r += (int)blockDim.y) {
+            i64 base = (i64)r * D + col0;
+            float iv = inv[r], dv[4], xv[4];
+            h_ld4(dy, base, dt & 1, dv);
+            h_ld4(x, base, (dt >> 1) & 1, xv);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[k] += dv[k] * xv[k] * iv;
+            h_ld4(dy, base + 4, dt & 1, dv);
+            h_ld4(x, base + 4, (dt >> 1) & 1, xv);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[4 + k] += dv[k] * xv[k] * iv;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) part[threadIdx.y][threadIdx.x * 8 + k] = acc[k];
+    __syncthreads();
+    if (threadIdx.y == 0 && col0 < D) {
+        float t[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) t[k] = part[0][threadIdx.x * 8 + k];
+        for (int yy = 1; yy < 8; ++yy)
+            for (int k = 0; k < 8; ++k) t[k] += part[yy][threadIdx.x * 8 + k];
+        for (int k = 0; k < 8; ++k) atomicAdd(dw + col0 + k, t[k]);
+    }
+}
 */
 
 #define XF_HOT_PTX \
@@ -3935,6 +4094,2009 @@ extern "C" __global__ void alien_xf_norm_fwd_v4(const void *x, const void *r, co
     " ret;\n" \
     "}\n"
 
+
+
+/* Vectorized v8 training kernels (8 elements per thread, 4-element aligned views) for D up to 8192.
+ * Generated with nvcc 12.8 -arch=sm_80 -ptx -O3; ptxas 12.8 and 13.0 report
+ * 0 bytes stack and spill on sm_80 and sm_90. */
+#define XF_V8_PTX \
+    ".visible .entry alien_xf_norm_fwd_v8(\n" \
+    "  .param .u64 alien_xf_norm_fwd_v8_param_0,\n" \
+    "  .param .u64 alien_xf_norm_fwd_v8_param_1,\n" \
+    "  .param .u64 alien_xf_norm_fwd_v8_param_2,\n" \
+    "  .param .u64 alien_xf_norm_fwd_v8_param_3,\n" \
+    "  .param .u64 alien_xf_norm_fwd_v8_param_4,\n" \
+    "  .param .u64 alien_xf_norm_fwd_v8_param_5,\n" \
+    "  .param .u64 alien_xf_norm_fwd_v8_param_6,\n" \
+    "  .param .u64 alien_xf_norm_fwd_v8_param_7,\n" \
+    "  .param .u32 alien_xf_norm_fwd_v8_param_8,\n" \
+    "  .param .u32 alien_xf_norm_fwd_v8_param_9,\n" \
+    "  .param .f32 alien_xf_norm_fwd_v8_param_10,\n" \
+    "  .param .u32 alien_xf_norm_fwd_v8_param_11,\n" \
+    "  .param .u32 alien_xf_norm_fwd_v8_param_12\n" \
+    ")\n" \
+    "{\n" \
+    "  .reg .pred   %p<33>;\n" \
+    "  .reg .b16   %rs<17>;\n" \
+    "  .reg .f32   %f<539>;\n" \
+    "  .reg .b32   %r<191>;\n" \
+    "  .reg .b64   %rd<51>;\n" \
+    "  // demoted variable\n" \
+    "  .shared .align 4 .b8 _ZZ20alien_xf_norm_fwd_v8E2sh[128];\n" \
+    "\n" \
+    "  ld.param.u64   %rd18, [alien_xf_norm_fwd_v8_param_0];\n" \
+    "  ld.param.u64   %rd19, [alien_xf_norm_fwd_v8_param_1];\n" \
+    "  ld.param.u64   %rd20, [alien_xf_norm_fwd_v8_param_2];\n" \
+    "  ld.param.u64   %rd21, [alien_xf_norm_fwd_v8_param_3];\n" \
+    "  ld.param.u64   %rd22, [alien_xf_norm_fwd_v8_param_4];\n" \
+    "  ld.param.u64   %rd23, [alien_xf_norm_fwd_v8_param_5];\n" \
+    "  ld.param.u64   %rd24, [alien_xf_norm_fwd_v8_param_6];\n" \
+    "  ld.param.u64   %rd25, [alien_xf_norm_fwd_v8_param_7];\n" \
+    "  ld.param.u32   %r12, [alien_xf_norm_fwd_v8_param_9];\n" \
+    "  ld.param.f32   %f217, [alien_xf_norm_fwd_v8_param_10];\n" \
+    "  ld.param.u32   %r13, [alien_xf_norm_fwd_v8_param_11];\n" \
+    "  ld.param.u32   %r14, [alien_xf_norm_fwd_v8_param_12];\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r15, %ctaid.x;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r18, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r21, %r18, 3;\n" \
+    "  setp.ge.s32   %p1, %r21, %r12;\n" \
+    "  cvt.s64.s32   %rd1, %r15;\n" \
+    "  mul.wide.s32   %rd26, %r15, %r12;\n" \
+    "  cvt.s64.s32   %rd2, %r21;\n" \
+    "  add.s64   %rd3, %rd26, %rd2;\n" \
+    "  mov.f32   %f119, 0f00000000;\n" \
+    "  mov.f32   %f470, %f119;\n" \
+    "  mov.f32   %f471, %f119;\n" \
+    "  mov.f32   %f472, %f119;\n" \
+    "  mov.f32   %f473, %f119;\n" \
+    "  mov.f32   %f474, %f119;\n" \
+    "  mov.f32   %f475, %f119;\n" \
+    "  mov.f32   %f476, %f119;\n" \
+    "  mov.f32   %f477, %f119;\n" \
+    "  mov.f32   %f502, %f119;\n" \
+    "  @%p1 bra   $L__BB0_31;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd27, %rd18;\n" \
+    "  and.b32    %r1, %r13, 1;\n" \
+    "  setp.eq.s32   %p2, %r1, 0;\n" \
+    "  shl.b64   %rd28, %rd3, 1;\n" \
+    "  add.s64   %rd4, %rd27, %rd28;\n" \
+    "  shl.b64   %rd29, %rd3, 2;\n" \
+    "  add.s64   %rd5, %rd27, %rd29;\n" \
+    "  @%p2 bra   $L__BB0_3;\n" \
+    "  bra.uni   $L__BB0_2;\n" \
+    "\n" \
+    "$L__BB0_3:\n" \
+    "  ld.global.v4.f32   {%f473, %f472, %f471, %f470}, [%rd5];\n" \
+    "  bra.uni   $L__BB0_4;\n" \
+    "\n" \
+    "$L__BB0_2:\n" \
+    "  ld.global.v2.u32   {%r26, %r27}, [%rd4];\n" \
+    "  shl.b32   %r22, %r26, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f473, %r22;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r23, %r26, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f472, %r23;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r24, %r27, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f471, %r24;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r25, %r27, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f470, %r25;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_4:\n" \
+    "  @%p2 bra   $L__BB0_6;\n" \
+    "  bra.uni   $L__BB0_5;\n" \
+    "\n" \
+    "$L__BB0_6:\n" \
+    "  ld.global.v4.f32   {%f477, %f476, %f475, %f474}, [%rd5+16];\n" \
+    "  bra.uni   $L__BB0_7;\n" \
+    "\n" \
+    "$L__BB0_5:\n" \
+    "  ld.global.v2.u32   {%r34, %r35}, [%rd4+8];\n" \
+    "  shl.b32   %r30, %r34, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f477, %r30;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r31, %r34, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f476, %r31;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r32, %r35, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f475, %r32;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r33, %r35, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f474, %r33;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_7:\n" \
+    "  setp.eq.s64   %p4, %rd19, 0;\n" \
+    "  @%p4 bra   $L__BB0_15;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd30, %rd19;\n" \
+    "  and.b32    %r2, %r13, 2;\n" \
+    "  setp.eq.s32   %p5, %r2, 0;\n" \
+    "  add.s64   %rd6, %rd30, %rd28;\n" \
+    "  add.s64   %rd7, %rd30, %rd29;\n" \
+    "  @%p5 bra   $L__BB0_10;\n" \
+    "  bra.uni   $L__BB0_9;\n" \
+    "\n" \
+    "$L__BB0_10:\n" \
+    "  ld.global.v4.f32   {%f465, %f464, %f463, %f462}, [%rd7];\n" \
+    "  bra.uni   $L__BB0_11;\n" \
+    "\n" \
+    "$L__BB0_9:\n" \
+    "  ld.global.v2.u32   {%r42, %r43}, [%rd6];\n" \
+    "  shl.b32   %r38, %r42, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f465, %r38;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r39, %r42, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f464, %r39;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r40, %r43, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f463, %r40;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r41, %r43, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f462, %r41;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_11:\n" \
+    "  add.f32   %f473, %f465, %f473;\n" \
+    "  add.f32   %f472, %f464, %f472;\n" \
+    "  add.f32   %f471, %f463, %f471;\n" \
+    "  add.f32   %f470, %f462, %f470;\n" \
+    "  @%p5 bra   $L__BB0_13;\n" \
+    "  bra.uni   $L__BB0_12;\n" \
+    "\n" \
+    "$L__BB0_13:\n" \
+    "  ld.global.v4.f32   {%f469, %f468, %f467, %f466}, [%rd7+16];\n" \
+    "  bra.uni   $L__BB0_14;\n" \
+    "\n" \
+    "$L__BB0_12:\n" \
+    "  ld.global.v2.u32   {%r50, %r51}, [%rd6+8];\n" \
+    "  shl.b32   %r46, %r50, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f469, %r46;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r47, %r50, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f468, %r47;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r48, %r51, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f467, %r48;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r49, %r51, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f466, %r49;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_14:\n" \
+    "  add.f32   %f477, %f469, %f477;\n" \
+    "  add.f32   %f476, %f468, %f476;\n" \
+    "  add.f32   %f475, %f467, %f475;\n" \
+    "  add.f32   %f474, %f466, %f474;\n" \
+    "\n" \
+    "$L__BB0_15:\n" \
+    "  setp.eq.s64   %p7, %rd20, 0;\n" \
+    "  @%p7 bra   $L__BB0_23;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd33, %rd20;\n" \
+    "  and.b32    %r3, %r13, 4;\n" \
+    "  setp.eq.s32   %p8, %r3, 0;\n" \
+    "  shl.b64   %rd34, %rd2, 1;\n" \
+    "  add.s64   %rd8, %rd33, %rd34;\n" \
+    "  shl.b64   %rd35, %rd2, 2;\n" \
+    "  add.s64   %rd9, %rd33, %rd35;\n" \
+    "  @%p8 bra   $L__BB0_18;\n" \
+    "  bra.uni   $L__BB0_17;\n" \
+    "\n" \
+    "$L__BB0_18:\n" \
+    "  ld.global.v4.f32   {%f481, %f480, %f479, %f478}, [%rd9];\n" \
+    "  bra.uni   $L__BB0_19;\n" \
+    "\n" \
+    "$L__BB0_17:\n" \
+    "  ld.global.v2.u32   {%r58, %r59}, [%rd8];\n" \
+    "  shl.b32   %r54, %r58, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f481, %r54;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r55, %r58, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f480, %r55;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r56, %r59, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f479, %r56;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r57, %r59, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f478, %r57;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_19:\n" \
+    "  add.f32   %f473, %f481, %f473;\n" \
+    "  add.f32   %f472, %f480, %f472;\n" \
+    "  add.f32   %f471, %f479, %f471;\n" \
+    "  add.f32   %f470, %f478, %f470;\n" \
+    "  @%p8 bra   $L__BB0_21;\n" \
+    "  bra.uni   $L__BB0_20;\n" \
+    "\n" \
+    "$L__BB0_21:\n" \
+    "  ld.global.v4.f32   {%f485, %f484, %f483, %f482}, [%rd9+16];\n" \
+    "  bra.uni   $L__BB0_22;\n" \
+    "\n" \
+    "$L__BB0_20:\n" \
+    "  ld.global.v2.u32   {%r66, %r67}, [%rd8+8];\n" \
+    "  shl.b32   %r62, %r66, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f485, %r62;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r63, %r66, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f484, %r63;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r64, %r67, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f483, %r64;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r65, %r67, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f482, %r65;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_22:\n" \
+    "  add.f32   %f477, %f485, %f477;\n" \
+    "  add.f32   %f476, %f484, %f476;\n" \
+    "  add.f32   %f475, %f483, %f475;\n" \
+    "  add.f32   %f474, %f482, %f474;\n" \
+    "\n" \
+    "$L__BB0_23:\n" \
+    "  setp.eq.s64   %p10, %rd23, 0;\n" \
+    "  @%p10 bra   $L__BB0_30;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd36, %rd23;\n" \
+    "  and.b32    %r4, %r13, 32;\n" \
+    "  setp.eq.s32   %p11, %r4, 0;\n" \
+    "  add.s64   %rd10, %rd36, %rd28;\n" \
+    "  add.s64   %rd11, %rd36, %rd29;\n" \
+    "  @%p11 bra   $L__BB0_26;\n" \
+    "  bra.uni   $L__BB0_25;\n" \
+    "\n" \
+    "$L__BB0_26:\n" \
+    "  st.global.v4.f32   [%rd11], {%f473, %f472, %f471, %f470};\n" \
+    "  bra.uni   $L__BB0_27;\n" \
+    "\n" \
+    "$L__BB0_25:\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs1, %f473;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs2, %f472;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs3, %f471;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs4, %f470;\n" \
+    "  // end inline asm\n" \
+    "  mov.b32   %r70, {%rs3, %rs4};\n" \
+    "  mov.b32   %r71, {%rs1, %rs2};\n" \
+    "  st.global.v2.u32   [%rd10], {%r71, %r70};\n" \
+    "\n" \
+    "$L__BB0_27:\n" \
+    "  @%p11 bra   $L__BB0_29;\n" \
+    "  bra.uni   $L__BB0_28;\n" \
+    "\n" \
+    "$L__BB0_29:\n" \
+    "  st.global.v4.f32   [%rd11+16], {%f477, %f476, %f475, %f474};\n" \
+    "  bra.uni   $L__BB0_30;\n" \
+    "\n" \
+    "$L__BB0_28:\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs5, %f477;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs6, %f476;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs7, %f475;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs8, %f474;\n" \
+    "  // end inline asm\n" \
+    "  mov.b32   %r72, {%rs7, %rs8};\n" \
+    "  mov.b32   %r73, {%rs5, %rs6};\n" \
+    "  st.global.v2.u32   [%rd10+8], {%r73, %r72};\n" \
+    "\n" \
+    "$L__BB0_30:\n" \
+    "  add.f32   %f283, %f473, %f477;\n" \
+    "  add.f32   %f284, %f283, 0f00000000;\n" \
+    "  add.f32   %f285, %f472, %f476;\n" \
+    "  add.f32   %f286, %f284, %f285;\n" \
+    "  add.f32   %f287, %f471, %f475;\n" \
+    "  add.f32   %f288, %f286, %f287;\n" \
+    "  add.f32   %f289, %f470, %f474;\n" \
+    "  add.f32   %f502, %f288, %f289;\n" \
+    "\n" \
+    "$L__BB0_31:\n" \
+    "  setp.eq.s32   %p13, %r14, 0;\n" \
+    "  @%p13 bra   $L__BB0_37;\n" \
+    "\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r74, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r77, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mov.u32   %r80, 16;\n" \
+    "  mov.u32   %r89, -1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f291, %f502, %r80, 31, %r89;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f294, %f502, %f291;\n" \
+    "  mov.u32   %r82, 8;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f293, %f294, %r82, 31, %r89;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f296, %f294, %f293;\n" \
+    "  mov.u32   %r84, 4;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f295, %f296, %r84, 31, %r89;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f298, %f296, %f295;\n" \
+    "  mov.u32   %r86, 2;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f297, %f298, %r86, 31, %r89;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f300, %f298, %f297;\n" \
+    "  mov.u32   %r88, 1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f299, %f300, %r88, 31, %r89;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f115, %f300, %f299;\n" \
+    "  and.b32    %r6, %r74, 31;\n" \
+    "  setp.ne.s32   %p14, %r6, 0;\n" \
+    "  @%p14 bra   $L__BB0_34;\n" \
+    "\n" \
+    "  shr.u32   %r90, %r77, 3;\n" \
+    "  and.b32    %r91, %r90, 536870908;\n" \
+    "  mov.u32   %r92, _ZZ20alien_xf_norm_fwd_v8E2sh;\n" \
+    "  add.s32   %r93, %r92, %r91;\n" \
+    "  st.shared.f32   [%r93], %f115;\n" \
+    "\n" \
+    "$L__BB0_34:\n" \
+    "  // begin inline asm\n" \
+    "  bar.sync 0;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r94, %ntid.x;\n" \
+    "  // end inline asm\n" \
+    "  add.s32   %r97, %r94, 31;\n" \
+    "  shr.u32   %r98, %r97, 5;\n" \
+    "  setp.ge.u32   %p15, %r6, %r98;\n" \
+    "  mov.f32   %f503, 0f00000000;\n" \
+    "  @%p15 bra   $L__BB0_36;\n" \
+    "\n" \
+    "  shl.b32   %r99, %r6, 2;\n" \
+    "  mov.u32   %r100, _ZZ20alien_xf_norm_fwd_v8E2sh;\n" \
+    "  add.s32   %r101, %r100, %r99;\n" \
+    "  ld.shared.f32   %f503, [%r101];\n" \
+    "\n" \
+    "$L__BB0_36:\n" \
+    "  mov.u32   %r102, 16;\n" \
+    "  mov.u32   %r111, -1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f302, %f503, %r102, 31, %r111;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f305, %f503, %f302;\n" \
+    "  mov.u32   %r104, 8;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f304, %f305, %r104, 31, %r111;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f307, %f305, %f304;\n" \
+    "  mov.u32   %r106, 4;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f306, %f307, %r106, 31, %r111;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f309, %f307, %f306;\n" \
+    "  mov.u32   %r108, 2;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f308, %f309, %r108, 31, %r111;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f311, %f309, %f308;\n" \
+    "  mov.u32   %r110, 1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f310, %f311, %r110, 31, %r111;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f312, %f311, %f310;\n" \
+    "  cvt.rn.f32.s32   %f313, %r12;\n" \
+    "  div.rn.f32   %f119, %f312, %f313;\n" \
+    "  // begin inline asm\n" \
+    "  bar.sync 0;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_37:\n" \
+    "  cvt.u32.u64   %r112, %rd2;\n" \
+    "  setp.ge.s32   %p16, %r112, %r12;\n" \
+    "  mov.f32   %f505, 0f00000000;\n" \
+    "  @%p16 bra   $L__BB0_39;\n" \
+    "\n" \
+    "  sub.f32   %f315, %f473, %f119;\n" \
+    "  sub.f32   %f316, %f477, %f119;\n" \
+    "  mul.f32   %f317, %f316, %f316;\n" \
+    "  fma.rn.f32   %f318, %f315, %f315, %f317;\n" \
+    "  add.f32   %f319, %f318, 0f00000000;\n" \
+    "  sub.f32   %f320, %f472, %f119;\n" \
+    "  sub.f32   %f321, %f476, %f119;\n" \
+    "  mul.f32   %f322, %f321, %f321;\n" \
+    "  fma.rn.f32   %f323, %f320, %f320, %f322;\n" \
+    "  add.f32   %f324, %f319, %f323;\n" \
+    "  sub.f32   %f325, %f471, %f119;\n" \
+    "  sub.f32   %f326, %f475, %f119;\n" \
+    "  mul.f32   %f327, %f326, %f326;\n" \
+    "  fma.rn.f32   %f328, %f325, %f325, %f327;\n" \
+    "  add.f32   %f329, %f324, %f328;\n" \
+    "  sub.f32   %f330, %f470, %f119;\n" \
+    "  sub.f32   %f331, %f474, %f119;\n" \
+    "  mul.f32   %f332, %f331, %f331;\n" \
+    "  fma.rn.f32   %f333, %f330, %f330, %f332;\n" \
+    "  add.f32   %f505, %f329, %f333;\n" \
+    "\n" \
+    "$L__BB0_39:\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r113, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r116, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mov.u32   %r119, 16;\n" \
+    "  mov.u32   %r128, -1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f334, %f505, %r119, 31, %r128;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f337, %f505, %f334;\n" \
+    "  mov.u32   %r121, 8;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f336, %f337, %r121, 31, %r128;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f339, %f337, %f336;\n" \
+    "  mov.u32   %r123, 4;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f338, %f339, %r123, 31, %r128;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f341, %f339, %f338;\n" \
+    "  mov.u32   %r125, 2;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f340, %f341, %r125, 31, %r128;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f343, %f341, %f340;\n" \
+    "  mov.u32   %r127, 1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f342, %f343, %r127, 31, %r128;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r8, %r113, 31;\n" \
+    "  setp.ne.s32   %p17, %r8, 0;\n" \
+    "  @%p17 bra   $L__BB0_41;\n" \
+    "\n" \
+    "  shr.u32   %r129, %r116, 3;\n" \
+    "  and.b32    %r130, %r129, 536870908;\n" \
+    "  mov.u32   %r131, _ZZ20alien_xf_norm_fwd_v8E2sh;\n" \
+    "  add.s32   %r132, %r131, %r130;\n" \
+    "  add.f32   %f344, %f343, %f342;\n" \
+    "  st.shared.f32   [%r132], %f344;\n" \
+    "\n" \
+    "$L__BB0_41:\n" \
+    "  // begin inline asm\n" \
+    "  bar.sync 0;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r133, %ntid.x;\n" \
+    "  // end inline asm\n" \
+    "  add.s32   %r136, %r133, 31;\n" \
+    "  shr.u32   %r137, %r136, 5;\n" \
+    "  setp.ge.u32   %p18, %r8, %r137;\n" \
+    "  mov.f32   %f506, 0f00000000;\n" \
+    "  @%p18 bra   $L__BB0_43;\n" \
+    "\n" \
+    "  shl.b32   %r138, %r8, 2;\n" \
+    "  mov.u32   %r139, _ZZ20alien_xf_norm_fwd_v8E2sh;\n" \
+    "  add.s32   %r140, %r139, %r138;\n" \
+    "  ld.shared.f32   %f506, [%r140];\n" \
+    "\n" \
+    "$L__BB0_43:\n" \
+    "  mov.u32   %r141, 16;\n" \
+    "  mov.u32   %r150, -1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f346, %f506, %r141, 31, %r150;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f349, %f506, %f346;\n" \
+    "  mov.u32   %r143, 8;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f348, %f349, %r143, 31, %r150;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f351, %f349, %f348;\n" \
+    "  mov.u32   %r145, 4;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f350, %f351, %r145, 31, %r150;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f353, %f351, %f350;\n" \
+    "  mov.u32   %r147, 2;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f352, %f353, %r147, 31, %r150;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f355, %f353, %f352;\n" \
+    "  mov.u32   %r149, 1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f354, %f355, %r149, 31, %r150;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f356, %f355, %f354;\n" \
+    "  cvt.rn.f32.s32   %f357, %r12;\n" \
+    "  div.rn.f32   %f358, %f356, %f357;\n" \
+    "  add.f32   %f359, %f358, %f217;\n" \
+    "  rsqrt.approx.f32   %f126, %f359;\n" \
+    "  setp.eq.s64   %p19, %rd25, 0;\n" \
+    "  @%p19 bra   $L__BB0_46;\n" \
+    "\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r151, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  setp.ne.s32   %p20, %r151, 0;\n" \
+    "  @%p20 bra   $L__BB0_46;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd39, %rd25;\n" \
+    "  shl.b64   %rd40, %rd1, 2;\n" \
+    "  add.s64   %rd41, %rd39, %rd40;\n" \
+    "  st.global.f32   [%rd41], %f126;\n" \
+    "\n" \
+    "$L__BB0_46:\n" \
+    "  @%p16 bra   $L__BB0_73;\n" \
+    "\n" \
+    "  setp.eq.s64   %p22, %rd21, 0;\n" \
+    "  mov.f32   %f511, 0f3F800000;\n" \
+    "  mov.f32   %f512, %f511;\n" \
+    "  mov.f32   %f513, %f511;\n" \
+    "  mov.f32   %f514, %f511;\n" \
+    "  mov.f32   %f515, %f511;\n" \
+    "  mov.f32   %f516, %f511;\n" \
+    "  mov.f32   %f517, %f511;\n" \
+    "  mov.f32   %f518, %f511;\n" \
+    "  @%p22 bra   $L__BB0_54;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd42, %rd21;\n" \
+    "  and.b32    %r9, %r13, 8;\n" \
+    "  setp.eq.s32   %p23, %r9, 0;\n" \
+    "  shl.b64   %rd43, %rd2, 1;\n" \
+    "  add.s64   %rd12, %rd42, %rd43;\n" \
+    "  shl.b64   %rd44, %rd2, 2;\n" \
+    "  add.s64   %rd13, %rd42, %rd44;\n" \
+    "  @%p23 bra   $L__BB0_50;\n" \
+    "  bra.uni   $L__BB0_49;\n" \
+    "\n" \
+    "$L__BB0_50:\n" \
+    "  ld.global.v4.f32   {%f514, %f513, %f512, %f511}, [%rd13];\n" \
+    "  bra.uni   $L__BB0_51;\n" \
+    "\n" \
+    "$L__BB0_49:\n" \
+    "  ld.global.v2.u32   {%r159, %r160}, [%rd12];\n" \
+    "  shl.b32   %r155, %r159, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f514, %r155;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r156, %r159, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f513, %r156;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r157, %r160, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f512, %r157;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r158, %r160, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f511, %r158;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_51:\n" \
+    "  @%p23 bra   $L__BB0_53;\n" \
+    "  bra.uni   $L__BB0_52;\n" \
+    "\n" \
+    "$L__BB0_53:\n" \
+    "  ld.global.v4.f32   {%f518, %f517, %f516, %f515}, [%rd13+16];\n" \
+    "  bra.uni   $L__BB0_54;\n" \
+    "\n" \
+    "$L__BB0_52:\n" \
+    "  ld.global.v2.u32   {%r167, %r168}, [%rd12+8];\n" \
+    "  shl.b32   %r163, %r167, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f518, %r163;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r164, %r167, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f517, %r164;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r165, %r168, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f516, %r165;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r166, %r168, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f515, %r166;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_54:\n" \
+    "  setp.eq.s64   %p25, %rd22, 0;\n" \
+    "  mov.f32   %f523, 0f00000000;\n" \
+    "  mov.f32   %f524, %f523;\n" \
+    "  mov.f32   %f525, %f523;\n" \
+    "  mov.f32   %f526, %f523;\n" \
+    "  mov.f32   %f527, %f523;\n" \
+    "  mov.f32   %f528, %f523;\n" \
+    "  mov.f32   %f529, %f523;\n" \
+    "  mov.f32   %f530, %f523;\n" \
+    "  @%p25 bra   $L__BB0_61;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd45, %rd22;\n" \
+    "  and.b32    %r10, %r13, 16;\n" \
+    "  setp.eq.s32   %p26, %r10, 0;\n" \
+    "  shl.b64   %rd46, %rd2, 1;\n" \
+    "  add.s64   %rd14, %rd45, %rd46;\n" \
+    "  shl.b64   %rd47, %rd2, 2;\n" \
+    "  add.s64   %rd15, %rd45, %rd47;\n" \
+    "  @%p26 bra   $L__BB0_57;\n" \
+    "  bra.uni   $L__BB0_56;\n" \
+    "\n" \
+    "$L__BB0_57:\n" \
+    "  ld.global.v4.f32   {%f526, %f525, %f524, %f523}, [%rd15];\n" \
+    "  bra.uni   $L__BB0_58;\n" \
+    "\n" \
+    "$L__BB0_56:\n" \
+    "  ld.global.v2.u32   {%r175, %r176}, [%rd14];\n" \
+    "  shl.b32   %r171, %r175, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f526, %r171;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r172, %r175, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f525, %r172;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r173, %r176, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f524, %r173;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r174, %r176, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f523, %r174;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_58:\n" \
+    "  @%p26 bra   $L__BB0_60;\n" \
+    "  bra.uni   $L__BB0_59;\n" \
+    "\n" \
+    "$L__BB0_60:\n" \
+    "  ld.global.v4.f32   {%f530, %f529, %f528, %f527}, [%rd15+16];\n" \
+    "  bra.uni   $L__BB0_61;\n" \
+    "\n" \
+    "$L__BB0_59:\n" \
+    "  ld.global.v2.u32   {%r183, %r184}, [%rd14+8];\n" \
+    "  shl.b32   %r179, %r183, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f530, %r179;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r180, %r183, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f529, %r180;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r181, %r184, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f528, %r181;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r182, %r184, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f527, %r182;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB0_61:\n" \
+    "  sub.f32   %f408, %f473, %f119;\n" \
+    "  mul.f32   %f534, %f126, %f408;\n" \
+    "  sub.f32   %f409, %f477, %f119;\n" \
+    "  mul.f32   %f538, %f126, %f409;\n" \
+    "  @%p22 bra   $L__BB0_64;\n" \
+    "\n" \
+    "  mul.f32   %f410, %f514, %f534;\n" \
+    "  add.f32   %f411, %f526, %f410;\n" \
+    "  mul.f32   %f412, %f518, %f538;\n" \
+    "  add.f32   %f413, %f530, %f412;\n" \
+    "  selp.f32   %f534, %f410, %f411, %p25;\n" \
+    "  selp.f32   %f538, %f412, %f413, %p25;\n" \
+    "  sub.f32   %f414, %f472, %f119;\n" \
+    "  mul.f32   %f415, %f126, %f414;\n" \
+    "  sub.f32   %f416, %f476, %f119;\n" \
+    "  mul.f32   %f417, %f126, %f416;\n" \
+    "  mul.f32   %f418, %f513, %f415;\n" \
+    "  mul.f32   %f419, %f517, %f417;\n" \
+    "  add.f32   %f420, %f525, %f418;\n" \
+    "  add.f32   %f421, %f529, %f419;\n" \
+    "  selp.f32   %f533, %f418, %f420, %p25;\n" \
+    "  selp.f32   %f537, %f419, %f421, %p25;\n" \
+    "  sub.f32   %f422, %f471, %f119;\n" \
+    "  mul.f32   %f423, %f126, %f422;\n" \
+    "  sub.f32   %f424, %f475, %f119;\n" \
+    "  mul.f32   %f425, %f126, %f424;\n" \
+    "  mul.f32   %f426, %f512, %f423;\n" \
+    "  mul.f32   %f427, %f516, %f425;\n" \
+    "  add.f32   %f428, %f524, %f426;\n" \
+    "  add.f32   %f429, %f528, %f427;\n" \
+    "  selp.f32   %f532, %f426, %f428, %p25;\n" \
+    "  selp.f32   %f536, %f427, %f429, %p25;\n" \
+    "  sub.f32   %f430, %f470, %f119;\n" \
+    "  mul.f32   %f431, %f126, %f430;\n" \
+    "  sub.f32   %f432, %f474, %f119;\n" \
+    "  mul.f32   %f433, %f126, %f432;\n" \
+    "  mul.f32   %f531, %f511, %f431;\n" \
+    "  mul.f32   %f535, %f515, %f433;\n" \
+    "  @%p25 bra   $L__BB0_67;\n" \
+    "\n" \
+    "  add.f32   %f531, %f523, %f531;\n" \
+    "  add.f32   %f535, %f527, %f535;\n" \
+    "  bra.uni   $L__BB0_67;\n" \
+    "\n" \
+    "$L__BB0_64:\n" \
+    "  @%p25 bra   $L__BB0_66;\n" \
+    "\n" \
+    "  add.f32   %f534, %f526, %f534;\n" \
+    "  add.f32   %f538, %f530, %f538;\n" \
+    "  sub.f32   %f434, %f472, %f119;\n" \
+    "  sub.f32   %f435, %f476, %f119;\n" \
+    "  fma.rn.f32   %f533, %f126, %f434, %f525;\n" \
+    "  fma.rn.f32   %f537, %f126, %f435, %f529;\n" \
+    "  sub.f32   %f436, %f471, %f119;\n" \
+    "  sub.f32   %f437, %f475, %f119;\n" \
+    "  fma.rn.f32   %f532, %f126, %f436, %f524;\n" \
+    "  fma.rn.f32   %f536, %f126, %f437, %f528;\n" \
+    "  sub.f32   %f438, %f470, %f119;\n" \
+    "  sub.f32   %f439, %f474, %f119;\n" \
+    "  fma.rn.f32   %f531, %f126, %f438, %f523;\n" \
+    "  fma.rn.f32   %f535, %f126, %f439, %f527;\n" \
+    "  bra.uni   $L__BB0_67;\n" \
+    "\n" \
+    "$L__BB0_66:\n" \
+    "  sub.f32   %f440, %f472, %f119;\n" \
+    "  mul.f32   %f533, %f126, %f440;\n" \
+    "  sub.f32   %f441, %f476, %f119;\n" \
+    "  mul.f32   %f537, %f126, %f441;\n" \
+    "  sub.f32   %f442, %f471, %f119;\n" \
+    "  mul.f32   %f532, %f126, %f442;\n" \
+    "  sub.f32   %f443, %f475, %f119;\n" \
+    "  mul.f32   %f536, %f126, %f443;\n" \
+    "  sub.f32   %f444, %f470, %f119;\n" \
+    "  mul.f32   %f531, %f126, %f444;\n" \
+    "  sub.f32   %f445, %f474, %f119;\n" \
+    "  mul.f32   %f535, %f126, %f445;\n" \
+    "\n" \
+    "$L__BB0_67:\n" \
+    "  cvta.to.global.u64   %rd48, %rd24;\n" \
+    "  and.b32    %r11, %r13, 64;\n" \
+    "  setp.eq.s32   %p31, %r11, 0;\n" \
+    "  shl.b64   %rd49, %rd3, 1;\n" \
+    "  add.s64   %rd16, %rd48, %rd49;\n" \
+    "  shl.b64   %rd50, %rd3, 2;\n" \
+    "  add.s64   %rd17, %rd48, %rd50;\n" \
+    "  @%p31 bra   $L__BB0_69;\n" \
+    "  bra.uni   $L__BB0_68;\n" \
+    "\n" \
+    "$L__BB0_69:\n" \
+    "  st.global.v4.f32   [%rd17], {%f534, %f533, %f532, %f531};\n" \
+    "  bra.uni   $L__BB0_70;\n" \
+    "\n" \
+    "$L__BB0_68:\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs9, %f534;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs10, %f533;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs11, %f532;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs12, %f531;\n" \
+    "  // end inline asm\n" \
+    "  mov.b32   %r187, {%rs11, %rs12};\n" \
+    "  mov.b32   %r188, {%rs9, %rs10};\n" \
+    "  st.global.v2.u32   [%rd16], {%r188, %r187};\n" \
+    "\n" \
+    "$L__BB0_70:\n" \
+    "  @%p31 bra   $L__BB0_72;\n" \
+    "  bra.uni   $L__BB0_71;\n" \
+    "\n" \
+    "$L__BB0_72:\n" \
+    "  st.global.v4.f32   [%rd17+16], {%f538, %f537, %f536, %f535};\n" \
+    "  bra.uni   $L__BB0_73;\n" \
+    "\n" \
+    "$L__BB0_71:\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs13, %f538;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs14, %f537;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs15, %f536;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs16, %f535;\n" \
+    "  // end inline asm\n" \
+    "  mov.b32   %r189, {%rs15, %rs16};\n" \
+    "  mov.b32   %r190, {%rs13, %rs14};\n" \
+    "  st.global.v2.u32   [%rd16+8], {%r190, %r189};\n" \
+    "\n" \
+    "$L__BB0_73:\n" \
+    "  ret;\n" \
+    "\n" \
+    "}\n" \
+    "  // .globl  alien_xf_rmsnorm_dx_v8\n" \
+    ".visible .entry alien_xf_rmsnorm_dx_v8(\n" \
+    "  .param .u64 alien_xf_rmsnorm_dx_v8_param_0,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dx_v8_param_1,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dx_v8_param_2,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dx_v8_param_3,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dx_v8_param_4,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dx_v8_param_5,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dx_v8_param_6,\n" \
+    "  .param .u32 alien_xf_rmsnorm_dx_v8_param_7,\n" \
+    "  .param .u32 alien_xf_rmsnorm_dx_v8_param_8,\n" \
+    "  .param .u32 alien_xf_rmsnorm_dx_v8_param_9\n" \
+    ")\n" \
+    "{\n" \
+    "  .reg .pred   %p<20>;\n" \
+    "  .reg .b16   %rs<17>;\n" \
+    "  .reg .f32   %f<425>;\n" \
+    "  .reg .b32   %r<131>;\n" \
+    "  .reg .b64   %rd<44>;\n" \
+    "  // demoted variable\n" \
+    "  .shared .align 4 .b8 _ZZ22alien_xf_rmsnorm_dx_v8E2sh[128];\n" \
+    "\n" \
+    "  ld.param.u64   %rd14, [alien_xf_rmsnorm_dx_v8_param_0];\n" \
+    "  ld.param.u64   %rd20, [alien_xf_rmsnorm_dx_v8_param_1];\n" \
+    "  ld.param.u64   %rd15, [alien_xf_rmsnorm_dx_v8_param_2];\n" \
+    "  ld.param.u64   %rd16, [alien_xf_rmsnorm_dx_v8_param_3];\n" \
+    "  ld.param.u64   %rd17, [alien_xf_rmsnorm_dx_v8_param_4];\n" \
+    "  ld.param.u64   %rd18, [alien_xf_rmsnorm_dx_v8_param_5];\n" \
+    "  ld.param.u64   %rd19, [alien_xf_rmsnorm_dx_v8_param_6];\n" \
+    "  ld.param.u32   %r14, [alien_xf_rmsnorm_dx_v8_param_7];\n" \
+    "  ld.param.u32   %r9, [alien_xf_rmsnorm_dx_v8_param_8];\n" \
+    "  ld.param.u32   %r10, [alien_xf_rmsnorm_dx_v8_param_9];\n" \
+    "  cvta.to.global.u64   %rd1, %rd20;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r11, %ctaid.x;\n" \
+    "  // end inline asm\n" \
+    "  setp.ge.s32   %p1, %r11, %r14;\n" \
+    "  @%p1 bra   $L__BB1_45;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd21, %rd16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r15, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r18, %r15, 3;\n" \
+    "  setp.ge.s32   %p2, %r18, %r9;\n" \
+    "  mul.wide.s32   %rd22, %r11, %r9;\n" \
+    "  cvt.s64.s32   %rd2, %r18;\n" \
+    "  add.s64   %rd3, %rd22, %rd2;\n" \
+    "  mul.wide.s32   %rd23, %r11, 4;\n" \
+    "  add.s64   %rd24, %rd21, %rd23;\n" \
+    "  ld.global.f32   %f1, [%rd24];\n" \
+    "  mov.f32   %f383, 0f00000000;\n" \
+    "  mov.f32   %f375, 0f3F800000;\n" \
+    "  mov.f32   %f384, %f383;\n" \
+    "  mov.f32   %f385, %f383;\n" \
+    "  mov.f32   %f386, %f383;\n" \
+    "  mov.f32   %f387, %f383;\n" \
+    "  mov.f32   %f388, %f383;\n" \
+    "  mov.f32   %f389, %f383;\n" \
+    "  mov.f32   %f390, %f383;\n" \
+    "  mov.f32   %f391, %f383;\n" \
+    "  mov.f32   %f392, %f383;\n" \
+    "  mov.f32   %f393, %f383;\n" \
+    "  mov.f32   %f394, %f383;\n" \
+    "  mov.f32   %f395, %f383;\n" \
+    "  mov.f32   %f396, %f383;\n" \
+    "  mov.f32   %f397, %f383;\n" \
+    "  mov.f32   %f398, %f383;\n" \
+    "  mov.f32   %f376, %f375;\n" \
+    "  mov.f32   %f377, %f375;\n" \
+    "  mov.f32   %f378, %f375;\n" \
+    "  mov.f32   %f379, %f375;\n" \
+    "  mov.f32   %f380, %f375;\n" \
+    "  mov.f32   %f381, %f375;\n" \
+    "  mov.f32   %f382, %f375;\n" \
+    "  mov.f32   %f407, %f383;\n" \
+    "  @%p2 bra   $L__BB1_19;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd25, %rd14;\n" \
+    "  and.b32    %r2, %r10, 1;\n" \
+    "  setp.eq.s32   %p3, %r2, 0;\n" \
+    "  shl.b64   %rd26, %rd3, 1;\n" \
+    "  add.s64   %rd4, %rd25, %rd26;\n" \
+    "  shl.b64   %rd27, %rd3, 2;\n" \
+    "  add.s64   %rd5, %rd25, %rd27;\n" \
+    "  @%p3 bra   $L__BB1_4;\n" \
+    "  bra.uni   $L__BB1_3;\n" \
+    "\n" \
+    "$L__BB1_4:\n" \
+    "  ld.global.v4.f32   {%f386, %f385, %f384, %f383}, [%rd5];\n" \
+    "  bra.uni   $L__BB1_5;\n" \
+    "\n" \
+    "$L__BB1_3:\n" \
+    "  ld.global.v2.u32   {%r23, %r24}, [%rd4];\n" \
+    "  shl.b32   %r19, %r23, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f386, %r19;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r20, %r23, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f385, %r20;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r21, %r24, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f384, %r21;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r22, %r24, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f383, %r22;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB1_5:\n" \
+    "  @%p3 bra   $L__BB1_7;\n" \
+    "  bra.uni   $L__BB1_6;\n" \
+    "\n" \
+    "$L__BB1_7:\n" \
+    "  ld.global.v4.f32   {%f390, %f389, %f388, %f387}, [%rd5+16];\n" \
+    "  bra.uni   $L__BB1_8;\n" \
+    "\n" \
+    "$L__BB1_6:\n" \
+    "  ld.global.v2.u32   {%r31, %r32}, [%rd4+8];\n" \
+    "  shl.b32   %r27, %r31, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f390, %r27;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r28, %r31, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f389, %r28;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r29, %r32, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f388, %r29;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r30, %r32, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f387, %r30;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB1_8:\n" \
+    "  and.b32    %r35, %r10, 2;\n" \
+    "  setp.eq.s32   %p5, %r35, 0;\n" \
+    "  @%p5 bra   $L__BB1_10;\n" \
+    "  bra.uni   $L__BB1_9;\n" \
+    "\n" \
+    "$L__BB1_10:\n" \
+    "  add.s64   %rd31, %rd1, %rd27;\n" \
+    "  ld.global.v4.f32   {%f394, %f393, %f392, %f391}, [%rd31];\n" \
+    "  ld.global.v4.f32   {%f398, %f397, %f396, %f395}, [%rd31+16];\n" \
+    "  bra.uni   $L__BB1_11;\n" \
+    "\n" \
+    "$L__BB1_9:\n" \
+    "  add.s64   %rd29, %rd1, %rd26;\n" \
+    "  ld.global.v2.u32   {%r44, %r45}, [%rd29];\n" \
+    "  shl.b32   %r36, %r44, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f394, %r36;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r37, %r44, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f393, %r37;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r38, %r45, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f392, %r38;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r39, %r45, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f391, %r39;\n" \
+    "  // end inline asm\n" \
+    "  ld.global.v2.u32   {%r48, %r49}, [%rd29+8];\n" \
+    "  shl.b32   %r40, %r48, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f398, %r40;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r41, %r48, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f397, %r41;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r42, %r49, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f396, %r42;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r43, %r49, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f395, %r43;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB1_11:\n" \
+    "  setp.eq.s64   %p6, %rd15, 0;\n" \
+    "  mov.f32   %f375, 0f3F800000;\n" \
+    "  mov.f32   %f376, %f375;\n" \
+    "  mov.f32   %f377, %f375;\n" \
+    "  mov.f32   %f378, %f375;\n" \
+    "  mov.f32   %f379, %f375;\n" \
+    "  mov.f32   %f380, %f375;\n" \
+    "  mov.f32   %f381, %f375;\n" \
+    "  mov.f32   %f382, %f375;\n" \
+    "  @%p6 bra   $L__BB1_18;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd32, %rd15;\n" \
+    "  and.b32    %r3, %r10, 4;\n" \
+    "  setp.eq.s32   %p7, %r3, 0;\n" \
+    "  shl.b64   %rd33, %rd2, 1;\n" \
+    "  add.s64   %rd6, %rd32, %rd33;\n" \
+    "  shl.b64   %rd34, %rd2, 2;\n" \
+    "  add.s64   %rd7, %rd32, %rd34;\n" \
+    "  @%p7 bra   $L__BB1_14;\n" \
+    "  bra.uni   $L__BB1_13;\n" \
+    "\n" \
+    "$L__BB1_14:\n" \
+    "  ld.global.v4.f32   {%f378, %f377, %f376, %f375}, [%rd7];\n" \
+    "  bra.uni   $L__BB1_15;\n" \
+    "\n" \
+    "$L__BB1_13:\n" \
+    "  ld.global.v2.u32   {%r56, %r57}, [%rd6];\n" \
+    "  shl.b32   %r52, %r56, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f378, %r52;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r53, %r56, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f377, %r53;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r54, %r57, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f376, %r54;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r55, %r57, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f375, %r55;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB1_15:\n" \
+    "  @%p7 bra   $L__BB1_17;\n" \
+    "  bra.uni   $L__BB1_16;\n" \
+    "\n" \
+    "$L__BB1_17:\n" \
+    "  ld.global.v4.f32   {%f382, %f381, %f380, %f379}, [%rd7+16];\n" \
+    "  bra.uni   $L__BB1_18;\n" \
+    "\n" \
+    "$L__BB1_16:\n" \
+    "  ld.global.v2.u32   {%r64, %r65}, [%rd6+8];\n" \
+    "  shl.b32   %r60, %r64, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f382, %r60;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r61, %r64, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f381, %r61;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r62, %r65, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f380, %r62;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r63, %r65, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f379, %r63;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB1_18:\n" \
+    "  mul.f32   %f239, %f1, %f394;\n" \
+    "  mul.f32   %f240, %f386, %f378;\n" \
+    "  mul.f32   %f241, %f1, %f398;\n" \
+    "  mul.f32   %f242, %f390, %f382;\n" \
+    "  mul.f32   %f243, %f242, %f241;\n" \
+    "  fma.rn.f32   %f244, %f240, %f239, %f243;\n" \
+    "  add.f32   %f245, %f244, 0f00000000;\n" \
+    "  mul.f32   %f246, %f1, %f393;\n" \
+    "  mul.f32   %f247, %f385, %f377;\n" \
+    "  mul.f32   %f248, %f1, %f397;\n" \
+    "  mul.f32   %f249, %f389, %f381;\n" \
+    "  mul.f32   %f250, %f249, %f248;\n" \
+    "  fma.rn.f32   %f251, %f247, %f246, %f250;\n" \
+    "  add.f32   %f252, %f245, %f251;\n" \
+    "  mul.f32   %f253, %f1, %f392;\n" \
+    "  mul.f32   %f254, %f384, %f376;\n" \
+    "  mul.f32   %f255, %f1, %f396;\n" \
+    "  mul.f32   %f256, %f388, %f380;\n" \
+    "  mul.f32   %f257, %f256, %f255;\n" \
+    "  fma.rn.f32   %f258, %f254, %f253, %f257;\n" \
+    "  add.f32   %f259, %f252, %f258;\n" \
+    "  mul.f32   %f260, %f1, %f391;\n" \
+    "  mul.f32   %f261, %f383, %f375;\n" \
+    "  mul.f32   %f262, %f1, %f395;\n" \
+    "  mul.f32   %f263, %f387, %f379;\n" \
+    "  mul.f32   %f264, %f263, %f262;\n" \
+    "  fma.rn.f32   %f265, %f261, %f260, %f264;\n" \
+    "  add.f32   %f407, %f259, %f265;\n" \
+    "\n" \
+    "$L__BB1_19:\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r68, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r71, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mov.u32   %r74, 16;\n" \
+    "  mov.u32   %r83, -1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f266, %f407, %r74, 31, %r83;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f269, %f407, %f266;\n" \
+    "  mov.u32   %r76, 8;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f268, %f269, %r76, 31, %r83;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f271, %f269, %f268;\n" \
+    "  mov.u32   %r78, 4;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f270, %f271, %r78, 31, %r83;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f273, %f271, %f270;\n" \
+    "  mov.u32   %r80, 2;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f272, %f273, %r80, 31, %r83;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f275, %f273, %f272;\n" \
+    "  mov.u32   %r82, 1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f274, %f275, %r82, 31, %r83;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r5, %r68, 31;\n" \
+    "  setp.ne.s32   %p9, %r5, 0;\n" \
+    "  @%p9 bra   $L__BB1_21;\n" \
+    "\n" \
+    "  shr.u32   %r84, %r71, 3;\n" \
+    "  and.b32    %r85, %r84, 536870908;\n" \
+    "  mov.u32   %r86, _ZZ22alien_xf_rmsnorm_dx_v8E2sh;\n" \
+    "  add.s32   %r87, %r86, %r85;\n" \
+    "  add.f32   %f276, %f275, %f274;\n" \
+    "  st.shared.f32   [%r87], %f276;\n" \
+    "\n" \
+    "$L__BB1_21:\n" \
+    "  // begin inline asm\n" \
+    "  bar.sync 0;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r88, %ntid.x;\n" \
+    "  // end inline asm\n" \
+    "  add.s32   %r91, %r88, 31;\n" \
+    "  shr.u32   %r92, %r91, 5;\n" \
+    "  setp.ge.u32   %p10, %r5, %r92;\n" \
+    "  mov.f32   %f408, 0f00000000;\n" \
+    "  @%p10 bra   $L__BB1_23;\n" \
+    "\n" \
+    "  shl.b32   %r93, %r5, 2;\n" \
+    "  mov.u32   %r94, _ZZ22alien_xf_rmsnorm_dx_v8E2sh;\n" \
+    "  add.s32   %r95, %r94, %r93;\n" \
+    "  ld.shared.f32   %f408, [%r95];\n" \
+    "\n" \
+    "$L__BB1_23:\n" \
+    "  cvt.u32.u64   %r106, %rd2;\n" \
+    "  setp.ge.s32   %p11, %r106, %r9;\n" \
+    "  mov.u32   %r96, 16;\n" \
+    "  mov.u32   %r105, -1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f278, %f408, %r96, 31, %r105;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f281, %f408, %f278;\n" \
+    "  mov.u32   %r98, 8;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f280, %f281, %r98, 31, %r105;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f283, %f281, %f280;\n" \
+    "  mov.u32   %r100, 4;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f282, %f283, %r100, 31, %r105;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f285, %f283, %f282;\n" \
+    "  mov.u32   %r102, 2;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f284, %f285, %r102, 31, %r105;\n" \
+    "  // end inline asm\n" \
+    "  add.f32   %f287, %f285, %f284;\n" \
+    "  mov.u32   %r104, 1;\n" \
+    "  // begin inline asm\n" \
+    "  shfl.sync.bfly.b32 %f286, %f287, %r104, 31, %r105;\n" \
+    "  // end inline asm\n" \
+    "  @%p11 bra   $L__BB1_45;\n" \
+    "\n" \
+    "  cvt.rn.f32.s32   %f288, %r9;\n" \
+    "  add.f32   %f289, %f287, %f286;\n" \
+    "  div.rn.f32   %f290, %f289, %f288;\n" \
+    "  mul.f32   %f291, %f386, %f378;\n" \
+    "  mul.f32   %f292, %f1, %f394;\n" \
+    "  mul.f32   %f293, %f290, %f292;\n" \
+    "  sub.f32   %f294, %f291, %f293;\n" \
+    "  mul.f32   %f420, %f1, %f294;\n" \
+    "  mul.f32   %f295, %f1, %f398;\n" \
+    "  mul.f32   %f296, %f290, %f295;\n" \
+    "  mul.f32   %f297, %f390, %f382;\n" \
+    "  sub.f32   %f298, %f297, %f296;\n" \
+    "  mul.f32   %f424, %f1, %f298;\n" \
+    "  mul.f32   %f299, %f1, %f393;\n" \
+    "  mul.f32   %f300, %f290, %f299;\n" \
+    "  mul.f32   %f301, %f385, %f377;\n" \
+    "  sub.f32   %f302, %f301, %f300;\n" \
+    "  mul.f32   %f419, %f1, %f302;\n" \
+    "  mul.f32   %f303, %f1, %f397;\n" \
+    "  mul.f32   %f304, %f290, %f303;\n" \
+    "  mul.f32   %f305, %f389, %f381;\n" \
+    "  sub.f32   %f306, %f305, %f304;\n" \
+    "  mul.f32   %f423, %f1, %f306;\n" \
+    "  mul.f32   %f307, %f1, %f392;\n" \
+    "  mul.f32   %f308, %f290, %f307;\n" \
+    "  mul.f32   %f309, %f384, %f376;\n" \
+    "  sub.f32   %f310, %f309, %f308;\n" \
+    "  mul.f32   %f418, %f1, %f310;\n" \
+    "  mul.f32   %f311, %f1, %f396;\n" \
+    "  mul.f32   %f312, %f290, %f311;\n" \
+    "  mul.f32   %f313, %f388, %f380;\n" \
+    "  sub.f32   %f314, %f313, %f312;\n" \
+    "  mul.f32   %f422, %f1, %f314;\n" \
+    "  mul.f32   %f315, %f1, %f391;\n" \
+    "  mul.f32   %f316, %f290, %f315;\n" \
+    "  mul.f32   %f317, %f383, %f375;\n" \
+    "  sub.f32   %f318, %f317, %f316;\n" \
+    "  mul.f32   %f417, %f1, %f318;\n" \
+    "  mul.f32   %f319, %f1, %f395;\n" \
+    "  mul.f32   %f320, %f290, %f319;\n" \
+    "  mul.f32   %f321, %f387, %f379;\n" \
+    "  sub.f32   %f322, %f321, %f320;\n" \
+    "  mul.f32   %f421, %f1, %f322;\n" \
+    "  setp.eq.s64   %p12, %rd17, 0;\n" \
+    "  @%p12 bra   $L__BB1_32;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd35, %rd17;\n" \
+    "  and.b32    %r6, %r10, 8;\n" \
+    "  setp.eq.s32   %p13, %r6, 0;\n" \
+    "  shl.b64   %rd36, %rd3, 1;\n" \
+    "  add.s64   %rd8, %rd35, %rd36;\n" \
+    "  shl.b64   %rd37, %rd3, 2;\n" \
+    "  add.s64   %rd9, %rd35, %rd37;\n" \
+    "  @%p13 bra   $L__BB1_27;\n" \
+    "  bra.uni   $L__BB1_26;\n" \
+    "\n" \
+    "$L__BB1_27:\n" \
+    "  ld.global.v4.f32   {%f412, %f411, %f410, %f409}, [%rd9];\n" \
+    "  bra.uni   $L__BB1_28;\n" \
+    "\n" \
+    "$L__BB1_26:\n" \
+    "  ld.global.v2.u32   {%r111, %r112}, [%rd8];\n" \
+    "  shl.b32   %r107, %r111, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f412, %r107;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r108, %r111, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f411, %r108;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r109, %r112, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f410, %r109;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r110, %r112, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f409, %r110;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB1_28:\n" \
+    "  @%p13 bra   $L__BB1_30;\n" \
+    "  bra.uni   $L__BB1_29;\n" \
+    "\n" \
+    "$L__BB1_30:\n" \
+    "  ld.global.v4.f32   {%f416, %f415, %f414, %f413}, [%rd9+16];\n" \
+    "  bra.uni   $L__BB1_31;\n" \
+    "\n" \
+    "$L__BB1_29:\n" \
+    "  ld.global.v2.u32   {%r119, %r120}, [%rd8+8];\n" \
+    "  shl.b32   %r115, %r119, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f416, %r115;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r116, %r119, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f415, %r116;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r117, %r120, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f414, %r117;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r118, %r120, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f413, %r118;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB1_31:\n" \
+    "  add.f32   %f420, %f412, %f420;\n" \
+    "  add.f32   %f424, %f416, %f424;\n" \
+    "  add.f32   %f419, %f411, %f419;\n" \
+    "  add.f32   %f423, %f415, %f423;\n" \
+    "  add.f32   %f418, %f410, %f418;\n" \
+    "  add.f32   %f422, %f414, %f422;\n" \
+    "  add.f32   %f417, %f409, %f417;\n" \
+    "  add.f32   %f421, %f413, %f421;\n" \
+    "\n" \
+    "$L__BB1_32:\n" \
+    "  cvta.to.global.u64   %rd38, %rd18;\n" \
+    "  and.b32    %r7, %r10, 16;\n" \
+    "  setp.eq.s32   %p15, %r7, 0;\n" \
+    "  shl.b64   %rd39, %rd3, 1;\n" \
+    "  add.s64   %rd10, %rd38, %rd39;\n" \
+    "  shl.b64   %rd40, %rd3, 2;\n" \
+    "  add.s64   %rd11, %rd38, %rd40;\n" \
+    "  @%p15 bra   $L__BB1_34;\n" \
+    "  bra.uni   $L__BB1_33;\n" \
+    "\n" \
+    "$L__BB1_34:\n" \
+    "  st.global.v4.f32   [%rd11], {%f420, %f419, %f418, %f417};\n" \
+    "  bra.uni   $L__BB1_35;\n" \
+    "\n" \
+    "$L__BB1_33:\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs1, %f420;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs2, %f419;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs3, %f418;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs4, %f417;\n" \
+    "  // end inline asm\n" \
+    "  mov.b32   %r123, {%rs3, %rs4};\n" \
+    "  mov.b32   %r124, {%rs1, %rs2};\n" \
+    "  st.global.v2.u32   [%rd10], {%r124, %r123};\n" \
+    "\n" \
+    "$L__BB1_35:\n" \
+    "  @%p15 bra   $L__BB1_37;\n" \
+    "  bra.uni   $L__BB1_36;\n" \
+    "\n" \
+    "$L__BB1_37:\n" \
+    "  st.global.v4.f32   [%rd11+16], {%f424, %f423, %f422, %f421};\n" \
+    "  bra.uni   $L__BB1_38;\n" \
+    "\n" \
+    "$L__BB1_36:\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs5, %f424;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs6, %f423;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs7, %f422;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs8, %f421;\n" \
+    "  // end inline asm\n" \
+    "  mov.b32   %r125, {%rs7, %rs8};\n" \
+    "  mov.b32   %r126, {%rs5, %rs6};\n" \
+    "  st.global.v2.u32   [%rd10+8], {%r126, %r125};\n" \
+    "\n" \
+    "$L__BB1_38:\n" \
+    "  setp.eq.s64   %p17, %rd19, 0;\n" \
+    "  @%p17 bra   $L__BB1_45;\n" \
+    "\n" \
+    "  cvta.to.global.u64   %rd41, %rd19;\n" \
+    "  and.b32    %r8, %r10, 32;\n" \
+    "  setp.eq.s32   %p18, %r8, 0;\n" \
+    "  add.s64   %rd12, %rd41, %rd39;\n" \
+    "  add.s64   %rd13, %rd41, %rd40;\n" \
+    "  @%p18 bra   $L__BB1_41;\n" \
+    "  bra.uni   $L__BB1_40;\n" \
+    "\n" \
+    "$L__BB1_41:\n" \
+    "  st.global.v4.f32   [%rd13], {%f420, %f419, %f418, %f417};\n" \
+    "  bra.uni   $L__BB1_42;\n" \
+    "\n" \
+    "$L__BB1_40:\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs9, %f420;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs10, %f419;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs11, %f418;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs12, %f417;\n" \
+    "  // end inline asm\n" \
+    "  mov.b32   %r127, {%rs11, %rs12};\n" \
+    "  mov.b32   %r128, {%rs9, %rs10};\n" \
+    "  st.global.v2.u32   [%rd12], {%r128, %r127};\n" \
+    "\n" \
+    "$L__BB1_42:\n" \
+    "  @%p18 bra   $L__BB1_44;\n" \
+    "  bra.uni   $L__BB1_43;\n" \
+    "\n" \
+    "$L__BB1_44:\n" \
+    "  st.global.v4.f32   [%rd13+16], {%f424, %f423, %f422, %f421};\n" \
+    "  bra.uni   $L__BB1_45;\n" \
+    "\n" \
+    "$L__BB1_43:\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs13, %f424;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs14, %f423;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs15, %f422;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  cvt.rn.bf16.f32 %rs16, %f421;\n" \
+    "  // end inline asm\n" \
+    "  mov.b32   %r129, {%rs15, %rs16};\n" \
+    "  mov.b32   %r130, {%rs13, %rs14};\n" \
+    "  st.global.v2.u32   [%rd12+8], {%r130, %r129};\n" \
+    "\n" \
+    "$L__BB1_45:\n" \
+    "  ret;\n" \
+    "\n" \
+    "}\n" \
+    "  // .globl  alien_xf_rmsnorm_dw_v8\n" \
+    ".visible .entry alien_xf_rmsnorm_dw_v8(\n" \
+    "  .param .u64 alien_xf_rmsnorm_dw_v8_param_0,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dw_v8_param_1,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dw_v8_param_2,\n" \
+    "  .param .u64 alien_xf_rmsnorm_dw_v8_param_3,\n" \
+    "  .param .u32 alien_xf_rmsnorm_dw_v8_param_4,\n" \
+    "  .param .u32 alien_xf_rmsnorm_dw_v8_param_5,\n" \
+    "  .param .u32 alien_xf_rmsnorm_dw_v8_param_6,\n" \
+    "  .param .u32 alien_xf_rmsnorm_dw_v8_param_7\n" \
+    ")\n" \
+    "{\n" \
+    "  .reg .pred   %p<17>;\n" \
+    "  .reg .f32   %f<323>;\n" \
+    "  .reg .b32   %r<291>;\n" \
+    "  .reg .b64   %rd<39>;\n" \
+    "  // demoted variable\n" \
+    "  .shared .align 4 .b8 _ZZ22alien_xf_rmsnorm_dw_v8E4part[8320];\n" \
+    "\n" \
+    "  ld.param.u64   %rd13, [alien_xf_rmsnorm_dw_v8_param_0];\n" \
+    "  ld.param.u64   %rd14, [alien_xf_rmsnorm_dw_v8_param_1];\n" \
+    "  ld.param.u64   %rd15, [alien_xf_rmsnorm_dw_v8_param_2];\n" \
+    "  ld.param.u64   %rd12, [alien_xf_rmsnorm_dw_v8_param_3];\n" \
+    "  ld.param.u32   %r13, [alien_xf_rmsnorm_dw_v8_param_4];\n" \
+    "  ld.param.u32   %r14, [alien_xf_rmsnorm_dw_v8_param_5];\n" \
+    "  ld.param.u32   %r15, [alien_xf_rmsnorm_dw_v8_param_6];\n" \
+    "  ld.param.u32   %r16, [alien_xf_rmsnorm_dw_v8_param_7];\n" \
+    "  cvta.to.global.u64   %rd1, %rd14;\n" \
+    "  cvta.to.global.u64   %rd2, %rd13;\n" \
+    "  cvta.to.global.u64   %rd3, %rd15;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r17, %ctaid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r23, %r17, 5;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r20, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  add.s32   %r24, %r20, %r23;\n" \
+    "  shl.b32   %r1, %r24, 3;\n" \
+    "  setp.ge.s32   %p1, %r1, %r14;\n" \
+    "  mov.f32   %f307, 0f00000000;\n" \
+    "  mov.f32   %f308, 0f00000000;\n" \
+    "  mov.f32   %f309, 0f00000000;\n" \
+    "  mov.f32   %f310, 0f00000000;\n" \
+    "  mov.f32   %f311, 0f00000000;\n" \
+    "  mov.f32   %f312, 0f00000000;\n" \
+    "  mov.f32   %f313, 0f00000000;\n" \
+    "  mov.f32   %f314, 0f00000000;\n" \
+    "  @%p1 bra   $L__BB2_19;\n" \
+    "\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r26, %ctaid.y;\n" \
+    "  // end inline asm\n" \
+    "  mul.lo.s32   %r31, %r26, %r15;\n" \
+    "  add.s32   %r32, %r31, %r15;\n" \
+    "  min.s32   %r2, %r32, %r13;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r29, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  add.s32   %r287, %r29, %r31;\n" \
+    "  setp.ge.s32   %p2, %r287, %r2;\n" \
+    "  @%p2 bra   $L__BB2_19;\n" \
+    "\n" \
+    "  cvt.s64.s32   %rd4, %r14;\n" \
+    "  cvt.s64.s32   %rd5, %r1;\n" \
+    "  and.b32    %r33, %r16, 1;\n" \
+    "  setp.eq.b32   %p3, %r33, 1;\n" \
+    "  mov.pred   %p4, 0;\n" \
+    "  xor.pred    %p5, %p3, %p4;\n" \
+    "  not.pred   %p6, %p5;\n" \
+    "  and.b32    %r4, %r16, 2;\n" \
+    "  mov.f32   %f307, 0f00000000;\n" \
+    "  @%p6 bra   $L__BB2_11;\n" \
+    "  bra.uni   $L__BB2_3;\n" \
+    "\n" \
+    "$L__BB2_11:\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r86, %ntid.y;\n" \
+    "  // end inline asm\n" \
+    "  mov.f32   %f308, %f307;\n" \
+    "  mov.f32   %f309, %f307;\n" \
+    "  mov.f32   %f310, %f307;\n" \
+    "  mov.f32   %f311, %f307;\n" \
+    "  mov.f32   %f312, %f307;\n" \
+    "  mov.f32   %f313, %f307;\n" \
+    "  mov.f32   %f314, %f307;\n" \
+    "\n" \
+    "$L__BB2_12:\n" \
+    "  cvt.s64.s32   %rd23, %r287;\n" \
+    "  mul.lo.s64   %rd24, %rd23, %rd4;\n" \
+    "  add.s64   %rd25, %rd24, %rd5;\n" \
+    "  mul.wide.s32   %rd26, %r287, 4;\n" \
+    "  add.s64   %rd27, %rd3, %rd26;\n" \
+    "  ld.global.f32   %f58, [%rd27];\n" \
+    "  shl.b64   %rd28, %rd25, 2;\n" \
+    "  add.s64   %rd9, %rd2, %rd28;\n" \
+    "  ld.global.v4.f32   {%f203, %f204, %f205, %f206}, [%rd9];\n" \
+    "  shl.b64   %rd29, %rd25, 1;\n" \
+    "  add.s64   %rd10, %rd1, %rd29;\n" \
+    "  add.s64   %rd11, %rd1, %rd28;\n" \
+    "  setp.eq.s32   %p10, %r4, 0;\n" \
+    "  @%p10 bra   $L__BB2_14;\n" \
+    "  bra.uni   $L__BB2_13;\n" \
+    "\n" \
+    "$L__BB2_14:\n" \
+    "  ld.global.v4.f32   {%f302, %f301, %f300, %f299}, [%rd11];\n" \
+    "  bra.uni   $L__BB2_15;\n" \
+    "\n" \
+    "$L__BB2_13:\n" \
+    "  ld.global.v2.u32   {%r73, %r74}, [%rd10];\n" \
+    "  shl.b32   %r69, %r73, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f302, %r69;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r70, %r73, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f301, %r70;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r71, %r74, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f300, %r71;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r72, %r74, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f299, %r72;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB2_15:\n" \
+    "  mul.f32   %f215, %f203, %f302;\n" \
+    "  fma.rn.f32   %f314, %f58, %f215, %f314;\n" \
+    "  mul.f32   %f216, %f204, %f301;\n" \
+    "  fma.rn.f32   %f313, %f58, %f216, %f313;\n" \
+    "  mul.f32   %f217, %f205, %f300;\n" \
+    "  fma.rn.f32   %f312, %f58, %f217, %f312;\n" \
+    "  mul.f32   %f218, %f206, %f299;\n" \
+    "  fma.rn.f32   %f311, %f58, %f218, %f311;\n" \
+    "  ld.global.v4.f32   {%f219, %f220, %f221, %f222}, [%rd9+16];\n" \
+    "  @%p10 bra   $L__BB2_17;\n" \
+    "  bra.uni   $L__BB2_16;\n" \
+    "\n" \
+    "$L__BB2_17:\n" \
+    "  ld.global.v4.f32   {%f306, %f305, %f304, %f303}, [%rd11+16];\n" \
+    "  bra.uni   $L__BB2_18;\n" \
+    "\n" \
+    "$L__BB2_16:\n" \
+    "  ld.global.v2.u32   {%r81, %r82}, [%rd10+8];\n" \
+    "  shl.b32   %r77, %r81, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f306, %r77;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r78, %r81, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f305, %r78;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r79, %r82, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f304, %r79;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r80, %r82, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f303, %r80;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB2_18:\n" \
+    "  mul.f32   %f231, %f219, %f306;\n" \
+    "  fma.rn.f32   %f310, %f58, %f231, %f310;\n" \
+    "  mul.f32   %f232, %f220, %f305;\n" \
+    "  fma.rn.f32   %f309, %f58, %f232, %f309;\n" \
+    "  mul.f32   %f233, %f221, %f304;\n" \
+    "  fma.rn.f32   %f308, %f58, %f233, %f308;\n" \
+    "  mul.f32   %f234, %f222, %f303;\n" \
+    "  fma.rn.f32   %f307, %f58, %f234, %f307;\n" \
+    "  add.s32   %r287, %r86, %r287;\n" \
+    "  setp.lt.s32   %p12, %r287, %r2;\n" \
+    "  @%p12 bra   $L__BB2_12;\n" \
+    "  bra.uni   $L__BB2_19;\n" \
+    "\n" \
+    "$L__BB2_3:\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r67, %ntid.y;\n" \
+    "  // end inline asm\n" \
+    "  mov.f32   %f308, %f307;\n" \
+    "  mov.f32   %f309, %f307;\n" \
+    "  mov.f32   %f310, %f307;\n" \
+    "  mov.f32   %f311, %f307;\n" \
+    "  mov.f32   %f312, %f307;\n" \
+    "  mov.f32   %f313, %f307;\n" \
+    "  mov.f32   %f314, %f307;\n" \
+    "\n" \
+    "$L__BB2_4:\n" \
+    "  cvt.s64.s32   %rd16, %r287;\n" \
+    "  mul.lo.s64   %rd17, %rd16, %rd4;\n" \
+    "  add.s64   %rd18, %rd17, %rd5;\n" \
+    "  mul.wide.s32   %rd19, %r287, 4;\n" \
+    "  add.s64   %rd20, %rd3, %rd19;\n" \
+    "  ld.global.f32   %f9, [%rd20];\n" \
+    "  shl.b64   %rd21, %rd18, 1;\n" \
+    "  add.s64   %rd6, %rd2, %rd21;\n" \
+    "  ld.global.v2.u32   {%r38, %r39}, [%rd6];\n" \
+    "  shl.b32   %r34, %r38, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f163, %r34;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r35, %r38, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f164, %r35;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r36, %r39, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f165, %r36;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r37, %r39, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f166, %r37;\n" \
+    "  // end inline asm\n" \
+    "  add.s64   %rd7, %rd1, %rd21;\n" \
+    "  shl.b64   %rd22, %rd18, 2;\n" \
+    "  add.s64   %rd8, %rd1, %rd22;\n" \
+    "  setp.eq.s32   %p7, %r4, 0;\n" \
+    "  @%p7 bra   $L__BB2_6;\n" \
+    "  bra.uni   $L__BB2_5;\n" \
+    "\n" \
+    "$L__BB2_6:\n" \
+    "  ld.global.v4.f32   {%f286, %f285, %f284, %f283}, [%rd8];\n" \
+    "  bra.uni   $L__BB2_7;\n" \
+    "\n" \
+    "$L__BB2_5:\n" \
+    "  ld.global.v2.u32   {%r46, %r47}, [%rd7];\n" \
+    "  shl.b32   %r42, %r46, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f286, %r42;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r43, %r46, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f285, %r43;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r44, %r47, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f284, %r44;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r45, %r47, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f283, %r45;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB2_7:\n" \
+    "  mul.f32   %f179, %f163, %f286;\n" \
+    "  fma.rn.f32   %f314, %f9, %f179, %f314;\n" \
+    "  mul.f32   %f180, %f164, %f285;\n" \
+    "  fma.rn.f32   %f313, %f9, %f180, %f313;\n" \
+    "  mul.f32   %f181, %f165, %f284;\n" \
+    "  fma.rn.f32   %f312, %f9, %f181, %f312;\n" \
+    "  mul.f32   %f182, %f166, %f283;\n" \
+    "  fma.rn.f32   %f311, %f9, %f182, %f311;\n" \
+    "  ld.global.v2.u32   {%r54, %r55}, [%rd6+8];\n" \
+    "  shl.b32   %r50, %r54, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f175, %r50;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r51, %r54, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f176, %r51;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r52, %r55, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f177, %r52;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r53, %r55, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f178, %r53;\n" \
+    "  // end inline asm\n" \
+    "  @%p7 bra   $L__BB2_9;\n" \
+    "  bra.uni   $L__BB2_8;\n" \
+    "\n" \
+    "$L__BB2_9:\n" \
+    "  ld.global.v4.f32   {%f290, %f289, %f288, %f287}, [%rd8+16];\n" \
+    "  bra.uni   $L__BB2_10;\n" \
+    "\n" \
+    "$L__BB2_8:\n" \
+    "  ld.global.v2.u32   {%r62, %r63}, [%rd7+8];\n" \
+    "  shl.b32   %r58, %r62, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f290, %r58;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r59, %r62, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f289, %r59;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r60, %r63, 16;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f288, %r60;\n" \
+    "  // end inline asm\n" \
+    "  and.b32    %r61, %r63, -65536;\n" \
+    "  // begin inline asm\n" \
+    "  mov.b32 %f287, %r61;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB2_10:\n" \
+    "  mul.f32   %f191, %f175, %f290;\n" \
+    "  fma.rn.f32   %f310, %f9, %f191, %f310;\n" \
+    "  mul.f32   %f192, %f176, %f289;\n" \
+    "  fma.rn.f32   %f309, %f9, %f192, %f309;\n" \
+    "  mul.f32   %f193, %f177, %f288;\n" \
+    "  fma.rn.f32   %f308, %f9, %f193, %f308;\n" \
+    "  mul.f32   %f194, %f178, %f287;\n" \
+    "  fma.rn.f32   %f307, %f9, %f194, %f307;\n" \
+    "  add.s32   %r287, %r67, %r287;\n" \
+    "  setp.lt.s32   %p9, %r287, %r2;\n" \
+    "  @%p9 bra   $L__BB2_4;\n" \
+    "\n" \
+    "$L__BB2_19:\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r89, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r91, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mov.u32   %r139, _ZZ22alien_xf_rmsnorm_dw_v8E4part;\n" \
+    "  mad.lo.s32   %r140, %r89, 1040, %r139;\n" \
+    "  shl.b32   %r141, %r91, 5;\n" \
+    "  add.s32   %r142, %r140, %r141;\n" \
+    "  st.shared.f32   [%r142], %f314;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r95, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r97, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mad.lo.s32   %r143, %r95, 1040, %r139;\n" \
+    "  shl.b32   %r144, %r97, 5;\n" \
+    "  add.s32   %r145, %r143, %r144;\n" \
+    "  st.shared.f32   [%r145+4], %f313;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r101, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r103, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mad.lo.s32   %r146, %r101, 1040, %r139;\n" \
+    "  shl.b32   %r147, %r103, 5;\n" \
+    "  add.s32   %r148, %r146, %r147;\n" \
+    "  st.shared.f32   [%r148+8], %f312;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r107, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r109, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mad.lo.s32   %r149, %r107, 1040, %r139;\n" \
+    "  shl.b32   %r150, %r109, 5;\n" \
+    "  add.s32   %r151, %r149, %r150;\n" \
+    "  st.shared.f32   [%r151+12], %f311;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r113, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r115, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mad.lo.s32   %r152, %r113, 1040, %r139;\n" \
+    "  shl.b32   %r153, %r115, 5;\n" \
+    "  add.s32   %r154, %r152, %r153;\n" \
+    "  st.shared.f32   [%r154+16], %f310;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r119, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r121, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mad.lo.s32   %r155, %r119, 1040, %r139;\n" \
+    "  shl.b32   %r156, %r121, 5;\n" \
+    "  add.s32   %r157, %r155, %r156;\n" \
+    "  st.shared.f32   [%r157+20], %f309;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r125, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r127, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mad.lo.s32   %r158, %r125, 1040, %r139;\n" \
+    "  shl.b32   %r159, %r127, 5;\n" \
+    "  add.s32   %r160, %r158, %r159;\n" \
+    "  st.shared.f32   [%r160+24], %f308;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r131, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r133, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  mad.lo.s32   %r161, %r131, 1040, %r139;\n" \
+    "  shl.b32   %r162, %r133, 5;\n" \
+    "  add.s32   %r163, %r161, %r162;\n" \
+    "  st.shared.f32   [%r163+28], %f307;\n" \
+    "  bar.sync   0;\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r137, %tid.y;\n" \
+    "  // end inline asm\n" \
+    "  setp.ne.s32   %p13, %r137, 0;\n" \
+    "  or.pred    %p15, %p1, %p13;\n" \
+    "  @%p15 bra   $L__BB2_24;\n" \
+    "\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r164, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r190, %r164, 5;\n" \
+    "  add.s32   %r192, %r139, %r190;\n" \
+    "  ld.shared.f32   %f322, [%r192];\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r167, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r193, %r167, 5;\n" \
+    "  add.s32   %r194, %r139, %r193;\n" \
+    "  ld.shared.f32   %f321, [%r194+4];\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r170, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r195, %r170, 5;\n" \
+    "  add.s32   %r196, %r139, %r195;\n" \
+    "  ld.shared.f32   %f320, [%r196+8];\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r173, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r197, %r173, 5;\n" \
+    "  add.s32   %r198, %r139, %r197;\n" \
+    "  ld.shared.f32   %f319, [%r198+12];\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r176, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r199, %r176, 5;\n" \
+    "  add.s32   %r200, %r139, %r199;\n" \
+    "  ld.shared.f32   %f318, [%r200+16];\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r179, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r201, %r179, 5;\n" \
+    "  add.s32   %r202, %r139, %r201;\n" \
+    "  ld.shared.f32   %f317, [%r202+20];\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r182, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r203, %r182, 5;\n" \
+    "  add.s32   %r204, %r139, %r203;\n" \
+    "  ld.shared.f32   %f316, [%r204+24];\n" \
+    "  // begin inline asm\n" \
+    "  mov.u32 %r185, %tid.x;\n" \
+    "  // end inline asm\n" \
+    "  shl.b32   %r205, %r185, 5;\n" \
+    "  add.s32   %r206, %r139, %r205;\n" \
+    "  ld.shared.f32   %f315, [%r206+28];\n" \
+    "  add.s32   %r290, %r139, 1056;\n" \
+    "  mov.u32   %r289, 1056;\n" \
+    "  bra.uni   $L__BB2_21;\n" \
+    "\n" \
+    "$L__BB2_22:\n" \
+    "  ld.shared.f32   %f243, [%r232+1024];\n" \
+    "  add.f32   %f322, %f243, %f123;\n" \
+    "  ld.shared.f32   %f244, [%r232+1028];\n" \
+    "  add.f32   %f321, %f244, %f124;\n" \
+    "  ld.shared.f32   %f245, [%r232+1032];\n" \
+    "  add.f32   %f320, %f245, %f125;\n" \
+    "  ld.shared.f32   %f246, [%r232+1036];\n" \
+    "  add.f32   %f319, %f246, %f126;\n" \
+    "  ld.shared.f32   %f247, [%r232+1040];\n" \
+    "  add.f32   %f318, %f247, %f127;\n" \
+    "  ld.shared.f32   %f248, [%r232+1044];\n" \
+    "  add.f32   %f317, %f248, %f128;\n" \
+    "  ld.shared.f32   %f249, [%r232+1048];\n" \
+    "  add.f32   %f316, %f249, %f129;\n" \
+    "  ld.shared.f32   %f250, [%r232+1052];\n" \
+    "  add.f32   %f315, %f250, %f130;\n" \
+    "  add.s32   %r290, %r290, 2080;\n" \
+    "  add.s32   %r289, %r289, 2080;\n" \
+    "\n" \
+    "$L__BB2_21:\n" \
+    "  add.s32   %r232, %r290, %r190;\n" \
+    "  ld.shared.f32   %f235, [%r232+-16];\n" \
+    "  add.f32   %f123, %f235, %f322;\n" \
+    "  ld.shared.f32   %f236, [%r232+-12];\n" \
+    "  add.f32   %f124, %f236, %f321;\n" \
+    "  ld.shared.f32   %f237, [%r232+-8];\n" \
+    "  add.f32   %f125, %f237, %f320;\n" \
+    "  ld.shared.f32   %f238, [%r232+-4];\n" \
+    "  add.f32   %f126, %f238, %f319;\n" \
+    "  ld.shared.f32   %f239, [%r232];\n" \
+    "  add.f32   %f127, %f239, %f318;\n" \
+    "  ld.shared.f32   %f240, [%r232+4];\n" \
+    "  add.f32   %f128, %f240, %f317;\n" \
+    "  ld.shared.f32   %f241, [%r232+8];\n" \
+    "  add.f32   %f129, %f241, %f316;\n" \
+    "  ld.shared.f32   %f242, [%r232+12];\n" \
+    "  add.f32   %f130, %f242, %f315;\n" \
+    "  setp.eq.s32   %p16, %r289, 7296;\n" \
+    "  @%p16 bra   $L__BB2_23;\n" \
+    "  bra.uni   $L__BB2_22;\n" \
+    "\n" \
+    "$L__BB2_23:\n" \
+    "  mul.wide.s32   %rd38, %r1, 4;\n" \
+    "  add.s64   %rd30, %rd12, %rd38;\n" \
+    "  // begin inline asm\n" \
+    "  atom.add.f32 %f251, [%rd30], %f123;\n" \
+    "  // end inline asm\n" \
+    "  add.s64   %rd31, %rd30, 4;\n" \
+    "  // begin inline asm\n" \
+    "  atom.add.f32 %f253, [%rd31], %f124;\n" \
+    "  // end inline asm\n" \
+    "  add.s64   %rd32, %rd30, 8;\n" \
+    "  // begin inline asm\n" \
+    "  atom.add.f32 %f255, [%rd32], %f125;\n" \
+    "  // end inline asm\n" \
+    "  add.s64   %rd33, %rd30, 12;\n" \
+    "  // begin inline asm\n" \
+    "  atom.add.f32 %f257, [%rd33], %f126;\n" \
+    "  // end inline asm\n" \
+    "  add.s64   %rd34, %rd30, 16;\n" \
+    "  // begin inline asm\n" \
+    "  atom.add.f32 %f259, [%rd34], %f127;\n" \
+    "  // end inline asm\n" \
+    "  add.s64   %rd35, %rd30, 20;\n" \
+    "  // begin inline asm\n" \
+    "  atom.add.f32 %f261, [%rd35], %f128;\n" \
+    "  // end inline asm\n" \
+    "  add.s64   %rd36, %rd30, 24;\n" \
+    "  // begin inline asm\n" \
+    "  atom.add.f32 %f263, [%rd36], %f129;\n" \
+    "  // end inline asm\n" \
+    "  add.s64   %rd37, %rd30, 28;\n" \
+    "  // begin inline asm\n" \
+    "  atom.add.f32 %f265, [%rd37], %f130;\n" \
+    "  // end inline asm\n" \
+    "\n" \
+    "$L__BB2_24:\n" \
+    "  ret;\n" \
+    "\n" \
+    "}\n"
 static const char RT_CUDA_XFORM_PTX[] =
     ".version 7.0\n"
     ".target sm_80\n"
@@ -20427,8 +22589,10 @@ static const char RT_CUDA_XFORM_PTX[] =
     "  ret;\n"
     "}\n"
     XF_FAST_PTX
-    XF_HOT_PTX;
+    XF_HOT_PTX
+    XF_V8_PTX;
 
+#undef XF_V8_PTX
 #undef XF_HOT_PTX
 #undef XF_FAST_PTX
 #undef XF_FAST_SWI_PTX
@@ -20500,10 +22664,12 @@ typedef char rt_xf_fn_table_fits[(XF_FN_COUNT <= RT_XFORM_MAX_FNS) ? 1 : -1];
 
 /* Vectorized training kernels of XF_HOT_PTX. The fixed xform_fn table has no free slots, so their handles
  * live here, filled whenever rt_cuda_ensure_xform_mod loads the module (one RtState per daemon process). */
-enum { XF_HOT_ROPE, XF_HOT_SWIGLU_BWD, XF_HOT_SWIGLU_FWD, XF_HOT_RMS_DX, XF_HOT_RMS_DW, XF_HOT_NORM_FWD, XF_HOT_COUNT };
+enum { XF_HOT_ROPE, XF_HOT_SWIGLU_BWD, XF_HOT_SWIGLU_FWD, XF_HOT_RMS_DX, XF_HOT_RMS_DW, XF_HOT_NORM_FWD,
+       XF_HOT_NORM_FWD_V8, XF_HOT_RMS_DX_V8, XF_HOT_RMS_DW_V8, XF_HOT_COUNT };
 static const char *const RT_XF_HOT_NAMES[XF_HOT_COUNT] = {
     "alien_xf_rope_v4", "alien_xf_swiglu_bwd_v4", "alien_xf_swiglu_fwd_v4", "alien_xf_rmsnorm_dx_v4",
-    "alien_xf_rmsnorm_dw_v4", "alien_xf_norm_fwd_v4"};
+    "alien_xf_rmsnorm_dw_v4", "alien_xf_norm_fwd_v4",
+    "alien_xf_norm_fwd_v8", "alien_xf_rmsnorm_dx_v8", "alien_xf_rmsnorm_dw_v8"};
 static struct { CUmodule mod; CUfunction fn[XF_HOT_COUNT]; } rt_xf_hot_cache;
 
 /* Upper bound for every int shape argument: kernels use 32-bit counters advanced by grid strides,
@@ -20930,10 +23096,15 @@ static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
     CUdeviceptr px = rt_xf_p(&x), pr = rt_xf_p(&r), prb = rt_xf_p(&rb), pw = rt_xf_p(&w), pb = rt_xf_p(&b),
                 pxs = rt_xf_p(&xs), py = rt_xf_p(&y), pinv = rt_xf_p(&inv);
     void *params[13] = {&px, &pr, &prb, &pw, &pb, &pxs, &py, &pinv, &M, &D, &feps, &dt, &ln};
-    /* Training-sized row counts: one block per row, four columns per thread. */
-    bool vec = M >= 256 && D % 4 == 0 && D / 4 <= 1024;
-    for (int i = 0; i < 7; ++i) vec = vec && rt_xf_al4(args[i]);
-    if (vec)
+    /* Training-sized row counts: one block per row, vectorized columns per thread. */
+    bool al4 = true;
+    for (int i = 0; i < 7; ++i) al4 = al4 && rt_xf_al4(args[i]);
+    /* v8 path: 8 elements per thread, handles D up to 8192 (D/8 <= 1024 threads). */
+    if (al4 && D % 8 == 0 && D / 8 <= 1024 && D / 4 > 1024)
+        return rt_xf_launch_hot(st, XF_HOT_NORM_FWD_V8, (unsigned)M, 1u, (unsigned)((D / 8 + 31) / 32 * 32),
+                                1u, params, "XFORM_NORM_FWD", errcode, errbuf, errsz);
+    /* v4 path: 4 elements per thread, handles D up to 4096 (D/4 <= 1024 threads). */
+    if (al4 && M >= 256 && D % 4 == 0 && D / 4 <= 1024)
         return rt_xf_launch_hot(st, XF_HOT_NORM_FWD, (unsigned)M, 1u, (unsigned)((D / 4 + 31) / 32 * 32),
                                 1u, params, "XFORM_NORM_FWD", errcode, errbuf, errsz);
     unsigned gx = (unsigned)(((int64_t)M + rpb - 1) / rpb);
@@ -20963,6 +23134,30 @@ static bool rt_xf_rmsnorm_bwd_v4(RtState *st, CUdeviceptr *p, int M, int D, int 
     unsigned threads = (unsigned)((D / 4 + 31) / 32 * 32);
     void *params[10] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &M, &D, &dt};
     bool ok = rt_xf_launch_hot(st, XF_HOT_RMS_DX, (unsigned)M, 1u, threads, 1u, params, verb,
+                               errcode, errbuf, errsz);
+    return rt_xf_launch_after_write(st, ok, zeroed || p[7]);
+}
+
+/* Vectorized RMSNorm backward v8 (D % 8 == 0, D/8 <= 1024, 4-element aligned views). */
+static bool rt_xf_rmsnorm_bwd_v8(RtState *st, CUdeviceptr *p, int M, int D, int dt, bool zeroed,
+                                 char *errcode, char *errbuf, size_t errsz) {
+    const char *verb = "XFORM_RMSNORM_BWD";
+    if (p[7]) {
+        int col_blocks = (D + 255) / 256;
+        int64_t want = (4 * (int64_t)st->cu.xform_sm_count + col_blocks - 1) / col_blocks;
+        int64_t max_splits = ((int64_t)M + 7) / 8;
+        int64_t splits = want < 1 ? 1 : (want > max_splits ? max_splits : want);
+        int rows = (int)(((int64_t)M + splits - 1) / splits);
+        unsigned gy = (unsigned)(((int64_t)M + rows - 1) / rows);
+        int dwdt = dt & 3;
+        void *dw_params[8] = {&p[0], &p[1], &p[3], &p[7], &M, &D, &rows, &dwdt};
+        if (!rt_xf_launch_hot(st, XF_HOT_RMS_DW_V8, (unsigned)col_blocks, gy, 32u, 8u, dw_params,
+                              verb, errcode, errbuf, errsz))
+            return rt_xf_launch_after_write(st, false, zeroed);
+    }
+    unsigned threads = (unsigned)((D / 8 + 31) / 32 * 32);
+    void *params[10] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &M, &D, &dt};
+    bool ok = rt_xf_launch_hot(st, XF_HOT_RMS_DX_V8, (unsigned)M, 1u, threads, 1u, params, verb,
                                errcode, errbuf, errsz);
     return rt_xf_launch_after_write(st, ok, zeroed || p[7]);
 }
@@ -21015,9 +23210,14 @@ static bool rt_xf_rmsnorm_bwd(RtState *st, char **toks, int ntoks, char *errcode
              rt_xf_bit(&A[5], 4) | rt_xf_bit(&A[6], 5);
     CUdeviceptr p[8];
     for (int i = 0; i < 8; ++i) p[i] = rt_xf_p(&A[i]);
-    bool vec = D % 4 == 0 && D / 4 <= 1024;
-    for (int i = 0; i < 7; ++i) vec = vec && (i == 3 || rt_xf_al4(&A[i]));  /* inv_rms is read per row */
-    if (vec) return rt_xf_rmsnorm_bwd_v4(st, p, M, D, dt, zeroed, errcode, errbuf, errsz);
+    bool al4 = true;
+    for (int i = 0; i < 7; ++i) al4 = al4 && (i == 3 || rt_xf_al4(&A[i]));  /* inv_rms is read per row */
+    /* v8 path: 8 elements per thread, handles D up to 8192 (D/8 <= 1024 threads). */
+    if (al4 && D % 8 == 0 && D / 8 <= 1024 && D / 4 > 1024)
+        return rt_xf_rmsnorm_bwd_v8(st, p, M, D, dt, zeroed, errcode, errbuf, errsz);
+    /* v4 path: 4 elements per thread, handles D up to 4096. */
+    if (al4 && D % 4 == 0 && D / 4 <= 1024)
+        return rt_xf_rmsnorm_bwd_v4(st, p, M, D, dt, zeroed, errcode, errbuf, errsz);
     void *params[11] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &M, &D, &dt};
     int64_t groups = ((int64_t)M + rpb - 1) / rpb;
     int64_t cap = 2 * (int64_t)st->cu.xform_sm_count;
