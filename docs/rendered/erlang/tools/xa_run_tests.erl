@@ -1724,6 +1724,7 @@ xrt_compiler_modules() ->
         "src/xa_comp_sym.aln",
         "src/xa_comp_vecn.aln",
         "src/xa_comp_refine.aln",
+        "src/xa_comp_refine_ctr.aln",
         "src/xa_comp_rec.aln",
         "src/xa_comp_rec_ty.aln",
         "src/xa_comp_mty.aln",
