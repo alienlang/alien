@@ -51,6 +51,53 @@
              (r/err-p (sc/power-sequence-zbus 1 y (f64-vec-make 2 0.0) y lim)))
       "ungrounded:empty/singular;3ph/LL;SLG/DLG-rejected" (error "ungrounded sequence contract"))))
 
+;; Advances the MINSTD generator; every product stays inside the fixnum range.
+(def- minstd ((s i64)) -> i64 (fxmod (fx* s 48271) 2147483647))
+
+;; Adds one complex coefficient to an interleaved row-major matrix.
+(def- cadd ((y !f64-vec) (n i64) (i i64) (j i64) (g f64) (b f64)) -> !f64-vec
+  (let* ((k (fx* 2 (fx+ (fx* i n) j))) (u (f64+ (f64-vec-ref y k) g)) (v (f64+ (f64-vec-ref y (fx+ k 1)) b)))
+    (f64-vec-set (f64-vec-set y k u) (fx+ k 1) v)))
+
+;; Stamps a ring plus one chord per bus with irregular series admittances and no path to ground.
+(def- floating ((y !f64-vec) (n i64) (e i64) (s i64)) -> !f64-vec
+  (if (fx= e (fx* 2 n)) y
+    (let* ((a (fxmod e n)) (b (if (fx< e n) (fxmod (fx+ e 1) n) (fxmod (fx+ (fx* a 5) 3) n))))
+      (if (fx= a b) (floating y n (fx+ e 1) s)
+        (let* ((s1 (minstd s)) (s2 (minstd s1))
+               (r (f64+ 0.01 (f64* 0.09 (f64/ (f64 s1) 2147483647.0))))
+               (x (f64+ 0.05 (f64* 0.45 (f64/ (f64 s2) 2147483647.0))))
+               (d (f64+ (f64* r r) (f64* x x))) (g (f64/ r d)) (bb (f64/ (f64- 0.0 x) d))
+               ((y1 !f64-vec) (cadd (cadd y n a a g bb) n b b g bb)))
+          (floating (cadd (cadd y1 n a b (f64- 0.0 g) (f64- 0.0 bb)) n b a (f64- 0.0 g) (f64- 0.0 bb)) n (fx+ e 1) s2))))))
+
+;; Adds one shunt to every diagonal entry, giving the positive-sequence network its ground reference.
+(def- per-bus ((y !f64-vec) (n i64) (i i64) (g f64) (b f64)) -> !f64-vec
+  (if (fx= i n) y (per-bus (cadd y n i i g b) n (fx+ i 1) g b)))
+
+;; Sets every real prefault lane to 1 pu.
+(def- flat-start ((v !f64-vec) (i i64)) -> !f64-vec
+  (if (fx>= i (len v)) v (flat-start (f64-vec-set v i 1.0) (fx+ i 2))))
+
+;; Rounding noise of an exactly singular floating Y0 must still give the empty Z0 sentinel.
+(def- floating-empty? ((seed i64) (y1 f64-vec) (pre f64-vec) (lim c/PowerLimits)) -> bool
+  (let* ((z (ok (sc/power-sequence-zbus 32 (floating (f64-vec-make 2048 0.0) 32 0 seed) y1 y1 lim) "floating Zbus"))
+         (z0 (sc/powersequence-zero z)) (z1 (sc/powersequence-pos z)))
+    (and (fx= (len z0) 0)
+         (r/err-p (sc/power-fault-solve 'slg 3 z0 z1 z1 pre 0.0 0.0 lim))
+         (r/ok-p (sc/power-fault-solve 'll 3 z0 z1 z1 pre 0.0 0.0 lim)))))
+
+;; 32-bus floating networks: n*eps elimination noise once passed the singular-pivot floor (huge Z0, SLG accepted).
+(def floating-zero () -> str
+  (let* ((lim (c/power-default-limits)) (y1 (per-bus (floating (f64-vec-make 2048 0.0) 32 0 7) 32 0 0.5 -5.0))
+         (pre (flat-start (f64-vec-make 64 0.0) 0))
+         (g (cadd (floating (f64-vec-make 2048 0.0) 32 0 1) 32 0 0 1e-4 -1e-3))
+         (zg (sc/powersequence-zero (ok (sc/power-sequence-zbus 32 g y1 y1 lim) "weakly grounded Zbus"))))
+    (if (and (floating-empty? 5 y1 pre lim) (floating-empty? 7 y1 pre lim) (floating-empty? 10 y1 pre lim)
+             (fx= (len zg) 2048) (near (f64-vec-ref zg 0) (f64/ 1e-4 1.01e-6) 1e-6 "grounded Z0 real")
+             (near (f64-vec-ref zg 1) (f64/ 1e-3 1.01e-6) 1e-5 "grounded Z0 imag"))
+      "floating-Z0:3x32-bus empty, weak ground inverted" (error "floating zero-sequence sentinel"))))
+
 ;; Builds the equal-reactance triangle with independent thermal limits on two edges.
 (def- lines ((a f64) (b f64)) -> f64-vec
   (f64-vec-from-list (list 0.0 0.1 0.0 1.0 0.0 a 0.0 0.1 0.0 1.0 0.0 b 0.0 0.1 0.0 1.0 0.0 0.0)))
@@ -96,6 +143,31 @@
   (if (and (r/err-p (fixed-case 0.137 3)) (fixed-lane 0.137) (fixed-lane 0.173) (fixed-lane 0.197))
     "full-rank:fixed bounds/dual-only replacement" (error "full-rank working-set regression")))
 
+;; Demand equal to the summed bounds pins every lane, so the last bound is dependent with a rounding-level residual.
+(def- pinned ((load f64) (gen (vec int)) (cost f64-vec) (want f64-vec)) -> bool
+  (let* ((o (ok (dc/power-dc-opf (f64-vec-from-list (list 0.0 0.0 load)) 0 (vec 0 1 1 2 0 2) (lines 0.0 0.0) gen cost 40
+                  (c/power-default-limits)) "pinned dispatch"))
+         (x (dc/poweropf-generation o)) (k (fx- (len x) 1)))
+    (and (near (f64-vec-ref x 0) (f64-vec-ref want 0) 1e-11 "pinned first lane")
+         (near (f64-vec-ref x k) (f64-vec-ref want k) 1e-11 "pinned last lane")
+         (near (dc/poweropf-kkt o) 0.0 1e-11 "pinned KKT"))))
+
+;; A load-only radial line above its rating has a zero normal: a truly violated dependent row stays infeasible.
+(def- radial-overload () -> bool
+  (r/err-p (dc/power-dc-opf (f64-vec-from-list '(0.0 0.0 0.5)) 0 (vec 0 1 1 2)
+             (f64-vec-from-list '(0.0 0.1 0.0 1.0 0.0 0.0 0.0 0.1 0.0 1.0 0.0 0.4)) (vec 0)
+             (f64-vec-from-list '(0.0 1.0 0.01 27.0 0.0)) 40 (c/power-default-limits))))
+
+;; Nearly linear costs once reported demand at total Pmax or Pmin as an infeasible dependent constraint.
+(def pinned-bounds () -> str
+  (if (and (pinned 0.13 (vec 0) (f64-vec-from-list '(0.0 0.13 0.01 27.0 0.0)) (f64-vec-from-list '(0.13)))
+           (pinned 1.0 (vec 0 1) (f64-vec-from-list '(0.0 0.4 0.002 20.0 0.0 0.0 0.6 0.003 35.0 0.0))
+             (f64-vec-from-list '(0.4 0.6)))
+           (pinned 0.5 (vec 0 1) (f64-vec-from-list '(0.3 1.0 0.001 30.0 0.0 0.2 1.0 0.002 40.0 0.0))
+             (f64-vec-from-list '(0.3 0.2)))
+           (radial-overload))
+    "pinned:Pmax/Pmin settled, radial overload rejected" (error "pinned-bound OPF regression")))
+
 ;; Confirms that the healthy PV stays regulated once the dominant neighbor hits its reactive upper bound.
 (def- regulated ((a ac/PowerAC)) -> bool
   (let* ((v (ac/powerac-voltage a)) (q (ac/powerac-injections a)) (k (ac/powerac-kinds a))
@@ -116,6 +188,7 @@
              (regulated (ok (ac/power-ac-fdpf k bus e br t 1e-13 160 lim) "XB AVR")))
       "AVR:NR/XB preserve healthy PV" (error "AVR limit regression"))))
 
-;; All five named probes must complete for the cross-target transcript to pass.
+;; All seven named probes must complete for the cross-target transcript to pass.
 (def main () -> str
-  (cat (passive) " " (scaled) " " (full-rank) " " (ungrounded) " " (avr) " ALL_TESTS_PASSED"))
+  (cat (passive) " " (scaled) " " (full-rank) " " (pinned-bounds) " " (ungrounded) " " (floating-zero) " " (avr)
+    " ALL_TESTS_PASSED"))

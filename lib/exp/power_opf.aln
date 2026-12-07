@@ -436,12 +436,27 @@
   (def- member? ((active (list i64)) (j i64)) -> bool
     (and (pairp active) (or (fx= (car active) j) (member? (cdr active) j))))
 
-  ;; Selects the largest violated inactive row above 2e-13 per unit.
-  (def- choose ((q QP) (w (list i64)) (x f64-vec) (j i64) (best i64) (err f64)) -> i64
+  ;; Selects the largest violated inactive row above 2e-13 per unit, ignoring settled dependent rows.
+  (def- choose ((q QP) (w (list i64)) (skip (list i64)) (x f64-vec) (j i64) (best i64) (err f64)) -> i64
     (if (fx= j (qp-nr q)) best
       (let ((v (violation q j x)))
-        (if (and (f64> v err) (not (member? w j))) (choose q w x (fx+ j 1) j v)
-          (choose q w x (fx+ j 1) best err)))))
+        (if (and (f64> v err) (not (member? w j)) (not (member? skip j))) (choose q w skip x (fx+ j 1) j v)
+          (choose q w skip x (fx+ j 1) best err)))))
+
+  ;; Sums dy_w b_w and its magnitude; for a row dependent on the working set, alpha = -dy.
+  (def- implied ((q QP) (w (list i64)) (dy f64-vec) (i i64) (v f64) (s f64)) -> (values f64 f64)
+    (if (null w) (values v s)
+      (let* ((g (qp-ng q)) (b (f64-vec-ref (qp-a q) (fx+ (fx* (fx+ g 1) (car w)) g)))
+             (term (f64* (f64-vec-ref dy i) b)))
+        (implied q (cdr w) dy (fx+ i 1) (f64+ v term) (f64+ s (num/abs term))))))
+
+  ;; A dependent row's violation is fixed by data: a_j = sum alpha_w a_w gives sum alpha_w b_w - b_j.
+  ;; Rounding-level residuals (e.g. demand equal to the summed bounds) are settled, not infeasible.
+  (def- settled? ((q QP) (w (list i64)) (dy f64-vec) (j i64)) -> bool
+    (let* ((g (qp-ng q)) (b (f64-vec-ref (qp-a q) (fx+ (fx* (fx+ g 1) j) g))))
+      (bind ((v f64) (s f64)) (implied q w dy 0 0.0 0.0)
+        (let ((m (f64+ (f64+ v b) (f64* 1e-12 (f64+ s (num/abs b))))))
+          (or (f64> m 0.0) (f64= m 0.0))))))
 
   ;; Selects the first significant dual blocker; a rounded zero direction cannot pivot a row out.
   (def- blockers ((w (list i64)) (y f64-vec) (dy f64-vec) (i i64) (block i64) (step f64) (cut f64)) -> (values i64 f64)
@@ -497,21 +512,28 @@
           (polish-duals (cdr w) y (fx+ i 1) cut (f64-vec-set out j (if (fx= j 0) v (num/max-f 0.0 v))))))))
 
   ;; Each full step re-solves the active KKT system to reset primal and dual roundoff drift.
-  (def- polish ((q QP) (w (list i64)) (left i64)) -> (r/Result (pair f64-vec f64-vec) str)
-    (let* ((d (len w)) (base (initial q 0 0.0 (f64-vec-make (qp-ng q) 0.0))))
-      (match (c/dense-solve (schur q w w w 0 d (f64-vec-make (fx* d d) 0.0))
-               (polish-rhs q w base 0 (f64-vec-make d 0.0)) (qp-cap q))
+  ;; The far unconstrained minimizer cancels to an O(1) dispatch, so one refinement step re-measures
+  ;; the active residuals at that dispatch (nearly linear costs were otherwise ~1e-10 off balance).
+  (def- polish ((q QP) (w (list i64)) (left i64) (skip (list i64))) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((d (len w)) (g (qp-ng q)) (base (initial q 0 0.0 (f64-vec-make g 0.0)))
+           (s (schur q w w w 0 d (f64-vec-make (fx* d d) 0.0))))
+      (match (c/dense-solve s (polish-rhs q w base 0 (f64-vec-make d 0.0)) (qp-cap q))
         ((r/Err why) (r/Err why))
-        ((r/Ok y)
-         (let* ((cut (f64* -1e-12 (num/max-f 1.0 (num/max-abs y))))
-                (x (snap-bounds q w (polish-primal q w y base 0 (f64-vec-make (qp-ng q) 0.0)))))
-           (match (polish-duals w y 0 cut (f64-vec-make (qp-nr q) 0.0))
+        ((r/Ok y0)
+         (let ((x0 (polish-primal q w y0 base 0 (f64-vec-make g 0.0))))
+           (match (c/dense-solve s (polish-rhs q w x0 0 (f64-vec-make d 0.0)) (qp-cap q))
              ((r/Err why) (r/Err why))
-             ((r/Ok yy) (if (num/finite-vector? x) (active-loop q w x yy -1 left)
-                          (r/Err "power: nonfinite polished OPF dispatch")))))))))
+             ((r/Ok dy)
+              (let* ((y (f64-vec-add y0 dy)) (cut (f64* -1e-12 (num/max-f 1.0 (num/max-abs y))))
+                     (x (snap-bounds q w (polish-primal q w dy x0 0 (f64-vec-make g 0.0)))))
+                (match (polish-duals w y 0 cut (f64-vec-make (qp-nr q) 0.0))
+                  ((r/Err why) (r/Err why))
+                  ((r/Ok yy) (if (num/finite-vector? x) (active-loop q w x yy -1 left skip)
+                               (r/Err "power: nonfinite polished OPF dispatch"))))))))))))
 
   ;; Takes a dual step; a full-rank or dependent working set has no primal direction.
-  (def- active-step ((q QP) (w (list i64)) (x f64-vec) (y f64-vec) (j i64) (left i64) (dy f64-vec))
+  ;; Dropping a row can release a settled dependent row, so a partial step clears the skip list.
+  (def- active-step ((q QP) (w (list i64)) (x f64-vec) (y f64-vec) (j i64) (left i64) (dy f64-vec) (skip (list i64)))
     -> (r/Result (pair f64-vec f64-vec) str)
     (let* ((dx (primal-dir q w dy j 0 (f64-vec-make (qp-ng q) 0.0)))
            (row (fx* (fx+ (qp-ng q) 1) j)) (den (f64- 0.0 (normal-dot q row dx 0 0.0)))
@@ -519,25 +541,27 @@
            (pri (if pos (f64/ (num/max-f 0.0 (violation q j x)) den) (f64/ 1.0 0.0)))
            (cut (f64* -1e-12 (num/max-f 1.0 (num/max-abs dy)))))
       (bind ((drop i64) (t0 f64)) (blockers w y dy 0 -1 pri cut)
-        (cond ((not (num/finite? t0)) (r/Err "power: infeasible or numerically dependent OPF constraint"))
-              ((fx< drop 0) (polish q (cons j w) (fx- left 1)))
+        (cond ((not (num/finite? t0))
+               (if (settled? q w dy j) (active-loop q w x y -1 (fx- left 1) (cons j skip))
+                 (r/Err "power: infeasible or numerically dependent OPF constraint")))
+              ((fx< drop 0) (polish q (cons j w) (fx- left 1) skip))
               (t (let* ((u (if pos (move-primal dx 0 t0 (f64-vec-scale x 1.0)) x))
                         ((yy !f64-vec) (move-dual w dy 0 drop t0 (f64-vec-scale y 1.0)))
                         (z (add yy j t0)))
                    (if (and (num/finite-vector? u) (num/finite-vector? z))
-                     (active-loop q (remove-id w drop) u z j (fx- left 1))
+                     (active-loop q (remove-id w drop) u z j (fx- left 1) nil)
                      (r/Err "power: nonfinite active-set step"))))))))
 
   ;; Iterates the dual method from an equality-constrained minimizer until no bounds are violated.
-  (def- active-loop ((q QP) (w (list i64)) (x f64-vec) (y f64-vec) (pending i64) (left i64))
+  (def- active-loop ((q QP) (w (list i64)) (x f64-vec) (y f64-vec) (pending i64) (left i64) (skip (list i64)))
     -> (r/Result (pair f64-vec f64-vec) str)
-    (let ((j (if (fx>= pending 0) pending (choose q w x 1 -1 2e-13))) (d (len w)))
+    (let ((j (if (fx>= pending 0) pending (choose q w skip x 1 -1 2e-13))) (d (len w)))
       (cond ((fx< j 0) (r/Ok (cons x y)))
             ((fx= left 0) (r/Err "power: OPF active-set iteration limit"))
             (t (match (c/dense-solve (schur q w w w 0 d (f64-vec-make (fx* d d) 0.0))
                         (dual-rhs q w j 0 (f64-vec-make d 0.0)) (qp-cap q))
                  ((r/Err why) (r/Err why))
-                 ((r/Ok dy) (active-step q w x y j left dy)))))))
+                 ((r/Ok dy) (active-step q w x y j left dy skip)))))))
 
   ;; Accumulates the weighted linear costs used in the equality-only initializer.
   (def- linear-cost ((q QP) (i i64) (s f64)) -> f64
@@ -550,12 +574,10 @@
       (let ((v (f64* (f64- 0.0 (f64-vec-ref (qp-di q) i)) (f64+ lambda (linear-lane q i)))))
         (initial q (fx+ i 1) lambda (f64-vec-set out i v)))))
 
-  ;; Starts the active-set method with all inequality multipliers zero.
+  ;; Starts the active-set method with all inequality multipliers zero, from the refined balance-only minimizer.
   (def- optimize ((q QP) (demand f64)) -> (r/Result (pair f64-vec f64-vec) str)
-    (let* ((lambda (f64/ (f64- 0.0 (f64+ demand (linear-cost q 0 0.0))) (sum-from (qp-di q) 0 0.0)))
-           (x (initial q 0 lambda (f64-vec-make (qp-ng q) 0.0))))
-      (if (and (num/finite? lambda) (num/finite-vector? x))
-        (active-loop q (list 0) x (f64-vec-set (f64-vec-make (qp-nr q) 0.0) 0 lambda) -1 (qp-steps q))
+    (let ((lambda (f64/ (f64- 0.0 (f64+ demand (linear-cost q 0 0.0))) (sum-from (qp-di q) 0 0.0))))
+      (if (num/finite? lambda) (polish q (list 0) (qp-steps q) nil)
         (r/Err "power: nonfinite unconstrained dispatch"))))
 
   ;; One branch's flow with the affine base case and all generator shift factors.
