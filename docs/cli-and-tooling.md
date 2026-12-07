@@ -776,3 +776,4 @@ All major subsystem and formal-verification runners support parallel execution a
 | `make verify` (`verify-{acr,ml,crypto,mvc,web-core,wave6,wave7,db,dw,os}`) | Lean 4 formal proof gates (`verify-acr` & `verify-ml` run in parallel) | `VERIFY_JOBS=16` |
 
 - **`build/alien-test`**: supports `--jobs N` (`1..64`, default `16`) and `--skip-bootstrap` (omits Phase 2 Stage-2==Stage-3 rebuild with an explicit `[SKIP]` when `make compiler` already verified the fixed point).
+- **`make check-test-hygiene`** (`tools/scripts/check-test-hygiene.aln`): fast (`< 1 s`) audit verifying zero orphaned `tests/compiler`, `tests/web`, or `tests/multi_target` suites, zero unwired Lean proofs in `bench/verify/{db,dw,mvc,web}`, and no duplicate crypto Lean prereqs in `Makefile` `verify:`.

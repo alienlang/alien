@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu verify-web-core verify-db verify-dw
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu verify-web-core verify-db verify-dw
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1099,6 +1099,10 @@ check: all stage0-smoke
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner fuzz
+
+# Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
+check-test-hygiene: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check-test-hygiene.aln
 
 # Regenerate all 16 managed benchmark outputs (12 SVG charts under docs/assets/bench-*.svg plus README.md, docs/benchmarks.md, docs/concurrency-guide.md, and docs/ML-GUIDE.md; pure Alien, zero python3)
 update-bench-docs: build/alien-compiler build/alien build/alien-run
