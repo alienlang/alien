@@ -2991,7 +2991,7 @@ func xaBeX64DdbIndex(xs any, afterTerm any, allM any, addrM any, dead any, tramp
 				nil,
 				func() any { if (alTruthy(xaBeX64PeepLocalLblP(l)) && (!(alHas(allM, l)))) { return alPut(allM, l, true) }; return allM }(),
 				addrM,
-				dead,
+				func() any { if (alTruthy(afterTerm) && ((dead == nil) || (!(alEq(alHead(dead), alSym("unlabeled-dead")))))) { return alCons(alSym("unlabeled-dead"), dead) }; return dead }(),
 				tramps,
 			)
 		case 7, 8:
@@ -3001,7 +3001,7 @@ func xaBeX64DdbIndex(xs any, afterTerm any, allM any, addrM any, dead any, tramp
 				true,
 				func() any { if (alTruthy(xaBeX64PeepLocalLblP(l)) && (!(alHas(allM, l)))) { return alPut(allM, l, true) }; return allM }(),
 				addrM,
-				dead,
+				func() any { if (alTruthy(afterTerm) && ((dead == nil) || (!(alEq(alHead(dead), alSym("unlabeled-dead")))))) { return alCons(alSym("unlabeled-dead"), dead) }; return dead }(),
 				tramps,
 			)
 		case 15, 16, 17, 47:
@@ -3011,15 +3011,29 @@ func xaBeX64DdbIndex(xs any, afterTerm any, allM any, addrM any, dead any, tramp
 				nil,
 				func() any { if (alTruthy(xaBeX64PeepLocalLblP(l)) && (!(alHas(allM, l)))) { return alPut(allM, l, true) }; return allM }(),
 				func() any { if (alTruthy(xaBeX64PeepLocalLblP(l)) && (!(alHas(addrM, l)))) { return alPut(addrM, l, true) }; return addrM }(),
-				dead,
+				func() any { if (alTruthy(afterTerm) && ((dead == nil) || (!(alEq(alHead(dead), alSym("unlabeled-dead")))))) { return alCons(alSym("unlabeled-dead"), dead) }; return dead }(),
 				tramps,
 			)
 		case 21, 60, 75:
-			return xaBeX64DdbIndex(rest, true, allM, addrM, dead, tramps)
+			return xaBeX64DdbIndex(
+				rest,
+				true,
+				allM,
+				addrM,
+				func() any { if (alTruthy(afterTerm) && ((dead == nil) || (!(alEq(alHead(dead), alSym("unlabeled-dead")))))) { return alCons(alSym("unlabeled-dead"), dead) }; return dead }(),
+				tramps,
+			)
 		case 51, 191:
 			return xaBeX64DdbIndex(rest, afterTerm, allM, addrM, dead, tramps)
 		default:
-			return xaBeX64DdbIndex(rest, nil, allM, addrM, dead, tramps)
+			return xaBeX64DdbIndex(
+				rest,
+				nil,
+				allM,
+				addrM,
+				func() any { if (alTruthy(afterTerm) && ((dead == nil) || (!(alEq(alHead(dead), alSym("unlabeled-dead")))))) { return alCons(alSym("unlabeled-dead"), dead) }; return dead }(),
+				tramps,
+			)
 		}
 	}
 }
@@ -3067,6 +3081,7 @@ func xaBeX64DdbIndexBs(xs any, afterTerm any, allM any, sb []int64, lo int64, hi
 		case 5, 6, 7, 8, 15, 16, 17, 47:
 			l := func() any { if ((op == 5) || (op == 6) || (op == 15) || (op == 16)) { return nth(2, ins) }; return nth(1, ins) }()
 			termP := ((op == 7) || (op == 8))
+			dead1 := func() any { if (alTruthy(afterTerm) && ((dead == nil) || (!(alEq(alHead(dead), alSym("unlabeled-dead")))))) { return alCons(alSym("unlabeled-dead"), dead) }; return dead }()
 			addrM1 := func() any { if ((op == 15) || (op == 16) || (op == 17) || (op == 47)) { return func() any { if (alTruthy(xaBeX64PeepLocalLblP(l)) && (!(alHas(addrM, l)))) { return alPut(addrM, l, true) }; return addrM }() }; return addrM }()
 			if (numberp(l) && (l >= lo) && (l <= hi)) {
 				return xaBeX64DdbIndexBs(
@@ -3077,7 +3092,7 @@ func xaBeX64DdbIndexBs(xs any, afterTerm any, allM any, sb []int64, lo int64, hi
 					lo,
 					hi,
 					addrM1,
-					dead,
+					dead1,
 					tramps,
 				)
 			} else {
@@ -3089,16 +3104,36 @@ func xaBeX64DdbIndexBs(xs any, afterTerm any, allM any, sb []int64, lo int64, hi
 					lo,
 					hi,
 					addrM1,
-					dead,
+					dead1,
 					tramps,
 				)
 			}
 		case 21, 60, 75:
-			return xaBeX64DdbIndexBs(rest, true, allM, sb, lo, hi, addrM, dead, tramps)
+			return xaBeX64DdbIndexBs(
+				rest,
+				true,
+				allM,
+				sb,
+				lo,
+				hi,
+				addrM,
+				func() any { if (alTruthy(afterTerm) && ((dead == nil) || (!(alEq(alHead(dead), alSym("unlabeled-dead")))))) { return alCons(alSym("unlabeled-dead"), dead) }; return dead }(),
+				tramps,
+			)
 		case 51, 191:
 			return xaBeX64DdbIndexBs(rest, afterTerm, allM, sb, lo, hi, addrM, dead, tramps)
 		default:
-			return xaBeX64DdbIndexBs(rest, nil, allM, sb, lo, hi, addrM, dead, tramps)
+			return xaBeX64DdbIndexBs(
+				rest,
+				nil,
+				allM,
+				sb,
+				lo,
+				hi,
+				addrM,
+				func() any { if (alTruthy(afterTerm) && ((dead == nil) || (!(alEq(alHead(dead), alSym("unlabeled-dead")))))) { return alCons(alSym("unlabeled-dead"), dead) }; return dead }(),
+				tramps,
+			)
 		}
 	}
 }
