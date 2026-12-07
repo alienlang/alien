@@ -70,20 +70,25 @@
   (def log-table ((v f64-vec)) -> f64-vec
     (let ((n (f64-vec-len v))) (logs v 0 n (f64-vec-make n 0.0))))
 
-  ;; Inner state loop filling one frame's k emission log-probabilities with stride d (zero division).
-  (def- cat-frame ((b f64-vec) (d i64) (k i64) (sym i64) (s i64) (bidx i64) (ooff i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= s k) out
-      (cat-frame b d k sym (fx+ s 1) (fx+ bidx d) ooff (f64-vec-set out (fx+ ooff s) (f64-vec-ref b bidx)))))
+  ;; Transposes the row-major log table into symbol-major order: out[sym*k + s] = b[s*d + sym].
+  (def- by-symbol! ((b f64-vec) (d i64) (k i64) (sym i64) (s i64) (o i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= sym d) out)
+      ((fx>= s k) (by-symbol! b d k (fx+ sym 1) 0 o out))
+      (t (by-symbol! b d k sym (fx+ s 1) (fx+ o 1) (f64-vec-set out o (f64-vec-ref b (fx+ (fx* s d) sym)))))))
 
-  ;; Rearranges categorical observation log masses into time-major order without per-cell division.
-  (def- cat-grid-loop ((ids i32-vec) (b f64-vec) (d i64) (k i64) (t0 i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= t0 n) out
-      (let ((sym (i32-vec-ref ids t0)))
-        (cat-grid-loop ids b d k (fx+ t0 1) n (cat-frame b d k sym 0 sym (fx* t0 k) out)))))
+  ;; Copies one frame's k emission log-probabilities from the symbol-major table (one contiguous row).
+  (def- cat-frame ((bt f64-vec) (boff i64) (ooff i64) (s i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= s k) out (cat-frame bt boff ooff (fx+ s 1) k (f64-vec-set out (fx+ ooff s) (f64-vec-ref bt (fx+ boff s))))))
+
+  ;; Rearranges categorical observation log masses into time-major order, one contiguous row copy per frame.
+  (def- cat-grid-loop ((ids i32-vec) (bt f64-vec) (k i64) (t0 i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= t0 n) out
+      (cat-grid-loop ids bt k (fx+ t0 1) n (cat-frame bt (fx* k (i32-vec-ref ids t0)) (fx* t0 k) 0 k out))))
 
   ;; Rearranges one observation column of log masses into time-major order.
   (def- categorical-grid ((ids i32-vec) (b f64-vec) (d i64) (k i64) (out !f64-vec)) -> f64-vec
-    (cat-grid-loop ids b d k 0 (i32-vec-len ids) out))
+    (cat-grid-loop ids (by-symbol! b d k 0 0 0 (f64-vec-make (fx* k d) 0.0)) k 0 (i32-vec-len ids) out))
 
   ;; Precomputes standard deviations and per-axis normalization constants.
   (def- gaussian-setup ((var f64-vec) (i i64) (n i64) (sd !f64-vec) (c !f64-vec)) -> (pair f64-vec f64-vec)
@@ -92,23 +97,29 @@
         (gaussian-setup var (fx+ i 1) n (f64-vec-set sd i (f64sqrt v))
           (f64-vec-set c i (f64* -0.5 (f64+ 1.8378770664093453 (m/log v))))))))
 
-  ;; Adds diagonal Gaussian log densities without squaring a raw, potentially huge delta.
+  ;; Adds diagonal Gaussian log densities without squaring a raw, potentially huge delta (inline finite test:
+  ;; the exported p/finite? would box its argument for every dimension).
   (def- gaussian-score ((xs f64-vec) (mu f64-vec) (sd f64-vec) (c f64-vec)
                          (x i64) (q i64) (end i64) (sum f64)) -> f64
-    (if (fx= q end) sum
+    (if (fx>= q end) sum
       (let* ((a (f64-vec-ref xs x)) (b (f64-vec-ref mu q)) (s (f64-vec-ref sd q))
              (delta (f64- a b))
-             (z (if (p/finite? delta) (f64/ delta s) (f64- (f64/ a s) (f64/ b s))))
+             (z (if (f64= (f64- delta delta) 0.0) (f64/ delta s) (f64- (f64/ a s) (f64/ b s))))
              (score (f64- (f64-vec-ref c q) (f64* (f64* 0.5 z) z))))
         (gaussian-score xs mu sd c (fx+ x 1) (fx+ q 1) end (f64+ sum score)))))
 
-  ;; Fills the Gaussian log lattice, allowing numerically unrepresentable tails to have zero mass.
+  ;; Fills one frame's k state scores; q walks the state-major parameter rows and x is the frame's first value.
+  (def- gaussian-frame ((xs f64-vec) (mu f64-vec) (sd f64-vec) (c f64-vec) (d i64) (x i64) (s i64) (k i64)
+                        (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= s k) out
+      (let ((q (fx* s d)))
+        (gaussian-frame xs mu sd c d x (fx+ s 1) k (fx+ i 1) (f64-vec-set out i (gaussian-score xs mu sd c x q (fx+ q d) 0.0))))))
+
+  ;; Fills the Gaussian log lattice frame by frame, allowing numerically unrepresentable tails to have zero mass.
   (def- gaussian-grid ((xs f64-vec) (mu f64-vec) (sd f64-vec) (c f64-vec)
                         (d i64) (k i64) (end i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i end) out
-      (let* ((q (fx* (fxmod i k) d)) (x (fx* (fx/ i k) d))
-             (score (gaussian-score xs mu sd c x q (fx+ q d) 0.0)))
-        (gaussian-grid xs mu sd c d k end (fx+ i 1) (f64-vec-set out i score)))))
+    (if (fx>= i end) out
+      (gaussian-grid xs mu sd c d k end (fx+ i k) (gaussian-frame xs mu sd c d (fx* (fx/ i k) d) 0 k i out))))
 
   ;; Creates the shared flat log-emission lattice only after validation.
   (def- emission-grid ((em HmmEmission) (obs HmmObservations) (k i64) (count i64)) -> f64-vec
