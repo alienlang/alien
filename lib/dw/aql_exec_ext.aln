@@ -5,7 +5,8 @@
 (module dw.aql_exec_ext
   (export
     ;; 1. Zero-Flatten Dense Bitset Semi/Anti Join Filter
-    DwBitSetJoin dwbitsetjoin-nrows dwbitsetjoin-bmin dwbitsetjoin-bmax
+    DwBitSetJoin make-dwbitsetjoin dwbitsetjoin-nrows dwbitsetjoin-bmin dwbitsetjoin-bmax
+    dwbitsetjoin-has-null dwbitsetjoin-bits
     dw-ext-build-bitset-join
     dw-ext-probe-bitset-join-slice
     ;; 2. Columnar Projection with ExprCol + ExprLit + ExprBin
@@ -33,7 +34,7 @@
     dw-ext-plan-grp-cd
     dw-ext-grp-cd-slice
     dw-ext-grp-cd-merge
-    dw-ext-grp-cd-finalize
+    dw-ext-grp-cd-finalize dw-ext-grp-cd-finalize-having
     dw-ext-eval-having-rows
     ;; 7. Zero-Boxing Columnar PlanTopN over DwTable (Q18, Q11, Q2!)
     dw-ext-table-topn)
@@ -1554,6 +1555,25 @@
 
   (def dw-ext-grp-cd-finalize ((pl DwGrpCdPlan) (st DwGrpCdState)) -> (list (pvec s/DwVal))
     (fin-cd-lp pl st 0 (dwgrpcdstate-g-cap st) nil))
+
+  ;; Finalize groups whose row satisfies HAVING hpred (3VL TriTrue); rejected groups are never retained.
+  (def- fin-cd-having-lp ((pl DwGrpCdPlan) (st DwGrpCdState) (hpred p/DwPred) (i i64) (cap i64)
+                          (acc (list (pvec s/DwVal)))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (cond
+      ((fx>= i cap) (res/Ok (reverse acc)))
+      ((fx= (u8-vec-ref (dwgrpcdstate-g-used st) i) 1)
+       (let ((row (unpack-cd-row pl (i64-vec-ref (dwgrpcdstate-g-keys st) i)
+                                 (i64-vec-ref (dwgrpcdstate-g-cd st) i) (i64-vec-ref (dwgrpcdstate-g-csum st) i))))
+         (match (es/dw-eval-pred-row hpred row)
+           ((res/Err e) (res/Err e))
+           ((res/Ok t3) (fin-cd-having-lp pl st hpred (fx+ i 1) cap (if (es/dw-tri-true-p t3) (cons row acc) acc))))))
+      (t (fin-cd-having-lp pl st hpred (fx+ i 1) cap acc))))
+
+  ;; COUNT(DISTINCT) finalize with fused HAVING (nil hpred = keep every group).
+  (def dw-ext-grp-cd-finalize-having ((pl DwGrpCdPlan) (st DwGrpCdState) (hpred (? p/DwPred)))
+                                     -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (null hpred) (res/Ok (fin-cd-lp pl st 0 (dwgrpcdstate-g-cap st) nil))
+      (fin-cd-having-lp pl st hpred 0 (dwgrpcdstate-g-cap st) nil)))
 
   (def dw-ext-eval-having-rows ((rs (list (pvec s/DwVal))) (pred p/DwPred) (acc (list (pvec s/DwVal))))
                                -> (res/Result (list (pvec s/DwVal)) s/DwErr)

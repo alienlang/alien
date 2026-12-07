@@ -12,7 +12,7 @@
 (module dw.aql_exec_vec
   (export
     DwVecHashTable dwvechashtable-bmin dwvechashtable-bmax dwvechashtable-nrows dwvechashtable-use-dir
-    dw-vec-collect-stripe-work
+    dw-vec-collect-stripe-work dw-vec-collect-key-range-work
     dw-vec-filter-work-slice
     dw-vec-filter-work-slice-semi
     dw-vec-eval-table
@@ -55,21 +55,38 @@
     (if (fx>= ci nc) acc
       (push-stripe-chunks chs spred (fx+ ci 1) nc (pvec-push acc (cons (pvec-ref chs ci) spred)))))
 
-  ;; Collect surviving non-pruned (chunk . simplified-stripe-pred) work items across all stripes of tbl.
+  ;; An integer zone can exclude a stripe only when none of its non-NULL keys could match.
+  (def- outside-key-range-p ((st c/DwStripe) (rng (? (tuple i64 i64 i64)))) -> bool
+    (and (not (null rng))
+         (let ((zs (c/dwstripe-zones st)) (kc (vec-ref rng 0)))
+           (and (fx>= kc 0) (fx< kc (pvec-len zs))
+                (match (pvec-ref zs kc)
+                  ((c/IntZone mn mx nn _ _) (or (fx= nn 0) (fx> mn (vec-ref rng 2)) (fx< mx (vec-ref rng 1))))
+                  (_ nil))))))
+
+  ;; Collect surviving work items, keeping the key range out of the residual row predicate.
   (def- collect-work-lp ((sc s/DwSchema) (sts (pvec c/DwStripe)) (pred (? p/DwPred))
-                         (si i64) (ns i64) (acc (pvec (pair c/DwChunk (? p/DwPred)))))
+                         (rng (? (tuple i64 i64 i64))) (si i64) (ns i64)
+                         (acc (pvec (pair c/DwChunk (? p/DwPred)))))
                         -> (pvec (pair c/DwChunk (? p/DwPred)))
     (if (fx>= si ns) acc
       (let ((st (pvec-ref sts si)))
-        (if (es/dw-stripe-pruned-p sc st pred)
-          (collect-work-lp sc sts pred (fx+ si 1) ns acc)
+        (if (or (outside-key-range-p st rng) (es/dw-stripe-pruned-p sc st pred))
+          (collect-work-lp sc sts pred rng (fx+ si 1) ns acc)
           (let* ((spred (es/dw-simplify-pred-for-stripe sc st pred))
                  (chs (c/dwstripe-chunks st)))
-            (collect-work-lp sc sts pred (fx+ si 1) ns (push-stripe-chunks chs spred 0 (pvec-len chs) acc)))))))
+            (collect-work-lp sc sts pred rng (fx+ si 1) ns (push-stripe-chunks chs spred 0 (pvec-len chs) acc)))))))
 
+  ;; Collect work using just the original scan predicate.
   (def dw-vec-collect-stripe-work ((tbl c/DwTable) (pred (? p/DwPred))) -> (pvec (pair c/DwChunk (? p/DwPred)))
     (let ((sts (c/dwtable-stripes tbl)))
-      (collect-work-lp (c/dwtable-schema tbl) sts pred 0 (pvec-len sts) (pvec-empty))))
+      (collect-work-lp (c/dwtable-schema tbl) sts pred nil 0 (pvec-len sts) (pvec-empty))))
+
+  ;; Prune by an additional inclusive key range without adding a per-row comparison.
+  (def dw-vec-collect-key-range-work ((tbl c/DwTable) (pred (? p/DwPred)) (kc i64) (lo i64) (hi i64))
+                                     -> (pvec (pair c/DwChunk (? p/DwPred)))
+    (let ((sts (c/dwtable-stripes tbl)))
+      (collect-work-lp (c/dwtable-schema tbl) sts pred (vec kc lo hi) 0 (pvec-len sts) (pvec-empty))))
 
   ;; Filter chunk work slice work[lo..hi) using per-stripe simplified predicate & direct first-pass filter!
   (def- filter-work-lp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))

@@ -5,6 +5,7 @@
 ;;; 200K part, 800K partsupp, 10K supplier, 25 nation, 5 region).
 
 (import result :as res)
+(import str :as xs)
 (import dw.schema :as s)
 (import dw.column :as c)
 (import dw.aql :as aql)
@@ -293,6 +294,30 @@
          (let ((dt (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
            (run-aql-reps nw cfg cat0 q (fx- reps 1) (cons dt ts) rs)))))))
 
+;; Frame each logical value by kind and length. Integers are exact across I32/I64 storage widths;
+;; floats retain their IEEE-754 bits, including signed zero.
+(def- exact-cell ((v s/DwVal)) -> str
+  (let ((payload (match v
+                   ((s/DwValF64 x) (cat "f64:" (str (f64->bits x))))
+                   ((s/DwValF32 x) (cat "f32:" (str (f64->bits (f64 x)))))
+                   ((s/DwValI64 x) (cat "int:" (str x)))
+                   ((s/DwValI32 x) (cat "int:" (str x)))
+                   ((s/DwValBool x) (if x "true" "false"))
+                   ((s/DwValStr x) (cat "str:" x))
+                   (s/DwValNull "null")
+                   (_ (str v)))))
+    (cat (str (len payload)) ":" payload)))
+
+;; Keep result ordering and row boundaries in the digest, including when there are no rows.
+(def- digest-row ((r (pvec s/DwVal)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (pvec-len r)) acc
+    (digest-row r (fx+ i 1) (cons (exact-cell (pvec-ref r i)) acc))))
+
+;; Digest the full result outside the timed section, not just the displayed first row.
+(def- digest-rows ((rs (list (pvec s/DwVal))) (acc (list str))) -> str
+  (if (null rs) (xs/bytes-to-hex (sha256 (bytes-concat (reverse acc))))
+    (digest-rows (cdr rs) (digest-row (car rs) 0 (cons (cat (str (pvec-len (car rs))) ";") acc)))))
+
 (def- bench-q ((qname str) (cat0 (map str c/DwTable)) (q str)) -> i64 (!io !actors)
   (let* ((cfg (s/dw-default-config))
          (_w (match (spar/dw-aql-exec-par 8 cfg cat0 q) ((res/Ok _) 0) ((res/Err e) (error (cat qname " err: " (str e))))))
@@ -300,7 +325,7 @@
          (ms (med-f64 (car pr)))
          (rs (cdr pr))
          (chk (if (null rs) "n=0" (cat "n=" (str (length rs)) ",r0=" (fmt-row (car rs) 0 (pvec-len (car rs)) nil)))))
-    (print "TPCH22_AQL_DYN|" qname "|T8_ms=" ms "|chk=" chk)
+    (print "TPCH22_AQL_DYN|" qname "|T8_ms=" ms "|chk=" chk "|sha256=" (digest-rows rs nil))
     0))
 
 (def main () -> i64 (!io !actors)
@@ -329,9 +354,9 @@
     (bench-q "Q3" cat0
       "(with ((c1 (query :from customer :where (= c_mktsegment 1) :select (c_custkey))) (co (query :from orders :where (< o_orderdate 1150) :join ((inner c1 :on (= orders.o_custkey c1.c_custkey))) :select (o_orderkey o_orderdate)))) (query :from lineitem :where (> l_shipdate 1150) :join ((inner co :on (= lineitem.l_orderkey co.o_orderkey))) :group (l_orderkey o_orderdate) :select ((as (sum (* l_extendedprice (- 1.0 l_discount))) rev)) :order ((desc rev) (asc o_orderdate)) :limit 10))")
 
-    ;; Q4: Order Priority Checking (EXISTS -> build small filtered orders, probe lineitem in parallel!)
+    ;; Q4: Order Priority Checking (EXISTS retains each qualifying order at most once).
     (bench-q "Q4" cat0
-      "(with ((oq (query :from orders :where (and (>= o_orderdate 550) (< o_orderdate 640)) :select (o_orderkey o_orderpriority))) (late_o (query :from lineitem :where (< l_commitdate l_receiptdate) :join ((inner oq :on (= lineitem.l_orderkey oq.o_orderkey))) :group (l_orderkey o_orderpriority) :select ((count *))))) (query :from late_o :group (o_orderpriority) :select ((as (count *) cnt)) :order ((asc o_orderpriority))))")
+      "(with ((late (query :from lineitem :where (< l_commitdate l_receiptdate) :select (l_orderkey)))) (query :from orders :where (and (>= o_orderdate 550) (< o_orderdate 640)) :join ((semi late :on (= orders.o_orderkey late.l_orderkey))) :group (o_orderpriority) :select ((as (count *) cnt)) :order ((asc o_orderpriority))))")
 
     ;; Q5: Local Supplier Volume (6-way join + nation equality!)
     (bench-q "Q5" cat0
