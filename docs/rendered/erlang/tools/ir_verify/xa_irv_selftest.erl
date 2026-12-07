@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 85 fns, 0 structs | 23 effectful]
 % effects: spawn=1
 -module(alien_mod).
--export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_tcclo_path/0, xav_air_slowfx_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
+-export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_tcclo_path/0, xav_air_slowfx_path/0, xav_air_c64_path/0, xav_air_hof_path/0, xav_air_jtcopy_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
 
 %% Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
 % -spec xav_air_trailing_form_case() -> list().
@@ -3118,6 +3118,26 @@ xav_air_tcclo_path() ->
 xav_air_slowfx_path() ->
     "tests/regress/r16_air_gcroot_r1_slowpath.aln".
 
+%% Regression source shared with the runtime corpus: a wide fixnum mask (no imm32 encoding) used on both sides of a
+%% call in one block must not be shared through a raw spill slot across the GC call (xa-air-opt-l-cse-imm64-fn), or
+%% the fixnum its `l.and` builds is unprovable and its GC root count is rejected at -O2.
+% -spec xav_air_c64_path() -> string().
+xav_air_c64_path() ->
+    "tests/regress/opus_r107_c64_cse_call.aln".
+
+%% Regression source shared with the runtime corpus: untyped higher-order functions whose -O2 closure dispatch goes
+%% through an entry-block copy of the closure guarded only after the call block's label must prove the closure's arity
+%% (xav-amir-lbl-pred-idx), or their recursive calls fail the call-clobber checks.
+% -spec xav_air_hof_path() -> string().
+xav_air_hof_path() ->
+    "tests/regress/opus_r107_hof_label_arity.aln".
+
+%% Regression source shared with the runtime corpus: an -O2 jump table whose spilled index the peephole forwards into
+%% `mov rax, r11` before comparing r11 must be bounded through that copy (xav-ubnd-copy-partner).
+% -spec xav_air_jtcopy_path() -> string().
+xav_air_jtcopy_path() ->
+    "tests/regress/opus_r107_jtbl_index_copy.aln".
+
 %% Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 % -spec xav_air_self_test_targets() -> xai_str_pair_list().
 xav_air_self_test_targets() ->
@@ -3715,7 +3735,10 @@ xav_air_reg3_tags() ->
         "reg_cr_loop",
         "reg_arena_hnd",
         "reg_tcclo",
-        "reg_slowfx"
+        "reg_slowfx",
+        "reg_c64",
+        "reg_hof",
+        "reg_jtcopy"
     ].
 
 %% Collect all positive AIR regression sources (xav-air-reg3-tags, then reg_gql and reg_tailfall) into the totals.
@@ -4251,6 +4274,15 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
         al_vec([air, "air:reg_slowfx:air", xav_air_slowfx_path(), "reg_slowfx_air", nil]),
         al_vec([air, "air:reg_slowfx:m4b", xav_air_slowfx_path(), "reg_slowfx_m4b", true]),
         al_vec(['air-o2', "air:reg_slowfx:o2", xav_air_slowfx_path(), "reg_slowfx_air_o2"]),
+        al_vec([air, "air:reg_c64:air", xav_air_c64_path(), "reg_c64_air", nil]),
+        al_vec([air, "air:reg_c64:m4b", xav_air_c64_path(), "reg_c64_m4b", true]),
+        al_vec(['air-o2', "air:reg_c64:o2", xav_air_c64_path(), "reg_c64_air_o2"]),
+        al_vec([air, "air:reg_hof:air", xav_air_hof_path(), "reg_hof_air", nil]),
+        al_vec([air, "air:reg_hof:m4b", xav_air_hof_path(), "reg_hof_m4b", true]),
+        al_vec(['air-o2', "air:reg_hof:o2", xav_air_hof_path(), "reg_hof_air_o2"]),
+        al_vec([air, "air:reg_jtcopy:air", xav_air_jtcopy_path(), "reg_jtcopy_air", nil]),
+        al_vec([air, "air:reg_jtcopy:m4b", xav_air_jtcopy_path(), "reg_jtcopy_m4b", true]),
+        al_vec(['air-o2', "air:reg_jtcopy:o2", xav_air_jtcopy_path(), "reg_jtcopy_air_o2"]),
         al_vec([air, "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", nil]),
         al_vec([air, "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true]),
         al_vec(['air-o2', "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"]),

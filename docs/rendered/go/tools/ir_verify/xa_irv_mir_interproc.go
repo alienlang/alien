@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -264,9 +264,10 @@ func xavAmirTgTarget(imap XaiInstVec, i int64, rem int64) any {
 // straight-line code, `treg` must be last written by the code-pointer load `(2 treg clo 4)`, and `clo` (followed back
 // through plain `mov` copies, never otherwise rewritten) must have passed the exact arity guard
 // `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments. The
-// guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), or a reload of the frame
-// slot `clo` was reloaded from (xav-amir-clo-slot-scan).
-// Anything else (no guard, no branch, another register, a call or label on the way) fails closed to all six (966).
+// guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), across a label the scanned
+// path alone enters (xav-amir-lbl-pred-idx), or a reload of the frame slot `clo` was reloaded from
+// (xav-amir-clo-slot-scan). Anything else (no guard, no branch, another register, a call, or a label another path may
+// enter on the way) fails closed to all six (966).
 // local
 func xavAmirCloArityMask(imap XaiInstVec, i int64, treg int64) int64 {
 	return xavAmirCloTgtScan(imap, i, 24, treg)
@@ -289,7 +290,7 @@ func xavAmirCloTgtScan(imap XaiInstVec, i int64, rem int64, treg int64) int64 {
 			alEqual(xavI3(ins), 4) &&
 			alTruthy(fixnump(xavI2(ins))) &&
 			(!(xavI2(ins) == treg))) {
-			return xavAmirCloChkScan(imap, alWrap((i - 1)), alWrap((rem - 1)), xavI2(ins), -1, 0)
+			return xavAmirCloChkScan(imap, alWrap((i - 1)), alWrap((rem - 1)), 2, xavI2(ins), -1, 0)
 		} else {
 			return 966
 		}
@@ -321,13 +322,107 @@ func xavAmirCloGuardAt(imap XaiInstVec, i int64) any {
 	}
 }
 
+// True when `ins` never continues at the next instruction: a jmp, ret, jmp-r or call of a non-returning trap (the
+// transfers xav-block-succs gives no fallthrough edge).
+// local
+func xavAmirNoFallP(ins []any) bool {
+	op := alHead(ins)
+	return ((op == 7) ||
+		(op == 8) ||
+		(op == 21) ||
+		(op == 60) ||
+		((op == 9) && alTruthy(xavTrapLabelP(xavI1(ins)))))
+}
+
+// Number of operands in `xs` that may name the numeric label `lbl`: a number equal to it, its key string `key` (which
+// xav-lbl-key resolves to the same label), or a nested list.
+// local
+func xavAmirLblOpndRefs(xs []any, lbl int64, key string, acc int64) int64 {
+	if (!pairp(xs)) {
+		return acc
+	} else if (pairp(alHead(xs)) || (numberp(alHead(xs)) && (alHead(xs) == lbl)) || alEqual(alHead(xs), key)) {
+		return xavAmirLblOpndRefs(alTail(xs), lbl, key, alWrap((acc + 1)))
+	} else {
+		return xavAmirLblOpndRefs(alTail(xs), lbl, key, acc)
+	}
+}
+
+// References to the numeric label `lbl` (key `key`, defined at `def-i`) in `imap[j..n)`: `(values count branch-idx
+// jmp-r-p)`, with every operand outside the definition that may name it counted (xav-amir-lbl-opnd-refs), `branch-idx`
+// a direct jcc or jmp targeting the number itself (-1 when none), and `jmp-r-p` true once the function has an
+// indirect jump (whose jump-table metadata may name `lbl`). It stops early at a second reference or an indirect jump.
+// local
+func xavAmirLblRefs(imap XaiInstVec, j int64, n int64, defI int64, lbl int64, key string, cnt int64, bi int64, jr bool) (int64, int64, bool) {
+	if ((j >= n) || alTruthy(jr) || (cnt > 1)) {
+		return cnt, bi, jr
+	} else {
+		ins := alAt(imap, j)
+		op := alHead(ins)
+		k := func() any { if (j == defI) { return 0 }; return xavAmirLblOpndRefs(alTail(ins), lbl, key, 0) }()
+		tgt := func() any {
+			if ((op == 5) || (op == 6)) {
+				return xavI2(ins)
+			} else if ((op == 7) || (op == 8)) {
+				return xavI1(ins)
+			} else {
+				return nil
+			}
+		}()
+		return xavAmirLblRefs(
+			imap,
+			alWrap((j + 1)),
+			n,
+			defI,
+			lbl,
+			key,
+			alWrap((cnt + k)),
+			func() any { if ((k == 1) && alEqual(tgt, lbl)) { return j }; return bi }(),
+			(op == 60),
+		)
+	}
+}
+
+// Largest function, in MIR instructions, whose labels a closure scan may cross: each crossing rescans the whole
+// function (xav-amir-lbl-refs), so larger functions keep the fail-closed mask instead of a quadratic cost.
+// local
+func xavAmirLblCrossMax() int64 {
+	return 4096
+}
+
+// Index a backward closure scan continues at from the numeric label `(0 L)` at `i`, when the scanned path is the only
+// one into it: `i - 1` when nothing names L and the previous instruction falls into it, or `p - 1` when the only
+// reference is the direct jcc or jmp at `p` (its taken edge reaches L, so a guard ending at `p` proves nothing) and the
+// previous instruction never falls through (xav-amir-no-fall-p). Any other reference (a second branch, a catch
+// handler's lea-rip, a data word), an indirect jump anywhere in the function, a string label or a function longer
+// than xav-amir-lbl-cross-max gives -1.
+// local
+func xavAmirLblPredIdx(imap XaiInstVec, i int64) int64 {
+	lbl := xavI1(alAt(imap, i))
+	if ((i < 1) || (!alTruthy(fixnump(lbl))) || (alLen(imap) > xavAmirLblCrossMax())) {
+		return -1
+	} else {
+		cnt, bi, jr := xavAmirLblRefs(imap, 0, alLen(imap), i, lbl, xavLblKey(lbl), 0, -1, nil)
+		nofall := xavAmirNoFallP(alAt(imap, alWrap((i - 1))))
+		if alTruthy(jr) {
+			return -1
+		} else if ((cnt == 0) && (!alTruthy(nofall))) {
+			return alWrap((i - 1))
+		} else if ((cnt == 1) && (bi >= 1) && alTruthy(nofall)) {
+			return alWrap((bi - 1))
+		} else {
+			return -1
+		}
+	}
+}
+
 // Look backward for the arity guard of closure register `clo`, following plain `mov clo, src` copies to `src`; any
-// other write to `clo`, a call or a label fails closed (966). A guard on another register `x` stays pending (`px`
-// with arity `pk`; `px` -1 when none) and proves `pk` when the nearest earlier write to `clo` or `x` is the copy
+// other write to `clo` or a call fails closed (966), and so does a label unless the scanned path is the only one into
+// it (xav-amir-lbl-pred-idx; at most `nx` more labels). A guard on another register `x` stays pending (`px` with
+// arity `pk`; `px` -1 when none) and proves `pk` when the nearest earlier write to `clo` or `x` is the copy
 // `mov clo, x` or `mov x, clo`, so `x` held the closure at the guard (any other write to `x` drops it). A reload
 // `(2 clo 5 off)` from a frame slot continues with that slot's guards (xav-amir-clo-slot-scan).
 // local
-func xavAmirCloChkScan(imap XaiInstVec, i int64, rem int64, clo int64, px int64, pk int64) int64 {
+func xavAmirCloChkScan(imap XaiInstVec, i int64, rem int64, nx int64, clo int64, px int64, pk int64) int64 {
 	if ((i < 2) || (rem < 0)) {
 		return 966
 	} else {
@@ -335,7 +430,14 @@ func xavAmirCloChkScan(imap XaiInstVec, i int64, rem int64, clo int64, px int64,
 		op := alHead(ins)
 		w := xavGprWriteSuperset(ins)
 		g := xavAmirCloGuardAt(imap, i)
-		if ((op == 0) || (op == 9) || (op == 59)) {
+		if (op == 0) {
+			p := func() any { if (nx > 0) { return xavAmirLblPredIdx(imap, i) }; return -1 }()
+			if (p < 0) {
+				return 966
+			} else {
+				return xavAmirCloChkScan(imap, p, alWrap((rem - 1)), alWrap((nx - 1)), clo, px, pk)
+			}
+		} else if ((op == 9) || (op == 59)) {
 			return 966
 		} else if ((px >= 0) &&
 			(op == 1) &&
@@ -347,12 +449,13 @@ func xavAmirCloChkScan(imap XaiInstVec, i int64, rem int64, clo int64, px int64,
 		} else if (pairp(g) &&
 			(!(alEqual(alHead(g), clo))) &&
 			(!(alEqual(xavI1(alAt(imap, alWrap((i - 2)))), clo)))) {
-			return xavAmirCloChkScan(imap, alWrap((i - 3)), alWrap((rem - 3)), clo, alHead(g), alTail(g))
+			return xavAmirCloChkScan(imap, alWrap((i - 3)), alWrap((rem - 3)), nx, clo, alHead(g), alTail(g))
 		} else if ((w & xavBitm(clo)) == 0) {
 			return xavAmirCloChkScan(
 				imap,
 				alWrap((i - 1)),
 				alWrap((rem - 1)),
+				nx,
 				clo,
 				func() any { if ((px >= 0) && (!((w & xavBitm(px)) == 0))) { return -1 }; return px }(),
 				pk,
@@ -362,6 +465,7 @@ func xavAmirCloChkScan(imap XaiInstVec, i int64, rem int64, clo int64, px int64,
 				imap,
 				alWrap((i - 1)),
 				alWrap((rem - 1)),
+				nx,
 				xavI2(ins),
 				func() any { if alEqual(xavI2(ins), px) { return -1 }; return px }(),
 				pk,
