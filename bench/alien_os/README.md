@@ -7,9 +7,11 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-4-light.svg"><img src="../../docs/assets/bench/os-4-light.svg" alt="AlienOS: Layer-0 Primitives vs C -O3" width="390"></picture>
 </p>
 
-Among the in-process schedulers on this x86-64 host, **Alien ACR beat Go channels**: 142.0 vs 373.3 ns per IPC round-trip, and 10.10 vs 6.81 million completed requests/s on four CPUs. Linux pipes, `fork`/`waitpid`, and Node Workers measure different IPC or isolation layers, not interchangeable implementations. ACR's supervised actor recovery took 3.65 µs. On the local Layer-0 primitives, **Alien-S beat GCC `-O3`** on two-ring IPC (6.82 vs 7.50 ns) and frame alloc/free (3.10 vs 3.25 ns), while CapSlot was within 0.6% (7.17 vs 7.13 ns).
+In the charted run, **Alien ACR beat Go channels**: 142.0 vs 373.3 ns per IPC round-trip and 10.10 vs 6.81 million completed requests/s on four CPUs. Linux pipes, `fork`/`waitpid`, and Node Workers measure different IPC or isolation layers, not interchangeable implementations. ACR's supervised actor recovery took 3.65 µs. The [pinned W9-2 rerun](#w9-2-layer-0-and-sdk-rerun) found that Alien-S retired fewer x86-64 instructions than GCC `-O3` on all three Layer-0 primitives. The wall-time comparison was mixed, so the chart and its source JSON remain the earlier snapshot.
 
-[Raw timings and tool versions](results.json) · [Bare-Metal `/dev/kvm` Ring-0 Suite](kvm/README.md) · [K4 1,000-Domain Density, RPC & Fault-Storm Suite](density/README.md) · [AlienOS design](../../docs/ALIEN-OS-DESIGN.md) · [App SDK](../../docs/ALIEN-OS-API.md)
+[Raw timings and tool versions for the chart](results.json) · [Bare-Metal `/dev/kvm` Ring-0 Suite](kvm/README.md) · [K4 1,000-Domain Density, RPC & Fault-Storm Suite](density/README.md) · [AlienOS design](../../docs/ALIEN-OS-DESIGN.md) · [App SDK](../../docs/ALIEN-OS-API.md)
+
+In the [W9-2 equal-width ACR/Go matrix](density/README.md#w9-2-pinned-rerun), default Go used **1.83x to 3.39x as much READY PSS** as compact ACR. Hot ACR swept the matched four-worker handoff in 0.218 ms vs Go's best 0.383 ms. Go still led the four-worker full-batch sweep (0.512 ms vs 0.684 ms for the fastest ACR profile). A separate hardware KVM spot-check reached 1,000-domain READY in 25.28 ms vs 142.88 ms for Linux; KVM's measured PSS was higher (24,343 vs 6,776 KiB).
 
 ## Reproduce
 
@@ -36,9 +38,9 @@ The driver writes `results.json` and `bench-os.svg` into `WORK`. JSON schema 2 r
 - **SDK reference simulator.** Native and wasm32-web run the same 100-cycle driver workload after an eight-cycle warm-up on separate state. Each cycle allocates one live frame, invalidates a principal, reclaims its frame, rehydrates the default grant, and verifies the successor and ordered crash/respawn effects. The batch includes one manifest boot, but excludes Node and WebAssembly instantiation. This is a pure kernel state-machine measurement, not a scheduler or process restart.
 - **Layer-0 controls.** Two local rings execute four push/pop calls around an incremented token; CapSlot times mint/check/revoke; Frame times bitmap alloc/free. Each performs 2,000,000 operations with checked results. These are real Typed Alien-S leaves from the [S1 fixture](../../tests/alien_s_os_selftest.aln), not scheduled IPC, page mapping, or physical allocation. Same-work C is freestanding and retains the primitive call boundaries (native GCC `noipa`, guest Clang `noinline`). Linux `mmap`/first-byte touch/`munmap` and raw `getpid` are shown as context only, not as equivalent controls for Frame or CapSlot.
 
-### AArch64 under QEMU user mode
+### Charted AArch64 run under QEMU user mode
 
-The following ran as **AArch64 ELFs under QEMU 11.0.3 on the same x86-64 host**, not on AArch64 hardware. The C guest controls were built statically with Clang 21.1.0 and LLD. Guest `mmap`/`getpid` use the freestanding `page`/`syscall` modes in [`layer0.c`](layer0.c); the native rows use the glibc-linked [`baseline.c`](baseline.c). Guest pthreads and `fork` were skipped (no `aarch64-linux-gnu-gcc`); their x86-64 numbers were not substituted. QEMU translates instructions and forwards guest Linux system calls to the host. The guest/host ratio is not an architecture speedup.
+These rows are from the charted snapshot, not the W9-2 rerun. They ran as **AArch64 ELFs under QEMU 11.0.3 on the same x86-64 host**, not on AArch64 hardware. The C guest controls were built statically with Clang 21.1.0 and LLD. Guest `mmap`/`getpid` use the freestanding `page`/`syscall` modes in [`layer0.c`](layer0.c); the native rows use the glibc-linked [`baseline.c`](baseline.c). Guest pthreads and `fork` were skipped (no `aarch64-linux-gnu-gcc`); their x86-64 numbers were not substituted. QEMU translates instructions and forwards guest Linux system calls to the host. The guest/host ratio is not an architecture speedup.
 
 | Workload | Unit | Alien guest | C/Linux guest |
 |---|---|---:|---:|
@@ -51,14 +53,16 @@ The following ran as **AArch64 ELFs under QEMU 11.0.3 on the same x86-64 host**,
 | `mmap` + touch + `munmap` | ns/cycle | not equivalent | 4,468.20 |
 | `getpid` | ns/call | not equivalent | 164.32 |
 
-### Layer-0 x86-64 parity and residual code-generation profile
+### W9-2 Layer-0 and SDK rerun
 
-In the current chart run ([`results.json`](results.json), after 32-byte `.text` alignment and IPRA/codegen updates), native x86-64 **Alien-S beat GCC `-O3`** on two-ring IPC (6.82 vs 7.50 ns, -9.1%) and Frame bitmap alloc/free (3.10 vs 3.25 ns, -4.6%), and matched CapSlot within 0.6% (7.17 vs 7.13 ns). Prior to the 32-byte alignment pass, native C led at 7.48 vs 8.92 ns for two-ring IPC, 7.12 vs 7.46 ns for CapSlot, and 3.05 vs 3.41 ns for Frame (down from 10.90 ns ring and 9.29 ns CapSlot before the earlier compiler pass). An earlier `perf stat` profile (CPU 150, median of three samples per arm, 5 million operations each) counted:
+Reran `3108207b0` with single-CPU rows on CPU 28 and fan-out on CPUs 28-31. These are seven-round medians. The x86-64 `perf stat` profile used seven alternating runs of 5,000,000 checked operations per arm and counted user-space retired instructions. Instruction wins do not imply wall-time wins.
 
-| Workload | Alien-S instructions/op | C instructions/op | Alien-S cycles/op | C cycles/op |
-|---|---:|---:|---:|---:|
-| Two-ring IPC | 190.4 | 166.4 | 26.6 | 22.3 |
-| CapSlot | 171.4 | 145.4 | 22.5 | 20.3 |
-| Frame | 66.4 | 47.4 | 10.2 | 9.2 |
+| Primitive | x86-64 instructions/op, Alien-S / GCC `-O3` | x86-64 ns/op, Alien-S / GCC `-O3` |
+|---|---:|---:|
+| Two-ring IPC | **152 / 166** | **6.84 / 7.56** |
+| CapSlot | **120 / 145** | 7.34 / **7.23** |
+| Frame | **46 / 47** | 3.07 / 3.05 |
 
-Both arms recorded fewer than 0.001 branch misses per operation. The residual gap is in the generated checked code and leaf-call sequences, not a syscall, scheduler, or branch-misprediction limit. The compiler still emits more address/bounds work and call-boundary spill/reload traffic than GCC; Frame also uses separate bit scan, mask and memory operations where GCC can use shorter bit instructions. This is a measured **current code-generation limit**, not a hardware floor. Removing required checks or substituting a different workload would not close the comparison. A trial that skipped a redundant reference-kernel lookup on already reclaimed frames showed no native improvement over seven alternating samples and was not retained.
+Under **QEMU 11.0.3 user mode** with the same CPU pin, AArch64 Alien-S beat freestanding Clang 21.1.0 `-O3` on two-ring IPC (**86.12 vs 88.30 ns/op**) and CapSlot (**83.47 vs 87.84**). Frame was within 0.6% (**34.70 vs 34.49**). Guest libc controls were skipped again because the cross GCC was unavailable. These timings are not measurements on AArch64 hardware.
+
+The native SDK took **1.578 ms** in the mixed SDK suite (1.530 ms in a separate 11-round native-only probe), missing the 1.52 ms target. Wasm32 took **26.639 ms**, 12.7% below the previous 30.531 ms. Native CapSlot was 2.4% slower than its charted median. The all-rows no-regression condition did not hold, so the charted [`results.json`](results.json) and SVGs were not replaced.
