@@ -662,6 +662,14 @@ typedef struct {
         CUmodule mod;
         CUfunction fwd[2][3], decode[2][3], delta[2], dq[2][3], dkv[2][3];
     } flash;
+    /* Split-K GQA decode module (additive, rt_cuda_flash_attn.h). */
+    struct {
+        CUmodule mod;
+        CUfunction p1[2][3], p2[2][3]; /* [dim:d64/d128][g:g1/g2/g4] */
+        CUdeviceptr scratch_O, scratch_M, scratch_S;
+        size_t scratch_O_bytes, scratch_meta_bytes;
+        bool used_in_cgraph;
+    } splitk;
     /* Built-in PTX 7.0 Mixed-Precision (bf16/f16) RecSys v2 kernels */
     CUmodule recsys_v2_mod;
     CUfunction fn_v2_tbe_fwd_bf16_vec;
