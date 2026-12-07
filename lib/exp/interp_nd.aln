@@ -13,7 +13,7 @@
     (let ((j 1)) (vec-ref (vec-ref (vec 0 v) j) i)))
 
   ;; Detects both infinities and NaNs before they can escape in a successful result.
-  (def- finite? ((v f64)) -> bool (f64= (f64- v v) 0.0))
+  (defmacro finite? (v) `(let ((x# ,v)) (f64= (f64- x# x#) 0.0)))
 
   ;; Falls back to a lane scan if the SIMD reduction overflowed on finite data.
   (def- finite-tail? ((v f64-vec) (i i64) (n i64)) -> bool
@@ -119,19 +119,30 @@
       (build-grid (vec x y) values 3 bc policy limits)
       (r/Err "interp: bicubic boundary must be natural or not-a-knot")))
 
+  ;; Binds the cubic Hermite value weights (left value, left slope, right value, right slope) at offset z of a
+  ;; cell of width h, then evaluates body.
+  (defmacro value-weights (z h w0 w1 w2 w3 body)
+    `(let* ((t# ,z) (h# ,h) (u# (f64- 1.0 t#)) (tt# (f64* t# t#)) (uu# (f64* u# u#))
+            (,w0 (f64* (f64+ 1.0 (f64* 2.0 t#)) uu#)) (,w1 (f64* h# (f64* t# uu#)))
+            (,w2 (f64* tt# (f64- 3.0 (f64* 2.0 t#)))) (,w3 (f64* h# (f64* tt# (f64- t# 1.0)))))
+       ,body))
+
+  ;; Binds the first-derivative Hermite weights in the same order, then evaluates body.
+  (defmacro slope-weights (z h w0 w1 w2 w3 body)
+    `(let* ((t# ,z) (h# ,h) (u# (f64- 1.0 t#)) (v# (f64/ (f64* 6.0 (f64* t# u#)) h#))
+            (,w0 (f64- 0.0 v#)) (,w1 (f64* u# (f64- 1.0 (f64* 3.0 t#)))) (,w2 v#)
+            (,w3 (f64* t# (f64- (f64* 3.0 t#) 2.0))))
+       ,body))
+
   ;; Hermite weights in left-value, left-slope, right-value, right-slope order.
   (def- cubic-weights ((t f64) (h f64) (order i64)) -> (tuple f64 f64 f64 f64)
-    (let ((u (f64- 1.0 t)) (tt (f64* t t)))
-      (case order
-        (0 (let ((uu (f64* u u)))
-             (vec (f64* (f64+ 1.0 (f64* 2.0 t)) uu) (f64* h (f64* t uu))
-                  (f64* tt (f64- 3.0 (f64* 2.0 t))) (f64* h (f64* tt (f64- t 1.0))))))
-        (1 (let ((v (f64/ (f64* 6.0 (f64* t u)) h)))
-             (vec (f64- 0.0 v) (f64* u (f64- 1.0 (f64* 3.0 t))) v (f64* t (f64- (f64* 3.0 t) 2.0)))))
-        (2 (let ((v (f64/ (f64/ (f64- 6.0 (f64* 12.0 t)) h) h)))
-             (vec (f64- 0.0 v) (f64/ (f64- (f64* 6.0 t) 4.0) h) v (f64/ (f64- (f64* 6.0 t) 2.0) h))))
-        (else (let ((q (f64/ (f64/ 6.0 h) h)))
-                (vec (f64/ (f64* 2.0 q) h) q (f64/ (f64* -2.0 q) h) q))))))
+    (case order
+      (0 (value-weights t h a b c d (vec a b c d)))
+      (1 (slope-weights t h a b c d (vec a b c d)))
+      (2 (let ((v (f64/ (f64/ (f64- 6.0 (f64* 12.0 t)) h) h)))
+           (vec (f64- 0.0 v) (f64/ (f64- (f64* 6.0 t) 4.0) h) v (f64/ (f64- (f64* 6.0 t) 2.0) h))))
+      (else (let ((q (f64/ (f64/ 6.0 h) h)))
+              (vec (f64/ (f64* 2.0 q) h) q (f64/ (f64* -2.0 q) h) q)))))
 
   ;; Linear and cubic bases share the same indexing convention for endpoint values.
   (def- weights ((t f64) (h f64) (degree i64) (order i64) (clipped bool)) -> (tuple f64 f64 f64 f64)
@@ -140,14 +151,21 @@
           ((fx= order 0) (vec (f64- 1.0 t) 0.0 t 0.0))
           (t (vec (f64/ -1.0 h) 0.0 (f64/ 1.0 h) 0.0))))
 
+  ;; Binds a checked bracket i (-1 when the coordinate is NaN, infinite or rejected by the policy), the
+  ;; normalized offset z, the cell width h and whether clamping moved the coordinate, then evaluates body.
+  (defmacro with-cell (axis q p i z h clip body)
+    `(let* ((ax# ,axis) (q# ,q) (p# ,p) (lo# (f64-vec-ref ax# 0)) (hi# (f64-vec-ref ax# (fx- (f64-vec-len ax#) 1)))
+            (v# (if (eq p# 'clamp) (cond ((f64< q# lo#) lo#) ((f64> q# hi#) hi#) (t q#)) q#))
+            (,i (if (finite? q#) (s/spline-find ax# v# 0 (eq p# 'extrapolate)) -1))
+            (x# (if (fx< ,i 0) 0.0 (f64-vec-ref ax# ,i)))
+            (,h (if (fx< ,i 0) 1.0 (f64- (f64-vec-ref ax# (fx+ ,i 1)) x#)))
+            (,z (if (fx< ,i 0) 0.0 (f64/ (f64- v# x#) ,h)))
+            (,clip (and (fx>= ,i 0) (not (f64= v# q#)))))
+       ,body))
+
   ;; Finds a bracket and normalizes its coordinate once, allowing value and partials to share the search.
   (def- axis-cell ((axis f64-vec) (q f64) (p sym)) -> (tuple i64 f64 f64 bool)
-    (let* ((lo (f64-vec-ref axis 0)) (hi (f64-vec-ref axis (fx- (f64-vec-len axis) 1)))
-           (v (if (eq p 'clamp) (cond ((f64< q lo) lo) ((f64> q hi) hi) (t q)) q))
-           (i (if (finite? q) (s/spline-find axis v 0 (eq p 'extrapolate)) -1)))
-      (if (fx< i 0) (vec -1 0.0 1.0 nil)
-        (let* ((x (f64-vec-ref axis i)) (h (f64- (f64-vec-ref axis (fx+ i 1)) x)))
-          (vec i (f64/ (f64- v x) h) h (not (f64= v q)))))))
+    (with-cell axis q p i t h clip (vec i t h clip)))
 
   ;; One partial derivative uses the same checked bracket as the bicubic gradient shortcut.
   (def- axis-weights ((axis f64-vec) (q f64) (degree i64) (order i64) (p sym)) -> (pair i64 (tuple f64 f64 f64 f64))
@@ -212,31 +230,52 @@
             (if (finite-vec? out) (r/Ok out) (r/Err "interp: grid coordinate outside domain or overflow")))
           (r/Err "interp: invalid query extent or partial order")))))
 
-  ;; Hermite contraction along y for a fixed x endpoint and derivative flag.
-  (def- bicubic-y ((f (vec f64-vec)) (i i64) (mask i64) (w (tuple f64 f64 f64 f64))) -> f64
-    (let ((base (at f mask)) (dy (at f (fx+ mask 2))) (j (fx+ i 1)))
-      (f64+ (f64+ (f64* (at w 0) (f64-vec-ref base i)) (f64* (at w 2) (f64-vec-ref base j)))
-            (f64+ (f64* (at w 1) (f64-vec-ref dy i)) (f64* (at w 3) (f64-vec-ref dy j))))))
+  ;; Hermite contraction of one field pair along y at rows i and j = i + 1 (bicubic-y's operand order).
+  (defmacro hermite-y (base dy i j w0 w1 w2 w3)
+    `(f64+ (f64+ (f64* ,w0 (f64-vec-ref ,base ,i)) (f64* ,w2 (f64-vec-ref ,base ,j)))
+           (f64+ (f64* ,w1 (f64-vec-ref ,dy ,i)) (f64* ,w3 (f64-vec-ref ,dy ,j)))))
 
   ;; The x contraction is shared by value and gradient components.
-  (def- bicubic-x ((w (tuple f64 f64 f64 f64)) (a f64) (b f64) (c f64) (d f64)) -> f64
-    (f64+ (f64+ (f64* (at w 0) a) (f64* (at w 2) c)) (f64+ (f64* (at w 1) b) (f64* (at w 3) d))))
+  (defmacro hermite-x (w0 w1 w2 w3 a b c d)
+    `(f64+ (f64+ (f64* ,w0 ,a) (f64* ,w2 ,c)) (f64+ (f64* ,w1 ,b) (f64* ,w3 ,d))))
+
+  ;; Writes four lanes of a packed result row.
+  (defmacro put4 (out o a b c d)
+    `(f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,out ,o ,a) (fx+ ,o 1) ,b) (fx+ ,o 2) ,c) (fx+ ,o 3) ,d))
+
+  ;; Contracts [value, fx, fy, fxy] of the cell at brackets iu, iv into out[o..o+4). A clamped coordinate keeps its
+  ;; zero slope weights so every product is formed exactly as in the unclamped case.
+  (def- patch-cell ((f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (ny i64) (iu i64) (tu f64) (hu f64) (cu bool)
+                    (iv i64) (tv f64) (hv f64) (cv bool) (o i64) (out !f64-vec)) -> !f64-vec
+    (value-weights tu hu wx0 wx1 wx2 wx3
+      (value-weights tv hv wy0 wy1 wy2 wy3
+        (slope-weights tu hu su0 su1 su2 su3
+          (slope-weights tv hv sv0 sv1 sv2 sv3
+            (let* ((du0 (if cu 0.0 su0)) (du1 (if cu 0.0 su1)) (du2 (if cu 0.0 su2)) (du3 (if cu 0.0 su3))
+                   (dv0 (if cv 0.0 sv0)) (dv1 (if cv 0.0 sv1)) (dv2 (if cv 0.0 sv2)) (dv3 (if cv 0.0 sv3))
+                   (i (fx+ (fx* iu ny) iv)) (i1 (fx+ i 1)) (j (fx+ i ny)) (j1 (fx+ j 1))
+                   (a0 (hermite-y f0 f2 i i1 wy0 wy1 wy2 wy3)) (a1 (hermite-y f1 f3 i i1 wy0 wy1 wy2 wy3))
+                   (b0 (hermite-y f0 f2 j j1 wy0 wy1 wy2 wy3)) (b1 (hermite-y f1 f3 j j1 wy0 wy1 wy2 wy3))
+                   (c0 (hermite-y f0 f2 i i1 dv0 dv1 dv2 dv3)) (c1 (hermite-y f1 f3 i i1 dv0 dv1 dv2 dv3))
+                   (d0 (hermite-y f0 f2 j j1 dv0 dv1 dv2 dv3)) (d1 (hermite-y f1 f3 j j1 dv0 dv1 dv2 dv3)))
+              (put4 out o (hermite-x wx0 wx1 wx2 wx3 a0 a1 b0 b1) (hermite-x du0 du1 du2 du3 a0 a1 b0 b1)
+                    (hermite-x wx0 wx1 wx2 wx3 c0 c1 d0 d1) (hermite-x du0 du1 du2 du3 c0 c1 d0 d1))))))))
+
+  ;; Evaluates [value, fx, fy, fxy] at (x, y) into out[o..o+4), or four NaNs outside an 'error domain.
+  (def- patch-into ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
+                    (x f64) (y f64) (o i64) (out !f64-vec)) -> !f64-vec
+    (with-cell ax x p iu tu hu cu
+      (with-cell ay y p iv tv hv cv
+        (if (or (fx< iu 0) (fx< iv 0))
+          (let ((nan (f64/ 0.0 0.0))) (put4 out o nan nan nan nan))
+          (patch-cell f0 f1 f2 f3 (f64-vec-len ay) iu tu hu cu iv tv hv cv o out)))))
 
   ;; Evaluates [value, fx, fy, fxy] using shared value and derivative contractions.
   (def- bicubic-patch ((g InterpGrid) (x f64) (y f64)) -> (tuple f64 f64 f64 f64)
-    (let* ((a (interpgrid-axes g)) (f (interpgrid-fields g)) (p (interpgrid-policy g))
-           (ax (at a 0)) (ay (at a 1)) (u (axis-cell ax x p)) (v (axis-cell ay y p)))
-      (if (or (fx< (at u 0) 0) (fx< (at v 0) 0))
-        (let ((nan (f64/ 0.0 0.0))) (vec nan nan nan nan))
-        (let* ((wx (weights (at u 1) (at u 2) 3 0 (at u 3))) (wy (weights (at v 1) (at v 2) 3 0 (at v 3)))
-               (du (weights (at u 1) (at u 2) 3 1 (at u 3))) (dv (weights (at v 1) (at v 2) 3 1 (at v 3)))
-               (ny (f64-vec-len ay)) (i (fx+ (fx* (at u 0) ny) (at v 0))) (j (fx+ i ny))
-               (a0 (bicubic-y f i 0 wy)) (a1 (bicubic-y f i 1 wy))
-               (b0 (bicubic-y f j 0 wy)) (b1 (bicubic-y f j 1 wy))
-               (c0 (bicubic-y f i 0 dv)) (c1 (bicubic-y f i 1 dv))
-               (d0 (bicubic-y f j 0 dv)) (d1 (bicubic-y f j 1 dv)))
-          (vec (bicubic-x wx a0 a1 b0 b1) (bicubic-x du a0 a1 b0 b1)
-               (bicubic-x wx c0 c1 d0 d1) (bicubic-x du c0 c1 d0 d1))))))
+    (let* ((a (interpgrid-axes g)) (f (interpgrid-fields g))
+           (r (patch-into (at a 0) (at a 1) (at f 0) (at f 1) (at f 2) (at f 3) (interpgrid-policy g) x y 0
+                          (f64-vec-make 4 0.0))))
+      (vec (f64-vec-ref r 0) (f64-vec-ref r 1) (f64-vec-ref r 2) (f64-vec-ref r 3))))
 
   ;; Checks the record and requires exactly two cubic axes for the gradient shortcut.
   (def- (bicubic-valid? a) ((g a)) -> bool
@@ -250,17 +289,20 @@
           (r/Ok v) (r/Err "interp: grid coordinate outside domain or overflow")))
       (r/Err "interp: invalid bicubic grid")))
 
-  ;; Packs one value/gradient row per query point without a per-row result wrapper.
-  (def- patch-batch ((g InterpGrid) (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  ;; Packs one value/gradient row per query point; the axes, fields and policy are unpacked once per batch.
+  (def- patch-batch ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
+                     (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx= i n) out
-      (let* ((o (fx* i 4)) (j (fx* i 2)) (v (bicubic-patch g (f64-vec-ref q j) (f64-vec-ref q (fx+ j 1)))))
-        (patch-batch g q (fx+ i 1) n (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (at v 0))
-          (fx+ o 1) (at v 1)) (fx+ o 2) (at v 2)) (fx+ o 3) (at v 3))))))
+      (let ((j (fx* i 2)))
+        (patch-batch ax ay f0 f1 f2 f3 p q (fx+ i 1) n
+                     (patch-into ax ay f0 f1 f2 f3 p (f64-vec-ref q j) (f64-vec-ref q (fx+ j 1)) (fx* i 4) out)))))
 
   ;; Returns packed [value, fx, fy, fxy] rows after checking both input and output extents.
   (def (interp-bicubic-gradient-batch a) ((g a) (points f64-vec)) -> (r/Result f64-vec str)
     (let* ((lanes (f64-vec-len points)) (n (fx/ lanes 2)))
       (if (and (bicubic-valid? g) (fx= (fxmod lanes 2) 0) (fx<= n (fx/ (s/interp-lane-cap (slot g 5)) 4)))
-        (let ((out (patch-batch (slot (vec g) 0) points 0 n (f64-vec-make (fx* n 4) 0.0))))
+        (let* (((m InterpGrid) (slot (vec g) 0)) (a (interpgrid-axes m)) (f (interpgrid-fields m))
+               (out (patch-batch (at a 0) (at a 1) (at f 0) (at f 1) (at f 2) (at f 3) (interpgrid-policy m)
+                                 points 0 n (f64-vec-make (fx* n 4) 0.0))))
           (if (finite-vec? out) (r/Ok out) (r/Err "interp: grid coordinate outside domain or overflow")))
         (r/Err "interp: invalid bicubic grid or batch extent")))))
