@@ -18,6 +18,9 @@
   ;; Smaller of two doubles; a NaN first argument yields the second.
   (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
 
+  ;; a <= b; false when either is NaN.
+  (def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
   ;; Dot product of n lanes at the given offsets in index order (private, so the f64 result stays unboxed).
   (def- dot ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (n i64)) -> f64 (dot-from a a0 b b0 0 n 0.0))
 
@@ -315,17 +318,49 @@
   ;; IPOPT-style dual scale max(1, mean |multiplier| / 100) over the m + n multiplier slots (user units).
   (def- dual-scale ((l1 f64) (cnt i64)) -> f64 (maxf 1.0 (f64/ l1 (f64* 100.0 (f64 cnt)))))
 
-  ;; Termination certificate on user-unit residuals: primal <= tol, dual and complementarity <= tol * dual-scale. The
-  ;; objective scale may only tighten the test (by max(1, sf)); a small sf from a steep start never loosens it.
-  (def- certified? ((prim f64) (dual f64) (comp f64) (l1 f64) (cnt i64) (tol f64) (sf f64)) -> bool
-    (let ((lim (f64/ (f64* tol (dual-scale l1 cnt)) (maxf 1.0 sf))))
-      (and (not (f64> prim tol)) (not (f64> dual lim)) (not (f64> comp lim)))))
+  ;; Grade of user-unit residuals: 0 when primal <= tol and dual and complementarity <= tol / max(1, sf), 1 when the
+  ;; last two pass only against tol * dual-scale / max(1, sf), 2 otherwise (NaN fails). The objective scale may only
+  ;; tighten the test; a small sf from a steep start never loosens it.
+  (def- grade ((prim f64) (dual f64) (comp f64) (l1 f64) (cnt i64) (tol f64) (sf f64)) -> i64
+    (let ((lim (f64/ tol (maxf 1.0 sf))) (wide (f64/ (f64* tol (dual-scale l1 cnt)) (maxf 1.0 sf))))
+      (cond ((not (f64<= prim tol)) 2) ((and (f64<= dual lim) (f64<= comp lim)) 0) ((and (f64<= dual wide) (f64<= comp wide)) 1)
+        (t 2))))
+
+  ;; Termination certificate on user-unit residuals and l1 norm, for scaled-unit multipliers: the residual grade must be
+  ;; one the multipliers admit (see admitted).
+  (def- certified? ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec) (prim f64) (dual f64) (comp f64) (l1 f64)) -> bool
+    (let ((g (grade prim dual comp l1 (fx+ (f64-vec-len lc) (f64-vec-len zl)) (env-tol env) (env-sf env))))
+      (and (fx< g 2) (fx<= g (admitted env it lc zl zu)))))
 
   ;; The certificate for scaled-unit residuals and multipliers (dual and complementarity scale by sf).
-  (def- certified-scaled? ((env Env) (kk c/Kkt) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> bool
-    (let ((sf (env-sf env)) (cnt (fx+ (f64-vec-len lc) (f64-vec-len zl))))
-      (certified? (at kk 0) (f64/ (at kk 1) sf) (f64/ (at kk 2) sf) (f64/ (f64+ (l1-norm lc) (f64+ (l1-norm zl) (l1-norm zu))) sf) cnt
-        (env-tol env) sf)))
+  (def- certified-scaled? ((env Env) (it It) (kk c/Kkt) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> bool
+    (let ((sf (env-sf env)))
+      (certified? env it lc zl zu (at kk 0) (f64/ (at kk 1) sf) (f64/ (at kk 2) sf) (f64/ (f64+ (l1-norm lc) (f64+ (l1-norm zl) (l1-norm zu))) sf))))
+
+  ;; Accumulates sum_i |J_ij| |y_i| down Jacobian column j.
+  (def- weighted-col ((jac &f64-vec) (y &f64-vec) (i i64) (j i64) (m i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i m) acc (weighted-col jac y (fx+ i 1) j m n (f64+ acc (absf (f64* (f64-vec-ref jac (ix i j n)) (f64-vec-ref y i)))))))
+
+  ;; Largest multiplier-weighted column magnitude sum_i |J_ij| |y_i| + |zl_j| + |zu_j| over the variables.
+  (def- weighted-max ((jac &f64-vec) (y &f64-vec) (zl &f64-vec) (zu &f64-vec) (j i64) (m i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (weighted-max jac y zl zu (fx+ j 1) m n
+        (maxf acc (f64+ (weighted-col jac y 0 j m n 0.0) (f64+ (absf (f64-vec-ref zl j)) (absf (f64-vec-ref zu j))))))))
+
+  ;; Multiplier cancellation ratio max_j (sum_i |J_ij| |y_i| + |zl_j| + |zu_j|) / max(floor, |g|_inf) for scaled-unit
+  ;; multipliers. The floor is the smaller of 1 user unit and 1 scaled unit (min(1, sf) scaled), so neither a steep start
+  ;; (sf < 1) nor a flat one (sf > 1) can loosen it; NaN or infinity for nonfinite multipliers.
+  (def- cancellation ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> f64
+    (let ((sf (env-sf env)))
+      (f64/ (weighted-max (it-jac it) lc zl zu 0 (f64-vec-len lc) (env-n env) 0.0) (maxf (minf 1.0 sf) (f64* sf (inf-norm (it-g it)))))))
+
+  ;; Highest residual grade the multipliers admit. Difference-derivative multipliers that cancel (ratio above 1e6) come
+  ;; from nearly parallel rows, valid ones or dependent rows made to look independent by difference noise, and the noise
+  ;; they amplify can pass a multiplier-scaled stationarity test at a non-KKT point: they admit only the unscaled test
+  ;; (grade 0), and above 1e8 or nonfinite nothing (-1). Exact first derivatives admit every grade.
+  (def- admitted ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> i64
+    (if (c/parts-exact-first (env-p env)) 1
+      (let ((k (cancellation env it lc zl zu))) (cond ((not (f64<= k 1.0e8)) -1) ((f64> k 1.0e6) 0) (t 1)))))
 
   ;; State with B reset to the identity (fresh, so the next update rescales it).
   (def- with-eye ((st St) (n i64)) -> St
@@ -341,7 +376,7 @@
         ((r/Ok o)
          (let* ((d (at o 0)) (delta (at o 2)) (parts (split (at o 1) env)) (lc (at parts 0)) (n (env-n env)) (m (f64-vec-len lc))
                 (kk (kkt-scaled env it lc (at parts 1) (at parts 2))))
-           (if (and (f64= delta 0.0) (certified-scaled? env kk lc (at parts 1) (at parts 2)))
+           (if (and (f64= delta 0.0) (certified-scaled? env it kk lc (at parts 1) (at parts 2)))
              (r/Ok (make-st it (st-b st) lc (at parts 1) (at parts 2) (st-nu st) (st-k st) -1 (st-fresh st) (st-flat st) (st-eye st)))
              (let* ((meq (env-meq env)) (gd (f64* (env-sf env) (dot (it-g it) 0 d 0 n)))
                     (viol (violation (it-cv it) meq 0 m 0.0)) (nu (update-nu (st-nu st) lc gd viol delta))
@@ -374,8 +409,8 @@
            (le (f64-vec-scale (copy-v (st-lam st) 0 meq) inv)) (li (f64-vec-scale (copy-v (st-lam st) meq (fx- m meq)) inv))
            (zl (f64-vec-scale (st-zl st) inv)) (zu (f64-vec-scale (st-zu st) inv))
            (k (c/kkt-core p (it-x it) (it-cv it) (it-g it) (it-jac it) le li zl zu)) (tol (env-tol env))
-           (ok (certified? (at k 0) (at k 1) (at k 2) (f64+ (f64+ (l1-norm le) (l1-norm li)) (f64+ (l1-norm zl) (l1-norm zu)))
-                 (fx+ m (f64-vec-len zl)) tol sf)))
+           (ok (certified? env it (st-lam st) (st-zl st) (st-zu st) (at k 0) (at k 1) (at k 2)
+                 (f64+ (f64+ (l1-norm le) (l1-norm li)) (f64+ (l1-norm zl) (l1-norm zu))))))
       (if (f64> (at k 0) tol) (r/Err "nlp: SQP did not find a feasible point (locally infeasible or budget exhausted)")
         (c/nlp-result (it-x it) (it-f it) le li zl zu k (st-k st) ok))))
 
