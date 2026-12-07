@@ -2,7 +2,8 @@
 
 #include <errno.h>
 
-/* The caller's block driver transfers 512 bytes and returns 0 on success. */
+/* Reads batch into the polled device's DMA window; append commits remain single-sector writes. */
+extern const uint8_t *os_block_read4k(uint32_t sector);
 extern int os_block_sector(uint32_t sector, int write, void *buf);
 
 /* v1 on disk, all integers little-endian. Each sector ends with CRC-32/ISO-HDLC
@@ -14,7 +15,7 @@ extern int os_block_sector(uint32_t sector, int write, void *buf);
  * can contain a torn write; any later nonzero sector makes replay fail closed. */
 enum {
     SUPER_SECTOR = 128, LOG_START = 129, LOG_END = 256,
-    SECTOR_SIZE = 512, CRC_OFF = 508,
+    SECTOR_SIZE = 512, CRC_OFF = 508, SECTORS_PER_READ = 8,
     SUPER_VERSION = 8, SUPER_START = 12, SUPER_COUNT = 16, SUPER_HEADER = 20,
     REC_SEQ = 4, REC_OP = 8, REC_KLEN = 9, REC_VLEN = 10, REC_DATA = 12,
     REC_PUT = 1, REC_DEL = 2
@@ -22,6 +23,8 @@ enum {
 
 _Static_assert(REC_DATA + ALIENFS_KEY_MAX + ALIENFS_VALUE_MAX <= CRC_OFF, "record fits sector");
 _Static_assert(LOG_END - LOG_START == ALIENFS_RECORDS, "cursor limit matches log capacity");
+_Static_assert(SUPER_SECTOR % SECTORS_PER_READ == 0 && LOG_END % SECTORS_PER_READ == 0,
+               "replay windows must fit entirely within the AlienFS volume");
 
 static const uint8_t super_magic[] = "ALIENFS";
 static const uint8_t record_magic[] = {'A', 'F', 'R', '1'};
@@ -59,12 +62,19 @@ static void write32(uint8_t *p, uint32_t n) {
     for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(n >> (8 * i));
 }
 
+/* Reflected IEEE polynomial 0xedb88320, four bits per lookup. Preserve the v1 disk CRC. */
 static uint32_t sector_crc(const uint8_t *buf) {
+    static const uint32_t nibble[] = {
+        0x00000000u, 0x1db71064u, 0x3b6e20c8u, 0x26d930acu,
+        0x76dc4190u, 0x6b6b51f4u, 0x4db26158u, 0x5005713cu,
+        0xedb88320u, 0xf00f9344u, 0xd6d6a3e8u, 0xcb61b38cu,
+        0x9b64c2b0u, 0x86d3d2d4u, 0xa00ae278u, 0xbdbdf21cu,
+    };
     uint32_t crc = UINT32_MAX;
     for (size_t i = 0; i < CRC_OFF; ++i) {
         crc ^= buf[i];
-        for (unsigned bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ ((0u - (crc & 1u)) & UINT32_C(0xedb88320));
+        crc = (crc >> 4) ^ nibble[crc & 15u];
+        crc = (crc >> 4) ^ nibble[crc & 15u];
     }
     return ~crc;
 }
@@ -151,8 +161,9 @@ static void reset_volume(void) {
 }
 
 static int replay_volume(void) {
-    uint8_t buf[SECTOR_SIZE];
-    if (os_block_sector(SUPER_SECTOR, 0, buf)) return -EIO;
+    const uint8_t *page = os_block_read4k(SUPER_SECTOR);
+    if (!page) return -EIO;
+    const uint8_t *buf = page;
     int blank = zero_bytes(buf, SECTOR_SIZE);
     int torn = !blank && read32(buf + CRC_OFF) != sector_crc(buf);
     if (!blank && (torn ? !possible_first_format(buf) : !valid_super_fields(buf))) return -EIO;
@@ -160,7 +171,12 @@ static int replay_volume(void) {
     blank |= torn;
     uint32_t tail = LOG_END;
     for (uint32_t sector = LOG_START; sector < LOG_END; ++sector) {
-        if (os_block_sector(sector, 0, buf)) return -EIO;
+        unsigned slot = sector % SECTORS_PER_READ;
+        if (!slot) {
+            page = os_block_read4k(sector);
+            if (!page) return -EIO;
+        }
+        buf = page + slot * SECTOR_SIZE;
         int empty = zero_bytes(buf, SECTOR_SIZE);
         if (blank || tail != LOG_END) {
             /* Do not format foreign data or append across a hole in the log. */
