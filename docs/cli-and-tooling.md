@@ -760,3 +760,17 @@ build/alien-run --self-test
 - **Entrypoint & source consistency**: A script must define an exported `(def xa-cli-main () ...)`. A script whose binary would never call it (it defines `main` instead, uses `def-`/`defun-local`, defines it only inside a `(module ...)`, omits it from a top-level `(export ...)`/`(export-c ...)` list, or has no entrypoint and no top-level expressions) fails with exit status `1` and a diagnostic instead of silently exiting `0`. A script or imported module edited while it compiles is re-hashed and recompiled rather than cached under the stale key, and the compiler reads a private snapshot of exactly the script and module bytes the cache key hashes (laid out in the cache's staging directory), so a symlinked script retargeted or a module created in the script's directory (shadowing a `--lib-dir` module) during a compile never puts the binary of other sources under that key.
 - **Capabilities & flags**: `--caps <list>` accepts `none`, `all`, `*`, or a comma-separated list of `io,fs-ro,fs-rw,fs,net,exec,actors,jit,try`; `--gc-size <N>` / `--gc-thresh <N>` before `<script.aln>` tune `alien-run`'s own runtime heap (and `--self-test` children), whereas passing them after `<script.aln>` tunes the script's own heap; all arguments after `<script.aln>` (or `--`) are forwarded verbatim to [`(def xa-cli-main () ...)`](../tools/xa_run.aln#L7).
 - See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete `alien-run` guide and opt-in [`lib/`](../lib/) scripting modules ([`{str,sjson,cli,sh,bench,testkit,san_probe,prof}`](api-reference.md#scripting-extensions)).
+### Parallel Subsystem Test Targets & Fast/Full Tiers
+
+All major subsystem and formal-verification runners support parallel execution and fast/full optimization tiers:
+
+| Target | Runner / Behavior | Parallelism & Tier Knobs |
+|---|---|---|
+| `make test-lib` / `make test-lib-fast` | `tests/run_pkg_test.aln` (194 library suites; `--fast` runs `-O2` + `-O2 GC64K` and omits `-O1` & QEMU `aarch64`) | `PKG_TEST_JOBS=16`, `PKG_TEST_FAST=1`, `PKG_TEST_ARGS='--fast\|--full --jobs N'` |
+| `make test-mvc` / `make test-mvc-fast` | `tests/mvc/run_mvc_tests.aln` (parallel pure/negative/wasm32/ACR/AlienPic suites; `--fast` omits `-O1` duplicates, QEMU, and slow CLI scaffold) | `MVC_TEST_JOBS=16`, `MVC_TEST_ARGS='--fast\|--full --jobs N'` |
+| `make test-db` | `tests/db/run_all_db_tests.aln` (parallel fail-closed runner over all `tests/db/*.aln` suites) | `DB_TEST_JOBS=16` (`--jobs N`, `--filter SUBSTR`) |
+| `make test-dw` | `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite) | `PKG_TEST_ARGS` |
+| `make test-touch` | `tests/touch/run_touch_tests.aln` (consolidated mobile VM/AOT/Wasm32/MVC suite) | none |
+| `make test-browser` | `tests/browser/run_browser_tests.aln` (security, corpus, fuzz, wasm32, live loopback) | none |
+| `make test-ml-cpu` | `tests/ml/run_ml_tests.aln --fast cpu` (`m0,m1a,m1b,m2b,m3a,m3b,m4`; pass `ML_TEST_ARGS=--full` for `m2a,m8` + 3-mode matrix) | `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'` |
+| `make verify` (`verify-{acr,ml,crypto,mvc,web-core,wave6,wave7,db,dw,os}`) | Lean 4 formal proof gates (`verify-acr` & `verify-ml` run in parallel) | `VERIFY_JOBS=16` |
