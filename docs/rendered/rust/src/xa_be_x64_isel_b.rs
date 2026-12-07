@@ -1071,27 +1071,19 @@ fn xa_be_x64_simd_int_cmpgt(ety: Val, st: Val) -> Val {
     xa_be_x64_emit(vec![76, "g", 0, 11], __th_4)
 }
 
-/// Emit scalar emulation for one SIMD lane (f32 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2.
+/// Emit scalar emulation for one SIMD lane (f32, f64 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2; an op
+/// the lane type has no emulation for fails closed instead of falling into another op's sequence.
 pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1: Val, tmp2: Val, tx: Val, t2: Val, st: Val) -> Val {
     let d_a = al_wrap((tmp0 + off));
     let d_b = al_wrap((tmp1 + off));
     let d_c = al_wrap((tmp2 + off));
-    if (ety == "f64") {
-        st
+    let fopc = xa_be_x64_simd_flt_lane_opc(opstr, ety);
+    if (!fopc.is_none()) {
+        xa_be_x64_simd_flt_lane_binop(fopc, ety, d_a, d_b, tx, t2, st)
+    } else if (ety == "f64") {
+        panic!("{}", concat("x64 SIMD: no f64 lane emulation for ", opstr));
     } else if (ety == "f32") {
-        if (opstr == "v.add") {
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![114, tx, 5, d_a], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![114, t2, 5, d_b], __th_2);
-            let __th_4 = xa_be_x64_emit(vec![118, tx, t2], __th_3);
-            xa_be_x64_emit(vec![115, 5, d_a, tx], __th_4)
-        } else if (opstr == "v.mul") {
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![114, tx, 5, d_a], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![114, t2, 5, d_b], __th_2);
-            let __th_4 = xa_be_x64_emit(vec![119, tx, t2], __th_3);
-            xa_be_x64_emit(vec![115, 5, d_a, tx], __th_4)
-        } else if (opstr == "v.fma") {
+        if (opstr == "v.fma") {
             let __th_1 = st;
             let __th_2 = xa_be_x64_emit(vec![114, tx, 5, d_a], __th_1);
             let __th_3 = xa_be_x64_emit(vec![114, t2, 5, d_b], __th_2);
@@ -1103,7 +1095,7 @@ pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1:
             let __th_9 = xa_be_x64_emit(vec![86, tx, t2], __th_8);
             let __th_10 = xa_be_x64_emit(vec![117, tx, tx], __th_9);
             xa_be_x64_emit(vec![115, 5, d_a, tx], __th_10)
-        } else {
+        } else if ((opstr == "v.cmpeq") || (opstr == "v.cmpgt")) {
             let lf_r = xa_be_x64_new_lbl(".Lvf32cf_", st);
             let lf = head(lf_r);
             let ldn_r = xa_be_x64_new_lbl(".Lvf32cd_", tail(lf_r));
@@ -1132,6 +1124,8 @@ pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1:
             let __th_5 = xa_be_x64_emit(vec![4, 11, 0], __th_4);
             let __th_6 = xa_be_x64_emit(vec![0, ldn], __th_5);
             xa_be_x64_emit(vec![136, 5, d_a, 11], __th_6)
+        } else {
+            panic!("{}", concat("x64 SIMD: no f32 lane emulation for ", opstr));
         }
     } else {
         let ld_ins = (if (ety == "i8") { 38 } else { (if (ety == "i32") { 135 } else { 2 }) });
@@ -1159,7 +1153,7 @@ pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1:
         } else {
             xa_be_x64_emit(vec![ld_ins, 11, 5, d_b], s1)
         };
-        let s3 = (if (opstr == "v.add") { xa_be_x64_emit(vec![23, 0, 11], s2) } else { (if (opstr == "v.mul") { xa_be_x64_emit(vec![37, 0, 11], s2) } else { (if (opstr == "v.fma") { {
+        let s3 = (if (opstr == "v.add") { xa_be_x64_emit(vec![23, 0, 11], s2) } else { (if (opstr == "v.sub") { xa_be_x64_emit(vec![24, 0, 11], s2) } else { (if (opstr == "v.mul") { xa_be_x64_emit(vec![37, 0, 11], s2) } else { (if (opstr == "v.fma") { {
             let s3a = xa_be_x64_emit(vec![37, 0, 11], s2);
             if (ety == "i16") {
                 let __th_1 = s3a;
@@ -1173,13 +1167,13 @@ pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1:
                 let __th_2 = xa_be_x64_emit(vec![ld_ins, 11, 5, d_c], __th_1);
                 xa_be_x64_emit(vec![23, 0, 11], __th_2)
             }
-        } } else { (if (opstr == "v.cmpgt") { xa_be_x64_simd_int_cmpgt(ety, s2) } else { (if ((opstr == "v.min") || (opstr == "v.max")) { xa_be_x64_simd_int_minmax(opstr, ety, s2) } else { {
+        } } else { (if (opstr == "v.cmpgt") { xa_be_x64_simd_int_cmpgt(ety, s2) } else { (if ((opstr == "v.min") || (opstr == "v.max")) { xa_be_x64_simd_int_minmax(opstr, ety, s2) } else { (if (opstr == "v.cmpeq") { {
             let __th_1 = s2;
             let __th_2 = xa_be_x64_emit(vec![22, 0, 11], __th_1);
             let __th_3 = xa_be_x64_emit(vec![4, 0, 0], __th_2);
             let __th_4 = xa_be_x64_emit(vec![4, 11, -1], __th_3);
             xa_be_x64_emit(vec![76, "e", 0, 11], __th_4)
-        } }) }) }) }) });
+        } } else { panic!("{}", concat("x64 SIMD: no integer lane emulation for ", opstr)) }) }) }) }) }) }) });
         if (ety == "i8") {
             xa_be_x64_emit(vec![39, 5, d_a, 0], s3)
         } else if (ety == "i16") {
