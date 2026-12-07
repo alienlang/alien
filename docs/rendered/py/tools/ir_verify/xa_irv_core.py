@@ -49,6 +49,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -568,13 +574,11 @@ def xav_split_lines_loop(s: str, i: int, n: int, acc: XaiStrList) -> XaiStrList:
 def xav_split_lines(s: str) -> XaiStrList:
     return xav_split_lines_loop(s, 0, al_len(s), None)
 
-# Insert keys from a source map into a destination map when not already present.
-def xav_map_union_keys[K, V](ks: list[K], src: dict[K, V], dst: dict[K, V]) -> dict[K, V]:
-    if (ks is None):
-        return dst
-    else:
-        key = head(ks)
-        return xav_map_union_keys(tail(ks), src, (dst if (key in dst) else map_put(dst, key, src.get(key))))
+# Insert the entries of set `src` missing from set `dst` into `dst` (an unordered zero-allocation map-fold: the
+# union does not depend on the visiting order, so no sorted key list is built).
+# local
+def xav_map_union_into(src: XaiStrSet, dst: XaiStrSet) -> XaiStrSet:
+    return al_map_fold((lambda acc, k, v: (acc if (k in acc) else map_put(acc, k, v))), dst, src)
 
 # Union the P1 sets, retaining either input unchanged when they already agree.
 def xav_map_union(a: XaiStrSet, b: XaiStrSet) -> XaiStrSet:
@@ -585,9 +589,9 @@ def xav_map_union(a: XaiStrSet, b: XaiStrSet) -> XaiStrSet:
     elif al_num_eq(al_len(b), 0):
         return a
     elif (al_len(a) < al_len(b)):
-        return xav_map_union_keys(map_keys(a), a, b)
+        return xav_map_union_into(a, b)
     else:
-        return xav_map_union_keys(map_keys(b), b, a)
+        return xav_map_union_into(b, a)
 
 # Compare boolean sets without materializing and sorting their keys.
 def xav_set_eq_p[K](a: dict[K, bool], b: dict[K, bool]) -> bool:
@@ -1339,6 +1343,7 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_ffi_read_leb128_to",
         "rt_ffi_read_zigzag_to",
         "rt_ffi_read_zigzag_array",
+        "rt_ffi_write_i64_dec",
         "rt_ffi_write_leb128",
         "rt_ffi_write_zigzag",
         "rt_ffi_write_zigzag_from",
@@ -1663,7 +1668,7 @@ def xav_make_rt_tables() -> list[Any]:
     ]
 
 # Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-# MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+# MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
 # list on every call or jump the step verifies.
 def xav_rt_tbl(rt_tbls: list[Any], k: int, dflt):
     if (not pairp(rt_tbls)):

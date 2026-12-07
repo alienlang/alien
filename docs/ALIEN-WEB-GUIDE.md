@@ -182,13 +182,22 @@ The builder applies the same tag and attribute allowlists, void and RCDATA rules
 
 For HS256 tokens, double-submit CSRF, OAuth2 PKCE and rate limiting without the `JwtProfile` machinery, see the pure [`exp.web.auth`](#auth-csrf-pkce-and-rate-limiting) module below.
 
+### Opt-in response compression and request decoding
+
+- Use [`exp.web.compress`](../lib/exp/web/compress.aln) with a validated `CompressCfg` and a method-qualified route audit from `route-inventory`. Unclassified routes do not compress. `CompressPublic` is a claim that the response is identical across clients and contains no secrets; only this policy permits HTML. `CompressExplicitOptInNoSecrets` allows private or no-store non-HTML responses, but still refuses credentials, sensitive headers, CSRF markers and `no-transform`. A marker scan is not a proof of safety.
+- Install `mw-compress` outside the router as the only owner of `GET` and `HEAD` validators. Never stack it with `mw-gzip` (which could encode a secret marker before the new guard sees it) or `mw-conditional` (which would run preconditions twice). Use standalone `mw-conditional` on a stack without compression. For a `HEAD` with matching `GET` metadata and length, leave the body for the transport to suppress.
+- The shared negotiator joins repeated `Accept-Encoding` fields, excludes `q=0`, and picks identity for absent, empty or oversized input. It deliberately sends identity instead of `406` when no offered coding is acceptable. Eligible responses merge `Vary: Accept-Encoding` even when sent uncompressed. `EtagWeaken` shares one weak validator; use `EtagVariantHash` to hash the exact encoded bytes. Compression removes the identity body's `Content-Length`, `Content-Digest` and `Repr-Digest` from both headers and trailers.
+- [`exp.web.compress_req`](../lib/exp/web/compress_req.aln) is a separate opt-in. Install `mw-decompress-req` after rate admission and never inside `with-arena`. The same arena restriction applies to `req-decode` and `req-decode-body`; decode with trap mode 0 or 3. Reject active codings in pre-body hooks that bypass the decoder. The decoder refuses stacked codings, accepts one gzip member or one non-skippable zstd frame, and enforces input, output, ratio and work limits.
+  - The default 100:1 ratio can refuse legitimate highly repetitive bodies with `413`. The ratio-derived output cap has a 64-byte floor. Data blocks are limited to `1 + cap / 1024`; very frequent flushes can reach that limit. Ordinary empty stored and fixed DEFLATE flush blocks do not spend the empty table-building budget. After a successful decode, the middleware sets one decoded `Content-Length` and removes `Transfer-Encoding` and the old digests.
+  - The [hostile decode benchmark](../bench/web/w7_hostile_decode_bench.aln) checks seven 256 KiB workloads at the default limits. It uses the native `--bench` and `--gc-stats` flags to measure elapsed time and process GC statistics, with a fixture-only control and an optional small-nursery run. These counters do not attribute allocations to the decoder's builder or prove zero-copy finalization.
+
 ### Verified Static Bundles
 
 [`exp.web.static_bundle`](../lib/exp/web/static_bundle.aln) serves a pure, startup-manifest bundle for Alien-UI and WebAssembly apps:
 
 - **Registration:** start from `static-bundle-empty` (Profile A Wasm CSP on, `/` mapped to `/index.html`) and register assets with `static-bundle-add-asset` (in-memory body) or `static-bundle-add-manifest-asset` (disk-backed, served through `resp-asset-id`).
   - Both go through `verified-asset-create`, so traversal and raw SVG are rejected at startup, and HTML must be opted in per asset.
-- **Responses & caching:** `static-bundle-handle-req` (or the `static-bundle-handler` adapter for `web-server-start`) answers `GET` and `HEAD` with exact MIME types, `nosniff`, `ETag` plus `If-None-Match` `304`, frame denial, and the bundle's `CspCfg`.
+- **Responses & caching:** `static-bundle-handle-req` (or the `static-bundle-handler` adapter for `web-server-start`) answers `GET` and `HEAD` with exact MIME types, `nosniff`, `ETag`, frame denial, and the bundle's `CspCfg`. `If-Match` uses strong comparison and can return `412`; `If-None-Match` uses weak comparison and can return `304`.
   - Sets generation-aware `Cache-Control`: `no-cache` for HTML, manifests and service-worker files, and immutable for hashed `/v/` assets.
 - **Policy setters & aliases:** `static-bundle-with-csp`, `static-bundle-with-sw-scope` and `static-bundle-with-default-index` adjust the policy (`static-bundle-new` and `static-bundle-serve` are aliases of `static-bundle-empty` and `static-bundle-handle-req`).
 
@@ -198,10 +207,10 @@ In-memory assets also support byte ranges and precompressed variants:
   - A `GET` with one `Range: bytes=S-E`, `S-` or `-N` range gets `206 Partial Content` with `Content-Range: bytes S-E/TOTAL`; a range starting at or past the end gets `416` with `Content-Range: bytes */TOTAL`.
   - Multi-range, malformed or reversed specs fall back to a full `200`, and so does an `If-Range` that is weak or does not match the strong ETag.
   - A non-zero suffix range of an empty asset is satisfiable per RFC 9110 but has no `206` form, so it also gets the full `200`; `bytes=-0` and every `S-` or `S-E` range of an empty asset get `416`. `static-parse-byte-range` returns the `ByteRange` ADT (`RangeValid`, `RangeUnsatisfiable`, `RangeIgnore`) for your own handlers.
-- **br and gzip:**
-  - `static-bundle-add-encoded` attaches a precompressed `"br"` or `"gzip"` body to an already registered path.
-  - `static-negotiate-encoding` parses `Accept-Encoding` qvalues (`q=0`, `q=0.` or `q=0.000` excludes a coding, a malformed weight excludes it too, `*` applies to unlisted codings, `br` wins ties); `If-None-Match` lists are split quote-aware, so a comma inside a quoted entity tag does not split it.
-  - The response carries `Content-Encoding`, `Vary: Accept-Encoding`, and a per-encoding ETag (`"v1-js"` becomes `"v1-js-br"`), so caches never confuse raw and compressed validators.
+- **Pre-compressed br, zstd and gzip:**
+  - [`static-bundle-add-precompressed`](../lib/exp/web/compress_static.aln) requires registered in-memory identity bytes. It creates gzip and can verify an offline zstd variant. Only strictly smaller variants that decode to the exact identity bytes are registered, with strong tags of their encoded bytes. A verified variant that is not smaller removes any old variant of the same coding, without affecting sibling codings.
+  - `static-bundle-add-encoded` attaches an unverified variant, including Brotli (there is no Brotli decoder). These variants receive derived weak tags, such as `W/"v1-js-br"`, which never satisfy `If-Range`. `static-bundle-add-encoded-tagged` instead accepts a distinct strong tag whose byte accuracy is the caller's responsibility.
+  - The shared negotiator uses the lowest weight among duplicates and prefers `br`, then `zstd`, then `gzip` for equal weights. The selected representation's headers include canonical `Vary: Accept-Encoding`; a `304` retains that field and the selected ETag, not `Content-Encoding`. Re-registering the base asset invalidates its encoded variants.
 
 Save as `bundle.aln`:
 

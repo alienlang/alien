@@ -287,6 +287,54 @@
       (xa-air-h2l-close-blk (xa-air-h2l-br-term (car test) (car next) nil fail nil src))
       (xa-air-h2l-open-blk (car next) nil nil))))
 
+;; Guard an inline FFI base pointer (and optional byte offset) as fixnums with `wp > 0` (and `wp + wo > 0`),
+;; branching to `fail` on any edge case and returning `(cons ptr-var st)` in the open fast block.
+(def- xa-air-h2l-emit-ffi-ptr-guard (p-op off-op kp koff fail src st)
+  (let* ((s0 (if kp st (xa-air-h2l-emit-fix-guard p-op fail src st)))
+         (wpr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list p-op) s0))
+         (s1 (xa-air-h2l-guard "l.gt" (list (list 'var (car wpr)) (list 'imm-i 0)) fail src (cdr wpr))))
+    (if (null off-op)
+      (let* ((sr (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car wpr)) (list 'imm-i 3)) s1)))
+        (xa-air-h2l-emit-fresh-attrs "ptr" "l.i64.to.ptr"
+          (list (list 'var (car sr))) (list (list "cap" "ffi")) (cdr sr)))
+      (let* ((s2 (if koff s1 (xa-air-h2l-emit-fix-guard off-op fail src s1)))
+             (wor (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list off-op) s2))
+             (sumr (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car wpr)) (list 'var (car wor))) (cdr wor)))
+             (s3 (xa-air-h2l-guard "l.gt" (list (list 'var (car sumr)) (list 'imm-i 0)) fail src (cdr sumr)))
+             (sr (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car sumr)) (list 'imm-i 3)) s3)))
+        (xa-air-h2l-emit-fresh-attrs "ptr" "l.i64.to.ptr"
+          (list (list 'var (car sr))) (list (list "cap" "ffi")) (cdr sr))))))
+
+;; Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
+;; `(tc.load sandbox == 2)` and address guards, falling back to the cold runtime routine on edge cases.
+(def- xa-air-h2l-emit-ffi-copy (copy-at-p args orig-args klen valtbl blocks kmap dst attrs st0)
+  (let* ((src (xa-air-h2l-st-src st0))
+         (slow (xa-air-h2l-fresh-blk st0))
+         (fail (car slow))
+         (join (xa-air-h2l-fresh-blk (cdr slow)))
+         (sbm (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
+         (sbc (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car sbm)) (list 'imm-i 2)) (cdr sbm)))
+         (sbo (xa-air-h2l-fresh-blk (cdr sbc)))
+         (s0 (->> (cdr sbo)
+               (xa-air-h2l-close-blk (xa-air-h2l-br-term (car sbc) fail nil (car sbo) nil src))
+               (xa-air-h2l-open-blk (car sbo) nil nil)))
+         (kd (xa-air-h2l-arg-fix-p 1 nil orig-args args kmap valtbl blocks))
+         (kdo (if copy-at-p (xa-air-h2l-arg-fix-p 2 nil orig-args args kmap valtbl blocks) nil))
+         (ks (xa-air-h2l-arg-fix-p (if copy-at-p 3 2) nil orig-args args kmap valtbl blocks))
+         (kso (if copy-at-p (xa-air-h2l-arg-fix-p 4 nil orig-args args kmap valtbl blocks) nil))
+         (dr (xa-air-h2l-emit-ffi-ptr-guard (nth 1 args) (if copy-at-p (nth 2 args) nil) kd kdo fail src s0))
+         (sr (xa-air-h2l-emit-ffi-ptr-guard (nth (if copy-at-p 3 2) args) (if copy-at-p (nth 4 args) nil) ks kso fail src (cdr dr)))
+         (s1 (if (fx> klen 0)
+               (xa-air-h2l-emit-facts nil "l.memcpy"
+                 (list (list 'var (car dr)) (list 'var (car sr)) (list 'imm-i klen)) nil nil (cdr sr))
+               (cdr sr)))
+         (res (xa-air-h2l-emit-fresh "val" "h.const" (list (list 'imm-i klen)) s1))
+         (s2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car res)) src) (cdr res)))
+         (s3 (xa-air-h2l-open-blk fail nil (list "cold") s2))
+         (ret (xa-air-h2l-emit-fresh-attrs "val" "call.rt" args (if (null attrs) (list (list "cap" "ffi")) attrs) s3))
+         (s4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
+    (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s4)))
+
 ;; Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
 ;; current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
 ;; Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path. The byte's
@@ -2054,6 +2102,19 @@
             (equal d0ty "f64")
             (xa-air-h2l-op-may-be-kind-p (nth 0 args) kmap valtbl blocks "f64"))
        (xa-air-h2l-lower-f64-unbox-op orig-args args st0 kmap dst has-a0 ak0))
+      ((and (equal op "call.rt") (pairp dsts) (null (cdr dsts))
+            (or (null d0ty) (equal d0ty "val"))
+            (pairp args) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym)
+            (let ((cn (str (xa-air-v-op-arg1 (nth 0 args)))))
+              (or (and (equal cn "rt_ffi_memcpy") (fx= (xa-list-len args) 4)
+                       (let ((kc (xa-air-h2l-const-fixnum (nth 3 args) valtbl blocks)))
+                         (and (not (null kc)) (fx>= (cdr kc) 0) (fx<= (cdr kc) 64))))
+                  (and (equal cn "rt_ffi_copy_at") (fx= (xa-list-len args) 6)
+                       (let ((kc (xa-air-h2l-const-fixnum (nth 5 args) valtbl blocks)))
+                         (and (not (null kc)) (fx>= (cdr kc) 0) (fx<= (cdr kc) 64)))))))
+       (let ((cat-p (equal (str (xa-air-v-op-arg1 (nth 0 args))) "rt_ffi_copy_at")))
+         (xa-air-h2l-emit-ffi-copy cat-p args orig-args
+           (cdr (xa-air-h2l-const-fixnum (nth (if cat-p 5 3) args) valtbl blocks)) valtbl blocks kmap dst attrs st0)))
       ((and (equal op "call.rt") (pairp dsts) (null (cdr dsts))
             (or (null d0ty) (equal d0ty "val"))
             (null (xa-air-v-get-attr attrs "cap"))

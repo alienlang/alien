@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 30 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_amir_cat_segs/2, xav_amir_catch_enter_seq/3, xav_amir_catch_exit_seq/0, xav_amir_catch_ret_tail_seq/1, xav_amir_catch_arena_seq/0]).
 
@@ -6125,7 +6125,8 @@ xav_air_neg_group_46() ->
                         [13, 11, 7],
                         [5, "ne", ".Lw87x"],
                         [1, 10, 7],
-                        [7, "xfn_lam_8705"],
+                        [2, 11, 10, 4],
+                        [60, 11],
                         [0, ".Lw87x"],
                         [21]
                     ]
@@ -6366,6 +6367,639 @@ xav_air_neg_group_46() ->
                 ["xfn_lam_8713", 0, 80, true, [[0, "xfn_lam_8713"], [2, 0, 10, 36], [21]]]
             ]
         ]]
+    ].
+
+%% Negative MIR tests 986..997 (R85 / R85b / R85c / R85d): cross-unit exported entries (`xfn:*`), XAO top-level entries
+%% (`xfn_xa_top_*`), and bare whole-program top-level functions (`xfn_*` outside `xfn_lam_*`) may never read r10 on
+%% entry even when grounded locally; mid-function `xfn_*`/`xfn:*` label definitions are forbidden; Tier A `lea-rip`
+%% refuses undefined non-exported code labels; and every `<pfx>xclo_lam_*` static closure record is unit-private.
+% local
+% -spec xav_air_neg_group_47() -> list().
+xav_air_neg_group_47() ->
+    [
+        ["air-mir-neg-r85-ext-xfn-colon-reader" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn:r85g1", 0, 80, true, [[0, "xfn:r85g1"], [15, 11, "xfn:r85e1"], [21]]],
+                ["xfn:r85e1", 0, 80, true, [[0, "xfn:r85e1"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-r85-ext-xfn-colon-fwd" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn:r85g2", 0, 80, true, [[0, "xfn:r85g2"], [15, 11, "xfn:r85e2"], [21]]],
+                ["xfn:r85e2", 0, 80, true, [[0, "xfn:r85e2"], [7, "xfn_lam_8502"]]],
+                ["xfn_lam_8502", 0, 80, true, [[0, "xfn_lam_8502"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        xav_amir_neg(
+            "air-mir-neg-r85b-lrip-bare-xfn",
+            "xfn_r85b1",
+            0,
+            true,
+            [0, "xfn_r85b1"],
+            [4, 10, 42],
+            [15, 11, "xfn_evil"],
+            [60, 11]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-lrip-lam",
+            "xfn_r85b2",
+            0,
+            true,
+            [0, "xfn_r85b2"],
+            [4, 10, 42],
+            [15, 11, "xfn_lam_77"],
+            [60, 11]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-lrip-pfxlam",
+            "xfn_r85b3",
+            0,
+            true,
+            [0, "xfn_r85b3"],
+            [4, 10, 42],
+            [15, 11, "o5a1_xfn_lam_77"],
+            [60, 11]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-lrip-dash-pfx",
+            "xfn_r85b4",
+            0,
+            true,
+            [0, "xfn_r85b4"],
+            [4, 10, 42],
+            [15, 11, "o-5_xfn:evil"],
+            [60, 11]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-sclo-pfxlam-noncanon",
+            "xfn_r85b5",
+            0,
+            true,
+            [0, "xfn_r85b5"],
+            [15, 0, "o5a1_xclo_lam_foo"],
+            [11, 0, 4],
+            [21]
+        ),
+        ["air-mir-neg-r85c-mid-xfn-colon-lbl" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn:r85cg",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn:r85cg"],
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lr85x"],
+                        [1, 10, 7],
+                        [0, "xfn:mid"],
+                        [2, 0, 10, 36],
+                        [0, ".Lr85x"],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        xav_amir_neg(
+            "air-mir-neg-r85c-mid-xfn-pfx-lbl",
+            "xfn_r85c2",
+            0,
+            true,
+            [0, "xfn_r85c2"],
+            [0, "o5a1_xfn_mid"],
+            [21]
+        ),
+        ["air-mir-neg-r85c-xaotop-reader" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn_r85c3", 0, 80, true, [[0, "xfn_r85c3"], [15, 11, "xfn_xa_top_o9c3_"], [21]]],
+                ["xfn_xa_top_o9c3_", 0, 80, true, [[0, "xfn_xa_top_o9c3_"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-r85d-wp-top-reader" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn_r85d1", 0, 80, true, [[0, "xfn_r85d1"], [15, 11, "xfn_r85d1e"], [21]]],
+                ["xfn_r85d1e", 0, 80, true, [[0, "xfn_r85d1e"], [2, 0, 10, 36], [21]]]
+            ]
+        ]],
+        ["air-mir-neg-r85d-wp-top-fwd" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                ["xfn_r85d2", 0, 80, true, [[0, "xfn_r85d2"], [15, 11, "xfn_r85d2e"], [21]]],
+                ["xfn_r85d2e", 0, 80, true, [[0, "xfn_r85d2e"], [7, "xfn_lam_85d2"]]],
+                ["xfn_lam_85d2", 0, 80, true, [[0, "xfn_lam_85d2"], [2, 0, 10, 36], [21]]]
+            ]
+        ]]
+    ].
+
+%% W9-3 negative case `name`: a framed function `fname` that allocates a heap closure for `code` with `nenv` captured
+%% slots (rt_alloc_clo), guards it, makes it the environment r10 (rdi no longer the code address) and then runs
+%% `tail` (the transfer under test, from instruction 15), plus the extra function entries `more`.
+% local
+% -spec xav_w93_heap(string(), string(), string(), integer(), list(), list()) -> list().
+xav_w93_heap(Name, Fname, Code, Nenv, Tail, More) ->
+    [Name | [
+    'xa-air-mir-dump',
+    "neg",
+    nil,
+    nil,
+    al_cons([
+        Fname,
+        0,
+        80,
+        true,
+        ([
+            [0, Fname],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [12, 4, 8],
+            [15, 7, Code],
+            [4, 6, 8],
+            [4, 2, Nenv],
+            [4, 1, 7],
+            [9, "rt_alloc_clo"],
+            [14, 11, 0, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw93x"],
+            [1, 10, 0],
+            [4, 7, 8]
+        ] ++ (Tail ++ [[0, ".Lw93x"], [1, 4, 5], [19, 5], [21]]))
+    ], More)
+]].
+
+%% W9-3 fixture: the unframed function entry `fname` whose body is `insts` after its entry label.
+% local
+% -spec xav_w93_fn(string(), list()) -> list().
+xav_w93_fn(Fname, Insts) ->
+    [Fname, 0, 80, true, al_cons([0, Fname], Insts)].
+
+%% W9-3 closure body `fname` that copies its environment r10 into rsi (as compiled lambdas do), loads its first
+%% captured slot as a closure, calls it after an arity-`k` guard and dereferences the call result: rsi is an argument
+%% of that call (and the result may be the environment) only when `k` is at least 2 (xav-amir-clo-arity-mask).
+% local
+% -spec xav_w93_clo_reader(string(), integer()) -> list().
+xav_w93_clo_reader(Fname, K) ->
+    xav_w93_fn(
+        Fname,
+        [
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [12, 4, 8],
+            [1, 6, 10],
+            [2, 0, 10, 36],
+            [14, 11, 0, -4],
+            [13, 11, 7],
+            [5, "ne", ".Lw93q"],
+            [2, 11, 0, 12],
+            [10, 11, K],
+            [5, "ne", ".Lw93q"],
+            [1, 10, 0],
+            [1, 7, 0],
+            [2, 11, 0, 4],
+            [59, 11],
+            [2, 1, 0, 7],
+            [0, ".Lw93q"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    ).
+
+%% Negative suite group 48 (W9-3): a closure body that reads r10 on entry is entered only through the code word of its
+%% own closure (or by itself with its unmodified entry r10): another function's guarded heap closure, a static record
+%% laundered through a call return or the heap, and a jump back with another closure are refused.
+% local
+% -spec xav_air_neg_group_48() -> list().
+xav_air_neg_group_48() ->
+    [
+        xav_w93_heap(
+            "air-mir-neg-w93-heap-other-direct-jmp",
+            "xfn_w93c_1",
+            "xfn_lam_9301o",
+            0,
+            [[1, 4, 5], [19, 5], [7, "xfn_lam_9301"]],
+            [xav_w93_fn("xfn_lam_9301o", [[4, 0, 7], [21]]), xav_w93_fn("xfn_lam_9301", [[2, 0, 10, 36], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-heap-other-direct-call",
+            "xfn_w93c_2",
+            "xfn_lam_9302o",
+            0,
+            [[9, "xfn_lam_9302"]],
+            [xav_w93_fn("xfn_lam_9302o", [[4, 0, 7], [21]]), xav_w93_fn("xfn_lam_9302", [[2, 0, 10, 36], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-heap-other-tailguard-entry",
+            "xfn_w93c_3",
+            "xfn_lam_9303o",
+            0,
+            [[1, 4, 5], [19, 5], [15, 11, "xfn_lam_9303"], [4, 0, 1], [7, "rt_tail_guard"]],
+            [xav_w93_fn("xfn_lam_9303o", [[4, 0, 7], [21]]), xav_w93_fn("xfn_lam_9303", [[2, 0, 10, 36], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-heap-other-callr-entry",
+            "xfn_w93c_4",
+            "xfn_lam_9304o",
+            0,
+            [[15, 11, "xfn_lam_9304"], [59, 11]],
+            [xav_w93_fn("xfn_lam_9304o", [[4, 0, 7], [21]]), xav_w93_fn("xfn_lam_9304", [[2, 0, 10, 36], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-heap-other-jcc",
+            "xfn_w93c_5",
+            "xfn_lam_9305o",
+            0,
+            [[1, 4, 5], [19, 5], [10, 7, 0], [5, "e", "xfn_lam_9305"], [21]],
+            [xav_w93_fn("xfn_lam_9305o", [[4, 0, 7], [21]]), xav_w93_fn("xfn_lam_9305", [[2, 0, 10, 36], [21]])]
+        ),
+        ["air-mir-neg-w93-param-direct-jmp" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_w93c_6",
+                    [
+                        [14, 11, 7, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw93x"],
+                        [1, 10, 7],
+                        [7, "xfn_lam_9306"],
+                        [0, ".Lw93x"],
+                        [21]
+                    ]
+                ),
+                xav_w93_fn("xfn_lam_9306", [[2, 0, 10, 36], [21]])
+            ]
+        ]],
+        ["air-mir-neg-w93-launder-call-return" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_w93c_7",
+                    [
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 8],
+                        [9, "xfn_w93c_7r"],
+                        [14, 11, 0, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw93x"],
+                        [1, 10, 0],
+                        [9, "xfn_lam_9307"],
+                        [0, ".Lw93x"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ),
+                xav_w93_fn("xfn_w93c_7r", [[15, 0, "xclo_w93c_7r"], [11, 0, 4], [21]]),
+                xav_w93_fn("xfn_lam_9307", [[2, 0, 10, 36], [21]])
+            ]
+        ]],
+        ["air-mir-neg-w93-launder-heap-store" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_w93c_8",
+                    [
+                        [15, 0, "xclo_w93c_8"],
+                        [11, 0, 4],
+                        [3, 7, 7, 0],
+                        [2, 1, 7, 7],
+                        [14, 11, 1, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw93x"],
+                        [1, 10, 1],
+                        [7, "xfn_lam_9308"],
+                        [0, ".Lw93x"],
+                        [21]
+                    ]
+                ),
+                xav_w93_fn("xfn_lam_9308", [[2, 0, 10, 36], [21]])
+            ]
+        ]],
+        ["air-mir-neg-w93-back-edge-other-closure" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_lam_9309",
+                    [
+                        [2, 0, 10, 36],
+                        [14, 11, 6, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw93q"],
+                        [1, 10, 6],
+                        [7, "xfn_lam_9309"],
+                        [0, ".Lw93q"],
+                        [21]
+                    ]
+                )
+            ]
+        ]],
+        ["air-mir-neg-w93-self-call-other-closure" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_lam_9310",
+                    [
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 8],
+                        [2, 0, 10, 36],
+                        [14, 11, 6, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw93q"],
+                        [1, 10, 6],
+                        [9, "xfn_lam_9310"],
+                        [0, ".Lw93q"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                )
+            ]
+        ]],
+        ["air-mir-neg-w93-self-tailguard-other-closure" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_lam_9311",
+                    [
+                        [2, 0, 10, 36],
+                        [14, 11, 6, -4],
+                        [13, 11, 7],
+                        [5, "ne", ".Lw93q"],
+                        [1, 10, 6],
+                        [15, 11, "xfn_lam_9311"],
+                        [4, 0, 1],
+                        [7, "rt_tail_guard"],
+                        [0, ".Lw93q"],
+                        [21]
+                    ]
+                )
+            ]
+        ]],
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-short",
+            "xfn_w93c_12",
+            "xfn_lam_9312",
+            1,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_fn("xfn_lam_9312", [[2, 0, 10, 44], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-zero",
+            "xfn_w93c_13",
+            "xfn_lam_9313",
+            0,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_fn("xfn_lam_9313", [[2, 0, 10, 36], [21]])]
+        ),
+        ["air-mir-neg-w93-alloc-nonconst-nenv" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_w93c_14",
+                    [
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 8],
+                        [15, 7, "xfn_lam_9314"],
+                        [1, 2, 6],
+                        [4, 6, 8],
+                        [4, 1, 7],
+                        [9, "rt_alloc_clo"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ),
+                xav_w93_fn("xfn_lam_9314", [[2, 0, 10, 36], [21]])
+            ]
+        ]],
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-indexed-env",
+            "xfn_w93c_15",
+            "xfn_lam_9315",
+            8,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_fn("xfn_lam_9315", [[4, 1, 0], [44, 0, 10, 1], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-env-escape",
+            "xfn_w93c_16",
+            "xfn_lam_9316",
+            8,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_fn("xfn_lam_9316", [[3, 7, 7, 10], [2, 0, 10, 36], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-env-launder-call",
+            "xfn_w93c_17",
+            "xfn_lam_9317",
+            8,
+            [[2, 11, 10, 4], [59, 11]],
+            [
+                xav_w93_fn(
+                    "xfn_lam_9317",
+                    [
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 8],
+                        [1, 7, 10],
+                        [9, "xfn_w93c_17i"],
+                        [2, 0, 0, 44],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ),
+                xav_w93_fn("xfn_w93c_17i", [[1, 0, 7], [21]])
+            ]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-derived-offset",
+            "xfn_w93c_18",
+            "xfn_lam_9318",
+            1,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_fn("xfn_lam_9318", [[14, 0, 10, 8], [2, 1, 0, 36], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-copy-read",
+            "xfn_w93c_19",
+            "xfn_lam_9319",
+            2,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_fn("xfn_lam_9319", [[1, 1, 10], [2, 0, 1, 52], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-loop-pointer",
+            "xfn_w93c_20",
+            "xfn_lam_9320",
+            8,
+            [[2, 11, 10, 4], [59, 11]],
+            [
+                xav_w93_fn(
+                    "xfn_lam_9320",
+                    [[14, 0, 10, 36], [0, ".Lw93l"], [2, 1, 0, 0], [11, 0, 8], [10, 1, 7], [5, "ne", ".Lw93l"], [21]]
+                )
+            ]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-undefined",
+            "xfn_w93c_21",
+            "xfn_lam_9321",
+            8,
+            [[2, 11, 10, 4], [59, 11]],
+            nil
+        ),
+        ["air-mir-neg-w93-alloc-tail-short" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_w93c_22",
+                    [[15, 7, "xfn_lam_9322"], [4, 6, 8], [4, 2, 0], [4, 1, 7], [7, "rt_alloc_clo"]]
+                ),
+                xav_w93_fn("xfn_lam_9322", [[2, 0, 10, 36], [21]])
+            ]
+        ]],
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-env-closure-arg",
+            "xfn_w93c_23",
+            "xfn_lam_9323",
+            8,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_clo_reader("xfn_lam_9323", 2)]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-env-self-store",
+            "xfn_w93c_24",
+            "xfn_lam_9324",
+            1,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_fn("xfn_lam_9324", [[3, 10, 36, 10], [2, 1, 10, 36], [2, 0, 1, 44], [21]])]
+        ),
+        xav_w93_heap(
+            "air-mir-neg-w93-alloc-env-copy-self-store",
+            "xfn_w93c_25",
+            "xfn_lam_9325",
+            1,
+            [[2, 11, 10, 4], [59, 11]],
+            [xav_w93_fn("xfn_lam_9325", [[1, 0, 10], [3, 0, 36, 0], [2, 1, 10, 36], [2, 0, 1, 44], [21]])]
+        ),
+        ["air-mir-neg-w93-alloc-arity-short" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_w93c_26",
+                    [
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 8],
+                        [15, 7, "xfn_lam_9326"],
+                        [4, 6, 1],
+                        [4, 2, 0],
+                        [4, 1, 7],
+                        [9, "rt_alloc_clo"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ),
+                xav_w93_fn("xfn_lam_9326", [[1, 0, 6], [21]])
+            ]
+        ]],
+        ["air-mir-neg-w93-alloc-arity-nonconst" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                xav_w93_fn(
+                    "xfn_w93c_27",
+                    [
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 8],
+                        [15, 7, "xfn_lam_9327"],
+                        [1, 6, 2],
+                        [4, 2, 0],
+                        [4, 1, 7],
+                        [9, "rt_alloc_clo"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ),
+                xav_w93_fn("xfn_lam_9327", [[1, 0, 7], [21]])
+            ]
+        ]],
+        xav_w93_heap(
+            "air-mir-neg-w93-head-only-reader-callr-entry",
+            "xfn_w93c_28",
+            "xfn_lam_9328o",
+            0,
+            [[15, 11, "xfn_lam_9328"], [59, 11]],
+            [xav_w93_fn("xfn_lam_9328o", [[4, 0, 7], [21]]), xav_w93_fn("xfn_lam_9328", [[2, 0, 10, 4], [21]])]
+        )
     ].
 
 %% Alien semantics helpers

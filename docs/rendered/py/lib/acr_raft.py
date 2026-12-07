@@ -481,12 +481,12 @@ def acr_raft__rcall_as(cluster, msg_ctor, args, default, pat, expr):
         ]
     ]
 
-# Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
+# Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term.
 # so replicas rarely split votes.
 # local
-def acr_raft__election_ticks(st: AcrRaft__RaftNodeState, n: int) -> int:
+def acr_raft__election_ticks(st: AcrRaft__RaftNodeState, n: int, has_store: bool) -> int:
     slots = (n if (n > 0) else 1)
-    return al_wrap((rw.min_election_ticks() + al_wrap((2 * (al_wrap((acr_raft__raftnodestate_id(st) + al_wrap((3 * acr_raft__raftnodestate_term(st))))) % slots)))))
+    return al_wrap((rw.min_election_ticks_for(has_store) + al_wrap((rw.election_stagger_for(has_store) * (al_wrap((acr_raft__raftnodestate_id(st) + al_wrap((3 * acr_raft__raftnodestate_term(st))))) % slots)))))
 
 # Return true when votes form a strict majority of total replicas.
 def acr_raft__raft_majority(votes: int, total: int) -> bool:
@@ -1801,7 +1801,7 @@ def acr_raft__node_handle_rpc(rt: AcrRaft__RaftNodeRt, from_: int, rpc: AcrRaft_
     vs = acr_raft__raftnodert_voters(rt)
     match rpc:
         case AcrRaft__RpcVoteReq(term, last_index, last_term):
-            if (acr_raft__raftnodert_leader_idle(rt) < rw.min_election_ticks()):
+            if (acr_raft__raftnodert_leader_idle(rt) < rw.min_election_ticks_for(al_bool((not (acr_raft__raftnodert_store(rt) is None))))):
                 return rt
             else:
                 r = acr_raft__raft_request_vote(st, from_, term, last_term, last_index)
@@ -1897,10 +1897,7 @@ def acr_raft__handle_config_write(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft
     tag = al_at(cmd, 0)
     nid = rs.parse_node_id(al_at(cmd, 1))
     vs = acr_raft__raftnodert_voters(rt)
-    if (not al_truthy(acr_raft__raft_read_ready(st))):
-        send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResNotLeader(acr_raft__raftnodestate_id(st))))
-        return rt
-    elif ((acr_raft__raftnodert_config_index(rt) > acr_raft__raftnodestate_commit_index(st)) or
+    if ((acr_raft__raftnodert_config_index(rt) > acr_raft__raftnodestate_commit_index(st)) or
         (nid < 0) or
         (al_eq(tag, sym("cfg-add")) and al_truthy(rs.voters_has(vs, nid))) or
         (al_eq(tag, sym("cfg-rem")) and ((not al_truthy(rs.voters_has(vs, nid))) or (al_len(vs) <= 1)))):
@@ -1924,6 +1921,11 @@ def acr_raft__handle_config_write(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft
         entry = acr_raft__raftnodestate_log(st1).get(idx)
         pw = acr_raft__make_raftpendwrite(acr_raft__raftnodestate_term(st1), reply_to, ref)
         rt1 = acr_raft__set_st(rt, acr_raft__raftnodert_with_st(st1), acr_raft__raftnodert_with_voters(vs1), acr_raft__raftnodert_with_config_index(idx), acr_raft__raftnodert_with_n(al_len(vs1)), acr_raft__raftnodert_with_pend_w(map_put(acr_raft__raftnodert_pend_w(rt), idx, pw)))
+        _hb = (
+            acr_raft__broadcast_append(rt, None)
+            if (not (acr_raft__raftnodert_store(rt) is None))
+            else True
+        )
         mpr = acr_raft__persist_meta(rt1)
         apr = (acr_raft__persist_append(head(mpr), [entry]) if al_truthy(tail(mpr)) else mpr)
         if (not al_truthy(tail(apr))):
@@ -1946,7 +1948,10 @@ def acr_raft__node_handle_client(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft_
     else:
         match req:
             case AcrRaft__ClientWrite(cmd):
-                if al_truthy(acr_raft__config_cmd_p(cmd)):
+                if (not al_truthy(acr_raft__raft_read_ready(st))):
+                    send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResNotLeader(acr_raft__raftnodestate_id(st))))
+                    return rt
+                elif al_truthy(acr_raft__config_cmd_p(cmd)):
                     return acr_raft__handle_config_write(rt, reply_to, ref, cmd)
                 else:
                     st1 = acr_raft__raft_client_append(st, cmd)
@@ -2183,7 +2188,7 @@ def acr_raft__node_restart(rt: AcrRaft__RaftNodeRt) -> tuple[AcrRaft__RaftNodeRt
         if (not al_truthy(tail(rr))):
             return cons(head(rr), None)
         else:
-            rt1 = acr_raft__set_st(head(rr), acr_raft__raftnodert_with_down(None), acr_raft__raftnodert_with_acked({}), acr_raft__raftnodert_with_leader_hint(-1), acr_raft__raftnodert_with_idle(0), acr_raft__raftnodert_with_leader_idle(rw.min_election_ticks()))
+            rt1 = acr_raft__set_st(head(rr), acr_raft__raftnodert_with_down(None), acr_raft__raftnodert_with_acked({}), acr_raft__raftnodert_with_leader_hint(-1), acr_raft__raftnodert_with_idle(0), acr_raft__raftnodert_with_leader_idle(rw.min_election_ticks_for(True)))
             acr_raft__announce(rt1)
             return cons(rt1, True)
     else:
@@ -2235,7 +2240,7 @@ def acr_raft__node_tick(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
         rt0 = acr_raft__raftnodert_with_leader_idle(rt, lidle)
         if (not al_truthy(rs.voters_has(vs, acr_raft__raftnodestate_id(st)))):
             return rt0
-        elif (idle >= acr_raft__election_ticks(st, al_len(vs))):
+        elif (idle >= acr_raft__election_ticks(st, al_len(vs), al_bool((not (acr_raft__raftnodert_store(rt) is None))))):
             return acr_raft__start_election(acr_raft__raftnodert_with_idle(rt0, 0))
         else:
             return acr_raft__raftnodert_with_idle(rt0, idle)
@@ -2377,7 +2382,7 @@ def acr_raft__spawn_one_node(id: int, vs: list[int], router: Pid[AcrRaft__RaftRo
         None,
         None,
         0,
-        rw.min_election_ticks(),
+        rw.min_election_ticks_for(al_bool((not (store is None)))),
         None,
         vs,
         vs,
