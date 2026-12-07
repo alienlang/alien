@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2629,13 +2629,26 @@ func xaBeX64VFastBroadcast16(ety any, srcOp any, dx any, locMap any, vmap any, f
 	}
 }
 
-// Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+// Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled, 64-bit or
+// narrower than 16 bytes: i8 / i16 / i32 lanes arrive zero-extended, so both are sign-extended first and the compare
+// is signed like NEON `smin`/`smax`, wasm `min_s`/`max_s` and alien-air-eval.
 func xaBeX64SimdIntMinmax(opstr any, ety any, st any) any {
+	w := func() any {
+		if alEqual(ety, "i8") {
+			return 8
+		} else if alEqual(ety, "i16") {
+			return 16
+		} else if alEqual(ety, "i32") {
+			return 32
+		} else {
+			return 0
+		}
+	}()
 	s0 := func() any {
-		if alEqual(ety, "i32") {
+		if (w > 0) {
 			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{145, 32, 0, 0}, __th_1)
-			return xaBeX64Emit([]any{145, 32, 11, 11}, __th_2)
+			__th_2 := xaBeX64Emit([]any{145, w, 0, 0}, __th_1)
+			return xaBeX64Emit([]any{145, w, 11, 11}, __th_2)
 		} else {
 			return st
 		}
@@ -2644,5 +2657,55 @@ func xaBeX64SimdIntMinmax(opstr any, ety any, st any) any {
 	__th_1 := s0
 	__th_2 := xaBeX64Emit([]any{22, 0, 11}, __th_1)
 	return xaBeX64Emit([]any{76, cc, 0, 11}, __th_2)
+}
+
+// SSE opcode of one emulated f32 (`addss`, `mulss`, or packed `subps`/`minps`/`maxps`, exact on a `movss`-loaded lane
+// whose upper lanes are zero) or f64 (`addsd`/`subsd`/`mulsd`/`minsd`/`maxsd`) lane of `v.add`/`v.sub`/`v.mul`/
+// `v.min`/`v.max`, or nil.
+func xaBeX64SimdFltLaneOpc(opstr any, ety any) any {
+	k := func() any {
+		if alEqual(opstr, "v.add") {
+			return 0
+		} else if alEqual(opstr, "v.sub") {
+			return 1
+		} else if alEqual(opstr, "v.mul") {
+			return 2
+		} else if alEqual(opstr, "v.min") {
+			return 3
+		} else if alEqual(opstr, "v.max") {
+			return 4
+		} else {
+			return -1
+		}
+	}()
+	if (k < 0) {
+		return nil
+	} else if alEqual(ety, "f32") {
+		return nth(k, []any{118, 198, 119, 200, 202})
+	} else if alEqual(ety, "f64") {
+		return nth(k, []any{86, 87, 88, 184, 185})
+	} else {
+		return nil
+	}
+}
+
+// One emulated f32/f64 lane `a op b` (opcode `opc`, operand order kept so NaN payloads and min/max selection match the
+// native packed op): loads lane a at [rbp + d-a] into `tx` and lane b at [rbp + d-b] into `t2`, stores the result to d-a.
+func xaBeX64SimdFltLaneBinop(opc any, ety any, dA any, dB any, tx any, t2 any, st any) any {
+	f32P := alEqual(ety, "f32")
+	__th_1 := st
+	__th_2 := xaBeX64Emit(
+		[]any{func() any { if alTruthy(f32P) { return 114 }; return 95 }(), tx, 5, dA},
+		__th_1,
+	)
+	__th_3 := xaBeX64Emit(
+		[]any{func() any { if alTruthy(f32P) { return 114 }; return 95 }(), t2, 5, dB},
+		__th_2,
+	)
+	__th_4 := xaBeX64Emit([]any{opc, tx, t2}, __th_3)
+	return xaBeX64Emit(
+		[]any{func() any { if alTruthy(f32P) { return 115 }; return 96 }(), 5, dA, tx},
+		__th_4,
+	)
 }
 

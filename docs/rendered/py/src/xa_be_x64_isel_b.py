@@ -1213,27 +1213,19 @@ def xa_be_x64_simd_int_cmpgt(ety, st):
     __th_4 = xa_be_x64_emit([4, 11, -1], __th_3)
     return xa_be_x64_emit([76, "g", 0, 11], __th_4)
 
-# Emit scalar emulation for one SIMD lane (f32 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2.
+# Emit scalar emulation for one SIMD lane (f32, f64 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2; an op
+# the lane type has no emulation for fails closed instead of falling into another op's sequence.
 def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
     d_a = al_wrap((tmp0 + off))
     d_b = al_wrap((tmp1 + off))
     d_c = al_wrap((tmp2 + off))
-    if al_equal(ety, "f64"):
-        return st
+    fopc = xa_be_x64_simd_flt_lane_opc(opstr, ety)
+    if (not (fopc is None)):
+        return xa_be_x64_simd_flt_lane_binop(fopc, ety, d_a, d_b, tx, t2, st)
+    elif al_equal(ety, "f64"):
+        raise RuntimeError(("x64 SIMD: no f64 lane emulation for " + opstr))
     elif al_equal(ety, "f32"):
-        if al_equal(opstr, "v.add"):
-            __th_1 = st
-            __th_2 = xa_be_x64_emit([114, tx, 5, d_a], __th_1)
-            __th_3 = xa_be_x64_emit([114, t2, 5, d_b], __th_2)
-            __th_4 = xa_be_x64_emit([118, tx, t2], __th_3)
-            return xa_be_x64_emit([115, 5, d_a, tx], __th_4)
-        elif al_equal(opstr, "v.mul"):
-            __th_1 = st
-            __th_2 = xa_be_x64_emit([114, tx, 5, d_a], __th_1)
-            __th_3 = xa_be_x64_emit([114, t2, 5, d_b], __th_2)
-            __th_4 = xa_be_x64_emit([119, tx, t2], __th_3)
-            return xa_be_x64_emit([115, 5, d_a, tx], __th_4)
-        elif al_equal(opstr, "v.fma"):
+        if al_equal(opstr, "v.fma"):
             __th_1 = st
             __th_2 = xa_be_x64_emit([114, tx, 5, d_a], __th_1)
             __th_3 = xa_be_x64_emit([114, t2, 5, d_b], __th_2)
@@ -1245,7 +1237,7 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
             __th_9 = xa_be_x64_emit([86, tx, t2], __th_8)
             __th_10 = xa_be_x64_emit([117, tx, tx], __th_9)
             return xa_be_x64_emit([115, 5, d_a, tx], __th_10)
-        else:
+        elif (al_equal(opstr, "v.cmpeq") or al_equal(opstr, "v.cmpgt")):
             lf_r = xa_be_x64_new_lbl(".Lvf32cf_", st)
             lf = head(lf_r)
             ldn_r = xa_be_x64_new_lbl(".Lvf32cd_", tail(lf_r))
@@ -1278,6 +1270,8 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
             __th_5 = xa_be_x64_emit([4, 11, 0], __th_4)
             __th_6 = xa_be_x64_emit([0, ldn], __th_5)
             return xa_be_x64_emit([136, 5, d_a, 11], __th_6)
+        else:
+            raise RuntimeError(("x64 SIMD: no f32 lane emulation for " + opstr))
     else:
         ld_ins = (38 if al_equal(ety, "i8") else (135 if al_equal(ety, "i32") else 2))
         s1 = (
@@ -1314,7 +1308,7 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
             if al_equal(ety, "i16")
             else xa_be_x64_emit([ld_ins, 11, 5, d_b], s1)
         )
-        s3 = (xa_be_x64_emit([23, 0, 11], s2) if al_equal(opstr, "v.add") else (xa_be_x64_emit([37, 0, 11], s2) if al_equal(opstr, "v.mul") else ((
+        s3 = (xa_be_x64_emit([23, 0, 11], s2) if al_equal(opstr, "v.add") else (xa_be_x64_emit([24, 0, 11], s2) if al_equal(opstr, "v.sub") else (xa_be_x64_emit([37, 0, 11], s2) if al_equal(opstr, "v.mul") else ((
             lambda s3a:
                 (
                     (
@@ -1339,7 +1333,7 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
                             )(xa_be_x64_emit([ld_ins, 11, 5, d_c], __th_1))
                     )(s3a)
                 )
-        )(xa_be_x64_emit([37, 0, 11], s2)) if al_equal(opstr, "v.fma") else (xa_be_x64_simd_int_cmpgt(ety, s2) if al_equal(opstr, "v.cmpgt") else (xa_be_x64_simd_int_minmax(opstr, ety, s2) if (al_equal(opstr, "v.min") or al_equal(opstr, "v.max")) else (
+        )(xa_be_x64_emit([37, 0, 11], s2)) if al_equal(opstr, "v.fma") else (xa_be_x64_simd_int_cmpgt(ety, s2) if al_equal(opstr, "v.cmpgt") else (xa_be_x64_simd_int_minmax(opstr, ety, s2) if (al_equal(opstr, "v.min") or al_equal(opstr, "v.max")) else ((
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -1348,7 +1342,7 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
                                 (lambda __th_4: xa_be_x64_emit([76, "e", 0, 11], __th_4))(xa_be_x64_emit([4, 11, -1], __th_3))
                         )(xa_be_x64_emit([4, 0, 0], __th_2))
                 )(xa_be_x64_emit([22, 0, 11], __th_1))
-        )(s2))))))
+        )(s2) if al_equal(opstr, "v.cmpeq") else raise_err(("x64 SIMD: no integer lane emulation for " + opstr)))))))))
         if al_equal(ety, "i8"):
             return xa_be_x64_emit([39, 5, d_a, 0], s3)
         elif al_equal(ety, "i16"):

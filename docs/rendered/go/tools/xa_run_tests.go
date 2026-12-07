@@ -3206,6 +3206,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"p13-simd-lane-emul",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p13sle",
+				xrtAlnScript(repo, "tests/compiler/p13_simd_lane_emul_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 

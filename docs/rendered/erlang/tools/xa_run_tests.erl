@@ -3076,6 +3076,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 xrt_aln_script(Repo, "tests/compiler/p13_slp_divsqrt_test.aln", nil),
                 EnvS
             ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p13-simd-lane-emul",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p13sle",
+                xrt_aln_script(Repo, "tests/compiler/p13_simd_lane_emul_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 
