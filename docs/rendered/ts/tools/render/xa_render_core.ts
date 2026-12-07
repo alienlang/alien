@@ -2865,27 +2865,15 @@ export function xarStripBang(s: unknown): unknown {
   }
 }
 
-/** True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow). */
+/** True for any `&`-prefixed borrow head (`&vec`, `&strbuf`, `&Buf`, ...), excluding `&rest` and `&open`. */
 export function xarT18cBorHeadP(s: unknown): boolean {
   return (
     stringp(s) &&
     (
-      al_equal(s, "&vec") ||
+      al_bool((al_len(s) > 1n)) &&
       (
-        al_equal(s, "&map") ||
-        (
-          al_equal(s, "&record") ||
-          (
-            al_equal(s, "&strbuf") ||
-            (
-              al_equal(s, "&i64-vec") ||
-              (
-                al_equal(s, "&f64-vec") ||
-                (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
-              )
-            )
-          )
-        )
+        al_bool((al_at(s, 0n) === 38n)) &&
+        (al_bool((!(al_equal(s, "&rest")))) && al_bool((!(al_equal(s, "&open")))))
       )
     )
   );

@@ -1438,14 +1438,17 @@ def xar_ty_mentions_tpset_p(ty, tpset) -> bool:
 # Render a C++20 parameter type, wrapping `std::function<...>` in `std::type_identity_t<...>` when
 # it references an enclosing template parameter so callers can pass lambdas directly.
 def xar_cpp_render_param_type(ty, kw, env, stbl) -> str:
-    base = xar_cpp_render_type(ty, kw, env, stbl)
-    tpset = xar_eff_tpset(None, stbl)
-    if (al_truthy(xar_ty_is_fn_p(ty)) and
-        (not (tpset is None)) and
-        al_truthy(xar_ty_mentions_tpset_p(ty, tpset))):
-        return ("std::type_identity_t<" + base + ">")
+    if al_truthy(xar_t21_bor_type_p(ty)):
+        return xar_t21_bor_view_cpp(ty, kw, env, stbl)
     else:
-        return base
+        base = xar_cpp_render_type(ty, kw, env, stbl)
+        tpset = xar_eff_tpset(None, stbl)
+        if (al_truthy(xar_ty_is_fn_p(ty)) and
+            (not (tpset is None)) and
+            al_truthy(xar_ty_mentions_tpset_p(ty, tpset))):
+            return ("std::type_identity_t<" + base + ">")
+        else:
+            return base
 
 # Record rendered C++20 parameter types in `stbl` so `match` knows static `std::variant` and struct scrutinees.
 def xar_cpp_record_param_types(pnames, ptypes, stbl):

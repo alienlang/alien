@@ -529,7 +529,7 @@
        (xar-erl-bind-params-ex (cdr ps) is-macro env stbl acc-n acc-t acc-p acc-u)
        (bind (sym has-ty ty has-pred pred) (xar-split-typed-param (car ps))
          (bind (nm env2) (xar-erl-alloc-var sym env)
-           (let* ((tys (if has-ty (xar-erl-render-type ty env stbl nil) nil))
+           (let* ((tys (if has-ty (xar-erl-render-type (xar-t21-bor-erase ty) env stbl nil) nil))
                   (nacc-p (if has-pred (cons pred acc-p) acc-p))
                   (nacc-u (if (and has-ty (xar-ty-is-unique-p ty))
                             (cons (cat nm ": " (str ty)) acc-u)

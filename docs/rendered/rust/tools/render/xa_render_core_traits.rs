@@ -10,6 +10,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -533,30 +534,42 @@ pub fn xar_stbl_letstar_tys_loop(bnds: Val, stbl: Val) -> Val {
 /// Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds or
 /// trait declarations are active, leaving `stbl` untouched otherwise.
 pub fn xar_stbl_let_tys(stbl: Val, bnds: Val, is_star: bool, lang: String) -> Val {
-    if ((lang == "rust") &&
-        (!stbl.is_none()) &&
-        (stbl.contains_key("__cur_bounds") ||
-            stbl.contains_key("__has_traits") ||
-            stbl.contains_key("__xar_t18_rust_scope"))) {
+    let st1 = if ((lang == "rust") &&
+            (!stbl.is_none()) &&
+            (stbl.contains_key("__cur_bounds") ||
+                stbl.contains_key("__has_traits") ||
+                stbl.contains_key("__xar_t18_rust_scope"))) {
         if al_truthy(&(is_star)) {
             xar_stbl_letstar_tys_loop(bnds, stbl)
         } else {
-            let vt = al_map_get_or(stbl, "__cur_var_tys", HashMap::new());
-            map_put(stbl, "__cur_var_tys", xar_stbl_let_tys_loop(bnds, stbl, vt))
+            {
+                let vt = al_map_get_or(stbl, "__cur_var_tys", HashMap::new());
+                map_put(stbl, "__cur_var_tys", xar_stbl_let_tys_loop(bnds, stbl, vt))
+            }
         }
     } else {
         stbl
+    };
+    if (lang == "rust") {
+        xar_t21_rust_bor_let_vars(st1, bnds, is_star)
+    } else {
+        st1
     }
 }
 
 /// Return an updated `stbl` recording lambda parameter types when Rust trait bounds or traits are active.
 pub fn xar_stbl_lambda_tys(stbl: Val, params: Val, lang: String) -> Val {
-    if ((lang == "rust") &&
-        (!stbl.is_none()) &&
-        (stbl.contains_key("__cur_bounds") || stbl.contains_key("__has_traits"))) {
+    let st1 = if ((lang == "rust") &&
+            (!stbl.is_none()) &&
+            (stbl.contains_key("__cur_bounds") || stbl.contains_key("__has_traits"))) {
         xar_stbl_with_param_tys(stbl, params)
     } else {
         stbl
+    };
+    if (lang == "rust") {
+        xar_t21_rust_bor_shadow(st1, params)
+    } else {
+        st1
     }
 }
 
@@ -580,15 +593,22 @@ pub fn xar_stbl_mvlet_tys_loop(vars: Val, vals: Val, outer_stbl: Val, acc: Val) 
 
 /// Return an updated `stbl` recording `mv-let`/`bind` binder types when Rust trait bounds or traits are active.
 pub fn xar_stbl_mvlet_tys(stbl: Val, vars: Val, prod: Val, lang: String) -> Val {
-    if ((lang == "rust") &&
-        (!stbl.is_none()) &&
-        (stbl.contains_key("__cur_bounds") || stbl.contains_key("__has_traits")) &&
-        al_truthy(&(xar_proper_list_p(vars)))) {
-        let vals = (if (pairp(prod) && symbolp(head(prod)) && (string_downcase(head(prod).to_string()) == "values")) { tail(prod) } else { (if (pairp(vars) && tail(vars).is_none()) { vec![prod] } else { None }) });
-        let vt = al_map_get_or(stbl, "__cur_var_tys", HashMap::new());
-        map_put(stbl, "__cur_var_tys", xar_stbl_mvlet_tys_loop(vars, vals, stbl, vt))
+    let st1 = if ((lang == "rust") &&
+            (!stbl.is_none()) &&
+            (stbl.contains_key("__cur_bounds") || stbl.contains_key("__has_traits")) &&
+            al_truthy(&(xar_proper_list_p(vars)))) {
+        {
+            let vals = (if (pairp(prod) && symbolp(head(prod)) && (string_downcase(head(prod).to_string()) == "values")) { tail(prod) } else { (if (pairp(vars) && tail(vars).is_none()) { vec![prod] } else { None }) });
+            let vt = al_map_get_or(stbl, "__cur_var_tys", HashMap::new());
+            map_put(stbl, "__cur_var_tys", xar_stbl_mvlet_tys_loop(vars, vals, stbl, vt))
+        }
     } else {
         stbl
+    };
+    if ((lang == "rust") && al_truthy(&(xar_proper_list_p(vars)))) {
+        xar_t21_rust_bor_shadow(st1, vars)
+    } else {
+        st1
     }
 }
 
@@ -655,19 +675,26 @@ pub fn xar_stbl_clear_match_scrut(stbl: Val) -> Val {
     }
 }
 
-/// Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm when Rust trait
-/// bounds or traits are active.
+/// Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm and clearing
+/// shadowed Rust borrow-variable markers from `__cur_bor_vars`.
 pub fn xar_stbl_pat_tys(stbl: Val, pat: Val, env: Val, lang: String) -> Val {
-    if ((lang == "rust") &&
-        (!stbl.is_none()) &&
-        (stbl.contains_key("__cur_bounds") || stbl.contains_key("__has_traits"))) {
-        let hint = stbl.get("__cur_match_scrut_ty");
-        let __th_1 = al_map_get_or(stbl, "__cur_var_tys", HashMap::new());
-        let __th_2 = xar_stbl_pat_tys_loop(pat, hint, env, stbl, __th_1);
-        let __th_3 = map_put(stbl, "__cur_var_tys", __th_2);
-        xar_stbl_clear_match_scrut(__th_3)
+    let st1 = if ((lang == "rust") &&
+            (!stbl.is_none()) &&
+            (stbl.contains_key("__cur_bounds") || stbl.contains_key("__has_traits"))) {
+        {
+            let hint = stbl.get("__cur_match_scrut_ty");
+            let __th_1 = al_map_get_or(stbl, "__cur_var_tys", HashMap::new());
+            let __th_2 = xar_stbl_pat_tys_loop(pat, hint, env, stbl, __th_1);
+            let __th_3 = map_put(stbl, "__cur_var_tys", __th_2);
+            xar_stbl_clear_match_scrut(__th_3)
+        }
     } else {
         stbl
+    };
+    if (lang == "rust") {
+        xar_t21_rust_bor_shadow(st1, xar_t21_pat_binders(pat, None))
+    } else {
+        st1
     }
 }
 
