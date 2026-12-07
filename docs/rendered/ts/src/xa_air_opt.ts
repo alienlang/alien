@@ -3756,8 +3756,7 @@ function xaAirOptLDpPureSt(st: unknown, nogcNotcP: unknown): unknown {
 }
 
 /** True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate. */
-// local
-function xaAirOptLDpI64OpP(opnd: unknown, valtbl: unknown): unknown {
+export function xaAirOptLDpI64OpP(opnd: unknown, valtbl: unknown): unknown {
   const tg = xaAirVOpTag(opnd);
   if (al_eq(tg, sym("imm-i"))) {
     return xaAirOptKbWordP(xaAirVOpArg1(opnd));

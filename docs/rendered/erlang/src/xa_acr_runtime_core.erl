@@ -883,13 +883,13 @@ xa_acr_rt_core_tc_pool_get() ->
             "rt_acr_madvise_pages",
             [[lo, i64], [hi, i64], [pg, i64]],
             '->',
-            nil,
+            [i64],
             [attrs, noguard],
             [
                 'let',
                 [[a, i64, ['and', ['+', lo, ['-', pg, 1]], ['-', 0, pg]]], [b, i64, ['and', hi, ['-', 0, pg]]]],
-                ['if', ['u<', a, b], [call, "rt_acr_madvise", a, ['-', b, a], 4]],
-                [ret]
+                ['if', ['u>=', a, b], [ret, 0]],
+                [ret, [call, "rt_acr_madvise", a, ['-', b, a], 4]]
             ]
         ],
         [
@@ -919,14 +919,13 @@ xa_acr_rt_core_tc_pool_get() ->
             "rt_acr_madvise_inward",
             [[lo, i64], [hi, i64]],
             '->',
-            nil,
+            [i64],
             [attrs, noguard],
             [
                 'let',
                 [[pg, i64, 0]],
                 [impl, [apple, ['set!', pg, 16384]], [portable, ['set!', pg, [call, "rt_acr_pagesz"]]]],
-                ['call-void', "rt_acr_madvise_pages", lo, hi, pg],
-                [ret]
+                [ret, [call, "rt_acr_madvise_pages", lo, hi, pg]]
             ]
         ],
         [
@@ -5150,6 +5149,81 @@ xa_acr_rt_core_old_pool() ->
         ],
         [
             routine,
+            "rt_acr_old_dn_zero",
+            [[p, i64], [pg, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [apple, [ret, 0]],
+                [
+                    portable,
+                    [
+                        'let*',
+                        [[st, i64, ['sym-addr', "acr_old_pool_dnz"]], [v, i64, ['load-acq', i64, ['i64->ptr', st], 0]]],
+                        ['if', ['!=', v, 0], [ret, ['if', ['==', v, 1], 1, 0]]],
+                        [store, i64, ['i64->ptr', p], 0, -1],
+                        [
+                            'let*',
+                            [
+                                [rc, i64, [call, "rt_acr_madvise_inward", p, ['+', p, pg]]],
+                                [ok, i64, ['if', ['and', ['==', rc, 0], ['==', [load, i64, ['i64->ptr', p], 0], 0]], 1, 0]]
+                            ],
+                            ['if', ['==', ok, 0], [store, i64, ['i64->ptr', p], 0, 0]],
+                            ['store-rel', i64, ['i64->ptr', st], 0, ['if', ['==', ok, 0], 2, 1]],
+                            [ret, ok]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_old_zero",
+            [[p, i64], [sz, i64], [zlen, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[pg, i64, [call, "rt_acr_pagesz"]]],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['u>', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_old_pool_bytes"]], 0], 1048576],
+                        ['>=', pg, 4096],
+                        ['u<', pg, zlen],
+                        ['==', ['and', p, ['-', pg, 1]], 0],
+                        ['==', ['and', sz, ['-', pg, 1]], 0],
+                        ['!=', [call, "rt_acr_old_dn_zero", ['+', p, pg], pg], 0]
+                    ],
+                    [
+                        progn,
+                        [memset, ['i64->ptr', p], [trunc, i8, 0], pg],
+                        [
+                            'if',
+                            [
+                                '!=',
+                                [
+                                    call,
+                                    "rt_acr_madvise_inward",
+                                    ['+', p, pg],
+                                    ['+', p, ['and', ['+', zlen, ['-', pg, 1]], ['-', 0, pg]]]
+                                ],
+                                0
+                            ],
+                            [memset, ['i64->ptr', ['+', p, pg]], [trunc, i8, 0], ['-', zlen, pg]]
+                        ]
+                    ],
+                    [memset, ['i64->ptr', p], [trunc, i8, 0], zlen]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_old_free",
             [[p, i64], [sz, i64], [used, i64]],
             '->',
@@ -5175,7 +5249,7 @@ xa_acr_rt_core_old_pool() ->
                                 'let',
                                 [[zlen, i64, ['if', ['or', ['<', used, 0], ['u>', used, sz]], sz, ['and', ['+', used, 7], -8]]]],
                                 ['if', ['u>', zlen, sz], ['set!', zlen, sz]],
-                                ['if', ['>', zlen, 0], [memset, ['i64->ptr', p], [trunc, i8, 0], zlen]]
+                                ['if', ['>', zlen, 0], ['call-void', "rt_acr_old_zero", p, sz, zlen]]
                             ],
                             [
                                 'let',

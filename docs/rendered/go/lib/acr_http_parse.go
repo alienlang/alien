@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 99 fns, 2 structs | 22 effectful]
+// [Alien pure view (go) | 111 fns, 2 structs | 22 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -181,7 +182,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 // import acr_net as net
 
@@ -271,20 +272,28 @@ func asciiLower(s string) string {
 	return bytesAsciiDowncase(s)
 }
 
-// Advances index i past leading HTTP optional whitespace.
+// Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops).
 // local
 func trimLeftIdx(s string, i int64, n int64) int64 {
-	if ((i >= n) || (!(alTruthy(owsByteP(alAt(s, i)))))) {
+	if ((i >= n) ||
+		alTruthy(func() any {
+			b := alAt(s, i)
+			return ((b > 32) || (!alTruthy(owsByteP(b))))
+		}())) {
 		return i
 	} else {
 		return trimLeftIdx(s, alWrap((i + 1)), n)
 	}
 }
 
-// Retreats index hi past trailing HTTP optional whitespace.
+// Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx).
 // local
 func trimRightIdx(s string, lo int64, hi int64) int64 {
-	if ((hi <= lo) || (!(alTruthy(owsByteP(alAt(s, alWrap((hi - 1)))))))) {
+	if ((hi <= lo) ||
+		alTruthy(func() any {
+			b := alAt(s, alWrap((hi - 1)))
+			return ((b > 32) || (!alTruthy(owsByteP(b))))
+		}())) {
 		return hi
 	} else {
 		return trimRightIdx(s, lo, alWrap((hi - 1)))
@@ -357,24 +366,36 @@ func ctlByteP(b int64) bool {
 	return (((b < 32) && (!(b == 9))) || (b == 127))
 }
 
-// Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
-// With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
-// adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+// Fast-path seven visible ASCII bytes at once (a bytes-u56-at word); anything else goes through the exact CTL
+// check. With all input high bits clear, neither subtracting 0x20 after setting the high bits nor adding 1 can
+// carry between byte lanes. The two tests require each lane to be in [32, 126].
 // local
 func visibleAsciiWordP(w int64) bool {
-	high := 2155905152
+	high := 36170086419038336
 	return (((w & high) == 0) &&
-		((alWrap(((w | high) - 538976288)) & high) == high) &&
-		((alWrap((w + 16843009)) & high) == 0))
+		((alWrap(((w | high) - 9042521604759584)) & high) == high) &&
+		((alWrap((w + 282578800148737)) & high) == 0))
 }
 
-// Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
+// Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid). Fewer than seven bytes
+// left are first tested with the visible word ending at n: it may overlap bytes before i, but when it passes,
+// every byte left is visible, and when it fails the exact byte test decides.
 // local
 func noCtlLoop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
-	} else if ((alWrap((i + 4)) <= n) && alTruthy(visibleAsciiWordP(bytesU32At(s, i)))) {
-		return noCtlLoop(s, alWrap((i + 4)), n)
+	} else if (alWrap((i + 7)) <= n) {
+		w := bytesU56At(s, i)
+		high := 36170086419038336
+		if (((w & high) == 0) &&
+			((alWrap(((w | high) - 9042521604759584)) & high) == high) &&
+			((alWrap((w + 282578800148737)) & high) == 0)) {
+			return noCtlLoop(s, alWrap((i + 7)), n)
+		} else {
+			return ((!(alTruthy(ctlByteP(alAt(s, i))))) && alTruthy(noCtlLoop(s, alWrap((i + 1)), n)))
+		}
+	} else if ((n >= 7) && alTruthy(visibleAsciiWordP(bytesU56At(s, alWrap((n - 7)))))) {
+		return true
 	} else if alTruthy(ctlByteP(alAt(s, i))) {
 		return nil
 	} else {
@@ -570,19 +591,27 @@ func formatStatusLine(code int64) string {
 	}
 }
 
-// Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+// Folds A-Z onto a-z in every lane of w, a 7-byte word of ASCII bytes (high bits clear): adding 0x3F sets a
+// lane's high bit exactly when it is at least 0x41 and adding 0x25 exactly when it is above 0x5A, and no lane
+// carries into the next, so the lanes that differ there are the uppercase letters, which gain 0x20.
+// local
+func asciiLowerWord(w int64) int64 {
+	return (w | alShr(((alWrap((w + 17802464409370431)) ^ alWrap((w + 10455415605503269))) & 36170086419038336), 2))
+}
+
+// Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target, 7 bytes at a time while
+// the raw bytes are ASCII (only A-Z fold, as in the byte step).
 // local
 func eqCiSliceLoop(raw string, lo int64, target string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
+	} else if ((alWrap((i + 7)) <= n) && ((bytesU56At(raw, alWrap((lo + i))) & 36170086419038336) == 0)) {
+		return ((asciiLowerWord(bytesU56At(raw, alWrap((lo + i)))) == bytesU56At(target, i)) &&
+			alTruthy(eqCiSliceLoop(raw, lo, target, alWrap((i + 7)), n)))
 	} else {
 		b0 := alAt(raw, alWrap((lo + i)))
 		b := func() any { if ((b0 >= 65) && (b0 <= 90)) { return alWrap((b0 + 32)) }; return b0 }()
-		if (b == alAt(target, i)) {
-			return eqCiSliceLoop(raw, lo, target, alWrap((i + 1)), n)
-		} else {
-			panic("non-exhaustive")
-		}
+		return ((b == alAt(target, i)) && alTruthy(eqCiSliceLoop(raw, lo, target, alWrap((i + 1)), n)))
 	}
 }
 
@@ -1900,13 +1929,16 @@ func httpReadChunked(fd int64, buf string, maxBody int64, timeoutMs int64) RdRes
 	return readChunkedLoop(fd, buf, maxBody, timeoutMs, 0, nil)
 }
 
-// Request result carries a cursor into the unread buffer and whether the complete head can be reused.
+// Request result #(tag detail req buf cursor reusable memo): a cursor into the unread buffer and whether the
+// complete head can be reused. A head delta result (delta-tcp-request) names in detail the field it changed and
+// keeps in memo the bytes of buf around that field's value: everything through its colon, and everything from the
+// CR ending its line (nil otherwise).
 type TcpReq = []any
 
 // Reports a framing failure without retaining the rejected input.
 // local
 func tcpReqError(tag AlSym, detail string) TcpReq {
-	return []any{tag, detail, nil, "", 0, nil}
+	return []any{tag, detail, nil, "", 0, nil, nil}
 }
 
 // Resolves framing before reading a request body. An empty field still counts as present.
@@ -2042,14 +2074,233 @@ func parseTcpRequest(fd int64, raw string, base int64, end int64, rdTmo int64, m
 						)
 					},
 				),
+				nil,
 			}
+		}
+	}
+}
+
+// Length of the common prefix of a and b, scanning from i up to n (at most both lengths), 7 bytes at a time.
+// local
+func commonPrefixLen(a string, b string, i int64, n int64) int64 {
+	if ((alWrap((i + 7)) <= n) && (bytesU56At(a, i) == bytesU56At(b, i))) {
+		return commonPrefixLen(a, b, alWrap((i + 7)), n)
+	} else if ((i < n) && (alAt(a, i) == alAt(b, i))) {
+		return commonPrefixLen(a, b, alWrap((i + 1)), n)
+	} else {
+		return i
+	}
+}
+
+// Length of the common suffix of a[..ae) and b[..be), counting from j matched bytes up to m, 7 bytes at a time.
+// local
+func commonSuffixLen(a string, ae int64, b string, be int64, j int64, m int64) int64 {
+	if ((alWrap((j + 7)) <= m) &&
+		(bytesU56At(a, alWrap((ae - alWrap((j + 7))))) == bytesU56At(b, alWrap((be - alWrap((j + 7))))))) {
+		return commonSuffixLen(a, ae, b, be, alWrap((j + 7)), m)
+	} else if ((j < m) &&
+		(alAt(a, alWrap((ae - alWrap((j + 1))))) == alAt(b, alWrap((be - alWrap((j + 1))))))) {
+		return commonSuffixLen(a, ae, b, be, alWrap((j + 1)), m)
+	} else {
+		return j
+	}
+}
+
+// Start of the CRLF-terminated line of w that holds offset p, walking lines from pos.
+// local
+func fieldLineStart(w string, pos int64, p int64) int64 {
+	cr := bytesFindByte(w, pos, 13)
+	if ((cr < 0) || (cr >= p)) {
+		return pos
+	} else {
+		return fieldLineStart(w, alWrap((cr + 2)), p)
+	}
+}
+
+// Field names whose values drive Host validation, body framing or connection reuse: a head that changes one
+// of them always takes the full parse.
+// local
+func framingFieldP(k string) bool {
+	__xar_case_k := alLen(k)
+	switch __xar_case_k {
+	case 4:
+		return alEqual(k, "host")
+	case 10:
+		return alEqual(k, "connection")
+	case 14:
+		return alEqual(k, "content-length")
+	case 17:
+		return alEqual(k, "transfer-encoding")
+	default:
+		return nil
+	}
+}
+
+// The lowercase name of field raw[lo..hi): memo, the name the previous delta changed, when it matches (the match
+// folds only A-Z onto memo's lowercase token bytes, so it proves token syntax), else the parsed name.
+// local
+func deltaFieldName(raw string, lo int64, hi int64, memo string) *string {
+	if ((alLen(memo) > 0) && alTruthy(eqCiSliceP(raw, lo, hi, memo))) {
+		return memo
+	} else {
+		return parseHeaderName(raw, lo, hi)
+	}
+}
+
+// The previous field value of k when head w holds it on exactly one line, whose trimmed value is w[lo..hi): a
+// repeated field has a merged value longer than any one line's, and a Set-Cookie list is not a string.
+// local
+func singleFieldValue(hdrs HttpHeaders, k string, w string, lo int64, hi int64) *string {
+	pv := alGet(hdrs, k)
+	if (stringp(pv) && (alLen(pv) == alWrap((hi - lo))) && alTruthy(stringEqAt(w, lo, pv))) {
+		return pv
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
+// the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
+// TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
+// a request the parser itself built.
+// local
+func deltaResult(chunk string, rr TcpReq, hdrs HttpHeaders, k string, vlo0 int64, nel int64, memo struct{ Head string; Tail string }) *TcpReq {
+	req := alAt(rr, 2)
+	vlo := trimLeftIdx(chunk, vlo0, nel)
+	vhi := trimRightIdx(chunk, vlo, nel)
+	if (req == nil) {
+		return nil
+	} else {
+		return []any{
+			alSym("ok"),
+			k,
+			alPut(req, alSym(":headers"), alPut(hdrs, k, func() any { if (vlo < vhi) { return alSub(chunk, vlo, vhi) }; return "" }())),
+			chunk,
+			alLen(chunk),
+			true,
+			memo,
+		}
+	}
+}
+
+// The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
+// the request of rr, or nil when k is a framing field or does not occur exactly once in w.
+// local
+func deltaFieldResult(chunk string, w string, rr TcpReq, k string, colon int64, eol int64, nel int64) *TcpReq {
+	req := alAt(rr, 2)
+	hdrs := func() any { if ((req == nil) || alTruthy(framingFieldP(k))) { return nil }; return alGet(req, alSym(":headers")) }()
+	ovlo := trimLeftIdx(w, alWrap((colon + 1)), eol)
+	if ((req == nil) ||
+		(hdrs == nil) ||
+		(singleFieldValue(hdrs, k, w, ovlo, trimRightIdx(w, ovlo, eol)) == nil)) {
+		return nil
+	} else {
+		return deltaResult(
+			chunk,
+			rr,
+			hdrs,
+			k,
+			alWrap((colon + 1)),
+			nel,
+			alCons(alSub(chunk, 0, alWrap((colon + 1))), alSub(chunk, nel, alLen(chunk))),
+		)
+	}
+}
+
+// The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
+// changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
+// when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
+// local
+func memoDeltaRequest(chunk string, w string, rr TcpReq, memo struct{ Head string; Tail string }) *TcpReq {
+	cn := alLen(chunk)
+	pre := memo.Head
+	vlo := alLen(pre)
+	nel := alWrap((cn - alLen(memo.Tail)))
+	req := alAt(rr, 2)
+	if (!((!(req == nil)) &&
+		(cn <= 256) &&
+		(vlo <= nel) &&
+		alTruthy(stringEqAt(chunk, nel, memo.Tail)) &&
+		alTruthy(stringEqAt(chunk, 0, pre)))) {
+		return nil
+	} else if ((cn == alLen(w)) && (commonPrefixLen(chunk, w, vlo, nel) == nel)) {
+		return rr
+	} else if alTruthy(noCtlLoop(chunk, vlo, nel)) {
+		return deltaResult(chunk, rr, alGet(req, alSym(":headers")), alAt(rr, 1), vlo, nel, memo)
+	} else {
+		return nil
+	}
+}
+
+// The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
+// the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
+// field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
+// request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
+// local
+func deltaTcpRequest(chunk string, w string, rr TcpReq, p int64) *TcpReq {
+	cn := alLen(chunk)
+	wn := alLen(w)
+	s := commonSuffixLen(
+		w,
+		wn,
+		chunk,
+		cn,
+		0,
+		alWrap((func() any { if (cn < wn) { return cn }; return wn }() - p)),
+	)
+	rlEnd := stringFind(w, "\r\n", 0)
+	pos := fieldLineStart(w, alWrap((rlEnd + 2)), p)
+	eol := bytesFindByte(w, pos, 13)
+	colon := func() any { if (eol > pos) { return bytesFindByteIn(w, pos, eol, 58) }; return -1 }()
+	nel := alWrap((eol + alWrap((cn - wn))))
+	if (!((cn <= 256) &&
+		(rlEnd >= 0) &&
+		(colon > pos) &&
+		(colon < p) &&
+		(alWrap((wn - s)) <= eol) &&
+		alTruthy(noCtlLoop(chunk, alWrap((colon + 1)), nel)))) {
+		return nil
+	} else {
+		k := deltaFieldName(chunk, pos, colon, alAt(rr, 1))
+		if (k == nil) {
+			return nil
+		} else {
+			return deltaFieldResult(chunk, w, rr, k, colon, eol, nel)
+		}
+	}
+}
+
+// The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
+// parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
+// changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
+// max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
+// false) is nil, so a caller that skips that check still falls back to the full parse.
+func repeatHttpRequest(chunk string, w string, rr TcpReq) *TcpReq {
+	if (!(alTruthy(alAt(rr, 5)))) {
+		return nil
+	} else {
+		memo := alAt(rr, 6)
+		mr := func() any { if (memo == nil) { return nil }; return memoDeltaRequest(chunk, w, rr, memo) }()
+		if (!(mr == nil)) {
+			return mr
+		} else if alEqual(chunk, w) {
+			return rr
+		} else {
+			cn := alLen(chunk)
+			wn := alLen(w)
+			return deltaTcpRequest(
+				chunk,
+				w,
+				rr,
+				commonPrefixLen(chunk, w, 0, func() any { if (cn < wn) { return cn }; return wn }()),
+			)
 		}
 	}
 }
 
 // A placeholder previous result for a connection's first request: no template request.
 func noPrevReq() TcpReq {
-	return []any{alSym("none"), "", nil, "", 0, nil}
+	return []any{alSym("none"), "", nil, "", 0, nil, nil}
 }
 
 // read-http-request with the connection limits passed directly (no record to check per request) and prev, the

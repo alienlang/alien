@@ -3841,7 +3841,6 @@ function xaAirOptLDpPureSt(st, nogcNotcP) {
 }
 
 /** True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate. */
-// local
 function xaAirOptLDpI64OpP(opnd, valtbl) {
   const tg = xaAirVOpTag(opnd);
   if (al_eq(tg, sym("imm-i"))) {

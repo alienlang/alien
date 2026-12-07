@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 130 fns, 12 structs | 43 effectful]
-# effects: spawn=6
+# [Alien pure view (python) | 136 fns, 12 structs | 48 effectful]
+# effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -46,7 +46,11 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h3
 
-# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+
+import acr_net as net
+
+import acr_supervisor as sup
 
 import acr_quic as q
 
@@ -340,6 +344,12 @@ class AcrH3__H3Stop:
     tag: int
 
 @dataclass(frozen=True)
+class AcrH3__H3StopDeadline:
+    reply: Pid[AcrH3__H3Ack]
+    tag: int
+    dl_ns: int
+
+@dataclass(frozen=True)
 class AcrH3__H3GoawaySeen:
     id: int
 
@@ -401,7 +411,7 @@ class AcrH3__H3Charge:
     tag: int
     n: int
 
-AcrH3__H3Ctl = AcrH3__H3Stop | AcrH3__H3GoawaySeen | AcrH3__H3PeerSettings | AcrH3__H3QpackEncBytes | AcrH3__H3QpackDecBytes | AcrH3__H3QpackEncReq | AcrH3__H3QpackDecReq | AcrH3__H3QpackCancel | AcrH3__H3QpackStats | AcrH3__H3Query | AcrH3__H3Polling | AcrH3__H3Claim | AcrH3__H3Charge
+AcrH3__H3Ctl = AcrH3__H3Stop | AcrH3__H3StopDeadline | AcrH3__H3GoawaySeen | AcrH3__H3PeerSettings | AcrH3__H3QpackEncBytes | AcrH3__H3QpackDecBytes | AcrH3__H3QpackEncReq | AcrH3__H3QpackDecReq | AcrH3__H3QpackCancel | AcrH3__H3QpackStats | AcrH3__H3Query | AcrH3__H3Polling | AcrH3__H3Claim | AcrH3__H3Charge
 
 # Replies to H3Ctl RPCs.
 @dataclass(frozen=True)
@@ -1987,6 +1997,17 @@ def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], Acr
             acr_h3__conn_drain(c, active, al_wrap((sys_time_ns() + 5000000000)), bud)
             send(reply, AcrH3__H3Ok(rtag, goaway))
             return sym("stopped")
+        elif isinstance(__xar_m, AcrH3__H3StopDeadline):
+            reply = __xar_m.reply
+            rtag = __xar_m.tag
+            dl_ns = __xar_m.dl_ns
+            goaway = (0 if (max_bidi < 0) else al_wrap((max_bidi + 4)))
+            rem = al_wrap((dl_ns - net.acr_monotonic_ns()))
+            span = (0 if (rem <= 0) else (rem if (rem < 5000000000) else 5000000000))
+            q.quic_stream_send(c, ctl_sid, acr_h3__h3_encode_frame(AcrH3__H3Goaway(goaway)), None)
+            acr_h3__conn_drain(c, active, al_wrap((sys_time_ns() + span)), bud)
+            send(reply, AcrH3__H3Ok(rtag, goaway))
+            return sym("stopped")
         elif isinstance(__xar_m, AcrH3__H3GoawaySeen):
             return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, qctx)
         else:
@@ -2017,6 +2038,42 @@ def acr_h3__send_stops(ps: list[Pid[AcrH3__H3Ctl]], tag: int) -> bool:
         send(head(ps), AcrH3__H3Stop(self(), tag))
         return acr_h3__send_stops(tail(ps), tag)
 
+# Ask every connection actor to shut down within dl-ns, all at once.
+# local
+# !caps: !actors
+def acr_h3__send_stops_dl(ps: list[Pid[AcrH3__H3Ctl]], tag: int, dl_ns: int) -> bool:
+    if (ps is None):
+        return True
+    else:
+        send(head(ps), AcrH3__H3StopDeadline(self(), tag, dl_ns))
+        return acr_h3__send_stops_dl(tail(ps), tag, dl_ns)
+
+# Run live acr_quic's 60 s quic-listener-close inside a spawned bounded-wait helper clipped to dl-ns.
+# Kills the wait helper on timeout and returns nil so callers report ShutdownDeadlineExpired.
+# local
+# !caps: (!io !actors)
+def acr_h3__close_quic_listener_bounded(l: q.Quiclistener, dl_ns: int) -> bool:
+    tag = net.acr_monotonic_ns()
+    me: Pid[AcrH3__H3Ack] = self()
+    helper = spawn(
+        (lambda : (
+            lambda ok:
+                (send(me, AcrH3__H3Ok(tag, (1 if al_truthy(ok) else 0))), ok)[-1]
+        )(q.quic_listener_close(l))),
+        None
+    )
+    rem_ms = al_wrap((al_wrap((dl_ns - net.acr_monotonic_ns())) // 1000000))
+    wait_ms = (rem_ms if (rem_ms > 0) else 0)
+    __xar_msg = recv_timeout(wait_ms)  # recv-match
+    if __xar_msg is None:
+        sup.exit_actor(helper, sym("kill"))
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrH3__H3Ok(tg, v) if al_num_eq(tg, tag):
+                return al_bool(al_num_eq(v, 1))
+
 # Wait (bounded by deadline) until every connection actor acknowledged or exited.
 # local
 # !caps: (!io !actors)
@@ -2035,6 +2092,37 @@ def acr_h3__await_stops(ps: list[Pid[AcrH3__H3Ctl]], tag: int, deadline: int) ->
                     return acr_h3__await_stops(acr_h3__remove_pid(ps, p, None), tag, deadline)
                 case AcrH3__H3Ok(tg, _) if al_num_eq(tg, tag):
                     return acr_h3__await_stops(ps, tag, deadline)
+
+# Force-kill surviving H3 connection actors after deadline expiry so none are orphaned.
+# local
+# !caps: !actors
+def acr_h3__kill_h3_conns(ps: list[Pid[AcrH3__H3Ctl]]) -> bool:
+    if (ps is None):
+        return None
+    else:
+        sup.exit_actor(head(ps), sym("kill"))
+        return acr_h3__kill_h3_conns(tail(ps))
+
+# Wait (bounded by deadline) until every connection actor exits; kills survivors on expiry.
+# local
+# !caps: (!io !actors)
+def acr_h3__await_stops_kill(ps: list[Pid[AcrH3__H3Ctl]], tag: int, deadline: int) -> bool:
+    left = al_wrap((al_wrap((deadline - sys_time_ns())) // 1000000))
+    if (ps is None):
+        return True
+    elif (left <= 0):
+        return acr_h3__kill_h3_conns(ps)
+    else:
+        __xar_msg = recv_timeout(left)  # recv-match
+        if __xar_msg is None:
+            return acr_h3__kill_h3_conns(ps)
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case [_xa_m0, p, _] if _xa_m0 == sym("down"):
+                    return acr_h3__await_stops_kill(acr_h3__remove_pid(ps, p, None), tag, deadline)
+                case AcrH3__H3Ok(tg, _) if al_num_eq(tg, tag):
+                    return acr_h3__await_stops_kill(ps, tag, deadline)
 
 # Remove a pid from a list.
 # local
@@ -2076,6 +2164,18 @@ def acr_h3__acceptor(l: q.Quiclistener, handler: Callable[[AcrH3__H3Request], Ac
             acr_h3__await_stops(conns, tag2, al_wrap((sys_time_ns() + 20000000000)))
             q.quic_listener_close(l)
             send(reply, AcrH3__H3Ok(rtag, al_len(conns)))
+            return sym("stopped")
+        elif isinstance(__xar_m, AcrH3__H3StopDeadline):
+            reply = __xar_m.reply
+            rtag = __xar_m.tag
+            dl_ns = __xar_m.dl_ns
+            tag2 = sys_time_ns()
+            rem = al_wrap((dl_ns - net.acr_monotonic_ns()))
+            cdl = al_wrap((sys_time_ns() + (rem if (rem > 0) else 0)))
+            acr_h3__send_stops_dl(conns, tag2, dl_ns)
+            conns_ok = acr_h3__await_stops_kill(conns, tag2, cdl)
+            q_ok = acr_h3__close_quic_listener_bounded(l, dl_ns)
+            send(reply, AcrH3__H3Ok(rtag, (1 if (al_truthy(conns_ok) and al_truthy(q_ok)) else 0)))
             return sym("stopped")
         else:
             return None
@@ -2127,6 +2227,29 @@ def acr_h3__acr_h3_stop(s: AcrH3__H3Server) -> bool:
         match __xar_m:
             case AcrH3__H3Ok(tg, _) if al_num_eq(tg, tag):
                 return True
+
+# Bounded deadline stop: bounds connection drain and quic-listener-close to monotonic dl-ns
+# with a 250 ms inner margin so the acceptor completes force-kill cleanup before the caller times out.
+# !caps: (!io !actors)
+def acr_h3__acr_h3_stop_deadline(s: AcrH3__H3Server, dl_ns: int) -> bool:
+    now = net.acr_monotonic_ns()
+    inner0 = al_wrap((dl_ns - 250000000))
+    inner_dl = (inner0 if (inner0 > now) else now)
+    tag = now
+    ap = acr_h3__h3server_pid(s)
+    me: Pid[AcrH3__H3Ack] = self()
+    rem_ms = al_wrap((al_wrap((dl_ns - now)) // 1000000))
+    wait_ms = (rem_ms if (rem_ms > 0) else 0)
+    send(ap, AcrH3__H3StopDeadline(me, tag, inner_dl))
+    __xar_msg = recv_timeout(wait_ms)  # recv-match
+    if __xar_msg is None:
+        sup.exit_actor(ap, sym("kill"))
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrH3__H3Ok(tg, v) if al_num_eq(tg, tag):
+                return al_bool(al_num_eq(v, 1))
 
 # Client helper actor: read server unidirectional streams, enforce critical stream uniqueness,
 # drive RFC 9204 QPACK dynamic table streams, and track GOAWAY until the QUIC connection closes.
@@ -2294,6 +2417,10 @@ def acr_h3__acr_h3_connect_qpack(host: str, port: int, cfg: q.Quicconfig, tmo: i
 # !caps: (!io !actors !fs-ro)
 def acr_h3__acr_h3_connect(host: str, port: int, cfg: q.Quicconfig, tmo: int) -> AcrH3__H3Client | None:
     return acr_h3__acr_h3_connect_qpack(host, port, cfg, tmo, 0, 0)
+
+# Return a copy of cl sending explicit RFC 9114 :authority (e.g. "host:port") on requests.
+def acr_h3__acr_h3_client_with_authority(cl: AcrH3__H3Client, authority: str) -> AcrH3__H3Client:
+    return acr_h3__h3client_with_host(cl, authority)
 
 # Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
 # !caps: (!io !actors)
