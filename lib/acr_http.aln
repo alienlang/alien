@@ -801,7 +801,7 @@
            ':keep-alive (and (has res ':keep-alive) (not (null (get res ':keep-alive))))
            ':ok (if (has res ':ok) (not (null (get res ':ok))) t))
       (let* ((s0 (if (has res ':status) (get res ':status) 200))
-             (status (if (and (numberp s0) (not (f64p s0))) (int s0) 200))
+             (status (if (fixnump s0) s0 200))
              (h0 (if (has res ':headers) (get res ':headers) nil))
              (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
              (b0 (if (has res ':body) (get res ':body) ""))
@@ -903,7 +903,7 @@
        (and ka (has resp ':keep-alive) (not (null (get resp ':keep-alive)))))
       (t
        (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
-              (status (if (and (numberp s0) (not (f64p s0))) (int s0) 200))
+              (status (if (fixnump s0) s0 200))
               (line (cond ((fx= status 200) "HTTP/1.1 200 OK\r\n")
                           ((fx= status 404) "HTTP/1.1 404 Not Found\r\n")
                           (t nil)))
@@ -957,7 +957,7 @@
   (def- (serve-fresh-keep-alive v) ((fd i64) (resp (map sym v)) (head-p bool) (wr-tmo i64) (cache WireCache))
                                    -> (? WireCache) !io
     (let* ((s0 (get resp ':status))
-           (status (cond ((fixnump s0) s0) ((and (numberp s0) (not (f64p s0))) (int s0)) (t 200)))
+           (status (if (fixnump s0) s0 200))
            (hdrs0 (get resp ':headers))
            (b0 (get resp ':body))
            (body0 (if (stringp b0) b0 ""))
@@ -1431,7 +1431,7 @@
                  ((and (has resp ':streamed) (not (null (get resp ':streamed)))) nil)
                  (t
                   (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
-                         (status (if (and (numberp s0) (not (f64p s0))) (int s0) 200))
+                         (status (if (fixnump s0) s0 200))
                          (h0 (if (has resp ':headers) (get resp ':headers) nil))
                          (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
                          (b0 (if (has resp ':body) (get resp ':body) ""))
