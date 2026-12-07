@@ -267,7 +267,7 @@
         (and ok (s/contains out "[PASS] live embed_f32") (s/contains out "[PASS] rt_vulkan_run_job EMBED")
              (s/contains out "[PASS] live OOB token id"))
         fails)
-      (p10-record s4 "SKIP" "live Vulkan GPU execution: no Vulkan 1.1 loader / ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)"))))
+      (p10-opt-skip s4 "live Vulkan GPU execution: no Vulkan 1.1 loader / ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)"))))
 
 ;; Pillar 2 entry: build the driver with the first compiler and run it.
 (def- p10-test-vulkan ((st any) (ccs (list str)) (tmp str)) -> any (!io !fs !fs-ro !exec !try)
