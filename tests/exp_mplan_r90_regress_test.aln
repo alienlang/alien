@@ -1,5 +1,6 @@
 ;;; Regression pins for short straight hops under a large turning radius (also with headings whole
-;;; revolutions apart) and for exact collision contacts, including subnormal geometry.
+;;; revolutions apart or a lateral offset below the unit-radius resolution) and for exact collision
+;;; contacts, including subnormal geometry.
 (import result :as r)
 (import exp.mplan_curves :as c)
 (import exp.mplan_rrt :as p)
@@ -78,6 +79,26 @@
       ((r/Err _) nil)
       ((r/Ok d) (and (f64= (at d 3) 4.0e-12) (equal (c/mplan-curve-replay cv) (r/Ok (fv 4.0e-12 0.0 0.0)))))))))
 
+;; A lateral offset of 1e-16 radii rounds away against the left turning circle but not the right one, so the first
+;; straight word is RSR: Dubins word 3 ahead, Reeds-Shepp word 3 (timeflip and reflection) when reversing.
+(def- side-hop? ((radius f64) (rs bool) (x f64)) -> bool
+  (let* ((a (fv 0.0 0.0 0.0)) (b (fv x (f64* 1.0e-16 radius) 0.0))
+         (q (if rs (c/mplan-rs-shortest a b radius) (c/mplan-dubins-shortest a b radius))))
+    (match q
+      ((r/Err _) nil)
+      ((r/Ok cv)
+       (match (c/mplan-curve-data cv)
+         ((r/Err _) nil)
+         ((r/Ok d)
+          (and (equal (at d 0) "RSR") (f64= (f64-vec-ref (at d 1) 0) 0.0) (f64= (f64-vec-ref (at d 1) 2) 0.0)
+               (f64= (at d 3) 4.0) (equal (c/mplan-curve-replay cv) (r/Ok (fv x 0.0 0.0))))))))))
+
+;; Dubins ahead and Reeds-Shepp behind at radii 1e12, 1e15 and 1e18.
+(def- side-hops ((i i64) (mask i64)) -> i64
+  (if (fx= i 6) mask
+    (let* ((radius (case (fxshr i 1) ((0) 1.0e12) ((1) 1.0e15) (else 1.0e18))) (rs (fx= (fxand i 1) 1)))
+      (side-hops (fx+ i 1) (if (side-hop? radius rs (if rs -4.0 4.0)) (fxor mask (fxshl 1 i)) mask)))))
+
 ;; One closed obstacle in a large free square; the segment result is nil when blocked.
 (def- clear-with ((o (r/Result p/MplanObstacle str)) (a f64-vec) (b f64-vec)) -> (? sym)
   (let ((d (len a)))
@@ -125,11 +146,12 @@
 
 ;; Report every pinned family without short circuiting on the first failure.
 (def main () -> str
-  (let* ((m (hops 0 0)) (tm (turn-hops 0 0)) (rv (reverse-hop?)) (u (unit-hop?)) (k (contacts))
+  (let* ((m (hops 0 0)) (tm (turn-hops 0 0)) (sm (side-hops 0 0)) (rv (reverse-hop?)) (u (unit-hop?)) (k (contacts))
          (sub (subnormal-contacts)) (sc (shortcut-detour))
          (want (vec 'blocked 'blocked 'blocked 'blocked 'blocked 'clear 'clear))
          (want-sub (vec 'blocked 'blocked 'clear 'clear)))
-    (cat "straight_mask=" (str m) " turn_mask=" (str tm) " reverse=" (str rv) " unit=" (str u) " contacts=" (str k)
+    (cat "straight_mask=" (str m) " turn_mask=" (str tm) " side_mask=" (str sm) " reverse=" (str rv) " unit=" (str u)
+      " contacts=" (str k)
       " subnormal=" (str sub) " shortcut_points=" (str sc)
-      (if (and (fx= m 255) (fx= tm 1073741823) rv u (equal k want) (equal sub want-sub) (fx= sc 3))
+      (if (and (fx= m 255) (fx= tm 1073741823) (fx= sm 63) rv u (equal k want) (equal sub want-sub) (fx= sc 3))
         " ALL_TESTS_PASSED" " REGRESSION_FAILED"))))
