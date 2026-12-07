@@ -84,6 +84,13 @@
        -2.400758277161838e+00 -3.223964580411365e-01 -7.784894002430293e-03
        3.754408661907416e+00 2.445134137142996e+00 3.224671290700398e-01 7.784695709041462e-03))
 
+  ;; Inline fdlibm degree-5 Remez exponential kernel for lo = 0.0 reusing already-computed r and t2 = r*r.
+  (defmacro exp-kern-0-t (tab r t2)
+    `(let* ((ek-p (horner-ip ,t2 (bytes-f64-at ,tab 32)
+                    (bytes-f64-at ,tab 24) (bytes-f64-at ,tab 16) (bytes-f64-at ,tab 8) (bytes-f64-at ,tab 0)))
+            (ek-c (f64- ,r (f64* ,t2 ek-p))))
+       (f64- 1.0 (f64- (f64- 0.0 (f64/ (f64* ,r ek-c) (f64- 2.0 ek-c))) ,r))))
+
   ;; Inline fdlibm degree-5 Remez exponential kernel reading constants from an already-loaded mc-tab.
   (defmacro exp-kern-t (tab hi lo)
     `(let* ((ek-r (f64- ,hi ,lo)) (ek-t2 (f64* ek-r ek-r))
@@ -220,11 +227,11 @@
 
   ;; Body-only inline fast-path exp for small |x| < 0.3465 (99.99%+ of Brownian path increments) with cold reduction call.
   (defmacro mc-exp-inline (x)
-    `(let* ((ex-x ,x) (ex-a (if (f64< ex-x 0.0) (f64- 0.0 ex-x) ex-x)))
+    `(let* ((ex-x ,x) (ex-x2 (f64* ex-x ex-x)))
        (cond
-         ((not (f64< ex-a 0.3465)) (mc-exp-reduced ex-x))
-         ((f64< ex-a 3.725290298461914e-09) (f64+ 1.0 ex-x))
-         (t (exp-kern-v ex-x 0.0)))))
+         ((not (f64< ex-x2 0.12006225)) (mc-exp-reduced ex-x))
+         ((f64< ex-x2 1.3877787807814457e-17) (f64+ 1.0 ex-x))
+         (t (let ((ex-t (mc-tab))) (exp-kern-0-t ex-t ex-x ex-x2))))))
 
   ;; Unboxed local fdlibm erfc near tail ratio using in-place Horner and table constants.
   (def- mc-erfc-near-ratio ((s f64)) -> f64
@@ -281,7 +288,33 @@
            (u (f64/ e pdf)))
       (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))
 
-  ;; Zero-spill frameless leaf Acklam + Halley refinement sharing one mc-tab across all polynomials (0 calls, 0 f64->int).
+  ;; Frameless leaf Halley refinement for central q in [0.02425, 0.25) with 1 branch per exponent step.
+  (def- mc-quantile-center-lo ((q f64) (x f64) (a f64)) -> f64
+    (if (not (f64< a 1.7677669529663689))
+      (mc-quantile-center-far q x a)
+      (let ((tab (mc-tab)) (t0 (f64* a 0.7071067811865476)))
+        (if (f64< a 1.0)
+          (let* ((e (f64- (f64* 0.5 (f64- 0.5 (f64+ (f64* t0 (erf-small-ratio-t tab (f64* t0 t0))) (f64- t0 0.5)))) q))
+                 (ax (f64* (f64* -0.5 a) a))
+                 (ex (if (f64> (f64* ax 1.4426950408889634) -0.5)
+                       (exp-kern-0-t tab ax (f64* ax ax))
+                       (f64* (exp-kern-t tab (f64+ ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5)))
+                 (u (f64/ e (f64* 0.3989422804014327 ex))))
+            (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5)))))
+          (let* ((e (if (f64< t0 0.84375)
+                      (f64- (f64* 0.5 (f64- 0.5 (f64+ (f64* t0 (erf-small-ratio-t tab (f64* t0 t0))) (f64- t0 0.5)))) q)
+                      (f64- (f64* 0.5 (f64- 0.15493708848953247 (erf-mid-ratio-t tab (f64- t0 1.0)))) q)))
+                 (ah (vhi-v a)) (al (f64- a ah))
+                 (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
+                 (eb (f64+ 1.0 (f64* b (f64+ 1.0 (f64* b (f64+ 0.5 (f64* b 0.16666666666666666)))))))
+                 (ax (f64* (f64* -0.5 ah) ah))
+                 (ex (if (f64> (f64* ax 1.4426950408889634) -1.5)
+                       (f64* (exp-kern-t tab (f64+ ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5)
+                       (f64* (exp-kern-t tab (f64- ax -1.38629436073824763298e+00) -3.81642985854117540004e-10) 0.25)))
+                 (u (f64/ e (f64* (f64* 0.3989422804014327 ex) eb))))
+            (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5)))))))))
+
+  ;; Zero-spill frameless leaf Acklam + Halley: q >= 0.25 (52.5% of calls) runs branch-free straight-line erf || exp.
   (def- mc-quantile-center ((q f64)) -> f64
     (let* ((tab (mc-tab)) (u0 (f64- q 0.5)) (r (f64* u0 u0))
            (x (f64/ (f64* (horner-ip r (bytes-f64-at tab 560)
@@ -291,35 +324,13 @@
                       (bytes-f64-at tab 592) (bytes-f64-at tab 584)
                       (bytes-f64-at tab 576) (bytes-f64-at tab 568) 1.0)))
            (a (f64- 0.0 x)))
-      (if (not (f64< a 1.7677669529663689))
-        (mc-quantile-center-far q x a)
+      (if (f64< q 0.25)
+        (mc-quantile-center-lo q x a)
         (let* ((t0 (f64* a 0.7071067811865476))
-               (e (cond
-                    ((not (f64< q 0.25))
-                     (f64- (f64* -0.5 (f64+ t0 (f64* t0 (erf-small-ratio-t tab (f64* t0 t0))))) u0))
-                    ((f64< t0 0.84375)
-                     (f64- (f64* 0.5 (f64- 0.5 (f64+ (f64* t0 (erf-small-ratio-t tab (f64* t0 t0))) (f64- t0 0.5)))) q))
-                    (t (f64- (f64* 0.5 (f64- 0.15493708848953247 (erf-mid-ratio-t tab (f64- t0 1.0)))) q))))
-               (pdf (if (f64< a 1.0)
-                      (let* ((ax (f64* (f64* -0.5 a) a)) (aa (f64- 0.0 ax))
-                             (ex (cond
-                                   ((not (f64< aa 0.3465))
-                                    (if (f64> (f64* ax 1.4426950408889634) -0.5)
-                                      (exp-kern-t tab ax 0.0)
-                                      (f64* (exp-kern-t tab (f64+ ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5)))
-                                   ((f64< aa 3.725290298461914e-09) (f64+ 1.0 ax))
-                                   (t (exp-kern-t tab ax 0.0)))))
-                        (f64* 0.3989422804014327 ex))
-                      (let* ((ah (vhi-v a)) (al (f64- a ah))
-                             (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
-                             (eb (f64+ 1.0 (f64* b (f64+ 1.0 (f64* b (f64+ 0.5 (f64* b 0.16666666666666666)))))))
-                             (ax (f64* (f64* -0.5 ah) ah))
-                             (ex (if (f64> (f64* ax 1.4426950408889634) -1.5)
-                                   (f64* (exp-kern-t tab (f64+ ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5)
-                                   (f64* (exp-kern-t tab (f64- ax (f64* -2.0 6.93147180369123816490e-01))
-                                                     (f64* -2.0 1.90821492927058770002e-10)) 0.25))))
-                        (f64* (f64* 0.3989422804014327 ex) eb))))
-               (u (f64/ e pdf)))
+               (e (f64- (f64* -0.5 (f64+ t0 (f64* t0 (erf-small-ratio-t tab (f64* t0 t0))))) u0))
+               (ax (f64* (f64* -0.5 a) a))
+               (ex (if (f64< (f64- 0.0 ax) 3.725290298461914e-09) (f64+ 1.0 ax) (exp-kern-0-t tab ax (f64* ax ax))))
+               (u (f64/ e (f64* 0.3989422804014327 ex))))
           (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))))
 
   ;; Unboxed local inverse standard normal CDF on (0, 1) (bit-identical to sobol/norm-inv-cdf, zero boxing).
@@ -333,25 +344,35 @@
   (def- mc-gray-bit ((n i64) (acc i64)) -> i64
     (if (fx= (fxand n 1) 1) (mc-gray-bit (fxshr n 1) (fx+ acc 1)) acc))
 
-  ;; Transposes Sobol directions [dim x 32] into [32 x dim] so per-path advance is contiguous unit-stride XOR.
-  (def- transpose-dirs ((dirs i64-vec) (out !i64-vec) (c i64) (j i64) (dim i64)) -> i64-vec
+  ;; Transposes Sobol directions [dim x 32] into signed i32-vec [32 x dim] for overflow-check-free XOR.
+  (def- transpose-dirs-i32 ((dirs i64-vec) (out !i32-vec) (c i64) (j i64) (dim i64)) -> i32-vec
     (cond
       ((fx>= c 32) out)
-      ((fx>= j dim) (transpose-dirs dirs out (fx+ c 1) 0 dim))
-      (t (transpose-dirs dirs (i64-vec-set out (fx+ (fx* c dim) j) (i64-vec-ref dirs (fx+ (fxshl j 5) c)))
-                         c (fx+ j 1) dim))))
+      ((fx>= j dim) (transpose-dirs-i32 dirs out (fx+ c 1) 0 dim))
+      (t (let* ((v (i64-vec-ref dirs (fx+ (fxshl j 5) c)))
+                (vs (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+           (transpose-dirs-i32 dirs (i32-vec-set out (fx+ (fx* c dim) j) vs) c (fx+ j 1) dim)))))
 
-  ;; Advances validated Sobol state st in place using contiguous transposed directions (unit-stride SIMD XOR).
-  (def- mc-sobol-advance-t ((x !i64-vec) (dirst i64-vec) (base i64) (j i64) (dim i64)) -> !i64-vec
-    (if (fx>= j dim) x
-      (let ((v (fxxor (i64-vec-ref x j) (i64-vec-ref dirst (fx+ base j)))))
-        (mc-sobol-advance-t (i64-vec-set x j v) dirst base (fx+ j 1) dim))))
+  ;; Converts an unsigned [0, 2^32) Sobol state vector into biased signed i32-vec (st - 2^31) for branchless folding.
+  (def- init-st-i32 ((raw i64-vec) (out !i32-vec) (j i64) (dim i64)) -> !i32-vec
+    (if (fx>= j dim) out
+      (init-st-i32 raw (i32-vec-set out j (fx- (i64-vec-ref raw j) 2147483648)) (fx+ j 1) dim)))
 
-  ;; Advances validated internal Sobol state st in place for direction c without per-path validation overhead.
-  (def- mc-sobol-advance ((x !i64-vec) (dirs i64-vec) (c i64) (j i64) (dim i64)) -> !i64-vec
+  ;; Advances biased signed i32 Sobol state st in place using contiguous transposed i32 directions (zero i64 overflow checks).
+  (def- mc-sobol-advance-i32 ((x !i32-vec) (dirst i32-vec) (base i64) (j i64) (dim i64)) -> !i32-vec
     (if (fx>= j dim) x
-      (mc-sobol-advance (i64-vec-set x j (fxxor (i64-vec-ref x j) (i64-vec-ref dirs (fx+ (fxshl j 5) c))))
-                        dirs c (fx+ j 1) dim)))
+      (let ((v (fxxor (i32-vec-ref x j) (i32-vec-ref dirst (fx+ base j)))))
+        (mc-sobol-advance-i32 (i32-vec-set x j v) dirst base (fx+ j 1) dim))))
+
+  ;; Pre-offsets bridge index triples into i64-vec [n+1+l, n+j, n+1+k] so ws[n] = 0.0 makes bridge steps branchless with #505 BCE.
+  (def- build-bridge-off ((ints i64-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) out
+      (let* ((i3 (fx* i 3))
+             (l (i64-vec-ref ints i3)) (j (i64-vec-ref ints (fx+ i3 1))) (k (i64-vec-ref ints (fx+ i3 2)))
+             (n1 (fx+ n 1))
+             ((o1 !i64-vec) (i64-vec-set out i3 (fx+ n1 l)))
+             ((o2 !i64-vec) (i64-vec-set o1 (fx+ i3 1) (fx+ n j))))
+        (build-bridge-off ints (i64-vec-set o2 (fx+ i3 2) (fx+ n1 k)) (fx+ i 1) n))))
 
   ;; Largest accepted path count (2^25, also Alien's packed-vector cap).
   (def qmc-max-paths () -> i64
@@ -415,14 +436,19 @@
   (def- half-cell ((n i64) (m i64) (p i64)) -> i64
     (if (fx>= p n) (fxshl 1 (fx- 31 m)) (half-cell n (fx+ m 1) (fx* 2 p))))
 
-  ;; Sums European payoffs for Sobol indices idx..end-1 starting from the integer state x of index idx (zero alloc).
+  ;; Sums European payoffs for Sobol indices idx..end-1 with branchless symmetry folding and inline even-index gray bit.
   (def- euro-loop ((dirs i64-vec) (call bool) (anti bool) (s f64) (k f64) (m f64) (v f64) (half i64) (x i64) (idx i64) (end i64)
                    (sum f64) (sq f64)) -> (pair f64 f64)
     (if (fx>= idx end) (cons sum sq)
-      (let* ((z (mc-norm-inv-cdf (f64* (f64 (fx+ x half)) 2.3283064365386963e-10)))
+      (let* ((d (fx- (fx+ x half) 2147483648))
+             (mk (fxshr (fx- 0 d) 60))
+             (q (f64* (f64 (fx+ 2147483648 (fx- (fxxor d mk) mk))) 2.3283064365386963e-10))
+             (z0 (if (f64< q 0.02425) (mc-quantile-tail q) (mc-quantile-center q)))
+             (z (f64* z0 (f64 (fx+ 1 (fxshl mk 1)))))
              (p1 (pay-m call (f64* s (mc-exp (f64+ m (f64* v z)))) k))
              (val (if anti (f64* 0.5 (f64+ p1 (pay-m call (f64* s (mc-exp (f64- m (f64* v z)))) k))) p1))
-             (nx (fxxor x (i64-vec-ref dirs (mc-gray-bit idx 0)))))
+             (gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1)))
+             (nx (fxxor x (i64-vec-ref dirs gb))))
         (euro-loop dirs call anti s k m v half nx (fx+ idx 1) end (f64+ sum val) (f64+ sq (f64* val val))))))
 
   ;; European price by Sobol QMC with exact lognormal terminal sampling (T = 0 gives the intrinsic value).
@@ -488,111 +514,114 @@
   ;; Asian: n-dimensional Sobol points, bridge construction, arithmetic average of the n monitored prices
   ;; ---------------------------------------------------------------------------------------------------------------
 
-  ;; Per-call constants with direct ints/reals and transposed direction handles for unit-stride SIMD XOR.
+  ;; Per-call constants with pre-offset i64 bridge indices (#505 multi-affine BCE) and transposed signed i32 Sobol directions.
   (struct AsianCtx (call bool) (anti bool) (geo bool) (n i64) (s f64) (k f64) (mdt f64) (vdt f64) (half i64)
-    (dirs i64-vec) (dirst i64-vec) (bints i64-vec) (breals f64-vec))
+    (dirs i64-vec) (dirst i32-vec) (boff i64-vec) (breals f64-vec))
 
-  ;; Pure 6-GPR + 2-XMM Phase A: fills ws[0..n-1] with centred Sobol normal draws, then launches bridge + path leaves.
-  (def- asian-normals-leaf ((st !i64-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (j i64) (sum f64) (sq f64))
+  ;; Phase A: fills ws[0..n-1] via branchless Sobol symmetry folding, then launches bridge + path leaves directly.
+  (def- asian-normals-leaf ((st !i32-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (j i64) (sum f64) (sq f64))
       -> (pair f64 f64)
     (let ((n (asianctx-n cx)))
       (if (fx>= j n)
-        (let* ((bints (asianctx-bints cx)) (breals (asianctx-breals cx))
+        (let* ((boff (asianctx-boff cx)) (breals (asianctx-breals cx))
                (w0 (f64* (f64-vec-ref breals 2) (f64-vec-ref ws 0)))
-               ((ws1 !f64-vec) (f64-vec-set ws (fx+ n (i64-vec-ref bints 0)) w0))
-               ((ws2 !f64-vec) (asian-bridge-leaf ws1 bints breals 1 n)))
+               ((ws1 !f64-vec) (f64-vec-set ws (i64-vec-ref boff 0) w0))
+               ((ws2 !f64-vec) (asian-bridge-leaf ws1 boff breals 1 n)))
           (cond
             ((asianctx-geo cx) (asian-geo st ws2 cx idx end 0 sum sq 0.0 0.0 0.0 0.0 0.0))
             ((asianctx-anti cx) (asian-path-anti st ws2 cx idx end 0 sum sq (asianctx-s cx) (asianctx-s cx) 0.0 0.0 0.0))
-            (t (let* (((ws3 !f64-vec) (asian-plain-leaf ws2 n (fx+ n n) (asianctx-mdt cx) (asianctx-vdt cx) (asianctx-s cx) 0.0 0.0))
+            (t (let* (((ws3 !f64-vec) (asian-plain-leaf ws2 (mc-tab) (fx+ n 1) (fx+ (fx+ n n) 1)
+                                        (asianctx-mdt cx) (asianctx-vdt cx) (asianctx-s cx) 0.0 0.0))
                       (ax (f64-vec-ref ws3 0))
                       (val (pay-m (asianctx-call cx) (f64/ ax (f64 n)) (asianctx-k cx)))
                       (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
                  (if (fx>= nidx end) (cons nsum nsq)
-                   (asian-normals-leaf (mc-sobol-advance-t st (asianctx-dirst cx) (fx* (mc-gray-bit idx 0) n) 0 n)
-                                       ws3 cx nidx end 0 nsum nsq))))))
-        (let* ((p (f64* (f64 (fx+ (i64-vec-ref st j) (asianctx-half cx))) 2.3283064365386963e-10))
-               (z (if (not (f64> p 0.5))
-                    (if (f64< p 0.02425) (mc-quantile-tail p) (mc-quantile-center p))
-                    (let ((q (f64- 1.0 p)))
-                      (f64- 0.0 (if (f64< q 0.02425) (mc-quantile-tail q) (mc-quantile-center q)))))))
+                   (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
+                     (asian-normals-leaf (mc-sobol-advance-i32 st (asianctx-dirst cx) (fx* gb n) 0 n)
+                                         ws3 cx nidx end 0 nsum nsq)))))))
+        (let* ((d (fx+ (i32-vec-ref st j) (asianctx-half cx)))
+               (mk (fxshr (fx- 0 d) 60))
+               (q (f64* (f64 (fx+ 2147483648 (fx- (fxxor d mk) mk))) 2.3283064365386963e-10))
+               (z0 (if (f64< q 0.02425) (mc-quantile-tail q) (mc-quantile-center q)))
+               (z (f64* z0 (f64 (fx+ 1 (fxshl mk 1))))))
           (asian-normals-leaf st (f64-vec-set ws j z) cx idx end (fx+ j 1) sum sq)))))
 
-  ;; Pure 5-GPR Phase B leaf: step 0 peeled, multi-affine 3*i enables full loop-BCE on ints and reals.
-  (def- asian-bridge-leaf ((ws !f64-vec) (ints i64-vec) (reals f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; Branchless 5-GPR Phase B leaf: pre-offset i64 indices with ws[n] = 0.0 enable #505 multi-affine BCE with zero j = 0 branches.
+  (def- asian-bridge-leaf ((ws !f64-vec) (boff i64-vec) (reals f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) ws
       (let* ((i3 (fx* i 3))
-             (l (i64-vec-ref ints i3)) (j (i64-vec-ref ints (fx+ i3 1))) (k (i64-vec-ref ints (fx+ i3 2)))
+             (dl (i64-vec-ref boff i3)) (lj (i64-vec-ref boff (fx+ i3 1))) (rk (i64-vec-ref boff (fx+ i3 2)))
              (zi (f64* (f64-vec-ref reals (fx+ i3 2)) (f64-vec-ref ws i)))
-             (w (if (fx= j 0)
-                  (f64+ (f64* (f64-vec-ref reals (fx+ i3 1)) (f64-vec-ref ws (fx+ n k))) zi)
-                  (f64+ (f64+ (f64* (f64-vec-ref reals i3) (f64-vec-ref ws (fx+ n (fx- j 1))))
-                              (f64* (f64-vec-ref reals (fx+ i3 1)) (f64-vec-ref ws (fx+ n k)))) zi))))
-        (asian-bridge-leaf (f64-vec-set ws (fx+ n l) w) ints reals (fx+ i 1) n))))
+             (w (f64+ (f64+ (f64* (f64-vec-ref reals i3) (f64-vec-ref ws lj))
+                            (f64* (f64-vec-ref reals (fx+ i3 1)) (f64-vec-ref ws rk))) zi)))
+        (asian-bridge-leaf (f64-vec-set ws dl w) boff reals (fx+ i 1) n))))
 
   ;; Cold fallback for asian-plain-leaf when |dx| >= 0.3465 (tail-called so hot loop stays branchless and frameless).
-  (def- asian-plain-cold ((ws !f64-vec) (p i64) (end i64) (mdt f64) (vdt f64) (x f64) (ax f64) (wprev f64)) -> !f64-vec
+  (def- asian-plain-cold ((ws !f64-vec) (tab str) (p i64) (end i64) (mdt f64) (vdt f64) (x f64) (ax f64) (wprev f64)) -> !f64-vec
     (if (fx>= p end) (f64-vec-set ws 0 ax)
       (let* ((w (f64-vec-ref ws p))
-             (nx (f64* x (mc-exp (f64+ mdt (f64* vdt (f64- w wprev)))))))
-        (asian-plain-leaf ws (fx+ p 1) end mdt vdt nx (f64+ ax nx) w))))
+             (nx (f64* x (mc-exp (f64+ (f64* (f64- w wprev) vdt) mdt)))))
+        (asian-plain-leaf ws tab (fx+ p 1) end mdt vdt nx (f64+ ax nx) w))))
 
-  ;; Zero-spill frameless leaf (3 GPRs + 5 XMMs) using branchless dx^2 < 0.3465^2 (kills 3.15M sign branch misses).
-  (def- asian-plain-leaf ((ws !f64-vec) (p i64) (end i64) (mdt f64) (vdt f64) (x f64) (ax f64) (wprev f64)) -> !f64-vec
+  ;; Zero-spill frameless leaf (4 GPRs + 5 XMMs) with hoisted tab, reused dx2, and in-place operand ordering.
+  (def- asian-plain-leaf ((ws !f64-vec) (tab str) (p i64) (end i64) (mdt f64) (vdt f64) (x f64) (ax f64) (wprev f64)) -> !f64-vec
     (if (fx>= p end) (f64-vec-set ws 0 ax)
       (let* ((w (f64-vec-ref ws p))
-             (dx (f64+ mdt (f64* vdt (f64- w wprev))))
+             (dx (f64+ (f64* (f64- w wprev) vdt) mdt))
              (dx2 (f64* dx dx)))
         (if (not (f64< dx2 0.12006225))
-          (asian-plain-cold ws p end mdt vdt x ax wprev)
-          (let* ((ex (if (f64< dx2 1.3877787807814457e-17) (f64+ 1.0 dx) (exp-kern-v dx 0.0)))
+          (asian-plain-cold ws tab p end mdt vdt x ax wprev)
+          (let* ((ex (if (f64< dx2 1.3877787807814457e-17) (f64+ 1.0 dx) (exp-kern-0-t tab dx dx2)))
                  (nx (f64* x ex)))
-            (asian-plain-leaf ws (fx+ p 1) end mdt vdt nx (f64+ ax nx) w))))))
+            (asian-plain-leaf ws tab (fx+ p 1) end mdt vdt nx (f64+ ax nx) w))))))
 
   ;; Phase C (antithetic arithmetic): walks the n dates with inline fast-path exp for both x and mirrored y.
-  (def- asian-path-anti ((st !i64-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (j i64)
+  (def- asian-path-anti ((st !i32-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (j i64)
                          (sum f64) (sq f64) (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> (pair f64 f64)
     (let ((n (asianctx-n cx)))
-      (if (fx< j n)
-        (let* ((w (f64-vec-ref ws (fx+ n j)))
-               (dw (f64* (asianctx-vdt cx) (f64- w wprev)))
-               (mdt (asianctx-mdt cx))
-               (nx (f64* x (mc-exp-inline (f64+ mdt dw))))
-               (ny (f64* y (mc-exp-inline (f64- mdt dw)))))
-          (asian-path-anti st ws cx idx end (fx+ j 1) sum sq nx ny (f64+ ax nx) (f64+ ay ny) w))
+      (if (fx>= j n)
         (let* ((nf (f64 n)) (k (asianctx-k cx)) (call (asianctx-call cx))
                (p1 (pay-m call (f64/ ax nf) k))
                (val (f64* 0.5 (f64+ p1 (pay-m call (f64/ ay nf) k))))
                (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
           (if (fx>= nidx end) (cons nsum nsq)
-            (asian-normals-leaf (mc-sobol-advance-t st (asianctx-dirst cx) (fx* (mc-gray-bit idx 0) n) 0 n)
-                                ws cx nidx end 0 nsum nsq))))))
+            (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
+              (asian-normals-leaf (mc-sobol-advance-i32 st (asianctx-dirst cx) (fx* gb n) 0 n)
+                                  ws cx nidx end 0 nsum nsq))))
+        (let* ((w (f64-vec-ref ws (fx+ (fx+ n 1) j)))
+               (dw (f64* (f64- w wprev) (asianctx-vdt cx)))
+               (mdt (asianctx-mdt cx))
+               (nx (f64* x (mc-exp-inline (f64+ mdt dw))))
+               (ny (f64* y (mc-exp-inline (f64- mdt dw)))))
+          (asian-path-anti st ws cx idx end (fx+ j 1) sum sq nx ny (f64+ ax nx) (f64+ ay ny) w)))))
 
   ;; Phase C for geometric averaging: x and y are cumulative log returns and ax, ay their sums (zero alloc).
-  (def- asian-geo ((st !i64-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (j i64)
+  (def- asian-geo ((st !i32-vec) (ws !f64-vec) (cx AsianCtx) (idx i64) (end i64) (j i64)
                    (sum f64) (sq f64) (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> (pair f64 f64)
     (let ((n (asianctx-n cx)))
-      (if (fx< j n)
-        (let* ((w (f64-vec-ref ws (fx+ n j)))
-               (dw (f64* (asianctx-vdt cx) (f64- w wprev)))
-               (mdt (asianctx-mdt cx))
-               (nx (f64+ x (f64+ mdt dw)))
-               (ny (f64+ y (f64- mdt dw))))
-          (asian-geo st ws cx idx end (fx+ j 1) sum sq nx ny (f64+ ax nx) (f64+ ay ny) w))
+      (if (fx>= j n)
         (let* ((nf (f64 n)) (k (asianctx-k cx)) (s0 (asianctx-s cx)) (call (asianctx-call cx))
                (p1 (pay-m call (f64* s0 (mc-exp (f64/ ax nf))) k))
                (val (if (asianctx-anti cx) (f64* 0.5 (f64+ p1 (pay-m call (f64* s0 (mc-exp (f64/ ay nf))) k))) p1))
                (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
           (if (fx>= nidx end) (cons nsum nsq)
-            (asian-normals-leaf (mc-sobol-advance-t st (asianctx-dirst cx) (fx* (mc-gray-bit idx 0) n) 0 n)
-                                ws cx nidx end 0 nsum nsq))))))
+            (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
+              (asian-normals-leaf (mc-sobol-advance-i32 st (asianctx-dirst cx) (fx* gb n) 0 n)
+                                  ws cx nidx end 0 nsum nsq))))
+        (let* ((w (f64-vec-ref ws (fx+ (fx+ n 1) j)))
+               (dw (f64* (f64- w wprev) (asianctx-vdt cx)))
+               (mdt (asianctx-mdt cx))
+               (nx (f64+ x (f64+ mdt dw)))
+               (ny (f64+ y (f64- mdt dw))))
+          (asian-geo st ws cx idx end (fx+ j 1) sum sq nx ny (f64+ ax nx) (f64+ ay ny) w)))))
 
-  ;; Prices paths [a, b) of the Asian: jumps to Sobol index a and runs the leaf phases per path.
+  ;; Prices paths [a, b) of the Asian: jumps to Sobol index a, converts to biased i32 state, and runs fused leaf phases.
   (def- asian-slice ((cx AsianCtx) (a i64) (b i64)) -> (pair f64 f64)
     (let ((n (asianctx-n cx)))
       (if (fx>= a b) (cons 0.0 0.0)
-        (asian-normals-leaf (sb/sobol-state-at (asianctx-dirs cx) n a (i64-vec-make n 0)) (f64-vec-make (fx* 2 n) 0.0)
-          cx a b 0 0.0 0.0))))
+        (let* ((raw (sb/sobol-state-at (asianctx-dirs cx) n a (i64-vec-make n 0)))
+               ((st !i32-vec) (init-st-i32 raw (i32-vec-make n 0) 0 n)))
+          (asian-normals-leaf st (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) cx a b 0 0.0 0.0)))))
 
   ;; Fixed-strike Asian price (arithmetic or geometric average) by Sobol QMC: `steps` equally spaced monitoring dates
   ;; up to T (the average excludes S0), Brownian-bridge construction, optional antithetic mirror; steps in [1, 21].
@@ -607,10 +636,11 @@
               (match (bridge-plan steps)
                 ((res/Ok plan)
                  (let* ((dt (f64/ tau (f64 steps)))
-                        (dirst (transpose-dirs dirs (i64-vec-make (fx* 32 steps) 0) 0 0 steps))
+                        (dirst (transpose-dirs-i32 dirs (i32-vec-make (fx* 32 steps) 0) 0 0 steps))
+                        (boff (build-bridge-off (bridge-ints plan) (i64-vec-make (fx* 3 steps) 0) 0 steps))
                         (cx (make-asianctx (eq kind 'call) antithetic (eq avg 'geometric) steps s k
                               (f64* (f64- (f64- r q) (f64* 0.5 (f64* sigma sigma))) dt) (f64* sigma (f64sqrt dt))
-                              (half-cell paths 0 1) dirs dirst (bridge-ints plan) (bridge-reals plan))))
+                              (half-cell paths 0 1) dirs dirst boff (bridge-reals plan))))
                    (finish (run-slices paths (lambda ((a i64) (b i64)) -> (pair f64 f64) (asian-slice cx a b)))
                      paths (mc-exp (f64- 0.0 (f64* r tau))))))
                 ((res/Err m) (res/Err m))))
@@ -621,53 +651,58 @@
   ;; ---------------------------------------------------------------------------------------------------------------
 
   ;; Per-call constants: lower Cholesky factor (row-major d x d), per-asset drifts m_i = (r - q_i - sigma_i^2/2) T,
-  ;; deviations v_i = sigma_i sqrt(T), spots and weights.
+  ;; deviations v_i = sigma_i sqrt(T), spots, weights, and transposed signed i32 Sobol directions.
   (struct BasketCtx (call bool) (anti bool) (d i64) (k f64) (chol f64-vec) (ms f64-vec) (vs f64-vec) (spots f64-vec)
-                    (weights f64-vec) (half i64) (dirs i64-vec))
+                    (weights f64-vec) (half i64) (dirs i64-vec) (dirst i32-vec))
 
-  ;; Phase A of one basket path: ws[j] = mc-norm-inv-cdf(u_j) for the d coordinates of the current Sobol point.
-  (def- basket-path ((st !i64-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (j i64) (sum f64) (sq f64)) -> (pair f64 f64)
+  ;; Phase A of one basket path: fills ws[0..d-1] via branchless Sobol symmetry folding, then runs Cholesky correlation.
+  (def- basket-path ((st !i32-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (j i64) (sum f64) (sq f64)) -> (pair f64 f64)
     (let ((d (basketctx-d cx)))
-      (if (fx< j d)
-        (let ((z (mc-norm-inv-cdf (f64* (f64 (fx+ (i64-vec-ref st j) (basketctx-half cx))) 2.3283064365386963e-10))))
-          (basket-path st (f64-vec-set ws j z) cx idx end (fx+ j 1) sum sq))
-        (basket-corr st ws cx idx end 0 0 sum sq 0.0))))
+      (if (fx>= j d)
+        (basket-assets st (basket-corr-leaf (basketctx-chol cx) ws 0 0 d 0 0.0) cx idx end 0 sum sq 0.0 0.0)
+        (let* ((dv (fx+ (i32-vec-ref st j) (basketctx-half cx)))
+               (mk (fxshr (fx- 0 dv) 60))
+               (q (f64* (f64 (fx+ 2147483648 (fx- (fxxor dv mk) mk))) 2.3283064365386963e-10))
+               (z0 (if (f64< q 0.02425) (mc-quantile-tail q) (mc-quantile-center q)))
+               (z (f64* z0 (f64 (fx+ 1 (fxshl mk 1))))))
+          (basket-path st (f64-vec-set ws j z) cx idx end (fx+ j 1) sum sq)))))
 
-  ;; Phase B: ws[d + i] = sum_{j <= i} L_ij z_j, accumulated in ascending j for each row i.
-  (def- basket-corr ((st !i64-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (i i64) (j i64)
-                     (sum f64) (sq f64) (acc f64)) -> (pair f64 f64)
-    (let ((d (basketctx-d cx)))
-      (cond
-        ((fx>= i d) (basket-assets st ws cx idx end 0 sum sq 0.0 0.0))
-        ((fx> j i) (basket-corr st (f64-vec-set ws (fx+ d i) acc) cx idx end (fx+ i 1) 0 sum sq 0.0))
-        (t (let ((acc2 (f64+ acc (f64* (f64-vec-ref (basketctx-chol cx) (fx+ (fx* i d) j)) (f64-vec-ref ws j)))))
-             (basket-corr st ws cx idx end i (fx+ j 1) sum sq acc2))))))
+  ;; Single-loop Phase B leaf: ws[d + i] = sum_{j <= i} L_ij z_j without per-row call or preheader overhead.
+  (def- basket-corr-leaf ((chol f64-vec) (ws !f64-vec) (i i64) (j i64) (d i64) (row i64) (acc f64)) -> !f64-vec
+    (cond
+      ((fx>= i d) ws)
+      ((fx> j i) (basket-corr-leaf chol (f64-vec-set ws (fx+ d i) acc) (fx+ i 1) 0 d (fx+ row d) 0.0))
+      (t (let ((acc2 (f64+ acc (f64* (f64-vec-ref chol (fx+ row j)) (f64-vec-ref ws j)))))
+           (basket-corr-leaf chol ws i (fx+ j 1) d row acc2)))))
 
-  ;; Phase C: adds asset i's weighted terminal price to bx (and mirrored by) using unboxed mc-exp, then advances Sobol in place.
-  (def- basket-assets ((st !i64-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (i i64)
+  ;; Phase C: adds asset i's weighted terminal price to bx (and mirrored by) using unboxed mc-exp, then advances i32 Sobol state.
+  (def- basket-assets ((st !i32-vec) (ws !f64-vec) (cx BasketCtx) (idx i64) (end i64) (i i64)
                        (sum f64) (sq f64) (bx f64) (by f64)) -> (pair f64 f64)
     (let ((d (basketctx-d cx)))
-      (if (fx< i d)
+      (if (fx>= i d)
+        (let* ((k (basketctx-k cx)) (call (basketctx-call cx))
+               (p1 (pay-m call bx k))
+               (val (if (basketctx-anti cx) (f64* 0.5 (f64+ p1 (pay-m call by k))) p1))
+               (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
+          (if (fx>= nidx end) (cons nsum nsq)
+            (let ((gb (if (fx= (fxand idx 1) 0) 0 (mc-gray-bit (fxshr idx 1) 1))))
+              (basket-path (mc-sobol-advance-i32 st (basketctx-dirst cx) (fx* gb d) 0 d)
+                           ws cx nidx end 0 nsum nsq))))
         (let* ((ms (f64-vec-ref (basketctx-ms cx) i))
                (w (f64-vec-ref (basketctx-weights cx) i))
                (s0 (f64-vec-ref (basketctx-spots cx) i))
                (y (f64* (f64-vec-ref (basketctx-vs cx) i) (f64-vec-ref ws (fx+ d i))))
                (nbx (f64+ bx (f64* w (f64* s0 (mc-exp (f64+ ms y))))))
                (nby (if (basketctx-anti cx) (f64+ by (f64* w (f64* s0 (mc-exp (f64- ms y))))) by)))
-          (basket-assets st ws cx idx end (fx+ i 1) sum sq nbx nby))
-        (let* ((k (basketctx-k cx)) (call (basketctx-call cx))
-               (p1 (pay-m call bx k))
-               (val (if (basketctx-anti cx) (f64* 0.5 (f64+ p1 (pay-m call by k))) p1))
-               (nidx (fx+ idx 1)) (nsum (f64+ sum val)) (nsq (f64+ sq (f64* val val))))
-          (if (fx>= nidx end) (cons nsum nsq)
-            (basket-path (mc-sobol-advance st (basketctx-dirs cx) (mc-gray-bit idx 0) 0 d)
-                         ws cx nidx end 0 nsum nsq))))))
+          (basket-assets st ws cx idx end (fx+ i 1) sum sq nbx nby)))))
 
   ;; Prices basket paths [a, b).
   (def- basket-slice ((cx BasketCtx) (a i64) (b i64)) -> (pair f64 f64)
     (let ((d (basketctx-d cx)))
       (if (fx>= a b) (cons 0.0 0.0)
-        (basket-path (sb/sobol-state-at (basketctx-dirs cx) d a (i64-vec-make d 0)) (f64-vec-make (fx* 2 d) 0.0) cx a b 0 0.0 0.0))))
+        (let* ((raw (sb/sobol-state-at (basketctx-dirs cx) d a (i64-vec-make d 0)))
+               ((st !i32-vec) (init-st-i32 raw (i32-vec-make d 0) 0 d)))
+          (basket-path st (f64-vec-make (fx* 2 d) 0.0) cx a b 0 0.0 0.0)))))
 
   ;; Cholesky step for entry (i, j), j <= i, of a correlation matrix; NaN when it is not positive semi-definite.
   (def- chol-entry ((c f64-vec) (l f64-vec) (d i64) (i i64) (j i64)) -> f64
@@ -749,8 +784,9 @@
             (match (sb/sobol-directions d)
               ((res/Ok dirs)
                (let* ((mv (fill-drifts (f64-vec-make (fx* 2 d) 0.0) vols divs r tau d 0))
+                      (dirst (transpose-dirs-i32 dirs (i32-vec-make (fx* 32 d) 0) 0 0 d))
                       (cx (make-basketctx (eq kind 'call) antithetic d k chol (lanes mv 0 d) (lanes mv d d) spots weights
-                            (half-cell paths 0 1) dirs)))
+                            (half-cell paths 0 1) dirs dirst)))
                  (finish (run-slices paths (lambda ((a i64) (b i64)) -> (pair f64 f64) (basket-slice cx a b)))
                    paths (mc-exp (f64- 0.0 (f64* r tau))))))
               ((res/Err m) (res/Err m)))))))))
