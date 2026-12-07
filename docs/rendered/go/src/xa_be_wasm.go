@@ -598,7 +598,8 @@ func xaBeWasmIntrinsicSigs(m any) any {
 	__th_4 := xaSbPut("rt_wasm_host_write", []any{"i64"}, __th_3)
 	__th_5 := xaSbPut("rt_wasm_host_read", []any{"i64"}, __th_4)
 	__th_6 := xaSbPut("rt_wasm_host_exit", nil, __th_5)
-	return xaSbPut("rt_wasm_clock_ns", []any{"i64"}, __th_6)
+	__th_7 := xaSbPut("rt_wasm_clock_ns", []any{"i64"}, __th_6)
+	return xaSbPut("rt_wasm_wall_ns", []any{"i64"}, __th_7)
 }
 
 // Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
@@ -1081,7 +1082,7 @@ func xaBeWasmRtOverrideRoutines() any {
 			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("ns"), alSym("i64"), []any{alSym("call"), "rt_wasm_clock_ns", 0}}},
+				[]any{[]any{alSym("ns"), alSym("i64"), []any{alSym("call"), "rt_wasm_wall_ns"}}},
 				[]any{
 					alSym("if"),
 					[]any{alSym("<"), alSym("ns"), 0},
@@ -2543,6 +2544,7 @@ func xaBeWasmStubSpecs() any {
 			},
 			[]any{"rt_wasm_host_exit", []any{"i64"}, nil, []any{126}, nil},
 			[]any{"rt_wasm_clock_ns", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
+			[]any{"rt_wasm_wall_ns", nil, []any{"i64"}, nil, []any{126}},
 			[]any{"rt_sb_longjmp", []any{"i64"}, nil, []any{126}, nil},
 			[]any{
 				"rt_jit_invoke_tramp",
@@ -2893,6 +2895,30 @@ func xaBeWasmStubBody(nm any, mc any) any {
 					}
 				}
 			}(),
+		),
+		"rt_wasm_wall_ns"(
+			[]any{
+				nil,
+				func() any {
+					if alTruthy(wasi) {
+						return xaBeWasmAsm(
+							nil,
+							i32(0),
+							i64(1),
+							i32((scr + 48)),
+							callFn("wasi_clock_time_get", mc),
+							if_(126),
+							i64(-5),
+							else_(),
+							i32((scr + 48)),
+							mem(41, 3, 0),
+							end(),
+						)
+					} else {
+						return xaObjWasmI64Const(-5, nil)
+					}
+				}(),
+			},
 		),
 		"rt_wasm_oob_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_oob", alLen(xaBeWasmMsgOob()), mc)}),
 		"rt_wasm_stack_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_stk", alLen(xaBeWasmMsgStk()), mc)}),
