@@ -647,8 +647,8 @@
                (r2 (pick-rights (at r1 0)))
                (mask (at r2 1))
                (r3 (rng-int (at r2 0) 5))
-               (oneshot (if (fx= (at r3 1) 0) 1 0))
                (kind (get (get (get sb "objs") (get c "obj")) "kind"))
+               (oneshot (if (and (fx= (at r3 1) 0) (or (equal kind "vfs") (equal kind "ipc-chan"))) 1 0))
                (oh (owned-handles (map-keys (get sb "frames")) (get sb "frames") nil))
                (r4
                  (cond
@@ -879,6 +879,116 @@
       (assert-full-eq (cat "epoch-" (str boot-id)) (PairState-step ps3) (PairState-b ps3) (PairState-c ps3))
       (add-stat (PairState-stats ps3) "fuzz_transitions" done)))
 
+  ;; Spawn workers under `init` until the 64-domain table is saturated.
+  (def- spawn-to-64 ((ob KernelOps) (oc KernelOps) (ps PairState) (i i64) (tag str)) -> PairState
+    (if (fx>= (map-len (get (PairState-b ps) "doms")) 64) ps
+      (let ((r (trap-ok ob oc ps "init" "domain_spawn" (vec (cat "sp" (str i)) "worker") tag)))
+        (spawn-to-64 ob oc (at r 0) (fx+ i 1) tag))))
+
+  ;; Scenario H: multi-level supervisor spawn/kill tree, multi-pin eviction across mid-tree kill, and 64-domain saturation.
+  (def- scen-spawn-kill-churn ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 111 0 (rich-manifest ob) 11 stats))
+           (s1 (at (trap-ok ob oc ps0 "init" "domain_spawn" (vec "sup1" "supervisor") "scen-sk") 0))
+           (s2 (at (trap-ok ob oc s1 "sup1" "domain_spawn" (vec "sup2" "supervisor") "scen-sk") 0))
+           (s3 (at (trap-ok ob oc s2 "sup2" "domain_spawn" (vec "sup3" "supervisor") "scen-sk") 0))
+           (s4 (at (trap-ok ob oc s3 "sup3" "domain_spawn" (vec "kw1" "worker") "scen-sk") 0))
+           (s5 (at (trap-ok ob oc s4 "sup3" "domain_spawn" (vec "kw2" "worker") "scen-sk") 0))
+           (ch (build-chain ob oc s5 "shell" "c7" '("sup1" "sup2" "sup3" "kw1" "kw2" "uart" "sandbox") nil "scen-sk"))
+           (ids (at ch 1)) (pin-slot (nth 4 ids))
+           (a1 (trap-ok ob oc (at ch 0) "kw2" "mem_alloc_pages" (vec 2 "sk" "v") "scen-sk"))
+           (r1 (trap-ok ob oc (at a1 0) "kw2" "ipc_reserve_move" (vec pin-slot (at (at a1 1) 0) "sandbox") "scen-sk"))
+           (r2 (trap-ok ob oc (at r1 0) "kw2" "ipc_reserve_move" (vec pin-slot (at (at a1 1) 1) "sandbox") "scen-sk"))
+           (k1 (trap-ok ob oc (at r2 0) "sup1" "domain_kill" (vec "sup2") "scen-sk"))
+           (ps1 (fill-to-cap ob oc (at k1 0) (vec "w0" "w1" "w2" "w3" "uart" "sandbox") "scen-sk"))
+           (ps2 (assert-evict-order ob oc ps1 (list (nth 1 ids) (nth 2 ids) (nth 3 ids) (nth 5 ids) (nth 6 ids)) "scen-sk"))
+           (m0 (step-mint ob oc ps2 "o1" "uart" 1 "/" "scen-sk"))
+           (_ (if (not (null (at m0 1))) (error "SCENARIO FAIL [scen-sk] pinned mid-tree slot evicted")))
+           (cm1 (trap-ok ob oc (at m0 0) "kw2" "ipc_commit_detach" (vec (at r1 1)) "scen-sk"))
+           (_ (if (not (equal (get (at cm1 1) "outcome") "quarantined")) (error "SCENARIO FAIL [scen-sk] expected quarantine")))
+           (k2 (trap-ok ob oc (at cm1 0) "sup3" "domain_kill" (vec "kw2") "scen-sk"))
+           (ps3 (assert-evict-order ob oc (at k2 0) (list pin-slot) "scen-sk"))
+           (ps4 (step-drain ob oc ps3 "scen-sk"))
+           (ps5 (spawn-to-64 ob oc ps4 1 "scen-sk"))
+           (ps6 (trap-err ob oc ps5 "init" "domain_spawn" (vec "sp_over" "worker") "ERR_LIMIT" "scen-sk"))
+           (ps7 (at (trap-ok ob oc ps6 "init" "domain_fail" (vec "sp1") "scen-sk") 0))
+           (ps8 (trap-err ob oc ps7 "init" "domain_spawn" (vec "sp1" "worker") "ERR_EXIST" "scen-sk")))
+      (assert-full-eq "scen-sk" (PairState-step ps8) (PairState-b ps8) (PairState-c ps8))
+      (PairState-stats ps8)))
+
+  ;; Execute one candidate-only trap in lockstep against an unindexed copy of `st` and check code.
+  (def- cand-sync ((oc KernelOps) (st (map str any)) (dom str) (op str) (args (vec any)) (want str) (tag str)) -> (vec any)
+    (let* ((p (funcall (KernelOps-principal-of oc) st dom))
+           (ri (funcall (KernelOps-trap oc) st p op args))
+           (ru (funcall (KernelOps-trap oc) (put (del st "_cap_index") "evq" nil) p op args))
+           (got (if (at ri 1) "OK" (y/os-err-code (at ri 2)))))
+      (if (not (equal got want))
+        (error (cat "CAND FAIL [" tag "] op=" op " expected " want " got " got " val=" (str (at ri 2)))))
+      (if (not (and (equal (at ri 1) (at ru 1)) (equal (at ri 2) (at ru 2))))
+        (error (cat "CAND FAIL [" tag "] indexed/unindexed reply mismatch on " op)))
+      (if (not (equal (put (del (at ri 0) "_cap_index") "evq" nil) (put (del (at ru 0) "_cap_index") "evq" nil)))
+        (error (cat "CAND FAIL [" tag "] indexed/unindexed state mismatch on " op)))
+      (if (and (not (at ri 1)) (not (equal (at ri 0) st)))
+        (error (cat "CAND FAIL [" tag "] ERROR_STATE_DIRTY on failed " op)))
+      ri))
+
+  ;; Assert each malformed handle fails ERR_ARG cleanly across handle-accepting ops on candidate.
+  (def- cand-bad-handles ((oc KernelOps) (st (map str any)) (hs (list str)) (n i64)) -> i64
+    (if (null hs) n
+      (let ((h (car hs)))
+        (cand-sync oc st "shell" "frame_read" (vec h) "ERR_ARG" (cat "cand-h:" h))
+        (cand-sync oc st "shell" "mem_unmap" (vec h) "ERR_ARG" (cat "cand-h:" h))
+        (cand-sync oc st "shell" "ipc_send_move" (vec "c7" h "ramfs") "ERR_ARG" (cat "cand-h:" h))
+        (cand-sync oc st "shell" "ipc_reserve_move" (vec "c7" h "ramfs") "ERR_ARG" (cat "cand-h:" h))
+        (cand-sync oc st "shell" "cap_derive" (vec "c7" "shell" 8 1 h "") "ERR_ARG" (cat "cand-h:" h))
+        (cand-bad-handles oc st (cdr hs) (fx+ n 5)))))
+
+  ;; Verify candidate-only fail-safe revoke-slot at exhausted `slot_epoch` for durable and staged one-shot slots.
+  (def- cand-exhausted-revoke ((oc KernelOps) (st0 (map str any)) (h0 str)) -> i64
+    (let* ((maxc (y/os-ctr-max))
+           ;; 1. Exhausted durable slot + descendant + operator hydration mark
+           (d1 (cand-sync oc st0 "shell" "cap_derive" (vec "c1" "sandbox" 33 0 "" "") "OK" "cand-ex-d1"))
+           (d2 (cand-sync oc (at d1 0) "sandbox" "cap_derive" (vec (at d1 2) "uart" 1 0 "" "") "OK" "cand-ex-d2"))
+           (caps0 (get (at d2 0) "caps"))
+           (st-d (put (at d2 0) "caps" (put (put caps0 "c2" (put (get caps0 "c2") "slot_epoch" maxc))
+                                            (at d1 2) (put (get caps0 (at d1 2)) "slot_epoch" maxc))))
+           (_ (cand-sync oc st-d "uart" "cap_revoke" (vec "c2" "slot") "ERR_PERM" "cand-ex-unauth"))
+           (rv-c2 (cand-sync oc st-d "init" "cap_revoke" (vec "c2" "slot") "OK" "cand-ex-c2"))
+           (st-d1 (at rv-c2 0)) (c2 (get (get st-d1 "caps") "c2"))
+           (_ (if (not (and (null (get c2 "active")) (eq (get c2 "slot_retired") t) (fx= (get c2 "slot_epoch") maxc)
+                            (eq (get-or (get st-d1 "op_revoked_slots") "sandbox#1" nil) t)))
+                (error "CAND FAIL [cand-ex-c2] exhausted durable retirement invariant violated")))
+           (_ (cand-sync oc st-d1 "sandbox" "fs_read" (vec "c2" "/etc/motd") "ERR_REVOKED" "cand-ex-c2-use"))
+           (rv-d1 (cand-sync oc st-d1 "sandbox" "cap_revoke" (vec (at d1 2) "slot") "OK" "cand-ex-d1-rv"))
+           (_ (cand-sync oc (at rv-d1 0) "uart" "fs_read" (vec (at d2 2) "/etc/motd") "ERR_REVOKED" "cand-ex-d2-use"))
+           ;; 2. Exhausted staged one-shot slot: reserve at max-1 -> revoke at max -> commit MUST quarantine
+           (os0 (cand-sync oc st0 "shell" "cap_derive" (vec "c7" "shell" 8 1 h0 "") "OK" "cand-ex-os"))
+           (osc (at os0 2)) (oscaps (get (at os0 0) "caps"))
+           (st-os-max (put (at os0 0) "caps" (put oscaps osc (put (get oscaps osc) "slot_epoch" maxc))))
+           (_ (cand-sync oc st-os-max "shell" "ipc_reserve_move" (vec osc h0 "ramfs") "ERR_LIMIT" "cand-ex-os-lim"))
+           (st-os-pre (put (at os0 0) "caps" (put oscaps osc (put (get oscaps osc) "slot_epoch" (fx- maxc 1)))))
+           (rs (cand-sync oc st-os-pre "shell" "ipc_reserve_move" (vec osc h0 "ramfs") "OK" "cand-ex-os-res"))
+           (rv-os (cand-sync oc (at rs 0) "shell" "cap_revoke" (vec osc "slot") "OK" "cand-ex-os-rv"))
+           (cm (cand-sync oc (at rv-os 0) "shell" "ipc_commit_detach" (vec (at rs 2)) "OK" "cand-ex-os-cm")))
+      (if (not (and (equal (get (at cm 2) "outcome") "quarantined")
+                    (equal (y/os-err-code (get (at cm 2) "error")) "ERR_REVOKED")))
+        (error "CAND FAIL [cand-ex-os] retired staged oneshot must quarantine with ERR_REVOKED"))
+      12))
+
+  ;; Candidate-only scenario for hardened behaviors that intentionally diverge from lenient pre-index BASE:
+  ;; one-shot kind precedence before empty arg, canonical fid+gen rejection, and fail-safe exhausted revoke-slot.
+  (def- scen-cand-hardening ((oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((rb (funcall (KernelOps-boot oc) 112 0 (rich-manifest oc)))
+           (_ (if (not (at rb 0)) (error "CAND FAIL [scen-cand] boot failed")))
+           (a (cand-sync oc (at rb 1) "shell" "mem_alloc_pages" (vec 1 "ch" "cand") "OK" "cand-alloc"))
+           (st (at a 0)) (h0 (at (at a 2) 0))
+           (_ (cand-sync oc st "shell" "cap_derive" (vec "c10" "shell" 1 1 "" "") "ERR_ONESHOT" "cand-os-kind-empty"))
+           (_ (cand-sync oc st "shell" "cap_derive" (vec "c10" "shell" 1 1 "x" "") "ERR_ONESHOT" "cand-os-kind-arg"))
+           (_ (cand-sync oc st "shell" "cap_derive" (vec "c1" "shell" 1 1 "" "") "ERR_ARG" "cand-os-vfs-empty"))
+           (_ (cand-sync oc st "shell" "cap_derive" (vec "c7" "shell" 8 1 "" "") "ERR_ARG" "cand-os-ipc-empty"))
+           (nh (cand-bad-handles oc st '("f01@0" "f+1@0" "f0@0" "f1@00" "f1@01" "f1@+0" "f1@+1" "f1@-1" "f1@ 0" "f1@0@0") 0))
+           (ne (cand-exhausted-revoke oc st h0)))
+      (add-stat stats "cand_hardening_checks" (fx+ 5 (fx+ nh ne)))))
+
   ;; Run targeted scenarios plus at least `ops` real randomized transitions across three epochs.
   (def run-diff-suite ((ob KernelOps) (oc KernelOps) (ops i64) (seed i64)) -> (map str i64)
     (let* ((s0 (map))
@@ -890,7 +1000,9 @@
            (s6 (scen-missing-indexes ob oc s5))
            (s7 (scen-stale-caps ob oc s6))
            (s8 (scen-stale-other ob oc s7))
-           (s9 (put s8 "scenario_transitions" (get-or s8 "total_transitions" 0)))
+           (s8b (scen-spawn-kill-churn ob oc s8))
+           (s8c (scen-cand-hardening oc s8b))
+           (s9 (put s8c "scenario_transitions" (get-or s8c "total_transitions" 0)))
            (e1 (fx/ (fx* ops 85) 100))
            (e2 (fx/ (fx* ops 10) 100))
            (e3 (fx- ops (fx+ e1 e2)))

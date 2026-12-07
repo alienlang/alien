@@ -63,6 +63,7 @@ _Static_assert(sizeof(struct user_state) <= 3072, "user control/poison separatio
 _Static_assert(sizeof(struct obj_entry) == 16 && sizeof(struct cap_slot) == 32, "Typed Alien-S table ABI");
 _Static_assert(sizeof(struct idt_gate) == 16 && sizeof(struct tss64) == 104, "x86 descriptor ABI");
 _Static_assert(FRAME_COUNT == K4_DOMAIN_PAGES, "host/guest per-domain page accounting");
+_Static_assert(KV == K4_RPC_DOMAINS, "RPC domain count ABI");
 _Static_assert(K4_FIRST_FREE + FRAME_COUNT * K4_PAGE * K4_NDOMAIN <= K4_RAM, "guest memory capacity");
 _Static_assert(K4_NFAULT >= 2 && (K4_NDOMAIN - K4_NFAULT) % K4_NFAULT == 0, "storm batches divide evenly");
 
@@ -108,11 +109,60 @@ static void zero_page(uint64_t address) {
     for (size_t i = 0; i < K4_PAGE / sizeof(*p); ++i) p[i] = 0;
 }
 
+/* Exhaustively validate that a freshly backed single-use page is all zeros
+ * before first use without mutating it. The pointer barrier prevents the
+ * compiler from eliding loads based on static/BSS zero assumptions. */
+static void verify_zero_page(uint64_t address) {
+    require((address & (K4_PAGE - 1)) == 0 && address < K4_RAM, 40, address);
+    const uint64_t *p = (const void *)(uintptr_t)address;
+    __asm__ volatile("" : "+r"(p) :: "memory");
+    uint64_t acc = 0;
+    for (size_t i = 0; i < K4_PAGE / sizeof(*p); i += 4)
+        acc |= p[i] | p[i + 1] | p[i + 2] | p[i + 3];
+    require(acc == 0, 41, address);
+}
+
+static void verify_zero_range(uint64_t base, uint64_t size) {
+    require((base & (K4_PAGE - 1)) == 0 && (size & (K4_PAGE - 1)) == 0 &&
+            base <= K4_RAM && size <= K4_RAM - base, 42, base);
+    for (uint64_t off = 0; off < size; off += K4_PAGE)
+        verify_zero_page(base + off);
+}
+
+/* Fresh monotonic frames come from a host-enforced single-use anonymous
+ * private mapping. After batched host population in launch(), init_domain()
+ * exhaustively verifies every fresh page is zero via verify_zero_page().
+ * Recycled frames are always scrubbed by zero_page() in fault() and audited
+ * by verify_retired_wiped() before reuse. */
 static uint64_t allocate(void) {
     int64_t page = k4_alloc_page(&next_page, sizeof(next_page), K4_RAM);
     require(page >= K4_FIRST_FREE, 1, (uint64_t)page);
-    zero_page((uint64_t)page);
     return (uint64_t)page;
+}
+
+static uint64_t page_align_up(uint64_t value) {
+    return (value + K4_PAGE - 1) & ~(uint64_t)(K4_PAGE - 1);
+}
+
+static void map_push(uint64_t gpa, uint64_t size) {
+    uint64_t n = report->map_count;
+    require(n < K4_MAX_MAP_RANGES, 39, n);
+    require(size > 0 && (gpa & (K4_PAGE - 1)) == 0 && (size & (K4_PAGE - 1)) == 0 &&
+            gpa <= K4_RAM && size <= K4_RAM - gpa, 44, gpa);
+    if (n > 0) {
+        uint64_t prev_end = report->map_ranges[n - 1].gpa + report->map_ranges[n - 1].size;
+        require(gpa >= prev_end, 45, gpa);
+    }
+    report->map_ranges[n].gpa = gpa;
+    report->map_ranges[n].size = size;
+    report->map_count = n + 1;
+}
+
+static void map_flush(void) {
+    if (report->map_count) {
+        out(K4_MAP_RANGES);
+        report->map_count = 0;
+    }
 }
 
 static void pte(uint64_t table, unsigned index, uint64_t address, uint64_t flags) {
@@ -250,9 +300,15 @@ static void mint(unsigned slot, unsigned obj, unsigned rights) {
                      ((uint64_t)obj << 32) | slot, rights) == 0, 2, slot);
 }
 
-static void create_domain(unsigned i) {
+static void alloc_domain_frames(unsigned i) {
     struct domain *d = &domains[i];
     for (unsigned j = 0; j < FRAME_COUNT; ++j) d->frames.page[j] = allocate();
+}
+
+static void init_domain(unsigned i) {
+    struct domain *d = &domains[i];
+    for (unsigned j = 0; j < FRAME_COUNT; ++j)
+        verify_zero_page(d->frames.page[j]);
     d->id = i + 1;
     d->epoch = 1;
     build_domain(d);
@@ -298,7 +354,13 @@ static void protection_probe(void) {
 }
 
 static void launch(unsigned n) {
-    for (unsigned i = 0; i < n; ++i) create_domain(i);
+    const uint64_t heap_start = next_page;
+    for (unsigned i = 0; i < n; ++i) alloc_domain_frames(i);
+    if (next_page > heap_start) {
+        map_push(heap_start, next_page - heap_start);
+        map_flush();
+    }
+    for (unsigned i = 0; i < n; ++i) init_domain(i);
     protection_probe();
     for (unsigned i = 0; i < n; ++i) service(i, OP_READY, 1);
     report->allocated_kib = (next_page - K4_FIRST_FREE) / 1024;
@@ -502,12 +564,44 @@ static void pipeline(void) {
 }
 
 void k4_main(void) {
-    for (volatile char *p = k4_bss_start; p < k4_bss_end; ++p) *p = 0;
+    /* Pre-populate only the static ranges used by the active mode in strict
+     * ascending GPA order, then exhaustively verify the fresh-zero invariant
+     * before initializing trap tables or mode state. */
+    const uint64_t mode = report->mode;
+    const uint64_t bss_base = (uintptr_t)k4_bss_start;
+    const uint64_t bss_end = (uintptr_t)k4_bss_end;
+    require((bss_base & (K4_PAGE - 1)) == 0 &&
+            bss_base >= K4_USER_CODE_PAGE + K4_PAGE &&
+            bss_end > bss_base && bss_end <= K4_SAMPLES, 43, bss_base);
+    const uint64_t bss_size = page_align_up(bss_end - bss_base);
+    require(bss_size > 0 && bss_size <= K4_SAMPLES - bss_base, 43, bss_size);
+    if (mode == K4_DENSITY || mode == K4_STORM || mode == K4_RPC) {
+        if (mode == K4_DENSITY)
+            map_push(K4_DOMAIN_ROOTS, K4_DOMAIN_ROOTS_BYTES);
+        map_push(bss_base, bss_size);
+        if (mode == K4_RPC) {
+            map_push(K4_SAMPLES, K4_RPC_BUF_BYTES);
+            map_push(K4_RESPONSES, K4_RPC_BUF_BYTES);
+        }
+        map_push(K4_IRQ_TOP - K4_PAGE, K4_PAGE);
+        map_flush();
+
+        if (mode == K4_DENSITY)
+            verify_zero_range(K4_DOMAIN_ROOTS, K4_DOMAIN_ROOTS_BYTES);
+        verify_zero_range(bss_base, bss_size);
+        if (mode == K4_RPC) {
+            verify_zero_range(K4_SAMPLES, K4_RPC_BUF_BYTES);
+            verify_zero_range(K4_RESPONSES, K4_RPC_BUF_BYTES);
+        }
+        verify_zero_page(K4_IRQ_TOP - K4_PAGE);
+    } else {
+        require(mode == K4_PROBE, 30, mode);
+        verify_zero_range(bss_base, bss_size);
+    }
     trap_setup();
-    if (report->mode == K4_DENSITY) density();
-    else if (report->mode == K4_STORM) storm();
-    else if (report->mode == K4_RPC) pipeline();
-    else require(report->mode == K4_PROBE, 30, report->mode);
+    if (mode == K4_DENSITY) density();
+    else if (mode == K4_STORM) storm();
+    else if (mode == K4_RPC) pipeline();
     out(K4_DONE);
     for (;;) __asm__ volatile("hlt");
 }
