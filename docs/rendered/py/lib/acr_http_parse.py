@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 2 structs | 22 effectful]
+# [Alien pure view (python) | 110 fns, 2 structs | 22 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -117,38 +117,36 @@ class AcrHttpParse__TlsBufErr:
 
 AcrHttpParse__TlsBufRes = AcrHttpParse__TlsBufOk | AcrHttpParse__TlsBufTooLarge | AcrHttpParse__TlsBufErr
 
-# Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
-# local
-def acr_http_parse__ows_byte_p(b: int) -> bool:
-    return (
-        al_bool(al_num_eq(b, 32)) or
-        (al_bool(al_num_eq(b, 9)) or (al_bool(al_num_eq(b, 13)) or al_bool(al_num_eq(b, 10))))
-    )
-
 # Lowercase field bytes without building and concatenating intermediate lists of chunks.
 # local
 def acr_http_parse__ascii_lower(s: str) -> str:
     return bytes_ascii_downcase(s)
 
-# Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops).
+# Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
 # local
 def acr_http_parse__trim_left_idx(s: str, i: int, n: int) -> int:
     if ((i >= n) or
         al_truthy((
             lambda b:
-                (al_bool((b > 32)) or al_bool((not al_truthy(acr_http_parse__ows_byte_p(b)))))
+                (
+                    al_bool((b > 32)) or
+                    al_bool((not (al_num_eq(b, 32) or al_num_eq(b, 9) or al_num_eq(b, 13) or al_num_eq(b, 10))))
+                )
         )(al_at(s, i)))):
         return i
     else:
         return acr_http_parse__trim_left_idx(s, al_wrap((i + 1)), n)
 
-# Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx).
+# Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
 # local
 def acr_http_parse__trim_right_idx(s: str, lo: int, hi: int) -> int:
     if ((hi <= lo) or
         al_truthy((
             lambda b:
-                (al_bool((b > 32)) or al_bool((not al_truthy(acr_http_parse__ows_byte_p(b)))))
+                (
+                    al_bool((b > 32)) or
+                    al_bool((not (al_num_eq(b, 32) or al_num_eq(b, 9) or al_num_eq(b, 13) or al_num_eq(b, 10))))
+                )
         )(al_at(s, al_wrap((hi - 1)))))):
         return hi
     else:

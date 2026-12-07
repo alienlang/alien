@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -505,6 +505,11 @@ def xa_obj_wasm_emit(spec):
     elems = xa_obj_wasm_spec_get(spec, sym("elems"))
     datas = xa_obj_wasm_spec_get(spec, sym("datas"))
     names = xa_obj_wasm_spec_get(spec, sym("names"))
+    __2 = (
+        raise_err("wasm name section: function index out of range")
+        if (xa_obj_wasm_len(names) > al_wrap((xa_obj_wasm_len(imports) + xa_obj_wasm_len(funcs))))
+        else True
+    )
     customs = xa_obj_wasm_spec_get(spec, sym("customs"))
     a0 = xa_obj_wasm_bs([0, 97, 115, 109, 1, 0, 0, 0], None)
     a1 = xa_obj_wasm_section(1, xa_obj_wasm_enc_types(types, xa_obj_wasm_uleb(xa_obj_wasm_len(types), None)), al_bool((not (types is None))), a0)
@@ -927,16 +932,23 @@ def xa_obj_wasm_pp_rw(xs, lp, d, w, pend, lc, cs, acc):
                     return xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
                 else:
                     return xa_obj_wasm_pp_rw_get(tail(r), (head(r) if (src is None) else src), lp, d, w, pend, lc, cs, acc)
-            elif al_num_eq(op, 33):
-                r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-                return xa_obj_wasm_pp_rw(tail(r), lp, d, w, head(r), (al_bool((pend < 0)) if al_truthy(lc) else None), cs, xa_obj_wasm_pp_flush(pend, acc))
-            elif al_num_eq(op, 34):
-                r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-                return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
+            elif (al_num_eq(op, 33) or al_num_eq(op, 34)):
+                return xa_obj_wasm_pp_rw_set(op, xa_obj_wasm_pp_uleb(tail(xs), 0, 1), lp, d, w, pend, lc, cs, acc)
             elif (al_num_eq(op, 69) and al_truthy(lc) and (pend < 0)):
                 return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
             else:
                 return xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
+
+# Elide write-only locals while preserving the producer and its stack effect.
+def xa_obj_wasm_pp_rw_set(op, r, lp, d, w, pend, lc, cs, acc):
+    v = head(r)
+    a = xa_obj_wasm_pp_flush(pend, acc)
+    if (((nth(0, lp)).get(v) is None) and ((nth(2, lp)).get(v) is None)):
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, (xa_obj_wasm_drop(a) if al_num_eq(op, 33) else a))
+    elif al_num_eq(op, 33):
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, v, (al_bool((pend < 0)) if al_truthy(lc) else None), cs, a)
+    else:
+        return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, a))
 
 # Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 def xa_obj_wasm_pp_rw_get(xs, v, lp, d, w, pend, lc, cs, acc):
@@ -1240,6 +1252,47 @@ def xa_obj_wasm_pp_shake(fs, nimp, roots):
         remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m)
         return cons(xa_obj_wasm_pp_hot_keep(sorted, remap, None), remap)
 
+# Mark signature indices referenced by surviving functions or imports.
+def xa_obj_wasm_pp_type_uses(recs, col, m):
+    if (recs is None):
+        return m
+    else:
+        return xa_obj_wasm_pp_type_uses(tail(recs), col, map_put(m, nth(col, head(recs)), True))
+
+# Retain live signatures, recording the old-to-new index map in declaration order.
+def xa_obj_wasm_pp_type_plan(types, uses, i, j, m, acc):
+    if (types is None):
+        return cons(reverse(acc), m)
+    elif (not (i in uses)):
+        return xa_obj_wasm_pp_type_plan(tail(types), uses, al_wrap((i + 1)), j, m, acc)
+    else:
+        return xa_obj_wasm_pp_type_plan(tail(types), uses, al_wrap((i + 1)), al_wrap((j + 1)), map_put(m, i, j), cons(head(types), acc))
+
+# Rewrite imports or defined functions, preserving all non-signature fields.
+def xa_obj_wasm_pp_type_recs(recs, imports_p, m, acc):
+    if (recs is None):
+        return reverse(acc)
+    else:
+        r = head(recs)
+        return xa_obj_wasm_pp_type_recs(tail(recs), imports_p, m, cons(
+            (
+                [head(r), nth(1, r), m.get(nth(2, r))]
+                if al_truthy(imports_p)
+                else cons(m.get(head(r)), tail(r))
+            ),
+            acc
+        ))
+
+# Compact backend signatures after shaking; call_indirect and tags reserve indices 0 and 1.
+def xa_obj_wasm_pp_types(types, imports, funcs):
+    uses = xa_obj_wasm_pp_type_uses(imports, 2, xa_obj_wasm_pp_type_uses(funcs, 0, map_put(map_put({}, 0, True), 1, True)))
+    plan = xa_obj_wasm_pp_type_plan(types, uses, 0, 0, {}, None)
+    return [
+        head(plan),
+        xa_obj_wasm_pp_type_recs(imports, True, tail(plan), None),
+        xa_obj_wasm_pp_type_recs(funcs, None, tail(plan), None)
+    ]
+
 # Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
 def xa_obj_wasm_pp_run(body, rv):
     r = xa_obj_wasm_pp_body(body, 64, None, rv, 7)
@@ -1265,6 +1318,7 @@ def xa_obj_wasm_pp_selftest():
     tbr = [sym("tbr")]
     sh = xa_obj_wasm_pp_shake([xa_obj_wasm_pp_rec([16, 3]), xa_obj_wasm_pp_rec([16, 1]), xa_obj_wasm_pp_rec([16, 0])], 1, [1])
     rl = xa_obj_wasm_pp_body([32, 3, 32, 3, 124, 32, 2, 26, 34, 0, 26], 1, [126, 127, 126, 126], None, 0)
+    ts = xa_obj_wasm_pp_types([sym("closure"), sym("tag"), sym("dead"), sym("live")], [["env", "f", 3]], [[3, None, None]])
     return xa_obj_wasm_pp_check([
         [
             "tee-and-elide",
@@ -1300,11 +1354,16 @@ def xa_obj_wasm_pp_selftest():
         ["shake-calls", nth(2, head(head(sh))), [16, 2]],
         ["shake-import", nth(2, nth(1, head(sh))), [16, 0]],
         ["shake-dead", tail(sh).get(2), None],
+        [
+            "compact-types-keeps-implicit-indices",
+            ts,
+            [[sym("closure"), sym("tag"), sym("live")], [["env", "f", 2]], [[2, None, None]]]
+        ],
         ["relocal-decls", nth(2, rl), [126, 127]],
         [
             "relocal-body",
             xa_obj_wasm_pp_fix(nth(0, rl), {}, nth(3, rl), None),
-            [32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26]
+            [32, 1, 32, 1, 124, 32, 2, 26, 26]
         ],
         [
             "spg-add",
@@ -1343,8 +1402,8 @@ def xa_obj_wasm_pp_selftest():
         ],
         [
             "spg-neg-tee",
-            xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26], None),
-            [32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26]
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 32, 2, 124, 26], None),
+            [32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 32, 2, 124, 26]
         ],
         [
             "simd-const",
@@ -1422,7 +1481,7 @@ def xa_obj_wasm_pp_copy_selftest():
 def xa_obj_wasm_pp_selftest_cli():
     bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest())
     if (bad is None):
-        print("[PASS] wasm body post-pass self-test (34 cases)")
+        print("[PASS] wasm body post-pass self-test (35 cases)")
         return 0
     else:
         raise RuntimeError(("wasm body post-pass self-test failed: " + format_sexp(bad)))

@@ -1647,6 +1647,11 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             snprintf(errbuf, errsz, "stream pool full (max %d)", RT_MAX_STREAMS - 1);
             return -1;
         }
+        /* CR9-W3: PLAN_RUN ASYNC replays left unjoined on the default stream are joined before the
+         * first user stream can read their outputs (ASYNC is refused from then on). */
+        if (!st->has_user_streams && !st->cu.is_capturing &&
+            !rt_streams_sync_handle(st, ss->default_stream, errcode, errbuf, errsz))
+            return -1;
         CUstream s = NULL;
         if (!rt_streams_create_raw(st, ss, prio, &s, errcode, errbuf, errsz)) return -1;
         ss->streams[sid] = s;
@@ -1672,6 +1677,16 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         if (!ss) return -1;
         CUstream target = NULL;
         if (!rt_streams_resolve(st, ss, sid, &target, errcode, errbuf, errsz)) return -1;
+        /* CR9-W3: selecting any non-default stream (incl. the comm stream, sid -1) ends the
+         * single-stream epoch model. Join unjoined PLAN_RUN ASYNC work on the default stream
+         * first, then mark user streams live so a SYNC on that stream can never advance
+         * comp_completed_epoch past default-stream work (and PLAN_FREE drains every stream). */
+        if (target != ss->default_stream) {
+            if (!st->has_user_streams &&
+                !rt_streams_sync_handle(st, ss->default_stream, errcode, errbuf, errsz))
+                return -1;
+            st->has_user_streams = true;
+        }
         if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
             if (rt_cublas_set_stream(st, target) != CUBLAS_STATUS_SUCCESS) {
                 strcpy(errcode, "ERR_CUDA");

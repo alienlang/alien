@@ -1108,6 +1108,10 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
   - Keeps `RMSNorm`, `Softmax`, residual accumulations, `CrossEntropy`, and optimizer master weights in `f32`.
   - Dynamic loss scaling (`grad-scaler-init`, `grad-scaler-scale-loss`, `grad-scaler-unscale-grads`, `grad-scaler-has-nonfinite-p`, `grad-scaler-update`) and `mp-adamw-step` handle underflow/overflow purely without global state.
   - On CUDA, mixed-precision GEMMs dispatch through `cublasGemmEx` (`CUDA_R_16BF` / `CUDA_R_16F` inputs with `CUBLAS_COMPUTE_32F` accumulation).
+- **Native 16-bit `CAST` and full-model BF16 RecSys graphs (`ext/ml/rt_cuda_cast.h`, `lib/exp/ml/bf16_lower.aln`)**:
+  - `CAST` between `f32`, `bf16` and `f16` runs vectorized 128-bit PTX kernels on CUDA in eager batches, `PLAN_RUN` and CUDA Graph replays, bit-identical to the CPU runtime (round to nearest even, subnormals, overflow to Inf, NaN quieted with its payload kept). `ALIEN_ML_CUDA_CAST=0` restores the older kernels for A/B checks.
+  - `ml-plan-compile!` and `ml-compile-fast` lower graph casts (`t-to-bf16`, `t-to-f16`, `t-to-f32`) to that verb, fold 16-bit transposes into cuBLAS GEMM / BMM flags, and differentiate every cast (`d cast(x) = cast(dy)`).
+  - `dlrm-forward` (16-bit TBE table), `mtml-forward` (MMoE) and `session-forward` (self-attention session ranker) take a precision switch: `'f32`, or `'bf16` / `'f16` with the autocast op policy, for inference and training. `tests/ml/m13_cr9_bf16_fullmodel_test.aln` checks them against the FP32 graphs and `bench/ml/bench_cr9_bf16_fullmodel.aln` times BF16 against FP32.
 - **FlashAttention-2 and Tensor Core `mma.sync` / `cp.async` (`lib/exp/ml/flash_attn.aln`)**:
   - `flash-attn-fwd-kernel` emits a tiled online-softmax FlashAttention-2 forward kernel (`O` and log-sum-exp `L` in `O(N)` memory, supporting causal and non-causal masks).
   - `flash-attn-bwd-kernel` emits the matching tiled recomputation backward kernel (`dQ`, `dK`, `dV` in `O(N)` memory).
@@ -1560,7 +1564,6 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-1-light.svg"><img src="assets/bench/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-2-light.svg"><img src="assets/bench/ml-2-light.svg" alt="Alien-ML vs PyTorch CPU: Graph Plan Compile (ms)" width="390"></picture>
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
@@ -1889,7 +1892,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test & Benchmark Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln)
-- **Library Modules (`lib/exp/ml/`, 189 `.aln` modules total; 134 primary domain modules highlighted below)**:
+- **Library Modules (`lib/exp/ml/`, 190 `.aln` modules total; 134 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).

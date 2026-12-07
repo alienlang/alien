@@ -2250,4 +2250,5 @@
       (equal nm "rt_ffi_parse_f64_to")
       (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
       (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
-      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")))
+      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")
+      (equal nm "rt_ffi_write_bytes") (equal nm "rt_ffi_write_i64_dec")))

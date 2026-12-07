@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "meta": {
-    "source": "bench/dw/ (commit 27e0404e)",
+    "source": "bench/dw/ (commit 6a604aed2)",
     "platform": "Linux x86-64 (AMD EPYC Genoa, cores 0-7)",
     "rows": 1000000,
     "metric": "p50_ms",
@@ -15,7 +15,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 0.67,
+        "aliendw": 0.53,
         "duckdb": 1.31,
         "polars": 1.54,
         "datafusion": 3.64,
@@ -38,7 +38,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 4.85,
+        "aliendw": 2.56,
         "datafusion": 4.86,
         "duckdb": 5.32,
         "polars": 6.67
@@ -60,7 +60,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 5.0,
+        "aliendw": 3.22,
         "datafusion": 10.33,
         "duckdb": 10.76,
         "polars": 23.09
@@ -82,7 +82,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 3.23,
+        "aliendw": 2.88,
         "duckdb": 4.56,
         "datafusion": 4.82,
         "polars": 10.9
@@ -116,7 +116,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 17.16,
+        "aliendw": 14.95,
         "polars": 49.46,
         "duckdb": 187.69
       }
@@ -137,7 +137,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 7.69,
+        "aliendw": 6.26,
         "duckdb": 7.99,
         "datafusion": 9.89,
         "polars": 10.32,
