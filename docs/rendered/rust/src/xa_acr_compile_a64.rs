@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 68 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 13 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -686,6 +686,8 @@ fn xa_acr_a64_cfg_resolve(raw_vec: Val, i: Val, nb: Val, lbl_map: Val, jtbl_map:
                 } else {
                     cons(ts, None)
                 }
+            } else if (!jtbl_map.is_none()) {
+                panic!("{}", xa_cat4("acr-cfg-a64: jump table ", targ.to_string(), " missing from .data metadata in ", fn_name));
             } else {
                 let t1 = xa_acr_a64_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, None);
                 let ts = (if t1.is_none() { xa_acr_a64_all_jtbl_targets(raw_vec, 0, nb, None) } else { t1 });
@@ -1237,6 +1239,25 @@ fn xa_acr_a64_st_expect_cfg_err(label: Val, fn_name: Val, ir: Val) -> Val {
     }
 }
 
+/// Like xa-acr-a64-st-expect-cfg-err, verifying with the exact jump-table map jm and requiring an acr-cfg-a64 reject
+/// whose message contains needle.
+// local
+// !caps: !try
+fn xa_acr_a64_st_expect_cfg_err_jt(label: Val, fn_name: Val, ir: Val, jm: Val, needle: Val) -> Val {
+    let r = xa_try(
+        (|| {
+            xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir, jm)
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("err")) &&
+        al_truthy(&(xa_acr_a64_starts_with_p(al_at(r, 1), "acr-cfg-a64:"))) &&
+        (string_find(al_at(r, 1), needle, 0) >= 0)) {
+        true
+    } else {
+        panic!("{}", concat("acr-a64-selftest: expected CFG reject containing \"", needle, "\" for ", label, ": ", format_sexp(r)));
+    }
+}
+
 /// Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
 // local
 fn xa_acr_a64_lower_and_verify_opt(man: Val, opt_data: Val, opt_rforms: Val, merged_sigs: Val, td: Val) -> Val {
@@ -1684,6 +1705,20 @@ fn xa_acr_a64_st_cfg_cases() -> Val {
         vec![sym("lbl"), 90000002],
         vec![sym("b"), "other_fn"]
     ]);
+    let m5_ir = vec![
+        vec![sym("lbl"), "f_jt_missing"],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("lbl"), ".Ldisp"],
+        vec![sym("adr-lbl"), 16, "xjtbl_9"],
+        vec![sym("ldr-rx"), 16, 16, 0, 1],
+        vec![sym("br"), 16],
+        vec![sym("lbl"), "xjta_1"],
+        vec![sym("ret")],
+        vec![sym("lbl"), "xjtb_2"],
+        vec![sym("b"), ".Ldisp"]
+    ];
+    let _m5 = xa_acr_a64_st_expect_cfg_err_jt("jtbl-missing-table", "f_jt_missing", m5_ir, xa_sb_put("xjtbl_1", vec!["xjtb_2"], HashMap::new()), "missing from .data metadata");
+    let _m5e = xa_acr_a64_st_expect_cfg_err_jt("jtbl-missing-table-empty-map", "f_jt_missing", m5_ir, HashMap::new(), "missing from .data metadata");
     let dt_ok = xa_acr_verify_post_ra_cfg_a64("f_dead_tramp", vec![
         vec![sym("lbl"), "f_dead_tramp"],
         vec![sym("bl"), "rt_acr_poll"],
