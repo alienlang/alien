@@ -25,12 +25,12 @@
   (def- fmin ((a f64) (b f64)) -> f64
     (if (f64< a b) a b))
 
-  ;; Computes dot(a[a0..aend-1], b[b0..]) with direct stepping cursors.
-  (def- dot-slice ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (aend i64) (acc f64)) -> f64
-    (if (fx>= a0 aend)
+  ;; Computes dot(a[a0+k], b[b0+k]) for k in [0..len-1] with one IV k (#505 BCE + 4x unroll).
+  (def- dot-slice ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n)
       acc
-      (dot-slice a (fx+ a0 1) b (fx+ b0 1) aend
-        (f64+ acc (f64* (f64-vec-ref a a0) (f64-vec-ref b b0))))))
+      (dot-slice a a0 b b0 (fx+ k 1) n
+        (f64+ acc (f64* (f64-vec-ref a (fx+ a0 k)) (f64-vec-ref b (fx+ b0 k)))))))
 
   ;; Computes exact dot product of two full vectors via 256-bit AVX2+FMA3 f64-vec-dot.
   (def- dot-full ((a &f64-vec) (b &f64-vec) (k i64) (n i64) (acc f64)) -> f64
@@ -44,51 +44,61 @@
   (def- scaled-eye ((dst !f64-vec) (n i64) (i i64) (beta f64)) -> f64-vec
     (if (fx>= i n)
       dst
-      (scaled-eye (f64-vec-set dst (fx+ (fx* i n) i) beta) n (fx+ i 1) beta)))
+      (scaled-eye (f64-vec-set dst (fx+ (fx* n i) i) beta) n (fx+ i 1) beta)))
+
+  ;; Symmetrizes upper-triangle row i for j in [i+1..n-1] with single IV j (#505 writable BCE).
+  (def- sym-row-loop ((m &f64-vec) (dst !f64-vec) (n i64) (i i64) (ibase i64) (j i64)) -> !f64-vec
+    (if (fx>= j n)
+      dst
+      (let* ((ij (fx+ ibase j))
+             (ji (fx+ (fx* n j) i))
+             (avg (f64* 0.5 (f64+ (f64-vec-ref m ij) (f64-vec-ref m ji)))))
+        (sym-row-loop m (f64-vec-set (f64-vec-set dst ij avg) ji avg) n i ibase (fx+ j 1)))))
 
   ;; Symmetrizes a square n x n matrix M into 0.5 * (M + M^T).
   (def- symmetrize-loop ((m &f64-vec) (dst !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
-    (cond
-      ((fx>= i n) dst)
-      ((fx>= j n) (symmetrize-loop m dst n (fx+ i 1) (fx+ i 1)))
-      ((fx= i j)
-       (symmetrize-loop m (f64-vec-set dst (fx+ (fx* i n) i) (f64-vec-ref m (fx+ (fx* i n) i))) n i (fx+ j 1)))
-      (t
-       (let ((avg (f64* 0.5 (f64+ (f64-vec-ref m (fx+ (fx* i n) j)) (f64-vec-ref m (fx+ (fx* j n) i))))))
-         (symmetrize-loop m
-           (f64-vec-set (f64-vec-set dst (fx+ (fx* i n) j) avg) (fx+ (fx* j n) i) avg)
-           n i (fx+ j 1))))))
+    (if (fx>= i n)
+      dst
+      (let* ((ibase (fx* i n))
+             ((d1 !f64-vec) (f64-vec-set dst (fx+ ibase i) (f64-vec-ref m (fx+ ibase i)))))
+        (symmetrize-loop m (sym-row-loop m d1 n i ibase (fx+ i 1)) n (fx+ i 1) 0))))
+
+  ;; Transposes row i of src into column i of dst using single IV j (#505 writable BCE via n*j).
+  (def- transpose-sq-row ((src &f64-vec) (dst !f64-vec) (n i64) (i i64) (ibase i64) (j i64)) -> !f64-vec
+    (if (fx>= j n)
+      dst
+      (transpose-sq-row src (f64-vec-set dst (fx+ (fx* n j) i) (f64-vec-ref src (fx+ ibase j))) n i ibase (fx+ j 1))))
 
   ;; Transposes square n x n matrix src into dst for contiguous dot products in matmul.
   (def- transpose-sq ((src &f64-vec) (dst !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
-    (cond
-      ((fx>= i n) dst)
-      ((fx>= j n) (transpose-sq src dst n (fx+ i 1) 0))
-      (t
-       (transpose-sq src
-         (f64-vec-set dst (fx+ (fx* j n) i) (f64-vec-ref src (fx+ (fx* i n) j)))
-         n i (fx+ j 1)))))
+    (if (fx>= i n)
+      dst
+      (transpose-sq src (transpose-sq-row src dst n i (fx* i n) 0) n (fx+ i 1) 0)))
+
+  ;; Computes row i of dense matrix product A * B^T using single IV j (#505 BCE).
+  (def- matmul-bt-row ((a &f64-vec) (bt &f64-vec) (dst !f64-vec) (n i64) (a0 i64) (j i64)) -> !f64-vec
+    (if (fx>= j n)
+      dst
+      (matmul-bt-row a bt (f64-vec-set dst (fx+ a0 j) (dot-slice a a0 bt (fx* n j) 0 n 0.0)) n a0 (fx+ j 1))))
 
   ;; Computes dense n x n matrix product A * B via B^T for unit-stride inner dots.
   (def- matmul-bt-loop ((a &f64-vec) (bt &f64-vec) (dst !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
-    (cond
-      ((fx>= i n) dst)
-      ((fx>= j n) (matmul-bt-loop a bt dst n (fx+ i 1) 0))
-      (t
-       (let* ((a0 (fx* i n)) (v (dot-slice a a0 bt (fx* j n) (fx+ a0 n) 0.0)))
-         (matmul-bt-loop a bt (f64-vec-set dst (fx+ a0 j) v) n i (fx+ j 1))))))
+    (if (fx>= i n)
+      dst
+      (matmul-bt-loop a bt (matmul-bt-row a bt dst n (fx* i n) 0) n (fx+ i 1) 0)))
 
   ;; Computes A * B where B is known symmetric (B^T = B, skipping transpose).
   (def- matmul-sym-r ((a &f64-vec) (bsym &f64-vec) (n i64)) -> f64-vec
     (matmul-bt-loop a bsym (f64-vec-make (fx* n n) 0.0) n 0 0))
 
-  ;; Solves L * Y = A for row i across columns j = 0..n-1 with direct stepping cursors.
-  (def- solve-l-row-axpy ((y !f64-vec) (i0 i64) (k0 i64) (iend i64) (lik f64)) -> !f64-vec
-    (if (fx>= i0 iend)
+  ;; Solves L * Y = A row elimination y[ibase+j] -= lik * y[kbase+j] with single IV j (#505 writable BCE).
+  (def- solve-l-row-axpy ((y !f64-vec) (ibase i64) (kbase i64) (j i64) (n i64) (lik f64)) -> !f64-vec
+    (if (fx>= j n)
       y
-      (solve-l-row-axpy
-        (f64-vec-set y i0 (f64- (f64-vec-ref y i0) (f64* lik (f64-vec-ref y k0))))
-        (fx+ i0 1) (fx+ k0 1) iend lik)))
+      (let ((idx (fx+ ibase j)))
+        (solve-l-row-axpy
+          (f64-vec-set y idx (f64- (f64-vec-ref y idx) (f64* lik (f64-vec-ref y (fx+ kbase j)))))
+          ibase kbase (fx+ j 1) n lik))))
 
   ;; Applies k = 0..i-1 row eliminations to row i of Y = L^{-1} A.
   (def- solve-l-row-k ((l &f64-vec) (y !f64-vec) (n i64) (i i64) (ibase i64) (k i64)) -> !f64-vec
@@ -97,62 +107,175 @@
       (let ((lik (f64-vec-ref l (fx+ ibase k))))
         (if (f64= lik 0.0)
           (solve-l-row-k l y n i ibase (fx+ k 1))
-          (solve-l-row-k l (solve-l-row-axpy y ibase (fx* k n) (fx+ ibase n) lik) n i ibase (fx+ k 1))))))
+          (solve-l-row-k l (solve-l-row-axpy y ibase (fx* k n) 0 n lik) n i ibase (fx+ k 1))))))
 
-  ;; Scales row i of Y by 1 / L[i, i] with direct cursor.
-  (def- scale-row-in ((y !f64-vec) (i0 i64) (iend i64) (inv-d f64)) -> !f64-vec
-    (if (fx>= i0 iend)
+  ;; Scales row i of Y by 1 / L[i, i] with single IV j (#505 writable BCE).
+  (def- scale-row-in ((y !f64-vec) (ibase i64) (j i64) (n i64) (inv-d f64)) -> !f64-vec
+    (if (fx>= j n)
       y
-      (scale-row-in (f64-vec-set y i0 (f64* (f64-vec-ref y i0) inv-d)) (fx+ i0 1) iend inv-d)))
+      (let ((idx (fx+ ibase j)))
+        (scale-row-in (f64-vec-set y idx (f64* (f64-vec-ref y idx) inv-d)) ibase (fx+ j 1) n inv-d))))
 
-  ;; Solves L * Y = A in place on a copy of A with contiguous row operations.
-  (def- solve-l-all ((l &f64-vec) (y !f64-vec) (n i64) (i i64)) -> f64-vec
+  ;; Solves L * Y = A in place inside mutable scratch buffer y, keeping unique !f64-vec ownership for reuse.
+  (def- solve-l-all-mut ((l &f64-vec) (y !f64-vec) (n i64) (i i64)) -> !f64-vec
     (if (fx>= i n)
       y
       (let* ((ibase (fx* i n))
              ((y1 !f64-vec) (solve-l-row-k l y n i ibase 0))
-             ((y2 !f64-vec) (scale-row-in y1 ibase (fx+ ibase n) (f64/ 1.0 (f64-vec-ref l (fx+ ibase i))))))
-        (solve-l-all l y2 n (fx+ i 1)))))
+             ((y2 !f64-vec) (scale-row-in y1 ibase 0 n (f64/ 1.0 (f64-vec-ref l (fx+ ibase i))))))
+        (solve-l-all-mut l y2 n (fx+ i 1)))))
 
-  ;; Computes dot(T[r0..rend-1], LX_col[c0..]) with direct stepping cursors for T * L_X.
-  (def- mul-lx-dot ((tmat &f64-vec) (lxt &f64-vec) (r0 i64) (c0 i64) (rend i64) (acc f64)) -> f64
-    (if (fx>= r0 rend)
+  ;; Copies src[0..nn-1] into mutable scratch buffer dst in place with single IV k (#505 writable BCE).
+  (def- copy-vec-in ((src &f64-vec) (dst !f64-vec) (k i64) (nn i64)) -> !f64-vec
+    (if (fx>= k nn)
+      dst
+      (copy-vec-in src (f64-vec-set dst k (f64-vec-ref src k)) (fx+ k 1) nn)))
+
+  ;; Computes dot(T[rb+k], LXT[cb+k]) for k in [c..n-1] with single IV k (#505 BCE + 4x unroll).
+  (def- mul-lx-dot ((tmat &f64-vec) (lxt &f64-vec) (rb i64) (cb i64) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n)
       acc
-      (mul-lx-dot tmat lxt (fx+ r0 1) (fx+ c0 1) rend
-        (f64+ acc (f64* (f64-vec-ref tmat r0) (f64-vec-ref lxt c0))))))
+      (mul-lx-dot tmat lxt rb cb (fx+ k 1) n
+        (f64+ acc (f64* (f64-vec-ref tmat (fx+ rb k)) (f64-vec-ref lxt (fx+ cb k)))))))
+
+  ;; Computes row r of B = T * L_X with single IV c (#505 BCE).
+  (def- mul-lx-row ((tmat &f64-vec) (lxt &f64-vec) (dst !f64-vec) (n i64) (rb i64) (c i64)) -> !f64-vec
+    (if (fx>= c n)
+      dst
+      (mul-lx-row tmat lxt (f64-vec-set dst (fx+ rb c) (mul-lx-dot tmat lxt rb (fx* n c) c n 0.0)) n rb (fx+ c 1))))
 
   ;; Computes B = T * L_X where L_X is lower-triangular (only k in [c..n-1] nonzero).
   (def- mul-lx-loop ((tmat &f64-vec) (lxt &f64-vec) (dst !f64-vec) (n i64) (r i64) (c i64)) -> f64-vec
-    (cond
-      ((fx>= r n) dst)
-      ((fx>= c n) (mul-lx-loop tmat lxt dst n (fx+ r 1) 0))
-      (t
-       (let* ((rb (fx* r n))
-              (cb (fx* c n))
-              (v (mul-lx-dot tmat lxt (fx+ rb c) (fx+ cb c) (fx+ rb n) 0.0)))
-         (mul-lx-loop tmat lxt (f64-vec-set dst (fx+ rb c) v) n r (fx+ c 1))))))
+    (if (fx>= r n)
+      dst
+      (mul-lx-loop tmat lxt (mul-lx-row tmat lxt dst n (fx* r n) 0) n (fx+ r 1) 0)))
 
-  ;; Builds B_j = L_S^{-1} * A_j * L_X for all j = 0..m-1 so M[i,j] = <B_i, B_j>_F.
-  (def- build-b-list ((amats (vec f64-vec)) (ls &f64-vec) (lxt &f64-vec) (n i64) (j i64) (m i64)
-                      (acc (list f64-vec))) -> (vec f64-vec)
+  ;; Packs contiguous slice src[soff+0..cnt-1] into dst[doff+0..cnt-1] with single IV k (#505 writable BCE).
+  (def- copy-slice-in ((src &f64-vec) (soff i64) (dst !f64-vec) (doff i64) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt)
+      dst
+      (copy-slice-in src soff (f64-vec-set dst (fx+ doff k) (f64-vec-ref src (fx+ soff k))) doff (fx+ k 1) cnt)))
+
+  ;; Packs row r of all m constraint matrices into super-row dst[j*n + 0..n-1] = A_j[r, 0..n-1].
+  (def- pack-srow-j ((amats (vec f64-vec)) (dst !f64-vec) (rbase i64) (n i64) (j i64) (m i64)) -> f64-vec
+    (if (fx>= j m)
+      dst
+      (pack-srow-j amats (copy-slice-in (at amats j) rbase dst (fx* n j) 0 n) rbase n (fx+ j 1) m)))
+
+  ;; Pre-packs constant constraint matrices A_0..A_{m-1} into n super-rows of length m*n for AVX2 Schur solve.
+  (def- pack-amats-srows ((amats (vec f64-vec)) (rows (!vec f64-vec)) (n i64) (m i64) (mn i64) (r i64))
+    -> (vec f64-vec)
+    (if (fx>= r n)
+      rows
+      (pack-amats-srows amats (vec-set rows r (pack-srow-j amats (f64-vec-make mn 0.0) (fx* r n) n 0 m))
+        n m mn (fx+ r 1))))
+
+  ;; Applies k = 0..i-1 triangular eliminations to super-row i via in-place 256-bit AVX2+FMA3 f64-vec-axpy.
+  (def- solve-l-srow-k ((ls &f64-vec) (trows (&vec f64-vec)) (row !f64-vec) (ibase i64) (k i64) (i i64)) -> !f64-vec
+    (if (fx>= k i)
+      row
+      (let ((lik (f64-vec-ref ls (fx+ ibase k))))
+        (if (f64= lik 0.0)
+          (solve-l-srow-k ls trows row ibase (fx+ k 1) i)
+          (solve-l-srow-k ls trows (f64-vec-axpy (f64- 0.0 lik) (vec-ref trows k) row) ibase (fx+ k 1) i)))))
+
+  ;; Solves L_S * [T_0 | ... | T_{m-1}] = [A_0 | ... | A_{m-1}] in one batched AVX2+FMA3 pass.
+  (def- solve-l-batched ((ls &f64-vec) (srows-a (&vec f64-vec)) (trows (!vec f64-vec)) (n i64) (i i64))
+    -> (vec f64-vec)
+    (if (fx>= i n)
+      trows
+      (let* ((ibase (fx* i n))
+             ((r0 !f64-vec) (f64-vec-scale (vec-ref srows-a i) 1.0))
+             ((r1 !f64-vec) (solve-l-srow-k ls trows r0 ibase 0 i))
+             (r2 (f64-vec-scale r1 (f64/ 1.0 (f64-vec-ref ls (fx+ ibase i))))))
+        (solve-l-batched ls srows-a (vec-set trows i r2) n (fx+ i 1)))))
+
+  ;; Transposes column k of row r across all m matrices: col[j*n + r] = tr[j*n + k] (#505 writable BCE).
+  (def- trows-to-col-j ((tr &f64-vec) (col !f64-vec) (n i64) (k i64) (r i64) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m)
+      col
+      (let ((jb (fx* n j)))
+        (trows-to-col-j tr (f64-vec-set col (fx+ jb r) (f64-vec-ref tr (fx+ jb k))) n k r (fx+ j 1) m))))
+
+  ;; Builds super-column tcols[k][j*n + r] = T_j[r, k] across all rows r = 0..n-1.
+  (def- build-tcol-r ((trows (&vec f64-vec)) (col !f64-vec) (n i64) (m i64) (k i64) (r i64)) -> f64-vec
+    (if (fx>= r n)
+      col
+      (build-tcol-r trows (trows-to-col-j (vec-ref trows r) col n k r 0 m) n m k (fx+ r 1))))
+
+  ;; Converts row-major super-rows trows into column-major super-columns tcols for batched T * L_X.
+  (def- build-tcols ((trows (&vec f64-vec)) (tcols (!vec f64-vec)) (n i64) (m i64) (mn i64) (k i64)) -> (vec f64-vec)
+    (if (fx>= k n)
+      tcols
+      (build-tcols trows (vec-set tcols k (build-tcol-r trows (f64-vec-make mn 0.0) n m k 0)) n m mn (fx+ k 1))))
+
+  ;; Accumulates bcol[c] += sum_{k=c+1..n-1} L_X[k, c] * tcols[k] via in-place 256-bit AVX2+FMA3 axpy.
+  (def- mul-lx-bcol-k ((tcols (&vec f64-vec)) (lx &f64-vec) (bc !f64-vec) (n i64) (c i64) (k i64)) -> f64-vec
+    (if (fx>= k n)
+      bc
+      (let ((lxkc (f64-vec-ref lx (fx+ (fx* k n) c))))
+        (if (f64= lxkc 0.0)
+          (mul-lx-bcol-k tcols lx bc n c (fx+ k 1))
+          (mul-lx-bcol-k tcols lx (f64-vec-axpy lxkc (vec-ref tcols k) bc) n c (fx+ k 1))))))
+
+  ;; Computes all n super-columns bcols[c] = (T * L_X)[:, c] across all m matrices via AVX2+FMA3.
+  (def- build-bcols ((tcols (&vec f64-vec)) (lx &f64-vec) (bcols (!vec f64-vec)) (n i64) (c i64)) -> (vec f64-vec)
+    (if (fx>= c n)
+      bcols
+      (let* (((b0 !f64-vec) (f64-vec-scale (vec-ref tcols c) (f64-vec-ref lx (fx+ (fx* c n) c))))
+             (bc (mul-lx-bcol-k tcols lx b0 n c (fx+ c 1))))
+        (build-bcols tcols lx (vec-set bcols c bc) n (fx+ c 1)))))
+
+  ;; Unpacks contiguous columns of B_j^T from bcols[0..n-1] into flat n x n buffer dst.
+  (def- unpack-bj-c ((bcols (&vec f64-vec)) (dst !f64-vec) (joff i64) (n i64) (c i64)) -> f64-vec
+    (if (fx>= c n)
+      dst
+      (unpack-bj-c bcols (copy-slice-in (vec-ref bcols c) joff dst (fx* c n) 0 n) joff n (fx+ c 1))))
+
+  ;; Unpacks all m B_j^T matrices from batched super-columns bcols (same Frobenius inner products as B_j).
+  (def- unpack-bmats-j ((bcols (&vec f64-vec)) (bmats (!vec f64-vec)) (n i64) (nn i64) (j i64) (m i64))
+    -> (vec f64-vec)
+    (if (fx>= j m)
+      bmats
+      (unpack-bmats-j bcols (vec-set bmats j (unpack-bj-c bcols (f64-vec-make nn 0.0) (fx* n j) n 0))
+        n nn (fx+ j 1) m)))
+
+  ;; Computes B_j^T = (L_S^{-1} * A_j * L_X)^T for all j = 0..m-1 via batched 256-bit AVX2+FMA3 super-matrix.
+  (def- build-b-batched ((srows-a (&vec f64-vec)) (ls &f64-vec) (lx &f64-vec) (n i64) (m i64)) -> (vec f64-vec)
+    (let* ((mn (fx* m n))
+           (nn (fx* n n))
+           (empty (f64-vec-make 0 0.0))
+           (trows (solve-l-batched ls srows-a (vec-make n empty) n 0))
+           (tcols (build-tcols trows (vec-make n empty) n m mn 0))
+           (bcols (build-bcols tcols lx (vec-make n empty) n 0)))
+      (unpack-bmats-j bcols (vec-make m empty) n nn 0 m)))
+
+  ;; Builds B_j = L_S^{-1} * A_j * L_X for all j = 0..m-1 reusing one scratch buffer tbuf for L_S^{-1} * A_j.
+  (def- build-b-list ((amats (vec f64-vec)) (ls &f64-vec) (lxt &f64-vec) (tbuf !f64-vec)
+                      (n i64) (nn i64) (j i64) (m i64) (acc (list f64-vec))) -> (vec f64-vec)
     (if (fx>= j m)
       (apply vec (reverse acc))
-      (let* ((tj (solve-l-all ls (f64-vec-scale (at amats j) 1.0) n 0))
-             (bj (mul-lx-loop tj lxt (f64-vec-make (fx* n n) 0.0) n 0 0)))
-        (build-b-list amats ls lxt n (fx+ j 1) m (cons bj acc)))))
+      (let* (((t0 !f64-vec) (copy-vec-in (at amats j) tbuf 0 nn))
+             ((tj !f64-vec) (solve-l-all-mut ls t0 n 0))
+             (bj (mul-lx-loop tj lxt (f64-vec-make nn 0.0) n 0 0)))
+        (build-b-list amats ls lxt tj n nn (fx+ j 1) m (cons bj acc)))))
+
+  ;; Assembles row i of symmetric Schur complement M[i, j] = <B_i, B_j>_F for j in [i..m-1].
+  (def- build-schur-row ((bmats (vec f64-vec)) (bi &f64-vec) (mmat !f64-vec) (m i64) (i i64) (ibase i64) (j i64)) -> !f64-vec
+    (if (fx>= j m)
+      mmat
+      (let ((v (f64-vec-dot bi (at bmats j))))
+        (if (fx= i j)
+          (build-schur-row bmats bi (f64-vec-set mmat (fx+ ibase i) v) m i ibase (fx+ j 1))
+          (build-schur-row bmats bi
+            (f64-vec-set (f64-vec-set mmat (fx+ ibase j) v) (fx+ (fx* m j) i) v)
+            m i ibase (fx+ j 1))))))
 
   ;; Assembles symmetric Schur complement M[i, j] = <B_i, B_j>_F for 0 <= i <= j < m.
   (def- build-schur-loop ((bmats (vec f64-vec)) (mmat !f64-vec) (m i64) (nn i64) (i i64) (j i64)) -> f64-vec
-    (cond
-      ((fx>= i m) mmat)
-      ((fx>= j m) (build-schur-loop bmats mmat m nn (fx+ i 1) (fx+ i 1)))
-      (t
-       (let ((v (dot-full (at bmats i) (at bmats j) 0 nn 0.0)))
-         (if (fx= i j)
-           (build-schur-loop bmats (f64-vec-set mmat (fx+ (fx* i m) i) v) m nn i (fx+ j 1))
-           (build-schur-loop bmats
-             (f64-vec-set (f64-vec-set mmat (fx+ (fx* i m) j) v) (fx+ (fx* j m) i) v)
-             m nn i (fx+ j 1)))))))
+    (if (fx>= i m)
+      mmat
+      (build-schur-loop bmats (build-schur-row bmats (at bmats i) mmat m i (fx* i m) i) m nn (fx+ i 1) 0)))
 
   ;; Finds maximum diagonal entry of m x m matrix M for scale-aware Tikhonov regularization.
   (def- diag-max-loop ((mmat &f64-vec) (m i64) (i i64) (acc f64)) -> f64
@@ -243,20 +366,18 @@
           ((r/Ok _) (r/Ok (cons alpha cand)))
           ((r/Err _) (safe-pd-step mat dmat n (f64* 0.5 alpha) (fx- tries 1) lim))))))
 
-  ;; Forms W = sigma*mu*S^{-1} - X - K * S^{-1} for HKM predictor (sigma=0, K=X*R_d) or corrector.
-  (def- build-hkm-w ((x &f64-vec) (sinv &f64-vec) (ksinv &f64-vec) (sig-mu f64) (dst !f64-vec) (k i64) (nn i64))
-    -> f64-vec
-    (if (fx>= k nn)
-      dst
-      (let ((v (f64- (f64- (f64* sig-mu (f64-vec-ref sinv k)) (f64-vec-ref x k)) (f64-vec-ref ksinv k))))
-        (build-hkm-w x sinv ksinv sig-mu (f64-vec-set dst k v) (fx+ k 1) nn))))
+  ;; Forms W = sigma*mu*S^{-1} - X - K * S^{-1} via 256-bit AVX2+FMA3 in-place axpys.
+  (def- build-hkm-w ((x &f64-vec) (sinv &f64-vec) (ksinv &f64-vec) (sig-mu f64)) -> f64-vec
+    (let* (((t0 !f64-vec) (if (f64= sig-mu 0.0)
+                            (f64-vec-scale x -1.0)
+                            (f64-vec-axpy -1.0 x (f64-vec-scale sinv sig-mu)))))
+      (f64-vec-axpy -1.0 ksinv t0)))
 
-  ;; Computes K = eta * dX_aff * dS_aff + X * M_in (used for both RHS and dX back-substitution).
-  (def- add-scaled-mats ((a &f64-vec) (b &f64-vec) (eta f64) (dst !f64-vec) (k i64) (nn i64)) -> f64-vec
-    (if (fx>= k nn)
-      dst
-      (let ((v (f64+ (f64-vec-ref a k) (f64* eta (f64-vec-ref b k)))))
-        (add-scaled-mats a b eta (f64-vec-set dst k v) (fx+ k 1) nn))))
+  ;; Computes K = eta * dX_aff * dS_aff + X * M_in via 256-bit AVX2+FMA3 in-place axpy.
+  (def- add-scaled-mats ((a &f64-vec) (b &f64-vec) (eta f64)) -> f64-vec
+    (if (f64= eta 0.0)
+      (f64-vec-scale a 1.0)
+      (f64-vec-axpy eta b (f64-vec-scale a 1.0))))
 
   ;; Divides every entry of a vector directly by a positive scalar (safe against 1/s overflow).
   (def- div-vec-loop ((v &f64-vec) (dst !f64-vec) (s f64) (k i64) (n i64)) -> f64-vec
@@ -283,6 +404,13 @@
       (and (lc/f64-finite-p mag)
            (f64> (fabs v) (f64* 1.0e4 (f64* (f64* (f64 (fx+ n 1)) 2.220446049250313e-16) mag))))))
 
+  ;; Exact O(n) necessary PSD check: returns nil immediately if any diagonal M[i, i] < -tol.
+  (def- diag-min-ok? ((m &f64-vec) (n i64) (neg-tol f64) (i i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((f64< (f64-vec-ref m (fx+ (fx* n i) i)) neg-tol) nil)
+      (t (diag-min-ok? m n neg-tol (fx+ i 1)))))
+
   ;; Checks independent Farkas certificate on normalized data: b^T y_hat = 1 and -sum y_hat_i A_i >= -cert-tol.
   (def- (check-primal-infeas a) ((amats (vec f64-vec)) (b f64-vec) (y f64-vec) (n i64) (m i64)
                                  (cert-tol f64) (iter i64) (lim a)) -> (r/Option sc/SdpSolution)
@@ -294,7 +422,8 @@
             (r/None)
             (let* ((nn (fx* n n))
                    (mray (dual-res-mat amats yhat (f64-vec-make nn 0.0) 0 m nn)))
-              (if (not (lc/f64-vec-all-finite-p mray))
+              (if (or (not (lc/f64-vec-all-finite-p mray))
+                      (not (diag-min-ok? mray n (f64- 0.0 cert-tol) 0)))
                 (r/None)
                 (match (sc/sdp-min-eig mray n lim)
                   ((r/Err _) (r/None))
@@ -374,7 +503,7 @@
         (cons ap0 ad0))))
 
   ;; Performs one Mehrotra predictor-corrector step given Cholesky factors and residuals.
-  (def- (ipm-step a) ((amats (vec f64-vec)) (x f64-vec) (y f64-vec) (s f64-vec)
+  (def- (ipm-step a) ((amats (vec f64-vec)) (srows-a (vec f64-vec)) (x f64-vec) (y f64-vec) (s f64-vec)
                       (rp f64-vec) (rd f64-vec) (mu f64) (rel-p f64) (rel-d f64)
                       (n i64) (m i64) (lim a))
     -> (r/Result (vec f64-vec) str)
@@ -388,8 +517,10 @@
             (match (sc/sdp-chol-inv ls n lim)
               ((r/Err e) (r/Err e))
               ((r/Ok sinv)
-               (let* ((lxt (transpose-sq lx (f64-vec-make nn 0.0) n 0 0))
-                      (bmats (build-b-list amats ls lxt n 0 m nil))
+               (let* ((bmats (if (fx> (vec-len srows-a) 0)
+                               (build-b-batched srows-a ls lx n m)
+                               (let ((lxt (transpose-sq lx (f64-vec-make nn 0.0) n 0 0)))
+                                 (build-b-list amats ls lxt (f64-vec-make nn 0.0) n nn 0 m nil))))
                       (mmat (build-schur-loop bmats (f64-vec-make (fx* m m) 0.0) m nn 0 0))
                       (dscale (fmax 1.0 (diag-max-loop mmat m 0 0.0)))
                       (shifts (list 0.0 1.0e-13 1.0e-11 1.0e-9 1.0e-7 1.0e-5)))
@@ -407,7 +538,7 @@
     (let* ((nn (fx* n n))
            (xrd (matmul-sym-r x rd n))
            (xrdsinv (matmul-sym-r xrd sinv n))
-           (waff (build-hkm-w x sinv xrdsinv 0.0 (f64-vec-make nn 0.0) 0 nn))
+           (waff (build-hkm-w x sinv xrdsinv 0.0))
            (haff (schur-rhs-loop amats rp waff (f64-vec-make m 0.0) 0 m nn)))
       (match (sc/sdp-chol-solve lm haff m lim)
         ((r/Err e) (r/Err e))
@@ -415,7 +546,7 @@
          (let* ((ds-aff (dual-res-mat amats dy-aff (f64-vec-scale rd 1.0) 0 m nn))
                 (xds-aff (matmul-sym-r x ds-aff n))
                 (xdss-aff (matmul-sym-r xds-aff sinv n))
-                (dx-raw (build-hkm-w x sinv xdss-aff 0.0 (f64-vec-make nn 0.0) 0 nn))
+                (dx-raw (build-hkm-w x sinv xdss-aff 0.0))
                 (dx-aff (symmetrize-loop dx-raw (f64-vec-make nn 0.0) n 0 0)))
            (match (exact-step-max lx dx-aff n lim)
              ((r/Err e) (r/Err e))
@@ -442,18 +573,18 @@
            (eta (cdr se))
            (inflate (and (f64> (fmax rel-p rel-d) 1.0e-6) (f64< (fmin ap-aff ad-aff) 0.25)))
            (dxds (matmul-sym-r dx-aff ds-aff n))
-           (k-rhs (add-scaled-mats xrd dxds eta (f64-vec-make nn 0.0) 0 nn))
+           (k-rhs (add-scaled-mats xrd dxds eta))
            (ksinv (matmul-sym-r k-rhs sinv n))
-           (wcorr (build-hkm-w x sinv ksinv sig-mu (f64-vec-make nn 0.0) 0 nn))
+           (wcorr (build-hkm-w x sinv ksinv sig-mu))
            (hcorr (schur-rhs-loop amats rp wcorr (f64-vec-make m 0.0) 0 m nn)))
       (match (sc/sdp-chol-solve lm hcorr m lim)
         ((r/Err e) (r/Err e))
         ((r/Ok dy)
          (let* ((ds (dual-res-mat amats dy (f64-vec-scale rd 1.0) 0 m nn))
                 (xds (matmul-sym-r x ds n))
-                (k-dx (add-scaled-mats xds dxds eta (f64-vec-make nn 0.0) 0 nn))
+                (k-dx (add-scaled-mats xds dxds eta))
                 (kdxs (matmul-sym-r k-dx sinv n))
-                (dx-raw (build-hkm-w x sinv kdxs sig-mu (f64-vec-make nn 0.0) 0 nn))
+                (dx-raw (build-hkm-w x sinv kdxs sig-mu))
                 (dx (symmetrize-loop dx-raw (f64-vec-make nn 0.0) n 0 0)))
            (match (exact-step-max lx dx n lim)
              ((r/Err e) (r/Err e))
@@ -619,7 +750,7 @@
       x
       (let* ((ibase (fx* i n))
              ((x1 !f64-vec) (solve-lt-row-k l x n i ibase (fx+ i 1)))
-             ((x2 !f64-vec) (scale-row-in x1 ibase (fx+ ibase n) (f64/ 1.0 (f64-vec-ref l (fx+ ibase i))))))
+             ((x2 !f64-vec) (scale-row-in x1 ibase 0 n (f64/ 1.0 (f64-vec-ref l (fx+ ibase i))))))
         (solve-lt-all l x2 n (fx- i 1)))))
 
   ;; Scales column r of Q by factor vec[r] into dst (for Q * diag(lam^{1/4})).
@@ -712,8 +843,9 @@
         (if (or (f64= diag 0.0) (not (lc/f64-finite-p diag)))
           (r/Err "sdp-ipm: singular R factor in NT QR solve")
           (let* ((ibase (fx* i m))
-                 (r0 (fx+ ibase (fx+ i 1)))
-                 (s (f64- (f64-vec-ref y i) (dot-slice rf r0 y (fx+ i 1) (fx+ ibase m) 0.0))))
+                 (i1 (fx+ i 1))
+                 (r0 (fx+ ibase i1))
+                 (s (f64- (f64-vec-ref y i) (dot-slice rf r0 y i1 0 (fx- m i1) 0.0))))
             (solve-r-vec rf (f64-vec-set y i (f64/ s diag)) m (fx- i 1)))))))
 
   ;; Computes Q_F^T * v + z_p where Q_F is p x m row-major and v has length p.
@@ -813,7 +945,7 @@
     (let* ((nn (fx* n n))
            (rdt (cong-rt-a-r rt rd rmat n))
            (dmat (diag-mat-loop dvec (f64-vec-make nn 0.0) n 0))
-           (rd-plus-d (add-scaled-mats rdt dmat 1.0 (f64-vec-make nn 0.0) 0 nn)))
+           (rd-plus-d (add-scaled-mats rdt dmat 1.0)))
       (match (sc/sdp-svec rd-plus-d n lim)
         ((r/Err e) (r/Err e))
         ((r/Ok sv-aff)
@@ -821,15 +953,15 @@
            ((r/Err e) (r/Err e))
            ((r/Ok dy-a)
             (let* ((ds-ta (dual-res-mat at-mats dy-a (f64-vec-scale rdt 1.0) 0 m nn))
-                   (dx-ta (add-scaled-mats (f64-vec-scale dmat -1.0) ds-ta -1.0 (f64-vec-make nn 0.0) 0 nn)))
+                   (dx-ta (add-scaled-mats (f64-vec-scale dmat -1.0) ds-ta -1.0)))
               (match (nt-step-max dx-ta inv12 n lim)
                 ((r/Err e) (r/Err e))
                 ((r/Ok ap-a)
                  (match (nt-step-max ds-ta inv12 n lim)
                    ((r/Err e) (r/Err e))
                    ((r/Ok ad-a)
-                    (let* ((xa (add-scaled-mats dmat dx-ta ap-a (f64-vec-make nn 0.0) 0 nn))
-                           (sa (add-scaled-mats dmat ds-ta ad-a (f64-vec-make nn 0.0) 0 nn))
+                    (let* ((xa (add-scaled-mats dmat dx-ta ap-a))
+                           (sa (add-scaled-mats dmat ds-ta ad-a))
                            (mu-a (f64/ (fmax 0.0 (dot-full xa sa 0 nn 0.0)) (f64 n)))
                            (se (mehrotra-target mu mu-a ap-a ad-a rel-p rel-d))
                            (sig-mu (car se))
@@ -837,7 +969,7 @@
                            (inflate (and (f64> (fmax rel-p rel-d) 1.0e-6) (f64< (fmin ap-a ad-a) 0.25)))
                            (corr (matmul-sym-r dx-ta ds-ta n))
                            (ht (build-nt-ht dvec corr sig-mu eta (f64-vec-make nn 0.0) n 0 0))
-                           (rd-sub-h (add-scaled-mats rdt ht -1.0 (f64-vec-make nn 0.0) 0 nn)))
+                           (rd-sub-h (add-scaled-mats rdt ht -1.0)))
                       (nt-finish amats at-mats x y s rmat rd ht rd-sub-h rdt inv12 qf rf zp
                         mu rel-p rel-d inflate n m p lim)))))))))))))
 
@@ -855,7 +987,7 @@
            ((r/Err e) (r/Err e))
            ((r/Ok dy)
             (let* ((ds-t (dual-res-mat at-mats dy (f64-vec-scale rdt 1.0) 0 m nn))
-                   (dx-t (add-scaled-mats ht ds-t -1.0 (f64-vec-make nn 0.0) 0 nn)))
+                   (dx-t (add-scaled-mats ht ds-t -1.0)))
               (match (nt-step-max dx-t inv12 n lim)
                 ((r/Err e) (r/Err e))
                 ((r/Ok ap-max)
@@ -875,8 +1007,8 @@
                             (r/Ok (vec (cdr px) (axpy-in (f64-vec-scale y 1.0) dy (car ps) 0 m) (cdr ps)))))))))))))))))))
 
   ;; Main IPM iteration loop checking optimality, normalized Farkas infeasibility, and unboundedness.
-  (def- (ipm-loop a b) ((prob a) (n i64) (m i64) (c f64-vec) (amats (vec f64-vec)) (bv f64-vec)
-                        (x f64-vec) (y f64-vec) (s f64-vec)
+  (def- (ipm-loop a b) ((prob a) (n i64) (m i64) (c f64-vec) (amats (vec f64-vec)) (srows-a (vec f64-vec))
+                        (bv f64-vec) (x f64-vec) (y f64-vec) (s f64-vec)
                         (bnorm f64) (cnorm f64) (tol f64) (iter i64) (max-iters i64)
                         (allow-p1 bool) (use-nt bool) (lim b))
     -> (r/Result sc/SdpSolution str)
@@ -909,7 +1041,7 @@
         ((and allow-p1 (fx>= iter 8) (f64> dobj (f64* 1.0e4 (f64+ 1.0 cnorm))) (f64> rel-p 1.0e-2))
          (match (phase1-primal-infeas n m amats bv iter lim)
            ((r/Some sol) (r/Ok sol))
-           ((r/None) (ipm-advance prob n m c amats bv x y s rp rd mu rel-p rel-d bnorm cnorm tol iter max-iters allow-p1 use-nt lim))))
+           ((r/None) (ipm-advance prob n m c amats srows-a bv x y s rp rd mu rel-p rel-d bnorm cnorm tol iter max-iters allow-p1 use-nt lim))))
         (t
          (let ((pinf (if (fx>= iter 3) (check-primal-infeas amats bv y n m 1.0e-10 iter lim) (r/None))))
            (match pinf
@@ -919,20 +1051,20 @@
                 (match dinf
                   ((r/Some sol) (r/Ok sol))
                   ((r/None)
-                   (ipm-advance prob n m c amats bv x y s rp rd mu rel-p rel-d bnorm cnorm tol iter max-iters allow-p1 use-nt lim)))))))))))
+                   (ipm-advance prob n m c amats srows-a bv x y s rp rd mu rel-p rel-d bnorm cnorm tol iter max-iters allow-p1 use-nt lim)))))))))))
 
   ;; Advances one HKM (or NT+QR) step and falls back to infeasibility certification on breakdown.
-  (def- (ipm-advance a b) ((prob a) (n i64) (m i64) (c f64-vec) (amats (vec f64-vec)) (bv f64-vec)
-                           (x f64-vec) (y f64-vec) (s f64-vec) (rp f64-vec) (rd f64-vec) (mu f64)
+  (def- (ipm-advance a b) ((prob a) (n i64) (m i64) (c f64-vec) (amats (vec f64-vec)) (srows-a (vec f64-vec))
+                           (bv f64-vec) (x f64-vec) (y f64-vec) (s f64-vec) (rp f64-vec) (rd f64-vec) (mu f64)
                            (rel-p f64) (rel-d f64) (bnorm f64) (cnorm f64) (tol f64) (iter i64)
                            (max-iters i64) (allow-p1 bool) (use-nt bool) (lim b))
     -> (r/Result sc/SdpSolution str)
     (let ((step-res (if use-nt
                       (nt-step amats x y s rp rd mu rel-p rel-d n m lim)
-                      (ipm-step amats x y s rp rd mu rel-p rel-d n m lim))))
+                      (ipm-step amats srows-a x y s rp rd mu rel-p rel-d n m lim))))
       (match step-res
         ((r/Ok nxt)
-         (ipm-loop prob n m c amats bv (at nxt 0) (at nxt 1) (at nxt 2)
+         (ipm-loop prob n m c amats srows-a bv (at nxt 0) (at nxt 1) (at nxt 2)
            bnorm cnorm tol (fx+ iter 1) max-iters allow-p1 use-nt lim))
         ((r/Err e)
          (match (try-infeas-cert n m c amats bv x y iter allow-p1 lim)
@@ -951,12 +1083,16 @@
            (bd (fmax 1.0 (fmax cnorm amax)))
            (x0 (scaled-eye (f64-vec-make nn 0.0) n 0 bp))
            (y0 (f64-vec-make m 0.0))
-           (s0 (scaled-eye (f64-vec-make nn 0.0) n 0 bd)))
-      (match (ipm-loop prob n m c amats bv x0 y0 s0 bnorm cnorm tol 0 max-iters allow-p1 nil lim)
+           (s0 (scaled-eye (f64-vec-make nn 0.0) n 0 bd))
+           (mn (fx* m n))
+           (srows-a (if (and (fx>= n 4) (fx>= m 4) (fx<= (fx* mn n) 262144))
+                      (pack-amats-srows amats (vec-make n (f64-vec-make 0 0.0)) n m mn 0)
+                      (vec-make 0 (f64-vec-make 0 0.0)))))
+      (match (ipm-loop prob n m c amats srows-a bv x0 y0 s0 bnorm cnorm tol 0 max-iters allow-p1 nil lim)
         ((r/Ok sol) (r/Ok sol))
         ((r/Err e)
          (if (and allow-p1 (fx<= m p))
-           (ipm-loop prob n m c amats bv x0 y0 s0 bnorm cnorm tol 0 max-iters nil t lim)
+           (ipm-loop prob n m c amats srows-a bv x0 y0 s0 bnorm cnorm tol 0 max-iters nil t lim)
            (r/Err e))))))
 
   ;; Normalizes each constraint row i by ||A_i||_F; returns exact Farkas 'infeasible if A_i=0 and b_i!=0.
@@ -1079,5 +1215,4 @@
 
   ;; Convenience entry point running HKM Mehrotra IPM to 1e-10 relative duality gap (80 iters max).
   (def (sdp-solve-ipm-default a b) ((prob a) (lim b)) -> (r/Result sc/SdpSolution str)
-    (sdp-solve-ipm prob 1.0e-10 80 lim))
-)
+    (sdp-solve-ipm prob 1.0e-10 80 lim)))
