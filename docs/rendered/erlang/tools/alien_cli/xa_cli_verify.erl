@@ -3991,7 +3991,7 @@ xac_verify_native_bad_key(Ks, Opts) ->
 % -spec xac_verify_native_conflict_err(xac_opts()) -> any().
 xac_verify_native_conflict_err(Opts) ->
     case al_truthy(maps:get("no-typecheck", Opts, nil)) of
-        true -> "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)";
+        true -> "--verify-native cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program";
         false -> case al_truthy(maps:get("opt-laws", Opts, nil)) of
             true -> "--verify-native requires built-in optimizer laws";
             false -> case (not al_null(maps:get("manifest", Opts, nil))) of
@@ -4088,7 +4088,7 @@ xac_do_verify(Opts, SelfDir, T0) ->
                 true -> xac_err_opts(
                     Opts,
                     "verify",
-                    "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)",
+                    "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program",
                     1,
                     T0
                 );

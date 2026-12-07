@@ -638,7 +638,7 @@
   (cond
     ((null (get opts "no-typecheck")) nil)
     ((get opts "verify")
-     (cons "verify" "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)"))
+     (cons "verify" "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program"))
     ((get opts "lean")
      (cons "lean" "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)"))
     ((not (null (get opts "render")))

@@ -1032,24 +1032,10 @@ def xan_t12_split_refine(an, tps, ty, tmap, amap):
         return cons(True, [head(tail(ty)), tail(tail(ty)), head(ty)])
 
 # Name the first symbol a predicate list uses as a VALUE (an argument position, never a call head, never inside
-# quoted data) other than its own binder. Such a name would mean different things at different use sites, so a
-# refinement carrying one is refused rather than silently captured.
+# quoted data) other than its own binder or a name a predicate `let` binds (Wave-T21 Section 5.5, scope-aware via
+# the shared core). Such a name would mean different things at different use sites, so it is refused.
 def xan_t12_pred_free_bad(stk, binder):
-    if (stk is None):
-        return None
-    else:
-        e = head(stk)
-        rem = tail(stk)
-        if (pairp(e) and al_truthy(xan_proper_list_p(e)) and al_eq(head(e), sym("quote"))):
-            return xan_t12_pred_free_bad(rem, binder)
-        elif pairp(e):
-            return xan_t12_pred_free_bad(xan_append_fast(tail(e), rem), binder)
-        elif (not symbolp(e)):
-            return xan_t12_pred_free_bad(rem, binder)
-        elif ((e is None) or al_eq(e, True) or al_eq(e, binder)):
-            return xan_t12_pred_free_bad(rem, binder)
-        else:
-            return e
+    return xan_t21_pred_free(stk, binder)
 
 # Walk every alias target, splitting the refined ones out into a raw refinement map and rewriting their alias
 # entry to its plain base type, so the pre-existing alias normalizer, cycle detector and size cap still run.

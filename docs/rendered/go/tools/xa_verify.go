@@ -133,7 +133,8 @@ func alPut(m any, k, v any) any {
 // T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
 // T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
 // T15 multi-parameter traits, associated types and typed structural records,
-// T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite.
+// T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
+// and the Wave-T21 closed-world dyn and inline-refinement suite.
 // !caps: (!io !try)
 func xanRunSelfTest() any {
 	t0 := sysTimeNs()
@@ -168,6 +169,7 @@ func xanRunSelfTest() any {
 	p29 := xanStT18ContainerRefOpenRec()
 	p30 := xanStT18aPatterns()
 	pt18c := xanStT18cBorrows()
+	pt21 := xanStT21DynRefines()
 	ok := alAnd(
 		p1,
 		func() any {
@@ -252,7 +254,12 @@ func xanRunSelfTest() any {
 																																																							return alAnd(
 																																																								p28,
 																																																								func() any {
-																																																									return alAnd(p29, func() any { return alAnd(p30, func() any { return pt18c }) })
+																																																									return alAnd(
+																																																										p29,
+																																																										func() any {
+																																																											return alAnd(p30, func() any { return alAnd(pt18c, func() any { return pt21 }) })
+																																																										},
+																																																									)
 																																																								},
 																																																							)
 																																																						},

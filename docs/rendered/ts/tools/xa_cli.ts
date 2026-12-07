@@ -1109,7 +1109,7 @@ export function xacNoTypecheckConflictErr(opts: XacOpts): unknown {
   } else if (al_truthy((opts.get("verify") ?? null))) {
     return cons(
       "verify",
-      "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)"
+      "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program"
     );
   } else if (al_truthy((opts.get("lean") ?? null))) {
     return cons(

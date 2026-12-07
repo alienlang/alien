@@ -3503,7 +3503,7 @@ def xac_verify_native_bad_key(ks: XacStrlist, opts: XacOpts) -> Any:
 # Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, or flags.
 def xac_verify_native_conflict_err(opts: XacOpts) -> Any:
     if al_truthy(opts.get("no-typecheck")):
-        return "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)"
+        return "--verify-native cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program"
     elif al_truthy(opts.get("opt-laws")):
         return "--verify-native requires built-in optimizer laws"
     elif (not (opts.get("manifest") is None)):
@@ -3569,7 +3569,7 @@ def xac_do_verify(opts: XacOpts, self_dir: str, t0: int) -> int:
             return xac_err_opts(
                 opts,
                 "verify",
-                "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)",
+                "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program",
                 1,
                 t0
             )

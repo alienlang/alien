@@ -77,31 +77,31 @@ function xanStT18bBad() {
     ),
     cons(
       (src + " (def bad ((d (dyn Source))) -> i64 0)"),
-      "Unmodelled dyn value: (dyn source) in defun bad"
+      "Unmodelled dyn value: (dyn source) has no pack site in the verified program (needed by defun bad)"
     ),
     cons(
       (src + " (def bad ((xs (list (dyn (Source !fs))))) -> i64 0)"),
-      "Unmodelled dyn value: (dyn source) in defun bad"
+      "Unmodelled dyn value: (dyn source) has no pack site in the verified program (needed by defun bad)"
     ),
     cons(
-      (src + " (def bad ((m Mem)) -> any (pack-dyn Source m))"),
-      "Unmodelled dyn value: (dyn source) in defun bad"
+      (src + " (def bad ((d Disk)) -> any (pack-dyn (Source !fs) d))"),
+      "Unmodelled dyn value: (dyn source) packs disk, whose method read-key is impure"
     ),
     cons(
-      (src + " (def bad ((m Mem)) -> any (pack-dyn (Source !fs) m))"),
-      "Unmodelled dyn value: (dyn source) in defun bad"
+      (src + " (def bad (m) (pack-dyn (Source !fs) m))"),
+      "Unmodelled dyn pack site: cannot determine the concrete type packed at (pack-dyn (source !fs) ...) in defun bad"
     ),
     cons(
       (src + " (type DynSrc (dyn Source)) (def bad ((d DynSrc)) -> i64 0)"),
-      "Unmodelled dyn value: (dyn source) in defun bad"
+      "Unmodelled dyn value: (dyn source) has no pack site in the verified program"
     ),
     cons(
       "(trait (Show s) (shw ((x s)) -> i64)) (struct Pt (x i64)) (impl (Show Pt) (def shw ((x Pt)) -> i64 (Pt-x x))) (def bad ((d (dyn Show))) -> i64 0)",
-      "Unmodelled dyn value: (dyn show) in defun bad"
+      "Unmodelled dyn value: (dyn show) has no pack site in the verified program (needed by defun bad)"
     ),
     cons(
       (src + " (law bad-dyn (m) (pack-dyn Source m) m)"),
-      "Unmodelled dyn value: (dyn source) in law bad-dyn"
+      "Unmodelled dyn pack site: cannot determine the concrete type packed at (pack-dyn source ...) in law bad-dyn"
     ),
     cons(
       ("(trait (Store s !e) (store-get ((x s) (k str)) -> i64 !e))" + " (struct Disk (v i64))" + " (impl (Store Disk !fs) (def store-get ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0)))" + " (def (pure-only a :where (Store a !pure)) ((s a) (k str)) -> i64 (store-get s k))"),
@@ -121,7 +121,7 @@ function xanStT18bBad() {
     ),
     cons(
       (src + " (def io-h ((d (dyn (Source !fs)))) -> i64 !fs 0) (def pure-bad ((d (dyn (Source !fs)))) -> i64 (io-h d))"),
-      "Unmodelled dyn value: (dyn source) in defun "
+      "Unmodelled dyn value: (dyn source) has no pack site in the verified program (needed by defun pure-bad)"
     ),
     cons(
       (st + " (def io-h ((d Disk)) -> i64 !fs (store-get d \"k\")) (def pure-bad ((d Disk)) -> i64 (io-h d))"),

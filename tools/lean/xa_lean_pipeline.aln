@@ -758,14 +758,16 @@
                     ((not (null (xal-t15-find-sym (list forms0) "__xal_t18_")))
                      (cons nil "Reserved extractor name is not allowed in source: __xal_t18_"))
                     (t (cons t nil))))
-       (t18f (xal-t18a-desugar (xal-mv-box-forms forms0)))
+       (rf0 (xal-t21-refine-desugar forms0))
+       (t18f (xal-t18a-desugar (xal-mv-box-forms rf0)))
        (nforms (if (xal-mnorm-needed-p t18f nil) (xal-mnorm-eval t18f nil) (cons t t18f)))
        ;; Wave-T11: modules are flattened FIRST, so a module-scoped trait or impl reaches the trait pass as
        ;; an ordinary top-level `m/ord` declaration.  The raw pre-check keeps a hand-written qualified trait
        ;; or method name rejected, since only the flattener may introduce a `/`.
        (_pc (xal-t9c-precheck-raw nforms))
        (mforms (xal-expand-modules nforms))
-       (t18bf (xal-t18b-desugar mforms roots))
+       (t21f (xal-t21-dyn-desugar mforms nforms roots))
+       (t18bf (xal-t18b-desugar t21f roots))
        (t15 (xal-t15-desugar t18bf))
        (tforms (xal-t9c-desugar (at t15 0)))
        (forms1 (xal-expand-thread-forms tforms))

@@ -732,19 +732,9 @@
       (t (cons t (vec (cadr ty) (cddr ty) (car ty)))))))
 
 ;; Name the first symbol a predicate list uses as a VALUE (an argument position, never a call head, never inside
-;; quoted data) other than its own binder. Such a name would mean different things at different use sites, so a
-;; refinement carrying one is refused rather than silently captured.
-(def xan-t12-pred-free-bad (stk binder)
-  (if (null stk)
-    nil
-    (let ((e (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((and (pairp e) (xan-proper-list-p e) (eq (car e) 'quote)) (xan-t12-pred-free-bad rem binder))
-        ((pairp e) (xan-t12-pred-free-bad (xan-append-fast (cdr e) rem) binder))
-        ((not (symbolp e)) (xan-t12-pred-free-bad rem binder))
-        ((or (null e) (eq e t) (eq e binder)) (xan-t12-pred-free-bad rem binder))
-        (t e)))))
+;; quoted data) other than its own binder or a name a predicate `let` binds (Wave-T21 Section 5.5, scope-aware via
+;; the shared core). Such a name would mean different things at different use sites, so it is refused.
+(def xan-t12-pred-free-bad (stk binder) (xan-t21-pred-free stk binder))
 
 ;; Walk every alias target, splitting the refined ones out into a raw refinement map and rewriting their alias
 ;; entry to its plain base type, so the pre-existing alias normalizer, cycle detector and size cap still run.

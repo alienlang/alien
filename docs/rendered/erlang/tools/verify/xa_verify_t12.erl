@@ -1206,30 +1206,10 @@ xan_t12_split_refine(An, Tps, Ty, Tmap, Amap) ->
     end.
 
 %% Name the first symbol a predicate list uses as a VALUE (an argument position, never a call head, never inside
-%% quoted data) other than its own binder. Such a name would mean different things at different use sites, so a
-%% refinement carrying one is refused rather than silently captured.
+%% quoted data) other than its own binder or a name a predicate `let` binds (Wave-T21 Section 5.5, scope-aware via
+%% the shared core). Such a name would mean different things at different use sites, so it is refused.
 xan_t12_pred_free_bad(Stk, Binder) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> nil;
-        false ->
-            E = al_car(Stk),
-            Rem = al_cdr(Stk),
-            case ((is_list(E) andalso E =/= []) andalso
-                al_truthy(xan_proper_list_p(E)) andalso
-                (al_car(E) =:= quote)) of
-                true -> xan_t12_pred_free_bad(Rem, Binder);
-                false -> case (is_list(E) andalso E =/= []) of
-                    true -> xan_t12_pred_free_bad(xan_append_fast(al_cdr(E), Rem), Binder);
-                    false -> case (not is_atom(E)) of
-                        true -> xan_t12_pred_free_bad(Rem, Binder);
-                        false -> case ((E =:= nil orelse E =:= []) orelse (E =:= true) orelse (E =:= Binder)) of
-                            true -> xan_t12_pred_free_bad(Rem, Binder);
-                            false -> E
-                        end
-                    end
-                end
-            end
-    end.
+    xan_t21_pred_free(Stk, Binder).
 
 %% Walk every alias target, splitting the refined ones out into a raw refinement map and rewriting their alias
 %% entry to its plain base type, so the pre-existing alias normalizer, cycle detector and size cap still run.

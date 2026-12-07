@@ -2458,6 +2458,8 @@ pub fn xal_mod_rw_type_eval(texpr: Val, tpset: Val, env: Val, kstk: Val) -> Val 
                 xal_mod_rw_type_cont(xal_mod_rw_sym(texpr, tpset, true, env), tpset, env, kstk)
             }
         }
+    } else if al_truthy(&(xal_t21_dyn_type_p(texpr))) {
+        xal_mod_rw_type_cont(xal_t21_rw_dyn_type(texpr, tpset, env), tpset, env, kstk)
     } else if (pairp(texpr) && al_truthy(&(xal_proper_list_p(texpr)))) {
         xal_mod_rw_type_list(texpr, tpset, env, kstk)
     } else {
@@ -2818,7 +2820,7 @@ pub fn xal_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 }
             } else if ((hn == "pack-dyn") && (xal_proper_list_len(args) == 2)) {
                 xal_let_ok(
-                    (sp(xal_mod_rw_type(head(args), None, env)))(),
+                    (sp(xal_t21_rw_dyn_spec(head(args), None, env)))(),
                     xal_mod_rw_expr_list(tail(args), lex, env, cons(vec![1, vec![hd, sp]], kstk))
                 )
             } else if ((hn == "if") ||

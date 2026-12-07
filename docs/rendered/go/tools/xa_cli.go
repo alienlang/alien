@@ -1130,7 +1130,7 @@ func xacNoTypecheckConflictErr(opts XacOpts) any {
 	if (alGet(opts, "no-typecheck") == nil) {
 		return nil
 	} else if alTruthy(alGet(opts, "verify")) {
-		return alCons("verify", "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)")
+		return alCons("verify", "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program")
 	} else if alTruthy(alGet(opts, "lean")) {
 		return alCons("lean", "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)")
 	} else if (!(alGet(opts, "render") == nil)) {

@@ -744,26 +744,13 @@ function xalT12SymsLoop(work, acc) {
 }
 
 /**
- * Is every value position of a refinement predicate either the binder itself or a literal?  A
- * predicate that mentions ANY other name is REJECTED: substituting the subject for the binder
- * would otherwise capture that name at the use site and yield a vacuous hypothesis such as
- * `x < x`, from which the kernel proves anything.  Operator heads are not value positions.
+ * Is every value position of a refinement predicate the binder, a literal or a name a predicate `let` binds
+ * (Wave-T21 Section 5.5; such names are renamed fresh before substitution)? Any other name is REJECTED:
+ * substituting the subject for the binder would capture it and yield a vacuous hypothesis such as `x < x`.
  */
 /** @param {unknown} e @param {unknown} binder @returns {boolean} */
 function xalT12PredClosedP(e, binder) {
-  if (al_truthy(xalT12QuoteFormP(e))) {
-    return true;
-  } else if ((symbolp(e) && (!(e === null)) && (!(al_eq(e, true))))) {
-    return al_eq(e, binder);
-  } else if ((!pairp(e))) {
-    return true;
-  } else if ((!al_truthy(xalProperListP(e)))) {
-    return null;
-  } else if ((symbolp(head(e)) && (!(head(e) === null)) && (!(al_eq(head(e), true))))) {
-    return xalT12PredClosedList(tail(e), binder);
-  } else {
-    return null;
-  }
+  return xalT21PredClosedP(e, binder);
 }
 
 /** Applies the closed-predicate test across an argument or predicate list. */

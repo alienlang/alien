@@ -2581,6 +2581,8 @@ function xalModRwTypeEval(texpr, tpset, env, kstk) {
         return xalModRwTypeCont(xalModRwSym(texpr, tpset, true, env), tpset, env, kstk);
       }
     }
+  } else if (al_truthy(xalT21DynTypeP(texpr))) {
+    return xalModRwTypeCont(xalT21RwDynType(texpr, tpset, env), tpset, env, kstk);
   } else if ((pairp(texpr) && al_truthy(xalProperListP(texpr)))) {
     return xalModRwTypeList(texpr, tpset, env, kstk);
   } else {
@@ -2936,7 +2938,7 @@ function xalModRwExprEval(expr, lex, env, kstk) {
         }
       } else if ((al_equal(hn, "pack-dyn") && (xalProperListLen(args) === 2n))) {
         return xalLetOk(
-          (sp(xalModRwType(head(args), null, env)))(),
+          (sp(xalT21RwDynSpec(head(args), null, env)))(),
           xalModRwExprList(tail(args), lex, env, cons([1n, [hd, sp]], kstk))
         );
       } else if ((al_equal(hn, "if") ||
