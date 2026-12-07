@@ -387,7 +387,8 @@
          (let* ((h (f64* 0.5 a0)) (ct (mp/cos h)) (st (mp/sin h))
                 (cp (mp/cos a1)) (sp (mp/sin a1))
                 (cl (mp/cos a2)) (sl (mp/sin a2))
-                (cpl (mp/cos (f64+ a1 a2))) (spl (mp/sin (f64+ a1 a2))))
+                ;; e^(i(phi+lam)) = e^(i phi) e^(i lam): cos/sin of the rounded phi+lam would break unitarity.
+                (cpl (f64- (f64* cp cl) (f64* sp sl))) (spl (f64+ (f64* sp cl) (f64* cp sl))))
            (values ct 0.0 (f64- 0.0 (f64* cl st)) (f64- 0.0 (f64* sl st))
                    (f64* cp st) (f64* sp st) (f64* cpl ct) (f64* spl ct)))))))
 
