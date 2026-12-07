@@ -717,6 +717,7 @@ fn xav_air_mir_pos_group_04() -> Vec<Val> {
         xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0, true, vec![0, "xfn_n3r69_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![7, "rt_unwind_return"]),
         xav_amir_pos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0, true, vec![0, "xfn_n3r69_pos_3"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870722], vec![12, 4, 24], vec![3, 5, -16, 13], vec![4, 13, 40], vec![35, 13, 3], vec![34, 13, 3], vec![1, 7, 13], vec![7, "rt_unwind_return"]),
         xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-call", "xfn_n3r69_pos_4", 0, true, vec![0, "xfn_n3r69_pos_4"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_fxand"], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r82-nhr-r12-generic-compares", "xfn_r82_pos_1", 0, true, vec![0, "xfn_r82_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_ge"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_lt"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_le"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_gt"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_num_eq"], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![7, "rt_unwind_return"]),
         xav_amir_pos("air-mir-pos-r71-ctl-fixnum-xchg", "xfn_n3r71_pos_1", 2, true, vec![0, "xfn_n3r71_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 1, 40], vec![4, 0, 48], vec![3, 5, -40, 0], vec![73, 5, -40, 1], vec![2, 1, 5, -40], vec![35, 1, 3], vec![34, 1, 3], vec![1, 3, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r71-nhr-r12-lea0-fx", "xfn_n3r71_pos_2", 0, true, vec![0, "xfn_n3r71_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![14, 7, 12, 0], vec![7, "rt_unwind_return"]),
         xav_amir_pos("air-mir-pos-r73-a5-push-add-push-fx", "xfn_n3r73_pos_1", 2, true, vec![0, "xfn_n3r73_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 1, 5, 8], vec![18, 1], vec![11, 4, 8], vec![4, 2, 8], vec![18, 2], vec![19, 1], vec![35, 1, 3], vec![34, 1, 3], vec![1, 3, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
@@ -5064,7 +5065,7 @@ fn xav_st_shape_errors(rt_tbls: Vec<Val>) -> Option<String> {
 /// check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 fn xav_air_mir_pos_count() -> i64 {
-    108
+    109
 }
 
 /// First string of `xs` already in `seen` (a repeated fixture name), or nil.

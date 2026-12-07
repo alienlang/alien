@@ -2308,38 +2308,44 @@ function xaAirOptHInlineLeafRtP(rtName) {
  * 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
  * `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
  * facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+ * Under the `keep-frames` data-kinds flag (`xa-air-opt-h-inline-mod`) it accepts none: the callee's frame is live
+ * across such a non-tail call, so cloning it would drop that frame from runtime backtraces.
  */
 function xaAirOptHInlineDirCallOkP(opstr, calleeName, valtbl, dataKinds, args, attrs, facts, dsts) {
   return (
-    (al_equal(opstr, "call") || al_equal(opstr, "call.u"))
+    ((dataKinds.get(sym("keep-frames")) ?? null) === null)
       ? (
-        pairp(args)
+        (al_equal(opstr, "call") || al_equal(opstr, "call.u"))
           ? (
-            al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+            pairp(args)
               ? (
-                (!(al_equal(al_str(xaAirVOpArg1(head(args))), calleeName)))
+                al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
                   ? (
-                    (!(al_truthy(xaAirVHasAttrP(attrs, "ret-guard"))))
+                    (!(al_equal(al_str(xaAirVOpArg1(head(args))), calleeName)))
                       ? (
-                        (!(al_truthy(xaAirVHasAttrP(attrs, "handler"))))
+                        (!(al_truthy(xaAirVHasAttrP(attrs, "ret-guard"))))
                           ? (
-                            (!(al_truthy(xaAirVHasAttrP(attrs, "noinline"))))
+                            (!(al_truthy(xaAirVHasAttrP(attrs, "handler"))))
                               ? (
-                                al_truthy((() => {
-                                  const ca = xaAirVGetAttr(attrs, "cap");
-                                  return (al_bool((ca === null)) || al_equal(al_str(tail(ca)), "ffi"));
-                                })())
+                                (!(al_truthy(xaAirVHasAttrP(attrs, "noinline"))))
                                   ? (
-                                    (!(al_truthy(xaAirVHasAttrP(attrs, "caps"))))
+                                    al_truthy((() => {
+                                      const ca = xaAirVGetAttr(attrs, "cap");
+                                      return (al_bool((ca === null)) || al_equal(al_str(tail(ca)), "ffi"));
+                                    })())
                                       ? (
-                                        (!(al_truthy(xaAirVHasAttrP(attrs, "safepoint"))))
+                                        (!(al_truthy(xaAirVHasAttrP(attrs, "caps"))))
                                           ? (
-                                            (!(al_truthy(xaAirVHasAttrP(attrs, "unique"))))
+                                            (!(al_truthy(xaAirVHasAttrP(attrs, "safepoint"))))
                                               ? (
-                                                (!(al_truthy(xaAirVHasFactP(facts, "unique"))))
+                                                (!(al_truthy(xaAirVHasAttrP(attrs, "unique"))))
                                                   ? (
-                                                    (!(al_truthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl))))
-                                                      ? xaAirOptHInlineDataOkP(args, dataKinds)
+                                                    (!(al_truthy(xaAirVHasFactP(facts, "unique"))))
+                                                      ? (
+                                                        (!(al_truthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl))))
+                                                          ? xaAirOptHInlineDataOkP(args, dataKinds)
+                                                          : null
+                                                      )
                                                       : null
                                                   )
                                                   : null
@@ -4258,7 +4264,10 @@ function xaAirOptHKnownCloLocal(funcs) {
   }
 }
 
-/** Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. */
+/**
+ * Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
+ * M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+ */
 function xaAirOptHInlineM4bFns(funcs, dataKinds) {
   return xaAirIpaRetSroa(
     xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
@@ -4266,13 +4275,17 @@ function xaAirOptHInlineM4bFns(funcs, dataKinds) {
   );
 }
 
-/** Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data. */
+/**
+ * Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
+ * Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
+ * non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+ */
 function xaAirOptHInlineMod(hmod) {
   if ((!(pairp(hmod) && al_eq(head(hmod), sym("air-mod"))))) {
     return hmod;
   } else {
     const funcs = xaAirModFuncs(hmod);
-    const dataKinds = xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map());
+    const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
     const nfuns = xaAirIpaRetSroa(
       xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
       dataKinds
