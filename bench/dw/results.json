@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "meta": {
-    "source": "bench/dw/ (commit e76f3ea18)",
+    "source": "bench/dw/ (commit d96cf7bfd)",
     "platform": "Linux x86-64 (AMD EPYC Genoa, cores 0-7)",
     "rows": 1000000,
     "metric": "p50_ms",
@@ -120,7 +120,7 @@
       "threads": 8,
       "unit": "ms",
       "results": {
-        "aliendw": 0.61,
+        "aliendw": 0.59,
         "duckdb": 3.03,
         "datafusion": 3.96,
         "polars": 4.81
