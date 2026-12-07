@@ -204,6 +204,34 @@
     (check (and (fx= (os/runout-code out2) 1) (has-p (os/runout-msg out2) "missing grant console"))
            (cat "app-pipe missing worker console: " (os/runout-msg out2)))))
 
+;; Fill `n` small RamFS entries under `/q/` for demo-driver quota tests.
+(def- fill-fs-map ((m (map str any)) (i i64) (n i64)) -> (map str any)
+  (if (fx>= i n) m (fill-fs-map (put m (cat "/q/f" (str i)) "x") (fx+ i 1) n)))
+
+;; Demo driver rolls back partial multi-page alloc at 10^9, preserves ERR_LIMIT/ERR_QUOTA, and handles empty roles.
+(def- test-demo-limits-and-errors () -> bool
+  (let* ((drv (d/aod-driver)) (st (k/os-boot)) (sp (d/aod-principal st "shell")) (init (d/aod-principal st "init"))
+         (st-fmax (put st "next_frame" 1000000000))
+         (w-fmax (d/aod-wrap st-fmax (list "shell")))
+         (r-fmax (y/sys-mem-alloc-pages drv w-fmax sp 1 "lbl" "data"))
+         (_ (check (and (not (at r-fmax 1)) (equal (code r-fmax) "ERR_LIMIT") (equal (at r-fmax 0) w-fmax))
+                   "mem_alloc_pages at 10^9 fails closed with ERR_LIMIT and no phantom handle"))
+         (st-f999 (put st "next_frame" 999999999))
+         (w-f999 (d/aod-wrap st-f999 (list "shell")))
+         (r-f999 (y/sys-mem-alloc-pages drv w-f999 sp 2 "lbl" "data"))
+         (_ (check (and (not (at r-f999 1)) (equal (code r-f999) "ERR_LIMIT") (equal (at r-f999 0) w-f999)
+                        (not (has (get (d/aod-unwrap (at r-f999 0)) "frames") "f999999999")))
+                   "multi-page alloc crossing 10^9 rolls back atomically with 0 leaked frames"))
+         (r-cd (y/sys-cap-derive drv (d/aod-wrap (put st "next_cap" 1000000000) (list "shell")) sp "c1" "shell" 1 0 "" ""))
+         (r-im (y/sys-ipc-send-move drv (d/aod-wrap (put st "next_ipc" 1000000000000) (list "shell")) sp "c7" "f2@0" "ramfs"))
+         (r-dk (y/sys-domain-kill drv (d/aod-wrap st-fmax (list "init")) init "nic"))
+         (st256 (put st "fs" (fill-fs-map (get st "fs") 0 253)))
+         (r-fq (y/svc-fs-write drv (d/aod-wrap st256 (list "shell")) sp "c1" "/q/overflow" "x" 1 0 t)))
+    (check (and (equal (code r-cd) "ERR_LIMIT") (equal (code r-im) "ERR_LIMIT")
+                (equal (code r-dk) "ERR_LIMIT") (equal (code r-fq) "ERR_QUOTA"))
+           "demo driver preserves canonical ERR_LIMIT and ERR_QUOTA codes")
+    (check (null (d/aod-launch-rows st nil)) "aod-launch-rows returns nil for empty role list")))
+
 ;; Run every suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
   (test-demo-shell)
@@ -211,6 +239,7 @@
   (test-demo-trap)
   (test-demo-forgery)
   (test-demo-regress)
+  (test-demo-limits-and-errors)
   (test-ref-apps)
   (test-host-apps)
   (test-app-imports)
