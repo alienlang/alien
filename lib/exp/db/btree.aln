@@ -6,7 +6,7 @@
   (export
     OrdKey make-ordkey ordkey-p ordkey-val ordkey-pk
     OrdTree OrdEmpty OrdNode
-    ord-empty ord-size ord-height ord-insert ord-delete ord-contains
+    ord-empty ord-size ord-height ord-insert ord-insert-i64 ord-delete ord-contains
     ord-range ord-range-desc ord-eq-pks ord-to-list
     IntOrdTree IntOrdEmpty IntOrdLeaf IntOrdNode
     iord-empty iord-size iord-insert iord-delete iord-top-desc iord-range-desc)
@@ -105,6 +105,20 @@
            ((fx< c 0) (rebalance k (ord-insert-key l target) r))
            ((fx> c 0) (rebalance k l (ord-insert-key r target)))
            (t tr))))))
+
+  ;; Insert into an integer-only tree without linking the mixed-DbVal comparator.
+  (def ord-insert-i64 ((tr OrdTree) (value i64) (pk i64)) -> OrdTree
+    (match tr
+      (OrdEmpty (OrdNode 1 1 (make-ordkey (dbt/DbInt value) pk) (OrdEmpty) (OrdEmpty)))
+      ((OrdNode _ _ k l r)
+       (match (ordkey-val k)
+         ((dbt/DbInt x)
+          (let ((other (ordkey-pk k)))
+            (cond
+              ((or (fx< value x) (and (fx= value x) (fx< pk other))) (rebalance k (ord-insert-i64 l value pk) r))
+              ((or (fx> value x) (and (fx= value x) (fx> pk other))) (rebalance k l (ord-insert-i64 r value pk)))
+              (t tr))))
+         (_ (error "ord-insert-i64 requires an integer index"))))))
 
   ;; Extract the leftmost key and the remaining tree from a non-empty subtree.
   (def- pop-min ((tr OrdTree)) -> (pair OrdKey OrdTree)

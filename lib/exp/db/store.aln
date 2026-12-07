@@ -19,7 +19,7 @@
     dbengine-leases dbengine-next-lease-id dbengine-fenced dbengine-max-mem-rows
     db-empty-snap db-empty-engine db-create-table db-table-by-id db-table-by-name
     db-snap-get db-snap-put db-snap-put-direct db-snap-bulk-put-rows db-snap-del db-snap-count db-snap-all-rows
-    db-index-eq db-index-range db-index-range-desc db-pk-range
+    db-index-eq db-index-range db-index-range-desc db-pk-range db-ordered-index-from-ints
     db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge
     db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del db-txn-overwrite-batch
     db-exec-txn db-begin-si db-commit-si db-release-lease db-prune-history db-prune-expired
@@ -468,6 +468,13 @@
   ;; Sort parallel (vals, pks)[0..n) in ascending (val, pk) order via compact in-place shellsort.
   (def- iv-sort ((vals i64-vec) (pks i64-vec) (n i64)) -> i64-vec
     (iv-shell-loop (pack-iv-loop vals pks (i64-vec-make (fxshl n 1) 0) 0 n) n (fxshr n 1)))
+
+  ;; Build an ordered index from unsorted integer lanes with unique PKs; reject unequal lengths.
+  (def db-ordered-index-from-ints ((vals i64-vec) (pks i64-vec)) -> bt/OrdTree
+    (let ((n (len pks)))
+      (if (fx= (len vals) n)
+        (build-ord-interleaved-range (iv-sort vals pks n) 0 n)
+        (error "ordered index value and PK lanes must have equal lengths"))))
 
   ;; Pass 1 of stable counting sort: accumulate histogram counts[v - min-v].
   (def- csort-hist ((vals i64-vec) (counts !i64-vec) (min-v i64) (i i64) (n i64)) -> !i64-vec
