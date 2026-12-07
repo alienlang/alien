@@ -665,27 +665,54 @@
                (res/Ok (make-qrfactor qmat rmat))
                (res/Err "linalg: numerical overflow in qr"))))))))
 
-  ;; Scales only R back to the input unit; Q is unchanged by uniform positive scaling.
-  (def- qr-rescale ((q QrFactor) (s1 f64) (s2 f64)) -> (res/Result QrFactor str)
-    (let* ((r (qrfactor-r q)) (rd (lc/scale-f64-vec-2step (lc/matrix-data r) s1 s2)))
-      (match (lc/mat-new (lc/matrix-rows r) (lc/matrix-cols r) rd)
+  ;; Finds the largest magnitude of every column of a row-major panel in one pass.
+  (def- col-peaks ((d f64-vec) (out !f64-vec) (i i64) (j i64) (cols i64)) -> f64-vec
+    (cond
+      ((fx>= i (f64-vec-len d)) out)
+      ((fx>= j cols) (col-peaks d out i 0 cols))
+      (t (let ((v (lc/f64-abs (f64-vec-ref d i))))
+           (col-peaks d (if (f64> v (f64-vec-ref out j)) (f64-vec-set out j v) out) (fx+ i 1) (fx+ j 1) cols)))))
+
+  ;; Packs the split power-of-two factors #(s1 s2 inv1 inv2) of every column; a zero column keeps unit factors.
+  (def- col-factors ((p f64-vec) (out !f64-vec) (j i64)) -> f64-vec
+    (if (fx>= j (f64-vec-len p)) out
+      (let ((sf (lc/pow2-unit-factors (f64-vec-ref p j))) (o (fx* 4 j)))
+        (col-factors p (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (at sf 0)) (fx+ o 1) (at sf 1))
+                                      (fx+ o 2) (at sf 2)) (fx+ o 3) (at sf 3)) (fx+ j 1)))))
+
+  ;; Multiplies every lane by its column's factor pair at offset off (0 scales the input, 2 restores R), exactly.
+  (def- col-scale ((d f64-vec) (f f64-vec) (out !f64-vec) (i i64) (j i64) (cols i64) (off i64)) -> f64-vec
+    (cond
+      ((fx>= i (f64-vec-len d)) out)
+      ((fx>= j cols) (col-scale d f out i 0 cols off))
+      (t (let ((o (fx+ (fx* 4 j) off)))
+           (col-scale d f (f64-vec-set out i (f64* (f64* (f64-vec-ref d i) (f64-vec-ref f o)) (f64-vec-ref f (fx+ o 1))))
+             (fx+ i 1) (fx+ j 1) cols off)))))
+
+  ;; Restores the columns of R with the inverse factors; Q is unchanged by a positive diagonal column scaling.
+  (def- qr-rescale ((q QrFactor) (f f64-vec)) -> (res/Result QrFactor str)
+    (let* ((r (qrfactor-r q)) (n (lc/matrix-cols r)) (d (lc/matrix-data r))
+           (rd (col-scale d f (f64-vec-make (f64-vec-len d) 0.0) 0 0 n 2)))
+      (match (lc/mat-new (lc/matrix-rows r) n rd)
         ((res/Err _) (res/Err "linalg: numerical overflow in qr"))
         ((res/Ok out) (res/Ok (make-qrfactor (qrfactor-q q) out))))))
 
-  ;; Computes thin Householder QR on a power-of-two scaled panel when values are extreme.
+  ;; Computes thin Householder QR. When the panel's peak leaves [1e-60, 1e60], every nonzero column is first scaled
+  ;; into [1, 2) by its own power of two (A*D = Q*(R*D)), so a tiny column beside a huge one keeps its digits instead
+  ;; of underflowing under one shared scale; an in-range panel takes the unscaled path at no extra cost.
   (def qr ((a lc/Matrix)) -> (res/Result QrFactor str)
     (match (lc/mat-validate a)
       ((res/Err msg) (res/Err msg))
       ((res/Ok count)
-       (let* ((data (lc/matrix-data a)) (peak (lc/vec-max-abs data 0 count 0.0))
-              (sf (lc/pow2-scale-factors peak)))
-         (if (and (f64= (at sf 0) 1.0) (f64= (at sf 1) 1.0))
+       (let* ((rows (lc/matrix-rows a)) (cols (lc/matrix-cols a)) (data (lc/matrix-data a))
+              (peak (lc/vec-max-abs data 0 count 0.0)))
+         (if (or (f64= peak 0.0) (and (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))))
            (qr-unscaled a)
-           (let ((scaled (lc/make-matrix (lc/matrix-rows a) (lc/matrix-cols a)
-                           (lc/scale-f64-vec-2step data (at sf 0) (at sf 1)))))
+           (let* ((f (col-factors (col-peaks data (lc/alloc-zeros-f64 cols) 0 0 cols) (lc/alloc-filled-f64 (fx* 4 cols) 1.0) 0))
+                  (scaled (lc/make-matrix rows cols (col-scale data f (lc/alloc-zeros-f64 count) 0 0 cols 0))))
              (match (qr-unscaled scaled)
                ((res/Err msg) (res/Err msg))
-               ((res/Ok q) (qr-rescale q (at sf 2) (at sf 3))))))))))
+               ((res/Ok q) (qr-rescale q f)))))))))
 
   ;; Overflow-safe Euclidean norm ||col||_2 of one column vector (used for per-column rank checks in qr-solve).
   (def- col-norm-safe ((col f64-vec) (m i64)) -> f64
