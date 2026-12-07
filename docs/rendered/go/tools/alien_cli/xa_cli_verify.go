@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 25 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 package alien
 
@@ -2636,7 +2636,91 @@ func xacPreludeThmP(tname string) bool {
 		alEqual(tname, "aI32VecLenTyped_set") ||
 		alEqual(tname, "aU8VecLenTyped_set") ||
 		alEqual(tname, "aF32VecLenTyped_set") ||
-		alEqual(tname, "aF32VecLenTyped_scale"))
+		alEqual(tname, "aF32VecLenTyped_scale") ||
+		alTruthy(xacStrStartsWithP(tname, "__xal_inv_")) ||
+		alTruthy(xacPreludeT18AP(tname)) ||
+		alTruthy(xacPreludeT18BP(tname)))
+}
+
+// Identify Wave-T18D Lean 4 prelude helper theorems (first half) excluded from user theorem counts.
+// local
+func xacPreludeT18AP(tname string) bool {
+	return (alEqual(tname, "aAllElems_getElemOpt") ||
+		alEqual(tname, "aAllElems_mono") ||
+		alEqual(tname, "aAllElems_set") ||
+		alEqual(tname, "aAllList_append") ||
+		alEqual(tname, "aAllList_car") ||
+		alEqual(tname, "aAllList_cdr") ||
+		alEqual(tname, "aAllList_cons") ||
+		alEqual(tname, "aAllList_headOr") ||
+		alEqual(tname, "aAllList_mono") ||
+		alEqual(tname, "aAllList_nth") ||
+		alEqual(tname, "aAllList_nthNat") ||
+		alEqual(tname, "aAllList_revAcc") ||
+		alEqual(tname, "aAllList_reverse") ||
+		alEqual(tname, "aAllMapPairs_getList") ||
+		alEqual(tname, "aAllMapPairs_getOrList") ||
+		alEqual(tname, "aAllMapPairs_mono") ||
+		alEqual(tname, "aAllMapPairs_remove") ||
+		alEqual(tname, "aAllMapVals_del_isSym") ||
+		alEqual(tname, "aAllMapVals_del_str") ||
+		alEqual(tname, "aAllMapVals_del_sym") ||
+		alEqual(tname, "aAllMapVals_getOr_isSym") ||
+		alEqual(tname, "aAllMapVals_getOr_str") ||
+		alEqual(tname, "aAllMapVals_getOr_sym") ||
+		alEqual(tname, "aAllMapVals_get_isSym") ||
+		alEqual(tname, "aAllMapVals_get_str") ||
+		alEqual(tname, "aAllMapVals_get_sym") ||
+		alEqual(tname, "aAllMapVals_mono") ||
+		alEqual(tname, "aAllMapVals_put_isSym") ||
+		alEqual(tname, "aAllMapVals_put_str") ||
+		alEqual(tname, "aAllMapVals_put_sym") ||
+		alEqual(tname, "aAllVec_getOr") ||
+		alEqual(tname, "aAllVec_mono") ||
+		alEqual(tname, "aAllVec_ref") ||
+		alEqual(tname, "aAllVec_set") ||
+		alEqual(tname, "aFix61Pred_in61"))
+}
+
+// Identify Wave-T18D Lean 4 prelude helper theorems (second half) excluded from user theorem counts.
+// local
+func xacPreludeT18BP(tname string) bool {
+	return (alEqual(tname, "aFix61Pred_noErr") ||
+		alEqual(tname, "aFix61Pred_unbox") ||
+		alEqual(tname, "aIntPred_noErr") ||
+		alEqual(tname, "aIntPred_unbox") ||
+		alEqual(tname, "aIsMap_del_sym") ||
+		alEqual(tname, "aIsMap_put_sym") ||
+		alEqual(tname, "aKeyEq_sym_disjoint") ||
+		alEqual(tname, "aKeyEq_sym_iff") ||
+		alEqual(tname, "aLenAcc_shift") ||
+		alEqual(tname, "aMapGetOrList_of_has") ||
+		alEqual(tname, "aMapGetOrList_of_not_has") ||
+		alEqual(tname, "aMapGetOr_sym_of_has") ||
+		alEqual(tname, "aMapGetOr_sym_of_not_has") ||
+		alEqual(tname, "aMapGet_del_sym_ne") ||
+		alEqual(tname, "aMapGet_put_sym_ne") ||
+		alEqual(tname, "aMapGet_put_sym_same") ||
+		alEqual(tname, "aMapHasB_del_sym_ne") ||
+		alEqual(tname, "aMapHasB_del_sym_same") ||
+		alEqual(tname, "aMapHasB_put_sym_ne") ||
+		alEqual(tname, "aMapHasB_put_sym_same") ||
+		alEqual(tname, "aMapHasList_remove_imp") ||
+		alEqual(tname, "aMapHasList_remove_sym_self") ||
+		alEqual(tname, "aMapLenN_del_sym") ||
+		alEqual(tname, "aMapLenN_put_sym") ||
+		alEqual(tname, "aMapNoDupList_remove") ||
+		alEqual(tname, "aMapNoDup_del_sym") ||
+		alEqual(tname, "aMapNoDup_put_sym") ||
+		alEqual(tname, "aMapPutChecked_eq") ||
+		alEqual(tname, "aMapRemoveList_len_not_has") ||
+		alEqual(tname, "aMapRemoveList_len_sym_has") ||
+		alEqual(tname, "aStrPred_noErr") ||
+		alEqual(tname, "aStrPred_unbox") ||
+		alEqual(tname, "aSymPred_noErr") ||
+		alEqual(tname, "aSymPred_val") ||
+		alEqual(tname, "aVecLen_set_vec") ||
+		alEqual(tname, "aVecSetChecked_eq"))
 }
 
 // Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.
