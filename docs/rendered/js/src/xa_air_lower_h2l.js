@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 126 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -57,16 +57,17 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
- * State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 11-slot cold
+ * State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
  * Hot slots:
  *  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
- *  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (11 slots)
+ *  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
  * Cold slots:
  *  0: used-vals      1: used-blks       2: subst           3: cur-src
  *  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
  *  8: trap-type (nil or (cons bid src))
  *  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
  * 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
+ * 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
  */
 function xaAirH2lMkSt(usedVals, usedBlks, subst) {
   return [
@@ -75,7 +76,20 @@ function xaAirH2lMkSt(usedVals, usedBlks, subst) {
     null,
     0n,
     null,
-    [usedVals, usedBlks, subst, null, new Map(), new Map(), new Map(), new Map(), null, null, null]
+    [
+      usedVals,
+      usedBlks,
+      subst,
+      null,
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      null,
+      null,
+      null,
+      new Map()
+    ]
   ];
 }
 
@@ -246,7 +260,8 @@ function xaAirH2lStSetKinds(st, kindMap, dataMap) {
     al_vec_ref(c, 7n),
     al_vec_ref(c, 8n),
     al_vec_ref(c, 9n),
-    al_vec_ref(c, 10n)
+    al_vec_ref(c, 10n),
+    al_vec_ref(c, 11n)
   ]);
 }
 
@@ -302,6 +317,578 @@ function xaAirH2lStVs(st) {
 function xaAirH2lStSetVs(st, vs) {
   const c = al_vec_ref(st, 5n);
   return xaAirH2lStWithCold(st, vecSet(c, 9n, vs));
+}
+
+/** Read the set of values whose lowering made them fixnums by construction (xa-air-h2l-note-fxw). */
+function xaAirH2lStFxw(st) {
+  return al_vec_ref(al_vec_ref(st, 5n), 11n);
+}
+
+/**
+ * True when instruction `ins` defines `w` with its low 3 bits zero by construction: a left shift by 3 or more, or an
+ * `l.and` or `l.mul` with an immediate multiple of 8. alien-ir-verify proves the same results fixnums (GC-root rule
+ * R1) from the machine code alone, without the compiler's facts.
+ */
+function xaAirH2lTag0DefP(ins, w) {
+  const ds = xaAirInstDsts(ins);
+  const op = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  return (
+    pairp(ds)
+      ? (
+        (tail(ds) === null)
+          ? (
+            al_equal(xaAirVDstName(head(ds)), w)
+              ? (
+                al_equal(al_str(xaAirVDstType(head(ds))), "i64")
+                  ? (
+                    pairp(args)
+                      ? (
+                        pairp(tail(args))
+                          ? (() => {
+                            const a0 = head(args);
+                            const a1 = nth(1n, args);
+                            if (al_equal(op, "l.shl")) {
+                              return (
+                                al_eq(xaAirVOpTag(a1), sym("imm-i"))
+                                  ? (
+                                    al_truthy(xaAirLFixnumFits(xaAirVOpArg1(a1)))
+                                      ? al_bool(((xaAirVOpArg1(a1) & 63n) >= 3n))
+                                      : null
+                                  )
+                                  : null
+                              );
+                            } else if ((al_equal(op, "l.and") || al_equal(op, "l.mul"))) {
+                              return (
+                                (al_eq(xaAirVOpTag(a1), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(a1), 8n) === 0n))) ||
+                                (al_eq(xaAirVOpTag(a0), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(a0), 8n) === 0n)))
+                              );
+                            } else {
+                              return null;
+                            }
+                          })()
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
+ * just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
+ * the state. A product keeps such a value as its tagged factor (xa-air-h2l-mul-untag-b-p).
+ */
+function xaAirH2lNoteFxw(dname, op, args, st) {
+  if ((al_equal(op, "l.fix.word") &&
+    pairp(args) &&
+    al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+    pairp(xaAirH2lStInsts(st)) &&
+    al_truthy(xaAirH2lTag0DefP(head(xaAirH2lStInsts(st)), xaAirVOpArg1(head(args)))))) {
+    const c = al_vec_ref(st, 5n);
+    return xaAirH2lStWithCold(st, vecSet(c, 11n, mapPut(al_vec_ref(c, 11n), dname, true)));
+  } else {
+    return st;
+  }
+}
+
+/**
+ * True when operand `opnd` of a fixnum product carries a tag witness alien-ir-verify sees in the machine code: this
+ * lowering tag-checks it (`fix` nil: not statically proven) or it is a fixnum by construction (xa-air-h2l-note-fxw).
+ */
+function xaAirH2lMulWitnessP(opnd, fix, st) {
+  return (
+    al_bool((!al_truthy(fix))) ||
+    (al_eq(xaAirVOpTag(opnd), sym("var")) && al_bool(xaAirH2lStFxw(st).has(xaAirVOpArg1(opnd))))
+  );
+}
+
+/**
+ * True when a product of two variable fixnums untags its second operand instead of its first. `(w >> 3) * v` is
+ * tag-correct only when `v` is a fixnum, so the tagged factor must be the operand with a visible witness whenever
+ * only one has one. Untagging a fixnum by construction (`x << 3`) lets strength reduction fold `(x << 3) >> 3` to
+ * the raw `x`, leaving a raw times a fact-trusted factor that alien-ir-verify cannot prove a fixnum (R1) when the
+ * product is live across a GC call, such as the cold call of an inline `bytes-u64-at`.
+ */
+function xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st) {
+  return ((!(al_truthy(xaAirH2lMulWitnessP(bOp, bFix, st)))) ? xaAirH2lMulWitnessP(aOp, aFix, st) : null);
+}
+
+/** Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter. */
+function xaAirLR1wDef(vn, fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const ve = xaAirVValEntry(vn, xaAirFnValtbl(fn));
+  const b = ((ve === null) ? -1n : nth(3n, ve));
+  const i = ((ve === null) ? -1n : nth(4n, ve));
+  if (((!numberp(b)) || (!numberp(i)) || (b < 0n) || (i < 0n) || (b >= xaAirVNblks(blocks)))) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blocks, b));
+    const d = ((i < xaAirVNinsts(insts)) ? xaAirVInstAt(insts, i) : null);
+    const ds = ((d === null) ? null : xaAirInstDsts(d));
+    if ((pairp(ds) && al_equal(xaAirVDstName(head(ds)), vn))) {
+      return d;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
+ * remembered-set slow path is a call) or any AIR-H op.
+ */
+function xaAirLR1wCallInsP(ins) {
+  const o = al_str(xaAirInstOp(ins));
+  return al_or(
+    xaAirVAnyCallOpP(o),
+    () => al_or(
+      stringEqAt(o, 0n, "l.alloc"),
+      () => (al_equal(o, "l.store.wb") ? true : stringEqAt(o, 0n, "h."))
+    )
+  );
+}
+
+/** True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p. */
+function xaAirLR1wCallsP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaAirLR1wCallInsP(al_vec_ref(insts, i)))) {
+    return true;
+  } else {
+    return xaAirLR1wCallsP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Block names a terminator's operands `args` target (`blk-ref` operands and the targets of `sw-arm` operands). */
+function xaAirLR1wTargets(args, acc) {
+  if ((args === null)) {
+    return acc;
+  } else if (al_eq(xaAirVOpTag(head(args)), sym("blk-ref"))) {
+    return xaAirLR1wTargets(tail(args), cons(xaAirVOpArg1(head(args)), acc));
+  } else if (al_eq(xaAirVOpTag(head(args)), sym("sw-arm"))) {
+    return xaAirLR1wTargets(tail(args), cons(xaAirVOpArg1(nth(2n, head(args))), acc));
+  } else {
+    return xaAirLR1wTargets(tail(args), acc);
+  }
+}
+
+/** xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`. */
+function xaAirLR1wPredsAdd(ts, b, m) {
+  if ((ts === null)) {
+    return m;
+  } else {
+    const e = (m.get(head(ts)) ?? null);
+    return xaAirLR1wPredsAdd(tail(ts), b, mapPut(m, head(ts), ((e === null) ? cons(1n, b) : cons(al_wrap((head(e) + 1n)), b))));
+  }
+}
+
+/** Names of the handler blocks `h.catch.enter` instructions of `insts[i..n)` name (implicit unwind edges). */
+function xaAirLR1wCatchTargets(insts, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    return xaAirLR1wCatchTargets(insts, al_wrap((i + 1n)), n, (
+      al_equal(al_str(xaAirInstOp(ins)), "h.catch.enter")
+        ? xaAirLR1wTargets(xaAirInstArgs(ins), acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
+ * edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
+ */
+function xaAirLR1wPreds(blocks, b, nb, m) {
+  if ((b >= nb)) {
+    return m;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const tm = xaAirBlkTerm(blk);
+    const insts = xaAirBlkInsts(blk);
+    const ts = (pairp(tm) ? xaAirLR1wTargets(xaAirTermArgs(tm), null) : null);
+    return xaAirLR1wPreds(blocks, al_wrap((b + 1n)), nb, xaAirLR1wPredsAdd(xaAirLR1wCatchTargets(insts, 0n, al_len(insts), ts), b, m));
+  }
+}
+
+/**
+ * True when SSA var `vn` is defined before position `j` of block `b` with no instruction that may call in between
+ * (xa-air-l-r1w-call-ins-p): in `b` itself, or in one of up to `k` unique predecessors reached through call-free blocks.
+ */
+function xaAirLR1wLocalP(vn, b, j, fn, preds, k) {
+  const blocks = xaAirFnBlocks(fn);
+  const ve = xaAirVValEntry(vn, xaAirFnValtbl(fn));
+  const db = ((ve === null) ? -1n : nth(3n, ve));
+  const di = ((ve === null) ? -1n : nth(4n, ve));
+  const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+  const here = (numberp(db) && al_bool((db === b)));
+  if ((!numberp(di))) {
+    return null;
+  } else if (al_truthy(xaAirLR1wCallsP(insts, (al_truthy(here) ? al_wrap((di + 1n)) : 0n), j))) {
+    return null;
+  } else if (al_truthy(here)) {
+    return al_bool((di < j));
+  } else if ((k <= 0n)) {
+    return null;
+  } else {
+    const e = (preds.get(xaAirBlkName(al_vec_ref(blocks, b))) ?? null);
+    return (
+      (!(e === null))
+        ? (
+          (head(e) === 1n)
+            ? (
+              (tail(e) >= 0n)
+                ? xaAirLR1wLocalP(vn, tail(e), al_len(xaAirBlkInsts(al_vec_ref(blocks, tail(e)))), fn, preds, al_wrap((k - 1n)))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * True when product factor `op` of the multiply at `insts[j]` of block `b` is a fixnum word alien-ir-verify proves
+ * whatever the register allocation: a constant multiple of 8, or an i64 left shift by 3 or more or `l.and` / `l.mul`
+ * by a multiple of 8 defined with no call before the multiply (xa-air-l-r1w-local-p; the proof then survives every
+ * move, spill and reload).
+ */
+function xaAirLR1wBuiltP(op, b, j, fn, preds) {
+  if (al_eq(xaAirVOpTag(op), sym("imm-i"))) {
+    const n = xaAirVOpArg1(op);
+    return (numberp(n) && (al_bool((!f64p(n))) && al_bool((al_mod(n, 8n) === 0n))));
+  } else if (al_eq(xaAirVOpTag(op), sym("var"))) {
+    const d = xaAirLR1wDef(xaAirVOpArg1(op), fn);
+    return (
+      (!(d === null))
+        ? (
+          al_truthy(xaAirH2lTag0DefP(d, xaAirVOpArg1(op)))
+            ? xaAirLR1wLocalP(xaAirVOpArg1(op), b, j, fn, preds, 4n)
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
+ * backend fuses into a one-operand multiply that carries no fixnum proof.
+ */
+function xaAirLR1wMulhNextP(insts, j) {
+  return (
+    (al_wrap((j + 1n)) < al_len(insts))
+      ? (() => {
+        const nx = al_vec_ref(insts, al_wrap((j + 1n)));
+        return (
+          al_truthy(xaAirLR1wEq2(al_str(xaAirInstOp(nx)), "l.mulh", "l.umulh"))
+            ? al_equal(xaAirInstArgs(nx), xaAirInstArgs(al_vec_ref(insts, j)))
+            : null
+        );
+      })()
+      : null
+  );
+}
+
+/** True when string `s` equals `a` or `b`. */
+function xaAirLR1wEq2(s, a, b) {
+  return (al_equal(s, a) || al_equal(s, b));
+}
+
+/**
+ * True when the `l.mul` / `l.mul.ovf` at `insts[j]` of block `b` has a register-allocation-proof fixnum factor
+ * (xa-air-l-r1w-built-p) and no fused high multiply (xa-air-l-r1w-mulh-next-p): its product is a proven fixnum.
+ */
+function xaAirLR1wMulOkP(insts, j, b, fn, preds) {
+  const a = xaAirInstArgs(al_vec_ref(insts, j));
+  return (
+    pairp(a)
+      ? (
+        pairp(tail(a))
+          ? (
+            (!(al_truthy(xaAirLR1wMulhNextP(insts, j))))
+              ? al_or(
+                xaAirLR1wBuiltP(nth(0n, a), b, j, fn, preds),
+                () => xaAirLR1wBuiltP(nth(1n, a), b, j, fn, preds)
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when operand `op` is a var in the tainted set `tm`. */
+function xaAirLR1wTaintedOpP(op, tm) {
+  return (al_eq(xaAirVOpTag(op), sym("var")) && al_bool(tm.has(xaAirVOpArg1(op))));
+}
+
+/** True when some operand of `args` is tainted (xa-air-l-r1w-tainted-op-p). */
+function xaAirLR1wAnyTaintedP(args, tm) {
+  if ((args === null)) {
+    return null;
+  } else if (al_truthy(xaAirLR1wTaintedOpP(head(args), tm))) {
+    return true;
+  } else {
+    return xaAirLR1wAnyTaintedP(tail(args), tm);
+  }
+}
+
+/**
+ * True when `ins` re-establishes a fixnum proof whatever its inputs: an `l.and` with an immediate multiple of 8 or a
+ * left shift by an immediate 3 or more.
+ */
+function xaAirLR1wClearsP(ins) {
+  const op = al_str(xaAirInstOp(ins));
+  const a = xaAirInstArgs(ins);
+  return (
+    pairp(a)
+      ? (
+        pairp(tail(a))
+          ? (() => {
+            const c = nth(1n, a);
+            return (
+              al_eq(xaAirVOpTag(c), sym("imm-i"))
+                ? (
+                  numberp(xaAirVOpArg1(c))
+                    ? (
+                      (!f64p(xaAirVOpArg1(c)))
+                        ? (
+                          (al_equal(op, "l.and") && (al_mod(xaAirVOpArg1(c), 8n) === 0n))
+                            ? true
+                            : (
+                              al_equal(op, "l.shl")
+                                ? (al_truthy(xaAirLFixnumFits(xaAirVOpArg1(c))) ? al_bool(((xaAirVOpArg1(c) & 63n) >= 3n)) : null)
+                                : null
+                            )
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
+ * (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
+ * operand. A tainted value may be a raw word to alien-ir-verify.
+ */
+function xaAirLR1wTaintsP(insts, j, b, fn, preds, tm) {
+  const ins = al_vec_ref(insts, j);
+  const ds = xaAirInstDsts(ins);
+  const op = al_str(xaAirInstOp(ins));
+  return (
+    pairp(ds)
+      ? (
+        al_equal(al_str(xaAirVDstType(head(ds))), "i64")
+          ? (al_truthy(xaAirLR1wEq2(op, "l.mul", "l.mul.ovf")) ? al_bool((!(al_truthy(xaAirLR1wMulOkP(insts, j, b, fn, preds))))) : (al_truthy(xaAirLR1wClearsP(ins)) ? null : (al_truthy(stringEqAt(op, 0n, "l.")) ? xaAirLR1wAnyTaintedP(xaAirInstArgs(ins), tm) : null)))
+          : null
+      )
+      : null
+  );
+}
+
+/** Tainted set `tm` after the instructions `insts[j..n)` of block `b`. */
+function xaAirLR1wTaintInsts(insts, j, n, b, fn, preds, tm) {
+  if ((j >= n)) {
+    return tm;
+  } else {
+    return xaAirLR1wTaintInsts(insts, al_wrap((j + 1n)), n, b, fn, preds, (
+      al_truthy(xaAirLR1wTaintsP(insts, j, b, fn, preds, tm))
+        ? mapPut(tm, xaAirVDstName(head(xaAirInstDsts(al_vec_ref(insts, j)))), true)
+        : tm
+    ));
+  }
+}
+
+/** Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted. */
+function xaAirLR1wTaintParams(params, vals, tm) {
+  if (((params === null) || (vals === null))) {
+    return tm;
+  } else {
+    return xaAirLR1wTaintParams(tail(params), tail(vals), (
+      (al_equal(al_str(xaAirVParamType(head(params))), "i64") &&
+        al_truthy(xaAirLR1wTaintedOpP(head(vals), tm)))
+        ? mapPut(tm, xaAirVParamName(head(params)), true)
+        : tm
+    ));
+  }
+}
+
+/** Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets). */
+function xaAirLR1wTaintEdges(args, fn, tm) {
+  if ((args === null)) {
+    return tm;
+  } else {
+    const a = head(args);
+    const br = (al_eq(xaAirVOpTag(a), sym("blk-ref")) ? a : (al_eq(xaAirVOpTag(a), sym("sw-arm")) ? nth(2n, a) : null));
+    const bi = ((br === null) ? null : (xaAirFnBlkidx(fn).get(xaAirVOpArg1(br)) ?? null));
+    return xaAirLR1wTaintEdges(tail(args), fn, (
+      numberp(bi)
+        ? xaAirLR1wTaintParams(xaAirBlkParams(al_vec_ref(xaAirFnBlocks(fn), bi)), nth(2n, br), tm)
+        : tm
+    ));
+  }
+}
+
+/** One pass of the taint analysis over `blocks[b..nb)`. */
+function xaAirLR1wTaintBlks(blocks, b, nb, fn, preds, tm) {
+  if ((b >= nb)) {
+    return tm;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const tm1 = xaAirLR1wTaintInsts(insts, 0n, al_len(insts), b, fn, preds, tm);
+    const term = xaAirBlkTerm(blk);
+    return xaAirLR1wTaintBlks(blocks, al_wrap((b + 1n)), nb, fn, preds, (pairp(term) ? xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) : tm1));
+  }
+}
+
+/** Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values). */
+function xaAirLR1wTaintFix(blocks, nb, fn, preds, tm) {
+  const tm1 = xaAirLR1wTaintBlks(blocks, 0n, nb, fn, preds, tm);
+  if ((al_len(tm1) === al_len(tm))) {
+    return tm1;
+  } else {
+    return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1);
+  }
+}
+
+/** `attrs` without its `tag0` entries. */
+function xaAirLR1wDropTag0(attrs, acc) {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), "tag0"))) {
+    return xaAirLR1wDropTag0(tail(attrs), acc);
+  } else {
+    return xaAirLR1wDropTag0(tail(attrs), cons(head(attrs), acc));
+  }
+}
+
+/** True when `ins` is an `l.fix.word` carrying `tag0` whose operand is tainted in `tm`. */
+function xaAirLR1wStripP(ins, tm) {
+  return (
+    al_equal(al_str(xaAirInstOp(ins)), "l.fix.word")
+      ? (
+        al_truthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0"))
+          ? (pairp(xaAirInstArgs(ins)) ? xaAirLR1wTaintedOpP(head(xaAirInstArgs(ins)), tm) : null)
+          : null
+      )
+      : null
+  );
+}
+
+/** Instructions of one block with the `tag0` of every tainted `l.fix.word` dropped, or nil when none is. */
+function xaAirLR1wInsts(insts, i, n, tm, acc, chg) {
+  if ((i >= n)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const ins = al_vec_ref(insts, i);
+    if (al_truthy(xaAirLR1wStripP(ins, tm))) {
+      return xaAirLR1wInsts(insts, al_wrap((i + 1n)), n, tm, cons(
+        xaAirMkInst(
+          xaAirInstDsts(ins),
+          xaAirInstOp(ins),
+          xaAirInstArgs(ins),
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          xaAirLR1wDropTag0(xaAirInstAttrs(ins), null)
+        ),
+        acc
+      ), true);
+    } else {
+      return xaAirLR1wInsts(insts, al_wrap((i + 1n)), n, tm, cons(ins, acc), chg);
+    }
+  }
+}
+
+/** Blocks `blocks[b..)` rewritten by xa-air-l-r1w-insts onto `acc`, with `chg` true once any block changed. */
+function xaAirLR1wBlks(blocks, b, nb, tm, acc, chg) {
+  if ((b >= nb)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const ni = xaAirLR1wInsts(insts, 0n, al_len(insts), tm, null, null);
+    return xaAirLR1wBlks(blocks, al_wrap((b + 1n)), nb, tm, cons(
+      (
+        (ni === null)
+          ? blk
+          : xaAirMkBlk(
+            xaAirBlkId(blk),
+            xaAirBlkName(blk),
+            xaAirBlkParams(blk),
+            ni,
+            xaAirBlkTerm(blk),
+            xaAirBlkAttrs(blk)
+          )
+      ),
+      acc
+    ), (al_truthy(chg) ? chg : al_bool((!(ni === null)))));
+  }
+}
+
+/**
+ * GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
+ * Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
+ * built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
+ * shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+ */
+function xaAirLR1wFn(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = xaAirVNblks(blocks);
+  if ((nb === 0n)) {
+    return fn;
+  } else {
+    const preds0 = mapPut(new Map(), xaAirBlkName(al_vec_ref(blocks, 0n)), cons(1n, -1n));
+    const preds = xaAirLR1wPreds(blocks, 0n, nb, preds0);
+    const tm = xaAirLR1wTaintFix(blocks, nb, fn, preds, new Map());
+    const nbs = ((al_len(tm) === 0n) ? null : xaAirLR1wBlks(blocks, 0n, nb, tm, null, null));
+    if ((nbs === null)) {
+      return fn;
+    } else {
+      return xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        nbs,
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        xaAirFnAttrs(fn)
+      );
+    }
+  }
 }
 
 /** Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function. */
@@ -393,9 +980,12 @@ function xaAirH2lEmitFacts(dsts, op, args, facts, attrs, st) {
   return xaAirH2lEmitInst(xaAirMkInst(dsts, op, args, facts, xaAirH2lStSrc(st), attrs), st);
 }
 
-/** Emit a single-destination AIR-L instruction writing into an already-named SSA variable. */
+/**
+ * Emit a single-destination AIR-L instruction writing into an already-named SSA variable (noting a fixnum built by
+ * construction, xa-air-h2l-note-fxw).
+ */
 function xaAirH2lEmitDst(dname, ty, op, args, attrs, st) {
-  return xaAirH2lEmit([[dname, ty]], op, args, attrs, st);
+  return xaAirH2lEmit([[dname, ty]], op, args, attrs, xaAirH2lNoteFxw(dname, op, args, st));
 }
 
 /** Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes. */
@@ -1494,7 +2084,8 @@ function xaAirH2lEmitFxDivisible(x, d, dst, st) {
 
 /**
  * Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
- * integer operations.
+ * integer operations. A product of two variables untags the operand without a visible tag witness
+ * (xa-air-h2l-mul-untag-b-p), so its tagged factor is the checked or by-construction one.
  */
 function xaAirH2lEmitFx(op, aOp, bOp, dst, attrs, aFix, bFix, aConst, bConst, st) {
   const gr = xaAirH2lGuardFx2(aOp, bOp, aFix, bFix, aConst, bConst, st);
@@ -1517,8 +2108,9 @@ function xaAirH2lEmitFx(op, aOp, bOp, dst, attrs, aFix, bFix, aConst, bConst, st
       const sr = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st1);
       return xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(sr)], [sym("imm-i"), (tail(bConst) * 8n)]], tail(sr));
     })() : ((!(bConst === null)) ? xaAirH2lEmitFresh("i64", "l.mul", [waOp, [sym("imm-i"), tail(bConst)]], st1) : (() => {
-      const aur = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st1);
-      return xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(aur)], wbOp], tail(aur));
+      const sw = xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st1);
+      const ur = xaAirH2lEmitFresh("i64", "l.sar", [(al_truthy(sw) ? wbOp : waOp), [sym("imm-i"), 3n]], st1);
+      return xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(ur)], (al_truthy(sw) ? waOp : wbOp)], tail(ur));
     })()))));
     return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(rr)]], t0Attrs, tail(rr));
   } else if (al_equal(op, "h.fx.shl")) {
@@ -1653,7 +2245,8 @@ function xaAirH2lEmitGenArithBody(ovfOp, isMul, waOp, wbOp, aConst, bConst, trus
 
 /**
  * Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
- * runtime fallback (`rt_add2`/`sub2`/`mul2`).
+ * runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
+ * first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
  */
 function xaAirH2lEmitGenArith(info, aOp, bOp, dst, aFix, bFix, aConst, bConst, st) {
   const ovfOp = nth(0n, info);
@@ -1683,7 +2276,16 @@ function xaAirH2lEmitGenArith(info, aOp, bOp, dst, aFix, bFix, aConst, bConst, s
         return xaAirH2lOpenBlk(fblk, null, null, s0);
       })()
   );
-  const bdr = xaAirH2lEmitGenArithBody(ovfOp, isMul, waOp, wbOp, aConst, bConst, al_bool((okV === null)), oblk, sblk, src, st2);
+  const sw = (
+    al_truthy(isMul)
+      ? (
+        (aConst === null)
+          ? ((bConst === null) ? xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2) : null)
+          : null
+      )
+      : null
+  );
+  const bdr = xaAirH2lEmitGenArithBody(ovfOp, isMul, (al_truthy(sw) ? wbOp : waOp), (al_truthy(sw) ? waOp : wbOp), aConst, bConst, al_bool((okV === null)), oblk, sblk, src, st2);
   const rw = head(bdr);
   const st5 = tail(bdr);
   const st6 = xaAirH2lOpenBlk(oblk, null, null, st5);

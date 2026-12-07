@@ -2138,9 +2138,11 @@
 (def xa-be-x64-ra-remat (air-fn0 fast-ra-p check-p target nogc-fns)
   (xa-be-x64-ra-remat-ipra air-fn0 fast-ra-p check-p target nogc-fns nil))
 
-;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
-(def xa-be-x64-ra-remat-ipra (air-fn0 fast-ra-p check-p target nogc-fns ipra-m)
-  (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
+;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
+;; function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+(def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m)
+  (let* ((air-fn0 (xa-air-l-r1w-fn air-fn00))
+         (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc air-fn target nogc-fns) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)

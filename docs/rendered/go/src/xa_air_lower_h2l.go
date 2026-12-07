@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -136,18 +136,30 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
-// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 11-slot cold
+// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 // Hot slots:
 //  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-//  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (11 slots)
+//  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
 // Cold slots:
 //  0: used-vals      1: used-blks       2: subst           3: cur-src
 //  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
 //  8: trap-type (nil or (cons bid src))
 //  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 // 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
+// 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 func xaAirH2lMkSt(usedVals any, usedBlks any, subst any) any {
 	return []any{
 		0,
@@ -167,6 +179,7 @@ func xaAirH2lMkSt(usedVals any, usedBlks any, subst any) any {
 			nil,
 			nil,
 			nil,
+			map[any]any{},
 		},
 	}
 }
@@ -321,6 +334,7 @@ func xaAirH2lStSetKinds(st any, kindMap any, dataMap any) any {
 			alVecRef(c, 8),
 			alVecRef(c, 9),
 			alVecRef(c, 10),
+			alVecRef(c, 11),
 		},
 	)
 }
@@ -377,6 +391,654 @@ func xaAirH2lStVs(st any) any {
 func xaAirH2lStSetVs(st any, vs any) any {
 	c := alVecRef(st, 5)
 	return xaAirH2lStWithCold(st, vecSet(c, 9, vs))
+}
+
+// Read the set of values whose lowering made them fixnums by construction (xa-air-h2l-note-fxw).
+func xaAirH2lStFxw(st any) any {
+	return alVecRef(alVecRef(st, 5), 11)
+}
+
+// True when instruction `ins` defines `w` with its low 3 bits zero by construction: a left shift by 3 or more, or an
+// `l.and` or `l.mul` with an immediate multiple of 8. alien-ir-verify proves the same results fixnums (GC-root rule
+// R1) from the machine code alone, without the compiler's facts.
+func xaAirH2lTag0DefP(ins any, w any) any {
+	ds := xaAirInstDsts(ins)
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	return alAnd(
+		pairp(ds),
+		func() any {
+			return alAnd(
+				(alTail(ds) == nil),
+				func() any {
+					return alAnd(
+						alEqual(xaAirVDstName(alHead(ds)), w),
+						func() any {
+							return alAnd(
+								alEqual(alStr(xaAirVDstType(alHead(ds))), "i64"),
+								func() any {
+									return alAnd(
+										pairp(args),
+										func() any {
+											return alAnd(
+												pairp(alTail(args)),
+												func() any {
+													return func() any {
+														a0 := alHead(args)
+														a1 := nth(1, args)
+														if alEqual(op, "l.shl") {
+															return alAnd(
+																alEq(xaAirVOpTag(a1), alSym("imm-i")),
+																func() any {
+																	return alAnd(xaAirLFixnumFits(xaAirVOpArg1(a1)), func() any { return ((xaAirVOpArg1(a1) & 63) >= 3) })
+																},
+															)
+														} else if (alEqual(op, "l.and") || alEqual(op, "l.mul")) {
+															return ((alEq(xaAirVOpTag(a1), alSym("imm-i")) && (alMod(xaAirVOpArg1(a1), 8) == 0)) ||
+																(alEq(xaAirVOpTag(a0), alSym("imm-i")) && (alMod(xaAirVOpArg1(a0), 8) == 0)))
+														} else {
+															return nil
+														}
+													}()
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
+// just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
+// the state. A product keeps such a value as its tagged factor (xa-air-h2l-mul-untag-b-p).
+func xaAirH2lNoteFxw(dname any, op any, args any, st any) any {
+	if (alEqual(op, "l.fix.word") &&
+		pairp(args) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+		pairp(xaAirH2lStInsts(st)) &&
+		alTruthy(xaAirH2lTag0DefP(alHead(xaAirH2lStInsts(st)), xaAirVOpArg1(alHead(args))))) {
+		c := alVecRef(st, 5)
+		return xaAirH2lStWithCold(st, vecSet(c, 11, alPut(alVecRef(c, 11), dname, true)))
+	} else {
+		return st
+	}
+}
+
+// True when operand `opnd` of a fixnum product carries a tag witness alien-ir-verify sees in the machine code: this
+// lowering tag-checks it (`fix` nil: not statically proven) or it is a fixnum by construction (xa-air-h2l-note-fxw).
+func xaAirH2lMulWitnessP(opnd any, fix any, st any) any {
+	return ((!alTruthy(fix)) ||
+		(alEq(xaAirVOpTag(opnd), alSym("var")) && alHas(xaAirH2lStFxw(st), xaAirVOpArg1(opnd))))
+}
+
+// True when a product of two variable fixnums untags its second operand instead of its first. `(w >> 3) * v` is
+// tag-correct only when `v` is a fixnum, so the tagged factor must be the operand with a visible witness whenever
+// only one has one. Untagging a fixnum by construction (`x << 3`) lets strength reduction fold `(x << 3) >> 3` to
+// the raw `x`, leaving a raw times a fact-trusted factor that alien-ir-verify cannot prove a fixnum (R1) when the
+// product is live across a GC call, such as the cold call of an inline `bytes-u64-at`.
+func xaAirH2lMulUntagBP(aOp any, bOp any, aFix any, bFix any, st any) any {
+	return alAnd(
+		(!(alTruthy(xaAirH2lMulWitnessP(bOp, bFix, st)))),
+		func() any {
+			return xaAirH2lMulWitnessP(aOp, aFix, st)
+		},
+	)
+}
+
+// Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter.
+func xaAirLR1wDef(vn any, fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	ve := xaAirVValEntry(vn, xaAirFnValtbl(fn))
+	b := func() any { if (ve == nil) { return -1 }; return nth(3, ve) }()
+	i := func() any { if (ve == nil) { return -1 }; return nth(4, ve) }()
+	if ((!numberp(b)) || (!numberp(i)) || (b < 0) || (i < 0) || (b >= xaAirVNblks(blocks))) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blocks, b))
+		d := func() any { if (i < xaAirVNinsts(insts)) { return xaAirVInstAt(insts, i) }; return nil }()
+		ds := func() any { if (d == nil) { return nil }; return xaAirInstDsts(d) }()
+		if (pairp(ds) && alEqual(xaAirVDstName(alHead(ds)), vn)) {
+			return d
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
+// remembered-set slow path is a call) or any AIR-H op.
+func xaAirLR1wCallInsP(ins any) any {
+	o := alStr(xaAirInstOp(ins))
+	return alOr(
+		xaAirVAnyCallOpP(o),
+		func() any {
+			return alOr(
+				stringEqAt(o, 0, "l.alloc"),
+				func() any {
+					return alOr(alEqual(o, "l.store.wb"), func() any { return stringEqAt(o, 0, "h.") })
+				},
+			)
+		},
+	)
+}
+
+// True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p.
+func xaAirLR1wCallsP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirLR1wCallInsP(alVecRef(insts, i))) {
+		return true
+	} else {
+		return xaAirLR1wCallsP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// Block names a terminator's operands `args` target (`blk-ref` operands and the targets of `sw-arm` operands).
+func xaAirLR1wTargets(args any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else if alEq(xaAirVOpTag(alHead(args)), alSym("blk-ref")) {
+		return xaAirLR1wTargets(alTail(args), alCons(xaAirVOpArg1(alHead(args)), acc))
+	} else if alEq(xaAirVOpTag(alHead(args)), alSym("sw-arm")) {
+		return xaAirLR1wTargets(alTail(args), alCons(xaAirVOpArg1(nth(2, alHead(args))), acc))
+	} else {
+		return xaAirLR1wTargets(alTail(args), acc)
+	}
+}
+
+// xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`.
+func xaAirLR1wPredsAdd(ts any, b any, m any) any {
+	if (ts == nil) {
+		return m
+	} else {
+		e := alGet(m, alHead(ts))
+		return xaAirLR1wPredsAdd(
+			alTail(ts),
+			b,
+			alPut(m, alHead(ts), func() any { if (e == nil) { return alCons(1, b) }; return alCons(alWrap((alHead(e) + 1)), b) }()),
+		)
+	}
+}
+
+// Names of the handler blocks `h.catch.enter` instructions of `insts[i..n)` name (implicit unwind edges).
+func xaAirLR1wCatchTargets(insts any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		return xaAirLR1wCatchTargets(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if alEqual(alStr(xaAirInstOp(ins)), "h.catch.enter") { return xaAirLR1wTargets(xaAirInstArgs(ins), acc) }; return acc }(),
+		)
+	}
+}
+
+// Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
+// edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
+func xaAirLR1wPreds(blocks any, b any, nb any, m any) any {
+	if (b >= nb) {
+		return m
+	} else {
+		blk := alVecRef(blocks, b)
+		tm := xaAirBlkTerm(blk)
+		insts := xaAirBlkInsts(blk)
+		ts := func() any { if pairp(tm) { return xaAirLR1wTargets(xaAirTermArgs(tm), nil) }; return nil }()
+		return xaAirLR1wPreds(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAirLR1wPredsAdd(xaAirLR1wCatchTargets(insts, 0, alLen(insts), ts), b, m),
+		)
+	}
+}
+
+// True when SSA var `vn` is defined before position `j` of block `b` with no instruction that may call in between
+// (xa-air-l-r1w-call-ins-p): in `b` itself, or in one of up to `k` unique predecessors reached through call-free blocks.
+func xaAirLR1wLocalP(vn any, b any, j any, fn any, preds any, k any) any {
+	blocks := xaAirFnBlocks(fn)
+	ve := xaAirVValEntry(vn, xaAirFnValtbl(fn))
+	db := func() any { if (ve == nil) { return -1 }; return nth(3, ve) }()
+	di := func() any { if (ve == nil) { return -1 }; return nth(4, ve) }()
+	insts := xaAirBlkInsts(alVecRef(blocks, b))
+	here := (numberp(db) && (db == b))
+	if (!numberp(di)) {
+		return nil
+	} else if alTruthy(xaAirLR1wCallsP(
+		insts,
+		func() any { if alTruthy(here) { return alWrap((di + 1)) }; return 0 }(),
+		j,
+	)) {
+		return nil
+	} else if alTruthy(here) {
+		return (di < j)
+	} else if (k <= 0) {
+		return nil
+	} else {
+		e := alGet(preds, xaAirBlkName(alVecRef(blocks, b)))
+		return alAnd(
+			(!(e == nil)),
+			func() any {
+				return alAnd(
+					(alHead(e) == 1),
+					func() any {
+						return alAnd(
+							(alTail(e) >= 0),
+							func() any {
+								return xaAirLR1wLocalP(
+									vn,
+									alTail(e),
+									alLen(xaAirBlkInsts(alVecRef(blocks, alTail(e)))),
+									fn,
+									preds,
+									alWrap((k - 1)),
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// True when product factor `op` of the multiply at `insts[j]` of block `b` is a fixnum word alien-ir-verify proves
+// whatever the register allocation: a constant multiple of 8, or an i64 left shift by 3 or more or `l.and` / `l.mul`
+// by a multiple of 8 defined with no call before the multiply (xa-air-l-r1w-local-p; the proof then survives every
+// move, spill and reload).
+func xaAirLR1wBuiltP(op any, b any, j any, fn any, preds any) any {
+	if alEq(xaAirVOpTag(op), alSym("imm-i")) {
+		n := xaAirVOpArg1(op)
+		return (numberp(n) && (!f64p(n)) && (alMod(n, 8) == 0))
+	} else if alEq(xaAirVOpTag(op), alSym("var")) {
+		d := xaAirLR1wDef(xaAirVOpArg1(op), fn)
+		return alAnd(
+			(!(d == nil)),
+			func() any {
+				return alAnd(
+					xaAirH2lTag0DefP(d, xaAirVOpArg1(op)),
+					func() any {
+						return xaAirLR1wLocalP(xaAirVOpArg1(op), b, j, fn, preds, 4)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
+// backend fuses into a one-operand multiply that carries no fixnum proof.
+func xaAirLR1wMulhNextP(insts any, j any) any {
+	return alAnd(
+		(alWrap((j + 1)) < alLen(insts)),
+		func() any {
+			return func() any {
+				nx := alVecRef(insts, alWrap((j + 1)))
+				return alAnd(
+					xaAirLR1wEq2(alStr(xaAirInstOp(nx)), "l.mulh", "l.umulh"),
+					func() any {
+						return alEqual(xaAirInstArgs(nx), xaAirInstArgs(alVecRef(insts, j)))
+					},
+				)
+			}()
+		},
+	)
+}
+
+// True when string `s` equals `a` or `b`.
+func xaAirLR1wEq2(s any, a any, b any) any {
+	return (alEqual(s, a) || alEqual(s, b))
+}
+
+// True when the `l.mul` / `l.mul.ovf` at `insts[j]` of block `b` has a register-allocation-proof fixnum factor
+// (xa-air-l-r1w-built-p) and no fused high multiply (xa-air-l-r1w-mulh-next-p): its product is a proven fixnum.
+func xaAirLR1wMulOkP(insts any, j any, b any, fn any, preds any) any {
+	a := xaAirInstArgs(alVecRef(insts, j))
+	return alAnd(
+		pairp(a),
+		func() any {
+			return alAnd(
+				pairp(alTail(a)),
+				func() any {
+					return alAnd(
+						(!(alTruthy(xaAirLR1wMulhNextP(insts, j)))),
+						func() any {
+							return alOr(
+								xaAirLR1wBuiltP(nth(0, a), b, j, fn, preds),
+								func() any {
+									return xaAirLR1wBuiltP(nth(1, a), b, j, fn, preds)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when operand `op` is a var in the tainted set `tm`.
+func xaAirLR1wTaintedOpP(op any, tm any) any {
+	return (alEq(xaAirVOpTag(op), alSym("var")) && alHas(tm, xaAirVOpArg1(op)))
+}
+
+// True when some operand of `args` is tainted (xa-air-l-r1w-tainted-op-p).
+func xaAirLR1wAnyTaintedP(args any, tm any) any {
+	if (args == nil) {
+		return nil
+	} else if alTruthy(xaAirLR1wTaintedOpP(alHead(args), tm)) {
+		return true
+	} else {
+		return xaAirLR1wAnyTaintedP(alTail(args), tm)
+	}
+}
+
+// True when `ins` re-establishes a fixnum proof whatever its inputs: an `l.and` with an immediate multiple of 8 or a
+// left shift by an immediate 3 or more.
+func xaAirLR1wClearsP(ins any) any {
+	op := alStr(xaAirInstOp(ins))
+	a := xaAirInstArgs(ins)
+	return alAnd(
+		pairp(a),
+		func() any {
+			return alAnd(
+				pairp(alTail(a)),
+				func() any {
+					return func() any {
+						c := nth(1, a)
+						return alAnd(
+							alEq(xaAirVOpTag(c), alSym("imm-i")),
+							func() any {
+								return alAnd(
+									numberp(xaAirVOpArg1(c)),
+									func() any {
+										return alAnd(
+											(!f64p(xaAirVOpArg1(c))),
+											func() any {
+												return alOr(
+													(alEqual(op, "l.and") && (alMod(xaAirVOpArg1(c), 8) == 0)),
+													func() any {
+														return alAnd(
+															alEqual(op, "l.shl"),
+															func() any {
+																return alAnd(xaAirLFixnumFits(xaAirVOpArg1(c)), func() any { return ((xaAirVOpArg1(c) & 63) >= 3) })
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					}()
+				},
+			)
+		},
+	)
+}
+
+// True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
+// (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
+// operand. A tainted value may be a raw word to alien-ir-verify.
+func xaAirLR1wTaintsP(insts any, j any, b any, fn any, preds any, tm any) any {
+	ins := alVecRef(insts, j)
+	ds := xaAirInstDsts(ins)
+	op := alStr(xaAirInstOp(ins))
+	return alAnd(
+		pairp(ds),
+		func() any {
+			return alAnd(
+				alEqual(alStr(xaAirVDstType(alHead(ds))), "i64"),
+				func() any {
+					return func() any {
+						if alTruthy(xaAirLR1wEq2(op, "l.mul", "l.mul.ovf")) {
+							return (!(alTruthy(xaAirLR1wMulOkP(insts, j, b, fn, preds))))
+						} else if alTruthy(xaAirLR1wClearsP(ins)) {
+							return nil
+						} else if alTruthy(stringEqAt(op, 0, "l.")) {
+							return xaAirLR1wAnyTaintedP(xaAirInstArgs(ins), tm)
+						} else {
+							return nil
+						}
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
+func xaAirLR1wTaintInsts(insts any, j any, n any, b any, fn any, preds any, tm any) any {
+	if (j >= n) {
+		return tm
+	} else {
+		return xaAirLR1wTaintInsts(
+			insts,
+			alWrap((j + 1)),
+			n,
+			b,
+			fn,
+			preds,
+			func() any { if alTruthy(xaAirLR1wTaintsP(insts, j, b, fn, preds, tm)) { return alPut(tm, xaAirVDstName(alHead(xaAirInstDsts(alVecRef(insts, j)))), true) }; return tm }(),
+		)
+	}
+}
+
+// Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
+func xaAirLR1wTaintParams(params any, vals any, tm any) any {
+	if ((params == nil) || (vals == nil)) {
+		return tm
+	} else {
+		return xaAirLR1wTaintParams(
+			alTail(params),
+			alTail(vals),
+			func() any {
+				if (alEqual(alStr(xaAirVParamType(alHead(params))), "i64") &&
+					alTruthy(xaAirLR1wTaintedOpP(alHead(vals), tm))) {
+					return alPut(tm, xaAirVParamName(alHead(params)), true)
+				} else {
+					return tm
+				}
+			}(),
+		)
+	}
+}
+
+// Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets).
+func xaAirLR1wTaintEdges(args any, fn any, tm any) any {
+	if (args == nil) {
+		return tm
+	} else {
+		a := alHead(args)
+		br := func() any {
+			if alEq(xaAirVOpTag(a), alSym("blk-ref")) {
+				return a
+			} else if alEq(xaAirVOpTag(a), alSym("sw-arm")) {
+				return nth(2, a)
+			} else {
+				return nil
+			}
+		}()
+		bi := func() any { if (br == nil) { return nil }; return alGet(xaAirFnBlkidx(fn), xaAirVOpArg1(br)) }()
+		return xaAirLR1wTaintEdges(
+			alTail(args),
+			fn,
+			func() any { if numberp(bi) { return xaAirLR1wTaintParams(xaAirBlkParams(alVecRef(xaAirFnBlocks(fn), bi)), nth(2, br), tm) }; return tm }(),
+		)
+	}
+}
+
+// One pass of the taint analysis over `blocks[b..nb)`.
+func xaAirLR1wTaintBlks(blocks any, b any, nb any, fn any, preds any, tm any) any {
+	if (b >= nb) {
+		return tm
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		tm1 := xaAirLR1wTaintInsts(insts, 0, alLen(insts), b, fn, preds, tm)
+		term := xaAirBlkTerm(blk)
+		return xaAirLR1wTaintBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			fn,
+			preds,
+			func() any { if pairp(term) { return xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) }; return tm1 }(),
+		)
+	}
+}
+
+// Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
+func xaAirLR1wTaintFix(blocks any, nb any, fn any, preds any, tm any) any {
+	tm1 := xaAirLR1wTaintBlks(blocks, 0, nb, fn, preds, tm)
+	if (alLen(tm1) == alLen(tm)) {
+		return tm1
+	} else {
+		return xaAirLR1wTaintFix(blocks, nb, fn, preds, tm1)
+	}
+}
+
+// `attrs` without its `tag0` entries.
+func xaAirLR1wDropTag0(attrs any, acc any) any {
+	if (attrs == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(attrs)) && alEqual(alStr(alHead(alHead(attrs))), "tag0")) {
+		return xaAirLR1wDropTag0(alTail(attrs), acc)
+	} else {
+		return xaAirLR1wDropTag0(alTail(attrs), alCons(alHead(attrs), acc))
+	}
+}
+
+// True when `ins` is an `l.fix.word` carrying `tag0` whose operand is tainted in `tm`.
+func xaAirLR1wStripP(ins any, tm any) any {
+	return alAnd(
+		alEqual(alStr(xaAirInstOp(ins)), "l.fix.word"),
+		func() any {
+			return alAnd(
+				xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0"),
+				func() any {
+					return alAnd(
+						pairp(xaAirInstArgs(ins)),
+						func() any {
+							return xaAirLR1wTaintedOpP(alHead(xaAirInstArgs(ins)), tm)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Instructions of one block with the `tag0` of every tainted `l.fix.word` dropped, or nil when none is.
+func xaAirLR1wInsts(insts any, i any, n any, tm any, acc any, chg any) any {
+	if (i >= n) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		if alTruthy(xaAirLR1wStripP(ins, tm)) {
+			return xaAirLR1wInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				tm,
+				alCons(xaAirMkInst(
+					xaAirInstDsts(ins),
+					xaAirInstOp(ins),
+					xaAirInstArgs(ins),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirLR1wDropTag0(xaAirInstAttrs(ins), nil),
+				), acc),
+				true,
+			)
+		} else {
+			return xaAirLR1wInsts(insts, alWrap((i + 1)), n, tm, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Blocks `blocks[b..)` rewritten by xa-air-l-r1w-insts onto `acc`, with `chg` true once any block changed.
+func xaAirLR1wBlks(blocks any, b any, nb any, tm any, acc any, chg any) any {
+	if (b >= nb) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		ni := xaAirLR1wInsts(insts, 0, alLen(insts), tm, nil, nil)
+		return xaAirLR1wBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			tm,
+			alCons(func() any {
+				if (ni == nil) {
+					return blk
+				} else {
+					return xaAirMkBlk(
+						xaAirBlkId(blk),
+						xaAirBlkName(blk),
+						xaAirBlkParams(blk),
+						ni,
+						xaAirBlkTerm(blk),
+						xaAirBlkAttrs(blk),
+					)
+				}
+			}(), acc),
+			alOr(chg, func() any { return (!(ni == nil)) }),
+		)
+	}
+}
+
+// GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
+// Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
+// built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
+// shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+func xaAirLR1wFn(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blocks)
+	if (nb == 0) {
+		return fn
+	} else {
+		preds0 := alPut(map[any]any{}, xaAirBlkName(alVecRef(blocks, 0)), alCons(1, -1))
+		preds := xaAirLR1wPreds(blocks, 0, nb, preds0)
+		tm := xaAirLR1wTaintFix(blocks, nb, fn, preds, map[any]any{})
+		nbs := func() any { if (alLen(tm) == 0) { return nil }; return xaAirLR1wBlks(blocks, 0, nb, tm, nil, nil) }()
+		if (nbs == nil) {
+			return fn
+		} else {
+			return xaAirMkFn(
+				xaAirFnName(fn),
+				xaAirFnParams(fn),
+				xaAirFnRets(fn),
+				xaAirFnEffects(fn),
+				xaAirFnCaps(fn),
+				nbs,
+				xaAirFnValtbl(fn),
+				xaAirFnValord(fn),
+				xaAirFnBlkidx(fn),
+				xaAirFnAttrs(fn),
+			)
+		}
+	}
 }
 
 // Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
@@ -465,9 +1127,10 @@ func xaAirH2lEmitFacts(dsts any, op any, args any, facts any, attrs any, st any)
 	return xaAirH2lEmitInst(xaAirMkInst(dsts, op, args, facts, xaAirH2lStSrc(st), attrs), st)
 }
 
-// Emit a single-destination AIR-L instruction writing into an already-named SSA variable.
+// Emit a single-destination AIR-L instruction writing into an already-named SSA variable (noting a fixnum built by
+// construction, xa-air-h2l-note-fxw).
 func xaAirH2lEmitDst(dname any, ty any, op any, args any, attrs any, st any) any {
-	return xaAirH2lEmit([]any{[]any{dname, ty}}, op, args, attrs, st)
+	return xaAirH2lEmit([]any{[]any{dname, ty}}, op, args, attrs, xaAirH2lNoteFxw(dname, op, args, st))
 }
 
 // Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes.
@@ -1725,7 +2388,8 @@ func xaAirH2lEmitFxDivisible(x any, d any, dst any, st any) any {
 }
 
 // Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
-// integer operations.
+// integer operations. A product of two variables untags the operand without a visible tag witness
+// (xa-air-h2l-mul-untag-b-p), so its tagged factor is the checked or by-construction one.
 func xaAirH2lEmitFx(op any, aOp any, bOp any, dst any, attrs any, aFix any, bFix any, aConst any, bConst any, st any) any {
 	gr := xaAirH2lGuardFx2(aOp, bOp, aFix, bFix, aConst, bConst, st)
 	waOp := nth(0, gr)
@@ -1769,8 +2433,22 @@ func xaAirH2lEmitFx(op any, aOp any, bOp any, dst any, attrs any, aFix any, bFix
 			} else if (!(bConst == nil)) {
 				return xaAirH2lEmitFresh("i64", "l.mul", []any{waOp, []any{alSym("imm-i"), alTail(bConst)}}, st1)
 			} else {
-				aur := xaAirH2lEmitFresh("i64", "l.sar", []any{waOp, []any{alSym("imm-i"), 3}}, st1)
-				return xaAirH2lEmitFresh("i64", "l.mul", []any{[]any{alSym("var"), alHead(aur)}, wbOp}, alTail(aur))
+				sw := xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st1)
+				ur := xaAirH2lEmitFresh(
+					"i64",
+					"l.sar",
+					[]any{func() any { if alTruthy(sw) { return wbOp }; return waOp }(), []any{alSym("imm-i"), 3}},
+					st1,
+				)
+				return xaAirH2lEmitFresh(
+					"i64",
+					"l.mul",
+					[]any{
+						[]any{alSym("var"), alHead(ur)},
+						func() any { if alTruthy(sw) { return waOp }; return wbOp }(),
+					},
+					alTail(ur),
+				)
 			}
 		}()
 		return xaAirH2lEmitDst(
@@ -1933,7 +2611,8 @@ func xaAirH2lEmitGenArithBody(ovfOp any, isMul any, waOp any, wbOp any, aConst a
 }
 
 // Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
-// runtime fallback (`rt_add2`/`sub2`/`mul2`).
+// runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
+// first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 func xaAirH2lEmitGenArith(info any, aOp any, bOp any, dst any, aFix any, bFix any, aConst any, bConst any, st any) any {
 	ovfOp := nth(0, info)
 	rtLbl := nth(1, info)
@@ -1962,11 +2641,22 @@ func xaAirH2lEmitGenArith(info any, aOp any, bOp any, dst any, aFix any, bFix an
 			return xaAirH2lOpenBlk(fblk, nil, nil, s0)
 		}
 	}()
+	sw := alAnd(
+		isMul,
+		func() any {
+			return alAnd(
+				(aConst == nil),
+				func() any {
+					return alAnd((bConst == nil), func() any { return xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2) })
+				},
+			)
+		},
+	)
 	bdr := xaAirH2lEmitGenArithBody(
 		ovfOp,
 		isMul,
-		waOp,
-		wbOp,
+		func() any { if alTruthy(sw) { return wbOp }; return waOp }(),
+		func() any { if alTruthy(sw) { return waOp }; return wbOp }(),
 		aConst,
 		bConst,
 		(okV == nil),

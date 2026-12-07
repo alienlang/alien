@@ -3937,8 +3937,12 @@ function xaBeX64RaRemat(airFn0, fastRaP, checkP, target, nogcFns) {
   return xaBeX64RaRematIpra(airFn0, fastRaP, checkP, target, nogcFns, null);
 }
 
-/** xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). */
-function xaBeX64RaRematIpra(airFn0, fastRaP, checkP, target, nogcFns, ipraM) {
+/**
+ * xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
+ * function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+ */
+function xaBeX64RaRematIpra(airFn00, fastRaP, checkP, target, nogcFns, ipraM) {
+  const airFn0 = xaAirLR1wFn(airFn00);
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
   const mir0 = xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM);
   const ra0 = (
