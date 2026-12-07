@@ -42,6 +42,7 @@
   <rect x="16.0" y="322.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="313.0" width="225.9" height="7.5" rx="3.5" fill="#0f766e"/>
   <rect x="16.0" y="322.5" width="325.5" height="7.5" rx="3.5" fill="#d97706"/>
-  <rect x="16.0" y="370.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">1.07x–1.44x faster · 5/6 B=8 wins (1 tie)</text>
+  <rect x="16.0" y="352.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">1.07x–1.44x faster</text>
+  <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">5 of 6 B=8 wins (1 tie)</text>
 </svg>
