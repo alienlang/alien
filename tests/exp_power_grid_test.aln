@@ -301,6 +301,17 @@
              (f64> (dc/poweropf-cost o) (dc/poweropf-cost free)))
       (cat "KKT14=" (str err)) (error "IEEE 14 LMP separation or dispatch cost ordering"))))
 
+;; Nearly linear costs put the unconstrained minimizer ~1e5 pu away; the congested dispatch must still certify.
+(def- opf14-linear ((lim c/PowerLimits)) -> str
+  (let* ((p (f64-vec-from-list '(0.0 0.217 0.942 0.478 0.076 0.112 0.0 0.0 0.295 0.09 0.035 0.061 0.135 0.149)))
+         (g (vec 0 1 2 5 7)) (e (ends14)) (b (f64-vec-set (line14) 5 0.95))
+         (cost (f64-vec-from-list '(0.0 3.5 5e-6 1.0 0.0 0.0 1.4 7e-6 2.0 0.0 0.0 1.0 6e-6 3.0 0.0
+                                      0.0 1.0 8e-6 3.2 0.0 0.0 1.0 9e-6 3.4 0.0)))
+         (o (ok (dc/power-dc-opf p 0 e b g cost 100 lim))) (err (verify-opf o p e b g cost lim)))
+    (close (dc/poweropf-kkt o) 0.0 1e-12 "nearly linear IEEE 14 certificate")
+    (close (f64-vec-ref (dc/poweropf-flows o) 0) 0.95 1e-11 "nearly linear IEEE 14 congestion")
+    (cat "KKT14lin=" (str err))))
+
 ;; One two-bus grounded admittance matrix has both conductance and susceptance and nonzero transfer.
 (def- grounded () -> f64-vec
   (f64-vec-from-list '(0.9 -6.0 -0.3 2.0 -0.3 2.0 0.7 -5.0)))
@@ -400,4 +411,4 @@
     (cat "POWER_GRID_OK " (two-bus lim) " "
       (ieee (vec 2 1 1 0 0 0 0 0 0) (bus9) (ends9) (line9) lim) " "
       (ieee (vec 2 1 1 0 0 1 0 1 0 0 0 0 0 0) (bus14) (ends14) (line14) lim) " "
-      (sensitivities lim) " " (opf3 lim) " " (opf14 lim) " " (faults lim) " ALL_TESTS_PASSED")))
+      (sensitivities lim) " " (opf3 lim) " " (opf14 lim) " " (opf14-linear lim) " " (faults lim) " ALL_TESTS_PASSED")))
