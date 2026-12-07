@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 255 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 259 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4696,62 +4696,119 @@ pub fn xa_be_wasm_simd_fx_groups(tys: Val, t: Val, acc: Val) -> Val {
     }
 }
 
-/// The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above).
+/// Distinct source/destination offsets expose wrong address folding on either SIMD memory instruction.
+pub fn xa_be_wasm_simd_copy_cases() -> Val {
+    vec![
+        vec![sym("simd_copy"), 16, 32],
+        vec![sym("simd_copy_zero"), 0, 16],
+        vec![sym("simd_copy_neg"), -16, 0],
+        vec![sym("simd_copy_wide"), 4097, 4113],
+        vec![sym("simd_copy_limit"), 4096, 4112]
+    ]
+}
+
+/// Emit one checked copy per offset pair, including both immediate fallback paths.
+pub fn xa_be_wasm_simd_copy_fns(cases: Val, acc: Val) -> Val {
+    if cases.is_none() {
+        reverse(acc)
+    } else {
+        let c = head(cases);
+        xa_be_wasm_simd_copy_fns(tail(cases), cons(
+            vec![
+                sym("func"),
+                head(c),
+                vec![vec![sym("base"), sym("i64")]],
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("attrs"), vec![sym("effects"), sym("read"), sym("write")]],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("base"), sym("i64")]],
+                    vec![sym("="), vec![sym("ptr"), sym("ptr")], vec![sym("l.i64.to.ptr"), sym("base")]],
+                    vec![
+                        sym("="),
+                        vec![sym("x"), vec![sym("vec"), sym("i32"), 4]],
+                        vec![
+                            sym("v.load"),
+                            vec![sym("type"), vec![sym("vec"), sym("i32"), 4]],
+                            sym("ptr"),
+                            vec![sym("i"), nth(1, c)]
+                        ]
+                    ],
+                    vec![
+                        sym("v.store"),
+                        vec![sym("type"), vec![sym("vec"), sym("i32"), 4]],
+                        sym("ptr"),
+                        vec![sym("i"), nth(2, c)],
+                        sym("x")
+                    ],
+                    vec![sym("ret"), vec![sym("i"), 1]]
+                ]
+            ],
+            acc
+        ))
+    }
+}
+
+/// Return the wrapped product on success or 1 on overflow (not a multiple of 8).
+pub fn xa_be_wasm_simd_fx_mul8() -> Val {
+    vec![
+        sym("func"),
+        sym("mul8_overflow"),
+        vec![vec![sym("x"), sym("i64")]],
+        sym("->"),
+        vec![sym("i64")],
+        vec![
+            sym("block"),
+            sym("entry"),
+            vec![vec![sym("x"), sym("i64")]],
+            vec![
+                sym("="),
+                vec![vec![sym("p"), sym("i64")], vec![sym("ov"), sym("b1")]],
+                vec![sym("l.mul.ovf"), sym("x"), vec![sym("i"), 8]]
+            ],
+            vec![sym("br"), sym("ov"), sym("overflow"), sym("ok")]
+        ],
+        vec![sym("block"), sym("overflow"), None, vec![sym("ret"), vec![sym("i"), 1]]],
+        vec![sym("block"), sym("ok"), None, vec![sym("ret"), sym("p")]]
+    ]
+}
+
+/// The SIMD128 fixture covers every lowered v.* op plus checked copies at the memarg folding boundaries.
 pub fn xa_be_wasm_simd_fixture() -> Val {
     let pre = vec![
         vec![sym("="), vec![sym("pa"), sym("ptr")], vec![sym("l.i64.to.ptr"), vec![sym("i"), 4096]]],
         vec![sym("="), vec![sym("po"), sym("ptr")], vec![sym("l.i64.to.ptr"), vec![sym("i"), 8192]]]
     ];
     let body = xa_be_wasm_simd_fx_misc(xa_be_wasm_simd_fx_tys(), 0, xa_be_wasm_simd_fx_groups(xa_be_wasm_simd_fx_tys(), 0, reverse(pre)));
-    vec![
+    cons(
         sym("air-module"),
-        sym("wasmsimd"),
-        vec![sym("attrs"), sym("privileged")],
-        vec![
-            sym("func"),
-            sym("simd_run"),
-            None,
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), vec![sym("effects"), sym("read"), sym("write")]],
-            append(
-                vec![sym("block"), sym("entry"), None],
-                reverse(cons(vec![sym("ret"), vec![sym("i"), 0]], body))
-            )
-        ],
-        vec![
-            sym("func"),
-            sym("simd_copy"),
-            vec![vec![sym("base"), sym("i64")]],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), vec![sym("effects"), sym("read"), sym("write")]],
-            vec![
-                sym("block"),
-                sym("entry"),
-                vec![vec![sym("base"), sym("i64")]],
-                vec![sym("="), vec![sym("ptr"), sym("ptr")], vec![sym("l.i64.to.ptr"), sym("base")]],
-                vec![
-                    sym("="),
-                    vec![sym("x"), vec![sym("vec"), sym("i32"), 4]],
+        cons(
+            sym("wasmsimd"),
+            cons(
+                vec![sym("attrs"), sym("privileged")],
+                cons(
                     vec![
-                        sym("v.load"),
-                        vec![sym("type"), vec![sym("vec"), sym("i32"), 4]],
-                        sym("ptr"),
-                        vec![sym("i"), 16]
-                    ]
-                ],
-                vec![
-                    sym("v.store"),
-                    vec![sym("type"), vec![sym("vec"), sym("i32"), 4]],
-                    sym("ptr"),
-                    vec![sym("i"), 32],
-                    sym("x")
-                ],
-                vec![sym("ret"), vec![sym("i"), 1]]
-            ]
-        ]
-    ]
+                        sym("func"),
+                        sym("simd_run"),
+                        None,
+                        sym("->"),
+                        vec![sym("i64")],
+                        vec![sym("attrs"), vec![sym("effects"), sym("read"), sym("write")]],
+                        append(
+                            vec![sym("block"), sym("entry"), None],
+                            reverse(cons(vec![sym("ret"), vec![sym("i"), 0]], body))
+                        )
+                    ],
+                    append(
+                        xa_be_wasm_simd_copy_fns(xa_be_wasm_simd_copy_cases(), None),
+                        vec![xa_be_wasm_simd_fx_mul8()]
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Encode a fixture function with an identity map for its calls into the shared check stub or host.
@@ -4762,8 +4819,20 @@ pub fn xa_be_wasm_simd_fn(fn_: Val, ty: Val, np: Val, mc: Val) -> Val {
     vec![
         ty,
         nth(2, pp),
-        xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 5, HashMap::new()), nth(3, pp), None)
+        xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 3, HashMap::new()), nth(3, pp), None)
     ]
+}
+
+/// Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
+pub fn xa_be_wasm_simd_copy_encode(fs: Val, cases: Val, i: Val, mc: Val, bodies: Val, exports: Val) -> Val {
+    if cases.is_none() {
+        cons(
+            reverse(cons(xa_be_wasm_simd_fn(head(fs), 4, 1, mc), bodies)),
+            reverse(cons(vec!["mul8_overflow", 0, i], exports))
+        )
+    } else {
+        xa_be_wasm_simd_copy_encode(tail(fs), tail(cases), al_wrap((i + 1)), mc, cons(xa_be_wasm_simd_fn(head(fs), 4, 1, mc), bodies), cons(vec![head(head(cases)).to_string(), 0, i], exports))
+    }
 }
 
 /// Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
@@ -4780,6 +4849,7 @@ pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
     let infos = map_put(map_put(map_put(HashMap::new(), "rt_wasm_fma", vec![1]), "rt_wasm_oob_trap", vec![0]), "__wasm_chk16_off", vec![2]);
     let mc = map_put(map_put(HashMap::new(), "nogc", HashMap::new()), "fns", infos);
     let chk = nth(1, xa_be_wasm_stub_body("__wasm_chk16_off", mc));
+    let copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 4, mc, vec![xa_be_wasm_simd_fn(head(fs), 0, 0, mc), vec![3, None, reverse(chk)]], vec![vec!["simd_run", 0, 3], vec!["memory", 2, 0]]);
     xa_obj_wasm_emit(
         vec![
             cons(
@@ -4793,17 +4863,10 @@ pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
                 ]
             ),
             cons(sym("imports"), vec![vec!["host", "trap", 2], vec!["host", "fma", 1]]),
-            cons(
-                sym("funcs"),
-                vec![
-                    vec![3, None, reverse(chk)],
-                    xa_be_wasm_simd_fn(head(fs), 0, 0, mc),
-                    xa_be_wasm_simd_fn(nth(1, fs), 4, 1, mc)
-                ]
-            ),
+            cons(sym("funcs"), head(copies)),
             cons(sym("memory"), vec![1, 1]),
             cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0)),
-            cons(sym("exports"), vec![vec!["simd_run", 0, 3], vec!["simd_copy", 0, 4], vec!["memory", 2, 0]])
+            cons(sym("exports"), tail(copies))
         ]
     )
 }
