@@ -735,11 +735,24 @@
   (def concat-u8-strips ((strips (vec u8-vec)) (total i64)) -> u8-vec
     (concat-u8-loop strips 0 (vec-len strips) (u8-vec-make total 0) 0))
 
+  ;; Upward-counting scalar copy tail with #505 multi-affine BCE and writable versioning.
+  (def- copy-f64-up ((dst !f64-vec) (doff i64) (src f64-vec) (soff i64) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt) dst
+      (copy-f64-up (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) cnt)))
+  ;; Four-way unrolled upward-counting f64 span copy with #505 BCE and writable versioning.
+  (def- copy-f64-up4 ((dst !f64-vec) (doff i64) (src f64-vec) (soff i64) (i i64) (cnt4 i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt4) (if (fx>= i cnt) dst (copy-f64-up dst doff src soff i cnt))
+      (let* ((d0 (fx+ doff i)) (s0 (fx+ soff i))
+             ((d1 !f64-vec) (f64-vec-set dst d0 (f64-vec-ref src s0)))
+             ((d2 !f64-vec) (f64-vec-set d1 (fx+ d0 1) (f64-vec-ref src (fx+ s0 1))))
+             ((d3 !f64-vec) (f64-vec-set d2 (fx+ d0 2) (f64-vec-ref src (fx+ s0 2)))))
+        (copy-f64-up4 (f64-vec-set d3 (fx+ d0 3) (f64-vec-ref src (fx+ s0 3))) doff src soff (fx+ i 4) cnt4 cnt))))
   ;; Copies cnt f64 lanes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt).
   (def copy-f64-span ((dst !f64-vec) (doff i64) (src f64-vec) (soff i64) (cnt i64)) -> !f64-vec
-    (if (fx<= cnt 0)
-      dst
-      (copy-f64-span (f64-vec-set dst doff (f64-vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- cnt 1))))
+    (cond
+      ((fx<= cnt 0) dst)
+      ((fx>= cnt 32) (copy-f64-up4 dst doff src soff 0 (fxand cnt (fx- 0 4)) cnt))
+      (t (copy-f64-up dst doff src soff 0 cnt))))
 
   ;; Concatenates a vector of f64-vec strips into one contiguous f64-vec.
   (def- concat-f64-loop ((strips (vec f64-vec)) (i i64) (n i64) (dst !f64-vec) (off i64)) -> f64-vec
@@ -753,19 +766,37 @@
   (def concat-f64-strips ((strips (vec f64-vec)) (total i64)) -> f64-vec
     (concat-f64-loop strips 0 (vec-len strips) (f64-vec-make total 0.0) 0))
 
-  ;; Copies lanes ry and ry + 1 of the column vectors cols[x .. cw) into lanes x .. cw - 1 of rows ra and rb.
+  ;; Copies lanes ry..ry+3 of cols[x..cw) into rows ra..rd, reading all four lanes before setters to elide tag rechecks.
+  (def- trans4-loop ((cols (vec f64-vec)) (ry i64) (x i64) (cw i64)
+                     (ra !f64-vec) (rb !f64-vec) (rc !f64-vec) (rd !f64-vec)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
+    (if (fx>= x cw)
+      (vec ra rb rc rd)
+      (let* ((col (vec-ref cols x))
+             (v0 (f64-vec-ref col ry)) (v1 (f64-vec-ref col (fx+ ry 1)))
+             (v2 (f64-vec-ref col (fx+ ry 2))) (v3 (f64-vec-ref col (fx+ ry 3))))
+        (trans4-loop cols ry (fx+ x 1) cw
+                     (f64-vec-set ra x v0) (f64-vec-set rb x v1)
+                     (f64-vec-set rc x v2) (f64-vec-set rd x v3)))))
+
+  ;; Copies lanes ry and ry + 1 of cols[x..cw) into ra and rb, reading both lanes before setters.
   (def- trans2-loop ((cols (vec f64-vec)) (ry i64) (x i64) (cw i64) (ra !f64-vec) (rb !f64-vec)) -> (pair f64-vec f64-vec)
     (if (fx>= x cw)
       (cons ra rb)
-      (let ((col (vec-ref cols x)))
-        (trans2-loop cols ry (fx+ x 1) cw (f64-vec-set ra x (f64-vec-ref col ry)) (f64-vec-set rb x (f64-vec-ref col (fx+ ry 1)))))))
+      (let* ((col (vec-ref cols x))
+             (v0 (f64-vec-ref col ry)) (v1 (f64-vec-ref col (fx+ ry 1))))
+        (trans2-loop cols ry (fx+ x 1) cw (f64-vec-set ra x v0) (f64-vec-set rb x v1)))))
 
-  ;; Transposes rows [ry, mh) of the column vectors cols[0 .. cw) (row y of column x at lane y; every column longer
-  ;; than mh) into dst as row vectors of n4 lanes (lanes past cw zero), two rows per pass over the columns (an odd
-  ;; last row takes one single-row pass).
+  ;; Transposes rows [ry, mh) of column vectors cols[0..cw) into n4-lane row vectors, four rows per pass over cols.
   (def trans-cols ((cols (vec f64-vec)) (cw i64) (n4 i64) (ry i64) (mh i64) (dst (!vec f64-vec))) -> (vec f64-vec)
     (cond
       ((fx>= ry mh) dst)
+      ((fx<= (fx+ ry 4) mh)
+       (let* ((q (trans4-loop cols ry 0 cw (f64-vec-make n4 0.0) (f64-vec-make n4 0.0)
+                              (f64-vec-make n4 0.0) (f64-vec-make n4 0.0)))
+              ((d1 (!vec f64-vec)) (vec-set dst ry (at q 0)))
+              ((d2 (!vec f64-vec)) (vec-set d1 (fx+ ry 1) (at q 1)))
+              ((d3 (!vec f64-vec)) (vec-set d2 (fx+ ry 2) (at q 2))))
+         (trans-cols cols cw n4 (fx+ ry 4) mh (vec-set d3 (fx+ ry 3) (at q 3)))))
       ((fx< (fx+ ry 1) mh)
        (let* ((pr (trans2-loop cols ry 0 cw (f64-vec-make n4 0.0) (f64-vec-make n4 0.0)))
               ((d1 (!vec f64-vec)) (vec-set dst ry (car pr))))
