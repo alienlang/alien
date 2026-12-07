@@ -10840,6 +10840,12 @@ static RtSp24Ctx *rt_cuda_ensure_sp24(RtState *st, char *errcode, char *errbuf, 
     return cx;
 }
 
+static void rt_cuda_sp24_prepare_capture(RtState *st) {
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock || st->cu.is_capturing) return;
+    char ec[64] = {0}, eb[128] = {0};
+    (void)rt_cuda_ensure_sp24(st, ec, eb, sizeof(eb));
+}
+
 static bool rt_sp24_slot_has_bytes(const RtSlot *s, size_t need_bytes) {
     return s && s->in_use && s->is_cuda && s->dev_ptr != 0 && s->nbytes >= need_bytes;
 }
@@ -11089,6 +11095,9 @@ static int rt_cuda_sp24_try_dispatch(RtState *st, const char *verb, char **toks,
             return -1;
         }
         RtDtype expected_dt = (verb[10] == 'F') ? DT_F16 : DT_BF16;
+        uint64_t cap_hs[4] = {0};
+        for (int i = 0; i < 4; ++i) (void)rt_parse_u64(toks[3 + i], &cap_hs[i]);
+        if (!rt_cuda_flash_capture_slots(st, cap_hs, 4, errcode, errbuf, errsz)) return -1;
         return rt_sp24_gemm(st, expected_dt, rt_ext_slot(st, toks[3]), rt_ext_slot(st, toks[4]),
                             rt_ext_slot(st, toks[5]), rt_ext_slot(st, toks[6]),
                             iv[0], iv[1], iv[2], errcode, errbuf, errsz) ? 1 : -1;

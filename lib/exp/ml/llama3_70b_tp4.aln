@@ -8,7 +8,7 @@
   (import exp.str :as s)
   (import exp.ml.runtime :as rt)
   (export l3-open! l3-open-mode! l3-open-opts! l3-reset! l3-input! l3-run! l3-spec! l3-prefill-tokens! l3-logits! l3-info!
-          l3-profile! l3-close!)
+          l3-profile! l3-close! l3-aux-swap! l3-resume! l3-spec-prefill! l3-pp-prefill!)
 
   ;; Checks the V1 acknowledgement and preserves daemon or transport errors.
   (def- l3-request! ((sess rt/RtSession) (parts (list str))) -> (pair sym any) (!io !net !try)
@@ -138,4 +138,66 @@
 
   ;; Releases model-owned weights, cache, logits and graph resources, retaining the NCCL group.
   (def l3-close! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
-    (l3-request! sess (list "LLAMA3_CLOSE"))))
+    (l3-request! sess (list "LLAMA3_CLOSE")))
+
+  ;; Parks the current engine and unparks the other one (Wave 7; either may be absent). With a share twin
+  ;; (l3-open-opts! ... "spec=R,share" opened while its B = 1 lender is parked) this alternates between chunked prefill
+  ;; on the twin and decode on the lender over the same weights and KV pools.
+  (def l3-aux-swap! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (l3-request! sess (list "LLAMA3_AUX_SWAP")))
+
+  ;; Continues a decode engine from `context` cached positions written by its share twin, with the next input IDs.
+  (def l3-resume! ((sess rt/RtSession) (context i64) (tokens (list i64))) -> (pair sym any) (!io !net !try)
+    (l3-request! sess (cons "LLAMA3_RESUME" (cons (str context) (l3-fields tokens)))))
+
+  ;; Splits xs after n elements: (head . tail).
+  (def- take-split ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take-split (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; xs padded with zeros to n entries.
+  (def- pad-zero ((xs (list i64)) (n i64)) -> (list i64)
+    (if (fx>= (length xs) n) xs (pad-zero (append xs (list 0)) n)))
+
+  ;; Spec chunks over rest from position pos (LLAMA3_SPEC_FILL: R positions per verify replay, compact reply):
+  ;; (ok . greedy token after the last valid position).
+  (def- spec-chunks! ((sess rt/RtSession) (lead bool) (r i64) (pos i64) (rest (list i64)) (last-tok i64))
+    -> (pair sym any) (!io !net !try)
+    (if (null rest)
+      (cons 'ok last-tok)
+      (let* ((sp (take-split rest r nil)) (valid (length (car sp)))
+             (rep (l3-result (l3-request! sess (cons "LLAMA3_SPEC_FILL"
+                                                     (cons (str valid) (cons (str (if lead pos 0))
+                                                                             (l3-fields (if lead (pad-zero (car sp) r)
+                                                                                          (pad-zero nil r)))))))
+                             3)))
+        (if (eq (car rep) 'err)
+          rep
+          (spec-chunks! sess lead r (fx+ pos valid) (cdr sp) (nth 2 (cdr rep)))))))
+
+  ;; Prefills one prompt from position 0 on a spec=R engine, R positions per verify replay (rank 0 is `lead`; the other
+  ;; ranks' records are placeholders): (ok . first generated token). Positions past the prompt in the last chunk are
+  ;; written with padding and overwritten by the decode steps that follow.
+  (def l3-spec-prefill! ((sess rt/RtSession) (lead bool) (r i64) (tokens (list i64))) -> (pair sym any) (!io !net !try)
+    (if (null tokens)
+      (cons 'err "Llama-3 spec prefill requires at least one token")
+      (let ((rs (l3-reset! sess 0 (pad-zero nil r))))
+        (if (eq (car rs) 'err) rs (spec-chunks! sess lead r 0 tokens 0)))))
+
+  ;; Fills a unique i32-vec from a list.
+  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; W7 R2: prefills a prompt on the current pipeline-parallel twin (INIT options "spec=R,pp", graph mode 0, opened
+  ;; while the TP decode engine is parked) and hands its KV to the parked engine; call on every rank (only rank 0's
+  ;; tokens are read). (ok . (wall-us first-token pipeline-us handoff-us)); then swap back and l3-resume! at the
+  ;; prompt length with the first token.
+  (def l3-pp-prefill! ((sess rt/RtSession) (tokens (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null tokens)
+      (cons 'err "Llama-3 pp prefill requires at least one token")
+      (let* (((v !i32-vec) (i32-vec-make (length tokens) 0))
+             (up (rt/rt-upload-i32 sess (fill-i32 tokens v 0))))
+        (if (eq (car up) 'err)
+          up
+          (let ((r (l3-result (l3-request! sess (list "LLAMA3_PP_FILL" (str (cdr up)) (str (length tokens)))) 4)))
+            (rt/rt-free sess (cdr up))
+            r))))))

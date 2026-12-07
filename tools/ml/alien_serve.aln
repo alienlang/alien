@@ -52,6 +52,9 @@
   (print "  --max-body-bytes N      HTTP request body cap in bytes (default: 2097152)")
   (print "  --no-prefix-cache       Disable radix KV prefix cache")
   (print "  --no-graphs             Disable CUDA Graph capture")
+  (print "  --dense-prefill         Cache bf16 weights dequantized from W4 (+2 B/param) for cuBLASLt prefill steps")
+  (print "  --dense-min N           Step tokens from which --dense-prefill steps use the bf16 cache (default: 96)")
+  (print "  --prefill-first N       Up to N consecutive prefill-only steps while requests wait (default: 0 = decode-first)")
   (print "  --device cuda|cpu       Backend device (default: cuda)")
   (print "  --rt-bin PATH           Path to alien-ml-rt binary (default: build/alien-ml-rt)")
   (print "  --ready-file PATH       Write bound port to PATH once server is ready")
@@ -97,6 +100,9 @@
                  (max-body (int-arg args "--max-body-bytes" 2097152))
                  (prefix-on (not (has-flag args "--no-prefix-cache")))
                  (graphs (not (has-flag args "--no-graphs")))
+                 (dense (has-flag args "--dense-prefill"))
+                 (dense-min (int-arg args "--dense-min" 96))
+                 (pf-first (int-arg args "--prefill-first" 0))
                  (device (arg-or args "--device" "cuda"))
                  (rt-bin (arg-or args "--rt-bin" "build/alien-ml-rt"))
                  (ready-file (arg-or args "--ready-file" ""))
@@ -105,7 +111,8 @@
                             'max-seqs max-seqs 'max-ctx max-ctx 'nblocks nblocks 'tmax tmax
                             'chunk chunk 'kv-dtype kv-dt 'grammar-cap gcap 'max-body-bytes max-body
                             'prefix-cache prefix-on 'graphs graphs 'device device 'rt-bin rt-bin
-                            'ready-file ready-file 'stop-file stop-file))
+                            'ready-file ready-file 'stop-file stop-file 'dense-prefill dense 'dense-min dense-min
+                            'prefill-first pf-first))
                  (sr (oai/oai-server-run-main! opts)))
             (if (eq (car sr) 'err)
               (progn (print (cat "ERROR: alien-serve startup failed: " (str (cdr sr)))) 1)
