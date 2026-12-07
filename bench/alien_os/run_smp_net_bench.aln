@@ -1,0 +1,412 @@
+#!/usr/bin/env alien-run
+;;; AlienOS SMP + VirtIO-Net benchmark: Typed Alien-S guest vs the bare-metal C -O3 twin under /dev/kvm, the
+;;; Linux UDP loopback and Unix socket baselines, direct-call leaf costs, 1/2/4-vCPU preemptive scheduling and
+;;; cross-vCPU TLB shootdown latency. Every process is pinned inside CPUS (default 16-19) and the arms rotate
+;;; their order every round; each reported figure is the median of the per-round values.
+;;; Usage from the repo root:
+;;;   run_smp_net_bench.aln WORK [ROUNDS [ITERS [OUT_JSON [OUT_SVG]]]]   (defaults 31 rounds, 2000 iterations)
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+(import exp.sjson :as json)
+
+;; taskset CPU set: the VMM's vCPU threads (pinned 16..19), device thread (17) and wire client (18), the Linux
+;; server (16) and client (18) and leaf_bench (17) all run inside it; the per-thread pins are fixed below.
+(def- cpu-list () -> str "16-19")
+
+;; Value of `key=` in a whitespace-separated line, or "" when absent.
+(def- field ((line str) (key str)) -> str
+  (let* ((pat (cat " " key "="))
+         (padded (cat " " line))
+         (i (string-find padded pat 0)))
+    (if (fx< i 0) ""
+      (let* ((b (fx+ i (len pat)))
+             (e (string-find padded " " b)))
+        (sub padded b (if (fx< e 0) (len padded) e))))))
+
+;; Lines of `ls` that contain `needle`, in order.
+(def- keep-lines ((ls (list str)) (needle str)) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((fx>= (string-find (car ls) needle 0) 0) (cons (car ls) (keep-lines (cdr ls) needle)))
+    (t (keep-lines (cdr ls) needle))))
+
+;; First line of `out` containing `needle`, or "".
+(def- line-with ((out str) (needle str)) -> str
+  (let ((hits (keep-lines (s/split-lines out) needle)))
+    (if (null hits) "" (car hits))))
+
+;; Runs one pinned measurement process; a failure aborts the benchmark with its diagnostics.
+(def- run-pinned ((argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil (append (list "taskset" "-c" (cpu-list)) argv) nil)))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "benchmark arm failed (" (str (at r 0)) "): " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Appends `v` to the sample list stored under `key` (samples are kept in round order).
+(def- add ((m map) (key str) (v i64)) -> map
+  (put m key (cons v (get-or m key nil))))
+
+;; Records `key=` of every BENCH line named `name` under prefix/name/key.
+(def- add-bench ((m map) (out str) (prefix str) (names (list str)) (key str)) -> map
+  (if (null names) m
+    (let* ((line (line-with out (cat "BENCH name=" (car names) " ")))
+           (v (s/parse-uint (field line key))))
+      (if (null v) (error (cat "missing BENCH " (car names) " in " prefix))
+        (add-bench (add m (cat prefix "/" (car names)) v) out prefix (cdr names) key)))))
+
+;; Latency workloads common to the guest and Linux arms.
+(def- lat-names () -> (list str) (list "udp_echo_64" "rpc_add" "http_get" "udp_echo_1472"))
+
+;; One guest network arm: boot, wire warm-up, four latency workloads, the 32-deep throughput window.
+(def- net-arm ((m map) (work str) (kind str) (mode str) (iters i64)) -> map (!fs-ro !exec)
+  (let* ((out (run-pinned (list (cat work "/kvm_smp_net") "--kernel" (cat work "/smpnet-" kind ".elf") "--cpus" "1"
+                                "--pin" "16" "--dev-cpu" "17" "--wire-cpu" "18" "--net-mode" mode
+                                "--bench-net" (str iters) "--timeout" "250" "--script-text" "net\nhalt\n")))
+         (pre (cat "net/" kind "-" mode))
+         (m1 (add-bench m out pre (lat-names) "med_ns"))
+         (m2 (add-bench m1 out pre (list "udp_tput_64") "pps"))
+         (cyc (s/parse-uint (field (line-with out "net done") "poll_cyc_per_frame"))))
+    ;; A missing or zero guest cycle count would read as a perfect score; it is a failed arm instead.
+    (if (or (null cyc) (fx<= cyc 0)) (error (cat "missing guest poll_cyc_per_frame in " pre))
+      (add m2 (cat pre "/poll_cyc_per_frame") cyc))))
+
+;; One Linux baseline arm: the same workloads served by a pinned host thread.
+(def- linux-arm ((m map) (work str) (arm str) (iters i64)) -> map (!fs-ro !exec)
+  (let* ((out (run-pinned (list (cat work "/net_linux") arm (str iters) "16" "18")))
+         (pre (cat "linux/" arm)))
+    (add-bench (add-bench m out pre (lat-names) "med_ns") out pre (list "udp_tput_64") "pps")))
+
+;; Leaf workloads measured by leaf_bench, in output order.
+(def- leaf-names () -> (list str)
+  (list "udp_echo_64" "rpc_add" "http_get" "udp_echo_1472" "arp" "udp_echo_64_x32" "sched_tick"))
+
+;; Records both implementations' trimmed-mean cycles (x100) for every leaf workload.
+(def- add-leaf ((m map) (out str) (kinds (list str)) (names (list str)) (all (list str))) -> map
+  (cond
+    ((null kinds) m)
+    ((null names) (add-leaf m out (cdr kinds) all all))
+    (t
+     (let* ((line (line-with out (cat "LEAF impl=" (car kinds) " name=" (car names) " ")))
+            (v (s/parse-uint (field line "cyc_tmean_x100"))))
+       (if (null v) (error (cat "missing LEAF " (car kinds) " " (car names)))
+         (add-leaf (add m (cat "leaf/" (car kinds) "/" (car names)) v) out kinds (cdr names) all))))))
+
+;; Direct-call arm: the Alien-S blob and the C twin over identical frames (byte-identical replies required).
+(def- leaf-arm ((m map) (work str) (iters i64)) -> map (!fs-ro !exec)
+  (let ((out (run-pinned (list (cat work "/leaf_bench") (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")
+                               (str (fx* iters 10)) "17"))))
+    (if (fx< (string-find out "LEAF-CHECK replies=identical" 0) 0) (error "leaf replies differ")
+      (add-leaf m out (list "aos" "c") (leaf-names) (leaf-names)))))
+
+;; Guest serial run with N vCPUs on the pinned CPUs; returns the output.
+(def- guest ((work str) (kind str) (n i64) (script str)) -> str (!fs-ro !exec)
+  (run-pinned (list (cat work "/kvm_smp_net") "--kernel" (cat work "/smpnet-" kind ".elf") "--cpus" (str n)
+                    "--pin" "16,17,18,19" "--timeout" "120" "--script-text" script)))
+
+;; Preemptive scheduling: one never-yielding spinner on vCPU 0 plus six counting domains for 200 ms.
+(def- sched-arm ((m map) (work str) (kind str) (n i64)) -> map (!fs-ro !exec)
+  (let* ((res (line-with (guest work kind n "sched 200 6 1000\nhalt\n") "sched result="))
+         (pre (cat "sched/" kind "-" (str n))))
+    (if (not (equal (field res "result") "ok")) (error (cat "scheduler starved a domain: " res))
+      (add (add (add m (cat pre "/work_per_ms") (s/parse-uint (field res "work_per_ms")))
+                (cat pre "/tick_cyc_mean") (s/parse-uint (field res "tick_cyc_mean")))
+           (cat pre "/spin_preempts") (s/parse-uint (field res "spin_preempts"))))))
+
+;; TLB shootdown: 64 revocations, each verified to fault every remote probe on its next access.
+(def- shoot-arm ((m map) (work str) (kind str) (n i64)) -> map (!fs-ro !exec)
+  (let* ((res (line-with (guest work kind n "shoot 64\nhalt\n") "shoot result="))
+         (pre (cat "shoot/" kind "-" (str n))))
+    (if (not (equal (field res "result") "ok")) (error (cat "shootdown failed: " res))
+      (add (add m (cat pre "/full_ns_med") (s/parse-uint (field res "full_ns_med")))
+           (cat pre "/ipi_ns_med") (s/parse-uint (field res "ipi_ns_med"))))))
+
+;; Arm identifiers in canonical order; each round runs them rotated by the round number.
+(def- arm-ids () -> (list str)
+  (list "net:aos:notify" "net:c:notify" "net:aos:poll" "net:c:poll" "linux:udp" "linux:unix" "linux:unix_spin"
+        "leaf" "sched:aos:1" "sched:c:1" "sched:aos:2" "sched:c:2" "sched:aos:4" "sched:c:4"
+        "shoot:aos:2" "shoot:c:2" "shoot:aos:4" "shoot:c:4"))
+
+;; Runs one arm by identifier.
+(def- run-arm ((m map) (work str) (id str) (iters i64) (kvm bool)) -> map (!fs-ro !exec)
+  (let ((p (s/split-char id ":")))
+    (cond
+      ((equal (car p) "linux") (linux-arm m work (cadr p) iters))
+      ((equal (car p) "leaf") (leaf-arm m work iters))
+      ((not kvm) m)
+      ((equal (car p) "net") (net-arm m work (cadr p) (nth 2 p) iters))
+      ((equal (car p) "sched") (sched-arm m work (cadr p) (s/parse-uint (nth 2 p))))
+      (t (shoot-arm m work (cadr p) (s/parse-uint (nth 2 p)))))))
+
+;; Runs the arms of one round starting at offset `k` of the canonical order.
+(def- run-round ((m map) (work str) (ids (list str)) (k i64) (n i64) (iters i64) (kvm bool)) -> map (!fs-ro !exec)
+  (if (fx>= k n) m
+    (run-round (run-arm m work (nth k ids) iters kvm) work ids (fx+ k 1) n iters kvm)))
+
+;; Rotation of a list by `r` positions.
+(def- rotate ((xs (list str)) (r i64)) -> (list str)
+  (let ((k (fx- r (fx* (fx/ r (length xs)) (length xs)))))
+    (append (nthcdr-l xs k) (take-l xs k))))
+
+;; xs without its first k elements.
+(def- nthcdr-l ((xs (list str)) (k i64)) -> (list str)
+  (if (or (fx<= k 0) (null xs)) xs (nthcdr-l (cdr xs) (fx- k 1))))
+
+;; The first k elements of xs.
+(def- take-l ((xs (list str)) (k i64)) -> (list str)
+  (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (take-l (cdr xs) (fx- k 1)))))
+
+;; All rounds, printing progress to stderr.
+(def- run-rounds ((m map) (work str) (r i64) (rounds i64) (iters i64) (kvm bool)) -> map (!fs-ro !exec !io)
+  (if (fx>= r rounds) m
+    (let ((ids (rotate (arm-ids) r)))
+      (print-err (cat "round " (str (fx+ r 1)) "/" (str rounds)))
+      (run-rounds (run-round m work ids 0 (length ids) iters kvm) work (fx+ r 1) rounds iters kvm))))
+
+;; Median of a sample list (lower middle for even counts), 0 when empty.
+(def- med ((xs (list i64))) -> i64
+  (if (null xs) 0
+    (let ((v (s/sort-i64s xs))) (nth (fx/ (fx- (length v) 1) 2) v))))
+
+;; Per-round ratios a/b x1000 of two sample lists in round order; a zero sample is a measurement failure (a
+;; silent 0 ratio would count as a win).
+(def- ratios ((a (list i64)) (b (list i64))) -> (list i64)
+  (cond
+    ((or (null a) (null b)) nil)
+    ((or (fx<= (car a) 0) (fx<= (car b) 0)) (error "zero or negative benchmark sample in a paired comparison"))
+    (t (cons (fx/ (fx* (car a) 1000) (car b)) (ratios (cdr a) (cdr b))))))
+
+;; Number of ratios below `lim` (rounds the first arm won).
+(def- wins ((rs (list i64)) (lim i64)) -> i64
+  (cond ((null rs) 0) ((fx< (car rs) lim) (fx+ 1 (wins (cdr rs) lim))) (t (wins (cdr rs) lim))))
+
+;; Map of every sample key to its median.
+(def- medians ((m map) (keys (list str)) (acc map)) -> map
+  (if (null keys) acc (medians m (cdr keys) (put acc (car keys) (med (get m (car keys)))))))
+
+;; Map of every sample key to its samples in round order.
+(def- in-order ((m map) (keys (list str)) (acc map)) -> map
+  (if (null keys) acc (in-order m (cdr keys) (put acc (car keys) (apply vec (reverse (get m (car keys))))))))
+
+;; Paired Alien-S/C comparison of one metric: (label alien-key c-key lower-is-better).
+(def- pair-specs () -> (list (list any))
+  (append
+    (list (list "net-poll/udp_echo_64" "net/aos-poll/udp_echo_64" "net/c-poll/udp_echo_64" t)
+          (list "net-poll/rpc_add" "net/aos-poll/rpc_add" "net/c-poll/rpc_add" t)
+          (list "net-poll/http_get" "net/aos-poll/http_get" "net/c-poll/http_get" t)
+          (list "net-poll/udp_echo_1472" "net/aos-poll/udp_echo_1472" "net/c-poll/udp_echo_1472" t)
+          (list "net-poll/udp_tput_64" "net/aos-poll/udp_tput_64" "net/c-poll/udp_tput_64" nil)
+          (list "net-poll/guest_cyc_per_frame" "net/aos-poll/poll_cyc_per_frame" "net/c-poll/poll_cyc_per_frame" t)
+          (list "net-notify/udp_echo_64" "net/aos-notify/udp_echo_64" "net/c-notify/udp_echo_64" t)
+          (list "net-notify/rpc_add" "net/aos-notify/rpc_add" "net/c-notify/rpc_add" t)
+          (list "net-notify/http_get" "net/aos-notify/http_get" "net/c-notify/http_get" t)
+          (list "net-notify/udp_echo_1472" "net/aos-notify/udp_echo_1472" "net/c-notify/udp_echo_1472" t)
+          (list "net-notify/udp_tput_64" "net/aos-notify/udp_tput_64" "net/c-notify/udp_tput_64" nil))
+    (list (list "leaf/udp_echo_64" "leaf/aos/udp_echo_64" "leaf/c/udp_echo_64" t)
+          (list "leaf/rpc_add" "leaf/aos/rpc_add" "leaf/c/rpc_add" t)
+          (list "leaf/http_get" "leaf/aos/http_get" "leaf/c/http_get" t)
+          (list "leaf/udp_echo_1472" "leaf/aos/udp_echo_1472" "leaf/c/udp_echo_1472" t)
+          (list "leaf/arp" "leaf/aos/arp" "leaf/c/arp" t)
+          (list "leaf/udp_echo_64_x32" "leaf/aos/udp_echo_64_x32" "leaf/c/udp_echo_64_x32" t)
+          (list "leaf/sched_tick" "leaf/aos/sched_tick" "leaf/c/sched_tick" t)
+          (list "sched-1/work_per_ms" "sched/aos-1/work_per_ms" "sched/c-1/work_per_ms" nil)
+          (list "sched-2/work_per_ms" "sched/aos-2/work_per_ms" "sched/c-2/work_per_ms" nil)
+          (list "sched-4/work_per_ms" "sched/aos-4/work_per_ms" "sched/c-4/work_per_ms" nil)
+          (list "sched-1/tick_cyc_mean" "sched/aos-1/tick_cyc_mean" "sched/c-1/tick_cyc_mean" t)
+          (list "shoot-2/full_ns_med" "shoot/aos-2/full_ns_med" "shoot/c-2/full_ns_med" t)
+          (list "shoot-4/full_ns_med" "shoot/aos-4/full_ns_med" "shoot/c-4/full_ns_med" t))))
+
+;; Paired summary: median per-round Alien-S/C ratio (x1000) and the rounds Alien-S won.
+(def- paired ((m map) (specs (list (list any))) (acc map)) -> map
+  (if (null specs) acc
+    (let* ((sp (car specs))
+           (a (reverse (get-or m (nth 1 sp) nil)))
+           (b (reverse (get-or m (nth 2 sp) nil)))
+           (rs (ratios a b))
+           (lower (nth 3 sp))
+           (won (if lower (wins rs 1000) (fx- (length rs) (wins rs 1001)))))
+      (paired m (cdr specs)
+        (if (null rs) acc
+          (put acc (nth 0 sp) (map "alien_over_c_x1000" (med rs) "alien_wins" won "rounds" (length rs)
+                                   "lower_is_better" (if lower (json/json-true) (json/json-false)))))))))
+
+;; Public CPU model string from /proc/cpuinfo (no host identifiers).
+(def- cpu-model ((lines (list str))) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) "model name") (s/trim (cadr (s/split-char (car lines) ":"))))
+        (t (cpu-model (cdr lines)))))
+
+;; Linux's three load averages only.
+(def- load () -> str !fs-ro
+  (let ((xs (s/split-ws (read-file "/proc/loadavg"))))
+    (cat (car xs) " " (cadr xs) " " (nth 2 xs))))
+
+;; "x.yz" rendering of a value given in hundredths.
+(def- x100 ((v i64)) -> str
+  (let ((r (fx- v (fx* (fx/ v 100) 100))))
+    (cat (str (fx/ v 100)) "." (if (fx< r 10) "0" "") (str r))))
+
+;; One horizontal bar row of the chart.
+(def- bar ((y i64) (label str) (v i64) (vmax i64) (shown str) (color str)) -> str
+  (let ((w (if (fx<= vmax 0) 0 (fx/ (fx* v 330) vmax))))
+    (cat "<text x=\"20\" y=\"" (str (fx+ y 15)) "\" font-size=\"12\" fill=\"#1f2937\">" label "</text>"
+         "<rect x=\"220\" y=\"" (str (fx+ y 3)) "\" width=\"" (str (if (fx< w 1) 1 w)) "\" height=\"16\" rx=\"3\" fill=\""
+         color "\"/>"
+         "<text x=\"" (str (fx+ 226 w)) "\" y=\"" (str (fx+ y 16)) "\" font-size=\"11\" fill=\"#374151\">" shown "</text>\n")))
+
+;; Rows (label value shown color) as bars under a panel heading; returns (svg . next-y).
+(def- panel ((y i64) (rows (list (list any))) (vmax i64) (acc str)) -> pair
+  (if (null rows)
+    (cons acc (fx+ y 14))
+    (let ((r (car rows)))
+      (panel (fx+ y 22) (cdr rows) vmax
+             (cat acc (bar y (nth 0 r) (nth 1 r) vmax (nth 2 r) (nth 3 r)))))))
+
+;; Largest value among chart rows.
+(def- row-max ((rows (list (list any))) (acc i64)) -> i64
+  (if (null rows) acc (row-max (cdr rows) (if (fx> (nth 1 (car rows)) acc) (nth 1 (car rows)) acc))))
+
+;; Panel heading text.
+(def- heading ((y i64) (text str)) -> str
+  (cat "<text x=\"20\" y=\"" (str y) "\" font-size=\"16\" font-weight=\"700\" fill=\"#111827\">" text "</text>\n"))
+
+;; A chart row from a median in nanoseconds, shown in microseconds.
+(def- us-row ((label str) (md map) (key str) (color str)) -> (list any)
+  (let ((v (get-or md key 0))) (list label v (cat (x100 (fx/ v 10)) " µs") color)))
+
+;; A chart row from a hundredths-of-a-cycle median.
+(def- cyc-row ((label str) (md map) (key str) (color str)) -> (list any)
+  (let ((v (get-or md key 0))) (list label v (cat (x100 v) " cyc") color)))
+
+;; A chart row from a domain-work median (increments per ms), shown in millions per second.
+(def- work-row ((label str) (md map) (key str) (color str)) -> (list any)
+  (let ((v (get-or md key 0))) (list label v (cat (x100 (fx/ v 10)) " M/s") color)))
+
+;; Bar color of the Alien-S arms.
+(def- c-aos () -> str "#7c3aed")
+;; Bar color of the C -O3 twin arms.
+(def- c-c () -> str "#64748b")
+;; Bar color of the Linux baselines.
+(def- c-lin () -> str "#0284c7")
+
+;; Network panel rows: guest RTTs in both device modes against the Linux socket baselines.
+(def- net-rows ((md map)) -> (list (list any))
+  (list (us-row "AlienOS, poll device" md "net/aos-poll/udp_echo_64" (c-aos))
+        (us-row "C -O3, poll device" md "net/c-poll/udp_echo_64" (c-c))
+        (us-row "AlienOS, doorbell exit" md "net/aos-notify/udp_echo_64" (c-aos))
+        (us-row "C -O3, doorbell exit" md "net/c-notify/udp_echo_64" (c-c))
+        (us-row "Linux Unix, spin server" md "linux/unix_spin/udp_echo_64" (c-lin))
+        (us-row "Linux Unix socketpair" md "linux/unix/udp_echo_64" (c-lin))
+        (us-row "Linux UDP loopback" md "linux/udp/udp_echo_64" (c-lin))))
+
+;; Leaf panel rows: direct-call cycles per frame for both implementations.
+(def- leaf-rows ((md map)) -> (list (list any))
+  (list (cyc-row "echo 64 B, Alien-S" md "leaf/aos/udp_echo_64" (c-aos))
+        (cyc-row "echo 64 B, C -O3" md "leaf/c/udp_echo_64" (c-c))
+        (cyc-row "echo 1472 B, Alien-S" md "leaf/aos/udp_echo_1472" (c-aos))
+        (cyc-row "echo 1472 B, C -O3" md "leaf/c/udp_echo_1472" (c-c))
+        (cyc-row "HTTP GET, Alien-S" md "leaf/aos/http_get" (c-aos))
+        (cyc-row "HTTP GET, C -O3" md "leaf/c/http_get" (c-c))
+        (cyc-row "RPC add, Alien-S" md "leaf/aos/rpc_add" (c-aos))
+        (cyc-row "RPC add, C -O3" md "leaf/c/rpc_add" (c-c))))
+
+;; Scheduler panel rows: domain work beside a never-yielding spinner on 1, 2 and 4 vCPUs.
+(def- sched-rows ((md map)) -> (list (list any))
+  (list (work-row "1 vCPU, Alien-S" md "sched/aos-1/work_per_ms" (c-aos))
+        (work-row "1 vCPU, C -O3" md "sched/c-1/work_per_ms" (c-c))
+        (work-row "2 vCPU, Alien-S" md "sched/aos-2/work_per_ms" (c-aos))
+        (work-row "2 vCPU, C -O3" md "sched/c-2/work_per_ms" (c-c))
+        (work-row "4 vCPU, Alien-S" md "sched/aos-4/work_per_ms" (c-aos))
+        (work-row "4 vCPU, C -O3" md "sched/c-4/work_per_ms" (c-c))))
+
+;; Shootdown panel rows: revoke-to-last-acknowledgement latency.
+(def- shoot-rows ((md map)) -> (list (list any))
+  (list (us-row "2 vCPU (1 target), Alien-S" md "shoot/aos-2/full_ns_med" (c-aos))
+        (us-row "2 vCPU (1 target), C -O3" md "shoot/c-2/full_ns_med" (c-c))
+        (us-row "4 vCPU (3 targets), Alien-S" md "shoot/aos-4/full_ns_med" (c-aos))
+        (us-row "4 vCPU (3 targets), C -O3" md "shoot/c-4/full_ns_med" (c-c))))
+
+;; Appends one titled panel with its note line; returns (svg . next-y).
+(def- add-panel ((acc str) (y i64) (title str) (note str) (rows (list (list any)))) -> pair
+  (let ((p (panel (fx+ y 44) rows (row-max rows 1) "")))
+    (cons (cat acc (heading (fx+ y 20) title)
+               "<text x=\"20\" y=\"" (str (fx+ y 36)) "\" font-size=\"11\" fill=\"#4b5563\">" note "</text>\n"
+               (car p))
+          (cdr p))))
+
+;; The 640-wide chart (one white card, legible in light and dark themes) built from the medians.
+(def- svg ((md map) (rounds i64)) -> str
+  (let* ((top (cat "<text x=\"20\" y=\"34\" font-size=\"18\" font-weight=\"700\" fill=\"#111827\">"
+                   "AlienOS SMP + VirtIO-Net under nested KVM</text>\n"
+                   "<text x=\"20\" y=\"54\" font-size=\"12\" fill=\"#4b5563\">Median of " (str rounds)
+                   " rotated rounds on pinned CPUs 16-19. Alien-S vs bare-metal C -O3 and Linux.</text>\n"))
+         (a (add-panel top 64 "UDP echo round trip, 64 B" "Wire client to guest service and back; lower is better"
+                       (net-rows md)))
+         (b (add-panel (car a) (cdr a) "Network leaf cost per frame" "Direct calls, no VM exits; lower is better"
+                       (leaf-rows md)))
+         (c (add-panel (car b) (cdr b) "Preemptive scheduling" "Counting domains beside a never-yielding spinner; higher is better"
+                       (sched-rows md)))
+         (d (add-panel (car c) (cdr c) "TLB shootdown on capability revoke" "Unmap, IPI 0x40, every acknowledgement; lower is better"
+                       (shoot-rows md)))
+         (h (fx+ (cdr d) 6)))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 " (str h) "\" width=\"640\" height=\"" (str h)
+         "\" font-family=\"-apple-system, Segoe UI, Helvetica, Arial, sans-serif\" role=\"img\" "
+         "aria-label=\"AlienOS SMP and virtio-net benchmark\">\n"
+         "<rect x=\"0.5\" y=\"0.5\" width=\"639\" height=\"" (str (fx- h 1)) "\" rx=\"12\" fill=\"#ffffff\" stroke=\"#d1d5db\"/>\n"
+         (car d) "</svg>\n")))
+
+;; Human-readable summary of the paired comparisons.
+(def- print-pairs ((pairs map) (keys (list str))) -> bool !io
+  (if (null keys) t
+    (let ((p (get pairs (car keys))))
+      (print (cat "  " (s/pad-right (car keys) 30 " ") " Alien-S/C " (x100 (fx/ (get p "alien_over_c_x1000") 10))
+                  "x  Alien-S won " (str (get p "alien_wins")) "/" (str (get p "rounds"))))
+      (print-pairs pairs (cdr keys)))))
+
+;; Builds, measures, summarizes and writes the JSON report and the chart.
+(def- benchmark ((work str) (rounds i64) (iters i64) (out-json str) (out-svg str)) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib"
+                                           "examples/alien_os/smp_net_x64/build_smp_net.aln" work) nil))
+         (_ (if (fx= (at b 0) 0) t (error (cat "build failed: " (at b 1) (at b 2)))))
+         (lb (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie"
+                                "examples/alien_os/smp_net_x64/leaf_bench.c" (cat work "/net_c.o") "-o"
+                                (cat work "/leaf_bench")) ""))
+         (_ (if (fx= (at lb 0) 0) t (error (cat "leaf_bench build failed: " (at lb 2)))))
+         (kvm (sh/exists-p "/dev/kvm"))
+         (_ (if kvm t (print "[SKIP] KVM guest arms: /dev/kvm not found")))
+         (before (load))
+         (m (run-rounds (map) work 0 rounds iters kvm))
+         (keys (s/sort-strings (map-keys m)))
+         (md (medians m keys (map)))
+         (pairs (paired m (pair-specs) (map)))
+         (report (map "schema" "alien-os-smp-net-bench/1" "host_isa" "x86-64"
+                      "cpu_model" (cpu-model (s/split-lines (read-file "/proc/cpuinfo")))
+                      "hypervisor_guest" (if (fx>= (string-find (read-file "/proc/cpuinfo") " hypervisor" 0) 0)
+                                           (json/json-true) (json/json-false))
+                      "linux_release" (car (s/split-char (s/trim (read-file "/proc/sys/kernel/osrelease")) "-"))
+                      "cpu_list" (cpu-list) "kvm_arms_measured" (if kvm (json/json-true) (json/json-false)) "rounds" rounds "iters" iters "leaf_iters" (fx* iters 10)
+                      "sched_ms" 200 "sched_quantum_us" 1000 "shoot_iters" 64
+                      "host_loadavg_before" before "host_loadavg_after" (load)
+                      "medians" md "paired" pairs "samples" (in-order m keys (map)))))
+    (write-file out-json (cat (json/encode-pretty report) "\n"))
+    ;; Without /dev/kvm most panels would be empty, so no chart is written rather than an all-zero one.
+    (if kvm (write-file out-svg (svg md rounds)) (print "[SKIP] chart: /dev/kvm not found (guest arms not measured)"))
+    (print (cat "smp-net bench: " (str rounds) " rounds, " (str iters) " iterations; wrote " out-json
+                (if kvm (cat " and " out-svg) "")))
+    (print-pairs pairs (s/sort-strings (map-keys pairs)))
+    0))
+
+;; Usage check and defaults; the work directory must be absolute.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let* ((args (cdr (sys-argv)))
+         (n (length args))
+         (work (if (pairp args) (car args) ""))
+         (rounds (if (fx>= n 2) (s/parse-pos-int (nth 1 args)) 31))
+         (iters (if (fx>= n 3) (s/parse-pos-int (nth 2 args)) 2000)))
+    (cond
+      ((or (fx< n 1) (fx> n 5) (not (s/starts-with work "/")) (null rounds) (null iters) (fx< iters 100))
+       (progn (print-err "usage from repo root: run_smp_net_bench.aln ABS_WORK [ROUNDS [ITERS [OUT_JSON [OUT_SVG]]]]") 2))
+      ((null (sh/which "taskset")) (progn (print "[SKIP] smp-net bench: taskset not found") 0))
+      ((null (sh/which "cc")) (progn (print "[SKIP] smp-net bench: cc not found") 0))
+      ((not (sh/exec-p "build/alien-compiler")) (progn (print "[SKIP] smp-net bench: build/alien-compiler not found") 0))
+      (t (benchmark work rounds iters (if (fx>= n 4) (nth 3 args) (cat work "/smp_net_results.json"))
+                    (if (fx>= n 5) (nth 4 args) (cat work "/bench-os-smp-net.svg")))))))

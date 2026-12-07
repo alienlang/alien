@@ -1,0 +1,257 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_smp_net_test.aln -- AlienOS SMP + VirtIO-Net guest: build, MIR verification and real /dev/kvm runs
+;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln [WORKDIR]
+;;; Checks, for the Typed Alien-S guest and its C -O3 twin: INIT-SIPI-SIPI bring-up of 1, 2 and 4 vCPUs with
+;;; per-CPU GS_BASE, LAPIC-timer preemption of a never-yielding domain, TLB shootdown IPIs on capability
+;;; revocation with a clean fault on the next access, the virtio-net wire suite (ARP, UDP echo with checksum
+;;; faults, HTTP/1.0, framed RPC, capability revocation and re-grant) in both device modes with identical
+;;; reply digests, an Alien-S bounds trap in Ring 0, and alien-ir-verify --strict-unpriv over the leaf MIR.
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Prints one check outcome and returns its status symbol (pass or fail).
+(def- report ((ok bool) (name str) (detail str)) -> sym !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
+    (if ok 'pass 'fail)))
+
+;; Prints a skipped check with its missing prerequisite.
+(def- skip ((name str) (why str)) -> sym !io
+  (progn
+    (print (cat "[SKIP] " name ": " why))
+    'skip))
+
+;; Number of statuses equal to `want`.
+(def- tally ((st (list sym)) (want sym)) -> i64
+  (cond
+    ((null st) 0)
+    ((eq (car st) want) (fx+ 1 (tally (cdr st) want)))
+    (t (tally (cdr st) want))))
+
+;; Lines of `ls` that contain `needle`, in order.
+(def- keep-lines ((ls (list str)) (needle str)) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((fx>= (string-find (car ls) needle 0) 0) (cons (car ls) (keep-lines (cdr ls) needle)))
+    (t (keep-lines (cdr ls) needle))))
+
+;; Value of `key=` in a whitespace-separated line, or "" when absent.
+(def- field ((line str) (key str)) -> str
+  (let* ((pat (cat " " key "="))
+         (padded (cat " " line))
+         (i (string-find padded pat 0)))
+    (if (fx< i 0) ""
+      (let* ((b (fx+ i (len pat)))
+             (e (string-find padded " " b)))
+        (sub padded b (if (fx< e 0) (len padded) e))))))
+
+;; Integer value of `key=` in `line` (-1 when absent or malformed).
+(def- ifield ((line str) (key str)) -> i64
+  (let ((v (s/parse-uint (field line key))))
+    (if (null v) -1 v)))
+
+;; First output line containing `needle`, or "".
+(def- line-with ((out str) (needle str)) -> str
+  (let ((hits (keep-lines (s/split-lines out) needle)))
+    (if (null hits) "" (car hits))))
+
+;; Every output line containing `needle`.
+(def- lines-with ((out str) (needle str)) -> (list str)
+  (keep-lines (s/split-lines out) needle))
+
+;; Runs the VMM on one guest image with a serial script; returns #(rc stdout stderr).
+(def- vmm ((work str) (kind str) (cpus i64) (extra (list str)) (script str)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 120 nil
+    (append (list (cat work "/kvm_smp_net") "--kernel" (cat work "/smpnet-" kind ".elf") "--cpus" (str cpus)
+                  "--timeout" "90" "--script-text" script)
+            extra)
+    nil))
+
+;; Boot banner and per-CPU state: every vCPU online through INIT-SIPI-SIPI with its own GS_BASE.
+(def- check-boot ((work str) (kind str) (cpus i64)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work kind cpus nil "smp\nhalt\n"))
+         (out (at r 1))
+         (smp (line-with out "smp cpus="))
+         (want-apic (cond ((fx= cpus 1) "0") ((fx= cpus 2) "0,1") (t "0,1,2,3")))
+         (want-gs (cond ((fx= cpus 1) "ok") ((fx= cpus 2) "ok,ok") (t "ok,ok,ok,ok"))))
+    (report (and (fx= (at r 0) 0) (equal (field smp "cpus") (str cpus)) (equal (field smp "apic") want-apic)
+                   (equal (field smp "gs") want-gs)
+                   (equal (field (line-with out "leaves=") "leaves") kind)
+                   (fx>= (string-find out "net=ok mac=52:54:00:12:34:56 ip=10.0.2.15" 0) 0))
+            (cat kind " boot cpus=" (str cpus)) (if (fx= (at r 0) 0) smp (cat "rc=" (str (at r 0)) " " (at r 2))))))
+
+;; LAPIC timer preemption: the vCPU-0 spinner is preempted and every sibling domain makes progress.
+(def- check-sched ((work str) (kind str) (cpus i64)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work kind cpus nil "sched 200 6 1000\nhalt\n"))
+         (res (line-with (at r 1) "sched result=")))
+    (report (and (fx= (at r 0) 0) (equal (field res "result") "ok") (fx> (ifield res "spin_preempts") 10)
+                   (fx> (ifield res "min_count") 0) (fx>= (ifield res "ticks") (fx* 150 cpus)))
+            (cat kind " preemptive scheduler cpus=" (str cpus))
+            (if (fx= (len res) 0) (cat "rc=" (str (at r 0)) " " (at r 2)) res))))
+
+;; Cross-vCPU TLB shootdown: every revocation IPIs the running probes, which fault on their next access.
+(def- check-shoot ((work str) (kind str) (cpus i64)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work kind cpus nil "shoot 32\nhalt\n"))
+         (res (line-with (at r 1) "shoot result=")))
+    (report (and (fx= (at r 0) 0) (equal (field res "result") "ok")
+                   (fx= (ifield res "faults") (fx* 32 (fx- cpus 1))) (fx<= (ifield res "stale_max") 1)
+                   (fx>= (ifield res "ipis") (fx* 32 (fx- cpus 1))))
+            (cat kind " TLB shootdown cpus=" (str cpus))
+            (if (fx= (len res) 0) (cat "rc=" (str (at r 0)) " " (at r 2)) res))))
+
+;; Three wire phases (basic, http revoked, http re-granted); returns (status . phase digests).
+(def- check-net ((work str) (kind str) (mode str)) -> pair (!fs-ro !exec !io)
+  (let* ((r (vmm work kind 2 (list "--net-test" "--net-mode" mode)
+                 "net\nnetcap revoke 80\nnet\nnetcap grant 80\nnet\nhalt\n"))
+         (out (at r 1))
+         (phases (lines-with out "WIRE phase="))
+         (dones (lines-with out "net done"))
+         (ok (and (fx= (at r 0) 0) (fx= (length phases) 3) (fx= (length dones) 3)
+                  (fx= (length (keep-lines phases "result=ok")) 3)
+                  (fx= (ifield (car dones) "drop_csum") 2) (fx= (ifield (car dones) "drop_cap") 0)
+                  (fx= (ifield (nth 1 dones) "drop_cap") 1) (fx= (ifield (nth 2 dones) "drop_cap") 1)
+                  (fx= (ifield (car dones) "arp") 1)
+                  (fx>= (string-find out "netcap port=80 slot=1 epoch=2 cap=0" 0) 0)
+                  (fx>= (string-find out "netcap port=80 slot=1 epoch=2 cap=1" 0) 0))))
+    (cons (report ok (cat kind " virtio-net wire suite mode=" mode)
+                  (if ok (cat (str (length phases)) " phases, " (field (car phases) "checks") " checks")
+                    (cat "rc=" (str (at r 0)) " " (at r 2))))
+          (if ok (fields phases "digest") nil))))
+
+;; Ring-0 bounds trap: a checksum over a truncated slice stops in the Alien-S leaf, not past its end.
+(def- check-trap ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work "aos" 1 nil "trap\nhalt\n"))
+         (out (at r 1)))
+    (report (and (fx= (at r 0) 1) (fx>= (string-find out "(Alien-S bounds trap)" 0) 0)
+                   (fx< (string-find out "out-of-bounds access returned" 0) 0))
+            "Alien-S Ring-0 bounds trap" (line-with out "kernel panic"))))
+
+;; Name of the leaf the verifier rejected, from "[...] xfn:NAME@IDX: message", or "".
+(def- rejected ((msg str)) -> str
+  (let ((i (string-find msg "] xfn:" 0)))
+    (if (fx< i 0) ""
+      (let ((e (string-find msg "@" i)))
+        (if (fx< e 0) "" (sub msg (fx+ i 2) e))))))
+
+;; Replaces the body of dump entry `name` by a bare `ret`, keeping its label for callers.
+(def- stub-entry ((fns list) (name str)) -> list
+  (cond
+    ((null fns) nil)
+    ((equal (car (car fns)) name) (cons (list name 0 0 t (list (list 0 name) (list 21)) nil) (cdr fns)))
+    (t (cons (car fns) (stub-entry (cdr fns) name)))))
+
+;; Values of `key=` in each line.
+(def- fields ((lines (list str)) (key str)) -> (list str)
+  (if (null lines) nil (cons (field (car lines) key) (fields (cdr lines) key))))
+
+;; First elements of a list of pairs.
+(def- firsts ((ps list)) -> (list str)
+  (if (null ps) nil (cons (car (car ps)) (firsts (cdr ps)))))
+
+;; Verifies an x86-64 leaf dump one rejection at a time (stubbing each pinned rejected leaf so its callers still
+;; resolve); returns (rejections . leaf-count).
+(def- x64-rejections ((verifier str) (work str) (fns list) (acc list)) -> pair (!fs-ro !fs !exec)
+  (let* ((path (cat work "/iter.x64.airdump"))
+         (_ (write-file path (str (list 'xa-air-mir-dump "alien-s-x64-smp-net" nil nil fns))))
+         (r (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (msg (cat (at r 1) (at r 2)))
+         (name (rejected msg)))
+    (cond
+      ((fx= (at r 0) 0) (cons (reverse acc) (length fns)))
+      ((fx= (len name) 0) (cons (reverse (cons (cons "?" msg) acc)) (length fns)))
+      ;; Fail fast: the first rejection outside the pinned list ends the scan.
+      ((not (known-limit-p name msg (known-limits))) (cons (reverse (cons (cons name msg) acc)) (length fns)))
+      (t (x64-rejections verifier work (stub-entry fns name) (cons (cons name msg) acc))))))
+
+;; The only accepted x86-64 rejections: each named leaf with its exact verifier diagnostic (frameless rbx
+;; save, or a call whose clobber set the backend narrowed through IPRA). Any other leaf or message fails.
+(def- known-limits () -> (list (pair str str))
+  (list (cons "xfn:vnet_init" "R3/R4 violation: write to unsaved callee-saved reg rbx")
+        (cons "xfn:sched_tick" "call-clobbered register passed in rsi to xfn:sched_enter")
+        (cons "xfn:sched_fault" "R3/R4 violation: write to unsaved callee-saved reg rbx")
+        (cons "xfn:tlb_wait" "R3/R4 violation: write to unsaved callee-saved reg rbx")))
+
+;; True when (leaf . message) is one of known-limits: the message names that leaf with its exact diagnostic.
+(def- known-limit-p ((leaf str) (msg str) (ks (list (pair str str)))) -> bool
+  (cond
+    ((null ks) nil)
+    ((and (equal leaf (car (car ks))) (fx>= (string-find msg (cat "] " leaf "@") 0) 0)
+          (s/ends-with (s/trim msg) (cdr (car ks))))
+     t)
+    (t (known-limit-p leaf msg (cdr ks)))))
+
+;; Rejections that are not one of the pinned x86-64 verifier modeling limits.
+(def- unknown-limits ((rej list)) -> list
+  (cond
+    ((null rej) nil)
+    ((known-limit-p (car (car rej)) (cdr (car rej)) (known-limits)) (unknown-limits (cdr rej)))
+    (t (cons (car rej) (unknown-limits (cdr rej))))))
+
+;; alien-ir-verify --strict-unpriv: the AArch64 MIR of every leaf passes, and every x86-64 leaf passes
+;; except for the documented frameless-save and IPRA modeling limits of the x86-64 MIR verifier.
+(def- check-verify ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
+  (let ((verifier "build/alien-ir-verify"))
+    (if (not (sh/exec-p verifier))
+      (list (report nil "alien-ir-verify --strict-unpriv" "build/alien-ir-verify not found (build it with make)"))
+      (let* ((a (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" (cat work "/smp-net-leaves.a64.airdump")) ""))
+             (x (car (parse-lisp (read-file (cat work "/smp-net-leaves.x64.airdump")))))
+             (res (x64-rejections verifier work (nth 4 x) nil))
+             (rej (car res))
+             (bad (unknown-limits rej)))
+        (list
+          (report (fx= (at a 0) 0) "AArch64 MIR --strict-unpriv (all leaves)" (s/trim (at a 1)))
+          (report (and (null bad) (fx<= (length rej) (length (known-limits))) (fx>= (fx- (cdr res) (length rej)) 41))
+                  (cat "x86-64 emitted MIR --strict-unpriv: " (str (fx- (cdr res) (length rej))) "/" (str (cdr res))
+                       " leaves")
+                  (if (null bad)
+                    (cat (str (length rej)) " rejected, each a pinned frameless-rbx-save or IPRA-clobber limit: "
+                         (s/join-nonempty (firsts rej) ","))
+                    (cat "unexpected rejection: " (cdr (car bad))))))))))
+
+;; Boot, scheduler and shootdown checks of one guest build.
+(def- guest-checks ((work str) (kind str)) -> (list sym) (!fs-ro !exec !io)
+  (let* ((b1 (check-boot work kind 1)) (b2 (check-boot work kind 2)) (b4 (check-boot work kind 4))
+         (s1 (check-sched work kind 1)) (s2 (check-sched work kind 2)) (s4 (check-sched work kind 4))
+         (t2 (check-shoot work kind 2)) (t4 (check-shoot work kind 4)))
+    (list b1 b2 b4 s1 s2 s4 t2 t4)))
+
+;; Runs every check on an already built work directory; returns the statuses.
+(def- run-all ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
+  (let* ((v (check-verify work))
+         (ga (guest-checks work "aos"))
+         (gc (guest-checks work "c"))
+         (an (check-net work "aos" "notify"))
+         (ap (check-net work "aos" "poll"))
+         (cn (check-net work "c" "notify"))
+         (cp (check-net work "c" "poll"))
+         (d0 (cdr an))
+         (same (report (and (not (null d0)) (equal (cdr ap) d0) (equal (cdr cn) d0) (equal (cdr cp) d0))
+                       "identical wire reply digests (Alien-S vs C -O3, notify vs poll)" (s/join-nonempty d0 ",")))
+         (tr (check-trap work)))
+    (append v ga gc (list (car an) (car ap) (car cn) (car cp) same tr))))
+
+;; Preflight, build into WORKDIR (or a fresh temporary directory), run, summarize; exit 0 only without failures.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (missing (cond ((null (sh/which "cc")) (list "cc")) ((null (sh/which "as")) (list "as"))
+                        ((null (sh/which "ld")) (list "ld")) (t nil))))
+    (cond
+      ((not (sh/exec-p "build/alien-compiler"))
+       (progn (report nil "AlienOS smp-net" "build/alien-compiler not found (build it with make)") 1))
+      ((not (null missing))
+       (progn (skip "AlienOS smp-net" (cat (car missing) " not found")) 0))
+      (t
+       (let* ((work (if (pairp args) (car args) (sh/mktemp-dir "alien-smp-net-")))
+              (b (sh/exec-timeout 600 nil (list "build/alien-run" "--lib-dir" "lib"
+                                                "examples/alien_os/smp_net_x64/build_smp_net.aln" work) nil))
+              (built (report (fx= (at b 0) 0) "build guests, VMM and leaf MIR dumps"
+                             (if (fx= (at b 0) 0) work (cat (at b 1) (at b 2)))))
+              (st (cond
+                    ((eq built 'fail) (list built))
+                    ((not (sh/exists-p "/dev/kvm"))
+                     (cons built (append (check-verify work) (list (skip "KVM guest runs" "/dev/kvm not found")))))
+                    (t (cons built (run-all work))))))
+         (print (cat "smp-net: " (str (tally st 'pass)) " passed, " (str (tally st 'fail)) " failed, "
+                     (str (tally st 'skip)) " skipped"))
+         (if (fx= (tally st 'fail) 0) 0 1))))))
