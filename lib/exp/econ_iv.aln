@@ -14,9 +14,22 @@
   (struct EconIV (coefficients f64-vec) (covariance f64-vec) (se f64-vec) (residuals f64-vec)
     (first-f (vec (r/Option f64))) (kappa f64) (j (r/Option f64)) (j-df int) (j-p (r/Option f64)))
 
-  ;; Work in an orthonormal instrument basis; controls are the first columns of both designs.
-  (struct IVDesign (x m/Matrix) (y f64-vec) (qz m/Matrix) (zt m/Matrix) (dx m/Matrix) (dy f64-vec)
-    (mx m/Matrix) (exog i64) (x-norms f64-vec) (f (vec (r/Option f64))))
+  ;; Work in an orthonormal instrument basis, kept as its columns qc; controls are the first columns of both
+  ;; designs. The row-major Q and Q^T of LIML are rebuilt from qc with the same values.
+  (struct IVDesign (x m/Matrix) (y f64-vec) (qc (vec f64-vec)) (dx m/Matrix) (dy f64-vec)
+    (exog i64) (x-norms f64-vec) (f (vec (r/Option f64))))
+
+  ;; An estimate and its influence directions B M: B as columns over the observations and the row-major map M
+  ;; (width of B by the coefficient count), so cov(B M) = M^T cov(B) M is formed in the small dimension.
+  (struct IVFit (beta f64-vec) (basis (vec f64-vec)) (map f64-vec))
+
+  ;; Row-major instrument basis Q.
+  (def- design-qz ((s IVDesign)) -> m/Matrix
+    (m/cols-to-mat (ivdesign-qc s) (len (ivdesign-y s)) (len (ivdesign-qc s))))
+
+  ;; Row-major Q^T.
+  (def- design-zt ((s IVDesign)) -> m/Matrix
+    (m/rows-to-mat (ivdesign-qc s) (len (ivdesign-qc s)) (len (ivdesign-y s))))
 
   ;; Use SIMD norms in the ordinary range and exact exponent scaling at the tails.
   (def- norm2 ((v f64-vec)) -> f64
@@ -81,22 +94,37 @@
     (if (fx= i (len v)) acc
       (let ((x (f64-vec-ref v i))) (sum-square v (fx+ i 1) (f64+ acc (f64* x x))))))
 
-  ;; Thin QR avoids both Z'Z and the n-by-n projector.
-  (def- (prepare a) ((x f64-vec) (y f64-vec) (z f64-vec) (k i64) (l i64) (p i64) (lim a)) -> (r/Result IVDesign str)
-    (let* ((n (len y)) (xm (m/make-matrix n k x)))
-      (mac/let-result (r/Ok r/Err)
-        ((zf (e/econ-qr z n l lim))
-         (zt (m/mat-transpose (d/qrfactor-q zf)))
-         (dx (m/mat-mul zt xm))
-         (dy (m/mat-vec-mul zt y))
-         (px (m/mat-mul (d/qrfactor-q zf) dx))
-         (mx (m/mat-sub xm px)))
-        (r/Ok (make-ivdesign xm y (d/qrfactor-q zf) zt dx dy mx p
-                (column-norms (m/mat-to-cols xm) 0 (f64-vec-make k 0.0))
-                (first-stage (m/mat-to-cols dx) (m/mat-to-cols mx) (fx- n l) p p nil))))))
+  ;; Q^T X from the columns of both factors: entry (s, t) is the SIMD dot of Q column s and X column t, exactly
+  ;; as the blocked mat-mul of Q^T and X forms it.
+  (def- qt-x ((qc (vec f64-vec)) (xc (vec f64-vec)) (i i64) (l i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (fx* l k)) out
+      (qt-x qc xc (fx+ i 1) l k (f64-vec-set out i (f64-vec-dot (at qc (fx/ i k)) (at xc (fxmod i k)))))))
 
-  ;; Turn R and the weighted observation basis into an influence matrix and coefficients.
-  (def- fit-q ((f d/QrFactor) (dy f64-vec) (basis m/Matrix)) -> (r/Result (pair f64-vec m/Matrix) str)
+  ;; Columns j..k-1 of the first-stage residual X - Q Q^T X (earlier columns are the included controls and stay
+  ;; empty): each projection lane sums its basis row in ascending order, then is subtracted from X.
+  (def- (stage-residuals a) ((qc (vec f64-vec)) (xc (vec f64-vec)) (dxc (vec f64-vec)) (p i64) (j i64) (lim a)
+                             (out (list f64-vec))) -> (r/Result (vec f64-vec) str)
+    (cond ((fx= j (len xc)) (r/Ok (apply vec (reverse out))))
+          ((fx< j p) (stage-residuals qc xc dxc p (fx+ j 1) lim (cons (f64-vec-make 0 0.0) out)))
+          (t (mac/let-result (r/Ok r/Err) ((px (e/econ-gemv-cols qc (at dxc j) lim)))
+               (stage-residuals qc xc dxc p (fx+ j 1) lim (cons (f64-vec-axpy -1.0 px (at xc j)) out))))))
+
+  ;; Thin QR avoids both Z'Z and the n-by-n projector; Q stays split into columns throughout.
+  (def- (prepare a) ((x f64-vec) (y f64-vec) (z f64-vec) (k i64) (l i64) (p i64) (lim a)) -> (r/Result IVDesign str)
+    (let* ((n (len y)) (xm (m/make-matrix n k x)) (xc (e/econ-cols x n k)))
+      (mac/let-result (r/Ok r/Err)
+        ((zf (e/econ-qr-cols (e/econ-cols z n l) n l lim))
+         (dx (let ((v (qt-x (e/econqr-q zf) xc 0 l k (f64-vec-make (fx* l k) 0.0))))
+               (if (m/f64-vec-all-finite-p v) (r/Ok (m/make-matrix l k v)) (r/Err "linalg: overflow in mat-mul"))))
+         (dy (e/econ-cols-t-mul (e/econqr-q zf) y))
+         (mx (stage-residuals (e/econqr-q zf) xc (m/mat-to-cols dx) p 0 lim nil)))
+        (r/Ok (make-ivdesign xm y (e/econqr-q zf) dx dy p
+                (column-norms xc 0 (f64-vec-make k 0.0))
+                (first-stage (m/mat-to-cols dx) mx (fx- n l) p p nil))))))
+
+  ;; Turn R and the weighted observation basis Q W^T (wt = W^T, or nil for W = I) into coefficients and the
+  ;; influence map W^T Q_f R^-T on the instrument columns.
+  (def- fit-q ((f d/QrFactor) (dy f64-vec) (qc (vec f64-vec)) (wt (? m/Matrix))) -> (r/Result IVFit str)
     (mac/let-result (r/Ok r/Err)
       ((ri (d/mat-inv (d/qrfactor-r f)))
        (rit (m/mat-transpose ri))
@@ -104,13 +132,13 @@
        (rhs (m/mat-vec-mul qt dy))
        (beta (m/mat-vec-mul ri rhs))
        (trans (m/mat-mul (d/qrfactor-q f) rit))
-       (inf (m/mat-mul basis trans)))
-      (r/Ok (cons beta inf))))
+       (mm (if (null wt) (r/Ok trans) (m/mat-mul wt trans))))
+      (r/Ok (make-ivfit beta qc (m/matrix-data mm)))))
 
   ;; Apply the relevance check to the initial fit before a potentially tiny weighted projection.
-  (def- (initial-fit a) ((s IVDesign) (lim a)) -> (r/Result (pair f64-vec m/Matrix) str)
+  (def- (initial-fit a) ((s IVDesign) (lim a)) -> (r/Result IVFit str)
     (mac/let-result (r/Ok r/Err) ((q (relevant-factor s lim)))
-      (fit-q q (ivdesign-dy s) (ivdesign-qz s))))
+      (fit-q q (ivdesign-dy s) (ivdesign-qc s) nil)))
 
   ;; Compare the residual norm to the joint response and fitted-value scale without squaring huge numbers.
   (def- residual-at-roundoff? ((u f64-vec) (y f64-vec) (pred f64-vec)) -> bool
@@ -134,7 +162,7 @@
     (let ((rss (f64-vec-dot u u)))
       (if (or (fx= df 0) (and (null w) (or degenerate (f64= rss 0.0)))) (r/Ok (r/None))
         (mac/let-result (r/Ok r/Err)
-          ((g (m/mat-vec-mul (ivdesign-zt a) u))
+          ((g (e/econ-cols-t-mul (ivdesign-qc a) u))
            (wg (if (null w) (r/Ok g) (m/mat-vec-mul w g))))
           (let ((j (if (null w)
                      (f64* (f64/ (f64-vec-dot wg wg) rss) (f64 (len u)))
@@ -150,12 +178,13 @@
           (diag-se v k (fx+ i 1) (put se i (f64sqrt x)))))))
 
   ;; Use observation-level influence directions for the sandwich and the chi-square reference for J.
-  (def- (report a) ((s IVDesign) (fit (pair f64-vec m/Matrix)) (kappa f64) (w (? m/Matrix)) (mode sym)
+  (def- (report a) ((s IVDesign) (fit IVFit) (kappa f64) (w (? m/Matrix)) (mode sym)
                     (clusters i64-vec) (lim a)) -> (r/Result EconIV str)
-    (let* ((beta (car fit)) (k (len beta)) (jdf (fx- (m/matrix-rows (ivdesign-dx s)) k)))
+    (let* ((beta (ivfit-beta fit)) (k (len beta)) (jdf (fx- (m/matrix-rows (ivdesign-dx s)) k))
+           (b (ivfit-basis fit)))
       (mac/let-result (r/Ok r/Err)
         ((err (residual s beta lim))
-         (v (c/econ-covariance (m/matrix-data (cdr fit)) (car err) k (fx- (len (car err)) k) mode 0 clusters (i64-vec-make 0 0) lim))
+         (v (c/econ-covariance-map b (car err) (ivfit-map fit) k (fx- (len (car err)) k) mode 0 clusters (i64-vec-make 0 0) lim))
          (se (diag-se v k 0 (f64-vec-make k 0.0)))
          (j (overid s (car err) (cdr err) w jdf)))
         (let ((p (match j ((r/Some stat) (r/Some (dist/chi2-tail stat (f64 jdf)))) ((r/None) (r/None)))))
@@ -175,7 +204,7 @@
   (def- drop-controls ((s IVDesign) (a m/Matrix)) -> (r/Result m/Matrix str)
     (let ((p (ivdesign-exog s)))
       (if (fx= p 0) (r/Ok a)
-        (let ((qw (subcols (ivdesign-qz s) 0 p)))
+        (let ((qw (subcols (design-qz s) 0 p)))
           (mac/let-result (r/Ok r/Err) ((wt (m/mat-transpose qw)) (wa (m/mat-mul wt a)) (h (m/mat-mul qw wa)))
             (m/mat-sub a h))))))
 
@@ -184,7 +213,7 @@
     (let* ((x (ivdesign-x s))
            (n (m/matrix-rows x))
            (k (m/matrix-cols x))
-           (l (m/matrix-cols (ivdesign-qz s)))
+           (l (len (ivdesign-qc s)))
            (w (fx+ (fx- k (ivdesign-exog s)) 1)))
       (cond
         ((fx= l k) (r/Ok 1.0))
@@ -194,8 +223,8 @@
          (mac/let-result (r/Ok r/Err)
            ((a (drop-controls s (m/make-matrix n w (endog-loop s 0 0 w (f64-vec-make (fx* n w) 0.0)))))
             (af (e/econ-qr (m/matrix-data a) n w lim))
-            (za (m/mat-mul (ivdesign-zt s) (d/qrfactor-q af)))
-            (pa (m/mat-mul (ivdesign-qz s) za))
+            (za (m/mat-mul (design-zt s) (d/qrfactor-q af)))
+            (pa (m/mat-mul (design-qz s) za))
             (ma (m/mat-sub (d/qrfactor-q af) pa))
             (mt (m/mat-transpose ma))
             (gram (m/mat-mul mt ma))
@@ -224,21 +253,21 @@
            (r/Err "econ IV: singular k-class system at structural scale"))))))
 
   ;; Solve the (possibly indefinite) k-class system via a pivoted solve.
-  (def- (k-class a) ((s IVDesign) (kappa f64) (lim a)) -> (r/Result (pair f64-vec m/Matrix) str)
+  (def- (k-class a) ((s IVDesign) (kappa f64) (lim a)) -> (r/Result IVFit str)
     (if (f64= kappa 1.0)
       (initial-fit s lim)
-      (let ((mx (ivdesign-mx s)) (a (f64- 1.0 kappa)) (n (len (ivdesign-y s))))
+      (let ((a (f64- 1.0 kappa)) (n (len (ivdesign-y s))))
         (mac/let-result (r/Ok r/Err)
-          ((px (m/mat-mul (ivdesign-qz s) (ivdesign-dx s)))
+          ((px (m/mat-mul (design-qz s) (ivdesign-dx s)))
+           (mx (m/mat-sub (ivdesign-x s) px))
            (ms (m/mat-new n (m/matrix-cols mx) (f64-vec-axpy a (m/matrix-data mx) (m/matrix-data px))))
            (st (m/mat-transpose ms))
            (h (m/mat-mul st (ivdesign-x s)))
            (hi (checked-k-inverse h (ivdesign-x-norms s) lim))
            (hit (m/mat-transpose hi))
            (rhs (m/mat-vec-mul st (ivdesign-y s)))
-           (beta (m/mat-vec-mul hi rhs))
-           (inf (m/mat-mul ms hit)))
-          (r/Ok (cons beta inf))))))
+           (beta (m/mat-vec-mul hi rhs)))
+          (r/Ok (make-ivfit beta (m/mat-to-cols ms) (m/matrix-data hit)))))))
 
   ;; Detect weak Cholesky pivots relative to the response RMS in the orthonormal instrument basis.
   (def- moments-resolved? ((l f64-vec) (k i64) (j i64) (floor f64)) -> bool
@@ -249,29 +278,29 @@
   ;; Reject numerical zero covariance rather than interpreting noise as precision weights.
   (def- (moment-factor a) ((s IVDesign) (err (pair f64-vec bool)) (lim a)) -> (r/Result m/Matrix str)
     (if (cdr err) (r/Err "econ IV: singular GMM moment covariance")
-      (let* ((qz (ivdesign-qz s)) (l (m/matrix-cols qz)) (n (m/matrix-rows qz)) (empty (i64-vec-make 0 0))
+      (let* ((qc (ivdesign-qc s)) (l (len qc)) (n (len (ivdesign-y s))) (empty (i64-vec-make 0 0))
              (floor (f64/ (f64* 1.0e-13 (norm2 (ivdesign-y s))) (f64sqrt (f64 n)))))
-        (mac/let-result (r/Ok r/Err) ((s0 (c/econ-covariance (m/matrix-data qz) (car err) l n 'hc0 0 empty empty lim)))
+        (mac/let-result (r/Ok r/Err) ((s0 (c/econ-covariance-cols qc (car err) l n 'hc0 0 empty empty lim)))
           (match (d/chol (m/make-matrix l l s0))
             ((r/Err _) (r/Err "econ IV: singular GMM moment covariance"))
             ((r/Ok ch)
              (if (moments-resolved? (m/matrix-data ch) l 0 floor) (r/Ok ch)
                (r/Err "econ IV: singular GMM moment covariance"))))))))
 
-  ;; Cholesky whitening implements W=S^-1 without fitting via squared normal equations.
-  (def- (gmm a) ((s IVDesign) (fit (pair f64-vec m/Matrix)) (mode sym) (ids i64-vec) (lim a)) -> (r/Result EconIV str)
-    (let* ((qz (ivdesign-qz s)) (l (m/matrix-cols qz)) (k (m/matrix-cols (ivdesign-x s))))
+  ;; Cholesky whitening implements W=S^-1 without fitting via squared normal equations; the weighted basis
+  ;; Q W^T enters only through the influence map, so it is never materialized.
+  (def- (gmm a) ((s IVDesign) (fit IVFit) (mode sym) (ids i64-vec) (lim a)) -> (r/Result EconIV str)
+    (let* ((l (len (ivdesign-qc s))) (k (m/matrix-cols (ivdesign-x s))))
       (if (fx= l k) (report s fit 1.0 nil mode ids lim)
         (mac/let-result (r/Ok r/Err)
-          ((err (residual s (car fit) lim))
+          ((err (residual s (ivfit-beta fit) lim))
            (chol (moment-factor s err lim))
            (w (d/mat-inv chol))
            (wt (m/mat-transpose w))
            (dx (m/mat-mul w (ivdesign-dx s)))
            (dy (m/mat-vec-mul w (ivdesign-dy s)))
-           (basis (m/mat-mul qz wt))
            (f (e/econ-qr (m/matrix-data dx) l k lim))
-           (second (fit-q f dy basis)))
+           (second (fit-q f dy (ivdesign-qc s) wt)))
           (report s second 1.0 w mode ids lim)))))
 
   ;; Check identification, widths, common controls and covariance choices before building Q.
@@ -296,7 +325,7 @@
           (mac/let-result (r/Ok r/Err)
             ((_ (if (f64= fuller 0.0) (r/result-map (relevant-factor s lim) (lambda ((_q d/QrFactor)) -> bool t)) (r/Ok t)))
              (kl (liml-kappa s lim)))
-            (let ((kf (f64- kl (f64/ fuller (f64 (fx- (len y) (m/matrix-cols (ivdesign-qz s))))))))
+            (let ((kf (f64- kl (f64/ fuller (f64 (fx- (len y) (len (ivdesign-qc s))))))))
               (mac/let-result (r/Ok r/Err) ((fit (k-class s kf lim))) (report s fit kf nil mode clusters lim))))
           (mac/let-result (r/Ok r/Err) ((fit (initial-fit s lim)))
             (if (eq method 'gmm) (gmm s fit mode clusters lim) (report s fit 1.0 nil mode clusters lim)))))))
