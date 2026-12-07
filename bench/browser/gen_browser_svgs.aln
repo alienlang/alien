@@ -383,9 +383,9 @@
             "Transactional AMLV1 click vs Node V8, Bun JSC, and Alien Legacy JS JBC vs AST."
             (list
               (vec "Alien AML (AMLV1)" v-amlv1 "#0f766e" "#2dd4bf" nil t "")
+              (vec "Legacy JS (JBC)" v-jbc "#14b8a6" "#5eead4" nil t "")
               (vec "Node.js (V8)" v-nd-rx "#4f46e5" "#818cf8" nil nil "")
               (vec "Bun (JSC)" v-bn-rx "#0284c7" "#38bdf8" nil nil "")
-              (vec "Legacy JS (JBC)" v-jbc "#14b8a6" "#5eead4" nil t "")
               (vec "Legacy JS (AST)" v-ast "#be185d" "#f472b6" t nil ast-note))
             fmt-ns b4))))))
 

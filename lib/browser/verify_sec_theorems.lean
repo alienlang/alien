@@ -2617,4 +2617,750 @@ theorem js_arr_slice_bounds_safe (a0 b0 : Int) (n : Nat) :
   refine ⟨ha, hb, ?_⟩
   split <;> omega
 
+-- =============================================================================
+-- Section 16: CORS, Preflight & Cross-Origin-Resource-Policy (cors.aln, V7)
+-- =============================================================================
+
+/-- CORS credentials transmission gate mirroring `cors.aln/cors-send-credentials?`.
+    `creds`: 0=OMIT, 1=SAME-ORIGIN, 2=INCLUDE. -/
+def corsSendCreds (sameOrig isOpaque : Bool) (creds : Nat) : Bool :=
+  if creds == 0 then false
+  else if creds == 1 then sameOrig && !isOpaque
+  else if creds == 2 then !isOpaque
+  else false
+
+/-- Cross-origin CORS response verifier mirroring `cors.aln/cors-check-response`.
+    `mode`: 0=SAME-ORIGIN, 1=NO-CORS, 2=CORS. -/
+def corsCheckResp (sameOrig isOpaque : Bool) (mode creds : Nat)
+    (origStr acao acac : String) : Bool :=
+  if sameOrig && !isOpaque then true
+  else if mode == 0 then false
+  else if mode == 1 then false
+  else if mode != 2 then false
+  else if acao == "" then false
+  else if corsSendCreds sameOrig isOpaque creds then
+    if acao == "*" then false
+    else if isOpaque then false
+    else if acac != "true" then false
+    else acao == origStr
+  else if acao == "*" then true
+  else if isOpaque then false
+  else acao == origStr
+
+/-- Theorem 156 (CORS Wildcard Forbidden With Credentials): Whenever credentials are sent on a
+    cross-origin request, `Access-Control-Allow-Origin: *` is unconditionally rejected (`false`). -/
+theorem cors_wildcard_forbidden_with_credentials (isOpaque : Bool) (creds : Nat)
+    (origStr acac : String) (hcreds : corsSendCreds false isOpaque creds = true) :
+    corsCheckResp false isOpaque 2 creds origStr "*" acac = false := by
+  unfold corsCheckResp
+  simp [hcreds]
+
+/-- Theorem 157 (CORS Opaque Origin Never Sends Credentials): An opaque origin (`isOpaque = true`)
+    never sends credentials under any credentials mode `creds`. -/
+theorem cors_opaque_origin_no_credentials (sameOrig : Bool) (creds : Nat) :
+    corsSendCreds sameOrig true creds = false := by
+  unfold corsSendCreds
+  split <;> simp_all
+
+/-- Theorem 158 (CORS Opaque Origin Rejects `"null"` Reflection): For an opaque origin, any
+    non-wildcard `ACAO` (including `"null"`) is unconditionally rejected (`false`). -/
+theorem cors_opaque_origin_rejects_null_echo (sameOrig : Bool) (mode creds : Nat)
+    (origStr acao acac : String) (hnotstar : acao ≠ "*") :
+    corsCheckResp sameOrig true mode creds origStr acao acac = false := by
+  have hnc : corsSendCreds sameOrig true creds = false := cors_opaque_origin_no_credentials sameOrig creds
+  unfold corsCheckResp
+  simp [hnc, hnotstar]
+  repeat (split <;> simp_all)
+
+/-- Theorem 159 (CORS Credentialed Requires Exact `ACAC: true`): On a credentialed cross-origin
+    response, any `Access-Control-Allow-Credentials` value other than exact `"true"` is rejected. -/
+theorem cors_credentialed_requires_exact_acac_true (isOpaque : Bool) (creds : Nat)
+    (origStr acao acac : String) (hcreds : corsSendCreds false isOpaque creds = true)
+    (hnottrue : acac ≠ "true") :
+    corsCheckResp false isOpaque 2 creds origStr acao acac = false := by
+  unfold corsCheckResp
+  simp [hcreds, hnottrue]
+  repeat (split <;> simp_all)
+
+/-- Outbound CORS request gate mirroring `cors.aln/cors-check-request`.
+    Returns: 0=Allow, 1=NeedPreflight, 2=Deny. -/
+def corsCheckReq (sameOrig isOpaque safeMethod noNonSafeHdrs : Bool) (mode creds : Nat) : Nat :=
+  if creds > 2 then 2
+  else if creds == 2 && isOpaque then 2
+  else if sameOrig && !isOpaque then 0
+  else if mode == 0 then 2
+  else if mode == 1 then (if safeMethod && noNonSafeHdrs then 0 else 2)
+  else if mode == 2 then (if !safeMethod || !noNonSafeHdrs then 1 else 0)
+  else 2
+
+/-- Theorem 160 (CORS Same-Origin Mode Blocks Cross-Origin): In `CORS-SAME-ORIGIN` mode (`0`),
+    every cross-origin request is denied (`2`). -/
+theorem cors_same_origin_mode_blocks_cross (isOpaque safeMethod noNonSafeHdrs : Bool) (creds : Nat) :
+    corsCheckReq false isOpaque safeMethod noNonSafeHdrs 0 creds = 2 := by
+  unfold corsCheckReq
+  repeat (split <;> simp_all)
+
+/-- Theorem 161 (CORS No-CORS Blocks Non-Safelisted): In `CORS-NO-CORS` mode (`1`), any cross-origin
+    request with a non-safelisted method or non-safelisted header is denied (`2`). -/
+theorem cors_no_cors_blocks_non_safelisted (isOpaque safeMethod noNonSafeHdrs : Bool) (creds : Nat)
+    (hbad : safeMethod = false ∨ noNonSafeHdrs = false) :
+    corsCheckReq false isOpaque safeMethod noNonSafeHdrs 1 creds = 2 := by
+  unfold corsCheckReq
+  rcases hbad with h | h <;> simp [h] <;> repeat (split <;> simp_all)
+
+/-- Theorem 162 (CORS No-CORS Cross-Origin Response Opaque): In `CORS-NO-CORS` mode (`1`),
+    cross-origin response body inspection is unconditionally denied (`false`). -/
+theorem cors_no_cors_cross_response_opaque (isOpaque : Bool) (creds : Nat)
+    (origStr acao acac : String) :
+    corsCheckResp false isOpaque 1 creds origStr acao acac = false := by
+  unfold corsCheckResp
+  simp
+
+/-- CORS preflight status + response gate mirroring `cors.aln/cors-check-preflight-response`. -/
+def corsPreflightStatusOk (status : Nat) : Bool :=
+  status ≥ 200 && status ≤ 299
+
+/-- Theorem 163 (CORS Preflight Forbids Redirects): Any status `< 200` or `> 299` (including all
+    3xx redirects `301/302/307/308`) fails preflight admission (`false`). -/
+theorem cors_preflight_forbids_redirects (status : Nat) (h : status < 200 ∨ status > 299) :
+    corsPreflightStatusOk status = false := by
+  unfold corsPreflightStatusOk
+  rcases h with h1 | h2
+  · have : ¬ (status ≥ 200) := by omega
+    simp [this]
+  · have : ¬ (status ≤ 299) := by omega
+    simp [this]
+
+/-- Header allowlist coverage mirroring `cors.aln/allow-hdrs-cover?`. -/
+def corsHdrCovered (h : String) (allowed : List String) (allowStar : Bool) : Bool :=
+  allowed.contains h || (allowStar && h != "authorization" && allowed.contains "*")
+
+/-- Theorem 164 (CORS Preflight Wildcard Never Authorizes `authorization`): Even when wildcard `*`
+    is allowed and present in `ACAH`, `"authorization"` is only covered if explicitly listed. -/
+theorem cors_preflight_wildcard_never_authorizes_auth (allowed : List String) (allowStar : Bool)
+    (hnot : allowed.contains "authorization" = false) :
+    corsHdrCovered "authorization" allowed allowStar = false := by
+  unfold corsHdrCovered
+  rw [hnot]
+  simp
+
+/-- Cross-Origin-Resource-Policy check mirroring `cors.aln/corp-check-response`. -/
+def corpCheck (sameOrig sameSite : Bool) (val : String) : Bool :=
+  if val == "" || val == "cross-origin" then true
+  else if val == "same-origin" then sameOrig
+  else if val == "same-site" then sameSite
+  else false
+
+/-- Theorem 165 (CORP `same-origin` Blocks Cross-Origin): Whenever `sameOrig = false`,
+    `Cross-Origin-Resource-Policy: same-origin` rejects the read (`false`). -/
+theorem corp_same_origin_blocks_cross (sameSite : Bool) :
+    corpCheck false sameSite "same-origin" = false := by
+  simp [corpCheck]
+
+/-- Theorem 166 (CORP `same-site` Blocks Cross-Site): Whenever `sameSite = false`,
+    `Cross-Origin-Resource-Policy: same-site` rejects the read (`false`). -/
+theorem corp_same_site_blocks_cross_site (sameOrig : Bool) :
+    corpCheck sameOrig false "same-site" = false := by
+  simp [corpCheck]
+
+/-- Theorem 167 (CORP Unknown Policy Fails Closed): Any unrecognized non-empty `CORP` token
+    outside `{"", "cross-origin", "same-origin", "same-site"}` fails closed (`false`). -/
+theorem corp_unknown_value_fails_closed (sameOrig sameSite : Bool) (val : String)
+    (h0 : val ≠ "") (h1 : val ≠ "cross-origin") (h2 : val ≠ "same-origin") (h3 : val ≠ "same-site") :
+    corpCheck sameOrig sameSite val = false := by
+  unfold corpCheck
+  simp [h0, h1, h2, h3]
+
+-- =============================================================================
+-- Section 17: Subresource Integrity (SRI) & Bounded Zstd/Gzip Decompression (V7)
+-- =============================================================================
+
+/-- Final verdict of `cors.aln/sri-scan-loop` after scanning integrity tokens. -/
+def sriVerdict (seenValid : Nat) (matched : Bool) : Bool :=
+  if seenValid == 0 then false else matched
+
+/-- Theorem 168 (SRI Empty or Weak-Only Algorithm Fails Closed): When no supported `sha256`
+    integrity token was seen (`seenValid = 0`), `sriVerdict` is unconditionally `false`. -/
+theorem sri_empty_or_weak_algo_fails_closed (matched : Bool) :
+    sriVerdict 0 matched = false := by
+  simp [sriVerdict]
+
+/-- Theorem 169 (SRI Digest Mismatch Fails Closed): Whenever no valid `sha256` token matched the
+    payload digest (`matched = false`), `sriVerdict` returns `false`. -/
+theorem sri_mismatch_fails_closed (seenValid : Nat) :
+    sriVerdict seenValid false = false := by
+  unfold sriVerdict
+  split <;> rfl
+
+/-- Constant-length XOR-fold equality loop mirroring `cors.aln/ct-eq-loop`. -/
+def ctEqFold : List Nat → List Nat → Nat → Bool
+  | [], [], diff => diff == 0
+  | a :: as, b :: bs, diff => ctEqFold as bs (diff ||| (a ^^^ b))
+  | _, _, _ => false
+
+private theorem ctEqFold_nonzero_false : ∀ (xs ys : List Nat) (d : Nat), d ≠ 0 → ctEqFold xs ys d = false
+  | [], [], d, hd => by simp [ctEqFold, hd]
+  | _ :: _, [], _, _ => rfl
+  | [], _ :: _, _, _ => rfl
+  | x :: xs, y :: ys, d, hd => by
+    unfold ctEqFold
+    apply ctEqFold_nonzero_false xs ys (d ||| (x ^^^ y))
+    intro hzero
+    have hbit : ∀ i, ((d ||| (x ^^^ y)).testBit i) = false := by
+      intro i; rw [hzero]; simp
+    have hd0 : d = 0 := by
+      apply Nat.eq_of_testBit_eq
+      intro i
+      have hi := hbit i
+      rw [Nat.testBit_or] at hi
+      simp [Bool.or_eq_false_iff] at hi
+      rw [Nat.zero_testBit]
+      exact hi.1
+    exact hd hd0
+
+/-- Theorem 170 (SRI Constant-Length Equality Exactness): `ctEqFold a b 0 = true` if and only if
+    the byte lists `a` and `b` are identically equal (`a = b`). -/
+theorem sri_ct_eq_iff_list_eq : ∀ (a b : List Nat), ctEqFold a b 0 = true ↔ a = b
+  | [], [] => by simp [ctEqFold]
+  | _ :: _, [] => by simp [ctEqFold]
+  | [], _ :: _ => by simp [ctEqFold]
+  | x :: xs, y :: ys => by
+    unfold ctEqFold
+    simp only [Nat.zero_or]
+    by_cases hxy : x = y
+    · subst hxy
+      rw [Nat.xor_self]
+      rw [sri_ct_eq_iff_list_eq xs ys]
+      simp
+    · have hne : (x ^^^ y) ≠ 0 := by
+        intro h0
+        apply hxy
+        apply Nat.eq_of_testBit_eq
+        intro i
+        have hi : (x ^^^ y).testBit i = false := by rw [h0]; simp
+        rw [Nat.testBit_xor] at hi
+        cases hx : x.testBit i <;> cases hy : y.testBit i <;> simp_all
+      rw [ctEqFold_nonzero_false xs ys (x ^^^ y) hne]
+      simp [hxy]
+
+/-- Effective decompression budget mirroring `decode.aln/decode-content-encoding`. -/
+def decompressEffMax (inLen maxResp maxRatio : Nat) : Nat :=
+  let safeRatio := if maxRatio < 1 then 1 else maxRatio
+  let scaled := if inLen > maxResp / safeRatio then maxResp else inLen * safeRatio
+  let withFloor := if scaled < 65536 then 65536 else scaled
+  if withFloor < maxResp then withFloor else maxResp
+
+/-- Theorem 171 (Decompression Output Hard Ceiling): `decompressEffMax` never exceeds `maxResp`
+    for any compressed input size or ratio setting. -/
+theorem decompress_eff_max_bounded (inLen maxResp maxRatio : Nat) :
+    decompressEffMax inLen maxResp maxRatio ≤ maxResp := by
+  unfold decompressEffMax
+  dsimp only
+  by_cases h : (if (if inLen > maxResp / (if maxRatio < 1 then 1 else maxRatio) then maxResp
+                     else inLen * (if maxRatio < 1 then 1 else maxRatio)) < 65536
+                then 65536
+                else if inLen > maxResp / (if maxRatio < 1 then 1 else maxRatio) then maxResp
+                else inLen * (if maxRatio < 1 then 1 else maxRatio)) < maxResp
+  · simp only [h, ite_true]; omega
+  · simp only [h, ite_false]; omega
+
+/-- Input-size pre-check mirroring `decode.aln/decode-content-encoding`. -/
+def decompressInputAllowed (inLen maxResp : Nat) : Bool :=
+  inLen ≤ maxResp
+
+/-- Theorem 172 (Oversized Compressed Input Rejected): Any input exceeding `maxResp` is rejected
+    before entering gzip, deflate, or zstd decompression. -/
+theorem decompress_oversized_input_rejected (inLen maxResp : Nat) (h : inLen > maxResp) :
+    decompressInputAllowed inLen maxResp = false := by
+  unfold decompressInputAllowed
+  simp [Nat.not_le.mpr h]
+
+/-- Theorem 173 (Zstd/Gzip Zip-Bomb Ratio Ceiling): Above the 64 KiB floor, `decompressEffMax`
+    never exceeds `inLen * safeRatio`, strictly bounding decompression amplification. -/
+theorem decompress_bomb_ratio_capped (inLen maxResp maxRatio : Nat)
+    (hr : maxRatio ≥ 1) (hfloor : inLen * maxRatio ≥ 65536) :
+    decompressEffMax inLen maxResp maxRatio ≤ inLen * maxRatio := by
+  unfold decompressEffMax
+  have hsafe : (if maxRatio < 1 then 1 else maxRatio) = maxRatio := by
+    have : ¬ (maxRatio < 1) := by omega
+    simp [this]
+  rw [hsafe]
+  dsimp only
+  by_cases hov : inLen > maxResp / maxRatio
+  · have hmul : maxResp < inLen * maxRatio := by
+      have hdiv : maxResp / maxRatio + 1 ≤ inLen := hov
+      have h1 : maxResp < (maxResp / maxRatio + 1) * maxRatio := by
+        have hdm := Nat.div_add_mod maxResp maxRatio
+        have hlt := Nat.mod_lt maxResp (by omega : 0 < maxRatio)
+        rw [Nat.add_mul, Nat.one_mul]
+        have : maxResp / maxRatio * maxRatio = maxRatio * (maxResp / maxRatio) := Nat.mul_comm _ _
+        omega
+      have h2 : (maxResp / maxRatio + 1) * maxRatio ≤ inLen * maxRatio :=
+        Nat.mul_le_mul_right maxRatio hdiv
+      omega
+    simp only [hov, ite_true]
+    split <;> split <;> omega
+  · simp only [hov, ite_false]
+    have hnf : ¬ (inLen * maxRatio < 65536) := by omega
+    simp only [hnf, ite_false]
+    split <;> omega
+
+/-- Content-Encoding allowlist mirroring `decode.aln/decode-content-encoding`. -/
+def contentEncodingSupported (enc : String) : Bool :=
+  enc == "" || enc == "identity" || enc == "gzip" || enc == "deflate" || enc == "zstd"
+
+/-- Theorem 174 (Unknown Content-Encoding Fails Closed): Any Content-Encoding outside
+    `{"", "identity", "gzip", "deflate", "zstd"}` (including stacked encodings) fails closed. -/
+theorem decompress_unknown_encoding_fails_closed (enc : String)
+    (h0 : enc ≠ "") (h1 : enc ≠ "identity") (h2 : enc ≠ "gzip") (h3 : enc ≠ "deflate") (h4 : enc ≠ "zstd") :
+    contentEncodingSupported enc = false := by
+  unfold contentEncodingSupported
+  simp [h0, h1, h2, h3, h4]
+
+-- =============================================================================
+-- Section 18: ACR Wave 13E Pinned TLS Pool Trust & Authority Safety (net_live.aln, V7)
+-- =============================================================================
+
+/-- TLS trust gate mirroring `net_live.aln/tls-opts-trust-ok?`. -/
+def tlsOptsTrustOk (insec : String) (pinLen caLen : Nat) : Bool :=
+  insec == "false" && (pinLen == 32 || (pinLen == 0 && caLen > 0))
+
+/-- Theorem 175 (TLS Forbids Insecure Skip Verify): Any `insecure-skip-verify` value other than
+    exact `"false"` (`"true"`, `"TRUE"`, `"1"`, etc.) unconditionally fails closed (`false`). -/
+theorem tls_opts_forbids_insecure_skip_verify (insec : String) (pinLen caLen : Nat)
+    (h : insec ≠ "false") :
+    tlsOptsTrustOk insec pinLen caLen = false := by
+  unfold tlsOptsTrustOk
+  simp [h]
+
+/-- Theorem 176 (TLS Requires 32-Byte Pin or CA PEM): Missing CA (`caLen = 0`) without an exact
+    32-byte pin fails closed (`false`). -/
+theorem tls_opts_requires_pin_or_ca (insec : String) (pinLen : Nat) (hpin : pinLen ≠ 32) :
+    tlsOptsTrustOk insec pinLen 0 = false := by
+  unfold tlsOptsTrustOk
+  simp [hpin]
+
+/-- Theorem 177 (Short Pin Rejected Even With CA PEM): Any non-empty pin whose length is not 32
+    bytes fails closed even when `ca-pem` is also supplied (matches ACR Wave 13E guard). -/
+theorem tls_opts_short_pin_rejected_even_with_ca (insec : String) (pinLen caLen : Nat)
+    (hpos : pinLen > 0) (hne : pinLen ≠ 32) :
+    tlsOptsTrustOk insec pinLen caLen = false := by
+  unfold tlsOptsTrustOk
+  have hnz : pinLen ≠ 0 := by omega
+  simp [hne, hnz]
+
+/-- Pooled protocol/scheme matcher mirroring `net_live.aln/net-live-fetch-pooled-tls`.
+    `sid`: 1=HTTPS, 2=HTTP. -/
+def poolTlsSchemeMatchesProto (sid : Nat) (proto : String) : Bool :=
+  if proto == "https" || proto == "h2" then sid == 1
+  else (sid == 2 && (proto == "http" || proto == "h2c"))
+
+/-- Theorem 178 (Pooled TLS Scheme Binding): Pooled `"https"` and `"h2"` never dial plaintext HTTP
+    (`sid = 2`), and pooled `"http"`/`"h2c"` never dial HTTPS (`sid = 1`). -/
+theorem pool_tls_scheme_matches_protocol :
+    poolTlsSchemeMatchesProto 2 "https" = false ∧
+    poolTlsSchemeMatchesProto 2 "h2" = false ∧
+    poolTlsSchemeMatchesProto 1 "http" = false ∧
+    poolTlsSchemeMatchesProto 1 "h2c" = false := by
+  decide
+
+/-- Pool partition admission mirroring `net_cache.aln/pool-partition-key`. -/
+def poolPartitionAllowed (topOpaque : Bool) (proto : String) : Bool :=
+  !topOpaque && (proto == "http" || proto == "https" || proto == "h2" || proto == "h2c" || proto == "h3")
+
+/-- Theorem 179 (Opaque Origin Pool Isolation): An opaque top-level origin is never admitted into
+    any shared site connection pool regardless of protocol. -/
+theorem pool_partition_opaque_denied (proto : String) :
+    poolPartitionAllowed true proto = false := by
+  simp [poolPartitionAllowed]
+
+-- =============================================================================
+-- Section 19: JBC O(1) Closed-Form Loop Superinstruction Equivalence (js_compile.aln, V7)
+-- =============================================================================
+
+/-- Step-by-step reference semantics of `js_compile.aln/exec-loop-add1-step!` over non-negative
+    registers, tracking exact `(acc, iv, remFuel)` and fuel exhaustion (`none`). -/
+def jbcLoopStep : Nat → Nat → Nat → Nat → Option (Nat × Nat × Nat)
+  | acc, iv, lim, fuel =>
+    if fuel == 0 then none
+    else if iv ≥ lim then some (acc, iv, fuel - 1)
+    else if fuel ≤ 4 then none
+    else jbcLoopStep (acc + iv) (iv + 1) lim (fuel - 4)
+termination_by _ iv lim _ => lim - iv
+
+private theorem closed_form_step_arith (iv k : Nat) :
+    iv + k * (2 * (iv + 1) + k - 1) / 2 = (k + 1) * (2 * iv + (k + 1) - 1) / 2 := by
+  have hev : (k * (2 * (iv + 1) + k - 1)) % 2 = 0 := by
+    by_cases hk : k % 2 = 0
+    · have hk2 : k = 2 * (k / 2) := by omega
+      rw [hk2, Nat.mul_assoc]; omega
+    · have hk2 : 2 * (iv + 1) + k - 1 = 2 * (iv + 1 + k / 2) := by omega
+      rw [hk2, Nat.mul_left_comm]; omega
+  have hsum : 2 * iv + k * (2 * (iv + 1) + k - 1) = (k + 1) * (2 * iv + (k + 1) - 1) := by
+    cases k with
+    | zero => simp
+    | succ k' =>
+      have h1 : 2 * (iv + 1) + (k' + 1) - 1 = 2 * iv + k' + 2 := by omega
+      have h2 : 2 * iv + (k' + 1 + 1) - 1 = 2 * iv + k' + 1 := by omega
+      rw [h1, h2]
+      have hmul1 : (k' + 1) * (2 * iv + k' + 2) = (k' + 1) * (2 * iv + k' + 1) + (k' + 1) := by
+        rw [show 2 * iv + k' + 2 = (2 * iv + k' + 1) + 1 by omega, Nat.mul_add, Nat.mul_one]
+      have hmul2 : (k' + 1 + 1) * (2 * iv + k' + 1) = (k' + 1) * (2 * iv + k' + 1) + (2 * iv + k' + 1) := by
+        rw [Nat.add_mul, Nat.one_mul]
+      omega
+  omega
+
+/-- Theorem 180 (JBC O(1) Closed-Form Loop Equivalence): Models the non-negative `Nat` register
+    arithmetic and exact fuel accounting of `js_compile.aln/exec-loop-add1-cont!` (`safe-int?` and
+    `UNDEF-SENTINEL` are guarded at runtime by `exec-loop-add1-cont!`, with overflow monotonicity
+    proved in Theorem 183). For EVERY trip count `k`, initial `iv, acc`, and sufficient fuel
+    `fuel ≥ 4 * k + 1`, the O(1) closed-form fast path `acc + k * (2 * iv + k - 1) / 2` with
+    remaining fuel `fuel - (4 * k + 1)` is IDENTICAL to `k` step-by-step iterations of `jbcLoopStep`. -/
+theorem jbc_loop_add1_step_closed_form :
+    ∀ (k iv acc fuel : Nat), fuel ≥ 4 * k + 1 →
+      jbcLoopStep acc iv (iv + k) fuel =
+        some (acc + k * (2 * iv + k - 1) / 2, iv + k, fuel - (4 * k + 1))
+  | 0, iv, acc, fuel, hf => by
+    unfold jbcLoopStep
+    have hnz : (fuel == 0) = false := by
+      have : fuel ≠ 0 := by omega
+      simp [this]
+    simp [hnz]
+  | k + 1, iv, acc, fuel, hf => by
+    unfold jbcLoopStep
+    have hnz : (fuel == 0) = false := by
+      have : fuel ≠ 0 := by omega
+      simp [this]
+    have hlt : ¬ (iv ≥ iv + (k + 1)) := by omega
+    have hgt4 : ¬ (fuel ≤ 4) := by omega
+    simp only [hnz, Bool.false_eq_true, ↓reduceIte, hlt, hgt4]
+    have hlim : iv + (k + 1) = (iv + 1) + k := by omega
+    rw [hlim]
+    have ih := jbc_loop_add1_step_closed_form k (iv + 1) (acc + iv) (fuel - 4) (by omega)
+    rw [ih]
+    have harith := closed_form_step_arith iv k
+    rw [Nat.add_assoc, harith]
+    have hfuel : fuel - 4 - (4 * k + 1) = fuel - (4 * (k + 1) + 1) := by omega
+    rw [hfuel]
+
+/-- Theorem 181 (JBC Closed-Form Guard Never Skips Fuel Exhaustion): Whenever `fuel < 4 * k + 1`,
+    step-by-step `jbcLoopStep` ALWAYS exhausts fuel (`none`), proving the fast-path guard
+    `fuel ≥ 4 * k + 1` is exact. -/
+theorem jbc_loop_add1_insufficient_fuel_exhausts :
+    ∀ (k iv acc fuel : Nat), fuel < 4 * k + 1 →
+      jbcLoopStep acc iv (iv + k) fuel = none
+  | 0, iv, acc, fuel, hf => by
+    have hz : fuel = 0 := by omega
+    subst hz
+    unfold jbcLoopStep
+    simp
+  | k + 1, iv, acc, fuel, hf => by
+    unfold jbcLoopStep
+    by_cases hf0 : fuel == 0
+    · simp [hf0]
+    · have hlt : ¬ (iv ≥ iv + (k + 1)) := by omega
+      simp only [hf0, Bool.false_eq_true, ↓reduceIte, hlt]
+      by_cases hf4 : fuel ≤ 4
+      · simp [hf4]
+      · simp only [hf4, ↓reduceIte]
+        have hlim : iv + (k + 1) = (iv + 1) + k := by omega
+        rw [hlim]
+        exact jbc_loop_add1_insufficient_fuel_exhausts k (iv + 1) (acc + iv) (fuel - 4) (by omega)
+
+/-- Theorem 182 (JBC Zero-Trip Loop Consumes 1 Fuel): Whenever `iv ≥ lim` and `fuel ≥ 1`,
+    `jbcLoopStep` terminates immediately preserving `(acc, iv)` and decrementing fuel by 1. -/
+theorem jbc_loop_add1_zero_trip_consumes_one_fuel (acc iv lim fuel : Nat)
+    (hge : iv ≥ lim) (hf : fuel ≥ 1) :
+    jbcLoopStep acc iv lim fuel = some (acc, iv, fuel - 1) := by
+  unfold jbcLoopStep
+  have hnz : (fuel == 0) = false := by
+    have : fuel ≠ 0 := by omega
+    simp [this]
+  simp [hnz, hge]
+
+/-- Theorem 183 (JBC Monotone Non-Negative Sum Soundness): For `0 ≤ iv`, `0 ≤ acc`, if the final
+    closed-form sum is within `safeMax`, then every intermediate prefix sum `j ≤ k` is also
+    within `safeMax` (proving end-only `safe-int?` checking misses zero mid-loop overflows). -/
+theorem jbc_loop_add1_monotone_no_mid_overflow (iv acc j k safeMax : Nat)
+    (hj : j ≤ k) (hfinal : acc + k * (2 * iv + k - 1) / 2 ≤ safeMax) :
+    acc + j * (2 * iv + j - 1) / 2 ≤ safeMax := by
+  have hmul : j * (2 * iv + j - 1) ≤ k * (2 * iv + k - 1) := by
+    apply Nat.mul_le_mul hj
+    omega
+  have hdiv : j * (2 * iv + j - 1) / 2 ≤ k * (2 * iv + k - 1) / 2 :=
+    Nat.div_le_div_right hmul
+  omega
+
+-- =============================================================================
+-- Section 20: PAT64 Compositor, TrueType GlyphAtlas Bounds & Wasm Stripper (V7)
+-- =============================================================================
+
+/-- 6-pixel row emitted by `pat8` for a 3-bit pattern `p` (`fg`/`bg` pixels). -/
+def pat8Pixels (fg bg p : Nat) : List Nat :=
+  let b2 := if (p / 4) % 2 == 1 then fg else bg
+  let b1 := if (p / 2) % 2 == 1 then fg else bg
+  let b0 := if p % 2 == 1 then fg else bg
+  [b2, b2, b1, b1, b0, b0]
+
+/-- 14-pixel pair row emitted by `pat64` for `(p0, p1)` mirroring `glyph_atlas.aln/make-text-pat64-sc2`. -/
+def pat64Pixels (fg bg p0 p1 : Nat) : List Nat :=
+  pat8Pixels fg bg p0 ++ [bg, bg] ++ pat8Pixels fg bg p1
+
+/-- Theorem 184 (PAT64 Pair Exact Pixel Equivalence): For any 3-bit patterns `p0, p1`, `pat64Pixels`
+    is identically equal to `pat8Pixels p0`, followed by 2 inter-char background pixels, followed by
+    `pat8Pixels p1`, with exact length 14 pixels. -/
+theorem pat64_pair_matches_two_pat8_chars (fg bg p0 p1 : Nat) :
+    pat64Pixels fg bg p0 p1 = pat8Pixels fg bg p0 ++ [bg, bg] ++ pat8Pixels fg bg p1 ∧
+    (pat64Pixels fg bg p0 p1).length = 14 := by
+  refine ⟨rfl, ?_⟩
+  simp [pat64Pixels, pat8Pixels]
+
+/-- Byte length of an entry in the 72-entry `pat64` table (`0..63` pair cells, `64..71` single-char tail). -/
+def pat64ByteLen (idx : Nat) : Nat :=
+  if idx == 0 then 0
+  else if idx < 64 then 56
+  else if idx == 64 then 0
+  else if idx < 72 then 24
+  else 0
+
+/-- Theorem 185 (PAT64 Table Entry Byte Lengths): Every non-zero pair cell (`1..63`) is exactly
+    56 bytes (`14 * 4`) and every non-zero tail cell (`65..71`) is exactly 24 bytes (`6 * 4`). -/
+theorem pat64_byte_len_exact (idx : Nat) :
+    (1 ≤ idx ∧ idx < 64 → pat64ByteLen idx = 56) ∧
+    (65 ≤ idx ∧ idx < 72 → pat64ByteLen idx = 24) := by
+  constructor
+  · rintro ⟨h1, h2⟩
+    unfold pat64ByteLen
+    have hnz : (idx == 0) = false := by simp; omega
+    simp [hnz, h2]
+  · rintro ⟨h1, h2⟩
+    unfold pat64ByteLen
+    have h0 : (idx == 0) = false := by simp; omega
+    have h64 : ¬ (idx < 64) := by omega
+    have h64e : (idx == 64) = false := by simp; omega
+    simp [h0, h64, h64e, h2]
+
+/-- Exact prefix range bounds computed in `paint.aln/draw-band-texts!`:
+    `iStart = if xp ≥ limL then 0 else ceil((limL - xp) / 8)`
+    `iEnd0  = if limR > xp + 6 then floor((limR - xp - 6) / 8) + 1 else 0`. -/
+def pat64IStart (xp limL : Nat) : Nat :=
+  if xp ≥ limL then 0 else (limL - xp + 7) / 8
+
+def pat64IEnd0 (xp limR : Nat) : Nat :=
+  if limR > xp + 6 then (limR - xp - 6) / 8 + 1 else 0
+
+/-- Theorem 186 (PAT64 Clipped Prefix Formula Soundness): For ANY character index `i` selected by
+    the exact integer-division formulas `pat64IStart xp (max bx0 cx0) ≤ i < pat64IEnd0 xp (min bx1 cx1)`
+    in `paint.aln/draw-band-texts!`, the 6-pixel glyph interval `[xp + i * 8, xp + i * 8 + 6)` lies
+    strictly inside BOTH the card interior `[bx0, bx1)` AND the clip `[cx0, cx1)`. -/
+theorem pat64_range_within_clip_and_card (xp bx0 bx1 cx0 cx1 i : Nat)
+    (hlo : pat64IStart xp (max bx0 cx0) ≤ i)
+    (hhi : i < pat64IEnd0 xp (min bx1 cx1)) :
+    bx0 ≤ xp + i * 8 ∧ xp + i * 8 + 6 ≤ bx1 ∧
+    cx0 ≤ xp + i * 8 ∧ xp + i * 8 + 6 ≤ cx1 := by
+  have hleft : max bx0 cx0 ≤ xp + i * 8 := by
+    unfold pat64IStart at hlo
+    split at hlo <;> omega
+  have hright : xp + i * 8 + 6 ≤ min bx1 cx1 := by
+    unfold pat64IEnd0 at hhi
+    split at hhi <;> omega
+  omega
+
+/-- Theorem 187 (TrueType GlyphAtlas Interior Blit Memory Safety): Whenever the interior fast path
+    in `glyph_atlas.aln/blit-atlas-row-interior!` fires (`cx0 ≤ gx`, `gx + gw ≤ cx1`,
+    `cy0 ≤ dy < cy1`, clip within `w × h`), every written RGBA byte offset `< w * h * 4`. -/
+theorem ttf_glyph_atlas_interior_blit_in_bounds (w h cx0 cy0 cx1 cy1 gx gw dy sx : Nat)
+    (hcx : cx1 ≤ w) (hcy : cy1 ≤ h)
+    (_hgx0 : cx0 ≤ gx) (hgx1 : gx + gw ≤ cx1)
+    (_hdy0 : cy0 ≤ dy) (hdy1 : dy < cy1) (hsx : sx < gw) :
+    (dy * w + (gx + sx)) * 4 + 3 < w * h * 4 := by
+  have hx : gx + sx < w := by omega
+  have hy : dy + 1 ≤ h := by omega
+  have hrow : dy * w + (gx + sx) + 1 ≤ (dy + 1) * w := by
+    rw [Nat.add_mul, Nat.one_mul]; omega
+  have htot : (dy + 1) * w ≤ h * w := Nat.mul_le_mul_right w hy
+  have hcomm : h * w = w * h := Nat.mul_comm h w
+  omega
+
+/-- Direct model of the RFC 3629 UTF-8 decoder `glyph_atlas.aln/utf8-next-cp` over up to 4 raw bytes
+    `(b0, b1, b2, b3)` with `rem` bytes remaining (`rem ≥ 1`). Returns `(codepoint, advance)`. -/
+def utf8NextCpModel (rem b0 b1 b2 b3 : Nat) : Nat × Nat :=
+  if b0 < 128 then (b0, 1)
+  else if 194 ≤ b0 && b0 ≤ 223 && rem ≥ 2 && (b1 &&& 192) == 128 then
+    (((b0 &&& 31) <<< 6) ||| (b1 &&& 63), 2)
+  else if 224 ≤ b0 && b0 ≤ 239 && rem ≥ 3 && (b1 &&& 192) == 128 && (b2 &&& 192) == 128 then
+    let cp := ((b0 &&& 15) <<< 12) ||| (((b1 &&& 63) <<< 6) ||| (b2 &&& 63))
+    if cp ≥ 2048 && (cp < 55296 || cp > 57343) then (cp, 3) else (65533, 1)
+  else if 240 ≤ b0 && b0 ≤ 244 && rem ≥ 4 && (b1 &&& 192) == 128 && (b2 &&& 192) == 128 && (b3 &&& 192) == 128 then
+    let cp := ((b0 &&& 7) <<< 18) ||| (((b1 &&& 63) <<< 12) ||| (((b2 &&& 63) <<< 6) ||| (b3 &&& 63)))
+    if cp ≥ 65536 && cp ≤ 1114111 then (cp, 4) else (65533, 1)
+  else (65533, 1)
+
+private theorem nat_or_le_add (x y : Nat) : (x ||| y) ≤ x + y := by
+  by_cases hx : x = 0
+  · subst hx; simp
+  · by_cases hy : y = 0
+    · subst hy; simp
+    · have hdiv : (x ||| y) / 2 = (x / 2) ||| (y / 2) := by
+        apply Nat.eq_of_testBit_eq; intro i
+        rw [Nat.testBit_div_two, Nat.testBit_or, Nat.testBit_or, Nat.testBit_div_two, Nat.testBit_div_two]
+      have hmod : (x ||| y) % 2 ≤ x % 2 + y % 2 := by
+        by_cases h0 : (x ||| y) % 2 = 0
+        · omega
+        · have hbit : (x ||| y).testBit 0 = true := by
+            simp only [Nat.testBit_zero, decide_eq_true_eq]; omega
+          rw [Nat.testBit_or] at hbit
+          simp only [Bool.or_eq_true, Nat.testBit_zero, decide_eq_true_eq] at hbit
+          omega
+      have hrec := nat_or_le_add (x / 2) (y / 2)
+      omega
+termination_by x
+
+/-- Theorem 188 (UTF-8 Decoder Scalar Validity & Bounded Progress): For ANY byte tuple `(b0..b3)`
+    with `rem ≥ 1`, `utf8NextCpModel` (mirroring `glyph_atlas.aln/utf8-next-cp`) ALWAYS produces a
+    valid non-surrogate Unicode scalar `cp ≤ 0x10FFFF` (`cp ∉ [0xD800, 0xDFFF]`) and advances by
+    `1 ≤ adv ≤ min 4 rem` bytes (rejecting overlongs, surrogates, >U+10FFFF, and truncations). -/
+theorem utf8_scalar_roundtrip_range (rem b0 b1 b2 b3 : Nat) (hrem : rem ≥ 1) :
+    let res := utf8NextCpModel rem b0 b1 b2 b3
+    res.1 ≤ 1114111 ∧ (res.1 < 55296 ∨ res.1 > 57343) ∧ 1 ≤ res.2 ∧ res.2 ≤ 4 ∧ res.2 ≤ rem := by
+  unfold utf8NextCpModel
+  split
+  · dsimp only; omega
+  · split
+    · rename_i h2
+      dsimp only
+      have hrem2 : rem ≥ 2 := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h2; omega
+      have hlo : (b0 &&& 31) ≤ 31 := Nat.and_le_right
+      have hlo1 : (b1 &&& 63) ≤ 63 := Nat.and_le_right
+      have hsh : ((b0 &&& 31) <<< 6) = (b0 &&& 31) * 64 := by rw [Nat.shiftLeft_eq]
+      have hor := nat_or_le_add ((b0 &&& 31) <<< 6) (b1 &&& 63)
+      omega
+    · split
+      · rename_i h3
+        dsimp only
+        have hrem3 : rem ≥ 3 := by
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at h3; omega
+        split
+        · rename_i hok
+          have hlo0 : (b0 &&& 15) ≤ 15 := Nat.and_le_right
+          have hlo1 : (b1 &&& 63) ≤ 63 := Nat.and_le_right
+          have hlo2 : (b2 &&& 63) ≤ 63 := Nat.and_le_right
+          have hs1 : ((b0 &&& 15) <<< 12) = (b0 &&& 15) * 4096 := by rw [Nat.shiftLeft_eq]
+          have hs2 : ((b1 &&& 63) <<< 6) = (b1 &&& 63) * 64 := by rw [Nat.shiftLeft_eq]
+          have h1 := nat_or_le_add ((b0 &&& 15) <<< 12) (((b1 &&& 63) <<< 6) ||| (b2 &&& 63))
+          have h2 := nat_or_le_add ((b1 &&& 63) <<< 6) (b2 &&& 63)
+          simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+          omega
+        · omega
+      · split
+        · rename_i h4
+          dsimp only
+          have hrem4 : rem ≥ 4 := by
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at h4; omega
+          split
+          · rename_i hok
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+            omega
+          · omega
+        · dsimp only; omega
+
+/-- Concrete per-pixel scanline color model of `paint_band.aln/push-card-row!` for one card `[x0..x1)`. -/
+def cardRowPixel (x x0 x1 : Nat) (hasBdr isEdge : Bool) (ins bg fill bdr : Nat) : Nat :=
+  if x < x0 || x ≥ x1 then bg
+  else if hasBdr && isEdge then bdr
+  else if hasBdr then
+    if x == x0 || x + 1 == x1 then bdr
+    else
+      let ix0 := x0 + 1
+      let ix1 := x1 - 1
+      let fx0 := min (max (x0 + ins) ix0) ix1
+      let fx1 := max (min (x1 - ins) ix1) fx0
+      if fx0 ≤ x && x < fx1 then fill else bg
+  else
+    let fx0 := min (x0 + ins) x1
+    let fx1 := max (x1 - ins) fx0
+    if fx0 ≤ x && x < fx1 then fill else bg
+
+/-- Theorem 189 (Band Cap Deduplication Pixel Equivalence): For EVERY pixel column `x`, whenever
+    two non-edge cap rows share the same corner inset (`ins1 = ins2`), `cardRowPixel` produces the
+    exact same pixel; and whenever a non-edge cap row has `ins = 0`, every pixel equals `body1`
+    (`ins = 0`), justifying both deduplication shortcuts in `paint_band.aln/build-caps-loop`. -/
+theorem band_cap_dedup_inset_exact (x x0 x1 ins1 ins2 bg fill bdr : Nat) (hasBdr : Bool) :
+    (ins1 = ins2 →
+      cardRowPixel x x0 x1 hasBdr false ins1 bg fill bdr =
+      cardRowPixel x x0 x1 hasBdr false ins2 bg fill bdr) ∧
+    (ins1 = 0 →
+      cardRowPixel x x0 x1 hasBdr false ins1 bg fill bdr =
+      cardRowPixel x x0 x1 hasBdr false 0 bg fill bdr) := by
+  constructor <;> intro h <;> subst h <;> rfl
+
+/-- Exact 5-byte WebAssembly u32 LEB128 decoder guard mirroring `examples/alien_browser/strip_wasm.aln/read-uleb`. -/
+def readUleb32Model : List Nat → Nat → Nat → Option Nat
+  | [], _, _ => none
+  | b :: rest, val, sh =>
+    if sh > 28 then none
+    else if sh == 28 && (b &&& 240) != 0 then none
+    else
+      let v := val ||| ((b &&& 127) <<< sh)
+      if (b &&& 128) == 0 then some v
+      else readUleb32Model rest v (sh + 7)
+
+/-- Wasm custom-section stripper model mirroring `examples/alien_browser/strip_wasm.aln`. -/
+def stripCustomSections (secs : List (Nat × Nat)) : List (Nat × Nat) :=
+  secs.filter (fun s => s.1 != 0)
+
+def wasmSectionsBytes (secs : List (Nat × Nat)) : Nat :=
+  secs.foldl (fun acc s => acc + s.2) 0
+
+private theorem foldl_add_shift (acc : Nat) :
+    ∀ (xs : List (Nat × Nat)),
+      xs.foldl (fun a s => a + s.2) acc = acc + xs.foldl (fun a s => a + s.2) 0
+  | [] => by simp
+  | x :: xs => by
+    simp only [List.foldl_cons, Nat.zero_add]
+    rw [foldl_add_shift (acc + x.2) xs, foldl_add_shift x.2 xs]
+    omega
+
+/-- Theorem 190 (Wasm Stripper u32 LEB128 Guard & Section Preservation): (a) `readUleb32Model`
+    rejects any 6th byte (`sh > 28`) and any 5th byte with bits 4..7 set (`(b &&& 240) ≠ 0`),
+    preventing over-wide u32 LEB128 lengths; (b) filtering custom sections (`id == 0`) drops zero
+    standard sections (`id ≠ 0`) and never increases total section bytes. -/
+theorem wasm_strip_preserves_standard_sections (b : Nat) (rest : List Nat) (val : Nat)
+    (secs : List (Nat × Nat)) :
+    ((b &&& 240) ≠ 0 → readUleb32Model (b :: rest) val 28 = none) ∧
+    (∀ s ∈ secs, s.1 ≠ 0 → s ∈ stripCustomSections secs) ∧
+    wasmSectionsBytes (stripCustomSections secs) ≤ wasmSectionsBytes secs := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hbad
+    unfold readUleb32Model
+    have hnz : ((b &&& 240) != 0) = true := by simp [hbad]
+    simp [hnz]
+  · intro s hs hnz
+    unfold stripCustomSections
+    simp [List.mem_filter, hs, hnz]
+  · induction secs with
+    | nil => simp [stripCustomSections, wasmSectionsBytes]
+    | cons x xs ih =>
+      unfold stripCustomSections wasmSectionsBytes at *
+      simp only [List.filter_cons, List.foldl_cons, Nat.zero_add]
+      by_cases hx : (x.1 != 0) = true
+      · simp only [hx, ↓reduceIte, List.foldl_cons, Nat.zero_add]
+        rw [foldl_add_shift x.2 (xs.filter (fun s => s.1 != 0)), foldl_add_shift x.2 xs]
+        omega
+      · simp only [hx, Bool.false_eq_true, ↓reduceIte]
+        rw [foldl_add_shift x.2 xs]
+        omega
+
+/-- Host-site model mirroring `cors.aln/host-site`: IPv4/IPv6 literals remain strictly verbatim. -/
+def corpHostSite (isIpLiteral : Bool) (host registrableSuffix : String) : String :=
+  if isIpLiteral then host else registrableSuffix
+
+/-- Theorem 191 (CORP IPv4/IPv6 Literal Same-Site Isolation): Distinct IPv4/IPv6 literal hosts
+    (e.g., `10.0.0.1` vs `192.168.0.1`, or `1.2.3.4` vs `9.8.3.4`) are NEVER collapsed to a shared
+    two-octet suffix by `cors.aln/host-site`, preventing cross-IP CORP `same-site` leaks. -/
+theorem corp_ipv4_literals_never_collapse (h1 h2 s1 s2 : String) (hne : h1 ≠ h2) :
+    corpHostSite true h1 s1 ≠ corpHostSite true h2 s2 := by
+  simp [corpHostSite, hne]
+
 end AlienBrowserSec

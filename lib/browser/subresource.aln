@@ -8,13 +8,15 @@
   (export SubKind SUB-IMAGE SUB-STYLE SUB-FONT
           SubPlan make-subplan subplan-p subplan-kind subplan-url subplan-asset-id
           SubReport make-subreport subreport-p subreport-allowed subreport-blocked
-          subresource-plan-urls subresource-ingest-image)
+          subresource-plan-urls subresource-ingest-image
+          sri-sha256-b64 sri-token-valid? sri-verify-bytes subresource-ingest-image-sri)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.sec_validate :as sv)
+  (import browser.cors :as cors)
   (import browser.decode :as dec)
   (import browser.paint :as pt)
   (import browser.session :as sess)
@@ -104,4 +106,17 @@
       (match (dec/decode-image-bytes raw-bytes asset-id "tab-0"
                (sess/browsersession-gen s) used lims)
         ((res/Err e) (res/Err e))
-        ((res/Ok bm) (sess/session-register-bitmap s bm))))))
+        ((res/Ok bm) (sess/session-register-bitmap s bm)))))
+
+  ;; Re-export canonical W3C Subresource Integrity helpers from `browser.cors`.
+  (def sri-sha256-b64 ((raw-bytes str)) -> str (cors/sri-sha256-b64 raw-bytes))
+  (def sri-token-valid? ((tok str)) -> bool (cors/sri-token-valid? tok))
+  (def sri-verify-bytes ((integrity str) (raw-bytes str)) -> (res/Result bool str)
+    (cors/sri-verify-bytes integrity raw-bytes))
+
+  ;; Verify Subresource Integrity BEFORE decoding untrusted image bytes and registering into `sess`.
+  (def subresource-ingest-image-sri ((s sess/BrowserSession) (asset-id i64) (raw-bytes str) (integrity str))
+      -> (res/Result sess/BrowserSession str)
+    (match (cors/sri-verify-bytes integrity raw-bytes)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (subresource-ingest-image s asset-id raw-bytes)))))

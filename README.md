@@ -21,7 +21,7 @@ Before you dive in, check out our browser-based demos (zero server, running clie
 
 - **[Full-Stack Dev Playground](https://yariv.github.io/alien/playground/)** ([source](examples/alienpic/playground/README.md)): Zero-server Wasm IDE with AlienOS, AlienTouch UI, AlienDB, AlienDW, Alien-ML training, and Mini-GPT.
 - **[AlienPic Photo App](https://yariv.github.io/alien/alienpic/)** ([source](examples/alienpic/README.md)): 10,000-photo editorial app compiled to Wasm from the same pure bytecode as native iOS and Android.
-- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`2.47 MB`, 15 exports) with live hit-testing, 256x256 dirty-tile heatmap, Safe Reader Mode, multi-tab shell, and zero-cap PDF.
+- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`2.45 MB`, 16 exports) with live hit-testing, 256x256 dirty-tile heatmap, CORS/SRI inspector, Safe Reader Mode, multi-tab shell, and zero-cap PDF.
 - **[AlienOS Web Microkernel](https://yariv.github.io/alien/os/)** ([source](examples/alien_os/README.md)): Zero-import Wasm32 capability microkernel (`538 KiB`) with live processes, capabilities, IPC, VFS, and interactive shell running 100% client-side.
 - **[AlienTouch Direct-Wasm32 Showcase](https://yariv.github.io/alien/touch/)** ([source](examples/touch/README.md)): Standalone Direct-Wasm32-AOT interactive apps (`counter`, `pulse_feed`, `studio`) compiled directly to compact `.wasm` binaries in the browser.
 
@@ -923,26 +923,26 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 ## 8. Browser (AlienBrowser)
 
 **AlienBrowser (`lib/browser/`)** is an early-stage, pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser platform aiming to become the world's fastest, most secure browser.
-It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (`touch_bridge.aln`), and zero-server `wasm32-web` embedding, with **39** core browser modules compiling under `--caps none` (**38** under `--caps none --strict-types`, plus `os_browser.aln` over `os_ref`) with zero `!dyn` closures and zero ambient authority.
+It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (`touch_bridge.aln`), and zero-server `wasm32-web` embedding, with **40** core browser modules compiling under `--caps none` (**39** under `--caps none --strict-types`, plus `os_browser.aln` over `os_ref`) with zero `!dyn` closures and zero ambient authority.
 
 - **Paint, isolation, cold load & live patches ([full benchmarks](bench/browser/README.md)):**
-  - **168 us** full-fidelity 200-card 720p paint (**5,952 FPS**, **1.36x** C11 `-O3`, **1.73x** Rust `-O3`, **10.0x** Node V8) and **13 us** dirty-tile (**2.23x-16.2x** faster).
-  - **33 us** 20-domain tab recycle (**3.64x-15.9x** faster than Bun, C `fork`, Rust, and Node) and **155 ns** sandboxed `AMLV1` updates (**1.87x** V8, **2.01x** JSC).
-  - **354 us** `.amlb` v2 cold 720p frame (**3.32x** faster load, **12.4x** faster parse than HTML5+CSS4) and **6 us** `30 B` `AMLP1` patch (**19 us** E2E).
-- **Multi-tab shell, partitioned storage & `AMLP1` live patches:**
+  - **153 us** full-fidelity 200-card 720p paint (**6,536 FPS**, **1.73x** C11 `-O3`, **1.93x** Rust `-O3`, **8.69x** Bun JSC, **10.7x** Node V8) and **11 us** dirty-tile (**90,909 FPS**, **3.18x-18.5x** full fidelity, beating flat C11/Rust too).
+  - **35 us** 20-domain tab recycle (**3.49x-14.6x** faster than Bun, C `fork`, Rust, and Node); **152 ns** `AMLV1` & **225 ns** compiled Legacy JS `JBC` (**both beat** Node V8 `276 ns` & Bun JSC `477 ns`).
+  - **349 us** `.amlb` v2 cold 720p frame (**3.38x** faster load, **12.4x** faster parse than HTML5+CSS4) and **10 us** `30 B` `AMLP1` patch (**21 us** E2E).
+- **Multi-tab shell, partitioned storage, CORS/SRI & `AMLP1` live patches:**
   - **Multi-tab shell (`browser_shell.aln`):** Pure 8-slot AlienOS pool with monotonic generation counters (`DRAIN_SLOT` on close/crash/cross-origin nav).
-  - **Browser chrome:** Hard-clipped omnibox anti-spoofing, A11y focus, Find-in-Page, toggleable Reader Mode, CSP3, and `DownloadLedger`.
+  - **Browser chrome & web security (`cors.aln`, `csp.aln`):** Hard-clipped omnibox anti-spoofing, Fetch CORS/preflight, CORP, W3C SRI `sha256`, CSP3, A11y focus, Find-in-Page, toggleable Reader Mode, and `DownloadLedger`.
   - **Partitioned storage (`storage.aln`):** `(top-site, frame-origin)` KV (`CAP_STORAGE`, PSL quotas), URL-checked bookmarks/history, `ALST1` VFS snapshots.
   - **Live patches (`aml_patch.aln`):** `30 B` CRC-32 `AMLP1` binary DOM/state diffs over WS/H3/SSE with capability non-escalation and whole-tree CSP3.
-- **AML-native & bounded Legacy Web:**
+- **AML-native (`.amlb` v2), TrueType/Unicode & bounded Legacy Web:**
   - **Dual document tiers:** S-expression `.aml`, fused `.amlb` v2 (`5.7 KB` raw), and fail-closed HTML5 + CSS4 (`flex-wrap`, `sticky`, `@media`, safe forms).
-  - **Unicode 16.0.0 text (`text_engine.aln`):** UAX #14 line breaking, UAX #29 grapheme caret/word selection, and UAX #9 BiDi runs.
-  - **Compiled Legacy JS (`js_compile.aln`, `js_vm.aln`):** Fuel-metered `JBC` with `OP-LOOP-ADD1` loop fusion, bounded Arrays, and `CAP_STORAGE` `localStorage`.
-  - **Zero-overdraw paint & net:** Band compositor (`paint_band.aln`), culled `DisplayList` + `TileGrid`, live H2/H3 QUIC/WS, and `web.aml` dual-serve.
+  - **Typography, Unicode 16.0.0 & codecs (`glyph_atlas.aln`, `text_engine.aln`, `decode.aln`):** UTF-8 TrueType AA glyph atlas, UAX #14/#29/#9 BiDi text, PNG/JPEG/GIF/WebP/SVG/PDF, and decompression-bomb-safe `zstd`/`gzip`/`deflate`.
+  - **Compiled Legacy JS (`js_compile.aln`, `js_vm.aln`):** Fuel-metered `JBC` with Lean-verified O(1) `OP-LOOP-ADD1` closed-form fusion (beating Node V8 & Bun JSC), bounded Arrays, and `CAP_STORAGE` `localStorage`.
+  - **Zero-overdraw paint & net (`paint_band.aln`, `net_live.aln`):** L1 `PAT64` 2-char band compositor, culled `DisplayList` + `TileGrid`, DNS-rebind IP-pinned TLS 1.3 pooled HTTPS/H2 (`acr_http_pool`), streaming-capped H3 QUIC (`acr-h3-request-cap`), WS, and `web.aml` dual-serve.
 - **Formally verified & fuzz-hardened:**
-  - **167 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **155** in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean)).
-  - **247** security assertions, **2,000,000** fuzz trials, **20-page** offline corpus, and **14** E2E gates across H2/H3/WS, Shell/VFS, MVC, and AlienTouch.
-  - Ships **15-export** Full and **1.04 MB (`410 KB` gz)** Slim `wasm32-web` profiles ([`examples/alien_browser/`](examples/alien_browser/README.md)).
+  - **203 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **191** in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean)).
+  - **290** security assertions, **2,500,000** fuzz trials, **20-page** offline corpus, and **15** E2E gates across pinned TLS 1.3/H2/H3/WS, CORS/SRI/Zstd, Shell/VFS, MVC, and AlienTouch.
+  - Ships 3 stripped zero-import `wasm32-web` profiles: **16-export** Full (`2.45 MB`), **1.02 MB (`410 KiB` gz)** Slim, and **`555 KiB` (`218 KiB` gz)** Ultra-Slim Core ([`examples/alien_browser/`](examples/alien_browser/README.md)).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -1004,7 +1004,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 45 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 40 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, and 167 Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 41 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, CORS/SRI, pinned TLS 1.3 pool, and 203 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`, 48 modules), `io_uring` Parquet, `AlienDW-Lite` Wasm, 22 PTX kernels, 132 audited (134 public) Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [209 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).
