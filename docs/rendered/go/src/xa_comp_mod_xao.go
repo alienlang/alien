@@ -2336,7 +2336,8 @@ func xaXaoChkIfitems(xs any) any {
 																										return alOr(
 																											alAnd(xaTrxuMetaP(m), func() any { return xaTrxuValidMetaP(m) }),
 																											func() any {
-																												return (alEqual(mh, "__xa_xif_feat") && alEqual(alTail(m), []any{"t15"}))
+																												return (alEqual(mh, "__xa_xif_feat") &&
+																													(alEqual(alTail(m), []any{"t15"}) || alEqual(alTail(m), []any{"t18"})))
 																											},
 																										)
 																									},
@@ -2438,6 +2439,7 @@ func xaXaoUnpackExtforms(extforms any) any {
 	} else if (pairp(alTail(extforms)) && (alTail(alTail(extforms)) == nil)) {
 		_ok1 := xaXaoChkExtalist(alHead(extforms))
 		_ok2 := xaXaoChkIfitems(alHead(alTail(extforms)))
+		_t18 := xaTrefChkItemsT18(alHead(alTail(extforms)), nil, nil)
 		return alCons(alHead(extforms), alHead(alTail(extforms)))
 	} else {
 		panic("Malformed XAO extforms: unexpected trailing forms")

@@ -414,11 +414,7 @@ export function xaeXatAuditTopForm(f: unknown, smap: unknown): unknown {
       al_equal(hn, "def-"))) {
       return xaeXatAuditTopDef(f, smap);
     } else if (al_equal(hn, "impl")) {
-      if (pairp(tail(f))) {
-        return xaeXatAuditTopImpl(tail(tail(f)), smap);
-      } else {
-        return true;
-      }
+      return xaeT18bAuditTopImpl(tail(f), smap);
     } else if (al_equal(hn, "progn")) {
       return xaeXatAuditProgram(tail(f), smap);
     } else if (al_equal(hn, "__xa_mod_top")) {
@@ -854,8 +850,9 @@ function xaeEvalDefForm(args: unknown, lenv: unknown, genv: unknown): unknown {
     const _trm = xaeChkNotTraitMethod(fname, smap);
     const cns = al_at(hinfo, 5n);
     const wcons = al_vec_get_or(hinfo, 6n, null);
+    const _sh = xaeT18bChkHdrShorthand(head(args), al_str(fname), smap);
     const _cns = xaeValidateConstraints(cns, al_str(fname), smap);
-    const _wcns = xaeT15ValidateWhereCons(wcons, al_str(fname), al_at(hinfo, 2n), smap);
+    const _wcns = xaeT18bValidateWhereCons(wcons, al_str(fname), al_at(hinfo, 2n), al_at(hinfo, 4n), smap);
     const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
     const effset = al_at(hinfo, 4n);
     const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset, effset);
@@ -918,7 +915,8 @@ function xaeEvalDefForm(args: unknown, lenv: unknown, genv: unknown): unknown {
         effset,
         al_at(hinfo, 3n),
         (al_truthy(hasRet) ? hasRet : xaeCapsTypedParamsP(head(tail(args)))),
-        head(tail(args))
+        head(tail(args)),
+        wcons
       )
     );
     const ng0 = xaeEnvDefineGlobal(fname, clo, genv);
@@ -1647,6 +1645,10 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
     {
       return xaeEvalImpl(args, genv);
     }
+    case sym("pack-dyn"):
+    {
+      return xaeT18bEvalPackDynD(args, lenv, genv, d);
+    }
     case sym("__xae_b_tcon_chk"):
     {
       return xaeEvalTraitCheckForm(args, lenv, genv);
@@ -2008,24 +2010,27 @@ export function xaeThreadBadHeadP(hn: unknown): unknown {
                                                                     (
                                                                       al_equal(hn, "impl") ||
                                                                       (
-                                                                        al_equal(hn, "import") ||
+                                                                        al_equal(hn, "pack-dyn") ||
                                                                         (
-                                                                          al_equal(hn, "export") ||
+                                                                          al_equal(hn, "import") ||
                                                                           (
-                                                                            al_equal(hn, "setq") ||
+                                                                            al_equal(hn, "export") ||
                                                                             (
-                                                                              al_equal(hn, "defvar") ||
+                                                                              al_equal(hn, "setq") ||
                                                                               (
-                                                                                al_equal(hn, "while") ||
+                                                                                al_equal(hn, "defvar") ||
                                                                                 (
-                                                                                  al_equal(hn, "with-arena") ||
+                                                                                  al_equal(hn, "while") ||
                                                                                   (
-                                                                                    al_equal(hn, "catch-return") ||
+                                                                                    al_equal(hn, "with-arena") ||
                                                                                     (
-                                                                                      al_equal(hn, "return-val") ||
+                                                                                      al_equal(hn, "catch-return") ||
                                                                                       (
-                                                                                        al_equal(hn, "values") ||
-                                                                                        (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                        al_equal(hn, "return-val") ||
+                                                                                        (
+                                                                                          al_equal(hn, "values") ||
+                                                                                          (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                        )
                                                                                       )
                                                                                     )
                                                                                   )

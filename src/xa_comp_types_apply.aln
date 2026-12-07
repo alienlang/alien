@@ -912,6 +912,7 @@
 ;; `put`, `vec-make`, packed vectors, higher-order (`map`/`filter`/...), and `eval-bi-poly`-dispatched ops.
 (def- xa-gtyp-apcv-bi (hn args_orig arg_vals env state dyn argc)
   (let* ((hn (xa-bi-name hn))
+         (_dop (xa-trdyn-bi-opaque hn arg_vals state dyn))
          (fast-bi (xa-gtyp-apcv-fast-bi hn argc arg_vals state)))
     (cond
       ((not (eq fast-bi 'slow)) (cons fast-bi dyn))
@@ -968,7 +969,7 @@
                (t1 (nth 1 arg_vals)))
            (if (and (or (null t0) (equal t0 "str")) (or (null t1) (equal t1 "str"))) "str" 'slow))
          'slow))
-      (101 (if (and (equal argc 2) (or (equal hn "eq") (equal hn "equal"))) "bool" 'slow))
+      (101 (if (and (equal argc 2) (or (equal hn "eq") (equal hn "equal"))) (xa-trdyn-eq-chk arg_vals state "bool") 'slow))
       (102
        (cond
          ((and (equal argc 1) (equal hn "f64p")) "bool")
@@ -1169,7 +1170,7 @@
         (pairp (cdr (cdr (cdr args)))) (null (cdr (cdr (cdr (cdr args))))))
     (let ((q (nth 3 args)))
       (if (and (pairp q) (equal (car q) 'quote) (pairp (cdr q)) (pairp (nth 1 q))
-            (symbolp (car (nth 1 q))) (pairp (cdr (nth 1 q))) (stringp (nth 1 (nth 1 q))))
+            (symbolp (car (nth 1 q))) (pairp (cdr (nth 1 q))) (stringp (nth 1 (nth 1 q))) (null (xa-trdyn-mspec args)))
         (nth 1 q)
         nil))
     nil))
@@ -1196,6 +1197,7 @@
 (def xa-gtyp-eval-uniq (args env kstk state dyn)
   (cond
     ((xa-mty-marker-spec args) (xa-mty-eval (xa-mty-marker-spec args) args env kstk state dyn))
+    ((xa-trdyn-mspec args) (xa-trdyn-eval-marker args env kstk state dyn))
     ((xa-gtyp-mfld-spec args) (xa-gtyp-eval-mfld (nth 1 args) (xa-gtyp-mfld-spec args) env kstk state dyn))
     ((and (pairp (cdr args))
           (pairp (cdr (cdr args)))

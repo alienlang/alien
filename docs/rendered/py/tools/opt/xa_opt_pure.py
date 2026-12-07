@@ -596,6 +596,8 @@ def xao_collect_setq_vars_loop(stk, acc):
             hd = head(e)
             if (not symbolp(hd)):
                 return xao_collect_setq_vars_loop(xao_push_vec_or_pair(e, rem), acc)
+            elif (al_eq(hd, sym("pack-dyn")) and pairp(tail(e))):
+                return xao_collect_setq_vars_loop(xao_push_vec_or_pair(tail(tail(e)), rem), acc)
             elif (al_eq(hd, sym("setq")) and pairp(tail(e)) and symbolp(head(tail(e)))):
                 return xao_collect_setq_vars_loop(xao_push_vec_or_pair(tail(tail(e)), rem), cons(head(tail(e)), acc))
             else:
@@ -1609,7 +1611,15 @@ def xao_reserved_type_alias_name_p(s: str) -> bool:
                         else (
                             True
                             if al_equal(s, "import")
-                            else (True if al_equal(s, "type") else (True if al_equal(s, "record") else xao_t15_space_name_p(s)))
+                            else (
+                                True
+                                if al_equal(s, "type")
+                                else (
+                                    True
+                                    if al_equal(s, "record")
+                                    else (True if al_equal(s, "dyn") else (True if al_equal(s, "pack-dyn") else xao_t15_space_name_p(s)))
+                                )
+                            )
                         )
                     )
                 )
@@ -1738,6 +1748,13 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
             return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         else:
             return None
+    elif al_equal(s, "dyn"):
+        payload = xao_t18b_dyn_types(args)
+        return (
+            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(payload, sym("field"), subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
+            if (not al_eq(payload, sym("bad")))
+            else None
+        )
     elif al_truthy(xao_t15_rec_head_p(hd)):
         fts = xao_t15_rec_app_fields(expr, intarg, tpset)
         if al_eq(fts, sym("bad")):

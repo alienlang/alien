@@ -1225,6 +1225,8 @@ function xaTypEval(expr, env, kstk, state) {
       } else if (al_equal(hn, "__xa_uniq")) {
         if (al_truthy(xaMtyMarkerSpec(args))) {
           return xaTypEvalMtyMarker(args, env, kstk, state);
+        } else if (al_truthy(xaTrdynMspec(args))) {
+          return xaTypCont(0n, kstk, state);
         } else if (al_truthy(xaTypMfldHint(args, env, state))) {
           return xaTypCont(xaTypMfldHint(args, env, state), kstk, state);
         } else if (al_truthy(xaTypMfldCall(args, env))) {
@@ -2508,6 +2510,8 @@ function xaTypChkLoop(stk, state) {
                   } else {
                     return xaTypChkLoop(rem, state);
                   }
+                } else if (al_truthy(xaTrdynMspec(args))) {
+                  return xaTypChkLoop(rem, state);
                 } else if ((!(xaGtypMfldSpec(args) === null))) {
                   if (al_truthy(xaTypChkRet(expr, env, exp, state))) {
                     return xaTypChkLoop(rem, state);

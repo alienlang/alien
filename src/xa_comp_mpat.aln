@@ -469,6 +469,9 @@
 (def xa-mpat-tt-eval (rt v stbl gid kstk)
   (cond
     ((null rt) (xa-mpat-tt-cont (list '__xa_b_null v) stbl gid kstk))
+    ((and (symbolp rt) (xa-trdyn-name-p (string-downcase (str rt)))) (xa-trdyn-pat-untestable (string-downcase (str rt))))
+    ((and (pairp rt) (symbolp (car rt)) (xa-trdyn-name-p (string-downcase (str (car rt)))))
+     (xa-trdyn-pat-untestable (string-downcase (str (car rt)))))
     ((symbolp rt)
      (let ((r (xa-mpat-tt-name rt v stbl gid)))
        (xa-mpat-tt-cont (car r) stbl (cdr r) kstk)))

@@ -1336,8 +1336,10 @@ def xar_sw_trait_methods(ms, lvl: int, env, stbl, kw, tpset, acc) -> str:
 # Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols).
 # local
 def xar_sw_render_trait_env(f, lvl: int, env, stbl) -> str:
-    if al_truthy(xar_t15_trait_p(f)):
-        return xar_t15_sw_render_trait(f, lvl, env, stbl)
+    if al_truthy(xar_t18b_trait_is_dyn_p(f)):
+        return xar_t18b_sw_dyn_trait(f, lvl, env, stbl)
+    elif al_truthy(xar_t15_trait_p(f)):
+        return (xar_t18b_trait_eff_comment(f, (xar_sw_indent(lvl) + "// ")) + xar_t15_sw_render_trait(f, lvl, env, stbl))
     else:
         traw, tyvar = xar_trait_hdr(f)
         kw = xar_env_kw(env)
@@ -1345,7 +1347,7 @@ def xar_sw_render_trait_env(f, lvl: int, env, stbl) -> str:
         tname = xar_sw_lookup_pascal(traw, env, stbl, kw)
         tpset = (None if al_equal(tyvar, "") else map_put({}, tyvar, "Self"))
         stbl_tp = xar_stbl_with_tpset(stbl, tpset)
-        return (pad + "protocol " + tname + " {\n" + xar_sw_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None) + pad + "}\n\n")
+        return (xar_t18b_trait_eff_comment(f, (pad + "// ")) + pad + "protocol " + tname + " {\n" + xar_sw_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None) + pad + "}\n\n")
 
 # Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses).
 # local

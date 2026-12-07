@@ -657,6 +657,8 @@ pub fn xao_collect_setq_vars_loop(stk: Val, acc: Val) -> Val {
             let hd = head(e);
             if (!symbolp(hd)) {
                 xao_collect_setq_vars_loop(xao_push_vec_or_pair(e, rem), acc)
+            } else if (al_eq(hd, sym("pack-dyn")) && pairp(tail(e))) {
+                xao_collect_setq_vars_loop(xao_push_vec_or_pair(tail(tail(e)), rem), acc)
             } else if (al_eq(hd, sym("setq")) && pairp(tail(e)) && symbolp(head(tail(e)))) {
                 xao_collect_setq_vars_loop(xao_push_vec_or_pair(tail(tail(e)), rem), cons(head(tail(e)), acc))
             } else {
@@ -1795,7 +1797,15 @@ pub fn xao_reserved_type_alias_name_p(s: String) -> bool {
                             if (s == "type") {
                                 true
                             } else {
-                                (if (s == "record") { true } else { xao_t15_space_name_p(s) })
+                                if (s == "record") {
+                                    true
+                                } else {
+                                    if (s == "dyn") {
+                                        true
+                                    } else {
+                                        (if (s == "pack-dyn") { true } else { xao_t15_space_name_p(s) })
+                                    }
+                                }
                             }
                         }
                     }
@@ -1940,6 +1950,13 @@ pub fn xao_type_expr_app_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
     } else if (s == "quote") {
         if (al_truthy(&(xao_sym_lit_type_pos_p(intarg))) && al_truthy(&(xao_sym_lit_type_p(expr)))) {
             xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
+        } else {
+            None
+        }
+    } else if (s == "dyn") {
+        let payload = xao_t18b_dyn_types(args);
+        if (!(al_eq(payload, sym("bad")))) {
+            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(payload, sym("field"), subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
         } else {
             None
         }

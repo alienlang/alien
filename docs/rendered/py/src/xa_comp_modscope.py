@@ -919,6 +919,7 @@ def xa_xao_iface_with_xme(forms0, extforms):
     )
     items = (head(extforms) if pairp(extforms) else None)
     _ok = xa_xao_chk_ifitems(items)
+    _t18 = xa_tref_chk_items_t18(items, None, None)
     ifm = xa_xif_pick_item_metas(items, None)
     return xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), al_bool((ifm is None)), True)
 

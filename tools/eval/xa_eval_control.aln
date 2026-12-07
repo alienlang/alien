@@ -576,9 +576,13 @@
          (xae-raise (cat "Type error: trait method " m " expects " (str ar) " arguments"))
          (let* ((smap (xae-genv-structs genv))
                 (trec (xae-lookup-trait tr smap)))
-           (if (and (not (null trec)) (xae-t15-mp-trait-p trec))
-             (xae-t15-disp-mp trec tr m arg-vals smap genv d)
-             (let* ((sv (nth self arg-vals))
+           (cond
+             ((and (fx= self 0) (pairp arg-vals) (xae-t18b-dyn-val-p (car arg-vals)))
+              (xae-t18b-disp-dyn (car arg-vals) tr m arg-vals smap genv d))
+             ((and (not (null trec)) (xae-t15-mp-trait-p trec))
+              (xae-t15-disp-mp trec tr m arg-vals smap genv d))
+             (t
+              (let* ((sv (nth self arg-vals))
                     (rty (xae-trait-disp-key tr m self arg-vals smap))
                     (ty (if (null rty) (xae-trait-val-tyname sv smap) rty))
                     (impl (if (null rty) nil (xae-lookup-impl tr ty smap))))
@@ -592,7 +596,7 @@
                      (xae-raise (cat "Type error: impl of trait " tr " for type " ty
                                      " defines no method " m))
                      (let ((_at (xae-trait-chk-arg-tys tr m ty arg-vals smap)))
-                       (xae-apply-tail-d fn arg-vals genv d)))))))))))
+                       (xae-apply-tail-d fn arg-vals genv d))))))))))))
     (t (xae-raise "Not callable"))))
 
 ;; Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
@@ -1023,7 +1027,7 @@
           (equal s "pid") (equal s "any") (equal s "t") (equal s "nil")
           (equal s "_") (equal s "list") (equal s "pair") (equal s "fn")
           (equal s "function") (equal s "values") (equal s "future")
-          (equal s "tuple") (equal s "?") (equal s "struct")
+          (equal s "tuple") (equal s "?") (equal s "struct") (equal s "dyn")
           (equal s "data") (equal s "type") (equal s "module") (equal s "import")))))
 
 ;; Recognizes built-in atomic type names valid bare in type positions (excluding declaration keywords and non-atomic ctors).
@@ -1155,7 +1159,7 @@
           (if (eq allow-bang t)
             (progn (xae-check-bang-type texpr) t)
             (xae-raise "Type error: uniqueness annotation ! is only allowed at top level")))
-         ((or (equal s "?") (equal s "tuple"))
+         ((or (equal s "?") (equal s "tuple") (equal s "dyn"))
           (xae-raise (cat "Type error: invalid type expression " s)))
          ((not (eq allow-bang t))
           (if (or (equal s "values") (equal s "struct") (equal s "data") (equal s "type")
@@ -1233,6 +1237,7 @@
             (if (or (not (fx= n 1)) (not (symbolp (car args))) (null (car args)))
               (xae-raise "Type error: invalid struct type specifier")
               t))
+           ((equal s "dyn") (xae-t18b-validate-dyn-bangs texpr args))
            ((or (equal s "fn") (equal s "function"))
             (if (or (and (not (fx= n 2)) (not (fx= n 3)))
                     (fx< (xae-proper-list-len-loop (car args) 0) 0))
@@ -1258,7 +1263,7 @@
 ;; Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future, pid, or).
 (def xae-builtin-type-ctor-p (s)
   (or (equal s "vec") (equal s "pvec") (equal s "list") (equal s "map") (equal s "pair")
-      (equal s "values") (equal s "fn") (equal s "function") (equal s "struct")
+      (equal s "values") (equal s "fn") (equal s "function") (equal s "struct") (equal s "dyn")
       (equal s "?") (equal s "tuple") (equal s "future") (equal s "pid") (equal s "or")))
 
 ;; Largest element count a length-indexed vector type may declare, matching the compiler's static bound.

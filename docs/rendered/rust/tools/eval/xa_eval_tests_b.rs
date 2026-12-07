@@ -56,6 +56,8 @@ pub fn xae_run_suite_by_name(nm: Val) -> Val {
         xae_test_t18()
     } else if (nm == "t18c") {
         xae_test_t18c()
+    } else if (nm == "t18b") {
+        xae_test_t18b()
     } else if (nm == "parity") {
         xae_test_parity()
     } else {
@@ -2995,7 +2997,7 @@ pub fn xae_run_all_suites(suites: XaeStrList, passed: XaeStrList, failed: XaeStr
     }
 }
 
-/// Runs all 21 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+/// Runs all 22 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_run_self_test() -> i64 {
     xae_run_all_suites(vec![
@@ -3019,6 +3021,7 @@ pub fn xae_run_self_test() -> i64 {
         "t15",
         "t18",
         "t18c",
+        "t18b",
         "parity"
     ], None, None)
 }

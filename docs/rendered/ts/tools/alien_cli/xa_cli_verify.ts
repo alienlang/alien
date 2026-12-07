@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 182 fns, 0 structs | 25 effectful]
+// [Alien pure view (ts) | 183 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -888,12 +888,23 @@ export function xacIsImplFormP(f: unknown): boolean {
   );
 }
 
-/**
- * Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
- * parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
- * `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
- * `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
- */
+/** Ignore symbol and grouped effect arguments when counting value type targets in an impl application. */
+// local
+function xacImplHasTypeTargetP(args: unknown): boolean {
+  return (
+    pairp(args)
+      ? (
+        ((head(args) === null) ||
+          al_truthy(xacFnEffSymP(head(args), true)) ||
+          (pairp(head(args)) && al_truthy(xacFnEffListP(head(args)))))
+          ? xacImplHasTypeTargetP(tail(args))
+          : true
+      )
+      : null
+  );
+}
+
+/** Require a value target in a proper trait application, ignoring its trailing effects. */
 export function xacImplConstrainedP(f: unknown): boolean {
   return (
     al_truthy(xacIsImplFormP(f))
@@ -910,15 +921,19 @@ export function xacImplConstrainedP(f: unknown): boolean {
                         ? (
                           (!(head(y) === null))
                             ? (
-                              (xacProperListLenLoop(y, 0n) >= 1n)
-                                ? (() => {
-                                  const h = stringDowncase(al_str(head(y)));
-                                  return al_bool((!(al_equal(h, "def") ||
-                                    al_equal(h, "defun") ||
-                                    al_equal(h, "def-") ||
-                                    al_equal(h, "defun-local") ||
-                                    ((al_len(h) > 0n) && (al_at(h, 0n) === 58n)))));
-                                })()
+                              (xacProperListLenLoop(y, 0n) >= 2n)
+                                ? (
+                                  al_truthy(xacImplHasTypeTargetP(tail(y)))
+                                    ? (() => {
+                                      const h = stringDowncase(al_str(head(y)));
+                                      return al_bool((!(al_equal(h, "def") ||
+                                        al_equal(h, "defun") ||
+                                        al_equal(h, "def-") ||
+                                        al_equal(h, "defun-local") ||
+                                        ((al_len(h) > 0n) && (al_at(h, 0n) === 58n)))));
+                                    })()
+                                    : null
+                                )
                                 : null
                             )
                             : null

@@ -1092,29 +1092,32 @@ xa_fncap_eff_tracked_p(E, Bnd, Stypes, Depth) ->
                 true -> nil;
                 false -> case (not al_null(xa_sb_has_p(al_str(al_car(E)), Bnd))) of
                     true -> nil;
-                    false -> case ((al_str(al_car(E)) =:= "__xa_uniq") andalso al_pairp(al_cdr(al_cdr(E)))) of
-                        true -> Spec = xa_gtyp_mfld_spec(al_cdr(E)),
-                        case case (not (Spec =:= nil orelse Spec =:= [])) of
-                            true ->
-                                case al_null(xa_sb_has_p(al_str(al_car(Spec)), Bnd)) of
-                                    true ->
-                                        xa_fncap_fn_ret_evars_p(al_str(al_car(Spec)), Stypes);
-                                    false -> nil
-                                end;
-                            false -> nil
-                        end of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                xa_fncap_eff_tracked_p(al_nth(2, E), Bnd, Stypes, (Depth + 1))
-                        end;
-                        false -> Hn = string:lowercase(al_str(al_car(E))),
-                        case al_truthy(xa_fncap_fn_ret_evars_p(Hn, Stypes)) of
-                            true -> true;
-                            false -> case (xa_bi_name(Hn) =:= "nth") of
-                                true -> xa_fncap_eff_tracked_p(xa_nth_safe(2, E), Bnd, Stypes, (Depth + 1));
-                                false -> case al_truthy(xa_fncap_proj_bi_p(xa_bi_name(Hn))) of
-                                    true -> xa_fncap_eff_tracked_p(al_nth(1, E), Bnd, Stypes, (Depth + 1));
-                                    false -> nil
+                    false -> case al_truthy(xa_trdyn_dynm_callee_p(E)) of
+                        true -> true;
+                        false -> case ((al_str(al_car(E)) =:= "__xa_uniq") andalso al_pairp(al_cdr(al_cdr(E)))) of
+                            true -> Spec = xa_gtyp_mfld_spec(al_cdr(E)),
+                            case case (not (Spec =:= nil orelse Spec =:= [])) of
+                                true ->
+                                    case al_null(xa_sb_has_p(al_str(al_car(Spec)), Bnd)) of
+                                        true ->
+                                            xa_fncap_fn_ret_evars_p(al_str(al_car(Spec)), Stypes);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_fncap_eff_tracked_p(al_nth(2, E), Bnd, Stypes, (Depth + 1))
+                            end;
+                            false -> Hn = string:lowercase(al_str(al_car(E))),
+                            case al_truthy(xa_fncap_fn_ret_evars_p(Hn, Stypes)) of
+                                true -> true;
+                                false -> case (xa_bi_name(Hn) =:= "nth") of
+                                    true -> xa_fncap_eff_tracked_p(xa_nth_safe(2, E), Bnd, Stypes, (Depth + 1));
+                                    false -> case al_truthy(xa_fncap_proj_bi_p(xa_bi_name(Hn))) of
+                                        true -> xa_fncap_eff_tracked_p(al_nth(1, E), Bnd, Stypes, (Depth + 1));
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -1165,7 +1168,7 @@ xa_fncap_eff_tracked_ctx_p(Rhs, Bnd, Effctx) ->
     case ((not (Idx =:= nil orelse Idx =:= [])) andalso
         al_null(al_at(Idx, 3)) andalso
         al_null(xa_sb_has_p(" ?has_eff_bnd", Bnd))) of
-        true -> nil;
+        true -> xa_trdyn_dynm_callee_p(Rhs);
         false -> xa_fncap_eff_tracked_p(Rhs, Bnd, al_nth(0, Effctx), 0)
     end.
 
@@ -3005,7 +3008,7 @@ xa_fncap_scan_exprs(Exprs, Bnd0, Funs, Globs, Effctx) ->
     St0 = xa_fncap_scan_loop(xa_fncap_push_body(Bnd0, Exprs, Effctx), Funs, xa_fncap_st_new(0), Effctx),
     case (al_null(al_nth(6, St0)) andalso al_null(al_nth(8, St0)) andalso al_null(al_nth(11, St0))) of
         true ->
-            Prop0 = xa_fncap_union_caps(al_nth(5, St0), al_nth(2, St0)),
+            Prop0 = xa_fncap_union_caps(xa_trdyn_drop_thunks(al_nth(5, St0), nil), al_nth(2, St0)),
             OwnInd = xa_fncap_ind_join(
                 al_nth(3, St0),
                 case al_truthy(xa_fncap_has_unknown_ext_p(Prop0, Funs, Globs)) of
@@ -3054,8 +3057,11 @@ xa_fncap_scan_exprs(Exprs, Bnd0, Funs, Globs, Effctx) ->
             AllEscfns = xa_fncap_union_caps(al_nth(6, Tr), al_nth(5, St0)),
             AllEscbis = xa_fncap_union_caps(al_nth(7, Tr), al_nth(9, St0)),
             Prop0_1 = xa_fncap_union_caps(
-                al_nth(3, Er),
-                xa_fncap_union_caps(al_nth(2, Er), xa_fncap_union_caps(AllEscfns, al_nth(2, St0)))
+                xa_trdyn_drop_thunks(al_nth(3, Er), nil),
+                xa_fncap_union_caps(
+                    al_nth(2, Er),
+                    xa_fncap_union_caps(xa_trdyn_drop_thunks(AllEscfns, nil), al_nth(2, St0))
+                )
             ),
             OwnInd_1 = xa_fncap_ind_join(
                 al_nth(3, St0),
@@ -3672,7 +3678,7 @@ xa_fncap_targ_mask_work(Stk, Info, Globs, Stypes, Acc) ->
                         true -> xa_fncap_targ_mask_work(Rem, Info, Globs, Stypes, (Acc bor al_nth(1, Aval)));
                         false -> case (Kind =:= lamrec) of
                             true -> M1 = xa_fncap_merge_deps(al_nth(3, Aval), Info, Globs, al_nth(0, Aval)),
-                            M2 = xa_fncap_merge_deps(al_nth(4, Aval), Info, Globs, M1),
+                            M2 = xa_fncap_merge_deps(xa_trdyn_drop_thunks(al_nth(4, Aval), nil), Info, Globs, M1),
                             Nrem = xa_append_fast(al_nth(9, Aval), Rem),
                             xa_fncap_targ_mask_work(Nrem, Info, Globs, Stypes, (Acc bor M2));
                             false -> xa_fncap_targ_mask_work(Rem, Info, Globs, Stypes, Acc)
@@ -4074,7 +4080,9 @@ xa_fncap_targs_has_poly_or_unk_p(Stk, Funs, Info, Globs) ->
     end.
 
 %% Decides whether a lambda record can perform or escape any side effect (directly or via callees,
-%% polymorphic effect vars, nested typed-effect calls, or nested escapes).
+%% polymorphic effect vars, nested typed-effect calls, or nested escapes). A dyn pack's thunks do not make the
+%% lambda effectful (packing is a pure allocation), though an effectful one still marks the module's escape flag
+%% in `xa-fncap-check-elams`.
 xa_fncap_lam_eff_p(Lam, Funs, Info, Globs, Fncaps, Stypes) ->
     case (not (al_nth(0, Lam) =:= 0)) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -4097,7 +4105,7 @@ xa_fncap_lam_eff_p(Lam, Funs, Info, Globs, Fncaps, Stypes) ->
                                                     case xa_fncap_any_dep_eff_p(al_nth(3, Lam), Funs, Info, Globs, true, Fncaps) of
                                                         AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                         _ ->
-                                                            case xa_fncap_any_dep_eff_p(al_nth(4, Lam), Funs, Info, Globs, true, Fncaps) of
+                                                            case xa_fncap_any_dep_eff_p(xa_trdyn_drop_thunks(al_nth(4, Lam), nil), Funs, Info, Globs, true, Fncaps) of
                                                                 AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                 _ ->
                                                                     xa_fncap_any_dep_eff_p(al_nth(5, Lam), Funs, Info, Globs, true, Fncaps)
@@ -4150,7 +4158,9 @@ xa_fncap_check_escfns(Fn, Hasdyn, Istop, Escfns, Funs, Info, Globs, HasEe) ->
             case ((not (xa_fncap_fn_mask(Efn, Info, Globs) =:= 0)) orelse
                 al_truthy(xa_fncap_unknown_ext_p(Efn, Funs, Info, Globs))) of
                 true ->
-                    case ((Istop =:= nil orelse Istop =:= []) andalso (Hasdyn =:= nil orelse Hasdyn =:= [])) of
+                    case ((Istop =:= nil orelse Istop =:= []) andalso
+                        (Hasdyn =:= nil orelse Hasdyn =:= []) andalso
+                        al_null(xa_trdyn_thunk_fn_p(Efn))) of
                         true -> error(("Capability error in " ++ (Fn ++ (": effectful function " ++ (Efn ++ " cannot escape as first-class value without !dyn")))));
                         false -> xa_fncap_check_escfns(Fn, Hasdyn, Istop, al_cdr(Escfns), Funs, Info, Globs, true)
                     end;
@@ -4167,7 +4177,29 @@ xa_fncap_check_elams(Fn, Hasdyn, Istop, Elams, Funs, Info, Globs, Fncaps, Stypes
                 true -> error(("Capability error in " ++ (Fn ++ ": effectful closure cannot escape as first-class value without !dyn")));
                 false -> xa_fncap_check_elams(Fn, Hasdyn, Istop, al_cdr(Elams), Funs, Info, Globs, Fncaps, Stypes, true)
             end;
-            false -> xa_fncap_check_elams(Fn, Hasdyn, Istop, al_cdr(Elams), Funs, Info, Globs, Fncaps, Stypes, HasEe)
+            false -> xa_fncap_check_elams(
+                Fn,
+                Hasdyn,
+                Istop,
+                al_cdr(Elams),
+                Funs,
+                Info,
+                Globs,
+                Fncaps,
+                Stypes,
+                case HasEe of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xa_fncap_any_dep_eff_p(
+                            xa_trdyn_keep_thunks(al_nth(4, al_car(Elams)), nil),
+                            Funs,
+                            Info,
+                            Globs,
+                            true,
+                            Fncaps
+                        )
+                end
+            )
         end
     end.
 

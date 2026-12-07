@@ -301,6 +301,7 @@ func xaUmacReservedP(hn any) any {
 		alEqual(hn, "t") ||
 		alEqual(hn, "quote") ||
 		alEqual(hn, "quasiquote") ||
+		alEqual(hn, "pack-dyn") ||
 		alEqual(hn, "unquote") ||
 		alEqual(hn, "unquote-splicing") ||
 		alEqual(hn, "if") ||

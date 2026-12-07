@@ -456,7 +456,7 @@ func xafEmitTraitHdrRest(src string, items [][]any, col int64, curCol int64, acc
 		needNl := ((curCol < 0) || (!(tr == nil)))
 		icol := func() any { if alTruthy(needNl) { return alWrap((col + 2)) }; return alWrap((curCol + 1)) }()
 		pfx := func() any { if alTruthy(needNl) { return alCat("\n", xafEmitTriv(tr, icol, nil), xafSpaces(icol)) }; return " " }()
-		bs := xafEmitItemBody(src, it, icol)
+		bs := xafT18bEmitTraitHdrItem(src, it, icol)
 		nextCol := func() any { if ((alLen(eol) > 0) || alTruthy(xafHasNl(bs))) { return -1 }; return alWrap((icol + alLen(bs))) }()
 		return xafEmitTraitHdrRest(src, alTail(items), col, nextCol, alCons(alCat(pfx, bs), acc))
 	}
@@ -470,7 +470,7 @@ func xafEmitTraitImpl(src any, hn any, args any, hdS any, trail any, col any) an
 	hdrS := func() any {
 		if (xafItemTriv(a0) == nil) {
 			a0Col := (col + alLen(hn) + 2)
-			a0S := xafEmitItemBody(src, a0, a0Col)
+			a0S := xafT18bEmitTraitHdrItem(src, a0, a0Col)
 			endCol := func() any { if ((alLen(xafItemEol(a0)) > 0) || alTruthy(xafHasNl(a0S))) { return -1 }; return alWrap((a0Col + alLen(a0S))) }()
 			return alCat(" ", a0S, xafEmitTraitHdrRest(src, alTail(hdr), col, endCol, nil))
 		} else {

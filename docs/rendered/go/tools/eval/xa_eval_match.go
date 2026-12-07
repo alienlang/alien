@@ -1849,6 +1849,12 @@ func xaeSmvWalk(e any, ctx any) any {
 			hn := stringDowncase(alStr(alHead(e)))
 			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 				return true
+			} else if alEqual(hn, "pack-dyn") {
+				if (pairp(args) && pairp(alTail(args))) {
+					return xaeSmvWalk(alHead(alTail(args)), ctx)
+				} else {
+					return true
+				}
 			} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
 				if pairp(args) {
 					xaeSmvWalkBnds(alHead(args), ctx)
@@ -2888,6 +2894,7 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	} else {
 		_ = true
 	}
+	xaeT18bAuditProgram(expandedT15, smap2)
 	return v, ng
 }
 

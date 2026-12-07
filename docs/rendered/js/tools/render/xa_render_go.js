@@ -1147,6 +1147,8 @@ function xarGoRenderTypeTp(ty0, kw, env, stbl, tpset) {
     );
   } else if (al_truthy(xarT15RecordP(ty))) {
     return xarT15RenderRecord(ty, "go", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT18bDynTypeP(ty))) {
+    return xarT18bRenderDynType(ty, "go", kw, env, stbl, effTp);
   } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
     return xarT15GoProjType(ty, kw, env, stbl, effTp);
   } else if (symbolp(ty)) {
@@ -1998,7 +2000,7 @@ function xarGoRenderBuiltinExpr(expr, env, stbl) {
   const args = tail(expr);
   const hn = al_str(hd);
   const n = xarProperListLen(args);
-  return xarCgeMCond(hn, n, xarGoMCall(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xarT15GoRenderCall(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xarT15GoRenderGeneric(args, env, stbl)), (
+  return xarCgeMCond(hn, n, xarGoMCall(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xarT15GoRenderCall(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xarT15GoRenderGeneric(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_pack"))(xarT18bGoDynPack(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_call"))(xarT18bGoDynCall(args, env, stbl)), (
     al_bool((!al_truthy(xarGoSpecialHeadP(hn)))) &&
     al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))
   )(xarGoRenderUserCall(hn, args, env, stbl)), (al_equal(hn, "quote"))((pairp(args) ? xarGoRenderQuote(head(args)) : "nil")), (al_equal(hn, "quasiquote"))((pairp(args) ? ("alQuasiquote(" + xarGoRenderQq(head(args), env, stbl, 1n) + ")") : "nil")), "alUnquote"(1n, "unquote"), "alUnquoteSplice"(1n, "unquote-splicing"), (al_equal(hn, "->>"))(xarGoRenderExpr(xarDesugarThread(args, env), env, stbl)), (al_equal(hn, "__xa_vec_lit"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (xarStrEq2(hn, "and", "or"))(xarGoRenderAndor(hn, args, env, stbl)), "alEq"(2n, "eq"), "alEqual"(2n, "equal"), (al_truthy(xarStrEq2(hn, "/", "fx/")) ? al_bool((n >= 2n)) : null)(
@@ -2078,7 +2080,19 @@ function xarGoRenderBuiltinExpr(expr, env, stbl) {
         return ("alTail(" + xarGoRenderExpr(head(args), env, stbl) + ")");
       }
     })()
-  ), "alHead(alTail("("))")(1n, "cadr"), "alTail(alTail("("))")(1n, "cddr"), (al_equal(hn, "list") && al_bool((n === 0n)))("nil"), (xarStrEq2(hn, "list", "vec"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (al_equal(hn, "make-map") && al_bool((n === 0n)))("map[any]any{}"), (al_equal(hn, "map"))(xarGoRenderMapExpr(args, env, stbl)), (al_equal(hn, "funcall") && al_bool((n >= 1n)))(
+  ), "alHead(alTail("("))")(1n, "cadr"), "alTail(alTail("("))")(1n, "cddr"), (al_equal(hn, "list") && al_bool((n === 0n)))("nil"), (xarStrEq2(hn, "list", "vec"))(
+    (() => {
+      const de = xarT18bGoDynListElem(args, env, stbl);
+      return xarFmtDelim(
+        ("[]" + ((de === null) ? "any" : de) + "{"),
+        "}",
+        xarGoRenderExprList(args, env, stbl, null),
+        "\t",
+        true,
+        96n
+      );
+    })()
+  ), (al_equal(hn, "make-map") && al_bool((n === 0n)))("map[any]any{}"), (al_equal(hn, "map"))(xarGoRenderMapExpr(args, env, stbl)), (al_equal(hn, "funcall") && al_bool((n >= 1n)))(
     (() => {
       const f = xarGoWrapRecv(xarGoRenderExpr(head(args), env, stbl));
       const restVals = xarGoRenderExprList(tail(args), env, stbl, null);

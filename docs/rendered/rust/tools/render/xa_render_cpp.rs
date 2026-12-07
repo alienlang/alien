@@ -1019,6 +1019,8 @@ pub fn xar_cpp_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val
         )
     } else if al_truthy(&(xar_t15_record_p(ty))) {
         xar_t15_render_record(ty, "cpp", kw, env, stbl, eff_tp)
+    } else if al_truthy(&(xar_t18b_dyn_type_p(ty))) {
+        xar_t18b_render_dyn_type(ty, "cpp", kw, env, stbl, eff_tp)
     } else if al_truthy(&(owner)) {
         xar_cpp_render_projection(ty, owner, kw, env, stbl, eff_tp)
     } else if symbolp(ty) {
@@ -1582,7 +1584,7 @@ pub fn xar_cpp_impl_protos(ds: Val, env: Val, stbl: Val, acc: XarStrlist) -> Str
 /// plain overloads, so the concept states exactly the call expressions a conforming type must support.
 pub fn xar_cpp_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
     if al_truthy(&(xar_t15_trait_p(f))) {
-        xar_t15_cpp_render_trait(f, env, stbl)
+        concat(xar_t18b_trait_eff_comment(f, "// "), xar_t15_cpp_render_trait(f, env, stbl), xar_t18b_cpp_dyn_companion(f, env, stbl))
     } else {
         let (traw, tyvar) = xar_trait_hdr(f);
         let kw = xar_env_kw(env);
@@ -1608,7 +1610,7 @@ pub fn xar_cpp_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
         } else {
             concat(string_join(sups, " && "), (if (reqs.len() == 0) { "" } else { " && " }))
         };
-        concat((if (protos.len() == 0) { "" } else { concat(protos, "\n") }), "// ", xar_cpp_sanitize_comment(xar_trait_note(cname), None), "\n", if sups.is_none() {
+        concat((if (protos.len() == 0) { "" } else { concat(protos, "\n") }), "// ", xar_cpp_sanitize_comment(xar_trait_note(cname), None), "\n", xar_t18b_trait_eff_comment(f, "// "), if sups.is_none() {
             ""
         } else {
             concat("// Supertraits: every ", cname, " type also satisfies ", string_join(sups, ", "), ".\n")
@@ -1616,7 +1618,7 @@ pub fn xar_cpp_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
             ""
         } else {
             concat("// Default methods ", string_join(xar_trait_default_lows(f), ", "), ": an impl omitting one forwards to its shared constrained template.\n\n")
-        })
+        }, xar_t18b_cpp_dyn_companion(f, env, stbl))
     }
 }
 
@@ -3458,16 +3460,35 @@ fn xar_cpp_render_compound_call(expr: Val, hn: String, args: Val, n: i64, env: V
         "al_tail(al_head("("))")(1, "cdar"),
         "al_head(al_tail(al_tail("(")))")(1, "caddr"),
         ((hn == "list") && (n == 0))("nullptr"),
-        (hn == "list")(xar_fmt_delim("al_list(", ")", xar_cpp_render_expr_list(args, env, stbl, None), "  ", None, 88)),
+        (hn == "list")(
+            {
+                let de = xar_t18b_cpp_dyn_list_elem(args, env, stbl);
+                if (!de.is_none()) {
+                    xar_fmt_delim(
+                        concat("std::vector<", de, ">{"),
+                        "}",
+                        xar_cpp_render_expr_list(args, env, stbl, None),
+                        "  ",
+                        true,
+                        88
+                    )
+                } else {
+                    xar_fmt_delim("al_list(", ")", xar_cpp_render_expr_list(args, env, stbl, None), "  ", None, 88)
+                }
+            }
+        ),
         ((hn == "vec") || (hn == "pvec"))(
-            xar_fmt_delim(
-                "std::vector<AlVal>{",
-                "}",
-                xar_cpp_render_expr_list(args, env, stbl, None),
-                "  ",
-                true,
-                88
-            )
+            {
+                let de = xar_t18b_cpp_dyn_list_elem(args, env, stbl);
+                xar_fmt_delim(
+                    concat("std::vector<", (if de.is_none() { "AlVal" } else { de }), ">{"),
+                    "}",
+                    xar_cpp_render_expr_list(args, env, stbl, None),
+                    "  ",
+                    true,
+                    88
+                )
+            }
         ),
         ((hn == "make-map") && (n == 0))("AlMap{}"),
         (hn == "map")(xar_cpp_render_map_expr(args, env, stbl)),
@@ -3597,6 +3618,8 @@ pub fn xar_cpp_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
         n,
         xar_cpp_m_call(args, env, stbl),
         (hn == "__xar_t15_call")(xar_t15_cpp_render_call(args, env, stbl)),
+        (hn == "__xar_t18b_dyn_pack")(xar_t18b_cpp_dyn_pack(args, env, stbl)),
+        (hn == "__xar_t18b_dyn_call")(xar_t18b_cpp_dyn_call(args, env, stbl)),
         ((!al_truthy(&(xar_cpp_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_cpp_render_user_call(hn, args, env, stbl)),
         (hn == "quote")((if pairp(args) { xar_cpp_render_quote(head(args)) } else { "nullptr" })),
         (hn == "quasiquote")(

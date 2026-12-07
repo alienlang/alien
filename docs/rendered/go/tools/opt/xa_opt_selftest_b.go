@@ -7218,6 +7218,7 @@ func xaoRunSelfTestIn(tmpDir any) any {
 		xaoStTestT12(laws, tmpDir),
 		xaoStTestT15(laws),
 		xaoStTestT18(laws),
+		xaoStTestT18b(laws),
 		xaoStFinishLeanChain(chain, certs),
 	)
 	ms := xaoFormatMs((sysTimeNs() - t0))

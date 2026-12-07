@@ -263,7 +263,7 @@ xan_st_t15_traits_records() ->
             end;
         false -> nil
     end,
-    xan_st_report(
+    Ok15 = xan_st_report(
         "t15-traits-records",
         Ok,
         case (not al_truthy(al_car(Gr))) of
@@ -282,7 +282,8 @@ xan_st_t15_traits_records() ->
                 end
             end
         end
-    ).
+    ),
+    case al_truthy(Ok15) of true -> xan_st_t18b_eff_traits_dyn(); false -> nil end.
 
 %% Alien semantics helpers
 

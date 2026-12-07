@@ -822,9 +822,10 @@
 ;; among that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`). A structured
 ;; receiver with no impl of its own shape goes to the parameterized impl of its constructor.
 (def xa-tr-rw-method (hn args tys tps ctx st)
-  (if (xa-trmp-mp-trec-p (xa-trmp-trec (cdr (xa-avl-get (cat "m:" hn) ctx)) ctx))
-    (xa-trmp-rw-method hn args tys tps ctx st)
-    (xa-tr-rw-method-1 hn args tys tps ctx st)))
+  (cond
+    ((xa-trdyn-recv-p tys) (xa-trdyn-rw-call hn args tys ctx st))
+    ((xa-trmp-mp-trec-p (xa-trmp-trec (cdr (xa-avl-get (cat "m:" hn) ctx)) ctx)) (xa-trmp-rw-method hn args tys tps ctx st))
+    (t (xa-tr-rw-method-1 hn args tys tps ctx st))))
 
 ;; The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
 (def xa-tr-rw-method-1 (hn args tys tps ctx st)
@@ -1140,7 +1141,9 @@
     ((xa-str-in hn "progn" "with-arena" "catch-return")
      (let ((r (xa-tr-rw-body args env tps ctx st nil)))
        (list (cons hd (nth 0 r)) (nth 1 r) (nth 2 r))))
+    ((and (equal hn "__xa_uniq") (xa-trdyn-mspec args)) (xa-trdyn-rw-marker hd args st))
     ((equal hn "__xa_uniq") (xa-tr-rw-uniq hd args env tps ctx st))
+    ((and (equal hn "pack-dyn") (xa-trdyn-pack-form-p (cons hd args))) (xa-trdyn-rw-pack args env tps ctx st))
     (t (xa-tr-rw-call hn e env tps ctx st))))
 
 ;; Receiver type of an integer literal during trait dispatch, matching `xa-typ-int-lit-type` exactly: a 61-bit
@@ -1255,14 +1258,17 @@
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
          (ret (if (nth 0 sig) (nth 1 sig) nil))
          (_c (xa-tr-chk-cparams cps0 fname ctx))
-         (gc (if (xa-tr-bimpl-name-p fname) (list cps0 nil nil) (xa-trmp-generic-cons hdr fname alltp cps0 (nth 2 f) ret ctx)))
+         (_sh (xa-tref-chk-shorthand cps0 fname ctx))
+         (gc (if (and (xa-tr-bimpl-name-p fname) (null (and (pairp hdr) (xa-trmp-split-where (cdr hdr)))))
+               (list cps0 nil nil)
+               (xa-trmp-generic-cons hdr fname alltp cps0 (nth 2 f) ret ctx)))
          (cps1 (car gc)))
     (if (and (null cps1) (null (xa-tr-bimpl-name-p fname)))
       (xa-avl-put (cat "f:" fname)
         (list (nth 2 f) (if (xa-tr-ty-open-p ret tpset) nil ret) tpset ret) ctx)
       (xa-avl-put (cat "g:" fname)
         (list (car f) hdr (nth 2 f) (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig)
-          (xa-tr-cps-with-supers cps1 ctx nil) tpset alltp eps (nth 1 gc) (nth 2 gc))
+          (xa-tr-cps-with-supers cps1 ctx nil) tpset alltp eps (nth 1 gc) (nth 2 gc) (xa-tref-hdr-econs hdr eps fname ctx))
         ctx))))
 
 ;; Collects every definition signature of the expanded program before monomorphization runs, reading a definition
@@ -1441,16 +1447,18 @@
          (benv (xa-nth-safe 4 it))
          (tyenv (xa-trmp-spec-env (if (null benv) (xa-tr-bind-cps cps (nth 2 it) nil) benv) ctx))
          (rest (if (null benv) (xa-tr-free-tps (nth 10 g) cps nil) nil))
-         (hps (xa-append-fast (xa-tr-syms rest nil) (xa-tr-eff-syms (nth 11 g) nil)))
-         (nps (xa-tr-subst-params (nth 2 g) tyenv nil))
+         (effenv (xa-tref-spec-effenv (xa-nth-safe 14 g) (xa-tref-bang-names (nth 11 g) nil) tyenv fnlow ctx))
+         (gp (xa-tref-spec-parts g effenv))
+         (hps (xa-append-fast (xa-tr-syms rest nil) (xa-tr-eff-syms (xa-tref-undet (nth 11 g) effenv nil) nil)))
+         (nps (xa-tr-subst-params (nth 0 gp) tyenv nil))
          (nhdr (if (null hps) (sym (nth 1 it)) (cons (sym (nth 1 it)) hps)))
-         (spl (if (nth 3 g) (xa-tr-split-ret (nth 4 g)) (cons nil nil)))
+         (spl (if (nth 3 g) (xa-tr-split-ret (nth 1 gp)) (cons nil nil)))
          (rty (xa-trat-subst-sub (car spl) tyenv))
-         (r (xa-tr-rw-sig-body nps (nth 7 g) (xa-tr-params-env nps nil) rty (cdr spl)
+         (r (xa-tr-rw-sig-body nps (nth 3 gp) (xa-tr-params-env nps nil) rty (cdr spl)
               (xa-trmp-spec-tps fnlow g tyenv (xa-str-list-to-avl rest nil) ctx) ctx
               (list (nth 0 st) (nth 1 st) (nth 3 it))))
          (ret (if (null (cdr spl)) rty (list rty (nth 1 r))))
-         (tail (if (nth 5 g) (cons (nth 6 g) (nth 2 r)) (nth 2 r)))
+         (tail (if (and (nth 5 g) (null (xa-tref-pure-sym-p (nth 2 gp)))) (cons (nth 2 gp) (nth 2 r)) (nth 2 r)))
          (full (if (nth 3 g) (cons '-> (cons ret tail)) tail))
          (st2 (nth 3 r)))
     (cons (cons (nth 0 g) (cons nhdr (cons (nth 0 r) full)))
@@ -1646,7 +1654,7 @@
          (r (xa-tr-rw-top forms ctx (list nil nil 0) nil))
          (d (xa-tr-drain (nth 1 r) ctx nil))
          (seen (nth 0 (cdr d)))
-         (out (xa-append-fast (nth 0 r) (car d))))
+         (out (xa-append-fast (nth 0 r) (xa-append-fast (car d) (xa-trdyn-thunk-forms seen)))))
     (xa-tr-auth-mod (if (null extra) out (xa-append-fast out (xa-tgx-chk-stubs out extra ctx))) ctx
       (xa-tr-spec-owner-ks (xa-avl-keys-stk (list seen) nil) seen nil))))
 
@@ -1793,7 +1801,7 @@
   (let* ((_pre (xa-mod-chk-privs-pre forms0))
          (need (or force (xa-tr-needs-p forms0) (xa-tr-ifm-needs-p ifm)))
          (pa (if need (xa-tr-pass-a forms0 (xa-trat-refined-seed-into forms0 (xa-tr-seed-ctx ifm nil))) nil))
-         (forms (xa-expand-type-aliases-if (if need (car pa) forms0) ifm))
+         (forms (xa-trdyn-post-alias (xa-expand-type-aliases-if (if need (car pa) forms0) ifm) (if need (cdr pa) nil)))
          (seed (xa-mac-seed-metas ifm nil nil))
          (alltp (let ((h (xa-avl-get "__all_tparams" seed))) (if (null h) nil (cdr h))))
          (st1 (xa-mac-collect-hdrs forms seed alltp))

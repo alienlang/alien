@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 154 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1132,10 +1132,30 @@ function xaModRwTypeEval(texpr, tpset, env, kstk) {
     } else {
       return xaModRwTypeCont(xaModRwSym(texpr, tpset, true, env), tpset, env, kstk);
     }
+  } else if ((pairp(texpr) &&
+    symbolp(head(texpr)) &&
+    al_equal(stringDowncase(al_str(head(texpr))), "dyn") &&
+    pairp(tail(texpr)) &&
+    (tail(tail(texpr)) === null))) {
+    return xaModRwTypeCont([head(texpr), xaModRwDynSpec(nth(1n, texpr), tpset, env)], tpset, env, kstk);
   } else if ((pairp(texpr) && al_truthy(xaProperListP(texpr)))) {
     return xaModRwTypeList(texpr, tpset, env, kstk);
   } else {
     return xaModRwTypeCont(texpr, tpset, env, kstk);
+  }
+}
+
+/**
+ * Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
+ * types (effect arguments stay as written) through the type scope.
+ */
+function xaModRwDynSpec(spec, tpset, env) {
+  if (symbolp(spec)) {
+    return xaModRwSym(spec, null, null, env);
+  } else if ((pairp(spec) && al_truthy(xaProperListP(spec)) && symbolp(head(spec)))) {
+    return cons(xaModRwSym(head(spec), null, null, env), xaModRwTypeAll(tail(spec), tpset, env, null));
+  } else {
+    return spec;
   }
 }
 
@@ -3008,6 +3028,8 @@ function xaModRwExprEval(expr, lex, env, kstk) {
         al_equal(hn, "future") ||
         al_equal(hn, "->>"))) {
         return xaModRwExprList(args, lex, env, cons([1n, [hd]], kstk));
+      } else if ((al_equal(hn, "pack-dyn") && pairp(args))) {
+        return xaModRwExprList(tail(args), lex, env, cons([1n, [hd, xaModRwDynSpec(head(args), xaNthSafe(11n, env), env)]], kstk));
       } else if (al_equal(hn, "__xa_setq")) {
         const v = xaModRwSym(head(args), lex, null, env);
         return xaModRwExprList(tail(args), lex, env, cons([1n, [hd, v]], kstk));

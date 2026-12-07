@@ -1056,7 +1056,9 @@ func xaeApplyDescOtherD(kind any, desc any, argVals any, genv any, d int64) any 
 		} else {
 			smap := xaeGenvStructs(genv)
 			trec := xaeLookupTrait(tr, smap)
-			if ((!(trec == nil)) && alTruthy(xaeT15MpTraitP(trec))) {
+			if ((self == 0) && pairp(argVals) && alTruthy(xaeT18bDynValP(alHead(argVals)))) {
+				return xaeT18bDispDyn(alHead(argVals), tr, m, argVals, smap, genv, d)
+			} else if ((!(trec == nil)) && alTruthy(xaeT15MpTraitP(trec))) {
 				return xaeT15DispMp(trec, tr, m, argVals, smap, genv, d)
 			} else {
 				sv := nth(self, argVals)
@@ -1797,6 +1799,7 @@ func xaeKnownTypeSymP(sym any) any {
 			alEqual(s, "tuple") ||
 			alEqual(s, "?") ||
 			alEqual(s, "struct") ||
+			alEqual(s, "dyn") ||
 			alEqual(s, "data") ||
 			alEqual(s, "type") ||
 			alEqual(s, "module") ||
@@ -2017,7 +2020,7 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 			} else {
 				return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level")
 			}
-		} else if (alEqual(s, "?") || alEqual(s, "tuple")) {
+		} else if (alEqual(s, "?") || alEqual(s, "tuple") || alEqual(s, "dyn")) {
 			return xaeRaise(alCat("Type error: invalid type expression ", s))
 		} else if (!(alEq(allowBang, true))) {
 			if (alEqual(s, "values") ||
@@ -2132,6 +2135,8 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 				} else {
 					return true
 				}
+			} else if alEqual(s, "dyn") {
+				return xaeT18bValidateDynBangs(texpr, args)
 			} else if (alEqual(s, "fn") || alEqual(s, "function")) {
 				if (((!(n == 2)) && (!(n == 3))) || (xaeProperListLenLoop(alHead(args), 0) < 0)) {
 					return xaeRaise(alCat("Type error: invalid ", s, " type specifier"))
@@ -2175,6 +2180,7 @@ func xaeBuiltinTypeCtorP(s any) any {
 		alEqual(s, "fn") ||
 		alEqual(s, "function") ||
 		alEqual(s, "struct") ||
+		alEqual(s, "dyn") ||
 		alEqual(s, "?") ||
 		alEqual(s, "tuple") ||
 		alEqual(s, "future") ||

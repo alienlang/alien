@@ -1667,35 +1667,38 @@ xae_mod_rw_expr(Expr, Lex, Env) ->
                                                                         al_pairp(al_cdr(Args)) andalso
                                                                         al_pairp(al_cdr(al_cdr(Args)))) of
                                                                         true -> xae_t18_mod_rw_ifmatch(Hd, Hn, Args, Lex, Env);
-                                                                        false -> case ((Hn =:= "if") orelse
-                                                                            (Hn =:= "and") orelse
-                                                                            (Hn =:= "or") orelse
-                                                                            (Hn =:= "progn") orelse
-                                                                            (Hn =:= "catch-return") orelse
-                                                                            (Hn =:= "return-val") orelse
-                                                                            (Hn =:= "values") orelse
-                                                                            (Hn =:= "with-arena") orelse
-                                                                            (Hn =:= "future") orelse
-                                                                            (Hn =:= "->>") orelse
-                                                                            (Hn =:= "let") orelse
-                                                                            (Hn =:= "let*") orelse
-                                                                            (Hn =:= "par-let") orelse
-                                                                            (Hn =:= "mv-let") orelse
-                                                                            (Hn =:= "bind") orelse
-                                                                            (Hn =:= "lambda") orelse
-                                                                            (Hn =:= "case") orelse
-                                                                            (Hn =:= "cond") orelse
-                                                                            (Hn =:= "match") orelse
-                                                                            (Hn =:= "recv-match") orelse
-                                                                            (Hn =:= "if-some") orelse
-                                                                            (Hn =:= "when-some") orelse
-                                                                            (Hn =:= "if-match") orelse
-                                                                            (Hn =:= "when-match")) of
-                                                                            true -> al_cons(Hd, xae_mod_rw_exprs(Args, Lex, Env));
-                                                                            false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar") orelse (Hn =:= "while")) of
-                                                                                true -> xae_raise(("Pure error: Alien is strictly pure; " ++ Hn ++ " is not supported"));
-                                                                                false -> Nhd = xae_mod_rw_csym(Hd, Lex, Env, xae_mfl_memq(Expr, al_at(Env, 8))),
-                                                                                al_cons(Nhd, xae_mod_rw_exprs(Args, Lex, Env))
+                                                                        false -> case (Hn =:= "pack-dyn") of
+                                                                            true -> xae_t18b_mod_rw_pack_dyn(Hd, Args, Lex, Env);
+                                                                            false -> case ((Hn =:= "if") orelse
+                                                                                (Hn =:= "and") orelse
+                                                                                (Hn =:= "or") orelse
+                                                                                (Hn =:= "progn") orelse
+                                                                                (Hn =:= "catch-return") orelse
+                                                                                (Hn =:= "return-val") orelse
+                                                                                (Hn =:= "values") orelse
+                                                                                (Hn =:= "with-arena") orelse
+                                                                                (Hn =:= "future") orelse
+                                                                                (Hn =:= "->>") orelse
+                                                                                (Hn =:= "let") orelse
+                                                                                (Hn =:= "let*") orelse
+                                                                                (Hn =:= "par-let") orelse
+                                                                                (Hn =:= "mv-let") orelse
+                                                                                (Hn =:= "bind") orelse
+                                                                                (Hn =:= "lambda") orelse
+                                                                                (Hn =:= "case") orelse
+                                                                                (Hn =:= "cond") orelse
+                                                                                (Hn =:= "match") orelse
+                                                                                (Hn =:= "recv-match") orelse
+                                                                                (Hn =:= "if-some") orelse
+                                                                                (Hn =:= "when-some") orelse
+                                                                                (Hn =:= "if-match") orelse
+                                                                                (Hn =:= "when-match")) of
+                                                                                true -> al_cons(Hd, xae_mod_rw_exprs(Args, Lex, Env));
+                                                                                false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar") orelse (Hn =:= "while")) of
+                                                                                    true -> xae_raise(("Pure error: Alien is strictly pure; " ++ Hn ++ " is not supported"));
+                                                                                    false -> Nhd = xae_mod_rw_csym(Hd, Lex, Env, xae_mfl_memq(Expr, al_at(Env, 8))),
+                                                                                    al_cons(Nhd, xae_mod_rw_exprs(Args, Lex, Env))
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1836,75 +1839,78 @@ xae_mod_type_expr_p(Expr, Typs, Aliases, Modmap, Tpset) ->
                     N = xae_proper_list_len_loop(Args, 0),
                     case al_truthy(xae_t15_record_head_p(S)) of
                         true -> true;
-                        false -> case (al_truthy(IsBang) andalso (S =:= "vec")) of
-                            true -> case (N =:= 1) of
-                                true ->
-                                    xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
-                                false -> nil
-                            end;
-                            false -> case (al_truthy(IsBang) andalso (S =:= "map")) of
-                                true -> case (N =:= 2) of
+                        false -> case (S =:= "dyn") of
+                            true -> (N =:= 1);
+                            false -> case (al_truthy(IsBang) andalso (S =:= "vec")) of
+                                true -> case (N =:= 1) of
                                     true ->
-                                        xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                        xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                     false -> nil
                                 end;
-                                false -> case al_truthy(IsBang) of
-                                    true -> nil;
-                                    false -> case ((S =:= "list") orelse
-                                        (S =:= "vec") orelse
-                                        (S =:= "pvec") orelse
-                                        (S =:= "?") orelse
-                                        (S =:= "future")) of
-                                        true -> case (N =:= 1) of
-                                            true ->
-                                                xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
-                                            false -> nil
-                                        end;
-                                        false -> case ((S =:= "map") orelse (S =:= "pair")) of
-                                            true -> case (N =:= 2) of
+                                false -> case (al_truthy(IsBang) andalso (S =:= "map")) of
+                                    true -> case (N =:= 2) of
+                                        true ->
+                                            xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                        false -> nil
+                                    end;
+                                    false -> case al_truthy(IsBang) of
+                                        true -> nil;
+                                        false -> case ((S =:= "list") orelse
+                                            (S =:= "vec") orelse
+                                            (S =:= "pvec") orelse
+                                            (S =:= "?") orelse
+                                            (S =:= "future")) of
+                                            true -> case (N =:= 1) of
                                                 true ->
-                                                    xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                    xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                                 false -> nil
                                             end;
-                                            false -> case ((S =:= "values") orelse (S =:= "tuple")) of
-                                                true -> case (N >= 1) of
+                                            false -> case ((S =:= "map") orelse (S =:= "pair")) of
+                                                true -> case (N =:= 2) of
                                                     true ->
                                                         xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
                                                     false -> nil
                                                 end;
-                                                false -> case (S =:= "struct") of
-                                                    true -> case (N =:= 1) of
+                                                false -> case ((S =:= "values") orelse (S =:= "tuple")) of
+                                                    true -> case (N >= 1) of
                                                         true ->
-                                                            xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
+                                                            xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
                                                         false -> nil
                                                     end;
-                                                    false -> case ((S =:= "fn") orelse (S =:= "function")) of
-                                                        true -> case ((N =:= 2) orelse ((N =:= 3) andalso al_truthy(xae_fn_eff_shape_p(al_nth(2, Args))))) of
+                                                    false -> case (S =:= "struct") of
+                                                        true -> case (N =:= 1) of
                                                             true ->
-                                                                case (xae_proper_list_len_loop(al_car(Args), 0) >= 0) of
-                                                                    true ->
-                                                                        case al_truthy(xae_mod_type_expr_list_p(al_car(Args), Typs, Aliases, Modmap, Tpset)) of
-                                                                            true ->
-                                                                                xae_mod_type_expr_p(al_car(al_cdr(Args)), Typs, Aliases, Modmap, Tpset);
-                                                                            false -> nil
-                                                                        end;
-                                                                    false -> nil
-                                                                end;
+                                                                xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                                             false -> nil
                                                         end;
-                                                        false -> Ar_1 = xae_mod_lookup_type_arity(RawS, Typs, Aliases, Modmap),
-                                                        case (not (Ar_1 =:= nil orelse Ar_1 =:= [])) of
-                                                            true ->
-                                                                case (Ar_1 > 0) of
-                                                                    true ->
-                                                                        case (N =:= Ar_1) of
-                                                                            true ->
-                                                                                xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
-                                                                            false -> nil
-                                                                        end;
-                                                                    false -> nil
-                                                                end;
-                                                            false -> nil
+                                                        false -> case ((S =:= "fn") orelse (S =:= "function")) of
+                                                            true -> case ((N =:= 2) orelse ((N =:= 3) andalso al_truthy(xae_fn_eff_shape_p(al_nth(2, Args))))) of
+                                                                true ->
+                                                                    case (xae_proper_list_len_loop(al_car(Args), 0) >= 0) of
+                                                                        true ->
+                                                                            case al_truthy(xae_mod_type_expr_list_p(al_car(Args), Typs, Aliases, Modmap, Tpset)) of
+                                                                                true ->
+                                                                                    xae_mod_type_expr_p(al_car(al_cdr(Args)), Typs, Aliases, Modmap, Tpset);
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                            false -> Ar_1 = xae_mod_lookup_type_arity(RawS, Typs, Aliases, Modmap),
+                                                            case (not (Ar_1 =:= nil orelse Ar_1 =:= [])) of
+                                                                true ->
+                                                                    case (Ar_1 > 0) of
+                                                                        true ->
+                                                                            case (N =:= Ar_1) of
+                                                                                true ->
+                                                                                    xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -1946,6 +1952,7 @@ xae_mod_rw_ret_sig(Rawret, Lex, Env) ->
                                     (Ts =:= "fn") orelse
                                     (Ts =:= "function") orelse
                                     (Ts =:= "struct") orelse
+                                    (Ts =:= "dyn") orelse
                                     (Ts =:= "?") orelse
                                     (Ts =:= "tuple"))
                             end;
@@ -1967,6 +1974,7 @@ xae_mod_rw_ret_sig(Rawret, Lex, Env) ->
                             (Ts_1 =:= "fn") orelse
                             (Ts_1 =:= "function") orelse
                             (Ts_1 =:= "struct") orelse
+                            (Ts_1 =:= "dyn") orelse
                             (Ts_1 =:= "?") orelse
                             (Ts_1 =:= "tuple")) of
                             true -> xae_mod_rw_type(Rawret, Tpset, Env);
@@ -2533,8 +2541,11 @@ xae_mod_rw_impl_form(F, Env) ->
 xae_mod_cs_tp_set(Cs, Acc) ->
     case (not (is_list(Cs) andalso Cs =/= [])) of
         true -> Acc;
-        false ->
-            xae_mod_cs_tp_set(
+        false -> case (is_atom(al_car(Cs)) andalso
+            (not al_null(al_car(Cs))) andalso
+            (string:lowercase(al_str(al_car(Cs))) =:= ":where")) of
+            true -> Acc;
+            false -> xae_mod_cs_tp_set(
                 al_cdr(Cs),
                 case (is_atom(al_car(Cs)) andalso (not al_null(al_car(Cs)))) of
                     true -> al_put(Acc, string:lowercase(al_str(al_car(Cs))), true);
@@ -2546,6 +2557,7 @@ xae_mod_cs_tp_set(Cs, Acc) ->
                     end
                 end
             )
+        end
     end.
 
 %% Qualifies a parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: constraint and trait names resolve

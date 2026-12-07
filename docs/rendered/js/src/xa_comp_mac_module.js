@@ -837,13 +837,22 @@ function xaModPimplTpSet(ps, acc) {
 
 /**
  * Resolves the trait names constraining each type parameter of a parameterized impl through the module's
- * scope, leaving a bare or malformed parameter for the trait validator to report.
+ * scope (and the `:where` constraints after a keyword, as in a generic header), leaving a bare or malformed
+ * parameter for the trait validator to report.
  */
 function xaModRwPimplTps(ps, env, acc) {
   if ((ps === null)) {
     return reverse(acc);
   } else if ((!pairp(ps))) {
     return xaRevPrepend(acc, ps);
+  } else if (al_truthy(xaTrmpKwP(head(ps)))) {
+    return xaRevPrepend(
+      acc,
+      cons(
+        head(ps),
+        xaModRwWhereCons(tail(ps), xaModPimplTpSet(reverse(acc), xaNthSafe(11n, env)), env, null)
+      )
+    );
   } else {
     return xaModRwPimplTps(tail(ps), env, cons(xaModRwHdrTcon(head(ps), env), acc));
   }
@@ -2432,7 +2441,10 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
         const _ok = xaModChkPrivLoopEx([f], privmap, xaModDeclOwn(f), chkTypesP);
         return xaModEnforceLoop(tail(forms), privmap, hasauth, authcounts, chkTypesP, cons(f, acc));
       } else if ((al_equal(hn, "__xa_struct_meta") || al_equal(hn, "__xa_data_meta"))) {
-        if ((al_truthy(hasauth) && pairp(tail(f)) && stringp(nth(1n, f)))) {
+        if ((al_truthy(hasauth) &&
+          pairp(tail(f)) &&
+          stringp(nth(1n, f)) &&
+          (xaTrdynNameP(nth(1n, f)) === null))) {
           const tname = nth(1n, f);
           if ((stringFind(tname, "/", 0n) >= 0n)) {
             const cr = xaModAcConsume(("typ:" + tname), authcounts);

@@ -666,6 +666,8 @@ function xaoOptimizeExprRecK(expr, laws, maxIters, nodeCap, impureFns, shadow, i
       return [expr, null, true, null, null];
     } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) && (xaoProperListLen(expr) >= 3n))) {
       return xaoOptRecLet(hd, expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset);
+    } else if (al_eq(hd, sym("pack-dyn"))) {
+      return xaoT18bOptPack(expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset);
     } else if (al_eq(hd, sym("par-let"))) {
       return [expr, null, true, null, null];
     } else if ((al_eq(hd, sym("future")) && al_truthy(xaoListLenEqFast(expr, 2n)))) {
@@ -1605,7 +1607,7 @@ function xaoCollectTopShadow(forms, acc) {
         const acc1 = xaoShadowPrefixAll(mapKeys(sub), sub, mpfx, acc);
         return xaoCollectTopShadow(tail(forms), acc1);
       } else if (al_truthy(xaoOptTraitFormP(f))) {
-        return xaoCollectTopShadow(tail(forms), xaoShadowTraitMembers(tail(tail(f)), xaoPutSymType(acc, head(head(tail(f))))));
+        return xaoCollectTopShadow(tail(forms), xaoShadowTraitMembers(tail(tail(f)), xaoPutSymType(xaoT18bShadowTrait(f, acc), head(head(tail(f))))));
       } else if (al_truthy(xaoOptImplFormP(f))) {
         return xaoCollectTopShadow(tail(forms), xaoCollectTopShadow(tail(tail(f)), acc));
       } else if (al_truthy(xaoOptParamImplFormP(f))) {
@@ -2368,6 +2370,8 @@ function xaoOptOneTopFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, mod
 ));
       return [cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0n), al_at(mcnts, 1n), al_at(mcnts, 2n), mcrecs];
     }
+  } else if (al_truthy(xaoT18bPreserveImplP(f, topShadow))) {
+    return [f, xaoCountDefuns(xaoImplMemberForms(f), 0n), 0n, 0n, null];
   } else if (al_truthy(xaoOptImplFormP(f))) {
     const implShadow = xaoShadowMerge(topShadow, xaoCollectTopShadow(tail(tail(f)), new Map()));
     const [ibody, icnts, icrecs] = xaoOptImplMembersLoop(tail(tail(f)), laws, maxIters, nodeCap, impureFns, implShadow, requireLeanCert, bmap, aliases, null, null, 0n, 0n, 0n);

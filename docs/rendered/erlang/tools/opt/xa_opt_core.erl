@@ -1345,6 +1345,7 @@ xao_thread_bad_head_p(Hn) ->
         (Hn =:= "__xa_vec_lit") orelse
         (Hn =:= "if") orelse
         (Hn =:= "cond") orelse
+        (Hn =:= "pack-dyn") orelse
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse
@@ -1698,19 +1699,22 @@ xao_check_thread_expr(Expr, Macros) ->
                                                             true -> xao_check_thread_case(al_cdr(Args), Macros);
                                                             false -> Err_3
                                                         end;
-                                                        false -> case ((Hn =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
-                                                            true -> Err_4 = xao_check_thread_expr(al_car(Args), Macros),
-                                                            case (Err_4 =:= nil orelse Err_4 =:= []) of
-                                                                true -> xao_check_thread_match(al_cdr(Args), Macros);
-                                                                false -> Err_4
-                                                            end;
-                                                            false -> case (Hn =:= "recv-match") of
-                                                                true -> xao_check_thread_recv(Args, Macros);
-                                                                false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
-                                                                    true -> xao_t18_check_thread_some(Args, Macros);
-                                                                    false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
-                                                                        true -> xao_t18_check_thread_ifmatch(Args, Macros);
-                                                                        false -> xao_check_thread_list(Args, Macros)
+                                                        false -> case ((Hn =:= "pack-dyn") andalso al_truthy(xao_list_len_eq_fast(Args, 2))) of
+                                                            true -> xao_check_thread_expr(al_car(al_cdr(Args)), Macros);
+                                                            false -> case ((Hn =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                true -> Err_4 = xao_check_thread_expr(al_car(Args), Macros),
+                                                                case (Err_4 =:= nil orelse Err_4 =:= []) of
+                                                                    true -> xao_check_thread_match(al_cdr(Args), Macros);
+                                                                    false -> Err_4
+                                                                end;
+                                                                false -> case (Hn =:= "recv-match") of
+                                                                    true -> xao_check_thread_recv(Args, Macros);
+                                                                    false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                                                        true -> xao_t18_check_thread_some(Args, Macros);
+                                                                        false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                                                            true -> xao_t18_check_thread_ifmatch(Args, Macros);
+                                                                            false -> xao_check_thread_list(Args, Macros)
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -1885,6 +1889,7 @@ xao_macro_reserved_p(S) ->
         (Hn =:= "unquote-splicing") orelse
         (Hn =:= "if") orelse
         (Hn =:= "cond") orelse
+        (Hn =:= "pack-dyn") orelse
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -154,7 +154,7 @@ def xae_caps_clause(after1):
 # #(concrete-mask effect-param-indices): a call narrows to the clause's concrete capabilities plus the effects of
 # the arguments bound to its effect variables (`xae-caps-resolve`), or keeps the caller's context when the clause
 # or an argument's effects are unknown.
-def xae_caps_of_def(after1, effset, eps, typed: bool, params):
+def xae_caps_of_def(after1, effset, eps, typed: bool, params, wcons):
     spec = xae_caps_clause(after1)
     if (eps is None):
         return xae_caps_spec_mask(spec, {}, typed)
@@ -163,10 +163,38 @@ def xae_caps_of_def(after1, effset, eps, typed: bool, params):
         idxs = xae_caps_eff_idxs(params, effset, 0, None)
         if ((spec is None) or (conc < 0)):
             return -1
+        elif al_truthy(xae_caps_unbound_var_p((spec if pairp(spec) else [spec]), params, effset)):
+            return [conc, idxs, xae_t18b_caps_wspec(wcons, params, effset, None)]
         elif (idxs is None):
             return conc
         else:
             return [conc, idxs]
+
+# True when a clause names an effect variable no parameter annotation mentions: one a Wave-T18 `:where` constraint
+# determines from the instance's effects (`(def (f a !e :where (Store a !e)) ...)`). The call then narrows to the
+# clause's concrete capabilities plus the effects of the instances the constraints select for the arguments
+# (`xae-t18b-caps-wspec-ub`), never to the caller's whole context.
+def xae_caps_unbound_var_p(xs, params, effset) -> bool:
+    if (not pairp(xs)):
+        return None
+    elif (symbolp(head(xs)) and
+        (not (head(xs) is None)) and
+        (string_downcase(str(head(xs))) in effset) and
+        (not al_truthy(xae_caps_params_mention_p(params, string_downcase(str(head(xs))))))):
+        return True
+    else:
+        return xae_caps_unbound_var_p(tail(xs), params, effset)
+
+# True when some parameter annotation mentions the effect variable named `v`.
+def xae_caps_params_mention_p(ps, v: str) -> bool:
+    if (not pairp(ps)):
+        return None
+    elif (pairp(head(ps)) and
+        pairp(tail(head(ps))) and
+        al_truthy(xae_caps_mentions_p([head(tail(head(ps)))], map_put({}, v, True)))):
+        return True
+    else:
+        return xae_caps_params_mention_p(tail(ps), v)
 
 # OR of the concrete capabilities of a clause, skipping its effect variables, or -1 for an unknown capability.
 def xae_caps_concrete(spec, effset) -> int:
@@ -252,6 +280,12 @@ def xae_caps_keeps_p(ctx: int, c) -> bool:
 def xae_caps_resolve(c, arg_vals, genv) -> int:
     if (not vecp(c)):
         return c
+    elif (al_len(c) > 2):
+        u = xae_caps_resolve_idxs(al_at(c, 1), arg_vals, 0, genv, al_at(c, 0))
+        if (u < 0):
+            return (al_at(c, 0) | xae_t18b_caps_wspec_ub(al_at(c, 2), arg_vals, genv))
+        else:
+            return (u | xae_t18b_caps_wspec_ub(al_at(c, 2), arg_vals, genv))
     else:
         return xae_caps_resolve_idxs(al_at(c, 1), arg_vals, 0, genv, al_at(c, 0))
 

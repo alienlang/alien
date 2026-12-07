@@ -389,6 +389,8 @@ def xar_compact_expr_ctx(expr, bound, stbl, mod_ctx):
                 )
             elif (al_equal(hn, "recv-match") and pairp(args)):
                 return cons(sym("recv-match"), xar_compact_recv_clauses_ctx(args, bound, stbl, mod_ctx, None))
+            elif (al_equal(hn, "pack-dyn") and pairp(args) and pairp(tail(args))):
+                return cons(hd, cons(head(args), xar_compact_expr_list_ctx(tail(args), bound, stbl, mod_ctx, None)))
             elif al_truthy(xar_str_eq2(hn, "with-arena", "->>")):
                 return cons(hd, xar_compact_expr_list_ctx(args, bound, stbl, mod_ctx, None))
             elif (al_equal(hn, "make-map") and (args is None)):
@@ -732,7 +734,11 @@ def xar_fmt_compact_defun(hn, node, col):
     hdr1 = ((hdr0 + " -> " + xar_fmt_compact_flat(head(tail(rest)))) if al_truthy(has_ret) else hdr0)
     rest1 = (tail(tail(rest)) if al_truthy(has_ret) else rest)
     has_cap = (
-        (pairp(tail(rest1)) if al_truthy(xar_cap_spec_valid_ev_p(head(rest1), evset)) else None)
+        (
+            pairp(tail(rest1))
+            if al_truthy(al_or(xar_cap_spec_valid_ev_p(head(rest1), evset), lambda: xar_t18b_eff_arg_p(head(rest1))))
+            else None
+        )
         if pairp(rest1)
         else None
     )
@@ -1278,12 +1284,12 @@ def xar_cs_push_open(stk, pending):
         child = ([sym("raw"), 0, 1, fbound, None, None, 0] if ((not (pending is None)) and (nfq > 0)) else ([sym("param-pair"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and al_eq(fk, sym("params"))) else ([sym("bnd"), 0, 0, fbound, fextra, None, 0] if ((pending is None) and (al_eq(fk, sym("bnds")) or al_eq(fk, sym("bnds-star")))) else ([sym("param-pair"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and al_eq(fk, sym("bnd")) and al_num_eq(fidx, 0)) else ([sym("pat"), 0, 1, fbound, fextra, None, 0] if ((pending is None) and
             al_eq(fk, sym("pat")) and
             (not al_eq(fctx, sym("no-bind"))) and
-            (fidx >= 1)) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (nfq > 0) else ([sym("expr"), 0, 0, fbound, None, None, nqq] if (nqq > 0) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (al_eq(fk, sym("defun")) and al_num_eq(fidx, 1)) else ([sym("params"), 0, 1, fbound, fbound, None, 0] if ((al_eq(fk, sym("defun")) and al_num_eq(fidx, 2)) or
+            (fidx >= 1)) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (nfq > 0) else ([sym("expr"), 0, 0, fbound, None, None, nqq] if (nqq > 0) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (al_eq(fk, sym("defun")) and al_num_eq(fidx, 1)) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (al_eq(fk, sym("pack-dyn")) and al_num_eq(fidx, 1)) else ([sym("params"), 0, 1, fbound, fbound, None, 0] if ((al_eq(fk, sym("defun")) and al_num_eq(fidx, 2)) or
             (al_eq(fk, sym("lambda")) and al_num_eq(fidx, 1)) or
             (al_eq(fk, sym("bind")) and al_num_eq(fidx, 1))) else ([sym("raw"), 0, 1, fbound, None, None, 0] if ((al_eq(fk, sym("defun")) or al_eq(fk, sym("lambda"))) and al_eq(fctx, sym("ret-ty"))) else ([sym("bnds"), 0, 1, fbound, fbound, None, 0] if ((al_eq(fk, sym("let")) or al_eq(fk, sym("par-let"))) and al_num_eq(fidx, 1)) else ([sym("bnds-star"), 0, 1, fbound, fbound, None, 0] if (al_eq(fk, sym("let*")) and al_num_eq(fidx, 1)) else ([sym("case-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("case")) and (fidx >= 2)) else ([sym("raw"), 0, 1, fbound, None, None, 0] if (al_eq(fk, sym("case-cl")) and al_num_eq(fidx, 0)) else ([sym("match-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("match")) and (fidx >= 2)) else ([sym("match-cl"), 0, 0, fbound, None, None, 0] if (al_eq(fk, sym("recv-match")) and (fidx >= 1)) else ([sym("pat"), 0, 1, fbound, fbound, None, 0] if (al_eq(fk, sym("match-cl")) and al_num_eq(fidx, 0)) else (
             lambda ebound:
                 [sym("expr"), 0, 0, ebound, None, None, 0]
-        )((fextra if (al_eq(fk, sym("bind")) and (fidx >= 3)) else fbound)))))))))))))))))))
+        )((fextra if (al_eq(fk, sym("bind")) and (fidx >= 3)) else fbound))))))))))))))))))))
         return cons(child, stk)
 
 # Flush the unmodified raw-source slice up to the current token and append its canonical replacement.
@@ -1388,6 +1394,8 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
                 is_bar = xar_cs_bar_tok_p(src, i, end)
                 if al_truthy(xar_pjtr_m_str_in(hn, "quote", "export", "import", ":type")):
                     return (cons([fk, 1, 1, fbound, fextra, None, 0], rem), span_start, out)
+                elif al_equal(hn, "pack-dyn"):
+                    return (cons([sym("pack-dyn"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
                 elif al_equal(hn, "quasiquote"):
                     return (cons([sym("qq"), 1, 0, fbound, fextra, None, 1], rem), span_start, out)
                 elif al_equal(hn, "make-map"):

@@ -131,6 +131,8 @@ fn xao_t15_impl_targets_ok_p(ts: Val, n: i64) -> bool {
         (n >= 1)
     } else if (!pairp(ts)) {
         None
+    } else if al_truthy(&(xao_t18b_eff_arg_p(head(ts)))) {
+        (if (n >= 1) { xao_t18b_eff_tail_p(ts) } else { None })
     } else if al_truthy(&(xao_t15_impl_target_ok_p(head(ts)))) {
         xao_t15_impl_targets_ok_p(tail(ts), al_wrap((n + 1)))
     } else {
@@ -180,7 +182,10 @@ pub fn xao_t15_pimpl_form_p(f: Val) -> bool {
     if pairp(f) {
         if al_eq(head(f), sym("impl")) {
             if al_truthy(&(xao_t15_pimpl_shape_p(f))) {
-                if al_truthy(&(xao_t15_pimpl_decls_ok_p(head(tail(f)), HashMap::new(), 0))) {
+                if al_truthy(&(al_or(
+                        xao_t15_pimpl_decls_ok_p(head(tail(f)), HashMap::new(), 0),
+                        || xao_fn_hdr_valid_p(cons(sym("impl"), head(tail(f))))
+                    ))) {
                     xao_t15_impl_head_ok_p(nth(2, f))
                 } else {
                     None
@@ -276,7 +281,7 @@ pub fn xao_t15_trait_form_p(f: Val) -> bool {
                     if pairp(head(tail(f))) {
                         if al_truthy(&(xao_proper_list_p(head(tail(f))))) {
                             if al_truthy(&(xao_t15_tvar_p(head(head(tail(f)))))) {
-                                if al_truthy(&(xao_t15_tvars_ok_p(tail(head(tail(f))), HashMap::new(), 0, 1))) {
+                                if al_truthy(&(xao_t18b_trait_params_ok_p(tail(head(tail(f))), HashMap::new(), None))) {
                                     xao_t15_trait_body_ok_p(tail(tail(f)))
                                 } else {
                                     None
@@ -414,7 +419,11 @@ pub fn xao_t15_constraint_ok_p(c: Val) -> bool {
                     None
                 }
             } else {
-                (if al_truthy(&(xao_t15_chead_p(head(c)))) { xao_t15_ctypes_ok_p(tail(c), 0) } else { None })
+                if al_truthy(&(xao_t15_chead_p(head(c)))) {
+                    xao_t18b_trait_args_ok_p(tail(c), xao_t15_ctype_ok_p, None)
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -1122,6 +1131,8 @@ pub fn xao_t15_lg_expr(e: Val, shadow: Val, int_vars: Val, impure_fns: Val) -> V
         cons(e, 0)
     } else if (!symbolp(head(e))) {
         xao_t15_lg_list(e, shadow, int_vars, impure_fns)
+    } else if al_eq(head(e), sym("pack-dyn")) {
+        xao_t18b_litget_pack(e, shadow, int_vars, impure_fns)
     } else if al_truthy(&(xao_t15_lg_opaque_head_p(head(e)))) {
         cons(e, 0)
     } else if al_truthy(&(member(head(e), vec![sym("let"), sym("let*"), sym("par-let")]))) {

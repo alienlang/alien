@@ -1340,6 +1340,12 @@ export function xaeT12Walk(e: unknown, env: unknown, noms: unknown, smap: unknow
     const args = tail(e);
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "quasiquote"))) {
       return true;
+    } else if (al_equal(hn, "pack-dyn")) {
+      if ((pairp(args) && pairp(tail(args)))) {
+        return xaeT12Walk(head(tail(args)), env, noms, smap, fsigs);
+      } else {
+        return true;
+      }
     } else if ((al_equal(hn, "def") ||
       al_equal(hn, "def-") ||
       al_equal(hn, "defun") ||

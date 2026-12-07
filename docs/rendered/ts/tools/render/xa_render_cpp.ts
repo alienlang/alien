@@ -1050,6 +1050,8 @@ export function xarCppRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl
     );
   } else if (al_truthy(xarT15RecordP(ty))) {
     return xarT15RenderRecord(ty, "cpp", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT18bDynTypeP(ty))) {
+    return xarT18bRenderDynType(ty, "cpp", kw, env, stbl, effTp);
   } else if (al_truthy(owner)) {
     return xarCppRenderProjection(ty, owner, kw, env, stbl, effTp);
   } else if (symbolp(ty)) {
@@ -1604,7 +1606,7 @@ export function xarCppImplProtos(ds: unknown, env: unknown, stbl: unknown, acc: 
  */
 export function xarCppRenderTraitEnv(f: unknown, env: unknown, stbl: unknown): unknown {
   if (al_truthy(xarT15TraitP(f))) {
-    return xarT15CppRenderTrait(f, env, stbl);
+    return (xarT18bTraitEffComment(f, "// ") + xarT15CppRenderTrait(f, env, stbl) + xarT18bCppDynCompanion(f, env, stbl));
   } else {
     const [traw, tyvar] = xarTraitHdr(f);
     const kw = xarEnvKw(env);
@@ -1626,7 +1628,7 @@ export function xarCppRenderTraitEnv(f: unknown, env: unknown, stbl: unknown): u
       })
     );
     const supPfx = ((sups === null) ? "" : (stringJoin(sups, " && ") + ((al_len(reqs) === 0n) ? "" : " && ")));
-    return (((al_len(protos) === 0n) ? "" : (protos + "\n")) + "// " + xarCppSanitizeComment(xarTraitNote(cname), null) + "\n" + (
+    return (((al_len(protos) === 0n) ? "" : (protos + "\n")) + "// " + xarCppSanitizeComment(xarTraitNote(cname), null) + "\n" + xarT18bTraitEffComment(f, "// ") + (
       (sups === null)
         ? ""
         : ("// Supertraits: every " + cname + " type also satisfies " + stringJoin(sups, ", ") + ".\n")
@@ -1634,7 +1636,7 @@ export function xarCppRenderTraitEnv(f: unknown, env: unknown, stbl: unknown): u
       (xarTraitDefaults(f) === null)
         ? ""
         : ("// Default methods " + stringJoin(xarTraitDefaultLows(f), ", ") + ": an impl omitting one forwards to its shared constrained template.\n\n")
-    ));
+    ) + xarT18bCppDynCompanion(f, env, stbl));
   }
 }
 
@@ -3501,16 +3503,35 @@ function xarCppRenderCompoundCall(expr: unknown, hn: string, args: unknown, n: b
     "al_tail(al_head("("))")(1n, "cdar"),
     "al_head(al_tail(al_tail("(")))")(1n, "caddr"),
     (al_equal(hn, "list") && al_bool((n === 0n)))("nullptr"),
-    (al_equal(hn, "list"))(xarFmtDelim("al_list(", ")", xarCppRenderExprList(args, env, stbl, null), "  ", null, 88n)),
+    (al_equal(hn, "list"))(
+      (() => {
+        const de = xarT18bCppDynListElem(args, env, stbl);
+        if ((!(de === null))) {
+          return xarFmtDelim(
+            ("std::vector<" + de + ">{"),
+            "}",
+            xarCppRenderExprList(args, env, stbl, null),
+            "  ",
+            true,
+            88n
+          );
+        } else {
+          return xarFmtDelim("al_list(", ")", xarCppRenderExprList(args, env, stbl, null), "  ", null, 88n);
+        }
+      })()
+    ),
     (al_equal(hn, "vec") || al_equal(hn, "pvec"))(
-      xarFmtDelim(
-        "std::vector<AlVal>{",
-        "}",
-        xarCppRenderExprList(args, env, stbl, null),
-        "  ",
-        true,
-        88n
-      )
+      (() => {
+        const de = xarT18bCppDynListElem(args, env, stbl);
+        return xarFmtDelim(
+          ("std::vector<" + ((de === null) ? "AlVal" : de) + ">{"),
+          "}",
+          xarCppRenderExprList(args, env, stbl, null),
+          "  ",
+          true,
+          88n
+        );
+      })()
     ),
     (al_equal(hn, "make-map") && al_bool((n === 0n)))("AlMap{}"),
     (al_equal(hn, "map"))(xarCppRenderMapExpr(args, env, stbl)),
@@ -3635,6 +3656,8 @@ export function xarCppRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unkno
     n,
     xarCppMCall(args, env, stbl),
     (al_equal(hn, "__xar_t15_call"))(xarT15CppRenderCall(args, env, stbl)),
+    (al_equal(hn, "__xar_t18b_dyn_pack"))(xarT18bCppDynPack(args, env, stbl)),
+    (al_equal(hn, "__xar_t18b_dyn_call"))(xarT18bCppDynCall(args, env, stbl)),
     (
       al_bool((!al_truthy(xarCppSpecialHeadP(hn)))) &&
       al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))

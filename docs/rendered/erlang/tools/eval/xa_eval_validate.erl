@@ -834,25 +834,29 @@ xae_pv_form_b(Hn, Args, Istop) ->
                             true -> xae_pv_decl_list(Args);
                             false -> case (al_truthy(Istop) andalso ((Hn =:= "trait") orelse (Hn =:= "impl"))) of
                                 true -> xae_pv_trait_form(Hn, Args);
-                                false -> case (al_truthy(Istop) andalso (Hn =:= "type")) of
-                                    true -> N = xae_pv_plen(Args, 0),
-                                    case (not (N =:= 2)) of
-                                        true -> xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))");
-                                        false ->
-                                            _H = xae_parse_type_alias_hdr(al_car(Args)),
-                                            xae_pv_decl_list(Args)
-                                    end;
-                                    false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
-                                        true -> xae_pv_syms_or_exprs(Args, nil);
-                                        false -> case (al_truthy(Istop) andalso (Hn =:= "module")) of
-                                            true -> xae_pv_exprs(
-                                                case (is_list(Args) andalso Args =/= []) of
-                                                    true -> al_cdr(Args);
-                                                    false -> Args
-                                                end,
-                                                true
-                                            );
-                                            false -> xae_pv_exprs(Args, nil)
+                                false -> case ((Hn =:= "pack-dyn") andalso (is_list(Args) andalso Args =/= [])) of
+                                    true -> xae_pv_decl(al_car(Args)),
+                                    xae_pv_exprs(al_cdr(Args), nil);
+                                    false -> case (al_truthy(Istop) andalso (Hn =:= "type")) of
+                                        true -> N = xae_pv_plen(Args, 0),
+                                        case (not (N =:= 2)) of
+                                            true -> xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))");
+                                            false ->
+                                                _H = xae_parse_type_alias_hdr(al_car(Args)),
+                                                xae_pv_decl_list(Args)
+                                        end;
+                                        false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
+                                            true -> xae_pv_syms_or_exprs(Args, nil);
+                                            false -> case (al_truthy(Istop) andalso (Hn =:= "module")) of
+                                                true -> xae_pv_exprs(
+                                                    case (is_list(Args) andalso Args =/= []) of
+                                                        true -> al_cdr(Args);
+                                                        false -> Args
+                                                    end,
+                                                    true
+                                                );
+                                                false -> xae_pv_exprs(Args, nil)
+                                            end
                                         end
                                     end
                                 end
@@ -1533,6 +1537,7 @@ xae_mac_reserved_p(Hn) ->
         (Hn =:= "type") orelse
         (Hn =:= "trait") orelse
         (Hn =:= "impl") orelse
+        (Hn =:= "pack-dyn") orelse
         (Hn =:= "module") orelse
         (Hn =:= "import") orelse
         (Hn =:= "export") orelse

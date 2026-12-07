@@ -1565,8 +1565,10 @@ function xarKtTraitMethods(ms, lvl, env, stbl, kw, tpset, acc) {
 // local
 /** @param {bigint} lvl @returns {string} */
 function xarKtRenderTraitEnv(f, lvl, env, stbl) {
-  if (al_truthy(xarT15TraitP(f))) {
-    return xarT15KtRenderTrait(f, lvl, env, stbl);
+  if (al_truthy(xarT18bTraitIsDynP(f))) {
+    return xarT18bKtDynTrait(f, lvl, env, stbl);
+  } else if (al_truthy(xarT15TraitP(f))) {
+    return (xarT18bTraitEffComment(f, (xarKtIndent(lvl) + "// ")) + xarT15KtRenderTrait(f, lvl, env, stbl));
   } else {
     const [traw, tyvar] = xarTraitHdr(f);
     const kw = xarEnvKw(env);
@@ -1575,7 +1577,7 @@ function xarKtRenderTraitEnv(f, lvl, env, stbl) {
     const tv = (al_equal(tyvar, "") ? "" : xarKtPascalIdent(tyvar, kw));
     const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, tv));
     const stblTp = xarStblWithTpset(stbl, tpset);
-    return (pad + "interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + ">")) + " {\n" + xarKtTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
+    return (xarT18bTraitEffComment(f, (pad + "// ")) + pad + "interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + ">")) + " {\n" + xarKtTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
   }
 }
 

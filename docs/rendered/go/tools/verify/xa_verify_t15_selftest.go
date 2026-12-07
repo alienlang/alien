@@ -338,7 +338,7 @@ func xanStT15TraitsRecords() any {
 			)
 		},
 	)
-	return xanStReport(
+	ok15 := xanStReport(
 		"t15-traits-records",
 		ok,
 		func() any {
@@ -357,5 +357,6 @@ func xanStT15TraitsRecords() any {
 			}
 		}(),
 	)
+	return alAnd(ok15, func() any { return xanStT18bEffTraitsDyn() })
 }
 

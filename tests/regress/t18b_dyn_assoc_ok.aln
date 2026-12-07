@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 B2: an associated type used by a method is bound in the dyn type and substituted in its slot.
+(trait (Seq c) (:type Elem) (first ((x c)) -> (Elem c)))
+(struct Nums (xs (list i64)))
+(impl (Seq Nums) (:type Elem i64) (def first ((x Nums)) -> i64 (car (Nums-xs x))))
+(def head2 ((d (dyn (Seq (= (Elem) i64))))) -> i64 (+ 1 (first d)))
+(def main () -> i64 (head2 (pack-dyn (Seq (= (Elem) i64)) (make-Nums (list 41 2)))))

@@ -205,31 +205,36 @@ func xafT15PimplHdrP(a0 []any, a1 []any) bool {
 								(!alTruthy(xafT15KwSymP(h1))),
 								func() any {
 									return alOr(
-										xafImplConsShapeP(a0),
+										xafT18bImplPrefixP(a0),
 										func() any {
-											return alAnd(
-												alEq(alAt(a0, 0), alSym("list")),
+											return alOr(
+												xafImplConsShapeP(a0),
 												func() any {
 													return alAnd(
-														pairp(alAt(a0, 1)),
+														alEq(alAt(a0, 0), alSym("list")),
 														func() any {
 															return alAnd(
-																pairp(alTail(alAt(a0, 1))),
+																pairp(alAt(a0, 1)),
 																func() any {
-																	return func() any {
-																		vset := xafT15BareTyvarSet(alAt(a0, 1), map[any]any{})
-																		return alAnd(
-																			(!(vset == nil)),
-																			func() any {
-																				return xafAnyP(
-																					alTail(alAt(a1, 1)),
-																					func(it any) any {
-																						return xafT15NodeUsesVarP(xafItemNode(it), vset)
+																	return alAnd(
+																		pairp(alTail(alAt(a0, 1))),
+																		func() any {
+																			return func() any {
+																				vset := xafT15BareTyvarSet(alAt(a0, 1), map[any]any{})
+																				return alAnd(
+																					(!(vset == nil)),
+																					func() any {
+																						return xafAnyP(
+																							alTail(alAt(a1, 1)),
+																							func(it any) any {
+																								return xafT15NodeUsesVarP(xafItemNode(it), vset)
+																							},
+																						)
 																					},
 																				)
-																			},
-																		)
-																	}()
+																			}()
+																		},
+																	)
 																},
 															)
 														},
@@ -379,7 +384,8 @@ func xafT15XformWhereHdr(hdrNd any, bound any) (any, any) {
 		_, wIt, ctrs := xafT15SplitWhere(alAt(hdrNd, 1), nil)
 		if ((!(wIt == nil)) &&
 			pairp(ctrs) &&
-			alTruthy(xafNodeOverColP(hdrNd, alGet(bound, "__xaf_src__"), 80))) {
+			(alTruthy(xafNodeOverColP(hdrNd, alGet(bound, "__xaf_src__"), 80)) ||
+				alTruthy(xafT18bTraitHdrChangeP(ctrs, bound)))) {
 			return true, xafT15MkWhereHdrNode(alAt(hdrNd, 1), alAt(hdrNd, 2))
 		} else {
 			return nil, hdrNd
@@ -437,7 +443,7 @@ func xafT15EmitWhereCtrs(src any, ctrs any, ccol any, acc any) any {
 	} else {
 		it := alHead(ctrs)
 		tr := xafEmitTriv(xafItemTriv(it), ccol, nil)
-		bs := xafEmitItemBody(src, it, ccol)
+		bs := xafT18bEmitTraitHdrItem(src, it, ccol)
 		return xafT15EmitWhereCtrs(src, alTail(ctrs), ccol, alCons(alCat("\n", tr, xafSpaces(ccol), bs), acc))
 	}
 }
@@ -447,8 +453,11 @@ func xafT15EmitWhereCtrs(src any, ctrs any, ccol any, acc any) any {
 func xafT15EmitWhereHdr(src any, nd any, col any) any {
 	items := alAt(nd, 1)
 	trail := alAt(nd, 2)
+	flat := xafT18bFlatEffectHeader(src, nd, col)
 	inl := func() any { if (trail == nil) { return xafEmitInlineArgs(src, items, alWrap((col + 1)), nil) }; return nil }()
-	if ((!(inl == nil)) && ((col + 1 + alLen(inl)) <= 80)) {
+	if ((!(flat == nil)) && (alWrap((col + alLen(flat))) <= 80)) {
+		return flat
+	} else if ((!(inl == nil)) && ((col + 1 + alLen(inl)) <= 80)) {
 		return alCat("(", alSub(inl, 1, alLen(inl)), ")")
 	} else {
 		pre, wIt, ctrs := xafT15SplitWhere(items, nil)
@@ -462,7 +471,7 @@ func xafT15EmitWhereHdr(src any, nd any, col any) any {
 				(xafItemTriv(wIt) == nil) &&
 				(xafItemTriv(c0) == nil) &&
 				(alLen(xafItemEol(wIt)) == 0)) {
-				return xafEmitItemBody(src, c0, onSameCol)
+				return xafT18bEmitTraitHdrItem(src, c0, onSameCol)
 			} else {
 				return nil
 			}
@@ -477,7 +486,7 @@ func xafT15EmitWhereHdr(src any, nd any, col any) any {
 			wcol := alWrap((col + 2))
 			wtr := xafEmitTriv(xafItemTriv(wIt), wcol, nil)
 			ccol := alWrap((wcol + alWrap((alLen(wS) + 1))))
-			c0S := xafEmitItemBody(src, c0, ccol)
+			c0S := xafT18bEmitTraitHdrItem(src, c0, ccol)
 			restS := xafT15EmitWhereCtrs(src, alTail(ctrs), ccol, nil)
 			return xafEmitClose(alCat("(", preS, "\n", wtr, xafSpaces(wcol), wS, " ", c0S, restS), trail, ccol)
 		}

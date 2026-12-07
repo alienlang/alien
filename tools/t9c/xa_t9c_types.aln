@@ -44,7 +44,7 @@
   (or (equal s "vec") (equal s "vector") (equal s "list") (equal s "pvec") (equal s "map")
       (equal s "pair") (equal s "fn") (equal s "function") (equal s "?") (equal s "or")
       (equal s "tuple") (equal s "values") (equal s "future") (equal s "pid") (equal s "struct")
-      (equal s "quote") (equal s "record") (equal s "!record") (equal s "i64-vec") (equal s "f64-vec")
+      (equal s "quote") (equal s "record") (equal s "!record") (equal s "dyn") (equal s "i64-vec") (equal s "f64-vec")
       (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")))
 
 ;; Builtin scalar and container type names excluded as a T12 refinement binder.
@@ -167,6 +167,34 @@
          (cons '__xat9_budget_err -1)
          (xat9-expand-list-b (cdr xs) aliases ptypes shadow sub vis (cdr r) (cons (car r) acc)))))))
 
+;; Expands associated-type RHS types inside `(dyn (Trait E ... (= (A) T) ...))`, leaving effect args untouched.
+(def- xat9-expand-dyn-args-b ((xs any) (aliases (map sym any)) (ptypes (map sym bool)) (shadow (map sym bool))
+                              (sub (map sym any)) (vis (map sym bool)) (budget i64)
+                              (acc (list any))) -> (pair any i64)
+  (cond
+    ((fx<= budget 0) (cons '__xat9_budget_err -1))
+    ((null xs) (cons (reverse acc) budget))
+    ((not (pairp xs)) (cons (reverse acc) budget))
+    (t
+     (let ((it (car xs)))
+       (if (and (xat9-form-p it '=) (pairp (cdr it)) (pairp (cddr it)) (null (cdr (cddr it))))
+         (let ((r (xat9-expand-b (nth 2 it) aliases ptypes shadow sub vis (fx- budget 1))))
+           (if (fx<= (cdr r) 0)
+             (cons '__xat9_budget_err -1)
+             (xat9-expand-dyn-args-b (cdr xs) aliases ptypes shadow sub vis (cdr r)
+               (cons (list '= (cadr it) (car r)) acc))))
+         (xat9-expand-dyn-args-b (cdr xs) aliases ptypes shadow sub vis (fx- budget 1) (cons it acc)))))))
+
+;; Expands a Wave-T18 `(dyn spec)` type while preserving the trait name and effect arguments intact.
+(def- xat9-expand-dyn-b ((spec any) (aliases (map sym any)) (ptypes (map sym bool)) (shadow (map sym bool))
+                         (sub (map sym any)) (vis (map sym bool)) (budget i64)) -> (pair any i64)
+  (if (and (pairp spec) (symbolp (car spec)))
+    (let ((ar (xat9-expand-dyn-args-b (cdr spec) aliases ptypes shadow sub vis (fx- budget 1) nil)))
+      (if (fx<= (cdr ar) 0)
+        ar
+        (cons (list 'dyn (cons (car spec) (car ar))) (cdr ar))))
+    (cons (list 'dyn spec) (fx- budget 1))))
+
 ;; Hygienically expands (type ...) aliases and strips T12 refinements under a shared 4096-node work/size budget.
 (def- xat9-expand-b ((ty any) (aliases (map sym any)) (ptypes (map sym bool)) (shadow (map sym bool))
                      (sub (map sym any)) (vis (map sym bool)) (budget i64)) -> (pair any i64)
@@ -193,6 +221,8 @@
     (t
      (let ((h (car ty)) (args (cdr ty)) (b1 (fx- budget 1)))
        (cond
+         ((and (eq h 'dyn) (pairp args) (null (cdr args)))
+          (xat9-expand-dyn-b (car args) aliases ptypes shadow sub vis b1))
          ((and (eq h '?) (pairp args) (null (cdr args)))
           (let ((r (xat9-expand-b (car args) aliases ptypes shadow sub vis b1)))
             (if (fx<= (cdr r) 0) r (cons (xat9-collapse-opt (car r)) (cdr r)))))
@@ -361,8 +391,8 @@
                         (ptypes (map sym bool)) (sigs (map sym any))) -> (map sym any)
   (cond
     ((or (not (pairp ms)) (has sigs '__xat9_alias_err)) sigs)
-    ((and (symbolp (car ms)) (equal (string-downcase (str (car ms))) ":super") (pairp (cdr ms)))
-     (xat9-method-sigs (cddr ms) vs aliases ptypes sigs))
+    ((and (symbolp (car ms)) (equal (string-downcase (str (car ms))) ":super"))
+     (xat9-method-sigs (if (pairp (cdr ms)) (cddr ms) nil) vs aliases ptypes sigs))
     ((and (pairp (car ms)) (symbolp (caar ms)) (equal (string-downcase (str (caar ms))) ":type"))
      (xat9-method-sigs (cdr ms) vs aliases ptypes sigs))
     (t
@@ -475,6 +505,37 @@
 (def- xat9-subst ((ty any) (vs (map sym bool)) (sol (map sym any))) -> any
   (car (xat9-subst-b ty vs sol 4096)))
 
+;; Extracts the trait name symbol of a `(dyn spec)` specification, or nil if malformed.
+(def xat9-dyn-trait ((spec any)) -> any
+  (cond
+    ((and (symbolp spec) (not (null spec))) spec)
+    ((and (pairp spec) (symbolp (car spec)) (not (null (car spec)))) (car spec))
+    (t nil)))
+
+;; Extracts `(= (Assoc) T)` binding pairs `(assoc-sym . T)` from a `(dyn spec)` specification.
+(def xat9-dyn-assocs ((spec any)) -> (map sym any)
+  (if (pairp spec) (xat9-dyn-assocs-loop (cdr spec) (map)) (map)))
+
+;; Loop helper collecting `(= (Assoc) T)` bindings from the tail of a compound dyn spec.
+(def- xat9-dyn-assocs-loop ((xs any) (acc (map sym any))) -> (map sym any)
+  (if (not (pairp xs))
+    acc
+    (let ((it (car xs)))
+      (xat9-dyn-assocs-loop (cdr xs)
+        (if (and (xat9-form-p it '=) (pairp (cdr it)) (pairp (cddr it))
+                 (pairp (cadr it)) (symbolp (car (cadr it))) (car (cadr it)))
+          (put acc (car (cadr it)) (nth 2 it))
+          acc)))))
+
+;; Unifies matching associated-type bindings between two `(dyn spec)` specifications.
+(def- xat9-unify-dyn-assocs ((ks (list sym)) (pa (map sym any)) (aa (map sym any))
+                             (vs (map sym bool)) (sol (map sym any))) -> (map sym any)
+  (if (null ks)
+    sol
+    (let ((k (car ks)))
+      (xat9-unify-dyn-assocs (cdr ks) pa aa vs
+        (if (has aa k) (xat9-unify (get pa k) (get aa k) vs sol) sol)))))
+
 ;; Infers callee variable assignments positionally, retaining the first established type (including gradual `any`).
 (def- xat9-unify ((p any) (a any) (vs (map sym bool)) (sol (map sym any))) -> (map sym any)
   (cond
@@ -482,6 +543,10 @@
     ((and p (symbolp p) (has vs p)) (if (has sol p) sol (put sol p a)))
     ((and (xat9-form-p p '?) (not (xat9-form-p a '?)) (not (eq a '__xat9_nil)))
      (xat9-unify (cadr p) a vs sol))
+    ((and (xat9-form-p p 'dyn) (xat9-form-p a 'dyn) (pairp (cdr p)) (pairp (cdr a))
+          (equal (xat9-dyn-trait (cadr p)) (xat9-dyn-trait (cadr a))))
+     (let ((pa (xat9-dyn-assocs (cadr p))) (aa (xat9-dyn-assocs (cadr a))))
+       (xat9-unify-dyn-assocs (map-keys pa) pa aa vs sol)))
     ((and (xat9-form-p p 'list) (xat9-form-p a 'pair) (pairp (cdr p)) (pairp (cdr a)))
      (xat9-unify (cadr p) (cadr a) vs sol))
     ((and (or (xat9-form-p p 'fn) (xat9-form-p p 'function))
@@ -554,6 +619,7 @@
        (t 'struct)))
     ((not (pairp m)) nil)
     ((eq (car m) 'quote) 'sym)
+    ((eq (car m) 'dyn) 'dyn)
     ((eq (car m) '__xat9_tp_vec) 'vec)
     ((or (eq (car m) 'fn) (eq (car m) 'function)) 'fn)
     ((member (car m) '(list vec pvec map pair future pid tuple i64-vec f64-vec f32-vec i32-vec u8-vec))
@@ -1785,6 +1851,8 @@
               (let ((ar (xat9-arg-types-b args env sigs nil b1)))
                 (if (fx<= (cdr ar) 0) ar (cons (xat9-cap-ty (cons 'values (car ar))) (cdr ar)))))
              ((eq h '__xan_float) (cons 'f64 b1))
+             ((and (eq h 'pack-dyn) (pairp args) (pairp (cdr args)))
+              (cons (xat9-expand (list 'dyn (car args)) sigs (xat9-shadow sigs)) b1))
              ((and (eq h 'funcall) (not (has env 'funcall)) (pairp args))
               (if (and (xat9-form-p (car args) 'lambda) (pairp (cdar args)))
                 (xat9-apply-lambda-b (car args) (cdr args) env sigs b1)
@@ -1802,11 +1870,21 @@
 (def- xat9-list-has-unk-p ((xs any)) -> bool
   (and (pairp xs) (or (xat9-has-unk-p (car xs)) (xat9-list-has-unk-p (cdr xs)))))
 
+;; True when any associated-type RHS in a `(dyn spec)` specification contains an unknown hole.
+(def- xat9-dyn-has-unk-p ((spec any)) -> bool
+  (let ((am (xat9-dyn-assocs spec)))
+    (xat9-dyn-assocs-unk-p (map-keys am) am)))
+
+;; Checks whether any associated-type binding value in `am` contains an unknown hole.
+(def- xat9-dyn-assocs-unk-p ((ks (list sym)) (am (map sym any))) -> bool
+  (and (pairp ks) (or (xat9-has-unk-p (get am (car ks))) (xat9-dyn-assocs-unk-p (cdr ks) am))))
+
 ;; True when a synthesized audit type contains an unknown (`nil` or `lam_uv`) hole (excluding unannotated fn parameter lists).
 (def- xat9-has-unk-p ((ty any)) -> bool
   (cond
     ((or (null ty) (xat9-lam-uv-p ty)) t)
     ((not (pairp ty)) nil)
+    ((eq (car ty) 'dyn) (if (pairp (cdr ty)) (xat9-dyn-has-unk-p (cadr ty)) nil))
     ((or (eq (car ty) 'fn) (eq (car ty) 'function))
      (if (and (pairp (cdr ty)) (pairp (cddr ty))) (xat9-has-unk-p (nth 2 ty)) t))
     (t (xat9-list-has-unk-p (cdr ty)))))

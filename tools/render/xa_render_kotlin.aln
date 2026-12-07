@@ -406,6 +406,7 @@
         (eff-tp (xar-eff-tpset tpset stbl)))
     (cond
       ((xar-t15-record-p ty) (xar-t15-render-record ty "kotlin" kw env stbl eff-tp))
+      ((xar-t18b-dyn-type-p ty) (xar-t18b-render-dyn-type ty "kotlin" kw env stbl eff-tp))
       ((xar-t15-projection-trait ty stbl) (xar-t15-kt-render-projection ty kw env stbl eff-tp))
       ((xar-t12-sym-lit-p ty) (cat "String" (xar-sk-sym-cmt (list (xar-t12-sym-lit-name ty)))))
       ((xar-t12-refine-p ty stbl (xar-env-to-mod-ctx env))
@@ -910,6 +911,8 @@
     (cond
       ((equal hn "__xar_t15_call") (xar-t15-kt-render-call args env stbl))
       ((equal hn "__xar_t15_generic") (xar-t15-kt-render-generic-call args env stbl))
+      ((equal hn "__xar_t18b_dyn_pack") (xar-t18b-kt-dyn-pack args env stbl))
+      ((equal hn "__xar_t18b_dyn_call") (xar-t18b-kt-dyn-call args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-fmt-delim (cat (xar-kt-env-lookup hn env stbl) "(") ")" (xar-kt-render-expr-list args env stbl nil) "    " nil 96))
       ((equal hn "quote") (if (pairp args) (xar-kt-render-quote (car args)) "null"))

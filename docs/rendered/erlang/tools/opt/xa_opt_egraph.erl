@@ -314,6 +314,7 @@ xao_special_opaque_head_p(Sym) ->
         'par-let' -> true;
         'let*' -> true;
         '->>' -> true;
+        'pack-dyn' -> true;
         future -> true;
         lambda -> true;
         'mv-let' -> true;

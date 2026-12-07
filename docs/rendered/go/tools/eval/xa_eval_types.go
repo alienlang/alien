@@ -299,6 +299,8 @@ func xaeAliasRefsLoop(texpr any, tpset XaeStrSet, smap XaeSymMap, acc XaeStrList
 		}
 	} else if alTruthy(xaeT12QuoteTypeP(texpr)) {
 		return acc
+	} else if alTruthy(xaeT18bDynFormP(texpr)) {
+		return xaeT18bAliasRefsDyn(texpr, tpset, smap, acc)
 	} else if alTruthy(xaeT15RecordFormP(texpr)) {
 		return xaeT15AliasRefsRecord(texpr, tpset, smap, acc)
 	} else if alTruthy(xaeT12RefineP(texpr, smap, tpset)) {
@@ -588,6 +590,8 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 				} else {
 					return true
 				}
+			} else if alEqual(s, "dyn") {
+				return xaeT18bValidateDynType(args, smap, tpset, effset)
 			} else if (alEqual(s, "fn") || alEqual(s, "function")) {
 				if (((!(n == 2)) && (!(n == 3))) || (xaeProperListLenLoop(alHead(args), 0) < 0)) {
 					return xaeRaise(alCat("Type error: invalid ", s, " type specifier"))
@@ -888,6 +892,8 @@ func xaeExpandTypeIn(texpr any, smap any, tpset any, submap any, visiting any, b
 				} else {
 					return alValues(texpr, 1, b0)
 				}
+			} else if alEqual(hs, "dyn") {
+				return xaeT18bExpandDynIn(texpr, smap, tpset, submap, visiting, b0)
 			} else if alTruthy(xaeEffArgShapeP(hd)) {
 				se := xaeSubstEffElems(texpr, submap, nil)
 				sz := func() any { if pairp(se) { return alWrap((1 + xaeProperListLenLoop(se, 0))) }; return 1 }()
@@ -1220,6 +1226,8 @@ func xaeValidateExprTypes(expr any, smap any, tpset any, effset any) any {
 				return xaeT18ValidateSomeTypes(hn, args, smap, tpset, effset)
 			} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
 				return xaeT18ValidateIfmatchTypes(hn, args, smap, tpset, effset)
+			} else if alEqual(hn, "pack-dyn") {
+				return xaeT18bValidatePackDynExpr(args, smap, tpset, effset)
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
 				alEqual(hn, "defun") ||
@@ -1377,6 +1385,8 @@ func xaeTypeExprP(expr any, smap any, tpset any) any {
 			return alAnd((n >= 1), func() any { return xaeTypeExprListP(args, smap, tpset) })
 		} else if alEqual(s, "struct") {
 			return alAnd((n == 1), func() any { return xaeTypeExprP(alHead(args), smap, tpset) })
+		} else if alEqual(s, "dyn") {
+			return xaeT18bDynTypeExprP(args, smap, tpset)
 		} else if (alEqual(s, "fn") || alEqual(s, "function")) {
 			return alAnd(
 				alOr(
@@ -2269,6 +2279,8 @@ func xaeNormType(typ0 any, tpset any, smap any) any {
 			return xaeNormOptType(func() any { if pairp(alTail(typ)) { return xaeNormType(alHead(alTail(typ)), tpset, smap) }; return 0 }())
 		} else if (alEqual(hs, "struct") && pairp(alTail(typ)) && symbolp(alHead(alTail(typ)))) {
 			return xaeStructPt(stringDowncase(alStr(alHead(alTail(typ)))))
+		} else if alEqual(hs, "dyn") {
+			return xaeT18bNormDyn(typ, smap)
 		} else {
 			return xaeStructPt(hs)
 		}
@@ -2444,6 +2456,8 @@ func xaeTypeExpectedName(pt any) string {
 		return alCat("'", alSub(pt, 4, alLen(pt)))
 	} else if alTruthy(xaeStrPfxP(pt, "rec:")) {
 		return alSub(pt, 4, alLen(pt))
+	} else if alTruthy(xaeStrPfxP(pt, "dyn:")) {
+		return alCat("(dyn ", alSub(pt, 4, alLen(pt)), ")")
 	} else if alTruthy(xaeT12LenvarPtP(pt)) {
 		return xaeT12LenvarName(pt)
 	} else if stringp(pt) {
@@ -2604,6 +2618,8 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 		return xaeT12SingletonOkP(pt, v)
 	} else if alTruthy(xaeStrPfxP(pt, "rec:")) {
 		return xaeT15RecOkP(pt, v, smap)
+	} else if alTruthy(xaeStrPfxP(pt, "dyn:")) {
+		return xaeT18bDynOkP(pt, v, smap)
 	} else if alTruthy(xaeT12LenvarPtP(pt)) {
 		return xaeTypeOkP(xaeT12LenvarHead(pt), v, smap)
 	} else if (stringp(pt) && (alLen(pt) > 4) && alEqual(alSub(pt, 0, 4), "tup:")) {
@@ -3876,6 +3892,8 @@ func xaeT15InferSeqRawTy(es any, env any, ctx any) any {
 func xaeT15InferCallRawTy(h string, args any, env any, ctx any) any {
 	if alEqual(h, "quote") {
 		return xaeT15QuoteRawTy(args)
+	} else if (alEqual(h, "pack-dyn") && pairp(args)) {
+		return []any{alSym("dyn"), alHead(args)}
 	} else if alEqual(h, "__xa_vec_lit") {
 		return alSym("vec")
 	} else if (alEqual(h, "let") || alEqual(h, "let*") || alEqual(h, "par-let")) {
@@ -3943,6 +3961,8 @@ func xaeT15InferCallRawTy(h string, args any, env any, ctx any) any {
 			}
 		} else if (!(alGet(smap, alSym(alCat("__t15_ctor:", h))) == nil)) {
 			return alGet(smap, alSym(alCat("__t15_ctor:", h)))
+		} else if (!(alGet(smap, alSym(alCat("__t15_gctor:", h))) == nil)) {
+			return xaeT18bInferT15Gctor(alGet(smap, alSym(alCat("__t15_gctor:", h))), args, env, ctx)
 		} else if ((alLen(h) > 5) &&
 			alEqual(alSub(h, 0, 5), "make-") &&
 			(!(alGet(smap, alSym(alCat("__stype:", alSub(h, 5, alLen(h))))) == nil)) &&

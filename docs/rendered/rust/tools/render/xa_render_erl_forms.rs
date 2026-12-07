@@ -474,6 +474,8 @@ pub fn xar_erl_tvar_used_list_p(tp: Val, xs: Val) -> Val {
 pub fn xar_erl_tvar_used_p(tp: Val, ty: Val) -> Val {
     if al_truthy(&(xar_t15_record_p(ty))) {
         xar_t15_erl_record_tvar_used_p(tp, ty)
+    } else if al_truthy(&(xar_t18b_dyn_type_p(ty))) {
+        None
     } else if symbolp(ty) {
         let (_isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         (nm == tp)
@@ -565,6 +567,8 @@ pub fn xar_erl_type_safe_list_p(xs: Val, env: Val, stbl: Val, tpset: Val, safe_s
 pub fn xar_erl_type_safe_p(ty: Val, env: Val, stbl: Val, tpset: Val, safe_set: Val) -> Val {
     if al_truthy(&(xar_t15_record_p(ty))) {
         xar_t15_erl_record_safe_p(ty, env, stbl, tpset, safe_set)
+    } else if al_truthy(&(xar_t18b_dyn_type_p(ty))) {
+        true
     } else if al_truthy(&(xar_t15_projection_trait(ty, stbl))) {
         true
     } else if symbolp(ty) {
@@ -1144,7 +1148,7 @@ pub fn xar_erl_render_trait(f: Val, env: Val, stbl: Val, doc: Val, annotate: Val
         let tpset = (if (tyvar == "") { None } else { xar_tparam_strs_to_set(vec![tyvar], HashMap::new()) });
         let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
         let ann = (if al_truthy(&(annotate)) { xar_erl_annotate_line(f) } else { "" });
-        concat(doc, ann, "% ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", xar_erl_trait_supers_note(f, tname, stbl), xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None), xar_erl_trait_defaults_note(f, kw, stbl), "\n")
+        concat(doc, ann, "% ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", xar_t18b_trait_eff_comment(f, "% "), xar_erl_trait_supers_note(f, tname, stbl), xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None), xar_erl_trait_defaults_note(f, kw, stbl), "\n")
     }
 }
 
@@ -1472,7 +1476,21 @@ pub fn xar_erl_stub_def_p(d: Val, stbl: Val) -> bool {
 /// last impl, the monomorphic forwarders under the trait's declaring module.
 pub fn xar_erl_render_impl(f: Val, env: Val, stbl: Val, doc: Val, annotate: Val) -> Val {
     if al_truthy(&(xar_t15_impl_p(f, env, stbl))) {
-        xar_t15_erl_render_impl(f, env, stbl, doc, annotate)
+        let cm = xar_erl_env_curmod(env);
+        let tkey = xar_resolve_trait_key_raw(
+            xar_t15_impl_trait(f).to_string(),
+            cm,
+            xar_erl_env_aliases(env),
+            xar_erl_env_unqual(env),
+            stbl
+        );
+        let recs = xar_trait_impl_recs(tkey, stbl);
+        let ddisp = if al_truthy(&(xar_impl_is_last_rec_p(f, cm, recs))) {
+            xar_t18b_erl_dyn_dispatchers(tkey, recs, env, stbl)
+        } else {
+            ""
+        };
+        concat(xar_t15_erl_render_impl(f, env, stbl, doc, annotate), ddisp)
     } else {
         let (traw, ty) = xar_impl_hdr(f);
         let cm = xar_erl_env_curmod(env);
@@ -1497,7 +1515,8 @@ pub fn xar_erl_render_impl(f: Val, env: Val, stbl: Val, doc: Val, annotate: Val)
         } else {
             ""
         };
-        concat(doc, ann, "% ", xar_sanitize_comment(concat("Alien impl (", tname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_erl_render_impl_defs(mems, env, stbl, annotate, None), xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None), disp)
+        let ddisp = (if al_truthy(&(is_last)) { xar_t18b_erl_dyn_dispatchers(tkey, recs, env, stbl) } else { "" });
+        concat(doc, ann, "% ", xar_sanitize_comment(concat("Alien impl (", tname, " ", xar_ty_expr_label(ty), ")"), None), "\n", xar_erl_render_impl_defs(mems, env, stbl, annotate, None), xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None), disp, ddisp)
     }
 }
 

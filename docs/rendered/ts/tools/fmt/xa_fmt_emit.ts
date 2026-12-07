@@ -350,7 +350,7 @@ function xafEmitTraitHdrRest(src: string, items: readonly (readonly unknown[])[]
     const needNl = (al_bool((curCol < 0n)) || al_bool((!(tr === null))));
     const icol = (al_truthy(needNl) ? al_wrap((col + 2n)) : al_wrap((curCol + 1n)));
     const pfx = (al_truthy(needNl) ? ("\n" + xafEmitTriv(tr, icol, null) + xafSpaces(icol)) : " ");
-    const bs = xafEmitItemBody(src, it, icol);
+    const bs = xafT18bEmitTraitHdrItem(src, it, icol);
     const nextCol = (((al_len(eol) > 0n) || al_truthy(xafHasNl(bs))) ? -1n : al_wrap((icol + al_len(bs))));
     return xafEmitTraitHdrRest(src, tail(items), col, nextCol, cons((pfx + bs), acc));
   }
@@ -367,7 +367,7 @@ export function xafEmitTraitImpl(src: unknown, hn: unknown, args: unknown, hdS: 
     (xafItemTriv(a0) === null)
       ? (() => {
         const a0Col = (col + al_len(hn) + 2n);
-        const a0S = xafEmitItemBody(src, a0, a0Col);
+        const a0S = xafT18bEmitTraitHdrItem(src, a0, a0Col);
         const endCol = (
           ((al_len(xafItemEol(a0)) > 0n) || al_truthy(xafHasNl(a0S)))
             ? -1n

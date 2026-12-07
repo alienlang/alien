@@ -498,11 +498,14 @@
           (t acc))))))
 
 ;; Resolves the trait names constraining each type parameter of a parameterized impl through the module's
-;; scope, leaving a bare or malformed parameter for the trait validator to report.
+;; scope (and the `:where` constraints after a keyword, as in a generic header), leaving a bare or malformed
+;; parameter for the trait validator to report.
 (def xa-mod-rw-pimpl-tps (ps env acc)
   (cond
     ((null ps) (reverse acc))
     ((not (pairp ps)) (xa-rev-prepend acc ps))
+    ((xa-trmp-kw-p (car ps))
+     (xa-rev-prepend acc (cons (car ps) (xa-mod-rw-where-cons (cdr ps) (xa-mod-pimpl-tp-set (reverse acc) (xa-nth-safe 11 env)) env nil))))
     (t (xa-mod-rw-pimpl-tps (cdr ps) env (cons (xa-mod-rw-hdr-tcon (car ps) env) acc)))))
 
 ;; Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
@@ -1565,7 +1568,7 @@
              (let ((_ok (xa-mod-chk-priv-loop-ex (list f) privmap (xa-mod-decl-own f) chk-types-p)))
                (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc))))
             ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
-             (if (and hasauth (pairp (cdr f)) (stringp (nth 1 f)))
+             (if (and hasauth (pairp (cdr f)) (stringp (nth 1 f)) (null (xa-trdyn-name-p (nth 1 f))))
                (let ((tname (nth 1 f)))
                  (if (>= (string-find tname "/" 0) 0)
                    (let* ((cr (xa-mod-ac-consume (cat "typ:" tname) authcounts))

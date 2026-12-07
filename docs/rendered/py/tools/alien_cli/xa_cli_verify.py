@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 25 effectful]
 # effects: sys-exec=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -784,10 +784,22 @@ def xac_is_impl_form_p(f: Any) -> bool:
         )
     )
 
-# Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
-# parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
-# `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
-# `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
+# Ignore symbol and grouped effect arguments when counting value type targets in an impl application.
+# local
+def xac_impl_has_type_target_p(args: Any) -> bool:
+    return (
+        (
+            xac_impl_has_type_target_p(tail(args))
+            if ((head(args) is None) or
+                al_truthy(xac_fn_eff_sym_p(head(args), True)) or
+                (pairp(head(args)) and al_truthy(xac_fn_eff_list_p(head(args)))))
+            else True
+        )
+        if pairp(args)
+        else None
+    )
+
+# Require a value target in a proper trait application, ignoring its trailing effects.
 def xac_impl_constrained_p(f: Any) -> bool:
     return (
         (
@@ -799,14 +811,18 @@ def xac_impl_constrained_p(f: Any) -> bool:
                                 (
                                     (
                                         (
-                                            lambda h:
-                                                al_bool((not (al_equal(h, "def") or
-                                                    al_equal(h, "defun") or
-                                                    al_equal(h, "def-") or
-                                                    al_equal(h, "defun-local") or
-                                                    ((al_len(h) > 0) and al_num_eq(al_at(h, 0), 58)))))
-                                        )(string_downcase(str(head(y))))
-                                        if (xac_proper_list_len_loop(y, 0) >= 1)
+                                            (
+                                                lambda h:
+                                                    al_bool((not (al_equal(h, "def") or
+                                                        al_equal(h, "defun") or
+                                                        al_equal(h, "def-") or
+                                                        al_equal(h, "defun-local") or
+                                                        ((al_len(h) > 0) and al_num_eq(al_at(h, 0), 58)))))
+                                            )(string_downcase(str(head(y))))
+                                            if al_truthy(xac_impl_has_type_target_p(tail(y)))
+                                            else None
+                                        )
+                                        if (xac_proper_list_len_loop(y, 0) >= 2)
                                         else None
                                     )
                                     if (not (head(y) is None))

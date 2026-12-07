@@ -2572,7 +2572,9 @@ export function xalModRwTypeEval(texpr: unknown, tpset: unknown, env: unknown, k
       return xalModRwTypeCont(cons(true, texpr), tpset, env, kstk);
     } else {
       const s = al_str(texpr);
-      if (((al_len(s) > 0n) && (al_at(s, 0n) === 33n))) {
+      if ((((al_len(s) > 0n) && (al_at(s, 0n) === 33n)) ||
+        al_equal(stringDowncase(s), "dyn") ||
+        al_equal(s, "="))) {
         return xalModRwTypeCont(cons(true, texpr), tpset, env, kstk);
       } else {
         return xalModRwTypeCont(xalModRwSym(texpr, tpset, true, env), tpset, env, kstk);
@@ -2931,6 +2933,11 @@ export function xalModRwExprEval(expr: unknown, lex: unknown, env: unknown, kstk
         } else {
           return xalModRwExprEval(head(args), lex, env, cons([6n, hd, tail(args), lex], kstk));
         }
+      } else if ((al_equal(hn, "pack-dyn") && (xalProperListLen(args) === 2n))) {
+        return xalLetOk(
+          (sp(xalModRwType(head(args), null, env)))(),
+          xalModRwExprList(tail(args), lex, env, cons([1n, [hd, sp]], kstk))
+        );
       } else if ((al_equal(hn, "if") ||
         al_equal(hn, "and") ||
         al_equal(hn, "or") ||
@@ -3431,9 +3438,22 @@ export function xalModRwTraitSpec(m: unknown, curmod: unknown, env2: unknown): u
       ),
       (() => {
         const lex0 = tail(pr);
+        const tail0 = tail(tail(tail(tail(m))));
+        const hasCap = (
+          pairp(tail0)
+            ? al_or(
+              xalSymBangP(head(tail0)),
+              () => (pairp(head(tail0)) ? xalSymBangP(head(head(tail0))) : null)
+            )
+            : null
+        );
+        const tail1 = (al_truthy(hasCap) ? tail(tail0) : tail0);
         return xalLetOk(
-          (rr(xalModRwRetSig(nth(3n, m), lex0, env2)))(cr(xalModRwContractsBody(tail(tail(tail(tail(m)))), lex0, env2, null))),
-          cons(true, cons(nnm, cons(head(pr), cons(sym("->"), cons(rr, cr)))))
+          (rr(xalModRwRetSig(nth(3n, m), lex0, env2)))(cr(xalModRwContractsBody(tail1, lex0, env2, null))),
+          (() => {
+            const tail2 = (al_truthy(hasCap) ? cons(head(tail0), cr) : cr);
+            return cons(true, cons(nnm, cons(head(pr), cons(sym("->"), cons(rr, tail2)))));
+          })()
         );
       })()
     );
@@ -3672,21 +3692,28 @@ export function xalModRwTypeAll(ts: unknown, tpset: unknown, env: unknown, acc: 
   }
 }
 
-/** Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained. */
+/** Collects the type variables of a parameterized impl's `((a Ord) b !e :where ...)` parameter list. */
 export function xalModImplCstrTvs(cs: unknown, acc: unknown): unknown {
   if ((!pairp(cs))) {
     return acc;
+  } else if (al_eq(head(cs), sym(":where"))) {
+    return acc;
   } else {
-    return xalModImplCstrTvs(tail(cs), ((pairp(head(cs)) && symbolp(head(head(cs)))) ? mapPut(acc, stringDowncase(al_str(head(head(cs)))), true) : ((symbolp(head(cs)) && (!(head(cs) === null))) ? mapPut(acc, stringDowncase(al_str(head(cs))), true) : acc)));
+    return xalModImplCstrTvs(tail(cs), ((pairp(head(cs)) && symbolp(head(head(cs)))) ? mapPut(acc, stringDowncase(al_str(head(head(cs)))), true) : ((symbolp(head(cs)) && (!(head(cs) === null)) && (!al_truthy(xalSymBangP(head(cs))))) ? mapPut(acc, stringDowncase(al_str(head(cs))), true) : acc)));
   }
 }
 
-/** Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept. */
+/** Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b !e :where ...)`. */
 export function xalModRwImplCstrs(cs: unknown, env: unknown, acc: unknown): unknown {
   if ((cs === null)) {
     return cons(true, reverse(acc));
   } else if ((!pairp(cs))) {
     return cons(null, "Trait error: malformed impl constraint list");
+  } else if (al_eq(head(cs), sym(":where"))) {
+    return xalLetOk(
+      (wr(xalModRwWhereCons(tail(cs), env, null)))(),
+      cons(true, xalModRevOnto(acc, cons(head(cs), wr)))
+    );
   } else if ((symbolp(head(cs)) && (!(head(cs) === null)) && (!(al_eq(head(cs), true))))) {
     return xalModRwImplCstrs(tail(cs), env, cons(head(cs), acc));
   } else if ((!(pairp(head(cs)) && al_truthy(xalProperListP(head(cs))) && (xalProperListLen(head(cs)) >= 2n)))) {

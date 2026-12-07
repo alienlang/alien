@@ -635,9 +635,12 @@
 ;; Render a Wave-T9C trait as a Go constraint interface embedding its supertraits, plus the defaults
 ;; struct its impls embed.
 (def xar-go-render-trait-env (f env stbl)
-  (if (xar-t15-trait-p f)
-    (xar-t15-go-render-trait f env stbl)
-    (bind (traw tyvar) (xar-trait-hdr f)
+  (cond
+    ((xar-t15-trait-p f)
+     (cat (xar-t18b-trait-eff-comment f "// ") (xar-t15-go-render-trait f env stbl) (xar-t18b-go-t15-dyn-iface f env stbl)))
+    ((xar-t18b-trait-is-dyn-p f)
+     (xar-t18b-go-dyn-trait f env stbl))
+    (t (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
            (tname (xar-go-trait-name-in traw env stbl kw))
            (tv (if (equal tyvar "") "" (xar-go-pascal-ident tyvar kw)))
@@ -647,8 +650,9 @@
            (sups (xar-map-list (xar-trait-super-raws f)
                    (lambda (r) (cat "\t" (xar-go-trait-name-in r env stbl kw) (if (equal tv "") "" (cat "[" tv "]")) "\n")))))
       (cat "// " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
+        (xar-t18b-trait-eff-comment f "// ")
         "type " tname (if (equal tv "") "" (cat "[" tv " any]")) " interface {\n" (bytes-concat sups) body "}\n\n"
-        (xar-go-trait-defaults f tname tv env stbl-tp kw tpset))))))
+        (xar-go-trait-defaults f tname tv env stbl-tp kw tpset)))))))
 
 ;; Go spelling of the reference a trait's defaults struct makes to one default's shared function,
 ;; resolved through the scope like any call so a module-homed function gets its flattened name.
@@ -752,12 +756,14 @@
                (vlen (xar-ty-sized-len ty))
                (lchk (if (fx>= vlen 0) (cat " && len(" vn ".(" gty ")) == " (str vlen)) "")))
           (bind (params _hr _rt) (xar-def-sig-parts d)
-            (let ((call (cat fn "(" (xar-go-assert-args fnames params ienv stbl-a kw nil) ")")))
+            (let ((pclause (xar-t18b-go-pstruct-fwd-clause f d tkey mlow fnames vn last ienv stbl kw))
+                  (call (cat fn "(" (xar-go-assert-args fnames params ienv stbl-a kw nil) ")")))
               (xar-go-forwarder-clauses (cdr recs) tkey mlow fnames vn env stbl kw
-                (cons (if last
-                        (cat "\treturn " call "\n")
-                        (cat "\tif _, ok := " vn ".(" gty "); ok" lchk " {\n"
-                          "\t\treturn " call "\n\t}\n"))
+                (cons (cond
+                        ((not (null pclause)) pclause)
+                        (last (cat "\treturn " call "\n"))
+                        (t (cat "\tif _, ok := " vn ".(" gty "); ok" lchk " {\n"
+                             "\t\treturn " call "\n\t}\n")))
                   acc)))))))))
 
 ;; Symbol table spelling a parameterized impl's type parameters as `any`, the element type a Go
@@ -846,7 +852,7 @@
 ;; impls of declared traits), and the monomorphic forwarders.
 (def xar-go-render-impl-env (f env stbl)
   (if (xar-t15-impl-p f env stbl)
-    (xar-t15-go-render-impl f env stbl)
+    (cat (xar-t15-go-render-impl f env stbl) (xar-t18b-go-dyn-impl-extra f env stbl))
     (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
@@ -864,23 +870,27 @@
                                  (xar-str-in-list-p (string-downcase (xar-impl-member-name d)) (xar-impl-mono-stub-lows f))))))
            (bodies (xar-go-render-impl-bodies (xar-impl-renamed-members-in f tkey cm) env stbl nil))
            (tf (xar-trait-form-of tkey stbl))
+           (is-dyn (and (not (null tf)) (xar-t18b-trait-is-dyn-p tf)))
            (recs (xar-trait-impl-recs tkey stbl))
            (gen (if (null tf) nil (bind (_tr tyv) (xar-trait-hdr tf) (not (equal tyv "")))))
            (tystr (xar-go-render-type ty kw env stbl-ip))
            (embeds (if (null tf) nil (xar-go-impl-embeds f tf ty tystr gen tpset env stbl kw)))
-           (conf (if (or (null tf) (not (null cs)))
+           (conf (if (or (null tf) (not (null cs)) is-dyn)
                    ""
                    (cat "var _ " tname (if gen (cat "[" tystr "]") "") " = " recv0 "{}\n\n")))
+           (dyn-extra (if is-dyn (xar-t18b-go-dyn-impl-extra f env stbl) ""))
+           (pstruct-extra (xar-t18b-go-pstruct-methods f tkey base tvars stbl-ip env stbl kw))
            (fwd (if (xar-impl-is-last-rec-p f cm recs)
                   (xar-go-trait-forwarders (xar-trait-method-lows tf (xar-trait-impls tkey stbl))
                     tkey tf recs env stbl kw nil)
                   "")))
-      (cat bodies
+      (cat bodies pstruct-extra
         "// " (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") nil) "\n"
-        "type " recv0 (if (null tvars) "" (cat "[" (string-join (xar-map-list tvars (lambda (v) (cat v " any"))) ", ") "]"))
-        (if (null embeds) " struct{}\n\n" (cat " struct {\n" (bytes-concat (xar-map-list embeds (lambda (e) (cat "\t" e "\n")))) "}\n\n"))
-        (xar-go-impl-methods ds recv base env stbl-ip kw nil)
-        conf fwd)))))
+        (if is-dyn ""
+          (cat "type " recv0 (if (null tvars) "" (cat "[" (string-join (xar-map-list tvars (lambda (v) (cat v " any"))) ", ") "]"))
+            (if (null embeds) " struct{}\n\n" (cat " struct {\n" (bytes-concat (xar-map-list embeds (lambda (e) (cat "\t" e "\n")))) "}\n\n"))
+            (xar-go-impl-methods ds recv base env stbl-ip kw nil)))
+        conf dyn-extra fwd)))))
 
 ;; Map each lowercased parameterized-impl type parameter to its Go name.
 (def- xar-go-impl-tpset (cs tvars m)

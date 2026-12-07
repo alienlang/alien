@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 153 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_add_trait_defs/2, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_pat_eval/5, xa_mod_pat_rich/4, xa_mod_pat_rich_slots/5, xa_mod_rw_bform/5, xa_list_head_n/2, xa_list_head_n_acc/3, xa_mod_rw_some_spec/3, xa_mod_rw_some_ents/4, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4]).
+-export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_add_trait_defs/2, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_dyn_spec/3, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_pat_eval/5, xa_mod_pat_rich/4, xa_mod_pat_rich_slots/5, xa_mod_rw_bform/5, xa_list_head_n/2, xa_list_head_n_acc/3, xa_mod_rw_some_spec/3, xa_mod_rw_some_ents/4, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4]).
 
 %% Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
 xa_mod_alpha_p(C) ->
@@ -1239,9 +1239,34 @@ xa_mod_rw_type_eval(Texpr, Tpset, Env, Kstk) ->
             true -> xa_mod_rw_type_cont(Texpr, Tpset, Env, Kstk);
             false -> xa_mod_rw_type_cont(xa_mod_rw_sym(Texpr, Tpset, true, Env), Tpset, Env, Kstk)
         end;
-        false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso al_truthy(xa_proper_list_p(Texpr))) of
-            true -> xa_mod_rw_type_list(Texpr, Tpset, Env, Kstk);
-            false -> xa_mod_rw_type_cont(Texpr, Tpset, Env, Kstk)
+        false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso
+            is_atom(al_car(Texpr)) andalso
+            (string:lowercase(al_str(al_car(Texpr))) =:= "dyn") andalso
+            al_pairp(al_cdr(Texpr)) andalso
+            al_null(al_cdr(al_cdr(Texpr)))) of
+            true -> xa_mod_rw_type_cont(
+                [al_car(Texpr), xa_mod_rw_dyn_spec(al_nth(1, Texpr), Tpset, Env)],
+                Tpset,
+                Env,
+                Kstk
+            );
+            false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso al_truthy(xa_proper_list_p(Texpr))) of
+                true -> xa_mod_rw_type_list(Texpr, Tpset, Env, Kstk);
+                false -> xa_mod_rw_type_cont(Texpr, Tpset, Env, Kstk)
+            end
+        end
+    end.
+
+%% Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
+%% types (effect arguments stay as written) through the type scope.
+xa_mod_rw_dyn_spec(Spec, Tpset, Env) ->
+    case is_atom(Spec) of
+        true -> xa_mod_rw_sym(Spec, nil, nil, Env);
+        false -> case ((is_list(Spec) andalso Spec =/= []) andalso
+            al_truthy(xa_proper_list_p(Spec)) andalso
+            is_atom(al_car(Spec))) of
+            true -> al_cons(xa_mod_rw_sym(al_car(Spec), nil, nil, Env), xa_mod_rw_type_all(al_cdr(Spec), Tpset, Env, nil));
+            false -> Spec
         end
     end.
 
@@ -3149,11 +3174,19 @@ xa_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                                                                         (Hn =:= "future") orelse
                                                                         (Hn =:= "->>")) of
                                                                         true -> xa_mod_rw_expr_list(Args, Lex, Env, al_cons([1, [Hd]], Kstk));
-                                                                        false -> case (Hn =:= "__xa_setq") of
-                                                                            true -> V = xa_mod_rw_sym(al_car(Args), Lex, nil, Env),
-                                                                            xa_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons([1, [Hd, V]], Kstk));
-                                                                            false -> Nhd = xa_mod_rw_csym(Hd, Lex, Env, xa_mfl_memq(Expr, al_nth(8, Env))),
-                                                                            xa_mod_rw_expr_list(Args, Lex, Env, al_cons([1, [Nhd]], Kstk))
+                                                                        false -> case ((Hn =:= "pack-dyn") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                            true -> xa_mod_rw_expr_list(
+                                                                                al_cdr(Args),
+                                                                                Lex,
+                                                                                Env,
+                                                                                al_cons([1, [Hd, xa_mod_rw_dyn_spec(al_car(Args), xa_nth_safe(11, Env), Env)]], Kstk)
+                                                                            );
+                                                                            false -> case (Hn =:= "__xa_setq") of
+                                                                                true -> V = xa_mod_rw_sym(al_car(Args), Lex, nil, Env),
+                                                                                xa_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons([1, [Hd, V]], Kstk));
+                                                                                false -> Nhd = xa_mod_rw_csym(Hd, Lex, Env, xa_mfl_memq(Expr, al_nth(8, Env))),
+                                                                                xa_mod_rw_expr_list(Args, Lex, Env, al_cons([1, [Nhd]], Kstk))
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

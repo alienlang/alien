@@ -1,1 +1,1 @@
-COMPILE-ERROR: Trait error: effect parameters are not supported in the header of trait ord
+COMPILE-ERROR: Trait error: trait ord expects at least 1 type parameter

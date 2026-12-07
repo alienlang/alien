@@ -361,11 +361,7 @@ pub fn xae_xat_audit_top_form(f: Val, smap: Val) -> Val {
         if ((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) {
             xae_xat_audit_top_def(f, smap)
         } else if (hn == "impl") {
-            if pairp(tail(f)) {
-                xae_xat_audit_top_impl(tail(tail(f)), smap)
-            } else {
-                true
-            }
+            xae_t18b_audit_top_impl(tail(f), smap)
         } else if (hn == "progn") {
             xae_xat_audit_program(tail(f), smap)
         } else if (hn == "__xa_mod_top") {
@@ -787,8 +783,9 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
         let _trm = xae_chk_not_trait_method(fname, smap);
         let cns = al_at(hinfo, 5);
         let wcons = al_vec_get_or(hinfo, 6, None);
+        let _sh = xae_t18b_chk_hdr_shorthand(head(args), fname.to_string(), smap);
         let _cns = xae_validate_constraints(cns, fname.to_string(), smap);
-        let _wcns = xae_t15_validate_where_cons(wcons, fname.to_string(), al_at(hinfo, 2), smap);
+        let _wcns = xae_t18b_validate_where_cons(wcons, fname.to_string(), al_at(hinfo, 2), al_at(hinfo, 4), smap);
         let tpset = if pairp(head(args)) {
             al_at(hinfo, 2)
         } else {
@@ -863,7 +860,8 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
                 effset,
                 al_at(hinfo, 3),
                 (if al_truthy(&(has_ret)) { has_ret } else { xae_caps_typed_params_p(head(tail(args))) }),
-                head(tail(args))
+                head(tail(args)),
+                wcons
             )
         );
         let ng0 = xae_env_define_global(fname, clo, genv);
@@ -1464,6 +1462,8 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         xae_eval_trait(args, genv)
     } else if __xar_case_k == sym("impl") {
         xae_eval_impl(args, genv)
+    } else if __xar_case_k == sym("pack-dyn") {
+        xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
     } else if __xar_case_k == sym("__xae_b_tcon_chk") {
         xae_eval_trait_check_form(args, lenv, genv)
     } else if __xar_case_k == sym("match") {
@@ -1784,22 +1784,25 @@ pub fn xae_thread_bad_head_p(hn: Val) -> Val {
                                                                                                                                         (
                                                                                                                                             (hn == "impl") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "import") ||
+                                                                                                                                                (hn == "pack-dyn") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "export") ||
+                                                                                                                                                    (hn == "import") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "setq") ||
+                                                                                                                                                        (hn == "export") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "defvar") ||
+                                                                                                                                                            (hn == "setq") ||
                                                                                                                                                             (
-                                                                                                                                                                (hn == "while") ||
+                                                                                                                                                                (hn == "defvar") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (hn == "with-arena") ||
+                                                                                                                                                                    (hn == "while") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (hn == "catch-return") ||
+                                                                                                                                                                        (hn == "with-arena") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (hn == "return-val") ||
-                                                                                                                                                                            ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                                            (hn == "catch-return") ||
+                                                                                                                                                                            (
+                                                                                                                                                                                (hn == "return-val") ||
+                                                                                                                                                                                ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                                            )
                                                                                                                                                                         )
                                                                                                                                                                     )
                                                                                                                                                                 )

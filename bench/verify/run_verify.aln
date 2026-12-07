@@ -6905,6 +6905,19 @@
          (cons 'err (cat "Expected-failure fixture " (car names) ".lean failed for an unexpected reason:\n" out)))
         (t (rv-t15-expected-failures (cdr names) rmap))))))
 
+;; Wave-T18B Pillar B expected-failure extraction job (docs/WAVE-T18-DESIGN.md sections 10.1 and 12.2): a forged
+;; pure trait instance invoking an !io helper must be rejected by alien-lean extraction for purity, never accepted.
+(def rv-t18b-expected-failures (rmap)
+  (let* ((r (get-or rmap "neg:t18b_forged_pure_io_neg" nil))
+         (out (if (null r) "" (cat (at r 2) (at r 3)))))
+    (cond
+      ((null r) (cons 'err "Expected-failure fixture t18b_forged_pure_io_neg.aln did not run"))
+      ((fx= (at r 1) 0)
+       (cons 'err "Expected-failure fixture t18b_forged_pure_io_neg.aln was ACCEPTED by alien-lean (it must fail)"))
+      ((not (and (fx>= (string-find out "purity violation" 0) 0) (fx>= (string-find out "io-helper" 0) 0)))
+       (cons 'err (cat "Expected-failure fixture t18b_forged_pure_io_neg.aln failed for an unexpected reason:\n" out)))
+      (t (cons 'ok t)))))
+
 ;; Verify all 6 security suites' axiom reports, public theorem counts, and minimum theorem thresholds.
 ;; Returns (ok . #(summary-map total-theorems opt-proved-map)) or (err . msg).
 (def rv-verify-security-suites (suites rmap raw-map strip-map sum-map total-thms opt-proved) !io
@@ -7393,7 +7406,12 @@
                                                                 (vec "neg:t18_neg_vec_set_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_vec_set_bad_elem.lean")) nil nil step-timeout)
 (vec "neg:t18a_neg_closed_skip" (list lean-bin (sh/path-join verify-dir "t18a_neg_closed_skip.lean")) nil nil step-timeout)
                                                                 (vec "neg:t18a_neg_fix61_bigint" (list lean-bin (sh/path-join verify-dir "t18a_neg_fix61_bigint.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18a_neg_trap_default" (list lean-bin (sh/path-join verify-dir "t18a_neg_trap_default.lean")) nil nil step-timeout)))
+                                                                (vec "neg:t18a_neg_trap_default" (list lean-bin (sh/path-join verify-dir "t18a_neg_trap_default.lean")) nil nil step-timeout)
+                                                                (vec "neg:t18b_forged_pure_io_neg"
+                                                                     (list alien-lean "--file" (sh/path-join verify-dir "t18b_forged_pure_io_neg.aln")
+                                                                           "--out" (sh/path-join tmp-dir "t18b_forged_pure_io_neg.lean")
+                                                                           "--module" "T18bForgedPureIoNeg")
+                                                                     nil nil step-timeout)))
 
                                                      (w1-st (if (null lean-st-log)
                                                               (cons (vec "selftest" (list alien-lean "--self-test" "--lean" lean-bin "--jobs" (str st-jobs)) nil nil step-timeout) w1-core)
@@ -7466,6 +7484,11 @@
                                                                 ((not (fx>= (string-find st-out "[PASS] t18a-patterns-lean4" 0) 0))
                                                                  (cons 'err (cat "alien-lean --self-test did not report [PASS] t18a-patterns-lean4 (live record and"
                                                                                  " type patterns, aIsFix61, lazy defaults and their kernel-refuted negatives)")))
+                                                                ((not (eq (car (rv-t18b-expected-failures rmap)) 'ok))
+                                                                 (rv-t18b-expected-failures rmap))
+                                                                ((not (fx>= (string-find st-out "[PASS] t18b-eff-traits-dyn-lean4" 0) 0))
+                                                                 (cons 'err (cat "alien-lean --self-test did not report [PASS] t18b-eff-traits-dyn-lean4"
+                                                                                 " (pure effect-trait monomorphization, fail-closed impure/dyn checks, and kernel-refuted negative)")))
                                                                 ((not (fx= (at r-laws 1) 0))
                                                                  (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
                                                                 ((not (fx= (at r-ir1-p 1) 0))

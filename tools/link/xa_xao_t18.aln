@@ -274,3 +274,424 @@
     (xal-st-xif-build comp "cross-unit &borrow escape"
       (list "(def keep ((v (&vec i64))) -> (vec i64) v)" "(def main () -> i64 (len (keep (vec 1))))")
       "Borrow error: borrowed parameter v of keep cannot be returned" t)))
+
+
+;;; ---- Pillar B: t18 marker, trait2/impl2 effect slots
+
+;; True for the two exact XIF1 feature markers accepted by the Wave-T18 linker: t15 and t18.
+(def xal-t18-feat-marker-p ((m str)) -> bool
+  (or (equal m "(__xa_xif_feat \"t15\")") (equal m "(__xa_xif_feat \"t18\")")))
+
+;; Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/xa_comp_mac_struct.aln.
+(def xal-t18-cap-base-p ((low str)) -> bool
+  (or (equal low "io")
+      (equal low "fs-ro")
+      (equal low "fs-rw")
+      (equal low "fs")
+      (equal low "net")
+      (equal low "exec")
+      (equal low "actors")
+      (equal low "jit")
+      (equal low "try")
+      (equal low "dyn")
+      (equal low "ffi")))
+
+;; FBIP-capable container base names, mirroring `xa-type-fbip-base-p` in src/xa_comp_mac.aln.
+(def xal-t18-fbip-base-p ((low str)) -> bool
+  (or (equal low "strbuf")
+      (equal low "vec")
+      (equal low "map")
+      (equal low "i64-vec")
+      (equal low "f64-vec")
+      (equal low "f32-vec")
+      (equal low "i32-vec")
+      (equal low "u8-vec")))
+
+;; True for a lowercase `"!cap"` capability string (excluding `!pure` and effect variables).
+(def xal-t18-cap-str-p (x) -> bool
+  (and (stringp x) (fx>= (len x) 2) (fx= (at x 0) 33) (equal x (string-downcase x))
+       (xal-t18-cap-base-p (sub x 1 (len x)))))
+
+;; True for a valid lowercase `"!e"` effect variable string (not pure, unique, a capability, or an FBIP base).
+(def xal-t18-eff-var-str-p (x) -> bool
+  (and (stringp x) (fx>= (len x) 2) (fx= (at x 0) 33) (equal x (string-downcase x))
+       (fx< (string-find x "/" 0) 0) (fx< (string-find x " " 0) 0)
+       (let ((low (sub x 1 (len x))))
+         (and (not (equal low "pure"))
+              (not (equal low "unique"))
+              (not (xal-t18-cap-base-p low))
+              (not (xal-t18-fbip-base-p low))))))
+
+;; True for a proper list of valid effect variable strings.
+(def xal-t18-eff-vars-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-eff-var-str-p (car xs)) (xal-t18-eff-vars-p (cdr xs)))
+    (t nil)))
+
+;; True for one valid effect-parameter variance string (`"co"`, `"contra"`, or `"inv"`).
+(def xal-t18-variance-p (x) -> bool
+  (and (stringp x) (or (equal x "co") (equal x "contra") (equal x "inv"))))
+
+;; True for a proper list of valid variance strings.
+(def xal-t18-variances-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-variance-p (car xs)) (xal-t18-variances-p (cdr xs)))
+    (t nil)))
+
+;; Byte-order strict less-than comparison helper on two strings starting at index `i`.
+(def xal-t18-str-lt-at ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) nil)
+    ((fx>= i na) t)
+    ((fx>= i nb) nil)
+    ((fx< (at a i) (at b i)) t)
+    ((fx> (at a i) (at b i)) nil)
+    (t (xal-t18-str-lt-at a b (fx+ i 1) na nb))))
+
+;; Strict byte-value ordering on strings for checking normal-form sorted, deduplicated effect lists.
+(def xal-t18-str-lt-p ((a str) (b str)) -> bool
+  (xal-t18-str-lt-at a b 0 (len a) (len b)))
+
+;; True for the `:eff` keyword symbol heading a Wave-T18 trait2 or impl2 effect slot.
+(def xal-t18-eff-kw-p (x) -> bool
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":eff")))
+
+;; Validates index 8 of `__xa_trait_meta2`: `(:eff ("!e" ...) ("co"|"contra"|"inv" ...))` with equal non-empty lengths.
+(def xal-t18-trait-eff-p (slot) -> bool
+  (and (pairp slot) (xal-xif-proper-list-p slot) (fx= (xal-list-len slot) 3)
+       (xal-t18-eff-kw-p (nth 0 slot))
+       (pairp (nth 1 slot)) (xal-t18-eff-vars-p (nth 1 slot)) (xal-t15-distinct-p (nth 1 slot) (map))
+       (xal-t18-variances-p (nth 2 slot))
+       (fx= (xal-list-len (nth 1 slot)) (xal-list-len (nth 2 slot)))))
+
+;; True when one method effect entry is `"!pure"`, a valid capability string, or a declared trait effect parameter.
+(def xal-t18-method-eff-ok-p (e (eparams xal-StrList)) -> bool
+  (and (stringp e)
+       (or (equal e "!pure")
+           (xal-t18-cap-str-p e)
+           (xal-t15-member-p e eparams))))
+
+;; Validates a `__xa_trait_meta2` method's effect list against the trait's declared effect parameters.
+(def xal-t18-method-effs-p (es (eparams xal-StrList)) -> bool
+  (cond
+    ((null es) t)
+    ((not (pairp es)) nil)
+    ((xal-t18-method-eff-ok-p (car es) eparams) (xal-t18-method-effs-p (cdr es) eparams))
+    (t nil)))
+
+;; Validates one slot-4 variable entry of `__xa_impl_meta2`, rejecting `"!e"` effect params and `":where"` keywords.
+(def xal-t18-ivar-entry-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (xal-t15-str-p (car xs)) (not (fx= (at (car xs) 0) 33)) (not (fx= (at (car xs) 0) 58)))
+     (xal-t18-ivar-entry-p (cdr xs)))
+    (t nil)))
+
+;; Validates a normal-form effect list in `impl_meta2` index 6: strictly ascending valid capability or listed param strings, no `"!pure"`.
+(def xal-t18-eff-norm-list-p (xs (eparams xal-StrList) (prev (? str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t
+     (let ((s (car xs)))
+       (and (stringp s)
+            (or (xal-t18-cap-str-p s) (xal-t15-member-p s eparams))
+            (or (null prev) (xal-t18-str-lt-p prev s))
+            (xal-t18-eff-norm-list-p (cdr xs) eparams s))))))
+
+;; Validates one effect argument `E` in `impl_meta2` index 6: either a normal-form list or a bare listed `"!e"` string.
+(def xal-t18-eff-arg-p (e (eparams xal-StrList)) -> bool
+  (cond
+    ((stringp e) (xal-t15-member-p e eparams))
+    ((null e) t)
+    ((and (pairp e) (xal-xif-proper-list-p e)) (xal-t18-eff-norm-list-p e eparams nil))
+    (t nil)))
+
+;; Validates a proper list of effect arguments in `impl_meta2` index 6.
+(def xal-t18-eff-args-p (es (eparams xal-StrList)) -> bool
+  (cond
+    ((null es) t)
+    ((not (pairp es)) nil)
+    ((xal-t18-eff-arg-p (car es) eparams) (xal-t18-eff-args-p (cdr es) eparams))
+    (t nil)))
+
+;; Records any listed effect parameters appearing in a validated effect argument `e` into `det`.
+(def xal-t18-collect-det (e (eparams xal-StrList) (det xal-StrSet)) -> xal-StrSet
+  (cond
+    ((null e) det)
+    ((stringp e) (if (xal-t15-member-p e eparams) (put det e t) det))
+    ((pairp e)
+     (let ((d1 (if (and (stringp (car e)) (xal-t15-member-p (car e) eparams)) (put det (car e) t) det)))
+       (xal-t18-collect-det (cdr e) eparams d1)))
+    (t det)))
+
+;; Validates the effect-argument tail of one `:where` constraint in `impl_meta2` index 6 and tracks determined params.
+(def xal-t18-cons-effs-p (es (eparams xal-StrList) (det xal-StrSet))
+  (cond
+    ((null es) (cons t det))
+    ((not (pairp es)) nil)
+    ((xal-t18-eff-arg-p (car es) eparams)
+     (xal-t18-cons-effs-p (cdr es) eparams (xal-t18-collect-det (car es) eparams det)))
+    (t nil)))
+
+;; Validates the type-argument prefix and effect-argument tail of one `:where` constraint in `impl_meta2` index 6.
+(def xal-t18-cons-args-p (args (ivars xal-StrList) (eparams xal-StrList) (ntys i64) (det xal-StrSet))
+  (cond
+    ((null args) (if (fx> ntys 0) (cons t det) nil))
+    ((not (pairp args)) nil)
+    ((and (stringp (car args)) (fx> (len (car args)) 0) (not (fx= (at (car args) 0) 33)))
+     (if (and (equal (car args) (string-downcase (car args))) (or (xal-t15-member-p (car args) ivars) (fx= (at (car args) 0) 40)))
+       (xal-t18-cons-args-p (cdr args) ivars eparams (fx+ ntys 1) det)
+       nil))
+    ((fx> ntys 0) (xal-t18-cons-effs-p args eparams det))
+    (t nil)))
+
+;; Validates all `:where` constraints in `impl_meta2` index 6, returning `(cons t det-set)` or nil.
+(def xal-t18-cons-list-p (cs (ivars xal-StrList) (eparams xal-StrList) (det xal-StrSet))
+  (cond
+    ((null cs) (cons t det))
+    ((not (pairp cs)) nil)
+    (t
+     (let ((c (car cs)))
+       (if (and (pairp c) (xal-xif-proper-list-p c) (xal-t15-name-p (car c)) (pairp (cdr c)))
+         (let ((r (xal-t18-cons-args-p (cdr c) ivars eparams 0 det)))
+           (if (null r) nil (xal-t18-cons-list-p (cdr cs) ivars eparams (cdr r))))
+         nil)))))
+
+;; Checks the determination rule: every listed effect parameter appears in `det`.
+(def xal-t18-all-det-p ((eparams xal-StrList) (det xal-StrSet)) -> bool
+  (cond
+    ((null eparams) t)
+    ((has det (car eparams)) (xal-t18-all-det-p (cdr eparams) det))
+    (t nil)))
+
+;; Validates index 6 of `__xa_impl_meta2`: `(:eff ("!e" ...) (E1 ...) (("<trait>" "<tyarg>" ... E ...) ...))`.
+(def xal-t18-impl-eff-p (slot (ivars xal-StrList)) -> bool
+  (and (pairp slot) (xal-xif-proper-list-p slot) (fx= (xal-list-len slot) 4)
+       (xal-t18-eff-kw-p (nth 0 slot))
+       (xal-t18-eff-vars-p (nth 1 slot))
+       (xal-t15-distinct-p (nth 1 slot) (map))
+       (or (pairp (nth 1 slot)) (pairp (nth 2 slot)))
+       (xal-t18-eff-args-p (nth 2 slot) (nth 1 slot))
+       (let ((r (xal-t18-cons-list-p (nth 3 slot) ivars (nth 1 slot) (map))))
+         (and (not (null r)) (xal-t18-all-det-p (nth 1 slot) (cdr r))))))
+
+;; True when a parsed XIF1 metadata text is a 9-element `__xa_trait_meta2` or 7-element `__xa_impl_meta2`.
+(def xal-t18-meta-needs-marker-p ((m str)) -> bool
+  (let ((h (xal-t15-meta-head m)))
+    (if (not (or (equal h "__xa_trait_meta2") (equal h "__xa_impl_meta2")))
+      nil
+      (let ((r (try-parse-lisp m)))
+        (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
+          nil
+          (let ((n (xal-list-len (car (at r 1)))))
+            (or (and (equal h "__xa_trait_meta2") (fx= n 9))
+                (and (equal h "__xa_impl_meta2") (fx= n 7)))))))))
+
+;; Scans one interface's metadata list to verify whether any record requires the `t18` feature marker.
+(def xal-t18-metas-need-marker-p ((ms xal-StrList)) -> bool
+  (cond
+    ((null ms) nil)
+    ((xal-t18-meta-needs-marker-p (car ms)) t)
+    (t (xal-t18-metas-need-marker-p (cdr ms)))))
+
+;; Interface-level gate: 9-element `trait2` and 7-element `impl2` records are accepted only with `(__xa_xif_feat "t18")`.
+(def xal-t18-iface-meta-ok-p ((metas xal-StrList)) -> bool
+  (if (xal-t15-member-p "(__xa_xif_feat \"t18\")" metas)
+    t
+    (not (xal-t18-metas-need-marker-p metas))))
+
+;; True for a `!`-prefixed effect symbol allowed inside a list effect argument (valid cap or effect var, not `!pure`).
+(def xal-t18-eff-list-sym-p (x) -> bool
+  (and (symbolp x) (not (null x))
+       (let ((raw (str x)))
+         (and (fx>= (len raw) 2) (fx= (at raw 0) 33) (fx< (string-find raw "/" 0) 0)
+              (let ((low (string-downcase (sub raw 1 (len raw)))))
+                (and (not (equal low "pure")) (not (equal low "unique")) (not (xal-t18-fbip-base-p low))))))))
+
+;; True for a non-empty proper list of effect symbols such as `(!io !fs)` in a stub constraint header.
+(def xal-t18-hdr-eff-list-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-eff-list-sym-p (car xs)) (xal-t18-hdr-eff-list-p (cdr xs)))
+    (t nil)))
+
+;; Validates arguments of a parenthesized generic header entry, allowing list effect args like `(!io !fs)`.
+(def xal-t18-hdr-entry-args-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((or (and (symbolp (car xs)) (not (null (car xs))))
+         (and (pairp (car xs)) (xal-xif-proper-list-p (car xs)) (xal-t18-hdr-eff-list-p (car xs))))
+     (xal-t18-hdr-entry-args-p (cdr xs)))
+    (t nil)))
+
+;; True for the `dyn` type head symbol in an XIF1 signature stub.
+(def xal-t18-dyn-head-p (h) -> bool
+  (and (symbolp h) (not (null h)) (equal (string-downcase (str h)) "dyn")))
+
+;; True for a plain trait or associated-type name symbol (non-nil, not `t`, no leading `:`, `!`, or space).
+(def xal-t18-trait-sym-p (x) -> bool
+  (and (symbolp x) (not (null x)) (not (eq x t))
+       (let ((s (str x)))
+         (and (fx> (len s) 0) (not (fx= (at s 0) 58)) (not (fx= (at s 0) 33)) (not (fx= (at s 0) 32))))))
+
+;; True for one effect symbol inside `(dyn ...)`, rejecting `!dyn`, `!unique`, FBIP bases, and `!pure` in lists.
+(def xal-t18-dyn-eff-sym-p (x (allow-pure bool)) -> bool
+  (and (symbolp x) (not (null x))
+       (let ((raw (str x)))
+         (and (fx>= (len raw) 2) (fx= (at raw 0) 33) (fx< (string-find raw "/" 0) 0)
+              (let ((low (string-downcase (sub raw 1 (len raw)))))
+                (cond
+                  ((equal low "pure") allow-pure)
+                  ((or (equal low "dyn") (equal low "unique") (xal-t18-fbip-base-p low)) nil)
+                  (t t)))))))
+
+;; True for a non-empty proper list of distinct valid `dyn` effect symbols (e.g. `(!fs)` or `(!fs !io)`).
+(def xal-t18-dyn-eff-list-p (xs (seen xal-StrSet)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-dyn-eff-sym-p (car xs) nil)
+     (let ((k (string-downcase (str (car xs)))))
+       (if (has seen k) nil (xal-t18-dyn-eff-list-p (cdr xs) (put seen k t)))))
+    (t nil)))
+
+;; True for one effect argument in a `(dyn (<trait> <E> ...))` type: `!pure`, `!cap`/`!e`, or `(!c ...)`.
+(def xal-t18-dyn-eff-arg-p (x) -> bool
+  (or (xal-t18-dyn-eff-sym-p x t)
+      (and (pairp x) (xal-xif-proper-list-p x) (xal-t18-dyn-eff-list-p x (map)))))
+
+;; True for an associated-type binding `(= (<Assoc>) T)` inside a `(dyn ...)` spec.
+(def xal-t18-dyn-assoc-p (x) -> bool
+  (and (pairp x) (xal-xif-proper-list-p x) (fx= (xal-list-len x) 3)
+       (symbolp (nth 0 x)) (not (null (nth 0 x))) (equal (str (nth 0 x)) "=")
+       (pairp (nth 1 x)) (xal-xif-proper-list-p (nth 1 x)) (fx= (xal-list-len (nth 1 x)) 1)
+       (xal-t18-trait-sym-p (car (nth 1 x)))
+       (not (null (nth 2 x)))))
+
+;; Validates the tail `<E> ... (= (<A>) T) ...` of a `(dyn (<trait> ...))` type with no duplicate associated types.
+(def xal-t18-dyn-items-p (xs (in-assocs bool) (seen xal-StrSet)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((xal-t18-dyn-assoc-p (car xs))
+     (let ((k (string-downcase (str (car (nth 1 (car xs)))))))
+       (if (has seen k) nil (xal-t18-dyn-items-p (cdr xs) t (put seen k t)))))
+    ((and (not in-assocs) (xal-t18-dyn-eff-arg-p (car xs)))
+     (xal-t18-dyn-items-p (cdr xs) nil seen))
+    (t nil)))
+
+;; Validates a `(dyn <trait>)` or `(dyn (<trait> <E> ... (= (<A>) T) ...))` type in an XIF1 signature stub.
+(def xal-t18-dyn-type-p (x) -> bool
+  (and (pairp x) (xal-xif-proper-list-p x) (fx= (xal-list-len x) 2)
+       (xal-t18-dyn-head-p (car x))
+       (let ((spec (nth 1 x)))
+         (or (xal-t18-trait-sym-p spec)
+             (and (pairp spec) (xal-xif-proper-list-p spec)
+                  (xal-t18-trait-sym-p (car spec))
+                  (xal-t18-dyn-items-p (cdr spec) nil (map)))))))
+
+;; Pushes every associated-type RHS inside a validated `(dyn ...)` form onto `rem` for nested type checking.
+(def xal-t18-dyn-push-items (xs rem)
+  (cond
+    ((not (pairp xs)) rem)
+    ((xal-t18-dyn-assoc-p (car xs)) (xal-t18-dyn-push-items (cdr xs) (cons (nth 2 (car xs)) rem)))
+    (t (xal-t18-dyn-push-items (cdr xs) rem))))
+
+;; Collects nested type expressions from a validated `(dyn ...)` type onto `rem`.
+(def xal-t18-dyn-push-types (x rem)
+  (let ((spec (nth 1 x)))
+    (if (pairp spec) (xal-t18-dyn-push-items (cdr spec) rem) rem)))
+
+;;; ---- Pillar B self-tests
+
+;; Positive and negative checks for Wave-T18 Pillar B feature markers, 9-element trait2, and 7-element impl2 records.
+(def xal-t18-st-meta () -> (? str)
+  (let* ((tr8c "(__xa_trait_meta2 \"logger\" \"Logger\" (\"s\") ((\"log-msg\" ((\"x\" s) (\"m\" str)) i64 (\"!io\") nil)) nil nil nil)")
+         (tr9 "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s) (\"k\" str)) (? str) (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))")
+         (im6 "(__xa_impl_meta2 \"store\" (\"mem\") ((\"store-get\" \"__xat_impl_store_mem_storez2dget\")) nil nil)")
+         (im7c "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!fs\")) nil))")
+         (im7p "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))")
+         (im7b "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") (\"!e\") ((\"store\" \"s\" \"!e\"))))")
+         (im7m "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") ((\"!e\" \"!io\")) ((\"store\" \"s\" (\"!e\")))))")
+         (tgen "(__xa_tgen_meta \"lookup\" t (defun (lookup a !e :where (store a !e)) ((st a) (k str)) -> str !e (let ((v (store-get st k))) (if v v \"\"))) nil (\"store-get\"))")
+         (bad (list "(__xa_xif_feat \"t99\")"
+                    "(__xa_trait_meta2 \"logger\" \"Logger\" (\"s\") ((\"log-msg\" ((\"x\" s)) i64 (\"!x\") nil)) nil nil nil)"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"bogus\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\" \"!e\") (\"co\" \"inv\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!x\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!io\") (\"co\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!vec\") (\"co\")))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff () ()))"
+                    "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\" \"inv\")))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) nil))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"show\" \"s\"))))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\") (\"!e\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\") (\":where\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!io\" \"!fs\")) nil))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!fs\" \"!fs\")) nil))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!pure\")) nil))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!x\")) nil))"
+                    "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"z\" (\"!e\")))))"
+                    "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil nil nil))")))
+    (cond
+      ((not (and (xal-xif-valid-meta-p "(__xa_xif_feat \"t15\")")
+                 (xal-xif-valid-meta-p "(__xa_xif_feat \"t18\")")
+                 (null (xal-xif-meta-dup-key "(__xa_xif_feat \"t18\")"))))
+       "Self-test failed: Wave-T18 feature marker validation or dup key")
+      ((not (and (xal-xif-valid-meta-p tr8c) (xal-xif-valid-meta-p tr9) (xal-xif-valid-meta-p im6) (xal-xif-valid-meta-p im7c)
+                 (xal-xif-valid-meta-p im7p) (xal-xif-valid-meta-p im7b) (xal-xif-valid-meta-p im7m)
+                 (xal-xif-valid-meta-p tgen)))
+       "Self-test failed: Wave-T18 rejected a well-formed trait2/impl2/tgen record")
+      ((xal-st-any-valid-meta-p bad)
+       "Self-test failed: Wave-T18 accepted a malformed meta2 or feature record")
+      ((not (equal (xal-xif-trait-methods-of (list tr9) nil) (list (cons "store-get" "store"))))
+       "Self-test failed: 9-element trait2 members were not collected")
+      (t nil))))
+
+;; Interface-level marker gating, overlap invariance over index 6, `:where` list effect args, and `(dyn ...)` stubs.
+(def xal-t18-st-iface () -> (? str)
+  (let* ((tr9 "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s) (\"k\" str)) (? str) (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))")
+         (im6 "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil)")
+         (im7 "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!fs\")) nil))")
+         (xif-ok (bytes-concat (list "XIF1\nM (__xa_xif_feat \"t15\")\nM (__xa_xif_feat \"t18\")\nM " tr9 "\nM " im7 "\nS lookup 2 (def (lookup a !e) ((st a) (k str)) -> str !e nil)\n")))
+         (xif-no-t18-tr (bytes-concat (list "XIF1\nM (__xa_xif_feat \"t15\")\nM " tr9 "\n")))
+         (xif-no-t18-im (bytes-concat (list "XIF1\nM (__xa_xif_feat \"t15\")\nM " im7 "\n")))
+         (imap (put (put (map) 0 (vec nil (list im6))) 1 (vec nil (list im7))))
+         (paths (list "u1.xao" "u2.xao")))
+    (cond
+      ((xal-err-of (xal-xif-parse xif-ok))
+       "Self-test failed: XIF1 rejected a valid Wave-T18 interface with t18 marker")
+      ((not (and (xal-err-of (xal-xif-parse xif-no-t18-tr)) (xal-err-of (xal-xif-parse xif-no-t18-im))))
+       "Self-test failed: XIF1 accepted a 9-element trait2 or 7-element impl2 without the t18 marker")
+      ((not (xal-st-has-p (xal-t15-overlap-check 0 2 imap paths nil) "overlapping impls of trait store"))
+       "Self-test failed: overlap pass failed to detect overlap between 6-element and 7-element impl2")
+      ((not (and (xal-xif-valid-stub-p "lookup" "(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e nil)")
+                 (xal-xif-valid-stub-p "lookup" "(def (lookup a :where (Store a (!io !fs))) ((st a) (k str)) -> str (!io !fs) nil)")
+                 (xal-xif-hdr-tparam-p (car (at (try-parse-lisp "(Store a (!io !fs))") 1)))))
+       "Self-test failed: XIF1 rejected :where effect args in generic stub header")
+      ((not (and (xal-xif-valid-stub-p "total" "(def total ((xs (list (dyn (source (!fs))))) (k str)) -> i64 !fs nil)")
+                 (xal-xif-valid-stub-p "mk" "(def mk () -> (dyn (source !pure)) nil)")
+                 (xal-xif-valid-stub-p "it" "(def (it !e) ((x (dyn (m/iter !e (= (item) (record (:k i64))))))) -> i64 !e nil)")
+                 (xal-xif-valid-stub-p "bare" "(def bare ((x (dyn show))) -> str nil)")
+                 (xal-xif-valid-stub-p "param-dyn" "(def param-dyn ((dyn i64)) -> i64 nil)")))
+       "Self-test failed: XIF1 rejected a valid (dyn ...) type in a signature stub")
+      ((or (xal-xif-valid-stub-p "bad1" "(def bad1 ((x (dyn))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad2" "(def bad2 ((x (dyn (source !dyn)))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad3" "(def bad3 ((x (dyn (source (!pure))))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad4" "(def bad4 ((x (dyn (source (= (item) i64) !fs)))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad5" "(def bad5 ((x (dyn (source (= (item) i64) (= (item) str))))) -> i64 nil)")
+           (xal-xif-valid-stub-p "bad6" "(def bad6 ((x (dyn (source (= (item) (record (:k))))))) -> i64 nil)"))
+       "Self-test failed: XIF1 accepted a malformed (dyn ...) type in a signature stub")
+      (t nil))))
+
+;; Runs all Wave-T18 Pillar B linker self-tests, returning the first failure message or nil.
+(def xal-run-self-test-t18 () -> (? str)
+  (or (xal-t18-st-meta) (xal-t18-st-iface)))

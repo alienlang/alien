@@ -6346,6 +6346,7 @@ pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
         xao_st_test_t12(laws, tmp_dir),
         xao_st_test_t15(laws),
         xao_st_test_t18(laws),
+        xao_st_test_t18b(laws),
         xao_st_finish_lean_chain(chain, certs)
     );
     let ms = xao_format_ms((sys_time_ns() - t0));

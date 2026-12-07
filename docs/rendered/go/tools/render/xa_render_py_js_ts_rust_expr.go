@@ -2255,7 +2255,7 @@ func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env a
 		vals1 := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang)) }; return vals0 }()
 		vals := func() any {
 			if (!(btv == nil)) {
-				return xarRustCloneBoundArgsTyped(args, vals1, stbl, nil)
+				return xarT18bRustBoundArgs(rawHd, xarRustCloneBoundArgsTyped(args, vals1, stbl, nil), env, stbl)
 			} else if (alEqual(lang, "rust") &&
 				(!(stbl == nil)) &&
 				(alGet(xarEnvRmap(env), rawHd) == nil) &&
@@ -2286,6 +2286,10 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		return alCat(xarRenderExpr(alHead(args), env, stbl, lang), ".clone()")
 	} else if alEqual(hn, "__xar_t15_generic") {
 		return xarT15PjtrGeneric(args, env, stbl, lang)
+	} else if alEqual(hn, "__xar_t18b_dyn_pack") {
+		return xarT18bPjtrDynPack(args, env, stbl, lang)
+	} else if alEqual(hn, "__xar_t18b_dyn_call") {
+		return xarT18bPjtrDynCall(args, env, stbl, lang)
 	} else if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
 		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
 		vals1 := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) }; return vals0 }()

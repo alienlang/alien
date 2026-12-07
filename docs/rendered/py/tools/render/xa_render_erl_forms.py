@@ -491,6 +491,8 @@ def xar_erl_tvar_used_list_p(tp, xs):
 def xar_erl_tvar_used_p(tp, ty):
     if al_truthy(xar_t15_record_p(ty)):
         return xar_t15_erl_record_tvar_used_p(tp, ty)
+    elif al_truthy(xar_t18b_dyn_type_p(ty)):
+        return None
     elif symbolp(ty):
         _isb, nm = xar_strip_bang(string_downcase(str(ty)))
         return al_equal(nm, tp)
@@ -570,6 +572,8 @@ def xar_erl_type_safe_list_p(xs, env, stbl, tpset, safe_set):
 def xar_erl_type_safe_p(ty, env, stbl, tpset, safe_set):
     if al_truthy(xar_t15_record_p(ty)):
         return xar_t15_erl_record_safe_p(ty, env, stbl, tpset, safe_set)
+    elif al_truthy(xar_t18b_dyn_type_p(ty)):
+        return True
     elif al_truthy(xar_t15_projection_trait(ty, stbl)):
         return True
     elif symbolp(ty):
@@ -1102,7 +1106,7 @@ def xar_erl_render_trait(f, env, stbl, doc, annotate):
         tpset = (None if al_equal(tyvar, "") else xar_tparam_strs_to_set([tyvar], {}))
         stbl_tp = xar_stbl_with_tpset(stbl, tpset)
         ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
-        return (doc + ann + "% " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + xar_erl_trait_supers_note(f, tname, stbl) + xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None) + xar_erl_trait_defaults_note(f, kw, stbl) + "\n")
+        return (doc + ann + "% " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + xar_t18b_trait_eff_comment(f, "% ") + xar_erl_trait_supers_note(f, tname, stbl) + xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None) + xar_erl_trait_defaults_note(f, kw, stbl) + "\n")
 
 # Comment recording a trait's supertraits: every impl of the trait also implements each of them.
 def xar_erl_trait_supers_note(f, tname: str, stbl) -> str:
@@ -1372,7 +1376,21 @@ def xar_erl_stub_def_p(d, stbl) -> bool:
 # last impl, the monomorphic forwarders under the trait's declaring module.
 def xar_erl_render_impl(f, env, stbl, doc, annotate):
     if al_truthy(xar_t15_impl_p(f, env, stbl)):
-        return xar_t15_erl_render_impl(f, env, stbl, doc, annotate)
+        cm = xar_erl_env_curmod(env)
+        tkey = xar_resolve_trait_key_raw(
+            str(xar_t15_impl_trait(f)),
+            cm,
+            xar_erl_env_aliases(env),
+            xar_erl_env_unqual(env),
+            stbl
+        )
+        recs = xar_trait_impl_recs(tkey, stbl)
+        ddisp = (
+            xar_t18b_erl_dyn_dispatchers(tkey, recs, env, stbl)
+            if al_truthy(xar_impl_is_last_rec_p(f, cm, recs))
+            else ""
+        )
+        return (xar_t15_erl_render_impl(f, env, stbl, doc, annotate) + ddisp)
     else:
         traw, ty = xar_impl_hdr(f)
         cm = xar_erl_env_curmod(env)
@@ -1397,7 +1415,8 @@ def xar_erl_render_impl(f, env, stbl, doc, annotate):
             if al_truthy(is_last)
             else ""
         )
-        return (doc + ann + "% " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_erl_render_impl_defs(mems, env, stbl, annotate, None) + xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None) + disp)
+        ddisp = (xar_t18b_erl_dyn_dispatchers(tkey, recs, env, stbl) if al_truthy(is_last) else "")
+        return (doc + ann + "% " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_erl_render_impl_defs(mems, env, stbl, annotate, None) + xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None) + disp + ddisp)
 
 # Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
 # single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.

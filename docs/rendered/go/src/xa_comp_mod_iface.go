@@ -1564,6 +1564,7 @@ func xaXaoIfaceWith(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
 	items := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
 	_ok := xaXaoChkIfitems(items)
+	_t18 := xaTrefChkItemsT18(items, nil, nil)
 	ifm := xaXifPickItemMetas(items, nil)
 	return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, nil), (ifm == nil), nil)
 }
@@ -1665,12 +1666,25 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	pubMetas := xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, nil)
 	trmetas := xaXifPubTraitMetas(xaTrxuMetasInh(xaTrMetas(mforms), mforms, ifm, nil), privmap, sigTypes, nil)
 	metas0 := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(trmetas, tgen)))
-	feat := func() any { if (alTruthy(xaTrmpHasMeta2P(trmetas)) || alTruthy(xaRecFormsUseP([]any{udefs, gdefs, metas0}))) { return []any{[]any{alSym("__xa_xif_feat"), "t15"}} }; return nil }()
+	dynp := xaTrdynFormsUseP([]any{udefs, gdefs})
+	feat := func() any {
+		if (alTruthy(xaTrmpHasMeta2P(trmetas)) ||
+			alTruthy(xaRecFormsUseP([]any{udefs, gdefs, metas0})) ||
+			alTruthy(dynp)) {
+			if (alTruthy(dynp) || alTruthy(xaTrefXifT18P(trmetas))) {
+				return []any{[]any{alSym("__xa_xif_feat"), "t15"}, []any{alSym("__xa_xif_feat"), "t18"}}
+			} else {
+				return []any{[]any{alSym("__xa_xif_feat"), "t15"}}
+			}
+		} else {
+			return nil
+		}
+	}()
 	metas := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)))
 	atset := xaTratIfaceNames(xaAppendFast(mforms, ifm), nil)
-	r1 := xaXifSigLines(reverse(xaTratIfaceStrip(udefs, atset, nil)), stypes, nil, nil, nil)
+	r1 := xaXifSigLines(reverse(xaTrdynCanon(xaTratIfaceStrip(udefs, atset, nil))), stypes, nil, nil, nil)
 	r2 := xaXifSigLines(
-		reverse(xaTratIfaceStrip(gdefs, atset, nil)),
+		reverse(xaTrdynCanon(xaTratIfaceStrip(gdefs, atset, nil))),
 		stypes,
 		true,
 		alTail(r1),
@@ -2008,7 +2022,8 @@ func xaXifApplySigsLoop(items any, ifm any, mod any) any {
 	} else {
 		it := alHead(items)
 		if alTruthy(xaXifItemKindP(it, "xif-sig")) {
-			return xaXifApplySigsLoop(alTail(items), ifm, xaXifApplySigIf(nth(1, it), nth(3, it), ifm, mod))
+			fx := xaTrdynStubFix(nth(3, it), ifm, mod)
+			return xaXifApplySigsLoop(alTail(items), ifm, xaXifApplySigIf(nth(1, it), alHead(fx), ifm, alTail(fx)))
 		} else if alTruthy(xaXifItemKindP(it, "xif-ustd")) {
 			return xaXifApplySigsLoop(alTail(items), ifm, xaScanPreMarkUserStd(nth(1, it), mod))
 		} else {

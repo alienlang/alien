@@ -746,10 +746,7 @@ xae_parse_trait_method(Msig, Tname, Tp, Seen, Smap) ->
                                     true -> xae_raise(("Trait error: method " ++ Mlow ++ " of trait " ++ Tname ++ " may not name a parameter result (result names the return value in contracts)"));
                                     false -> _Rn = xae_chk_reserved_name(al_sym(Mlow)),
                                     _Ct = xae_trait_chk_contracts(Ctrs, Mlow, Tname),
-                                    _Ef = case (Eff =:= nil orelse Eff =:= []) of
-                                        true -> true;
-                                        false -> xae_check_cap_spec(Eff, #{})
-                                    end,
+                                    _Ef = xae_t18b_chk_method_eff(Eff, #{}, Mlow, Tname),
                                     _Uq = xae_trait_chk_unique(Params, Ret, Mlow, Tname),
                                     _Pc = xae_trait_chk_params(Params, Mlow, Tname, Smap, Tpset),
                                     _Rt = xae_validate_and_expand_ret_type(
@@ -1061,25 +1058,28 @@ xae_trait_chk_defaults(Ms, Tname, Tp, Sups, Smap) ->
 xae_eval_trait(Args, Genv) ->
     case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_truthy(xae_proper_list_p(Args)))) of
         true -> xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)");
-        false -> case al_truthy(xae_t15_trait_needs_mp_p(Args)) of
-            true -> xae_t15_eval_trait(Args, Genv);
-            false -> Smap = xae_genv_structs(Genv),
-            {values, Tname, Tp} = xae_parse_trait_hdr(al_car(Args), Smap),
-            {values, Sups, Items} = xae_trait_split_super(al_cdr(Args), Tname, Tp),
-            case ((not (is_list(Items) andalso Items =/= [])) andalso (Sups =:= nil orelse Sups =:= [])) of
-                true -> xae_raise(("Trait error: trait " ++ Tname ++ " declares no methods"));
-                false ->
-                    _Sp = xae_trait_chk_supers(Sups, Tname, Smap),
-                    Ms = xae_parse_trait_methods(Items, Tname, Tp, #{}, Smap, nil),
-                    _Mm = xae_trait_chk_method_mods(Ms, Tname),
-                    _Fr = xae_trait_chk_free(Ms, Tname, Genv),
-                    G1 = xae_genv_with_structs(
-                        Genv,
-                        al_put(al_put(Smap, '__xat_any_trait', true), xae_trait_key(Tname), al_vec([Tname, Tp, Ms, Sups]))
-                    ),
-                    G2 = xae_trait_register_methods(Ms, Tname, G1),
-                    _Dc = xae_trait_chk_defaults(Ms, Tname, Tp, Sups, xae_genv_structs(G2)),
-                    {values, al_sym(Tname), G2}
+        false -> case al_truthy(xae_t18b_trait_has_eff_p(Args)) of
+            true -> xae_t18b_eval_trait(Args, Genv);
+            false -> case al_truthy(xae_t15_trait_needs_mp_p(Args)) of
+                true -> xae_t15_eval_trait(Args, Genv);
+                false -> Smap = xae_genv_structs(Genv),
+                {values, Tname, Tp} = xae_parse_trait_hdr(al_car(Args), Smap),
+                {values, Sups, Items} = xae_trait_split_super(al_cdr(Args), Tname, Tp),
+                case ((not (is_list(Items) andalso Items =/= [])) andalso (Sups =:= nil orelse Sups =:= [])) of
+                    true -> xae_raise(("Trait error: trait " ++ Tname ++ " declares no methods"));
+                    false ->
+                        _Sp = xae_trait_chk_supers(Sups, Tname, Smap),
+                        Ms = xae_parse_trait_methods(Items, Tname, Tp, #{}, Smap, nil),
+                        _Mm = xae_trait_chk_method_mods(Ms, Tname),
+                        _Fr = xae_trait_chk_free(Ms, Tname, Genv),
+                        G1 = xae_genv_with_structs(
+                            Genv,
+                            al_put(al_put(Smap, '__xat_any_trait', true), xae_trait_key(Tname), al_vec([Tname, Tp, Ms, Sups]))
+                        ),
+                        G2 = xae_trait_register_methods(Ms, Tname, G1),
+                        _Dc = xae_trait_chk_defaults(Ms, Tname, Tp, Sups, xae_genv_structs(G2)),
+                        {values, al_sym(Tname), G2}
+                end
             end
         end
     end.
@@ -1642,36 +1642,39 @@ xae_type_has_unique_p(Texpr) ->
                 end;
                 false -> case al_truthy(xae_sym_bang_p(al_car(Texpr))) of
                     true -> true;
-                    false -> case (is_atom(al_car(Texpr)) andalso
-                        (not al_null(al_car(Texpr))) andalso
-                        al_truthy(begin
-                            H = string:lowercase(al_str(al_car(Texpr))),
-                            ((H =:= "fn") orelse (H =:= "function"))
-                        end)) of
-                        true -> case xae_type_list_has_unique_p(
-                            case al_pairp(al_cdr(Texpr)) of
-                                true -> al_car(al_cdr(Texpr));
-                                false -> nil
-                            end,
-                            nil
-                        ) of
-                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                            _ ->
-                                case al_pairp(al_cdr(Texpr)) of
-                                    true ->
-                                        case al_pairp(al_cdr(al_cdr(Texpr))) of
-                                            true ->
-                                                xae_type_has_unique_p(al_car(al_cdr(al_cdr(Texpr))));
-                                            false -> nil
-                                        end;
-                                    false -> nil
-                                end
-                        end;
+                    false -> case al_truthy(xae_t18b_dyn_form_p(Texpr)) of
+                        true -> xae_t18b_dyn_has_unique_p(Texpr);
                         false -> case (is_atom(al_car(Texpr)) andalso
                             (not al_null(al_car(Texpr))) andalso
-                            (not al_truthy(xae_builtin_type_ctor_p(string:lowercase(al_str(al_car(Texpr))))))) of
-                            true -> xae_type_list_has_unique_p(al_cdr(Texpr), true);
-                            false -> xae_type_list_has_unique_p(Texpr, nil)
+                            al_truthy(begin
+                                H = string:lowercase(al_str(al_car(Texpr))),
+                                ((H =:= "fn") orelse (H =:= "function"))
+                            end)) of
+                            true -> case xae_type_list_has_unique_p(
+                                case al_pairp(al_cdr(Texpr)) of
+                                    true -> al_car(al_cdr(Texpr));
+                                    false -> nil
+                                end,
+                                nil
+                            ) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case al_pairp(al_cdr(Texpr)) of
+                                        true ->
+                                            case al_pairp(al_cdr(al_cdr(Texpr))) of
+                                                true ->
+                                                    xae_type_has_unique_p(al_car(al_cdr(al_cdr(Texpr))));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end
+                            end;
+                            false -> case (is_atom(al_car(Texpr)) andalso
+                                (not al_null(al_car(Texpr))) andalso
+                                (not al_truthy(xae_builtin_type_ctor_p(string:lowercase(al_str(al_car(Texpr))))))) of
+                                true -> xae_type_list_has_unique_p(al_cdr(Texpr), true);
+                                false -> xae_type_list_has_unique_p(Texpr, nil)
+                            end
                         end
                     end
                 end
@@ -2606,36 +2609,39 @@ xae_eval_impl(Args, Genv) ->
         nil
     end) of
         true -> nil;
-        false -> case al_truthy(xae_t15_impl_needs_mp_p(Args, xae_genv_structs(Genv))) of
-            true -> xae_t15_eval_impl(Args, Genv);
-            false -> case (al_truthy(xae_impl_par_form_p(Args)) andalso
-                (not al_truthy(xae_impl_plain_hdr_p(al_car(Args), xae_genv_structs(Genv))))) of
-                true -> xae_eval_impl_par(Args, Genv);
-                false -> case ((not (is_list(Args) andalso Args =/= [])) orelse
-                    (not al_truthy(xae_proper_list_p(Args))) orelse
-                    (not al_pairp(al_car(Args))) orelse
-                    (not (xae_proper_list_len_loop(al_car(Args), 0) =:= 2)) orelse
-                    (not is_atom(al_car(al_car(Args)))) orelse
-                    al_null(al_car(al_car(Args)))) of
-                    true -> xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)");
-                    false -> Smap = xae_genv_structs(Genv),
-                    Tname = string:lowercase(al_str(al_car(al_car(Args)))),
-                    Tysym = al_car(al_cdr(al_car(Args))),
-                    Tyok = (is_atom(Tysym) andalso (not (Tysym =:= nil orelse Tysym =:= []))),
-                    Ty = case al_truthy(Tyok) of
-                        true -> string:lowercase(al_str(Tysym));
-                        false -> ""
-                    end,
-                    Trec = xae_lookup_trait(Tname, Smap),
-                    case (Trec =:= nil orelse Trec =:= []) of
-                        true -> xae_raise(("Impl error: unknown trait " ++ Tname));
-                        false -> case (not al_truthy(Tyok)) of
-                            true -> xae_raise(("Impl error: invalid target type " ++ xae_format_sexp(Tysym) ++ " for trait " ++ Tname));
-                            false -> case (not al_truthy(xae_impl_target_ok_p(Ty, Smap))) of
-                                true -> xae_raise(("Impl error: invalid target type " ++ Ty ++ " for trait " ++ Tname));
-                                false -> case (not al_null(xae_lookup_impl(Tname, Ty, Smap))) of
-                                    true -> xae_raise(("Impl error: duplicate impl of trait " ++ Tname ++ " for " ++ Ty));
-                                    false -> xae_impl_finish(al_cdr(Args), Trec, Tname, Ty, Tysym, #{}, nil, Genv)
+        false -> case al_truthy(xae_t18b_impl_needs_p(Args, xae_genv_structs(Genv))) of
+            true -> xae_t18b_eval_impl(Args, Genv);
+            false -> case al_truthy(xae_t15_impl_needs_mp_p(Args, xae_genv_structs(Genv))) of
+                true -> xae_t15_eval_impl(Args, Genv);
+                false -> case (al_truthy(xae_impl_par_form_p(Args)) andalso
+                    (not al_truthy(xae_impl_plain_hdr_p(al_car(Args), xae_genv_structs(Genv))))) of
+                    true -> xae_eval_impl_par(Args, Genv);
+                    false -> case ((not (is_list(Args) andalso Args =/= [])) orelse
+                        (not al_truthy(xae_proper_list_p(Args))) orelse
+                        (not al_pairp(al_car(Args))) orelse
+                        (not (xae_proper_list_len_loop(al_car(Args), 0) =:= 2)) orelse
+                        (not is_atom(al_car(al_car(Args)))) orelse
+                        al_null(al_car(al_car(Args)))) of
+                        true -> xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)");
+                        false -> Smap = xae_genv_structs(Genv),
+                        Tname = string:lowercase(al_str(al_car(al_car(Args)))),
+                        Tysym = al_car(al_cdr(al_car(Args))),
+                        Tyok = (is_atom(Tysym) andalso (not (Tysym =:= nil orelse Tysym =:= []))),
+                        Ty = case al_truthy(Tyok) of
+                            true -> string:lowercase(al_str(Tysym));
+                            false -> ""
+                        end,
+                        Trec = xae_lookup_trait(Tname, Smap),
+                        case (Trec =:= nil orelse Trec =:= []) of
+                            true -> xae_raise(("Impl error: unknown trait " ++ Tname));
+                            false -> case (not al_truthy(Tyok)) of
+                                true -> xae_raise(("Impl error: invalid target type " ++ xae_format_sexp(Tysym) ++ " for trait " ++ Tname));
+                                false -> case (not al_truthy(xae_impl_target_ok_p(Ty, Smap))) of
+                                    true -> xae_raise(("Impl error: invalid target type " ++ Ty ++ " for trait " ++ Tname));
+                                    false -> case (not al_null(xae_lookup_impl(Tname, Ty, Smap))) of
+                                        true -> xae_raise(("Impl error: duplicate impl of trait " ++ Tname ++ " for " ++ Ty));
+                                        false -> xae_impl_finish(al_cdr(Args), Trec, Tname, Ty, Tysym, #{}, nil, Genv)
+                                    end
                                 end
                             end
                         end
@@ -3268,50 +3274,56 @@ xae_tcall_walk_one(F, Pmap, Smap) ->
                     Rest = al_cdr(F),
                     case (Hn =:= "quote") of
                         true -> true;
-                        false -> case (Hn =:= "quasiquote") of
-                            true -> case (is_list(Rest) andalso Rest =/= []) of
-                                true -> xae_tcall_walk_qq(al_car(Rest), 0, Pmap, Smap);
+                        false -> case (Hn =:= "pack-dyn") of
+                            true -> case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
+                                true -> xae_tcall_walk_one(al_car(al_cdr(Rest)), Pmap, Smap);
                                 false -> true
                             end;
-                            false -> case (Hn =:= "match") of
+                            false -> case (Hn =:= "quasiquote") of
                                 true -> case (is_list(Rest) andalso Rest =/= []) of
-                                    true ->
-                                        xae_tcall_walk_one(al_car(Rest), Pmap, Smap),
-                                        xae_tcall_walk_match_cls(al_cdr(Rest), nil, Pmap, Smap);
+                                    true -> xae_tcall_walk_qq(al_car(Rest), 0, Pmap, Smap);
                                     false -> true
                                 end;
-                                false -> case (Hn =:= "recv-match") of
-                                    true -> xae_tcall_walk_match_cls(Rest, true, Pmap, Smap);
-                                    false -> case (Hn =:= "case") of
-                                        true -> case (is_list(Rest) andalso Rest =/= []) of
-                                            true ->
-                                                xae_tcall_walk_one(al_car(Rest), Pmap, Smap),
-                                                xae_tcall_walk_case(al_cdr(Rest), Pmap, Smap);
-                                            false -> true
-                                        end;
-                                        false -> case (Hn =:= "cond") of
-                                            true -> xae_tcall_walk_cond(Rest, Pmap, Smap);
-                                            false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
-                                                true -> case (is_list(Rest) andalso Rest =/= []) of
-                                                    true ->
-                                                        Bmap = xae_tcall_walk_let_bnds(al_car(Rest), Pmap, Pmap, (Hn =:= "let*"), Smap),
-                                                        xae_tcall_walk(al_cdr(Rest), Bmap, Smap);
-                                                    false -> true
-                                                end;
-                                                false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
-                                                    true -> case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
+                                false -> case (Hn =:= "match") of
+                                    true -> case (is_list(Rest) andalso Rest =/= []) of
+                                        true ->
+                                            xae_tcall_walk_one(al_car(Rest), Pmap, Smap),
+                                            xae_tcall_walk_match_cls(al_cdr(Rest), nil, Pmap, Smap);
+                                        false -> true
+                                    end;
+                                    false -> case (Hn =:= "recv-match") of
+                                        true -> xae_tcall_walk_match_cls(Rest, true, Pmap, Smap);
+                                        false -> case (Hn =:= "case") of
+                                            true -> case (is_list(Rest) andalso Rest =/= []) of
+                                                true ->
+                                                    xae_tcall_walk_one(al_car(Rest), Pmap, Smap),
+                                                    xae_tcall_walk_case(al_cdr(Rest), Pmap, Smap);
+                                                false -> true
+                                            end;
+                                            false -> case (Hn =:= "cond") of
+                                                true -> xae_tcall_walk_cond(Rest, Pmap, Smap);
+                                                false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
+                                                    true -> case (is_list(Rest) andalso Rest =/= []) of
                                                         true ->
-                                                            xae_tcall_walk_one(al_car(al_cdr(Rest)), Pmap, Smap),
-                                                            xae_tcall_walk(al_cdr(al_cdr(Rest)), xae_tcall_drop_params(al_car(Rest), Pmap), Smap);
+                                                            Bmap = xae_tcall_walk_let_bnds(al_car(Rest), Pmap, Pmap, (Hn =:= "let*"), Smap),
+                                                            xae_tcall_walk(al_cdr(Rest), Bmap, Smap);
                                                         false -> true
                                                     end;
-                                                    false -> case (Hn =:= "lambda") of
-                                                        true -> case (is_list(Rest) andalso Rest =/= []) of
-                                                            true -> xae_tcall_walk(al_cdr(Rest), xae_tcall_drop_params(al_car(Rest), Pmap), Smap);
+                                                    false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
+                                                        true -> case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
+                                                            true ->
+                                                                xae_tcall_walk_one(al_car(al_cdr(Rest)), Pmap, Smap),
+                                                                xae_tcall_walk(al_cdr(al_cdr(Rest)), xae_tcall_drop_params(al_car(Rest), Pmap), Smap);
                                                             false -> true
                                                         end;
-                                                        false -> xae_tcall_chk_call(Hn, Rest, Pmap, Smap),
-                                                        xae_tcall_walk(Rest, Pmap, Smap)
+                                                        false -> case (Hn =:= "lambda") of
+                                                            true -> case (is_list(Rest) andalso Rest =/= []) of
+                                                                true -> xae_tcall_walk(al_cdr(Rest), xae_tcall_drop_params(al_car(Rest), Pmap), Smap);
+                                                                false -> true
+                                                            end;
+                                                            false -> xae_tcall_chk_call(Hn, Rest, Pmap, Smap),
+                                                            xae_tcall_walk(Rest, Pmap, Smap)
+                                                        end
                                                     end
                                                 end
                                             end
@@ -4343,91 +4355,98 @@ xae_xat_audit_form(F, Sh, Smap, ChkImpls) ->
                                         Rest = al_cdr(F),
                                         case (Hn =:= "quote") of
                                             true -> xae_xat_quote_ty(Rest);
-                                            false -> case ((Hn =:= "__xa_vec_lit") orelse (Hn =:= "ffi-callback")) of
-                                                true -> "";
-                                                false -> case (Hn =:= "quasiquote") of
-                                                    true -> case (is_list(Rest) andalso Rest =/= []) of
-                                                        true -> xae_xat_audit_qq(al_car(Rest), 0, Sh, Smap, ChkImpls);
-                                                        false -> true
-                                                    end,
-                                                    "";
-                                                    false -> case (Hn =:= "match") of
+                                            false -> case (Hn =:= "pack-dyn") of
+                                                true -> case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
+                                                    true -> xae_xat_audit_form(al_car(al_cdr(Rest)), Sh, Smap, ChkImpls);
+                                                    false -> ""
+                                                end,
+                                                "";
+                                                false -> case ((Hn =:= "__xa_vec_lit") orelse (Hn =:= "ffi-callback")) of
+                                                    true -> "";
+                                                    false -> case (Hn =:= "quasiquote") of
                                                         true -> case (is_list(Rest) andalso Rest =/= []) of
-                                                            true ->
-                                                                xae_xat_audit_form(al_car(Rest), Sh, Smap, ChkImpls),
-                                                                xae_xat_audit_match_cls(al_cdr(Rest), nil, Sh, Smap, ChkImpls);
+                                                            true -> xae_xat_audit_qq(al_car(Rest), 0, Sh, Smap, ChkImpls);
                                                             false -> true
                                                         end,
                                                         "";
-                                                        false -> case (Hn =:= "recv-match") of
-                                                            true -> xae_xat_audit_match_cls(Rest, true, Sh, Smap, ChkImpls),
+                                                        false -> case (Hn =:= "match") of
+                                                            true -> case (is_list(Rest) andalso Rest =/= []) of
+                                                                true ->
+                                                                    xae_xat_audit_form(al_car(Rest), Sh, Smap, ChkImpls),
+                                                                    xae_xat_audit_match_cls(al_cdr(Rest), nil, Sh, Smap, ChkImpls);
+                                                                false -> true
+                                                            end,
                                                             "";
-                                                            false -> case (Hn =:= "case") of
-                                                                true -> case (is_list(Rest) andalso Rest =/= []) of
-                                                                    true ->
-                                                                        xae_xat_audit_form(al_car(Rest), Sh, Smap, ChkImpls),
-                                                                        xae_xat_audit_case_cls(al_cdr(Rest), Sh, Smap, ChkImpls);
-                                                                    false -> true
-                                                                end,
+                                                            false -> case (Hn =:= "recv-match") of
+                                                                true -> xae_xat_audit_match_cls(Rest, true, Sh, Smap, ChkImpls),
                                                                 "";
-                                                                false -> case (Hn =:= "cond") of
-                                                                    true -> xae_xat_audit_cond_cls(Rest, Sh, Smap, ChkImpls, "", true);
-                                                                    false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
-                                                                        true -> case (is_list(Rest) andalso Rest =/= []) of
-                                                                            true ->
-                                                                                Sh2 = xae_xat_audit_let_bnds(al_car(Rest), Sh, Sh, (Hn =:= "let*"), Smap, ChkImpls),
-                                                                                xae_xat_audit_seq(al_cdr(Rest), Sh2, Smap, ChkImpls);
-                                                                            false -> ""
-                                                                        end;
-                                                                        false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
-                                                                            true -> case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
+                                                                false -> case (Hn =:= "case") of
+                                                                    true -> case (is_list(Rest) andalso Rest =/= []) of
+                                                                        true ->
+                                                                            xae_xat_audit_form(al_car(Rest), Sh, Smap, ChkImpls),
+                                                                            xae_xat_audit_case_cls(al_cdr(Rest), Sh, Smap, ChkImpls);
+                                                                        false -> true
+                                                                    end,
+                                                                    "";
+                                                                    false -> case (Hn =:= "cond") of
+                                                                        true -> xae_xat_audit_cond_cls(Rest, Sh, Smap, ChkImpls, "", true);
+                                                                        false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
+                                                                            true -> case (is_list(Rest) andalso Rest =/= []) of
                                                                                 true ->
-                                                                                    xae_xat_audit_form(al_car(al_cdr(Rest)), Sh, Smap, ChkImpls),
-                                                                                    xae_xat_audit_seq(
-                                                                                        al_cdr(al_cdr(Rest)),
-                                                                                        xae_xat_shadow_params(al_car(Rest), Sh, #{}, Smap),
-                                                                                        Smap,
-                                                                                        ChkImpls
-                                                                                    );
+                                                                                    Sh2 = xae_xat_audit_let_bnds(al_car(Rest), Sh, Sh, (Hn =:= "let*"), Smap, ChkImpls),
+                                                                                    xae_xat_audit_seq(al_cdr(Rest), Sh2, Smap, ChkImpls);
                                                                                 false -> ""
                                                                             end;
-                                                                            false -> case (Hn =:= "lambda") of
-                                                                                true -> case (is_list(Rest) andalso Rest =/= []) of
+                                                                            false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
+                                                                                true -> case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
                                                                                     true ->
-                                                                                        After = al_cdr(Rest),
-                                                                                        Body = case ((is_list(After) andalso After =/= []) andalso
-                                                                                            is_atom(al_car(After)) andalso
-                                                                                            (string:lowercase(al_str(al_car(After))) =:= "->") andalso
-                                                                                            al_pairp(al_cdr(After))) of
-                                                                                            true -> al_cdr(al_cdr(After));
-                                                                                            false -> After
-                                                                                        end,
-                                                                                        xae_xat_audit_seq(Body, xae_xat_shadow_params(al_car(Rest), Sh, #{}, Smap), Smap, ChkImpls);
+                                                                                        xae_xat_audit_form(al_car(al_cdr(Rest)), Sh, Smap, ChkImpls),
+                                                                                        xae_xat_audit_seq(
+                                                                                            al_cdr(al_cdr(Rest)),
+                                                                                            xae_xat_shadow_params(al_car(Rest), Sh, #{}, Smap),
+                                                                                            Smap,
+                                                                                            ChkImpls
+                                                                                        );
                                                                                     false -> ""
-                                                                                end,
-                                                                                "";
-                                                                                false -> case (Hn =:= "->>") of
+                                                                                end;
+                                                                                false -> case (Hn =:= "lambda") of
                                                                                     true -> case (is_list(Rest) andalso Rest =/= []) of
                                                                                         true ->
-                                                                                            T0 = xae_xat_audit_form(al_car(Rest), Sh, Smap, ChkImpls),
-                                                                                            xae_xat_audit_thread(al_cdr(Rest), al_car(Rest), T0, Sh, Smap, ChkImpls);
+                                                                                            After = al_cdr(Rest),
+                                                                                            Body = case ((is_list(After) andalso After =/= []) andalso
+                                                                                                is_atom(al_car(After)) andalso
+                                                                                                (string:lowercase(al_str(al_car(After))) =:= "->") andalso
+                                                                                                al_pairp(al_cdr(After))) of
+                                                                                                true -> al_cdr(al_cdr(After));
+                                                                                                false -> After
+                                                                                            end,
+                                                                                            xae_xat_audit_seq(Body, xae_xat_shadow_params(al_car(Rest), Sh, #{}, Smap), Smap, ChkImpls);
                                                                                         false -> ""
-                                                                                    end;
-                                                                                    false -> case (Hn =:= "if") of
-                                                                                        true -> Atys = xae_xat_audit_args(Rest, Sh, Smap, ChkImpls, nil),
-                                                                                        case ((xae_proper_list_len_loop(Atys, 0) =:= 3) andalso
-                                                                                            (not (al_car(al_cdr(Atys)) =:= "")) andalso
-                                                                                            (al_car(al_cdr(Atys)) =:= al_nth(2, Atys))) of
-                                                                                            true -> al_car(al_cdr(Atys));
+                                                                                    end,
+                                                                                    "";
+                                                                                    false -> case (Hn =:= "->>") of
+                                                                                        true -> case (is_list(Rest) andalso Rest =/= []) of
+                                                                                            true ->
+                                                                                                T0 = xae_xat_audit_form(al_car(Rest), Sh, Smap, ChkImpls),
+                                                                                                xae_xat_audit_thread(al_cdr(Rest), al_car(Rest), T0, Sh, Smap, ChkImpls);
                                                                                             false -> ""
                                                                                         end;
-                                                                                        false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena") orelse (Hn =:= "catch-return")) of
-                                                                                            true -> xae_xat_audit_seq(Rest, Sh, Smap, ChkImpls);
-                                                                                            false -> case ((Hn =:= "and") orelse (Hn =:= "or")) of
-                                                                                                true -> xae_xat_audit_seq(Rest, Sh, Smap, ChkImpls),
-                                                                                                "";
-                                                                                                false -> Atys_1 = xae_xat_audit_args(Rest, Sh, Smap, ChkImpls, nil),
-                                                                                                xae_xat_audit_call(Hn, Rest, Atys_1, Sh, Smap, ChkImpls)
+                                                                                        false -> case (Hn =:= "if") of
+                                                                                            true -> Atys = xae_xat_audit_args(Rest, Sh, Smap, ChkImpls, nil),
+                                                                                            case ((xae_proper_list_len_loop(Atys, 0) =:= 3) andalso
+                                                                                                (not (al_car(al_cdr(Atys)) =:= "")) andalso
+                                                                                                (al_car(al_cdr(Atys)) =:= al_nth(2, Atys))) of
+                                                                                                true -> al_car(al_cdr(Atys));
+                                                                                                false -> ""
+                                                                                            end;
+                                                                                            false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena") orelse (Hn =:= "catch-return")) of
+                                                                                                true -> xae_xat_audit_seq(Rest, Sh, Smap, ChkImpls);
+                                                                                                false -> case ((Hn =:= "and") orelse (Hn =:= "or")) of
+                                                                                                    true -> xae_xat_audit_seq(Rest, Sh, Smap, ChkImpls),
+                                                                                                    "";
+                                                                                                    false -> Atys_1 = xae_xat_audit_args(Rest, Sh, Smap, ChkImpls, nil),
+                                                                                                    xae_xat_audit_call(Hn, Rest, Atys_1, Sh, Smap, ChkImpls)
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end

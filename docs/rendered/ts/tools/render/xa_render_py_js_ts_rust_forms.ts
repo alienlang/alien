@@ -1873,7 +1873,7 @@ export function xarRenderDefstructEnv(form: unknown, env: unknown, stbl: unknown
     return ("export interface " + cname + tgenBr + " {\n" + flines + "}\n\n");
   } else {
     const flines = xarPjtrMFmtFields(fnames, ftypes, "Val", "    pub ", ",\n", "", null);
-    return ("pub struct " + cname + tgenBr + " {\n" + flines + "}\n\n" + xarRustStructCtor(snameRaw, cname, tgenBr, fnames, ftypes, env, kw));
+    return (xarT18bRustStructDerive(form, env, stbl) + "pub struct " + cname + tgenBr + " {\n" + flines + "}\n\n" + xarRustStructCtor(snameRaw, cname, tgenBr, fnames, ftypes, env, kw));
   }
 }
 

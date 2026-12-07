@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -309,7 +309,7 @@ func xaeCapsClause(after1 any) any {
 // #(concrete-mask effect-param-indices): a call narrows to the clause's concrete capabilities plus the effects of
 // the arguments bound to its effect variables (`xae-caps-resolve`), or keeps the caller's context when the clause
 // or an argument's effects are unknown.
-func xaeCapsOfDef(after1 any, effset any, eps any, typed bool, params any) any {
+func xaeCapsOfDef(after1 any, effset any, eps any, typed bool, params any, wcons any) any {
 	spec := xaeCapsClause(after1)
 	if (eps == nil) {
 		return xaeCapsSpecMask(spec, map[any]any{}, typed)
@@ -318,11 +318,47 @@ func xaeCapsOfDef(after1 any, effset any, eps any, typed bool, params any) any {
 		idxs := xaeCapsEffIdxs(params, effset, 0, nil)
 		if ((spec == nil) || (conc < 0)) {
 			return -1
+		} else if alTruthy(xaeCapsUnboundVarP(
+			func() any { if pairp(spec) { return spec }; return []any{spec} }(),
+			params,
+			effset,
+		)) {
+			return []any{conc, idxs, xaeT18bCapsWspec(wcons, params, effset, nil)}
 		} else if (idxs == nil) {
 			return conc
 		} else {
 			return []any{conc, idxs}
 		}
+	}
+}
+
+// True when a clause names an effect variable no parameter annotation mentions: one a Wave-T18 `:where` constraint
+// determines from the instance's effects (`(def (f a !e :where (Store a !e)) ...)`). The call then narrows to the
+// clause's concrete capabilities plus the effects of the instances the constraints select for the arguments
+// (`xae-t18b-caps-wspec-ub`), never to the caller's whole context.
+func xaeCapsUnboundVarP(xs any, params any, effset any) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else if (symbolp(alHead(xs)) &&
+		(!(alHead(xs) == nil)) &&
+		alHas(effset, stringDowncase(alStr(alHead(xs)))) &&
+		(!(alTruthy(xaeCapsParamsMentionP(params, stringDowncase(alStr(alHead(xs)))))))) {
+		return true
+	} else {
+		return xaeCapsUnboundVarP(alTail(xs), params, effset)
+	}
+}
+
+// True when some parameter annotation mentions the effect variable named `v`.
+func xaeCapsParamsMentionP(ps any, v string) bool {
+	if (!pairp(ps)) {
+		return nil
+	} else if (pairp(alHead(ps)) &&
+		pairp(alTail(alHead(ps))) &&
+		alTruthy(xaeCapsMentionsP([]any{alHead(alTail(alHead(ps)))}, alPut(map[any]any{}, v, true)))) {
+		return true
+	} else {
+		return xaeCapsParamsMentionP(alTail(ps), v)
 	}
 }
 
@@ -428,6 +464,13 @@ func xaeCapsKeepsP(ctx int64, c any) bool {
 func xaeCapsResolve(c any, argVals any, genv any) int64 {
 	if (!vecp(c)) {
 		return c
+	} else if (alLen(c) > 2) {
+		u := xaeCapsResolveIdxs(alAt(c, 1), argVals, 0, genv, alAt(c, 0))
+		if (u < 0) {
+			return (alAt(c, 0) | xaeT18bCapsWspecUb(alAt(c, 2), argVals, genv))
+		} else {
+			return (u | xaeT18bCapsWspecUb(alAt(c, 2), argVals, genv))
+		}
 	} else {
 		return xaeCapsResolveIdxs(alAt(c, 1), argVals, 0, genv, alAt(c, 0))
 	}

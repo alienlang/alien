@@ -1889,10 +1889,11 @@ xar_kt_trait_methods(Ms, Lvl, Env, Stbl, Kw, Tpset, Acc) ->
 % local
 % -spec xar_kt_render_trait_env(any(), integer(), any(), any()) -> string().
 xar_kt_render_trait_env(F, Lvl, Env, Stbl) ->
-    case al_truthy(xar_t15_trait_p(F)) of
-        true -> xar_t15_kt_render_trait(F, Lvl, Env, Stbl);
-        false ->
-            {values, Traw, Tyvar} = xar_trait_hdr(F),
+    case al_truthy(xar_t18b_trait_is_dyn_p(F)) of
+        true -> xar_t18b_kt_dyn_trait(F, Lvl, Env, Stbl);
+        false -> case al_truthy(xar_t15_trait_p(F)) of
+            true -> (xar_t18b_trait_eff_comment(F, (xar_kt_indent(Lvl) ++ "// ")) ++ xar_t15_kt_render_trait(F, Lvl, Env, Stbl));
+            false -> {values, Traw, Tyvar} = xar_trait_hdr(F),
             Kw = xar_env_kw(Env),
             Pad = xar_kt_indent(Lvl),
             Tname = xar_kt_lookup_pascal(Traw, Env, Stbl, Kw),
@@ -1905,10 +1906,11 @@ xar_kt_render_trait_env(F, Lvl, Env, Stbl) ->
                 false -> al_put(#{}, Tyvar, Tv)
             end,
             StblTp = xar_stbl_with_tpset(Stbl, Tpset),
-            (Pad ++ "interface " ++ Tname ++ case (Tv =:= "") of
+            (xar_t18b_trait_eff_comment(F, (Pad ++ "// ")) ++ Pad ++ "interface " ++ Tname ++ case (Tv =:= "") of
     true -> "";
     false -> ("<" ++ Tv ++ ">")
 end ++ " {\n" ++ xar_kt_trait_methods(xar_trait_methods(F), al_wrap((Lvl + 1)), Env, StblTp, Kw, Tpset, nil) ++ Pad ++ "}\n\n")
+        end
     end.
 
 %% Render an `(impl ...)` block in Kotlin (dispatching Wave-T15 impls to witness `object` or generic `class` declarations).

@@ -677,6 +677,8 @@ func xaoMgWalk(stk []any, macros any) bool {
 		e := alHead(stk)
 		if (!pairp(e)) {
 			return xaoMgWalk(alTail(stk), macros)
+		} else if (alEq(alHead(e), alSym("pack-dyn")) && pairp(alTail(e))) {
+			return xaoMgWalk(xaoMgPushElems(alTail(alTail(e)), alTail(stk)), macros)
 		} else if (symbolp(alHead(e)) && alHas(macros, alHead(e))) {
 			return true
 		} else {

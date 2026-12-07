@@ -1379,7 +1379,7 @@
                                      (xa-tgx-valid-meta-p m))
                                 (and (equal mh "__xa_tgen_none") (xa-tgx-valid-none-p m))
                                 (and (xa-trxu-meta-p m) (xa-trxu-valid-meta-p m))
-                                (and (equal mh "__xa_xif_feat") (equal (cdr m) (list "t15"))))))))
+                                (and (equal mh "__xa_xif_feat") (or (equal (cdr m) (list "t15")) (equal (cdr m) (list "t18")))))))))
             (xa-xao-chk-ifitems (cdr xs))
             (error "Malformed XAO interface meta item")))
          ((xa-xif-item-kind-p it "xif-sig")
@@ -1412,7 +1412,8 @@
        (cons (car extforms) nil)))
     ((and (pairp (cdr extforms)) (null (cdr (cdr extforms))))
      (let* ((_ok1 (xa-xao-chk-extalist (car extforms)))
-            (_ok2 (xa-xao-chk-ifitems (car (cdr extforms)))))
+            (_ok2 (xa-xao-chk-ifitems (car (cdr extforms))))
+            (_t18 (xa-tref-chk-items-t18 (car (cdr extforms)) nil nil)))
        (cons (car extforms) (car (cdr extforms)))))
     (t (error "Malformed XAO extforms: unexpected trailing forms"))))
 

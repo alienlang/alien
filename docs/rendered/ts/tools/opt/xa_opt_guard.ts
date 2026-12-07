@@ -451,6 +451,8 @@ export function xaoMgWalk(stk: readonly unknown[], macros: unknown): boolean {
     const e = head(stk);
     if ((!pairp(e))) {
       return xaoMgWalk(tail(stk), macros);
+    } else if ((al_eq(head(e), sym("pack-dyn")) && pairp(tail(e)))) {
+      return xaoMgWalk(xaoMgPushElems(tail(tail(e)), tail(stk)), macros);
     } else if ((symbolp(head(e)) && macros.has(head(e)))) {
       return true;
     } else {

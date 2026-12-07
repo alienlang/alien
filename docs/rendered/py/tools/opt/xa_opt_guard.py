@@ -385,6 +385,8 @@ def xao_mg_walk(stk: list[Any], macros: Any) -> bool:
         e = head(stk)
         if (not pairp(e)):
             return xao_mg_walk(tail(stk), macros)
+        elif (al_eq(head(e), sym("pack-dyn")) and pairp(tail(e))):
+            return xao_mg_walk(xao_mg_push_elems(tail(tail(e)), tail(stk)), macros)
         elif (symbolp(head(e)) and (head(e) in macros)):
             return True
         else:

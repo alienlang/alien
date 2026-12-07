@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 B2: pure dyn values in a heterogeneous collection; a pure caller needs no !dyn and no effect.
+(trait (Shape s) (area ((x s)) -> i64) (name ((x s)) -> str))
+(struct Sq (w i64))
+(struct Rect (w i64) (h i64))
+(impl (Shape Sq) (def area ((x Sq)) -> i64 (* (Sq-w x) (Sq-w x))) (def name ((x Sq)) -> str "sq"))
+(impl (Shape Rect) (def area ((x Rect)) -> i64 (* (Rect-w x) (Rect-h x))) (def name ((x Rect)) -> str "rect"))
+(def sum-area ((xs (list (dyn Shape))) (acc i64)) -> i64
+  (if (null xs) acc (sum-area (cdr xs) (+ acc (area (car xs))))))
+(def names ((xs (list (dyn Shape))) (acc str)) -> str
+  (if (null xs) acc (names (cdr xs) (cat acc (name (car xs))))))
+(def main () -> str
+  (let ((xs (list (pack-dyn Shape (make-Sq 3)) (pack-dyn Shape (make-Rect 2 5)) (pack-dyn Shape (make-Sq 1)))))
+    (cat (names xs "") ":" (str (sum-area xs 0)))))

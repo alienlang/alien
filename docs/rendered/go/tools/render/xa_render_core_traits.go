@@ -551,6 +551,8 @@ func xarInferArgTy(arg any, stbl any) any {
 		args := alTail(arg)
 		if alEqual(hn, "__xar_t15_call") {
 			return nth(5, alHead(alTail(arg)))
+		} else if alTruthy(xarT18bDynFormP(hn)) {
+			return xarT18bMarkerTy(arg)
 		} else if (alEqual(hn, "cdr") && pairp(args)) {
 			return xarT15PairItemType(alHead(args), 1, stbl)
 		} else if ((alEqual(hn, "at") ||
@@ -1388,26 +1390,9 @@ func xarImplFormP(f any) bool {
 		alTruthy(func() any { if alTruthy(xarT15ParamImplP(f)) { return alAnd(xarImplConsShapeP(alHead(alTail(f))), func() any { return pairp(alTail(nth(2, f))) }) }; return (symbolp(alHead(alHead(alTail(f)))) && pairp(alTail(alHead(alTail(f))))) }()))
 }
 
-// Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
+// Recognize the Wave-T11 constraint list `((a Ord) (b))` or Wave-T18B `(s !e :where ...)` that opens a parameterized impl.
 func xarImplConsShapeP(x any) bool {
-	return (pairp(x) &&
-		alTruthy(xarProperListP(x)) &&
-		alTruthy(xarAllP(
-			x,
-			func(c any) any {
-				return alOr(
-					(symbolp(c) && (!alTruthy(xarT15KeywordP(c)))),
-					func() any {
-						return alAnd(
-							pairp(c),
-							func() any {
-								return alAnd(symbolp(alHead(c)), func() any { return xarAllSymsP(alTail(c)) })
-							},
-						)
-					},
-				)
-			},
-		)))
+	return xarT18bImplConsShapeP(x)
 }
 
 // True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
@@ -1427,7 +1412,7 @@ func xarImplHdrForm(f any) any {
 
 // Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 func xarImplCons(f any) any {
-	return xarT15ImplParams(f)
+	return xarT18bImplParams(f)
 }
 
 // Split an impl header into `(values trait-raw type-expr)`.

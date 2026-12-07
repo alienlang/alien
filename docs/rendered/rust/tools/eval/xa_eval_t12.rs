@@ -1285,6 +1285,12 @@ pub fn xae_t12_walk(e: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
         let args = tail(e);
         if ((hn == "quote") || (hn == "__xa_vec_lit") || (hn == "quasiquote")) {
             true
+        } else if (hn == "pack-dyn") {
+            if (pairp(args) && pairp(tail(args))) {
+                xae_t12_walk(head(tail(args)), env, noms, smap, fsigs)
+            } else {
+                true
+            }
         } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
             xae_t12_walk_def(args, env, noms, smap, fsigs)
         } else if (hn == "lambda") {

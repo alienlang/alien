@@ -1168,6 +1168,8 @@ pub fn xa_typ_eval(expr: Val, env: Val, kstk: Val, state: Val) -> Val {
             } else if (hn == "__xa_uniq") {
                 if al_truthy(&(xa_mty_marker_spec(args))) {
                     xa_typ_eval_mty_marker(args, env, kstk, state)
+                } else if al_truthy(&(xa_trdyn_mspec(args))) {
+                    xa_typ_cont(0, kstk, state)
                 } else if al_truthy(&(xa_typ_mfld_hint(args, env, state))) {
                     xa_typ_cont(xa_typ_mfld_hint(args, env, state), kstk, state)
                 } else if al_truthy(&(xa_typ_mfld_call(args, env))) {
@@ -2377,6 +2379,8 @@ pub fn xa_typ_chk_loop(stk: Val, state: Val) -> Val {
                                 } else {
                                     xa_typ_chk_loop(rem, state)
                                 }
+                            } else if al_truthy(&(xa_trdyn_mspec(args))) {
+                                xa_typ_chk_loop(rem, state)
                             } else if (!xa_gtyp_mfld_spec(args).is_none()) {
                                 if al_truthy(&(xa_typ_chk_ret(expr, env, exp, state))) {
                                     xa_typ_chk_loop(rem, state)

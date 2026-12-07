@@ -362,10 +362,7 @@ def xae_xat_audit_top_form(f, smap):
             al_equal(hn, "def-")):
             return xae_xat_audit_top_def(f, smap)
         elif al_equal(hn, "impl"):
-            if pairp(tail(f)):
-                return xae_xat_audit_top_impl(tail(tail(f)), smap)
-            else:
-                return True
+            return xae_t18b_audit_top_impl(tail(f), smap)
         elif al_equal(hn, "progn"):
             return xae_xat_audit_program(tail(f), smap)
         elif al_equal(hn, "__xa_mod_top"):
@@ -711,8 +708,9 @@ def xae_eval_def_form(args, lenv, genv):
         _trm = xae_chk_not_trait_method(fname, smap)
         cns = al_at(hinfo, 5)
         wcons = al_vec_get_or(hinfo, 6, None)
+        _sh = xae_t18b_chk_hdr_shorthand(head(args), str(fname), smap)
         _cns = xae_validate_constraints(cns, str(fname), smap)
-        _wcns = xae_t15_validate_where_cons(wcons, str(fname), al_at(hinfo, 2), smap)
+        _wcns = xae_t18b_validate_where_cons(wcons, str(fname), al_at(hinfo, 2), al_at(hinfo, 4), smap)
         tpset = (al_at(hinfo, 2) if pairp(head(args)) else al_map_get_or(smap, sym("__all_tparams"), {}))
         effset = al_at(hinfo, 4)
         pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset, effset)
@@ -779,7 +777,8 @@ def xae_eval_def_form(args, lenv, genv):
                 effset,
                 al_at(hinfo, 3),
                 (has_ret if al_truthy(has_ret) else xae_caps_typed_params_p(head(tail(args)))),
-                head(tail(args))
+                head(tail(args)),
+                wcons
             )
         )
         ng0 = xae_env_define_global(fname, clo, genv)
@@ -1314,6 +1313,8 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_eval_trait(args, genv)
     elif al_equal(__xar_case_k, sym("impl")):
         return xae_eval_impl(args, genv)
+    elif al_equal(__xar_case_k, sym("pack-dyn")):
+        return xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("__xae_b_tcon_chk")):
         return xae_eval_trait_check_form(args, lenv, genv)
     elif al_equal(__xar_case_k, sym("match")):
@@ -1595,24 +1596,27 @@ def xae_thread_bad_head_p(hn):
                                                                                                                                         (
                                                                                                                                             al_equal(hn, "impl") or
                                                                                                                                             (
-                                                                                                                                                al_equal(hn, "import") or
+                                                                                                                                                al_equal(hn, "pack-dyn") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(hn, "export") or
+                                                                                                                                                    al_equal(hn, "import") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(hn, "setq") or
+                                                                                                                                                        al_equal(hn, "export") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(hn, "defvar") or
+                                                                                                                                                            al_equal(hn, "setq") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(hn, "while") or
+                                                                                                                                                                al_equal(hn, "defvar") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(hn, "with-arena") or
+                                                                                                                                                                    al_equal(hn, "while") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(hn, "catch-return") or
+                                                                                                                                                                        al_equal(hn, "with-arena") or
                                                                                                                                                                         (
-                                                                                                                                                                            al_equal(hn, "return-val") or
+                                                                                                                                                                            al_equal(hn, "catch-return") or
                                                                                                                                                                             (
-                                                                                                                                                                                al_equal(hn, "values") or
-                                                                                                                                                                                (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>")))
+                                                                                                                                                                                al_equal(hn, "return-val") or
+                                                                                                                                                                                (
+                                                                                                                                                                                    al_equal(hn, "values") or
+                                                                                                                                                                                    (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>")))
+                                                                                                                                                                                )
                                                                                                                                                                             )
                                                                                                                                                                         )
                                                                                                                                                                     )

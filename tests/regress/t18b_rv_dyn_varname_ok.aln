@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B review: a variable named dyn is not a dyn type (binders and argument lists stay untouched).
+
+(trait (Sh s) (sh ((x s)) -> i64))
+(def f ((dyn i64) (k i64)) -> i64 (+ dyn k))
+(def main () -> i64 (let ((dyn 2)) (f dyn (+ dyn 1))))

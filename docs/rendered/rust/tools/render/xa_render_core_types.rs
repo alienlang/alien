@@ -474,8 +474,12 @@ pub fn xar_num_impls_last(xs: Val, label_of: Val) -> Val {
 /// `un` (whether `int` / `num` types appear) and `helpers` (checked helpers called) read off the AST.
 pub fn xar_t11_prepare(forms: Val, lang: String) -> Val {
     let norms = xar_user_norms(forms);
-    let (ui, un) = xar_num_type_uses(forms);
-    let out = xar_t15_prepare(xar_t11_num_pass(xar_t11_desugar(forms, lang), lang), lang);
+    let pre = xar_t18b_prepare_pre(forms, lang);
+    let (ui, un) = xar_num_type_uses(pre);
+    let out = xar_t15_prepare(
+        xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(pre, lang), lang), lang),
+        lang
+    );
     (out, map_put(map_put(map_put(map_put(HashMap::new(), "norms", norms), "ui", ui), "un", un), "helpers", xar_t11_helper_uses(out, HashMap::new())))
 }
 
@@ -1193,7 +1197,9 @@ pub fn xar_is_type_expr_list_ctx_p(xs: Val, stbl: Val, tpset: Val, mod_ctx: Val)
 /// Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 /// compound, or user type).
 pub fn xar_is_type_expr_ctx_p(ty: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> Val {
-    if (al_truthy(&(xar_t15_record_p(ty))) || al_truthy(&(xar_t15_projection_trait(ty, stbl)))) {
+    if (al_truthy(&(xar_t15_record_p(ty))) ||
+        al_truthy(&(xar_t15_projection_trait(ty, stbl))) ||
+        al_truthy(&(xar_t18b_dyn_type_p(ty)))) {
         true
     } else if al_truthy(&(xar_t12_sym_lit_p(ty))) {
         true
@@ -1874,6 +1880,8 @@ pub fn xar_render_type_in(ty0: Val, lang: Val, kw: Val, env: Val, stbl: Val) -> 
     let ty = xar_canon_or_nil_ty(ty0);
     if al_truthy(&(xar_t15_record_p(ty))) {
         xar_t15_render_record(ty, lang, kw, env, stbl, None)
+    } else if al_truthy(&(xar_t18b_dyn_type_p(ty))) {
+        xar_t18b_render_dyn_type(ty, lang, kw, env, stbl, None)
     } else if al_truthy(&(xar_t15_projection_trait(ty, stbl))) {
         xar_t15_render_projection(ty, lang, kw, env, stbl)
     } else if al_truthy(&(xar_t12_sym_lit_p(ty))) {

@@ -60,7 +60,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
   - Run untrusted or agent-generated code with zero ambient authority via [Tier-1 in-process W^X, fuel, and memory limits](verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox) (`--sandbox`).
   - Isolate higher-risk code inside [Tier-2 OS-isolated `seccomp-bpf` subprocesses](verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit) (`--safe-jit`).
 - **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 15 Native Tools)**:
-  - The entire 175-module compiler (`155` core + `20` opt-in ACR), all 15 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
+  - The entire 177-module compiler (`157` core + `20` opt-in ACR), all 15 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
   - Every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
 - **Full Stack on One Language (`exp.*`, `0` Core Bytes Added)**:
   - Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](ALIEN-DB-GUIDE.md)), web servers and RPC ([AlienWeb](ALIEN-WEB-GUIDE.md)), native iOS/Android UI ([AlienTouch](EXP-TOUCH.md)), full-stack ML ([Alien-ML](ML-GUIDE.md)), and columnar analytics ([AlienDW](ALIEN-DW-GUIDE.md)).

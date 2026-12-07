@@ -2607,6 +2607,8 @@ pub fn xae_mod_rw_type(texpr: Val, tpset: Val, env: Val) -> Val {
         }
     } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
         texpr
+    } else if al_truthy(&(xae_t18b_dyn_form_p(texpr))) {
+        xae_t18b_mod_rw_dyn_type(texpr, tpset, env)
     } else if al_truthy(&(xae_t15_record_form_p(texpr))) {
         xae_t15_mod_rw_record(texpr, tpset, env)
     } else if (al_truthy(&(xae_t12_refine_shape_p(texpr))) &&

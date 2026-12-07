@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 51 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -196,7 +196,7 @@ function xaeCapsClause(after1) {
  * or an argument's effects are unknown.
  */
 /** @param {boolean} typed */
-function xaeCapsOfDef(after1, effset, eps, typed, params) {
+function xaeCapsOfDef(after1, effset, eps, typed, params, wcons) {
   const spec = xaeCapsClause(after1);
   if ((eps === null)) {
     return xaeCapsSpecMask(spec, new Map(), typed);
@@ -205,11 +205,47 @@ function xaeCapsOfDef(after1, effset, eps, typed, params) {
     const idxs = xaeCapsEffIdxs(params, effset, 0n, null);
     if (((spec === null) || (conc < 0n))) {
       return -1n;
+    } else if (al_truthy(xaeCapsUnboundVarP((pairp(spec) ? spec : [spec]), params, effset))) {
+      return [conc, idxs, xaeT18bCapsWspec(wcons, params, effset, null)];
     } else if ((idxs === null)) {
       return conc;
     } else {
       return [conc, idxs];
     }
+  }
+}
+
+/**
+ * True when a clause names an effect variable no parameter annotation mentions: one a Wave-T18 `:where` constraint
+ * determines from the instance's effects (`(def (f a !e :where (Store a !e)) ...)`). The call then narrows to the
+ * clause's concrete capabilities plus the effects of the instances the constraints select for the arguments
+ * (`xae-t18b-caps-wspec-ub`), never to the caller's whole context.
+ */
+/** @returns {boolean} */
+function xaeCapsUnboundVarP(xs, params, effset) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((symbolp(head(xs)) &&
+    (!(head(xs) === null)) &&
+    effset.has(stringDowncase(al_str(head(xs)))) &&
+    (!(al_truthy(xaeCapsParamsMentionP(params, stringDowncase(al_str(head(xs))))))))) {
+    return true;
+  } else {
+    return xaeCapsUnboundVarP(tail(xs), params, effset);
+  }
+}
+
+/** True when some parameter annotation mentions the effect variable named `v`. */
+/** @param {string} v @returns {boolean} */
+function xaeCapsParamsMentionP(ps, v) {
+  if ((!pairp(ps))) {
+    return null;
+  } else if ((pairp(head(ps)) &&
+    pairp(tail(head(ps))) &&
+    al_truthy(xaeCapsMentionsP([head(tail(head(ps)))], mapPut(new Map(), v, true))))) {
+    return true;
+  } else {
+    return xaeCapsParamsMentionP(tail(ps), v);
   }
 }
 
@@ -327,6 +363,13 @@ function xaeCapsKeepsP(ctx, c) {
 function xaeCapsResolve(c, argVals, genv) {
   if ((!vecp(c))) {
     return c;
+  } else if ((al_len(c) > 2n)) {
+    const u = xaeCapsResolveIdxs(al_at(c, 1n), argVals, 0n, genv, al_at(c, 0n));
+    if ((u < 0n)) {
+      return (al_at(c, 0n) | xaeT18bCapsWspecUb(al_at(c, 2n), argVals, genv));
+    } else {
+      return (u | xaeT18bCapsWspecUb(al_at(c, 2n), argVals, genv));
+    }
   } else {
     return xaeCapsResolveIdxs(al_at(c, 1n), argVals, 0n, genv, al_at(c, 0n));
   }

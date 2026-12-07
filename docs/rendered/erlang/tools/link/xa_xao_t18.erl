@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 28 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 71 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xal_t18c_xao8_p/1, xal_t18c_xao8_sec_names/0, xal_t18c_obj_bexp/1, xal_t18c_obj_bchk/1, xal_t18c_bor_bin_ok_p/3, xal_t18c_bor_secs_ok/2, xal_t18c_sum_bor/1, xal_t18c_bor_key/1, xal_t18c_merge_bor_loop/4, xal_t18c_merge_bor/2, xal_t18c_del_bor/2, xal_t18c_bor_of/2, xal_t18c_bor_tok_p/1, xal_t18c_scan_bor_bit/5, xal_t18c_mod_bor/4, xal_t18c_comdat_bor_agree_p/3, xal_t18c_all_bexp/2, xal_t18c_chk_bchk/4, xal_t18c_rel_fns/4, xal_t18c_verify_bor_loop/2, xal_verify_borrow_links/1, xal_t18c_st_obj/4, xal_t18c_st_wire/1, xal_st_t18c_obj_checks/0, xal_t18c_st_p60_src/2, xal_st_t18c_sig_checks/0, xal_st_t18c_borrow_checks/0, xal_st_t18c_xif/1]).
+-export([xal_t18c_xao8_p/1, xal_t18c_xao8_sec_names/0, xal_t18c_obj_bexp/1, xal_t18c_obj_bchk/1, xal_t18c_bor_bin_ok_p/3, xal_t18c_bor_secs_ok/2, xal_t18c_sum_bor/1, xal_t18c_bor_key/1, xal_t18c_merge_bor_loop/4, xal_t18c_merge_bor/2, xal_t18c_del_bor/2, xal_t18c_bor_of/2, xal_t18c_bor_tok_p/1, xal_t18c_scan_bor_bit/5, xal_t18c_mod_bor/4, xal_t18c_comdat_bor_agree_p/3, xal_t18c_all_bexp/2, xal_t18c_chk_bchk/4, xal_t18c_rel_fns/4, xal_t18c_verify_bor_loop/2, xal_verify_borrow_links/1, xal_t18c_st_obj/4, xal_t18c_st_wire/1, xal_st_t18c_obj_checks/0, xal_t18c_st_p60_src/2, xal_st_t18c_sig_checks/0, xal_st_t18c_borrow_checks/0, xal_st_t18c_xif/1, xal_t18_feat_marker_p/1, xal_t18_cap_base_p/1, xal_t18_fbip_base_p/1, xal_t18_cap_str_p/1, xal_t18_eff_var_str_p/1, xal_t18_eff_vars_p/1, xal_t18_variance_p/1, xal_t18_variances_p/1, xal_t18_str_lt_at/5, xal_t18_str_lt_p/2, xal_t18_eff_kw_p/1, xal_t18_trait_eff_p/1, xal_t18_method_eff_ok_p/2, xal_t18_method_effs_p/2, xal_t18_ivar_entry_p/1, xal_t18_eff_norm_list_p/3, xal_t18_eff_arg_p/2, xal_t18_eff_args_p/2, xal_t18_collect_det/3, xal_t18_cons_effs_p/3, xal_t18_cons_args_p/5, xal_t18_cons_list_p/4, xal_t18_all_det_p/2, xal_t18_impl_eff_p/2, xal_t18_meta_needs_marker_p/1, xal_t18_metas_need_marker_p/1, xal_t18_iface_meta_ok_p/1, xal_t18_eff_list_sym_p/1, xal_t18_hdr_eff_list_p/1, xal_t18_hdr_entry_args_p/1, xal_t18_dyn_head_p/1, xal_t18_trait_sym_p/1, xal_t18_dyn_eff_sym_p/2, xal_t18_dyn_eff_list_p/2, xal_t18_dyn_eff_arg_p/1, xal_t18_dyn_assoc_p/1, xal_t18_dyn_items_p/3, xal_t18_dyn_type_p/1, xal_t18_dyn_push_items/2, xal_t18_dyn_push_types/2, xal_t18_st_meta/0, xal_t18_st_iface/0, xal_run_self_test_t18/0]).
 
 %% True when a binary object payload is a Wave-T18 `XAO8` object (magic plus the 100-byte header).
 % -spec xal_t18c_xao8_p(string()) -> boolean().
@@ -511,6 +511,890 @@ xal_st_t18c_xif(Comp) ->
             end
     end.
 
+%% True for the two exact XIF1 feature markers accepted by the Wave-T18 linker: t15 and t18.
+% -spec xal_t18_feat_marker_p(string()) -> boolean().
+xal_t18_feat_marker_p(M) ->
+    ((M =:= "(__xa_xif_feat \"t15\")") orelse (M =:= "(__xa_xif_feat \"t18\")")).
+
+%% Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/xa_comp_mac_struct.aln.
+% -spec xal_t18_cap_base_p(string()) -> boolean().
+xal_t18_cap_base_p(Low) ->
+    ((Low =:= "io") orelse
+        (Low =:= "fs-ro") orelse
+        (Low =:= "fs-rw") orelse
+        (Low =:= "fs") orelse
+        (Low =:= "net") orelse
+        (Low =:= "exec") orelse
+        (Low =:= "actors") orelse
+        (Low =:= "jit") orelse
+        (Low =:= "try") orelse
+        (Low =:= "dyn") orelse
+        (Low =:= "ffi")).
+
+%% FBIP-capable container base names, mirroring `xa-type-fbip-base-p` in src/xa_comp_mac.aln.
+% -spec xal_t18_fbip_base_p(string()) -> boolean().
+xal_t18_fbip_base_p(Low) ->
+    ((Low =:= "strbuf") orelse
+        (Low =:= "vec") orelse
+        (Low =:= "map") orelse
+        (Low =:= "i64-vec") orelse
+        (Low =:= "f64-vec") orelse
+        (Low =:= "f32-vec") orelse
+        (Low =:= "i32-vec") orelse
+        (Low =:= "u8-vec")).
+
+%% True for a lowercase `"!cap"` capability string (excluding `!pure` and effect variables).
+% -spec xal_t18_cap_str_p(any()) -> boolean().
+xal_t18_cap_str_p(X) ->
+    case is_list(X) of
+        true ->
+            case (al_len(X) >= 2) of
+                true ->
+                    case (al_at(X, 0) =:= 33) of
+                        true ->
+                            case (X =:= string:lowercase(X)) of
+                                true ->
+                                    xal_t18_cap_base_p(al_sub(X, 1, al_len(X)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True for a valid lowercase `"!e"` effect variable string (not pure, unique, a capability, or an FBIP base).
+% -spec xal_t18_eff_var_str_p(any()) -> boolean().
+xal_t18_eff_var_str_p(X) ->
+    case is_list(X) of
+        true ->
+            case (al_len(X) >= 2) of
+                true ->
+                    case (al_at(X, 0) =:= 33) of
+                        true ->
+                            case (X =:= string:lowercase(X)) of
+                                true ->
+                                    case (string_find(X, "/", 0) < 0) of
+                                        true ->
+                                            case (string_find(X, " ", 0) < 0) of
+                                                true ->
+                                                    begin
+                                                        Low = al_sub(X, 1, al_len(X)),
+                                                        ((not (Low =:= "pure")) andalso
+                                                            (not (Low =:= "unique")) andalso
+                                                            (not al_truthy(xal_t18_cap_base_p(Low))) andalso
+                                                            (not al_truthy(xal_t18_fbip_base_p(Low))))
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True for a proper list of valid effect variable strings.
+% -spec xal_t18_eff_vars_p(any()) -> boolean().
+xal_t18_eff_vars_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xal_t18_eff_var_str_p(al_car(Xs))) of
+                true -> xal_t18_eff_vars_p(al_cdr(Xs));
+                false -> nil
+            end
+        end
+    end.
+
+%% True for one valid effect-parameter variance string (`"co"`, `"contra"`, or `"inv"`).
+% -spec xal_t18_variance_p(any()) -> boolean().
+xal_t18_variance_p(X) ->
+    (is_list(X) andalso ((X =:= "co") orelse (X =:= "contra") orelse (X =:= "inv"))).
+
+%% True for a proper list of valid variance strings.
+% -spec xal_t18_variances_p(any()) -> boolean().
+xal_t18_variances_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xal_t18_variance_p(al_car(Xs))) of
+                true -> xal_t18_variances_p(al_cdr(Xs));
+                false -> nil
+            end
+        end
+    end.
+
+%% Byte-order strict less-than comparison helper on two strings starting at index `i`.
+% -spec xal_t18_str_lt_at(string(), string(), integer(), integer(), integer()) -> boolean().
+xal_t18_str_lt_at(A, B, I, Na, Nb) ->
+    case ((I >= Na) andalso (I >= Nb)) of
+        true -> nil;
+        false -> case (I >= Na) of
+            true -> true;
+            false -> case (I >= Nb) of
+                true -> nil;
+                false -> case (al_at(A, I) < al_at(B, I)) of
+                    true -> true;
+                    false -> case (al_at(A, I) > al_at(B, I)) of
+                        true -> nil;
+                        false -> xal_t18_str_lt_at(A, B, al_wrap((I + 1)), Na, Nb)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Strict byte-value ordering on strings for checking normal-form sorted, deduplicated effect lists.
+% -spec xal_t18_str_lt_p(string(), string()) -> boolean().
+xal_t18_str_lt_p(A, B) ->
+    xal_t18_str_lt_at(A, B, 0, al_len(A), al_len(B)).
+
+%% True for the `:eff` keyword symbol heading a Wave-T18 trait2 or impl2 effect slot.
+% -spec xal_t18_eff_kw_p(any()) -> boolean().
+xal_t18_eff_kw_p(X) ->
+    (is_atom(X) andalso
+        (not (X =:= nil orelse X =:= [])) andalso
+        (string:lowercase(al_str(X)) =:= ":eff")).
+
+%% Validates index 8 of `__xa_trait_meta2`: `(:eff ("!e" ...) ("co"|"contra"|"inv" ...))` with equal non-empty lengths.
+% -spec xal_t18_trait_eff_p(any()) -> boolean().
+xal_t18_trait_eff_p(Slot) ->
+    case (is_list(Slot) andalso Slot =/= []) of
+        true ->
+            case al_truthy(xal_xif_proper_list_p(Slot)) of
+                true ->
+                    case (xal_list_len(Slot) =:= 3) of
+                        true ->
+                            case al_truthy(xal_t18_eff_kw_p(al_nth(0, Slot))) of
+                                true ->
+                                    case al_pairp(al_nth(1, Slot)) of
+                                        true ->
+                                            case al_truthy(xal_t18_eff_vars_p(al_nth(1, Slot))) of
+                                                true ->
+                                                    case al_truthy(xal_t15_distinct_p(al_nth(1, Slot), #{})) of
+                                                        true ->
+                                                            case al_truthy(xal_t18_variances_p(al_nth(2, Slot))) of
+                                                                true ->
+                                                                    (xal_list_len(al_nth(1, Slot)) =:= xal_list_len(al_nth(2, Slot)));
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when one method effect entry is `"!pure"`, a valid capability string, or a declared trait effect parameter.
+% -spec xal_t18_method_eff_ok_p(any(), xal_strlist()) -> boolean().
+xal_t18_method_eff_ok_p(E, Eparams) ->
+    case is_list(E) of
+        true ->
+            case (E =:= "!pure") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xal_t18_cap_str_p(E) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            xal_t15_member_p(E, Eparams)
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Validates a `__xa_trait_meta2` method's effect list against the trait's declared effect parameters.
+% -spec xal_t18_method_effs_p(any(), xal_strlist()) -> boolean().
+xal_t18_method_effs_p(Es, Eparams) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> true;
+        false -> case (not (is_list(Es) andalso Es =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xal_t18_method_eff_ok_p(al_car(Es), Eparams)) of
+                true -> xal_t18_method_effs_p(al_cdr(Es), Eparams);
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates one slot-4 variable entry of `__xa_impl_meta2`, rejecting `"!e"` effect params and `":where"` keywords.
+% -spec xal_t18_ivar_entry_p(any()) -> boolean().
+xal_t18_ivar_entry_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case (al_truthy(xal_t15_str_p(al_car(Xs))) andalso
+                (not (al_at(al_car(Xs), 0) =:= 33)) andalso
+                (not (al_at(al_car(Xs), 0) =:= 58))) of
+                true -> xal_t18_ivar_entry_p(al_cdr(Xs));
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates a normal-form effect list in `impl_meta2` index 6: strictly ascending valid capability or listed param strings, no `"!pure"`.
+% -spec xal_t18_eff_norm_list_p(any(), xal_strlist(), string() | nil) -> boolean().
+xal_t18_eff_norm_list_p(Xs, Eparams, Prev) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> S = al_car(Xs),
+            case is_list(S) of
+                true ->
+                    case (al_truthy(xal_t18_cap_str_p(S)) orelse al_truthy(xal_t15_member_p(S, Eparams))) of
+                        true ->
+                            case ((Prev =:= nil orelse Prev =:= []) orelse al_truthy(xal_t18_str_lt_p(Prev, S))) of
+                                true ->
+                                    xal_t18_eff_norm_list_p(al_cdr(Xs), Eparams, S);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates one effect argument `E` in `impl_meta2` index 6: either a normal-form list or a bare listed `"!e"` string.
+% -spec xal_t18_eff_arg_p(any(), xal_strlist()) -> boolean().
+xal_t18_eff_arg_p(E, Eparams) ->
+    case is_list(E) of
+        true -> xal_t15_member_p(E, Eparams);
+        false -> case (E =:= nil orelse E =:= []) of
+            true -> true;
+            false -> case ((is_list(E) andalso E =/= []) andalso al_truthy(xal_xif_proper_list_p(E))) of
+                true -> xal_t18_eff_norm_list_p(E, Eparams, nil);
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates a proper list of effect arguments in `impl_meta2` index 6.
+% -spec xal_t18_eff_args_p(any(), xal_strlist()) -> boolean().
+xal_t18_eff_args_p(Es, Eparams) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> true;
+        false -> case (not (is_list(Es) andalso Es =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xal_t18_eff_arg_p(al_car(Es), Eparams)) of
+                true -> xal_t18_eff_args_p(al_cdr(Es), Eparams);
+                false -> nil
+            end
+        end
+    end.
+
+%% Records any listed effect parameters appearing in a validated effect argument `e` into `det`.
+% -spec xal_t18_collect_det(any(), xal_strlist(), xal_strset()) -> xal_strset().
+xal_t18_collect_det(E, Eparams, Det) ->
+    case (E =:= nil orelse E =:= []) of
+        true -> Det;
+        false -> case is_list(E) of
+            true -> case al_truthy(xal_t15_member_p(E, Eparams)) of
+                true -> al_put(Det, E, true);
+                false -> Det
+            end;
+            false -> case (is_list(E) andalso E =/= []) of
+                true -> D1 = case (is_list(al_car(E)) andalso al_truthy(xal_t15_member_p(al_car(E), Eparams))) of
+                    true -> al_put(Det, al_car(E), true);
+                    false -> Det
+                end,
+                xal_t18_collect_det(al_cdr(E), Eparams, D1);
+                false -> Det
+            end
+        end
+    end.
+
+%% Validates the effect-argument tail of one `:where` constraint in `impl_meta2` index 6 and tracks determined params.
+% -spec xal_t18_cons_effs_p(any(), xal_strlist(), xal_strset()) -> any().
+xal_t18_cons_effs_p(Es, Eparams, Det) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> al_cons(true, Det);
+        false -> case (not (is_list(Es) andalso Es =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xal_t18_eff_arg_p(al_car(Es), Eparams)) of
+                true -> xal_t18_cons_effs_p(al_cdr(Es), Eparams, xal_t18_collect_det(al_car(Es), Eparams, Det));
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates the type-argument prefix and effect-argument tail of one `:where` constraint in `impl_meta2` index 6.
+% -spec xal_t18_cons_args_p(any(), xal_strlist(), xal_strlist(), integer(), xal_strset()) -> any().
+xal_t18_cons_args_p(Args, Ivars, Eparams, Ntys, Det) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> case (Ntys > 0) of
+            true -> al_cons(true, Det);
+            false -> nil
+        end;
+        false -> case (not (is_list(Args) andalso Args =/= [])) of
+            true -> nil;
+            false -> case (is_list(al_car(Args)) andalso
+                (al_len(al_car(Args)) > 0) andalso
+                (not (al_at(al_car(Args), 0) =:= 33))) of
+                true -> case ((al_car(Args) =:= string:lowercase(al_car(Args))) andalso
+                    (al_truthy(xal_t15_member_p(al_car(Args), Ivars)) orelse (al_at(al_car(Args), 0) =:= 40))) of
+                    true -> xal_t18_cons_args_p(al_cdr(Args), Ivars, Eparams, al_wrap((Ntys + 1)), Det);
+                    false -> nil
+                end;
+                false -> case (Ntys > 0) of
+                    true -> xal_t18_cons_effs_p(Args, Eparams, Det);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Validates all `:where` constraints in `impl_meta2` index 6, returning `(cons t det-set)` or nil.
+% -spec xal_t18_cons_list_p(any(), xal_strlist(), xal_strlist(), xal_strset()) -> any().
+xal_t18_cons_list_p(Cs, Ivars, Eparams, Det) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> al_cons(true, Det);
+        false -> case (not (is_list(Cs) andalso Cs =/= [])) of
+            true -> nil;
+            false -> C = al_car(Cs),
+            case ((is_list(C) andalso C =/= []) andalso
+                al_truthy(xal_xif_proper_list_p(C)) andalso
+                al_truthy(xal_t15_name_p(al_car(C))) andalso
+                al_pairp(al_cdr(C))) of
+                true ->
+                    R = xal_t18_cons_args_p(al_cdr(C), Ivars, Eparams, 0, Det),
+                    case (R =:= nil orelse R =:= []) of
+                        true -> nil;
+                        false -> xal_t18_cons_list_p(al_cdr(Cs), Ivars, Eparams, al_cdr(R))
+                    end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Checks the determination rule: every listed effect parameter appears in `det`.
+% -spec xal_t18_all_det_p(xal_strlist(), xal_strset()) -> boolean().
+xal_t18_all_det_p(Eparams, Det) ->
+    case (Eparams =:= nil orelse Eparams =:= []) of
+        true -> true;
+        false -> case maps:is_key(al_car(Eparams), Det) of
+            true -> xal_t18_all_det_p(al_cdr(Eparams), Det);
+            false -> nil
+        end
+    end.
+
+%% Validates index 6 of `__xa_impl_meta2`: `(:eff ("!e" ...) (E1 ...) (("<trait>" "<tyarg>" ... E ...) ...))`.
+% -spec xal_t18_impl_eff_p(any(), xal_strlist()) -> boolean().
+xal_t18_impl_eff_p(Slot, Ivars) ->
+    case (is_list(Slot) andalso Slot =/= []) of
+        true ->
+            case al_truthy(xal_xif_proper_list_p(Slot)) of
+                true ->
+                    case (xal_list_len(Slot) =:= 4) of
+                        true ->
+                            case al_truthy(xal_t18_eff_kw_p(al_nth(0, Slot))) of
+                                true ->
+                                    case al_truthy(xal_t18_eff_vars_p(al_nth(1, Slot))) of
+                                        true ->
+                                            case al_truthy(xal_t15_distinct_p(al_nth(1, Slot), #{})) of
+                                                true ->
+                                                    case (al_pairp(al_nth(1, Slot)) orelse al_pairp(al_nth(2, Slot))) of
+                                                        true ->
+                                                            case al_truthy(xal_t18_eff_args_p(al_nth(2, Slot), al_nth(1, Slot))) of
+                                                                true ->
+                                                                    begin
+                                                                        R = xal_t18_cons_list_p(al_nth(3, Slot), Ivars, al_nth(1, Slot), #{}),
+                                                                        case (not (R =:= nil orelse R =:= [])) of
+                                                                            true ->
+                                                                                xal_t18_all_det_p(al_nth(1, Slot), al_cdr(R));
+                                                                            false -> nil
+                                                                        end
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when a parsed XIF1 metadata text is a 9-element `__xa_trait_meta2` or 7-element `__xa_impl_meta2`.
+% -spec xal_t18_meta_needs_marker_p(string()) -> boolean().
+xal_t18_meta_needs_marker_p(M) ->
+    H = xal_t15_meta_head(M),
+    case (not ((H =:= "__xa_trait_meta2") orelse (H =:= "__xa_impl_meta2"))) of
+        true -> nil;
+        false ->
+            R = al_try_parse_lisp(M),
+            case (not ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1)) andalso al_pairp(al_car(al_at(R, 1))))) of
+                true -> nil;
+                false ->
+                    N = xal_list_len(al_car(al_at(R, 1))),
+                    (((H =:= "__xa_trait_meta2") andalso (N =:= 9)) orelse
+                        ((H =:= "__xa_impl_meta2") andalso (N =:= 7)))
+            end
+    end.
+
+%% Scans one interface's metadata list to verify whether any record requires the `t18` feature marker.
+% -spec xal_t18_metas_need_marker_p(xal_strlist()) -> boolean().
+xal_t18_metas_need_marker_p(Ms) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> nil;
+        false -> case al_truthy(xal_t18_meta_needs_marker_p(al_car(Ms))) of
+            true -> true;
+            false -> xal_t18_metas_need_marker_p(al_cdr(Ms))
+        end
+    end.
+
+%% Interface-level gate: 9-element `trait2` and 7-element `impl2` records are accepted only with `(__xa_xif_feat "t18")`.
+% -spec xal_t18_iface_meta_ok_p(xal_strlist()) -> boolean().
+xal_t18_iface_meta_ok_p(Metas) ->
+    case al_truthy(xal_t15_member_p("(__xa_xif_feat \"t18\")", Metas)) of
+        true -> true;
+        false -> (not al_truthy(xal_t18_metas_need_marker_p(Metas)))
+    end.
+
+%% True for a `!`-prefixed effect symbol allowed inside a list effect argument (valid cap or effect var, not `!pure`).
+% -spec xal_t18_eff_list_sym_p(any()) -> boolean().
+xal_t18_eff_list_sym_p(X) ->
+    case is_atom(X) of
+        true ->
+            case (not (X =:= nil orelse X =:= [])) of
+                true ->
+                    begin
+                        Raw = al_str(X),
+                        case (al_len(Raw) >= 2) of
+                            true ->
+                                case (al_at(Raw, 0) =:= 33) of
+                                    true ->
+                                        case (string_find(Raw, "/", 0) < 0) of
+                                            true ->
+                                                begin
+                                                    Low = string:lowercase(al_sub(Raw, 1, al_len(Raw))),
+                                                    ((not (Low =:= "pure")) andalso
+                                                        (not (Low =:= "unique")) andalso
+                                                        (not al_truthy(xal_t18_fbip_base_p(Low))))
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True for a non-empty proper list of effect symbols such as `(!io !fs)` in a stub constraint header.
+% -spec xal_t18_hdr_eff_list_p(any()) -> boolean().
+xal_t18_hdr_eff_list_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xal_t18_eff_list_sym_p(al_car(Xs))) of
+                true -> xal_t18_hdr_eff_list_p(al_cdr(Xs));
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates arguments of a parenthesized generic header entry, allowing list effect args like `(!io !fs)`.
+% -spec xal_t18_hdr_entry_args_p(any()) -> boolean().
+xal_t18_hdr_entry_args_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case ((is_atom(al_car(Xs)) andalso (not al_null(al_car(Xs)))) orelse
+                (al_pairp(al_car(Xs)) andalso
+                    al_truthy(xal_xif_proper_list_p(al_car(Xs))) andalso
+                    al_truthy(xal_t18_hdr_eff_list_p(al_car(Xs))))) of
+                true -> xal_t18_hdr_entry_args_p(al_cdr(Xs));
+                false -> nil
+            end
+        end
+    end.
+
+%% True for the `dyn` type head symbol in an XIF1 signature stub.
+% -spec xal_t18_dyn_head_p(any()) -> boolean().
+xal_t18_dyn_head_p(H) ->
+    (is_atom(H) andalso
+        (not (H =:= nil orelse H =:= [])) andalso
+        (string:lowercase(al_str(H)) =:= "dyn")).
+
+%% True for a plain trait or associated-type name symbol (non-nil, not `t`, no leading `:`, `!`, or space).
+% -spec xal_t18_trait_sym_p(any()) -> boolean().
+xal_t18_trait_sym_p(X) ->
+    case is_atom(X) of
+        true ->
+            case (not (X =:= nil orelse X =:= [])) of
+                true ->
+                    case (not (X =:= true)) of
+                        true ->
+                            begin
+                                S = al_str(X),
+                                ((al_len(S) > 0) andalso
+                                    (not (al_at(S, 0) =:= 58)) andalso
+                                    (not (al_at(S, 0) =:= 33)) andalso
+                                    (not (al_at(S, 0) =:= 32)))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True for one effect symbol inside `(dyn ...)`, rejecting `!dyn`, `!unique`, FBIP bases, and `!pure` in lists.
+% -spec xal_t18_dyn_eff_sym_p(any(), boolean()) -> boolean().
+xal_t18_dyn_eff_sym_p(X, AllowPure) ->
+    case is_atom(X) of
+        true ->
+            case (not (X =:= nil orelse X =:= [])) of
+                true ->
+                    begin
+                        Raw = al_str(X),
+                        case (al_len(Raw) >= 2) of
+                            true ->
+                                case (al_at(Raw, 0) =:= 33) of
+                                    true ->
+                                        case (string_find(Raw, "/", 0) < 0) of
+                                            true ->
+                                                begin
+                                                    Low = string:lowercase(al_sub(Raw, 1, al_len(Raw))),
+                                                    case (Low =:= "pure") of
+                                                        true -> AllowPure;
+                                                        false -> case ((Low =:= "dyn") orelse (Low =:= "unique") orelse al_truthy(xal_t18_fbip_base_p(Low))) of
+                                                            true -> nil;
+                                                            false -> true
+                                                        end
+                                                    end
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True for a non-empty proper list of distinct valid `dyn` effect symbols (e.g. `(!fs)` or `(!fs !io)`).
+% -spec xal_t18_dyn_eff_list_p(any(), xal_strset()) -> boolean().
+xal_t18_dyn_eff_list_p(Xs, Seen) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xal_t18_dyn_eff_sym_p(al_car(Xs), nil)) of
+                true -> K = string:lowercase(al_str(al_car(Xs))),
+                case maps:is_key(K, Seen) of
+                    true -> nil;
+                    false -> xal_t18_dyn_eff_list_p(al_cdr(Xs), al_put(Seen, K, true))
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% True for one effect argument in a `(dyn (<trait> <E> ...))` type: `!pure`, `!cap`/`!e`, or `(!c ...)`.
+% -spec xal_t18_dyn_eff_arg_p(any()) -> boolean().
+xal_t18_dyn_eff_arg_p(X) ->
+    case xal_t18_dyn_eff_sym_p(X, true) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (is_list(X) andalso X =/= []) of
+                true ->
+                    case al_truthy(xal_xif_proper_list_p(X)) of
+                        true ->
+                            xal_t18_dyn_eff_list_p(X, #{});
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% True for an associated-type binding `(= (<Assoc>) T)` inside a `(dyn ...)` spec.
+% -spec xal_t18_dyn_assoc_p(any()) -> boolean().
+xal_t18_dyn_assoc_p(X) ->
+    case (is_list(X) andalso X =/= []) of
+        true ->
+            case al_truthy(xal_xif_proper_list_p(X)) of
+                true ->
+                    case (xal_list_len(X) =:= 3) of
+                        true ->
+                            case is_atom(al_nth(0, X)) of
+                                true ->
+                                    case (not al_null(al_nth(0, X))) of
+                                        true ->
+                                            case (al_str(al_nth(0, X)) =:= "=") of
+                                                true ->
+                                                    case al_pairp(al_nth(1, X)) of
+                                                        true ->
+                                                            case al_truthy(xal_xif_proper_list_p(al_nth(1, X))) of
+                                                                true ->
+                                                                    case (xal_list_len(al_nth(1, X)) =:= 1) of
+                                                                        true ->
+                                                                            case al_truthy(xal_t18_trait_sym_p(al_car(al_nth(1, X)))) of
+                                                                                true ->
+                                                                                    (not al_null(al_nth(2, X)));
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Validates the tail `<E> ... (= (<A>) T) ...` of a `(dyn (<trait> ...))` type with no duplicate associated types.
+% -spec xal_t18_dyn_items_p(any(), boolean(), xal_strset()) -> boolean().
+xal_t18_dyn_items_p(Xs, InAssocs, Seen) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xal_t18_dyn_assoc_p(al_car(Xs))) of
+                true -> K = string:lowercase(al_str(al_car(al_nth(1, al_car(Xs))))),
+                case maps:is_key(K, Seen) of
+                    true -> nil;
+                    false -> xal_t18_dyn_items_p(al_cdr(Xs), true, al_put(Seen, K, true))
+                end;
+                false -> case ((not al_truthy(InAssocs)) andalso al_truthy(xal_t18_dyn_eff_arg_p(al_car(Xs)))) of
+                    true -> xal_t18_dyn_items_p(al_cdr(Xs), nil, Seen);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Validates a `(dyn <trait>)` or `(dyn (<trait> <E> ... (= (<A>) T) ...))` type in an XIF1 signature stub.
+% -spec xal_t18_dyn_type_p(any()) -> boolean().
+xal_t18_dyn_type_p(X) ->
+    case (is_list(X) andalso X =/= []) of
+        true ->
+            case al_truthy(xal_xif_proper_list_p(X)) of
+                true ->
+                    case (xal_list_len(X) =:= 2) of
+                        true ->
+                            case al_truthy(xal_t18_dyn_head_p(al_car(X))) of
+                                true ->
+                                    begin
+                                        Spec = al_nth(1, X),
+                                        case xal_t18_trait_sym_p(Spec) of
+                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                            _ ->
+                                                case (is_list(Spec) andalso Spec =/= []) of
+                                                    true ->
+                                                        case al_truthy(xal_xif_proper_list_p(Spec)) of
+                                                            true ->
+                                                                case al_truthy(xal_t18_trait_sym_p(al_car(Spec))) of
+                                                                    true ->
+                                                                        xal_t18_dyn_items_p(al_cdr(Spec), nil, #{});
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end
+                                        end
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Pushes every associated-type RHS inside a validated `(dyn ...)` form onto `rem` for nested type checking.
+xal_t18_dyn_push_items(Xs, Rem) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Rem;
+        false -> case al_truthy(xal_t18_dyn_assoc_p(al_car(Xs))) of
+            true -> xal_t18_dyn_push_items(al_cdr(Xs), al_cons(al_nth(2, al_car(Xs)), Rem));
+            false -> xal_t18_dyn_push_items(al_cdr(Xs), Rem)
+        end
+    end.
+
+%% Collects nested type expressions from a validated `(dyn ...)` type onto `rem`.
+xal_t18_dyn_push_types(X, Rem) ->
+    Spec = al_nth(1, X),
+    case (is_list(Spec) andalso Spec =/= []) of
+        true -> xal_t18_dyn_push_items(al_cdr(Spec), Rem);
+        false -> Rem
+    end.
+
+%% Positive and negative checks for Wave-T18 Pillar B feature markers, 9-element trait2, and 7-element impl2 records.
+% -spec xal_t18_st_meta() -> string() | nil.
+xal_t18_st_meta() ->
+    Tr8c = "(__xa_trait_meta2 \"logger\" \"Logger\" (\"s\") ((\"log-msg\" ((\"x\" s) (\"m\" str)) i64 (\"!io\") nil)) nil nil nil)",
+    Tr9 = "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s) (\"k\" str)) (? str) (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))",
+    Im6 = "(__xa_impl_meta2 \"store\" (\"mem\") ((\"store-get\" \"__xat_impl_store_mem_storez2dget\")) nil nil)",
+    Im7c = "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!fs\")) nil))",
+    Im7p = "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))",
+    Im7b = "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") (\"!e\") ((\"store\" \"s\" \"!e\"))))",
+    Im7m = "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") ((\"!e\" \"!io\")) ((\"store\" \"s\" (\"!e\")))))",
+    Tgen = "(__xa_tgen_meta \"lookup\" t (defun (lookup a !e :where (store a !e)) ((st a) (k str)) -> str !e (let ((v (store-get st k))) (if v v \"\"))) nil (\"store-get\"))",
+    Bad = [
+        "(__xa_xif_feat \"t99\")",
+        "(__xa_trait_meta2 \"logger\" \"Logger\" (\"s\") ((\"log-msg\" ((\"x\" s)) i64 (\"!x\") nil)) nil nil nil)",
+        "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"bogus\")))",
+        "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\" \"!e\") (\"co\" \"inv\")))",
+        "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!x\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))",
+        "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!io\") (\"co\")))",
+        "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!vec\") (\"co\")))",
+        "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff () ()))",
+        "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\" \"inv\")))",
+        "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) nil))",
+        "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"show\" \"s\"))))",
+        "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\") (\"!e\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))",
+        "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\") (\":where\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))",
+        "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!io\" \"!fs\")) nil))",
+        "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!fs\" \"!fs\")) nil))",
+        "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!pure\")) nil))",
+        "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!x\")) nil))",
+        "(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"z\" (\"!e\")))))",
+        "(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil nil nil))"
+    ],
+    case (not (al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t15\")")) andalso
+        al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t18\")")) andalso
+        al_null(xal_xif_meta_dup_key("(__xa_xif_feat \"t18\")")))) of
+        true -> "Self-test failed: Wave-T18 feature marker validation or dup key";
+        false -> case (not (al_truthy(xal_xif_valid_meta_p(Tr8c)) andalso
+            al_truthy(xal_xif_valid_meta_p(Tr9)) andalso
+            al_truthy(xal_xif_valid_meta_p(Im6)) andalso
+            al_truthy(xal_xif_valid_meta_p(Im7c)) andalso
+            al_truthy(xal_xif_valid_meta_p(Im7p)) andalso
+            al_truthy(xal_xif_valid_meta_p(Im7b)) andalso
+            al_truthy(xal_xif_valid_meta_p(Im7m)) andalso
+            al_truthy(xal_xif_valid_meta_p(Tgen)))) of
+            true -> "Self-test failed: Wave-T18 rejected a well-formed trait2/impl2/tgen record";
+            false -> case al_truthy(xal_st_any_valid_meta_p(Bad)) of
+                true -> "Self-test failed: Wave-T18 accepted a malformed meta2 or feature record";
+                false -> case (not (xal_xif_trait_methods_of([Tr9], nil) =:= [al_cons("store-get", "store")])) of
+                    true -> "Self-test failed: 9-element trait2 members were not collected";
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Interface-level marker gating, overlap invariance over index 6, `:where` list effect args, and `(dyn ...)` stubs.
+% -spec xal_t18_st_iface() -> string() | nil.
+xal_t18_st_iface() ->
+    Tr9 = "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s) (\"k\" str)) (? str) (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))",
+    Im6 = "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil)",
+    Im7 = "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!fs\")) nil))",
+    XifOk = bytes_concat(
+        [
+            "XIF1\nM (__xa_xif_feat \"t15\")\nM (__xa_xif_feat \"t18\")\nM ",
+            Tr9,
+            "\nM ",
+            Im7,
+            "\nS lookup 2 (def (lookup a !e) ((st a) (k str)) -> str !e nil)\n"
+        ]
+    ),
+    XifNoT18Tr = bytes_concat(["XIF1\nM (__xa_xif_feat \"t15\")\nM ", Tr9, "\n"]),
+    XifNoT18Im = bytes_concat(["XIF1\nM (__xa_xif_feat \"t15\")\nM ", Im7, "\n"]),
+    Imap = al_put(al_put(#{}, 0, al_vec([nil, [Im6]])), 1, al_vec([nil, [Im7]])),
+    Paths = ["u1.xao", "u2.xao"],
+    case al_truthy(xal_err_of(xal_xif_parse(XifOk))) of
+        true -> "Self-test failed: XIF1 rejected a valid Wave-T18 interface with t18 marker";
+        false -> case (not (al_truthy(xal_err_of(xal_xif_parse(XifNoT18Tr))) andalso
+            al_truthy(xal_err_of(xal_xif_parse(XifNoT18Im))))) of
+            true -> "Self-test failed: XIF1 accepted a 9-element trait2 or 7-element impl2 without the t18 marker";
+            false -> case (not al_truthy(xal_st_has_p(xal_t15_overlap_check(0, 2, Imap, Paths, nil), "overlapping impls of trait store"))) of
+                true -> "Self-test failed: overlap pass failed to detect overlap between 6-element and 7-element impl2";
+                false -> case (not (al_truthy(xal_xif_valid_stub_p(
+                        "lookup",
+                        "(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e nil)"
+                    )) andalso
+                    al_truthy(xal_xif_valid_stub_p(
+                        "lookup",
+                        "(def (lookup a :where (Store a (!io !fs))) ((st a) (k str)) -> str (!io !fs) nil)"
+                    )) andalso
+                    al_truthy(xal_xif_hdr_tparam_p(al_car(al_at(al_try_parse_lisp("(Store a (!io !fs))"), 1)))))) of
+                    true -> "Self-test failed: XIF1 rejected :where effect args in generic stub header";
+                    false -> case (not (al_truthy(xal_xif_valid_stub_p(
+                            "total",
+                            "(def total ((xs (list (dyn (source (!fs))))) (k str)) -> i64 !fs nil)"
+                        )) andalso
+                        al_truthy(xal_xif_valid_stub_p("mk", "(def mk () -> (dyn (source !pure)) nil)")) andalso
+                        al_truthy(xal_xif_valid_stub_p(
+                            "it",
+                            "(def (it !e) ((x (dyn (m/iter !e (= (item) (record (:k i64))))))) -> i64 !e nil)"
+                        )) andalso
+                        al_truthy(xal_xif_valid_stub_p("bare", "(def bare ((x (dyn show))) -> str nil)")) andalso
+                        al_truthy(xal_xif_valid_stub_p("param-dyn", "(def param-dyn ((dyn i64)) -> i64 nil)")))) of
+                        true -> "Self-test failed: XIF1 rejected a valid (dyn ...) type in a signature stub";
+                        false -> case (al_truthy(xal_xif_valid_stub_p("bad1", "(def bad1 ((x (dyn))) -> i64 nil)")) orelse
+                            al_truthy(xal_xif_valid_stub_p("bad2", "(def bad2 ((x (dyn (source !dyn)))) -> i64 nil)")) orelse
+                            al_truthy(xal_xif_valid_stub_p("bad3", "(def bad3 ((x (dyn (source (!pure))))) -> i64 nil)")) orelse
+                            al_truthy(xal_xif_valid_stub_p("bad4", "(def bad4 ((x (dyn (source (= (item) i64) !fs)))) -> i64 nil)")) orelse
+                            al_truthy(xal_xif_valid_stub_p(
+                                "bad5",
+                                "(def bad5 ((x (dyn (source (= (item) i64) (= (item) str))))) -> i64 nil)"
+                            )) orelse
+                            al_truthy(xal_xif_valid_stub_p("bad6", "(def bad6 ((x (dyn (source (= (item) (record (:k))))))) -> i64 nil)"))) of
+                            true -> "Self-test failed: XIF1 accepted a malformed (dyn ...) type in a signature stub";
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Runs all Wave-T18 Pillar B linker self-tests, returning the first failure message or nil.
+% -spec xal_run_self_test_t18() -> string() | nil.
+xal_run_self_test_t18() ->
+    case xal_t18_st_meta() of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xal_t18_st_iface()
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -539,6 +1423,9 @@ al_map_get_or(M, K, D) when is_map(M) ->
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
 
+al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
+al_try_parse_lisp(_) -> erlang:error(badarg).
+
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
     Len = length(L),
@@ -551,6 +1438,16 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
@@ -566,6 +1463,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

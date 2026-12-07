@@ -283,6 +283,7 @@
 ;; Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`.
 (def xa-mty-tm-may-p (tm m cls cx)
   (cond
+    ((xa-trdyn-mty-opaque-p tm m) (xa-mty-err cx (cat "dyn values are opaque; call a trait method of " (xa-trdyn-mty-trait m))))
     ((null tm) t)
     ((equal cls "ANY") t)
     ((stringp tm) (xa-mty-str-may-p tm m cls cx))

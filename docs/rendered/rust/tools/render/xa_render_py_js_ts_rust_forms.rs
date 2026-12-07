@@ -1832,7 +1832,7 @@ pub fn xar_render_defstruct_env(form: Val, env: Val, stbl: Val, lang: Val) -> Va
         concat("export interface ", cname, tgen_br, " {\n", flines, "}\n\n")
     } else {
         let flines = xar_pjtr_m_fmt_fields(fnames, ftypes, "Val", "    pub ", ",\n", "", None);
-        concat("pub struct ", cname, tgen_br, " {\n", flines, "}\n\n", xar_rust_struct_ctor(sname_raw, cname, tgen_br, fnames, ftypes, env, kw))
+        concat(xar_t18b_rust_struct_derive(form, env, stbl), "pub struct ", cname, tgen_br, " {\n", flines, "}\n\n", xar_rust_struct_ctor(sname_raw, cname, tgen_br, fnames, ftypes, env, kw))
     }
 }
 

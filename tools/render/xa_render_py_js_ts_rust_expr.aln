@@ -1441,7 +1441,7 @@
                      vals0))
             (vals (cond
                     ((not (null btv))
-                     (xar-rust-clone-bound-args-typed args vals1 stbl nil))
+                     (xar-t18b-rust-bound-args raw-hd (xar-rust-clone-bound-args-typed args vals1 stbl nil) env stbl))
                     ((and (equal lang "rust") (not (null stbl))
                           (null (get (xar-env-rmap env) raw-hd))
                           (or (and (has stbl "__has_traits")
@@ -1463,6 +1463,8 @@
       ((and (equal lang "rust") (equal hn "__xar_t15_clone"))
        (cat (xar-render-expr (car args) env stbl lang) ".clone()"))
       ((equal hn "__xar_t15_generic") (xar-t15-pjtr-generic args env stbl lang))
+      ((equal hn "__xar_t18b_dyn_pack") (xar-t18b-pjtr-dyn-pack args env stbl lang))
+      ((equal hn "__xar_t18b_dyn_call") (xar-t18b-pjtr-dyn-call args env stbl lang))
       ((and (not (xar-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (let* ((vals0 (xar-render-expr-list args env stbl lang nil))
               (vals1 (if (equal lang "rust")

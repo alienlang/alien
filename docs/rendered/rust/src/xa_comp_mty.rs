@@ -512,7 +512,9 @@ pub fn xa_mty_sing_clash_p(as_: Val, bs: Val, subst: Val) -> Val {
 
 /// Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`.
 pub fn xa_mty_tm_may_p(tm: Val, m: Val, cls: Val, cx: Val) -> Val {
-    if tm.is_none() {
+    if al_truthy(&(xa_trdyn_mty_opaque_p(tm, m))) {
+        xa_mty_err(cx, concat("dyn values are opaque; call a trait method of ", xa_trdyn_mty_trait(m)))
+    } else if tm.is_none() {
         true
     } else if (cls == "ANY") {
         true

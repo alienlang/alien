@@ -220,8 +220,10 @@ def xar_ts_ext_fwd_decls(mlows, tkey: str, stbl, kw, acc: XarStrlist) -> str:
 # Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
 # TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 def xar_render_trait_env(f, env, stbl, lang):
-    if al_truthy(xar_t15_trait_p(f)):
-        return xar_t15_pjtr_trait(f, env, stbl, lang)
+    if (al_equal(lang, "rust") and al_truthy(xar_t18b_trait_is_dyn_p(f))):
+        return xar_t18b_rust_dyn_trait(f, env, stbl)
+    elif al_truthy(xar_t15_trait_p(f)):
+        return (xar_t18b_trait_eff_comment(f, ("# " if al_equal(lang, "py") else "// ")) + xar_t15_pjtr_trait(f, env, stbl, lang) + (xar_t18b_ts_dyn_iface(f, env, stbl) if al_equal(lang, "ts") else ""))
     else:
         traw, tyvar = xar_trait_hdr(f)
         kw = xar_env_kw(env)
@@ -241,9 +243,9 @@ def xar_render_trait_env(f, env, stbl, lang):
         ))
         dcomp = xar_trait_defaults_companion(f, tname, env, stbl, lang, kw)
         if al_equal(lang, "py"):
-            return ("# " + note + "\n" + "class " + tname + ("" if al_equal(tv, "") else ("[" + tv + "]")) + "(" + ("" if (sups is None) else (string_join(xar_map_list(sups, sup_app), ", ") + ", ")) + "Protocol):\n" + ("    pass\n" if al_num_eq(al_len(body), 0) else body) + "\n")
+            return ("# " + note + "\n" + xar_t18b_trait_eff_comment(f, "# ") + "class " + tname + ("" if al_equal(tv, "") else ("[" + tv + "]")) + "(" + ("" if (sups is None) else (string_join(xar_map_list(sups, sup_app), ", ") + ", ")) + "Protocol):\n" + ("    pass\n" if al_num_eq(al_len(body), 0) else body) + "\n")
         elif al_equal(lang, "js"):
-            return ("/**\n * " + note + "\n" + ("" if al_equal(tv, "") else (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytes_concat(
+            return ("/**\n * " + note + "\n" + xar_t18b_trait_eff_comment(f, " * ") + ("" if al_equal(tv, "") else (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + bytes_concat(
                 xar_map_list(
                     sups,
                     (lambda s: (" * @see " + s + " supertrait: every " + tname + " impl also implements " + sup_app(s) + "\n"))
@@ -257,7 +259,7 @@ def xar_render_trait_env(f, env, stbl, lang):
                 if ((not (cm is None)) and (not (lmod is None)) and (not al_equal(lmod, cm)))
                 else ""
             )
-            return ("/** " + note + " */\n" + "export interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + " = unknown>")) + ("" if (sups is None) else (" extends " + string_join(xar_map_list(sups, sup_app), ", "))) + " {\n" + body + "}\n\n" + dcomp + ("" if al_num_eq(al_len(ext_decls), 0) else (ext_decls + "\n")))
+            return ("/** " + note + " */\n" + xar_t18b_trait_eff_comment(f, "// ") + "export interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + " = unknown>")) + ("" if (sups is None) else (" extends " + string_join(xar_map_list(sups, sup_app), ", "))) + " {\n" + body + "}\n\n" + xar_t18b_ts_dyn_iface(f, env, stbl) + dcomp + ("" if al_num_eq(al_len(ext_decls), 0) else (ext_decls + "\n")))
         else:
             recs = xar_trait_impl_recs(tkey, stbl)
             fwd = (
@@ -265,7 +267,7 @@ def xar_render_trait_env(f, env, stbl, lang):
                 if ((not (recs is None)) and (not al_truthy(xar_trait_has_impl_in_mod_p(cm, recs))))
                 else ""
             )
-            return ("// " + note + "\n" + "pub trait " + tname + ("" if (sups is None) else (": " + string_join(sups, " + "))) + " {\n" + body + "}\n\n" + fwd)
+            return ("// " + note + "\n" + xar_t18b_trait_eff_comment(f, "// ") + "pub trait " + tname + ("" if (sups is None) else (": " + string_join(sups, " + "))) + " {\n" + body + "}\n\n" + fwd)
 
 # Identifier-safe label of an impl's concrete type resolved in `env`/`stbl` (`i64`, `m_pt`, `n_pt`),
 # keeping impl-record labels distinct across modules that implement one trait for same-named types.
@@ -1207,7 +1209,7 @@ def xar_rust_generic_forwarder(mlow: str, decl, tf, tkey: str, env, stbl, kw) ->
     return ("// " + xar_sanitize_comment(
         ("Alien resolves trait method " + mlow + " statically; this view forwards through the trait bound."),
         True
-    ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + (" + Clone" if al_truthy(xar_str_in_list_p(mlow, xar_trait_default_lows(tf))) else "") + ">(" + xar_pjtr_m_fmt_fields(pn, pt, "Val", "", "", ", ", None) + ") -> " + (xar_render_type_in(ret, "rust", kw, env, stbl_tp) if al_truthy(has_ret) else "Val") + " {\n    " + tv + "::" + nm + "(" + string_join(pn, ", ") + ")\n}\n\n")
+    ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + (" + Clone" if al_truthy(xar_str_in_list_p(mlow, xar_trait_default_lows(tf))) else "") + ">(" + xar_pjtr_m_fmt_fields(pn, pt, "Val", "", "", ", ", None) + ") -> " + (xar_render_type_in(ret, "rust", kw, env, stbl_tp) if al_truthy(has_ret) else "Val") + " {\n    " + xar_t18b_rust_fwd_call(tf, tv, nm, pn) + "\n}\n\n")
 
 # Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
 # per-impl free function when the trait was never declared, or `<T as Trait>::m` when it was.
@@ -1259,7 +1261,10 @@ def xar_trim_trailing_blank(s: str) -> str:
 # `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
 # constrained generic classes, factories or `impl<...>` blocks.
 def xar_render_impl_env(f, env, stbl, lang):
-    if al_truthy(xar_t15_impl_p(f, env, stbl)):
+    if (al_equal(lang, "rust") and
+        al_truthy(xar_t18b_tkey_is_dyn_p(xar_resolve_trait_key_env(str(xar_t15_impl_trait(f)), env, stbl), stbl))):
+        return xar_t18b_rust_dyn_impl(f, env, stbl)
+    elif al_truthy(xar_t15_impl_p(f, env, stbl)):
         return xar_t15_pjtr_impl(f, env, stbl, lang)
     else:
         traw, ty = xar_impl_hdr(f)

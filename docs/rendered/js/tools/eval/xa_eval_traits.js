@@ -854,7 +854,7 @@ function xaeParseTraitMethod(msig, tname, tp, seen, smap) {
     } else {
       const _rn = xaeChkReservedName(stringToSymbol(mlow));
       const _ct = xaeTraitChkContracts(ctrs, mlow, tname);
-      const _ef = ((eff === null) ? true : xaeCheckCapSpec(eff, new Map()));
+      const _ef = xaeT18bChkMethodEff(eff, new Map(), mlow, tname);
       const _uq = xaeTraitChkUnique(params, ret, mlow, tname);
       const _pc = xaeTraitChkParams(params, mlow, tname, smap, tpset);
       const _rt = xaeValidateAndExpandRetType(head(xaeSplitRetRefinement(ret, smap, tpset)), smap, tpset, new Map());
@@ -1161,6 +1161,8 @@ function xaeTraitChkDefaults(ms, tname, tp, sups, smap) {
 function xaeEvalTrait(args, genv) {
   if (((!pairp(args)) || (!al_truthy(xaeProperListP(args))))) {
     return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)");
+  } else if (al_truthy(xaeT18bTraitHasEffP(args))) {
+    return xaeT18bEvalTrait(args, genv);
   } else if (al_truthy(xaeT15TraitNeedsMpP(args))) {
     return xaeT15EvalTrait(args, genv);
   } else {
@@ -1689,6 +1691,8 @@ function xaeTypeHasUniqueP(texpr) {
     return al_or(xaeTypeHasUniqueP(head(texpr)), () => xaeTypeHasUniqueP(tail(texpr)));
   } else if (al_truthy(xaeSymBangP(head(texpr)))) {
     return true;
+  } else if (al_truthy(xaeT18bDynFormP(texpr))) {
+    return xaeT18bDynHasUniqueP(texpr);
   } else if ((symbolp(head(texpr)) &&
     (!(head(texpr) === null)) &&
     al_truthy((() => {
@@ -2562,6 +2566,8 @@ function xaeEvalImpl(args, genv) {
     return null;
   })())) {
     return null;
+  } else if (al_truthy(xaeT18bImplNeedsP(args, xaeGenvStructs(genv)))) {
+    return xaeT18bEvalImpl(args, genv);
   } else if (al_truthy(xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv)))) {
     return xaeT15EvalImpl(args, genv);
   } else if ((al_truthy(xaeImplParFormP(args)) &&
@@ -3209,6 +3215,12 @@ function xaeTcallWalkOne(f, pmap, smap) {
     const rest = tail(f);
     if (al_equal(hn, "quote")) {
       return true;
+    } else if (al_equal(hn, "pack-dyn")) {
+      if ((pairp(rest) && pairp(tail(rest)))) {
+        return xaeTcallWalkOne(head(tail(rest)), pmap, smap);
+      } else {
+        return true;
+      }
     } else if (al_equal(hn, "quasiquote")) {
       if (pairp(rest)) {
         return xaeTcallWalkQq(head(rest), 0n, pmap, smap);
@@ -4278,6 +4290,13 @@ function xaeXatAuditForm(f, sh, smap, chkImpls) {
     const rest = tail(f);
     if (al_equal(hn, "quote")) {
       return xaeXatQuoteTy(rest);
+    } else if (al_equal(hn, "pack-dyn")) {
+      if ((pairp(rest) && pairp(tail(rest)))) {
+        xaeXatAuditForm(head(tail(rest)), sh, smap, chkImpls);
+      } else {
+        "";
+      }
+      return "";
     } else if ((al_equal(hn, "__xa_vec_lit") || al_equal(hn, "ffi-callback"))) {
       return "";
     } else if (al_equal(hn, "quasiquote")) {

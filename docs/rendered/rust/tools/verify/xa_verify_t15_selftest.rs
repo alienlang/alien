@@ -447,10 +447,11 @@ pub fn xan_st_t15_traits_records() -> Val {
     } else {
         None
     };
-    xan_st_report(
+    let ok15 = xan_st_report(
         "t15-traits-records",
         ok,
         (if (!al_truthy(&(head(gr)))) { concat("positive suite failed: ", tail(gr).to_string()) } else { (if (!al_truthy(&(head(br)))) { concat("negative suite failed: ", tail(br).to_string()) } else { (if (!al_truthy(&(head(cnt)))) { concat("counted record positive failed: ", tail(cnt).to_string()) } else { (if (!al_truthy(&(head(cnt2)))) { concat("counted trait positive failed: ", tail(cnt2).to_string()) } else { (if al_truthy(&(head(eqb))) { "an unsound literal-get fold was certified as equivalent" } else { concat("positive=", tail(gr).to_string(), " rejected=", tail(br).to_string(), "/", tail(br).to_string(), " record_vcs=", (al_at(tail(cnt), 3)).to_string(), " record_kernel_certs=", (al_at(tail(cnt), 4)).to_string(), " trait_vcs=", (al_at(tail(cnt2), 3)).to_string(), " trait_kernel_certs=", (al_at(tail(cnt2), 4)).to_string(), " equiv_unsound_rejected=1/1") }) }) }) }) })
-    )
+    );
+    (if al_truthy(&(ok15)) { xan_st_t18b_eff_traits_dyn() } else { None })
 }
 

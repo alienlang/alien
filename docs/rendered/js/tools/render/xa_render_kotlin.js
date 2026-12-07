@@ -713,6 +713,8 @@ function xarKtRenderTypeTp(ty0, kw, env, stbl, tpset) {
   const effTp = xarEffTpset(tpset, stbl);
   if (al_truthy(xarT15RecordP(ty))) {
     return xarT15RenderRecord(ty, "kotlin", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT18bDynTypeP(ty))) {
+    return xarT18bRenderDynType(ty, "kotlin", kw, env, stbl, effTp);
   } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
     return xarT15KtRenderProjection(ty, kw, env, stbl, effTp);
   } else if (al_truthy(xarT12SymLitP(ty))) {
@@ -1585,6 +1587,10 @@ function xarKtRenderBuiltinExpr(expr, env, stbl) {
     return xarT15KtRenderCall(args, env, stbl);
   } else if (al_equal(hn, "__xar_t15_generic")) {
     return xarT15KtRenderGenericCall(args, env, stbl);
+  } else if (al_equal(hn, "__xar_t18b_dyn_pack")) {
+    return xarT18bKtDynPack(args, env, stbl);
+  } else if (al_equal(hn, "__xar_t18b_dyn_call")) {
+    return xarT18bKtDynCall(args, env, stbl);
   } else if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     return xarFmtDelim(
       (xarKtEnvLookup(hn, env, stbl) + "("),

@@ -1316,8 +1316,10 @@ def xar_kt_trait_methods(ms, lvl: int, env, stbl, kw, tpset, acc) -> str:
 # Render a `(trait ...)` declaration as a Kotlin `interface` (dispatching Wave-T15 traits to multi-param/assoc interfaces).
 # local
 def xar_kt_render_trait_env(f, lvl: int, env, stbl) -> str:
-    if al_truthy(xar_t15_trait_p(f)):
-        return xar_t15_kt_render_trait(f, lvl, env, stbl)
+    if al_truthy(xar_t18b_trait_is_dyn_p(f)):
+        return xar_t18b_kt_dyn_trait(f, lvl, env, stbl)
+    elif al_truthy(xar_t15_trait_p(f)):
+        return (xar_t18b_trait_eff_comment(f, (xar_kt_indent(lvl) + "// ")) + xar_t15_kt_render_trait(f, lvl, env, stbl))
     else:
         traw, tyvar = xar_trait_hdr(f)
         kw = xar_env_kw(env)
@@ -1326,7 +1328,7 @@ def xar_kt_render_trait_env(f, lvl: int, env, stbl) -> str:
         tv = ("" if al_equal(tyvar, "") else xar_kt_pascal_ident(tyvar, kw))
         tpset = (None if al_equal(tyvar, "") else map_put({}, tyvar, tv))
         stbl_tp = xar_stbl_with_tpset(stbl, tpset)
-        return (pad + "interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + ">")) + " {\n" + xar_kt_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None) + pad + "}\n\n")
+        return (xar_t18b_trait_eff_comment(f, (pad + "// ")) + pad + "interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + ">")) + " {\n" + xar_kt_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None) + pad + "}\n\n")
 
 # Render an `(impl ...)` block in Kotlin (dispatching Wave-T15 impls to witness `object` or generic `class` declarations).
 # local

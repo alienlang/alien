@@ -1252,17 +1252,21 @@ pub fn xa_trmp_valid_assocs_p(as_: Val) -> Val {
 /// Validates a `__xa_trait_meta2` record (mirrored by `xal-xif-valid-meta2-p` in the linker).
 pub fn xa_trmp_valid_trait2_p(m: Val) -> Val {
     if al_truthy(&(xa_proper_list_p(m))) {
-        if (xa_list_len(m) == 8) {
-            if al_truthy(&(xa_trmp_meta_name_p(nth(1, m)))) {
-                if al_truthy(&(xa_tr_meta_str_p(nth(2, m)))) {
-                    if pairp(nth(3, m)) {
-                        if al_truthy(&(xa_trmp_strs_p(nth(3, m)))) {
-                            if al_truthy(&(xa_trmp_fresh_p(xa_trmp_lows_of(nth(3, m), None), None))) {
-                                if pairp(nth(4, m)) {
-                                    if al_truthy(&(xa_trmp_valid_methods2_p(nth(4, m)))) {
-                                        if al_truthy(&(xa_trmp_valid_smaps_p(nth(5, m), xa_list_len(nth(3, m))))) {
-                                            if (xa_trmp_self_super_p(nth(5, m), nth(1, m))).is_none() {
-                                                (if al_truthy(&(xa_trmp_valid_assocs_p(nth(6, m)))) { xa_trmp_strs_p(nth(7, m)) } else { None })
+        if al_truthy(&(xa_str_in(xa_list_len(m).to_string(), "8", "9"))) {
+            if al_truthy(&(xa_tref_valid_trait_slot_p(m))) {
+                if al_truthy(&(xa_trmp_meta_name_p(nth(1, m)))) {
+                    if al_truthy(&(xa_tr_meta_str_p(nth(2, m)))) {
+                        if pairp(nth(3, m)) {
+                            if al_truthy(&(xa_trmp_strs_p(nth(3, m)))) {
+                                if al_truthy(&(xa_trmp_fresh_p(xa_trmp_lows_of(nth(3, m), None), None))) {
+                                    if pairp(nth(4, m)) {
+                                        if al_truthy(&(xa_trmp_valid_methods2_p(nth(4, m)))) {
+                                            if al_truthy(&(xa_trmp_valid_smaps_p(nth(5, m), xa_list_len(nth(3, m))))) {
+                                                if (xa_trmp_self_super_p(nth(5, m), nth(1, m))).is_none() {
+                                                    (if al_truthy(&(xa_trmp_valid_assocs_p(nth(6, m)))) { xa_trmp_strs_p(nth(7, m)) } else { None })
+                                                } else {
+                                                    None
+                                                }
                                             } else {
                                                 None
                                             }
@@ -1440,17 +1444,25 @@ pub fn xa_trmp_fresh_p(vs: Val, seen: Val) -> Val {
 /// variable constraint lists and binding pairs.
 pub fn xa_trmp_valid_impl2_p(m: Val) -> Val {
     if al_truthy(&(xa_proper_list_p(m))) {
-        if (xa_list_len(m) == 6) {
+        if al_truthy(&(xa_str_in(xa_list_len(m).to_string(), "6", "7"))) {
             if al_truthy(&(xa_trmp_meta_name_p(nth(1, m)))) {
                 if pairp(nth(2, m)) {
                     if al_truthy(&(xa_proper_list_p(nth(2, m)))) {
                         if al_truthy(&(xa_proper_list_p(nth(4, m)))) {
                             if al_truthy(&(xa_trmp_valid_ivars_p(nth(4, m)))) {
-                                if al_truthy(&(xa_trmp_valid_pats_p(nth(2, m), xa_trmp_ivar_names(nth(4, m), None), None, None))) {
-                                    if al_truthy(&(xa_trmp_ivars_used_p(xa_trmp_ivar_names(nth(4, m), None), nth(2, m)))) {
-                                        if al_truthy(&(xa_proper_list_p(nth(3, m)))) {
-                                            if al_truthy(&(xa_tr_valid_impl_methods_p(nth(3, m)))) {
-                                                xa_trmp_valid_binds_p(nth(5, m))
+                                if al_truthy(&(xa_tref_ivars_clean_p(nth(4, m)))) {
+                                    if al_truthy(&(xa_tref_valid_impl_slot_p(m, xa_trmp_ivar_names(nth(4, m), None)))) {
+                                        if al_truthy(&(xa_trmp_valid_pats_p(nth(2, m), xa_trmp_ivar_names(nth(4, m), None), None, None))) {
+                                            if al_truthy(&(xa_trmp_ivars_used_p(xa_trmp_ivar_names(nth(4, m), None), nth(2, m)))) {
+                                                if al_truthy(&(xa_proper_list_p(nth(3, m)))) {
+                                                    if al_truthy(&(xa_tr_valid_impl_methods_p(nth(3, m)))) {
+                                                        xa_trmp_valid_binds_p(nth(5, m))
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
                                             } else {
                                                 None
                                             }
@@ -1532,7 +1544,7 @@ pub fn xa_trmp_valid_meta_p(m: Val) -> Val {
         xa_trmp_valid_impl2_p(m)
     } else if (h == "__xa_xif_feat") {
         if al_truthy(&(xa_proper_list_p(m))) {
-            ((xa_list_len(m) == 2) && (nth(1, m) == "t15"))
+            (if (xa_list_len(m) == 2) { xa_str_in(nth(1, m), "t15", "t18") } else { None })
         } else {
             None
         }

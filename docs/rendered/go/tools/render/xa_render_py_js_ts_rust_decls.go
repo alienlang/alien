@@ -423,8 +423,10 @@ func xarTsExtFwdDecls(mlows any, tkey string, stbl any, kw any, acc XarStrlist) 
 // Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
 // TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 func xarRenderTraitEnv(f any, env any, stbl any, lang any) any {
-	if alTruthy(xarT15TraitP(f)) {
-		return xarT15PjtrTrait(f, env, stbl, lang)
+	if (alEqual(lang, "rust") && alTruthy(xarT18bTraitIsDynP(f))) {
+		return xarT18bRustDynTrait(f, env, stbl)
+	} else if alTruthy(xarT15TraitP(f)) {
+		return alCat(xarT18bTraitEffComment(f, func() any { if alEqual(lang, "py") { return "# " }; return "// " }()), xarT15PjtrTrait(f, env, stbl, lang), func() any { if alEqual(lang, "ts") { return xarT18bTsDynIface(f, env, stbl) }; return "" }())
 	} else {
 		traw, tyvar := xarTraitHdr(f)
 		kw := xarEnvKw(env)
@@ -451,9 +453,9 @@ func xarRenderTraitEnv(f any, env any, stbl any, lang any) any {
 		}
 		dcomp := xarTraitDefaultsCompanion(f, tname, env, stbl, lang, kw)
 		if alEqual(lang, "py") {
-			return alCat("# ", note, "\n", "class ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, "]") }(), "(", func() any { if (sups == nil) { return "" }; return alCat(stringJoin(xarMapList(sups, supApp), ", "), ", ") }(), "Protocol):\n", func() any { if (alLen(body) == 0) { return "    pass\n" }; return body }(), "\n")
+			return alCat("# ", note, "\n", xarT18bTraitEffComment(f, "# "), "class ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, "]") }(), "(", func() any { if (sups == nil) { return "" }; return alCat(stringJoin(xarMapList(sups, supApp), ", "), ", ") }(), "Protocol):\n", func() any { if (alLen(body) == 0) { return "    pass\n" }; return body }(), "\n")
 		} else if alEqual(lang, "js") {
-			return alCat("/**\n * ", note, "\n", func() any { if alEqual(tv, "") { return "" }; return alCat(" * @template ", tv, "\n") }(), " * @typedef {Object} ", tname, "\n", bytesConcat(
+			return alCat("/**\n * ", note, "\n", xarT18bTraitEffComment(f, " * "), func() any { if alEqual(tv, "") { return "" }; return alCat(" * @template ", tv, "\n") }(), " * @typedef {Object} ", tname, "\n", bytesConcat(
 				xarMapList(
 					sups,
 					func(s any) any {
@@ -465,11 +467,11 @@ func xarRenderTraitEnv(f any, env any, stbl any, lang any) any {
 			recs := xarTraitImplRecs(tkey, stbl)
 			lmod := func() any { if (recs == nil) { return nil }; return xarImplRecMod(xarListLast(recs)) }()
 			extDecls := func() any { if ((!(cm == nil)) && (!(lmod == nil)) && (!(alEqual(lmod, cm)))) { return xarTsExtFwdDecls(xarTraitMethodLows(f, xarTraitImpls(tkey, stbl)), tkey, stbl, kw, nil) }; return "" }()
-			return alCat("/** ", note, " */\n", "export interface ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("<", tv, " = unknown>") }(), func() any { if (sups == nil) { return "" }; return alCat(" extends ", stringJoin(xarMapList(sups, supApp), ", ")) }(), " {\n", body, "}\n\n", dcomp, func() any { if (alLen(extDecls) == 0) { return "" }; return alCat(extDecls, "\n") }())
+			return alCat("/** ", note, " */\n", xarT18bTraitEffComment(f, "// "), "export interface ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("<", tv, " = unknown>") }(), func() any { if (sups == nil) { return "" }; return alCat(" extends ", stringJoin(xarMapList(sups, supApp), ", ")) }(), " {\n", body, "}\n\n", xarT18bTsDynIface(f, env, stbl), dcomp, func() any { if (alLen(extDecls) == 0) { return "" }; return alCat(extDecls, "\n") }())
 		} else {
 			recs := xarTraitImplRecs(tkey, stbl)
 			fwd := func() any { if ((!(recs == nil)) && (!(alTruthy(xarTraitHasImplInModP(cm, recs))))) { return xarRustTraitForwarders(tkey, env, stbl) }; return "" }()
-			return alCat("// ", note, "\n", "pub trait ", tname, func() any { if (sups == nil) { return "" }; return alCat(": ", stringJoin(sups, " + ")) }(), " {\n", body, "}\n\n", fwd)
+			return alCat("// ", note, "\n", xarT18bTraitEffComment(f, "// "), "pub trait ", tname, func() any { if (sups == nil) { return "" }; return alCat(": ", stringJoin(sups, " + ")) }(), " {\n", body, "}\n\n", fwd)
 		}
 	}
 }
@@ -1716,7 +1718,7 @@ func xarRustGenericForwarder(mlow string, decl any, tf any, tkey string, env any
 	return alCat("// ", xarSanitizeComment(
 		alCat("Alien resolves trait method ", mlow, " statically; this view forwards through the trait bound."),
 		true,
-	), "\n", "pub fn ", nm, "<", tv, ": ", tname, func() any { if alTruthy(xarStrInListP(mlow, xarTraitDefaultLows(tf))) { return " + Clone" }; return "" }(), ">(", xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", nil), ") -> ", func() any { if alTruthy(hasRet) { return xarRenderTypeIn(ret, "rust", kw, env, stblTp) }; return "Val" }(), " {\n    ", tv, "::", nm, "(", stringJoin(pn, ", "), ")\n}\n\n")
+	), "\n", "pub fn ", nm, "<", tv, ": ", tname, func() any { if alTruthy(xarStrInListP(mlow, xarTraitDefaultLows(tf))) { return " + Clone" }; return "" }(), ">(", xarPjtrMFmtFields(pn, pt, "Val", "", "", ", ", nil), ") -> ", func() any { if alTruthy(hasRet) { return xarRenderTypeIn(ret, "rust", kw, env, stblTp) }; return "Val" }(), " {\n    ", xarT18bRustFwdCall(tf, tv, nm, pn), "\n}\n\n")
 }
 
 // Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
@@ -1778,7 +1780,10 @@ func xarTrimTrailingBlank(s string) string {
 // `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
 // constrained generic classes, factories or `impl<...>` blocks.
 func xarRenderImplEnv(f any, env any, stbl any, lang any) any {
-	if alTruthy(xarT15ImplP(f, env, stbl)) {
+	if (alEqual(lang, "rust") &&
+		alTruthy(xarT18bTkeyIsDynP(xarResolveTraitKeyEnv(alStr(xarT15ImplTrait(f)), env, stbl), stbl))) {
+		return xarT18bRustDynImpl(f, env, stbl)
+	} else if alTruthy(xarT15ImplP(f, env, stbl)) {
 		return xarT15PjtrImpl(f, env, stbl, lang)
 	} else {
 		traw, ty := xarImplHdr(f)

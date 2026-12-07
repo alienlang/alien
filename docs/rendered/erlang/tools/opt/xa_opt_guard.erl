@@ -551,9 +551,12 @@ xao_mg_walk(Stk, Macros) ->
             E = al_car(Stk),
             case (not (is_list(E) andalso E =/= [])) of
                 true -> xao_mg_walk(al_cdr(Stk), Macros);
-                false -> case (is_atom(al_car(E)) andalso maps:is_key(al_car(E), Macros)) of
-                    true -> true;
-                    false -> xao_mg_walk(xao_mg_push_elems(E, al_cdr(Stk)), Macros)
+                false -> case ((al_car(E) =:= 'pack-dyn') andalso al_pairp(al_cdr(E))) of
+                    true -> xao_mg_walk(xao_mg_push_elems(al_cdr(al_cdr(E)), al_cdr(Stk)), Macros);
+                    false -> case (is_atom(al_car(E)) andalso maps:is_key(al_car(E), Macros)) of
+                        true -> true;
+                        false -> xao_mg_walk(xao_mg_push_elems(E, al_cdr(Stk)), Macros)
+                    end
                 end
             end
     end.

@@ -2218,7 +2218,7 @@ xar_render_defstruct_env(Form, Env, Stbl, Lang) ->
                 true -> Flines_1 = xar_pjtr_m_fmt_fields(Fnames, Ftypes, "unknown", "  readonly ", ";\n", "", nil),
                 ("export interface " ++ Cname ++ TgenBr ++ " {\n" ++ Flines_1 ++ "}\n\n");
                 false -> Flines_2 = xar_pjtr_m_fmt_fields(Fnames, Ftypes, "Val", "    pub ", ",\n", "", nil),
-                ("pub struct " ++ Cname ++ TgenBr ++ " {\n" ++ Flines_2 ++ "}\n\n" ++ xar_rust_struct_ctor(SnameRaw, Cname, TgenBr, Fnames, Ftypes, Env, Kw))
+                (xar_t18b_rust_struct_derive(Form, Env, Stbl) ++ "pub struct " ++ Cname ++ TgenBr ++ " {\n" ++ Flines_2 ++ "}\n\n" ++ xar_rust_struct_ctor(SnameRaw, Cname, TgenBr, Fnames, Ftypes, Env, Kw))
             end
         end
     end.

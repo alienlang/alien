@@ -1006,7 +1006,9 @@ function xaeApplyDescOtherD(kind, desc, argVals, genv, d) {
     } else {
       const smap = xaeGenvStructs(genv);
       const trec = xaeLookupTrait(tr, smap);
-      if (((!(trec === null)) && al_truthy(xaeT15MpTraitP(trec)))) {
+      if (((self === 0n) && pairp(argVals) && al_truthy(xaeT18bDynValP(head(argVals))))) {
+        return xaeT18bDispDyn(head(argVals), tr, m, argVals, smap, genv, d);
+      } else if (((!(trec === null)) && al_truthy(xaeT15MpTraitP(trec)))) {
         return xaeT15DispMp(trec, tr, m, argVals, smap, genv, d);
       } else {
         const sv = nth(self, argVals);
@@ -1774,8 +1776,11 @@ function xaeKnownTypeSymP(sym_2) {
                                                                                 (
                                                                                   al_equal(s, "struct") ||
                                                                                   (
-                                                                                    al_equal(s, "data") ||
-                                                                                    (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                                    al_equal(s, "dyn") ||
+                                                                                    (
+                                                                                      al_equal(s, "data") ||
+                                                                                      (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                                    )
                                                                                   )
                                                                                 )
                                                                               )
@@ -2114,7 +2119,7 @@ function xaeValidateTypeExprBangsIn(texpr, allowBang, allowVal) {
       } else {
         return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level");
       }
-    } else if ((al_equal(s, "?") || al_equal(s, "tuple"))) {
+    } else if ((al_equal(s, "?") || al_equal(s, "tuple") || al_equal(s, "dyn"))) {
       return xaeRaise(("Type error: invalid type expression " + s));
     } else if ((!(al_eq(allowBang, true)))) {
       if ((al_equal(s, "values") ||
@@ -2229,6 +2234,8 @@ function xaeValidateTypeExprBangsIn(texpr, allowBang, allowVal) {
         } else {
           return true;
         }
+      } else if (al_equal(s, "dyn")) {
+        return xaeT18bValidateDynBangs(texpr, args);
       } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
         if ((((!(n === 2n)) && (!(n === 3n))) || (xaeProperListLenLoop(head(args), 0n) < 0n))) {
           return xaeRaise(("Type error: invalid " + s + " type specifier"));
@@ -2282,8 +2289,11 @@ function xaeBuiltinTypeCtorP(s) {
                   (
                     al_equal(s, "struct") ||
                     (
-                      al_equal(s, "?") ||
-                      (al_equal(s, "tuple") || (al_equal(s, "future") || (al_equal(s, "pid") || al_equal(s, "or"))))
+                      al_equal(s, "dyn") ||
+                      (
+                        al_equal(s, "?") ||
+                        (al_equal(s, "tuple") || (al_equal(s, "future") || (al_equal(s, "pid") || al_equal(s, "or"))))
+                      )
                     )
                   )
                 )

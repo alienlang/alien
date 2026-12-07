@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 200 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2597,6 +2597,7 @@ def xan_mod_rewrite_sym(sym_2, cur_mod, local_defs, local_typs, impenv, mods, bn
 def xan_mod_rw_type(ty, cur_mod, local_typs, impenv, mods, tparams):
     if symbolp(ty):
         if ((ty in tparams) or
+            al_truthy(xan_sym_bang_p(ty)) or
             al_truthy(xan_known_prim_type_p(ty)) or
             al_truthy((
                 lambda s:
@@ -2610,7 +2611,13 @@ def xan_mod_rw_type(ty, cur_mod, local_typs, impenv, mods, tparams):
                                     al_equal(s, "struct") or
                                     (
                                         al_equal(s, "?") or
-                                        (al_equal(s, "or") or (al_equal(s, "nil") or (al_equal(s, "tuple") or al_equal(s, "future"))))
+                                        (
+                                            al_equal(s, "or") or
+                                            (
+                                                al_equal(s, "nil") or
+                                                (al_equal(s, "tuple") or (al_equal(s, "future") or (al_equal(s, "dyn") or al_equal(s, "="))))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -2875,6 +2882,8 @@ def xan_mod_rw_expr(expr, cur_mod, ldefs, ltyps, impenv, mods, tparams, bnd):
                 return cons(None, "Module error: malformed match")
             else:
                 return xan_let_ok((s1(xan_mod_rw_expr(head(tail(expr)), cur_mod, ldefs, ltyps, impenv, mods, tparams, bnd)))(c1(xan_mod_rw_match_clauses(tail(tail(expr)), cur_mod, ldefs, ltyps, impenv, mods, tparams, bnd, None))), cons(True, cons(sym("match"), cons(s1, c1))))
+        elif (al_eq(hd, sym("pack-dyn")) and (not (hd in bnd)) and al_num_eq(xan_proper_list_len(expr), 3)):
+            return xan_let_ok((sp(xan_mod_rw_type(head(tail(expr)), cur_mod, ltyps, impenv, mods, tparams)))(v1(xan_mod_rw_expr(nth(2, expr), cur_mod, ldefs, ltyps, impenv, mods, tparams, bnd))), cons(True, [sym("pack-dyn"), sp, v1]))
         else:
             hs = string_downcase(str(hd))
             shadow_res = (
@@ -3273,7 +3282,19 @@ def xan_mod_rw_method_spec(m, cur_mod, ldefs, ltyps, impenv, mods, tps):
     else:
         return xan_let_ok((nm(xan_mod_rewrite_sym(head(m), cur_mod, ldefs, {}, impenv, mods, {})))(pr(xan_mod_rw_params(head(tail(m)), cur_mod, ldefs, ltyps, impenv, mods, tps, {}, None))), (
             lambda bnd:
-                xan_let_ok((rr(xan_mod_rw_ret_spec(nth(3, m), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd)))(cr(xan_mod_rw_clauses_and_body(tail(tail(tail(tail(m)))), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd, None))), cons(True, cons(nm, cons(head(pr), cons(sym("->"), cons(rr, cr))))))
+                (
+                    lambda tail0:
+                        (
+                            lambda has_cap:
+                                (
+                                    lambda tail1:
+                                        xan_let_ok((rr(xan_mod_rw_ret_spec(nth(3, m), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd)))(cr(xan_mod_rw_clauses_and_body(tail1, cur_mod, ldefs, ltyps, impenv, mods, tps, bnd, None))), (
+                                            lambda tail2:
+                                                cons(True, cons(nm, cons(head(pr), cons(sym("->"), cons(rr, tail2)))))
+                                        )((cons(head(tail0), cr) if al_truthy(has_cap) else cr)))
+                                )((tail(tail0) if al_truthy(has_cap) else tail0))
+                        )((xan_cap_form_p(head(tail0)) if pairp(tail0) else None))
+                )(tail(tail(tail(tail(m)))))
         )(tail(pr)))
 
 # Flatten one trait member carrying a body: a Wave-T11 default method `(def m ((x a) ...) -> R body...)`.
@@ -3295,19 +3316,35 @@ def xan_mod_rw_trait_def(d, cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx):
                     lambda rest0:
                         (
                             lambda has_ret:
-                                xan_let_ok((rr(
-                                    (
-                                        xan_mod_rw_ret_spec(head(tail(rest0)), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd)
-                                        if al_truthy(has_ret)
-                                        else cons(True, None)
-                                    )
-                                ))(br(xan_mod_rw_clauses_and_body((tail(tail(rest0)) if al_truthy(has_ret) else rest0), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd, None))), cons(
-                                    True,
-                                    cons(
-                                        head(d),
-                                        cons(nm, cons(head(pr), (cons(sym("->"), cons(rr, br)) if al_truthy(has_ret) else br)))
-                                    )
-                                ))
+                                (
+                                    lambda rest1:
+                                        (
+                                            lambda has_cap:
+                                                (
+                                                    lambda rest2:
+                                                        xan_let_ok((rr(
+                                                            (
+                                                                xan_mod_rw_ret_spec(head(tail(rest0)), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd)
+                                                                if al_truthy(has_ret)
+                                                                else cons(True, None)
+                                                            )
+                                                        ))(br(xan_mod_rw_clauses_and_body(rest2, cur_mod, ldefs, ltyps, impenv, mods, tps, bnd, None))), (
+                                                            lambda br2:
+                                                                cons(
+                                                                    True,
+                                                                    cons(
+                                                                        head(d),
+                                                                        cons(nm, cons(head(pr), (cons(sym("->"), cons(rr, br2)) if al_truthy(has_ret) else br2)))
+                                                                    )
+                                                                )
+                                                        )((cons(head(rest1), br) if al_truthy(has_cap) else br)))
+                                                )((tail(rest1) if al_truthy(has_cap) else rest1))
+                                        )((
+                                                (pairp(tail(rest1)) if al_truthy(xan_cap_form_p(head(rest1))) else None)
+                                                if pairp(rest1)
+                                                else None
+                                            ))
+                                )((tail(tail(rest0)) if al_truthy(has_ret) else rest0))
                         )((
                                 (pairp(tail(rest0)) if al_truthy(xan_arrow_sym_p(head(rest0))) else None)
                                 if pairp(rest0)
@@ -3409,20 +3446,43 @@ def xan_mod_rw_impl(f, cur_mod, ldefs, ltyps, impenv, mods):
         ((not al_truthy(parm)) or al_truthy(xan_proper_list_p(cons_ps))))):
         return cons(None, "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)")
     else:
-        tps = xan_mod_bind_syms(xan_mod_impl_tyvars(cons_ps, None), {})
+        sw = xan_mod_split_impl_where(cons_ps, None)
+        pre_ps = head(sw)
+        wtail = tail(sw)
+        tps = xan_mod_bind_syms(xan_mod_impl_tyvars(pre_ps, None), {})
         return xan_let_ok((trn(xan_mod_rewrite_sym(head(hdr), cur_mod, {}, ltyps, impenv, mods, {})))(
-            cps(xan_mod_rw_hdr_params(cons_ps, cur_mod, ltyps, impenv, mods, None)),
+            cps0(xan_mod_rw_hdr_params(pre_ps, cur_mod, ltyps, impenv, mods, None)),
+            wcs(
+                (
+                    cons(True, None)
+                    if (wtail is None)
+                    else xan_mod_rw_where_cons(tail(wtail), cur_mod, ltyps, impenv, mods, tps, None)
+                )
+            ),
             tyr(xan_mod_rw_type_list(tail(hdr), cur_mod, ltyps, impenv, mods, tps, None)),
             dr(xan_mod_rw_impl_defs(ds, cur_mod, ldefs, ltyps, impenv, mods, tps, xan_mod_trait_prefix(trn, head(hdr)), None))
-        ), cons(
-            True,
-            [
+        ), (
+            lambda cps:
                 cons(
-                    sym("impl"),
-                    (cons(cps, cons(cons(trn, tyr), dr)) if al_truthy(parm) else cons(cons(trn, tyr), dr))
+                    True,
+                    [
+                        cons(
+                            sym("impl"),
+                            (cons(cps, cons(cons(trn, tyr), dr)) if al_truthy(parm) else cons(cons(trn, tyr), dr))
+                        )
+                    ]
                 )
-            ]
-        ))
+        )((cps0 if (wtail is None) else xan_append_fast(cps0, cons(head(wtail), wcs)))))
+
+# Split a parameterized impl parameter list at `:where` into `(cons pre-params where-tail-or-nil)`.
+# local
+def xan_mod_split_impl_where(ps, acc):
+    if (not pairp(ps)):
+        return cons(reverse(acc), None)
+    elif al_eq(head(ps), sym(":where")):
+        return cons(reverse(acc), ps)
+    else:
+        return xan_mod_split_impl_where(tail(ps), cons(head(ps), acc))
 
 # Type variables a parameterized impl's constraint list binds, which its implemented type may mention.
 def xan_mod_impl_tyvars(ps, acc):

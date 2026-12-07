@@ -683,6 +683,8 @@ def xar_sw_render_type_tp(ty0, kw, env, stbl, tpset) -> str:
     eff_tp = xar_eff_tpset(tpset, stbl)
     if al_truthy(xar_t15_record_p(ty)):
         return xar_t15_render_record(ty, "swift", kw, env, stbl, eff_tp)
+    elif al_truthy(xar_t18b_dyn_type_p(ty)):
+        return xar_t18b_render_dyn_type(ty, "swift", kw, env, stbl, eff_tp)
     elif al_truthy(xar_t15_projection_trait(ty, stbl)):
         return xar_t15_sw_render_projection(ty, kw, env, stbl, eff_tp)
     elif al_truthy(xar_t12_sym_lit_p(ty)):
@@ -1328,6 +1330,10 @@ def xar_sw_render_builtin_expr(expr, env, stbl) -> str:
         return xar_t15_sw_render_call(args, env, stbl)
     elif al_equal(hn, "__xar_t15_generic"):
         return xar_t15_sw_render_generic_call(args, env, stbl)
+    elif al_equal(hn, "__xar_t18b_dyn_pack"):
+        return xar_t18b_sw_dyn_pack(args, env, stbl)
+    elif al_equal(hn, "__xar_t18b_dyn_call"):
+        return xar_t18b_sw_dyn_call(args, env, stbl)
     elif ((not al_truthy(xar_go_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
         return xar_fmt_delim(
             (xar_sw_env_lookup(hn, env, stbl) + "("),

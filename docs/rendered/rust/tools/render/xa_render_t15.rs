@@ -1680,6 +1680,14 @@ fn xar_t15_expr(x: Val, want: Val, st: Val) -> Val {
     } else if ((h == "case") || (h == "match")) {
         let (e, _ty) = xar_t15_expr(head(tail(x)), None, st);
         (cons(head(x), cons(e, xar_t15_walk_clauses(tail(tail(x)), want, st, h, None))), want)
+    } else if al_truthy(&(xar_t18b_dyn_form_p(h))) {
+        xar_t18b_walk_t15_dyn(
+            x,
+            (|e| {
+                let (e2, _t) = xar_t15_expr(e, None, st);
+                e2
+            })
+        )
     } else {
         xar_t15_ordinary_expr(x, want, st)
     }

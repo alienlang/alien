@@ -2694,6 +2694,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 	arg0 := alHead(args_orig)
 	idx := nth(1, args_orig)
 	t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
+	_dop := xaTrdynOpaqueChk(hn, t0, state)
 	if alEqual(t0, "__err__") {
 		return alCons("__err__", dyn)
 	} else if alTruthy(xaGtypIsPvecTypeP(t0)) {
@@ -2970,6 +2971,7 @@ func xaGtypFitsAllSlots(ts any, tval any, dyn any) any {
 // element, slot, key or value type keeps its bottom slots filled from the stored value (`xa-gtyp-bot-keep`).
 func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) any {
 	t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
+	_dop := xaTrdynOpaqueChk(hn, t0, state)
 	_useal := xaRefVecsetOrSeal(hn, t0, alVecRef(state, 3))
 	idx := nth(1, args_orig)
 	t1 := nth(1, arg_vals)

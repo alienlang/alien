@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B2: no implicit coercion into a dyn type.
+(trait (Source s !e)
+  (read-key ((x s) (k str)) -> (? str) !e))
+(struct Mem (m (map str str)))
+(struct Disk (dir str))
+(impl (Source Mem)
+  (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))
+(impl (Source Disk !fs)
+  (def read-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) "/" k))))
+(def get1 ((d (dyn Source))) -> str (or (read-key d "k") ""))
+(def main () -> str (get1 (make-Mem (map))))

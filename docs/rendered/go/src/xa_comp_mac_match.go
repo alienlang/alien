@@ -3592,6 +3592,7 @@ func xaMacThreadBadHeadP(hn any) any {
 		"when-some",
 		"if-match",
 		"when-match",
+		"pack-dyn",
 	)
 }
 

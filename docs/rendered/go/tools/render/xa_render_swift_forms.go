@@ -1777,8 +1777,10 @@ func xarSwTraitMethods(ms any, lvl int64, env any, stbl any, kw any, tpset any, 
 // Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols).
 // local
 func xarSwRenderTraitEnv(f any, lvl int64, env any, stbl any) string {
-	if alTruthy(xarT15TraitP(f)) {
-		return xarT15SwRenderTrait(f, lvl, env, stbl)
+	if alTruthy(xarT18bTraitIsDynP(f)) {
+		return xarT18bSwDynTrait(f, lvl, env, stbl)
+	} else if alTruthy(xarT15TraitP(f)) {
+		return alCat(xarT18bTraitEffComment(f, alCat(xarSwIndent(lvl), "// ")), xarT15SwRenderTrait(f, lvl, env, stbl))
 	} else {
 		traw, tyvar := xarTraitHdr(f)
 		kw := xarEnvKw(env)
@@ -1786,7 +1788,7 @@ func xarSwRenderTraitEnv(f any, lvl int64, env any, stbl any) string {
 		tname := xarSwLookupPascal(traw, env, stbl, kw)
 		tpset := func() any { if alEqual(tyvar, "") { return nil }; return alPut(map[any]any{}, tyvar, "Self") }()
 		stblTp := xarStblWithTpset(stbl, tpset)
-		return alCat(pad, "protocol ", tname, " {\n", xarSwTraitMethods(xarTraitMethods(f), alWrap((lvl + 1)), env, stblTp, kw, tpset, nil), pad, "}\n\n")
+		return alCat(xarT18bTraitEffComment(f, alCat(pad, "// ")), pad, "protocol ", tname, " {\n", xarSwTraitMethods(xarTraitMethods(f), alWrap((lvl + 1)), env, stblTp, kw, tpset, nil), pad, "}\n\n")
 	}
 }
 

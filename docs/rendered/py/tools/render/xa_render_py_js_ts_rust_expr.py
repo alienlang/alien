@@ -1811,7 +1811,12 @@ def xar_render_compound_call(expr, hd, hn: str, args, n: int, env, stbl, lang: s
             if al_equal(lang, "rust")
             else vals0
         )
-        vals = (xar_rust_clone_bound_args_typed(args, vals1, stbl, None) if (not (btv is None)) else (xar_rust_coerce_trait_str_args(args, vals1, stbl, None) if (al_equal(lang, "rust") and
+        vals = (xar_t18b_rust_bound_args(
+            raw_hd,
+            xar_rust_clone_bound_args_typed(args, vals1, stbl, None),
+            env,
+            stbl
+        ) if (not (btv is None)) else (xar_rust_coerce_trait_str_args(args, vals1, stbl, None) if (al_equal(lang, "rust") and
             (not (stbl is None)) and
             (xar_env_rmap(env).get(raw_hd) is None) and
             ((("__has_traits" in stbl) and
@@ -1834,6 +1839,10 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
         return (xar_render_expr(head(args), env, stbl, lang) + ".clone()")
     elif al_equal(hn, "__xar_t15_generic"):
         return xar_t15_pjtr_generic(args, env, stbl, lang)
+    elif al_equal(hn, "__xar_t18b_dyn_pack"):
+        return xar_t18b_pjtr_dyn_pack(args, env, stbl, lang)
+    elif al_equal(hn, "__xar_t18b_dyn_call"):
+        return xar_t18b_pjtr_dyn_call(args, env, stbl, lang)
     elif ((not al_truthy(xar_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
         vals0 = xar_render_expr_list(args, env, stbl, lang, None)
         vals1 = (

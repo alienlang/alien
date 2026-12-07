@@ -1304,6 +1304,8 @@ func xarGoRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 		)
 	} else if alTruthy(xarT15RecordP(ty)) {
 		return xarT15RenderRecord(ty, "go", kw, env, stbl, effTp)
+	} else if alTruthy(xarT18bDynTypeP(ty)) {
+		return xarT18bRenderDynType(ty, "go", kw, env, stbl, effTp)
 	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
 		return xarT15GoProjType(ty, kw, env, stbl, effTp)
 	} else if symbolp(ty) {
@@ -2256,6 +2258,8 @@ func xarGoRenderBuiltinExpr(expr any, env any, stbl any) any {
 		xarGoMCall(args, env, stbl),
 		(alEqual(hn, "__xar_t15_call"))(xarT15GoRenderCall(args, env, stbl)),
 		(alEqual(hn, "__xar_t15_generic"))(xarT15GoRenderGeneric(args, env, stbl)),
+		(alEqual(hn, "__xar_t18b_dyn_pack"))(xarT18bGoDynPack(args, env, stbl)),
+		(alEqual(hn, "__xar_t18b_dyn_call"))(xarT18bGoDynCall(args, env, stbl)),
 		((!alTruthy(xarGoSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil)))(xarGoRenderUserCall(hn, args, env, stbl)),
 		(alEqual(hn, "quote"))(func() any { if pairp(args) { return xarGoRenderQuote(alHead(args)) }; return "nil" }()),
 		(alEqual(hn, "quasiquote"))(func() any { if pairp(args) { return alCat("alQuasiquote(", xarGoRenderQq(alHead(args), env, stbl, 1), ")") }; return "nil" }()),
@@ -2381,7 +2385,19 @@ func xarGoRenderBuiltinExpr(expr any, env any, stbl any) any {
 		"alHead(alTail("("))")(1, "cadr"),
 		"alTail(alTail("("))")(1, "cddr"),
 		(alEqual(hn, "list") && (n == 0))("nil"),
-		(xarStrEq2(hn, "list", "vec"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, nil), "\t", true, 96)),
+		(xarStrEq2(hn, "list", "vec"))(
+			func() any {
+				de := xarT18bGoDynListElem(args, env, stbl)
+				return xarFmtDelim(
+					alCat("[]", func() any { if (de == nil) { return "any" }; return de }(), "{"),
+					"}",
+					xarGoRenderExprList(args, env, stbl, nil),
+					"\t",
+					true,
+					96,
+				)
+			}(),
+		),
 		(alEqual(hn, "make-map") && (n == 0))("map[any]any{}"),
 		(alEqual(hn, "map"))(xarGoRenderMapExpr(args, env, stbl)),
 		(alEqual(hn, "funcall") && (n >= 1))(

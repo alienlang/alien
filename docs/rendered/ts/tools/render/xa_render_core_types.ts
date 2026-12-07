@@ -523,8 +523,9 @@ export function xarNumImplsLast(xs: unknown, labelOf: unknown): unknown {
  */
 export function xarT11Prepare(forms: unknown, lang: string): unknown {
   const norms = xarUserNorms(forms);
-  const [ui, un] = xarNumTypeUses(forms);
-  const out = xarT15Prepare(xarT11NumPass(xarT11Desugar(forms, lang), lang), lang);
+  const pre = xarT18bPreparePre(forms, lang);
+  const [ui, un] = xarNumTypeUses(pre);
+  const out = xarT15Prepare(xarT18bPrepareDyn(xarT11NumPass(xarT11Desugar(pre, lang), lang), lang), lang);
   return [out, mapPut(mapPut(mapPut(mapPut(new Map(), "norms", norms), "ui", ui), "un", un), "helpers", xarT11HelperUses(out, new Map()))];
 }
 
@@ -1260,7 +1261,9 @@ export function xarIsTypeExprListCtxP(xs: unknown, stbl: unknown, tpset: unknown
  * compound, or user type).
  */
 export function xarIsTypeExprCtxP(ty: unknown, stbl: unknown, tpset: unknown, modCtx: unknown): unknown {
-  if ((al_truthy(xarT15RecordP(ty)) || al_truthy(xarT15ProjectionTrait(ty, stbl)))) {
+  if ((al_truthy(xarT15RecordP(ty)) ||
+    al_truthy(xarT15ProjectionTrait(ty, stbl)) ||
+    al_truthy(xarT18bDynTypeP(ty)))) {
     return true;
   } else if (al_truthy(xarT12SymLitP(ty))) {
     return true;
@@ -1933,6 +1936,8 @@ export function xarRenderTypeIn(ty0: unknown, lang: unknown, kw: unknown, env: u
   const ty = xarCanonOrNilTy(ty0);
   if (al_truthy(xarT15RecordP(ty))) {
     return xarT15RenderRecord(ty, lang, kw, env, stbl, null);
+  } else if (al_truthy(xarT18bDynTypeP(ty))) {
+    return xarT18bRenderDynType(ty, lang, kw, env, stbl, null);
   } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
     return xarT15RenderProjection(ty, lang, kw, env, stbl);
   } else if (al_truthy(xarT12SymLitP(ty))) {

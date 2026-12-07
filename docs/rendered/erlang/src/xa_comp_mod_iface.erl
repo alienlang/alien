@@ -1485,6 +1485,7 @@ xa_xao_iface_with(Forms0, Extforms) ->
         false -> nil
     end,
     _Ok = xa_xao_chk_ifitems(Items),
+    _T18 = xa_tref_chk_items_t18(Items, nil, nil),
     Ifm = xa_xif_pick_item_metas(Items, nil),
     xa_xao_iface_core(
         Forms0,
@@ -1626,9 +1627,15 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
         nil
     ),
     Metas0 = xa_append_fast(ModMetas, xa_append_fast(PubMetas, xa_append_fast(Trmetas, Tgen))),
+    Dynp = xa_trdyn_forms_use_p([Udefs, Gdefs]),
     Feat = case (al_truthy(xa_trmp_has_meta2_p(Trmetas)) orelse
-        al_truthy(xa_rec_forms_use_p([Udefs, Gdefs, Metas0]))) of
-        true -> [['__xa_xif_feat', "t15"]];
+        al_truthy(xa_rec_forms_use_p([Udefs, Gdefs, Metas0])) orelse
+        al_truthy(Dynp)) of
+        true ->
+            case (al_truthy(Dynp) orelse al_truthy(xa_tref_xif_t18_p(Trmetas))) of
+                true -> [['__xa_xif_feat', "t15"], ['__xa_xif_feat', "t18"]];
+                false -> [['__xa_xif_feat', "t15"]]
+            end;
         false -> nil
     end,
     Metas = xa_append_fast(
@@ -1636,9 +1643,15 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
         xa_append_fast(PubMetas, xa_append_fast(xa_append_fast(Feat, Trmetas), Tgen))
     ),
     Atset = xa_trat_iface_names(xa_append_fast(Mforms, Ifm), nil),
-    R1 = xa_xif_sig_lines(lists:reverse(xa_trat_iface_strip(Udefs, Atset, nil)), Stypes, nil, nil, nil),
+    R1 = xa_xif_sig_lines(
+        lists:reverse(xa_trdyn_canon(xa_trat_iface_strip(Udefs, Atset, nil))),
+        Stypes,
+        nil,
+        nil,
+        nil
+    ),
     R2 = xa_xif_sig_lines(
-        lists:reverse(xa_trat_iface_strip(Gdefs, Atset, nil)),
+        lists:reverse(xa_trdyn_canon(xa_trat_iface_strip(Gdefs, Atset, nil))),
         Stypes,
         true,
         al_cdr(R1),
@@ -2032,10 +2045,11 @@ xa_xif_apply_sigs_loop(Items, Ifm, Mod) ->
         false ->
             It = al_car(Items),
             case al_truthy(xa_xif_item_kind_p(It, "xif-sig")) of
-                true -> xa_xif_apply_sigs_loop(
+                true -> Fx = xa_trdyn_stub_fix(al_nth(3, It), Ifm, Mod),
+                xa_xif_apply_sigs_loop(
                     al_cdr(Items),
                     Ifm,
-                    xa_xif_apply_sig_if(al_nth(1, It), al_nth(3, It), Ifm, Mod)
+                    xa_xif_apply_sig_if(al_nth(1, It), al_car(Fx), Ifm, al_cdr(Fx))
                 );
                 false -> case al_truthy(xa_xif_item_kind_p(It, "xif-ustd")) of
                     true -> xa_xif_apply_sigs_loop(al_cdr(Items), Ifm, xa_scan_pre_mark_user_std(al_nth(1, It), Mod));

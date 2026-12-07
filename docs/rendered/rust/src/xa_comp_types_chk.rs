@@ -2749,14 +2749,15 @@ pub fn xa_strict_check_data_vars(vars: Val, st0: Val, ctx: Val) -> Val {
     }
 }
 
-/// Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types`.
+/// Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types` (the
+/// compiler's metadata-only dyn structs, whose internal receiver slot is unnameable, are exempt).
 pub fn xa_strict_check_user_types(names: Val, st0: Val) -> Val {
     if names.is_none() {
         true
     } else {
         let nm = head(names);
         let tm = xa_sb_get_val(concat(" ?typmeta:", nm), st0);
-        if tm.is_none() {
+        if (tm.is_none() || al_truthy(&(xa_trdyn_name_p(nm)))) {
             xa_strict_check_user_types(tail(names), st0)
         } else {
             let _ok = if al_truthy(&(nth(3, tm))) {

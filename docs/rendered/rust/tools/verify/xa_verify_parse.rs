@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 200 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2803,6 +2803,7 @@ pub fn xan_mod_rewrite_sym(sym_2: Val, cur_mod: Val, local_defs: Val, local_typs
 pub fn xan_mod_rw_type(ty: Val, cur_mod: Val, local_typs: Val, impenv: Val, mods: Val, tparams: Val) -> Val {
     if symbolp(ty) {
         if (tparams.contains_key(ty) ||
+            al_truthy(&(xan_sym_bang_p(ty))) ||
             al_truthy(&(xan_known_prim_type_p(ty))) ||
             al_truthy(&({
                 let s = string_downcase(ty.to_string());
@@ -2814,7 +2815,13 @@ pub fn xan_mod_rw_type(ty: Val, cur_mod: Val, local_typs: Val, impenv: Val, mods
                             (s == "values") ||
                             (
                                 (s == "struct") ||
-                                ((s == "?") || ((s == "or") || ((s == "nil") || ((s == "tuple") || (s == "future")))))
+                                (
+                                    (s == "?") ||
+                                    (
+                                        (s == "or") ||
+                                        ((s == "nil") || ((s == "tuple") || ((s == "future") || ((s == "dyn") || (s == "=")))))
+                                    )
+                                )
                             )
                         )
                     )
@@ -3117,6 +3124,8 @@ pub fn xan_mod_rw_expr(expr: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: 
             } else {
                 xan_let_ok((s1(xan_mod_rw_expr(head(tail(expr)), cur_mod, ldefs, ltyps, impenv, mods, tparams, bnd)))(c1(xan_mod_rw_match_clauses(tail(tail(expr)), cur_mod, ldefs, ltyps, impenv, mods, tparams, bnd, None))), cons(true, cons(sym("match"), cons(s1, c1))))
             }
+        } else if (al_eq(hd, sym("pack-dyn")) && (!bnd.contains_key(hd)) && (xan_proper_list_len(expr) == 3)) {
+            xan_let_ok((sp(xan_mod_rw_type(head(tail(expr)), cur_mod, ltyps, impenv, mods, tparams)))(v1(xan_mod_rw_expr(nth(2, expr), cur_mod, ldefs, ltyps, impenv, mods, tparams, bnd))), cons(true, vec![sym("pack-dyn"), sp, v1]))
         } else {
             let hs = string_downcase(hd.to_string());
             let shadow_res = if al_truthy(&(xan_reserved_op_p(hd))) {
@@ -3552,7 +3561,13 @@ pub fn xan_mod_rw_method_spec(m: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impe
     } else {
         xan_let_ok((nm(xan_mod_rewrite_sym(head(m), cur_mod, ldefs, HashMap::new(), impenv, mods, HashMap::new())))(pr(xan_mod_rw_params(head(tail(m)), cur_mod, ldefs, ltyps, impenv, mods, tps, HashMap::new(), None))), {
             let bnd = tail(pr);
-            xan_let_ok((rr(xan_mod_rw_ret_spec(nth(3, m), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd)))(cr(xan_mod_rw_clauses_and_body(tail(tail(tail(tail(m)))), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd, None))), cons(true, cons(nm, cons(head(pr), cons(sym("->"), cons(rr, cr))))))
+            let tail0 = tail(tail(tail(tail(m))));
+            let has_cap = (if pairp(tail0) { xan_cap_form_p(head(tail0)) } else { None });
+            let tail1 = (if al_truthy(&(has_cap)) { tail(tail0) } else { tail0 });
+            xan_let_ok((rr(xan_mod_rw_ret_spec(nth(3, m), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd)))(cr(xan_mod_rw_clauses_and_body(tail1, cur_mod, ldefs, ltyps, impenv, mods, tps, bnd, None))), {
+                let tail2 = (if al_truthy(&(has_cap)) { cons(head(tail0), cr) } else { cr });
+                cons(true, cons(nm, cons(head(pr), cons(sym("->"), cons(rr, tail2)))))
+            })
         })
     }
 }
@@ -3578,19 +3593,29 @@ pub fn xan_mod_rw_trait_def(d: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv
             } else {
                 None
             };
+            let rest1 = (if al_truthy(&(has_ret)) { tail(tail(rest0)) } else { rest0 });
+            let has_cap = if pairp(rest1) {
+                (if al_truthy(&(xan_cap_form_p(head(rest1)))) { pairp(tail(rest1)) } else { None })
+            } else {
+                None
+            };
+            let rest2 = (if al_truthy(&(has_cap)) { tail(rest1) } else { rest1 });
             xan_let_ok((rr(
                 if al_truthy(&(has_ret)) {
                     xan_mod_rw_ret_spec(head(tail(rest0)), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd)
                 } else {
                     cons(true, None)
                 }
-            ))(br(xan_mod_rw_clauses_and_body((if al_truthy(&(has_ret)) { tail(tail(rest0)) } else { rest0 }), cur_mod, ldefs, ltyps, impenv, mods, tps, bnd, None))), cons(
-                true,
+            ))(br(xan_mod_rw_clauses_and_body(rest2, cur_mod, ldefs, ltyps, impenv, mods, tps, bnd, None))), {
+                let br2 = (if al_truthy(&(has_cap)) { cons(head(rest1), br) } else { br });
                 cons(
-                    head(d),
-                    cons(nm, cons(head(pr), (if al_truthy(&(has_ret)) { cons(sym("->"), cons(rr, br)) } else { br })))
+                    true,
+                    cons(
+                        head(d),
+                        cons(nm, cons(head(pr), (if al_truthy(&(has_ret)) { cons(sym("->"), cons(rr, br2)) } else { br2 })))
+                    )
                 )
-            ))
+            })
         })
     }
 }
@@ -3704,24 +3729,49 @@ pub fn xan_mod_rw_impl(f: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val
         ((!al_truthy(&(parm))) || al_truthy(&(xan_proper_list_p(cons_ps)))))) {
         cons(None, "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)")
     } else {
-        let tps = xan_mod_bind_syms(xan_mod_impl_tyvars(cons_ps, None), HashMap::new());
+        let sw = xan_mod_split_impl_where(cons_ps, None);
+        let pre_ps = head(sw);
+        let wtail = tail(sw);
+        let tps = xan_mod_bind_syms(xan_mod_impl_tyvars(pre_ps, None), HashMap::new());
         xan_let_ok((trn(xan_mod_rewrite_sym(head(hdr), cur_mod, HashMap::new(), ltyps, impenv, mods, HashMap::new())))(
-            cps(xan_mod_rw_hdr_params(cons_ps, cur_mod, ltyps, impenv, mods, None)),
+            cps0(xan_mod_rw_hdr_params(pre_ps, cur_mod, ltyps, impenv, mods, None)),
+            wcs(
+                if wtail.is_none() {
+                    cons(true, None)
+                } else {
+                    xan_mod_rw_where_cons(tail(wtail), cur_mod, ltyps, impenv, mods, tps, None)
+                }
+            ),
             tyr(xan_mod_rw_type_list(tail(hdr), cur_mod, ltyps, impenv, mods, tps, None)),
             dr(xan_mod_rw_impl_defs(ds, cur_mod, ldefs, ltyps, impenv, mods, tps, xan_mod_trait_prefix(trn, head(hdr)), None))
-        ), cons(
-            true,
-            vec![
-                cons(
-                    sym("impl"),
-                    if al_truthy(&(parm)) {
-                        cons(cps, cons(cons(trn, tyr), dr))
-                    } else {
-                        cons(cons(trn, tyr), dr)
-                    }
-                )
-            ]
-        ))
+        ), {
+            let cps = (if wtail.is_none() { cps0 } else { xan_append_fast(cps0, cons(head(wtail), wcs)) });
+            cons(
+                true,
+                vec![
+                    cons(
+                        sym("impl"),
+                        if al_truthy(&(parm)) {
+                            cons(cps, cons(cons(trn, tyr), dr))
+                        } else {
+                            cons(cons(trn, tyr), dr)
+                        }
+                    )
+                ]
+            )
+        })
+    }
+}
+
+/// Split a parameterized impl parameter list at `:where` into `(cons pre-params where-tail-or-nil)`.
+// local
+fn xan_mod_split_impl_where(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        cons(reverse(acc), None)
+    } else if al_eq(head(ps), sym(":where")) {
+        cons(reverse(acc), ps)
+    } else {
+        xan_mod_split_impl_where(tail(ps), cons(head(ps), acc))
     }
 }
 

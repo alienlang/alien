@@ -1488,6 +1488,8 @@ def xae_mod_rw_expr(expr, lex, env):
                 pairp(tail(args)) and
                 pairp(tail(tail(args)))):
                 return xae_t18_mod_rw_ifmatch(hd, hn, args, lex, env)
+            elif al_equal(hn, "pack-dyn"):
+                return xae_t18b_mod_rw_pack_dyn(hd, args, lex, env)
             elif (al_equal(hn, "if") or
                 al_equal(hn, "and") or
                 al_equal(hn, "or") or
@@ -1616,6 +1618,8 @@ def xae_mod_type_expr_p(expr, typs, aliases, modmap, tpset):
         n = xae_proper_list_len_loop(args, 0)
         if al_truthy(xae_t15_record_head_p(s)):
             return True
+        elif al_equal(s, "dyn"):
+            return al_bool(al_num_eq(n, 1))
         elif (al_truthy(is_bang) and al_equal(s, "vec")):
             return (xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) if al_num_eq(n, 1) else None)
         elif (al_truthy(is_bang) and al_equal(s, "map")):
@@ -1686,7 +1690,10 @@ def xae_mod_rw_ret_sig(rawret, lex, env):
                                 al_equal(ts, "fn") or
                                 (
                                     al_equal(ts, "function") or
-                                    (al_equal(ts, "struct") or (al_equal(ts, "?") or al_equal(ts, "tuple")))
+                                    (
+                                        al_equal(ts, "struct") or
+                                        (al_equal(ts, "dyn") or (al_equal(ts, "?") or al_equal(ts, "tuple")))
+                                    )
                                 )
                             )
                         )
@@ -1711,6 +1718,7 @@ def xae_mod_rw_ret_sig(rawret, lex, env):
                 al_equal(ts, "fn") or
                 al_equal(ts, "function") or
                 al_equal(ts, "struct") or
+                al_equal(ts, "dyn") or
                 al_equal(ts, "?") or
                 al_equal(ts, "tuple")):
                 return xae_mod_rw_type(rawret, tpset, env)
@@ -2110,6 +2118,10 @@ def xae_mod_rw_impl_form(f, env):
 # Type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
 def xae_mod_cs_tp_set(cs, acc: XaeStrSet) -> XaeStrSet:
     if (not pairp(cs)):
+        return acc
+    elif (symbolp(head(cs)) and
+        (not (head(cs) is None)) and
+        al_equal(string_downcase(str(head(cs))), ":where")):
         return acc
     else:
         return xae_mod_cs_tp_set(tail(cs), (map_put(acc, string_downcase(str(head(cs))), True) if (symbolp(head(cs)) and (not (head(cs) is None))) else (map_put(acc, string_downcase(str(head(head(cs)))), True) if (pairp(head(cs)) and symbolp(head(head(cs))) and (not (head(head(cs)) is None))) else acc)))

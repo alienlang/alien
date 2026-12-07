@@ -128,9 +128,12 @@ xao_t15_impl_targets_ok_p(Ts, N) ->
         true -> (N >= 1);
         false -> case (not (is_list(Ts) andalso Ts =/= [])) of
             true -> nil;
-            false -> case al_truthy(xao_t15_impl_target_ok_p(al_car(Ts))) of
-                true -> xao_t15_impl_targets_ok_p(al_cdr(Ts), al_wrap((N + 1)));
-                false -> nil
+            false -> case al_truthy(xao_t18b_eff_arg_p(al_car(Ts))) of
+                true -> case (N >= 1) of true -> xao_t18b_eff_tail_p(Ts); false -> nil end;
+                false -> case al_truthy(xao_t15_impl_target_ok_p(al_car(Ts))) of
+                    true -> xao_t15_impl_targets_ok_p(al_cdr(Ts), al_wrap((N + 1)));
+                    false -> nil
+                end
             end
         end
     end.
@@ -188,7 +191,8 @@ xao_t15_pimpl_form_p(F) ->
                 true ->
                     case al_truthy(xao_t15_pimpl_shape_p(F)) of
                         true ->
-                            case al_truthy(xao_t15_pimpl_decls_ok_p(al_car(al_cdr(F)), #{}, 0)) of
+                            case (al_truthy(xao_t15_pimpl_decls_ok_p(al_car(al_cdr(F)), #{}, 0)) orelse
+                                al_truthy(xao_fn_hdr_valid_p(al_cons(impl, al_car(al_cdr(F)))))) of
                                 true ->
                                     xao_t15_impl_head_ok_p(al_nth(2, F));
                                 false -> nil
@@ -295,7 +299,7 @@ xao_t15_trait_form_p(F) ->
                                                 true ->
                                                     case al_truthy(xao_t15_tvar_p(al_car(al_car(al_cdr(F))))) of
                                                         true ->
-                                                            case al_truthy(xao_t15_tvars_ok_p(al_cdr(al_car(al_cdr(F))), #{}, 0, 1)) of
+                                                            case al_truthy(xao_t18b_trait_params_ok_p(al_cdr(al_car(al_cdr(F))), #{}, nil)) of
                                                                 true ->
                                                                     xao_t15_trait_body_ok_p(al_cdr(al_cdr(F)));
                                                                 false -> nil
@@ -434,7 +438,7 @@ xao_t15_constraint_ok_p(C) ->
                         false ->
                             case al_truthy(xao_t15_chead_p(al_car(C))) of
                                 true ->
-                                    xao_t15_ctypes_ok_p(al_cdr(C), 0);
+                                    xao_t18b_trait_args_ok_p(al_cdr(C), fun xao_t15_ctype_ok_p/1, nil);
                                 false -> nil
                             end
                     end;
@@ -1197,42 +1201,29 @@ xao_t15_lg_expr(E, Shadow, IntVars, ImpureFns) ->
         true -> al_cons(E, 0);
         false -> case (not is_atom(al_car(E))) of
             true -> xao_t15_lg_list(E, Shadow, IntVars, ImpureFns);
-            false -> case al_truthy(xao_t15_lg_opaque_head_p(al_car(E))) of
-                true -> al_cons(E, 0);
-                false -> case al_truthy(member(al_car(E), ['let', 'let*', 'par-let'])) of
-                    true -> case al_pairp(al_cdr(E)) of
-                        true ->
-                            xao_t15_lg_binding(
-                                E,
-                                2,
-                                xao_t15_let_binders(al_car(al_cdr(E)), Shadow),
-                                Shadow,
-                                xao_t15_form_iv(E, IntVars),
-                                ImpureFns
-                            );
-                        false -> al_cons(E, 0)
-                    end;
-                    false -> case (al_car(E) =:= lambda) of
-                        true -> case (al_pairp(al_cdr(E)) andalso al_truthy(xao_proper_list_p(al_car(al_cdr(E))))) of
+            false -> case (al_car(E) =:= 'pack-dyn') of
+                true -> xao_t18b_litget_pack(E, Shadow, IntVars, ImpureFns);
+                false -> case al_truthy(xao_t15_lg_opaque_head_p(al_car(E))) of
+                    true -> al_cons(E, 0);
+                    false -> case al_truthy(member(al_car(E), ['let', 'let*', 'par-let'])) of
+                        true -> case al_pairp(al_cdr(E)) of
                             true ->
                                 xao_t15_lg_binding(
                                     E,
                                     2,
-                                    xao_shadow_add_params(al_car(al_cdr(E)), Shadow),
+                                    xao_t15_let_binders(al_car(al_cdr(E)), Shadow),
                                     Shadow,
                                     xao_t15_form_iv(E, IntVars),
                                     ImpureFns
                                 );
                             false -> al_cons(E, 0)
                         end;
-                        false -> case al_truthy(member(al_car(E), [bind, 'mv-let'])) of
-                            true -> case (al_pairp(al_cdr(E)) andalso
-                                al_pairp(al_cdr(al_cdr(E))) andalso
-                                al_truthy(xao_proper_list_p(al_car(al_cdr(E))))) of
+                        false -> case (al_car(E) =:= lambda) of
+                            true -> case (al_pairp(al_cdr(E)) andalso al_truthy(xao_proper_list_p(al_car(al_cdr(E))))) of
                                 true ->
                                     xao_t15_lg_binding(
                                         E,
-                                        3,
+                                        2,
                                         xao_shadow_add_params(al_car(al_cdr(E)), Shadow),
                                         Shadow,
                                         xao_t15_form_iv(E, IntVars),
@@ -1240,34 +1231,50 @@ xao_t15_lg_expr(E, Shadow, IntVars, ImpureFns) ->
                                     );
                                 false -> al_cons(E, 0)
                             end;
-                            false -> case (al_car(E) =:= match) of
-                                true -> case al_pairp(al_cdr(E)) of
+                            false -> case al_truthy(member(al_car(E), [bind, 'mv-let'])) of
+                                true -> case (al_pairp(al_cdr(E)) andalso
+                                    al_pairp(al_cdr(al_cdr(E))) andalso
+                                    al_truthy(xao_proper_list_p(al_car(al_cdr(E))))) of
                                     true ->
-                                        S = xao_t15_lg_expr(al_car(al_cdr(E)), Shadow, IntVars, ImpureFns),
-                                        C = xao_t15_lg_clauses(al_cdr(al_cdr(E)), Shadow, IntVars, ImpureFns),
-                                        case ((al_cdr(S) =:= 0) andalso (al_cdr(C) =:= 0)) of
-                                            true -> al_cons(E, 0);
-                                            false -> al_cons([match | al_cons(al_car(S), al_car(C))], al_wrap((al_cdr(S) + al_cdr(C))))
-                                        end;
+                                        xao_t15_lg_binding(
+                                            E,
+                                            3,
+                                            xao_shadow_add_params(al_car(al_cdr(E)), Shadow),
+                                            Shadow,
+                                            xao_t15_form_iv(E, IntVars),
+                                            ImpureFns
+                                        );
                                     false -> al_cons(E, 0)
                                 end;
-                                false -> case maps:is_key(al_car(E), Shadow) of
-                                    true -> R = xao_t15_lg_list(al_cdr(E), Shadow, IntVars, ImpureFns),
-                                    case (al_cdr(R) =:= 0) of
-                                        true -> al_cons(E, 0);
-                                        false -> al_cons(al_cons(al_car(E), al_car(R)), al_cdr(R))
-                                    end;
-                                    false -> V = xao_t15_litget_step(E, Shadow, IntVars, ImpureFns),
-                                    case (V =:= none) of
+                                false -> case (al_car(E) =:= match) of
+                                    true -> case al_pairp(al_cdr(E)) of
                                         true ->
-                                            R_1 = xao_t15_lg_list(al_cdr(E), Shadow, IntVars, ImpureFns),
-                                            case (al_cdr(R_1) =:= 0) of
+                                            S = xao_t15_lg_expr(al_car(al_cdr(E)), Shadow, IntVars, ImpureFns),
+                                            C = xao_t15_lg_clauses(al_cdr(al_cdr(E)), Shadow, IntVars, ImpureFns),
+                                            case ((al_cdr(S) =:= 0) andalso (al_cdr(C) =:= 0)) of
                                                 true -> al_cons(E, 0);
-                                                false -> al_cons(al_cons(al_car(E), al_car(R_1)), al_cdr(R_1))
+                                                false -> al_cons([match | al_cons(al_car(S), al_car(C))], al_wrap((al_cdr(S) + al_cdr(C))))
                                             end;
-                                        false ->
-                                            R_2 = xao_t15_lg_expr(V, Shadow, IntVars, ImpureFns),
-                                            al_cons(al_car(R_2), al_wrap((al_cdr(R_2) + 1)))
+                                        false -> al_cons(E, 0)
+                                    end;
+                                    false -> case maps:is_key(al_car(E), Shadow) of
+                                        true -> R = xao_t15_lg_list(al_cdr(E), Shadow, IntVars, ImpureFns),
+                                        case (al_cdr(R) =:= 0) of
+                                            true -> al_cons(E, 0);
+                                            false -> al_cons(al_cons(al_car(E), al_car(R)), al_cdr(R))
+                                        end;
+                                        false -> V = xao_t15_litget_step(E, Shadow, IntVars, ImpureFns),
+                                        case (V =:= none) of
+                                            true ->
+                                                R_1 = xao_t15_lg_list(al_cdr(E), Shadow, IntVars, ImpureFns),
+                                                case (al_cdr(R_1) =:= 0) of
+                                                    true -> al_cons(E, 0);
+                                                    false -> al_cons(al_cons(al_car(E), al_car(R_1)), al_cdr(R_1))
+                                                end;
+                                            false ->
+                                                R_2 = xao_t15_lg_expr(V, Shadow, IntVars, ImpureFns),
+                                                al_cons(al_car(R_2), al_wrap((al_cdr(R_2) + 1)))
+                                        end
                                     end
                                 end
                             end

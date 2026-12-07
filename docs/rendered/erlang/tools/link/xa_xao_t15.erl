@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 38 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_t15_meta_head/1, xal_t15_head_end/3, xal_t15_str_p/1, xal_t15_strs_p/1, xal_t15_idxs_p/2, xal_t15_methods_p/1, xal_t15_supers_p/2, xal_t15_assocs_p/1, xal_t15_trait2_p/1, xal_t15_name_p/1, xal_t15_distinct_p/2, xal_t15_self_super_p/2, xal_t15_ivars_used_p/2, xal_t15_mentions_p/2, xal_t15_ivar_names/2, xal_t15_ivars_p/1, xal_t15_pats_p/4, xal_t15_ctor_vars/3, xal_t15_member_p/2, xal_t15_binds_p/1, xal_t15_impl2_p/1, xal_xif_valid_meta2_p/3, xal_t15_trait2_members/2, xal_t15_assoc_names/3, xal_t15_impl_target/2, xal_t15_pats_show/2, xal_t15_pat_unify_p/2, xal_t15_nth1/1, xal_t15_overlap_p/2, xal_t15_overlap_one/3, xal_t15_overlap_unit/4, xal_t15_overlap_check/5, xal_run_self_test_t15/0, xal_t15_where_p/1, xal_t15_cons_p/1, xal_t15_tyx_p/1, xal_t15_app/2, xal_t15_app_rev/2]).
+-export([xal_t15_meta_head/1, xal_t15_head_end/3, xal_t15_str_p/1, xal_t15_strs_p/1, xal_t15_idxs_p/2, xal_t15_methods_p/2, xal_t15_supers_p/2, xal_t15_assocs_p/1, xal_t15_trait2_p/1, xal_t15_name_p/1, xal_t15_distinct_p/2, xal_t15_self_super_p/2, xal_t15_ivars_used_p/2, xal_t15_mentions_p/2, xal_t15_ivar_names/2, xal_t15_ivars_p/1, xal_t15_pats_p/4, xal_t15_ctor_vars/3, xal_t15_member_p/2, xal_t15_binds_p/1, xal_t15_impl2_p/1, xal_xif_valid_meta2_p/3, xal_t15_trait2_members/2, xal_t15_assoc_names/3, xal_t15_impl_target/2, xal_t15_pats_show/2, xal_t15_pat_unify_p/2, xal_t15_nth1/1, xal_t15_overlap_p/2, xal_t15_overlap_one/3, xal_t15_overlap_unit/4, xal_t15_overlap_check/5, xal_run_self_test_t15/0, xal_t15_where_p/1, xal_t15_cons_p/1, xal_t15_tyx_p/1, xal_t15_app/2, xal_t15_app_rev/2]).
 
 %% Exact head symbol of one metadata text `(<head> ...)`, lowercased, so `__xa_impl_meta` and `__xa_impl_meta2`
 %% are never confused by a prefix test.
@@ -62,8 +62,8 @@ xal_t15_idxs_p(Xs, N) ->
     end.
 
 %% Validates the method tuples of a meta2 trait record: name, parameter pairs, return type, effects, contracts.
-% -spec xal_t15_methods_p(any()) -> boolean().
-xal_t15_methods_p(Ms) ->
+% -spec xal_t15_methods_p(any(), xal_strlist()) -> boolean().
+xal_t15_methods_p(Ms, Eparams) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> true;
         false -> case (not (is_list(Ms) andalso Ms =/= [])) of
@@ -81,11 +81,11 @@ xal_t15_methods_p(Ms) ->
                                                 true ->
                                                     case (not al_null(al_nth(2, M))) of
                                                         true ->
-                                                            case al_truthy(xal_xif_str_list_p(al_nth(3, M))) of
+                                                            case al_truthy(xal_t18_method_effs_p(al_nth(3, M), Eparams)) of
                                                                 true ->
                                                                     case (al_null(al_nth(4, M)) orelse al_truthy(xal_xif_trait_ctrs_p(al_nth(4, M)))) of
                                                                         true ->
-                                                                            xal_t15_methods_p(al_cdr(Ms));
+                                                                            xal_t15_methods_p(al_cdr(Ms), Eparams);
                                                                         false -> nil
                                                                     end;
                                                                 false -> nil
@@ -169,49 +169,60 @@ xal_t15_assocs_p(As) ->
         end
     end.
 
-%% Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler).
+%% Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler; length 8 or 9).
 % -spec xal_t15_trait2_p(any()) -> boolean().
 xal_t15_trait2_p(F) ->
-    case (xal_list_len(F) =:= 8) of
+    N = xal_list_len(F),
+    case ((N =:= 8) orelse (N =:= 9)) of
         true ->
-            case al_truthy(xal_t15_name_p(al_nth(1, F))) of
+            case ((N =:= 8) orelse al_truthy(xal_t18_trait_eff_p(al_nth(8, F)))) of
                 true ->
-                    case al_truthy(xal_t15_str_p(al_nth(2, F))) of
-                        true ->
-                            case al_pairp(al_nth(3, F)) of
-                                true ->
-                                    case al_truthy(xal_t15_strs_p(al_nth(3, F))) of
-                                        true ->
-                                            case al_truthy(xal_t15_distinct_p(al_nth(3, F), #{})) of
-                                                true ->
-                                                    case al_pairp(al_nth(4, F)) of
-                                                        true ->
-                                                            case al_truthy(xal_t15_methods_p(al_nth(4, F))) of
-                                                                true ->
-                                                                    case al_truthy(xal_t15_supers_p(al_nth(5, F), xal_list_len(al_nth(3, F)))) of
-                                                                        true ->
-                                                                            case (not al_truthy(xal_t15_self_super_p(al_nth(5, F), al_nth(1, F)))) of
-                                                                                true ->
-                                                                                    case al_truthy(xal_t15_assocs_p(al_nth(6, F))) of
-                                                                                        true ->
-                                                                                            xal_t15_strs_p(al_nth(7, F));
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
+                    begin
+                        Eps = case (N =:= 9) of
+                            true -> al_nth(1, al_nth(8, F));
+                            false -> nil
+                        end,
+                        case al_truthy(xal_t15_name_p(al_nth(1, F))) of
+                            true ->
+                                case al_truthy(xal_t15_str_p(al_nth(2, F))) of
+                                    true ->
+                                        case al_pairp(al_nth(3, F)) of
+                                            true ->
+                                                case al_truthy(xal_t15_strs_p(al_nth(3, F))) of
+                                                    true ->
+                                                        case al_truthy(xal_t15_distinct_p(al_nth(3, F), #{})) of
+                                                            true ->
+                                                                case al_pairp(al_nth(4, F)) of
+                                                                    true ->
+                                                                        case al_truthy(xal_t15_methods_p(al_nth(4, F), Eps)) of
+                                                                            true ->
+                                                                                case al_truthy(xal_t15_supers_p(al_nth(5, F), al_wrap((xal_list_len(al_nth(3, F)) + xal_list_len(Eps))))) of
+                                                                                    true ->
+                                                                                        case (not al_truthy(xal_t15_self_super_p(al_nth(5, F), al_nth(1, F)))) of
+                                                                                            true ->
+                                                                                                case al_truthy(xal_t15_assocs_p(al_nth(6, F))) of
+                                                                                                    true ->
+                                                                                                        xal_t15_strs_p(al_nth(7, F));
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
                     end;
                 false -> nil
             end;
@@ -285,14 +296,14 @@ xal_t15_ivar_names(Es, Acc) ->
         false -> xal_t15_ivar_names(al_cdr(Es), al_cons(string:lowercase(al_car(al_car(Es))), Acc))
     end.
 
-%% Validates the variable slot: each entry a non-empty proper list of strings.
+%% Validates the variable slot: each entry a non-empty proper list of non-effect, non-keyword strings.
 % -spec xal_t15_ivars_p(any()) -> boolean().
 xal_t15_ivars_p(Es) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> true;
         false -> case (not (is_list(Es) andalso Es =/= [])) of
             true -> nil;
-            false -> case (al_pairp(al_car(Es)) andalso al_truthy(xal_t15_strs_p(al_car(Es)))) of
+            false -> case (al_pairp(al_car(Es)) andalso al_truthy(xal_t18_ivar_entry_p(al_car(Es)))) of
                 true -> xal_t15_ivars_p(al_cdr(Es));
                 false -> nil
             end
@@ -396,10 +407,11 @@ xal_t15_binds_p(Bs) ->
         end
     end.
 
-%% Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler).
+%% Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler; length 6 or 7).
 % -spec xal_t15_impl2_p(any()) -> boolean().
 xal_t15_impl2_p(F) ->
-    case (xal_list_len(F) =:= 6) of
+    N = xal_list_len(F),
+    case ((N =:= 6) orelse (N =:= 7)) of
         true ->
             case al_truthy(xal_t15_name_p(al_nth(1, F))) of
                 true ->
@@ -411,26 +423,37 @@ xal_t15_impl2_p(F) ->
                                         true ->
                                             case al_truthy(xal_t15_ivars_p(al_nth(4, F))) of
                                                 true ->
-                                                    case al_truthy(xal_t15_pats_p(al_nth(2, F), xal_t15_ivar_names(al_nth(4, F), nil), #{}, nil)) of
-                                                        true ->
-                                                            case al_truthy(xal_t15_ivars_used_p(xal_t15_ivar_names(al_nth(4, F), nil), al_nth(2, F))) of
-                                                                true ->
-                                                                    case al_truthy(xal_xif_proper_list_p(al_nth(3, F))) of
-                                                                        true ->
-                                                                            case al_truthy(xal_xif_impl_methods_p(al_nth(3, F))) of
-                                                                                true ->
-                                                                                    case al_truthy(xal_xif_proper_list_p(al_nth(5, F))) of
-                                                                                        true ->
-                                                                                            xal_t15_binds_p(al_nth(5, F));
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
+                                                    begin
+                                                        Ivs = xal_t15_ivar_names(al_nth(4, F), nil),
+                                                        case al_truthy(xal_t15_pats_p(al_nth(2, F), Ivs, #{}, nil)) of
+                                                            true ->
+                                                                case al_truthy(xal_t15_ivars_used_p(Ivs, al_nth(2, F))) of
+                                                                    true ->
+                                                                        case al_truthy(xal_xif_proper_list_p(al_nth(3, F))) of
+                                                                            true ->
+                                                                                case al_truthy(xal_xif_impl_methods_p(al_nth(3, F))) of
+                                                                                    true ->
+                                                                                        case al_truthy(xal_xif_proper_list_p(al_nth(5, F))) of
+                                                                                            true ->
+                                                                                                case al_truthy(xal_t15_binds_p(al_nth(5, F))) of
+                                                                                                    true ->
+                                                                                                        case (N =:= 6) of
+                                                                                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                                                            _ ->
+                                                                                                                xal_t18_impl_eff_p(al_nth(6, F), Ivs)
+                                                                                                        end;
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end
                                                     end;
                                                 false -> nil
                                             end;
@@ -445,7 +468,7 @@ xal_t15_impl2_p(F) ->
         false -> nil
     end.
 
-%% `xal-xif-valid-meta-p` arm for the Wave-T15 heads: the two meta2 records and the feature marker.
+%% `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
 % -spec xal_xif_valid_meta2_p(string(), string(), any()) -> boolean().
 xal_xif_valid_meta2_p(H, M, F) ->
     case (H =:= "__xa_trait_meta2") of
@@ -461,7 +484,7 @@ xal_xif_valid_meta2_p(H, M, F) ->
                 false -> nil
             end;
             false -> case (H =:= "__xa_xif_feat") of
-                true -> (M =:= "(__xa_xif_feat \"t15\")");
+                true -> xal_t18_feat_marker_p(M);
                 false -> nil
             end
         end
@@ -471,7 +494,11 @@ xal_xif_valid_meta2_p(H, M, F) ->
 %% share one program-wide namespace, so a collision across units is caught like a method collision.
 % -spec xal_t15_trait2_members(any(), list(any())) -> list(any()).
 xal_t15_trait2_members(F, Acc) ->
-    case ((is_list(F) andalso F =/= []) andalso (xal_list_len(F) =:= 8) andalso is_list(al_nth(1, F))) of
+    N = case (is_list(F) andalso F =/= []) of
+        true -> xal_list_len(F);
+        false -> 0
+    end,
+    case (((N =:= 8) orelse (N =:= 9)) andalso is_list(al_nth(1, F))) of
         true ->
             xal_t15_assoc_names(
                 al_nth(6, F),

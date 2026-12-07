@@ -966,6 +966,7 @@ func xafThreadBadHeadP(hn any) any {
 		alEqual(hn, "__xa_vec_lit") ||
 		alEqual(hn, "if") ||
 		alEqual(hn, "cond") ||
+		alEqual(hn, "pack-dyn") ||
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||

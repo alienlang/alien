@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: pack-dyn: impl each for bag has effects !pure incompatible with (dyn each !io) (invariant effect parameter !e)

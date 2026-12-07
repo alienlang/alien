@@ -1113,6 +1113,11 @@ def xae_t12_walk(e, env, noms, smap, fsigs):
         args = tail(e)
         if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, "quasiquote")):
             return True
+        elif al_equal(hn, "pack-dyn"):
+            if (pairp(args) and pairp(tail(args))):
+                return xae_t12_walk(head(tail(args)), env, noms, smap, fsigs)
+            else:
+                return True
         elif (al_equal(hn, "def") or
             al_equal(hn, "def-") or
             al_equal(hn, "defun") or

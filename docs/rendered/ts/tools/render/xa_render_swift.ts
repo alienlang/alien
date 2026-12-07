@@ -806,6 +806,8 @@ export function xarSwRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl:
   const effTp = xarEffTpset(tpset, stbl);
   if (al_truthy(xarT15RecordP(ty))) {
     return xarT15RenderRecord(ty, "swift", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT18bDynTypeP(ty))) {
+    return xarT18bRenderDynType(ty, "swift", kw, env, stbl, effTp);
   } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
     return xarT15SwRenderProjection(ty, kw, env, stbl, effTp);
   } else if (al_truthy(xarT12SymLitP(ty))) {
@@ -1523,6 +1525,10 @@ function xarSwRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown): str
     return xarT15SwRenderCall(args, env, stbl);
   } else if (al_equal(hn, "__xar_t15_generic")) {
     return xarT15SwRenderGenericCall(args, env, stbl);
+  } else if (al_equal(hn, "__xar_t18b_dyn_pack")) {
+    return xarT18bSwDynPack(args, env, stbl);
+  } else if (al_equal(hn, "__xar_t18b_dyn_call")) {
+    return xarT18bSwDynCall(args, env, stbl);
   } else if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     return xarFmtDelim(
       (xarSwEnvLookup(hn, env, stbl) + "("),

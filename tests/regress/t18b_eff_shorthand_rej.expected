@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: constraint (a show) in twice must give the effect arguments of trait show; write :where (show a !e)
