@@ -9,6 +9,8 @@
 ;;;                  per-group partials, never raw rows
 ;;;   dist-aql-topk  ORDER BY keys LIMIT k: shard-local top-k then a coordinator k-way merge (pk breaks ties)
 ;;;   dist-aql-rrf   several ranked retrievals in ONE round per shard, fused by Reciprocal Rank Fusion 1 / (k + rank)
+;;; dist-aql-round, dist-aql-broadcast and dist-aql-paged expose the parallel rounds and the cursor-paginated pk-merge to
+;;; the opt-in db.acr_dist_aql_join and db.acr_dist_stream modules.
 ;;; Every result is exactly the single-node answer (dist-aql-oracle-*) over the union of the shards' rows. The
 ;;; routing view is rebuilt from HEALTH through the same connections, and a round refused because a shard is
 ;;; migrating (7), no longer primary (8) or unreachable is retried after a refresh.
@@ -23,7 +25,7 @@
     DaqEp make-daqep daqep-port daqep-tport dist-aql-endpoints
     DaqSess daqsess-shards daqsess-rounds daqsess-requests
     dist-aql-open dist-aql-close dist-aql-refresh
-    dist-aql-scan dist-aql-agg dist-aql-topk dist-aql-rrf
+    dist-aql-scan dist-aql-agg dist-aql-topk dist-aql-rrf daqsess-n dist-aql-round dist-aql-broadcast dist-aql-paged
     dist-aql-oracle-scan dist-aql-oracle-agg dist-aql-oracle-topk dist-aql-oracle-rrf)
 
   (import acr_net :as net)
@@ -309,6 +311,16 @@
       (make-daqsess (daqsess-workers s1) (daqsess-n s1) (sort-prims (prims-of (cdr r) 0 (daqsess-n s1) nil) nil) (daqsess-tag s1)
         (daqsess-rounds s1) (daqsess-requests s1))))
 
+  ;; One raw parallel round: each (endpoint index . request batch) job goes to that endpoint's shard client actor
+  ;; before any reply is read; replies come back per index (nil when the connection failed or timed out).
+  (def dist-aql-round ((s DaqSess) (jobs (list (pair i64 (list (pair i64 str)))))) -> (pair DaqSess (map i64 (? (list str)))) !actors
+    (fan-round s jobs))
+
+  ;; The same request batch on every active primary in parallel, retried after a refresh like the built-in queries;
+  ;; each primary's replies in routing (lo) order, or nil.
+  (def dist-aql-broadcast ((s DaqSess) (reqs (list (pair i64 str)))) -> (pair DaqSess (? (list (list str)))) !actors
+    (fan s reqs 50))
+
   ;; Short pause before a retried round (never consumes the caller's mailbox).
   (def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
 
@@ -371,12 +383,15 @@
   ;; True when a shard must page further for a scan wanting limit rows.
   (def- wants ((st ScanSt) (limit i64)) -> bool (and (fx>= (scanst-cur st) 0) (or (fx< limit 0) (fx< (len (scanst-rows st)) limit))))
 
+  ;; Page request builder: (cursor, most rows) -> (opcode . body) of one row page request.
+  (type PageReq (fn (i64 i64) (pair i64 str)))
+
   ;; Page jobs for the shards still wanting rows.
-  (def- page-jobs ((sts (list ScanSt)) (hi i64) (limit i64) (p aq/AqlPred) (acc (list (pair i64 (list (pair i64 str)))))) -> (list (pair i64 (list (pair i64 str))))
+  (def- page-jobs ((sts (list ScanSt)) (limit i64) (mk PageReq) (acc (list (pair i64 (list (pair i64 str)))))) -> (list (pair i64 (list (pair i64 str))))
     (if (null sts) (reverse acc)
       (let* ((st (car sts)) (left (if (fx< limit 0) (pq/daq-scan-limit) (fx- limit (len (scanst-rows st)))))
              (n (if (fx> left (pq/daq-scan-limit)) (pq/daq-scan-limit) left)))
-        (page-jobs (cdr sts) hi limit p (if (wants st limit) (cons (cons (scanst-idx st) (list (cons 65 (pq/daq-scan-body (scanst-cur st) hi n p)))) acc) acc)))))
+        (page-jobs (cdr sts) limit mk (if (wants st limit) (cons (cons (scanst-idx st) (list (funcall mk (scanst-cur st) n))) acc) acc)))))
 
   ;; Apply one round of page replies; nil when any page failed.
   (def- apply-pages ((sts (list ScanSt)) (m (map i64 (? (list str)))) (limit i64) (acc (list ScanSt))) -> (? (list ScanSt))
@@ -393,11 +408,11 @@
     (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
   ;; Page every shard until it is exhausted or holds limit rows; nil when a page round failed.
-  (def- scan-pages ((s DaqSess) (sts (list ScanSt)) (hi i64) (limit i64) (p aq/AqlPred)) -> (pair DaqSess (? (list ScanSt))) !actors
-    (let ((jobs (page-jobs sts hi limit p nil)))
+  (def- scan-pages ((s DaqSess) (sts (list ScanSt)) (limit i64) (mk PageReq)) -> (pair DaqSess (? (list ScanSt))) !actors
+    (let ((jobs (page-jobs sts limit mk nil)))
       (if (null jobs) (cons s sts)
         (let* ((r (fan-round s jobs)) (ok (all-ok (cdr r) jobs nil)) (next (if (null ok) nil (apply-pages sts (cdr r) limit nil))))
-          (if (null next) (cons (car r) nil) (scan-pages (car r) next hi limit p))))))
+          (if (null next) (cons (car r) nil) (scan-pages (car r) next limit mk))))))
 
   ;; Rows (oldest first) of every shard state.
   (def- state-rows ((sts (list ScanSt)) (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
@@ -407,14 +422,20 @@
   ;; per-shard predicate pushdown in cursor pages (each shard sends at most limit rows) and a k-way pk merge. A
   ;; failed page round restarts the scan on a refreshed view (up to 50 times); nil when it never completes.
   (def dist-aql-scan ((s DaqSess) (lo i64) (hi i64) (p aq/AqlPred) (limit i64)) -> (pair DaqSess (? (list (vec dbt/DbVal)))) !actors
-    (scan-try s lo hi p limit 50))
+    (scan-try s lo limit (lambda ((c i64) (n i64)) -> (pair i64 str) (cons 65 (pq/daq-scan-body c hi n p))) 50))
 
-  ;; One scan attempt, restarted after a refresh while tries remain.
-  (def- scan-try ((s DaqSess) (lo i64) (hi i64) (p aq/AqlPred) (limit i64) (tries i64)) -> (pair DaqSess (? (list (vec dbt/DbVal)))) !actors
-    (let ((r (scan-pages s (scan-states (daqsess-prims s) lo nil) hi limit p)))
+  ;; Generic cursor-paginated pushdown from pk lo: mk builds each shard's page request (any opcode answering a row
+  ;; page), pages run in parallel rounds until every shard is exhausted or holds limit rows (limit < 0: all), and the
+  ;; rows are k-way merged by their first column (pk); restarted on a refreshed view like dist-aql-scan, nil on failure.
+  (def dist-aql-paged ((s DaqSess) (lo i64) (limit i64) (mk PageReq)) -> (pair DaqSess (? (list (vec dbt/DbVal)))) !actors
+    (scan-try s lo limit mk 50))
+
+  ;; One paged attempt, restarted after a refresh while tries remain.
+  (def- scan-try ((s DaqSess) (lo i64) (limit i64) (mk PageReq) (tries i64)) -> (pair DaqSess (? (list (vec dbt/DbVal)))) !actors
+    (let ((r (scan-pages s (scan-states (daqsess-prims s) lo nil) limit mk)))
       (cond ((not (null (cdr r))) (cons (car r) (kmerge (state-rows (cdr r) nil) (list (cons 0 nil)) limit nil)))
             ((fx<= tries 0) (cons (car r) nil))
-            (t (let ((_ (nap 5))) (scan-try (dist-aql-refresh (car r)) lo hi p limit (fx- tries 1)))))))
+            (t (let ((_ (nap 5))) (scan-try (dist-aql-refresh (car r)) lo limit mk (fx- tries 1)))))))
 
   ;; Fold partials into key string -> merged partial.
   (def- merge-parts ((ps (list pq/DaqPart)) (m (map str pq/DaqPart))) -> (map str pq/DaqPart)

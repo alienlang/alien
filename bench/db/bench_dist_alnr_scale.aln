@@ -5,8 +5,8 @@
 ;;; configuration) it measures point PUT/GET throughput, cross-shard 2PC transfer throughput and scatter-gather
 ;;; RRF hybrid search throughput from 16 concurrent client actors (8 for search), reporting the median of 5 runs.
 ;;; Every run is verified: point values, exact SUM/COUNT checksums, zero in-doubt intents, conserved balances and
-;;; hybrid results identical to the single-node oracle. Results go to the "wave_13_3" section of
-;;; bench/db/results_dist_alnr_w11.json (earlier sections are kept; W11-4 and W12-3 medians are every row's
+;;; hybrid results identical to the single-node oracle. Results go to the "wave_14_3" section of
+;;; bench/db/results_dist_alnr_w11.json (earlier sections are kept; W11-4, W12-3 and W13-3 medians are every row's
 ;;; baselines). The "mtls" mode benchmarks the opt-in keep-alive mTLS ALNR client pool (db.acr_alnr_client)
 ;;; against one-shot db.acr_mtls handshakes and plaintext TCP on a separate server process (1, 4 and 8 clients,
 ;;; fdatasync and async tiers, median of 3 verified trials) and writes bench/db/results_mtls_pool_w12.json.
@@ -268,15 +268,26 @@
        111 (list 743401 402611 22673) 121 (list 1095679 313295 37267) 141 (list 1422336 326819 39142) 181 (list 1644754 547907 35719)
        23 (list 98766 34318 32196)))
 
+;; W13-3 medians by 100 mode + 10 nodes + rf: (point 2PC hybrid) in tenths of ops/s (the W14-3 baseline).
+(def- w13-table () -> (map i64 (list i64))
+  (map 11 (list 345742 154232 23771) 21 (list 334938 91987 41366) 41 (list 298610 71572 50824) 81 (list 258909 42601 36641)
+       111 (list 908596 400002 23306) 121 (list 1356032 376072 39481) 141 (list 1733790 462501 42811) 181 (list 2036842 604744 36187)
+       23 (list 94670 31090 40610)))
+
+;; W13-3 median of workload kind for a configuration (0 when none).
+(def- w13 ((mode i64) (n i64) (rf i64) (kind i64)) -> i64
+  (let ((row (get-or (w13-table) (fx+ (fx* 100 mode) (fx+ (fx* 10 n) rf)) nil))) (if (null row) 0 (nth kind row))))
+
 ;; W12-3 median of workload kind for a configuration (0 when none).
 (def- w12 ((mode i64) (n i64) (rf i64) (kind i64)) -> i64
   (let ((row (get-or (w12-table) (fx+ (fx* 100 mode) (fx+ (fx* 10 n) rf)) nil))) (if (null row) 0 (nth kind row))))
 
-;; JSON object for one workload measurement with its W11-4 and W12-3 baseline medians and speedups.
-(def- jmeas ((name str) (m Meas) (base i64) (b12 i64)) -> str
+;; JSON object for one workload measurement with its W11-4, W12-3 and W13-3 baseline medians and speedups.
+(def- jmeas ((name str) (m Meas) (base i64) (b12 i64) (b13 i64)) -> str
   (cat "\"" name "\": {\"median_ops_per_s\": " (fmt1 (median (meas-rates m))) ", \"runs_ops_per_s\": " (jarr (meas-rates m))
     ", \"w11_baseline_median_ops_per_s\": " (fmt1 base) ", \"speedup_vs_w11\": " (fmt2 (median (meas-rates m)) base)
     ", \"w12_baseline_median_ops_per_s\": " (fmt1 b12) ", \"speedup_vs_w12\": " (fmt2 (median (meas-rates m)) b12)
+    ", \"w13_baseline_median_ops_per_s\": " (fmt1 b13) ", \"speedup_vs_w13\": " (fmt2 (median (meas-rates m)) b13)
     ", \"unsuccessful_ops\": " (str (meas-bad m)) ", \"checksum_verified\": " (if (meas-ok m) "true" "false") "}"))
 
 ;; Ratio a / b with two decimals ("0" when b is 0).
@@ -285,7 +296,8 @@
 
 ;; JSON object of workload kind of a row.
 (def- jkind ((r Row) (name str) (m Meas) (kind i64)) -> str
-  (jmeas name m (w11 (row-mode r) (row-nodes r) (row-rf r) kind) (w12 (row-mode r) (row-nodes r) (row-rf r) kind)))
+  (jmeas name m (w11 (row-mode r) (row-nodes r) (row-rf r) kind) (w12 (row-mode r) (row-nodes r) (row-rf r) kind)
+    (w13 (row-mode r) (row-nodes r) (row-rf r) kind)))
 
 ;; JSON object for one configuration.
 (def- jrow ((r Row)) -> str
@@ -299,29 +311,33 @@
 (def- jrows ((rs (list Row)) (acc str)) -> str
   (if (null rs) acc (jrows (cdr rs) (if (equal acc "") (jrow (car rs)) (cat acc ",\n" (jrow (car rs)))))))
 
-;; The "wave_13_3" results section (the earlier W12-3 document around it is preserved by merge-json).
+;; The "wave_14_3" results section (the earlier W12-3 document and W13-3 section around it are preserved by
+;; merge-json).
 (def- json ((rs (list Row)) (cpus str)) -> str !fs-ro
-  (cat "{\n    \"track\": \"W13-3\",\n"
+  (cat "{\n    \"track\": \"W14-3\",\n"
     "    \"method\": \"median of " (str (RUNS)) " runs; " (str (CLIENTS)) " point clients x " (str (POPS)) " ops (50% PUT, 50% GET), "
     (str (CLIENTS)) " transfer clients x " (str (TXNS)) " 2PC transfers over " (str (ACCTS)) " accounts (committed per second), "
     (str (SCLIENTS)) " search clients x " (str (QUERIES)) " RRF hybrid top-10 queries over " (str (DOCS))
     " documents; every run verified (exact SUM/COUNT, zero in-doubt intents, hybrid == single-node oracle)\",\n"
-    "    \"changes_vs_w12\": \"zero-wait async fast path (buffered tier, primary without followers: each batch is planned and committed "
-    "directly as one in-memory execution and one buffered WAL append and answered at once, no gather, no virtual replanning, no "
-    "commit window); fdatasync tier keeps the coalesced group commit with fdatasync before every acknowledgement; client sessions "
-    "skip the liveness probe syscall on a connection that answered within the last 2 ms; membership table, SNAP_CHUNK rejoin and AQL "
-    "pushdown opcodes added (not on the measured paths)\",\n"
+    "    \"changes_vs_w13\": \"shard node processes run two ACR scheduler workers instead of one per CPU (up to 4; the single storage "
+    "owner serializes every request, so fewer workers mean fewer cross-worker wakeups per request; fdatasync still runs on the dirty "
+    "I/O pool); node data directories are created no-copy-on-write where the filesystem supports it (chattr +C, "
+    "the usual database setting on btrfs; fdatasync semantics unchanged, WAL frames keep their CRC32C); on the fdatasync tier a "
+    "group holding only 2PC secondary COMMITs (decided durably at the primary participant) waits up to 1 ms to share the next "
+    "fdatasync instead of paying its own, and its replies stay held until that fdatasync (strict fdatasync-before-ack kept); a "
+    "request on a client session that still owes pipelined COMMIT replies is written at once instead of after draining them; "
+    "CDC_SINCE, BJOIN, CJOIN and SIDX opcodes added (not on the measured paths)\",\n"
     "    \"host_cpus\": " cpus ",\n    \"host_load_avg_1m_at_end\": " (load1) ",\n    \"results\": [\n" (jrows rs "") "\n    ]\n  }"))
 
 ;; Position of the last '}' of s at or before i (-1 when none).
 (def- last-brace ((s str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte s i) 125) i) (t (last-brace s (fx- i 1)))))
 
-;; Old results document with section stored under "wave_13_3" (replacing an earlier wave_13_3 section, keeping every
+;; Old results document with section stored under "wave_14_3" (replacing an earlier wave_14_3 section, keeping every
 ;; other section byte for byte); a missing or unparsable old document yields a document holding only the section.
 (def- merge-json ((old str) (section str)) -> str
-  (let* ((i (string-find old ",\n  \"wave_13_3\": " 0)) (j (if (fx>= i 0) i (last-brace old (fx- (len old) 1)))))
-    (if (fx< j 1) (cat "{\n  \"wave_13_3\": " section "\n}\n")
-      (cat (rtrim (sub old 0 j)) ",\n  \"wave_13_3\": " section "\n}\n"))))
+  (let* ((i (string-find old ",\n  \"wave_14_3\": " 0)) (j (if (fx>= i 0) i (last-brace old (fx- (len old) 1)))))
+    (if (fx< j 1) (cat "{\n  \"wave_14_3\": " section "\n}\n")
+      (cat (rtrim (sub old 0 j)) ",\n  \"wave_14_3\": " section "\n}\n"))))
 
 ;; s without trailing ASCII whitespace.
 (def- rtrim ((s str)) -> str
