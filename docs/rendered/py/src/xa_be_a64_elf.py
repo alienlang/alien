@@ -638,22 +638,8 @@ def xa_be_a64_peep_bwd_fuse2(ins, ins1, d_dead1, rest, flag_m, ft_fdead):
 def xa_be_a64_peep_bwd_fuse2_g2(ins, ins1, d_dead1, rest, flag_m, ft_fdead, op, op1, d):
     __xar_case_k = op
     if al_equal(__xar_case_k, sym("neg-r")):
-        s = nth(2, ins)
-        if (al_eq(op1, sym("csel")) and
-            (not al_equal(d, s)) and
-            (s < 31) and
-            (xa_be_a64_cc_code(nth(4, ins1)) < 14) and
-            (al_truthy(d_dead1) or al_equal(nth(1, ins1), d))):
-            dst = nth(1, ins1)
-            a = nth(2, ins1)
-            b = nth(3, ins1)
-            cc = nth(4, ins1)
-            if (al_equal(a, d) and al_equal(b, s)):
-                return [sym("csneg"), dst, s, s, xa_be_a64_invert_cc(cc)]
-            elif (al_equal(a, s) and al_equal(b, d)):
-                return [sym("csneg"), dst, s, s, cc]
-            else:
-                return None
+        if (al_eq(op1, sym("csel")) and (al_truthy(d_dead1) or al_equal(nth(1, ins1), d))):
+            return xa_be_a64_peep_fold_csel_op(ins, ins1)
         else:
             return None
     elif al_equal(__xar_case_k, sym("mvn-r")):
@@ -668,42 +654,20 @@ def xa_be_a64_peep_bwd_fuse2_g2(ins, ins1, d_dead1, rest, flag_m, ft_fdead, op, 
                 return [sym("bic-r"), dst, a, s]
             else:
                 return None
-        elif (al_eq(op1, sym("csel")) and
-            (not al_equal(d, s)) and
-            (s < 31) and
-            (xa_be_a64_cc_code(nth(4, ins1)) < 14) and
-            (al_truthy(d_dead1) or al_equal(nth(1, ins1), d))):
-            dst = nth(1, ins1)
-            a = nth(2, ins1)
-            b = nth(3, ins1)
-            cc = nth(4, ins1)
-            if (al_equal(a, d) and al_equal(b, s)):
-                return [sym("csinv"), dst, s, s, xa_be_a64_invert_cc(cc)]
-            elif (al_equal(a, s) and al_equal(b, d)):
-                return [sym("csinv"), dst, s, s, cc]
-            else:
-                return None
+        elif (al_eq(op1, sym("csel")) and (al_truthy(d_dead1) or al_equal(nth(1, ins1), d))):
+            return xa_be_a64_peep_fold_csel_op(ins, ins1)
         else:
             return None
     elif al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("sub-i")):
-        if (al_eq(op, sym("add-i")) and
-            al_equal(nth(3, ins), 1) and
-            al_eq(op1, sym("csel")) and
-            (not al_equal(d, nth(2, ins))) and
-            (nth(2, ins) < 31) and
-            (xa_be_a64_cc_code(nth(4, ins1)) < 14) and
-            (al_truthy(d_dead1) or al_equal(nth(1, ins1), d))):
-            dst = nth(1, ins1)
-            s = nth(2, ins)
-            a = nth(2, ins1)
-            b = nth(3, ins1)
-            cc = nth(4, ins1)
-            if (al_equal(a, d) and al_equal(b, s)):
-                return [sym("csinc"), dst, s, s, xa_be_a64_invert_cc(cc)]
-            elif (al_equal(a, s) and al_equal(b, d)):
-                return [sym("csinc"), dst, s, s, cc]
-            else:
-                return xa_be_a64_peep_bwd_fold_add_mem(ins, ins1, d_dead1)
+        cf = (
+            xa_be_a64_peep_fold_csel_op(ins, ins1)
+            if (al_eq(op, sym("add-i")) and
+                al_eq(op1, sym("csel")) and
+                (al_truthy(d_dead1) or al_equal(nth(1, ins1), d)))
+            else None
+        )
+        if (not (cf is None)):
+            return cf
         else:
             return xa_be_a64_peep_bwd_fold_add_mem(ins, ins1, d_dead1)
     elif al_equal(__xar_case_k, sym("add-r")) or al_equal(__xar_case_k, sym("add-r-lsl")):
@@ -789,7 +753,7 @@ def xa_be_a64_peep_bwd_fuse2_g2(ins, ins1, d_dead1, rest, flag_m, ft_fdead, op, 
         rn = nth(2, ins)
         if ((sk is None) or (not (rn < 31))):
             return None
-        elif (al_eq(head(sk), sym("lsr")) and
+        elif ((al_eq(head(sk), sym("lsr")) or al_eq(head(sk), sym("asr"))) and
             al_eq(op1, sym("and-bm")) and
             al_equal(nth(2, ins1), d) and
             al_equal(nth(3, ins1), 0) and

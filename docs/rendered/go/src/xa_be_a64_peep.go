@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -477,7 +477,7 @@ func xaBeA64PeepCsetNeutralP(ins any, r any) any {
 	switch __xar_case_k {
 	case alSym("movz"), alSym("movn"), alSym("movk"), alSym("adr-ldr-x"), alSym("adr-lbl"), alSym("adr-lbl-add"):
 		return (!(alEqual(nth(1, ins), r)))
-	case alSym("mov-rr"):
+	case alSym("mov-rr"), alSym("add-i"), alSym("sub-i"), alSym("neg-r"), alSym("mvn-r"):
 		return ((!(alEqual(nth(1, ins), r))) && (!(alEqual(nth(2, ins), r))))
 	default:
 		return nil
@@ -702,6 +702,254 @@ func xaBeA64PeepPost(ir any) any {
 	} else {
 		flagM := func() any { if alTruthy(brP) { return nth(1, xaBeA64PeepLabelInfo(ir, map[any]any{}, map[any]any{}, map[any]any{})) }; return nil }()
 		return xaBeA64PeepPostLoop(ir, flagM, nil)
+	}
+}
+
+// True when any integer operand in `args` equals `29` (x29) or `30` (x30), conservatively guarding leaf frame elision.
+// local
+func xaBeA64PeepArgsHasFpLrP(args any) any {
+	if (args == nil) {
+		return nil
+	} else if (alEqual(alHead(args), 29) || alEqual(alHead(args), 30)) {
+		return true
+	} else {
+		return xaBeA64PeepArgsHasFpLrP(alTail(args))
+	}
+}
+
+// True when `ins` reads or writes `x29`, `x30`, or `sp` (register `31` in SP-bearing operand positions), or is a call/indirect jump.
+// local
+func xaBeA64PeepLeafUnsafeP(ins any) any {
+	op := alHead(ins)
+	if alTruthy(func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("lbl"), alSym("b"), alSym("bcond"), alSym("bcond-far"), alSym("ret"), alSym("brk"), alSym("nop"), alSym("dmb-ish"):
+			return true
+		default:
+			return nil
+		}
+	}()) {
+		return nil
+	} else if alTruthy(func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("bl"), alSym("blr"), alSym("svc"), alSym("br"):
+			return true
+		default:
+			return nil
+		}
+	}()) {
+		return true
+	} else if alTruthy(xaBeA64ChkNegFpP(ins)) {
+		return true
+	} else if alTruthy(func() any {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("sub-i"), alSym("add-i"), alSym("sub-i12"), alSym("add-i12"):
+			return (alEqual(nth(1, ins), 31) || alEqual(nth(2, ins), 31))
+		case alSym("ldr-x"), alSym("ldur-x"), alSym("str-x"), alSym("stur-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("str-w"), alSym("stur-w"), alSym("ldr-h"), alSym("ldur-h"), alSym("str-h"), alSym("stur-h"), alSym("ldr-b"), alSym("ldur-b"), alSym("str-b"), alSym("stur-b"), alSym("ldr-d"), alSym("ldur-d"), alSym("str-d"), alSym("stur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("str-s"), alSym("stur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("str-q"), alSym("stur-q"):
+			return alEqual(nth(2, ins), 31)
+		case alSym("stp-off"), alSym("ldp-off"), alSym("stp-pre"), alSym("ldp-post"), alSym("stp-d-off"), alSym("ldp-d-off"), alSym("stp-q-off"), alSym("ldp-q-off"):
+			return alEqual(nth(3, ins), 31)
+		case alSym("mov-rr"):
+			return (alEqual(nth(1, ins), 31) || alEqual(nth(2, ins), 31))
+		default:
+			return nil
+		}
+	}()) {
+		return true
+	} else {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("movz"), alSym("movn"), alSym("movk"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("ubfm"), alSym("sbfm"), alSym("and-bm"), alSym("and-bm0"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("tst-bm"), alSym("tst-bm0"), alSym("ror-i32"), alSym("ror-i64"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("tbz"), alSym("tbnz"), alSym("ldr-x"), alSym("ldur-x"), alSym("str-x"), alSym("stur-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("str-w"), alSym("stur-w"), alSym("ldr-h"), alSym("ldur-h"), alSym("str-h"), alSym("stur-h"), alSym("ldr-b"), alSym("ldur-b"), alSym("str-b"), alSym("stur-b"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
+			r1 := nth(1, ins)
+			r2 := func() any { if pairp(alTail(alTail(ins))) { return nth(2, ins) }; return nil }()
+			r3 := func() any { if pairp(alTail(alTail(alTail(ins)))) { return nth(3, ins) }; return nil }()
+			return alOr(
+				((!(alTruthy(func() any {
+						__xar_case_k_2 := op
+						switch __xar_case_k_2 {
+						case alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
+							return true
+						default:
+							return nil
+						}
+					}()))) &&
+					(alEqual(r1, 29) || alEqual(r1, 30))),
+				func() any {
+					return alOr(
+						((!(alTruthy(func() any {
+								__xar_case_k_2 := op
+								switch __xar_case_k_2 {
+								case alSym("movz"), alSym("movn"), alSym("movk"), alSym("tbz"), alSym("tbnz"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"):
+									return true
+								default:
+									return nil
+								}
+							}()))) &&
+							(alEqual(r2, 29) || alEqual(r2, 30))),
+						func() any {
+							return alAnd(
+								func() any {
+									__xar_case_k_2 := op
+									switch __xar_case_k_2 {
+									case alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
+										return true
+									default:
+										return nil
+									}
+								}(),
+								func() any {
+									return (alEqual(r3, 29) || alEqual(r3, 30))
+								},
+							)
+						},
+					)
+				},
+			)
+		case alSym("fmov-di"), alSym("v-movi0"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fcvt-ds"), alSym("fcvt-sd"):
+			return nil
+		case alSym("ldr-d"), alSym("ldur-d"), alSym("str-d"), alSym("stur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("str-s"), alSym("stur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("str-q"), alSym("stur-q"):
+			return (alEqual(nth(2, ins), 29) || alEqual(nth(2, ins), 30))
+		case alSym("fmov-dx"), alSym("fmov-sx"), alSym("scvtf-dx"):
+			return (alEqual(nth(2, ins), 29) || alEqual(nth(2, ins), 30))
+		case alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"):
+			return (alEqual(nth(1, ins), 29) || alEqual(nth(1, ins), 30))
+		default:
+			return xaBeA64PeepArgsHasFpLrP(alTail(ins))
+		}
+	}
+}
+
+// Scan `xs` for pure zero-call leaf frame elision: exactly one `stp x29,x30; mov x29,sp` prologue (with optional
+// empty 16B `sub sp,#16; stur xzr,[x29,#-8]`), matching `ldp x29,x30` epilogue(s), and zero calls or fp/lr/sp uses.
+// local
+func xaBeA64PureLeafScan(xs any, proCnt any) any {
+	if (xs == nil) {
+		return (proCnt == 1)
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		if (alEqual(ins, []any{alSym("stp-pre"), 29, 30, 31, -2}) &&
+			pairp(r1) &&
+			alEqual(alHead(r1), []any{alSym("mov-rr"), 29, 31})) {
+			if (proCnt == 0) {
+				r2 := alTail(r1)
+				if (pairp(r2) &&
+					alEqual(alHead(r2), []any{alSym("sub-i"), 31, 31, 16}) &&
+					pairp(alTail(r2)) &&
+					alEqual(alHead(alTail(r2)), []any{alSym("stur-x"), 31, 29, -8})) {
+					return xaBeA64PureLeafScan(alTail(alTail(r2)), 1)
+				} else {
+					return xaBeA64PureLeafScan(r2, 1)
+				}
+			} else {
+				return nil
+			}
+		} else if (alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
+			pairp(r1) &&
+			alEqual(alHead(r1), []any{alSym("ldp-post"), 29, 30, 31, 2})) {
+			if (proCnt == 1) {
+				return xaBeA64PureLeafScan(alTail(r1), proCnt)
+			} else {
+				return nil
+			}
+		} else if alEqual(ins, []any{alSym("ldp-post"), 29, 30, 31, 2}) {
+			if (proCnt == 1) {
+				return xaBeA64PureLeafScan(r1, proCnt)
+			} else {
+				return nil
+			}
+		} else if alTruthy(xaBeA64PeepLeafUnsafeP(ins)) {
+			return nil
+		} else {
+			return xaBeA64PureLeafScan(r1, proCnt)
+		}
+	}
+}
+
+// Strip the validated pure zero-call leaf frame (`stp-pre`/`mov-rr 29 31`/optional empty 16B slot and `ldp-post`).
+// local
+func xaBeA64PureLeafStrip(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		if (alEqual(ins, []any{alSym("stp-pre"), 29, 30, 31, -2}) &&
+			pairp(r1) &&
+			alEqual(alHead(r1), []any{alSym("mov-rr"), 29, 31})) {
+			r2 := alTail(r1)
+			if (pairp(r2) &&
+				alEqual(alHead(r2), []any{alSym("sub-i"), 31, 31, 16}) &&
+				pairp(alTail(r2)) &&
+				alEqual(alHead(alTail(r2)), []any{alSym("stur-x"), 31, 29, -8})) {
+				return xaBeA64PureLeafStrip(alTail(alTail(r2)), acc)
+			} else {
+				return xaBeA64PureLeafStrip(r2, acc)
+			}
+		} else if (alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
+			pairp(r1) &&
+			alEqual(alHead(r1), []any{alSym("ldp-post"), 29, 30, 31, 2})) {
+			return xaBeA64PureLeafStrip(alTail(r1), acc)
+		} else if alEqual(ins, []any{alSym("ldp-post"), 29, 30, 31, 2}) {
+			return xaBeA64PureLeafStrip(r1, acc)
+		} else {
+			return xaBeA64PureLeafStrip(r1, alCons(ins, acc))
+		}
+	}
+}
+
+// Fold `(add-i d s 1)` / `(neg-r d s)` / `(mvn-r d s)` + `(csel dst a b cc)` into one `csinc`/`csneg`/`csinv`
+// (caller verifies `d == dst` or `d` is dead after `csel`). Returns the fused instruction or nil.
+func xaBeA64PeepFoldCselOp(ins any, ins1 any) any {
+	op := alHead(ins)
+	if (!(alEq(alHead(ins1), alSym("csel")) && (xaBeA64CcCode(nth(4, ins1)) < 14))) {
+		return nil
+	} else {
+		cop := func() any {
+			if (alEq(op, alSym("add-i")) && alEqual(nth(3, ins), 1)) {
+				return alSym("csinc")
+			} else if alEq(op, alSym("neg-r")) {
+				return alSym("csneg")
+			} else if alEq(op, alSym("mvn-r")) {
+				return alSym("csinv")
+			} else {
+				return nil
+			}
+		}()
+		if ((cop == nil) || (!(nth(2, ins) < 31))) {
+			return nil
+		} else {
+			d := nth(1, ins)
+			s := nth(2, ins)
+			dst := nth(1, ins1)
+			a := nth(2, ins1)
+			b := nth(3, ins1)
+			cc := nth(4, ins1)
+			if (alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
+				return []any{cop, dst, b, s, xaBeA64InvertCc(cc)}
+			} else if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
+				return []any{cop, dst, a, s, cc}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Elide unused `x29`/`x30` prologue/epilogue in pure zero-call `no-tc`+`noguard`+non-counted+non-fp-get leaves;
+// returns `ir` unchanged whenever any call, trap, or `x29`/`x30`/`sp` use exists (preserving all user backtraces).
+func xaBeA64ElidePureLeafFrame(ir any, noTcP any, noguardP any, countedP any, hasFp any) any {
+	if (alTruthy(noTcP) &&
+		alTruthy(noguardP) &&
+		(!alTruthy(countedP)) &&
+		(!alTruthy(hasFp)) &&
+		alTruthy(xaBeA64PureLeafScan(ir, 0))) {
+		return xaBeA64PureLeafStrip(ir, nil)
+	} else {
+		return ir
 	}
 }
 
@@ -934,7 +1182,116 @@ func xaBeA64PostPeepSelftest() any {
 			[]any{alSym("movz"), 2, 7, 0},
 			[]any{alSym("cmp-i"), 0, 0},
 		}) &&
-		alEqual(xaBeA64PeepPre([]any{[]any{alSym("cset"), 0, "mi"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("cmp-i"), 0, 0}}), []any{[]any{alSym("cset"), 0, "mi"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("cmp-i"), 0, 0}}))
+		alEqual(xaBeA64PeepPre([]any{[]any{alSym("cset"), 0, "mi"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("cmp-i"), 0, 0}}), []any{[]any{alSym("cset"), 0, "mi"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("cmp-i"), 0, 0}}) &&
+		alEqual(xaBeA64PeepPre(
+			[]any{
+				[]any{alSym("cset"), 0, "eq"},
+				[]any{alSym("add-i"), 2, 1, 1},
+				[]any{alSym("cmp-i"), 0, 0},
+				[]any{alSym("csel"), 0, 2, 1, "ne"},
+			},
+		), []any{
+			[]any{alSym("add-i"), 2, 1, 1},
+			[]any{alSym("cset"), 0, "eq"},
+			[]any{alSym("cmp-i"), 0, 0},
+			[]any{alSym("csel"), 0, 2, 1, "ne"},
+		}) &&
+		alEqual(xaBeA64PeepPre(
+			[]any{
+				[]any{alSym("cset"), 0, "eq"},
+				[]any{alSym("neg-r"), 2, 1},
+				[]any{alSym("cmp-i"), 0, 0},
+				[]any{alSym("csel"), 0, 2, 1, "ne"},
+			},
+		), []any{
+			[]any{alSym("neg-r"), 2, 1},
+			[]any{alSym("cset"), 0, "eq"},
+			[]any{alSym("cmp-i"), 0, 0},
+			[]any{alSym("csel"), 0, 2, 1, "ne"},
+		}) &&
+		alEqual(xaBeA64ElidePureLeafFrame(
+			[]any{
+				[]any{alSym("lbl"), "f"},
+				[]any{alSym("stp-pre"), 29, 30, 31, -2},
+				[]any{alSym("mov-rr"), 29, 31},
+				[]any{alSym("sub-i"), 31, 31, 16},
+				[]any{alSym("stur-x"), 31, 29, -8},
+				[]any{alSym("add-i"), 0, 0, 1},
+				[]any{alSym("mov-rr"), 31, 29},
+				[]any{alSym("ldp-post"), 29, 30, 31, 2},
+				[]any{alSym("ret")},
+			},
+			true,
+			true,
+			nil,
+			nil,
+		), []any{[]any{alSym("lbl"), "f"}, []any{alSym("add-i"), 0, 0, 1}, []any{alSym("ret")}}) &&
+		alEqual(xaBeA64ElidePureLeafFrame(
+			[]any{
+				[]any{alSym("lbl"), "f"},
+				[]any{alSym("stp-pre"), 29, 30, 31, -2},
+				[]any{alSym("mov-rr"), 29, 31},
+				[]any{alSym("bl"), "g"},
+				[]any{alSym("ldp-post"), 29, 30, 31, 2},
+				[]any{alSym("ret")},
+			},
+			true,
+			true,
+			nil,
+			nil,
+		), []any{
+			[]any{alSym("lbl"), "f"},
+			[]any{alSym("stp-pre"), 29, 30, 31, -2},
+			[]any{alSym("mov-rr"), 29, 31},
+			[]any{alSym("bl"), "g"},
+			[]any{alSym("ldp-post"), 29, 30, 31, 2},
+			[]any{alSym("ret")},
+		}) &&
+		alEqual(xaBeA64ElidePureLeafFrame(
+			[]any{
+				[]any{alSym("lbl"), "f"},
+				[]any{alSym("stp-pre"), 29, 30, 31, -2},
+				[]any{alSym("mov-rr"), 29, 31},
+				[]any{alSym("add-i"), 0, 0, 1},
+				[]any{alSym("ldp-post"), 29, 30, 31, 2},
+				[]any{alSym("ret")},
+			},
+			nil,
+			true,
+			nil,
+			nil,
+		), []any{
+			[]any{alSym("lbl"), "f"},
+			[]any{alSym("stp-pre"), 29, 30, 31, -2},
+			[]any{alSym("mov-rr"), 29, 31},
+			[]any{alSym("add-i"), 0, 0, 1},
+			[]any{alSym("ldp-post"), 29, 30, 31, 2},
+			[]any{alSym("ret")},
+		}) &&
+		alEqual(xaBeA64PeepPairLdst(
+			[]any{
+				[]any{alSym("ldur-x"), 1, 29, -16},
+				[]any{alSym("ldur-x"), 2, 29, -8},
+				[]any{alSym("ret")},
+			},
+			nil,
+		), []any{[]any{alSym("ldp-off"), 1, 2, 29, -2}, []any{alSym("ret")}}) &&
+		alEqual(xaBeA64PeepPairLdst(
+			[]any{[]any{alSym("str-d"), 0, 31, 16}, []any{alSym("str-d"), 1, 31, 24}, []any{alSym("ret")}},
+			nil,
+		), []any{[]any{alSym("stp-d-off"), 0, 1, 31, 2}, []any{alSym("ret")}}) &&
+		alEqual(xaBeA64PeepPairLdst(
+			[]any{[]any{alSym("ldr-x"), 0, 0, 0}, []any{alSym("ldr-x"), 1, 0, 8}, []any{alSym("ret")}},
+			nil,
+		), []any{[]any{alSym("ldr-x"), 0, 0, 0}, []any{alSym("ldr-x"), 1, 0, 8}, []any{alSym("ret")}}) &&
+		alEqual(xaBeA64PeepPairLdst(
+			[]any{[]any{alSym("ldr-x"), 1, 0, 0}, []any{alSym("ldr-x"), 1, 0, 8}, []any{alSym("ret")}},
+			nil,
+		), []any{[]any{alSym("ldr-x"), 1, 0, 0}, []any{alSym("ldr-x"), 1, 0, 8}, []any{alSym("ret")}}) &&
+		alEqual(xaBeA64PeepPairLdst(
+			[]any{[]any{alSym("ldr-x"), 1, 0, 512}, []any{alSym("ldr-x"), 2, 0, 520}, []any{alSym("ret")}},
+			nil,
+		), []any{[]any{alSym("ldr-x"), 1, 0, 512}, []any{alSym("ldr-x"), 2, 0, 520}, []any{alSym("ret")}}))
 }
 
 // Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.
