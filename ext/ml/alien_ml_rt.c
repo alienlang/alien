@@ -358,17 +358,28 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     /* CR1-W3 begin */
     bool from_arena = false;
     /* CR1-W3 end */
+    bool from_ext_out = false;
 
     if (st->is_cuda) {
-        if (!rt_cuda_alloc_dev(st, alloc_bytes, &dev_ptr, &alloc_bytes)) {
-            snprintf(errbuf, errsz, "cuda device allocation failed");
-            return -1;
+        bool odd_half = (dt == DT_BF16 || dt == DT_F16) && ((numel & 1) != 0);
+        if (st->dlpack_out_target_armed && nbytes > 0 && !odd_half &&
+            dt == st->dlpack_out_target_dtype && nbytes == st->dlpack_out_target_bytes) {
+            dev_ptr = st->dlpack_out_target_ptr;
+            alloc_bytes = 0;
+            st->dlpack_out_target_armed = false;
+            from_ext_out = true;
+        } else {
+            st->dlpack_out_target_armed = false;
+            if (!rt_cuda_alloc_dev(st, alloc_bytes, &dev_ptr, &alloc_bytes)) {
+                snprintf(errbuf, errsz, "cuda device allocation failed");
+                return -1;
+            }
         }
         /* Zero the trailing 2-byte pad of odd-numel bf16/f16 slots so that
          * downstream fused kernels reading packed u32 words never touch
          * uninitialized bytes in the last word.  alloc_bytes is always
          * rounded to >= 256 by rt_cuda_align_alloc, so nbytes + 2 fits. */
-        if ((dt == DT_BF16 || dt == DT_F16) && (numel & 1) && nbytes > 0) {
+        if (!from_ext_out && odd_half && nbytes > 0) {
             CUresult mr = st->cu.cuMemsetD8Async(
                 dev_ptr + (CUdeviceptr)nbytes, 0, 2, st->cu.stream);
             if (mr != CUDA_SUCCESS) {
@@ -427,7 +438,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->last_use_epoch = st->is_cuda ? (st->comp_epoch ? st->comp_epoch : 1u) : 0u;
     s->is_metal = metal_h != 0;
     s->metal_handle = metal_h;
-    s->is_external = false;
+    s->is_external = from_ext_out;
     s->ext_free_fn = NULL;
     s->ext_free_ctx = NULL;
     st->active_handles++;
