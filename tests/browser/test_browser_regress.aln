@@ -1,7 +1,9 @@
 ;;; tests/browser/test_browser_regress.aln -- Regression guards for AlienBrowser V2 cascade, compositor, session, JS
 ;;; number and decode-budget bugs: CSS selector lists with nested commas, quoted `;`/`}` in declarations, lexicographic
 ;;; specificity, a linear cascade, O(visible rows) rounded rects, link-click history, NaN/Infinity/huge JS numbers,
-;;; `finally` after a throwing `catch`, and the max_image_bytes / max_font_bytes input caps.
+;;; `finally` after a throwing `catch`, and the max_image_bytes / max_font_bytes input caps. Groups 6-10 cover the R71
+;;; review: CSS URL mediation through strings and escapes, comment/block/escape scanner agreement, the exact IEEE-754
+;;; `%`, saturating Q4 paint geometry, and same-URL loads as history replaces.
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin /tmp/treg && /tmp/treg --call main
 
 (import result :as res)
@@ -14,6 +16,7 @@
 (import exp.browser.session :as sess)
 (import exp.browser.css_parse :as css)
 (import exp.browser.js_vm :as js)
+(import exp.browser.js_compile :as jc)
 (import exp.browser.legacy_html :as lh)
 (import exp.browser.decode :as dec)
 
@@ -116,6 +119,12 @@
 (def px ((cv r/Canvas) (x i64) (y i64) (k i64)) -> i64
   (at (r/canvas-pixels cv) (+ (* (+ (* y (r/canvas-width cv)) x) 4) k)))
 
+;; Count of pixels with nonzero alpha among pixel indices [i, n) of cv, plus acc.
+(def painted ((cv r/Canvas) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (painted cv (+ i 1) n (if (= (at (r/canvas-pixels cv) (+ (* i 4) 3)) 0) acc (+ acc 1)))))
+
 ;; Group 2: compositor rounded rects cost O(visible rows), whatever the submitted geometry.
 (def test-paint ((p0 i64)) -> i64 !io
   (let* ((q4max 536870911)
@@ -128,14 +137,15 @@
          ;; with V3's per-row skip: minutes per frame either way).
          (p (check (and (match rr ((res/Ok _) t) ((res/Err _) nil)) (< ms 5000))
                    (cat "paint-rrect-envelope-radius-visible-rows (" (str ms) " ms)") p0))
-         ;; Geometry outside the Q4 envelope (a tab can submit any i64) is clamped instead of looping or wrapping.
+         ;; Geometry outside the Q4 envelope (a tab can submit any i64) is clamped instead of looping or wrapping. This
+         ;; rect spans x, y in [-2^60, -1) Q4, wholly above and left of the viewport, so it must paint nothing.
          (wild (pt/DFillRoundedRect (lay/make-rectq4 -1152921504606846976 -1152921504606846976 1152921504606846975
                                                      1152921504606846975)
                                     1152921504606846975 (red)))
          (t1 (sys-time-ns))
          (rw (paint (list wild) 32 32))
          (ms1 (/ (- (sys-time-ns) t1) 1000000))
-         (p (check (and (match rw ((res/Ok _) t) ((res/Err _) nil)) (< ms1 2000))
+         (p (check (and (match rw ((res/Ok cv) (= (painted cv 0 1024 0) 0)) ((res/Err _) nil)) (< ms1 2000))
                    (cat "paint-rrect-out-of-envelope-clamped (" (str ms1) " ms)") p))
          ;; Shape is unchanged: a 64x64 px rect with a 16 px radius leaves its corner pixel empty and fills its centre
          ;; and its edge midpoints, here partly offscreen above the viewport.
@@ -256,13 +266,221 @@
                    "decode-image-small-reaches-codec" p)))
     p))
 
+;; URLs the stylesheet parser reports for css-src (the single entry "ERR ..." when parsing fails).
+(def sheet-urls ((css-src str)) -> (list str)
+  (match (css/css-parse-stylesheet css-src 1280 nil (lim/browser-default-limits))
+    ((res/Err e) (list (cat "ERR " e)))
+    ((res/Ok s) (css/csssheet-urls-found s))))
+
+;; Group 6 (R71 HIGH-1): URL extraction reads strings, escapes and identifiers as whole tokens, so quoted text
+;; such as "url(" cannot hide the real url(...) after it from mediation, and escaped spellings are still URLs.
+(def test-r71-css-urls ((p0 i64)) -> i64 !io
+  (let* ((p (check (equal (sheet-urls "p { background: \"url(\", url(https://evil.example/exfil.png); }")
+                          (list "https://evil.example/exfil.png"))
+                   "r71-css-dq-url-text-keeps-real-url" p0))
+         (p (check (equal (sheet-urls "p { background: 'url(', url(https://evil.example/exfil.png); }")
+                          (list "https://evil.example/exfil.png"))
+                   "r71-css-sq-url-text-keeps-real-url" p))
+         (p (check (equal (sheet-urls "@font-face { font-family: \"url(\"; src: url(https://evil.example/f.ttf); }")
+                          (list "https://evil.example/f.ttf"))
+                   "r71-css-font-face-url-text-keeps-src" p))
+         ;; An escaped `)` stays inside the unquoted URL (as the block scanners read it); URLs are reported decoded.
+         (p (check (equal (sheet-urls "p { background: url(https://evil.example/a\\)b), url(https://evil.example/c.png); }")
+                          (list "https://evil.example/a)b" "https://evil.example/c.png"))
+                   "r71-css-escaped-paren-in-unquoted-url" p))
+         ;; CSS Syntax 3 decodes identifiers: `u\72l(` and `\75 RL(` are url tokens and `@\69mport` is `@import`.
+         (p (check (equal (sheet-urls "p { background: u\\72l(https://evil.example/e1.png), \\75 RL(https://evil.example/e2.png); }")
+                          (list "https://evil.example/e1.png" "https://evil.example/e2.png"))
+                   "r71-css-escaped-url-ident" p))
+         (p (check (equal (sheet-urls "@\\69mport \"https://evil.example/i.css\"; @import 'https://evil.example/j\\'k.css';")
+                          (list "https://evil.example/i.css" "https://evil.example/j'k.css"))
+                   "r71-css-escaped-import" p))
+         ;; `myurl(` is another function, and a quoted url( with no `)` no longer ends the scan early.
+         (p (check (equal (sheet-urls (cat "p { background: myurl(x), url(\"https://evil.example/q.png\"; color: red; } "
+                                           "h1 { background: url(https://evil.example/r.png); }"))
+                          (list "https://evil.example/q.png" "https://evil.example/r.png"))
+                   "r71-css-unclosed-quoted-url-keeps-scanning" p))
+         ;; image-set() (prefixed too) and src() take a URL as a plain string, which a browser fetches as well.
+         (p (check (equal (sheet-urls (cat "p { background-image: image-set(\"https://evil.example/is1.png\" 1x, "
+                                           "url(https://evil.example/is2.png) 2x), -WebKit-Image-Set('https://evil.example/is3.png' 1x); "
+                                           "mask: src(\"https://evil.example/is4.svg\"); content: \"https://t.example/not-a-url\"; }"))
+                          (list "https://evil.example/is1.png" "https://evil.example/is2.png" "https://evil.example/is3.png"
+                                "https://evil.example/is4.svg"))
+                   "r71-css-image-set-and-src-strings" p)))
+    p))
+
+;; Group 7 (R71 MED-1, LOW-2): comment stripping, block matching and string escapes agree with the other scanners.
+(def test-r71-css-blocks ((p0 i64)) -> i64 !io
+  (let* ((p (check (= (last-fg (page ".a\\\"b { /* } */ color: red; } h1 { color: green; }" "<h1>x</h1>")) (green))
+                   "r71-css-escaped-quote-comment-stripped" p0))
+         (p (check (= (last-fg (page "h1 { --x: a\\\"b; /* comment */ color: green; }" "<h1>x</h1>")) (green))
+                   "r71-css-escaped-quote-in-value-comment-stripped" p))
+         ;; A custom property may hold a {}-block: it neither closes the ruleset nor leaks its inner declarations.
+         (p (check (= (last-fg (page "p { --x: { a: 1 }; color: red; } h1 { color: green; }" "<h1>x</h1>")) (green))
+                   "r71-css-nested-braces-keep-next-rule" p))
+         (p (check (= (last-fg (page "h1 { color: green; --x: { a: 1; color: red; b: 2 }; }" "<h1>x</h1>")) (green))
+                   "r71-css-nested-brace-decls-stay-inside" p))
+         ;; Backslash + CRLF inside a string is one escaped newline (CSS Syntax 3), not the end of the string (parsed
+         ;; directly: the HTML tokenizer already folds CRLF to LF).
+         (crlf (css/css-parse-stylesheet (cat "p { content: \"a\\" (bytes-byte 13) (bytes-byte 10) "}\"; } "
+                                              "h1 { background: url(https://t.example/after.png); }")
+                                         1280 nil (lim/browser-default-limits)))
+         (p (check (match crlf
+                     ((res/Err _) nil)
+                     ((res/Ok s) (and (= (len (css/csssheet-rules s)) 2)
+                                      (equal (css/csssheet-urls-found s) (list "https://t.example/after.png")))))
+                   "r71-css-escaped-crlf-in-string" p))
+         ;; Inline style attributes are comment-stripped too.
+         (dp (css/css-parse-inline-decls "color: /* ; */ red; background: blue"))
+         (p (check (and (= (len (car dp)) 2) (equal (css/cssdecl-prop (car (car dp))) "color")
+                        (equal (css/cssdecl-val (car (car dp))) "red"))
+                   "r71-css-inline-decls-strip-comments" p))
+         (p (check (= (last-fg (page "" "<h1 style=\"color: /* ; */ #ff0000\">x</h1>")) (red))
+                   "r71-css-inline-style-comment-e2e" p))
+         ;; An @-rule prelude is scanned once, up to its own `{` or `;` (both were searched to the end of the sheet for
+         ;; every @-rule: 80 KB of `@a{}` took 2.5 s), and an @import cut off by the end of the sheet keeps its URL.
+         (at-css (cat (rep-str "@a{}" 50000 (strbuf-new 200000)) (rep-str "@b;" 50000 (strbuf-new 150000))
+                      "@import url(https://evil.example/eof.css)"))
+         (t0 (sys-time-ns))
+         (au (sheet-urls at-css))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (equal au (list "https://evil.example/eof.css")) (< ms 3000))
+                   (cat "r71-css-at-rules-linear-eof-import (" (str ms) " ms)") p)))
+    p))
+
+;; Result of running src in a fresh realm as an f64 bit pattern (-1 unless it is a number).
+(def js-run-bits ((src str)) -> int
+  (match (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err _) -1)
+    ((res/Ok pr) (match (car pr) ((js/JNum x) (f64->bits x)) (_ -1)))))
+
+;; Display string of realm variable k after running src via the bytecode fast path (fast? t) or the interpreter.
+(def js-var ((src str) (k str) (fast? bool)) -> str
+  (let ((r (if fast?
+             (jc/js-exec-fast src (js/js-realm-new (map)) (lim/browser-default-limits))
+             (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits)))))
+    (match r
+      ((res/Err e) (cat "ERR " e))
+      ((res/Ok pr) (let ((vs (js/jsrealm-vars (cdr pr)))) (if (has vs k) (js/js-val-to-str (get vs k)) "missing"))))))
+
+;; Group 8 (R71 MED-2): `%` is the exact IEEE-754 remainder (Node V8 results): |a % b| < |b| for every magnitude,
+;; NaN for x % 0 and for NaN or infinite dividends.
+(def test-r71-js-rem ((p0 i64)) -> i64 !io
+  (let* ((big (cat "1" (rep-str "0" 320 (strbuf-new 400))))
+         (h (cat "100000000000000000000" (rep-str " * 100000000000000000000" 14 (strbuf-new 400))))
+         (p (check (equal (js-run "100000000000000000 % 11;") "10") "r71-js-rem-1e17-mod-11" p0))
+         (p (check (equal (js-run "100000000000000000 % 3;") "1") "r71-js-rem-1e17-mod-3" p))
+         (p (check (equal (js-run "100000000000000000000 % 7;") "2") "r71-js-rem-1e20-mod-7" p))
+         (p (check (equal (js-run "1 % 0.1;") "0.09999999999999995") "r71-js-rem-1-mod-tenth" p))
+         (p (check (equal (js-run "100000000000000000000 % (3 / 10);") "0.04341541718860503") "r71-js-rem-1e20-mod-0.3" p))
+         (p (check (equal (js-run "(123456789123 / 1000) % (1 / 1000);") "0.000999993376923471") "r71-js-rem-milli" p))
+         ;; Quotients past 2^1024 used to overflow to Infinity and return the dividend unchanged.
+         (p (check (equal (js-run (cat h ";")) "1e+300") "r71-js-rem-1e300-operand" p))
+         (p (check (equal (js-run (cat h " % 0.1;")) "0.00011215964963492975") "r71-js-rem-1e300-mod-tenth" p))
+         (p (check (equal (js-run (cat h " * 100000000 % 0.1;")) "0.06093288384329992") "r71-js-rem-1e308-mod-tenth" p))
+         (p (check (equal (js-run (cat h " % (1 / 1048576 / 1048576 / 1048576 / 1048576);")) "0") "r71-js-rem-quotient-overflow" p))
+         (p (check (equal (js-run (cat "(" big " - " big ") % 0;")) "NaN") "r71-js-rem-nan-mod-zero" p))
+         (p (check (equal (js-run (cat big " % 0;")) "NaN") "r71-js-rem-infinity-mod-zero" p))
+         (p (check (equal (js-run "5 % 0;") "NaN") "r71-js-rem-finite-mod-zero" p))
+         (p (check (equal (js-run "(0 - 7.5) % 2;") "-1.5") "r71-js-rem-negative-fraction" p))
+         ;; The result keeps the dividend's sign bit, -0 included (bit pattern 2^63).
+         (p (check (equal (js-run-bits "(0 - 4) % 2;") 9223372036854775808) "r71-js-rem-negative-zero-bits" p))
+         (p (check (equal (js-run-bits "1 % 0.1;") 4591870180066957718) "r71-js-rem-bits-v8" p))
+         ;; The bytecode fast path (which never compiles `%`) and the interpreter agree.
+         (p (check (and (equal (js-var "let x = 100000000000000000 % 11;" "x" t) "10")
+                        (equal (js-var "let x = 100000000000000000 % 11;" "x" nil) "10")
+                        (equal (js-var "let y = 5 % 0;" "y" t) (js-var "let y = 5 % 0;" "y" nil)))
+                   "r71-js-rem-jbc-parity" p)))
+    p))
+
+;; One painted frame of cmds into a 32 x 32 canvas (nil when painting fails).
+(def paint32 ((cmds (list pt/DisplayCmd))) -> (? r/Canvas)
+  (match (paint cmds 32 32) ((res/Ok cv) cv) ((res/Err _) nil)))
+
+;; Group 9 (R71 MED-3): Q4 geometry near the 61-bit fixnum limits saturates instead of wrapping, so a huge radius
+;; stays round and rects, clips and strokes whose far edge overflows are still painted.
+(def test-r71-paint ((p0 i64)) -> i64 !io
+  (let* ((m 1152921504606846975)
+         (c1 (paint (list (pt/DFillRoundedRect (lay/make-rectq4 0 0 1024 1024) m (red))) 64 64))
+         (p (check (match c1 ((res/Err _) nil) ((res/Ok cv) (and (= (px cv 0 0 3) 0) (= (px cv 63 63 3) 0) (= (px cv 32 32 3) 255))))
+                   "r71-paint-rrect-max-radius-stays-round" p0))
+         ;; A rect from -2^58 to 2^58 Q4 covers the viewport through fill-rrect-buf!'s envelope clamp.
+         (c2 (paint32 (list (pt/DFillRoundedRect (lay/make-rectq4 -288230376151711744 -288230376151711744
+                                                                   576460752303423488 576460752303423488) m (red)))))
+         (p (check (and (not (null c2)) (= (painted c2 0 1024 0) 1024)) "r71-paint-rrect-covering-out-of-envelope" p))
+         ;; x + w past 2^60 used to wrap negative and cull visible rects (fill, rounded fill, clip) before painting.
+         (c3 (paint32 (list (pt/DFillRoundedRect (lay/make-rectq4 16 16 m m) 0 (red)))))
+         (p (check (and (not (null c3)) (= (px c3 5 5 3) 255) (= (px c3 0 0 3) 0)) "r71-paint-rrect-far-edge-saturates" p))
+         (c4 (paint32 (list (pt/DFillRect (lay/make-rectq4 16 16 m m) (red)))))
+         (p (check (and (not (null c4)) (= (px c4 31 31 3) 255) (= (px c4 0 5 3) 0)) "r71-paint-rect-far-edge-saturates" p))
+         (c5 (paint32 (list (pt/DPushClip (lay/make-rectq4 16 16 m m)) (pt/DFillRect (lay/make-rectq4 0 0 512 512) (red))
+                            (pt/DPopClip))))
+         (p (check (and (not (null c5)) (= (px c5 20 20 3) 255) (= (px c5 0 0 3) 0)) "r71-paint-clip-far-edge-saturates" p))
+         ;; A stroke width past 2^60 - 15 used to wrap to a 1 px outline; it now fills the whole rect.
+         (c6 (paint32 (list (pt/DStrokeRect (lay/make-rectq4 0 0 512 512) m (red)))))
+         (p (check (and (not (null c6)) (= (px c6 16 16 3) 255)) "r71-paint-stroke-width-saturates" p))
+         ;; Dirty-tile hashing sees the same saturated far edge (the bottom-right tile of a 512 x 512 frame changes).
+         (vp (lay/make-rectq4 0 0 8192 8192))
+         (th (pt/compositor-tile-hashes (pt/make-validatedframe "tab-0" 1 1 vp (list (pt/DFillRect (lay/make-rectq4 16 16 m m) (red))) nil)
+                                        512 512))
+         (t0 (pt/compositor-tile-hashes (pt/make-validatedframe "tab-0" 1 1 vp nil nil) 512 512))
+         (p (check (and (= (len th) 4) (not (= (at th 3) (at t0 3)))) "r71-paint-tile-hash-far-edge-saturates" p)))
+    p))
+
+;; Group 10 (R71 LOW-2): loading the current URL again is a replace (HTML "navigate" to the same URL), whether it
+;; follows a self-link click or a direct load, so Forward history survives both.
+(def test-r71-session ((p0 i64)) -> i64 !io
+  (let* ((apol (sv/audit-default-policy))
+         (doc-a "(aml 1 (head (title \"A\") (caps none)) (view (page (h1 \"A\") (link :to \"https://app.example/a\" \"Self\"))))")
+         (doc-b "(aml 1 (head (title \"B\") (caps none)) (view (page (h1 \"B\"))))")
+         (s0 (sess/session-new 640 400 236000767 apol)))
+    (match (sess/session-load-aml s0 "https://app.example/a" doc-a)
+      ((res/Err e) (check nil (cat "r71-session-load-a: " e) p0))
+      ((res/Ok sa)
+       (match (sess/session-load-aml sa "https://app.example/b" doc-b)
+         ((res/Err e) (check nil (cat "r71-session-load-b: " e) p0))
+         ((res/Ok sb)
+          (let ((bp (sess/session-go-back sb)))
+            (match (sess/session-load-aml (car bp) (cdr bp) doc-a)
+              ((res/Err e) (check nil (cat "r71-session-back-a: " e) p0))
+              ((res/Ok s3)
+               ;; A direct reload of the current page keeps Forward.
+               (match (sess/session-load-aml s3 "https://app.example/a" doc-a)
+                 ((res/Err e) (check nil (cat "r71-session-reload-a: " e) p0))
+                 ((res/Ok s4)
+                  (let ((p (check (equal (sess/browsersession-hist-fwd s4) (list "https://app.example/b"))
+                                  "r71-session-direct-reload-keeps-forward" p0))
+                        (fr (sess/browsersession-frame s4)))
+                    (if (null fr)
+                      (check nil "r71-session-frame" p)
+                      (let ((hit (first-link (pt/validatedframe-hits fr))))
+                        (if (null hit)
+                          (check nil "r71-session-self-link-hit" p)
+                          (let* ((rc (pt/hitentry-rect hit))
+                                 (cx (/ (+ (lay/rectq4-x rc) (/ (lay/rectq4-w rc) 2)) 16))
+                                 (cy (/ (+ (lay/rectq4-y rc) (/ (lay/rectq4-h rc) 2)) 16)))
+                            (match (sess/session-click s4 cx cy)
+                              ((res/Err e) (check nil (cat "r71-session-self-click: " e) p))
+                              ((res/Ok sc)
+                               (match (sess/session-load-aml sc (sess/browsersession-last-nav-url sc) doc-a)
+                                 ((res/Err e) (check nil (cat "r71-session-self-load: " e) p))
+                                 ((res/Ok s5)
+                                  (check (and (equal (sess/browsersession-hist-fwd s5) (list "https://app.example/b"))
+                                              (equal (sess/browsersession-hist-back s5) nil))
+                                         "r71-session-self-link-keeps-forward" p)))))))))))))))))))))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-css 0))
          (p2 (test-paint p1))
          (p3 (test-session p2))
          (p4 (test-js p3))
-         (p5 (test-decode p4)))
-    (if (< p5 0)
+         (p5 (test-decode p4))
+         (p6 (test-r71-css-urls p5))
+         (p7 (test-r71-css-blocks p6))
+         (p8 (test-r71-js-rem p7))
+         (p9 (test-r71-paint p8))
+         (p10 (test-r71-session p9)))
+    (if (< p10 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p5) "/" (str p5) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p10) "/" (str p10) " regression checks PASSED\n")) 0))))
