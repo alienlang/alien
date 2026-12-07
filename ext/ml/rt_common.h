@@ -280,12 +280,19 @@ static RtSigbusChain *g_rt_sigbus_chains = NULL;
 static _Atomic bool g_rt_sigbus_installed = false;
 static pthread_mutex_t g_rt_sigbus_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Marks file-scope state a translation unit may include without referencing (standalone header builds). */
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_MAYBE_UNUSED __attribute__((unused))
+#else
+#define RT_MAYBE_UNUSED
+#endif
+
 /* Owner tag of the process-wide registries (ANN indexes, dynamic embedding tables, columnar readers and
  * process groups): the in-process FFI context whose call runs on this thread, NULL in the daemon (one
  * session per process). Entries record the creating owner; lookups from any other context miss, and a
  * context's destroy releases exactly the entries it owns, so no context can reach, free or outlive into
  * another context's registry state. */
-static _Thread_local const void *g_rt_reg_owner = NULL;
+RT_MAYBE_UNUSED static _Thread_local const void *g_rt_reg_owner = NULL;
 
 /* True for the kernel's synchronous SIGBUS memory faults, which the faulting access raises again when it
  * re-executes; false for a signal sent by kill, raise or sigqueue and for asynchronous reports such as a
@@ -1205,12 +1212,6 @@ static inline bool rt_parse_dtype(const char *s, RtDtype *out) {
     if (strcmp(s, "u8") == 0) { *out = DT_U8; return true; }
     return false;
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-#define RT_MAYBE_UNUSED __attribute__((unused))
-#else
-#define RT_MAYBE_UNUSED
-#endif
 
 /* Hook registered by rt_nccl_p2p.h when per-PG NCCL comm streams are active; NULL in standalone
  * rt_common.h builds so -Werror never sees an undefined static forward declaration. */
