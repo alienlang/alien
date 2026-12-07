@@ -1,0 +1,355 @@
+;;; Steady pressurized hydraulics in SI units. Flows are positive from tail to tip.
+(module exp.hydro_pipe
+  (import result :as r)
+  (import exp.ml.math_pure :as m)
+  (export HydroLimits hydro-limits hydro-default-limits hydro-budget hydro-count
+    HydroPipe hydro-pipe hydro-colebrook hydro-pipe-headloss
+    HydroNetwork hydronetwork-heads hydronetwork-flows hydronetwork-continuity hydronetwork-energy
+    hydro-gga-solve)
+
+  ;; Bound the largest packed buffer, entity count and iteration count, respectively.
+  (struct HydroLimits (lanes int) (items int) (iterations int))
+
+  ;; The coefficients are model-specific. A check valve restricts this link to forward flow.
+  (struct HydroPipe (tail int) (tip int) (kind sym) (a f64) (b f64) (c f64) (check bool))
+
+  ;; Head and flow lanes preserve input order, with independent maximum residuals in SI units.
+  (struct HydroNetwork (heads f64-vec) (flows f64-vec) (continuity f64) (energy f64))
+
+  ;; Keeps the current solution separate from the Newton workspace.
+  (struct State (heads f64-vec) (flows f64-vec))
+
+  ;; Network data already certified at the public boundary.
+  (struct Problem (links (vec HydroPipe)) (demands f64-vec) (fixed i32-vec) (nu f64) (tol f64))
+
+  ;; Reifies a value only after its runtime representation has been checked.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Accept only the fixnum subset of exact integers and enforce the runtime lane ceiling.
+  (def (hydro-count a) ((x a)) -> i64
+    (if (fixnump x)
+      (let (((n i64) (narrow x))) (if (and (fx> n 0) (fx<= n 33554432)) n 0)) 0))
+
+  ;; Custom policies cannot override Alien's own array bounds.
+  (def hydro-limits ((lanes int) (items int) (iterations int)) -> (r/Result HydroLimits str)
+    (if (and (fx> (hydro-count lanes) 0) (fx> (hydro-count items) 0) (fx> (hydro-count iterations) 0))
+      (r/Ok (make-hydrolimits lanes items iterations)) (r/Err "hydro: invalid limits")))
+
+  ;; Defaults allow moderate dense junction systems and larger linear columns or observation sets.
+  (def hydro-default-limits () -> HydroLimits (make-hydrolimits 1048576 65536 200))
+
+  ;; Validate the tag, arity and every field before returning native limits; zero means invalid.
+  (def (hydro-budget a) ((x a)) -> (values i64 i64 i64)
+    (if (and (vecp x) (hydrolimits-p x))
+      (let* (((xs (vec a)) (narrow x)) (l (hydro-count (at xs 1))) (n (hydro-count (at xs 2))) (k (hydro-count (at xs 3))))
+        (if (and (fx> l 0) (fx> n 0) (fx> k 0)) (values l n k) (values 0 0 0)))
+      (values 0 0 0)))
+
+  ;; Ordered finiteness check, also excluding signaling arithmetic results.
+  (defmacro fin (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Magnitude without generic numeric dispatch.
+  (defmacro abs (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; Tests physical coefficient constraints for each supported resistance law.
+  (def- coefficients? ((kind sym) (a f64) (b f64) (c f64)) -> bool
+    (and (fin a) (fin b) (fin c)
+      (case kind
+        ((darcy) (and (f64> a 0.0) (f64> b 0.0) (not (f64< c 0.0)) (not (f64> c (f64* 0.05 b)))))
+        ((hazen) (and (f64> a 0.0) (f64> b 0.0) (f64> c 0.0)))
+        ((pump) (and (not (f64< a 0.0)) (f64> b 0.0) (f64= c 0.0)))
+        (else nil))))
+
+  ;; Zero-based endpoints; (a,b,c) = (length, diameter, roughness or C), or (shutoff head, curvature, 0).
+  (def hydro-pipe ((tail int) (tip int) (kind sym) (a f64) (b f64) (c f64) (check bool)) -> (r/Result HydroPipe str)
+    (if (and (fixnump tail) (fixnump tip) (fx>= tail 0) (fx< tail 33554432)
+          (fx>= tip 0) (fx< tip 33554432) (not (fx= tail tip)) (coefficients? kind a b c))
+      (r/Ok (make-hydropipe tail tip kind a b c check)) (r/Err "hydro: invalid pipe")))
+
+  ;; Check physical field types before generated accessors can encounter a forged record.
+  (def- (pipe? a) ((p a) (n i64)) -> bool
+    (if (and (vecp p) (hydropipe-p p))
+      (let* (((v (vec a)) (narrow p)) (i (at v 1)) (j (at v 2)) (k (at v 3))
+             (x (at v 4)) (y (at v 5)) (z (at v 6)) (cv (at v 7)))
+        (and (fixnump i) (fixnump j) (fx>= i 0) (fx< i n) (fx>= j 0) (fx< j n) (not (fx= i j))
+          (symbolp k) (f64p x) (f64p y) (f64p z) (or (eq cv t) (null cv))
+          (coefficients? (narrow k) (narrow x) (narrow y) (narrow z)))) nil))
+
+  ;; Newton solve for x = 1/sqrt(f); the positive root is safely bracketed by the practical regime.
+  (def- colebrook-x ((a f64) (b f64) (x f64) (k i64)) -> f64
+    (let* ((z (f64+ a (f64* b x))) (g (f64+ x (f64* 0.8685889638065036 (m/log z))))
+           (xn (f64- x (f64/ g (f64+ 1.0 (f64* 0.8685889638065036 (f64/ b z)))))))
+      (if (or (fx= k 0) (f64= xn x) (f64< (abs g) 1.0e-15)) x (colebrook-x a b xn (fx- k 1)))))
+
+  ;; Friction and Re times its derivative, avoiding small derivatives rounded to zero at high Re.
+  (def- turbulent ((re f64) (rough f64)) -> (values f64 f64)
+    (let* ((a (f64/ rough 3.7)) (b (f64/ 2.51 re)) (x (colebrook-x a b 7.0 16))
+           (f (f64/ 1.0 (f64* x x))) (z (f64* 0.8685889638065036 (f64/ b (f64+ a (f64* b x))))))
+      (values f (f64* (f64* -2.0 f) (f64/ z (f64+ 1.0 z))))))
+
+  ;; Smoothstep between laminar and turbulent factors; both endpoint derivatives agree.
+  (def- friction ((re f64) (rough f64)) -> (values f64 f64)
+    (if (f64< re 2000.0)
+      (let ((f (f64/ 64.0 re))) (values f (f64- 0.0 f)))
+      (bind (f df) (turbulent re rough)
+        (if (not (f64< re 4000.0)) (values f df)
+          (let* ((l (f64/ 64.0 re)) (s (f64/ (f64- re 2000.0) 2000.0))
+                 (w (f64* (f64* s s) (f64- 3.0 (f64* 2.0 s))))
+                 (dw (f64* (f64* (f64* (f64/ re 2000.0) 6.0) s) (f64- 1.0 s))))
+            (values (f64+ l (f64* w (f64- f l)))
+              (f64+ (f64+ (f64* (f64* -1.0 l) (f64- 1.0 w)) (f64* w df)) (f64* dw (f64- f l)))))))))
+
+  ;; Compute the Darcy friction factor, including transition and the laminar 64/Re law.
+  (def hydro-colebrook ((re f64) (rough f64)) -> (r/Result f64 str)
+    (if (and (fin re) (fin rough) (f64> re 0.0) (not (f64< rough 0.0)) (not (f64> rough 0.05)))
+      (bind (f _) (friction re rough)
+        (if (and (fin f) (f64> f 0.0)) (r/Ok f) (r/Err "hydro: unrepresentable friction")))
+      (r/Err "hydro: invalid Reynolds number or relative roughness")))
+
+  ;; Darcy-Weisbach loss and its derivative; the laminar expression stays regular at Q=0.
+  (def- darcy ((l f64) (d f64) (e f64) (q f64) (a f64) (nu f64)) -> (values f64 f64)
+    (let* ((k (f64/ (f64* 1.2732395447351627 a) (f64* d nu))) (d2 (f64* d d)))
+      (if (f64< k 2000.0)
+        (let ((g (f64/ (f64* (f64* 4.154697621667461 nu) l) (f64* d2 d2)))) (values (f64* g q) g))
+        (bind (f df) (friction k (f64/ e d))
+          (let* ((c (f64/ (f64* 0.08265508294256471 l) (f64* (f64* d2 d2) d))) (g (f64* c a)))
+            (values (f64* (f64* g q) f) (f64* g (f64+ (f64* 2.0 f) df))))))))
+
+  ;; Unconstrained link law. Pumps extend monotonically for Newton trials outside forward flow.
+  (def- law ((p HydroPipe) (q f64) (nu f64)) -> (values f64 f64)
+    (let ((a (hydropipe-a p)) (b (hydropipe-b p)) (c (hydropipe-c p)) (v (abs q)))
+      (case (hydropipe-kind p)
+        ((darcy) (darcy a b c q v nu))
+        ((hazen) (let* ((k (f64/ (f64* 10.67 a) (f64* (m/pow c 1.852) (m/pow b 4.871))))
+                       (g (f64* k (m/pow v 0.852)))) (values (f64* g q) (f64* 1.852 g))))
+        (else (values (f64- (f64* (f64* b q) v) a) (f64* (f64* 2.0 b) v))))))
+
+  ;; Returns signed loss; a closed check valve has a head inequality, not a unique loss.
+  (def (hydro-pipe-headloss a) ((p a) (q f64) (nu f64)) -> (r/Result f64 str)
+    (if (and (pipe? p 33554432) (fin q) (fin nu) (f64> nu 0.0))
+      (let (((link HydroPipe) (narrow p)))
+        (if (and (hydropipe-check link) (f64< q 0.0)) (r/Err "hydro: reverse check-valve flow")
+          (bind (h g) (law link q nu)
+            (if (and (fin h) (fin g) (not (f64< g 0.0))) (r/Ok h) (r/Err "hydro: invalid headloss scale")))))
+      (r/Err "hydro: invalid headloss input")))
+
+  ;; Copy only certified links into the typed internal vector view.
+  (def- (links? a) ((p (vec a)) (n i64) (i i64)) -> bool
+    (or (fx= i (len p)) (and (pipe? (at p i) n) (links? p n (fx+ i 1)))))
+
+  ;; Check every numeric node lane and count the fixed heads without allocating a matrix.
+  (def- boundary-count ((d f64-vec) (h f64-vec) (fixed i32-vec) (i i64) (k i64)) -> i64
+    (if (fx= i (len d)) k
+      (let ((fi (i32-vec-ref fixed i)) (di (f64-vec-ref d i)) (hi (f64-vec-ref h i)))
+        (cond ((or (not (fin di)) (not (fin hi))) -1)
+              ((fx= fi 0) (boundary-count d h fixed (fx+ i 1) k))
+              ((and (fx= fi 1) (f64= di 0.0)) (boundary-count d h fixed (fx+ i 1) (fx+ k 1)))
+              (else -1)))))
+
+  ;; At cracking head, the open branch is a valid generalized slope and anchors a zero-flow junction.
+  (def- open? ((p HydroPipe) (q f64) (dh f64)) -> bool
+    (let ((crack (if (eq (hydropipe-kind p) 'pump) (f64- 0.0 (hydropipe-a p)) 0.0)))
+      (or (not (hydropipe-check p)) (f64> q 0.0) (f64> dh crack) (f64= dh crack))))
+
+  ;; A checked exact-integer index conversion; pipe? bounds both fields before entering the kernel.
+  (def- lane ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Update one Schur-system entry while retaining unique storage.
+  (def- plus ((a !f64-vec) (i i64) (x f64)) -> !f64-vec
+    (f64-vec-set a i (f64+ (f64-vec-ref a i) x)))
+
+  ;; Initialize the augmented head system. Fixed rows carry zero head corrections.
+  (def- rows ((a !f64-vec) (p Problem) (s i64) (i i64)) -> !f64-vec
+    (if (fx= i (len (problem-demands p))) a
+      (let ((row (fx* i s)))
+        (rows (if (fx= (i32-vec-ref (problem-fixed p) i) 1) (f64-vec-set a (fx+ row i) 1.0)
+                (f64-vec-set a (fx+ row (fx- s 1)) (f64- 0.0 (f64-vec-ref (problem-demands p) i))))
+          p s (fx+ i 1)))))
+
+  ;; Stamp the reduced Todini-Pilati system B inv(G) B^T and its continuity RHS.
+  (def- stamp ((a !f64-vec) (s i64) (i i64) (j i64) (free-i bool) (free-j bool) (w f64) (q f64)) -> !f64-vec
+    (let* ((ri (fx* i s)) (rj (fx* j s)) (rhs (fx- s 1))
+           ((b !f64-vec) (if free-i (plus (plus a (fx+ ri i) w) (fx+ ri rhs) (f64- 0.0 q)) a))
+           ((c !f64-vec) (if free-j (plus (plus b (fx+ rj j) w) (fx+ rj rhs) q) b)))
+      (if (and free-i free-j) (plus (plus c (fx+ ri j) (f64- 0.0 w)) (fx+ rj i) (f64- 0.0 w)) c)))
+
+  ;; Avoid singular linearization at zero for superlinear pipes (does not alter the constitutive law).
+  (def- inv-slope ((g f64)) -> f64
+    (if (and (fin g) (not (f64< g 0.0))) (f64/ 1.0 (if (f64< g 1e-10) 1e-10 g)) (f64/ 0.0 0.0)))
+
+  ;; Store link inverse slopes and q - residual/slope after the augmented matrix.
+  (def- assemble ((p Problem) (x State) (a !f64-vec) (s i64) (off i64) (k i64)) -> !f64-vec
+    (if (fx= k (len (problem-links p))) a
+      (let* ((edge (at (problem-links p) k)) (i (lane (hydropipe-tail edge))) (j (lane (hydropipe-tip edge)))
+             (q (f64-vec-ref (state-flows x) k)) (dh (f64- (f64-vec-ref (state-heads x) i) (f64-vec-ref (state-heads x) j))))
+        (bind (h g) (law edge q (problem-nu p))
+          (let* ((active (open? edge q dh)) (w (if active (inv-slope g) 0.0))
+                 (z (if active (f64- q (f64* w (f64- h dh))) 0.0))
+                 (fi (fx= (i32-vec-ref (problem-fixed p) i) 0)) (fj (fx= (i32-vec-ref (problem-fixed p) j) 0))
+                 ((b !f64-vec) (stamp a s i j fi fj w z)))
+            (assemble p x (f64-vec-set (f64-vec-set b off w) (fx+ off 1) z) s (fx+ off 2) (fx+ k 1)))))))
+
+  ;; One triangular row update of the Schur complement, including the RHS.
+  (def- subtract-row ((a !f64-vec) (i i64) (j i64) (left i64) (f f64)) -> !f64-vec
+    (if (fx= left 0) a
+      (let ((v (f64- (f64-vec-ref a i) (f64* f (f64-vec-ref a j)))))
+        (subtract-row (f64-vec-set a i v) (fx+ i 1) (fx+ j 1) (fx- left 1) f))))
+
+  ;; Advance a positive Laplacian pivot through the lower block.
+  (def- eliminate ((a !f64-vec) (s i64) (r i64) (k i64) (src i64) (p f64)) -> !f64-vec
+    (if (fx= r (fx- s 1)) a
+      (let* ((off (fx+ (fx* r s) k)) (f (f64/ (f64-vec-ref a off) p)))
+        (eliminate (if (f64= f 0.0) a (subtract-row a (fx+ off 1) src (fx- (fx- s k) 1) f))
+          s (fx+ r 1) k src p))))
+
+  ;; The grounded active graph yields a positive definite head matrix. Reject unusable pivots.
+  (def- factor ((a !f64-vec) (s i64) (k i64)) -> (r/Result f64-vec str)
+    (if (fx= k (fx- s 1)) (r/Ok a)
+      (let* ((off (fx+ (fx* k s) k)) (p (f64-vec-ref a off)))
+        (if (and (fin p) (f64> p 0.0)) (factor (eliminate a s (fx+ k 1) k (fx+ off 1) p) s (fx+ k 1))
+          (r/Err "hydro: singular or nonfinite head system")))))
+
+  ;; Accumulate the back-substitution row in fixed order.
+  (def- back-dot ((a f64-vec) (x &f64-vec) (off i64) (j i64) (n i64) (v f64)) -> f64
+    (if (fx= j n) v (back-dot a x off (fx+ j 1) n (f64- v (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j))))))
+
+  ;; Solve for head corrections using the triangular factor.
+  (def- back ((a f64-vec) (x !f64-vec) (s i64) (i i64)) -> f64-vec
+    (if (fx< i 0) x
+      (let* ((n (fx- s 1)) (off (fx* i s)) (v (back-dot a x off (fx+ i 1) n (f64-vec-ref a (fx+ off n)))))
+        (back a (f64-vec-set x i (f64/ v (f64-vec-ref a (fx+ off i)))) s (fx- i 1)))))
+
+  ;; Prevent a disconnected component from passing on residual alone, even with zero demands.
+  (def- representative ((v &i32-vec) (i i64)) -> i64
+    (let ((j (i32-vec-ref v i))) (if (fx= i j) i (representative v j))))
+
+  ;; Start every node as its own root, with reservoirs joined to the virtual datum.
+  (def- roots ((v !i32-vec) (fixed i32-vec) (n i64) (i i64)) -> !i32-vec
+    (if (fx= i n) (i32-vec-set v n n)
+      (roots (i32-vec-set v i (if (fx= (i32-vec-ref fixed i) 1) n i)) fixed n (fx+ i 1))))
+
+  ;; Certify that every free node reaches the virtual reservoir root.
+  (def- grounded-nodes? ((v &i32-vec) (n i64) (root i64) (i i64)) -> bool
+    (or (fx= i n) (and (fx= (representative v i) root) (grounded-nodes? v n root (fx+ i 1)))))
+
+  ;; Build the connectivity certificate including check-valve closure.
+  (def- connected? ((p Problem) (v !i32-vec) (wq &f64-vec) (n i64) (off i64) (k i64)) -> bool
+    (cond
+      ((fx= k (len (problem-links p)))
+       (grounded-nodes? v n (representative v n) 0))
+      ((f64= (f64-vec-ref wq off) 0.0)
+       (connected? p v wq n (fx+ off 2) (fx+ k 1)))
+      (t
+       (let* ((edge (at (problem-links p) k)) (i (representative v (lane (hydropipe-tail edge))))
+              (j (representative v (lane (hydropipe-tip edge)))))
+         (connected? p (if (fx= i j) v (if (fx< i j) (i32-vec-set v i j) (i32-vec-set v j i))) wq n (fx+ off 2) (fx+ k 1))))))
+
+  ;; Add a damped correction without changing fixed head bit patterns.
+  (def- update-heads ((p Problem) (x f64-vec) (dh f64-vec) (a f64) (out !f64-vec) (k i64)) -> f64-vec
+    (if (fx= k (len x)) out
+      (let* ((h (f64-vec-ref x k)) (v (if (fx= (i32-vec-ref (problem-fixed p) k) 1) h
+                                       (f64+ h (f64* a (f64-vec-ref dh k))))))
+        (update-heads p x dh a (f64-vec-set out k v) (fx+ k 1)))))
+
+  ;; Recover link updates and project closed valves onto nonnegative flow.
+  (def- update-flows ((p Problem) (x f64-vec) (dh f64-vec) (wq f64-vec) (a f64) (out !f64-vec) (k i64)) -> f64-vec
+    (if (fx= k (len x)) out
+      (let* ((edge (at (problem-links p) k)) (i (lane (hydropipe-tail edge))) (j (lane (hydropipe-tip edge)))
+             (n (len dh)) (off (fx+ (fx* n (fx+ n 1)) (fx* k 2))) (old (f64-vec-ref x k))
+             (fresh (f64+ (f64-vec-ref wq (fx+ off 1))
+                      (f64* (f64-vec-ref wq off) (f64- (f64-vec-ref dh i) (f64-vec-ref dh j)))))
+             (q (f64+ old (f64* a (f64- fresh old)))))
+        (update-flows p x dh wq a (f64-vec-set out k (if (and (hydropipe-check edge) (f64< q 0.0)) 0.0 q)) (fx+ k 1)))))
+
+  ;; Compute nodal continuity and link energy from the nonlinear laws, not the linearized matrix.
+  (def- audit-links ((p Problem) (x State) (b !f64-vec) (k i64) (err f64)) -> (values f64-vec f64)
+    (if (fx= k (len (problem-links p))) (values b err)
+      (let* ((edge (at (problem-links p) k)) (i (lane (hydropipe-tail edge))) (j (lane (hydropipe-tip edge)))
+             (q (f64-vec-ref (state-flows x) k)) (dh (f64- (f64-vec-ref (state-heads x) i) (f64-vec-ref (state-heads x) j))))
+        (bind (h g) (law edge q (problem-nu p))
+          (let* ((e (f64- h dh)) (m (if (and (hydropipe-check edge) (f64= q 0.0) (f64> e 0.0)) 0.0 (abs e))))
+            (if (and (fin q) (fin m) (fin g) (not (f64< g 0.0)))
+              (audit-links p x (plus (plus b i q) j (f64- 0.0 q)) (fx+ k 1) (if (f64> m err) m err))
+              (values b (f64/ 1.0 0.0))))))))
+
+  ;; Only free nodes prescribe their net withdrawal; reservoir exchanges are unconstrained.
+  (def- audit-nodes ((p Problem) (q f64-vec) (i i64) (err f64)) -> f64
+    (cond
+      ((fx= i (len q)) err)
+      ((fx= 1 (i32-vec-ref (problem-fixed p) i))
+       (audit-nodes p q (fx+ i 1) err))
+      (t
+       (let ((v (abs (f64+ (f64-vec-ref q i) (f64-vec-ref (problem-demands p) i)))))
+         (if (not (fin v)) (f64/ 1.0 0.0) (audit-nodes p q (fx+ i 1) (if (f64> v err) v err)))))))
+
+  ;; Backtracking is evaluated against both physical residuals, including check-valve inequality.
+  (def- trial ((p Problem) (x State) (dh f64-vec) (wq f64-vec) (a f64) (merit f64) (left i64)) -> (r/Result State str)
+    (let* ((h (state-heads x)) (q (state-flows x))
+           (y (make-state (update-heads p h dh a (f64-vec-make (len h) 0.0) 0)
+                (update-flows p q dh wq a (f64-vec-make (len q) 0.0) 0))))
+      (bind (b e) (audit-links p y (f64-vec-make (len h) 0.0) 0 0.0)
+        (let ((k (audit-nodes p b 0 0.0)))
+          (cond ((f64< (f64+ k e) merit) (r/Ok y))
+                ((fx= left 0) (r/Err "hydro: Newton line search stalled"))
+                (else (trial p x dh wq (f64* a 0.5) merit (fx- left 1))))))))
+
+  ;; Solve the GGA Schur system, stopping only after checking the actual constitutive residuals.
+  (def- solve ((p Problem) (x State) (n i64) (left i64)) -> (r/Result HydroNetwork str)
+    (let ((s (fx+ n 1)))
+      (bind (q e) (audit-links p x (f64-vec-make n 0.0) 0 0.0)
+        (let ((k (audit-nodes p q 0 0.0)))
+          (cond ((not (and (fin k) (fin e))) (r/Err "hydro: nonfinite residual"))
+                (else
+                 (let* ((off (fx* n s)) (size (fx+ off (fx* 2 (len (problem-links p)))))
+                         ((a !f64-vec) (assemble p x (rows (f64-vec-make size 0.0) p s 0) s off 0)))
+                    (cond
+                      ((not (connected? p (roots (i32-vec-make s 0) (problem-fixed p) n 0) a n off 0))
+                       (r/Err "hydro: disconnected active network"))
+                      ((and (f64< k (problem-tol p)) (f64< e (problem-tol p)))
+                       (r/Ok (make-hydronetwork (state-heads x) (state-flows x) k e)))
+                      ((fx= left 0) (r/Err "hydro: GGA did not converge"))
+                      (else
+                        (match (factor a s 0)
+                          ((r/Err why) (r/Err why))
+                          ((r/Ok u) (match (trial p x (back u (f64-vec-make n 0.0) s (fx- n 1)) u 1.0 (f64+ k e) 24)
+                                      ((r/Err why) (r/Err why))
+                                      ((r/Ok y) (solve p y n (fx- left 1)))))))))))))))
+
+  ;; Ordinary networks keep the uniform seed without allocating a degree vector.
+  (def- checks? ((links (vec HydroPipe)) (i i64)) -> bool
+    (and (fx< i (len links)) (or (hydropipe-check (at links i)) (checks? links (fx+ i 1)))))
+
+  ;; A zero-demand leaf must carry zero flow; count physical incident links before seeding.
+  (def- degrees ((links (vec HydroPipe)) (out !i32-vec) (k i64)) -> i32-vec
+    (if (fx= k (len links)) out
+      (let* ((p (at links k)) (i (lane (hydropipe-tail p))) (j (lane (hydropipe-tip p)))
+             (a (fx+ (i32-vec-ref out i) 1)) (b (fx+ (i32-vec-ref out j) 1)))
+        (degrees links (i32-vec-set (i32-vec-set out i a) j b) (fx+ k 1)))))
+
+  ;; Only free degree-one nodes with zero withdrawal constrain their link to exactly zero at the outset.
+  (def- zero-leaf? ((d f64-vec) (fixed i32-vec) (degree i32-vec) (i i64)) -> bool
+    (and (fx= (i32-vec-ref fixed i) 0) (fx= (i32-vec-ref degree i) 1) (f64= (f64-vec-ref d i) 0.0)))
+
+  ;; Seed dead-end valves at zero to avoid extrapolating their nonlinear tangent past the seat.
+  (def- seed-valves ((p Problem) (degree i32-vec) (q !f64-vec) (k i64)) -> f64-vec
+    (if (fx= k (len q)) q
+      (let* ((link (at (problem-links p) k)) (d (problem-demands p)) (fixed (problem-fixed p))
+             (zero (and (hydropipe-check link)
+                        (or (zero-leaf? d fixed degree (lane (hydropipe-tail link)))
+                            (zero-leaf? d fixed degree (lane (hydropipe-tip link)))))))
+        (seed-valves p degree (if zero (f64-vec-set q k 0.0) q) (fx+ k 1)))))
+
+  ;; Positive withdrawal is demand. Fixed-mask lanes are 0/1, and initial heads are in meters.
+  (def (hydro-gga-solve a b) ((links (vec a)) (demand f64-vec) (head f64-vec) (fixed i32-vec)
+                             (nu f64) (tol f64) (limits b)) -> (r/Result HydroNetwork str)
+    (bind (cap items iters) (hydro-budget limits)
+      (let ((n (len demand)) (m (len links)))
+        (if (and (fx> n 0) (fx<= n items) (fx= n (len head)) (fx= n (len fixed))
+              (fx<= n (fx/ cap (fx+ n 1))) (fx<= m items) (fx<= m (fx/ (fx- cap (fx* n (fx+ n 1))) 2))
+              (fin nu) (f64> nu 0.0) (fin tol) (f64> tol 0.0)
+              (fx> (boundary-count demand head fixed 0 0) 0) (links? links n 0))
+          (let* (((edges (vec HydroPipe)) (narrow links)) (p (make-problem edges demand fixed nu tol))
+                 (q (if (checks? edges 0) (seed-valves p (degrees edges (i32-vec-make n 0) 0) (f64-vec-make m 0.001) 0)
+                      (f64-vec-make m 0.001))))
+            (solve p (make-state head q) n iters))
+          (r/Err "hydro: invalid network, missing reservoir, or workspace limit"))))))
