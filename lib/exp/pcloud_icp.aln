@@ -16,8 +16,11 @@
   ;; Squaring a scalar evaluates its expression once.
   (defmacro sq (a) `(let ((x# ,a)) (f64* x# x#)))
 
+  ;; Absolute magnitude for numerical comparisons (inline form for loops that must stay call-free).
+  (defmacro abs-m (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+
   ;; Absolute magnitude for numerical comparisons.
-  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (def- absf ((x f64)) -> f64 (abs-m x))
 
   ;; Accepts validated scalars without allocating an intermediate vector.
   (def- dot3 ((a f64) (b f64) (c f64) (x f64) (y f64) (z f64)) -> f64
@@ -100,12 +103,37 @@
                                            (fx+ (fx* j n) i) 0.0)))
                    (jacobi (jac-rows b n i j 0 s c) n i (fx+ j 1) rounds t)))))))
 
+  ;; Rotates eigenvector row lanes base + i and base + j by (c, s), exactly as one jac-rows row step.
+  (defmacro eig-rot (b base i j s c)
+    `(let* (((b# !f64-vec) ,b) (ei# (fx+ ,base ,i)) (ej# (fx+ ,base ,j)) (u# (v b# ei#)) (w# (v b# ej#)))
+       (put (put b# ei# (f64- (f64* ,c u#) (f64* ,s w#))) ej# (f64+ (f64* ,s u#) (f64* ,c w#)))))
+
+  ;; jacobi specialized to n = 3: each rotation updates the three eigenvector rows and the remaining index m inline
+  ;; (the lanes jac-rows writes, from the same operands), so the sweep makes no call and gives the same bits.
+  (def- jacobi3 ((a !f64-vec) (i i64) (j i64) (rounds i64) (changed bool)) -> f64-vec
+    (cond ((fx>= i 2) (if (and changed (fx> rounds 1)) (jacobi3 a 0 1 (fx- rounds 1) nil) a))
+          ((fx= j 3) (jacobi3 a (fx+ i 1) (fx+ i 2) rounds changed))
+          (t (let* ((ij (fx+ (fx* i 3) j)) (x (v a ij)))
+               (if (f64< (abs-m x) 1.0e-17) (jacobi3 a i (fx+ j 1) rounds changed)
+                 (let* ((ii (fx* i 4)) (jj (fx* j 4)) (u (v a ii)) (w (v a jj))
+                        (d (f64* 0.5 (f64- w u))) (mag (f64+ (abs-m d) (f64sqrt (f64+ (sq d) (sq x)))))
+                        (tan (f64/ (if (f64< d 0.0) (f64- 0.0 x) x) mag))
+                        (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (sq tan))))) (s (f64* c tan)) (tshift (f64* tan x))
+                        ((b !f64-vec) (put (put (put (put a ii (f64- u tshift)) jj (f64+ w tshift)) ij 0.0)
+                                           (fx+ (fx* j 3) i) 0.0))
+                        ((e !f64-vec) (eig-rot (eig-rot (eig-rot b 9 i j s c) 12 i j s c) 15 i j s c))
+                        (m (fx- (fx- 3 i) j)) (mi (fx+ (fx* m 3) i)) (mj (fx+ (fx* m 3) j))
+                        (x2 (v e mi)) (y2 (v e mj))
+                        (xx (f64- (f64* c x2) (f64* s y2))) (yy (f64+ (f64* s x2) (f64* c y2))))
+                   (jacobi3 (put (put (put (put e mi xx) mj yy) (fx+ (fx* i 3) m) xx) (fx+ (fx* j 3) m) yy)
+                            i (fx+ j 1) rounds t)))))))
+
   ;; Returns scaled eigenvalues on the diagonal and column eigenvectors after the matrix.
   (def pcloud-symmetric-3 ((a f64-vec)) -> (r/Result f64-vec str)
     (if (and (fx= (len a) 9) (f64= (v a 1) (v a 3)) (f64= (v a 2) (v a 6)) (f64= (v a 5) (v a 7)))
       (let ((scale (maxabs a 0 0.0)))
         (if (f64< scale 0.0) (r/Err "pcloud: nonfinite symmetric matrix")
-          (r/Ok (jacobi (jac-init a (f64-vec-make 18 0.0) 3 0 9 scale) 3 0 1 24 nil))))
+          (r/Ok (jacobi3 (jac-init a (f64-vec-make 18 0.0) 3 0 9 scale) 0 1 24 nil))))
       (r/Err "pcloud: expected a symmetric 3x3 matrix")))
 
   ;; Finds the largest eigenvalue, keeping the first index on equality.
