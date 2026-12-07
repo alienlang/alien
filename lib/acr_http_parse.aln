@@ -34,6 +34,7 @@
           tls-read-until-eof-loop
           read-http-request
           read-http-request-from
+          repeat-http-request
           no-prev-req
           tls-read-http-request
           http-ascii-lower
@@ -111,15 +112,15 @@
   (def- ascii-lower ((s str)) -> str
     (bytes-ascii-downcase s))
 
-  ;; Advances index i past leading HTTP optional whitespace.
+  ;; Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops).
   (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (ows-byte-p (char-code-at s i))))
+    (if (or (fx>= i n) (let ((b (byte s i))) (or (fx> b 32) (not (ows-byte-p b)))))
       i
       (trim-left-idx s (fx+ i 1) n)))
 
-  ;; Retreats index hi past trailing HTTP optional whitespace.
+  ;; Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx).
   (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
-    (if (or (fx<= hi lo) (not (ows-byte-p (char-code-at s (fx- hi 1)))))
+    (if (or (fx<= hi lo) (let ((b (byte s (fx- hi 1)))) (or (fx> b 32) (not (ows-byte-p b)))))
       hi
       (trim-right-idx s lo (fx- hi 1))))
 
@@ -166,22 +167,31 @@
   (def- ctl-byte-p ((b i64)) -> bool
     (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)))
 
-  ;; Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
-  ;; With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
-  ;; adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+  ;; Fast-path seven visible ASCII bytes at once (a bytes-u56-at word); anything else goes through the exact CTL
+  ;; check. With all input high bits clear, neither subtracting 0x20 after setting the high bits nor adding 1 can
+  ;; carry between byte lanes. The two tests require each lane to be in [32, 126].
   (def- visible-ascii-word-p ((w i64)) -> bool
-    (let ((high 2155905152))
+    (let ((high 36170086419038336))
       (and (fx= (fxand w high) 0)
-           (fx= (fxand (fx- (fxor w high) 538976288) high) high)
-           (fx= (fxand (fx+ w 16843009) high) 0))))
+           (fx= (fxand (fx- (fxor w high) 9042521604759584) high) high)
+           (fx= (fxand (fx+ w 282578800148737) high) 0))))
 
-  ;; Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
+  ;; Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid). Fewer than seven bytes
+  ;; left are first tested with the visible word ending at n: it may overlap bytes before i, but when it passes,
+  ;; every byte left is visible, and when it fails the exact byte test decides.
   (def- no-ctl-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((and (fx<= (fx+ i 4) n) (visible-ascii-word-p (bytes-u32-at s i)))
-       (no-ctl-loop s (fx+ i 4) n))
-      ((ctl-byte-p (char-code-at s i)) nil)
+      ((fx<= (fx+ i 7) n)
+       (let ((w (bytes-u56-at s i)) (high 36170086419038336))
+         ;; visible-ascii-word-p, inline on the hot path.
+         (if (and (fx= (fxand w high) 0)
+                  (fx= (fxand (fx- (fxor w high) 9042521604759584) high) high)
+                  (fx= (fxand (fx+ w 282578800148737) high) 0))
+           (no-ctl-loop s (fx+ i 7) n)
+           (and (not (ctl-byte-p (byte s i))) (no-ctl-loop s (fx+ i 1) n)))))
+      ((and (fx>= n 7) (visible-ascii-word-p (bytes-u56-at s (fx- n 7)))) t)
+      ((ctl-byte-p (byte s i)) nil)
       (t (no-ctl-loop s (fx+ i 1) n))))
 
   ;; Validates the text after chunk-size digits: end of line, or optional SP/HTAB then a ';' extension.
@@ -293,15 +303,25 @@
   ;; HTTP/1.1 Header & Framing Parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+  ;; Folds A-Z onto a-z in every lane of w, a 7-byte word of ASCII bytes (high bits clear): adding 0x3F sets a
+  ;; lane's high bit exactly when it is at least 0x41 and adding 0x25 exactly when it is above 0x5A, and no lane
+  ;; carries into the next, so the lanes that differ there are the uppercase letters, which gain 0x20.
+  (def- ascii-lower-word ((w i64)) -> i64
+    (fxor w (fxshr (fxand (fxxor (fx+ w 17802464409370431) (fx+ w 10455415605503269)) 36170086419038336) 2)))
+
+  ;; Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target, 7 bytes at a time while
+  ;; the raw bytes are ASCII (only A-Z fold, as in the byte step).
   (def- eq-ci-slice-loop ((raw str) (lo i64) (target str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let* ((b0 (char-code-at raw (fx+ lo i)))
-             (b (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
-        (if (fx= b (char-code-at target i))
-          (eq-ci-slice-loop raw lo target (fx+ i 1) n)
-          nil))))
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 7) n) (fx= (fxand (bytes-u56-at raw (fx+ lo i)) 36170086419038336) 0))
+       (and (fx= (ascii-lower-word (bytes-u56-at raw (fx+ lo i))) (bytes-u56-at target i))
+            (eq-ci-slice-loop raw lo target (fx+ i 7) n)))
+      (t
+       (let* ((b0 (char-code-at raw (fx+ lo i)))
+              (b (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
+         (and (fx= b (char-code-at target i))
+              (eq-ci-slice-loop raw lo target (fx+ i 1) n))))))
 
   ;; Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
   (def- eq-ci-slice-p ((raw str) (lo i64) (hi i64) (target str)) -> bool
@@ -1070,12 +1090,15 @@
   ;; Server Request Readers (plain TCP cursor reader and TLS 1.3 reader)
   ;; ---------------------------------------------------------------------------
 
-  ;; Request result carries a cursor into the unread buffer and whether the complete head can be reused.
-  (type TcpReq (tuple sym str (? HttpParseReq) str i64 bool))
+  ;; Request result #(tag detail req buf cursor reusable memo): a cursor into the unread buffer and whether the
+  ;; complete head can be reused. A head delta result (delta-tcp-request) names in detail the field it changed and
+  ;; keeps in memo the bytes of buf around that field's value: everything through its colon, and everything from the
+  ;; CR ending its line (nil otherwise).
+  (type TcpReq (tuple sym str (? HttpParseReq) str i64 bool (? (pair str str))))
 
   ;; Reports a framing failure without retaining the rejected input.
   (def- tcp-req-error ((tag sym) (detail str)) -> TcpReq
-    (vec tag detail nil "" 0 nil))
+    (vec tag detail nil "" 0 nil nil))
 
   ;; Resolves framing before reading a request body. An empty field still counts as present.
   (def- read-tcp-request-body ((fd i64) (rest str) (te (? str)) (cl (? str))
@@ -1154,11 +1177,135 @@
                     fd ka wr-tmo)
                   (if (null br) raw (at br 2)) (if (null br) next 0)
                   (and (not framed) ka (fx= base 0) (fx<= next 256) (fx= next (len raw))
-                       (equal version "HTTP/1.1") (or (equal method "GET") (equal method "HEAD"))))))))))
+                       (equal version "HTTP/1.1") (or (equal method "GET") (equal method "HEAD")))
+                  nil)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Keep-Alive Head Delta: a head that changes one field value of the previous one
+  ;; ---------------------------------------------------------------------------
+
+  ;; Length of the common prefix of a and b, scanning from i up to n (at most both lengths), 7 bytes at a time.
+  (def- common-prefix-len ((a str) (b str) (i i64) (n i64)) -> i64
+    (cond
+      ((and (fx<= (fx+ i 7) n) (fx= (bytes-u56-at a i) (bytes-u56-at b i))) (common-prefix-len a b (fx+ i 7) n))
+      ((and (fx< i n) (fx= (byte a i) (byte b i))) (common-prefix-len a b (fx+ i 1) n))
+      (t i)))
+
+  ;; Length of the common suffix of a[..ae) and b[..be), counting from j matched bytes up to m, 7 bytes at a time.
+  (def- common-suffix-len ((a str) (ae i64) (b str) (be i64) (j i64) (m i64)) -> i64
+    (cond
+      ((and (fx<= (fx+ j 7) m) (fx= (bytes-u56-at a (fx- ae (fx+ j 7))) (bytes-u56-at b (fx- be (fx+ j 7)))))
+       (common-suffix-len a ae b be (fx+ j 7) m))
+      ((and (fx< j m) (fx= (byte a (fx- ae (fx+ j 1))) (byte b (fx- be (fx+ j 1)))))
+       (common-suffix-len a ae b be (fx+ j 1) m))
+      (t j)))
+
+  ;; Start of the CRLF-terminated line of w that holds offset p, walking lines from pos.
+  (def- field-line-start ((w str) (pos i64) (p i64)) -> i64
+    (let ((cr (bytes-find-byte w pos 13)))
+      (if (or (fx< cr 0) (fx>= cr p)) pos (field-line-start w (fx+ cr 2) p))))
+
+  ;; Field names whose values drive Host validation, body framing or connection reuse: a head that changes one
+  ;; of them always takes the full parse.
+  (def- framing-field-p ((k str)) -> bool
+    (case (len k)
+      (4 (equal k "host"))
+      (10 (equal k "connection"))
+      (14 (equal k "content-length"))
+      (17 (equal k "transfer-encoding"))
+      (else nil)))
+
+  ;; The lowercase name of field raw[lo..hi): memo, the name the previous delta changed, when it matches (the match
+  ;; folds only A-Z onto memo's lowercase token bytes, so it proves token syntax), else the parsed name.
+  (def- delta-field-name ((raw str) (lo i64) (hi i64) (memo str)) -> (? str)
+    (if (and (fx> (len memo) 0) (eq-ci-slice-p raw lo hi memo)) memo (parse-header-name raw lo hi)))
+
+  ;; The previous field value of k when head w holds it on exactly one line, whose trimmed value is w[lo..hi): a
+  ;; repeated field has a merged value longer than any one line's, and a Set-Cookie list is not a string.
+  (def- single-field-value ((hdrs HttpHeaders) (k str) (w str) (lo i64) (hi i64)) -> (? str)
+    (let ((pv (get hdrs k)))
+      (if (and (stringp pv) (fx= (len pv) (fx- hi lo)) (string-eq-at w lo pv)) pv nil)))
+
+  ;; The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
+  ;; the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
+  ;; TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
+  ;; a request the parser itself built.
+  (def- delta-result ((chunk str) (rr TcpReq) (hdrs HttpHeaders) (k str) (vlo0 i64) (nel i64) (memo (pair str str)))
+                     -> (? TcpReq)
+    (let* ((req (at rr 2))
+           (vlo (trim-left-idx chunk vlo0 nel))
+           (vhi (trim-right-idx chunk vlo nel)))
+      (if (null req)
+        nil
+        (vec 'ok k (put req ':headers (put hdrs k (if (fx< vlo vhi) (sub chunk vlo vhi) ""))) chunk (len chunk) t
+             memo))))
+
+  ;; The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
+  ;; the request of rr, or nil when k is a framing field or does not occur exactly once in w.
+  (def- delta-field-result ((chunk str) (w str) (rr TcpReq) (k str) (colon i64) (eol i64) (nel i64)) -> (? TcpReq)
+    (let* ((req (at rr 2))
+           (hdrs (if (or (null req) (framing-field-p k)) nil (get req ':headers)))
+           (ovlo (trim-left-idx w (fx+ colon 1) eol)))
+      (if (or (null req) (null hdrs) (null (single-field-value hdrs k w ovlo (trim-right-idx w ovlo eol))))
+        nil
+        (delta-result chunk rr hdrs k (fx+ colon 1) nel
+          (cons (sub chunk 0 (fx+ colon 1)) (sub chunk nel (len chunk)))))))
+
+  ;; The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
+  ;; changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
+  ;; when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
+  (def- memo-delta-request ((chunk str) (w str) (rr TcpReq) (memo (pair str str))) -> (? TcpReq)
+    (let* ((cn (len chunk))
+           (pre (car memo))
+           (vlo (len pre))
+           (nel (fx- cn (len (cdr memo))))
+           (req (at rr 2)))
+      (cond
+        ((not (and (not (null req)) (fx<= cn 256) (fx<= vlo nel) (string-eq-at chunk nel (cdr memo))
+                   (string-eq-at chunk 0 pre)))
+         nil)
+        ((and (fx= cn (len w)) (fx= (common-prefix-len chunk w vlo nel) nel)) rr)
+        ((no-ctl-loop chunk vlo nel) (delta-result chunk rr (get req ':headers) (at rr 1) vlo nel memo))
+        (t nil))))
+
+  ;; The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
+  ;; the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
+  ;; field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
+  ;; request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
+  (def- delta-tcp-request ((chunk str) (w str) (rr TcpReq) (p i64)) -> (? TcpReq)
+    (let* ((cn (len chunk))
+           (wn (len w))
+           (s (common-suffix-len w wn chunk cn 0 (fx- (if (fx< cn wn) cn wn) p)))
+           (rl-end (string-find w "\r\n" 0))
+           (pos (field-line-start w (fx+ rl-end 2) p))
+           (eol (bytes-find-byte w pos 13))
+           (colon (if (fx> eol pos) (bytes-find-byte-in w pos eol 58) -1))
+           (nel (fx+ eol (fx- cn wn))))
+      (if (not (and (fx<= cn 256) (fx>= rl-end 0) (fx> colon pos) (fx< colon p) (fx<= (fx- wn s) eol)
+                    (no-ctl-loop chunk (fx+ colon 1) nel)))
+        nil
+        (let ((k (delta-field-name chunk pos colon (at rr 1))))
+          (if (null k) nil (delta-field-result chunk w rr k colon eol nel))))))
+
+  ;; The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
+  ;; parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
+  ;; changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
+  ;; max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
+  ;; false) is nil, so a caller that skips that check still falls back to the full parse.
+  (def repeat-http-request ((chunk str) (w str) (rr TcpReq)) -> (? TcpReq)
+    (if (not (at rr 5))
+      nil
+      (let* ((memo (at rr 6))
+             (mr (if (null memo) nil (memo-delta-request chunk w rr memo))))
+        (cond
+          ((not (null mr)) mr)
+          ((equal chunk w) rr)
+          (t (let ((cn (len chunk)) (wn (len w)))
+               (delta-tcp-request chunk w rr (common-prefix-len chunk w 0 (if (fx< cn wn) cn wn)))))))))
 
   ;; A placeholder previous result for a connection's first request: no template request.
   (def no-prev-req () -> TcpReq
-    (vec 'none "" nil "" 0 nil))
+    (vec 'none "" nil "" 0 nil nil))
 
   ;; read-http-request with the connection limits passed directly (no record to check per request) and prev, the
   ;; previous result this function returned on the same connection (no-prev-req for the first): the new record

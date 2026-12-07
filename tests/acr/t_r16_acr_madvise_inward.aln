@@ -162,11 +162,12 @@
       (only-callers-p whole rs "rt_acr_madvise" (list "rt_acr_madvise_pages")))
     (assert-ok (cat "rt_acr_madvise_pages callers " (str (callers rs "rt_acr_madvise_pages" nil)))
       (only-callers-p whole rs "rt_acr_madvise_pages" (list "rt_acr_madvise_inward" "rt_acr_tc_drop_cold_pages")))
-    (assert-ok "rt_acr_madvise_pages rounds lo up and hi down and skips an empty range"
+    (assert-ok "rt_acr_madvise_pages rounds lo up and hi down, skips an empty range and returns the madvise status"
       (and (has-form pages '(and (+ lo (- pg 1)) (- 0 pg))) (has-form pages '(and hi (- 0 pg)))
-           (has-form pages '(u< a b))))
+           (has-form pages '(if (u>= a b) (ret 0))) (has-form pages '(ret (call "rt_acr_madvise" a (- b a) 4)))))
+    (assert-ok "old-gen slab pool page drops fail closed" (old-pool-zero-ok-p rs))
     (assert-ok "rt_acr_madvise_inward rounds at the kernel page size (16 KiB on Apple, else rt_acr_pagesz)"
-      (and (has-form inward '(call-void "rt_acr_madvise_pages" lo hi pg)) (has-form inward '(apple (set! pg 16384)))
+      (and (has-form inward '(ret (call "rt_acr_madvise_pages" lo hi pg))) (has-form inward '(apple (set! pg 16384)))
            (has-form inward '(portable (set! pg (call "rt_acr_pagesz"))))))
     ;; MEDIUM-1: a reader of acr_tc_pgsz other than the getter could see 0 before any probe and skip a page move.
     (assert-ok (cat "acr_tc_pgsz is read and written only by rt_acr_pagesz, got "
@@ -199,6 +200,18 @@
       (let ((adv (sys-madvice-in whole nil)))
         (and (fx>= (len adv) 1) (keep-advice-p adv))))
     t))
+
+;; Neon R1 F1/F2: the old-gen slab pool trusts a page drop to zero a slab only off Apple (compile-time; MADV_FREE may
+;; keep the bytes) and only on status 0, and rt_acr_old_zero zeroes the dropped range by hand when the drop fails.
+(def- old-pool-zero-ok-p ((rs (list any))) -> bool
+  (let ((dnz (body-of rs "rt_acr_old_dn_zero"))
+        (oz (body-of rs "rt_acr_old_zero")))
+    (and (has-form dnz '(apple (ret 0)))
+         (has-form dnz '(rc i64 (call "rt_acr_madvise_inward" p (+ p pg))))
+         (has-form dnz '(and (== rc 0) (== (load i64 (i64->ptr p) 0) 0)))
+         (has-form oz '(if (!= (call "rt_acr_madvise_inward" (+ p pg) (+ p (and (+ zlen (- pg 1)) (- 0 pg)))) 0)
+                         (memset (i64->ptr (+ p pg)) (trunc i8 0) (- zlen pg))))
+         (not (has-form oz '(call-void "rt_acr_madvise_inward" (+ p pg) (+ p (and (+ zlen (- pg 1)) (- 0 pg)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Exhaustive rounding model

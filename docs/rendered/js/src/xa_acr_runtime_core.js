@@ -1359,7 +1359,7 @@ function xaAcrRtCoreTcPoolGet() {
       "rt_acr_madvise_pages",
       [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")], [sym("pg"), sym("i64")]],
       sym("->"),
-      null,
+      [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
@@ -1371,12 +1371,8 @@ function xaAcrRtCoreTcPoolGet() {
           ],
           [sym("b"), sym("i64"), [sym("and"), sym("hi"), [sym("-"), 0n, sym("pg")]]]
         ],
-        [
-          sym("if"),
-          [sym("u<"), sym("a"), sym("b")],
-          [sym("call"), "rt_acr_madvise", sym("a"), [sym("-"), sym("b"), sym("a")], 4n]
-        ],
-        [sym("ret")]
+        [sym("if"), [sym("u>="), sym("a"), sym("b")], [sym("ret"), 0n]],
+        [sym("ret"), [sym("call"), "rt_acr_madvise", sym("a"), [sym("-"), sym("b"), sym("a")], 4n]]
       ]
     ],
     [
@@ -1418,7 +1414,7 @@ function xaAcrRtCoreTcPoolGet() {
       "rt_acr_madvise_inward",
       [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
       sym("->"),
-      null,
+      [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
@@ -1428,8 +1424,7 @@ function xaAcrRtCoreTcPoolGet() {
           [sym("apple"), [sym("set!"), sym("pg"), 16384n]],
           [sym("portable"), [sym("set!"), sym("pg"), [sym("call"), "rt_acr_pagesz"]]]
         ],
-        [sym("call-void"), "rt_acr_madvise_pages", sym("lo"), sym("hi"), sym("pg")],
-        [sym("ret")]
+        [sym("ret"), [sym("call"), "rt_acr_madvise_pages", sym("lo"), sym("hi"), sym("pg")]]
       ]
     ],
     [
@@ -7964,6 +7959,124 @@ function xaAcrRtCoreOldPool() {
     ],
     [
       sym("routine"),
+      "rt_acr_old_dn_zero",
+      [[sym("p"), sym("i64")], [sym("pg"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("impl"),
+        [sym("apple"), [sym("ret"), 0n]],
+        [
+          sym("portable"),
+          [
+            sym("let*"),
+            [
+              [sym("st"), sym("i64"), [sym("sym-addr"), "acr_old_pool_dnz"]],
+              [sym("v"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("st")], 0n]]
+            ],
+            [sym("if"), [sym("!="), sym("v"), 0n], [sym("ret"), [sym("if"), [sym("=="), sym("v"), 1n], 1n, 0n]]],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n, -1n],
+            [
+              sym("let*"),
+              [
+                [
+                  sym("rc"),
+                  sym("i64"),
+                  [sym("call"), "rt_acr_madvise_inward", sym("p"), [sym("+"), sym("p"), sym("pg")]]
+                ],
+                [
+                  sym("ok"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    [
+                      sym("and"),
+                      [sym("=="), sym("rc"), 0n],
+                      [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n], 0n]
+                    ],
+                    1n,
+                    0n
+                  ]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("=="), sym("ok"), 0n],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n, 0n]
+              ],
+              [
+                sym("store-rel"),
+                sym("i64"),
+                [sym("i64->ptr"), sym("st")],
+                0n,
+                [sym("if"), [sym("=="), sym("ok"), 0n], 2n, 1n]
+              ],
+              [sym("ret"), sym("ok")]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_old_zero",
+      [[sym("p"), sym("i64")], [sym("sz"), sym("i64")], [sym("zlen"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("pg"), sym("i64"), [sym("call"), "rt_acr_pagesz"]]],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [
+              sym("u>"),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_old_pool_bytes"]], 0n],
+              1048576n
+            ],
+            [sym(">="), sym("pg"), 4096n],
+            [sym("u<"), sym("pg"), sym("zlen")],
+            [sym("=="), [sym("and"), sym("p"), [sym("-"), sym("pg"), 1n]], 0n],
+            [sym("=="), [sym("and"), sym("sz"), [sym("-"), sym("pg"), 1n]], 0n],
+            [sym("!="), [sym("call"), "rt_acr_old_dn_zero", [sym("+"), sym("p"), sym("pg")], sym("pg")], 0n]
+          ],
+          [
+            sym("progn"),
+            [sym("memset"), [sym("i64->ptr"), sym("p")], [sym("trunc"), sym("i8"), 0n], sym("pg")],
+            [
+              sym("if"),
+              [
+                sym("!="),
+                [
+                  sym("call"),
+                  "rt_acr_madvise_inward",
+                  [sym("+"), sym("p"), sym("pg")],
+                  [
+                    sym("+"),
+                    sym("p"),
+                    [sym("and"), [sym("+"), sym("zlen"), [sym("-"), sym("pg"), 1n]], [sym("-"), 0n, sym("pg")]]
+                  ]
+                ],
+                0n
+              ],
+              [
+                sym("memset"),
+                [sym("i64->ptr"), [sym("+"), sym("p"), sym("pg")]],
+                [sym("trunc"), sym("i8"), 0n],
+                [sym("-"), sym("zlen"), sym("pg")]
+              ]
+            ]
+          ],
+          [sym("memset"), [sym("i64->ptr"), sym("p")], [sym("trunc"), sym("i8"), 0n], sym("zlen")]
+        ],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_acr_old_free",
       [[sym("p"), sym("i64")], [sym("sz"), sym("i64")], [sym("used"), sym("i64")]],
       sym("->"),
@@ -8011,7 +8124,7 @@ function xaAcrRtCoreOldPool() {
                 [
                   sym("if"),
                   [sym(">"), sym("zlen"), 0n],
-                  [sym("memset"), [sym("i64->ptr"), sym("p")], [sym("trunc"), sym("i8"), 0n], sym("zlen")]
+                  [sym("call-void"), "rt_acr_old_zero", sym("p"), sym("sz"), sym("zlen")]
                 ]
               ],
               [

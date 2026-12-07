@@ -899,10 +899,17 @@
               (t143 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t142 acr-comp alien-cli qemu "t_r98_acr_jtbl_restore" "4" 240 verbose
                         (list "--strict-types"))
-                      (record-skip t142 "t_r98_acr_jtbl_restore [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t143 0))
-                     " FAIL=" (str (at t143 1)) " SKIP=" (str (at t143 2)) " ==="))
-         (if (fx= (at t143 1) 0) 0 1))))))
+                      (record-skip t142 "t_r98_acr_jtbl_restore [aarch64]: build/alien CLI not found")))
+              ;; Wave 12B: keep-alive head deltas, direct inline spawn arguments and cold pooled old-gen slabs.
+              (t144 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t143 acr-comp alien-cli qemu "t_w12b_http_varied_rss" "4" 240 verbose)
+                      (record-skip t143 "t_w12b_http_varied_rss [aarch64]: build/alien CLI not found")))
+              (t145 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t144 acr-comp alien-cli qemu "t_w12b_http_varied_rss" "1" 240 verbose)
+                      (record-skip t144 "t_w12b_http_varied_rss W=1 [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t145 0))
+                     " FAIL=" (str (at t145 1)) " SKIP=" (str (at t145 2)) " ==="))
+         (if (fx= (at t145 1) 0) 0 1))))))
 
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite.
 (def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)
