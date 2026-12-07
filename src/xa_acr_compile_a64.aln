@@ -94,9 +94,6 @@
 (def- xa-acr-a64-strip-svc-apple (ir acc)
   (cond
     ((null ir) (reverse acc))
-    ;; Drop dead Linux-only rt_acr_sys_epoll_wait stub completely on Apple.
-    ((equal (car ir) (list 'lbl "rt_acr_sys_epoll_wait"))
-     (xa-acr-a64-strip-svc-apple (xa-acr-a64-skip-to-ret (cdr ir)) acc))
     ;; Replace Linux SYS_madvise (233) with libSystem madvise(addr, len, MADV_FREE = 5) on Apple (any Linux advice
     ;; releases the pages lazily); returns the sign-extended int result (0, or -1 on failure).
     ((equal (car ir) (list 'lbl "rt_acr_madvise"))
@@ -162,23 +159,18 @@
         (if (not (xa-acr-ok-p lsr))
           (error (cdr lsr))
           (let* ((linux-k (or (null td) (xa-tgt-linux-kernel-p td)))
-                 (dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
-                 (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
                  (asm-roots (if linux-k
-                              (xa-append-fast (xa-acr-rt-asm-roots)
-                                (xa-append-fast (xa-acr-reactor-asm-roots nil)
-                                  (list (list "rt_acr_sys_epoll_wait"
-                                          (list "i64" "i64" "i64" "i64") (list "i64")))))
+                              (xa-append-fast (xa-acr-rt-asm-roots) (xa-acr-reactor-asm-roots nil))
                               (xa-acr-rt-asm-roots))))
             (xa-acr-mk-manifest
               "xa_acr_runtime_dio_reactor_par_a64"
               (xa-append-fast (xa-acr-rt-forms)
-                (xa-append-fast dio-forms
+                (xa-append-fast (xa-acr-dio-forms)
                   (xa-append-fast (xa-acr-reactor-forms)
                     (xa-append-fast (xa-acr-reactor-apple-forms-for td)
                       (xa-append-fast (xa-acr-par-forms) (xa-acr-lib-forms))))))
               (xa-append-fast (xa-acr-rt-expected-sigs)
-                (xa-append-fast dio-sigs
+                (xa-append-fast (xa-acr-dio-expected-sigs)
                   (xa-append-fast (xa-acr-reactor-expected-sigs)
                     (xa-append-fast (xa-acr-reactor-apple-sigs-for td)
                       (xa-append-fast (xa-acr-par-expected-sigs) (xa-acr-lib-expected-sigs))))))

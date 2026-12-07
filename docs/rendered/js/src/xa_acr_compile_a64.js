@@ -162,8 +162,6 @@ function xaAcrA64ScanAsmLbls(insts, seen, acc) {
 function xaAcrA64StripSvcApple(ir, acc) {
   if ((ir === null)) {
     return reverse(acc);
-  } else if (al_equal(head(ir), [sym("lbl"), "rt_acr_sys_epoll_wait"])) {
-    return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(tail(ir)), acc);
   } else if (al_equal(head(ir), [sym("lbl"), "rt_acr_madvise"])) {
     return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(tail(ir)), xaRevPrepend(
       [
@@ -249,17 +247,9 @@ function xaAcrA64ManifestFor(a64AsmIr, td) {
       throw new Error(tail(lsr));
     } else {
       const linuxK = ((td === null) ? true : xaTgtLinuxKernelP(td));
-      const dioForms = xaAcrCDropDioEpollForms(xaAcrDioForms(), null);
-      const dioSigs = xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), null);
       const asmRoots = (
         al_truthy(linuxK)
-          ? xaAppendFast(
-            xaAcrRtAsmRoots(),
-            xaAppendFast(
-              xaAcrReactorAsmRoots(null),
-              [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-            )
-          )
+          ? xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(null))
           : xaAcrRtAsmRoots()
       );
       return xaAcrMkManifest(
@@ -267,7 +257,7 @@ function xaAcrA64ManifestFor(a64AsmIr, td) {
         xaAppendFast(
           xaAcrRtForms(),
           xaAppendFast(
-            dioForms,
+            xaAcrDioForms(),
             xaAppendFast(
               xaAcrReactorForms(),
               xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAppendFast(xaAcrParForms(), xaAcrLibForms()))
@@ -277,7 +267,7 @@ function xaAcrA64ManifestFor(a64AsmIr, td) {
         xaAppendFast(
           xaAcrRtExpectedSigs(),
           xaAppendFast(
-            dioSigs,
+            xaAcrDioExpectedSigs(),
             xaAppendFast(
               xaAcrReactorExpectedSigs(),
               xaAppendFast(

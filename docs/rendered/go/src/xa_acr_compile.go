@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 57 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -663,42 +663,6 @@ func xaAcrCPatchMaxFrame(xs any, mf any, acc any) any {
 	}
 }
 
-// Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-func xaAcrCDropDioEpollForms(forms any, acc any) any {
-	if (forms == nil) {
-		return reverse(acc)
-	} else {
-		f := alHead(forms)
-		isEp := (pairp(f) &&
-			alEqual(xaAirRtKwStr(alHead(f)), "routine") &&
-			pairp(alTail(f)) &&
-			alEqual(nth(1, f), "rt_acr_epoll_wait_fd"))
-		return xaAcrCDropDioEpollForms(
-			alTail(forms),
-			func() any { if alTruthy(isEp) { return acc }; return alCons(f, acc) }(),
-		)
-	}
-}
-
-// Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-func xaAcrCDropDioEpollSigs(sigs any, acc any) any {
-	if (sigs == nil) {
-		return reverse(acc)
-	} else {
-		s := alHead(sigs)
-		return xaAcrCDropDioEpollSigs(
-			alTail(sigs),
-			func() any { if alEqual(alHead(s), "rt_acr_epoll_wait_fd") { return acc }; return alCons(s, acc) }(),
-		)
-	}
-}
-
-// Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
-// local
-func xaAcrCLegacyEpollWaitAsm() any {
-	return reverse(xaAsm(nil, label("rt_acr_sys_epoll_wait"), movRr(10, 1), movRi(0, 232), syscall(), ret()))
-}
-
 // Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 // local
 func xaAcrCFullManifest() any {
@@ -710,19 +674,17 @@ func xaAcrCFullManifest() any {
 // epoll_pwait2 return -ENOSYS without a syscall).
 // local
 func xaAcrCFullManifestR15(r15P any) any {
-	dioForms := xaAcrCDropDioEpollForms(xaAcrDioForms(), nil)
-	dioSigs := xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), nil)
 	allForms := xaAppendFast(
 		xaAcrRtForms(),
 		xaAppendFast(
-			dioForms,
+			xaAcrDioForms(),
 			xaAppendFast(xaAcrReactorForms(), xaAppendFast(xaAcrParForms(), xaAcrLibForms())),
 		),
 	)
 	allSigs := xaAppendFast(
 		xaAcrRtExpectedSigs(),
 		xaAppendFast(
-			dioSigs,
+			xaAcrDioExpectedSigs(),
 			xaAppendFast(
 				xaAcrReactorExpectedSigs(),
 				xaAppendFast(xaAcrParExpectedSigs(), xaAcrLibExpectedSigs()),
@@ -731,18 +693,9 @@ func xaAcrCFullManifestR15(r15P any) any {
 	)
 	allAsm := xaAppendFast(
 		func() any { if alTruthy(r15P) { return xaAcrRtAsmIrR15() }; return xaAcrRtAsmIr() }(),
-		xaAppendFast(
-			func() any { if alTruthy(r15P) { return xaAcrReactorX64AsmIrAndroid() }; return xaAcrReactorX64AsmIr() }(),
-			xaAcrCLegacyEpollWaitAsm(),
-		),
+		func() any { if alTruthy(r15P) { return xaAcrReactorX64AsmIrAndroid() }; return xaAcrReactorX64AsmIr() }(),
 	)
-	allRoots := xaAppendFast(
-		xaAcrRtAsmRoots(),
-		xaAppendFast(
-			xaAcrReactorAsmRoots(true),
-			[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
-		),
-	)
+	allRoots := xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(true))
 	allData := xaAppendFast(
 		xaAcrRtDataIr(),
 		xaAppendFast(
