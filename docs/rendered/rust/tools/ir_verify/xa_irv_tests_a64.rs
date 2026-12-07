@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 54 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3759,8 +3759,8 @@ fn xav_a64_neg_w7_fuel_cases() -> Vec<Val> {
 }
 
 /// Negative W7-4 fixtures (closure environments, the AArch64 X8 port): a function that reads x9 on entry (its closure
-/// environment, an inter-procedural summary) is entered by a direct, conditional or rt_tail_guard transfer only with
-/// a guarded closure in x9.
+/// environment, an inter-procedural summary) is never entered by a direct, conditional or rt_tail_guard transfer with a
+/// forged x9 (since W9-3 such a transfer is refused unless it is the reader's own, keeping its entry x9).
 // local
 fn xav_a64_neg_w7_env_cases() -> Vec<Val> {
     vec![
@@ -4166,7 +4166,7 @@ fn xav_a64_neg_w7_env_cases() -> Vec<Val> {
 }
 
 /// Positive W7-4 fixtures: the compiler fuel tick at an entry, at a loop header, through a copy and through an exact
-/// TC pointer copy, and closure bodies entered with a guarded x9 (Tier A and Tier B).
+/// TC pointer copy, and closure bodies re-entering themselves with their unmodified entry x9 (Tier A and Tier B).
 // local
 fn xav_a64_w7_fuel_pos_cases() -> Vec<Val> {
     vec![
@@ -4252,39 +4252,34 @@ fn xav_a64_w7_fuel_pos_cases() -> Vec<Val> {
             ]
         ],
         vec![
-            "a64-pos-w7-env-guarded-call",
+            "a64-pos-w9-env-self-call",
             true,
-            vec![
-                sym("xa-air-a64-mir-dump"),
-                "a64-test",
-                None,
-                None,
+            xav_a64_w87_call("xfn_w7ap6", vec![
+                vec![sym("adr-lbl"), 0, "xfn_lam_w7ap6"],
+                vec![sym("movz"), 1, 8, 0],
+                vec![sym("movz"), 2, 1, 0],
+                vec![sym("movz"), 3, 7, 0],
+                vec![sym("bl"), "rt_alloc_clo"]
+            ], vec![
                 vec![
+                    "xfn_lam_w7ap6",
+                    0,
+                    32,
+                    true,
                     vec![
-                        "xfn_w7ap6",
-                        0,
-                        32,
-                        true,
-                        vec![
-                            vec![sym("lbl"), "xfn_w7ap6"],
-                            vec![sym("and-bm"), 17, 0, 0, 2],
-                            vec![sym("cmp-i"), 17, 4],
-                            vec![sym("bcond"), "ne", ".Lq"],
-                            vec![sym("mov-rr"), 9, 0],
-                            vec![sym("b"), "xfn_lam_w7ap6"],
-                            vec![sym("lbl"), ".Lq"],
-                            vec![sym("ret")]
-                        ]
-                    ],
-                    vec![
-                        "xfn_lam_w7ap6",
-                        0,
-                        32,
-                        true,
-                        vec![vec![sym("lbl"), "xfn_lam_w7ap6"], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]]
+                        vec![sym("lbl"), "xfn_lam_w7ap6"],
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("ldur-x"), 0, 9, 36],
+                        vec![sym("cbz"), 0, ".Lq"],
+                        vec![sym("bl"), "xfn_lam_w7ap6"],
+                        vec![sym("lbl"), ".Lq"],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
                     ]
                 ]
-            ]
+            ])
         ],
         vec![
             "a64-pos-w7-env-spill-slowpath",
@@ -4466,7 +4461,7 @@ fn xav_a64_neg_w8_cases() -> Vec<Val> {
                     ]
                 ]
             ],
-            "root entrypoint reads x9 as its closure environment"
+            "xfn_w8a7@1: function xfn_lam_w8a7 reads x9 as its closure environment but is entered directly"
         ],
         vec![
             "a64-neg-w8-root-top-init",
@@ -4575,7 +4570,8 @@ fn xav_a64_neg_w8r2_cases() -> Vec<Val> {
                             vec![sym("cmp-i"), 17, 4],
                             vec![sym("bcond"), "ne", ".Lx"],
                             vec![sym("mov-rr"), 9, 0],
-                            vec![sym("b"), "xfn_w8a11f"],
+                            vec![sym("ldur-x"), 16, 0, 4],
+                            vec![sym("br"), 16],
                             vec![sym("lbl"), ".Lx"],
                             vec![sym("ret")]
                         ]
@@ -4643,9 +4639,7 @@ fn xav_a64_neg_w8r2_cases() -> Vec<Val> {
                         vec![
                             vec![sym("lbl"), "xfn_w8a13a"],
                             vec![sym("ldur-x"), 0, 9, 36],
-                            vec![sym("cbz"), 0, ".Lqa"],
-                            vec![sym("b"), "xfn_w8a13b"],
-                            vec![sym("lbl"), ".Lqa"],
+                            vec![sym("adr-lbl"), 1, "xfn_w8a13b"],
                             vec![sym("ret")]
                         ]
                     ],
@@ -4657,9 +4651,7 @@ fn xav_a64_neg_w8r2_cases() -> Vec<Val> {
                         vec![
                             vec![sym("lbl"), "xfn_w8a13b"],
                             vec![sym("ldur-x"), 0, 9, 36],
-                            vec![sym("cbz"), 0, ".Lqb"],
-                            vec![sym("b"), "xfn_w8a13a"],
-                            vec![sym("lbl"), ".Lqb"],
+                            vec![sym("adr-lbl"), 1, "xfn_w8a13a"],
                             vec![sym("ret")]
                         ]
                     ]
@@ -5020,7 +5012,8 @@ fn xav_a64_neg_w87_cases() -> Vec<Val> {
                             vec![sym("cmp-i"), 17, 4],
                             vec![sym("bcond"), "ne", ".Ly"],
                             vec![sym("mov-rr"), 9, 0],
-                            vec![sym("bl"), "xfn_lam_8756"],
+                            vec![sym("ldur-x"), 16, 0, 4],
+                            vec![sym("blr"), 16],
                             vec![sym("lbl"), ".Ly"],
                             vec![sym("mov-rr"), 31, 29],
                             vec![sym("ldp-post"), 29, 30, 31, 2],
@@ -5169,16 +5162,7 @@ fn xav_a64_neg_w87_cases() -> Vec<Val> {
                         0,
                         32,
                         true,
-                        vec![
-                            vec![sym("lbl"), "xfn:r85g1"],
-                            vec![sym("and-bm"), 17, 0, 0, 2],
-                            vec![sym("cmp-i"), 17, 4],
-                            vec![sym("bcond"), "ne", ".Lx"],
-                            vec![sym("mov-rr"), 9, 0],
-                            vec![sym("b"), "xfn:r85e1"],
-                            vec![sym("lbl"), ".Lx"],
-                            vec![sym("ret")]
-                        ]
+                        vec![vec![sym("lbl"), "xfn:r85g1"], vec![sym("adr-lbl"), 11, "xfn:r85e1"], vec![sym("ret")]]
                     ],
                     xav_a64_w87_reader("xfn:r85e1")
                 ]
@@ -5201,12 +5185,7 @@ fn xav_a64_neg_w87_cases() -> Vec<Val> {
                         true,
                         vec![
                             vec![sym("lbl"), "o5a1_xfn_r85g2"],
-                            vec![sym("and-bm"), 17, 0, 0, 2],
-                            vec![sym("cmp-i"), 17, 4],
-                            vec![sym("bcond"), "ne", ".Lx"],
-                            vec![sym("mov-rr"), 9, 0],
-                            vec![sym("b"), "o5a1_xfn_r85e2"],
-                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("adr-lbl"), 11, "o5a1_xfn_r85e2"],
                             vec![sym("ret")]
                         ]
                     ],
@@ -5382,12 +5361,7 @@ fn xav_a64_neg_r85b_cases() -> Vec<Val> {
                         true,
                         vec![
                             vec![sym("lbl"), "o5a1_xfn:r85g3"],
-                            vec![sym("and-bm"), 17, 0, 0, 2],
-                            vec![sym("cmp-i"), 17, 4],
-                            vec![sym("bcond"), "ne", ".Lx"],
-                            vec![sym("mov-rr"), 9, 0],
-                            vec![sym("b"), "o5a1_xfn:r85e3"],
-                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("adr-lbl"), 11, "o5a1_xfn:r85e3"],
                             vec![sym("ret")]
                         ]
                     ],
@@ -5455,16 +5429,7 @@ fn xav_a64_neg_r85b_cases() -> Vec<Val> {
                         0,
                         32,
                         true,
-                        vec![
-                            vec![sym("lbl"), "xfn_r85c1"],
-                            vec![sym("and-bm"), 17, 0, 0, 2],
-                            vec![sym("cmp-i"), 17, 4],
-                            vec![sym("bcond"), "ne", ".Lx"],
-                            vec![sym("mov-rr"), 9, 0],
-                            vec![sym("b"), "xfn_xa_top_o9c3_"],
-                            vec![sym("lbl"), ".Lx"],
-                            vec![sym("ret")]
-                        ]
+                        vec![vec![sym("lbl"), "xfn_r85c1"], vec![sym("adr-lbl"), 11, "xfn_xa_top_o9c3_"], vec![sym("ret")]]
                     ],
                     xav_a64_w87_reader("xfn_xa_top_o9c3_")
                 ]
@@ -5501,16 +5466,7 @@ fn xav_a64_neg_r85b_cases() -> Vec<Val> {
                         0,
                         32,
                         true,
-                        vec![
-                            vec![sym("lbl"), "xfn_r85d1"],
-                            vec![sym("and-bm"), 17, 0, 0, 2],
-                            vec![sym("cmp-i"), 17, 4],
-                            vec![sym("bcond"), "ne", ".Lx"],
-                            vec![sym("mov-rr"), 9, 0],
-                            vec![sym("b"), "xfn_r85d1e"],
-                            vec![sym("lbl"), ".Lx"],
-                            vec![sym("ret")]
-                        ]
+                        vec![vec![sym("lbl"), "xfn_r85d1"], vec![sym("adr-lbl"), 11, "xfn_r85d1e"], vec![sym("ret")]]
                     ],
                     xav_a64_w87_reader("xfn_r85d1e")
                 ]
@@ -5531,16 +5487,7 @@ fn xav_a64_neg_r85b_cases() -> Vec<Val> {
                         0,
                         32,
                         true,
-                        vec![
-                            vec![sym("lbl"), "xfn_r85d2"],
-                            vec![sym("and-bm"), 17, 0, 0, 2],
-                            vec![sym("cmp-i"), 17, 4],
-                            vec![sym("bcond"), "ne", ".Lx"],
-                            vec![sym("mov-rr"), 9, 0],
-                            vec![sym("b"), "xfn_r85d2e"],
-                            vec![sym("lbl"), ".Lx"],
-                            vec![sym("ret")]
-                        ]
+                        vec![vec![sym("lbl"), "xfn_r85d2"], vec![sym("adr-lbl"), 11, "xfn_r85d2e"], vec![sym("ret")]]
                     ],
                     vec![
                         "xfn_r85d2e",
@@ -5552,7 +5499,7 @@ fn xav_a64_neg_r85b_cases() -> Vec<Val> {
                     xav_a64_w87_reader("xfn_lam_85d2")
                 ]
             ],
-            "xfn_r85d2e: top-level function reads x9 as its closure environment on entry; the host enters it through its static closure record"
+            "xfn_r85d2e@1: function xfn_lam_85d2 reads x9 as its closure environment but is entered directly, not through the code word of its own closure (another closure may hold fewer captured slots)"
         ]
     ]
 }
@@ -5653,6 +5600,691 @@ fn xav_a64_w87_pos_cases() -> Vec<Val> {
                     true,
                     vec![vec![sym("lbl"), "xfn:r85h5"], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]
                 ]
+            ])
+        ]
+    ]
+}
+
+/// W9-3 AArch64 dump: function `fname` allocating a heap closure for `code` with `nenv` captured slots (rt_alloc_clo),
+/// guarding it into x9 and then running `tail` (the transfer under test, from instruction 12) inside its frame, plus
+/// the extra function entries `more`.
+// local
+fn xav_a64_w93_heap(fname: String, code: String, nenv: i64, tail_2: Vec<Val>, more: Vec<Val>) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        None,
+        None,
+        cons(
+            vec![
+                fname,
+                0,
+                32,
+                true,
+                append(
+                    vec![
+                        vec![sym("lbl"), fname],
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("adr-lbl"), 0, code],
+                        vec![sym("movz"), 1, 8, 0],
+                        vec![sym("movz"), 2, nenv, 0],
+                        vec![sym("movz"), 3, 7, 0],
+                        vec![sym("bl"), "rt_alloc_clo"],
+                        vec![sym("and-bm"), 17, 0, 0, 2],
+                        vec![sym("cmp-i"), 17, 4],
+                        vec![sym("bcond"), "ne", ".Lw93x"],
+                        vec![sym("mov-rr"), 9, 0]
+                    ],
+                    append(
+                        tail_2,
+                        vec![
+                            vec![sym("lbl"), ".Lw93x"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    )
+                )
+            ],
+            more
+        )
+    ]
+}
+
+/// W9-3 AArch64 function entry `fname` whose body is `insts` after its entry label.
+// local
+fn xav_a64_w93_fn(fname: String, insts: Vec<Val>) -> Vec<Val> {
+    vec![fname, 0, 32, true, cons(vec![sym("lbl"), fname], insts)]
+}
+
+/// W9-3 AArch64 closure body `fname` that copies x9 into x4 (as compiled lambdas do), calls its first captured slot as a
+/// closure after an arity-`k` guard and dereferences the result: x4 is an argument of that call only when `k` is at
+/// least 5 (xav-env-a-clo-use).
+// local
+fn xav_a64_w93_clo_reader(fname: String, k: i64) -> Vec<Val> {
+    xav_a64_w93_fn(fname, vec![
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("mov-rr"), 4, 9],
+        vec![sym("ldur-x"), 1, 9, 36],
+        vec![sym("and-bm"), 17, 1, 0, 2],
+        vec![sym("cmp-i"), 17, 4],
+        vec![sym("bcond"), "ne", ".Lq"],
+        vec![sym("ldur-x"), 17, 1, 12],
+        vec![sym("cmp-i"), 17, k],
+        vec![sym("bcond"), "ne", ".Lq"],
+        vec![sym("mov-rr"), 9, 1],
+        vec![sym("ldur-x"), 16, 1, 4],
+        vec![sym("blr"), 16],
+        vec![sym("ldur-x"), 2, 0, 7],
+        vec![sym("lbl"), ".Lq"],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ])
+}
+
+/// The closure call through x0's own code word (x9 its closure) that ends most W9-3 capture-count fixtures.
+// local
+fn xav_a64_w93_own_call() -> Vec<Val> {
+    vec![vec![sym("ldur-x"), 16, 0, 4], vec![sym("blr"), 16]]
+}
+
+/// Negative W9-3 fixtures (direct entry): a function that reads x9 on entry is entered only through the code word of
+/// its own closure or by itself with its unmodified entry x9, so another function's guarded heap closure (a direct,
+/// conditional or rt_tail_guard transfer), a guarded parameter, a static record laundered through a call return or
+/// the heap, and a branch or call back to its own entry with another closure are refused.
+// local
+fn xav_a64_neg_w93_entry_cases() -> Vec<Val> {
+    let rd = "reads x9 as its closure environment but is entered directly, not through the code word of its own closure";
+    let other = (|nm: String| -> Vec<Val> {
+        xav_a64_w93_fn(nm, vec![vec![sym("movz"), 0, 7, 0], vec![sym("ret")]])
+    });
+    vec![
+        vec![
+            "a64-neg-w93-heap-other-direct-b",
+            None,
+            xav_a64_w93_heap("xfn_w93a1", "xfn_lam_9381o", 0, vec![
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("b"), "xfn_lam_9381"]
+            ], vec![other("xfn_lam_9381o"), xav_a64_w87_reader("xfn_lam_9381")]),
+            concat("xfn_w93a1@14: function xfn_lam_9381 ", rd)
+        ],
+        vec![
+            "a64-neg-w93-heap-other-direct-bl",
+            None,
+            xav_a64_w93_heap("xfn_w93a2", "xfn_lam_9382o", 0, vec![vec![sym("bl"), "xfn_lam_9382"]], vec![other("xfn_lam_9382o"), xav_a64_w87_reader("xfn_lam_9382")]),
+            concat("xfn_w93a2@12: function xfn_lam_9382 ", rd)
+        ],
+        vec![
+            "a64-neg-w93-heap-other-tailguard-entry",
+            None,
+            xav_a64_w93_heap("xfn_w93a3", "xfn_lam_9383o", 0, vec![
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("adr-lbl"), 10, "xfn_lam_9383"],
+                vec![sym("movz"), 11, 1, 0],
+                vec![sym("b"), "rt_tail_guard"]
+            ], vec![other("xfn_lam_9383o"), xav_a64_w87_reader("xfn_lam_9383")]),
+            "xfn_w93a3@16: rt_tail_guard target x10 is the entry of another function that reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w93-heap-other-cond-branch",
+            None,
+            xav_a64_w93_heap("xfn_w93a4", "xfn_lam_9384o", 0, vec![
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("cbz"), 1, "xfn_lam_9384"],
+                vec![sym("ret")]
+            ], vec![other("xfn_lam_9384o"), xav_a64_w87_reader("xfn_lam_9384")]),
+            concat("xfn_w93a4@14: function xfn_lam_9384 ", rd)
+        ],
+        vec![
+            "a64-neg-w93-param-direct-b",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93a5", vec![
+                        vec![sym("and-bm"), 17, 0, 0, 2],
+                        vec![sym("cmp-i"), 17, 4],
+                        vec![sym("bcond"), "ne", ".Lq"],
+                        vec![sym("mov-rr"), 9, 0],
+                        vec![sym("b"), "xfn_lam_9385"],
+                        vec![sym("lbl"), ".Lq"],
+                        vec![sym("ret")]
+                    ]),
+                    xav_a64_w87_reader("xfn_lam_9385")
+                ]
+            ],
+            concat("xfn_w93a5@5: function xfn_lam_9385 ", rd)
+        ],
+        vec![
+            "a64-neg-w93-launder-call-return",
+            None,
+            xav_a64_w87_call("xfn_w93a6", vec![
+                vec![sym("bl"), "xfn_w93a6r"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("bl"), "xfn_lam_9386"]
+            ], vec![
+                xav_a64_w93_fn("xfn_w93a6r", vec![vec![sym("adr-lbl-add"), 0, "xclo_w93a6r", 4], vec![sym("ret")]]),
+                xav_a64_w87_reader("xfn_lam_9386")
+            ]),
+            concat("xfn_w93a6@8: function xfn_lam_9386 ", rd)
+        ],
+        vec![
+            "a64-neg-w93-launder-heap-store",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93a7", vec![
+                        vec![sym("adr-lbl-add"), 0, "xclo_w93a7", 4],
+                        vec![sym("stur-x"), 0, 1, 7],
+                        vec![sym("ldur-x"), 2, 1, 7],
+                        vec![sym("and-bm"), 17, 2, 0, 2],
+                        vec![sym("cmp-i"), 17, 4],
+                        vec![sym("bcond"), "ne", ".Lq"],
+                        vec![sym("mov-rr"), 9, 2],
+                        vec![sym("b"), "xfn_lam_9387"],
+                        vec![sym("lbl"), ".Lq"],
+                        vec![sym("ret")]
+                    ]),
+                    xav_a64_w87_reader("xfn_lam_9387")
+                ]
+            ],
+            concat("xfn_w93a7@8: function xfn_lam_9387 ", rd)
+        ],
+        vec![
+            "a64-neg-w93-back-edge-other-closure",
+            None,
+            xav_a64_dump("xfn_lam_9388", vec![
+                vec![sym("lbl"), "xfn_lam_9388"],
+                vec![sym("ldur-x"), 0, 9, 36],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lq"],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("b"), "xfn_lam_9388"],
+                vec![sym("lbl"), ".Lq"],
+                vec![sym("ret")]
+            ]),
+            "xfn_lam_9388@6: branch back to the entry of a function that reads x9 as its closure environment with an x9 other than its unmodified entry closure"
+        ],
+        vec![
+            "a64-neg-w93-self-call-other-closure",
+            None,
+            xav_a64_dump("xfn_lam_9389", vec![
+                vec![sym("lbl"), "xfn_lam_9389"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldur-x"), 0, 9, 36],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lq"],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("bl"), "xfn_lam_9389"],
+                vec![sym("lbl"), ".Lq"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "xfn_lam_9389@8: function xfn_lam_9389 reads x9 as its closure environment but is entered again with an x9 other than its unmodified entry closure"
+        ],
+        vec![
+            "a64-neg-w93-self-tailguard-other-closure",
+            None,
+            xav_a64_dump("xfn_lam_9390", vec![
+                vec![sym("lbl"), "xfn_lam_9390"],
+                vec![sym("ldur-x"), 0, 9, 36],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lq"],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("adr-lbl"), 10, "xfn_lam_9390"],
+                vec![sym("movz"), 11, 1, 0],
+                vec![sym("b"), "rt_tail_guard"],
+                vec![sym("lbl"), ".Lq"],
+                vec![sym("ret")]
+            ]),
+            "xfn_lam_9390@8: rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ]
+    ]
+}
+
+/// Negative W9-3 fixtures (capture count, and the fxxor / movk audit of xa_irv_a64.aln): rt_alloc_clo must allocate
+/// at least the captured slots its closure body reads (a short or zero count, a count that is no constant, an
+/// unbounded extent, an undefined body, a tail transfer); a movk on a code-address marker is no exact constant (it made
+/// an `sub-ext sp` move sp by a whole code address while the verifier counted 16 bytes); a register in both unk-m and
+/// ctop-m stays in the pointer mask (`fxor` is bitwise OR there).
+// local
+fn xav_a64_neg_w93_alloc_cases() -> Vec<Val> {
+    let wd = ", whose closure environment escapes or is read at an unknown offset";
+    vec![
+        vec![
+            "a64-neg-w93-alloc-short",
+            None,
+            xav_a64_w93_heap("xfn_w93a11", "xfn_lam_9391", 1, xav_a64_w93_own_call(), vec![xav_a64_w93_fn("xfn_lam_9391", vec![vec![sym("ldur-x"), 0, 9, 44], vec![sym("ret")]])]),
+            "xfn_w93a11@7: rt_alloc_clo of xfn_lam_9391 allocates 1 captured slots, but its body reads 2"
+        ],
+        vec![
+            "a64-neg-w93-alloc-zero",
+            None,
+            xav_a64_w93_heap("xfn_w93a12", "xfn_lam_9392", 0, xav_a64_w93_own_call(), vec![xav_a64_w87_reader("xfn_lam_9392")]),
+            "xfn_w93a12@7: rt_alloc_clo of xfn_lam_9392 allocates 0 captured slots, but its body reads 1"
+        ],
+        vec![
+            "a64-neg-w93-alloc-nonconst-nenv",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93a13", vec![
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("adr-lbl"), 0, "xfn_lam_9393"],
+                        vec![sym("movz"), 1, 8, 0],
+                        vec![sym("mov-rr"), 2, 5],
+                        vec![sym("movz"), 3, 7, 0],
+                        vec![sym("bl"), "rt_alloc_clo"],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
+                    ]),
+                    xav_a64_w87_reader("xfn_lam_9393")
+                ]
+            ],
+            "xfn_w93a13@7: rt_alloc_clo of xfn_lam_9393 (its body reads 1 captured slots) with no same-block constant nenv in x2"
+        ],
+        vec![
+            "a64-neg-w93-alloc-indexed-env",
+            None,
+            xav_a64_w93_heap("xfn_w93a14", "xfn_lam_9394", 8, xav_a64_w93_own_call(), vec![xav_a64_w93_fn("xfn_lam_9394", vec![vec![sym("movz"), 1, 0, 0], vec![sym("ldr-rx"), 0, 9, 1, 1], vec![sym("ret")]])]),
+            concat("xfn_w93a14@7: rt_alloc_clo of xfn_lam_9394", wd)
+        ],
+        vec![
+            "a64-neg-w93-alloc-env-escape",
+            None,
+            xav_a64_w93_heap("xfn_w93a15", "xfn_lam_9395", 8, xav_a64_w93_own_call(), vec![xav_a64_w93_fn("xfn_lam_9395", vec![vec![sym("stur-x"), 9, 1, 7], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]])]),
+            concat("xfn_w93a15@7: rt_alloc_clo of xfn_lam_9395", wd)
+        ],
+        vec![
+            "a64-neg-w93-alloc-env-launder-call",
+            None,
+            xav_a64_w93_heap("xfn_w93a16", "xfn_lam_9396", 8, xav_a64_w93_own_call(), vec![
+                xav_a64_w93_fn("xfn_lam_9396", vec![
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("mov-rr"), 0, 9],
+                    vec![sym("bl"), "xfn_w93a16i"],
+                    vec![sym("ldur-x"), 1, 0, 44],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]),
+                xav_a64_w93_fn("xfn_w93a16i", vec![vec![sym("ret")]])
+            ]),
+            concat("xfn_w93a16@7: rt_alloc_clo of xfn_lam_9396", wd)
+        ],
+        vec![
+            "a64-neg-w93-alloc-derived-offset",
+            None,
+            xav_a64_w93_heap("xfn_w93a17", "xfn_lam_9397", 1, xav_a64_w93_own_call(), vec![xav_a64_w93_fn("xfn_lam_9397", vec![vec![sym("add-i"), 1, 9, 8], vec![sym("ldur-x"), 0, 1, 36], vec![sym("ret")]])]),
+            "xfn_w93a17@7: rt_alloc_clo of xfn_lam_9397 allocates 1 captured slots, but its body reads 2"
+        ],
+        vec![
+            "a64-neg-w93-alloc-copy-read",
+            None,
+            xav_a64_w93_heap("xfn_w93a18", "xfn_lam_9398", 2, xav_a64_w93_own_call(), vec![xav_a64_w93_fn("xfn_lam_9398", vec![vec![sym("mov-rr"), 1, 9], vec![sym("ldur-x"), 0, 1, 52], vec![sym("ret")]])]),
+            "xfn_w93a18@7: rt_alloc_clo of xfn_lam_9398 allocates 2 captured slots, but its body reads 3"
+        ],
+        vec![
+            "a64-neg-w93-alloc-loop-pointer",
+            None,
+            xav_a64_w93_heap("xfn_w93a19", "xfn_lam_9399", 8, xav_a64_w93_own_call(), vec![
+                xav_a64_w93_fn("xfn_lam_9399", vec![
+                    vec![sym("add-i"), 1, 9, 36],
+                    vec![sym("lbl"), ".Lw93l"],
+                    vec![sym("ldur-x"), 0, 1, 0],
+                    vec![sym("add-i"), 1, 1, 8],
+                    vec![sym("cbnz"), 0, ".Lw93l"],
+                    vec![sym("ret")]
+                ])
+            ]),
+            concat("xfn_w93a19@7: rt_alloc_clo of xfn_lam_9399", wd)
+        ],
+        vec![
+            "a64-neg-w93-alloc-env-closure-arg",
+            None,
+            xav_a64_w93_heap("xfn_w93a25", "xfn_lam_9402", 8, xav_a64_w93_own_call(), vec![xav_a64_w93_clo_reader("xfn_lam_9402", 5)]),
+            concat("xfn_w93a25@7: rt_alloc_clo of xfn_lam_9402", wd)
+        ],
+        vec![
+            "a64-neg-w93-alloc-env-self-store",
+            None,
+            xav_a64_w93_heap("xfn_w93a26", "xfn_lam_9403", 1, xav_a64_w93_own_call(), vec![
+                xav_a64_w93_fn("xfn_lam_9403", vec![
+                    vec![sym("stur-x"), 9, 9, 36],
+                    vec![sym("ldur-x"), 1, 9, 36],
+                    vec![sym("ldur-x"), 0, 1, 44],
+                    vec![sym("ret")]
+                ])
+            ]),
+            concat("xfn_w93a26@7: rt_alloc_clo of xfn_lam_9403", wd)
+        ],
+        vec![
+            "a64-neg-w93-alloc-arity-short",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93a27", vec![
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("adr-lbl"), 0, "xfn_lam_9404"],
+                        vec![sym("movz"), 1, 1, 0],
+                        vec![sym("movz"), 2, 0, 0],
+                        vec![sym("movz"), 3, 7, 0],
+                        vec![sym("bl"), "rt_alloc_clo"],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9404", vec![vec![sym("mov-rr"), 0, 4], vec![sym("ret")]])
+                ]
+            ],
+            "xfn_w93a27@7: rt_alloc_clo of xfn_lam_9404 declares arity 1 in x1, but its body reads 5 argument registers"
+        ],
+        vec![
+            "a64-neg-w93-alloc-arity-nonconst",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93a28", vec![
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("adr-lbl"), 0, "xfn_lam_9405"],
+                        vec![sym("mov-rr"), 1, 5],
+                        vec![sym("movz"), 2, 0, 0],
+                        vec![sym("movz"), 3, 7, 0],
+                        vec![sym("bl"), "rt_alloc_clo"],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9405", vec![vec![sym("add-i"), 0, 0, 8], vec![sym("ret")]])
+                ]
+            ],
+            "xfn_w93a28@7: rt_alloc_clo of xfn_lam_9405 declares arity <no same-block constant> in x1, but its body reads 1 argument registers"
+        ],
+        vec![
+            "a64-neg-w93-alloc-undefined",
+            None,
+            xav_a64_w93_heap("xfn_w93a20", "xfn_lam_9400", 8, xav_a64_w93_own_call(), None),
+            "xfn_w93a20@3: forbidden cross-unit adr-lbl of non-exported code label: xfn_lam_9400"
+        ],
+        vec![
+            "a64-neg-w93-alloc-tail-short",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93a21", vec![
+                        vec![sym("adr-lbl"), 0, "xfn_lam_9401"],
+                        vec![sym("movz"), 1, 8, 0],
+                        vec![sym("movz"), 2, 0, 0],
+                        vec![sym("movz"), 3, 7, 0],
+                        vec![sym("b"), "rt_alloc_clo"]
+                    ]),
+                    xav_a64_w87_reader("xfn_lam_9401")
+                ]
+            ],
+            "xfn_w93a21@5: rt_alloc_clo of xfn_lam_9401 allocates 0 captured slots, but its body reads 1"
+        ],
+        vec![
+            "a64-neg-w93-movk-mark-sp",
+            None,
+            xav_a64_dump("xfn_w93a22", vec![
+                vec![sym("lbl"), "xfn_w93a22"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl"), 1, "xfn_w93a22"],
+                vec![sym("movk"), 1, 16, 0],
+                vec![sym("sub-ext"), 31, 31, 1],
+                vec![sym("movz"), 2, 7, 0],
+                vec![sym("stur-x"), 2, 31, 0],
+                vec![sym("add-ext"), 31, 31, 1],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "xfn_w93a22@5: unknown dynamic sp adjustment"
+        ],
+        vec![
+            "a64-neg-w93-ptrmask-overlap-adr-str",
+            None,
+            xav_a64_dump("xfn_w93a23", vec![
+                vec![sym("lbl"), "xfn_w93a23"],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("adr-str-x"), 1, 16, "xglb_w93a23"],
+                vec![sym("ret")]
+            ]),
+            "xfn_w93a23@2: forbidden adr-str-x escaping TC/frame/stack pointer to global"
+        ],
+        vec![
+            "a64-neg-w93-ptrmask-overlap-fmov",
+            None,
+            xav_a64_dump("xfn_w93a24", vec![
+                vec![sym("lbl"), "xfn_w93a24"],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("fmov-dx"), 0, 1],
+                vec![sym("ret")]
+            ]),
+            "xfn_w93a24@2: forbidden move of TC/frame/stack pointer into FP/SIMD register"
+        ]
+    ]
+}
+
+/// Positive W9-3 fixtures: rt_alloc_clo covering every captured slot the body reads (exactly, through a derived pointer,
+/// or none beyond the closure head), a body re-entering itself with its unmodified entry x9 (rt_tail_guard, a branch
+/// after a copy round trip), and a movk on a tracked constant that stays exact.
+// local
+fn xav_a64_w93_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-w93-alloc-exact",
+            true,
+            xav_a64_w93_heap("xfn_w93ap1", "xfn_lam_9411", 3, xav_a64_w93_own_call(), vec![
+                xav_a64_w93_fn("xfn_lam_9411", vec![
+                    vec![sym("ldur-x"), 0, 9, 36],
+                    vec![sym("ldur-x"), 1, 9, 44],
+                    vec![sym("ldur-x"), 2, 9, 52],
+                    vec![sym("ret")]
+                ])
+            ])
+        ],
+        vec![
+            "a64-pos-w93-alloc-head-only",
+            true,
+            xav_a64_w93_heap("xfn_w93ap2", "xfn_lam_9412", 0, xav_a64_w93_own_call(), vec![xav_a64_w93_fn("xfn_lam_9412", vec![vec![sym("ldur-x"), 0, 9, 4], vec![sym("ldur-x"), 1, 9, 28], vec![sym("ret")]])])
+        ],
+        vec![
+            "a64-pos-w93-alloc-derived",
+            true,
+            xav_a64_w93_heap("xfn_w93ap3", "xfn_lam_9413", 2, xav_a64_w93_own_call(), vec![xav_a64_w93_fn("xfn_lam_9413", vec![vec![sym("add-i"), 1, 9, 8], vec![sym("ldur-x"), 0, 1, 36], vec![sym("ret")]])])
+        ],
+        vec![
+            "a64-pos-w93-self-tailguard",
+            true,
+            xav_a64_dump("xfn_lam_9414", vec![
+                vec![sym("lbl"), "xfn_lam_9414"],
+                vec![sym("ldur-x"), 0, 9, 36],
+                vec![sym("cbz"), 0, ".Lq"],
+                vec![sym("adr-lbl"), 10, "xfn_lam_9414"],
+                vec![sym("movz"), 11, 1, 0],
+                vec![sym("b"), "rt_tail_guard"],
+                vec![sym("lbl"), ".Lq"],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w93-copy-round-trip-back-edge",
+            true,
+            xav_a64_dump("xfn_lam_9415", vec![
+                vec![sym("lbl"), "xfn_lam_9415"],
+                vec![sym("mov-rr"), 1, 9],
+                vec![sym("ldur-x"), 0, 9, 36],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("cbz"), 0, ".Lq"],
+                vec![sym("b"), "xfn_lam_9415"],
+                vec![sym("lbl"), ".Lq"],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w93-stale-env-copy-closure-call",
+            true,
+            xav_a64_w93_heap("xfn_w93ap7", "xfn_lam_9416", 1, xav_a64_w93_own_call(), vec![xav_a64_w93_clo_reader("xfn_lam_9416", 1)])
+        ],
+        vec![
+            "a64-pos-w93-alloc-arity-exact",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93ap8", vec![
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("adr-lbl"), 0, "xfn_lam_9417"],
+                        vec![sym("movz"), 1, 2, 0],
+                        vec![sym("movz"), 2, 0, 0],
+                        vec![sym("movz"), 3, 7, 0],
+                        vec![sym("bl"), "rt_alloc_clo"],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9417", vec![vec![sym("add-r"), 0, 0, 1], vec![sym("ret")]])
+                ]
+            ]
+        ],
+        vec![
+            "a64-pos-w93-arity0-funcall-tail",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93ap9", vec![
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("adr-lbl"), 0, "xfn_lam_9418"],
+                        vec![sym("movz"), 1, 0, 0],
+                        vec![sym("movz"), 2, 1, 0],
+                        vec![sym("movz"), 3, 7, 0],
+                        vec![sym("bl"), "rt_alloc_clo"],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9418", vec![vec![sym("ldur-x"), 0, 9, 36], vec![sym("b"), "xfn_w93ap9f"]]),
+                    xav_a64_w93_fn("xfn_w93ap9f", vec![
+                        vec![sym("and-bm"), 1, 0, 0, 2],
+                        vec![sym("cmp-i"), 1, 4],
+                        vec![sym("bcond"), "ne", ".Lq"],
+                        vec![sym("ldur-x"), 17, 0, 12],
+                        vec![sym("cbnz"), 17, ".Lq"],
+                        vec![sym("mov-rr"), 9, 0],
+                        vec![sym("ldur-x"), 16, 9, 4],
+                        vec![sym("br"), 16],
+                        vec![sym("lbl"), ".Lq"],
+                        vec![sym("ret")]
+                    ])
+                ]
+            ]
+        ],
+        vec![
+            "a64-pos-w93-mv2-return-arity0",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    xav_a64_w93_fn("xfn_w93ap10", vec![
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("adr-lbl"), 0, "xfn_lam_9419"],
+                        vec![sym("movz"), 1, 0, 0],
+                        vec![sym("movz"), 2, 1, 0],
+                        vec![sym("movz"), 3, 7, 0],
+                        vec![sym("bl"), "rt_alloc_clo"],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
+                    ]),
+                    xav_a64_w93_fn("xfn_lam_9419", vec![
+                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                        vec![sym("mov-rr"), 29, 31],
+                        vec![sym("ldur-x"), 0, 9, 36],
+                        vec![sym("mov-rr"), 1, 0],
+                        vec![sym("movz"), 16, 2, 0],
+                        vec![sym("str-x"), 16, 28, 216],
+                        vec![sym("ldr-x"), 16, 29, 0],
+                        vec![sym("str-x"), 16, 28, 224],
+                        vec![sym("mov-rr"), 31, 29],
+                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                        vec![sym("ret")]
+                    ])
+                ]
+            ]
+        ],
+        vec![
+            "a64-pos-w93-movk-const-sp",
+            true,
+            xav_a64_dump("xfn_w93ap6", vec![
+                vec![sym("lbl"), "xfn_w93ap6"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("movz"), 1, 16, 0],
+                vec![sym("movk"), 1, 0, 1],
+                vec![sym("sub-ext"), 31, 31, 1],
+                vec![sym("movz"), 2, 7, 0],
+                vec![sym("stur-x"), 2, 31, 0],
+                vec![sym("add-ext"), 31, 31, 1],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
             ])
         ]
     ]
@@ -6043,7 +6675,16 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                     xav_a64_neg_w7_env_cases(),
                                                                     append(
                                                                         xav_a64_neg_w8_cases(),
-                                                                        append(xav_a64_neg_w8r2_cases(), append(xav_a64_neg_w87_cases(), xav_a64_neg_r85b_cases()))
+                                                                        append(
+                                                                            xav_a64_neg_w8r2_cases(),
+                                                                            append(
+                                                                                xav_a64_neg_w87_cases(),
+                                                                                append(
+                                                                                    xav_a64_neg_r85b_cases(),
+                                                                                    append(xav_a64_neg_w93_entry_cases(), xav_a64_neg_w93_alloc_cases())
+                                                                                )
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -6067,7 +6708,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
             xav_a64_b4_pos_cases(),
             append(
                 xav_a64_w6_pos_cases(),
-                append(xav_a64_w7_fuel_pos_cases(), append(xav_a64_w8_pos_cases(), xav_a64_w87_pos_cases()))
+                append(
+                    xav_a64_w7_fuel_pos_cases(),
+                    append(xav_a64_w8_pos_cases(), append(xav_a64_w87_pos_cases(), xav_a64_w93_pos_cases()))
+                )
             )
         )
     ));

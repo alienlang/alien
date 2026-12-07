@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 30 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7165,7 +7165,8 @@ func xavAirNegGroup46() []any {
 						[]any{13, 11, 7},
 						[]any{5, "ne", ".Lw87x"},
 						[]any{1, 10, 7},
-						[]any{7, "xfn_lam_8705"},
+						[]any{2, 11, 10, 4},
+						[]any{60, 11},
 						[]any{0, ".Lw87x"},
 						[]any{21},
 					},
@@ -7462,16 +7463,7 @@ func xavAirNegGroup47() []any {
 					0,
 					80,
 					true,
-					[]any{
-						[]any{0, "xfn:r85g1"},
-						[]any{14, 11, 7, -4},
-						[]any{13, 11, 7},
-						[]any{5, "ne", ".Lr85x"},
-						[]any{1, 10, 7},
-						[]any{7, "xfn:r85e1"},
-						[]any{0, ".Lr85x"},
-						[]any{21},
-					},
+					[]any{[]any{0, "xfn:r85g1"}, []any{15, 11, "xfn:r85e1"}, []any{21}},
 				},
 				[]any{"xfn:r85e1", 0, 80, true, []any{[]any{0, "xfn:r85e1"}, []any{2, 0, 10, 36}, []any{21}}},
 			},
@@ -7487,16 +7479,7 @@ func xavAirNegGroup47() []any {
 					0,
 					80,
 					true,
-					[]any{
-						[]any{0, "xfn:r85g2"},
-						[]any{14, 11, 7, -4},
-						[]any{13, 11, 7},
-						[]any{5, "ne", ".Lr85x"},
-						[]any{1, 10, 7},
-						[]any{7, "xfn:r85e2"},
-						[]any{0, ".Lr85x"},
-						[]any{21},
-					},
+					[]any{[]any{0, "xfn:r85g2"}, []any{15, 11, "xfn:r85e2"}, []any{21}},
 				},
 				[]any{"xfn:r85e2", 0, 80, true, []any{[]any{0, "xfn:r85e2"}, []any{7, "xfn_lam_8502"}}},
 				[]any{
@@ -7603,16 +7586,7 @@ func xavAirNegGroup47() []any {
 					0,
 					80,
 					true,
-					[]any{
-						[]any{0, "xfn_r85c3"},
-						[]any{14, 11, 7, -4},
-						[]any{13, 11, 7},
-						[]any{5, "ne", ".Lr85x"},
-						[]any{1, 10, 7},
-						[]any{7, "xfn_xa_top_o9c3_"},
-						[]any{0, ".Lr85x"},
-						[]any{21},
-					},
+					[]any{[]any{0, "xfn_r85c3"}, []any{15, 11, "xfn_xa_top_o9c3_"}, []any{21}},
 				},
 				[]any{
 					"xfn_xa_top_o9c3_",
@@ -7634,16 +7608,7 @@ func xavAirNegGroup47() []any {
 					0,
 					80,
 					true,
-					[]any{
-						[]any{0, "xfn_r85d1"},
-						[]any{14, 11, 7, -4},
-						[]any{13, 11, 7},
-						[]any{5, "ne", ".Lr85x"},
-						[]any{1, 10, 7},
-						[]any{7, "xfn_r85d1e"},
-						[]any{0, ".Lr85x"},
-						[]any{21},
-					},
+					[]any{[]any{0, "xfn_r85d1"}, []any{15, 11, "xfn_r85d1e"}, []any{21}},
 				},
 				[]any{"xfn_r85d1e", 0, 80, true, []any{[]any{0, "xfn_r85d1e"}, []any{2, 0, 10, 36}, []any{21}}},
 			},
@@ -7659,16 +7624,7 @@ func xavAirNegGroup47() []any {
 					0,
 					80,
 					true,
-					[]any{
-						[]any{0, "xfn_r85d2"},
-						[]any{14, 11, 7, -4},
-						[]any{13, 11, 7},
-						[]any{5, "ne", ".Lr85x"},
-						[]any{1, 10, 7},
-						[]any{7, "xfn_r85d2e"},
-						[]any{0, ".Lr85x"},
-						[]any{21},
-					},
+					[]any{[]any{0, "xfn_r85d2"}, []any{15, 11, "xfn_r85d2e"}, []any{21}},
 				},
 				[]any{"xfn_r85d2e", 0, 80, true, []any{[]any{0, "xfn_r85d2e"}, []any{7, "xfn_lam_85d2"}}},
 				[]any{
@@ -7680,6 +7636,544 @@ func xavAirNegGroup47() []any {
 				},
 			},
 		}),
+	}
+}
+
+// W9-3 negative case `name`: a framed function `fname` that allocates a heap closure for `code` with `nenv` captured
+// slots (rt_alloc_clo), guards it, makes it the environment r10 (rdi no longer the code address) and then runs
+// `tail` (the transfer under test, from instruction 15), plus the extra function entries `more`.
+// local
+func xavW93Heap(name string, fname string, code string, nenv int64, tail []any, more []any) []any {
+	return alCons(name, []any{
+		alSym("xa-air-mir-dump"),
+		"neg",
+		nil,
+		nil,
+		alCons([]any{
+			fname,
+			0,
+			80,
+			true,
+			append(
+				[]any{
+					[]any{0, fname},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{15, 7, code},
+					[]any{4, 6, 8},
+					[]any{4, 2, nenv},
+					[]any{4, 1, 7},
+					[]any{9, "rt_alloc_clo"},
+					[]any{14, 11, 0, -4},
+					[]any{13, 11, 7},
+					[]any{5, "ne", ".Lw93x"},
+					[]any{1, 10, 0},
+					[]any{4, 7, 8},
+				},
+				append(tail, []any{[]any{0, ".Lw93x"}, []any{1, 4, 5}, []any{19, 5}, []any{21}}),
+			),
+		}, more),
+	})
+}
+
+// W9-3 fixture: the unframed function entry `fname` whose body is `insts` after its entry label.
+// local
+func xavW93Fn(fname string, insts []any) []any {
+	return []any{fname, 0, 80, true, alCons([]any{0, fname}, insts)}
+}
+
+// W9-3 closure body `fname` that copies its environment r10 into rsi (as compiled lambdas do), loads its first
+// captured slot as a closure, calls it after an arity-`k` guard and dereferences the call result: rsi is an argument
+// of that call (and the result may be the environment) only when `k` is at least 2 (xav-amir-clo-arity-mask).
+// local
+func xavW93CloReader(fname string, k int64) []any {
+	return xavW93Fn(
+		fname,
+		[]any{
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 0},
+			[]any{12, 4, 8},
+			[]any{1, 6, 10},
+			[]any{2, 0, 10, 36},
+			[]any{14, 11, 0, -4},
+			[]any{13, 11, 7},
+			[]any{5, "ne", ".Lw93q"},
+			[]any{2, 11, 0, 12},
+			[]any{10, 11, k},
+			[]any{5, "ne", ".Lw93q"},
+			[]any{1, 10, 0},
+			[]any{1, 7, 0},
+			[]any{2, 11, 0, 4},
+			[]any{59, 11},
+			[]any{2, 1, 0, 7},
+			[]any{0, ".Lw93q"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+}
+
+// Negative suite group 48 (W9-3): a closure body that reads r10 on entry is entered only through the code word of its
+// own closure (or by itself with its unmodified entry r10): another function's guarded heap closure, a static record
+// laundered through a call return or the heap, and a jump back with another closure are refused.
+// local
+func xavAirNegGroup48() []any {
+	return []any{
+		xavW93Heap(
+			"air-mir-neg-w93-heap-other-direct-jmp",
+			"xfn_w93c_1",
+			"xfn_lam_9301o",
+			0,
+			[]any{[]any{1, 4, 5}, []any{19, 5}, []any{7, "xfn_lam_9301"}},
+			[]any{
+				xavW93Fn("xfn_lam_9301o", []any{[]any{4, 0, 7}, []any{21}}),
+				xavW93Fn("xfn_lam_9301", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-heap-other-direct-call",
+			"xfn_w93c_2",
+			"xfn_lam_9302o",
+			0,
+			[]any{[]any{9, "xfn_lam_9302"}},
+			[]any{
+				xavW93Fn("xfn_lam_9302o", []any{[]any{4, 0, 7}, []any{21}}),
+				xavW93Fn("xfn_lam_9302", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-heap-other-tailguard-entry",
+			"xfn_w93c_3",
+			"xfn_lam_9303o",
+			0,
+			[]any{
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{15, 11, "xfn_lam_9303"},
+				[]any{4, 0, 1},
+				[]any{7, "rt_tail_guard"},
+			},
+			[]any{
+				xavW93Fn("xfn_lam_9303o", []any{[]any{4, 0, 7}, []any{21}}),
+				xavW93Fn("xfn_lam_9303", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-heap-other-callr-entry",
+			"xfn_w93c_4",
+			"xfn_lam_9304o",
+			0,
+			[]any{[]any{15, 11, "xfn_lam_9304"}, []any{59, 11}},
+			[]any{
+				xavW93Fn("xfn_lam_9304o", []any{[]any{4, 0, 7}, []any{21}}),
+				xavW93Fn("xfn_lam_9304", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-heap-other-jcc",
+			"xfn_w93c_5",
+			"xfn_lam_9305o",
+			0,
+			[]any{[]any{1, 4, 5}, []any{19, 5}, []any{10, 7, 0}, []any{5, "e", "xfn_lam_9305"}, []any{21}},
+			[]any{
+				xavW93Fn("xfn_lam_9305o", []any{[]any{4, 0, 7}, []any{21}}),
+				xavW93Fn("xfn_lam_9305", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		),
+		alCons("air-mir-neg-w93-param-direct-jmp", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_w93c_6",
+					[]any{
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw93x"},
+						[]any{1, 10, 7},
+						[]any{7, "xfn_lam_9306"},
+						[]any{0, ".Lw93x"},
+						[]any{21},
+					},
+				),
+				xavW93Fn("xfn_lam_9306", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		}),
+		alCons("air-mir-neg-w93-launder-call-return", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_w93c_7",
+					[]any{
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 8},
+						[]any{9, "xfn_w93c_7r"},
+						[]any{14, 11, 0, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw93x"},
+						[]any{1, 10, 0},
+						[]any{9, "xfn_lam_9307"},
+						[]any{0, ".Lw93x"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				),
+				xavW93Fn("xfn_w93c_7r", []any{[]any{15, 0, "xclo_w93c_7r"}, []any{11, 0, 4}, []any{21}}),
+				xavW93Fn("xfn_lam_9307", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		}),
+		alCons("air-mir-neg-w93-launder-heap-store", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_w93c_8",
+					[]any{
+						[]any{15, 0, "xclo_w93c_8"},
+						[]any{11, 0, 4},
+						[]any{3, 7, 7, 0},
+						[]any{2, 1, 7, 7},
+						[]any{14, 11, 1, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw93x"},
+						[]any{1, 10, 1},
+						[]any{7, "xfn_lam_9308"},
+						[]any{0, ".Lw93x"},
+						[]any{21},
+					},
+				),
+				xavW93Fn("xfn_lam_9308", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		}),
+		alCons("air-mir-neg-w93-back-edge-other-closure", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_lam_9309",
+					[]any{
+						[]any{2, 0, 10, 36},
+						[]any{14, 11, 6, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw93q"},
+						[]any{1, 10, 6},
+						[]any{7, "xfn_lam_9309"},
+						[]any{0, ".Lw93q"},
+						[]any{21},
+					},
+				),
+			},
+		}),
+		alCons("air-mir-neg-w93-self-call-other-closure", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_lam_9310",
+					[]any{
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 8},
+						[]any{2, 0, 10, 36},
+						[]any{14, 11, 6, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw93q"},
+						[]any{1, 10, 6},
+						[]any{9, "xfn_lam_9310"},
+						[]any{0, ".Lw93q"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				),
+			},
+		}),
+		alCons("air-mir-neg-w93-self-tailguard-other-closure", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_lam_9311",
+					[]any{
+						[]any{2, 0, 10, 36},
+						[]any{14, 11, 6, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw93q"},
+						[]any{1, 10, 6},
+						[]any{15, 11, "xfn_lam_9311"},
+						[]any{4, 0, 1},
+						[]any{7, "rt_tail_guard"},
+						[]any{0, ".Lw93q"},
+						[]any{21},
+					},
+				),
+			},
+		}),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-short",
+			"xfn_w93c_12",
+			"xfn_lam_9312",
+			1,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{xavW93Fn("xfn_lam_9312", []any{[]any{2, 0, 10, 44}, []any{21}})},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-zero",
+			"xfn_w93c_13",
+			"xfn_lam_9313",
+			0,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{xavW93Fn("xfn_lam_9313", []any{[]any{2, 0, 10, 36}, []any{21}})},
+		),
+		alCons("air-mir-neg-w93-alloc-nonconst-nenv", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_w93c_14",
+					[]any{
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 8},
+						[]any{15, 7, "xfn_lam_9314"},
+						[]any{1, 2, 6},
+						[]any{4, 6, 8},
+						[]any{4, 1, 7},
+						[]any{9, "rt_alloc_clo"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				),
+				xavW93Fn("xfn_lam_9314", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		}),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-indexed-env",
+			"xfn_w93c_15",
+			"xfn_lam_9315",
+			8,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{xavW93Fn("xfn_lam_9315", []any{[]any{4, 1, 0}, []any{44, 0, 10, 1}, []any{21}})},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-env-escape",
+			"xfn_w93c_16",
+			"xfn_lam_9316",
+			8,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{xavW93Fn("xfn_lam_9316", []any{[]any{3, 7, 7, 10}, []any{2, 0, 10, 36}, []any{21}})},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-env-launder-call",
+			"xfn_w93c_17",
+			"xfn_lam_9317",
+			8,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{
+				xavW93Fn(
+					"xfn_lam_9317",
+					[]any{
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 8},
+						[]any{1, 7, 10},
+						[]any{9, "xfn_w93c_17i"},
+						[]any{2, 0, 0, 44},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				),
+				xavW93Fn("xfn_w93c_17i", []any{[]any{1, 0, 7}, []any{21}}),
+			},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-derived-offset",
+			"xfn_w93c_18",
+			"xfn_lam_9318",
+			1,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{xavW93Fn("xfn_lam_9318", []any{[]any{14, 0, 10, 8}, []any{2, 1, 0, 36}, []any{21}})},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-copy-read",
+			"xfn_w93c_19",
+			"xfn_lam_9319",
+			2,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{xavW93Fn("xfn_lam_9319", []any{[]any{1, 1, 10}, []any{2, 0, 1, 52}, []any{21}})},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-loop-pointer",
+			"xfn_w93c_20",
+			"xfn_lam_9320",
+			8,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{
+				xavW93Fn(
+					"xfn_lam_9320",
+					[]any{
+						[]any{14, 0, 10, 36},
+						[]any{0, ".Lw93l"},
+						[]any{2, 1, 0, 0},
+						[]any{11, 0, 8},
+						[]any{10, 1, 7},
+						[]any{5, "ne", ".Lw93l"},
+						[]any{21},
+					},
+				),
+			},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-undefined",
+			"xfn_w93c_21",
+			"xfn_lam_9321",
+			8,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			nil,
+		),
+		alCons("air-mir-neg-w93-alloc-tail-short", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_w93c_22",
+					[]any{
+						[]any{15, 7, "xfn_lam_9322"},
+						[]any{4, 6, 8},
+						[]any{4, 2, 0},
+						[]any{4, 1, 7},
+						[]any{7, "rt_alloc_clo"},
+					},
+				),
+				xavW93Fn("xfn_lam_9322", []any{[]any{2, 0, 10, 36}, []any{21}}),
+			},
+		}),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-env-closure-arg",
+			"xfn_w93c_23",
+			"xfn_lam_9323",
+			8,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{xavW93CloReader("xfn_lam_9323", 2)},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-env-self-store",
+			"xfn_w93c_24",
+			"xfn_lam_9324",
+			1,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{
+				xavW93Fn(
+					"xfn_lam_9324",
+					[]any{[]any{3, 10, 36, 10}, []any{2, 1, 10, 36}, []any{2, 0, 1, 44}, []any{21}},
+				),
+			},
+		),
+		xavW93Heap(
+			"air-mir-neg-w93-alloc-env-copy-self-store",
+			"xfn_w93c_25",
+			"xfn_lam_9325",
+			1,
+			[]any{[]any{2, 11, 10, 4}, []any{59, 11}},
+			[]any{
+				xavW93Fn(
+					"xfn_lam_9325",
+					[]any{[]any{1, 0, 10}, []any{3, 0, 36, 0}, []any{2, 1, 10, 36}, []any{2, 0, 1, 44}, []any{21}},
+				),
+			},
+		),
+		alCons("air-mir-neg-w93-alloc-arity-short", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_w93c_26",
+					[]any{
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 8},
+						[]any{15, 7, "xfn_lam_9326"},
+						[]any{4, 6, 1},
+						[]any{4, 2, 0},
+						[]any{4, 1, 7},
+						[]any{9, "rt_alloc_clo"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				),
+				xavW93Fn("xfn_lam_9326", []any{[]any{1, 0, 6}, []any{21}}),
+			},
+		}),
+		alCons("air-mir-neg-w93-alloc-arity-nonconst", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				xavW93Fn(
+					"xfn_w93c_27",
+					[]any{
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 8},
+						[]any{15, 7, "xfn_lam_9327"},
+						[]any{1, 6, 2},
+						[]any{4, 2, 0},
+						[]any{4, 1, 7},
+						[]any{9, "rt_alloc_clo"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				),
+				xavW93Fn("xfn_lam_9327", []any{[]any{1, 0, 7}, []any{21}}),
+			},
+		}),
+		xavW93Heap(
+			"air-mir-neg-w93-head-only-reader-callr-entry",
+			"xfn_w93c_28",
+			"xfn_lam_9328o",
+			0,
+			[]any{[]any{15, 11, "xfn_lam_9328"}, []any{59, 11}},
+			[]any{
+				xavW93Fn("xfn_lam_9328o", []any{[]any{4, 0, 7}, []any{21}}),
+				xavW93Fn("xfn_lam_9328", []any{[]any{2, 0, 10, 4}, []any{21}}),
+			},
+		),
 	}
 }
 

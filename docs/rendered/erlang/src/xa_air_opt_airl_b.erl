@@ -5585,7 +5585,14 @@ xa_air_opt_l_kind_guard_fold(Fn) ->
 %% invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn),
 %% and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
 xa_air_opt_l_fn(Fn0) ->
-    xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(Fn0)))))))).
+    F0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(Fn0)))),
+    F1 = xa_air_opt_licm_fn(F0),
+    Caps1 = xa_air_fn_caps(F1),
+    F2 = case ((not (F1 =:= F0)) andalso is_number(Caps1) andalso (not ((Caps1 band 512) =:= 0))) of
+        true -> xa_air_opt_l_fn_core(F1);
+        false -> F1
+    end,
+    xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_loop_fn(F2))).
 
 %% The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 %% strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
@@ -5637,14 +5644,25 @@ xa_air_opt_l_fn_core(Fn0) ->
         true -> xa_air_opt_l_sb_pos_core(SpBlks, Blkidx1, nil, HasHnd, HasHcase);
         false -> [SpBlks]
     end,
-    SpBlks2 = al_car(Sp2),
-    Sp2Nb = al_len(SpBlks2),
-    Sp2Grown = (not (Sp2Nb =:= SpNb)),
-    Blkidx2 = case al_truthy(Sp2Grown) of
-        true -> xa_air_opt_l_build_blkidx(SpBlks2, 0, Sp2Nb, #{});
+    SpBlks2a = al_car(Sp2),
+    Sp2aNb = al_len(SpBlks2a),
+    Sp2Grown = (not (Sp2aNb =:= SpNb)),
+    Blkidx2a = case al_truthy(Sp2Grown) of
+        true -> xa_air_opt_l_build_blkidx(SpBlks2a, 0, Sp2aNb, #{});
         false -> Blkidx1
     end,
-    Valtbl2 = case al_truthy(Sp2Grown) of
+    Sp3 = case al_truthy(Sp2Grown) of
+        true -> xa_air_opt_l_sb_pos_core(SpBlks2a, Blkidx2a, nil, HasHnd, HasHcase);
+        false -> [SpBlks2a]
+    end,
+    SpBlks2 = al_car(Sp3),
+    Sp2Nb = al_len(SpBlks2),
+    Sp3Grown = (not (Sp2Nb =:= Sp2aNb)),
+    Blkidx2 = case al_truthy(Sp3Grown) of
+        true -> xa_air_opt_l_build_blkidx(SpBlks2, 0, Sp2Nb, #{});
+        false -> Blkidx2a
+    end,
+    Valtbl2 = case (al_truthy(Sp2Grown) orelse al_truthy(Sp3Grown)) of
         true ->
             Vr2 = xa_air_opt_rebuild_vt_loop(SpBlks2, 0, Sp2Nb, #{}, nil, 0),
             case (Vr2 =:= nil orelse Vr2 =:= []) of
@@ -5653,11 +5671,11 @@ xa_air_opt_l_fn_core(Fn0) ->
             end;
         false -> Valtbl1
     end,
-    Tr0 = case (al_truthy(al_cdr(Sp)) orelse al_truthy(al_cdr(Sp2))) of
+    Tr0 = case (al_truthy(al_cdr(Sp)) orelse al_truthy(al_cdr(Sp2)) orelse al_truthy(al_cdr(Sp3))) of
         true -> xa_air_opt_l_jump_thread_core_opt(SpBlks2, HasHcase);
         false -> [SpBlks2]
     end,
-    Rr1 = case (al_truthy(al_cdr(Sp)) orelse al_truthy(al_cdr(Sp2))) of
+    Rr1 = case (al_truthy(al_cdr(Sp)) orelse al_truthy(al_cdr(Sp2)) orelse al_truthy(al_cdr(Sp3))) of
         true -> nil;
         false -> Rr0
     end,

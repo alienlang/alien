@@ -21,7 +21,8 @@
           UlSpec make-ulspec ulspec-dtype ulspec-numel ulspec-off ulspec-bytes rt-ul-plan-offsets
           rt-ul-buf-stage-bytes! rt-ul-buf-stage-u8-vec! rt-ul-buf-stage-f32-vec! rt-ul-buf-stage-i64-vec!
           rt-upload-multi-from! rt-upload-multi-into-from! rt-upload-multi-into-from-overlap!
-          rt-download-multi-into-async! rt-download-multi-into-wait! rt-bulk-pipeline-step!)
+          rt-download-multi-into-async! rt-download-multi-into-wait! rt-bulk-pipeline-step!
+          rt-plan-run-async! rt-bulk-run-ul-dl! rt-bulk-pipeline-step-async! rt-bulk-pipeline-drain!)
 
   ;; Raw little-endian tensor storage, as accepted by single-tensor rt-upload-bytes.
   (struct BulkTensor (dtype str) (numel i64) (bytes str))
@@ -756,31 +757,37 @@
           (t (ul-header-loop (cdr xs) (if into (cdr hs) nil) into (fx+ off sz) cap
                              (cons (descriptor code n off sz h) acc)))))))
 
-  ;; Stamp the ticket and MLB1 descriptor table into the live UlBuf and commit the arena upload RPC.
-  (def- ul-commit ((sess rt/RtSession) (b UlBuf) (specs (list UlSpec)) (targets (list i64))
-                   (verb str) (into bool)) -> (r/Result (list i64) str) (!io !fs !fs-ro !net !try)
+  ;; Stamp a fresh ticket and the MLB1 descriptor table into the live UlBuf, returning the upload
+  ;; arguments "<size> <ticket> @<id>" shared by the arena upload verbs and the fused UL_RUN_DL verb.
+  (def- ul-stage-header ((sess rt/RtSession) (b UlBuf) (specs (list UlSpec)) (targets (list i64)) (into bool))
+    -> (r/Result str str) (!io !fs !fs-ro)
     (let ((n (len specs)))
       (cond
         ((or (fx< n 1) (fx> n 256)) (r/Err "bulk upload requires 1..256 tensors"))
         ((and into (not (fx= n (len targets)))) (r/Err "bulk update requires matching target handles"))
         ((not (equal (ulbuf-dir b) (rt/rtsession-dir sess))) (r/Err "upload buffer belongs to another session"))
         ((not (rt-ul-buf-live? b)) (r/Err "upload buffer has been released"))
-        (t (let ((hdr-end (fx+ 8 (fx* 32 n))))
-             (if (fx> hdr-end (ulbuf-cap b)) (r/Err "upload buffer capacity too small for descriptor table")
-               (match (ul-header-loop specs targets into hdr-end (ulbuf-cap b)
-                                      (list (cat "MLB1" (bytes-u32 n))))
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok pair)
-                  (let* ((fsize (car pair)) (hdr (cdr pair))
-                         (ticket (sys-time-ns))
-                         (prefix (cat (word64 ticket) hdr))
-                         (plen (len prefix)))
-                    (if (not (fx= (fd-pwrite (ulbuf-fd b) prefix 0) plen))
-                      (r/Err "could not write bulk upload header")
-                      (match (finish-upload sess (cat verb " " (str fsize) " " (str ticket) " @" (str (ulbuf-id b))) n)
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok hs) (if (or (not into) (equal hs targets))
-                                     (r/Ok hs) (r/Err "bulk update target mismatch"))))))))))))))
+        ((fx> (fx+ 8 (fx* 32 n)) (ulbuf-cap b)) (r/Err "upload buffer capacity too small for descriptor table"))
+        (t (match (ul-header-loop specs targets into (fx+ 8 (fx* 32 n)) (ulbuf-cap b)
+                                  (list (cat "MLB1" (bytes-u32 n))))
+             ((r/Err e) (r/Err e))
+             ((r/Ok pair)
+              (let* ((ticket (sys-time-ns))
+                     (prefix (cat (word64 ticket) (cdr pair))))
+                (if (fx= (fd-pwrite (ulbuf-fd b) prefix 0) (len prefix))
+                  (r/Ok (cat (str (car pair)) " " (str ticket) " @" (str (ulbuf-id b))))
+                  (r/Err "could not write bulk upload header")))))))))
+
+  ;; Stamp the ticket and MLB1 descriptor table into the live UlBuf and commit the arena upload RPC.
+  (def- ul-commit ((sess rt/RtSession) (b UlBuf) (specs (list UlSpec)) (targets (list i64))
+                   (verb str) (into bool)) -> (r/Result (list i64) str) (!io !fs !fs-ro !net !try)
+    (match (ul-stage-header sess b specs targets into)
+      ((r/Err e) (r/Err e))
+      ((r/Ok args)
+       (match (finish-upload sess (cat verb " " args) (len specs))
+         ((r/Err e) (r/Err e))
+         ((r/Ok hs) (if (or (not into) (equal hs targets))
+                      (r/Ok hs) (r/Err "bulk update target mismatch")))))))
 
   ;; Allocate fresh device/host slots from tensors already staged in UlBuf (zero open/mmap/copy).
   (def rt-upload-multi-from! ((sess rt/RtSession) (b UlBuf) (specs (list UlSpec)))
@@ -872,4 +879,116 @@
              (let ((out-val (funcall consume views)))
                (match (rt-download-multi-into-async! sess dl out-handles)
                  ((r/Err e) (r/Err e))
-                 ((r/Ok next-pend) (r/Ok (cons out-val next-pend)))))))))))))
+                 ((r/Ok next-pend) (r/Ok (cons out-val next-pend))))))))))))
+
+  ;; Parse a reply of 1..1024 positive decimal handles separated by single spaces.
+  (def- handle-list ((s str)) -> (r/Result (list i64) str)
+    (let ((n (fx+ 1 (len (s/split-ws s)))))
+      (if (fx> n 1025) (r/Err "too many plan output handles")
+        (reply-handles s 0 0 (fx- n 1) nil))))
+
+  ;; PLAN_RUN_ASYNC: queue a compiled plan (a CUDA Graph replay at steady state) and return its output
+  ;; handles without joining the GPU. Later transfers, SYNC and FREE are ordered behind the run, and a
+  ;; device fault surfaces at the next join. Older daemons reject the trailing ASYNC token.
+  (def rt-plan-run-async! ((sess rt/RtSession) (plan i64) (inputs (list i64))) -> (r/Result (list i64) str)
+    (!io !net !try)
+    (cond
+      ((fx<= plan 0) (r/Err "invalid plan id"))
+      ((fx> (len inputs) 1024) (r/Err "too many plan inputs"))
+      (t (match (command sess (cat "PLAN_RUN " (str plan) " " (str (len inputs))
+                                   (if (null inputs) "" " ") (string-join (handle-tokens inputs nil) " ")
+                                   " 0 ASYNC"))
+           ((r/Err e) (r/Err e))
+           ((r/Ok s) (handle-list s))))))
+
+  ;; Decoded fused reply: frame size, daemon download stamp and the output handles in frame order.
+  (struct FusedReply (size i64) (stamp i64) (handles (list i64)))
+
+  ;; Parse a nonnegative decimal of at most 18 digits (a fixnum), or nil.
+  (def- small-int ((x str)) -> (? i64)
+    (if (and (fx>= (len x) 1) (fx<= (len x) 18) (s/digits-p x)) (s/parse-int-strict x) nil))
+
+  ;; Parse "<size> <stamp> <n> <h...>" from UL_RUN_DL; size 0 means no frame (first pipeline step).
+  (def- fused-reply ((s str)) -> (r/Result FusedReply str)
+    (let ((ts (s/split-ws s)))
+      (if (fx< (len ts) 3) (r/Err "invalid fused bulk reply")
+        (let ((n (small-int (car ts)))
+              (stamp (small-int (car (cdr ts))))
+              (k (small-int (car (cdr (cdr ts))))))
+          (cond
+            ((or (null n) (null stamp) (null k) (fx< n 0) (fx> n (frame-cap)) (fx< stamp 0)
+                 (not (fx= k (fx- (len ts) 3))))
+             (r/Err "invalid fused bulk reply"))
+            ((fx= n 0) (if (fx= k 0) (r/Ok (make-fusedreply 0 0 nil)) (r/Err "invalid fused bulk reply")))
+            ((or (fx< n 8) (fx< k 1) (fx> k 256)) (r/Err "invalid fused bulk reply"))
+            (t (match (reply-handles (string-join (cdr (cdr (cdr ts))) " ") 0 0 k nil)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok hs) (r/Ok (make-fusedreply n stamp hs))))))))))
+
+  ;; Expose the fused reply's frame as stamped DlBuf views, refusing a stamp the daemon did not announce.
+  (def- fused-views ((b DlBuf) (fr FusedReply)) -> (r/Result (list ArenaView) str) (!fs-ro !try)
+    (cond
+      ((fx= (fusedreply-size fr) 0) (r/Ok nil))
+      ((fx> (fusedreply-size fr) (dlbuf-cap b)) (r/Err "bulk download exceeds the download buffer capacity"))
+      (t (match (stamped-ranges b (fusedreply-size fr) (len (fusedreply-handles fr)))
+           ((r/Err e) (r/Err e))
+           ((r/Ok sr) (if (fx= (car sr) (fusedreply-stamp fr))
+                        (lease-views (cdr sr) (fusedreply-handles fr) (dlbuf-mapping b) (car sr) nil)
+                        (r/Err "fused bulk download stamp mismatch")))))))
+
+  ;; Validate that both buffers belong to this live session before any fused request.
+  (def- fused-check ((sess rt/RtSession) (ul UlBuf) (dl DlBuf)) -> (r/Result bool str) !fs-ro
+    (cond
+      ((not (equal (dlbuf-dir dl) (rt/rtsession-dir sess))) (r/Err "download buffer belongs to another session"))
+      ((not (dlbuf-live? dl)) (r/Err "download buffer has been released"))
+      ((not (equal (ulbuf-dir ul) (rt/rtsession-dir sess))) (r/Err "upload buffer belongs to another session"))
+      ((not (rt-ul-buf-live? ul)) (r/Err "upload buffer has been released"))
+      (t (r/Ok t))))
+
+  ;; Issue one UL_RUN_DL request (mode sync or pipe) and decode its stamped views.
+  (def- fused-run ((sess rt/RtSession) (ul UlBuf) (dl DlBuf) (mode str) (targets (list i64))
+                   (specs (list UlSpec)) (plan i64) (inputs (list i64))) -> (r/Result (list ArenaView) str)
+    (!io !fs !fs-ro !net !try)
+    (match (fused-check sess ul dl)
+      ((r/Err e) (r/Err e))
+      ((r/Ok _)
+       (cond
+         ((null targets) (r/Err "fused bulk run requires target handles"))
+         ((or (fx<= plan 0) (fx> (len inputs) 240)) (r/Err "fused bulk run requires a plan id and at most 240 inputs"))
+         (t (match (ul-stage-header sess ul specs targets t)
+              ((r/Err e) (r/Err e))
+              ((r/Ok args)
+               (match (command sess (cat "UL_RUN_DL " mode " " args " " (str plan) " " (str (len inputs))
+                                         (if (null inputs) "" " ") (string-join (handle-tokens inputs nil) " ")))
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok s) (match (fused-reply s)
+                             ((r/Err e) (r/Err e))
+                             ((r/Ok fr) (fused-views dl fr))))))))))))
+
+  ;; BULK_RUN_UL_DL in one round trip: overwrite targets from tensors staged in ul, run the plan (CUDA
+  ;; Graph replay), download every output into dl and join once. The daemon releases the outputs; the
+  ;; returned views stay valid until the next download on this session.
+  (def rt-bulk-run-ul-dl! ((sess rt/RtSession) (ul UlBuf) (dl DlBuf) (targets (list i64)) (specs (list UlSpec))
+                           (plan i64) (inputs (list i64))) -> (r/Result (list ArenaView) str)
+    (!io !fs !fs-ro !net !try)
+    (fused-run sess ul dl "sync" targets specs plan inputs))
+
+  ;; One step of the three-stage pipeline in one round trip: H2D(i) and compute(i) overlap D2H(i - 1),
+  ;; and the reply carries step i - 1's views (nil on the first step) while step i still runs on the GPU.
+  ;; Double-buffer the targets so H2D(i) never waits for compute(i - 1); call rt-bulk-pipeline-drain! last.
+  (def rt-bulk-pipeline-step-async! ((sess rt/RtSession) (ul UlBuf) (dl DlBuf) (targets (list i64))
+                                     (specs (list UlSpec)) (plan i64) (inputs (list i64)))
+    -> (r/Result (list ArenaView) str) (!io !fs !fs-ro !net !try)
+    (fused-run sess ul dl "pipe" targets specs plan inputs))
+
+  ;; Download the last pending pipeline step (nil when none is pending) and release its outputs.
+  (def rt-bulk-pipeline-drain! ((sess rt/RtSession) (dl DlBuf)) -> (r/Result (list ArenaView) str)
+    (!io !fs !fs-ro !net !try)
+    (cond
+      ((not (equal (dlbuf-dir dl) (rt/rtsession-dir sess))) (r/Err "download buffer belongs to another session"))
+      ((not (dlbuf-live? dl)) (r/Err "download buffer has been released"))
+      (t (match (command sess "UL_RUN_DL drain")
+           ((r/Err e) (r/Err e))
+           ((r/Ok s) (match (fused-reply s)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok fr) (fused-views dl fr)))))))))

@@ -338,6 +338,21 @@
          (r/err-p (pw/write (list (pw/int32-column (rep "a" 66000) (i64-vec-from-list (list 1)) nil)) 0 10))
          (r/err-p (pw/write (list (pw/fixed-column "x" 67108865 nil nil)) 0 10)))))
 
+;; R93: multi-run 12-bit bit-packed OOB failure restores out[i] cleanly instead of leaking the -1000 sentinel.
+(def- w12-oob-sentinel-ok? () -> bool
+  (let* ((run1 (cat (w/uvar 4) (bytes-byte 1) (bytes-byte 0)))
+         ;; Group 0 lane 0 = 4095 > mx=100 (with 1 trailing byte so ng = totg = 1 enters unpack-w12).
+         (bp0 (cat (w/uvar 3) (bytes-byte 255) (bytes-byte 15) (rep (bytes-byte 0) 11)))
+         ;; Group 0 valid (lane 0 = 7, rest 0), group 1 lane 0 = 4095 > mx=100, + 1 trailing byte.
+         (bp1 (cat (w/uvar 5) (bytes-byte 7) (rep (bytes-byte 0) 11) (bytes-byte 255) (bytes-byte 15) (rep (bytes-byte 0) 11)))
+         (s0 (cat run1 bp0))
+         (s1 (cat run1 bp1))
+         (o0 (pb_bits/hybrid-into s0 0 (fx- (len s0) 1) 12 100 10 (i64-vec-make 10 777) 0))
+         (o1 (pb_bits/hybrid-into s1 0 (fx- (len s1) 1) 12 100 18 (i64-vec-make 18 777) 0)))
+    (and (fx= (i64-vec-ref o0 0) -1) (fx= (i64-vec-ref o0 1) 1) (fx= (i64-vec-ref o0 2) 777)
+         (fx= (i64-vec-ref o1 0) -1) (fx= (i64-vec-ref o1 1) 1) (fx= (i64-vec-ref o1 2) 7)
+         (fx= (i64-vec-ref o1 10) 777))))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -356,4 +371,5 @@
     ((not (row-count-wrap-ok?)) "FAIL: row-count fixnum overflow wrap")
     ((not (empty-chunk-bounds-ok?)) "FAIL: empty chunk bounds normalization")
     ((not (r63-codec-guards-ok?)) "FAIL: delta i32 / RLE mask / single-bits / write limits")
+    ((not (w12-oob-sentinel-ok?)) "FAIL: 12-bit multi-run OOB sentinel leak")
     (t "ALL_TESTS_PASSED")))
