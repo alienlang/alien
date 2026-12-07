@@ -181,13 +181,16 @@
            (if (or (f64= scale 0.0) (f64> scale far)) scale (f64* scale (f64sqrt (residual-sq p q c w scale 0 0.0))))))))
   ;; Decide in binary64 when the margin is clear. Rounding in the projection moves the distance by far
   ;; less than 1e-9 of the spans, so tangent contacts and point obstacles on the segment go exact.
+  ;; Near the subnormal range rounding is absolute rather than relative and the slack itself
+  ;; underflows, so tiny geometry always goes exact.
   (def- hits-sphere? ((a f64-vec) (b f64-vec) (c f64-vec) (radius f64)) -> bool
     (let* ((d (max-span a b 0 0.0)) (s (max-span a c 0 0.0)))
       (or (f64= s 0.0)
-        (let* ((slack (f64* 1.0e-9 (f64+ (f64* (f64 (len a)) (f64+ d s)) radius)))
-               (g (ball-distance a b c d s (f64+ radius slack))))
-          (cond ((f64> g (f64+ radius slack)) nil) ((f64< g (f64- radius slack)) t)
-                (t (exact-ball? a b c radius)))))))
+        (let ((slack (f64* 1.0e-9 (f64+ (f64* (f64 (len a)) (f64+ d s)) radius))))
+          (if (f64< slack 1.0e-298) (exact-ball? a b c radius)
+            (let ((g (ball-distance a b c d s (f64+ radius slack))))
+              (cond ((f64> g (f64+ radius slack)) nil) ((f64< g (f64- radius slack)) t)
+                    (t (exact-ball? a b c radius)))))))))
   ;; Test each closed primitive, stopping at the first intersection.
   (def- clear? ((o (vec MplanObstacle)) (a f64-vec) (b f64-vec) (i i64)) -> bool
     (or (fx= i (len o))
