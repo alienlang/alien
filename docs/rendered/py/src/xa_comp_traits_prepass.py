@@ -1303,10 +1303,15 @@ def xa_scan_defun(f, isloc, rem, mod):
     cspec = (None if (cres is None) else nth(0, cres))
     fneffdecl = (None if (cres is None) else nth(1, cres))
     cr = xa_split_defun_contracts(nth(4, sig), None, None, None)
-    reqs = xa_append_fast(preqs, head(cr))
-    enss = (nth(1, cr) if (retpred is None) else cons(retpred, nth(1, cr)))
-    decs = nth(2, cr)
-    real_body = xa_ref_lower_asserts(nth(3, cr), xa_cmod_contracts_p(mod))
+    ccp = xa_cmod_contracts_p(mod)
+    reqs = xa_ref_lower_assert_list(xa_append_fast(preqs, head(cr)), ccp, None)
+    enss = xa_ref_lower_assert_list(
+        (nth(1, cr) if (retpred is None) else cons(retpred, nth(1, cr))),
+        ccp,
+        None
+    )
+    decs = xa_ref_lower_assert_list(nth(2, cr), ccp, None)
+    real_body = xa_ref_lower_asserts(nth(3, cr), ccp)
     hascon = (
         al_bool((not (reqs is None))) or
         (al_bool((not (enss is None))) or al_bool((not (decs is None))))

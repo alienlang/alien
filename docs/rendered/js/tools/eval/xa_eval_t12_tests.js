@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 14 fns, 0 structs | 14 effectful]
+// [Alien pure view (js) | 25 fns, 0 structs | 25 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -33,7 +33,47 @@ function xaeTestT12() {
                                         al_truthy(xaeTestT12Vecset())
                                           ? (
                                             al_truthy(xaeTestT12Binder())
-                                              ? (al_truthy(xaeTestT12Static()) ? xaeTestT12StaticBad() : null)
+                                              ? (
+                                                al_truthy(xaeTestT12Static())
+                                                  ? (
+                                                    al_truthy(xaeTestT12StaticBad())
+                                                      ? (
+                                                        al_truthy(xaeTestT12R63())
+                                                          ? (
+                                                            al_truthy(xaeTestT12R65())
+                                                              ? (
+                                                                al_truthy(xaeTestT12R65Decl())
+                                                                  ? (
+                                                                    al_truthy(xaeTestT12R67())
+                                                                      ? (
+                                                                        al_truthy(xaeTestT12R67Mod())
+                                                                          ? (
+                                                                            al_truthy(xaeTestT12R69())
+                                                                              ? (
+                                                                                al_truthy(xaeTestT12R71())
+                                                                                  ? (
+                                                                                    al_truthy(xaeTestT12R71Mod())
+                                                                                      ? (al_truthy(xaeTestT12R73()) ? (al_truthy(xaeTestT12R73Mod()) ? xaeTestT12R74() : null) : null)
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
                                               : null
                                           )
                                           : null
@@ -1426,6 +1466,915 @@ function xaeTestT12StaticBad() {
                                       : null
                                   )
                                   : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 14 (Opus-2 R63): a vector template's holes are code to every static check, only element forms are read
+ * as forms, a carried trait contract may not read an impl parameter's name by value, a refinement binder naming a type
+ * parameter of its scope is the compiler's arity error at any depth, an impl return keeps the trait's signature
+ * predicate, and a typed `let` / `bind` binder's check may not call a local.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R63() {
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12-r63-qq-vec-free-var",
+      "(type Big (i64 p (> p (at `#(,y) 0)))) 1",
+      "references free variable y",
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12-r63-qq-vec-capture",
+          "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (at `#(,(even-p p)) 0))) (def f ((x Even) (even-p i64)) -> i64 x) 1",
+          "calls even-p, which a local binding of the same name shadows there",
+          xaeMakeEnv()
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t12-r63-qq-vec-self",
+              "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (and (even-p p) (> (len `(a #(,(lambda ((z Even)) -> i64 z)))) 0)))) 1",
+              "may not name the refined type alias even",
+              xaeMakeEnv()
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t12-r63-qq-vec-trait",
+                  "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (trait (C a) (mk ((x a) (y i64)) -> i64 (requires (at `#(,(even-p y)) 0))))\n       (impl (C i64) (def mk ((x i64) (even-p i64)) -> i64 even-p)) 1",
+                  "calls even-p, which an impl parameter of the same name shadows there",
+                  xaeMakeEnv()
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t12-r63-spine-tail",
+                      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (and (even-p p) (let ((quasiquote 1)) (> (len (list quasiquote (lambda ((z Even)) z))) 0))))) 1",
+                      "may not name the refined type alias even",
+                      xaeMakeEnv()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t12-r63-trait-value-ref",
+                          "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (trait (C a) (mk ((x a) (g (fn (i64) bool))) -> i64 (requires (funcall even-p 3))))\n       (impl (C i64) (def mk ((x i64) (even-p (fn (i64) bool))) -> i64 1)) 1",
+                          "references even-p, which an impl parameter of the same name shadows there",
+                          xaeMakeEnv()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t12-r63-tp-ret",
+                              "(def (f E) ((x E)) -> (i64 E (> E 0)) 1) 1",
+                              "Type i64 expects 0 type arguments, got 2",
+                              xaeMakeEnv()
+                            ))
+                              ? (
+                                al_truthy(xaeAssertErrMsg(
+                                  "t12-r63-tp-nested",
+                                  "(def (f E) ((x E) (ys (list (? (i64 E (> E 0)))))) -> i64 1) 1",
+                                  "Type i64 expects 0 type arguments, got 2",
+                                  xaeMakeEnv()
+                                ))
+                                  ? (
+                                    al_truthy(xaeAssertErrMsg(
+                                      "t12-r63-tp-let",
+                                      "(def (f E) ((x E)) -> i64 (let (((y (list (i64 E (> E 0)))) (list 5))) 1)) 1",
+                                      "Type i64 expects 0 type arguments, got 2",
+                                      xaeMakeEnv()
+                                    ))
+                                      ? (
+                                        al_truthy(xaeAssertRun(
+                                          "t12-r63-tp-implicit-ok",
+                                          "(struct (Box E) (v E)) (def f ((x (i64 E (> E 0)))) -> i64 x) (f 4)",
+                                          4n,
+                                          xaeMakeEnvCt()
+                                        ))
+                                          ? (
+                                            al_truthy(xaeAssertRun(
+                                              "t12-r63-nested-spec-ctr",
+                                              "(def f ((x i64)) -> (list (i64 p (> p 0))) (list x)) (car (f 1))",
+                                              1n,
+                                              xaeMakeEnv()
+                                            ))
+                                              ? (
+                                                al_truthy(xaeAssertErrMsg(
+                                                  "t12-r63-nested-spec-fn",
+                                                  "(def f ((g (fn ((list (i64 p (> p 0)))) i64))) -> i64 7) 1",
+                                                  "Type i64 expects 0 type arguments, got 2",
+                                                  xaeMakeEnv()
+                                                ))
+                                                  ? (
+                                                    al_truthy(xaeAssertRun(
+                                                      "t12-r63-nested-spec-ok",
+                                                      "(def g ((x i64)) -> (values (? (i64 r (> r 0))) i64) (values x 1)) (bind (a b) (g 2) (+ a b))",
+                                                      3n,
+                                                      xaeMakeEnvCt()
+                                                    ))
+                                                      ? (
+                                                        al_truthy(xaeAssertErrMsg(
+                                                          "t12-r63-impl-sig-pred",
+                                                          "(trait (C a) (mk ((x a)) -> i64)) (impl (C i64) (def mk ((x i64)) -> (i64 (> result 0)) x)) (mk 1)",
+                                                          "Impl error: method mk of trait c for i64 must return i64",
+                                                          xaeMakeEnv()
+                                                        ))
+                                                          ? xaeAssertErrMsg(
+                                                            "t12-r63-let-hygiene",
+                                                            "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((even-p i64)) -> i64 (let (((x Even) 4)) x)) 1",
+                                                            "let binder x calls even-p, which a local binding of the same name shadows there",
+                                                            xaeMakeEnv()
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 15 (Opus-2 R65): a `fn` parameter list is a list of types, and every static check reads inline
+ * refinement predicates as code through `(? ...)` and into typed `let` / `bind` binder specs: free variables, carried
+ * trait-contract captures, use-site hygiene and type-parameter binders alike.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R65() {
+  return (
+    al_truthy(xaeAssertRun(
+      "t12-r65-fn3-ok",
+      "(def f ((g (fn (i64 bool (list i64)) i64))) -> i64 (funcall g 1 t (list 2))) (f (lambda ((a i64) (b bool) (c (list i64))) -> i64 (+ a (car c))))",
+      3n,
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12-r65-fn3-nested",
+          "(def f ((g (fn ((i64 q (> q 0)) bool (list i64)) i64))) -> i64 7) 1",
+          "Type i64 expects 0 type arguments, got 2",
+          xaeMakeEnv()
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t12-r65-fv-opt-lam",
+              "(type Sneak (i64 p (= ((lambda ((a (? (i64 q (= q y))))) -> (? i64) a) p) p))) 1",
+              "references free variable y",
+              xaeMakeEnv()
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t12-r65-fv-let",
+                  "(type Sneak (i64 p (= (let* (((a (i64 q (= q y))) p)) a) p))) 1",
+                  "references free variable y",
+                  xaeMakeEnv()
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t12-r65-fv-bind",
+                      "(type Sneak (i64 p (= (bind ((a (i64 q (= q y))) b) (values p 1) a) p))) 1",
+                      "references free variable y",
+                      xaeMakeEnv()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertRun(
+                          "t12-r65-fv-ok",
+                          "(type Ok (i64 p (= (let* ((k p) ((a (i64 q (= q k))) k)) a) p))) (def f ((x Ok)) -> i64 x) (f 4)",
+                          4n,
+                          xaeMakeEnvCt()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t12-r65-trait-let",
+                              "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))\n       (trait (C a) (m ((x a) (y i64) (g (fn (i64) bool))) -> i64 (requires (= (let (((z (i64 q (even-p q))) y)) z) y))))\n       (impl (C i64) (def m ((x i64) (y i64) (even-p (fn (i64) bool))) -> i64 y)) 1",
+                              "calls even-p, which an impl parameter of the same name shadows there",
+                              xaeMakeEnv()
+                            ))
+                              ? (
+                                al_truthy(xaeAssertErrMsg(
+                                  "t12-r65-hyg-spec",
+                                  "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((even-p (fn (i64) bool)) (x (i64 q (= (let (((w Even) q)) w) q)))) -> i64 x) 1",
+                                  "let binder w calls even-p, which a local binding of the same name shadows there",
+                                  xaeMakeEnv()
+                                ))
+                                  ? (
+                                    al_truthy(xaeAssertErrMsg(
+                                      "t12-r65-hyg-opt-let",
+                                      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((x i64)) -> i64 (let ((even-p 1)) (let (((a (? (i64 q (= (let (((w Even) q)) w) q)))) x)) 0))) 1",
+                                      "let binder w calls even-p, which a local binding of the same name shadows there",
+                                      xaeMakeEnv()
+                                    ))
+                                      ? (
+                                        al_truthy(xaeAssertErrMsg(
+                                          "t12-r65-tp-spec",
+                                          "(def (f E) ((x i64)) -> i64 (funcall (lambda ((a (i64 q (= (let (((b (i64 E (> E 0))) q)) b) q)))) -> i64 a) x)) 1",
+                                          "Type i64 expects 0 type arguments, got 2",
+                                          xaeMakeEnv()
+                                        ))
+                                          ? (
+                                            al_truthy(xaeAssertRun(
+                                              "t12-r65-alias-nested-ctr",
+                                              "(type A (i64 p (= (let (((b (list (i64 q (> q 0)))) (list p))) p) p))) (def f ((x A)) -> i64 x) (f 5)",
+                                              5n,
+                                              xaeMakeEnv()
+                                            ))
+                                              ? xaeAssertErrMsg(
+                                                "t12-r65-alias-nested-uniq",
+                                                "(type A (i64 p (= (let (((b (!vec (i64 q (> q 0)))) (!vec p))) p) p))) 1",
+                                                "Type i64 expects 0 type arguments, got 2",
+                                                xaeMakeEnv()
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 16 (Opus-2 R65): a `type` head in an expression calls a local, whose arguments are code to every check
+ * and whose first argument is no alias header; a module helper inside `(? spec)` or `(values spec ...)` is qualified
+ * while a parameter of the same name stays the parameter.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R65Decl() {
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12-r65-type-call-hyg",
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p))) (def f ((even-p (fn (i64) bool)) (type (fn (i64) i64)) (y i64)) -> i64 (type (let (((a Even) y)) a))) 1",
+      "let binder a calls even-p, which a local binding of the same name shadows there",
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertRun(
+          "t12-r65-type-call-ok",
+          "(def f ((type (fn (i64 i64) i64)) (p i64)) -> i64 (type (+ 0 p) (let (((a (i64 p (> p 0))) p)) a))) (f (lambda ((u i64) (v i64)) -> i64 v) 3)",
+          3n,
+          xaeMakeEnvCt()
+        ))
+          ? (
+            al_truthy(xaeAssertRun(
+              "t12-r65-mod-param-lex",
+              "(module M (export f g) (def- lim ((x i64)) -> bool (= x 999))\n         (def f ((lim (fn (i64) bool)) (x (? (i64 p (funcall lim p))))) -> (? i64) x)\n         (def g ((lim (fn (i64) bool)) (x i64)) -> (values (i64 p (funcall lim p)) i64) (values x 1)))\n       (import M)\n       (bind (a b) (M/g (lambda ((z i64)) -> bool (> z 0)) 6) (+ a (M/f (lambda ((z i64)) -> bool (> z 0)) 5)))",
+              11n,
+              xaeMakeEnvCt()
+            ))
+              ? xaeAssertErrMsg(
+                "t12-r65-mod-opt-helper",
+                "(module M (export f) (def- pos-p ((x i64)) -> bool (> x 0)) (def f ((x (? (i64 p (pos-p p))))) -> (? i64) x))\n       (import M)\n       (M/f -5)",
+                "Contract violation (requires) in m/f",
+                xaeMakeEnvCt()
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 17 (Opus-2 R67): a refined type heading a two-element `-> (T pred)` return contributes its predicate
+ * (an inline spec and `(? ...)` too, on a trait method as well) and its spec is code to the hygiene and type-parameter
+ * walks; a capability clause before `ensures` keeps `result` in scope, and a lambda's leading `(ensures ...)` is a call.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R67() {
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12-r67-ret2-spec",
+      "(def f ((x i64)) -> ((i64 q (> q 0)) (< result 10)) x) (f -5)",
+      "Contract violation (ensures) in f",
+      xaeMakeEnvCt()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12-r67-ret2-opt-alias",
+          "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n       (def f ((x (? i64))) -> ((? Even) (or (null result) (< result 10))) x) (f 3)",
+          "Contract violation (ensures) in f",
+          xaeMakeEnvCt()
+        ))
+          ? (
+            al_truthy(xaeAssertRun(
+              "t12-r67-ret2-ok",
+              "(def f ((x (? i64))) -> ((? (i64 q (> q 0))) (or (null result) (< result 10))) x) (list (f nil) (f 4))",
+              [null, 4n],
+              xaeMakeEnvCt()
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t12-r67-trait-ret2",
+                  "(trait (C a) (g ((x a) (y i64)) -> ((i64 q (> q 0)) (< result 10))))\n       (impl (C i64) (def g ((x i64) (y i64)) -> ((i64 q (> q 0)) (< result 10)) y)) (g 0 -5)",
+                  "Contract violation (ensures) in g",
+                  xaeMakeEnvCt()
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t12-r67-ret2-hyg",
+                      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n       (def f ((even-p (fn (i64) bool)) (x i64)) -> ((i64 q (= (let (((w Even) q)) w) q)) (> result 0)) x) 1",
+                      "let binder w calls even-p, which a local binding of the same name shadows there",
+                      xaeMakeEnv()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t12-r67-ret2-tp",
+                          "(def (f E) ((x i64)) -> ((i64 q (= (let (((b (i64 E (> E 0))) q)) b) q)) (> result 0)) x) 1",
+                          "Type i64 expects 0 type arguments, got 2",
+                          xaeMakeEnv()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t12-r67-cap-ensures",
+                              "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type R (i64 p (result p)))\n       (def f ((x i64)) -> (fn (i64) bool) !io (ensures (= (let (((w R) x)) w) x)) (lambda ((z i64)) -> bool t)) 1",
+                              "let binder w calls result, which a local binding of the same name shadows there",
+                              xaeMakeEnv()
+                            ))
+                              ? (
+                                al_truthy(xaeAssertErrMsg(
+                                  "t12-r67-cap-list-ensures",
+                                  "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type R (i64 p (result p)))\n       (def f ((x i64)) -> (fn (i64) bool) (!io) (ensures (= (let (((w R) x)) w) x)) (lambda ((z i64)) -> bool t)) 1",
+                                  "let binder w calls result, which a local binding of the same name shadows there",
+                                  xaeMakeEnv()
+                                ))
+                                  ? (
+                                    al_truthy(xaeAssertErrMsg(
+                                      "t12-r67-trait-cap-ensures",
+                                      "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type R (i64 p (result p)))\n       (trait (C a) (m ((x a) (y i64)) -> (fn (i64) bool) !io (ensures (= (let (((w R) y)) w) y)))) 1",
+                                      "let binder w calls result, which a local binding of the same name shadows there",
+                                      xaeMakeEnv()
+                                    ))
+                                      ? xaeAssertRun(
+                                        "t12-r67-lam-ensures-call",
+                                        "(def result ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type R (i64 p (result p)))\n       (def f ((ensures (fn (i64) i64)) (x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (ensures (let (((w R) y)) w)) y) x))\n       (f (lambda ((z i64)) -> i64 z) 4)",
+                                        4n,
+                                        xaeMakeEnvCt()
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 18 (Opus-2 R67): module rewriting qualifies a module helper inside a macro template's `(? spec)`,
+ * one-slot `(values spec)` and two-element `((spec) pred)` returns, keeps a parameter a parameter inside a compound
+ * `(T pred)` head, rewrites a required trait method's `(T pred)` return as its impls' are, and scopes a typed `let`
+ * binder over its own spec.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R67Mod() {
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12-r67-tpl-opt-ret",
+      "(def pos-p ((x i64)) -> bool t)\n       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm) `(def ,nm ((x i64)) -> (? (i64 p (pos-p p))) x)))\n       (import M :as ma) (ma/mk f) (f -5)",
+      "Contract violation (ensures) in f",
+      xaeMakeEnvCt()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12-r67-tpl-values1-ret",
+          "(def pos-p ((x i64)) -> bool t)\n       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm) `(def ,nm ((x i64)) -> (values (i64 p (pos-p p))) x)))\n       (import M :as ma) (ma/mk f) (f -5)",
+          "Contract violation (ensures) in f",
+          xaeMakeEnvCt()
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t12-r67-tpl-ret2",
+              "(def pos-p ((x i64)) -> bool t)\n       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm) `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) (< result 10)) x)))\n       (import M :as ma) (ma/mk f) (f -5)",
+              "Contract violation (ensures) in f",
+              xaeMakeEnvCt()
+            ))
+              ? (
+                al_truthy(xaeAssertRun(
+                  "t12-r67-mod-ret2-param",
+                  "(module M (export f g) (def- lim ((x i64)) -> bool (= x 999))\n         (def f ((lim (fn (i64) bool)) (x i64)) -> ((i64 p (funcall lim p)) (< result 10)) x)\n         (def g ((lim (fn (i64) bool)) (x (? i64))) -> ((? (i64 p (funcall lim p))) (or (null result) (< result 10))) x))\n       (import M)\n       (+ (M/f (lambda ((z i64)) -> bool (> z 0)) 5) (M/g (lambda ((z i64)) -> bool (> z 0)) 4))",
+                  9n,
+                  xaeMakeEnvCt()
+                ))
+                  ? (
+                    al_truthy(xaeAssertRun(
+                      "t12-r67-mod-trait-ret2",
+                      "(def pos-p ((x i64)) -> bool t)\n       (module M (export C g) (def- pos-p ((x i64)) -> bool (> x 0))\n         (trait (C a) (g ((x a) (y i64)) -> (i64 (pos-p result))))\n         (impl (C i64) (def g ((x i64) (y i64)) -> (i64 (pos-p result)) y)))\n       (import M) (M/g 0 5)",
+                      5n,
+                      xaeMakeEnvCt()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t12-r67-mod-trait-ret2-trap",
+                          "(def pos-p ((x i64)) -> bool t)\n       (module M (export C g) (def- pos-p ((x i64)) -> bool (> x 0))\n         (trait (C a) (g ((x a) (y i64)) -> (i64 (pos-p result))))\n         (impl (C i64) (def g ((x i64) (y i64)) -> (i64 (pos-p result)) y)))\n       (import M) (M/g 0 -5)",
+                          "Contract violation (ensures) in m/g",
+                          xaeMakeEnvCt()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertRun(
+                              "t12-r67-mod-let-self",
+                              "(module M (export f) (def- lim ((x i64)) -> bool (= x 999))\n         (def f ((x i64)) -> i64\n           (+ (let (((lim (i64 p (= p lim))) x)) lim) (let* (((lim (i64 p (= p lim))) x)) lim)\n              (par-let (((lim (i64 p (= p lim))) x)) lim))))\n       (import M) (M/f 5)",
+                              15n,
+                              xaeMakeEnvCt()
+                            ))
+                              ? xaeAssertRun(
+                                "t12-r67-tpl-let-self",
+                                "(module M (export mk) (def- lim ((x i64)) -> bool (= x 999))\n         (defmacro mk (nm) `(def ,nm ((x i64)) -> i64 (let* ((y x) ((lim (i64 p (= p lim))) y)) lim))))\n       (import M :as ma) (ma/mk f) (f 5)",
+                                5n,
+                                xaeMakeEnvCt()
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 19 (Opus-2 R69): a module macro template's compound return head beside an unquoted predicate, and an
+ * unquoted typed parameter or binder name, qualify the module helper; `result` in a template lambda's return stays
+ * `result`; a two-element return's atom other than `result` is a type argument; refined record fields are checked.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R69() {
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12-r69-tpl-ret2-hole",
+      "(def pos-p ((x i64)) -> bool t)\n       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm pred) `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) ,pred) x)))\n       (import M :as ma) (ma/mk f (< result 10)) (f -5)",
+      "Contract violation (ensures) in f",
+      xaeMakeEnvCt()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12-r69-tpl-ret2-opt-hole",
+          "(def pos-p ((x i64)) -> bool t)\n       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm pred) `(def ,nm ((x (? i64))) -> ((? (i64 p (pos-p p))) ,pred) x)))\n       (import M :as ma) (ma/mk f (or (null result) (< result 10))) (f -5)",
+          "Contract violation (ensures) in f",
+          xaeMakeEnvCt()
+        ))
+          ? (
+            al_truthy(xaeAssertRun(
+              "t12-r69-tpl-param-hole",
+              "(module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm p) `(def ,nm ((,p (i64 q (pos-p q)))) -> i64 ,p)))\n       (import M :as ma) (ma/mk f x) (f 5)",
+              5n,
+              xaeMakeEnvCt()
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t12-r69-tpl-let-hole",
+                  "(def pos-p ((x i64)) -> bool t)\n       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm v) `(def ,nm ((x i64)) -> i64 (let (((,v (i64 p (pos-p p))) x)) ,v))))\n       (import M :as ma) (ma/mk f z) (f -5)",
+                  "Contract violation (let) in let",
+                  xaeMakeEnvCt()
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t12-r69-tpl-mvlet-hole",
+                      "(def pos-p ((x i64)) -> bool t)\n       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm a) `(def ,nm ((x i64)) -> i64 (mv-let ((,a (i64 p (pos-p p))) b) (values x 1) (+ ,a b)))))\n       (import M :as ma) (ma/mk f z) (f -5)",
+                      "Contract violation (mv-let) in mv-let",
+                      xaeMakeEnvCt()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t12-r69-tpl-lam-result",
+                          "(module M (export mk) (def- result ((x i64)) -> bool (fx= x 999))\n         (defmacro mk (nm) `(def ,nm ((x i64)) -> i64 (funcall (lambda ((y i64)) -> (i64 (< result 10)) y) x))))\n       (import M :as ma) (ma/mk f) (f 5)",
+                          "i64 expects 0 type arguments, got 1",
+                          xaeMakeEnv()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t12-r69-trait-ret2-atom",
+                              "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n       (trait (C a) (g ((x a) (b bool) (y i64)) -> (Even b)))\n       (impl (C i64) (def g ((x i64) (b bool) (y i64)) -> i64 y)) (g 0 nil 4)",
+                              "even expects 0 type arguments, got 1",
+                              xaeMakeEnvCt()
+                            ))
+                              ? (
+                                al_truthy(xaeAssertErrMsg(
+                                  "t12-r69-rec-nested-field",
+                                  "(def f ((r (record (:in (record (:port :opt (? (i64 p (> p 0))))))))) -> i64 1) (f (map ':in (map ':port -5)))",
+                                  "Contract violation (requires) in f",
+                                  xaeMakeEnvCt()
+                                ))
+                                  ? xaeAssertRun(
+                                    "t12-r69-rec-field-ok",
+                                    "(def f ((r (record (:in (record (:port :opt (? (i64 p (> p 0))))))))) -> i64 1) (f (map ':in (map ':port 5)))",
+                                    1n,
+                                    xaeMakeEnvCt()
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 20 (Opus-2 R71): record field specs take the free-variable, use-site hygiene and type-parameter
+ * checks inside a refined alias predicate, a record alias, a `def` parameter and a typed `let`, an inline record field
+ * typed with a refined alias takes the hygiene check, and a quoted datum is no return predicate.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R71() {
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12-r71-alias-rec-fv",
+      "(type Bad (i64 p (let (((r (record (:k (i64 q (= q y))))) (map ':k p))) t)))\n       (def f ((x Bad) (y i64)) -> i64 x) (f 5 99)",
+      "references free variable y",
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12-r71-record-alias-fv",
+          "(type E (record (:k (i64 q (= q y))))) (def f ((r E) (y i64)) -> i64 (get r ':k)) (f (map ':k 5) 99)",
+          "references free variable y",
+          xaeMakeEnv()
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t12-r71-def-rec-hyg",
+              "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n       (def f ((even-p (fn (i64) bool)) (r (record (:port (i64 p (let (((a Even) p)) (> a 0))))))) -> i64\n         (get r ':port))\n       (f (lambda ((n i64)) -> bool t) (map ':port 3))",
+              "calls even-p, which a local binding",
+              xaeMakeEnvCt()
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t12-r71-let-rec-tparam",
+                  "(def (f a) ((x i64)) -> i64\n         (let (((r (record (:port (i64 p (let (((b (i64 a (> a 0))) p)) (> b 0)))))) (map ':port x))) (get r ':port)))\n       (f 5)",
+                  "Type i64 expects 0 type arguments, got 2",
+                  xaeMakeEnv()
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t12-r71-inline-rec-alias-hyg",
+                      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n       (def f ((even-p (fn (i64) bool)) (r (record (:port Even)))) -> i64 (get r ':port))\n       (f (lambda ((n i64)) -> bool t) (map ':port 3))",
+                      "calls even-p, which a local binding",
+                      xaeMakeEnvCt()
+                    ))
+                      ? xaeAssertErrMsg(
+                        "t12-r71-def-port-quote",
+                        "(type Port (i64 p (> p 0))) (def f ((x i64)) -> (Port 'foo) x) (f -5)",
+                        "port expects 0 type arguments, got 1",
+                        xaeMakeEnvCt()
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 21 (Opus-2 R71): module and module macro rewriting read the type argument behind a template's hole
+ * return head as a type, record field specs under the scope their checks see, and `result` beside an imported
+ * parameterized `Result` as the return predicate.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R71Mod() {
+  return (
+    al_truthy(xaeAssertRun(
+      "t12-r71-tpl-hole-box",
+      "(module M (export mk Box make-Box) (struct (Box a) (v a))\n         (defmacro mk (nm ty) `(def ,nm ((Box i64)) -> (,ty (Box i64)) (list (make-Box Box)))))\n       (import M :as ma) (ma/mk f list) (len (f 1))",
+      1n,
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertRun(
+          "t12-r71-tpl-hole-spec-private-p",
+          "(module M (export mk pos-p) (def- p ((x i64)) -> i64 x) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm ty) `(def ,nm ((x (? i64))) -> (,ty (i64 p (pos-p p))) x)))\n       (import M :as ma) (ma/mk f ?) (f 5)",
+          5n,
+          xaeMakeEnvCt()
+        ))
+          ? (
+            al_truthy(xaeAssertRun(
+              "t12-r71-mod-rec-lim",
+              "(module M (export f) (def- lim ((x i64)) -> bool (= x 999))\n         (def f ((lim (fn (i64) bool)) (r (record (:port (i64 p (funcall lim p)))))) -> i64 (get r ':port)))\n       (import M :as ma) (ma/f (lambda ((n i64)) -> bool (> n 0)) (map ':port 5))",
+              5n,
+              xaeMakeEnvCt()
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t12-r71-tpl-rec-ret2",
+                  "(def pos-p ((x i64)) -> bool t)\n       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))\n         (defmacro mk (nm pred) `(def ,nm ((x i64)) -> ((record (:port (i64 p (pos-p p)))) ,pred) (map ':port x))))\n       (import M :as ma) (ma/mk g (has result ':port)) (g -5)",
+                  "Contract violation (ensures) in g",
+                  xaeMakeEnvCt()
+                ))
+                  ? xaeAssertRun(
+                    "t12-r71-result-mod-import",
+                    "(module R2 (export Result Ok Err) (data (Result a e) (Ok (v a)) (Err (m e))))\n       (import R2) (type Port (i64 p (> p 0))) (def f ((x i64)) -> (Port result) x) (f 5)",
+                    5n,
+                    xaeMakeEnvCt()
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 22 (Opus-2 R73): a nested `lambda`'s `(Alias pred)` return takes the free-variable check, a refined `let`
+ * in a record alias's field spec is enforced on a `let` binder, record alias cycles are rejected, and a record alias's
+ * field specs take the declaration's type-parameter check and the use-site hygiene check.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R73() {
+  const ev = "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n             (type RecLet (record (:k (i64 p (let (((z Even) p)) t)))))";
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12-r73-recalias-lam-alias-ret-fv",
+      "(type Port (i64 n (> n 0)))\n         (type BadRec (record (:k (i64 p (fx> (funcall (lambda ((x i64)) -> (Port (= result y)) x) p) 0)))))\n         (def f ((r BadRec) (y i64)) -> i64 (get r ':k)) (f (map ':k 5) 99)",
+      "references free variable y",
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12-r73-alias-lam-alias-ret-fv",
+          "(type Port (i64 n (> n 0))) (type Bad (i64 p (fx> (funcall (lambda ((x i64)) -> (Port (= result y)) x) p) 0)))\n         (def f ((x Bad) (y i64)) -> i64 x) (f 5 99)",
+          "references free variable y",
+          xaeMakeEnv()
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t12-r73-reclet-let",
+              (ev + " (let (((r RecLet) (map ':k 3))) (get r ':k))"),
+              "Contract violation (let) in let",
+              xaeMakeEnvCt()
+            ))
+              ? (
+                al_truthy(xaeAssertRun(
+                  "t12-r73-reclet-ok",
+                  (ev + " (let (((r RecLet) (map ':k 4))) (get r ':k))"),
+                  4n,
+                  xaeMakeEnvCt()
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t12-r73-recloop",
+                      "(type RecLoop (record (:k (i64 p (let (((r RecLoop) (map ':k p))) t)))))\n         (def f ((r RecLoop)) -> i64 (get r ':k)) (f (map ':k 5))",
+                      "may not name the refined type alias recloop",
+                      xaeMakeEnvCt()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t12-r73-mutual",
+                          "(type RecA (record (:k (i64 p (let (((a Bad) p)) t))))) (type Bad (i64 q (let (((r RecA) (map ':k q))) t)))\n         (def f ((r RecA)) -> i64 (get r ':k)) (f (map ':k 5))",
+                          "refinement predicate of bad may not name the refined type alias reca",
+                          xaeMakeEnvCt()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t12-r73-rece-let-hyg",
+                              "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n         (type RecE (record (:k (i64 p (let (((a Even) p)) (> a 0))))))\n         (def f ((even-p (fn (i64) bool)) (x i64)) -> i64 (let (((r RecE) (map ':k x))) (get r ':k)))\n         (f (lambda ((n i64)) -> bool t) 3)",
+                              "calls even-p, which a local binding",
+                              xaeMakeEnvCt()
+                            ))
+                              ? (
+                                al_truthy(xaeAssertErrMsg(
+                                  "t12-r73-recg-tparam",
+                                  "(type (RecG a) (record (:k (i64 p (let (((b (i64 a (> a 0))) p)) (> b 0)))))) 5",
+                                  "Type i64 expects 0 type arguments, got 2",
+                                  xaeMakeEnv()
+                                ))
+                                  ? xaeAssertRun(
+                                    "t12-r73-recg-ok",
+                                    "(type (RecG a) (record (:k (i64 p (let (((b (i64 q (> q 0))) p)) (> b 0)))) (:v a)))\n         (def f ((r (RecG i64))) -> i64 (get r ':k)) (f (map ':k 5 ':v 1))",
+                                    5n,
+                                    xaeMakeEnvCt()
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 23 (Opus-2 R73): behind a module macro template's hole head, a type mentioning `result` or a record
+ * field item stays a type and every wrapper item qualifies its spec's helper; an exported record alias over a private
+ * helper and a module `((? Port) result)` return beside a 0-arity `Result` are rejected.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R73Mod() {
+  const dc = "(def pos-p ((x i64)) -> bool t) (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))";
+  return (
+    al_truthy(xaeAssertRun(
+      "t12-r73-tpl-hole-box-result",
+      "(module M (export mk Box make-Box Box-v Result make-Result Result-v) (struct Result (v i64)) (struct (Box a) (v a))\n           (defmacro mk (nm ty) `(def ,nm ((Box (? (Box Result)))) -> (,ty (Box Result)) Box)))\n         (import M :as ma) (ma/mk f ?) (let ((b (f (ma/make-Box (ma/make-Result 7))))) (ma/Result-v (ma/Box-v b)))",
+      7n,
+      xaeMakeEnvCt()
+    ))
+      ? (
+        al_truthy(xaeAssertRun(
+          "t12-r73-tpl-hole-i64-result",
+          "(module M (export mk pos-p) (def- i64 ((x i64)) -> i64 x) (def pos-p ((x i64)) -> bool (> x 0))\n           (defmacro mk (nm ty) `(def ,nm ((x (? i64))) -> (,ty (i64 result (pos-p result))) x)))\n         (import M :as ma) (ma/mk f ?) (f 5)",
+          5n,
+          xaeMakeEnvCt()
+        ))
+          ? (
+            al_truthy(xaeAssertRun(
+              "t12-r73-tpl-hole-field-item",
+              "(module M (export mk pos-p) (def- p ((x i64)) -> i64 x) (def pos-p ((x i64)) -> bool (> x 0))\n           (defmacro mk (nm ty) `(def ,nm ((x i64)) -> (,ty (:port (i64 p (pos-p p)))) (map ':port x))))\n         (import M :as ma) (ma/mk f record) (get (f 5) ':port)",
+              5n,
+              xaeMakeEnvCt()
+            ))
+              ? (
+                al_truthy(xaeAssertErrMsg(
+                  "t12-r73-tpl-hole-values-decoy",
+                  (dc + " (defmacro mk (nm ty) `(def ,nm ((x i64)) -> (,ty (i64 p (pos-p p)) i64) (values x 1))))\n                 (import M :as ma) (ma/mk f values) (mv-let (a b) (f -5) a)"),
+                  "Contract violation (ensures) in f",
+                  xaeMakeEnvCt()
+                ))
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t12-r73-tpl-hole-param-decoy",
+                      (dc + " (defmacro mk (nm ty) `(def ,nm ((x (,ty (i64 p (pos-p p))))) -> i64 (if (null x) 0 x))))\n                 (import M :as ma) (ma/mk f ?) (f -5)"),
+                      "Contract violation (requires) in f",
+                      xaeMakeEnvCt()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t12-r73-mod-rec-export-private",
+                          "(module M (export Cfg) (def- pos-p ((x i64)) -> bool (> x 0)) (type Cfg (record (:port (i64 p (pos-p p))))))\n         (import M :as ma) 5",
+                          "exported refined type alias m/cfg calls private symbol pos-p",
+                          xaeMakeEnv()
+                        ))
+                          ? xaeAssertErrMsg(
+                            "t12-r73-mod-opt-result-0ary",
+                            "(module M (export f Result make-Result) (struct Result (v i64)) (type Port (i64 p (> p 0)))\n           (def f ((x i64)) -> ((? Port) result) x))\n         (import M :as ma) (ma/f -5)",
+                            "invalid type expression ((? m/port) m/result)",
+                            xaeMakeEnvCt()
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Suite 18 part 24 (Opus-2 R74): with Wave-T18D container-element refinements, a container element or key typed with
+ * a refined alias and a container alias take the use-site hygiene check, an element spec in a refinement position is a
+ * refinement while one inside a `fn` parameter list is the type application it spells, `match` patterns bind only
+ * their variables in the capture check, and a record alias whose field types reach it again is cyclic.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT12R74() {
+  const ev = "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))";
+  return (
+    al_truthy(xaeAssertErrMsg(
+      "t12-r74-ctr-elem-hyg",
+      (ev + " (def f ((even-p (fn (i64) bool)) (v (vec Even))) -> i64 (len v)) 1"),
+      "calls even-p, which a local binding of the same name shadows there",
+      xaeMakeEnv()
+    ))
+      ? (
+        al_truthy(xaeAssertErrMsg(
+          "t12-r74-ctr-key-hyg",
+          (ev + " (def f ((even-p (fn (i64) bool)) (m (map Even str))) -> i64 (len m)) 1"),
+          "calls even-p, which a local binding of the same name shadows there",
+          xaeMakeEnv()
+        ))
+          ? (
+            al_truthy(xaeAssertErrMsg(
+              "t12-r74-ctr-alias-hyg",
+              (ev + " (type Evens (list Even)) (def f ((even-p (fn (i64) bool)) (v Evens)) -> i64 (len v)) 1"),
+              "calls even-p, which a local binding of the same name shadows there",
+              xaeMakeEnv()
+            ))
+              ? (
+                al_truthy(xaeAssertRun(
+                  "t12-r74-ctr-hyg-ok",
+                  (ev + " (type Evens (list Even)) (def f ((ev (fn (i64) bool)) (v (vec Even)) (w Evens)) -> i64 (+ (len v) (len w)))\n                 (f (lambda ((n i64)) -> bool t) (vec 2 4) (list 6))"),
+                  3n,
+                  xaeMakeEnvCt()
+                ))
+                  ? (
+                    al_truthy(xaeAssertRun(
+                      "t12-r74-ctr-spec-ok",
+                      "(def f ((m (map str (i64 p (> p 0))))) -> i64 (len m)) (f (map \"a\" 1))",
+                      1n,
+                      xaeMakeEnv()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t12-r74-fv-match",
+                          "(type M (i64 p (match p (1 t) (_ (= p y))))) 1",
+                          "references free variable y",
+                          xaeMakeEnv()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertRun(
+                              "t12-r74-fv-match-ok",
+                              "(type M (i64 p (match p (1 t) (_ nil)))) (def f ((x M)) -> i64 x) (f 1)",
+                              1n,
+                              xaeMakeEnvCt()
+                            ))
+                              ? xaeAssertErrMsg(
+                                "t12-r74-rec-self-cycle",
+                                "(type L (record (:v i64) (:next :opt (? L)))) (def f ((x L)) -> i64 (get x ':v)) (f (map ':v 5))",
+                                "cyclic type alias l",
+                                xaeMakeEnv()
                               )
                               : null
                           )

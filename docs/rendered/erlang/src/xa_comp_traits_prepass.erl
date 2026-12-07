@@ -1899,13 +1899,18 @@ xa_scan_defun(F, Isloc, Rem, Mod) ->
         false -> al_nth(1, Cres)
     end,
     Cr = xa_split_defun_contracts(al_nth(4, Sig), nil, nil, nil),
-    Reqs = xa_append_fast(Preqs, al_car(Cr)),
-    Enss = case (Retpred =:= nil orelse Retpred =:= []) of
-        true -> al_nth(1, Cr);
-        false -> al_cons(Retpred, al_nth(1, Cr))
-    end,
-    Decs = al_nth(2, Cr),
-    RealBody = xa_ref_lower_asserts(al_nth(3, Cr), xa_cmod_contracts_p(Mod)),
+    Ccp = xa_cmod_contracts_p(Mod),
+    Reqs = xa_ref_lower_assert_list(xa_append_fast(Preqs, al_car(Cr)), Ccp, nil),
+    Enss = xa_ref_lower_assert_list(
+        case (Retpred =:= nil orelse Retpred =:= []) of
+            true -> al_nth(1, Cr);
+            false -> al_cons(Retpred, al_nth(1, Cr))
+        end,
+        Ccp,
+        nil
+    ),
+    Decs = xa_ref_lower_assert_list(al_nth(2, Cr), Ccp, nil),
+    RealBody = xa_ref_lower_asserts(al_nth(3, Cr), Ccp),
     Hascon = ((not (Reqs =:= nil orelse Reqs =:= [])) orelse
         (not (Enss =:= nil orelse Enss =:= [])) orelse
         (not (Decs =:= nil orelse Decs =:= []))),

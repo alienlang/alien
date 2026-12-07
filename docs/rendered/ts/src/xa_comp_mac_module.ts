@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 210 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -113,7 +113,17 @@ export function xaModTypeArity(t0: unknown, env: unknown): unknown {
   }
 }
 
-/** Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements. */
+/**
+ * Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
+ * A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped
+ * `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
+ * (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
+ * `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`. A one-field `(record (:a Foo))` is no
+ * `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`. A type
+ * application keeps that scope as well, so a container's element spec still reads a parameter `lim` in `-> (vec (i64 p
+ * (funcall lim p)))`, and a container whose element types reach a spec (`xa-mod-ctr-spec-p`) is that type even when the
+ * spec reads `result`: as a predicate, `(i64 p (> p (len result)))` had its binder `p` qualified like a module helper.
+ */
 export function xaModRwRetSig(rawret: unknown, lex: unknown, env: unknown): unknown {
   const typmap = xaModAllTypesEnv(env);
   const fntps = xaNthSafe(11n, env);
@@ -123,39 +133,89 @@ export function xaModRwRetSig(rawret: unknown, lex: unknown, env: unknown): unkn
     (tail(tail(rawret)) === null))) {
     const t0 = head(rawret);
     const p0 = nth(1n, rawret);
+    const rlex = xaAvlPut("result", true, lex);
     const resIsTp = (al_bool((!(fntps === null))) && al_bool((!(xaSbHasP("result", fntps) === null))));
     const mentRes = ((resIsTp === null) ? xaRetMentionsResultP(p0) : null);
-    if ((pairp(p0) === null)) {
+    if ((pairp(t0) && al_truthy(xaRefRetPredFormP(p0, xaModResultTn(env), fntps)))) {
+      return [xaModRwTypeLex(t0, fntps, env, rlex), xaModRwExpr(p0, rlex, env)];
+    } else if (al_truthy(xaModRetResultP(t0, p0, env, fntps))) {
+      return [xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env)];
+    } else if ((pairp(p0) === null)) {
       return xaModRwType(rawret, fntps, env);
     } else if (symbolp(t0)) {
       const ts = stringDowncase(al_str(t0));
-      if ((al_equal(ts, "values") ||
-        al_equal(ts, "fn") ||
-        al_equal(ts, "struct") ||
-        al_equal(ts, "?") ||
-        al_equal(ts, "tuple"))) {
-        return xaModRwType(rawret, fntps, env);
+      if (al_truthy(xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record"))) {
+        return xaModRwTypeLex(
+          rawret,
+          fntps,
+          env,
+          (al_truthy(xaStrIn(ts, "values", "?", "record", "!record")) ? rlex : null)
+        );
       } else {
         const ar = xaModTypeArity(t0, env);
         if ((((!(ar === null)) && al_equal(ar, 1n) && (mentRes === null)) ||
-          ((al_equal(ts, "list") ||
-              al_equal(ts, "vec") ||
-              al_equal(ts, "pvec") ||
-              al_equal(ts, "!vec") ||
-              al_equal(ts, "future") ||
-              al_equal(ts, "pid")) &&
+          (al_truthy(xaStrIn(ts, "list", "vec", "pvec", "!vec", "future", "pid")) &&
             (mentRes === null) &&
-            (xaRetPredHeadCtxP(p0, [sym("env"), env]) === null)))) {
-          return xaModRwType(rawret, fntps, env);
+            (xaRetPredHeadCtxP(p0, [sym("env"), env]) === null)) ||
+          al_truthy(xaModCtrSpecP(rawret, fntps, env)))) {
+          return xaModRwTypeLex(rawret, fntps, env, rlex);
         } else {
-          return [xaModRwType(t0, fntps, env), xaModRwExpr(p0, xaAvlPut("result", true, lex), env)];
+          return [xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env)];
         }
       }
     } else {
-      return [xaModRwType(t0, fntps, env), xaModRwExpr(p0, xaAvlPut("result", true, lex), env)];
+      return [xaModRwType(t0, fntps, env), xaModRwExpr(p0, rlex, env)];
     }
   } else {
-    return xaModRwType(rawret, fntps, env);
+    return xaModRwTypeLex(rawret, fntps, env, xaAvlPut("result", true, lex));
+  }
+}
+
+/**
+ * True when the `result` of a two-element `(T result)` return is its predicate rather than a type argument, as
+ * alien-eval's `xae-mod-rw-ret-sig` reads it: `T` is a template hole or a symbol heading no wrapper or compound type,
+ * and neither a type parameter nor a 0-arity type the module sees is named `result`, the one type a bare `result` can
+ * stand for. Qualified as a type, `-> (Port result)` beside an imported `(Result a e)` became `(Port r/result)`.
+ */
+export function xaModRetResultP(t0: unknown, p0: unknown, env: unknown, tpset: unknown): unknown {
+  return (
+    symbolp(p0)
+      ? (
+        al_equal(xaRefLow2(p0), "result")
+          ? (
+            al_truthy(al_or(
+              xaMtpHoleP(t0),
+              () => (
+                symbolp(t0) &&
+                (
+                  al_bool((!(t0 === null))) &&
+                  al_bool((xaStrIn(xaRefLow(t0), "values", "fn", "function", "struct", "?", "tuple", "record", "!record") === null))
+                )
+              )
+            ))
+              ? (
+                al_bool((xaSbHasP("result", tpset) === null)) &&
+                al_bool((!(al_equal(xaModTypeArity(p0, env), 0n))))
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * The type arities `xa-ref-ret-pred-form-p` reads for a module or template return: `result` at arity 0 when a 0-arity
+ * type of that name is in scope (`xa-mod-type-arity`), else none. Read with none, a compound-head `((? Port) result)` or
+ * `((record ...) result)` beside a 0-arity `Result` compiled as a refinement inside a module, while the same return at
+ * top level is the invalid type it spells.
+ */
+export function xaModResultTn(env: unknown): unknown {
+  if (al_equal(xaModTypeArity(sym("result"), env), 0n)) {
+    return xaAvlPut("result", 0n, null);
+  } else {
+    return null;
   }
 }
 
@@ -171,7 +231,13 @@ export function xaModRwStructFields(fields: unknown, tpset: unknown, env: unknow
   } else {
     const sp = head(fields);
     if ((pairp(sp) && pairp(tail(sp)))) {
-      return xaModRwStructFields(tail(fields), tpset, env, cons(cons(head(sp), cons(xaModRwType(nth(1n, sp), tpset, env), tail(tail(sp)))), acc));
+      return xaModRwStructFields(tail(fields), tpset, env, cons(
+        cons(
+          head(sp),
+          cons(xaModRwTypeLex(nth(1n, sp), tpset, env, xaModFieldLex(sp)), xaModRwFieldTail(sp, env))
+        ),
+        acc
+      ));
     } else {
       return xaModRwStructFields(tail(fields), tpset, env, cons(sp, acc));
     }
@@ -524,7 +590,9 @@ export function xaModRwTraitCtrs(cs: unknown, lex: unknown, env: unknown, acc: u
 
 /**
  * Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
- * the trait validator to report.
+ * the trait validator to report. The return goes through `xa-mod-rw-ret-sig`, as an impl method's does: read as a
+ * plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became `m/pos-p`, and every
+ * impl was rejected for returning a different type.
  */
 export function xaModRwTraitMsig(rest: unknown, lex: unknown, env: unknown): unknown {
   if (((
@@ -533,7 +601,7 @@ export function xaModRwTraitMsig(rest: unknown, lex: unknown, env: unknown): unk
   ) === null)) {
     return rest;
   } else {
-    const nret = xaModRwType(nth(1n, rest), xaNthSafe(11n, env), env);
+    const nret = xaModRwRetSig(nth(1n, rest), lex, env);
     const tail_2 = tail(tail(rest));
     const has = (pairp(tail_2) ? xaTrCapSpecP(head(tail_2)) : null);
     const ctrs = xaModRwTraitCtrs((al_truthy(has) ? tail(tail_2) : tail_2), lex, env, null);
@@ -4000,13 +4068,18 @@ export function xaTaRwParams(ps: unknown, submap: unknown, sdmap: unknown, tamap
   }
 }
 
-/** Expands type aliases in a `->` return annotation, separating `(Type (pred result ...))` refinements from parameterized types. */
+/**
+ * Expands type aliases in a `->` return annotation, separating `(Type (pred result ...))` refinements from parameterized types.
+ * A quoted datum is a singleton type, never a predicate (`xa-split-ret-refinement-tp`), so `(Port 'foo)` stays the type
+ * application the alias arity check rejects instead of expanding to `(i64 'foo)`.
+ */
 export function xaTaRwRet(rawret: unknown, submap: unknown, sdmap: unknown, tamap: unknown, tlim: unknown): unknown {
   if ((pairp(rawret) &&
     al_truthy(xaProperListP(rawret)) &&
     pairp(tail(rawret)) &&
     (tail(tail(rawret)) === null) &&
-    pairp(nth(1n, rawret)))) {
+    pairp(nth(1n, rawret)) &&
+    (xaSymTypeQuoteP(nth(1n, rawret)) === null))) {
     const t0 = head(rawret);
     const p0 = nth(1n, rawret);
     const resIsTp = (al_bool((!(submap === null))) && al_bool((!(xaSbHasP("result", submap) === null))));
@@ -4056,8 +4129,10 @@ export function xaTaRwRet(rawret: unknown, submap: unknown, sdmap: unknown, tama
 }
 
 /**
- * Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations, keeping extra spec elements and
- * an improper tail verbatim so `xa-mac-validate-fields` still rejects them after this pass.
+ * Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations and, as `xa-ta-rw-params` does
+ * for a parameter, inside a `(field T pred)` invariant, whose nested `(lambda ((a Pos)) ...)` otherwise reached the
+ * generated constructor and accessor contracts with `Pos` unexpanded ("got struct:pos" under `--check-contracts`).
+ * Extra spec elements and an improper tail stay verbatim so `xa-mac-validate-fields` still rejects them after this pass.
  */
 export function xaTaRwStructFields(fields: unknown, submap: unknown, sdmap: unknown, tamap: unknown, tlim: unknown, acc: unknown): unknown {
   if ((fields === null)) {
@@ -4067,7 +4142,16 @@ export function xaTaRwStructFields(fields: unknown, submap: unknown, sdmap: unkn
   } else {
     const sp = head(fields);
     if ((pairp(sp) && pairp(tail(sp)))) {
-      return xaTaRwStructFields(tail(fields), submap, sdmap, tamap, tlim, cons(cons(head(sp), cons(xaTaRwType(nth(1n, sp), submap, sdmap, tamap, tlim), tail(tail(sp)))), acc));
+      const nt = xaTaRwType(nth(1n, sp), submap, sdmap, tamap, tlim);
+      const tl = tail(tail(sp));
+      return xaTaRwStructFields(tail(fields), submap, sdmap, tamap, tlim, cons(
+        (
+          pairp(tl)
+            ? cons(head(sp), cons(nt, cons(xaTaRwExprEval(head(tl), submap, sdmap, tamap, tlim, null), tail(tl))))
+            : cons(head(sp), cons(nt, tl))
+        ),
+        acc
+      ));
     } else {
       return xaTaRwStructFields(tail(fields), submap, sdmap, tamap, tlim, cons(sp, acc));
     }

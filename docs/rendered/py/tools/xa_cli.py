@@ -185,6 +185,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_comp_sym.aln",
         "xa_comp_vecn.aln",
         "xa_comp_refine.aln",
+        "xa_comp_refine_ctr.aln",
         "xa_comp_rec.aln",
         "xa_comp_rec_ty.aln",
         "xa_comp_mty.aln",

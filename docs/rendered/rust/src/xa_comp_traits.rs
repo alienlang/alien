@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 247 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 253 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1421,6 +1421,7 @@ pub fn xa_tr_lower_method(d: Val, trec: Val, tlow: Val, tdisp: Val, tycomp: Val,
     };
     let tvs = xa_tr_hps_names(hps, None);
     let _p = xa_tr_chk_params(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx, tvs);
+    let _cc = xa_tr_chk_ctr_capture(xa_nth_safe(6, mrec), nth(2, mrec), ips, mdisp, tdisp, tydisp, xa_tr_ref_tn(ctx));
     let want = xa_tr_subst_tp(nth(3, mrec), tp, tysym);
     let _rt = if (xa_tr_ty_key(xa_tr_exp_ty(rawret, tvs, ctx)) == xa_tr_ty_key(want)) {
         true
@@ -1468,6 +1469,95 @@ pub fn xa_tr_rev_onto(acc: Val, tail_2: Val) -> Val {
         tail_2
     } else {
         xa_tr_rev_onto(tail(acc), cons(head(acc), tail_2))
+    }
+}
+
+/// Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, or
+/// like any other free name they read. The clauses run inside the impl method, where that parameter shadows the name: a
+/// trait method refined with `Even`, or written `(requires (even-p y))` or `(requires (funcall even-p y))`, reached an
+/// impl parameter `even-p` instead, waiving the contract or trapping "Not callable" on valid data. A trait parameter's
+/// name is exempt, since the carried clause rebinds it to the impl argument in its slot (`xa-tr-ctr-binds`). `tn` holds
+/// the unit's ADT variants (`xa-tr-ref-tn`), so a nullary variant `F1` in a carried `match` arm is a constructor, not a
+/// pattern variable that hid the arm's `(F1)` call from the check.
+pub fn xa_tr_chk_ctr_capture(cs: Val, tps: Val, ips: Val, mdisp: Val, tdisp: Val, tydisp: Val, tn: Val) -> Val {
+    let tset = xa_tr_pname_set(tps, None);
+    let iset = xa_ref_fv_add_names(ips, None);
+    let hit = xa_tr_ctr_capture_hit(cs, tset, iset, None, tn);
+    let vhit = (if hit.is_none() { xa_tr_ctr_capture_hit(cs, tset, iset, true, tn) } else { None });
+    if (hit.is_none() && vhit.is_none()) {
+        true
+    } else {
+        panic!("{}", concat("Impl error: a contract of method ", concat(mdisp, concat(" of trait ", concat(tdisp, concat(" carried onto its impl for ", concat(tydisp, concat((if hit.is_none() { " references " } else { " calls " }), concat((if hit.is_none() { vhit } else { hit }), ", which an impl parameter of the same name shadows there; rename that parameter")))))))));
+    }
+}
+
+/// Lowercase names of a trait method's parsed `(name . type)` parameters as a lookup set.
+pub fn xa_tr_pname_set(tps: Val, acc: Val) -> Val {
+    if pairp(tps).is_none() {
+        acc
+    } else {
+        xa_tr_pname_set(tail(tps), xa_avl_put(head(head(tps)), true, acc))
+    }
+}
+
+/// First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
+/// that an impl parameter of `iset` binds and no trait parameter of `tset` does, or nil.
+pub fn xa_tr_ctr_capture_hit(cs: Val, tset: Val, iset: Val, refs: Val, tn: Val) -> Val {
+    if pairp(cs).is_none() {
+        None
+    } else if (pairp(head(cs)) &&
+        symbolp(head(head(cs))) &&
+        al_truthy(&(xa_str_in(string_downcase(head(head(cs)).to_string()), "requires", "ensures")))) {
+        let hit = xa_tr_capture_preds(tail(head(cs)), tset, iset, refs, tn);
+        if hit.is_none() {
+            xa_tr_ctr_capture_hit(tail(cs), tset, iset, refs, tn)
+        } else {
+            hit
+        }
+    } else {
+        xa_tr_ctr_capture_hit(tail(cs), tset, iset, refs, tn)
+    }
+}
+
+/// `xa-tr-ctr-capture-hit` over the predicates of one clause, each read for its free call heads (`xa-ref-hy-heads`) or,
+/// with `refs`, for every free name, a function passed by value included (`xa-ref-free-refs`).
+pub fn xa_tr_capture_preds(ps: Val, tset: Val, iset: Val, refs: Val, tn: Val) -> Val {
+    if pairp(ps).is_none() {
+        None
+    } else {
+        let ns = if al_truthy(&(refs)) {
+            xa_ref_free_refs(head(ps), tn)
+        } else {
+            xa_ref_hy_heads(head(ps), tn)
+        };
+        let hit = xa_tr_capture_key(xa_avl_keys_stk(vec![ns], None), tset, iset);
+        if hit.is_none() {
+            xa_tr_capture_preds(tail(ps), tset, iset, refs, tn)
+        } else {
+            hit
+        }
+    }
+}
+
+/// The unit's ADT variant names under `__data_var:`, the key the refinement scans read (`xa-ref-collect-vars`), as Pass
+/// A records them under `" ?rtn"`, or nil.
+pub fn xa_tr_ref_tn(ctx: Val) -> Val {
+    let h = xa_avl_get(" ?rtn", ctx);
+    if h.is_none() {
+        None
+    } else {
+        tail(h)
+    }
+}
+
+/// First key of `ks` that `iset` binds and `tset` does not, or nil.
+pub fn xa_tr_capture_key(ks: Val, tset: Val, iset: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if ((!(xa_sb_has_p(head(ks), iset)).is_none()) && (xa_sb_has_p(head(ks), tset)).is_none()) {
+        head(ks)
+    } else {
+        xa_tr_capture_key(tail(ks), tset, iset)
     }
 }
 
@@ -2367,10 +2457,12 @@ pub fn xa_tr_chk_supers(notes: Val, ctx: Val) -> Val {
     }
 }
 
-/// Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed.
+/// Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed. The unit's ADT
+/// variants ride in the context for the carried-contract capture check (`xa-tr-ref-tn`).
 pub fn xa_tr_pass_a(forms: Val, seedctx: Val) -> Val {
     let _rsv = xa_tr_chk_reserved(forms);
-    let ctx0 = xa_tr_alias_env(forms, seedctx);
+    let ctx00 = xa_tr_alias_env(forms, seedctx);
+    let ctx0 = xa_avl_put(" ?rtn", xa_ref_collect_vars(forms, None), ctx00);
     let r = xa_trdyn_pass_a(
         forms,
         xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None)
