@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; tests/ml/m13_bp_bug22_recsys_test.aln -- BP-Bug22 RecSys/ML regression suite
 ;;;
 ;;; Verifies:
