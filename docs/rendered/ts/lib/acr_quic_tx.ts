@@ -51,6 +51,8 @@ import * as qc from "./acr_quic_crypto";
 
 import * as qcc from "./acr_quic_cc";
 
+import * as tc from "./acr_tls_crypto";
+
 export namespace acr_quic_tx {
   // export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
@@ -223,18 +225,24 @@ export namespace acr_quic_tx {
    */
   export function kuCanInitiate(ku: QKeyUp, largestAcked: bigint): boolean {
     return (
-      al_bool((al_len(qkeyupTxSec(ku)) === 32n)) &&
-      (
-        al_bool((qkeyupTxPhase(ku) === qkeyupRxPhase(ku))) &&
-        (al_bool((qkeyupFirstTxPn(ku) >= 0n)) && al_bool((largestAcked >= qkeyupFirstTxPn(ku))))
-      )
+      al_truthy(qc.quicSecretLenOk(qkeyupTxSec(ku)))
+        ? (
+          al_bool((qkeyupTxPhase(ku) === qkeyupRxPhase(ku))) &&
+          (al_bool((qkeyupFirstTxPn(ku) >= 0n)) && al_bool((largestAcked >= qkeyupFirstTxPn(ku))))
+        )
+        : null
     );
   }
 
-  /** Derive (key . iv) for a rotated 1-RTT application secret (the header protection key never changes). */
+  /**
+   * Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
+   * TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
+   */
   export function kuDeriveKeyIv(cipher: bigint, sec: string): [string, string] {
-    const n = qc.quicKeyLen(cipher);
-    return cons(tls.hkdfExpandLabel(sec, "quic key", "", n), tls.hkdfExpandLabel(sec, "quic iv", "", 12n));
+    return cons(
+      qc.quicHkdfLabel(sec, "quic key", qc.quicKeyLen(cipher)),
+      qc.quicHkdfLabel(sec, "quic iv", 12n)
+    );
   }
 
   /** Advance local 1-RTT write keys to the next key phase, returning (updated-ku . (new-key . new-iv)). */
@@ -312,7 +320,7 @@ export namespace acr_quic_tx {
         } else {
           return kuFail(ku);
         }
-      } else if ((!(al_len(qkeyupRxSec(ku)) === 32n))) {
+      } else if ((!al_truthy(qc.quicSecretLenOk(qkeyupRxSec(ku))))) {
         return kuFail(ku);
       } else {
         const ns = qc.quicNextAppSecret(qkeyupRxSec(ku));
@@ -384,7 +392,7 @@ export namespace acr_quic_tx {
         return hsErr(303n, "degenerate key share", hs, fl);
       } else {
         const tr = (w.qhsTranscript(hs) + raw);
-        const sec = w.hsSecrets(shared, sha256(tr));
+        const sec = w.hsSecrets(shared, tc.tlsTh(cipher, tr));
         const hs2 = w.qhsWithCipher(
           w.qhsWithStep(
             w.qhsWithSHs(
@@ -423,11 +431,12 @@ export namespace acr_quic_tx {
     }
   }
 
-  /** Client: Certificate (X.509 DER Ed25519) -> extract public key and verify pin. */
+  /** Client: Certificate (X.509 DER Ed25519 or ML-DSA-44/65/87) -> extract the leaf public key and verify the pin. */
   // local
   function hsCliCert(hs: w.Qhs, fl: w.Qflow, pin: string, body: string, raw: string): HsStepRes {
-    const pub = qc.tlsParseCert(body);
-    if (((pub === null) || (!(al_len(pub) === 32n)))) {
+    const ck = qc.tlsParseCertKey(body);
+    const pub = ((ck === null) ? "" : tail(ck));
+    if ((al_len(pub) === 0n)) {
       return hsErr(298n, "bad certificate", hs, fl);
     } else if (((al_len(pin) > 0n) && (!(al_equal(pin, pub))))) {
       return hsErr(298n, "server key does not match pin", hs, fl);
@@ -436,15 +445,12 @@ export namespace acr_quic_tx {
     }
   }
 
-  /** Client: CertificateVerify -> Ed25519 proof of possession over the transcript. */
+  /** Client: CertificateVerify -> Ed25519 or ML-DSA proof of possession over the suite's transcript hash. */
   // local
   function hsCliCv(hs: w.Qhs, fl: w.Qflow, body: string, raw: string): HsStepRes {
-    const th = sha256(w.qhsTranscript(hs));
+    const th = tc.tlsTh(w.qhsCipher(hs), w.qhsTranscript(hs));
     const cv = qc.tlsParseCv(body);
-    if (((cv === null) ||
-      (!(head(cv) === 2055n)) ||
-      (!(al_len(tail(cv)) === 64n)) ||
-      (!(al_truthy(tls.ed25519Verify(w.qhsPeerKey(hs), w.cvContent(th), tail(cv))))))) {
+    if (((cv === null) || (!(al_truthy(qc.quicCvVerify(w.qhsPeerKey(hs), head(cv), tail(cv), th)))))) {
       return hsErr(307n, "CertificateVerify failed", hs, fl);
     } else {
       return hsOk(w.qhsWithStep(w.qhsWithTranscript(hs, (w.qhsTranscript(hs) + raw)), 4n), fl);
@@ -454,12 +460,12 @@ export namespace acr_quic_tx {
   /** Client: server Finished -> 1-RTT secrets, client Finished, discard Initial space. */
   // local
   function hsCliFin(hs: w.Qhs, fl: w.Qflow, body: string, raw: string): HsStepRes {
-    const expect = w.finishedMac(w.qhsSHs(hs), sha256(w.qhsTranscript(hs)));
+    const expect = w.finishedMac(w.qhsSHs(hs), tc.tlsTh(w.qhsCipher(hs), w.qhsTranscript(hs)));
     if ((!(al_truthy(w.ctEq(body, expect))))) {
       return hsErr(307n, "server Finished mismatch", hs, fl);
     } else {
       const tr = (w.qhsTranscript(hs) + raw);
-      const th = sha256(tr);
+      const th = tc.tlsTh(w.qhsCipher(hs), tr);
       const aps = w.apSecrets(w.qhsHsSecret(hs), th);
       const cfin = w.hsWrap(20n, w.finishedMac(w.qhsCHs(hs), th));
       const hs2 = w.qhsWithStep(w.qhsWithTranscript(hs, tr), 5n);
@@ -480,6 +486,8 @@ export namespace acr_quic_tx {
         return hsErr(8n, "malformed transport parameters", hs, fl);
       } else if ((al_len(tail(kx)) === 0n)) {
         return hsErr(303n, "degenerate key share", hs, fl);
+      } else if ((!(al_truthy(qc.tlsChSigOffered(body, qc.quicServerScheme(seed, pub)))))) {
+        return hsErr(296n, "no common signature algorithm", hs, fl);
       } else {
         const fl2 = w.peerTpFlow(tpm, fl, null, dcid, odcid);
         if ((fl2 === null)) {
@@ -488,15 +496,20 @@ export namespace acr_quic_tx {
           const cipher = qc.tlschparsedCipher(ch);
           const sh = qc.tlsBuildSh(w.qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, head(kx));
           const tr1 = (raw + sh);
-          const sec = w.hsSecrets(tail(kx), sha256(tr1));
+          const sec = w.hsSecrets(tail(kx), tc.tlsTh(cipher, tr1));
           const ee = qc.tlsBuildEe(qc.tlschparsedAlpn(ch), localTp);
-          const cert = qc.tlsBuildCert(qc.quicEd25519Cert(seed, pub));
+          const cert = qc.tlsBuildCert(qc.quicServerCert(seed, pub));
           const tr2 = (tr1 + ee + cert);
-          const cv = qc.tlsBuildCv(tls.ed25519Sign(seed, w.cvContent(sha256(tr2))));
+          const cv = qc.quicServerCv(
+            seed,
+            pub,
+            tc.tlsTh(cipher, tr2),
+            tls.hkdfExpandLabel(w.qhsPriv(hs), "quic mldsa rnd", "", 32n)
+          );
           const tr3 = (tr2 + cv);
-          const sfin = w.hsWrap(20n, w.finishedMac(nth(2n, sec), sha256(tr3)));
+          const sfin = w.hsWrap(20n, w.finishedMac(nth(2n, sec), tc.tlsTh(cipher, tr3)));
           const tr4 = (tr3 + sfin);
-          const aps = w.apSecrets(nth(0n, sec), sha256(tr4));
+          const aps = w.apSecrets(nth(0n, sec), tc.tlsTh(cipher, tr4));
           const hs2 = w.qhsWithCipher(
             w.qhsWithStep(
               w.qhsWithSHs(
@@ -529,7 +542,7 @@ export namespace acr_quic_tx {
   /** Server: client Finished -> verify MAC and mark handshake established. */
   // local
   function hsSrvFin(hs: w.Qhs, fl: w.Qflow, body: string): HsStepRes {
-    const expect = w.finishedMac(w.qhsCHs(hs), sha256(w.qhsTranscript(hs)));
+    const expect = w.finishedMac(w.qhsCHs(hs), tc.tlsTh(w.qhsCipher(hs), w.qhsTranscript(hs)));
     if ((!(al_truthy(w.ctEq(body, expect))))) {
       return hsErr(307n, "client Finished mismatch", hs, fl);
     } else {
@@ -957,7 +970,19 @@ export namespace acr_quic_tx {
     } else if ((i === 2n)) {
       return qc.protectShortCipher(cipher, phase, dcid, pn, la, payload, key, iv, hp);
     } else {
-      return qc.protectLongRaw(((i === 0n) ? 0n : 2n), dcid, scid, "", pn, la, payload, key, iv, hp);
+      return qc.protectLongCipher(
+        qc.quicSuiteForKey(cipher, key),
+        ((i === 0n) ? 0n : 2n),
+        dcid,
+        scid,
+        "",
+        pn,
+        la,
+        payload,
+        key,
+        iv,
+        hp
+      );
     }
   }
 

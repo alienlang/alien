@@ -1169,7 +1169,8 @@ xa_air_rt_pal_ffi_secret_memory() ->
             ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'let',
-                [[n, i64, [call, "rt_ffi_val_to_i64", nv]]],
+                [[n, i64, [call, "rt_ffi_val_to_i64", nv]], [lk, i64, 0]],
+                ['if', ['<', n, 0], [progn, ['set!', n, ['-', 0, n]], ['set!', lk, 1]]],
                 [
                     'if',
                     ['or', ['<=', n, 0], ['u>', n, 268435456]],
@@ -1181,6 +1182,7 @@ xa_air_rt_pal_ffi_secret_memory() ->
                     ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]],
                     [call, "rt_pal_madvise", m, sz, 16],
                     [call, "rt_pal_madvise", m, sz, 18],
+                    ['if', ['!=', lk, 0], [store, i64, ['i64->ptr', m], 0, [call, "rt_pal_mlock", m, sz]]],
                     [tailcall, "rt_ffi_u64_to_val", m]
                 ]
             ]

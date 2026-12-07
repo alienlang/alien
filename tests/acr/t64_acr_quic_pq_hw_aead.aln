@@ -7,12 +7,26 @@
 ;;;      check, zero-share rejection, implicit rejection and multi-Initial CRYPTO fragmentation.
 ;;;   4. Live loopback handshakes + stream transfer under every key exchange preference combination, plus an
 ;;;      optional OpenSSL s_client -quic X25519MLKEM768 interop check.
-;;;   5. A re-executed ALIEN_NO_HW_AEAD=1 child repeating 1-3 and one live hybrid handshake, with digest parity.
+;;;   5. A re-executed ALIEN_NO_HW_AEAD=1 child repeating 1-3 and 6 and one live hybrid handshake, with digest parity.
+;;;   6. TLS_AES_256_GCM_SHA384 (0x1302): SHA-384 HKDF packet keys, 48-byte key update secrets, handshake and 1-RTT
+;;;      secrets and Finished pinned against an independent Python hashlib/hmac implementation, AES-256-GCM key
+;;;      update through ku-unprotect-1rtt and the connection hook, 0x1302 ClientHello/ServerHello negotiation, and
+;;;      ML-DSA-44/65/87 (0x0904..0x0906) certificates and CertificateVerify through the QUIC codecs.
+;;;   7. SecretBuf vaults (lib/acr_quic_pqc.aln): handshake, TLS ticket-key and two vaulted key updates, each
+;;;      previous phase unmapped, everything wiped at teardown.
+;;;   8. Live loopback: AES-256-GCM-SHA384 + X25519MLKEM768 + ML-DSA-65, ML-DSA-44 / ML-DSA-87 and Ed25519 + AES-256,
+;;;      each with client and server key updates, a wrong ML-DSA pin and a suite mismatch refused, and OpenSSL
+;;;      s_client -quic TLS_AES_256_GCM_SHA384 interop (ML-DSA-65 and Ed25519 servers, Alien-initiated key update).
 
 (import acr_quic :as q)
 (import acr_quic_crypto :as qc)
 (import acr_quic_wire :as qw)
 (import acr_tls :as tls)
+(import acr_tls_crypto :as tc)
+(import acr_tls_vault :as tv)
+(import acr_quic_tx :as qtx)
+(import acr_quic_pqc :as qp)
+(import exp.crypto_secret :as cs)
 
 ;; Abort the test with label unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -356,11 +370,13 @@
 (def- run-offline () -> (pair i64 str)
   (let* ((n (fx+ (test-block-vectors) (fx+ (test-rfc9001-vectors) (fx+ (test-legacy-parity)
                (fx+ (test-ch-codec) (fx+ (test-unprotect-fail-closed) (test-fragmentation)))))))
+         (n6 (fx+ (test-sha384-schedule) (fx+ (test-aes256-codec)
+                (fx+ (test-mldsa-codec 44) (fx+ (test-mldsa-codec 65) (test-mldsa-codec 87))))))
          (w (cat (test-suite-packets (qc/cipher-aes-128-gcm) "AES-128-GCM")
                  (test-suite-packets (qc/cipher-aes-256-gcm) "AES-256-GCM")
                  (test-suite-packets (qc/cipher-chacha20-poly1305) "ChaCha20-Poly1305")
-                 (test-kex))))
-    (cons (fx+ n 3) (hex (sha256 w)))))
+                 (test-kex) (test-sha384-packets))))
+    (cons (fx+ n (fx+ n6 4)) (hex (sha256 w)))))
 
 ;; ============================================================================
 ;; 4. Live loopback handshakes and stream transfer
@@ -470,6 +486,353 @@
         2))))
 
 ;; ============================================================================
+;; 6. TLS_AES_256_GCM_SHA384: SHA-384 key schedule, packets, key update and codecs
+;; ============================================================================
+
+;; SHA-384 of s (FIPS 180-4) through the TLS crypto module.
+(def- h384 ((s str)) -> str (tc/sha384-impl s))
+
+;; RFC 9001 Section 5.1 / 6.1 and RFC 8446 Section 7.1 SHA-384 outputs pinned against an independent Python
+;; hashlib/hmac HKDF-Expand-Label implementation.
+(def- test-sha384-schedule () -> i64
+  (let* ((s (h384 "t64-sha384-secret"))
+         (a256 (qc/cipher-aes-256-gcm))
+         (k (qc/quic-packet-keys a256 s))
+         (ku (qc/quic-ku-secret s))
+         (ku2 (qtx/ku-derive-key-iv a256 ku))
+         (th (h384 "t64-hello"))
+         (hs (qw/hs-secrets (sha256 "t64-x25519-ss") th))
+         (ap (qw/ap-secrets (nth 0 hs) (h384 "t64-full")))
+         (s32 (sha256 "t64-secret")))
+    (check "SHA-384 quic key" (equal (hex (nth 0 k)) "5dfd0c0dee57f7f5e62b6eb1a93c2a64d02561adea182c6d8f3c2166410f9801"))
+    (check "SHA-384 quic iv" (equal (hex (nth 1 k)) "4c5a59516eaa5510bbbba477"))
+    (check "SHA-384 quic hp" (equal (hex (nth 2 k)) "c9686810d5c89736e49890af74ae64e2692f5ccff94055ab55f65a6394c3c244"))
+    (check "SHA-384 quic ku (48 bytes)"
+      (equal (hex ku) (cat "e66137ea63e3ecbfd8a8ebe9ebba4b796012528fdad84e2dac09316f47920dad"
+                           "d0e9fe25cfd206c346f3f86d31b443be")))
+    (check "SHA-384 next-phase key" (equal (hex (car ku2)) "2c2bfc145131a4b44920f1df40e34d4d6e925eb9f7075db7c7ba69a1f305a3ba"))
+    (check "quic-next-app-secret == quic-ku-secret (48 B)" (equal (qc/quic-next-app-secret s) ku))
+    (check "SHA-384 c hs traffic"
+      (equal (hex (nth 1 hs)) (cat "6d22380b380a773345658ee4e21f358e81483ac98910d32ed3c6a76d6688b2e6"
+                                   "566b15ea1ad496743b3fc20defeae621")))
+    (check "SHA-384 s hs traffic"
+      (equal (hex (nth 2 hs)) (cat "c2e3489937ebb5b5bf5f8ef24286c298ed09e6ca2086c023fdb6e1e0b5c5ce87"
+                                   "e6ef6b94257196809ed15fdbbc29a3e0")))
+    (check "SHA-384 Finished"
+      (equal (hex (qw/finished-mac (nth 1 hs) th)) (cat "22ab36eaace9e2ce7437c3516151154067c661e1f66619efd6e1d395a5c8beff"
+                                                        "30eddff33c8d0ee381c478c6b6bec852")))
+    (check "SHA-384 c ap traffic"
+      (equal (hex (car ap)) (cat "aa83fb64873bda123a3f06dc46b87262a993882dc4b078794f10fa53928b2a67"
+                                 "4322cc8865b111ab592a1e17a881a484")))
+    (check "SHA-384 s ap traffic"
+      (equal (hex (cdr ap)) (cat "370b7a250ff06e7ab28467ddace39fa8c915c6f2b84f53c7b73156059317619031"
+                                 "e0a367acd53594cc2497f3748929b1")))
+    (check "32-byte secrets keep the SHA-256 schedule"
+      (and (equal (nth 0 (qc/quic-packet-keys a256 s32)) (tls/hkdf-expand-label s32 "quic key" "" 32))
+           (fx= (len (qc/quic-ku-secret s32)) 32) (fx= (len (nth 1 (qw/hs-secrets "k" (sha256 "x")))) 32)))
+    (check "secret length guard" (and (qc/quic-secret-len-ok s) (qc/quic-secret-len-ok s32) (not (qc/quic-secret-len-ok "abc"))))
+    13))
+
+;; AES-256-GCM packets under SHA-384 keys: round trip, KU through ku-unprotect-1rtt with 48-byte secrets, §6.2
+;; initiation guard, Handshake-space suite selection, and the connection-level quic-debug-ku hook.
+(def- test-sha384-packets () -> str
+  (let* ((a256 (qc/cipher-aes-256-gcm))
+         (r0 (h384 "t64-r0"))
+         (k0 (qc/quic-packet-keys a256 r0))
+         (r1 (qc/quic-next-app-secret r0))
+         (kv1 (qtx/ku-derive-key-iv a256 r1))
+         (dcid "ourscid1")
+         (ping (q/quic-encode-frames (list (q/FPing) (q/FPadding 4))))
+         (p0 (qc/protect-short-cipher a256 0 dcid 10 0 ping (nth 0 k0) (nth 1 k0) (nth 2 k0)))
+         (p1 (qc/protect-short-cipher a256 1 dcid 11 0 ping (car kv1) (cdr kv1) (nth 2 k0)))
+         (ku0 (qtx/ku-init a256 (h384 "t64-t0") r0))
+         (o0 (qtx/ku-unprotect-1rtt ku0 a256 p0 9 (len p0) (nth 0 k0) (nth 1 k0) (nth 2 k0) 0))
+         (o1 (qtx/ku-unprotect-1rtt ku0 a256 p1 9 (len p1) (nth 0 k0) (nth 1 k0) (nth 2 k0) 10))
+         (rot (qtx/ku-rotate-tx ku0 a256 5))
+         (lp (qc/protect-long-cipher (qc/quic-suite-for-key a256 (nth 0 k0)) 2 dcid "abcd" "" 3 -1 ping
+               (nth 0 k0) (nth 1 k0) (nth 2 k0)))
+         (lh (q/quic-parse-header lp 8))
+         (lu (if (null lh) nil
+               (qc/unprotect-raw-any-for a256 lp (q/qhdr-pnoff lh) (q/qhdr-end lh) t (nth 0 k0) (nth 1 k0) (nth 2 k0) -1)))
+         (lc (if (null lh) nil
+               (qc/unprotect-raw-any-for (qc/cipher-chacha20-poly1305) lp (q/qhdr-pnoff lh) (q/qhdr-end lh) t (nth 0 k0)
+                 (nth 1 k0) (nth 2 k0) -1)))
+         (cfg (q/make-quicconfig "" "" "h3" 0 30000 1048576 262144 100))
+         (dk (q/quic-debug-ku cfg a256 (h384 "t64-t0") r0 1 100 100 0 (list (cons p1 (cons "10.0.0.1" 4433))))))
+    (check "SHA-384 phase-0 packet opens (status 1)" (fx= (qtx/kuopenres-status o0) 1))
+    (check "SHA-384 key update commits (status 2, 48-byte rx secret)"
+      (and (fx= (qtx/kuopenres-status o1) 2) (equal (qtx/qkeyup-rx-sec (qtx/kuopenres-ku o1)) r1)
+           (fx= (qtx/qkeyup-rx-phase (qtx/kuopenres-ku o1)) 1)))
+    (check "48-byte secrets may initiate a key update" (qtx/ku-can-initiate ku0 0))
+    (check "tx rotation keeps 48-byte SHA-384 secrets"
+      (and (fx= (len (qtx/qkeyup-tx-sec (car rot))) 48) (equal (car (cdr rot)) (car (qtx/ku-derive-key-iv a256 (qc/quic-ku-secret (h384 "t64-t0")))))))
+    (check "Handshake packet under AES-256-GCM keys" (and (fx= (qc/quic-suite-for-key a256 (nth 0 k0)) a256) (not (null lu))))
+    (check "AES-256 Handshake packet rejected as ChaCha20" (null lc))
+    (check "Initial keys stay AES-128-GCM under a 0x1302 negotiation"
+      (fx= (qc/quic-suite-for-key a256 (sub (nth 0 k0) 0 16)) (qc/cipher-aes-128-gcm)))
+    (check "connection commits a SHA-384 peer key update (phase 1, 1 update)"
+      (and (fx= (nth 0 dk) -1) (fx= (nth 1 dk) 1) (fx= (nth 2 dk) 1) (fx= (nth 3 dk) 1)))
+    (cat p0 p1 lp)))
+
+;; Hand-built X25519 ClientHello body offering AES-256-GCM with signature_algorithms list algs.
+(def- ch-sig ((algs str)) -> str
+  (let* ((ks (ks-entry 29 (sub (sha256 "t64-x") 0 32)))
+         (exts (cat (mk-ext 43 (cat (qw/b1 2) (u16 772))) (mk-ext 10 (cat (u16 2) (u16 29)))
+                    (mk-ext 13 (cat (u16 (len algs)) algs)) (mk-ext 51 (cat (u16 (len ks)) ks))
+                    (mk-ext 16 (cat (u16 3) (qw/b1 2) "h3")) (mk-ext 57 ""))))
+    (cat (u16 771) (sha256 "t64-rnd") (qw/b1 0) (u16 2) (u16 (qc/cipher-aes-256-gcm)) (qw/b1 1) (qw/b1 0)
+         (u16 (len exts)) exts)))
+
+;; ClientHello / ServerHello negotiation of 0x1302 and the Ed25519 / ML-DSA signature_algorithms offer.
+(def- test-aes256-codec () -> i64
+  (let* ((rnd (sha256 "t64-rnd"))
+         (pub (tls/x25519-base (sha256 "t64-client-x25519")))
+         (a256 (qc/cipher-aes-256-gcm))
+         (ch-256 (qc/tls-build-ch rnd pub "h3" "" a256))
+         (ch-def (qc/tls-build-ch rnd pub "h3" "" 0))
+         (b256 (sub ch-256 4 (len ch-256)))
+         (bdef (sub ch-def 4 (len ch-def)))
+         (sh (qc/tls-build-sh (sha256 "t64-srnd") "" a256 (sub (sha256 "y") 0 32)))
+         (shb (sub sh 4 (len sh)))
+         (ml65 (ch-sig (u16 2309)))
+         (ec (ch-sig (u16 1027))))
+    (check "0x1302 ClientHello offers only AES-256-GCM, default server selects it"
+      (fx= (qc/tlschparsed-cipher (qc/tls-parse-ch b256 "h3" 0)) a256))
+    (check "default ClientHello + 0x1302 server -> AES-256-GCM"
+      (fx= (qc/tlschparsed-cipher (qc/tls-parse-ch bdef "h3" a256)) a256))
+    (check "default ClientHello + default server -> AES-128-GCM"
+      (fx= (qc/tlschparsed-cipher (qc/tls-parse-ch bdef "h3" 0)) (qc/cipher-aes-128-gcm)))
+    (check "0x1302 ClientHello refused by an AES-128-only server"
+      (fx= (ch-err b256 (qc/cipher-aes-128-gcm)) 296))
+    (check "0x1302 ServerHello accepted by default and 0x1302 clients"
+      (and (equal (car (qc/tls-parse-sh shb 0)) a256) (equal (car (qc/tls-parse-sh shb a256)) a256)))
+    (check "0x1302 ServerHello rejected by a ChaCha20-only client" (null (qc/tls-parse-sh shb (qc/cipher-chacha20-poly1305))))
+    (check "default ClientHello offers Ed25519 and ML-DSA-44/65/87"
+      (and (qc/tls-ch-sig-offered bdef 2055) (qc/tls-ch-sig-offered bdef 2308) (qc/tls-ch-sig-offered bdef 2309)
+           (qc/tls-ch-sig-offered bdef 2310)))
+    (check "ML-DSA-65-only signature_algorithms accepted" (fx= (ch-err ml65 0) 0))
+    (check "ML-DSA-65-only ClientHello does not offer Ed25519"
+      (and (qc/tls-ch-sig-offered ml65 2309) (not (qc/tls-ch-sig-offered ml65 2055))))
+    (check "ECDSA-only signature_algorithms -> handshake_failure" (fx= (ch-err ec 0) 296))
+    10))
+
+;; ML-DSA-44/65/87 certificates and CertificateVerify through the QUIC codecs (lib/acr_tls_pqc + lib/exp/x509_pqc).
+(def- test-mldsa-codec ((level i64)) -> i64
+  (let* ((xi (sha256 (cat "t64-mldsa-" (str level))))
+         (c (qc/quic-mldsa-cert level xi))
+         (cert (if (null c) "" (car c)))
+         (pk (if (null c) "" (cdr c)))
+         (blob (qc/quic-mldsa-id-blob level xi cert))
+         (cm (qc/tls-build-cert cert))
+         (ck (qc/tls-parse-cert-key (sub cm 4 (len cm))))
+         (th (h384 "t64-cv-transcript"))
+         (cvm (qc/quic-server-cv blob pk th (sha256 "t64-rnd")))
+         (cv (qc/tls-parse-cv (sub cvm 4 (len cvm))))
+         (scheme (qc/sig-mldsa-for-key pk))
+         (lv (str level)))
+    (check (cat "ML-DSA-" lv " certificate built") (not (null c)))
+    (check (cat "ML-DSA-" lv " leaf key parsed from Certificate")
+      (and (not (null ck)) (equal (cdr ck) pk) (eq (car ck) (cond ((fx= level 44) 'mldsa44) ((fx= level 65) 'mldsa65) (t 'mldsa87)))))
+    (check (cat "ML-DSA-" lv " identity blob") (and (fx= (qc/quic-id-mldsa-level blob) level) (equal (qc/quic-server-cert blob pk) cert)
+                                                (fx= (qc/quic-server-scheme blob pk) scheme)))
+    (check (cat "ML-DSA-" lv " CertificateVerify verifies")
+      (and (not (null cv)) (fx= (car cv) scheme) (qc/quic-cv-verify pk (car cv) (cdr cv) th)))
+    (check (cat "ML-DSA-" lv " CertificateVerify over another transcript rejected")
+      (and (not (null cv)) (not (qc/quic-cv-verify pk (car cv) (cdr cv) (h384 "other")))))
+    (check (cat "ML-DSA-" lv " tampered signature rejected")
+      (and (not (null cv)) (not (qc/quic-cv-verify pk (car cv) (flip (cdr cv) 7) th))))
+    (check (cat "ML-DSA-" lv " scheme / key level mismatch rejected")
+      (and (not (null cv)) (not (qc/quic-cv-verify pk (if (fx= scheme 2309) 2308 2309) (cdr cv) th))
+           (not (qc/quic-cv-verify pk 2055 (cdr cv) th))))
+    7))
+
+;; Ed25519 identities keep the Ed25519 certificate and scheme; malformed blobs fall back to level 0.
+(def- test-ed25519-identity () -> i64 !fs-ro
+  (let* ((id (q/quic-new-identity))
+         (seed (q/quicidentity-seed id))
+         (pub (q/quicidentity-pub id))
+         (cert (qc/quic-server-cert seed pub))
+         (cm (qc/tls-build-cert cert))
+         (ck (qc/tls-parse-cert-key (sub cm 4 (len cm))))
+         (th (sha256 "t64-ed-cv"))
+         (cvm (qc/quic-server-cv seed pub th ""))
+         (cv (qc/tls-parse-cv (sub cvm 4 (len cvm)))))
+    (check "Ed25519 identity level 0" (and (fx= (qc/quic-id-mldsa-level seed) 0) (fx= (qc/quic-id-mldsa-level "mldsa:x") 0)))
+    (check "Ed25519 leaf key parsed" (and (not (null ck)) (eq (car ck) 'ed25519) (equal (cdr ck) pub)))
+    (check "Ed25519 CertificateVerify verifies"
+      (and (not (null cv)) (fx= (car cv) 2055) (qc/quic-cv-verify pub 2055 (cdr cv) th) (not (qc/quic-cv-verify pub 2309 (cdr cv) th))))
+    3))
+
+;; ============================================================================
+;; 7. SecretBuf vaults: handshake, ticket and key-update scrubbing
+;; ============================================================================
+
+;; True when /proc/self/maps lists a mapping starting at addr.
+(def- mapped-p ((addr i64)) -> bool !fs-ro
+  (fx>= (string-find (cat "\n" (read-file "/proc/self/maps")) (cat "\n" (hex-addr addr) "-") 0) 0))
+
+;; Lowercase hex of a positive address without leading zeros (the /proc/self/maps spelling).
+(def- hex-addr ((a i64)) -> str
+  (let ((h (hex (cat (qw/b1 (fxshr a 40)) (qw/b1 (fxshr a 32)) (qw/b1 (fxshr a 24)) (qw/b1 (fxshr a 16)) (qw/b1 (fxshr a 8))
+                     (qw/b1 a)))))
+    (strip-zeros h 0)))
+
+;; h without its leading '0' digits (keeping at least one digit).
+(def- strip-zeros ((h str) (i i64)) -> str
+  (if (and (fx< i (fx- (len h) 1)) (fx= (byte h i) 48)) (strip-zeros h (fx+ i 1)) (sub h i (len h))))
+
+;; Vault a SHA-384 handshake + 1-RTT secret set, run two vaulted key updates, check every previous phase is
+;; unmapped and the key material matches, scrub the TLS ticket-key vault, and wipe everything at teardown.
+(def- test-secret-vaults () -> i64 (!ffi !fs-ro)
+  (let* ((th (h384 "t64-hello"))
+         (hs (qw/hs-secrets (sha256 "t64-x25519-ss") th))
+         (hv (list (qp/quic-secret-vault (nth 1 hs)) (qp/quic-secret-vault (nth 2 hs))))
+         (hv-addrs (list (cs/secret-addr (car hv)) (cs/secret-addr (car (cdr hv)))))
+         (s0 (h384 "t64-ap0"))
+         (v0 (qp/quic-secret-vault s0))
+         (a0 (cs/secret-addr v0))
+         (keys0 (qp/quic-vault-packet-keys (qc/cipher-aes-256-gcm) v0))
+         (v1 (qp/quic-ku-vault-next! v0))
+         (gone0 (not (mapped-p a0)))
+         (a1 (cs/secret-addr v1))
+         (v2 (qp/quic-ku-vault-next! v1))
+         (gone1 (not (mapped-p a1)))
+         (v2-ok (cs/secret-ct-eq-bytes v2 (qc/quic-ku-secret (qc/quic-ku-secret s0))))
+         (lock-ok (or (cs/secret-locked-p v2) (fx< (cs/secret-lock-status v2) 0)))
+         (c32 (qp/quic-secret-vault (sha256 "t64-ap32")))
+         (c32n (qp/quic-ku-vault-next! c32))
+         (c32-ok (cs/secret-ct-eq-bytes c32n (qc/quic-ku-secret (sha256 "t64-ap32"))))
+         (a2 (cs/secret-addr v2))
+         (tk (tv/acr-tls-ticket-vault-new))
+         (tka (cs/secret-addr tk))
+         (tk-ok (and (fx= (cs/secret-len tk) 32) (tv/acr-tls-scrub-ticket! tk) (not (mapped-p tka))))
+         (fr (qp/quic-vault-scrub-all! (cons v2 (cons c32n hv)))))
+    (check "vaulted SHA-384 packet keys match" (equal keys0 (qc/quic-packet-keys (qc/cipher-aes-256-gcm) s0)))
+    (check "key update #1 unmaps the phase-0 vault" gone0)
+    (check "key update #2 unmaps the phase-1 vault" gone1)
+    (check "vault holds the phase-2 SHA-384 secret" v2-ok)
+    (check "vault mlock is held or refused gracefully" lock-ok)
+    (check "SHA-256 (32-byte) secrets vault and update too" c32-ok)
+    (check "TLS ticket-key vault scrubbed and unmapped" tk-ok)
+    (check "teardown scrub unmaps handshake and 1-RTT vaults"
+      (and fr (not (mapped-p a2)) (not (mapped-p (car hv-addrs))) (not (mapped-p (car (cdr hv-addrs))))))
+    8))
+
+;; ============================================================================
+;; 8. Live ML-DSA / AES-256-GCM-SHA384 handshakes with key update
+;; ============================================================================
+
+;; Wait up to tries*20 ms until c reports key phase want-phase with want-upd peer updates.
+(def- wait-ku ((c q/QuicConn) (want-phase i64) (want-upd i64) (tries i64)) -> bool (!io !actors)
+  (let ((kp (q/quic-key-phase c)))
+    (cond
+      ((and (fx= (car kp) want-phase) (fx= (cdr kp) want-upd)) t)
+      ((fx<= tries 0) nil)
+      (t (progn (recv-match ((:after 20) t)) (wait-ku c want-phase want-upd (fx- tries 1)))))))
+
+;; Handshake scfg (pinned by pin) under srv-pref / cli-pref, echo, run a client then a server key update with an
+;; echo after each, and close; want nil expects the connection to be refused.
+(def- live-pq-case ((label str) (scfg q/QuicConfig) (pin str) (srv-pref i64) (cli-pref i64) (want bool)) -> i64
+  (!io !actors !fs-ro)
+  (let ((l (q/quic-listen-cipher "127.0.0.1" 0 scfg srv-pref)))
+    (if (null l) (error (cat "t64 listen failed: " label))
+      (let ((c (q/quic-connect-cipher "127.0.0.1" (q/quic-listener-port l) (q/quic-client-config pin "h3")
+                 (if want 30000 4000) cli-pref)))
+        (cond
+          ((not want) (progn (check (cat label " refused") (null c)) (q/quic-listener-close l) 1))
+          ((null c) (error (cat "t64_acr_quic_pq_hw_aead FAIL: " label " connect")))
+          (t
+           (let ((sc (q/quic-accept l 10000)))
+             (if (null sc) (error (cat "t64_acr_quic_pq_hw_aead FAIL: " label " accept"))
+               (progn
+                 (echo (cat label " phase 0") c sc 6000)
+                 (recv-match ((:after 40) t))
+                 (check (cat label " client key update") (q/quic-key-update c))
+                 (check (cat label " both at phase 1") (and (wait-ku sc 1 1 150) (wait-ku c 1 1 150)))
+                 (echo (cat label " phase 1") c sc 3000)
+                 (recv-match ((:after 40) t))
+                 (check (cat label " server key update") (q/quic-key-update sc))
+                 (check (cat label " both at phase 0 (2 updates)") (and (wait-ku c 0 2 150) (wait-ku sc 0 2 150)))
+                 (echo (cat label " phase 2") c sc 2000)
+                 (q/quic-close c 0 "done")
+                 (q/quic-listener-close l)
+                 1)))))))))
+
+;; Server config for an ML-DSA level from a fixed seed (fails the test when keygen fails).
+(def- mldsa-cfg ((level i64)) -> q/QuicConfig
+  (let ((c (qp/quic-mldsa-server-config level (sha256 (cat "t64-live-mldsa-" (str level))) "h3")))
+    (if (null c) (error "t64 FAIL: ML-DSA server config") c)))
+
+;; AES-256-GCM-SHA384 + X25519MLKEM768 + ML-DSA-65, plus ML-DSA-44/87, Ed25519 + AES-256 and refusal cases.
+(def- test-live-pq () -> i64 (!io !actors !fs-ro)
+  (let* ((a256 (qc/cipher-aes-256-gcm))
+         (pq (qc/kex-pq-flag))
+         (only (qc/kex-pq-only-flag))
+         (m65 (mldsa-cfg 65))
+         (m44 (mldsa-cfg 44))
+         (m87 (mldsa-cfg 87))
+         (id (q/quic-new-identity))
+         (ed (q/quic-server-config id "h3")))
+    (fx+ (live-pq-case "AES-256-GCM-SHA384 + X25519MLKEM768 + ML-DSA-65" m65 (q/quicconfig-pub m65) (pref a256 only) (pref a256 pq) t)
+      (fx+ (live-pq-case "ML-DSA-44 + AES-128-GCM + hybrid" m44 (q/quicconfig-pub m44) 0 (pref 0 pq) t)
+        (fx+ (live-pq-case "ML-DSA-87 + ChaCha20 + X25519" m87 (q/quicconfig-pub m87) 0 (qc/cipher-chacha20-poly1305) t)
+          (fx+ (live-pq-case "Ed25519 + AES-256-GCM-SHA384 (default server)" ed (q/quicidentity-pub id) 0 (pref a256 pq) t)
+            (fx+ (live-pq-case "ML-DSA-65 with a wrong pin" m65 (q/quicconfig-pub m44) 0 (pref a256 pq) nil)
+              (live-pq-case "0x1302 client vs AES-128-only server" m65 (q/quicconfig-pub m65) (qc/cipher-aes-128-gcm) a256 nil))))))))
+
+;; Serve one OpenSSL s_client -quic stream: reply, Alien-initiated key update, reply under the new phase.
+(def- serve-ossl-ku ((l q/QuicListener)) -> bool (!io !actors)
+  (let ((c (q/quic-accept l 8000)))
+    (if (null c) nil
+      (let ((sid (q/quic-accept-stream c 8000)))
+        (if (fx< sid 0) nil
+          (let ((r (q/quic-stream-recv c sid 8000)))
+            (if (null r) nil
+              (progn
+                (q/quic-stream-send c sid "PRE-KU:" nil)
+                (recv-match ((:after 150) t))
+                (let ((ok (q/quic-key-update c)))
+                  (q/quic-stream-send c sid (cat (if ok "KU1-OK:" "KU1-NO:") (car r)) t)
+                  (recv-match ((:after 400) t))
+                  (q/quic-close c 0 "done")
+                  ok)))))))))
+
+;; OpenSSL s_client -quic with -ciphersuites suite and -groups groups against scfg (pref srv-pref); true when the
+;; key-updated echo came back and OpenSSL reports the suite and the peer signature type sigt (the group is enforced
+;; by -groups and, for the hybrid, by a pq-only listener).
+(def- ossl-pq-case ((scfg q/QuicConfig) (srv-pref i64) (suite str) (groups str) (sigt str) (msg str)) -> bool
+  (!io !actors !fs-ro !exec)
+  (let ((l (q/quic-listen-cipher "127.0.0.1" 0 scfg srv-pref)))
+    (if (null l) nil
+      (let* ((port (q/quic-listener-port l))
+             (_srv (spawn (lambda () (serve-ossl-ku l)) nil))
+             (cmd (cat "(printf '" msg "'; sleep 1.5) | timeout 8 openssl s_client -quic -alpn h3 -ciphersuites " suite
+                       " -groups " groups " -connect 127.0.0.1:" (str port) " -ign_eof 2>&1"))
+             (res (sys-exec (list "/bin/sh" "-c" cmd) ""))
+             (out (car (cdr res)))
+             (ok (and (fx>= (string-find out (cat "PRE-KU:KU1-OK:" msg) 0) 0)
+                      (fx>= (string-find out (cat "Cipher is " suite) 0) 0)
+                      (fx>= (string-find out (cat "Peer signature type: " sigt) 0) 0))))
+        (q/quic-listener-close l)
+        (if ok t (progn (print (cat "t64 openssl transcript: " out)) nil))))))
+
+;; Live OpenSSL QUIC interop: TLS_AES_256_GCM_SHA384 + X25519MLKEM768 against an ML-DSA-65 and an Ed25519 server,
+;; each with an Alien-initiated SHA-384 key update.
+(def- test-openssl-aes256 () -> i64 (!io !actors !fs-ro !exec)
+  (let* ((res (sys-exec (list "/bin/sh" "-c" "openssl s_client -help 2>&1 | grep -q -- -quic && echo OK || echo NO") ""))
+         (probe (car (cdr res))))
+    (if (not (equal probe "OK\n"))
+      (progn (print "[SKIP] t64_openssl_quic_aes256_mldsa: openssl -quic not available on this target") 0)
+      (let ((a256 (qc/cipher-aes-256-gcm))
+            (id (q/quic-new-identity)))
+        (check "OpenSSL -quic AES-256-GCM-SHA384 + X25519MLKEM768 + ML-DSA-65 + key update"
+          (ossl-pq-case (mldsa-cfg 65) (pref a256 (qc/kex-pq-only-flag)) "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "mldsa65"
+            "OSSL-ML65"))
+        (check "OpenSSL -quic AES-256-GCM-SHA384 + Ed25519 + key update"
+          (ossl-pq-case (q/quic-server-config id "h3") 0 "TLS_AES_256_GCM_SHA384" "X25519" "ed25519" "OSSL-ED-256"))
+        2))))
+
+;; ============================================================================
 ;; 5. ALIEN_NO_HW_AEAD=1 child (portable AEAD path) with digest parity
 ;; ============================================================================
 
@@ -510,7 +873,7 @@
 
 ;; Entry point: the parent runs everything and the ALIEN_NO_HW_AEAD=1 child; the child (argument "nohw-child")
 ;; runs the offline checks plus one live pq-only handshake and prints its digest.
-(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !exec)
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !exec !ffi)
   (let* ((args (cli-args))
          (child (and (not (null args)) (equal (car args) "nohw-child")))
          (off (run-offline)))
@@ -518,9 +881,13 @@
       (let ((lv (live-case "NO_HW pq-only server + PQ client" (qc/kex-pq-only-flag) (qc/kex-pq-flag) t 16384)))
         (print (cat "T64-CHILD-OK digest=" (cdr off) " offline=" (str (car off)) " live=" (str lv)))
         0)
-      (let* ((live (test-live))
+      (let* ((vaults (fx+ (test-secret-vaults) (test-ed25519-identity)))
+             (live (test-live))
+             (live-pq (test-live-pq))
              (ossl (test-openssl-pq))
+             (ossl256 (test-openssl-aes256))
              (nohw (run-nohw-child (cdr off))))
-        (print (cat "PASS t64_acr_quic_pq_hw_aead offline=" (str (car off)) " live=" (str live) " openssl-pq=" (str ossl)
+        (print (cat "PASS t64_acr_quic_pq_hw_aead offline=" (str (car off)) " vaults=" (str vaults) " live=" (str live)
+                    " live-pq=" (str live-pq) " openssl-pq=" (str ossl) " openssl-aes256=" (str ossl256)
                     " nohw-child=" (str nohw) " digest=" (sub (cdr off) 0 16)))
         0))))

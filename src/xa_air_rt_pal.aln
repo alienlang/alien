@@ -342,6 +342,15 @@
         (windows (ret 0))
         (portable (ret (sys madvise addr sz advice)))))
 
+    ;; Best-effort page lock of [addr, addr + sz) for key material: mlock(2) on Linux (0, or -EPERM / -ENOMEM when
+    ;; RLIMIT_MEMLOCK forbids it), -PAL_ENOSYS on Apple and Windows. munmap releases the lock with the pages.
+    (routine "rt_pal_mlock" ((addr i64) (sz i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple (ret -38))
+        (windows (ret -38))
+        (portable (ret (sys mlock addr sz)))))
+
     ;; Map sz bytes of file descriptor fd read-only (MAP_PRIVATE); returns address or -PAL_E*.
     (routine "rt_pal_mmap_file_ro" ((fd i64) (sz i64)) -> (i64)
       (attrs noguard)

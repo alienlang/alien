@@ -669,11 +669,12 @@ function acr_quic__quicUnprotect(pkt, h, k, largest) {
   }
 }
 
-/** Header protection removal and AEAD authentication leaving the reserved bits to the caller. */
+/** Header protection removal and AEAD authentication under negotiated suite cs, leaving reserved bits to the caller. */
 // local
-/** @param {string} pkt @param {AcrQuic__QHdr} h @param {AcrQuic__QKeys} k @param {bigint} largest @returns {(AcrQuic__QPacket | null)} */
-function acr_quic__unprotectAny(pkt, h, k, largest) {
-  const r = qc.unprotectRawAny(
+/** @param {bigint} cs @param {string} pkt @param {AcrQuic__QHdr} h @param {AcrQuic__QKeys} k @param {bigint} largest @returns {(AcrQuic__QPacket | null)} */
+function acr_quic__unprotectAny(cs, pkt, h, k, largest) {
+  const r = qc.unprotectRawAnyFor(
+    cs,
     pkt,
     acr_quic__qhdrPnoff(h),
     acr_quic__qhdrEnd(h),
@@ -2203,7 +2204,7 @@ function acr_quic__onPacket(c, pkt, h, now) {
     } else if (((i === 2n) && al_truthy(acr_quic__keysOk(acr_quic__qspaceRx(sp))))) {
       return acr_quic__on1rttPacket(c, pkt, h, now);
     } else if (al_truthy(acr_quic__keysOk(acr_quic__qspaceRx(sp)))) {
-      const up = acr_quic__unprotectAny(pkt, h, acr_quic__qspaceRx(sp), acr_quic__qspaceLargestRx(sp));
+      const up = acr_quic__unprotectAny(qhsCipher(acr_quic__qconnHs(c)), pkt, h, acr_quic__qspaceRx(sp), acr_quic__qspaceLargestRx(sp));
       if ((up === null)) {
         return c;
       } else {
@@ -4338,7 +4339,7 @@ function acr_quic__quicListenerClose(l) {
   return acr_quic__quicAwait(tag, 60000n, AcrQuic__QRBool(tg, ok), ok, null);
 }
 
-/** Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits. */
+/** Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301, 0x1302 or 0x1303) OR qc/kex-* bits. */
 /** @param {string} host @param {bigint} port @param {AcrQuic__QuicConfig} cfg @param {bigint} tmo @param {bigint} cipherPref @caps (!io !actors !fs-ro) @returns {(AcrQuic__QuicConn | null)} */
 function acr_quic__quicConnectCipher(host, port, cfg, tmo, cipherPref) {
   const ip = (al_equal(host, "localhost") ? "127.0.0.1" : host);

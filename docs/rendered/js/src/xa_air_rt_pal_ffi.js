@@ -1836,7 +1836,12 @@ function xaAirRtPalFfiSecretMemory() {
       ],
       [
         sym("let"),
-        [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
+        [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]], [sym("lk"), sym("i64"), 0n]],
+        [
+          sym("if"),
+          [sym("<"), sym("n"), 0n],
+          [sym("progn"), [sym("set!"), sym("n"), [sym("-"), 0n, sym("n")]], [sym("set!"), sym("lk"), 1n]]
+        ],
         [
           sym("if"),
           [sym("or"), [sym("<="), sym("n"), 0n], [sym("u>"), sym("n"), 268435456n]],
@@ -1859,6 +1864,17 @@ function xaAirRtPalFfiSecretMemory() {
           ],
           [sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 16n],
           [sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 18n],
+          [
+            sym("if"),
+            [sym("!="), sym("lk"), 0n],
+            [
+              sym("store"),
+              sym("i64"),
+              [sym("i64->ptr"), sym("m")],
+              0n,
+              [sym("call"), "rt_pal_mlock", sym("m"), sym("sz")]
+            ]
+          ],
           [sym("tailcall"), "rt_ffi_u64_to_val", sym("m")]
         ]
       ]

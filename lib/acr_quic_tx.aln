@@ -32,6 +32,7 @@
   (import acr_quic_wire :as w)
   (import acr_quic_crypto :as qc)
   (import acr_quic_cc :as qcc)
+  (import acr_tls_crypto :as tc)
 
   ;; ==========================================================================
   ;; 1. UDP GSO (UDP_SEGMENT) coalesced transmit with graceful sendmmsg fallback
@@ -131,15 +132,15 @@
   ;; True when this endpoint is permitted to initiate a Key Update (RFC 9001 Section 6.2): no local update
   ;; is still awaiting peer confirmation and at least one packet from the current phase was acknowledged.
   (def ku-can-initiate ((ku QKeyUp) (largest-acked i64)) -> bool
-    (and (fx= (len (qkeyup-tx-sec ku)) 32)
+    (and (qc/quic-secret-len-ok (qkeyup-tx-sec ku))
          (fx= (qkeyup-tx-phase ku) (qkeyup-rx-phase ku))
          (fx>= (qkeyup-first-tx-pn ku) 0)
          (fx>= largest-acked (qkeyup-first-tx-pn ku))))
 
-  ;; Derive (key . iv) for a rotated 1-RTT application secret (the header protection key never changes).
+  ;; Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
+  ;; TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
   (def ku-derive-key-iv ((cipher i64) (sec str)) -> (pair str str)
-    (let ((n (qc/quic-key-len cipher)))
-      (cons (tls/hkdf-expand-label sec "quic key" "" n) (tls/hkdf-expand-label sec "quic iv" "" 12))))
+    (cons (qc/quic-hkdf-label sec "quic key" (qc/quic-key-len cipher)) (qc/quic-hkdf-label sec "quic iv" 12)))
 
   ;; Advance local 1-RTT write keys to the next key phase, returning (updated-ku . (new-key . new-iv)).
   (def ku-rotate-tx ((ku QKeyUp) (cipher i64) (next-pn i64)) -> (pair QKeyUp (pair str str))
@@ -181,7 +182,7 @@
                  (if (null pt) (ku-fail ku)
                    (make-kuopenres 1 pn pt b0 ku "" "" nil)))
                (ku-fail ku)))
-            ((not (fx= (len (qkeyup-rx-sec ku)) 32)) (ku-fail ku))
+            ((not (qc/quic-secret-len-ok (qkeyup-rx-sec ku))) (ku-fail ku))
             (t
              (let* ((ns (qc/quic-next-app-secret (qkeyup-rx-sec ku)))
                     (kv (ku-derive-key-iv cipher ns))
@@ -220,7 +221,7 @@
                (shared (qc/quic-cli-kex (w/qhs-priv hs) (cdr sh))))
           (if (fx= (len shared) 0) (hs-err 303 "degenerate key share" hs fl)
             (let* ((tr (cat (w/qhs-transcript hs) raw))
-                   (sec (w/hs-secrets shared (sha256 tr)))
+                   (sec (w/hs-secrets shared (tc/tls-th cipher tr)))
                    (hs2 (w/qhs-with-cipher
                           (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr)
                                                                                (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 1)
@@ -240,29 +241,29 @@
                (if (null fl2) (hs-err 8 "transport parameter error" hs fl)
                  (hs-ok (w/qhs-with-step (w/qhs-with-transcript hs (cat (w/qhs-transcript hs) raw)) 2) fl2)))))))))
 
-  ;; Client: Certificate (X.509 DER Ed25519) -> extract public key and verify pin.
+  ;; Client: Certificate (X.509 DER Ed25519 or ML-DSA-44/65/87) -> extract the leaf public key and verify the pin.
   (def- hs-cli-cert ((hs w/QHs) (fl w/QFlow) (pin str) (body str) (raw str)) -> HsStepRes
-    (let ((pub (qc/tls-parse-cert body)))
+    (let* ((ck (qc/tls-parse-cert-key body))
+           (pub (if (null ck) "" (cdr ck))))
       (cond
-        ((or (null pub) (not (fx= (len pub) 32))) (hs-err 298 "bad certificate" hs fl))
+        ((fx= (len pub) 0) (hs-err 298 "bad certificate" hs fl))
         ((and (fx> (len pin) 0) (not (equal pin pub))) (hs-err 298 "server key does not match pin" hs fl))
         (t (hs-ok (w/qhs-with-step (w/qhs-with-peer-key (w/qhs-with-transcript hs (cat (w/qhs-transcript hs) raw)) pub) 3) fl)))))
 
-  ;; Client: CertificateVerify -> Ed25519 proof of possession over the transcript.
+  ;; Client: CertificateVerify -> Ed25519 or ML-DSA proof of possession over the suite's transcript hash.
   (def- hs-cli-cv ((hs w/QHs) (fl w/QFlow) (body str) (raw str)) -> HsStepRes
-    (let* ((th (sha256 (w/qhs-transcript hs)))
+    (let* ((th (tc/tls-th (w/qhs-cipher hs) (w/qhs-transcript hs)))
            (cv (qc/tls-parse-cv body)))
-      (if (or (null cv) (not (fx= (car cv) 2055)) (not (fx= (len (cdr cv)) 64))
-              (not (tls/ed25519-verify (w/qhs-peer-key hs) (w/cv-content th) (cdr cv))))
+      (if (or (null cv) (not (qc/quic-cv-verify (w/qhs-peer-key hs) (car cv) (cdr cv) th)))
         (hs-err 307 "CertificateVerify failed" hs fl)
         (hs-ok (w/qhs-with-step (w/qhs-with-transcript hs (cat (w/qhs-transcript hs) raw)) 4) fl))))
 
   ;; Client: server Finished -> 1-RTT secrets, client Finished, discard Initial space.
   (def- hs-cli-fin ((hs w/QHs) (fl w/QFlow) (body str) (raw str)) -> HsStepRes
-    (let ((expect (w/finished-mac (w/qhs-s-hs hs) (sha256 (w/qhs-transcript hs)))))
+    (let ((expect (w/finished-mac (w/qhs-s-hs hs) (tc/tls-th (w/qhs-cipher hs) (w/qhs-transcript hs)))))
       (if (not (w/ct-eq body expect)) (hs-err 307 "server Finished mismatch" hs fl)
         (let* ((tr (cat (w/qhs-transcript hs) raw))
-               (th (sha256 tr))
+               (th (tc/tls-th (w/qhs-cipher hs) tr))
                (aps (w/ap-secrets (w/qhs-hs-secret hs) th))
                (cfin (w/hs-wrap 20 (w/finished-mac (w/qhs-c-hs hs) th)))
                (hs2 (w/qhs-with-step (w/qhs-with-transcript hs tr) 5)))
@@ -278,21 +279,24 @@
           (cond
             ((null tpm) (hs-err 8 "malformed transport parameters" hs fl))
             ((fx= (len (cdr kx)) 0) (hs-err 303 "degenerate key share" hs fl))
+            ((not (qc/tls-ch-sig-offered body (qc/quic-server-scheme seed pub)))
+             (hs-err 296 "no common signature algorithm" hs fl))
             (t
              (let ((fl2 (w/peer-tp-flow tpm fl nil dcid odcid)))
                (if (null fl2) (hs-err 8 "transport parameter error" hs fl)
                  (let* ((cipher (qc/tlschparsed-cipher ch))
                         (sh (qc/tls-build-sh (w/qhs-random hs) (qc/tlschparsed-session-id ch) cipher (car kx)))
                         (tr1 (cat raw sh))
-                        (sec (w/hs-secrets (cdr kx) (sha256 tr1)))
+                        (sec (w/hs-secrets (cdr kx) (tc/tls-th cipher tr1)))
                         (ee (qc/tls-build-ee (qc/tlschparsed-alpn ch) local-tp))
-                        (cert (qc/tls-build-cert (qc/quic-ed25519-cert seed pub)))
+                        (cert (qc/tls-build-cert (qc/quic-server-cert seed pub)))
                         (tr2 (cat tr1 ee cert))
-                        (cv (qc/tls-build-cv (tls/ed25519-sign seed (w/cv-content (sha256 tr2)))))
+                        (cv (qc/quic-server-cv seed pub (tc/tls-th cipher tr2)
+                              (tls/hkdf-expand-label (w/qhs-priv hs) "quic mldsa rnd" "" 32)))
                         (tr3 (cat tr2 cv))
-                        (sfin (w/hs-wrap 20 (w/finished-mac (nth 2 sec) (sha256 tr3))))
+                        (sfin (w/hs-wrap 20 (w/finished-mac (nth 2 sec) (tc/tls-th cipher tr3))))
                         (tr4 (cat tr3 sfin))
-                        (aps (w/ap-secrets (nth 0 sec) (sha256 tr4)))
+                        (aps (w/ap-secrets (nth 0 sec) (tc/tls-th cipher tr4)))
                         (hs2 (w/qhs-with-cipher
                                (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr4)
                                                                                     (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 11)
@@ -302,7 +306,7 @@
 
   ;; Server: client Finished -> verify MAC and mark handshake established.
   (def- hs-srv-fin ((hs w/QHs) (fl w/QFlow) (body str)) -> HsStepRes
-    (let ((expect (w/finished-mac (w/qhs-c-hs hs) (sha256 (w/qhs-transcript hs)))))
+    (let ((expect (w/finished-mac (w/qhs-c-hs hs) (tc/tls-th (w/qhs-cipher hs) (w/qhs-transcript hs)))))
       (if (not (w/ct-eq body expect)) (hs-err 307 "client Finished mismatch" hs fl)
         (make-hsstepres -1 "" (w/qhs-with-step hs 12) fl "" "" "" "" "" "" t 2))))
 
@@ -530,7 +534,8 @@
       (cond
         ((fx< i 0) "")
         ((fx= i 2) (qc/protect-short-cipher cipher phase dcid pn la payload key iv hp))
-        (t (qc/protect-long-raw (if (fx= i 0) 0 2) dcid scid "" pn la payload key iv hp)))))
+        (t (qc/protect-long-cipher (qc/quic-suite-for-key cipher key) (if (fx= i 0) 0 2) dcid scid "" pn la payload
+             key iv hp)))))
 
   ;; Bind an ephemeral local UDP socket matching the address family of peer ip.
   (def bind-any-udp ((ip str)) -> (? (pair i64 i64)) !io

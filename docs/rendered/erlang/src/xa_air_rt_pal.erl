@@ -542,6 +542,15 @@ xa_air_rt_pal_core_memory() ->
         ],
         [
             routine,
+            "rt_pal_mlock",
+            [[addr, i64], [sz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [impl, [apple, [ret, -38]], [windows, [ret, -38]], [portable, [ret, [sys, mlock, addr, sz]]]]
+        ],
+        [
+            routine,
             "rt_pal_mmap_file_ro",
             [[fd, i64], [sz, i64]],
             '->',

@@ -540,10 +540,11 @@ pub mod acr_quic {
         }
     }
 
-    /// Header protection removal and AEAD authentication leaving the reserved bits to the caller.
+    /// Header protection removal and AEAD authentication under negotiated suite cs, leaving reserved bits to the caller.
     // local
-    fn unprotect_any(pkt: String, h: QHdr, k: QKeys, largest: i64) -> Option<QPacket> {
-        let r = qc::unprotect_raw_any(
+    fn unprotect_any(cs: i64, pkt: String, h: QHdr, k: QKeys, largest: i64) -> Option<QPacket> {
+        let r = qc::unprotect_raw_any_for(
+            cs,
             pkt,
             qhdr_pnoff(h),
             qhdr_end(h),
@@ -1920,7 +1921,7 @@ pub mod acr_quic {
             } else if ((i == 2) && al_truthy(&(keys_ok(qspace_rx(sp))))) {
                 on_1rtt_packet(c, pkt, h, now)
             } else if al_truthy(&(keys_ok(qspace_rx(sp)))) {
-                let up = unprotect_any(pkt, h, qspace_rx(sp), qspace_largest_rx(sp));
+                let up = unprotect_any(qhs_cipher(qconn_hs(c)), pkt, h, qspace_rx(sp), qspace_largest_rx(sp));
                 if up.is_none() {
                     c
                 } else {
@@ -3841,7 +3842,7 @@ pub mod acr_quic {
         quic_await(tag, 60000, acr_quic::QReply::QRBool(tg, ok), ok, None)
     }
 
-    /// Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
+    /// Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301, 0x1302 or 0x1303) OR qc/kex-* bits.
     // !caps: (!io !actors !fs-ro)
     pub fn quic_connect_cipher(host: String, port: i64, cfg: QuicConfig, tmo: i64, cipher_pref: i64) -> Option<QuicConn> {
         let ip = (if (host == "localhost") { "127.0.0.1" } else { host });

@@ -1,12 +1,15 @@
-// [Alien pure view (go) | 83 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 2 structs | 0 effectful]
 package acr_quic_crypto
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
@@ -115,6 +118,7 @@ func alSub(s any, i, j int64) any {
 }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -129,9 +133,15 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 
 // module acr_quic_crypto
 
-// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
+// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
 // import acr_tls as tls
+
+// import acr_tls_crypto as tc
+
+// import acr_tls_asn1 as asn1
+
+// import acr_tls_pqc as tpq
 
 // import acr_quic_wire as w
 
@@ -141,12 +151,14 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 
 // import exp.crypto_aes_ct as aesct
 
+// import exp.x509_pqc as pqc
+
 // RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301).
 func cipherAes128Gcm() int64 {
 	return 4865
 }
 
-// RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): packet protection helpers only (the handshake does not negotiate it).
+// RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): AES-256-GCM packets under the SHA-384 key schedule (48-byte secrets).
 func cipherAes256Gcm() int64 {
 	return 4866
 }
@@ -351,21 +363,59 @@ func quicAeadDecrypt(key string, nonce string, aad string, ct string) *string {
 	return quicAeadOpen(cipherForKey(key), key, nonce, aad, ct)
 }
 
-// RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret with the SHA-256
-// HKDF-Expand-Label schedule; AES-256-GCM keys derived here serve local helper round trips only (the
-// TLS_AES_256_GCM_SHA384 schedule would use SHA-384).
-func quicPacketKeys(cipher int64, secret string) []string {
-	n := quicKeyLen(cipher)
-	return []any{
-		tls.hkdfExpandLabel(secret, "quic key", "", n),
-		tls.hkdfExpandLabel(secret, "quic iv", "", 12),
-		tls.hkdfExpandLabel(secret, "quic hp", "", n),
+// HKDF-Expand-Label(secret, label, "", n) under the hash the secret came from: HKDF-SHA384 for a 48-byte
+// TLS_AES_256_GCM_SHA384 traffic secret, HKDF-SHA256 for any other (RFC 9001 Section 5.1).
+func quicHkdfLabel(secret string, label string, n int64) string {
+	return tc.hkdfExpandLabelH(
+		func() any { if (alLen(secret) == 48) { return 48 }; return 32 }(),
+		secret,
+		label,
+		"",
+		n,
+	)
+}
+
+// True when secret has a 1-RTT traffic secret length this stack derives: 32 (SHA-256 suites) or 48 (SHA-384).
+func quicSecretLenOk(secret string) bool {
+	return ((alLen(secret) == 32) || (alLen(secret) == 48))
+}
+
+// TLS 1.3 Transcript-Hash of msgs under the suite's hash (SHA-384 for TLS_AES_256_GCM_SHA384, else SHA-256).
+func quicTranscriptHash(cipher int64, msgs string) string {
+	return tc.tlsTh(cipher, msgs)
+}
+
+// Packet protection suite for keys of key's length negotiated as cipher: a 16-byte key is AES-128-GCM (Initial
+// keys are always AES-128-GCM), a 32-byte key AES-256-GCM when that suite was negotiated, else ChaCha20-Poly1305.
+func quicSuiteForKey(cipher int64, key string) int64 {
+	if (alLen(key) == 16) {
+		return cipherAes128Gcm()
+	} else if (cipher == cipherAes256Gcm()) {
+		return cipherAes256Gcm()
+	} else {
+		return cipherChacha20Poly1305()
 	}
 }
 
-// RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated.
+// RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret; a 48-byte SHA-384 secret
+// (TLS_AES_256_GCM_SHA384) uses HKDF-SHA384, any other the SHA-256 HKDF-Expand-Label schedule.
+func quicPacketKeys(cipher int64, secret string) []string {
+	n := quicKeyLen(cipher)
+	return []any{
+		quicHkdfLabel(secret, "quic key", n),
+		quicHkdfLabel(secret, "quic iv", 12),
+		quicHkdfLabel(secret, "quic hp", n),
+	}
+}
+
+// RFC 9001 Section 6.1 next-generation traffic secret of the same length and hash as secret (32-byte SHA-256 or
+// 48-byte SHA-384); the header protection key is never updated.
 func quicKuSecret(secret string) string {
-	return tls.hkdfExpandLabel(secret, "quic ku", "", 32)
+	return quicHkdfLabel(
+		secret,
+		"quic ku",
+		func() any { if (alLen(secret) == 48) { return 48 }; return 32 }(),
+	)
 }
 
 // Alias of quic-ku-secret: RFC 9001 Section 6.1 next-generation 1-RTT application traffic secret.
@@ -568,6 +618,16 @@ func unprotectRawAny(pkt string, pnoff int64, end int64, long bool, key string, 
 	}
 }
 
+// unprotect-raw-any with the suite chosen by quic-suite-for-key from the negotiated cipher (Initial and Handshake
+// spaces under AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305 keys).
+func unprotectRawAnyFor(cipher int64, pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
+	if ((!(alLen(key) == 16)) && (!(alLen(key) == 32))) {
+		return nil
+	} else {
+		return unprotectCore(quicSuiteForKey(cipher, key), pkt, pnoff, end, long, key, iv, hp, largest, nil)
+	}
+}
+
 // Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
 func unprotectRaw(pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
 	r := unprotectRawAny(pkt, pnoff, end, long, key, iv, hp, largest)
@@ -634,6 +694,92 @@ func quicEd25519Cert(seed string, pub string) string {
 	return derSeq(alCat(tbs, sigAlg, derBits(sig)))
 }
 
+// Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
+// ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+func quicMldsaCert(level int64, xi string) *struct{ Head string; Tail string } {
+	_ = pqc.mldsaKeyFromSeed(level, xi)
+	if false {
+		return nil
+	}
+	if false {
+		_ = pqc.mldsaSpkiEncode(level, pqc.mldsaprivkeyPk(k))
+		if false {
+			return nil
+		}
+		if false {
+			alg := pqc.mldsaAlgIdDer(level)
+			name := derSeq(derWrap(49, derSeq(alCat(derWrap(6, w.hexc("550403")), derWrap(12, "localhost")))))
+			val := derSeq(alCat(derWrap(23, "240101000000Z"), derWrap(23, "340101000000Z")))
+			tbs := derSeq(alCat(derWrap(160, derWrap(2, bytesByte(2))), derWrap(2, bytesByte(level)), alg, name, val, name, spki))
+			_ = pqc.mldsaSignTbs(k, tbs, "")
+			if false {
+				return alCons(derSeq(alCat(tbs, alg, derBits(sig))), pqc.mldsaprivkeyPk(k))
+			}
+			if false {
+				return nil
+			}
+			panic("non-exhaustive")
+		}
+		panic("non-exhaustive")
+	}
+	panic("non-exhaustive")
+}
+
+// QuicConfig seed of an ML-DSA server identity: "mldsa:", the level byte, the 32-byte seed xi, then the DER
+// certificate (a plain 32-byte seed stays an Ed25519 identity).
+func quicMldsaIdBlob(level int64, xi string, cert string) string {
+	return alCat("mldsa:", bytesByte(level), xi, cert)
+}
+
+// ML-DSA level (44, 65 or 87) of a server identity seed made by quic-mldsa-id-blob, else 0 (Ed25519).
+func quicIdMldsaLevel(seed string) int64 {
+	if ((alLen(seed) < 40) || (!(alEqual(alSub(seed, 0, 6), "mldsa:")))) {
+		return 0
+	} else {
+		l := alAt(seed, 6)
+		if ((l == 44) || (l == 65) || (l == 87)) {
+			return l
+		} else {
+			return 0
+		}
+	}
+}
+
+// Leaf certificate DER a server identity presents: the ML-DSA blob's certificate or the Ed25519 self-signed one.
+func quicServerCert(seed string, pub string) string {
+	if (quicIdMldsaLevel(seed) > 0) {
+		return alSub(seed, 39, alLen(seed))
+	} else {
+		return quicEd25519Cert(seed, pub)
+	}
+}
+
+// SignatureScheme a server identity signs CertificateVerify with: ML-DSA for an ML-DSA blob, else Ed25519.
+func quicServerScheme(seed string, pub string) int64 {
+	if (quicIdMldsaLevel(seed) > 0) {
+		return sigMldsaForKey(pub)
+	} else {
+		return sigEd25519()
+	}
+}
+
+// Server CertificateVerify message over transcript hash th: Ed25519, or hedged pure ML-DSA (empty context) with
+// the 32-byte rnd; "" when signing fails.
+func quicServerCv(seed string, pub string, th string, rnd string) string {
+	msg := w.cvContent(th)
+	scheme := quicServerScheme(seed, pub)
+	if (scheme == sigEd25519()) {
+		return tlsBuildCv(tls.ed25519Sign(seed, msg))
+	} else {
+		sig := tpq.tlsMldsaSign(tpq.tlsMldsaSchemeKind(scheme), alSub(seed, 7, 39), msg, rnd)
+		if (sig == nil) {
+			return ""
+		} else {
+			return tlsBuildCvScheme(scheme, sig)
+		}
+	}
+}
+
 // Parsed ClientHello fields; err = 0 on success, else TLS alert transport error code (0x100 + alert).
 // peer-pub is the selected key share: a 32-byte X25519 key or a 1216-byte X25519MLKEM768 share.
 type TlsChParsed struct {
@@ -656,15 +802,17 @@ func buildCh(random string, ks string, groups string, alpn string, tp string, ci
 	suites := func() any {
 		if (cp == cipherAes128Gcm()) {
 			return u16be(cipherAes128Gcm())
+		} else if (cp == cipherAes256Gcm()) {
+			return u16be(cipherAes256Gcm())
 		} else if (cp == cipherChacha20Poly1305()) {
 			return u16be(cipherChacha20Poly1305())
 		} else {
-			return alCat(u16be(cipherAes128Gcm()), u16be(cipherChacha20Poly1305()))
+			return alCat(u16be(cipherAes128Gcm()), u16be(cipherAes256Gcm()), u16be(cipherChacha20Poly1305()))
 		}
 	}()
 	eVer := tlsExt(43, alCat(bytesByte(2), u16be(772)))
 	eGrp := tlsExt(10, vec16(groups))
-	eSig := tlsExt(13, vec16(u16be(2055)))
+	eSig := tlsExt(13, vec16(alCat(u16be(2055), u16be(2308), u16be(2309), u16be(2310))))
 	eKs := tlsExt(51, vec16(ks))
 	eAlpn := tlsExt(16, vec16(w.alpnBytes(alpn)))
 	eTp := tlsExt(57, tp)
@@ -672,19 +820,27 @@ func buildCh(random string, ks string, groups string, alpn string, tp string, ci
 	return w.hsWrap(1, body)
 }
 
-// Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters.
-// cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
+// Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters,
+// offering Ed25519 and ML-DSA-44/65/87 signatures. cipher-pref 0 offers AES-128-GCM, AES-256-GCM (SHA-384) and
+// ChaCha20-Poly1305; 0x1301, 0x1302 or 0x1303 offers only that suite.
 func tlsBuildCh(random string, pub string, alpn string, tp string, cipherPref int64) string {
 	return buildCh(random, alCat(u16be(29), vec16(pub)), u16be(29), alpn, tp, cipherPref)
 }
 
-// Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list.
+// Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list: the pinned suite of
+// a non-zero pref, else AES-128-GCM, then AES-256-GCM (SHA-384), then ChaCha20-Poly1305.
 // local
-func pickCipher(s string, p int64, end int64, pref int64, hasAes bool, hasCc bool) int64 {
+func pickCipher(s string, p int64, end int64, pref int64, hasAes bool, hasCc bool, has256 bool) int64 {
 	if (p >= end) {
 		if (pref == cipherAes128Gcm()) {
 			if alTruthy(hasAes) {
 				return cipherAes128Gcm()
+			} else {
+				return 0
+			}
+		} else if (pref == cipherAes256Gcm()) {
+			if alTruthy(has256) {
+				return cipherAes256Gcm()
 			} else {
 				return 0
 			}
@@ -696,6 +852,8 @@ func pickCipher(s string, p int64, end int64, pref int64, hasAes bool, hasCc boo
 			}
 		} else if alTruthy(hasAes) {
 			return cipherAes128Gcm()
+		} else if alTruthy(has256) {
+			return cipherAes256Gcm()
 		} else if alTruthy(hasCc) {
 			return cipherChacha20Poly1305()
 		} else {
@@ -710,6 +868,7 @@ func pickCipher(s string, p int64, end int64, pref int64, hasAes bool, hasCc boo
 			pref,
 			alOr(hasAes, func() any { return (cs == cipherAes128Gcm()) }),
 			alOr(hasCc, func() any { return (cs == cipherChacha20Poly1305()) }),
+			alOr(has256, func() any { return (cs == cipherAes256Gcm()) }),
 		)
 	}
 }
@@ -758,6 +917,15 @@ func findShares(s string, p int64, end int64, x string, h string) []string {
 	}
 }
 
+// True when a signature_algorithms list in s[p..end) offers Ed25519 or any ML-DSA scheme this stack signs with.
+// local
+func sigAny(s string, p int64, end int64) bool {
+	return (alTruthy(hasU16(s, p, end, sigEd25519())) ||
+		alTruthy(hasU16(s, p, end, 2308)) ||
+		alTruthy(hasU16(s, p, end, 2309)) ||
+		alTruthy(hasU16(s, p, end, 2310)))
+}
+
 // Scan result for a ClientHello rejected with marker m (E decode, I duplicate, S sig_alg, P key share).
 // local
 func chErr(m string) []string {
@@ -766,7 +934,8 @@ func chErr(m string) []string {
 
 // Walk ClientHello extensions extracting supported_versions, key shares, supported_groups, ALPN, sig_algs and
 // QUIC TP as (v13 x25519 alpn tp got-tp hybrid hybrid-listed). Rejects duplicate extension types (RFC 8446
-// Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and missing Ed25519 sig_alg.
+// Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and a sig_alg list with
+// neither Ed25519 nor ML-DSA (the server checks its own scheme with tls-ch-sig-offered).
 // local
 func scanChExts(s string, p int64, end int64, wantAlpn string, seen map[int64]bool, cnt int64, v13 bool, pub string, alpn string, tp string, gotTp bool, hyb string, ghyb bool) []string {
 	if (p >= end) {
@@ -822,7 +991,7 @@ func scanChExts(s string, p int64, end int64, wantAlpn string, seen map[int64]bo
 		} else if (et == 13) {
 			if ((el < 4) || (!((el & 1) == 0)) || (!(alWrap((2 + rd16(s, b0))) == el))) {
 				return chErr("E")
-			} else if (!(alTruthy(hasU16(s, alWrap((b0 + 2)), nxt, 2055)))) {
+			} else if (!(alTruthy(sigAny(s, alWrap((b0 + 2)), nxt)))) {
 				return chErr("S")
 			} else {
 				return scanChExts(s, nxt, end, wantAlpn, sn, c1, v13, pub, alpn, tp, gotTp, hyb, ghyb)
@@ -960,7 +1129,7 @@ func tlsParseCh(body string, wantAlpn string, cipherPref int64) TlsChParsed {
 			if ((csl < 2) || (!((csl & 1) == 0)) || (alWrap((p2 + 1)) > n)) {
 				return makeTlschparsed("", 0, "", "", "", 306)
 			} else {
-				cipher := pickCipher(body, alWrap((p1 + 2)), p2, prefCipher(cipherPref), nil, nil)
+				cipher := pickCipher(body, alWrap((p1 + 2)), p2, prefCipher(cipherPref), nil, nil, nil)
 				cml := alAt(body, p2)
 				p3 := alWrap((alWrap((p2 + 1)) + cml))
 				if ((!(cml == 1)) || (alWrap((p3 + 2)) > n) || (!(alAt(body, alWrap((p2 + 1))) == 0))) {
@@ -1081,7 +1250,8 @@ func tlsParseSh(body string, cipherPref int64) *struct{ Head int64; Tail string 
 			comp := alAt(body, alWrap((p1 + 2)))
 			extl := rd16(body, alWrap((p1 + 3)))
 			e0 := alWrap((p1 + 5))
-			csOk := (((cs == cipherAes128Gcm()) || (cs == cipherChacha20Poly1305())) && ((cp == 0) || (cs == cp)))
+			csOk := (((cs == cipherAes128Gcm()) || (cs == cipherAes256Gcm()) || (cs == cipherChacha20Poly1305())) &&
+				((cp == 0) || (cs == cp)))
 			if ((!alTruthy(csOk)) || (!(comp == 0)) || (!(alWrap((e0 + extl)) == n))) {
 				return nil
 			} else {
@@ -1195,6 +1365,17 @@ func walkCertEntries(body string, p int64, end int64) bool {
 
 // Parse a standard RFC 8446 Certificate body and return the leaf certificate's Ed25519 public key, or nil.
 func tlsParseCert(body string) *string {
+	leaf := certLeaf(body)
+	if (leaf == nil) {
+		return nil
+	} else {
+		return tls.acrTlsCertPubkey(leaf)
+	}
+}
+
+// Leaf certificate DER of a strictly framed RFC 8446 Certificate body, or nil.
+// local
+func certLeaf(body string) *string {
 	n := alLen(body)
 	if (n < 7) {
 		return nil
@@ -1220,8 +1401,35 @@ func tlsParseCert(body string) *string {
 					if ((nxt > n) || (!(alTruthy(walkCertEntries(body, nxt, n))))) {
 						return nil
 					} else {
-						return tls.acrTlsCertPubkey(alSub(body, c0, c1))
+						return alSub(body, c0, c1)
 					}
+				}
+			}
+		}
+	}
+}
+
+// Leaf public key of a Certificate body as (kind . key): ('ed25519 . 32-byte key) for an Ed25519 leaf, or
+// ('mldsa44 / 'mldsa65 / 'mldsa87 . FIPS 204 key) for an ML-DSA leaf parsed by lib/acr_tls_asn1.aln; nil otherwise.
+func tlsParseCertKey(body string) *struct{ Head AlSym; Tail string } {
+	leaf := certLeaf(body)
+	if (leaf == nil) {
+		return nil
+	} else {
+		ed := tls.acrTlsCertPubkey(leaf)
+		if ((!(ed == nil)) && (alLen(ed) == 32)) {
+			return alCons(alSym("ed25519"), ed)
+		} else {
+			cs := asn1.x509ParseList([]any{leaf}, nil)
+			if ((cs == nil) || (alHead(cs) == nil)) {
+				return nil
+			} else {
+				pk := asn1.x509certificatePublicKey(alHead(cs))
+				kind := asn1.x509publickeyKind(pk)
+				if (tpq.tlsMldsaLevel(kind) > 0) {
+					return alCons(kind, asn1.x509publickeyKey(pk))
+				} else {
+					panic("non-exhaustive")
 				}
 			}
 		}
@@ -1230,7 +1438,68 @@ func tlsParseCert(body string) *string {
 
 // Build a standard RFC 8446 CertificateVerify for Ed25519 (signature scheme 0x0807).
 func tlsBuildCv(sig string) string {
-	return w.hsWrap(15, alCat(u16be(2055), vec16(sig)))
+	return tlsBuildCvScheme(sigEd25519(), sig)
+}
+
+// Build a standard RFC 8446 CertificateVerify carrying sig under SignatureScheme scheme.
+func tlsBuildCvScheme(scheme int64, sig string) string {
+	return w.hsWrap(15, alCat(u16be(scheme), vec16(sig)))
+}
+
+// RFC 8032 Ed25519 SignatureScheme (0x0807).
+func sigEd25519() int64 {
+	return 2055
+}
+
+// ML-DSA SignatureScheme (0x0904 / 0x0905 / 0x0906) for a FIPS 204 public key of 1312 / 1952 / 2592 bytes, else 0.
+func sigMldsaForKey(pk string) int64 {
+	if (alLen(pk) == 1312) {
+		return 2308
+	} else if (alLen(pk) == 1952) {
+		return 2309
+	} else if (alLen(pk) == 2592) {
+		return 2310
+	} else {
+		return 0
+	}
+}
+
+// Verify a server CertificateVerify (scheme . sig) over the content for transcript hash th against the
+// certificate key pk: Ed25519 (32-byte key, 0x0807) or the pure ML-DSA level matching pk's length (empty context).
+func quicCvVerify(pk string, scheme int64, sig string, th string) bool {
+	msg := w.cvContent(th)
+	if ((scheme == sigEd25519()) && (alLen(pk) == 32) && (alLen(sig) == 64)) {
+		return tls.ed25519Verify(pk, msg, sig)
+	} else if ((scheme > 0) && (scheme == sigMldsaForKey(pk))) {
+		return tpq.tlsMldsaVerify(tpq.tlsMldsaSchemeKind(scheme), pk, msg, sig)
+	} else {
+		return nil
+	}
+}
+
+// True when a ClientHello body that tls-parse-ch accepted lists scheme in signature_algorithms.
+func tlsChSigOffered(body string, scheme int64) bool {
+	p1 := alWrap((35 + alAt(body, 34)))
+	p2 := alWrap((alWrap((p1 + 2)) + rd16(body, p1)))
+	p3 := alWrap((alWrap((p2 + 1)) + alAt(body, p2)))
+	return chSigScan(body, alWrap((p3 + 2)), alLen(body), scheme)
+}
+
+// Walk ClientHello extensions in s[p..end) for signature_algorithms (13) and check it lists scheme.
+// local
+func chSigScan(s string, p int64, end int64, scheme int64) bool {
+	if (alWrap((p + 4)) > end) {
+		return nil
+	} else {
+		nxt := alWrap((alWrap((p + 4)) + rd16(s, alWrap((p + 2)))))
+		if (nxt > end) {
+			return nil
+		} else if ((rd16(s, p) == 13) && (alWrap((nxt - p)) >= 6)) {
+			return hasU16(s, alWrap((p + 6)), nxt, scheme)
+		} else {
+			return chSigScan(s, nxt, end, scheme)
+		}
+	}
 }
 
 // Parse a standard RFC 8446 CertificateVerify body as (sig-scheme . sig-bytes), or nil.

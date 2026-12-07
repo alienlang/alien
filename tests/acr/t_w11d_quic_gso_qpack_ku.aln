@@ -7,7 +7,7 @@
 ;;;      and live HTTP/3 dynamic-table + capacity=0 compatibility.
 ;;;   3. RFC 9001 §6 QUIC 1-RTT Key Update: self- & peer-initiated multi-phase rotation, out-of-order delayed
 ;;;      prev-phase delivery, forged key-phase flip rejection, §6.2 initiation guard, §6.6 AEAD limits,
-;;;      AES-128-GCM & ChaCha20-Poly1305 loopback, and live OpenSSL 3.5.9 -quic Key Update interop.
+;;;      AES-128-GCM, ChaCha20-Poly1305 & AES-256-GCM-SHA384 loopback, and live OpenSSL 3.5.9 -quic Key Update interop.
 
 (import acr_net :as net)
 (import acr_quic :as q)
@@ -757,7 +757,7 @@
         (q/quic-listener-close l)
         matched))))
 
-;; Probe OpenSSL 3.5.9 -quic and certify Alien-initiated Key Update interop for both AEAD suites.
+;; Probe OpenSSL 3.5.9 -quic and certify Alien-initiated Key Update interop for all three AEAD suites.
 (def- test-openssl-ku-interop () -> i64 (!io !actors !fs-ro !exec)
   (let* ((res (sys-exec (list "/bin/sh" "-c" "openssl s_client -help 2>&1 | grep -q -- -quic && echo OK || echo NO") ""))
          (probe (if (and (pairp res) (pairp (cdr res))) (car (cdr res)) "")))
@@ -768,7 +768,9 @@
           (run-ossl-ku-case "TLS_AES_128_GCM_SHA256" "OSSL-KU-AES"))
         (check "OpenSSL 3.5.9 QUIC ChaCha20-Poly1305 live Key Update interop"
           (run-ossl-ku-case "TLS_CHACHA20_POLY1305_SHA256" "OSSL-KU-CC"))
-        2))))
+        (check "OpenSSL 3.5.9 QUIC AES-256-GCM-SHA384 live Key Update interop (48-byte SHA-384 secrets)"
+          (run-ossl-ku-case "TLS_AES_256_GCM_SHA384" "OSSL-KU-A256"))
+        3))))
 
 ;; Entrypoint executing all Wave 11D verification phases.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !exec)
@@ -779,7 +781,8 @@
          (ku2 (test-ku-unit-suite (qc/cipher-chacha20-poly1305) "chacha20"))
          (ku3 (test-ku-c1-c3-m3))
          (kl1 (test-ku-live-suite (qc/cipher-aes-128-gcm) "aes128"))
-         (kl2 (test-ku-live-suite (qc/cipher-chacha20-poly1305) "chacha20"))
+         (kl2 (fx+ (test-ku-live-suite (qc/cipher-chacha20-poly1305) "chacha20")
+                (test-ku-live-suite (qc/cipher-aes-256-gcm) "aes256-sha384")))
          (ossl (test-openssl-ku-interop)))
     (print (cat "PASS t_w11d_quic_gso_qpack_ku gso=" (str (car gso)) " gso_pkts=" (str (cdr gso))
                 " qpack_units=" (str qu) " qpack_live=" (str ql)

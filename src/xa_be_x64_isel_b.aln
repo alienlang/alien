@@ -2090,6 +2090,7 @@
     ((equal sname "mprotect") 10)
     ((equal sname "munmap") 11)
     ((equal sname "madvise") 28)
+    ((equal sname "mlock") 149)
     ((equal sname "brk") 12)
     ((equal sname "rt_sigaction") 13)
     ((equal sname "ioctl") 16)
