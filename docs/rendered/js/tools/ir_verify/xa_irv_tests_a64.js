@@ -5279,10 +5279,27 @@ function xavA64RunRealDumps(comp, td, rtA, rtB, verbose) {
     al_truthy(xavFileExistsP(osPath)) &&
     al_truthy(xavFileExistsP(sPath)) &&
     al_truthy(xavFileExistsP("lib/exp/json_scan.aln")) &&
-    al_truthy(xavFileExistsP("lib/exp/json.aln"))))) {
+    al_truthy(xavFileExistsP("lib/exp/json.aln")) &&
+    al_truthy(xavFileExistsP("lib/exp/str.aln")) &&
+    al_truthy(xavFileExistsP("lib/exp/os_sys.aln")) &&
+    al_truthy(xavFileExistsP("lib/exp/os_vfs.aln"))))) {
     return [null, 0n, 0n, null, "missing real AArch64 self-test source file"];
   } else {
-    const osSrc = bytesConcat([readFile("lib/exp/json_scan.aln"), "\n", readFile("lib/exp/json.aln"), "\n", readFile(osPath)]);
+    const osSrc = bytesConcat(
+      [
+        readFile("lib/exp/json_scan.aln"),
+        "\n",
+        readFile("lib/exp/json.aln"),
+        "\n",
+        readFile("lib/exp/str.aln"),
+        "\n",
+        readFile("lib/exp/os_sys.aln"),
+        "\n",
+        readFile("lib/exp/os_vfs.aln"),
+        "\n",
+        readFile(osPath)
+      ]
+    );
     const _w1 = writeFile(osBundle, osSrc);
     const sParsed = parseLisp(readFile(sPath));
     const sMod = xavA64FindOsSMod(sParsed);
