@@ -564,6 +564,31 @@
       ((or (equal pt "bool") (equal pt "opt:bool")) (or (eq val t) (null val)))
       (t (xae-type-ok-p pt val smap)))))
 
+;; Trait dispatch over erased newtype values: the impl for newtype N applies to a runtime value exactly when N's erased
+;; base test accepts it. One such impl and no base impl is the choice; one competing with a base impl or another
+;; newtype impl cannot be told apart at run time, so dispatch fails closed instead of silently taking the base impl.
+(def xae-t21a-resolve-impl ((tr str) v k ns smap)
+  (let ((hits (xae-t21a-impl-hits tr v ns smap nil)))
+    (cond
+      ((not (pairp hits)) k)
+      ((and (null k) (null (cdr hits))) (car hits))
+      (t (xae-raise (cat "Type error: alien-eval cannot dispatch trait " tr " on a value of erased type "
+                         (xae-trait-val-tyname v smap) ": the impls for "
+                         (xae-t21a-join-names (if (null k) hits (cons k hits)) "")
+                         " all accept it once newtypes are erased"))))))
+
+;; Newtypes of `ns` that implement trait `tr` and whose erased base accepts runtime value `v`.
+(def- xae-t21a-impl-hits ((tr str) v ns smap acc)
+  (cond
+    ((not (pairp ns)) (reverse acc))
+    ((and (not (null (xae-lookup-impl tr (car ns) smap))) (xae-t21a-type-pat-test (car ns) v smap))
+     (xae-t21a-impl-hits tr v (cdr ns) smap (cons (car ns) acc)))
+    (t (xae-t21a-impl-hits tr v (cdr ns) smap acc))))
+
+;; Comma-separated impl keys for the ambiguity diagnostic.
+(def- xae-t21a-join-names (ks (acc str)) -> str
+  (if (not (pairp ks)) acc (xae-t21a-join-names (cdr ks) (if (equal acc "") (car ks) (cat acc ", " (car ks))))))
+
 ;; Internal evaluator form `(__xae_b_nt_ok_p base-pt expr)` implementing `<n>-p` as the base representation test.
 (def xae-t21a-eval-nt-ok-p (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (bind (v ng1) (xae-eval-nt-d (cadr args) lenv genv d)
