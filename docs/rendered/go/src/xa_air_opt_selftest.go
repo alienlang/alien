@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1738,6 +1738,42 @@ func xaAirOptStFfiCapIsolatedP() any {
 	)
 }
 
+// Backtrace-frame regression: `xa-air-opt-h-inline-mod` (the default, JIT, AArch64 and ACR pipelines) keeps a callee
+// whose non-tail direct call keeps its frame live (`kf_wrap` stays called, so `kf_wrap` shows in backtraces raised
+// under `kf_slow`), still splices a tailcall-only fast path (`kf_tc`), while the x86-64 `-O2` M4b path inlines both.
+// local
+func xaAirOptStKeepFramesP() any {
+	src := alCat("(air-module kf ", "(func kf_slow ((x val)) -> (val) (attrs noinline) (block entry ((x val)) (ret x))) ", "(func kf_wrap ((x val)) -> (val) (block entry ((x val)) ", "(= (r val) (call (sym kf_slow) x)) (= (c val) (h.cons x r)) (ret c))) ", "(func kf_tc ((x val)) -> (val) (block entry ((x val)) (= (n b1) (h.null? x)) (br n fast cold)) ", "(block fast () (ret x)) (block cold () (tailcall (sym kf_slow) x))) ", "(func kf_caller ((x val)) -> (val val) (attrs (effects read write alloc move hp trap div)) ", "(block entry ((x val)) (= (a val) (call (sym kf_wrap) x)) (= (b val) (call (sym kf_tc) x)) (ret a b))))")
+	p := xaAirParseStr(src)
+	m1 := func() any { if alTruthy(xaAirErrP(p)) { return nil }; return xaAirOptHInlineMod(alTail(p)) }()
+	f1 := func() any { if (m1 == nil) { return nil }; return xaAirOptStFindFn(m1, "kf_caller") }()
+	fs2 := func() any {
+		if alTruthy(xaAirErrP(p)) {
+			return nil
+		} else {
+			return xaAirOptHInlineM4bFns(
+				xaAirModFuncs(alTail(p)),
+				xaAirOptHInlineBuildDataKinds(xaAirModData(alTail(p)), map[any]any{}),
+			)
+		}
+	}()
+	f2 := xaAirOptStFindFnLoop(fs2, "kf_caller")
+	return alAnd(
+		f1,
+		func() any {
+			return alAnd(
+				f2,
+				func() any {
+					return ((xaAirOptStCountCallee(f1, "kf_wrap") == 1) &&
+						(xaAirOptStCountCallee(f1, "kf_tc") == 0) &&
+						(xaAirOptStCountCallee(f2, "kf_wrap") == 0) &&
+						(xaAirOptStCountCallee(f2, "kf_tc") == 0))
+				},
+			)
+		},
+	)
+}
+
 // W8A regression: `xa-air-opt-h-fn-slot-fix-build` proves every slot fix for a mv helper whose only `ret`
 // returns fixnum-fitting `imm-i` operands (soundness positive); a mixed-ret helper where one slot returns
 // `nil` leaves that slot unproven (soundness negative).
@@ -2054,6 +2090,7 @@ func xaAirOptStFfiMvChecks() any {
 			"gvn-pure-l-load-imm",
 		),
 		xaAirOptStCheck(xaAirOptStFfiCapIsolatedP(), "ffi-inline-cap-isolated"),
+		xaAirOptStCheck(xaAirOptStKeepFramesP(), "h-inline-keep-frames"),
 		xaAirOptStCheck(xaAirOptHInlineLeafRtP("rt_ffi_find_json_special"), "h-inline-leaf-rt-ffi"),
 		xaAirOptStCheck(
 			(!alTruthy(xaAirOptHInlineLeafRtP("rt_sandbox_tick"))),

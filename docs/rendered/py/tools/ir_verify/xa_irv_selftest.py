@@ -684,6 +684,7 @@ def xav_air_mir_pos_group_04() -> list[Any]:
         xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0, True, [0, "xfn_n3r69_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]),
         xav_amir_pos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0, True, [0, "xfn_n3r69_pos_3"], [18, 5], [1, 5, 4], [20, 1515870722], [12, 4, 24], [3, 5, -16, 13], [4, 13, 40], [35, 13, 3], [34, 13, 3], [1, 7, 13], [7, "rt_unwind_return"]),
         xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-call", "xfn_n3r69_pos_4", 0, True, [0, "xfn_n3r69_pos_4"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r82-nhr-r12-generic-compares", "xfn_r82_pos_1", 0, True, [0, "xfn_r82_pos_1"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_ge"], [4, 7, 8], [4, 6, 16], [9, "rt_b_lt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_le"], [4, 7, 8], [4, 6, 16], [9, "rt_b_gt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_num_eq"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]),
         xav_amir_pos("air-mir-pos-r71-ctl-fixnum-xchg", "xfn_n3r71_pos_1", 2, True, [0, "xfn_n3r71_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 40], [4, 0, 48], [3, 5, -40, 0], [73, 5, -40, 1], [2, 1, 5, -40], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r71-nhr-r12-lea0-fx", "xfn_n3r71_pos_2", 0, True, [0, "xfn_n3r71_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [14, 7, 12, 0], [7, "rt_unwind_return"]),
         xav_amir_pos("air-mir-pos-r73-a5-push-add-push-fx", "xfn_n3r73_pos_1", 2, True, [0, "xfn_n3r73_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 1, 5, 8], [18, 1], [11, 4, 8], [4, 2, 8], [18, 2], [19, 1], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
@@ -4964,7 +4965,7 @@ def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
 # check of xav-st-suite-integrity-err) turns into a self-test failure.
 # local
 def xav_air_mir_pos_count() -> int:
-    return 108
+    return 109
 
 # First string of `xs` already in `seen` (a repeated fixture name), or nil.
 # local

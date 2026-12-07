@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_run_v1_policy_tests/1]).
 
@@ -3296,6 +3296,310 @@ xav_pol_neg_arity_cases() ->
         ]
     ].
 
+%% Closure-arity fixture: `<p>a` calls helper `<p>h`, sets the argument registers with `args`, then calls `<p>f`, so
+%% every caller-saved argument register `args` does not set stays dead from the helper call and the dump passes
+%% exactly when `<p>f`'s closure dispatch is proven to read only its arguments.
+% local
+% -spec xav_pol_clo_fixture_args(string(), integer(), list(), list()) -> list().
+xav_pol_clo_fixture_args(P, Ngc, Args, Body) ->
+    xav_pol_fns_dump(
+        [
+            [
+                (P ++ "a"),
+                0,
+                80,
+                true,
+                ([[0, (P ++ "a")], [18, 5], [1, 5, 4], [20, 0], [4, 7, 7], [9, (P ++ "h")]] ++ (Args ++ [[9, (P ++ "f")], [4, 0, 7], [1, 4, 5], [19, 5], [21]]))
+            ],
+            [(P ++ "h"), 0, 80, true, [[0, (P ++ "h")], [70, 6, 0], [4, 0, 7], [21]]],
+            [(P ++ "f"), Ngc, 80, true, al_cons([0, (P ++ "f")], Body)]
+        ]
+    ).
+
+%% xav-pol-clo-fixture-args with every caller-saved argument register but rdi left dead.
+% local
+% -spec xav_pol_clo_fixture(string(), integer(), list()) -> list().
+xav_pol_clo_fixture(P, Ngc, Body) ->
+    xav_pol_clo_fixture_args(P, Ngc, [[4, 7, 7]], Body).
+
+%% Opus-2 R83 CRIT-1 fixture: `<p>f` spills its closure rdi to the frame slot `[rbp + off]` (`spill`), proves arity 0
+%% on a reload of that slot, then `clob` puts another word (rsi, its second argument, which may be any closure) in
+%% the slot before the dispatch reloads it. The caller passes valid rdi and rsi and leaves rdx, rcx, r8 and r9 dead.
+% local
+% -spec xav_pol_clo_slot_clob(string(), integer(), list(), integer(), list()) -> list().
+xav_pol_clo_slot_clob(P, Ngc, Spill, Off, Clob) ->
+    xav_pol_clo_fixture_args(
+        P,
+        Ngc,
+        [[4, 7, 7], [4, 6, 7]],
+        (Spill ++ ([[2, 11, 5, Off], [2, 11, 11, 12], [10, 11, 0], [5, "ne", "rt_type_err"]] ++ (Clob ++ [
+            [2, 10, 5, Off],
+            [1, 11, 10],
+            [31, 11, 7],
+            [10, 11, 4],
+            [5, "ne", "rt_type_err"],
+            [2, 0, 10, 4],
+            [59, 0],
+            [4, 0, 7],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ])))
+    ).
+
+%% `push rdi` spills the closure to [rbp-16]; `pop r11; push rsi` rewrites that slot.
+% local
+% -spec xav_pol_clo_pop_push(string()) -> list().
+xav_pol_clo_pop_push(P) ->
+    xav_pol_clo_slot_clob(P, 0, [[18, 5], [1, 5, 4], [20, 0], [18, 7]], -16, [[19, 11], [18, 6]]).
+
+%% A spill slot [rbp-32] below the GC slot [rbp-16]: `add rsp, 8; push rsi` rewrites it.
+% local
+% -spec xav_pol_clo_add_rsp_push(string()) -> list().
+xav_pol_clo_add_rsp_push(P) ->
+    xav_pol_clo_slot_clob(
+        P,
+        1,
+        [[18, 5], [1, 5, 4], [20, 1], [12, 4, 24], [3, 5, -16, 7], [3, 5, -32, 7]],
+        -32,
+        [[11, 4, 8], [18, 6]]
+    ).
+
+%% Positive closure-arity regressions (Opus-2 R82): compiled dispatches whose arity guard tests a copy of the closure
+%% register, or a reload of the frame slot the dispatch reloads, take only their proven arguments.
+% local
+% -spec xav_pol_pos_clo_cases() -> list().
+xav_pol_pos_clo_cases() ->
+    [
+        [
+            "clo-pos-guard-before-copy-source",
+            true,
+            xav_pol_clo_fixture(
+                "xfn_clop1",
+                0,
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [1, 8, 7],
+                    [14, 10, 7, -4],
+                    [13, 10, 7],
+                    [5, "ne", "rt_type_err"],
+                    [2, 10, 7, 12],
+                    [10, 10, 0],
+                    [5, "ne", "rt_type_err"],
+                    [2, 7, 8, 7],
+                    [1, 10, 8],
+                    [2, 0, 8, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "clo-pos-guard-on-copy-target",
+            true,
+            xav_pol_clo_fixture(
+                "xfn_clop2",
+                0,
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [14, 10, 7, -4],
+                    [13, 10, 7],
+                    [5, "ne", "rt_type_err"],
+                    [1, 9, 7],
+                    [2, 10, 9, 12],
+                    [10, 10, 0],
+                    [5, "ne", "rt_type_err"],
+                    [2, 9, 7, 7],
+                    [1, 10, 7],
+                    [2, 0, 7, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "clo-pos-slot-reload-guard",
+            true,
+            xav_pol_clo_fixture(
+                "xfn_clop3",
+                1,
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [12, 4, 8],
+                    [3, 5, -16, 7],
+                    [2, 11, 5, -16],
+                    [31, 11, 7],
+                    [10, 11, 4],
+                    [5, "ne", "rt_type_err"],
+                    [2, 11, 5, -16],
+                    [2, 11, 11, 12],
+                    [10, 11, 1],
+                    [5, "ne", "rt_type_err"],
+                    [4, 7, 8],
+                    [2, 10, 5, -16],
+                    [2, 0, 10, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ]
+    ].
+
+%% Negative closure-arity regressions (Opus-2 R82): a guard that may test another object proves nothing, so the
+%% dispatch may read all six argument registers.
+% local
+% -spec xav_pol_neg_clo_cases() -> list().
+xav_pol_neg_clo_cases() ->
+    [
+        [
+            "clo-neg-guard-source-rewritten",
+            nil,
+            xav_pol_clo_fixture(
+                "xfn_clon1",
+                0,
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [14, 10, 7, -4],
+                    [13, 10, 7],
+                    [5, "ne", "rt_type_err"],
+                    [1, 8, 7],
+                    [2, 7, 8, 7],
+                    [2, 10, 7, 12],
+                    [10, 10, 0],
+                    [5, "ne", "rt_type_err"],
+                    [1, 10, 8],
+                    [2, 0, 8, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "call-clobbered register passed in rcx to xfn_clon1f"
+        ],
+        [
+            "clo-neg-slot-overwritten",
+            nil,
+            xav_pol_clo_fixture(
+                "xfn_clon2",
+                1,
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [12, 4, 8],
+                    [3, 5, -16, 7],
+                    [2, 11, 5, -16],
+                    [2, 11, 11, 12],
+                    [10, 11, 1],
+                    [5, "ne", "rt_type_err"],
+                    [2, 9, 7, 7],
+                    [3, 5, -16, 9],
+                    [4, 7, 8],
+                    [2, 10, 5, -16],
+                    [2, 0, 10, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "call-clobbered register passed in rcx to xfn_clon2f"
+        ],
+        [
+            "clo-neg-slot-escaped-store",
+            nil,
+            xav_pol_clo_fixture(
+                "xfn_clon3",
+                1,
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [12, 4, 8],
+                    [3, 5, -16, 7],
+                    [2, 11, 5, -16],
+                    [2, 11, 11, 12],
+                    [10, 11, 1],
+                    [5, "ne", "rt_type_err"],
+                    [14, 2, 5, -16],
+                    [2, 9, 7, 7],
+                    [3, 2, 0, 9],
+                    [4, 7, 8],
+                    [2, 10, 5, -16],
+                    [2, 0, 10, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "call-clobbered register passed in rcx to xfn_clon3f"
+        ],
+        [
+            "clo-neg-slot-pop-push",
+            nil,
+            xav_pol_clo_pop_push("xfn_clon4"),
+            "call-clobbered register passed in rcx to xfn_clon4f"
+        ],
+        [
+            "clo-neg-slot-pop-push-strict",
+            true,
+            xav_pol_clo_pop_push("xfn_clon5"),
+            "call-clobbered register passed in rcx to xfn_clon5f"
+        ],
+        [
+            "clo-neg-slot-add-rsp-push",
+            nil,
+            xav_pol_clo_add_rsp_push("xfn_clon6"),
+            "call-clobbered register passed in rcx to xfn_clon6f"
+        ],
+        [
+            "clo-neg-slot-add-rsp-push-strict",
+            true,
+            xav_pol_clo_add_rsp_push("xfn_clon7"),
+            "call-clobbered register passed in rcx to xfn_clon7f"
+        ],
+        [
+            "clo-neg-slot-pop-push-imm",
+            nil,
+            xav_pol_clo_slot_clob(
+                "xfn_clon8",
+                0,
+                [[18, 5], [1, 5, 4], [20, 0], [18, 7]],
+                -16,
+                [[19, 11], [20, 4]]
+            ),
+            "call-clobbered register passed in rcx to xfn_clon8f"
+        ],
+        [
+            "clo-neg-slot-rbp-write",
+            true,
+            xav_pol_clo_slot_clob("xfn_clon9", 0, [[18, 5], [1, 5, 4], [20, 0], [18, 7]], -16, [[11, 5, 0]]),
+            "call-clobbered register passed in rcx to xfn_clon9f"
+        ]
+    ].
+
 %% Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 %% the 160-seed adversarial fuzzer).
 % -spec xav_run_v1_policy_tests(list()) -> any().
@@ -3303,11 +3607,11 @@ xav_run_v1_policy_tests(RtA) ->
     RtB = xav_make_rt_tables_opts(true),
     Poss = xav_pol_acr_pos(
         xav_pol_acr_public(),
-        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ xav_pol_pos_arity_cases())))
+        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ (xav_pol_pos_arity_cases() ++ xav_pol_pos_clo_cases()))))
     ),
     Negs = xav_pol_acr_neg(
         xav_pol_acr_internal(),
-        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ xav_pol_neg_arity_cases())))))
+        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ xav_pol_neg_clo_cases()))))))
     ),
     {values, Oku, Erru} = xav_run_rslots_ubnd_unit_tests(RtA),
     case (Oku =:= nil orelse Oku =:= []) of

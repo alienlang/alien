@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 113 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 114 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2, xa_air_opt_st_lp_gcb_src/2, xa_air_opt_st_lp_lenof_src/0, xa_air_opt_st_blk_named_like/2, xa_air_opt_st_blk_like_loop/4, xa_air_opt_st_lp_lenof_disp_p/1, xa_air_opt_st_param_lenof_ok_p/1, xa_air_opt_st_param_lenof_blks/4, xa_air_opt_st_param_lenof_ps/2, xa_air_opt_st_dangling_lenof_p/2, xa_air_opt_st_loop_rp8c3_checks/0, xa_air_sroa_st_bx_src_a/0, xa_air_sroa_st_bx_src_b/0, xa_air_sroa_st_bx_chain/3, xa_air_sroa_st_bx_src_c/0, xa_air_sroa_st_reads_p/4, xa_air_sroa_st_reads_blks/5, xa_air_sroa_st_reads_insts/4, xa_air_sroa_bx_selftest/0]).
 
@@ -1743,6 +1743,43 @@ xa_air_opt_st_ffi_cap_isolated_p() ->
         false -> nil
     end.
 
+%% Backtrace-frame regression: `xa-air-opt-h-inline-mod` (the default, JIT, AArch64 and ACR pipelines) keeps a callee
+%% whose non-tail direct call keeps its frame live (`kf_wrap` stays called, so `kf_wrap` shows in backtraces raised
+%% under `kf_slow`), still splices a tailcall-only fast path (`kf_tc`), while the x86-64 `-O2` M4b path inlines both.
+% local
+xa_air_opt_st_keep_frames_p() ->
+    Src = ("(air-module kf " ++ "(func kf_slow ((x val)) -> (val) (attrs noinline) (block entry ((x val)) (ret x))) " ++ "(func kf_wrap ((x val)) -> (val) (block entry ((x val)) " ++ "(= (r val) (call (sym kf_slow) x)) (= (c val) (h.cons x r)) (ret c))) " ++ "(func kf_tc ((x val)) -> (val) (block entry ((x val)) (= (n b1) (h.null? x)) (br n fast cold)) " ++ "(block fast () (ret x)) (block cold () (tailcall (sym kf_slow) x))) " ++ "(func kf_caller ((x val)) -> (val val) (attrs (effects read write alloc move hp trap div)) " ++ "(block entry ((x val)) (= (a val) (call (sym kf_wrap) x)) (= (b val) (call (sym kf_tc) x)) (ret a b))))"),
+    P = xa_air_parse_str(Src),
+    M1 = case al_truthy(xa_air_err_p(P)) of
+        true -> nil;
+        false -> xa_air_opt_h_inline_mod(al_cdr(P))
+    end,
+    F1 = case (M1 =:= nil orelse M1 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(M1, "kf_caller")
+    end,
+    Fs2 = case al_truthy(xa_air_err_p(P)) of
+        true -> nil;
+        false ->
+            xa_air_opt_h_inline_m4b_fns(
+                xa_air_mod_funcs(al_cdr(P)),
+                xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(al_cdr(P)), #{})
+            )
+    end,
+    F2 = xa_air_opt_st_find_fn_loop(Fs2, "kf_caller"),
+    case al_truthy(F1) of
+        true ->
+            case al_truthy(F2) of
+                true ->
+                    ((xa_air_opt_st_count_callee(F1, "kf_wrap") =:= 1) andalso
+                        (xa_air_opt_st_count_callee(F1, "kf_tc") =:= 0) andalso
+                        (xa_air_opt_st_count_callee(F2, "kf_wrap") =:= 0) andalso
+                        (xa_air_opt_st_count_callee(F2, "kf_tc") =:= 0));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% W8A regression: `xa-air-opt-h-fn-slot-fix-build` proves every slot fix for a mv helper whose only `ret`
 %% returns fixnum-fitting `imm-i` operands (soundness positive); a mixed-ret helper where one slot returns
 %% `nil` leaves that slot unproven (soundness negative).
@@ -2083,6 +2120,7 @@ xa_air_opt_st_ffi_mv_checks() ->
             "gvn-pure-l-load-imm"
         ),
         xa_air_opt_st_check(xa_air_opt_st_ffi_cap_isolated_p(), "ffi-inline-cap-isolated"),
+        xa_air_opt_st_check(xa_air_opt_st_keep_frames_p(), "h-inline-keep-frames"),
         xa_air_opt_st_check(
             xa_air_opt_h_inline_leaf_rt_p("rt_ffi_find_json_special"),
             "h-inline-leaf-rt-ffi"

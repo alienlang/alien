@@ -2631,50 +2631,57 @@ func xaAirOptHInlineLeafRtP(rtName any) any {
 // 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
 // `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
 // facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+// Under the `keep-frames` data-kinds flag (`xa-air-opt-h-inline-mod`) it accepts none: the callee's frame is live
+// across such a non-tail call, so cloning it would drop that frame from runtime backtraces.
 func xaAirOptHInlineDirCallOkP(opstr any, calleeName any, valtbl any, dataKinds any, args any, attrs any, facts any, dsts any) any {
 	return alAnd(
-		(alEqual(opstr, "call") || alEqual(opstr, "call.u")),
+		(alGet(dataKinds, alSym("keep-frames")) == nil),
 		func() any {
 			return alAnd(
-				pairp(args),
+				(alEqual(opstr, "call") || alEqual(opstr, "call.u")),
 				func() any {
 					return alAnd(
-						alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+						pairp(args),
 						func() any {
 							return alAnd(
-								(!(alEqual(alStr(xaAirVOpArg1(alHead(args))), calleeName))),
+								alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
 								func() any {
 									return alAnd(
-										(!(alTruthy(xaAirVHasAttrP(attrs, "ret-guard")))),
+										(!(alEqual(alStr(xaAirVOpArg1(alHead(args))), calleeName))),
 										func() any {
 											return alAnd(
-												(!(alTruthy(xaAirVHasAttrP(attrs, "handler")))),
+												(!(alTruthy(xaAirVHasAttrP(attrs, "ret-guard")))),
 												func() any {
 													return alAnd(
-														(!(alTruthy(xaAirVHasAttrP(attrs, "noinline")))),
+														(!(alTruthy(xaAirVHasAttrP(attrs, "handler")))),
 														func() any {
 															return alAnd(
-																func() any {
-																	ca := xaAirVGetAttr(attrs, "cap")
-																	return ((ca == nil) || alEqual(alStr(alTail(ca)), "ffi"))
-																}(),
+																(!(alTruthy(xaAirVHasAttrP(attrs, "noinline")))),
 																func() any {
 																	return alAnd(
-																		(!(alTruthy(xaAirVHasAttrP(attrs, "caps")))),
+																		func() any {
+																			ca := xaAirVGetAttr(attrs, "cap")
+																			return ((ca == nil) || alEqual(alStr(alTail(ca)), "ffi"))
+																		}(),
 																		func() any {
 																			return alAnd(
-																				(!(alTruthy(xaAirVHasAttrP(attrs, "safepoint")))),
+																				(!(alTruthy(xaAirVHasAttrP(attrs, "caps")))),
 																				func() any {
 																					return alAnd(
-																						(!(alTruthy(xaAirVHasAttrP(attrs, "unique")))),
+																						(!(alTruthy(xaAirVHasAttrP(attrs, "safepoint")))),
 																						func() any {
 																							return alAnd(
-																								(!(alTruthy(xaAirVHasFactP(facts, "unique")))),
+																								(!(alTruthy(xaAirVHasAttrP(attrs, "unique")))),
 																								func() any {
 																									return alAnd(
-																										(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))),
+																										(!(alTruthy(xaAirVHasFactP(facts, "unique")))),
 																										func() any {
-																											return xaAirOptHInlineDataOkP(args, dataKinds)
+																											return alAnd(
+																												(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))),
+																												func() any {
+																													return xaAirOptHInlineDataOkP(args, dataKinds)
+																												},
+																											)
 																										},
 																									)
 																								},
@@ -5053,7 +5060,8 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 	}
 }
 
-// Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA.
+// Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
+// M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
 func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
 	return xaAirIpaRetSroa(
 		xaAirOptHInlineLocalFns(
@@ -5065,12 +5073,14 @@ func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
 }
 
 // Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
+// Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
+// non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
 func xaAirOptHInlineMod(hmod any) any {
 	if (!(pairp(hmod) && alEq(alHead(hmod), alSym("air-mod")))) {
 		return hmod
 	} else {
 		funcs := xaAirModFuncs(hmod)
-		dataKinds := xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{})
+		dataKinds := alPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{}), alSym("keep-frames"), true)
 		nfuns := xaAirIpaRetSroa(
 			xaAirOptHInlineLocalFns(
 				xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),

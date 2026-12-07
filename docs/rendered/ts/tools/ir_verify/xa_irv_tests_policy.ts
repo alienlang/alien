@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 40 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3198,6 +3198,287 @@ function xavPolNegArityCases(): readonly unknown[] {
 }
 
 /**
+ * Closure-arity fixture: `<p>a` calls helper `<p>h`, sets the argument registers with `args`, then calls `<p>f`, so
+ * every caller-saved argument register `args` does not set stays dead from the helper call and the dump passes
+ * exactly when `<p>f`'s closure dispatch is proven to read only its arguments.
+ */
+// local
+function xavPolCloFixtureArgs(p: string, ngc: bigint, args: readonly unknown[], body: readonly unknown[]): readonly unknown[] {
+  return xavPolFnsDump([
+    [
+      (p + "a"),
+      0n,
+      80n,
+      true,
+      append(
+        [[0n, (p + "a")], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 7n, 7n], [9n, (p + "h")]],
+        append(args, [[9n, (p + "f")], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]])
+      )
+    ],
+    [(p + "h"), 0n, 80n, true, [[0n, (p + "h")], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]],
+    [(p + "f"), ngc, 80n, true, cons([0n, (p + "f")], body)]
+  ]);
+}
+
+/** xav-pol-clo-fixture-args with every caller-saved argument register but rdi left dead. */
+// local
+function xavPolCloFixture(p: string, ngc: bigint, body: readonly unknown[]): readonly unknown[] {
+  return xavPolCloFixtureArgs(p, ngc, [[4n, 7n, 7n]], body);
+}
+
+/**
+ * Opus-2 R83 CRIT-1 fixture: `<p>f` spills its closure rdi to the frame slot `[rbp + off]` (`spill`), proves arity 0
+ * on a reload of that slot, then `clob` puts another word (rsi, its second argument, which may be any closure) in
+ * the slot before the dispatch reloads it. The caller passes valid rdi and rsi and leaves rdx, rcx, r8 and r9 dead.
+ */
+// local
+function xavPolCloSlotClob(p: string, ngc: bigint, spill: readonly unknown[], off: bigint, clob: readonly unknown[]): readonly unknown[] {
+  return xavPolCloFixtureArgs(p, ngc, [[4n, 7n, 7n], [4n, 6n, 7n]], append(
+    spill,
+    append(
+      [[2n, 11n, 5n, off], [2n, 11n, 11n, 12n], [10n, 11n, 0n], [5n, "ne", "rt_type_err"]],
+      append(
+        clob,
+        [
+          [2n, 10n, 5n, off],
+          [1n, 11n, 10n],
+          [31n, 11n, 7n],
+          [10n, 11n, 4n],
+          [5n, "ne", "rt_type_err"],
+          [2n, 0n, 10n, 4n],
+          [59n, 0n],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]
+      )
+    )
+  ));
+}
+
+/** `push rdi` spills the closure to [rbp-16]; `pop r11; push rsi` rewrites that slot. */
+// local
+function xavPolCloPopPush(p: string): readonly unknown[] {
+  return xavPolCloSlotClob(p, 0n, [[18n, 5n], [1n, 5n, 4n], [20n, 0n], [18n, 7n]], -16n, [[19n, 11n], [18n, 6n]]);
+}
+
+/** A spill slot [rbp-32] below the GC slot [rbp-16]: `add rsp, 8; push rsi` rewrites it. */
+// local
+function xavPolCloAddRspPush(p: string): readonly unknown[] {
+  return xavPolCloSlotClob(p, 1n, [[18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 24n], [3n, 5n, -16n, 7n], [3n, 5n, -32n, 7n]], -32n, [[11n, 4n, 8n], [18n, 6n]]);
+}
+
+/**
+ * Positive closure-arity regressions (Opus-2 R82): compiled dispatches whose arity guard tests a copy of the closure
+ * register, or a reload of the frame slot the dispatch reloads, take only their proven arguments.
+ */
+// local
+function xavPolPosCloCases(): readonly unknown[] {
+  return [
+    [
+      "clo-pos-guard-before-copy-source",
+      true,
+      xavPolCloFixture("xfn_clop1", 0n, [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [1n, 8n, 7n],
+        [14n, 10n, 7n, -4n],
+        [13n, 10n, 7n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 10n, 7n, 12n],
+        [10n, 10n, 0n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 7n, 8n, 7n],
+        [1n, 10n, 8n],
+        [2n, 0n, 8n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "clo-pos-guard-on-copy-target",
+      true,
+      xavPolCloFixture("xfn_clop2", 0n, [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [14n, 10n, 7n, -4n],
+        [13n, 10n, 7n],
+        [5n, "ne", "rt_type_err"],
+        [1n, 9n, 7n],
+        [2n, 10n, 9n, 12n],
+        [10n, 10n, 0n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 9n, 7n, 7n],
+        [1n, 10n, 7n],
+        [2n, 0n, 7n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "clo-pos-slot-reload-guard",
+      true,
+      xavPolCloFixture("xfn_clop3", 1n, [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [12n, 4n, 8n],
+        [3n, 5n, -16n, 7n],
+        [2n, 11n, 5n, -16n],
+        [31n, 11n, 7n],
+        [10n, 11n, 4n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 11n, 5n, -16n],
+        [2n, 11n, 11n, 12n],
+        [10n, 11n, 1n],
+        [5n, "ne", "rt_type_err"],
+        [4n, 7n, 8n],
+        [2n, 10n, 5n, -16n],
+        [2n, 0n, 10n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ]
+  ];
+}
+
+/**
+ * Negative closure-arity regressions (Opus-2 R82): a guard that may test another object proves nothing, so the
+ * dispatch may read all six argument registers.
+ */
+// local
+function xavPolNegCloCases(): readonly unknown[] {
+  return [
+    [
+      "clo-neg-guard-source-rewritten",
+      null,
+      xavPolCloFixture("xfn_clon1", 0n, [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [14n, 10n, 7n, -4n],
+        [13n, 10n, 7n],
+        [5n, "ne", "rt_type_err"],
+        [1n, 8n, 7n],
+        [2n, 7n, 8n, 7n],
+        [2n, 10n, 7n, 12n],
+        [10n, 10n, 0n],
+        [5n, "ne", "rt_type_err"],
+        [1n, 10n, 8n],
+        [2n, 0n, 8n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "call-clobbered register passed in rcx to xfn_clon1f"
+    ],
+    [
+      "clo-neg-slot-overwritten",
+      null,
+      xavPolCloFixture("xfn_clon2", 1n, [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [12n, 4n, 8n],
+        [3n, 5n, -16n, 7n],
+        [2n, 11n, 5n, -16n],
+        [2n, 11n, 11n, 12n],
+        [10n, 11n, 1n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 9n, 7n, 7n],
+        [3n, 5n, -16n, 9n],
+        [4n, 7n, 8n],
+        [2n, 10n, 5n, -16n],
+        [2n, 0n, 10n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "call-clobbered register passed in rcx to xfn_clon2f"
+    ],
+    [
+      "clo-neg-slot-escaped-store",
+      null,
+      xavPolCloFixture("xfn_clon3", 1n, [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [12n, 4n, 8n],
+        [3n, 5n, -16n, 7n],
+        [2n, 11n, 5n, -16n],
+        [2n, 11n, 11n, 12n],
+        [10n, 11n, 1n],
+        [5n, "ne", "rt_type_err"],
+        [14n, 2n, 5n, -16n],
+        [2n, 9n, 7n, 7n],
+        [3n, 2n, 0n, 9n],
+        [4n, 7n, 8n],
+        [2n, 10n, 5n, -16n],
+        [2n, 0n, 10n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "call-clobbered register passed in rcx to xfn_clon3f"
+    ],
+    [
+      "clo-neg-slot-pop-push",
+      null,
+      xavPolCloPopPush("xfn_clon4"),
+      "call-clobbered register passed in rcx to xfn_clon4f"
+    ],
+    [
+      "clo-neg-slot-pop-push-strict",
+      true,
+      xavPolCloPopPush("xfn_clon5"),
+      "call-clobbered register passed in rcx to xfn_clon5f"
+    ],
+    [
+      "clo-neg-slot-add-rsp-push",
+      null,
+      xavPolCloAddRspPush("xfn_clon6"),
+      "call-clobbered register passed in rcx to xfn_clon6f"
+    ],
+    [
+      "clo-neg-slot-add-rsp-push-strict",
+      true,
+      xavPolCloAddRspPush("xfn_clon7"),
+      "call-clobbered register passed in rcx to xfn_clon7f"
+    ],
+    [
+      "clo-neg-slot-pop-push-imm",
+      null,
+      xavPolCloSlotClob("xfn_clon8", 0n, [[18n, 5n], [1n, 5n, 4n], [20n, 0n], [18n, 7n]], -16n, [[19n, 11n], [20n, 4n]]),
+      "call-clobbered register passed in rcx to xfn_clon8f"
+    ],
+    [
+      "clo-neg-slot-rbp-write",
+      true,
+      xavPolCloSlotClob("xfn_clon9", 0n, [[18n, 5n], [1n, 5n, 4n], [20n, 0n], [18n, 7n]], -16n, [[11n, 5n, 0n]]),
+      "call-clobbered register passed in rcx to xfn_clon9f"
+    ]
+  ];
+}
+
+/**
  * Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
  * the 160-seed adversarial fuzzer).
  */
@@ -3205,7 +3486,10 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
   const rtB = xavMakeRtTablesOpts(true);
   const poss = xavPolAcrPos(xavPolAcrPublic(), append(
     xavPolPosCases(),
-    append(xavPolPosV2Cases(), append(xavPolPosV3Cases(), xavPolPosArityCases()))
+    append(
+      xavPolPosV2Cases(),
+      append(xavPolPosV3Cases(), append(xavPolPosArityCases(), xavPolPosCloCases()))
+    )
   ));
   const negs = xavPolAcrNeg(xavPolAcrInternal(), append(
     xavPolNegJtblCases(),
@@ -3213,7 +3497,10 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
       xavPolNegCallCases(),
       append(
         xavPolNegV2JtblCases(),
-        append(xavPolNegV2PolicyCases(), append(xavPolNegV3Cases(), xavPolNegArityCases()))
+        append(
+          xavPolNegV2PolicyCases(),
+          append(xavPolNegV3Cases(), append(xavPolNegArityCases(), xavPolNegCloCases()))
+        )
       )
     )
   ));

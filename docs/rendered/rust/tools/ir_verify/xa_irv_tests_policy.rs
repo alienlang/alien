@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3233,13 +3233,309 @@ fn xav_pol_neg_arity_cases() -> Vec<Val> {
     ]
 }
 
+/// Closure-arity fixture: `<p>a` calls helper `<p>h`, sets the argument registers with `args`, then calls `<p>f`, so
+/// every caller-saved argument register `args` does not set stays dead from the helper call and the dump passes
+/// exactly when `<p>f`'s closure dispatch is proven to read only its arguments.
+// local
+fn xav_pol_clo_fixture_args(p: String, ngc: i64, args: Vec<Val>, body: Vec<Val>) -> Vec<Val> {
+    xav_pol_fns_dump(vec![
+        vec![
+            concat(p, "a"),
+            0,
+            80,
+            true,
+            append(
+                vec![
+                    vec![0, concat(p, "a")],
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![4, 7, 7],
+                    vec![9, concat(p, "h")]
+                ],
+                append(args, vec![vec![9, concat(p, "f")], vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]])
+            )
+        ],
+        vec![
+            concat(p, "h"),
+            0,
+            80,
+            true,
+            vec![vec![0, concat(p, "h")], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+        ],
+        vec![concat(p, "f"), ngc, 80, true, cons(vec![0, concat(p, "f")], body)]
+    ])
+}
+
+/// xav-pol-clo-fixture-args with every caller-saved argument register but rdi left dead.
+// local
+fn xav_pol_clo_fixture(p: String, ngc: i64, body: Vec<Val>) -> Vec<Val> {
+    xav_pol_clo_fixture_args(p, ngc, vec![vec![4, 7, 7]], body)
+}
+
+/// Opus-2 R83 CRIT-1 fixture: `<p>f` spills its closure rdi to the frame slot `[rbp + off]` (`spill`), proves arity 0
+/// on a reload of that slot, then `clob` puts another word (rsi, its second argument, which may be any closure) in
+/// the slot before the dispatch reloads it. The caller passes valid rdi and rsi and leaves rdx, rcx, r8 and r9 dead.
+// local
+fn xav_pol_clo_slot_clob(p: String, ngc: i64, spill: Vec<Val>, off: i64, clob: Vec<Val>) -> Vec<Val> {
+    xav_pol_clo_fixture_args(p, ngc, vec![vec![4, 7, 7], vec![4, 6, 7]], append(
+        spill,
+        append(
+            vec![vec![2, 11, 5, off], vec![2, 11, 11, 12], vec![10, 11, 0], vec![5, "ne", "rt_type_err"]],
+            append(
+                clob,
+                vec![
+                    vec![2, 10, 5, off],
+                    vec![1, 11, 10],
+                    vec![31, 11, 7],
+                    vec![10, 11, 4],
+                    vec![5, "ne", "rt_type_err"],
+                    vec![2, 0, 10, 4],
+                    vec![59, 0],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]
+            )
+        )
+    ))
+}
+
+/// `push rdi` spills the closure to [rbp-16]; `pop r11; push rsi` rewrites that slot.
+// local
+fn xav_pol_clo_pop_push(p: String) -> Vec<Val> {
+    xav_pol_clo_slot_clob(p, 0, vec![vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![18, 7]], -16, vec![vec![19, 11], vec![18, 6]])
+}
+
+/// A spill slot [rbp-32] below the GC slot [rbp-16]: `add rsp, 8; push rsi` rewrites it.
+// local
+fn xav_pol_clo_add_rsp_push(p: String) -> Vec<Val> {
+    xav_pol_clo_slot_clob(p, 1, vec![
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 1],
+        vec![12, 4, 24],
+        vec![3, 5, -16, 7],
+        vec![3, 5, -32, 7]
+    ], -32, vec![vec![11, 4, 8], vec![18, 6]])
+}
+
+/// Positive closure-arity regressions (Opus-2 R82): compiled dispatches whose arity guard tests a copy of the closure
+/// register, or a reload of the frame slot the dispatch reloads, take only their proven arguments.
+// local
+fn xav_pol_pos_clo_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "clo-pos-guard-before-copy-source",
+            true,
+            xav_pol_clo_fixture("xfn_clop1", 0, vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![1, 8, 7],
+                vec![14, 10, 7, -4],
+                vec![13, 10, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 10, 7, 12],
+                vec![10, 10, 0],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 7, 8, 7],
+                vec![1, 10, 8],
+                vec![2, 0, 8, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "clo-pos-guard-on-copy-target",
+            true,
+            xav_pol_clo_fixture("xfn_clop2", 0, vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![14, 10, 7, -4],
+                vec![13, 10, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![1, 9, 7],
+                vec![2, 10, 9, 12],
+                vec![10, 10, 0],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 9, 7, 7],
+                vec![1, 10, 7],
+                vec![2, 0, 7, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "clo-pos-slot-reload-guard",
+            true,
+            xav_pol_clo_fixture("xfn_clop3", 1, vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 7],
+                vec![2, 11, 5, -16],
+                vec![31, 11, 7],
+                vec![10, 11, 4],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 11, 5, -16],
+                vec![2, 11, 11, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![4, 7, 8],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ]
+    ]
+}
+
+/// Negative closure-arity regressions (Opus-2 R82): a guard that may test another object proves nothing, so the
+/// dispatch may read all six argument registers.
+// local
+fn xav_pol_neg_clo_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "clo-neg-guard-source-rewritten",
+            None,
+            xav_pol_clo_fixture("xfn_clon1", 0, vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![14, 10, 7, -4],
+                vec![13, 10, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![1, 8, 7],
+                vec![2, 7, 8, 7],
+                vec![2, 10, 7, 12],
+                vec![10, 10, 0],
+                vec![5, "ne", "rt_type_err"],
+                vec![1, 10, 8],
+                vec![2, 0, 8, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon1f"
+        ],
+        vec![
+            "clo-neg-slot-overwritten",
+            None,
+            xav_pol_clo_fixture("xfn_clon2", 1, vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 7],
+                vec![2, 11, 5, -16],
+                vec![2, 11, 11, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 9, 7, 7],
+                vec![3, 5, -16, 9],
+                vec![4, 7, 8],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon2f"
+        ],
+        vec![
+            "clo-neg-slot-escaped-store",
+            None,
+            xav_pol_clo_fixture("xfn_clon3", 1, vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 7],
+                vec![2, 11, 5, -16],
+                vec![2, 11, 11, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![14, 2, 5, -16],
+                vec![2, 9, 7, 7],
+                vec![3, 2, 0, 9],
+                vec![4, 7, 8],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon3f"
+        ],
+        vec![
+            "clo-neg-slot-pop-push",
+            None,
+            xav_pol_clo_pop_push("xfn_clon4"),
+            "call-clobbered register passed in rcx to xfn_clon4f"
+        ],
+        vec![
+            "clo-neg-slot-pop-push-strict",
+            true,
+            xav_pol_clo_pop_push("xfn_clon5"),
+            "call-clobbered register passed in rcx to xfn_clon5f"
+        ],
+        vec![
+            "clo-neg-slot-add-rsp-push",
+            None,
+            xav_pol_clo_add_rsp_push("xfn_clon6"),
+            "call-clobbered register passed in rcx to xfn_clon6f"
+        ],
+        vec![
+            "clo-neg-slot-add-rsp-push-strict",
+            true,
+            xav_pol_clo_add_rsp_push("xfn_clon7"),
+            "call-clobbered register passed in rcx to xfn_clon7f"
+        ],
+        vec![
+            "clo-neg-slot-pop-push-imm",
+            None,
+            xav_pol_clo_slot_clob("xfn_clon8", 0, vec![vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![18, 7]], -16, vec![vec![19, 11], vec![20, 4]]),
+            "call-clobbered register passed in rcx to xfn_clon8f"
+        ],
+        vec![
+            "clo-neg-slot-rbp-write",
+            true,
+            xav_pol_clo_slot_clob("xfn_clon9", 0, vec![vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![18, 7]], -16, vec![vec![11, 5, 0]]),
+            "call-clobbered register passed in rcx to xfn_clon9f"
+        ]
+    ]
+}
+
 /// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 /// the 160-seed adversarial fuzzer).
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
     let rt_b = xav_make_rt_tables_opts(true);
     let poss = xav_pol_acr_pos(xav_pol_acr_public(), append(
         xav_pol_pos_cases(),
-        append(xav_pol_pos_v2_cases(), append(xav_pol_pos_v3_cases(), xav_pol_pos_arity_cases()))
+        append(
+            xav_pol_pos_v2_cases(),
+            append(xav_pol_pos_v3_cases(), append(xav_pol_pos_arity_cases(), xav_pol_pos_clo_cases()))
+        )
     ));
     let negs = xav_pol_acr_neg(xav_pol_acr_internal(), append(
         xav_pol_neg_jtbl_cases(),
@@ -3247,7 +3543,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
             xav_pol_neg_call_cases(),
             append(
                 xav_pol_neg_v2_jtbl_cases(),
-                append(xav_pol_neg_v2_policy_cases(), append(xav_pol_neg_v3_cases(), xav_pol_neg_arity_cases()))
+                append(
+                    xav_pol_neg_v2_policy_cases(),
+                    append(xav_pol_neg_v3_cases(), append(xav_pol_neg_arity_cases(), xav_pol_neg_clo_cases()))
+                )
             )
         )
     ));
