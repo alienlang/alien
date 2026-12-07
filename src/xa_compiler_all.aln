@@ -225030,6 +225030,24 @@ mF U2 ^ !mF0 xA8w
 (def xa-mod-ctr-type-p (texpr env)
   (and (not (null (xa-ref-ctr-parts texpr nil))) (null (xa-mod-type-arity (car texpr) env))))
 
+;; True for a container annotation (`xa-mod-ctr-type-p`) whose key or element types reach an inline refinement spec
+;; (`xa-mod-rspec-kind` 2) through `(? T)` wrappers, inline record fields and nested containers, the leaves the element
+;; checks read (`xa-ref-spec-leaves`): `-> (vec (i64 p (> p (len result))))` is that container type, its spec reading
+;; `result`, while `-> (vec (non-empty result))` stays a `(T pred)` return.
+(def xa-mod-ctr-spec-p (texpr tpset env)
+  (and (xa-mod-ctr-type-p texpr env) (xa-mod-spec-leaf-p (cdr texpr) tpset env 0)))
+
+;; Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
+(def xa-mod-spec-leaf-p (stk tpset env n)
+  (if (or (null (pairp stk)) (> n 4096))
+    nil
+    (let ((u (car (xa-ref-unwrap-opt (car stk) 0))))
+      (cond
+        ((and (xa-mod-rspec-shape-p u) (equal (xa-mod-rspec-kind u tpset env) 2)) t)
+        ((xa-rec-type-p u) (xa-mod-spec-leaf-p (xa-ref-rec-leaves (list u) (cdr stk)) tpset env (+ n 1)))
+        ((xa-mod-ctr-type-p u env) (xa-mod-spec-leaf-p (xa-append-fast (cdr u) (cdr stk)) tpset env (+ n 1)))
+        (t (xa-mod-spec-leaf-p (cdr stk) tpset env (+ n 1)))))))
+
 ;; Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
 ;; `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
 ;; plain type, as before; an improper tail stays verbatim for the record validator.
@@ -225881,7 +225899,8 @@ mF U2 ^ !mF0 xA8w
 ;; `-> (,ty (pos-p x))` qualifies `m/pos-p`, while `(Box Result)`, `(i64 result ...)` or a record field item stay types
 ;; even though they mention `result`. A one-field `(record (:k T))` is no `(T pred)`: its field rewritten as a predicate,
 ;; `(:a Foo)` lost the module type. A bare `result` there is the predicate unless a type of that name can stand for it
-;; (`xa-mod-ret-result-p`).
+;; (`xa-mod-ret-result-p`). Nor is a container whose element types reach a spec (`xa-mod-ctr-spec-p`), even when the spec
+;; reads `result`: as a predicate, `-> (vec (i64 p (> p (len result))))` had its binder `p` qualified like a helper.
 (def xa-mtp-ret-refined-p (rawret env tpset)
   (let* ((t0 (car rawret))
          (p0 (nth 1 rawret))
@@ -225903,6 +225922,7 @@ mF U2 ^ !mF0 xA8w
                  (null ment-res)
                  (null (xa-ret-pred-head-ctx-p p0 (list 'env env))))
             nil)
+           ((xa-mod-ctr-spec-p rawret tpset env) nil)
            (t t))))
       (t t))))
 
@@ -226620,7 +226640,10 @@ mF U2 ^ !mF0 xA8w
 ;; `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
 ;; (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
 ;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`. A one-field `(record (:a Foo))` is no
-;; `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`.
+;; `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`. A type
+;; application keeps that scope as well, so a container's element spec still reads a parameter `lim` in `-> (vec (i64 p
+;; (funcall lim p)))`, and a container whose element types reach a spec (`xa-mod-ctr-spec-p`) is that type even when the
+;; spec reads `result`: as a predicate, `(i64 p (> p (len result)))` had its binder `p` qualified like a module helper.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
         (fntps (xa-nth-safe 11 env)))
@@ -226644,13 +226667,12 @@ mF U2 ^ !mF0 xA8w
                (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?" "record" "!record") rlex nil))
                (let ((ar (xa-mod-type-arity t0 env)))
                  (if (or
-                       (and (not (null ar))
-                         (equal ar 1)
-                         (null ment-res))
-                       (and (or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec") (equal ts "future") (equal ts "pid"))
+                       (and (not (null ar)) (equal ar 1) (null ment-res))
+                       (and (xa-str-in ts "list" "vec" "pvec" "!vec" "future" "pid")
                          (null ment-res)
-                         (null (xa-ret-pred-head-ctx-p p0 (list 'env env)))))
-                   (xa-mod-rw-type rawret fntps env)
+                         (null (xa-ret-pred-head-ctx-p p0 (list 'env env))))
+                       (xa-mod-ctr-spec-p rawret fntps env))
+                   (xa-mod-rw-type-lex rawret fntps env rlex)
                    (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))))
           (t
            (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))

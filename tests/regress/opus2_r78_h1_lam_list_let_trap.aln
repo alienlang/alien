@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R78 (R77 HIGH-1): a module `lambda`'s `(list E)` return keeps the enclosing `let` scope for its element spec,
+;; so the always-on return guard calls the local `lim` and rejects -5 instead of the module's private helper `m/lim`.
+(module m
+  (export f)
+  (def- lim ((n i64)) -> bool t)
+  (def f ((x i64)) -> i64
+    (let ((lim (lambda ((n i64)) -> bool (> n 0))))
+      (len (funcall (lambda ((y i64)) -> (list (i64 p (funcall lim p))) (list y)) x)))))
+(import m)
+(def main () -> i64 (m/f -5))
