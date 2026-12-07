@@ -29652,7 +29652,7 @@ static bool rt_vit_adamw(RtState *st, char **toks, int ntoks, char *errcode, cha
  * workspace, so a tuned GEMM replays inside CUDA Graphs without any shared workspace.
  * --------------------------------------------------------------------------------------------- */
 #define VT_GEMM_CACHE 512
-#define VT_GEMM_CANDS 32
+#define VT_GEMM_CANDS 48
 typedef struct {
     int m, n, k, ta, tb, ep, dt;
     int64_t ws;
@@ -29756,7 +29756,7 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
         for (int r = 0; r < 2 && ok; ++r)
             ok = rt_vit_gemm_run(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws) == CUBLAS_STATUS_SUCCESS;
         if (!ok || st->cu.cuEventRecord(ev0, st->cu.stream) != CUDA_SUCCESS) continue;
-        for (int r = 0; r < 5 && ok; ++r)
+        for (int r = 0; r < 7 && ok; ++r)
             ok = rt_vit_gemm_run(st, e, &cand[i].algo, cand[i].workspace_size, a, b, d, ws) == CUBLAS_STATUS_SUCCESS;
         float ms = 0.f;
         if (!ok || st->cu.cuEventRecord(ev1, st->cu.stream) != CUDA_SUCCESS ||
@@ -29774,7 +29774,7 @@ static bool rt_vit_gemm_tune(RtState *st, VtGemmCache *c, VtGemmEntry *e, CUdevi
         VT_ERR("ERR_UNSUPPORTED", "VIT_GEMM: no runnable cuBLASLt candidate for %dx%dx%d", e->m, e->n, e->k);
         return false;
     }
-    e->ms = best / 5.0f;
+    e->ms = best / 7.0f;
     return true;
 }
 
@@ -29848,6 +29848,12 @@ static VtGemmEntry *rt_vit_gemm_entry(RtState *st, VtGemmEntry key, CUdeviceptr 
         uint64_t w = (uint64_t)key.ws;
         lt->pref_set(c->pref, RT_LT_PREF_MAX_WORKSPACE_BYTES, &w, sizeof(w));
         c->pref_ws = key.ws;
+    }
+    /* Use aggressive reduction schemes (all) for small GEMMs (better split-K discovery),
+     * conservative (inplace + compute type) for large GEMMs where existing heuristics are strong. */
+    {
+        const uint32_t reduction = (key.m <= 2048 && key.n <= 2048) ? 7u : 3u;
+        lt->pref_set(c->pref, RT_LT_PREF_REDUCTION_SCHEME_MASK, &reduction, sizeof(reduction));
     }
     VtGemmEntry *e = &c->e[free_slot];
     *e = key;
