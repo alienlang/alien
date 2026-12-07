@@ -744,7 +744,9 @@
                 (st (c/make-dwstripe rows (pvec-push (pvec-empty) ch) zms (pvec-empty) (pvec-empty))))
            (res/Ok (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st))))))))
 
-  ;; Streaming 1-RG-at-a-time worker-local decode + global scalar agg (L3-hot, 0 MB cross-worker copy!).
+  ;; Streaming 1-RG-at-a-time worker-local decode + global scalar agg (L3-hot, 0 MB cross-worker copy!). The slices get
+  ;; no table: a dense COUNT(DISTINCT) bitset sized from one row group's zone would not line up with the bitsets of
+  ;; other row groups or workers it is merged with, so integer keys go to the hash set.
   (def- wk-stream-glob-lp ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec)
                            (pred (? p/DwPred)) (aggs (pvec p/DwAggSpec)) (wt WkTask)
                            (ri i64) (nr i64) (acc (? av/DwGlobalAcc))) -> (res/Result av/DwGlobalAcc s/DwErr)
@@ -757,7 +759,7 @@
            (match (sv/dw-vec-filter-work-slice sc work pred 0 (pvec-len work))
              ((res/Err e) (res/Err e))
              ((res/Ok items)
-              (let* ((g1 (av/dw-vec-global-slice sc tbl items 0 (pvec-len items) aggs))
+              (let* ((g1 (av/dw-vec-global-slice sc nil items 0 (pvec-len items) aggs))
                      (a1 (if (null acc) g1 (av/dw-vec-global-merge acc g1))))
                 (wk-stream-glob-lp sc tab cv pos-map pred aggs wt (fx+ ri 1) nr a1)))))))))
 
