@@ -2070,6 +2070,12 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-write-i32") ||
                     (nm == "ffi-read-f64") ||
                     (nm == "ffi-write-f64") ||
+                    (nm == "ffi-read-f32") ||
+                    (nm == "ffi-write-f32") ||
+                    (nm == "ffi-read-u32-be") ||
+                    (nm == "ffi-write-u32-be") ||
+                    (nm == "ffi-read-u64-be") ||
+                    (nm == "ffi-write-u64-be") ||
                     (nm == "ffi-alloc-buf") ||
                     (nm == "ffi-free-buf") ||
                     (nm == "ffi-read-u8") ||

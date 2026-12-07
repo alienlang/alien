@@ -977,6 +977,12 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-write-i32") orelse
                 (S =:= "ffi-read-f64") orelse
                 (S =:= "ffi-write-f64") orelse
+                (S =:= "ffi-read-f32") orelse
+                (S =:= "ffi-write-f32") orelse
+                (S =:= "ffi-read-u32-be") orelse
+                (S =:= "ffi-write-u32-be") orelse
+                (S =:= "ffi-read-u64-be") orelse
+                (S =:= "ffi-write-u64-be") orelse
                 (S =:= "ffi-read-u8") orelse
                 (S =:= "ffi-write-u8") orelse
                 (S =:= "ffi-memcpy") orelse

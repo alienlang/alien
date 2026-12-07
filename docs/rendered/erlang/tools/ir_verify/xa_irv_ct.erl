@@ -1031,7 +1031,7 @@ xcb_step_rot(C, St, Ins, Idx) ->
     Op = al_nth(0, Ins),
     A = xcb_reg(St, al_nth(1, Ins)),
     St1 = xcb_set(St, al_nth(1, Ins), xct_mk(xct_s(A), 0, 0, nil, true, nil, nil)),
-    case ((Op =:= 138) orelse ((al_nth(2, Ins) band 31) =:= 0)) of
+    case ((Op =:= 138) orelse (Op =:= 207) orelse ((al_nth(2, Ins) band 31) =:= 0)) of
         true -> {values, C, St1, 0, nil};
         false -> {values, C, xcb_set_flags(
     St1,
@@ -2005,7 +2005,7 @@ xcb_step(C, St, Ins, Idx) ->
                                         true -> xcb_step_mov(C, St, Ins, Idx);
                                         false -> case al_truthy(xav_list_any_p(
                                             fun(X_2) -> (X_2 =:= Op) end,
-                                            [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139]
+                                            [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
                                         )) of
                                             true -> xcb_step_unary(C, St, Ins, Idx);
                                             false -> case al_truthy(xav_list_any_p(

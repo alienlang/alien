@@ -2491,6 +2491,12 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-write-i32") orelse
                     (Nm =:= "ffi-read-f64") orelse
                     (Nm =:= "ffi-write-f64") orelse
+                    (Nm =:= "ffi-read-f32") orelse
+                    (Nm =:= "ffi-write-f32") orelse
+                    (Nm =:= "ffi-read-u32-be") orelse
+                    (Nm =:= "ffi-write-u32-be") orelse
+                    (Nm =:= "ffi-read-u64-be") orelse
+                    (Nm =:= "ffi-write-u64-be") orelse
                     (Nm =:= "ffi-alloc-buf") orelse
                     (Nm =:= "ffi-free-buf") orelse
                     (Nm =:= "ffi-read-u8") orelse

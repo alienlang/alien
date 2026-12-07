@@ -2452,36 +2452,85 @@ export function xaBeA64SelArmKind(op: unknown, locMap: unknown, vmap: unknown, f
   }
 }
 
-/** Emit an unrolled 16B (`ldp`/`stp`), 8B, 4B, 2B, 1B copy sequence for constant `l.memcpy` lengths <= 64 bytes. */
+/**
+ * Emit a load-all-before-store copy for constant `l.memcpy` <= 32B (using only x0..x3/x16/x17 already clobbered by
+ * `l.memcpy` for cross-target overlap consistency), and unrolled 16B/8B/4B/2B/1B chunks for 33..64B.
+ */
 export function xaBeA64EmitMemcpyUnroll(off: unknown, rem: unknown, st: unknown): unknown {
   if ((rem <= 0n)) {
     return st;
-  } else if ((rem >= 16n)) {
+  } else if ((rem === 1n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldr-b"), 16n, 1n, off], __th_1);
+    return xaBeA64Emit([sym("str-b"), 16n, 0n, off], __th_2);
+  } else if ((rem === 2n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldur-h"), 16n, 1n, off], __th_1);
+    return xaBeA64Emit([sym("stur-h"), 16n, 0n, off], __th_2);
+  } else if ((rem === 3n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldur-h"), 16n, 1n, off], __th_1);
+    const __th_3 = xaBeA64Emit([sym("ldur-b"), 17n, 1n, al_wrap((off + 2n))], __th_2);
+    const __th_4 = xaBeA64Emit([sym("stur-h"), 16n, 0n, off], __th_3);
+    return xaBeA64Emit([sym("stur-b"), 17n, 0n, al_wrap((off + 2n))], __th_4);
+  } else if ((rem === 4n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldur-w"), 16n, 1n, off], __th_1);
+    return xaBeA64Emit([sym("stur-w"), 16n, 0n, off], __th_2);
+  } else if ((rem <= 7n)) {
+    const t4 = al_wrap((off + al_wrap((rem - 4n))));
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldur-w"), 16n, 1n, off], __th_1);
+    const __th_3 = xaBeA64Emit([sym("ldur-w"), 17n, 1n, t4], __th_2);
+    const __th_4 = xaBeA64Emit([sym("stur-w"), 16n, 0n, off], __th_3);
+    return xaBeA64Emit([sym("stur-w"), 17n, 0n, t4], __th_4);
+  } else if ((rem === 8n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldr-x"), 16n, 1n, off], __th_1);
+    return xaBeA64Emit([sym("str-x"), 16n, 0n, off], __th_2);
+  } else if ((rem <= 15n)) {
+    const t8 = al_wrap((off + al_wrap((rem - 8n))));
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldur-x"), 16n, 1n, off], __th_1);
+    const __th_3 = xaBeA64Emit([sym("ldur-x"), 17n, 1n, t8], __th_2);
+    const __th_4 = xaBeA64Emit([sym("stur-x"), 16n, 0n, off], __th_3);
+    return xaBeA64Emit([sym("stur-x"), 17n, 0n, t8], __th_4);
+  } else if ((rem === 16n)) {
+    const q = al_div(off, 8n);
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldp-off"), 16n, 17n, 1n, q], __th_1);
+    return xaBeA64Emit([sym("stp-off"), 16n, 17n, 0n, q], __th_2);
+  } else if ((rem <= 24n)) {
+    const q = al_div(off, 8n);
+    const t8 = al_wrap((off + al_wrap((rem - 8n))));
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldp-off"), 16n, 17n, 1n, q], __th_1);
+    const __th_3 = xaBeA64Emit(((rem === 24n) ? [sym("ldr-x"), 2n, 1n, t8] : [sym("ldur-x"), 2n, 1n, t8]), __th_2);
+    const __th_4 = xaBeA64Emit([sym("stp-off"), 16n, 17n, 0n, q], __th_3);
+    return xaBeA64Emit(((rem === 24n) ? [sym("str-x"), 2n, 0n, t8] : [sym("stur-x"), 2n, 0n, t8]), __th_4);
+  } else if ((rem === 32n)) {
+    const q = al_div(off, 8n);
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldp-off"), 16n, 17n, 1n, q], __th_1);
+    const __th_3 = xaBeA64Emit([sym("ldp-off"), 2n, 3n, 1n, al_wrap((q + 2n))], __th_2);
+    const __th_4 = xaBeA64Emit([sym("stp-off"), 16n, 17n, 0n, q], __th_3);
+    return xaBeA64Emit([sym("stp-off"), 2n, 3n, 0n, al_wrap((q + 2n))], __th_4);
+  } else if ((rem <= 31n)) {
+    const q = al_div(off, 8n);
+    const t8 = al_wrap((off + al_wrap((rem - 8n))));
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldp-off"), 16n, 17n, 1n, q], __th_1);
+    const __th_3 = xaBeA64Emit([sym("ldr-x"), 2n, 1n, al_wrap((off + 16n))], __th_2);
+    const __th_4 = xaBeA64Emit([sym("ldur-x"), 3n, 1n, t8], __th_3);
+    const __th_5 = xaBeA64Emit([sym("stp-off"), 16n, 17n, 0n, q], __th_4);
+    const __th_6 = xaBeA64Emit([sym("str-x"), 2n, 0n, al_wrap((off + 16n))], __th_5);
+    return xaBeA64Emit([sym("stur-x"), 3n, 0n, t8], __th_6);
+  } else {
     const q = al_div(off, 8n);
     const __th_1 = st;
     const __th_2 = xaBeA64Emit([sym("ldp-off"), 16n, 17n, 1n, q], __th_1);
     const __th_3 = xaBeA64Emit([sym("stp-off"), 16n, 17n, 0n, q], __th_2);
     return xaBeA64EmitMemcpyUnroll(al_wrap((off + 16n)), al_wrap((rem - 16n)), __th_3);
-  } else if ((rem >= 8n)) {
-    const __th_1 = st;
-    const __th_2 = xaBeA64Emit([sym("ldr-x"), 16n, 1n, off], __th_1);
-    const __th_3 = xaBeA64Emit([sym("str-x"), 16n, 0n, off], __th_2);
-    return xaBeA64EmitMemcpyUnroll(al_wrap((off + 8n)), al_wrap((rem - 8n)), __th_3);
-  } else if ((rem >= 4n)) {
-    const __th_1 = st;
-    const __th_2 = xaBeA64Emit([sym("ldr-w"), 16n, 1n, off], __th_1);
-    const __th_3 = xaBeA64Emit([sym("str-w"), 16n, 0n, off], __th_2);
-    return xaBeA64EmitMemcpyUnroll(al_wrap((off + 4n)), al_wrap((rem - 4n)), __th_3);
-  } else if ((rem >= 2n)) {
-    const __th_1 = st;
-    const __th_2 = xaBeA64Emit([sym("ldr-h"), 16n, 1n, off], __th_1);
-    const __th_3 = xaBeA64Emit([sym("str-h"), 16n, 0n, off], __th_2);
-    return xaBeA64EmitMemcpyUnroll(al_wrap((off + 2n)), al_wrap((rem - 2n)), __th_3);
-  } else {
-    const __th_1 = st;
-    const __th_2 = xaBeA64Emit([sym("ldr-b"), 16n, 1n, off], __th_1);
-    const __th_3 = xaBeA64Emit([sym("str-b"), 16n, 0n, off], __th_2);
-    return xaBeA64EmitMemcpyUnroll(al_wrap((off + 1n)), al_wrap((rem - 1n)), __th_3);
   }
 }
 

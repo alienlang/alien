@@ -282,7 +282,9 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_f32_vec_dot") or
         al_equal(rtn, "rt_b_f64_vec_sum") or
         al_equal(rtn, "rt_b_f64_vec_dot") or
-        al_equal(rtn, "rt_ffi_read_f64")):
+        al_equal(rtn, "rt_ffi_read_f64") or
+        al_equal(rtn, "rt_ffi_read_f32") or
+        al_equal(rtn, "rt_ffi_f64_dot_ptr")):
         return ["kind", "f64"]
     elif (al_equal(rtn, "rt_b_f64_to_str") or
         al_equal(rtn, "rt_b_number_to_string") or
@@ -334,6 +336,7 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_ffi_read_i64_fx") or
         al_equal(rtn, "rt_ffi_read_i32") or
         al_equal(rtn, "rt_ffi_read_u32") or
+        al_equal(rtn, "rt_ffi_read_u32_be") or
         al_equal(rtn, "rt_ffi_memcpy") or
         al_equal(rtn, "rt_ffi_memset") or
         al_equal(rtn, "rt_ffi_find_json_special") or
@@ -355,7 +358,10 @@ def xa_air_opt_h_rt_proven_fact(rtn):
     elif (al_equal(rtn, "rt_ffi_write_i64") or
         al_equal(rtn, "rt_ffi_write_i32") or
         al_equal(rtn, "rt_ffi_write_u8") or
-        al_equal(rtn, "rt_ffi_write_f64")):
+        al_equal(rtn, "rt_ffi_write_f64") or
+        al_equal(rtn, "rt_ffi_write_f32") or
+        al_equal(rtn, "rt_ffi_write_u32_be") or
+        al_equal(rtn, "rt_ffi_write_u64_be")):
         return ["tag", 7]
     elif (al_equal(rtn, "rt_ffi_read_i64_vec") or
         al_equal(rtn, "rt_b_i64_vec_make") or
@@ -2070,30 +2076,54 @@ def xa_air_opt_h_inline_leaf_rt_p(rt_name):
                                                         (
                                                             al_equal(rt_name, "rt_ffi_write_i32") or
                                                             (
-                                                                al_equal(rt_name, "rt_ffi_write_i64") or
+                                                                al_equal(rt_name, "rt_ffi_read_u32_be") or
                                                                 (
-                                                                    al_equal(rt_name, "rt_ffi_write_f64") or
+                                                                    al_equal(rt_name, "rt_ffi_write_u32_be") or
                                                                     (
-                                                                        al_equal(rt_name, "rt_ffi_scan_copy_json_str") or
+                                                                        al_equal(rt_name, "rt_ffi_read_u64_be") or
                                                                         (
-                                                                            al_equal(rt_name, "rt_ffi_parse_i64_to") or
+                                                                            al_equal(rt_name, "rt_ffi_write_u64_be") or
                                                                             (
-                                                                                al_equal(rt_name, "rt_ffi_read_leb128_to") or
+                                                                                al_equal(rt_name, "rt_ffi_write_i64") or
                                                                                 (
-                                                                                    al_equal(rt_name, "rt_ffi_read_zigzag_to") or
+                                                                                    al_equal(rt_name, "rt_ffi_read_f64") or
                                                                                     (
-                                                                                        al_equal(rt_name, "rt_ffi_read_zigzag_array") or
+                                                                                        al_equal(rt_name, "rt_ffi_write_f64") or
                                                                                         (
-                                                                                            al_equal(rt_name, "rt_ffi_parse_f64_to") or
+                                                                                            al_equal(rt_name, "rt_ffi_read_f32") or
                                                                                             (
-                                                                                                al_equal(rt_name, "rt_ffi_write_leb128") or
+                                                                                                al_equal(rt_name, "rt_ffi_write_f32") or
                                                                                                 (
-                                                                                                    al_equal(rt_name, "rt_ffi_write_zigzag") or
+                                                                                                    al_equal(rt_name, "rt_ffi_f64_dot_ptr") or
                                                                                                     (
-                                                                                                        al_equal(rt_name, "rt_ffi_write_zigzag_from") or
+                                                                                                        al_equal(rt_name, "rt_ffi_scan_copy_json_str") or
                                                                                                         (
-                                                                                                            al_equal(rt_name, "rt_ffi_write_zigzag_array") or
-                                                                                                            (al_equal(rt_name, "rt_ffi_write_bytes") or al_equal(rt_name, "rt_ffi_write_i64_dec"))
+                                                                                                            al_equal(rt_name, "rt_ffi_parse_i64_to") or
+                                                                                                            (
+                                                                                                                al_equal(rt_name, "rt_ffi_read_leb128_to") or
+                                                                                                                (
+                                                                                                                    al_equal(rt_name, "rt_ffi_read_zigzag_to") or
+                                                                                                                    (
+                                                                                                                        al_equal(rt_name, "rt_ffi_read_zigzag_array") or
+                                                                                                                        (
+                                                                                                                            al_equal(rt_name, "rt_ffi_parse_f64_to") or
+                                                                                                                            (
+                                                                                                                                al_equal(rt_name, "rt_ffi_write_leb128") or
+                                                                                                                                (
+                                                                                                                                    al_equal(rt_name, "rt_ffi_write_zigzag") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(rt_name, "rt_ffi_write_zigzag_from") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(rt_name, "rt_ffi_write_zigzag_array") or
+                                                                                                                                            (al_equal(rt_name, "rt_ffi_write_bytes") or al_equal(rt_name, "rt_ffi_write_i64_dec"))
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )
@@ -3254,7 +3284,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, f
                 else xa_air_opt_h_inline_count_insts_blks(cblocks, 0, cnb, 0)
             )
             est_max = al_wrap((tot_cni + al_wrap((xa_list_len(cargs) + al_wrap((xa_list_len(dsts) + cnb))))))
-            caller_budget = (360 if al_num_eq(callee_caps, 0) else 200)
+            caller_budget = (360 if al_num_eq(callee_caps, 0) else 300)
             can_inline = (
                 (
                     (
@@ -3481,7 +3511,7 @@ def xa_air_opt_h_fn_leaf_only_p(fn):
 # caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
 # acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
 # requires `(null attrs)` to preserve `ret-guard`.
-def xa_air_opt_h_tc_devirt_ok_p(callee):
+def xa_air_opt_h_tc_devirt_ok_p(callee, caller_caps):
     return (
         (
             (
@@ -3490,7 +3520,10 @@ def xa_air_opt_h_tc_devirt_ok_p(callee):
                     if al_num_eq(xa_list_len(xa_air_fn_rets(callee)), 1)
                     else None
                 )
-                if al_equal(xa_air_fn_caps(callee), 0)
+                if al_truthy((
+                    lambda cc:
+                        (xa_air_cap_allowed_p(cc, caller_caps) if (al_num_eq(cc, 0) or al_num_eq(cc, 512)) else None)
+                )((lambda c: (c if numberp(c) else 0))(xa_air_fn_caps(callee))))
                 else None
             )
             if (not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(callee)))
@@ -3503,7 +3536,7 @@ def xa_air_opt_h_tc_devirt_ok_p(callee):
 # Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
 # trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
 # Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
-def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_rets, cand_map, used_names, cnt):
+def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_caps, caller_rets, cand_map, used_names, cnt):
     term = xa_air_blk_term(blk)
     if (term is None):
         return [blk, used_names, cnt]
@@ -3525,7 +3558,7 @@ def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_rets, cand_map, used_nam
                         al_equal(xa_list_len(caller_rets), 1) and
                         al_equal(head(caller_rets), head(xa_air_fn_rets(callee)))
                     )
-                    if al_truthy(xa_air_opt_h_tc_devirt_ok_p(callee))
+                    if al_truthy(xa_air_opt_h_tc_devirt_ok_p(callee, caller_caps))
                     else None
                 )
                 if (xa_air_term_attrs(term) is None)
@@ -3560,23 +3593,24 @@ def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_rets, cand_map, used_nam
             return [new_blk, nused, ncnt]
 
 # Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function.
-def xa_air_opt_h_tc_devirt_fn_loop(blocks, i, n, caller_name, caller_rets, cand_map, used_names, cnt, acc, chg):
+def xa_air_opt_h_tc_devirt_fn_loop(blocks, i, n, caller_name, caller_caps, caller_rets, cand_map, used_names, cnt, acc, chg):
     if (i >= n):
         return [xa_air_list_to_vec(reverse(acc)), chg]
     else:
         blk = al_vec_ref(blocks, i)
-        dr = xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_rets, cand_map, used_names, cnt)
+        dr = xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_caps, caller_rets, cand_map, used_names, cnt)
         nb = nth(0, dr)
         nused = nth(1, dr)
         ncnt = nth(2, dr)
-        return xa_air_opt_h_tc_devirt_fn_loop(blocks, al_wrap((i + 1)), n, caller_name, caller_rets, cand_map, nused, ncnt, cons(nb, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nb, blk)))))
+        return xa_air_opt_h_tc_devirt_fn_loop(blocks, al_wrap((i + 1)), n, caller_name, caller_caps, caller_rets, cand_map, nused, ncnt, cons(nb, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nb, blk)))))
 
 # Apply the tailcall-to-call+ret devirtualization across one caller's blocks and rebuild metadata if changed.
 def xa_air_opt_h_tc_devirt_fn(fn, cand_map):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
+    cc = (lambda c: (c if numberp(c) else 0))(xa_air_fn_caps(fn))
     used = (lambda v: (v if mapp(v) else {}))(xa_air_fn_valtbl(fn))
-    dr = xa_air_opt_h_tc_devirt_fn_loop(blocks, 0, nb, xa_air_fn_name(fn), xa_air_fn_rets(fn), cand_map, used, 0, None, None)
+    dr = xa_air_opt_h_tc_devirt_fn_loop(blocks, 0, nb, xa_air_fn_name(fn), cc, xa_air_fn_rets(fn), cand_map, used, 0, None, None)
     if (nth(1, dr) is None):
         return fn
     else:

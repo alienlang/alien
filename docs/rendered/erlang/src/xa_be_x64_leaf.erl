@@ -501,7 +501,7 @@ xa_be_x64_leaf_mins_ok_p(Ins, Lm) ->
                         end;
                         false -> case al_truthy(xa_be_x64_leaf_in_p(
                             Op,
-                            [4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 141]
+                            [4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 207, 141]
                         )) of
                             true -> xa_be_x64_leaf_reg_ok_p(al_nth(1, Ins));
                             false -> case (Op =:= 148) of
@@ -692,6 +692,7 @@ xa_be_x64_leaf_flags_dead_p(Xs, Live, Tails, Seen) ->
                                     137,
                                     183,
                                     138,
+                                    207,
                                     139,
                                     141,
                                     145,
@@ -730,7 +731,7 @@ xa_be_x64_leaf_reads_reg_p(Ins, R) ->
                         true -> xa_be_x64_leaf_in_p(R, al_cdr(al_cdr(Ins)));
                         false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [57, 58, 67])) of
                             true -> ((al_nth(1, Ins) =:= R) orelse (R =:= 1));
-                            false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 141])) of
+                            false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141])) of
                                 true -> (al_nth(1, Ins) =:= R);
                                 false -> xa_be_x64_leaf_in_p(R, al_cdr(Ins))
                             end

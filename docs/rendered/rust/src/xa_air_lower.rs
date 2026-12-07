@@ -3122,6 +3122,18 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![2, 2, "rt_ffi_read_f64", "ffi"]
     } else if (hn == "ffi-write-f64") {
         vec![3, 3, "rt_ffi_write_f64", "ffi"]
+    } else if (hn == "ffi-read-f32") {
+        vec![2, 2, "rt_ffi_read_f32", "ffi"]
+    } else if (hn == "ffi-write-f32") {
+        vec![3, 3, "rt_ffi_write_f32", "ffi"]
+    } else if (hn == "ffi-read-u32-be") {
+        vec![2, 2, "rt_ffi_read_u32_be", "ffi"]
+    } else if (hn == "ffi-write-u32-be") {
+        vec![3, 3, "rt_ffi_write_u32_be", "ffi"]
+    } else if (hn == "ffi-read-u64-be") {
+        vec![2, 2, "rt_ffi_read_u64_be", "ffi"]
+    } else if (hn == "ffi-write-u64-be") {
+        vec![3, 3, "rt_ffi_write_u64_be", "ffi"]
     } else if (hn == "ffi-alloc-buf") {
         vec![1, 1, "rt_ffi_alloc_buf", "ffi"]
     } else if (hn == "ffi-free-buf") {

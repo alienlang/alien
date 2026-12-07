@@ -1619,36 +1619,58 @@
      (cons 'zero 31))
     (t (cons 'imm nil))))
 
-;; Emit an unrolled 16B (`ldp`/`stp`), 8B, 4B, 2B, 1B copy sequence for constant `l.memcpy` lengths <= 64 bytes.
+;; Emit a load-all-before-store copy for constant `l.memcpy` <= 32B (using only x0..x3/x16/x17 already clobbered by
+;; `l.memcpy` for cross-target overlap consistency), and unrolled 16B/8B/4B/2B/1B chunks for 33..64B.
 (def xa-be-a64-emit-memcpy-unroll (off rem st)
   (cond
     ((fx<= rem 0) st)
-    ((fx>= rem 16)
+    ((fx= rem 1) (->> st (xa-be-a64-emit (list 'ldr-b 16 1 off)) (xa-be-a64-emit (list 'str-b 16 0 off))))
+    ((fx= rem 2) (->> st (xa-be-a64-emit (list 'ldur-h 16 1 off)) (xa-be-a64-emit (list 'stur-h 16 0 off))))
+    ((fx= rem 3)
+     (->> st (xa-be-a64-emit (list 'ldur-h 16 1 off)) (xa-be-a64-emit (list 'ldur-b 17 1 (fx+ off 2)))
+       (xa-be-a64-emit (list 'stur-h 16 0 off)) (xa-be-a64-emit (list 'stur-b 17 0 (fx+ off 2)))))
+    ((fx= rem 4) (->> st (xa-be-a64-emit (list 'ldur-w 16 1 off)) (xa-be-a64-emit (list 'stur-w 16 0 off))))
+    ((fx<= rem 7)
+     (let ((t4 (fx+ off (fx- rem 4))))
+       (->> st (xa-be-a64-emit (list 'ldur-w 16 1 off)) (xa-be-a64-emit (list 'ldur-w 17 1 t4))
+         (xa-be-a64-emit (list 'stur-w 16 0 off)) (xa-be-a64-emit (list 'stur-w 17 0 t4)))))
+    ((fx= rem 8) (->> st (xa-be-a64-emit (list 'ldr-x 16 1 off)) (xa-be-a64-emit (list 'str-x 16 0 off))))
+    ((fx<= rem 15)
+     (let ((t8 (fx+ off (fx- rem 8))))
+       (->> st (xa-be-a64-emit (list 'ldur-x 16 1 off)) (xa-be-a64-emit (list 'ldur-x 17 1 t8))
+         (xa-be-a64-emit (list 'stur-x 16 0 off)) (xa-be-a64-emit (list 'stur-x 17 0 t8)))))
+    ((fx= rem 16)
+     (let ((q (/ off 8)))
+       (->> st (xa-be-a64-emit (list 'ldp-off 16 17 1 q)) (xa-be-a64-emit (list 'stp-off 16 17 0 q)))))
+    ((fx<= rem 24)
+     (let ((q (/ off 8)) (t8 (fx+ off (fx- rem 8))))
+       (->> st
+         (xa-be-a64-emit (list 'ldp-off 16 17 1 q))
+         (xa-be-a64-emit (if (fx= rem 24) (list 'ldr-x 2 1 t8) (list 'ldur-x 2 1 t8)))
+         (xa-be-a64-emit (list 'stp-off 16 17 0 q))
+         (xa-be-a64-emit (if (fx= rem 24) (list 'str-x 2 0 t8) (list 'stur-x 2 0 t8))))))
+    ((fx= rem 32)
+     (let ((q (/ off 8)))
+       (->> st
+         (xa-be-a64-emit (list 'ldp-off 16 17 1 q))
+         (xa-be-a64-emit (list 'ldp-off 2 3 1 (fx+ q 2)))
+         (xa-be-a64-emit (list 'stp-off 16 17 0 q))
+         (xa-be-a64-emit (list 'stp-off 2 3 0 (fx+ q 2))))))
+    ((fx<= rem 31)
+     (let ((q (/ off 8)) (t8 (fx+ off (fx- rem 8))))
+       (->> st
+         (xa-be-a64-emit (list 'ldp-off 16 17 1 q))
+         (xa-be-a64-emit (list 'ldr-x 2 1 (fx+ off 16)))
+         (xa-be-a64-emit (list 'ldur-x 3 1 t8))
+         (xa-be-a64-emit (list 'stp-off 16 17 0 q))
+         (xa-be-a64-emit (list 'str-x 2 0 (fx+ off 16)))
+         (xa-be-a64-emit (list 'stur-x 3 0 t8)))))
+    (t
      (let ((q (/ off 8)))
        (->> st
          (xa-be-a64-emit (list 'ldp-off 16 17 1 q))
          (xa-be-a64-emit (list 'stp-off 16 17 0 q))
-         (xa-be-a64-emit-memcpy-unroll (fx+ off 16) (fx- rem 16)))))
-    ((fx>= rem 8)
-     (->> st
-       (xa-be-a64-emit (list 'ldr-x 16 1 off))
-       (xa-be-a64-emit (list 'str-x 16 0 off))
-       (xa-be-a64-emit-memcpy-unroll (fx+ off 8) (fx- rem 8))))
-    ((fx>= rem 4)
-     (->> st
-       (xa-be-a64-emit (list 'ldr-w 16 1 off))
-       (xa-be-a64-emit (list 'str-w 16 0 off))
-       (xa-be-a64-emit-memcpy-unroll (fx+ off 4) (fx- rem 4))))
-    ((fx>= rem 2)
-     (->> st
-       (xa-be-a64-emit (list 'ldr-h 16 1 off))
-       (xa-be-a64-emit (list 'str-h 16 0 off))
-       (xa-be-a64-emit-memcpy-unroll (fx+ off 2) (fx- rem 2))))
-    (t
-     (->> st
-       (xa-be-a64-emit (list 'ldr-b 16 1 off))
-       (xa-be-a64-emit (list 'str-b 16 0 off))
-       (xa-be-a64-emit-memcpy-unroll (fx+ off 1) (fx- rem 1))))))
+         (xa-be-a64-emit-memcpy-unroll (fx+ off 16) (fx- rem 16)))))))
 
 ;; Fold an immediate integer truncation to Alien's canonical signed sub-64-bit / b1 representation.
 (def xa-be-a64-fold-trunc-imm (v wty)
