@@ -283466,14 +283466,31 @@ mF U2 ^ !mF0 xA8w
          (xa-parse-uint-until s (fx+ i 1) n end-ch (fx+ (fx* acc 10) (fx- c 48)) t))
         (t nil)))))
 
-;; Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>xclo_lam_f<fid>_*`), or `nil`.
+;; Advance `i` past contiguous ASCII decimal digits in `s` up to `n`.
+(def xa-skip-digits (s i n)
+  (if (and (fx< i n) (let ((c (char-code-at s i))) (and (fx>= c 48) (fx<= c 57))))
+    (xa-skip-digits s (fx+ i 1) n)
+    i))
+
+;; Skip an optional parallel-chunk prefix `_c<digits>_` starting at `pos` in `lbl`, returning the index after it.
+(def xa-skip-chunk-pfx (lbl pos n)
+  (if (and (fx>= (fx- n pos) 4) (string-eq-at lbl pos "_c"))
+    (let ((p (xa-skip-digits lbl (fx+ pos 2) n)))
+      (if (and (fx> p (fx+ pos 2)) (fx< p n) (fx= (char-code-at lbl p) 95))
+        (fx+ p 1)
+        pos))
+    pos))
+
+;; Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>[_c<k>_]xclo_lam_f<fid>_*`), or `nil`.
 (def xa-parse-lam-btbl-fid (lbl objpfx)
   (let ((pl (len objpfx))
         (n (len lbl)))
     (if (and (fx>= n (fx+ pl 12))
-             (or (fx= pl 0) (string-eq-at lbl 0 objpfx))
-             (string-eq-at lbl pl "xclo_lam_f"))
-      (xa-parse-uint-until lbl (fx+ pl 10) n 95 0 nil)
+             (or (fx= pl 0) (string-eq-at lbl 0 objpfx)))
+      (let ((p (xa-skip-chunk-pfx lbl pl n)))
+        (if (and (fx>= (fx- n p) 12) (string-eq-at lbl p "xclo_lam_f"))
+          (xa-parse-uint-until lbl (fx+ p 10) n 95 0 nil)
+          nil))
       nil)))
 
 ;; Emit `BTBL` entries mapping lifted-lambda closure labels to their owning function's name symbol,
