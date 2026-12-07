@@ -1727,7 +1727,8 @@ xa_air_rt_standalone_jit_alts() ->
 xa_air_rt_compact_nopar_alts() ->
     [
         ["rt_sb_unlock_locks" | "rt_sb_unlock_locks_nopar"],
-        ["rt_lib_stop_threads" | "rt_lib_stop_threads_nopar"]
+        ["rt_lib_stop_threads" | "rt_lib_stop_threads_nopar"],
+        ["rt_lib_actor_detach" | "rt_lib_actor_detach_nopar"]
     ].
 
 %% Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
