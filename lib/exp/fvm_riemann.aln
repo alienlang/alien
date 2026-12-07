@@ -281,14 +281,28 @@
   (def fvm-riemann-exact ((dl f64) (ul f64) (pl f64) (dr f64) (ur f64) (pr f64) (g f64)) -> (r/Result FvmStar str)
     (let ((s (riemann-exact-k dl ul pl dr ur pr g))) s))
 
+  ;; log(1 + x) to a few ulps (Kahan): the quotient corrects the rounding of 1 + x; -inf for x = -1.
+  (def- log1p ((x f64)) -> f64
+    (let ((u (f64+ 1.0 x))) (if (f64= u 1.0) x (f64/ (f64* (m/log u) x) (f64- u 1.0)))))
+
+  ;; Fan power z^k with z - 1 = gm (w - 1) / (g + 1) formed exactly up to w; pow(z, k) would multiply the
+  ;; rounding of z by k = 2/(g-1) or more, losing about eight digits at g = 1.00000001.
+  (def- fan-power ((t0 f64) (k f64)) -> f64
+    (if (f64> t0 -1.0) (m/exp (f64* k (log1p t0))) 0.0))
+
   ;; Similarity solution within a left fan; sign mirrors normal velocity for the right fan.
+  ;; Below g = 1 + 1/32 the exponents exceed 64 and the log1p form keeps density and pressure accurate.
   (def- fan ((q Side) (ray f64) (g f64) (sgn f64)) -> FvmSample
     (let* ((u (f64* sgn (side-u q))) (c (side-c q)) (gm (f64- g 1.0))
            (a (f64/ 2.0 (f64+ g 1.0)))
-           (v (f64* a (f64+ c (f64+ (f64* (f64* 0.5 gm) u) ray))))
-           (z (max-m 0.0 (f64* a (f64+ 1.0 (f64* (f64* 0.5 gm) (f64/ (f64- u ray) c)))))))
-      (make-fvmsample (f64* (side-d q) (m/pow z (f64/ 2.0 gm))) (f64* sgn v)
-        (f64* (side-p q) (m/pow z (f64/ (f64* 2.0 g) gm))))))
+           (v (f64* a (f64+ c (f64+ (f64* (f64* 0.5 gm) u) ray)))))
+      (if (f64< gm 0.03125)
+        (let ((t0 (f64/ (f64* gm (f64- (f64/ (f64- u ray) c) 1.0)) (f64+ g 1.0))))
+          (make-fvmsample (f64* (side-d q) (fan-power t0 (f64/ 2.0 gm))) (f64* sgn v)
+            (f64* (side-p q) (fan-power t0 (f64/ (f64* 2.0 g) gm)))))
+        (let ((z (max-m 0.0 (f64* a (f64+ 1.0 (f64* (f64* 0.5 gm) (f64/ (f64- u ray) c)))))))
+          (make-fvmsample (f64* (side-d q) (m/pow z (f64/ 2.0 gm))) (f64* sgn v)
+            (f64* (side-p q) (m/pow z (f64/ (f64* 2.0 g) gm))))))))
 
   ;; Sample the initial state on the far side of a shock or rarefaction head.
   (def- initial ((q Side)) -> FvmSample (make-fvmsample (side-d q) (side-u q) (side-p q)))
