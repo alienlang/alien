@@ -535,10 +535,11 @@ def acr_quic__quic_unprotect(pkt: str, h: AcrQuic__QHdr, k: AcrQuic__QKeys, larg
     else:
         return acr_quic__make_qpacket(head(r), head(tail(r)), tail(tail(r)))
 
-# Header protection removal and AEAD authentication leaving the reserved bits to the caller.
+# Header protection removal and AEAD authentication under negotiated suite cs, leaving reserved bits to the caller.
 # local
-def acr_quic__unprotect_any(pkt: str, h: AcrQuic__QHdr, k: AcrQuic__QKeys, largest: int) -> AcrQuic__QPacket | None:
-    r = qc.unprotect_raw_any(
+def acr_quic__unprotect_any(cs: int, pkt: str, h: AcrQuic__QHdr, k: AcrQuic__QKeys, largest: int) -> AcrQuic__QPacket | None:
+    r = qc.unprotect_raw_any_for(
+        cs,
         pkt,
         acr_quic__qhdr_pnoff(h),
         acr_quic__qhdr_end(h),
@@ -1929,7 +1930,7 @@ def acr_quic__on_packet(c: AcrQuic__QConn, pkt: str, h: AcrQuic__QHdr, now: int)
         elif (al_num_eq(i, 2) and al_truthy(acr_quic__keys_ok(acr_quic__qspace_rx(sp)))):
             return acr_quic__on_1rtt_packet(c, pkt, h, now)
         elif al_truthy(acr_quic__keys_ok(acr_quic__qspace_rx(sp))):
-            up = acr_quic__unprotect_any(pkt, h, acr_quic__qspace_rx(sp), acr_quic__qspace_largest_rx(sp))
+            up = acr_quic__unprotect_any(qhs_cipher(acr_quic__qconn_hs(c)), pkt, h, acr_quic__qspace_rx(sp), acr_quic__qspace_largest_rx(sp))
             if (up is None):
                 return c
             else:
@@ -3666,7 +3667,7 @@ def acr_quic__quic_listener_close(l: AcrQuic__QuicListener) -> bool:
     send(acr_quic__quiclistener_pid(l), AcrQuic__QStop(self(), tag))
     return acr_quic__quic_await(tag, 60000, AcrQuic__QRBool(tg, ok), ok, None)
 
-# Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
+# Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301, 0x1302 or 0x1303) OR qc/kex-* bits.
 # !caps: (!io !actors !fs-ro)
 def acr_quic__quic_connect_cipher(host: str, port: int, cfg: AcrQuic__QuicConfig, tmo: int, cipher_pref: int) -> AcrQuic__QuicConn | None:
     ip = ("127.0.0.1" if al_equal(host, "localhost") else host)

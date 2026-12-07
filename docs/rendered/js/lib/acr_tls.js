@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 178 fns, 3 structs | 70 effectful]
+// [Alien pure view (js) | 179 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -68,7 +68,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -120,13 +120,13 @@ function acr_tls__random32() {
 }
 
 /**
- * Independent handshake secrets expanded with HKDF from one OS CSPRNG random32 seed:
- * an ephemeral X25519 key, a hello random, and 64 bytes of ML-KEM randomness.
+ * Independent handshake secrets expanded with HKDF from one seed (a fresh OS CSPRNG random32 unless eseed is a
+ * 32-byte single-use acr_tls_vault seed): an ephemeral X25519 key, a hello random, 64 bytes of ML-KEM randomness.
  */
 // local
-/** @caps !fs-ro @returns {[string, string, string]} */
-function acr_tls__tlsRandSet() {
-  const seed = acr_tls__random32();
+/** @param {string} eseed @caps !fs-ro @returns {[string, string, string]} */
+function acr_tls__tlsRandSet(eseed) {
+  const seed = ((al_len(eseed) === 32n) ? eseed : acr_tls__random32());
   return [
     hkdfExpandLabelImpl(seed, "alien key share", "", 32n),
     hkdfExpandLabelImpl(seed, "alien hello random", "", 32n),
@@ -1568,8 +1568,8 @@ function acr_tls__tlsClientShared(group, priv, kseed, share) {
  * Fails closed before connecting unless tls-client-trust-ok holds.
  */
 // local
-/** @param {string} host @param {bigint} port @param {Tlsclientcfg} cfg @param {bigint} timeoutMs @param {(Tlsclientticket | null)} tkt @param {string} scope @param {bigint} baseSec @param {bigint} baseNs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
-function acr_tls__tlsConnectPskImpl(host, port, cfg, timeoutMs, tkt, scope, baseSec, baseNs) {
+/** @param {string} host @param {bigint} port @param {Tlsclientcfg} cfg @param {bigint} timeoutMs @param {(Tlsclientticket | null)} tkt @param {string} scope @param {bigint} baseSec @param {bigint} baseNs @param {string} eseed @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsConnectPskImpl(host, port, cfg, timeoutMs, tkt, scope, baseSec, baseNs, eseed) {
   if ((!al_truthy(tlsClientTrustOk(cfg)))) {
     return null;
   } else {
@@ -1578,7 +1578,7 @@ function acr_tls__tlsConnectPskImpl(host, port, cfg, timeoutMs, tkt, scope, base
     if ((fd === null)) {
       return null;
     } else {
-      const rnd = acr_tls__tlsRandSet();
+      const rnd = acr_tls__tlsRandSet(eseed);
       const priv = al_at(rnd, 0n);
       const kseed = al_at(rnd, 2n);
       const shares = acr_tls__tlsClientShares(tlsclientcfgGroups(cfg), priv, kseed, null);
@@ -1649,7 +1649,7 @@ function acr_tls__tlsConnectPskImpl(host, port, cfg, timeoutMs, tkt, scope, base
 // local
 /** @param {string} host @param {bigint} port @param {Tlsclientcfg} cfg @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__tlsConnectImpl(host, port, cfg, timeoutMs) {
-  return acr_tls__tlsConnectPskImpl(host, port, cfg, timeoutMs, null, "", 0n, 0n);
+  return acr_tls__tlsConnectPskImpl(host, port, cfg, timeoutMs, null, "", 0n, 0n, "");
 }
 
 /**
@@ -1706,7 +1706,8 @@ function acr_tls__acrTlsConnectCa(host, port, sni, caPemOrPath) {
  * and match the RFC 6125 identity sni, or host when sni is ""), 'pin (32-byte Ed25519 key), 'alpn
  * ("h2,http/1.1"), 'cipher-pref ("aes128gcm", "aes256gcm" or "chacha20"), 'groups ("x25519mlkem768,x25519"
  * default, sending both shares; "x25519" or "x25519mlkem768" alone), 'timeout-ms, the client identity options of tls-client-identity, and
- * 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set).
+ * 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set), and
+ * 'ephemeral-seed (32 bytes, single use: the key-share / hello-random / ML-KEM seed, see acr-tls-connect-vault).
  * Without 'ca-pem, 'pin or that opt-in, and for any invalid option, it returns nil before connecting.
  */
 /** @param {string} host @param {bigint} port @param {string} sni @param {ReadonlyMap<string, string>} opts @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
@@ -1727,6 +1728,7 @@ function acr_tls__acrTlsConnectOpts(host, port, sni, opts) {
     (timeout < 0n) ||
     (!(al_truthy(tlsAlpnCsvOk(alpnS, 0n)))) ||
     (!(al_equal(pin, "") || (al_len(pin) === 32n))) ||
+    (!(al_truthy(member(al_len(al_map_get_or(opts, sym("ephemeral-seed"), "")), [0n, 32n])))) ||
     (!(al_truthy(insecure) || al_equal(verifyOpt, "false"))) ||
     (al_equal(caArg, "") && al_equal(pin, "") && (!al_truthy(insecure))) ||
     ((!(al_equal(caArg, ""))) && (!al_truthy(httpsWireAtomP(idName)))))) {
@@ -1759,7 +1761,7 @@ function acr_tls__acrTlsConnectOpts(host, port, sni, opts) {
         ? tlsPskDecodeClientTicket(al_sub(tktRaw, 32n, al_len(tktRaw)), baseSec)
         : null
     );
-    return acr_tls__tlsConnectPskImpl(host, port, cfg, timeout, tkt, scope, baseSec, baseNs);
+    return acr_tls__tlsConnectPskImpl(host, port, cfg, timeout, tkt, scope, baseSec, baseNs, al_map_get_or(opts, sym("ephemeral-seed"), ""));
   }
 }
 
@@ -2485,7 +2487,7 @@ function acr_tls__tlsServerAuthTranscript(cfg, tr, cipher, alpn, resumed) {
 // local
 /** @param {bigint} fd @param {AcrTls__TLSServerCfg} cfg @param {bigint} deadline @param {string} hrrPfx @param {string} ch @param {Tlshello} hello @param {bigint} cipher @param {boolean} ccsSent @param {[bigint, string]} kx @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__tlsServerHello(fd, cfg, deadline, hrrPfx, ch, hello, cipher, ccsSent, kx) {
-  const rnd = acr_tls__tlsRandSet();
+  const rnd = acr_tls__tlsRandSet("");
   const ks = acr_tls__tlsServerKex(kx, al_at(rnd, 0n), al_at(rnd, 2n));
   const sid = al_at(hello, 1n);
   if ((ks === null)) {
@@ -3475,6 +3477,12 @@ function acr_tls__tlsScrubbedP(c) {
       al_equal((acr_tls__tlsconnectionCKey(c) + acr_tls__tlsconnectionCIv(c) + acr_tls__tlsconnectionSKey(c) + acr_tls__tlsconnectionSIv(c) + acr_tls__tlsconnectionCSecret(c) + acr_tls__tlsconnectionSSecret(c) + acr_tls__tlsconnmetaResSecret(m) + acr_tls__tlsconnmetaTicket(m) + acr_tls__tlsconnmetaRbuf(m)), "")
     )
   );
+}
+
+/** Live client and server application traffic secrets and resumption secret, concatenated (for SecretBuf vaults). */
+/** @param {AcrTls__TLSConnection} conn @returns {string} */
+function acr_tls__acrTlsSessionSecrets(conn) {
+  return (acr_tls__tlsconnectionCSecret(conn) + acr_tls__tlsconnectionSSecret(conn) + acr_tls__tlsconnmetaResSecret(acr_tls__tlsconnectionMeta(conn)));
 }
 
 /** acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept). */

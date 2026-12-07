@@ -215,16 +215,19 @@ ku_init(Cipher, TxSec, RxSec) ->
 %% is still awaiting peer confirmation and at least one packet from the current phase was acknowledged.
 % -spec ku_can_initiate(qkeyup(), integer()) -> boolean().
 ku_can_initiate(Ku, LargestAcked) ->
-    ((al_len(qkeyup_tx_sec(Ku)) =:= 32) andalso
-        (qkeyup_tx_phase(Ku) =:= qkeyup_rx_phase(Ku)) andalso
-        (qkeyup_first_tx_pn(Ku) >= 0) andalso
-        (LargestAcked >= qkeyup_first_tx_pn(Ku))).
+    case al_truthy(acr_quic_crypto:quic_secret_len_ok(qkeyup_tx_sec(Ku))) of
+        true ->
+            ((qkeyup_tx_phase(Ku) =:= qkeyup_rx_phase(Ku)) andalso
+                (qkeyup_first_tx_pn(Ku) >= 0) andalso
+                (LargestAcked >= qkeyup_first_tx_pn(Ku)));
+        false -> nil
+    end.
 
-%% Derive (key . iv) for a rotated 1-RTT application secret (the header protection key never changes).
+%% Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
+%% TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
 % -spec ku_derive_key_iv(integer(), string()) -> {string(), string()}.
 ku_derive_key_iv(Cipher, Sec) ->
-    N = acr_quic_crypto:quic_key_len(Cipher),
-    al_cons(acr_tls:hkdf_expand_label(Sec, "quic key", "", N), acr_tls:hkdf_expand_label(Sec, "quic iv", "", 12)).
+    al_cons(acr_quic_crypto:quic_hkdf_label(Sec, "quic key", acr_quic_crypto:quic_key_len(Cipher)), acr_quic_crypto:quic_hkdf_label(Sec, "quic iv", 12)).
 
 %% Advance local 1-RTT write keys to the next key phase, returning (updated-ku . (new-key . new-iv)).
 % -spec ku_rotate_tx(qkeyup(), integer(), integer()) -> {qkeyup(), {string(), string()}}.
@@ -309,7 +312,7 @@ ku_unprotect_1rtt(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest) ->
                             end;
                         false -> ku_fail(Ku)
                     end;
-                    false -> case (not (al_len(qkeyup_rx_sec(Ku)) =:= 32)) of
+                    false -> case (not al_truthy(acr_quic_crypto:quic_secret_len_ok(qkeyup_rx_sec(Ku)))) of
                         true -> ku_fail(Ku);
                         false -> Ns = acr_quic_crypto:quic_next_app_secret(qkeyup_rx_sec(Ku)),
                         Kv = ku_derive_key_iv(Cipher, Ns),
@@ -393,7 +396,7 @@ hs_cli_sh(Hs, Fl, Body, Raw) ->
                 true -> hs_err(303, "degenerate key share", Hs, Fl);
                 false ->
                     Tr = (acr_quic_wire:qhs_transcript(Hs) ++ Raw),
-                    Sec = acr_quic_wire:hs_secrets(Shared, sha256(Tr)),
+                    Sec = acr_quic_wire:hs_secrets(Shared, acr_tls_crypto:tls_th(Cipher, Tr)),
                     Hs2 = acr_quic_wire:qhs_with_cipher(
                         acr_quic_wire:qhs_with_step(
                             acr_quic_wire:qhs_with_s_hs(
@@ -440,12 +443,16 @@ hs_cli_ee(Hs, Fl, Alpn, Dcid, Odcid, Body, Raw) ->
             end
     end.
 
-%% Client: Certificate (X.509 DER Ed25519) -> extract public key and verify pin.
+%% Client: Certificate (X.509 DER Ed25519 or ML-DSA-44/65/87) -> extract the leaf public key and verify the pin.
 % local
 % -spec hs_cli_cert(acr_quic_wire:qhs(), acr_quic_wire:qflow(), string(), string(), string()) -> hsstepres().
 hs_cli_cert(Hs, Fl, Pin, Body, Raw) ->
-    Pub = acr_quic_crypto:tls_parse_cert(Body),
-    case ((Pub =:= nil orelse Pub =:= []) orelse (not (al_len(Pub) =:= 32))) of
+    Ck = acr_quic_crypto:tls_parse_cert_key(Body),
+    Pub = case (Ck =:= nil orelse Ck =:= []) of
+        true -> "";
+        false -> al_cdr(Ck)
+    end,
+    case (al_len(Pub) =:= 0) of
         true -> hs_err(298, "bad certificate", Hs, Fl);
         false -> case ((al_len(Pin) > 0) andalso (not (Pin =:= Pub))) of
             true -> hs_err(298, "server key does not match pin", Hs, Fl);
@@ -462,16 +469,14 @@ hs_cli_cert(Hs, Fl, Pin, Body, Raw) ->
         end
     end.
 
-%% Client: CertificateVerify -> Ed25519 proof of possession over the transcript.
+%% Client: CertificateVerify -> Ed25519 or ML-DSA proof of possession over the suite's transcript hash.
 % local
 % -spec hs_cli_cv(acr_quic_wire:qhs(), acr_quic_wire:qflow(), string(), string()) -> hsstepres().
 hs_cli_cv(Hs, Fl, Body, Raw) ->
-    Th = sha256(acr_quic_wire:qhs_transcript(Hs)),
+    Th = acr_tls_crypto:tls_th(acr_quic_wire:qhs_cipher(Hs), acr_quic_wire:qhs_transcript(Hs)),
     Cv = acr_quic_crypto:tls_parse_cv(Body),
     case ((Cv =:= nil orelse Cv =:= []) orelse
-        (not (al_car(Cv) =:= 2055)) orelse
-        (not (al_len(al_cdr(Cv)) =:= 64)) orelse
-        (not al_truthy(acr_tls:ed25519_verify(acr_quic_wire:qhs_peer_key(Hs), acr_quic_wire:cv_content(Th), al_cdr(Cv))))) of
+        (not al_truthy(acr_quic_crypto:quic_cv_verify(acr_quic_wire:qhs_peer_key(Hs), al_car(Cv), al_cdr(Cv), Th)))) of
         true -> hs_err(307, "CertificateVerify failed", Hs, Fl);
         false ->
             hs_ok(
@@ -487,12 +492,15 @@ hs_cli_cv(Hs, Fl, Body, Raw) ->
 % local
 % -spec hs_cli_fin(acr_quic_wire:qhs(), acr_quic_wire:qflow(), string(), string()) -> hsstepres().
 hs_cli_fin(Hs, Fl, Body, Raw) ->
-    Expect = acr_quic_wire:finished_mac(acr_quic_wire:qhs_s_hs(Hs), sha256(acr_quic_wire:qhs_transcript(Hs))),
+    Expect = acr_quic_wire:finished_mac(
+        acr_quic_wire:qhs_s_hs(Hs),
+        acr_tls_crypto:tls_th(acr_quic_wire:qhs_cipher(Hs), acr_quic_wire:qhs_transcript(Hs))
+    ),
     case (not al_truthy(acr_quic_wire:ct_eq(Body, Expect))) of
         true -> hs_err(307, "server Finished mismatch", Hs, Fl);
         false ->
             Tr = (acr_quic_wire:qhs_transcript(Hs) ++ Raw),
-            Th = sha256(Tr),
+            Th = acr_tls_crypto:tls_th(acr_quic_wire:qhs_cipher(Hs), Tr),
             Aps = acr_quic_wire:ap_secrets(acr_quic_wire:qhs_hs_secret(Hs), Th),
             Cfin = acr_quic_wire:hs_wrap(20, acr_quic_wire:finished_mac(acr_quic_wire:qhs_c_hs(Hs), Th)),
             Hs2 = acr_quic_wire:qhs_with_step(acr_quic_wire:qhs_with_transcript(Hs, Tr), 5),
@@ -513,54 +521,65 @@ hs_srv_ch(Hs, Fl, Alpn, Seed, Pub, Dcid, Odcid, LocalTp, Body, Raw) ->
                 true -> hs_err(8, "malformed transport parameters", Hs, Fl);
                 false -> case (al_len(al_cdr(Kx)) =:= 0) of
                     true -> hs_err(303, "degenerate key share", Hs, Fl);
-                    false -> Fl2 = acr_quic_wire:peer_tp_flow(Tpm, Fl, nil, Dcid, Odcid),
-                    case (Fl2 =:= nil orelse Fl2 =:= []) of
-                        true -> hs_err(8, "transport parameter error", Hs, Fl);
-                        false ->
-                            Cipher = acr_quic_crypto:tlschparsed_cipher(Ch),
-                            Sh = acr_quic_crypto:tls_build_sh(
-                                acr_quic_wire:qhs_random(Hs),
-                                acr_quic_crypto:tlschparsed_session_id(Ch),
-                                Cipher,
-                                al_car(Kx)
-                            ),
-                            Tr1 = (Raw ++ Sh),
-                            Sec = acr_quic_wire:hs_secrets(al_cdr(Kx), sha256(Tr1)),
-                            Ee = acr_quic_crypto:tls_build_ee(acr_quic_crypto:tlschparsed_alpn(Ch), LocalTp),
-                            Cert = acr_quic_crypto:tls_build_cert(acr_quic_crypto:quic_ed25519_cert(Seed, Pub)),
-                            Tr2 = (Tr1 ++ Ee ++ Cert),
-                            Cv = acr_quic_crypto:tls_build_cv(acr_tls:ed25519_sign(Seed, acr_quic_wire:cv_content(sha256(Tr2)))),
-                            Tr3 = (Tr2 ++ Cv),
-                            Sfin = acr_quic_wire:hs_wrap(20, acr_quic_wire:finished_mac(al_nth(2, Sec), sha256(Tr3))),
-                            Tr4 = (Tr3 ++ Sfin),
-                            Aps = acr_quic_wire:ap_secrets(al_nth(0, Sec), sha256(Tr4)),
-                            Hs2 = acr_quic_wire:qhs_with_cipher(
-                                acr_quic_wire:qhs_with_step(
-                                    acr_quic_wire:qhs_with_s_hs(
-                                        acr_quic_wire:qhs_with_c_hs(
-                                            acr_quic_wire:qhs_with_hs_secret(acr_quic_wire:qhs_with_transcript(Hs, Tr4), al_nth(0, Sec)),
-                                            al_nth(1, Sec)
-                                        ),
-                                        al_nth(2, Sec)
-                                    ),
-                                    11
+                    false -> case (not al_truthy(acr_quic_crypto:tls_ch_sig_offered(Body, acr_quic_crypto:quic_server_scheme(Seed, Pub)))) of
+                        true -> hs_err(296, "no common signature algorithm", Hs, Fl);
+                        false -> Fl2 = acr_quic_wire:peer_tp_flow(Tpm, Fl, nil, Dcid, Odcid),
+                        case (Fl2 =:= nil orelse Fl2 =:= []) of
+                            true -> hs_err(8, "transport parameter error", Hs, Fl);
+                            false ->
+                                Cipher = acr_quic_crypto:tlschparsed_cipher(Ch),
+                                Sh = acr_quic_crypto:tls_build_sh(
+                                    acr_quic_wire:qhs_random(Hs),
+                                    acr_quic_crypto:tlschparsed_session_id(Ch),
+                                    Cipher,
+                                    al_car(Kx)
                                 ),
-                                Cipher
-                            ),
-                            make_hsstepres(
-                                -1,
-                                "",
-                                Hs2,
-                                Fl2,
-                                Sh,
-                                (Ee ++ Cert ++ Cv ++ Sfin),
-                                al_nth(2, Sec),
-                                al_nth(1, Sec),
-                                al_cdr(Aps),
-                                al_car(Aps),
-                                nil,
-                                0
-                            )
+                                Tr1 = (Raw ++ Sh),
+                                Sec = acr_quic_wire:hs_secrets(al_cdr(Kx), acr_tls_crypto:tls_th(Cipher, Tr1)),
+                                Ee = acr_quic_crypto:tls_build_ee(acr_quic_crypto:tlschparsed_alpn(Ch), LocalTp),
+                                Cert = acr_quic_crypto:tls_build_cert(acr_quic_crypto:quic_server_cert(Seed, Pub)),
+                                Tr2 = (Tr1 ++ Ee ++ Cert),
+                                Cv = acr_quic_crypto:quic_server_cv(
+                                    Seed,
+                                    Pub,
+                                    acr_tls_crypto:tls_th(Cipher, Tr2),
+                                    acr_tls:hkdf_expand_label(acr_quic_wire:qhs_priv(Hs), "quic mldsa rnd", "", 32)
+                                ),
+                                Tr3 = (Tr2 ++ Cv),
+                                Sfin = acr_quic_wire:hs_wrap(
+                                    20,
+                                    acr_quic_wire:finished_mac(al_nth(2, Sec), acr_tls_crypto:tls_th(Cipher, Tr3))
+                                ),
+                                Tr4 = (Tr3 ++ Sfin),
+                                Aps = acr_quic_wire:ap_secrets(al_nth(0, Sec), acr_tls_crypto:tls_th(Cipher, Tr4)),
+                                Hs2 = acr_quic_wire:qhs_with_cipher(
+                                    acr_quic_wire:qhs_with_step(
+                                        acr_quic_wire:qhs_with_s_hs(
+                                            acr_quic_wire:qhs_with_c_hs(
+                                                acr_quic_wire:qhs_with_hs_secret(acr_quic_wire:qhs_with_transcript(Hs, Tr4), al_nth(0, Sec)),
+                                                al_nth(1, Sec)
+                                            ),
+                                            al_nth(2, Sec)
+                                        ),
+                                        11
+                                    ),
+                                    Cipher
+                                ),
+                                make_hsstepres(
+                                    -1,
+                                    "",
+                                    Hs2,
+                                    Fl2,
+                                    Sh,
+                                    (Ee ++ Cert ++ Cv ++ Sfin),
+                                    al_nth(2, Sec),
+                                    al_nth(1, Sec),
+                                    al_cdr(Aps),
+                                    al_car(Aps),
+                                    nil,
+                                    0
+                                )
+                        end
                     end
                 end
             end
@@ -570,7 +589,10 @@ hs_srv_ch(Hs, Fl, Alpn, Seed, Pub, Dcid, Odcid, LocalTp, Body, Raw) ->
 % local
 % -spec hs_srv_fin(acr_quic_wire:qhs(), acr_quic_wire:qflow(), string()) -> hsstepres().
 hs_srv_fin(Hs, Fl, Body) ->
-    Expect = acr_quic_wire:finished_mac(acr_quic_wire:qhs_c_hs(Hs), sha256(acr_quic_wire:qhs_transcript(Hs))),
+    Expect = acr_quic_wire:finished_mac(
+        acr_quic_wire:qhs_c_hs(Hs),
+        acr_tls_crypto:tls_th(acr_quic_wire:qhs_cipher(Hs), acr_quic_wire:qhs_transcript(Hs))
+    ),
     case (not al_truthy(acr_quic_wire:ct_eq(Body, Expect))) of
         true -> hs_err(307, "client Finished mismatch", Hs, Fl);
         false -> make_hsstepres(-1, "", acr_quic_wire:qhs_with_step(Hs, 12), Fl, "", "", "", "", "", "", true, 2)
@@ -1085,7 +1107,8 @@ protect_space_pkt(I, Cipher, Phase, Dcid, Scid, Pn, La, Raw, Key, Iv, Hp, PadPat
         true -> "";
         false -> case (I =:= 2) of
             true -> acr_quic_crypto:protect_short_cipher(Cipher, Phase, Dcid, Pn, La, Payload, Key, Iv, Hp);
-            false -> acr_quic_crypto:protect_long_raw(
+            false -> acr_quic_crypto:protect_long_cipher(
+                acr_quic_crypto:quic_suite_for_key(Cipher, Key),
                 case (I =:= 0) of
                     true -> 0;
                     false -> 2

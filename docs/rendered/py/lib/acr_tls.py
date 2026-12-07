@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 3 structs | 70 effectful]
+# [Alien pure view (python) | 179 fns, 3 structs | 70 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -48,7 +48,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls
 
-# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 import acr_net
 
@@ -90,12 +90,12 @@ def acr_tls__random32() -> str:
     else:
         raise RuntimeError("acr_tls: OS CSPRNG returned short output")
 
-# Independent handshake secrets expanded with HKDF from one OS CSPRNG random32 seed:
-# an ephemeral X25519 key, a hello random, and 64 bytes of ML-KEM randomness.
+# Independent handshake secrets expanded with HKDF from one seed (a fresh OS CSPRNG random32 unless eseed is a
+# 32-byte single-use acr_tls_vault seed): an ephemeral X25519 key, a hello random, 64 bytes of ML-KEM randomness.
 # local
 # !caps: !fs-ro
-def acr_tls__tls_rand_set() -> tuple[str, str, str]:
-    seed = acr_tls__random32()
+def acr_tls__tls_rand_set(eseed: str) -> tuple[str, str, str]:
+    seed = (eseed if al_num_eq(al_len(eseed), 32) else acr_tls__random32())
     return [
         hkdf_expand_label_impl(seed, "alien key share", "", 32),
         hkdf_expand_label_impl(seed, "alien hello random", "", 32),
@@ -1276,7 +1276,7 @@ def acr_tls__tls_client_shared(group: int, priv: str, kseed: str, share: str) ->
 # Fails closed before connecting unless tls-client-trust-ok holds.
 # local
 # !caps: (!io !fs-ro)
-def acr_tls__tls_connect_psk_impl(host: str, port: int, cfg: Tlsclientcfg, timeout_ms: int, tkt: Tlsclientticket | None, scope: str, base_sec: int, base_ns: int) -> AcrTls__TLSConnection | None:
+def acr_tls__tls_connect_psk_impl(host: str, port: int, cfg: Tlsclientcfg, timeout_ms: int, tkt: Tlsclientticket | None, scope: str, base_sec: int, base_ns: int, eseed: str) -> AcrTls__TLSConnection | None:
     if (not al_truthy(tls_client_trust_ok(cfg))):
         return None
     else:
@@ -1285,7 +1285,7 @@ def acr_tls__tls_connect_psk_impl(host: str, port: int, cfg: Tlsclientcfg, timeo
         if (fd is None):
             return None
         else:
-            rnd = acr_tls__tls_rand_set()
+            rnd = acr_tls__tls_rand_set(eseed)
             priv = al_at(rnd, 0)
             kseed = al_at(rnd, 2)
             shares = acr_tls__tls_client_shares(tlsclientcfg_groups(cfg), priv, kseed, None)
@@ -1353,7 +1353,7 @@ def acr_tls__tls_connect_psk_impl(host: str, port: int, cfg: Tlsclientcfg, timeo
 # local
 # !caps: (!io !fs-ro)
 def acr_tls__tls_connect_impl(host: str, port: int, cfg: Tlsclientcfg, timeout_ms: int) -> AcrTls__TLSConnection | None:
-    return acr_tls__tls_connect_psk_impl(host, port, cfg, timeout_ms, None, "", 0, 0)
+    return acr_tls__tls_connect_psk_impl(host, port, cfg, timeout_ms, None, "", 0, 0, "")
 
 # Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
 # Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
@@ -1393,7 +1393,8 @@ def acr_tls__acr_tls_connect_ca(host: str, port: int, sni: str, ca_pem_or_path: 
 # and match the RFC 6125 identity sni, or host when sni is ""), 'pin (32-byte Ed25519 key), 'alpn
 # ("h2,http/1.1"), 'cipher-pref ("aes128gcm", "aes256gcm" or "chacha20"), 'groups ("x25519mlkem768,x25519"
 # default, sending both shares; "x25519" or "x25519mlkem768" alone), 'timeout-ms, the client identity options of tls-client-identity, and
-# 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set).
+# 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set), and
+# 'ephemeral-seed (32 bytes, single use: the key-share / hello-random / ML-KEM seed, see acr-tls-connect-vault).
 # Without 'ca-pem, 'pin or that opt-in, and for any invalid option, it returns nil before connecting.
 # !caps: (!io !fs-ro)
 def acr_tls__acr_tls_connect_opts(host: str, port: int, sni: str, opts: dict[str, str]) -> AcrTls__TLSConnection | None:
@@ -1413,6 +1414,7 @@ def acr_tls__acr_tls_connect_opts(host: str, port: int, sni: str, opts: dict[str
         (timeout < 0) or
         (not al_truthy(tls_alpn_csv_ok(alpn_s, 0))) or
         (not (al_equal(pin, "") or al_num_eq(al_len(pin), 32))) or
+        (not al_truthy(member(al_len(al_map_get_or(opts, sym("ephemeral-seed"), "")), [0, 32]))) or
         (not (al_truthy(insecure) or al_equal(verify_opt, "false"))) or
         (al_equal(ca_arg, "") and al_equal(pin, "") and (not al_truthy(insecure))) or
         ((not al_equal(ca_arg, "")) and (not al_truthy(https_wire_atom_p(id_name))))):
@@ -1445,7 +1447,7 @@ def acr_tls__acr_tls_connect_opts(host: str, port: int, sni: str, opts: dict[str
                 al_truthy(bytes_ct_eq(al_sub(tkt_raw, 0, 32), scope)))
             else None
         )
-        return acr_tls__tls_connect_psk_impl(host, port, cfg, timeout, tkt, scope, base_sec, base_ns)
+        return acr_tls__tls_connect_psk_impl(host, port, cfg, timeout, tkt, scope, base_sec, base_ns, al_map_get_or(opts, sym("ephemeral-seed"), ""))
 
 # Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil).
 def acr_tls__acr_tls_cert_pubkey(cert_der: str) -> str | None:
@@ -2070,7 +2072,7 @@ def acr_tls__tls_server_auth_transcript(cfg: AcrTls__TLSServerCfg, tr: str, ciph
 # local
 # !caps: (!io !fs-ro)
 def acr_tls__tls_server_hello(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int, hrr_pfx: str, ch: str, hello: Tlshello, cipher: int, ccs_sent: bool, kx: tuple[int, str]) -> AcrTls__TLSConnection | None:
-    rnd = acr_tls__tls_rand_set()
+    rnd = acr_tls__tls_rand_set("")
     ks = acr_tls__tls_server_kex(kx, al_at(rnd, 0), al_at(rnd, 2))
     sid = al_at(hello, 1)
     if (ks is None):
@@ -2933,6 +2935,10 @@ def acr_tls__tls_scrubbed_p(c: AcrTls__TLSConnection) -> bool:
             al_equal((acr_tls__tlsconnection_c_key(c) + acr_tls__tlsconnection_c_iv(c) + acr_tls__tlsconnection_s_key(c) + acr_tls__tlsconnection_s_iv(c) + acr_tls__tlsconnection_c_secret(c) + acr_tls__tlsconnection_s_secret(c) + acr_tls__tlsconnmeta_res_secret(m) + acr_tls__tlsconnmeta_ticket(m) + acr_tls__tlsconnmeta_rbuf(m)), "")
         )
     )
+
+# Live client and server application traffic secrets and resumption secret, concatenated (for SecretBuf vaults).
+def acr_tls__acr_tls_session_secrets(conn: AcrTls__TLSConnection) -> str:
+    return (acr_tls__tlsconnection_c_secret(conn) + acr_tls__tlsconnection_s_secret(conn) + acr_tls__tlsconnmeta_res_secret(acr_tls__tlsconnection_meta(conn)))
 
 # acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept).
 # !caps: !io

@@ -2219,6 +2219,8 @@ export function xaBeA64SysNum(sname: unknown): unknown {
     return 215n;
   } else if (al_equal(sname, "madvise")) {
     return 233n;
+  } else if (al_equal(sname, "mlock")) {
+    return 228n;
   } else if (al_equal(sname, "clone")) {
     return 220n;
   } else if (al_equal(sname, "execve")) {

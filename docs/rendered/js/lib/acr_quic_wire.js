@@ -58,6 +58,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import acr_tls as tls
 
+// import acr_tls_crypto as tc
+
 /** Encode the low 8 bits of v as one byte. */
 /** @param {bigint} v @returns {string} */
 function acr_quic_wire__b1(v) {
@@ -1314,33 +1316,44 @@ function acr_quic_wire__hsWrap(mt, body) {
   return (acr_quic_wire__b1(mt) + acr_quic_wire__be24(al_len(body)) + body);
 }
 
-/** TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash. */
+/**
+ * TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the (EC)DHE secret and hello transcript hash; a 48-byte
+ * hash selects the TLS_AES_256_GCM_SHA384 schedule (HKDF-SHA384, 48-byte secrets), any other SHA-256.
+ */
 /** @param {string} shared @param {string} th @returns {readonly string[]} */
 function acr_quic_wire__hsSecrets(shared, th) {
-  const z = acr_quic_wire__zeros(32n);
-  const early = tls.hkdfExtract(z, z);
-  const hs = tls.hkdfExtract(tls.deriveSecret(early, "derived", ""), shared);
+  const hl = ((al_len(th) === 48n) ? 48n : 32n);
+  const z = acr_quic_wire__zeros(hl);
+  const early = tc.hkdfExtractH(hl, z, z);
+  const hs = tc.hkdfExtractH(hl, tc.deriveSecretH(hl, early, "derived", ""), shared);
   return [
     hs,
-    tls.hkdfExpandLabel(hs, "c hs traffic", th, 32n),
-    tls.hkdfExpandLabel(hs, "s hs traffic", th, 32n)
+    tc.hkdfExpandLabelH(hl, hs, "c hs traffic", th, hl),
+    tc.hkdfExpandLabelH(hl, hs, "s hs traffic", th, hl)
   ];
 }
 
-/** TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash. */
+/**
+ * TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash (SHA-384 when the
+ * hash is 48 bytes).
+ */
 /** @param {string} hs @param {string} th @returns {[string, string]} */
 function acr_quic_wire__apSecrets(hs, th) {
-  const master = tls.hkdfExtract(tls.deriveSecret(hs, "derived", ""), acr_quic_wire__zeros(32n));
+  const hl = ((al_len(th) === 48n) ? 48n : 32n);
+  const master = tc.hkdfExtractH(hl, tc.deriveSecretH(hl, hs, "derived", ""), acr_quic_wire__zeros(hl));
   return cons(
-    tls.hkdfExpandLabel(master, "c ap traffic", th, 32n),
-    tls.hkdfExpandLabel(master, "s ap traffic", th, 32n)
+    tc.hkdfExpandLabelH(hl, master, "c ap traffic", th, hl),
+    tc.hkdfExpandLabelH(hl, master, "s ap traffic", th, hl)
   );
 }
 
-/** Finished verify_data: HMAC of the transcript hash under the finished key of base. */
+/**
+ * Finished verify_data: HMAC of the transcript hash under the finished key of base (HMAC-SHA384 for a 48-byte
+ * SHA-384 traffic secret, else HMAC-SHA256).
+ */
 /** @param {string} base @param {string} th @returns {string} */
 function acr_quic_wire__finishedMac(base, th) {
-  return hmacSha256(tls.hkdfExpandLabel(base, "finished", "", 32n), th);
+  return tc.tls13FinishedVerify(base, th);
 }
 
 /** TLS 1.3 CertificateVerify signed content for the server. */

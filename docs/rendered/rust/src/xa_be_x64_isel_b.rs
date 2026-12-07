@@ -2987,6 +2987,8 @@ pub fn xa_be_x64_sys_num(sname: Val) -> Val {
         11
     } else if (sname == "madvise") {
         28
+    } else if (sname == "mlock") {
+        149
     } else if (sname == "brk") {
         12
     } else if (sname == "rt_sigaction") {

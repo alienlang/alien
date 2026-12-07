@@ -1,10 +1,16 @@
-// [Alien pure view (go) | 6 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 11 fns, 0 structs | 11 effectful]
 package acr_tls_vault
 
 // Alien semantics helpers used below
 type AlSym string
 
+type AlPair struct {
+	Head any
+	Tail any
+}
+
 func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -27,6 +33,8 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -65,7 +73,7 @@ func alNarrow[T any](x any) T {
 
 // import exp.crypto_secret as cs
 
-// export: acr-tls-ticket-vault-new, acr-tls-ticket-vault-from, acr-tls-server-cfg-vault, acr-tls-ticket-vault-take, acr-tls-ticket-vault-opts, acr-tls-scrub-ticket!
+// export: acr-tls-ticket-vault-new, acr-tls-ticket-vault-from, acr-tls-server-cfg-vault, acr-tls-ticket-vault-take, acr-tls-ticket-vault-opts, acr-tls-scrub-ticket!, acr-tls-ephemeral-vault-new, acr-tls-connect-vault, acr-tls-secrets-vault, acr-tls-scrub-conn!
 
 // Fresh 32-byte server ticket encryption key drawn from the OS CSPRNG into a SecretBuf.
 // !caps: (!ffi !fs-ro)
@@ -110,5 +118,54 @@ func acrTlsTicketVaultOpts(opts map[AlSym]string, vault cs.Secretbuf) map[AlSym]
 // !caps: !ffi
 func acrTlsScrubTicketBang(vault cs.Secretbuf) bool {
 	return cs.secretFreeBang(vault)
+}
+
+// Fresh single-use 32-byte ephemeral handshake seed from the OS CSPRNG in a best-effort mlock'ed SecretBuf.
+// !caps: (!ffi !fs-ro)
+func acrTlsEphemeralVaultNew() cs.Secretbuf {
+	return cs.secretLockBang(cs.secretRandom(32))
+}
+
+// acr-tls-connect-opts with the ephemeral X25519 / ML-KEM-768 shares and hello random derived from the vaulted
+// 32-byte seed; the vault is retired (wiped, still mapped, rejected by live accessors) before the connect.
+// !caps: (!io !fs-ro !ffi)
+func acrTlsConnectVault(host string, port int64, sni string, opts map[AlSym]string, vault cs.Secretbuf) *Tlsconnection {
+	seed := cs.secretToBytes(vault)
+	if (!(alLen(seed) == 32)) {
+		panic("acr_tls_vault: ephemeral seed vault must hold 32 bytes")
+	} else {
+		_r := cs.secretRetireBang(vault)
+		return acrTlsConnectOpts(host, port, sni, alPut(opts, alSym("ephemeral-seed"), seed))
+	}
+}
+
+// SecretBuf with the connection's client and server application traffic secrets and resumption secret
+// (c-secret || s-secret || res-secret, each Hash.length bytes) for key exporters; the handle is unchanged.
+// !caps: (!ffi !fs-ro)
+func acrTlsSecretsVault(conn Tlsconnection) cs.Secretbuf {
+	return cs.secretLockBang(cs.secretFromBytes(acrTlsSessionSecrets(conn)))
+}
+
+// Wipe, audit and unmap every vault in vs (live or retired), each exactly once.
+// local
+// !caps: !ffi
+func scrubVaults(vs []cs.Secretbuf) bool {
+	if (vs == nil) {
+		return true
+	} else if alTruthy(cs.secretRetiredP(alHead(vs))) {
+		_u := cs.secretUnmapBang(alHead(vs))
+		return scrubVaults(alTail(vs))
+	} else {
+		_f := cs.secretFreeBang(alHead(vs))
+		return scrubVaults(alTail(vs))
+	}
+}
+
+// Handshake completion or close: scrub every vault in vs (ephemeral seeds, exported secrets, tickets), then
+// return the acr-tls-scrub copy of conn for the caller to rebind.
+// !caps: !ffi
+func acrTlsScrubConnBang(conn Tlsconnection, vs []cs.Secretbuf) Tlsconnection {
+	_v := scrubVaults(vs)
+	return acrTlsScrub(conn)
 }
 

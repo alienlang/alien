@@ -619,13 +619,17 @@
 ;; dropped from fork children, plus a wipe that the optimizer can never merge, sink or delete.
 (def- xa-air-rt-pal-ffi-secret-memory ()
   '(
-    ;; Builtin (ffi-secret-alloc n): anonymous private page-rounded mapping for key material (0 < n <= 256 MiB);
+    ;; Builtin (ffi-secret-alloc n): anonymous private page-rounded mapping for key material (0 < |n| <= 256 MiB);
     ;; best-effort MADV_DONTDUMP (16) and MADV_WIPEONFORK (18) on Linux (no-ops on Apple and Windows). Returns raw ptr.
+    ;; A negative n maps -n bytes and also tries mlock(2) on them, storing its result (0 locked, else -errno, e.g.
+    ;; -EPERM or -ENOMEM under RLIMIT_MEMLOCK) in the first 8 bytes; munmap (ffi-free-buf) drops the lock.
     ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_secret_alloc" ((nv val)) -> (val)
       (attrs noguard)
       (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((n i64 (call "rt_ffi_val_to_i64" nv)))
+      (let ((n i64 (call "rt_ffi_val_to_i64" nv))
+            (lk i64 0))
+        (if (< n 0) (progn (set! n (- 0 n)) (set! lk 1)))
         (if (or (<= n 0) (u> n 268435456))
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
         (let* ((sz i64 (and (+ n 4095) -4096))
@@ -634,6 +638,7 @@
             (progn (call-void "rt_gc_oom") (ret (nil))))
           (call "rt_pal_madvise" m sz 16)
           (call "rt_pal_madvise" m sz 18)
+          (if (!= lk 0) (store i64 (i64->ptr m) 0 (call "rt_pal_mlock" m sz)))
           (tailcall "rt_ffi_u64_to_val" m))))
 
     ;; Builtin (ffi-zeroize! p n): wipe n bytes at p (0 <= n <= 256 MiB, null and wrap checked); returns n. Every

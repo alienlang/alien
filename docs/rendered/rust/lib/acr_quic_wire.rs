@@ -116,6 +116,8 @@ pub mod acr_quic_wire {
 
     use acr_tls as tls;
 
+    use acr_tls_crypto as tc;
+
     /// Encode the low 8 bits of v as one byte.
     pub fn b1(v: i64) -> String {
         bytes_byte((v & 255))
@@ -1277,30 +1279,35 @@ pub mod acr_quic_wire {
         concat(b1(mt), be24(body.len()), body)
     }
 
-    /// TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash.
+    /// TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the (EC)DHE secret and hello transcript hash; a 48-byte
+    /// hash selects the TLS_AES_256_GCM_SHA384 schedule (HKDF-SHA384, 48-byte secrets), any other SHA-256.
     pub fn hs_secrets(shared: String, th: String) -> Vec<String> {
-        let z = zeros(32);
-        let early = tls::hkdf_extract(z, z);
-        let hs = tls::hkdf_extract(tls::derive_secret(early, "derived", ""), shared);
+        let hl = (if (th.len() == 48) { 48 } else { 32 });
+        let z = zeros(hl);
+        let early = tc::hkdf_extract_h(hl, z, z);
+        let hs = tc::hkdf_extract_h(hl, tc::derive_secret_h(hl, early, "derived", ""), shared);
         vec![
             hs,
-            tls::hkdf_expand_label(hs, "c hs traffic", th, 32),
-            tls::hkdf_expand_label(hs, "s hs traffic", th, 32)
+            tc::hkdf_expand_label_h(hl, hs, "c hs traffic", th, hl),
+            tc::hkdf_expand_label_h(hl, hs, "s hs traffic", th, hl)
         ]
     }
 
-    /// TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
+    /// TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash (SHA-384 when the
+    /// hash is 48 bytes).
     pub fn ap_secrets(hs: String, th: String) -> (String, String) {
-        let master = tls::hkdf_extract(tls::derive_secret(hs, "derived", ""), zeros(32));
+        let hl = (if (th.len() == 48) { 48 } else { 32 });
+        let master = tc::hkdf_extract_h(hl, tc::derive_secret_h(hl, hs, "derived", ""), zeros(hl));
         cons(
-            tls::hkdf_expand_label(master, "c ap traffic", th, 32),
-            tls::hkdf_expand_label(master, "s ap traffic", th, 32)
+            tc::hkdf_expand_label_h(hl, master, "c ap traffic", th, hl),
+            tc::hkdf_expand_label_h(hl, master, "s ap traffic", th, hl)
         )
     }
 
-    /// Finished verify_data: HMAC of the transcript hash under the finished key of base.
+    /// Finished verify_data: HMAC of the transcript hash under the finished key of base (HMAC-SHA384 for a 48-byte
+    /// SHA-384 traffic secret, else HMAC-SHA256).
     pub fn finished_mac(base: String, th: String) -> String {
-        hmac_sha256(tls::hkdf_expand_label(base, "finished", "", 32), th)
+        tc::tls13_finished_verify(base, th)
     }
 
     /// TLS 1.3 CertificateVerify signed content for the server.

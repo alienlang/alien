@@ -2196,7 +2196,19 @@ func xaAirRtPalFfiSecretMemory() any {
 			},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("n"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("nv")}}},
+				[]any{
+					[]any{alSym("n"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("nv")}},
+					[]any{alSym("lk"), alSym("i64"), 0},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("<"), alSym("n"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("set!"), alSym("n"), []any{alSym("-"), 0, alSym("n")}},
+						[]any{alSym("set!"), alSym("lk"), 1},
+					},
+				},
 				[]any{
 					alSym("if"),
 					[]any{alSym("or"), []any{alSym("<="), alSym("n"), 0}, []any{alSym("u>"), alSym("n"), 268435456}},
@@ -2223,6 +2235,17 @@ func xaAirRtPalFfiSecretMemory() any {
 					},
 					[]any{alSym("call"), "rt_pal_madvise", alSym("m"), alSym("sz"), 16},
 					[]any{alSym("call"), "rt_pal_madvise", alSym("m"), alSym("sz"), 18},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("lk"), 0},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), alSym("m")},
+							0,
+							[]any{alSym("call"), "rt_pal_mlock", alSym("m"), alSym("sz")},
+						},
+					},
 					[]any{alSym("tailcall"), "rt_ffi_u64_to_val", alSym("m")},
 				},
 			},

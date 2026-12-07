@@ -1811,7 +1811,12 @@ def xa_air_rt_pal_ffi_secret_memory():
             ],
             [
                 sym("let"),
-                [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
+                [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]], [sym("lk"), sym("i64"), 0]],
+                [
+                    sym("if"),
+                    [sym("<"), sym("n"), 0],
+                    [sym("progn"), [sym("set!"), sym("n"), [sym("-"), 0, sym("n")]], [sym("set!"), sym("lk"), 1]]
+                ],
                 [
                     sym("if"),
                     [sym("or"), [sym("<="), sym("n"), 0], [sym("u>"), sym("n"), 268435456]],
@@ -1834,6 +1839,17 @@ def xa_air_rt_pal_ffi_secret_memory():
                     ],
                     [sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 16],
                     [sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 18],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("lk"), 0],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("m")],
+                            0,
+                            [sym("call"), "rt_pal_mlock", sym("m"), sym("sz")]
+                        ]
+                    ],
                     [sym("tailcall"), "rt_ffi_u64_to_val", sym("m")]
                 ]
             ]

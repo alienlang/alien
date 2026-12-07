@@ -141,6 +141,8 @@ func alDel(m any, k any) map[any]any {
 
 // import acr_tls as tls
 
+// import acr_tls_crypto as tc
+
 // Encode the low 8 bits of v as one byte.
 func b1(v int64) string {
 	return bytesByte((v & 255))
@@ -1317,27 +1319,32 @@ func hsWrap(mt int64, body string) string {
 	return alCat(b1(mt), be24(alLen(body)), body)
 }
 
-// TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash.
+// TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the (EC)DHE secret and hello transcript hash; a 48-byte
+// hash selects the TLS_AES_256_GCM_SHA384 schedule (HKDF-SHA384, 48-byte secrets), any other SHA-256.
 func hsSecrets(shared string, th string) []string {
-	z := zeros(32)
-	early := tls.hkdfExtract(z, z)
-	hs := tls.hkdfExtract(tls.deriveSecret(early, "derived", ""), shared)
+	hl := func() any { if (alLen(th) == 48) { return 48 }; return 32 }()
+	z := zeros(hl)
+	early := tc.hkdfExtractH(hl, z, z)
+	hs := tc.hkdfExtractH(hl, tc.deriveSecretH(hl, early, "derived", ""), shared)
 	return []any{
 		hs,
-		tls.hkdfExpandLabel(hs, "c hs traffic", th, 32),
-		tls.hkdfExpandLabel(hs, "s hs traffic", th, 32),
+		tc.hkdfExpandLabelH(hl, hs, "c hs traffic", th, hl),
+		tc.hkdfExpandLabelH(hl, hs, "s hs traffic", th, hl),
 	}
 }
 
-// TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
+// TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash (SHA-384 when the
+// hash is 48 bytes).
 func apSecrets(hs string, th string) struct{ Head string; Tail string } {
-	master := tls.hkdfExtract(tls.deriveSecret(hs, "derived", ""), zeros(32))
-	return struct{ Head string; Tail string }{Head: tls.hkdfExpandLabel(master, "c ap traffic", th, 32), Tail: tls.hkdfExpandLabel(master, "s ap traffic", th, 32)}
+	hl := func() any { if (alLen(th) == 48) { return 48 }; return 32 }()
+	master := tc.hkdfExtractH(hl, tc.deriveSecretH(hl, hs, "derived", ""), zeros(hl))
+	return struct{ Head string; Tail string }{Head: tc.hkdfExpandLabelH(hl, master, "c ap traffic", th, hl), Tail: tc.hkdfExpandLabelH(hl, master, "s ap traffic", th, hl)}
 }
 
-// Finished verify_data: HMAC of the transcript hash under the finished key of base.
+// Finished verify_data: HMAC of the transcript hash under the finished key of base (HMAC-SHA384 for a 48-byte
+// SHA-384 traffic secret, else HMAC-SHA256).
 func finishedMac(base string, th string) string {
-	return hmacSha256(tls.hkdfExpandLabel(base, "finished", "", 32), th)
+	return tc.tls13FinishedVerify(base, th)
 }
 
 // TLS 1.3 CertificateVerify signed content for the server.

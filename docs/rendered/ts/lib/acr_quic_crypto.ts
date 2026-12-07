@@ -1,7 +1,8 @@
-// [Alien pure view (ts) | 83 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -48,6 +49,12 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 import * as tls from "./acr_tls";
 
+import * as tc from "./acr_tls_crypto";
+
+import * as asn1 from "./acr_tls_asn1";
+
+import * as tpq from "./acr_tls_pqc";
+
 import * as w from "./acr_quic_wire";
 
 import * as res from "./result";
@@ -56,15 +63,17 @@ import * as kem from "./exp/crypto_mlkem";
 
 import * as aesct from "./exp/crypto_aes_ct";
 
+import * as pqc from "./exp/x509_pqc";
+
 export namespace acr_quic_crypto {
-  // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
+  // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
   /** RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301). */
   export function cipherAes128Gcm(): bigint {
     return 4865n;
   }
 
-  /** RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): packet protection helpers only (the handshake does not negotiate it). */
+  /** RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): AES-256-GCM packets under the SHA-384 key schedule (48-byte secrets). */
   export function cipherAes256Gcm(): bigint {
     return 4866n;
   }
@@ -286,22 +295,56 @@ export namespace acr_quic_crypto {
   }
 
   /**
-   * RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret with the SHA-256
-   * HKDF-Expand-Label schedule; AES-256-GCM keys derived here serve local helper round trips only (the
-   * TLS_AES_256_GCM_SHA384 schedule would use SHA-384).
+   * HKDF-Expand-Label(secret, label, "", n) under the hash the secret came from: HKDF-SHA384 for a 48-byte
+   * TLS_AES_256_GCM_SHA384 traffic secret, HKDF-SHA256 for any other (RFC 9001 Section 5.1).
+   */
+  export function quicHkdfLabel(secret: string, label: string, n: bigint): string {
+    return tc.hkdfExpandLabelH(((al_len(secret) === 48n) ? 48n : 32n), secret, label, "", n);
+  }
+
+  /** True when secret has a 1-RTT traffic secret length this stack derives: 32 (SHA-256 suites) or 48 (SHA-384). */
+  export function quicSecretLenOk(secret: string): boolean {
+    return (al_bool((al_len(secret) === 32n)) || al_bool((al_len(secret) === 48n)));
+  }
+
+  /** TLS 1.3 Transcript-Hash of msgs under the suite's hash (SHA-384 for TLS_AES_256_GCM_SHA384, else SHA-256). */
+  export function quicTranscriptHash(cipher: bigint, msgs: string): string {
+    return tc.tlsTh(cipher, msgs);
+  }
+
+  /**
+   * Packet protection suite for keys of key's length negotiated as cipher: a 16-byte key is AES-128-GCM (Initial
+   * keys are always AES-128-GCM), a 32-byte key AES-256-GCM when that suite was negotiated, else ChaCha20-Poly1305.
+   */
+  export function quicSuiteForKey(cipher: bigint, key: string): bigint {
+    if ((al_len(key) === 16n)) {
+      return cipherAes128Gcm();
+    } else if ((cipher === cipherAes256Gcm())) {
+      return cipherAes256Gcm();
+    } else {
+      return cipherChacha20Poly1305();
+    }
+  }
+
+  /**
+   * RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret; a 48-byte SHA-384 secret
+   * (TLS_AES_256_GCM_SHA384) uses HKDF-SHA384, any other the SHA-256 HKDF-Expand-Label schedule.
    */
   export function quicPacketKeys(cipher: bigint, secret: string): readonly string[] {
     const n = quicKeyLen(cipher);
     return [
-      tls.hkdfExpandLabel(secret, "quic key", "", n),
-      tls.hkdfExpandLabel(secret, "quic iv", "", 12n),
-      tls.hkdfExpandLabel(secret, "quic hp", "", n)
+      quicHkdfLabel(secret, "quic key", n),
+      quicHkdfLabel(secret, "quic iv", 12n),
+      quicHkdfLabel(secret, "quic hp", n)
     ];
   }
 
-  /** RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated. */
+  /**
+   * RFC 9001 Section 6.1 next-generation traffic secret of the same length and hash as secret (32-byte SHA-256 or
+   * 48-byte SHA-384); the header protection key is never updated.
+   */
   export function quicKuSecret(secret: string): string {
-    return tls.hkdfExpandLabel(secret, "quic ku", "", 32n);
+    return quicHkdfLabel(secret, "quic ku", ((al_len(secret) === 48n) ? 48n : 32n));
   }
 
   /** Alias of quic-ku-secret: RFC 9001 Section 6.1 next-generation 1-RTT application traffic secret. */
@@ -493,6 +536,18 @@ export namespace acr_quic_crypto {
     }
   }
 
+  /**
+   * unprotect-raw-any with the suite chosen by quic-suite-for-key from the negotiated cipher (Initial and Handshake
+   * spaces under AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305 keys).
+   */
+  export function unprotectRawAnyFor(cipher: bigint, pkt: string, pnoff: bigint, end: bigint, long: boolean, key: string, iv: string, hp: string, largest: bigint): [bigint, [string, bigint]] | null {
+    if (((!(al_len(key) === 16n)) && (!(al_len(key) === 32n)))) {
+      return null;
+    } else {
+      return unprotectCore(quicSuiteForKey(cipher, key), pkt, pnoff, end, long, key, iv, hp, largest, null);
+    }
+  }
+
   /** Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt. */
   export function unprotectRaw(pkt: string, pnoff: bigint, end: bigint, long: boolean, key: string, iv: string, hp: string, largest: bigint): [bigint, [string, bigint]] | null {
     const r = unprotectRawAny(pkt, pnoff, end, long, key, iv, hp, largest);
@@ -562,6 +617,98 @@ export namespace acr_quic_crypto {
   }
 
   /**
+   * Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
+   * ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+   */
+  export function quicMldsaCert(level: bigint, xi: string): [string, string] | null {
+    const __xar_m = pqc.mldsaKeyFromSeed(level, xi);
+    if (false) {
+      return null;
+    }
+    if (false) {
+      const __xar_m_2 = pqc.mldsaSpkiEncode(level, pqc.mldsaprivkeyPk(k));
+      if (false) {
+        return null;
+      }
+      if (false) {
+        const alg = pqc.mldsaAlgIdDer(level);
+        const name = derSeq(derWrap(49n, derSeq((derWrap(6n, w.hexc("550403")) + derWrap(12n, "localhost")))));
+        const val = derSeq((derWrap(23n, "240101000000Z") + derWrap(23n, "340101000000Z")));
+        const tbs = derSeq((derWrap(160n, derWrap(2n, bytesByte(2n))) + derWrap(2n, bytesByte(level)) + alg + name + val + name + spki));
+        const __xar_m_3 = pqc.mldsaSignTbs(k, tbs, "");
+        if (false) {
+          return cons(derSeq((tbs + alg + derBits(sig))), pqc.mldsaprivkeyPk(k));
+        }
+        if (false) {
+          return null;
+        }
+        return null;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * QuicConfig seed of an ML-DSA server identity: "mldsa:", the level byte, the 32-byte seed xi, then the DER
+   * certificate (a plain 32-byte seed stays an Ed25519 identity).
+   */
+  export function quicMldsaIdBlob(level: bigint, xi: string, cert: string): string {
+    return ("mldsa:" + bytesByte(level) + xi + cert);
+  }
+
+  /** ML-DSA level (44, 65 or 87) of a server identity seed made by quic-mldsa-id-blob, else 0 (Ed25519). */
+  export function quicIdMldsaLevel(seed: string): bigint {
+    if (((al_len(seed) < 40n) || (!(al_equal(al_sub(seed, 0n, 6n), "mldsa:"))))) {
+      return 0n;
+    } else {
+      const l = al_at(seed, 6n);
+      if (((l === 44n) || (l === 65n) || (l === 87n))) {
+        return l;
+      } else {
+        return 0n;
+      }
+    }
+  }
+
+  /** Leaf certificate DER a server identity presents: the ML-DSA blob's certificate or the Ed25519 self-signed one. */
+  export function quicServerCert(seed: string, pub: string): string {
+    if ((quicIdMldsaLevel(seed) > 0n)) {
+      return al_sub(seed, 39n, al_len(seed));
+    } else {
+      return quicEd25519Cert(seed, pub);
+    }
+  }
+
+  /** SignatureScheme a server identity signs CertificateVerify with: ML-DSA for an ML-DSA blob, else Ed25519. */
+  export function quicServerScheme(seed: string, pub: string): bigint {
+    if ((quicIdMldsaLevel(seed) > 0n)) {
+      return sigMldsaForKey(pub);
+    } else {
+      return sigEd25519();
+    }
+  }
+
+  /**
+   * Server CertificateVerify message over transcript hash th: Ed25519, or hedged pure ML-DSA (empty context) with
+   * the 32-byte rnd; "" when signing fails.
+   */
+  export function quicServerCv(seed: string, pub: string, th: string, rnd: string): string {
+    const msg = w.cvContent(th);
+    const scheme = quicServerScheme(seed, pub);
+    if ((scheme === sigEd25519())) {
+      return tlsBuildCv(tls.ed25519Sign(seed, msg));
+    } else {
+      const sig = tpq.tlsMldsaSign(tpq.tlsMldsaSchemeKind(scheme), al_sub(seed, 7n, 39n), msg, rnd);
+      if ((sig === null)) {
+        return "";
+      } else {
+        return tlsBuildCvScheme(scheme, sig);
+      }
+    }
+  }
+
+  /**
    * Parsed ClientHello fields; err = 0 on success, else TLS alert transport error code (0x100 + alert).
    * peer-pub is the selected key share: a 32-byte X25519 key or a 1216-byte X25519MLKEM768 share.
    */
@@ -578,10 +725,10 @@ export namespace acr_quic_crypto {
   // local
   function buildCh(random: string, ks: string, groups: string, alpn: string, tp: string, cipherPref: bigint): string {
     const cp = prefCipher(cipherPref);
-    const suites = ((cp === cipherAes128Gcm()) ? u16be(cipherAes128Gcm()) : ((cp === cipherChacha20Poly1305()) ? u16be(cipherChacha20Poly1305()) : (u16be(cipherAes128Gcm()) + u16be(cipherChacha20Poly1305()))));
+    const suites = ((cp === cipherAes128Gcm()) ? u16be(cipherAes128Gcm()) : ((cp === cipherAes256Gcm()) ? u16be(cipherAes256Gcm()) : ((cp === cipherChacha20Poly1305()) ? u16be(cipherChacha20Poly1305()) : (u16be(cipherAes128Gcm()) + u16be(cipherAes256Gcm()) + u16be(cipherChacha20Poly1305())))));
     const eVer = tlsExt(43n, (bytesByte(2n) + u16be(772n)));
     const eGrp = tlsExt(10n, vec16(groups));
-    const eSig = tlsExt(13n, vec16(u16be(2055n)));
+    const eSig = tlsExt(13n, vec16((u16be(2055n) + u16be(2308n) + u16be(2309n) + u16be(2310n))));
     const eKs = tlsExt(51n, vec16(ks));
     const eAlpn = tlsExt(16n, vec16(w.alpnBytes(alpn)));
     const eTp = tlsExt(57n, tp);
@@ -590,20 +737,30 @@ export namespace acr_quic_crypto {
   }
 
   /**
-   * Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters.
-   * cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
+   * Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters,
+   * offering Ed25519 and ML-DSA-44/65/87 signatures. cipher-pref 0 offers AES-128-GCM, AES-256-GCM (SHA-384) and
+   * ChaCha20-Poly1305; 0x1301, 0x1302 or 0x1303 offers only that suite.
    */
   export function tlsBuildCh(random: string, pub: string, alpn: string, tp: string, cipherPref: bigint): string {
     return buildCh(random, (u16be(29n) + vec16(pub)), u16be(29n), alpn, tp, cipherPref);
   }
 
-  /** Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list. */
+  /**
+   * Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list: the pinned suite of
+   * a non-zero pref, else AES-128-GCM, then AES-256-GCM (SHA-384), then ChaCha20-Poly1305.
+   */
   // local
-  function pickCipher(s: string, p: bigint, end: bigint, pref: bigint, hasAes: boolean, hasCc: boolean): bigint {
+  function pickCipher(s: string, p: bigint, end: bigint, pref: bigint, hasAes: boolean, hasCc: boolean, has256: boolean): bigint {
     if ((p >= end)) {
       if ((pref === cipherAes128Gcm())) {
         if (al_truthy(hasAes)) {
           return cipherAes128Gcm();
+        } else {
+          return 0n;
+        }
+      } else if ((pref === cipherAes256Gcm())) {
+        if (al_truthy(has256)) {
+          return cipherAes256Gcm();
         } else {
           return 0n;
         }
@@ -615,6 +772,8 @@ export namespace acr_quic_crypto {
         }
       } else if (al_truthy(hasAes)) {
         return cipherAes128Gcm();
+      } else if (al_truthy(has256)) {
+        return cipherAes256Gcm();
       } else if (al_truthy(hasCc)) {
         return cipherChacha20Poly1305();
       } else {
@@ -622,7 +781,7 @@ export namespace acr_quic_crypto {
       }
     } else {
       const cs = rd16(s, p);
-      return pickCipher(s, al_wrap((p + 2n)), end, pref, (al_truthy(hasAes) ? hasAes : al_bool((cs === cipherAes128Gcm()))), (al_truthy(hasCc) ? hasCc : al_bool((cs === cipherChacha20Poly1305()))));
+      return pickCipher(s, al_wrap((p + 2n)), end, pref, (al_truthy(hasAes) ? hasAes : al_bool((cs === cipherAes128Gcm()))), (al_truthy(hasCc) ? hasCc : al_bool((cs === cipherChacha20Poly1305()))), (al_truthy(has256) ? has256 : al_bool((cs === cipherAes256Gcm()))));
     }
   }
 
@@ -672,6 +831,18 @@ export namespace acr_quic_crypto {
     }
   }
 
+  /** True when a signature_algorithms list in s[p..end) offers Ed25519 or any ML-DSA scheme this stack signs with. */
+  // local
+  function sigAny(s: string, p: bigint, end: bigint): boolean {
+    return al_or(
+      hasU16(s, p, end, sigEd25519()),
+      () => al_or(
+        hasU16(s, p, end, 2308n),
+        () => al_or(hasU16(s, p, end, 2309n), () => hasU16(s, p, end, 2310n))
+      )
+    );
+  }
+
   /** Scan result for a ClientHello rejected with marker m (E decode, I duplicate, S sig_alg, P key share). */
   // local
   function chErr(m: string): readonly string[] {
@@ -681,7 +852,8 @@ export namespace acr_quic_crypto {
   /**
    * Walk ClientHello extensions extracting supported_versions, key shares, supported_groups, ALPN, sig_algs and
    * QUIC TP as (v13 x25519 alpn tp got-tp hybrid hybrid-listed). Rejects duplicate extension types (RFC 8446
-   * Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and missing Ed25519 sig_alg.
+   * Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and a sig_alg list with
+   * neither Ed25519 nor ML-DSA (the server checks its own scheme with tls-ch-sig-offered).
    */
   // local
   function scanChExts(s: string, p: bigint, end: bigint, wantAlpn: string, seen: ReadonlyMap<bigint, boolean>, cnt: bigint, v13: boolean, pub: string, alpn: string, tp: string, gotTp: boolean, hyb: string, ghyb: boolean): readonly string[] {
@@ -718,7 +890,7 @@ export namespace acr_quic_crypto {
       } else if ((et === 13n)) {
         if (((el < 4n) || (!((el & 1n) === 0n)) || (!(al_wrap((2n + rd16(s, b0))) === el)))) {
           return chErr("E");
-        } else if ((!(al_truthy(hasU16(s, al_wrap((b0 + 2n)), nxt, 2055n))))) {
+        } else if ((!(al_truthy(sigAny(s, al_wrap((b0 + 2n)), nxt))))) {
           return chErr("S");
         } else {
           return scanChExts(s, nxt, end, wantAlpn, sn, c1, v13, pub, alpn, tp, gotTp, hyb, ghyb);
@@ -840,7 +1012,7 @@ export namespace acr_quic_crypto {
         if (((csl < 2n) || (!((csl & 1n) === 0n)) || (al_wrap((p2 + 1n)) > n))) {
           return makeTlschparsed("", 0n, "", "", "", 306n);
         } else {
-          const cipher = pickCipher(body, al_wrap((p1 + 2n)), p2, prefCipher(cipherPref), null, null);
+          const cipher = pickCipher(body, al_wrap((p1 + 2n)), p2, prefCipher(cipherPref), null, null, null);
           const cml = al_at(body, p2);
           const p3 = al_wrap((al_wrap((p2 + 1n)) + cml));
           if (((!(cml === 1n)) || (al_wrap((p3 + 2n)) > n) || (!(al_at(body, al_wrap((p2 + 1n))) === 0n)))) {
@@ -950,7 +1122,10 @@ export namespace acr_quic_crypto {
         const extl = rd16(body, al_wrap((p1 + 3n)));
         const e0 = al_wrap((p1 + 5n));
         const csOk = (
-          (al_bool((cs === cipherAes128Gcm())) || al_bool((cs === cipherChacha20Poly1305()))) &&
+          (
+            al_bool((cs === cipherAes128Gcm())) ||
+            (al_bool((cs === cipherAes256Gcm())) || al_bool((cs === cipherChacha20Poly1305())))
+          ) &&
           (al_bool((cp === 0n)) || al_bool((cs === cp)))
         );
         if (((!al_truthy(csOk)) || (!(comp === 0n)) || (!(al_wrap((e0 + extl)) === n)))) {
@@ -1057,6 +1232,17 @@ export namespace acr_quic_crypto {
 
   /** Parse a standard RFC 8446 Certificate body and return the leaf certificate's Ed25519 public key, or nil. */
   export function tlsParseCert(body: string): string | null {
+    const leaf = certLeaf(body);
+    if ((leaf === null)) {
+      return null;
+    } else {
+      return tls.acrTlsCertPubkey(leaf);
+    }
+  }
+
+  /** Leaf certificate DER of a strictly framed RFC 8446 Certificate body, or nil. */
+  // local
+  function certLeaf(body: string): string | null {
     const n = al_len(body);
     if ((n < 7n)) {
       return null;
@@ -1082,8 +1268,37 @@ export namespace acr_quic_crypto {
             if (((nxt > n) || (!(al_truthy(walkCertEntries(body, nxt, n)))))) {
               return null;
             } else {
-              return tls.acrTlsCertPubkey(al_sub(body, c0, c1));
+              return al_sub(body, c0, c1);
             }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Leaf public key of a Certificate body as (kind . key): ('ed25519 . 32-byte key) for an Ed25519 leaf, or
+   * ('mldsa44 / 'mldsa65 / 'mldsa87 . FIPS 204 key) for an ML-DSA leaf parsed by lib/acr_tls_asn1.aln; nil otherwise.
+   */
+  export function tlsParseCertKey(body: string): [string, string] | null {
+    const leaf = certLeaf(body);
+    if ((leaf === null)) {
+      return null;
+    } else {
+      const ed = tls.acrTlsCertPubkey(leaf);
+      if (((!(ed === null)) && (al_len(ed) === 32n))) {
+        return cons(sym("ed25519"), ed);
+      } else {
+        const cs = asn1.x509ParseList([leaf], null);
+        if (((cs === null) || (head(cs) === null))) {
+          return null;
+        } else {
+          const pk = asn1.x509certificatePublicKey(head(cs));
+          const kind = asn1.x509publickeyKind(pk);
+          if ((tpq.tlsMldsaLevel(kind) > 0n)) {
+            return cons(kind, asn1.x509publickeyKey(pk));
+          } else {
+            return null;
           }
         }
       }
@@ -1092,7 +1307,70 @@ export namespace acr_quic_crypto {
 
   /** Build a standard RFC 8446 CertificateVerify for Ed25519 (signature scheme 0x0807). */
   export function tlsBuildCv(sig: string): string {
-    return w.hsWrap(15n, (u16be(2055n) + vec16(sig)));
+    return tlsBuildCvScheme(sigEd25519(), sig);
+  }
+
+  /** Build a standard RFC 8446 CertificateVerify carrying sig under SignatureScheme scheme. */
+  export function tlsBuildCvScheme(scheme: bigint, sig: string): string {
+    return w.hsWrap(15n, (u16be(scheme) + vec16(sig)));
+  }
+
+  /** RFC 8032 Ed25519 SignatureScheme (0x0807). */
+  export function sigEd25519(): bigint {
+    return 2055n;
+  }
+
+  /** ML-DSA SignatureScheme (0x0904 / 0x0905 / 0x0906) for a FIPS 204 public key of 1312 / 1952 / 2592 bytes, else 0. */
+  export function sigMldsaForKey(pk: string): bigint {
+    if ((al_len(pk) === 1312n)) {
+      return 2308n;
+    } else if ((al_len(pk) === 1952n)) {
+      return 2309n;
+    } else if ((al_len(pk) === 2592n)) {
+      return 2310n;
+    } else {
+      return 0n;
+    }
+  }
+
+  /**
+   * Verify a server CertificateVerify (scheme . sig) over the content for transcript hash th against the
+   * certificate key pk: Ed25519 (32-byte key, 0x0807) or the pure ML-DSA level matching pk's length (empty context).
+   */
+  export function quicCvVerify(pk: string, scheme: bigint, sig: string, th: string): boolean {
+    const msg = w.cvContent(th);
+    if (((scheme === sigEd25519()) && (al_len(pk) === 32n) && (al_len(sig) === 64n))) {
+      return tls.ed25519Verify(pk, msg, sig);
+    } else if (((scheme > 0n) && (scheme === sigMldsaForKey(pk)))) {
+      return tpq.tlsMldsaVerify(tpq.tlsMldsaSchemeKind(scheme), pk, msg, sig);
+    } else {
+      return null;
+    }
+  }
+
+  /** True when a ClientHello body that tls-parse-ch accepted lists scheme in signature_algorithms. */
+  export function tlsChSigOffered(body: string, scheme: bigint): boolean {
+    const p1 = al_wrap((35n + al_at(body, 34n)));
+    const p2 = al_wrap((al_wrap((p1 + 2n)) + rd16(body, p1)));
+    const p3 = al_wrap((al_wrap((p2 + 1n)) + al_at(body, p2)));
+    return chSigScan(body, al_wrap((p3 + 2n)), al_len(body), scheme);
+  }
+
+  /** Walk ClientHello extensions in s[p..end) for signature_algorithms (13) and check it lists scheme. */
+  // local
+  function chSigScan(s: string, p: bigint, end: bigint, scheme: bigint): boolean {
+    if ((al_wrap((p + 4n)) > end)) {
+      return null;
+    } else {
+      const nxt = al_wrap((al_wrap((p + 4n)) + rd16(s, al_wrap((p + 2n)))));
+      if ((nxt > end)) {
+        return null;
+      } else if (((rd16(s, p) === 13n) && (al_wrap((nxt - p)) >= 6n))) {
+        return hasU16(s, al_wrap((p + 6n)), nxt, scheme);
+      } else {
+        return chSigScan(s, nxt, end, scheme);
+      }
+    }
   }
 
   /** Parse a standard RFC 8446 CertificateVerify body as (sig-scheme . sig-bytes), or nil. */

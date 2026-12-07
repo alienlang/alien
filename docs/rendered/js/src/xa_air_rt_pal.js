@@ -755,6 +755,20 @@ function xaAirRtPalCoreMemory() {
     ],
     [
       sym("routine"),
+      "rt_pal_mlock",
+      [[sym("addr"), sym("i64")], [sym("sz"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("impl"),
+        [sym("apple"), [sym("ret"), -38n]],
+        [sym("windows"), [sym("ret"), -38n]],
+        [sym("portable"), [sym("ret"), [sym("sys"), sym("mlock"), sym("addr"), sym("sz")]]]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_pal_mmap_file_ro",
       [[sym("fd"), sym("i64")], [sym("sz"), sym("i64")]],
       sym("->"),

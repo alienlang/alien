@@ -600,10 +600,11 @@ export namespace acr_quic {
     }
   }
 
-  /** Header protection removal and AEAD authentication leaving the reserved bits to the caller. */
+  /** Header protection removal and AEAD authentication under negotiated suite cs, leaving reserved bits to the caller. */
   // local
-  function unprotectAny(pkt: string, h: QHdr, k: QKeys, largest: bigint): QPacket | null {
-    const r = qc.unprotectRawAny(
+  function unprotectAny(cs: bigint, pkt: string, h: QHdr, k: QKeys, largest: bigint): QPacket | null {
+    const r = qc.unprotectRawAnyFor(
+      cs,
       pkt,
       qhdrPnoff(h),
       qhdrEnd(h),
@@ -1952,7 +1953,7 @@ export namespace acr_quic {
       } else if (((i === 2n) && al_truthy(keysOk(qspaceRx(sp))))) {
         return on1rttPacket(c, pkt, h, now);
       } else if (al_truthy(keysOk(qspaceRx(sp)))) {
-        const up = unprotectAny(pkt, h, qspaceRx(sp), qspaceLargestRx(sp));
+        const up = unprotectAny(qhsCipher(qconnHs(c)), pkt, h, qspaceRx(sp), qspaceLargestRx(sp));
         if ((up === null)) {
           return c;
         } else {
@@ -3911,7 +3912,7 @@ export namespace acr_quic {
     return quicAwait(tag, 60000n, QRBool(tg, ok), ok, null);
   }
 
-  /** Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits. */
+  /** Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301, 0x1302 or 0x1303) OR qc/kex-* bits. */
   /** @caps (!io !actors !fs-ro) */
   export function quicConnectCipher(host: string, port: bigint, cfg: QuicConfig, tmo: bigint, cipherPref: bigint): QuicConn | null {
     const ip = (al_equal(host, "localhost") ? "127.0.0.1" : host);

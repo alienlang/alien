@@ -944,6 +944,23 @@ func xaAirRtPalCoreMemory() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_pal_mlock",
+			[]any{[]any{alSym("addr"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("apple"), []any{alSym("ret"), -38}},
+				[]any{alSym("windows"), []any{alSym("ret"), -38}},
+				[]any{
+					alSym("portable"),
+					[]any{alSym("ret"), []any{alSym("sys"), alSym("mlock"), alSym("addr"), alSym("sz")}},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_pal_mmap_file_ro",
 			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
 			alSym("->"),

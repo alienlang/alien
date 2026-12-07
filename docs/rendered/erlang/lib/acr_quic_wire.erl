@@ -1145,28 +1145,39 @@ peer_tp_flow(M, Fl, Client, Dcid, Odcid) ->
 hs_wrap(Mt, Body) ->
     (b1(Mt) ++ be24(al_len(Body)) ++ Body).
 
-%% TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash.
+%% TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the (EC)DHE secret and hello transcript hash; a 48-byte
+%% hash selects the TLS_AES_256_GCM_SHA384 schedule (HKDF-SHA384, 48-byte secrets), any other SHA-256.
 % -spec hs_secrets(string(), string()) -> list(string()).
 hs_secrets(Shared, Th) ->
-    Z = zeros(32),
-    Early = acr_tls:hkdf_extract(Z, Z),
-    Hs = acr_tls:hkdf_extract(acr_tls:derive_secret(Early, "derived", ""), Shared),
+    Hl = case (al_len(Th) =:= 48) of
+        true -> 48;
+        false -> 32
+    end,
+    Z = zeros(Hl),
+    Early = acr_tls_crypto:hkdf_extract_h(Hl, Z, Z),
+    Hs = acr_tls_crypto:hkdf_extract_h(Hl, acr_tls_crypto:derive_secret_h(Hl, Early, "derived", ""), Shared),
     [
         Hs,
-        acr_tls:hkdf_expand_label(Hs, "c hs traffic", Th, 32),
-        acr_tls:hkdf_expand_label(Hs, "s hs traffic", Th, 32)
+        acr_tls_crypto:hkdf_expand_label_h(Hl, Hs, "c hs traffic", Th, Hl),
+        acr_tls_crypto:hkdf_expand_label_h(Hl, Hs, "s hs traffic", Th, Hl)
     ].
 
-%% TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
+%% TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash (SHA-384 when the
+%% hash is 48 bytes).
 % -spec ap_secrets(string(), string()) -> {string(), string()}.
 ap_secrets(Hs, Th) ->
-    Master = acr_tls:hkdf_extract(acr_tls:derive_secret(Hs, "derived", ""), zeros(32)),
-    al_cons(acr_tls:hkdf_expand_label(Master, "c ap traffic", Th, 32), acr_tls:hkdf_expand_label(Master, "s ap traffic", Th, 32)).
+    Hl = case (al_len(Th) =:= 48) of
+        true -> 48;
+        false -> 32
+    end,
+    Master = acr_tls_crypto:hkdf_extract_h(Hl, acr_tls_crypto:derive_secret_h(Hl, Hs, "derived", ""), zeros(Hl)),
+    al_cons(acr_tls_crypto:hkdf_expand_label_h(Hl, Master, "c ap traffic", Th, Hl), acr_tls_crypto:hkdf_expand_label_h(Hl, Master, "s ap traffic", Th, Hl)).
 
-%% Finished verify_data: HMAC of the transcript hash under the finished key of base.
+%% Finished verify_data: HMAC of the transcript hash under the finished key of base (HMAC-SHA384 for a 48-byte
+%% SHA-384 traffic secret, else HMAC-SHA256).
 % -spec finished_mac(string(), string()) -> string().
 finished_mac(Base, Th) ->
-    hmac_sha256(acr_tls:hkdf_expand_label(Base, "finished", "", 32), Th).
+    acr_tls_crypto:tls13_finished_verify(Base, Th).
 
 %% TLS 1.3 CertificateVerify signed content for the server.
 % -spec cv_content(string()) -> string().

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 3 structs | 70 effectful]
+// [Alien pure view (go) | 179 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -211,7 +211,7 @@ func alSliceHeadOpt[T any](xs []T) *T {
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -258,12 +258,12 @@ func random32() string {
 	}
 }
 
-// Independent handshake secrets expanded with HKDF from one OS CSPRNG random32 seed:
-// an ephemeral X25519 key, a hello random, and 64 bytes of ML-KEM randomness.
+// Independent handshake secrets expanded with HKDF from one seed (a fresh OS CSPRNG random32 unless eseed is a
+// 32-byte single-use acr_tls_vault seed): an ephemeral X25519 key, a hello random, 64 bytes of ML-KEM randomness.
 // local
 // !caps: !fs-ro
-func tlsRandSet() []any {
-	seed := random32()
+func tlsRandSet(eseed string) []any {
+	seed := func() any { if (alLen(eseed) == 32) { return eseed }; return random32() }()
 	return []any{
 		hkdfExpandLabelImpl(seed, "alien key share", "", 32),
 		hkdfExpandLabelImpl(seed, "alien hello random", "", 32),
@@ -1561,7 +1561,7 @@ func tlsClientShared(group int64, priv string, kseed string, share string) *stri
 // Fails closed before connecting unless tls-client-trust-ok holds.
 // local
 // !caps: (!io !fs-ro)
-func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int64, tkt *Tlsclientticket, scope string, baseSec int64, baseNs int64) *TLSConnection {
+func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int64, tkt *Tlsclientticket, scope string, baseSec int64, baseNs int64, eseed string) *TLSConnection {
 	if (!alTruthy(tlsClientTrustOk(cfg))) {
 		return nil
 	} else {
@@ -1570,7 +1570,7 @@ func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int6
 		if (fd == nil) {
 			return nil
 		} else {
-			rnd := tlsRandSet()
+			rnd := tlsRandSet(eseed)
 			priv := alAt(rnd, 0)
 			kseed := alAt(rnd, 2)
 			shares := tlsClientShares(tlsclientcfgGroups(cfg), priv, kseed, nil)
@@ -1641,7 +1641,7 @@ func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int6
 // local
 // !caps: (!io !fs-ro)
 func tlsConnectImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int64) *TLSConnection {
-	return tlsConnectPskImpl(host, port, cfg, timeoutMs, nil, "", 0, 0)
+	return tlsConnectPskImpl(host, port, cfg, timeoutMs, nil, "", 0, 0, "")
 }
 
 // Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
@@ -1694,7 +1694,8 @@ func acrTlsConnectCa(host string, port int64, sni string, caPemOrPath string) *T
 // and match the RFC 6125 identity sni, or host when sni is ""), 'pin (32-byte Ed25519 key), 'alpn
 // ("h2,http/1.1"), 'cipher-pref ("aes128gcm", "aes256gcm" or "chacha20"), 'groups ("x25519mlkem768,x25519"
 // default, sending both shares; "x25519" or "x25519mlkem768" alone), 'timeout-ms, the client identity options of tls-client-identity, and
-// 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set).
+// 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set), and
+// 'ephemeral-seed (32 bytes, single use: the key-share / hello-random / ML-KEM seed, see acr-tls-connect-vault).
 // Without 'ca-pem, 'pin or that opt-in, and for any invalid option, it returns nil before connecting.
 // !caps: (!io !fs-ro)
 func acrTlsConnectOpts(host string, port int64, sni string, opts map[AlSym]string) *TLSConnection {
@@ -1722,6 +1723,7 @@ func acrTlsConnectOpts(host string, port int64, sni string, opts map[AlSym]strin
 		(timeout < 0) ||
 		(!(alTruthy(tlsAlpnCsvOk(alpnS, 0)))) ||
 		(!(alEqual(pin, "") || (alLen(pin) == 32))) ||
+		(!(alTruthy(member(alLen(alMapGetOr(opts, alSym("ephemeral-seed"), "")), []any{0, 32})))) ||
 		(!(alTruthy(insecure) || alEqual(verifyOpt, "false"))) ||
 		(alEqual(caArg, "") && alEqual(pin, "") && (!alTruthy(insecure))) ||
 		((!(alEqual(caArg, ""))) && (!alTruthy(httpsWireAtomP(idName))))) {
@@ -1748,7 +1750,17 @@ func acrTlsConnectOpts(host string, port int64, sni string, opts map[AlSym]strin
 		baseNs := sysTimeNs()
 		baseSec := func() any { if (now > 0) { return now }; return 0 }()
 		tkt := func() any { if ((baseSec > 0) && (alLen(tktRaw) > 32) && alTruthy(bytesCtEq(alSub(tktRaw, 0, 32), scope))) { return tlsPskDecodeClientTicket(alSub(tktRaw, 32, alLen(tktRaw)), baseSec) }; return nil }()
-		return tlsConnectPskImpl(host, port, cfg, timeout, tkt, scope, baseSec, baseNs)
+		return tlsConnectPskImpl(
+			host,
+			port,
+			cfg,
+			timeout,
+			tkt,
+			scope,
+			baseSec,
+			baseNs,
+			alMapGetOr(opts, alSym("ephemeral-seed"), ""),
+		)
 	}
 }
 
@@ -2552,7 +2564,7 @@ func tlsServerAuthTranscript(cfg TLSServerCfg, tr string, cipher int64, alpn str
 // local
 // !caps: (!io !fs-ro)
 func tlsServerHello(fd int64, cfg TLSServerCfg, deadline int64, hrrPfx string, ch string, hello Tlshello, cipher int64, ccsSent bool, kx struct{ Head int64; Tail string }) *TLSConnection {
-	rnd := tlsRandSet()
+	rnd := tlsRandSet("")
 	ks := tlsServerKex(kx, alAt(rnd, 0), alAt(rnd, 2))
 	sid := alAt(hello, 1)
 	if (ks == nil) {
@@ -3510,6 +3522,11 @@ func tlsScrubbedP(c TLSConnection) bool {
 	return ((tlsconnectionFd(c) == -1) &&
 		(tlsconnmetaEpoch(m) == -1) &&
 		alEqual(alCat(tlsconnectionCKey(c), tlsconnectionCIv(c), tlsconnectionSKey(c), tlsconnectionSIv(c), tlsconnectionCSecret(c), tlsconnectionSSecret(c), tlsconnmetaResSecret(m), tlsconnmetaTicket(m), tlsconnmetaRbuf(m)), ""))
+}
+
+// Live client and server application traffic secrets and resumption secret, concatenated (for SecretBuf vaults).
+func acrTlsSessionSecrets(conn TLSConnection) string {
+	return alCat(tlsconnectionCSecret(conn), tlsconnectionSSecret(conn), tlsconnmetaResSecret(tlsconnectionMeta(conn)))
 }
 
 // acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept).

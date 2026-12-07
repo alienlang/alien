@@ -37,6 +37,8 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 import acr_tls as tls
 
+import acr_tls_crypto as tc
+
 # Encode the low 8 bits of v as one byte.
 def acr_quic_wire__b1(v: int) -> str:
     return bytes_byte((v & 255))
@@ -997,28 +999,33 @@ def acr_quic_wire__peer_tp_flow(m: dict[int, str], fl: AcrQuicWire__QFlow, clien
 def acr_quic_wire__hs_wrap(mt: int, body: str) -> str:
     return (acr_quic_wire__b1(mt) + acr_quic_wire__be24(al_len(body)) + body)
 
-# TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash.
+# TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the (EC)DHE secret and hello transcript hash; a 48-byte
+# hash selects the TLS_AES_256_GCM_SHA384 schedule (HKDF-SHA384, 48-byte secrets), any other SHA-256.
 def acr_quic_wire__hs_secrets(shared: str, th: str) -> list[str]:
-    z = acr_quic_wire__zeros(32)
-    early = tls.hkdf_extract(z, z)
-    hs = tls.hkdf_extract(tls.derive_secret(early, "derived", ""), shared)
+    hl = (48 if al_num_eq(al_len(th), 48) else 32)
+    z = acr_quic_wire__zeros(hl)
+    early = tc.hkdf_extract_h(hl, z, z)
+    hs = tc.hkdf_extract_h(hl, tc.derive_secret_h(hl, early, "derived", ""), shared)
     return [
         hs,
-        tls.hkdf_expand_label(hs, "c hs traffic", th, 32),
-        tls.hkdf_expand_label(hs, "s hs traffic", th, 32)
+        tc.hkdf_expand_label_h(hl, hs, "c hs traffic", th, hl),
+        tc.hkdf_expand_label_h(hl, hs, "s hs traffic", th, hl)
     ]
 
-# TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
+# TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash (SHA-384 when the
+# hash is 48 bytes).
 def acr_quic_wire__ap_secrets(hs: str, th: str) -> tuple[str, str]:
-    master = tls.hkdf_extract(tls.derive_secret(hs, "derived", ""), acr_quic_wire__zeros(32))
+    hl = (48 if al_num_eq(al_len(th), 48) else 32)
+    master = tc.hkdf_extract_h(hl, tc.derive_secret_h(hl, hs, "derived", ""), acr_quic_wire__zeros(hl))
     return cons(
-        tls.hkdf_expand_label(master, "c ap traffic", th, 32),
-        tls.hkdf_expand_label(master, "s ap traffic", th, 32)
+        tc.hkdf_expand_label_h(hl, master, "c ap traffic", th, hl),
+        tc.hkdf_expand_label_h(hl, master, "s ap traffic", th, hl)
     )
 
-# Finished verify_data: HMAC of the transcript hash under the finished key of base.
+# Finished verify_data: HMAC of the transcript hash under the finished key of base (HMAC-SHA384 for a 48-byte
+# SHA-384 traffic secret, else HMAC-SHA256).
 def acr_quic_wire__finished_mac(base: str, th: str) -> str:
-    return hmac_sha256(tls.hkdf_expand_label(base, "finished", "", 32), th)
+    return tc.tls13_finished_verify(base, th)
 
 # TLS 1.3 CertificateVerify signed content for the server.
 def acr_quic_wire__cv_content(th: str) -> str:
