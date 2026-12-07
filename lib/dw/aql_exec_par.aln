@@ -23,6 +23,7 @@
   (import dw.aql_exec_vec :as sv)
   (import dw.aql_exec_fast :as sf)
   (import dw.aql_exec_ext :as ext)
+  (import dw.aql_exec_semi :as sj)
 
   ;; Build W balanced contiguous range pairs [(lo_0 . hi_0) ... (lo_{W-1} . hi_{W-1})] over [0..n).
   (def- make-ranges ((w i64) (nw i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
@@ -810,6 +811,16 @@
                              (kind p/DwJoinKind) (l p/DwPlan) (r p/DwPlan)
                              (lks (pvec i64)) (rks (pvec i64)) (resid (? p/DwPred)))
                             -> (res/Result (? c/DwTable) s/DwErr) !actors
+    (match (try-par-semi-table nw tables kind l r lks rks resid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mt)
+       (if (null mt) (par-eval-join-materialized nw cfg tables kind l r lks rks resid) (res/Ok mt)))))
+
+  ;; Keep the existing materialized hash/probe path for unsupported join shapes and sparse key spans.
+  (def- par-eval-join-materialized ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
+                                    (kind p/DwJoinKind) (l p/DwPlan) (r p/DwPlan)
+                                    (lks (pvec i64)) (rks (pvec i64)) (resid (? p/DwPred)))
+                                   -> (res/Result (? c/DwTable) s/DwErr) !actors
     (let ((nk (pvec-len lks)))
       (if (or (not (null resid)) (not (fx= nk (pvec-len rks)))
               (not (or (fx= nk 1) (and (fx= nk 2) (match kind (p/JoinInner t) (_ nil))))))
@@ -952,6 +963,22 @@
                  (anm (p/dwaggspec-alias (pvec-ref aggs2 0))))
             (res/Ok (ext/dw-ext-cols->d1h-table dpl ps knm anm)))))))
 
+  ;; PlanProject(PlanHashJoin JoinInner l r) as a columnar table: fused projected probe, else join then project.
+  (def- par-eval-proj-join-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (l p/DwPlan) (r p/DwPlan)
+                                  (lks (pvec i64)) (rks (pvec i64)) (es (pvec p/DwExpr)) (nms (pvec str)))
+                                 -> (res/Result (? c/DwTable) s/DwErr) !actors
+    (if (and (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1))
+      (match (try-par-proj-join-table nw cfg tables l r (pvec-ref lks 0) (pvec-ref rks 0) es nms)
+        ((res/Err e) (res/Err e))
+        ((res/Ok mt)
+         (if (not (null mt)) (res/Ok mt)
+           (match (par-eval-table nw cfg tables (p/PlanHashJoin (p/JoinInner) l r lks rks nil nil))
+             ((res/Err e) (res/Err e))
+             ((res/Ok mtbl) (res/Ok (if (null mtbl) nil (sv/dw-vec-project-table mtbl es nms))))))))
+      (match (par-eval-table nw cfg tables (p/PlanHashJoin (p/JoinInner) l r lks rks nil nil))
+        ((res/Err e) (res/Err e))
+        ((res/Ok mtbl) (res/Ok (if (null mtbl) nil (sv/dw-vec-project-table mtbl es nms)))))))
+
   ;; Parallel columnar sub-plan evaluator (supports parallel PlanScan CTEs, chained multi-way joins & fused LEFT-JOIN-COUNT!).
   (def- par-eval-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (pl p/DwPlan))
                        -> (res/Result (? c/DwTable) s/DwErr) !actors
@@ -1005,18 +1032,14 @@
                    (match (concat-worker-chunks wres (pvec-empty))
                      ((res/Err e) (res/Err e))
                      ((res/Ok chs) (res/Ok (par-chunks->table nw out-sc chs)))))))))))
+      ((p/PlanProject (p/PlanHashJoin p/JoinInner (p/PlanHashJoin p/JoinInner l0 r0 lks0 rks0 nil b0) r lks rks nil b1) es nms)
+       (match (try-par-multi-probe nw cfg tables (p/PlanHashJoin (p/JoinInner) (p/PlanHashJoin (p/JoinInner) l0 r0 lks0 rks0 nil b0) r lks rks nil b1) es nms)
+         ((res/Err e) (res/Err e))
+         ((res/Ok mt)
+          (if (not (null mt)) (res/Ok mt)
+            (par-eval-proj-join-table nw cfg tables (p/PlanHashJoin (p/JoinInner) l0 r0 lks0 rks0 nil b0) r lks rks es nms)))))
       ((p/PlanProject (p/PlanHashJoin p/JoinInner l r lks rks nil _) es nms)
-       (if (and (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1))
-         (match (try-par-proj-join-table nw cfg tables l r (pvec-ref lks 0) (pvec-ref rks 0) es nms)
-           ((res/Err e) (res/Err e))
-           ((res/Ok mt)
-            (if (not (null mt)) (res/Ok mt)
-              (match (par-eval-table nw cfg tables (p/PlanHashJoin (p/JoinInner) l r lks rks nil nil))
-                ((res/Err e) (res/Err e))
-                ((res/Ok mtbl) (res/Ok (if (null mtbl) nil (sv/dw-vec-project-table mtbl es nms))))))))
-         (match (par-eval-table nw cfg tables (p/PlanHashJoin (p/JoinInner) l r lks rks nil nil))
-           ((res/Err e) (res/Err e))
-           ((res/Ok mtbl) (res/Ok (if (null mtbl) nil (sv/dw-vec-project-table mtbl es nms)))))))
+       (par-eval-proj-join-table nw cfg tables l r lks rks es nms))
       ((p/PlanFilter (p/PlanHashAgg (p/PlanScan tn proj spred) gcs aggs) hpred)
        (try-par-d1h-table nw tables tn proj spred gcs aggs hpred))
       ((p/PlanHashJoin kind l r lks rks resid _)
@@ -1520,6 +1543,7 @@
                  (_ (res/Ok nil))))))))
       (_ (res/Ok nil))))
 
+  ;; Try fused HAVING paths before applying an ordinary filter to the aggregate results.
   (def- par-eval-filter-plan ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
                               (pl p/DwPlan) (inp p/DwPlan) (pred p/DwPred)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (match inp
@@ -1546,16 +1570,267 @@
                (if (car pr) (res/Ok (cdr pr))
                  (match (dw-par-eval-plan nw cfg tables inp)
                    ((res/Err e) (res/Err e)) ((res/Ok rs) (par-filter-rows rs pred nil)))))))))
-      (_
-       (match (par-eval-table nw cfg tables pl)
+      ((p/PlanHashAgg (p/PlanHashJoin kind (p/PlanScan ltn lproj lpred) r lks rks nil _) gcs aggs)
+       (match (if (and (fx>= (sj/dw-semi-mode kind) 0) (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1) (map-has tables ltn)
+                       (sv/dw-vec-identity-proj-p lproj (s/dw-schema-col-count (c/dwtable-schema (map-get-or tables ltn (c/dw-table-from-stripes (s/make-dwschema "" (pvec-empty) (pvec-empty) 0) (pvec-empty)))))))
+                (try-par-semi-agg nw tables kind ltn lpred r (pvec-ref lks 0) (pvec-ref rks 0) gcs aggs pred)
+                (res/Ok (cons nil nil)))
          ((res/Err e) (res/Err e))
-         ((res/Ok mtbl)
-          (if (not (null mtbl))
-            (res/Ok (re/dw-table->rows mtbl))
-            (match (dw-par-eval-plan nw cfg tables inp)
-              ((res/Err e) (res/Err e)) ((res/Ok rs) (par-filter-rows rs pred nil)))))))))
+         ((res/Ok pr) (if (car pr) (res/Ok (cdr pr)) (par-eval-filter-generic nw cfg tables pl inp pred)))))
+      (_ (par-eval-filter-generic nw cfg tables pl inp pred))))
 
-  ;; Top-level W-thread parallel morsel physical evaluator for ANY DwPlan (bit-exact with T=1!).
+  ;; Generic PlanFilter: columnar sub-plan when possible, else rows + 3VL filter.
+  (def- par-eval-filter-generic ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
+                                 (pl p/DwPlan) (inp p/DwPlan) (pred p/DwPred)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+    (match (par-eval-table nw cfg tables pl)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mtbl)
+       (if (not (null mtbl))
+         (res/Ok (re/dw-table->rows mtbl))
+         (match (dw-par-eval-plan nw cfg tables inp)
+           ((res/Err e) (res/Err e)) ((res/Ok rs) (par-filter-rows rs pred nil)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused Semi/Anti Bitsets & Multi-Probe Join Shells (kernels: dw.aql_exec_semi)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unwrap worker partial bitsets in ascending worker order.
+  (def- unwrap-bits-results ((rs (list (res/Result ext/DwBitSetJoin s/DwErr))) (acc (list ext/DwBitSetJoin)))
+                            -> (res/Result (list ext/DwBitSetJoin) s/DwErr)
+    (if (null rs) (res/Ok (reverse acc))
+      (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok b) (unwrap-bits-results (cdr rs) (cons b acc))))))
+
+  ;; OR-merge streaming build slices. Probe clipping is sound only if skipped build rows cannot error
+  ;; and the join does not depend on empty-build or NULL-build metadata (NULL-aware anti).
+  (def- try-par-build-bitset-scan ((nw i64) (tables (map str c/DwTable)) (r p/DwPlan) (rk i64)
+                                   (prng (? (pair i64 i64)))) -> (res/Result (? ext/DwBitSetJoin) s/DwErr) !actors
+    (let ((src (sj/dw-semi-scan-source tables r rk)))
+      (if (null src) (res/Ok nil)
+        (let* ((tbl (vec-ref src 0)) (kc (vec-ref src 1)) (pred (vec-ref src 2))
+               (clip (and (not (null prng)) (or (null pred) (p/dw-pred-total-p pred))))
+               (kr (sj/dw-semi-key-range tbl kc pred)))
+          (if (null kr) (res/Ok nil)
+            (let* ((lo (if (and (not (null prng)) clip (fx> (car prng) (car kr))) (car prng) (car kr)))
+                   (hi (if (and (not (null prng)) clip (fx< (cdr prng) (cdr kr))) (cdr prng) (cdr kr))))
+              (cond
+                ((and clip (fx< hi lo)) (res/Ok (sj/dw-semi-bits-merge nil 0 -1)))
+                ((and (fx<= lo hi) (or (fx< lo -1125899906842624) (fx> hi 1125899906842624) (fx> (fx- hi lo) 4194303))) (res/Ok nil))
+                (t
+                 (let* ((sc (c/dwtable-schema tbl))
+                        (work (if clip (sv/dw-vec-collect-key-range-work tbl pred kc lo hi)
+                                (sv/dw-vec-collect-stripe-work tbl pred)))
+                        (n (pvec-len work))
+                        (rs (pmap (lambda ((rg (pair i64 i64))) (sj/dw-semi-bits-slice sc work kc lo hi (car rg) (cdr rg)))
+                                  (make-ranges 0 (clamp-workers nw n) n nil))))
+                   (match (unwrap-bits-results rs nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok bs) (res/Ok (sj/dw-semi-bits-merge bs lo hi)))))))))))))
+
+  ;; Only SEMI may discard probe stripes with no matching key, and only for a total predicate.
+  (def- semi-probe-work ((tbl c/DwTable) (pred (? p/DwPred)) (lk i64) (mode i64) (kb ext/DwBitSetJoin))
+                        -> (pvec (pair c/DwChunk (? p/DwPred)))
+    (if (and (fx= mode 0) (or (null pred) (p/dw-pred-total-p pred)))
+      (let ((lo (ext/dwbitsetjoin-bmin kb)) (hi (ext/dwbitsetjoin-bmax kb)))
+        (if (fx> lo hi) (pvec-empty) (sv/dw-vec-collect-key-range-work tbl pred lk lo hi)))
+      (sv/dw-vec-collect-stripe-work tbl pred)))
+
+  ;; For a standalone filtering join, gather only the final probe rows, never the build rows.
+  (def- try-par-semi-table ((nw i64) (tables (map str c/DwTable)) (kind p/DwJoinKind) (l p/DwPlan) (r p/DwPlan)
+                            (lks (pvec i64)) (rks (pvec i64)) (resid (? p/DwPred))) -> (res/Result (? c/DwTable) s/DwErr) !actors
+    (let ((mode (sj/dw-semi-mode kind)))
+      (if (or (fx< mode 0) (not (null resid)) (not (fx= (pvec-len lks) 1)) (not (fx= (pvec-len rks) 1))) (res/Ok nil)
+        (match l
+          ((p/PlanScan tn proj pred)
+           (let ((lk (pvec-ref lks 0)) (rk (pvec-ref rks 0)))
+             (if (not (has tables tn)) (res/Ok nil)
+               (let* ((tbl (get tables tn)) (sc (c/dwtable-schema tbl)))
+                 (if (or (not (sj/dw-semi-int-key-p sc lk)) (not (sv/dw-vec-identity-proj-p proj (s/dw-schema-col-count sc)))) (res/Ok nil)
+                   (match (try-par-build-bitset-scan nw tables r rk (if (fx< mode 2) (sj/dw-semi-key-range tbl lk pred) nil))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok kb)
+                      (if (null kb) (res/Ok nil)
+                        (let* ((work (semi-probe-work tbl pred lk mode kb)) (n (pvec-len work))
+                               (rs (pmap (lambda ((rg (pair i64 i64)))
+                                           (match (sj/dw-semi-filter-slice sc work kb mode lk (car rg) (cdr rg))
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok its) (res/Ok (sv/dw-vec-mat-items its)))))
+                                         (make-ranges 0 (clamp-workers nw n) n nil))))
+                          (match (concat-worker-chunks rs (pvec-empty))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok cs) (res/Ok (par-chunks->table nw (sv/dw-vec-make-join-schema sc sc kind) cs)))))))))))))
+          (_ (res/Ok nil))))))
+
+  ;; COUNT(DISTINCT) over narrowed probe items: merge-free key-disjoint workers on a sorted group key (dcol >= 0),
+  ;; otherwise merge the partial hash states; HAVING fused into the finalize either way.
+  (def- par-semi-cd ((w i64) (lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (kb ext/DwBitSetJoin)
+                     (mode i64) (lk i64) (hpred (? p/DwPred)) (cdpl ext/DwGrpCdPlan) (dcol i64) (ranges (list (pair i64 i64))))
+                    -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr) !actors
+    (if (and (fx>= dcol 0) (fx> w 1))
+      (match (unwrap-rows-results
+               (pmap (lambda ((rg (pair i64 i64)))
+                       (match (sj/dw-semi-filter-slice lsc work kb mode lk (car rg) (cdr rg))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok its)
+                          (match (ext/dw-ext-grp-cd-slice lsc cdpl its 0 (pvec-len its))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok st0) (ext/dw-ext-grp-cd-finalize-having cdpl st0 hpred))))))
+                     (sj/dw-semi-key-split work dcol ranges 0 (pvec-len work) nil)) nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rs) (res/Ok (cons t rs))))
+      (match (unwrap-cd-results (pmap (lambda ((rg (pair i64 i64)))
+                                        (match (sj/dw-semi-filter-slice lsc work kb mode lk (car rg) (cdr rg))
+                                          ((res/Err e) (res/Err e))
+                                          ((res/Ok its) (ext/dw-ext-grp-cd-slice lsc cdpl its 0 (pvec-len its)))))
+                                      ranges) nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok sts)
+         (if (null sts) (res/Ok (cons t nil))
+           (match (ext/dw-ext-grp-cd-finalize-having cdpl (ext/dw-ext-grp-cd-merge sts) hpred)
+             ((res/Err e) (res/Err e))
+             ((res/Ok rs) (res/Ok (cons t rs)))))))))
+
+  ;; Apply an optional fused HAVING predicate to finalized group rows -> (handled . rows).
+  (def- having-rows ((hpred (? p/DwPred)) (rs (list (pvec s/DwVal)))) -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr)
+    (if (null hpred) (res/Ok (cons t rs))
+      (match (ext/dw-ext-eval-having-rows rs hpred nil) ((res/Err e) (res/Err e)) ((res/Ok fr) (res/Ok (cons t fr))))))
+
+  ;; Unwrap per-partition row results and concatenate them in ascending partition order.
+  (def- unwrap-rows-results ((rs (list (res/Result (list (pvec s/DwVal)) s/DwErr))) (acc (list (list (pvec s/DwVal)))))
+                            -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (null rs) (res/Ok (concat-row-lists (reverse acc) nil))
+      (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok r) (unwrap-rows-results (cdr rs) (cons r acc))))))
+
+  ;; Finalize global or grouped aggregates from selection-only probe slices.
+  (def- par-semi-agg-run ((nw i64) (st i64) (lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                          (kb ext/DwBitSetJoin) (mode i64) (lk i64) (aggs (pvec p/DwAggSpec)) (hpred (? p/DwPred))
+                          (gpl (? av/DwGrpPlan)) (cdpl (? ext/DwGrpCdPlan)) (dcol i64))
+                         -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr) !actors
+    (let* ((nw0 (pvec-len work)) (w (clamp-workers nw nw0)) (ranges (make-ranges 0 w nw0 nil)))
+      (cond
+        ((fx= st 0)
+         (match (fold-glob-results (pmap (lambda ((rg (pair i64 i64)))
+                                           (match (sj/dw-semi-filter-slice lsc work kb mode lk (car rg) (cdr rg))
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok its) (res/Ok (av/dw-vec-global-slice lsc nil its 0 (pvec-len its) aggs)))))
+                                         ranges) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok mg)
+            (match (av/dw-vec-global-finalize lsc (if (null mg) (av/dw-vec-global-slice lsc nil (pvec-empty) 0 0 aggs) mg))
+              ((res/Err e) (res/Err e)) ((res/Ok rs) (having-rows hpred rs))))))
+        ((and (fx= st 1) (not (null gpl)))
+         (match (unwrap-grp-results (pmap (lambda ((rg (pair i64 i64)))
+                                            (match (sj/dw-semi-filter-slice lsc work kb mode lk (car rg) (cdr rg))
+                                              ((res/Err e) (res/Err e))
+                                              ((res/Ok its) (res/Ok (av/dw-vec-grp-slice gpl its 0 (pvec-len its))))))
+                                          ranges) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok gs)
+            (if (null gs) (res/Ok (cons t nil))
+              (match (av/dw-vec-grp-finalize (par-merge-grps w gpl gs))
+                ((res/Err e) (res/Err e)) ((res/Ok rs) (having-rows hpred rs)))))))
+        ((and (fx= st 2) (not (null cdpl))) (par-semi-cd w lsc work kb mode lk hpred cdpl dcol ranges))
+        (t (res/Ok (cons nil nil))))))
+
+  ;; Fused PlanHashAgg(SEMI/ANTI/NULL-AWARE-ANTI join of a base scan): probe-range pushdown into a streaming build
+  ;; bitset, then the parallel probe pass aggregates surviving rows directly (no semi-joined table) -> (handled . rows).
+  (def- try-par-semi-agg ((nw i64) (tables (map str c/DwTable)) (kind p/DwJoinKind)
+                          (ltn str) (lpred (? p/DwPred)) (r p/DwPlan) (lk i64) (rk i64)
+                          (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)) (hpred (? p/DwPred)))
+                         -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr) !actors
+    (let* ((mode (sj/dw-semi-mode kind)) (empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+           (ltbl (map-get-or tables ltn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+           (lsc (c/dwtable-schema ltbl)) (ng (pvec-len gcs)) (exact (sj/dw-semi-exact-reductions-p lsc aggs 0))
+           (gpl (if (and exact (fx> ng 0)) (av/dw-vec-plan-grp ltbl gcs aggs) nil))
+           (cdpl (if (or (fx= ng 0) (not (null gpl))) nil (ext/dw-ext-plan-grp-cd ltbl gcs aggs)))
+           (st (cond ((and exact (fx= ng 0) (av/dw-vec-agg-can-fast-p lsc aggs)) 0)
+                     ((not (null gpl)) 1) ((not (null cdpl)) 2) (t -1))))
+      (if (or (fx< mode 0) (fx< st 0) (not (map-has tables ltn)) (not (sj/dw-semi-int-key-p lsc lk))
+              (and (not (null hpred)) (not (p/dw-pred-total-p hpred))))
+        (res/Ok (cons nil nil))
+        (let ((prng (if (fx< mode 2) (sj/dw-semi-key-range ltbl lk lpred) nil)))
+          (match (try-par-build-bitset-scan nw tables r rk prng)
+            ((res/Err e) (res/Err e))
+            ((res/Ok kb)
+             (if (null kb) (res/Ok (cons nil nil))
+               (par-semi-agg-run nw st lsc (semi-probe-work ltbl lpred lk mode kb) kb mode lk aggs hpred gpl cdpl
+                                 (if (and (fx= st 2) (fx> ng 0) (sj/dw-semi-sorted-asc-p ltbl (pvec-ref gcs 0))) (pvec-ref gcs 0) -1)))))))))
+
+  ;; Prefer selection-only aggregation for filtering joins, then preserve the normal fused join fallback.
+  (def- try-par-join-agg ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (kind p/DwJoinKind)
+                         (ltn str) (lpred (? p/DwPred)) (r p/DwPlan) (lk i64) (rk i64)
+                         (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)))
+                        -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr) !actors
+    (match (if (fx< (sj/dw-semi-mode kind) 0) (res/Ok (cons nil nil))
+             (try-par-semi-agg nw tables kind ltn lpred r lk rk gcs aggs nil))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (if (car pr) (res/Ok pr) (par-fused-join-agg nw cfg tables kind ltn lpred r lk rk gcs aggs)))))
+
+  ;; Left-deep INNER single-key join spine down to a base scan -> (base scan . bottom-up (right, lk, rk) list).
+  (def- mp-spine ((pl p/DwPlan) (acc (list (tuple p/DwPlan i64 i64)))) -> (? (pair p/DwPlan (list (tuple p/DwPlan i64 i64))))
+    (match pl
+      ((p/PlanHashJoin p/JoinInner l r lks rks nil _)
+       (if (and (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1)) (mp-spine l (cons (vec r (pvec-ref lks 0) (pvec-ref rks 0)) acc)) nil))
+      ((p/PlanScan _ _ _) (cons pl acc))
+      (_ nil)))
+
+  ;; Evaluate join build sides and their unique indexes in spine order (nil on any non-unique / non-int build).
+  (def- mp-build-lp ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (js (list (tuple p/DwPlan i64 i64)))
+                     (lsc s/DwSchema) (ln i64) (acc (list (pair sj/DwUniqIdx i64))))
+                    -> (res/Result (? (list (pair sj/DwUniqIdx i64))) s/DwErr) !actors
+    (if (null js) (res/Ok (reverse acc))
+      (let ((lk (vec-ref (car js) 1)) (rk (vec-ref (car js) 2)))
+        (if (or (fx>= lk ln) (not (sj/dw-semi-int-key-p lsc lk))) (res/Ok nil)
+          (match (par-eval-table nw cfg tables (vec-ref (car js) 0))
+            ((res/Err e) (res/Err e))
+            ((res/Ok mt)
+             (if (or (null mt) (not (sj/dw-semi-int-key-p (c/dwtable-schema mt) rk))) (res/Ok nil)
+               (let ((ix (sj/dw-uniq-idx-build mt rk)))
+                 (if (null ix) (res/Ok nil) (mp-build-lp nw cfg tables (cdr js) lsc ln (cons (cons ix lk) acc)))))))))))
+
+  ;; Fused PlanProject over a >= 2-way left-deep unique-key INNER join chain of a base scan: one parallel probe pass
+  ;; through all direct indexes that gathers ONLY the projected columns (no intermediate joined tables).
+  (def- try-par-multi-probe ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (jn p/DwPlan)
+                             (es (pvec p/DwExpr)) (nms (pvec str))) -> (res/Result (? c/DwTable) s/DwErr) !actors
+    (let ((cproj (extract-col-proj-lp es 0 (pvec-len es) (pvec-empty)))
+          (sp (mp-spine jn nil)))
+      (cond
+        ((null cproj) (res/Ok nil))
+        ((null sp) (res/Ok nil))
+        ((or (null (cdr sp)) (null (cdr (cdr sp)))) (res/Ok nil))
+        (t
+         (match (car sp)
+           ((p/PlanScan ltn lproj lpred)
+            (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+                   (ltbl (map-get-or tables ltn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+                   (lsc (c/dwtable-schema ltbl)) (ln (s/dw-schema-col-count lsc)))
+              (if (or (not (map-has tables ltn)) (not (sv/dw-vec-identity-proj-p lproj ln)) (not (sj/dw-probe-cols-p cproj ln 0))) (res/Ok nil)
+                (match (mp-build-lp nw cfg tables (cdr sp) lsc ln nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok bs) (if (null bs) (res/Ok nil) (par-multi-probe-run nw ltbl lsc lpred bs cproj nms)))))))
+           (_ (res/Ok nil)))))))
+
+  ;; Collect the sequential probe index/key arrays used by every worker.
+  (def- mp-arrays ((bs (list (pair sj/DwUniqIdx i64))) (ixs (pvec sj/DwUniqIdx)) (lks (pvec i64)))
+                  -> (pair (pvec sj/DwUniqIdx) (pvec i64))
+    (if (null bs) (cons ixs lks)
+      (mp-arrays (cdr bs) (pvec-push ixs (car (car bs))) (pvec-push lks (cdr (car bs))))))
+
+  ;; Parallel multi-probe pass gathers only columns from the original probe, in scan order.
+  (def- par-multi-probe-run ((nw i64) (ltbl c/DwTable) (lsc s/DwSchema) (lpred (? p/DwPred))
+                             (bs (list (pair sj/DwUniqIdx i64))) (proj (pvec i64)) (nms (pvec str)))
+                            -> (res/Result (? c/DwTable) s/DwErr) !actors
+    (let* ((ar (mp-arrays bs (pvec-empty) (pvec-empty)))
+           (sc (rename-proj-schema lsc proj nms 0 (pvec-len proj) (pvec-empty)))
+           (work (sv/dw-vec-collect-stripe-work ltbl lpred)) (n (pvec-len work))
+           (rs (pmap (lambda ((rg (pair i64 i64)))
+                       (sj/dw-mp-slice lsc work (car ar) (cdr ar) proj (car rg) (cdr rg)))
+                     (make-ranges 0 (clamp-workers nw n) n nil))))
+      (match (concat-worker-chunks rs (pvec-empty))
+        ((res/Err e) (res/Err e))
+        ((res/Ok chs) (res/Ok (par-chunks->table nw sc chs))))))
+
+  ;; Top-level W-thread parallel morsel physical evaluator for ANY DwPlan: same row multiset as T=1, and the same
+  ;; row order whenever the plan is ordered (unordered GROUP output may come back in a different group order).
   (def dw-par-eval-plan ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (pl p/DwPlan))
                         -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (if (fx<= nw 1)
@@ -1596,7 +1871,7 @@
                      (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
                             (ltbl (map-get-or tables ltn (c/dw-table-from-stripes empty-sc (pvec-empty)))))
                        (sv/dw-vec-identity-proj-p lproj (s/dw-schema-col-count (c/dwtable-schema ltbl)))))
-              (match (par-fused-join-agg nw cfg tables kind ltn lpred r (pvec-ref lks 0) (pvec-ref rks 0) gcs aggs)
+              (match (try-par-join-agg nw cfg tables kind ltn lpred r (pvec-ref lks 0) (pvec-ref rks 0) gcs aggs)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pr)
                  (if (car pr)
@@ -1669,7 +1944,15 @@
            ((res/Err e) (res/Err e))
            ((res/Ok rs) (re/dw-exec-window-rows rs specs))))
         ((p/PlanWith nm cns cte body)
-         (match (try-fuse-with-lj-cnt nw cfg tables nm cte body)
+         (let ((inl (sj/dw-semi-inline-build tables nm (pvec-len cns) cte body)))
+           (if (null inl) (par-eval-with nw cfg tables nm cns cte body)
+             (dw-par-eval-plan nw cfg tables inl))))
+        (_ (sv/dw-vec-eval-plan cfg tables pl)))))
+
+  ;; Materialize shared and unsupported CTEs; preserve the existing left-join-count shortcut.
+  (def- par-eval-with ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (nm str) (cns (pvec str))
+                       (cte p/DwPlan) (body p/DwPlan)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+    (match (try-fuse-with-lj-cnt nw cfg tables nm cte body)
            ((res/Err e) (res/Err e))
            ((res/Ok mf)
             (if (not (null mf)) (res/Ok mf)
@@ -1682,7 +1965,6 @@
                      ((res/Err e) (res/Err e))
                      ((res/Ok crs)
                       (dw-par-eval-plan nw cfg (map-put tables nm (re/dw-rows->table nm cns crs)) body))))))))))
-        (_ (sv/dw-vec-eval-plan cfg tables pl)))))
 
   ;; End-to-end W-thread parallel AlienQL execution: parse -> bind -> optimize -> parallel physical execute!
   (def dw-aql-exec-par ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (aql-str str))
