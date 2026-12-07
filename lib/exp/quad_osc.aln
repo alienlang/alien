@@ -137,62 +137,106 @@
       (11 0.13052619222005157)
       (t 0.0)))
 
-  ;; Builds the 48-entry table cos(r * pi / 24) for r = 0..47 once per solve so DCT lookups are single loads.
-  (def- make-cos48-loop ((r i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= r 48) out
-      (let ((v (cond
-                 ((fx<= r 12) (cos24-val r))
-                 ((fx<= r 24) (f64- 0.0 (cos24-val (fx- 24 r))))
-                 ((fx<= r 36) (f64- 0.0 (cos24-val (fx- r 24))))
-                 (t (cos24-val (fx- 48 r))))))
-        (make-cos48-loop (fx+ r 1) (f64-vec-set out r v)))))
+  ;; Compile-time exact cos(r * pi / 24) literal for any integer r, matching cos24-val bit for bit.
+  (defmacro cos48-lit (r)
+    (let* ((m (mod r 48))
+           (v0 (lambda (idx)
+                 (cond ((= idx 0) 1.0) ((= idx 1) 0.9914448613738104) ((= idx 2) 0.9659258262890683)
+                       ((= idx 3) 0.9238795325112867) ((= idx 4) 0.8660254037844387) ((= idx 5) 0.7933533402912352)
+                       ((= idx 6) 0.7071067811865476) ((= idx 7) 0.6087614290087207) ((= idx 8) 0.5)
+                       ((= idx 9) 0.38268343236508984) ((= idx 10) 0.25881904510252074)
+                       ((= idx 11) 0.13052619222005157) (t 0.0)))))
+      (cond
+        ((<= m 12) (v0 m))
+        ((<= m 24) (let ((x (v0 (- 24 m)))) (if (= x 0.0) 0.0 (- 0.0 x))))
+        ((<= m 36) (let ((x (v0 (- m 24)))) (if (= x 0.0) 0.0 (- 0.0 x))))
+        (t (v0 (- 48 m))))))
 
-  ;; Samples f at 25 Chebyshev-Lobatto points into one 25-lane !f64-vec (0..12=fe, 13..24=fo; NaN in 0 on fail).
-  (def- sample-cheb24-in ((f qk/QuadFn) (c f64) (h f64) (cos48 f64-vec) (j i64) (fefo !f64-vec)) -> !f64-vec
+  ;; Samples f at 25 Chebyshev-Lobatto points into one reused 25-lane !f64-vec (0..12=fe, 13..24=fo; NaN in 0 on fail).
+  (def- sample-cheb24-in ((f qk/QuadFn) (c f64) (h f64) (j i64) (fefo !f64-vec)) -> !f64-vec
     (if (fx= j 12)
       (let ((fc (rawf (f c))))
         (if (fin fc) (f64-vec-set fefo 12 fc) (f64-vec-set fefo 0 (f64/ 0.0 0.0))))
-      (let* ((d (f64* h (f64-vec-ref cos48 j)))
+      (let* ((d (f64* h (cos24-val j)))
              (fp (rawf (f (f64+ c d)))) (fm (rawf (f (f64- c d)))))
         (if (and (fin fp) (fin fm))
-          (sample-cheb24-in f c h cos48 (fx+ j 1)
+          (sample-cheb24-in f c h (fx+ j 1)
             (f64-vec-set (f64-vec-set fefo j (f64* 0.5 (f64+ fp fm)))
               (fx+ j 13) (f64* 0.5 (f64- fp fm))))
           (f64-vec-set fefo 0 (f64/ 0.0 0.0))))))
 
-  ;; Accumulates the DCT-I cosine terms fefo[off+j] * cos48[(j*k) mod 48] for j = j0, j0+2, ... < 12 onto acc in
-  ;; increasing j (ang starts at (j0*k) mod 48, step2 = 2k <= 24), one parity at a time, so the even-j and odd-j
-  ;; sums each come back as a raw f64 rather than a boxed pair.
-  (def- dct24-half-sum ((fefo f64-vec) (cos48 f64-vec) (off i64) (j i64) (ang i64) (step2 i64) (acc f64)) -> f64
-    (if (fx>= j 12) acc
-      (let* ((a1 (fx+ ang step2)) (an (if (fx>= a1 48) (fx- a1 48) a1)))
-        (dct24-half-sum fefo cos48 off (fx+ j 2) an step2
-          (f64+ acc (f64* (f64-vec-ref fefo (fx+ off j)) (f64-vec-ref cos48 ang)))))))
+  ;; Unrolled 5-term even-j DCT-I sum over register variables (f2, f4, f6, f8, f10) at fixed compile-time k.
+  (defmacro dct-se (s0 k f2 f4 f6 f8 f10)
+    `(f64+ (f64+ (f64+ (f64+ (f64+ ,s0
+       (f64* ,f2 (cos48-lit ,(* 2 k))))
+       (f64* ,f4 (cos48-lit ,(* 4 k))))
+       (f64* ,f6 (cos48-lit ,(* 6 k))))
+       (f64* ,f8 (cos48-lit ,(* 8 k))))
+       (f64* ,f10 (cos48-lit ,(* 10 k)))))
 
-  ;; Binds ck = c24[k] and cm = c24[24-k] for k in 0..12 (c24[12] at k = 12) around body: the even-k sums run
-  ;; over the folded fefo[0..12] half, odd k over fefo[13..24], sharing one even and one odd pass per pair.
-  (defmacro dct24-bind (ck cm fefo cos48 k &rest body)
-    `(let* ((qd-k# ,k) (qd-fe# ,fefo) (qd-cs# ,cos48) (qd-ev# (fx= (fxand qd-k# 1) 0))
-            (qd-s0# (if qd-ev#
-                      (f64+ (f64* 0.5 (f64-vec-ref qd-fe# 0))
-                            (f64* (if (fx= (fxand (fx/ qd-k# 2) 1) 0) 0.5 -0.5) (f64-vec-ref qd-fe# 12)))
-                      (f64* 0.5 (f64-vec-ref qd-fe# 13))))
-            (qd-off# (if qd-ev# 0 13))
-            (qd-se# (dct24-half-sum qd-fe# qd-cs# qd-off# 2 (fx* 2 qd-k#) (fx* 2 qd-k#) qd-s0#))
-            (qd-so# (dct24-half-sum qd-fe# qd-cs# qd-off# 1 qd-k# (fx* 2 qd-k#) 0.0))
-            (qd-cp# (f64* 0.16666666666666666 (f64+ qd-se# qd-so#)))
-            (qd-cq# (f64* 0.16666666666666666 (f64- qd-se# qd-so#)))
-            (,ck (if (fx= qd-k# 0) (f64* 0.5 qd-cp#) qd-cp#))
-            (,cm (if (fx= qd-k# 0) (f64* 0.5 qd-cq#) qd-cq#)))
+  ;; Unrolled 6-term odd-j DCT-I sum over register variables (f1, f3, f5, f7, f9, f11) at fixed compile-time k.
+  (defmacro dct-so (k f1 f3 f5 f7 f9 f11)
+    `(f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0
+       (f64* ,f1 (cos48-lit ,k)))
+       (f64* ,f3 (cos48-lit ,(* 3 k))))
+       (f64* ,f5 (cos48-lit ,(* 5 k))))
+       (f64* ,f7 (cos48-lit ,(* 7 k))))
+       (f64* ,f9 (cos48-lit ,(* 9 k))))
+       (f64* ,f11 (cos48-lit ,(* 11 k)))))
+
+  ;; Computes exact (ck, cm) pair for even compile-time k in {0,2,4,6,8,10,12} from fe0..fe12 registers.
+  (defmacro dct-even-pair (k ck cm &rest body)
+    `(let* ((qe-s0# (f64+ (f64* 0.5 fe0) (f64* ,(if (= (mod (/ k 2) 2) 0) 0.5 -0.5) fe12)))
+            (qe-se# (dct-se qe-s0# ,k fe2 fe4 fe6 fe8 fe10))
+            (qe-so# (dct-so ,k fe1 fe3 fe5 fe7 fe9 fe11))
+            (qe-cp# (f64* 0.16666666666666666 (f64+ qe-se# qe-so#)))
+            (qe-cq# (f64* 0.16666666666666666 (f64- qe-se# qe-so#)))
+            (,ck (if (fx= ,k 0) (f64* 0.5 qe-cp#) qe-cp#))
+            (,cm (if (fx= ,k 0) (f64* 0.5 qe-cq#) qe-cq#)))
        ,@body))
 
-  ;; Fills c24[0..24] and aliased c12[0..12] (c12[k] = c24[k] + c24[24-k]) in only 13 paired passes.
-  (def- dct-fill-pair ((fefo f64-vec) (cos48 f64-vec) (k i64) (c24 !f64-vec)) -> !f64-vec
-    (if (fx> k 12) c24
-      (dct24-bind ck cm fefo cos48 k
-        (if (fx= k 12)
-          (f64-vec-set c24 12 ck)
-          (dct-fill-pair fefo cos48 (fx+ k 1) (f64-vec-set (f64-vec-set c24 k ck) (fx- 24 k) cm))))))
+  ;; Computes exact (ck, cm) pair for odd compile-time k in {1,3,5,7,9,11} from fo0..fo11 registers.
+  (defmacro dct-odd-pair (k ck cm &rest body)
+    `(let* ((qo-s0# (f64* 0.5 fo0))
+            (qo-se# (dct-se qo-s0# ,k fo2 fo4 fo6 fo8 fo10))
+            (qo-so# (dct-so ,k fo1 fo3 fo5 fo7 fo9 fo11))
+            (,ck (f64* 0.16666666666666666 (f64+ qo-se# qo-so#)))
+            (,cm (f64* 0.16666666666666666 (f64- qo-se# qo-so#))))
+       ,@body))
+
+  ;; Fills even Chebyshev coefficients c24[0,2,..,24] in one register-resident pass for QAWC.
+  (def- dct-fill-even ((fefo f64-vec) (c24 !f64-vec)) -> !f64-vec
+    (let ((fe0 (f64-vec-ref fefo 0)) (fe1 (f64-vec-ref fefo 1)) (fe2 (f64-vec-ref fefo 2))
+          (fe3 (f64-vec-ref fefo 3)) (fe4 (f64-vec-ref fefo 4)) (fe5 (f64-vec-ref fefo 5))
+          (fe6 (f64-vec-ref fefo 6)) (fe7 (f64-vec-ref fefo 7)) (fe8 (f64-vec-ref fefo 8))
+          (fe9 (f64-vec-ref fefo 9)) (fe10 (f64-vec-ref fefo 10)) (fe11 (f64-vec-ref fefo 11))
+          (fe12 (f64-vec-ref fefo 12)))
+      (dct-even-pair 0 c0 c24v
+        (dct-even-pair 2 c2 c22
+          (dct-even-pair 4 c4 c20
+            (dct-even-pair 6 c6 c18
+              (dct-even-pair 8 c8 c16
+                (dct-even-pair 10 c10 c14
+                  (dct-even-pair 12 c12 _c12m
+                    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c24 0 c0)
+                        24 c24v) 2 c2) 22 c22) 4 c4) 20 c20) 6 c6) 18 c18) 8 c8) 16 c16) 10 c10) 14 c14) 12 c12))))))))))
+
+  ;; Fills odd Chebyshev coefficients c24[1,3,..,23] in one register-resident pass for QAWC.
+  (def- dct-fill-odd ((fefo f64-vec) (c24 !f64-vec)) -> !f64-vec
+    (let ((fo0 (f64-vec-ref fefo 13)) (fo1 (f64-vec-ref fefo 14)) (fo2 (f64-vec-ref fefo 15))
+          (fo3 (f64-vec-ref fefo 16)) (fo4 (f64-vec-ref fefo 17)) (fo5 (f64-vec-ref fefo 18))
+          (fo6 (f64-vec-ref fefo 19)) (fo7 (f64-vec-ref fefo 20)) (fo8 (f64-vec-ref fefo 21))
+          (fo9 (f64-vec-ref fefo 22)) (fo10 (f64-vec-ref fefo 23)) (fo11 (f64-vec-ref fefo 24)))
+      (dct-odd-pair 1 c1 c23
+        (dct-odd-pair 3 c3 c21
+          (dct-odd-pair 5 c5 c19
+            (dct-odd-pair 7 c7 c17
+              (dct-odd-pair 9 c9 c15
+                (dct-odd-pair 11 c11 c13
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c24 1 c1)
+                      23 c23) 3 c3) 21 c21) 5 c5) 19 c19) 7 c7) 17 c17) 9 c9) 15 c15) 11 c11) 13 c13)))))))))
 
   ;; Builds aliased c12[0..12] directly from c24[0..24] (exact identity: c12[k] = c24[k] + c24[24-k]).
   (def- alias-c12 ((c24 f64-vec) (k i64) (out !f64-vec)) -> !f64-vec
@@ -201,51 +245,103 @@
         (alias-c12 c24 (fx+ k 1) (f64-vec-set out k v)))))
 
   ;; Computes both 24-degree and 12-degree Chebyshev expansions from 25 samples of f on [a, b].
-  (def- cheb24-12 ((f qk/QuadFn) (a f64) (b f64) (cos48 f64-vec)) -> (values f64-vec f64-vec bool)
+  (def- cheb24-12 ((f qk/QuadFn) (a f64) (b f64) (fefo !f64-vec)) -> (values f64-vec f64-vec bool)
     (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (h (f64- (f64* 0.5 b) (f64* 0.5 a)))
-           (fefo (sample-cheb24-in f c h cos48 0 (f64-vec-make 25 0.0))))
-      (if (not (fin (f64-vec-ref fefo 0)))
+           (fs (sample-cheb24-in f c h 0 fefo)))
+      (if (not (fin (f64-vec-ref fs 0)))
         (values (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) nil)
-        (let ((c24 (dct-fill-pair fefo cos48 0 (f64-vec-make 25 0.0))))
+        (let ((c24 (dct-fill-odd fs (dct-fill-even fs (f64-vec-make 25 0.0)))))
           (values c24 (alias-c12 c24 0 (f64-vec-make 13 0.0)) t)))))
 
-  ;; Fused paired QAWO DCT-I + Chebyshev-aliased 12/24 dot product (13 paired passes, zero c24/c12 allocs).
-  (def- qawo-fused-dot ((fefo f64-vec) (cos48 f64-vec) (ms f64-vec) (k i64)
-                        (ev24 f64) (od24 f64) (ev12 f64) (od12 f64) (tail f64))
-    -> (values f64 f64 f64 f64 f64)
-    (if (fx> k 12)
-      (values ev24 od24 ev12 od12 tail)
-      (dct24-bind ck cm fefo cos48 k
-        (let ((mk (f64-vec-ref ms k)) (even (fx= (fxand k 1) 0)))
-          (if (fx= k 12)
-            (let ((t12 (f64* ck mk)))
-              (values (f64+ ev24 t12) od24 (f64+ ev12 t12) od12 tail))
-            (let* ((mm (f64-vec-ref ms (fx- 24 k)))
-                   (t24 (f64+ (f64* ck mk) (f64* cm mm)))
-                   (t12 (f64* (f64+ ck cm) mk))
-                   (tailn (if (fx<= k 2) (f64+ tail (ab cm)) tail)))
-              (qawo-fused-dot fefo cos48 ms (fx+ k 1)
-                (if even (f64+ ev24 t24) ev24) (if even od24 (f64+ od24 t24))
-                (if even (f64+ ev12 t12) ev12) (if even od12 (f64+ od12 t12))
-                tailn)))))))
+  ;; Register-resident even-k fused QAWO DCT-I + moment dot product (reads fe[0..12] once, zero loops or cos loads).
+  (def- qawo-dot-even ((fefo &f64-vec) (ms &f64-vec) (moff i64)) -> (values f64 f64 f64 f64)
+    (let ((fe0 (f64-vec-ref fefo 0)) (fe1 (f64-vec-ref fefo 1)) (fe2 (f64-vec-ref fefo 2))
+          (fe3 (f64-vec-ref fefo 3)) (fe4 (f64-vec-ref fefo 4)) (fe5 (f64-vec-ref fefo 5))
+          (fe6 (f64-vec-ref fefo 6)) (fe7 (f64-vec-ref fefo 7)) (fe8 (f64-vec-ref fefo 8))
+          (fe9 (f64-vec-ref fefo 9)) (fe10 (f64-vec-ref fefo 10)) (fe11 (f64-vec-ref fefo 11))
+          (fe12 (f64-vec-ref fefo 12)))
+      (dct-even-pair 0 c0 c24
+        (dct-even-pair 2 c2 c22
+          (dct-even-pair 4 c4 c20
+            (dct-even-pair 6 c6 c18
+              (dct-even-pair 8 c8 c16
+                (dct-even-pair 10 c10 c14
+                  (dct-even-pair 12 c12 _c12m
+                    (let* ((m0 (f64-vec-ref ms moff)) (m24 (f64-vec-ref ms (fx+ moff 24)))
+                           (m2 (f64-vec-ref ms (fx+ moff 2))) (m22 (f64-vec-ref ms (fx+ moff 22)))
+                           (m4 (f64-vec-ref ms (fx+ moff 4))) (m20 (f64-vec-ref ms (fx+ moff 20)))
+                           (m6 (f64-vec-ref ms (fx+ moff 6))) (m18 (f64-vec-ref ms (fx+ moff 18)))
+                           (m8 (f64-vec-ref ms (fx+ moff 8))) (m16 (f64-vec-ref ms (fx+ moff 16)))
+                           (m10 (f64-vec-ref ms (fx+ moff 10))) (m14 (f64-vec-ref ms (fx+ moff 14)))
+                           (m12 (f64-vec-ref ms (fx+ moff 12)))
+                           (t12 (f64* c12 m12))
+                           (ev24 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0
+                                   (f64+ (f64* c0 m0) (f64* c24 m24)))
+                                   (f64+ (f64* c2 m2) (f64* c22 m22)))
+                                   (f64+ (f64* c4 m4) (f64* c20 m20)))
+                                   (f64+ (f64* c6 m6) (f64* c18 m18)))
+                                   (f64+ (f64* c8 m8) (f64* c16 m16)))
+                                   (f64+ (f64* c10 m10) (f64* c14 m14))) t12))
+                           (ev12 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0
+                                   (f64* (f64+ c0 c24) m0))
+                                   (f64* (f64+ c2 c22) m2))
+                                   (f64* (f64+ c4 c20) m4))
+                                   (f64* (f64+ c6 c18) m6))
+                                   (f64* (f64+ c8 c16) m8))
+                                   (f64* (f64+ c10 c14) m10)) t12)))
+                      (values ev24 ev12 c24 c22)))))))))))
+
+  ;; Register-resident odd-k fused QAWO DCT-I + moment dot product (reads fo[0..11] once, zero loops or cos loads).
+  (def- qawo-dot-odd ((fefo &f64-vec) (ms &f64-vec) (moff i64)) -> (values f64 f64 f64)
+    (let ((fo0 (f64-vec-ref fefo 13)) (fo1 (f64-vec-ref fefo 14)) (fo2 (f64-vec-ref fefo 15))
+          (fo3 (f64-vec-ref fefo 16)) (fo4 (f64-vec-ref fefo 17)) (fo5 (f64-vec-ref fefo 18))
+          (fo6 (f64-vec-ref fefo 19)) (fo7 (f64-vec-ref fefo 20)) (fo8 (f64-vec-ref fefo 21))
+          (fo9 (f64-vec-ref fefo 22)) (fo10 (f64-vec-ref fefo 23)) (fo11 (f64-vec-ref fefo 24)))
+      (dct-odd-pair 1 c1 c23
+        (dct-odd-pair 3 c3 c21
+          (dct-odd-pair 5 c5 c19
+            (dct-odd-pair 7 c7 c17
+              (dct-odd-pair 9 c9 c15
+                (dct-odd-pair 11 c11 c13
+                  (let* ((m1 (f64-vec-ref ms (fx+ moff 1))) (m23 (f64-vec-ref ms (fx+ moff 23)))
+                         (m3 (f64-vec-ref ms (fx+ moff 3))) (m21 (f64-vec-ref ms (fx+ moff 21)))
+                         (m5 (f64-vec-ref ms (fx+ moff 5))) (m19 (f64-vec-ref ms (fx+ moff 19)))
+                         (m7 (f64-vec-ref ms (fx+ moff 7))) (m17 (f64-vec-ref ms (fx+ moff 17)))
+                         (m9 (f64-vec-ref ms (fx+ moff 9))) (m15 (f64-vec-ref ms (fx+ moff 15)))
+                         (m11 (f64-vec-ref ms (fx+ moff 11))) (m13 (f64-vec-ref ms (fx+ moff 13)))
+                         (od24 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0
+                                 (f64+ (f64* c1 m1) (f64* c23 m23)))
+                                 (f64+ (f64* c3 m3) (f64* c21 m21)))
+                                 (f64+ (f64* c5 m5) (f64* c19 m19)))
+                                 (f64+ (f64* c7 m7) (f64* c17 m17)))
+                                 (f64+ (f64* c9 m9) (f64* c15 m15)))
+                                 (f64+ (f64* c11 m11) (f64* c13 m13))))
+                         (od12 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0
+                                 (f64* (f64+ c1 c23) m1))
+                                 (f64* (f64+ c3 c21) m3))
+                                 (f64* (f64+ c5 c19) m5))
+                                 (f64* (f64+ c7 c17) m7))
+                                 (f64* (f64+ c9 c15) m9))
+                                 (f64* (f64+ c11 c13) m11))))
+                    (values od24 od12 c23))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact Modified Chebyshev Moments for QAWO (Forward + Dual-Anchor Tridiagonal)
   ;; ---------------------------------------------------------------------------
 
-  ;; Forward recurrence for modified Chebyshev moments M[0..24] when |p| > 24 (unconditionally stable).
-  (def- mom-forward ((ap f64) (sp f64) (cp f64) (k i64) (m !f64-vec)) -> !f64-vec
+  ;; Register-carried 2-unrolled forward recurrence for M[0..24] at offset moff when |p| > 24 (zero loads, zero parity branch).
+  (def- mom-forward ((ap f64) (sp4 f64) (cp4 f64) (k i64) (mkm1 f64) (mk f64) (moff i64) (m !f64-vec)) -> !f64-vec
     (if (fx>= k 24) m
       (let* ((kf (f64 k)) (k2m1 (f64- (f64* kf kf) 1.0))
-             (mk (f64-vec-ref m k)) (mkm1 (f64-vec-ref m (fx- k 1)))
-             (nxt (if (fx= (fxand k 1) 1)
-                    (f64* (f64+ kf 1.0)
-                      (f64- (f64/ mkm1 (f64- kf 1.0))
-                            (f64/ (f64+ (f64* 2.0 mk) (f64/ (f64* 4.0 sp) k2m1)) ap)))
-                    (f64* (f64+ kf 1.0)
-                      (f64+ (f64/ mkm1 (f64- kf 1.0))
-                            (f64/ (f64+ (f64* 2.0 mk) (f64/ (f64* 4.0 cp) k2m1)) ap))))))
-        (mom-forward ap sp cp (fx+ k 1) (f64-vec-set m (fx+ k 1) nxt)))))
+             (m1 (f64* (f64+ kf 1.0)
+                   (f64+ (f64/ mkm1 (f64- kf 1.0))
+                         (f64/ (f64+ (f64* 2.0 mk) (f64/ cp4 k2m1)) ap))))
+             (k1 (fx+ k 1)) (kf1 (f64 k1)) (k1m1 (f64- (f64* kf1 kf1) 1.0))
+             (m2 (f64* (f64+ kf1 1.0)
+                   (f64- (f64/ mk (f64- kf1 1.0))
+                         (f64/ (f64+ (f64* 2.0 m1) (f64/ sp4 k1m1)) ap)))))
+        (mom-forward ap sp4 cp4 (fx+ k 2) m1 m2 moff
+          (f64-vec-set (f64-vec-set m (fx+ moff k1) m1) (fx+ moff (fx+ k 2)) m2)))))
 
   ;; Fills packed 5-lane-per-row tridiagonal workspace tb[5*i + 0..4] = (asub, d0, u1, u2, rhs) in place.
   (def- tri-build-in ((ap f64) (p2 f64) (sp f64) (cp f64) (m1 f64) (m2 f64) (start-m i64) (sz i64)
@@ -320,50 +416,58 @@
            ((s0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make sz 0.0) last xl) prev xp)))
       (values (tri-back-in (fx- sz 3) tb s0) mpiv)))
 
-  ;; Populates full moments M[0..24] from solved even moments v (shifted by start-m).
+  ;; Populates full moments M[0..24] at offset moff from solved even moments v (shifted by start-m).
   (def- fill-moments-from-v ((ap f64) (sp f64) (m0 f64) (m1 f64) (m2 f64) (v f64-vec) (start-m i64)
-                             (m-idx i64) (out !f64-vec)) -> !f64-vec
+                             (m-idx i64) (moff i64) (out !f64-vec)) -> !f64-vec
     (if (fx> m-idx 12) out
       (let* ((vm (cond ((fx= m-idx 0) m0) ((and (fx= m-idx 1) (fx= start-m 2)) m2)
                        (t (f64-vec-ref v (fx- m-idx start-m)))))
-             ((o1 !f64-vec) (f64-vec-set out (fx* 2 m-idx) vm)))
+             ((o1 !f64-vec) (f64-vec-set out (fx+ moff (fxshl m-idx 1)) vm)))
         (if (or (fx= m-idx 0) (fx= m-idx 12))
-          (fill-moments-from-v ap sp m0 m1 m2 v start-m (fx+ m-idx 1)
-            (if (fx= m-idx 0) (f64-vec-set o1 1 m1) o1))
+          (fill-moments-from-v ap sp m0 m1 m2 v start-m (fx+ m-idx 1) moff
+            (if (fx= m-idx 0) (f64-vec-set o1 (fx+ moff 1) m1) o1))
           (let* ((vp1 (f64-vec-ref v (fx- (fx+ m-idx 1) start-m)))
-                 (k (f64 (fx+ (fx* 2 m-idx) 1)))
+                 (k (f64 (fx+ (fxshl m-idx 1) 1)))
                  (odd-v (f64- (f64/ (f64* -2.0 sp) (f64- (f64* k k) 1.0))
                               (f64* (f64* 0.5 ap) (f64- (f64/ vp1 (f64+ k 1.0)) (f64/ vm (f64- k 1.0)))))))
-            (fill-moments-from-v ap sp m0 m1 m2 v start-m (fx+ m-idx 1)
-              (f64-vec-set o1 (fx+ (fx* 2 m-idx) 1) odd-v)))))))
+            (fill-moments-from-v ap sp m0 m1 m2 v start-m (fx+ m-idx 1) moff
+              (f64-vec-set o1 (fx+ moff (fx+ (fxshl m-idx 1) 1)) odd-v)))))))
 
-  ;; Flips sign on odd moments M[1, 3, ..., 23] when p < 0.
-  (def- negate-odd-moments ((m !f64-vec) (k i64)) -> !f64-vec
+  ;; Flips sign on odd moments M[1, 3, ..., 23] at offset moff when p < 0.
+  (def- negate-odd-moments ((m !f64-vec) (k i64) (moff i64)) -> !f64-vec
     (if (fx>= k 25) m
-      (negate-odd-moments (f64-vec-set m k (f64- 0.0 (f64-vec-ref m k))) (fx+ k 2))))
+      (let ((idx (fx+ moff k)))
+        (negate-odd-moments (f64-vec-set m idx (f64- 0.0 (f64-vec-ref m idx))) (fx+ k 2) moff))))
 
-  ;; Computes exact modified Chebyshev moments M[0..24](p) accurate to <= 2e-14 across all |p| > 4.
-  (def- qawo-moments ((p f64)) -> f64-vec
+  ;; Computes exact modified Chebyshev moments M[0..24](p) in place at ws[moff..moff+24] (zero allocation for |p| > 24).
+  (def- qawo-moments-in ((p f64) (moff i64) (ws !f64-vec)) -> !f64-vec
     (let* ((ap (ab p)) (sp (mp/sin ap)) (cp (mp/cos ap)) (p2 (f64* ap ap))
            (m0 (f64/ (f64* 2.0 sp) ap))
            (m1 (f64/ (f64* 2.0 (f64- sp (f64* ap cp))) p2))
            (m2 (f64/ (f64+ (f64* (f64* 2.0 (f64- p2 4.0)) sp) (f64* (f64* 8.0 ap) cp)) (f64* p2 ap)))
            ((raw !f64-vec)
              (if (f64> ap 24.0)
-               (mom-forward ap sp cp 2
-                 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 25 0.0) 0 m0) 1 m1) 2 m2))
+               (mom-forward ap (f64* 4.0 sp) (f64* 4.0 cp) 2 m1 m2 moff
+                 (f64-vec-set (f64-vec-set (f64-vec-set ws moff m0) (fx+ moff 1) m1) (fx+ moff 2) m2))
                (bind ((v2 f64-vec) (piv2 f64)) (solve-tri-anchor ap p2 sp cp m1 m2 2)
                  (let* ((lhs1 (f64+ (f64* (f64- 2.0 (f64/ p2 12.0)) m2) (f64* (f64/ p2 24.0) (f64-vec-ref v2 0))))
                         (rhs1 (f64- (f64- (f64/ (f64* -4.0 cp) 3.0) (f64* ap m1)) (f64/ (f64* ap sp) 12.0)))
                         (res2 (ab (f64- lhs1 rhs1))))
                    (if (and (fle res2 1.0e-10) (fge piv2 1.0e-3))
-                     (fill-moments-from-v ap sp m0 m1 m2 v2 2 0 (f64-vec-make 25 0.0))
+                     (fill-moments-from-v ap sp m0 m1 m2 v2 2 0 moff ws)
                      (bind ((v1 f64-vec) (piv1 f64)) (solve-tri-anchor ap p2 sp cp m1 m2 1)
                        (let ((res1 (ab (f64- (f64-vec-ref v1 0) m2))))
                          (if (fle res1 res2)
-                           (fill-moments-from-v ap sp m0 m1 m2 v1 1 0 (f64-vec-make 25 0.0))
-                           (fill-moments-from-v ap sp m0 m1 m2 v2 2 0 (f64-vec-make 25 0.0)))))))))))
-      (if (f64< p 0.0) (negate-odd-moments raw 1) raw)))
+                           (fill-moments-from-v ap sp m0 m1 m2 v1 1 0 moff ws)
+                           (fill-moments-from-v ap sp m0 m1 m2 v2 2 0 moff ws))))))))))
+      (if (f64< p 0.0) (negate-odd-moments raw 1 moff) raw)))
+
+  ;; Searches the active moment cache slots [0..cnt) in ws for an exact IEEE-754 match to p; returns slot or -1.
+  (def- mcache-find ((ws &f64-vec) (p f64) (s i64) (cnt i64)) -> i64
+    (cond
+      ((fx>= s cnt) -1)
+      ((f64= (f64-vec-ref ws (fx+ 32 (fx* s 26))) p) s)
+      (t (mcache-find ws p (fx+ s 1) cnt))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared Double-Ended Max-Error Heap for Adaptive QAWO and QAWC
@@ -371,67 +475,54 @@
 
   ;; Writes 4-lane interval record (a, b, v, e) into slot i of buf.
   (def- slot-set ((buf !f64-vec) (i i64) (a f64) (b f64) (v f64) (e f64)) -> !f64-vec
-    (let ((k (fx* 4 i)))
+    (let ((k (fxshl i 2)))
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf k a) (fx+ k 1) b) (fx+ k 2) v) (fx+ k 3) e)))
 
-  ;; Swaps 4-lane interval records at slots i and j in place.
-  (def- slot-swap ((buf !f64-vec) (i i64) (j i64)) -> !f64-vec
-    (let* ((ki (fx* 4 i)) (kj (fx* 4 j))
-           (a0 (f64-vec-ref buf ki)) (a1 (f64-vec-ref buf (fx+ ki 1)))
-           (a2 (f64-vec-ref buf (fx+ ki 2))) (a3 (f64-vec-ref buf (fx+ ki 3)))
-           (b0 (f64-vec-ref buf kj)) (b1 (f64-vec-ref buf (fx+ kj 1)))
-           (b2 (f64-vec-ref buf (fx+ kj 2))) (b3 (f64-vec-ref buf (fx+ kj 3))))
-      (slot-set (slot-set buf i b0 b1 b2 b3) j a0 a1 a2 a3)))
+  ;; Copies 4-lane interval record from slot src to slot dst in place.
+  (def- slot-copy ((buf !f64-vec) (dst i64) (src i64)) -> !f64-vec
+    (let* ((kd (fxshl dst 2)) (ks (fxshl src 2))
+           (v0 (f64-vec-ref buf ks)) (v1 (f64-vec-ref buf (fx+ ks 1)))
+           (v2 (f64-vec-ref buf (fx+ ks 2))) (v3 (f64-vec-ref buf (fx+ ks 3))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf kd v0) (fx+ kd 1) v1) (fx+ kd 2) v2) (fx+ kd 3) v3)))
 
-  ;; Sifts slot pos upward in max-heap ordered by error lane (4*i + 3).
-  (def- heap-up ((buf !f64-vec) (pos i64)) -> !f64-vec
-    (if (fx<= pos 0) buf
-      (let ((par (fx/ (fx- pos 1) 2)))
-        (if (f64> (f64-vec-ref buf (fx+ (fx* 4 pos) 3)) (f64-vec-ref buf (fx+ (fx* 4 par) 3)))
-          (heap-up (slot-swap buf pos par) par)
-          buf))))
+  ;; Hole-sifts interval (a, b, v, e) upward from slot pos in max-heap ordered by error lane (4*i + 3).
+  (def- heap-push ((buf !f64-vec) (pos i64) (a f64) (b f64) (v f64) (e f64)) -> !f64-vec
+    (if (fx<= pos 0)
+      (slot-set buf 0 a b v e)
+      (let ((par (fxshr (fx- pos 1) 1)))
+        (if (f64> e (f64-vec-ref buf (fx+ (fxshl par 2) 3)))
+          (heap-push (slot-copy buf pos par) par a b v e)
+          (slot-set buf pos a b v e)))))
 
-  ;; Sifts slot pos downward within max-heap [0..sz-1].
-  (def- heap-down ((buf !f64-vec) (pos i64) (sz i64)) -> !f64-vec
-    (let* ((l (fx+ (fx* 2 pos) 1)) (r (fx+ l 1)))
-      (if (fx>= l sz) buf
-        (let ((best (if (and (fx< r sz)
-                             (f64> (f64-vec-ref buf (fx+ (fx* 4 r) 3)) (f64-vec-ref buf (fx+ (fx* 4 l) 3))))
-                      r l)))
-          (if (f64> (f64-vec-ref buf (fx+ (fx* 4 best) 3)) (f64-vec-ref buf (fx+ (fx* 4 pos) 3)))
-            (heap-down (slot-swap buf pos best) best sz)
-            buf)))))
+  ;; Hole-sifts interval (a, b, v, e) downward from slot pos within max-heap [0..sz-1].
+  (def- heap-down ((buf !f64-vec) (pos i64) (sz i64) (a f64) (b f64) (v f64) (e f64)) -> !f64-vec
+    (let* ((l (fx+ (fxshl pos 1) 1)) (r (fx+ l 1)))
+      (if (fx>= l sz)
+        (slot-set buf pos a b v e)
+        (let* ((el (f64-vec-ref buf (fx+ (fxshl l 2) 3)))
+               (best (if (and (fx< r sz) (f64> (f64-vec-ref buf (fx+ (fxshl r 2) 3)) el)) r l)))
+          (if (f64> (f64-vec-ref buf (fx+ (fxshl best 2) 3)) e)
+            (heap-down (slot-copy buf pos best) best sz a b v e)
+            (slot-set buf pos a b v e))))))
 
-  ;; Pushes interval (a, b, v, e) into active max-heap at slot sz.
-  (def- heap-push ((buf !f64-vec) (sz i64) (a f64) (b f64) (v f64) (e f64)) -> !f64-vec
-    (heap-up (slot-set buf sz a b v e) sz))
-
-  ;; Drops root of non-empty max-heap [0..sz-1] in place.
+  ;; Drops root of non-empty max-heap [0..sz-1] in place via hole-sifting.
   (def- heap-pop-drop ((buf !f64-vec) (sz i64)) -> !f64-vec
     (let ((nsz (fx- sz 1)))
       (if (fx= nsz 0) buf
-        (let* ((k (fx* 4 nsz))
+        (let* ((k (fxshl nsz 2))
                (a (f64-vec-ref buf k)) (b (f64-vec-ref buf (fx+ k 1)))
                (v (f64-vec-ref buf (fx+ k 2))) (e (f64-vec-ref buf (fx+ k 3))))
-          (heap-down (slot-set buf 0 a b v e) 0 nsz)))))
+          (heap-down buf 0 nsz a b v e)))))
 
   ;; Re-sums values and errors over slots [lo..hi) in buf.
   (def- resum-range ((buf f64-vec) (lo i64) (hi i64) (vs f64) (es f64)) -> (values f64 f64)
     (if (fx>= lo hi) (values vs es)
-      (let ((k (fx* 4 lo)))
+      (let ((k (fxshl lo 2)))
         (resum-range buf (fx+ lo 1) hi (f64+ vs (f64-vec-ref buf (fx+ k 2))) (f64+ es (f64-vec-ref buf (fx+ k 3)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Oscillatory QAWO (Adaptive Clenshaw-Curtis Modified Moments + GK15)
   ;; ---------------------------------------------------------------------------
-
-  ;; Dot product of even/odd Chebyshev coefficients with modified moments M[0..n].
-  (def- dot-moments ((cs f64-vec) (ms f64-vec) (i i64) (n i64) (ev f64) (od f64)) -> (values f64 f64)
-    (if (fx> i n) (values ev od)
-      (let ((term (f64* (f64-vec-ref cs i) (f64-vec-ref ms i))))
-        (if (fx= (fxand i 1) 0)
-          (dot-moments cs ms (fx+ i 1) n (f64+ ev term) od)
-          (dot-moments cs ms (fx+ i 1) n ev (f64+ od term))))))
 
   ;; Copies k lanes from src[0..k) into dst[0..k) in place for dynamic heap growth.
   (def- copy-lo-osc ((dst !f64-vec) (src f64-vec) (i i64) (k i64)) -> !f64-vec
@@ -447,9 +538,12 @@
        (let ((ratio (f64/ result area)))
          (or (not (fin ratio)) (f64< ratio 0.01) (f64> ratio 100.0) (f64> errsum (ab area)))))))
 
-  ;; Evaluates one QAWO panel on [a, b] via GK15 when |omega*h| <= 4 or fused 24-term Clenshaw-Curtis otherwise.
-  (def- qawo-panel ((f qk/QuadFn) (a f64) (b f64) (omega f64) (is-cos bool) (cos48 f64-vec))
-    -> (values f64 f64 f64 i64 bool)
+  ;; Writes panel outputs (val, err, rabs, ne, ok) into ws[25..29] in place.
+  (def- ws-put-panel ((ws !f64-vec) (v f64) (e f64) (ra f64) (ne f64) (ok f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws 25 v) 26 e) 27 ra) 28 ne) 29 ok))
+
+  ;; Evaluates one QAWO panel on [a, b] into reusable workspace ws (reusing cached modified moments on exact p match).
+  (def- qawo-panel-in ((f qk/QuadFn) (a f64) (b f64) (omega f64) (is-cos bool) (ws !f64-vec) (mc-slots i64)) -> !f64-vec
     (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (h (f64- (f64* 0.5 b) (f64* 0.5 a)))
            (p (f64* omega h)) (ap (ab p)))
       (if (fle ap 4.0)
@@ -457,27 +551,37 @@
                     (lambda ((x f64)) -> f64 (f64* (f x) (mp/cos (f64* omega x))))
                     (lambda ((x f64)) -> f64 (f64* (f x) (mp/sin (f64* omega x)))))))
           (bind ((val f64) (err f64) (rabs f64) (rasc f64) (ok bool)) (qk/quad-gk15-raw wf a b)
-            (values val err rabs 15 ok)))
-        (let ((fefo (sample-cheb24-in f c h cos48 0 (f64-vec-make 25 0.0))))
-          (if (not (fin (f64-vec-ref fefo 0)))
-            (values 0.0 0.0 0.0 25 nil)
-            (let ((ms (qawo-moments p))
-                  (co (mp/cos (f64* omega c))) (si (mp/sin (f64* omega c))))
-              (bind ((ev24 f64) (od24 f64) (ev12 f64) (od12 f64) (tail f64))
-                (qawo-fused-dot fefo cos48 ms 0 0.0 0.0 0.0 0.0 0.0)
-                (let* ((v24 (f64* h (if is-cos (f64- (f64* co ev24) (f64* si od24))
-                                               (f64+ (f64* si ev24) (f64* co od24)))))
-                       (v12 (f64* h (if is-cos (f64- (f64* co ev12) (f64* si od12))
-                                               (f64+ (f64* si ev12) (f64* co od12)))))
-                       (e-tail (f64* (f64* (ab h) tail) (f64/ 2.0 ap)))
-                       (e-fl (f64* (f64* 50.0 (eps-f64)) (ab v24)))
-                       (err (fmax2 (fmax2 (ab (f64- v24 v12)) e-tail) e-fl)))
-                  (if (and (fin v24) (fin err))
-                    (values v24 err (f64+ (ab v24) err) 25 t)
-                    (values 0.0 0.0 0.0 25 nil))))))))))
+            (ws-put-panel ws val err rabs 15.0 (if ok 1.0 0.0))))
+        (let (((ws1 !f64-vec) (sample-cheb24-in f c h 0 ws)))
+          (if (not (fin (f64-vec-ref ws1 0)))
+            (ws-put-panel ws1 0.0 0.0 0.0 25.0 0.0)
+            (let* ((cnt (f64->int (f64-vec-ref ws1 30)))
+                   (hit (mcache-find ws1 p 0 cnt))
+                   (slot (if (fx>= hit 0) hit (f64->int (f64-vec-ref ws1 31))))
+                   (moff (fx+ 33 (fx* slot 26)))
+                   ((ws2 !f64-vec)
+                     (if (fx>= hit 0) ws1
+                       (let* ((nxt (let ((n1 (fx+ slot 1))) (if (fx>= n1 mc-slots) 0 n1)))
+                              (cnt1 (if (fx< cnt mc-slots) (fx+ cnt 1) cnt))
+                              ((wm !f64-vec) (qawo-moments-in p moff ws1)))
+                         (f64-vec-set (f64-vec-set (f64-vec-set wm (fx- moff 1) p) 30 (f64 cnt1)) 31 (f64 nxt)))))
+                   (oc (f64* omega c)) (co (mp/cos oc)) (si (mp/sin oc)))
+              (bind ((ev24 f64) (ev12 f64) (c24 f64) (c22 f64)) (qawo-dot-even ws2 ws2 moff)
+                (bind ((od24 f64) (od12 f64) (c23 f64)) (qawo-dot-odd ws2 ws2 moff)
+                  (let* ((v24 (f64* h (if is-cos (f64- (f64* co ev24) (f64* si od24))
+                                                 (f64+ (f64* si ev24) (f64* co od24)))))
+                         (v12 (f64* h (if is-cos (f64- (f64* co ev12) (f64* si od12))
+                                                 (f64+ (f64* si ev12) (f64* co od12)))))
+                         (tail (f64+ (f64+ (ab c24) (ab c23)) (ab c22)))
+                         (e-tail (f64* (f64* (ab h) tail) (f64/ 2.0 ap)))
+                         (e-fl (f64* (f64* 50.0 (eps-f64)) (ab v24)))
+                         (err (fmax2 (fmax2 (ab (f64- v24 v12)) e-tail) e-fl)))
+                    (if (and (fin v24) (fin err))
+                      (ws-put-panel ws2 v24 err (f64+ (ab v24) err) 25.0 1.0)
+                      (ws-put-panel ws2 0.0 0.0 0.0 25.0 0.0)))))))))))
 
-  ;; Adaptive max-heap loop for QAWO oscillatory integration with dynamic heap growth and Wynn acceleration.
-  (def- qawo-loop ((f qk/QuadFn) (omega f64) (is-cos bool) (cos48 f64-vec)
+  ;; Adaptive max-heap loop for QAWO oscillatory integration with dynamic heap growth, moment cache, and Wynn acceleration.
+  (def- qawo-loop ((f qk/QuadFn) (omega f64) (is-cos bool) (ws !f64-vec) (mc-slots i64)
                    (atol f64) (rtol f64) (cap i64) (max-ev i64) (defabs f64) (csgn bool)
                    (buf !f64-vec) (bcap i64) (ep f64-vec) (r3 f64-vec)
                    (n i64) (neval i64) (area f64) (errsum f64)
@@ -492,91 +596,96 @@
         (bind ((sv f64) (se f64)) (resum-range buf 0 n 0.0 0.0)
           (let ((use-e (and (fin rb) (fin eb) (f64< eb se))))
             (qk/quad-make-result (if use-e rb sv) (if use-e eb se) neval n nil 'roundoff)))
-        (let (((buf0 !f64-vec) (heap-pop-drop buf n)))
-          (bind ((v1 f64) (e1 f64) (ra1 f64) (ne1 i64) (ok1 bool)) (qawo-panel f a1 mid omega is-cos cos48)
-            (if (not ok1) (r/Err "quad-qawo: non-finite integrand")
-              (bind ((v2 f64) (e2 f64) (ra2 f64) (ne2 i64) (ok2 bool)) (qawo-panel f mid b2 omega is-cos cos48)
-                (if (not ok2) (r/Err "quad-qawo: non-finite integrand")
-                  (let* ((a12 (f64+ v1 v2)) (e12 (f64+ e1 e2))
-                         (n1 (fx+ n 1)) (nev1 (fx+ neval (fx+ ne1 ne2)))
-                         (area1 (f64+ area (f64- a12 r0)))
-                         (esum1 (fmax2 0.0 (f64+ errsum (f64- e12 e0))))
-                         (ebnd (fmax2 atol (f64* rtol (ab area1))))
-                         (st1 (if (and (fle (ab (f64- r0 a12)) (f64* 1.0e-5 (ab a12)))
-                                       (fge e12 (f64* 0.99 e0)))
-                                (fx+ stall 1) stall))
-                         (grow (fx> n1 bcap))
-                         (ncap (if grow (let ((d2 (fx* bcap 2))) (if (fx< d2 cap) d2 cap)) bcap))
-                         ((bufg !f64-vec) (if grow (copy-lo-osc (f64-vec-make (fx* ncap 4) 0.0) buf0 0 (fx* (fx- n 1) 4)) buf0))
-                         ((buf1 !f64-vec) (heap-push bufg (fx- n 1) a1 mid v1 e1))
-                         ((buf2 !f64-vec) (heap-push buf1 n mid b2 v2 e2)))
-                    (cond
-                      ((fle esum1 ebnd)
-                       (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
-                         (qk/quad-make-result sv se nev1 n1 t 'ok)))
-                      ((fx>= st1 15)
-                       (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
-                         (let ((use-e (and (fin rb) (fin eb) (f64< eb se))))
-                           (qk/quad-make-result (if use-e rb sv) (if use-e eb se) nev1 n1 nil 'roundoff))))
-                      ((or (fx>= n1 cap) (fx> (fx+ nev1 50) max-ev))
-                       (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
-                         (let ((use-e (and (fin rb) (fin eb) (f64< eb se))))
-                           (qk/quad-make-result (if use-e rb sv) (if use-e eb se) nev1 n1 nil
-                             (if (fx>= n1 cap) 'max-subdiv 'max-evals)))))
-                      ((and (fx>= n1 16) (fx< ep-n 50))
-                       (let* ((epn1 (fx+ ep-n 1))
-                              (ep-in (if (fx= (len ep) 0) (f64-vec-set (f64-vec-make 52 0.0) 0 area1)
-                                       (f64-vec-set ep (fx- epn1 1) area1)))
-                              (r3-in (if (fx= (len r3) 0) (f64-vec-make 3 0.0) r3)))
-                         (match (qk/quad-wynn-step ep-in r3-in epn1 nres)
-                           ((r/Err _)
-                            (qawo-loop f omega is-cos cos48 atol rtol cap max-ev defabs csgn buf2 ncap ep r3
-                              n1 nev1 area1 esum1 ep-n nres rb eb st1))
-                           ((r/Ok stp)
-                            (let* ((ep1 (at stp 0)) (r31 (at stp 1))
-                                   (epn2 (at stp 2)) (nr2 (at stp 3))
-                                   (rx (at stp 4)) (ex (at stp 5))
-                                   (imp (and (fin rx) (fin ex) (f64< ex eb)))
-                                   (rb1 (if imp rx rb)) (eb1 (if imp ex eb))
-                                   (et1 (fmax2 atol (f64* rtol (ab rb1)))))
-                              (if (and imp (fle eb1 et1))
-                                (if (osc-extrap-divergent? rb1 area1 esum1 defabs csgn)
-                                  (qk/quad-make-result rb1 eb1 nev1 n1 nil 'divergent)
-                                  (qk/quad-make-result rb1 eb1 nev1 n1 t 'ok))
-                                (qawo-loop f omega is-cos cos48 atol rtol cap max-ev defabs csgn buf2 ncap ep1 r31
-                                  n1 nev1 area1 esum1 epn2 nr2 rb1 eb1 st1)))))))
-                      (t (qawo-loop f omega is-cos cos48 atol rtol cap max-ev defabs csgn buf2 ncap ep r3
-                           n1 nev1 area1 esum1 ep-n nres rb eb st1))))))))))))
+        (let* (((buf0 !f64-vec) (heap-pop-drop buf n))
+               ((ws1 !f64-vec) (qawo-panel-in f a1 mid omega is-cos ws mc-slots)))
+          (if (f64< (f64-vec-ref ws1 29) 0.5) (r/Err "quad-qawo: non-finite integrand")
+            (let* ((v1 (f64-vec-ref ws1 25)) (e1 (f64-vec-ref ws1 26)) (ne1 (f64->int (f64-vec-ref ws1 28)))
+                   ((ws2 !f64-vec) (qawo-panel-in f mid b2 omega is-cos ws1 mc-slots)))
+              (if (f64< (f64-vec-ref ws2 29) 0.5) (r/Err "quad-qawo: non-finite integrand")
+                (let* ((v2 (f64-vec-ref ws2 25)) (e2 (f64-vec-ref ws2 26)) (ne2 (f64->int (f64-vec-ref ws2 28)))
+                       (a12 (f64+ v1 v2)) (e12 (f64+ e1 e2))
+                       (n1 (fx+ n 1)) (nev1 (fx+ neval (fx+ ne1 ne2)))
+                       (area1 (f64+ area (f64- a12 r0)))
+                       (esum1 (fmax2 0.0 (f64+ errsum (f64- e12 e0))))
+                       (ebnd (fmax2 atol (f64* rtol (ab area1))))
+                       (st1 (if (and (fle (ab (f64- r0 a12)) (f64* 1.0e-5 (ab a12)))
+                                     (fge e12 (f64* 0.99 e0)))
+                              (fx+ stall 1) stall))
+                       (grow (fx> n1 bcap))
+                       (ncap (if grow (let ((d2 (fxshl bcap 1))) (if (fx< d2 cap) d2 cap)) bcap))
+                       ((bufg !f64-vec) (if grow (copy-lo-osc (f64-vec-make (fxshl ncap 2) 0.0) buf0 0 (fxshl (fx- n 1) 2)) buf0))
+                       ((buf1 !f64-vec) (heap-push bufg (fx- n 1) a1 mid v1 e1))
+                       ((buf2 !f64-vec) (heap-push buf1 n mid b2 v2 e2)))
+                  (cond
+                    ((fle esum1 ebnd)
+                     (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
+                       (qk/quad-make-result sv se nev1 n1 t 'ok)))
+                    ((fx>= st1 15)
+                     (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
+                       (let ((use-e (and (fin rb) (fin eb) (f64< eb se))))
+                         (qk/quad-make-result (if use-e rb sv) (if use-e eb se) nev1 n1 nil 'roundoff))))
+                    ((or (fx>= n1 cap) (fx> (fx+ nev1 50) max-ev))
+                     (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
+                       (let ((use-e (and (fin rb) (fin eb) (f64< eb se))))
+                         (qk/quad-make-result (if use-e rb sv) (if use-e eb se) nev1 n1 nil
+                           (if (fx>= n1 cap) 'max-subdiv 'max-evals)))))
+                    ((and (fx>= n1 16) (fx< ep-n 50))
+                     (let* ((epn1 (fx+ ep-n 1))
+                            (ep-in (if (fx= (len ep) 0) (f64-vec-set (f64-vec-make 52 0.0) 0 area1)
+                                     (f64-vec-set ep (fx- epn1 1) area1)))
+                            (r3-in (if (fx= (len r3) 0) (f64-vec-make 3 0.0) r3)))
+                       (match (qk/quad-wynn-step ep-in r3-in epn1 nres)
+                         ((r/Err _)
+                          (qawo-loop f omega is-cos ws2 mc-slots atol rtol cap max-ev defabs csgn buf2 ncap ep r3
+                            n1 nev1 area1 esum1 ep-n nres rb eb st1))
+                         ((r/Ok stp)
+                          (let* ((ep1 (at stp 0)) (r31 (at stp 1))
+                                 (epn2 (at stp 2)) (nr2 (at stp 3))
+                                 (rx (at stp 4)) (ex (at stp 5))
+                                 (imp (and (fin rx) (fin ex) (f64< ex eb)))
+                                 (rb1 (if imp rx rb)) (eb1 (if imp ex eb))
+                                 (et1 (fmax2 atol (f64* rtol (ab rb1)))))
+                            (if (and imp (fle eb1 et1))
+                              (if (osc-extrap-divergent? rb1 area1 esum1 defabs csgn)
+                                (qk/quad-make-result rb1 eb1 nev1 n1 nil 'divergent)
+                                (qk/quad-make-result rb1 eb1 nev1 n1 t 'ok))
+                              (qawo-loop f omega is-cos ws2 mc-slots atol rtol cap max-ev defabs csgn buf2 ncap ep1 r31
+                                n1 nev1 area1 esum1 epn2 nr2 rb1 eb1 st1)))))))
+                    (t (qawo-loop f omega is-cos ws2 mc-slots atol rtol cap max-ev defabs csgn buf2 ncap ep r3
+                         n1 nev1 area1 esum1 ep-n nres rb eb st1)))))))))))
 
   ;; Adaptive oscillatory quadrature int_a^b f(x) cos(omega*x) dx or sin(omega*x) dx (QUADPACK QAWO).
   (def (quad-qawo a) ((f qk/QuadFn) (a f64) (b f64) (omega f64) (trig sym)
                       (atol f64) (rtol f64) (max-subdiv int) (raw-lim a))
     -> (r/Result qk/QuadResult str)
-    (cond
-      ((not (qk/quad-limits-valid? raw-lim)) (r/Err "quad-qawo: invalid limits"))
-      ((not (or (eq trig 'cos) (eq trig 'sin))) (r/Err "quad-qawo: trig must be 'cos or 'sin"))
-      ((not (and (fin a) (fin b) (fin omega))) (r/Err "quad-qawo: non-finite bounds or omega"))
-      ((not (qk/quad-tol-valid? atol rtol)) (r/Err "quad-qawo: invalid tolerances"))
-      ((not (int-in? max-subdiv 1 (to-fx (qk/quad-limits-max-subdiv raw-lim))))
-       (r/Err "quad-qawo: max-subdiv out of range"))
-      ((f64= a b) (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
-      ((and (f64= omega 0.0) (eq trig 'cos))
-       (qk/quad-qags f a b atol rtol max-subdiv raw-lim))
-      (t
-       (let* ((cap (to-fx max-subdiv))
-              (max-ev (to-fx (qk/quad-limits-max-evals raw-lim)))
-              (max-ln (to-fx (qk/quad-limits-max-lanes raw-lim)))
-              (is-cos (eq trig 'cos)))
-         (cond
-           ((or (fx> (fx* cap 4) max-ln) (fx> (fx* cap 4) (vec-cap)))
-            (r/Err "quad-qawo: workspace exceeds max-lanes limit"))
-           ((fx< max-ev 25) (r/Err "quad-qawo: max-evals below single panel"))
-           (t
-            (let ((cos48 (make-cos48-loop 0 (f64-vec-make 48 0.0))))
-              (bind ((v0 f64) (e0 f64) (rabs0 f64) (ne0 i64) (ok0 bool)) (qawo-panel f a b omega is-cos cos48)
-                (if (not ok0)
+    (let ((lim-sub (to-fx (qk/quad-limits-max-subdiv raw-lim))))
+      (cond
+        ((fx<= lim-sub 0) (r/Err "quad-qawo: invalid limits"))
+        ((not (or (eq trig 'cos) (eq trig 'sin))) (r/Err "quad-qawo: trig must be 'cos or 'sin"))
+        ((not (and (fin a) (fin b) (fin omega))) (r/Err "quad-qawo: non-finite bounds or omega"))
+        ((not (qk/quad-tol-valid? atol rtol)) (r/Err "quad-qawo: invalid tolerances"))
+        ((not (int-in? max-subdiv 1 lim-sub)) (r/Err "quad-qawo: max-subdiv out of range"))
+        ((f64= a b) (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
+        ((and (f64= omega 0.0) (eq trig 'cos))
+         (qk/quad-qags f a b atol rtol max-subdiv raw-lim))
+        (t
+         (let* ((cap (to-fx max-subdiv))
+                (max-ev (to-fx (qk/quad-limits-max-evals raw-lim)))
+                (max-ln (to-fx (qk/quad-limits-max-lanes raw-lim)))
+                (is-cos (eq trig 'cos)))
+           (cond
+             ((or (fx> (fx* cap 4) max-ln) (fx> (fx* cap 4) (vec-cap)))
+              (r/Err "quad-qawo: workspace exceeds max-lanes limit"))
+             ((fx< max-ev 25) (r/Err "quad-qawo: max-evals below single panel"))
+             (t
+              (let* ((mc-slots (if (fx>= max-ln 240) 8 1))
+                     ((ws0 !f64-vec) (qawo-panel-in f a b omega is-cos
+                                       (f64-vec-make (fx+ 32 (fx* mc-slots 26)) 0.0) mc-slots)))
+                (if (f64< (f64-vec-ref ws0 29) 0.5)
                   (r/Err "quad-qawo: non-finite integrand")
-                  (let ((ebnd (fmax2 atol (f64* rtol (ab v0)))))
+                  (let* ((v0 (f64-vec-ref ws0 25)) (e0 (f64-vec-ref ws0 26))
+                         (rabs0 (f64-vec-ref ws0 27)) (ne0 (f64->int (f64-vec-ref ws0 28)))
+                         (ebnd (fmax2 atol (f64* rtol (ab v0)))))
                     (cond
                       ((fle e0 ebnd) (qk/quad-make-result v0 e0 ne0 1 t 'ok))
                       ((or (fx<= cap 1) (fx> (fx+ ne0 50) max-ev))
@@ -585,9 +694,9 @@
                        (let* ((bcap (if (fx< cap 16) cap 16))
                               (ap0 (ab (f64* omega (f64- (f64* 0.5 b) (f64* 0.5 a)))))
                               (csgn (and (fle ap0 4.0) (fge (ab v0) (f64* (f64- 1.0 (f64* 50.0 (eps-f64))) rabs0))))
-                              ((buf !f64-vec) (slot-set (f64-vec-make (fx* bcap 4) 0.0) 0 a b v0 e0))
+                              ((buf !f64-vec) (slot-set (f64-vec-make (fxshl bcap 2) 0.0) 0 a b v0 e0))
                               (empty (f64-vec-make 0 0.0)))
-                         (qawo-loop f omega is-cos cos48 atol rtol cap max-ev rabs0 csgn buf bcap empty empty
+                         (qawo-loop f omega is-cos ws0 mc-slots atol rtol cap max-ev rabs0 csgn buf bcap empty empty
                            1 ne0 v0 e0 0 0 v0 (oflow-f64) 0))))))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -615,7 +724,7 @@
       (dot-f64 c q (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref c i) (f64-vec-ref q i))))))
 
   ;; Evaluates one QAWC panel on [a, b] with pole c: subtracted Chebyshev moments if a < c < b, else GK15.
-  (def- qawc-panel ((f qk/QuadFn) (a f64) (b f64) (c f64) (cos48 f64-vec)) -> (values f64 f64 i64 bool)
+  (def- qawc-panel ((f qk/QuadFn) (a f64) (b f64) (c f64)) -> (values f64 f64 i64 bool)
     (cond
       ((or (f64< c a) (f64> c b))
        (let ((wf (lambda ((x f64)) -> f64 (f64/ (f x) (f64- x c)))))
@@ -623,7 +732,7 @@
            (values val err 15 ok))))
       ((or (f64= c a) (f64= c b)) (values 0.0 0.0 0 nil))
       (t
-       (bind ((c24 f64-vec) (c12 f64-vec) (ok bool)) (cheb24-12 f a b cos48)
+       (bind ((c24 f64-vec) (c12 f64-vec) (ok bool)) (cheb24-12 f a b (f64-vec-make 25 0.0))
          (if (not ok)
            (values 0.0 0.0 25 nil)
            (let* ((d-lo (f64- c a)) (d-hi (f64- b c))
@@ -651,7 +760,7 @@
         mid)))
 
   ;; Adaptive max-heap loop for Cauchy principal value QAWC.
-  (def- qawc-loop ((f qk/QuadFn) (c f64) (sgn f64) (cos48 f64-vec) (atol f64) (rtol f64) (cap i64) (max-ev i64)
+  (def- qawc-loop ((f qk/QuadFn) (c f64) (sgn f64) (atol f64) (rtol f64) (cap i64) (max-ev i64)
                    (buf !f64-vec) (n i64) (neval i64) (area f64) (errsum f64) (stall i64))
     -> (r/Result qk/QuadResult str)
     (let* ((a1 (f64-vec-ref buf 0)) (b2 (f64-vec-ref buf 1))
@@ -663,9 +772,9 @@
         (bind ((sv f64) (se f64)) (resum-range buf 0 n 0.0 0.0)
           (qk/quad-make-result (f64* sgn sv) se neval n nil 'roundoff))
         (let (((buf0 !f64-vec) (heap-pop-drop buf n)))
-          (bind ((v1 f64) (e1 f64) (ne1 i64) (ok1 bool)) (qawc-panel f a1 mid c cos48)
+          (bind ((v1 f64) (e1 f64) (ne1 i64) (ok1 bool)) (qawc-panel f a1 mid c)
             (if (not ok1) (r/Err "quad-qawc: non-finite integrand")
-              (bind ((v2 f64) (e2 f64) (ne2 i64) (ok2 bool)) (qawc-panel f mid b2 c cos48)
+              (bind ((v2 f64) (e2 f64) (ne2 i64) (ok2 bool)) (qawc-panel f mid b2 c)
                 (if (not ok2) (r/Err "quad-qawc: non-finite integrand")
                   (let* ((a12 (f64+ v1 v2)) (e12 (f64+ e1 e2))
                          (n1 (fx+ n 1)) (nev1 (fx+ neval (fx+ ne1 ne2)))
@@ -688,33 +797,32 @@
                        (bind ((sv f64) (se f64)) (resum-range buf2 0 n1 0.0 0.0)
                          (qk/quad-make-result (f64* sgn sv) se nev1 n1 nil
                            (if (fx>= n1 cap) 'max-subdiv 'max-evals))))
-                      (t (qawc-loop f c sgn cos48 atol rtol cap max-ev buf2 n1 nev1 area1 esum1 st1))))))))))))
+                      (t (qawc-loop f c sgn atol rtol cap max-ev buf2 n1 nev1 area1 esum1 st1))))))))))))
 
   ;; Cauchy principal value PV int_a^b f(x)/(x - c) dx for c strictly between a and b (QUADPACK QAWC).
   (def (quad-qawc a) ((f qk/QuadFn) (a f64) (b f64) (c f64) (atol f64) (rtol f64)
                       (max-subdiv int) (raw-lim a))
     -> (r/Result qk/QuadResult str)
-    (cond
-      ((not (qk/quad-limits-valid? raw-lim)) (r/Err "quad-qawc: invalid limits"))
-      ((not (and (fin a) (fin b) (fin c))) (r/Err "quad-qawc: non-finite bounds or pole"))
-      ((not (qk/quad-tol-valid? atol rtol)) (r/Err "quad-qawc: invalid tolerances"))
-      ((not (int-in? max-subdiv 1 (to-fx (qk/quad-limits-max-subdiv raw-lim))))
-       (r/Err "quad-qawc: max-subdiv out of range"))
-      ((f64= a b) (r/Err "quad-qawc: pole cannot lie inside zero-width interval"))
-      (t
-       (let* ((flip (f64> a b)) (lo (if flip b a)) (hi (if flip a b)) (sgn (if flip -1.0 1.0))
-              (cap (to-fx max-subdiv))
-              (max-ev (to-fx (qk/quad-limits-max-evals raw-lim)))
-              (max-ln (to-fx (qk/quad-limits-max-lanes raw-lim))))
-         (cond
-           ((not (and (f64> c lo) (f64< c hi)))
-            (r/Err "quad-qawc: pole c must lie strictly inside (a, b)"))
-           ((or (fx> (fx* cap 4) max-ln) (fx> (fx* cap 4) (vec-cap)))
-            (r/Err "quad-qawc: workspace exceeds max-lanes limit"))
-           ((fx< max-ev 25) (r/Err "quad-qawc: max-evals below single panel"))
-           (t
-            (let ((cos48 (make-cos48-loop 0 (f64-vec-make 48 0.0))))
-              (bind ((v0 f64) (e0 f64) (ne0 i64) (ok0 bool)) (qawc-panel f lo hi c cos48)
+    (let ((lim-sub (to-fx (qk/quad-limits-max-subdiv raw-lim))))
+      (cond
+        ((fx<= lim-sub 0) (r/Err "quad-qawc: invalid limits"))
+        ((not (and (fin a) (fin b) (fin c))) (r/Err "quad-qawc: non-finite bounds or pole"))
+        ((not (qk/quad-tol-valid? atol rtol)) (r/Err "quad-qawc: invalid tolerances"))
+        ((not (int-in? max-subdiv 1 lim-sub)) (r/Err "quad-qawc: max-subdiv out of range"))
+        ((f64= a b) (r/Err "quad-qawc: pole cannot lie inside zero-width interval"))
+        (t
+         (let* ((flip (f64> a b)) (lo (if flip b a)) (hi (if flip a b)) (sgn (if flip -1.0 1.0))
+                (cap (to-fx max-subdiv))
+                (max-ev (to-fx (qk/quad-limits-max-evals raw-lim)))
+                (max-ln (to-fx (qk/quad-limits-max-lanes raw-lim))))
+           (cond
+             ((not (and (f64> c lo) (f64< c hi)))
+              (r/Err "quad-qawc: pole c must lie strictly inside (a, b)"))
+             ((or (fx> (fx* cap 4) max-ln) (fx> (fx* cap 4) (vec-cap)))
+              (r/Err "quad-qawc: workspace exceeds max-lanes limit"))
+             ((fx< max-ev 25) (r/Err "quad-qawc: max-evals below single panel"))
+             (t
+              (bind ((v0 f64) (e0 f64) (ne0 i64) (ok0 bool)) (qawc-panel f lo hi c)
                 (if (not ok0)
                   (r/Err "quad-qawc: non-finite integrand")
                   (let ((ebnd (fmax2 atol (f64* rtol (ab v0)))))
@@ -723,8 +831,8 @@
                       ((or (fx<= cap 1) (fx> (fx+ ne0 50) max-ev))
                        (qk/quad-make-result (f64* sgn v0) e0 ne0 1 nil (if (fx<= cap 1) 'max-subdiv 'max-evals)))
                       (t
-                       (let (((buf !f64-vec) (slot-set (f64-vec-make (fx* cap 4) 0.0) 0 lo hi v0 e0)))
-                         (qawc-loop f c sgn cos48 atol rtol cap max-ev buf 1 ne0 v0 e0 0))))))))))))))
+                       (let (((buf !f64-vec) (slot-set (f64-vec-make (fxshl cap 2) 0.0) 0 lo hi v0 e0)))
+                         (qawc-loop f c sgn atol rtol cap max-ev buf 1 ne0 v0 e0 0))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Golub-Welsch O(n^2) / O(n)-Space Tridiagonal Implicit QR (First-Row tql2)
