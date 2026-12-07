@@ -1,6 +1,8 @@
 /*
  * bench/db/bench_10m_oss.cpp
- * RocksDB and LMDB baselines for bench/db/bench_10m_pager.aln (exp.db.pager_schema, 16 MiB buffer pool).
+ * RocksDB and LMDB baselines for bench/db/bench_10m_pager.aln (exp.db.pager_schema): RocksDB pairs with its 16 MiB
+ * bounded-pool entry point (main), LMDB with the opt-in read-only mmap entry point (mmap). Run at 1,000,000 and
+ * 10,000,000 rows; bench/db/results_pager_w11.json holds the Wave 11-2 medians.
  *
  * The same n rows (default 10,000,000; argv[1] overrides), probes and checksums as the Alien benchmark:
  *   row     pk -> (ts = pk / 4, cat = "c" + 3 digits, score f64, flag bool), stored as the same compact encoding
