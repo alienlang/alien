@@ -136,7 +136,7 @@
                           (r2 (if (xac-a64-target-p opts)
                                 (xac-push-opt-kv r1 "--target" "aarch64-linux")
                                 r1))
-                          (cmd (reverse r2))
+                          (cmd (reverse (xac-push-opt-flag r2 "--verify-ir" (get opts "verify-ir"))))
                           (ex (sys-exec cmd ""))
                           (rc (nth 0 ex))
                           (out (nth 1 ex))
@@ -365,8 +365,12 @@
          (if (get opts "acr-rt-qos") "t " "nil ") (xac-lisp-str (map-get-or opts "caps" "all")) " "
          (if (get opts "check-contracts") "t " "nil ") (if (null spec) "nil" spec) ")")))
 
-;; Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
-;; the `*-full-prof` entry with the flag argument list.
+;; Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
+(def- xac-air-verified-args ((opts xac-Opts) (is-a64 bool)) -> str
+  (let ((full (xac-air-full-prof-args opts)))
+    (cat (sub full 0 (fx- (len full) 1)) (if is-a64 " t " " nil ") (or (get opts "debug-spec") "nil") ")")))
+
+;; Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
 (def xac-run-elf-compile ((opts xac-Opts) (compiler str) (bin-path str)) -> (list any) !exec
   (if (or (xac-has-bad-ctrl-p (get opts "caps"))
           (xac-has-bad-ctrl-p (get opts "trace")))
@@ -386,7 +390,9 @@
                      (append tail0 (list "--strict-types")))
                     (t tail0)))
            (lse-f (if is-a64 (xac-a64-lse-flag opts) nil))
-           (tail (if (not (null lse-f)) (append tail1 (list "--" lse-f)) tail1))
+           (verify-ir (get opts "verify-ir"))
+           (extra (append (if verify-ir (list "--verify-ir") nil) (if lse-f (list lse-f) nil)))
+           (tail (if extra (append tail1 (cons "--" extra)) tail1))
            (cmd (cond
                   ((and (get opts "acr") (null (get opts "acr-fastpath")))
                    (let* ((coop (get opts "acr-coop"))
@@ -403,6 +409,9 @@
                        (append (list compiler "--call" (if is-a64 "xa-acr-compile-a64-elf-opts" "xa-acr-compile-elf-opts"))
                                in-flags (list "--args" (xac-acr-opts-args opts)) tail)
                        (append (list compiler "--call" entry) in-flags tail))))
+                  (verify-ir
+                   (append (list compiler "--call" "xa-compile-air-elf-verified") in-flags
+                           (list "--args" (xac-air-verified-args opts is-a64)) tail))
                   ((get opts "debug-spec")
                    (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-elf-dbg" "xa-compile-air-m4b-elf-dbg"))
                            in-flags
@@ -610,6 +619,7 @@
        (null (get opts "emit-air-l"))
        (null (get opts "xao-cache"))
        (null (get opts "gc-size"))
+       (null (get opts "verify-ir"))
        (null (get opts "profile"))
        (null (get opts "debug-info"))))
 
@@ -786,7 +796,9 @@
                ((get opts "strict-types") (cons "--strict-types" r7))
                (t r7)))
          (r9 (cons (if (get opts "no-shake") "--no-shake" "--shake") r8))
-         (r10 (xac-push-opt-flag r9 "--check-contracts" (get opts "check-contracts")))
+         (r10 (xac-push-opt-flag
+                (xac-push-opt-flag r9 "--check-contracts" (get opts "check-contracts"))
+                "--verify-ir" (get opts "verify-ir")))
          (lse-f (xac-a64-lse-flag opts))
          (r10a (xac-push-wasm-flags opts (if (not (null lse-f)) (cons lse-f r10) r10)))
          (man (get opts "manifest"))

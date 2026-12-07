@@ -1517,6 +1517,7 @@ def xac_print_help() -> int:
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
     print("  --check-contracts         Enable runtime requires/ensures contract checks")
+    print("  --verify-ir               Verify user AIR and post-RA MIR for native ELF, object, and XAO builds")
     print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     print("                            (preserves runtime type/memory safety guards and capability checks)")
     print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
@@ -2174,6 +2175,8 @@ def xac_bool_flag_key(a: str) -> Any:
         return "check-only"
     elif al_equal(a, "--check-contracts"):
         return "check-contracts"
+    elif al_equal(a, "--verify-ir"):
+        return "verify-ir"
     elif al_equal(a, "--no-typecheck"):
         return "no-typecheck"
     elif al_equal(a, "--strict-types"):

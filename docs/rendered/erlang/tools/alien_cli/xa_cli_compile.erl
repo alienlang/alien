@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 153 fns, 0 structs | 64 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 64 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
 -export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
@@ -214,7 +214,7 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                         true -> xac_push_opt_kv(R1, "--target", "aarch64-linux");
                                         false -> R1
                                     end,
-                                    Cmd = lists:reverse(R2),
+                                    Cmd = lists:reverse(xac_push_opt_flag(R2, "--verify-ir", maps:get("verify-ir", Opts, nil))),
                                     Ex = sys_exec(Cmd, ""),
                                     Rc = al_nth(0, Ex),
                                     Out = al_nth(1, Ex),
@@ -618,8 +618,21 @@ end ++ case (Spec =:= nil orelse Spec =:= []) of
     false -> Spec
 end ++ ")").
 
-%% Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
-%% the `*-full-prof` entry with the flag argument list.
+%% Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
+% local
+% -spec xac_air_verified_args(xac_opts(), boolean()) -> string().
+xac_air_verified_args(Opts, IsA64) ->
+    Full = xac_air_full_prof_args(Opts),
+    (al_sub(Full, 0, al_wrap((al_len(Full) - 1))) ++ case al_truthy(IsA64) of
+    true -> " t ";
+    false -> " nil "
+end ++ case maps:get("debug-spec", Opts, nil) of
+    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+    _ ->
+        "nil"
+end ++ ")").
+
+%% Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
 % !caps: !exec
 % -spec xac_run_elf_compile(xac_opts(), string(), string()) -> list(any()).
 xac_run_elf_compile(Opts, Compiler, BinPath) ->
@@ -658,8 +671,16 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                 true -> xac_a64_lse_flag(Opts);
                 false -> nil
             end,
-            Tail = case (not (LseF =:= nil orelse LseF =:= [])) of
-                true -> (Tail1 ++ ["--", LseF]);
+            VerifyIr = maps:get("verify-ir", Opts, nil),
+            Extra = (case al_truthy(VerifyIr) of
+    true -> ["--verify-ir"];
+    false -> nil
+end ++ case al_truthy(LseF) of
+    true -> [LseF];
+    false -> nil
+end),
+            Tail = case al_truthy(Extra) of
+                true -> (Tail1 ++ al_cons("--", Extra));
                 false -> Tail1
             end,
             Cmd = case (al_truthy(maps:get("acr", Opts, nil)) andalso al_null(maps:get("acr-fastpath", Opts, nil))) of
@@ -702,59 +723,67 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                         );
                     false -> append([Compiler, "--call", Entry], InFlags, Tail)
                 end;
-                false -> case al_truthy(maps:get("debug-spec", Opts, nil)) of
+                false -> case al_truthy(VerifyIr) of
                     true -> append(
-                        [
-                            Compiler,
-                            "--call",
-                            case al_truthy(IsA64) of
-                                true -> "xa-compile-air-a64-elf-dbg";
-                                false -> "xa-compile-air-m4b-elf-dbg"
-                            end
-                        ],
+                        [Compiler, "--call", "xa-compile-air-elf-verified"],
                         InFlags,
-                        ["--args", xac_air_dbg_args(Opts, maps:get("debug-spec", Opts, nil))],
+                        ["--args", xac_air_verified_args(Opts, IsA64)],
                         Tail
                     );
-                    false -> case al_truthy(UseFull) of
+                    false -> case al_truthy(maps:get("debug-spec", Opts, nil)) of
                         true -> append(
                             [
                                 Compiler,
                                 "--call",
                                 case al_truthy(IsA64) of
-                                    true -> "xa-compile-air-a64-to-elf-full-prof";
-                                    false -> "xa-compile-air-m4b-elf-full-prof"
+                                    true -> "xa-compile-air-a64-elf-dbg";
+                                    false -> "xa-compile-air-m4b-elf-dbg"
                                 end
                             ],
                             InFlags,
-                            ["--args", xac_air_full_prof_args(Opts)],
+                            ["--args", xac_air_dbg_args(Opts, maps:get("debug-spec", Opts, nil))],
                             Tail
                         );
-                        false -> case al_truthy(maps:get("o2", Opts, nil)) of
+                        false -> case al_truthy(UseFull) of
                             true -> append(
                                 [
                                     Compiler,
                                     "--call",
                                     case al_truthy(IsA64) of
-                                        true -> "xa-compile-air-a64-to-elf-o2";
-                                        false -> "xa-compile-air-m4b-elf-o2"
+                                        true -> "xa-compile-air-a64-to-elf-full-prof";
+                                        false -> "xa-compile-air-m4b-elf-full-prof"
                                     end
                                 ],
                                 InFlags,
+                                ["--args", xac_air_full_prof_args(Opts)],
                                 Tail
                             );
-                            false -> append(
-                                [
-                                    Compiler,
-                                    "--call",
-                                    case al_truthy(IsA64) of
-                                        true -> "xa-compile-air-a64-to-elf-packed";
-                                        false -> "xa-compile-air-m4b-elf-packed"
-                                    end
-                                ],
-                                InFlags,
-                                Tail
-                            )
+                            false -> case al_truthy(maps:get("o2", Opts, nil)) of
+                                true -> append(
+                                    [
+                                        Compiler,
+                                        "--call",
+                                        case al_truthy(IsA64) of
+                                            true -> "xa-compile-air-a64-to-elf-o2";
+                                            false -> "xa-compile-air-m4b-elf-o2"
+                                        end
+                                    ],
+                                    InFlags,
+                                    Tail
+                                );
+                                false -> append(
+                                    [
+                                        Compiler,
+                                        "--call",
+                                        case al_truthy(IsA64) of
+                                            true -> "xa-compile-air-a64-to-elf-packed";
+                                            false -> "xa-compile-air-m4b-elf-packed"
+                                        end
+                                    ],
+                                    InFlags,
+                                    Tail
+                                )
+                            end
                         end
                     end
                 end
@@ -1092,6 +1121,7 @@ xac_fast_eligible_p(Opts) ->
         al_null(maps:get("emit-air-l", Opts, nil)) andalso
         al_null(maps:get("xao-cache", Opts, nil)) andalso
         al_null(maps:get("gc-size", Opts, nil)) andalso
+        al_null(maps:get("verify-ir", Opts, nil)) andalso
         al_null(maps:get("profile", Opts, nil)) andalso
         al_null(maps:get("debug-info", Opts, nil))).
 
@@ -1437,7 +1467,11 @@ end, R5a),
     true -> "--no-shake";
     false -> "--shake"
 end, R8),
-    R10 = xac_push_opt_flag(R9, "--check-contracts", maps:get("check-contracts", Opts, nil)),
+    R10 = xac_push_opt_flag(
+        xac_push_opt_flag(R9, "--check-contracts", maps:get("check-contracts", Opts, nil)),
+        "--verify-ir",
+        maps:get("verify-ir", Opts, nil)
+    ),
     LseF = xac_a64_lse_flag(Opts),
     R10a = xac_push_wasm_flags(
         Opts,

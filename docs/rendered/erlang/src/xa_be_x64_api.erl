@@ -5372,6 +5372,7 @@ xa_be_x64_jit_frontend(Forms) ->
         false -> Mod0a
     end,
     Mod1r = xa_scan_top_loop_pre(Mforms, Mod0),
+    _Ffi = xa_ffi_validate_mod(Mod1r),
     Mod1 = xa_rstl_lower_cmod(Mod1r),
     Mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), nil)), nil),
     Mod1f = xa_infer_fixparams(Mod1s),

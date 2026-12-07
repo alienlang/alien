@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 23 effectful]
-// effects: spawn=1
+// [Alien pure view (rust) | 89 fns, 0 structs | 26 effectful]
+// effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5623,8 +5623,89 @@ fn xav_st_suite_integrity_err(negs: Vec<Val>, extras: Vec<Val>, poss: Vec<Val>) 
     }
 }
 
-/// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
-/// injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
+/// Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks.
+// !caps: (!fs-ro !exec !try)
+pub fn xav_verify_lisp_air_m4b_o2_rt(comp: String, path: String, td: String, tag: String, rt_tbls: Vec<Val>) -> Val {
+    let ap = xav_path_join(td, concat(tag, ".airdump"));
+    let (ok, msg) = xav_run_cmd(
+    vec![comp, "--call", "xa-dump-air-m4b-mir-o2-to", "--aln-file-arg", path, "--arg", ap],
+    concat("dump-air-m4b-o2 ", tag)
+);
+    if al_truthy(&(ok)) {
+        xav_verify_air_file_rt(ap, rt_tbls)
+    } else {
+        (None, msg, 0, 0, 0)
+    }
+}
+
+/// Require the native compiler verifier to reject a malformed instruction record for the expected reason.
+// local
+// !caps: !exec
+fn xav_st_native_typing_case(comp: String, inst: Val, reason: String) -> bool {
+    let blk = vec![
+        sym("air-blk"),
+        0,
+        "entry",
+        None,
+        vec![inst],
+        vec![sym("air-term"), "ret", vec![vec![sym("imm-nil")]], None, None],
+        None
+    ];
+    let fn_ = vec![sym("air-fn"), "typing", None, vec!["val"], 0, None, vec![blk], None, None, None, None];
+    let src = format_sexp(vec![vec![sym("air-mod"), "typing", None, vec![fn_], None], None]);
+    let ex = sys_exec(vec![comp, "--call", "xa-air-verify-mod-opts", "--args", src], "");
+    let out = nth(1, ex);
+    if (head(ex) == 0) {
+        if al_truthy(&(string_eq_at(out, 0, "(nil "))) {
+            (string_find(out, reason, 0) >= 0)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
+// local
+// !caps: !exec
+fn xav_st_native_typing(comp: String) -> Vec<Val> {
+    let ok = if al_truthy(&(xav_st_native_typing_case(comp, vec![
+            sym("air-inst"),
+            vec![vec!["r", "val"]],
+            "l.tc.load",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
+            None,
+            None,
+            None
+        ], "l.tc.load dst type mismatches imm-type"))) {
+        if al_truthy(&(xav_st_native_typing_case(comp, vec![
+                sym("air-inst"),
+                vec![vec!["r", "val"]],
+                "h.struct.get",
+                vec![vec![sym("imm-i"), 1], vec![sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            ], "Invalid operands or destinations for h.struct.get"))) {
+            xav_st_native_typing_case(comp, vec![sym("air-inst"), None, "invalid.air", None, None, None, None], "No typing rule for AIR opcode invalid.air")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    vec![
+        ok,
+        if al_truthy(&(ok)) {
+            ""
+        } else {
+            "native verifier accepted malformed AIR or gave the wrong diagnostic"
+        }
+    ]
+}
+
+/// Run one isolated verifier job using shared read-only runtime tables.
 // !caps: (!fs !exec !try)
 pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val) -> Val {
     let kind = al_at(job, 0);
@@ -5638,15 +5719,21 @@ pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>,
             let (ok, msg, af, mf, mi) = xav_verify_lisp_air_rt(comp, path, td, tag, m4b_p, rt_tbls);
             vec![ok, msg, af, mf, mi]
         }
-    } else if al_eq(kind, sym("air-o2")) {
+    } else if (al_eq(kind, sym("air-o2")) || al_eq(kind, sym("m4b-o2"))) {
         let path = al_at(job, 2);
         let tag = al_at(job, 3);
         if (!al_truthy(&(xav_file_exists_p(path)))) {
             vec![None, concat("AIR -O2 self-test target missing: ", path), 0, 0, 0]
         } else {
-            let (ok, msg, af, mf, mi) = xav_verify_lisp_air_o2_rt(comp, path, td, tag, rt_tbls);
+            let (ok, msg, af, mf, mi) = if al_eq(kind, sym("m4b-o2")) {
+    xav_verify_lisp_air_m4b_o2_rt(comp, path, td, tag, rt_tbls)
+} else {
+    xav_verify_lisp_air_o2_rt(comp, path, td, tag, rt_tbls)
+};
             vec![ok, msg, af, mf, mi]
         }
+    } else if al_eq(kind, sym("native-typing")) {
+        xav_st_native_typing(comp)
     } else if al_eq(kind, sym("gcd")) {
         let cases = xav_gcd_unit_cases();
         let (ok, ncnt, logs, err) = xav_run_gcd_units_rt_loop(cases, comp, 0, verbose, None);
@@ -5655,6 +5742,9 @@ pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>,
         let cases = xav_sh_unit_cases();
         let (ok, ncnt, logs, err) = xav_run_sh_units_rt_loop(cases, comp, rt_tbls, 0, verbose, None);
         vec![ok, ncnt, xav_list_len(cases), logs, err]
+    } else if al_eq(kind, sym("sip")) {
+        let msg = xav_sip_selftest(comp, td);
+        vec![(msg == ""), msg]
     } else if al_eq(kind, sym("enc")) {
         let (ok, msg, skip_msg) = xav_run_check_encoder_quiet(comp, td);
         vec![ok, msg, skip_msg]
@@ -6502,9 +6592,7 @@ pub fn xav_run_sh_units_rt_loop(cases: Val, comp: String, rt_tbls: Vec<Val>, cnt
     }
 }
 
-/// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
-/// tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
-/// and the encoder cross-check in parallel LPT order.
+/// Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> Val {
     let rt_tbls = xav_make_rt_tables();
@@ -6513,6 +6601,11 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
     let tf_lp = xav_write_tailfall_reg(td);
     let gql_lp = xav_write_gql_reg(comp, td);
     let all_jobs = vec![
+        vec![sym("neg-air"), "neg:air"],
+        vec![sym("a64"), "a64"],
+        vec![sym("sip"), "sip"],
+        vec![sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
+        vec![sym("native-typing"), "native-typing"],
         vec![sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None],
         vec![sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true],
         vec![sym("air"), "air:reg_gql:air", gql_lp, "reg_gql_air", None],
@@ -6608,9 +6701,7 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
         vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         vec![sym("air-o2"), "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"],
         vec![sym("gcd"), "gcd"],
-        vec![sym("sh"), "sh"],
-        vec![sym("a64"), "a64"],
-        vec![sym("neg-air"), "neg:air"]
+        vec![sym("sh"), "sh"]
     ];
     let rmap = xav_st_run_pool(all_jobs, comp, td, rt_tbls, verbose, jobs);
     let (ok_ap0, af0, mf0, mi0, err_ap0) = xav_collect_air_o2(xav_air_o2_self_test_targets(), rmap, 0, 0, 0, verbose);
@@ -6653,8 +6744,16 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
                                     (None, concat("AArch64 MIR verification failed: ", (al_at(ra64, 4)).to_string()))
                                 } else if head(cl).is_none() {
                                     (None, concat("CT leaf auditor unit failed: ", tail(cl)))
+                                } else if (!(al_truthy(&(al_at(al_map_get_or(rmap, "m4b-o2", vec![None, "missing worker result"]), 0))))) {
+                                    (None, concat("Shaken -O2 self-test: ", al_at(al_map_get_or(rmap, "m4b-o2", vec![None, "missing worker result"]), 1)))
+                                } else if (!(al_truthy(&(al_at(al_map_get_or(rmap, "native-typing", vec![None, "missing worker result"]), 0))))) {
+                                    (None, concat("Compiler AIR typing self-test: ", al_at(al_map_get_or(rmap, "native-typing", vec![None, "missing worker result"]), 1)))
+                                } else if (!al_truthy(&(rmap.get("sip")))) {
+                                    (None, "ELF/MIR binding self-test: missing worker result")
+                                } else if (!(al_truthy(&(al_at(rmap.get("sip"), 0))))) {
+                                    (None, concat("ELF/MIR binding self-test: ", al_at(rmap.get("sip"), 1)))
                                 } else {
-                                    xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+6xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " a64_neg=", (al_at(ra64, 1)).to_string(), " ", (al_at(ra64, 4)).to_string(), " ct_leaf_units=", tail(cl)), al_at(renc, 1))
+                                    xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+6xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " a64_neg=", (al_at(ra64, 1)).to_string(), " ", (al_at(ra64, 4)).to_string(), " ct_leaf_units=", tail(cl)), concat(al_at(renc, 1), " elf_mir_binding=OK"))
                                 }
                             }
                         }

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 34 effectful]
-// effects: sys-exec=20
+// [Alien pure view (go) | 57 fns, 0 structs | 36 effectful]
+// effects: sys-exec=21
 package alien
 
 // Alien semantics helpers used below
@@ -156,18 +156,18 @@ func alPut(m any, k, v any) any {
 }
 func alValues(xs ...any) []any { return xs }
 
-// Options vec (10 slots):
-// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
-// Construct the default 10-slot CLI options vector expected by xal-parse-cli.
+// Options vec (11 slots):
+// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+// Construct the default CLI options vector expected by xal-parse-cli.
 // local
 func xalDefaultCliOpts() []any {
-	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""}
+	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil}
 }
 
-// Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode.
+// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
 func xalParseCli(args XalStrlist, opts []any) any {
-	if (alLen(opts) < 10) {
-		return alValues(nil, "Internal error: xal-parse-cli requires a 10-slot options vector")
+	if (alLen(opts) < 11) {
+		return alValues(nil, "Internal error: xal-parse-cli requires an 11-slot options vector")
 	} else if (args == nil) {
 		return alValues(opts, nil)
 	} else {
@@ -179,6 +179,8 @@ func xalParseCli(args XalStrlist, opts []any) any {
 			return xalParseCli(rem, alPut(opts, 7, true))
 		} else if alEqual(flag, "--json") {
 			return xalParseCli(rem, alPut(opts, 6, true))
+		} else if alEqual(flag, "--verify-ir") {
+			return xalParseCli(rem, alPut(opts, 10, true))
 		} else if alEqual(flag, "--strict-types") {
 			if alEqual(alAt(opts, 9), "notc") {
 				return alValues(nil, "CLI error: --strict-types cannot be combined with --no-typecheck")
@@ -3527,6 +3529,71 @@ func xalStR16XaoChecks(comp string, qemu string) any {
 	)
 }
 
+// Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
+// local
+// !caps: !exec
+func xalStVerifyIrModes(argv XalStrlist, modes []bool, misses []int64) *string {
+	if (modes == nil) {
+		return nil
+	} else {
+		verified := alHead(modes)
+		r := sysExec(
+			func() any { if alTruthy(verified) { return append(argv, []any{"--verify-ir"}) }; return argv }(),
+			"",
+		)
+		want := alCat("\"user_misses\": ", alStr(alHead(misses)), ",")
+		if ((alHead(r) == 0) && (stringFind(alHead(alTail(r)), want, 0) >= 0)) {
+			return xalStVerifyIrModes(argv, alTail(modes), alTail(misses))
+		} else {
+			return alCat("XAO --verify-ir cache mode=", alStr(verified), ": expected ", want, "\n", alHead(alTail(r)), nth(2, r))
+		}
+	}
+}
+
+// Check cold and warm cache isolation, including a first-class function from another unit, on both ISAs.
+// local
+// !caps: (!io !fs !exec !try)
+func xalStVerifyIr(comp string) *string {
+	td, err := xalMktempDir("xa_verify_ir")
+	if alTruthy(err) {
+		return err
+	} else {
+		man := xalPathJoin(td, "test.manifest")
+		paths := xalStXifWriteUnits(
+			td,
+			[]any{
+				alCat("(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)", "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
+				alCat("(def main () (let ((f (through bump))) (funcall f 41)))", "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))"),
+			},
+			0,
+			nil,
+		)
+		_w := bytesWriteFile(bytesConcat(paths), man, 384)
+		argv := []any{
+			alHead(sysArgv()),
+			"--manifest",
+			man,
+			"--compiler",
+			comp,
+			"--json",
+			"--out-elf",
+			xalPathJoin(td, "out.elf"),
+			"--cache-dir",
+			xalPathJoin(td, "cache"),
+		}
+		modes := []any{nil, true, true, nil}
+		misses := []any{2, 2, 0, 0}
+		problem := alOr(
+			xalStVerifyIrModes(argv, modes, misses),
+			func() any {
+				return xalStVerifyIrModes(append(argv, []any{"--target", "aarch64-linux"}), modes, misses)
+			},
+		)
+		xalRmTempDir(td)
+		return problem
+	}
+}
+
 // Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 // !caps: (!io !fs !exec !actors !try)
 func xalRunSelfTestAll(comp string) (any, any) {
@@ -3552,11 +3619,16 @@ func xalRunSelfTestAll(comp string) (any, any) {
 			return alCat("Compiler not found: ", comp)
 		} else if ((!(alEqual(comp, ""))) || alTruthy(xalStatQuiet("build/alien-compiler"))) {
 			c := func() any { if alEqual(comp, "") { return "build/alien-compiler" }; return comp }()
-			err := alOr(xalStXifResolution(c), func() any { return xalStXifT9cCrossUnit(c) })
+			err := alOr(
+				xalStVerifyIr(c),
+				func() any {
+					return alOr(xalStXifResolution(c), func() any { return xalStXifT9cCrossUnit(c) })
+				},
+			)
 			if alTruthy(err) {
 				return err
 			} else {
-				_p := print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)")
+				_p := print("[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)")
 				qemu := xalStFindQemu()
 				aerr := xalStXifAdtBases(c, qemu)
 				if alTruthy(aerr) {

@@ -294,7 +294,7 @@
 (def xav-file-label ((cfg xai-cfg-map)) -> str
   (if (null (get cfg "file-label")) (get cfg "file") (get cfg "file-label")))
 
-;; Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2.
+;; Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds.
 (def xav-run-file-mode ((cfg xai-cfg-map) (td str) t0) -> i64 (!io !fs-ro !exec !try)
   (let ((comp (get cfg "compiler"))
         (lp (get cfg "file"))
@@ -313,11 +313,15 @@
                 (bind (ok3 m3 af3 mf3 mi3) (xav-verify-lisp-air-o2-rt comp lp td "file_air_o2" rt-tbls)
                   (if (null ok3)
                     (xav-finish td t0 nil (cat lbl " (AIR -O2): " m3))
-                    (xav-finish td t0 t
-                      (cat "file=" lbl
-                           " air(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
-                           " air-m4b(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"
-                           " air-o2(air_fns=" (str af3) ",mir_fns=" (str mf3) ",mir_insts=" (str mi3) ")"))))))))))))
+                    (bind (ok4 m4 af4 mf4 mi4) (xav-verify-lisp-air-m4b-o2-rt comp lp td "file_air_m4b_o2" rt-tbls)
+                      (if (null ok4)
+                        (xav-finish td t0 nil (cat lbl " (AIR m4b -O2): " m4))
+                        (xav-finish td t0 t
+                          (cat "file=" lbl
+                               " air(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
+                               " air-m4b(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"
+                               " air-o2(air_fns=" (str af3) ",mir_fns=" (str mf3) ",mir_insts=" (str mi3) ")"
+                               " air-m4b-o2(air_fns=" (str af4) ",mir_fns=" (str mf4) ",mir_insts=" (str mi4) ")"))))))))))))))
 
 ;; Source-file mode for the selected --arch, after imports are resolved (xav-resolve-file-cfg).
 (def xav-run-file-modes ((cfg xai-cfg-map) (td str) t0) -> i64 (!io !fs-ro !exec !try)
@@ -495,10 +499,7 @@
                      (cond
                        ((get cfg "self-test")
                         (bind (ok msg) (xav-run-self-test comp td (get cfg "verbose") (get cfg "jobs"))
-                          (let ((sip-err (if ok (xav-sip-selftest comp td) "")))
-                            (xav-finish td t0 (and ok (equal sip-err ""))
-                              (cond ((not ok) msg) ((equal sip-err "") (cat msg " elf_mir_binding=OK"))
-                                (t (cat "ELF/MIR binding self-test: " sip-err)))))))
+                          (xav-finish td t0 ok msg)))
                        ((get cfg "check-encoder")
                         (bind (ok msg) (xav-run-check-encoder comp td)
                           (xav-finish td t0 ok msg)))

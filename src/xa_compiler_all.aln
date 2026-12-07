@@ -16973,7 +16973,7 @@
                          (xa-air-v-push-err ep fn-name blk-name src "l.tc.load must have 1 dst")))
                    (e2 (if (pairp dsts)
                          (let* ((dty (xa-air-v-dst-type (car dsts)))
-                                (ea (if (or (null mty) (xa-air-type-eq-p dty mty))
+                                (ea (if (and (not (xa-air-v-type-is-p dty "ptr")) (or (null mty) (xa-air-type-eq-p dty mty)))
                                       e1
                                       (xa-air-v-push-err e1 fn-name blk-name src "l.tc.load dst type mismatches imm-type"))))
                            (if (and scanned-p (null (xa-air-v-type-is-p dty "val")))
@@ -16991,7 +16991,8 @@
                 ((fx= nrem 2)
                  (let* ((val-op (nth 1 rem))
                         (vty (xa-air-v-op-type val-op valtbl))
-                        (e1 (if (or (null mty) (and (not (null vty)) (xa-air-type-eq-p vty mty)))
+                        (e1 (if (and (not (null vty)) (not (xa-air-v-type-is-p vty "ptr"))
+                                    (or (null mty) (xa-air-type-eq-p vty mty)))
                               e0
                               (xa-air-v-push-err e0 fn-name blk-name src "l.tc.store value type mismatches imm-type"))))
                    (if (and scanned-p (or (null vty) (null (xa-air-v-type-is-p vty "val"))))
@@ -17003,7 +17004,8 @@
                         (val-op (nth 2 rem))
                         (vty (xa-air-v-op-type val-op valtbl))
                         (e1 (xa-air-v-check-tc-idx idx-op opstr sname qwords priv-p valtbl fn-name blk-name src e0))
-                        (e2 (if (or (null mty) (and (not (null vty)) (xa-air-type-eq-p vty mty)))
+                        (e2 (if (and (not (null vty)) (not (xa-air-v-type-is-p vty "ptr"))
+                                    (or (null mty) (xa-air-type-eq-p vty mty)))
                               e1
                               (xa-air-v-push-err e1 fn-name blk-name src "l.tc.store value type mismatches imm-type"))))
                    (if (and scanned-p (or (null vty) (null (xa-air-v-type-is-p vty "val"))))
@@ -18186,7 +18188,107 @@
              e1))))
       (t errs))))
 
-;; Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
+;; Check that a uniform-result operation defines only values of the requested type.
+(def xa-air-v-uniform-dsts-p (dsts ty)
+  (cond
+    ((null dsts) t)
+    ((xa-air-v-type-is-p (xa-air-v-dst-type (car dsts)) ty)
+     (xa-air-v-uniform-dsts-p (cdr dsts) ty))
+    (t nil)))
+
+;; Validate operands before they cross a boxed ABI, including the kind of static-data references.
+(def xa-air-v-operands-typed-p (args ty valtbl data-map)
+  (cond
+    ((null args) t)
+    ((if (equal ty "val")
+       (xa-air-v-op-is-val-p (car args) valtbl data-map)
+       (xa-air-v-type-is-p (xa-air-v-op-type (car args) valtbl) ty))
+     (xa-air-v-operands-typed-p (cdr args) ty valtbl data-map))
+    (t nil)))
+
+;; Look up a validated sibling signature supplied by the incremental compiler, not by textual AIR.
+(def- xa-air-v-extern-clo-sig (name fn-map)
+  (xa-sb-get-val name (xa-sb-get-val 'xa-verify-extern-sigs fn-map)))
+
+;; Require a known local target, or a capture-free registered builtin or XAO sibling.
+(def xa-air-v-boxed-clo-target-p (args fn-map)
+  (let ((name (xa-air-v-op-arg1 (car args))))
+    (if (not (stringp name))
+      nil
+      (let* ((alias (string-eq-at name 0 "__xa_b_"))
+             (fn (if alias nil (xa-sb-get-val name fn-map))))
+        (if (null fn)
+          (and (null (cdr args))
+            (or (and (null alias) (not (null (xa-air-v-extern-clo-sig name fn-map))))
+                (let ((bi (xa-builtin-info (if alias (sub name 7 (len name)) name))))
+                  (and (pairp bi) (not (null (nth 2 bi)))))))
+          t)))))
+
+;; Resolve an explicit struct layout to the ABI type of its fields.
+(def xa-air-v-struct-field-type (op)
+  (if (eq (xa-air-v-op-tag op) 'imm-kind)
+    (let ((k (xa-air-v-op-arg1 op)))
+      (cond ((equal k "raw-i64-struct") "i64")
+            ((equal k "raw-f64-struct") "f64")
+            ((or (equal k "struct") (equal k "vec")) "val")
+            (t nil)))
+    nil))
+
+;; Match construction and field access to the tagged or raw struct layout.
+(def xa-air-v-struct-typing-p (op args dsts valtbl data-map)
+  (let* ((new-p (equal op "h.struct.new"))
+         (kind-p (if new-p (eq (xa-air-v-op-tag (car args)) 'imm-kind) (fx= (xa-list-len args) 3)))
+         (field (if kind-p (xa-air-v-struct-field-type (car args)) "val"))
+         (rem (if kind-p (cdr args) args)))
+    (and (not (null field)) (pairp dsts) (null (cdr dsts))
+      (xa-air-v-uniform-dsts-p dsts (if new-p "val" field))
+      (if new-p
+        (xa-air-v-operands-typed-p rem field valtbl data-map)
+        (and (pairp rem) (pairp (cdr rem)) (null (cdr (cdr rem)))
+          (xa-air-v-op-is-val-p (car rem) valtbl data-map)
+          (let ((idx (xa-air-v-op-type (nth 1 rem) valtbl)))
+            (or (xa-air-v-type-is-p idx "val") (xa-air-v-type-is-p idx "i64"))))))))
+
+;; Match boxed closure ABI, structured control results, and machine intrinsic types.
+;; Generic instruction validation also checks opcode arity and operand shape.
+(def xa-air-v-extra-typing-p (op args dsts valtbl data-map fn-map)
+  (cond
+    ((or (equal op "call.clo") (equal op "h.mv.call"))
+     (and (pairp args) (xa-air-v-uniform-dsts-p dsts "val")
+       (xa-air-v-operands-typed-p args "val" valtbl data-map)))
+    ((equal op "h.clo.new")
+     (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+       (pairp dsts) (null (cdr dsts)) (xa-air-v-uniform-dsts-p dsts "val")
+       (xa-air-v-operands-typed-p (cdr args) "val" valtbl data-map)
+       (xa-air-v-boxed-clo-target-p args fn-map)))
+    ((or (equal op "h.struct.new") (equal op "h.struct.get"))
+     (xa-air-v-struct-typing-p op args dsts valtbl data-map))
+    ((equal op "h.case")
+     (and (pairp args) (xa-air-v-op-is-val-p (car args) valtbl data-map)
+       (xa-air-v-uniform-dsts-p dsts "val")))
+    ((equal op "h.catch.enter")
+     (and (null dsts) (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'blk-ref)))
+    ((equal op "h.catch.exit")
+     (and (null dsts) (xa-air-v-operands-typed-p args "val" valtbl data-map)))
+    ((equal op "h.fuel")
+     (and (null dsts) (or (null args) (xa-air-v-type-is-p (xa-air-v-op-type (car args) valtbl) "i64"))))
+    ((or (equal op "h.arena.enter") (equal op "l.spin-hint")) (and (null dsts) (null args)))
+    ((equal op "l.cycles")
+     (and (null args) (pairp dsts) (null (cdr dsts)) (xa-air-v-uniform-dsts-p dsts "i64")))
+    ((equal op "l.cpu.has")
+     (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym) (pairp dsts) (null (cdr dsts))
+       (let ((ty (xa-air-v-dst-type (car dsts))))
+         (or (xa-air-v-type-is-p ty "b1") (xa-air-v-raw-int-type-p ty)))))
+    (t nil)))
+
+;; Identify the boxed control and machine operations checked by the extra typing rules.
+(def xa-air-v-extra-typing-op-p (op)
+  (or (equal op "call.clo") (equal op "h.mv.call") (equal op "h.clo.new")
+      (equal op "h.struct.new") (equal op "h.struct.get") (equal op "h.case")
+      (equal op "h.catch.enter") (equal op "h.catch.exit") (equal op "h.fuel")
+      (equal op "h.arena.enter") (equal op "l.spin-hint") (equal op "l.cycles") (equal op "l.cpu.has")))
+
+;; Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
 (def xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
   (let ((opstr (str (xa-air-inst-op inst))))
     (cond
@@ -18207,9 +18309,18 @@
        (xa-air-v-check-inst-typing-vec-b inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
       ((xa-air-v-typing-misc-op-p opstr)
        (xa-air-v-check-inst-typing-misc inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+      ((or (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
+       (xa-air-v-check-tc-op opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl priv-p
+         fn-name blk-name (xa-air-inst-src inst) errs))
+      ((xa-air-v-extra-typing-op-p opstr)
+       (if (xa-air-v-extra-typing-p opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl data-map fn-map)
+         (if (xa-air-v-any-call-op-p opstr)
+           (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
+           errs)
+         (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "Invalid operands or destinations for " opstr))))
       ((xa-air-v-typing-sys-op-p opstr)
        (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      (t errs))))
+      (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr))))))
 
 
 ;;; ============================================================================
@@ -18536,7 +18647,6 @@
             (xa-air-v-push-err e6 fn-name blk-name src
               "h.catch.enter requires exactly 1 (blk HANDLER) argument"))
           e6)
-        (xa-air-v-check-tc-op opstr args dsts valtbl priv-p fn-name blk-name src)
         (xa-air-v-check-ptr-mem opstr args dsts valtbl priv-p fn-name blk-name src)
         (xa-air-v-check-const-offset opstr
           args
@@ -18902,6 +19012,11 @@
         (t
          (xa-air-v-check-attr-caps (cdr attrs) allowed fn-name blk-name src opstr errs has-cap))))))
 
+;; True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+(def xa-air-v-dyn-thunk-p (nm)
+  (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
+
 ;; Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
 (def xa-air-v-check-op-caps-eff (op args attrs src priv-p fn-caps fn-map fn-name blk-name used-eff errs)
   (let* ((opstr (str op))
@@ -18937,11 +19052,12 @@
                         (xa-air-v-check-cap-allowed "dyn" fn-caps fn-name blk-name src opstr ec))))
                    ((equal opstr "h.clo.new")
                     (let* ((cname (xa-air-v-callee-name args))
-                           (ch (if (null cname) nil (xa-sb-has-p cname fn-map))))
-                      (if (null ch)
-                        ec
-                        (xa-air-v-check-cap-allowed (xa-air-fn-caps (xa-sb-get-val cname fn-map)) fn-caps
-                          fn-name blk-name src (xa-cat3 opstr " " cname) ec))))
+                           (local (if cname (xa-sb-get-val cname fn-map) nil))
+                           (ext (if (and cname (null local)) (xa-air-v-extern-clo-sig cname fn-map) nil)))
+                      (if (and (or local ext) (not (xa-air-v-dyn-thunk-p cname)))
+                        (xa-air-v-check-cap-allowed (if local (xa-air-fn-caps local) (nth 2 ext)) fn-caps
+                          fn-name blk-name src (xa-cat3 opstr " " cname) ec)
+                        ec)))
                    (t ec)))))
          (rg-a (xa-air-v-get-attr attrs "ret-guard"))
          (rg-trap (if (and (not (null rg-a)) (not (equal (cdr rg-a) "any"))) 32 0)))
@@ -19218,6 +19334,10 @@
 
 ;; Verifies an AIR module's attributes, static data, entry aliases, and functions with optional privilege allowance.
 (def xa-air-verify-mod-opts (mod allow-priv-p)
+  (xa-air-verify-mod-ext-opts mod allow-priv-p nil))
+
+;; Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys.
+(def xa-air-verify-mod-ext-opts (mod allow-priv-p ext-sigs)
   (let* ((funcs (xa-air-mod-funcs mod))
          (mod-attrs (xa-air-mod-attrs mod))
          (data-list (xa-air-mod-data mod))
@@ -19229,7 +19349,7 @@
          (data-map (car dm-res))
          (e0 (cdr dm-res))
          (fm-res (xa-air-v-build-fn-map funcs (map) e0))
-         (fn-map (car fm-res))
+         (fn-map (if ext-sigs (put (car fm-res) 'xa-verify-extern-sigs ext-sigs) (car fm-res)))
          (e1 (cdr fm-res))
          (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) e1))
          (e2 (xa-air-v-verify-funcs-loop funcs mod-attrs fn-map data-map allow-priv-p e1b))
@@ -28580,7 +28700,7 @@
          ((not (null vh))
           (xa-air-l-return (list 'ok (xa-air-l-lookup-var vh st)) in-tail want-mv kstk st))
          ((not (null fh))
-          (let* ((fcaps (nth 2 fh))
+          (let* ((fcaps (if (xa-air-v-dyn-thunk-p nm) 0 (nth 2 fh)))
                  (attrs (xa-air-l-caps-attrs fcaps))
                  (st0 (xa-air-l-st-add-cap st fcaps))
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
@@ -182015,6 +182135,7 @@ NG U2 ^ !NG0 xA8w
          (mod0a (xa-cmod-new))
          (mod0 (if (or no-tc strict-tc) (xa-cmod-set-o2 mod0a (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod1r (xa-scan-top-loop-pre mforms mod0))
+         (_ffi (xa-ffi-validate-mod mod1r))
          (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
@@ -214653,12 +214774,13 @@ NG U2 ^ !NG0 xA8w
 
 ;; Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
 (def xa-be-a64-build-elf-from-cmod-tgt (cmod0 prof) (!jit !io !try)
-  (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+  (let* ((verify-ir (xa-cli-verify-ir-p))
+         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
          (bclo-tbl (xa-air-rt-bclo-table)))
-    (if (and (null sb) (fx>= n-f0 64))
+    (if (and (null verify-ir) (null sb) (fx>= n-f0 64))
       (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
         (if (xa-air-err-p sr)
           (error (cdr sr))
@@ -214706,6 +214828,7 @@ NG U2 ^ !NG0 xA8w
              (data-map (xa-be-a64-build-data-map-loop mod-data (map)))
              (no-inl (or (not (null prof)) (not (null (xa-cmod-trace-fn cmod0)))))
              (lmod (xa-air-opt-compile-hmod-opts nil hmod no-inl))
+             (_verify (if verify-ir (xa-air-m4b-verify-user lmod) t))
              (lfuncs0 (xa-air-mod-funcs lmod))
              (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs0 fn-lbl-map0 0))
              (lam-dacc (xa-air-emit-lam-clos-loop lfuncs0 fn-lbl-map top-fn (xa-cmod-xcmfuns cmod0) (xa-cmod-xcmdata cmod0)))
@@ -214716,13 +214839,13 @@ NG U2 ^ !NG0 xA8w
                        (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0p) top-fn nil)))
              (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
              (u-nhr (xa-be-a64-user-nhr-fns (car f-sp) cmod0p))
-             (u-res (xa-be-a64-compile-mod-packed-par-nhr (car f-sp) fn-lbl-map data-map cmod0p nil nil u-nhr))
+             (u-res (xa-be-a64-compile-mod-packed-par-nhr (car f-sp) fn-lbl-map data-map cmod0p nil verify-ir u-nhr))
              (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
              (u-chunks (nth 0 u-pl))
              (cmod0c1 (nth 1 u-pl))
              (t-res (if (null (cdr f-sp))
                       (xa-air-ok (list nil cmod0c1))
-                      (xa-be-a64-compile-mod-packed-par-nhr (cdr f-sp) fn-lbl-map data-map cmod0c1 nil nil u-nhr)))
+                      (xa-be-a64-compile-mod-packed-par-nhr (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir u-nhr)))
              (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
              (top-chunks (nth 0 t-pl))
              (cmod0c (nth 1 t-pl))
@@ -214938,7 +215061,9 @@ NG U2 ^ !NG0 xA8w
          (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
          (mod0 (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre mforms mod0)))
+         (mod1r (xa-scan-top-loop-pre mforms mod0))
+         (_ffi (xa-ffi-validate-mod mod1r))
+         (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-infer-types-mod mod1f)))
@@ -222370,9 +222495,10 @@ NG U2 ^ !NG0 xA8w
          (segs (xa-be-wasm-segments (reverse (car p2)) base)))
     (list segs amap ffi-base ffi-limit mmap-base (cdr p2))))
 
-;; Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
+;; Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 (def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
-  (let* ((check (xa-air-verify-mod-opts lmod t))
+  (let* ((ffi-priv-p (and (pairp exts) (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged")))
+         (check (xa-air-verify-mod-opts lmod ffi-priv-p))
          (_ (if (car check) t (error (xa-air-drv-join-errs (nth 1 check) ""))))
          (td tgt-desc)
          (wasi (xa-tgt-wasi-p td))
@@ -302139,7 +302265,8 @@ NG U2 ^ !NG0 xA8w
            (raw (cdr ent))
            (ar (if (pairp raw) (car raw) raw))
            (rest (if (pairp raw) (cdr raw) 0))
-           (cmask0 (if (pairp rest) (cdr rest) 0))
+           (crest (if (pairp rest) (cdr rest) 0))
+           (cmask0 (if (pairp crest) (car crest) crest))
            (cmask (if (numberp cmask0) cmask0 0))
            (nm (xa-xao-ext-name sym)))
       (if (not (null (xa-sb-get nm local-set)))
@@ -302197,6 +302324,7 @@ NG U2 ^ !NG0 xA8w
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
+         (_ffi (xa-ffi-validate-mod mod1a))
          (gen-refs (xa-xao-gen-std-refs (xa-cmod-xcmfuns mod1a)))
          (mod1 (xa-rstl-lower-cmod (xa-xao-seed-gen-refs gen-refs mod1a)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
@@ -302220,18 +302348,20 @@ NG U2 ^ !NG0 xA8w
          (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
          (data-map (xa-be-a64-build-data-map-loop mod-data (map)))
          (lmod (xa-air-opt-compile-hmod nil hmod))
+         (verify-ir (xa-cli-verify-ir-p))
+         (_verify (if verify-ir (xa-air-m4b-require-verified (xa-air-verify-mod-ext-opts lmod nil ext-sigs)) t))
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop lfuncs fn-lbl-map0 objid 0))
          (lam-dacc (xa-air-emit-lam-clos-loop lfuncs fn-lbl-map top-fn (xa-cmod-xcmfuns mod1ty) (xa-cmod-xcmdata mod1ty)))
          (cmod0b (xa-be-a64-cmod-set-data mod1ty lam-dacc))
          (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
-         (u-res (xa-be-a64-compile-mod-loop-opts (car f-sp) fn-lbl-map data-map cmod0b nil nil nil))
+         (u-res (xa-be-a64-compile-mod-loop-opts (car f-sp) fn-lbl-map data-map cmod0b nil verify-ir nil))
          (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
          (u-irs (nth 0 u-pl))
          (cmod0c1 (xa-be-a64-cmod-reset-code (nth 1 u-pl)))
          (t-res (if (null (cdr f-sp))
                   (xa-air-ok (list nil cmod0c1))
-                  (xa-be-a64-compile-mod-loop-opts (cdr f-sp) fn-lbl-map data-map cmod0c1 nil nil nil)))
+                  (xa-be-a64-compile-mod-loop-opts (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir nil)))
          (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
          (t-irs (nth 0 t-pl))
          (cmod0c (xa-be-a64-cmod-reset-code (nth 1 t-pl)))
@@ -302454,12 +302584,11 @@ NG U2 ^ !NG0 xA8w
             (xa-append-fast (xa-cmod-xcmquos cm) quos)
             (xa-append-fast (xa-cmod-xcmdata cm) data)))))))
 
-;; Compile AIR-L functions to per-function x86-64 IR lists for an XAO object: sequentially below 32 functions,
-;; else in 8 `pmap-vec` workers over a pre-interned module (label ids stay disjoint per worker).
-(def xa-air-xao-x64-compile-par (funcs mod-data fn-lbl-map data-map cmod)
+;; Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers.
+(def xa-air-xao-x64-compile-par (funcs mod-data fn-lbl-map data-map cmod check-p)
   (let ((nfuncs (xa-list-len funcs)))
-    (if (< nfuncs 32)
-      (xa-be-x64-compile-mod-loop-opts funcs fn-lbl-map data-map cmod nil nil nil)
+    (if (or check-p (< nfuncs 32))
+      (xa-be-x64-compile-mod-loop-opts funcs fn-lbl-map data-map cmod nil check-p nil)
       (let* ((cmodp (if (null mod-data) cmod (xa-air-preintern-data-loop mod-data cmod)))
              (nworkers 8)
              (q (/ nfuncs nworkers))
@@ -302489,6 +302618,7 @@ NG U2 ^ !NG0 xA8w
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
+         (_ffi (xa-ffi-validate-mod mod1a))
          (gen-refs (xa-xao-gen-std-refs (xa-cmod-xcmfuns mod1a)))
          (mod1 (xa-rstl-lower-cmod (xa-xao-seed-gen-refs gen-refs mod1a)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
@@ -302512,17 +302642,19 @@ NG U2 ^ !NG0 xA8w
          (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod (xa-air-opt-compile-hmod nil hmod))
+         (verify-ir (xa-cli-verify-ir-p))
+         (_verify (if verify-ir (xa-air-m4b-require-verified (xa-air-verify-mod-ext-opts lmod nil ext-sigs)) t))
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop lfuncs fn-lbl-map0 objid 0))
          (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn mod1ty))
          (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
-         (u-res (xa-air-xao-x64-compile-par (car f-sp) mod-data fn-lbl-map data-map cmod0b))
+         (u-res (xa-air-xao-x64-compile-par (car f-sp) mod-data fn-lbl-map data-map cmod0b verify-ir))
          (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
          (u-irs (nth 0 u-pl))
          (cmod0c1 (xa-cmod-upd (nth 1 u-pl) :code nil))
          (t-res (if (null (cdr f-sp))
                   (xa-air-ok (list nil cmod0c1))
-                  (xa-air-xao-x64-compile-par (cdr f-sp) mod-data fn-lbl-map data-map cmod0c1)))
+                  (xa-air-xao-x64-compile-par (cdr f-sp) mod-data fn-lbl-map data-map cmod0c1 verify-ir)))
          (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
          (t-irs (nth 0 t-pl))
          (cmod0c (xa-cmod-upd (nth 1 t-pl) :code nil))
@@ -302576,7 +302708,7 @@ NG U2 ^ !NG0 xA8w
          (rt-fn-lbl-map (cdr rt-pr))
          (cmod0 (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_"))
          (rt-dm (xa-be-x64-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
-         (rt-res (xa-air-xao-x64-compile-par (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) rt-fn-lbl-map rt-dm cmod0))
+         (rt-res (xa-air-xao-x64-compile-par (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) rt-fn-lbl-map rt-dm cmod0 nil))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
          (rt-irs (nth 0 rt-pl))
          (cmod1 (xa-cmod-upd (nth 1 rt-pl) :code nil))
@@ -308537,9 +308669,11 @@ NG U2 ^ !NG0 xA8w
         (let* ((a (xa-air-v-get-attr (xa-air-fn-attrs afn) "ipa-owner"))
                (io (if (and (pairp a) (stringp (cdr a))) (cdr a) nil))
                (ofid0 (if (stringp io) (xa-air-lbl-user-fid io fn-lbl-map) nil))
-               (owner (if (not (null ofid0))
-                        io
-                        (if (stringp io) (xa-air-lam-owner io) (xa-air-lam-owner fname))))
+               (owner
+                 (cond
+                   ((not (null ofid0)) io)
+                   ((stringp io) (xa-air-lam-owner io))
+                   (t (xa-air-lam-owner fname))))
                (ofid (if (not (null ofid0)) ofid0 (xa-air-lbl-user-fid owner fn-lbl-map)))
                (flbl (xa-cat3 objpfx "xfn_lam_" (str idx)))
                (clbl (if (null ofid)
@@ -308723,12 +308857,15 @@ NG U2 ^ !NG0 xA8w
 ;; Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
 ;; Format:
 ;;   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
-(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod acc)
+(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod facts ipra acc)
   (if (null funcs)
     (xa-join-rev (cons ")" acc))
     (let* ((afn (car funcs))
            (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod nil t)))
+           (res (if (null facts)
+                  (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod nil t)
+                  (xa-be-x64-compile-fn-with-facts-ipra afn fn-lbl-map data-map cmod nil t
+                    (nth 0 facts) (nth 1 facts) (nth 2 facts) (nth 3 facts) (if (null ipra) nil (at ipra 1))))))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -308738,7 +308875,7 @@ NG U2 ^ !NG0 xA8w
                (n-gc-slots (nth 1 meta))
                (tot-bytes (nth 2 meta))
                (noguard-p (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
-               (opt (xa-peephole-for-mod ir-list new-cmod))
+               (opt (xa-peephole-for-mod (xa-be-x64-ipra-align ipra afn ir-list) new-cmod))
                (ninsts (xa-norm-insts opt))
                (flbl (xa-be-x64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
                (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
@@ -308748,7 +308885,8 @@ NG U2 ^ !NG0 xA8w
                         (if noguard-p " t\n" " nil\n")
                         (xa-ir-sexp-list ninsts)
                         (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
-          (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod (cons entry acc)))))))
+          (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod facts
+            (xa-be-x64-ipra-record ipra afn ir-list) (cons entry acc)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
 ;; stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
@@ -308768,7 +308906,15 @@ NG U2 ^ !NG0 xA8w
          (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
          (sh (xa-air-print-mod hmod))
          (sl (xa-air-print-mod lmod))
-         (smir (xa-dump-air-mir-fns-loop lfuncs fn-lbl-map data-map cmod0b (cons "(\n" nil)))
+         ;; Preserve the existing dump modes (including CT fixtures), and audit production module facts separately.
+         (production-p (and m4b-p o2))
+         (target (xa-air-ra-target-x64))
+         (nhr (if production-p (xa-be-x64-mk-nhr-ctx lfuncs target) nil))
+         (facts (if production-p
+                  (list target (xa-be-x64-compute-sv-lbls lfuncs fn-lbl-map) (xa-be-x64-compute-nogc-fns lfuncs) nhr)
+                  nil))
+         (smir (xa-dump-air-mir-fns-loop lfuncs fn-lbl-map data-map cmod0b facts
+                 (if production-p (xa-be-x64-ipra-init lfuncs nhr) nil) (cons "(\n" nil)))
          (mode-str
            (cond
              (m4b-p (if o2 "\"air-m4b-o2\"" "\"air-m4b\""))
@@ -308797,6 +308943,11 @@ NG U2 ^ !NG0 xA8w
 (def xa-dump-air-m4b-mir-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-air-mir-sexp-core forms t nil))
          (_ (write-file out-path src)))
+    "OK"))
+
+;; Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
+(def xa-dump-air-m4b-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
+  (let ((_ (write-file out-path (xa-dump-air-mir-sexp-core forms t t))))
     "OK"))
 
 ;; Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
@@ -314152,7 +314303,7 @@ NG U2 ^ !NG0 xA8w
 (def xa-air-m4b-stage1-user-mt (forms caps-str shk pure o2 mt-opts) (!jit !io !try)
   (xa-air-m4b-stage1-user-mt-opts forms caps-str shk pure o2 mt-opts nil))
 
-;; `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization).
+;; Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 (def xa-air-m4b-stage1-user-mt-opts (forms caps-str shk pure o2 mt-opts preempt-p) (!jit !io !try)
   (let* ((cmod00 (if (null mt-opts)
                    (xa-air-prep-cmod-opts forms caps-str shk nil pure o2 nil nil t)
@@ -314199,9 +314350,18 @@ NG U2 ^ !NG0 xA8w
          (cmod0b (nth 1 res-pr))
          (data-map (nth 2 res-pr))
          (lmod (nth 3 res-pr))
+         (_verify (if verify-p (xa-air-m4b-verify-user lmod) t))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0)))
     (list top-fn fn-lbl-map cmod0b data-map lmod uses-jit-p bclo-refs0)))
+
+;; Abort before emission if user AIR violates the module verifier's unprivileged rules.
+(def xa-air-m4b-verify-user (lmod)
+  (xa-air-m4b-require-verified (xa-air-verify-mod-opts lmod nil)))
+
+;; Convert a verifier failure into a compiler diagnostic before any user code emission.
+(def xa-air-m4b-require-verified (res)
+  (if (car res) t (error (xa-air-drv-join-errs (nth 1 res) ""))))
 
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 ;; compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
@@ -314240,13 +314400,22 @@ NG U2 ^ !NG0 xA8w
 ;; It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
 ;; pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
 (def xa-compile-air-m4b-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
-  (let* ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil))
-         (mod1c (at hd 0))
-         (mres0 (at hd 1))
-         (r (xa-try (lambda () (xa-air-m4b-overlap-elf mod1c mres0 o2 prof)))))
-    (if (equal (at r 0) 'ok)
-      (at r 1)
-      (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail mod1c mres0 o2) prof))))
+  (let ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil)))
+    (xa-air-m4b-elf-from-prep (at hd 0) (at hd 1) o2 prof)))
+
+;; Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
+(def xa-air-m4b-elf-from-prep (mod1c mres0 o2 prof) (!jit !io !try)
+  (if (xa-cli-verify-ir-p)
+    (let* ((cmod (xa-air-prep-cmod-canon-tail mod1c mres0 o2))
+           (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
+           (lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil)))
+           (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+           (no-inl (xa-air-m4b-no-inline-p cmod prof)))
+      (xa-air-m4b-finish-hmod-ir cmod top-fn prof (and o2 (null no-inl)) no-inl hmod t))
+    (let ((r (xa-try (lambda () (xa-air-m4b-overlap-elf mod1c mres0 o2 prof)))))
+      (if (equal (at r 0) 'ok)
+        (at r 1)
+        (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail mod1c mres0 o2) prof)))))
 
 ;; Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
 ;; precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
@@ -314989,6 +315158,10 @@ NG U2 ^ !NG0 xA8w
 
 ;; Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 (def xa-air-m4b-finish-hmod (cmod0 top-fn prof inline-p no-inl hmod)
+  (xa-air-m4b-finish-hmod-ir cmod0 top-fn prof inline-p no-inl hmod nil))
+
+;; Verify the fully optimized module before emission and request post-RA checks for every user function.
+(def xa-air-m4b-finish-hmod-ir (cmod0 top-fn prof inline-p no-inl hmod verify-ir)
   (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (hfuncs0 (xa-air-mod-funcs hmod))
          (mod-data (xa-air-mod-data hmod))
@@ -315008,6 +315181,7 @@ NG U2 ^ !NG0 xA8w
                  (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0)
                    (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0b) top-fn nil)
                    (xa-air-mod-attrs lmod0))))
+         (_verify (if verify-ir (xa-air-m4b-verify-user lmod) t))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0))
          (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
@@ -315016,7 +315190,9 @@ NG U2 ^ !NG0 xA8w
          (sst2 (nth 1 s2))
          (bclo-refs (nth 2 s2))
          (jit-syms (nth 3 s2))
-         (ipr (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2))
+         (ipr (if verify-ir
+                (xa-air-m4b-stage3-verified (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2)
+                (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2)))
          (modf (car ipr))
          (sstf (cdr ipr))
          (bclo-refs-f (if uses-jit-p
@@ -315025,6 +315201,25 @@ NG U2 ^ !NG0 xA8w
          (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
          (udata (xa-build-user-data-pooled modf)))
     (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
+
+;; Emit checked functions and top-level initialization in the same order as the stock ELF path.
+(def- xa-air-m4b-stage3-verified (funcs fn-lbl-map data-map cmod top-fn sst)
+  (let* ((split (xa-air-split-top-fn funcs top-fn (xa-cmod-xcmfuns cmod) nil nil))
+         (tgt (xa-air-ra-target-x64))
+         (user (xa-obj-x64-compile-fns-td-ir (car split) fn-lbl-map data-map cmod tgt nil t nil))
+         (top (xa-obj-x64-compile-fns-td-ir (cdr split) fn-lbl-map data-map (car user) tgt nil t nil))
+         (init (xa-air-m4b-compile-init-program (car top) top-fn (xa-air-stream-irs (cdr user) sst))))
+    (cons (car init) (xa-air-stream-irs (cdr top) (cdr init)))))
+
+;; A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
+(def xa-compile-air-elf-verified (forms caps-str shk prof pure o2 contracts trace-fn a64 dbg) (!jit !io !fs-ro !try)
+  (cond
+    ((null (xa-cli-verify-ir-p))
+     (error "Missing --verify-ir for the verified ELF entry"))
+    ((and a64 dbg) (xa-compile-air-a64-elf-dbg forms caps-str shk prof pure o2 contracts trace-fn dbg))
+    (a64 (xa-be-a64-build-elf-from-air-opts forms caps-str shk prof pure o2 contracts trace-fn))
+    (dbg (xa-compile-air-m4b-elf-dbg forms caps-str shk prof pure o2 contracts trace-fn dbg))
+    (t (xa-compile-air-m4b-elf-full-prof forms caps-str shk prof pure o2 contracts trace-fn))))
 
 ;; Default-option M4b build (no profiling, contracts, or tracing).
 (def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) (!jit !io !try)
@@ -315312,16 +315507,20 @@ NG U2 ^ !NG0 xA8w
         (if (not (null h2)) (car (cdr h2)) nil)))))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
-(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td nogc nhr-ctx acc)
+(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p nogc nhr-ctx acc)
   (if (null funcs) (cons cmod (reverse acc))
-    (let ((res (xa-be-x64-compile-fn-td-nhr (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt td nogc nhr-ctx)))
+    (let ((res (xa-be-x64-compile-fn-td-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt td nogc nhr-ctx)))
       (if (xa-air-err-p res) (error (cdr res))
         (let ((pl (cdr res)))
-          (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td nogc nhr-ctx
+          (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td check-p nogc nhr-ctx
             (cons (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)) acc)))))))
 ;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
-  (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td
+  (xa-obj-x64-compile-fns-td-ir funcs fn-lbl-map data-map cmod ra-tgt td nil acc))
+
+;; Compile x86-64 user functions with optional backend IR checks.
+(def xa-obj-x64-compile-fns-td-ir (funcs fn-lbl-map data-map cmod ra-tgt td check-p acc)
+  (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td check-p
     (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt) acc))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
@@ -315425,19 +315624,19 @@ NG U2 ^ !NG0 xA8w
 
 ;; Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod.
 (def xa-obj-a64-compile-fns (funcs fn-lbl-map data-map cmod ra-tgt acc)
-  (xa-obj-a64-compile-fns-nhr funcs fn-lbl-map data-map cmod ra-tgt nil acc))
+  (xa-obj-a64-compile-fns-nhr funcs fn-lbl-map data-map cmod ra-tgt nil nil acc))
 
 ;; `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
-(def xa-obj-a64-compile-fns-nhr (funcs fn-lbl-map data-map cmod ra-tgt nhr acc)
+(def xa-obj-a64-compile-fns-nhr (funcs fn-lbl-map data-map cmod ra-tgt nhr check-p acc)
   (if (null funcs)
     (cons cmod (reverse acc))
-    (let ((res (xa-be-a64-compile-fn-with-tgt-sv-nhr (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt nil nhr)))
+    (let ((res (xa-be-a64-compile-fn-with-tgt-sv-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt nil nhr)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((pl (cdr res))
                (ir (nth 0 pl))
                (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
-          (xa-obj-a64-compile-fns-nhr (cdr funcs) fn-lbl-map data-map ncmod ra-tgt nhr (cons ir acc)))))))
+          (xa-obj-a64-compile-fns-nhr (cdr funcs) fn-lbl-map data-map ncmod ra-tgt nhr check-p (cons ir acc)))))))
 
 ;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
 (def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p acc)
@@ -315634,7 +315833,7 @@ NG U2 ^ !NG0 xA8w
       (xa-obj-a64-compact-stubs (cdr alts) rt-fns next))))
 
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes check-p)
   (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
          (win64-p (and (not (null tgt-desc)) (xa-tgt-win64-abi-p tgt-desc)))
          (ra-tgt (xa-air-ra-target-for-x64-td tgt-desc))
@@ -315646,7 +315845,7 @@ NG U2 ^ !NG0 xA8w
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0))
          ;; One cmod threads through every function; user code compiles first so its quotes reach the init roots.
          (cmod1 cmod0)
-         (ur (xa-obj-x64-compile-fns-td (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt tgt-desc nil))
+         (ur (xa-obj-x64-compile-fns-td-ir (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt tgt-desc check-p nil))
          (cmod2 (car ur))
          (u-irs (cdr ur))
          (exp-ir (xa-be-x64-emit-export-c-tramps-td exps lib-pfx tgt-desc fn-lbl-map lib-p (xa-air-mod-funcs lmod) u-irs))
@@ -315760,7 +315959,7 @@ NG U2 ^ !NG0 xA8w
 
 ;; Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 ;; so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
-(def xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes)
+(def xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p)
   (let* ((apple-p (xa-tgt-apple-p tgt-desc))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
@@ -315774,7 +315973,7 @@ NG U2 ^ !NG0 xA8w
          (cmod1 cmod0)
          (ra-tgt (xa-air-ra-target-a64))
          (ur (xa-obj-a64-compile-fns-nhr (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt
-               (xa-be-a64-user-nhr-fns (xa-air-mod-funcs lmod) cmod1) nil))
+               (xa-be-a64-user-nhr-fns (xa-air-mod-funcs lmod) cmod1) check-p nil))
          (cmod2 (car ur))
          (u-irs (cdr ur))
          (exp-idx (if (and lib-p (pairp exps)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod) u-irs (map)) nil))
@@ -315857,9 +316056,9 @@ NG U2 ^ !NG0 xA8w
     bundle))
 
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
+(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p)
   (let ((bundle (xa-obj-a64-build-bundle
-                  (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes)
+                  (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p)
                   lib-p lib-pfx minos sdk exts tgt-desc)))
     (if (xa-tgt-apple-p tgt-desc)
       (xa-obj-macho-emit bundle)
@@ -315985,20 +316184,12 @@ NG U2 ^ !NG0 xA8w
 
 ;; Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 ;; `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-(def xa-obj-prep-lmod (forms td lib-p pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !fs !try !jit)
-  (let* ((has-hdr (and (stringp hdr-path) (fx> (len hdr-path) 0)))
-         (has-mm (and (stringp modmap-path) (fx> (len modmap-path) 0)))
-         (mt-opts (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk td t lib-p pfx minos sdk) (xa-be-a64-cli-lse-p)))
+(def xa-obj-prep-lmod (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !try !jit)
+  (let* ((mt-opts (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk td t lib-p pfx minos sdk) (xa-be-a64-cli-lse-p)))
          (cmod0 (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash))
          (ffi (xa-cmod-ffi cmod0))
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
-         (_hdr (if has-hdr
-                 (write-file hdr-path (xa-ffi-emit-header-ext exps exts pfx))
-                 nil))
-         (_mm (if has-mm
-                (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path) (xa-obj-modmap-hdr-ref modmap-path hdr-path (xa-obj-safe-cwd))))
-                nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
@@ -316046,15 +316237,15 @@ NG U2 ^ !NG0 xA8w
     0))
 
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes)
+(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p)
   (let ((isa (xa-tgt-isa td)))
     (cond
       ((equal isa "x86-64")
        (xa-obj-finish-x64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
-         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes))
+         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes check-p))
       ((equal isa "aarch64")
        (xa-obj-finish-a64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
-         lib-p pfx minos sdk (nth 5 prep) (nth 6 prep) td nursery-bytes))
+         lib-p pfx minos sdk (nth 5 prep) (nth 6 prep) td nursery-bytes check-p))
       ((equal isa "wasm32")
        (xa-be-wasm-compile-mod (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
          lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes))
@@ -316063,6 +316254,11 @@ NG U2 ^ !NG0 xA8w
 ;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 ;; evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
 (def xa-compile-air-obj-opts-stash (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash) (!io !fs !try !jit)
+  (xa-compile-air-obj-opts-ir forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk
+    caps-str shk o2 contracts tc-mode nursery-bytes allow-stash nil))
+
+;; Materialize and verify user AIR before dispatching to the checked native object backend.
+(def xa-compile-air-obj-opts-ir (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p) (!io !fs !try !jit)
   (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
          (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
          (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
@@ -316074,9 +316270,16 @@ NG U2 ^ !NG0 xA8w
                   (error "Target error: --emit-modulemap requires --emit-header <path>")
                   t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (obj-bytes (xa-obj-finish-isa
-                      (xa-obj-prep-lmod forms td lib-p pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode allow-stash)
-                      td lib-p pfx minos sdk nursery-bytes)))
+         (_vchk (if (and check-p (xa-tgt-wasm-p td)) (error "--verify-ir is not supported for Wasm") t))
+         (prep (xa-obj-prep-lmod forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash))
+         (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
+         (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))
+         (obj-bytes (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p)))
+    (if has-hdr (write-file hdr-path (xa-ffi-emit-header-ext (car ffi) (cdr ffi) pfx)) nil)
+    (if has-mm
+      (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path)
+                                (xa-obj-modmap-hdr-ref modmap-path hdr-path (xa-obj-safe-cwd))))
+      nil)
     (xa-obj-write-file out-obj-path obj-bytes)
     out-obj-path))
 
@@ -316090,6 +316293,23 @@ NG U2 ^ !NG0 xA8w
     ((null av) nil)
     ((equal (car av) "--") (cdr av))
     (t (xa-obj-cli-after-dd (cdr av)))))
+
+;; Match the ELF/XAO verification flag only in the first slot after the real option delimiter.
+(def- xa-cli-verify-ir-loop (av)
+  (if (null av) nil
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((equal a "--") (and (pairp rest) (equal (car rest) "--verify-ir")))
+        ((xa-cli-val-flag-p a) (if (pairp rest) (xa-cli-verify-ir-loop (cdr rest)) nil))
+        (t (xa-cli-verify-ir-loop rest))))))
+
+;; Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
+;; Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
+(def xa-cli-verify-ir-p () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (xa-cli-verify-ir-loop (cdr (at r 1)))
+      nil)))
 
 ;; Split a newline-delimited manifest string into trimmed non-empty file path lines.
 (def xa-obj-split-lines-loop (s i n cur acc)
@@ -316137,6 +316357,7 @@ NG U2 ^ !NG0 xA8w
         ((equal a "--shake") (xa-obj-cli-parse rest (put opts "shake" t)))
         ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
         ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
+        ((equal a "--verify-ir") (xa-obj-cli-parse rest (put opts "verify-ir" t)))
         ((equal a "--eval-host") (xa-obj-cli-parse rest (put opts "eval-host" t)))
         ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
         ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
@@ -316224,8 +316445,8 @@ NG U2 ^ !NG0 xA8w
          ;; --wasm-compact defaults to the minimum 64 KiB nursery; an explicit --gc-size still wins.
          (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
          (nursery-bytes (xa-obj-main-nursery-bytes-td gcsz td)))
-    (xa-compile-air-obj-opts-stash (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
-      caps shk o2 contracts tc-mode nursery-bytes (not (null (get opts "eval-host"))))
+    (xa-compile-air-obj-opts-ir (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
+      caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir"))
     (xa-dwarf-obj-cli-post opts out-obj)))
 
 ;;; ============================================================================
@@ -324048,11 +324269,7 @@ NG U2 ^ !NG0 xA8w
 (def xa-compile-air-m4b-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs-ro !try)
   (let* ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil))
          (mod1c (xa-cmod-upd (at hd 0) :dbg (xa-dws-ctx (nth 1 dbg))))
-         (mres0 (at hd 1))
-         (r (xa-try (lambda () (xa-air-m4b-overlap-elf mod1c mres0 o2 prof))))
-         (cap (if (equal (at r 0) 'ok)
-                (at r 1)
-                (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail mod1c mres0 o2) prof))))
+         (cap (xa-air-m4b-elf-from-prep mod1c (at hd 1) o2 prof)))
     (if (and (vecp cap) (eq (at cap 0) 'xa-dwarf-capture))
       (xa-dwarf-elf-from-capture cap dbg nil)
       (error "-g: internal error: the M4b pipeline dropped the debug-info request"))))

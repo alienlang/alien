@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 156 fns, 0 structs | 27 effectful]
+// [Alien pure view (js) | 157 fns, 0 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2845,13 +2845,29 @@ function xaDumpAirMirJtblsSexp(jtbls) {
  * Format:
  *   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
  */
-function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, acc) {
+function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, facts, ipra, acc) {
   if ((funcs === null)) {
     return xaJoinRev(cons(")", acc));
   } else {
     const afn = head(funcs);
     const oldData = xaCmodXcmdata(cmod);
-    const res = xaBeX64CompileFnOpts(afn, fnLblMap, dataMap, cmod, null, true);
+    const res = (
+      (facts === null)
+        ? xaBeX64CompileFnOpts(afn, fnLblMap, dataMap, cmod, null, true)
+        : xaBeX64CompileFnWithFactsIpra(
+          afn,
+          fnLblMap,
+          dataMap,
+          cmod,
+          null,
+          true,
+          nth(0n, facts),
+          nth(1n, facts),
+          nth(2n, facts),
+          nth(3n, facts),
+          ((ipra === null) ? null : al_at(ipra, 1n))
+        )
+    );
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -2862,7 +2878,7 @@ function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, acc) {
       const nGcSlots = nth(1n, meta);
       const totBytes = nth(2n, meta);
       const noguardP = xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard");
-      const opt = xaPeepholeForMod(irList, newCmod);
+      const opt = xaPeepholeForMod(xaBeX64IpraAlign(ipra, afn, irList), newCmod);
       const ninsts = xaNormInsts(opt);
       const flbl = xaBeX64FnLbl(xaAirFnName(afn), fnLblMap);
       const jtbls = xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map(), null);
@@ -2873,7 +2889,7 @@ function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, acc) {
         xaIrSexpList(ninsts),
         xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n")
       );
-      return xaDumpAirMirFnsLoop(tail(funcs), fnLblMap, dataMap, newCmod, cons(entry, acc));
+      return xaDumpAirMirFnsLoop(tail(funcs), fnLblMap, dataMap, newCmod, facts, xaBeX64IpraRecord(ipra, afn, irList), cons(entry, acc));
     }
   }
 }
@@ -2901,7 +2917,15 @@ function xaDumpAirMirSexpCore(forms, m4bP, o2) {
   const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
   const sh = xaAirPrintMod(hmod);
   const sl = xaAirPrintMod(lmod);
-  const smir = xaDumpAirMirFnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, cons("(\n", null));
+  const productionP = (al_truthy(m4bP) ? o2 : null);
+  const target = xaAirRaTargetX64();
+  const nhr = (al_truthy(productionP) ? xaBeX64MkNhrCtx(lfuncs, target) : null);
+  const facts = (
+    al_truthy(productionP)
+      ? [target, xaBeX64ComputeSvLbls(lfuncs, fnLblMap), xaBeX64ComputeNogcFns(lfuncs), nhr]
+      : null
+  );
+  const smir = xaDumpAirMirFnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, facts, (al_truthy(productionP) ? xaBeX64IpraInit(lfuncs, nhr) : null), cons("(\n", null));
   const modeStr = (al_truthy(m4bP) ? (al_truthy(o2) ? "\"air-m4b-o2\"" : "\"air-m4b\"") : (al_truthy(o2) ? "\"air-o2\"" : "\"air\""));
   return xaCat5(xaCat4("(xa-air-mir-dump ", modeStr, "\n", sh), "\n", sl, "\n", (smir + ")\n"));
 }
@@ -2927,6 +2951,13 @@ function xaDumpAirMirO2To(forms, outPath) {
 function xaDumpAirM4bMirTo(forms, outPath) {
   const src = xaDumpAirMirSexpCore(forms, true, null);
   const _ = writeFile(outPath, src);
+  return "OK";
+}
+
+/** Dump the shaken M4b -O2 path for independent production AIR/MIR checks. */
+/** @caps (!fs-rw !jit !io !try) */
+function xaDumpAirM4bMirO2To(forms, outPath) {
+  const _ = writeFile(outPath, xaDumpAirMirSexpCore(forms, true, true));
   return "OK";
 }
 

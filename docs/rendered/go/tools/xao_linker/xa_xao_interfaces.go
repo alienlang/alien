@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 246 fns, 0 structs | 47 effectful]
+// [Alien pure view (go) | 250 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -697,18 +697,22 @@ func xalXao6MissingErrP(outS string, errS string) bool {
 
 // Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
 // !caps: (!io !fs !exec)
-func xalCompileOneXaoExec(cmd XalStrlist, tmpXao1 string) any {
+func xalCompileOneXaoExec(cmd XalStrlist, tmpXao1 string, verifyIr bool) any {
+	tail := append(
+		[]any{"--raw", "--out", tmpXao1},
+		func() any { if alTruthy(verifyIr) { return []any{"--", "--verify-ir"} }; return nil }(),
+	)
 	x6Cmd := xalXao6Cmd(cmd)
 	if (x6Cmd == nil) {
-		return sysExec(append(cmd, []any{"--raw", "--out", tmpXao1}), "")
+		return sysExec(append(cmd, tail), "")
 	} else {
-		r6 := sysExec(append(x6Cmd, []any{"--raw", "--out", tmpXao1}), "")
+		r6 := sysExec(append(x6Cmd, tail), "")
 		rc6 := alHead(r6)
 		if (rc6 == 0) {
 			return r6
 		} else if alTruthy(xalXao6MissingErrP(alHead(alTail(r6)), nth(2, r6))) {
 			sysUnlink(tmpXao1)
-			return sysExec(append(cmd, []any{"--raw", "--out", tmpXao1}), "")
+			return sysExec(append(cmd, tail), "")
 		} else {
 			return r6
 		}
@@ -718,8 +722,15 @@ func xalCompileOneXaoExec(cmd XalStrlist, tmpXao1 string) any {
 // Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 // !caps: (!io !fs !exec)
 func xalCompileOneXaoNt(cmd XalStrlist, outXao2 string, label string, cacheDir string, tag string, key string, ts string) any {
+	return xalCompileOneXaoMode(cmd, outXao2, label, cacheDir, tag, key, ts, nil)
+}
+
+// Compile and authenticate a cache object under the job's explicit verification mode.
+// local
+// !caps: (!io !fs !exec)
+func xalCompileOneXaoMode(cmd XalStrlist, outXao2 string, label string, cacheDir string, tag string, key string, ts string, verifyIr bool) any {
 	tmpXao1 := xalPathJoin(cacheDir, alCat(".tmp_x1_", tag, "_", ts, ".xao"))
-	res := xalCompileOneXaoExec(cmd, tmpXao1)
+	res := xalCompileOneXaoExec(cmd, tmpXao1, verifyIr)
 	rc := alHead(res)
 	outS := alHead(alTail(res))
 	errS := nth(2, res)
@@ -952,6 +963,31 @@ func xalExecMexpJobNt(job []any, ts string) any {
 	}
 }
 
+// Encode verification in the compiler build mode used by both cache keys and worker jobs.
+func xalCompilerBuildMode(tcMode string, verifyIr bool) string {
+	if alTruthy(verifyIr) {
+		return alCat(tcMode, "+verify-ir")
+	} else {
+		return tcMode
+	}
+}
+
+// Detect the verification suffix in an internally constructed compiler build mode.
+func xalVerifyIrModeP(mode string) bool {
+	return (stringFind(mode, "+verify-ir", 0) >= 0)
+}
+
+// Recover the typecheck mode from an internally constructed compiler build mode.
+// local
+func xalBuildTcMode(mode string) string {
+	i := stringFind(mode, "+verify-ir", 0)
+	if (i < 0) {
+		return mode
+	} else {
+		return alSub(mode, 0, i)
+	}
+}
+
 // Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 // !caps: (!io !fs !exec)
 func xalExecCompileJobXaoNt(job []any, ts string) any {
@@ -962,7 +998,16 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 		callFn := alAt(job, 2)
 		label := alAt(job, 3)
 		cdir := alAt(job, 4)
-		return xalCompileOneXaoNt([]any{comp, "--call", callFn}, outXao2, label, cdir, label, alAt(job, 7), ts)
+		return xalCompileOneXaoMode(
+			[]any{comp, "--call", callFn},
+			outXao2,
+			label,
+			cdir,
+			label,
+			alAt(job, 7),
+			ts,
+			alVecGetOr(job, 8, nil),
+		)
 	} else {
 		srcPath := alAt(job, 2)
 		objId := alAt(job, 3)
@@ -973,7 +1018,8 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 		idx := alAt(meta, 3)
 		origPath := alVecGetOr(meta, 5, srcPath)
 		modeTag := alVecGetOr(meta, 6, nil)
-		tcMode := alVecGetOr(meta, 7, "")
+		mode := alVecGetOr(meta, 7, "")
+		tcMode := xalBuildTcMode(mode)
 		callFn := xalXmeCallFn(
 			func() any {
 				if (alEq(modeTag, true) || alEqual(modeTag, "aarch64-linux")) {
@@ -1035,7 +1081,7 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 		} else {
 			bytesWriteFile(extB, extTmp, 420)
 			bytesWriteFile(source, srcTmp, 420)
-			err := xalCompileOneXaoNt(
+			err := xalCompileOneXaoMode(
 				tcArgv,
 				outXao2,
 				alCat(stem, " (", origPath, ")"),
@@ -1043,6 +1089,7 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 				tag,
 				alAt(job, 7),
 				ts,
+				xalVerifyIrModeP(mode),
 			)
 			sysUnlink(extTmp)
 			sysUnlink(srcTmp)

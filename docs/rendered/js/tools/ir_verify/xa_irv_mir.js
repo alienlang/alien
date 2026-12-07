@@ -2438,7 +2438,7 @@ function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, all
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 207n) ||
+      (op > 211n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
