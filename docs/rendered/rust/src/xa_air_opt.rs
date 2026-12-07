@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2122,6 +2122,121 @@ pub fn xa_air_opt_h_facts_non_nil_p(flist: Val) -> Val {
             ((tg >= 0) && (!(tg == 7)))
         }
     )
+}
+
+/// Records the branch-condition descriptors the AIR-H fact pass reads from `cond-m`, keyed by each result's SSA name:
+/// `h.eq` as `('eq a b)` (its true edge shares the operands' facts), and the raw low-tag chain of the `case` type
+/// dispatch, `(l.val.bits x)` as `('bits x-op)` and `(l.and bits 7)` as `('lowtag x-op)`, so a test of that tag folds.
+pub fn xa_air_opt_h_note_cond_src(cond_m: Val, opstr: Val, d0: Val, args: Val) -> Val {
+    if (!(stringp(d0) && pairp(args))) {
+        cond_m
+    } else {
+        let n = opstr.len();
+        if ((n == 4) &&
+            (opstr == "h.eq") &&
+            pairp(tail(args)) &&
+            (al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) ||
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")))) {
+            map_put(cond_m, d0, vec![sym("eq"), nth(0, args), nth(1, args)])
+        } else if ((n == 10) && (opstr == "l.val.bits") && tail(args).is_none()) {
+            map_put(cond_m, d0, vec![sym("bits"), head(args)])
+        } else if ((n == 5) && (opstr == "l.and")) {
+            let vk = xa_air_opt_l_kgf_var_imm(args);
+            let src = (if (pairp(vk) && (tail(vk) == 7)) { cond_m.get(head(vk)) } else { None });
+            if (pairp(src) && al_eq(head(src), sym("bits"))) {
+                map_put(cond_m, d0, vec![sym("lowtag"), nth(1, src)])
+            } else {
+                cond_m
+            }
+        } else {
+            cond_m
+        }
+    }
+}
+
+/// `(x-op . k)` for an `l.eq` / `l.ne` comparing the low tag recorded for `x-op` with the constant `k`, else nil.
+pub fn xa_air_opt_h_lowtag_test(cond_m: Val, args: Val) -> Val {
+    let vk = xa_air_opt_l_kgf_var_imm(args);
+    let src = (if pairp(vk) { cond_m.get(head(vk)) } else { None });
+    if (pairp(src) && al_eq(head(src), sym("lowtag"))) {
+        cons(nth(1, src), tail(vk))
+    } else {
+        None
+    }
+}
+
+/// Classifies the tests the AIR-H fact pass can decide, only when their operand spines support the specialized
+/// paths: `h.check`, `h.is`, `h.null?`, and a raw low-tag `l.eq` / `l.ne` (xa-air-opt-h-lowtag-test).
+pub fn xa_air_opt_h_facts_inst_class(opstr: Val, dsts: Val, args: Val, cond_m: Val) -> Val {
+    if (!(pairp(dsts) && pairp(args))) {
+        None
+    } else if ((opstr == "h.check") && pairp(tail(args))) {
+        sym("check")
+    } else if ((opstr == "h.is") && pairp(tail(args))) {
+        sym("is")
+    } else if (opstr == "h.null?") {
+        sym("null")
+    } else if (((opstr == "l.eq") || (opstr == "l.ne")) && pairp(xa_air_opt_h_lowtag_test(cond_m, args))) {
+        sym("lowtag")
+    } else {
+        None
+    }
+}
+
+/// `(x-op . kind)` of a classified test: the tested operand with the queried kind (`h.is`), nil (`h.null?`), or for a
+/// raw low-tag test the pair `(k . eq-p)` of the constant compared against and whether the test is an `l.eq`.
+pub fn xa_air_opt_h_facts_test_spec(class: Val, opstr: Val, args: Val, cond_m: Val) -> Val {
+    if al_eq(class, sym("is")) {
+        cons(nth(1, args), xa_air_v_op_arg1(nth(0, args)))
+    } else if al_eq(class, sym("lowtag")) {
+        let lt = xa_air_opt_h_lowtag_test(cond_m, args);
+        cons(head(lt), cons(tail(lt), (opstr == "l.eq")))
+    } else {
+        cons(nth(0, args), None)
+    }
+}
+
+/// Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it. A raw low-tag test folds
+/// either way once the facts name the operand's tag (xa-air-opt-h-facts-known-tag), as a decided `h.is` does.
+pub fn xa_air_opt_h_facts_test_truth(class: Val, xf: Val, kind: Val) -> Val {
+    if al_eq(class, sym("is")) {
+        if al_truthy(&(xa_air_opt_h_facts_satisfy_p(xf, kind))) {
+            true
+        } else if al_truthy(&(xa_air_opt_h_facts_disjoint_p(xf, kind))) {
+            None
+        } else {
+            sym("unknown")
+        }
+    } else if al_eq(class, sym("lowtag")) {
+        let tg = xa_air_opt_h_facts_known_tag(xf);
+        if (tg < 0) {
+            sym("unknown")
+        } else if al_truthy(&(tail(kind))) {
+            (tg == head(kind))
+        } else {
+            (!(tg == head(kind)))
+        }
+    } else if al_truthy(&(xa_air_opt_h_facts_is_nil_p(xf))) {
+        true
+    } else if al_truthy(&(xa_air_opt_h_facts_non_nil_p(xf))) {
+        None
+    } else {
+        sym("unknown")
+    }
+}
+
+/// Records the variable tested by an unfolded `h.is` or `h.null?` so its outgoing edges can learn different facts; an
+/// unfolded raw low-tag test records nothing.
+pub fn xa_air_opt_h_facts_test_source(class: Val, cond_m: Val, d0: Val, x_op: Val, kind: Val) -> Val {
+    if (!(al_eq(xa_air_v_op_tag(x_op), sym("var")))) {
+        cond_m
+    } else if al_eq(class, sym("is")) {
+        map_put(cond_m, d0, vec![sym("is"), kind, xa_air_v_op_arg1(x_op)])
+    } else if al_eq(class, sym("null")) {
+        map_put(cond_m, d0, vec![sym("null"), xa_air_v_op_arg1(x_op)])
+    } else {
+        cond_m
+    }
 }
 
 /// Single-pass reverse-RPO use-count DCE (max 2 passes if loop-carried; reuses updated uses-m)

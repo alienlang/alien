@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -287,22 +287,6 @@ pub fn xa_air_opt_h_eq_edge_facts(fm: Val, carcdr_m: Val, a_op: Val, b_op: Val) 
         }
     } else {
         fm2
-    }
-}
-
-/// Records the branch-condition descriptor of an `h.eq` result (keyed by its own SSA name, like the h.is and h.null?
-/// descriptors) so its true edge can share facts between the operands.
-pub fn xa_air_opt_h_note_cond_src(cond_m: Val, opstr: Val, d0: Val, args: Val) -> Val {
-    if (stringp(d0) &&
-        (opstr.len() == 4) &&
-        (opstr == "h.eq") &&
-        pairp(args) &&
-        pairp(tail(args)) &&
-        (al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) ||
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")))) {
-        map_put(cond_m, d0, vec![sym("eq"), nth(0, args), nth(1, args)])
-    } else {
-        cond_m
     }
 }
 
@@ -649,20 +633,6 @@ pub fn xa_air_opt_h_inter_preds_meta(rpreds: Val, exits: Val, cur: Val) -> Val {
     }
 }
 
-/// Classifies checks and tests only when their operand spines support the specialized paths.
-// local
-fn xa_air_opt_h_facts_inst_class(opstr: Val, dsts: Val, args: Val) -> Val {
-    if ((opstr == "h.check") && pairp(dsts) && pairp(args) && pairp(tail(args))) {
-        sym("check")
-    } else if ((opstr == "h.is") && pairp(dsts) && pairp(args) && pairp(tail(args))) {
-        sym("is")
-    } else if ((opstr == "h.null?") && pairp(dsts) && pairp(args)) {
-        sym("null")
-    } else {
-        None
-    }
-}
-
 /// Drops a redundant variable check by redirecting its uses to the first dominating checked value, if any.
 // local
 fn xa_air_opt_h_facts_check_subst(subst: Val, chk_m: Val, d0: Val, x_op: Val, kind: Val) -> Val {
@@ -684,40 +654,6 @@ fn xa_air_opt_h_facts_check_source(xvar: Val, kf: Val, carcdr_m: Val, fm: Val) -
         }
     } else {
         fm
-    }
-}
-
-/// Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it.
-// local
-fn xa_air_opt_h_facts_test_truth(class: Val, xf: Val, kind: Val) -> Val {
-    if al_eq(class, sym("is")) {
-        if al_truthy(&(xa_air_opt_h_facts_satisfy_p(xf, kind))) {
-            true
-        } else if al_truthy(&(xa_air_opt_h_facts_disjoint_p(xf, kind))) {
-            None
-        } else {
-            sym("unknown")
-        }
-    } else if al_truthy(&(xa_air_opt_h_facts_is_nil_p(xf))) {
-        true
-    } else if al_truthy(&(xa_air_opt_h_facts_non_nil_p(xf))) {
-        None
-    } else {
-        sym("unknown")
-    }
-}
-
-/// Records the variable tested by an unfolded predicate so its outgoing edges can learn different facts.
-// local
-fn xa_air_opt_h_facts_test_source(class: Val, cond_m: Val, d0: Val, x_op: Val, kind: Val) -> Val {
-    if al_eq(xa_air_v_op_tag(x_op), sym("var")) {
-        map_put(cond_m, d0, if al_eq(class, sym("is")) {
-            vec![sym("is"), kind, xa_air_v_op_arg1(x_op)]
-        } else {
-            vec![sym("null"), xa_air_v_op_arg1(x_op)]
-        })
-    } else {
-        cond_m
     }
 }
 
@@ -876,7 +812,7 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
         let npre_fm = (if al_truthy(&(is_ce)) { fm } else { pre_fm });
         let npre_chk = (if al_truthy(&(is_ce)) { chk_m } else { pre_chk });
         let nhas_ce = (if al_truthy(&(has_ce)) { has_ce } else { is_ce });
-        let class = xa_air_opt_h_facts_inst_class(opstr, dsts, args);
+        let class = xa_air_opt_h_facts_inst_class(opstr, dsts, args, cond_m);
         if al_eq(class, sym("check")) {
             let kind = xa_air_v_op_arg1(nth(0, args));
             let x_op = nth(1, args);
@@ -913,9 +849,9 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
                 xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm2, nchk, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, (if al_truthy(&(sub_chg)) { sub_chg } else { fchg })), (if al_truthy(&(chg)) { chg } else { (if al_truthy(&(sub_chg)) { sub_chg } else { fchg }) }))
             }
         } else if al_truthy(&(class)) {
-            let is_kind = al_eq(class, sym("is"));
-            let kind = (if al_truthy(&(is_kind)) { xa_air_v_op_arg1(nth(0, args)) } else { None });
-            let x_op = (if al_truthy(&(is_kind)) { nth(1, args) } else { nth(0, args) });
+            let spec = xa_air_opt_h_facts_test_spec(class, opstr, args, cond_m);
+            let kind = tail(spec);
+            let x_op = head(spec);
             let xf = xa_air_opt_h_op_facts(x_op, fm);
             let truth = xa_air_opt_h_facts_test_truth(class, xf, kind);
             if al_eq(truth, sym("unknown")) {
