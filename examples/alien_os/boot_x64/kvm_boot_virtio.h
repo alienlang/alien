@@ -44,7 +44,7 @@
 #define VBLK_STATUS_LIVE (VBLK_STATUS_FEAT_READY | VIRTIO_CONFIG_S_DRIVER_OK)
 #define VBLK_STATUS_DRIVER_MASK (VBLK_STATUS_LIVE | VIRTIO_CONFIG_S_FAILED)
 
-_Static_assert(VBLK_QUEUE_MAX <= 8u, "vblk descriptor visited bitmask is uint8_t");
+_Static_assert(VBLK_QUEUE_MAX <= 64u, "virtio descriptor visited mask capacity");
 
 typedef struct {
     int disk_fd;
@@ -52,6 +52,8 @@ typedef struct {
     uint64_t capacity_sectors;
     uint8_t *ram;
     uint64_t ram_size;
+    void (*mark_host_dirty)(void *, uint64_t, size_t);
+    void *dirty_ctx;
 
     uint32_t device_features_sel;
     uint32_t driver_features_sel;
@@ -270,8 +272,14 @@ static VblkDesc vblk_load_desc(const VirtioBlk *vb, uint16_t idx) {
     return d;
 }
 
+static inline void vblk_mark_dirty(const VirtioBlk *vb, uint64_t addr, size_t len) {
+    if (vb->mark_host_dirty) vb->mark_host_dirty(vb->dirty_ctx, addr, len);
+}
+
 static void vblk_push_used(VirtioBlk *vb, uint16_t head, uint32_t written_len) {
     uint64_t slot = vb->used_addr + 4u + (uint64_t)(vb->used_idx % vb->queue_num) * 8u;
+    vblk_mark_dirty(vb, slot, 8u);
+    vblk_mark_dirty(vb, vb->used_addr + 2u, 2u);
     vblk_wr32(vb->ram + slot + 0, (uint32_t)head);
     vblk_wr32(vb->ram + slot + 4, written_len);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -288,12 +296,12 @@ static uint32_t vblk_used_len(const VirtioBlk *vb, uint32_t written_len) {
 static int vblk_exec_chain(VirtioBlk *vb, uint16_t head) {
     VblkDesc chain[VBLK_QUEUE_MAX];
     uint32_t count = 0;
-    uint8_t visited = 0;
+    uint64_t visited = 0;
     uint16_t idx = head;
 
     for (;;) {
         if (idx >= vb->queue_num) return -1;
-        uint8_t bit = (uint8_t)(1u << idx);
+        uint64_t bit = UINT64_C(1) << idx;
         if ((visited & bit) != 0 || count >= vb->queue_num) return -1;
         visited |= bit;
         VblkDesc d = vblk_load_desc(vb, idx);
@@ -311,6 +319,7 @@ static int vblk_exec_chain(VirtioBlk *vb, uint16_t head) {
         return -1;
     }
 
+    vblk_mark_dirty(vb, st_desc->addr, 1u); /* Every path below writes status. */
     uint8_t *status_ptr = vb->ram + st_desc->addr;
     uint8_t req_status = VIRTIO_BLK_S_IOERR;
     uint32_t used_len = 1u;
@@ -367,6 +376,8 @@ static int vblk_exec_chain(VirtioBlk *vb, uint16_t head) {
     if (req_type == VIRTIO_BLK_T_IN) {
         uint64_t cur = disk_off;
         for (uint32_t i = 1u; i + 1u < count; ++i) {
+            /* Mark before pread: a failed request may have written a prefix. */
+            vblk_mark_dirty(vb, chain[i].addr, (size_t)chain[i].len);
             if (vblk_pread_all(vb->disk_fd, vb->ram + chain[i].addr, (size_t)chain[i].len, cur) != 0)
                 goto finish;
             cur += (uint64_t)chain[i].len;
