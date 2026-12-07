@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -263,20 +263,6 @@ def xa_air_opt_h_eq_edge_facts(fm, carcdr_m, a_op, b_op):
             return xa_air_opt_h_add_carcdr_parents(bn, carcdr_m, fm3, 0)
     else:
         return fm2
-
-# Records the branch-condition descriptor of an `h.eq` result (keyed by its own SSA name, like the h.is and h.null?
-# descriptors) so its true edge can share facts between the operands.
-def xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args):
-    if (stringp(d0) and
-        al_num_eq(al_len(opstr), 4) and
-        al_equal(opstr, "h.eq") and
-        pairp(args) and
-        pairp(tail(args)) and
-        (al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) or
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")))):
-        return map_put(cond_m, d0, [sym("eq"), nth(0, args), nth(1, args)])
-    else:
-        return cond_m
 
 # Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
 def xa_air_opt_h_rt_proven_fact(rtn):
@@ -600,18 +586,6 @@ def xa_air_opt_h_inter_preds_meta(rpreds, exits, cur):
         else:
             return xa_air_opt_h_inter_preds_meta(tail(rpreds), exits, cons(xa_air_opt_pmap_inter(head(cur), head(pm)), xa_air_opt_pmap_inter(tail(cur), tail(pm))))
 
-# Classifies checks and tests only when their operand spines support the specialized paths.
-# local
-def xa_air_opt_h_facts_inst_class(opstr, dsts, args):
-    if (al_equal(opstr, "h.check") and pairp(dsts) and pairp(args) and pairp(tail(args))):
-        return sym("check")
-    elif (al_equal(opstr, "h.is") and pairp(dsts) and pairp(args) and pairp(tail(args))):
-        return sym("is")
-    elif (al_equal(opstr, "h.null?") and pairp(dsts) and pairp(args)):
-        return sym("null")
-    else:
-        return None
-
 # Drops a redundant variable check by redirecting its uses to the first dominating checked value, if any.
 # local
 def xa_air_opt_h_facts_check_subst(subst, chk_m, d0, x_op, kind):
@@ -631,35 +605,6 @@ def xa_air_opt_h_facts_check_source(xvar, kf, carcdr_m, fm):
             return fm2a
     else:
         return fm
-
-# Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it.
-# local
-def xa_air_opt_h_facts_test_truth(class_, xf, kind):
-    if al_eq(class_, sym("is")):
-        if al_truthy(xa_air_opt_h_facts_satisfy_p(xf, kind)):
-            return True
-        elif al_truthy(xa_air_opt_h_facts_disjoint_p(xf, kind)):
-            return None
-        else:
-            return sym("unknown")
-    elif al_truthy(xa_air_opt_h_facts_is_nil_p(xf)):
-        return True
-    elif al_truthy(xa_air_opt_h_facts_non_nil_p(xf)):
-        return None
-    else:
-        return sym("unknown")
-
-# Records the variable tested by an unfolded predicate so its outgoing edges can learn different facts.
-# local
-def xa_air_opt_h_facts_test_source(class_, cond_m, d0, x_op, kind):
-    if al_eq(xa_air_v_op_tag(x_op), sym("var")):
-        return map_put(cond_m, d0, (
-            [sym("is"), kind, xa_air_v_op_arg1(x_op)]
-            if al_eq(class_, sym("is"))
-            else [sym("null"), xa_air_v_op_arg1(x_op)]
-        ))
-    else:
-        return cond_m
 
 # Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
 # local
@@ -802,7 +747,7 @@ def xa_air_opt_h_facts_insts(insts: list[Any], i: int, n: int, fm, chk_m, cond_m
         npre_fm = (fm if al_truthy(is_ce) else pre_fm)
         npre_chk = (chk_m if al_truthy(is_ce) else pre_chk)
         nhas_ce = (has_ce if al_truthy(has_ce) else is_ce)
-        class_ = xa_air_opt_h_facts_inst_class(opstr, dsts, args)
+        class_ = xa_air_opt_h_facts_inst_class(opstr, dsts, args, cond_m)
         if al_eq(class_, sym("check")):
             kind = xa_air_v_op_arg1(nth(0, args))
             x_op = nth(1, args)
@@ -837,9 +782,9 @@ def xa_air_opt_h_facts_insts(insts: list[Any], i: int, n: int, fm, chk_m, cond_m
                 )
                 return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm2, nchk, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, (sub_chg if al_truthy(sub_chg) else fchg)), (chg if al_truthy(chg) else (sub_chg if al_truthy(sub_chg) else fchg)))
         elif al_truthy(class_):
-            is_kind = al_eq(class_, sym("is"))
-            kind = (xa_air_v_op_arg1(nth(0, args)) if al_truthy(is_kind) else None)
-            x_op = (nth(1, args) if al_truthy(is_kind) else nth(0, args))
+            spec = xa_air_opt_h_facts_test_spec(class_, opstr, args, cond_m)
+            kind = tail(spec)
+            x_op = head(spec)
             xf = xa_air_opt_h_op_facts(x_op, fm)
             truth = xa_air_opt_h_facts_test_truth(class_, xf, kind)
             if al_eq(truth, sym("unknown")):
