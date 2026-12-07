@@ -3588,7 +3588,10 @@ xa_air_opt_lv_try_loop(Fn, Fx, Lp, Iv) ->
                                                             end,
                                                             case (not (S7 =:= nil orelse S7 =:= [])) of
                                                                 true -> xa_air_opt_lv_emit_map(Fn, Fx, Lp, Iv, S7);
-                                                                false -> nil
+                                                                false -> case al_truthy(NoMap) of
+                                                                    true -> nil;
+                                                                    false -> xa_air_opt_lv_s_try(Fn, Fx, Lp, Iv)
+                                                                end
                                                             end
                                                     end
                                             end
@@ -3616,17 +3619,22 @@ xa_air_opt_lv_try_hdrs(Hdrs, Fn, Fx, Done) ->
             end,
             case maps:is_key(Key, Done) of
                 true -> xa_air_opt_lv_try_hdrs(al_cdr(Hdrs), Fn, Fx, Done);
-                false -> case (Iv =:= nil orelse Iv =:= []) of
+                false -> case ((Iv =:= nil orelse Iv =:= []) andalso (not (Lp =:= nil orelse Lp =:= []))) of
                     true -> xa_air_opt_lv_try_hdrs(al_cdr(Hdrs), Fn, Fx, al_put(Done, Key, true));
-                    false -> case (al_at(Lp, 4) =:= entry) of
+                    false -> case ((not (Lp =:= nil orelse Lp =:= [])) andalso (al_at(Lp, 4) =:= entry)) of
                         true -> [xa_air_opt_loop_canon_entry(Fn, Fx), Done, nil];
-                        false -> R = xa_air_opt_lv_try_loop(Fn, Fx, Lp, Iv),
-                        case ((R =:= nil orelse R =:= []) orelse (not al_truthy(xa_air_opt_loop_fn_ok_p(al_car(R))))) of
-                            true -> xa_air_opt_lv_try_hdrs(al_cdr(Hdrs), Fn, Fx, al_put(Done, Key, true));
-                            false ->
-                                Vh = al_cdr(R),
+                        false -> R = case (Lp =:= nil orelse Lp =:= []) of
+                            true -> xa_air_opt_lv_u_try(Fn, Fx, H);
+                            false -> xa_air_opt_lv_try_loop(Fn, Fx, Lp, Iv)
+                        end,
+                        case (R =:= entry) of
+                            true -> [xa_air_opt_loop_canon_entry(Fn, Fx), Done, nil];
+                            false -> case ((R =:= nil orelse R =:= []) orelse (not al_truthy(xa_air_opt_loop_fn_ok_p(al_car(R))))) of
+                                true -> xa_air_opt_lv_try_hdrs(al_cdr(Hdrs), Fn, Fx, al_put(Done, Key, true));
+                                false -> Vh = al_cdr(R),
                                 D1 = al_put(al_put(al_put(al_put(Done, Key, true), ("vec:" ++ Vh), true), ("lsr:" ++ Vh), true), ("unroll:" ++ Vh), true),
                                 [al_car(R), D1, true]
+                            end
                         end
                     end
                 end

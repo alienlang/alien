@@ -2480,7 +2480,7 @@ xa_air_opt_selftest() ->
     Fails = (xa_air_opt_st_collect_fails(
     (Checks ++ (xa_air_opt_st_loop_rp8c3_checks() ++ xa_air_opt_st_w6c_checks())),
     nil
-) ++ (xa_air_opt_licm_selftest() ++ (xa_air_opt_kb_selftest() ++ (xa_air_opt_loop_selftest() ++ xa_air_sroa_selftest())))),
+) ++ (xa_air_opt_licm_selftest() ++ (xa_air_opt_kb_selftest() ++ (xa_air_opt_loop_selftest() ++ (xa_air_opt_lv_selftest() ++ xa_air_sroa_selftest()))))),
     case (Fails =:= nil orelse Fails =:= []) of
         true -> [true, "xa-air-opt-selftest", al_wrap((xa_list_len(Checks) + 2))];
         false -> [nil, "xa-air-opt-selftest", Fails]
