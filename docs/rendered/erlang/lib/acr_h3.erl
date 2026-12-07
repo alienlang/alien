@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 130 fns, 12 structs | 43 effectful]
-% effects: spawn=6
+% [Alien pure view (erlang) | 136 fns, 12 structs | 48 effectful]
+% effects: spawn=7
 -module(acr_h3).
--export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_request_frame_check/2, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
+-export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_request_frame_check/2, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_stop_deadline/2, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_client_with_authority/2, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
 
 %% An HTTP/3 request as seen by handlers (headers exclude pseudo-header fields).
 -record(h3request, {method, path, authority, headers, body}).
@@ -39,7 +39,7 @@
 
 %% Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
 %% actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
-%% -type h3ctl() :: {h3stop, pid(), integer()} | {h3goawayseen, integer()} | {h3peersettings, integer(), integer()} | {h3qpackencbytes, string()} | {h3qpackdecbytes, string()} | {h3qpackencreq, pid(), integer(), integer(), list({string(), string()})} | {h3qpackdecreq, pid(), integer(), integer(), string()} | {h3qpackcancel, integer()} | {h3qpackstats, pid(), integer()} | {h3query, pid(), integer()} | {h3polling, pid(), integer()} | {h3claim, pid(), integer(), integer()} | {h3charge, pid(), integer(), integer()}.
+%% -type h3ctl() :: {h3stop, pid(), integer()} | {h3stopdeadline, pid(), integer(), integer()} | {h3goawayseen, integer()} | {h3peersettings, integer(), integer()} | {h3qpackencbytes, string()} | {h3qpackdecbytes, string()} | {h3qpackencreq, pid(), integer(), integer(), list({string(), string()})} | {h3qpackdecreq, pid(), integer(), integer(), string()} | {h3qpackcancel, integer()} | {h3qpackstats, pid(), integer()} | {h3query, pid(), integer()} | {h3polling, pid(), integer()} | {h3claim, pid(), integer(), integer()} | {h3charge, pid(), integer(), integer()}.
 
 %% Replies to H3Ctl RPCs.
 %% -type h3ack() :: {h3ok, integer(), integer()} | {h3encreply, integer(), string()} | {h3decreply, integer(), list({string(), string()}) | nil, integer()} | {h3pair, integer(), integer(), integer()}.
@@ -2255,6 +2255,22 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx) ->
         conn_drain(C, Active, al_wrap((sys_time_ns() + 5000000000)), Bud),
         (Reply_4 ! {h3ok, Rtag_4, Goaway}),
         stopped;
+        {h3stopdeadline, Reply_5, Rtag_5, DlNs} -> Goaway_1 = case (MaxBidi < 0) of
+            true -> 0;
+            false -> al_wrap((MaxBidi + 4))
+        end,
+        Rem = al_wrap((DlNs - acr_net:acr_monotonic_ns())),
+        Span = case (Rem =< 0) of
+            true -> 0;
+            false -> case (Rem < 5000000000) of
+                true -> Rem;
+                false -> 5000000000
+            end
+        end,
+        acr_quic:quic_stream_send(C, CtlSid, h3_encode_frame({h3goaway, Goaway_1}), nil),
+        conn_drain(C, Active, al_wrap((sys_time_ns() + Span)), Bud),
+        (Reply_5 ! {h3ok, Rtag_5, Goaway_1}),
+        stopped;
         {h3goawayseen, _} -> server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx)
     after 60000 ->
         server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx)
@@ -2300,6 +2316,44 @@ send_stops(Ps, Tag) ->
             send_stops(al_cdr(Ps), Tag)
     end.
 
+%% Ask every connection actor to shut down within dl-ns, all at once.
+% local
+% !caps: !actors
+% -spec send_stops_dl(list(pid()), integer(), integer()) -> boolean().
+send_stops_dl(Ps, Tag, DlNs) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false ->
+            (al_car(Ps) ! {h3stopdeadline, self(), Tag, DlNs}),
+            send_stops_dl(al_cdr(Ps), Tag, DlNs)
+    end.
+
+%% Run live acr_quic's 60 s quic-listener-close inside a spawned bounded-wait helper clipped to dl-ns.
+%% Kills the wait helper on timeout and returns nil so callers report ShutdownDeadlineExpired.
+% local
+% !caps: (!io !actors)
+% -spec close_quic_listener_bounded(acr_quic:quiclistener(), integer()) -> boolean().
+close_quic_listener_bounded(L, DlNs) ->
+    Tag = acr_net:acr_monotonic_ns(),
+    Me = self(),
+    Helper = spawn(fun() -> al_apply(fun() -> Ok = acr_quic:quic_listener_close(L),
+    (Me ! {h3ok, Tag, case al_truthy(Ok) of
+    true -> 1;
+    false -> 0
+end}),
+    Ok end, nil) end),
+    RemMs = al_wrap(al_div(al_wrap((DlNs - acr_net:acr_monotonic_ns())), 1000000)),
+    WaitMs = case (RemMs > 0) of
+        true -> RemMs;
+        false -> 0
+    end,
+    receive
+        {h3ok, Tg, V} when (Tg =:= Tag) -> (V =:= 1)
+    after WaitMs ->
+        acr_supervisor:exit_actor(Helper, kill),
+        nil
+    end.
+
 %% Wait (bounded by deadline) until every connection actor acknowledged or exited.
 % local
 % !caps: (!io !actors)
@@ -2315,6 +2369,37 @@ await_stops(Ps, Tag, Deadline) ->
             after Left ->
                 nil
             end
+    end.
+
+%% Force-kill surviving H3 connection actors after deadline expiry so none are orphaned.
+% local
+% !caps: !actors
+% -spec kill_h3_conns(list(pid())) -> boolean().
+kill_h3_conns(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false ->
+            acr_supervisor:exit_actor(al_car(Ps), kill),
+            kill_h3_conns(al_cdr(Ps))
+    end.
+
+%% Wait (bounded by deadline) until every connection actor exits; kills survivors on expiry.
+% local
+% !caps: (!io !actors)
+% -spec await_stops_kill(list(pid()), integer(), integer()) -> boolean().
+await_stops_kill(Ps, Tag, Deadline) ->
+    Left = al_wrap(al_div(al_wrap((Deadline - sys_time_ns())), 1000000)),
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case (Left =< 0) of
+            true -> kill_h3_conns(Ps);
+            false -> receive
+                [down, P, _] -> await_stops_kill(remove_pid(Ps, P, nil), Tag, Deadline);
+                {h3ok, Tg, _} when (Tg =:= Tag) -> await_stops_kill(Ps, Tag, Deadline)
+            after Left ->
+                kill_h3_conns(Ps)
+            end
+        end
     end.
 
 %% Remove a pid from a list.
@@ -2357,6 +2442,20 @@ acceptor(L, Handler, Tag, Conns, Cap, Qcap, Qblk) ->
         end,
         acr_quic:quic_listener_close(L),
         (Reply ! {h3ok, Rtag, al_len(Conns)}),
+        stopped;
+        {h3stopdeadline, Reply_1, Rtag_1, DlNs} -> Tag2_1 = sys_time_ns(),
+        Rem = al_wrap((DlNs - acr_net:acr_monotonic_ns())),
+        Cdl = al_wrap((sys_time_ns() + case (Rem > 0) of
+    true -> Rem;
+    false -> 0
+end)),
+        send_stops_dl(Conns, Tag2_1, DlNs),
+        ConnsOk = await_stops_kill(Conns, Tag2_1, Cdl),
+        QOk = close_quic_listener_bounded(L, DlNs),
+        (Reply_1 ! {h3ok, Rtag_1, case (al_truthy(ConnsOk) andalso al_truthy(QOk)) of
+    true -> 1;
+    false -> 0
+end}),
         stopped
     after 60000 ->
         acceptor(L, Handler, Tag, Conns, Cap, Qcap, Qblk)
@@ -2421,6 +2520,33 @@ acr_h3_stop(S) ->
     receive
         {h3ok, Tg, _} when (Tg =:= Tag) -> true
     after 30000 ->
+        nil
+    end.
+
+%% Bounded deadline stop: bounds connection drain and quic-listener-close to monotonic dl-ns
+%% with a 250 ms inner margin so the acceptor completes force-kill cleanup before the caller times out.
+% !caps: (!io !actors)
+% -spec acr_h3_stop_deadline(h3server(), integer()) -> boolean().
+acr_h3_stop_deadline(S, DlNs) ->
+    Now = acr_net:acr_monotonic_ns(),
+    Inner0 = al_wrap((DlNs - 250000000)),
+    InnerDl = case (Inner0 > Now) of
+        true -> Inner0;
+        false -> Now
+    end,
+    Tag = Now,
+    Ap = h3server_pid(S),
+    Me = self(),
+    RemMs = al_wrap(al_div(al_wrap((DlNs - Now)), 1000000)),
+    WaitMs = case (RemMs > 0) of
+        true -> RemMs;
+        false -> 0
+    end,
+    (Ap ! {h3stopdeadline, Me, Tag, InnerDl}),
+    receive
+        {h3ok, Tg, V} when (Tg =:= Tag) -> (V =:= 1)
+    after WaitMs ->
+        acr_supervisor:exit_actor(Ap, kill),
         nil
     end.
 
@@ -2571,6 +2697,11 @@ acr_h3_connect_qpack(Host, Port, Cfg, Tmo, QpackCap, QpackBlocked) ->
 % -spec acr_h3_connect(string(), integer(), acr_quic:quicconfig(), integer()) -> h3client() | nil.
 acr_h3_connect(Host, Port, Cfg, Tmo) ->
     acr_h3_connect_qpack(Host, Port, Cfg, Tmo, 0, 0).
+
+%% Return a copy of cl sending explicit RFC 9114 :authority (e.g. "host:port") on requests.
+% -spec acr_h3_client_with_authority(h3client(), string()) -> h3client().
+acr_h3_client_with_authority(Cl, Authority) ->
+    h3client_with_host(Cl, Authority).
 
 %% Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
 % !caps: (!io !actors)

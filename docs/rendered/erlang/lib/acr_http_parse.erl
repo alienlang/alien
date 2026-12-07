@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 99 fns, 2 structs | 22 effectful]
+% [Alien pure view (erlang) | 111 fns, 2 structs | 22 effectful]
 -module(acr_http_parse).
--export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
+-export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, repeat_http_request/3, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
 -export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0]).
 
 %% Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list.
@@ -31,8 +31,11 @@
 %% Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
 %% -type tlsbufres() :: {tlsbufok, acr_tls:tlsconnection(), string(), string()} | {tlsbuftoolarge, acr_tls:tlsconnection(), string()} | {tlsbuferr, acr_tls:tlsconnection(), string()}.
 
-%% Request result carries a cursor into the unread buffer and whether the complete head can be reused.
-%% -type tcpreq() :: {atom(), string(), httpparsereq() | nil, string(), integer(), boolean()}.
+%% Request result #(tag detail req buf cursor reusable memo): a cursor into the unread buffer and whether the
+%% complete head can be reused. A head delta result (delta-tcp-request) names in detail the field it changed and
+%% keeps in memo the bytes of buf around that field's value: everything through its colon, and everything from the
+%% CR ending its line (nil otherwise).
+%% -type tcpreq() :: {atom(), string(), httpparsereq() | nil, string(), integer(), boolean(), {string(), string()} | nil}.
 
 % module acr_http_parse
 
@@ -48,20 +51,28 @@ ows_byte_p(B) ->
 ascii_lower(S) ->
     bytes_ascii_downcase(S).
 
-%% Advances index i past leading HTTP optional whitespace.
+%% Advances index i past leading HTTP optional whitespace (ows-byte-p, tested inline: any byte above SP stops).
 % local
 % -spec trim_left_idx(string(), integer(), integer()) -> integer().
 trim_left_idx(S, I, N) ->
-    case ((I >= N) orelse (not al_truthy(ows_byte_p(al_at(S, I))))) of
+    case ((I >= N) orelse
+        al_truthy(begin
+            B = al_at(S, I),
+            ((B > 32) orelse (not al_truthy(ows_byte_p(B))))
+        end)) of
         true -> I;
         false -> trim_left_idx(S, al_wrap((I + 1)), N)
     end.
 
-%% Retreats index hi past trailing HTTP optional whitespace.
+%% Retreats index hi past trailing HTTP optional whitespace (ows-byte-p, tested inline as in trim-left-idx).
 % local
 % -spec trim_right_idx(string(), integer(), integer()) -> integer().
 trim_right_idx(S, Lo, Hi) ->
-    case ((Hi =< Lo) orelse (not al_truthy(ows_byte_p(al_at(S, al_wrap((Hi - 1))))))) of
+    case ((Hi =< Lo) orelse
+        al_truthy(begin
+            B = al_at(S, al_wrap((Hi - 1))),
+            ((B > 32) orelse (not al_truthy(ows_byte_p(B))))
+        end)) of
         true -> Hi;
         false -> trim_right_idx(S, Lo, al_wrap((Hi - 1)))
     end.
@@ -130,28 +141,45 @@ hex_digit_val(B) ->
 ctl_byte_p(B) ->
     (((B < 32) andalso (not (B =:= 9))) orelse (B =:= 127)).
 
-%% Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
-%% With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
-%% adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+%% Fast-path seven visible ASCII bytes at once (a bytes-u56-at word); anything else goes through the exact CTL
+%% check. With all input high bits clear, neither subtracting 0x20 after setting the high bits nor adding 1 can
+%% carry between byte lanes. The two tests require each lane to be in [32, 126].
 % local
 % -spec visible_ascii_word_p(integer()) -> boolean().
 visible_ascii_word_p(W) ->
-    High = 2155905152,
+    High = 36170086419038336,
     (((W band High) =:= 0) andalso
-        ((al_wrap(((W bor High) - 538976288)) band High) =:= High) andalso
-        ((al_wrap((W + 16843009)) band High) =:= 0)).
+        ((al_wrap(((W bor High) - 9042521604759584)) band High) =:= High) andalso
+        ((al_wrap((W + 282578800148737)) band High) =:= 0)).
 
-%% Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
+%% Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid). Fewer than seven bytes
+%% left are first tested with the visible word ending at n: it may overlap bytes before i, but when it passes,
+%% every byte left is visible, and when it fails the exact byte test decides.
 % local
 % -spec no_ctl_loop(string(), integer(), integer()) -> boolean().
 no_ctl_loop(S, I, N) ->
     case (I >= N) of
         true -> true;
-        false -> case ((al_wrap((I + 4)) =< N) andalso al_truthy(visible_ascii_word_p(bytes_u32_at(S, I)))) of
-            true -> no_ctl_loop(S, al_wrap((I + 4)), N);
-            false -> case al_truthy(ctl_byte_p(al_at(S, I))) of
-                true -> nil;
-                false -> no_ctl_loop(S, al_wrap((I + 1)), N)
+        false -> case (al_wrap((I + 7)) =< N) of
+            true -> W = bytes_u56_at(S, I),
+            High = 36170086419038336,
+            case (((W band High) =:= 0) andalso
+                ((al_wrap(((W bor High) - 9042521604759584)) band High) =:= High) andalso
+                ((al_wrap((W + 282578800148737)) band High) =:= 0)) of
+                true -> no_ctl_loop(S, al_wrap((I + 7)), N);
+                false ->
+                    case (not al_truthy(ctl_byte_p(al_at(S, I)))) of
+                        true ->
+                            no_ctl_loop(S, al_wrap((I + 1)), N);
+                        false -> nil
+                    end
+            end;
+            false -> case ((N >= 7) andalso al_truthy(visible_ascii_word_p(bytes_u56_at(S, al_wrap((N - 7)))))) of
+                true -> true;
+                false -> case al_truthy(ctl_byte_p(al_at(S, I))) of
+                    true -> nil;
+                    false -> no_ctl_loop(S, al_wrap((I + 1)), N)
+                end
             end
         end
     end.
@@ -300,22 +328,39 @@ format_status_line(Code) ->
         _ -> ("HTTP/1.1 " ++ al_str(Code) ++ " " ++ status_reason(Code) ++ "\r\n")
     end.
 
-%% Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+%% Folds A-Z onto a-z in every lane of w, a 7-byte word of ASCII bytes (high bits clear): adding 0x3F sets a
+%% lane's high bit exactly when it is at least 0x41 and adding 0x25 exactly when it is above 0x5A, and no lane
+%% carries into the next, so the lanes that differ there are the uppercase letters, which gain 0x20.
+% local
+% -spec ascii_lower_word(integer()) -> integer().
+ascii_lower_word(W) ->
+    (W bor (((al_wrap((W + 17802464409370431)) bxor al_wrap((W + 10455415605503269))) band 36170086419038336) bsr 2)).
+
+%% Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target, 7 bytes at a time while
+%% the raw bytes are ASCII (only A-Z fold, as in the byte step).
 % local
 % -spec eq_ci_slice_loop(string(), integer(), string(), integer(), integer()) -> boolean().
 eq_ci_slice_loop(Raw, Lo, Target, I, N) ->
     case (I >= N) of
         true -> true;
-        false ->
-            B0 = al_at(Raw, al_wrap((Lo + I))),
+        false -> case ((al_wrap((I + 7)) =< N) andalso
+            ((bytes_u56_at(Raw, al_wrap((Lo + I))) band 36170086419038336) =:= 0)) of
+            true -> case (ascii_lower_word(bytes_u56_at(Raw, al_wrap((Lo + I)))) =:= bytes_u56_at(Target, I)) of
+                true ->
+                    eq_ci_slice_loop(Raw, Lo, Target, al_wrap((I + 7)), N);
+                false -> nil
+            end;
+            false -> B0 = al_at(Raw, al_wrap((Lo + I))),
             B = case ((B0 >= 65) andalso (B0 =< 90)) of
                 true -> al_wrap((B0 + 32));
                 false -> B0
             end,
             case (B =:= al_at(Target, I)) of
-                true -> eq_ci_slice_loop(Raw, Lo, Target, al_wrap((I + 1)), N);
+                true ->
+                    eq_ci_slice_loop(Raw, Lo, Target, al_wrap((I + 1)), N);
                 false -> nil
             end
+        end
     end.
 
 %% Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
@@ -1749,7 +1794,7 @@ http_read_chunked(Fd, Buf, MaxBody, TimeoutMs) ->
 % local
 % -spec tcp_req_error(atom(), string()) -> tcpreq().
 tcp_req_error(Tag, Detail) ->
-    al_vec([Tag, Detail, nil, "", 0, nil]).
+    al_vec([Tag, Detail, nil, "", 0, nil, nil]).
 
 %% Resolves framing before reading a request body. An empty field still counts as present.
 % local
@@ -1932,17 +1977,252 @@ parse_tcp_request(Fd, Raw, Base, End, RdTmo, MaxBody, WrTmo, Prev) ->
                                         false -> nil
                                     end;
                                 false -> nil
-                            end
+                            end,
+                            nil
                         ])
                 end
             end
         end
     end.
 
+%% Length of the common prefix of a and b, scanning from i up to n (at most both lengths), 7 bytes at a time.
+% local
+% -spec common_prefix_len(string(), string(), integer(), integer()) -> integer().
+common_prefix_len(A, B, I, N) ->
+    case ((al_wrap((I + 7)) =< N) andalso (bytes_u56_at(A, I) =:= bytes_u56_at(B, I))) of
+        true -> common_prefix_len(A, B, al_wrap((I + 7)), N);
+        false -> case ((I < N) andalso (al_at(A, I) =:= al_at(B, I))) of
+            true -> common_prefix_len(A, B, al_wrap((I + 1)), N);
+            false -> I
+        end
+    end.
+
+%% Length of the common suffix of a[..ae) and b[..be), counting from j matched bytes up to m, 7 bytes at a time.
+% local
+% -spec common_suffix_len(string(), integer(), string(), integer(), integer(), integer()) -> integer().
+common_suffix_len(A, Ae, B, Be, J, M) ->
+    case ((al_wrap((J + 7)) =< M) andalso
+        (bytes_u56_at(A, al_wrap((Ae - al_wrap((J + 7))))) =:= bytes_u56_at(B, al_wrap((Be - al_wrap((J + 7))))))) of
+        true -> common_suffix_len(A, Ae, B, Be, al_wrap((J + 7)), M);
+        false -> case ((J < M) andalso
+            (al_at(A, al_wrap((Ae - al_wrap((J + 1))))) =:= al_at(B, al_wrap((Be - al_wrap((J + 1))))))) of
+            true -> common_suffix_len(A, Ae, B, Be, al_wrap((J + 1)), M);
+            false -> J
+        end
+    end.
+
+%% Start of the CRLF-terminated line of w that holds offset p, walking lines from pos.
+% local
+% -spec field_line_start(string(), integer(), integer()) -> integer().
+field_line_start(W, Pos, P) ->
+    Cr = bytes_find_byte(W, Pos, 13),
+    case ((Cr < 0) orelse (Cr >= P)) of
+        true -> Pos;
+        false -> field_line_start(W, al_wrap((Cr + 2)), P)
+    end.
+
+%% Field names whose values drive Host validation, body framing or connection reuse: a head that changes one
+%% of them always takes the full parse.
+% local
+% -spec framing_field_p(string()) -> boolean().
+framing_field_p(K) ->
+    case al_len(K) of
+        4 -> (K =:= "host");
+        10 -> (K =:= "connection");
+        14 -> (K =:= "content-length");
+        17 -> (K =:= "transfer-encoding");
+        _ -> nil
+    end.
+
+%% The lowercase name of field raw[lo..hi): memo, the name the previous delta changed, when it matches (the match
+%% folds only A-Z onto memo's lowercase token bytes, so it proves token syntax), else the parsed name.
+% local
+% -spec delta_field_name(string(), integer(), integer(), string()) -> string() | nil.
+delta_field_name(Raw, Lo, Hi, Memo) ->
+    case ((al_len(Memo) > 0) andalso al_truthy(eq_ci_slice_p(Raw, Lo, Hi, Memo))) of
+        true -> Memo;
+        false -> parse_header_name(Raw, Lo, Hi)
+    end.
+
+%% The previous field value of k when head w holds it on exactly one line, whose trimmed value is w[lo..hi): a
+%% repeated field has a merged value longer than any one line's, and a Set-Cookie list is not a string.
+% local
+% -spec single_field_value(httpheaders(), string(), string(), integer(), integer()) -> string() | nil.
+single_field_value(Hdrs, K, W, Lo, Hi) ->
+    Pv = maps:get(K, Hdrs, nil),
+    case (is_list(Pv) andalso
+        (al_len(Pv) =:= al_wrap((Hi - Lo))) andalso
+        al_truthy(string_eq_at(W, Lo, Pv))) of
+        true -> Pv;
+        false -> nil
+    end.
+
+%% The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
+%% the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
+%% TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
+%% a request the parser itself built.
+% local
+% -spec delta_result(string(), tcpreq(), httpheaders(), string(), integer(), integer(), {string(), string()}) -> tcpreq() | nil.
+delta_result(Chunk, Rr, Hdrs, K, Vlo0, Nel, Memo) ->
+    Req = al_at(Rr, 2),
+    Vlo = trim_left_idx(Chunk, Vlo0, Nel),
+    Vhi = trim_right_idx(Chunk, Vlo, Nel),
+    case (Req =:= nil orelse Req =:= []) of
+        true -> nil;
+        false ->
+            al_vec([
+                ok,
+                K,
+                al_put(Req, ':headers', al_put(Hdrs, K, case (Vlo < Vhi) of
+                    true -> al_sub(Chunk, Vlo, Vhi);
+                    false -> ""
+                end)),
+                Chunk,
+                al_len(Chunk),
+                true,
+                Memo
+            ])
+    end.
+
+%% The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
+%% the request of rr, or nil when k is a framing field or does not occur exactly once in w.
+% local
+% -spec delta_field_result(string(), string(), tcpreq(), string(), integer(), integer(), integer()) -> tcpreq() | nil.
+delta_field_result(Chunk, W, Rr, K, Colon, Eol, Nel) ->
+    Req = al_at(Rr, 2),
+    Hdrs = case ((Req =:= nil orelse Req =:= []) orelse al_truthy(framing_field_p(K))) of
+        true -> nil;
+        false -> maps:get(':headers', Req, nil)
+    end,
+    Ovlo = trim_left_idx(W, al_wrap((Colon + 1)), Eol),
+    case ((Req =:= nil orelse Req =:= []) orelse
+        (Hdrs =:= nil orelse Hdrs =:= []) orelse
+        al_null(single_field_value(Hdrs, K, W, Ovlo, trim_right_idx(W, Ovlo, Eol)))) of
+        true -> nil;
+        false ->
+            delta_result(
+                Chunk,
+                Rr,
+                Hdrs,
+                K,
+                al_wrap((Colon + 1)),
+                Nel,
+                al_cons(al_sub(Chunk, 0, al_wrap((Colon + 1))), al_sub(Chunk, Nel, al_len(Chunk)))
+            )
+    end.
+
+%% The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
+%% changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
+%% when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
+% local
+% -spec memo_delta_request(string(), string(), tcpreq(), {string(), string()}) -> tcpreq() | nil.
+memo_delta_request(Chunk, W, Rr, Memo) ->
+    Cn = al_len(Chunk),
+    Pre = al_car(Memo),
+    Vlo = al_len(Pre),
+    Nel = al_wrap((Cn - al_len(al_cdr(Memo)))),
+    Req = al_at(Rr, 2),
+    case (not ((not (Req =:= nil orelse Req =:= [])) andalso
+        (Cn =< 256) andalso
+        (Vlo =< Nel) andalso
+        al_truthy(string_eq_at(Chunk, Nel, al_cdr(Memo))) andalso
+        al_truthy(string_eq_at(Chunk, 0, Pre)))) of
+        true -> nil;
+        false -> case ((Cn =:= al_len(W)) andalso (common_prefix_len(Chunk, W, Vlo, Nel) =:= Nel)) of
+            true -> Rr;
+            false -> case al_truthy(no_ctl_loop(Chunk, Vlo, Nel)) of
+                true -> delta_result(Chunk, Rr, maps:get(':headers', Req, nil), al_at(Rr, 1), Vlo, Nel, Memo);
+                false -> nil
+            end
+        end
+    end.
+
+%% The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
+%% the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
+%% field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
+%% request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
+% local
+% -spec delta_tcp_request(string(), string(), tcpreq(), integer()) -> tcpreq() | nil.
+delta_tcp_request(Chunk, W, Rr, P) ->
+    Cn = al_len(Chunk),
+    Wn = al_len(W),
+    S = common_suffix_len(
+        W,
+        Wn,
+        Chunk,
+        Cn,
+        0,
+        al_wrap((case (Cn < Wn) of
+            true -> Cn;
+            false -> Wn
+        end - P))
+    ),
+    RlEnd = string_find(W, "\r\n", 0),
+    Pos = field_line_start(W, al_wrap((RlEnd + 2)), P),
+    Eol = bytes_find_byte(W, Pos, 13),
+    Colon = case (Eol > Pos) of
+        true -> bytes_find_byte_in(W, Pos, Eol, 58);
+        false -> -1
+    end,
+    Nel = al_wrap((Eol + al_wrap((Cn - Wn)))),
+    case (not ((Cn =< 256) andalso
+        (RlEnd >= 0) andalso
+        (Colon > Pos) andalso
+        (Colon < P) andalso
+        (al_wrap((Wn - S)) =< Eol) andalso
+        al_truthy(no_ctl_loop(Chunk, al_wrap((Colon + 1)), Nel)))) of
+        true -> nil;
+        false ->
+            K = delta_field_name(Chunk, Pos, Colon, al_at(Rr, 1)),
+            case (K =:= nil orelse K =:= []) of
+                true -> nil;
+                false -> delta_field_result(Chunk, W, Rr, K, Colon, Eol, Nel)
+            end
+    end.
+
+%% The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
+%% parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
+%% changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
+%% max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
+%% false) is nil, so a caller that skips that check still falls back to the full parse.
+% -spec repeat_http_request(string(), string(), tcpreq()) -> tcpreq() | nil.
+repeat_http_request(Chunk, W, Rr) ->
+    case (not al_truthy(al_at(Rr, 5))) of
+        true -> nil;
+        false ->
+            Memo = al_at(Rr, 6),
+            Mr = case (Memo =:= nil orelse Memo =:= []) of
+                true -> nil;
+                false -> memo_delta_request(Chunk, W, Rr, Memo)
+            end,
+            case (not (Mr =:= nil orelse Mr =:= [])) of
+                true -> Mr;
+                false -> case (Chunk =:= W) of
+                    true -> Rr;
+                    false -> Cn = al_len(Chunk),
+                    Wn = al_len(W),
+                    delta_tcp_request(
+                        Chunk,
+                        W,
+                        Rr,
+                        common_prefix_len(
+                            Chunk,
+                            W,
+                            0,
+                            case (Cn < Wn) of
+                                true -> Cn;
+                                false -> Wn
+                            end
+                        )
+                    )
+                end
+            end
+    end.
+
 %% A placeholder previous result for a connection's first request: no template request.
 % -spec no_prev_req() -> tcpreq().
 no_prev_req() ->
-    al_vec([none, "", nil, "", 0, nil]).
+    al_vec([none, "", nil, "", 0, nil, nil]).
 
 %% read-http-request with the connection limits passed directly (no record to check per request) and prev, the
 %% previous result this function returned on the same connection (no-prev-req for the first): the new record
