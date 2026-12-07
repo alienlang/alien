@@ -524,7 +524,10 @@ static void rt_gemm2_f32_batched(RtState *st, const float *A, const float *B, co
  *     pack is an ordinary u8 slot owned by the caller: FREE releases it, and the next
  *     lookup that finds its handle dead drops the entry (the source then takes its
  *     default path again). Every hit re-checks the source pointer, shape and, for
- *     quantized weights, the scale buffer it was packed with. A pack is a snapshot of the
+ *     quantized weights, the scale tensor it was packed with by handle (generation
+ *     included) as well as pointer: a freed scale slot whose host block the pool hands to
+ *     a new scale tensor at the same address must not match a q4 pack that baked the old
+ *     scales in. A pack is a snapshot of the
  *     weight's values when CPU_WPACK ran: resident projection weights are immutable in the
  *     inference engines that bind them, and a caller that rewrites a weight in place (no
  *     dense GEMM operand verb does) must free and rebuild its pack.
@@ -547,6 +550,7 @@ typedef struct {
     uint64_t seed; /* st->handle_seed: a new session at a reused RtState address never matches */
     uint64_t src_h;
     uint64_t pack_h;
+    uint64_t aux_h; /* scale slot handle (generation included), 0 for unscaled formats */
     const void *src_ptr;
     const void *aux_ptr;
     int64_t n, k;
@@ -582,9 +586,12 @@ static int rt_wpack_find_locked(const RtState *st, uint64_t src_h) {
     return -1;
 }
 
-/* Registers (or replaces) the pack for a source handle; false when the table is full. */
-static bool rt_wpack_register(RtState *st, uint64_t src_h, const void *src_ptr, const void *aux_ptr,
+/* Registers (or replaces) the pack for a source handle and its optional scale slot aux; false when the
+ * table is full. */
+static bool rt_wpack_register(RtState *st, uint64_t src_h, const void *src_ptr, const RtSlot *aux,
                               uint64_t pack_h, int fmt, int64_t n, int64_t k) {
+    uint64_t aux_h = aux ? rt_wpack_slot_handle(st, aux) : 0;
+    const void *aux_ptr = aux ? aux->host_ptr : NULL;
     pthread_mutex_lock(&rt_wpack_mu);
     /* Retire entries of this RtState whose pack or source was freed or that belong to an earlier
      * session at the same address, so long-lived sessions that repack never fill the table with
@@ -594,7 +601,8 @@ static bool rt_wpack_register(RtState *st, uint64_t src_h, const void *src_ptr, 
     for (int i = 0; i < RT_WPACK_CAP; ++i) {
         RtWPackEnt *e = &rt_wpack_tab[i];
         if (e->state == 1 && e->st == st &&
-            (e->seed != st->handle_seed || !rt_lookup_handle(st, e->pack_h) || !rt_lookup_handle(st, e->src_h))) {
+            (e->seed != st->handle_seed || !rt_lookup_handle(st, e->pack_h) || !rt_lookup_handle(st, e->src_h) ||
+             (e->aux_h && !rt_lookup_handle(st, e->aux_h)))) {
             e->state = 2;
             atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
         }
@@ -609,7 +617,7 @@ static bool rt_wpack_register(RtState *st, uint64_t src_h, const void *src_ptr, 
         if (at >= 0) atomic_fetch_add_explicit(&rt_wpack_live, 1, memory_order_relaxed);
     }
     if (at >= 0) {
-        RtWPackEnt e = { st, st->handle_seed, src_h, pack_h, src_ptr, aux_ptr, n, k, fmt, 1 };
+        RtWPackEnt e = { st, st->handle_seed, src_h, pack_h, aux_h, src_ptr, aux_ptr, n, k, fmt, 1 };
         rt_wpack_tab[at] = e;
     }
     pthread_mutex_unlock(&rt_wpack_mu);
@@ -652,7 +660,7 @@ static void rt_wpack_invalidate_slot(const RtState *st, uint64_t h, const void *
     for (int i = 0; i < RT_WPACK_CAP; ++i) {
         RtWPackEnt *e = &rt_wpack_tab[i];
         if (e->state == 1 && e->st == st &&
-            (e->src_h == h || e->pack_h == h || (ptr && e->aux_ptr == ptr))) {
+            (e->src_h == h || e->pack_h == h || (e->aux_h && e->aux_h == h) || (ptr && e->aux_ptr == ptr))) {
             e->state = 2;
             atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
         }
@@ -662,11 +670,14 @@ static void rt_wpack_invalidate_slot(const RtState *st, uint64_t h, const void *
 }
 
 /* Returns the packed bytes registered for source slot src (validated against its pointer, shape,
- * format and auxiliary scale buffer), or NULL. A dead pack handle drops its entry. */
+ * format and the handle and pointer of its scale slot aux, NULL for unscaled formats), or NULL. A
+ * dead pack handle drops its entry. */
 static const uint8_t *rt_wpack_lookup(RtState *st, const RtSlot *src, int fmt, int64_t n, int64_t k,
-                                      const void *aux_ptr, int *fmt_out) {
+                                      const RtSlot *aux, int *fmt_out) {
     if (atomic_load_explicit(&rt_wpack_live, memory_order_relaxed) == 0 || !src || src->is_cuda) return NULL;
     uint64_t src_h = rt_wpack_slot_handle(st, src);
+    uint64_t aux_h = aux ? rt_wpack_slot_handle(st, aux) : 0;
+    const void *aux_ptr = aux ? aux->host_ptr : NULL;
     const uint8_t *out = NULL;
     pthread_mutex_lock(&rt_wpack_mu);
     int at = rt_wpack_find_locked(st, src_h);
@@ -678,7 +689,7 @@ static const uint8_t *rt_wpack_lookup(RtState *st, const RtSlot *src, int fmt, i
             if (atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed) == 1)
                 memset(rt_wpack_tab, 0, sizeof(rt_wpack_tab));
         } else if (e->src_ptr == src->host_ptr && e->n == n && e->k == k && e->aux_ptr == aux_ptr &&
-                   (fmt == 0 || e->fmt == fmt)) {
+                   e->aux_h == aux_h && (fmt == 0 || e->fmt == fmt)) {
             out = (const uint8_t *)ps->host_ptr;
             if (fmt_out) *fmt_out = e->fmt;
         }
