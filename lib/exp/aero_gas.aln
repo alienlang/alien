@@ -42,6 +42,78 @@
   ;; IEEE infinities and NaNs cannot pass this check.
   (defmacro finite (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
 
+  ;; Pack f64 literals into a read-only little-endian byte table at expansion time for 1-insn movsd loads.
+  (defmacro pack-f64 (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
+      (go go ws nil)))
+
+  ;; fdlibm atan polynomial constants (bit-exact with exp.geo_ellipsoid).
+  (defmacro atan-tab ()
+    `(pack-f64 3.33333333333329318027e-01 1.42857142725034663711e-01 9.09088713343650656196e-02
+               6.66107313738753120669e-02 4.97687799461593236017e-02 1.62858201153657823623e-02
+               -1.99999999998764832476e-01 -1.11111104054623557880e-01 -7.69187620504482999495e-02
+               -5.83357013379057348645e-02 -3.65315727442169155270e-02))
+
+  ;; Inline fdlibm atan polynomial using the packed constant table (bit-exact with geo-atan-poly-m).
+  (defmacro atan-poly-fast (x)
+    `(let* ((t# (atan-tab)) (x# ,x) (z# (f64* x# x#)) (w# (f64* z# z#))
+            (a5# (f64+ (bytes-f64-at t# 32) (f64* w# (bytes-f64-at t# 40))))
+            (a4# (f64+ (bytes-f64-at t# 24) (f64* w# a5#)))
+            (a3# (f64+ (bytes-f64-at t# 16) (f64* w# a4#)))
+            (a2# (f64+ (bytes-f64-at t# 8) (f64* w# a3#)))
+            (s1# (f64* z# (f64+ (bytes-f64-at t# 0) (f64* w# a2#))))
+            (b4# (f64+ (bytes-f64-at t# 72) (f64* w# (bytes-f64-at t# 80))))
+            (b3# (f64+ (bytes-f64-at t# 64) (f64* w# b4#)))
+            (b2# (f64+ (bytes-f64-at t# 56) (f64* w# b3#)))
+            (s2# (f64* w# (f64+ (bytes-f64-at t# 48) (f64* w# b2#)))))
+       (f64* x# (f64+ s1# s2#))))
+
+  ;; Shared polynomial kernel for private atan/atan2 reduction branches.
+  (def- atan-poly-k ((x f64)) -> f64 (atan-poly-fast x))
+
+  ;; Private unboxed nonnegative atan (bit-exact with exp.geo_ellipsoid/atan-pos).
+  (def- atan-pos-k ((x f64)) -> f64 (geo/geo-atan-pos-m x atan-poly-k))
+
+  ;; Private unboxed atan (bit-exact with exp.geo_ellipsoid/geo-atan), flattening atan-pos directly into atan-k.
+  (def- atan-k ((x f64)) -> f64
+    (cond
+      ((not (f64= x x)) (f64- x 0.0))
+      ((f64< x 0.0) (f64- 0.0 (atan-pos-k (f64- 0.0 x))))
+      ((f64= x 0.0) 0.0)
+      ((f64< x 0.4375) (f64- x (atan-poly-fast x)))
+      ((f64< x 0.6875) (let ((t0 (f64/ (f64- (f64* 2.0 x) 1.0) (f64+ 2.0 x))))
+                         (f64- 4.63647609000806093515e-01 (f64- (f64- (atan-poly-k t0) 2.26987774529616870924e-17) t0))))
+      ((f64< x 1.1875) (let ((t0 (f64/ (f64- x 1.0) (f64+ x 1.0))))
+                         (f64- 7.85398163397448278999e-01 (f64- (f64- (atan-poly-k t0) 3.06161699786838301793e-17) t0))))
+      ((f64< x 2.4375) (let ((t0 (f64/ (f64- x 1.5) (f64+ 1.0 (f64* 1.5 x)))))
+                         (f64- 9.82793723247329054082e-01 (f64- (f64- (atan-poly-k t0) 1.39033110312309984516e-17) t0))))
+      ((f64< x 7.378697629483821e+19)
+       (let ((t0 (f64/ -1.0 x)))
+         (f64- 1.57079632679489655800e+00 (f64- (f64- (atan-poly-k t0) 6.12323399573676603587e-17) t0))))
+      (t 1.5707963267948966)))
+
+  ;; Full C99 atan2 fallback for non-positive-x, zero, infinite, and NaN arguments.
+  (def- atan2-slow ((y f64) (x f64)) -> f64 (geo/geo-atan2-m y x atan-pos-k))
+
+  ;; Private unboxed atan2 (bit-exact with exp.geo_ellipsoid/geo-atan2).
+  (def- atan2-k ((y f64) (x f64)) -> f64
+    (if (and (f64> x 0.0) (f64= (f64- x x) 0.0) (f64= (f64- y y) 0.0) (not (f64= y 0.0)))
+      (let* ((ay (if (f64< y 0.0) (f64- 0.0 y) (f64- y 0.0)))
+             (q (f64/ ay x)))
+        (if (f64< q 0.4375)
+          (let ((r (f64- q (atan-poly-fast q))))
+            (if (f64< y 0.0) (f64* -1.0 r) (f64- r 0.0)))
+          (let ((r (atan-pos-k q)))
+            (if (f64< y 0.0) (f64* -1.0 r) (f64- r 0.0)))))
+      (atan2-slow y x)))
+
+  ;; Unbox cross-module sin/cos immediately so live values across subsequent calls stay in XMM registers.
+  (defmacro sin-f (x) `(f64* 1.0 (m/sin ,x)))
+  ;; Unbox cross-module cosine immediately.
+  (defmacro cos-f (x) `(f64* 1.0 (m/cos ,x)))
+
   ;; Stable series for log(1+x) around zero, with y=x/(2+x) and |y| <= 1/7.
   (def- log-series ((y2 f64) (j i64) (p f64)) -> f64
     (if (fx= j 1) (f64+ 1.0 (f64* y2 p))
@@ -51,14 +123,14 @@
   (def- log-one ((x f64)) -> f64
     (if (and (le -0.25 x) (le x 0.25))
       (let ((y (f64/ x (f64+ 2.0 x)))) (f64* (f64* 2.0 y) (log-series (sq y) 19 0.0)))
-      (let ((v (m/log (f64+ 1.0 x)))) v)))
+      (f64* 1.0 (m/log (f64+ 1.0 x)))))
 
   ;; Keep squares finite and reject all nonphysical heat-capacity ratios.
   (def- gas? ((mach f64) (g f64)) -> bool
     (and (f64> mach 0.0) (le mach 1e150) (f64> g 1.0) (finite g)))
 
   ;; Stable sonic-offset square (M^2 - 1) close to M=1.
-  (def- sonic-offset ((x f64)) -> f64 (f64* (f64- x 1.0) (f64+ x 1.0)))
+  (defmacro sonic-offset (x) `(let ((x# ,x)) (f64* (f64- x# 1.0) (f64+ x# 1.0))))
 
   ;; Geopotential base heights, temperatures, lapse rates and hydrostatic base pressures.
   (def- isa-layer ((h f64)) -> (values f64 f64 f64 f64)
@@ -70,19 +142,23 @@
           ((f64< h 71000.0) (values 51000.0 270.65 -0.0028 66.93887311868738))
           (t (values 71000.0 214.65 -0.002 3.956420428040732))))
 
+  ;; Packed 1976 molecular-weight ratio table on the 500 m geometric-height grid from 80 km to 86 km.
+  (defmacro mol-tab ()
+    `(pack-f64 1.000000 0.999996 0.999989 0.999971 0.999941 0.999909 0.999870
+               0.999829 0.999786 0.999741 0.999694 0.999641 0.999579))
+
   ;; Interpolate the 1976 molecular-weight correction on the 500 m geometric-height grid above 80 km.
   (def- molecular-ratio ((z f64)) -> f64
     (if (f64< z 80000.0)
       1.0
-      (let* ((ratios (f64-vec-from-list '(1.000000 0.999996 0.999989 0.999971 0.999941 0.999909 0.999870
-                                        0.999829 0.999786 0.999741 0.999694 0.999641 0.999579)))
+      (let* ((ratios (mol-tab))
              (x (f64* 0.002 (f64- z 80000.0)))
              (i (f64->int x)))
         (cond
           ((not (fixnump i)) 0.999579)
           ((fx>= i 12) 0.999579)
           (t
-           (let ((a (f64-vec-ref ratios i)) (b (f64-vec-ref ratios (fx+ i 1))))
+           (let ((a (bytes-f64-at ratios (fxshl i 3))) (b (bytes-f64-at ratios (fxshl (fx+ i 1) 3))))
              (f64+ a (f64* (f64- b a) (f64- x (f64 i))))))))))
 
   ;; Integrate the hydrostatic equation through the selected 1976 atmosphere layer.
@@ -174,20 +250,24 @@
               (f64* 0.5555555555555556 (f64+ (entropy-node (f64* 0.2254033307585166 s) k)
                                             (entropy-node (f64* 1.7745966692414834 s) k)))))))
 
+  ;; Rankine-Hugoniot core for validated M >= 1 and gamma > 1 without re-checking inputs.
+  (def- normal-shock-k ((mach f64) (g f64)) -> (r/Result AeroShock str)
+    (let* ((d (sonic-offset mach)) (k (f64/ (f64- g 1.0) (f64+ g 1.0)))
+           (p-d (f64* (f64+ 1.0 k) d)) (p (f64+ 1.0 p-d)) (den (f64+ 1.0 (f64* k d)))
+           (rho (f64/ (sq mach) den)) (temp (f64/ p rho))
+           (l-rho (log-one (f64/ (f64* (f64/ 2.0 (f64+ g 1.0)) d) den)))
+           (jump (f64* (f64* k (f64/ d (f64+ 1.0 d))) (f64+ 2.0 p-d)))
+           (entropy (if (f64< d 0.005) (weak-entropy d k g)
+             (f64- (f64/ (log-one jump) (f64- g 1.0)) l-rho)))
+           (total (f64* 1.0 (m/exp (f64- 0.0 entropy)))))
+      (if (and (finite p) (finite temp) (finite entropy) (le 0.0 entropy) (le 0.0 total))
+        (r/Ok (make-aeroshock (f64sqrt (f64/ den p)) p rho temp total entropy))
+        (r/Err "aero: shock jump out of range"))))
+
   ;; Rankine-Hugoniot jumps written in terms of M^2-1 to retain weak-shock precision.
   (def aero-normal-shock ((mach f64) (g f64)) -> (r/Result AeroShock str)
     (if (not (and (gas? mach g) (le 1.0 mach))) (r/Err "aero: normal shock requires M >= 1 and gamma > 1")
-      (let* ((d (sonic-offset mach)) (k (f64/ (f64- g 1.0) (f64+ g 1.0)))
-             (p-d (f64* (f64+ 1.0 k) d)) (p (f64+ 1.0 p-d)) (den (f64+ 1.0 (f64* k d)))
-             (rho (f64/ (sq mach) den)) (temp (f64/ p rho))
-             (l-rho (log-one (f64/ (f64* (f64/ 2.0 (f64+ g 1.0)) d) den)))
-             (jump (f64* (f64* k (f64/ d (f64+ 1.0 d))) (f64+ 2.0 p-d)))
-             (entropy (if (f64< d 0.005) (weak-entropy d k g)
-               (f64- (f64/ (log-one jump) (f64- g 1.0)) l-rho)))
-             (total (m/exp (f64- 0.0 entropy))))
-        (if (and (finite p) (finite temp) (finite entropy) (le 0.0 entropy) (le 0.0 total))
-          (r/Ok (make-aeroshock (f64sqrt (f64/ den p)) p rho temp total entropy))
-          (r/Err "aero: shock jump out of range")))))
+      (normal-shock-k mach g)))
 
   ;; tan(theta) as a rational function of cot(beta), scaled by 1/M^2.
   (def- theta-tan ((z f64) (k f64) (c f64) (d f64)) -> f64
@@ -199,34 +279,115 @@
            (q (f64* 4.0 (f64* k (f64* (f64/ d c) a)))))
       (f64sqrt (f64/ (f64* 2.0 a) (f64+ b (f64sqrt (f64+ (sq b) q)))))))
 
-  ;; Evaluate the same turning relation without unbounded cotangent or large-M products.
-  (def- theta-beta ((beta f64) (k f64) (c f64) (d f64)) -> f64
-    (let* ((sn (m/sin beta)) (cs (m/cos beta)) (s2 (sq sn)))
-      (f64* (f64/ (f64* 2.0 (f64* sn cs)) (f64+ (f64* c s2) (f64* d (sq cs))))
-        (f64- 1.0 (f64/ k s2)))))
+  ;; Inline turning relation without unbounded cotangent or large-M products (zero boxing on sin/cos).
+  (defmacro theta-beta-m (beta k c d)
+    `(let* ((b# ,beta) (sn# (sin-f b#)) (cs# (cos-f b#)) (s2# (sq sn#)))
+       (f64* (f64/ (f64* 2.0 (f64* sn# cs#)) (f64+ (f64* ,c s2#) (f64* ,d (sq cs#))))
+         (f64- 1.0 (f64/ ,k s2#)))))
 
-  ;; Tighten the weak branch even when the Mach angle and deflection are both tiny.
-  (def- beta-high ((lo f64) (peak f64) (target f64) (k f64) (c f64) (d f64)) -> (values f64 f64)
+  ;; Exact dyadic bisection on the weak branch (5 f64 params: unboxed XMM registers; fallback when no guide exists).
+  (def- beta-root-weak ((lo f64) (hi f64) (target f64) (k f64) (c f64) (left i64)) -> f64
+    (let* ((mid (f64* 0.5 (f64+ lo hi))) (got (theta-beta-m mid k c (f64+ c 2.0))))
+      (cond ((or (fx= left 0) (f64= lo mid) (f64= hi mid) (f64= got target)) (f64- mid 0.0))
+            ((f64< got target) (beta-root-weak mid hi target k c (fx- left 1)))
+            (t (beta-root-weak lo mid target k c (fx- left 1))))))
+
+  ;; Exact dyadic bisection on the strong branch (5 f64 params: unboxed XMM registers; fallback when no guide exists).
+  (def- beta-root-strong ((lo f64) (hi f64) (target f64) (k f64) (c f64) (left i64)) -> f64
+    (let* ((mid (f64* 0.5 (f64+ lo hi))) (got (theta-beta-m mid k c (f64+ c 2.0))))
+      (cond ((or (fx= left 0) (f64= lo mid) (f64= hi mid) (f64= got target)) (f64- mid 0.0))
+            ((not (f64< got target)) (beta-root-strong mid hi target k c (fx- left 1)))
+            (t (beta-root-strong lo mid target k c (fx- left 1))))))
+
+  ;; Single trig evaluation step for weak-branch guided dyadic bisection, tail-calling back into the zero-spill narrow loop.
+  (def- eval-weak-g ((lo f64) (hi f64) (mid f64) (l1 f64) (h1 f64) (target f64) (k f64) (c f64) (left i64)) -> f64
+    (let ((got (theta-beta-m mid k c (f64+ c 2.0))))
+      (cond ((f64= got target) (f64- mid 0.0))
+            ((f64< got target) (narrow-weak-g mid hi l1 h1 target k c (fx- left 1)))
+            (t (narrow-weak-g lo mid l1 h1 target k c (fx- left 1))))))
+
+  ;; Zero-call leaf dyadic bisection on the weak branch: keeps lo/hi/l1/h1 in XMM registers with zero stack spills.
+  (def- narrow-weak-g ((lo f64) (hi f64) (l1 f64) (h1 f64) (target f64) (k f64) (c f64) (left i64)) -> f64
+    (let ((mid (f64* 0.5 (f64+ lo hi))))
+      (cond ((or (fx= left 0) (f64= lo mid) (f64= hi mid)) (f64- mid 0.0))
+            ((f64< mid l1) (narrow-weak-g mid hi l1 h1 target k c (fx- left 1)))
+            ((f64> mid h1) (narrow-weak-g lo mid l1 h1 target k c (fx- left 1)))
+            (t (eval-weak-g lo hi mid l1 h1 target k c left)))))
+
+  ;; Single trig evaluation step for strong-branch guided dyadic bisection, tail-calling back into the zero-spill narrow loop.
+  (def- eval-strong-g ((lo f64) (hi f64) (mid f64) (l1 f64) (h1 f64) (target f64) (k f64) (c f64) (left i64)) -> f64
+    (let ((got (theta-beta-m mid k c (f64+ c 2.0))))
+      (cond ((f64= got target) (f64- mid 0.0))
+            ((not (f64< got target)) (narrow-strong-g mid hi l1 h1 target k c (fx- left 1)))
+            (t (narrow-strong-g lo mid l1 h1 target k c (fx- left 1))))))
+
+  ;; Zero-call leaf dyadic bisection on the strong branch: keeps lo/hi/l1/h1 in XMM registers with zero stack spills.
+  (def- narrow-strong-g ((lo f64) (hi f64) (l1 f64) (h1 f64) (target f64) (k f64) (c f64) (left i64)) -> f64
+    (let ((mid (f64* 0.5 (f64+ lo hi))))
+      (cond ((or (fx= left 0) (f64= lo mid) (f64= hi mid)) (f64- mid 0.0))
+            ((f64< mid l1) (narrow-strong-g mid hi l1 h1 target k c (fx- left 1)))
+            ((f64> mid h1) (narrow-strong-g lo mid l1 h1 target k c (fx- left 1)))
+            (t (eval-strong-g lo hi mid l1 h1 target k c left)))))
+
+  ;; Exact dyadic weak-branch bracket expansion (unguided fallback).
+  (def- beta-high ((lo f64) (peak f64) (target f64) (k f64) (c f64)) -> f64
     (let* ((next (f64* 2.0 lo)) (hi (if (f64< next peak) next peak)))
-      (if (or (f64= hi peak) (le target (theta-beta hi k c d))) (values lo hi)
-        (beta-high hi peak target k c d))))
+      (if (or (f64= hi peak) (le target (theta-beta-m hi k c (f64+ c 2.0))))
+        (beta-root-weak lo hi target k c 64)
+        (beta-high hi peak target k c))))
 
-  ;; Bisect in shock angle. Only the weak branch has increasing turning angle.
-  (def- beta-root ((lo f64) (hi f64) (target f64) (k f64) (c f64) (d f64) (weak bool) (left i64)) -> f64
-    (let* ((mid (f64* 0.5 (f64+ lo hi))) (got (theta-beta mid k c d)))
-      (cond ((or (fx= left 0) (f64= lo mid) (f64= hi mid) (f64= got target)) mid)
-            ((eq (f64< got target) weak) (beta-root mid hi target k c d weak (fx- left 1)))
-            (t (beta-root lo mid target k c d weak (fx- left 1))))))
+  ;; Exact dyadic weak-branch bracket expansion guided by verified (l1, h1).
+  (def- beta-high-g ((lo f64) (peak f64) (l1 f64) (h1 f64) (target f64) (k f64) (c f64)) -> f64
+    (let* ((next (f64* 2.0 lo)) (hi (if (f64< next peak) next peak)))
+      (cond ((or (f64= hi peak) (f64> hi h1)) (narrow-weak-g lo hi l1 h1 target k c 64))
+            ((f64< hi l1) (beta-high-g hi peak l1 h1 target k c))
+            ((le target (theta-beta-m hi k c (f64+ c 2.0))) (narrow-weak-g lo hi l1 h1 target k c 64))
+            (t (beta-high-g hi peak l1 h1 target k c)))))
 
-  ;; The normal-shock limit has beta=pi/2; at detachment both branches share the same maximum.
-  (def- attached-beta ((theta f64) (limit f64) (peak f64) (edge f64) (k f64) (c f64) (d f64) (weak bool)) -> f64
-    (cond ((f64= theta 0.0) (if weak edge 1.5707963267948966))
-          ((f64= theta limit) peak)
-          (t (let ((target (f64/ (m/sin theta) (m/cos theta))))
-               (if weak
-                 (bind (lo hi) (beta-high edge peak target k c d)
-                   (let ((x (beta-root lo hi target k c d t 64))) x))
-                 (let ((x (beta-root peak 1.5707963267948966 target k c d nil 64))) x))))))
+  ;; Safeguarded Newton on the exact theta-beta-M cubic in z = cot(beta) to construct a verified monotonicity guard.
+  (def- cot-cubic ((z f64) (lo f64) (hi f64) (a3 f64) (a2 f64) (a1 f64) (a0 f64) (weak bool) (left i64)) -> f64
+    (let* ((p (f64+ (f64* z (f64+ (f64* z (f64+ (f64* a3 z) a2)) a1)) a0))
+           (dp (f64+ (f64* z (f64+ (f64* (f64* 3.0 a3) z) (f64* 2.0 a2))) a1))
+           (up (if weak (f64< p 0.0) (f64> p 0.0)))
+           (l (if up z lo)) (h (if up hi z))
+           (mid (f64* 0.5 (f64+ l h)))
+           (step (f64/ p dp))
+           (next (f64- z step)))
+      (cond ((or (f64= p 0.0) (fx= left 0) (f64= mid l) (f64= mid h)) (f64- z 0.0))
+            ((and (finite step) (f64< (abs step) (f64* 1.0e-14 (f64+ 1.0 z)))) (f64- next 0.0))
+            (t (cot-cubic (if (and (f64> next l) (f64< next h)) next mid) l h a3 a2 a1 a0 weak (fx- left 1))))))
+
+  ;; Warm-start shock angle from the cot(beta) cubic and guide exact dyadic bisection only when both
+  ;; the peak clearance (tlimit - target) and tight band-edge evaluations clear a rigorous FP noise margin.
+  (def- attached-beta ((theta f64) (limit f64) (tlimit f64) (zpeak f64) (zedge f64)
+                       (k f64) (c f64) (d f64) (weak bool)) -> f64
+    (let ((peak (atan2-k 1.0 zpeak)) (edge (atan2-k 1.0 zedge)))
+      (cond ((f64= theta 0.0) (if weak edge 1.5707963267948966))
+            ((f64= theta limit) peak)
+            (t (let* ((target (f64/ (sin-f theta) (cos-f theta)))
+                      (scale (f64+ (f64/ 1.0 c) target))
+                      (margin (f64* 3.0e-14 scale))
+                      (peak-ok (f64> (f64- tlimit target) (f64* 1.0e-10 scale)))
+                      (a3 (f64* 2.0 k)) (a2 (f64* d target)) (a1 (f64* -2.0 (f64- 1.0 k))) (a0 (f64* c target)))
+                 (if weak
+                   (let* ((z0 (if (f64< zedge (f64* 4.0 zpeak)) (f64* 0.5 (f64+ zpeak zedge)) (f64* 2.0 zpeak)))
+                          (zs (if (and peak-ok (f64< zedge 1.0e100))
+                                (cot-cubic z0 zpeak zedge a3 a2 a1 a0 t 24) -1.0))
+                          (b0 (if (f64> zs 0.0) (atan2-k 1.0 zs) -1.0))
+                          (eps (f64* 1.0e-12 (f64+ 0.5 b0))) (l1 (f64- b0 eps)) (h1 (f64+ b0 eps)))
+                     (if (and (f64> b0 0.0) (f64> l1 edge) (f64< h1 peak)
+                              (f64< (f64+ (theta-beta-m l1 k c d) margin) target)
+                              (f64> (f64- (theta-beta-m h1 k c d) margin) target))
+                       (beta-high-g edge peak l1 h1 target k c)
+                       (beta-high edge peak target k c)))
+                   (let* ((zs (if peak-ok (cot-cubic (f64* 0.5 zpeak) 0.0 zpeak a3 a2 a1 a0 nil 24) -1.0))
+                          (b0 (if (f64> zs 0.0) (atan2-k 1.0 zs) -1.0))
+                          (eps (f64* 1.0e-12 (f64+ 0.5 b0))) (l1 (f64- b0 eps)) (h1 (f64+ b0 eps)))
+                     (if (and (f64> b0 0.0) (f64> l1 peak) (f64< h1 1.5707963267948966)
+                              (f64> (f64- (theta-beta-m l1 k c d) margin) target)
+                              (f64< (f64+ (theta-beta-m h1 k c d) margin) target))
+                       (narrow-strong-g peak 1.5707963267948966 l1 h1 target k c 64)
+                       (beta-root-strong peak 1.5707963267948966 target k c 64)))))))))
 
   ;; Select an attached weak or strong shock, rejecting deflections beyond the physical peak.
   (def aero-oblique-shock ((mach f64) (g f64) (theta f64) (branch sym)) -> (r/Result AeroOblique str)
@@ -234,66 +395,77 @@
       (if (not (and (gas? mach g) (f64> mach 1.0) (le 0.0 theta) (f64< theta 1.5707963267948966)
                     (or weak (eq branch 'strong)))) (r/Err "aero: invalid oblique shock inputs")
         (let* ((k (f64/ 1.0 (sq mach))) (c (f64+ (f64- g 1.0) (f64* 2.0 k))) (d (f64+ c 2.0))
-               (peak (theta-peak k c d)) (limit (geo/geo-atan (theta-tan peak k c d)))
+               (peak (theta-peak k c d)) (tlimit (theta-tan peak k c d)) (limit (atan-k tlimit))
                (edge (f64sqrt (sonic-offset mach))))
           (if (not (le theta limit)) (r/Err "aero: detached oblique shock")
-            (let* ((beta (attached-beta theta limit (geo/geo-atan2 1.0 peak) (geo/geo-atan2 1.0 edge) k c d weak))
-                   (mn (if (and weak (f64= theta 0.0)) 1.0 (f64* mach (m/sin beta)))))
-              (match (aero-normal-shock (if (f64< mn 1.0) 1.0 mn) g)
+            (let* ((beta (attached-beta theta limit tlimit peak edge k c d weak))
+                   (mn (if (and weak (f64= theta 0.0)) 1.0 (f64* mach (sin-f beta)))))
+              (match (normal-shock-k (if (f64< mn 1.0) 1.0 mn) g)
                 ((r/Err why) (r/Err why))
                 ((r/Ok shock)
                  (let ((down (if (and weak (f64= theta 0.0)) mach
-                               (f64/ (aeroshock-mach shock) (m/sin (f64- beta theta))))))
+                               (f64/ (aeroshock-mach shock) (sin-f (f64- beta theta))))))
                    (if (and (finite down) (f64> down 0.0)) (r/Ok (make-aerooblique beta limit down shock))
                      (r/Err "aero: downstream oblique Mach out of range")))))))))))
 
   ;; Sum the factored atan difference at the sonic endpoint, where nu is cubic in sqrt(M^2-1).
   (def- pm-series ((z f64) (k f64) (j i64) (term f64) (geom f64) (sum f64)) -> f64
-    (if (fx= j 41) sum
+    (if (fx= j 41) (f64- sum 0.0)
       (pm-series z k (fx+ j 2) (f64* term z) (f64+ 1.0 (f64* k geom))
         (f64+ sum (f64/ (f64* term geom) (f64 j))))))
 
+  ;; Evaluate Prandtl-Meyer using precomputed gamma constants (k, a, b, ba, c2) without recomputing divisions/sqrts.
+  (def- pm-val-k ((mach f64) (k f64) (a f64) (b f64) (ba f64) (c2 f64)) -> f64
+    (let* ((d (sonic-offset mach)) (x (f64sqrt d)))
+      (if (f64< d 0.0625)
+        (f64* (f64* (f64* d x) c2) (pm-series (f64- 0.0 d) k 3 1.0 1.0 0.0))
+        (f64- (f64* ba (atan-k (f64* a x)))
+          (atan-k (f64/ b (f64+ (f64/ 1.0 x) (f64* a x))))))))
+
   ;; Stable Prandtl-Meyer function at both endpoints, including ratios of specific heats close to one.
   (def- pm-value ((mach f64) (g f64)) -> f64
-    (let* ((d (sonic-offset mach)) (x (f64sqrt d)) (k (f64/ (f64- g 1.0) (f64+ g 1.0)))
-           (a (f64sqrt k)) (b (f64/ (f64/ 2.0 (f64+ g 1.0)) (f64+ 1.0 a))))
-      (if (f64< d 0.0625)
-        (f64* (f64* (f64* d x) (f64/ 2.0 (f64+ g 1.0))) (pm-series (f64- 0.0 d) k 3 1.0 1.0 0.0))
-        (f64- (f64* (f64/ b a) (geo/geo-atan (f64* a x)))
-          (geo/geo-atan (f64/ b (f64+ (f64/ 1.0 x) (f64* a x))))))))
+    (let* ((k (f64/ (f64- g 1.0) (f64+ g 1.0))) (a (f64sqrt k))
+           (c2 (f64/ 2.0 (f64+ g 1.0))) (b (f64/ c2 (f64+ 1.0 a))))
+      (pm-val-k mach k a b (f64/ b a) c2)))
 
   ;; Expansion angles are radians and start at exactly zero for Mach one.
   (def aero-prandtl-meyer ((mach f64) (g f64)) -> (r/Result f64 str)
     (if (and (gas? mach g) (le 1.0 mach)) (r/Ok (pm-value mach g))
       (r/Err "aero: expansion requires M >= 1 and gamma > 1")))
 
-  ;; Bracket a finite Mach without evaluating at the asymptote.
-  (def- pm-high ((x f64) (g f64) (nu f64)) -> f64
-    (if (or (le nu (pm-value x g)) (f64> x 5e149)) x (pm-high (f64* 2.0 x) g nu)))
+  ;; Bracket a finite Mach without evaluating at the asymptote, reusing precomputed gamma constants.
+  (def- pm-high-k ((x f64) (nu f64) (k f64) (a f64) (b f64) (ba f64) (c2 f64)) -> f64
+    (if (or (le nu (pm-val-k x k a b ba c2)) (f64> x 5e149)) (f64- x 0.0)
+      (pm-high-k (f64* 2.0 x) nu k a b ba c2)))
 
-  ;; Newton with a bisection guard also converges when the derivative vanishes near Mach one.
-  (def- pm-root ((x f64) (lo f64) (hi f64) (g f64) (nu f64) (left i64)) -> f64
-    (let* ((err (f64- (pm-value x g) nu)) (up (f64< err 0.0)) (l (if up x lo)) (h (if up hi x))
+  ;; Newton with a bisection guard; verifies convergence tolerance directly to avoid a redundant final pm-val-k call.
+  (def- pm-root-k ((x f64) (lo f64) (hi f64) (nu f64) (tol f64) (k f64) (a f64) (b f64) (ba f64) (c2 f64) (gh f64) (left i64)) -> f64
+    (let* ((err (f64- (pm-val-k x k a b ba c2) nu)) (up (f64< err 0.0)) (l (if up x lo)) (h (if up hi x))
            (mid (f64* 0.5 (f64+ l h))) (d (sonic-offset x))
-           (slope (f64/ (f64/ (f64sqrt d) x) (f64+ 1.0 (f64* (f64* 0.5 (f64- g 1.0)) (sq x)))))
+           (slope (f64/ (f64/ (f64sqrt d) x) (f64+ 1.0 (f64* gh (sq x)))))
            (next (f64- x (f64/ err slope))))
-      (cond ((f64= err 0.0) x)
+      (cond ((f64= err 0.0) (if (le 1.0 x) (f64- x 0.0) 0.0))
             ((or (f64= mid l) (f64= mid h))
-             (if (f64< (abs (f64- (pm-value (if up h l) g) nu)) (abs err)) (if up h l) x))
+             (let* ((other (if up h l)) (oerr (f64- (pm-val-k other k a b ba c2) nu))
+                    (pick (if (f64< (abs oerr) (abs err)) other x))
+                    (perr (if (f64< (abs oerr) (abs err)) oerr err)))
+               (if (and (le 1.0 pick) (le (abs perr) tol)) (f64- pick 0.0) 0.0)))
             ((fx= left 0) 0.0)
-            (t (pm-root (if (and (f64> next l) (f64< next h)) next mid) l h g nu (fx- left 1))))))
+            (t (pm-root-k (if (and (f64> next l) (f64< next h)) next mid) l h nu tol k a b ba c2 gh (fx- left 1))))))
 
   ;; Reject the infinite-Mach expansion angle and values outside the finite numerical bracket.
   (def aero-prandtl-meyer-inv ((nu f64) (g f64)) -> (r/Result f64 str)
     (if (not (and (gas? 1.0 g) (le 0.0 nu) (finite nu))) (r/Err "aero: invalid expansion angle or gamma")
-      (let* ((a (f64sqrt (f64/ (f64- g 1.0) (f64+ g 1.0))))
-             (limit (f64* 1.5707963267948966 (f64/ (f64/ 2.0 (f64+ g 1.0)) (f64* a (f64+ 1.0 a))))))
+      (let* ((k (f64/ (f64- g 1.0) (f64+ g 1.0))) (a (f64sqrt k))
+             (c2 (f64/ 2.0 (f64+ g 1.0))) (b (f64/ c2 (f64+ 1.0 a))) (ba (f64/ b a))
+             (limit (f64* 1.5707963267948966 (f64/ c2 (f64* a (f64+ 1.0 a))))))
         (cond ((f64= nu 0.0) (r/Ok 1.0)) ((not (f64< nu limit)) (r/Err "aero: expansion at or beyond infinite Mach"))
-              (t (let* ((hi (pm-high 2.0 g nu)) (lo (f64* 0.5 hi)))
-                   (if (not (le nu (pm-value hi g))) (r/Err "aero: expansion root out of range")
-                     (let ((x (pm-root (f64* 0.5 (f64+ lo hi)) lo hi g nu 80)))
-                       (if (and (le 1.0 x) (le (abs (f64- (pm-value x g) nu)) (f64* 2e-14 (f64+ 1.0 nu))))
-                         (r/Ok x) (r/Err "aero: expansion inversion did not converge"))))))))))
+              (t (let* ((hi (pm-high-k 2.0 nu k a b ba c2)) (lo (f64* 0.5 hi)))
+                   (if (and (f64> hi 5e149) (not (le nu (pm-val-k hi k a b ba c2))))
+                     (r/Err "aero: expansion root out of range")
+                     (let ((x (pm-root-k (f64* 0.5 (f64+ lo hi)) lo hi nu (f64* 2e-14 (f64+ 1.0 nu))
+                                k a b ba c2 (f64* 0.5 (f64- g 1.0)) 80)))
+                       (if (f64> x 0.0) (r/Ok x) (r/Err "aero: expansion inversion did not converge"))))))))))
 
   ;; Integrate the factored Fanno friction derivative near M=1, where the two log terms cancel.
   (def- fanno-node ((x f64) (k f64)) -> f64
