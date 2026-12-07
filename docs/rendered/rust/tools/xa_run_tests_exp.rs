@@ -9,6 +9,8 @@ pub mod xa_run_tests_exp {
     /// Formatter manifest for benchmark sources, in the runner's original order.
     pub fn xrt_fmt_check_bench_files() -> Vec<String> {
         vec![
+            "bench/mat_constit/alien_arm.aln",
+            "bench/mat_constit/run.aln",
             "bench/vib_rotor/alien_arm.aln",
             "bench/vib_rotor/run.aln",
             "bench/optics_ray/alien_arm.aln",
@@ -257,6 +259,8 @@ pub mod xa_run_tests_exp {
     // local
     fn xrt_fmt_check_test_files_a() -> Vec<Val> {
         vec![
+            "tests/exp_mat_constit_test.aln",
+            "tests/exp_mat_constit_edge_test.aln",
             "tests/exp_vib_rotor_test.aln",
             "tests/exp_vib_rotor_edge_test.aln",
             "tests/exp_vib_rotor_review_test.aln",
@@ -814,6 +818,7 @@ pub mod xa_run_tests_exp {
             pkg_job("exp-sharm-optics-test", vec!["sharm_optics"]),
             pkg_job("exp-mvg-test", vec!["mvg"]),
             pkg_job("exp-mplan-test", vec!["mplan"]),
+            pkg_job("exp-mat-constit-test", vec!["mat_constit"]),
             pkg_job("exp-manifold-test", vec!["manifold"]),
             pkg_job("exp-bvp-colloc-test", vec!["bvp_colloc"]),
             pkg_job("exp-specfn-test", vec!["specfn"]),
