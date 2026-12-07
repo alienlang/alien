@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 194 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 196 fns, 0 structs | 15 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1571,14 +1571,44 @@ pub fn xa_parse_uint_until(s: Val, i: Val, n: Val, end_ch: Val, acc: Val, got_p:
     }
 }
 
-/// Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>xclo_lam_f<fid>_*`), or `nil`.
+/// Advance `i` past contiguous ASCII decimal digits in `s` up to `n`.
+pub fn xa_skip_digits(s: Val, i: Val, n: Val) -> Val {
+    if ((i < n) &&
+        al_truthy(&({
+            let c = al_at(s, i);
+            ((c >= 48) && (c <= 57))
+        }))) {
+        xa_skip_digits(s, al_wrap((i + 1)), n)
+    } else {
+        i
+    }
+}
+
+/// Skip an optional parallel-chunk prefix `_c<digits>_` starting at `pos` in `lbl`, returning the index after it.
+pub fn xa_skip_chunk_pfx(lbl: Val, pos: Val, n: Val) -> Val {
+    if ((al_wrap((n - pos)) >= 4) && al_truthy(&(string_eq_at(lbl, pos, "_c")))) {
+        let p = xa_skip_digits(lbl, al_wrap((pos + 2)), n);
+        if ((p > al_wrap((pos + 2))) && (p < n) && (al_at(lbl, p) == 95)) {
+            al_wrap((p + 1))
+        } else {
+            pos
+        }
+    } else {
+        pos
+    }
+}
+
+/// Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>[_c<k>_]xclo_lam_f<fid>_*`), or `nil`.
 pub fn xa_parse_lam_btbl_fid(lbl: Val, objpfx: Val) -> Val {
     let pl = objpfx.len();
     let n = lbl.len();
-    if ((n >= al_wrap((pl + 12))) &&
-        ((pl == 0) || al_truthy(&(string_eq_at(lbl, 0, objpfx)))) &&
-        al_truthy(&(string_eq_at(lbl, pl, "xclo_lam_f")))) {
-        xa_parse_uint_until(lbl, al_wrap((pl + 10)), n, 95, 0, None)
+    if ((n >= al_wrap((pl + 12))) && ((pl == 0) || al_truthy(&(string_eq_at(lbl, 0, objpfx))))) {
+        let p = xa_skip_chunk_pfx(lbl, pl, n);
+        if ((al_wrap((n - p)) >= 12) && al_truthy(&(string_eq_at(lbl, p, "xclo_lam_f")))) {
+            xa_parse_uint_until(lbl, al_wrap((p + 10)), n, 95, 0, None)
+        } else {
+            None
+        }
     } else {
         None
     }
