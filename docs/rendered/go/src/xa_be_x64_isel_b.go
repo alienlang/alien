@@ -1221,27 +1221,19 @@ func xaBeX64SimdIntCmpgt(ety any, st any) any {
 	return xaBeX64Emit([]any{76, "g", 0, 11}, __th_4)
 }
 
-// Emit scalar emulation for one SIMD lane (f32 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2.
+// Emit scalar emulation for one SIMD lane (f32, f64 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2; an op
+// the lane type has no emulation for fails closed instead of falling into another op's sequence.
 func xaBeX64SimdLaneStep(opstr any, ety any, off any, tmp0 any, tmp1 any, tmp2 any, tx any, t2 any, st any) any {
 	dA := alWrap((tmp0 + off))
 	dB := alWrap((tmp1 + off))
 	dC := alWrap((tmp2 + off))
-	if alEqual(ety, "f64") {
-		return st
+	fopc := xaBeX64SimdFltLaneOpc(opstr, ety)
+	if (!(fopc == nil)) {
+		return xaBeX64SimdFltLaneBinop(fopc, ety, dA, dB, tx, t2, st)
+	} else if alEqual(ety, "f64") {
+		panic(alCat("x64 SIMD: no f64 lane emulation for ", opstr))
 	} else if alEqual(ety, "f32") {
-		if alEqual(opstr, "v.add") {
-			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{114, tx, 5, dA}, __th_1)
-			__th_3 := xaBeX64Emit([]any{114, t2, 5, dB}, __th_2)
-			__th_4 := xaBeX64Emit([]any{118, tx, t2}, __th_3)
-			return xaBeX64Emit([]any{115, 5, dA, tx}, __th_4)
-		} else if alEqual(opstr, "v.mul") {
-			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{114, tx, 5, dA}, __th_1)
-			__th_3 := xaBeX64Emit([]any{114, t2, 5, dB}, __th_2)
-			__th_4 := xaBeX64Emit([]any{119, tx, t2}, __th_3)
-			return xaBeX64Emit([]any{115, 5, dA, tx}, __th_4)
-		} else if alEqual(opstr, "v.fma") {
+		if alEqual(opstr, "v.fma") {
 			__th_1 := st
 			__th_2 := xaBeX64Emit([]any{114, tx, 5, dA}, __th_1)
 			__th_3 := xaBeX64Emit([]any{114, t2, 5, dB}, __th_2)
@@ -1253,7 +1245,7 @@ func xaBeX64SimdLaneStep(opstr any, ety any, off any, tmp0 any, tmp1 any, tmp2 a
 			__th_9 := xaBeX64Emit([]any{86, tx, t2}, __th_8)
 			__th_10 := xaBeX64Emit([]any{117, tx, tx}, __th_9)
 			return xaBeX64Emit([]any{115, 5, dA, tx}, __th_10)
-		} else {
+		} else if (alEqual(opstr, "v.cmpeq") || alEqual(opstr, "v.cmpgt")) {
 			lfR := xaBeX64NewLbl(".Lvf32cf_", st)
 			lf := alHead(lfR)
 			ldnR := xaBeX64NewLbl(".Lvf32cd_", alTail(lfR))
@@ -1282,6 +1274,8 @@ func xaBeX64SimdLaneStep(opstr any, ety any, off any, tmp0 any, tmp1 any, tmp2 a
 			__th_5 := xaBeX64Emit([]any{4, 11, 0}, __th_4)
 			__th_6 := xaBeX64Emit([]any{0, ldn}, __th_5)
 			return xaBeX64Emit([]any{136, 5, dA, 11}, __th_6)
+		} else {
+			panic(alCat("x64 SIMD: no f32 lane emulation for ", opstr))
 		}
 	} else {
 		ldIns := func() any {
@@ -1320,6 +1314,8 @@ func xaBeX64SimdLaneStep(opstr any, ety any, off any, tmp0 any, tmp1 any, tmp2 a
 		s3 := func() any {
 			if alEqual(opstr, "v.add") {
 				return xaBeX64Emit([]any{23, 0, 11}, s2)
+			} else if alEqual(opstr, "v.sub") {
+				return xaBeX64Emit([]any{24, 0, 11}, s2)
 			} else if alEqual(opstr, "v.mul") {
 				return xaBeX64Emit([]any{37, 0, 11}, s2)
 			} else if alEqual(opstr, "v.fma") {
@@ -1340,12 +1336,14 @@ func xaBeX64SimdLaneStep(opstr any, ety any, off any, tmp0 any, tmp1 any, tmp2 a
 				return xaBeX64SimdIntCmpgt(ety, s2)
 			} else if (alEqual(opstr, "v.min") || alEqual(opstr, "v.max")) {
 				return xaBeX64SimdIntMinmax(opstr, ety, s2)
-			} else {
+			} else if alEqual(opstr, "v.cmpeq") {
 				__th_1 := s2
 				__th_2 := xaBeX64Emit([]any{22, 0, 11}, __th_1)
 				__th_3 := xaBeX64Emit([]any{4, 0, 0}, __th_2)
 				__th_4 := xaBeX64Emit([]any{4, 11, -1}, __th_3)
 				return xaBeX64Emit([]any{76, "e", 0, 11}, __th_4)
+			} else {
+				panic(alCat("x64 SIMD: no integer lane emulation for ", opstr))
 			}
 		}()
 		if alEqual(ety, "i8") {

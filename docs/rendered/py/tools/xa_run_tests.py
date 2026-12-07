@@ -2461,6 +2461,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             "p13sds",
             xrt_aln_script(repo, "tests/compiler/p13_slp_divsqrt_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p13-simd-lane-emul", "", [
+            repo,
+            need_cd,
+            "p13sle",
+            xrt_aln_script(repo, "tests/compiler/p13_simd_lane_emul_test.aln", None),
+            env_s
         ])
     ]
 

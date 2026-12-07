@@ -2829,7 +2829,14 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "p11-ra-loop-opt", "", [repo, needCd, "p11rlo", xrtAlnScript(repo, "tests/compiler/p11_ra_loop_opt_test.aln", null), envS]),
-    xrtMkJob(sym("temp-cmd"), "p13-slp-divsqrt", "", [repo, needCd, "p13sds", xrtAlnScript(repo, "tests/compiler/p13_slp_divsqrt_test.aln", null), envS])
+    xrtMkJob(sym("temp-cmd"), "p13-slp-divsqrt", "", [repo, needCd, "p13sds", xrtAlnScript(repo, "tests/compiler/p13_slp_divsqrt_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p13-simd-lane-emul", "", [
+      repo,
+      needCd,
+      "p13sle",
+      xrtAlnScript(repo, "tests/compiler/p13_simd_lane_emul_test.aln", null),
+      envS
+    ])
   ];
 }
 
