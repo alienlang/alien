@@ -647,7 +647,11 @@
        (oai-error-resp 504 "server_error" "timeout" "generation timed out"))))
 
   ;; Streams emitted UTF-8 chunks as real SSE frames with immediate broken-pipe abort cleanup.
-  (def- stream-sse-loop ((eng pid) (rid i64) (st (map sym any)) (cid str) (created i64) (model str)
+  ;; Wraps an HttpStreamDone into the (map sym any) legacy handler return expected by acr-http-start.
+  (def- stream-done->map ((d http/HttpStreamDone)) -> (map sym any)
+    (map ':streamed (get d ':streamed) ':keep-alive (get d ':keep-alive) ':ok (get d ':ok)))
+
+  (def- stream-sse-loop ((eng pid) (rid i64) (st http/HttpStreamHandle) (cid str) (created i64) (model str)
                          (first-p bool)) -> (map sym any) (!io !actors)
     (recv-match
       ((list 'chunk r emit) :when (fx= r rid)
@@ -658,7 +662,7 @@
            (stream-sse-loop eng rid st cid created model nil)
            (progn
              (send eng (list 'abort rid))
-             (http/acr-http-stream-end st)))))
+             (stream-done->map (http/acr-http-stream-end st))))))
       ((list 'done r reason ptoks cached ctoks) :when (fx= r rid)
        (let* ((usage (map "prompt_tokens" ptoks
                           "completion_tokens" ctoks
@@ -668,13 +672,13 @@
               (ok2 (http/acr-http-stream-chunk st
                      (build-sse-chunk cid created model (map) reason usage)))
               (_ok3 (if ok2 (http/acr-http-stream-chunk st "data: [DONE]\n\n") nil)))
-         (http/acr-http-stream-end st)))
+         (stream-done->map (http/acr-http-stream-end st))))
       ((:after 180000)
        (send eng (list 'abort rid))
-       (http/acr-http-stream-end st))))
+       (stream-done->map (http/acr-http-stream-end st)))))
 
   ;; Handles POST /v1/chat/completions for both streaming SSE and non-streaming JSON responses.
-  (def- handle-chat-completions ((req (map sym any)) (eng pid) (max-ctx i64) (model-id str))
+  (def- handle-chat-completions ((req http/HttpReq) (eng pid) (max-ctx i64) (model-id str))
     -> (map sym any) (!io !actors)
     (let ((vr (oai-validate-chat-req (get req ':body) max-ctx model-id)))
       (if (eq (car vr) 'err)
@@ -700,7 +704,7 @@
                      (stream-sse-loop eng rid st cid created mname t)
                      (progn
                        (send eng (list 'abort rid))
-                       (http/acr-http-stream-end st)))))))
+                       (stream-done->map (http/acr-http-stream-end st))))))))
             ((:after 60000)
              (send eng (list 'abort-pid me))
              (oai-error-resp 503 "server_error" "engine_busy" "engine actor did not accept request")))))))
@@ -734,7 +738,7 @@
        (oai-error-resp 503 "server_error" "metrics_timeout" "metrics query timed out"))))
 
   ;; Top-level HTTP route dispatcher for the OpenAI-compatible server.
-  (def- dispatch-http ((req (map sym any)) (eng pid) (max-ctx i64) (model-id str) (created i64))
+  (def- dispatch-http ((req http/HttpReq) (eng pid) (max-ctx i64) (model-id str) (created i64))
     -> (map sym any) (!io !actors)
     (let ((method (get req ':method))
           (path (get req ':path)))
@@ -863,7 +867,7 @@
                             ':write-timeout-ms (opt opts 'write-timeout-ms 30000)
                             ':max-keep-alive-requests (opt opts 'max-keep-alive-requests 1000)))
                 (srv (http/acr-http-start bind-port
-                       (lambda ((req (map sym any))) -> (map sym any)
+                       (lambda ((req http/HttpReq)) -> (map sym any)
                          (dispatch-http req eng-pid max-ctx model-id created))
                        hopts)))
            (if (null srv)
@@ -940,7 +944,7 @@
                                ':write-timeout-ms (opt opts 'write-timeout-ms 30000)
                                ':max-keep-alive-requests (opt opts 'max-keep-alive-requests 1000)))
                    (srv (http/acr-http-start bind-port
-                          (lambda ((req (map sym any))) -> (map sym any)
+                          (lambda ((req http/HttpReq)) -> (map sym any)
                             (dispatch-http req eng-pid max-ctx model-id created))
                           hopts)))
               (if (null srv)

@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; bench/ml/bench_serve_v2.aln -- Wave 5 stream 1 serving engine v2 benchmarks (tiled prefill GEMM, live multi-LoRA)
 ;;;
 ;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_serve_v2.aln --out-elf /tmp/bsv2 && /tmp/bsv2 --call main -- <mode> ...

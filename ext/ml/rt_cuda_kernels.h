@@ -142,6 +142,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuGraphDestroy", &cu.cuGraphDestroy);
     rt_cuda_load_opt_sym(h, "cuThreadExchangeStreamCaptureMode", &cu.cuThreadExchangeStreamCaptureMode);
     rt_cuda_load_opt_sym(h, "cuMemGetInfo_v2", &cu.cuMemGetInfo_v2);
+    rt_cuda_load_opt_sym(h, "cuStreamWaitEvent", &cu.cuStreamWaitEvent);
     rt_cuda_load_opt_sym(h, "cuCtxGetCurrent", &cu.cuCtxGetCurrent);
 
     if (!ok) {
@@ -389,6 +390,10 @@ static void rt_cuda_shutdown(RtState *st) {
         if (st->cu.sparse24_teardown) st->cu.sparse24_teardown(st);
         if (st->cu.qs_teardown) st->cu.qs_teardown(st);
         if (st->cu.jagged_teardown) st->cu.jagged_teardown(st);
+        if (st->cu.pretrain_teardown) st->cu.pretrain_teardown(st);
+        if (st->cu.dcn_prod_teardown) st->cu.dcn_prod_teardown(st);
+        if (st->cu.interact_bmm_teardown) st->cu.interact_bmm_teardown(st);
+        if (st->cu.rl_teardown) st->cu.rl_teardown(st);
         rt_cuda_colred_teardown(st); /* CR5-W1 */
         rt_cuda_paged_attn_teardown(st);
         if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);

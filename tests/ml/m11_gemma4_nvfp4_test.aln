@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; tests/ml/m11_gemma4_nvfp4_test.aln -- Live CUDA & sanitizer test suite for NVFP4 & Gemma-4
 ;;;
 ;;; Verifies bit-exact NVFP4 (E2M1 + FP8-E4M3 block-16) dequantization, fused NVFP4 GEMV/GEMM

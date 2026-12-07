@@ -530,7 +530,7 @@
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((args (cdr (sys-argv)))
          (rank (opt-of args "--rank" ""))
-         (runtime (opt-of args "--runtime" "build/alien-ml-rt"))
+         (runtime (opt-of args "--runtime" (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))))
          (port (let ((p (s/parse-int-strict (opt-of args "--port" "")))) (if (null p) (fx+ 21000 (fxmod (sys-time-ns) 9000)) p))))
     (cond
       ((not (equal rank "")) (rank-main (s/parse-int-strict rank) port (opt-of args "--dir" "") runtime))

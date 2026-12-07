@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; bench/ml/bench_w8a8.aln -- Native W8A8 SmoothQuant INT8 Tensor Core GEMM & Real 32L Llama-3.1-8B Benchmark
 ;;;
 ;;; Usage:

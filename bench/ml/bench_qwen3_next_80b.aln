@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; bench/ml/bench_qwen3_next_80b.aln -- Real 80B Qwen3-Next-80B-A3B-Instruct 1x80GB Benchmark & Live Generation
 ;;;
 ;;; Modes:

@@ -446,7 +446,12 @@
 
 ;; One rank: daemon, the 8-rank group (1 MiB one-shot / two-shot threshold), sections, teardown.
 (def- rank-main ((args (list str)) (rank i64) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (opt args "--rt" "build/alien-ml-rt") "cuda" rank)))
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (let ((c0 (opt args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))) "cuda" rank)))
          (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
          (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank 8 "nccl" "127.0.0.1" port (cat "m11ft_" (str port)) 600000)))
          (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
@@ -538,7 +543,12 @@
 
 ;; Coordinator: fixtures, single-GPU sections, the 8 ranks, cross-rank checks.
 (def- coordinator ((args (list str)) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((runtime (opt args "--rt" "build/alien-ml-rt")) (ngpu (gpu-count runtime 0)) (py (ref-python))
+  (let* ((runtime (let ((c0 (opt args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) ""))))))) (ngpu (gpu-count runtime 0)) (py (ref-python))
          (fx (sh/path-join dir "dsfx")))
     (cond
       ((or (fx< ngpu 1) (equal py ""))

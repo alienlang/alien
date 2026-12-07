@@ -418,7 +418,12 @@
   (let* ((args (cdr (sys-argv)))
          (require-gpu (has-flag args "--require-gpu"))
          (ckpt-dir (arg-or args "--ckpt-dir" ""))
-         (rtbin (arg-or args "--rt" "build/alien-ml-rt")))
+         (rtbin (let ((c0 (arg-or args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) ""))))))))
     (test-config-pure!)
     (let ((sr (rt/rt-start rtbin "cuda")))
       (if (eq (car sr) 'err)

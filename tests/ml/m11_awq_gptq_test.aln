@@ -298,7 +298,7 @@
          (req (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
          (fdir (flag-val args "--fixture-dir"))
          (ckpt (flag-val args "--ckpt-dir"))
-         (rtbin (let ((e (sh/getenv "ALIEN_ML_RT_BIN"))) (if (and (stringp e) (fx> (len e) 0)) e "build/alien-ml-rt"))))
+         (rtbin (let ((e (sh/getenv "ALIEN_ML_RT_BIN"))) (if (and (stringp e) (fx> (len e) 0)) e (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))))
     (test-config-parse!)
     (let ((sr (rt/rt-start rtbin "cuda")))
       (if (not (eq (car sr) 'ok))

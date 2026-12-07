@@ -87,6 +87,8 @@ GENERATORS = {
     "rt_cuda_omni": "nvcc",
     "rt_cuda_omni_talker": "nvcc",
     "rt_cuda_conv1d_direct": "nvcc",
+    "rt_cuda_rl": "nvcc",
+    "rt_cuda_ep8_train": "nvcc",
 }
 
 
@@ -201,6 +203,9 @@ def recompilations(path, nvrtc, nvcc):
                           source, re.M | re.S)
         filename, symbol, device = match.groups()
         yield symbol, nvrtc_compile(nvrtc, device, filename, nvopts)
+    elif name == "rt_cuda_rl":
+        ptx = nvcc_compile(nvcc, source, path.name, "", ["-x", "cu", "-O3", "-DRT_CUDA_RL_DEVICE"])
+        yield "RT_CUDA_RL_PTX", ptx
     else:
         match = re.search(r"^---- (\w+\.cu) \(CUDA C reference source of (\w+)\) ----\n(.*?)^#endif",
                           source, re.M | re.S)

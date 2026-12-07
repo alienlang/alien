@@ -21,7 +21,7 @@
   (import exp.ml.exec_rt :as ex)
   (import exp.ml.dist :as dist)
   (export rt-dist-send rt-dist-recv rt-dist-sendrecv rt-dist-alltoall rt-dist-alltoall-into! rt-dist-split rt-dist-pg-info
-          rt-dist-fault! rt-dist-graph-enable! rt-dist-oneshot! rt-dist-twoshot! rt-dist-reducescatter-into
+          rt-dist-allreduce-multi rt-dist-fault! rt-dist-graph-enable! rt-dist-oneshot! rt-dist-twoshot! rt-dist-reducescatter-into
           rt-cgraph-begin-group! rt-dist-graph-drain!
           p2p-send! p2p-recv! p2p-sendrecv! all-to-all!
           Mesh2D make-mesh2d mesh2d-p mesh2d-world mesh2d-tp mesh2d-dp
@@ -138,6 +138,21 @@
     -> (pair sym any) (!io !net !try)
     (d4-rpc-i64 sess (cat "DIST_ALLTOALL " (str pg-id) " " (str seq) " " (str in-h) " " (str dst-h))
                 "rt-dist-alltoall-into!"))
+
+  ;; Renders a list of integers as strings (tail recursive).
+  (def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Fused multi-tensor all-reduce (op sum/mean/max): one schedule preflight and one NCCL launch.
+  (def rt-dist-allreduce-multi ((sess rt/RtSession) (pg-id i64) (seq i64) (op any) (in-hs (list i64))
+                                (out-hs (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((n (len in-hs)))
+      (if (or (fx<= n 0) (and (not (null out-hs)) (not (fx= n (len out-hs)))))
+        (cons 'err "rt-dist-allreduce-multi: empty or mismatched handle lists")
+        (d4-rpc-i64 sess (cat "DIST_ALLREDUCE_MULTI " (str pg-id) " " (str seq) " " (dt-wire op) " " (str n) " "
+                              (string-join (map-str in-hs nil) ",")
+                              (if (null out-hs) "" (cat " " (string-join (map-str out-hs nil) ","))))
+                    "rt-dist-allreduce-multi"))))
 
   ;; Arms or clears a test-only communicator-init fault hook.
   (def rt-dist-fault! ((sess rt/RtSession) (spec str)) -> (pair sym any) (!io !net !try)
