@@ -1,0 +1,531 @@
+;;; Calibrated and uncalibrated multiple-view geometry. All matrices are row-major packed f64 vectors.
+;;; Paired observations are two packed (x,y) vectors ordered by correspondence.
+(module exp.mvg_epipolar
+  (import result :as r)
+  (import exp.linalg_core :as lc)
+  (import exp.linalg_decomp :as ld)
+  (import exp.nlsq_linear :as nl)
+  (export MvgLimits mvg-limits mvg-default-limits mvg-lane-cap mvg-step-cap mvg-uint32?
+          mvg-homography-dlt mvg-homography-ransac mvg-fundamental-8pt mvg-fundamental-ransac
+          mvg-essential-from-fundamental mvg-essential-decompose mvg-triangulate-dlt mvg-triangulate-optimal)
+
+  ;; Budgets bound individual packed workspace allocations and every iterative entry point.
+  (struct MvgLimits (lanes int) (steps int))
+
+  ;; Reads one packed lane without boxing the subscript arithmetic.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Constructs a short packed row or vector from arithmetic expressions.
+  (defmacro packed (x &rest xs) `(f64-vec-from-list (list ,x ,@xs)))
+
+  ;; Ordered floating comparison rejects NaNs rather than using negated greater-than.
+  (defmacro f64<= (a b)
+    `(let ((_le_a ,a) (_le_b ,b)) (or (f64< _le_a _le_b) (f64= _le_a _le_b))))
+
+  ;; Cast only after validating the runtime tag and lane representations.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Combines integer representation and range checks before fixnum arithmetic.
+  (def- in-range? ((x int) (lo i64) (hi i64)) -> bool
+    (and (fixnump x) (fx>= x lo) (fx<= x hi)))
+
+  ;; Validates bounded caller budgets without narrowing a reader-supplied BigInt.
+  (def mvg-limits ((lanes int) (steps int)) -> (r/Result MvgLimits str)
+    (if (and (in-range? lanes 1 33554432) (in-range? steps 1 100000))
+      (r/Ok (make-mvglimits lanes steps))
+      (r/Err "mvg: invalid workspace or iteration budget")))
+
+  ;; Defaults suit in-memory camera rigs and bounded consensus sampling.
+  (def mvg-default-limits () -> MvgLimits (make-mvglimits 1048576 4096))
+
+  ;; Checks nominal size and both slot representations before a generated accessor runs.
+  (def- (policy? a) ((raw a)) -> bool
+    (and (mvglimits-p raw)
+      (let (((slots (vec a)) (narrow raw)))
+        (and (fx= (len slots) 3) (fixnump (at slots 1)) (fixnump (at slots 2))
+          (let (((p MvgLimits) (narrow raw)))
+            (and (in-range? (mvglimits-lanes p) 1 33554432) (in-range? (mvglimits-steps p) 1 100000)))))))
+
+  ;; Returns zero for forged policies, otherwise the checked packed allocation cap.
+  (def (mvg-lane-cap a) ((raw a)) -> int
+    (if (policy? raw) (let (((p MvgLimits) (narrow raw))) (mvglimits-lanes p)) 0))
+
+  ;; Returns zero for forged policies, otherwise the checked step cap.
+  (def (mvg-step-cap a) ((raw a)) -> int
+    (if (policy? raw) (let (((p MvgLimits) (narrow raw))) (mvglimits-steps p)) 0))
+
+  ;; Defines the portable 32-bit seed domain used by both consensus estimators.
+  (def mvg-uint32? ((seed int)) -> bool (in-range? seed 0 4294967295))
+
+  ;; Cross product used for projective determinants and proper rotation bases.
+  (def- cross ((a f64-vec) (b f64-vec)) -> f64-vec
+    (packed (f64- (f64* (v a 1) (v b 2)) (f64* (v a 2) (v b 1)))
+      (f64- (f64* (v a 2) (v b 0)) (f64* (v a 0) (v b 2)))
+      (f64- (f64* (v a 0) (v b 1)) (f64* (v a 1) (v b 0)))))
+
+  ;; Extracts a contiguous slice only after its dimensions have been bounded.
+  (def- slice-lanes ((a f64-vec) (base i64) (i i64) (n i64) (x !f64-vec)) -> f64-vec
+    (if (fx= i n) x
+      (slice-lanes a base (fx+ i 1) n (f64-vec-set x i (v a (fx+ base i))))))
+
+  ;; Copies a small contiguous linear-algebra row.
+  (def- row ((a f64-vec) (base i64) (n i64)) -> f64-vec
+    (slice-lanes a base 0 n (f64-vec-make n 0.0)))
+
+  ;; Forms the transpose without allocating a general matrix wrapper.
+  (def- transpose3 ((a f64-vec)) -> f64-vec
+    (packed (v a 0) (v a 3) (v a 6) (v a 1) (v a 4) (v a 7) (v a 2) (v a 5) (v a 8)))
+
+  ;; Evaluates one three-term dot with explicit rounding order.
+  (def- dot3 ((a f64-vec) (i i64) (b f64-vec) (j i64)) -> f64
+    (f64+ (f64+ (f64* (v a i) (v b j)) (f64* (v a (fx+ i 1)) (v b (fx+ j 1))))
+      (f64* (v a (fx+ i 2)) (v b (fx+ j 2)))))
+
+  ;; Multiplies tiny row-major matrices using a transposed right factor.
+  (def- mul3-loop ((a f64-vec) (bt f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 9) out
+      (mul3-loop a bt (fx+ i 1)
+        (f64-vec-set out i (dot3 a (fx* 3 (fx/ i 3)) bt (fx* 3 (fxmod i 3)))))))
+
+  ;; Evaluates a fixed 3x3 product.
+  (def- mul3 ((a f64-vec) (b f64-vec)) -> f64-vec
+    (mul3-loop a (transpose3 b) 0 (f64-vec-make 9 0.0)))
+
+  ;; Computes a scale for stable normalization without squaring large input lanes.
+  (def- maxabs ((a f64-vec)) -> f64 (lc/vec-max-abs a 0 (len a) 0.0))
+
+  ;; Scale to a unit Frobenius norm while preserving the projective representative's sign.
+  (def- unit-matrix ((a f64-vec)) -> (r/Result f64-vec str)
+    (let ((s (maxabs a)))
+      (if (not (and (lc/f64-vec-all-finite-p a) (f64> s 1.0e-300))) (r/Err "mvg: invalid projective scale")
+        (let* ((b (f64-vec-scale a (f64/ 1.0 s))) (norm (f64sqrt (f64-vec-dot b b))))
+          (r/Ok (f64-vec-scale b (f64/ 1.0 norm)))))))
+
+  ;; Computes a three-by-three inverse from the three cofactor rows.
+  (def- inverse3 ((a f64-vec)) -> (r/Option f64-vec)
+    (let* ((x (row a 0 3)) (y (row a 3 3)) (z (row a 6 3))
+           (p (cross y z)) (q (cross z x)) (s (cross x y)) (d (dot3 x 0 p 0)))
+      (if (or (not (lc/f64-finite-p d)) (f64= d 0.0)) (r/None)
+        (let ((b (f64-vec-scale (packed (v p 0) (v q 0) (v s 0) (v p 1) (v q 1) (v s 1) (v p 2) (v q 2) (v s 2))
+                   (f64/ 1.0 d))))
+          (if (lc/f64-vec-all-finite-p b) (r/Some b) (r/None))))))
+
+  ;; Returns the centroid of bounded, prescaled image observations.
+  (def- center ((a f64-vec) (s f64) (i i64) (x f64) (y f64)) -> (pair f64 f64)
+    (if (fx= i (len a)) (let ((d (f64 (fx/ i 2)))) (cons (f64/ x d) (f64/ y d)))
+      (center a s (fx+ i 2) (f64+ x (f64/ (v a i) s)) (f64+ y (f64/ (v a (fx+ i 1)) s)))))
+
+  ;; Computes Hartley's mean Euclidean radius, not an axis-wise standard deviation.
+  (def- radius ((a f64-vec) (s f64) (x f64) (y f64) (i i64) (acc f64)) -> f64
+    (if (fx= i (len a)) (f64/ acc (f64 (fx/ i 2)))
+      (let ((dx (f64- (f64/ (v a i) s) x)) (dy (f64- (f64/ (v a (fx+ i 1)) s) y)))
+        (radius a s x y (fx+ i 2) (f64+ acc (f64sqrt (f64+ (f64* dx dx) (f64* dy dy))))))))
+
+  ;; Stores the image similarity as factored divisors to avoid premature overflow.
+  (struct Frame (x f64) (y f64) (pre f64) (gain f64))
+
+  ;; Finds the Hartley similarity, rejecting coincident or numerically unresolved observations.
+  (def- frame ((a f64-vec)) -> (r/Option Frame)
+    (let ((s (maxabs a)))
+      (if (not (f64> s 0.0)) (r/None)
+        (let* ((c (center a s 0 0.0 0.0)) (d (radius a s (car c) (cdr c) 0 0.0)))
+          (if (f64> d 1.0e-15) (r/Some (make-frame (car c) (cdr c) s (f64/ 1.4142135623730951 d))) (r/None))))))
+
+  ;; Applies the factored similarity to one coordinate of an observation.
+  (def- normalized ((f Frame) (x f64) (c f64)) -> f64
+    (f64* (frame-gain f) (f64- (f64/ x (frame-pre f)) c)))
+
+  ;; Builds either one fundamental or two homography constraint rows per point.
+  (def- design-row ((x f64) (y f64) (u f64) (w f64) (hom bool) (second bool)) -> f64-vec
+    (cond
+      ((not hom) (packed (f64* u x) (f64* u y) u (f64* w x) (f64* w y) w x y 1.0))
+      (second (packed 0.0 0.0 0.0 x y 1.0 (f64* -1.0 (f64* w x)) (f64* -1.0 (f64* w y)) (f64* -1.0 w)))
+      (t (packed x y 1.0 0.0 0.0 0.0 (f64* -1.0 (f64* u x)) (f64* -1.0 (f64* u y)) (f64* -1.0 u)))))
+
+  ;; Copies one prevalidated row to its packed destination.
+  (def- append-row ((out !f64-vec) (a f64-vec) (base i64) (j i64)) -> !f64-vec
+    (if (fx= j (len a)) out
+      (append-row (f64-vec-set out (fx+ base j) (v a j)) a base (fx+ j 1))))
+
+  ;; Assembles the normalized design matrix, leaving any padding row exactly zero.
+  (def- design ((a f64-vec) (b f64-vec) (fa Frame) (fb Frame) (hom bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len a)) out
+      (let* ((x (normalized fa (v a i) (frame-x fa))) (y (normalized fa (v a (fx+ i 1)) (frame-y fa)))
+             (u (normalized fb (v b i) (frame-x fb))) (w (normalized fb (v b (fx+ i 1)) (frame-y fb)))
+             (base (fx* 9 (if hom i (fx/ i 2))))
+             ((next !f64-vec) (append-row out (design-row x y u w hom nil) base 0)))
+        (design a b fa fb hom (fx+ i 2)
+          (if hom (append-row next (design-row x y u w hom t) (fx+ base 9) 0) next)))))
+
+  ;; Extracts the last right-singular vector from a tall or zero-padded DLT system.
+  (def- nullspace ((data f64-vec) (n i64)) -> (r/Result f64-vec str)
+    (match (ld/svd (lc/make-matrix (fx/ (len data) n) n data))
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok sv)
+       (let ((ss (ld/svdresult-s sv)))
+         (if (f64> (v ss (fx- n 2)) (f64* 1.0e-12 (v ss 0)))
+           (r/Ok (row (lc/matrix-data (ld/svdresult-vt sv)) (fx* n (fx- n 1)) n))
+           (r/Err "mvg: degenerate DLT constraints"))))))
+
+  ;; Reconstructs a rank-two matrix by omitting the third outer product entirely.
+  (def- rank2-loop ((u f64-vec) (vt f64-vec) (s f64) (t0 f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 9) out
+      (let ((j (fxmod i 3)) (k (fx* 3 (fx/ i 3))))
+        (rank2-loop u vt s t0 (fx+ i 1)
+          (f64-vec-set out i (f64+ (f64* (f64* (v u k) s) (v vt j))
+            (f64* (f64* (v u (fx+ k 1)) t0) (v vt (fx+ j 3)))))))))
+
+  ;; Projects onto the rank-two fundamental or equal-singular-value essential variety.
+  (def- rank2 ((a f64-vec) (essential bool)) -> (r/Result f64-vec str)
+    (match (ld/svd (lc/make-matrix 3 3 a))
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok sv)
+       (let* ((ss (ld/svdresult-s sv)) (s (v ss 0)) (q (v ss 1))
+              (mean (f64+ (f64* 0.5 s) (f64* 0.5 q))))
+         (if (not (f64> q (f64* 1.0e-12 s))) (r/Err "mvg: rank below two")
+           (r/Ok (rank2-loop (lc/matrix-data (ld/svdresult-u sv)) (lc/matrix-data (ld/svdresult-vt sv))
+                   (if essential mean s) (if essential mean q) 0 (f64-vec-make 9 0.0))))))))
+
+  ;; Generates T or T^-1 only for composition, so a common projective scale can be omitted.
+  (def- sim ((f Frame) (inv bool)) -> f64-vec
+    (let ((x (frame-x f)) (y (frame-y f)) (s (frame-pre f)) (g (frame-gain f)))
+      (if inv
+        (let ((d (f64/ 1.0 g))) (packed d 0.0 x 0.0 d y 0.0 0.0 (f64/ 1.0 s)))
+        (let ((z (f64/ 1.0 g))) (packed 1.0 0.0 (f64* -1.0 (f64* x s)) 0.0 1.0 (f64* -1.0 (f64* y s)) 0.0 0.0 (f64* z s))))))
+
+  ;; Checks the reciprocal Frobenius condition of the normalized DLT solution without an extra SVD.
+  (def- conditioned-h? ((h f64-vec)) -> bool
+    (let* ((x (row h 0 3)) (y (row h 3 3)) (z (row h 6 3))
+           (p (cross y z)) (q (cross z x)) (s (cross x y)) (d (dot3 x 0 p 0))
+           (adj2 (f64+ (f64+ (dot3 p 0 p 0) (dot3 q 0 q 0)) (dot3 s 0 s 0))))
+      (f64> (f64* d d) (f64* 1.0e-24 (f64* (f64-vec-dot h h) adj2)))))
+
+  ;; Denormalizes only after checking the dimensionless condition; pixel-frame translations can be large.
+  (def- finish-h ((q f64-vec) (fa Frame) (fb Frame)) -> (r/Result f64-vec str)
+    (if (not (conditioned-h? q)) (r/Err "mvg: singular homography")
+      (match (unit-matrix (mul3 (sim fb t) (mul3 q (sim fa nil))))
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok h) (match (inverse3 h) ((r/Some _) (r/Ok h)) ((r/None) (r/Err "mvg: singular homography")))))))
+
+  ;; Returns the denormalized projective matrix or a degeneracy error.
+  (def- fit-frames ((a f64-vec) (b f64-vec) (fa Frame) (fb Frame) (hom bool)) -> (r/Result f64-vec str)
+    (let* ((nr (if hom (len a) (fx/ (len a) 2))) (rows (if (fx< nr 9) 9 nr))
+           (raw (nullspace (design a b fa fb hom 0 (f64-vec-make (fx* rows 9) 0.0)) 9)))
+      (match raw
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok q)
+         (if hom
+           (finish-h q fa fb)
+           (match (rank2 q nil)
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok f) (unit-matrix (mul3 (transpose3 (sim fb nil)) (mul3 f (sim fa nil)))))))))))
+
+  ;; Fits only after dimensions and numeric inputs were certified by the public boundary.
+  (def- fit ((a f64-vec) (b f64-vec) (hom bool)) -> (r/Result f64-vec str)
+    (match (frame a)
+      ((r/None) (r/Err "mvg: degenerate first image"))
+      ((r/Some fa) (match (frame b)
+                    ((r/None) (r/Err "mvg: degenerate second image"))
+                    ((r/Some fb) (fit-frames a b fa fb hom))))))
+
+  ;; Checks shape and finite lanes before any packed DLT workspace is allocated.
+  (def- pair-input? ((a f64-vec) (b f64-vec) (hom bool) (cap i64)) -> bool
+    (let ((n (len a)))
+      (and (fx>= n (if hom 8 16)) (fx= (len b) n) (fx= (fxmod n 2) 0) (fx>= cap 81)
+        (fx<= (if hom n (fx/ n 2)) (fx/ cap 9))
+        (lc/f64-vec-all-finite-p a) (lc/f64-vec-all-finite-p b))))
+
+  ;; Estimates a nonsingular planar transfer using Hartley normalization and padded SVD.
+  (def (mvg-homography-dlt l) ((a f64-vec) (b f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (let ((cap (mvg-lane-cap lim)))
+      (if (and (fixnump cap) (pair-input? a b t (fx+ cap 0))) (fit a b t)
+        (r/Err "mvg: invalid homography correspondences or limits"))))
+
+  ;; Estimates F in the convention x2^T F x1 = 0 and discards the third singular value.
+  (def (mvg-fundamental-8pt l) ((a f64-vec) (b f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (let ((cap (mvg-lane-cap lim)))
+      (if (and (fixnump cap) (pair-input? a b nil (fx+ cap 0))) (fit a b nil)
+        (r/Err "mvg: invalid fundamental correspondences or limits"))))
+
+  ;; Forms K2^T F K1 and imposes the two equal nonzero essential singular values.
+  (def mvg-essential-from-fundamental ((f f64-vec) (k1 f64-vec) (k2 f64-vec)) -> (r/Result f64-vec str)
+    (if (not (and (fx= (len f) 9) (fx= (len k1) 9) (fx= (len k2) 9)
+                  (lc/f64-vec-all-finite-p f) (lc/f64-vec-all-finite-p k1) (lc/f64-vec-all-finite-p k2)))
+      (r/Err "mvg: invalid fundamental matrix or calibration")
+      (match (unit-matrix (mul3 (transpose3 k2) (mul3 f k1)))
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok e) (rank2 e t)))))
+
+  ;; Evaluates a projective row at (x,y,1).
+  (def- apply-row ((a f64-vec) (i i64) (x f64) (y f64)) -> f64
+    (f64+ (f64+ (f64* (v a i) x) (f64* (v a (fx+ i 1)) y)) (v a (fx+ i 2))))
+
+  ;; Squared forward transfer error, rejecting mappings to infinity.
+  (def- transfer ((a f64-vec) (x f64) (y f64) (u f64) (w f64)) -> f64
+    (let* ((h (apply-row a 6 x y)) (dx (f64- (f64/ (apply-row a 0 x y) h) u))
+           (dy (f64- (f64/ (apply-row a 3 x y) h) w)))
+      (f64+ (f64* dx dx) (f64* dy dy))))
+
+  ;; Symmetric homography transfer or the first-order Sampson epipolar distance.
+  (def- model-error ((m f64-vec) (back f64-vec) (a f64-vec) (b f64-vec) (i i64) (hom bool)) -> f64
+    (let* ((x (v a i)) (y (v a (fx+ i 1))) (u (v b i)) (w (v b (fx+ i 1))))
+      (if hom (f64+ (transfer m x y u w) (transfer back u w x y))
+        (let* ((p (apply-row m 0 x y)) (q (apply-row m 3 x y))
+               (s (apply-row back 0 u w)) (h (apply-row back 3 u w))
+               (e (f64+ (f64+ (f64* u p) (f64* w q)) (apply-row m 6 x y))))
+          (f64/ (f64* e e) (f64+ (f64+ (f64* p p) (f64* q q)) (f64+ (f64* s s) (f64* h h))))))))
+
+  ;; Stores the consensus plus sum of inlier errors for deterministic tie-breaking.
+  (struct Consensus (model f64-vec) (back f64-vec) (count int) (cost f64))
+
+  ;; Measures support without allocating a mask for rejected candidates.
+  (def- score ((m f64-vec) (bwd f64-vec) (a f64-vec) (b f64-vec) (hom bool) (tol f64) (i i64) (n i64) (s f64)) -> Consensus
+    (if (fx= i (len a)) (make-consensus m bwd n s)
+      (let ((e (model-error m bwd a b i hom)))
+        (if (and (lc/f64-finite-p e) (f64<= e tol))
+          (score m bwd a b hom tol (fx+ i 2) (fx+ n 1) (f64+ s e))
+          (score m bwd a b hom tol (fx+ i 2) n s)))))
+
+  ;; Prefers maximum support, then the least inlier error; exact ties retain the earlier draw.
+  (def- better? ((a Consensus) (b Consensus)) -> bool
+    (let ((x (consensus-count a)) (y (consensus-count b)))
+      (or (> x y) (and (= x y) (f64< (consensus-cost a) (consensus-cost b))))))
+
+  ;; Produces an explicit inlier mask only for local optimization or the final answer.
+  (def- mask ((m Consensus) (a f64-vec) (b f64-vec) (hom bool) (tol f64) (i i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i (len a)) out
+      (let ((e (model-error (consensus-model m) (consensus-back m) a b i hom)))
+        (mask m a b hom tol (fx+ i 2)
+          (i32-vec-set out (fx/ i 2) (if (and (lc/f64-finite-p e) (f64<= e tol)) 1 0))))))
+
+  ;; Packs inlier observations in original input order for a least-squares refit.
+  (def- gather ((x f64-vec) (keep i32-vec) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i (len keep)) out)
+      ((fx= (i32-vec-ref keep i) 0) (gather x keep (fx+ i 1) j out))
+      (t
+       (let* ((k (fx* 2 i)) ((next !f64-vec) (f64-vec-set out j (v x k))))
+         (gather x keep (fx+ i 1) (fx+ j 2) (f64-vec-set next (fx+ j 1) (v x (fx+ k 1))))))))
+
+  ;; Scores one estimate, including the needed reverse map for its residual.
+  (def- score-fit ((m f64-vec) (a f64-vec) (b f64-vec) (hom bool) (tol f64)) -> (r/Option Consensus)
+    (match (if hom (inverse3 m) (r/Some (transpose3 m)))
+      ((r/None) (r/None))
+      ((r/Some back) (r/Some (score m back a b hom tol 0 0 0.0)))))
+
+  ;; Alternates consensus and inlier least squares until neither support nor error improves.
+  (def- local-fit ((m Consensus) (a f64-vec) (b f64-vec) (hom bool) (tol f64) (left i64)) -> Consensus
+    (let ((n (consensus-count m)))
+      (if (not (and (fx> left 0) (fixnump n) (fx>= n (if hom 4 8)))) m
+        (let* ((k (mask m a b hom tol 0 (i32-vec-make (fx/ (len a) 2) 0))) (sz (fx* n 2)))
+          (match (fit (gather a k 0 0 (f64-vec-make sz 0.0)) (gather b k 0 0 (f64-vec-make sz 0.0)) hom)
+            ((r/Err _) m)
+            ((r/Ok h) (match (score-fit h a b hom tol)
+                        ((r/None) m)
+                        ((r/Some q) (if (better? q m) (local-fit q a b hom tol (fx- left 1)) m)))))))))
+
+  ;; Portable unsigned-32 LCG; the full multiply fits in an Alien fixnum.
+  (def- lcg ((s i64)) -> i64 (fxand 4294967295 (fx+ 1013904223 (fx* 1664525 s))))
+
+  ;; Advances around collisions instead of allowing a draw to retry indefinitely.
+  (def- unused ((sample i32-vec) (k i64) (j i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx= j k) i)
+      ((fx= (i32-vec-ref sample j) i) (unused sample k 0 (if (fx= (fx+ i 1) n) 0 (fx+ i 1)) n))
+      (t (unused sample k (fx+ j 1) i n))))
+
+  ;; Draws a distinct minimal sample using multiply-high mapping, not low LCG bits.
+  (def- draw ((s i64) (n i64) (j i64) (k i64) (is i32-vec)) -> (pair i64 i32-vec)
+    (if (fx= j k) (cons s is)
+      (let* ((next (lcg s)) (i (unused is j 0 (fxshr (fx* next n) 32) n)))
+        (draw next n (fx+ j 1) k (i32-vec-set is j i)))))
+
+  ;; Copies the selected source or target pairs into minimal DLT workspaces.
+  (def- sample-pairs ((x f64-vec) (ix i32-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len ix)) out
+      (let* ((s (fx* 2 (i32-vec-ref ix i))) (j (fx* 2 i)) ((next !f64-vec) (f64-vec-set out j (v x s))))
+        (sample-pairs x ix (fx+ i 1) (f64-vec-set next (fx+ j 1) (v x (fx+ s 1)))))))
+
+  ;; Runs a fixed number of valid deterministic trials and locally optimizes each new record.
+  (def- robust ((a f64-vec) (b f64-vec) (hom bool) (tol f64) (s i64) (left i64) (best Consensus)) -> Consensus
+    (if (fx= left 0) best
+      (let* ((k (if hom 4 8)) (n (fx/ (len a) 2)) (sr (draw s n 0 k (i32-vec-make k 0)))
+             (ix (cdr sr)) (sz (fx* k 2))
+             (f (fit (sample-pairs a ix 0 (f64-vec-make sz 0.0)) (sample-pairs b ix 0 (f64-vec-make sz 0.0)) hom))
+             (next (match f
+                     ((r/Err _) best)
+                     ((r/Ok m) (match (score-fit m a b hom tol)
+                                 ((r/None) best)
+                                 ((r/Some q) (if (better? q best) (local-fit q a b hom tol 4) best)))))))
+        (robust a b hom tol (car sr) (fx- left 1) next))))
+
+  ;; Checks scalar budgets before entering consensus or allocating the result mask.
+  (def- (ransac l) ((a f64-vec) (b f64-vec) (hom bool) (threshold f64) (trials int) (seed int) (lim l))
+    -> (r/Result (pair f64-vec i32-vec) str)
+    (let ((cap (mvg-lane-cap lim)) (steps (mvg-step-cap lim)) (tol (f64* threshold threshold)))
+      (if (not (and (fixnump cap) (fixnump steps) (in-range? trials 1 (fx+ steps 0)) (mvg-uint32? seed)
+                    (f64> tol 0.0) (lc/f64-finite-p (f64* tol (f64 (len a)))) (f64> threshold 0.0)
+                    (pair-input? a b hom (fx+ cap 0)) (fixnump seed) (fixnump trials)))
+        (r/Err "mvg: invalid consensus inputs or limits")
+        (let* ((empty (f64-vec-make 0 0.0)) (best (robust a b hom tol (fx+ seed 0) (fx+ trials 0) (make-consensus empty empty 0 0.0))))
+          (if (< (consensus-count best) (if hom 4 8)) (r/Err "mvg: no nondegenerate consensus")
+            (r/Ok (cons (consensus-model best) (mask best a b hom tol 0 (i32-vec-make (fx/ (len a) 2) 0)))))))))
+
+  ;; Returns an LO-RANSAC homography and a 0/1 mask using symmetric transfer distance.
+  (def (mvg-homography-ransac l) ((a f64-vec) (b f64-vec) (threshold f64) (trials int) (seed int) (lim l))
+    -> (r/Result (pair f64-vec i32-vec) str)
+    (ransac a b t threshold trials seed lim))
+
+  ;; Returns an LO-RANSAC fundamental matrix and a 0/1 mask using Sampson distance.
+  (def (mvg-fundamental-ransac l) ((a f64-vec) (b f64-vec) (threshold f64) (trials int) (seed int) (lim l))
+    -> (r/Result (pair f64-vec i32-vec) str)
+    (ransac a b nil threshold trials seed lim))
+
+  ;; Assembles u*P3-P1 and v*P3-P2 for each view.
+  (def- tri-row ((ps f64-vec) (p i64) (first i64) (z f64)) -> f64-vec
+    (packed (f64- (f64* z (v ps (fx+ p 8))) (v ps first))
+      (f64- (f64* z (v ps (fx+ p 9))) (v ps (fx+ first 1)))
+      (f64- (f64* z (v ps (fx+ p 10))) (v ps (fx+ first 2)))
+      (f64- (f64* z (v ps (fx+ p 11))) (v ps (fx+ first 3)))))
+
+  ;; Packs the triangulation design matrix into 4-column homogeneous rows.
+  (def- tri-design ((ps f64-vec) (xy f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len xy)) out
+      (let* ((p (fx* 6 i)) (k (fx* 4 i))
+             ((next !f64-vec) (append-row out (tri-row ps p p (v xy i)) k 0)))
+        (tri-design ps xy (fx+ i 2) (append-row next (tri-row ps p (fx+ p 4) (v xy (fx+ i 1))) (fx+ k 4) 0)))))
+
+  ;; Executes DLT for internally bounded inputs, rejecting the plane at infinity.
+  (def- tri-fit ((ps f64-vec) (xy f64-vec)) -> (r/Result f64-vec str)
+    (match (nullspace (tri-design ps xy 0 (f64-vec-make (fx* 4 (len xy)) 0.0)) 4)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok x)
+       (let ((w (v x 3)) (xyz2 (dot3 x 0 x 0)))
+         (if (not (f64> (f64* w w) (f64* 1.0e-24 xyz2))) (r/Err "mvg: point at infinity")
+           (let ((p (packed (f64/ (v x 0) w) (f64/ (v x 1) w) (f64/ (v x 2) w))))
+             (if (lc/f64-vec-all-finite-p p) (r/Ok p) (r/Err "mvg: point at infinity"))))))))
+
+  ;; Raw homogeneous projection used both for cheirality and reprojection derivatives.
+  (def- project-row ((ps f64-vec) (i i64) (x f64-vec)) -> f64
+    (f64+ (dot3 ps i x 0) (v ps (fx+ i 3))))
+
+  ;; Scales an absolute depth contribution before summing, so opposing large terms cannot overflow the bound.
+  (def- depth-allowance ((x f64)) -> f64
+    (f64* 1.0e-12 (if (f64< x 0.0) (f64- 0.0 x) x)))
+
+  ;; Requires depth above the cancellation scale; a common optical center is not a visible triangulation.
+  (def- depth? ((ps f64-vec) (x f64-vec) (i i64)) -> bool
+    (or (fx= i (len ps))
+      (let* ((a (f64* (v ps (fx+ i 8)) (v x 0))) (b (f64* (v ps (fx+ i 9)) (v x 1)))
+             (c (f64* (v ps (fx+ i 10)) (v x 2))) (d (v ps (fx+ i 11)))
+             (z (f64+ (f64+ (f64+ a b) c) d))
+             (tol (f64+ (f64+ (depth-allowance a) (depth-allowance b))
+                    (f64+ (depth-allowance c) (depth-allowance d)))))
+        (and (lc/f64-finite-p z) (f64> z tol) (depth? ps x (fx+ i 12))))))
+
+  ;; Checks size before 4M DLT and the additional 3M Jacobian workspace can be allocated.
+  (def- (tri-input? l) ((ps f64-vec) (xy f64-vec) (lim l)) -> bool
+    (let ((cap (mvg-lane-cap lim)) (n (len xy)))
+      (and (fixnump cap) (fx>= cap 36) (fx>= n 4) (fx= (fxmod n 2) 0) (fx<= n (fx/ cap 6))
+        (fx= (len ps) (fx* n 6)) (lc/f64-vec-all-finite-p ps) (lc/f64-vec-all-finite-p xy))))
+
+  ;; Triangulates from two or more row-major 3x4 cameras with positive-depth convention.
+  (def (mvg-triangulate-dlt l) ((ps f64-vec) (xy f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (if (not (tri-input? ps xy lim)) (r/Err "mvg: invalid triangulation views or limits")
+      (match (tri-fit ps xy)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok x) (if (depth? ps x 0) (r/Ok x) (r/Err "mvg: nonpositive triangulated depth"))))))
+
+  ;; Fills the residual and analytic derivative for one projected image coordinate.
+  (def- tri-jac-row ((ps f64-vec) (i i64) (zi i64) (q f64) (z f64)) -> f64-vec
+    (packed (f64/ (f64- (v ps i) (f64* q (v ps zi))) z)
+      (f64/ (f64- (v ps (fx+ i 1)) (f64* q (v ps (fx+ zi 1)))) z)
+      (f64/ (f64- (v ps (fx+ i 2)) (f64* q (v ps (fx+ zi 2)))) z)))
+
+  ;; Linearizes all calibrated or projective views at a Euclidean point.
+  (def- tri-linear ((ps f64-vec) (xy f64-vec) (x f64-vec) (i i64) (rr !f64-vec) (j !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx= i (len xy)) (cons rr j)
+      (let* ((p (fx+ (fx* 6 (fxand i -2)) (fx* 4 (fxand i 1)))) (zi (fx+ (fx* 6 (fxand i -2)) 8))
+             (z (project-row ps zi x)) (q (f64/ (project-row ps p x) z)))
+        (tri-linear ps xy x (fx+ i 1) (f64-vec-set rr i (f64- q (v xy i)))
+          (append-row j (tri-jac-row ps p zi q z) (fx* i 3) 0)))))
+
+  ;; Computes exact squared reprojection error, used to enforce monotone refinement.
+  (def- tri-cost ((ps f64-vec) (xy f64-vec) (x f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (len xy)) s
+      (let* ((p (fx* 6 (fxand i -2))) (j (fx+ p (fx* 4 (fxand i 1))))
+             (e (f64- (f64/ (project-row ps j x) (project-row ps (fx+ p 8) x)) (v xy i))))
+        (tri-cost ps xy x (fx+ i 1) (f64+ s (f64* e e))))))
+
+  ;; Levenberg-damped Gauss-Newton minimizes geometric error starting from the DLT point.
+  (def- tri-refine ((ps f64-vec) (xy f64-vec) (x f64-vec) (cost f64) (mu f64) (left i64)) -> f64-vec
+    (if (or (fx= left 0) (f64<= cost 1.0e-30)) x
+      (let* ((n (len xy)) (d (tri-linear ps xy x 0 (f64-vec-make n 0.0) (f64-vec-make (fx* 3 n) 0.0)))
+             (j (cdr d)) (h (nl/normal-hessian j 3 n)) (g (nl/normal-gradient j (car d) 3 n)))
+        (match (nl/cholesky-step h g (i32-vec-make 3 0) mu)
+          ((r/None) (tri-refine ps xy x cost (f64* mu 10.0) (fx- left 1)))
+          ((r/Some step)
+           (let* ((y (packed (f64+ (v x 0) (v step 0)) (f64+ (v x 1) (v step 1)) (f64+ (v x 2) (v step 2))))
+                  (val (tri-cost ps xy y 0 0.0)))
+             (cond
+               ((and (f64< val cost) (lc/f64-vec-all-finite-p y) (depth? ps y 0))
+                (tri-refine ps xy y val (f64* mu 0.25) (fx- left 1)))
+               ((f64<= (f64-vec-dot step step) 1.0e-30) x)
+               (t (tri-refine ps xy x cost (f64* mu 10.0) (fx- left 1))))))))))
+
+  ;; Refines the DLT seed for the local minimum of multi-view squared reprojection error.
+  (def (mvg-triangulate-optimal l) ((ps f64-vec) (xy f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (match (mvg-triangulate-dlt ps xy lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok x)
+       (let ((s (mvg-step-cap lim)) (cost (tri-cost ps xy x 0 0.0)))
+         (if (and (fixnump s) (lc/f64-finite-p cost))
+           (r/Ok (tri-refine ps xy x cost 1.0e-8 (if (fx< s 40) (fx+ s 0) 40)))
+           (r/Err "mvg: invalid reprojection cost"))))))
+
+  ;; Packs the identity first camera and the candidate second camera.
+  (def- camera-pair ((rot f64-vec) (tr f64-vec)) -> f64-vec
+    (packed 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0
+      (v rot 0) (v rot 1) (v rot 2) (v tr 0)
+      (v rot 3) (v rot 4) (v rot 5) (v tr 1)
+      (v rot 6) (v rot 7) (v rot 8) (v tr 2)))
+
+  ;; Counts only triangulations for which both camera-space depths are positive.
+  (def- votes ((ps f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> i64
+    (if (fx= i (len a)) n
+      (let* ((t0 (tri-fit ps (packed (v a i) (v a (fx+ i 1)) (v b i) (v b (fx+ i 1)))))
+             (yes (match t0 ((r/Err _) nil) ((r/Ok x) (depth? ps x 0)))))
+        (votes ps a b (fx+ i 2) (if yes (fx+ n 1) n)))))
+
+  ;; Completes a proper rotation basis from the first two columns, even if SVD's null axis has opposite sign.
+  (def- proper-basis ((a f64-vec)) -> f64-vec
+    (let* ((x (packed (v a 0) (v a 3) (v a 6))) (y (packed (v a 1) (v a 4) (v a 7))) (z (cross x y)))
+      (packed (v x 0) (v y 0) (v z 0) (v x 1) (v y 1) (v z 1) (v x 2) (v y 2) (v z 2))))
+
+  ;; Chooses the unique best of four essential-matrix candidates; ambiguity is explicit.
+  (def- choose-pose ((u f64-vec) (v0 f64-vec) (a f64-vec) (b f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((w (packed 0.0 -1.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0))
+           (p (mul3 (mul3 u w) v0)) (q (mul3 (mul3 u (transpose3 w)) v0))
+           (tr (packed (v u 2) (v u 5) (v u 8))) (neg (f64-vec-scale tr -1.0))
+           (na (votes (camera-pair p tr) a b 0 0)) (nb (votes (camera-pair p neg) a b 0 0))
+           (nc (votes (camera-pair q tr) a b 0 0)) (nd (votes (camera-pair q neg) a b 0 0)))
+      (cond
+        ((and (fx> na nb) (fx> na nc) (fx> na nd)) (r/Ok (cons p tr)))
+        ((and (fx> nb na) (fx> nb nc) (fx> nb nd)) (r/Ok (cons p neg)))
+        ((and (fx> nc na) (fx> nc nb) (fx> nc nd)) (r/Ok (cons q tr)))
+        ((and (fx> nd na) (fx> nd nb) (fx> nd nc)) (r/Ok (cons q neg)))
+        (t (r/Err "mvg: ambiguous essential pose")))))
+
+  ;; Decomposes calibrated E into world-to-camera R and unit t using normalized matches.
+  (def (mvg-essential-decompose l) ((e f64-vec) (a f64-vec) (b f64-vec) (lim l)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let ((cap (mvg-lane-cap lim)) (n (len a)))
+      (if (not (and (fixnump cap) (fx>= cap 81) (fx<= n cap) (fx>= n 2) (fx= (fxmod n 2) 0) (fx= n (len b))
+                    (fx= (len e) 9) (lc/f64-vec-all-finite-p e) (lc/f64-vec-all-finite-p a) (lc/f64-vec-all-finite-p b)))
+        (r/Err "mvg: invalid essential decomposition inputs")
+        (match (ld/svd (lc/make-matrix 3 3 e))
+          ((r/Err msg) (r/Err msg))
+          ((r/Ok sv)
+           (let* ((s (ld/svdresult-s sv)) (u (proper-basis (lc/matrix-data (ld/svdresult-u sv))))
+                  (vt (transpose3 (proper-basis (transpose3 (lc/matrix-data (ld/svdresult-vt sv)))))))
+             (if (f64> (v s 1) (f64* 1.0e-12 (v s 0))) (choose-pose u vt a b)
+               (r/Err "mvg: essential matrix rank below two")))))))))

@@ -2737,6 +2737,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/mvg/alien_arm.aln",
+        "bench/mvg/run.aln",
         "bench/sharm_optics/alien_arm.aln",
         "bench/sharm_optics/run.aln",
         "bench/mplan/alien_arm.aln",
@@ -2940,6 +2942,8 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_mvg_sfm_test.aln",
+        "tests/exp_mvg_sfm_edge_test.aln",
         "tests/exp_sharm_optics_test.aln",
         "tests/exp_sharm_optics_edge_test.aln",
         "tests/exp_mplan_ompl_test.aln",
@@ -4055,6 +4059,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-sharm-optics-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sharm_optics"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-mvg-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["mvg"]),
             EnvS,
             Wd,
             nil
