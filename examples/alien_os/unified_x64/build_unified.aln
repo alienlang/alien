@@ -1,0 +1,209 @@
+#!/usr/bin/env alien-run
+;; Builds the AlienOS unified kernel into WORKDIR: the verified Alien-S leaf blob and its x86-64/AArch64 MIR
+;; dumps, the Ring-3 test ELFs, the kernel image, the kvm_unified VMM, the Linux syscall baseline and the
+;; VirtIO-Blk disk image (sector pattern, test ELFs and malformed ELF variants) with its disk.map manifest.
+;; Usage: build_unified.aln WORKDIR
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Keeps source paths relative to the checkout, independent of the output directory.
+(def- src ((name str)) -> str
+  (cat "examples/alien_os/unified_x64/" name))
+
+;; Requires a successful process and preserves compiler, assembler and linker diagnostics.
+(def- run-ok ((argv (list str))) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) t
+      (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
+
+;; Runs one emitter entry point and requires its "ok"/"OK" result.
+(def- emit-call ((exe str) (fn str) (args (list str))) -> bool (!exec !io)
+  (let* ((r (sh/exec-cmd (list exe "--call" fn "--args" (str args)) ""))
+         (out (s/rstrip-nl (at r 1))))
+    (if (and (= (at r 0) 0) (or (equal out "\"ok\"") (equal out "\"OK\""))) t
+      (progn (print-err (cat "FAIL: " fn ": " (at r 1) (at r 2))) nil))))
+
+;; Compiles the emitter (compiler + S1 leaves + KVM inliner + smp_net leaves + unified leaves) and emits the
+;; leaf blob, its assembler wrapper, the leaf map and both MIR dumps.
+(def- build-leaves ((work str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((emit-src (cat work "/emitter.aln"))
+         (exe (cat work "/emitter"))
+         (_ (write-file emit-src
+              (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                 (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                 (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                                 (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                                 (read-file "examples/alien_os/smp_net_x64/net_emit.aln") "\n"
+                                 (read-file (src "kernel_emit.aln")) "\n")))))
+    (and (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" emit-src "--out-elf" exe))
+         (emit-call exe "xa-uk-emit" (list (cat work "/unified-leaves.elf") (cat work "/unified-leaves.S")
+                                           (cat work "/unified-leaves.x64.airdump")))
+         (emit-call exe "xa-uk-emit-a64-dump" (list (cat work "/unified-leaves.a64.airdump"))))))
+
+;; Freestanding flags shared by the kernel and the Ring-3 programs (no libc, no PIC, general registers only).
+(def- base-flags () -> (list str)
+  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pie"
+        "-fno-pic" "-m64" "-mno-red-zone" "-mgeneral-regs-only" "-fno-asynchronous-unwind-tables"))
+
+;; The kernel additionally forbids every SSE/MMX/x87 instruction: only domains own vector state.
+(def- kernel-flags () -> (list str)
+  (append (base-flags) (list "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-80387")))
+
+;; The Ring-3 test ELFs in USER_KIND order (user_program.c).
+(def- user-kinds () -> (list str)
+  (list "bench" "fpu" "spawner" "child" "irqio" "mover" "rogue"))
+
+;; Compiles and links one Ring-3 program per USER_KIND against the shared start-up and FPU objects.
+(def- build-user ((work str) (cc str) (ld str) (names (list str)) (k i64)) -> bool (!io !exec)
+  (if (null names) t
+    (let* ((name (car names))
+           (obj (cat work "/u_" name ".o")))
+      (and (run-ok (append (list cc) (base-flags)
+                           (list (cat "-DUSER_KIND=" (str k)) "-c" (src "user_program.c") "-o" obj)))
+           (run-ok (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
+                         "-o" (cat work "/" name ".elf") (cat work "/user_start.o") obj (cat work "/user_fpu.o")))
+           (build-user work cc ld (cdr names) (fx+ k 1))))))
+
+;; Compiles the kernel C units with the kernel flags.
+(def- build-units ((work str) (cc str) (units (list str))) -> bool (!io !exec)
+  (cond
+    ((null units) t)
+    ((run-ok (append (list cc) (kernel-flags)
+                     (list "-c" (src (cat (car units) ".c")) "-o" (cat work "/k_" (car units) ".o"))))
+     (build-units work cc (cdr units)))
+    (t nil)))
+
+;; Object paths of the kernel C units.
+(def- unit-objs ((work str) (units (list str))) -> (list str)
+  (if (null units) nil (cons (cat work "/k_" (car units) ".o") (unit-objs work (cdr units)))))
+
+;; Kernel C units, assembly entry, embedded bench image and the verified leaves, linked by kernel.ld.
+(def- build-kernel ((work str) (cc str) (as str) (ld str)) -> bool (!io !exec)
+  (let ((units (list "kernel" "kdomain" "kdev" "kshell")))
+    (and (build-units work cc units)
+         (run-ok (list cc "-m64" "-c" (src "entry.S") "-o" (cat work "/entry.o")))
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/user_images.o") (src "user_images.S")))
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/unified-leaves.o") (cat work "/unified-leaves.S")))
+         (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T"
+                               (src "kernel.ld") "-o" (cat work "/unified.elf") (cat work "/entry.o"))
+                         (unit-objs work units)
+                         (list (cat work "/user_images.o") (cat work "/unified-leaves.o")))))))
+
+;; Little-endian u64 bytes of a non-negative integer below 2^62.
+(def- le64 ((v i64)) -> str
+  (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxshr v 32))))
+
+;; Little-endian u16 bytes.
+(def- le16 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Unsigned little-endian integer of `n` bytes at `off`.
+(def- rd-le ((buf str) (off i64) (n i64)) -> i64
+  (if (fx= n 0) 0 (fx+ (byte buf off) (fxshl (rd-le buf (fx+ off 1) (fx- n 1)) 8))))
+
+;; Splices replacement bytes into buf starting at off without changing its length.
+(def- patch ((buf str) (off i64) (rep str)) -> str
+  (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
+
+;; Malformed variants of a valid ELF: (name bytes length expected-spawn-error), each one field off.
+(def- bad-elfs ((e str)) -> (list (list any))
+  (let* ((ph (rd-le e 32 8))
+         (msz (rd-le e (fx+ ph 40) 8))
+         (n (len e)))
+    (list (list "bad-wx" (patch e (fx+ ph 4) (bytes-u32 7)) n -2)
+          (list "bad-overlap" (patch e (fx+ ph 56) (sub e ph (fx+ ph 56))) n -11)
+          (list "bad-kernel-va" (patch e (fx+ ph 16) (le64 1048576)) n -5)
+          (list "bad-noncanon-va" (patch e (fx+ ph 16) (le64 140737488355328)) n -5)
+          (list "bad-filesz" (patch e (fx+ ph 32) (le64 (fx+ msz 1))) n -3)
+          (list "bad-huge-memsz" (patch e (fx+ ph 40) (le64 1152921504606846975)) n -5)
+          (list "bad-truncated" e 120 -4)
+          (list "bad-entry" (patch e 24 (le64 1074266112)) n -12)
+          (list "bad-magic" (patch e 0 (bytes-byte 0)) n -1)
+          (list "bad-et-dyn" (patch e 16 (le16 3)) n -9)
+          (list "bad-interp" (patch e ph (bytes-u32 3)) n -10)
+          (list "bad-misaligned" (patch e (fx+ ph 8) (le64 (fx+ (rd-le e (fx+ ph 8) 8) 8))) n -6)
+          (list "bad-noread" (patch e (fx+ ph 4) (bytes-u32 1)) n -7)
+          (list "bad-phnum" (patch e 56 (le16 0)) n -1))))
+
+;; 768 bytes 0..255 repeated three times: every pattern sector is a 512-byte window of it.
+(def- ramp ((i i64) (acc (list str))) -> str
+  (if (fx>= i 768) (bytes-concat (reverse acc)) (ramp (fx+ i 1) (cons (bytes-byte (fxand i 255)) acc))))
+
+;; Pattern sectors 0..n-1: byte k of sector s is (s * 31 + k) mod 256 (the irqio blk test checks it).
+(def- pattern ((r str) (s i64) (n i64) (acc (list str))) -> str
+  (if (fx>= s n) (bytes-concat (reverse acc))
+    (let ((b (fxand (fx* s 31) 255)))
+      (pattern r (fx+ s 1) n (cons (sub r b (fx+ b 512)) acc)))))
+
+;; Zero padding up to the next multiple of 4096 bytes.
+(def- pad4k ((n i64)) -> str
+  (let ((m (fxand (fx- 4096 (fxand n 4095)) 4095)))
+    (zeros m)))
+
+;; `n` zero bytes by doubling concatenation.
+(def- zeros ((n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) (bytes-byte 0))
+    (t (let ((h (zeros (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h (bytes-byte 0)))))))
+
+;; Appends each (name bytes len rc) image at 4 KiB-aligned sectors; returns (image-bytes . manifest-lines).
+(def- place ((items (list (list any))) (sector i64) (parts (list str)) (lines (list str))) -> pair
+  (if (null items) (cons (bytes-concat (reverse parts)) (reverse lines))
+    (let* ((it (car items))
+           (b (nth 1 it))
+           (blob (cat b (pad4k (len b)))))
+      (place (cdr items) (fx+ sector (fxshr (len blob) 9)) (cons blob parts)
+             (cons (cat (nth 0 it) " " (str sector) " " (str (nth 2 it)) " " (str (nth 3 it))) lines)))))
+
+;; (name bytes length 0) for each built test ELF.
+(def- elf-items ((work str) (names (list str))) -> (list (list any)) !fs-ro
+  (if (null names) nil
+    (let ((b (read-file (cat work "/" (car names) ".elf"))))
+      (cons (list (car names) b (len b) 0) (elf-items work (cdr names))))))
+
+;; disk.img: 2048 pattern sectors, the test ELFs and malformed variants from sector 2048, the irqio scratch
+;; sectors at 8192 and zero padding to 9216 sectors; disk.map lists `name sector length expected-rc`.
+(def- build-disk ((work str)) -> bool (!fs-ro !fs)
+  (let* ((elfs (elf-items work (user-kinds)))
+         (placed (place (append elfs (bad-elfs (read-file (cat work "/child.elf")))) 2048 nil nil))
+         (head (cat (pattern (ramp 0 nil) 0 2048 nil) (car placed)))
+         (total (fx* 9216 512)))
+    (if (fx> (len head) (fx* 8192 512)) nil
+      (progn
+        (write-file (cat work "/disk.img") (cat head (zeros (fx- total (len head)))))
+        (write-file (cat work "/disk.map") (cat (string-join (cdr placed) "\n") "\n"))
+        t))))
+
+;; Host programs: the VMM (strict warnings) and the Linux syscall/yield baseline.
+(def- build-host ((work str) (cc str)) -> bool (!io !exec)
+  (and (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" (src "kvm_unified.c")
+                     "-o" (cat work "/kvm_unified")))
+       (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "linux_baseline.c")
+                     "-o" (cat work "/linux_baseline")))))
+
+;; Prints a skip only for a missing build prerequisite; any build or emission failure is an error.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (cc (sh/which "cc"))
+         (as (sh/which "as"))
+         (ld (sh/which "ld")))
+    (cond
+      ((or (null args) (not (null (cdr args)))) (print-err "usage: build_unified.aln WORKDIR") 2)
+      ((not (sh/exec-p "build/alien-compiler")) (print "[SKIP] unified build: build/alien-compiler not found") 77)
+      ((not cc) (print "[SKIP] unified build: cc not found") 77)
+      ((not as) (print "[SKIP] unified build: as not found") 77)
+      ((not ld) (print "[SKIP] unified build: ld not found") 77)
+      ((not (sh/mkdir-p (car args))) (print-err "FAIL: cannot create work directory") 1)
+      (t
+       (let ((work (if (equal (sub (car args) 0 1) "/") (car args) (cat (sys-getcwd) "/" (car args)))))
+         (if (and (build-leaves work)
+                  (run-ok (list cc "-m64" "-c" (src "user_start.S") "-o" (cat work "/user_start.o")))
+                  (run-ok (list cc "-m64" "-c" (src "user_fpu.S") "-o" (cat work "/user_fpu.o")))
+                  (build-user work cc ld (user-kinds) 0)
+                  (build-kernel work cc as ld)
+                  (build-host work cc)
+                  (build-disk work))
+           0 1))))))

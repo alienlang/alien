@@ -1,0 +1,574 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_unified_test.aln -- AlienOS unified SMP + Ring-3 kernel: build, MIR verification and live /dev/kvm runs
+;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_unified_test.aln [WORKDIR]
+;;; Builds examples/alien_os/unified_x64 and checks, all live under /dev/kvm: 1/2/4-vCPU INIT-SIPI-SIPI boot with
+;;; per-CPU protection state (SSE/AVX on, XCR0, SMEP/SMAP, PCID, SYSCALL MSRs, IST1-5, W^X, page 0, SYSRET guard),
+;;; LAPIC preemption without starvation, cross-vCPU TLB shootdown on capability revocation, concurrent preempted
+;;; XMM/YMM/x87 stress domains against checksums recomputed here (and fresh-domain FPU probes), ELF64 spawning
+;;; from VirtIO-Blk with 14 malformed variants rejected, SYS_DOMAIN_SPAWN_ELF with attenuated child capabilities,
+;;; IRQ-driven VirtIO-Blk and VirtIO-Net I/O (nonzero interrupt counts on both sides), linear moved-page IPC with
+;;; ERR_MOVED (plus a 4-vCPU send-move/unmap race regression), Ring-3 fault isolation (12 rogue modes beside a
+;;; healthy sibling), the fatal NMI path, the kernel ELF loader guards of the VMM and alien-ir-verify --strict-unpriv over every emitted x86-64 and AArch64 leaf.
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Prints one check outcome and returns its status symbol.
+(def- report ((ok bool) (name str) (detail str)) -> sym !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
+    (if ok 'pass 'fail)))
+
+;; Prints a skipped check with its missing prerequisite.
+(def- skip ((name str) (why str)) -> sym !io
+  (progn (print (cat "[SKIP] " name ": " why)) 'skip))
+
+;; Number of statuses equal to `want`.
+(def- tally ((st (list sym)) (want sym)) -> i64
+  (cond ((null st) 0) ((eq (car st) want) (fx+ 1 (tally (cdr st) want))) (t (tally (cdr st) want))))
+
+;; Lines of `ls` that contain `needle`, in order.
+(def- keep-lines ((ls (list str)) (needle str)) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((fx>= (string-find (car ls) needle 0) 0) (cons (car ls) (keep-lines (cdr ls) needle)))
+    (t (keep-lines (cdr ls) needle))))
+
+;; Every output line containing `needle`.
+(def- lines-with ((out str) (needle str)) -> (list str)
+  (keep-lines (s/split-lines out) needle))
+
+;; First output line containing `needle`, or "".
+(def- line-with ((out str) (needle str)) -> str
+  (let ((hits (lines-with out needle))) (if (null hits) "" (car hits))))
+
+;; Value of `key=` in a whitespace-separated line, or "" when absent.
+(def- field ((line str) (key str)) -> str
+  (let* ((pat (cat " " key "="))
+         (padded (cat " " line))
+         (i (string-find padded pat 0)))
+    (if (fx< i 0) ""
+      (let* ((b (fx+ i (len pat)))
+             (e (string-find padded " " b)))
+        (sub padded b (if (fx< e 0) (len padded) e))))))
+
+;; Signed decimal value of `key=` (or -999999 when absent or malformed).
+(def- ifield ((line str) (key str)) -> i64
+  (let* ((v (field line key))
+         (neg (and (fx> (len v) 0) (fx= (byte v 0) 45)))
+         (u (s/parse-uint (if neg (sub v 1 (len v)) v))))
+    (cond ((null u) -999999) (neg (fx- 0 u)) (t u))))
+
+;; Value of a "0x..." hexadecimal string (-1 when malformed).
+(def- hex-val ((v str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc
+    (let* ((c (byte v i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1))))
+      (if (fx< d 0) -1 (hex-val v (fx+ i 1) (fx+ (fxshl acc 4) d))))))
+
+;; Hexadecimal value of `key=0x...` in `line`, or -1.
+(def- hfield ((line str) (key str)) -> i64
+  (let ((v (field line key)))
+    (if (and (fx> (len v) 2) (equal (sub v 0 2) "0x")) (hex-val v 2 0) -1)))
+
+;; Repeats `line` `n` times into one serial script.
+(def- rep-cmd ((line str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-cmd line (fx- n 1) (cat acc line))))
+
+;; Runs kvm_unified with a serial script on the built kernel and disk; returns #(rc stdout stderr).
+(def- vmm ((work str) (cpus i64) (extra (list str)) (script str)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 150 nil
+    (append (list (cat work "/kvm_unified") "--kernel" (cat work "/unified.elf") "--disk" (cat work "/disk.img")
+                  "--cpus" (str cpus) "--timeout" "120" "--script-text" script)
+            extra)
+    nil))
+
+;; Short failure detail: return code and the VMM's last stderr line.
+(def- why ((r (vec any))) -> str
+  (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))
+
+;; ---- disk.map: `name sector length expected-rc` per image ----
+
+;; Parsed disk.map entries as lists (name sector len rc).
+(def- disk-map ((work str)) -> (list (list any)) !fs-ro
+  (parse-map (s/split-lines (read-file (cat work "/disk.map"))) nil))
+
+;; Parses disk.map lines (skipping blanks).
+(def- parse-map ((ls (list str)) (acc (list (list any)))) -> (list (list any))
+  (if (null ls) (reverse acc)
+    (let ((w (s/split-ws (car ls))))
+      (if (fx< (length w) 4) (parse-map (cdr ls) acc)
+        (parse-map (cdr ls)
+          (cons (list (nth 0 w) (s/parse-uint (nth 1 w)) (s/parse-uint (nth 2 w)) (ifield (cat "x=" (nth 3 w)) "x")) acc))))))
+
+;; Entry named `name` or nil.
+(def- img ((m (list (list any))) (name str)) -> (? (list any))
+  (cond ((null m) nil) ((equal (car (car m)) name) (car m)) (t (img (cdr m) name))))
+
+;; "sector len" arguments of image `name` for spawn-elf.
+(def- img-args ((m (list (list any))) (name str)) -> str
+  (let ((e (img m name))) (cat (str (nth 1 e)) " " (str (nth 2 e)))))
+
+;; ---- Independent FPU checksum: the PADDD chain is linear, x_{t+1} = M x_t (mod 2^32) per lane ----
+
+;; Product mod 2^32 without overflowing 61-bit integers (16-bit halves).
+(def- m32 ((a i64) (b i64)) -> i64
+  (let ((al (fxand a 65535)) (ah (fxshr a 16)) (bl (fxand b 65535)) (bh (fxshr b 16)))
+    (fxand (fx+ (fx* al bl) (fxshl (fxand (fx+ (fx* ah bl) (fx* al bh)) 65535) 16)) 4294967295)))
+
+;; Dot product of two equal-length lists mod 2^32.
+(def- dot ((a (list i64)) (b (list i64)) (acc i64)) -> i64
+  (if (null a) acc (dot (cdr a) (cdr b) (fxand (fx+ acc (m32 (car a) (car b))) 4294967295))))
+
+;; Column `j` of a row-list matrix.
+(def- col ((rows (list (list i64))) (j i64)) -> (list i64)
+  (if (null rows) nil (cons (nth j (car rows)) (col (cdr rows) j))))
+
+;; Transpose of a 16x16 row-list matrix.
+(def- transpose ((rows (list (list i64))) (j i64)) -> (list (list i64))
+  (if (fx>= j 16) nil (cons (col rows j) (transpose rows (fx+ j 1)))))
+
+;; One row of A times B (given as columns).
+(def- row-mul ((r (list i64)) (cols (list (list i64)))) -> (list i64)
+  (if (null cols) nil (cons (dot r (car cols) 0) (row-mul r (cdr cols)))))
+
+;; A * B mod 2^32.
+(def- mat-mul ((a (list (list i64))) (b (list (list i64)))) -> (list (list i64))
+  (let ((cols (transpose b 0)))
+    (mat-rows a cols)))
+
+;; Rows of A times the columns of B.
+(def- mat-rows ((a (list (list i64))) (cols (list (list i64)))) -> (list (list i64))
+  (if (null a) nil (cons (row-mul (car a) cols) (mat-rows (cdr a) cols))))
+
+;; Row i of a 16x16 matrix with ones at the listed columns.
+(def- unit-row ((ones (list i64)) (j i64)) -> (list i64)
+  (if (fx>= j 16) nil (cons (if (member j ones) 1 0) (unit-row ones (fx+ j 1)))))
+
+;; Identity (step = nil) or the PADDD chain step matrix (step = t).
+(def- base-mat ((step bool) (i i64)) -> (list (list i64))
+  (if (fx>= i 16) nil
+    (cons (unit-row (cond ((not step) (list i)) ((fx< i 15) (list i (fx+ i 1))) (t (list 15 0 1))) 0)
+          (base-mat step (fx+ i 1)))))
+
+;; m^n by square-and-multiply.
+(def- mat-pow ((m (list (list i64))) (n i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx= n 0) acc
+    (mat-pow (mat-mul m m) (fxshr n 1) (if (fx= (fxand n 1) 1) (mat-mul acc m) acc))))
+
+;; Initial XMM lane (i, j) of `seed` (user_program.c lane_init).
+(def- lane-init ((seed i64) (i i64) (j i64)) -> i64
+  (fxand (fx+ (fx* seed 2654435761) (fx+ (fx* i 16) (fx+ (fx* j 4) 1))) 4294967295))
+
+;; YMM upper-half witness lane (i, j) of `seed` (user_program.c lane_hi).
+(def- lane-hi ((seed i64) (i i64) (j i64)) -> i64
+  (fxand (fxxor (fxxor (fxshl seed 16) (fx+ (fx* i 4) j)) 2779096485) 4294967295))
+
+;; Lane j of all 16 registers (init or upper witnesses).
+(def- lane-vec ((seed i64) (j i64) (hi bool) (i i64)) -> (list i64)
+  (if (fx>= i 16) nil (cons (if hi (lane-hi seed i j) (lane-init seed i j)) (lane-vec seed j hi (fx+ i 1)))))
+
+;; Sum of the elements of a list mod 2^32.
+(def- sum32 ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum32 (cdr xs) (fxand (fx+ acc (car xs)) 4294967295))))
+
+;; Column sums 1^T P of a matrix.
+(def- col-sums ((p (list (list i64))) (j i64)) -> (list i64)
+  (if (fx>= j 16) nil (cons (sum32 (col p j) 0) (col-sums p (fx+ j 1)))))
+
+;; Checksum fpu_stress must report for (seed, iters, avx): all final lanes, the YMM witnesses and the x87 count.
+(def- fpu-expect ((seed i64) (iters i64) (avx bool)) -> i64
+  (let* ((c (col-sums (mat-pow (base-mat t 0) iters (base-mat nil 0)) 0))
+         (lo (fx+ (fx+ (dot c (lane-vec seed 0 nil 0) 0) (dot c (lane-vec seed 1 nil 0) 0))
+                  (fx+ (dot c (lane-vec seed 2 nil 0) 0) (dot c (lane-vec seed 3 nil 0) 0))))
+         (hi (if avx (fx+ (fx+ (sum32 (lane-vec seed 0 t 0) 0) (sum32 (lane-vec seed 1 t 0) 0))
+                          (fx+ (sum32 (lane-vec seed 2 t 0) 0) (sum32 (lane-vec seed 3 t 0) 0)))
+               0)))
+    (fxand (fx+ (fx+ lo hi) (fx+ seed iters)) 4294967295)))
+
+;; ---- Checks ----
+
+;; alien-ir-verify --strict-unpriv over the x86-64 and AArch64 MIR of every emitted leaf.
+(def- check-verify ((work str)) -> (list sym) (!fs-ro !exec !io)
+  (let ((verifier "build/alien-ir-verify")
+        (n (length (s/split-lines (s/trim (read-file (cat work "/unified-leaves.elf.map")))))))
+    (if (not (sh/exec-p verifier))
+      (list (report nil "alien-ir-verify --strict-unpriv" "build/alien-ir-verify not found"))
+      (let* ((x (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" (cat work "/unified-leaves.x64.airdump")) ""))
+             (a (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" (cat work "/unified-leaves.a64.airdump")) ""))
+             (xo (s/trim (cat (at x 1) (at x 2))))
+             (ao (s/trim (cat (at a 1) (at a 2)))))
+        (list (report (and (fx= (at x 0) 0) (fx= (ifield xo "mir_fns") n) (fx> n 40))
+                      (cat "x86-64 emitted leaf MIR --strict-unpriv (" (str n) " leaves)") xo)
+              (report (and (fx= (at a 0) 0) (fx= (ifield ao "mir_fns") n))
+                      (cat "AArch64 leaf MIR --strict-unpriv (" (str n) " leaves)") ao))))))
+
+;; Boot on `cpus` vCPUs: INIT-SIPI-SIPI with per-CPU GS, then the live protection report on every CPU.
+(def- check-boot ((work str) (cpus i64)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work cpus nil "smp\nprot\nhalt\n"))
+         (out (at r 1))
+         (smp (line-with out "os> smp cpus="))
+         (p (line-with out "prot "))
+         (apic (cond ((fx= cpus 1) "0") ((fx= cpus 2) "0,1") (t "0,1,2,3")))
+         (gs (cond ((fx= cpus 1) "ok") ((fx= cpus 2) "ok,ok") (t "ok,ok,ok,ok")))
+         (xsave (fx>= (string-find p "fpu=xsave" 0) 0))
+         (ok (and (fx= (at r 0) 0) (equal (field smp "apic") apic) (equal (field smp "gs") gs)
+                  (fx>= (string-find p "prot ok" 0) 0) (equal (field p "cpus") (str cpus))
+                  (fx= (ifield p "cr0_em") 0) (fx= (ifield p "cr0_ts") 0) (fx= (ifield p "cr0_mp") 1)
+                  (fx= (ifield p "osfxsr") 1) (fx= (ifield p "osxsave") (if xsave 1 0))
+                  (fx= (ifield p "sce") 1) (fx= (ifield p "wx") 1) (fx= (ifield p "ist") 5)
+                  (fx= (ifield p "sysret_guard") 1) (fx= (ifield p "all_cpus") 1)
+                  (fx>= (string-find p "page0=unmapped" 0) 0))))
+    (report ok (cat "boot + protection state cpus=" (str cpus)) (if ok p (why r)))))
+
+;; LAPIC preemption: a never-yielding Ring-3 spinner shares vCPU 0 and every counter domain still progresses.
+(def- check-sched ((work str) (cpus i64)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work cpus nil "sched 200 6 1000\nhalt\n"))
+         (res (line-with (at r 1) "sched result=")))
+    (report (and (fx= (at r 0) 0) (equal (field res "result") "ok") (fx> (ifield res "spin_preempts") 10)
+                 (fx> (ifield res "min_count") 0) (fx>= (ifield res "ticks") (fx* 150 cpus)))
+            (cat "preemptive Ring-3 scheduling cpus=" (str cpus)) (if (fx= (len res) 0) (why r) res))))
+
+;; TLB shootdown: each revocation IPIs the CPUs running the probes, which fault on their next access.
+(def- check-shoot ((work str) (cpus i64)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work cpus nil "shoot 32\nhalt\n"))
+         (res (line-with (at r 1) "shoot result=")))
+    (report (and (fx= (at r 0) 0) (equal (field res "result") "ok") (fx= (ifield res "faults") (fx* 32 (fx- cpus 1)))
+                 (fx<= (ifield res "stale_max") 1) (fx= (ifield res "final_revoked") 1)
+                 (fx>= (ifield res "ipis") (fx* 32 (fx- cpus 1))))
+            (cat "cross-vCPU TLB shootdown on revocation cpus=" (str cpus)) (if (fx= (len res) 0) (why r) res))))
+
+;; spawn-elf commands for two FPU stress domains pinned to each CPU (seeds 3 + 2k and 4 + 2k).
+(def- fpu-spawns ((fpu str) (cpus i64) (iters i64) (k i64) (acc str)) -> str
+  (if (fx>= k cpus) acc
+    (let ((aff (str (fxshl 1 k))))
+      (fpu-spawns fpu cpus iters (fx+ k 1)
+        (cat acc "spawn-elf " fpu " 1 " aff " " (str (fx+ 3 (fx* 2 k))) " " (str iters) " 0\n"
+             "spawn-elf " fpu " 1 " aff " " (str (fx+ 4 (fx* 2 k))) " " (str iters) " 0\n")))))
+
+;; Probe domains (one per CPU) spawned after the stress run has left dirty registers on every CPU.
+(def- probe-spawns ((fpu str) (cpus i64) (k i64) (acc str)) -> str
+  (if (fx>= k cpus) acc
+    (probe-spawns fpu cpus (fx+ k 1) (cat acc "spawn-elf " fpu " 1 " (str (fxshl 1 k)) " 0 0 1\n"))))
+
+;; Stress lines whose reported checksum equals both the in-domain reference and the value recomputed here.
+(def- fpu-good ((ls (list str)) (iters i64)) -> i64
+  (if (null ls) 0
+    (let* ((l (car ls))
+           (seed (ifield l "seed"))
+           (want (fpu-expect seed iters (fx= (ifield l "avx") 1)))
+           (ok (and (fx>= (string-find l " ok" 0) 0) (fx= (hfield l "sum") want) (fx= (hfield l "ref") want)
+                    (fx= (ifield l "x87") (fx+ seed iters)))))
+      (fx+ (if ok 1 0) (fpu-good (cdr ls) iters)))))
+
+;; Domains whose report line shows a clean exit 0 after at least `pre` preemptions.
+(def- exited-preempted ((ls (list str)) (pre i64)) -> i64
+  (if (null ls) 0
+    (fx+ (if (and (fx>= (string-find (car ls) "state=exited exit=0" 0) 0) (fx>= (ifield (car ls) "preempts") pre)) 1 0)
+         (exited-preempted (cdr ls) pre))))
+
+;; Concurrent preempted FPU/SIMD isolation: two stress domains share every vCPU, then fresh probes see zeroed state.
+(def- check-fpu ((work str) (m (list (list any))) (cpus i64)) -> sym (!fs-ro !exec !io)
+  (let* ((fpu (img-args m "fpu"))
+         (iters 300000)
+         (script (cat (fpu-spawns fpu cpus iters 0 "") "run 60000 1000\n" (probe-spawns fpu cpus 0 "") "run 5000\nhalt\n"))
+         (r (vmm work cpus nil script))
+         (out (at r 1))
+         (stress (lines-with out "fpu seed="))
+         (good (fpu-good stress iters))
+         (doms (lines-with out " state="))
+         (pre (exited-preempted doms 5))
+         (probes (lines-with out "fpu-probe clean"))
+         (ok (and (fx= (at r 0) 0) (fx= (length stress) (fx* 2 cpus)) (fx= good (fx* 2 cpus))
+                  (fx= pre (fx* 2 cpus)) (fx= (length probes) cpus)
+                  (fx= (length (lines-with out "fpu-probe leak")) 0))))
+    (report ok (cat "concurrent preempted XMM/YMM/x87 isolation (XSAVE) cpus=" (str cpus))
+            (if ok (cat (str good) "/" (str (fx* 2 cpus)) " exact checksums, " (str pre) " preempted >=5x, "
+                        (str (length probes)) " clean fresh-domain probes")
+              (cat "lines=" (str (length stress)) " good=" (str good) " preempted=" (str pre) " probes="
+                   (str (length probes)) " " (why r))))))
+
+;; spawn-elf for every malformed variant, expecting its exact rejection code.
+(def- bad-spawns ((m (list (list any))) (acc str)) -> str
+  (cond
+    ((null m) acc)
+    ((equal (sub (car (car m)) 0 3) "bad")
+     (bad-spawns (cdr m) (cat acc "spawn-elf " (str (nth 1 (car m))) " " (str (nth 2 (car m))) " 1 0 0 0 0\n")))
+    (t (bad-spawns (cdr m) acc))))
+
+;; Expected "spawn rejected err=" codes in disk.map order.
+(def- bad-codes ((m (list (list any))) (acc (list i64))) -> (list i64)
+  (cond
+    ((null m) (reverse acc))
+    ((equal (sub (car (car m)) 0 3) "bad") (bad-codes (cdr m) (cons (nth 3 (car m)) acc)))
+    (t (bad-codes (cdr m) acc))))
+
+;; Rejection lines whose code matches the expectation, pairwise.
+(def- codes-match ((ls (list str)) (want (list i64))) -> i64
+  (if (or (null ls) (null want)) 0
+    (fx+ (if (fx= (ifield (car ls) "err") (car want)) 1 0) (codes-match (cdr ls) (cdr want)))))
+
+;; ELF64 spawning from VirtIO-Blk: a disk ELF runs, every malformed variant is rejected fail-closed while a sibling
+;; domain waits, and the sibling and the kernel are unaffected.
+(def- check-spawn-disk ((work str) (m (list (list any)))) -> sym (!fs-ro !exec !io)
+  (let* ((want (bad-codes m nil))
+         (script (cat "spawn-elf " (img-args m "fpu") " 1 0 21 100000 0\n" (bad-spawns m "")
+                      "spawn-elf " (img-args m "bench") " 0 0 3 0 0\nrun 20000\nsmp\nhalt\n"))
+         (r (vmm work 2 nil script))
+         (out (at r 1))
+         (rej (lines-with out "spawn rejected err="))
+         (hits (codes-match rej want))
+         (ok (and (fx= (at r 0) 0) (fx= (length rej) (length want)) (fx= hits (length want)) (fx>= (length want) 12)
+                  (fx= (length (lines-with out "state=exited exit=42")) 1)
+                  (fx= (fpu-good (lines-with out "fpu seed=21") 100000) 1)
+                  (fx>= (string-find out "os> smp cpus=2" 0) 0))))
+    (report ok "ELF64 spawn from VirtIO-Blk + malformed ELF rejection"
+            (if ok (cat "disk ELF exit=42, " (str hits) "/" (str (length want)) " malformed ELFs rejected with the expected reason, sibling checksum exact")
+              (cat "rejected=" (str (length rej)) " matched=" (str hits) " " (why r))))))
+
+;; SYS_DOMAIN_SPAWN_ELF from Ring 3: a disk child with attenuated caps, a malformed child refused, an in-memory child
+;; killed through the parent's capability and its endpoint revoked.
+(def- check-spawn-syscall ((work str) (m (list (list any)))) -> sym (!fs-ro !exec !io)
+  (let* ((child (img m "child"))
+         (bad (img m "bad-wx"))
+         (a2 (fx+ (nth 1 bad) (fxshl (nth 2 bad) 32)))
+         (script (cat "spawn-elf " (img-args m "spawner") " 3 0 " (str (nth 1 child)) " " (str (nth 2 child)) " "
+                      (str a2) "\nrun 20000\nhalt\n"))
+         (r (vmm work 2 nil script))
+         (out (at r 1))
+         (sp (line-with out "spawner child="))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find sp " ok" 0) 0) (fx>= (string-find out "child hello" 0) 0)
+                  (fx= (ifield sp "rejected") -8) (fx= (ifield sp "kill") 0) (fx= (ifield sp "inspect_after_kill") -1)
+                  (fx= (ifield sp "capchk") 7)
+                  (fx= (length (lines-with out "state=exited exit=0")) 2)
+                  (fx= (length (lines-with out "state=killed")) 1))))
+    (report ok "Ring-3 SYS_DOMAIN_SPAWN_ELF with attenuated child capabilities" (if ok sp (cat sp " " (why r))))))
+
+;; Run deadline expiring while an AP sleeps in a kernel VirtIO-Blk read for SYS_DOMAIN_SPAWN_ELF: the VMM holds block
+;; completions back, CPU 0 must still service the completion IRQ while it waits for the AP to stop (no panic).
+(def- check-spawn-deadline ((work str) (m (list (list any)))) -> sym (!fs-ro !exec !io)
+  (let* ((child (img m "child"))
+         (bad (img m "bad-wx"))
+         (a2 (fx+ (nth 1 bad) (fxshl (nth 2 bad) 32)))
+         (script (cat "spawn-elf " (img-args m "spawner") " 3 2 " (str (nth 1 child)) " " (str (nth 2 child)) " "
+                      (str a2) "\nrun 20\nsmp\nhalt\n"))
+         (r (vmm work 2 (list "--blk-delay-ms" "300") script))
+         (out (at r 1))
+         (ok (and (fx= (at r 0) 0) (fx< (string-find out "kernel panic" 0) 0)
+                  (fx>= (string-find out "run result=timeout" 0) 0) (fx>= (string-find out "os> smp cpus=2" 0) 0))))
+    (report ok "run deadline during an AP kernel VirtIO-Blk sleep (CPU 0 services the IRQ, no stop panic)"
+            (if ok "AP finished its blocked SYS_DOMAIN_SPAWN_ELF read and stopped; kernel alive" (why r)))))
+
+;; IRQ-driven VirtIO-Blk and VirtIO-Net from Ring 3 on two vCPUs: both domains sleep in SYS_IRQ_WAIT for every
+;; completion; the guest and the VMM both count nonzero interrupts and the host echoed every frame.
+(def- check-irq ((work str) (m (list (list any)))) -> sym (!fs-ro !exec !io)
+  (let* ((io (img-args m "irqio"))
+         (script (cat "spawn-elf " io " 85 1 0 16 0\nspawn-elf " io " 105 2 1 32 0\nrun 20000\nirqs\nhalt\n"))
+         (r (vmm work 2 (list "--net-echo") script))
+         (out (at r 1))
+         (err (at r 2))
+         (b (line-with out "blkirq ops="))
+         (n (line-with out "netirq ops="))
+         (q (line-with out "os> irqs"))
+         (v (s/replace-all (line-with err "kvm_unified:") ")" " "))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find b " ok" 0) 0) (fx>= (string-find n " ok" 0) 0)
+                  (fx>= (ifield b "irq_waits") 16) (fx>= (ifield n "irq_waits") 32)
+                  (fx> (ifield q "blk") 0) (fx> (ifield q "net") 0)
+                  (fx> (ifield v "blk_irqs") 0) (fx> (ifield v "net_irqs") 0) (fx= (ifield v "echoed") 32)
+                  (fx= (length (lines-with out "state=exited exit=0")) 2))))
+    (report ok "IRQ-driven VirtIO-Blk + VirtIO-Net (SYS_IRQ_REGISTER/WAIT/ACK)"
+            (if ok (cat "guest irqs blk=" (field q "blk") " net=" (field q "net") ", VMM blk_irqs=" (field v "blk_irqs")
+                        " net_irqs=" (field v "net_irqs") " echoed=" (field v "echoed"))
+              (cat b " | " n " | " q " | " (why r))))))
+
+;; Linear moved-page IPC: the receiver maps the moved frame, a second send is ERR_MOVED and touching it faults.
+(def- check-move ((work str) (m (list (list any)))) -> sym (!fs-ro !exec !io)
+  (let* ((mv (img-args m "mover"))
+         (r (vmm work 2 nil (cat "spawn-elf " mv " 1 1 0 0 0\nspawn-elf " mv " 1 2 1 777 0 0\nrun 10000\nhalt\n")))
+         (out (at r 1))
+         (snd (line-with out "mover send"))
+         (rcv (line-with out "mover recv"))
+         (flt (line-with out "state=faulted"))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find rcv " ok" 0) 0) (fx= (ifield snd "first") 0)
+                  (fx= (ifield snd "again") -116) (fx= (ifield flt "vec") 14) (fx= (ifield flt "moved") 1)
+                  (equal (field flt "cr2") "0x0000000040100000"))))
+    (report ok "linear moved-page IPC + ERR_MOVED" (if ok (cat snd " / " flt) (why r)))))
+
+;; Moved-page race regression on 4 vCPUs: three senders move 300 pages each to one receiver that unmaps every
+;; received slot while sends continue on the other vCPUs (serialised U_MOVE slot state, no kernel panic); an
+;; undelivered queued slot cannot be unmapped (EBUSY) and every message arrives in order on the page it names.
+(def- check-move-stress ((work str) (m (list (list any)))) -> sym (!fs-ro !exec !io)
+  (let* ((mv (img-args m "mover"))
+         (script (cat "spawn-elf " mv " 1 1 2 3 300
+spawn-elf " mv " 1 2 3 1 300 0
+spawn-elf " mv
+                      " 1 4 3 2 300 0
+spawn-elf " mv " 1 8 3 3 300 0
+run 30000
+prot
+halt
+"))
+         (r (vmm work 4 nil script))
+         (out (at r 1))
+         (rcv (line-with out "mover stress recv"))
+         (snd (lines-with out "mover stress send"))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find rcv " ok" 0) 0) (fx= (ifield rcv "got") 900)
+                  (fx= (ifield rcv "bad") 0) (fx= (ifield rcv "busy") -16)
+                  (fx= (length (keep-lines snd " ok")) 3)
+                  (fx= (length (lines-with out "state=exited exit=0")) 4)
+                  (fx< (string-find out "kernel panic" 0) 0) (fx> (len (line-with out "os> prot")) 0))))
+    (report ok "moved-page IPC race: concurrent send-move + unmap on 4 vCPUs (EBUSY on queued slots)"
+            (if ok (cat rcv " / " (str (length snd)) " senders ok") (cat rcv " | " (why r))))))
+
+;; Rogue mode -> expected (vector error) of the fault, or -1 for the SYSRET guard and -2 for a clean exit.
+(def- rogue-want () -> (list (list i64))
+  (list (list 1 14 7) (list 2 14 4) (list 3 14 21) (list 4 14 7) (list 5 6 0) (list 6 0 0) (list 7 13 0)
+        (list 8 13 0) (list 9 -1 0) (list 10 13 386) (list 11 14 5) (list 12 -2 0)))
+
+;; Report lines of domains 0..11 (the rogue modes in order) that match their expected outcome.
+(def- rogue-ok ((doms (list str)) (want (list (list i64)))) -> i64
+  (if (or (null doms) (null want)) 0
+    (let* ((l (car doms))
+           (w (car want))
+           (v (nth 1 w))
+           (hit (cond
+                  ((fx= v -1) (fx>= (string-find l "state=guard" 0) 0))
+                  ((fx= v -2) (or (fx>= (string-find l "state=exited exit=0" 0) 0)
+                                  (and (fx>= (string-find l "state=faulted" 0) 0) (fx= (ifield l "vec") 1))))
+                  (t (and (fx>= (string-find l "state=faulted" 0) 0) (fx= (ifield l "vec") v) (fx= (ifield l "err") (nth 2 w)))))))
+      (fx+ (if hit 1 0) (rogue-ok (cdr doms) (cdr want))))))
+
+;; Ring-3 fault isolation on 4 vCPUs: 12 rogue domains (#PF, #UD, #DE, #GP, SYSRET guard, TF across SYSCALL) fault
+;; beside a healthy FPU stress sibling, which still computes its exact checksum; the kernel keeps serving afterwards.
+(def- check-rogue ((work str) (m (list (list any)))) -> sym (!fs-ro !exec !io)
+  (let* ((rg (img-args m "rogue"))
+         (script (cat (rogue-script rg 1 "") "spawn-elf " (img-args m "fpu") " 1 0 31 200000 0\nrun 20000\nsmp\nprot\nhalt\n"))
+         (r (vmm work 4 nil script))
+         (out (at r 1))
+         (doms (lines-with out " state="))
+         (hits (rogue-ok doms (rogue-want)))
+         (ok (and (fx= (at r 0) 0) (fx= (length doms) 13) (fx= hits 12)
+                  (fx= (fpu-good (lines-with out "fpu seed=31") 200000) 1)
+                  (fx>= (string-find (nth 12 doms) "state=exited exit=0" 0) 0)
+                  (fx>= (string-find out "os> smp cpus=4 apic=0,1,2,3 gs=ok,ok,ok,ok" 0) 0)
+                  (fx>= (string-find out "prot ok" 0) 0))))
+    (report ok "Ring-3 fault isolation (12 rogue modes + healthy sibling, 4 vCPUs)"
+            (if ok (cat (str hits) "/12 rogue outcomes exact, sibling checksum exact, kernel alive")
+              (cat "hits=" (str hits) " doms=" (str (length doms)) " " (why r))))))
+
+;; spawn-elf lines for rogue modes 1..12.
+(def- rogue-script ((rg str) (k i64) (acc str)) -> str
+  (if (fx> k 12) acc (rogue-script rg (fx+ k 1) (cat acc "spawn-elf " rg " 1 0 " (str k) " 0 0\n"))))
+
+;; Fatal NMI: the IST2 gate shuts the guest down without returning to the shell.
+(def- check-nmi ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((r (vmm work 4 nil "nmi-test\nhalt\n"))
+         (e (s/trim (at r 2))))
+    (report (and (fx= (at r 0) 1) (fx>= (string-find (at r 1) "entering fatal handler" 0) 0)
+                 (fx>= (string-find e "guest halted on NMI" 0) 0))
+            "fatal NMI gate (IST2)" e)))
+
+;; 4-vCPU back-to-back stress: rapid 16-domain preemption, 128 shootdowns, then the FPU suite again.
+(def- check-stress ((work str) (m (list (list any)))) -> sym (!fs-ro !exec !io)
+  (let* ((script (cat "sched 150 15 200\nshoot 128\n" (fpu-spawns (img-args m "fpu") 4 100000 0 "")
+                      "run 60000 200\n" (rep-cmd "shoot 1\n" 16 "") "halt\n"))
+         (r (vmm work 4 nil script))
+         (out (at r 1))
+         (sc (line-with out "sched result="))
+         (shoots (lines-with out "shoot result=ok"))
+         (good (fpu-good (lines-with out "fpu seed=") 100000))
+         (ok (and (fx= (at r 0) 0) (equal (field sc "result") "ok") (fx> (ifield sc "min_count") 0)
+                  (fx= (length shoots) 17) (fx= (ifield (car shoots) "faults") 384) (fx= good 8))))
+    (report ok "4-vCPU stress: 16 domains @200us + 144 shootdowns + 8 FPU domains @200us"
+            (if ok (cat sc " / " (str good) "/8 checksums") (cat "shoots=" (str (length shoots)) " good=" (str good) " " (why r))))))
+
+;; ---- Kernel ELF guards of the VMM ----
+
+;; Unsigned little-endian integer of `n` bytes at `off`.
+(def- rd-le ((buf str) (off i64) (n i64)) -> i64
+  (if (fx= n 0) 0 (fx+ (byte buf off) (fxshl (rd-le buf (fx+ off 1) (fx- n 1)) 8))))
+
+;; Splices replacement bytes into buf at off.
+(def- patch ((buf str) (off i64) (rep str)) -> str
+  (cat (sub buf 0 off) rep (sub buf (fx+ off (len rep)) (len buf))))
+
+;; Offset of the `want`-th program header of type `tag`, or -1.
+(def- find-phdr ((buf str) (phoff i64) (i i64) (n i64) (tag i64) (want i64)) -> i64
+  (if (fx>= i n) -1
+    (let ((off (fx+ phoff (fx* i 56))))
+      (if (fx= (rd-le buf off 4) tag)
+        (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
+        (find-phdr buf phoff (fx+ i 1) n tag want)))))
+
+;; kvm_unified must refuse one corrupted kernel image with the expected diagnostic.
+(def- reject-kernel ((work str) (idx i64) (image str) (want str)) -> bool (!fs-ro !fs !exec)
+  (let* ((path (cat work "/bad-kernel-" (str idx) ".elf"))
+         (_ (write-file path image))
+         (r (sh/exec-timeout 15 nil (list (cat work "/kvm_unified") "--kernel" path "--script-text" "halt\n") nil)))
+    (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "cannot load PVH ELF kernel" 0) 0)
+         (fx>= (string-find (at r 2) want 0) 0))))
+
+;; W+X, PA below 0x1000, filesz > memsz, overlapping PT_LOAD and a truncated Xen note are refused before boot.
+(def- check-vmm-elf ((work str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((raw (read-file (cat work "/unified.elf")))
+         (phoff (rd-le raw 32 8))
+         (phnum (rd-le raw 56 2))
+         (p0 (find-phdr raw phoff 0 phnum 1 1))
+         (p1 (find-phdr raw phoff 0 phnum 1 2))
+         (pn (find-phdr raw phoff 0 phnum 4 0))
+         (z8 (cat (bytes-u32 0) (bytes-u32 0))))
+    (if (or (fx< p0 0) (fx< p1 0) (fx< pn 0))
+      (report nil "kvm_unified kernel ELF64 loader guards" "missing PT_LOAD or PT_NOTE headers")
+      (report (and (reject-kernel work 0 (patch raw (fx+ p0 4) (bytes-u32 7)) "W+X PT_LOAD")
+                   (reject-kernel work 1 (patch raw (fx+ p0 24) z8) "below page 0x1000")
+                   (reject-kernel work 2 (patch raw (fx+ p0 40) (bytes-u32 1)) "filesz > memsz")
+                   (reject-kernel work 3 (patch raw p1 (sub raw p0 (fx+ p0 56))) "overlapping PT_LOAD")
+                   (reject-kernel work 4 (patch raw (fx+ pn 32) (bytes-u32 16)) "truncated ELF note payload"))
+              "kvm_unified kernel ELF64 loader guards" "W+X, PA 0, filesz>memsz, overlap and truncated note rejected"))))
+
+;; Informational: Ring-3 SYSCALL/SYSRETQ round trip in the guest next to a raw Linux syscall on this host.
+(def- info-bench ((work str)) -> nil (!fs-ro !exec !io)
+  (let* ((r (vmm work 1 nil "spawn-mem 0 1 1 4 200000 0\nrun 10000\nhalt\n"))
+         (g (line-with (at r 1) "bench syscall"))
+         (l (sh/exec-timeout 60 nil (list (cat work "/linux_baseline") "200000") nil)))
+    (print (cat "[INFO] AlienOS guest SYSCALL+SYSRETQ round trip: " (field g "cyc_per_call") " cycles; host Linux raw syscall: "
+                (field (s/trim (at l 1)) "cyc_per_call") " cycles, sched_yield " (field (s/trim (at l 1)) "yield_cyc")
+                " cycles (guest under KVM vs host kernel; not a like-for-like pass/fail metric)"))
+    nil))
+
+;; Every live check on an already built work directory.
+(def- run-all ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
+  (let* ((m (disk-map work))
+         (v (check-verify work))
+         (ve (check-vmm-elf work))
+         (b (list (check-boot work 1) (check-boot work 2) (check-boot work 4)))
+         (sc (list (check-sched work 1) (check-sched work 2) (check-sched work 4)))
+         (sh (list (check-shoot work 2) (check-shoot work 4)))
+         (fp (list (check-fpu work m 1) (check-fpu work m 2) (check-fpu work m 4)))
+         (sp (list (check-spawn-disk work m) (check-spawn-syscall work m) (check-spawn-deadline work m)))
+         (io (list (check-irq work m) (check-move work m) (check-move-stress work m) (check-rogue work m) (check-stress work m) (check-nmi work))))
+    (info-bench work)
+    (append v (list ve) b sc sh fp sp io)))
+
+;; Preflight, build into WORKDIR (or a fresh temporary directory), run, summarize; exit 0 only without failures.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (missing (cond ((null (sh/which "cc")) "cc") ((null (sh/which "as")) "as") ((null (sh/which "ld")) "ld") (t ""))))
+    (cond
+      ((not (sh/exec-p "build/alien-compiler"))
+       (progn (report nil "AlienOS unified" "build/alien-compiler not found (build it with make)") 1))
+      ((fx> (len missing) 0) (progn (skip "AlienOS unified" (cat missing " not found")) 0))
+      (t
+       (let* ((work (if (pairp args) (car args) (sh/mktemp-dir "alien-os-unified-")))
+              (b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib"
+                                                "examples/alien_os/unified_x64/build_unified.aln" work) nil))
+              (built (report (fx= (at b 0) 0) "build kernel, Ring-3 ELFs, disk image, VMM and leaf MIR dumps"
+                             (if (fx= (at b 0) 0) work (cat (at b 1) (at b 2)))))
+              (st (cond
+                    ((eq built 'fail) (list built))
+                    ((not (sh/exists-p "/dev/kvm"))
+                     (cons built (append (check-verify work) (list (skip "KVM guest runs" "/dev/kvm not found")))))
+                    (t (cons built (run-all work))))))
+         (print (cat "os-unified: " (str (tally st 'pass)) " passed, " (str (tally st 'fail)) " failed, "
+                     (str (tally st 'skip)) " skipped"))
+         (if (fx= (tally st 'fail) 0) 0 1))))))
