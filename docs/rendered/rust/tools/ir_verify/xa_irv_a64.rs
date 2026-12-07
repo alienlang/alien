@@ -333,10 +333,21 @@ fn xav_a64_chk_inst_g1(ins: Vec<Val>, fn_name: String, idx: i64, op: Val) -> Str
     let n = xav_list_len(ins);
     let __xar_case_k = op;
     if __xar_case_k == sym("lbl") {
-        if ((n == 2) && (!xav_i1(ins).is_none())) {
+        let l = xav_i1(ins);
+        if (!((n == 2) && (!l.is_none()))) {
+            concat(fn_name, "@", idx.to_string(), ": invalid lbl")
+        } else if al_truthy(&(fixnump(l))) {
+            ""
+        } else if (!stringp(l)) {
+            concat(fn_name, "@", idx.to_string(), ": invalid lbl")
+        } else if ((l == fn_name) && ((idx == 0) || (idx == 1))) {
+            ""
+        } else if (al_truthy(&(xav_a64_local_lbl_p(l))) &&
+            (!al_truthy(&(xav_amir_rt_reserved_lbl_p(l)))) &&
+            (!(al_truthy(&(xav_str_contains_p(l, "#")))))) {
             ""
         } else {
-            concat(fn_name, "@", idx.to_string(), ": invalid lbl")
+            concat(fn_name, "@", idx.to_string(), ": forbidden AArch64 label definition outside local code namespaces: ", l)
         }
     } else if __xar_case_k == sym("movz") || __xar_case_k == sym("movk") || __xar_case_k == sym("movn") {
         if ((n == 4) &&
@@ -924,7 +935,8 @@ pub fn xav_a64_trap_lbl_p(lbl: Val) -> bool {
     }
 }
 
-/// Check call/tail-branch target `tgt` against Tier A and Tier B (`--strict-unpriv`) runtime/module policies.
+/// Check call/tail-branch target `tgt` against Tier A (defined function entries, callable `rt_*`, or externally
+/// callable entries xav-env-ext-call-p) and Tier B (`--strict-unpriv`) runtime/module policies.
 pub fn xav_a64_target_policy_err(tgt: Val, fn_entries: XaiStrSet, strict_p: bool, fn_name: String, idx: i64) -> String {
     if (!stringp(tgt)) {
         concat(fn_name, "@", idx.to_string(), ": invalid non-string external target: ", tgt.to_string())
@@ -938,15 +950,19 @@ pub fn xav_a64_target_policy_err(tgt: Val, fn_entries: XaiStrSet, strict_p: bool
         } else {
             ""
         }
-    } else if (al_truthy(&(strict_p)) && (!fn_entries.contains_key(tgt))) {
+    } else if fn_entries.contains_key(tgt) {
+        ""
+    } else if al_truthy(&(strict_p)) {
         concat(fn_name, "@", idx.to_string(), ": forbidden cross-unit call/jump under --strict-unpriv: ", tgt)
+    } else if (!al_truthy(&(xav_env_ext_call_p(tgt)))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden cross-unit call/jump to non-exported label: ", tgt)
     } else {
         ""
     }
 }
 
-/// Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies, and
-/// (both tiers) reject runtime data or internal labels other than static closures and user-callable routines (the
+/// Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier A/B closure and cross-unit policies, and (both tiers)
+/// reject runtime data, trampoline, or internal labels other than static closures and user-callable routines (the
 /// address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias).
 // local
 fn xav_a64_adr_policy_err(lbl: Val, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String, idx: i64) -> String {
@@ -962,6 +978,9 @@ fn xav_a64_adr_policy_err(lbl: Val, fn_entries: XaiStrSet, local_lbls: XaiStrSet
         } else {
             concat(fn_name, "@", idx.to_string(), ": adr-lbl references undefined local label: ", lbl)
         }
+    } else if (al_truthy(&(xav_amir_rt_reserved_lbl_p(lbl))) ||
+        al_truthy(&(xav_amir_rt_tramp_code_lbl_p(lbl)))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden adr-lbl of runtime or trampoline label: ", lbl)
     } else if (al_truthy(&(xav_str_starts_with_p(lbl, "rt_"))) &&
         (!(al_truthy(&(xav_str_starts_with_p(lbl, "rt_clo_"))))) &&
         (!(al_truthy(&(xav_str_starts_with_p(lbl, "rt_acr_clo_"))))) &&
@@ -969,11 +988,15 @@ fn xav_a64_adr_policy_err(lbl: Val, fn_entries: XaiStrSet, local_lbls: XaiStrSet
         concat(fn_name, "@", idx.to_string(), ": forbidden adr-lbl of runtime data or internal label: ", lbl)
     } else if (al_truthy(&(strict_p)) && (!al_truthy(&(xav_amir_clo_strict_unpriv_p(lbl))))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: ", lbl)
-    } else if (al_truthy(&(strict_p)) &&
-        (al_truthy(&(xav_str_starts_with_p(lbl, "xfn_"))) ||
-            al_truthy(&(xav_str_starts_with_p(lbl, "std_xfn:")))) &&
+    } else if ((al_truthy(&(xav_amir_user_ns_p(lbl, "xfn_"))) || al_truthy(&(xav_amir_user_ns_p(lbl, "xfn:")))) &&
         (!fn_entries.contains_key(lbl))) {
-        concat(fn_name, "@", idx.to_string(), ": forbidden cross-unit code address under --strict-unpriv: ", lbl)
+        if al_truthy(&(strict_p)) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden cross-unit code address under --strict-unpriv: ", lbl)
+        } else if (!al_truthy(&(xav_env_ext_call_p(lbl)))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden cross-unit adr-lbl of non-exported code label: ", lbl)
+        } else {
+            ""
+        }
     } else {
         ""
     }
@@ -988,12 +1011,14 @@ fn xav_a64_adr_ldr_policy_err(lbl: Val, fn_entries: XaiStrSet, fn_name: String, 
         concat(fn_name, "@", idx.to_string(), ": forbidden adr-ldr-x of local code label: ", lbl.to_string())
     } else if (al_truthy(&(xav_a64_local_lbl_p(lbl))) ||
         fn_entries.contains_key(lbl) ||
-        al_truthy(&(xav_str_starts_with_p(lbl, "xfn_"))) ||
-        al_truthy(&(xav_str_starts_with_p(lbl, "std_xfn:"))) ||
-        al_truthy(&(xav_str_starts_with_p(lbl, "xjtbl_")))) {
+        al_truthy(&(xav_amir_user_ns_p(lbl, "xfn_"))) ||
+        al_truthy(&(xav_amir_user_ns_p(lbl, "xfn:"))) ||
+        al_truthy(&(xav_amir_user_ns_p(lbl, "xjtbl_"))) ||
+        al_truthy(&(xav_amir_rt_tramp_code_lbl_p(lbl)))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden adr-ldr-x of code or jump-table label: ", lbl)
-    } else if (al_truthy(&(xav_str_starts_with_p(lbl, "rt_"))) &&
-        (!(al_truthy(&(xav_str_starts_with_p(lbl, "rt_val_")))))) {
+    } else if (al_truthy(&(xav_amir_rt_reserved_lbl_p(lbl))) ||
+        (al_truthy(&(xav_str_starts_with_p(lbl, "rt_"))) &&
+            (!(al_truthy(&(xav_str_starts_with_p(lbl, "rt_val_"))))))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden adr-ldr-x of runtime cell: ", lbl)
     } else {
         ""
@@ -3027,14 +3052,14 @@ fn xav_a64_step_hp_pre(ins: Vec<Val>, hp_pre: XaiIntIntMap, consts: XaiIntIntMap
     }
 }
 
-/// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*`), whose tagged address `+ 4` is
-/// a real closure value.
+/// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
+/// object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
 // local
 fn xav_a64_clo_lbl_p(lbl: Val) -> bool {
     if stringp(lbl) {
         al_or(
             xav_str_starts_with_p(lbl, "rt_clo_"),
-            || al_or(xav_str_starts_with_p(lbl, "rt_acr_clo_"), || xav_str_starts_with_p(lbl, "xclo_"))
+            || al_or(xav_str_starts_with_p(lbl, "rt_acr_clo_"), || xav_sclo_lbl_p(lbl))
         )
     } else {
         None
@@ -4723,19 +4748,21 @@ fn xav_a64_collect_entries(fents: Val, m: XaiStrSet) -> XaiStrSet {
     }
 }
 
-/// Check for duplicate function entry labels in an AArch64 MIR dump.
+/// Check for malformed, forbidden-namespace (xav-a64-fn-lbl-ok-p), or duplicate function entry labels in an AArch64 MIR dump.
 // local
-fn xav_a64_dup_entry_err(fents: Val, seen: XaiStrSet) -> Option<String> {
+fn xav_a64_dup_entry_err(fents: Val, seen: XaiStrSet, s_mode_p: bool) -> Option<String> {
     if (!pairp(fents)) {
         None
     } else {
         let fe = head(fents);
         if (!(pairp(fe) && stringp(head(fe)))) {
             "malformed AArch64 MIR function entry"
+        } else if (!(al_truthy(&(xav_a64_fn_lbl_ok_p(head(fe), s_mode_p))))) {
+            concat("forbidden AArch64 MIR function label outside the user code namespaces: ", head(fe))
         } else if seen.contains_key(head(fe)) {
             concat("duplicate AArch64 MIR function label: ", head(fe))
         } else {
-            xav_a64_dup_entry_err(tail(fents), map_put(seen, head(fe), true))
+            xav_a64_dup_entry_err(tail(fents), map_put(seen, head(fe), true), s_mode_p)
         }
     }
 }
@@ -4817,7 +4844,9 @@ fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, ro
         } else if ((roots.len() > 0) && stringp(al_map_get_or(roots, nth(0, head(fents)), None))) {
             (None, concat(nth(0, head(fents)), roots.get(nth(0, head(fents)))), nf, ni)
         } else if ((roots.len() > 0) && roots.contains_key(nth(0, head(fents)))) {
-            (None, concat(nth(0, head(fents)), ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)"), nf, ni)
+            let fn_ = nth(0, head(fents));
+            let rv = roots.get(fn_);
+            (None, (if al_truthy(&(xav_env_ext_entry_p(fn_))) { concat(fn_, ": externally callable entry reads x9 as its closure environment on entry;", " another unit can enter it without a verified environment") } else { (if al_eq(rv, sym("wp-top")) { concat(fn_, ": top-level function reads x9 as its closure environment on entry;", " the host enters it through its static closure record") } else { concat(fn_, ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)") }) }), nf, ni)
         } else {
             xav_a64_verify_fns_loop(tail(fents), fn_entries, strict_p, roots, cfgm, al_wrap((nf + 1)), al_wrap((ni + cnt)))
         }
@@ -4859,7 +4888,7 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
             } else if mir_fns.is_none() {
                 (true, "OK", al_wrap((nf_h + nf_l)), 0, 0)
             } else {
-                let dup = xav_a64_dup_entry_err(mir_fns, HashMap::new());
+                let dup = xav_a64_dup_entry_err(mir_fns, HashMap::new(), (if al_truthy(&(strict_p)) { (mode == "a64-alien-s") } else { None }));
                 if (!dup.is_none()) {
                     (None, concat("[", mode, " A64-MIR] ", dup), al_wrap((nf_h + nf_l)), 0, 0)
                 } else {

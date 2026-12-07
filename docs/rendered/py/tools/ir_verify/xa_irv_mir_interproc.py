@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -858,10 +858,89 @@ def xav_amir_r10_readers(fents: list[Any], masks: XaiStrIntMap, acc: XaiStrSet) 
         return xav_amir_r10_readers(tail(fents), masks, (map_put(acc, fn, True) if al_truthy(xav_amir_reads_r10_p(fn, masks)) else acc))
 
 # True when `lbl` names the program's synthetic top-level entry, which the runtime start code calls by name
-# (`xfn___air_top_init*`, or the XAO `xa_top_*` init of an object module).
+# (`xfn___air_top_init*`, or the XAO `xa_top_*` / `xfn_xa_top_*` init of an object module).
 def xav_amir_top_entry_lbl_p(lbl) -> bool:
     return (
-        (True if (string_find(lbl, "__air_top_init", 0) >= 0) else string_eq_at(lbl, 0, "xa_top_"))
+        (
+            True
+            if (string_find(lbl, "__air_top_init", 0) >= 0)
+            else al_or(string_eq_at(lbl, 0, "xa_top_"), lambda: string_eq_at(lbl, 0, "xfn_xa_top_"))
+        )
+        if stringp(lbl)
+        else None
+    )
+
+# True when `lbl` names an externally callable entry (`xfn:*` bare or object-prefixed, non-lambda `<objpfx>xfn_*`,
+# or C-ABI `alien_*`) whose entry or 0-capture static closure record another unit or C caller may invoke without a
+# verified closure environment (matching the cross-unit complement of xav-sclo-same-unit-p).
+def xav_env_ext_entry_p(lbl) -> bool:
+    return (
+        al_or(
+            xav_amir_user_ns_p(lbl, "xfn:"),
+            lambda: al_or(
+                xav_str_starts_with_p(lbl, "alien_"),
+                lambda: (
+                    (
+                        al_bool((not al_truthy(xav_amir_user_ns_p(lbl, "xfn_lam_"))))
+                        if al_truthy(xav_amir_user_ns_p(lbl, "xfn_"))
+                        else None
+                    )
+                    if (xav_amir_objpfx_len(lbl) > 0)
+                    else None
+                )
+            )
+        )
+        if stringp(lbl)
+        else None
+    )
+
+# True when another Tier A unit may branch to, call, or take the entry address of undefined code label `lbl`:
+# an externally callable Alien entry (xav-env-ext-entry-p), never a C-ABI `alien_*` wrapper, `rt_*`, or a
+# runtime-reserved namespace. Exact caller-side dual of xav-env-ext-entry-p.
+def xav_env_ext_call_p(lbl) -> bool:
+    return (
+        (
+            (
+                (xav_env_ext_entry_p(lbl) if (not al_truthy(xav_amir_rt_reserved_lbl_p(lbl))) else None)
+                if (not al_truthy(xav_str_starts_with_p(lbl, "alien_")))
+                else None
+            )
+            if (not al_truthy(xav_str_starts_with_p(lbl, "rt_")))
+            else None
+        )
+        if stringp(lbl)
+        else None
+    )
+
+# True when `lbl` may be defined as a function entry in an AArch64 MIR dump: user code namespaces (`xfn_*` / `xfn:*`,
+# bare or behind an XAO object prefix), or (only for Tier B `a64-alien-s` Layer-0 leaf modules, `s-mode-p`) non-data,
+# non-local identifiers; never `rt_*`, runtime-reserved namespaces, or C/M4b trampolines (`main`, `alien_*`).
+def xav_a64_fn_lbl_ok_p(lbl, s_mode_p: bool) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_bool((not al_truthy(xav_a64_data_lbl_p(lbl)))) and
+                                al_bool((not al_truthy(xav_a64_local_lbl_p(lbl))))
+                            )
+                            if al_truthy(s_mode_p)
+                            else al_or(xav_amir_user_ns_p(lbl, "xfn_"), lambda: xav_amir_user_ns_p(lbl, "xfn:"))
+                        )
+                        if (not al_truthy(xav_amir_rt_tramp_code_lbl_p(lbl)))
+                        else None
+                    )
+                    if (not al_truthy(xav_amir_rt_reserved_lbl_p(lbl)))
+                    else None
+                )
+                if (not al_truthy(xav_str_starts_with_p(lbl, "rt_")))
+                else None
+            )
+            if (al_len(lbl) > 0)
+            else None
+        )
         if stringp(lbl)
         else None
     )
@@ -936,9 +1015,12 @@ def xav_env_ground_tgts(ts: list[Any], g: XaiStrSet, wl: list[Any]) -> tuple[Xai
         return xav_env_ground_tgts(tail(ts), map_put(g, head(ts), True), cons(head(ts), wl))
 
 # Environment readers of the reference graph `adjl` (`(fn . targets)` for every function of the dump) with no verified
-# producer: the set of reader names (`readers`) that are the named program entry (xav-amir-top-entry-lbl-p), or that
-# no non-reader outside the dead lambdas reaches, unless dead themselves. O(V + E) apart from the dead-lambda fixpoint.
-def xav_env_ungrounded(adjl: list[Any], readers: XaiStrSet) -> XaiStrSet:
+# producer: maps each refused reader name (`readers`) to `t` when it is the named program entry
+# (xav-amir-top-entry-lbl-p), an externally callable entry (xav-env-ext-entry-p), or ungrounded (no non-reader outside
+# the dead lambdas reaches it, unless dead itself), and to `'wp-top` when it is a locally grounded bare whole-program
+# top-level function (`xfn_*` outside `xfn_lam_*`, which the host can enter via its static closure record or C/lib
+# trampoline). O(V + E) apart from the dead-lambda fixpoint.
+def xav_env_ungrounded(adjl: list[Any], readers: XaiStrSet) -> dict[Any, Any]:
     nset = xav_list_fold((lambda acc, c: map_put(acc, head(c), True)), {}, adjl)
     adj = xav_list_fold((lambda acc, c: map_put(acc, head(c), tail(c))), {}, adjl)
     rev = xav_env_rev(adjl, nset, {})
@@ -957,12 +1039,10 @@ def xav_env_ungrounded(adjl: list[Any], readers: XaiStrSet) -> XaiStrSet:
     return xav_list_fold(
         (lambda acc, c: (
             lambda fn:
-                (
-                    map_put(acc, fn, True)
-                    if ((fn in readers) and
-                        (al_truthy(xav_amir_top_entry_lbl_p(fn)) or ((not (fn in g)) and (not (fn in dead)))))
-                    else acc
-                )
+                (acc if (not (fn in readers)) else (map_put(acc, fn, True) if (al_truthy(xav_amir_top_entry_lbl_p(fn)) or
+                    al_truthy(xav_env_ext_entry_p(fn)) or
+                    ((not (fn in g)) and (not (fn in dead)))) else (map_put(acc, fn, sym("wp-top")) if (al_truthy(xav_amir_user_ns_p(fn, "xfn_")) and
+                    (not al_truthy(xav_amir_user_ns_p(fn, "xfn_lam_")))) else acc)))
         )(head(c))),
         {},
         adjl
@@ -1032,17 +1112,15 @@ def xav_sclo_first_in(ls, m):
     else:
         return xav_sclo_first_in(tail(ls), m)
 
-# True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
-# private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
-# records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+# True when static closure record `lbl` must hold a function of the dump itself: any lambda record (`<pfx>xclo_lam_*`,
+# since the entire lambda namespace is private to its unit and never externally callable) or an unprefixed `xclo_*`
+# record. Exact complement of xav-env-ext-entry-p on user static closure records: only non-lambda `<pfx>xclo_*` or
+# exported `xclo:` records may name code outside the dump in Tier A.
 # local
 def xav_sclo_same_unit_p(lbl: str) -> bool:
     p = xav_amir_objpfx_len(lbl)
     return (
-        (
-            al_bool(al_num_eq(p, 0)) or
-            al_bool((xav_sclo_lam_idx(lbl, al_wrap((p + 5)), al_len(lbl)) >= 0))
-        )
+        (True if al_num_eq(p, 0) else string_eq_at(lbl, p, "xclo_lam_"))
         if al_truthy(string_eq_at(lbl, p, "xclo_"))
         else None
     )
@@ -1050,7 +1128,7 @@ def xav_sclo_same_unit_p(lbl: str) -> bool:
 # Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
 # closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
 # is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
-# is that unit's to check (its functions never read the environment unless a verified caller passes one).
+# names an externally callable entry (xav-env-ext-entry-p), which that unit forbids from reading the environment.
 def xav_sclo_err(lbl, fns, readers: XaiStrSet, env: str, strict_p: bool) -> str | None:
     cs = xav_sclo_code_lbls(lbl)
     rd = xav_sclo_first_in(cs, readers)

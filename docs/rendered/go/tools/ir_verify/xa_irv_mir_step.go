@@ -3592,6 +3592,10 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 			return vok, vmsg, vn
 		} else if stringp(rootV) {
 			return nil, alCat(fnName, rootV), vn
+		} else if alTruthy(xavEnvExtEntryP(fnName)) {
+			return nil, alCat(fnName, ": externally callable entry reads r10 as its closure environment on entry;", " another unit can enter it without a verified environment"), vn
+		} else if alEq(rootV, alSym("wp-top")) {
+			return nil, alCat(fnName, ": top-level function reads r10 as its closure environment on entry;", " the host enters it through its static closure record"), vn
 		} else {
 			return nil, alCat(fnName, ": root entrypoint reads r10 as its closure environment on entry, but no verified", " caller in this dump passes it one (no function that does not read r10 itself reaches it", " through direct transfers or entry addresses)"), vn
 		}
