@@ -18,7 +18,7 @@
 ;;;   spatial Pure STR R-Tree brute-force parity, 54+ polygon boolean algebraic/grid oracles, Hilbert/Geohash, SHA-256 parity, R79 k-NN order regressions, and 51,200 edge/wide-int trials per mode.
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   gp_bo  Strict pure Gaussian process and Bayesian optimization oracles, SHA-256 target parity, and 51,200 invalid inputs per heap mode.
-;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, extreme-scale regressions, and 56,000 bounded edge trials per heap mode.
+;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, extreme-scale regressions, odd-log2 NLS kick precision, and 56,000 bounded edge trials per heap mode.
 ;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
 ;;;   stoch Pure Itô SDE (Euler-Maruyama, Milstein, Platen SRK, pmap-vec ensembles) and Gillespie/Gibson-Bruck/Tau-Leaping SSA oracles, SHA-256 parity across all targets, and 60,000 wide-int/edge/absorbing trials at -O2/GC64K.
 ;;;   interp_rbf Strict splines, tensor derivatives, RBF and bounded SHA-256/edge checks.
@@ -4959,6 +4959,10 @@
       (list "--strict-types" "--caps" "none") "SPDE_SCALE_REVIEW_OK" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_spectral_pde_scale" "tests/exp_spectral_pde_scale_test.aln"
       "SPDE_SCALE_REVIEW_OK")
+    (run-modes repo-dir alien "exp_spectral_pde odd-log2 NLS kick precision" "tests/exp_spectral_pde_nls_kick_test.aln"
+      (list "--strict-types" "--caps" "none") "SPDE_NLS_KICK_OK checks=12 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_spectral_pde_nls_kick" "tests/exp_spectral_pde_nls_kick_test.aln"
+      "SPDE_NLS_KICK_OK checks=12 ALL_TESTS_PASSED")
     (spectral-pde-edge repo-dir alien tmp-dir)))
 
 ;; Check pure Eikonal and level-set builds, mathematical oracles, and bounded invalid inputs.
