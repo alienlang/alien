@@ -337,7 +337,7 @@
     (t (let ((v (f64-vec-ref out (fx+ (fx* r 16) j))))
          (fill-r15-cap-last out j (fx+ r 1) (f64+ acc v))))))
 
-;; R15 (R69 M1): extreme-exponent and 250-bit-spread 17x16 LPs hit the 256-bit spread and 4,096-bit Bareiss caps cleanly.
+;; R15 (R69 M1): extreme-exponent (exactly unbounded) and 250-bit-spread 17x16 LPs hit the 256-bit spread and 4,096-bit Bareiss caps cleanly.
 (def r15 () -> bool
   (let* ((a (r15-dos-a)) (b (r15-dos-b)) (c (f64-vec-make 16 1.0))
          (lo (vec-make 16 nil)) (hi (vec-make 16 nil)) (ig (u8-vec-make 16 0))
@@ -347,7 +347,7 @@
          (b2 (put (f64-vec-make 17 1.0) 16 -17.0))
          (ctx2 (ex/make-farkasctx a2 b2 lo hi ones ones)))
     (and
-      (infeasible-or-invalid? (m/milp-solve a b c lo hi ig (lim/opt-limits)))
+      (unbounded-or-invalid? (m/milp-solve a b c lo hi ig (lim/opt-limits)))
       (eq (ex/farkas-original-status ctx ones) 'spread-cap)
       (infeasible-or-invalid? (m/milp-solve a2 b2 c lo hi ig (lim/opt-limits)))
       (eq (ex/farkas-original-status ctx2 ones) 'entry-cap))))

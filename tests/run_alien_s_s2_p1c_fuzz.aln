@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_alien_s_s2_p1c_fuzz.aln -- Typed Alien-S S2 (MMIO, I/O fences) + P1c differential fuzz vs a C oracle
 ;;; Usage: [COMPILER=build/alien-compiler] [S2P1C_SEED=1] [S2P1C_BATCHES=8] [S2P1C_INPUTS=16 (max 60)] [S2P1C_JOBS=16]
-;;;        [S2P1C_MUTANT=name] ./tests/run_alien_s_s2_p1c_fuzz.aln [work-dir]
+;;;        [S2P1C_MUTANT=name] [ALIEN_SANITIZER_CC=clang] ./tests/run_alien_s_s2_p1c_fuzz.aln [work-dir]
 ;;; Generates S2P1C_BATCHES x 256 random Typed Alien-S leaves aimed at checked MMIO (alignment, bounds, u32 value range,
 ;;; adjacent same-address accesses), I/O fences across transitive call-leaf chains, P1c loop versioning and invariant
 ;;; hoisting, read-modify-write fusion, proven-nonzero tzcnt and eager compare-and-return, plus their C translation.
@@ -736,15 +736,21 @@
 (def- san-links-p ((cc str) (san (list str)) (dir str)) -> bool !exec
   (= (at (sh/exec-cmd (append (list cc) san (list "-o" (cat dir "/t") (cat dir "/t.c"))) "") 0) 0))
 
-;; Compiler and flags of the second oracle: `-fsanitize=address,undefined` with gcc when its sanitizer runtime links,
-;; else with clang; with neither runtime, a plain `gcc -O0` build (reported as SKIP for the sanitizers).
+;; Compiler and flags of the second oracle: `-fsanitize=address,undefined` with a non-empty $ALIEN_SANITIZER_CC when it
+;; links, else gcc when its sanitizer runtime links, else clang; with no runtime, a plain `gcc -O0` build (SKIP).
 (def- sanitizer-cc ((gcc str)) -> list (!fs-ro !fs !io !exec)
   (let* ((dir (sh/mktemp-dir "s2p1c-san"))
          (_w (write-file (cat dir "/t.c") "int main(void) { return 0; }\n"))
          (san (list "-O2" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
-         (clang (let ((c (sh/which "clang.par"))) (if (null c) (sh/which "clang") c)))
+         (env (env-or "ALIEN_SANITIZER_CC" ""))
+         (clang (sh/which "clang"))
          (r (cond
-              ((san-links-p gcc san dir) (cons gcc san))
+              ((and (not (equal env "")) (san-links-p env san dir))
+               (progn (print (cat "[INFO] S2/P1c sanitizer oracle: using ALIEN_SANITIZER_CC=" env)) (cons env san)))
+              ((san-links-p gcc san dir)
+               (progn (if (equal env "") nil
+                        (print (cat "[INFO] S2/P1c sanitizer oracle: ALIEN_SANITIZER_CC=" env " links no ASan/UBSan, using " gcc)))
+                      (cons gcc san)))
               ((and (not (null clang)) (san-links-p clang san dir))
                (progn (print (cat "[INFO] S2/P1c sanitizer oracle: gcc's ASan/UBSan runtime does not link, using " clang))
                       (cons clang san)))
