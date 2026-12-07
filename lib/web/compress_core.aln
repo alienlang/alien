@@ -215,13 +215,140 @@
     (and (not (null markers))
       (or (fx>= (string-find bytes (car markers) 0) 0) (has-marker-p bytes (cdr markers)))))
 
-  ;; Retain enough trailing bytes for any marker that crosses a SafeHtml chunk boundary.
+  ;; True iff b is HTML ASCII whitespace (space, tab, LF, FF, CR).
+  (def- html-ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+  ;; True iff b terminates an HTML5 unquoted attribute value (whitespace, '>', '/', quotes, '<', '=', '`').
+  (def- unquoted-end-p ((b i64)) -> bool
+    (or (html-ws-p b) (fx= b 62) (fx= b 47) (fx= b 34) (fx= b 39) (fx= b 60) (fx= b 61) (fx= b 96)))
+
+  ;; Skip HTML ASCII whitespace starting at i inside s of length n.
+  (def- skip-html-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (html-ws-p (byte s i))) (skip-html-ws s (fx+ i 1) n) i))
+
+  ;; Parse decimal or lowercase-hex HTML numeric character reference (arbitrary leading zeros, clamped > 126)
+  ;; into packed ((next-pos << 8) | code), or -1 if zero digits were seen.
+  (def- decode-num-ref ((s str) (i i64) (n i64) (hex bool) (acc i64) (saw bool)) -> i64
+    (if (fx>= i n)
+      (if saw (fxor (fxshl i 8) acc) -1)
+      (let* ((b (byte s i))
+             (d (cond
+                  ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                  ((and hex (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                  (t -1))))
+        (if (fx< d 0)
+          (if saw (fxor (fxshl (if (fx= b 59) (fx+ i 1) i) 8) acc) -1)
+          (let ((nacc (if (fx> acc 126) 127 (let ((v (fx+ (fx* acc (if hex 16 10)) d))) (if (fx> v 126) 127 v)))))
+            (decode-num-ref s (fx+ i 1) n hex nacc t))))))
+
+  ;; Decode one logical lowercase ASCII byte from lowercased s at i, resolving numeric and underscore named entities.
+  (def- decode-one-char ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((not (fx= b 38)) (fxor (fxshl (fx+ i 1) 8) b))
+        ((and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 35))
+         (let* ((hex (fx= (byte s (fx+ i 2)) 120))
+                (p (decode-num-ref s (fx+ i (if hex 3 2)) n hex 0 nil)))
+           (if (fx< p 0)
+             (fxor (fxshl (fx+ i 1) 8) 38)
+             (let ((c (fxand p 255)))
+               (if (and (fx>= c 32) (fx<= c 126))
+                 (let ((lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+                   (fxor (fxshl (fxshr p 8) 8) lc))
+                 (fxor (fxshl (fx+ i 1) 8) 38))))))
+        ((and (fx<= (fx+ i 8) n) (string-eq-at s i "&lowbar;"))
+         (fxor (fxshl (fx+ i 8) 8) 95))
+        ((and (fx<= (fx+ i 10) n) (string-eq-at s i "&underbar;"))
+         (fxor (fxshl (fx+ i 10) 8) 95))
+        (t (fxor (fxshl (fx+ i 1) 8) 38)))))
+
+  ;; True iff position i is at the end of a quoted (q > 0) or HTML5 unquoted (q = 0) attribute value.
+  (def- attr-val-end-p ((s str) (i i64) (n i64) (q i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte s i)))
+          (if (fx> q 0) (fx= b q) (unquoted-end-p b)))))
+
+  ;; Zero-allocation streaming comparison of decoded attribute tail against target[ti..tn) (bounded to <= 12 bytes).
+  (def- match-attr-tail-p ((s str) (i i64) (n i64) (q i64) (target str) (ti i64) (tn i64)) -> bool
+    (cond
+      ((attr-val-end-p s i n q) (fx= ti tn))
+      ((fx>= ti tn) nil)
+      (t
+       (let ((p (decode-one-char s i n)))
+         (if (fx= (fxand p 255) (byte target ti))
+           (match-attr-tail-p s (fxshr p 8) n q target (fx+ ti 1) tn)
+           nil)))))
+
+  ;; Fast-prefix zero-allocation match of a lowercased name= attribute value against the 6 wire CSRF name markers.
+  (def- match-name-val-p ((s str) (vstart i64) (n i64) (q i64)) -> bool
+    (if (fx>= vstart n)
+      nil
+      (let ((b0 (byte s vstart)))
+        (if (not (or (fx= b0 117) (fx= b0 95) (fx= b0 99) (fx= b0 38)))
+          nil
+          (let* ((p (decode-one-char s vstart n))
+                 (c0 (fxand p 255))
+                 (i1 (fxshr p 8)))
+            (cond
+              ((fx= c0 95) (match-attr-tail-p s i1 n q "_csrf" 1 5))
+              ((fx= c0 117)
+               (or (match-attr-tail-p s i1 n q "u-_csrf" 1 7)
+                   (match-attr-tail-p s i1 n q "u-csrf_token" 1 12)
+                   (match-attr-tail-p s i1 n q "u-csrf-token" 1 12)))
+              ((fx= c0 99)
+               (or (match-attr-tail-p s i1 n q "csrf_token" 1 10)
+                   (match-attr-tail-p s i1 n q "csrf-token" 1 10)))
+              (t nil)))))))
+
+  ;; Fast-prefix zero-allocation match of a lowercased id= attribute value against "aw-csrf".
+  (def- match-id-val-p ((s str) (vstart i64) (n i64) (q i64)) -> bool
+    (if (fx>= vstart n)
+      nil
+      (let ((b0 (byte s vstart)))
+        (if (not (or (fx= b0 97) (fx= b0 38)))
+          nil
+          (let ((p (decode-one-char s vstart n)))
+            (and (fx= (fxand p 255) 97)
+                 (match-attr-tail-p s (fxshr p 8) n q "aw-csrf" 1 7)))))))
+
+  ;; True iff byte preceding an attribute name is a valid HTML attribute boundary.
+  (def- attr-boundary-p ((s str) (pos i64)) -> bool
+    (if (fx<= pos 0)
+      t
+      (let ((b (byte s (fx- pos 1))))
+        (or (html-ws-p b) (fx= b 60) (fx= b 47) (fx= b 34) (fx= b 39)))))
+
+  ;; Scan lowercased bytes for obfuscated attr=value markers with zero per-hit heap allocation.
+  (def- has-attr-marker-p ((s str) (pos i64) (attr str) (is-id bool)) -> bool
+    (let ((hit (string-find s attr pos)))
+      (if (fx< hit 0)
+        nil
+        (let* ((n (len s))
+               (after (fx+ hit (len attr)))
+               (eqp (skip-html-ws s after n)))
+          (if (and (attr-boundary-p s hit) (fx< eqp n) (fx= (byte s eqp) 61))
+            (let* ((vp (skip-html-ws s (fx+ eqp 1) n))
+                   (q (if (and (fx< vp n) (or (fx= (byte s vp) 34) (fx= (byte s vp) 39))) (byte s vp) 0))
+                   (vstart (if (fx> q 0) (fx+ vp 1) vp)))
+              (if (if is-id (match-id-val-p s vstart n q) (match-name-val-p s vstart n q))
+                t
+                (has-attr-marker-p s after attr is-id)))
+            (has-attr-marker-p s after attr is-id))))))
+
+  ;; Detect literal or whitespace/unquoted/entity-obfuscated wire CSRF markers in lowercased bytes.
+  (def- has-any-marker-p ((s str) (markers (list str))) -> bool
+    (or (has-marker-p s markers)
+        (has-attr-marker-p s 0 "name" nil)
+        (has-attr-marker-p s 0 "id" t)))
+
+  ;; Retain enough trailing bytes for any literal or obfuscated marker that crosses a SafeHtml chunk boundary.
   (def- marker-chunks-p ((xs (list str)) (tail str) (markers (list str))) -> bool
     (and (not (null xs))
-      (let* ((s (wt/ascii-lower (car xs))) (n (len s)) (k (if (fx> n 20) 20 n))
-             (join (cat tail (sub s 0 k))) (end (if (fx>= n 20) s join)))
-        (or (has-marker-p s markers) (has-marker-p join markers)
-            (marker-chunks-p (cdr xs) (sub end (if (fx> (len end) 20) (fx- (len end) 20) 0) (len end)) markers)))))
+      (let* ((s (wt/ascii-lower (car xs))) (n (len s)) (k (if (fx> n 96) 96 n))
+             (join (cat tail (sub s 0 k))) (end (if (fx>= n 96) s join)))
+        (or (has-any-marker-p s markers) (has-any-marker-p join markers)
+            (marker-chunks-p (cdr xs) (sub end (if (fx> (len end) 96) (fx- (len end) 96) 0) (len end)) markers)))))
 
   ;; Look for secret-bearing fields anywhere that can appear on the wire.
   (def- secret-fields-p ((hs (list (pair str str)))) -> bool
@@ -233,7 +360,7 @@
   (def compress-secret-signal-p ((resp wt/WebResp)) -> bool
     (or (secret-fields-p (wt/webresp-headers resp)) (secret-fields-p (wt/webresp-trailers resp))
         (match (wt/webresp-body resp)
-          ((wt/RespBytes s) (has-marker-p (wt/ascii-lower s) (COMPRESS-SECRET-MARKERS)))
+          ((wt/RespBytes s) (has-any-marker-p (wt/ascii-lower s) (COMPRESS-SECRET-MARKERS)))
           ((wt/RespHtml d) (marker-chunks-p (html/safehtml-chunks-list d) "" (COMPRESS-SECRET-MARKERS)))
           (_ nil))))
 
