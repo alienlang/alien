@@ -458,7 +458,44 @@
           "Non-comment source LOC across 7 languages on mini_alien.*."
           loc-rows nil fmt-loc loc-b))))
 
-  ;; Builds both responsive Light/Dark source-size & compiled-binary panels from bench/results.json.
+  ;; Emits compact text-only VM/interpreted runtime rows below a dashed separator (no misleading native bars).
+  (def- emit-vm-runtime-rows (rows y acc)
+    (if (null rows)
+      (cons (f64+ y 6.0) acc)
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (vstr (at r 1))
+             (stacked (f64> (f64+ (f64+ (bresp/resp-est-w lbl 14.0 nil) 10.0) (bresp/resp-est-w vstr 13.5 t)) 354.0))
+             (vy (if stacked (f64+ y 17.5) y))
+             (v-el (if stacked
+                     (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"13.5\" font-weight=\"600\" fill=\""
+                          (text-muted) "\">" (xesc vstr) "</text>")
+                     (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"13.5\" font-weight=\"600\" fill=\""
+                          (text-muted) "\">" (xesc vstr) "</text>")))
+             (acc1 (push-lines
+                     (list
+                       (cat "  <text x=\"16.0\" y=\"" (fmt1 y) "\" font-size=\"14.0\" font-weight=\"600\" fill=\""
+                            (text-secondary) "\">" (xesc lbl) "</text>")
+                       v-el)
+                     acc)))
+        (emit-vm-runtime-rows (cdr rows) (f64+ vy 24.0) acc1))))
+
+  ;; Builds the dynamic native binary size badge comparing Alien static ELF64 against Go, Rust, and C+libc.
+  (def- build-bin-size-badge (results)
+    (let* ((al-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
+                                   (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
+           (max-al (if (null al-bs) nil (s/max-i64 al-bs)))
+           (c-b (get-compile-bytes results "c_o2"))
+           (vs (if (null max-al) nil
+                 (fmt-pct-vs-list max-al "smaller"
+                   (list (cons (get-compile-bytes results "go") "Go")
+                         (cons (get-compile-bytes results "rust_o") "Rust")))))
+           (c-note (if (and (pos-int-p max-al) (pos-int-p c-b) (< c-b max-al))
+                     " (only C+libc is smaller)"
+                     "")))
+      (if (null vs) nil (cat "Alien static ELF64: " vs c-note))))
+
+  ;; Builds both responsive Light/Dark source-size & standalone native binary panels from bench/results.json.
   (def- build-code-bin-panels (bench-dir results)
     (let* ((code (j/jget-map results "code" (map)))
            (go-ver (get-go-version-short results "go"))
@@ -484,25 +521,25 @@
                               (vec "rust" "Rust" "rust_o" nil)
                               (vec "c" "C11" "c_o2" nil)
                               (vec "go" "Go" "go" nil))))
-           (bin-specs (list
-                        (vec (bsvg/bin-arm-label results "Erlang" "erlang" "") (get-compile-bytes results "erlang") (arm-color "erlang") nil nil)
-                        (vec (bsvg/bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil nil)
-                        (vec (bsvg/bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t nil)
-                        (vec (bsvg/bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t nil)
-                        (vec (bsvg/bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil nil)
-                        (vec (bsvg/bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil nil)
-                        (vec node-lbl nil (arm-color "node") nil "interpreted")
-                        (vec (cat "Python (" py-short ")") nil (arm-color "python") nil "interpreted")))
+           (native-specs (list
+                           (vec (bsvg/bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil)
+                           (vec (bsvg/bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t)
+                           (vec (bsvg/bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t)
+                           (vec (bsvg/bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil)
+                           (vec (bsvg/bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil)))
            (bin-rows (lmap
                        (lambda (sp)
                          (let* ((b (at sp 1))
                                 (fv (if (pos-int-p b) (int->finite-f64-opt b) nil))
-                                (vstr (cond
-                                        ((pos-int-p b) (fmt-bytes-si b nil))
-                                        ((not (null (at sp 4))) (at sp 4))
-                                        (t "n/a"))))
+                                (vstr (if (pos-int-p b) (fmt-bytes-si b nil) "n/a")))
                            (vec (at sp 0) vstr fv (at sp 2) (at sp 3))))
-                       bin-specs))
+                       native-specs))
+           (erl-b (get-compile-bytes results "erlang"))
+           (erl-vm-str (if (pos-int-p erl-b) (cat (fmt-bytes-si erl-b nil) " + BEAM VM") "needs BEAM VM"))
+           (vm-rows (list
+                      (vec "Erlang" erl-vm-str nil (arm-color "erlang") nil)
+                      (vec node-lbl "needs V8 VM" nil (arm-color "node") nil)
+                      (vec (cat "Python (" py-short ")") "needs CPython VM" nil (arm-color "python") nil)))
            (a-loc (get-code-int results "alien" "loc" nil))
            (p1-b (if (pos-int-p a-loc)
                    (cat "Alien source: "
@@ -511,13 +548,7 @@
                                 (cons (get-code-int results "c" "loc" nil) "C")
                                 (cons (get-code-int results "go" "loc" nil) "Go"))))
                    nil))
-           (al-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
-                                   (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
-           (p2-b (if (null al-bs) nil
-                   (cat "Alien static ELF64: "
-                        (fmt-pct-vs-list (s/max-i64 al-bs) "smaller"
-                          (list (cons (get-compile-bytes results "go") "Go")
-                                (cons (get-compile-bytes results "rust_o") "Rust -O")))))))
+           (p2-b (build-bin-size-badge results)))
       (append
         (resp-custom-pair bench-dir "code-1" "Source Size (LOC & Est. Tokens)"
           "Total source LOC and estimated LLM tokens across all 7 languages."
@@ -531,19 +562,28 @@
                    (hstep (bresp/resp-emit-header "Source Size (LOC & Est. Tokens)" sub acc))
                    (rstep (emit-preformatted-rows code-rows (car hstep) win (car part) "larger than" "smaller than" (cdr hstep))))
               (bresp/resp-emit-badge p1-b (car rstep) (cdr rstep)))))
-        (resp-custom-pair bench-dir "code-2" "Compiled Binary Size (KB / MB)"
-          "Compiled static binary or bytecode sizes across compiled languages."
+        (resp-custom-pair bench-dir "code-2" "Standalone Native Binary Size"
+          "Standalone native executable sizes across compiled languages, with VM and interpreted runtimes listed below."
           (lambda (acc)
             (let* ((vis (lfilter-map
                           (lambda (r) (let ((fv (at r 2))) (if (pos-f64-p fv) (vec fv (bsvg/vis-short-label (at r 0)) (at r 4)) nil)))
                           bin-rows))
                    (win (bsvg/vis-select-window (lmap (lambda (x) (vec (at x 0) (at x 2))) vis) 354.0 nil))
                    (part (bsvg/vis-partition-rows vis win nil nil))
-                   (sub (bsvg/vis-panel-subtitle (cat "Static 0-libc ELF64 binaries" mdot-sep "Lower is better")
-                          (cdr part) "Lower is better" nil "" mdot-sep))
-                   (hstep (bresp/resp-emit-header "Compiled Binary Size (KB / MB)" sub acc))
-                   (rstep (emit-preformatted-rows bin-rows (car hstep) win (car part) "larger than" "smaller than" (cdr hstep))))
-              (bresp/resp-emit-badge p2-b (car rstep) (cdr rstep))))))))
+                   (sub (cat "Compact 0-libc native ELF64" mdot-sep "Smaller than Go & Rust (only C+libc smaller)"))
+                   (hstep (bresp/resp-emit-header "Standalone Native Binary Size" sub acc))
+                   (rstep (emit-preformatted-rows bin-rows (car hstep) win (car part) "larger than" "smaller than" (cdr hstep)))
+                   (sy (f64- (car rstep) 8.0))
+                   (sep-acc (push-lines
+                              (list
+                                (cat "  <line x1=\"16.0\" y1=\"" (fmt1 sy) "\" x2=\"370.0\" y2=\"" (fmt1 sy)
+                                     "\" stroke=\"" (border-color) "\" stroke-width=\"1\" stroke-dasharray=\"3,2\"/>")
+                                (cat "  <text x=\"16.0\" y=\"" (fmt1 (f64+ sy 16.0))
+                                     "\" font-size=\"13.0\" font-style=\"italic\" fill=\"" (text-muted)
+                                     "\">VM / interpreted (not standalone native)</text>"))
+                              (cdr rstep)))
+                   (vstep (emit-vm-runtime-rows vm-rows (f64+ sy 37.0) sep-acc)))
+              (bresp/resp-emit-badge p2-b (car vstep) (cdr vstep))))))))
 
   ;; ===========================================================================
   ;; 5. TechEmpower HTTP + AlienDB (te-1..6) from bench/web/techempower/results.json
