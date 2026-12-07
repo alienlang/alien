@@ -330,19 +330,29 @@
   ;; 3. Point formulas (one P256Pt allocation per point operation, none per field operation)
   ;; ---------------------------------------------------------------------------
 
-  ;; A P-256 point as 15 field limbs: Jacobian (X/Z^2, Y/Z^3) or projective (X/Z, Y/Z) coordinates, plus an
-  ;; infinity mask inf (-1 for the point at infinity, else 0) used by the Jacobian code paths.
-  (struct P256Pt (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (y0 i64) (y1 i64) (y2 i64) (y3 i64) (y4 i64)
-          (z0 i64) (z1 i64) (z2 i64) (z3 i64) (z4 i64) (inf i64))
+  ;; A P-256 point as a 16-lane i64-vec: 15 field limbs of Jacobian (X/Z^2, Y/Z^3) or projective (X/Z, Y/Z)
+  ;; coordinates (X at lanes 0..4, Y at 5..9, Z at 10..14), plus an infinity mask (lane 15: -1 for the point at
+  ;; infinity, else 0) used by the Jacobian code paths. Lanes are written once at construction with public indices.
+  (type P256Pt i64-vec)
+
+  ;; Build a point from its 16 lane expressions (evaluated left to right) in a fresh i64-vec.
+  (defmacro make-p256pt (&rest ls)
+    (let ((go (lambda (self xs i acc)
+                (if (null xs)
+                  (reverse acc)
+                  (self self (cdr xs) (+ i 1) (cons (list (list 'v '!i64-vec) (list 'put 'v i (car xs))) acc))))))
+      (list 'let* (cons (list (list 'v '!i64-vec) (list 'i64-vec-make 16 0)) (go go ls 0 nil)) 'v)))
+
+  ;; Infinity mask (lane 15) of point p.
+  (defmacro pt-inf (p) (list 'at p 15))
 
   ;; Bind the X, Y and Z limbs of point p as xn-0 .. zn-4 around body.
   (defmacro pt-let (p xn yn zn body)
     (let* ((lim (lambda (nm i) (sym (cat (str nm) "-" (str i)))))
-           (acc (lambda (c i) (sym (cat "p256pt-" c (str i)))))
-           (one (lambda (nm c) (list (list (lim nm 0) (list (acc c 0) p)) (list (lim nm 1) (list (acc c 1) p))
-                                     (list (lim nm 2) (list (acc c 2) p)) (list (lim nm 3) (list (acc c 3) p))
-                                     (list (lim nm 4) (list (acc c 4) p))))))
-      (list 'let* (append (one xn "x") (append (one yn "y") (one zn "z"))) body)))
+           (one (lambda (nm o) (list (list (lim nm 0) (list 'at p o)) (list (lim nm 1) (list 'at p (+ o 1)))
+                                     (list (lim nm 2) (list 'at p (+ o 2))) (list (lim nm 3) (list 'at p (+ o 3)))
+                                     (list (lim nm 4) (list 'at p (+ o 4)))))))
+      (list 'let* (append (one xn 0) (append (one yn 5) (one zn 10))) body)))
 
   ;; Jacobian point at infinity (1 : 1 : 0) with its mask set.
   (def- jac-inf () -> P256Pt
@@ -361,7 +371,7 @@
          (b4 (fe-mulk beta 4)) (b8 (fe-add b4 b4)) (a2 (fe-sqr alpha)) (x3 (fe-sub a2 b8))
          (yz (fe-addl y z)) (yz2 (fe-sqr yz)) (z3a (fe-sub yz2 gamma)) (z3 (fe-sub z3a delta))
          (g2 (fe-sqr gamma)) (g8 (fe-mulk g2 8)) (bx (fe-sub b4 x3)) (ab (fe-mul alpha bx)) (y3 (fe-sub ab g8)))
-        (make-p256pt x3 y3 z3 (p256pt-inf p)))))
+        (make-p256pt x3 y3 z3 (pt-inf p)))))
 
   ;; Branch-free incomplete mixed addition p + (x2, y2) (8M + 3S) for a finite Jacobian p and an affine point with
   ;; x2 != x(p); a coinciding x shows up as Z3 = 0.
@@ -1018,13 +1028,14 @@
              (t (fx+ c (if (fx= sel 0) (fx+ dj (fxand (at m j) mask)) (fx- (fxxor dj mask) mask)))))
         (inv-fix (put st (fx+ j 20) (if (fx= j 9) t (fxand t 67108863))) m mask sel (fx+ j 1) (fxshr t 26)))))
 
-  ;; Load f = M, g = a (radix-2^26), d = 0 and e = 1 into a fresh 40-slot buffer.
+  ;; Load f = M, g = a (radix-2^26), d = 0 and e = 1 into a fresh 40-slot buffer. The 26-bit mask is the identity on
+  ;; the limbs of M and keeps every buffer limb provably in the fixnum range, so reading it back never boxes.
   (def- inv-load ((st !i64-vec) (m i64-vec) (j i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> !i64-vec
     (if (fx> j 9)
       (put st 30 1)
       (let* ((w (case (fxshr j 1) (0 a0) (1 a1) (2 a2) (3 a3) (else a4)))
              (lj (if (fx= (fxand j 1) 0) (fxand w 67108863) (fxshr w 26)))
-             ((st !i64-vec) (put st j (at m j))))
+             ((st !i64-vec) (put st j (fxand (at m j) 67108863))))
         (inv-load (put st (fx+ j 10) lj) m (fx+ j 1) a0 a1 a2 a3 a4))))
 
   ;; Constant-time inverse a^-1 mod M of a canonical a in [1, M) (standard domain, canonical result).
@@ -1197,7 +1208,7 @@
   ;; Negate the Y coordinate of a point.
   (def- pt-neg ((p P256Pt)) -> P256Pt
     (pt-let p x y z
-      (fe-let* (x y z) ((yn (fe-neg y))) (make-p256pt x yn z (p256pt-inf p)))))
+      (fe-let* (x y z) ((yn (fe-neg y))) (make-p256pt x yn z (pt-inf p)))))
 
   ;; True iff Jacobian points p and q with equal x also have equal y (y1 z2^3 = y2 z1^3).
   (def- jac-same-y ((p P256Pt) (q P256Pt)) -> bool
@@ -1211,23 +1222,23 @@
   ;; Resolve an incomplete addition result r of public p + q: Z3 = 0 means equal x, so double or return infinity.
   (def- add-fix ((p P256Pt) (q P256Pt) (r P256Pt)) -> P256Pt
     (cond
-      ((not (fe-eq (p256pt-z0 r) (p256pt-z1 r) (p256pt-z2 r) (p256pt-z3 r) (p256pt-z4 r) 0 0 0 0 0)) r)
+      ((not (fe-eq (at r 10) (at r 11) (at r 12) (at r 13) (at r 14) 0 0 0 0 0)) r)
       ((jac-same-y p q) (jac-dbl p))
       (t (jac-inf))))
 
   ;; Checked Jacobian addition p + q for public points, handling infinity, doubling and inverse inputs.
   (def- jac-add-chk ((p P256Pt) (q P256Pt)) -> P256Pt
     (cond
-      ((fx= (p256pt-inf p) -1) q)
-      ((fx= (p256pt-inf q) -1) p)
+      ((fx= (pt-inf p) -1) q)
+      ((fx= (pt-inf q) -1) p)
       (t (add-fix p q (jac-add-ct p q)))))
 
   ;; Checked mixed addition p + q for a public affine q (Z = 1), handling infinity, doubling and inverses.
   (def- jac-madd-chk ((p P256Pt) (q P256Pt)) -> P256Pt
-    (if (fx= (p256pt-inf p) -1)
+    (if (fx= (pt-inf p) -1)
       q
-      (add-fix p q (jac-madd-xy p (p256pt-x0 q) (p256pt-x1 q) (p256pt-x2 q) (p256pt-x3 q) (p256pt-x4 q)
-                                (p256pt-y0 q) (p256pt-y1 q) (p256pt-y2 q) (p256pt-y3 q) (p256pt-y4 q)))))
+      (add-fix p q (jac-madd-xy p (at q 0) (at q 1) (at q 2) (at q 3) (at q 4)
+                                (at q 5) (at q 6) (at q 7) (at q 8) (at q 9)))))
 
   ;; w bits of the 5-limb scalar in lv starting at bit pos (bits above 255 read as zero).
   (def- bits-at ((lv i64-vec) (pos i64) (w i64)) -> i64
@@ -1270,7 +1281,7 @@
   (def- vfy-loop ((qt (vec P256Pt)) (gt i64-vec) (wq i64-vec) (wg i64-vec) (i i64) (acc P256Pt)) -> P256Pt
     (if (fx< i 0)
       acc
-      (let* ((a1 (if (fx= (p256pt-inf acc) 0) (jac-dbl acc) acc))
+      (let* ((a1 (if (fx= (pt-inf acc) 0) (jac-dbl acc) acc))
              (dq (at wq i))
              (a2 (if (fx= dq 0) a1 (jac-add-chk a1 (q-entry qt dq))))
              (dg (at wg i))
@@ -1303,7 +1314,7 @@
 
   ;; True iff acc is finite and x(acc) mod N equals r (no field inversion).
   (def- x-matches ((acc P256Pt) (r-val int)) -> bool
-    (if (fx= (p256pt-inf acc) -1)
+    (if (fx= (pt-inf acc) -1)
       nil
       (pt-let acc x y z
         (fe-let* (x z) ((zz (fe-sqr z))) (x-matches-zz r-val x zz)))))
