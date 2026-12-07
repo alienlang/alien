@@ -1008,8 +1008,10 @@
          ;; AlienMVC for Mobile pure core & declarative view macro verification.
          (f25 (alien-regress r48 "AlienMVC for Mobile seams (exp.touch.mvc)" "test_touch_mvc"))
          ;; Differential hot-reload rollback, schema-reset, Valgrind & release symbol gate.
-         (f26 (diff-reload-suite r15)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 f26)))))))))))))))))))))))))))
+         (f26 (diff-reload-suite r15))
+         ;; R101: direct ARM64 AOT zero divisors trap AM_ERR_DIV_ZERO and out-of-range literal products stay checked.
+         (f27 (alien-regress r48 "R101 direct ARM64 AOT div-zero/fold parity" "test_r101_aot_arm64_arith_regress")))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 f27))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
