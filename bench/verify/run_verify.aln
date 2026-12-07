@@ -10,6 +10,8 @@
 (import exp.cli :as cli)
 (import exp.testkit :as tk)
 (import opt_law_obligations :as olo)
+(import rv_pins :as rvp)
+(import rv_w7_vectors :as rvw7)
 
 ;; ===========================================================================
 ;; Basic Character, String, List & Number Helpers
@@ -8031,7 +8033,10 @@
 ;; Headline obligations a domain proof file must keep declaring as public theorems, keyed by file name, so deleting or
 ;; renaming a planned obligation fails `--verify-acr-file` closed instead of silently shrinking the audited set.
 (def rv-required-theorems (label)
-  (if (equal label "AlienWebWave6Safety.lean") (rv-wave6-required-theorems) nil))
+  (cond
+    ((equal label "AlienWebWave6Safety.lean") (rv-wave6-required-theorems))
+    ((equal label "AlienWebWave7Safety.lean") (rvp/wave7-required-theorems))
+    (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
 (def rv-check-required-theorems (pub label)
@@ -8216,6 +8221,34 @@
     ((not (null (rv-crypto-module-entry (car names)))) t)
     (t (rv-crypto-any-import-p (cdr names)))))
 
+;; Verify Wave 7 prefix SHA-256 pin, toolchain version, syntax, and exact regenerated vector bytes (§7.1).
+(def rv-verify-wave7-integrity (raw root lean-bin) (!fs-ro !exec !try)
+  (let* ((pr (if (null root) (cons nil "cannot locate repository root") (rv-read-nonlink-file (sh/path-join root "bench/verify/web/AlienWebWave7Safety.pins"))))
+         (vr (if (null root) (cons nil "cannot locate repository root") (rv-read-nonlink-file (sh/path-join root "tests/web/w7_vectors.sexp"))))
+         (lr (sh/exec-cmd (list lean-bin "--version") ""))
+         (vl (if (fx= (at lr 0) 0) (list-head-or (s/split-lines (at lr 1)) "") "")))
+    (cond
+      ((not (car pr)) (cons 'err (cat "AlienWebWave7Safety.pins: " (cdr pr))))
+      ((not (car vr)) (cons 'err (cat "w7_vectors.sexp: " (cdr vr))))
+      (t (rvp/verify-wave7-all raw (cdr pr) (cdr vr) vl)))))
+
+;; `--gen-w7-vectors [--check]`: render or drift-check the marked W7 vector region in AlienWebWave7Safety.lean.
+(def rv-run-gen-w7-vectors (root check-only) (!io !fs !try)
+  (let* ((lp (sh/path-join root "bench/verify/web/AlienWebWave7Safety.lean"))
+         (lr (rv-read-nonlink-file lp))
+         (sr (rv-read-nonlink-file (sh/path-join root "tests/web/w7_vectors.sexp")))
+         (r (cond
+              ((not (car lr)) (cons 'err (cat lp ": " (cdr lr))))
+              ((not (car sr)) (cons 'err (cat "w7_vectors.sexp: " (cdr sr))))
+              (check-only (rvw7/check-w7-vectors-region (cdr lr) (cdr sr)))
+              (t (rvw7/splice-w7-vectors (cdr lr) (cdr sr))))))
+    (cond
+      ((not (eq (car r) 'ok)) (progn (print-err (cat "[FAIL] " (cdr r))) 1))
+      (check-only (progn (print (cat "[OK] AlienWebWave7Safety.lean W7 vectors up to date (" (str (cdr r)) " vectors)")) 0))
+      (t (let ((w (rv-try-write-file lp (cdr (cdr r)))))
+           (if (car w) (progn (print (cat "[OK] wrote " (str (car (cdr r))) " W7 vectors to " lp)) 0)
+             (progn (print-err (cat "[FAIL] write failed: " (cdr w))) 1)))))))
+
 ;; Verify one `bench/verify/acr` proof file for `make verify-acr`: the static gate with no `macro`, then write the
 ;; exact scanned bytes to a private 0700 temp snapshot (eliminating TOCTOU file swaps) and run
 ;; `lean -DwarningAsError=true` on that snapshot under a bounded timeout (`VERIFY_STEP_TIMEOUT`, default 300s).
@@ -8249,9 +8282,11 @@
                                        raw))
                          (expected-aud (if synth-p pub file-aud))
                          (snap-path (sh/path-join snap-dir "snapshot.lean"))
-                         (wr (rv-try-write-file snap-path snap-bytes))
-                         (prep (if (car wr) (rv-crypto-prepare root path raw snap-dir lean-bin) (cons 'ok nil))))
+                         (w7-chk (if (equal label "AlienWebWave7Safety.lean") (rv-verify-wave7-integrity raw root lean-bin) (cons 'ok nil)))
+                         (wr (if (eq (car w7-chk) 'ok) (rv-try-write-file snap-path snap-bytes) (cons nil "")))
+                         (prep (if (and (eq (car w7-chk) 'ok) (car wr)) (rv-crypto-prepare root path raw snap-dir lean-bin) (cons 'ok nil))))
                     (cond
+                      ((not (eq (car w7-chk) 'ok)) (progn (sh/rm-rf snap-dir) (print-err (cat "[REJECT] " label ": " (cdr w7-chk))) 1))
                       ((not (car wr))
                       (progn
                         (sh/rm-rf snap-dir)
@@ -8289,6 +8324,8 @@
                   (list "scan-lean-file" 'str nil nil "Statically scan one Lean 4 file with no axiom reports: the audit without coverage, and no macro")
                   (list "verify-acr-file" 'str nil nil "Verify one ACR proof file for make verify-acr: the static gate, then lean -DwarningAsError=true with exit 0 and no output but the file's own axiom reports")
                   (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
+                  (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
+                  (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors)")
                   (list "lean" 'str nil nil "Lean 4 binary for --verify-acr-file and the full run (default: the first lean sh/find-lean locates)")
                   (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
                   (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
@@ -8336,6 +8373,11 @@
             (rv-run-audit-lean-file audit-file nil))
            ((not (null scan-file))
             (rv-run-audit-lean-file scan-file t))
+           ((get opts "gen-w7-vectors")
+            (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
+              (if (null root)
+                (progn (print-err "ERROR: could not locate the Alien repository root") 1)
+                (rv-run-gen-w7-vectors root (get opts "check")))))
            ((get opts "crypto-extract")
             (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
               (if (null root)
