@@ -2730,6 +2730,8 @@ xrt_fmt_check_bench_files() ->
         "bench/prox_opt/run.aln",
         "bench/mini_alien.aln",
         "bench/workload_eval.aln",
+        "bench/survival/run.aln",
+        "bench/survival/alien_arm.aln",
         "bench/f64_bench_run.aln",
         "bench/hmac_bench_run.aln",
         "bench/run_bench.aln",
@@ -3004,6 +3006,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_git_test.aln",
         "tests/exp_git_scale_test.aln",
         "tests/exp_git_oracle_test.aln",
+        "tests/exp_survival_test.aln",
+        "tests/exp_survival_edge_test.aln",
+        "tests/exp_survival_review_test.aln",
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
         "tests/exp_sig_stats_test.aln",
@@ -3794,6 +3799,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-prox-opt-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prox_opt"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-survival-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["survival"]),
             EnvS,
             Wd,
             nil

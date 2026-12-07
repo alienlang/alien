@@ -2628,6 +2628,8 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/prox_opt/run.aln",
         "bench/mini_alien.aln",
         "bench/workload_eval.aln",
+        "bench/survival/run.aln",
+        "bench/survival/alien_arm.aln",
         "bench/f64_bench_run.aln",
         "bench/hmac_bench_run.aln",
         "bench/run_bench.aln",
@@ -2903,6 +2905,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_git_test.aln",
         "tests/exp_git_scale_test.aln",
         "tests/exp_git_oracle_test.aln",
+        "tests/exp_survival_test.aln",
+        "tests/exp_survival_edge_test.aln",
+        "tests/exp_survival_review_test.aln",
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
         "tests/exp_sig_stats_test.aln",
@@ -3217,6 +3222,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
         xrt_cmd_job("exp-prox-opt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prox_opt"]), env_s, wd, None),
+        xrt_cmd_job("exp-survival-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["survival"]), env_s, wd, None),
         xrt_cmd_job("exp-stats-trees-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["stats", "trees"]), env_s, wd, None),
         xrt_cmd_job("exp-sig-stats-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sig_stats"]), env_s, wd, None),
         xrt_cmd_job("exp-graph-analytics-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["graph_comm"]), env_s, wd, None),

@@ -1732,6 +1732,7 @@
 (def- xrt-fmt-check-bench-files ()
   (list "bench/prox_opt/alien_arm.aln" "bench/prox_opt/run.aln"
         "bench/mini_alien.aln" "bench/workload_eval.aln"
+                         "bench/survival/run.aln" "bench/survival/alien_arm.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
                          "bench/run_bench.aln"
                          "bench/verify/verif_targets.aln"
@@ -1853,6 +1854,7 @@
                         "tests/exp_image_test.aln" "tests/exp_png_test.aln" "tests/exp_jpeg_test.aln" "tests/exp_image_scale_test.aln"
                         "tests/exp_sqlite_test.aln" "tests/exp_sqlite_scale_test.aln" "tests/exp_sqlite_oracle_test.aln"
                         "tests/exp_git_test.aln" "tests/exp_git_scale_test.aln" "tests/exp_git_oracle_test.aln"
+                        "tests/exp_survival_test.aln" "tests/exp_survival_edge_test.aln" "tests/exp_survival_review_test.aln"
                         "tests/exp_stats_test.aln" "tests/exp_stats_numeric_review_test.aln"
                         "tests/exp_sig_stats_test.aln" "tests/exp_sig_stats_edge_test.aln" "tests/exp_sig_stats_review_test.aln" "tests/exp_trees_test.aln"
                         "tests/exp_cheb_test.aln" "tests/exp_cheb_edge_test.aln" "tests/exp_cheb_review_test.aln"
@@ -2117,6 +2119,8 @@
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
   (list
     (xrt-cmd-job "exp-prox-opt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prox_opt")) env-s wd nil)
+    (xrt-cmd-job "exp-survival-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "survival")) env-s wd nil)
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
     (xrt-cmd-job "exp-sig-stats-test" ""
