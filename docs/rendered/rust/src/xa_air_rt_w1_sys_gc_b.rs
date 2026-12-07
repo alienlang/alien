@@ -7731,6 +7731,45 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_16() -> Val {
                     ]
                 ]
             ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_sys_wall_seconds",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 1],
+            vec![
+                sym("let"),
+                vec![vec![sym("ts"), sym("ptr"), vec![sym("alloca"), 16]]],
+                vec![sym("store"), sym("i64"), sym("ts"), 0, 0],
+                vec![sym("store"), sym("i64"), sym("ts"), 8, 0],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("rc"),
+                            sym("i64"),
+                            vec![sym("sys"), sym("clock_gettime"), 0, vec![sym("ptr->i64"), sym("ts")]]
+                        ]
+                    ],
+                    vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("ret"), vec![sym("fix-word"), -8]]],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("sec"), sym("i64"), vec![sym("load"), sym("i64"), sym("ts"), 0]]],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym(">="), sym("sec"), 0],
+                                vec![sym("=="), vec![sym("sar"), vec![sym("shl"), sym("sec"), 3], 3], sym("sec")]
+                            ],
+                            vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("sec"), 3]]]
+                        ],
+                        vec![sym("ret"), vec![sym("fix-word"), -8]]
+                    ]
+                ]
+            ]
         ]
     ]
 }

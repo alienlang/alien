@@ -4072,6 +4072,38 @@ def xa_air_rt_core_vec_io_part_4():
         ],
         [
             sym("routine"),
+            "rt_b_sys_wall_seconds",
+            None,
+            sym("->"),
+            [sym("val")],
+            [
+                sym("let"),
+                [[sym("ts"), sym("ptr"), [sym("alloca"), 16]]],
+                [sym("store"), sym("i64"), sym("ts"), 0, 0],
+                [sym("store"), sym("i64"), sym("ts"), 8, 0],
+                [
+                    sym("let"),
+                    [[sym("rc"), sym("i64"), [sym("sys"), sym("clock_gettime"), 0, [sym("ptr->i64"), sym("ts")]]]],
+                    [sym("if"), [sym("<"), sym("rc"), 0], [sym("ret"), [sym("fix-word"), -8]]],
+                    [
+                        sym("let"),
+                        [[sym("sec"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 0]]],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym(">="), sym("sec"), 0],
+                                [sym("=="), [sym("sar"), [sym("shl"), sym("sec"), 3], 3], sym("sec")]
+                            ],
+                            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("sec"), 3]]]
+                        ],
+                        [sym("ret"), [sym("fix-word"), -8]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_prof_write_u64",
             [[sym("fd"), sym("i64")], [sym("v"), sym("i64")]],
             sym("->"),

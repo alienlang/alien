@@ -4293,7 +4293,9 @@ def xa_acr_rt_expected_sigs_w9b():
         ["rt_acr_vdso_lookup", ["i64", "i64"], ["i64"]],
         ["rt_acr_vdso_init", None, None],
         ["rt_acr_now_ns", None, ["i64"]],
-        ["rt_acr_sys_time_ns", None, ["val"]]
+        ["rt_acr_sys_time_ns", None, ["val"]],
+        ["rt_acr_wall_sec", None, ["i64"]],
+        ["rt_acr_sys_wall_seconds", None, ["val"]]
     ]
 
 # Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.

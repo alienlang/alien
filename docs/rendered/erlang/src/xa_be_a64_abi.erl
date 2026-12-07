@@ -572,15 +572,18 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 end
             end
         end;
-        21 -> case ((RtName =:= "rt_b_number_to_string") orelse
-            (RtName =:= "rt_b_string_to_number") orelse
-            (RtName =:= "rt_b_string_to_symbol") orelse
-            (RtName =:= "rt_b_symbol_to_string") orelse
-            (RtName =:= "rt_b_u8_vec_from_list")) of
-            true -> 1;
-            false -> case (RtName =:= "rt_b_bytes_write_file") of
-                true -> 3;
-                false -> -1
+        21 -> case (RtName =:= "rt_b_sys_wall_seconds") of
+            true -> 0;
+            false -> case ((RtName =:= "rt_b_number_to_string") orelse
+                (RtName =:= "rt_b_string_to_number") orelse
+                (RtName =:= "rt_b_string_to_symbol") orelse
+                (RtName =:= "rt_b_symbol_to_string") orelse
+                (RtName =:= "rt_b_u8_vec_from_list")) of
+                true -> 1;
+                false -> case (RtName =:= "rt_b_bytes_write_file") of
+                    true -> 3;
+                    false -> -1
+                end
             end
         end;
         22 -> case ((RtName =:= "rt_b_f32_vec_from_list") orelse

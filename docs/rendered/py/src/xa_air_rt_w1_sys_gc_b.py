@@ -6901,6 +6901,39 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_16():
                     ]
                 ]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_sys_wall_seconds",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("call-void"), "rt_w1s_chk_cap", 1],
+            [
+                sym("let"),
+                [[sym("ts"), sym("ptr"), [sym("alloca"), 16]]],
+                [sym("store"), sym("i64"), sym("ts"), 0, 0],
+                [sym("store"), sym("i64"), sym("ts"), 8, 0],
+                [
+                    sym("let"),
+                    [[sym("rc"), sym("i64"), [sym("sys"), sym("clock_gettime"), 0, [sym("ptr->i64"), sym("ts")]]]],
+                    [sym("if"), [sym("<"), sym("rc"), 0], [sym("ret"), [sym("fix-word"), -8]]],
+                    [
+                        sym("let"),
+                        [[sym("sec"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 0]]],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym(">="), sym("sec"), 0],
+                                [sym("=="), [sym("sar"), [sym("shl"), sym("sec"), 3], 3], sym("sec")]
+                            ],
+                            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("sec"), 3]]]
+                        ],
+                        [sym("ret"), [sym("fix-word"), -8]]
+                    ]
+                ]
+            ]
         ]
     ]
 

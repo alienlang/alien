@@ -255,7 +255,7 @@
                  ("sys_stat" 1) ("sys_lstat" 1) ("sys_readlink" 1) ("sys_getcwd" 0)
                  ("append_file" 2)
                  ("sys_mkdir" 1) ("sys_rename" 2) ("sys_unlink" 1)
-                 ("sys_time_ns" 0) ("sys_readdir" 1) ("sys_exec" 2)
+                 ("sys_time_ns" 0) ("sys_wall_seconds" 0) ("sys_readdir" 1) ("sys_exec" 2)
                  ("proc_spawn" 1) ("proc_write" 2) ("proc_read_line" 1) ("proc_wait" 1)
                  ("bytes_u32_at" 2)
                  ("bytes_u64_at" 2) ("mmap_file" 1) ("f64_vec_axpy" 3)

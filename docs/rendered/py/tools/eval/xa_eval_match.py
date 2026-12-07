@@ -2155,6 +2155,8 @@ xae_def_b_cap(xae_b_sys_unlink, "sys-unlink", _bangfs, sys_unlink, str)
 
 xae_def_b_cap(xae_b_sys_time_ns, "sys-time-ns", _bangio, sys_time_ns)
 
+xae_def_b_cap(xae_b_sys_wall_seconds, "sys-wall-seconds", _bangio, sys_wall_seconds)
+
 xae_def_b_cap(xae_b_sys_readdir, "sys-readdir", _bangfs_ro, sys_readdir, str)
 
 # Builtin handler for sys-exec delegating stdin and argv validation to the host runtime so every error message

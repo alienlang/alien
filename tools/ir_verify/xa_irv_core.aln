@@ -905,7 +905,7 @@
       ;; I/O / OS / Crypto / Actor helpers proven XMM-clean
       "rt_b_read_file" "rt_b_read_line" "rt_b_write_file" "rt_b_write_stdout" "rt_b_append_file" "rt_b_write_elf_raw" "rt_b_mmap_file"
       "rt_b_sys_argv" "rt_b_cli_args" "rt_b_sys_mkdir" "rt_b_sys_readdir" "rt_b_sys_rename"
-      "rt_b_sys_stat" "rt_b_sys_lstat" "rt_b_sys_readlink" "rt_b_sys_getcwd" "rt_b_sys_time_ns" "rt_b_sys_unlink"
+      "rt_b_sys_stat" "rt_b_sys_lstat" "rt_b_sys_readlink" "rt_b_sys_getcwd" "rt_b_sys_time_ns" "rt_b_sys_wall_seconds" "rt_b_sys_unlink"
       "rt_b_self" "rt_b_send" "rt_b_make_pid" "rt_b_monitor"
       "rt_b_node_listen"
       "rt_b_unix_accept" "rt_b_unix_close" "rt_b_unix_connect" "rt_b_unix_listen"

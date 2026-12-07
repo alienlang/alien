@@ -1285,7 +1285,7 @@
 
   ;; Validate and select a PSK identity from ClientHello; nil for full handshake, (cons idx ticket) on match, idx<0 on bad binder.
   (def- tls-server-try-psk ((cfg TLSServerCfg) (hrr-pfx str) (ch str) (cipher i64) (alpn str))
-                           -> (? (pair i64 TLSServerTicket)) !fs-ro
+                           -> (? (pair i64 TLSServerTicket)) !io
     (let ((tkey (tlsservercfg-ticket-key cfg)))
       (if (equal tkey "") nil
         (let ((info (tls-ch-psk-info ch)))

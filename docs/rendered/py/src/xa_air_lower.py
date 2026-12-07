@@ -3007,6 +3007,8 @@ def xa_air_l_rt_builtin_hi(hn):
         return [0, 0, "rt_b_sys_argv", "io"]
     elif al_equal(hn, "sys-time-ns"):
         return [0, 0, "rt_b_sys_time_ns", "io"]
+    elif al_equal(hn, "sys-wall-seconds"):
+        return [0, 0, "rt_b_sys_wall_seconds", "io"]
     elif al_equal(hn, "sys-random-bytes"):
         return [1, 1, "rt_b_sys_random_bytes", "fs-ro"]
     elif al_equal(hn, "sys-fd-read-ptr"):

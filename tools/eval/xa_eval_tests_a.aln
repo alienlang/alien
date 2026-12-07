@@ -621,6 +621,7 @@
          (code (cat
                  "(let* ((av (sys-argv))
                          (t0 (sys-time-ns))
+                         (w0 (sys-wall-seconds))
                          (mk (sys-mkdir \"" dir "\"))
                          (st-d (sys-stat \"" dir "\"))
                          (wf (write-file \"" f1 "\" \"hello-sys\"))
@@ -633,7 +634,8 @@
                          (ex (sys-exec '(\"/bin/cat\") \"pipe-ok\"))
                          (ul (sys-unlink \"" f2 "\"))
                          (st-gone (sys-stat \"" f2 "\"))
-                         (t1 (sys-time-ns)))
+                         (t1 (sys-time-ns))
+                         (w1 (funcall sys-wall-seconds)))
                     (list
                       (and (pairp av) (stringp (car av)))
                       mk
@@ -649,9 +651,10 @@
                       ex
                       ul
                       st-gone
-                      (>= t1 t0)))"))
+                      (>= t1 t0)
+                      (and (> w0 1700000000) (>= w1 w0) (<= (- w1 w0) 60))))"))
          (ok (xae-check-eval "sys-main" code
-               (list t t t t 9 nil t t nil 9 t (list 0 "pipe-ok" "") t nil t))))
+               (list t t t t 9 nil t t nil 9 t (list 0 "pipe-ok" "") t nil t t))))
     (sys-unlink f1)
     (sys-unlink f2)
     (sys-exec (list "/bin/rmdir" dir) "")

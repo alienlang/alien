@@ -2300,11 +2300,12 @@ def xat_run_phase5(cfg, td):
         )
     )
 
-# Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-exec`, `bytes-u32/u64-at`).
+# Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-wall-seconds`, `sys-exec`, `bytes-u32/u64-at`).
 # !caps: (!io !fs !exec)
 def xat_verify_os_builtins(td):
     av = sys_argv()
     t1 = sys_time_ns()
+    w1 = sys_wall_seconds()
     sub = xat_path_join(td, "os_sub")
     f1 = xat_path_join(sub, "f1.txt")
     f2 = xat_path_join(sub, "f2.txt")
@@ -2337,6 +2338,7 @@ def xat_verify_os_builtins(td):
                 return "Phase6 sys-unlink post-stat failed"
             else:
                 t2 = sys_time_ns()
+                w2 = sys_wall_seconds()
                 ex_ok = sys_exec(["cat"], "pipe-ok-42")
                 ex_fl = sys_exec(["false"], "")
                 raw = bytes_concat([bytes_u32(305419896), bytes_u64(1147797409030816545), bytes_u64(18446744073709551615)])
@@ -2345,6 +2347,8 @@ def xat_verify_os_builtins(td):
                 u64b = bytes_u64_at(raw, 12)
                 if (not (numberp(t1) and (t1 > 0) and (t2 >= t1))):
                     return "Phase6 sys-time-ns non-monotonic"
+                elif (not (numberp(w1) and (w1 > 1700000000) and (w2 >= w1) and ((w2 - w1) <= 60))):
+                    return "Phase6 sys-wall-seconds invalid"
                 elif (not (al_num_eq(head(ex_ok), 0) and
                     al_equal(head(tail(ex_ok)), "pipe-ok-42") and
                     al_equal(nth(2, ex_ok), ""))):
@@ -2636,7 +2640,7 @@ def xat_verify_cli_bin(cli_bin, comp, td):
         src = xat_put_file(
             td,
             "cli_demo.aln",
-            "(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n"
+            ("(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n" + "(def wall-clo () -> i64 (!io !dyn) (let* ((f sys-wall-seconds) (w (funcall f))) (if (fx> w 1700000000) 1 0)))\n")
         )
         ok1, out1, err1 = xat_exec_check(
     [cli_bin, "--native-compiler", comp, "--file", src, "--run", "sq-sum", "--args", "(100 0)"],
@@ -2646,7 +2650,15 @@ def xat_verify_cli_bin(cli_bin, comp, td):
         if ((ok1 is None) or (not al_equal(xat_last_nonempty_line(out1), "338350"))):
             return (("Phase6 cli ELF mismatch: " + out1), "cli:FAIL")
         else:
-            return (None, "cli:PASS")
+            ok2, out2, err2 = xat_exec_check(
+    [cli_bin, "--native-compiler", comp, "--file", src, "--run", "wall-clo"],
+    "",
+    "Phase6 cli wall-clo ELF"
+)
+            if ((ok2 is None) or (not al_equal(xat_last_nonempty_line(out2), "1"))):
+                return (("Phase6 cli wall-clo mismatch: " + out2), "cli:FAIL")
+            else:
+                return (None, "cli:PASS")
 
 # Phase 6: verify Pass-6 OS/binary builtins, `alien-eval`, `alien-link` (+ cross-module), and `alien` CLI integration.
 # !caps: (!io !fs !exec)

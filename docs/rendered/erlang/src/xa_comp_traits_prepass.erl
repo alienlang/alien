@@ -2591,7 +2591,7 @@ xa_op_required_cap(Hname0) ->
                         end
                     end
                 end;
-                115 -> case ((Nm =:= "sys-argv") orelse (Nm =:= "sys-time-ns")) of
+                115 -> case ((Nm =:= "sys-argv") orelse (Nm =:= "sys-time-ns") orelse (Nm =:= "sys-wall-seconds")) of
                     true -> "io";
                     false -> case (Nm =:= "sys-fd-read-bytes") of
                         true -> "io+fs-ro";

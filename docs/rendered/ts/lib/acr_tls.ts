@@ -2292,7 +2292,7 @@ export namespace acr_tls {
 
   /** Validate and select a PSK identity from ClientHello; nil for full handshake, (cons idx ticket) on match, idx<0 on bad binder. */
   // local
-  /** @caps !fs-ro @ensures al_truthy(pair(i64, tlsserverticket)) */
+  /** @caps !io @ensures al_truthy(pair(i64, tlsserverticket)) */
   function tlsServerTryPsk(cfg: TLSServerCfg, hrrPfx: string, ch: string, cipher: bigint, alpn: string): P {
     const tkey = tlsservercfgTicketKey(cfg);
     if (al_equal(tkey, "")) {

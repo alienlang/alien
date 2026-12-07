@@ -1945,6 +1945,7 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "sys-stat",
         "sys-time-ns",
         "sys-unlink",
+        "sys-wall-seconds",
         "u8-vec-copy-str",
         "u8-vec-find",
         "u8-vec-from-list",

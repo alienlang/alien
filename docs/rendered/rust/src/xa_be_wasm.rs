@@ -856,6 +856,33 @@ pub fn xa_be_wasm_rt_override_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_b_sys_wall_seconds",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 1],
+            vec![
+                sym("let"),
+                vec![vec![sym("ns"), sym("i64"), vec![sym("call"), "rt_wasm_clock_ns", 0]]],
+                vec![sym("if"), vec![sym("<"), sym("ns"), 0], vec![sym("ret"), vec![sym("fix-word"), -8]]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("sec"), sym("i64"), vec![sym("sdiv"), sym("ns"), 1000000000]]],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym(">="), sym("sec"), 0],
+                            vec![sym("=="), vec![sym("sar"), vec![sym("shl"), sym("sec"), 3], 3], sym("sec")]
+                        ],
+                        vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("sec"), 3]]]
+                    ],
+                    vec![sym("ret"), vec![sym("fix-word"), -8]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_print_backtrace",
             None,
             sym("->"),

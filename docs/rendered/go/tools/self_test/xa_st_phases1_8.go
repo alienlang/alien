@@ -3066,11 +3066,12 @@ func xatRunPhase5(cfg any, td any) any {
 	)
 }
 
-// Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-exec`, `bytes-u32/u64-at`).
+// Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-wall-seconds`, `sys-exec`, `bytes-u32/u64-at`).
 // !caps: (!io !fs !exec)
 func xatVerifyOsBuiltins(td any) any {
 	av := sysArgv()
 	t1 := sysTimeNs()
+	w1 := sysWallSeconds()
 	sub := xatPathJoin(td, "os_sub")
 	f1 := xatPathJoin(sub, "f1.txt")
 	f2 := xatPathJoin(sub, "f2.txt")
@@ -3100,6 +3101,7 @@ func xatVerifyOsBuiltins(td any) any {
 				return "Phase6 sys-unlink post-stat failed"
 			} else {
 				t2 := sysTimeNs()
+				w2 := sysWallSeconds()
 				exOk := sysExec([]any{"cat"}, "pipe-ok-42")
 				exFl := sysExec([]any{"false"}, "")
 				raw := bytesConcat(
@@ -3114,6 +3116,8 @@ func xatVerifyOsBuiltins(td any) any {
 				u64b := bytesU64At(raw, 12)
 				if (!(numberp(t1) && (t1 > 0) && (t2 >= t1))) {
 					return "Phase6 sys-time-ns non-monotonic"
+				} else if (!(numberp(w1) && (w1 > 1700000000) && (w2 >= w1) && ((w2 - w1) <= 60))) {
+					return "Phase6 sys-wall-seconds invalid"
 				} else if (!((alHead(exOk) == 0) &&
 					alEqual(alHead(alTail(exOk)), "pipe-ok-42") &&
 					alEqual(nth(2, exOk), ""))) {
@@ -3523,7 +3527,7 @@ func xatVerifyCliBin(cliBin any, comp any, td any) (any, any) {
 		src := xatPutFile(
 			td,
 			"cli_demo.aln",
-			"(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n",
+			alCat("(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n", "(def wall-clo () -> i64 (!io !dyn) (let* ((f sys-wall-seconds) (w (funcall f))) (if (fx> w 1700000000) 1 0)))\n"),
 		)
 		ok1, out1, _ := xatExecCheck(
 	[]any{cliBin, "--native-compiler", comp, "--file", src, "--run", "sq-sum", "--args", "(100 0)"},
@@ -3533,7 +3537,16 @@ func xatVerifyCliBin(cliBin any, comp any, td any) (any, any) {
 		if ((ok1 == nil) || (!(alEqual(xatLastNonemptyLine(out1), "338350")))) {
 			return alCat("Phase6 cli ELF mismatch: ", out1), "cli:FAIL"
 		} else {
-			return nil, "cli:PASS"
+			ok2, out2, _ := xatExecCheck(
+	[]any{cliBin, "--native-compiler", comp, "--file", src, "--run", "wall-clo"},
+	"",
+	"Phase6 cli wall-clo ELF",
+)
+			if ((ok2 == nil) || (!(alEqual(xatLastNonemptyLine(out2), "1")))) {
+				return alCat("Phase6 cli wall-clo mismatch: ", out2), "cli:FAIL"
+			} else {
+				return nil, "cli:PASS"
+			}
 		}
 	}
 }

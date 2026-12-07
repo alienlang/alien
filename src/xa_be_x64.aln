@@ -437,7 +437,7 @@
                 (equal rt-name "rt_b_sys_fd_read_exact_ptr") (equal rt-name "rt_b_sys_fd_write_ptr")) 3)
            ((equal rt-name "rt_b_sys_fd_write_bytes") 4)
            ((or (equal rt-name "rt_b_sys_argv") (equal rt-name "rt_b_sys_time_ns")
-                (equal rt-name "rt_b_sys_getcwd") (equal rt-name "rt_b_self")) 0)
+                (equal rt-name "rt_b_sys_wall_seconds") (equal rt-name "rt_b_sys_getcwd") (equal rt-name "rt_b_self")) 0)
            (t -1)))
     (117 (cond
            ((or (equal rt-name "rt_b_unix_listen") (equal rt-name "rt_b_unix_accept")

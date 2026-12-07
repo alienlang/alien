@@ -26,7 +26,8 @@ xav_pol_acr_public() ->
         ["rt_acr_udp_recv_gro" | 3],
         ["rt_acr_unix_read_line" | 1],
         ["rt_acr_recv_deadline" | 1],
-        ["rt_acr_sys_time_ns" | 0]
+        ["rt_acr_sys_time_ns" | 0],
+        ["rt_acr_sys_wall_seconds" | 0]
     ].
 
 %% Cover the former wildcard families as well as other internal ACR namespaces.
