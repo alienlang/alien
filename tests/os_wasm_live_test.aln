@@ -3,7 +3,8 @@
 ;;; Compiles `examples/alien_os/os_wasm_live.aln` via `build/alien --target wasm32-web -O2`, preflights `node`
 ;;; (printing `[SKIP]` if absent), and verifies tamper resistance, section 10.2 ABI, all 7 multi-domain flows,
 ;;; `alien_wasm_reset()` survival, crash reclaim of held/staged frames plus the 64-line audit ring under forced GC,
-;;; and 60,000+ forced GC collections under `alien_wasm_gc_stress`.
+;;; host-buffer boundary probes that must neither trap nor commit, and 60,000+ forced GC collections under
+;;; `alien_wasm_gc_stress`.
 
 (import sh :as sh)
 
@@ -361,6 +362,71 @@
     "  return gcs;\n"
     "}\n"))
 
+;; JS test section 2c: host-buffer boundary violations never trap or commit, exactly-once replay survives
+;; alien_wasm_reset at every point, and hostile request bodies are refused before commit.
+(def- js-part-boundary () -> str
+  (cat
+    "async function testBoundaryAndRecovery() {\n"
+    "  const k = await makeInst();\n"
+    "  const e = k.e, size = () => e.memory.buffer.byteLength;\n"
+    "  const boot = JSON.parse(k.kBoot(50, 0, JSON.stringify(makeCustomManifest())).text);\n"
+    "  assert.strictEqual(boot.ok, true);\n"
+    "  const ps = boot.principals;\n"
+    "  const req1 = JSON.stringify({ req_id: 1, principal: ps.studio, op: 'yield', args: [5] });\n"
+    "  assert.strictEqual(k.kExecRaw(req1), 1);\n"
+    "  const resp1 = k.kRead(1).text;\n"
+    "  const m = k.writeMem(req1), out = e.alien_wasm_alloc(4096);\n"
+    "  // Out-of-bounds, wrapped (i32 >= 2 GiB), null and negative host buffers never trap, never succeed, never commit.\n"
+    "  const probes = [\n"
+    "    ['exec past end', () => e.os_k_exec(size() - 4, 100n)],\n"
+    "    ['exec wrapped ptr', () => e.os_k_exec(-16, 64n)],\n"
+    "    ['exec null ptr', () => e.os_k_exec(0, 10n)],\n"
+    "    ['exec negative len', () => e.os_k_exec(m.p, -5n)],\n"
+    "    ['exec oversized len', () => e.os_k_exec(m.p, 1n << 40n)],\n"
+    "    ['read past end', () => e.os_k_read(1n, size() - 8, 4096n)],\n"
+    "    ['read wrapped ptr', () => e.os_k_read(1n, -16, 4096n)],\n"
+    "    ['read null out', () => e.os_k_read(1n, 0, 4096n)],\n"
+    "    ['read negative cap', () => e.os_k_read(1n, out, -1n)],\n"
+    "    ['endpoint past end', () => e.os_k_exec_ep(size() - 2, 8n, m.p, BigInt(m.n))],\n"
+    "    ['endpoint too long', () => e.os_k_exec_ep(m.p, 65n, m.p, BigInt(m.n))],\n"
+    "    ['boot manifest past end', () => e.os_k_boot(51n, 0n, size() - 4, 100n, out, 4096n)],\n"
+    "    ['boot output past end', () => e.os_k_boot(50n, 0n, 0, 0n, size() - 4, 4096n)],\n"
+    "  ];\n"
+    "  for (const [label, f] of probes) {\n"
+    "    let rc;\n"
+    "    try { rc = Number(f()); } catch (err) { assert.fail(label + ' trapped: ' + err.message); }\n"
+    "    assert(rc <= 0, label + ' must fail, rc=' + rc);\n"
+    "  }\n"
+    "  // rc 0 is also a valid req_id, so a host confirms nothing was committed under id 0.\n"
+    "  assert.strictEqual(k.kRead(0).rc, -2, 'boundary failures committed nothing');\n"
+    "  assert.strictEqual(k.kRead(1).text, resp1, 'earlier response intact');\n"
+    "  // Exactly-once survives alien_wasm_reset at every point: replay returns the id without re-running yield.\n"
+    "  e.alien_wasm_reset();\n"
+    "  assert.strictEqual(k.kExecRaw(req1), 1, 'identical replay after reset');\n"
+    "  const req2 = JSON.stringify({ req_id: 2, principal: ps.studio, op: 'clock_ns', args: [] });\n"
+    "  e.alien_wasm_reset();\n"
+    "  assert.strictEqual(k.kExecRaw(req2), 2);\n"
+    "  e.alien_wasm_reset();\n"
+    "  assert.strictEqual(JSON.parse(k.kRead(2).text).output, 6000000, 'yield ran once across resets and boundary failures');\n"
+    "  // Hostile request bodies are refused before commit: bad UTF-8, deep nesting, oversized ids, duplicate keys.\n"
+    "  const bad = TE.encode(JSON.stringify({ req_id: 3, principal: ps.studio, op: 'yield', args: [1] }));\n"
+    "  bad[bad.length - 3] = 0xff;\n"
+    "  const bp = e.alien_wasm_alloc(bad.length);\n"
+    "  new Uint8Array(e.memory.buffer, bp, bad.length).set(bad);\n"
+    "  assert.strictEqual(Number(e.os_k_exec(bp, BigInt(bad.length))), -1, 'invalid UTF-8 request refused');\n"
+    "  e.alien_wasm_free(bp, bad.length);\n"
+    "  assert.strictEqual(k.kExecRaw('{\"req_id\":3,\"principal\":' + '['.repeat(100000) + ']'.repeat(100000) + '}'), -1, 'deep nesting refused');\n"
+    "  const bigId = '{\"req_id\":99999999999999999999999,\"principal\":' + JSON.stringify(ps.studio) + ',\"op\":\"yield\",\"args\":[1]}';\n"
+    "  assert.strictEqual(k.kExecRaw(bigId), -1, 'oversized req_id refused');\n"
+    "  assert.strictEqual(k.kExecRaw('{\"req_id\":3,\"req_id\":3,\"principal\":1,\"op\":\"yield\",\"args\":[1]}'), -1, 'duplicate keys refused');\n"
+    "  const req3 = JSON.stringify({ req_id: 3, principal: ps.studio, op: 'clock_ns', args: [] });\n"
+    "  assert.strictEqual(k.kExecRaw(req3), 3, 'next id still accepted after hostile bodies');\n"
+    "  assert.strictEqual(JSON.parse(k.kRead(3).text).output, 6000000, 'hostile bodies never advanced the clock');\n"
+    "  k.freeMem(m);\n"
+    "  e.alien_wasm_free(out, 4096);\n"
+    "  return probes.length;\n"
+    "}\n"))
+
 ;; JS test section 3: flow 7 (60,000+ forced GC collections under alien_wasm_gc_stress + alien_wasm_reset survival).
 (def- js-part-gc-stress () -> str
   (cat
@@ -427,9 +493,11 @@
     "  await testBootAndTamper();\n"
     "  await testAllMultiDomainFlows();\n"
     "  const reclaimGcs = await testCrashReclaimAndAuditRing();\n"
+    "  const nProbes = await testBoundaryAndRecovery();\n"
     "  const { gcCount, iter } = await testGcStressAndReset();\n"
     "  console.log('[PASS] AlienOS live stateful wasm32-web E2E passed (wasm=' + rawBytes.length\n"
     "    + ' B, 0 imports, no os_step_json, 7 flows + crash-reclaim/audit-ring (' + reclaimGcs + ' forced GCs)'\n"
+    "    + ' + ' + nProbes + ' host-buffer boundary probes, reset-safe exactly-once replay, hostile bodies refused'\n"
     "    + ' + alien_wasm_reset + ' + iter + ' iters / ' + gcCount + ' forced GCs)');\n"
     "})().catch(err => { console.error(err); process.exit(1); });\n"))
 
@@ -500,7 +568,8 @@
              (sh/rm-rf work) 0))
           (t
            (let* ((js-path (cat work "/test_live_e2e.js"))
-                  (js-src (cat (js-part-harness) (js-part-boot-tamper) (js-part-flows) (js-part-reclaim-audit) (js-part-gc-stress)))
+                  (js-src (cat (js-part-harness) (js-part-boot-tamper) (js-part-flows) (js-part-reclaim-audit)
+                              (js-part-boundary) (js-part-gc-stress)))
                   (_ (write-file js-path js-src))
                   (nr (sh/exec-cmd (list node-bin js-path wasm-out) "")))
              (print (at nr 1))
