@@ -55,7 +55,7 @@
               (fx= (len x) (fx* n d)) (bounded? x))))))
 
   ;; Accumulates squared Euclidean distance in a fixed lane order.
-  (def- dist2 ((x f64-vec) (i i64) (j i64) (k i64) (s f64)) -> f64
+  (def- dist2 ((x &f64-vec) (i i64) (j i64) (k i64) (s f64)) -> f64
     (if (fx= k 0) s
       (let ((v (f64- (f64-vec-ref x i) (f64-vec-ref x j))))
         (dist2 x (fx+ i 1) (fx+ j 1) (fx- k 1) (f64+ s (f64* v v))))))
@@ -272,69 +272,111 @@
       (centroid x n d (fx+ j 1) (f64-vec-set out j (f64/ (col-mean x d j 0.0) (f64 n))))))
 
   ;; Forms centered packed coordinates with the same row layout.
-  (def- subtract-mean ((x f64-vec) (mu f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+  (def- subtract-mean ((x f64-vec) (mu f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
     (if (fx= i (len x)) out
       (subtract-mean x mu (fx+ i 1) (f64-vec-set out i
         (f64- (f64-vec-ref x i) (f64-vec-ref mu (fxmod i (len mu))))))))
 
+  ;; Reads one pair's squared distance; the planar form writes out dist2's two-lane sum (0 + u^2 = u^2 exactly).
+  (defmacro pair-q (x a b d)
+    `(if (fx= ,d 2)
+       (let ((u# (f64- (f64-vec-ref ,x ,a) (f64-vec-ref ,x ,b)))
+             (v# (f64- (f64-vec-ref ,x (fx+ ,a 1)) (f64-vec-ref ,x (fx+ ,b 1)))))
+         (f64+ (f64* u# u#) (f64* v# v#)))
+       (dist2 ,x ,a ,b ,d 0.0)))
+
   ;; Accumulates the fitted norm and the inner product with the target distances.
-  (def- stress-scale ((x f64-vec) (target f64-vec) (n i64) (d i64) (i i64) (j i64)
+  (def- stress-scale ((x &f64-vec) (target f64-vec) (n i64) (d i64) (i i64) (j i64)
                       (fit f64) (cross f64)) -> f64
     (cond ((fx= i n) (if (f64> fit 0.0) (f64/ cross fit) 0.0))
           ((fx= j n) (stress-scale x target n d (fx+ i 1) (fx+ i 2) fit cross))
-          (t (let ((q (dist2 x (fx* i d) (fx* j d) d 0.0)))
+          (t (let* ((a (fx* i d)) (b (fx* j d)) (q (pair-q x a b d)))
                (stress-scale x target n d i (fx+ j 1) (f64+ fit q)
                  (f64+ cross (f64* (f64sqrt q) (f64-vec-ref target (fx+ (fx* i n) j)))))))))
 
-  ;; Measures raw stress directly and independently measures the fitted-distance denominator.
-  (def- stresses ((x f64-vec) (target f64-vec) (n i64) (d i64) (i i64) (j i64)
-                  (raw f64) (fit f64)) -> (pair f64 f64)
-    (cond ((fx= i n) (cons raw fit))
-          ((fx= j n) (stresses x target n d (fx+ i 1) (fx+ i 2) raw fit))
-          (t (let* ((q (dist2 x (fx* i d) (fx* j d) d 0.0))
-                    (e (f64- (f64sqrt q) (f64-vec-ref target (fx+ (fx* i n) j)))))
-               (stresses x target n d i (fx+ j 1) (f64+ raw (f64* e e)) (f64+ fit q))))))
+  ;; Measures raw stress directly and independently measures the fitted-distance denominator, keeping every pair
+  ;; distance for the next majorization; the two lanes after the pairs return the raw stress and the denominator.
+  (def- stresses ((x &f64-vec) (target f64-vec) (n i64) (d i64) (i i64) (j i64) (k i64)
+                  (raw f64) (fit f64) (out !f64-vec)) -> !f64-vec
+    (cond ((fx= i n) (f64-vec-set (f64-vec-set out k raw) (fx+ k 1) fit))
+          ((fx= j n) (stresses x target n d (fx+ i 1) (fx+ i 2) k raw fit out))
+          (t (let* ((a (fx* i d)) (b (fx* j d)) (q (pair-q x a b d)) (r (f64sqrt q))
+                    (e (f64- r (f64-vec-ref target (fx+ (fx* i n) j)))))
+               (stresses x target n d i (fx+ j 1) (fx+ k 1) (f64+ raw (f64* e e)) (f64+ fit q)
+                  (f64-vec-set out k r))))))
 
-  ;; Adds delta_ij * (x_i - x_j) / distance_ij to the Guttman numerator for row i.
-  (def- guttman-add ((x f64-vec) (p i64) (q i64) (end i64) (dist f64) (target f64) (out !f64-vec)) -> !f64-vec
+  ;; Adds one pair's majorizer quotients to both rows; row j gets the negated term, as x_j - x_i = -(x_i - x_j).
+  (def- guttman-sym ((x &f64-vec) (p i64) (q i64) (end i64) (r f64) (v f64) (out !f64-vec)) -> !f64-vec
     (if (fx= p end) out
-      (let* ((diff (f64- (f64-vec-ref x p) (f64-vec-ref x q)))
-             (v (f64+ (f64-vec-ref out p) (f64* target (f64/ diff dist)))))
-        (guttman-add x (fx+ p 1) (fx+ q 1) end dist target (f64-vec-set out p v)))))
+      (let* ((t1 (f64* v (f64/ (f64- (f64-vec-ref x p) (f64-vec-ref x q)) r)))
+             (a (f64+ (f64-vec-ref out p) t1)) (b (f64- (f64-vec-ref out q) t1)))
+        (guttman-sym x (fx+ p 1) (fx+ q 1) end r v (f64-vec-set (f64-vec-set out p a) q b)))))
 
-  ;; Applies the metric majorizer, treating zero fitted distances as zero subgradients.
-  (def- guttman ((x f64-vec) (target f64-vec) (n i64) (d i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx= i n) (f64-vec-scale out (f64/ 1.0 (f64 n))))
-          ((fx= j n) (guttman x target n d (fx+ i 1) 0 out))
-          (t (let* ((p (fx* i d)) (q (fx* j d)) (dist (f64sqrt (dist2 x p q d 0.0)))
-                    (v (f64-vec-ref target (fx+ (fx* i n) j))))
-               (guttman x target n d i (fx+ j 1)
-                 (if (or (f64= dist 0.0) (f64= v 0.0)) out
-                   (guttman-add x p q (fx+ p d) dist v out)))))))
+  ;; Applies the metric majorizer by unordered pairs from the cached distances, treating zero fitted distances as
+  ;; zero subgradients; every lane still receives its terms in sample order.
+  (def- guttman ((x &f64-vec) (target f64-vec) (dist &f64-vec) (n i64) (d i64) (i i64) (j i64) (k i64) (out !f64-vec))
+    -> !f64-vec
+    (cond ((fx= i n) out)
+          ((fx= j n) (guttman x target dist n d (fx+ i 1) (fx+ i 2) k out))
+          (t (let ((r (f64-vec-ref dist k)) (v (f64-vec-ref target (fx+ (fx* i n) j))))
+               (guttman x target dist n d i (fx+ j 1) (fx+ k 1)
+                 (if (or (f64= r 0.0) (f64= v 0.0)) out
+                    (guttman-sym x (fx* i d) (fx* j d) (fx+ (fx* i d) d) r v out)))))))
+
+  ;; Planar guttman: row i's lanes stay in registers until its last pair; columns get one update per pair.
+  (def- guttman2 ((x &f64-vec) (target f64-vec) (dist &f64-vec) (n i64) (i i64) (j i64) (k i64) (xa f64) (ya f64)
+                  (gx f64) (gy f64) (out !f64-vec)) -> !f64-vec
+    (if (fx< j n)
+      (let ((r (f64-vec-ref dist k)) (v (f64-vec-ref target (fx+ (fx* i n) j))))
+        (if (or (f64= r 0.0) (f64= v 0.0)) (guttman2 x target dist n i (fx+ j 1) (fx+ k 1) xa ya gx gy out)
+          (let* ((b (fx* 2 j)) (c (fx+ b 1)) (u (f64* v (f64/ (f64- xa (f64-vec-ref x b)) r)))
+                 (w (f64* v (f64/ (f64- ya (f64-vec-ref x c)) r)))
+                 (ox (f64- (f64-vec-ref out b) u)) (oy (f64- (f64-vec-ref out c) w))
+                 ((o !f64-vec) (f64-vec-set (f64-vec-set out b ox) c oy)))
+            (guttman2 x target dist n i (fx+ j 1) (fx+ k 1) xa ya (f64+ gx u) (f64+ gy w) o))))
+      (let* ((a (fx* 2 i)) ((o !f64-vec) (f64-vec-set (f64-vec-set out a gx) (fx+ a 1) gy)) (m (fx+ i 1)) (e (fx* 2 m)))
+        (if (fx< (fx+ m 1) n)
+          (let ((hx (f64-vec-ref o e)) (hy (f64-vec-ref o (fx+ e 1))))
+            (guttman2 x target dist n m (fx+ m 1) k (f64-vec-ref x e) (f64-vec-ref x (fx+ e 1)) hx hy o))
+          o))))
+
+  ;; Scales every lane in place with the same rounded products as f64-vec-scale.
+  (def- scale-lanes ((s f64) (p i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= p (len out)) out (let ((v (f64* (f64-vec-ref out p) s))) (scale-lanes s (fx+ p 1) (f64-vec-set out p v)))))
+
+  ;; Clears a reused accumulation buffer.
+  (def- zero-fill ((p i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= p (len out)) out (zero-fill (fx+ p 1) (f64-vec-set out p 0.0))))
+
+  ;; Forms the Guttman transform B(x) x / n into a cleared buffer.
+  (def- majorize ((x &f64-vec) (target f64-vec) (dist &f64-vec) (n i64) (d i64) (out !f64-vec)) -> !f64-vec
+    (let (((g !f64-vec) (if (fx= d 2) (guttman2 x target dist n 0 1 0 (f64-vec-ref x 0) (f64-vec-ref x 1) 0.0 0.0 out)
+                          (guttman x target dist n d 0 1 0 out))))
+      (scale-lanes (f64/ 1.0 (f64 n)) 0 g)))
 
   ;; Carries the normalized target through the fixed-count majorization iterations.
   (struct SmacofWork (target f64-vec) (n i64) (d i64) (scale f64))
 
-  ;; Optimizes global scale, making a better raw fit also a better Kruskal Stress-1 fit.
-  (def- optimal-scale ((w SmacofWork) (x f64-vec)) -> f64-vec
-    (f64-vec-scale x (stress-scale x (smacofwork-target w) (smacofwork-n w) (smacofwork-d w) 0 1 0.0 0.0)))
-
-  ;; Records both stress definitions. The rounding guard declines any candidate that increases either.
-  (def- smacof-loop ((w SmacofWork) (x f64-vec) (i i64) (raw f64) (norm f64)
+  ;; Records both stress definitions. The rounding guard declines any candidate that increases either. dc holds the
+  ;; pair distances of x; yb and dn are scratch for a candidate and its distances, swapped in when it is accepted.
+  (def- smacof-loop ((w SmacofWork) (x !f64-vec) (dc !f64-vec) (yb !f64-vec) (dn !f64-vec) (i i64) (raw f64) (norm f64)
                      (rh !f64-vec) (nh !f64-vec)) -> (r/Result (vec f64-vec) str)
     (let* ((scale (smacofwork-scale w))
            ((rr !f64-vec) (f64-vec-set rh i (f64* scale (f64* scale raw))))
            ((nn !f64-vec) (f64-vec-set nh i norm))
            (j (fx+ i 1)))
       (if (fx= j (len rr)) (r/Ok (vec (f64-vec-scale x scale) rr nn))
-        (let* ((target (smacofwork-target w)) (n (smacofwork-n w)) (d (smacofwork-d w))
-               (y (optimal-scale w (guttman x target n d 0 0 (f64-vec-make (len x) 0.0))))
-               (st (stresses y target n d 0 1 0.0 0.0)))
-          (if (f64> (cdr st) 0.0)
-            (let ((v (f64sqrt (f64/ (car st) (cdr st)))))
-              (if (and (num/finite? v) (not (f64> v norm)) (not (f64> (car st) raw)))
-                (smacof-loop w y j (car st) v rr nn) (smacof-loop w x j raw norm rr nn)))
-            (smacof-loop w x j raw norm rr nn))))))
+        (let* ((target (smacofwork-target w)) (n (smacofwork-n w)) (d (smacofwork-d w)) (np (fx/ (fx* n (fx- n 1)) 2))
+               ((z !f64-vec) (majorize x target dc n d (zero-fill 0 yb)))
+               (s (stress-scale z target n d 0 1 0.0 0.0))
+               ((y !f64-vec) (scale-lanes s 0 z))
+               ((ds !f64-vec) (stresses y target n d 0 1 0 0.0 0.0 dn))
+               (sr (f64-vec-ref ds np)) (sf (f64-vec-ref ds (fx+ np 1))))
+          (if (f64> sf 0.0)
+            (let ((v (f64sqrt (f64/ sr sf))))
+              (if (and (num/finite? v) (not (f64> v norm)) (not (f64> sr raw)))
+                (smacof-loop w y ds x dc j sr v rr nn) (smacof-loop w x dc y ds j raw norm rr nn)))
+            (smacof-loop w x dc y ds j raw norm rr nn))))))
 
   ;; Initializes a centered embedding and reports the no-information target case explicitly.
   (def- smacof-start ((target f64-vec) (seed f64-vec) (n i64) (d i64) (count i64))
@@ -345,11 +387,16 @@
             (t (let* ((w (make-smacofwork (divided target s 0 (f64-vec-make (len target) 0.0)) n d s))
                       (sx (divided seed a 0 (f64-vec-make (len seed) 0.0)))
                       (mu (centroid sx n d 0 (f64-vec-make d 0.0)))
-                      (x (optimal-scale w (subtract-mean sx mu 0 (f64-vec-make (len seed) 0.0))))
-                      (st (stresses x (smacofwork-target w) n d 0 1 0.0 0.0))
-                      (v (f64sqrt (f64/ (car st) (cdr st)))))
-                 (if (and (f64> (cdr st) 0.0) (num/finite? v))
-                   (smacof-loop w x 0 (car st) v (f64-vec-make count 0.0) (f64-vec-make count 0.0))
+                      ((x0 !f64-vec) (subtract-mean sx mu 0 (f64-vec-make (len seed) 0.0)))
+                      (sc (stress-scale x0 (smacofwork-target w) n d 0 1 0.0 0.0))
+                      ((x !f64-vec) (scale-lanes sc 0 x0))
+                      (np (fx/ (fx* n (fx- n 1)) 2))
+                      ((dc !f64-vec) (stresses x (smacofwork-target w) n d 0 1 0 0.0 0.0 (f64-vec-make (fx+ np 2) 0.0)))
+                      (sr (f64-vec-ref dc np)) (sf (f64-vec-ref dc (fx+ np 1)))
+                      (v (f64sqrt (f64/ sr sf))))
+                 (if (and (f64> sf 0.0) (num/finite? v))
+                   (smacof-loop w x dc (f64-vec-make (len seed) 0.0) (f64-vec-make (fx+ np 2) 0.0) 0 sr v
+                     (f64-vec-make count 0.0) (f64-vec-make count 0.0))
                    (r/Err "manifold: collapsed SMACOF initialization")))))))
 
   ;; Returns #(embedding raw-stress kruskal-stress-1); histories include the scaled initial state.
