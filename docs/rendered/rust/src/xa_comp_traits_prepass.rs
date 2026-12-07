@@ -2095,6 +2095,7 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-write-zigzag") ||
                     (nm == "ffi-write-zigzag-from") ||
                     (nm == "ffi-write-zigzag-array") ||
+                    (nm == "ffi-write-i64-dec") ||
                     (nm == "ffi-read-f64-vec") ||
                     (nm == "ffi-read-f64-vec-into!") ||
                     (nm == "ffi-write-f64-vec") ||
