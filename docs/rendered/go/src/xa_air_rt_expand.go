@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,33 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -418,10 +445,79 @@ func xaAirRtSElimIns(ins any, outs any, fs any) any {
 	}
 }
 
-// Forgets atom x but keeps every fact it implied between other atoms (Fourier-Motzkin elimination).
-func xaAirRtSElim(fs any, x any) any {
+// True when string s[i..end-1] consists of one or more ASCII digits.
+func xaAirRtSDigitsP(s any, i any, end any) any {
+	if (i >= end) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xaAirRtSDigitsP(s, alWrap((i + 1)), end)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when atom a is a derived `xa-s-sar-<k>-<len-nm>` atom for slice length atom `len-nm`.
+func xaAirRtSSarOfLenP(a any, lenNm any) any {
+	slen := (1 + alLen(lenNm))
+	alen := alLen(a)
+	return alAnd(
+		(alen > (9 + slen)),
+		func() any {
+			return alAnd(
+				alEqual(alSub(a, 0, 9), "xa-s-sar-"),
+				func() any {
+					return alAnd(
+						alEqual(alSub(a, (alen - slen), alen), alCat("-", lenNm)),
+						func() any {
+							return xaAirRtSDigitsP(a, 9, (alen - slen))
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
+func xaAirRtSSarAtomsFor(atoms any, lenNm any, acc any) any {
+	if (atoms == nil) {
+		return acc
+	} else {
+		a := alHead(atoms)
+		return xaAirRtSSarAtomsFor(
+			alTail(atoms),
+			lenNm,
+			func() any { if alTruthy(xaAirRtSSarOfLenP(a, lenNm)) { return alCons(a, acc) }; return acc }(),
+		)
+	}
+}
+
+// Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination).
+func xaAirRtSElimOne(fs any, x any) any {
 	sp := xaAirRtSSplit(fs, x, nil, nil, nil)
 	return xaAirRtSElimIns(nth(0, sp), nth(1, sp), nth(2, sp))
+}
+
+// Eliminates each atom in xs using single-atom Fourier-Motzkin elimination.
+func xaAirRtSElimOnes(fs any, xs any) any {
+	if (xs == nil) {
+		return fs
+	} else {
+		return xaAirRtSElimOnes(xaAirRtSElimOne(fs, alHead(xs)), alTail(xs))
+	}
+}
+
+// Forgets atom x (and any derived `xa-s-sar-*-<x>` atoms when x is a slice length), keeping implied facts.
+func xaAirRtSElim(fs any, x any) any {
+	fs1 := xaAirRtSElimOne(fs, x)
+	if ((alLen(x) >= 9) && alEqual(alSub(x, 0, 9), "xa-s-len-")) {
+		return xaAirRtSElimOnes(fs1, xaAirRtSSarAtomsFor(xaAirRtSAtoms(fs1, nil), x, nil))
+	} else {
+		return fs1
+	}
 }
 
 // Eliminates every atom named in xs.
@@ -582,6 +678,8 @@ func xaAirRtSAssigned(stk any, acc any) any {
 func xaAirRtSRoomP(fs any, p any, k any) any {
 	if (alEqual(p, xaAirRtSZero()) || (k == 0)) {
 		return true
+	} else if ((alLen(p) >= 9) && alEqual(alSub(p, 0, 9), "xa-s-sar-") && alTruthy(xaAirRtSSmallP(k))) {
+		return true
 	} else if (k > 0) {
 		return xaAirRtSRoomKeys(
 			xaAirRtSAtoms(fs, nil),
@@ -685,7 +783,15 @@ func xaAirRtSValueSyms(stk any, acc any) any {
 		} else if (alTruthy(xaAirRtSFormP(x, 3)) &&
 			alTruthy(xaAirRtInListP(
 				alHead(x),
-				[]any{alSym("+"), alSym("-"), alSym("*"), alSym("bit-and"), alSym("shr")},
+				[]any{
+					alSym("+"),
+					alSym("-"),
+					alSym("*"),
+					alSym("bit-and"),
+					alSym("shr"),
+					alSym("shl"),
+					alSym("sar"),
+				},
 			))) {
 			return xaAirRtSValueSyms(alCons(nth(1, x), alCons(nth(2, x), alTail(stk))), acc)
 		} else if (alTruthy(xaAirRtSFormP(x, 4)) && alEq(alHead(x), alSym("if"))) {
@@ -852,7 +958,7 @@ func xaAirRtSRelMap(syms any, m any) any {
 	}
 }
 
-// Returns true if fact atom a may carry facts: zero, slice lengths, and relevant locals (all, if no set is known).
+// Returns true if fact atom a may carry facts: zero, slice lengths, sar-scaled lengths, and relevant locals.
 func xaAirRtSRelP(a any, env any) any {
 	rel := xaSbGetVal("xa-s-rel", env)
 	return alOr(
@@ -864,7 +970,12 @@ func xaAirRtSRelP(a any, env any) any {
 					return alOr(
 						((alLen(a) >= 9) && alEqual(alSub(a, 0, 9), "xa-s-len-")),
 						func() any {
-							return xaSbHasP(a, rel)
+							return alOr(
+								((alLen(a) >= 9) && alEqual(alSub(a, 0, 9), "xa-s-sar-")),
+								func() any {
+									return xaSbHasP(a, rel)
+								},
+							)
 						},
 					)
 				},
@@ -929,7 +1040,12 @@ func xaAirRtSSmallLitEnv(x any, env any) any {
 	}
 }
 
-// Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal/struct const.
+// Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`.
+func xaAirRtSSarAtom(k any, lenNm any) any {
+	return alCat("xa-s-sar-", alCat(alStr(k), alCat("-", lenNm)))
+}
+
+// Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const.
 func xaAirRtSLinAtom(x any, env any) any {
 	k := xaAirRtSSmallLitEnv(x, env)
 	if (!(k == nil)) {
@@ -945,6 +1061,18 @@ func xaAirRtSLinAtom(x any, env any) any {
 		e := func() any { if (nth(1, x) == nil) { return nil }; return xaSbGet(alStr(nth(1, x)), env) }()
 		if ((!(e == nil)) && pairp(alTail(e))) {
 			return alCons(alStr(nth(1, alTail(e))), 0)
+		} else {
+			return nil
+		}
+	} else if (alTruthy(xaAirRtSFormP(x, 3)) &&
+		alEq(alHead(x), alSym("sar")) &&
+		alTruthy(xaAirRtSFormP(nth(1, x), 2)) &&
+		alEq(alHead(nth(1, x)), alSym("len")) &&
+		symbolp(nth(1, nth(1, x)))) {
+		sh := xaAirRtSSmallLitEnv(nth(2, x), env)
+		e := func() any { if (nth(1, nth(1, x)) == nil) { return nil }; return xaSbGet(alStr(nth(1, nth(1, x))), env) }()
+		if ((!(sh == nil)) && (sh >= 1) && (sh <= 30) && (!(e == nil)) && pairp(alTail(e))) {
+			return alCons(xaAirRtSSarAtom(sh, alStr(nth(1, alTail(e)))), 0)
 		} else {
 			return nil
 		}
@@ -1272,7 +1400,165 @@ func xaAirRtSUnsignedUpper(e any, env any, fs any) any {
 	return xaAirRtSUpperLoop([]any{[]any{alSym("expr"), e}}, nil, env, fs)
 }
 
-// Facts after local x takes the value of e: use linear relations first, then nonnegative intervals.
+// Returns exponent k (1..30) when c == 2^k, or nil otherwise.
+func xaAirRtSPow2Shift(c any) any {
+	if (numberp(c) && (!f64p(c)) && (c >= 2) && (c <= 1073741824)) {
+		k := xaAirOptU64Pow2Exp(c)
+		if ((k >= 1) && (k <= 30)) {
+			return k
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
+func xaAirRtSScaleExpr(e any, env any) any {
+	if (!(alTruthy(xaAirRtSFormP(e, 3)))) {
+		return nil
+	} else {
+		op := alHead(e)
+		if alEq(op, alSym("shl")) {
+			k := xaAirRtSSmallLitEnv(nth(2, e), env)
+			if ((!(k == nil)) && (k >= 1) && (k <= 30)) {
+				return alCons(nth(1, e), k)
+			} else {
+				return nil
+			}
+		} else if alEq(op, alSym("*")) {
+			kr := xaAirRtSPow2Shift(xaAirRtSSmallLitEnv(nth(2, e), env))
+			kl := xaAirRtSPow2Shift(xaAirRtSSmallLitEnv(nth(1, e), env))
+			if (!(kr == nil)) {
+				return alCons(nth(1, e), kr)
+			} else if (!(kl == nil)) {
+				return alCons(nth(2, e), kl)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
+// Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
+func xaAirRtSSarMargin(fs any, lb any, sarAtom any, k any) any {
+	if (!(alTruthy(xaAirRtSNonnegP(fs, lb)))) {
+		return nil
+	} else {
+		ub := xaAirRtSBound(fs, alHead(lb), sarAtom)
+		if (ub == nil) {
+			return nil
+		} else {
+			d := (ub + alTail(lb))
+			if (d >= 0) {
+				return nil
+			} else {
+				c := (0 - d)
+				stride := xaAirOptPow2Val(k, 1)
+				m := (c * stride)
+				if alTruthy(xaAirRtSSmallP(m)) {
+					return m
+				} else {
+					return stride
+				}
+			}
+		}
+	}
+}
+
+// Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs.
+func xaAirRtSSarBoundsLoop(atoms any, pfx any, plen any, fs any, lb any, k any, acc any) any {
+	if (atoms == nil) {
+		return acc
+	} else {
+		a := alHead(atoms)
+		if ((alLen(a) > plen) && alEqual(alSub(a, 0, plen), pfx)) {
+			m := xaAirRtSSarMargin(fs, lb, a, k)
+			return xaAirRtSSarBoundsLoop(
+				alTail(atoms),
+				pfx,
+				plen,
+				fs,
+				lb,
+				k,
+				func() any { if (m == nil) { return acc }; return alCons(alCons(alSub(a, plen, alLen(a)), m), acc) }(),
+			)
+		} else {
+			return xaAirRtSSarBoundsLoop(alTail(atoms), pfx, plen, fs, lb, k, acc)
+		}
+	}
+}
+
+// Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs.
+func xaAirRtSSarAddBounds(fs any, x any, bs any) any {
+	if (bs == nil) {
+		return fs
+	} else {
+		lenNm := alHead(alHead(bs))
+		m := alTail(alHead(bs))
+		fs1 := xaAirRtSFactAdd(fs, xaAirRtSZero(), x, 0)
+		fs2 := xaAirRtSFactAdd(fs1, x, lenNm, (0 - m))
+		fs3 := xaAirRtSFactAdd(fs2, xaAirRtSZero(), lenNm, (0 - m))
+		return xaAirRtSSarAddBounds(fs3, x, alTail(bs))
+	}
+}
+
+// Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index.
+func xaAirRtSSarBounds(fs any, e any, env any) any {
+	sc := xaAirRtSScaleExpr(e, env)
+	if (sc == nil) {
+		return nil
+	} else {
+		lb := xaAirRtSLin(alHead(sc), env, fs)
+		k := alTail(sc)
+		pfx := alCat("xa-s-sar-", alCat(alStr(k), "-"))
+		if alTruthy(xaAirRtSNonnegP(fs, lb)) {
+			return xaAirRtSSarBoundsLoop(xaAirRtSAtoms(fs, nil), pfx, alLen(pfx), fs, lb, k, nil)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound.
+func xaAirRtSDispSafeP(ks any, cur any, maxDisp any) any {
+	if (ks == nil) {
+		return true
+	} else {
+		s := (cur + alHead(ks))
+		if ((s >= 0) && (s <= maxDisp)) {
+			return xaAirRtSDispSafeP(alTail(ks), s, maxDisp)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts.
+func xaAirRtSScaledInboundsP(idx any, n any, w any, env any, fs any) any {
+	pk := xaAirRtSLinPeel(idx, env, nil)
+	sc := xaAirRtSScaleExpr(alHead(pk), env)
+	if (sc == nil) {
+		return nil
+	} else {
+		lb := xaAirRtSLin(alHead(sc), env, fs)
+		k := alTail(sc)
+		sarAtom := xaAirRtSSarAtom(k, n)
+		margin := func() any { if (lb == nil) { return nil }; return xaAirRtSSarMargin(fs, lb, sarAtom, k) }()
+		return alAnd(
+			(!(margin == nil)),
+			func() any {
+				return alAnd((margin >= w), func() any { return xaAirRtSDispSafeP(alTail(pk), 0, (margin - w)) })
+			},
+		)
+	}
+}
+
+// Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
 func xaAirRtSAssign(fs any, x any, e any, env any) any {
 	if (!(alTruthy(xaAirRtSRelP(x, env)))) {
 		return xaAirRtSElim(fs, x)
@@ -1280,7 +1566,8 @@ func xaAirRtSAssign(fs any, x any, e any, env any) any {
 		return xaAirRtSAssignIf(fs, x, e, env)
 	} else {
 		l := xaAirRtSRelLin(e, env, fs)
-		next := xaAirRtSAssignLin(fs, x, l)
+		sbs := func() any { if (l == nil) { return xaAirRtSSarBounds(fs, e, env) }; return nil }()
+		next := xaAirRtSSarAddBounds(xaAirRtSAssignLin(fs, x, l), x, sbs)
 		hi := func() any { if (l == nil) { return xaAirRtSUnsignedUpper(e, env, fs) }; return nil }()
 		if (hi == nil) {
 			return next
@@ -1313,7 +1600,7 @@ func xaAirRtSCheckMode(idx any, sl any, w any, env any, fs any) any {
 			return xaAirRtSProve(fs, alHead(l), n, (0 - (alTail(l) + w)))
 		},
 	)
-	if (alTruthy(lo) && alTruthy(hi)) {
+	if ((alTruthy(lo) && alTruthy(hi)) || alTruthy(xaAirRtSScaledInboundsP(idx, n, w, env, fs))) {
 		return alSym("none")
 	} else if alTruthy(hi) {
 		return alSym("neg")

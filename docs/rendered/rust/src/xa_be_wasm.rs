@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 220 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 242 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1399,6 +1399,75 @@ pub fn xa_be_wasm_across_all(blks: Val, infos: Val, livein: Val, i: Val, n: Val,
     }
 }
 
+/// Count how many safepoints each val name crosses across the `across` map.
+pub fn xa_be_wasm_across_counts(keys: Val, across: Val, m: Val) -> Val {
+    if keys.is_none() {
+        m
+    } else {
+        xa_be_wasm_across_counts(tail(keys), across, xa_be_wasm_kconst_count(across.get(head(keys)), m))
+    }
+}
+
+/// Count how many distinct val names map to each shadow slot index in `slots`.
+pub fn xa_be_wasm_slot_mult(ks: Val, slots: Val, m: Val) -> Val {
+    if ks.is_none() {
+        m
+    } else {
+        let sl = slots.get(head(ks));
+        let c = {
+            let v = m.get(sl);
+            if v.is_none() {
+                0
+            } else {
+                v
+            }
+        };
+        xa_be_wasm_slot_mult(tail(ks), slots, map_put(m, sl, al_wrap((c + 1))))
+    }
+}
+
+/// Choose val names kept directly in exclusive shadow slots (zero spills, zero reloads, zero local):
+/// restricted to slots with multiplicity 1 and profitable whenever 3 * uses <= 7 * safepoints crossed.
+pub fn xa_be_wasm_slot_res_loop(names: Val, slots: Val, mult: Val, acnt: Val, uses: Val, m: Val) -> Val {
+    if names.is_none() {
+        m
+    } else {
+        let nm = head(names);
+        let sl = slots.get(nm);
+        let s = {
+            let v = acnt.get(nm);
+            if v.is_none() {
+                0
+            } else {
+                v
+            }
+        };
+        let u = {
+            let v = uses.get(nm);
+            if v.is_none() {
+                0
+            } else {
+                v
+            }
+        };
+        xa_be_wasm_slot_res_loop(tail(names), slots, mult, acnt, uses, if ((mult.get(sl) == 1) && (s >= 1) && (al_wrap((3 * u)) <= al_wrap((7 * s)))) {
+            map_put(m, nm, sl)
+        } else {
+            m
+        })
+    }
+}
+
+/// Build the exclusive slot-resident map (val-name -> shadow slot index) for a function's `slots` and `across` sets.
+pub fn xa_be_wasm_slot_res_map(slots: Val, across: Val, uses: Val) -> Val {
+    let ks = map_keys(slots);
+    if ks.is_none() {
+        HashMap::new()
+    } else {
+        xa_be_wasm_slot_res_loop(ks, slots, xa_be_wasm_slot_mult(ks, slots, HashMap::new()), xa_be_wasm_across_counts(map_keys(across), across, HashMap::new()), uses, HashMap::new())
+    }
+}
+
 /// Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
 pub fn xa_be_wasm_assign_slots(keys: Val, across: Val, m: Val, k: Val) -> Val {
     if keys.is_none() {
@@ -1975,48 +2044,103 @@ pub fn xa_be_wasm_fidx(nm: Val, mc: Val) -> Val {
     }
 }
 
+/// Hot-offset 64-bit load helper specs (single i64 base arg -> i64) for common Alien object/struct offsets.
+pub fn xa_be_wasm_ld64_specs() -> Val {
+    vec![
+        vec!["__wasm_ld64", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_o", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_ld64_m5", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_3", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_6", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_7", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_8", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_11", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_14", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_15", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_16", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_19", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_24", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld64_27", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld8", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld8_o", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_st8", vec!["i64", "i64"], None, vec![126, 126], None],
+        vec!["__wasm_st8_o", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None]
+    ]
+}
+
+/// Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
+pub fn xa_be_wasm_compact_specs() -> Val {
+    xa_append_fast(
+        xa_be_wasm_ld64_specs(),
+        vec![
+            vec!["__wasm_st64", vec!["i64", "i64"], None, vec![126, 126], None],
+            vec!["__wasm_st64_o", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
+            vec!["__wasm_st64_8", vec!["i64", "i64"], None, vec![126, 126], None],
+            vec!["__wasm_st64_16", vec!["i64", "i64"], None, vec![126, 126], None],
+            vec!["__wasm_st64_24", vec!["i64", "i64"], None, vec![126, 126], None],
+            vec!["__wasm_st64_32", vec!["i64", "i64"], None, vec![126, 126], None],
+            vec!["__wasm_chk1", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+            vec!["__wasm_chk2", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+            vec!["__wasm_chk4", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+            vec!["__wasm_chk8", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+            vec!["__wasm_chk16", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+            vec!["__wasm_pro", vec!["i32", "i32", "i32"], vec!["i32"], vec![127, 127, 127], vec![127]],
+            vec!["__wasm_pro_ng", vec!["i32", "i32", "i32"], vec!["i32"], vec![127, 127, 127], vec![127]],
+            vec!["__wasm_pro0", None, None, None, None],
+            vec!["__wasm_pro0_ng", None, None, None, None],
+            vec!["__wasm_epi", None, None, None, None],
+            vec!["__wasm_epi1", None, None, None, None],
+            vec!["__wasm_try_alloc", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+            vec!["__wasm_alloc_hdr", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]]
+        ]
+    )
+}
+
 /// Hand-written wasm stub specs: (name air-param-types air-rets wasm-params wasm-results).
 pub fn xa_be_wasm_stub_specs() -> Val {
-    vec![
-        vec!["rt_gc_entry", None, None, None, None],
-        vec!["rt_call_clo", vec!["val", "i64", "ptr"], vec!["val"], vec![126, 126, 126], vec![126]],
-        vec!["rt_call_clo_vec", vec!["val", "val"], vec!["val"], vec![126, 126], vec![126]],
-        vec!["rt_sha256_blocks_shani", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-        vec!["rt_crc32c_hw", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
-        vec!["rt_wasm_memory_size", None, vec!["i64"], None, vec![126]],
-        vec!["rt_wasm_memory_grow", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["rt_wasm_host_write", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
-        vec!["rt_wasm_host_read", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
-        vec!["rt_wasm_host_exit", vec!["i64"], None, vec![126], None],
-        vec!["rt_wasm_clock_ns", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["rt_sb_longjmp", vec!["i64"], None, vec![126], None],
+    xa_append_fast(
+        xa_be_wasm_compact_specs(),
         vec![
-            "rt_jit_invoke_tramp",
-            vec!["i64", "i64", "i64", "i64", "i64", "i64", "i64"],
-            vec!["val"],
-            vec![126, 126, 126, 126, 126, 126, 126],
-            vec![126]
-        ],
-        vec![
-            "rt_clone_thread",
-            vec!["i64", "i64", "i64", "i64"],
-            vec!["i64"],
-            vec![126, 126, 126, 126],
-            vec![126]
-        ],
-        vec!["rt_lib_run_init_on_tc", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["rt_wasm_oob_trap", None, None, None, None],
-        vec!["rt_wasm_stack_trap", None, None, None, None],
-        vec!["rt_wasm_reset_state", None, None, None, None],
-        vec![
-            "rt_wasm_restore_state",
-            vec!["i64", "i64", "i64", "i64", "i64", "i64"],
-            None,
-            vec![126, 126, 126, 126, 126, 126],
-            None
-        ],
-        vec!["rt_wasm_host_return", None, None, None, None]
-    ]
+            vec!["rt_gc_entry", None, None, None, None],
+            vec!["rt_call_clo", vec!["val", "i64", "ptr"], vec!["val"], vec![126, 126, 126], vec![126]],
+            vec!["rt_call_clo_vec", vec!["val", "val"], vec!["val"], vec![126, 126], vec![126]],
+            vec!["rt_sha256_blocks_shani", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
+            vec!["rt_crc32c_hw", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
+            vec!["rt_wasm_memory_size", None, vec!["i64"], None, vec![126]],
+            vec!["rt_wasm_memory_grow", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+            vec!["rt_wasm_host_write", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
+            vec!["rt_wasm_host_read", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
+            vec!["rt_wasm_host_exit", vec!["i64"], None, vec![126], None],
+            vec!["rt_wasm_clock_ns", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+            vec!["rt_sb_longjmp", vec!["i64"], None, vec![126], None],
+            vec![
+                "rt_jit_invoke_tramp",
+                vec!["i64", "i64", "i64", "i64", "i64", "i64", "i64"],
+                vec!["val"],
+                vec![126, 126, 126, 126, 126, 126, 126],
+                vec![126]
+            ],
+            vec![
+                "rt_clone_thread",
+                vec!["i64", "i64", "i64", "i64"],
+                vec!["i64"],
+                vec![126, 126, 126, 126],
+                vec![126]
+            ],
+            vec!["rt_lib_run_init_on_tc", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+            vec!["rt_wasm_oob_trap", None, None, None, None],
+            vec!["rt_wasm_stack_trap", None, None, None, None],
+            vec!["rt_wasm_reset_state", None, None, None, None],
+            vec![
+                "rt_wasm_restore_state",
+                vec!["i64", "i64", "i64", "i64", "i64", "i64"],
+                None,
+                vec![126, 126, 126, 126, 126, 126],
+                None
+            ],
+            vec!["rt_wasm_host_return", None, None, None, None]
+        ]
+    )
 }
 
 /// Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
@@ -2046,7 +2170,7 @@ pub fn xa_be_wasm_call_vector_body(mc: Val) -> Val {
     let argc = fx.get("ti2");
     vec![
         xa_be_wasm_gen_locals(),
-        xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(1), i64(7), op(131), i64(5), op(82), trap_if("rt_err_not_vec", mc), lget(1), i64(5), op(125), xa_be_wasm_chk_addr(16, fx, mc), ltee(vec_2), mem(41, 3, 0), i64(248), op(131), i64(104), op(82), trap_if("rt_err_not_vec", mc), lget(vec_2), mem(41, 3, 8), ltee(fx.get("tb")), i64(1030), op(86), trap_if("rt_prim_oob", mc), lget(fx.get("tb")), op(167), lset(argc), lget(vec_2), op(173), i64(4080), op(125), lget(fx.get("tb")), i64(3), op(134), op(124), gget(xa_be_wasm_g_memlim()), op(86), xa_be_wasm_oob_br(), xa_be_wasm_pro(fx, mc), lget(fx.get("tsb")), lget(vec_2), i32(16), op(106), lget(argc), i32(3), op(116), mcopy(), lget(0), lget(fx.get("tsb")), lget(argc), xa_be_wasm_load_clo_index(0, fx, mc), icall(xa_be_wasm_clo_type()), xa_be_wasm_epi(fx))
+        xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(1), i64(7), op(131), i64(5), op(82), trap_if("rt_err_not_vec", mc), lget(1), i64(5), op(125), xa_be_wasm_chk_addr(16, fx, mc), ltee(vec_2), mem(41, 3, 0), i64(248), op(131), i64(104), op(82), trap_if("rt_err_not_vec", mc), lget(vec_2), mem(41, 3, 8), ltee(fx.get("tb")), i64(1030), op(86), trap_if("rt_prim_oob", mc), lget(fx.get("tb")), op(167), lset(argc), lget(vec_2), op(173), i64(4080), op(125), lget(fx.get("tb")), i64(3), op(134), op(124), gget(xa_be_wasm_g_memlim()), op(86), xa_be_wasm_oob_br(), xa_be_wasm_pro(fx, mc), lget(fx.get("tsb")), lget(vec_2), i32(16), op(106), lget(argc), i32(3), op(116), mcopy(), lget(0), lget(fx.get("tsb")), lget(argc), xa_be_wasm_load_clo_index(0, fx, mc), icall(xa_be_wasm_clo_type()), xa_be_wasm_epi(fx, mc))
     ]
 }
 
@@ -2126,7 +2250,96 @@ pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
                 xa_be_wasm_asm(None, i32((scr + 48)), i32((scr + 48)), mem(41, 3, 0), i64(1000), op(124), mem(55, 3, 0), i32((scr + 48)), mem(41, 3, 0))
             ]
         }
-    ), "rt_wasm_oob_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", xa_be_wasm_msg_oob().len(), mc)]), "rt_wasm_stack_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", xa_be_wasm_msg_stk().len(), mc)]), "rt_wasm_reset_state"(vec![vec![127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"(vec![None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"(vec![vec![127], xa_be_wasm_host_return_body(mc)]), else_(panic!("{}", concat("xa-be-wasm: no stub body for ", nm))))
+    ), "rt_wasm_oob_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", xa_be_wasm_msg_oob().len(), mc)]), "rt_wasm_stack_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", xa_be_wasm_msg_stk().len(), mc)]), "rt_wasm_reset_state"(vec![vec![127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"(vec![None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"(vec![vec![127], xa_be_wasm_host_return_body(mc)]), else_(xa_be_wasm_compact_stub_body(nm, mc)))
+}
+
+/// Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16).
+pub fn xa_be_wasm_chk_body(nb: Val, mc: Val) -> Val {
+    vec![
+        None,
+        xa_be_wasm_asm(None, lget(0), i64(4096), op(125), gget(xa_be_wasm_g_lim(nb)), op(86), trap_if("rt_wasm_oob_trap", mc), lget(0), op(167))
+    ]
+}
+
+/// Body of an outlined bounds-checked 64-bit load at constant offset `off` `(base: i64) -> i64`.
+pub fn xa_be_wasm_ld64_k_body(off: Val, mc: Val) -> Val {
+    vec![
+        vec![126],
+        xa_be_wasm_asm(None, lget(0), i64((off - 4096)), op(124), ltee(1), gget(xa_be_wasm_g_lim(8)), op(86), trap_if("rt_wasm_oob_trap", mc), lget(1), op(167), mem(41, 3, 4096))
+    ]
+}
+
+/// Body of an outlined bounds-checked 64-bit store at constant offset `off` `(base: i64, val: i64) -> ()`.
+pub fn xa_be_wasm_st64_k_body(off: Val, mc: Val) -> Val {
+    vec![
+        vec![126],
+        xa_be_wasm_asm(None, lget(0), i64((off - 4096)), op(124), ltee(2), gget(xa_be_wasm_g_lim(8)), op(86), trap_if("rt_wasm_oob_trap", mc), lget(2), op(167), lget(1), mem(55, 3, 4096))
+    ]
+}
+
+/// Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`.
+pub fn xa_be_wasm_pro_body(ng: Val, mc: Val) -> Val {
+    let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo() } else { xa_be_wasm_shadow_soft() });
+    let err = (if al_truthy(&(ng)) { "rt_wasm_stack_trap" } else { "rt_sb_stack_err" });
+    vec![
+        vec![126, 127, 127],
+        xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), lget(0), op(173), op(125), ltee(3), i64(lim), op(83), trap_if(err, mc), lget(3), op(167), lget(1), op(106), ltee(4), lget(2), i32(3), op(116), ltee(5), op(106), gget(xa_be_wasm_g_fp()), mem(55, 3, 8), lget(4), lget(5), op(106), lget(2), op(173), mem(55, 3, 0), lget(2), if_(64), lget(4), i32(0), lget(5), mfill(), end(), lget(4), lget(5), op(106), i32(8), op(106), op(173), gset(xa_be_wasm_g_fp()), lget(3), gset(xa_be_wasm_g_ssp()), lget(4))
+    ]
+}
+
+/// Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns).
+pub fn xa_be_wasm_pro0_body(ng: Val, mc: Val) -> Val {
+    let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo() } else { xa_be_wasm_shadow_soft() });
+    let err = (if al_truthy(&(ng)) { "rt_wasm_stack_trap" } else { "rt_sb_stack_err" });
+    vec![
+        vec![126, 127],
+        xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), i64(16), op(125), ltee(0), i64(lim), op(83), trap_if(err, mc), lget(0), op(167), ltee(1), gget(xa_be_wasm_g_fp()), mem(55, 3, 8), lget(1), i64(0), mem(55, 3, 0), lget(1), i32(8), op(106), op(173), gset(xa_be_wasm_g_fp()), lget(0), gset(xa_be_wasm_g_ssp()))
+    ]
+}
+
+/// Bodies of outlined memory, shadow-frame, and bump-allocator helper stubs.
+pub fn xa_be_wasm_compact_stub_body(nm: Val, mc: Val) -> Val {
+    xa_be_wasm_str_case(nm, "__wasm_ld64"(xa_be_wasm_ld64_k_body(0, mc)), "__wasm_ld64_o"(
+        vec![
+            None,
+            xa_be_wasm_asm(None, lget(0), lget(1), op(124), rcall(xa_be_wasm_fidx("__wasm_ld64", mc)))
+        ]
+    ), "__wasm_ld64_m5"(xa_be_wasm_ld64_k_body(-5, mc)), "__wasm_ld64_3"(xa_be_wasm_ld64_k_body(3, mc)), "__wasm_ld64_6"(xa_be_wasm_ld64_k_body(6, mc)), "__wasm_ld64_7"(xa_be_wasm_ld64_k_body(7, mc)), "__wasm_ld64_8"(xa_be_wasm_ld64_k_body(8, mc)), "__wasm_ld64_11"(xa_be_wasm_ld64_k_body(11, mc)), "__wasm_ld64_14"(xa_be_wasm_ld64_k_body(14, mc)), "__wasm_ld64_15"(xa_be_wasm_ld64_k_body(15, mc)), "__wasm_ld64_16"(xa_be_wasm_ld64_k_body(16, mc)), "__wasm_ld64_19"(xa_be_wasm_ld64_k_body(19, mc)), "__wasm_ld64_24"(xa_be_wasm_ld64_k_body(24, mc)), "__wasm_ld64_27"(xa_be_wasm_ld64_k_body(27, mc)), "__wasm_ld8"(vec![None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk1", mc), mem(48, 0, 0))]), "__wasm_ld8_o"(
+        vec![
+            None,
+            xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk1", mc), mem(48, 0, 0))
+        ]
+    ), "__wasm_st8"(vec![None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk1", mc), lget(1), mem(60, 0, 0))]), "__wasm_st8_o"(
+        vec![
+            None,
+            xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk1", mc), lget(2), mem(60, 0, 0))
+        ]
+    ), "__wasm_st64"(xa_be_wasm_st64_k_body(0, mc)), "__wasm_st64_o"(
+        vec![
+            None,
+            xa_be_wasm_asm(None, lget(0), lget(1), op(124), lget(2), rcall(xa_be_wasm_fidx("__wasm_st64", mc)))
+        ]
+    ), "__wasm_st64_8"(xa_be_wasm_st64_k_body(8, mc)), "__wasm_st64_16"(xa_be_wasm_st64_k_body(16, mc)), "__wasm_st64_24"(xa_be_wasm_st64_k_body(24, mc)), "__wasm_st64_32"(xa_be_wasm_st64_k_body(32, mc)), "__wasm_chk1"(xa_be_wasm_chk_body(1, mc)), "__wasm_chk2"(xa_be_wasm_chk_body(2, mc)), "__wasm_chk4"(xa_be_wasm_chk_body(4, mc)), "__wasm_chk8"(xa_be_wasm_chk_body(8, mc)), "__wasm_chk16"(xa_be_wasm_chk_body(16, mc)), "__wasm_pro"(xa_be_wasm_pro_body(None, mc)), "__wasm_pro_ng"(xa_be_wasm_pro_body(true, mc)), "__wasm_pro0"(xa_be_wasm_pro0_body(None, mc)), "__wasm_pro0_ng"(xa_be_wasm_pro0_body(true, mc)), "__wasm_epi"(
+        vec![
+            vec![126],
+            xa_be_wasm_asm(None, gget(xa_be_wasm_g_fp()), ltee(0), op(167), mem(41, 3, 0), gset(xa_be_wasm_g_fp()), lget(0), i64(8), op(124), gset(xa_be_wasm_g_ssp()))
+        ]
+    ), "__wasm_epi1"(
+        vec![
+            vec![126],
+            xa_be_wasm_asm(None, i32(1), gset(xa_be_wasm_g_mvn()), gget(xa_be_wasm_g_fp()), ltee(0), op(167), mem(41, 3, 0), gset(xa_be_wasm_g_fp()), lget(0), i64(8), op(124), gset(xa_be_wasm_g_ssp()))
+        ]
+    ), "__wasm_try_alloc"(
+        vec![
+            vec![126],
+            xa_be_wasm_asm(None, gget(xa_be_wasm_g_hp()), lget(0), op(124), ltee(1), gget(xa_be_wasm_g_hp()), op(90), lget(1), gget(xa_be_wasm_g_hl()), op(88), op(113), gget(xa_be_wasm_g_gc_stress()), op(69), op(113), if_(126), gget(xa_be_wasm_g_hp()), lget(1), gset(xa_be_wasm_g_hp()), else_(), i64(0), end())
+        ]
+    ), "__wasm_alloc_hdr"(
+        vec![
+            vec![126],
+            xa_be_wasm_asm(None, lget(0), call_fn("__wasm_try_alloc", mc), ltee(2), op(80), if_(64), lget(0), call_fn("rt_alloc_slow", mc), lset(2), end(), lget(2), op(167), lget(1), mem(55, 3, 0), lget(2))
+        ]
+    ), else_(panic!("{}", concat("xa-be-wasm: no stub body for ", nm))))
 }
 
 /// Report a fatal runtime error from the static message at data label lbl (n bytes) without touching the shadow stack:
@@ -2212,7 +2425,7 @@ pub fn xa_be_wasm_reset_state_body(mc: Val) -> Val {
 /// Root a variadic tail handoff before calling code that can allocate or enter another closure.
 pub fn xa_be_wasm_thunk_var(info: Val, rvt: Val, mc: Val, acc: Val) -> Val {
     let fx = xa_be_wasm_gen_fx(3, 1024);
-    xa_be_wasm_asm(acc, lget(1), xa_be_wasm_addr32("rt_wasm_tail_argv", 0), op(70), if_((if rvt.is_none() { 64 } else { rvt })), xa_be_wasm_pro(fx, mc), lget(fx.get("tsb")), lget(1), lget(2), i32(3), op(116), mcopy(), lget(2), op(173), lget(fx.get("tsb")), op(173), call(nth(0, info)), xa_be_wasm_epi(fx), else_(), lget(2), op(173), lget(1), op(173), call(nth(0, info)), end())
+    xa_be_wasm_asm(acc, lget(1), xa_be_wasm_addr32("rt_wasm_tail_argv", 0), op(70), if_((if rvt.is_none() { 64 } else { rvt })), xa_be_wasm_pro(fx, mc), lget(fx.get("tsb")), lget(1), lget(2), i32(3), op(116), mcopy(), lget(2), op(173), lget(fx.get("tsb")), op(173), call(nth(0, info)), xa_be_wasm_epi(fx, mc), else_(), lget(2), op(173), lget(1), op(173), call(nth(0, info)), end())
 }
 
 /// Build the closure-entry thunk (env i64, argv i32, argc i32) -> i64 for callable `nm`.
@@ -2842,7 +3055,7 @@ pub fn xa_be_wasm_gen_init_program(top_fn: Val, mc0: Val) -> Val {
     } else {
         head(r3)
     };
-    let a5 = xa_be_wasm_epi(fx, a4);
+    let a5 = xa_be_wasm_epi(fx, mc, a4);
     cons(vec!["xa_init_program", None, None, xa_be_wasm_gen_locals(), a5], mc3)
 }
 
@@ -2976,7 +3189,7 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
     } else {
         true
     };
-    let fx = xa_be_wasm_gen_fx(np, (if (np > 0) { np } else { 1 }));
+    let fx = map_put(xa_be_wasm_gen_fx(np, (if (np > 0) { np } else { 1 })), "has-hnd", true);
     let sv = al_wrap((np + 13));
     let bt = (if rvt.is_none() { 64 } else { rvt });
     let call = {
@@ -3357,15 +3570,30 @@ pub fn xa_be_wasm_finish_funcs(recs: Val, amap: Val, mc: Val, acc: Val, names: V
     }
 }
 
-/// Keep the names of the functions that survive xa-obj-wasm-pp-shake (those with an entry in remap).
-pub fn xa_be_wasm_keep_names(names: Val, i: Val, remap: Val, acc: Val) -> Val {
+/// Build an inverse map `new-idx -> debug-name` for all surviving functions in `remap`.
+pub fn xa_be_wasm_name_by_new(names: Val, i: Val, remap: Val, m: Val) -> Val {
     if names.is_none() {
-        reverse(acc)
+        m
     } else if remap.get(i).is_none() {
-        xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, acc)
+        xa_be_wasm_name_by_new(tail(names), al_wrap((i + 1)), remap, m)
     } else {
-        xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, cons(xa_be_wasm_debug_name(head(names)), acc))
+        xa_be_wasm_name_by_new(tail(names), al_wrap((i + 1)), remap, map_put(m, remap.get(i), xa_be_wasm_debug_name(head(names))))
     }
+}
+
+/// Collect debug names in consecutive new-index order `i .. n-1` from `nmap`.
+pub fn xa_be_wasm_names_in_order(i: Val, n: Val, nmap: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        xa_be_wasm_names_in_order(al_wrap((i + 1)), n, nmap, cons(nmap.get(i), acc))
+    }
+}
+
+/// Keep the names of the functions that survive xa-obj-wasm-pp-shake in their final (new) index order.
+pub fn xa_be_wasm_keep_names(names: Val, i: Val, remap: Val, acc: Val) -> Val {
+    let nmap = xa_be_wasm_name_by_new(names, i, remap, HashMap::new());
+    xa_be_wasm_names_in_order(0, nmap.len(), nmap, None)
 }
 
 /// Name-section name of a function: closure-entry thunks (`__thunk_<f>`, one argument-unpacking trampoline per
@@ -3493,9 +3721,135 @@ pub fn xa_be_wasm_gen_exports(exps: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
-/// Keep the public export table for runtime lookup; Wasm has no native backtrace to symbolize.
+/// Collect every data label named by `(a64 lbl _)` / `(a32 lbl _)` placeholders in reversed body `rev`.
+pub fn xa_be_wasm_collect_body_refs(rev: Val, m: Val) -> Val {
+    if rev.is_none() {
+        m
+    } else {
+        let x = head(rev);
+        xa_be_wasm_collect_body_refs(tail(rev), if (pairp(x) && (al_eq(head(x), sym("a64")) || al_eq(head(x), sym("a32")))) {
+            map_put(m, nth(1, x), true)
+        } else {
+            m
+        })
+    }
+}
+
+/// Collect all data labels referenced across compiled records `(name pv rv locals body-rev)`.
+pub fn xa_be_wasm_collect_recs_refs(recs: Val, m: Val) -> Val {
+    if recs.is_none() {
+        m
+    } else {
+        xa_be_wasm_collect_recs_refs(tail(recs), xa_be_wasm_collect_body_refs(nth(4, head(recs)), m))
+    }
+}
+
+/// Filter function names to those whose static closure or export-name label is referenced in `ref-lbls`.
+pub fn xa_be_wasm_used_fnclos(names: Val, mod_: Val, ref_lbls: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        let fname = head(names);
+        let frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod_)));
+        let fid = head(frec);
+        let clbl = xa_clo_lbl_of(fid, fname, mod_);
+        let elbl = xa_obj_sym("xen_", fid, mod_);
+        xa_be_wasm_used_fnclos(tail(names), mod_, ref_lbls, if ((!ref_lbls.get(clbl).is_none()) || (!ref_lbls.get(elbl).is_none())) {
+            cons(fname, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Collect every data label referenced by `(47 lbl)` quad-label directives in normalized data IR `ins`.
+pub fn xa_be_wasm_collect_data_refs(ins: Val, m: Val) -> Val {
+    if ins.is_none() {
+        m
+    } else {
+        let x = head(ins);
+        xa_be_wasm_collect_data_refs(tail(ins), if (pairp(x) && (head(x) == 47) && stringp(nth(1, x))) {
+            map_put(m, nth(1, x), true)
+        } else {
+            m
+        })
+    }
+}
+
+/// Filter interned string entries `(sid . sval)` to those whose `xstr_<sid>` label is in `ref-lbls`.
+pub fn xa_be_wasm_used_strs(strord: Val, mod_: Val, ref_lbls: Val, acc: Val) -> Val {
+    if strord.is_none() {
+        reverse(acc)
+    } else {
+        let ent = head(strord);
+        let lbl = xa_obj_sym("xstr_", head(ent), mod_);
+        xa_be_wasm_used_strs(tail(strord), mod_, ref_lbls, (if (!ref_lbls.get(lbl).is_none()) { cons(ent, acc) } else { acc }))
+    }
+}
+
+/// Compute least-fixpoint reachability of static closures and interned strings from initial `ref` label set.
+pub fn xa_be_wasm_data_ref_fix(mod_: Val, funord: Val, strord: Val, ref_: Val) -> Val {
+    let used_clos = xa_be_wasm_used_fnclos(funord, mod_, ref_, None);
+    let used_strs = xa_be_wasm_used_strs(strord, mod_, ref_, None);
+    let ref1 = xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(xa_emit_data_fnclos(used_clos, mod_, None))), ref_);
+    let ref2 = xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(xa_emit_data_strs(used_strs, mod_, None))), ref1);
+    if (ref2.len() > ref_.len()) {
+        xa_be_wasm_data_ref_fix(mod_, funord, strord, ref2)
+    } else {
+        cons(used_strs, used_clos)
+    }
+}
+
+/// Assemble pooled wasm32 user data: keeps all `xa-export-names-for` entries as roots and computes a fixpoint over
+/// all emitted data tables (`d0..d7`, `raw-pooled`, `exports`, `prof`, `fnclos`, `strs`) for referenced strings/closures.
+pub fn xa_be_wasm_user_data_for(mod_: Val, ref_lbls: Val) -> Val {
+    let rbigs = reverse(xa_cmod_xcmbigord(mod_));
+    let rsyms = reverse(xa_cmod_xcmsymord(mod_));
+    let d0 = xa_asm(None, label("xa_user_globals_start"));
+    let d1 = xa_asm(d0, label("xa_const_globals_start"));
+    let d2 = xa_emit_data_bigslots(rbigs, mod_, d1);
+    let d3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod_)), mod_, d2);
+    let d4 = xa_emit_data_symslots(rsyms, mod_, d3);
+    let d4b = xa_asm(d4, label("xa_const_globals_end"));
+    let d4c = xa_asm(d4b, label("xa_mut_globals_start"));
+    let d4d = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod_)), mod_, d4c);
+    let d4e = xa_asm(d4d, label("xa_mut_globals_end"));
+    let d5 = xa_asm(d4e, label("xa_user_globals_end"));
+    let d6 = xa_emit_data_symstrs(rsyms, mod_, d5);
+    let d7 = xa_emit_data_bigstrs(rbigs, mod_, d6);
+    let raw_pooled = xa_air_pool_raw_data(xa_cmod_xcmdata(mod_));
+    let all_exps = xa_export_names_for(mod_);
+    let tail_rev = {
+        let __th_1 = xa_asm(None, label("xa_exports_table"));
+        let __th_2 = xa_emit_data_exports_body(all_exps, mod_, __th_1);
+        let __th_3 = xa_emit_exports_term_onto(__th_2);
+        xa_emit_data_prof_table(mod_, __th_3)
+    };
+    let strord = reverse(xa_cmod_xcmstrord(mod_));
+    let funord = xa_cmod_xcmfunord(mod_);
+    let picked = if ref_lbls.is_none() {
+        cons(strord, funord)
+    } else {
+        {
+            let __th_1 = ref_lbls;
+            let __th_2 = xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(d7)), __th_1);
+            let __th_3 = xa_be_wasm_collect_data_refs(xa_norm_insts(raw_pooled), __th_2);
+            let __th_4 = xa_be_wasm_collect_data_refs(xa_norm_insts(reverse(tail_rev)), __th_3);
+            xa_be_wasm_data_ref_fix(mod_, funord, strord, __th_4)
+        }
+    };
+    let __th_1 = d7;
+    let __th_2 = xa_emit_data_strs(head(picked), mod_, __th_1);
+    let __th_3 = xa_rev_prepend(raw_pooled, __th_2);
+    let __th_4 = xa_emit_data_fnclos(tail(picked), mod_, __th_3);
+    let __th_5 = xa_rev_prepend(reverse(tail_rev), __th_4);
+    let __th_6 = reverse(__th_5);
+    xa_norm_insts(__th_6)
+}
+
+/// Keep the public export table for label discovery; emission filters to referenced closures via xa-be-wasm-user-data-for.
 pub fn xa_be_wasm_user_data(cmod: Val) -> Val {
-    xa_norm_insts(xa_build_user_data_opts(cmod, None, None))
+    xa_be_wasm_user_data_for(cmod, None)
 }
 
 /// Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
@@ -3516,6 +3870,31 @@ pub fn xa_be_wasm_wasi_imports(wasi: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Assemble and lay out static linear-memory data (runtime + fixpoint-filtered user + own data), returning
+/// `(list segs amap ffi-base ffi-limit mmap-base mc4)`.
+pub fn xa_be_wasm_layout_data(pre_recs: Val, bclo_refs: Val, mc3: Val) -> Val {
+    let rtdata = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs));
+    let owndata = xa_be_wasm_own_data();
+    let ref_lbls = xa_be_wasm_collect_data_refs(owndata, xa_be_wasm_collect_data_refs(rtdata, xa_be_wasm_collect_recs_refs(pre_recs, HashMap::new())));
+    let udata = xa_be_wasm_user_data_for(mc3.get("cmod"), ref_lbls);
+    let data_all = xa_append_fast(rtdata, xa_append_fast(udata, owndata));
+    let base = xa_be_wasm_data_base();
+    let p1 = xa_be_wasm_data_pass1(data_all, base, HashMap::new());
+    let ffi_base = xa_be_wasm_align(head(p1), 65536);
+    let ffi_limit = (ffi_base + xa_be_wasm_ffi_size());
+    let mmap_base = ffi_limit;
+    let amap = {
+        let __th_1 = tail(p1);
+        let __th_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(), __th_1);
+        let __th_3 = xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, __th_2);
+        let __th_4 = xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, __th_3);
+        xa_be_wasm_mput("rt_wasm_ffi_limit", ffi_limit, __th_4)
+    };
+    let p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, None);
+    let segs = xa_be_wasm_segments(reverse(head(p2)), base);
+    vec![segs, amap, ffi_base, ffi_limit, mmap_base, tail(p2)]
 }
 
 /// Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
@@ -3597,14 +3976,16 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         let __th_4 = xa_be_wasm_mput("thunks", HashMap::new(), __th_3);
         let __th_5 = xa_be_wasm_mput("thunk-ord", None, __th_4);
         let __th_6 = xa_be_wasm_mput("nthunk", 0, __th_5);
-        let __th_7 = xa_be_wasm_mput("wasi", wasi, __th_6);
-        let __th_8 = xa_be_wasm_mput("lib-p", lib_p, __th_7);
-        let __th_9 = xa_be_wasm_mput("imports", nth(1, ei), __th_8);
-        let __th_10 = xa_be_wasm_mput("types", map_put(map_put(HashMap::new(), format_sexp(cons(vec![126, 127, 127], vec![126])), 0), format_sexp(cons(None, None)), 1), __th_9);
-        let __th_11 = xa_be_wasm_mput("ntypes", 2, __th_10);
-        let __th_12 = xa_be_wasm_mput("typelist", vec![vec![None, None], vec![vec![126, 127, 127], vec![126]]], __th_11);
-        let __th_13 = xa_be_wasm_mput("flm-any", fn_lbl_map, __th_12);
-        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_13)
+        let __th_7 = xa_be_wasm_mput("raw-lbls", HashMap::new(), __th_6);
+        let __th_8 = xa_be_wasm_mput("f64-lbls", HashMap::new(), __th_7);
+        let __th_9 = xa_be_wasm_mput("wasi", wasi, __th_8);
+        let __th_10 = xa_be_wasm_mput("lib-p", lib_p, __th_9);
+        let __th_11 = xa_be_wasm_mput("imports", nth(1, ei), __th_10);
+        let __th_12 = xa_be_wasm_mput("types", map_put(map_put(HashMap::new(), format_sexp(cons(vec![126, 127, 127], vec![126])), 0), format_sexp(cons(None, None)), 1), __th_11);
+        let __th_13 = xa_be_wasm_mput("ntypes", 2, __th_12);
+        let __th_14 = xa_be_wasm_mput("typelist", vec![vec![None, None], vec![vec![126, 127, 127], vec![126]]], __th_13);
+        let __th_15 = xa_be_wasm_mput("flm-any", fn_lbl_map, __th_14);
+        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_15)
     };
     let mc0b = if al_truthy(&(wasi)) {
         head(xa_be_wasm_reg_named(vec![
@@ -3617,15 +3998,15 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         mc0
     };
     let mc0c = map_put(mc0b, "nogc", xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns))));
-    let r1 = xa_be_wasm_reg_air(ufns, nimp, mc0c);
+    let stub_specs = xa_be_wasm_stub_specs();
+    let r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c);
+    let r1 = xa_be_wasm_reg_air(ufns, tail(r0), head(r0));
     let r2 = xa_be_wasm_reg_air(rfns, tail(r1), head(r1));
     let r3 = xa_be_wasm_reg_air(own_fns, tail(r2), head(r2));
-    let stub_specs = xa_be_wasm_stub_specs();
-    let r4 = xa_be_wasm_reg_named(stub_specs, tail(r3), head(r3));
     let gspecs = xa_be_wasm_gen_specs(lib_p, exps);
-    let r5 = xa_be_wasm_reg_named(gspecs, tail(r4), head(r4));
+    let r5 = xa_be_wasm_reg_named(gspecs, tail(r3), head(r3));
     let helpers_n = 14;
-    let gen_base = tail(r4);
+    let gen_base = tail(r3);
     let thunk_base = al_wrap((tail(r5) + helpers_n));
     let lbl2 = xa_be_wasm_rt_lbl_map(rt_lbl_map, map_keys(rt_lbl_map), xa_be_wasm_lbl_map(fn_lbl_map, map_keys(fn_lbl_map), map_put(HashMap::new(), "xa_init_program", "xa_init_program")));
     let rtdata0 = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs1));
@@ -3662,40 +4043,28 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     } else {
         panic!("{}", concat("xa-be-wasm: ", concat(xa_list_len(helpers).to_string(), " host helper exports, but helpers-n reserves ", helpers_n.to_string())))
     };
-    let cm3 = mc3.get("cmod");
-    let udata = xa_be_wasm_user_data(cm3);
-    let rtdata = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs1));
-    let data_all = xa_append_fast(rtdata, xa_append_fast(udata, xa_be_wasm_own_data()));
-    let base = xa_be_wasm_data_base();
-    let p1 = xa_be_wasm_data_pass1(data_all, base, HashMap::new());
-    let data_end = head(p1);
-    let ffi_base = xa_be_wasm_align(data_end, 65536);
-    let ffi_limit = (ffi_base + xa_be_wasm_ffi_size());
-    let mmap_base = ffi_limit;
-    let amap = {
-        let __th_1 = tail(p1);
-        let __th_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(), __th_1);
-        let __th_3 = xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, __th_2);
-        let __th_4 = xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, __th_3);
-        xa_be_wasm_mput("rt_wasm_ffi_limit", ffi_limit, __th_4)
-    };
-    let p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, None);
-    let mc4 = tail(p2);
-    let segs = xa_be_wasm_segments(reverse(head(p2)), base);
-    let thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None);
-    let all_recs = xa_append_fast(
-        reverse(head(cu)),
+    let pre_recs = xa_append_fast(
+        stubs,
         xa_append_fast(
-            reverse(head(cr)),
+            reverse(head(cu)),
             xa_append_fast(
-                reverse(head(co)),
+                reverse(head(cr)),
                 xa_append_fast(
-                    stubs,
-                    xa_append_fast(vec![head(gi), rti], xa_append_fast(gens, xa_append_fast(helpers, thunks)))
+                    reverse(head(co)),
+                    xa_append_fast(vec![head(gi), rti], xa_append_fast(gens, helpers))
                 )
             )
         )
     );
+    let dl = xa_be_wasm_layout_data(pre_recs, bclo_refs1, mc3);
+    let segs = nth(0, dl);
+    let amap = nth(1, dl);
+    let ffi_base = nth(2, dl);
+    let ffi_limit = nth(3, dl);
+    let mmap_base = nth(4, dl);
+    let mc4 = nth(5, dl);
+    let thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None);
+    let all_recs = xa_append_fast(pre_recs, thunks);
     let fin = xa_be_wasm_finish_funcs(all_recs, amap, mc4, None, None);
     let mc5 = nth(1, fin);
     let imp_r = xa_be_wasm_import_types(imports, mc5, None);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -296,10 +296,73 @@ pub fn xa_air_rt_s_elim_ins(ins: Val, outs: Val, fs: Val) -> Val {
     }
 }
 
-/// Forgets atom x but keeps every fact it implied between other atoms (Fourier-Motzkin elimination).
-pub fn xa_air_rt_s_elim(fs: Val, x: Val) -> Val {
+/// True when string s[i..end-1] consists of one or more ASCII digits.
+pub fn xa_air_rt_s_digits_p(s: Val, i: Val, end: Val) -> Val {
+    if (i >= end) {
+        true
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xa_air_rt_s_digits_p(s, al_wrap((i + 1)), end)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when atom a is a derived `xa-s-sar-<k>-<len-nm>` atom for slice length atom `len-nm`.
+pub fn xa_air_rt_s_sar_of_len_p(a: Val, len_nm: Val) -> Val {
+    let slen = (1 + len_nm.len());
+    let alen = a.len();
+    if (alen > (9 + slen)) {
+        if ((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-sar-") {
+            if ((&a[(alen - slen)..alen] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == concat("-", len_nm)) {
+                xa_air_rt_s_digits_p(a, 9, (alen - slen))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
+pub fn xa_air_rt_s_sar_atoms_for(atoms: Val, len_nm: Val, acc: Val) -> Val {
+    if atoms.is_none() {
+        acc
+    } else {
+        let a = head(atoms);
+        xa_air_rt_s_sar_atoms_for(tail(atoms), len_nm, (if al_truthy(&(xa_air_rt_s_sar_of_len_p(a, len_nm))) { cons(a, acc) } else { acc }))
+    }
+}
+
+/// Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination).
+pub fn xa_air_rt_s_elim_one(fs: Val, x: Val) -> Val {
     let sp = xa_air_rt_s_split(fs, x, None, None, None);
     xa_air_rt_s_elim_ins(nth(0, sp), nth(1, sp), nth(2, sp))
+}
+
+/// Eliminates each atom in xs using single-atom Fourier-Motzkin elimination.
+pub fn xa_air_rt_s_elim_ones(fs: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        fs
+    } else {
+        xa_air_rt_s_elim_ones(xa_air_rt_s_elim_one(fs, head(xs)), tail(xs))
+    }
+}
+
+/// Forgets atom x (and any derived `xa-s-sar-*-<x>` atoms when x is a slice length), keeping implied facts.
+pub fn xa_air_rt_s_elim(fs: Val, x: Val) -> Val {
+    let fs1 = xa_air_rt_s_elim_one(fs, x);
+    if ((x.len() >= 9) &&
+        ((&x[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-len-")) {
+        xa_air_rt_s_elim_ones(fs1, xa_air_rt_s_sar_atoms_for(xa_air_rt_s_atoms(fs1, None), x, None))
+    } else {
+        fs1
+    }
 }
 
 /// Eliminates every atom named in xs.
@@ -432,6 +495,10 @@ pub fn xa_air_rt_s_assigned(stk: Val, acc: Val) -> Val {
 pub fn xa_air_rt_s_room_p(fs: Val, p: Val, k: Val) -> Val {
     if ((p == xa_air_rt_s_zero()) || (k == 0)) {
         true
+    } else if ((p.len() >= 9) &&
+        ((&p[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-sar-") &&
+        al_truthy(&(xa_air_rt_s_small_p(k)))) {
+        true
     } else if (k > 0) {
         xa_air_rt_s_room_keys(xa_air_rt_s_atoms(fs, None), xa_air_rt_s_dists(xa_air_rt_s_rev(fs, None), p), p, (0 - k), (9223372036854775807 - k))
     } else {
@@ -520,7 +587,10 @@ pub fn xa_air_rt_s_value_syms(stk: Val, acc: Val) -> Val {
         } else if (al_truthy(&(xa_air_rt_s_form_p(x, 2))) && al_eq(head(x), sym("len"))) {
             xa_air_rt_s_value_syms(cons(nth(1, x), tail(stk)), acc)
         } else if (al_truthy(&(xa_air_rt_s_form_p(x, 3))) &&
-            al_truthy(&(xa_air_rt_in_list_p(head(x), vec![sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("shr")])))) {
+            al_truthy(&(xa_air_rt_in_list_p(
+                head(x),
+                vec![sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("shr"), sym("shl"), sym("sar")]
+            )))) {
             xa_air_rt_s_value_syms(cons(nth(1, x), cons(nth(2, x), tail(stk))), acc)
         } else if (al_truthy(&(xa_air_rt_s_form_p(x, 4))) && al_eq(head(x), sym("if"))) {
             xa_air_rt_s_value_syms(cons(nth(2, x), cons(nth(3, x), tail(stk))), acc)
@@ -670,7 +740,7 @@ pub fn xa_air_rt_s_rel_map(syms: Val, m: Val) -> Val {
     }
 }
 
-/// Returns true if fact atom a may carry facts: zero, slice lengths, and relevant locals (all, if no set is known).
+/// Returns true if fact atom a may carry facts: zero, slice lengths, sar-scaled lengths, and relevant locals.
 pub fn xa_air_rt_s_rel_p(a: Val, env: Val) -> Val {
     let rel = xa_sb_get_val("xa-s-rel", env);
     if rel.is_none() {
@@ -683,7 +753,12 @@ pub fn xa_air_rt_s_rel_p(a: Val, env: Val) -> Val {
                     ((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-len-")) {
                 true
             } else {
-                xa_sb_has_p(a, rel)
+                if ((a.len() >= 9) &&
+                        ((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-sar-")) {
+                    true
+                } else {
+                    xa_sb_has_p(a, rel)
+                }
             }
         }
     }
@@ -745,7 +820,12 @@ pub fn xa_air_rt_s_small_lit_env(x: Val, env: Val) -> Val {
     }
 }
 
-/// Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal/struct const.
+/// Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`.
+pub fn xa_air_rt_s_sar_atom(k: Val, len_nm: Val) -> Val {
+    concat("xa-s-sar-", concat(number_to_string(k), concat("-", len_nm)))
+}
+
+/// Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const.
 pub fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
     let k = xa_air_rt_s_small_lit_env(x, env);
     if (!k.is_none()) {
@@ -761,6 +841,22 @@ pub fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
         let e = (if (nth(1, x)).is_none() { None } else { xa_sb_get(symbol_to_string(nth(1, x)), env) });
         if ((!e.is_none()) && pairp(tail(e))) {
             cons(symbol_to_string(nth(1, tail(e))), 0)
+        } else {
+            None
+        }
+    } else if (al_truthy(&(xa_air_rt_s_form_p(x, 3))) &&
+        al_eq(head(x), sym("sar")) &&
+        al_truthy(&(xa_air_rt_s_form_p(nth(1, x), 2))) &&
+        al_eq(head(nth(1, x)), sym("len")) &&
+        symbolp(nth(1, nth(1, x)))) {
+        let sh = xa_air_rt_s_small_lit_env(nth(2, x), env);
+        let e = if (nth(1, nth(1, x))).is_none() {
+            None
+        } else {
+            xa_sb_get(symbol_to_string(nth(1, nth(1, x))), env)
+        };
+        if ((!sh.is_none()) && (sh >= 1) && (sh <= 30) && (!e.is_none()) && pairp(tail(e))) {
+            cons(xa_air_rt_s_sar_atom(sh, symbol_to_string(nth(1, tail(e)))), 0)
         } else {
             None
         }
@@ -1063,7 +1159,164 @@ pub fn xa_air_rt_s_unsigned_upper(e: Val, env: Val, fs: Val) -> Val {
     xa_air_rt_s_upper_loop(vec![vec![sym("expr"), e]], None, env, fs)
 }
 
-/// Facts after local x takes the value of e: use linear relations first, then nonnegative intervals.
+/// Returns exponent k (1..30) when c == 2^k, or nil otherwise.
+pub fn xa_air_rt_s_pow2_shift(c: Val) -> Val {
+    if (numberp(c) && (!f64p(c)) && (c >= 2) && (c <= 1073741824)) {
+        let k = xa_air_opt_u64_pow2_exp(c);
+        if ((k >= 1) && (k <= 30)) {
+            k
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
+pub fn xa_air_rt_s_scale_expr(e: Val, env: Val) -> Val {
+    if (!(al_truthy(&(xa_air_rt_s_form_p(e, 3))))) {
+        None
+    } else {
+        let op = head(e);
+        if al_eq(op, sym("shl")) {
+            let k = xa_air_rt_s_small_lit_env(nth(2, e), env);
+            if ((!k.is_none()) && (k >= 1) && (k <= 30)) {
+                cons(nth(1, e), k)
+            } else {
+                None
+            }
+        } else if al_eq(op, sym("*")) {
+            let kr = xa_air_rt_s_pow2_shift(xa_air_rt_s_small_lit_env(nth(2, e), env));
+            let kl = xa_air_rt_s_pow2_shift(xa_air_rt_s_small_lit_env(nth(1, e), env));
+            if (!kr.is_none()) {
+                cons(nth(1, e), kr)
+            } else if (!kl.is_none()) {
+                cons(nth(2, e), kl)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
+/// Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
+pub fn xa_air_rt_s_sar_margin(fs: Val, lb: Val, sar_atom: Val, k: Val) -> Val {
+    if (!(al_truthy(&(xa_air_rt_s_nonneg_p(fs, lb))))) {
+        None
+    } else {
+        let ub = xa_air_rt_s_bound(fs, head(lb), sar_atom);
+        if ub.is_none() {
+            None
+        } else {
+            let d = (ub + tail(lb));
+            if (d >= 0) {
+                None
+            } else {
+                let c = (0 - d);
+                let stride = xa_air_opt_pow2_val(k, 1);
+                let m = (c * stride);
+                if al_truthy(&(xa_air_rt_s_small_p(m))) {
+                    m
+                } else {
+                    stride
+                }
+            }
+        }
+    }
+}
+
+/// Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs.
+pub fn xa_air_rt_s_sar_bounds_loop(atoms: Val, pfx: Val, plen: Val, fs: Val, lb: Val, k: Val, acc: Val) -> Val {
+    if atoms.is_none() {
+        acc
+    } else {
+        let a = head(atoms);
+        if ((a.len() > plen) &&
+            ((&a[0..plen] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)) {
+            let m = xa_air_rt_s_sar_margin(fs, lb, a, k);
+            xa_air_rt_s_sar_bounds_loop(tail(atoms), pfx, plen, fs, lb, k, if m.is_none() {
+                acc
+            } else {
+                cons(
+                    cons((&a[plen..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), m),
+                    acc
+                )
+            })
+        } else {
+            xa_air_rt_s_sar_bounds_loop(tail(atoms), pfx, plen, fs, lb, k, acc)
+        }
+    }
+}
+
+/// Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs.
+pub fn xa_air_rt_s_sar_add_bounds(fs: Val, x: Val, bs: Val) -> Val {
+    if bs.is_none() {
+        fs
+    } else {
+        let len_nm = head(head(bs));
+        let m = tail(head(bs));
+        let fs1 = xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), x, 0);
+        let fs2 = xa_air_rt_s_fact_add(fs1, x, len_nm, (0 - m));
+        let fs3 = xa_air_rt_s_fact_add(fs2, xa_air_rt_s_zero(), len_nm, (0 - m));
+        xa_air_rt_s_sar_add_bounds(fs3, x, tail(bs))
+    }
+}
+
+/// Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index.
+pub fn xa_air_rt_s_sar_bounds(fs: Val, e: Val, env: Val) -> Val {
+    let sc = xa_air_rt_s_scale_expr(e, env);
+    if sc.is_none() {
+        None
+    } else {
+        let lb = xa_air_rt_s_lin(head(sc), env, fs);
+        let k = tail(sc);
+        let pfx = concat("xa-s-sar-", concat(number_to_string(k), "-"));
+        if al_truthy(&(xa_air_rt_s_nonneg_p(fs, lb))) {
+            xa_air_rt_s_sar_bounds_loop(xa_air_rt_s_atoms(fs, None), pfx, pfx.len(), fs, lb, k, None)
+        } else {
+            None
+        }
+    }
+}
+
+/// Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound.
+pub fn xa_air_rt_s_disp_safe_p(ks: Val, cur: Val, max_disp: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else {
+        let s = (cur + head(ks));
+        if ((s >= 0) && (s <= max_disp)) {
+            xa_air_rt_s_disp_safe_p(tail(ks), s, max_disp)
+        } else {
+            None
+        }
+    }
+}
+
+/// Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts.
+pub fn xa_air_rt_s_scaled_inbounds_p(idx: Val, n: Val, w: Val, env: Val, fs: Val) -> Val {
+    let pk = xa_air_rt_s_lin_peel(idx, env, None);
+    let sc = xa_air_rt_s_scale_expr(head(pk), env);
+    if sc.is_none() {
+        None
+    } else {
+        let lb = xa_air_rt_s_lin(head(sc), env, fs);
+        let k = tail(sc);
+        let sar_atom = xa_air_rt_s_sar_atom(k, n);
+        let margin = (if lb.is_none() { None } else { xa_air_rt_s_sar_margin(fs, lb, sar_atom, k) });
+        if (!margin.is_none()) {
+            (if (margin >= w) { xa_air_rt_s_disp_safe_p(tail(pk), 0, (margin - w)) } else { None })
+        } else {
+            None
+        }
+    }
+}
+
+/// Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
 pub fn xa_air_rt_s_assign(fs: Val, x: Val, e: Val, env: Val) -> Val {
     if (!(al_truthy(&(xa_air_rt_s_rel_p(x, env))))) {
         xa_air_rt_s_elim(fs, x)
@@ -1071,7 +1324,8 @@ pub fn xa_air_rt_s_assign(fs: Val, x: Val, e: Val, env: Val) -> Val {
         xa_air_rt_s_assign_if(fs, x, e, env)
     } else {
         let l = xa_air_rt_s_rel_lin(e, env, fs);
-        let next = xa_air_rt_s_assign_lin(fs, x, l);
+        let sbs = (if l.is_none() { xa_air_rt_s_sar_bounds(fs, e, env) } else { None });
+        let next = xa_air_rt_s_sar_add_bounds(xa_air_rt_s_assign_lin(fs, x, l), x, sbs);
         let hi = (if l.is_none() { xa_air_rt_s_unsigned_upper(e, env, fs) } else { None });
         if hi.is_none() {
             next
@@ -1099,7 +1353,8 @@ pub fn xa_air_rt_s_check_mode(idx: Val, sl: Val, w: Val, env: Val, fs: Val) -> V
     let n = symbol_to_string(nth(1, sl));
     let lo = xa_air_rt_s_nonneg_p(fs, l);
     let hi = (if (!l.is_none()) { xa_air_rt_s_prove(fs, head(l), n, (0 - (tail(l) + w))) } else { None });
-    if (al_truthy(&(lo)) && al_truthy(&(hi))) {
+    if ((al_truthy(&(lo)) && al_truthy(&(hi))) ||
+        al_truthy(&(xa_air_rt_s_scaled_inbounds_p(idx, n, w, env, fs)))) {
         sym("none")
     } else if al_truthy(&(hi)) {
         sym("neg")

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -39,6 +39,9 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -276,10 +279,62 @@ def xa_air_rt_s_elim_ins(ins, outs, fs):
     else:
         return xa_air_rt_s_elim_ins(tail(ins), outs, xa_air_rt_s_elim_pair(head(ins), outs, fs))
 
-# Forgets atom x but keeps every fact it implied between other atoms (Fourier-Motzkin elimination).
-def xa_air_rt_s_elim(fs, x):
+# True when string s[i..end-1] consists of one or more ASCII digits.
+def xa_air_rt_s_digits_p(s, i, end):
+    if (i >= end):
+        return True
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xa_air_rt_s_digits_p(s, al_wrap((i + 1)), end)
+        else:
+            return None
+
+# True when atom a is a derived `xa-s-sar-<k>-<len-nm>` atom for slice length atom `len-nm`.
+def xa_air_rt_s_sar_of_len_p(a, len_nm):
+    slen = (1 + al_len(len_nm))
+    alen = al_len(a)
+    return (
+        (
+            (
+                xa_air_rt_s_digits_p(a, 9, (alen - slen))
+                if al_equal(al_sub(a, (alen - slen), alen), ("-" + len_nm))
+                else None
+            )
+            if al_equal(al_sub(a, 0, 9), "xa-s-sar-")
+            else None
+        )
+        if (alen > (9 + slen))
+        else None
+    )
+
+# Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
+def xa_air_rt_s_sar_atoms_for(atoms, len_nm, acc):
+    if (atoms is None):
+        return acc
+    else:
+        a = head(atoms)
+        return xa_air_rt_s_sar_atoms_for(tail(atoms), len_nm, (cons(a, acc) if al_truthy(xa_air_rt_s_sar_of_len_p(a, len_nm)) else acc))
+
+# Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination).
+def xa_air_rt_s_elim_one(fs, x):
     sp = xa_air_rt_s_split(fs, x, None, None, None)
     return xa_air_rt_s_elim_ins(nth(0, sp), nth(1, sp), nth(2, sp))
+
+# Eliminates each atom in xs using single-atom Fourier-Motzkin elimination.
+def xa_air_rt_s_elim_ones(fs, xs):
+    if (xs is None):
+        return fs
+    else:
+        return xa_air_rt_s_elim_ones(xa_air_rt_s_elim_one(fs, head(xs)), tail(xs))
+
+# Forgets atom x (and any derived `xa-s-sar-*-<x>` atoms when x is a slice length), keeping implied facts.
+def xa_air_rt_s_elim(fs, x):
+    fs1 = xa_air_rt_s_elim_one(fs, x)
+    if ((al_len(x) >= 9) and al_equal(al_sub(x, 0, 9), "xa-s-len-")):
+        return xa_air_rt_s_elim_ones(fs1, xa_air_rt_s_sar_atoms_for(xa_air_rt_s_atoms(fs1, None), x, None))
+    else:
+        return fs1
 
 # Eliminates every atom named in xs.
 def xa_air_rt_s_elim_all(fs, xs):
@@ -390,6 +445,10 @@ def xa_air_rt_s_assigned(stk, acc):
 def xa_air_rt_s_room_p(fs, p, k):
     if (al_equal(p, xa_air_rt_s_zero()) or al_num_eq(k, 0)):
         return True
+    elif ((al_len(p) >= 9) and
+        al_equal(al_sub(p, 0, 9), "xa-s-sar-") and
+        al_truthy(xa_air_rt_s_small_p(k))):
+        return True
     elif (k > 0):
         return xa_air_rt_s_room_keys(xa_air_rt_s_atoms(fs, None), xa_air_rt_s_dists(xa_air_rt_s_rev(fs, None), p), p, (0 - k), (9223372036854775807 - k))
     else:
@@ -468,7 +527,10 @@ def xa_air_rt_s_value_syms(stk, acc):
         elif (al_truthy(xa_air_rt_s_form_p(x, 2)) and al_eq(head(x), sym("len"))):
             return xa_air_rt_s_value_syms(cons(nth(1, x), tail(stk)), acc)
         elif (al_truthy(xa_air_rt_s_form_p(x, 3)) and
-            al_truthy(xa_air_rt_in_list_p(head(x), [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("shr")]))):
+            al_truthy(xa_air_rt_in_list_p(
+                head(x),
+                [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("shr"), sym("shl"), sym("sar")]
+            ))):
             return xa_air_rt_s_value_syms(cons(nth(1, x), cons(nth(2, x), tail(stk))), acc)
         elif (al_truthy(xa_air_rt_s_form_p(x, 4)) and al_eq(head(x), sym("if"))):
             return xa_air_rt_s_value_syms(cons(nth(2, x), cons(nth(3, x), tail(stk))), acc)
@@ -597,7 +659,7 @@ def xa_air_rt_s_rel_map(syms, m):
     else:
         return xa_air_rt_s_rel_map(tail(syms), xa_sb_put(symbol_to_string(head(syms)), True, m))
 
-# Returns true if fact atom a may carry facts: zero, slice lengths, and relevant locals (all, if no set is known).
+# Returns true if fact atom a may carry facts: zero, slice lengths, sar-scaled lengths, and relevant locals.
 def xa_air_rt_s_rel_p(a, env):
     rel = xa_sb_get_val("xa-s-rel", env)
     return (
@@ -606,7 +668,11 @@ def xa_air_rt_s_rel_p(a, env):
         else (
             True
             if al_equal(a, xa_air_rt_s_zero())
-            else (True if ((al_len(a) >= 9) and al_equal(al_sub(a, 0, 9), "xa-s-len-")) else xa_sb_has_p(a, rel))
+            else (
+                True
+                if ((al_len(a) >= 9) and al_equal(al_sub(a, 0, 9), "xa-s-len-"))
+                else (True if ((al_len(a) >= 9) and al_equal(al_sub(a, 0, 9), "xa-s-sar-")) else xa_sb_has_p(a, rel))
+            )
         )
     )
 
@@ -656,7 +722,11 @@ def xa_air_rt_s_small_lit_env(x, env):
         else:
             return None
 
-# Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal/struct const.
+# Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`.
+def xa_air_rt_s_sar_atom(k, len_nm):
+    return ("xa-s-sar-" + (number_to_string(k) + ("-" + len_nm)))
+
+# Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const.
 def xa_air_rt_s_lin_atom(x, env):
     k = xa_air_rt_s_small_lit_env(x, env)
     if (not (k is None)):
@@ -671,6 +741,17 @@ def xa_air_rt_s_lin_atom(x, env):
         e = (None if (nth(1, x) is None) else xa_sb_get(symbol_to_string(nth(1, x)), env))
         if ((not (e is None)) and pairp(tail(e))):
             return cons(symbol_to_string(nth(1, tail(e))), 0)
+        else:
+            return None
+    elif (al_truthy(xa_air_rt_s_form_p(x, 3)) and
+        al_eq(head(x), sym("sar")) and
+        al_truthy(xa_air_rt_s_form_p(nth(1, x), 2)) and
+        al_eq(head(nth(1, x)), sym("len")) and
+        symbolp(nth(1, nth(1, x)))):
+        sh = xa_air_rt_s_small_lit_env(nth(2, x), env)
+        e = (None if (nth(1, nth(1, x)) is None) else xa_sb_get(symbol_to_string(nth(1, nth(1, x))), env))
+        if ((not (sh is None)) and (sh >= 1) and (sh <= 30) and (not (e is None)) and pairp(tail(e))):
+            return cons(xa_air_rt_s_sar_atom(sh, symbol_to_string(nth(1, tail(e)))), 0)
         else:
             return None
     else:
@@ -922,7 +1003,130 @@ def xa_air_rt_s_upper_loop(work, vals, env, fs):
 def xa_air_rt_s_unsigned_upper(e, env, fs):
     return xa_air_rt_s_upper_loop([[sym("expr"), e]], None, env, fs)
 
-# Facts after local x takes the value of e: use linear relations first, then nonnegative intervals.
+# Returns exponent k (1..30) when c == 2^k, or nil otherwise.
+def xa_air_rt_s_pow2_shift(c):
+    if (numberp(c) and (not f64p(c)) and (c >= 2) and (c <= 1073741824)):
+        k = xa_air_opt_u64_pow2_exp(c)
+        if ((k >= 1) and (k <= 30)):
+            return k
+        else:
+            return None
+    else:
+        return None
+
+# Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
+def xa_air_rt_s_scale_expr(e, env):
+    if (not al_truthy(xa_air_rt_s_form_p(e, 3))):
+        return None
+    else:
+        op = head(e)
+        if al_eq(op, sym("shl")):
+            k = xa_air_rt_s_small_lit_env(nth(2, e), env)
+            if ((not (k is None)) and (k >= 1) and (k <= 30)):
+                return cons(nth(1, e), k)
+            else:
+                return None
+        elif al_eq(op, sym("*")):
+            kr = xa_air_rt_s_pow2_shift(xa_air_rt_s_small_lit_env(nth(2, e), env))
+            kl = xa_air_rt_s_pow2_shift(xa_air_rt_s_small_lit_env(nth(1, e), env))
+            if (not (kr is None)):
+                return cons(nth(1, e), kr)
+            elif (not (kl is None)):
+                return cons(nth(2, e), kl)
+            else:
+                return None
+        else:
+            return None
+
+# Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
+# Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
+def xa_air_rt_s_sar_margin(fs, lb, sar_atom, k):
+    if (not al_truthy(xa_air_rt_s_nonneg_p(fs, lb))):
+        return None
+    else:
+        ub = xa_air_rt_s_bound(fs, head(lb), sar_atom)
+        if (ub is None):
+            return None
+        else:
+            d = (ub + tail(lb))
+            if (d >= 0):
+                return None
+            else:
+                c = (0 - d)
+                stride = xa_air_opt_pow2_val(k, 1)
+                m = (c * stride)
+                if al_truthy(xa_air_rt_s_small_p(m)):
+                    return m
+                else:
+                    return stride
+
+# Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs.
+def xa_air_rt_s_sar_bounds_loop(atoms, pfx, plen, fs, lb, k, acc):
+    if (atoms is None):
+        return acc
+    else:
+        a = head(atoms)
+        if ((al_len(a) > plen) and al_equal(al_sub(a, 0, plen), pfx)):
+            m = xa_air_rt_s_sar_margin(fs, lb, a, k)
+            return xa_air_rt_s_sar_bounds_loop(tail(atoms), pfx, plen, fs, lb, k, (acc if (m is None) else cons(cons(al_sub(a, plen, al_len(a)), m), acc)))
+        else:
+            return xa_air_rt_s_sar_bounds_loop(tail(atoms), pfx, plen, fs, lb, k, acc)
+
+# Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs.
+def xa_air_rt_s_sar_add_bounds(fs, x, bs):
+    if (bs is None):
+        return fs
+    else:
+        len_nm = head(head(bs))
+        m = tail(head(bs))
+        fs1 = xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), x, 0)
+        fs2 = xa_air_rt_s_fact_add(fs1, x, len_nm, (0 - m))
+        fs3 = xa_air_rt_s_fact_add(fs2, xa_air_rt_s_zero(), len_nm, (0 - m))
+        return xa_air_rt_s_sar_add_bounds(fs3, x, tail(bs))
+
+# Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index.
+def xa_air_rt_s_sar_bounds(fs, e, env):
+    sc = xa_air_rt_s_scale_expr(e, env)
+    if (sc is None):
+        return None
+    else:
+        lb = xa_air_rt_s_lin(head(sc), env, fs)
+        k = tail(sc)
+        pfx = ("xa-s-sar-" + (number_to_string(k) + "-"))
+        if al_truthy(xa_air_rt_s_nonneg_p(fs, lb)):
+            return xa_air_rt_s_sar_bounds_loop(xa_air_rt_s_atoms(fs, None), pfx, al_len(pfx), fs, lb, k, None)
+        else:
+            return None
+
+# Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound.
+def xa_air_rt_s_disp_safe_p(ks, cur, max_disp):
+    if (ks is None):
+        return True
+    else:
+        s = (cur + head(ks))
+        if ((s >= 0) and (s <= max_disp)):
+            return xa_air_rt_s_disp_safe_p(tail(ks), s, max_disp)
+        else:
+            return None
+
+# Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts.
+def xa_air_rt_s_scaled_inbounds_p(idx, n, w, env, fs):
+    pk = xa_air_rt_s_lin_peel(idx, env, None)
+    sc = xa_air_rt_s_scale_expr(head(pk), env)
+    if (sc is None):
+        return None
+    else:
+        lb = xa_air_rt_s_lin(head(sc), env, fs)
+        k = tail(sc)
+        sar_atom = xa_air_rt_s_sar_atom(k, n)
+        margin = (None if (lb is None) else xa_air_rt_s_sar_margin(fs, lb, sar_atom, k))
+        return (
+            (xa_air_rt_s_disp_safe_p(tail(pk), 0, (margin - w)) if (margin >= w) else None)
+            if (not (margin is None))
+            else None
+        )
+
+# Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
 def xa_air_rt_s_assign(fs, x, e, env):
     if (not al_truthy(xa_air_rt_s_rel_p(x, env))):
         return xa_air_rt_s_elim(fs, x)
@@ -930,7 +1134,8 @@ def xa_air_rt_s_assign(fs, x, e, env):
         return xa_air_rt_s_assign_if(fs, x, e, env)
     else:
         l = xa_air_rt_s_rel_lin(e, env, fs)
-        next = xa_air_rt_s_assign_lin(fs, x, l)
+        sbs = (xa_air_rt_s_sar_bounds(fs, e, env) if (l is None) else None)
+        next = xa_air_rt_s_sar_add_bounds(xa_air_rt_s_assign_lin(fs, x, l), x, sbs)
         hi = (xa_air_rt_s_unsigned_upper(e, env, fs) if (l is None) else None)
         if (hi is None):
             return next
@@ -953,7 +1158,8 @@ def xa_air_rt_s_check_mode(idx, sl, w, env, fs):
     n = symbol_to_string(nth(1, sl))
     lo = xa_air_rt_s_nonneg_p(fs, l)
     hi = (xa_air_rt_s_prove(fs, head(l), n, (0 - (tail(l) + w))) if (not (l is None)) else None)
-    if (al_truthy(lo) and al_truthy(hi)):
+    if ((al_truthy(lo) and al_truthy(hi)) or
+        al_truthy(xa_air_rt_s_scaled_inbounds_p(idx, n, w, env, fs))):
         return sym("none")
     elif al_truthy(hi):
         return sym("neg")

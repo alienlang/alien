@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -783,38 +783,136 @@ def xa_obj_wasm_pp_inv_cmp_hi(op):
     base = (72 if (op < 80) else 83)
     return al_wrap((base + (2 if al_num_eq(k, 0) else (3 if al_num_eq(k, 1) else (0 if al_num_eq(k, 2) else 1)))))
 
-# Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+# Swapped-operand equivalent of a commutative or flippable integer binary opcode (`op(b, a) == swap(op)(a, b)`), or -1.
+def xa_obj_wasm_pp_swap_binop(op):
+    if (al_num_eq(op, 70) or
+        al_num_eq(op, 71) or
+        al_num_eq(op, 81) or
+        al_num_eq(op, 82) or
+        al_num_eq(op, 106) or
+        al_num_eq(op, 108) or
+        al_num_eq(op, 113) or
+        al_num_eq(op, 114) or
+        al_num_eq(op, 115) or
+        al_num_eq(op, 124) or
+        al_num_eq(op, 126) or
+        al_num_eq(op, 131) or
+        al_num_eq(op, 132) or
+        al_num_eq(op, 133)):
+        return op
+    elif (al_num_eq(op, 72) or
+        al_num_eq(op, 73) or
+        al_num_eq(op, 76) or
+        al_num_eq(op, 77) or
+        al_num_eq(op, 83) or
+        al_num_eq(op, 84) or
+        al_num_eq(op, 87) or
+        al_num_eq(op, 88)):
+        return al_wrap((op + 2))
+    elif (al_num_eq(op, 74) or
+        al_num_eq(op, 75) or
+        al_num_eq(op, 78) or
+        al_num_eq(op, 79) or
+        al_num_eq(op, 85) or
+        al_num_eq(op, 86) or
+        al_num_eq(op, 89) or
+        al_num_eq(op, 90)):
+        return al_wrap((op - 2))
+    else:
+        return -1
+
+# Collect the set of copy-source locals that have at least one copy alias in `copies`.
+def xa_obj_wasm_pp_aliased_srcs(ks, copies, m):
+    if (ks is None):
+        return m
+    else:
+        return xa_obj_wasm_pp_aliased_srcs(tail(ks), copies, map_put(m, copies.get(head(ks)), True))
+
+# Parse one pure push instruction (`i32.const`, `i64.const`, `global.get`, or `local.get != pend`) for set-push-get fusion.
+# Returns `(rest-after-push . emitted-rev-bytes)` or nil.
+def xa_obj_wasm_pp_simple_push(xs, pend, lp):
+    if ((xs is None) or pairp(head(xs))):
+        return None
+    else:
+        op = head(xs)
+        if (al_num_eq(op, 65) or al_num_eq(op, 66) or al_num_eq(op, 35)):
+            r = xa_obj_wasm_pp_copy_imm(op, tail(xs), cons(op, None))
+            return cons(head(r), tail(r))
+        elif al_num_eq(op, 32):
+            r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+            src = (nth(1, lp)).get(head(r))
+            u = (head(r) if (src is None) else src)
+            if (al_num_eq(head(r), pend) or
+                al_num_eq(u, pend) or
+                (not (xa_obj_wasm_pp_copy_dst(tail(r)) is None))):
+                return None
+            else:
+                return cons(tail(r), xa_obj_wasm_pp_lop(32, u, None))
+        else:
+            return None
+
+# Match `pend` (unaliased 1-use `local.set pend`) followed by `simple-push; local.get pend; comm/flip-binop`.
+# Rejects any `pend` with copy aliases (`nth 2 lp`) so eliding `local.set pend` can never break alias reads.
+def xa_obj_wasm_pp_match_spg(xs, pend, lp):
+    if ((pend < 0) or (not al_eq((nth(0, lp)).get(pend), 1)) or (not ((nth(2, lp)).get(pend) is None))):
+        return None
+    else:
+        p = xa_obj_wasm_pp_simple_push(xs, pend, lp)
+        if (p is None):
+            return None
+        else:
+            r1 = head(p)
+            if (pairp(r1) and (not pairp(head(r1))) and al_num_eq(head(r1), 32)):
+                g = xa_obj_wasm_pp_uleb(tail(r1), 0, 1)
+                r2 = tail(g)
+                if (al_num_eq(head(g), pend) and pairp(r2) and (not pairp(head(r2)))):
+                    sw = xa_obj_wasm_pp_swap_binop(head(r2))
+                    if (sw >= 0):
+                        return [tail(r2), sw, tail(p)]
+                    else:
+                        return None
+                else:
+                    return None
+            else:
+                return None
+
+# Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
 def xa_obj_wasm_pp_rw(xs, lp, d, w, pend, lc, cs, acc):
     if (xs is None):
         return cons(xa_obj_wasm_pp_flush(pend, acc), cs)
     elif pairp(head(xs)):
         return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
     else:
-        op = head(xs)
-        if al_num_eq(op, 32):
-            r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-            dst = xa_obj_wasm_pp_copy_dst(tail(r))
-            src = tail(lp).get(head(r))
-            if ((not (dst is None)) and al_eq(tail(lp).get(head(dst)), head(r))):
-                return xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
-            else:
-                return xa_obj_wasm_pp_rw_get(tail(r), (head(r) if (src is None) else src), lp, d, w, pend, lc, cs, acc)
-        elif al_num_eq(op, 33):
-            r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-            return xa_obj_wasm_pp_rw(tail(r), lp, d, w, head(r), (al_bool((pend < 0)) if al_truthy(lc) else None), cs, xa_obj_wasm_pp_flush(pend, acc))
-        elif al_num_eq(op, 34):
-            r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-            return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
-        elif (al_num_eq(op, 69) and al_truthy(lc) and (pend < 0)):
-            return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+        spg = xa_obj_wasm_pp_match_spg(xs, pend, lp)
+        if (not (spg is None)):
+            sw = nth(1, spg)
+            return xa_obj_wasm_pp_rw(nth(0, spg), lp, d, w, -1, al_bool((xa_obj_wasm_pp_inv_cmp(sw) >= 0)), cs, cons(sw, xa_obj_wasm_pp_revcat(reverse(nth(2, spg)), acc)))
         else:
-            return xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
+            op = head(xs)
+            if al_num_eq(op, 32):
+                r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+                dst = xa_obj_wasm_pp_copy_dst(tail(r))
+                src = (nth(1, lp)).get(head(r))
+                if ((not (dst is None)) and al_eq((nth(1, lp)).get(head(dst)), head(r))):
+                    return xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
+                else:
+                    return xa_obj_wasm_pp_rw_get(tail(r), (head(r) if (src is None) else src), lp, d, w, pend, lc, cs, acc)
+            elif al_num_eq(op, 33):
+                r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+                return xa_obj_wasm_pp_rw(tail(r), lp, d, w, head(r), (al_bool((pend < 0)) if al_truthy(lc) else None), cs, xa_obj_wasm_pp_flush(pend, acc))
+            elif al_num_eq(op, 34):
+                r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+                return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
+            elif (al_num_eq(op, 69) and al_truthy(lc) and (pend < 0)):
+                return xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+            else:
+                return xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
 
-# Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+# Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 def xa_obj_wasm_pp_rw_get(xs, v, lp, d, w, pend, lc, cs, acc):
     if (not al_num_eq(v, pend)):
         return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
-    elif al_eq(head(lp).get(v), 1):
+    elif (al_eq((nth(0, lp)).get(v), 1) and ((nth(2, lp)).get(v) is None)):
         return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, lc, cs, acc)
     else:
         return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
@@ -880,7 +978,8 @@ def xa_obj_wasm_pp_body_rw(body, np, locals, rv, trap_fn):
         else True
     )
     pre = (None if al_num_eq(w, 0) else (xa_obj_wasm_block(64, None) if al_num_eq(w, 1) else xa_obj_wasm_block((64 if (rv is None) else head(rv)), xa_obj_wasm_block(64, None))))
-    r = xa_obj_wasm_pp_rw(body, cons(nth(0, sc), copies), 0, w, -1, None, None, pre)
+    aliased = xa_obj_wasm_pp_aliased_srcs(map_keys(copies), copies, {})
+    r = xa_obj_wasm_pp_rw(body, [nth(0, sc), copies, aliased], 0, w, -1, None, None, pre)
     if al_num_eq(w, 0):
         return r
     else:
@@ -1008,12 +1107,108 @@ def xa_obj_wasm_pp_keep(fs, i, seen, remap, acc):
         f = head(fs)
         return xa_obj_wasm_pp_keep(tail(fs), al_wrap((i + 1)), seen, remap, cons([nth(0, f), nth(1, f), xa_obj_wasm_pp_fix(nth(2, f), remap, nth(4, f), None)], acc))
 
+# Accumulate call-site counts of targets `ts` into `m`.
+def xa_obj_wasm_pp_add_calls(ts, m):
+    if (ts is None):
+        return m
+    else:
+        return xa_obj_wasm_pp_add_calls(tail(ts), xa_obj_wasm_pp_inc(m, head(ts)))
+
+# Count total call occurrences to every function across all reachable bodies in `fs`.
+def xa_obj_wasm_pp_call_counts(fs, i, seen, m):
+    if (fs is None):
+        return m
+    elif (seen.get(i) is None):
+        return xa_obj_wasm_pp_call_counts(tail(fs), al_wrap((i + 1)), seen, m)
+    else:
+        return xa_obj_wasm_pp_call_counts(tail(fs), al_wrap((i + 1)), seen, xa_obj_wasm_pp_add_calls(nth(3, head(fs)), m))
+
+# Collect `(neg-call-count . (old-idx . fn-rec))` pairs for reachable functions so hot callees get 1-byte indices.
+def xa_obj_wasm_pp_hot_ents(fs, i, seen, cnts, acc):
+    if (fs is None):
+        return reverse(acc)
+    elif (seen.get(i) is None):
+        return xa_obj_wasm_pp_hot_ents(tail(fs), al_wrap((i + 1)), seen, cnts, acc)
+    else:
+        c = (lambda v: (0 if (v is None) else v))(cnts.get(i))
+        return xa_obj_wasm_pp_hot_ents(tail(fs), al_wrap((i + 1)), seen, cnts, cons(cons(al_wrap((0 - c)), cons(i, head(fs))), acc))
+
+# Assign consecutive new indices from `next` to sorted `(neg-cnt . (old-idx . fn-rec))` entries.
+def xa_obj_wasm_pp_hot_renum(es, next, m):
+    if (es is None):
+        return m
+    else:
+        return xa_obj_wasm_pp_hot_renum(tail(es), al_wrap((next + 1)), map_put(m, head(tail(head(es))), next))
+
+# Materialize sorted surviving functions in their final index order, renumbering calls and locals.
+def xa_obj_wasm_pp_hot_keep(es, remap, acc):
+    if (es is None):
+        return reverse(acc)
+    else:
+        f = tail(tail(head(es)))
+        return xa_obj_wasm_pp_hot_keep(tail(es), remap, cons([nth(0, f), nth(1, f), xa_obj_wasm_pp_fix(nth(2, f), remap, nth(4, f), None)], acc))
+
+# Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
+def xa_obj_wasm_pp_hot_lt(a, b):
+    return (
+        al_bool((head(a) < head(b))) or
+        (al_bool(al_num_eq(head(a), head(b))) and al_bool((head(tail(a)) < head(tail(b)))))
+    )
+
+# Merge two sorted hot-entry lists preserving `(neg-cnt, old-idx)` order.
+def xa_obj_wasm_pp_hot_merge(a, b, acc):
+    if (a is None):
+        return xa_obj_wasm_pp_revcat(b, acc)
+    elif (b is None):
+        return xa_obj_wasm_pp_revcat(a, acc)
+    elif al_truthy(xa_obj_wasm_pp_hot_lt(head(a), head(b))):
+        return xa_obj_wasm_pp_hot_merge(tail(a), b, cons(head(a), acc))
+    else:
+        return xa_obj_wasm_pp_hot_merge(a, tail(b), cons(head(b), acc))
+
+# Wrap each entry as a 1-element sorted run for tail-recursive bottom-up merge sort.
+def xa_obj_wasm_pp_hot_runs(es, acc):
+    if (es is None):
+        return acc
+    else:
+        return xa_obj_wasm_pp_hot_runs(tail(es), cons([head(es)], acc))
+
+# Merge adjacent sorted run pairs in one tail-recursive pass.
+def xa_obj_wasm_pp_hot_pass(runs, acc):
+    if (runs is None):
+        return acc
+    elif (tail(runs) is None):
+        return cons(head(runs), acc)
+    else:
+        return xa_obj_wasm_pp_hot_pass(tail(tail(runs)), cons(reverse(xa_obj_wasm_pp_hot_merge(head(runs), head(tail(runs)), None)), acc))
+
+# Repeatedly merge sorted runs until one sorted list remains (100% tail-recursive, Stage-0 safe).
+def xa_obj_wasm_pp_hot_fold(runs):
+    if (runs is None):
+        return None
+    elif (tail(runs) is None):
+        return head(runs)
+    else:
+        return xa_obj_wasm_pp_hot_fold(xa_obj_wasm_pp_hot_pass(runs, None))
+
+# Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
+def xa_obj_wasm_pp_sort_hot(es):
+    return xa_obj_wasm_pp_hot_fold(xa_obj_wasm_pp_hot_runs(es, None))
+
 # Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
-# (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices).
+# (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices). When more
+# than 128 functions survive, sort by `(neg-call-count, old-index)` so hot callees take 1-byte LEB indices.
 def xa_obj_wasm_pp_shake(fs, nimp, roots):
     seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, {}), {})
-    remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, xa_obj_wasm_pp_imp_map(0, nimp, {}))
-    return cons(xa_obj_wasm_pp_keep(fs, nimp, seen, remap, None), remap)
+    imp_m = xa_obj_wasm_pp_imp_map(0, nimp, {})
+    if (al_wrap((nimp + al_len(seen))) <= 128):
+        remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m)
+        return cons(xa_obj_wasm_pp_keep(fs, nimp, seen, remap, None), remap)
+    else:
+        cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, {})
+        sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
+        remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m)
+        return cons(xa_obj_wasm_pp_hot_keep(sorted, remap, None), remap)
 
 # Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
 def xa_obj_wasm_pp_run(body, rv):
@@ -1080,6 +1275,54 @@ def xa_obj_wasm_pp_selftest():
             "relocal-body",
             xa_obj_wasm_pp_fix(nth(0, rl), {}, nth(3, rl), None),
             [32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26]
+        ],
+        [
+            "spg-add",
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 32, 1, 124, 26], None),
+            [32, 0, 66, 5, 124, 26]
+        ],
+        [
+            "spg-lt-flip",
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 32, 2, 32, 1, 83, 69, 26], None),
+            [32, 0, 32, 2, 87, 26]
+        ],
+        [
+            "spg-i32-add",
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 65, 5, 32, 1, 106, 26], None),
+            [32, 0, 65, 5, 106, 26]
+        ],
+        [
+            "spg-i32-lt-flip",
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 32, 2, 32, 1, 72, 69, 26], None),
+            [32, 0, 32, 2, 76, 26]
+        ],
+        [
+            "spg-neg-two-reads",
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26], None),
+            [32, 0, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26]
+        ],
+        [
+            "spg-neg-push-pend",
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 32, 1, 32, 1, 124, 26], None),
+            [32, 0, 34, 1, 32, 1, 124, 26]
+        ],
+        [
+            "spg-neg-sub",
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 32, 1, 125, 26], None),
+            [32, 0, 33, 1, 66, 5, 32, 1, 125, 26]
+        ],
+        [
+            "spg-neg-tee",
+            xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26], None),
+            [32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26]
+        ],
+        [
+            "shake-ref-func",
+            nth(
+                2,
+                head(head(xa_obj_wasm_pp_shake([xa_obj_wasm_pp_rec([210, 3, 26]), xa_obj_wasm_pp_rec([16, 1]), xa_obj_wasm_pp_rec([16, 0])], 1, [1])))
+            ),
+            [210, 2, 26]
         ]
     ], None)
 
@@ -1094,6 +1337,8 @@ def xa_obj_wasm_pp_copy_selftest():
     branch = [32, 0, 33, 1, 65, 1, 4, 64, 66, 5, 33, 0, 11, 32, 1, 26]
     reload = [32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 33, 1, 32, 1, 26]
     twice = [32, 0, 33, 1, 1, 32, 1, 32, 1, 124, 26]
+    spg_alias = [32, 0, 66, 1, 124, 33, 1, 32, 1, 33, 2, 66, 5, 32, 2, 124, 26]
+    spg_alias2 = [32, 0, 66, 1, 124, 33, 1, 32, 1, 33, 2, 66, 5, 32, 2, 124, 32, 1, 124, 26]
     return xa_obj_wasm_pp_check([
         ["copy-single", xa_obj_wasm_pp_copy_test([32, 0, 33, 1, 1, 32, 1, 26]), [1, 32, 0, 26]],
         ["copy-tee-modified", xa_obj_wasm_pp_copy_test(modified), modified],
@@ -1104,6 +1349,16 @@ def xa_obj_wasm_pp_copy_selftest():
             "copy-chain",
             xa_obj_wasm_pp_copy_test([32, 0, 33, 1, 1, 32, 1, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]),
             [1, 32, 0, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]
+        ],
+        [
+            "spg-neg-aliased",
+            xa_obj_wasm_pp_copy_test(spg_alias),
+            [32, 0, 66, 1, 124, 33, 1, 66, 5, 32, 1, 124, 26]
+        ],
+        [
+            "spg-neg-aliased-extra",
+            xa_obj_wasm_pp_copy_test(spg_alias2),
+            [32, 0, 66, 1, 124, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26]
         ]
     ], None)
 
@@ -1112,7 +1367,7 @@ def xa_obj_wasm_pp_copy_selftest():
 def xa_obj_wasm_pp_selftest_cli():
     bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest())
     if (bad is None):
-        print("[PASS] wasm body post-pass self-test (18 cases)")
+        print("[PASS] wasm body post-pass self-test (29 cases)")
         return 0
     else:
         raise RuntimeError(("wasm body post-pass self-test failed: " + format_sexp(bad)))
