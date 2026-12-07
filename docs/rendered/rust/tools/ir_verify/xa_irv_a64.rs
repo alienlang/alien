@@ -5028,23 +5028,24 @@ pub fn xav_a64_verify_s_lisp_rt(comp: String, s_path: String, td: String, tag: S
 pub fn xav_a64_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
     let comp = cfg.get("compiler");
     let lp = cfg.get("file");
+    let lbl = xav_file_label(cfg);
     if (!al_truthy(&(xav_file_exists_p(lp)))) {
         xav_finish(td, t0, None, concat("source file not found: ", lp))
     } else {
         let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
         let (ok1, m1, af1, mf1, mi1) = xav_a64_verify_lisp_rt(comp, lp, td, "file_a64_o1", None, rt_tbls);
         if ok1.is_none() {
-            xav_finish(td, t0, None, concat(lp, " (AArch64 -O1): ", m1))
+            xav_finish(td, t0, None, concat(lbl, " (AArch64 -O1): ", m1))
         } else {
             let (ok2, m2, af2, mf2, mi2) = xav_a64_verify_lisp_rt(comp, lp, td, "file_a64_o2", true, rt_tbls);
             if ok2.is_none() {
-                xav_finish(td, t0, None, concat(lp, " (AArch64 -O2): ", m2))
+                xav_finish(td, t0, None, concat(lbl, " (AArch64 -O2): ", m2))
             } else {
                 xav_finish(
                     td,
                     t0,
                     true,
-                    concat("file=", lp, " a64-o1(air_fns=", af1.to_string(), ",mir_fns=", mf1.to_string(), ",mir_insts=", mi1.to_string(), ")", " a64-o2(air_fns=", af2.to_string(), ",mir_fns=", mf2.to_string(), ",mir_insts=", mi2.to_string(), ")")
+                    concat("file=", lbl, " a64-o1(air_fns=", af1.to_string(), ",mir_fns=", mf1.to_string(), ",mir_insts=", mi1.to_string(), ")", " a64-o2(air_fns=", af2.to_string(), ",mir_fns=", mf2.to_string(), ",mir_insts=", mi2.to_string(), ")")
                 )
             }
         }
