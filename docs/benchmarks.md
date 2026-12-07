@@ -393,6 +393,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
+  - In a separate [6M-row direct-on-disk Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln), packing the per-group price totals reduced Snappy PQ4 from **37.85 ms to 33.51 ms** (11.4% lower latency). These are medians of 20 interleaved process runs per build, pinned to CPUs 0–7. All five queries matched in every result cell and in scan statistics.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
