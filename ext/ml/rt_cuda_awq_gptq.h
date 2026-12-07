@@ -11003,8 +11003,9 @@ static bool rt_awq_build_perm(const int32_t *g_idx, uint32_t K, uint32_t G,
     }
     for (uint32_t g = 0; g < G; ++g) {
         if (counts[g] != 128u) {
+            uint32_t got = counts[g];
             free(counts);
-            RT_AWQ_ERR("ERR_INVALID_ARG", "GPTQ g_idx group %u has %u elements (expected 128)", g, counts[g]);
+            RT_AWQ_ERR("ERR_INVALID_ARG", "GPTQ g_idx group %u has %u elements (expected 128)", g, got);
             return false;
         }
     }
