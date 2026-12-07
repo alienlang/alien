@@ -3278,17 +3278,29 @@ function xaBeX64LowerInstOpLb(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
       const __th_4 = xaBeX64WrapRegWidth(rD, "i32", true, __th_3);
       return xaBeX64StoreGpr(d0Xloc, rD, __th_4);
     } else {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit([3n, 5n, tmp0, t0], __th_1);
-      const __th_3 = xaBeX64LoadOpGpr(head(args), rD, locMap, vmap, fr, null, dataMap, __th_2);
-      const __th_4 = xaBeX64Emit([1n, t0, rD], __th_3);
-      const __th_5 = xaBeX64Emit([138n, t0], __th_4);
-      const __th_6 = xaBeX64Emit([34n, t0, 32n], __th_5);
-      const __th_7 = xaBeX64Emit([35n, rD, 32n], __th_6);
-      const __th_8 = xaBeX64Emit([138n, rD], __th_7);
-      const __th_9 = xaBeX64Emit([25n, rD, t0], __th_8);
-      const __th_10 = xaBeX64Emit([2n, t0, 5n, tmp0], __th_9);
-      return xaBeX64StoreGpr(d0Xloc, rD, __th_10);
+      if ((!(rD === 11n))) {
+        const __th_1 = st;
+        const __th_2 = xaBeX64LoadOpGpr(head(args), rD, locMap, vmap, fr, null, dataMap, __th_1);
+        const __th_3 = xaBeX64Emit([1n, 11n, rD], __th_2);
+        const __th_4 = xaBeX64Emit([138n, 11n], __th_3);
+        const __th_5 = xaBeX64Emit([34n, 11n, 32n], __th_4);
+        const __th_6 = xaBeX64Emit([35n, rD, 32n], __th_5);
+        const __th_7 = xaBeX64Emit([138n, rD], __th_6);
+        const __th_8 = xaBeX64Emit([25n, rD, 11n], __th_7);
+        return xaBeX64StoreGpr(d0Xloc, rD, __th_8);
+      } else {
+        const __th_1 = st;
+        const __th_2 = xaBeX64Emit([3n, 5n, tmp0, t0], __th_1);
+        const __th_3 = xaBeX64LoadOpGpr(head(args), rD, locMap, vmap, fr, null, dataMap, __th_2);
+        const __th_4 = xaBeX64Emit([1n, t0, rD], __th_3);
+        const __th_5 = xaBeX64Emit([138n, t0], __th_4);
+        const __th_6 = xaBeX64Emit([34n, t0, 32n], __th_5);
+        const __th_7 = xaBeX64Emit([35n, rD, 32n], __th_6);
+        const __th_8 = xaBeX64Emit([138n, rD], __th_7);
+        const __th_9 = xaBeX64Emit([25n, rD, t0], __th_8);
+        const __th_10 = xaBeX64Emit([2n, t0, 5n, tmp0], __th_9);
+        return xaBeX64StoreGpr(d0Xloc, rD, __th_10);
+      }
     }
   } else {
     throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));

@@ -836,6 +836,11 @@ func xaBeX64EmitAluGpr(rrOp any, riOp any, dstXloc any, opA0 any, opB0 any, dty 
 			__th_1 := st1
 			__th_2 := xaBeX64Emit([]any{rrOp, dg, func() any { if (ag >= 0) { return ag }; return 11 }()}, __th_1)
 			return xaBeX64WrapRegWidth(dg, dty, true, __th_2)
+		} else if (alTruthy(commP) && (ag >= 0) && (bg < 0) && (!(ag == dg))) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(opB, dg, locMap, vmap, fr, nil, dataMap, __th_1)
+			__th_3 := xaBeX64Emit([]any{rrOp, dg, ag}, __th_2)
+			return xaBeX64WrapRegWidth(dg, dty, true, __th_3)
 		} else if ((bg == dg) && (!(alEqual(aXloc, bXloc)))) {
 			__th_1 := st
 			__th_2 := xaBeX64Emit([]any{1, 11, bg}, __th_1)
@@ -1355,6 +1360,10 @@ func xaBeX64EmitAddrAdd(addrReg any, opBase any, opOff any, locMap any, vmap any
 			__th_1 := st
 			__th_2 := xaBeX64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, nil, dataMap, __th_1)
 			return xaBeX64Emit([]any{23, addrReg, og}, __th_2)
+		} else if (alTruthy(bVarP) && (bg >= 0) && (!(bg == addrReg))) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(opOff, addrReg, locMap, vmap, fr, nil, dataMap, __th_1)
+			return xaBeX64Emit([]any{23, addrReg, bg}, __th_2)
 		} else {
 			t0 := xaBeX64PickGprTemp(func() any { if (bg >= 0) { return []any{addrReg, bg} }; return []any{addrReg} }())
 			tmp2 := xaBeX64FrTmp2(fr)

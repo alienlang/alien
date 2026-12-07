@@ -3392,17 +3392,28 @@ def xa_be_x64_lower_inst_op_lb(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             __th_4 = xa_be_x64_wrap_reg_width(r_d, "i32", True, __th_3)
             return xa_be_x64_store_gpr(d0_xloc, r_d, __th_4)
         else:
-            __th_1 = st
-            __th_2 = xa_be_x64_emit([3, 5, tmp0, t0], __th_1)
-            __th_3 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_2)
-            __th_4 = xa_be_x64_emit([1, t0, r_d], __th_3)
-            __th_5 = xa_be_x64_emit([138, t0], __th_4)
-            __th_6 = xa_be_x64_emit([34, t0, 32], __th_5)
-            __th_7 = xa_be_x64_emit([35, r_d, 32], __th_6)
-            __th_8 = xa_be_x64_emit([138, r_d], __th_7)
-            __th_9 = xa_be_x64_emit([25, r_d, t0], __th_8)
-            __th_10 = xa_be_x64_emit([2, t0, 5, tmp0], __th_9)
-            return xa_be_x64_store_gpr(d0_xloc, r_d, __th_10)
+            if (not al_num_eq(r_d, 11)):
+                __th_1 = st
+                __th_2 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1)
+                __th_3 = xa_be_x64_emit([1, 11, r_d], __th_2)
+                __th_4 = xa_be_x64_emit([138, 11], __th_3)
+                __th_5 = xa_be_x64_emit([34, 11, 32], __th_4)
+                __th_6 = xa_be_x64_emit([35, r_d, 32], __th_5)
+                __th_7 = xa_be_x64_emit([138, r_d], __th_6)
+                __th_8 = xa_be_x64_emit([25, r_d, 11], __th_7)
+                return xa_be_x64_store_gpr(d0_xloc, r_d, __th_8)
+            else:
+                __th_1 = st
+                __th_2 = xa_be_x64_emit([3, 5, tmp0, t0], __th_1)
+                __th_3 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_2)
+                __th_4 = xa_be_x64_emit([1, t0, r_d], __th_3)
+                __th_5 = xa_be_x64_emit([138, t0], __th_4)
+                __th_6 = xa_be_x64_emit([34, t0, 32], __th_5)
+                __th_7 = xa_be_x64_emit([35, r_d, 32], __th_6)
+                __th_8 = xa_be_x64_emit([138, r_d], __th_7)
+                __th_9 = xa_be_x64_emit([25, r_d, t0], __th_8)
+                __th_10 = xa_be_x64_emit([2, t0, 5, tmp0], __th_9)
+                return xa_be_x64_store_gpr(d0_xloc, r_d, __th_10)
     else:
         raise RuntimeError(("Unsupported AIR-L instruction in xa_be_x64: " + opstr))
 
