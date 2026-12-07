@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 30 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 31 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4371,6 +4371,190 @@ func xavA64W6PosCases() []any {
 				},
 			),
 		},
+		[]any{
+			"a64-pos-vec-sub-bitwise-ishld",
+			true,
+			xavA64Dump(
+				"xfn_w7p1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7p1"},
+					[]any{alSym("v-sub"), alSym("d2"), 0, 1, 2},
+					[]any{alSym("v-fsub"), alSym("d2"), 3, 0, 1},
+					[]any{alSym("v-fsub"), alSym("s4"), 4, 2, 3},
+					[]any{alSym("v-and"), alSym("b16"), 5, 0, 1},
+					[]any{alSym("v-eor"), alSym("b16"), 6, 5, 2},
+					[]any{alSym("v-eor"), 7, 6, 3},
+					[]any{alSym("dmb-ishld")},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-vec-sub-d8-save-restore",
+			true,
+			xavA64Dump(
+				"xfn_w7p2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7p2"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 16},
+					[]any{alSym("str-q"), 8, 31, 0},
+					[]any{alSym("v-fsub"), alSym("d2"), 8, 0, 1},
+					[]any{alSym("v-eor"), 8, 8, 2},
+					[]any{alSym("ldr-q"), 8, 31, 0},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+	}
+}
+
+// Negative AArch64 MIR fixtures for v-sub/v-fsub/v-and/v-eor operand validation, d8..d15 saves, and fsa-m taint.
+// local
+func xavA64NegVecCases() []any {
+	return []any{
+		[]any{
+			"a64-neg-v-fsub-bad-arr",
+			nil,
+			xavA64Dump(
+				"xfn_w7n1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n1"},
+					[]any{alSym("v-fsub"), alSym("b16"), 0, 1, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"invalid NEON 3-reg",
+		},
+		[]any{
+			"a64-neg-v-and-bad-arr",
+			nil,
+			xavA64Dump(
+				"xfn_w7n2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n2"},
+					[]any{alSym("v-and"), alSym("s4"), 0, 1, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"invalid NEON 3-reg",
+		},
+		[]any{
+			"a64-neg-v-eor-bad-arr",
+			nil,
+			xavA64Dump(
+				"xfn_w7n3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n3"},
+					[]any{alSym("v-eor"), alSym("d2"), 0, 1, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"invalid NEON v-eor",
+		},
+		[]any{
+			"a64-neg-v-eor-4arg-bad-reg",
+			nil,
+			xavA64Dump(
+				"xfn_w7n4",
+				[]any{[]any{alSym("lbl"), "xfn_w7n4"}, []any{alSym("v-eor"), 32, 0, 1}, []any{alSym("ret")}},
+			),
+			"invalid NEON v-eor",
+		},
+		[]any{
+			"a64-neg-v-sub-bad-reg",
+			nil,
+			xavA64Dump(
+				"xfn_w7n5",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n5"},
+					[]any{alSym("v-sub"), alSym("d2"), 32, 0, 1},
+					[]any{alSym("ret")},
+				},
+			),
+			"invalid NEON 3-reg",
+		},
+		[]any{
+			"a64-neg-v-fsub-d8-clobber",
+			nil,
+			xavA64Dump(
+				"xfn_w7n6",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n6"},
+					[]any{alSym("v-fsub"), alSym("d2"), 8, 0, 1},
+					[]any{alSym("ret")},
+				},
+			),
+			"callee-saved",
+		},
+		[]any{
+			"a64-neg-v-sub-d9-clobber",
+			nil,
+			xavA64Dump(
+				"xfn_w7n7",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n7"},
+					[]any{alSym("v-sub"), alSym("s4"), 9, 0, 1},
+					[]any{alSym("ret")},
+				},
+			),
+			"callee-saved",
+		},
+		[]any{
+			"a64-neg-v-and-d10-clobber",
+			nil,
+			xavA64Dump(
+				"xfn_w7n8",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n8"},
+					[]any{alSym("v-and"), alSym("b16"), 10, 0, 1},
+					[]any{alSym("ret")},
+				},
+			),
+			"callee-saved",
+		},
+		[]any{
+			"a64-neg-v-eor-5arg-d11-clobber",
+			nil,
+			xavA64Dump(
+				"xfn_w7n9",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n9"},
+					[]any{alSym("v-eor"), alSym("b16"), 11, 0, 1},
+					[]any{alSym("ret")},
+				},
+			),
+			"callee-saved",
+		},
+		[]any{
+			"a64-neg-v-eor-4arg-d12-clobber",
+			nil,
+			xavA64Dump(
+				"xfn_w7n10",
+				[]any{[]any{alSym("lbl"), "xfn_w7n10"}, []any{alSym("v-eor"), 12, 0, 1}, []any{alSym("ret")}},
+			),
+			"callee-saved",
+		},
+		[]any{
+			"a64-neg-v-eor-4arg-fsa-launder",
+			nil,
+			xavA64Dump(
+				"xfn_w7n11",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w7n11"},
+					[]any{alSym("adr-lbl"), 0, "xglb_secret"},
+					[]any{alSym("fmov-dx"), 0, 0},
+					[]any{alSym("v-eor"), 1, 0, 2},
+					[]any{alSym("fmov-xd"), 3, 1},
+					[]any{alSym("str-x"), 4, 3, 0},
+					[]any{alSym("ret")},
+				},
+			),
+			"static code/data label",
+		},
 	}
 }
 
@@ -4525,7 +4709,7 @@ func xavA64RunRealDumps(comp string, td string, rtA []any, rtB []any, verbose an
 	}
 }
 
-// Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
+// Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
 // Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
 func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
@@ -4550,7 +4734,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 										xavA64NegW6A7CasesB(),
 										append(
 											xavA64NegW6A6Cases(),
-											append(xavA64NegW6BCases(), append(xavA64NegW6CatchCases(), xavA64NegW6ReviewCases())),
+											append(
+												xavA64NegW6BCases(),
+												append(xavA64NegW6CatchCases(), append(xavA64NegW6ReviewCases(), xavA64NegVecCases())),
+											),
 										),
 									),
 								),

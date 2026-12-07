@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 30 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 31 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3282,6 +3282,119 @@ function xavA64W6PosCases(): readonly unknown[] {
         [sym("ldr-x"), 16n, 9n, 24n],
         [sym("br"), 16n]
       ])
+    ],
+    [
+      "a64-pos-vec-sub-bitwise-ishld",
+      true,
+      xavA64Dump("xfn_w7p1", [
+        [sym("lbl"), "xfn_w7p1"],
+        [sym("v-sub"), sym("d2"), 0n, 1n, 2n],
+        [sym("v-fsub"), sym("d2"), 3n, 0n, 1n],
+        [sym("v-fsub"), sym("s4"), 4n, 2n, 3n],
+        [sym("v-and"), sym("b16"), 5n, 0n, 1n],
+        [sym("v-eor"), sym("b16"), 6n, 5n, 2n],
+        [sym("v-eor"), 7n, 6n, 3n],
+        [sym("dmb-ishld")],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-vec-sub-d8-save-restore",
+      true,
+      xavA64Dump("xfn_w7p2", [
+        [sym("lbl"), "xfn_w7p2"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("str-q"), 8n, 31n, 0n],
+        [sym("v-fsub"), sym("d2"), 8n, 0n, 1n],
+        [sym("v-eor"), 8n, 8n, 2n],
+        [sym("ldr-q"), 8n, 31n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ])
+    ]
+  ];
+}
+
+/** Negative AArch64 MIR fixtures for v-sub/v-fsub/v-and/v-eor operand validation, d8..d15 saves, and fsa-m taint. */
+// local
+function xavA64NegVecCases(): readonly unknown[] {
+  return [
+    [
+      "a64-neg-v-fsub-bad-arr",
+      null,
+      xavA64Dump("xfn_w7n1", [[sym("lbl"), "xfn_w7n1"], [sym("v-fsub"), sym("b16"), 0n, 1n, 2n], [sym("ret")]]),
+      "invalid NEON 3-reg"
+    ],
+    [
+      "a64-neg-v-and-bad-arr",
+      null,
+      xavA64Dump("xfn_w7n2", [[sym("lbl"), "xfn_w7n2"], [sym("v-and"), sym("s4"), 0n, 1n, 2n], [sym("ret")]]),
+      "invalid NEON 3-reg"
+    ],
+    [
+      "a64-neg-v-eor-bad-arr",
+      null,
+      xavA64Dump("xfn_w7n3", [[sym("lbl"), "xfn_w7n3"], [sym("v-eor"), sym("d2"), 0n, 1n, 2n], [sym("ret")]]),
+      "invalid NEON v-eor"
+    ],
+    [
+      "a64-neg-v-eor-4arg-bad-reg",
+      null,
+      xavA64Dump("xfn_w7n4", [[sym("lbl"), "xfn_w7n4"], [sym("v-eor"), 32n, 0n, 1n], [sym("ret")]]),
+      "invalid NEON v-eor"
+    ],
+    [
+      "a64-neg-v-sub-bad-reg",
+      null,
+      xavA64Dump("xfn_w7n5", [[sym("lbl"), "xfn_w7n5"], [sym("v-sub"), sym("d2"), 32n, 0n, 1n], [sym("ret")]]),
+      "invalid NEON 3-reg"
+    ],
+    [
+      "a64-neg-v-fsub-d8-clobber",
+      null,
+      xavA64Dump("xfn_w7n6", [[sym("lbl"), "xfn_w7n6"], [sym("v-fsub"), sym("d2"), 8n, 0n, 1n], [sym("ret")]]),
+      "callee-saved"
+    ],
+    [
+      "a64-neg-v-sub-d9-clobber",
+      null,
+      xavA64Dump("xfn_w7n7", [[sym("lbl"), "xfn_w7n7"], [sym("v-sub"), sym("s4"), 9n, 0n, 1n], [sym("ret")]]),
+      "callee-saved"
+    ],
+    [
+      "a64-neg-v-and-d10-clobber",
+      null,
+      xavA64Dump("xfn_w7n8", [[sym("lbl"), "xfn_w7n8"], [sym("v-and"), sym("b16"), 10n, 0n, 1n], [sym("ret")]]),
+      "callee-saved"
+    ],
+    [
+      "a64-neg-v-eor-5arg-d11-clobber",
+      null,
+      xavA64Dump("xfn_w7n9", [[sym("lbl"), "xfn_w7n9"], [sym("v-eor"), sym("b16"), 11n, 0n, 1n], [sym("ret")]]),
+      "callee-saved"
+    ],
+    [
+      "a64-neg-v-eor-4arg-d12-clobber",
+      null,
+      xavA64Dump("xfn_w7n10", [[sym("lbl"), "xfn_w7n10"], [sym("v-eor"), 12n, 0n, 1n], [sym("ret")]]),
+      "callee-saved"
+    ],
+    [
+      "a64-neg-v-eor-4arg-fsa-launder",
+      null,
+      xavA64Dump("xfn_w7n11", [
+        [sym("lbl"), "xfn_w7n11"],
+        [sym("adr-lbl"), 0n, "xglb_secret"],
+        [sym("fmov-dx"), 0n, 0n],
+        [sym("v-eor"), 1n, 0n, 2n],
+        [sym("fmov-xd"), 3n, 1n],
+        [sym("str-x"), 4n, 3n, 0n],
+        [sym("ret")]
+      ]),
+      "static code/data label"
     ]
   ];
 }
@@ -3437,7 +3550,7 @@ function xavA64RunRealDumps(comp: string, td: string, rtA: readonly unknown[], r
 }
 
 /**
- * Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
+ * Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
  * Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
  */
 /** @caps (!fs !exec !try) */
@@ -3463,7 +3576,10 @@ export function xavRunA64Selftest(comp: string, td: string, rtA: readonly unknow
                     xavA64NegW6A7CasesB(),
                     append(
                       xavA64NegW6A6Cases(),
-                      append(xavA64NegW6BCases(), append(xavA64NegW6CatchCases(), xavA64NegW6ReviewCases()))
+                      append(
+                        xavA64NegW6BCases(),
+                        append(xavA64NegW6CatchCases(), append(xavA64NegW6ReviewCases(), xavA64NegVecCases()))
+                      )
                     )
                   )
                 )

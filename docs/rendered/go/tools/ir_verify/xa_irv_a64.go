@@ -257,7 +257,7 @@ func xavA64PrivOpP(op any) bool {
 func xavA64VArrP(op any, arr any) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"):
+	case alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"):
 		return (alEq(arr, alSym("s2")) || alEq(arr, alSym("s4")) || alEq(arr, alSym("d2")))
 	case alSym("v-mul"), alSym("v-mla"):
 		return (alEq(arr, alSym("b8")) ||
@@ -272,7 +272,7 @@ func xavA64VArrP(op any, arr any) bool {
 			alEq(arr, alSym("h4")) ||
 			alEq(arr, alSym("h8")) ||
 			alEq(arr, alSym("s4")))
-	case alSym("v-orr"):
+	case alSym("v-orr"), alSym("v-and"), alSym("v-eor"):
 		return (alEq(arr, alSym("b8")) || alEq(arr, alSym("b16")))
 	default:
 		return (alEq(arr, alSym("b8")) ||
@@ -698,7 +698,7 @@ func xavA64ChkInstG2(ins []any, fnName string, idx int64, op any, n int64) strin
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid indirect branch operand")
 		}
-	case alSym("ret"), alSym("nop"), alSym("dmb-ish"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"):
+	case alSym("ret"), alSym("nop"), alSym("dmb-ish"), alSym("dmb-ishld"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"):
 		if (n == 1) {
 			return ""
 		} else {
@@ -716,7 +716,7 @@ func xavA64ChkInstG2(ins []any, fnName string, idx int64, op any, n int64) strin
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid brk immediate")
 		}
-	case alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"):
+	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-and"):
 		if ((n == 5) &&
 			alTruthy(xavA64VArrP(op, nth(1, ins))) &&
 			alTruthy(xavA64Reg31P(nth(2, ins))) &&
@@ -725,6 +725,20 @@ func xavA64ChkInstG2(ins []any, fnName string, idx int64, op any, n int64) strin
 			return ""
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid NEON 3-reg operand")
+		}
+	case alSym("v-eor"):
+		if (((n == 5) &&
+				alTruthy(xavA64VArrP(op, nth(1, ins))) &&
+				alTruthy(xavA64Reg31P(nth(2, ins))) &&
+				alTruthy(xavA64Reg31P(nth(3, ins))) &&
+				alTruthy(xavA64Reg31P(nth(4, ins)))) ||
+			((n == 4) &&
+				alTruthy(xavA64Reg31P(nth(1, ins))) &&
+				alTruthy(xavA64Reg31P(nth(2, ins))) &&
+				alTruthy(xavA64Reg31P(nth(3, ins))))) {
+			return ""
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid NEON v-eor operand")
 		}
 	case alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-rev32"), alSym("v-sha256su0"):
 		if ((n == 3) && alTruthy(xavA64Reg31P(nth(1, ins))) && alTruthy(xavA64Reg31P(nth(2, ins)))) {
@@ -972,7 +986,7 @@ func xavA64GprWriteMask(ins []any) int64 {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("lbl"), alSym("b"), alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("br"), alSym("ret"), alSym("nop"), alSym("align32"), alSym("dmb-ish"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("brk"), alSym("cmp-r"), alSym("cmp-sp"), alSym("cmp-r-asr63"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmp-i"), alSym("cmp-i12"), alSym("cmn-i"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("tst-bm"), alSym("tst-bm0"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("str-d"), alSym("str-s"), alSym("str-q"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("stur-d"), alSym("stur-s"), alSym("stur-q"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stp-off"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldr-q"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dd"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("fmov-di"), alSym("v-rev32"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su0"), alSym("v-sha256su1"):
+	case alSym("lbl"), alSym("b"), alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("br"), alSym("ret"), alSym("nop"), alSym("align32"), alSym("dmb-ish"), alSym("dmb-ishld"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("brk"), alSym("cmp-r"), alSym("cmp-sp"), alSym("cmp-r-asr63"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmp-i"), alSym("cmp-i12"), alSym("cmn-i"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("tst-bm"), alSym("tst-bm0"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("str-d"), alSym("str-s"), alSym("str-q"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"), alSym("stur-d"), alSym("stur-s"), alSym("stur-q"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stp-off"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldr-q"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dd"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("fmov-di"), alSym("v-rev32"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su0"), alSym("v-sha256su1"):
 		return 0
 	case alSym("bl"), alSym("blr"):
 		return (262143 | xavBit(30))
@@ -1046,7 +1060,7 @@ func xavA64GprValReadMask(ins []any) int64 {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("lbl"), alSym("b"), alSym("bl"), alSym("bcond"), alSym("ret"), alSym("nop"), alSym("align32"), alSym("dmb-ish"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("brk"), alSym("movz"), alSym("movn"), alSym("cset"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldr-q"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldur-q"), alSym("ldp-post"), alSym("ldp-off"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dd"), alSym("fmov-xd"), alSym("fcvtzs-xd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fmov-xs"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("fmov-di"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("v-rev32"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su0"), alSym("v-sha256su1"):
+	case alSym("lbl"), alSym("b"), alSym("bl"), alSym("bcond"), alSym("ret"), alSym("nop"), alSym("align32"), alSym("dmb-ish"), alSym("dmb-ishld"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("brk"), alSym("movz"), alSym("movn"), alSym("cset"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldr-q"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldur-q"), alSym("ldp-post"), alSym("ldp-off"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dd"), alSym("fmov-xd"), alSym("fcvtzs-xd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fmov-xs"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("fmov-di"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("v-rev32"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su0"), alSym("v-sha256su1"):
 		return 0
 	case alSym("movk"):
 		return xavA64RegBit(nth(1, ins), nil)
@@ -1990,8 +2004,10 @@ func xavA64FpDestMask(ins []any) int64 {
 		return xavA64Vbit(nth(1, ins))
 	case alSym("ldp-d-off"), alSym("ldp-q-off"):
 		return (xavA64Vbit(nth(1, ins)) | xavA64Vbit(nth(2, ins)))
-	case alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"), alSym("v-ushr"), alSym("v-usra"), alSym("v-dup-elt"):
+	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"), alSym("v-ushr"), alSym("v-usra"), alSym("v-dup-elt"):
 		return xavA64Vbit(nth(2, ins))
+	case alSym("v-eor"):
+		return xavA64Vbit(func() any { if (xavListLen(ins) == 4) { return nth(1, ins) }; return nth(2, ins) }())
 	default:
 		return 0
 	}
@@ -2019,8 +2035,14 @@ func xavA64FpSrcMask(ins []any) int64 {
 		return (xavA64Vbit(nth(1, ins)) | xavA64Vbit(nth(2, ins)))
 	case alSym("fmadd-d"), alSym("fmadd-s"), alSym("fmsub-d"), alSym("fmsub-s"):
 		return (xavA64Vbit(nth(2, ins)) | (xavA64Vbit(nth(3, ins)) | xavA64Vbit(nth(4, ins))))
-	case alSym("v-add"), alSym("v-mul"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"):
+	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-and"):
 		return (xavA64Vbit(nth(3, ins)) | xavA64Vbit(nth(4, ins)))
+	case alSym("v-eor"):
+		if (xavListLen(ins) == 4) {
+			return (xavA64Vbit(nth(2, ins)) | xavA64Vbit(nth(3, ins)))
+		} else {
+			return (xavA64Vbit(nth(3, ins)) | xavA64Vbit(nth(4, ins)))
+		}
 	case alSym("v-mla"), alSym("v-fmla"):
 		return (xavA64Vbit(nth(2, ins)) | (xavA64Vbit(nth(3, ins)) | xavA64Vbit(nth(4, ins))))
 	case alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-ushr"), alSym("v-dup-elt"):

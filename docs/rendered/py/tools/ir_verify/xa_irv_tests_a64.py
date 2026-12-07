@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 30 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 31 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3175,6 +3175,118 @@ def xav_a64_w6_pos_cases() -> list[Any]:
                 [sym("ldr-x"), 16, 9, 24],
                 [sym("br"), 16]
             ])
+        ],
+        [
+            "a64-pos-vec-sub-bitwise-ishld",
+            True,
+            xav_a64_dump("xfn_w7p1", [
+                [sym("lbl"), "xfn_w7p1"],
+                [sym("v-sub"), sym("d2"), 0, 1, 2],
+                [sym("v-fsub"), sym("d2"), 3, 0, 1],
+                [sym("v-fsub"), sym("s4"), 4, 2, 3],
+                [sym("v-and"), sym("b16"), 5, 0, 1],
+                [sym("v-eor"), sym("b16"), 6, 5, 2],
+                [sym("v-eor"), 7, 6, 3],
+                [sym("dmb-ishld")],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-pos-vec-sub-d8-save-restore",
+            True,
+            xav_a64_dump("xfn_w7p2", [
+                [sym("lbl"), "xfn_w7p2"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 16],
+                [sym("str-q"), 8, 31, 0],
+                [sym("v-fsub"), sym("d2"), 8, 0, 1],
+                [sym("v-eor"), 8, 8, 2],
+                [sym("ldr-q"), 8, 31, 0],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ]
+    ]
+
+# Negative AArch64 MIR fixtures for v-sub/v-fsub/v-and/v-eor operand validation, d8..d15 saves, and fsa-m taint.
+# local
+def xav_a64_neg_vec_cases() -> list[Any]:
+    return [
+        [
+            "a64-neg-v-fsub-bad-arr",
+            None,
+            xav_a64_dump("xfn_w7n1", [[sym("lbl"), "xfn_w7n1"], [sym("v-fsub"), sym("b16"), 0, 1, 2], [sym("ret")]]),
+            "invalid NEON 3-reg"
+        ],
+        [
+            "a64-neg-v-and-bad-arr",
+            None,
+            xav_a64_dump("xfn_w7n2", [[sym("lbl"), "xfn_w7n2"], [sym("v-and"), sym("s4"), 0, 1, 2], [sym("ret")]]),
+            "invalid NEON 3-reg"
+        ],
+        [
+            "a64-neg-v-eor-bad-arr",
+            None,
+            xav_a64_dump("xfn_w7n3", [[sym("lbl"), "xfn_w7n3"], [sym("v-eor"), sym("d2"), 0, 1, 2], [sym("ret")]]),
+            "invalid NEON v-eor"
+        ],
+        [
+            "a64-neg-v-eor-4arg-bad-reg",
+            None,
+            xav_a64_dump("xfn_w7n4", [[sym("lbl"), "xfn_w7n4"], [sym("v-eor"), 32, 0, 1], [sym("ret")]]),
+            "invalid NEON v-eor"
+        ],
+        [
+            "a64-neg-v-sub-bad-reg",
+            None,
+            xav_a64_dump("xfn_w7n5", [[sym("lbl"), "xfn_w7n5"], [sym("v-sub"), sym("d2"), 32, 0, 1], [sym("ret")]]),
+            "invalid NEON 3-reg"
+        ],
+        [
+            "a64-neg-v-fsub-d8-clobber",
+            None,
+            xav_a64_dump("xfn_w7n6", [[sym("lbl"), "xfn_w7n6"], [sym("v-fsub"), sym("d2"), 8, 0, 1], [sym("ret")]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-sub-d9-clobber",
+            None,
+            xav_a64_dump("xfn_w7n7", [[sym("lbl"), "xfn_w7n7"], [sym("v-sub"), sym("s4"), 9, 0, 1], [sym("ret")]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-and-d10-clobber",
+            None,
+            xav_a64_dump("xfn_w7n8", [[sym("lbl"), "xfn_w7n8"], [sym("v-and"), sym("b16"), 10, 0, 1], [sym("ret")]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-eor-5arg-d11-clobber",
+            None,
+            xav_a64_dump("xfn_w7n9", [[sym("lbl"), "xfn_w7n9"], [sym("v-eor"), sym("b16"), 11, 0, 1], [sym("ret")]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-eor-4arg-d12-clobber",
+            None,
+            xav_a64_dump("xfn_w7n10", [[sym("lbl"), "xfn_w7n10"], [sym("v-eor"), 12, 0, 1], [sym("ret")]]),
+            "callee-saved"
+        ],
+        [
+            "a64-neg-v-eor-4arg-fsa-launder",
+            None,
+            xav_a64_dump("xfn_w7n11", [
+                [sym("lbl"), "xfn_w7n11"],
+                [sym("adr-lbl"), 0, "xglb_secret"],
+                [sym("fmov-dx"), 0, 0],
+                [sym("v-eor"), 1, 0, 2],
+                [sym("fmov-xd"), 3, 1],
+                [sym("str-x"), 4, 3, 0],
+                [sym("ret")]
+            ]),
+            "static code/data label"
         ]
     ]
 
@@ -3308,7 +3420,7 @@ def xav_a64_run_real_dumps(comp: str, td: str, rt_a: list[Any], rt_b: list[Any],
                             )
                             return (True, tot_f, tot_i, logs, None)
 
-# Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
+# Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
 # Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 # !caps: (!fs !exec !try)
 def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[Any]:
@@ -3335,7 +3447,7 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                             xav_a64_neg_w6_a6_cases(),
                                             append(
                                                 xav_a64_neg_w6_b_cases(),
-                                                append(xav_a64_neg_w6_catch_cases(), xav_a64_neg_w6_review_cases())
+                                                append(xav_a64_neg_w6_catch_cases(), append(xav_a64_neg_w6_review_cases(), xav_a64_neg_vec_cases()))
                                             )
                                         )
                                     )
