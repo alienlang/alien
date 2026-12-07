@@ -561,7 +561,7 @@
   (if (null (and (pairp lv) (xa-proper-list-p lv) (>= (xa-list-len lv) 2) (xa-ref-binder-sym-p (car lv))
                  (xa-ref-preds-shape-p (cdr lv))))
     (xa-ref-mark-err nm)
-    (let* ((_fv (xa-ref-fv-chk-preds (cdr lv) (car lv) (cat "type " nm)))
+    (let* ((_fv (xa-ref-fv-chk-preds (cdr lv) (car lv) (cat "type " nm) nil))
            (_fe (xa-fe-scan-forms-opts (cdr lv) nil)))
       t)))
 
@@ -701,24 +701,42 @@
                    (if rec-p isrec (and (null isrec) (xa-ref-talias-target-p tg tnames))))))
       (xa-ref-foreign-split (cdr names) ct rec-p tnames (if take (xa-avl-put (car names) tg acc) acc)))))
 
-;; Builds `(rtab tnames)` for a unit seeded with the foreign tables `ft`: local refined aliases (a local alias whose
-;; chain reaches a foreign refined alias inherits its levels), foreign refined aliases, record aliases, and local
-;; plus foreign container aliases.
+;; Builds `(rtab tnames rtabl tnr raw)` for a unit seeded with the foreign tables `ft`: local refined aliases (a local
+;; alias whose chain reaches a foreign refined alias inherits its levels) and foreign refined aliases, their predicates'
+;; `lambda`s and typed binders lowered (`xa-ref-lower-lams`), record aliases, and local plus foreign container aliases.
+;; The alias audits run first: a refined alias's predicate may name no refined or record alias (`xa-ref-chk-no-self`),
+;; a record alias's field specs no record alias (`xa-ref-chk-rec-self`), and record alias declarations and exported
+;; aliases take the hygiene, type-parameter and private-helper checks. `rtabl` is `rtab` with the record aliases' field
+;; specs lowered for the lambda pass (`xa-ref-lower-ratab`), `tnr` the type names carrying the record alias table, and
+;; `raw` the table with every predicate as written, which the unit's interface marks publish (`xa-ref-export-marks`).
 (def xa-ref-build-tabs (forms ft)
-  (let* ((tnames (xa-ref-collect-tnames forms nil))
+  (let* ((tnames (xa-ref-collect-vars forms (xa-ref-collect-tnames forms nil)))
          (col (xa-ref-collect-refs forms tnames nil nil nil))
          (lt (car ft))
          (tab (if (null lt) (nth 0 col) (xa-avl-put " ?foreign" lt (nth 0 col))))
          (rtab00 (xa-ref-resolve-all (nth 2 col) tab (nth 1 col) nil))
          (rtab0 (if (null lt) rtab00 (xa-ref-add-foreign (xa-avl-keys-stk (list lt) nil) lt rtab00)))
          (ratab (xa-ref-foreign-rec-aliases (cdr ft) (xa-rec-collect-aliases forms nil)))
+         (rset (xa-ref-rec-alias-set forms (xa-avl-keys-stk (list ratab) nil)))
+         (_self (xa-ref-chk-no-self (nth 2 col) rtab0 (xa-ref-set-union (xa-avl-keys-stk (list rset) nil) rtab0)))
+         (_rself (xa-ref-chk-rec-self forms rset tnames))
+         (rtab1 (xa-ref-lower-lams (xa-append-fast (nth 2 col) (xa-avl-keys-stk (list lt) nil)) rtab0 tnames rtab0))
          (ctab0 (xa-ref-collect-ctr-aliases forms tnames (xa-ref-foreign-ctr-aliases (cdr ft) tnames)))
          (ctab (if (null ctab0) nil (xa-ref-ctr-prune (xa-avl-keys-stk (list ctab0) nil) ctab0 nil)))
-         (rtab1 (if (null ratab) rtab0 (xa-avl-put " ?recalias" ratab rtab0)))
-         (rtab (if (null ctab) rtab1 (xa-avl-put " ?ctralias" ctab rtab1)))
-         (_self (xa-ref-chk-no-self (nth 2 col) rtab))
-         (_tfv (xa-ref-fv-chk-type-forms forms tnames)))
-    (list rtab tnames)))
+         (rtab2 (if (null ratab) rtab1 (xa-avl-put " ?recalias" ratab rtab1)))
+         (rtab (if (null ctab) rtab2 (xa-avl-put " ?ctralias" ctab rtab2)))
+         (raw2 (if (null ratab) rtab0 (xa-avl-put " ?recalias" ratab rtab0)))
+         (raw (if (null ctab) raw2 (xa-avl-put " ?ctralias" ctab raw2)))
+         (tnr (if (null ratab) tnames (xa-avl-put " ?recalias" ratab tnames)))
+         (_rcyc (xa-ref-chk-rec-cycles forms ratab ctab tnames))
+         (_tfv (xa-ref-fv-chk-type-forms forms tnames))
+         (_dec (xa-ref-chk-rec-decls forms rtab tnames))
+         (_exp (xa-ref-chk-exported forms (nth 2 col) rtab tnames))
+         (rtabl (if (null ratab)
+                  rtab
+                  (xa-avl-put " ?recalias" (xa-ref-lower-ratab (xa-avl-keys-stk (list ratab) nil) ratab rtab1 tnames nil)
+                    rtab))))
+    (list rtab tnames rtabl tnr raw)))
 
 ;; Runs the free-variable check over the inline refinement specs nested inside every compound `(type Name T)` target
 ;; (container elements, `(? ...)`, record fields): an alias is expanded at every use site, so such a predicate may
@@ -745,7 +763,7 @@
         ((and (equal (xa-list-len x) 2) (xa-rec-sym-is-p (car x) "?")) (xa-ref-fv-chk-type (cons (nth 1 x) rem) tnames ctx (+ n 1)))
         ((xa-rec-type-p x) (xa-ref-fv-chk-type (xa-rec-ref-scan-items (cdr x) rem) tnames ctx (+ n 1)))
         ((equal (xa-ref-spec-kind x tnames nil) 2)
-         (let ((_f (xa-ref-fv-chk-preds (cdr (cdr x)) (nth 1 x) ctx))) (xa-ref-fv-chk-type rem tnames ctx (+ n 1))))
+         (let ((_f (xa-ref-fv-chk-preds (cdr (cdr x)) (nth 1 x) ctx tnames))) (xa-ref-fv-chk-type rem tnames ctx (+ n 1))))
         (t (xa-ref-fv-chk-type rem tnames ctx (+ n 1)))))))
 
 ;; Slot-5 mark the unit publishes for its own alias `nm`: `(refine lv ...)` when it resolves to refinement levels
@@ -795,7 +813,7 @@
           (null (xa-ref-collect-ctr-aliases forms0 nil nil)))
       nil
       (let ((bt (xa-ref-build-tabs forms0 ft)))
-        (xa-ref-export-loop forms0 (nth 0 bt) (nth 1 bt) nil)))))
+        (xa-ref-export-loop forms0 (nth 4 bt) (nth 1 bt) nil)))))
 
 ;; Worker of `xa-ref-export-marks`.
 (def xa-ref-export-loop (forms rtab tnames acc)

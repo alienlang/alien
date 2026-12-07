@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R61 (Neon R60 HIGH-3) negative space: the lambda pass still rewrites a refined `lambda` written in a quasiquote
+;; hole (`,` in a list, `,@`, and `,` in a vector template), so its always-on parameter guard rejects "" in every build.
+;; alien-eval models no lambda guard.
+(type NonEmptyStr (str s (> (len s) 0)))
+(def mk-any ((v any)) -> any v)
+(def hit ((k i64)) -> i64
+  (cond
+    ((= k 0) (len `(a ,(funcall (lambda ((s NonEmptyStr)) -> i64 7) (mk-any "")))))
+    ((= k 1) (len `(a ,@(list (funcall (lambda ((s NonEmptyStr)) -> i64 7) (mk-any ""))))))
+    (t (len `#(a ,(funcall (lambda ((s NonEmptyStr)) -> i64 7) (mk-any "")))))))
+(def main () -> (list any) !try
+  (list (xa-try (lambda () (hit 0))) (xa-try (lambda () (hit 1))) (xa-try (lambda () (hit 2)))
+    `(a ,(funcall (lambda ((s NonEmptyStr)) -> i64 7) (mk-any "ok")) #(b ,(+ 1 2)) (c ,@(list 1 2)))))

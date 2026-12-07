@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R63 (R62 MED-1): the refinement-syntax scan read the tail `(quasiquote (lambda ...))` of `(list quasiquote
+;; (lambda ...))` as a template, so a unit whose only refinement sat on that lambda never ran the pass and failed
+;; with a bogus arity error. The always-on guard now traps the bad argument. alien-eval models no lambda guard.
+(def main () -> i64
+  (let ((quasiquote 1))
+    (funcall (car (cdr (list quasiquote (lambda ((x (i64 p (> p 0)))) -> i64 x)))) -5)))

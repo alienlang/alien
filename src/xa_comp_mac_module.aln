@@ -47,6 +47,11 @@
                 (xa-mod-exported-type-arity tm mem (nth 6 env))))))))))
 
 ;; Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
+;; A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped
+;; `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
+;; (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
+;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`. A one-field `(record (:a Foo))` is no
+;; `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
         (fntps (xa-nth-safe 11 env)))
@@ -56,14 +61,18 @@
           (null (cdr (cdr rawret))))
       (let* ((t0 (car rawret))
              (p0 (nth 1 rawret))
+             (rlex (xa-avl-put "result" t lex))
              (res-is-tp (and (not (null fntps)) (not (null (xa-sb-has-p "result" fntps)))))
              (ment-res (and (null res-is-tp) (xa-ret-mentions-result-p p0))))
         (cond
+          ((and (pairp t0) (xa-ref-ret-pred-form-p p0 (xa-mod-result-tn env) fntps))
+           (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
+          ((xa-mod-ret-result-p t0 p0 env fntps) (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))
           ((null (pairp p0)) (xa-mod-rw-type rawret fntps env))
           ((symbolp t0)
            (let ((ts (string-downcase (str t0))))
-             (if (or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple"))
-               (xa-mod-rw-type rawret fntps env)
+             (if (xa-str-in ts "values" "fn" "struct" "?" "tuple" "record" "!record")
+               (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?" "record" "!record") rlex nil))
                (let ((ar (xa-mod-type-arity t0 env)))
                  (if (or
                        (and (not (null ar))
@@ -73,10 +82,29 @@
                          (null ment-res)
                          (null (xa-ret-pred-head-ctx-p p0 (list 'env env)))))
                    (xa-mod-rw-type rawret fntps env)
-                   (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))))
+                   (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))))
           (t
-           (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))
-      (xa-mod-rw-type rawret fntps env))))
+           (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))
+      (xa-mod-rw-type-lex rawret fntps env (xa-avl-put "result" t lex)))))
+;; True when the `result` of a two-element `(T result)` return is its predicate rather than a type argument, as
+;; alien-eval's `xae-mod-rw-ret-sig` reads it: `T` is a template hole or a symbol heading no wrapper or compound type,
+;; and neither a type parameter nor a 0-arity type the module sees is named `result`, the one type a bare `result` can
+;; stand for. Qualified as a type, `-> (Port result)` beside an imported `(Result a e)` became `(Port r/result)`.
+(def xa-mod-ret-result-p (t0 p0 env tpset)
+  (and (symbolp p0) (equal (xa-ref-low2 p0) "result")
+    (or (xa-mtp-hole-p t0)
+      (and (symbolp t0) (not (null t0))
+        (null (xa-str-in (xa-ref-low t0) "values" "fn" "function" "struct" "?" "tuple" "record" "!record"))))
+    (null (xa-sb-has-p "result" tpset))
+    (not (equal (xa-mod-type-arity p0 env) 0))))
+
+;; The type arities `xa-ref-ret-pred-form-p` reads for a module or template return: `result` at arity 0 when a 0-arity
+;; type of that name is in scope (`xa-mod-type-arity`), else none. Read with none, a compound-head `((? Port) result)` or
+;; `((record ...) result)` beside a 0-arity `Result` compiled as a refinement inside a module, while the same return at
+;; top level is the invalid type it spells.
+(def xa-mod-result-tn (env)
+  (if (equal (xa-mod-type-arity 'result env) 0) (xa-avl-put "result" 0 nil) nil))
+
 ;; Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
 ;; Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
 (def xa-mod-rw-struct-fields (fields tpset env acc)
@@ -87,7 +115,9 @@
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
          (xa-mod-rw-struct-fields (cdr fields) tpset env
-           (cons (cons (car sp) (cons (xa-mod-rw-type (nth 1 sp) tpset env) (cdr (cdr sp)))) acc))
+           (cons (cons (car sp) (cons (xa-mod-rw-type-lex (nth 1 sp) tpset env (xa-mod-field-lex sp))
+                                  (xa-mod-rw-field-tail sp env)))
+             acc))
          (xa-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc)))))))
 
 ;; Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
@@ -314,11 +344,13 @@
         (xa-mod-rw-trait-ctrs (cdr cs) lex env (cons c acc))))))
 
 ;; Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
-;; the trait validator to report.
+;; the trait validator to report. The return goes through `xa-mod-rw-ret-sig`, as an impl method's does: read as a
+;; plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became `m/pos-p`, and every
+;; impl was rejected for returning a different type.
 (def xa-mod-rw-trait-msig (rest lex env)
   (if (null (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))))
     rest
-    (let* ((nret (xa-mod-rw-type (nth 1 rest) (xa-nth-safe 11 env) env))
+    (let* ((nret (xa-mod-rw-ret-sig (nth 1 rest) lex env))
            (tail (cdr (cdr rest)))
            (has (and (pairp tail) (xa-tr-cap-spec-p (car tail))))
            (ctrs (xa-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))
@@ -2572,12 +2604,15 @@
          (xa-ta-rw-params (cdr ps) submap sdmap tamap tlim (cons p acc)))))))
 
 ;; Expands type aliases in a `->` return annotation, separating `(Type (pred result ...))` refinements from parameterized types.
+;; A quoted datum is a singleton type, never a predicate (`xa-split-ret-refinement-tp`), so `(Port 'foo)` stays the type
+;; application the alias arity check rejects instead of expanding to `(i64 'foo)`.
 (def xa-ta-rw-ret (rawret submap sdmap tamap tlim)
   (if (and (pairp rawret)
         (xa-proper-list-p rawret)
         (pairp (cdr rawret))
         (null (cdr (cdr rawret)))
-        (pairp (nth 1 rawret)))
+        (pairp (nth 1 rawret))
+        (null (xa-sym-type-quote-p (nth 1 rawret))))
     (let* ((t0 (car rawret))
            (p0 (nth 1 rawret))
            (res-is-tp (and (not (null submap)) (not (null (xa-sb-has-p "result" submap)))))
@@ -2606,8 +2641,10 @@
         (list (xa-ta-rw-type t0 submap sdmap tamap tlim) (xa-ta-rw-expr-eval p0 submap sdmap tamap tlim nil))))
     (xa-ta-rw-type rawret submap sdmap tamap tlim)))
 
-;; Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations, keeping extra spec elements and
-;; an improper tail verbatim so `xa-mac-validate-fields` still rejects them after this pass.
+;; Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations and, as `xa-ta-rw-params` does
+;; for a parameter, inside a `(field T pred)` invariant, whose nested `(lambda ((a Pos)) ...)` otherwise reached the
+;; generated constructor and accessor contracts with `Pos` unexpanded ("got struct:pos" under `--check-contracts`).
+;; Extra spec elements and an improper tail stay verbatim so `xa-mac-validate-fields` still rejects them after this pass.
 (def xa-ta-rw-struct-fields (fields submap sdmap tamap tlim acc)
   (cond
     ((null fields) (reverse acc))
@@ -2615,8 +2652,13 @@
     (t
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
-         (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim
-           (cons (cons (car sp) (cons (xa-ta-rw-type (nth 1 sp) submap sdmap tamap tlim) (cdr (cdr sp)))) acc))
+         (let ((nt (xa-ta-rw-type (nth 1 sp) submap sdmap tamap tlim))
+               (tl (cdr (cdr sp))))
+           (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim
+             (cons (if (pairp tl)
+                     (cons (car sp) (cons nt (cons (xa-ta-rw-expr-eval (car tl) submap sdmap tamap tlim nil) (cdr tl))))
+                     (cons (car sp) (cons nt tl)))
+                   acc)))
          (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim (cons sp acc)))))))
 
 ;; Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
