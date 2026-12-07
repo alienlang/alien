@@ -2916,6 +2916,8 @@ xrt_fmt_check_bench_files() ->
         "bench/bayes_nuts/run.aln",
         "bench/spice/alien_arm.aln",
         "bench/spice/run.aln",
+        "bench/hydro_pipe/alien_arm.aln",
+        "bench/hydro_pipe/run.aln",
         "bench/quant/alien_arm.aln",
         "bench/quant/run.aln",
         "bench/html5/alien_arm.aln",
@@ -3381,6 +3383,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_spice_test.aln",
         "tests/exp_spice_edge_test.aln",
         "tests/exp_spice_review_test.aln",
+        "tests/exp_hydro_pipe_test.aln",
+        "tests/exp_hydro_pipe_edge_test.aln",
+        "tests/exp_hydro_pipe_review_test.aln",
         "tests/exp_quant_test.aln",
         "tests/exp_quant_hostile_test.aln",
         "tests/exp_quant_regress_test.aln",
@@ -4911,6 +4916,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-spice-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["spice"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-hydro-pipe-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["hydro_pipe"]),
             EnvS,
             Wd,
             nil
