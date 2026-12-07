@@ -1,15 +1,22 @@
 ;;; Derived indexes for the portable AlienOS reference kernel. Authority stays in the
-;;; slot, object, domain and reservation tables, never in a serialized index.
+;;; slot, object, domain, reservation and frame tables, never in a serialized index.
 ;;; Secondary tables materialize lazily once the slot table reaches 128 entries (or on
 ;;; direct `current` inspection), avoiding per-transition map churn on small tables.
+;;; The same witness carries the set of held (owned, queued or staged) frames, so crash cleanup
+;;; visits only live frames instead of folding over every free and reclaimed one.
 
 (module exp.os_ref_index
   (export start current live owned-count recv-count chan-count oldest insert-slot evict-slot evict-lazy
-          deactivate-slot revoke-object set-domain add-xfer drop-xfer slot-valid-p)
+          deactivate-slot revoke-object set-domain add-xfer drop-xfer slot-valid-p
+          put-frame drop-frame held-frames reclaim-frames frame-index)
 
   ;; Witnesses bind the derived data to these exact persistent maps, not merely their sizes.
   ;; `data` is nil while in lazy-witness mode and holds the 7-table index map once materialized.
-  (struct CapCache (caps any) (doms any) (objs any) (xfers any) (boot i64) (next i64) (data (? (map str any))))
+  ;; `held` is the set of `owned`, `queued` and `staged` frame ids in exactly the `frames` map (nil when
+  ;; unavailable); it is valid only while `frames` is `eq` to the state's table. Owners are not indexed, so
+  ;; moves between live states (send, receive, reserve, commit, abort) never touch the set.
+  (struct CapCache (caps any) (doms any) (objs any) (xfers any) (boot i64) (next i64) (data (? (map str any)))
+                   (frames any) (held (? (map str bool))))
 
   ;; Slot-table size at which transitions materialize and maintain the secondary index tables.
   (def- materialize-threshold () -> i64 128)
@@ -26,12 +33,14 @@
 
   ;; Start indexing before minting the first default slot; stays lazy until the slot table grows.
   (def start ((st (map str any))) -> (map str any)
-    (stamp-lazy st))
+    (let ((frames (get-or st "frames" nil)))
+      (put st "_cap_index" (make-capcache (get st "caps") (get st "doms") (get st "objs") (get st "xfers")
+                                          (get st "boot_id") (get st "next_cap") nil frames (build-held frames)))))
 
   ;; Validate the witness on `st` and return the `CapCache` struct, or nil if absent/stale/legacy.
   ;; `eq` is deliberately identity here: structural comparison would trust deserialized copies.
   (def- cache-of ((st (map str any))) -> (? CapCache)
-    (let ((c (get-or st "_cap_index" nil)))
+    (let ((c (get st "_cap_index")))
       (if (and (CapCache-p c) (eq (CapCache-caps c) (get st "caps")) (eq (CapCache-doms c) (get st "doms"))
                (eq (CapCache-objs c) (get st "objs")) (eq (CapCache-xfers c) (get st "xfers"))
                (fx= (CapCache-boot c) (get st "boot_id")) (fx= (CapCache-next c) (get st "next_cap")))
@@ -50,23 +59,22 @@
         (let ((d (CapCache-data c)))
           (if (null d) (materialize st) d)))))
 
-  ;; Attach a materialized index map (or strip `_cap_index` when `idx` is nil).
-  (def- stamp ((st (map str any)) (idx (? (map str any)))) -> (map str any)
-    (if (null idx)
-      (if (has st "_cap_index") (del st "_cap_index") st)
-      (put st "_cap_index" (make-capcache (get st "caps") (get st "doms") (get st "objs") (get st "xfers")
-                                        (get st "boot_id") (get st "next_cap") idx))))
+  ;; Strip `_cap_index` once its witness can no longer be trusted (the held-frame index goes with it).
+  (def- unstamp ((st (map str any))) -> (map str any)
+    (if (has st "_cap_index") (del st "_cap_index") st))
 
-  ;; Attach a lightweight lazy witness without allocating or updating secondary index maps.
-  (def- stamp-lazy ((st (map str any))) -> (map str any)
-    (put st "_cap_index" (make-capcache (get st "caps") (get st "doms") (get st "objs") (get st "xfers")
-                                      (get st "boot_id") (get st "next_cap") nil)))
+  ;; Rebind a validated witness to the new capability tables `st` now holds, reusing the fields `cc` already
+  ;; proved equal instead of re-reading them; `data` nil keeps lazy-witness mode. Frame fields carry over.
+  (def- restamp ((st (map str any)) (cc CapCache) (caps any) (doms any) (objs any) (xfers any) (next i64)
+                 (data (? (map str any)))) -> (map str any)
+    (put st "_cap_index" (make-capcache caps doms objs xfers (CapCache-boot cc) next data
+                                        (CapCache-frames cc) (CapCache-held cc))))
 
   ;; True when one slot record is locally live against owner generation, boot id and object epoch.
   (def- slot-local-live-p ((st (map str any)) (c (map str any))) -> bool
-    (let ((d (get-or (get st "doms") (get c "owner") nil))
-          (o (get-or (get st "objs") (get c "obj") nil)))
-      (and (eq (get c "active") t) (not (eq (get-or c "slot_retired" nil) t))
+    (let ((d (get (get st "doms") (get c "owner")))
+          (o (get (get st "objs") (get c "obj"))))
+      (and (eq (get c "active") t) (not (eq (get c "slot_retired") t))
            (fx= (get c "boot_id") (get st "boot_id")) (mapp d)
            (fx= (get c "owner_gen") (get d "gen")) (not (equal (get d "state") "FAILED"))
            (mapp o) (eq (get o "active") t) (fx= (get c "obj_epoch") (get o "epoch")))))
@@ -78,7 +86,7 @@
       (let ((par (get c "parent")))
         (cond ((equal par "") t)
               ((fx<= budget 0) nil)
-              (t (let ((parent (get-or (get st "caps") par nil)))
+              (t (let ((parent (get (get st "caps") par)))
                    (and (not (null parent)) (slot-chain-valid-p st parent (fx- budget 1)))))))))
 
   ;; Check authoritative slot and ancestor liveness without constructing failure messages.
@@ -220,30 +228,31 @@
 
   ;; Evict only the canonical queue head. An invalid request drops the cache without deleting a slot.
   (def evict-slot ((st (map str any)) (idx (map str any)) (cid str)) -> (map str any)
-    (let* ((q (get idx "cevq")) (front (at q 0)))
-      (if (and (pairp front) (equal cid (cat "c" (str (car front)))))
-        (stamp (put st "caps" (del (get st "caps") cid)) (put idx "cevq" (cevq-pop q)))
-        (stamp st nil))))
+    (let* ((q (get idx "cevq")) (front (at q 0)) (cc (cache-of st)))
+      (if (and (not (null cc)) (pairp front) (equal cid (cat "c" (str (car front)))))
+        (let ((caps (del (get st "caps") cid)))
+          (restamp (put st "caps" caps) cc caps (CapCache-doms cc) (CapCache-objs cc) (CapCache-xfers cc)
+                   (CapCache-next cc) (put idx "cevq" (cevq-pop q))))
+        (unstamp st))))
 
   ;; Evict `victim` when no materialized index is active, keeping a valid lazy witness alive.
   (def evict-lazy ((st (map str any)) (victim str)) -> (map str any)
-    (let ((cc (cache-of st)) (next (put st "caps" (del (get st "caps") victim))))
-      (if (null cc) (stamp next nil) (stamp-lazy next))))
+    (let* ((cc (cache-of st)) (caps (del (get st "caps") victim)) (next (put st "caps" caps)))
+      (if (null cc) (unstamp next)
+        (restamp next cc caps (CapCache-doms cc) (CapCache-objs cc) (CapCache-xfers cc) (CapCache-next cc) nil))))
 
   ;; Publish a newly issued slot. An out-of-order parent supplied by a low-level caller
   ;; disables the index: minting that future id could otherwise revive earlier descendants.
   (def insert-slot ((st (map str any)) (c (map str any)) (n i64)) -> (map str any)
     (let* ((caps (get st "caps")) (id (get c "id")) (parent (get c "parent"))
-           (cc (cache-of st)) (next (put (put st "caps" (put caps id c)) "next_cap" n)))
+           (cc (cache-of st)) (caps1 (put caps id c)) (next (put (put st "caps" caps1) "next_cap" n)))
       (if (or (null cc) (and (not (equal parent "")) (not (has caps parent))))
-        (stamp next nil)
-        (let ((idx (CapCache-data cc)))
-          (cond ((null idx)
-                 (if (fx>= (map-len (get next "caps")) (materialize-threshold))
-                   (stamp next (materialize next))
-                   (stamp-lazy next)))
-                ((slot-valid-p st c) (stamp next (mark-live idx c t)))
-                (t (stamp next (queue-slot idx id t))))))))
+        (unstamp next)
+        (let* ((idx (CapCache-data cc))
+               (data (cond ((null idx) (if (fx>= (map-len caps1) (materialize-threshold)) (materialize next) nil))
+                           ((slot-valid-p st c) (mark-live idx c t))
+                           (t (queue-slot idx id t)))))
+          (restamp next cc caps1 (CapCache-doms cc) (CapCache-objs cc) (CapCache-xfers cc) n data)))))
 
   ;; Collect only valid slots affected by this change, including grants to other domains.
   (def- keys-of ((idx (map str any)) (by str) (key str)) -> (list str)
@@ -262,30 +271,33 @@
   ;; Store the new inactive slot and invalidate its descendant chain in the indexes.
   (def deactivate-slot ((st (map str any)) (c (map str any))) -> (map str any)
     (let* ((caps (get st "caps")) (id (get c "id")) (cc (cache-of st))
-           (next (put st "caps" (put caps id c))))
-      (if (null cc) (stamp next nil)
+           (caps1 (put caps id c)) (next (put st "caps" caps1)))
+      (if (null cc) (unstamp next)
         (let ((idx (CapCache-data cc)))
-          (if (null idx) (stamp-lazy next) (stamp next (invalidate idx caps (list id))))))))
+          (restamp next cc caps1 (CapCache-doms cc) (CapCache-objs cc) (CapCache-xfers cc) (CapCache-next cc)
+                   (if (null idx) nil (invalidate idx caps (list id))))))))
 
   ;; An epoch bump or retirement invalidates all old slots for the object and their descendants.
   (def revoke-object ((st (map str any)) (o (map str any))) -> (map str any)
     (let* ((id (get o "id")) (cc (cache-of st))
-           (next (put st "objs" (put (get st "objs") id o))))
-      (if (null cc) (stamp next nil)
+           (objs (put (get st "objs") id o)) (next (put st "objs" objs)))
+      (if (null cc) (unstamp next)
         (let ((idx (CapCache-data cc)))
-          (if (null idx) (stamp-lazy next) (stamp next (invalidate idx (get st "caps") (keys-of idx "objs" id))))))))
+          (restamp next cc (CapCache-caps cc) (CapCache-doms cc) objs (CapCache-xfers cc) (CapCache-next cc)
+                   (if (null idx) nil (invalidate idx (get st "caps") (keys-of idx "objs" id))))))))
 
   ;; Failed domains or generation changes invalidate slots. QUIESCING/RECOVERING alone do not.
   (def set-domain ((st (map str any)) (d (map str any))) -> (map str any)
-    (let* ((doms (get st "doms")) (id (get d "name")) (old (get-or doms id nil))
-           (cc (cache-of st)) (next (put st "doms" (put doms id d))))
-      (if (null cc) (stamp next nil)
-        (let ((idx (CapCache-data cc)))
-          (cond ((null idx) (stamp-lazy next))
-                ((and (not (null old))
-                      (or (equal (get d "state") "FAILED") (not (fx= (get old "gen") (get d "gen")))))
-                 (stamp next (invalidate idx (get st "caps") (keys-of idx "owners" id))))
-                (t (stamp next idx)))))))
+    (let* ((doms (get st "doms")) (id (get d "name")) (old (get doms id))
+           (cc (cache-of st)) (doms1 (put doms id d)) (next (put st "doms" doms1)))
+      (if (null cc) (unstamp next)
+        (let* ((idx (CapCache-data cc))
+               (data (cond ((null idx) nil)
+                           ((and (not (null old))
+                                 (or (equal (get d "state") "FAILED") (not (fx= (get old "gen") (get d "gen")))))
+                            (invalidate idx (get st "caps") (keys-of idx "owners" id)))
+                           (t idx))))
+          (restamp next cc (CapCache-caps cc) doms1 (CapCache-objs cc) (CapCache-xfers cc) (CapCache-next cc) data)))))
 
   ;; A pin excludes even an already-consumed one-shot slot from the eviction queue.
   (def- xfer-delta ((idx (map str any)) (st (map str any)) (x (map str any)) (delta i64)) -> (map str any)
@@ -295,16 +307,92 @@
         (queue-slot next id (fx= (fx+ n delta) 0))
         next)))
 
+  ;; Rebind the witness after a reservation change, adjusting pins and channel counts by `delta`.
+  (def- xfer-stamp ((st (map str any)) (next (map str any)) (xfers (map str any)) (x (map str any)) (delta i64)) -> (map str any)
+    (let ((cc (cache-of st)))
+      (if (null cc) (unstamp next)
+        (let ((idx (CapCache-data cc)))
+          (restamp next cc (CapCache-caps cc) (CapCache-doms cc) (CapCache-objs cc) xfers (CapCache-next cc)
+                   (if (null idx) nil (xfer-delta idx st x delta)))))))
+
   ;; Reserve one slot and one channel-queue entry for a staged transfer.
   (def add-xfer ((st (map str any)) (x (map str any))) -> (map str any)
-    (let ((cc (cache-of st)) (next (put st "xfers" (put (get st "xfers") (get x "xfer") x))))
-      (if (null cc) (stamp next nil)
-        (let ((idx (CapCache-data cc)))
-          (if (null idx) (stamp-lazy next) (stamp next (xfer-delta idx st x 1)))))))
+    (let ((xfers (put (get st "xfers") (get x "xfer") x)))
+      (xfer-stamp st (put st "xfers" xfers) xfers x 1)))
 
   ;; Release a reservation on commit, abort or source crash.
   (def drop-xfer ((st (map str any)) (x (map str any))) -> (map str any)
-    (let ((cc (cache-of st)) (next (put st "xfers" (del (get st "xfers") (get x "xfer")))))
-      (if (null cc) (stamp next nil)
-        (let ((idx (CapCache-data cc)))
-          (if (null idx) (stamp-lazy next) (stamp next (xfer-delta idx st x -1))))))))
+    (let ((xfers (del (get st "xfers") (get x "xfer"))))
+      (xfer-stamp st (put st "xfers" xfers) xfers x -1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Held-frame index
+  ;; ---------------------------------------------------------------------------
+
+  ;; Frames in these states still belong to their owner and must be reclaimed when it crashes.
+  (def- held-state-p ((s any)) -> bool
+    (or (equal s "owned") (equal s "queued") (equal s "staged")))
+
+  ;; True for a frame record in a held state.
+  (def- frame-live-p ((fr any)) -> bool
+    (and (mapp fr) (held-state-p (get fr "state"))))
+
+  ;; Build the held-frame set of a frame table from scratch (nil for a state without one).
+  (def- build-held ((frames any)) -> (? (map str bool))
+    (if (not (mapp frames)) nil
+      (map-fold (lambda ((acc (map str bool)) (fid str) (fr any)) -> (map str bool)
+                  (if (frame-live-p fr) (put acc fid t) acc))
+                (map) frames)))
+
+  ;; The witness whose held-frame set describes exactly `st`'s frame table, or nil.
+  (def- fcache ((st (map str any))) -> (? CapCache)
+    (let ((c (get st "_cap_index")))
+      (if (and (CapCache-p c) (not (null (CapCache-held c))) (eq (CapCache-frames c) (get st "frames"))) c nil)))
+
+  ;; Rebind the frame witness to `frames` with held set `held`, keeping the capability fields.
+  (def- with-frames ((st (map str any)) (cc CapCache) (frames any) (held (? (map str bool)))) -> (map str any)
+    (put st "_cap_index" (make-capcache (CapCache-caps cc) (CapCache-doms cc) (CapCache-objs cc) (CapCache-xfers cc)
+                                        (CapCache-boot cc) (CapCache-next cc) (CapCache-data cc) frames held)))
+
+  ;; `held` with `fid` present exactly when `live`.
+  (def- held-set ((held (map str bool)) (fid str) (live bool)) -> (map str bool)
+    (cond
+      (live (if (has held fid) held (put held fid t)))
+      ((has held fid) (del held fid))
+      (t held)))
+
+  ;; Store frame record `fr`; the held set changes only when the frame enters or leaves a held state. The witness
+  ;; test is inlined (this runs on every IPC transition) and compares against the frame table already in hand.
+  (def put-frame ((st (map str any)) (fr (map str any))) -> (map str any)
+    (let* ((frames (get st "frames")) (fid (get fr "id")) (next (put frames fid fr))
+           (st1 (put st "frames" next)) (c (get st "_cap_index")))
+      (if (not (and (CapCache-p c) (eq (CapCache-frames c) frames))) st1
+        (let ((h0 (CapCache-held c)))
+          (if (null h0) st1
+            (let ((now (held-state-p (get fr "state"))))
+              (with-frames st1 c next (if (eq now (frame-live-p (get frames fid))) h0 (held-set h0 fid now)))))))))
+
+  ;; Delete frame `fid` (an evicted free or reclaimed frame), keeping the held set exact.
+  (def drop-frame ((st (map str any)) (fid str)) -> (map str any)
+    (let* ((frames (get st "frames")) (next (del frames fid))
+           (st1 (put st "frames" next)) (cc (fcache st)) (h0 (if (null cc) nil (CapCache-held cc))))
+      (if (or (null cc) (null h0)) st1 (with-frames st1 cc next (held-set h0 fid nil)))))
+
+  ;; Ids of every owned, queued and staged frame as a set, or nil when no held set describes `st`.
+  (def held-frames ((st (map str any))) -> (? (map str bool))
+    (let ((cc (fcache st))) (if (null cc) nil (CapCache-held cc))))
+
+  ;; Publish `frames`, which must differ from `st`'s table exactly by reclaiming the held frames `fids`
+  ;; (crash cleanup), so they leave the held set and every other member stays.
+  (def reclaim-frames ((st (map str any)) (frames (map str any)) (fids (list str))) -> (map str any)
+    (let* ((cc (fcache st)) (h0 (if (null cc) nil (CapCache-held cc))) (st1 (put st "frames" frames)))
+      (if (or (null cc) (null h0)) st1 (with-frames st1 cc frames (held-drop h0 fids)))))
+
+  ;; Remove each of `fids` from the held set.
+  (def- held-drop ((held (map str bool)) (fids (list str))) -> (map str bool)
+    (if (null fids) held (held-drop (del held (car fids)) (cdr fids))))
+
+  ;; Pair of the maintained held-frame set (nil when unavailable) and a fresh rebuild from `st`'s frame table,
+  ;; so differential tests can check that the two never drift.
+  (def frame-index ((st (map str any))) -> (vec any)
+    (vec (held-frames st) (build-held (get st "frames")))))

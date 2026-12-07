@@ -2,7 +2,8 @@
 ;;; tests/os_wasm_live_test.aln -- Alien-First E2E + GC-stress test for live stateful `os_wasm_live.aln`
 ;;; Compiles `examples/alien_os/os_wasm_live.aln` via `build/alien --target wasm32-web -O2`, preflights `node`
 ;;; (printing `[SKIP]` if absent), and verifies tamper resistance, section 10.2 ABI, all 7 multi-domain flows,
-;;; `alien_wasm_reset()` survival, and 60,000+ forced GC collections under `alien_wasm_gc_stress`.
+;;; `alien_wasm_reset()` survival, crash reclaim of held/staged frames plus the 64-line audit ring under forced GC,
+;;; and 60,000+ forced GC collections under `alien_wasm_gc_stress`.
 
 (import exp.sh :as sh)
 
@@ -298,6 +299,57 @@
     "  assert(call(ps2.studio, 'fs_write', [stVfsRb, '/work/after-rb', 'no', 21, 0, true]).error.startsWith('ERR_RO'), 'framed_ro sticky across reboot');\n"
     "}\n"))
 
+;; JS test section 2b: under forced GC, a crash reclaims the sender's held and staged frames (never its queued-out
+;; one), the successor cannot resurrect them or the dropped reservation, and the full 64-line audit ring stays ordered.
+(def- js-part-reclaim-audit () -> str
+  (cat
+    "async function testCrashReclaimAndAuditRing() {\n"
+    "  const k = await makeInst();\n"
+    "  const boot = JSON.parse(k.kBoot(40, 0, JSON.stringify(makeCustomManifest())).text);\n"
+    "  assert.strictEqual(boot.ok, true);\n"
+    "  const ps = boot.principals;\n"
+    "  let nextId = 1;\n"
+    "  const call = (principal, op, args) => {\n"
+    "    const id = nextId++;\n"
+    "    const st = k.kExecRaw(JSON.stringify({ req_id: id, principal, op, args }));\n"
+    "    assert.strictEqual(st, id, 'reclaim exec failed op=' + op + ' st=' + st);\n"
+    "    return JSON.parse(k.kRead(id, 16384).text);\n"
+    "  };\n"
+    "  const rowsOf = (principal, slot, table) => {\n"
+    "    let rows = [], after = '';\n"
+    "    for (;;) {\n"
+    "      const pg = call(principal, 'snapshot', [slot, table, after]).output;\n"
+    "      rows = rows.concat(pg.rows);\n"
+    "      if (pg.next === null) return rows;\n"
+    "      after = pg.next;\n"
+    "    }\n"
+    "  };\n"
+    "  k.e.alien_wasm_gc_stress(1);\n"
+    "  const hs = call(ps.studio, 'mem_alloc_pages', [3, 'rc', 'reclaim-me']).output;\n"
+    "  assert.strictEqual(call(ps.studio, 'ipc_send_move', ['c4', hs[0], 'worker']).ok, true);\n"
+    "  const xid = call(ps.studio, 'ipc_reserve_move', ['c4', hs[1], 'worker']).output;\n"
+    "  assert.strictEqual(call(ps.init, 'domain_begin_crash', ['studio']).ok, true);\n"
+    "  const fr = Object.fromEntries(rowsOf(ps.init, 'c2', 'frames').map(f => [f.id, f.state + '/' + f.owner]));\n"
+    "  assert.deepStrictEqual([fr.f1, fr.f2, fr.f3], ['queued/worker', 'reclaimed/kernel', 'reclaimed/kernel']);\n"
+    "  assert.strictEqual(call(ps.init, 'domain_begin_recovery', ['studio']).output.outcome, 'RECOVERING');\n"
+    "  const studio2 = call(ps.init, 'domain_finish_respawn', ['studio']).output;\n"
+    "  assert(call(studio2, 'ipc_commit_detach', [xid]).error.startsWith('ERR_STATE'), 'crashed sender reservation is gone');\n"
+    "  assert(call(studio2, 'frame_read', [hs[2]]).error.startsWith('ERR_MOVED'), 'reclaimed frame stays dead for the successor');\n"
+    "  assert(call(ps.studio, 'frame_read', [hs[2]]).error.startsWith('ERR_PRINCIPAL'), 'old generation cannot read it either');\n"
+    "  const got = call(ps.worker, 'ipc_recv', ['c7']).output;\n"
+    "  assert.strictEqual(call(ps.worker, 'frame_read', [got]).output, 'reclaim-me', 'queued frame survives the sender crash');\n"
+    "  const ids = [];\n"
+    "  for (let i = 0; i < 70; i++) ids.push(call(ps.init, 'cap_derive', ['c1', 'init', 1, 0, '', '']).output);\n"
+    "  const gcs = Number(k.e.alien_wasm_gc_stress_count());\n"
+    "  k.e.alien_wasm_gc_stress(0);\n"
+    "  const audit = rowsOf(ps.init, 'c2', 'audit');\n"
+    "  assert.strictEqual(audit.length, 64, 'audit ring holds exactly 64 lines');\n"
+    "  assert.deepStrictEqual(audit.map(r => r.seq), Array.from({ length: 64 }, (_, i) => String(i + 1).padStart(4, '0')));\n"
+    "  audit.forEach((r, i) => assert(r.line.endsWith('DERIVE c1 -> ' + ids[6 + i] + ' for init rights=1'), 'audit order at ' + i));\n"
+    "  assert(gcs > 0, 'forced GCs ran during the reclaim flow');\n"
+    "  return gcs;\n"
+    "}\n"))
+
 ;; JS test section 3: flow 7 (60,000+ forced GC collections under alien_wasm_gc_stress + alien_wasm_reset survival).
 (def- js-part-gc-stress () -> str
   (cat
@@ -363,9 +415,11 @@
     "(async () => {\n"
     "  await testBootAndTamper();\n"
     "  await testAllMultiDomainFlows();\n"
+    "  const reclaimGcs = await testCrashReclaimAndAuditRing();\n"
     "  const { gcCount, iter } = await testGcStressAndReset();\n"
     "  console.log('[PASS] AlienOS live stateful wasm32-web E2E passed (wasm=' + rawBytes.length\n"
-    "    + ' B, 0 imports, no os_step_json, 7 flows + alien_wasm_reset + ' + iter + ' iters / ' + gcCount + ' forced GCs)');\n"
+    "    + ' B, 0 imports, no os_step_json, 7 flows + crash-reclaim/audit-ring (' + reclaimGcs + ' forced GCs)'\n"
+    "    + ' + alien_wasm_reset + ' + iter + ' iters / ' + gcCount + ' forced GCs)');\n"
     "})().catch(err => { console.error(err); process.exit(1); });\n"))
 
 ;; Verify --caps none statically rejects ffi-state-get and ffi-state-set.
@@ -435,7 +489,7 @@
              (sh/rm-rf work) 0))
           (t
            (let* ((js-path (cat work "/test_live_e2e.js"))
-                  (js-src (cat (js-part-harness) (js-part-boot-tamper) (js-part-flows) (js-part-gc-stress)))
+                  (js-src (cat (js-part-harness) (js-part-boot-tamper) (js-part-flows) (js-part-reclaim-audit) (js-part-gc-stress)))
                   (_ (write-file js-path js-src))
                   (nr (sh/exec-cmd (list node-bin js-path wasm-out) "")))
              (print (at nr 1))

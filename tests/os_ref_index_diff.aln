@@ -2,7 +2,8 @@
 ;;; tests/os_ref_index_diff.aln -- Reproducible differential runner for exp.os_ref vs indexed W6-B
 ;;; Extracts the pre-index baseline from git history into a temporary staging tree (zero duplicated
 ;;; baseline in git), compiles a single native -O2 lockstep binary against the candidate lib tree,
-;;; and verifies 0 diffs across targeted edge-case scenarios plus 100,000 randomized operations.
+;;; and verifies 0 diffs across targeted edge-case scenarios plus 100,000 randomized operations, checking the
+;;; candidate's held-frame index against a rebuild after every transition.
 ;;; Default base 12edc5a6a is the pre-index kernel; candidate defaults to the current lib tree.
 
 (import exp.sh :as sh)
@@ -105,12 +106,16 @@
         (copy-file p (cat dst-exp "/" bn)))
       (copy-cand-os-ref (cdr paths) dst-exp))))
 
-;; Emit the thin compiled driver wiring baseline and candidate `KernelOps` into the diff core.
+;; Emit the thin compiled driver wiring baseline and candidate `KernelOps` into the diff core. The candidate
+;; trap additionally requires its maintained held-frame index (whenever one is attached) to equal a rebuild
+;; after every transition, and a post-suite probe fails closed if the candidate stops maintaining that index.
 (def- driver-source () -> str
   (cat "(import exp.os_ref_base :as rb)\n"
        "(import exp.os_ref_life_base :as lb)\n"
        "(import exp.os_ref :as rc)\n"
        "(import exp.os_ref_life :as lc)\n"
+       "(import exp.os_ref_index :as ci)\n"
+       "(import exp.os_sys :as y)\n"
        "(import exp.str :as s)\n"
        "(import os_ref_index_diff_core :as core)\n"
        "(export xa-cli-main)\n\n"
@@ -118,13 +123,27 @@
        "  (if (null ks) nil\n"
        "    (progn (print (cat \"  \" (car ks) \"=\" (str (get m (car ks)))))\n"
        "           (print-stats (cdr ks) m))))\n\n"
+       "(def- cand-trap ((k any) (p y/Principal) (op str) (args (vec any))) -> (vec any)\n"
+       "  (let ((r (lc/ref-trap k p op args)))\n"
+       "    (if (mapp (at r 0))\n"
+       "      (let ((fo (ci/frame-index (at r 0))))\n"
+       "        (if (and (not (null (at fo 0))) (not (equal (at fo 0) (at fo 1))))\n"
+       "          (error (cat \"DIFF [held-frame] op=\" op \" maintained index drifted from a rebuild\")))))\n"
+       "    r))\n\n"
+       "(def- frame-index-live-p () -> bool\n"
+       "  (let* ((st (at (rc/ref-boot 1 0 nil) 1))\n"
+       "         (a (cand-trap st (rc/ref-principal-of st \"shell\") \"mem_alloc_pages\" (vec 2 \"fo\" \"x\")))\n"
+       "         (c (cand-trap (at a 0) (rc/ref-principal-of (at a 0) \"init\") \"domain_begin_crash\" (vec \"shell\")))\n"
+       "         (fo (ci/frame-index (at c 0))))\n"
+       "    (and (at a 1) (at c 1) (equal (ci/held-frames (at a 0)) (map \"f1\" t \"f2\" t))\n"
+       "         (mapp (at fo 0)) (equal (at fo 0) (at fo 1)) (equal (ci/held-frames (at c 0)) (map)))))\n\n"
        "(def xa-cli-main () -> i64 !io\n"
        "  (let* ((args (cdr (sys-argv)))\n"
        "         (ops (if (fx>= (length args) 1) (int (car args)) 100000))\n"
        "         (seed (if (fx>= (length args) 2) (int (cadr args)) 20261206))\n"
        "         (ob (core/make-kernelops \"base\" rb/ref-boot lb/ref-trap lb/ref-drain\n"
        "                                  rb/ref-mint-slot rb/ref-default-manifest rb/ref-principal-of))\n"
-       "         (oc (core/make-kernelops \"cand\" rc/ref-boot lc/ref-trap lc/ref-drain\n"
+       "         (oc (core/make-kernelops \"cand\" rc/ref-boot cand-trap lc/ref-drain\n"
        "                                  rc/ref-mint-slot rc/ref-default-manifest rc/ref-principal-of))\n"
        "         (t0 (sys-time-ns))\n"
        "         (stats (core/run-diff-suite ob oc ops seed))\n"
@@ -133,8 +152,10 @@
        "         (tt (get-or stats \"total_transitions\" 0)))\n"
        "    (if (or (fx< ft ops) (fx< tt ft))\n"
        "      (error (cat \"invalid transition counts: requested=\" (str ops) \" fuzz=\" (str ft) \" total=\" (str tt))))\n"
+       "    (if (not (frame-index-live-p)) (error \"DIFF [held-frame] candidate no longer maintains its held-frame index\"))\n"
        "    (print (cat \"PASS os_ref_index_diff: diffs=0 requested_ops=\" (str ops) \" seed=\" (str seed)\n"
-       "                \" fuzz_transitions=\" (str ft) \" total_transitions=\" (str tt) \" elapsed_ms=\" (str dt-ms)))\n"
+       "                \" fuzz_transitions=\" (str ft) \" total_transitions=\" (str tt) \" held_frame_shadow=checked\"\n"
+       "                \" elapsed_ms=\" (str dt-ms)))\n"
        "    (print-stats (s/sort-strings (map-keys stats)) stats)\n"
        "    0))\n"))
 
