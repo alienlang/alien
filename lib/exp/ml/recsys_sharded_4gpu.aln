@@ -27,7 +27,8 @@
   (export LinLayer make-linlayer linlayer-p
           linlayer-in-d linlayer-out-d linlayer-do-relu
           linlayer-w linlayer-b linlayer-w-bf16 linlayer-b-bf16
-          linlayer-dw linlayer-db
+          linlayer-mw linlayer-vw linlayer-mb linlayer-vb
+          linlayer-dw linlayer-db linlayer-pre linlayer-act linlayer-dpre linlayer-din
           ShardedDlrmCfg make-shardeddlrmcfg shardeddlrmcfg-p
           shardeddlrmcfg-b-global shardeddlrmcfg-num-dense shardeddlrmcfg-emb-dim
           shardeddlrmcfg-table-sizes shardeddlrmcfg-pool
@@ -37,13 +38,13 @@
           shardeddlrmcfg-fast-fill
           ShardedDlrm make-shardeddlrm shardeddlrm-p
           shardeddlrm-sess shardeddlrm-pg-id shardeddlrm-rank shardeddlrm-world-size
-          shardeddlrm-alltoall shardeddlrm-use-bf16 shardeddlrm-overlap
+          shardeddlrm-alltoall shardeddlrm-use-bf16 shardeddlrm-overlap shardeddlrm-comm-bf16
           shardeddlrm-b-global shardeddlrm-b-local shardeddlrm-t-global shardeddlrm-t-local
           shardeddlrm-emb-dim shardeddlrm-total-rows-local shardeddlrm-nnz-local
           shardeddlrm-total-dense-params shardeddlrm-tables-h shardeddlrm-loss-h
           shardeddlrm-dense-ls shardeddlrm-over-ls
           make-rep-i64
-          sharded-dlrm-init! sharded-dlrm-init-comm! sharded-dlrm-init-ex! sharded-dlrm-free!
+          sharded-dlrm-init! sharded-dlrm-init-comm! sharded-dlrm-init-ex! sharded-dlrm-init-v2! sharded-dlrm-free!
           sharded-dlrm-infer-step! sharded-dlrm-train-step!
           sharded-dlrm-infer-step-profiled! sharded-dlrm-train-step-profiled!
           sharded-dlrm-read-loss!
@@ -79,6 +80,7 @@
     (alltoall bool)
     (use-bf16 bool)
     (overlap bool)
+    (comm-bf16 bool)
     (b-global i64)
     (b-local i64)
     (t-global i64)
@@ -114,13 +116,7 @@
     (gid-top-fb i64)
     (gid-bottom-bwd-pack i64)
     (gid-dense-adam i64)
-    (gid-tbe-bwd i64)
-    (ev-tbe-done i64)
-    (ev-a2a-fwd-done i64)
-    (ev-emb-grad-ready i64)
-    (ev-dense-grad-ready i64)
-    (ev-a2a-bwd-done i64)
-    (ev-ar-done i64))
+    (gid-tbe-bwd i64))
 
   ;; ---------------------------------------------------------------------------
   ;; Small pure & fast vector helpers
@@ -748,7 +744,7 @@
 
   ;; Warms up PTX/cuBLAS, captures all 7 CUDA Graphs, and constructs the ShardedDlrm handle.
   (def- dlrm-build-graphs! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
-                            (alltoall bool) (use-bf16 bool) (overlap bool)
+                            (alltoall bool) (use-bf16 bool) (overlap bool) (comm-bf16 bool)
                             (b-global i64) (b-local i64) (t-global i64) (t-local i64)
                             (emb-dim i64) (num-dense i64) (f-cnt i64) (p-cnt i64) (over-in i64)
                             (total-rows-local i64) (nnz-local i64) (total-dense-params i64)
@@ -774,14 +770,11 @@
                        b-local t-local f-cnt emb-dim p-cnt peer-batch-stride batch-off emb-grad-scale use-bf16)
     (dlrm-emit-bottom-bwd! sess world-size dense-ls all-dense-over dense-x-h d-dense-h
                            grad-bucket-h b-local total-dense-params use-bf16)
+    (if (and (fx> world-size 1) (or overlap comm-bf16))
+      (must (d4/rt-dist-comm-stream-init! sess pg-id) "init nccl comm stream")
+      nil)
     (must (rt/rt-sync sess) "sync warmup before capture")
-    (let* ((ev-tbe-done (if overlap (must (cs/event-create-flags! sess 2) "ev_tbe") 0))
-           (ev-a2a-fwd-done (if overlap (must (cs/event-create-flags! sess 2) "ev_a2a_fwd") 0))
-           (ev-emb-grad-ready (if overlap (must (cs/event-create-flags! sess 2) "ev_emb_grad") 0))
-           (ev-dense-grad-ready (if overlap (must (cs/event-create-flags! sess 2) "ev_dense_grad") 0))
-           (ev-a2a-bwd-done (if overlap (must (cs/event-create-flags! sess 2) "ev_a2a_bwd") 0))
-           (ev-ar-done (if overlap (must (cs/event-create-flags! sess 2) "ev_ar") 0))
-           (_0 (must (cg/cg-begin! sess) "cg begin tbe_fwd"))
+    (let* ((_0 (must (cg/cg-begin! sess) "cg begin tbe_fwd"))
            (_1 (dlrm-emit-tbe-fwd! sess use-bf16 world-size tables-h row-offs-h indices-h offsets-h
                                    all-f-h tbe-local-out-h b-global t-local emb-dim f-cnt))
            (gid-tbe-fwd (must (cg/cg-end! sess) "cg end tbe_fwd"))
@@ -813,7 +806,7 @@
                                     ht-cap max-active lr-sparse eps-sparse))
            (gid-tbe-bwd (must (cg/cg-end! sess) "cg end tbe_bwd")))
       (make-shardeddlrm
-        sess pg-id rank world-size alltoall use-bf16 overlap
+        sess pg-id rank world-size alltoall use-bf16 overlap comm-bf16
         b-global b-local t-global t-local emb-dim num-dense
         f-cnt p-cnt over-in total-rows-local nnz-local total-dense-params
         tables-h row-acc-h
@@ -822,13 +815,45 @@
         all-f-h d-all-f-h d-dense-h inter-h dlogits-h loss-h step-buf-h
         dense-ls over-ls
         gid-tbe-fwd gid-bottom-fwd gid-top-infer gid-top-fb
-        gid-bottom-bwd-pack gid-dense-adam gid-tbe-bwd
-        ev-tbe-done ev-a2a-fwd-done ev-emb-grad-ready
-        ev-dense-grad-ready ev-a2a-bwd-done ev-ar-done)))
+        gid-bottom-bwd-pack gid-dense-adam gid-tbe-bwd)))
 
-  ;; Full initializer supporting AllToAll/AGRS, f32/bf16 precision, BMM high-F interaction, and S11 overlap.
+  ;; Full initializer supporting AllToAll/AGRS, f32/bf16 precision, BMM high-F interaction, and overlap.
   (def sharded-dlrm-init-ex! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
-                              (cfg ShardedDlrmCfg) (alltoall bool) (use-bf16 bool) (overlap-req bool)) -> ShardedDlrm (!io !fs !net !try)
+                              (cfg ShardedDlrmCfg) (alltoall bool) (use-bf16 bool) (overlap-req bool))
+    -> ShardedDlrm (!io !fs !net !try)
+    (sharded-dlrm-init-v2! sess pg-id rank world-size cfg alltoall use-bf16 overlap-req nil))
+
+  ;; Extended initializer adding optional BF16 wire compression (comm-bf16) for AllToAll & AllReduce.
+  (def sharded-dlrm-init-v2! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                              (cfg ShardedDlrmCfg) (alltoall bool) (use-bf16 bool)
+                              (overlap-req bool) (comm-bf16-req bool)) -> ShardedDlrm (!io !fs !net !try)
+    (let* ((b-global (shardeddlrmcfg-b-global cfg))
+           (t-global (length (shardeddlrmcfg-table-sizes cfg))))
+      (cond
+        ((fx<= world-size 0)
+         (error "sharded-dlrm-init-v2!: world-size must be positive"))
+        ((or (fx< rank 0) (fx>= rank world-size))
+         (error "sharded-dlrm-init-v2!: rank must be in [0, world-size)"))
+        ((or (fx<= b-global 0) (fx<= t-global 0)
+             (not (fx= (fxmod b-global world-size) 0))
+             (not (fx= (fxmod t-global world-size) 0)))
+         (error "sharded-dlrm-init-v2!: b-global and t-global must be positive and divisible by world-size"))
+        ((or (null (shardeddlrmcfg-dense-dims cfg)) (null (shardeddlrmcfg-over-dims cfg)))
+         (error "sharded-dlrm-init-v2!: dense-dims and over-dims must be non-empty"))
+        (t
+         (must (rt/rt-epoch-push sess) "epoch push")
+         (let ((tr (xa-try (lambda ()
+                             (dlrm-init-body! sess pg-id rank world-size cfg alltoall use-bf16
+                                              overlap-req comm-bf16-req)))))
+           (if (eq (at tr 0) 'ok)
+             (at tr 1)
+             (let ((_pop (rt/rt-epoch-pop sess nil)))
+               (error (str (at tr 1))))))))))
+
+  ;; Body of sharded-dlrm-init-v2! executed inside an epoch so mid-init failures leak 0 handles.
+  (def- dlrm-init-body! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                         (cfg ShardedDlrmCfg) (alltoall bool) (use-bf16 bool)
+                         (overlap-req bool) (comm-bf16-req bool)) -> ShardedDlrm (!io !fs !net !try)
     (let* ((b-global (shardeddlrmcfg-b-global cfg))
            (num-dense (shardeddlrmcfg-num-dense cfg))
            (emb-dim (shardeddlrmcfg-emb-dim cfg))
@@ -843,14 +868,10 @@
            (wd-dense (shardeddlrmcfg-wd-dense cfg))
            (fast-fill (shardeddlrmcfg-fast-fill cfg))
            (overlap (and overlap-req alltoall (fx> world-size 1)))
+           (comm-bf16 (and comm-bf16-req (fx> world-size 1)))
            (dt (if use-bf16 "bf16" "f32"))
            (dt-sym (if use-bf16 'bf16 'f32))
            (elem-bytes (if use-bf16 2 4)))
-      (if (or (not (fx= (fxmod b-global world-size) 0))
-              (not (fx= (fxmod t-global world-size) 0)))
-        (error "sharded-dlrm-init-ex!: b-global and t-global must be divisible by world-size")
-        nil)
-      (must (rt/rt-epoch-push sess) "epoch push")
       (must (rt/rt-reset-peak sess) "reset peak")
       (let* ((b-local (fx/ b-global world-size))
              (t-local (fx/ t-global world-size))
@@ -941,7 +962,7 @@
                  (f64/ 1.0 (f64 world-size))
                  1.0)))
         (dlrm-build-graphs!
-          sess pg-id rank world-size alltoall use-bf16 overlap
+          sess pg-id rank world-size alltoall use-bf16 overlap comm-bf16
           b-global b-local t-global t-local emb-dim num-dense f-cnt p-cnt over-in
           total-rows-local nnz-local total-dense-params
           tables-h row-acc-h row-offs-h indices-h offsets-h
@@ -953,18 +974,12 @@
           dense-ls over-ls all-dense-over peer-batch-stride batch-off
           ht-cap max-active lr-sparse eps-sparse lr-dense wd-dense emb-grad-scale))))
 
-  ;; Frees all CUDA Graphs, cross-stream events, and epoch-allocated GPU tensors cleanly.
+  ;; Frees all CUDA Graphs, drains comm stream if active, and pops epoch-allocated GPU tensors cleanly.
   (def sharded-dlrm-free! ((m ShardedDlrm)) -> any (!io !fs !net !try)
     (let ((sess (shardeddlrm-sess m)))
-      (if (shardeddlrm-overlap m)
-        (progn
-          (must (cs/nccl-comm-sync! sess) "sync comm before free")
-          (must (cs/event-free! sess (shardeddlrm-ev-tbe-done m)) "free ev_tbe")
-          (must (cs/event-free! sess (shardeddlrm-ev-a2a-fwd-done m)) "free ev_a2a_fwd")
-          (must (cs/event-free! sess (shardeddlrm-ev-emb-grad-ready m)) "free ev_emb_grad")
-          (must (cs/event-free! sess (shardeddlrm-ev-dense-grad-ready m)) "free ev_dense_grad")
-          (must (cs/event-free! sess (shardeddlrm-ev-a2a-bwd-done m)) "free ev_a2a_bwd")
-          (must (cs/event-free! sess (shardeddlrm-ev-ar-done m)) "free ev_ar"))
+      (if (and (fx> (shardeddlrm-world-size m) 1)
+               (or (shardeddlrm-overlap m) (shardeddlrm-comm-bf16 m)))
+        (must (d4/rt-dist-comm-sync! sess (shardeddlrm-pg-id m)) "sync comm before free")
         nil)
       (must (cg/cg-free! sess (shardeddlrm-gid-tbe-fwd m)) "free gid_tbe_fwd")
       (must (cg/cg-free! sess (shardeddlrm-gid-bottom-fwd m)) "free gid_bottom_fwd")
@@ -975,25 +990,39 @@
       (must (cg/cg-free! sess (shardeddlrm-gid-tbe-bwd m)) "free gid_tbe_bwd")
       (must (rt/rt-epoch-pop sess nil) "epoch pop")))
 
+  ;; Wire precision string for dedicated comm-stream collectives ("bf16" or "f32").
+  (def- dlrm-wire-prec ((m ShardedDlrm)) -> str
+    (if (shardeddlrm-comm-bf16 m) "bf16" "f32"))
+
   ;; Exchanges pooled embeddings synchronously for non-overlapped paths.
   (def- exchange-embs! ((m ShardedDlrm) (seq i64)) -> any (!io !fs !net !try)
     (let ((sess (shardeddlrm-sess m)) (pg (shardeddlrm-pg-id m))
           (send (shardeddlrm-tbe-local-out-h m)) (recv (shardeddlrm-emb-fwd-recv-h m)))
-      (if (shardeddlrm-alltoall m)
-        (must (d4/rt-dist-alltoall-into! sess pg seq send recv) "nccl pooled AllToAll")
-        (let ((h (must (rt/rt-dist-allgather sess pg seq send) "nccl pooled AllGather")))
-          (must (cg/cg-copy-into! sess h recv) "copy pooled embeddings")
-          (must (rt/rt-free sess h) "free gathered embeddings")))))
+      (cond
+        ((and (shardeddlrm-alltoall m) (shardeddlrm-comm-bf16 m))
+         (must (d4/rt-dist-alltoall-async! sess pg send recv "bf16" 0) "nccl pooled bf16 AllToAll")
+         (must (d4/rt-dist-comm-wait! sess pg 0) "wait pooled bf16 AllToAll"))
+        ((shardeddlrm-alltoall m)
+         (must (d4/rt-dist-alltoall-into! sess pg seq send recv) "nccl pooled AllToAll"))
+        (t
+         (let ((h (must (rt/rt-dist-allgather sess pg seq send) "nccl pooled AllGather")))
+           (must (cg/cg-copy-into! sess h recv) "copy pooled embeddings")
+           (must (rt/rt-free sess h) "free gathered embeddings"))))))
 
   ;; Exchanges packed embedding gradients synchronously for non-overlapped paths.
   (def- exchange-emb-grads! ((m ShardedDlrm) (seq i64)) -> any (!io !fs !net !try)
     (let ((sess (shardeddlrm-sess m)) (pg (shardeddlrm-pg-id m))
           (send (shardeddlrm-emb-grad-send-h m)) (recv (shardeddlrm-tbe-dout-in-h m)))
-      (if (shardeddlrm-alltoall m)
-        (must (d4/rt-dist-alltoall-into! sess pg seq send recv) "nccl gradient AllToAll")
-        (let ((h (must (rt/rt-dist-reducescatter sess pg seq "mean" send) "nccl gradient ReduceScatter")))
-          (must (cg/cg-copy-into! sess h recv) "copy pooled embedding gradients")
-          (must (rt/rt-free sess h) "free scattered gradients")))))
+      (cond
+        ((and (shardeddlrm-alltoall m) (shardeddlrm-comm-bf16 m))
+         (must (d4/rt-dist-alltoall-async! sess pg send recv "bf16" 0) "nccl grad bf16 AllToAll")
+         (must (d4/rt-dist-comm-wait! sess pg 0) "wait grad bf16 AllToAll"))
+        ((shardeddlrm-alltoall m)
+         (must (d4/rt-dist-alltoall-into! sess pg seq send recv) "nccl gradient AllToAll"))
+        (t
+         (let ((h (must (rt/rt-dist-reducescatter sess pg seq "mean" send) "nccl gradient ReduceScatter")))
+           (must (cg/cg-copy-into! sess h recv) "copy pooled embedding gradients")
+           (must (rt/rt-free sess h) "free scattered gradients"))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Steady-State Execution (Uninstrumented Fast Path)
@@ -1011,15 +1040,13 @@
          seq)
         ((shardeddlrm-overlap m)
          (let ((pg (shardeddlrm-pg-id m))
-               (ev-tbe (shardeddlrm-ev-tbe-done m))
-               (ev-a2a (shardeddlrm-ev-a2a-fwd-done m)))
-           ;; Compute: TBE fwd -> record ev_tbe -> Bottom-MLP fwd (overlaps AllToAll on comm stream!)
+               (wp (dlrm-wire-prec m)))
+           ;; Compute: TBE fwd -> async AllToAll on dedicated comm stream || Bottom-MLP fwd -> wait -> top infer
            (must (cg/cg-run! sess (shardeddlrm-gid-tbe-fwd m) nil 1) "ov inf tbe")
-           (must (cs/event-record! sess ev-tbe 0) "ov inf rec tbe")
-           (must (bmm/nccl-alltoall-async! sess pg (shardeddlrm-tbe-local-out-h m)
-                                           (shardeddlrm-emb-fwd-recv-h m) ev-tbe ev-a2a) "ov inf a2a async")
+           (must (d4/rt-dist-alltoall-async! sess pg (shardeddlrm-tbe-local-out-h m)
+                                             (shardeddlrm-emb-fwd-recv-h m) wp 0) "ov inf a2a async")
            (must (cg/cg-run! sess (shardeddlrm-gid-bottom-fwd m) nil 1) "ov inf bot")
-           (must (cs/stream-wait-event! sess 0 ev-a2a) "ov inf wait a2a")
+           (must (d4/rt-dist-comm-wait! sess pg 0) "ov inf wait a2a")
            (must (cg/cg-run! sess (shardeddlrm-gid-top-infer m) t 1) "ov inf top")
            (fx+ seq 1)))
         (t
@@ -1029,7 +1056,7 @@
          (must (cg/cg-run! sess (shardeddlrm-gid-top-infer m) t 1) "4gpu inf top")
          (fx+ seq 1)))))
 
-  ;; Runs a full training step with optional 3-stage S11 multi-stream compute/comm overlap.
+  ;; Runs a full training step with optional 3-stage multi-stream compute/comm overlap & BF16 comm.
   (def sharded-dlrm-train-step! ((m ShardedDlrm) (seq i64)) -> i64 (!io !fs !net !try)
     (let ((sess (shardeddlrm-sess m))
           (w-sz (shardeddlrm-world-size m)))
@@ -1044,32 +1071,24 @@
          seq)
         ((shardeddlrm-overlap m)
          (let ((pg (shardeddlrm-pg-id m))
-               (ev-tbe (shardeddlrm-ev-tbe-done m))
-               (ev-a2a-f (shardeddlrm-ev-a2a-fwd-done m))
-               (ev-eg (shardeddlrm-ev-emb-grad-ready m))
-               (ev-dg (shardeddlrm-ev-dense-grad-ready m))
-               (ev-a2a-b (shardeddlrm-ev-a2a-bwd-done m))
-               (ev-ar (shardeddlrm-ev-ar-done m)))
-           ;; Stage 1: TBE fwd -> async AllToAll fwd || Bottom-MLP fwd
+               (wp (dlrm-wire-prec m)))
+           ;; Stage 1: TBE fwd -> async AllToAll fwd (slot 0) || Bottom-MLP fwd
            (must (cg/cg-run! sess (shardeddlrm-gid-tbe-fwd m) nil 1) "ov tr tbe_fwd")
-           (must (cs/event-record! sess ev-tbe 0) "ov tr rec tbe")
-           (must (bmm/nccl-alltoall-async! sess pg (shardeddlrm-tbe-local-out-h m)
-                                           (shardeddlrm-emb-fwd-recv-h m) ev-tbe ev-a2a-f) "ov tr a2a_fwd")
+           (must (d4/rt-dist-alltoall-async! sess pg (shardeddlrm-tbe-local-out-h m)
+                                             (shardeddlrm-emb-fwd-recv-h m) wp 0) "ov tr a2a_fwd")
            (must (cg/cg-run! sess (shardeddlrm-gid-bottom-fwd m) nil 1) "ov tr bot_fwd")
-           ;; Stage 2: Top fwd+bwd + emb grad pack -> async AllToAll bwd || Bottom-MLP bwd + dense grad pack
-           (must (cs/stream-wait-event! sess 0 ev-a2a-f) "ov tr wait a2a_fwd")
+           ;; Stage 2: wait slot 0 -> Top fwd+bwd + emb grad pack -> async AllToAll bwd (slot 0) || Bottom-MLP bwd + dense grad pack
+           (must (d4/rt-dist-comm-wait! sess pg 0) "ov tr wait a2a_fwd")
            (must (cg/cg-run! sess (shardeddlrm-gid-top-fb m) nil 1) "ov tr top_fb")
-           (must (cs/event-record! sess ev-eg 0) "ov tr rec emb_grad")
-           (must (bmm/nccl-alltoall-async! sess pg (shardeddlrm-emb-grad-send-h m)
-                                           (shardeddlrm-tbe-dout-in-h m) ev-eg ev-a2a-b) "ov tr a2a_bwd")
+           (must (d4/rt-dist-alltoall-async! sess pg (shardeddlrm-emb-grad-send-h m)
+                                             (shardeddlrm-tbe-dout-in-h m) wp 0) "ov tr a2a_bwd")
            (must (cg/cg-run! sess (shardeddlrm-gid-bottom-bwd-pack m) nil 1) "ov tr bot_bwd_pack")
-           (must (cs/event-record! sess ev-dg 0) "ov tr rec dense_grad")
-           ;; Stage 3: Async Dense AllReduce || TBE bwd + RowWiseAdagrad -> Dense Adam
-           (must (cs/nccl-allreduce-async! sess pg (shardeddlrm-grad-bucket-h m)
-                                           (shardeddlrm-grad-bucket-synced-h m) "mean" ev-dg ev-ar) "ov tr dense_ar")
-           (must (cs/stream-wait-event! sess 0 ev-a2a-b) "ov tr wait a2a_bwd")
+           ;; Stage 3: Async Dense AllReduce (slot 1) || wait slot 0 -> TBE bwd + RowWiseAdagrad -> wait slot 1 -> Dense Adam
+           (must (d4/rt-dist-allreduce-async! sess pg "mean" (shardeddlrm-grad-bucket-h m)
+                                              (shardeddlrm-grad-bucket-synced-h m) wp 1) "ov tr dense_ar")
+           (must (d4/rt-dist-comm-wait! sess pg 0) "ov tr wait a2a_bwd")
            (must (cg/cg-run! sess (shardeddlrm-gid-tbe-bwd m) nil 1) "ov tr tbe_bwd")
-           (must (cs/stream-wait-event! sess 0 ev-ar) "ov tr wait ar")
+           (must (d4/rt-dist-comm-wait! sess pg 1) "ov tr wait ar")
            (must (cg/cg-run! sess (shardeddlrm-gid-dense-adam m) t 1) "ov tr adam")
            (fx+ seq 3)))
         (t
@@ -1080,10 +1099,15 @@
            (must (cg/cg-run! sess (shardeddlrm-gid-top-fb m) nil 1) "4gpu tr top_fb")
            (must (cg/cg-run! sess (shardeddlrm-gid-bottom-bwd-pack m) nil 1) "4gpu tr bot_bwd")
            (exchange-emb-grads! m (fx+ seq 1))
-           (let ((h-ar (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
-                                                   (shardeddlrm-grad-bucket-h m)) "nccl dense allreduce")))
-             (must (cg/cg-copy-into! sess h-ar (shardeddlrm-grad-bucket-synced-h m)) "copy dense ar")
-             (must (rt/rt-free sess h-ar) "free dense ar"))
+           (if (shardeddlrm-comm-bf16 m)
+             (progn
+               (must (d4/rt-dist-allreduce-async! sess pg "mean" (shardeddlrm-grad-bucket-h m)
+                                                  (shardeddlrm-grad-bucket-synced-h m) "bf16" 1) "4gpu tr bf16 ar")
+               (must (d4/rt-dist-comm-wait! sess pg 1) "4gpu tr wait bf16 ar"))
+             (let ((h-ar (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
+                                                     (shardeddlrm-grad-bucket-h m)) "nccl dense allreduce")))
+               (must (cg/cg-copy-into! sess h-ar (shardeddlrm-grad-bucket-synced-h m)) "copy dense ar")
+               (must (rt/rt-free sess h-ar) "free dense ar")))
            (must (cg/cg-run! sess (shardeddlrm-gid-dense-adam m) nil 1) "4gpu tr adam")
            (must (cg/cg-run! sess (shardeddlrm-gid-tbe-bwd m) t 1) "4gpu tr tbe_bwd")
            (fx+ seq 3))))))
@@ -1107,10 +1131,11 @@
             (cons seq (list ms-tbe 0.0 (f64- t2 t1))))
           (let* ((_ (if (shardeddlrm-overlap m)
                       (progn
-                        (must (bmm/nccl-alltoall-async! sess (shardeddlrm-pg-id m)
-                                                        (shardeddlrm-tbe-local-out-h m)
-                                                        (shardeddlrm-emb-fwd-recv-h m) 0 0) "prof a2a_fwd")
-                        (must (cs/nccl-comm-sync! sess) "prof sync comm"))
+                        (must (d4/rt-dist-alltoall-async! sess (shardeddlrm-pg-id m)
+                                                          (shardeddlrm-tbe-local-out-h m)
+                                                          (shardeddlrm-emb-fwd-recv-h m)
+                                                          (dlrm-wire-prec m) 0) "prof a2a_fwd")
+                        (must (d4/rt-dist-comm-sync! sess (shardeddlrm-pg-id m)) "prof sync comm"))
                       (progn
                         (exchange-embs! m seq)
                         (must (rt/rt-sync sess) "prof sync pooled embeddings"))))
@@ -1140,11 +1165,12 @@
             (cons seq (list ms-tbe-fwd 0.0 (f64- t2 t1) 0.0 0.0 (f64- t3 t2) (f64- t4 t3))))
           (let* ((pg (shardeddlrm-pg-id m))
                  (ov (shardeddlrm-overlap m))
+                 (wp (dlrm-wire-prec m))
                  (_ (if ov
                       (progn
-                        (must (bmm/nccl-alltoall-async! sess pg (shardeddlrm-tbe-local-out-h m)
-                                                        (shardeddlrm-emb-fwd-recv-h m) 0 0) "prof a2a_fwd")
-                        (must (cs/nccl-comm-sync! sess) "prof sync a2a_fwd"))
+                        (must (d4/rt-dist-alltoall-async! sess pg (shardeddlrm-tbe-local-out-h m)
+                                                          (shardeddlrm-emb-fwd-recv-h m) wp 0) "prof a2a_fwd")
+                        (must (d4/rt-dist-comm-sync! sess pg) "prof sync a2a_fwd"))
                       (progn
                         (exchange-embs! m seq)
                         (must (rt/rt-sync sess) "prof sync pooled embeddings"))))
@@ -1155,18 +1181,18 @@
                  (t3 (now-ms))
                  (_ (if ov
                       (progn
-                        (must (bmm/nccl-alltoall-async! sess pg (shardeddlrm-emb-grad-send-h m)
-                                                        (shardeddlrm-tbe-dout-in-h m) 0 0) "prof a2a_bwd")
-                        (must (cs/nccl-comm-sync! sess) "prof sync a2a_bwd"))
+                        (must (d4/rt-dist-alltoall-async! sess pg (shardeddlrm-emb-grad-send-h m)
+                                                          (shardeddlrm-tbe-dout-in-h m) wp 0) "prof a2a_bwd")
+                        (must (d4/rt-dist-comm-sync! sess pg) "prof sync a2a_bwd"))
                       (progn
                         (exchange-emb-grads! m (fx+ seq 1))
                         (must (rt/rt-sync sess) "prof sync embedding gradients"))))
                  (t4 (now-ms))
                  (_ (if ov
                       (progn
-                        (must (cs/nccl-allreduce-async! sess pg (shardeddlrm-grad-bucket-h m)
-                                                        (shardeddlrm-grad-bucket-synced-h m) "mean" 0 0) "prof ar")
-                        (must (cs/nccl-comm-sync! sess) "prof sync ar"))
+                        (must (d4/rt-dist-allreduce-async! sess pg "mean" (shardeddlrm-grad-bucket-h m)
+                                                           (shardeddlrm-grad-bucket-synced-h m) wp 1) "prof ar")
+                        (must (d4/rt-dist-comm-sync! sess pg) "prof sync ar"))
                       (let ((h-ar (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
                                                               (shardeddlrm-grad-bucket-h m)) "prof ar")))
                         (must (cg/cg-copy-into! sess h-ar (shardeddlrm-grad-bucket-synced-h m)) "prof copy ar")
@@ -1251,8 +1277,12 @@
 
   ;; Computes max_i |full[full-off + i] - shard[i]| for a sharded parameter slice.
   (def f32-vec-slice-max-abs-diff ((full f32-vec) (full-off i64) (shard f32-vec)) -> f64
-    (let ((ns (f32-vec-len shard)))
-      (max-diff-loop full shard full-off 0 0 ns 0.0)))
+    (let ((nf (f32-vec-len full))
+          (ns (f32-vec-len shard)))
+      (if (or (fx< full-off 0) (fx> (fx+ full-off ns) nf))
+        (error (cat "f32-vec-slice-max-abs-diff: slice [" (str full-off) ", " (str (fx+ full-off ns))
+                    ") out of bounds for length " (str nf)))
+        (max-diff-loop full shard full-off 0 0 ns 0.0))))
 
   ;; Writes an f32-vec as little-endian IEEE 754 floats to path.
   (def write-f32-vec-file! ((path str) (fv f32-vec)) -> any (!io !fs)
