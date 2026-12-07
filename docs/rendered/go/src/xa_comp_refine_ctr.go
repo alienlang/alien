@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 87 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1370,6 +1370,34 @@ func xaRefForeignTabs(ifm any, lt any, ct any) any {
 	return alCons(func() any { if (at == nil) { return lt }; return xaRefForeignLevels(xaAvlKeysStk([]any{at}, nil), at, lt) }(), alTail(raw))
 }
 
+// Type names (with arities) the sibling metas `ifm` declare, so the pass reads a foreign `Score` as a whole-program
+// compile would: unseen, `(struct Wrap (x Score))` was spliced as two bare fields ("make-wrap expects 2 arguments").
+func xaRefForeignTnames(ifm any, acc any) any {
+	if (pairp(ifm) == nil) {
+		return acc
+	} else {
+		m := alHead(ifm)
+		hd := func() any { if (pairp(m) && symbolp(alHead(m)) && pairp(alTail(m)) && stringp(nth(1, m))) { return xaRefLow(alHead(m)) }; return "" }()
+		ar := func() any {
+			if alEqual(hd, "__xa_type_meta") {
+				return xaNthSafe(2, m)
+			} else if alTruthy(xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta")) {
+				if numberp(xaNthSafe(4, m)) {
+					return nth(4, m)
+				} else {
+					return 0
+				}
+			} else {
+				return nil
+			}
+		}()
+		return xaRefForeignTnames(
+			alTail(ifm),
+			func() any { if numberp(ar) { return xaAvlPut(stringDowncase(nth(1, m)), ar, acc) }; return acc }(),
+		)
+	}
+}
+
 // Copies every foreign alias's levels into the resolved table unless the unit resolved that name itself.
 func xaRefAddForeign(names any, lt any, rtab any) any {
 	if (names == nil) {
@@ -1430,9 +1458,9 @@ func xaRefForeignSplit(names any, ct any, recP any, tnames any, acc any) any {
 // every nested refined `let`, `bind` and `lambda` already lowered for the lambda pass, which never walks the checks it
 // synthesizes. `tnr` is the type names carrying the raw record and container alias tables for the use-site hygiene walk
 // (`xa-ref-hy-push-recal`), and `raw` the table with every predicate as written, which the unit's interface marks
-// publish (`xa-ref-export-marks`).
-func xaRefBuildTabs(forms any, ft any) any {
-	tnames := xaRefCollectVars(forms, xaRefCollectTnames(forms, nil))
+// publish (`xa-ref-export-marks`). `ftn` seeds the type names with the sibling units' (`xa-ref-foreign-tnames`).
+func xaRefBuildTabs(forms any, ft any, ftn any) any {
+	tnames := xaRefCollectVars(forms, xaRefCollectTnames(forms, ftn))
 	col := xaRefCollectRefs(forms, tnames, nil, nil, nil)
 	lt := alHead(ft)
 	tab := func() any { if (lt == nil) { return nth(0, col) }; return xaAvlPut(" ?foreign", lt, nth(0, col)) }()
@@ -1692,7 +1720,7 @@ func xaRefExportMarks(forms0 any, ifm any) any {
 		(xaRefCollectCtrAliases(forms0, nil, nil) == nil)) {
 		return nil
 	} else {
-		bt := xaRefBuildTabs(forms0, ft)
+		bt := xaRefBuildTabs(forms0, ft, xaRefForeignTnames(ifm, nil))
 		return xaRefExportLoop(forms0, nth(4, bt), nth(1, bt), nil)
 	}
 }
