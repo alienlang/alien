@@ -50,11 +50,12 @@
       (if (fx<= n 8) (finite-lanes v 0 n)
         (or (finite-m (f64-vec-sum v)) (finite-lanes v 0 n)))))
 
-  ;; Reject extreme magnitudes as well as nonfinite lanes, leaving headroom for products.
+  ;; Reject extreme magnitudes as well as nonfinite lanes, leaving headroom for products; the f64-ge and f64-le
+  ;; tests are spelled inline so validation scans make no call per lane (NaN still fails both).
   (def- bounded-lanes ((v f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> bool
     (or (fx>= i n)
         (let ((x (f64-vec-ref v i)))
-          (and (f64-ge x lo) (f64-le x hi) (bounded-lanes v (fx+ i 1) n lo hi)))))
+          (and (or (f64> x lo) (f64= x lo)) (or (f64< x hi) (f64= x hi)) (bounded-lanes v (fx+ i 1) n lo hi)))))
 
   ;; Physical coordinates and signed strengths are bounded to keep intermediates representable.
   (def nbody-bounded-vector? ((v f64-vec)) -> bool (bounded-lanes v 0 (len v) -1.0e50 1.0e50))
@@ -276,7 +277,7 @@
       (let* ((m (f64-vec-ref src (fx+ i 3)))
              (dx (f64- (f64-vec-ref src i) x)) (dy (f64- (f64-vec-ref src (fx+ i 1)) y))
              (dz (f64- (f64-vec-ref src (fx+ i 2)) z))
-             (dy2 (f64* (f64- (f64-vec-ref src (fx+ i 1)) y) dy))
+             (dy2 (f64* dy dy))
              (s (f64+ (f64+ (f64+ (f64* dx dx) dy2) (f64* dz dz)) e2))
              (u (f64/ m (f64sqrt s))) (npot (f64- pot u)) (k (f64/ u s)))
         (direct-loop src (fx+ i 4) hi second-lo second-hi oj out x y z e2
@@ -303,7 +304,7 @@
          (let* ((m (f64-vec-ref src (fx+ li 3)))
                 (dx (f64- (f64-vec-ref src li) x)) (dy (f64- (f64-vec-ref src (fx+ li 1)) y))
                 (dz (f64- (f64-vec-ref src (fx+ li 2)) z))
-                (dy2 (f64* (f64- (f64-vec-ref src (fx+ li 1)) y) dy))
+                (dy2 (f64* dy dy))
                 (s (f64+ (f64+ (f64+ (f64* dx dx) dy2) (f64* dz dz)) e2))
                 (u (f64/ m (f64sqrt s))) (npot (f64- pot u)) (k (f64/ u s)))
            (walk src meta g self j (fx+ li 4) lhi oj out x y z e2
