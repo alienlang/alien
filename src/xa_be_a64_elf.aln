@@ -1844,7 +1844,10 @@
                   (xa-be-a64-peep-fpd-env ir1s safe-slot-min) 0
                   nil nil nil nil nil (cons nil nil) nil nil (map) nil))
            (ir2d (xa-be-a64-peep-strip-dead-blks ir2))
-           (ir3 (xa-be-a64-peep-dce-retarget ir2d (nth 1 info) call-use-m)))
+           ;; Flag-dead labels of the forward pass's output: that pass drops a label's compare when every incoming edge
+           ;; already computed it (`cmp-sig`), so `info`'s flag map would call those labels' live flags dead.
+           (flag-m2 (nth 1 (xa-be-a64-peep-label-info-ex ir2d (map) (map) (map) (map) (map))))
+           (ir3 (xa-be-a64-peep-dce-retarget ir2d flag-m2 call-use-m)))
       (xa-be-a64-peep-mvclr-opt ir3 sv-m))))
 
 ;; Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
