@@ -21,7 +21,7 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 /// variants #(name nfields field-types) in declaration order, " tp" -> every generic struct/data tparam, and for the
 /// alias pass "n:<name>" -> struct/data tparam count, "t:<alias>" -> #(tparams target), " al" -> t when aliases exist.
 pub fn xae_smv_table(forms: Val, smap: Val) -> Val {
-    xae_smv_table_loop(forms, smap, xae_smv_decl_loop(forms, map_put(HashMap::new(), " tp", HashMap::new())))
+    xae_smv_table_loop(forms, smap, xae_smv_decl_loop(forms, map_put(map_put(HashMap::new(), " tp", HashMap::new()), " smap", smap)))
 }
 
 /// Pass 1: records struct/data tparam counts and generic tparams, and top-level type aliases (xa-ta-collect-sd-loop,
@@ -310,6 +310,13 @@ pub fn xae_smv_dup_loop(stk: Val, seen: Val, alts: Val, allow_adt: Val, tbl: Val
                 xae_raise((if (hn == "or") { "match: invalid or pattern" } else { "match: invalid pattern list" }))
             } else if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 xae_smv_dup_loop(rem, seen, alts, allow_adt, tbl, brcnt, orsteps, nsteps)
+            } else if (hn == ":") {
+                let sub = (if pairp(tail(p)) { cons(head(tail(p)), rem) } else { rem });
+                xae_smv_dup_loop(sub, seen, alts, allow_adt, tbl, brcnt, orsteps, nsteps)
+            } else if (hn == "record") {
+                let it = xae_t18_rec_extract_items(tail(p), None, None);
+                let ns = xae_t18_smv_add_binders_dup(head(it), seen);
+                xae_smv_dup_loop(xae_rev_onto(tail(it), rem), ns, alts, allow_adt, tbl, brcnt, orsteps, nsteps)
             } else if (hn == "or") {
                 let nos = al_wrap((orsteps + 1));
                 if (nos > 512) {
@@ -354,6 +361,11 @@ pub fn xae_smv_flat_vars(stk: Val, allow_adt: Val, tbl: Val, vset: Val) -> Val {
         let hn = string_downcase(head(p).to_string());
         if ((hn == "quote") || (hn == "__xa_vec_lit")) {
             xae_smv_flat_vars(tail(stk), allow_adt, tbl, vset)
+        } else if (hn == ":") {
+            xae_smv_flat_vars((if pairp(tail(p)) { cons(head(tail(p)), tail(stk)) } else { tail(stk) }), allow_adt, tbl, vset)
+        } else if (hn == "record") {
+            let it = xae_t18_rec_extract_items(tail(p), None, None);
+            xae_smv_flat_vars(xae_rev_onto(tail(it), tail(stk)), allow_adt, tbl, xae_t18_add_binders_set(head(it), vset))
         } else if (hn == "or") {
             xae_smv_flat_vars((if pairp(tail(p)) { cons(head(tail(p)), tail(stk)) } else { tail(stk) }), allow_adt, tbl, vset)
         } else {
@@ -373,6 +385,11 @@ pub fn xae_smv_collect_ors(stk: Val, acc: Val) -> Val {
         let hn = string_downcase(head(p).to_string());
         if ((hn == "quote") || (hn == "__xa_vec_lit")) {
             xae_smv_collect_ors(tail(stk), acc)
+        } else if (hn == ":") {
+            xae_smv_collect_ors((if pairp(tail(p)) { cons(head(tail(p)), tail(stk)) } else { tail(stk) }), acc)
+        } else if (hn == "record") {
+            let it = xae_t18_rec_extract_items(tail(p), None, None);
+            xae_smv_collect_ors(xae_rev_onto(tail(it), tail(stk)), acc)
         } else {
             xae_smv_collect_ors(xae_rev_onto(tail(p), tail(stk)), (if (hn == "or") { cons(tail(p), acc) } else { acc }))
         }
@@ -493,6 +510,11 @@ pub fn xae_smv_any_adt_pat(stk: Val, tbl: Val) -> Val {
         let hn = string_downcase(head(pat).to_string());
         if ((hn == "quote") || (hn == "__xa_vec_lit")) {
             xae_smv_any_adt_pat(tail(stk), tbl)
+        } else if (hn == ":") {
+            xae_smv_any_adt_pat((if pairp(tail(pat)) { cons(head(tail(pat)), tail(stk)) } else { tail(stk) }), tbl)
+        } else if (hn == "record") {
+            let it = xae_t18_rec_extract_items(tail(pat), None, None);
+            xae_smv_any_adt_pat(append(tail(it), tail(stk)), tbl)
         } else if (!(xae_smv_var(tbl, hn)).is_none()) {
             true
         } else {
@@ -1022,8 +1044,14 @@ pub fn xae_smv_pt_chk(pat: Val, allow_adt: Val, tbl: Val) -> Val {
         let args = tail(pat);
         if ((hn == "quote") || (hn == "__xa_vec_lit")) {
             true
-        } else if ((hn == "list") || (hn == "vec") || (hn == "or")) {
+        } else if (hn == "record") {
+            xae_t18_smv_pt_chk_rec(pat, allow_adt, tbl, None)
+        } else if (hn == ":") {
+            xae_t18_smv_pt_chk_ty(pat, allow_adt, tbl, None)
+        } else if ((hn == "list") || (hn == "vec")) {
             xae_smv_pt_chk_list(args, allow_adt, tbl)
+        } else if (hn == "or") {
+            xae_t18_smv_pt_chk_or_list(args, allow_adt, tbl, true)
         } else if (hn == "cons") {
             if (xae_proper_list_len_loop(args, 0) == 2) {
                 xae_smv_pt_chk_list(args, allow_adt, tbl)
@@ -1069,6 +1097,11 @@ pub fn xae_smv_has_or_vars(stk: Val, allow_adt: Val, tbl: Val) -> Val {
         let hn = string_downcase(head(p).to_string());
         if ((hn == "quote") || (hn == "__xa_vec_lit")) {
             xae_smv_has_or_vars(tail(stk), allow_adt, tbl)
+        } else if (hn == ":") {
+            xae_smv_has_or_vars((if pairp(tail(p)) { cons(head(tail(p)), tail(stk)) } else { tail(stk) }), allow_adt, tbl)
+        } else if (hn == "record") {
+            let it = xae_t18_rec_extract_items(tail(p), None, None);
+            xae_smv_has_or_vars(xae_rev_onto(tail(it), tail(stk)), allow_adt, tbl)
         } else if (hn == "or") {
             if ((xae_smv_flat_vars(vec![p], allow_adt, tbl, HashMap::new())).len() > 0) {
                 true
@@ -1088,6 +1121,10 @@ pub fn xae_smv_find_or(cur: Val, ctx: Val) -> Val {
         if (symbolp(hd) &&
             ((string_downcase(hd.to_string()) == "quote") || (hd.to_string() == "__xa_vec_lit"))) {
             xae_smv_find_or_cont(cur, ctx)
+        } else if (symbolp(hd) && (string_downcase(hd.to_string()) == ":")) {
+            xae_t18_smv_find_or_ty(cur, ctx)
+        } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "record")) {
+            xae_t18_smv_find_or_rec(cur, ctx)
         } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "or")) {
             xae_smv_plug_alts(tail(cur), ctx, None)
         } else {
@@ -1153,6 +1190,7 @@ pub fn xae_smv_dist_ors(todo: Val, done: Val, cnt: i64) -> Val {
 /// Mirrors one arm's lowering (xa-mac-match-clause-one): an arm whose `or` subpatterns bind variables is distributed
 /// into disjuncts lowered last-first, any other pattern is lowered as is.
 pub fn xae_smv_arm_chk(pat: Val, allow_adt: Val, tbl: Val) -> Val {
+    xae_t18_chk_no_dflt_in_or(pat, None);
     if al_truthy(&(xae_smv_has_or_vars(vec![pat], allow_adt, tbl))) {
         xae_smv_pt_chk_list(reverse(xae_smv_dist_ors(vec![pat], None, 0)), allow_adt, tbl)
     } else {
@@ -1253,9 +1291,10 @@ pub fn xae_smv_adt_arms_chk(rscls: Val, tbl: Val) -> Val {
 /// Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
 /// shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
 pub fn xae_smv_match(scrut: Val, cls: Val, ctx: Val) -> Val {
-    let tbl = al_at(ctx, 0);
+    let tbl = map_put(al_at(ctx, 0), " fntps", al_at(ctx, 1));
     let scls0 = xae_smv_split_all(cls, None);
-    let drec = xae_smv_detect(cls, tbl);
+    let is_typed = xae_t18_smv_typed_match_p(scls0, tbl);
+    let drec = (if al_truthy(&(is_typed)) { None } else { xae_smv_detect(cls, tbl) });
     let allow_adt = (if (!drec.is_none()) { true } else { xae_smv_any_adt(cls, tbl) });
     let _d = xae_smv_check_dups(scls0, allow_adt, tbl);
     if drec.is_none() {
@@ -1419,6 +1458,12 @@ pub fn xae_smv_walk(e: Val, ctx: Val) -> Val {
             } else if (hn == "match") {
                 if pairp(args) {
                     xae_smv_walk(head(args), ctx);
+                    xae_t18_walk_cls_dflts(
+                        tail(args),
+                        (|x| {
+                            xae_smv_walk(x, ctx)
+                        })
+                    );
                     xae_smv_walk_bodies(tail(args), ctx);
                     xae_smv_match(head(args), tail(args), ctx)
                 } else {
@@ -1426,13 +1471,24 @@ pub fn xae_smv_walk(e: Val, ctx: Val) -> Val {
                 }
             } else if (hn == "recv-match") {
                 let pr = xae_smv_parse_recv(args, None, None, None);
+                let rtbl = map_put(al_at(ctx, 0), " fntps", al_at(ctx, 1));
+                xae_t18_walk_cls_dflts(
+                    args,
+                    (|x| {
+                        xae_smv_walk(x, ctx)
+                    })
+                );
                 xae_smv_walk_recv_bodies(al_at(pr, 0), ctx);
                 xae_smv_walk_list(al_at(pr, 2), ctx);
-                xae_smv_recv_loop(reverse(al_at(pr, 0)), if (!(xae_smv_detect_recv(al_at(pr, 0), al_at(ctx, 0))).is_none()) {
+                xae_smv_recv_loop(reverse(al_at(pr, 0)), if (!(xae_smv_detect_recv(al_at(pr, 0), rtbl)).is_none()) {
                     true
                 } else {
-                    xae_smv_any_adt_recv(al_at(pr, 0), al_at(ctx, 0))
-                }, al_at(ctx, 0))
+                    xae_smv_any_adt_recv(al_at(pr, 0), rtbl)
+                }, rtbl)
+            } else if ((hn == "if-some") || (hn == "when-some")) {
+                xae_t18_smv_walk_some(hn, args, ctx)
+            } else if ((hn == "if-match") || (hn == "when-match")) {
+                xae_t18_smv_walk_ifmatch(hn, args, ctx)
             } else {
                 xae_smv_walk_list(args, ctx)
             }
@@ -1605,7 +1661,7 @@ pub fn xae_smv_binders(stk: Val, acc: Val) -> Val {
                 (hn == "defun") ||
                 (hn == "def-") ||
                 (hn == "defun-local") ||
-                (hn == "defmacro")) { xae_smv_param_names((if pairp(tail(args)) { head(tail(args)) } else { None }), xae_smv_param_names(vec![head(args)], acc)) } else { (if ((hn == "setq") || (hn == "defvar")) { xae_smv_param_names(vec![head(args)], acc) } else { (if (hn == "match") { xae_smv_cls_pat_syms(tail(args), acc) } else { (if (hn == "recv-match") { xae_smv_cls_pat_syms(args, acc) } else { acc }) }) }) }) }) }) }))
+                (hn == "defmacro")) { xae_smv_param_names((if pairp(tail(args)) { head(tail(args)) } else { None }), xae_smv_param_names(vec![head(args)], acc)) } else { (if ((hn == "setq") || (hn == "defvar")) { xae_smv_param_names(vec![head(args)], acc) } else { (if (hn == "match") { xae_smv_cls_pat_syms(tail(args), acc) } else { (if (hn == "recv-match") { xae_smv_cls_pat_syms(args, acc) } else { (if ((hn == "if-some") || (hn == "when-some")) { xae_t18_smv_some_binders(args, acc) } else { (if ((hn == "if-match") || (hn == "when-match")) { xae_smv_pat_syms(vec![head(args)], acc) } else { acc }) }) }) }) }) }) }) }) }))
         }
     }
 }
@@ -1659,12 +1715,20 @@ pub fn xae_smv_cls_pat_syms(cls: Val, acc: Val) -> Val {
     }
 }
 
-/// Adds every symbol of a pattern tree to a set.
+/// Adds every binder symbol of a pattern tree to a set (skipping types in `(: p T)` and keys/defaults in `(record ...)`).
 pub fn xae_smv_pat_syms(stk: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else if pairp(head(stk)) {
-        xae_smv_pat_syms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
+        let p = head(stk);
+        if al_truthy(&(xae_t18_ty_pat_p(p))) {
+            xae_smv_pat_syms((if pairp(tail(p)) { cons(head(tail(p)), tail(stk)) } else { tail(stk) }), acc)
+        } else if al_truthy(&(xae_t18_rec_pat_p(p))) {
+            let it = xae_t18_rec_extract_items(tail(p), None, None);
+            xae_smv_pat_syms(xae_rev_onto(tail(it), tail(stk)), xae_t18_add_binders_set(head(it), acc))
+        } else {
+            xae_smv_pat_syms(cons(head(p), cons(tail(p), tail(stk))), acc)
+        }
     } else if (symbolp(head(stk)) && (!head(stk).is_none())) {
         xae_smv_pat_syms(tail(stk), map_put(acc, string_downcase(head(stk).to_string()), true))
     } else {
@@ -2253,7 +2317,7 @@ pub fn xae_sym_set_loop(stk: Vec<Val>, acc: XaeStrSet) -> XaeStrSet {
 /// compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
-    let forms = xae_norm_f64_lits(forms0);
+    let forms = xae_t18c_erase_forms(xae_norm_f64_lits(forms0), None);
     let _pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(forms, None, None));
     let _nxam = (if al_truthy(&(xae_has_defmacro_p(forms))) { xae_mac_chk_no_xam(forms) } else { true });
     let hasmac = xae_has_defmacro_p(forms);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 222 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4037,5 +4037,150 @@ pub fn xar_render_banner(stats: Val, lang: Val) -> Val {
         ""
     };
     concat(head_2, eff_line, int_line, py_dc, py_gen, py_ann, py_lit, py_tr)
+}
+
+/// True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+pub fn xar_t18c_bor_head_p(s: Val) -> bool {
+    (
+        stringp(s) &&
+        (
+            (s == "&vec") ||
+            (
+                (s == "&map") ||
+                (
+                    (s == "&record") ||
+                    (
+                        (s == "&strbuf") ||
+                        (
+                            (s == "&i64-vec") ||
+                            ((s == "&f64-vec") || ((s == "&f32-vec") || ((s == "&i32-vec") || (s == "&u8-vec"))))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+pub fn xar_t18c_erase_type(ty: Val) -> Val {
+    if (symbolp(ty) &&
+        (!ty.is_none()) &&
+        al_truthy(&(xar_t18c_bor_head_p(string_downcase(ty.to_string()))))) {
+        string_to_symbol((&ty.to_string()[1..ty.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (pairp(ty) &&
+        symbolp(head(ty)) &&
+        (!head(ty).is_none()) &&
+        al_truthy(&(xar_t18c_bor_head_p(string_downcase(head(ty).to_string()))))) {
+        cons(
+            string_to_symbol((&head(ty).to_string()[1..head(ty).to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+            tail(ty)
+        )
+    } else {
+        ty
+    }
+}
+
+/// Reverses `acc` in front of an (improper) tail.
+pub fn xar_t18c_rev_tail(acc: Val, tail_2: Val) -> Val {
+    if acc.is_none() {
+        tail_2
+    } else {
+        xar_t18c_rev_tail(tail(acc), cons(head(acc), tail_2))
+    }
+}
+
+/// A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+pub fn xar_t18c_erase_params(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        xar_t18c_rev_tail(acc, ps)
+    } else {
+        let p = head(ps);
+        xar_t18c_erase_params(tail(ps), cons(
+            if (pairp(p) && pairp(tail(p))) {
+                cons(head(p), cons(xar_t18c_erase_type(head(tail(p))), tail(tail(p))))
+            } else {
+                p
+            },
+            acc
+        ))
+    }
+}
+
+/// One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+pub fn xar_t18c_erase_form(f: Val) -> Val {
+    if (!(pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && pairp(tail(f)))) {
+        f
+    } else {
+        let h = string_downcase(head(f).to_string());
+        if (((h == "def") || (h == "def-") || (h == "defun") || (h == "defun-local")) &&
+            pairp(tail(tail(f)))) {
+            cons(
+                head(f),
+                cons(head(tail(f)), cons(xar_t18c_erase_params(head(tail(tail(f))), None), tail(tail(tail(f)))))
+            )
+        } else if (h == "module") {
+            cons(head(f), cons(head(tail(f)), xar_t18c_erase_forms(tail(tail(f)), None)))
+        } else {
+            f
+        }
+    }
+}
+
+/// Every top-level form with borrow parameter types erased.
+pub fn xar_t18c_erase_forms(forms: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        xar_t18c_rev_tail(acc, forms)
+    } else {
+        xar_t18c_erase_forms(tail(forms), cons(xar_t18c_erase_form(head(forms)), acc))
+    }
+}
+
+/// Self-test source with `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil).
+pub fn xar_t18c_st_src(bor: bool) -> String {
+    concat("(def rd ((v ", (if al_truthy(&(bor)) { "(&vec i64)" } else { "(vec i64)" }), ") (s ", (if al_truthy(&(bor)) { "&strbuf" } else { "strbuf" }), ") (m ", (if al_truthy(&(bor)) { "(&map str i64)" } else { "(map str i64)" }), ") (p ", (if al_truthy(&(bor)) { "&i64-vec" } else { "i64-vec" }), ")) -> i64\n", "  (+ (len v) (map-get-or m \"k\" 0)))\n")
+}
+
+/// Wave-T18 render check: in all nine target views a program with `&` borrow parameters renders byte-identically to
+/// its base-type twin, and the compact view keeps the `&` spellings verbatim.
+// !caps: (!io !try)
+pub fn xar_st_t18c_borrows() -> bool {
+    let sb = xar_t18c_st_src(true);
+    let sp = xar_t18c_st_src(None);
+    let fb = xar_t18c_erase_forms(tail(xar_parse_lisp(sb)), None);
+    let fp = tail(xar_parse_lisp(sp));
+    let bad = xar_t18c_st_langs(vec!["py", "js", "ts", "rust", "go", "erl", "cpp", "swift", "kotlin"], sb, fb, sp, fp);
+    let cpt = {
+        let (out, _d, _s, _e, _l) = xar_render_compact_src(sb, tail(xar_parse_lisp(sb)), HashMap::new());
+        out
+    };
+    let ok = (bad.is_none() && ((string_find(cpt, "&vec", 0) >= 0) && (string_find(cpt, "&strbuf", 0) >= 0)));
+    xar_st_report(
+        "t18c-borrow-erasure (9 views + compact)",
+        ok,
+        (if al_truthy(&(bad)) { concat("view differs from its base-type twin: ", bad) } else { (if (!al_truthy(&(ok))) { "compact view dropped the & spelling" } else { "" }) })
+    )
+}
+
+/// First target in `langs` whose rendering of the erased borrow program differs from the base-type twin, else nil.
+// !caps: (!try)
+pub fn xar_t18c_st_langs(langs: Val, sb: Val, fb: Val, sp: Val, fp: Val) -> Val {
+    if langs.is_none() {
+        None
+    } else {
+        let ob = {
+            let (out, _d, _s, _e, _l) = xar_render_program_src(sb, fb, head(langs), None);
+            out
+        };
+        let op = {
+            let (out, _d, _s, _e, _l) = xar_render_program_src(sp, fp, head(langs), None);
+            out
+        };
+        if (ob == op) {
+            xar_t18c_st_langs(tail(langs), sb, fb, sp, fp)
+        } else {
+            head(langs)
+        }
+    }
 }
 

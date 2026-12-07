@@ -14,8 +14,9 @@
   (export run-via plan-compile-via)
 
   ;; Generic lowering for ops without a dedicated CPU path: (tn op ins in-refs attrs ops nr) maps to
-  ;; #(ref ops nr) or (err . msg). exec_rt supplies its LowerState-based lower-op-node. Declared !pure so the
-  ;; call stays statically tracked (no !dyn) in programs that also pass effectful closures around.
+  ;; #(ref ops nr) or (err . msg), where ref is either a ref string or (memo-extra primary-ref (sib-t . sib-ref) ...)
+  ;; to memoize sibling outputs emitted by the same op. Declared !pure so the call stays statically tracked
+  ;; (no !dyn) in programs that also pass effectful closures around.
   (type CpuFallback (fn (ten/Tensor sym (list ten/Tensor) (list str) any (list str) i64) any !pure))
 
   ;; ---------------------------------------------------------------------------
@@ -111,6 +112,15 @@
            (put memo lo (cons hi ref))
            (put memo lo (list (cons hi ref) v))))
         (t (put memo lo (cons (cons hi ref) v))))))
+
+  ;; Inserts a list of (tensor . ref) sibling bindings into an affine CPU memo map in place.
+  (def- cpu-memo-put-pairs ((memo (!map i64 any)) (pairs (list any))) -> (!map i64 any)
+    (if (null pairs)
+      memo
+      (let* ((p (car pairs))
+             (t0 (car p)))
+        (cpu-memo-put-pairs (cpu-memo-put memo (ten/tensor-id-lo t0) (ten/tensor-id-hi t0) (cdr p))
+                            (cdr pairs)))))
 
   ;; Parses register index directly from "r:<digits>" without allocating a substring, or returns -1.
   (def- ref-reg-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -696,10 +706,16 @@
                          (cpu-fused bool) (upload-fn (fn (ten/Tensor) (pair sym any) !e)) (fb CpuFallback)) -> vec !e
     (if (null rem)
       (bind (ref ops1 nr1) (cpu-lower-op-node x op orig-ins (reverse acc) attrs ops nr fb)
-        (if (pairp ref)
-          (vec 'err (cdr ref) ops1 nr1 temp-hs)
-          (cpu-lower-dfs rest-nodes rest-info tail-kids rem-roots ops1 nr1
-                         (cpu-memo-put memo lo hi ref) temp-hs cpu-fused upload-fn fb)))
+        (cond
+          ((and (pairp ref) (eq (car ref) 'memo-extra))
+           (cpu-lower-dfs rest-nodes rest-info tail-kids rem-roots ops1 nr1
+                          (cpu-memo-put-pairs (cpu-memo-put memo lo hi (cadr ref)) (cddr ref))
+                          temp-hs cpu-fused upload-fn fb))
+          ((pairp ref)
+           (vec 'err (cdr ref) ops1 nr1 temp-hs))
+          (t
+           (cpu-lower-dfs rest-nodes rest-info tail-kids rem-roots ops1 nr1
+                          (cpu-memo-put memo lo hi ref) temp-hs cpu-fused upload-fn fb))))
       (let* ((t0 (car rem))
              (r-raw (cpu-memo-lookup memo (ten/tensor-id-lo t0) (ten/tensor-id-hi t0)))
              (r (if (null r-raw) "" r-raw)))
@@ -956,10 +972,16 @@
                               (fx+ nr 1) (cpu-memo-put memo lo hi (fast-reg-ref nr)) temp-hs cpu-fused upload-fn fb))))
         ((null inputs)
          (bind (ref ops1 nr1) (cpu-lower-op-node tn op nil nil attrs ops nr fb)
-           (if (pairp ref)
-             (vec 'err (cdr ref) ops1 nr1 temp-hs)
-             (cpu-after-child stack-nodes stack-info rest-kids tail-kids rem-roots
-                              ops1 nr1 (cpu-memo-put memo lo hi ref) temp-hs cpu-fused upload-fn fb))))
+           (cond
+             ((and (pairp ref) (eq (car ref) 'memo-extra))
+              (cpu-after-child stack-nodes stack-info rest-kids tail-kids rem-roots ops1 nr1
+                               (cpu-memo-put-pairs (cpu-memo-put memo lo hi (cadr ref)) (cddr ref))
+                               temp-hs cpu-fused upload-fn fb))
+             ((pairp ref)
+              (vec 'err (cdr ref) ops1 nr1 temp-hs))
+             (t
+              (cpu-after-child stack-nodes stack-info rest-kids tail-kids rem-roots
+                               ops1 nr1 (cpu-memo-put memo lo hi ref) temp-hs cpu-fused upload-fn fb)))))
         ((or (eq op 'matmul) (eq op 'bmm))
          (cpu-visit-matmul tn inputs stack-nodes stack-info rest-kids tail-kids rem-roots
                            ops nr memo temp-hs cpu-fused upload-fn fb))

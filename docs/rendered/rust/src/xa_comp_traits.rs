@@ -822,6 +822,7 @@ pub fn xa_tr_parse_method(m: Val, tdisp: Val, tp: Val) -> Val {
     let ctrs = (if al_truthy(&(has)) { tail(tail_2) } else { tail_2 });
     let _eok = xa_tr_chk_contracts(ctrs, mdisp, tdisp);
     let effs = xa_tr_norm_effs(has, (if al_truthy(&(has)) { head(tail_2) } else { None }));
+    let _bor = xa_bor_chk_trait_sig(ps, ret, mdisp, tdisp);
     let _bang = if (al_truthy(&(xa_tr_has_bang_p(ps))) || al_truthy(&(xa_tr_has_bang_p(ret)))) {
         panic!("{}", concat("Trait error: uniqueness annotation ! is not supported in the signature of method ", concat(mdisp, concat(" of trait ", tdisp))))
     } else {
@@ -942,6 +943,7 @@ pub fn xa_tr_parse_methods(ms: Val, tdisp: Val, tp: Val, ctx: Val, seen: Val, ac
             xa_tr_parse_method(head(ms), tdisp, tp)
         };
         let mlow = nth(0, rec);
+        let _bal = xa_bor_chk_trait_rec(rec, tdisp, ctx);
         let _dup = if al_truthy(&(xa_sb_has_p(mlow, seen))) {
             panic!("{}", concat("Trait error: duplicate method ", concat(nth(1, rec), concat(" in trait ", tdisp))))
         } else {

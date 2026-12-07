@@ -9950,20 +9950,23 @@ static bool rt_op_rowwise_adagrad_param(RtState *st, const RtSlot *weight, const
             const float *gr = gp + v * D;
             float *dst = op + v * D;
             float sv_raw = sp[v];
+            /* Skip a zero-gradient row before sqrtf and lrf / denom, as the f64 path does: computing
+             * them first raised FE_OVERFLOW (a tiny eps) on a row the skip then copies unchanged.
+             * isfinite precedes the ordered >=, which raises FE_INVALID on a quiet-NaN sum. */
+            if (wdf == 0.0f && scalars_ok && isfinite(sv_raw) && sv_raw >= 0.0f) {
+                bool nonzero = false;
+                for (int64_t d = 0; d < D; ++d) {
+                    if (gr[d] != 0.0f) { nonzero = true; break; }
+                }
+                if (!nonzero) {
+                    memcpy(dst, wr, (size_t)D * sizeof(float));
+                    continue;
+                }
+            }
             float denom = sqrtf(sv_raw) + epsf;
             float scale = lrf / denom;
             bool fast_scale = isfinite(scale) && (lrf == 0.0f || scale != 0.0f);
             if (wdf == 0.0f) {
-                if (scalars_ok && sv_raw >= 0.0f && isfinite(sv_raw)) {
-                    bool nonzero = false;
-                    for (int64_t d = 0; d < D; ++d) {
-                        if (gr[d] != 0.0f) { nonzero = true; break; }
-                    }
-                    if (!nonzero) {
-                        memcpy(dst, wr, (size_t)D * sizeof(float));
-                        continue;
-                    }
-                }
                 if (fast_scale) {
                     int64_t d = 0;
 #if defined(__AVX512F__)
@@ -10001,7 +10004,7 @@ static bool rt_op_rowwise_adagrad_param(RtState *st, const RtSlot *weight, const
             const double *gr = gp + v * D;
             double *dst = op + v * D;
             double sv_raw = sp[v];
-            if (wd == 0.0 && scalars_ok && sv_raw >= 0.0 && isfinite(sv_raw)) {
+            if (wd == 0.0 && scalars_ok && isfinite(sv_raw) && sv_raw >= 0.0) {
                 bool nonzero = false;
                 for (int64_t d = 0; d < D; ++d) {
                     if (gr[d] != 0.0) { nonzero = true; break; }
@@ -10254,14 +10257,16 @@ static bool rt_op_bucketize(RtState *st, const RtSlot *in, const RtSlot *boundar
         int64_t lo = 0, hi = nb;
         /* Float searches use torch's negated compares (!(b > x) / !(b >= x)) rather than
          * b <= x / b < x: they agree on ordered values, but only the negated form matches
-         * torch.bucketize on NaN boundaries (a NaN x still lands at nb). */
+         * torch.bucketize on NaN boundaries (a NaN x still lands at nb). They are spelled with
+         * the quiet isgreater / isgreaterequal: the relational > / >= are signaling compares that
+         * raised FE_INVALID on a quiet-NaN boundary, though no result is a NaN. */
         if (in->dtype == DT_F32) {
             float x = ((const float *)in->host_ptr)[i];
             const float *bp = (const float *)boundaries->host_ptr;
             if (isnan(x)) { op[i] = nb; continue; }
             while (lo < hi) {
                 int64_t mid = lo + (hi - lo) / 2;
-                if (right ? !(bp[mid] > x) : !(bp[mid] >= x)) lo = mid + 1; else hi = mid;
+                if (right ? !isgreater(bp[mid], x) : !isgreaterequal(bp[mid], x)) lo = mid + 1; else hi = mid;
             }
         } else if (in->dtype == DT_F64) {
             double x = ((const double *)in->host_ptr)[i];
@@ -10269,7 +10274,7 @@ static bool rt_op_bucketize(RtState *st, const RtSlot *in, const RtSlot *boundar
             if (isnan(x)) { op[i] = nb; continue; }
             while (lo < hi) {
                 int64_t mid = lo + (hi - lo) / 2;
-                if (right ? !(bp[mid] > x) : !(bp[mid] >= x)) lo = mid + 1; else hi = mid;
+                if (right ? !isgreater(bp[mid], x) : !isgreaterequal(bp[mid], x)) lo = mid + 1; else hi = mid;
             }
         } else if (in->dtype == DT_I32) {
             int32_t x = ((const int32_t *)in->host_ptr)[i];

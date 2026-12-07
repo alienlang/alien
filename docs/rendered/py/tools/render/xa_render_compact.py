@@ -2006,7 +2006,11 @@ def xar_py_needs_future_ann_p(body, stbl):
 # injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
 # `al_*` prelude, and UTF-8 byte escaping.
 def xar_render_program_with_cases(forms0, lang, annotate, cases, docmap):
-    forms = (forms0 if al_equal(lang, "compact") else xar_mnorm_forms(xar_ffi_cb_norm_forms(forms0), lang))
+    forms = (
+        forms0
+        if al_equal(lang, "compact")
+        else xar_mnorm_forms(xar_ffi_cb_norm_forms(xar_t18_forms(forms0, lang)), lang)
+    )
     return xar_render_program_dispatch(forms, lang, annotate, cases, docmap)
 
 # Dispatches a (normalized) program to the compact, Go, Erlang, C++20, Swift, Kotlin, or shared py/js/ts/rust renderer.

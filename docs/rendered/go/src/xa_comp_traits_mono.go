@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1768,6 +1768,124 @@ func xaTrRwBind(hd any, args any, e any, env any, tps any, ctx any, st any) any 
 // Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
 // associated-type projection it carries, and failing closed if an unresolved projection remains.
 func xaTrRwUniq(hd any, args any, env any, tps any, ctx any, st any) any {
+	if alTruthy(xaMtyMarkerSpec(args)) {
+		return xaTrRwMtyMarker(hd, args, env, tps, ctx, st)
+	} else {
+		return xaTrRwUniqAnn(hd, args, env, tps, ctx, st)
+	}
+}
+
+// Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
+// patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+func xaTrRwMtyMarker(hd any, args any, env any, tps any, ctx any, st any) any {
+	spec := xaMtyMarkerSpec(args)
+	sub := xaTrSubOf(tps)
+	nspec := func() any { if alTruthy(sub) { return xaTratSubstSub(spec, sub) }; return spec }()
+	r := xaTrRwExpr(nth(1, args), env, xaTrmpWantClear(tps), ctx, st)
+	return []any{
+		[]any{hd, nil, nth(0, r), nil, []any{alSym("quote"), nspec}},
+		xaTrMtyTy(nspec, nth(1, r), env),
+		nth(2, r),
+	}
+}
+
+// Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
+// non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+func xaTrMtyTy(spec any, ity any, env any) any {
+	hd := alStr(alHead(spec))
+	if alEqual(hd, "__xa_mty") {
+		return xaTrMtyClip(spec, ity)
+	} else if alEqual(hd, "__xa_nn") {
+		if alEqual(xaMpatHn(ity), "?") {
+			return nth(1, ity)
+		} else {
+			return ity
+		}
+	} else if alEqual(hd, "__xa_msrc") {
+		if (pairp(alTail(spec)) && (alTail(alTail(spec)) == nil)) {
+			return xaTrSdxTy(nth(1, spec), env)
+		} else {
+			return nil
+		}
+	} else if alEqual(hd, "__xa_many") {
+		return nil
+	} else {
+		return ity
+	}
+}
+
+// Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
+// marker path down to the root variable is collected, then applied innermost first.
+func xaTrSdxTy(sdx any, env any) any {
+	return xaTrSdxPath(sdx, nil, env)
+}
+
+// Collects the marker path of a descriptor (innermost step first) and types its root.
+func xaTrSdxPath(sdx any, ops any, env any) any {
+	spec := func() any { if (pairp(sdx) && alEqual(alHead(sdx), alSym("__xa_uniq"))) { return xaMtyMarkerSpec(alTail(sdx)) }; return nil }()
+	if (symbolp(sdx) && (!(sdx == nil))) {
+		return xaTrSdxApply(ops, xaTrEnvTy(alStr(sdx), env))
+	} else if (spec == nil) {
+		return nil
+	} else if alEqual(alStr(alHead(spec)), "__xa_mty") {
+		return xaTrSdxPath(nth(2, sdx), alCons(spec, ops), env)
+	} else if alEqual(alStr(alHead(spec)), "__xa_mfld") {
+		return xaTrSdxPath(nth(1, spec), alCons(spec, ops), env)
+	} else {
+		return nil
+	}
+}
+
+// Applies collected descriptor steps to a root type.
+func xaTrSdxApply(ops any, ty any) any {
+	if (ops == nil) {
+		return ty
+	} else if alEqual(alStr(alHead(alHead(ops))), "__xa_mty") {
+		return xaTrSdxApply(alTail(ops), xaTrMtyClip(alHead(ops), ty))
+	} else {
+		return xaTrSdxApply(
+			alTail(ops),
+			xaTrFieldTy(ty, alStr(nth(2, alHead(ops))), alStr(nth(3, alHead(ops)))),
+		)
+	}
+}
+
+// Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
+// `ity` without its `?` once an earlier unguarded arm matched `nil`.
+func xaTrMtyClip(spec any, ity any) any {
+	if ((symbolp(nth(1, spec)) && alEqual(stringDowncase(alStr(nth(1, spec))), "any")) == nil) {
+		return nth(1, spec)
+	} else if (alEqual(xaMpatHn(ity), "?") && alTruthy(xaMpatMemberEqualP([]any{"nil"}, nth(2, spec)))) {
+		return nth(1, ity)
+	} else {
+		return ity
+	}
+}
+
+// Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+func xaTrFieldTy(ty any, k any, mode any) any {
+	if alTruthy(xaRecTypeP(ty)) {
+		f := assoc(k, xaRecPFields(xaRecParse(ty)))
+		if (f == nil) {
+			return nil
+		} else if (alEqual(mode, "opt") && (nth(1, f) == nil)) {
+			return []any{alSym("?"), nth(2, f)}
+		} else {
+			return nth(2, f)
+		}
+	} else if (alEqual(xaMpatHn(ty), "map") && alEqual(xaListLen(ty), 3)) {
+		if alEqual(mode, "opt") {
+			return []any{alSym("?"), nth(2, ty)}
+		} else {
+			return nth(2, ty)
+		}
+	} else {
+		return nil
+	}
+}
+
+// Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+func xaTrRwUniqAnn(hd any, args any, env any, tps any, ctx any, st any) any {
 	q0 := xaNthSafe(2, args)
 	qq := (pairp(q0) && symbolp(alHead(q0)) && alEqual(alStr(alHead(q0)), "quote") && pairp(alTail(q0)))
 	sub := xaTrSubOf(tps)
@@ -3777,7 +3895,7 @@ func xaFeScanExpr(stk any, flags any) any {
 							if alTruthy(xaStrHasUpperP(raw, 1, n)) {
 								return xaFeScanExpr(rem, xaFeScanForm(hd, stringDowncase(raw), args, nil, nil, flags))
 							} else {
-								return xaFeScanExpr(xaChkPushProperList(args, rem), flags)
+								return xaFeScanExpr(xaChkPushProperList(args, rem), xaFeFlagSet(flags, 4, xaMpatBformNameP(raw)))
 							}
 						default:
 							return xaFeScanExpr(xaChkPushProperList(args, rem), flags)
@@ -4123,7 +4241,7 @@ func xaFeScanLoop(stk any, flags any) any {
 					raw := alStr(hd)
 					n := alLen(raw)
 					if ((n > 0) && (!(alAt(raw, 0) == 95)) && (xaStrHasUpperP(raw, 0, n) == nil)) {
-						return xaFeScanLoop(xaChkPushProperExprs(args, nil, rem), flags)
+						return xaFeScanLoop(xaChkPushProperExprs(args, nil, rem), xaFeFlagSet(flags, 4, xaMpatBformNameP(raw)))
 					} else {
 						return xaFeScanForm(hd, stringDowncase(raw), args, istop, rem, flags)
 					}

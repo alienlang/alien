@@ -2537,7 +2537,7 @@ export function xaRwNeedLoop(kind: unknown, xs: unknown, stk: unknown, mode: unk
         return true;
       }
     } else if (al_equal(kind, 3n)) {
-      if (pairp(x)) {
+      if ((pairp(x) && (xaMpatRichP(head(x)) === null))) {
         return xaRwNeedLoop(0n, tail(x), xaRwNeedPush(3n, rest, stk), mode);
       } else {
         return true;
@@ -2714,6 +2714,8 @@ export function xaStrictCheckRawTypeLoop(stk: unknown, st0: unknown, ctx: unknow
     const rem = tail(stk);
     if ((t0 === null)) {
       return xaStrictCheckRawTypeLoop(rem, st0, ctx, what);
+    } else if (al_truthy(xaBorTypeP(t0))) {
+      return xaStrictCheckRawTypeLoop(cons(xaBorErase(t0), rem), st0, ctx, what);
     } else if ((!(xaEffTokenName(t0) === null))) {
       return xaStrictCheckRawTypeLoop(rem, st0, ctx, what);
     } else if (symbolp(t0)) {

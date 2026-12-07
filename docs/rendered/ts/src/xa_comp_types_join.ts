@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -187,21 +187,21 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
       al_eq(xaGtypInvMode(nth(1n, d2)), sym("strict")) &&
       (xaGtypClaimBotP([d2], subst) === null)) ? d2 : xaGtypNormBase(d1))), kstk, dyn, n1, strictP);
   } else if ((stringp(d2) && pairp(d1) && al_equal(head(d1), "h") && al_truthy(xaGtypHetCompatStrP(d1, d2)))) {
-    return xaGtypJoinCont(xaGtypNormBase(d2), kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinHetKeep(d1, xaGtypNormBase(d2), subst), kstk, dyn, n1, strictP);
   } else if ((stringp(d1) && pairp(d2) && al_equal(head(d2), "h") && al_truthy(xaGtypHetCompatStrP(d2, d1)))) {
-    return xaGtypJoinCont(xaGtypNormBase(d1), kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinHetKeep(d2, xaGtypNormBase(d1), subst), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) &&
     pairp(d2) &&
     al_equal(head(d1), "h") &&
     (al_equal(head(d2), "g") || al_equal(head(d2), "m")) &&
     al_truthy(xaGtypHetCompatGP(d1, d2, head(dyn))))) {
-    return xaGtypJoinCont(d2, kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinHetKeep(d1, d2, subst), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) &&
     pairp(d2) &&
     al_equal(head(d2), "h") &&
     (al_equal(head(d1), "g") || al_equal(head(d1), "m")) &&
     al_truthy(xaGtypHetCompatGP(d2, d1, head(dyn))))) {
-    return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinHetKeep(d2, d1, subst), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) &&
     pairp(d2) &&
     al_equal(head(d1), "h") &&
@@ -269,6 +269,21 @@ function xaGtypJoinEvalFallback(d1: unknown, d2: unknown, dyn: unknown): unknown
     } else {
       return cons(null, dyn);
     }
+  }
+}
+
+/**
+ * Branch join `r` of a heterogeneous type `h` with a bare or `any`-element container, kept when `h` owes a negative
+ * effect obligation that `r` no longer does: a list joins as an element-less list owing both sides' obligations, any
+ * other container as the closed union of both sides, so the obligation survives the join.
+ */
+export function xaGtypJoinHetKeep(h: unknown, r: unknown, subst: unknown): unknown {
+  if (((xaGtypEffClaimNegP(h, subst) === null) || al_truthy(xaGtypEffClaimNegP(r, subst)))) {
+    return r;
+  } else if (al_equal(nth(1n, h), "list")) {
+    return xaGtypMkH("list", null, xaGtypHetOwnObl(h, subst));
+  } else {
+    return xaGtypMkOr([h, r]);
   }
 }
 
@@ -1754,12 +1769,25 @@ export function xaGtypLitElemsFit(es: unknown, u: unknown, dyn: unknown): unknow
   if ((es === null)) {
     return cons(true, dyn);
   } else {
-    const ur = xaGtypCompatOne(head(es), u, dyn);
+    const ur = xaGtypLitElemFit(head(es), u, dyn);
     if (al_truthy(head(ur))) {
       return xaGtypLitElemsFit(tail(es), u, tail(ur));
     } else {
       return cons(null, dyn);
     }
+  }
+}
+
+/**
+ * One literal element type `te` against the expected element type `u` (`(ok . dyn)`): an element owing a negative
+ * effect obligation fits only an element type that owes one too (never `any`, a bare container or a bare `fn`, which
+ * would erase it); any other element meets `u` as usual (`xa-gtyp-compat-one`).
+ */
+export function xaGtypLitElemFit(te: unknown, u: unknown, dyn: unknown): unknown {
+  if ((al_truthy(xaGtypEffClaimNegP(te, head(dyn))) && (xaGtypEffClaimNegP(u, head(dyn)) === null))) {
+    return cons(null, dyn);
+  } else {
+    return xaGtypCompatOne(te, u, dyn);
   }
 }
 
@@ -1785,7 +1813,47 @@ export function xaGtypLitFit(e: unknown, ta: unknown, tk: unknown, env: unknown,
     al_truthy(xaGtypLitCtorExprP(e, env, state)))) {
     return xaGtypLitElemsFit(xaGtypHetElems(da), head(nth(2n, dk)), dyn);
   } else {
+    return xaGtypLitFitOblList(e, da, dk, env, state, dyn);
+  }
+}
+
+/**
+ * `xa-gtyp-lit-fit` for a `(list ...)` literal `e` whose inferred type `da` is an element-less heterogeneous list
+ * owing obligations (slot 3) against an expected `(list U)` `dk` (xa-gtyp-lit-fit-obl), else `(nil . dyn)`.
+ */
+export function xaGtypLitFitOblList(e: unknown, da: unknown, dk: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
+  if ((pairp(da) &&
+    al_equal(head(da), "h") &&
+    al_equal(nth(1n, da), "list") &&
+    pairp(xaGtypHetObl(da)) &&
+    pairp(dk) &&
+    al_equal(head(dk), "g") &&
+    al_equal(nth(1n, dk), "list") &&
+    al_equal(xaListLen(nth(2n, dk)), 1n) &&
+    al_truthy(xaGtypLitCtorExprP(e, env, state)) &&
+    al_equal(xaBiName(stringDowncase(al_str(head(e)))), "list"))) {
+    return xaGtypLitFitObl(tail(e), head(nth(2n, dk)), env, state, dyn);
+  } else {
     return cons(null, dyn);
+  }
+}
+
+/**
+ * `xa-gtyp-lit-fit` for an element-less `(list e1 ... en)` literal owing obligations (`("h" "list" nil obl)`): the
+ * element forms `es` are typed again one by one and each must fit `u`, so a declared `(list (or i64 (fn ...)))`
+ * binder keeps the claim of every element. Returns `(ok . dyn)`.
+ */
+export function xaGtypLitFitObl(es: unknown, u: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
+  if ((es === null)) {
+    return cons(true, dyn);
+  } else {
+    const er = xaGtypEval(head(es), env, null, state, dyn);
+    const ur = xaGtypLitElemFit(head(er), u, tail(er));
+    if (al_truthy(head(ur))) {
+      return xaGtypLitFitObl(tail(es), u, env, state, tail(ur));
+    } else {
+      return cons(null, dyn);
+    }
   }
 }
 
@@ -1978,7 +2046,25 @@ export function xaGtypJoinList(xs: unknown, dyn: unknown): unknown {
   } else {
     const d0 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(head(xs), head(dyn))));
     const hasany = al_bool((d0 === null));
-    return xaGtypJoinListLoop(tail(xs), d0, hasany, dyn);
+    return xaGtypJoinListKeepNeg(xs, xaGtypJoinListLoop(tail(xs), d0, hasany, dyn));
+  }
+}
+
+/**
+ * Join answer `jr` of the element types `xs`, made `"__het__"` when an element owes a negative effect obligation the
+ * joined type no longer owes (an `any` sibling, or two list-like or vec-like elements widened to a bare container),
+ * so the literal keeps each element's type (`xa-gtyp-mk-het-list` collects the obligation, a vector its slots).
+ */
+export function xaGtypJoinListKeepNeg(xs: unknown, jr: unknown): unknown {
+  const r = head(jr);
+  const subst = head(tail(jr));
+  if ((al_equal(r, "__het__") ||
+    al_equal(r, "__err__") ||
+    al_truthy(xaGtypEffClaimNegP(r, subst)) ||
+    (xaGtypAnyNegP(xs, subst) === null))) {
+    return jr;
+  } else {
+    return cons("__het__", tail(jr));
   }
 }
 
@@ -3290,7 +3376,8 @@ export function xaGtypEvalAppendLoop(xs: unknown, elemUv: unknown, dyn: unknown)
 
 /**
  * Infers the result type of `(append ...)`, returning `("g" "list" (T))` when homogeneous, `"list"` if
- * unconstrained, or `("h" "list")` when operand element types conflict.
+ * unconstrained, or an element-less `("h" "list")` when operand element types conflict, which owes the union of the
+ * operands' obligations (`xa-gtyp-append-obl`).
  */
 export function xaGtypEvalAppend(arg_vals: unknown, dyn: unknown): unknown {
   if ((arg_vals === null)) {
@@ -3301,16 +3388,48 @@ export function xaGtypEvalAppend(arg_vals: unknown, dyn: unknown): unknown {
     const dyn1 = cons(head(dyn), (gid + 1n));
     const res = xaGtypEvalAppendLoop(arg_vals, uv, dyn1);
     if ((head(res) === null)) {
-      return cons(["h", "list"], dyn);
+      return cons(xaGtypMkH("list", null, xaGtypAppendObl(arg_vals, head(dyn), null)), dyn);
     } else {
       const dyn2 = tail(res);
       const rt = xaGtypResolveEval(uv, head(dyn2), null);
-      if (((rt === null) || (xaGtypOwnUvOrNil(rt, gid) === null))) {
-        return cons("list", dyn2);
-      } else {
-        return cons(["g", "list", [rt]], dyn2);
-      }
+      return cons(
+        xaGtypAppendKeepNeg((((rt === null) || (xaGtypOwnUvOrNil(rt, gid) === null)) ? "list" : ["g", "list", [rt]]), arg_vals, head(dyn2)),
+        dyn2
+      );
     }
+  }
+}
+
+/**
+ * `append` result `r` kept as an element-less list owing the operands' obligations (`xa-gtyp-append-obl`) when an
+ * operand owes one that `r` no longer does (an `any` element slot or a bare `list` absorbed it).
+ */
+export function xaGtypAppendKeepNeg(r: unknown, ts: unknown, subst: unknown): unknown {
+  if (al_truthy(xaGtypEffClaimNegP(r, subst))) {
+    return r;
+  } else {
+    const obl = xaGtypAppendObl(ts, subst, null);
+    if ((obl === null)) {
+      return r;
+    } else {
+      return xaGtypMkH("list", null, obl);
+    }
+  }
+}
+
+/**
+ * Union of the obligations the `append` operands `ts` owe: a heterogeneous operand's own (`xa-gtyp-het-own-obl`), the
+ * element type of an obligated `(list E)`, or any other obligated operand type itself.
+ */
+export function xaGtypAppendObl(ts: unknown, subst: unknown, acc: unknown): unknown {
+  if ((ts === null)) {
+    return acc;
+  } else {
+    const d = xaGtypDeref(head(ts), subst);
+    return xaGtypAppendObl(tail(ts), subst, ((pairp(d) && al_equal(head(d), "h")) ? xaGtypHetOblUnion(acc, xaGtypHetOwnObl(d, subst)) : ((xaGtypEffClaimNegP(d, subst) === null) ? acc : ((pairp(d) &&
+      al_equal(head(d), "g") &&
+      al_equal(nth(1n, d), "list") &&
+      al_equal(xaListLen(nth(2n, d)), 1n)) ? xaGtypHetOblUnion(acc, [xaGtypResolveEval(head(nth(2n, d)), subst, null)]) : xaGtypHetOblUnion(acc, [xaGtypResolveEval(d, subst, null)])))));
   }
 }
 

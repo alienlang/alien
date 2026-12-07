@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 79 fns, 0 structs | 39 effectful]
+% [Alien pure view (erlang) | 86 fns, 0 structs | 40 effectful]
 -module(alien_mod).
--export([xae_xat_depth_cap/0, xae_xat_expand_one/4, xae_xat_expand/4, xae_xat_bfs/4, xae_xat_roots/4, xae_xat_put/3, xae_xat_decl_head_p/1, xae_xat_param_preds/2, xae_xat_hdr_tpset_loop/2, xae_xat_prescan_def/2, xae_xat_prescan_defs/2, xae_xat_register_def/11, xae_xat_audit_top_def/2, xae_xat_audit_top_impl/2, xae_xat_audit_top_form/2, xae_xat_audit_program/2, xae_tcon_wrap_body/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_vec_to_list/4, xae_eval_case_clauses_d/5, xae_eval_qq_vec_loop/7, xae_eval_qq_veclit_loop/5, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2]).
+-export([xae_xat_depth_cap/0, xae_xat_expand_one/4, xae_xat_expand/4, xae_xat_bfs/4, xae_xat_roots/4, xae_xat_put/3, xae_xat_decl_head_p/1, xae_xat_param_preds/2, xae_xat_hdr_tpset_loop/2, xae_xat_prescan_def/2, xae_xat_prescan_defs/2, xae_xat_register_def/11, xae_xat_audit_top_def/2, xae_xat_audit_top_impl/2, xae_xat_audit_top_form/2, xae_xat_audit_program/2, xae_tcon_wrap_body/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_vec_to_list/4, xae_eval_case_clauses_d/5, xae_eval_qq_vec_loop/7, xae_eval_qq_veclit_loop/5, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_t18c_bor_head_p/1, xae_t18c_erase_type/1, xae_t18c_erase_params/2, xae_rev_append_tail/2, xae_t18c_erase_form/1, xae_t18c_erase_forms/2, xae_test_t18c/0]).
 
 %% The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 xae_xat_depth_cap() ->
@@ -495,16 +495,17 @@ xae_recv_match_first_arm_d(Pcls, Msg, Menv, Lenv, Genv, IsAdt, SkRev, Q, Q0ok, D
             Res = xae_match_pat(xae_norm_top_pat(Pat, IsAdt), Msg, Lenv, Genv),
             case (Res =:= nil orelse Res =:= []) of
                 true -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Menv, Lenv, Genv, IsAdt, SkRev, Q, Q0ok, D);
-                false -> Mg = case ((xae_genv_hot_redef(Genv) =:= 0) andalso al_truthy(xae_lenv_has_hot_bi_p(al_cdr(Res), Lenv))) of
-                    true -> al_put(Genv, 16, 1);
-                    false -> Genv
+                false -> {values, Alenv, Ng0} = xae_t18_finish_arm_d(al_cdr(Res), Lenv, Genv, D),
+                Mg = case ((xae_genv_hot_redef(Ng0) =:= 0) andalso al_truthy(xae_lenv_has_hot_bi_p(Alenv, Lenv))) of
+                    true -> al_put(Ng0, 16, 1);
+                    false -> Ng0
                 end,
                 case (not al_truthy(Hasg)) of
-                    true -> {values, al_cons(al_cdr(Res), Body), Mg, SkRev, Q, nil, Q0ok};
+                    true -> {values, al_cons(Alenv, Body), Mg, SkRev, Q, nil, Q0ok};
                     false ->
                         Saved = xae_rev_append(SkRev, al_cons(Menv, Q)),
                         a___xa_recv_stash_put(Saved),
-                        {values, Gv, Ng} = xae_eval_nt_d(Guard, al_cdr(Res), Mg, D),
+                        {values, Gv, Ng} = xae_eval_nt_d(Guard, Alenv, Mg, D),
                         Post = a___xa_recv_stash_take(),
                         Nq0ok = case (Post =:= Saved) of
                             true -> Q0ok;
@@ -512,7 +513,7 @@ xae_recv_match_first_arm_d(Pcls, Msg, Menv, Lenv, Genv, IsAdt, SkRev, Q, Q0ok, D
                         end,
                         {values, Nsk, Nq, Stolen} = xae_recv_reconcile(Post, Saved, Menv, SkRev, Q),
                         case al_truthy(Gv) of
-                            true -> {values, al_cons(al_cdr(Res), Body), Ng, Nsk, Nq, Stolen, Nq0ok};
+                            true -> {values, al_cons(Alenv, Body), Ng, Nsk, Nq, Stolen, Nq0ok};
                             false -> case al_truthy(Stolen) of
                                 true -> {values, nil, Ng, Nsk, Nq, true, Nq0ok};
                                 false -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Menv, Lenv, Ng, IsAdt, Nsk, Nq, Nq0ok, D)
@@ -1393,9 +1394,13 @@ xae_eval_match_d(Args, Lenv, Genv, D) ->
         false ->
             {values, Scrut, Ng1} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
             Cls = al_cdr(Args),
-            IsAdt = xae_is_adt_match_p(Cls, xae_genv_structs(Ng1)),
-            xae_validate_match_clauses(Cls, Ng1, IsAdt),
-            xae_eval_match_clauses_d(Scrut, Cls, Lenv, Ng1, IsAdt, D)
+            Smap = xae_genv_structs(Ng1),
+            Mode = case al_truthy(xae_t18_typed_match_p(Cls, Smap)) of
+                true -> typed;
+                false -> xae_is_adt_match_p(Cls, Smap)
+            end,
+            xae_validate_match_clauses(Cls, Ng1, Mode, xae_t18_lenv_tpset(Lenv)),
+            xae_eval_match_clauses_d(Scrut, Cls, Lenv, Ng1, Mode, D)
     end.
 
 %% Dispatch internal builtin names after evaluating operands in order.
@@ -1514,11 +1519,13 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         '__xae_b_tcon_chk' -> xae_eval_trait_check_form(Args, Lenv, Genv);
         match -> xae_eval_match_d(Args, Lenv, Genv, D);
         'recv-match' -> xae_eval_recv_match_d(Args, Lenv, Genv, D);
+        AlCase_7 when AlCase_7 =:= 'if-some'; AlCase_7 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
+        AlCase_8 when AlCase_8 =:= 'if-match'; AlCase_8 =:= 'when-match' -> xae_t18_eval_ifmatch_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
         module -> xae_raise("Module error: module must be at top level");
         import -> xae_raise("Module error: import must be at top level");
         '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
-        AlCase_7 when AlCase_7 =:= '__xae_b_vec'; AlCase_7 =:= '__xae_b_vecp'; AlCase_7 =:= '__xae_b_vec-len'; AlCase_7 =:= '__xae_b_vec-ref'; AlCase_7 =:= '__xae_b_vec-set'; AlCase_7 =:= '__xae_b_plain-vec-p'; AlCase_7 =:= '__xae_b_raw-f64-struct-p'; AlCase_7 =:= '__xae_b_raw-i64-struct-p'; AlCase_7 =:= '__xae_b_eq'; AlCase_7 =:= '__xae_b_fx='; AlCase_7 =:= '__xae_b_fx>='; AlCase_7 =:= '__xae_b_fx<'; AlCase_7 =:= '__xae_b_fx-'; AlCase_7 =:= '__xae_b_fx+'; AlCase_7 =:= '__xae_b_>='; AlCase_7 =:= '__xae_b_<'; AlCase_7 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
-        AlCase_8 when AlCase_8 =:= fxshl; AlCase_8 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);
+        AlCase_9 when AlCase_9 =:= '__xae_b_vec'; AlCase_9 =:= '__xae_b_vecp'; AlCase_9 =:= '__xae_b_vec-len'; AlCase_9 =:= '__xae_b_vec-ref'; AlCase_9 =:= '__xae_b_vec-set'; AlCase_9 =:= '__xae_b_plain-vec-p'; AlCase_9 =:= '__xae_b_raw-f64-struct-p'; AlCase_9 =:= '__xae_b_raw-i64-struct-p'; AlCase_9 =:= '__xae_b_eq'; AlCase_9 =:= '__xae_b_fx='; AlCase_9 =:= '__xae_b_fx>='; AlCase_9 =:= '__xae_b_fx<'; AlCase_9 =:= '__xae_b_fx-'; AlCase_9 =:= '__xae_b_fx+'; AlCase_9 =:= '__xae_b_>='; AlCase_9 =:= '__xae_b_<'; AlCase_9 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
+        AlCase_10 when AlCase_10 =:= fxshl; AlCase_10 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);
         _ -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
     end.
 
@@ -1772,6 +1779,10 @@ xae_thread_bad_head_p(Hn) ->
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse
+        (Hn =:= "if-some") orelse
+        (Hn =:= "when-some") orelse
+        (Hn =:= "if-match") orelse
+        (Hn =:= "when-match") orelse
         (Hn =:= "let") orelse
         (Hn =:= "let*") orelse
         (Hn =:= "par-let") orelse
@@ -1914,6 +1925,94 @@ xae_eval(Expr, Genv) ->
             xae_eval_nt(Expr, nil, Genv)
         end
     end.
+
+%% True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+% -spec xae_t18c_bor_head_p(string()) -> boolean().
+xae_t18c_bor_head_p(S) ->
+    ((S =:= "&vec") orelse
+        (S =:= "&map") orelse
+        (S =:= "&record") orelse
+        (S =:= "&strbuf") orelse
+        (S =:= "&i64-vec") orelse
+        (S =:= "&f64-vec") orelse
+        (S =:= "&f32-vec") orelse
+        (S =:= "&i32-vec") orelse
+        (S =:= "&u8-vec")).
+
+%% The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+xae_t18c_erase_type(Ty) ->
+    case (is_atom(Ty) andalso
+        (not (Ty =:= nil orelse Ty =:= [])) andalso
+        al_truthy(xae_t18c_bor_head_p(string:lowercase(al_str(Ty))))) of
+        true -> al_sym(al_sub(al_str(Ty), 1, al_len(al_str(Ty))));
+        false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+            is_atom(al_car(Ty)) andalso
+            (not al_null(al_car(Ty))) andalso
+            al_truthy(xae_t18c_bor_head_p(string:lowercase(al_str(al_car(Ty)))))) of
+            true -> al_cons(al_sym(al_sub(al_str(al_car(Ty)), 1, al_len(al_str(al_car(Ty))))), al_cdr(Ty));
+            false -> Ty
+        end
+    end.
+
+%% A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+xae_t18c_erase_params(Ps, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> xae_rev_append_tail(Acc, Ps);
+        false ->
+            P = al_car(Ps),
+            xae_t18c_erase_params(
+                al_cdr(Ps),
+                al_cons(case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                    true -> [al_car(P) | al_cons(xae_t18c_erase_type(al_car(al_cdr(P))), al_cdr(al_cdr(P)))];
+                    false -> P
+                end, Acc)
+            )
+    end.
+
+%% Reverses `acc` in front of an (improper) tail.
+xae_rev_append_tail(Acc, Tail) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Tail;
+        false -> xae_rev_append_tail(al_cdr(Acc), al_cons(al_car(Acc), Tail))
+    end.
+
+%% One top-level form with borrow parameter types erased: a `def` / `def-` (or long-form alias) has its parameter list
+%% rewritten, a `(module ...)` has its body rewritten, anything else is unchanged.
+xae_t18c_erase_form(F) ->
+    case (not ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (not al_null(al_car(F))) andalso
+        al_pairp(al_cdr(F)))) of
+        true -> F;
+        false ->
+            H = string:lowercase(al_str(al_car(F))),
+            case (((H =:= "def") orelse (H =:= "def-") orelse (H =:= "defun") orelse (H =:= "defun-local")) andalso
+                al_pairp(al_cdr(al_cdr(F)))) of
+                true -> [al_car(F) | [al_car(al_cdr(F)) | al_cons(xae_t18c_erase_params(al_car(al_cdr(al_cdr(F))), nil), al_cdr(al_cdr(al_cdr(F))))]];
+                false -> case (H =:= "module") of
+                    true -> [al_car(F) | al_cons(al_car(al_cdr(F)), xae_t18c_erase_forms(al_cdr(al_cdr(F)), nil))];
+                    false -> F
+                end
+            end
+    end.
+
+%% Every top-level form with borrow parameter types erased (`xae-eval-program` runs it first).
+xae_t18c_erase_forms(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> xae_rev_append_tail(Acc, Forms);
+        false -> xae_t18c_erase_forms(al_cdr(Forms), al_cons(xae_t18c_erase_form(al_car(Forms)), Acc))
+    end.
+
+%% Wave-T18 evaluator suite ("t18c"): `&` borrow parameters (top level, `def-`, inside a module, `&record`) are
+%% validated, erased and evaluated with value semantics, including a lent value read after an update of its owner.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t18c() ->
+    xae_assert_run(
+        "t18c-borrow-params",
+        "(def rd ((v (&vec i64)) (s &strbuf) (m (&map str i64)) (p &i64-vec)) -> i64\n         (+ (len v) (+ (strbuf-len s) (+ (map-get-or m \"k\" 0) (i64-vec-ref p 0)))))\n       (def- two ((a (&vec i64)) (b (&vec i64))) -> i64 (+ (len a) (len b)))\n       (module mb (export run) (def run ((r (&record (:a i64)))) -> i64 (get r ':a)))\n       (import mb :as m)\n       (let* ((v (vec 1 2 3)) (n (rd v (strbuf-push-str! (strbuf-new 4) \"ab\") (map \"k\" 5) (i64-vec-make 2 7)))\n              (w (vec-set v 0 9)))\n         (list n (two v w) (at v 0) (at w 0) (m/run (map ':a 4))))",
+        [17, 6, 1, 9, 4],
+        xae_make_env()
+    ).
 
 %% Alien semantics helpers
 

@@ -1629,9 +1629,18 @@
         (xa-mac-subst-sym-eval (nth 1 fr) target rep (cons (list 1 val) rem))
         (xa-mac-subst-sym-cont (cons (nth 1 fr) val) target rep rem)))))
 
-;; Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
+;; Main `match` macro expander: typed matches and arms with record or type patterns go to `xa-mpat-expand-match`;
+;; every other match expands exactly as before through `xa-mac-expand-match-base`.
+(def xa-mac-expand-match (scrut clauses stbl gid)
+  (let* ((scls (xa-mac-split-all-clauses clauses nil))
+         (kind (xa-mpat-match-kind scls stbl)))
+    (if (null kind)
+      (xa-mac-expand-match-base scrut (xa-mpat-desyn-clauses clauses nil) stbl gid)
+      (xa-mpat-expand-match scrut scls stbl gid kind))))
+
+;; Untyped `match` expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 ;; or `if` chain.
-(def xa-mac-expand-match (scrut clauses stbl0 gid0)
+(def xa-mac-expand-match-base (scrut clauses stbl0 gid0)
   (let* ((scls0 (xa-mac-split-all-clauses clauses nil))
          (adt (xa-mac-adt-detect clauses stbl0))
          (allow-adt (or (not (null adt)) (xa-mac-has-any-adt-p clauses stbl0)))
@@ -1704,6 +1713,7 @@
                (_vchk (xa-chk-not-values-type rawt))
                (fntp (if (null stbl) nil (let ((h (xa-avl-get "__fn_tparams" stbl))) (if (null h) nil (cdr h)))))
                (_chk (xa-norm-type-val-in rawt stbl nil fntp t))
+               (_bchk (xa-bor-chk-not-here rawt))
                (utyp (if (xa-type-is-unique-p rawt) (xa-type-unique-base rawt) nil)))
           (cons utyp rawt))))
     nil))
@@ -2217,7 +2227,7 @@
     "defun" "def-" "defun-local" "struct" "defstruct" "data" "module"
     "import" "export" "setq" "defvar" "while" "with-arena" "catch-return"
     "return-val" "values" "future" "map" "->>" "quasiquote" "unquote"
-    "unquote-splicing" "defmacro"))
+    "unquote-splicing" "defmacro" "if-some" "when-some" "if-match" "when-match"))
 
 ;; Validates every `->>` pipeline step is a callable symbol or proper list with a non-special-form head.
 (def xa-chk-shape-thread-steps (steps)

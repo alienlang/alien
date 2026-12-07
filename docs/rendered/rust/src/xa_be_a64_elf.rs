@@ -736,23 +736,8 @@ pub fn xa_be_a64_peep_bwd_fuse2(ins: Val, ins1: Val, d_dead1: Val, rest: Val, fl
 fn xa_be_a64_peep_bwd_fuse2_g2(ins: Val, ins1: Val, d_dead1: Val, rest: Val, flag_m: Val, ft_fdead: Val, op: Val, op1: Val, d: Val) -> Val {
     let __xar_case_k = op;
     if __xar_case_k == sym("neg-r") {
-        let s = nth(2, ins);
-        if (al_eq(op1, sym("csel")) &&
-            (!(d == s)) &&
-            (s < 31) &&
-            (xa_be_a64_cc_code(nth(4, ins1)) < 14) &&
-            (al_truthy(&(d_dead1)) || (nth(1, ins1) == d))) {
-            let dst = nth(1, ins1);
-            let a = nth(2, ins1);
-            let b = nth(3, ins1);
-            let cc = nth(4, ins1);
-            if ((a == d) && (b == s)) {
-                vec![sym("csneg"), dst, s, s, xa_be_a64_invert_cc(cc)]
-            } else if ((a == s) && (b == d)) {
-                vec![sym("csneg"), dst, s, s, cc]
-            } else {
-                None
-            }
+        if (al_eq(op1, sym("csel")) && (al_truthy(&(d_dead1)) || (nth(1, ins1) == d))) {
+            xa_be_a64_peep_fold_csel_op(ins, ins1)
         } else {
             None
         }
@@ -769,45 +754,21 @@ fn xa_be_a64_peep_bwd_fuse2_g2(ins: Val, ins1: Val, d_dead1: Val, rest: Val, fla
             } else {
                 None
             }
-        } else if (al_eq(op1, sym("csel")) &&
-            (!(d == s)) &&
-            (s < 31) &&
-            (xa_be_a64_cc_code(nth(4, ins1)) < 14) &&
-            (al_truthy(&(d_dead1)) || (nth(1, ins1) == d))) {
-            let dst = nth(1, ins1);
-            let a = nth(2, ins1);
-            let b = nth(3, ins1);
-            let cc = nth(4, ins1);
-            if ((a == d) && (b == s)) {
-                vec![sym("csinv"), dst, s, s, xa_be_a64_invert_cc(cc)]
-            } else if ((a == s) && (b == d)) {
-                vec![sym("csinv"), dst, s, s, cc]
-            } else {
-                None
-            }
+        } else if (al_eq(op1, sym("csel")) && (al_truthy(&(d_dead1)) || (nth(1, ins1) == d))) {
+            xa_be_a64_peep_fold_csel_op(ins, ins1)
         } else {
             None
         }
     } else if __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") {
-        if (al_eq(op, sym("add-i")) &&
-            (nth(3, ins) == 1) &&
-            al_eq(op1, sym("csel")) &&
-            (!(d == nth(2, ins))) &&
-            (nth(2, ins) < 31) &&
-            (xa_be_a64_cc_code(nth(4, ins1)) < 14) &&
-            (al_truthy(&(d_dead1)) || (nth(1, ins1) == d))) {
-            let dst = nth(1, ins1);
-            let s = nth(2, ins);
-            let a = nth(2, ins1);
-            let b = nth(3, ins1);
-            let cc = nth(4, ins1);
-            if ((a == d) && (b == s)) {
-                vec![sym("csinc"), dst, s, s, xa_be_a64_invert_cc(cc)]
-            } else if ((a == s) && (b == d)) {
-                vec![sym("csinc"), dst, s, s, cc]
-            } else {
-                xa_be_a64_peep_bwd_fold_add_mem(ins, ins1, d_dead1)
-            }
+        let cf = if (al_eq(op, sym("add-i")) &&
+                al_eq(op1, sym("csel")) &&
+                (al_truthy(&(d_dead1)) || (nth(1, ins1) == d))) {
+            xa_be_a64_peep_fold_csel_op(ins, ins1)
+        } else {
+            None
+        };
+        if (!cf.is_none()) {
+            cf
         } else {
             xa_be_a64_peep_bwd_fold_add_mem(ins, ins1, d_dead1)
         }
@@ -902,7 +863,7 @@ fn xa_be_a64_peep_bwd_fuse2_g2(ins: Val, ins1: Val, d_dead1: Val, rest: Val, fla
         let rn = nth(2, ins);
         if (sk.is_none() || (!(rn < 31))) {
             None
-        } else if (al_eq(head(sk), sym("lsr")) &&
+        } else if ((al_eq(head(sk), sym("lsr")) || al_eq(head(sk), sym("asr"))) &&
             al_eq(op1, sym("and-bm")) &&
             (nth(2, ins1) == d) &&
             (nth(3, ins1) == 0) &&

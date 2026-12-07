@@ -597,6 +597,7 @@
          (args (if (pairp expr) (cdr expr) nil))
          (n (xar-proper-list-len args)))
     (cond
+      ((xar-t18-predicate-p expr) (xar-t18-expr expr env stbl "swift"))
       ((and (not local) (equal hn "not") (fx= n 1))
        (let ((inner (car args)))
          (if (and (pairp inner) (symbolp (car inner)) (equal (str (car inner)) "null")
@@ -977,6 +978,7 @@
 ;; Render any Alien expression in value position to an idiomatic Swift expression string.
 (def xar-sw-render-expr (expr env stbl) -> str
   (cond
+    ((xar-t18-marker-p expr) (xar-t18-expr expr env stbl "swift"))
     ((null expr) "nil")
     ((and (eq expr t) (null (get (xar-env-rmap env) "t"))) "true")
     ((numberp expr) (xar-sw-int-lit expr))

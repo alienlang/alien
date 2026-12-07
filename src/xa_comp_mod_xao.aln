@@ -223,11 +223,12 @@
     acc
     (cons (xa-cat3 "USER_TEXT_END " (str ute) "\n") acc)))
 
-;; Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata.
+;; Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. Only
+;; `!` slots (base strings) count: a `(bor . base)` borrow slot is published by `xa-bor-mask` instead.
 (def xa-xao-pu-mask (pu idx acc)
   (if (null pu)
     acc
-    (let ((nacc (if (and (< idx 60) (not (null (car pu))))
+    (let ((nacc (if (and (< idx 60) (stringp (car pu)))
                   (fxor acc (fxshl 1 idx))
                   acc)))
       (xa-xao-pu-mask (cdr pu) (+ idx 1) nacc))))
@@ -399,6 +400,7 @@
     (->> a13d
       (xa-xao-fmt-uniq-exports pubs (xa-cmod-utbl mod))
       (xa-xao-fmt-uniq-checked mod)
+      (xa-bor-fmt-xao pubs mod)
       (xa-trmp-fmt-cap-gid pubs mod objid)
       (xa-xao-fmt-cap-checked mod)
       (xa-xao-fmt-glob-flag mod " ?xe " "EFF_ESCAPE 1\n")
@@ -407,6 +409,8 @@
       xa-join-rev)))
 
 ;; Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
+;; An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
+;; mask is recorded under ` ?xb <name>` (cmask may then be 0).
 (def xa-xao-seed-externs (extlist mod)
   (if (null extlist)
     mod
@@ -416,8 +420,11 @@
            (ar (if (pairp raw) (car raw) raw))
            (rest (if (pairp raw) (cdr raw) 0))
            (umask (if (pairp rest) (car rest) rest))
-           (cmask0 (if (pairp rest) (cdr rest) 0))
+           (crest (if (pairp rest) (cdr rest) 0))
+           (cmask0 (if (pairp crest) (car crest) crest))
            (cmask (if (numberp cmask0) cmask0 0))
+           (bmask0 (if (pairp crest) (cdr crest) 0))
+           (bmask (if (numberp bmask0) bmask0 0))
            (nm (xa-xao-ext-name sym)))
       (if (equal ar -2)
         (error (cat "Pure error: extern mutable globals are not supported: " nm))
@@ -427,7 +434,8 @@
                  (if (and (> ar 0) (numberp umask) (> umask 0))
                    (xa-sb-put (cat " ?xu " nm) umask (xa-cmod-xcmglobs mod))
                    (xa-cmod-xcmglobs mod)))
-               (nglobs (xa-sb-put (cat " ?xc " nm) cmask nglobs0))
+               (nglobs1 (xa-sb-put (cat " ?xc " nm) cmask nglobs0))
+               (nglobs (if (and (> ar 0) (> bmask 0)) (xa-sb-put (cat " ?xb " nm) bmask nglobs1) nglobs1))
                (mod2 (xa-cmod-upd mod :funs nfuns :globs nglobs)))
           (xa-xao-seed-externs (cdr extlist) mod2))))))
 
@@ -917,6 +925,10 @@
          (uc-bin (xa-xao6-pack-u64-map (xa-xao6-collect-uchk mod)))
          (ce-bin (xa-xao6-pack-u64-map (xa-trmp-cexp-gid pubs mod objid)))
          (cc-bin (xa-xao6-pack-u64-map (xa-xao6-collect-cchk mod)))
+         (be-bin (xa-xao6-pack-u64-map (xa-xao6-pairs-to-map (xa-bor-collect-bexp pubs (xa-cmod-utbl mod) nil) (map))))
+         (bc-bin (xa-xao6-pack-u64-map (xa-xao6-pairs-to-map (xa-bor-mod-bchk mod) (map))))
+         ;; Wave-T18: XAO8 (two borrow-mask sections) only when one is non-empty, else byte-identical XAO7.
+         (is8 (or (> (len be-bin) 0) (> (len bc-bin) 0)))
          (eff-esc (xa-xao6-glob-flag-p mod " ?xe "))
          (pure-ind (xa-xao6-glob-flag-p mod " ?xi "))
          (init-s (if initsym initsym ""))
@@ -927,7 +939,7 @@
                                         (if is-a64 16 0)))))))
     (bytes-concat
       (list
-        "XAO7"
+        (if is8 "XAO8" "XAO7")
         (bytes-u32 flags)
         (bytes-u32 (len objid))
         (bytes-u32 (len init-s))
@@ -949,8 +961,10 @@
         (bytes-u32 (len ce-bin))
         (bytes-u32 (len cc-bin))
         (bytes-u32 (len bt-bin))
+        (if is8 (bytes-concat (list (bytes-u32 (len be-bin)) (bytes-u32 (len bc-bin)))) "")
         (bytes-u32 ute-u32)
-        objid init-s tb gb mb cb td-bin gd-bin md-bin cd-bin tr-bin cr-bin rs-bin ex-bin xc-bin ue-bin uc-bin ce-bin cc-bin bt-bin))))
+        objid init-s tb gb mb cb td-bin gd-bin md-bin cd-bin tr-bin cr-bin rs-bin ex-bin xc-bin ue-bin uc-bin ce-bin cc-bin bt-bin
+        be-bin bc-bin))))
 
 ;; Extracts variable symbols from a `mv-let`/`bind` binder list (supporting bare `x` and typed `(x T)` binders).
 (def xa-xao-mv-bnd-names (bnds acc)
@@ -1321,7 +1335,9 @@
                        ((and (pairp v) (numberp (car v)))
                         (let ((r (cdr v)))
                           (or (numberp r)
-                              (and (pairp r) (numberp (car r)) (numberp (cdr r))))))
+                              (and (pairp r) (numberp (car r)) (numberp (cdr r)))
+                              (and (pairp r) (numberp (car r)) (pairp (cdr r))
+                                   (numberp (car (cdr r))) (numberp (cdr (cdr r)))))))
                        (t nil))))
            (if (and kok vok)
              (xa-xao-chk-extalist (cdr xs))
@@ -1435,6 +1451,7 @@
     (->> a13d
       (xa-xao-fmt-uniq-exports pubs (xa-cmod-utbl mod))
       (xa-xao-fmt-uniq-checked mod)
+      (xa-bor-fmt-xao pubs mod)
       (xa-trmp-fmt-cap-gid pubs mod objid)
       (xa-xao-fmt-cap-checked mod)
       (xa-xao-fmt-glob-flag mod " ?xe " "EFF_ESCAPE 1\n")

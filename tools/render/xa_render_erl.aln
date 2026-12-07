@@ -192,7 +192,7 @@
 ;; Render an Alien symbol as a bare Erlang atom when valid, or a single-quoted Erlang atom otherwise,
 ;; capping BEAM UTF-8 atom length safely below BEAM's 255-byte limit.
 (def xar-erl-atom-lit (raw kw)
-  (let ((r (xar-erl-cap-atom raw 240)))
+  (let ((r (xar-erl-cap-atom (xar-t18-erl-symbol-spelling raw) 240)))
     (if (xar-erl-bare-atom-p r kw)
       r
       (xar-erl-escape-atom-q r))))
@@ -1112,6 +1112,7 @@
          (args (if (pairp expr) (cdr expr) nil))
          (n (xar-proper-list-len args)))
     (cond
+      ((xar-t18-predicate-p expr) (xar-erl-expr expr env stbl nil 0))
       ((and (not local) (equal hn "not") (fx= n 1))
        (bind (s u1) (xar-erl-cond (car args) env stbl)
          (values (cat "(not " s ")") u1)))
@@ -1809,6 +1810,7 @@
   (let ((kw (xar-erl-env-kw env))
         (u (xar-erl-env-used env)))
     (cond
+      ((xar-t18-marker-p expr) (values (xar-t18-expr expr env stbl "erl") u))
       ((null expr) (values "nil" u))
       ((and (eq expr t) (null (get (xar-erl-env-rmap env) "t"))) (values "true" u))
       ((numberp expr) (values (str expr) u))

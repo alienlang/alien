@@ -1,0 +1,1 @@
+COMPILE-ERROR: vec-ref cannot type an element of vec (heterogeneous)

@@ -194,7 +194,7 @@ export function xaModUsesClauses(cs: unknown, bnd: unknown, patp: unknown, stk: 
       if ((pairp(c) === null)) {
         return stk;
       } else {
-        return xaModUsesPush(xaListTailSafe(c, 1n), (al_truthy(patp) ? xaModUsesPatNames(xaModPatVars(head(c)), bnd) : bnd), stk);
+        return xaModUsesPush(xaListTailSafe(c, 1n), (al_truthy(patp) ? xaModUsesPatNames(xaModPatVars(head(c)), bnd) : bnd), (al_truthy(patp) ? xaModUsesPush(xaMpatDfltExprs(head(c)), bnd, stk) : stk));
       }
     })());
   }

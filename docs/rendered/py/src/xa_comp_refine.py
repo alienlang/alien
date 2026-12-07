@@ -138,36 +138,39 @@ def xa_ref_preds_shape_p(ps):
         return None
 
 # Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
-# `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+# `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
 def xa_ref_param_head_p(s):
-    return xa_str_in(
-        s,
-        "fn",
-        "function",
-        "values",
-        "struct",
-        "data",
-        "type",
-        "module",
-        "import",
-        "?",
-        "tuple",
-        "or",
-        "opt",
-        "map",
-        "vec",
-        "vector",
-        "pvec",
-        "list",
-        "pair",
-        "future",
-        "pid",
-        "t",
-        "nil",
-        "_",
-        "any",
-        "record",
-        "!record"
+    return al_or(
+        xa_bor_head_p(s),
+        lambda: xa_str_in(
+            s,
+            "fn",
+            "function",
+            "values",
+            "struct",
+            "data",
+            "type",
+            "module",
+            "import",
+            "?",
+            "tuple",
+            "or",
+            "opt",
+            "map",
+            "vec",
+            "vector",
+            "pvec",
+            "list",
+            "pair",
+            "future",
+            "pid",
+            "t",
+            "nil",
+            "_",
+            "any",
+            "record",
+            "!record"
+        )
     )
 
 # True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
@@ -2588,7 +2591,10 @@ def xa_ref_desugar_if(forms, ifm):
     else:
         bt = xa_ref_build_tabs(forms, ft)
         top = xa_ref_rw_top(forms, nth(0, bt), nth(1, bt), None)
-        return xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None))
+        return xa_mpat_ref_mark(
+            xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(0, bt), nth(1, bt), None)),
+            nth(0, bt)
+        )
 
 # Refinement predicate carried by a field spec `(f T pred)`, or nil for a plain field.
 def xa_ref_field_pred(sp):

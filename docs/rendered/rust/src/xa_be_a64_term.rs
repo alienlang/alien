@@ -2504,9 +2504,13 @@ pub fn xa_be_a64_emit_fused_cmp_select(m: Val, ins0: Val, air_fn: Val, ctx: Val,
     xa_be_a64_emit_select_csel(dg, eff_cc, kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
 }
 
-/// Match 64-bit `l.shr` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
+/// Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
 pub fn xa_be_a64_match_ubfx(ins0: Val, ins1: Val, use_cnt_m: Val, loc_map: Val, vmap: Val, fr: Val) -> Val {
-    if (!((xa_air_inst_op(ins0).to_string() == "l.shr") && (xa_air_inst_op(ins1).to_string() == "l.and"))) {
+    if (!(al_truthy(&({
+            let o0 = xa_air_inst_op(ins0).to_string();
+            ((o0 == "l.shr") || (o0 == "l.sar"))
+        })) &&
+        (xa_air_inst_op(ins1).to_string() == "l.and"))) {
         None
     } else {
         let d0s = xa_air_inst_dsts(ins0);
@@ -3013,7 +3017,7 @@ fn xa_be_a64_lower_blk_insts_fuse(insts: Val, i: Val, n: Val, bstart: Val, air_f
                     let st1 = xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, op0, c0);
                     xa_be_a64_lower_blk_insts_op(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st1, ins1, op1, c01)
                 }
-            } else if ((c20 == 115) && (c21 == 97) && (op0 == "l.shr") && (op1 == "l.and")) {
+            } else if ((c20 == 115) && (c21 == 97) && ((op0 == "l.shr") || (op0 == "l.sar")) && (op1 == "l.and")) {
                 let ub_m = xa_be_a64_match_ubfx(ins, ins1, use_cnt_m, loc_map, vmap, fr);
                 if (!ub_m.is_none()) {
                     xa_be_a64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, xa_be_a64_emit_fused_ubfx(ub_m, ctx, st))

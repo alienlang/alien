@@ -1239,7 +1239,7 @@ def xa_be_a64_peep_run_r6_g4(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
             al_equal(nth(3, head(r1)), 0) and
             (al_wrap((immr + nth(4, head(r1)))) <= 63)):
             return xa_be_a64_peep_run_r6(cons([sym("sbfm"), d, rn, immr, al_wrap((immr + nth(4, head(r1))))], tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
-        elif (al_eq(op, sym("ubfm")) and
+        elif ((al_eq(op, sym("ubfm")) or al_eq(op, sym("sbfm"))) and
             al_num_eq(imms, 63) and
             (d < 31) and
             (rn < 31) and

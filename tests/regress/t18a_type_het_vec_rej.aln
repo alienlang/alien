@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: A heterogeneous vector literal is a vector, never a list.
+(def main () -> i64
+  (let ((v (vec 1 "a")))
+    (match v
+      ((: _ list) 0))))

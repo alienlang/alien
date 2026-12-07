@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -287,7 +287,11 @@ func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 		} else if alEqual(alHead(t0), "h") {
 			lits := xaNthSafe(2, t0)
 			return xaGtypEffClaimPolP(
-				func() any { if pairp(lits) { return xaGtypClaimPushPol(lits, pos, rem) }; return rem }(),
+				xaGtypClaimPushPol(
+					xaGtypHetObl(t0),
+					pos,
+					func() any { if pairp(lits) { return xaGtypClaimPushPol(lits, pos, rem) }; return rem }(),
+				),
 				subst,
 				(n + 1),
 			)
@@ -1678,10 +1682,13 @@ func xaGtypStripVecTpEv(t0 any, kstk any) any {
 			)
 		}
 	} else if (alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "list")) {
-		return xaGtypStripVecTpCont([]any{"h", "list"}, kstk)
+		return xaGtypStripVecTpCont(xaGtypStripHetList(t0), kstk)
 	} else if (alEqual(alHead(t0), "h") && pairp(xaNthSafe(2, t0))) {
 		lits := nth(2, t0)
-		return xaGtypStripVecTpEv(alHead(lits), alCons([]any{8, nth(1, t0), nil, alTail(lits)}, kstk))
+		return xaGtypStripVecTpEv(
+			alHead(lits),
+			alCons([]any{8, nth(1, t0), nil, alTail(lits), xaGtypHetObl(t0)}, kstk),
+		)
 	} else if (alEqual(alHead(t0), "values") && pairp(nth(1, t0))) {
 		ts := nth(1, t0)
 		expl := xaNthSafe(2, t0)
@@ -1799,9 +1806,12 @@ func xaGtypStripVecTpCont(val any, kstk any) any {
 			ndone := alCons(val, nth(2, fr))
 			rest := nth(3, fr)
 			if (rest == nil) {
-				return xaGtypStripVecTpCont([]any{"h", nth(1, fr), reverse(ndone)}, rem)
+				return xaGtypStripVecTpCont(xaGtypMkH(nth(1, fr), reverse(ndone), nth(4, fr)), rem)
 			} else {
-				return xaGtypStripVecTpEv(alHead(rest), alCons([]any{8, nth(1, fr), ndone, alTail(rest)}, rem))
+				return xaGtypStripVecTpEv(
+					alHead(rest),
+					alCons([]any{8, nth(1, fr), ndone, alTail(rest), nth(4, fr)}, rem),
+				)
 			}
 		}
 	}
@@ -1809,7 +1819,7 @@ func xaGtypStripVecTpCont(val any, kstk any) any {
 
 // Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
 // together with the element types a heterogeneous list literal records: a type variable or container slot
-// may later hold other lists, which those element types would not cover.
+// may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
 func xaGtypStripVecTp(tp any) any {
 	if (!pairp(tp)) {
 		return tp
@@ -1817,7 +1827,7 @@ func xaGtypStripVecTp(tp any) any {
 		if (alTail(alTail(tp)) == nil) {
 			return tp
 		} else {
-			return []any{"h", "list"}
+			return xaGtypStripHetList(tp)
 		}
 	} else if alTruthy(xaGtypVecTpP(tp)) {
 		return []any{"tp", nth(1, tp)}
@@ -1826,6 +1836,12 @@ func xaGtypStripVecTp(tp any) any {
 	} else {
 		return tp
 	}
+}
+
+// Element-less form of a heterogeneous list type `h` for a type-variable or container slot: its recorded element
+// types go, but the obligations it owes stay as slot 3 (`xa-gtyp-het-own-obl`).
+func xaGtypStripHetList(h any) any {
+	return xaGtypMkH("list", nil, xaGtypHetOwnObl(h, nil))
 }
 
 // Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
@@ -2154,7 +2170,8 @@ func xaGtypUnifyStrH(t1 any, t2 any, rem any, subst any, n any) any {
 }
 
 // `unify-loop-n` `h` / `g` arm: vec-literal into tuple pushes per-slot pairs, a monomorphic element covers an
-// `(or A B ...)` destination, and the compatible path checks each literal slot.
+// `(or A B ...)` destination, and the compatible path checks each literal slot. A literal owing a negative effect
+// obligation never meets an `any` element slot (`(list any)`, `(pair any any)`, `(vec any)`), which would erase it.
 // local
 func xaGtypUnifyHG(t1 any, t2 any, rem any, subst any, n any) any {
 	if (alEqual(nth(1, t1), "vec") && alEqual(nth(1, t2), "tuple")) {
@@ -2170,6 +2187,8 @@ func xaGtypUnifyHG(t1 any, t2 any, rem any, subst any, n any) any {
 	} else if alTruthy(xaGtypHetCompatGP(t1, t2, subst)) {
 		if pairp(xaNthSafe(3, t2)) {
 			return xaGtypUnifyLitSlots(xaNthSafe(2, t1), nth(3, t2), t2, rem, subst, n)
+		} else if alTruthy(xaGtypEffClaimNegP(t1, subst)) {
+			return alCons(nil, subst)
 		} else {
 			return xaGtypUnifyLoopN(rem, subst, n)
 		}
@@ -3591,7 +3610,7 @@ func xaGtypBotFillEv(a any, e any, subst any, kstk any, n any, cm any) any {
 				alHead(as),
 				alHead(ls),
 				subst,
-				alCons([]any{5, nth(1, de), nil, alTail(as), alTail(ls)}, kstk),
+				alCons([]any{5, nth(1, de), nil, alTail(as), alTail(ls), xaGtypHetObl(de)}, kstk),
 				n1,
 				cm,
 			)
@@ -3599,7 +3618,7 @@ func xaGtypBotFillEv(a any, e any, subst any, kstk any, n any, cm any) any {
 			return xaGtypBotFillCont(da, subst, kstk, n1, cm)
 		} else {
 			return xaGtypBotFillCont(
-				func() any { if alTruthy(cm) { return de }; return []any{"h", nth(1, de)} }(),
+				func() any { if alTruthy(cm) { return de }; return xaGtypMkH(nth(1, de), nil, xaGtypHetOwnObl(de, subst)) }(),
 				subst,
 				kstk,
 				n1,
@@ -3700,12 +3719,12 @@ func xaGtypBotFillCont(val any, subst any, kstk any, n any, cm any) any {
 					alHead(as),
 					alHead(es),
 					subst,
-					alCons([]any{5, nth(1, fr), ndone, alTail(as), alTail(es)}, rem),
+					alCons([]any{5, nth(1, fr), ndone, alTail(as), alTail(es), nth(5, fr)}, rem),
 					n,
 					cm,
 				)
 			} else {
-				return xaGtypBotFillCont([]any{"h", nth(1, fr), reverse(ndone)}, subst, rem, n, cm)
+				return xaGtypBotFillCont(xaGtypMkH(nth(1, fr), reverse(ndone), nth(5, fr)), subst, rem, n, cm)
 			}
 		} else {
 			ndone := alCons(val, nth(4, fr))

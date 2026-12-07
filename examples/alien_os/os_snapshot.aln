@@ -31,16 +31,16 @@
                 (and (fx> n 2) (fx= (byte v 1) 48))) -1
           (id-number-loop v 1 n 0)))))
 
-  ;; Check the seven fixed domain records in boot ID order.
-  (def- domains-p ((names (list str)) (doms (map str any)) (i i64)) -> bool
-    (if (null names) t
-      (let* ((nm (car names)) (d (get-or doms nm nil)))
+  ;; Check the seven fixed domain records and immutable boot metadata in boot ID order.
+  (def- domains-p ((specs (vec any)) (doms (map str any)) (i i64)) -> bool
+    (if (fx= i (len specs)) t
+      (let* ((spec (at specs i)) (nm (at spec 0)) (d (get-or doms nm nil)))
         (and (mapp d) (fx= (map-len d) 7)
              (fx= (k/os-as-i64 (get-or d "id" nil) -1) i) (equal (get-or d "name" nil) nm)
-             (stringp (get-or d "role" nil)) (stringp (get-or d "supervisor" nil))
+             (equal (get-or d "role" nil) (at spec 1)) (equal (get-or d "supervisor" nil) (at spec 2))
              (equal (get-or d "status" nil) "running") (counter-p (get-or d "restarts" nil) 0)
-             (counter-p (get-or d "heap_kb" nil) 0)
-             (domains-p (cdr names) doms (fx+ i 1))))))
+             (fx= (k/os-as-i64 (get-or d "heap_kb" nil) -1) (at spec 3))
+             (domains-p specs doms (fx+ i 1))))))
 
   ;; Verify immutable object metadata and check the current authoritative epoch.
   (def- objects-p ((specs (vec any)) (objs (map str any)) (i i64)) -> bool
@@ -109,27 +109,37 @@
                    (tombstones-p ts doms prev 0 nil)))
              ((equal state "reclaimed")
               (and (fx<= (len ts) (fx+ moves 1)) (equal owner "kernel") (equal (get f "data") "")
+                   (not (equal prev "kernel")) (not (equal prev "init"))
                    (reference-p doms prev) (tombstones-p ts doms prev 0 nil)))
              (t nil)))))
 
-  ;; Check one row per provisioned physical frame, with a single domain or reclamation custodian.
-  (def- frames-p ((ids (list str)) (frames (map str any)) (doms (map str any)) (limit i64)) -> bool
-    (if (null ids) t
+  ;; Check one row per provisioned physical frame and verify total frame moves equal next_ipc - 1.
+  (def- frames-p ((ids (list str)) (frames (map str any)) (doms (map str any)) (limit i64) (budget i64) (acc i64)) -> bool
+    (if (null ids) (fx= acc budget)
       (let* ((id (car ids)) (num (id-number id 102)) (f (get frames id)))
         (and (fx>= num 0) (fx< num limit) (mapp f) (fx= (map-len f) 8)
              (equal (get-or f "id" nil) id) (reference-p doms (get-or f "owner" nil))
              (stringp (get-or f "label" nil)) (stringp (get-or f "data" nil))
-             (frame-history-p f doms) (frames-p (cdr ids) frames doms limit)))))
+             (frame-history-p f doms)
+             (let ((mv (get f "moves")))
+               (and (fx<= mv (fx- budget acc))
+                    (frames-p (cdr ids) frames doms limit budget (fx+ acc mv))))))))
 
-  ;; Compare the retained move to the frame and, for the last move, to its terminal owner.
-  (def- ipc-history-p ((fr (map str any)) (src str) (dst str) (retained i64)) -> bool
-    (let ((ts (get fr "tombstones")))
-      (and (fx>= (get fr "moves") retained) (seen-owner-p ts src (len ts))
-           (or (fx> retained 1)
-               (equal dst (get fr (if (equal (get fr "state") "reclaimed") "prev_owner" "owner")))))))
+  ;; Compare a retained move to the frame and enforce owner continuity across the retained suffix.
+  (def- ipc-history-p ((fr (map str any)) (src str) (dst str) (retained i64) (next-src str)) -> bool
+    (let ((ts (get fr "tombstones"))
+          (st (get fr "state")))
+      (and (fx>= (get fr "moves") retained)
+        (seen-owner-p ts src (len ts))
+        (cond
+          ((fx> retained 1) (equal dst next-src))
+          ((equal st "reclaimed") (equal dst (get fr "prev_owner")))
+          (t
+           (and (equal dst (get fr "owner")) (equal src (get fr "prev_owner"))))))))
 
-  ;; Validate the bounded IPC suffix backwards, counting retained moves per frame.
-  (def- ipc-p ((xs (vec any)) (i i64) (seq i64) (doms (map str any)) (frames (map str any)) (counts (map str i64))) -> bool
+  ;; Validate the bounded IPC suffix backwards, counting retained moves and verifying per-frame transfer chains.
+  (def- ipc-p ((xs (vec any)) (i i64) (seq i64) (doms (map str any)) (frames (map str any))
+               (counts (map str i64)) (next-srcs (map str str))) -> bool
     (if (fx< i 0) t
       (let ((x (at xs i)))
         (and (mapp x) (fx= (map-len x) 5) (fx>= seq 1) (fx= (k/os-as-i64 (get-or x "seq" nil) -1) seq)
@@ -137,8 +147,8 @@
              (let ((id (get-or x "frame" nil)) (src (get-or x "src" nil)) (dst (get-or x "dst" nil)))
                (and (reference-p frames id) (reference-p doms src) (reference-p doms dst) (not (equal src dst))
                     (let ((retained (fx+ (get-or counts id 0) 1)))
-                      (and (ipc-history-p (get frames id) src dst retained)
-                           (ipc-p xs (fx- i 1) (fx- seq 1) doms frames (put counts id retained))))))))))
+                      (and (ipc-history-p (get frames id) src dst retained (get-or next-srcs id ""))
+                           (ipc-p xs (fx- i 1) (fx- seq 1) doms frames (put counts id retained) (put next-srcs id src))))))))))
 
   ;; Reject non-string replay output in the audit ring.
   (def- audit-p ((xs (vec any)) (i i64)) -> bool
@@ -159,13 +169,14 @@
                 (ni (k/os-as-i64 (get-or st "next_ipc" nil) -1)))
            (and (counter-p (get-or st "tick" nil) 1) (fx= (k/os-as-i64 (get-or st "next_obj" nil) -1) 5)
                 (mapp doms) (fx= (map-len doms) 7)
-                (domains-p '("kernel" "init" "uart" "ramfs" "nic" "shell" "sandbox") doms 0)
+                (domains-p (k/os-domain-specs) doms 0)
                 (mapp objs) (fx= (map-len objs) 4) (objects-p (k/os-object-specs) objs 0)
                 (mapp caps) (fx>= nc 8) (fx= (map-len caps) (fx- nc 1))
                 (caps-p (map-keys caps) caps objs doms nc)
                 (mapp frames) (fx>= nf 8) (fx= (map-len frames) nf)
-                (frames-p (map-keys frames) frames doms nf)
+                (fx>= ni 1)
+                (frames-p (map-keys frames) frames doms nf (fx- ni 1) 0)
                 (mapp fs) (fs-p (map-keys fs) fs)
-                (vecp ipc) (fx>= ni 1) (fx= (len ipc) (if (fx> ni 20) 20 (fx- ni 1)))
-                (or (fx= (len ipc) 0) (ipc-p ipc (fx- (len ipc) 1) (fx- ni 1) doms frames (map)))
+                (vecp ipc) (fx= (len ipc) (if (fx> ni 20) 20 (fx- ni 1)))
+                (or (fx= (len ipc) 0) (ipc-p ipc (fx- (len ipc) 1) (fx- ni 1) doms frames (map) (map)))
                 (vecp audit) (fx<= (len audit) 40) (audit-p audit 0))))))

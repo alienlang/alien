@@ -132,6 +132,7 @@ All AlienDB library code lives under `lib/exp/db/` as **40 opt-in modules (32,23
 | `lib/exp/db/vector_1m_io.aln` | `!fs !fs-ro !try` | 2-pass streaming `CompactVecIndex` build from raw `.f32` files (512-vector chunks), exact `f32` rerank via `fd-pread-u8` / `fd-mmap-ro`, and atomic `AV1M` save (`.tmp` + `fdatasync` + `rename`) and load. |
 | `lib/exp/db/fts_codec.aln` | Pure (`--caps none`) | `AFTS` v1 wire codec and bytewise token normalization split out of `exp.db.fts` (exports unchanged; non-Boolean tombstones rejected even under a valid CRC). |
 | `lib/exp/db/pager_wb.aln` | Pure + fd helpers | `pager-put-batch` ordering (stable LSD radix sort, last put of a repeated key wins) plus the CRC32C page seal, layout checks, meta page codec and positional I/O helpers of `exp.db.pager`. |
+| `lib/exp/db/dense.aln` | Pure (`--caps none`) | Single-owner in-place dense-key table of fixed-width `i64` rows in one affine `!i64-vec`: borrowing `dense-ref`/`dense-has` read macros, all-or-nothing ordered `dense-set-batch` (last write of a repeated key wins), `dense-from-snap` loading from a committed `exp.db.store` table and `dense-export-rows` back into MVCC. No snapshot history: the owning actor serializes reads and writes. |
 
 ---
 
@@ -634,4 +635,4 @@ The AArch64 column is emulated on an x86-64 host, so it shows portability and co
 - **Native Desktop (`exp.mvc.desktop`)**: one authoritative local `DiskDb` opened explicitly via `disk-db-open-mode` / empty-dir-only `disk-db-create`, executing app writes and local sync metadata (reserved table `65500`) in one atomic `disk-db-exec-txn-checked` transaction.
 - **AlienOS (`exp.mvc.os`)**: pure `exp.db.store` MVCC tables persisted as compact versioned JSON snapshots (`<= 65,536 B`) through an injected `/app` `FileCap`.
 
-See the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the 4-platform **[Universal AlienPic](../examples/alienpic/mvc/README.md)** sample sharing [`alienpic_store.aln`](../examples/alienpic/mvc/alienpic_store.aln) across every platform.
+See the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the 4-platform **[Universal AlienPic](../examples/alienpic/mvc/README.md)** sample sharing [`alienpic_store.aln`](../examples/alienpic/mvc/alienpic_store.aln) across every platform. For Level 2-4 apps, AlienDB also hosts the restart-durable privacy deny fence and cleanup journal (`lib/exp/privacy/erasure.aln`, tables `65510..65511`) feeding privacy-filtered AlienDW CDC (`lib/exp/mvc/warehouse.aln`) and Alien-ML (`lib/exp/mvc/ml.aln`); see the **[Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)**.

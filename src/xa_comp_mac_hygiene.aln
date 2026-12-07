@@ -764,6 +764,7 @@
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 (def xa-mod-pat-eval (pat headp env pvars kstk)
   (cond
+    ((and (null headp) (pairp pat) (xa-mpat-rich-p pat)) (xa-mod-pat-rich pat env pvars kstk))
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
      (xa-mod-pat-cont pat pvars env kstk))
     ((symbolp pat)
@@ -801,6 +802,71 @@
                         hd
                         (xa-mod-rw-sym hd nil nil env))))
                 (xa-mod-pat-list (cdr pat) env pvars (cons (list 0 (list nhd)) kstk)))))))))))
+
+;; Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
+;; as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+(def xa-mod-pat-rich (pat env pvars kstk)
+  (let ((r (xa-mod-pat-rich-slots (xa-mpat-pslots-full pat) env pvars pvars nil)))
+    (xa-mod-pat-cont (xa-mpat-pfill-full pat (car r)) (cdr r) env kstk)))
+
+;; Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+(def xa-mod-pat-rich-slots (slots env lex pvars acc)
+  (if (null slots)
+    (cons (reverse acc) pvars)
+    (let* ((s (car slots))
+           (k (car s))
+           (v (nth 1 s)))
+      (cond
+        ((equal k "P")
+         (let ((r (xa-mod-pat-eval v nil env pvars nil))) (xa-mod-pat-rich-slots (cdr slots) env lex (cdr r) (cons (car r) acc))))
+        ((equal k "B") (xa-mod-pat-rich-slots (cdr slots) env lex (xa-avl-put (string-downcase (str v)) t pvars) (cons v acc)))
+        ((equal k "T") (xa-mod-pat-rich-slots (cdr slots) env lex pvars (cons (xa-mod-rw-type v (xa-nth-safe 11 env) env) acc)))
+        (t (xa-mod-pat-rich-slots (cdr slots) env lex pvars (cons (xa-mod-rw-expr v lex env) acc)))))))
+
+;; Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
+;; initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+(def xa-mod-rw-bform (hd hn args lex env)
+  (cond
+    ((xa-str-in hn "if-match" "when-match")
+     (if (and (pairp args) (pairp (cdr args)))
+       (let* ((pr (xa-mod-pat-eval (car args) nil env lex nil))
+              (ne (xa-mod-rw-expr (nth 1 args) lex env))
+              (nthen (xa-mod-rw-exprs (if (equal hn "if-match") (xa-list-head-n (cdr (cdr args)) 1) (cdr (cdr args))) (cdr pr) env))
+              (nelse (if (equal hn "if-match") (xa-mod-rw-exprs (xa-list-tail-safe args 3) lex env) nil)))
+         (cons hd (cons (car pr) (cons ne (xa-append-fast nthen nelse)))))
+       (cons hd args)))
+    ((pairp args)
+     (let* ((sr (xa-mod-rw-some-spec (car args) lex env))
+            (nthen (xa-mod-rw-exprs (if (equal hn "if-some") (xa-list-head-n (cdr args) 1) (cdr args)) (cdr sr) env))
+            (nelse (if (equal hn "if-some") (xa-mod-rw-exprs (xa-list-tail-safe args 2) lex env) nil)))
+       (cons hd (cons (car sr) (xa-append-fast nthen nelse)))))
+    (t (cons hd args))))
+
+;; First `n` elements of a list.
+(def xa-list-head-n (xs n)
+  (xa-list-head-n-acc xs n nil))
+
+;; Worker of `xa-list-head-n`.
+(def xa-list-head-n-acc (xs n acc)
+  (if (or (<= n 0) (null (pairp xs))) (reverse acc) (xa-list-head-n-acc (cdr xs) (- n 1) (cons (car xs) acc))))
+
+;; Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+(def xa-mod-rw-some-spec (spec lex env)
+  (if (and (pairp spec) (symbolp (car spec)) (not (null (car spec))))
+    (cons (cons (car spec) (xa-mod-rw-exprs (cdr spec) lex env)) (xa-avl-put (string-downcase (str (car spec))) t lex))
+    (xa-mod-rw-some-ents spec lex env nil)))
+
+;; Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+(def xa-mod-rw-some-ents (bs lex env acc)
+  (if (null (pairp bs))
+    (cons (reverse acc) lex)
+    (let* ((b (car bs))
+           (lhs (if (pairp b) (car b) nil))
+           (x (if (pairp lhs) (car lhs) lhs))
+           (nlhs (if (and (pairp lhs) (pairp (cdr lhs))) (list (car lhs) (xa-mod-rw-type (nth 1 lhs) (xa-nth-safe 11 env) env)) lhs))
+           (nb (if (pairp b) (cons nlhs (xa-mod-rw-exprs (cdr b) lex env)) b)))
+      (xa-mod-rw-some-ents (cdr bs) (if (and (symbolp x) (not (null x))) (xa-avl-put (string-downcase (str x)) t lex) lex) env
+        (cons nb acc)))))
 
 ;; Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
 (def xa-mod-pat-list (xs env pvars kstk)
@@ -1770,6 +1836,8 @@
         (xa-mod-rw-expr-list expr lex env kstk)
         (let ((hn (string-downcase (str hd))))
           (cond
+            ((xa-str-in hn "if-some" "when-some" "if-match" "when-match")
+             (xa-mod-rw-expr-cont (xa-mod-rw-bform hd hn args lex env) lex env kstk))
             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
              (xa-mod-rw-expr-cont
                (if (and (equal hn "quote") (not (null (nth 7 env))) (pairp args) (xa-mfl-memq expr (nth 8 env)))

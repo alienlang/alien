@@ -261,9 +261,17 @@
              (c (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
         (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))
 
-  ;; Convert ASCII uppercase letters in s to lowercase.
+  ;; Offset of the first ASCII uppercase byte of s at or after i (n when none).
+  (def- first-upper ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((and (fx>= (byte s i) 65) (fx<= (byte s i) 90)) i) (t (first-upper s (fx+ i 1) n))))
+
+  ;; Convert ASCII uppercase letters in s to lowercase (s itself, zero copy, when it has none).
   (def ascii-lower ((s str)) -> str
-    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+    (let* ((n (len s)) (i (first-upper s 0 n)))
+      (cond
+        ((fx>= i n) s)
+        ((fx= i 0) (ascii-lower-loop s 0 n (strbuf-new n)))
+        (t (ascii-lower-loop s i n (strbuf-push-slice! (strbuf-new n) s 0 i))))))
 
   ;; True iff byte b is an RFC 9110 tchar (valid HTTP token character).
   (def ascii-tchar-p ((b i64)) -> bool
