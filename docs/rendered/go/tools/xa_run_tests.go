@@ -3424,7 +3424,7 @@ func xrtCompressionJobs(cfg any) any {
 	}
 }
 
-// Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+// Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
 func xrtMtMlJobs(cfg any) any {
 	repo := alGet(cfg, "repo")
 	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
