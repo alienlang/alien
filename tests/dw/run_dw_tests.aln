@@ -3147,6 +3147,9 @@
                                      (w12-map (lambda (x) (let ((u (w12-u64 x)))
                                                         (cons (mod u (w12-two32)) (/ u (w12-two32)))))
                                           xs))))
+;; Exact integer (fixnum or BigInt) -> U64 limb pair scalar, so >61-bit i64 launch args reach the simulator.
+(def- w12-limb ((x any)) -> any
+  (let ((u (w12-u64 x))) (cons (mod u (w12-two32)) (/ u (w12-two32)))))
 (def- w12-buf-u32 ((n i64)) -> any
   (ml.simt_sim/make-simbuf -1 'u32 (dw.schema/dw-pvec-from-list (w12-repeat n 0))))
 
@@ -3242,7 +3245,7 @@
     (t nil)))
 
 ;; Run k24 on the simulator; returns (out . bf16-bits) lists or nil.
-(def- w12-dense-sim ((xs (list f64)) (means (list f64)) (iss (list f64)) (b i64) (d i64)
+(def- w12-dense-sim ((xs (list f64)) (means (list f64)) (iss (list f64)) (b any) (d i64)
                      (lo f64) (hi f64) (lg i64) (bf i64)) -> any !io
   (let* ((n (length xs))
          (sr (w12-sim (dw.gpu_kernels_jagged/dw-gpu-dense-preproc-f32-kernel) 1
@@ -3251,7 +3254,7 @@
                             (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-from-list iss))
                             (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-make n 7.0))
                             (ml.simt_sim/sim-arg-slice 'u32 (w12-buf-u32 n))
-                            (ml.simt_sim/sim-arg-scalar 'i64 b)
+                            (ml.simt_sim/sim-arg-scalar (quote i64) (w12-limb b))
                             (ml.simt_sim/sim-arg-scalar 'i64 d)
                             (ml.simt_sim/sim-arg-scalar 'f32 lo)
                             (ml.simt_sim/sim-arg-scalar 'f32 hi)
@@ -3269,7 +3272,11 @@
          (lin (w12-dense-sim xs means iss 4 3 -10.0 10.0 0 1))
          (lgr (w12-dense-sim xs means iss 4 3 -10.0 10.0 1 0))
          (emp (w12-dense-sim nil means iss 0 3 -10.0 10.0 1 1))
-         (bad (w12-dense-sim xs means iss 3 4 -10.0 10.0 0 0)))
+         (bad (w12-dense-sim xs means iss 3 4 -10.0 10.0 0 0))
+         ;; Overflow guards: n_rows * n_cols wraps i64 (2^62 * 2 -> INT64_MIN, (2^62+1) * 4 -> 4); must clamp to slice len.
+         (m4 (list 0.5 -1.0 0.25 2.0)) (i4 (list 2.0 0.5 4.0 1.0))
+         (ov2 (w12-dense-sim xs (list 0.5 -1.0) (list 2.0 0.5) 4611686018427387904 2 -10.0 10.0 0 0))
+         (ov4 (w12-dense-sim xs m4 i4 4611686018427387905 4 -10.0 10.0 0 0)))
     (and (not (null lin))
          (w12-close (car lin) (w12-dense-ref xs mv iv 3 0 -10.0 10.0 nil))
          (equal (cdr lin) (w12-map (lambda (z) (ml.bin_codec/bf16-to-bits z)) (car lin)))
@@ -3278,7 +3285,13 @@
          (equal (cdr lgr) (w12-repeat 12 0))
          (not (null emp)) (null (car emp))
          ;; n_cols = 4 > len(mean) = 3 -> nothing decoded, sentinel 7.0 survives everywhere.
-         (not (null bad)) (equal (car bad) (w12-repeat 12 7.0)))))
+         (not (null bad)) (equal (car bad) (w12-repeat 12 7.0))
+         (not (null ov2))
+         (w12-close (car ov2) (w12-dense-ref xs (dw.schema/dw-pvec-from-list (list 0.5 -1.0))
+                                             (dw.schema/dw-pvec-from-list (list 2.0 0.5)) 2 0 -10.0 10.0 nil))
+         (not (null ov4))
+         (w12-close (car ov4) (w12-dense-ref xs (dw.schema/dw-pvec-from-list m4) (dw.schema/dw-pvec-from-list i4)
+                                             4 0 -10.0 10.0 nil)))))
 
 ;; --- k25 jagged hash/mod -------------------------------------------------------
 
@@ -3348,7 +3361,7 @@
         (t (cons (car xs) (w12-take-pad (cdr xs) (fx- k 1) pad)))))
 
 ;; Run k26 over `rows` with raw `offs` (may be adversarial); returns (slab . lengths) or nil.
-(def- w12-pad-sim ((offs (list any)) (vals (list any)) (nrows i64) (ml i64) (pad i64) (last i64)
+(def- w12-pad-sim ((offs (list any)) (vals (list any)) (nrows i64) (ml any) (pad i64) (last i64)
                    (out-n i64) (grid i64)) -> any !io
   (let ((sr (w12-sim (dw.gpu_kernels_jagged/dw-gpu-jagged-trunc-pad-i64-kernel) grid
                      (list (ml.simt_sim/sim-arg-slice 'i64 (w12-buf-i64 offs))
@@ -3357,7 +3370,7 @@
                            (ml.simt_sim/sim-arg-slice 'i64 (w12-buf-i64 (w12-repeat nrows 77)))
                            (ml.simt_sim/sim-arg-scalar 'i64 nrows)
                            (ml.simt_sim/sim-arg-scalar 'i64 (length vals))
-                           (ml.simt_sim/sim-arg-scalar 'i64 ml)
+                           (ml.simt_sim/sim-arg-scalar (quote i64) (w12-limb ml))
                            (ml.simt_sim/sim-arg-scalar 'i64 pad)
                            (ml.simt_sim/sim-arg-scalar 'i32 last)))))
     (if (or (null sr) (not (fx= (car sr) 0)))
@@ -3378,13 +3391,18 @@
          (p0 (w12-pad-sim offs vals 5 0 0 0 0 1))
          (pe (w12-pad-sim (list 0) nil 0 4 -1 0 0 1))
          ;; Adversarial offsets: negative start, reversed row, end past nnz -> clamped, never OOB.
-         (pa (w12-pad-sim (list -3 2 1 99) (list 5 6 7) 3 2 -1 0 6 1)))
+         (pa (w12-pad-sim (list -3 2 1 99) (list 5 6 7) 3 2 -1 0 6 1))
+         ;; Overflow guards: nb * max_len wraps i64 (2 * 2^62 -> INT64_MIN, 4 * (2^62+1) -> 4); slab must still fill.
+         (po2 (w12-pad-sim (list 0 3 4) (list 1 2 3 4) 2 4611686018427387904 -1 0 6 1))
+         (po4 (w12-pad-sim (list 0 3 4 4 4) (list 1 2 3 4) 4 4611686018427387905 -1 0 6 1)))
     (and (not (null pf)) (equal (car pf) ref-f) (equal (cdr pf) lens)
          (equal ref-l (list 1 2 3 0 0 0 -6 -7 -8 9 0 0 11 12 13))
          (not (null pl)) (equal (car pl) ref-l) (equal (cdr pl) lens)
          (not (null p0)) (null (car p0)) (equal (cdr p0) (list 0 0 0 0 0))
          (not (null pe)) (null (car pe)) (null (cdr pe))
-         (not (null pa)) (equal (car pa) (list 5 6 -1 -1 6 7)) (equal (cdr pa) (list 2 0 2)))))
+         (not (null pa)) (equal (car pa) (list 5 6 -1 -1 6 7)) (equal (cdr pa) (list 2 0 2))
+         (not (null po2)) (equal (car po2) (list 1 2 3 -1 -1 -1)) (equal (cdr po2) (list 3 1))
+         (not (null po4)) (equal (car po4) (list 1 2 3 -1 -1 -1)) (equal (cdr po4) (list 3 1 0 0)))))
 
 ;; --- PTX emission + catalog ----------------------------------------------------
 

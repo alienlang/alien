@@ -120,8 +120,9 @@
                 (stride i64 (* (cast i64 (gdim-x)) (cast i64 256)))
                 (cols_ok bool (and (>= n_cols (cast i64 1)) (<= n_cols (len mean)) (<= n_cols (len inv_std))
                                    (>= n_rows (cast i64 0))))
-                (total i64 (if cols_ok (* n_rows n_cols) (cast i64 0)))
-                (lim i64 (max (min total (min (len x) (len out))) (cast i64 0)))
+                (cap i64 (max (min (len x) (len out)) (cast i64 0)))
+                ;; Overflow-safe: never form n_rows * n_cols when it would exceed cap.
+                (lim i64 (if cols_ok (if (> n_rows (/ cap n_cols)) cap (* n_rows n_cols)) (cast i64 0)))
                 (blim i64 (if (!= emit_bf16 0) (min lim (len out_bf16)) (cast i64 0)))
                 (i i64 (+ (* bid (cast i64 256)) (cast i64 (tid-x)))))
            (while (< i lim)
@@ -224,7 +225,9 @@
                 (nb i64 (max (min (min n_rows (- (len offsets) (cast i64 1))) (len out_lengths)) (cast i64 0)))
                 (vlim i64 (max (min nnz (len values)) (cast i64 0)))
                 (ml i64 (max max_len (cast i64 0)))
-                (lim i64 (if (> ml (cast i64 0)) (min (* nb ml) (len out)) (cast i64 0)))
+                (olen i64 (max (len out) (cast i64 0)))
+                ;; Overflow-safe: never form nb * ml when it would exceed olen.
+                (lim i64 (if (> ml (cast i64 0)) (if (> nb (/ olen ml)) olen (* nb ml)) (cast i64 0)))
                 (r i64 gi)
                 (i i64 gi))
            ;; Pass 1: clamped per-row lengths (written even when max_len == 0).
