@@ -599,7 +599,10 @@ and impl keeps emitting today's records byte-for-byte, including the fifth const
   (module-flattened, alias- and macro-expanded), with the targets, the impl variables and their constraints, the
   owning module and the Wave-T14 link and free lists, so the caller's Pass B instantiates the impl at its own types
   (unit-local structs included) and checks every instance like local code; Wave-T11 traits register the impl as a
-  `p:` record and Wave-T15 traits complete the seeded `pp:` record with its mangled component. Every trait default
+  `p:` record and Wave-T15 traits complete the seeded `pp:` record with its mangled component. A pure impl whose unit
+  does not see its trait as a Wave-T15 trait (a trait of a sibling unit) publishes the 5-slot Wave-T11
+  `__xa_impl_meta` record instead, which seeds no `pp:` record, so the caller builds that record from the transport
+  itself (`xa-trxu-seed-pp-old`, with no `pe:` record: every instance is pure). Every trait default
   is published as a constrained generic `__xat_tdef_<trait>_<m>` over the trait's own parameters (synthesized in
   Pass A, expanded with the unit, never compiled by the declaring unit), and an impl in unit B of a trait from unit
   A that omits a defaulted method inherits it: Pass A of B generates the impl helper as a forwarding call of that
