@@ -1737,7 +1737,7 @@ def acr_quic__on_app_frame(c: AcrQuic__QConn, f: AcrQuic__QFrame) -> AcrQuic__QC
             return acr_quic__on_path_challenge(c, d)
         case AcrQuic__FPathResponse(d):
             if ((al_len(qcc.qpath_challenge(acr_quic__qconn_path(c))) > 0) and
-                al_equal(d, qcc.qpath_challenge(acr_quic__qconn_path(c)))):
+                al_truthy(ct_eq(d, qcc.qpath_challenge(acr_quic__qconn_path(c))))):
                 return acr_quic__qconn_with_path(c, qcc.path_clear(acr_quic__qconn_path(c)))
             else:
                 return c
@@ -1972,7 +1972,7 @@ def acr_quic__has_path_resp(fs: list[AcrQuic__QFrame], want: str) -> bool:
     else:
         match head(fs):
             case AcrQuic__FPathResponse(d):
-                if al_equal(d, want):
+                if al_truthy(ct_eq(d, want)):
                     return True
                 else:
                     return acr_quic__has_path_resp(tail(fs), want)

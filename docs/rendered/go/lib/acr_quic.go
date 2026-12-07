@@ -2338,7 +2338,8 @@ func onAppFrame(c QConn, f QFrame) QConn {
 	if __xar_v, ok := __xar_m.(FPathResponse); ok {
 		d := __xar_v.Data
 		_ = d
-		if ((alLen(qcc.qpathChallenge(qconnPath(c))) > 0) && alEqual(d, qcc.qpathChallenge(qconnPath(c)))) {
+		if ((alLen(qcc.qpathChallenge(qconnPath(c))) > 0) &&
+			alTruthy(ctEq(d, qcc.qpathChallenge(qconnPath(c))))) {
 			return qconnWithPath(c, qcc.pathClear(qconnPath(c)))
 		} else {
 			return c
@@ -2621,7 +2622,7 @@ func hasPathResp(fs []QFrame, want string) bool {
 		if __xar_v, ok := __xar_m.(FPathResponse); ok {
 			d := __xar_v.Data
 			_ = d
-			if alEqual(d, want) {
+			if alTruthy(ctEq(d, want)) {
 				return true
 			} else {
 				return hasPathResp(alTail(fs), want)

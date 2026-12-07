@@ -1741,7 +1741,7 @@ export namespace acr_quic {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FPathResponse")) {
       const d = __xar_m.data;
       if (((al_len(qcc.qpathChallenge(qconnPath(c))) > 0n) &&
-        al_equal(d, qcc.qpathChallenge(qconnPath(c))))) {
+        al_truthy(ctEq(d, qcc.qpathChallenge(qconnPath(c)))))) {
         return qconnWithPath(c, qcc.pathClear(qconnPath(c)));
       } else {
         return c;
@@ -2008,7 +2008,7 @@ export namespace acr_quic {
       const __xar_m = head(fs);
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FPathResponse")) {
         const d = __xar_m.data;
-        if (al_equal(d, want)) {
+        if (al_truthy(ctEq(d, want))) {
           return true;
         } else {
           return hasPathResp(tail(fs), want);
