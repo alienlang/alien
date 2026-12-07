@@ -99,6 +99,10 @@ def xa_word_builtin_info(name):
         return [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     elif al_equal(name, "bytes-keccak-sponge"):
         return [4, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"]
+    elif al_equal(name, "bytes-keccak-f1600-4x"):
+        return [1, "rt_b_bytes_keccak_f1600_4x", "rt_clo_bytes_keccak_f1600_4x"]
+    elif al_equal(name, "bytes-keccak-xof4x"):
+        return [4, "rt_b_bytes_keccak_xof4x", "rt_clo_bytes_keccak_xof4x"]
     elif al_equal(name, "f64->bits"):
         return [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
     elif al_equal(name, "bits->f64"):
@@ -152,14 +156,19 @@ def xa_word_aead4_p(hn):
         "bytes-chacha20-poly1305-open"
     )
 
-# The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)` and
-# `(bytes-keccak-sponge msg rate ds outlen)`, keyed by their exact arity.
+# The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
+# `(bytes-keccak-sponge msg rate ds outlen)` and the 4-way `(bytes-keccak-f1600-4x st4)` and
+# `(bytes-keccak-xof4x msgs rate ds outlen)`, keyed by their exact arity.
 def xa_word_keccak_p(hn, argc):
     if al_equal(hn, "bytes-keccak-f1600"):
         return al_equal(argc, 1)
     elif al_equal(hn, "bytes-keccak-absorb"):
         return al_equal(argc, 3)
     elif al_equal(hn, "bytes-keccak-sponge"):
+        return al_equal(argc, 4)
+    elif al_equal(hn, "bytes-keccak-f1600-4x"):
+        return al_equal(argc, 1)
+    elif al_equal(hn, "bytes-keccak-xof4x"):
         return al_equal(argc, 4)
     else:
         return None
@@ -199,7 +208,7 @@ def xa_word_ret_type(hn, argc):
         return "str"
     elif (al_equal(argc, 1) and al_truthy(xa_word_sha512_p(hn))):
         return "str"
-    elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt")):
+    elif (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul"))):
         return "i64-vec"
     else:
         return 0
@@ -246,6 +255,11 @@ def xa_word_arg_type(hn, argc, idx):
             return "i64-vec"
         else:
             return 1
+    elif (al_equal(argc, 4) and al_equal(hn, "i64-vec-pqmul")):
+        if (idx < 3):
+            return "i64-vec"
+        else:
+            return 1
     else:
         return 0
 
@@ -281,7 +295,9 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_keccak_absorb",
         "rt_b_bytes_keccak_sponge",
         "rt_b_bytes_sha512",
-        "rt_b_bytes_sha384"
+        "rt_b_bytes_sha384",
+        "rt_b_bytes_keccak_f1600_4x",
+        "rt_b_bytes_keccak_xof4x"
     )):
         return "string"
     elif al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")):
@@ -361,7 +377,10 @@ def xa_word_rt_arity2_p(rtn):
                 if (xa_word_pushf_rt_width(rtn) > 0)
                 else al_or(
                     xa_word_rt_f64_p(rtn),
-                    lambda: xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
+                    lambda: al_or(
+                        xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                        lambda: (al_equal(rtn, "rt_keccak4x_hw") or al_equal(rtn, "rt_keccak1x_hw"))
+                    )
                 )
             )
         )
@@ -389,14 +408,22 @@ def xa_word_rt_arity1_p(rtn):
             "rt_b_bytes_keccak_f1600",
             "rt_b_bytes_sha512",
             "rt_b_bytes_sha384",
-            "rt_sha512_hw_probe"
+            "rt_sha512_hw_probe",
+            "rt_b_bytes_keccak_f1600_4x",
+            "rt_pqc_hw_probe"
         )
     )
 
-# The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
-# i64-vec or raising.
+# The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+# forms, each returning an i64-vec or raising.
 def xa_word_ntt_rt_p(rtn):
-    return xa_str_in(rtn, "rt_b_i64_vec_ntt", "rt_fbip_i64_vec_ntt")
+    return xa_str_in(
+        rtn,
+        "rt_b_i64_vec_ntt",
+        "rt_fbip_i64_vec_ntt",
+        "rt_b_i64_vec_pqmul",
+        "rt_fbip_i64_vec_pqmul"
+    )
 
 # Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
 def xa_word_rt_arity3_p(rtn):
@@ -419,7 +446,11 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_bytes_keccak_sponge",
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
-        "rt_sha512_blocks_hw"
+        "rt_sha512_blocks_hw",
+        "rt_b_bytes_keccak_xof4x",
+        "rt_ntt_avx2",
+        "rt_b_i64_vec_pqmul",
+        "rt_fbip_i64_vec_pqmul"
     )
 
 # True when both backend kits give runtime label `rtn` the fixed arity `n`.

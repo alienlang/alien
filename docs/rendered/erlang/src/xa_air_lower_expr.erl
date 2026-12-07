@@ -966,7 +966,7 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
                     ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
                     ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
                     ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
-                    ((Argc =:= 4) andalso (Bn =:= "i64-vec-ntt"))) of
+                    ((Argc =:= 4) andalso ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul")))) of
                     true -> 0;
                     false -> -1
                 end
@@ -975,11 +975,11 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
     end.
 
 %% Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-%% `i64-vec-ntt`, else f64-vec.
+%% `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
 xa_air_l_ro_upd_base(Bn) ->
     case (Bn =:= "f32-vec-rng-select") of
         true -> "i32-vec";
-        false -> case (Bn =:= "i64-vec-ntt") of
+        false -> case ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul")) of
             true -> "i64-vec";
             false -> "f64-vec"
         end

@@ -771,6 +771,11 @@ func xaAirRtNogcExtP(fnm any) any {
 		alEqual(fnm, "rt_aead_chacha20_avx2") ||
 		alEqual(fnm, "rt_sha512_hw_probe") ||
 		alEqual(fnm, "rt_sha512_blocks_hw") ||
+		alEqual(fnm, "rt_pqc_hw_probe") ||
+		alEqual(fnm, "rt_keccak4x_hw") ||
+		alEqual(fnm, "rt_keccak1x_hw") ||
+		alEqual(fnm, "rt_pqmul_avx2") ||
+		alEqual(fnm, "rt_ntt_avx2") ||
 		alEqual(fnm, "rt_ffi_bmi2_probe") ||
 		alEqual(fnm, "rt_ffi_leb128_dec_bmi2") ||
 		alEqual(fnm, "rt_ffi_leb128_enc_bmi2"))
@@ -796,15 +801,20 @@ func xaAirRtDefaultSigs() any {
 	m_16 := xaSbPut("rt_aead_chacha20_avx2", []any{"i64"}, m_15)
 	m_17 := xaSbPut("rt_sha512_hw_probe", []any{"i64"}, m_16)
 	m_18 := xaSbPut("rt_sha512_blocks_hw", []any{"i64"}, m_17)
-	m_19 := xaSbPut("rt_ffi_bmi2_probe", []any{"i64"}, m_18)
-	m_20 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"val"}, m_19)
-	m_21 := xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"val"}, m_20)
-	m_22 := xaSbPut("rt_b_xa_try", []any{"val"}, m_21)
-	m_23 := xaSbPut("rt_unwind_return", nil, m_22)
-	m_24 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_23)
-	m_25 := xaSbPut("rt_restore_heap_regs", nil, m_24)
-	m_26 := xaSbPut("xa_init_program", nil, m_25)
-	return m_26
+	m_19 := xaSbPut("rt_pqc_hw_probe", []any{"i64"}, m_18)
+	m_20 := xaSbPut("rt_keccak4x_hw", []any{"i64"}, m_19)
+	m_21 := xaSbPut("rt_keccak1x_hw", []any{"i64"}, m_20)
+	m_22 := xaSbPut("rt_pqmul_avx2", []any{"i64"}, m_21)
+	m_23 := xaSbPut("rt_ntt_avx2", []any{"i64"}, m_22)
+	m_24 := xaSbPut("rt_ffi_bmi2_probe", []any{"i64"}, m_23)
+	m_25 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"val"}, m_24)
+	m_26 := xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"val"}, m_25)
+	m_27 := xaSbPut("rt_b_xa_try", []any{"val"}, m_26)
+	m_28 := xaSbPut("rt_unwind_return", nil, m_27)
+	m_29 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_28)
+	m_30 := xaSbPut("rt_restore_heap_regs", nil, m_29)
+	m_31 := xaSbPut("xa_init_program", nil, m_30)
+	return m_31
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

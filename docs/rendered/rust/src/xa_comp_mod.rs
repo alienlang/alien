@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 194 fns, 0 structs | 15 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1462,6 +1462,38 @@ pub fn xa_export_names_for(mod_: Val) -> Val {
     }
 }
 
+/// True when exported function `nm` declares a unique (`!`) parameter in the module's uniqueness table `utbl`.
+pub fn xa_export_uniq_p(nm: Val, utbl: Val) -> Val {
+    let uhit = xa_uq_utbl_get(nm, utbl);
+    if (!uhit.is_none()) {
+        (if (!tail(uhit).is_none()) { xa_uq_any_nonnull_p(head(tail(uhit))) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
+/// internals (for example `exp.crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
+/// host-resolvable export table leaves them out instead of rejecting the whole program.
+pub fn xa_host_export_filter(names: Val, utbl: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        let nm = head(names);
+        if ((xa_mod_last_slash(nm, 0, -1) >= 0) && al_truthy(&(xa_export_uniq_p(nm, utbl)))) {
+            xa_host_export_filter(tail(names), utbl, acc)
+        } else {
+            xa_host_export_filter(tail(names), utbl, cons(nm, acc))
+        }
+    }
+}
+
+/// Names a host (`xa_exports_table`, JIT and sandbox calls by name) may resolve: xa-export-names-for without the
+/// unique-parameter functions of imported modules.
+pub fn xa_host_export_names_for(mod_: Val) -> Val {
+    xa_host_export_filter(xa_export_names_for(mod_), xa_cmod_utbl(mod_), None)
+}
+
 /// Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
 pub fn xa_jit_export_uniq_loop(names: Val, utbl: Val) -> Val {
     if names.is_none() {
@@ -1481,9 +1513,10 @@ pub fn xa_jit_export_uniq_loop(names: Val, utbl: Val) -> Val {
 /// JIT / sandbox units are entered by NAME (xa-jit-call, xa-jit-sandbox*), which bypasses the first-class-use
 /// check of the uniqueness checker. Entry functions receive host-owned (shared) arguments, so FBIP in-place
 /// updates on a "!" entry parameter would write into host objects. The resolvable names are exactly
-/// xa-export-names-for (the (export ...) set, else every non-def- function), so reject unique params there.
+/// xa-host-export-names-for (the (export ...) set, else every non-def- function, minus imported-module functions with
+/// unique params, which the host cannot resolve), so reject unique params on the remaining names.
 pub fn xa_check_jit_export_uniq(mod_: Val) -> Val {
-    let _ok = xa_jit_export_uniq_loop(xa_export_names_for(mod_), xa_cmod_utbl(mod_));
+    let _ok = xa_jit_export_uniq_loop(xa_host_export_names_for(mod_), xa_cmod_utbl(mod_));
     mod_
 }
 
@@ -1739,7 +1772,7 @@ pub fn xa_build_user_data_opts(mod_: Val, pool_p: Val, btbl_p: Val) -> Val {
     );
     let d9 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod_), mod_, d8b);
     let d10 = xa_asm(d9, label("xa_exports_table"));
-    let d11 = xa_emit_data_exports_body(xa_export_names_for(mod_), mod_, d10);
+    let d11 = xa_emit_data_exports_body(xa_host_export_names_for(mod_), mod_, d10);
     let d12 = (if al_truthy(&(btbl_p)) { xa_emit_data_btbl(mod_, d11) } else { d11 });
     let __th_1 = d12;
     let __th_2 = xa_emit_exports_term_onto(__th_1);

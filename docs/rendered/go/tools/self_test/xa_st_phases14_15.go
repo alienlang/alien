@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 0 structs | 40 effectful]
+// [Alien pure view (go) | 77 fns, 0 structs | 40 effectful]
 // effects: sys-exec=35
 package alien
 
@@ -2971,11 +2971,33 @@ func xatP15uNamesLoop(comp any, lp any, gc any, names any) any {
 	}
 }
 
+// Return the Phase 15E module fixture: an imported module function with a unique parameter (a library kit helper,
+// as in exp.crypto_mlkem_ntt) compiles under --jit-aln and runs internally, but the host cannot resolve it by name.
+func xatP15uModSrc() any {
+	return alCat("(module p15m (export bump) (def bump ((q !vec)) -> !vec (vec-set q 0 7)))\n(import p15m)\n", "(def p15u-modq () (vec-ref (p15m/bump (vec 5 2)) 0))\n")
+}
+
 // Phase 15E: run unique JIT/sandbox entry-argument protection checks under both normal and 64KB GC.
 // !caps: (!fs !exec)
 func xatRunP15eUniq(comp any, td any) any {
 	lp := xatPutFile(td, "p15_uniq_entry.aln", xatP15uSrc())
-	return xatFirstErr([]any{xatP15uChecks(comp, lp, nil), xatP15uChecks(comp, lp, true)})
+	mp := xatPutFile(td, "p15_uniq_mod.aln", xatP15uModSrc())
+	return xatFirstErr(
+		[]any{
+			xatP15uChecks(comp, lp, nil),
+			xatP15uChecks(comp, lp, true),
+			xatExpectOkExact(
+				[]any{comp, "--jit-aln", mp, "--call", "p15u-modq"},
+				"7",
+				"Phase15E module ! helper under --jit-aln",
+			),
+			xatExpectFailTokens(
+				[]any{comp, "--jit-aln", mp, "--call", "p15m/bump", "--args", "((vec 1 2))"},
+				[]any{"Function not found"},
+				"Phase15E module ! helper not host-resolvable",
+			),
+		},
+	)
 }
 
 // Return the Phase 15 Tier-2 64 MiB `--max-bytes 67108864` guest fixture verifying isolated workers skip the 4x nursery reservation (opus-o2audit F2).

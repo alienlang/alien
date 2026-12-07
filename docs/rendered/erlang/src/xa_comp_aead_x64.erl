@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 197 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_rt_aead_needed_p/1, xa_rt_aead_x64_ir/0]).
 
@@ -2323,6 +2323,1061 @@ xa_rt_sha512_probe_onto(Acc) ->
         ret()
     ).
 
+%% Emit a VEX.256.66 register-form instruction `opc` in map mm (1 = 0F, 2 = 0F38, 3 = 0F3A): dst <- src1 op src2.
+% local
+xa_pq_v3(Acc, Mm, Opc, Dst, Src1, Src2, Imm) ->
+    xa_aead_vx(Acc, 1, 1, Mm, Src1, Opc, Dst, Src2, Imm).
+
+%% Emit a VEX.256.66.0F shift-by-immediate (opc 0x72 dword / 0x73 qword, ModRM.reg = ext) of src into dst.
+% local
+xa_pq_vsh(Acc, Opc, Ext, Dst, Src, Imm) ->
+    xa_aead_vx(Acc, 1, 1, 1, Dst, Opc, Ext, Src, Imm).
+
+%% Broadcast the 32-bit constant k into every dword of ymm y through eax (`vmovd` + `vpbroadcastd`).
+% local
+xa_pq_bcast(Acc, Y, K) ->
+    xa_aead_vx(
+        xa_aead_vx(xa_asm(Acc, mov_ri(0, K)), 0, 1, 1, 0, 110, Y, 0, -1),
+        1,
+        1,
+        2,
+        0,
+        88,
+        Y,
+        Y,
+        -1
+    ).
+
+%% Keccak rho rotation offset of lane i = x + 5y.
+% local
+xa_pq_kk_rho(I) ->
+    al_nth(I, [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]).
+
+%% Theta column parities C[x] into ymm x (x..4) from the state at base register s.
+% local
+xa_pq_kk_cols(Acc, S, X) ->
+    case (X > 4) of
+        true -> Acc;
+        false ->
+            xa_pq_kk_cols(
+                xa_aead_ypxor_m(
+                    xa_aead_ypxor_m(
+                        xa_aead_ypxor_m(
+                            xa_aead_ypxor_m(xa_aead_yld(Acc, X, S, (32 * X)), X, X, S, (32 * (X + 5))),
+                            X,
+                            X,
+                            S,
+                            (32 * (X + 10))
+                        ),
+                        X,
+                        X,
+                        S,
+                        (32 * (X + 15))
+                    ),
+                    X,
+                    X,
+                    S,
+                    (32 * (X + 20))
+                ),
+                S,
+                (X + 1)
+            )
+    end.
+
+%% Theta D[x] = C[x - 1] ^ rotl(C[x + 1], 1) into ymm(5 + x) for x..4 (ymm10, ymm11 scratch).
+% local
+xa_pq_kk_ds(Acc, X) ->
+    case (X > 4) of
+        true -> Acc;
+        false ->
+            C1 = al_mod((X + 1), 5),
+            C4 = al_mod((X + 4), 5),
+            xa_pq_kk_ds(
+                xa_pq_v3(
+                    xa_pq_v3(
+                        xa_pq_v3(xa_pq_vsh(Acc, 115, 2, 10, C1, 63), 1, 212, 11, C1, C1, -1),
+                        1,
+                        235,
+                        10,
+                        10,
+                        11,
+                        -1
+                    ),
+                    1,
+                    239,
+                    (5 + X),
+                    10,
+                    C4,
+                    -1
+                ),
+                (X + 1)
+            )
+    end.
+
+%% B[xo] into ymm xo for output row yo: source lane i = x + 5 xo with x = (3 yo + xo) mod 5 (the pi inverse),
+%% theta-applied from memory and rotated by rho[i] (ymm10 scratch).
+% local
+xa_pq_kk_bload(Acc, S, Yo, Xo) ->
+    Xs = al_mod(((3 * Yo) + Xo), 5),
+    I = (Xs + (5 * Xo)),
+    R = xa_pq_kk_rho(I),
+    A1 = xa_aead_ypxor_m(Acc, Xo, (5 + Xs), S, (32 * I)),
+    case (R == 0) of
+        true -> A1;
+        false ->
+            xa_pq_v3(
+                xa_pq_vsh(xa_pq_vsh(A1, 115, 6, 10, Xo, R), 115, 2, Xo, Xo, (64 - R)),
+                1,
+                235,
+                Xo,
+                Xo,
+                10,
+                -1
+            )
+    end.
+
+%% Load B[xo..4] of output row yo.
+% local
+xa_pq_kk_bloads(Acc, S, Yo, Xo) ->
+    case (Xo > 4) of
+        true -> Acc;
+        false -> xa_pq_kk_bloads(xa_pq_kk_bload(Acc, S, Yo, Xo), S, Yo, (Xo + 1))
+    end.
+
+%% Chi outputs B[x] ^ (~B[x + 1] & B[x + 2]) of row yo for x = xo..4 to base register d, iota (ymm12) on lane 0.
+% local
+xa_pq_kk_chi(Acc, D, Yo, Xo) ->
+    case (Xo > 4) of
+        true -> Acc;
+        false ->
+            A1 = xa_pq_v3(
+                xa_pq_v3(Acc, 1, 223, 10, al_mod((Xo + 1), 5), al_mod((Xo + 2), 5), -1),
+                1,
+                239,
+                10,
+                10,
+                Xo,
+                -1
+            ),
+            A2 = case ((Yo == 0) andalso (Xo == 0)) of
+                true -> xa_pq_v3(A1, 1, 239, 10, 10, 12, -1);
+                false -> A1
+            end,
+            xa_pq_kk_chi(xa_aead_yst(A2, D, (32 * (Xo + (5 * Yo))), 10), D, Yo, (Xo + 1))
+    end.
+
+%% Rho, pi, chi and iota for output rows yo..4.
+% local
+xa_pq_kk_rows(Acc, S, D, Yo) ->
+    case (Yo > 4) of
+        true -> Acc;
+        false -> xa_pq_kk_rows(xa_pq_kk_chi(xa_pq_kk_bloads(Acc, S, Yo, 0), D, Yo, 0), S, D, (Yo + 1))
+    end.
+
+%% One Keccak-f[1600] round on all four states, from base register s to base register d; rsi advances one constant.
+% local
+xa_pq_kk_round(Acc, S, D) ->
+    A1 = xa_pq_kk_ds(xa_pq_kk_cols(Acc, S, 0), 0),
+    xa_pq_kk_rows(xa_asm(xa_aead_vxm(A1, 1, 1, 2, 0, 89, 12, 6, 0, -1), add_ri(6, 8)), S, D, 0).
+
+%% Emit `rt_keccak4x_hw`: 12 iterations of two rounds (rdi -> frame -> rdi), then wipe the frame and every ymm.
+% local
+xa_rt_keccak4x_onto(Acc) ->
+    A0 = xa_asm(Acc, label("rt_keccak4x_hw"), sub_ri(4, 800), mov_ri(1, 12), label(".Lk4_loop")),
+    A1 = xa_pq_kk_round(xa_pq_kk_round(A0, 7, 4), 4, 7),
+    A2 = xa_asm(A1, sub_ri(1, 1), jcc("ne", ".Lk4_loop")),
+    A3 = xa_aead_wipe_frame(xa_pq_v3(A2, 1, 239, 0, 0, 0, -1), 0, 25),
+    xa_asm(xa_aead_vzeroall(A3), add_ri(4, 800), mov_ri(0, 1), ret()).
+
+%% Scalar Keccak register of lane column x: B / C lanes in rax, rbx, rcx, rdx, rbp; D lanes in r8..r12.
+% local
+xa_pq_sk_b(X) ->
+    al_nth(X, [0, 3, 1, 2, 5]).
+
+%% Theta column parities C[x..4] into the B registers from the state at base register s.
+% local
+xa_pq_sk_cols(Acc, S, X) ->
+    case (X > 4) of
+        true -> Acc;
+        false ->
+            C = xa_pq_sk_b(X),
+            xa_pq_sk_cols(
+                xa_aead_xorq_m(
+                    xa_aead_xorq_m(
+                        xa_aead_xorq_m(
+                            xa_aead_xorq_m(xa_aead_ldq(Acc, C, S, (8 * X)), C, S, (8 * (X + 5))),
+                            C,
+                            S,
+                            (8 * (X + 10))
+                        ),
+                        C,
+                        S,
+                        (8 * (X + 15))
+                    ),
+                    C,
+                    S,
+                    (8 * (X + 20))
+                ),
+                S,
+                (X + 1)
+            )
+    end.
+
+%% Theta D[x] = C[x - 1] ^ rotl(C[x + 1], 1) into r(8 + x) for x..4.
+% local
+xa_pq_sk_ds(Acc, X) ->
+    case (X > 4) of
+        true -> Acc;
+        false ->
+            D = (8 + X),
+            xa_pq_sk_ds(
+                xa_asm(
+                    Acc,
+                    mov_rr(D, xa_pq_sk_b(al_mod((X + 1), 5))),
+                    ror_ri64(D, 63),
+                    xor_rr(D, xa_pq_sk_b(al_mod((X + 4), 5)))
+                ),
+                (X + 1)
+            )
+    end.
+
+%% B[xo..4] of output row yo into the B registers: the pi-inverse source lane, theta-applied and rho-rotated.
+% local
+xa_pq_sk_bloads(Acc, S, Yo, Xo) ->
+    case (Xo > 4) of
+        true -> Acc;
+        false ->
+            Xs = al_mod(((3 * Yo) + Xo), 5),
+            I = (Xs + (5 * Xo)),
+            R = xa_pq_kk_rho(I),
+            B = xa_pq_sk_b(Xo),
+            A1 = xa_asm(xa_aead_ldq(Acc, B, S, (8 * I)), xor_rr(B, (8 + Xs))),
+            xa_pq_sk_bloads(
+                case (R == 0) of
+                    true -> A1;
+                    false -> xa_asm(A1, ror_ri64(B, (64 - R)))
+                end,
+                S,
+                Yo,
+                (Xo + 1)
+            )
+    end.
+
+%% Chi outputs of row yo for x = xo..4 to base register d through r13, iota from [rsi] on lane 0.
+% local
+xa_pq_sk_chi(Acc, D, Yo, Xo) ->
+    case (Xo > 4) of
+        true -> Acc;
+        false ->
+            A1 = xa_asm(
+                Acc,
+                mov_rr(13, xa_pq_sk_b(al_mod((Xo + 1), 5))),
+                not_r(13),
+                and_rr(13, xa_pq_sk_b(al_mod((Xo + 2), 5))),
+                xor_rr(13, xa_pq_sk_b(Xo))
+            ),
+            A2 = case ((Yo == 0) andalso (Xo == 0)) of
+                true -> xa_aead_xorq_m(A1, 13, 6, 0);
+                false -> A1
+            end,
+            xa_pq_sk_chi(xa_aead_stq(A2, D, (8 * (Xo + (5 * Yo))), 13), D, Yo, (Xo + 1))
+    end.
+
+%% Rho, pi, chi and iota for output rows yo..4.
+% local
+xa_pq_sk_rows(Acc, S, D, Yo) ->
+    case (Yo > 4) of
+        true -> Acc;
+        false -> xa_pq_sk_rows(xa_pq_sk_chi(xa_pq_sk_bloads(Acc, S, Yo, 0), D, Yo, 0), S, D, (Yo + 1))
+    end.
+
+%% One scalar Keccak-f[1600] round from base register s to base register d; rsi advances one constant.
+% local
+xa_pq_sk_round(Acc, S, D) ->
+    xa_asm(xa_pq_sk_rows(xa_pq_sk_ds(xa_pq_sk_cols(Acc, S, 0), 0), S, D, 0), add_ri(6, 8)).
+
+%% Store rax (zero) over the 25 frame lanes i..24.
+% local
+xa_pq_sk_wipe(Acc, I) ->
+    case (I > 24) of
+        true -> Acc;
+        false -> xa_pq_sk_wipe(xa_aead_stq(Acc, 4, (8 * I), 0), (I + 1))
+    end.
+
+%% Emit `rt_keccak1x_hw(rdi = 25-lane state, rsi = iota table) -> rax = 1`: scalar Keccak-f[1600] in 12 iterations of
+%% two rounds (rdi -> 200-byte frame -> rdi); the frame and every scratch register are cleared before return.
+% local
+xa_rt_keccak1x_onto(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        label("rt_keccak1x_hw"),
+        push(3),
+        push(5),
+        push(12),
+        push(13),
+        push(14),
+        push(15),
+        sub_ri(4, 200),
+        mov_ri(15, 12),
+        label(".Lk1_loop")
+    ),
+    A1 = xa_pq_sk_round(xa_pq_sk_round(A0, 7, 4), 4, 7),
+    A2 = xa_pq_sk_wipe(xa_asm(A1, sub_ri(15, 1), jcc("ne", ".Lk1_loop"), xor_rr(0, 0)), 0),
+    xa_asm(
+        A2,
+        xor_rr(1, 1),
+        xor_rr(2, 2),
+        xor_rr(8, 8),
+        xor_rr(9, 9),
+        xor_rr(10, 10),
+        xor_rr(11, 11),
+        add_ri(4, 200),
+        pop(15),
+        pop(14),
+        pop(13),
+        pop(12),
+        pop(5),
+        pop(3),
+        mov_ri(0, 1),
+        ret()
+    ).
+
+%% ML-DSA Montgomery reduction of the 64-bit products in ymm r: low dword of r = (x - t q) >> 32 (scratch t).
+% local
+xa_pq_dmont(Acc, R, T) ->
+    xa_pq_vsh(
+        xa_pq_v3(xa_pq_v3(xa_pq_v3(Acc, 2, 40, T, R, 14, -1), 2, 40, T, T, 15, -1), 1, 251, R, R, T, -1),
+        115,
+        2,
+        R,
+        R,
+        32
+    ).
+
+%% ML-DSA reduce32 of the dwords of ymm r: r - ((r + 2^22) >> 23) q (scratch t).
+% local
+xa_pq_dred(Acc, R, T) ->
+    xa_pq_v3(
+        xa_pq_v3(xa_pq_vsh(xa_pq_v3(Acc, 1, 254, T, R, 13, -1), 114, 4, T, T, 23), 2, 64, T, T, 15, -1),
+        1,
+        250,
+        R,
+        R,
+        T,
+        -1
+    ).
+
+%% ML-KEM Montgomery reduction of the dword products in ymm r: (x - sext16(x q^-1) q) >> 16 (scratch t).
+% local
+xa_pq_kmont(Acc, R, T) ->
+    xa_pq_vsh(
+        xa_pq_v3(
+            xa_pq_v3(
+                xa_pq_vsh(xa_pq_vsh(xa_pq_v3(Acc, 2, 64, T, R, 14, -1), 114, 6, T, T, 16), 114, 4, T, T, 16),
+                2,
+                64,
+                T,
+                T,
+                15,
+                -1
+            ),
+            1,
+            250,
+            R,
+            R,
+            T,
+            -1
+        ),
+        114,
+        4,
+        R,
+        R,
+        16
+    ).
+
+%% ML-KEM Barrett reduction of the dwords of ymm r: r - ((20159 r + 2^25) >> 26) q (scratch t).
+% local
+xa_pq_kbarrett(Acc, R, T) ->
+    xa_pq_v3(
+        xa_pq_v3(
+            xa_pq_vsh(xa_pq_v3(xa_pq_v3(Acc, 2, 64, T, R, 12, -1), 1, 254, T, T, 13, -1), 114, 4, T, T, 26),
+            2,
+            64,
+            T,
+            T,
+            15,
+            -1
+        ),
+        1,
+        250,
+        R,
+        R,
+        T,
+        -1
+    ).
+
+%% Sign-extend the low dword of every qword of ymm r (scratch t).
+% local
+xa_pq_fix(Acc, R, T) ->
+    xa_pq_v3(
+        xa_aead_vx(xa_pq_vsh(Acc, 114, 4, T, R, 31), 1, 1, 1, 0, 112, T, T, 160),
+        3,
+        2,
+        R,
+        R,
+        T,
+        170
+    ).
+
+%% One vector butterfly on A = ymm0, B = ymm1 into top ymm3 and bottom ymm4 (ymm2, ymm5 scratch, twiddles ymm11):
+%% bf 0 = ML-DSA forward, 1 = ML-DSA inverse, 2 = ML-KEM forward, 3 = ML-KEM inverse, 4 = ML-KEM inverse with
+%% Barrett on the sum.
+% local
+xa_pq_bf(Acc, Bf) ->
+    case (Bf == 0) of
+        true -> xa_pq_dred(
+            xa_pq_dred(
+                xa_pq_v3(
+                    xa_pq_v3(xa_pq_dmont(xa_pq_v3(Acc, 2, 40, 1, 11, 1, -1), 1, 2), 1, 254, 3, 0, 1, -1),
+                    1,
+                    250,
+                    4,
+                    0,
+                    1,
+                    -1
+                ),
+                3,
+                2
+            ),
+            4,
+            5
+        );
+        false -> case (Bf == 1) of
+            true -> xa_pq_dmont(
+                xa_pq_v3(
+                    xa_pq_v3(xa_pq_dred(xa_pq_v3(Acc, 1, 254, 3, 0, 1, -1), 3, 2), 1, 250, 4, 0, 1, -1),
+                    2,
+                    40,
+                    4,
+                    11,
+                    4,
+                    -1
+                ),
+                4,
+                5
+            );
+            false -> case (Bf == 2) of
+                true -> xa_pq_v3(
+                    xa_pq_v3(xa_pq_kmont(xa_pq_v3(Acc, 2, 64, 1, 11, 1, -1), 1, 2), 1, 254, 3, 0, 1, -1),
+                    1,
+                    250,
+                    4,
+                    0,
+                    1,
+                    -1
+                );
+                false -> A1 = xa_pq_v3(Acc, 1, 254, 3, 0, 1, -1),
+                xa_pq_kmont(
+                    xa_pq_v3(
+                        xa_pq_v3(
+                            case (Bf == 4) of
+                                true -> xa_pq_kbarrett(A1, 3, 2);
+                                false -> A1
+                            end,
+                            1,
+                            250,
+                            4,
+                            1,
+                            0,
+                            -1
+                        ),
+                        2,
+                        64,
+                        4,
+                        11,
+                        4,
+                        -1
+                    ),
+                    4,
+                    5
+                )
+            end
+        end
+    end.
+
+%% Advance the twiddle pointer r9 by dz bytes (+4 forward, -4 inverse).
+% local
+xa_pq_zstep(Acc, Dz) ->
+    case (Dz < 0) of
+        true -> xa_asm(Acc, sub_ri(9, (0 - Dz)));
+        false -> xa_asm(Acc, add_ri(9, Dz))
+    end.
+
+%% One layer with step s >= 4 coefficients: 128 / s blocks, each broadcasting its twiddle from [r9] (negated from
+%% ymm10 = 0 when neg) and running s / 4 memory butterflies bf at distance 8 s bytes.
+% local
+xa_pq_ntt_layer(Acc, Lbl, S, Dz, Neg, Bf) ->
+    A0 = xa_asm(Acc, mov_rr(8, 7), mov_ri(10, al_div(128, S)), label((Lbl ++ "b"))),
+    A1 = xa_aead_vxm(A0, 1, 1, 2, 0, 88, 11, 9, 0, -1),
+    A2 = xa_pq_zstep(
+        case al_truthy(Neg) of
+            true -> xa_pq_v3(A1, 1, 250, 11, 10, 11, -1);
+            false -> A1
+        end,
+        Dz
+    ),
+    A3 = xa_asm(A2, mov_rr(0, 8), mov_ri(11, al_div(S, 4)), label((Lbl ++ "i"))),
+    A4 = xa_pq_bf(xa_aead_yld(xa_aead_yld(A3, 0, 0, 0), 1, 0, (8 * S)), Bf),
+    A5 = xa_aead_yst(xa_aead_yst(A4, 0, 0, 3), 0, (8 * S), 4),
+    xa_asm(
+        A5,
+        add_ri(0, 32),
+        sub_ri(11, 1),
+        jcc("ne", (Lbl ++ "i")),
+        add_ri(8, (16 * S)),
+        sub_ri(10, 1),
+        jcc("ne", (Lbl ++ "b"))
+    ).
+
+%% Regroup X = ymm5, Y = ymm6 into butterfly inputs ymm0 / ymm1 (kind 2: step 2 halves, kind 1: step 1 qwords).
+% local
+xa_pq_split(Acc, Kind) ->
+    case (Kind == 2) of
+        true -> xa_aead_vperm2i128(xa_aead_vperm2i128(Acc, 0, 5, 6, 32), 1, 5, 6, 49);
+        false -> xa_pq_v3(xa_pq_v3(Acc, 1, 108, 0, 5, 6, -1), 1, 109, 1, 5, 6, -1)
+    end.
+
+%% Inverse of xa-pq-split from the butterfly outputs ymm3 / ymm4 back into X = ymm5, Y = ymm6.
+% local
+xa_pq_join(Acc, Kind) ->
+    case (Kind == 2) of
+        true -> xa_aead_vperm2i128(xa_aead_vperm2i128(Acc, 5, 3, 4, 32), 6, 3, 4, 49);
+        false -> xa_pq_v3(xa_pq_v3(Acc, 1, 108, 5, 3, 4, -1), 1, 109, 6, 3, 4, -1)
+    end.
+
+%% One small-step layer (kind 2 = step 2, kind 1 = step 1) over 32 vector pairs with per-lane twiddles read
+%% (vpmovsxdq) from the small-step table at rcx + aoff.
+% local
+xa_pq_ntt_small(Acc, Lbl, Kind, Aoff, Bf) ->
+    A0 = xa_asm(Acc, mov_rr(0, 7), mov_rr(8, 1), add_ri(8, Aoff), mov_ri(10, 32), label(Lbl)),
+    A1 = xa_pq_split(xa_aead_yld(xa_aead_yld(A0, 5, 0, 0), 6, 0, 32), Kind),
+    A2 = xa_pq_join(xa_pq_bf(xa_aead_vxm(A1, 1, 1, 2, 0, 37, 11, 8, 0, -1), Bf), Kind),
+    A3 = xa_aead_yst(xa_aead_yst(A2, 0, 0, 5), 0, 32, 6),
+    xa_asm(A3, add_ri(0, 64), add_ri(8, 16), sub_ri(10, 1), jcc("ne", Lbl)).
+
+%% Final pass over all 64 vectors: fin 0 = sign-extend only (ML-DSA forward), 1 = Montgomery scale by ymm11 (ML-DSA
+%% inverse), 2 = Barrett (ML-KEM forward), each followed by the sign extension.
+% local
+xa_pq_ntt_final(Acc, Lbl, Fin) ->
+    A0 = xa_aead_yld(xa_asm(Acc, mov_rr(0, 7), mov_ri(10, 64), label(Lbl)), 0, 0, 0),
+    A1 = case (Fin == 0) of
+        true -> A0;
+        false -> case (Fin == 2) of
+            true -> xa_pq_kbarrett(A0, 0, 2);
+            false -> xa_pq_dmont(xa_pq_v3(A0, 2, 40, 0, 0, 11, -1), 0, 2)
+        end
+    end,
+    A2 = xa_aead_yst(xa_pq_fix(A1, 0, 2), 0, 0, 0),
+    xa_asm(A2, add_ri(0, 32), sub_ri(10, 1), jcc("ne", Lbl)).
+
+%% ML-KEM inverse layer 128 fused with the scale: a' = mont(1441 (a + b)), b' = mont(1397 (b - a)), sign-extended.
+% local
+xa_pq_ntt_kem_last(Acc, Lbl) ->
+    A0 = xa_asm(xa_pq_bcast(xa_pq_bcast(Acc, 11, 1441), 10, 1397), mov_rr(0, 7), mov_ri(10, 32), label(Lbl)),
+    A1 = xa_pq_v3(
+        xa_pq_v3(xa_aead_yld(xa_aead_yld(A0, 0, 0, 0), 1, 0, 1024), 1, 254, 3, 0, 1, -1),
+        2,
+        64,
+        3,
+        3,
+        11,
+        -1
+    ),
+    A2 = xa_pq_v3(xa_pq_v3(xa_pq_kmont(A1, 3, 2), 1, 250, 4, 1, 0, -1), 2, 64, 4, 4, 10, -1),
+    A3 = xa_pq_fix(xa_pq_fix(xa_pq_kmont(A2, 4, 5), 3, 2), 4, 5),
+    A4 = xa_aead_yst(xa_aead_yst(A3, 0, 0, 3), 0, 1024, 4),
+    xa_asm(A4, add_ri(0, 32), sub_ri(10, 1), jcc("ne", Lbl)).
+
+%% Load the ML-DSA (dsa) or ML-KEM modulus constants into ymm12..15.
+% local
+xa_pq_ntt_consts(Acc, Dsa) ->
+    case al_truthy(Dsa) of
+        true -> xa_pq_bcast(xa_pq_bcast(xa_pq_bcast(Acc, 15, 8380417), 14, 58728449), 13, 4194304);
+        false ->
+            xa_pq_bcast(
+                xa_pq_bcast(xa_pq_bcast(xa_pq_bcast(Acc, 15, 3329), 14, 62209), 13, 33554432),
+                12,
+                20159
+            )
+    end.
+
+%% Forward large-step layers s..4 (steps halving), twiddles from r9 = rdx + 4 onwards.
+% local
+xa_pq_ntt_fwd_layers(Acc, Pfx, S, Bf) ->
+    case (S < 4) of
+        true -> Acc;
+        false -> xa_pq_ntt_fwd_layers(xa_pq_ntt_layer(Acc, (Pfx ++ al_str(S)), S, 4, nil, Bf), Pfx, al_div(S, 2), Bf)
+    end.
+
+%% Inverse large-step layers s..top (steps doubling), each starting at twiddle 256 / s - 1 and walking down; bf 3
+%% layers of step 8 and 32 add the Barrett reduction (bf 4).
+% local
+xa_pq_ntt_inv_layers(Acc, Pfx, S, Top, Neg, Bf) ->
+    case (S > Top) of
+        true -> Acc;
+        false ->
+            xa_pq_ntt_inv_layers(
+                xa_pq_ntt_layer(
+                    xa_asm(Acc, mov_rr(9, 2), add_ri(9, (4 * (al_div(256, S) - 1)))),
+                    (Pfx ++ al_str(S)),
+                    S,
+                    -4,
+                    Neg,
+                    case ((Bf == 3) andalso ((S == 8) orelse (S == 32))) of
+                        true -> 4;
+                        false -> Bf
+                    end
+                ),
+                Pfx,
+                (S * 2),
+                Top,
+                Neg,
+                Bf
+            )
+    end.
+
+%% The four transform programs of `rt_ntt_avx2` (labels .Lntt_m0 .. .Lntt_m3), each ending with a jump to the exit.
+% local
+xa_pq_ntt_modes(Acc) ->
+    M0 = xa_pq_ntt_final(
+        xa_pq_ntt_small(
+            xa_pq_ntt_small(
+                xa_pq_ntt_fwd_layers(
+                    xa_asm(xa_pq_ntt_consts(xa_asm(Acc, label(".Lntt_m0")), true), mov_rr(9, 2), add_ri(9, 4)),
+                    ".Lntt0_",
+                    128,
+                    0
+                ),
+                ".Lntt0_s2",
+                2,
+                0,
+                0
+            ),
+            ".Lntt0_s1",
+            1,
+            512,
+            0
+        ),
+        ".Lntt0_f",
+        0
+    ),
+    M1a = xa_pq_ntt_small(
+        xa_pq_ntt_small(
+            xa_pq_v3(
+                xa_pq_ntt_consts(xa_asm(M0, jmp(".Lntt_done"), label(".Lntt_m1")), true),
+                1,
+                239,
+                10,
+                10,
+                10,
+                -1
+            ),
+            ".Lntt1_s1",
+            1,
+            1024,
+            1
+        ),
+        ".Lntt1_s2",
+        2,
+        1536,
+        1
+    ),
+    M1 = xa_pq_ntt_final(
+        xa_pq_bcast(xa_pq_ntt_inv_layers(M1a, ".Lntt1_", 4, 128, true, 1), 11, 41978),
+        ".Lntt1_f",
+        1
+    ),
+    M2 = xa_pq_ntt_final(
+        xa_pq_ntt_small(
+            xa_pq_ntt_fwd_layers(
+                xa_asm(
+                    xa_pq_ntt_consts(xa_asm(M1, jmp(".Lntt_done"), label(".Lntt_m2")), nil),
+                    mov_rr(9, 2),
+                    add_ri(9, 4)
+                ),
+                ".Lntt2_",
+                128,
+                2
+            ),
+            ".Lntt2_s2",
+            2,
+            2048,
+            2
+        ),
+        ".Lntt2_f",
+        2
+    ),
+    M3 = xa_pq_ntt_inv_layers(
+        xa_pq_ntt_small(
+            xa_pq_ntt_consts(xa_asm(M2, jmp(".Lntt_done"), label(".Lntt_m3")), nil),
+            ".Lntt3_s2",
+            2,
+            2560,
+            3
+        ),
+        ".Lntt3_",
+        4,
+        64,
+        nil,
+        3
+    ),
+    xa_pq_ntt_kem_last(M3, ".Lntt3_last").
+
+%% Emit `vmovq xmm x, rax` (VEX.128.66.0F.W1 6E; x in 0..7).
+% local
+xa_pq_vmovq_rax(Acc, X) ->
+    xa_aead_emit_bytes(Acc, [196, 225, 249, 110, (192 + (8 * X))]).
+
+%% Range gate for mode label pfx: unless every lane x of the polynomial at rdi has -2^b <= x < 2^b, i.e. the logical
+%% (x + 2^b) >> (b + 1) is zero (OR-accumulated in ymm8, one branch on the aggregate), jump to .Lntt_skip.
+% local
+xa_pq_ntt_gate(Acc, Pfx, B) ->
+    A0 = xa_aead_vx(xa_pq_vmovq_rax(xa_asm(Acc, mov_ri(0, 1), shl_ri(0, B)), 1), 1, 1, 2, 0, 89, 9, 1, -1),
+    A1 = xa_asm(xa_pq_v3(A0, 1, 239, 8, 8, 8, -1), mov_rr(0, 7), mov_ri(10, 64), label((Pfx ++ "g"))),
+    A2 = xa_pq_v3(
+        xa_pq_vsh(xa_pq_v3(xa_aead_yld(A1, 0, 0, 0), 1, 212, 0, 0, 9, -1), 115, 2, 0, 0, (B + 1)),
+        1,
+        235,
+        8,
+        8,
+        0,
+        -1
+    ),
+    xa_asm(
+        xa_aead_vx(
+            xa_asm(A2, add_ri(0, 32), sub_ri(10, 1), jcc("ne", (Pfx ++ "g"))),
+            1,
+            1,
+            2,
+            0,
+            23,
+            8,
+            8,
+            -1
+        ),
+        jcc("ne", ".Lntt_skip")
+    ).
+
+%% Emit `rt_ntt_avx2`: dispatch on the mode in rsi, gate the input range, run the program, clear every ymm and
+%% return 1; an unknown mode or an out-of-range lane returns 0 with the polynomial untouched.
+% local
+xa_rt_ntt_avx2_onto(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        label("rt_ntt_avx2"),
+        cmp_ri(6, 0),
+        jcc("e", ".Lntt_g0"),
+        cmp_ri(6, 1),
+        jcc("e", ".Lntt_g1"),
+        cmp_ri(6, 2),
+        jcc("e", ".Lntt_g2"),
+        cmp_ri(6, 3),
+        jcc("e", ".Lntt_g3"),
+        xor_rr(0, 0),
+        ret()
+    ),
+    G0 = xa_asm(xa_pq_ntt_gate(xa_asm(A0, label(".Lntt_g0")), ".Lntt_g0", 30), jmp(".Lntt_m0")),
+    G1 = xa_asm(xa_pq_ntt_gate(xa_asm(G0, label(".Lntt_g1")), ".Lntt_g1", 29), jmp(".Lntt_m1")),
+    G2 = xa_asm(xa_pq_ntt_gate(xa_asm(G1, label(".Lntt_g2")), ".Lntt_g2", 15), jmp(".Lntt_m2")),
+    G3 = xa_asm(xa_pq_ntt_gate(xa_asm(G2, label(".Lntt_g3")), ".Lntt_g3", 13), jmp(".Lntt_m3")),
+    Sk = xa_asm(xa_aead_vzeroall(xa_asm(G3, label(".Lntt_skip"))), xor_rr(0, 0), ret()),
+    xa_asm(xa_aead_vzeroall(xa_asm(xa_pq_ntt_modes(Sk), label(".Lntt_done"))), mov_ri(0, 1), ret()).
+
+%% Range gate over the n vectors at base register base (rax and r10 scratch): OR-accumulate (x + 2^b) >> (b + 1)
+%% per qword into ymm8 (ymm9 = 2^b broadcast); the caller tests ymm8 once after every gated operand.
+% local
+xa_pq_gate_loop(Acc, Pfx, Base, N, B) ->
+    A1 = xa_asm(Acc, mov_rr(0, Base), mov_ri(10, N), label(Pfx)),
+    xa_asm(
+        xa_pq_v3(
+            xa_pq_vsh(xa_pq_v3(xa_aead_yld(A1, 0, 0, 0), 1, 212, 0, 0, 9, -1), 115, 2, 0, 0, (B + 1)),
+            1,
+            235,
+            8,
+            8,
+            0,
+            -1
+        ),
+        add_ri(0, 32),
+        sub_ri(10, 1),
+        jcc("ne", Pfx)
+    ).
+
+%% Set ymm9 = 2^b in every qword and clear the ymm8 accumulator.
+% local
+xa_pq_gate_init(Acc, B) ->
+    xa_pq_v3(
+        xa_aead_vx(xa_pq_vmovq_rax(xa_asm(Acc, mov_ri(0, 1), shl_ri(0, B)), 1), 1, 1, 2, 0, 89, 9, 1, -1),
+        1,
+        239,
+        8,
+        8,
+        8,
+        -1
+    ).
+
+%% ML-DSA pointwise products over 64 vectors: d = mont(a b), or reduce32(mont(a b) + d) when acc (ymm13..15 hold
+%% 2^22, q^-1 and q), each sign-extended into its qword.
+% local
+xa_pq_mul_dsa(Acc, Lbl, Accp) ->
+    A0 = xa_asm(Acc, mov_ri(10, 64), label(Lbl)),
+    A1 = xa_pq_dmont(xa_pq_v3(xa_aead_yld(xa_aead_yld(A0, 0, 6, 0), 1, 2, 0), 2, 40, 0, 0, 1, -1), 0, 2),
+    A2 = case al_truthy(Accp) of
+        true -> xa_pq_dred(xa_pq_v3(xa_aead_yld(A1, 1, 7, 0), 1, 254, 0, 0, 1, -1), 0, 2);
+        false -> A1
+    end,
+    A3 = xa_aead_yst(xa_pq_fix(A2, 0, 2), 7, 0, 0),
+    xa_asm(A3, add_ri(6, 32), add_ri(2, 32), add_ri(7, 32), sub_ri(10, 1), jcc("ne", Lbl)).
+
+%% One ML-KEM BaseCaseMultiply term for the vector at rsi + r11 and rdx + r11 (two coefficient pairs): ymm3 += a b
+%% (diagonal products) and ymm4 += a swap(b) (cross products), 64-bit lanes.
+% local
+xa_pq_kem_term(Acc) ->
+    A0 = xa_aead_yld(xa_aead_yld(Acc, 0, 0, 0), 1, 10, 0),
+    A1 = xa_pq_v3(xa_pq_v3(A0, 2, 40, 2, 0, 1, -1), 1, 212, 3, 3, 2, -1),
+    xa_pq_v3(
+        xa_pq_v3(xa_aead_vx(A1, 1, 1, 1, 0, 112, 1, 1, 78), 2, 40, 2, 0, 1, -1),
+        1,
+        212,
+        4,
+        4,
+        2,
+        -1
+    ).
+
+%% ML-KEM Montgomery reduction of the 64-bit sums in ymm r: low dword of r = (x - sext16(x q^-1) q) >> 16 (scratch t);
+%% the 16 low bits of the difference are zero, so a logical qword shift keeps the exact low dword.
+% local
+xa_pq_kmont64(Acc, R, T) ->
+    xa_pq_vsh(
+        xa_pq_v3(
+            xa_pq_v3(
+                xa_pq_vsh(xa_pq_vsh(xa_pq_v3(Acc, 2, 64, T, R, 14, -1), 114, 6, T, T, 16), 114, 4, T, T, 16),
+                2,
+                40,
+                T,
+                T,
+                15,
+                -1
+            ),
+            1,
+            251,
+            R,
+            R,
+            T,
+            -1
+        ),
+        115,
+        2,
+        R,
+        R,
+        16
+    ).
+
+%% ML-KEM BaseCaseMultiply over 64 vectors with k terms (rbx), a term stride r8 bytes, b term stride 2048 bytes and
+%% per-vector twiddles [z 0 -z 0] read (vpmovsxdq) from the table at r9: r0 = mont(S00 + mont(S11) z) in the even lanes
+%% and r1 = mont(S01) in the odd lanes.
+% local
+xa_pq_mul_kem(Acc, Lbl) ->
+    A0 = xa_asm(Acc, mov_ri(11, 64), label(Lbl), mov_rr(0, 6), mov_rr(10, 2), mov_rr(1, 3)),
+    A1 = xa_pq_v3(xa_pq_v3(A0, 1, 239, 3, 3, 3, -1), 1, 239, 4, 4, 4, -1),
+    A2 = xa_asm(
+        xa_pq_kem_term(xa_asm(A1, label((Lbl ++ "t")))),
+        add_rr(0, 8),
+        add_ri(10, 2048),
+        sub_ri(1, 1),
+        jcc("ne", (Lbl ++ "t"))
+    ),
+    A3 = xa_pq_v3(xa_aead_vx(A2, 1, 1, 1, 0, 112, 5, 4, 78), 1, 212, 4, 4, 5, -1),
+    A4 = xa_aead_vx(xa_pq_kmont64(xa_pq_v3(A3, 1, 235, 5, 3, 3, -1), 5, 2), 1, 1, 1, 0, 112, 5, 5, 78),
+    A5 = xa_pq_v3(
+        xa_pq_v3(xa_aead_vxm(A4, 1, 1, 2, 0, 37, 6, 9, 0, -1), 2, 40, 5, 5, 6, -1),
+        1,
+        212,
+        5,
+        5,
+        3,
+        -1
+    ),
+    A6 = xa_pq_kmont64(xa_pq_kmont64(A5, 5, 2), 4, 2),
+    A7 = xa_aead_yst(xa_pq_fix(xa_pq_v3(A6, 3, 2, 5, 5, 4, 204), 5, 2), 7, 0, 5),
+    xa_asm(
+        A7,
+        add_ri(6, 32),
+        add_ri(2, 32),
+        add_ri(7, 32),
+        add_ri(9, 16),
+        sub_ri(11, 1),
+        jcc("ne", Lbl)
+    ).
+
+%% ML-KEM range gate over the k a terms (stride r8 from rsi) and the k b terms (2048-byte stride from rdx), k in rbx;
+%% rax, rcx, r10 and r11 are scratch.
+% local
+xa_pq_kem_gate(Acc) ->
+    A1 = xa_asm(Acc, mov_rr(1, 6), mov_rr(11, 3), label(".Lpm_kga2")),
+    A2 = xa_asm(
+        xa_pq_gate_loop(A1, ".Lpm_kga", 1, 64, 15),
+        add_rr(1, 8),
+        sub_ri(11, 1),
+        jcc("ne", ".Lpm_kga2"),
+        mov_rr(1, 2),
+        mov_rr(11, 3),
+        label(".Lpm_kgb2")
+    ),
+    xa_asm(
+        xa_pq_gate_loop(A2, ".Lpm_kgb", 1, 64, 15),
+        add_ri(1, 2048),
+        sub_ri(11, 1),
+        jcc("ne", ".Lpm_kgb2")
+    ).
+
+%% Emit `rt_pqmul_avx2(rdi = d lanes, rsi = a lanes, rdx = b lanes, rcx = mode | k << 2, r8 = a term stride in bytes,
+%% r9 = ML-KEM pair twiddle table) -> rax`: 1 after the product (the `i64-vec-pqmul` modes 0..2), or 0 with d untouched
+%% when an operand lane is outside the exact range (|x| < 2^29 for ML-DSA a, b and, when accumulating, d; |x| < 2^15 for
+%% every ML-KEM term); every ymm is cleared and rbx restored before return.
+% local
+xa_rt_pqmul_avx2_onto(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        label("rt_pqmul_avx2"),
+        push(3),
+        mov_rr(3, 1),
+        shr_ri(3, 2),
+        cmp_ri(1, 2),
+        jcc("ae", ".Lpm_kem")
+    ),
+    G0 = xa_pq_gate_loop(
+        xa_pq_gate_loop(xa_pq_gate_init(A0, 29), ".Lpm_ga", 6, 64, 29),
+        ".Lpm_gb",
+        2,
+        64,
+        29
+    ),
+    G1 = xa_asm(G0, cmp_ri(1, 0), jcc("e", ".Lpm_gd")),
+    G2 = xa_asm(xa_pq_gate_loop(G1, ".Lpm_gc", 7, 64, 29), label(".Lpm_gd")),
+    G3 = xa_asm(xa_aead_vx(G2, 1, 1, 2, 0, 23, 8, 8, -1), jcc("ne", ".Lpm_skip")),
+    D0 = xa_pq_bcast(xa_pq_bcast(xa_pq_bcast(G3, 15, 8380417), 14, 58728449), 13, 4194304),
+    D1 = xa_asm(D0, cmp_ri(1, 0), jcc("ne", ".Lpm_dacc")),
+    D2 = xa_asm(xa_pq_mul_dsa(D1, ".Lpm_d0", nil), jmp(".Lpm_done"), label(".Lpm_dacc")),
+    D3 = xa_asm(xa_pq_mul_dsa(D2, ".Lpm_d1", true), jmp(".Lpm_done"), label(".Lpm_kem")),
+    K1 = xa_pq_kem_gate(xa_pq_gate_init(D3, 15)),
+    K2 = xa_asm(xa_aead_vx(K1, 1, 1, 2, 0, 23, 8, 8, -1), jcc("ne", ".Lpm_skip")),
+    K3 = xa_pq_mul_kem(xa_pq_bcast(xa_pq_bcast(K2, 15, 3329), 14, 62209), ".Lpm_k"),
+    Sk = xa_asm(
+        xa_aead_vzeroall(xa_asm(K3, jmp(".Lpm_done"), label(".Lpm_skip"))),
+        pop(3),
+        xor_rr(0, 0),
+        ret()
+    ),
+    xa_asm(xa_aead_vzeroall(xa_asm(Sk, label(".Lpm_done"))), pop(3), mov_ri(0, 1), ret()).
+
+%% Emit an environment + CPUID capability probe at label lbl (local labels prefixed pfx): returns 1 (portable) when
+%% the 16-byte variable name with the four little-endian words envw is set to exactly "1", fail-val when AVX state
+%% (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, otherwise ok-val.
+% local
+xa_rt_env_cpuid_probe_onto(Acc, Lbl, Pfx, Envw, EbxMask, FailVal, OkVal) ->
+    xa_asm(
+        Acc,
+        label(Lbl),
+        mov_rrip(8, "rt_cli_envp"),
+        cmp_ri(8, 0),
+        jcc("e", (Pfx ++ "cpuid")),
+        sub_ri(4, 24),
+        mov_ri(0, al_nth(0, Envw)),
+        mov_mr32(4, 0, 0),
+        mov_ri(0, al_nth(1, Envw)),
+        mov_mr32(4, 4, 0),
+        mov_ri(0, al_nth(2, Envw)),
+        mov_mr32(4, 8, 0),
+        mov_ri(0, al_nth(3, Envw)),
+        mov_mr32(4, 12, 0),
+        label((Pfx ++ "env_lp")),
+        mov_rm(9, 8, 0),
+        cmp_ri(9, 0),
+        jcc("e", (Pfx ++ "env_none")),
+        add_ri(8, 8),
+        mov_rr(10, 4),
+        mov_ri(11, 16),
+        label((Pfx ++ "env_cmp")),
+        cmp_ri(11, 0),
+        jcc("e", (Pfx ++ "env_hit")),
+        movzx_rm8(0, 9, 0),
+        movzx_rm8(2, 10, 0),
+        cmp_rr(0, 2),
+        jcc("ne", (Pfx ++ "env_lp")),
+        add_ri(9, 1),
+        add_ri(10, 1),
+        sub_ri(11, 1),
+        jmp((Pfx ++ "env_cmp")),
+        label((Pfx ++ "env_hit")),
+        movzx_rm8(0, 9, 0),
+        cmp_ri(0, 49),
+        jcc("ne", (Pfx ++ "env_lp")),
+        movzx_rm8(0, 9, 1),
+        cmp_ri(0, 0),
+        jcc("ne", (Pfx ++ "env_lp")),
+        add_ri(4, 24),
+        mov_ri(0, 1),
+        ret(),
+        label((Pfx ++ "env_none")),
+        add_ri(4, 24),
+        label((Pfx ++ "cpuid")),
+        push(3),
+        mov_ri(8, FailVal),
+        mov_ri(0, 1),
+        xor_rr(1, 1),
+        cpuid(),
+        and_ri(1, 402653184),
+        cmp_ri(1, 402653184),
+        jcc("ne", (Pfx ++ "done")),
+        xor_rr(1, 1),
+        xgetbv(),
+        and_ri(0, 6),
+        cmp_ri(0, 6),
+        jcc("ne", (Pfx ++ "done")),
+        xor_rr(0, 0),
+        xor_rr(1, 1),
+        cpuid(),
+        cmp_ri(0, 7),
+        jcc("b", (Pfx ++ "done")),
+        mov_ri(0, 7),
+        xor_rr(1, 1),
+        cpuid(),
+        and_ri(3, EbxMask),
+        cmp_ri(3, EbxMask),
+        jcc("ne", (Pfx ++ "done")),
+        mov_ri(8, OkVal),
+        label((Pfx ++ "done")),
+        pop(3),
+        mov_rr(0, 8),
+        ret()
+    ).
+
+%% Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when the environment has `ALIEN_NO_HW_PQC=1`,
+%% else bit 2 (scalar Keccak leaf) plus bit 1 when AVX2 (CPUID.7.0:EBX bit 5) is usable: 7 or 5.
+% local
+xa_rt_pqc_probe_onto(Acc) ->
+    xa_rt_env_cpuid_probe_onto(
+        Acc,
+        "rt_pqc_hw_probe",
+        ".Lpqp_",
+        [1162431553, 1330536270, 1599555679, 1027821904],
+        32,
+        5,
+        7
+    ).
+
 %% True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
 xa_rt_aead_needed_p(RtNames) ->
     ((not al_null(xa_sb_has_p("rt_b_bytes_aes128_ecb_block", RtNames))) orelse
@@ -2333,7 +3388,8 @@ xa_rt_aead_needed_p(RtNames) ->
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_sha512", RtNames))) orelse
-        (not al_null(xa_sb_has_p("rt_b_bytes_sha384", RtNames)))).
+        (not al_null(xa_sb_has_p("rt_b_bytes_sha384", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_w1d_pqc_hw_flags", RtNames)))).
 
 %% Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 xa_rt_aead_x64_ir() ->
@@ -2345,7 +3401,12 @@ xa_rt_aead_x64_ir() ->
     _Th5 = xa_rt_aead_gcm256_onto(_Th4),
     _Th6 = xa_rt_aead_chacha20_onto(_Th5),
     _Th7 = xa_rt_sha512_probe_onto(_Th6),
-    xa_rt_sha512_blocks_onto(_Th7)
+    _Th8 = xa_rt_sha512_blocks_onto(_Th7),
+    _Th9 = xa_rt_pqc_probe_onto(_Th8),
+    _Th10 = xa_rt_keccak1x_onto(_Th9),
+    _Th11 = xa_rt_keccak4x_onto(_Th10),
+    _Th12 = xa_rt_ntt_avx2_onto(_Th11),
+    xa_rt_pqmul_avx2_onto(_Th12)
 end).
 
 %% Alien semantics helpers
@@ -2391,6 +3452,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_null(nil) -> true;
 al_null([]) -> true;

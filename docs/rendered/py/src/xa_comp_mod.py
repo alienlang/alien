@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 194 fns, 0 structs | 15 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1268,6 +1268,33 @@ def xa_export_names_for(mod):
     else:
         return xa_tgx_drop_names(names, xa_tgx_union(tgx, None), None)
 
+# True when exported function `nm` declares a unique (`!`) parameter in the module's uniqueness table `utbl`.
+def xa_export_uniq_p(nm, utbl):
+    uhit = xa_uq_utbl_get(nm, utbl)
+    return (
+        (xa_uq_any_nonnull_p(head(tail(uhit))) if (not (tail(uhit) is None)) else None)
+        if (not (uhit is None))
+        else None
+    )
+
+# Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
+# internals (for example `exp.crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
+# host-resolvable export table leaves them out instead of rejecting the whole program.
+def xa_host_export_filter(names, utbl, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        nm = head(names)
+        if ((xa_mod_last_slash(nm, 0, -1) >= 0) and al_truthy(xa_export_uniq_p(nm, utbl))):
+            return xa_host_export_filter(tail(names), utbl, acc)
+        else:
+            return xa_host_export_filter(tail(names), utbl, cons(nm, acc))
+
+# Names a host (`xa_exports_table`, JIT and sandbox calls by name) may resolve: xa-export-names-for without the
+# unique-parameter functions of imported modules.
+def xa_host_export_names_for(mod):
+    return xa_host_export_filter(xa_export_names_for(mod), xa_cmod_utbl(mod), None)
+
 # Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
 def xa_jit_export_uniq_loop(names, utbl):
     if (names is None):
@@ -1284,9 +1311,10 @@ def xa_jit_export_uniq_loop(names, utbl):
 # JIT / sandbox units are entered by NAME (xa-jit-call, xa-jit-sandbox*), which bypasses the first-class-use
 # check of the uniqueness checker. Entry functions receive host-owned (shared) arguments, so FBIP in-place
 # updates on a "!" entry parameter would write into host objects. The resolvable names are exactly
-# xa-export-names-for (the (export ...) set, else every non-def- function), so reject unique params there.
+# xa-host-export-names-for (the (export ...) set, else every non-def- function, minus imported-module functions with
+# unique params, which the host cannot resolve), so reject unique params on the remaining names.
 def xa_check_jit_export_uniq(mod):
-    _ok = xa_jit_export_uniq_loop(xa_export_names_for(mod), xa_cmod_utbl(mod))
+    _ok = xa_jit_export_uniq_loop(xa_host_export_names_for(mod), xa_cmod_utbl(mod))
     return mod
 
 # Emit `(name-ptr, closure-ptr, arity)` triples for `xa_exports_table` without a trailing terminator.
@@ -1507,7 +1535,7 @@ def xa_build_user_data_opts(mod, pool_p, btbl_p):
     )
     d9 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod), mod, d8b)
     d10 = xa_asm(d9, label("xa_exports_table"))
-    d11 = xa_emit_data_exports_body(xa_export_names_for(mod), mod, d10)
+    d11 = xa_emit_data_exports_body(xa_host_export_names_for(mod), mod, d10)
     d12 = (xa_emit_data_btbl(mod, d11) if al_truthy(btbl_p) else d11)
     __th_1 = d12
     __th_2 = xa_emit_exports_term_onto(__th_1)

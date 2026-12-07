@@ -1829,7 +1829,10 @@ xa_builtin_info_i(Name) ->
                                                     true -> [4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"];
                                                     false -> case (Name =:= "i64-vec-ntt") of
                                                         true -> [4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"];
-                                                        false -> xa_builtin_info_i32(Name)
+                                                        false -> case (Name =:= "i64-vec-pqmul") of
+                                                            true -> [4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"];
+                                                            false -> xa_builtin_info_i32(Name)
+                                                        end
                                                     end
                                                 end
                                             end
@@ -4301,7 +4304,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                             ((Argc =:= 2) andalso (Hname =:= "ffi-read-i64-vec")) orelse
                                             ((Argc =:= 3) andalso
                                                 al_truthy(xa_str_in(Hname, ["i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"]))) orelse
-                                            ((Argc =:= 4) andalso al_truthy(xa_str_in(Hname, ["i32-vec-hist", "i64-vec-ntt"])))) of
+                                            ((Argc =:= 4) andalso
+                                                al_truthy(xa_str_in(Hname, ["i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul"])))) of
                                             true -> "i64-vec";
                                             false -> case (((Argc =:= 1) andalso (Hname =:= "i32-vec-from-list")) orelse
                                                 ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["i32-vec-make", "i32-vec-add"]))) orelse

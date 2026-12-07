@@ -470,8 +470,10 @@
     ((or (equal name "rt_b_put") (equal name "rt_fbip_i64_vec_set") (equal name "rt_b_i64_vec_set")) "vset")
     ((equal name "rt_b_i64_vec_make") "vmake")
     ((or (equal name "rt_b_i64_vec_ntt") (equal name "rt_fbip_i64_vec_ntt")) "vntt")
+    ((or (equal name "rt_b_i64_vec_pqmul") (equal name "rt_fbip_i64_vec_pqmul")) "vpqmul")
     ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_keccak_absorb")
-         (equal name "rt_b_bytes_keccak_sponge") (equal name "rt_b_bytes_sha512") (equal name "rt_b_bytes_sha384")) "keccak")
+         (equal name "rt_b_bytes_keccak_sponge") (equal name "rt_b_bytes_sha512") (equal name "rt_b_bytes_sha384")
+         (equal name "rt_b_bytes_keccak_f1600_4x") (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
          (equal name "rt_fbip_strbuf_push_byte")) "sbpush")
@@ -525,6 +527,7 @@
               (c2 (xct-need-fixnum c1 a2 name where)))
          (values (xct-rg-write-loop c2 (xct-base-ids a0) 16 (xct-store-taint c2 a2) (xct-fixnum-p a2)) a0)))
       ((equal kind "vntt") (xct-rt-ntt c name args site where))
+      ((equal kind "vpqmul") (xct-rt-pqmul c name args site where))
       ((equal kind "keccak") (xct-rt-keccak c name args site where))
       ((equal kind "vmake")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "allocation length passed to " name) where) a1 name where)))
@@ -560,14 +563,36 @@
             (values (xct-rg-write-loop c3 (xct-base-ids a0) 16 s fx) a0)
             (values (xct-rg-put c3 site nil s fx "i64vec") (xct-ptr-av site "i64vec"))))))))
 
-;; CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+;; CT summary of `i64-vec-pqmul` (`rt_b_` copy, `rt_fbip_` in place): the three vector pointers and the spec (mode,
+;; term count and polynomial indices) must be public, as must the three vector lengths; the product reads every lane of
+;; the addressed operand polynomials with data-independent control flow, so the content taint of the destination and
+;; both operands joins into the result, whose untouched lanes keep the destination's fixnum-range status.
+(def xct-rt-pqmul ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0))
+         (a1 (xct-arg args 1))
+         (a2 (xct-arg args 2))
+         (c1 (xct-need-pub (xct-need-pub c a0 (cat "object pointer passed to " name) where) a1
+                           (cat "operand pointer passed to " name) where))
+         (c2 (xct-need-pub (xct-need-pub c1 a2 (cat "operand pointer passed to " name) where) (xct-arg args 3)
+                           (cat "spec passed to " name) where)))
+    (bind (ms mfx) (xct-rg-read-loop c2 (append (xct-base-ids a0) (append (xct-base-ids a1) (xct-base-ids a2))) 8 nil t)
+      (bind (s fx) (xct-rg-read-loop c2 (xct-base-ids a0) 16 nil t)
+        (bind (so ofx) (xct-rg-read-loop c2 (append (xct-base-ids a1) (xct-base-ids a2)) 16 nil t)
+          (let ((c3 (if ms (xct-viol c2 (cat where ": secret vector length passed to " name)) c2))
+                (taint (or s so)))
+            (if (equal name "rt_fbip_i64_vec_pqmul")
+              (values (xct-rg-write-loop c3 (xct-base-ids a0) 16 taint fx) a0)
+              (values (xct-rg-put c3 site nil taint fx "i64vec") (xct-ptr-av site "i64vec")))))))))
+
+;; CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
+;; and `bytes-keccak-xof4x`) and the SHA-2 builtins
 ;; (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
 ;; (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
 ;; independent control flow, so the message content taint joins into the content of the fresh result.
 (def xct-rt-keccak ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((a0 (xct-arg args 0))
          (na (cond ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_sha512")
-                        (equal name "rt_b_bytes_sha384")) 1)
+                        (equal name "rt_b_bytes_sha384") (equal name "rt_b_bytes_keccak_f1600_4x")) 1)
                    ((equal name "rt_b_bytes_keccak_absorb") 3)
                    (t 4)))
          (c1 (xct-need-pub c a0 (cat "string pointer passed to " name) where))
