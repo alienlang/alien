@@ -339,7 +339,11 @@
                      "Run `./scripts/foo.aln` and `./bootstrap/stage0_vm.c`.\n"
                      "See `src_rendered/py/a.py` and `verify/acr/A.lean`.\n"
                      "Old: `lib/exp/mobile/a.aln`, `bench/mobile/b.json`, `tests/mobile/c.aln`.\n"
-                     "More: `examples/mobile/d.aln`, `ext/mobile/e.c`, `exp-mobile.md`.\n")))
+                     "More: `examples/mobile/d.aln`, `ext/mobile/e.c`, `exp-mobile.md`.\n"
+                     "Flat: `lib/exp/db/store.aln` and `./lib/exp/dw/a.aln`.\n"
+                     "Both: `lib/exp/mobile/a.aln` and `lib/exp/ml/b.aln`.\n"
+                     "lib/exp/web/c.aln\n"
+                     "Safe: `mylib/exp/ok.aln`, `my-lib/exp/ok.aln`, `vendor/lib/exp/ok.aln`, `https://example.com/lib/exp/ok`.\n")))
          (r-sp (r13-exec (list runner script "--root" repo "--check")))
          (sp-err (nth 2 r-sp))
          (_7 (r13-assert (and (fx= (nth 0 r-sp) 1)
@@ -348,12 +352,18 @@
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:4: pre-migration path 'src_rendered/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:4: pre-migration path 'verify/acr/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'lib/exp/mobile/'")
+                              (not (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-flattening path 'lib/exp/'"))
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'bench/mobile/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'tests/mobile/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:6: pre-rename path 'examples/mobile/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:6: pre-rename path 'ext/mobile/'")
-                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:6: pre-rename path 'EXP-MOBILE.md'"))
-               "sync-doc-hygiene catches all 10 stale pre-migration and pre-rename paths"
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:6: pre-rename path 'EXP-MOBILE.md'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:7: pre-flattening path 'lib/exp/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:8: pre-rename path 'lib/exp/mobile/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:8: pre-flattening path 'lib/exp/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:9: pre-flattening path 'lib/exp/'")
+                              (not (r13-contains sp-err "[STALE-PATH] docs/orphan.md:10:")))
+               "sync-doc-hygiene catches all 11 stale pre-migration, pre-rename and pre-flattening paths"
                (cat (nth 1 r-sp) sp-err)))
          (_wc (write-file (cat repo "/docs/orphan.md")
                 "# Orphan\n\nClean: `next/mobile/app.ts` and `context/mobile/view.ts` stay allowed.\n"))
