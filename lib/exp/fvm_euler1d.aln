@@ -2,7 +2,7 @@
 
 (module exp.fvm_euler1d
   (export FvmEvolution1 fvmevolution1-cells fvmevolution1-time fvmevolution1-steps
-          fvm-euler1d-init fvm-euler1d-run fvm-tvd-slope)
+          fvm-euler1d-init fvm-euler1d-run fvm-tvd-slope fvm-positivity-theta)
   (import result :as r)
   (import exp.fvm_riemann :as f)
 
@@ -250,20 +250,107 @@
                      (let ((fa (f64-vec-ref s2 16)) (fb (f64-vec-ref s2 17)) (fe (f64-vec-ref s2 19)))
                        (sweep base q s2 o n (fx+ c 1) last g bc method dt w fa fb fe)))))))))
 
+  ;; Load a boundary-mapped conserved cell average; a reflected ghost flips its normal momentum.
+  (def- cell ((q f64-vec) (n i64) (i i64) (bc sym)) -> (values f64 f64 f64)
+    (bind (j flip) (ghost-index i n bc)
+      (let* ((k (fx* 3 j)) (m (f64-vec-ref q (fx+ k 1))))
+        (values (f64-vec-ref q k) (if flip (f64* -1.0 m) m) (f64-vec-ref q (fx+ k 2))))))
+
+  ;; Physical flux of a decoded conserved cell average.
+  (def- flux3 ((m f64) (e f64) (u f64) (p f64)) -> (values f64 f64 f64)
+    (values m (f64+ (f64* m u) p) (f64* u (f64+ e p))))
+
+  ;; First-order Rusanov flux of two cell averages: its half-cell updates stay admissible while 2 dt alpha <= 1.
+  (def- rusanov ((dl f64) (ml f64) (el f64) (dr f64) (mr f64) (er f64) (g f64)) -> (values bool f64 f64 f64)
+    (if (not (and (admissible-m dl ml el g) (admissible-m dr mr er g))) (values nil 0.0 0.0 0.0)
+      (let* ((ul (f64/ ml dl)) (pl (pressure-m ul ml el g)) (ur (f64/ mr dr)) (pr (pressure-m ur mr er g))
+             (a (max-m (f64+ (abs-m ul) (f64sqrt (f64* g (f64/ pl dl)))) (f64+ (abs-m ur) (f64sqrt (f64* g (f64/ pr dr)))))))
+        (bind (l1 l2 l3) (flux3 ml el ul pl)
+          (bind (r1 r2 r3) (flux3 mr er ur pr)
+            (values t (f64* 0.5 (f64- (f64+ l1 r1) (f64* a (f64- dr dl))))
+                    (f64* 0.5 (f64- (f64+ l2 r2) (f64* a (f64- mr ml))))
+                    (f64* 0.5 (f64- (f64+ l3 r3) (f64* a (f64- er el))))))))))
+
+  ;; Pressure of a conserved triple with positive density, in the operation order of the decode.
+  (def- pressure ((d f64) (m f64) (e f64) (g f64)) -> f64 (pressure-m (f64/ m d) m e g))
+
+  ;; A half-cell state is admissible when finite and above the input floors of density and pressure.
+  (def- floor? ((d f64) (m f64) (e f64) (g f64)) -> bool
+    (and (finite-m d) (finite-m m) (finite-m e) (ge-m d 1e-101) (ge-m (pressure d m e g) 1e-101)))
+
+  ;; Largest weight toward high-order flux h keeping the half-cell state U + s F admissible (Hu, Adams and Shu).
+  ;; Density is linear in the weight; concavity of pressure makes the secant step toward the low-order state safe.
+  ;; Targets are 1e-13 of the low-order value (at least 1e-101): an absolute 1e-101 is lost in O(1) rounding.
+  (def- theta ((d f64) (m f64) (e f64) (s f64) (fd f64) (fm f64) (fe f64) (hd f64) (hm f64) (he f64) (g f64)) -> f64
+    (let* ((ad (f64+ d (f64* s fd))) (am (f64+ m (f64* s fm))) (ae (f64+ e (f64* s fe)))
+           (bd (f64+ d (f64* s hd))) (bm (f64+ m (f64* s hm))) (be (f64+ e (f64* s he))))
+      (cond ((floor? bd bm be g) 1.0)
+            ((not (and (floor? ad am ae g) (finite-m bd) (finite-m bm) (finite-m be))) 0.0)
+            (t (let* ((ed (max-m 1e-101 (f64* 1e-13 ad)))
+                      (td (if (ge-m bd ed) 1.0 (max-m (f64/ (f64- ad ed) (f64- ad bd)) 0.0)))
+                      (dc (f64+ ad (f64* td (f64- bd ad)))))
+                 (if (not (ge-m dc 1e-101)) 0.0
+                   (let* ((pc (pressure dc (f64+ am (f64* td (f64- bm am))) (f64+ ae (f64* td (f64- be ae))) g))
+                          (pa (pressure ad am ae g)) (ep (max-m 1e-101 (f64* 1e-13 pa))))
+                     (if (ge-m pc ep) td (max-m (f64* td (f64/ (f64- pa ep) (f64- pa pc))) 0.0)))))))))
+
+  ;; Exported for unit tests: the Hu-Adams-Shu weight in [0, 1] of one half-cell state.
+  (def fvm-positivity-theta ((d f64) (m f64) (e f64) (s f64) (fd f64) (fm f64) (fe f64) (hd f64) (hm f64) (he f64)
+                             (g f64)) -> f64
+    (theta d m e s fd fm fe hd hm he g))
+
+  ;; Blend the flux of face i toward Rusanov only as far as both neighboring half-cell updates require; a rejected
+  ;; high-order face (accepted false) takes the Rusanov flux.
+  (def- limit ((q f64-vec) (n i64) (i i64) (g f64) (bc sym) (dt f64) (accepted bool) (a f64) (b f64) (c f64))
+      -> (values bool f64 f64 f64)
+    (bind (dl ml el) (cell q n (fx- i 1) bc)
+      (bind (dr mr er) (cell q n i bc)
+        (bind (good fd fm fe) (rusanov dl ml el dr mr er g)
+          (cond ((not good) (values nil 0.0 0.0 0.0))
+                ((not accepted) (values t fd fm fe))
+                (t (let* ((s (f64* 2.0 dt))
+                          (k (min-m (theta dl ml el (f64- 0.0 s) fd fm fe a b c g) (theta dr mr er s fd fm fe a b c g))))
+                     (if (f64= k 1.0) (values t a b c)
+                       (values t (f64+ fd (f64* k (f64- a fd))) (f64+ fm (f64* k (f64- b fm)))
+                               (f64+ fe (f64* k (f64- c fe))))))))))))
+
+  ;; Last-resort twin of sweep: the same traces and face fluxes, but each face flux passes through limit before
+  ;; its two cells share it. A separate loop keeps the unlimited sweep unchanged.
+  (def- sweep-safe ((base f64-vec) (q f64-vec) (sc !f64-vec) (out !f64-vec) (n i64) (c i64) (last i64) (g f64) (bc sym)
+                    (method sym) (dt f64) (w f64) (a f64) (b f64) (e f64)) -> !f64-vec
+    (if (fx> c last)
+      (if (fx< last n)
+        (checked (commit base q out (fx- n 1) dt w a b e (f64-vec-ref sc 21) (f64-vec-ref sc 22) (f64-vec-ref sc 23))
+          (fx- n 1) g)
+        out)
+      (let* (((s1 !f64-vec) (cell-traces sc q n c g bc method dt))
+             ((s2 !f64-vec) (f/fvm-normal-flux-faces s1 (fx* 8 (fxand c 1)) 1 16 g)))
+        (bind (usable fa fb fe) (limit q n c g bc dt (f64= (f64-vec-ref s2 20) 1.0) (f64-vec-ref s2 16)
+                                  (f64-vec-ref s2 17) (f64-vec-ref s2 19))
+          (cond ((not usable) (f64-vec-make 0 0.0))
+                ((fx= c 0)
+                 (let* (((t1 !f64-vec) (f64-vec-set s2 21 fa)) ((t2 !f64-vec) (f64-vec-set t1 22 fb))
+                        ((t3 !f64-vec) (f64-vec-set t2 23 fe)))
+                   (sweep-safe base q t3 out n 1 last g bc method dt w fa fb fe)))
+                (t (let (((o !f64-vec) (checked (commit base q out (fx- c 1) dt w a b e fa fb fe) (fx- c 1) g)))
+                     (if (fx= (len o) 0) o (sweep-safe base q s2 o n (fx+ c 1) last g bc method dt w fa fb fe)))))))))
+
   ;; Advance one conservative stage into one fresh contiguous allocation (empty on failure). The +1 trace of the
-  ;; boundary-mapped cell -1 seeds the left state of face 0.
-  (def- stage ((base f64-vec) (q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64) (w f64)) -> !f64-vec
-    (sweep base q (cell-traces (stage-scratch) q n -1 g bc method dt) (f64-vec-make (len q) 0.0) n 0
-      (if (eq bc 'periodic) (fx- n 1) n) g bc method dt w 0.0 0.0 0.0))
+  ;; boundary-mapped cell -1 seeds the left state of face 0. Only the fallback pass (safe) limits face fluxes.
+  (def- stage ((base f64-vec) (q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64) (w f64) (safe bool))
+      -> !f64-vec
+    (let (((sc !f64-vec) (cell-traces (stage-scratch) q n -1 g bc method dt)) (last (if (eq bc 'periodic) (fx- n 1) n)))
+      (if safe (sweep-safe base q sc (f64-vec-make (len q) 0.0) n 0 last g bc method dt w 0.0 0.0 0.0)
+        (sweep base q sc (f64-vec-make (len q) 0.0) n 0 last g bc method dt w 0.0 0.0 0.0))))
 
   ;; SSP-RK3 applies WENO at every stage; the TVD path instead uses the Hancock predictor.
-  (def- step ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64)) -> (r/Result f64-vec str)
-    (let ((a (stage q q n g bc method dt 1.0)))
+  (def- step ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64) (safe bool)) -> (r/Result f64-vec str)
+    (let ((a (stage q q n g bc method dt 1.0 safe)))
       (cond ((fx= (len a) 0) (r/Err "fvm1: stage lost positivity or representable flux"))
             ((not (eq method 'weno5)) (r/Ok a))
-            (t (let ((b (stage q a n g bc method dt 0.25)))
+            (t (let ((b (stage q a n g bc method dt 0.25 safe)))
                  (if (fx= (len b) 0) (r/Err "fvm1: stage lost positivity or representable flux")
-                   (let ((c (stage q b n g bc method dt 0.6666666666666666)))
+                   (let ((c (stage q b n g bc method dt 0.6666666666666666 safe)))
                      (if (fx= (len c) 0) (r/Err "fvm1: stage lost positivity or representable flux") (r/Ok c)))))))))
 
   ;; Scan all cells for an admissible state and the maximum characteristic speed.
@@ -276,12 +363,21 @@
           -1.0))))
 
   ;; A rejected stage is never committed. Retry with a globally smaller conservative timestep.
-  (def- retry ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64) (dx f64) (left i64))
+  (def- retry ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64) (dx f64) (left i64) (safe bool))
       -> (values (r/Result f64-vec str) f64)
     (if (or (fx= left 0) (not (f64> dt 0.0))) (values (r/Err "fvm1: positivity retries exhausted") 0.0)
-      (match (step q n g bc method (f64/ dt dx))
+      (match (step q n g bc method (f64/ dt dx) safe)
         ((r/Ok a) (values (r/Ok a) dt))
-        ((r/Err _) (retry q n g bc method (f64* 0.5 dt) dx (fx- left 1))))))
+        ((r/Err _) (retry q n g bc method (f64* 0.5 dt) dx (fx- left 1) safe)))))
+
+  ;; Unlimited retries keep every admissible trajectory unchanged; positivity limiting is the last resort,
+  ;; because halving dt cannot rescue an unlimited WENO update once a cell's pressure approaches zero.
+  (def- advance ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dt f64) (dx f64))
+      -> (values (r/Result f64-vec str) f64)
+    (bind (out used) (retry q n g bc method dt dx 17 nil)
+      (match out
+        ((r/Ok _) (values out used))
+        ((r/Err _) (retry q n g bc method dt dx 17 t)))))
 
   ;; Recompute the CFL restriction after every accepted step, never incrementing time on failure.
   (def- march ((q f64-vec) (n i64) (g f64) (bc sym) (method sym) (dx f64) (cfl f64)
@@ -290,7 +386,7 @@
       (cond ((not (f64> speed 0.0)) (r/Err "fvm1: invalid conserved state"))
         ((or (fx= i max-steps) (ge-m time end)) (r/Ok (make-fvmevolution1 q time i)))
         (t (let* ((remain (f64- end time)) (dt (min-m remain (f64* dx (f64/ cfl speed)))))
-             (bind (out used) (retry q n g bc method dt dx 17)
+             (bind (out used) (advance q n g bc method dt dx)
                (match out
                  ((r/Err e) (r/Err e))
                  ((r/Ok a) (let ((next (if (f64= used remain) end (f64+ time used))))
