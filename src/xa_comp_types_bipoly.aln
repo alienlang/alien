@@ -2131,6 +2131,7 @@
           (if (or (null declt) (equal st "__err__"))
             (xa-gtyp-bind-mvlet-slots (cdr vars) rts (xa-gtyp-env-put nm declt env) state dyn)
             (let* ((_bc (xa-gtrec-chk-binder-cast st declt (car dyn) "bind binder"))
+                   (_nt (xa-nt-gchk-refined st declt state dyn))
                    (ur (xa-gtyp-unify-one st declt dyn)))
               (if (car ur)
                 (let ((dyn1 (cdr ur)))
@@ -2161,6 +2162,7 @@
                (_v (xa-gtyp-validate-binder-type rawt state))
                (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil))
                (_rc (if (equal prod "__err__") t (xa-gtrec-chk-binder-cast nil declt (car dyn) "bind binder")))
+               (_nt (if (equal prod "__err__") t (xa-nt-gchk-refined nil declt state dyn)))
                (_c (if (and (not (equal prod "__err__")) (xa-gtyp-eff-cast-bad-p declt (car dyn)))
                      (error
                        (cat "Type error in "
