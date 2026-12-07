@@ -12,13 +12,21 @@
     ShutdownOutcome ShutdownGraceful ShutdownDeadlineExpired
     mvc-validate-drain-grace mvc-validate-shutdown-trigger
     mvc-validate-unified-origin-port mvc-strip-peer-port
-    mvc-peer-is-loopback-p mvc-origin-is-loopback-http-p
+    mvc-peer-is-loopback-p mvc-origin-is-loopback-http-p mvc-origin-https-p mvc-session-cookie-name-for-origin
     mvc-has-forwarding-headers-p)
 
   (import result :as res)
   (import exp.cidr :as cidr)
   (import exp.webauth :as wa)
   (import exp.web.types :as wt)
+
+  ;; Match the MVC runtime's TLS decision for the effective origin.
+  (def mvc-origin-https-p ((origin str)) -> bool
+    (string-eq-at origin 0 "https://"))
+
+  ;; Return the actual cookie wire name, not the base name configured in CookieCfg.
+  (def mvc-session-cookie-name-for-origin ((origin str)) -> str
+    (if (mvc-origin-https-p origin) "__Host-sid" "sid"))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Timing, Nonce Slot & Shutdown Constants / ADTs

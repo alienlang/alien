@@ -18,6 +18,6 @@
     <path d="M 23 64 L 105 64" fill="none" stroke="#5eead4" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M 28 84 Q 64 88 100 84" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <text x="118" y="61" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="42" font-weight="800" letter-spacing="3.2" fill="#f0f6fc">ALIENWEB</text>
+  <text x="118" y="61" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="42" font-weight="800" letter-spacing="3.2" fill="#f0f6fc">ALIEN WEB</text>
   <text x="120" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0.1" fill="#94a3b8">Native HTTP/1.1, HTTP/2, HTTP/3 &amp; RPC</text>
 </svg>

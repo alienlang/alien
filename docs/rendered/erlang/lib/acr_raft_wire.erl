@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 14 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
 -module(acr_raft_wire).
--export([pack_append/6, packed_from/1, packed_to/1, packed_term/1, packed_ok/1, packed_match/1, packed_round/1, tick_ms/0, max_batch/0, compact_threshold/0, min_election_ticks/0, node_group/2, chaos_hit/2, fill_groups_ids/3]).
+-export([pack_append/6, packed_from/1, packed_to/1, packed_term/1, packed_ok/1, packed_match/1, packed_round/1, tick_ms/0, max_batch/0, compact_threshold/0, min_election_ticks/0, min_election_ticks_for/1, election_stagger_for/1, node_group/2, chaos_hit/2, fill_groups_ids/3]).
 -export_type([packedappend/0]).
 
 %% Two immediate fixnums use ACR's inline pair transport without a wire encode or decode.
@@ -79,6 +79,23 @@ compact_threshold() ->
 % -spec min_election_ticks() -> integer().
 min_election_ticks() ->
     6.
+
+%% Disk-backed persistent replicas need wider election timeouts (250 ms) and stagger (100 ms) so
+%% multi-fsync meta/WAL writes do not trigger spurious step-downs or even-quorum split-vote livelocks.
+% -spec min_election_ticks_for(boolean()) -> integer().
+min_election_ticks_for(HasStore) ->
+    case al_truthy(HasStore) of
+        true -> 10;
+        false -> 6
+    end.
+
+%% Per-slot election stagger in ticks (100 ms persistent so meta fsync beats the next voter, 50 ms in-memory).
+% -spec election_stagger_for(boolean()) -> integer().
+election_stagger_for(HasStore) ->
+    case al_truthy(HasStore) of
+        true -> 4;
+        false -> 2
+    end.
 
 %% Return the partition label of one node id (default 0).
 % -spec node_group(#{integer() => integer()}, integer()) -> integer().

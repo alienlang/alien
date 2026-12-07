@@ -781,12 +781,12 @@ func rcallAs(cluster any, msgCtor any, args any, default_ any, pat any, expr any
 	}
 }
 
-// Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
+// Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term.
 // so replicas rarely split votes.
 // local
-func electionTicks(st RaftNodeState, n int64) int64 {
+func electionTicks(st RaftNodeState, n int64, hasStore bool) int64 {
 	slots := func() any { if (n > 0) { return n }; return 1 }()
-	return alWrap((rw.minElectionTicks() + alWrap((2 * alMod(alWrap((raftnodestateId(st) + alWrap((3 * raftnodestateTerm(st))))), slots)))))
+	return alWrap((rw.minElectionTicksFor(hasStore) + alWrap((rw.electionStaggerFor(hasStore) * alMod(alWrap((raftnodestateId(st) + alWrap((3 * raftnodestateTerm(st))))), slots)))))
 }
 
 // Return true when votes form a strict majority of total replicas.
@@ -2239,7 +2239,7 @@ func nodeHandleRpc(rt RaftNodeRt, from int64, rpc RaftRpc) RaftNodeRt {
 		_ = lastIndex
 		lastTerm := __xar_v.LastTerm
 		_ = lastTerm
-		if (raftnodertLeaderIdle(rt) < rw.minElectionTicks()) {
+		if (raftnodertLeaderIdle(rt) < rw.minElectionTicksFor((!(raftnodertStore(rt) == nil)))) {
 			return rt
 		} else {
 			r := raftRequestVote(st, from, term, lastTerm, lastIndex)
@@ -2406,10 +2406,7 @@ func handleConfigWrite(rt RaftNodeRt, replyTo AlPid[RaftReplyMsg], ref int64, cm
 	tag := alAt(cmd, 0)
 	nid := rs.parseNodeId(alAt(cmd, 1))
 	vs := raftnodertVoters(rt)
-	if (!alTruthy(raftReadReady(st))) {
-		send(replyTo, RaftReply{Ref: ref, Res: ResNotLeader{Hint: raftnodestateId(st)}})
-		return rt
-	} else if ((raftnodertConfigIndex(rt) > raftnodestateCommitIndex(st)) ||
+	if ((raftnodertConfigIndex(rt) > raftnodestateCommitIndex(st)) ||
 		(nid < 0) ||
 		(alEq(tag, alSym("cfg-add")) && alTruthy(rs.votersHas(vs, nid))) ||
 		(alEq(tag, alSym("cfg-rem")) && ((!(alTruthy(rs.votersHas(vs, nid)))) || (alLen(vs) <= 1)))) {
@@ -2439,6 +2436,7 @@ func handleConfigWrite(rt RaftNodeRt, replyTo AlPid[RaftReplyMsg], ref int64, cm
 			raftnodertWithN(alLen(vs1)),
 			raftnodertWithPendW(alPut(raftnodertPendW(rt), idx, pw)),
 		)
+		_hb := func() any { if (!(raftnodertStore(rt) == nil)) { return broadcastAppend(rt, nil) }; return true }()
 		mpr := persistMeta(rt1)
 		apr := func() any { if alTruthy(alTail(mpr)) { return persistAppend(alHead(mpr), []any{entry}) }; return mpr }()
 		if (!alTruthy(alTail(apr))) {
@@ -2466,7 +2464,10 @@ func nodeHandleClient(rt RaftNodeRt, replyTo AlPid[RaftReplyMsg], ref int64, req
 		if __xar_v, ok := __xar_m.(ClientWrite); ok {
 			cmd := __xar_v.Cmd
 			_ = cmd
-			if alTruthy(configCmdP(cmd)) {
+			if (!alTruthy(raftReadReady(st))) {
+				send(replyTo, RaftReply{Ref: ref, Res: ResNotLeader{Hint: raftnodestateId(st)}})
+				return rt
+			} else if alTruthy(configCmdP(cmd)) {
 				return handleConfigWrite(rt, replyTo, ref, cmd)
 			} else {
 				st1 := raftClientAppend(st, cmd)
@@ -2722,7 +2723,7 @@ func nodeRestart(rt RaftNodeRt) struct{ Head RaftNodeRt; Tail bool } {
 				raftnodertWithAcked(map[any]any{}),
 				raftnodertWithLeaderHint(-1),
 				raftnodertWithIdle(0),
-				raftnodertWithLeaderIdle(rw.minElectionTicks()),
+				raftnodertWithLeaderIdle(rw.minElectionTicksFor(true)),
 			)
 			announce(rt1)
 			return struct{ Head RaftNodeRt; Tail bool }{Head: rt1, Tail: true}
@@ -2783,7 +2784,7 @@ func nodeTick(rt RaftNodeRt) RaftNodeRt {
 		rt0 := raftnodertWithLeaderIdle(rt, lidle)
 		if (!(alTruthy(rs.votersHas(vs, raftnodestateId(st))))) {
 			return rt0
-		} else if (idle >= electionTicks(st, alLen(vs))) {
+		} else if (idle >= electionTicks(st, alLen(vs), (!(raftnodertStore(rt) == nil)))) {
 			return startElection(raftnodertWithIdle(rt0, 0))
 		} else {
 			return raftnodertWithIdle(rt0, idle)
@@ -3025,7 +3026,7 @@ func spawnOneNode(id int64, vs []int64, router AlPid[RaftRouterMsg], store *AlPi
 			nil,
 			nil,
 			0,
-			rw.minElectionTicks(),
+			rw.minElectionTicksFor((!(store == nil))),
 			nil,
 			vs,
 			vs,

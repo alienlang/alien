@@ -5358,7 +5358,11 @@ func xaAirOptLKindGuardFold(fn any) any {
 // invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn),
 // and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
 func xaAirOptLFn(fn0 any) any {
-	return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))))))))
+	f0 := xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))))
+	f1 := xaAirOptLicmFn(f0)
+	caps1 := xaAirFnCaps(f1)
+	f2 := func() any { if ((!(alEq(f1, f0))) && numberp(caps1) && (!((caps1 & 512) == 0))) { return xaAirOptLFnCore(f1) }; return f1 }()
+	return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(f2)))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
@@ -5396,12 +5400,17 @@ func xaAirOptLFnCore(fn0 any) any {
 		}
 	}()
 	sp2 := func() any { if alTruthy(alTail(sp)) { return xaAirOptLSbPosCore(spBlks, blkidx1, nil, hasHnd, hasHcase) }; return alCons(spBlks, nil) }()
-	spBlks2 := alHead(sp2)
+	spBlks2a := alHead(sp2)
+	sp2aNb := alLen(spBlks2a)
+	sp2Grown := (!(sp2aNb == spNb))
+	blkidx2a := func() any { if alTruthy(sp2Grown) { return xaAirOptLBuildBlkidx(spBlks2a, 0, sp2aNb, map[any]any{}) }; return blkidx1 }()
+	sp3 := func() any { if alTruthy(sp2Grown) { return xaAirOptLSbPosCore(spBlks2a, blkidx2a, nil, hasHnd, hasHcase) }; return alCons(spBlks2a, nil) }()
+	spBlks2 := alHead(sp3)
 	sp2Nb := alLen(spBlks2)
-	sp2Grown := (!(sp2Nb == spNb))
-	blkidx2 := func() any { if alTruthy(sp2Grown) { return xaAirOptLBuildBlkidx(spBlks2, 0, sp2Nb, map[any]any{}) }; return blkidx1 }()
+	sp3Grown := (!(sp2Nb == sp2aNb))
+	blkidx2 := func() any { if alTruthy(sp3Grown) { return xaAirOptLBuildBlkidx(spBlks2, 0, sp2Nb, map[any]any{}) }; return blkidx2a }()
 	valtbl2 := func() any {
-		if alTruthy(sp2Grown) {
+		if (alTruthy(sp2Grown) || alTruthy(sp3Grown)) {
 			vr2 := xaAirOptRebuildVtLoop(spBlks2, 0, sp2Nb, map[any]any{}, nil, 0)
 			if (vr2 == nil) {
 				return valtbl1
@@ -5412,8 +5421,8 @@ func xaAirOptLFnCore(fn0 any) any {
 			return valtbl1
 		}
 	}()
-	tr0 := func() any { if (alTruthy(alTail(sp)) || alTruthy(alTail(sp2))) { return xaAirOptLJumpThreadCoreOpt(spBlks2, hasHcase) }; return alCons(spBlks2, nil) }()
-	rr1 := func() any { if (alTruthy(alTail(sp)) || alTruthy(alTail(sp2))) { return nil }; return rr0 }()
+	tr0 := func() any { if (alTruthy(alTail(sp)) || alTruthy(alTail(sp2)) || alTruthy(alTail(sp3))) { return xaAirOptLJumpThreadCoreOpt(spBlks2, hasHcase) }; return alCons(spBlks2, nil) }()
+	rr1 := func() any { if (alTruthy(alTail(sp)) || alTruthy(alTail(sp2)) || alTruthy(alTail(sp3))) { return nil }; return rr0 }()
 	sc := func() any {
 		if (sp2Nb <= 1) {
 			return []any{

@@ -1,0 +1,229 @@
+;;; Fortescue transforms and Thevenin short-circuit analysis of a balanced prefault network.
+(module exp.power_fault
+  (import result :as r)
+  (import exp.stats_num :as num)
+  (import exp.power_core :as c)
+  (export PowerSequence powersequence-zero powersequence-pos powersequence-neg
+    PowerFault powerfault-current powerfault-voltage powerfault-sequence-current
+    power-sym-components power-phase-components power-sequence-zbus power-fault-solve)
+
+  ;; Raw arithmetic records never cross a public input boundary.
+  (struct Z (x f64) (y f64))
+
+  ;; Zbus in zero, positive and negative sequence order, with interleaved complex lanes.
+  (struct PowerSequence (zero f64-vec) (pos f64-vec) (neg f64-vec))
+
+  ;; Fault phase currents, all bus phase voltages and the three fault sequence currents.
+  (struct PowerFault (current f64-vec) (voltage f64-vec) (sequence-current f64-vec))
+
+  ;; Internal complex zero supplies absent sequence currents without special arithmetic.
+  (def- zero () -> Z (make-z 0.0 0.0))
+
+  ;; Complex addition keeps the real and imaginary updates independent.
+  (def- add ((a Z) (b Z)) -> Z (make-z (f64+ (z-x a) (z-x b)) (f64+ (z-y a) (z-y b))))
+
+  ;; Complex subtraction is used for each sequence's physical voltage drop.
+  (def- subtract ((a Z) (b Z)) -> Z (make-z (f64- (z-x a) (z-x b)) (f64- (z-y a) (z-y b))))
+
+  ;; Scales both quadratures by the same real factor.
+  (def- scale ((a Z) (k f64)) -> Z (make-z (f64* (z-x a) k) (f64* (z-y a) k)))
+
+  ;; Product ordered consistently across both machine targets.
+  (def- multiply ((a Z) (b Z)) -> Z
+    (make-z (f64- (f64* (z-x a) (z-x b)) (f64* (z-y a) (z-y b)))
+      (f64+ (f64* (z-x a) (z-y b)) (f64* (z-y a) (z-x b)))))
+
+  ;; Scaling the divisor avoids squaring unscaled impedances.
+  (def- divide ((a Z) (b Z)) -> Z
+    (let* ((s (num/max-f (num/abs (z-x b)) (num/abs (z-y b))))
+           (u (f64/ (z-x b) s)) (v (f64/ (z-y b) s)) (den (f64+ (f64* u u) (f64* v v)))
+           (x (f64/ (z-x a) s)) (y (f64/ (z-y a) s)))
+      (make-z (f64/ (f64+ (f64* x u) (f64* y v)) den) (f64/ (f64- (f64* y u) (f64* x v)) den))))
+
+  ;; Reads a complex matrix cell using its row-major complex index.
+  (def- cell ((v &f64-vec) (i i64)) -> Z
+    (let ((j (fx* 2 i))) (make-z (f64-vec-ref v j) (f64-vec-ref v (fx+ j 1)))))
+
+  ;; Packs a complex value without materializing intermediate vectors.
+  (def- cell-set ((v !f64-vec) (i i64) (z Z)) -> !f64-vec
+    (let ((j (fx* 2 i))) (f64-vec-set (f64-vec-set v j (z-x z)) (fx+ j 1) (z-y z))))
+
+  ;; Writes one Fortescue triplet in the declared output order.
+  (def- triplet-set ((out !f64-vec) (i i64) (a Z) (b Z) (d Z)) -> !f64-vec
+    (cell-set (cell-set (cell-set out i a) (fx+ i 1) b) (fx+ i 2) d))
+
+  ;; Uses the half-sum and half-difference to share the conjugate rotation terms.
+  (def- transform ((out !f64-vec) (i i64) (a Z) (b Z) (d Z) (inverse bool)) -> !f64-vec
+    (let* ((bd (add b d)) (dm (subtract b d)) (h (subtract a (scale bd 0.5)))
+           (s (if inverse -0.86602540378443864676 0.86602540378443864676))
+           (j (make-z (f64* (f64- 0.0 s) (z-y dm)) (f64* s (z-x dm))))
+           (k (if inverse 1.0 0.33333333333333333333)))
+      (triplet-set out i (scale (add a bd) k) (scale (add h j) k) (scale (subtract h j) k))))
+
+  ;; The standalone transforms accept exactly one finite complex triplet.
+  (def- transform-one ((v f64-vec) (inverse bool)) -> (r/Result f64-vec str)
+    (if (and (fx= (len v) 6) (num/finite-vector? v))
+      (c/finite-output (transform (f64-vec-make 6 0.0) 0 (cell v 0) (cell v 1) (cell v 2) inverse))
+      (r/Err "power: expected three finite complex phasors")))
+
+  ;; Applies A^-1 to [a,b,c], returning [zero,positive,negative].
+  (def power-sym-components ((phase f64-vec)) -> (r/Result f64-vec str) (transform-one phase nil))
+
+  ;; Applies A to [zero,positive,negative], returning [a,b,c].
+  (def power-phase-components ((sequence f64-vec)) -> (r/Result f64-vec str) (transform-one sequence t))
+
+  ;; Copies a complex coefficient and the matching identity coefficient into [Y|I].
+  (def- augment ((y f64-vec) (n i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (fx* n n)) out
+      (let* ((j (fxmod i n)) (row (fx/ i n)) (p (fx+ (fx* row (fx* 2 n)) j))
+             (y0 (cell y i)) (id (make-z (if (fx= row j) 1.0 0.0) 0.0)))
+        (augment y n (fx+ i 1) (cell-set (cell-set out p y0) (fx+ p n) id)))))
+
+  ;; Finds the maximum infinity-norm pivot without squaring or allocating temporary complex values.
+  (def- pivot ((a &f64-vec) (row i64) (end i64) (stride i64) (col i64) (best i64) (mx f64)) -> i64
+    (if (fx= row end) best
+      (let* ((j (fx* 2 (fx+ row col))) (x (f64-vec-ref a j)) (y (f64-vec-ref a (fx+ j 1)))
+             (ax (if (f64< x 0.0) (f64- 0.0 x) x)) (ay (if (f64< y 0.0) (f64- 0.0 y) y))
+             (z (if (f64> ax ay) ax ay)))
+        (if (f64> z mx) (pivot a (fx+ row stride) end stride col row z)
+          (pivot a (fx+ row stride) end stride col best mx)))))
+
+  ;; Exchanges rows only from the current column onward.
+  (def- swap ((a !f64-vec) (i i64) (j i64) (end i64)) -> !f64-vec
+    (if (or (fx= i j) (fx= i end)) a
+      (let ((x (f64-vec-ref a i)) (y (f64-vec-ref a j)))
+        (swap (f64-vec-set (f64-vec-set a i y) j x) (fx+ i 1) (fx+ j 1) end))))
+
+  ;; Normalizes the live part of the pivot row using one scaled divisor.
+  (def- normalize ((a !f64-vec) (i i64) (end i64) (s f64) (u f64) (v f64) (q f64)) -> !f64-vec
+    (if (fx= i end) a
+      (let* ((j (fx+ i 1)) (x (f64/ (f64-vec-ref a i) s)) (y (f64/ (f64-vec-ref a j) s))
+             (px (f64/ (f64+ (f64* x u) (f64* y v)) q)) (py (f64/ (f64- (f64* y u) (f64* x v)) q)))
+        (normalize (f64-vec-set (f64-vec-set a i px) j py) (fx+ i 2) end s u v q))))
+
+  ;; Clears one complex coefficient without allocating any objects in the hot row loop.
+  (def- eliminate-row ((a !f64-vec) (i i64) (j i64) (end i64) (x f64) (y f64)) -> !f64-vec
+    (if (fx= i end) a
+      (let* ((u (f64-vec-ref a j)) (v (f64-vec-ref a (fx+ j 1)))
+             (px (f64- (f64-vec-ref a i) (f64- (f64* x u) (f64* y v))))
+             (py (f64- (f64-vec-ref a (fx+ i 1)) (f64+ (f64* x v) (f64* y u)))))
+        (eliminate-row (f64-vec-set (f64-vec-set a i px) (fx+ i 1) py) (fx+ i 2) (fx+ j 2) end x y))))
+
+  ;; Applies Gauss-Jordan to all non-pivot rows, keeping both halves in one buffer.
+  (def- eliminate ((a !f64-vec) (row i64) (end i64) (stride i64) (p i64) (off i64)) -> !f64-vec
+    (cond ((fx= row end) a)
+          ((fx= row p) (eliminate a (fx+ row stride) end stride p off))
+          (t (let* ((i (fx+ row off)) (x (f64-vec-ref a i)) (y (f64-vec-ref a (fx+ i 1))))
+               (eliminate (if (and (f64= x 0.0) (f64= y 0.0)) a
+                            (eliminate-row a (fx+ i 2) (fx+ p (fx+ off 2)) (fx+ row stride) x y))
+                 (fx+ row stride) end stride p off)))))
+
+  ;; Rejects nonfinite or numerically singular pivots relative to the input column's scale.
+  (def- invert ((work !f64-vec) (y f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
+    (if (fx= k n) (r/Ok work)
+      (let* ((w (fx* 2 n)) (p (pivot work (fx* k w) (fx* n w) w k (fx* k w) 0.0))
+             (old (cell y (fx+ (pivot y 0 (fx* n n) n k 0 0.0) k))) (z (cell work (fx+ p k)))
+             (x (z-x z)) (v0 (z-y z)) (m (num/max-f (num/abs x) (num/abs v0)))
+             (floor (f64* 1e-15 (num/max-f (num/abs (z-x old)) (num/abs (z-y old)))))
+             (row (fx* 2 (fx* k w))) (stride (fx* 2 w)) (off (fx* 2 k)))
+        (cond
+          ((not (and (num/finite? x) (num/finite? v0))) (r/Err "power: nonfinite sequence pivot"))
+          ((not (f64> m floor)) (r/Err "power: singular sequence admittance"))
+          (t
+           (let* ((u (f64/ x m)) (v (f64/ v0 m)) (d (f64+ (f64* u u) (f64* v v)))
+                  ((a !f64-vec) (swap work (fx+ row off) (fx* 2 (fx+ p k)) (fx+ row stride)))
+                  ((b !f64-vec) (normalize a (fx+ row (fx+ off 2)) (fx+ row stride) m u v d)))
+             (invert (eliminate b 0 (fx* n stride) stride row off) y n (fx+ k 1))))))))
+
+  ;; Extracts the right half after the left half is reduced to identity.
+  (def- extract ((v f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (fx* n n)) out
+      (let ((j (fx+ (fx+ i (fx* n (fx/ i n))) n)))
+        (extract v n (fx+ i 1) (cell-set out i (cell v j))))))
+
+  ;; Starts one bounded complex inverse.
+  (def- inverse ((y f64-vec) (n i64)) -> (r/Result f64-vec str)
+    (let* ((nn (fx* n n)) ((work !f64-vec) (augment y n 0 (f64-vec-make (fx* 4 nn) 0.0))))
+      (match (invert work y n 0)
+        ((r/Err why) (r/Err why))
+        ((r/Ok v) (c/finite-output (extract v n 0 (f64-vec-make (fx* 2 nn) 0.0)))))))
+
+  ;; Checks one sequence matrix against the bounded common order.
+  (def- matrix? ((v f64-vec) (lanes i64)) -> bool
+    (and (fx= lanes (len v)) (num/finite-vector? v)))
+
+  ;; Empty or singular zero-sequence networks denote an unavailable ground return path.
+  (def- inverse-zero ((y f64-vec) (n i64)) -> (r/Result f64-vec str)
+    (if (fx= (len y) 0) (r/Ok y)
+      (match (inverse y n)
+        ((r/Ok x) (r/Ok x))
+        ((r/Err why) (if (equal why "power: singular sequence admittance")
+                      (r/Ok (f64-vec-make 0 0.0)) (r/Err why))))))
+
+  ;; Inverts the grounded sequence networks, retaining an empty zero-sequence sentinel when unavailable.
+  (def (power-sequence-zbus a) ((n int) (y0 f64-vec) (y1 f64-vec) (y2 f64-vec) (limits a)) -> (r/Result PowerSequence str)
+    (match (c/power-budget limits)
+      ((r/Err why) (r/Err why))
+      ((r/Ok cap)
+       (if (not (and (fixnump n) (fx>= n 1) (fx<= n 256) (fx<= n (at cap 1)) (fx<= (fx* 4 (fx* n n)) (at cap 0))))
+         (r/Err "power: invalid sequence inversion budget")
+         (let ((lanes (fx* 2 (fx* n n))))
+           (if (not (and (or (fx= (len y0) 0) (matrix? y0 lanes)) (matrix? y1 lanes) (matrix? y2 lanes)))
+             (r/Err "power: invalid sequence matrices")
+             (match (inverse-zero y0 n)
+               ((r/Err why) (r/Err why))
+               ((r/Ok z0) (match (inverse y1 n)
+                            ((r/Err why) (r/Err why))
+                            ((r/Ok z1) (match (inverse y2 n)
+                                         ((r/Err why) (r/Err why))
+                                         ((r/Ok z2) (r/Ok (make-powersequence z0 z1 z2))))))))))))))
+
+  ;; Connects the sequence Thevenin circuits according to the phase boundary conditions.
+  (def- fault-current ((mode sym) (e Z) (z0 Z) (z1 Z) (z2 Z) (zf Z)) -> (values Z Z Z)
+    (case mode
+      ((three-phase) (values (zero) (divide e (add z1 zf)) (zero)))
+      ((slg) (let ((i (divide e (add (add z0 z1) (add z2 (scale zf 3.0)))))) (values i i i)))
+      ((ll) (let ((i (divide e (add (add z1 z2) zf)))) (values (zero) i (scale i -1.0))))
+      (t (let* ((z0f (add z0 (scale zf 3.0))) (sum (add z2 z0f))
+                (det (add (multiply z1 sum) (multiply z0f z2))) (e0 (divide e det)))
+           (values (multiply e0 (scale z2 -1.0)) (multiply e0 sum) (multiply e0 (scale z0f -1.0)))))))
+
+  ;; Reads a zero-sequence coefficient only when that network has a ground return model.
+  (def- zero-cell ((z0 f64-vec) (p i64)) -> Z
+    (if (fx= (len z0) 0) (zero) (cell z0 p)))
+
+  ;; Applies the fault-column voltage drop to every bus and transforms back to phase phasors.
+  (def- post ((z0 f64-vec) (z1 f64-vec) (z2 f64-vec) (pref f64-vec) (i0 Z) (i1 Z) (i2 Z)
+              (n i64) (k i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((p (fx+ (fx* i n) k)) (a (multiply (zero-cell z0 p) (scale i0 -1.0)))
+             (b (subtract (cell pref i) (multiply (cell z1 p) i1))) (d (multiply (cell z2 p) (scale i2 -1.0))))
+        (post z0 z1 z2 pref i0 i1 i2 n k (fx+ i 1) (transform out (fx* 3 i) a b d t)))))
+
+  ;; All numerical fields are independently checked before publishing the result.
+  (def- solve ((mode sym) (k i64) (n i64) (z0 f64-vec) (z1 f64-vec) (z2 f64-vec) (pref f64-vec) (zf Z))
+    -> (r/Result PowerFault str)
+    (let ((p (fx+ (fx* k n) k)))
+      (bind ((i0 Z) (i1 Z) (i2 Z)) (fault-current mode (cell pref k) (zero-cell z0 p) (cell z1 p) (cell z2 p) zf)
+        (let* ((seq (triplet-set (f64-vec-make 6 0.0) 0 i0 i1 i2))
+               (phase (transform (f64-vec-make 6 0.0) 0 i0 i1 i2 t))
+               (v (post z0 z1 z2 pref i0 i1 i2 n k 0 (f64-vec-make (fx* 6 n) 0.0))))
+          (if (and (num/finite-vector? seq) (num/finite-vector? phase) (num/finite-vector? v))
+            (r/Ok (make-powerfault phase v seq)) (r/Err "power: singular or nonfinite fault result"))))))
+
+  ;; Solves one phase fault for a positive-sequence prefault profile and independently supplied Zbus matrices.
+  (def (power-fault-solve a) ((mode sym) (bus int) (z0 f64-vec) (z1 f64-vec) (z2 f64-vec)
+                           (pref f64-vec) (rf f64) (xf f64) (limits a)) -> (r/Result PowerFault str)
+    (match (c/power-budget limits)
+      ((r/Err why) (r/Err why))
+      ((r/Ok cap)
+       (let ((n (fx/ (len pref) 2)))
+         (if (and (or (eq mode 'three-phase) (eq mode 'slg) (eq mode 'll) (eq mode 'dlg))
+                  (fixnump bus) (fx>= bus 0) (fx< bus n) (fx<= n 256) (fx<= n (at cap 1))
+                  (fx<= (fx* 6 n) (at cap 0)) (fx<= (fx* 2 (fx* n n)) (at cap 0))
+                  (fx= (len pref) (fx* 2 n)) (num/finite? rf) (not (f64< rf 0.0)) (num/finite? xf)
+                  (let ((lanes (fx* 2 (fx* n n))))
+                    (and (or (matrix? z0 lanes) (and (fx= (len z0) 0) (or (eq mode 'three-phase) (eq mode 'll))))
+                         (matrix? z1 lanes) (matrix? z2 lanes)))
+                  (num/finite-vector? pref))
+           (solve mode bus n z0 z1 z2 pref (make-z rf xf)) (r/Err "power: invalid fault input")))))))
