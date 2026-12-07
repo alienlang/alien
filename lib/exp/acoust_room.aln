@@ -336,15 +336,20 @@
                    (u (f64+ mx (f64/ dx (f64 k)))) (q (f64+ my (f64/ dy (f64 k)))))
               (fit d fs (fx+ i 1) n hi lo k u q (f64+ xx (f64* dx (f64- x u)))
                 (f64+ xy (f64* dx (f64- y q))) (f64<= y lo))))))))
-  ;; Fetch cumulative energy at the first sample at or after a split; beyond the recording it is zero.
-  (def- tail-after ((e f64-vec) (n i64) (at-sample f64)) -> f64
-    (if (f64>= at-sample (f64 n)) 0.0
-      (let* ((a (f64->int at-sample)) (j (if (f64> at-sample (f64 a)) (fx+ a 1) a)))
-        (if (fx>= j n) 0.0 (v e j)))))
+  ;; Index of the first sample at or after a split; the recording length when the split lies beyond it.
+  (def- split-index ((n i64) (at-sample f64)) -> i64
+    (if (f64>= at-sample (f64 n)) n
+      (let ((a (f64->int at-sample))) (if (f64> at-sample (f64 a)) (fx+ a 1) a))))
+  ;; Cumulative energy from a split index; beyond the recording it is zero.
+  (def- tail ((e f64-vec) (n i64) (j i64)) -> f64 (if (fx>= j n) 0.0 (v e j)))
+  ;; Forward sum of normalized squared pressure, so a small window never cancels two nearly equal tails.
+  (def- span-energy ((h f64-vec) (scale f64) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc (span-energy h scale (fx+ i 1) end (f64+ acc (sq (f64/ (v h i) scale))))))
   ;; Log ratio without dividing very different energies or returning an infinite dB value.
   (def- ratio ((a f64) (b f64)) -> (r/Option f64)
     (if (and (f64> a 0.0) (f64> b 0.0)) (r/Some (f64* 4.342944819032518 (f64- (m/log a) (m/log b)))) (r/None)))
   ;; Return EDC and options in order EDT,T20,T30,C50,C80,D50,DRR; direct-window half-width is in seconds.
+  ;; Early and direct energies are summed forward and late ones read from the tail, so extreme ratios stay finite.
   (def (acoust-metrics a) ((h f64-vec) (fs f64) (onset int) (direct int) (halfwidth f64) (lim a))
     -> (r/Result (pair f64-vec (vec (r/Option f64))) str)
     (let* ((n (len h)) (a (bounded onset 0 33554431)) (d (bounded direct 0 33554431)))
@@ -355,16 +360,18 @@
             (let* ((e (integrate h (f64-vec-make n 0.0) (fx- n 1) a scale 0.0)) (e0 (v e a)))
               (if (f64<= e0 0.0) (r/Err "acoustics: response has no energy after onset")
                 (let* ((curve (edc-db e (f64-vec-make n 0.0) a n e0))
-                       (e50 (tail-after e n (f64+ (f64 d) (f64* 0.05 fs))))
-                       (e80 (tail-after e n (f64+ (f64 d) (f64* 0.08 fs))))
-                       (hw (f64* fs halfwidth))
-                       (left0 (f64- (f64 d) hw)) (left (if (f64< left0 (f64 a)) (f64 a) left0))
-                       (ed (f64- (tail-after e n left) (tail-after e n (f64+ 1.0 (f64 (f64->int
-                             (let ((right (f64+ (f64 d) hw))) (if (f64> right (f64 n)) (f64 n) right)))))))))
+                       (j50 (split-index n (f64+ (f64 d) (f64* 0.05 fs))))
+                       (j80 (split-index n (f64+ (f64 d) (f64* 0.08 fs))))
+                       (early50 (span-energy h scale a j50 0.0)) (early80 (span-energy h scale j50 j80 early50))
+                       (late50 (tail e n j50)) (hw (f64* fs halfwidth))
+                       (left0 (f64- (f64 d) hw)) (left (split-index n (if (f64< left0 (f64 a)) (f64 a) left0)))
+                       (right (split-index n (f64+ 1.0 (f64 (f64->int
+                                (let ((r0 (f64+ (f64 d) hw))) (if (f64> r0 (f64 n)) (f64 n) r0)))))))
+                       (rev (span-energy h scale a left (tail e n right))))
                   (r/Ok (cons curve
                     (vec (fit curve fs a n 0.0 -10.0 0 0.0 0.0 0.0 0.0 nil)
                          (fit curve fs a n -5.0 -25.0 0 0.0 0.0 0.0 0.0 nil)
                          (fit curve fs a n -5.0 -35.0 0 0.0 0.0 0.0 0.0 nil)
-                         (ratio (f64- e0 e50) e50) (ratio (f64- e0 e80) e80)
-                         (r/Some (f64/ (f64- e0 e50) e0)) (ratio ed (f64- e0 ed)))))))))))))
+                         (ratio early50 late50) (ratio early80 (tail e n j80))
+                         (r/Some (f64/ early50 (f64+ early50 late50))) (ratio (span-energy h scale left right 0.0) rev))))))))))))
   )
