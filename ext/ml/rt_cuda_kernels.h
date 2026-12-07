@@ -375,6 +375,16 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.m2_mod);
             st->cu.m2_mod = NULL;
         }
+        if (st->cu.vlm_mod) {
+            st->cu.cuModuleUnload(st->cu.vlm_mod);
+            st->cu.vlm_mod = NULL;
+        }
+        if (st->cu.c1d_mod) {
+            st->cu.cuModuleUnload(st->cu.c1d_mod);
+            st->cu.c1d_mod = NULL;
+        }
+        if (st->cu.flux_teardown) st->cu.flux_teardown(st);
+        if (st->cu.vdit_teardown) st->cu.vdit_teardown(st);
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         if (st->cu.sparse24_teardown) st->cu.sparse24_teardown(st);
         if (st->cu.qs_teardown) st->cu.qs_teardown(st);

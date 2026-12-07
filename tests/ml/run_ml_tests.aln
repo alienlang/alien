@@ -2066,6 +2066,37 @@
       "cuda tensor-core W4 MoE: zero-repack mma.sync grouped experts, tcmoe engines (m11)"
       "M11_MOE_W4_TC_PASSED" "M11_MOE_W4_TC_SKIPPED" env)))
 
+;; Runs Wave 5+6 Slice 4 multimodal vision, audio, speech, omni-modal, image, & video suites.
+(def- run-w56-slice4-suites (repo-dir alien tmp-dir env tally) (!io !fs !fs-ro !exec !try)
+  (->> tally
+    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_qwen3_vl_bin" "tests/ml/m11_qwen3_vl_serve_test.aln"
+      "m11 Qwen3-VL Multimodal ViT + DeepStack + MRoPE + W4A16 serving (--require-gpu)"
+      "M11_QWEN3_VL_SERVE_PASSED" env)
+    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_flux_bin" "tests/ml/m11_flux_serve_test.aln"
+      "m11 FLUX.1 MMDiT + AutoencoderKL decoder: kernels, PyTorch parity, CUDA Graph (--require-gpu)"
+      "M11_FLUX_SERVE_PASSED" env)
+    (run-marker-check repo-dir "cuda Whisper-Large-v3 speech-to-text serving engine (m11)"
+      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_whisper_serve_test.aln" "--run" "xa-cli-main")
+      env "M11_WHISPER_ALL_TESTS_PASSED")
+    (run-m11-elf-gpu repo-dir alien tmp-dir "m11_wan_video_bin" "tests/ml/m11_wan_video_test.aln"
+      "m11 Wan2.2 3D-DiT + causal 3D video VAE: kernels, PyTorch parity, CUDA Graph (--require-gpu)"
+      "M11_WAN_VIDEO_PASSED" env)
+    (run-marker-check repo-dir "cuda Qwen3-TTS-12Hz text-to-speech engine (m11)"
+      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_qwen3_tts_test.aln" "--run" "xa-cli-main")
+      env "M11_QWEN3_TTS_ALL_TESTS_PASSED")
+    (run-marker-check repo-dir "cuda Qwen3-Omni audio + vision + MoE Thinker (m11)"
+      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_qwen3_omni_test.aln" "--run" "xa-cli-main")
+      env "M11_QWEN3_OMNI_ALL_TESTS_PASSED")
+    (run-marker-check repo-dir "cuda Qwen3-Omni Talker + Code2Wav spoken reply (m11)"
+      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_qwen3_omni_voice_test.aln" "--run" "xa-cli-main")
+      env "M11_QWEN3_OMNI_VOICE_ALL_TESTS_PASSED")
+    (run-marker-check repo-dir "cuda fused direct 1-D convolution kernels + EXT_MULTI (m11)"
+      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_conv1d_direct_test.aln" "--run" "xa-cli-main")
+      env "M11_CONV1D_DIRECT_ALL_TESTS_PASSED")
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_vl235_bin" "tests/ml/m11_qwen3_vl_235b_test.aln"
+      "cuda 8-GPU Qwen3-VL-MoE 235B: ViT + DeepStack, 3D MRoPE, TP=8 / EPxTP (m11)"
+      "M11_QWEN3_VL_235B_PASSED" "8 CUDA GPUs required" env)))
+
 ;; Runs Wave 5+6 physical GPU suites stacked over core ML & RecSys CUDA gates.
 (def- run-w56-gpu-suites (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let ((_tmp tmp-dir)
@@ -2093,7 +2124,8 @@
         "m11 Pure-Alien Vision Foundation (CLIP-ViT-H-14 & DINOv2-reg4 + 1M-ANN)"
         "M11_VISION_FOUNDATION_PASSED" env)
       (run-m11-openai-server repo-dir alien tmp-dir env)
-      (run-w56-slice3-suites repo-dir alien tmp-dir env))))
+      (run-w56-slice3-suites repo-dir alien tmp-dir env)
+      (run-w56-slice4-suites repo-dir alien tmp-dir env))))
 
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)

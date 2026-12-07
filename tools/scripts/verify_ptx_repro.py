@@ -78,6 +78,15 @@ GENERATORS = {
     "rt_cuda_kimi_fp8": "nvcc",
     "rt_cuda_mla_fp8": "nvcc",
     "rt_cuda_moe_w4_tc": "nvcc",
+    "rt_cuda_vlm": "nvcc",
+    "rt_cuda_qwen3_vl_tp8": "nvcc",
+    "rt_cuda_flux": "nvcc",
+    "rt_cuda_whisper": "nvcc",
+    "rt_cuda_video_dit": "nvcc",
+    "rt_cuda_tts": "nvcc",
+    "rt_cuda_omni": "nvcc",
+    "rt_cuda_omni_talker": "nvcc",
+    "rt_cuda_conv1d_direct": "nvcc",
 }
 
 
