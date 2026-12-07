@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R93 soundness limit of the M2 gensym renaming: a gensym that names a global (here the hidden `tmp#` helper each
+;; expansion defines) is compared exactly. Renaming it as well would equate ma's and mb's `helper`, which call
+;; different helpers, and ma's `(helper)` would silently return mb's 2 (main printed (2 2) with plain alpha-renaming).
+(module mk
+  (export defm)
+  (defmacro defm (v)
+    `(progn (def- tmp# () ,v) (def- helper () (tmp#)))))
+
+(module ma (export a-get) (import mk) (defm 1) (def a-get () (helper)))
+(module mb (export b-get) (import mk) (defm 2) (def b-get () (helper)))
+
+(import ma)
+(import mb)
+(def main () (list (a-get) (b-get)))

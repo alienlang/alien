@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R97: below top level a declaration head is an ordinary call, so locals named `data`, `impl` and `struct` are called
+;; as in compiled code (alien-eval raised `Data error: expected type name` before).
+(def main ()
+  (let ((data (lambda (x) (+ x 1)))
+        (impl (lambda (x) (* x 2)))
+        (struct (lambda (x) (- x 3))))
+    (list (data 5) (impl 4) (struct 10))))

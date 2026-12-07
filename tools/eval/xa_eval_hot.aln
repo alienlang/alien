@@ -757,7 +757,9 @@
     (bind (v ng1) (xae-eval-catch args lenv g-sync)
       (values v (xae-genv-with-caps (xae-unsync-depth genv g-sync ng1) (xae-genv-caps genv))))))
 
-;; Declare an extern-c binding whose body reports unsupported foreign execution.
+;; Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
+;; name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
+;; under `__xae_ffi:<name>`.
 (def- xae-eval-extern-c (args genv)
   (if (not (and (pairp args) (symbolp (car args)) (pairp (cdr args)) (stringp (cadr args))))
     (xae-raise "FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)")
@@ -765,12 +767,27 @@
            (csym (cadr args))
            (_rsv (xae-chk-reserved-name aname))
            (_trm (xae-chk-not-trait-method aname (xae-genv-structs genv)))
+           (key (cat "__xae_ffi:" (string-downcase (str aname))))
+           (tl (cddr args))
+           (sig (list csym (if (and (pairp tl) (pairp (cdr tl)) (pairp (cddr tl))) (nth 2 tl) nil)
+                      (xae-ffi-param-types (if (pairp tl) (car tl) nil) nil)))
+           (prev (get-or (xae-genv-structs genv) (sym key) nil))
+           (_dup (if (or (null prev) (equal prev sig))
+                   t
+                   (xae-raise (cat "FFI error: duplicate extern-c binding " (str aname)
+                                   " with a different C symbol or signature"))))
            (msg (cat "FFI error: cannot execute extern-c function '" (str aname)
                      "' (\"" csym "\") in alien-eval interpreter (compile with --out-obj)"))
            (clo (xae-make-clo-tr (list '_ffi_args) (list (list 'error msg))
                   nil genv (str aname) nil nil nil nil nil 0))
            (ng (xae-env-define-global aname clo genv)))
-      (values aname ng))))
+      (values aname (xae-genv-with-structs ng (xae-xat-put (xae-genv-structs ng) key sig))))))
+
+;; The types of an extern-c parameter list `((p ty) ...)`, in order (names do not take part in a signature).
+(def xae-ffi-param-types (ps acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (xae-ffi-param-types (cdr ps) (cons (if (and (pairp (car ps)) (pairp (cdr (car ps)))) (cadr (car ps)) (car ps)) acc))))
 
 ;; Validate the export-c shape without executing any foreign code.
 (def- xae-eval-export-c (args genv)
@@ -887,16 +904,11 @@
          (if (xae-genv-barrier ng1)
            (xae-raise "return-val outside catch-return")
            (return-val (vec xae-ret-sentinel v ng1))))))
-    ((defun defun-local def def-) (xae-eval-def-form args lenv genv))
     (export
      (xae-check-sym-list args "export")
      (values nil genv))
-    (extern-c (xae-eval-extern-c args genv))
-    (export-c (xae-eval-export-c args genv))
-    ((defstruct struct) (xae-eval-defstruct args genv))
-    (data (xae-eval-data args genv))
-    (trait (xae-eval-trait args genv))
-    (impl (xae-eval-impl args genv))
+    ((defun defun-local def def- extern-c export-c defstruct struct data trait impl)
+     (xae-eval-nontop-decl-d hd args lenv genv d))
     (pack-dyn (xae-t18b-eval-pack-dyn-d args lenv genv d))
     (__xae_b_tcon_chk (xae-eval-trait-check-form args lenv genv))
     (match (xae-eval-match-d args lenv genv d))
@@ -1157,13 +1169,39 @@
     (bind (v ng) (xae-eval (car forms) genv)
       (xae-eval-top-progn (cdr forms) ng v))))
 
-;; Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
+;; Whether `hd` heads a definition, struct, data, trait, impl or FFI declaration, which only top level declares.
+(def xae-top-decl-head-p (hd) -> bool
+  (case hd
+    ((defun defun-local def def- extern-c export-c defstruct struct data trait impl) t)
+    (else nil)))
+
+;; Runs a top-level declaration (`xae-top-decl-head-p`) with its handler.
+(def- xae-eval-top-decl (hd args genv) (!io !fs !net !exec !actors !jit !try)
+  (case hd
+    ((defun defun-local def def-) (xae-eval-def-form args nil genv))
+    (extern-c (xae-eval-extern-c args genv))
+    (export-c (xae-eval-export-c args genv))
+    ((defstruct struct) (xae-eval-defstruct args genv))
+    (data (xae-eval-data args genv))
+    (trait (xae-eval-trait args genv))
+    (else (xae-eval-impl args genv))))
+
+;; A declaration head below top level declares nothing: the compiler reads the form as a call, so a local or global
+;; function of that name is called and an unbound head raises the compiler's own diagnostic.
+(def- xae-eval-nontop-decl-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (or (xae-lenv-find hd lenv) (has (xae-genv-bindings genv) hd))
+    (xae-eval-call-slow hd args lenv genv d)
+    (xae-raise (cat "Unbound variable: " (str hd)))))
+
+;; Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level declarations.
 (def xae-eval (expr genv) (!io !fs !net !exec !actors !jit !try)
   (cond
     ((and (pairp expr) (symbolp (car expr)) (eq (car expr) 'type))
      (xae-eval-type (cdr expr) genv))
     ((and (pairp expr) (symbolp (car expr)) (eq (car expr) 'progn) (xae-proper-list-p expr))
      (xae-eval-top-progn (cdr expr) genv nil))
+    ((and (pairp expr) (symbolp (car expr)) (xae-top-decl-head-p (car expr)))
+     (xae-eval-top-decl (car expr) (cdr expr) genv))
     (t
      (let ((smap (xae-genv-structs genv)))
        (progn

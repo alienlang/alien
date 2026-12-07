@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R92 H1: the R91 guard kept one `(owner . form)` per generated name and an identical copy from another scope took the
+;; ownership over, so module mb's second, different `(defhelper 2)` passed as a repeat within mb and silently rebound
+;; module ma's `(helper)` (main printed (2 2) in every mode, `--jit-aln`, alien-run and alien-eval). Once two scopes
+;; bind a generated name, every later definition of it must match, whichever scope it comes from.
+(module mk
+  (export defhelper)
+  (defmacro defhelper (val)
+    (list 'def- 'helper '() val)))
+
+(module ma
+  (export a-get)
+  (import mk)
+  (defhelper 1)
+  (def a-get () (helper)))
+
+(module mb
+  (export b-get)
+  (import mk)
+  (defhelper 1)
+  (defhelper 2)
+  (def b-get () (helper)))
+
+(import ma)
+(import mb)
+(def main () (list (a-get) (b-get)))
