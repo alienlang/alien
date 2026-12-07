@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3845,11 +3845,11 @@ def xa_be_x64_compact_raw_frame(ir, air_fn, fr, noguard_p, has_fp_get_p):
 # of an XMM register (it disqualifies the whole function; unknown future opcodes count as vector ops).
 def xa_be_x64_xs_class(op):
     __xar_case_k = op
-    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
+    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
         return 1
     elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60):
         return 2
-    elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 151) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 171) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 181):
+    elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 151) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 171) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181):
         return 3
     else:
         if (op >= 192):
@@ -3875,7 +3875,7 @@ def xa_be_x64_xs_scalar_ir_p(xs, seen):
 # is overwritten without being read. Read-modify-write ops (`addsd`, `cvtsd2ss`, `addss`, `vfmadd`) only read.
 def xa_be_x64_xs_ud(ins):
     __xar_case_k = head(ins)
-    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
+    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
         return al_wrap((1 << (al_wrap((16 + nth(1, ins))) & 63)))
     elif al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 93):
         return al_wrap((1 << (nth(2, ins) & 63)))
@@ -3910,16 +3910,16 @@ def xa_be_x64_xs_live_before(ins, live):
 # The XMM register an allowed scalar op writes, fully or partially, or -1 when it writes none.
 def xa_be_x64_xs_dst(ins):
     __xar_case_k = head(ins)
-    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
+    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
         return nth(1, ins)
     else:
         return -1
 
 # True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register
-# copy, a GPR move, a frame load or a zero idiom), so it can be deleted once that register is dead.
+# copy, a GPR move, a frame/pool load or a zero idiom), so it can be deleted once that register is dead.
 def xa_be_x64_xs_pure_def_p(ins):
     __xar_case_k = head(ins)
-    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 152):
+    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 180):
         return True
     elif al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114):
         return al_bool(al_num_eq(nth(2, ins), 5))
@@ -3928,11 +3928,11 @@ def xa_be_x64_xs_pure_def_p(ins):
     else:
         return None
 
-# Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, GPR move, int conversion, copy, `sqrtsd`,
-# `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
+# Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, pool load, GPR move, int conversion, copy,
+# `sqrtsd`, `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
 def xa_be_x64_xs_retarget(ins, b):
     __xar_case_k = head(ins)
-    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 152):
+    if al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 180):
         return [head(ins), b, nth(2, ins)]
     elif al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114):
         return [head(ins), b, nth(2, ins), nth(3, ins)]
@@ -4158,20 +4158,84 @@ def xa_be_x64_xs_fwd(xs, smin, sm, em, acc):
             st = xa_be_x64_xs_fwd_step(ins, smin, sm, em)
             return xa_be_x64_xs_fwd(r1, smin, head(st), tail(st), cons(ins, acc))
 
+# Break partial-register false XMM dependencies before `cvtsi2sd d, r` and cross-register `sqrtsd`/`cvtss2sd`/
+# `cvtsd2ss` (`d != s`) by inserting a 0-latency `pxor d, d` (op 168, flag-preserving) unless `prev` already zeroed `d`.
+# local
+def xa_be_x64_xs_dep_break(xs, prev, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        need_p = (
+            al_bool(al_num_eq(op, 92)) or
+            (
+                (al_bool(al_num_eq(op, 90)) or (al_bool(al_num_eq(op, 116)) or al_bool(al_num_eq(op, 117)))) and
+                al_bool((not al_num_eq(nth(1, ins), nth(2, ins))))
+            )
+        )
+        if (al_truthy(need_p) and
+            (not (pairp(prev) and
+                al_num_eq(head(prev), 168) and
+                al_num_eq(nth(1, prev), nth(1, ins)) and
+                al_num_eq(nth(2, prev), nth(1, ins))))):
+            d = nth(1, ins)
+            return xa_be_x64_xs_dep_break(tail(xs), ins, cons(ins, cons([168, d, d], acc)))
+        else:
+            return xa_be_x64_xs_dep_break(tail(xs), ins, cons(ins, acc))
+
+# Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` so `<` and `>` share one
+# predictable `jne` and `jb` only fires on NaN (0% taken on finite floats), also dropping `jmp Lt` when `Lt` follows.
+# local
+def xa_be_x64_fcmp_br_opt(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        i0 = head(xs)
+        r1 = tail(xs)
+        i1 = (head(r1) if pairp(r1) else None)
+        r2 = (tail(r1) if pairp(r1) else None)
+        i2 = (head(r2) if pairp(r2) else None)
+        if (al_num_eq(head(i0), 5) and
+            al_equal(nth(1, i0), "b") and
+            pairp(i1) and
+            al_num_eq(head(i1), 5) and
+            al_equal(nth(1, i1), "e") and
+            (not al_equal(nth(2, i0), nth(2, i1))) and
+            pairp(i2)):
+            lf = nth(2, i0)
+            lt = nth(2, i1)
+            if (al_num_eq(head(i2), 7) and al_equal(nth(1, i2), lf)):
+                r3 = tail(r2)
+                fall_t = (pairp(r3) and (al_bool(al_num_eq(head(head(r3)), 0)) and al_equal(nth(1, head(r3)), lt)))
+                a1 = cons([5, "b", lf], cons([5, "ne", lf], acc))
+                return xa_be_x64_fcmp_br_opt(r3, (a1 if al_truthy(fall_t) else cons([7, lt], a1)))
+            elif (al_num_eq(head(i2), 0) and al_equal(nth(1, i2), lf)):
+                return xa_be_x64_fcmp_br_opt(r2, cons([7, lt], cons([5, "b", lf], cons([5, "ne", lf], acc))))
+            else:
+                return xa_be_x64_fcmp_br_opt(r1, cons(i0, acc))
+        else:
+            return xa_be_x64_fcmp_br_opt(r1, cons(i0, acc))
+
 # Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
 # store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
-# liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`. Bits
-# 127:64 of an XMM register are unobservable in such a function, so only the low lanes must be preserved.
+# liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
+# low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).
 def xa_be_x64_xs_peep(ir, fr, has_fp_get_p, safe_slot_min):
-    if ((ir is None) or
-        al_truthy(xa_be_x64_fr_has_simd(fr)) or
-        (not al_truthy(xa_be_x64_xs_scalar_ir_p(ir, None)))):
+    if (ir is None):
         return ir
     else:
-        f = (
+        s1 = (
             ir
-            if (al_truthy(has_fp_get_p) or al_truthy(xa_be_x64_fr_frameless_p(fr)))
-            else xa_be_x64_xs_fwd(ir, safe_slot_min, None, None, None)
+            if (al_truthy(xa_be_x64_fr_has_simd(fr)) or (not al_truthy(xa_be_x64_xs_scalar_ir_p(ir, None))))
+            else (
+                lambda f:
+                    xa_be_x64_xs_bwd(reverse(f), 65535, None, None)
+            )((
+                    ir
+                    if (al_truthy(has_fp_get_p) or al_truthy(xa_be_x64_fr_frameless_p(fr)))
+                    else xa_be_x64_xs_fwd(ir, safe_slot_min, None, None, None)
+                ))
         )
-        return xa_be_x64_xs_bwd(reverse(f), 65535, None, None)
+        return xa_be_x64_xs_dep_break(xa_be_x64_fcmp_br_opt(s1, None), None, None)
 

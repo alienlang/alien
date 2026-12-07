@@ -4104,11 +4104,13 @@ xa_be_x64_emit_nursery_win(Ro, Lmiss, LastCc, LastLbl, St) ->
     xa_be_x64_emit([5, LastCc, LastLbl], _Th8).
 
 %% Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
-%% (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
-%% through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+%% (`gs:[65488] == 0`, `gs:[65496] == 0`), sandbox mode `gs:[320]` is 0 or 3 (`xa-try`), and `gs:[40] <=u ro <u gs:[56]`,
+%% falling through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
 % local
 xa_be_x64_emit_old_win(Ro, Lno, St) ->
-    _Th1 = St,
+    Lr = xa_be_x64_new_lbl(".Lsbo_", St),
+    Lok = al_car(Lr),
+    _Th1 = al_cdr(Lr),
     _Th2 = xa_be_x64_emit([70, 10, 65488], _Th1),
     _Th3 = xa_be_x64_emit([28, 10, 10], _Th2),
     _Th4 = xa_be_x64_emit([5, "ne", Lno], _Th3),
@@ -4117,13 +4119,16 @@ xa_be_x64_emit_old_win(Ro, Lno, St) ->
     _Th7 = xa_be_x64_emit([5, "ne", Lno], _Th6),
     _Th8 = xa_be_x64_emit([70, 10, 320], _Th7),
     _Th9 = xa_be_x64_emit([28, 10, 10], _Th8),
-    _Th10 = xa_be_x64_emit([5, "ne", Lno], _Th9),
-    _Th11 = xa_be_x64_emit([70, 10, 40], _Th10),
-    _Th12 = xa_be_x64_emit([22, Ro, 10], _Th11),
-    _Th13 = xa_be_x64_emit([5, "b", Lno], _Th12),
-    _Th14 = xa_be_x64_emit([70, 10, 56], _Th13),
+    _Th10 = xa_be_x64_emit([5, "e", Lok], _Th9),
+    _Th11 = xa_be_x64_emit([10, 10, 3], _Th10),
+    _Th12 = xa_be_x64_emit([5, "ne", Lno], _Th11),
+    _Th13 = xa_be_x64_emit([0, Lok], _Th12),
+    _Th14 = xa_be_x64_emit([70, 10, 40], _Th13),
     _Th15 = xa_be_x64_emit([22, Ro, 10], _Th14),
-    xa_be_x64_emit([5, "ae", Lno], _Th15).
+    _Th16 = xa_be_x64_emit([5, "b", Lno], _Th15),
+    _Th17 = xa_be_x64_emit([70, 10, 56], _Th16),
+    _Th18 = xa_be_x64_emit([22, Ro, 10], _Th17),
+    xa_be_x64_emit([5, "ae", Lno], _Th18).
 
 %% Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
 %% Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests

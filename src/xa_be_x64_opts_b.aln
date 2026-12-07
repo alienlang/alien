@@ -2650,10 +2650,10 @@
 ;; of an XMM register (it disqualifies the whole function; unknown future opcodes count as vector ops).
 (def xa-be-x64-xs-class (op)
   (case op
-    ((79 80 86 87 88 89 90 91 92 93 94 95 96 105 114 115 116 117 118 119 152 161 162 168 184 185 196 197) 1)
+    ((79 80 86 87 88 89 90 91 92 93 94 95 96 105 114 115 116 117 118 119 152 161 162 168 180 184 185 196 197) 1)
     ((5 6 7 8 9 21 46 47 48 49 50 53 59 60) 2)
     ((81 82 83 84 85 97 98 99 100 101 102 106 107 108 109 110 111 112 113 121 122 123 124 125 126 127 128 129 130
-      131 132 133 134 151 153 154 155 156 157 158 159 160 164 165 166 167 169 170 171 172 173 174 175 176 179 180 181)
+      131 132 133 134 151 153 154 155 156 157 158 159 160 164 165 166 167 169 170 171 172 173 174 175 176 179 181)
      3)
     (else (if (fx>= op 192) 3 0))))
 
@@ -2671,7 +2671,7 @@
 ;; is overwritten without being read. Read-modify-write ops (`addsd`, `cvtsd2ss`, `addss`, `vfmadd`) only read.
 (def xa-be-x64-xs-ud (ins)
   (case (car ins)
-    ((79 92 95 114 196 197) (fxshl 1 (fx+ 16 (nth 1 ins))))
+    ((79 92 95 114 180 196 197) (fxshl 1 (fx+ 16 (nth 1 ins))))
     ((80 93) (fxshl 1 (nth 2 ins)))
     ((96 115) (fxshl 1 (nth 3 ins)))
     ((90 94 116 152) (fxor (fxshl 1 (fx+ 16 (nth 1 ins))) (fxshl 1 (nth 2 ins))))
@@ -2696,23 +2696,23 @@
 ;; The XMM register an allowed scalar op writes, fully or partially, or -1 when it writes none.
 (def xa-be-x64-xs-dst (ins)
   (case (car ins)
-    ((79 86 87 88 89 90 92 94 95 114 116 117 118 119 152 161 162 168 184 185 196 197) (nth 1 ins))
+    ((79 86 87 88 89 90 92 94 95 114 116 117 118 119 152 161 162 168 180 184 185 196 197) (nth 1 ins))
     (else -1)))
 
 ;; True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register
-;; copy, a GPR move, a frame load or a zero idiom), so it can be deleted once that register is dead.
+;; copy, a GPR move, a frame/pool load or a zero idiom), so it can be deleted once that register is dead.
 (def xa-be-x64-xs-pure-def-p (ins)
   (case (car ins)
-    ((79 94 152) t)
+    ((79 94 152 180) t)
     ((95 114) (fx= (nth 2 ins) 5))
     (168 (fx= (nth 1 ins) (nth 2 ins)))
     (else nil)))
 
-;; Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, GPR move, int conversion, copy, `sqrtsd`,
-;; `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
+;; Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, pool load, GPR move, int conversion, copy,
+;; `sqrtsd`, `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
 (def xa-be-x64-xs-retarget (ins b)
   (case (car ins)
-    ((79 92 90 94 116 152) (list (car ins) b (nth 2 ins)))
+    ((79 92 90 94 116 152 180) (list (car ins) b (nth 2 ins)))
     ((95 114) (list (car ins) b (nth 2 ins) (nth 3 ins)))
     ((196 197) (list (car ins) b (nth 2 ins) (nth 3 ins) (nth 4 ins) (nth 5 ins)))
     (else nil)))
@@ -2870,17 +2870,64 @@
          (let ((st (xa-be-x64-xs-fwd-step ins smin sm em)))
            (xa-be-x64-xs-fwd r1 smin (car st) (cdr st) (cons ins acc))))))))
 
+;; Break partial-register false XMM dependencies before `cvtsi2sd d, r` and cross-register `sqrtsd`/`cvtss2sd`/
+;; `cvtsd2ss` (`d != s`) by inserting a 0-latency `pxor d, d` (op 168, flag-preserving) unless `prev` already zeroed `d`.
+(def- xa-be-x64-xs-dep-break (xs prev acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs))
+           (op (car ins))
+           (need-p (or (fx= op 92)
+                       (and (or (fx= op 90) (fx= op 116) (fx= op 117))
+                            (not (fx= (nth 1 ins) (nth 2 ins)))))))
+      (if (and need-p (not (and (pairp prev) (fx= (car prev) 168)
+                                (fx= (nth 1 prev) (nth 1 ins)) (fx= (nth 2 prev) (nth 1 ins)))))
+        (let ((d (nth 1 ins)))
+          (xa-be-x64-xs-dep-break (cdr xs) ins (cons ins (cons (list 168 d d) acc))))
+        (xa-be-x64-xs-dep-break (cdr xs) ins (cons ins acc))))))
+
+;; Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` so `<` and `>` share one
+;; predictable `jne` and `jb` only fires on NaN (0% taken on finite floats), also dropping `jmp Lt` when `Lt` follows.
+(def- xa-be-x64-fcmp-br-opt (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((i0 (car xs))
+           (r1 (cdr xs))
+           (i1 (if (pairp r1) (car r1) nil))
+           (r2 (if (pairp r1) (cdr r1) nil))
+           (i2 (if (pairp r2) (car r2) nil)))
+      (if (and (fx= (car i0) 5) (equal (nth 1 i0) "b")
+               (pairp i1) (fx= (car i1) 5) (equal (nth 1 i1) "e")
+               (not (equal (nth 2 i0) (nth 2 i1)))
+               (pairp i2))
+        (let ((lf (nth 2 i0))
+              (lt (nth 2 i1)))
+          (cond
+            ((and (fx= (car i2) 7) (equal (nth 1 i2) lf))
+             (let* ((r3 (cdr r2))
+                    (fall-t (and (pairp r3) (fx= (car (car r3)) 0) (equal (nth 1 (car r3)) lt)))
+                    (a1 (cons (list 5 "b" lf) (cons (list 5 "ne" lf) acc))))
+               (xa-be-x64-fcmp-br-opt r3 (if fall-t a1 (cons (list 7 lt) a1)))))
+            ((and (fx= (car i2) 0) (equal (nth 1 i2) lf))
+             (xa-be-x64-fcmp-br-opt r2
+               (cons (list 7 lt) (cons (list 5 "b" lf) (cons (list 5 "ne" lf) acc)))))
+            (t (xa-be-x64-fcmp-br-opt r1 (cons i0 acc)))))
+        (xa-be-x64-fcmp-br-opt r1 (cons i0 acc))))))
+
 ;; Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
 ;; store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
-;; liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`. Bits
-;; 127:64 of an XMM register are unobservable in such a function, so only the low lanes must be preserved.
+;; liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
+;; low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).
 (def xa-be-x64-xs-peep (ir fr has-fp-get-p safe-slot-min)
-  (if (or (null ir) (xa-be-x64-fr-has-simd fr) (not (xa-be-x64-xs-scalar-ir-p ir nil)))
+  (if (null ir)
     ir
-    (let ((f (if (or has-fp-get-p (xa-be-x64-fr-frameless-p fr))
-               ir
-               (xa-be-x64-xs-fwd ir safe-slot-min nil nil nil))))
-      (xa-be-x64-xs-bwd (reverse f) 65535 nil nil))))
+    (let ((s1 (if (or (xa-be-x64-fr-has-simd fr) (not (xa-be-x64-xs-scalar-ir-p ir nil)))
+                ir
+                (let ((f (if (or has-fp-get-p (xa-be-x64-fr-frameless-p fr))
+                           ir
+                           (xa-be-x64-xs-fwd ir safe-slot-min nil nil nil))))
+                  (xa-be-x64-xs-bwd (reverse f) 65535 nil nil)))))
+      (xa-be-x64-xs-dep-break (xa-be-x64-fcmp-br-opt s1 nil) nil nil))))
 
 ;; Branch-site edge-stub hoisting: `cmp/test; (5 cc Ls)` whose taken arm is an out-of-line edge-copy stub
 ;; `Ls: m1 [m2]; (7 Lt)` becomes `m1 [m2]; cmp/test; (5 cc Lt)` when every stub move is a flag-free frame/register
