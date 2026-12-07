@@ -1,38 +1,124 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 852" width="640" height="852" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="AlienOS SMP and virtio-net benchmark">
-<rect x="0.5" y="0.5" width="639" height="851" rx="12" fill="#ffffff" stroke="#d1d5db"/>
-<text x="20" y="34" font-size="18" font-weight="700" fill="#111827">AlienOS SMP + VirtIO-Net under nested KVM</text>
-<text x="20" y="54" font-size="12" fill="#4b5563">Median of 31 rotated rounds on pinned CPUs 16-19. Alien-S vs bare-metal C -O3 and Linux.</text>
-<text x="20" y="84" font-size="16" font-weight="700" fill="#111827">UDP echo round trip, 64 B</text>
-<text x="20" y="100" font-size="11" fill="#4b5563">Wire client to guest service and back; lower is better</text>
-<text x="20" y="123" font-size="12" fill="#1f2937">AlienOS, poll device</text><rect x="220" y="111" width="159" height="16" rx="3" fill="#7c3aed"/><text x="385" y="124" font-size="11" fill="#374151">10.54 µs</text>
-<text x="20" y="145" font-size="12" fill="#1f2937">C -O3, poll device</text><rect x="220" y="133" width="160" height="16" rx="3" fill="#64748b"/><text x="386" y="146" font-size="11" fill="#374151">10.58 µs</text>
-<text x="20" y="167" font-size="12" fill="#1f2937">AlienOS, doorbell exit</text><rect x="220" y="155" width="330" height="16" rx="3" fill="#7c3aed"/><text x="556" y="168" font-size="11" fill="#374151">21.82 µs</text>
-<text x="20" y="189" font-size="12" fill="#1f2937">C -O3, doorbell exit</text><rect x="220" y="177" width="326" height="16" rx="3" fill="#64748b"/><text x="552" y="190" font-size="11" fill="#374151">21.62 µs</text>
-<text x="20" y="211" font-size="12" fill="#1f2937">Linux Unix, spin server</text><rect x="220" y="199" width="133" height="16" rx="3" fill="#0284c7"/><text x="359" y="212" font-size="11" fill="#374151">8.80 µs</text>
-<text x="20" y="233" font-size="12" fill="#1f2937">Linux Unix socketpair</text><rect x="220" y="221" width="236" height="16" rx="3" fill="#0284c7"/><text x="462" y="234" font-size="11" fill="#374151">15.63 µs</text>
-<text x="20" y="255" font-size="12" fill="#1f2937">Linux UDP loopback</text><rect x="220" y="243" width="283" height="16" rx="3" fill="#0284c7"/><text x="509" y="256" font-size="11" fill="#374151">18.76 µs</text>
-<text x="20" y="296" font-size="16" font-weight="700" fill="#111827">Network leaf cost per frame</text>
-<text x="20" y="312" font-size="11" fill="#4b5563">Direct calls, no VM exits; lower is better</text>
-<text x="20" y="335" font-size="12" fill="#1f2937">echo 64 B, Alien-S</text><rect x="220" y="323" width="108" height="16" rx="3" fill="#7c3aed"/><text x="334" y="336" font-size="11" fill="#374151">209.98 cyc</text>
-<text x="20" y="357" font-size="12" fill="#1f2937">echo 64 B, C -O3</text><rect x="220" y="345" width="100" height="16" rx="3" fill="#64748b"/><text x="326" y="358" font-size="11" fill="#374151">194.04 cyc</text>
-<text x="20" y="379" font-size="12" fill="#1f2937">echo 1472 B, Alien-S</text><rect x="220" y="367" width="316" height="16" rx="3" fill="#7c3aed"/><text x="542" y="380" font-size="11" fill="#374151">610.82 cyc</text>
-<text x="20" y="401" font-size="12" fill="#1f2937">echo 1472 B, C -O3</text><rect x="220" y="389" width="330" height="16" rx="3" fill="#64748b"/><text x="556" y="402" font-size="11" fill="#374151">637.49 cyc</text>
-<text x="20" y="423" font-size="12" fill="#1f2937">HTTP GET, Alien-S</text><rect x="220" y="411" width="115" height="16" rx="3" fill="#7c3aed"/><text x="341" y="424" font-size="11" fill="#374151">223.92 cyc</text>
-<text x="20" y="445" font-size="12" fill="#1f2937">HTTP GET, C -O3</text><rect x="220" y="433" width="117" height="16" rx="3" fill="#64748b"/><text x="343" y="446" font-size="11" fill="#374151">226.34 cyc</text>
-<text x="20" y="467" font-size="12" fill="#1f2937">RPC add, Alien-S</text><rect x="220" y="455" width="107" height="16" rx="3" fill="#7c3aed"/><text x="333" y="468" font-size="11" fill="#374151">206.96 cyc</text>
-<text x="20" y="489" font-size="12" fill="#1f2937">RPC add, C -O3</text><rect x="220" y="477" width="96" height="16" rx="3" fill="#64748b"/><text x="322" y="490" font-size="11" fill="#374151">186.00 cyc</text>
-<text x="20" y="530" font-size="16" font-weight="700" fill="#111827">Preemptive scheduling</text>
-<text x="20" y="546" font-size="11" fill="#4b5563">Counting domains beside a never-yielding spinner; higher is better</text>
-<text x="20" y="569" font-size="12" fill="#1f2937">1 vCPU, Alien-S</text><rect x="220" y="557" width="74" height="16" rx="3" fill="#7c3aed"/><text x="300" y="570" font-size="11" fill="#374151">369.91 M/s</text>
-<text x="20" y="591" font-size="12" fill="#1f2937">1 vCPU, C -O3</text><rect x="220" y="579" width="76" height="16" rx="3" fill="#64748b"/><text x="302" y="592" font-size="11" fill="#374151">380.10 M/s</text>
-<text x="20" y="613" font-size="12" fill="#1f2937">2 vCPU, Alien-S</text><rect x="220" y="601" width="164" height="16" rx="3" fill="#7c3aed"/><text x="390" y="614" font-size="11" fill="#374151">819.03 M/s</text>
-<text x="20" y="635" font-size="12" fill="#1f2937">2 vCPU, C -O3</text><rect x="220" y="623" width="158" height="16" rx="3" fill="#64748b"/><text x="384" y="636" font-size="11" fill="#374151">792.59 M/s</text>
-<text x="20" y="657" font-size="12" fill="#1f2937">4 vCPU, Alien-S</text><rect x="220" y="645" width="328" height="16" rx="3" fill="#7c3aed"/><text x="554" y="658" font-size="11" fill="#374151">1638.86 M/s</text>
-<text x="20" y="679" font-size="12" fill="#1f2937">4 vCPU, C -O3</text><rect x="220" y="667" width="330" height="16" rx="3" fill="#64748b"/><text x="556" y="680" font-size="11" fill="#374151">1645.84 M/s</text>
-<text x="20" y="720" font-size="16" font-weight="700" fill="#111827">TLB shootdown on capability revoke</text>
-<text x="20" y="736" font-size="11" fill="#4b5563">Unmap, IPI 0x40, every acknowledgement; lower is better</text>
-<text x="20" y="759" font-size="12" fill="#1f2937">2 vCPU (1 target), Alien-S</text><rect x="220" y="747" width="288" height="16" rx="3" fill="#7c3aed"/><text x="514" y="760" font-size="11" fill="#374151">24.41 µs</text>
-<text x="20" y="781" font-size="12" fill="#1f2937">2 vCPU (1 target), C -O3</text><rect x="220" y="769" width="292" height="16" rx="3" fill="#64748b"/><text x="518" y="782" font-size="11" fill="#374151">24.71 µs</text>
-<text x="20" y="803" font-size="12" fill="#1f2937">4 vCPU (3 targets), Alien-S</text><rect x="220" y="791" width="330" height="16" rx="3" fill="#7c3aed"/><text x="556" y="804" font-size="11" fill="#374151">27.91 µs</text>
-<text x="20" y="825" font-size="12" fill="#1f2937">4 vCPU (3 targets), C -O3</text><rect x="220" y="813" width="329" height="16" rx="3" fill="#64748b"/><text x="555" y="826" font-size="11" fill="#374151">27.88 µs</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 1211" width="420" height="1211" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="AlienOS SMP and virtio-net benchmark">
+<rect x="0.5" y="0.5" width="419" height="1210" rx="12" fill="#ffffff" stroke="#d1d5db"/>
+<text x="18" y="32" font-size="19.5" font-weight="700" fill="#111827">AlienOS SMP + VirtIO-Net (KVM)</text>
+<text x="18" y="54" font-size="14.5" fill="#4b5563">Median of 31 rotated rounds, CPUs 20-23.</text>
+<text x="18" y="73" font-size="14.5" fill="#4b5563">Alien-S vs bare-metal C -O3 and Linux.</text>
+<rect x="18" y="87" width="12" height="12" rx="3" fill="#7c3aed"/>
+<text x="36" y="98" font-size="14.5" font-weight="600" fill="#1f2937">Alien-S</text>
+<rect x="110" y="87" width="12" height="12" rx="3" fill="#64748b"/>
+<text x="128" y="98" font-size="14.5" font-weight="600" fill="#1f2937">C -O3</text>
+<rect x="196" y="87" width="12" height="12" rx="3" fill="#0284c7"/>
+<text x="214" y="98" font-size="14.5" font-weight="600" fill="#1f2937">Linux</text>
+<line x1="18" y1="105" x2="402" y2="105" stroke="#e5e7eb" stroke-width="1"/>
+<text x="18" y="125" font-size="18" font-weight="700" fill="#111827">UDP echo round trip, 64 B</text>
+<text x="18" y="144" font-size="14.5" fill="#4b5563">Wire client to guest and back (lower is better)</text>
+<text x="18" y="163" font-size="15.5" fill="#1f2937">AlienOS, poll device</text>
+<text x="402" y="163" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">10.70 us</text>
+<rect x="18" y="168" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="168" width="180" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="197" font-size="15.5" fill="#1f2937">C -O3, poll device</text>
+<text x="402" y="197" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">10.66 us</text>
+<rect x="18" y="202" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="202" width="179" height="10" rx="4" fill="#64748b"/>
+<text x="18" y="231" font-size="15.5" fill="#1f2937">AlienOS, doorbell exit</text>
+<text x="402" y="231" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">22.82 us</text>
+<rect x="18" y="236" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="236" width="384" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="265" font-size="15.5" fill="#1f2937">C -O3, doorbell exit</text>
+<text x="402" y="265" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">22.84 us</text>
+<rect x="18" y="270" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="270" width="384" height="10" rx="4" fill="#64748b"/>
+<text x="18" y="299" font-size="15.5" fill="#1f2937">Linux Unix, spin server</text>
+<text x="402" y="299" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">8.92 us</text>
+<rect x="18" y="304" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="304" width="150" height="10" rx="4" fill="#0284c7"/>
+<text x="18" y="333" font-size="15.5" fill="#1f2937">Linux Unix socketpair</text>
+<text x="402" y="333" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">15.70 us</text>
+<rect x="18" y="338" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="338" width="264" height="10" rx="4" fill="#0284c7"/>
+<text x="18" y="367" font-size="15.5" fill="#1f2937">Linux UDP loopback</text>
+<text x="402" y="367" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">19.07 us</text>
+<rect x="18" y="372" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="372" width="321" height="10" rx="4" fill="#0284c7"/>
+<line x1="18" y1="403" x2="402" y2="403" stroke="#e5e7eb" stroke-width="1"/>
+<text x="18" y="423" font-size="18" font-weight="700" fill="#111827">Network &amp; sched leaf cost</text>
+<text x="18" y="442" font-size="14.5" fill="#4b5563">Direct calls, no VM exits (lower is better)</text>
+<text x="18" y="461" font-size="15.5" fill="#1f2937">echo 64 B, Alien-S</text>
+<text x="402" y="461" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">160.49 cyc</text>
+<rect x="18" y="466" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="466" width="107" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="495" font-size="15.5" fill="#1f2937">echo 64 B, C -O3</text>
+<text x="402" y="495" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">155.00 cyc</text>
+<rect x="18" y="500" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="500" width="103" height="10" rx="4" fill="#64748b"/>
+<text x="18" y="529" font-size="15.5" fill="#1f2937">echo 1472 B, Alien-S</text>
+<text x="402" y="529" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">527.47 cyc</text>
+<rect x="18" y="534" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="534" width="351" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="563" font-size="15.5" fill="#1f2937">echo 1472 B, C -O3</text>
+<text x="402" y="563" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">577.74 cyc</text>
+<rect x="18" y="568" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="568" width="384" height="10" rx="4" fill="#64748b"/>
+<text x="18" y="597" font-size="15.5" fill="#1f2937">HTTP GET, Alien-S</text>
+<text x="402" y="597" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">175.33 cyc</text>
+<rect x="18" y="602" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="602" width="117" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="631" font-size="15.5" fill="#1f2937">HTTP GET, C -O3</text>
+<text x="402" y="631" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">187.87 cyc</text>
+<rect x="18" y="636" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="636" width="125" height="10" rx="4" fill="#64748b"/>
+<text x="18" y="665" font-size="15.5" fill="#1f2937">sched_tick, Alien-S</text>
+<text x="402" y="665" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">64.95 cyc</text>
+<rect x="18" y="670" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="670" width="43" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="699" font-size="15.5" fill="#1f2937">sched_tick, C -O3</text>
+<text x="402" y="699" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">72.04 cyc</text>
+<rect x="18" y="704" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="704" width="48" height="10" rx="4" fill="#64748b"/>
+<line x1="18" y1="735" x2="402" y2="735" stroke="#e5e7eb" stroke-width="1"/>
+<text x="18" y="755" font-size="18" font-weight="700" fill="#111827">Preemptive scheduling</text>
+<text x="18" y="774" font-size="14.5" fill="#4b5563">Work beside spinner (higher is better)</text>
+<text x="18" y="793" font-size="15.5" fill="#1f2937">1 vCPU, Alien-S</text>
+<text x="402" y="793" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">370.9 M/s</text>
+<rect x="18" y="798" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="798" width="88" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="827" font-size="15.5" fill="#1f2937">1 vCPU, C -O3</text>
+<text x="402" y="827" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">373.5 M/s</text>
+<rect x="18" y="832" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="832" width="89" height="10" rx="4" fill="#64748b"/>
+<text x="18" y="861" font-size="15.5" fill="#1f2937">2 vCPU, Alien-S</text>
+<text x="402" y="861" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">782.6 M/s</text>
+<rect x="18" y="866" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="866" width="186" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="895" font-size="15.5" fill="#1f2937">2 vCPU, C -O3</text>
+<text x="402" y="895" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">790.7 M/s</text>
+<rect x="18" y="900" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="900" width="187" height="10" rx="4" fill="#64748b"/>
+<text x="18" y="929" font-size="15.5" fill="#1f2937">4 vCPU, Alien-S</text>
+<text x="402" y="929" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">1620.1 M/s</text>
+<rect x="18" y="934" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="934" width="384" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="963" font-size="15.5" fill="#1f2937">4 vCPU, C -O3</text>
+<text x="402" y="963" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">1612.4 M/s</text>
+<rect x="18" y="968" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="968" width="382" height="10" rx="4" fill="#64748b"/>
+<line x1="18" y1="999" x2="402" y2="999" stroke="#e5e7eb" stroke-width="1"/>
+<text x="18" y="1019" font-size="18" font-weight="700" fill="#111827">TLB shootdown on revoke</text>
+<text x="18" y="1038" font-size="14.5" fill="#4b5563">Unmap, IPI 0x40, all acks (lower is better)</text>
+<text x="18" y="1057" font-size="15.5" fill="#1f2937">2 vCPU (1 target), Alien-S</text>
+<text x="402" y="1057" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">24.85 us</text>
+<rect x="18" y="1062" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="1062" width="336" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="1091" font-size="15.5" fill="#1f2937">2 vCPU (1 target), C -O3</text>
+<text x="402" y="1091" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">24.89 us</text>
+<rect x="18" y="1096" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="1096" width="337" height="10" rx="4" fill="#64748b"/>
+<text x="18" y="1125" font-size="15.5" fill="#1f2937">4 vCPU (3 targets), Alien-S</text>
+<text x="402" y="1125" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">28.37 us</text>
+<rect x="18" y="1130" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="1130" width="384" height="10" rx="4" fill="#7c3aed"/>
+<text x="18" y="1159" font-size="15.5" fill="#1f2937">4 vCPU (3 targets), C -O3</text>
+<text x="402" y="1159" font-size="15.5" font-weight="600" fill="#111827" text-anchor="end">28.13 us</text>
+<rect x="18" y="1164" width="384" height="10" rx="4" fill="#f1f5f9"/>
+<rect x="18" y="1164" width="381" height="10" rx="4" fill="#64748b"/>
 </svg>

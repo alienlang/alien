@@ -225,7 +225,142 @@
     (let ((r (xa-os-il-round fns (xa-os-il-fmap fns (map)) max-insts k nil nil)))
       (if (nth 2 r) (xa-os-il-rounds (nth 0 r) max-insts (nth 1 r) (- rounds 1)) (nth 0 r)))))
 
-;; Inlines module leaves of at most `max-insts` instructions and recomputes the effect summaries.
+;; True when operand `op` is a 32-bit unsigned integer immediate `[0, 2^32 - 1]`.
+(def xa-os-il-imm-u32-p (op)
+  (and (pairp op) (eq (car op) 'imm-i) (numberp (nth 1 op)) (not (f64p (nth 1 op)))
+       (>= (nth 1 op) 0) (<= (nth 1 op) 4294967295)))
+
+;; Returns the variable name if `op` is `(var name)`, else nil.
+(def xa-os-il-var-name (op)
+  (if (and (pairp op) (eq (car op) 'var)) (nth 1 op) nil))
+
+;; True when `op` is statically guaranteed to have all upper 32 bits clear (`0 <= op <= 2^32 - 1`).
+(def xa-os-il-lo32-p (op lo32)
+  (or (xa-os-il-imm-u32-p op)
+      (let ((vn (xa-os-il-var-name op)))
+        (and vn (not (null (get lo32 vn)))))))
+
+;; Scans instructions of one block to record `i64` `lo32` masks and `shl x 32` definitions in SSA.
+(def xa-os-il-scan-lo-insts (insts i n lo32 shl32)
+  (if (>= i n)
+    (cons lo32 shl32)
+    (let* ((ins (vec-ref insts i))
+           (dsts (xa-air-inst-dsts ins))
+           (op (xa-air-inst-op ins))
+           (args (xa-air-inst-args ins))
+           (dn (if (and (pairp dsts) (null (cdr dsts)) (equal (nth 1 (car dsts)) "i64")) (nth 0 (car dsts)) nil)))
+      (cond
+        ((and dn (equal op "l.and") (= (length args) 2)
+              (or (xa-os-il-imm-u32-p (nth 0 args)) (xa-os-il-imm-u32-p (nth 1 args))))
+         (xa-os-il-scan-lo-insts insts (+ i 1) n (put lo32 dn t) shl32))
+        ((and dn (equal op "l.shl") (= (length args) 2) (equal (nth 1 args) '(imm-i 32)))
+         (xa-os-il-scan-lo-insts insts (+ i 1) n lo32 (put shl32 dn (nth 0 args))))
+        (t (xa-os-il-scan-lo-insts insts (+ i 1) n lo32 shl32))))))
+
+;; Scans all blocks of a function for `lo32` and `shl32` SSA facts.
+(def xa-os-il-scan-lo-blks (blocks i n lo32 shl32)
+  (if (>= i n)
+    (cons lo32 shl32)
+    (let* ((insts (xa-air-blk-insts (vec-ref blocks i)))
+           (r (xa-os-il-scan-lo-insts insts 0 (vec-len insts) lo32 shl32)))
+      (xa-os-il-scan-lo-blks blocks (+ i 1) n (car r) (cdr r)))))
+
+;; Scans instructions of one block for `i64` `(l.or (l.shl hi 32) lo)` packed-pair definitions.
+(def xa-os-il-scan-pack-insts (insts i n lo32 shl32 pack)
+  (if (>= i n)
+    pack
+    (let* ((ins (vec-ref insts i))
+           (dsts (xa-air-inst-dsts ins))
+           (op (xa-air-inst-op ins))
+           (args (xa-air-inst-args ins))
+           (dn (if (and (pairp dsts) (null (cdr dsts)) (equal (nth 1 (car dsts)) "i64")) (nth 0 (car dsts)) nil)))
+      (if (and dn (equal op "l.or") (= (length args) 2))
+        (let* ((a (nth 0 args))
+               (b (nth 1 args))
+               (va (xa-os-il-var-name a))
+               (vb (xa-os-il-var-name b))
+               (ha (if va (get shl32 va) nil))
+               (hb (if vb (get shl32 vb) nil)))
+          (cond
+            ((and ha (xa-os-il-lo32-p b lo32))
+             (xa-os-il-scan-pack-insts insts (+ i 1) n lo32 shl32 (put pack dn (cons ha b))))
+            ((and hb (xa-os-il-lo32-p a lo32))
+             (xa-os-il-scan-pack-insts insts (+ i 1) n lo32 shl32 (put pack dn (cons hb a))))
+            (t (xa-os-il-scan-pack-insts insts (+ i 1) n lo32 shl32 pack))))
+        (xa-os-il-scan-pack-insts insts (+ i 1) n lo32 shl32 pack)))))
+
+;; Scans all blocks of a function for packed `(hi << 32) | lo` definitions.
+(def xa-os-il-scan-pack-blks (blocks i n lo32 shl32 pack)
+  (if (>= i n)
+    pack
+    (let ((insts (xa-air-blk-insts (vec-ref blocks i))))
+      (xa-os-il-scan-pack-blks blocks (+ i 1) n lo32 shl32
+        (xa-os-il-scan-pack-insts insts 0 (vec-len insts) lo32 shl32 pack)))))
+
+;; Rewrites `i64` unpacks of `(hi << 32) | lo` (`l.and p 0xffffffff` -> `lo`, `l.shr p 32` -> `hi` when `lo32(hi)`).
+(def xa-os-il-rw-pack-inst (ins lo32 pack)
+  (let ((op (xa-air-inst-op ins))
+        (args (xa-air-inst-args ins))
+        (dsts (xa-air-inst-dsts ins)))
+    (cond
+      ((and (equal op "l.and") (= (length args) 2) (= (length dsts) 1) (equal (nth 1 (car dsts)) "i64")
+            (or (equal (nth 1 args) '(imm-i 4294967295)) (equal (nth 0 args) '(imm-i 4294967295))))
+       (let* ((vo (if (equal (nth 1 args) '(imm-i 4294967295)) (nth 0 args) (nth 1 args)))
+              (vn (xa-os-il-var-name vo))
+              (hit (if vn (get pack vn) nil)))
+         (if hit
+           (cons t (xa-air-mk-inst dsts "l.add" (list (cdr hit) '(imm-i 0)) nil
+                                   (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+           (cons nil ins))))
+      ((and (equal op "l.shr") (= (length args) 2) (= (length dsts) 1) (equal (nth 1 (car dsts)) "i64")
+            (equal (nth 1 args) '(imm-i 32)))
+       (let* ((vn (xa-os-il-var-name (nth 0 args)))
+              (hit (if vn (get pack vn) nil)))
+         (if (and hit (xa-os-il-lo32-p (car hit) lo32))
+           (cons t (xa-air-mk-inst dsts "l.add" (list (car hit) '(imm-i 0)) nil
+                                   (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+           (cons nil ins))))
+      (t (cons nil ins)))))
+
+;; Rewrites pack-unpack instructions across one block, returning `(changed . new-insts)`.
+(def xa-os-il-rw-pack-insts (insts i n lo32 pack acc chg)
+  (if (>= i n)
+    (cons chg (if chg (xa-air-list-to-vec (reverse acc)) insts))
+    (let ((r (xa-os-il-rw-pack-inst (vec-ref insts i) lo32 pack)))
+      (xa-os-il-rw-pack-insts insts (+ i 1) n lo32 pack (cons (cdr r) acc) (or chg (car r))))))
+
+;; Rewrites pack-unpack instructions across all blocks of a function.
+(def xa-os-il-rw-pack-blks (blocks i n lo32 pack acc chg)
+  (if (>= i n)
+    (cons chg (if chg (xa-air-list-to-vec (reverse acc)) blocks))
+    (let* ((b (vec-ref blocks i))
+           (insts (xa-air-blk-insts b))
+           (r (xa-os-il-rw-pack-insts insts 0 (vec-len insts) lo32 pack nil nil))
+           (nb (if (car r)
+                 (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                                (cdr r) (xa-air-blk-term b) (xa-air-blk-attrs b))
+                 b)))
+      (xa-os-il-rw-pack-blks blocks (+ i 1) n lo32 pack (cons nb acc) (or chg (car r))))))
+
+;; Folds 32+32-bit pack/unpack pairs in one SSA function after inlining.
+(def xa-os-il-fold-pack-fn (f)
+  (let* ((blocks (xa-air-fn-blocks f))
+         (n (vec-len blocks))
+         (lo-shl (xa-os-il-scan-lo-blks blocks 0 n (map) (map)))
+         (pack (xa-os-il-scan-pack-blks blocks 0 n (car lo-shl) (cdr lo-shl) (map))))
+    (if (null (map-keys pack))
+      f
+      (let ((r (xa-os-il-rw-pack-blks blocks 0 n (car lo-shl) pack nil nil)))
+        (if (car r) (xa-air-opt-rebuild-fn f (cdr r)) f)))))
+
+;; Applies pack/unpack folding to every function in `fns`.
+(def xa-os-il-fold-pack-fns (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (xa-os-il-fold-pack-fns (cdr fns) (cons (xa-os-il-fold-pack-fn (car fns)) acc))))
+
+;; Inlines module leaves of at most `max-insts` instructions, folds exposed 32+32 bit packs, and recomputes effects.
 (def xa-os-il-mod (m max-insts)
-  (let ((fns (xa-os-il-rounds (xa-air-mod-funcs m) max-insts 0 4)))
+  (let* ((fns0 (xa-os-il-rounds (xa-air-mod-funcs m) max-insts 0 4))
+         (fns (xa-os-il-fold-pack-fns fns0 nil)))
     (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-l-fix-effects-opts fns t) (xa-air-mod-attrs m))))
