@@ -2072,30 +2072,36 @@ pub fn xa_be_x64_inst_may_use_tmp_p(ins: Val) -> Val {
                                                                                                                                                                                         (
                                                                                                                                                                                             (op == "v.max") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (op == "v.fma") ||
+                                                                                                                                                                                                (op == "v.div") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (op == "v.cmpeq") ||
+                                                                                                                                                                                                    (op == "v.sqrt") ||
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        (op == "v.cmpgt") ||
+                                                                                                                                                                                                        (op == "v.fma") ||
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            (op == "v.movemask") ||
+                                                                                                                                                                                                            (op == "v.cmpeq") ||
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                (op == "v.broadcast") ||
+                                                                                                                                                                                                                (op == "v.cmpgt") ||
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    (op == "v.reduce") ||
+                                                                                                                                                                                                                    (op == "v.movemask") ||
                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                        (op == "l.eq") ||
+                                                                                                                                                                                                                        (op == "v.broadcast") ||
                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                            (op == "l.ne") ||
+                                                                                                                                                                                                                            (op == "v.reduce") ||
                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                (op == "l.lt") ||
+                                                                                                                                                                                                                                (op == "l.eq") ||
                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                    (op == "l.le") ||
+                                                                                                                                                                                                                                    (op == "l.ne") ||
                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                        (op == "l.gt") ||
+                                                                                                                                                                                                                                        (op == "l.lt") ||
                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                            (op == "l.ge") ||
-                                                                                                                                                                                                                                            ((op == "l.ult") || ((op == "l.ule") || ((op == "l.ugt") || (op == "l.uge"))))
+                                                                                                                                                                                                                                            (op == "l.le") ||
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                (op == "l.gt") ||
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    (op == "l.ge") ||
+                                                                                                                                                                                                                                                    ((op == "l.ult") || ((op == "l.ule") || ((op == "l.ugt") || (op == "l.uge"))))
+                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                            )
                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                 )
@@ -3645,8 +3651,8 @@ pub fn xa_be_x64_mir_add_uses_raw(raw_args: Val, raw_idx: Val, vmap: Val, vrep_m
 }
 
 /// Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
-/// addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.cmpeq` are 2-address SSE (dst op= src), and a
-/// `v.extract`/`v.widen` reusing its dying source register needs no copy.
+/// addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.div`/`v.cmpeq` are 2-address SSE (dst op= src),
+/// and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
 pub fn xa_be_x64_mir_v_tie_idx(opstr: Val, raw_args: Val, dsts: Val) -> Val {
     if (opstr == "v.fma") {
         if ((xa_list_len(raw_args) == 3) &&
@@ -3666,7 +3672,8 @@ pub fn xa_be_x64_mir_v_tie_idx(opstr: Val, raw_args: Val, dsts: Val) -> Val {
         (opstr == "v.cmpgt") ||
         (opstr == "v.or") ||
         (opstr == "v.and") ||
-        (opstr == "v.xor")) {
+        (opstr == "v.xor") ||
+        (opstr == "v.div")) {
         if (pairp(raw_args) &&
             al_eq(xa_air_v_op_tag(head(raw_args)), sym("var")) &&
             pairp(dsts) &&
@@ -3675,7 +3682,7 @@ pub fn xa_be_x64_mir_v_tie_idx(opstr: Val, raw_args: Val, dsts: Val) -> Val {
         } else {
             None
         }
-    } else if ((opstr == "v.extract") || (opstr == "v.widen")) {
+    } else if ((opstr == "v.extract") || (opstr == "v.widen") || (opstr == "v.sqrt")) {
         let src = if (pairp(raw_args) && al_eq(xa_air_v_op_tag(head(raw_args)), sym("imm-type"))) {
             tail(raw_args)
         } else {

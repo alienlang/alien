@@ -247,7 +247,8 @@
       (error "AArch64 packed far NV branch encoding failed"))))
 
 ;; LLVM-sourced (clang --target=aarch64-linux-gnu, objdump) words for the NEON forms of xa-be-a64-inst-word, covering
-;; every mnemonic, arrangement class, shift/lane limit and register extreme the lowering emits.
+;; every mnemonic, arrangement class, shift/lane limit and register extreme the lowering emits (the FDIV / FSQRT
+;; vector words come from the Arm ARM field layout, each checked against GNU objdump -m aarch64).
 (def xa-be-a64-neon-enc-table ()
   '(((v-add b8 0 1 2) 237143072)
     ((v-add b16 3 4 5) 1311081603)
@@ -282,6 +283,16 @@
     ((v-fadd d2 30 31 29) 1316870142)
     ((v-fmul s4 6 7 8) 1848171750)
     ((v-fmul d2 9 10 11) 1852562761)
+    ((v-fdiv d2 9 10 11) 1852570953)
+    ((v-fdiv d2 31 30 29) 1853751263)
+    ((v-fdiv d2 0 0 0) 1851849728)
+    ((v-fdiv s4 3 4 5) 1847983235)
+    ((v-fdiv s2 12 13 14) 774831532)
+    ((v-fsqrt d2 9 10) 1860303177)
+    ((v-fsqrt d2 31 30) 1860303839)
+    ((v-fsqrt d2 0 31) 1860303840)
+    ((v-fsqrt s4 15 16) 1856109071)
+    ((v-fsqrt s2 1 2) 782366785)
     ((v-fmla s2 12 13 14) 237948332)
     ((v-fmla s4 15 16 17) 1311886863)
     ((v-fmla d2 31 30 0) 1314967519)
@@ -438,6 +449,9 @@
          (v.store (type (vec f64 2)) p (i 48) k)
          (= (h f64) (v.extract (type f64) e (i 1)))
          (= (s f64) (v.reduce (sym add) (type (vec f64 2)) e))
+         (= (dv (vec f64 2)) (v.div e b))
+         (= (sq (vec f64 2)) (v.sqrt dv))
+         (v.store (type (vec f64 2)) p (i 64) sq)
          (= (r f64) (l.fadd s h))
          (ret r)))
      (func n_f32 ((p ptr)) -> (f32)
@@ -501,7 +515,7 @@
     (v-dup-gpr b16 _ _) (v-cmeq b16 _ _ _) (v-cmgt b16 _ _ _) (v-orr b16 _ _ _)
     (v-ushr b16 31 _ 7) (v-usra h8 31 31 7) (v-usra s4 31 31 14) (v-usra d2 31 31 28) (v-umov-b _ 31 0)
     (v-umov-b 17 31 8) (add-r-lsl _ _ 17 8) (v-sminv b16 31 _) (v-smaxv b16 31 _) (v-smov-b _ 31 0)
-    (v-addp-d 31 _) (v-umov-d _ 31 0) (v-umov-d _ _ 1)))
+    (v-addp-d 31 _) (v-umov-d _ 31 0) (v-umov-d _ _ 1) (v-fdiv d2 _ _ _) (v-fsqrt d2 _ _)))
 
 ;; Compile the NEON self-test module (full or fast RA) and return the problems: a compile error, the lowering shapes
 ;; it lacks, or an i64x2 multiply / multiply-add that left the lane emulation.

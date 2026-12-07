@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 80 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2417,6 +2417,12 @@ func xaBeX64VBinopOpc16(opstr any, ety any) any {
 		} else {
 			return nil
 		}
+	} else if alEqual(opstr, "v.div") {
+		if alEqual(ety, "f64") {
+			return 208
+		} else {
+			return nil
+		}
 	} else if alEqual(opstr, "v.min") {
 		if alEqual(ety, "f32") {
 			return 200
@@ -2455,6 +2461,38 @@ func xaBeX64VBinopOpc16(opstr any, ety any) any {
 		return 168
 	} else {
 		return nil
+	}
+}
+
+// Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
+// register pair (aliased or not) is exact; nil when either side is spilled.
+func xaBeX64VFastSqrt(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any, fr any, st any) any {
+	dx := xaBeX64OpXmmId(d0Xloc)
+	sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
+	if ((dx >= 0) && (sx >= 0) && (xaBeX64VBytes(d0Ty) == 16)) {
+		return xaBeX64Emit([]any{209, dx, sx}, st)
+	} else {
+		return nil
+	}
+}
+
+// Memory-staged `v.sqrt` of a `(vec f64 2)` in any location: the source loads all 128 bits into the destination
+// register (a spilled destination borrows a saved XMM temporary), `sqrtpd` runs in place and the result is stored.
+func xaBeX64EmitVSqrtMem(d0Xloc any, srcOp any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	dx := xaBeX64OpXmmId(d0Xloc)
+	tx := func() any { if (dx >= 0) { return dx }; return xaBeX64PickXmmTemp(nil) }()
+	tmp0 := xaBeX64FrTmp0(fr)
+	s0 := func() any { if (dx < 0) { return xaBeX64EmitXmmTmpSaveOp(fr, 98, tmp0, tx, st) }; return st }()
+	s1 := func() any {
+		__th_1 := s0
+		__th_2 := xaBeX64LoadOpXmm(srcOp, tx, locMap, vmap, fr, dataMap, __th_1)
+		__th_3 := xaBeX64Emit([]any{209, tx, tx}, __th_2)
+		return xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3)
+	}()
+	if (dx < 0) {
+		return xaBeX64EmitXmmTmpRestOp(fr, 97, tx, tmp0, s1)
+	} else {
+		return s1
 	}
 }
 

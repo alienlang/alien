@@ -212,6 +212,7 @@
     ((equal op "subpd-xx") 194)
     ((equal op "subps-xx") 198)
     ((equal op "sqrtsd-xx") 90)
+    ((equal op "sqrtpd-xx") 209)
     ((equal op "setcc") 140)
     ((equal op "sha256rnds2-xx") 158)
     ((equal op "sha256msg1-xx") 159)
@@ -283,6 +284,7 @@
          (cond
            ((equal op "div-r") 65)
            ((equal op "divsd-xx") 89)
+           ((equal op "divpd-xx") 208)
            (t (xa-op-id-bad op))))
        (102 (if (equal op "fence") 186 (xa-op-id-bad op)))
        (105
@@ -1409,7 +1411,7 @@
         105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
         121 122 123 124 125 126 127 128 129 130 131 133 134 161 162
         164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 192 193 194 195 196 197
-        198 199 200 201 202 203 204 205 206)
+        198 199 200 201 202 203 204 205 206 208 209)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187
         56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148 163 177)
@@ -1925,7 +1927,7 @@
     ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
       119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162
       164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195
-      198 199 200 201 202 203 204 205 206)
+      198 199 200 201 202 203 204 205 206 208 209)
      nil)
     (else 'unk)))
 
@@ -2670,6 +2672,8 @@
     (204 (xa-gas-xx "  pcmpgtd " (nth 1 ins) (nth 2 ins)))
     (205 (xa-gas-xx "  pmuludq " (nth 1 ins) (nth 2 ins)))
     (206 (xa-gas-xx "  punpckldq " (nth 1 ins) (nth 2 ins)))
+    (208 (xa-gas-xx "  divpd " (nth 1 ins) (nth 2 ins)))
+    (209 (xa-gas-xx "  sqrtpd " (nth 1 ins) (nth 2 ins)))
     (186 (case (nth 1 ins) (0 "  lfence\n") (1 "  sfence\n") (2 "  mfence\n")
            (else (error (cat "xa-gas-inst: invalid fence kind: " (str (nth 1 ins)))))))
     (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
@@ -2884,7 +2888,7 @@
     (151
       (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
-    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206)
+    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206 208 209)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (180 (if (fx>= (nth 1 ins) 8) 9 8))
     ((164 165 166 167 172 173 174 175 176 177 178) 5)
@@ -3199,6 +3203,9 @@
     (204 (xa-enc-xx-raw 102 102 (nth 1 ins) (nth 2 ins) acc))
     (205 (xa-enc-xx-raw 102 244 (nth 1 ins) (nth 2 ins) acc))
     (206 (xa-enc-xx-raw 102 98 (nth 1 ins) (nth 2 ins) acc))
+    ;; divpd / sqrtpd xmm, xmm (66 [REX] 0F 5E / 51 /r): the lane-wise IEEE-754 v.div / v.sqrt of (vec f64 2).
+    (208 (xa-enc-xx-raw 102 94 (nth 1 ins) (nth 2 ins) acc))
+    (209 (xa-enc-xx-raw 102 81 (nth 1 ins) (nth 2 ins) acc))
     (186 (xa-enc-fence-raw (nth 1 ins) acc))
     (187 (xa-enc-idxop-disp-raw 1 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
     (188 (xa-enc-idxop-disp-raw 1 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))
@@ -13427,7 +13434,8 @@
 
 ;; Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 ;; double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-;; `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+;; `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
+;; `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 (def xa-air-op-info-v (op)
   (cond
     ((equal op "v.load")      '("l" "op" 3 3 1 16))
@@ -13435,6 +13443,8 @@
     ((equal op "v.add")       '("l" "op" 2 2 0 0))
     ((equal op "v.sub")       '("l" "op" 2 2 0 0))
     ((equal op "v.mul")       '("l" "op" 2 2 0 0))
+    ((equal op "v.div")       '("l" "op" 2 2 0 0))
+    ((equal op "v.sqrt")      '("l" "op" 1 1 0 0))
     ((equal op "v.min")       '("l" "op" 2 2 0 0))
     ((equal op "v.max")       '("l" "op" 2 2 0 0))
     ((equal op "v.or")        '("l" "op" 2 2 0 0))
@@ -17645,7 +17655,9 @@
       (equal opstr "v.and")
       (equal opstr "v.xor")
       (equal opstr "v.broadcast")
-      (equal opstr "v.widen")))
+      (equal opstr "v.widen")
+      (equal opstr "v.div")
+      (equal opstr "v.sqrt")))
 
 ;; SIMD loads, stores, arithmetic, broadcast, and widen ops.
 (def xa-air-v-check-inst-typing-vec-a (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -17689,6 +17701,11 @@
            (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor"))
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
+         (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
+      ((or (equal opstr "v.div") (equal opstr "v.sqrt"))
+       ;; Lane-wise IEEE-754 quotient and square root: one `(vec f64 2)` result from operands of that type.
+       (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "f64") (equal (nth 2 d0ty) 2))
+                   errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec f64 2) dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
       ((equal opstr "v.broadcast")
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -128503,7 +128520,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;;;   1. Byte-equal-count reduction (`u8-vec` / `string`, 16-wide `v16i8`: `v.load` + `v.cmpeq` + `v.movemask` + `l.popcnt`).
 ;;;   2. `i64-vec` integer reductions (`+`, `xor`, `and`, `or`, 2-wide `v2i64`), supporting both direct unboxed `i64`
 ;;;      loops and user-level `i64-vec-ref` loops with branchless 61-bit fixnum range tracking (`v_ovf`) for exact trap parity.
-;;;   3. Elementwise contiguous maps (`f64-vec` add/sub/mul/axpy 2-wide `v2f64`, `u8-vec` xor/and/or 16-wide `v16i8`,
+;;;   3. Elementwise contiguous maps (`f64-vec` add/sub/mul/div/sqrt/axpy 2-wide `v2f64`, `u8-vec` xor/and/or 16-wide `v16i8`,
 ;;;      `i64-vec` add/sub/xor/and/or 2-wide `v2i64`) whose single store runs on every iteration (a store under an
 ;;;      in-loop condition stays scalar) and whose other blocks make no call (only the stored container's own setter
 ;;;      slow path behind guards the vector loop proves is exempt), guarded in the preheader by runtime writability
@@ -129229,9 +129246,12 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;;; 3. Family 3: Elementwise & Scalar-Broadcast Maps (`f64`, `f32`, `i64`, `i32`, `u8`)
 ;;; ============================================================================
 
-;; Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
+;; Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
+;; `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
 (def xa-air-opt-lv-map-vop (op ety)
   (cond
+    ((and (equal ety "f64") (equal op "l.fdiv")) "v.div")
+    ((and (equal ety "f64") (equal op "l.fsqrt")) "v.sqrt")
     ((or (equal ety "f64") (equal ety "f32"))
      (cond ((equal op "l.fadd") "v.add") ((equal op "l.fsub") "v.sub") ((equal op "l.fmul") "v.mul")
            ((equal op "l.fmin") "v.min") ((equal op "l.fmax") "v.max") (t nil)))
@@ -130916,13 +130936,13 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;;; two-latch headers and xa-air-opt-lv-s-try for single-latch loops its families 1-5 miss).
 ;;;
 ;;; Source-unrolled two-latch loops (a 4x main arm plus a one-step remainder arm) and single-latch loops with offset
-;;; indices or deeper `+ - *` trees: stores to consecutive `f64`/`i64` elements whose values are isomorphic trees of
-;;; offset loads, invariants and vector-mappable ops become 128-bit SLP code (a single-latch loop runs two iterations
-;;; per vector step), other two-latch main arms without `f64` accumulators a check-free scalar trace. One dispatch per
-;;; loop entry hoists every bounds, writability and sandbox check with overflow-checked endpoint arithmetic and tests
-;;; pointer inequality; the vector loop exits into the untouched original loop, so every trip count is bit-identical
-;;; to -O1. Only `val` vector bases are vectorized, and a dispatch that hoists a writability probe is an `lv-wdisp`
-;;; block in front of an `lv-wfh` vector header, so ACR revocation (xa-air-opt-loop-unforce-fn) undoes it.
+;;; indices or deeper `+ - * /` and `f64` sqrt trees: stores to consecutive `f64`/`i64` elements whose values are
+;;; isomorphic trees of offset loads, invariants and vector-mappable ops become 128-bit SLP code (a single-latch loop
+;;; runs two iterations per vector step), other two-latch main arms without `f64` accumulators a check-free scalar
+;;; trace. One dispatch per loop entry hoists every bounds, writability and sandbox check with overflow-checked endpoint
+;;; arithmetic and tests pointer inequality; the vector loop exits into the untouched original loop, so every trip count
+;;; is bit-identical to -O1. Only `val` vector bases are vectorized, and a dispatch that hoists a writability probe is
+;;; an `lv-wdisp` block in front of an `lv-wfh` vector header, so ACR revocation (xa-air-opt-loop-unforce-fn) undoes it.
 
 ;;; ============================================================================
 ;;; 1. Unrolled Lane-Group Loops: Hot-Path Trace & SLP (Two-Latch Main Arms, Single-Latch Lanes)
@@ -130933,11 +130953,12 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;;; walked along its hot path: every branch must be a bounds check `(l.ult I N)`, a `sandbox != 2` test or an
 ;;; `rt_w1d_vec_writable` probe whose other arm is cold. The walk yields a straight-line trace of one main-arm
 ;;; iteration. A new loop `X <= L - k` in front of the untouched original header runs either the SLP form of the trace
-;;; (stores grouped into consecutive lanes whose values are isomorphic trees of loads, invariants and `+ - *`, emitted
-;;; as 128-bit vector ops with every load before every store) or the trace itself with all checks removed (not for
-;;; loops that carry `f64` accumulators), then enters the original header with the live state. The dispatch evaluates every check index at both IV endpoints with
-;;; overflow-flagged arithmetic, so each intermediate value is exact and monotone in the IV, probes writability once per
-;;; stored vector, and requires pointer inequality between the stored vector and every other vector an SLP body loads.
+;;; (stores grouped into consecutive lanes whose values are isomorphic trees of loads, invariants and `+ - *`, plus
+;;; `f64` divide and square root, emitted as 128-bit vector ops with every load before every store) or the trace itself
+;;; with all checks removed (not for loops that carry `f64` accumulators), then enters the original header with the live
+;;; state. The dispatch evaluates every check index at both IV endpoints with overflow-flagged arithmetic, so each
+;;; intermediate value is exact and monotone in the IV, probes writability once per stored vector, and requires pointer
+;;; inequality between the stored vector and every other vector an SLP body loads.
 
 ;; Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 ;; its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -131593,7 +131614,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 
 ;; Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) for an IV-free operand of that type
 ;; the dispatch can materialize, ('l vterm root cb sc off pos idx) for a trace load (byte position root + cb), ('o vop
-;; x y) for a binary op with a vector form, else nil.
+;; x y) for a binary op with a vector form, ('u vop x) for a unary one (`v.sqrt`), else nil.
 (def xa-air-opt-lv-vt (a cx ety lds (d i64))
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0))
          (fx (vec-ref cx 1))
@@ -131613,18 +131634,24 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
            nil)))
       (t (xa-air-opt-lv-vt-op r cx ety lds d)))))
 
-;; Binary-op case of xa-air-opt-lv-vt.
+;; Unary- and binary-op case of xa-air-opt-lv-vt.
 (def xa-air-opt-lv-vt-op (r cx ety lds (d i64))
   (let* ((ins (xa-air-opt-loop-def (nth 1 r) (vec-ref cx 1)))
          (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
          (args (if (null ins) nil (xa-air-inst-args ins)))
          (vop (xa-air-opt-lv-map-vop op ety))
+         (un (equal vop "v.sqrt"))
          (site (xa-air-opt-licm-site (nth 1 r) (vec-ref (vec-ref cx 1) 2) (vec-ref (vec-ref cx 1) 0))))
-    (if (or (null vop) (not (fx= (xa-list-len args) 2)) (null site) (not (has (vec-ref (vec-ref cx 0) 1) (nth 0 site))))
+    (if (or (null vop) (not (fx= (xa-list-len args) (if un 1 2))) (null site)
+            (not (has (vec-ref (vec-ref cx 0) 1) (nth 0 site))))
       nil
       (let ((x (xa-air-opt-lv-vt (nth 0 args) cx ety lds (fx+ d 1)))
-            (y (xa-air-opt-lv-vt (nth 1 args) cx ety lds (fx+ d 1))))
-        (if (or (null x) (null y)) nil (list 'o vop x y))))))
+            (y (if un nil (xa-air-opt-lv-vt (nth 1 args) cx ety lds (fx+ d 1)))))
+        (cond
+          ((null x) nil)
+          (un (list 'u vop x))
+          ((null y) nil)
+          (t (list 'o vop x y)))))))
 
 ;; True when value tree `y` of lane l equals tree `x` of lane 0 with every load's byte position advanced by 8l
 ;; (worklist `wl` of tree pairs).
@@ -131645,9 +131672,12 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (if (equal (nth 1 x) (nth 1 y))
            (xa-air-opt-lv-vt-eq (cons (cons (nth 2 x) (nth 2 y)) (cons (cons (nth 3 x) (nth 3 y)) (cdr wl))) l)
            nil))
+        ((eq (car x) 'u)
+         (if (equal (nth 1 x) (nth 1 y)) (xa-air-opt-lv-vt-eq (cons (cons (nth 2 x) (nth 2 y)) (cdr wl)) l) nil))
         (t nil)))))
 
-;; Load leaves ('l ...) and invariant leaves ('i a) of the value trees in worklist `wl`: returns (loads . invs).
+;; Load leaves ('l ...) and invariant leaves ('i a) of the value trees in worklist `wl` (a unary node's missing
+;; second child is nil and skipped): returns (loads . invs).
 (def xa-air-opt-lv-vt-leaves (wl lds invs)
   (cond
     ((null wl) (cons lds invs))
@@ -131793,20 +131823,23 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                   (xa-air-opt-lv-sv-op r cx env bm lds vty ms d))))
          (if (null e) nil (cons (car e) (vec (vec-ref (cdr e) 0) (vec-ref (cdr e) 1) (put (vec-ref (cdr e) 2) (nth 1 r) (car e))))))))))
 
-;; Binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar op). An
-;; invariant first operand is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
+;; Unary- and binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar
+;; op). An invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
 (def xa-air-opt-lv-sv-op (r cx env bm lds vty ms (d i64))
   (let* ((ins (xa-air-opt-loop-def (nth 1 r) (vec-ref cx 1)))
          (args (if (null ins) nil (xa-air-inst-args ins)))
          (vop (if (null ins) nil (xa-air-opt-lv-map-vop (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (nth 1 vty))))
-         (ok (and (not (null vop)) (fx= (xa-list-len args) 2)))
-         (rb (if ok (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
+         (un (equal vop "v.sqrt"))
+         (ok (and (not (null vop)) (fx= (xa-list-len args) (if un 1 2))))
+         (rb (if (and ok (not un)) (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
          (x (cond
               ((not ok) nil)
               ((not (null rb)) rb)
               (t (xa-air-opt-lv-sv (nth 0 args) cx env bm lds vty ms (fx+ d 1)))))
-         (y (if (null x) nil (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty (cdr x) (fx+ d 1)))))
-    (if (null y) nil (xa-air-opt-loop-emit (cdr y) "lv_vo" vty vop (list (car x) (car y)) (vec-ref cx 1)))))
+         (y (if (or (null x) un) x (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty (cdr x) (fx+ d 1)))))
+    (if (null y)
+      nil
+      (xa-air-opt-loop-emit (cdr y) "lv_vo" vty vop (if un (list (car x)) (list (car x) (car y))) (vec-ref cx 1)))))
 
 ;; In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value: the backend's
 ;; two-address float ops refuse a destination tied to the second operand (it would swap the NaN payload order), and a
@@ -132144,8 +132177,9 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (vec (nth 2 e) u (put (map) 0 e) (nth 3 e) (nth 4 e) (cdr al) (cdr lv) 's))))
 
 ;; Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
-;; (offset indices, deeper `+ - *` trees, in-place maps): two iterations per 128-bit vector iteration under the guard
-;; `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]. Returns (new-fn . vhdr-name) or nil.
+;; (offset indices, deeper `+ - * /` and `f64` sqrt trees, in-place maps): two iterations per 128-bit vector iteration
+;; under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]. Returns (new-fn . vhdr-name)
+;; or nil.
 (def xa-air-opt-lv-s-try (fn fx lp iv)
   (let* ((c (vec-ref iv 5))
          (wa (if (eq (vec-ref iv 8) 'add) (xa-air-opt-lv-u-run lp iv fx (map) (map)) nil)))
@@ -132253,8 +132287,9 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     "      (ret n)))\n"))
 
 ;; Main arm of a two-latch fixture `name` over the unique vector `dv` with an ownership probe and four bounds checks;
-;; lane l loads s[i + l] (or s[j - i - l] when `rev`, which only the scalar trace can run).
-(def xa-air-opt-lv-st-warm (name rev)
+;; lane l loads s[i + l] (or s[j - i - l] when `rev`, which only the scalar trace can run) and stores it, or its
+;; `sqrt(x) / x` when `math` (an SLP tree of a unary `v.sqrt` under a binary `v.div`).
+(def xa-air-opt-lv-st-warm (name rev math)
   (cat
     "  (func " name " ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)) -> (val)\n"
     "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
@@ -132290,8 +132325,11 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     "    (block m4 ()\n"
     "      (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11)))\n"
     "      (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11)))\n"
-    "      (l.storex (type f64) dv i (i 8) (i 11) x0)\n"
-    "      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n"
+    (if math
+      (cat "      (= (q0 f64) (l.fsqrt x0))\n      (= (y0 f64) (l.fdiv q0 x0))\n"
+           "      (= (q1 f64) (l.fsqrt x1))\n      (= (y1 f64) (l.fdiv q1 x1))\n"
+           "      (l.storex (type f64) dv i (i 8) (i 11) y0)\n      (l.storex (type f64) dv i1 (i 8) (i 11) y1)\n")
+      "      (l.storex (type f64) dv i (i 8) (i 11) x0)\n      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n")
     "      (jump (hdr i2 dv)))\n"))
 
 ;; Remainder arm and exits of xa-air-opt-lv-st-warm (one checked lane per trip through the original loop).
@@ -132332,12 +132370,12 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 
 ;; Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
 ;; verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
-;; dispatch of an `lv-wfh` header that ACR revocation removes. Returns nil or the failing check names.
+;; dispatch of an `lv-wfh` header that ACR revocation removes, and a sqrt(x) / x two-latch map becomes one `v.sqrt`
+;; and one `v.div`. Returns nil or the failing check names.
 (def xa-air-opt-lv-selftest ()
-  (let* ((src (cat "(air-module lv_st (attrs privileged)\n"
-                (cat (xa-air-opt-lv-st-ptr-src)
-                  (cat (xa-air-opt-lv-st-warm "lv_wcp2" nil)
-                    (cat (xa-air-opt-lv-st-wrem) (cat (xa-air-opt-lv-st-warm "lv_wrev2" t) (cat (xa-air-opt-lv-st-wrem) ")\n")))))))
+  (let* ((src (cat "(air-module lv_st (attrs privileged)\n" (xa-air-opt-lv-st-ptr-src)
+                (xa-air-opt-lv-st-warm "lv_wcp2" nil nil) (xa-air-opt-lv-st-wrem) (xa-air-opt-lv-st-warm "lv_wrev2" t nil)
+                (xa-air-opt-lv-st-wrem) (xa-air-opt-lv-st-warm "lv_wdiv2" nil t) (xa-air-opt-lv-st-wrem) ")\n"))
          (pr (xa-air-parse-str src)))
     (if (xa-air-err-p pr)
       (list (cat "lv-parse: " (str (cdr pr))))
@@ -132355,7 +132393,12 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wcp2") "lv-wcp2-unforce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_wrev2" 'lv-wfh) 1) "lv-wrev2-wfh")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_wrev2" "v.store") 0) "lv-wrev2-trace")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wrev2") "lv-wrev2-unforce"))
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wrev2") "lv-wrev2-unforce")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.sqrt") 1)
+                                           (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.div") 1)
+                                           (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.store") 1))
+              "lv-wdiv2-slp")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wdiv2") "lv-wdiv2-unforce"))
           nil)))))
 
 ;;; xa_air_opt_kb.aln -- AIR-L known-bits and range analysis: constant-table bounds-check elision and tagged
@@ -154917,7 +154960,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")
         (equal op "l.storex") (equal op "l.tc.load") (equal op "l.tc.store")
         (equal op "v.load") (equal op "v.store") (equal op "v.add") (equal op "v.mul")
-        (equal op "v.min") (equal op "v.max")
+        (equal op "v.min") (equal op "v.max") (equal op "v.div") (equal op "v.sqrt")
         (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.movemask")
         (equal op "v.broadcast") (equal op "v.reduce")
         (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
@@ -155981,8 +156024,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                 (cons (xa-air-ra-mk-use vid con) acc)))))))))
 
 ;; Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
-;; addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.cmpeq` are 2-address SSE (dst op= src), and a
-;; `v.extract`/`v.widen` reusing its dying source register needs no copy.
+;; addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.div`/`v.cmpeq` are 2-address SSE (dst op= src),
+;; and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
 (def xa-be-x64-mir-v-tie-idx (opstr raw-args dsts)
   (cond
     ((equal opstr "v.fma")
@@ -155993,11 +156036,11 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
        2 nil))
     ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
          (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or")
-         (equal opstr "v.and") (equal opstr "v.xor"))
+         (equal opstr "v.and") (equal opstr "v.xor") (equal opstr "v.div"))
      (if (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'var)
               (pairp dsts) (fx<= (xa-air-type-bytes (xa-air-v-dst-type (car dsts))) 16))
        0 nil))
-    ((or (equal opstr "v.extract") (equal opstr "v.widen"))
+    ((or (equal opstr "v.extract") (equal opstr "v.widen") (equal opstr "v.sqrt"))
      (let ((src (if (and (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'imm-type)) (cdr raw-args) raw-args)))
        (if (and (pairp src) (eq (xa-air-v-op-tag (car src)) 'var)) 0 nil)))
     (t nil)))
@@ -161065,8 +161108,9 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (if (null ad) nil (xa-be-x64-emit (list opc (nth 0 ad) (nth 1 ad) sx) (nth 2 ad)))))
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
            (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or")
-           (equal opstr "v.and") (equal opstr "v.xor"))
+           (equal opstr "v.and") (equal opstr "v.xor") (equal opstr "v.div"))
        (xa-be-x64-v-fast-binop opstr args d0-xloc d0-ty valtbl loc-map vmap fr st))
+      ((equal opstr "v.sqrt") (xa-be-x64-v-fast-sqrt (car rem) d0-xloc d0-ty loc-map vmap fr st))
       ((equal opstr "v.fma")
        (xa-be-x64-v-fast-fma args d0-xloc d0-ty loc-map vmap fr st))
       ((equal opstr "v.broadcast")
@@ -162261,8 +162305,9 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               (vty (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-op-type (nth 2 rem) valtbl))))
          (xa-be-x64-emit-v-store vty rem loc-map vmap fr data-map st)))
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
-           (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt"))
+           (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.div"))
        (xa-be-x64-emit-v-binop opstr d0-xloc args valtbl loc-map vmap fr data-map st))
+      ((equal opstr "v.sqrt") (xa-be-x64-emit-v-sqrt-mem d0-xloc (car args) loc-map vmap fr data-map st))
       ((equal opstr "v.fma")
        (xa-be-x64-emit-v-fma d0-xloc args valtbl loc-map vmap fr data-map st))
       ((equal opstr "v.movemask")
@@ -164893,8 +164938,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 207) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..207 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 209) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..209 at #" (str idx)) errs))
         ((fx= op 191)
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -164986,7 +165031,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160)
          (fx= op 164) (fx= op 165) (fx= op 166) (fx= op 167) (fx= op 168) (fx= op 169) (fx= op 170)
          (fx= op 173) (fx= op 179) (fx= op 181) (fx= op 184) (fx= op 185) (fx= op 192) (fx= op 193) (fx= op 194) (fx= op 195)
-         (and (fx>= op 198) (fx<= op 206)))
+         (and (fx>= op 198) (fx<= op 206)) (fx= op 208) (fx= op 209))
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
        errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))
@@ -165714,7 +165759,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
   (case op
     ((0 1 2 3 4 14 15 16 17 18 19 20 34 35 36 38 39 40 41 42 43 44 187 45 188 51 191 56 70 71
       79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 168 180 181 192 193 194 195 196 197
-      198 199 200 201 202 203 204 205 206) t)
+      198 199 200 201 202 203 204 205 206 208 209) t)
     (else nil)))
 
 ;; Look through a bounded run of transparent instructions or to a separately proven jump target or non-local tailcall.
@@ -168307,7 +168352,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       ((82 83 85 86 87 88 89 90 94 99 100 101 102 105 108 109 110 112 113 116 117 118 119
         123 124 125 129 130 131 133 152 153 154 155 156 157 158 159 160 161 162 164 165
         166 167 168 169 170 172 173 174 175 176 179 180 181 184 185 192 193 194 195
-        198 199 200 201 202 203 204 205 206)
+        198 199 200 201 202 203 204 205 206 208 209)
        live)
       (else 131071))))
 
@@ -168324,7 +168369,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         ((0 51 191 75 186 150 82 83 85 86 87 88 89 90 94 99 100 101 102 105 108 109 110 112 113 116 117 118 119
           123 124 125 129 130 131 133 152 153 154 155 156 157 158 159 160 161 162 164 165
           166 167 168 169 170 172 173 174 175 176 179 180 181 184 185 192 193 194 195
-          198 199 200 201 202 203 204 205 206)
+          198 199 200 201 202 203 204 205 206 208 209)
          (xa-be-x64-lv-body-ud rem u k call-arity-m))
         (9
          (let ((tgt (cadr ins)))
@@ -170090,7 +170135,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
            ((79 81 82 83 85 86 87 88 89 90 92 94 95 97 99 100 101 102 105 106 108 109 110 111 112 113 114 116 117 118 119
              121 123 124 125 126 127 129 130 131 133 134 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168
              169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195 196 197
-             198 199 200 201 202 203 204 205 206) t)
+             198 199 200 201 202 203 204 205 206 208 209) t)
            (else nil))
          (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
         (t (xa-be-x64-lea-cse r1 ref nil (cons ins acc)))))))
@@ -170357,7 +170402,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121
         122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160
         161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 186 188 190 191 192
-        193 194 195 196 197 198 199 200 201 202 203 204 205 206)
+        193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209)
        0)
       ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70
         77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 177 183 187 189)
@@ -171480,7 +171525,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118
         119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154
         155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181 184
-        185 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206)
+        185 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209)
        0)
       ((7 8) (if (and (not (null lbl-to-bid)) (not (null (get lbl-to-bid (nth 1 ins))))) 0 4039))
       ((9 59) 4039)
@@ -171565,7 +171610,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 52 53 54 55 68 75 186 82 83 85 86 87 88 89 90 91 94 99
         100 101 102 103 104 105 108 109 110 112 113 116 117 118 119 123 124 125 129 130 131 133
         150 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 172 173 174 175 176 179 180 181
-        184 185 192 193 194 195 198 199 200 201 202 203 204 205 206)
+        184 185 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209)
        ins)
       (1
        (let ((d (xa-be-x64-rcs-r (nth 1 ins) remap-m))
@@ -171657,7 +171702,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                   (fx= op 87) (fx= op 88) (fx= op 89) (fx= op 90) (fx= op 91) (fx= op 94) (fx= op 99) (fx= op 100)
                   (fx= op 101) (fx= op 102) (fx= op 116) (fx= op 117) (fx= op 118) (fx= op 119) (fx= op 152)
                   (fx= op 168) (fx= op 179) (fx= op 180) (fx= op 181) (fx= op 184) (fx= op 185) (fx= op 192) (fx= op 193)
-                  (fx= op 194) (fx= op 195) (and (fx>= op 198) (fx<= op 206)))
+                  (fx= op 194) (fx= op 195) (and (fx>= op 198) (fx<= op 206)) (fx= op 208) (fx= op 209))
               (xa-be-x64-rcs-can-strip-frame-p (cdr xs) seen-pro))
              ((or (fx= op 57) (fx= op 58) (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 67)
                   (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 96) (fx= op 98) (fx= op 115) (fx= op 137) (fx= op 183)
@@ -182610,6 +182655,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
      (cond ((equal ety "f64") 194) ((equal ety "f32") 198) ((equal ety "i32") 199) ((equal ety "i64") 193) (t nil)))
     ((equal opstr "v.mul")
      (cond ((equal ety "f64") 100) ((equal ety "f32") 170) (t nil)))
+    ((equal opstr "v.div") (if (equal ety "f64") 208 nil))
     ((equal opstr "v.min")
      (cond ((equal ety "f32") 200) ((equal ety "f64") 201) (t nil)))
     ((equal opstr "v.max")
@@ -182620,6 +182666,26 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     ((equal opstr "v.and") 195)
     ((equal opstr "v.xor") 168)
     (t nil)))
+
+;; Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
+;; register pair (aliased or not) is exact; nil when either side is spilled.
+(def xa-be-x64-v-fast-sqrt (src-op d0-xloc d0-ty loc-map vmap fr st)
+  (let ((dx (xa-be-x64-op-xmm-id d0-xloc))
+        (sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
+    (if (and (fx>= dx 0) (fx>= sx 0) (fx= (xa-be-x64-v-bytes d0-ty) 16)) (xa-be-x64-emit (list 209 dx sx) st) nil)))
+
+;; Memory-staged `v.sqrt` of a `(vec f64 2)` in any location: the source loads all 128 bits into the destination
+;; register (a spilled destination borrows a saved XMM temporary), `sqrtpd` runs in place and the result is stored.
+(def xa-be-x64-emit-v-sqrt-mem (d0-xloc src-op loc-map vmap fr data-map st)
+  (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
+         (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))
+         (tmp0 (xa-be-x64-fr-tmp0 fr))
+         (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save-op fr 98 tmp0 tx st) st))
+         (s1 (->> s0
+               (xa-be-x64-load-op-xmm src-op tx loc-map vmap fr data-map)
+               (xa-be-x64-emit (list 209 tx tx))
+               (xa-be-x64-store-xmm d0-xloc tx fr))))
+    (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest-op fr 97 tx tmp0 s1) s1)))
 
 ;; Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
 ;; Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
@@ -183638,6 +183704,9 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (v-fcmeq (xa-be-a64-dproc2-word (fxor 237036544 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-cmgt (xa-be-a64-dproc2-word (fxor 236991488 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-fcmgt (xa-be-a64-dproc2-word (fxor 782296064 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    ;; (v-fdiv arr vd vn vm) / (v-fsqrt arr vd vn): lane-wise IEEE-754 FDIV / FSQRT (vector) on s2, s4 or d2 lanes.
+    (v-fdiv (xa-be-a64-dproc2-word (fxor 773913600 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    (v-fsqrt (xa-be-a64-dproc2-word (fxor 782366720 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 0))
     (v-orr
      (xa-be-a64-dproc2-word
        (fxor 245373952 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON orr arrangement"))))
@@ -186176,7 +186245,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-dx scvtf-dx
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd
         ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-        cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
+        cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
         v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
         align8 align16 align32 zeros bytes u64 u64-lbl addr)
@@ -186297,7 +186366,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
           ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-          cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
+          cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
           v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
           v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
           align8 align16 align32 zeros bytes u64 u64-lbl addr)
@@ -187426,8 +187495,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil))))
        (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
-    ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl
-      v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt)
+    ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-orr v-and
+      v-eor v-bsl v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 2 ins) qslot-m nil))))
        (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
     ((ldp-d-off ldp-q-off)
@@ -187750,8 +187819,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
-        v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl
-        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
+        v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-orr v-and
+        v-eor v-bsl v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        0)
       ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset
@@ -195997,14 +196066,15 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
      t)
     (t (xa-be-a64-v-wide-ops-p (cdr ops) valtbl))))
 
-;; NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil where
-;; NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
+;; NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.div`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil
+;; where NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
 (def xa-be-a64-v-neon-mn (opstr ety)
   (let ((fl (or (equal ety "f64") (equal ety "f32"))))
     (cond
       ((equal opstr "v.add") (if fl 'v-fadd 'v-add))
       ((equal opstr "v.sub") (if fl 'v-fsub 'v-sub))
       ((equal opstr "v.mul") (cond (fl 'v-fmul) ((equal ety "i64") nil) (t 'v-mul)))
+      ((equal opstr "v.div") (if fl 'v-fdiv nil))
       ((equal opstr "v.min") (if (or fl (equal ety "i64")) nil 'v-smin))
       ((equal opstr "v.max") (if (or fl (equal ety "i64")) nil 'v-smax))
       ((equal opstr "v.cmpeq") (if fl 'v-fcmeq 'v-cmeq))
@@ -196060,6 +196130,13 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (pb (xa-be-a64-v-src op-b 31 loc-map vmap fr data-map (cdr pa)))
          (rd (xa-be-a64-v-dst-reg d0-xloc 30)))
     (xa-be-a64-v-put d0-xloc rd fr (xa-be-a64-emit (list mn arr rd (car pa) (car pb)) (cdr pb)))))
+
+;; Lower `v.sqrt` as one NEON FSQRT vD = sqrt(vA) (the result register is write-only, so any aliasing is exact); a
+;; spilled operand stages in v30.
+(def xa-be-a64-emit-v-neon-un (mn arr d0-xloc op-a loc-map vmap fr data-map st)
+  (let ((pa (xa-be-a64-v-src op-a 30 loc-map vmap fr data-map st))
+        (rd (xa-be-a64-v-dst-reg d0-xloc 30)))
+    (xa-be-a64-v-put d0-xloc rd fr (xa-be-a64-emit (list mn arr rd (car pa)) (cdr pa)))))
 
 ;; Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 ;; c's value: in place when the result shares c's register, else in the result register when it aliases neither
@@ -196647,7 +196724,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
             (xa-be-a64-emit-v-store vty rem loc-map vmap fr data-map st)))
          ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
               (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or")
-              (equal opstr "v.and") (equal opstr "v.xor"))
+              (equal opstr "v.and") (equal opstr "v.xor") (equal opstr "v.div"))
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
                  (vty (xa-air-v-op-type op-a valtbl))
@@ -196658,6 +196735,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               ((or (equal opstr "v.min") (equal opstr "v.max"))
                (xa-be-a64-emit-v-neon-minmax (equal opstr "v.min") vty d0-xloc op-a op-b loc-map vmap fr data-map st))
               (t (xa-be-a64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st)))))
+         ((equal opstr "v.sqrt")
+          (xa-be-a64-emit-v-neon-un 'v-fsqrt (xa-be-a64-v-arr-of d0-ty) d0-xloc (car args) loc-map vmap fr data-map st))
          ((equal opstr "v.fma")
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
@@ -200010,7 +200089,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs
        (cons (cat "invalid svc/brk imm at #" (str idx)) errs)))
-    ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl)
+    ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor
+      v-bsl)
      (if (and (xa-be-a64-chk-v-arr-p op (nth 1 ins))
               (xa-be-a64-chk-reg31-p (nth 2 ins))
               (xa-be-a64-chk-reg31-p (nth 3 ins))
@@ -200021,7 +200101,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
      (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins)))
        errs
        (cons (cat "invalid NEON 2-reg operand at #" (str idx)) errs)))
-    ((v-addv v-sminv v-smaxv v-dup-gpr)
+    ((v-addv v-sminv v-smaxv v-dup-gpr v-fsqrt)
      (if (and (xa-be-a64-chk-v-arr-p op (nth 1 ins))
               (xa-be-a64-chk-reg31-p (nth 2 ins))
               (xa-be-a64-chk-reg31-p (nth 3 ins)))
@@ -200065,7 +200145,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;; xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 (def xa-be-a64-chk-v-arr-p (op arr)
   (case op
-    ((v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
+    ((v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
     ((v-mul v-mla v-smin v-smax)
      (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4)))
     ((v-addv v-sminv v-smaxv) (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's4)))
@@ -200681,8 +200761,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd
       cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
-      v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl
-      v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 crc32cb crc32ch crc32cw crc32cx
+      v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-orr v-and
+      v-eor v-bsl v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 crc32cb crc32ch crc32cw crc32cx
       v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
      t)
@@ -200976,8 +201056,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
-        v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl
-        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
+        v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-orr v-and
+        v-eor v-bsl v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        ins)
       (mov-rr
@@ -201070,8 +201150,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
-        v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl
-        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
+        v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-orr v-and
+        v-eor v-bsl v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        nil)
       ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 add-ext sub-ext)
@@ -211124,7 +211204,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (error "AArch64 packed far NV branch encoding failed"))))
 
 ;; LLVM-sourced (clang --target=aarch64-linux-gnu, objdump) words for the NEON forms of xa-be-a64-inst-word, covering
-;; every mnemonic, arrangement class, shift/lane limit and register extreme the lowering emits.
+;; every mnemonic, arrangement class, shift/lane limit and register extreme the lowering emits (the FDIV / FSQRT
+;; vector words come from the Arm ARM field layout, each checked against GNU objdump -m aarch64).
 (def xa-be-a64-neon-enc-table ()
   '(((v-add b8 0 1 2) 237143072)
     ((v-add b16 3 4 5) 1311081603)
@@ -211159,6 +211240,16 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     ((v-fadd d2 30 31 29) 1316870142)
     ((v-fmul s4 6 7 8) 1848171750)
     ((v-fmul d2 9 10 11) 1852562761)
+    ((v-fdiv d2 9 10 11) 1852570953)
+    ((v-fdiv d2 31 30 29) 1853751263)
+    ((v-fdiv d2 0 0 0) 1851849728)
+    ((v-fdiv s4 3 4 5) 1847983235)
+    ((v-fdiv s2 12 13 14) 774831532)
+    ((v-fsqrt d2 9 10) 1860303177)
+    ((v-fsqrt d2 31 30) 1860303839)
+    ((v-fsqrt d2 0 31) 1860303840)
+    ((v-fsqrt s4 15 16) 1856109071)
+    ((v-fsqrt s2 1 2) 782366785)
     ((v-fmla s2 12 13 14) 237948332)
     ((v-fmla s4 15 16 17) 1311886863)
     ((v-fmla d2 31 30 0) 1314967519)
@@ -211315,6 +211406,9 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (v.store (type (vec f64 2)) p (i 48) k)
          (= (h f64) (v.extract (type f64) e (i 1)))
          (= (s f64) (v.reduce (sym add) (type (vec f64 2)) e))
+         (= (dv (vec f64 2)) (v.div e b))
+         (= (sq (vec f64 2)) (v.sqrt dv))
+         (v.store (type (vec f64 2)) p (i 64) sq)
          (= (r f64) (l.fadd s h))
          (ret r)))
      (func n_f32 ((p ptr)) -> (f32)
@@ -211378,7 +211472,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (v-dup-gpr b16 _ _) (v-cmeq b16 _ _ _) (v-cmgt b16 _ _ _) (v-orr b16 _ _ _)
     (v-ushr b16 31 _ 7) (v-usra h8 31 31 7) (v-usra s4 31 31 14) (v-usra d2 31 31 28) (v-umov-b _ 31 0)
     (v-umov-b 17 31 8) (add-r-lsl _ _ 17 8) (v-sminv b16 31 _) (v-smaxv b16 31 _) (v-smov-b _ 31 0)
-    (v-addp-d 31 _) (v-umov-d _ 31 0) (v-umov-d _ _ 1)))
+    (v-addp-d 31 _) (v-umov-d _ 31 0) (v-umov-d _ _ 1) (v-fdiv d2 _ _ _) (v-fsqrt d2 _ _)))
 
 ;; Compile the NEON self-test module (full or fast RA) and return the problems: a compile error, the lowering shapes
 ;; it lacks, or an i64x2 multiply / multiply-add that left the lane emulation.
@@ -218964,8 +219058,9 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                  (xa-be-wasm-reload xs fx))
                mc)))
       ("h.arena.exit" (xa-be-wasm-emit-arena-exit ins bi ii fx mc acc))
-      (("v.add" "v.sub" "v.mul" "v.min" "v.max" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
+      (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
        (xa-be-wasm-emit-vbin ins op fx mc acc))
+      ("v.sqrt" (xa-be-wasm-emit-vsqrt ins fx mc acc))
       ("v.fma" (xa-be-wasm-emit-vfma ins fx mc acc))
       ("v.broadcast" (xa-be-wasm-emit-vbcast ins fx mc acc))
       ("v.extract" (xa-be-wasm-emit-vextract ins fx mc acc))
@@ -219878,6 +219973,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       ("v.add" (nth k (list 110 142 174 206 228 240)))
       ("v.sub" (nth k (list 113 145 177 209 229 241)))
       ("v.mul" (nth k (list nil 149 181 213 230 242)))
+      ("v.div" (nth k (list nil nil nil nil nil 243)))
       ("v.cmpeq" (nth k (list 35 45 55 214 65 71)))
       ("v.cmpgt" (nth k (list 39 49 59 217 68 74)))
       ("v.min" (nth k (list 118 150 182 nil nil nil)))
@@ -219916,7 +220012,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (r1 (xa-be-wasm-vpush2 a b 157 fx (cdr r0) (car r0))))
     (cons (xa-obj-wasm-simd-bytes 13 (list 0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30) (car r1)) (cdr r1))))
 
-;; Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+;; Lower a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) into its v128 destination, keeping
 ;; the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
 (def xa-be-wasm-emit-vbin (ins op fx mc acc)
   (let* ((args (xa-air-inst-args ins))
@@ -219933,6 +220029,12 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               ((and (equal op "v.mul") (equal ety "i8")) (xa-be-wasm-emit-v-i8mul a b fx mc acc))
               (t (error (cat "unsupported on wasm32: " (cat op (cat " on " ety))))))))
     (cons (xa-be-wasm-set d0 123 fx (car r)) (cdr r))))
+
+;; Lower `v.sqrt` of a `(vec f64 2)` as `f64x2.sqrt` (sub-opcode 239), lane-wise IEEE-754 exactly like `l.fsqrt`.
+(def xa-be-wasm-emit-vsqrt (ins fx mc acc)
+  (let ((d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
+        (r (xa-be-wasm-op (car (xa-air-inst-args ins)) 123 nil fx mc acc)))
+    (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd 239 (car r))) (cdr r))))
 
 ;; Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
 (def xa-be-wasm-vlane-f64 (op ety k fx mc acc)
@@ -220131,7 +220233,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
   (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")
       (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.cmpeq") (equal op "v.cmpgt")
       (equal op "v.fma") (equal op "v.broadcast") (equal op "v.extract") (equal op "v.movemask")
-      (equal op "v.widen") (equal op "v.reduce")))
+      (equal op "v.widen") (equal op "v.reduce") (equal op "v.div") (equal op "v.sqrt")))
 
 ;; Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
 (def xa-be-wasm-vop-p (op)

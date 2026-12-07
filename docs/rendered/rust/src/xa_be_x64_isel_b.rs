@@ -2346,8 +2346,11 @@ pub fn xa_be_x64_emit_v_fast(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, va
         (opstr == "v.cmpgt") ||
         (opstr == "v.or") ||
         (opstr == "v.and") ||
-        (opstr == "v.xor")) {
+        (opstr == "v.xor") ||
+        (opstr == "v.div")) {
         xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr, st)
+    } else if (opstr == "v.sqrt") {
+        xa_be_x64_v_fast_sqrt(head(rem), d0_xloc, d0_ty, loc_map, vmap, fr, st)
     } else if (opstr == "v.fma") {
         xa_be_x64_v_fast_fma(args, d0_xloc, d0_ty, loc_map, vmap, fr, st)
     } else if (opstr == "v.broadcast") {
@@ -4205,8 +4208,11 @@ pub fn xa_be_x64_lower_inst_op_v(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st:
         (opstr == "v.min") ||
         (opstr == "v.max") ||
         (opstr == "v.cmpeq") ||
-        (opstr == "v.cmpgt")) {
+        (opstr == "v.cmpgt") ||
+        (opstr == "v.div")) {
         xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+    } else if (opstr == "v.sqrt") {
+        xa_be_x64_emit_v_sqrt_mem(d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
     } else if (opstr == "v.fma") {
         xa_be_x64_emit_v_fma(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     } else if (opstr == "v.movemask") {

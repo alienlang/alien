@@ -1667,8 +1667,9 @@
                  (xa-be-wasm-reload xs fx))
                mc)))
       ("h.arena.exit" (xa-be-wasm-emit-arena-exit ins bi ii fx mc acc))
-      (("v.add" "v.sub" "v.mul" "v.min" "v.max" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
+      (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
        (xa-be-wasm-emit-vbin ins op fx mc acc))
+      ("v.sqrt" (xa-be-wasm-emit-vsqrt ins fx mc acc))
       ("v.fma" (xa-be-wasm-emit-vfma ins fx mc acc))
       ("v.broadcast" (xa-be-wasm-emit-vbcast ins fx mc acc))
       ("v.extract" (xa-be-wasm-emit-vextract ins fx mc acc))
@@ -2581,6 +2582,7 @@
       ("v.add" (nth k (list 110 142 174 206 228 240)))
       ("v.sub" (nth k (list 113 145 177 209 229 241)))
       ("v.mul" (nth k (list nil 149 181 213 230 242)))
+      ("v.div" (nth k (list nil nil nil nil nil 243)))
       ("v.cmpeq" (nth k (list 35 45 55 214 65 71)))
       ("v.cmpgt" (nth k (list 39 49 59 217 68 74)))
       ("v.min" (nth k (list 118 150 182 nil nil nil)))
@@ -2619,7 +2621,7 @@
          (r1 (xa-be-wasm-vpush2 a b 157 fx (cdr r0) (car r0))))
     (cons (xa-obj-wasm-simd-bytes 13 (list 0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30) (car r1)) (cdr r1))))
 
-;; Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+;; Lower a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) into its v128 destination, keeping
 ;; the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
 (def xa-be-wasm-emit-vbin (ins op fx mc acc)
   (let* ((args (xa-air-inst-args ins))
@@ -2636,6 +2638,12 @@
               ((and (equal op "v.mul") (equal ety "i8")) (xa-be-wasm-emit-v-i8mul a b fx mc acc))
               (t (error (cat "unsupported on wasm32: " (cat op (cat " on " ety))))))))
     (cons (xa-be-wasm-set d0 123 fx (car r)) (cdr r))))
+
+;; Lower `v.sqrt` of a `(vec f64 2)` as `f64x2.sqrt` (sub-opcode 239), lane-wise IEEE-754 exactly like `l.fsqrt`.
+(def xa-be-wasm-emit-vsqrt (ins fx mc acc)
+  (let ((d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
+        (r (xa-be-wasm-op (car (xa-air-inst-args ins)) 123 nil fx mc acc)))
+    (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd 239 (car r))) (cdr r))))
 
 ;; Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
 (def xa-be-wasm-vlane-f64 (op ety k fx mc acc)
@@ -2834,7 +2842,7 @@
   (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")
       (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.cmpeq") (equal op "v.cmpgt")
       (equal op "v.fma") (equal op "v.broadcast") (equal op "v.extract") (equal op "v.movemask")
-      (equal op "v.widen") (equal op "v.reduce")))
+      (equal op "v.widen") (equal op "v.reduce") (equal op "v.div") (equal op "v.sqrt")))
 
 ;; Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
 (def xa-be-wasm-vop-p (op)

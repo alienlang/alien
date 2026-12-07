@@ -1040,6 +1040,8 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-fcmeq' -> xa_be_a64_dproc2_word((237036544 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-cmgt' -> xa_be_a64_dproc2_word((236991488 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
         'v-fcmgt' -> xa_be_a64_dproc2_word((782296064 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
+        'v-fdiv' -> xa_be_a64_dproc2_word((773913600 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
+        'v-fsqrt' -> xa_be_a64_dproc2_word((782366720 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, 0);
         'v-orr' -> xa_be_a64_dproc2_word(
             (245373952 bor case A1 of
                 b8 -> 0;

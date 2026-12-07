@@ -1516,6 +1516,8 @@ func xcbSimdFloatP(op int64) bool {
 			201,
 			202,
 			203,
+			208,
+			209,
 			184,
 			185,
 		},

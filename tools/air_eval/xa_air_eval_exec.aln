@@ -913,6 +913,15 @@
                (t (xaire-simd-lane-cmpeq ety a b)))))
       (xaire-simd-map2 op ety (cdr xs) (cdr ys) (cons r acc)))))
 
+;; Lane-wise `v.div` (xs[i] / ys[i]) or `v.sqrt` (sqrt of xs[i]) over f64 bit-pattern lanes, with the host IEEE-754
+;; `f64/` and `f64sqrt` that scalar `l.fdiv` / `l.fsqrt` use (so every lane is bit-identical to the scalar op).
+(def xaire-simd-fdiv-sqrt-loop ((op str) (xs xaae-any-list) (ys xaae-any-list) (acc xaae-any-list)) -> xaae-any-list
+  (if (or (null xs) (null ys))
+    (reverse acc)
+    (let* ((a (xaire-simd-lane-to-f64 "f64" (car xs)))
+           (r (if (equal op "v.div") (f64/ a (xaire-simd-lane-to-f64 "f64" (car ys))) (f64sqrt a))))
+      (xaire-simd-fdiv-sqrt-loop op (cdr xs) (cdr ys) (cons (xaire-simd-f64-to-lane "f64" r) acc)))))
+
 ;; Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
 (def xaire-simd-bit-loop (op ety xs ys acc)
   (if (or (null xs) (null ys))
@@ -1461,11 +1470,24 @@
                  (t (xaire-finish1 st dsts (xaire-mk-i64 (xaire-simd-movemask-loop (nth 1 v0) (nth 2 v0) 1 0)) facts))))))))
       (else (xaire-eval-simd-lanes inst st)))))
 
-;; Executes the lane-wise SIMD ops `v.reduce`, `v.widen`, `v.extract` and the no-op
-;; `v.zeroupper`, trapping on any other SIMD op.
+;; Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
+;; no-op `v.zeroupper`, trapping on any other SIMD op.
 (def- xaire-eval-simd-lanes ((inst xaae-any-list) (st xaae-state))
   (xaire-with-simd-ctx
     (case op
+      (("v.div" "v.sqrt")
+       (let ((n (if (equal op "v.div") 2 1)))
+         (if (not (= (xaire-list-len args) n))
+           (xaire-trap "arity" (cat op (if (= n 2) " expects 2 vectors" " expects 1 vector")))
+           (xaire-ok* ((vals (xaire-eval-ops args env mdata vt)))
+             (let ((v0 (nth 0 vals))
+                   (v1 (nth (fx- n 1) vals)))
+               (if (or (not (xaire-tag-head-p v0 'xaire-vec)) (not (xaire-tag-head-p v1 'xaire-vec))
+                       (not (equal (nth 1 v0) "f64")) (not (equal (nth 1 v1) "f64"))
+                       (not (= (xaire-list-len (nth 2 v0)) (xaire-list-len (nth 2 v1)))))
+                 (xaire-trap "type" (cat op " expects matching f64 xaire-vec operands"))
+                 (xaire-finish1 st dsts (xaire-mk-vec "f64" (xaire-simd-fdiv-sqrt-loop op (nth 2 v0) (nth 2 v1) nil))
+                   facts)))))))
       ("v.reduce"
        (let* ((has-rop (and (pairp args) (eq (car (car args)) 'imm-sym)))
               (rop (if has-rop (string-downcase (nth 1 (car args))) "add"))

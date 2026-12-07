@@ -2764,7 +2764,13 @@ def xa_air_v_typing_vec_a_op_p(opstr) -> bool:
                                                 al_equal(opstr, "v.or") or
                                                 (
                                                     al_equal(opstr, "v.and") or
-                                                    (al_equal(opstr, "v.xor") or (al_equal(opstr, "v.broadcast") or al_equal(opstr, "v.widen")))
+                                                    (
+                                                        al_equal(opstr, "v.xor") or
+                                                        (
+                                                            al_equal(opstr, "v.broadcast") or
+                                                            (al_equal(opstr, "v.widen") or (al_equal(opstr, "v.div") or al_equal(opstr, "v.sqrt")))
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )
@@ -2855,6 +2861,16 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(d0ty)))
             else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce vec dst"))
+        )
+        return xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
+    elif (al_equal(opstr, "v.div") or al_equal(opstr, "v.sqrt")):
+        e1 = (
+            errs
+            if (al_num_eq(ndsts, 1) and
+                al_truthy(xa_air_v_vec_type_p(d0ty)) and
+                al_equal(str(nth(1, d0ty)), "f64") and
+                al_equal(nth(2, d0ty), 2))
+            else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce one (vec f64 2) dst"))
         )
         return xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
     elif al_equal(opstr, "v.broadcast"):

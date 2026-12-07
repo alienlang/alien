@@ -356,6 +356,7 @@ xrt_fmt_check_test_files_a() ->
         "tests/compiler/p11_ipa_ret_sroa_test.aln",
         "tests/compiler/p11_autovec_v4_wasm_simd_test.aln",
         "tests/compiler/p11_ra_loop_opt_test.aln",
+        "tests/compiler/p13_slp_divsqrt_test.aln",
         ["p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", nil],
         ["p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", nil],
         ["p12-compile-speed-inliner", "tests/compiler/p12_compile_speed_inliner_test.aln", "run", nil],

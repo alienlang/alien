@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 90 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1671,8 +1671,8 @@ def xa_be_a64_v_wide_ops_p(ops, valtbl):
     else:
         return xa_be_a64_v_wide_ops_p(tail(ops), valtbl)
 
-# NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil where
-# NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
+# NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.div`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil
+# where NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
 def xa_be_a64_v_neon_mn(opstr, ety):
     fl = (al_equal(ety, "f64") or al_equal(ety, "f32"))
     if al_equal(opstr, "v.add"):
@@ -1692,6 +1692,11 @@ def xa_be_a64_v_neon_mn(opstr, ety):
             return None
         else:
             return sym("v-mul")
+    elif al_equal(opstr, "v.div"):
+        if al_truthy(fl):
+            return sym("v-fdiv")
+        else:
+            return None
     elif al_equal(opstr, "v.min"):
         if (al_truthy(fl) or al_equal(ety, "i64")):
             return None
@@ -1798,6 +1803,13 @@ def xa_be_a64_emit_v_neon_bin(mn, arr, d0_xloc, op_a, op_b, loc_map, vmap, fr, d
     pb = xa_be_a64_v_src(op_b, 31, loc_map, vmap, fr, data_map, tail(pa))
     rd = xa_be_a64_v_dst_reg(d0_xloc, 30)
     return xa_be_a64_v_put(d0_xloc, rd, fr, xa_be_a64_emit([mn, arr, rd, head(pa), head(pb)], tail(pb)))
+
+# Lower `v.sqrt` as one NEON FSQRT vD = sqrt(vA) (the result register is write-only, so any aliasing is exact); a
+# spilled operand stages in v30.
+def xa_be_a64_emit_v_neon_un(mn, arr, d0_xloc, op_a, loc_map, vmap, fr, data_map, st):
+    pa = xa_be_a64_v_src(op_a, 30, loc_map, vmap, fr, data_map, st)
+    rd = xa_be_a64_v_dst_reg(d0_xloc, 30)
+    return xa_be_a64_v_put(d0_xloc, rd, fr, xa_be_a64_emit([mn, arr, rd, head(pa)], tail(pa)))
 
 # Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 # c's value: in place when the result shares c's register, else in the result register when it aliases neither
@@ -2682,7 +2694,8 @@ def xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0):
             al_equal(opstr, "v.cmpgt") or
             al_equal(opstr, "v.or") or
             al_equal(opstr, "v.and") or
-            al_equal(opstr, "v.xor")):
+            al_equal(opstr, "v.xor") or
+            al_equal(opstr, "v.div")):
             op_a = nth(0, args)
             op_b = nth(1, args)
             vty = xa_air_v_op_type(op_a, valtbl)
@@ -2693,6 +2706,8 @@ def xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0):
                 return xa_be_a64_emit_v_neon_minmax(al_equal(opstr, "v.min"), vty, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st)
             else:
                 return xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "v.sqrt"):
+            return xa_be_a64_emit_v_neon_un(sym("v-fsqrt"), xa_be_a64_v_arr_of(d0_ty), d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "v.fma"):
             op_a = nth(0, args)
             op_b = nth(1, args)

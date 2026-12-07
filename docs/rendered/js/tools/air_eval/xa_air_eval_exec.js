@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 53 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 54 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1955,6 +1955,21 @@ function xaireSimdMap2(op, ety, xs, ys, acc) {
   }
 }
 
+/**
+ * Lane-wise `v.div` (xs[i] / ys[i]) or `v.sqrt` (sqrt of xs[i]) over f64 bit-pattern lanes, with the host IEEE-754
+ * `f64/` and `f64sqrt` that scalar `l.fdiv` / `l.fsqrt` use (so every lane is bit-identical to the scalar op).
+ */
+/** @param {string} op @param {XaaeAnyList} xs @param {XaaeAnyList} ys @param {XaaeAnyList} acc @returns {XaaeAnyList} */
+function xaireSimdFdivSqrtLoop(op, xs, ys, acc) {
+  if (((xs === null) || (ys === null))) {
+    return reverse(acc);
+  } else {
+    const a = xaireSimdLaneToF64("f64", head(xs));
+    const r = (al_equal(op, "v.div") ? (a / xaireSimdLaneToF64("f64", head(ys))) : f64sqrt(a));
+    return xaireSimdFdivSqrtLoop(op, tail(xs), tail(ys), cons(xaireSimdF64ToLane("f64", r), acc));
+  }
+}
+
 /** Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns. */
 function xaireSimdBitLoop(op, ety, xs, ys, acc) {
   if (((xs === null) || (ys === null))) {
@@ -2851,14 +2866,39 @@ function xaireEvalSimd(inst, st) {
 }
 
 /**
- * Executes the lane-wise SIMD ops `v.reduce`, `v.widen`, `v.extract` and the no-op
- * `v.zeroupper`, trapping on any other SIMD op.
+ * Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
+ * no-op `v.zeroupper`, trapping on any other SIMD op.
  */
 // local
 /** @param {XaaeAnyList} inst @param {XaaeState} st */
 function xaireEvalSimdLanes(inst, st) {
   return xaireWithSimdCtx((() => {
     switch (op) {
+      case "v.div":
+      case "v.sqrt":
+      {
+        const n = (al_equal(op, "v.div") ? 2n : 1n);
+        if ((!(xaireListLen(args) === n))) {
+          return xaireTrap("arity", (op + ((n === 2n) ? " expects 2 vectors" : " expects 1 vector")));
+        } else {
+          return xaireOkStar(
+            (vals(xaireEvalOps(args, env, mdata, vt)))(),
+            (() => {
+              const v0 = nth(0n, vals);
+              const v1 = nth(al_wrap((n - 1n)), vals);
+              if (((!(al_truthy(xaireTagHeadP(v0, sym("xaire-vec"))))) ||
+                (!(al_truthy(xaireTagHeadP(v1, sym("xaire-vec"))))) ||
+                (!(al_equal(nth(1n, v0), "f64"))) ||
+                (!(al_equal(nth(1n, v1), "f64"))) ||
+                (!(xaireListLen(nth(2n, v0)) === xaireListLen(nth(2n, v1)))))) {
+                return xaireTrap("type", (op + " expects matching f64 xaire-vec operands"));
+              } else {
+                return xaireFinish1(st, dsts, xaireMkVec("f64", xaireSimdFdivSqrtLoop(op, nth(2n, v0), nth(2n, v1), null)), facts);
+              }
+            })()
+          );
+        }
+      }
       case "v.reduce":
       {
         const hasRop = (pairp(args) && al_eq(head(head(args)), sym("imm-sym")));

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 89 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 90 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1637,8 +1637,8 @@ export function xaBeA64VWideOpsP(ops: unknown, valtbl: unknown): unknown {
 }
 
 /**
- * NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil where
- * NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
+ * NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.div`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil
+ * where NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
  */
 export function xaBeA64VNeonMn(opstr: unknown, ety: unknown): unknown {
   const fl = (al_equal(ety, "f64") || al_equal(ety, "f32"));
@@ -1661,6 +1661,12 @@ export function xaBeA64VNeonMn(opstr: unknown, ety: unknown): unknown {
       return null;
     } else {
       return sym("v-mul");
+    }
+  } else if (al_equal(opstr, "v.div")) {
+    if (al_truthy(fl)) {
+      return sym("v-fdiv");
+    } else {
+      return null;
     }
   } else if (al_equal(opstr, "v.min")) {
     if ((al_truthy(fl) || al_equal(ety, "i64"))) {
@@ -1775,6 +1781,16 @@ export function xaBeA64EmitVNeonBin(mn: unknown, arr: unknown, d0Xloc: unknown, 
   const pb = xaBeA64VSrc(opB, 31n, locMap, vmap, fr, dataMap, tail(pa));
   const rd = xaBeA64VDstReg(d0Xloc, 30n);
   return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64Emit([mn, arr, rd, head(pa), head(pb)], tail(pb)));
+}
+
+/**
+ * Lower `v.sqrt` as one NEON FSQRT vD = sqrt(vA) (the result register is write-only, so any aliasing is exact); a
+ * spilled operand stages in v30.
+ */
+export function xaBeA64EmitVNeonUn(mn: unknown, arr: unknown, d0Xloc: unknown, opA: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const pa = xaBeA64VSrc(opA, 30n, locMap, vmap, fr, dataMap, st);
+  const rd = xaBeA64VDstReg(d0Xloc, 30n);
+  return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64Emit([mn, arr, rd, head(pa)], tail(pa)));
 }
 
 /**
@@ -2661,7 +2677,8 @@ export function xaBeA64LowerInstOp(ins: unknown, ipos: unknown, airFn: unknown, 
       al_equal(opstr, "v.cmpgt") ||
       al_equal(opstr, "v.or") ||
       al_equal(opstr, "v.and") ||
-      al_equal(opstr, "v.xor"))) {
+      al_equal(opstr, "v.xor") ||
+      al_equal(opstr, "v.div"))) {
       const opA = nth(0n, args);
       const opB = nth(1n, args);
       const vty = xaAirVOpType(opA, valtbl);
@@ -2673,6 +2690,8 @@ export function xaBeA64LowerInstOp(ins: unknown, ipos: unknown, airFn: unknown, 
       } else {
         return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, null, locMap, vmap, fr, dataMap, st);
       }
+    } else if (al_equal(opstr, "v.sqrt")) {
+      return xaBeA64EmitVNeonUn(sym("v-fsqrt"), xaBeA64VArrOf(d0Ty), d0Xloc, head(args), locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "v.fma")) {
       const opA = nth(0n, args);
       const opB = nth(1n, args);

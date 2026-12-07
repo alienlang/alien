@@ -1208,6 +1208,10 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word((236991488 | xa_be_a64_v_arr_bits(a1, True)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-fcmgt")):
         return xa_be_a64_dproc2_word((782296064 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-fdiv")):
+        return xa_be_a64_dproc2_word((773913600 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-fsqrt")):
+        return xa_be_a64_dproc2_word((782366720 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, 0)
     elif al_equal(__xar_case_k, sym("v-orr")):
         return xa_be_a64_dproc2_word((245373952 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON orr arrangement"))))(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-and")):

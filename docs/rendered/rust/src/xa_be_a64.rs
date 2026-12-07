@@ -1356,6 +1356,10 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word((236991488 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fcmgt") {
         xa_be_a64_dproc2_word((782296064 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-fdiv") {
+        xa_be_a64_dproc2_word((773913600 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-fsqrt") {
+        xa_be_a64_dproc2_word((782366720 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, 0)
     } else if __xar_case_k == sym("v-orr") {
         xa_be_a64_dproc2_word((245373952 | {
             let __xar_case_k_2 = a1;

@@ -3980,7 +3980,7 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 		} else {
 			return alCons(alCat("invalid svc/brk imm at #", alStr(idx)), errs)
 		}
-	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-bsl"):
+	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-bsl"):
 		if (alTruthy(xaBeA64ChkVArrP(op, nth(1, ins))) &&
 			alTruthy(xaBeA64ChkReg31P(nth(2, ins))) &&
 			alTruthy(xaBeA64ChkReg31P(nth(3, ins))) &&
@@ -3995,7 +3995,7 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 		} else {
 			return alCons(alCat("invalid NEON 2-reg operand at #", alStr(idx)), errs)
 		}
-	case alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"):
+	case alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"), alSym("v-fsqrt"):
 		if (alTruthy(xaBeA64ChkVArrP(op, nth(1, ins))) &&
 			alTruthy(xaBeA64ChkReg31P(nth(2, ins))) &&
 			alTruthy(xaBeA64ChkReg31P(nth(3, ins)))) {
@@ -4071,7 +4071,7 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 func xaBeA64ChkVArrP(op any, arr any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"):
+	case alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fsqrt"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"):
 		return (alEq(arr, alSym("s2")) || alEq(arr, alSym("s4")) || alEq(arr, alSym("d2")))
 	case alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"):
 		return (alEq(arr, alSym("b8")) ||

@@ -400,7 +400,9 @@ xav_gen_r5_ops(Ccs, A0) ->
             203,
             204,
             205,
-            206
+            206,
+            208,
+            209
         ],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
         _Th22

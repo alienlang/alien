@@ -701,7 +701,7 @@
 (def xcb-simd-float-p ((op i64)) -> bool
   (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                   (list 86 87 88 89 90 91 92 93 99 100 108 109 110 116 117 118 119 123 124 125 161 162 167 169 170 175 176
-                        198 200 201 202 203
+                        198 200 201 202 203 208 209
                         184 185)))
 
 ;; Fused multiply-add forms, which also read their destination.

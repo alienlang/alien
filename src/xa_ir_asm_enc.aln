@@ -113,7 +113,7 @@
     (151
       (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
-    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206)
+    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206 208 209)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (180 (if (fx>= (nth 1 ins) 8) 9 8))
     ((164 165 166 167 172 173 174 175 176 177 178) 5)
@@ -428,6 +428,9 @@
     (204 (xa-enc-xx-raw 102 102 (nth 1 ins) (nth 2 ins) acc))
     (205 (xa-enc-xx-raw 102 244 (nth 1 ins) (nth 2 ins) acc))
     (206 (xa-enc-xx-raw 102 98 (nth 1 ins) (nth 2 ins) acc))
+    ;; divpd / sqrtpd xmm, xmm (66 [REX] 0F 5E / 51 /r): the lane-wise IEEE-754 v.div / v.sqrt of (vec f64 2).
+    (208 (xa-enc-xx-raw 102 94 (nth 1 ins) (nth 2 ins) acc))
+    (209 (xa-enc-xx-raw 102 81 (nth 1 ins) (nth 2 ins) acc))
     (186 (xa-enc-fence-raw (nth 1 ins) acc))
     (187 (xa-enc-idxop-disp-raw 1 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
     (188 (xa-enc-idxop-disp-raw 1 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))

@@ -5,13 +5,13 @@
 ;;; two-latch headers and xa-air-opt-lv-s-try for single-latch loops its families 1-5 miss).
 ;;;
 ;;; Source-unrolled two-latch loops (a 4x main arm plus a one-step remainder arm) and single-latch loops with offset
-;;; indices or deeper `+ - *` trees: stores to consecutive `f64`/`i64` elements whose values are isomorphic trees of
-;;; offset loads, invariants and vector-mappable ops become 128-bit SLP code (a single-latch loop runs two iterations
-;;; per vector step), other two-latch main arms without `f64` accumulators a check-free scalar trace. One dispatch per
-;;; loop entry hoists every bounds, writability and sandbox check with overflow-checked endpoint arithmetic and tests
-;;; pointer inequality; the vector loop exits into the untouched original loop, so every trip count is bit-identical
-;;; to -O1. Only `val` vector bases are vectorized, and a dispatch that hoists a writability probe is an `lv-wdisp`
-;;; block in front of an `lv-wfh` vector header, so ACR revocation (xa-air-opt-loop-unforce-fn) undoes it.
+;;; indices or deeper `+ - * /` and `f64` sqrt trees: stores to consecutive `f64`/`i64` elements whose values are
+;;; isomorphic trees of offset loads, invariants and vector-mappable ops become 128-bit SLP code (a single-latch loop
+;;; runs two iterations per vector step), other two-latch main arms without `f64` accumulators a check-free scalar
+;;; trace. One dispatch per loop entry hoists every bounds, writability and sandbox check with overflow-checked endpoint
+;;; arithmetic and tests pointer inequality; the vector loop exits into the untouched original loop, so every trip count
+;;; is bit-identical to -O1. Only `val` vector bases are vectorized, and a dispatch that hoists a writability probe is
+;;; an `lv-wdisp` block in front of an `lv-wfh` vector header, so ACR revocation (xa-air-opt-loop-unforce-fn) undoes it.
 
 ;;; ============================================================================
 ;;; 1. Unrolled Lane-Group Loops: Hot-Path Trace & SLP (Two-Latch Main Arms, Single-Latch Lanes)
@@ -22,11 +22,12 @@
 ;;; walked along its hot path: every branch must be a bounds check `(l.ult I N)`, a `sandbox != 2` test or an
 ;;; `rt_w1d_vec_writable` probe whose other arm is cold. The walk yields a straight-line trace of one main-arm
 ;;; iteration. A new loop `X <= L - k` in front of the untouched original header runs either the SLP form of the trace
-;;; (stores grouped into consecutive lanes whose values are isomorphic trees of loads, invariants and `+ - *`, emitted
-;;; as 128-bit vector ops with every load before every store) or the trace itself with all checks removed (not for
-;;; loops that carry `f64` accumulators), then enters the original header with the live state. The dispatch evaluates every check index at both IV endpoints with
-;;; overflow-flagged arithmetic, so each intermediate value is exact and monotone in the IV, probes writability once per
-;;; stored vector, and requires pointer inequality between the stored vector and every other vector an SLP body loads.
+;;; (stores grouped into consecutive lanes whose values are isomorphic trees of loads, invariants and `+ - *`, plus
+;;; `f64` divide and square root, emitted as 128-bit vector ops with every load before every store) or the trace itself
+;;; with all checks removed (not for loops that carry `f64` accumulators), then enters the original header with the live
+;;; state. The dispatch evaluates every check index at both IV endpoints with overflow-flagged arithmetic, so each
+;;; intermediate value is exact and monotone in the IV, probes writability once per stored vector, and requires pointer
+;;; inequality between the stored vector and every other vector an SLP body loads.
 
 ;; Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 ;; its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -682,7 +683,7 @@
 
 ;; Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) for an IV-free operand of that type
 ;; the dispatch can materialize, ('l vterm root cb sc off pos idx) for a trace load (byte position root + cb), ('o vop
-;; x y) for a binary op with a vector form, else nil.
+;; x y) for a binary op with a vector form, ('u vop x) for a unary one (`v.sqrt`), else nil.
 (def xa-air-opt-lv-vt (a cx ety lds (d i64))
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0))
          (fx (vec-ref cx 1))
@@ -702,18 +703,24 @@
            nil)))
       (t (xa-air-opt-lv-vt-op r cx ety lds d)))))
 
-;; Binary-op case of xa-air-opt-lv-vt.
+;; Unary- and binary-op case of xa-air-opt-lv-vt.
 (def xa-air-opt-lv-vt-op (r cx ety lds (d i64))
   (let* ((ins (xa-air-opt-loop-def (nth 1 r) (vec-ref cx 1)))
          (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
          (args (if (null ins) nil (xa-air-inst-args ins)))
          (vop (xa-air-opt-lv-map-vop op ety))
+         (un (equal vop "v.sqrt"))
          (site (xa-air-opt-licm-site (nth 1 r) (vec-ref (vec-ref cx 1) 2) (vec-ref (vec-ref cx 1) 0))))
-    (if (or (null vop) (not (fx= (xa-list-len args) 2)) (null site) (not (has (vec-ref (vec-ref cx 0) 1) (nth 0 site))))
+    (if (or (null vop) (not (fx= (xa-list-len args) (if un 1 2))) (null site)
+            (not (has (vec-ref (vec-ref cx 0) 1) (nth 0 site))))
       nil
       (let ((x (xa-air-opt-lv-vt (nth 0 args) cx ety lds (fx+ d 1)))
-            (y (xa-air-opt-lv-vt (nth 1 args) cx ety lds (fx+ d 1))))
-        (if (or (null x) (null y)) nil (list 'o vop x y))))))
+            (y (if un nil (xa-air-opt-lv-vt (nth 1 args) cx ety lds (fx+ d 1)))))
+        (cond
+          ((null x) nil)
+          (un (list 'u vop x))
+          ((null y) nil)
+          (t (list 'o vop x y)))))))
 
 ;; True when value tree `y` of lane l equals tree `x` of lane 0 with every load's byte position advanced by 8l
 ;; (worklist `wl` of tree pairs).
@@ -734,9 +741,12 @@
          (if (equal (nth 1 x) (nth 1 y))
            (xa-air-opt-lv-vt-eq (cons (cons (nth 2 x) (nth 2 y)) (cons (cons (nth 3 x) (nth 3 y)) (cdr wl))) l)
            nil))
+        ((eq (car x) 'u)
+         (if (equal (nth 1 x) (nth 1 y)) (xa-air-opt-lv-vt-eq (cons (cons (nth 2 x) (nth 2 y)) (cdr wl)) l) nil))
         (t nil)))))
 
-;; Load leaves ('l ...) and invariant leaves ('i a) of the value trees in worklist `wl`: returns (loads . invs).
+;; Load leaves ('l ...) and invariant leaves ('i a) of the value trees in worklist `wl` (a unary node's missing
+;; second child is nil and skipped): returns (loads . invs).
 (def xa-air-opt-lv-vt-leaves (wl lds invs)
   (cond
     ((null wl) (cons lds invs))
@@ -882,20 +892,23 @@
                   (xa-air-opt-lv-sv-op r cx env bm lds vty ms d))))
          (if (null e) nil (cons (car e) (vec (vec-ref (cdr e) 0) (vec-ref (cdr e) 1) (put (vec-ref (cdr e) 2) (nth 1 r) (car e))))))))))
 
-;; Binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar op). An
-;; invariant first operand is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
+;; Unary- and binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar
+;; op). An invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
 (def xa-air-opt-lv-sv-op (r cx env bm lds vty ms (d i64))
   (let* ((ins (xa-air-opt-loop-def (nth 1 r) (vec-ref cx 1)))
          (args (if (null ins) nil (xa-air-inst-args ins)))
          (vop (if (null ins) nil (xa-air-opt-lv-map-vop (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (nth 1 vty))))
-         (ok (and (not (null vop)) (fx= (xa-list-len args) 2)))
-         (rb (if ok (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
+         (un (equal vop "v.sqrt"))
+         (ok (and (not (null vop)) (fx= (xa-list-len args) (if un 1 2))))
+         (rb (if (and ok (not un)) (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
          (x (cond
               ((not ok) nil)
               ((not (null rb)) rb)
               (t (xa-air-opt-lv-sv (nth 0 args) cx env bm lds vty ms (fx+ d 1)))))
-         (y (if (null x) nil (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty (cdr x) (fx+ d 1)))))
-    (if (null y) nil (xa-air-opt-loop-emit (cdr y) "lv_vo" vty vop (list (car x) (car y)) (vec-ref cx 1)))))
+         (y (if (or (null x) un) x (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty (cdr x) (fx+ d 1)))))
+    (if (null y)
+      nil
+      (xa-air-opt-loop-emit (cdr y) "lv_vo" vty vop (if un (list (car x)) (list (car x) (car y))) (vec-ref cx 1)))))
 
 ;; In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value: the backend's
 ;; two-address float ops refuse a destination tied to the second operand (it would swap the NaN payload order), and a
@@ -1233,8 +1246,9 @@
       (vec (nth 2 e) u (put (map) 0 e) (nth 3 e) (nth 4 e) (cdr al) (cdr lv) 's))))
 
 ;; Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
-;; (offset indices, deeper `+ - *` trees, in-place maps): two iterations per 128-bit vector iteration under the guard
-;; `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]. Returns (new-fn . vhdr-name) or nil.
+;; (offset indices, deeper `+ - * /` and `f64` sqrt trees, in-place maps): two iterations per 128-bit vector iteration
+;; under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]. Returns (new-fn . vhdr-name)
+;; or nil.
 (def xa-air-opt-lv-s-try (fn fx lp iv)
   (let* ((c (vec-ref iv 5))
          (wa (if (eq (vec-ref iv 8) 'add) (xa-air-opt-lv-u-run lp iv fx (map) (map)) nil)))
@@ -1342,8 +1356,9 @@
     "      (ret n)))\n"))
 
 ;; Main arm of a two-latch fixture `name` over the unique vector `dv` with an ownership probe and four bounds checks;
-;; lane l loads s[i + l] (or s[j - i - l] when `rev`, which only the scalar trace can run).
-(def xa-air-opt-lv-st-warm (name rev)
+;; lane l loads s[i + l] (or s[j - i - l] when `rev`, which only the scalar trace can run) and stores it, or its
+;; `sqrt(x) / x` when `math` (an SLP tree of a unary `v.sqrt` under a binary `v.div`).
+(def xa-air-opt-lv-st-warm (name rev math)
   (cat
     "  (func " name " ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)) -> (val)\n"
     "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
@@ -1379,8 +1394,11 @@
     "    (block m4 ()\n"
     "      (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11)))\n"
     "      (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11)))\n"
-    "      (l.storex (type f64) dv i (i 8) (i 11) x0)\n"
-    "      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n"
+    (if math
+      (cat "      (= (q0 f64) (l.fsqrt x0))\n      (= (y0 f64) (l.fdiv q0 x0))\n"
+           "      (= (q1 f64) (l.fsqrt x1))\n      (= (y1 f64) (l.fdiv q1 x1))\n"
+           "      (l.storex (type f64) dv i (i 8) (i 11) y0)\n      (l.storex (type f64) dv i1 (i 8) (i 11) y1)\n")
+      "      (l.storex (type f64) dv i (i 8) (i 11) x0)\n      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n")
     "      (jump (hdr i2 dv)))\n"))
 
 ;; Remainder arm and exits of xa-air-opt-lv-st-warm (one checked lane per trip through the original loop).
@@ -1421,12 +1439,12 @@
 
 ;; Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
 ;; verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
-;; dispatch of an `lv-wfh` header that ACR revocation removes. Returns nil or the failing check names.
+;; dispatch of an `lv-wfh` header that ACR revocation removes, and a sqrt(x) / x two-latch map becomes one `v.sqrt`
+;; and one `v.div`. Returns nil or the failing check names.
 (def xa-air-opt-lv-selftest ()
-  (let* ((src (cat "(air-module lv_st (attrs privileged)\n"
-                (cat (xa-air-opt-lv-st-ptr-src)
-                  (cat (xa-air-opt-lv-st-warm "lv_wcp2" nil)
-                    (cat (xa-air-opt-lv-st-wrem) (cat (xa-air-opt-lv-st-warm "lv_wrev2" t) (cat (xa-air-opt-lv-st-wrem) ")\n")))))))
+  (let* ((src (cat "(air-module lv_st (attrs privileged)\n" (xa-air-opt-lv-st-ptr-src)
+                (xa-air-opt-lv-st-warm "lv_wcp2" nil nil) (xa-air-opt-lv-st-wrem) (xa-air-opt-lv-st-warm "lv_wrev2" t nil)
+                (xa-air-opt-lv-st-wrem) (xa-air-opt-lv-st-warm "lv_wdiv2" nil t) (xa-air-opt-lv-st-wrem) ")\n"))
          (pr (xa-air-parse-str src)))
     (if (xa-air-err-p pr)
       (list (cat "lv-parse: " (str (cdr pr))))
@@ -1444,5 +1462,10 @@
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wcp2") "lv-wcp2-unforce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_wrev2" 'lv-wfh) 1) "lv-wrev2-wfh")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_wrev2" "v.store") 0) "lv-wrev2-trace")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wrev2") "lv-wrev2-unforce"))
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wrev2") "lv-wrev2-unforce")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.sqrt") 1)
+                                           (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.div") 1)
+                                           (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.store") 1))
+              "lv-wdiv2-slp")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wdiv2") "lv-wdiv2-unforce"))
           nil)))))

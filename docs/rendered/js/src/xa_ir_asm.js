@@ -446,6 +446,8 @@ function xaOpIdS(op) {
     return 198n;
   } else if (al_equal(op, "sqrtsd-xx")) {
     return 90n;
+  } else if (al_equal(op, "sqrtpd-xx")) {
+    return 209n;
   } else if (al_equal(op, "setcc")) {
     return 140n;
   } else if (al_equal(op, "sha256rnds2-xx")) {
@@ -582,6 +584,8 @@ function xaOpId(op) {
           return 65n;
         } else if (al_equal(op, "divsd-xx")) {
           return 89n;
+        } else if (al_equal(op, "divpd-xx")) {
+          return 208n;
         } else {
           return xaOpIdBad(op);
         }
@@ -2707,6 +2711,8 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 204n:
     case 205n:
     case 206n:
+    case 208n:
+    case 209n:
     {
       return null;
     }
@@ -4117,6 +4123,8 @@ function xaGcdRegpos(op) {
     case 204n:
     case 205n:
     case 206n:
+    case 208n:
+    case 209n:
     {
       return null;
     }
@@ -5940,6 +5948,14 @@ function xaGasInstHigh(op, ins) {
     case 206n:
     {
       return xaGasXx("  punpckldq ", nth(1n, ins), nth(2n, ins));
+    }
+    case 208n:
+    {
+      return xaGasXx("  divpd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 209n:
+    {
+      return xaGasXx("  sqrtpd ", nth(1n, ins), nth(2n, ins));
     }
     case 186n:
     {

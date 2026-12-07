@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 80 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1848,6 +1848,11 @@ def xa_be_x64_v_binop_opc_16(opstr, ety):
             return 170
         else:
             return None
+    elif al_equal(opstr, "v.div"):
+        if al_equal(ety, "f64"):
+            return 208
+        else:
+            return None
     elif al_equal(opstr, "v.min"):
         if al_equal(ety, "f32"):
             return 200
@@ -1882,6 +1887,38 @@ def xa_be_x64_v_binop_opc_16(opstr, ety):
         return 168
     else:
         return None
+
+# Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
+# register pair (aliased or not) is exact; nil when either side is spilled.
+def xa_be_x64_v_fast_sqrt(src_op, d0_xloc, d0_ty, loc_map, vmap, fr, st):
+    dx = xa_be_x64_op_xmm_id(d0_xloc)
+    sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr)
+    if ((dx >= 0) and (sx >= 0) and al_num_eq(xa_be_x64_v_bytes(d0_ty), 16)):
+        return xa_be_x64_emit([209, dx, sx], st)
+    else:
+        return None
+
+# Memory-staged `v.sqrt` of a `(vec f64 2)` in any location: the source loads all 128 bits into the destination
+# register (a spilled destination borrows a saved XMM temporary), `sqrtpd` runs in place and the result is stored.
+def xa_be_x64_emit_v_sqrt_mem(d0_xloc, src_op, loc_map, vmap, fr, data_map, st):
+    dx = xa_be_x64_op_xmm_id(d0_xloc)
+    tx = (dx if (dx >= 0) else xa_be_x64_pick_xmm_temp(None))
+    tmp0 = xa_be_x64_fr_tmp0(fr)
+    s0 = (xa_be_x64_emit_xmm_tmp_save_op(fr, 98, tmp0, tx, st) if (dx < 0) else st)
+    s1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            xa_be_x64_store_xmm(d0_xloc, tx, fr, __th_3)
+                    )(xa_be_x64_emit([209, tx, tx], __th_2))
+            )(xa_be_x64_load_op_xmm(src_op, tx, loc_map, vmap, fr, data_map, __th_1))
+    )(s0)
+    if (dx < 0):
+        return xa_be_x64_emit_xmm_tmp_rest_op(fr, 97, tx, tmp0, s1)
+    else:
+        return s1
 
 # Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
 # Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.

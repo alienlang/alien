@@ -1148,6 +1148,7 @@
      (cond ((equal ety "f64") 194) ((equal ety "f32") 198) ((equal ety "i32") 199) ((equal ety "i64") 193) (t nil)))
     ((equal opstr "v.mul")
      (cond ((equal ety "f64") 100) ((equal ety "f32") 170) (t nil)))
+    ((equal opstr "v.div") (if (equal ety "f64") 208 nil))
     ((equal opstr "v.min")
      (cond ((equal ety "f32") 200) ((equal ety "f64") 201) (t nil)))
     ((equal opstr "v.max")
@@ -1158,6 +1159,26 @@
     ((equal opstr "v.and") 195)
     ((equal opstr "v.xor") 168)
     (t nil)))
+
+;; Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
+;; register pair (aliased or not) is exact; nil when either side is spilled.
+(def xa-be-x64-v-fast-sqrt (src-op d0-xloc d0-ty loc-map vmap fr st)
+  (let ((dx (xa-be-x64-op-xmm-id d0-xloc))
+        (sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
+    (if (and (fx>= dx 0) (fx>= sx 0) (fx= (xa-be-x64-v-bytes d0-ty) 16)) (xa-be-x64-emit (list 209 dx sx) st) nil)))
+
+;; Memory-staged `v.sqrt` of a `(vec f64 2)` in any location: the source loads all 128 bits into the destination
+;; register (a spilled destination borrows a saved XMM temporary), `sqrtpd` runs in place and the result is stored.
+(def xa-be-x64-emit-v-sqrt-mem (d0-xloc src-op loc-map vmap fr data-map st)
+  (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
+         (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))
+         (tmp0 (xa-be-x64-fr-tmp0 fr))
+         (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save-op fr 98 tmp0 tx st) st))
+         (s1 (->> s0
+               (xa-be-x64-load-op-xmm src-op tx loc-map vmap fr data-map)
+               (xa-be-x64-emit (list 209 tx tx))
+               (xa-be-x64-store-xmm d0-xloc tx fr))))
+    (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest-op fr 97 tx tmp0 s1) s1)))
 
 ;; Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
 ;; Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.

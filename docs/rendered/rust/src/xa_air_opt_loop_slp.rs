@@ -1198,7 +1198,7 @@ pub fn xa_air_opt_lv_mem(ins: Val, cx: Val) -> Val {
 
 /// Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) for an IV-free operand of that type
 /// the dispatch can materialize, ('l vterm root cb sc off pos idx) for a trace load (byte position root + cb), ('o vop
-/// x y) for a binary op with a vector form, else nil.
+/// x y) for a binary op with a vector form, ('u vop x) for a unary one (`v.sqrt`), else nil.
 pub fn xa_air_opt_lv_vt(a: Val, cx: Val, ety: Val, lds: Val, d: i64) -> Val {
     let r = xa_air_opt_lv_u_res(a, cx[3], 0);
     let fx = cx[1];
@@ -1240,22 +1240,31 @@ pub fn xa_air_opt_lv_vt(a: Val, cx: Val, ety: Val, lds: Val, d: i64) -> Val {
     }
 }
 
-/// Binary-op case of xa-air-opt-lv-vt.
+/// Unary- and binary-op case of xa-air-opt-lv-vt.
 pub fn xa_air_opt_lv_vt_op(r: Val, cx: Val, ety: Val, lds: Val, d: i64) -> Val {
     let ins = xa_air_opt_loop_def(nth(1, r), cx[1]);
     let op = (if ins.is_none() { "" } else { xa_air_opt_licm_opstr(xa_air_inst_op(ins)) });
     let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
     let vop = xa_air_opt_lv_map_vop(op, ety);
+    let un = (vop == "v.sqrt");
     let site = xa_air_opt_licm_site(nth(1, r), cx[1][2], cx[1][0]);
     if (vop.is_none() ||
-        (!(xa_list_len(args) == 2)) ||
+        (!(xa_list_len(args) == (if al_truthy(&(un)) { 1 } else { 2 }))) ||
         site.is_none() ||
         (!(cx[0][1].contains_key(nth(0, site))))) {
         None
     } else {
         let x = xa_air_opt_lv_vt(nth(0, args), cx, ety, lds, al_wrap((d + 1)));
-        let y = xa_air_opt_lv_vt(nth(1, args), cx, ety, lds, al_wrap((d + 1)));
-        if (x.is_none() || y.is_none()) {
+        let y = if al_truthy(&(un)) {
+            None
+        } else {
+            xa_air_opt_lv_vt(nth(1, args), cx, ety, lds, al_wrap((d + 1)))
+        };
+        if x.is_none() {
+            None
+        } else if al_truthy(&(un)) {
+            vec![sym("u"), vop, x]
+        } else if y.is_none() {
             None
         } else {
             vec![sym("o"), vop, x, y]
@@ -1295,13 +1304,20 @@ pub fn xa_air_opt_lv_vt_eq(wl: Val, l: i64) -> Val {
             } else {
                 None
             }
+        } else if al_eq(head(x), sym("u")) {
+            if (nth(1, x) == nth(1, y)) {
+                xa_air_opt_lv_vt_eq(cons(cons(nth(2, x), nth(2, y)), tail(wl)), l)
+            } else {
+                None
+            }
         } else {
             None
         }
     }
 }
 
-/// Load leaves ('l ...) and invariant leaves ('i a) of the value trees in worklist `wl`: returns (loads . invs).
+/// Load leaves ('l ...) and invariant leaves ('i a) of the value trees in worklist `wl` (a unary node's missing
+/// second child is nil and skipped): returns (loads . invs).
 pub fn xa_air_opt_lv_vt_leaves(wl: Val, lds: Val, invs: Val) -> Val {
     if wl.is_none() {
         cons(lds, invs)
@@ -1544,8 +1560,8 @@ pub fn xa_air_opt_lv_sv(a: Val, cx: Val, env: Val, bm: Val, lds: Val, vty: Val, 
     }
 }
 
-/// Binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar op). An
-/// invariant first operand is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
+/// Unary- and binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar
+/// op). An invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
 pub fn xa_air_opt_lv_sv_op(r: Val, cx: Val, env: Val, bm: Val, lds: Val, vty: Val, ms: Val, d: i64) -> Val {
     let ins = xa_air_opt_loop_def(nth(1, r), cx[1]);
     let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
@@ -1554,22 +1570,30 @@ pub fn xa_air_opt_lv_sv_op(r: Val, cx: Val, env: Val, bm: Val, lds: Val, vty: Va
     } else {
         xa_air_opt_lv_map_vop(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), nth(1, vty))
     };
-    let ok = ((!vop.is_none()) && (xa_list_len(args) == 2));
-    let rb = if al_truthy(&(ok)) {
+    let un = (vop == "v.sqrt");
+    let ok = ((!vop.is_none()) && (xa_list_len(args) == (if al_truthy(&(un)) { 1 } else { 2 })));
+    let rb = if (al_truthy(&(ok)) && (!al_truthy(&(un)))) {
         xa_air_opt_lv_sv_rebc(nth(0, args), cx, env, bm, vty, ms)
     } else {
         None
     };
     let x = (if (!al_truthy(&(ok))) { None } else { (if (!rb.is_none()) { rb } else { xa_air_opt_lv_sv(nth(0, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1))) }) });
-    let y = if x.is_none() {
-        None
+    let y = if (x.is_none() || al_truthy(&(un))) {
+        x
     } else {
         xa_air_opt_lv_sv(nth(1, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1)))
     };
     if y.is_none() {
         None
     } else {
-        xa_air_opt_loop_emit(tail(y), "lv_vo", vty, vop, vec![head(x), head(y)], cx[1])
+        xa_air_opt_loop_emit(
+            tail(y),
+            "lv_vo",
+            vty,
+            vop,
+            (if al_truthy(&(un)) { vec![head(x)] } else { vec![head(x), head(y)] }),
+            cx[1]
+        )
     }
 }
 
@@ -2207,8 +2231,9 @@ pub fn xa_air_opt_lv_s_plan(ws: Val, cx: Val, c: i64, u: i64) -> Val {
 }
 
 /// Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
-/// (offset indices, deeper `+ - *` trees, in-place maps): two iterations per 128-bit vector iteration under the guard
-/// `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]. Returns (new-fn . vhdr-name) or nil.
+/// (offset indices, deeper `+ - * /` and `f64` sqrt trees, in-place maps): two iterations per 128-bit vector iteration
+/// under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]. Returns (new-fn . vhdr-name)
+/// or nil.
 pub fn xa_air_opt_lv_s_try(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
     let c = iv[5];
     let wa = if al_eq(iv[8], sym("add")) {
@@ -2316,13 +2341,18 @@ pub fn xa_air_opt_lv_st_ptr_src() -> Val {
 }
 
 /// Main arm of a two-latch fixture `name` over the unique vector `dv` with an ownership probe and four bounds checks;
-/// lane l loads s[i + l] (or s[j - i - l] when `rev`, which only the scalar trace can run).
-pub fn xa_air_opt_lv_st_warm(name: Val, rev: Val) -> Val {
+/// lane l loads s[i + l] (or s[j - i - l] when `rev`, which only the scalar trace can run) and stores it, or its
+/// `sqrt(x) / x` when `math` (an SLP tree of a unary `v.sqrt` under a binary `v.div`).
+pub fn xa_air_opt_lv_st_warm(name: Val, rev: Val, math: Val) -> Val {
     concat("  (func ", name, " ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64))\n", "      (jump (hdr (i 0) d)))\n", "    (block hdr ((i i64) (dv val ((kind f64-vec)))) (attrs loop-header)\n", "      (= (i2 i64) (l.add i (i 2)))\n", "      (= (c b1) (l.le i2 n))\n", "      (br c mw rem))\n", "    (block mw ()\n", "      (= (db i64) (l.val.bits dv))\n", "      (= (dp i64) (l.sub db (i 5)))\n", "      (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp))\n", "      (= (wc b1) (l.ne w (i 0)))\n", "      (br wc mb oob))\n", "    (block mb ()\n", "      (= (sl i64) (l.load (type i64) s (i 3)))\n", "      (= (dl i64) (l.load (type i64) dv (i 3)))\n", "      (= (i1 i64) (l.add i (i 1)))\n", if al_truthy(&(rev)) {
         "      (= (s0 i64) (l.sub j i))\n      (= (s1 i64) (l.sub s0 (i 1)))\n"
     } else {
         "      (= (s0 i64) (l.add i (i 0)))\n      (= (s1 i64) (l.add i (i 1)))\n"
-    }, "      (= (k0 b1) (l.ult s0 sl))\n", "      (br k0 m1 oob))\n", "    (block m1 ()\n", "      (= (k1 b1) (l.ult s1 sl))\n", "      (br k1 m2 oob))\n", "    (block m2 ()\n", "      (= (k2 b1) (l.ult i dl))\n", "      (br k2 m3 oob))\n", "    (block m3 ()\n", "      (= (k3 b1) (l.ult i1 dl))\n", "      (br k3 m4 oob))\n", "    (block m4 ()\n", "      (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11)))\n", "      (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11)))\n", "      (l.storex (type f64) dv i (i 8) (i 11) x0)\n", "      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n", "      (jump (hdr i2 dv)))\n")
+    }, "      (= (k0 b1) (l.ult s0 sl))\n", "      (br k0 m1 oob))\n", "    (block m1 ()\n", "      (= (k1 b1) (l.ult s1 sl))\n", "      (br k1 m2 oob))\n", "    (block m2 ()\n", "      (= (k2 b1) (l.ult i dl))\n", "      (br k2 m3 oob))\n", "    (block m3 ()\n", "      (= (k3 b1) (l.ult i1 dl))\n", "      (br k3 m4 oob))\n", "    (block m4 ()\n", "      (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11)))\n", "      (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11)))\n", if al_truthy(&(math)) {
+        concat("      (= (q0 f64) (l.fsqrt x0))\n      (= (y0 f64) (l.fdiv q0 x0))\n", "      (= (q1 f64) (l.fsqrt x1))\n      (= (y1 f64) (l.fdiv q1 x1))\n", "      (l.storex (type f64) dv i (i 8) (i 11) y0)\n      (l.storex (type f64) dv i1 (i 8) (i 11) y1)\n")
+    } else {
+        "      (l.storex (type f64) dv i (i 8) (i 11) x0)\n      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n"
+    }, "      (jump (hdr i2 dv)))\n")
 }
 
 /// Remainder arm and exits of xa-air-opt-lv-st-warm (one checked lane per trip through the original loop).
@@ -2358,9 +2388,10 @@ pub fn xa_air_opt_lv_st_unforce_ok(m: Val, fname: Val) -> Val {
 
 /// Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
 /// verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
-/// dispatch of an `lv-wfh` header that ACR revocation removes. Returns nil or the failing check names.
+/// dispatch of an `lv-wfh` header that ACR revocation removes, and a sqrt(x) / x two-latch map becomes one `v.sqrt`
+/// and one `v.div`. Returns nil or the failing check names.
 pub fn xa_air_opt_lv_selftest() -> Val {
-    let src = concat("(air-module lv_st (attrs privileged)\n", concat(xa_air_opt_lv_st_ptr_src(), concat(xa_air_opt_lv_st_warm("lv_wcp2", None), concat(xa_air_opt_lv_st_wrem(), concat(xa_air_opt_lv_st_warm("lv_wrev2", true), concat(xa_air_opt_lv_st_wrem(), ")\n"))))));
+    let src = concat("(air-module lv_st (attrs privileged)\n", xa_air_opt_lv_st_ptr_src(), xa_air_opt_lv_st_warm("lv_wcp2", None, None), xa_air_opt_lv_st_wrem(), xa_air_opt_lv_st_warm("lv_wrev2", true, None), xa_air_opt_lv_st_wrem(), xa_air_opt_lv_st_warm("lv_wdiv2", None, true), xa_air_opt_lv_st_wrem(), ")\n");
     let pr = xa_air_parse_str(src);
     if al_truthy(&(xa_air_err_p(pr))) {
         vec![concat("lv-parse: ", tail(pr).to_string())]
@@ -2388,7 +2419,18 @@ pub fn xa_air_opt_lv_selftest() -> Val {
                 xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_wcp2"), "lv-wcp2-unforce"),
                 xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lv_wrev2", sym("lv-wfh")) == 1), "lv-wrev2-wfh"),
                 xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lv_wrev2", "v.store") == 0), "lv-wrev2-trace"),
-                xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_wrev2"), "lv-wrev2-unforce")
+                xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_wrev2"), "lv-wrev2-unforce"),
+                xa_air_opt_licm_st_check(
+                    (
+                        (xa_air_opt_loop_st_n(m, "lv_wdiv2", "v.sqrt") == 1) &&
+                        (
+                            (xa_air_opt_loop_st_n(m, "lv_wdiv2", "v.div") == 1) &&
+                            (xa_air_opt_loop_st_n(m, "lv_wdiv2", "v.store") == 1)
+                        )
+                    ),
+                    "lv-wdiv2-slp"
+                ),
+                xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_wdiv2"), "lv-wdiv2-unforce")
             ],
             None
         )

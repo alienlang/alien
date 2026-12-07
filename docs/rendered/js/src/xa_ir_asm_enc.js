@@ -526,6 +526,8 @@ function xaInstSize(ins, pos) {
     case 204n:
     case 205n:
     case 206n:
+    case 208n:
+    case 209n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 5n;
@@ -1615,6 +1617,14 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     case 206n:
     {
       return xaEncXxRaw(102n, 98n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 208n:
+    {
+      return xaEncXxRaw(102n, 94n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 209n:
+    {
+      return xaEncXxRaw(102n, 81n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 186n:
     {

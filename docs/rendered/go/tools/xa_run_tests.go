@@ -3190,6 +3190,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"p13-slp-divsqrt",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p13sds",
+				xrtAlnScript(repo, "tests/compiler/p13_slp_divsqrt_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 
