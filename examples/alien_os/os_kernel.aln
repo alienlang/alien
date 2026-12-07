@@ -8,7 +8,7 @@
           os-cap-revoke-obj os-cap-revoke-slot os-frame-alloc os-ipc-send-move
           os-frame-read os-crash-domain os-fs-read os-fs-write os-tick
           os-domain-has-cap-p os-vec-take-last os-as-i64 os-as-str
-          os-domain-specs os-object-specs os-root-cap-specs os-cap-validities)
+          os-domain-specs os-object-specs os-root-cap-specs os-cap-validities os-valid-ramfs-p)
 
   (import exp.json :as json)
   (import exp.os_vfs :as v)
@@ -473,6 +473,9 @@
         ((not (dom-running-p doms dom)) (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
         ((or (equal dom "kernel") (equal dom "init"))
          (vec st (cat "REFUSED: cannot inject driver crash into protected domain " dom)))
+        ((let ((cur-r (os-as-i64 (get-or (get doms dom) "restarts" 0) -1)))
+           (or (fx< cur-r 0) (fx>= cur-r 1000000000000)))
+         (vec st "ERR_LIMIT: domain generation exhausted for respawn"))
         ((or (fx< nf 8) (fx>= nf 1000000000))
          (vec st "ERR_LIMIT: physical frame table exhausted for respawn"))
         (t
@@ -500,6 +503,31 @@
                           " frames, revoked " (str (at rc 1)) " cap slots, restarted #" (str restarts)
                           " with " new-fid "; sibling domains still running)")))
            (vec st4 msg))))))
+
+  ;; The demo RamFS uses the same limits for snapshots and kernel writes.
+  (def- fs-file-limit () -> i64 65536)
+  ;; Bound aggregate contents independently of the JSON transport.
+  (def- fs-total-limit () -> i64 524288)
+  ;; Bound the table as well as the contents, including empty files.
+  (def- fs-count-limit () -> i64 256)
+
+  ;; A prefix ending at an internal slash cannot exist as a file.
+  (def- fs-parent-file-p ((fs (map str any)) (path str) (i i64)) -> bool
+    (let ((p (string-find path "/" i)))
+      (and (fx> p 0) (or (has fs (sub path 0 p)) (fs-parent-file-p fs path (fx+ p 1))))))
+
+  ;; Check the entire flat path map, including ancestor conflicts regardless of key order.
+  (def- ramfs-entries-p ((fs (map str any)) (paths (list any)) (remaining i64)) -> bool
+    (if (null paths) t
+      (let* ((p (car paths)) (data (get fs p)))
+        (and (v/os-vfs-canon-p p) (not (equal p "/")) (stringp data)
+             (fx<= (len data) (fs-file-limit)) (fx<= (len data) remaining)
+             (not (fs-parent-file-p fs p 1))
+             (ramfs-entries-p fs (cdr paths) (fx- remaining (len data)))))))
+
+  ;; Check a caller-owned snapshot's file table against canonical paths, tree shape and kernel quotas.
+  (def os-valid-ramfs-p ((fs any)) -> bool
+    (and (mapp fs) (fx<= (map-len fs) (fs-count-limit)) (ramfs-entries-p fs (map-keys fs) (fs-total-limit))))
 
   ;; True when `path` collides with an existing RamFS directory prefix or ancestor file.
   (def- fs-shape-conflict-p ((ks (list str)) (path str)) -> bool
@@ -552,11 +580,11 @@
          (vec st "ERR_ARG: root is list-only"))
         ((fs-shape-conflict-p (map-keys fs) path)
          (vec st (cat "ERR_EXIST: " path " conflicts with a directory or file")))
-        ((fx> (len text) 65536)
+        ((fx> (len text) (fs-file-limit))
          (vec st "ERR_QUOTA: file exceeds 65536 bytes"))
-        ((and (not (has fs path)) (fx>= (map-len fs) 256))
+        ((and (not (has fs path)) (fx>= (map-len fs) (fs-count-limit)))
          (vec st "ERR_QUOTA: ramfs exceeds 256 files"))
-        ((fx> (fx+ (fs-total-bytes-excluding (map-keys fs) fs path 0) (len text)) 524288)
+        ((fx> (fx+ (fs-total-bytes-excluding (map-keys fs) fs path 0) (len text)) (fs-total-limit))
          (vec st "ERR_QUOTA: ramfs exceeds 524288 bytes total"))
         (t
          (let* ((fs1 (put fs path text))

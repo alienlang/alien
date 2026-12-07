@@ -273,9 +273,29 @@
                       (wire/os-valid-snapshot-p st-ok))
                  (cat "uam-demo full E2E success: " (at u-ok 1)))))
 
+;; Assert command validation does not dispatch a rejected line or emit a host effect.
+(def- rejected-command ((st (map str any)) (line str) (prefix str)) -> bool
+  (let ((r (sh/os-exec-cmd-fx st line)) (simple (sh/os-exec-cmd st line)))
+    (assert-true (and (equal st (at r 0)) (equal st (at simple 0)) (starts-p (at r 1) prefix)
+                      (equal (at simple 1) (at r 1)) (fx= (len (at r 2)) 0))
+                 (cat "stable rejection with no effects: " prefix))))
+
+;; Check byte limits, UTF-8, and terminal controls at the native shell boundary.
+;; Direct native calls return ERR_SIZE: for >64 KiB commands; the Wasm JSON envelope rejects them up front with ERR_STATE:.
+(def- test-shell-wire-bounds () -> bool
+  (let* ((st (k/os-boot)) (max-line (cat "status" (rep-str " " 65530 nil)))
+         (valid (sh/os-exec-cmd st max-line)))
+    (assert-true (starts-p (at valid 1) "AlienOS tick=") "exact command byte limit accepted")
+    (rejected-command st (cat max-line " ") "ERR_SIZE:")
+    (rejected-command st (cat "tick 1" (bytes-byte 0)) "ERR_ARG:")
+    (rejected-command st (cat "tick 1" (bytes-byte 127)) "ERR_ARG:")
+    (rejected-command st (cat "tick 1 " (bytes-byte 195)) "ERR_ARG:")
+    (rejected-command st (cat "status" (bytes-byte 194) (bytes-byte 133)) "ERR_ARG:")))
+
 ;; Run all pure AlienOS kernel and shell invariant assertions natively.
 (def xa-cli-main () -> i64 !io
   (test-shell-validation)
+  (test-shell-wire-bounds)
   (test-domain-precedence)
   (test-transfer-destroy-precedence)
   (test-kernel-hardening)

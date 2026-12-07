@@ -237,19 +237,24 @@
                    (let* ((seq (get st "next_ipc")) (r (k/os-ipc-send-move st (y/principal-dom p) (at args 2) (get (at fc 1) "id"))))
                      (if (s/starts-with (at r 1) "IPC MOVE #") (ok w (at r 0) seq) (no w (map-err (at r 1)))))))))))
 
-  ;; IPC log entries of this run addressed to the caller and still owned by it, as unseen handles.
+  ;; Return FIFO arrivals using only the delivery that created each frame's current handle.
   (def- run-arrivals ((w (map str any)) (st (map str any)) (dom str)) -> (list str)
-    (arrivals-loop (y/os-vec-list (get st "ipc")) w st dom nil))
+    (arrivals-loop (reverse (y/os-vec-list (get st "ipc"))) w (get st "frames") dom (map) nil))
 
-  ;; Filter the bounded IPC log.
-  (def- arrivals-loop ((xs (list any)) (w (map str any)) (st (map str any)) (dom str) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc)
-      (let* ((x (car xs)) (fr (get-or (get st "frames") (get x "frame") nil))
-             (h (if (mapp fr) (y/os-handle-id (get fr "id") (get fr "moves")) ""))
-             (hit (and (mapp fr) (fx>= (get x "seq") (get w "ipc_start")) (not (null (member (get x "src") (get w "run_doms"))))
-                       (equal (get x "dst") dom) (equal (get fr "owner") dom) (not (equal (get fr "state") "reclaimed"))
-                       (not (has (get w "seen") h)) (null (member h acc)))))
-        (arrivals-loop (cdr xs) w st dom (if hit (cons h acc) acc)))))
+  ;; Scan newest first so a later move always supersedes the earlier delivery, even when not eligible itself.
+  (def- arrivals-loop ((xs (list any)) (w (map str any)) (frames (map str any)) (dom str)
+                       (visited (map str bool)) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx< (get (car xs) "seq") (get w "ipc_start")))
+      acc
+      (let* ((x (car xs))
+             (id (get x "frame"))
+             (fr (get-or frames id nil))
+             (eligible (and (not (has visited id)) (mapp fr) (equal (get x "dst") dom)
+                            (equal (get fr "owner") dom) (not (equal (get fr "state") "reclaimed"))
+                            (not (null (member (get x "src") (get w "run_doms"))))))
+             (h (if eligible (y/os-handle-id id (get fr "moves")) ""))
+             (next (if (and eligible (not (has (get w "seen") h))) (cons h acc) acc)))
+        (arrivals-loop (cdr xs) w frames dom (put visited id t) next))))
 
   ;; ipc_recv / ipc_wait slot.
   (def- recv ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any)) (wait bool)) -> (vec any)

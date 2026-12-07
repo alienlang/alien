@@ -5,6 +5,7 @@
   (export os-exec-cmd os-exec-cmd-fx os-run-app)
 
   (import exp.str :as s)
+  (import exp.json_scan :as utf8)
   (import exp.os :as os)
   (import exp.os_sys :as y)
   (import os_kernel :as k)
@@ -327,18 +328,33 @@
             ((and (equal cmd "reset") (fx= na 0)) (vec (map "kind" "reboot")))
             (t (vec)))))
 
+  ;; Reject ASCII and C1 terminal control bytes except the supported token separators (tab, CR, LF).
+  (def- command-controls-ok-p ((line str) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (let ((b (byte line i)))
+          (and (or (fx>= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (not (fx= b 127))
+               (not (and (fx= b 194) (fx< (fx+ i 1) n) (fx<= (byte line (fx+ i 1)) 159)))
+               (command-controls-ok-p line (fx+ i 1) n)))))
+
+  ;; Dispatch the same bounded, well-formed command line for both native and Wasm callers.
+  (def- command-error ((line str)) -> str
+    (cond ((fx> (len line) 65536) "ERR_SIZE: command exceeds 65536 bytes")
+          ((not (and (utf8/valid-utf8-p line) (command-controls-ok-p line 0 (len line))))
+           "ERR_ARG: command must be UTF-8 without terminal controls")
+          (t "")))
+
   ;; Execute one command and also return its structured effects (`run` forwards the app's own effects).
   (def os-exec-cmd-fx ((st (map str any)) (line str)) -> (vec any)
-    (let* ((trimmed (s/trim line))
-           (toks (split-ws-loop trimmed 0 (len trimmed) -1 nil)))
-      (cond ((null toks) (vec st "" (vec)))
-            ((and (equal (car toks) "run") (fx>= (len toks) 2))
-             (let ((r (run-app-fx st (nth 1 toks) (cdr (cdr toks))))) (vec (at r 0) (at r 1) (at r 2))))
-            (t (let ((r (dispatch-cmd st toks)))
-                 (vec (at r 0) (at r 1) (cmd-effects toks (at r 1))))))))
+    (let ((err (command-error line)))
+      (if (not (equal err "")) (vec st err (vec))
+        (let* ((trimmed (s/trim line))
+               (toks (split-ws-loop trimmed 0 (len trimmed) -1 nil)))
+          (cond ((null toks) (vec st "" (vec)))
+                ((and (equal (car toks) "run") (fx>= (len toks) 2))
+                 (let ((r (run-app-fx st (nth 1 toks) (cdr (cdr toks))))) (vec (at r 0) (at r 1) (at r 2))))
+                (t (let ((r (dispatch-cmd st toks)))
+                     (vec (at r 0) (at r 1) (cmd-effects toks (at r 1))))))))))
 
-  ;; Execute one interactive command line against `st`, returning `(vec new-state output)`.
+  ;; Execute the shared shell path and expose only the resulting snapshot and text.
   (def os-exec-cmd ((st (map str any)) (line str)) -> (vec any)
-    (let* ((trimmed (s/trim line))
-           (toks (split-ws-loop trimmed 0 (len trimmed) -1 nil)))
-      (if (null toks) (vec st "") (dispatch-cmd st toks)))))
+    (let ((r (os-exec-cmd-fx st line))) (vec (at r 0) (at r 1)))))
