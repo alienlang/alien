@@ -2683,6 +2683,8 @@ function xrtToolShardFiles(repoRoot: unknown): unknown {
 // local
 function xrtFmtCheckBenchFiles(): unknown {
   return [
+    "bench/mplan/alien_arm.aln",
+    "bench/mplan/run.aln",
     "bench/poly2d/alien_arm.aln",
     "bench/poly2d/run.aln",
     "bench/gopt/alien_arm.aln",
@@ -2881,6 +2883,8 @@ function xrtFmtCheckBenchFiles(): unknown {
 // local
 function xrtFmtCheckTestFiles(): unknown {
   return [
+    "tests/exp_mplan_ompl_test.aln",
+    "tests/exp_mplan_ompl_edge_test.aln",
     "tests/exp_poly2d_bool_test.aln",
     "tests/exp_poly2d_bool_edge_test.aln",
     "tests/exp_poly2d_offset_regress_test.aln",
@@ -3440,6 +3444,7 @@ function xrtWave1ExpJobsA(repo: unknown, envS: unknown, wd: unknown): unknown {
 // local
 function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
+    xrtCmdJob("exp-mplan-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mplan"]), envS, wd, null),
     xrtCmdJob("exp-manifold-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["manifold"]), envS, wd, null),
     xrtCmdJob("exp-bvp-colloc-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bvp_colloc"]), envS, wd, null),
     xrtCmdJob("exp-specfn-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["specfn"]), envS, wd, null),
