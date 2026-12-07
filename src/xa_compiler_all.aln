@@ -124780,7 +124780,8 @@ lF U2 ^ !lF0 xA8w
   (let* ((src (cat "(air-module loop_st (attrs privileged)\n"
                 (cat (xa-air-opt-loop-st-bce-src)
                   (cat (xa-air-opt-loop-st-sr-src)
-                    (cat (xa-air-opt-loop-st-v2-src) (cat (xa-air-opt-loop-st-wf-src) ")\n"))))))
+                    (cat (xa-air-opt-loop-st-v2-src)
+                      (cat (xa-air-opt-loop-st-wf-src) (cat (xa-air-opt-lv-st-src) ")\n")))))))
          (pr (xa-air-parse-str src)))
     (if (xa-air-err-p pr)
       (cdr pr)
@@ -124852,7 +124853,8 @@ lF U2 ^ !lF0 xA8w
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_bce" "no-loop-vec" "v.add") "loop-novec-red")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "no-loop-vec" "v.sub") "loop-novec-map")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "acr-preempt" "v.sub") "loop-acr-nomap")
-            (xa-air-opt-loop-st-wf-checks m))
+            (xa-air-opt-loop-st-wf-checks m)
+            (xa-air-opt-lv-st-checks m))
           nil)))))
 
 ;; Writable-versioning, offset-index and BigInt-immediate checks over the transformed fixtures, plus the ACR
@@ -124910,8 +124912,11 @@ lF U2 ^ !lF0 xA8w
 ;;;   2. `i64-vec` integer reductions (`+`, `xor`, `and`, `or`, 2-wide `v2i64`), supporting both direct unboxed `i64`
 ;;;      loops and user-level `i64-vec-ref` loops with branchless 61-bit fixnum range tracking (`v_ovf`) for exact trap parity.
 ;;;   3. Elementwise contiguous maps (`f64-vec` add/sub/mul/axpy 2-wide `v2f64`, `u8-vec` xor/and/or 16-wide `v16i8`,
-;;;      `i64-vec` add/sub/xor/and/or 2-wide `v2i64`), guarded in the preheader by runtime writability (`sandbox != 2`
-;;;      and `rt_w1d_vec_writable`), bounds checks on `dst` and all sources, and pointer-disjointness (`dst != src`).
+;;;      `i64-vec` add/sub/xor/and/or 2-wide `v2i64`) whose single store runs on every iteration (a store under an
+;;;      in-loop condition stays scalar) and whose other blocks make no call (only the stored container's own setter
+;;;      slow path behind guards the vector loop proves is exempt), guarded in the preheader by runtime writability
+;;;      (`sandbox != 2` and `rt_w1d_vec_writable`), bounds checks on `dst` and all sources, and pointer-disjointness
+;;;      (`dst != src`).
 ;;; Loops no family here covers (source-unrolled two-latch loops, offset-indexed or deeper single-latch maps) go to
 ;;; the hot-path trace / SLP family of xa_air_opt_loop_slp.aln (xa-air-opt-lv-u-try, xa-air-opt-lv-s-try).
 ;;; Every vectorized main loop jumps to the untouched original scalar loop as its remainder epilogue so every trip
@@ -125757,7 +125762,8 @@ lF U2 ^ !lF0 xA8w
         (xa-air-opt-lv-find-storex-insts insts (fx+ i 1) n bid found)))))
 
 ;; Recognizes an elementwise map loop (`f64-vec`, `f32-vec`, `i64-vec`, `i32-vec`, or `u8-vec`, either 1-block pure
-;; store or `pwf`-guarded FBIP loop): returns `#(ety kind sc lanes dst-op dst-idx pwf-idx expr)` or nil.
+;; store or `pwf`-guarded FBIP loop) whose single store runs on every iteration: returns
+;; `#(ety kind sc lanes dst-op dst-idx pwf-idx expr)` or nil.
 (def xa-air-opt-lv-match-map (lp iv fx)
   (let* ((blocks (vec-ref fx 0))
          (bids (vec-ref lp 2))
@@ -125790,10 +125796,12 @@ lF U2 ^ !lF0 xA8w
                             ((and (fx>= didx 0) (fx>= pwf-idx 0)) (list didx pwf-idx))
                             ((fx>= didx 0) (list didx))
                             (t nil)))
-                 (dst-ok (or (and (xa-air-opt-loop-inv-p dstop lp fx) (fx= (xa-list-len bids) 2)
-                                  (xa-air-opt-lv-body-safe-map-p bids blocks))
-                             (and (fx>= didx 0)
-                                  (xa-air-opt-lv-pwf-store-ok-p (car st) (nth 1 dstop) lp fx))))
+                 (dead (if (fx>= didx 0) (xa-air-opt-lv-slow-blks bids st lp fx (map)) (map)))
+                 (dst-ok (and (xa-air-opt-lv-store-each-iter-p (car st) dead lp fx)
+                              (or (and (xa-air-opt-loop-inv-p dstop lp fx) (fx= (xa-list-len bids) 2)
+                                       (xa-air-opt-lv-body-safe-map-p bids blocks (map)))
+                                  (and (fx>= didx 0)
+                                       (xa-air-opt-lv-pwf-store-ok-p (car st) (nth 1 dstop) didx dead lp fx)))))
                  (expr (if (and dst-ok (xa-air-opt-lv-other-inv-p hps 0 (vec-ref iv 0) ok-idxs lp fx))
                          (xa-air-opt-lv-map-expr (nth 5 sargs) ety kind sc lp iv fx)
                          nil)))
@@ -125808,30 +125816,169 @@ lF U2 ^ !lF0 xA8w
     ((xa-air-opt-licm-tag-p attrs (cat "pwfc-" (nth 0 (car hps)))) k)
     (t (xa-air-opt-lv-find-pwf-idx (cdr hps) (fx+ k 1) attrs))))
 
-;; Verifies that a `pwf`-guarded store block `sbid` jumps to the latch passing `(dst, 1)`, and that the non-cold
-;; body has no calls other than `rt_w1d_vec_writable`.
-(def xa-air-opt-lv-pwf-store-ok-p (sbid dnm lp fx)
+;; Verifies that a `pwf`-guarded store block `sbid` jumps to the latch passing `(dst, 1)`, that the latch hands that
+;; value (or `dst` itself) back to header parameter `didx`, and that every body block outside `dead` (the proven-dead
+;; setter slow paths, xa-air-opt-lv-slow-blks) has no calls other than `rt_w1d_vec_writable`.
+(def xa-air-opt-lv-pwf-store-ok-p (sbid dnm (didx i64) dead lp fx)
   (let* ((blocks (vec-ref fx 0))
          (sblk (vec-ref blocks sbid))
          (sterm (xa-air-blk-term sblk))
          (sargs (if (null sterm) nil (xa-air-term-args sterm)))
          (lbid (vec-ref lp 3))
-         (lblk (vec-ref blocks lbid)))
+         (lblk (vec-ref blocks lbid))
+         (lps (xa-air-blk-params lblk))
+         (la (nth didx (vec-ref lp 6))))
     (and (not (null sterm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op sterm)) "jump")
          (fx= (xa-list-len sargs) 1) (equal (nth 1 (car sargs)) (xa-air-blk-name lblk))
          (or (equal (nth 2 (car sargs)) (list (list 'var dnm)))
              (equal (nth 2 (car sargs)) (list (list 'var dnm) (list 'imm-i 1))))
-         (xa-air-opt-lv-body-safe-map-p (vec-ref lp 2) blocks))))
+         (or (equal la (list 'var dnm)) (and (pairp lps) (equal la (list 'var (nth 0 (car lps))))))
+         (xa-air-opt-lv-body-safe-map-p (vec-ref lp 2) blocks dead))))
 
-;; True when every non-cold block in `bids` has no calls other than `rt_w1d_vec_writable` and no allocations.
-(def xa-air-opt-lv-body-safe-map-p (bids blocks)
-  (if (null bids)
+;; True when every path from the header to the latch that avoids the proven-dead setter slow paths `dead` runs through
+;; store block `sbid`, so the store executes on every vector iteration and a conditional store such as
+;; `(if c (f64-vec-set v i x) v)` stays scalar. Any other cold block (a generic `vec-ref`, `at` or `vec-len` slow path
+;; that rejoins the body) is walked like a hot one, and xa-air-opt-lv-body-safe-map-p rejects its call.
+(def xa-air-opt-lv-store-each-iter-p (sbid dead lp fx)
+  (let ((h (vec-ref lp 0)))
+    (xa-air-opt-lv-no-bypass-p (xa-air-opt-lv-succ-ids h fx) (put dead h t) sbid lp fx)))
+
+;; Worklist walk of the loop body from the header that never enters `sbid` or a block of `seen` (the visited and the
+;; proven-dead ones): nil as soon as it reaches the latch (a path that skips the store), t when the worklist drains.
+(def xa-air-opt-lv-no-bypass-p (wl seen sbid lp fx)
+  (if (null wl)
     t
-    (let ((blk (vec-ref blocks (car bids))))
-      (if (or (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
-              (xa-air-opt-lv-safe-map-insts-p (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk))))
-        (xa-air-opt-lv-body-safe-map-p (cdr bids) blocks)
+    (let ((b (car wl)))
+      (cond
+        ((or (has seen b) (fx= b sbid) (not (has (vec-ref lp 1) b)))
+         (xa-air-opt-lv-no-bypass-p (cdr wl) seen sbid lp fx))
+        ((fx= b (vec-ref lp 3)) nil)
+        (t (xa-air-opt-lv-no-bypass-p (append (xa-air-opt-lv-succ-ids b fx) (cdr wl)) (put seen b t) sbid lp fx))))))
+
+;; Block ids of the targets of block `b`'s terminator (names missing from the block index are dropped).
+(def xa-air-opt-lv-succ-ids (b fx)
+  (xa-air-opt-lv-ref-ids (xa-air-opt-loop-blk-refs (vec-ref (vec-ref fx 0) b)) (vec-ref fx 1) nil))
+
+;; Tail-recursive block-reference to block-id mapping for xa-air-opt-lv-succ-ids.
+(def xa-air-opt-lv-ref-ids (refs blkidx acc)
+  (if (null refs)
+    acc
+    (let ((tid (get blkidx (nth 1 (car refs)))))
+      (xa-air-opt-lv-ref-ids (cdr refs) blkidx (if (numberp tid) (cons tid acc) acc)))))
+
+;; True when every block in `bids` outside `dead` (the proven-dead setter slow paths, xa-air-opt-lv-slow-blks), cold
+;; ones included, has no calls other than `rt_w1d_vec_writable` and no allocations: the vector loop runs none of the
+;; scalar body's blocks, so a cold block that calls a raising runtime routine (a generic `vec-ref` slow path) must keep
+;; the loop scalar.
+(def xa-air-opt-lv-body-safe-map-p (bids blocks dead)
+  (cond
+    ((null bids) t)
+    ((or (has dead (car bids))
+         (xa-air-opt-lv-safe-map-insts-p (xa-air-blk-insts (vec-ref blocks (car bids))) 0
+           (vec-len (xa-air-blk-insts (vec-ref blocks (car bids))))))
+     (xa-air-opt-lv-body-safe-map-p (cdr bids) blocks dead))
+    (t nil)))
+
+;; Map of the blocks among `bids` that are the in-place setter's own slow path for map store `st` (`(sbid .
+;; storex)`): a cold `rt_fbip_<k>_vec_set` / `rt_b_<k>_vec_set` call on the stored container, after at most a boxing
+;; of the value, that rejoins the store block's successor and is entered only on the failure arm of guards the vector
+;; loop proves (xa-air-opt-lv-slow-guard-p). Such a block never runs in the vector range; no other block is exempt.
+(def xa-air-opt-lv-slow-blks (bids st lp fx acc)
+  (if (null bids)
+    acc
+    (xa-air-opt-lv-slow-blks (cdr bids) st lp fx (if (xa-air-opt-lv-slow-path-p (car bids) st lp fx) (put acc (car bids) t) acc))))
+
+;; True when block id `b` is a setter slow path for map store `st` as described at xa-air-opt-lv-slow-blks.
+(def xa-air-opt-lv-slow-path-p ((b i64) st lp fx)
+  (let* ((blocks (vec-ref fx 0))
+         (blk (vec-ref blocks b))
+         (ins (xa-air-blk-insts blk))
+         (n (vec-len ins))
+         (term (xa-air-blk-term blk))
+         (sterm (xa-air-blk-term (vec-ref blocks (car st))))
+         (call (if (fx> n 0) (vec-ref ins (fx- n 1)) nil))
+         (cargs (if (null call) nil (xa-air-inst-args call))))
+    (and (not (fx= b (car st))) (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+         (not (null call)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op call)) "call.rt")
+         (xa-air-opt-lv-setter-rt-p (xa-air-v-callee-name cargs))
+         (equal (nth 1 cargs) (nth 1 (xa-air-inst-args (cdr st))))
+         (xa-air-opt-lv-box-insts-p ins 0 (fx- n 1))
+         (not (null term)) (not (null sterm))
+         (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "jump")
+         (equal (xa-air-opt-licm-opstr (xa-air-term-op sterm)) "jump")
+         (equal (nth 1 (car (xa-air-term-args term))) (nth 1 (car (xa-air-term-args sterm))))
+         (xa-air-opt-lv-guarded-preds-p (get (vec-ref fx 3) b) (xa-air-blk-name blk) st lp fx))))
+
+;; True when runtime routine name `cn` is a packed-vector setter (`rt_fbip_<k>_vec_set` or `rt_b_<k>_vec_set`).
+(def xa-air-opt-lv-setter-rt-p (cn)
+  (or (equal cn "rt_fbip_f64_vec_set") (equal cn "rt_fbip_f32_vec_set") (equal cn "rt_fbip_i64_vec_set")
+      (equal cn "rt_fbip_i32_vec_set") (equal cn "rt_fbip_u8_vec_set") (equal cn "rt_b_f64_vec_set")
+      (equal cn "rt_b_f32_vec_set") (equal cn "rt_b_i64_vec_set") (equal cn "rt_b_i32_vec_set")
+      (equal cn "rt_b_u8_vec_set")))
+
+;; True when insts[i..n) only box the stored value (`l.alloc`, `l.store`, `l.tag`) for the setter call that follows.
+(def xa-air-opt-lv-box-insts-p (insts (i i64) (n i64))
+  (cond
+    ((fx>= i n) t)
+    ((let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i)))))
+       (or (equal op "l.alloc") (equal op "l.store") (equal op "l.tag")))
+     (xa-air-opt-lv-box-insts-p insts (fx+ i 1) n))
+    (t nil)))
+
+;; True when every predecessor (ids `ps`) of the block named `bn` is a loop block ending in `(br c T bn)` with `bn` only
+;; on the failure arm (passing no values) of a guard `c` the vector loop proves for map store `st`.
+(def xa-air-opt-lv-guarded-preds-p (ps bn st lp fx)
+  (if (null ps)
+    t
+    (let* ((pt (xa-air-blk-term (vec-ref (vec-ref fx 0) (car ps))))
+           (pa (if (null pt) nil (xa-air-term-args pt))))
+      (if (and (has (vec-ref lp 1) (car ps)) (not (null pt)) (equal (xa-air-opt-licm-opstr (xa-air-term-op pt)) "br")
+               (fx= (xa-list-len pa) 3) (xa-air-opt-loop-ref-p (nth 1 pa)) (xa-air-opt-loop-ref-p (nth 2 pa))
+               (not (equal (nth 1 (nth 1 pa)) bn)) (equal (nth 1 (nth 2 pa)) bn) (null (nth 2 (nth 2 pa)))
+               (xa-air-opt-lv-slow-guard-p (nth 0 pa) st fx))
+        (xa-air-opt-lv-guarded-preds-p (cdr ps) bn st lp fx)
         nil))))
+
+;; True when branch condition `c` is a setter guard the vector map loop proves for store `st` on every vector
+;; iteration: `sandbox != 2` and the stored container's `rt_w1d_vec_writable` probe (checked by the preheader, no call
+;; in between), `index <u len(dst)` on the store index (the preheader's length check), or the stored value's byte
+;; (`<=u 255`) or `i32` range test (byte xor/and/or is closed; `i32` maps replay the scalar loop on overflow and range
+;; check their scalars in the preheader).
+(def xa-air-opt-lv-slow-guard-p (c st fx)
+  (let* ((sargs (xa-air-inst-args (cdr st)))
+         (dst (nth 1 sargs))
+         (ety (str (nth 1 (nth 0 sargs))))
+         (op (xa-air-opt-loop-def-op c fx))
+         (ca (xa-air-opt-loop-def-args c fx))
+         (k (if (fx= (xa-list-len ca) 2) (xa-air-opt-loop-imm (nth 1 ca)) nil))
+         (vt (if (equal (xa-air-opt-loop-def-op (nth 5 sargs) fx) "l.trunc")
+               (nth 1 (xa-air-opt-loop-def-args (nth 5 sargs) fx))
+               nil))
+         (w (if (fx= (xa-list-len ca) 2) (nth 0 ca) nil))
+         (wa (xa-air-opt-loop-def-args w fx)))
+    (cond
+      ((null w) nil)
+      ((and (equal op "l.ne") (equal k 2)) (xa-air-opt-licm-sandbox-tc-p (xa-air-opt-loop-def-op w fx) wa))
+      ((and (equal op "l.ne") (equal k 0)) (xa-air-opt-lv-probe-of-p w dst fx))
+      ((equal op "l.ult")
+       (and (equal w (nth 2 sargs)) (equal (xa-air-opt-loop-def-op (nth 1 ca) fx) "l.load")
+            (equal (nth 1 (xa-air-opt-loop-def-args (nth 1 ca) fx)) dst)
+            (equal (xa-air-opt-loop-imm (nth 2 (xa-air-opt-loop-def-args (nth 1 ca) fx))) 3)))
+      ((null vt) nil)
+      ((equal ety "i8") (and (equal op "l.ule") (equal k 255) (equal w vt)))
+      ((equal ety "i32")
+       (and (equal w vt) (or (and (equal op "l.ge") (equal k -2147483648)) (and (equal op "l.le") (equal k 2147483647)))))
+      (t nil))))
+
+;; True when `w` is `(call.rt rt_w1d_vec_writable (l.sub (l.val.bits dst) 5))`, the ownership probe of container `dst`.
+(def xa-air-opt-lv-probe-of-p (w dst fx)
+  (let* ((wa (xa-air-opt-loop-def-args w fx))
+         (q (if (fx= (xa-list-len wa) 2) (nth 1 wa) nil))
+         (qa (xa-air-opt-loop-def-args q fx)))
+    (and (equal (xa-air-opt-loop-def-op w fx) "call.rt") (equal (xa-air-v-callee-name wa) "rt_w1d_vec_writable")
+         (equal (xa-air-opt-loop-def-op q fx) "l.sub") (fx= (xa-list-len qa) 2) (equal (xa-air-opt-loop-imm (nth 1 qa)) 5)
+         (equal (xa-air-opt-loop-def-op (nth 0 qa) fx) "l.val.bits")
+         (equal (xa-air-opt-loop-def-args (nth 0 qa) fx) (list dst)))))
 
 ;; Tail-recursive instruction check for xa-air-opt-lv-body-safe-map-p.
 (def xa-air-opt-lv-safe-map-insts-p (insts (i i64) (n i64))
@@ -126501,7 +126648,9 @@ lF U2 ^ !lF0 xA8w
                     ((not (null s32)) (vec "f32" vop s32 k -1))
                     (t nil)))))))))
 
-;; Matches a 3-block element-first `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache param `cidx`).
+;; Matches a 3-block element-first `br (l.fcmp olt/ogt ...)` float reduction loop; a second latch value `cidx` is
+;; accepted only as the proven boxed-`f64` cache of the accumulator (xa-air-opt-lv-fmm-cache-p), never as an argmin
+;; index, flag or other loop-carried value the vector exit would clobber.
 (def xa-air-opt-lv-match-flt-mm-3b (tblk lp iv fx)
   (let* ((blocks (vec-ref fx 0)) (lbid (vec-ref lp 3)) (lblk (vec-ref blocks lbid))
          (lps (xa-air-blk-params lblk)) (nlps (xa-list-len lps))
@@ -126532,9 +126681,119 @@ lF U2 ^ !lF0 xA8w
                  (dir (if (null xop) nil (xa-air-opt-lv-mm-dir cc (nth 1 fa) (nth 2 fa) xop (list 'var anm) f-is-a)))
                  (s64 (if (or (null dir) (cdr dir)) nil (xa-air-opt-lv-loadx-op xop "f64" 8 11 "f64-vec" lp iv fx)))
                  (s32 (if (or (null dir) (cdr dir) (not (null s64))) nil (xa-air-opt-lv-f32-load xop lp iv fx))))
-            (cond ((not (null s64)) (vec "f64" (car dir) s64 aidx cidx))
-                  ((not (null s32)) (vec "f32" (car dir) s32 aidx cidx))
-                  (t nil))))))))
+            (cond ((and (null s64) (null s32)) nil)
+                  ((and (fx>= cidx 0) (not (xa-air-opt-lv-fmm-cache-p cidx aidx f-is-a t-as f-as lp iv fx))) nil)
+                  ((not (null s64)) (vec "f64" (car dir) s64 aidx cidx))
+                  (t (vec "f32" (car dir) s32 aidx cidx)))))))))
+
+;; True when the second latch value (header parameter `cidx`) is the boxed-`f64` cache h2l keeps beside the unboxed
+;; accumulator `aidx`, the only value the vector exit may reset to nil: the loop enters with a box whose payload the
+;; accumulator loads, the winning edge passes nil and the other edge the cache unchanged (so the cache is nil or a box
+;; of the accumulator's bits), and the exit only re-boxes the accumulator when it is nil (xa-air-opt-lv-fmm-rebox-p).
+(def xa-air-opt-lv-fmm-cache-p ((cidx i64) (aidx i64) f-is-a t-as f-as lp iv fx)
+  (let* ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
+         (cnm (nth 0 (nth cidx hps)))
+         (win (if f-is-a t-as f-as))
+         (keep (if f-is-a f-as t-as))
+         (pc (nth cidx (vec-ref lp 7)))
+         (pacc (nth aidx (vec-ref lp 7)))
+         (la (xa-air-opt-loop-def-args pacc fx)))
+    (and (fx= (xa-list-len win) 2) (fx= (xa-list-len keep) 2)
+         (equal (nth 1 keep) (list 'var cnm))
+         (equal (xa-air-opt-loop-def-op (nth 1 win) fx) "h.const")
+         (equal (xa-air-opt-loop-def-args (nth 1 win) fx) (list (list 'imm-nil)))
+         (xa-air-opt-licm-var-p pc)
+         (equal (xa-air-opt-loop-def-op pacc fx) "l.load")
+         (fx= (xa-list-len la) 3) (pairp (nth 0 la)) (eq (car (nth 0 la)) 'imm-type)
+         (equal (str (nth 1 (nth 0 la))) "f64") (equal (nth 1 la) pc) (equal (xa-air-opt-loop-imm (nth 2 la)) 3)
+         (xa-air-opt-lv-fmm-rebox-p cnm (nth 0 (nth aidx hps)) iv fx))))
+
+;; True when the loop exit E (the guard's exit edge, passing no values) is `(br (l.eq (l.val.bits C) 7) N R)` with R
+;; `(ret C)` and N returning a fresh box of accumulator `anm`, and the cache C (header parameter `cnm`) has no use in
+;; the function besides E, R and the keeping latch edge, so the result is the same `f64` whether C is nil or the box.
+(def xa-air-opt-lv-fmm-rebox-p (cnm anm iv fx)
+  (let* ((blocks (vec-ref fx 0))
+         (blkidx (vec-ref fx 1))
+         (eref (vec-ref iv 7))
+         (eb (get blkidx (nth 1 eref)))
+         (eblk (if (numberp eb) (vec-ref blocks eb) nil))
+         (ins (if (null eblk) nil (xa-air-blk-insts eblk)))
+         (eterm (if (null eblk) nil (xa-air-blk-term eblk)))
+         (ta (if (null eterm) nil (xa-air-term-args eterm)))
+         (cv (list 'var cnm)))
+    (and (not (null eblk)) (null (nth 2 eref)) (null (xa-air-blk-params eblk)) (fx= (vec-len ins) 2)
+         (equal (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref ins 0))) "l.val.bits")
+         (equal (xa-air-inst-args (vec-ref ins 0)) (list cv))
+         (equal (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref ins 1))) "l.eq")
+         (equal (xa-air-inst-args (vec-ref ins 1))
+                (list (list 'var (nth 0 (car (xa-air-inst-dsts (vec-ref ins 0))))) (list 'imm-i 7)))
+         (equal (xa-air-opt-licm-opstr (xa-air-term-op eterm)) "br") (fx= (xa-list-len ta) 3)
+         (equal (nth 0 ta) (list 'var (nth 0 (car (xa-air-inst-dsts (vec-ref ins 1))))))
+         (xa-air-opt-loop-ref-p (nth 1 ta)) (xa-air-opt-loop-ref-p (nth 2 ta))
+         (null (nth 2 (nth 1 ta))) (null (nth 2 (nth 2 ta)))
+         (xa-air-opt-lv-ret-blk-p (get blkidx (nth 1 (nth 2 ta))) cv blocks)
+         (xa-air-opt-lv-box-blk-p (get blkidx (nth 1 (nth 1 ta))) anm blocks)
+         (fx= (xa-air-opt-lv-var-uses blocks 0 (vec-len blocks) cv 0) 3))))
+
+;; True when block id `bid` has no parameters or instructions and ends in `(ret v)` with `v` the operand `cv`.
+(def xa-air-opt-lv-ret-blk-p (bid cv blocks)
+  (let* ((blk (if (numberp bid) (vec-ref blocks bid) nil))
+         (term (if (null blk) nil (xa-air-blk-term blk))))
+    (and (not (null term)) (null (xa-air-blk-params blk)) (fx= (vec-len (xa-air-blk-insts blk)) 0)
+         (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "ret") (equal (xa-air-term-args term) (list cv)))))
+
+;; True when block id `bid` has no parameters and is exactly `p = alloc; store f64 p+8 <- anm; b = tag p 5; ret b`,
+;; the re-boxing of accumulator `anm`.
+(def xa-air-opt-lv-box-blk-p (bid anm blocks)
+  (let* ((blk (if (numberp bid) (vec-ref blocks bid) nil))
+         (ins (if (null blk) nil (xa-air-blk-insts blk)))
+         (term (if (null blk) nil (xa-air-blk-term blk)))
+         (p (if (and (not (null ins)) (fx= (vec-len ins) 3)) (list 'var (nth 0 (car (xa-air-inst-dsts (vec-ref ins 0))))) nil))
+         (sa (if (null p) nil (xa-air-inst-args (vec-ref ins 1)))))
+    (and (not (null p)) (not (null term)) (null (xa-air-blk-params blk))
+         (equal (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref ins 0))) "l.alloc")
+         (equal (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref ins 1))) "l.store")
+         (fx= (xa-list-len sa) 4) (pairp (nth 0 sa)) (equal (str (nth 1 (nth 0 sa))) "f64")
+         (equal (nth 1 sa) p) (equal (xa-air-opt-loop-imm (nth 2 sa)) 8) (equal (nth 3 sa) (list 'var anm))
+         (equal (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref ins 2))) "l.tag")
+         (equal (xa-air-inst-args (vec-ref ins 2)) (list p (list 'imm-i 5)))
+         (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "ret")
+         (equal (xa-air-term-args term) (list (list 'var (nth 0 (car (xa-air-inst-dsts (vec-ref ins 2))))))))))
+
+;; Number of operands equal to `cv` in the instructions and terminators (edge arguments included) of blocks b..nb-1.
+(def xa-air-opt-lv-var-uses (blocks (b i64) (nb i64) cv (acc i64))
+  (if (fx>= b nb)
+    acc
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk)))
+      (xa-air-opt-lv-var-uses blocks (fx+ b 1) nb cv
+        (xa-air-opt-lv-term-uses (if (null term) nil (xa-air-term-args term)) cv
+          (xa-air-opt-lv-inst-uses insts 0 (vec-len insts) cv acc))))))
+
+;; Adds the operands equal to `cv` in the arguments of insts[i..n) to a count.
+(def xa-air-opt-lv-inst-uses (insts (i i64) (n i64) cv (acc i64))
+  (if (fx>= i n)
+    acc
+    (xa-air-opt-lv-inst-uses insts (fx+ i 1) n cv
+      (xa-air-opt-lv-flat-uses (xa-air-inst-args (vec-ref insts i)) cv acc))))
+
+;; Adds the terminator operands equal to `cv` to a count, edge arguments of block references and switch arms included.
+(def xa-air-opt-lv-term-uses (as cv (acc i64))
+  (cond
+    ((null as) acc)
+    ((xa-air-opt-loop-ref-p (car as))
+     (xa-air-opt-lv-term-uses (cdr as) cv (xa-air-opt-lv-flat-uses (nth 2 (car as)) cv acc)))
+    ((and (pairp (car as)) (eq (car (car as)) 'sw-arm) (xa-air-opt-loop-ref-p (nth 2 (car as))))
+     (xa-air-opt-lv-term-uses (cdr as) cv (xa-air-opt-lv-flat-uses (nth 2 (nth 2 (car as))) cv acc)))
+    (t (xa-air-opt-lv-term-uses (cdr as) cv (if (equal (car as) cv) (fx+ acc 1) acc)))))
+
+;; Adds the elements of the flat operand list `as` equal to `cv` to a count.
+(def xa-air-opt-lv-flat-uses (as cv (acc i64))
+  (cond
+    ((null as) acc)
+    ((equal (car as) cv) (xa-air-opt-lv-flat-uses (cdr as) cv (fx+ acc 1)))
+    (t (xa-air-opt-lv-flat-uses (cdr as) cv acc))))
 
 ;; Emits the 2-wide `v2f64` or 4-wide `v4f32` `min`/`max` reduction loop with bit-exact NaN and -0.0/+0.0 exit guard.
 (def xa-air-opt-lv-emit-flt-mm (fn fx lp iv spec)
@@ -126708,6 +126967,88 @@ lF U2 ^ !lF0 xA8w
         (if (null r)
           (list fn done cnt)
           (xa-air-opt-loop-vec-phase (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1)))))))
+
+;;; ============================================================================
+;;; 7. Self-Test Fixtures (checked by xa-air-opt-loop-selftest)
+;;; ============================================================================
+
+;; Map fixtures over a loop-carried `dst`: `lp_fcarry` stores on every iteration (vectorized), `lp_fcond` skips the
+;; store on odd `i` and `lp_fswap` hands another vector back to the header (both must stay scalar).
+(def xa-air-opt-lv-st-src ()
+  (cat
+    (xa-air-opt-lv-st-fn "lp_fcarry" "      (jump st))\n" "(hdr mv i2)")
+    (xa-air-opt-lv-st-fn "lp_fcond"
+      "      (= (bt i64) (l.and i (i 1)))\n      (= (on b1) (l.eq bt (i 0)))\n      (br on st (lat dv)))\n"
+      "(hdr mv i2)")
+    (xa-air-opt-lv-st-fn "lp_fswap" "      (jump st))\n" "(hdr a i2)")
+    (xa-air-opt-lv-st-fn "lp_fslow"
+      (cat "      (= (el i64) (l.load (type i64) e (i 3)))\n      (= (ok b1) (l.ult i el))\n      (br ok st slow))\n"
+           "    (block slow () (attrs cold)\n      (= (r val) (call.rt (sym rt_b_vec_ref) e e))\n      (jump st))\n")
+      "(hdr mv i2)")
+    (xa-air-opt-lv-st-fmm "lp_amin" "(lat x a)" "      (ret cv)))\n")
+    (xa-air-opt-lv-st-fmm "lp_fcache" "(lat x nl)"
+      (cat "      (= (cb i64) (l.val.bits cv))\n      (= (cn b1) (l.eq cb (i 7)))\n      (br cn rebox back))\n"
+           "    (block rebox ()\n      (= (p ptr) (l.alloc (i 16) (i 4312)))\n      (l.store (type f64) p (i 8) acc)\n"
+           "      (= (bx val) (l.tag p (i 5)))\n      (ret bx))\n    (block back ()\n      (ret cv)))\n"))))
+
+;; One 3-block `f64` minimum fixture named `name` whose winning edge is the block reference text `win` (the other
+;; edge keeps the accumulator and the second value `cv`, entered as the box `b` the accumulator loads) and whose exit
+;; block `done` holds the text `exit`.
+(def xa-air-opt-lv-st-fmm (name win exit)
+  (cat
+    "  (func " name " ((a val ((kind f64-vec))) (n i64) (b val ((kind f64)))) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+    "    (block entry ((a val ((kind f64-vec))) (n i64) (b val ((kind f64))))\n"
+    "      (= (b0 f64) (l.load (type f64) b (i 3)))\n"
+    "      (jump (hdr (i 0) b0 b)))\n"
+    "    (block hdr ((i i64) (acc f64) (cv val)) (attrs loop-header)\n"
+    "      (= (c b1) (l.lt i n))\n"
+    "      (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (x f64) (l.loadx (type f64) a i (i 8) (i 11)))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (= (lt b1) (l.fcmp (sym olt) x acc))\n"
+    "      (= (nl val) (h.const nil))\n"
+    "      (br lt " win " (lat acc cv)))\n"
+    "    (block lat ((m f64) (cc val))\n"
+    "      (jump (hdr i2 m cc)))\n"
+    "    (block done ()\n" exit))
+
+;; One `dst[i] = a[i] * k` fixture named `name` (with a spare generic vector `e`): the `body` block text runs after the
+;; header guard, block `st` stores and jumps to the latch `lat`, whose back edge is the block reference text `back`.
+(def xa-air-opt-lv-st-fn (name body back)
+  (cat
+    "  (func " name " ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64)) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+    "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64))\n"
+    "      (jump (hdr d (i 0))))\n"
+    "    (block hdr ((dv val ((kind f64-vec))) (i i64)) (attrs loop-header)\n"
+    "      (= (c b1) (l.lt i n))\n"
+    "      (br c body done))\n"
+    "    (block body ()\n" body
+    "    (block st ()\n"
+    "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n"
+    "      (= (xm f64) (l.fmul xa k))\n"
+    "      (l.storex (type f64) dv i (i 8) (i 11) xm)\n"
+    "      (jump (lat dv)))\n"
+    "    (block lat ((mv val ((kind f64-vec))))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump " back "))\n"
+    "    (block done ()\n"
+    "      (ret dv)))\n"))
+
+;; Carried-`dst` map, cold-call map and second-value min/max checks over the transformed loop self-test module `m`:
+;; nil when all pass, else the failure list.
+(def xa-air-opt-lv-st-checks (m)
+  (xa-air-opt-licm-st-fails
+    (list
+      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcarry" "v.mul") 1) "loop-vec-carried-map")
+      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcond" "v.mul") 0) "loop-vec-cond-store-kept")
+      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fswap" "v.mul") 0) "loop-vec-swapped-dst-kept")
+      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fslow" "v.mul") 0) "loop-vec-cold-call-kept")
+      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_amin" "v.min") 0) "loop-vec-fmm-carry-kept")
+      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcache" "v.min") 1) "loop-vec-fmm-cache"))
+    nil))
 
 ;;; xa_air_opt_loop_slp.aln -- AIR-L hot-path trace & SLP vectorization of unrolled and offset-indexed loops (Stage-0)
 ;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>
