@@ -45,10 +45,9 @@
 
   ;; Scale bars only within one comparable panel; context rows deliberately have no bars.
   (def- bar-width ((value f64) (maxval f64) (sqrt bool)) -> i64
-    (if (or (not (f64> maxval 0.0)) (not (f64> value 0.0))) 1
-      (let* ((ratio (f64/ value maxval))
-             (width (int (f64* 346.0 (if sqrt (f64sqrt ratio) ratio)))))
-        (if (fx> width 1) width 1))))
+    (let* ((ratio (f64/ value maxval))
+           (width (int (f64* 346.0 (if sqrt (f64sqrt ratio) ratio)))))
+      (if (fx> width 1) width 1)))
 
   ;; Paint each raw median next to its label, with an explicit skip where applicable.
   (def- draw-rows ((xs (list map)) (x i64) (y i64) (scale str) (maxval f64)) -> str
@@ -68,14 +67,12 @@
         (max-metric (cdr xs) (if (and m (f64> m best)) m best)))))
 
   ;; One card has independent units and declares whether shorter or longer is better.
-  (def- panel ((y i64) (title str) (subtitle str) (scale str) (xs (list map))) -> (pair i64 str)
-    (let* ((maxval (max-metric xs 0.0))
-           (height (fx+ 56 (fx* 26 (len xs)))))
-      (cons (fx+ y (fx+ height 12))
-            (cat (rect "card" 6 y 374 height 8)
-                 (label "heading" 20 (fx+ y 23) nil title)
-                 (label "muted" 20 (fx+ y 43) nil subtitle)
-                 (draw-rows xs 20 (fx+ y 66) scale maxval)))))
+  (def- panel ((x i64) (y i64) (height i64) (title str) (subtitle str) (scale str) (xs (list map))) -> str
+    (let ((maxval (max-metric xs 0.0)))
+      (cat (rect "card" x y 374 height 8)
+           (label "heading" (fx+ x 14) (fx+ y 23) nil title)
+           (label "muted" (fx+ x 14) (fx+ y 41) nil subtitle)
+           (draw-rows xs (fx+ x 14) (fx+ y 64) scale maxval))))
 
   ;; Combine exact C/Alien-S primitive controls without implying syscall equivalence.
   (def- layer-zero ((data map)) -> (list map)
@@ -91,31 +88,23 @@
          "    text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;fill:var(--ink)}\n"
          "    .bg{fill:var(--bg);stroke:var(--line)}.card{fill:var(--card);stroke:var(--line)}\n"
          "    .track{fill:var(--track)}.alien{fill:var(--alien)}.other{fill:var(--other)}\n"
-         "    .title{font-size:19px;font-weight:700}.heading{font-size:17px;font-weight:700}\n"
-         "    .muted{fill:var(--muted);font-size:13.5px}.name{font-size:14.5px}.bold{font-weight:700}\n"
+         "    .title{font-size:16px;font-weight:700}.heading{font-size:13px;font-weight:700}\n"
+         "    .muted{fill:var(--muted);font-size:11px}.name{font-size:11px}.bold{font-weight:700}\n"
          "  </style>\n"))
 
   ;; Render the native chart; the raw companion data also contains the emulator runs.
   (def os-svg ((data map)) -> str
-    (let* ((raw-rounds (get data "rounds"))
-           (rounds (if (and (fixnump raw-rounds) (fx> raw-rounds 0)) raw-rounds
-                     (error "missing or invalid benchmark rounds")))
-           (p (panel 65 "Scheduled IPC ping-pong" "ns/round-trip | lower is better | sqrt bars" "sqrt" (rows (workload data "ping") "" "ns")))
-           (f (panel (car p) "Four-worker fan-out / fan-in" "M completed requests/s | higher is better" "linear" (rows (workload data "fanout") "" "fanout")))
-           (r (panel (car f) "Crash and replacement readiness" "us/restart | lower is better | sqrt bars" "sqrt" (rows (workload data "recover") "" "us")))
-           (s (panel (car r) "SDK reference simulator" "us/cycle | in-process simulation only" "none" (rows (workload data "sdk") "" "us")))
-           (l (panel (car s) "Layer-0 vs same-work C -O3" "ns/op | local ring, CapSlot, and Frame" "none" (layer-zero data)))
-           (c (panel (car l) "Linux syscall context" "ns/op | not equivalent to Layer-0" "none"
-                (append (rows (workload data "mmap") "" "ns") (rows (workload data "getpid") "" "ns"))))
-           (y (car c))
-           (h (str (fx+ y 45))))
-      (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " h "\" width=\"386\" height=\"" h
-           "\" role=\"img\" aria-labelledby=\"title desc\">\n"
-           "  <title id=\"title\">AlienOS IPC, concurrency, and recovery</title>\n"
-           "  <desc id=\"desc\">Pinned medians for scheduled IPC, fan-out, and crashes. Separate panels isolate primitive controls and the SDK simulator.</desc>\n"
-           (svg-style) (rect "bg" 1 1 384 (fx+ y 43) 10)
-           (label "title" 20 29 nil "AlienOS: IPC and recovery")
-           (label "muted" 20 49 nil (cat "x86-64 medians | " (str rounds) " pinned " (if (= rounds 1) "round" "rounds")))
-           (cdr p) (cdr f) (cdr r) (cdr s) (cdr l) (cdr c)
-           (label "muted" 20 (fx+ y 6) nil "Isolation differs across runtimes.")
-           (label "muted" 20 (fx+ y 25) nil "Method and QEMU data: bench/alien_os/.") "</svg>\n"))))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 808 747\" width=\"808\" height=\"747\" role=\"img\" aria-labelledby=\"title desc\">\n"
+         "  <title id=\"title\">AlienOS IPC, concurrency, and recovery</title>\n"
+         "  <desc id=\"desc\">Pinned medians for scheduled IPC, fan-out, and crashes. Separate panels isolate primitive controls and the SDK simulator.</desc>\n"
+         (svg-style) (rect "bg" 1 1 806 745 10)
+         (label "title" 22 30 nil "AlienOS: IPC, concurrency, and recovery")
+         (label "muted" 22 51 nil (cat "Linux x86-64 | " (get data "cpu_model") " | Median of " (str (get data "rounds")) " rotating, pinned rounds"))
+         (panel 22 68 245 "Scheduled IPC ping-pong" "ns/round-trip | lower is better | square-root bars" "sqrt" (rows (workload data "ping") "" "ns"))
+         (panel 412 68 245 "Four-worker fan-out / fan-in" "M completed requests/s | higher is better | linear bars" "linear" (rows (workload data "fanout") "" "fanout"))
+         (panel 22 329 144 "Crash and replacement readiness" "µs/restart | lower is better | square-root bars" "sqrt" (rows (workload data "recover") "" "us"))
+         (panel 412 329 144 "SDK reference simulator" "µs/restart | same model workload, not process isolation" "linear" (rows (workload data "sdk") "" "us"))
+         (panel 22 489 213 "Layer-0 primitives: same-work C controls" "ns/op | two local rings, CapSlot, or Frame metadata" "none" (layer-zero data))
+         (panel 412 489 213 "Linux syscall context" "ns/op | different semantics from Layer-0 metadata" "none"
+                (append (rows (workload data "mmap") "" "ns") (rows (workload data "getpid") "" "ns")))
+         (label "muted" 22 726 nil "Isolation differs across runtimes. Methodology, raw timings and AArch64 QEMU samples: bench/alien_os/.") "</svg>\n")))

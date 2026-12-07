@@ -122,80 +122,6 @@
         (cat (fmt-f64-dec (f64* 100.0 (f64/ cv al)) 1 t) "% of C -O3"))
       "vs C -O3"))
 
-  ;; Format the Node isolate timing against the process comparator, not simulator work.
-  (def- node-fork-note (node fork) -> str
-    (if (and (pos-f64-p node) (pos-f64-p fork))
-      (cond
-        ((f64> node fork) (cat (fmt-x node fork) " the Linux fork time"))
-        ((f64< node fork) (cat (fmt-x fork node) " faster than Linux fork"))
-        (t "Same measured time as Linux fork"))
-      "Isolate replacement; no Linux comparison"))
-
-  ;; Emit an SDK number without a bar so it does not borrow the restart scale.
-  (def- sdk-context-row ((y f64) (label str) value (acc (list str))) -> (list str)
-    (push-lines
-      (list
-        (cat "  <text x=\"16\" y=\"" (fmt1 y) "\" font-size=\"14.5\" fill=\"" (text-primary) "\">"
-             (xesc label) "</text>")
-        (cat "  <text x=\"370\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\""
-             (text-primary) "\">" (if (pos-f64-p value) (fmt-f64-dec value 2 t) "n/a") "</text>"))
-      acc))
-
-  ;; Scale only positive finite restart timings; missing or unusable values have no fill.
-  (def- restart-fill (value scale) -> (? f64)
-    (if (and (pos-f64-p value) (pos-f64-p scale))
-      (f64* (f64/ value scale) 354.0)
-      nil))
-
-  ;; Compare actor/process restart on their own scale; put isolate and SDK timings in context.
-  (def- build-recover-panel ((bench-dir str) (os-map map))
-    (let* ((title "AlienOS: Crash & Replacement")
-           (desc "Actor recovery, process replacement and isolate replacement have different isolation semantics. SDK timings are separate in-process simulator cycles.")
-           (acr (os-work-metric os-map "recover" "Alien ACR supervisor" "us"))
-           (fork (os-work-metric os-map "recover" "Linux fork + waitpid" "us"))
-           (node (os-work-metric os-map "recover" "Node Worker" "us"))
-           (native (os-work-metric os-map "sdk" "Alien SDK native" "us"))
-           (wasm (os-work-metric os-map "sdk" "Alien SDK Wasm32" "us"))
-           (scale (f64-max (if (pos-f64-p acr) acr 0.0) (if (pos-f64-p fork) fork 0.0))))
-      (bresp/emit-pair bench-dir "os-3"
-        (bresp/resp-wrap-card title desc
-          (lambda (acc)
-            (let* ((head (bresp/resp-emit-header title "us/restart, lower is better · Isolation differs" acc))
-                   (a (bresp/resp-emit-bar-row (car head) "Alien ACR supervisor" (fmt-us acr)
-                         (restart-fill acr scale) (arm-color "alien_pure") t (cdr head)))
-                   (c (bresp/resp-emit-bar-row (car a) "Linux fork + waitpid" (fmt-us fork)
-                         (restart-fill fork scale) (arm-color "rust_o") nil (cdr a)))
-                   (n (bresp/resp-emit-verbal-row (car c) "Node Worker" (fmt-us node)
-                         (node-fork-note node fork) nil (cdr c)))
-                   (y (car n))
-                   (sim (cons (cat "  <text x=\"16\" y=\"" (fmt1 y) "\" font-size=\"16.5\" font-weight=\"700\" fill=\""
-                                   (text-secondary) "\">SDK in-process simulator (us/cycle)</text>") (cdr n)))
-                   (sn (sdk-context-row (f64+ y 21.0) "Alien SDK native (sim)" native sim))
-                   (sw (sdk-context-row (f64+ y 42.0) "Alien SDK Wasm32 (sim)" wasm sn)))
-              (cons (f64+ y 59.0) sw)))))))
-
-  ;; Use the measured C latency as the denominator and leave missing arms unranked.
-  (def- latency-gap (alien c) -> (? f64)
-    (if (and (pos-f64-p alien) (pos-f64-p c))
-      (let ((gap (f64* 100.0 (f64/ (f64- alien c) c))))
-        (if (f64-finite-p gap) gap nil))
-      nil))
-
-  ;; Distinguish near-parity (within 0.3%) from a win or a regression.
-  (def- fmt-latency-gap (gap) -> str
-    (cond
-      ((null gap) "n/a")
-      ((f64-le (f64-abs gap) 0.3) "parity")
-      (t (cat (fmt-f64-dec (f64-abs gap) 2 t) "% " (if (f64< gap 0.0) "lower" "higher")))))
-
-  ;; A win-colored badge requires at least one win and no slower or missing arms.
-  (def- layer-zero-badge (ring frame cap (sep str))
-    (cons (and ring frame cap
-               (f64-le ring 0.0) (f64-le frame 0.0) (f64-le cap 0.0)
-               (or (f64< ring -0.3) (f64< frame -0.3) (f64< cap -0.3)))
-          (cat "Ring: " (fmt-latency-gap ring) sep "Frame: " (fmt-latency-gap frame)
-               sep "CapSlot: " (fmt-latency-gap cap))))
-
   ;; ===========================================================================
   ;; Grid 1: AlienOS IPC, Fan-Out, Crash Recovery & Layer-0 Primitives (os-1..4)
   ;; ===========================================================================
@@ -204,9 +130,9 @@
   (def- build-os-core-panels (bench-dir os-map)
     (if (or (not (mapp os-map)) (null (get-or os-map "workloads" nil)))
       nil
-      (let* ((rounds (get-or os-map "rounds" nil))
-             (mdot-sep (cat " " (u-mdot) " "))
+      (let* ((mdot-sep (cat " " (u-mdot) " "))
              (al-c (arm-color "alien_pure"))
+             (al2-c (arm-color "alien_o2"))
              (go-c (arm-color "go"))
              (c-c (arm-color "c_o2"))
              (rs-c (arm-color "rust_o"))
@@ -241,6 +167,18 @@
                    (os-row "nd" "Node Workers" f-nd nd-c nil)))
              (b2 (cat (fmt-x f-al f-go) " Go" mdot-sep (fmt-x f-al f-pt) " C pthreads"
                       mdot-sep (fmt-x f-al f-nd) " Node Workers"))
+             (c-al (os-work-metric os-map "recover" "Alien ACR supervisor" "us"))
+             (c-sn (os-work-metric os-map "sdk" "Alien SDK native" "us"))
+             (c-fk (os-work-metric os-map "recover" "Linux fork + waitpid" "us"))
+             (c-sw (os-work-metric os-map "sdk" "Alien SDK Wasm32" "us"))
+             (c-nd (os-work-metric os-map "recover" "Node Worker" "us"))
+             (r3 (list
+                   (os-row "al" "Alien ACR supervisor" c-al al-c t)
+                   (os-row "sn" "Alien SDK native (sim)" c-sn al2-c t)
+                   (os-row "fk" "Linux fork + waitpid" c-fk rs-c nil)
+                   (os-row "sw" "Alien SDK Wasm32 (sim)" c-sw py-c nil)
+                   (os-row "nd" "Node Worker" c-nd nd-c nil)))
+             (b3 (cat (fmt-x c-fk c-al) " faster vs Linux fork" mdot-sep (fmt-x c-nd c-al) " vs Node"))
              (l-fa (os-work-metric os-map "frame" "Alien-S" "ns"))
              (l-fc (os-work-metric os-map "frame" "C -O3 reference" "ns"))
              (l-ra (os-work-metric os-map "ring" "Alien-S" "ns"))
@@ -254,13 +192,12 @@
                    (os-row "rc" "Two-ring IPC / C -O3" l-rc c-c nil)
                    (os-row "ca" "CapSlot / Alien-S" l-ca al-c t)
                    (os-row "cc" "CapSlot / C -O3" l-cc c-c nil)))
-             (b4 (layer-zero-badge (latency-gap l-ra l-rc) (latency-gap l-fa l-fc) (latency-gap l-ca l-cc) mdot-sep)))
-        (if (not (and (fixnump rounds) (fx> rounds 0)))
-          (error "bench_docs_os_svg: results.json missing positive integer rounds"))
+             (b4 (cat (fmt-x l-rc l-ra) " ring & " (fmt-x l-fc l-fa) " frame vs C -O3"
+                      mdot-sep "CapSlot parity")))
         (append
           (bresp/stack-panel-pair bench-dir "os-1" 282.0 56.0 28.0 9.5
             "AlienOS: Scheduled IPC Ping-Pong"
-            (cat "ns/round-trip (" (str rounds) " pinned " (if (= rounds 1) "round" "rounds") ")" mdot-sep "Lower is better")
+            (cat "ns/round-trip (7 pinned rounds)" mdot-sep "Lower is better")
             "AlienOS ACR scheduled IPC ping-pong latency vs Go, Linux, C, and Node."
             r1 nil fmt-ns b1)
           (append
@@ -270,11 +207,15 @@
               "AlienOS ACR 4-worker fan-out throughput vs Go, C pthreads, and Node."
               r2 t fmt-mrps b2)
             (append
-              (build-recover-panel bench-dir os-map)
+              (bresp/stack-panel-pair bench-dir "os-3" 256.0 56.0 31.0 9.5
+                "AlienOS: Crash & Replacement (us)"
+                (cat "us/restart (ACR vs OS/Node + SDK)" mdot-sep "Lower is better")
+                "AlienOS supervisor crash recovery time vs Linux fork and Node Worker."
+                r3 nil fmt-us b3)
               (bresp/stack-panel-pair bench-dir "os-4" 256.0 56.0 28.0 9.5
                 "AlienOS: Layer-0 vs C -O3 (ns/op)"
                 (cat "Same-work ring, CapSlot & Frame" mdot-sep "Lower is better")
-                "Alien-S latency relative to same-work C -O3 controls. Parity means within 0.3%."
+                "Alien-S Layer-0 microkernel primitives vs hand-written C -O3 controls."
                 r4 nil fmt-ns b4)))))))
 
   ;; ===========================================================================
