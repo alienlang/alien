@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4834,6 +4834,7 @@ func xaBeX64PpFlagsDeadP(xs any, fuel int64) any {
 			(op == 44) ||
 			(op == 45) ||
 			(op == 51) ||
+			(op == 186) ||
 			(op == 191) ||
 			(op == 135) ||
 			(op == 136) ||
@@ -5038,5 +5039,236 @@ func xaBeX64TrimFramedCs(ir any) any {
 			return xaBeX64FramedStripCs(ir, alHead(sd), xaBeX64NhrHdrTag(alTail(sd)), nil, nil)
 		}
 	}
+}
+
+// True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
+// (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
+func xaBeX64PpDeadAtLblP(r any, lbl any, ltM any) any {
+	tail := alGet(ltM, lbl)
+	if ((tail == nil) ||
+		(r == 3) ||
+		(r == 4) ||
+		(r == 5) ||
+		(r == 12) ||
+		(r == 13) ||
+		(r == 14) ||
+		(r == 15)) {
+		return nil
+	} else {
+		return xaBeX64PpConstRetP(r, tail, 12)
+	}
+}
+
+// True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11).
+// local
+func xaBeX64PpNonArgP(r any) any {
+	return ((r == 0) || (r == 10) || (r == 11))
+}
+
+// Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
+func xaBeX64PpConstRetP(r any, xs any, fuel int64) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (op == 21) {
+			return (!(r == 0))
+		} else if (((op == 7) || (op == 9)) && alTruthy(xaBeX64NoreturnRtP(nth(1, ins)))) {
+			return xaBeX64PpNonArgP(r)
+		} else if ((op == 4) && (alHead(alTail(ins)) == r)) {
+			return true
+		} else if (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == r) && (nth(2, ins) == r)) {
+			return true
+		} else if ((op == 4) || (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == nth(2, ins)))) {
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+		} else if ((op == 2) && (nth(2, ins) == 5) && (!(alHead(alTail(ins)) == r))) {
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+		} else if ((op == 33) && (!(alHead(alTail(ins)) == r))) {
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+		} else if ((op == 190) && (!(nth(1, ins) == r)) && (!(nth(2, ins) == r)) && (!(nth(3, ins) == r))) {
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+		} else if (alEqual(ins, []any{1, 4, 5}) || (op == 19) || ((op == 11) && (alHead(alTail(ins)) == 4))) {
+			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it.
+func xaBeX64PpLblOverwritesP(a any, lbl any, ltM any) any {
+	return xaBeX64PpFirstOwP(a, alGet(ltM, lbl), 4)
+}
+
+// Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
+// Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
+// local
+func xaBeX64PpFirstOwP(a any, xs any, fuel int64) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) || (op == 51) || (op == 191)) {
+			return xaBeX64PpFirstOwP(a, alTail(xs), alWrap((fuel - 1)))
+		} else if ((op == 4) && (alHead(alTail(ins)) == a)) {
+			return true
+		} else if (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == a) && (nth(2, ins) == a)) {
+			return true
+		} else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+			(alHead(alTail(ins)) == a) &&
+			(!(nth(2, ins) == a))) {
+			return true
+		} else if (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
+			(alHead(alTail(ins)) == a) &&
+			(!(nth(2, ins) == a)) &&
+			(!(nth(3, ins) == a))) {
+			return true
+		} else {
+			return nil
+		}
+	}
+}
+
+// Tail-recursive worklist proving GPR `a` is overwritten before any read along every `(xs . fuel)` branch path.
+// At `ret` (21) `r10`/`r11` are always dead; volatile non-return GPRs (`rcx,rdx,r8,r9`) are dead only when `single-ret-p` is true.
+// local
+func xaBeX64PpOwWork(a any, work any, ltM any, singleRetP any) any {
+	if (work == nil) {
+		return true
+	} else {
+		item := alHead(work)
+		xs := alHead(item)
+		fuel := alTail(item)
+		restW := alTail(work)
+		if ((xs == nil) || (fuel <= 0)) {
+			return nil
+		} else {
+			ins := alHead(xs)
+			op := alHead(ins)
+			if ((op == 0) || (op == 51) || (op == 191) || (op == 186)) {
+				return xaBeX64PpOwWork(a, alCons(alCons(alTail(xs), alWrap((fuel - 1))), restW), ltM, singleRetP)
+			} else if (op == 21) {
+				if ((a == 10) ||
+					(a == 11) ||
+					(alTruthy(singleRetP) && ((a == 1) || (a == 2) || (a == 8) || (a == 9)))) {
+					return xaBeX64PpOwWork(a, restW, ltM, singleRetP)
+				} else {
+					return nil
+				}
+			} else if (((op == 7) || (op == 9)) && alTruthy(xaBeX64NoreturnRtP(nth(1, ins)))) {
+				if alTruthy(xaBeX64PpNonArgP(a)) {
+					return xaBeX64PpOwWork(a, restW, ltM, singleRetP)
+				} else {
+					return nil
+				}
+			} else if (((op == 7) || (op == 8)) && alHas(ltM, nth(1, ins))) {
+				return xaBeX64PpOwWork(
+					a,
+					alCons(alCons(alGet(ltM, nth(1, ins)), alWrap((fuel - 1))), restW),
+					ltM,
+					singleRetP,
+				)
+			} else if ((((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+					(alHead(alTail(ins)) == a) &&
+					(!(nth(2, ins) == a))) ||
+				(((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
+					(alHead(alTail(ins)) == a) &&
+					(!(nth(2, ins) == a)) &&
+					(!(nth(3, ins) == a))) ||
+				((op == 4) && (alHead(alTail(ins)) == a)) ||
+				(((op == 27) || (op == 163)) && (alHead(alTail(ins)) == a) && (nth(2, ins) == a))) {
+				return xaBeX64PpOwWork(a, restW, ltM, singleRetP)
+			} else if ((((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+					(!(alHead(alTail(ins)) == a)) &&
+					(!(nth(2, ins) == a))) ||
+				(((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
+					(!(alHead(alTail(ins)) == a)) &&
+					(!(nth(2, ins) == a)) &&
+					(!(nth(3, ins) == a))) ||
+				(((op == 4) ||
+						(op == 10) ||
+						(op == 11) ||
+						(op == 12) ||
+						(op == 13) ||
+						(op == 31) ||
+						(op == 32) ||
+						(op == 33) ||
+						(op == 34) ||
+						(op == 35) ||
+						(op == 36) ||
+						(op == 61) ||
+						(op == 62) ||
+						(op == 137) ||
+						(op == 138) ||
+						(op == 141) ||
+						(op == 142) ||
+						(op == 183)) &&
+					(!(alHead(alTail(ins)) == a))) ||
+				((op == 140) && (!(nth(2, ins) == a))) ||
+				(((op == 22) ||
+						(op == 25) ||
+						(op == 26) ||
+						(op == 27) ||
+						(op == 23) ||
+						(op == 24) ||
+						(op == 28) ||
+						(op == 163)) &&
+					(!(alHead(alTail(ins)) == a)) &&
+					(!(nth(2, ins) == a))) ||
+				(((op == 3) || (op == 39) || (op == 136) || (op == 144)) &&
+					(!(alHead(alTail(ins)) == a)) &&
+					(!(nth(3, ins) == a))) ||
+				(((op == 188) || (op == 190)) &&
+					(!(nth(1, ins) == a)) &&
+					(!(nth(2, ins) == a)) &&
+					(!(nth(3, ins) == a))) ||
+				((op == 77) && (!(alHead(alTail(ins)) == a)) && (!(nth(2, ins) == a)))) {
+				return xaBeX64PpOwWork(a, alCons(alCons(alTail(xs), alWrap((fuel - 1))), restW), ltM, singleRetP)
+			} else if ((op == 5) || (op == 6)) {
+				tgt := nth(2, ins)
+				if (alTruthy(xaBeX64PpDeadAtLblP(a, tgt, ltM)) || alTruthy(xaBeX64PpLblOverwritesP(a, tgt, ltM))) {
+					return xaBeX64PpOwWork(a, alCons(alCons(alTail(xs), alWrap((fuel - 1))), restW), ltM, singleRetP)
+				} else if ((fuel > 12) && alHas(ltM, tgt)) {
+					return xaBeX64PpOwWork(
+						a,
+						alCons(alCons(alTail(xs), alWrap((fuel - 1))), alCons(alCons(alGet(ltM, tgt), alWrap((fuel - 12))), restW)),
+						ltM,
+						singleRetP,
+					)
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// True when `xs` overwrites GPR `a` without reading it (conservative: only `r10`/`r11` dead at `ret`).
+func xaBeX64PpOverwritesSoonP(a any, xs any, ltM any, fuel int64) any {
+	return xaBeX64PpOwWork(a, []any{alCons(xs, fuel)}, ltM, nil)
+}
+
+// Single-return-aware variant: treats volatile non-return GPRs (`rcx,rdx,r8,r9`) as dead at `ret` only when `single-ret-p` is true.
+func xaBeX64PpOverwritesSoonSrP(a any, xs any, ltM any, fuel int64, singleRetP any) any {
+	return xaBeX64PpOwWork(a, []any{alCons(xs, fuel)}, ltM, singleRetP)
+}
+
+// True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
+func xaBeX64PpDeadAtTgtP(r any, lbl any, ltM any) any {
+	return alOr(
+		xaBeX64PpDeadAtLblP(r, lbl, ltM),
+		func() any {
+			return alOr(
+				xaBeX64PpLblOverwritesP(r, lbl, ltM),
+				func() any {
+					return xaBeX64PpOverwritesSoonP(r, alGet(ltM, lbl), ltM, 36)
+				},
+			)
+		},
+	)
 }
 

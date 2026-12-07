@@ -1664,15 +1664,24 @@ pub fn xa_push_u64_raw(n: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
-/// recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
+/// Emit cnt bytes of NOP alignment padding as few instructions using Intel/AMD/GAS canonical 1..10-byte forms
+/// (66 90 for 2B, 0F 1F /0 for 3..10B) pre-packed into fixnum chunks so fall-through paths decode fast.
 pub fn xa_push_nops_raw(cnt: Val, acc: Val) -> Val {
     if (cnt <= 0) {
         acc
-    } else if (cnt >= 7) {
-        xa_push_nops_raw(al_wrap((cnt - 7)), cons(504403158273892111, acc))
+    } else if (cnt >= 10) {
+        xa_push_nops_raw(al_wrap((cnt - 10)), cons(288230376151711744, cons(432346131684339302, acc)))
     } else {
         match cnt {
+            9 => {
+                cons(288230376151711744, cons(360287972406267750, acc))
+            }
+            8 => {
+                cons(288230376151711744, cons(288230376160370447, acc))
+            }
+            7 => {
+                cons(504403158273892111, acc)
+            }
             6 => {
                 cons(432345565370453862, acc)
             }
@@ -1686,7 +1695,7 @@ pub fn xa_push_nops_raw(cnt: Val, acc: Val) -> Val {
                 cons(216172782113791759, acc)
             }
             2 => {
-                cons(144115188075892880, acc)
+                cons(144115188075892838, acc)
             }
             _ => {
                 cons(72057594037928080, acc)
