@@ -438,7 +438,30 @@
                      (f64< (cn/ctrl-abs (f64+ (ss/stabilitymargins-phase-margin-deg m-e176) 179.96972834819164)) 1.0e-5))
            "r88-l1 RNE176 preserves exact GM/PM without false noise rejection"))))
 
-;; Executes all R79/R81/R83/R85/R86/R88 exp.control regression checks across native modes and AArch64.
+;; Builds the 2n x 2n companion [0, I; -I, -0.5 I] of n decoupled copies of s^2 + 0.5 s + 1.
+(def- iso-companion ((n i64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((w (fx* 2 n)))
+      (iso-companion n (f64-vec-set (f64-vec-set (f64-vec-set out (fx+ (fx* i w) (fx+ n i)) 1.0)
+                                      (fx+ (fx* (fx+ n i) w) i) -1.0)
+                         (fx+ (fx* (fx+ n i) w) (fx+ n i)) -0.5) (fx+ i 1)))))
+
+;; Checks every eigenvalue against the exact pair -0.25 +/- i sqrt(0.9375) at roundoff accuracy.
+(def- check-iso-eigs ((re f64-vec) (im f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (f64< (cn/ctrl-abs (f64+ (f64-vec-ref re i) 0.25)) 1.0e-13)
+         (f64< (cn/ctrl-abs (f64- (cn/ctrl-abs (f64-vec-ref im i)) 0.9682458365518543)) 1.0e-13)
+         (check-iso-eigs re im (fx+ i 1) n))))
+
+;; R104: Francis QR stores a deflated subdiagonal as an exact zero, as LAPACK does; six- and seven-fold semisimple
+;; pairs then stay at roundoff accuracy instead of splitting by about 1e-9.
+(def- test-r104-clustered-eigs () -> bool
+  (let ((e6 (cn/mat-eig-parts (iso-companion 6 (f64-vec-make 144 0.0) 0) 12))
+        (e7 (cn/mat-eig-parts (iso-companion 7 (f64-vec-make 196 0.0) 0) 14)))
+    (and (check (check-iso-eigs (car e6) (cdr e6) 0 12) "r104 six-fold semisimple companion pair")
+         (check (check-iso-eigs (car e7) (cdr e7) 0 14) "r104 seven-fold semisimple companion pair"))))
+
+;; Executes all R79/R81/R83/R85/R86/R88/R104 exp.control regression checks across native modes and AArch64.
 (def main () -> str
   (test-psd-and-riccati-indef)
   (test-r84-l1-psd-monotonicity)
@@ -450,4 +473,5 @@
   (test-r86-margins-seals)
   (test-r88-margins-seals)
   (test-stiff-stability-and-mpc-overflow)
+  (test-r104-clustered-eigs)
   "CONTROL_R79_REGRESS_OK")
