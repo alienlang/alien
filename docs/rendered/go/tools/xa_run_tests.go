@@ -3164,6 +3164,7 @@ func xrtFmtCheckTestFiles() any {
 		"tests/multi_target/p10_a64_codegen_w2_test.aln",
 		"tests/multi_target/p10_mt_apple_android_ml_test.aln",
 		"tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
+		"tests/multi_target/p12_wasm32_opt_w2_test.aln",
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
 		"tests/act2_oom_check.aln",
@@ -3595,6 +3596,14 @@ func xrtMtMlJobs(cfg any) any {
 			env,
 			wd,
 			300,
+		),
+		xrtCmdJob(
+			"p12-wasm32-opt-w2",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", nil),
+			env,
+			wd,
+			120,
 		),
 	}
 }

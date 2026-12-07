@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -669,6 +669,19 @@ func xaBeWasmAddr(base any, off any, nb any, fx any, mc any, acc any) any {
 	return alCons(xaBeWasmChkAddr(nb, fx, alTail(r1), alHead(r1)), alTail(r1))
 }
 
+// Fold 1..4096 into a SIMD memarg: a passing biased check proves base did not wrap and fits wasm32.
+func xaBeWasmVmemAddr(base any, off any, fx any, mc any, acc any) any {
+	k := func() any { if alEq(xaAirVOpTag(off), alSym("imm-i")) { return xaAirVOpArg1(off) }; return 0 }()
+	info := xaBeWasmFnInfo("__wasm_chk16_off", mc)
+	if ((!(info == nil)) && (1 <= k) && (k <= 4096)) {
+		r := xaBeWasmOp(base, 126, nil, fx, mc, acc)
+		return []any{xaObjWasmCall(nth(0, info), xaObjWasmI64Const((4096 - k), alHead(r))), alTail(r), k}
+	} else {
+		r := xaBeWasmAddr(base, off, 16, fx, mc, acc)
+		return []any{alHead(r), alTail(r), 0}
+	}
+}
+
 // Load/store addressing: like xa-be-wasm-addr, but a nonzero immediate offset k is pushed as k - 4096 and checked
 // biased (xa-be-wasm-chk-addr-b), saving the separate bias subtraction; pair with memarg offset xa-be-wasm-moff.
 func xaBeWasmAddrB(base any, off any, nb any, fx any, mc any, acc any) any {
@@ -996,6 +1009,112 @@ func xaBeWasmRecvExtra(dsts any, k any, fixedN any, fx any, acc any) any {
 	}
 }
 
+// Require explicit, fixed-arity returns; tail forwarding still uses the legacy result ABI.
+func xaBeWasmNativeRetsP(blks any, i any, n any) any {
+	if (i >= xaAirVNblks(blks)) {
+		return true
+	} else {
+		tm := xaAirBlkTerm(xaAirVBlkAt(blks, i))
+		op := alStr(xaAirTermOp(tm))
+		return alAnd(
+			func() any {
+				if alEqual(op, "ret") {
+					return (n == xaListLen(xaAirTermArgs(tm)))
+				} else {
+					return (alEqual(op, "br") ||
+						alEqual(op, "jump") ||
+						alEqual(op, "switch") ||
+						alEqual(op, "trap") ||
+						alEqual(op, "unreachable"))
+				}
+			}(),
+			func() any {
+				return xaBeWasmNativeRetsP(blks, alWrap((i + 1)), n)
+			},
+		)
+	}
+}
+
+// Plan stack pops in reverse order; also collect destinations that need nil padding.
+func xaBeWasmNativePops(vts any, ds any, acc any) any {
+	if (vts == nil) {
+		return alCons(acc, ds)
+	} else {
+		return xaBeWasmNativePops(
+			alTail(vts),
+			func() any { if (ds == nil) { return nil }; return alTail(ds) }(),
+			alCons([]any{
+				alHead(vts),
+				func() any { if (ds == nil) { return nil }; return xaAirVDstName(alHead(ds)) }(),
+			}, acc),
+		)
+	}
+}
+
+// Consume native results before any safepoint, rooting tagged results exactly as for single-result calls.
+func xaBeWasmNativeRecv(pops any, fx any, acc any) any {
+	if (pops == nil) {
+		return acc
+	} else {
+		p := alHead(pops)
+		return xaBeWasmNativeRecv(
+			alTail(pops),
+			fx,
+			func() any { if (nth(1, p) == nil) { return xaObjWasmDrop(acc) }; return xaBeWasmSet(nth(1, p), alHead(p), fx, acc) }(),
+		)
+	}
+}
+
+// Pad missing fixed results without reading or mutating the legacy multiple-value state.
+func xaBeWasmNativePad(ds any, k any, fx any, acc any) any {
+	if ((ds == nil) || (k > 7)) {
+		return acc
+	} else {
+		return xaBeWasmNativePad(
+			alTail(ds),
+			alWrap((k + 1)),
+			fx,
+			xaBeWasmSet(xaAirVDstName(alHead(ds)), 126, fx, xaObjWasmI64Const(7, acc)),
+		)
+	}
+}
+
+// Stash typed extra results into the legacy globals, leaving the primary result on the stack.
+func xaBeWasmNativeToMv(vts any, k any, acc any) any {
+	if (k <= 0) {
+		return acc
+	} else {
+		return xaBeWasmNativeToMv(
+			alTail(vts),
+			alWrap((k - 1)),
+			xaObjWasmGlobalSet(xaBeWasmGMv(k), xaBeWasmConv(alHead(vts), 126, acc)),
+		)
+	}
+}
+
+// Bridge native results at legacy tail calls, closure thunks, and generated entry points.
+func xaBeWasmCallLegacy(info any, acc any) any {
+	if (!(alTruthy(nth(4, info)))) {
+		return acc
+	} else {
+		vts := xaBeWasmInfoRvts(info)
+		n := xaListLen(vts)
+		__th_1 := acc
+		__th_2 := xaBeWasmNativeToMv(reverse(vts), alWrap((n - 1)), __th_1)
+		__th_3 := xaObjWasmI32Const(n, __th_2)
+		return xaObjWasmGlobalSet(xaBeWasmGMvn(), __th_3)
+	}
+}
+
+// Actual Wasm result vector of a callable, including all fixed native results when enabled.
+func xaBeWasmInfoRvts(info any) any {
+	if alTruthy(nth(4, info)) {
+		return xaBeWasmTysToVts(nth(2, info), nil)
+	} else {
+		return xaBeWasmResVts(nth(2, info))
+	}
+}
+
 // Wasm param valtypes of a callable record.
 func xaBeWasmInfoPvts(info any) any {
 	return xaBeWasmTysToVts(nth(1, info), nil)
@@ -1072,7 +1191,21 @@ func xaBeWasmEmitCall(ins any, bi any, ii any, fx any, mc any, acc any) any {
 	xs := func() any { if alTruthy(sp) { return xaBeWasmAcross(bi, ii, fx) }; return nil }()
 	a0 := xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
 	cr := xaBeWasmEmitCallCore(nm, alTail(args), fx, mc, a0)
-	a1 := xaBeWasmRecv(xaAirInstDsts(ins), nth(2, cr), xaBeWasmInfoNres(nth(3, cr)), fx, nth(0, cr))
+	info := nth(3, cr)
+	ds := xaAirInstDsts(ins)
+	a1 := func() any {
+		if alTruthy(nth(4, info)) {
+			p := xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, nil)
+			return xaBeWasmNativePad(
+				alTail(p),
+				xaBeWasmInfoNres(info),
+				fx,
+				xaBeWasmNativeRecv(alHead(p), fx, nth(0, cr)),
+			)
+		} else {
+			return xaBeWasmRecv(ds, nth(2, cr), xaBeWasmInfoNres(info), fx, nth(0, cr))
+		}
+	}()
 	return alCons(xaBeWasmReload(xs, fx, a1), nth(1, cr))
 }
 
@@ -2680,16 +2813,16 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		"v.load"(
 			func() any {
 				_vi := xaBeWasmVinfo(xaAirVDstType(alHead(dsts)))
-				r := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx, mc, acc)
-				return alCons(xaBeWasmSet(d0, 123, fx, xaBeWasmLoadTy("vec", alHead(r))), alTail(r))
+				r := xaBeWasmVmemAddr(nth(1, args), nth(2, args), fx, mc, acc)
+				return alCons(xaBeWasmSet(d0, 123, fx, xaBeWasmLoadTyO("vec", nth(2, r), alHead(r))), nth(1, r))
 			}(),
 		),
 		"v.store"(
 			func() any {
 				_vi := xaBeWasmVinfo(xaBeWasmVopTy(nth(3, args), fx))
-				r0 := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx, mc, acc)
-				r1 := xaBeWasmOp(nth(3, args), 123, nil, fx, alTail(r0), alHead(r0))
-				return alCons(xaBeWasmStoreTy("vec", alHead(r1)), alTail(r1))
+				r0 := xaBeWasmVmemAddr(nth(1, args), nth(2, args), fx, mc, acc)
+				r1 := xaBeWasmOp(nth(3, args), 123, nil, fx, nth(1, r0), alHead(r0))
+				return alCons(xaBeWasmStoreTyO("vec", nth(2, r0), alHead(r1)), alTail(r1))
 			}(),
 		),
 		else_(func() any { panic(alCat("unsupported on wasm32: AIR-L op ", op)) }()),
@@ -3186,16 +3319,15 @@ func xaBeWasmEmitTailcall(tm any, fx any, mc any, acc any) any {
 	nm := xaAirVCalleeName(args)
 	info := xaBeWasmFnInfo(nm, mc)
 	_ = func() any { if (info == nil) { return func() any { panic(alCat("unsupported on wasm32: tail call to unknown function ", alStr(nm))) }() }; return true }()
-	rvt := xaBeWasmInfoRvt(info)
 	res := alGet(fx, "res")
-	same := (((res == nil) && (rvt == nil)) || (pairp(res) && (!(rvt == nil)) && (alHead(res) == rvt)))
+	same := alEqual(res, xaBeWasmInfoRvts(info))
 	tg := xaBeWasmRetguard(xaAirTermAttrs(tm))
 	if (alTruthy(same) && (tg == nil) && (!(alTruthy(xaBeWasmVariadicP(nm, mc))))) {
 		r := xaBeWasmOps(alTail(args), xaBeWasmInfoPvts(info), fx, mc, acc)
 		return alCons(xaObjWasmReturnCall(nth(0, info), xaBeWasmEpi(fx, alTail(r), alHead(r))), alTail(r))
 	} else {
 		cr := xaBeWasmEmitCallCore(nm, alTail(args), fx, mc, acc)
-		return alCons(xaBeWasmGuardRet(tg, nth(2, cr), fx, nth(1, cr), nth(0, cr)), nth(1, cr))
+		return alCons(xaBeWasmGuardRet(tg, nth(2, cr), fx, nth(1, cr), xaBeWasmCallLegacy(info, nth(0, cr))), nth(1, cr))
 	}
 }
 
@@ -3270,7 +3402,13 @@ func xaBeWasmLowerTerm(tm any, bi any, fx any, mc any, acc any) any {
 	} else if alEqual(op, "switch") {
 		return xaBeWasmEmitSwitch(args, bi, 0, fx, mc, acc)
 	} else if alEqual(op, "ret") {
-		return xaBeWasmEmitRet(args, fx, mc, acc)
+		res := alGet(fx, "res")
+		if (!pairp(alTail(res))) {
+			return xaBeWasmEmitRet(args, fx, mc, acc)
+		} else {
+			r := xaBeWasmOps(args, res, fx, mc, acc)
+			return alCons(xaObjWasmReturn(xaBeWasmEpi(fx, alTail(r), alHead(r))), alTail(r))
+		}
 	} else if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u")) {
 		return xaBeWasmEmitTailcall(tm, fx, mc, acc)
 	} else if alEqual(op, "tailcall.rt") {
@@ -3997,7 +4135,18 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	__th_39 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_38)
 	__th_40 := xaBeWasmMput("label-levels", levels, __th_39)
 	__th_41 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_40)
-	__th_42 := xaBeWasmMput("res", xaBeWasmResVts(rets), __th_41)
+	__th_42 := xaBeWasmMput(
+		"res",
+		func() any {
+			info := func() any { if (alGet(mc, "fns") == nil) { return nil }; return xaBeWasmFnInfo(xaAirFnName(fn), mc) }()
+			if (info == nil) {
+				return xaBeWasmResVts(rets)
+			} else {
+				return xaBeWasmInfoRvts(info)
+			}
+		}(),
+		__th_41,
+	)
 	__th_43 := xaBeWasmMput("rets", rets, __th_42)
 	__th_44 := xaBeWasmMput("dm", dm, __th_43)
 	__th_45 := xaBeWasmMput("flm", flm, __th_44)
@@ -4163,14 +4312,13 @@ func xaBeWasmEmitBody(fn any, fx any, mc any) any {
 func xaBeWasmCompileFn(fn any, dm any, flm any, rtP any, mc any) any {
 	nm := xaAirFnName(fn)
 	pv := xaBeWasmParamVts(xaAirFnParams(fn), nil)
-	rv := xaBeWasmResVts(xaAirFnRets(fn))
 	msg := xaBeWasmFnUnsup(fn, mc)
 	if (!(msg == nil)) {
 		panic(alCat("unsupported on wasm32: ", msg, " in ", alStr(nm)))
 	} else {
 		fx := xaBeWasmMkFx(fn, dm, flm, rtP, mc)
 		r := xaBeWasmEmitBody(fn, fx, mc)
-		return alCons([]any{nm, pv, rv, reverse(alGet(fx, "ltypes")), alHead(r)}, alTail(r))
+		return alCons([]any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r)}, alTail(r))
 	}
 }
 
@@ -4580,6 +4728,34 @@ func xaBeWasmVredF(rop any, src any, ety any, k any, n any, fx any, mc any, acc 
 	}
 }
 
+// Keep the reduction accumulator on the stack in lane order, including f32's wide intermediate.
+func xaBeWasmVredStack(code any, src any, ety any, k any, n any, fx any, mc any, acc any) any {
+	if (k >= n) {
+		return alCons(acc, mc)
+	} else {
+		r := func() any { if alTruthy(xaBeWasmVflP(ety)) { return xaBeWasmVlaneF64(src, ety, k, fx, mc, acc) }; return xaBeWasmVlaneI64(src, ety, k, fx, mc, acc) }()
+		return xaBeWasmVredStack(
+			code,
+			src,
+			ety,
+			alWrap((k + 1)),
+			n,
+			fx,
+			alTail(r),
+			func() any { if (k == 0) { return alHead(r) }; return alCons(code, alHead(r)) }(),
+		)
+	}
+}
+
+// Select a stack-fold instruction only where the scalar lane order and operand types stay unchanged.
+func xaBeWasmVredStackOp(rop any, ety any) any {
+	if alTruthy(xaBeWasmVflP(ety)) {
+		return xaBeWasmStrCase(rop, "add"(160), "mul"(162), else_(nil))
+	} else {
+		return xaBeWasmStrCase(rop, "add"(124), "mul"(126), "and"(131), "or"(132), "xor"(133), else_(nil))
+	}
+}
+
 // Lower v.reduce (add mul and or xor min max, default add) of all lanes in lane order: integer lanes in i64 then
 // wrapped to the lane width, float lanes in f64 with one final rounding for f32.
 func xaBeWasmEmitVreduce(ins any, fx any, mc any, acc any) any {
@@ -4591,7 +4767,20 @@ func xaBeWasmEmitVreduce(ins any, fx any, mc any, acc any) any {
 	vi := xaBeWasmVinfo(xaBeWasmVopTy(src, fx))
 	ety := nth(0, vi)
 	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
-	if alTruthy(xaBeWasmVflP(ety)) {
+	code := xaBeWasmVredStackOp(rop, ety)
+	if (!(code == nil)) {
+		r := xaBeWasmVredStack(code, src, ety, 0, nth(1, vi), fx, mc, acc)
+		a := alHead(r)
+		return alCons(func() any {
+			if alEqual(ety, "f32") {
+				return xaBeWasmSet(d0, 125, fx, alCons(182, a))
+			} else if alEqual(ety, "f64") {
+				return xaBeWasmSet(d0, 124, fx, a)
+			} else {
+				return xaBeWasmSet(d0, 126, fx, xaBeWasmWrap(ety, a))
+			}
+		}(), alTail(r))
+	} else if alTruthy(xaBeWasmVflP(ety)) {
 		tf := alGet(fx, "tf")
 		r0 := xaBeWasmVlaneF64(src, ety, 0, fx, mc, acc)
 		r1 := xaBeWasmVredF(rop, src, ety, 1, nth(1, vi), fx, alTail(r0), xaObjWasmLocalSet(tf, alHead(r0)))
