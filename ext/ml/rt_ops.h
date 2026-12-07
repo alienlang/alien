@@ -10616,6 +10616,76 @@ static inline void rt_qgemm_q8_pair(const RtQgemmTask *t, const int8_t *w0, cons
 #undef RT_Q8_PAIR_STORE
 }
 
+/* q8_0 MR=6 x NR=4 AVX-512 tile: amortises each int8 weight load across 6 f32
+ * activation rows instead of the MR=4 tile's 4 (1.5x less weight bandwidth for
+ * prefill M=128: weight re-reads drop from 32x to ~22x per column).  Uses 24
+ * accum + 6 act + 1 weight = 31 zmm registers; every output preserves the exact
+ * canonical ascending-k FMA tree of rt_dot_q8_f32_row. */
+static inline void rt_qgemm_q8_6x4_avx512(const RtQgemmTask *t,
+                                          const int8_t *w0, const int8_t *w1,
+                                          const int8_t *w2, const int8_t *w3,
+                                          int64_t mi, int64_t ni) {
+    int64_t k = t->k, n = t->n;
+    float sw0 = t->sw[ni], sw1 = t->sw[ni+1], sw2 = t->sw[ni+2], sw3 = t->sw[ni+3];
+    const float *ar0 = t->a + (mi+0)*k, *ar1 = t->a + (mi+1)*k;
+    const float *ar2 = t->a + (mi+2)*k, *ar3 = t->a + (mi+3)*k;
+    const float *ar4 = t->a + (mi+4)*k, *ar5 = t->a + (mi+5)*k;
+    __m512 c00=_mm512_setzero_ps(),c01=_mm512_setzero_ps(),c02=_mm512_setzero_ps(),c03=_mm512_setzero_ps();
+    __m512 c10=_mm512_setzero_ps(),c11=_mm512_setzero_ps(),c12=_mm512_setzero_ps(),c13=_mm512_setzero_ps();
+    __m512 c20=_mm512_setzero_ps(),c21=_mm512_setzero_ps(),c22=_mm512_setzero_ps(),c23=_mm512_setzero_ps();
+    __m512 c30=_mm512_setzero_ps(),c31=_mm512_setzero_ps(),c32=_mm512_setzero_ps(),c33=_mm512_setzero_ps();
+    __m512 c40=_mm512_setzero_ps(),c41=_mm512_setzero_ps(),c42=_mm512_setzero_ps(),c43=_mm512_setzero_ps();
+    __m512 c50=_mm512_setzero_ps(),c51=_mm512_setzero_ps(),c52=_mm512_setzero_ps(),c53=_mm512_setzero_ps();
+    int64_t j = 0;
+    for (; j + 16 <= k; j += 16) {
+        __m512 va0=_mm512_loadu_ps(ar0+j), va1=_mm512_loadu_ps(ar1+j);
+        __m512 va2=_mm512_loadu_ps(ar2+j), va3=_mm512_loadu_ps(ar3+j);
+        __m512 va4=_mm512_loadu_ps(ar4+j), va5=_mm512_loadu_ps(ar5+j);
+        __m512 vw0 = rt_q8_w16_ps(w0+j);
+        c00=_mm512_fmadd_ps(va0,vw0,c00); c10=_mm512_fmadd_ps(va1,vw0,c10);
+        c20=_mm512_fmadd_ps(va2,vw0,c20); c30=_mm512_fmadd_ps(va3,vw0,c30);
+        c40=_mm512_fmadd_ps(va4,vw0,c40); c50=_mm512_fmadd_ps(va5,vw0,c50);
+        __m512 vw1 = rt_q8_w16_ps(w1+j);
+        c01=_mm512_fmadd_ps(va0,vw1,c01); c11=_mm512_fmadd_ps(va1,vw1,c11);
+        c21=_mm512_fmadd_ps(va2,vw1,c21); c31=_mm512_fmadd_ps(va3,vw1,c31);
+        c41=_mm512_fmadd_ps(va4,vw1,c41); c51=_mm512_fmadd_ps(va5,vw1,c51);
+        __m512 vw2 = rt_q8_w16_ps(w2+j);
+        c02=_mm512_fmadd_ps(va0,vw2,c02); c12=_mm512_fmadd_ps(va1,vw2,c12);
+        c22=_mm512_fmadd_ps(va2,vw2,c22); c32=_mm512_fmadd_ps(va3,vw2,c32);
+        c42=_mm512_fmadd_ps(va4,vw2,c42); c52=_mm512_fmadd_ps(va5,vw2,c52);
+        __m512 vw3 = rt_q8_w16_ps(w3+j);
+        c03=_mm512_fmadd_ps(va0,vw3,c03); c13=_mm512_fmadd_ps(va1,vw3,c13);
+        c23=_mm512_fmadd_ps(va2,vw3,c23); c33=_mm512_fmadd_ps(va3,vw3,c33);
+        c43=_mm512_fmadd_ps(va4,vw3,c43); c53=_mm512_fmadd_ps(va5,vw3,c53);
+    }
+    float r0[4],r1[4],r2[4],r3[4],r4[4],r5[4];
+    rt_avx512_hsum4_store_ps(c00,c01,c02,c03,r0);
+    rt_avx512_hsum4_store_ps(c10,c11,c12,c13,r1);
+    rt_avx512_hsum4_store_ps(c20,c21,c22,c23,r2);
+    rt_avx512_hsum4_store_ps(c30,c31,c32,c33,r3);
+    rt_avx512_hsum4_store_ps(c40,c41,c42,c43,r4);
+    rt_avx512_hsum4_store_ps(c50,c51,c52,c53,r5);
+    for (; j < k; ++j) {
+        float fw0=(float)w0[j],fw1=(float)w1[j],fw2=(float)w2[j],fw3=(float)w3[j];
+        float a0=ar0[j],a1=ar1[j],a2=ar2[j],a3=ar3[j],a4=ar4[j],a5=ar5[j];
+        r0[0]=fmaf(a0,fw0,r0[0]); r0[1]=fmaf(a0,fw1,r0[1]); r0[2]=fmaf(a0,fw2,r0[2]); r0[3]=fmaf(a0,fw3,r0[3]);
+        r1[0]=fmaf(a1,fw0,r1[0]); r1[1]=fmaf(a1,fw1,r1[1]); r1[2]=fmaf(a1,fw2,r1[2]); r1[3]=fmaf(a1,fw3,r1[3]);
+        r2[0]=fmaf(a2,fw0,r2[0]); r2[1]=fmaf(a2,fw1,r2[1]); r2[2]=fmaf(a2,fw2,r2[2]); r2[3]=fmaf(a2,fw3,r2[3]);
+        r3[0]=fmaf(a3,fw0,r3[0]); r3[1]=fmaf(a3,fw1,r3[1]); r3[2]=fmaf(a3,fw2,r3[2]); r3[3]=fmaf(a3,fw3,r3[3]);
+        r4[0]=fmaf(a4,fw0,r4[0]); r4[1]=fmaf(a4,fw1,r4[1]); r4[2]=fmaf(a4,fw2,r4[2]); r4[3]=fmaf(a4,fw3,r4[3]);
+        r5[0]=fmaf(a5,fw0,r5[0]); r5[1]=fmaf(a5,fw1,r5[1]); r5[2]=fmaf(a5,fw2,r5[2]); r5[3]=fmaf(a5,fw3,r5[3]);
+    }
+    const float *ars[6] = {ar0,ar1,ar2,ar3,ar4,ar5};
+    float *rs[6] = {r0,r1,r2,r3,r4,r5};
+    const int8_t *ws[4] = {w0,w1,w2,w3};
+    float sws[4] = {sw0,sw1,sw2,sw3};
+    for (int r = 0; r < 6; ++r) {
+        float *o = t->out + (mi+r)*n + ni;
+        for (int c = 0; c < 4; ++c)
+            o[c] = rt_scale_q8_dot(rs[r][c], sws[c], ars[r], ws[c], k);
+    }
+}
+
 /* Reduces eight 16-lane int32 vectors to their eight lane totals (result lane c = sum of v_c) with an
  * unpack/shuffle transpose tree: about 24 ops instead of eight separate horizontal sums. Integer
  * addition is associative, so the totals are exactly the per-vector sums. AVX-512F only (no DQ). */
@@ -12226,6 +12296,8 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                 float sw2 = t->sw[ni + 2];
                 float sw3 = t->sw[ni + 3];
                 int64_t mi = 0;
+                for (; mi + 6 <= m; mi += 6)
+                    rt_qgemm_q8_6x4_avx512(t, w0, w1, w2, w3, mi, ni);
                 for (; mi + 4 <= m; mi += 4) {
                     const float *ar0 = t->a + (mi + 0) * k;
                     const float *ar1 = t->a + (mi + 1) * k;
