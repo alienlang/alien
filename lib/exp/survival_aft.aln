@@ -49,28 +49,40 @@
     (if (fx= i p) sum
       (location x b off (fx+ i 1) p (f64+ sum (f64* (f64-vec-ref x (fx+ off i)) (f64-vec-ref b (fx+ i 1)))))))
 
-  ;; Returns a location design lane; the intercept never consumes an input lane.
-  (def- location-lane ((x f64-vec) (off i64) (j i64)) -> f64
-    (if (fx= j 0) 1.0 (f64-vec-ref x (fx+ off (fx- j 1)))))
+  ;; Location design lane j of the row at `off`: the intercept lane 0 is the literal one.
+  (defmacro aft-lane (x off j) `(if (fx= ,j 0) 1.0 (f64-vec-ref ,x (fx+ ,off (fx- ,j 1)))))
 
-  ;; Updates one information row. Only the final scale lane needs special handling.
-  (def- information-row ((out !f64-vec) (x f64-vec) (off i64) (j i64) (stop i64) (idx i64)
-                         (xi f64) (factor f64) (scale? bool) (end f64)) -> !f64-vec
-    (if (fx= j stop) (if scale? (f64-vec-set out idx (f64+ (f64-vec-ref out idx) end)) out)
-      (let ((v (f64* factor (f64* xi (location-lane x off j)))))
-        (information-row (f64-vec-set out idx (f64+ (f64-vec-ref out idx) v)) x off (fx+ j 1) stop (fx+ idx 1)
-          xi factor scale? end))))
+  ;; Adds the score lanes um x_i (lane 1 + i) and the location information mm (x_i x_j), j <= i < q - 1, of one
+  ;; observation in one flat sweep over the row-major lower triangle. Row i > 0 starts with its score lane and
+  ;; its intercept column (design lane one), so the inner steps j >= 1 read the design row directly.
+  (def- loc-info ((out !f64-vec) (x f64-vec) (off i64) (q i64) (i i64) (j i64) (xi f64) (um f64) (mm f64)) -> !f64-vec
+    (cond
+      ((fx<= j i)
+       (let ((idx (fx+ (fx+ q 1) (fx+ (fx* i q) j))))
+         (loc-info (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* mm (f64* xi (f64-vec-ref x (fx+ off (fx- j 1)))))))
+                   x off q i (fx+ j 1) xi um mm)))
+      ((fx>= (fx+ i 1) (fx- q 1)) out)
+      (t (let* ((i1 (fx+ i 1)) (x1 (f64-vec-ref x (fx+ off i))) (k (fx+ i1 1)) (c0 (fx+ (fx+ q 1) (fx* i1 q)))
+                ((a !f64-vec) (f64-vec-set out k (f64+ (f64-vec-ref out k) (f64* um x1)))))
+           (loc-info (f64-vec-set a c0 (f64+ (f64-vec-ref a c0) (f64* mm (f64* x1 1.0)))) x off q i1 1 x1 um mm)))))
 
-  ;; Shares the design lane and cross term outside the inner Hessian loop.
-  (def- derivatives ((out !f64-vec) (x f64-vec) (off i64) (q i64) (i i64)
-                     (um f64) (ul f64) (mm f64) (ml f64) (ll f64)) -> !f64-vec
-    (if (fx= i q) out
-      (let* ((last (fx- q 1)) (scale? (fx= i last)) (k (fx+ i 1))
-             (xi (if scale? 1.0 (location-lane x off i))) (u (if scale? ul (f64* um xi)))
-             ((v !f64-vec) (f64-vec-set out k (f64+ (f64-vec-ref out k) u))))
-        (derivatives (information-row v x off 0 (if scale? last (fx+ i 1)) (fx+ (fx+ q 1) (fx* i q))
-                       xi (if scale? ml mm) scale? ll)
-          x off q k um ul mm ml ll))))
+  ;; Adds the scale row ml (1 x_j), j < last, of one observation's information at lanes base + j.
+  (def- scale-info ((out !f64-vec) (x f64-vec) (off i64) (base i64) (j i64) (last i64) (ml f64)) -> !f64-vec
+    (if (fx>= j last) out
+      (let ((idx (fx+ base j)))
+        (scale-info (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* ml (f64* 1.0 (aft-lane x off j)))))
+                    x off base (fx+ j 1) last ml))))
+
+  ;; Adds one observation's score and lower-triangular information. Only the final scale lane, whose design
+  ;; lane is the literal one, needs special handling: its row uses ml and its diagonal adds ll.
+  (def- derivatives ((out !f64-vec) (x f64-vec) (off i64) (q i64) (um f64) (ul f64) (mm f64) (ml f64) (ll f64)) -> !f64-vec
+    (let* ((last (fx- q 1)) (base (fx+ (fx+ q 1) (fx* last q)))
+           (q1 (fx+ q 1))
+           ((a0 !f64-vec) (f64-vec-set out 1 (f64+ (f64-vec-ref out 1) (f64* um 1.0))))
+           ((a !f64-vec) (loc-info (f64-vec-set a0 q1 (f64+ (f64-vec-ref a0 q1) (f64* mm (f64* 1.0 1.0)))) x off q 0 1 1.0 um mm))
+           ((c !f64-vec) (scale-info (f64-vec-set a q (f64+ (f64-vec-ref a q) ul)) x off base 0 last ml))
+           (dg (fx+ base last)))
+      (f64-vec-set c dg (f64+ (f64-vec-ref c dg) ll))))
 
   ;; Accumulates exact censored likelihood and analytical derivatives on the log-scale parameterization.
   (def- likelihood ((kind sym) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (i i64) (size i64)
@@ -78,13 +90,13 @@
     (if (fx= i size) out
       (let* ((yi (f64-vec-ref y i)) (off (fx* i p)) (mu (location x b off 0 p (f64-vec-ref b 0)))
              (z (f64* (f64- yi mu) inv)) (de (f64 (i64-vec-ref e i))) (q (fx+ p 2)))
-        (if (not (n/finite? z)) (f64-vec-set out 0 (f64/ 0.0 0.0))
+        (if (not (f64= (f64- z z) 0.0)) (f64-vec-set out 0 (f64/ 0.0 0.0))
           (bind ((f f64) (u f64) (h f64)) (log-time-term kind z de)
             (let* ((hz (f64* h z)) (a (f64+ u hz))
                    (loss (f64- f (f64* de (f64+ logs yi))))
                    ((v !f64-vec) (f64-vec-set out 0 (f64+ (f64-vec-ref out 0) loss))))
               (likelihood kind y e x b p (fx+ i 1) size logs inv
-                (derivatives v x off q 0 (f64* (f64- 0.0 inv) u) (f64- (f64* (f64- 0.0 z) u) de)
+                (derivatives v x off q (f64* (f64- 0.0 inv) u) (f64- (f64* (f64- 0.0 z) u) de)
                   (f64* (f64- 0.0 inv) (f64* h inv)) (f64* (f64- 0.0 inv) a) (f64* (f64- 0.0 z) a)))))))))
 
   ;; Computes [log likelihood, score..., negative Hessian row-major...] for a candidate fit.

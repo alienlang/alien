@@ -126,8 +126,12 @@
 
   ;; Accumulates a dot product between equal-length contiguous ranges, with fixed summation order.
   (def- dot ((a f64-vec) (b f64-vec) (i i64) (j i64) (left i64) (s f64)) -> f64
-    (if (fx= left 0) s
-      (dot a b (fx+ i 1) (fx+ j 1) (fx- left 1) (f64+ s (f64* (f64-vec-ref a i) (f64-vec-ref b j))))))
+    (dot-run a b i j 0 left s))
+
+  ;; The dot product's loop over one induction variable k, so -O2 can hoist both operands' bounds checks.
+  (def- dot-run ((a f64-vec) (b f64-vec) (i i64) (j i64) (k i64) (n i64) (s f64)) -> f64
+    (if (fx>= k n) s
+      (dot-run a b i j (fx+ k 1) n (f64+ s (f64* (f64-vec-ref a (fx+ i k)) (f64-vec-ref b (fx+ j k)))))))
 
   ;; Removes a known taper direction without mutating its stored row or the old iterate.
   (def- subtract-row ((v f64-vec) (base f64-vec) (i i64) (j i64) (n i64) (weight f64) (out !f64-vec)) -> f64-vec
@@ -181,12 +185,28 @@
              (v (if (fx= i 0) (f64* 2.0 w) (f64/ (f64* 2.0 (math/sin (f64* p (f64* 2.0 w)))) p))))
         (band-kernel w (fx+ i 1) n (f64-vec-set out i v)))))
 
-  ;; Evaluates v^T B v using its lag autocorrelations and compensated summation.
+  ;; Autocorrelations of v at lags lag and lag + 1 in one sweep over k < m = n - lag - 1: two independent
+  ;; chains, each summed in the same order as `dot`, so they overlap their latency; the first chain's one extra
+  ;; term is added last. Both lags then enter the compensated sum in order and `in-band` continues.
+  (def- dot-pair ((v f64-vec) (sinc f64-vec) (lag i64) (n i64) (s f64) (c f64) (k i64) (m i64) (s1 f64) (s2 f64)) -> f64
+    (if (fx>= k m)
+      (let* ((d1 (f64+ s1 (f64* (f64-vec-ref v k) (f64-vec-ref v (fx+ k lag)))))
+             (y (f64- (f64* (f64-vec-ref sinc lag) d1) c)) (u (f64+ s y)) (c1 (f64- (f64- u s) y))
+             (y2 (f64- (f64* (f64-vec-ref sinc (fx+ lag 1)) s2) c1)) (u2 (f64+ u y2)))
+        (in-band v sinc (fx+ lag 2) n u2 (f64- (f64- u2 u) y2)))
+      (let ((x (f64-vec-ref v k)))
+        (dot-pair v sinc lag n s c (fx+ k 1) m (f64+ s1 (f64* x (f64-vec-ref v (fx+ k lag))))
+                  (f64+ s2 (f64* x (f64-vec-ref v (fx+ k (fx+ lag 1)))))))))
+
+  ;; Evaluates v^T B v using its lag autocorrelations and compensated summation, two lags per step.
   (def- in-band ((v f64-vec) (sinc f64-vec) (lag i64) (n i64) (s f64) (c f64)) -> f64
-    (if (fx= lag n) s
-      (let* ((v0 (f64* (f64-vec-ref sinc lag) (dot v v 0 lag (fx- n lag) 0.0)))
-             (y (f64- v0 c)) (u (f64+ s y)))
-        (in-band v sinc (fx+ lag 1) n u (f64- (f64- u s) y)))))
+    (cond
+      ((fx= lag n) s)
+      ((fx= (fx+ lag 1) n)
+       (let* ((v0 (f64* (f64-vec-ref sinc lag) (dot v v 0 lag (fx- n lag) 0.0)))
+              (y (f64- v0 c)) (u (f64+ s y)))
+         (in-band v sinc (fx+ lag 1) n u (f64- (f64- u s) y))))
+      (t (dot-pair v sinc lag n s c 0 (fx- (fx- n lag) 1) 0.0 0.0))))
 
   ;; Copies a taper into the next row and fixes its sign by its first largest-magnitude half-lane.
   (def- max-index ((v f64-vec) (i i64) (n i64) (best i64)) -> i64

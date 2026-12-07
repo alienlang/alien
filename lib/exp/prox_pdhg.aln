@@ -58,17 +58,76 @@
                    (f64-vec-set (f64-vec-set buf i (if iso (f64* k a) (clip a lam))) j
                                 (if iso (f64* k b) (clip b lam)))))))
 
-  ;; Update and extrapolate each primal lane once. Only the updated dual's neighbors are read.
-  (def- primal-step ((y f64-vec) (w i64) (n i64) (i i64) (col i64) (buf !f64-vec)) -> !f64-vec
-    (if (fx= i n) buf
-      (let* ((c1 (fx+ col 1)) (j (fx+ n i)) (k (fx+ (fx* 2 n) i)) (x (f64-vec-ref buf k))
-             (left (if (fx= col 0) 0.0 (f64-vec-ref buf (fx- i 1))))
-             (up (if (fx< i w) 0.0 (f64-vec-ref buf (fx- j w))))
-             (adj (f64- (f64+ left up) (f64+ (f64-vec-ref buf i) (f64-vec-ref buf j))))
-             (v (f64+ x (f64* (f64/ 0.35 1.35) (f64- (f64- (f64-vec-ref y i) x) adj))))
-             (bar (f64+ v (f64- v x))))
-        (primal-step y w n (fx+ i 1) (if (fx= c1 w) 0 c1)
-                     (f64-vec-set (f64-vec-set buf k v) (fx+ k n) bar)))))
+  ;; Horizontal dual candidate p_h[i] + tau (bar[i+1] - x) of an interior lane, where x = bar[i] (plane 3n).
+  (defmacro rof-h-cand (buf n i x)
+    `(f64+ (f64-vec-ref ,buf ,i) (f64* 0.35 (f64- (f64-vec-ref ,buf (fx+ (fx* 3 ,n) (fx+ ,i 1))) ,x))))
+
+  ;; Vertical dual candidate p_v[i] + tau (bar[i+w] - x), or the literal zero on the last row (`low`).
+  (defmacro rof-v-cand (buf n w low i x)
+    `(if ,low 0.0
+       (f64+ (f64-vec-ref ,buf (fx+ ,n ,i)) (f64* 0.35 (f64- (f64-vec-ref ,buf (fx+ (fx* 3 ,n) (fx+ ,i ,w))) ,x)))))
+
+  ;; Isotropic projection factor of `dual-step`'s normal-radius branch, the norm compared in squared form.
+  (defmacro rof-k (a b radius r2)
+    `(let ((rk-sq (f64+ (f64* ,a ,a) (f64* ,b ,b))))
+       (if (f64> rk-sq ,r2) (f64/ ,radius (f64sqrt rk-sq)) 1.0)))
+
+  ;; Primal update of lane i from the updated dual planes and the primal plane at 2n; `left` is the left dual
+  ;; edge expression and `top` marks the first row, which has no upper edge.
+  (defmacro rof-v (y buf n w c top i x left)
+    `(let ((rv-adj (f64- (f64+ ,left (if ,top 0.0 (f64-vec-ref ,buf (fx- (fx+ ,n ,i) ,w))))
+                         (f64+ (f64-vec-ref ,buf ,i) (f64-vec-ref ,buf (fx+ ,n ,i))))))
+       (f64+ ,x (f64* ,c (f64- (f64- (f64-vec-ref ,y ,i) ,x) rv-adj)))))
+
+  ;; Isotropic dual lanes [i, stop) of one row, one lane per step, each with a right neighbor.
+  (def- dual-iso-lanes ((w i64) (n i64) (radius f64) (r2 f64) (low bool) (i i64) (stop i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i stop) buf
+      (let* ((x (f64-vec-ref buf (fx+ (fx* 3 n) i))) (a (rof-h-cand buf n i x)) (b (rof-v-cand buf n w low i x))
+             (k (rof-k a b radius r2)))
+        (dual-iso-lanes w n radius r2 low (fx+ i 1) stop
+                        (f64-vec-set (f64-vec-set buf i (f64* k a)) (fx+ n i) (f64* k b))))))
+
+  ;; Isotropic dual lanes [i, stop) of one row two at a time. Both factors are formed before either lane is
+  ;; stored, so the two sqrt/div chains of a projected pair overlap; an odd tail lane goes to `dual-iso-lanes`.
+  (def- dual-iso-pairs ((w i64) (n i64) (radius f64) (r2 f64) (low bool) (i i64) (stop i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= (fx+ i 1) stop) (dual-iso-lanes w n radius r2 low i stop buf)
+      (let* ((i1 (fx+ i 1)) (x0 (f64-vec-ref buf (fx+ (fx* 3 n) i))) (x1 (f64-vec-ref buf (fx+ (fx* 3 n) i1)))
+             (a0 (rof-h-cand buf n i x0)) (a1 (rof-h-cand buf n i1 x1))
+             (b0 (rof-v-cand buf n w low i x0)) (b1 (rof-v-cand buf n w low i1 x1))
+             (k0 (rof-k a0 b0 radius r2)) (k1 (rof-k a1 b1 radius r2))
+             ((d0 !f64-vec) (f64-vec-set (f64-vec-set buf i (f64* k0 a0)) (fx+ n i) (f64* k0 b0))))
+        (dual-iso-pairs w n radius r2 low (fx+ i 2) stop
+                        (f64-vec-set (f64-vec-set d0 i1 (f64* k1 a1)) (fx+ n i1) (f64* k1 b1))))))
+
+  ;; Row-major isotropic dual sweep for a normal radius: the lane updates of `dual-step` with the boundary
+  ;; tests hoisted to rows. The last lane of a row has no horizontal edge (difference literal zero).
+  (def- dual-iso-rows ((w i64) (n i64) (radius f64) (r2 f64) (row i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= row n) buf
+      (let* ((e (fx+ row (fx- w 1))) (low (fx>= (fx+ row w) n))
+             ((d !f64-vec) (dual-iso-pairs w n radius r2 low row e buf))
+             (a 0.0) (b (rof-v-cand d n w low e (f64-vec-ref d (fx+ (fx* 3 n) e)))) (k (rof-k a b radius r2)))
+        (dual-iso-rows w n radius r2 (fx+ row w) (f64-vec-set (f64-vec-set d e (f64* k a)) (fx+ n e) (f64* k b))))))
+
+  ;; Uses the row-major isotropic kernel whenever `dual-step` would take its normal-radius branch.
+  (def- dual-sweep ((w i64) (n i64) (lam f64) (iso bool) (radius f64) (buf !f64-vec)) -> !f64-vec
+    (if (and iso (not (f64= lam 0.0)) (f64> radius 1.0e-140))
+      (dual-iso-rows w n radius (f64* radius radius) 0 buf)
+      (dual-step w n lam iso radius 0 0 buf)))
+
+  ;; Primal lanes [i, stop) of one row past its first column: update and extrapolate each lane once.
+  (def- primal-lanes ((y f64-vec) (w i64) (n i64) (c f64) (top bool) (i i64) (stop i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i stop) buf
+      (let* ((k (fx+ (fx* 2 n) i)) (x (f64-vec-ref buf k)) (v (rof-v y buf n w c top i x (f64-vec-ref buf (fx- i 1)))))
+        (primal-lanes y w n c top (fx+ i 1) stop (f64-vec-set (f64-vec-set buf k v) (fx+ k n) (f64+ v (f64- v x)))))))
+
+  ;; Update and extrapolate each primal lane once, row by row; the first lane of a row has no left dual edge.
+  ;; Only the updated dual planes are read.
+  (def- primal-step ((y f64-vec) (w i64) (n i64) (c f64) (row i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= row n) buf
+      (let* ((top (fx< row w)) (k (fx+ (fx* 2 n) row)) (x (f64-vec-ref buf k)) (v (rof-v y buf n w c top row x 0.0)))
+        (primal-step y w n c (fx+ row w)
+                     (primal-lanes y w n c top (fx+ row 1) (fx+ row w)
+                                   (f64-vec-set (f64-vec-set buf k v) (fx+ k n) (f64+ v (f64- v x))))))))
 
   ;; Copy one range out of the private workspace when producing the final witness.
   (def- extract ((buf f64-vec) (start i64) (n i64) (i i64) (out !f64-vec)) -> f64-vec
@@ -112,7 +171,7 @@
   (def- rof-sweep ((y f64-vec) (w i64) (n i64) (lam f64) (iso bool) (tol f64) (iter i64) (steps i64)
                     (buf !f64-vec)) -> (r/Result RofFit str)
     (rof-loop y w n lam iso tol (fx+ iter 1) steps
-              (primal-step y w n 0 0 (dual-step w n lam iso (f64* 0.9999999999999991 lam) 0 0 buf))))
+              (primal-step y w n (f64/ 0.35 1.35) 0 (dual-sweep w n lam iso (f64* 0.9999999999999991 lam) buf))))
 
   ;; Check the initial point and every eighth sweep, including the final one.
   (def- rof-loop ((y f64-vec) (w i64) (n i64) (lam f64) (iso bool) (tol f64) (i i64) (steps i64)

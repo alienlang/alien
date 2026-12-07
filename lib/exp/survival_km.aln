@@ -58,7 +58,7 @@
   ;; Checks the exact output lane count, not just the number of subjects.
   (def- (build-curve a) ((ts f64-vec) (e i64-vec) (z f64) (km? bool) (limits a)) -> (r/Result f64-vec str)
     (if (not (c/valid-data? ts e 1 nil limits)) (r/Err "survival: invalid times, status, or limits")
-      (let* ((size (f64-vec-len ts)) (o (c/time-order ts))
+      (let* ((size (f64-vec-len ts)) (o (c/time-order ts (c/limits-cap limits)))
              (lanes (fx* (if km? 7 5) (count-steps ts e o 0 size 0))))
         (if (fx> lanes (c/limits-cap limits)) (r/Err "survival: curve exceeds workspace budget")
           (r/Ok (curve ts e o 0 size 0 z (if km? 1.0 0.0) 0.0 km? (f64-vec-make lanes 0.0)))))))
@@ -148,7 +148,7 @@
                   (fx<= (fx+ causes 2) (c/limits-cap limits)) (c/valid-data? ts e causes nil limits)))
       (r/Err "survival: invalid competing risks inputs")
       (let* ((size (f64-vec-len ts))
-             (o (c/time-order ts))
+             (o (c/time-order ts (c/limits-cap limits)))
              (nr (count-steps ts e o 0 size 0))
              (lanes (fx* nr (fx+ causes 2)))
              (scratch (fx* 2 causes)))
@@ -315,7 +315,7 @@
                     (c/valid-data? ts e 1 t limits) (fx= size (i64-vec-len g)) (valid-groups? g 0 size k)))
         (r/Err "survival: invalid logrank inputs")
         ;; For two groups one independent score and its variance suffice; larger tests retain every group first.
-        (let* ((o (c/time-order ts)) (risk (tally g e o 0 size nil (i64-vec-make k 0)))
+        (let* ((o (c/time-order ts (c/limits-cap limits))) (risk (tally g e o 0 size nil (i64-vec-make k 0)))
                (p (if (fx= k 2) 1 k)) (lanes (fx* p (fx+ p 1)))
                (v (lr-loop ts e g o 0 size k p risk kind rho gam 1.0 1.0 (f64-vec-make lanes 0.0))))
           (lr-finish v p))))))

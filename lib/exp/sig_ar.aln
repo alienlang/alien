@@ -102,30 +102,62 @@
           (levinson corr p (fx+ m 1) (step-up a k m 0 (f64-vec-make p 0.0)) (f64-vec-set ks m k) v1 scale)
           (r/Err "sig ar: singular autocorrelation")))))
 
-  ;; Accumulates the cross term and both error energies over the common prediction interval.
-  (def- burg-sums ((f f64-vec) (b f64-vec) (i i64) (n i64) (cross f64) (energy f64)) -> (pair f64 f64)
+  ;; Split Burg path (packed buffer past the per-vector cap): accumulates the cross term and both error energies.
+  (def- split-sums ((f f64-vec) (b f64-vec) (i i64) (n i64) (cross f64) (energy f64)) -> (pair f64 f64)
     (if (fx= i n) (cons cross energy)
       (let ((x (f64-vec-ref f i)) (y (f64-vec-ref b (fx- i 1))))
-        (burg-sums f b (fx+ i 1) n (f64+ cross (f64* x y))
+        (split-sums f b (fx+ i 1) n (f64+ cross (f64* x y))
           (f64+ energy (f64+ (f64* x x) (f64* y y)))))))
 
   ;; Advances one directional prediction error using the previous order's two error sequences.
-  (def- burg-errors ((f f64-vec) (b f64-vec) (k f64) (i i64) (n i64) (back bool) (out !f64-vec)) -> f64-vec
+  (def- split-errors ((f f64-vec) (b f64-vec) (k f64) (i i64) (n i64) (back bool) (out !f64-vec)) -> f64-vec
     (if (fx= i n) out
       (let* ((x (f64-vec-ref f i)) (y (f64-vec-ref b (fx- i 1)))
              (e (if back (f64+ y (f64* k x)) (f64+ x (f64* k y)))))
-        (burg-errors f b k (fx+ i 1) n back (f64-vec-set out i e)))))
+        (split-errors f b k (fx+ i 1) n back (f64-vec-set out i e)))))
 
-  ;; Burg minimizes the joint forward/backward prediction error at each order.
-  (def- burg ((f f64-vec) (b f64-vec) (p i64) (m i64) (a f64-vec) (ks !f64-vec) (v f64) (scale f64)) -> (r/Result ArModel str)
-    (let* ((n (f64-vec-len f)) (start (fx+ m 1)) (sums (burg-sums f b start n 0.0 0.0))
+  ;; Split Burg path with one fresh vector per error sequence and order, each within the per-vector cap.
+  (def- split-burg ((f f64-vec) (b f64-vec) (p i64) (m i64) (a f64-vec) (ks !f64-vec) (v f64) (scale f64)) -> (r/Result ArModel str)
+    (let* ((n (f64-vec-len f)) (start (fx+ m 1)) (sums (split-sums f b start n 0.0 0.0))
            (k (f64/ (f64* -2.0 (car sums)) (cdr sums))) (v1 (next-var v k)))
       (if (not (stable-step? k v1)) (r/Err "sig ar: singular prediction error")
         (let* ((a1 (step-up a k m 0 (f64-vec-make p 0.0)))
                ((ks1 !f64-vec) (f64-vec-set ks m k)))
           (if (fx= start p) (finish a1 ks1 v1 scale)
-            (burg (burg-errors f b k start n nil (f64-vec-make n 0.0))
-                  (burg-errors f b k start n t (f64-vec-make n 0.0)) p start a1 ks1 v1 scale))))))
+            (split-burg (split-errors f b k start n nil (f64-vec-make n 0.0))
+                  (split-errors f b k start n t (f64-vec-make n 0.0)) p start a1 ks1 v1 scale))))))
+
+  ;; Accumulates the cross term and both error energies over the common prediction interval, with the forward
+  ;; errors at fb[0..n) and the backward errors at fb[n..2n); parks the two sums at fb[2n] and fb[2n + 1].
+  (def- burg-sums ((fb !f64-vec) (i i64) (n i64) (cross f64) (energy f64)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set (f64-vec-set fb (fx* 2 n) cross) (fx+ (fx* 2 n) 1) energy)
+      (let ((x (f64-vec-ref fb i)) (y (f64-vec-ref fb (fx+ n (fx- i 1)))))
+        (burg-sums fb (fx+ i 1) n (f64+ cross (f64* x y))
+          (f64+ energy (f64+ (f64* x x) (f64* y y)))))))
+
+  ;; Advances both prediction errors of lanes [start, i] in place with no scratch vector: the sweep runs from the
+  ;; top lane down, so each lane's backward update still reads the previous order's lane i - 1.
+  (def- burg-update ((fb !f64-vec) (k f64) (i i64) (start i64) (n i64)) -> !f64-vec
+    (if (fx< i start) fb
+      (let* ((x (f64-vec-ref fb i)) (y (f64-vec-ref fb (fx+ n (fx- i 1))))
+             ((a !f64-vec) (f64-vec-set fb i (f64+ x (f64* k y)))))
+        (burg-update (f64-vec-set a (fx+ n i) (f64+ y (f64* k x))) k (fx- i 1) start n))))
+
+  ;; Burg minimizes the joint forward/backward prediction error at each order, in one packed buffer of 2 n + 2
+  ;; lanes when that fits the per-vector cap.
+  (def- burg ((fb !f64-vec) (n i64) (p i64) (m i64) (a f64-vec) (ks !f64-vec) (v f64) (scale f64)) -> (r/Result ArModel str)
+    (let* ((start (fx+ m 1)) ((sv !f64-vec) (burg-sums fb start n 0.0 0.0))
+           (k (f64/ (f64* -2.0 (f64-vec-ref sv (fx* 2 n))) (f64-vec-ref sv (fx+ (fx* 2 n) 1)))) (v1 (next-var v k)))
+      (if (not (stable-step? k v1)) (r/Err "sig ar: singular prediction error")
+        (let* ((a1 (step-up a k m 0 (f64-vec-make p 0.0)))
+               ((ks1 !f64-vec) (f64-vec-set ks m k)))
+          (if (fx= start p) (finish a1 ks1 v1 scale)
+            (burg (burg-update sv k (fx- n 1) start n) n p start a1 ks1 v1 scale))))))
+
+  ;; Seeds both error halves of the Burg buffer with the centered series.
+  (def- burg-seed ((y f64-vec) (i i64) (n i64) (fb !f64-vec)) -> !f64-vec
+    (if (fx>= i n) fb
+      (let ((v (f64-vec-ref y i))) (burg-seed y (fx+ i 1) n (f64-vec-set (f64-vec-set fb i v) (fx+ n i) v)))))
 
   ;; Validates before touching any scratch buffer; even the initial power must be positive.
   (def- (fit l) ((x f64-vec) (order int) (lim l) (use-burg bool)) -> (r/Result ArModel str)
@@ -144,8 +176,10 @@
                (cond
                  ((or (f64= 0.0 v) (constant? x 1 n (f64-vec-ref x 0)))
                   (r/Err "sig ar: zero variance"))
-                 (use-burg
-                  (burg y y order 0 (f64-vec-make order 0.0) (f64-vec-make order 0.0) v scale))
+                 ((and use-burg (fx<= (fx+ (fx* 2 n) 2) (sig-lane-cap lim)))
+                  (burg (burg-seed y 0 n (f64-vec-make (fx+ (fx* 2 n) 2) 0.0)) n order 0 (f64-vec-make order 0.0)
+                        (f64-vec-make order 0.0) v scale))
+                 (use-burg (split-burg y y order 0 (f64-vec-make order 0.0) (f64-vec-make order 0.0) v scale))
                  (t
                   (levinson (acf y n order 0 (f64-vec-make (fx+ order 1) 0.0)) order 0
                     (f64-vec-make order 0.0) (f64-vec-make order 0.0) v scale))))))))))

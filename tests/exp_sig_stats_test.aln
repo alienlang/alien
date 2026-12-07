@@ -272,12 +272,29 @@
          ((out !strbuf) (ica-oracle lim n c x ref0 a 1e6 'deflation 'exp out)))
     (ica-oracle lim n c x ref0 a 1.0 'deflation 'cube out)))
 
+;; Exact IEEE lane equality, including the sign of zero.
+(def- same-lanes ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (and (fx= (len a) (len b))
+       (or (fx>= i (len a)) (and (equal (f64->bits (at a i)) (f64->bits (at b i))) (same-lanes a b (fx+ i 1))))))
+
+;; H3 cap guard: a lane cap below the packed Burg buffer (2 n + 2) selects the split path, which must give the
+;; same model bit for bit.
+(def- burg-cap-guard ((lim ar/SigStatsLimits)) -> bool
+  (let* ((x (close-tones 600 0 9721 0.0 (f64-vec-make 600 0.0)))
+         (tight (ok (ar/sig-stats-limits 1000 33554432 200)))
+         (a (ok (ar/sig-ar-model-data (ok (ar/sig-ar-burg x 6 lim)))))
+         (b (ok (ar/sig-ar-model-data (ok (ar/sig-ar-burg x 6 tight))))))
+    (check (and (same-lanes (at a 0) (at b 0) 0) (same-lanes (at a 1) (at b 1) 0)
+                (equal (f64->bits (at a 2)) (f64->bits (at b 2))))
+           "H3 Burg cap guard")))
+
 ;; Exposes a bounded numeric transcript used for the cross-target SHA-256 gate.
 (def main () -> str
   (let* ((lim (ar/sig-default-limits)) (d (ok (sp/sig-dpss 17 2.75 6 lim)))
          (eig (f64-vec-from-list (list 68.27811662061522 60.665108995958924 53.74664796016344 47.622200250723814 42.433641774984544 38.022331492705185)))
          (ref (f64-vec-from-list (list 0.9999996900918281 0.9999764430723584 0.9992291705080081 0.9863219234405226 0.8735147432141378 0.49866331613870357)))
          (metrics (dpss-check d eig ref 0 0.0 0.0 0.0)) (aerr (ar-check lim 0 0.0)) (rp (rayleigh lim))
+         (_h3 (burg-cap-guard lim))
          ((out !strbuf) (quantize (at (ok (sp/sig-dpss-data d)) 2) 0 1e9 (strbuf-new 4096)))
          ((out !strbuf) (quantize (at (ok (sp/sig-dpss-data d)) 3) 0 1e12 out))
          ((out !strbuf) (spectral lim out)) ((out !strbuf) (ica-check lim 512 3 out))
