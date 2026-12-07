@@ -33,7 +33,7 @@
   ;; AST and symbol tables are sealed: later consumers never index unchecked syntax.
   (struct SmtProgram (limits SmtLimits) (logic str) (sorts (map str bool)) (names (map str i64))
     (decls (pvec Decl)) (nodes (pvec Node)) (ids (map (tuple sym str i64 (list i64) int int) i64))
-    (commands (list Command)) (recent i64))
+    (commands (list Command)) (recent i64) (dvec (vec Decl)) (nvec (vec Node)))
 
   ;; Each ground application is assigned a value of the appropriate sort.
   (data SmtValue (BoolValue (value bool)) (RealValue (value q/Rat)) (DomainValue (id int)))
@@ -177,8 +177,15 @@
       ((equal name "+") 'add) ((equal name "-") 'sub) ((equal name "*") 'mul) ((equal name "/") 'div)
       (t 'app)))
 
-  ;; Lookups use only parse-validated AST indices.
-  (def- node-at ((p SmtProgram) (i i64)) -> Node (pvec-ref (smtprogram-nodes p) i))
+  ;; Lookups use flat frozen AST vectors post-parse, falling back to pvec during parsing.
+  (def- node-at ((p SmtProgram) (i i64)) -> Node
+    (let ((nv (smtprogram-nvec p)))
+      (if (fx> (len nv) 0) (at nv i) (pvec-ref (smtprogram-nodes p) i))))
+
+  ;; Lookups use flat frozen declaration vectors post-parse, falling back to pvec during parsing.
+  (def- decl-at ((p SmtProgram) (i i64)) -> Decl
+    (let ((dv (smtprogram-dvec p)))
+      (if (fx> (len dv) 0) (at dv i) (pvec-ref (smtprogram-decls p) i))))
 
   ;; Interns structurally identical nodes, preflighting the count before the persistent push.
   (def- intern ((p SmtProgram) (tag sym) (sort str) (d i64) (args (list i64)) (n q/Rat)) -> (r/Result SmtProgram str)
@@ -187,11 +194,13 @@
              (old (get-or (smtprogram-ids p) key -1)) (next (pvec-len (smtprogram-nodes p))))
         (cond
           ((fx>= old 0) (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p)
-             (smtprogram-names p) (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) (smtprogram-commands p) old)))
+             (smtprogram-names p) (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) (smtprogram-commands p) old
+             (smtprogram-dvec p) (smtprogram-nvec p))))
           ((>= next (smtlimits-max-nodes (smtprogram-limits p))) (r/Err "SMT: AST node limit"))
           (t (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
              (smtprogram-decls p) (pvec-push (smtprogram-nodes p) (make-node tag sort d args n))
-             (put (smtprogram-ids p) key next) (smtprogram-commands p) next)))))))
+             (put (smtprogram-ids p) key next) (smtprogram-commands p) next
+             (smtprogram-dvec p) (smtprogram-nvec p))))))))
 
   ;; Checks that every argument has the declared nominal sort.
   (def- signature-ok? ((p SmtProgram) (args (list i64)) (sorts (list str))) -> bool
@@ -284,7 +293,8 @@
         (t (ok-let ((ins (input-sorts p in nil)))
              (let ((next (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p)
                             (put (smtprogram-names p) s d) (pvec-push (smtprogram-decls p) (make-decl s ins ret))
-                            (smtprogram-nodes p) (smtprogram-ids p) (smtprogram-commands p) (smtprogram-recent p))))
+                            (smtprogram-nodes p) (smtprogram-ids p) (smtprogram-commands p) (smtprogram-recent p)
+                            (smtprogram-dvec p) (smtprogram-nvec p))))
                (if (null ins) (intern next 'app ret d nil (q/rat-zero)) (r/Ok next))))))))
 
   ;; User sorts are nominal, infinite, and restricted to zero arity.
@@ -295,12 +305,13 @@
         (r/Err "SMT: invalid or repeated sort declaration")
         (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (put (smtprogram-sorts p) s t)
           (smtprogram-names p) (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p)
-          (smtprogram-commands p) (smtprogram-recent p))))))
+          (smtprogram-commands p) (smtprogram-recent p) (smtprogram-dvec p) (smtprogram-nvec p))))))
 
   ;; Appends a validated command while preserving the parser's persistent state.
   (def- command ((p SmtProgram) (c Command)) -> SmtProgram
     (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
-      (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) (cons c (smtprogram-commands p)) (smtprogram-recent p)))
+      (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) (cons c (smtprogram-commands p)) (smtprogram-recent p)
+      (smtprogram-dvec p) (smtprogram-nvec p)))
 
   ;; A logic may be selected only before any declarations, terms, or queries.
   (def- select-logic ((p SmtProgram) (s str)) -> (r/Result SmtProgram str)
@@ -308,7 +319,8 @@
           (fx= (pvec-len (smtprogram-decls p)) 0) (null (smtprogram-commands p))
           (or (equal s "QF_UF") (equal s "QF_LRA") (equal s "QF_UFLRA")))
       (r/Ok (make-smtprogram (smtprogram-limits p) s (smtprogram-sorts p) (smtprogram-names p)
-        (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) nil -1))
+        (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) nil -1
+        (smtprogram-dvec p) (smtprogram-nvec p)))
       (r/Err "SMT: unsupported or misplaced logic")))
 
   ;; Handles declaration and query syntax without silently ignoring unsupported commands.
@@ -337,10 +349,27 @@
             ((and (equal h "get-model") (fx= n 1)) (r/Ok (command p (GetModel))))
             (t (r/Err "SMT: unsupported or malformed command")))))))
 
+  ;; Copies persistent declarations into a flat O(1) vector once parsing completes.
+  (def- freeze-decls ((ds (pvec Decl)) (i i64) (n i64) (out (!vec Decl))) -> (vec Decl)
+    (if (fx>= i n) out (freeze-decls ds (fx+ i 1) n (put out i (pvec-ref ds i)))))
+
+  ;; Copies persistent AST nodes into a flat O(1) vector once parsing completes.
+  (def- freeze-nodes ((ns (pvec Node)) (i i64) (n i64) (out (!vec Node))) -> (vec Node)
+    (if (fx>= i n) out (freeze-nodes ns (fx+ i 1) n (put out i (pvec-ref ns i)))))
+
+  ;; Materializes flat AST and declaration vectors so encoding and replay bypass pvec traversal.
+  (def- freeze-program ((p SmtProgram)) -> SmtProgram
+    (let* ((ds (smtprogram-decls p)) (dn (pvec-len ds))
+           (ns (smtprogram-nodes p)) (nn (pvec-len ns))
+           (dv (if (fx= dn 0) (vec) (freeze-decls ds 0 dn (vec-make dn (pvec-ref ds 0)))))
+           (nv (if (fx= nn 0) (vec) (freeze-nodes ns 0 nn (vec-make nn (pvec-ref ns 0))))))
+      (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
+        ds ns (smtprogram-ids p) (smtprogram-commands p) (smtprogram-recent p) dv nv)))
+
   ;; Streams forms through the typer; no complete raw script tree is retained.
   (def- program ((c Scan) (p SmtProgram)) -> (r/Result SmtProgram str)
     (let* ((s (scan-text c)) (i (skip-space s (scan-pos c))))
-      (if (fx= i (len s)) (r/Ok p)
+      (if (fx= i (len s)) (r/Ok (freeze-program p))
         (ok-let ((got (read-sx (make-scan s i (scan-tokens c)) 0)) (next (parse-command p (car got))))
           (program (cdr got) next)))))
 
@@ -350,7 +379,7 @@
       ((not (limits-ok? l)) (r/Err "SMT: invalid limits"))
       ((fx> (len input) 2097152) (r/Err "SMT: input byte limit"))
       (t (program (make-scan input 0 (fx+ 64 (fx* 12 (ix (smtlimits-max-nodes l)))))
-           (make-smtprogram l "" (map "Bool" t "Real" t) (map) (pvec-empty) (pvec-empty) (map) nil -1)))))
+           (make-smtprogram l "" (map "Bool" t "Real" t) (map) (pvec-empty) (pvec-empty) (map) nil -1 (vec) (vec))))))
 
   ;; A sparse affine form is canonical: sorted unique coordinates and no zero coefficients.
   (struct Linear (terms (list lr/Coeff)) (offset q/Rat))
@@ -589,7 +618,7 @@
   ;; Native applications share their function symbol; interface terms are fresh constants.
   (def- new-ground ((p SmtProgram) (e Enc) (n Node) (i i64)) -> (r/Result Enc str)
     (let* ((d (node-decl n))
-           (native (and (fx>= d 0) (native-inputs? (decl-inputs (pvec-ref (smtprogram-decls p) d)))))
+           (native (and (fx>= d 0) (native-inputs? (decl-inputs (decl-at p d)))))
            (name (if native (cat "f" (str d)) (cat "n" (str i))))
            (args (if native (ground-args e (node-args n) nil) nil)))
       (ok-let ((u (eu/euf-app (enc-uf e) name args)))
@@ -642,7 +671,7 @@
   ;; Indexes only positive-arity interface applications; native EUF needs no pair enumeration.
   (def- interface-node ((p SmtProgram) (e Enc) (n Node) (i i64)) -> Enc
     (if (or (not (eq (node-tag n) 'app)) (null (node-args n))
-          (and (native-sort? (node-sort n)) (native-inputs? (decl-inputs (pvec-ref (smtprogram-decls p) (node-decl n)))))) e
+          (and (native-sort? (node-sort n)) (native-inputs? (decl-inputs (decl-at p (node-decl n)))))) e
       (let* ((d (node-decl n)) (seen (get-or (enc-apps e) d nil)) (x (ack-pairs p e n i seen)))
         (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-uf x) (enc-reals x)
           (enc-equalities x) (enc-bounds x) (put (enc-apps x) d (cons i seen)) (enc-pairs x)))))
@@ -793,7 +822,7 @@
     (if (fx= i (pvec-len (replay-computed a))) (reverse out)
       (let ((n (node-at p i)))
         (if (not (eq (node-tag n) 'app)) (binding-list p a (fx+ i 1) out)
-          (let* ((d (pvec-ref (smtprogram-decls p) (node-decl n)))
+          (let* ((d (decl-at p (node-decl n)))
                  (b (make-smtbinding (decl-name d) (decl-output d) (values-at a (node-args n) nil) (value-at a i))))
             (binding-list p a (fx+ i 1) (cons b out)))))))
 
@@ -837,7 +866,8 @@
   (def- solve-theory ((e Enc) (candidate (list i64)) (pivots int)) -> (r/Result TheoryRun str)
     (ok-let ((l (lr/lra-new (enc-reals e) 16384))
              (y (assign-theory (cnf-atoms (enc-cnf e)) candidate (make-premises (enc-uf e) l)))
-             (u (eu/euf-check (premises-uf y))))
+             (u (if (= (eu/euf-count (premises-uf y)) 0) (r/Ok (eu/EufModel (vec)))
+                  (eu/euf-check (premises-uf y)))))
       (match u
         ((eu/EufConflict core) (r/Ok (Blocked (block core nil) pivots)))
         ((eu/EufModel us)
