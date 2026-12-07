@@ -139,7 +139,7 @@
 ;;;            200k objects, 120k operators, 16 MiB inflate), the reader and writer fuzzers at -O2 and -O2 GC64K, and the
 ;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
 ;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
-;;;   dw       AlienDW M1a-W7 suite (tests/dw/run_dw_tests.aln), the round-54 AQL frontend, mixed numeric comparison,
+;;;   dw       AlienDW M1a-W8 suite (tests/dw/run_dw_tests.aln), the round-54 AQL frontend, mixed numeric comparison,
 ;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln), the round-56 zone-map
 ;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
 ;;;            the Wave 5B HLL, CBO and string-dictionary regressions (tests/dw/dw_w5b_r62_regress_test.aln),
@@ -2313,7 +2313,7 @@
 ;; qemu-aarch64, and the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a-W7 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W7 TEST SUITE: 21 / 21 PASS"
+    (run-modes repo-dir alien "dw M1a-W8 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W8 TEST SUITE: 22 / 22 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
