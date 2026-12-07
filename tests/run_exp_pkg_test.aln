@@ -35,6 +35,7 @@
 ;;;   sparse_direct Pure AMD/RCM/etree/counts, sparse Cholesky/LDL^T/LU, and Lanczos eigsh/svds oracles with pinned SHA-256 parity across all modes + AArch64, plus 52,000 hostile/wide-int trials at -O2, GC64K, and AArch64.
 ;;;   spice Pure MNA DC/AC/transient physics oracles, SHA-256 target parity, and 50k bounded malformed cases.
 ;;;   hydro_pipe Pressurized hydraulics, aquifer wells and porous flow with cross-target and hostile-input checks.
+;;;   geotech Pure slope, bearing and consolidation oracles, AIR-L, four-way SHA-256 parity and 51,200 hostile trials.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   smt Pure EUF/LRA/UFLRA exact oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
@@ -3669,6 +3670,45 @@
       (run-pure-a64-marker repo alien tmp "exp_heat_transfer_review" review review-ok)
       (heat-edges repo alien tmp))))
 
+;; Run both hostile-input heaps below a hard elapsed time, heap and (with GNU time) RSS bound.
+(def- geotech-edges ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "geotech-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (marker "GEOTECH_EDGE_OK trials=51200 accepted=6400 rejected=44800 raises=0 nonfinite_ok=0")
+         (built (run-marker-check repo "geotech strict hostile input build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_geotech_edge_test.aln" "--bin" bin)
+                  nil nil tally))
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (limit (vec 8388608 268435456 (if measure 65536 0) 30)))
+    (if measure nil (print "[SKIP] geotech edge RSS: GNU time or sh not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "geotech 51,200 trials -O2" "main" marker limit)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "geotech 51,200 trials GC64K" "main" marker limit))
+      built)))
+
+;; Check strict modules, private raw constructors, numerical transcript parity, and both hostile-input heaps.
+(def- run-geotech ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((mods (list "geotech_slope" "geotech_bearing" "geotech_consol")) (verify (sh/path-join repo "build/alien-ir-verify"))
+         (oracle "tests/exp_geotech_test.aln")
+         (compiled (->> tally
+                     (run-catalog-count repo)
+                     (run-pdf-compiles repo alien tmp mods)
+                     (run-reject-check repo alien tmp "geotech-private-limit.aln" "geotech limits raw constructor stays private"
+                       "(import exp.geotech_consol :as c)\n(def main () (c/make-geotechlimits 1 1 1))\n" "not exported")
+                     (run-reject-check repo alien tmp "geotech-private-water.aln" "geotech water raw constructor stays private"
+                       "(import exp.geotech_slope :as s)\n(def main () (s/make-geotechwater 0.0 0.0 0.0 0.0))\n" "not exported")))
+         (checked (if (sh/exec-p verify) (verify-exp-air-modules repo alien tmp verify mods compiled)
+                    (progn (print "[SKIP] geotech AIR-L: alien-ir-verify not found") compiled))))
+    (->> checked
+      (run-modes repo alien "geotech analytical and convergence oracles" oracle (list "--strict-types" "--caps" "none")
+        "GEOTECH_ORACLES_OK ALL_TESTS_PASSED" (list 'o2))
+      (transcript-parity repo alien tmp "geotech" oracle)
+      (run-modes repo alien "geotech six review regressions" "tests/exp_geotech_review_test.aln" (list "--strict-types" "--caps" "none")
+        "(t t t t t t) GEOTECH_REVIEW_OK cases=6" (all-modes))
+      (transcript-parity repo alien tmp "geotech_review" "tests/exp_geotech_review_test.aln")
+      (geotech-edges repo alien tmp))))
+
 ;; Runs the OT numerical and hostile corpora, pinning the same raw result digest on both architectures.
 (def- run-ot ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let ((marker "OT_SHA256=9a957fbb23ead778a662f43c976a2f4b2acd0022924bbde7b1f6a77ff8dfce1e")
@@ -6765,7 +6805,8 @@
          (tchem (if (or all-p (equal section "chem_kinetics")) (run-chem-kinetics repo-dir alien tmp-dir t57d) t57d))
          (t57hydro (if (or all-p (equal section "hydro_pipe")) (run-hydro-pipe repo-dir alien tmp-dir tchem) tchem))
          (t57heat (if (or all-p (equal section "heat_transfer")) (run-heat-transfer repo-dir alien tmp-dir t57hydro) t57hydro))
-         (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57heat) t57heat))
+         (tgeo (if (or all-p (equal section "geotech")) (run-geotech repo-dir alien tmp-dir t57heat) t57heat))
+         (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir tgeo) tgeo))
          (t57sdp (if (or all-p (equal section "sdp")) (run-sdp repo-dir alien tmp-dir t57cone) t57cone))
          (tnth (if (or all-p (equal section "ntheory")) (run-ntheory repo-dir alien tmp-dir t57sdp) t57sdp))
          (colors (if (or all-p (equal section "color_cie")) (run-color-cie repo-dir alien tmp-dir tnth) tnth))
@@ -7169,7 +7210,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "struct_frame" "seis_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "struct_frame" "seis_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd" "geotech"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
