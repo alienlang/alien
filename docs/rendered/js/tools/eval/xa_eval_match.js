@@ -2505,11 +2505,12 @@ function xaeSymSetLoop(stk, acc) {
  */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalProgram(forms0, genv) {
-  const forms = xaeT18cEraseForms(xaeNormF64Lits(forms0), null);
-  const _pgdm = xaeMacChkPrognDefmacro(xaeMacTagForms(forms, null, null));
-  const _nxam = (al_truthy(xaeHasDefmacroP(forms)) ? xaeMacChkNoXam(forms) : true);
-  const hasmac = xaeHasDefmacroP(forms);
-  const _pv0 = (al_truthy(hasmac) ? xaePviForms(forms) : xaePrevalidate(forms));
+  const forms0a = xaeT18cEraseForms(xaeNormF64Lits(forms0), null);
+  const _pgdm = xaeMacChkPrognDefmacro(xaeMacTagForms(forms0a, null, null));
+  const _nxam = (al_truthy(xaeHasDefmacroP(forms0a)) ? xaeMacChkNoXam(forms0a) : true);
+  const hasmac = xaeHasDefmacroP(forms0a);
+  const _pv0 = (al_truthy(hasmac) ? xaePviForms(forms0a) : xaePrevalidate(forms0a));
+  const forms = xaeT21aDesugarForms(forms0a);
   const hasm = xaeModHasFormsP(forms);
   const mres = (
     al_truthy(hasm)
@@ -2561,12 +2562,13 @@ function xaeEvalProgram(forms0, genv) {
       ? xaeModChkGenCollisions(stripped, new Map())
       : true
   );
-  const expanded = (
+  const expandedPre = (
     (al_truthy(hasm) || (al_len(privmap) > 0n))
       ? xaeModEnforcePrivsLoop(stripped, privmap, true, authcounts2, null)
       : expanded1
   );
-  const _pv1 = (al_truthy(hasmac) ? xaePrevalidate(expanded) : true);
+  const _pv1 = (al_truthy(hasmac) ? xaePrevalidate(expandedPre) : true);
+  const expanded = (al_truthy(hasmac) ? xaeT21aDesugarForms(expandedPre) : expandedPre);
   const smap1 = xaeT15PrescanAssocs(expanded, xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv)));
   const _smv = xaeSmvProgram(expanded, smap1);
   const _tchk = xaeValidateTopTypes(expanded, smap1);

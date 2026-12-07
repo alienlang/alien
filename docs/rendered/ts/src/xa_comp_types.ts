@@ -986,6 +986,8 @@ export function xaTypEvalCall(hn0: unknown, args: unknown, env: unknown, kstk: u
     return xaTypCont(0n, kstk, state);
   } else if (al_equal(hn0, "__xa_future")) {
     return xaTypCont("future", kstk, state);
+  } else if (al_truthy(xaNtCastHeadP(hn0))) {
+    return xaTypCont(xaNtCastCode(args, nth(2n, state)), kstk, state);
   } else if ((!(xaSbHasP(hn0, env) === null))) {
     return xaTypCont(0n, kstk, state);
   } else if (al_truthy(xaSbHasP(hn0, nth(5n, state)))) {
@@ -2344,6 +2346,7 @@ export function xaTypChkRet(expr: unknown, env: unknown, exp: unknown, state: un
  * recursively checking arguments.
  */
 export function xaTypChkCall(hn: unknown, args: unknown, expr: unknown, env: unknown, exp: unknown, rem: unknown, state: unknown): unknown {
+  const _nt = xaNtChkMonoCall(hn, args, expr, env, exp, state);
   const ok1 = (al_equal(exp, 0n) ? true : xaTypChkRet(expr, env, exp, state));
   const ok2 = (
     (xaSbHasP(hn, env) === null)
@@ -2417,7 +2420,8 @@ export function xaTypChkLoop(stk: unknown, state: unknown): unknown {
     const env = nth(1n, item);
     const exp = nth(2n, item);
     if ((pairp(expr) === null)) {
-      if ((al_equal(exp, 0n) || al_truthy(xaTypChkRet(expr, env, exp, state)))) {
+      if ((al_truthy(xaNtChkSymVal(expr, env, nth(2n, state))) &&
+        (al_equal(exp, 0n) || al_truthy(xaTypChkRet(expr, env, exp, state))))) {
         return xaTypChkLoop(rem, state);
       } else {
         return null;
@@ -2495,7 +2499,13 @@ export function xaTypChkLoop(stk: unknown, state: unknown): unknown {
           case sym("case"):
           {
             const s1 = (pairp(args) ? cons([head(args), env, 0n], rem) : rem);
-            const s2 = (pairp(tail(args)) ? xaTypChkCaseCls(tail(args), xaSymCaseExhMono(head(args), tail(args), env, state), env, exp, s1) : (al_equal(exp, 0n) ? s1 : cons([null, env, exp], s1)));
+            const s2 = (pairp(tail(args)) ? xaTypChkCaseCls(tail(args), xaNtChkCaseMono(
+              head(args),
+              tail(args),
+              env,
+              state,
+              xaSymCaseExhMono(head(args), tail(args), env, state)
+            ), env, exp, s1) : (al_equal(exp, 0n) ? s1 : cons([null, env, exp], s1)));
             return xaTypChkLoop(s2, state);
           }
           case sym("error"):
@@ -3139,7 +3149,9 @@ export function xaGtypChkTargKinds(hs: unknown, params: unknown, args: unknown):
  * declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
  */
 export function xaGtypSymType(low: unknown, st0: unknown): unknown {
-  if ((al_truthy(xaNumPrimNameP(low)) && al_truthy(xaTdeclAnyP(low, st0)))) {
+  if ((!(xaNtCodeOfRaw(stringToSymbol(low), st0) === null))) {
+    return xaNtNormCode(stringToSymbol(low), st0);
+  } else if ((al_truthy(xaNumPrimNameP(low)) && al_truthy(xaTdeclAnyP(low, st0)))) {
     return ("struct:" + low);
   } else {
     return xaNormSymType(low);
@@ -3169,6 +3181,8 @@ export function xaGtypRawEval(rawt: unknown, tmap: unknown, st0: unknown, kstk: 
     } else {
       return xaGtypRawCont(xaGtypMkVn(vk, xaVecnPackedElem(vk), vn), tmap, st0, kstk);
     }
+  } else if ((al_truthy(xaNtNtuP(rawt)) || al_truthy(xaNtNtbP(rawt)))) {
+    return xaGtypRawEval(nth(1n, rawt), tmap, st0, kstk);
   } else if (al_truthy(xaBorTypeP(rawt))) {
     return xaGtypRawEval(xaBorErase(rawt), tmap, st0, kstk);
   } else if (al_truthy(xaRecTypeP(rawt))) {
@@ -3708,6 +3722,8 @@ export function xaGtypFmtEvalN(tp: unknown, subst: unknown, kstk: unknown, n: un
       return xaGtypFmtContN("mixed", subst, kstk, n1);
     } else if (al_equal(d, "__err__")) {
       return xaGtypFmtContN("?", subst, kstk, n1);
+    } else if (al_truthy(xaNtCodeP(d))) {
+      return xaGtypFmtContN(xaNtCodeName(d), subst, kstk, n1);
     } else if (stringp(d)) {
       return xaGtypFmtContN((al_truthy(xaSymLitP(d)) ? xaSymDisp(d) : d), subst, kstk, n1);
     } else if ((pairp(d) && al_equal(head(d), "uv"))) {

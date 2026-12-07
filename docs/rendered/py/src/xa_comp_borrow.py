@@ -55,7 +55,9 @@ def xa_bor_head_p(s):
 # True when a raw type expression is a borrow type: a bare borrow symbol (`&strbuf`) or an application headed by
 # one (`(&vec i64)`).
 def xa_bor_type_p(typ):
-    if (symbolp(typ) and (not (typ is None))):
+    if al_truthy(xa_nt_ntb_p(typ)):
+        return True
+    elif (symbolp(typ) and (not (typ is None))):
         return xa_bor_head_p(string_downcase(str(typ)))
     elif (pairp(typ) and symbolp(head(typ)) and (not (head(typ) is None))):
         return xa_bor_head_p(string_downcase(str(head(typ))))
@@ -70,7 +72,9 @@ def xa_bor_tail(s):
 # The base type a borrow type erases to: `(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`, `(&record ...)` ->
 # `(record ...)`. Any other type is returned unchanged.
 def xa_bor_erase(typ):
-    if (xa_bor_type_p(typ) is None):
+    if al_truthy(xa_nt_ntb_p(typ)):
+        return nth(1, typ)
+    elif (xa_bor_type_p(typ) is None):
         return typ
     elif pairp(typ):
         return cons(string_to_symbol(xa_bor_tail(head(typ))), tail(typ))
@@ -109,7 +113,7 @@ def xa_bor_valid_bang_p(bang):
 # Container base code of a borrow type (`"vec"`, `"map"`, `"strbuf"`, a packed kind), raising
 # `Type error: invalid borrow type <t>` for a malformed one.
 def xa_bor_base(typ):
-    bang = xa_bor_to_bang(typ)
+    bang = (xa_bor_to_bang(nth(2, typ)) if al_truthy(xa_nt_ntb_p(typ)) else xa_bor_to_bang(typ))
     if al_truthy(xa_bor_valid_bang_p(bang)):
         return xa_type_unique_base(bang)
     else:

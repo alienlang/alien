@@ -533,6 +533,10 @@
                     (sn (xaf-type-hdr-name hdr-nd))
                     (t2 (if (null sn) topdefs (xaf-add-struct-form-defs sn hdr-nd (cddr xs) topdefs))))
                (xaf-collect-scope-defs (cdr items) t2 mcnts)))
+            ((and (equal hn "newtype") (pairp (cdr xs)))
+             (let* ((sn (xaf-type-hdr-name (xaf-item-node (cadr xs))))
+                    (t2 (if (null sn) topdefs (xaf-t21a-add-newtype-defs sn (cddr xs) topdefs))))
+               (xaf-collect-scope-defs (cdr items) t2 mcnts)))
             ((and (equal hn "data") (pairp (cdr xs)))
              (let* ((dn (xaf-type-hdr-name (xaf-item-node (cadr xs))))
                     (t1 (if (null dn) topdefs (put (put topdefs dn t) (cat dn "-p") t)))
@@ -554,7 +558,7 @@
 ;; Return the canonical list of macro names exported by standard `lib/macros.aln`.
 (def xaf-macros-exports-list () -> xaf-StrList
   (list "when" "unless" "if-let" "when-let" "->" "doto" "let-ok" "cond-let"
-        "some->" "as->" "cond->" "and-let*" "let-result" "let-some" "newtype" "do-with"))
+        "some->" "as->" "cond->" "and-let*" "let-result" "let-some" "do-with"))
 
 ;; Validate a module alias or `:only` symbol name (non-keyword, non-cap, unqualified).
 (def xaf-valid-alias-sym-p (low)
@@ -2688,6 +2692,10 @@
                         ((equal hn "data")
                          (if (xaf-decl-shadowed-p hn bound) (values nil nd) (xaf-xform-data-form nd items bound flags)))
                         (t (xaf-xform-call-default nd items bound flags))))
+                     (110
+                      (if (equal hn "newtype")
+                        (if (xaf-decl-shadowed-p hn bound) (values nil nd) (xaf-t21a-xform-newtype nd items bound flags))
+                        (xaf-xform-call-default nd items bound flags)))
                      (115
                       (if (equal hn "struct")
                         (if (xaf-decl-shadowed-p hn bound) (values nil nd) (xaf-xform-struct-form nd items bound flags))

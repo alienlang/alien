@@ -1019,7 +1019,7 @@
 ;; and then with all non-covariant arguments partitioned first. Under `--strict-types` a successful fit then goes through
 ;; `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol.
 (def xa-gtyp-chk-arg-pairs (hn args exps state dyn)
-  (let ((r (xa-gtyp-arg-pairs-fit args exps dyn 0)))
+  (let ((r (if (xa-nt-gchk-refined-args args exps state dyn) (xa-gtyp-arg-pairs-fit args exps dyn 0) nil)))
     (if (< (car r) 0)
       (xa-gtyp-strict-pid-fix hn args exps state (cdr r))
       (let ((r2 (if (and (> (car r) 0) (xa-gtyp-has-inv-container-p (nth (car r) exps) (car (cdr r))))

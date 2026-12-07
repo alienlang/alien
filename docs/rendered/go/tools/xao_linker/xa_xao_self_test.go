@@ -1999,6 +1999,7 @@ func xalRunSelfTest() any {
 			failIf(xalStCapLinkChecks()),
 			failIf(xalStT18cBorrowChecks()),
 			failIf(xalRunSelfTestT21()),
+			failIf(xalRunSelfTestT21a()),
 			rtText(xalBytesOf([]any{232, 0, 0, 0, 0, 232, 0, 0, 0, 0, 72, 137, 199, 184, 60, 0, 0, 0, 15, 5})),
 			rtCdata(bytesConcat([]any{bytesU64(10), bytesU64(0)})),
 			mockRt(

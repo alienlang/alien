@@ -1122,7 +1122,11 @@ function xarStNeonR1R9(td) {
               );
               const ok8j = (al_bool((head(jr8) === 0n)) && al_equal(xarTrim(head(tail(jr8))), "2,2.5"));
               const txtOk = (
-                al_truthy(xarStrContainsP(r2Rs, "pub fn al_toplevel()"))
+                al_truthy(xarStMChk(
+                  r2Rs,
+                  _has("#[repr(transparent)]", "pub struct Score(pub i64);"),
+                  _no("newtype(", "al_toplevel")
+                ))
                   ? (
                     al_truthy(xarStrContainsP(r2Erl, "[quasiquote, ['+', [unquote, X], 1]]"))
                       ? (

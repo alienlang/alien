@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; <n>-p tests the base representation only, never the refinement.
+(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+(def- chk ((x (or Port str))) -> bool (port-p x))
+(def main () (list (chk (make-port 80)) (chk "x")))

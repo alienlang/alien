@@ -1,0 +1,1 @@
+COMPILE-ERROR: a value of type any cannot flow into refined newtype port2

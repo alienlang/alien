@@ -2196,7 +2196,7 @@ pub fn xa_xao_t21_defs_links_types(defs: Val, links: Val, acc: Val) -> Val {
     }
 }
 
-/// Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+/// Extracts the type-position worklist of one XIF1 metadata record `m` (a `__xa_newtype_meta` contributes its base type) for Pillar C validation and `t21` marker checks.
 pub fn xa_xao_t21_meta_types(m: Val) -> Val {
     let mh = string_downcase(head(m).to_string());
     let ml = xa_list_len(m);
@@ -2238,6 +2238,12 @@ pub fn xa_xao_t21_meta_types(m: Val) -> Val {
         xa_xao_t21_defs_links_types((if (ml >= 7) { nth(6, m) } else { None }), (if (ml >= 8) { nth(7, m) } else { None }), None)
     } else if (mh == "__xa_tdef_meta") {
         xa_xao_t21_defs_links_types((if (ml >= 5) { vec![nth(4, m)] } else { None }), (if (ml >= 6) { nth(5, m) } else { None }), None)
+    } else if (mh == "__xa_newtype_meta") {
+        if (ml >= 5) {
+            vec![nth(4, m)]
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -2316,9 +2322,12 @@ pub fn xa_xao_chk_meta_item_p(it: Val, in_grp: Val, grp_t21: Val) -> Val {
                                                                 (if (mh == "__xa_tgen_none") { xa_tgx_valid_none_p(m) } else { None }),
                                                                 || al_or(
                                                                     (if al_truthy(&(xa_trxu_meta_p(m))) { xa_trxu_valid_meta_p(m) } else { None }),
-                                                                    || (
-                                                                        (mh == "__xa_xif_feat") &&
-                                                                        ((tail(m) == vec!["t15"]) || ((tail(m) == vec!["t18"]) || (tail(m) == vec!["t21"])))
+                                                                    || al_or(
+                                                                        (if (mh == "__xa_newtype_meta") { xa_nte_valid_meta_p(m) } else { None }),
+                                                                        || (
+                                                                            (mh == "__xa_xif_feat") &&
+                                                                            ((tail(m) == vec!["t15"]) || ((tail(m) == vec!["t18"]) || (tail(m) == vec!["t21"])))
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -2459,7 +2468,7 @@ pub fn xa_xao_unpack_extforms(extforms: Val) -> Val {
         let _ok1 = xa_xao_chk_extalist(head(extforms));
         let raw_items = head(tail(extforms));
         let _ok2 = xa_xao_chk_ifitems(raw_items);
-        let items = xa_xao_drop_unit_items(raw_items, None);
+        let items = xa_nte_items(raw_items);
         let _t18 = xa_tref_chk_items_t18(items, None, None);
         cons(head(extforms), items)
     } else {
@@ -2631,7 +2640,7 @@ pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val, xme_p: Val) -> Val {
     let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let unit = (if al_truthy(&(xme_p)) { xa_mod_xao_privmeta(forms0) } else { cons(forms0, None) });
+    let unit = xa_nt_unit(forms0, xme_p);
     let mforms = xa_expand_program_if(head(unit), ifm);
     let privmap = xa_mod_unit_privmap(head(unit), ifm, tail(unit));
     let _pchk = xa_check_pure_syntax(mforms);

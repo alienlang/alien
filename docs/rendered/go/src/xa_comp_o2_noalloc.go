@@ -4506,6 +4506,8 @@ func xaO2PreCheckCall(hn any, args any, argc any, lex any, rem any, funs any, gl
 		return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop)
 	} else if (!(xaSbHasP(hn, lex) == nil)) {
 		return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop)
+	} else if (alTruthy(xaNtCastHeadP(hn)) && alEqual(argc, 2)) {
+		return xaO2PreLoop(xaPushExprsWith(lex, rem, alTail(args)), funs, globs, cspec, intop)
 	} else if alTruthy(xaO2PreSpecialCallP(hn, argc)) {
 		return xaO2PreLoop(xaPushExprsWith(lex, rem, args), funs, globs, cspec, intop)
 	} else {

@@ -1014,13 +1014,16 @@ def xal_t14_ref_kind(ty: Any, tp_env: Any, smap: Any, dmap: Any) -> Any:
     binder = head(tail(tail(ty)))
     vt = (
         map_put({}, binder, base)
-        if (al_eq(base, sym("int")) or al_eq(base, sym("str")) or al_truthy(xal_t12_symish_p(base)))
+        if (al_eq(base, sym("int")) or
+            al_eq(base, sym("str")) or
+            al_truthy(xal_t12_symish_p(base)) or
+            al_truthy(xal_t21a_nt_kind_p(base, smap)))
         else None
     )
     pred = (
         None
         if (vt is None)
-        else xal_contract_prop(xal_t12_conj(tail(tail(tail(ty)))), vt, {}, [smap, dmap, None, None])
+        else xal_contract_prop(xal_t12_conj(tail(tail(tail(ty)))), vt, {}, xal_t21a_ref_tenv(base, smap, dmap))
     )
     if (pred is None):
         return None

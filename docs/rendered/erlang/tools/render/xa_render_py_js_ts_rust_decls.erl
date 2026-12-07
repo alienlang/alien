@@ -3363,25 +3363,29 @@ xar_top_decl_form_p(F) ->
                                                     (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
                                                 AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                 _ ->
-                                                    case (Hn =:= "export") of
+                                                    case xar_t21a_newtype_form_p(F) of
                                                         AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                         _ ->
-                                                            case (Hn =:= "import") of
+                                                            case (Hn =:= "export") of
                                                                 AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                                 _ ->
-                                                                    case (Hn =:= "extern-c") of
+                                                                    case (Hn =:= "import") of
                                                                         AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                         _ ->
-                                                                            case (Hn =:= "export-c") of
+                                                                            case (Hn =:= "extern-c") of
                                                                                 AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                                 _ ->
-                                                                                    case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                                                    case (Hn =:= "export-c") of
                                                                                         AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
                                                                                         _ ->
-                                                                                            case xar_trait_form_p(F) of
+                                                                                            case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
                                                                                                 AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                                                                                                 _ ->
-                                                                                                    xar_impl_form_p(F)
+                                                                                                    case xar_trait_form_p(F) of
+                                                                                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                        _ ->
+                                                                                                            xar_impl_form_p(F)
+                                                                                                    end
                                                                                             end
                                                                                     end
                                                                             end
@@ -3423,34 +3427,37 @@ xar_render_top_form_env(F, Env, Stbl, Lang, Annotate, Docmap, DocPfx, Idx) ->
                             (is_atom(al_car(al_cdr(F))) orelse
                                 (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
                             true -> xar_render_type_alias_env(F, Env, Stbl, Lang);
-                            false -> case (Hn =:= "export") of
-                                true -> xar_render_export(al_cdr(F), Lang);
-                                false -> case (Hn =:= "extern-c") of
-                                    true -> xar_render_extern_c(F, Env, Lang);
-                                    false -> case (Hn =:= "export-c") of
-                                        true -> xar_render_export_c(F, Env, Lang);
-                                        false -> case (Hn =:= "import") of
-                                            true -> case ((Lang =:= "ts") andalso
-                                                (not al_null(xar_env_curmod(Env))) andalso
-                                                al_truthy(xar_ts_ext_import_p(F, Stbl))) of
-                                                true -> "";
-                                                false -> xar_render_import_in(al_cdr(F), Lang, Stbl)
-                                            end;
-                                            false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                                true -> Cpfx = case (DocPfx =:= "t:") of
-                                                    true -> ("m:" ++ al_str(Idx) ++ ":");
-                                                    false -> ""
-                                                end,
-                                                xar_render_module_env(F, Env, Stbl, Lang, Annotate, Docmap, Cpfx);
-                                                false -> case al_truthy(xar_trait_form_p(F)) of
-                                                    true -> xar_render_trait_env(F, Env, Stbl, Lang);
-                                                    false -> case al_truthy(xar_impl_form_p(F)) of
-                                                        true -> xar_render_impl_env(F, Env, Stbl, Lang);
-                                                        false -> case (Lang =:= "rust") of
-                                                            true -> ("pub fn al_toplevel() {\n" ++ xar_render_stmts([F], "void", 1, Env, Stbl, "rust", nil) ++ "}\n\n");
-                                                            false -> case (al_truthy(xar_str_eq2(Lang, "js", "ts")) andalso al_truthy(xar_stmt_needs_block_p(F, nil))) of
-                                                                true -> ("{\n" ++ xar_render_stmts([F], "void", 1, Env, Stbl, Lang, nil) ++ "}\n\n");
-                                                                false -> (xar_render_stmts([F], "void", 0, Env, Stbl, Lang, nil) ++ "\n")
+                            false -> case al_truthy(xar_t21a_newtype_form_p(F)) of
+                                true -> xar_t21a_render_pjtr_decl(F, Env, Stbl, Lang);
+                                false -> case (Hn =:= "export") of
+                                    true -> xar_render_export(al_cdr(F), Lang);
+                                    false -> case (Hn =:= "extern-c") of
+                                        true -> xar_render_extern_c(F, Env, Lang);
+                                        false -> case (Hn =:= "export-c") of
+                                            true -> xar_render_export_c(F, Env, Lang);
+                                            false -> case (Hn =:= "import") of
+                                                true -> case ((Lang =:= "ts") andalso
+                                                    (not al_null(xar_env_curmod(Env))) andalso
+                                                    al_truthy(xar_ts_ext_import_p(F, Stbl))) of
+                                                    true -> "";
+                                                    false -> xar_render_import_in(al_cdr(F), Lang, Stbl)
+                                                end;
+                                                false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                    true -> Cpfx = case (DocPfx =:= "t:") of
+                                                        true -> ("m:" ++ al_str(Idx) ++ ":");
+                                                        false -> ""
+                                                    end,
+                                                    xar_render_module_env(F, Env, Stbl, Lang, Annotate, Docmap, Cpfx);
+                                                    false -> case al_truthy(xar_trait_form_p(F)) of
+                                                        true -> xar_render_trait_env(F, Env, Stbl, Lang);
+                                                        false -> case al_truthy(xar_impl_form_p(F)) of
+                                                            true -> xar_render_impl_env(F, Env, Stbl, Lang);
+                                                            false -> case (Lang =:= "rust") of
+                                                                true -> ("pub fn al_toplevel() {\n" ++ xar_render_stmts([F], "void", 1, Env, Stbl, "rust", nil) ++ "}\n\n");
+                                                                false -> case (al_truthy(xar_str_eq2(Lang, "js", "ts")) andalso al_truthy(xar_stmt_needs_block_p(F, nil))) of
+                                                                    true -> ("{\n" ++ xar_render_stmts([F], "void", 1, Env, Stbl, Lang, nil) ++ "}\n\n");
+                                                                    false -> (xar_render_stmts([F], "void", 0, Env, Stbl, Lang, nil) ++ "\n")
+                                                                end
                                                             end
                                                         end
                                                     end

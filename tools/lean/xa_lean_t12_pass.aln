@@ -262,9 +262,12 @@
 ;; field carries no Wave-T12 invariant.
 (def- xal-t12-rw-field-type ((ty any) (amap (map any any)) (tmap any)) -> (vec any)
   (let* ((b (xal-t12-field-binder))
+         (nt-hit (if (xal-t21a-ntbase-p ty) nil (xal-t21a-field-ntref ty amap b)))
          (serr (xal-t12-symtype-error ty))
          (al (xal-t12-lookup-alias ty amap tmap)))
     (cond
+      ((xal-t21a-ntbase-p ty) (xal-t21a-rw-ntbase ty amap tmap))
+      ((not (null nt-hit)) nt-hit)
       ((not (null serr)) (vec nil serr))
       ;; A named symbol-union alias is EXPANDED into the field, because the pass removes nothing a
       ;; field could still be pointing at and the kind resolver reads the union directly.
@@ -1305,7 +1308,7 @@
              (pre (cond ((not (null nested)) nested) ((not (null cyc)) cyc) (t hyg))))
         (if (not (null pre))
           (xal-t12-err pre)
-          (xal-let-ok ((d1 (xal-t12-pass-decls forms amap tmap nil (map) (map))))
+          (xal-let-ok ((d1 (xal-t12-pass-decls forms (xal-t21a-with-ntrefs forms amap tmap) tmap nil (map) (map))))
             (let ((forms1 (at d1 0))
                   (srefs (at d1 1))
                   (crefs (at d1 2)))
@@ -1506,7 +1509,7 @@
          (ar (xal-t12-collect-aliases forms tmap (map))))
     (if (null (car ar))
       (map)
-      (let ((d1 (xal-t12-pass-decls forms (xal-t12-forward-aliases forms (cdr ar) 8) tmap nil (map) (map))))
+      (let ((d1 (xal-t12-pass-decls forms (xal-t21a-with-ntrefs forms (xal-t12-forward-aliases forms (cdr ar) 8) tmap) tmap nil (map) (map))))
         (if (null (car d1)) (map) (xal-t12-keys-set (map-keys (at (cdr d1) 2)) (map)))))))
 
 ;; Folds a key list into a name set.

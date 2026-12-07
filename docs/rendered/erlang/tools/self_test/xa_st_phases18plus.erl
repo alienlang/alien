@@ -3921,6 +3921,7 @@ xat_run_phase21_body(Dm, Cfg, Td) ->
                     xat_p21_thread_run(Dm, Comp, EvalBin, Td),
                     xat_p21_fmt_cli_run(maps:get("cli", Cfg, nil), Td),
                     xat_p21_defmacro_run(Dm, Cfg, Td),
+                    xat_t21a_run(Cfg, Td),
                     xat_p21_seed_check(Bp1)
                 ]
             )

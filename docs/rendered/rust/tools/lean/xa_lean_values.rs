@@ -2797,7 +2797,11 @@ pub fn xal_emit_struct(srec: Val, smap: Val, dmap: Val) -> Val {
     let p_def = (if al_truthy(&(is_raw_i64)) { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.rawStruct 0 ", xal_lean_str(tag), " [", xal_join(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") } else { (if al_truthy(&(is_raw_f64)) { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.rawStruct 1 ", xal_lean_str(tag), " [", xal_join(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") } else { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.vec [", xal_join(pat_elems, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") }) });
     let gpred = xal_struct_guard_pred(sn, srec);
     let fdefs = xal_struct_acc_fns(sn, gpred, fields, ftypes, allow_big, tenv_s, 1, None);
-    concat(sdef, mk_def, p_def, fdefs, "\n")
+    if al_truthy(&(xal_t21a_nt_srec_p(srec))) {
+        concat(sdef, xal_t21a_emit_nt_aval(srec, smap, dmap))
+    } else {
+        concat(sdef, mk_def, p_def, fdefs, "\n")
+    }
 }
 
 /// Formats an ADT variant's fields as Lean `(field : Type)` ctor params, renaming a binder that spells a type

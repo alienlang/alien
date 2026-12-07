@@ -3631,6 +3631,8 @@ pub fn xa_o2_pre_check_call(hn: Val, args: Val, argc: Val, lex: Val, rem: Val, f
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
     } else if (!(xa_sb_has_p(hn, lex)).is_none()) {
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
+    } else if (al_truthy(&(xa_nt_cast_head_p(hn))) && (argc == 2)) {
+        xa_o2_pre_loop(xa_push_exprs_with(lex, rem, tail(args)), funs, globs, cspec, intop)
     } else if al_truthy(&(xa_o2_pre_special_call_p(hn, argc))) {
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
     } else {

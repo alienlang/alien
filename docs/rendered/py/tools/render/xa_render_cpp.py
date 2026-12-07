@@ -3227,6 +3227,7 @@ def xar_cpp_render_compound_call(expr, hn: str, args, n: int, env, stbl) -> str:
                 )
             )
         )(xar_cpp_render_iife(expr, env, stbl)),
+        (xar_t21a_call_p(hn, env, stbl))(xar_t21a_cpp_call(hn, args, env, stbl)),
         (xar_adt_ctor_head_p(hn, env, stbl))(xar_cpp_render_adt_lit(hn, args, env, stbl)),
         t(
             (

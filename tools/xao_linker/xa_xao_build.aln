@@ -1463,10 +1463,10 @@
                    (spawn xal-rt-compile-worker (list (self) rt-job))
                    nil))
          (rt-seq-job (if (and rt-job (fx<= nw 1)) rt-job nil))
-         (pres (xal-incr-pipeline
+         (pres (xal-t21a-run-pipe (lambda () (xal-incr-pipeline
                  user-paths fstats src-map rt-x2 rt-hit rt-raw rt-seq-job
                  manifest-path out-elf compiler-bin comp-key compiler-label
-                 secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode))
+                 secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode))))
          (rt-err (xal-join-rt-actor rt-pid))
          (pipe-err (at pres 4)))
     (cond

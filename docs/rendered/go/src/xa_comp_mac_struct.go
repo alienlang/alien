@@ -1609,7 +1609,8 @@ func xaMacTopNeedsP(forms any) any {
 				alEqual(hn, "export-c") ||
 				alEqual(hn, "__xa_type_meta") ||
 				alEqual(hn, "__xa_struct_meta") ||
-				alEqual(hn, "__xa_data_meta")) {
+				alEqual(hn, "__xa_data_meta") ||
+				alEqual(hn, "__xa_newtype_meta")) {
 				return xaMacTopNeedsP(alTail(forms))
 			} else if (alEqual(hn, "defun") || alEqual(hn, "defun-local")) {
 				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
@@ -2015,6 +2016,9 @@ func xaMacCollectHdrs(forms any, stbl any, alltp any) any {
 				tparams := func() any { if pairp(alTail(alTail(alTail(alTail(alTail(alTail(f))))))) { return nth(6, f) }; return nil }()
 				st1 := xaAvlPut(alCat("__typ_decl:", nstr), []any{nil, ntparams, tparams}, stbl)
 				return xaMacCollectHdrs(alTail(forms), st1, xaStrListToAvl(tparams, alltp))
+			} else if (alEqual(hn, "__xa_newtype_meta") && alTruthy(xaNtMetaFormP(f))) {
+				st1 := xaAvlPut(alCat("__typ_decl:", nth(1, f)), []any{nil, nth(2, f), nth(3, f)}, stbl)
+				return xaMacCollectHdrs(alTail(forms), st1, xaStrListToAvl(xaNtPlainTps(nth(3, f), nil), alltp))
 			} else if alEqual(hn, "__xa_data_meta") {
 				tname := nth(1, f)
 				ntparams := func() any { if (pairp(alTail(alTail(alTail(alTail(f))))) && numberp(nth(4, f))) { return nth(4, f) }; return 0 }()
@@ -2038,7 +2042,9 @@ func xaMacCollectBodies(forms any, stbl any) any {
 		f := alHead(forms)
 		if (pairp(f) && symbolp(alHead(f))) {
 			hn := alStr(alHead(f))
-			if (alEqual(hn, "defstruct") || alEqual(hn, "struct")) {
+			if alTruthy(xaNtCarrierP(f)) {
+				return xaMacCollectBodies(alTail(forms), stbl)
+			} else if (alEqual(hn, "defstruct") || alEqual(hn, "struct")) {
 				_pchk := func() any { if (alTruthy(xaProperListP(f)) && pairp(alTail(f))) { return true }; return func() any { panic("Struct error: malformed struct form") }() }()
 				hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 				nstr := nth(0, hinfo)
@@ -2095,7 +2101,7 @@ func xaMacCollectBodies(forms any, stbl any) any {
 // Two-pass entry point collecting all `defstruct`/`struct`/`data` declarations before macro expansion.
 func xaMacCollectStructs(forms any, stbl any) any {
 	st1 := xaMacCollectHdrs(forms, stbl, nil)
-	return xaMacCollectBodies(forms, st1)
+	return xaNtCollectBodies(forms, xaNtCollectBases(forms, st1))
 }
 
 // Extracts the ordered list of field name symbols from a struct or variant field-spec list.
@@ -2120,7 +2126,7 @@ func xaMacStructMkParams(fields any, acc any) any {
 
 // Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
 // which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
-func xaMacStructUpdateFields(i any, count any, updated any, refop any, acc any) any {
+func xaMacStructUpdateFields(i any, count any, updated any, refop any, fts any, stbl any, acc any) any {
 	if (i > count) {
 		return reverse(acc)
 	} else {
@@ -2129,7 +2135,9 @@ func xaMacStructUpdateFields(i any, count any, updated any, refop any, acc any) 
 			count,
 			updated,
 			refop,
-			alCons(func() any { if alEqual(i, updated) { return alSym("__xa_snv") }; return []any{refop, alSym("__xa_sv"), i} }(), acc),
+			func() any { if pairp(fts) { return alTail(fts) }; return nil }(),
+			stbl,
+			alCons(func() any { if alEqual(i, updated) { return alSym("__xa_snv") }; return xaNtRawRead(refop, i, func() any { if pairp(fts) { return alHead(fts) }; return nil }(), stbl) }(), acc),
 		)
 	}
 }
@@ -2191,7 +2199,7 @@ func xaMacGenDefunPure(sym0 any, tpsyms any, params any, rett any, body any) any
 
 // Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
 // ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
-func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, accop any, mkop any, tag any, nf any, acc any) any {
+func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, accop any, mkop any, tag any, nf any, allf any, stbl any, acc any) any {
 	if (fields == nil) {
 		return acc
 	} else {
@@ -2207,7 +2215,7 @@ func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, a
 					tpsyms,
 					[]any{[]any{alSym("__xa_sv"), ptsym}},
 					xaRefAccRet(sp),
-					[]any{accop, alSym("__xa_sv"), idx},
+					xaNtRawRead(accop, idx, sp, stbl),
 				)
 			} else {
 				return []any{
@@ -2218,7 +2226,7 @@ func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, a
 				}
 			}
 		}()
-		updBody := alCons(mkop, alCons([]any{alSym("quote"), tag}, xaMacStructUpdateFields(1, nf, idx, accop, nil)))
+		updBody := alCons(mkop, alCons([]any{alSym("quote"), tag}, xaMacStructUpdateFields(1, nf, idx, accop, allf, stbl, nil)))
 		updfn := func() any {
 			if alTruthy(hastyp) {
 				return xaMacGenDefun(
@@ -2249,6 +2257,8 @@ func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, a
 			mkop,
 			tag,
 			nf,
+			allf,
+			stbl,
 			alCons(updfn, alCons(accfn, acc)),
 		)
 	}
@@ -2327,6 +2337,8 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 		mkop,
 		tag,
 		nf,
+		fields,
+		stbl,
 		alCons(predfn, alCons(mkfn, alCons(metafn, acc))),
 	)
 }

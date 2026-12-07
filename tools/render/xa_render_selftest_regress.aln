@@ -563,7 +563,7 @@
 (progn (xar-skip "node" "r8 f64-vec js" (cat td "/x")) (list 0 "2,2.5" ""))
 (sys-exec (list nodeb "-") (cat r8-js "\nconsole.log(main().map(String).join(','));\n"))))
 (ok8j (and (fx= (car jr8) 0) (equal (xar-trim (cadr jr8)) "2,2.5")))
-(txt-ok (and (xar-str-contains-p r2-rs "pub fn al_toplevel()") (xar-str-contains-p r2-erl "[quasiquote, ['+', [unquote, X], 1]]") (xar-str-contains-p r2-go "alList(alSym(\"unquote\"), alUnquote(x))") (xar-st-m-chk r3-ts (:has "adt.core.unwrapOr(adt.core.Some(7n), 0n)") (:no "import adt = adt.core;")) (xar-st-m-chk r456-erl (:has "make_pair2(A1, A1_1)") (:no "ri22b_p(X)")) (xar-str-contains-p r8-go "alVecFromList(") (xar-has-all r9-py
+(txt-ok (and (xar-st-m-chk r2-rs (:has "#[repr(transparent)]" "pub struct Score(pub i64);") (:no "newtype(" "al_toplevel")) (xar-str-contains-p r2-erl "[quasiquote, ['+', [unquote, X], 1]]") (xar-str-contains-p r2-go "alList(alSym(\"unquote\"), alUnquote(x))") (xar-st-m-chk r3-ts (:has "adt.core.unwrapOr(adt.core.Some(7n), 0n)") (:no "import adt = adt.core;")) (xar-st-m-chk r456-erl (:has "make_pair2(A1, A1_1)") (:no "ri22b_p(X)")) (xar-str-contains-p r8-go "alVecFromList(") (xar-has-all r9-py
 "def sum_all(a, *xs):"
 "def m_var(*xs):") (xar-has-all r9-go
 "func sumAll(a any, xs ...any) any"

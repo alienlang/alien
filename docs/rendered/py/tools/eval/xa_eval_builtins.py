@@ -1726,7 +1726,8 @@ def xae_mod_raw_struct_fields(r2, tpset, typmap):
         elif (symbolp(head(f0)) and
             pairp(tail(f0)) and
             (tail(tail(f0)) is None) and
-            al_truthy(xae_mod_field_texpr_p(head(tail(f0)), tpset, typmap))):
+            (al_truthy(xae_t21a_ntbase_p(head(tail(f0)))) or
+                al_truthy(xae_mod_field_texpr_p(head(tail(f0)), tpset, typmap)))):
             return [f0]
         else:
             return f0
@@ -2384,10 +2385,12 @@ def xae_mod_rw_type(texpr, tpset, env):
         return None
     elif symbolp(texpr):
         s = str(texpr)
-        if ((al_len(s) > 0) and al_num_eq(al_at(s, 0), 33)):
-            return texpr
+        if ((al_len(s) > 0) and (al_num_eq(al_at(s, 0), 33) or al_num_eq(al_at(s, 0), 38))):
+            return xae_t21a_mod_rw_qual_sym(texpr, tpset, env)
         else:
             return xae_mod_rw_sym(texpr, tpset, True, env)
+    elif al_truthy(xae_t21a_ntbase_p(texpr)):
+        return [xae_t21a_ntbase_tag, xae_mod_rw_type(head(tail(texpr)), tpset, env)]
     elif al_truthy(xae_t12_quote_type_p(texpr)):
         return texpr
     elif al_truthy(xae_t18b_dyn_form_p(texpr)):

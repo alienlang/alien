@@ -3143,7 +3143,14 @@ def xar_st_containers_and_helpers(td):
                                                                                                                                                                             lambda ok_t15:
                                                                                                                                                                                 (
                                                                                                                                                                                     lambda ok_t18b:
-                                                                                                                                                                                        ((ok_t18b if al_truthy(ok_t15) else None) if al_truthy(ok_orig) else None)
+                                                                                                                                                                                        (
+                                                                                                                                                                                            lambda ok_t21a:
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    ((ok_t21a if al_truthy(ok_t18b) else None) if al_truthy(ok_t15) else None)
+                                                                                                                                                                                                    if al_truthy(ok_orig)
+                                                                                                                                                                                                    else None
+                                                                                                                                                                                                )
+                                                                                                                                                                                        )(xar_t21a_test_run(td))
                                                                                                                                                                                 )(xar_t18b_test_run(td))
                                                                                                                                                                         )(xar_t15_test_run(td))
                                                                                                                                                                 )(xar_st_report("containers-and-helpers", ok, (

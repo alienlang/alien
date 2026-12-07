@@ -2624,7 +2624,7 @@ xa_air_prep_cmod_head(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, N
     Cflags = xa_cflags_with_mt(xa_cflags_with_tc(Cflags0, NoTc, StrictTc), MtOpts),
     Upm = case al_truthy(PreP) of
         true ->
-            al_cons(Forms, case (PreP =:= true) of
+            al_cons(xa_nt_desugar_forms(Forms), case (PreP =:= true) of
     true -> nil;
     false -> PreP
 end);
@@ -2720,15 +2720,7 @@ xa_air_mt_std_roots(MtOpts, Mod, StdRoots) ->
 %% strip and later steps here raise, so only a caller that falls back to the canonical order may defer.
 % !caps: (!jit !try)
 xa_air_prep_cmod_tail(Mod1c, Mres0, O2, PreDone, DeferGtyp) ->
-    Mod1pre = case al_truthy(O2) of
-        true -> xa_o2_precheck_mod_with(Mod1c, Mres0);
-        false -> Mod1c
-    end,
-    Mod1t = case al_truthy(O2) of
-        true -> al_nth(0, xa_o2_transform_mod_mres_opts(Mod1pre, Mres0, PreDone));
-        false -> Mod1pre
-    end,
-    Tr = xa_infer_types_mod_core(Mod1t, (not al_truthy(PreDone)), true, DeferGtyp),
+    Tr = xa_nte_stage(Mod1c, Mres0, O2, PreDone, DeferGtyp),
     al_cons(xa_trace_cache_retcounts(al_car(Tr)), al_cdr(Tr)).
 
 %% Standard AIR frontend preparation wrapper with stdlib hooks enabled.

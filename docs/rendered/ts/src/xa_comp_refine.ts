@@ -2143,14 +2143,19 @@ export function xaRefRwBinder(p: unknown, rtab: unknown, tnames: unknown, tpset:
     (xaProperListP(p) === null) ||
     (symbolp(head(p)) === null) ||
     (pairp(tail(p)) === null) ||
-    (xaListLen(p) > 3n))) {
+    (xaListLen(p) > 3n) ||
+    al_truthy(xaNtNtuP(nth(1n, p))) ||
+    al_truthy(xaNtNtbP(nth(1n, p))))) {
     return p;
   } else {
     const nm = head(p);
     const old = (pairp(tail(tail(p))) ? nth(2n, p) : null);
-    const r = xaRefTypePred(nth(1n, p), nm, rtab, tnames, tpset, ctx);
+    const ntb = xaNtMarkerP(nth(1n, p));
+    const r = xaRefTypePred((al_truthy(ntb) ? nth(1n, nth(1n, p)) : nth(1n, p)), nm, rtab, tnames, tpset, ctx);
     if ((r === null)) {
       return p;
+    } else if (al_truthy(ntb)) {
+      return [nm, [sym("__xa_ntbase"), head(r)], xaRefConj(tail(r), old)];
     } else {
       return [nm, head(r), xaRefConj(tail(r), old)];
     }
@@ -2175,7 +2180,9 @@ export function xaRefRwBinders(ps: unknown, rtab: unknown, tnames: unknown, tpse
  * when `p0` can be a predicate (`xa-ref-ret-pred-form-p`).
  */
 export function xaRefRwRet(rawret: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
-  if ((symbolp(rawret) && (!(rawret === null)))) {
+  if ((al_truthy(xaNtNtuP(rawret)) || al_truthy(xaNtNtbP(rawret)))) {
+    return rawret;
+  } else if ((symbolp(rawret) && (!(rawret === null)))) {
     const p = al_or(
       xaRefAliasPredTp(xaRefLow(rawret), sym("result"), rtab, tpset),
       () => al_or(

@@ -4834,16 +4834,19 @@ xae_t12_mod_rw_rtype(Texpr, Tpset, Env, Lex) ->
 %% p)))` became the module helper `m/lim`, and `(vec (i64 p (pos-p p)))` called a top-level `pos-p` instead of the
 %% module's own. Mirrors the compiler's `xa-mod-rw-type-lex`.
 xae_mod_rw_type_lex(Texpr, Tpset, Env, Lex) ->
-    case al_truthy(xae_t12_wrap_type_p(Texpr)) of
-        true -> al_cons(al_car(Texpr), xae_mod_rw_wrap_types(al_cdr(Texpr), Tpset, Env, Lex, nil));
-        false -> case al_truthy(xae_t15_record_form_p(Texpr)) of
-            true -> xae_t15_mod_rw_record(Texpr, Tpset, Env, Lex);
-            false -> case al_truthy(xae_t12_mod_ctr_p(Texpr, Tpset, Env)) of
-                true -> al_cons(xae_mod_rw_type(al_car(Texpr), Tpset, Env), xae_mod_rw_wrap_types(al_cdr(Texpr), Tpset, Env, Lex, nil));
-                false -> case (al_truthy(xae_t12_refine_shape_p(Texpr)) andalso
-                    al_truthy(xae_t12_mod_refine_base_p(al_car(Texpr), Tpset, Env))) of
-                    true -> xae_t12_mod_rw_rtype(Texpr, Tpset, Env, Lex);
-                    false -> xae_mod_rw_type(Texpr, Tpset, Env)
+    case al_truthy(xae_t21a_ntbase_p(Texpr)) of
+        true -> ['xae-t21a-ntbase-tag', xae_mod_rw_type_lex(al_car(al_cdr(Texpr)), Tpset, Env, Lex)];
+        false -> case al_truthy(xae_t12_wrap_type_p(Texpr)) of
+            true -> al_cons(al_car(Texpr), xae_mod_rw_wrap_types(al_cdr(Texpr), Tpset, Env, Lex, nil));
+            false -> case al_truthy(xae_t15_record_form_p(Texpr)) of
+                true -> xae_t15_mod_rw_record(Texpr, Tpset, Env, Lex);
+                false -> case al_truthy(xae_t12_mod_ctr_p(Texpr, Tpset, Env)) of
+                    true -> al_cons(xae_mod_rw_type(al_car(Texpr), Tpset, Env), xae_mod_rw_wrap_types(al_cdr(Texpr), Tpset, Env, Lex, nil));
+                    false -> case (al_truthy(xae_t12_refine_shape_p(Texpr)) andalso
+                        al_truthy(xae_t12_mod_refine_base_p(al_car(Texpr), Tpset, Env))) of
+                        true -> xae_t12_mod_rw_rtype(Texpr, Tpset, Env, Lex);
+                        false -> xae_mod_rw_type(Texpr, Tpset, Env)
+                    end
                 end
             end
         end

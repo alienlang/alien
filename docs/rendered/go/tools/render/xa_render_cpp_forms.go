@@ -2953,7 +2953,8 @@ func xarCppScopeLastDefs(forms any, idx any, env any, stbl any, lastVal any, las
 				)
 			} else if ((alTruthy(xarStrEq2(hn, "struct", "defstruct")) ||
 					alTruthy(xarStrEq2(hn, "data", "deftype")) ||
-					alEqual(hn, "type")) &&
+					alEqual(hn, "type") ||
+					alEqual(hn, "newtype")) &&
 				(flen >= 2) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 				_, traw, _ := xarSplitTypeHdr(alHead(alTail(f)))
@@ -3053,7 +3054,7 @@ func xarCppTypeDeclFormP(f any) any {
 								},
 							),
 							func() any {
-								return (alEqual(hn, "type") &&
+								return ((alEqual(hn, "type") || alEqual(hn, "newtype")) &&
 									(flen >= 3) &&
 									(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f)))))))
 							},
@@ -3126,7 +3127,7 @@ func xarCppFindFwdTypes(forms any, idx any, lastTy any, allTys any, defined any,
 						return xarCppCollectFieldsTyRefs(fields, allTys, map[any]any{})
 					} else if alTruthy(xarStrEq2(hn, "data", "deftype")) {
 						return xarCppCollectVariantsTyRefs(alTail(alTail(f)), allTys, map[any]any{})
-					} else if alEqual(hn, "type") {
+					} else if (alEqual(hn, "type") || alEqual(hn, "newtype")) {
 						return xarCppCollectTyRefs(alHead(alTail(alTail(f))), allTys, map[any]any{})
 					} else {
 						return map[any]any{}
@@ -3527,6 +3528,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 						return xarCppRenderDefstructEnv(f, env, stbl, fwdTypes, undefSet)
 					} else if alTruthy(xarStrEq2(hn, "data", "deftype")) {
 						return xarCppRenderDataEnv(f, env, stbl, fwdTypes, undefSet)
+					} else if alEqual(hn, "newtype") {
+						return xarT21aRenderCppDecl(f, env, stbl)
 					} else {
 						return xarCppRenderTypeAliasEnv(f, env, stbl)
 					}

@@ -715,7 +715,10 @@ function xaMacExpandTopCounted(forms, stbl, gid, acc, lim, cnt) {
     const rem = tail(forms);
     if ((pairp(f) && symbolp(head(f)))) {
       const hn = al_str(head(f));
-      if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
+      if (al_truthy(xaNtCarrierP(f))) {
+        const r = xaMacRwGenPreds(xaNtExpandDecl(f, stbl, acc), acc, stbl, gid, null);
+        return xaMacTopNext(rem, stbl, tail(r), head(r), acc, lim, cnt);
+      } else if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
         const r = xaMacRwGenPreds(xaMacExpandDefstruct(f, stbl, acc), acc, stbl, gid, null);
         return xaMacTopNext(rem, stbl, tail(r), head(r), acc, lim, cnt);
       } else if (al_equal(hn, "data")) {
@@ -727,7 +730,8 @@ function xaMacExpandTopCounted(forms, stbl, gid, acc, lim, cnt) {
         al_equal(hn, "__xa_mod_priv_meta") ||
         al_equal(hn, "__xa_struct_meta") ||
         al_equal(hn, "__xa_data_meta") ||
-        al_equal(hn, "__xa_type_meta"))) {
+        al_equal(hn, "__xa_type_meta") ||
+        al_equal(hn, "__xa_newtype_meta"))) {
         return xaMacTopNext(rem, stbl, gid, cons(f, acc), acc, lim, cnt);
       } else if (al_equal(hn, "__xa_mod_top")) {
         const inner = nth(2n, f);
@@ -841,7 +845,13 @@ function xaInternalOpNameP(hn) {
     "__xa_future",
     "__xa_par_vec",
     "__xa_par_ref",
-    "__xa_ffi_cb"
+    "__xa_ffi_cb",
+    "__xa_ntbase",
+    "__xa_ntu",
+    "__xa_ntb",
+    "__xa_ntwrap",
+    "__xa_ntunwrap",
+    "__xa_newtype_meta"
   );
 }
 
@@ -2094,7 +2104,7 @@ function xaChkInternalFormB(hd, hn, args, istop, rem, allowStash) {
       al_equal(hn, "struct") ||
       al_equal(hn, "data") ||
       al_equal(hn, "type")))) {
-    const _dok = xaChkDeclLoop(xaChkPushList(args, null));
+    const _dok = xaChkDeclLoop(xaChkPushList(xaNtDeclArgs(hn, args), null));
     return xaCheckInternalLoop(rem, allowStash);
   } else if ((al_truthy(istop) && al_equal(hn, "export"))) {
     return xaCheckInternalLoop(xaChkSymsOrExprs(args, null, rem), allowStash);
@@ -2191,7 +2201,7 @@ function xaChkIntSymsLoop(stk, allowStash) {
         } else if (al_truthy(xaChkBadOpHeadOpts(hn, allowStash))) {
           throw new Error(("Forbidden internal compiler op in user code: " + al_str(hd)));
         } else {
-          return xaChkIntSymsLoop(xaChkPushList(tl, rem), allowStash);
+          return xaChkIntSymsLoop(xaChkPushList(xaNtDeclArgs(hn, tl), rem), allowStash);
         }
       } else {
         return xaChkIntSymsLoop(xaChkPushList(e, rem), allowStash);
@@ -3007,7 +3017,10 @@ function xaPureTopSkipP(hn) {
                     al_equal(hn, "__xa_struct_meta") ||
                     (
                       al_equal(hn, "__xa_data_meta") ||
-                      (al_equal(hn, "__xa_type_meta") || al_equal(hn, "__xa_mod_priv_meta"))
+                      (
+                        al_equal(hn, "__xa_type_meta") ||
+                        (al_equal(hn, "__xa_newtype_meta") || al_equal(hn, "__xa_mod_priv_meta"))
+                      )
                     )
                   )
                 )

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; A borrowed newtype re-lends its base to a user &vec parameter through the accessor.
+(newtype Buf (!vec i64))
+(def rd ((v (&vec i64))) -> i64 (vec-ref v 0))
+(def peek ((b &Buf)) -> i64 (rd (buf-val b)))
+(def main () (let ((b (make-buf (vec-make 3 7)))) (peek b)))

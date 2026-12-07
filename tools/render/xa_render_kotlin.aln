@@ -951,13 +951,15 @@
        (xar-kt-render-iife expr env stbl))
       (t
        (let ((std (xar-kt-render-std-builtin hn args n env stbl)))
-         (if (not (null std))
-           std
-           (let ((sa (xar-kt-try-struct-or-adt-call hn args n env stbl)))
-             (if (not (null sa))
-               sa
-               (xar-fmt-delim-packed (cat (xar-kt-env-lookup hn env stbl) "(") ")"
-                 (xar-kt-render-expr-list args env stbl nil) "    " nil 96)))))))))
+         (cond
+           ((not (null std)) std)
+           ((xar-t21a-call-p hn env stbl) (xar-t21a-kt-call hn args env stbl))
+           (t
+            (let ((sa (xar-kt-try-struct-or-adt-call hn args n env stbl)))
+              (if (not (null sa))
+                sa
+                (xar-fmt-delim-packed (cat (xar-kt-env-lookup hn env stbl) "(") ")"
+                  (xar-kt-render-expr-list args env stbl nil) "    " nil 96))))))))))
 
 ;; Render any Alien expression in value position to an idiomatic Kotlin expression string.
 (def xar-kt-render-expr (expr env stbl) -> str

@@ -3957,52 +3957,55 @@ def xan_thread_bad_head_p(hn):
                                                                                             (
                                                                                                 al_equal(hn, "defstruct") or
                                                                                                 (
-                                                                                                    al_equal(hn, "data") or
+                                                                                                    al_equal(hn, "newtype") or
                                                                                                     (
-                                                                                                        al_equal(hn, "module") or
+                                                                                                        al_equal(hn, "data") or
                                                                                                         (
-                                                                                                            al_equal(hn, "import") or
+                                                                                                            al_equal(hn, "module") or
                                                                                                             (
-                                                                                                                al_equal(hn, "export") or
+                                                                                                                al_equal(hn, "import") or
                                                                                                                 (
-                                                                                                                    al_equal(hn, "setq") or
+                                                                                                                    al_equal(hn, "export") or
                                                                                                                     (
-                                                                                                                        al_equal(hn, "defvar") or
+                                                                                                                        al_equal(hn, "setq") or
                                                                                                                         (
-                                                                                                                            al_equal(hn, "while") or
+                                                                                                                            al_equal(hn, "defvar") or
                                                                                                                             (
-                                                                                                                                al_equal(hn, "with-arena") or
+                                                                                                                                al_equal(hn, "while") or
                                                                                                                                 (
-                                                                                                                                    al_equal(hn, "catch-return") or
+                                                                                                                                    al_equal(hn, "with-arena") or
                                                                                                                                     (
-                                                                                                                                        al_equal(hn, "return-val") or
+                                                                                                                                        al_equal(hn, "catch-return") or
                                                                                                                                         (
-                                                                                                                                            al_equal(hn, "values") or
+                                                                                                                                            al_equal(hn, "return-val") or
                                                                                                                                             (
-                                                                                                                                                al_equal(hn, "future") or
+                                                                                                                                                al_equal(hn, "values") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(hn, "map") or
+                                                                                                                                                    al_equal(hn, "future") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(hn, "->>") or
+                                                                                                                                                        al_equal(hn, "map") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(hn, "quasiquote") or
+                                                                                                                                                            al_equal(hn, "->>") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(hn, "unquote") or
+                                                                                                                                                                al_equal(hn, "quasiquote") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(hn, "unquote-splicing") or
+                                                                                                                                                                    al_equal(hn, "unquote") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(hn, "defmacro") or
+                                                                                                                                                                        al_equal(hn, "unquote-splicing") or
                                                                                                                                                                         (
-                                                                                                                                                                            al_equal(hn, "requires") or
+                                                                                                                                                                            al_equal(hn, "defmacro") or
                                                                                                                                                                             (
-                                                                                                                                                                                al_equal(hn, "ensures") or
+                                                                                                                                                                                al_equal(hn, "requires") or
                                                                                                                                                                                 (
-                                                                                                                                                                                    al_equal(hn, "decreases") or
+                                                                                                                                                                                    al_equal(hn, "ensures") or
                                                                                                                                                                                     (
-                                                                                                                                                                                        al_equal(hn, "law") or
+                                                                                                                                                                                        al_equal(hn, "decreases") or
                                                                                                                                                                                         (
-                                                                                                                                                                                            al_equal(hn, "bidi-law") or
-                                                                                                                                                                                            (al_equal(hn, "verify-theorem") or (al_equal(hn, "nil") or al_equal(hn, "t")))
+                                                                                                                                                                                            al_equal(hn, "law") or
+                                                                                                                                                                                            (
+                                                                                                                                                                                                al_equal(hn, "bidi-law") or
+                                                                                                                                                                                                (al_equal(hn, "verify-theorem") or (al_equal(hn, "nil") or al_equal(hn, "t")))
+                                                                                                                                                                                            )
                                                                                                                                                                                         )
                                                                                                                                                                                     )
                                                                                                                                                                                 )

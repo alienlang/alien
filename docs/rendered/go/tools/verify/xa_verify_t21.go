@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 273 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -682,11 +682,13 @@ func xat21LastSlash(s string, i int64, last int64) int64 {
 }
 
 // Fresh empty declaration table:
-// 0 traits, 1 impls (list), 2 structs, 3 datas, 4 aliases, 5 defs, 6 makers, 7 ctors, 8 method->trait.
+// 0 traits, 1 impls (list), 2 structs, 3 datas, 4 aliases, 5 defs, 6 makers, 7 ctors, 8 method->trait,
+// 9 nominal aliases (Wave-T21 newtypes over a scalar, kept as their own type keys).
 func xat21EmptySt() any {
 	return []any{
 		map[any]any{},
 		nil,
+		map[any]any{},
 		map[any]any{},
 		map[any]any{},
 		map[any]any{},
@@ -793,7 +795,13 @@ func xat21CollectB(forms any, st any) any {
 
 // Declaration table of a flattened program.
 func xat21Collect(forms any) any {
-	return xat21CollectB(forms, xat21CollectA(forms, xat21EmptySt()))
+	return xat21CollectNt(forms, map[any]any{})
+}
+
+// Declaration table of a flattened program whose 0-arity aliases named in `nts` are nominal newtypes: they keep
+// their own type key (never expanded to the base) and count as ground, so dispatch matches the compiler's.
+func xat21CollectNt(forms any, nts any) any {
+	return xat21CollectB(forms, xat21CollectA(forms, alPut(xat21EmptySt(), 9, nts)))
 }
 
 // Base of an inline-refined spelling: `(T pred)` and `(T b pred ...)` read as `T`; anything else unchanged.
@@ -843,7 +851,7 @@ func xat21NormTy(ty any, st any, fuel int64) any {
 		return ty
 	} else if alTruthy(xat21NameP(ty)) {
 		a := alMapGetOr(alAt(st, 4), xat21Lc(ty), nil)
-		if ((!(a == nil)) && (alAt(a, 1) == nil)) {
+		if ((!(a == nil)) && (alAt(a, 1) == nil) && (!(alHas(alAt(st, 9), xat21Lc(ty))))) {
 			return xat21NormTy(xat21Unrefine(alAt(a, 2)), st, alWrap((fuel - 1)))
 		} else {
 			return ty
@@ -2282,7 +2290,8 @@ func xat21GroundP(ty any, st any) bool {
 			alEqual(s, "any") ||
 			alTruthy(xat21TypeHeadP(ty)) ||
 			alHas(alAt(st, 2), s) ||
-			alHas(alAt(st, 3), s))
+			alHas(alAt(st, 3), s) ||
+			alHas(alAt(st, 9), s))
 	} else if pairp(ty) {
 		return (alTruthy(xat21GroundP(alHead(ty), st)) && alTruthy(xat21GroundP(alTail(ty), st)))
 	} else {
@@ -3219,10 +3228,15 @@ func xat21GenForms(gens any, datas any, rest any) any {
 // defs (nil: every def is reached). Returns `(cons t forms)` or `(cons nil diagnostic)`; a program with no reached
 // `dyn` is returned unchanged so the Wave-T18 checks keep their messages for unmodelled shapes.
 func xat21DynDesugar(forms any, pre any, reach any) any {
+	return xat21DynDesugarNt(forms, pre, reach, map[any]any{})
+}
+
+// `xat21-dyn-desugar` with the nominal newtype aliases `nts` (lowercased names) kept as distinct packed types.
+func xat21DynDesugarNt(forms any, pre any, reach any, nts any) any {
 	if (!alTruthy(xat21HasDynP([]any{forms}))) {
 		return alCons(true, forms)
 	} else {
-		st := xat21Collect(forms)
+		st := xat21CollectNt(forms, nts)
 		w1 := xat21WalkAll(forms, st, reach, map[any]any{}, []any{nil, nil}, nil, nil, nil)
 		if (alAt(w1, 3) == nil) {
 			return alCons(true, forms)
@@ -3247,7 +3261,7 @@ func xat21DynDesugar(forms any, pre any, reach any) any {
 					body := xat21FinishForms(alAt(w2, 0), alAt(w2, 2), st, alAt(tab, 0), alAt(tab, 2), nil)
 					gf := xat21GenForms(alAt(tab, 1), nil, nil)
 					out := xat21App(alHead(gf), xat21App(body, xat21RwDynList(alTail(gf), st, alAt(tab, 0), nil)))
-					idx := xat21CgIndex(out, xat21Collect(out), map[any]any{}, map[any]any{})
+					idx := xat21CgIndex(out, xat21CollectNt(out, nts), map[any]any{}, map[any]any{})
 					return xat21LetOk((_d8(xat21ChkD8(mapKeys(alHead(idx)), idx)))(), alCons(true, out))
 				}(),
 			)
@@ -3255,9 +3269,10 @@ func xat21DynDesugar(forms any, pre any, reach any) any {
 	}
 }
 
-// `alien-verify` entry (Section 5.1): closed-world dyn elimination before the Wave-T18 pass.
-func xanT21DynDesugar(forms any, pre any, reach any) any {
-	return xat21DynDesugar(forms, pre, reach)
+// `alien-verify` entry (Section 5.1): closed-world dyn elimination before the Wave-T18 pass; `nts` names the Wave-T21
+// newtypes over a scalar, which `alien-verify` models as 0-arity aliases but packs as their own nominal types.
+func xanT21DynDesugar(forms any, pre any, reach any, nts any) any {
+	return xat21DynDesugarNt(forms, pre, reach, nts)
 }
 
 // R1: an inline refinement type in a position that is not modelled.

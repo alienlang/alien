@@ -1157,7 +1157,7 @@ xa_tr_add_fields(Owner, Fields, Tvs, Ctx) ->
                 end
             end,
             Fty = case ((is_list(Fl) andalso Fl =/= []) andalso al_pairp(al_cdr(Fl))) of
-                true -> xa_tr_exp_ty(al_nth(1, Fl), Tvs, Ctx);
+                true -> xa_tr_exp_ty(xa_nt_strip_marker(al_nth(1, Fl)), Tvs, Ctx);
                 false -> nil
             end,
             Ctx1 = case (Fname =:= nil orelse Fname =:= []) of

@@ -2464,6 +2464,7 @@ func xarGoRenderBuiltinExpr(expr any, env any, stbl any) any {
 			alEqual(hn, "setq") ||
 			alEqual(hn, "while"))(xarGoRenderIife(expr, env, stbl)),
 		(xarAdtCtorHeadP(hn, env, stbl))(xarGoRenderAdtLit(hn, args, env, stbl)),
+		(xarT21aCallP(hn, env, stbl))(xarT21aGoCall(hn, args, env, stbl)),
 		t(xarGoRenderUserCall(hn, args, env, stbl)),
 	)
 }

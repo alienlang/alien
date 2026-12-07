@@ -2426,27 +2426,31 @@ func xalRunMissBuild(userPaths any, fstats any, srcMap any, mkey any, planPath a
 	rtJob := func() any { if (!alTruthy(rtHit)) { return []any{alSym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000, secret} }; return nil }()
 	rtPid := func() any { if (alTruthy(rtJob) && (nw > 1)) { return spawn(xalRtCompileWorker, []any{self(), rtJob}) }; return nil }()
 	rtSeqJob := func() any { if (alTruthy(rtJob) && (nw <= 1)) { return rtJob }; return nil }()
-	pres := xalIncrPipeline(
-		userPaths,
-		fstats,
-		srcMap,
-		rtX2,
-		rtHit,
-		rtRaw,
-		rtSeqJob,
-		manifestPath,
-		outElf,
-		compilerBin,
-		compKey,
-		compilerLabel,
-		secret,
-		target,
-		isA64,
-		cacheDir,
-		nw,
-		bssSize,
-		tScan0,
-		tcMode,
+	pres := xalT21aRunPipe(
+		func() any {
+			return xalIncrPipeline(
+				userPaths,
+				fstats,
+				srcMap,
+				rtX2,
+				rtHit,
+				rtRaw,
+				rtSeqJob,
+				manifestPath,
+				outElf,
+				compilerBin,
+				compKey,
+				compilerLabel,
+				secret,
+				target,
+				isA64,
+				cacheDir,
+				nw,
+				bssSize,
+				tScan0,
+				tcMode,
+			)
+		},
 	)
 	rtErr := xalJoinRtActor(rtPid)
 	pipeErr := alAt(pres, 4)

@@ -2234,6 +2234,7 @@ def xar_scan_decl_cases_loop(src: str, idx: int, n: int, depth: int, kind: int, 
                 nk = (2 if al_equal(low, "data") else (3 if (al_equal(low, "struct") or
                     al_equal(low, "defstruct") or
                     al_equal(low, "type") or
+                    al_equal(low, "newtype") or
                     al_equal(low, "trait")) else (10 if (al_num_eq(depth, 1) and al_equal(low, "module")) else 0)))
                 if al_num_eq(nk, 0):
                     return xar_scan_decl_cases_loop(src, xar_fast_skip_sexpr(src, end, n, 1), n, (1 if al_truthy(inmod) else 0), (11 if al_truthy(inmod) else 0), inmod, None, cases)
@@ -2987,6 +2988,8 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
                 st1 = (st0 if (tps is None) else map_put(st0, ("__type_tparams_" + key), tps))
                 st2 = xar_mod_put_def(st1, mod_pfx, tlow)
                 return xar_prescan_type_hdrs_loop(rem, st2, cases, mod_pfx)
+            elif al_truthy(xar_t21a_newtype_form_p(f)):
+                return xar_prescan_type_hdrs_loop(rem, xar_t21a_prescan_newtype(f, stbl, cases, mod_pfx), cases, mod_pfx)
             elif (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) and
                 pairp(tail(f)) and
                 al_truthy(xar_core_m_type_hdr_p(head(tail(f))))):
@@ -3556,5 +3559,18 @@ def xar_render_banner(stats, lang):
         if (al_equal(lang, "py") and (not (stbl is None)) and ("__has_trait_decl" in stbl))
         else ""
     )
-    return (head_2 + eff_line + int_line + py_dc + py_gen + py_ann + py_lit + py_tr)
+    py_nt = (
+        ((
+            ""
+            if ((st > 0) or
+                al_truthy(has_gen) or
+                (al_len(py_ann) > 0) or
+                (al_len(py_lit) > 0) or
+                (al_len(py_tr) > 0))
+            else "from __future__ import annotations\n"
+        ) + "from typing import Any, NewType\n")
+        if (al_equal(lang, "py") and (not (stbl is None)) and ("__has_newtype" in stbl))
+        else ""
+    )
+    return (head_2 + eff_line + int_line + py_dc + py_gen + py_ann + py_lit + py_tr + py_nt)
 

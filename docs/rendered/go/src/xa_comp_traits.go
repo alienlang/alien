@@ -1312,7 +1312,7 @@ func xaTrAddFields(owner any, fields any, tvs any, ctx any) any {
 				return nil
 			}
 		}()
-		fty := func() any { if (pairp(fl) && pairp(alTail(fl))) { return xaTrExpTy(nth(1, fl), tvs, ctx) }; return nil }()
+		fty := func() any { if (pairp(fl) && pairp(alTail(fl))) { return xaTrExpTy(xaNtStripMarker(nth(1, fl)), tvs, ctx) }; return nil }()
 		ctx1 := func() any { if (fname == nil) { return ctx }; return xaAvlPut(alCat("acc:", alCat(owner, alCat("-", fname))), fty, ctx) }()
 		return xaTrAddFields(owner, alTail(fields), tvs, ctx1)
 	}
