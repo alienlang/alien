@@ -323,6 +323,32 @@
                 ((res/Ok s3)
                  (assert-true (fx= (st/db-snap-count s3 1) 3) "non-empty unique bulk-put count != 3")))))))))))
 
+;; Loop helper calling wal-writer-open with a negative offset rem times to prove immediate fencing and zero mmap leaks.
+(def- neg-off-open-loop ((fd i64) (rem i64)) -> i64 (!fs !fs-ro)
+  (if (fx<= rem 0)
+    0
+    (let* ((w (wal/wal-writer-open fd -10 (wal/WalSyncBuffered) 32768))
+           (_a1 (assert-true (wal/wal-writer-fenced-p w) "wal-writer-open negative file-off must be fenced"))
+           (_a2 (match (wal/wal-writer-append w "frame" nil)
+                  ((res/Ok _) (error "negative file-off writer accepted append"))
+                  ((res/Err _) 0))))
+      (neg-off-open-loop fd (fx- rem 1)))))
+
+;; Test 7: wal-writer-open rejects negative file-off fail-closed with zero mmap-slot leaks across 300 calls.
+(def- test-writer-open-neg-offset () -> i64 (!fs !fs-ro !exec)
+  (let* ((dir (mk-tmp-dir "neg_off"))
+         (path (cat dir "/wal.1.adbw"))
+         (_w (write-file path "012345678901234567890123456789012345"))
+         (fd (fd-open path 2 420))
+         (_a0 (assert-true (fx>= fd 0) "failed to open temp WAL file"))
+         (_lp (neg-off-open-loop fd 300))
+         (good (wal/wal-writer-open fd 36 (wal/WalSyncBuffered) 32768))
+         (_a3 (assert-true (not (wal/wal-writer-fenced-p good))
+                           "valid wal-writer-open failed after 300 negative-offset calls (mmap leak)"))
+         (_cl (wal/wal-writer-close good))
+         (_rm (rm-tmp-dir dir)))
+    0))
+
 ;; Run all Wave 11-3 WAL durability, fencing, locking, reopen, and bulk-put tests.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_t1 (test-immediate-modes (wal/WalSyncAlways) "sync_always" 100))
@@ -331,6 +357,7 @@
          (_t4 (test-flush-checkpoint-close))
          (_t5 (test-checkpoint-failure-fencing))
          (_t6 (test-lock-and-reopen))
-         (_t7 (test-bulk-put-dup-consistency)))
-    (print "[PASS] w11_wal_buf_test: sync=true, unbuffered, 32KiB buffered, checkpoint-fail fencing, LOCK+reopen, bulk-put dup consistency")
+         (_t7 (test-bulk-put-dup-consistency))
+         (_t8 (test-writer-open-neg-offset)))
+    (print "[PASS] w11_wal_buf_test: sync=true, unbuffered, 32KiB buffered, checkpoint-fail fencing, LOCK+reopen, bulk-put dup consistency, neg-offset fail-closed")
     0))

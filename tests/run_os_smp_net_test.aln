@@ -209,16 +209,125 @@
                          (s/join-nonempty (firsts rej) ","))
                     (cat "unexpected rejection: " (cdr (car bad))))))))))
 
+;; Repeats `line` `n` times concatenated into a serial command script.
+(def- rep-cmd ((line str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-cmd line (fx- n 1) (cat acc line))))
+
+;; Back-to-back 4-vCPU shoot + sched stress: catches sched_fault release-acquire races and stale wait_stopped flags.
+(def- check-smp-races ((work str) (kind str)) -> sym (!fs-ro !exec !io)
+  (let* ((script (cat (rep-cmd "shoot 1\n" 24 "") (rep-cmd "sched 1 2 50\n" 12 "") "halt\n"))
+         (r (vmm work kind 4 nil script))
+         (out (at r 1))
+         (sh (lines-with out "shoot result=ok"))
+         (sc (lines-with out "sched result="))
+         (z (lines-with out "ticks=0"))
+         (ok (and (fx= (at r 0) 0) (fx= (length sh) 24) (fx= (length sc) 12) (null z))))
+    (report ok (cat kind " SMP fault/stop race regression cpus=4")
+            (if ok "24x shoot 1 + 12x sched 1, zero ticks=0"
+              (cat "rc=" (str (at r 0)) " shoot=" (str (length sh)) " sched=" (str (length sc))
+                   " zero_ticks=" (str (length z)) " " (at r 2))))))
+
+;; Inline C probe checking net_poll budget<=0 and strict HTTP/1.[01] parsing on both Alien-S and C leaves.
+(def- leaf-regress-c () -> str
+  (cat
+    "#include <fcntl.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+    "#include <string.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
+    "#include \"smp_net.h\"\n#include \"wire_frames.h\"\n"
+    "typedef int64_t i64;\n"
+    "typedef i64 (*poll_fn)(void *, i64, void *, i64, i64);\n"
+    "extern i64 net_poll(void *, i64, void *, i64, i64);\n"
+    "extern i64 obj_init(void *, i64, i64, i64, i64);\n"
+    "extern i64 cap_mint(void *, i64, const void *, i64, i64, i64);\n"
+    "static void p64(uint8_t *m, uint64_t o, uint64_t v){memcpy(m+o,&v,8);}\n"
+    "static void p32(uint8_t *m, uint64_t o, uint32_t v){memcpy(m+o,&v,4);}\n"
+    "static void p16(uint8_t *m, uint64_t o, uint16_t v){memcpy(m+o,&v,2);}\n"
+    "static uint64_t g64(const uint8_t *m, uint64_t o){uint64_t v;memcpy(&v,m+o,8);return v;}\n"
+    "static uint32_t g32(const uint8_t *m, uint64_t o){uint32_t v;memcpy(&v,m+o,4);return v;}\n"
+    "static void init_n(uint8_t *n, uint8_t *m){\n"
+    "  static const uint8_t ip[4]={GUEST_IP_BYTES}, mac[6]={GUEST_MAC_BYTES};\n"
+    "  static const uint16_t pts[3]={7,80,9000};\n"
+    "  memset(n,0,NET_LEN); memset(m,0,4096);\n"
+    "  uint64_t b=(uint64_t)(uintptr_t)n; p64(n,H_BASE,b);\n"
+    "  memcpy(n+H_IP,ip,4); memcpy(n+H_MAC,mac,6);\n"
+    "  for(int i=0;i<NET_Q;++i){\n"
+    "    p64(n,NET_RXD+16*i,b+NET_RXB+(uint64_t)i*NET_BUF); p32(n,NET_RXD+16*i+8,NET_BUF);\n"
+    "    p16(n,NET_RXD+16*i+12,2); p64(n,NET_TXD+16*i,b+NET_TXB+(uint64_t)i*NET_BUF);\n"
+    "    p16(n,NET_RXA+4+2*i,(uint16_t)i);\n"
+    "  }\n"
+    "  p64(n,H_RXAV,NET_Q); p32(n,NET_RXA,1|(NET_Q<<16)); p32(n,NET_TXA,1);\n"
+    "  p16(n,NET_RXU,1); p16(n,NET_TXU,1);\n"
+    "  for(int i=0;i<3;++i){\n"
+    "    p16(n,NET_PT+16*i,pts[i]); p16(n,NET_PT+16*i+2,(uint16_t)i); p32(n,NET_PT+16*i+4,(uint32_t)(i+1));\n"
+    "    obj_init(n+NET_OBJS,128,i,i+1,3);\n"
+    "    cap_mint(n+NET_CAPS,256,n+NET_OBJS,128,i|((i64)i<<32),3);\n"
+    "  }\n"
+    "}\n"
+    "static void push_f(uint8_t *n, uint16_t *u, const uint8_t *f, size_t l){\n"
+    "  uint16_t id=*u%NET_Q; uint8_t *b=n+NET_RXB+(uint64_t)id*NET_BUF;\n"
+    "  memset(b,0,12); b[10]=1; memcpy(b+12,f,l);\n"
+    "  p32(n,NET_RXU+4+8u*id,id); p32(n,NET_RXU+8+8u*id,(uint32_t)(12+l));\n"
+    "  ++(*u); p16(n,NET_RXU+2,*u);\n"
+    "}\n"
+    "static int run_one(poll_fn fn){\n"
+    "  uint8_t *n=aligned_alloc(4096,NET_LEN), *m=aligned_alloc(4096,4096), f[2048];\n"
+    "  if(!n||!m) return 1;\n"
+    "  init_n(n,m); uint16_t u=0;\n"
+    "  size_t l=w_udp_frame(f,40000,7,\"hi\",2,0); push_f(n,&u,f,l);\n"
+    "  if(fn(m,512,n,NET_LEN,-1)!=0 || g64(n,H_RXLAST)!=0) return 2;\n"
+    "  if(fn(m,512,n,NET_LEN,0)!=0 || g64(n,H_RXLAST)!=0) return 3;\n"
+    "  if(fn(m,512,n,NET_LEN,32)!=1 || g64(n,H_RXLAST)!=1) return 4;\n"
+    "  const char *bads[2]={\"GET /a HTTP/1.\", \"GET /a HTTP/1.9\"};\n"
+    "  for(int k=0;k<2;++k){\n"
+    "    init_n(n,m); u=0;\n"
+    "    l=w_udp_frame(f,40000,80,bads[k],strlen(bads[k]),0); push_f(n,&u,f,l);\n"
+    "    if(fn(m,512,n,NET_LEN,32)!=1) return 5+k;\n"
+    "    uint32_t dl=g32(n,NET_TXD+8);\n"
+    "    if(dl<54+12 || memcmp(n+NET_TXB+54,\"HTTP/1.0 400\",12)!=0) return 7+k;\n"
+    "  }\n"
+    "  free(n); free(m); return 0;\n"
+    "}\n"
+    "int main(int argc, char **argv){\n"
+    "  if(argc!=3) return 2;\n"
+    "  FILE *wf=fopen(argv[2],\"rb\"); if(!wf) return 3;\n"
+    "  fseek(wf,0,SEEK_END); size_t wn=(size_t)ftell(wf); fseek(wf,0,SEEK_SET);\n"
+    "  char *w=calloc(1,wn+1); if(!w||fread(w,1,wn,wf)!=wn) return 4; fclose(wf);\n"
+    "  const char *inc=strstr(w,\".incbin \\\"\"); if(!inc) return 5;\n"
+    "  unsigned long off=strtoul(strstr(inc,\"\\\",\")+2,NULL,10);\n"
+    "  const char *p=strstr(w,\".set net_poll, smp_net_leaves+\"); if(!p) return 6;\n"
+    "  unsigned long po=strtoul(p+strlen(\".set net_poll, smp_net_leaves+\"),NULL,10);\n"
+    "  int fd=open(argv[1],O_RDONLY); struct stat st; if(fd<0||fstat(fd,&st)) return 7;\n"
+    "  uint8_t *mm=mmap(NULL,(size_t)st.st_size,PROT_READ|PROT_EXEC,MAP_PRIVATE,fd,0);\n"
+    "  close(fd); if(mm==MAP_FAILED) return 8;\n"
+    "  int rc1=run_one((poll_fn)(mm+off+po)); int rc2=run_one(net_poll);\n"
+    "  if(rc1||rc2){fprintf(stderr,\"aos=%d c=%d\\n\",rc1,rc2); return 1;}\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Direct leaf regression probe for net_poll budget<=0 and strict HTTP/1.[01] checks on Alien-S and C twins.
+(def- check-leaf-regress ((work str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((src (cat work "/leaf_regress.c"))
+         (bin (cat work "/leaf_regress"))
+         (_ (write-file src (leaf-regress-c)))
+         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-I" "examples/alien_os/smp_net_x64"
+                                src (cat work "/net_c.o") "-o" bin) ""))
+         (run (if (fx= (at cc 0) 0)
+                (sh/exec-cmd (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) "")
+                cc)))
+    (report (fx= (at run 0) 0) "leaf net_poll budget<=0 & HTTP/1.[01] parity (Alien-S + C)"
+            (if (fx= (at run 0) 0) "ok" (cat (at run 1) (at run 2))))))
+
 ;; Boot, scheduler and shootdown checks of one guest build.
 (def- guest-checks ((work str) (kind str)) -> (list sym) (!fs-ro !exec !io)
   (let* ((b1 (check-boot work kind 1)) (b2 (check-boot work kind 2)) (b4 (check-boot work kind 4))
          (s1 (check-sched work kind 1)) (s2 (check-sched work kind 2)) (s4 (check-sched work kind 4))
-         (t2 (check-shoot work kind 2)) (t4 (check-shoot work kind 4)))
-    (list b1 b2 b4 s1 s2 s4 t2 t4)))
+         (t2 (check-shoot work kind 2)) (t4 (check-shoot work kind 4))
+         (sr (check-smp-races work kind)))
+    (list b1 b2 b4 s1 s2 s4 t2 t4 sr)))
 
 ;; Runs every check on an already built work directory; returns the statuses.
 (def- run-all ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
   (let* ((v (check-verify work))
+         (lr (check-leaf-regress work))
          (ga (guest-checks work "aos"))
          (gc (guest-checks work "c"))
          (an (check-net work "aos" "notify"))
@@ -229,7 +338,7 @@
          (same (report (and (not (null d0)) (equal (cdr ap) d0) (equal (cdr cn) d0) (equal (cdr cp) d0))
                        "identical wire reply digests (Alien-S vs C -O3, notify vs poll)" (s/join-nonempty d0 ",")))
          (tr (check-trap work)))
-    (append v ga gc (list (car an) (car ap) (car cn) (car cp) same tr))))
+    (append v (list lr) ga gc (list (car an) (car ap) (car cn) (car cp) same tr))))
 
 ;; Preflight, build into WORKDIR (or a fresh temporary directory), run, summarize; exit 0 only without failures.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)

@@ -381,8 +381,10 @@
           (while (and (< e end) (!= (at net e) 32) (!= (at net e) 13) (!= (at net e) 10))
             (set! e (+ e 1)))
           (let ((plen i64 (- e (+ p 4))))
-            (if (or (> plen 1024) (> (+ e 8) end) (!= (load-u64 net e) (str-word " HTTP/1.")))
+            (if (or (> plen 1024) (> (+ e 9) end) (!= (load-u64 net e) (str-word " HTTP/1.")))
               (return (call-leaf http_bad net out)))
+            (let ((mv i64 (at net (+ e 8))))
+              (if (and (!= mv 48) (!= mv 49)) (return (call-leaf http_bad net out))))
             (put-str! net out "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ")
             (let* ((h i64 (+ out (str-len "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ")))
                    (d i64 (+ h (call-leaf put_dec net h (+ plen 1)))))
@@ -567,6 +569,7 @@
     ;; then a full fence before reading the device's notification suppression flags. Returns the frame count.
     (def net_poll ((mmio (slice u8 mut)) (net (slice u8 mut)) (budget i64)) -> i64
       (if (< (len net) K-NETLEN) (return (at net -1)))
+      (if (<= budget 0) (return 0))
       (let* ((last i64 (load-u64 net K-H-RXLAST))
              (n i64 (bit-and (- (shr (mmio-load-u32 net K-RXU) 16) last) 65535)))
         (if (= n 0) (return 0))
@@ -680,12 +683,13 @@
              (cur i64 (load-u64 st pc)))
         (if (< cur 0) (return -3))
         (let ((d i64 (shl (bit-and cur K-NDM) 8)))
-          (put-u32! st d 3)
           (put-u32! st (+ d 48) (bit-and vec 255))
           (put-u32! st (+ d 52) cpu)
           (put-u64! st (+ d 56) (load-u64 st (+ pc 40)))
           (put-u64! st (+ d 64) (load-u64 frame 136))
           (put-u64! st (+ d 72) (load-u64 frame 128))
+          (fence-rel)
+          (put-u32! st d 3)
           (return (call-leaf sched_enter st frame cpu -1)))))))
 
 ;; xAPIC timer, EOI and IPIs, and the cross-vCPU TLB shootdown protocol.

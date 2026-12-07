@@ -390,7 +390,9 @@ static i64 http_reply(NET, i64 p, i64 pl, i64 out) {
     i64 e = p + 4;
     while (e < end && ld8(net, nl, e) != ' ' && ld8(net, nl, e) != '\r' && ld8(net, nl, e) != '\n') ++e;
     i64 plen = e - (p + 4);
-    if (plen > 1024 || e + 8 > end || ld64(net, nl, e) != 0x2e312f5054544820ull) return http_bad(net, nl, out);
+    if (plen > 1024 || e + 9 > end || ld64(net, nl, e) != 0x2e312f5054544820ull) return http_bad(net, nl, out);
+    u64 mv = ld8(net, nl, e + 8);
+    if (mv != '0' && mv != '1') return http_bad(net, nl, out);
     put_str(net, nl, out, http_ok_s, sizeof http_ok_s - 1);
     i64 h = out + (i64)sizeof http_ok_s - 1;
     i64 d = h + put_dec(net, nl, h, plen + 1);
@@ -557,6 +559,7 @@ static i64 net_one(NET, i64 id, i64 ln, i64 txav) {
 }
 i64 net_poll(u8 *m, i64 mn, NET, i64 budget) {
     NETLEN_OK();
+    if (budget <= 0) return 0;
     i64 last = (i64)ld64(net, nl, H_RXLAST);
     i64 n = (i64)(((mld32(net, nl, NET_RXU) >> 16) - (u64)last) & 0xffff);
     if (n == 0) return 0;
@@ -652,12 +655,13 @@ i64 sched_fault(u8 *st, i64 sn, u8 *f, i64 fn, i64 cpu, i64 vec) {
     i64 pc = ST_CPU(cpu), cur = (i64)ld64(st, sn, pc + P_CUR);
     if (cur < 0) return -3;
     i64 d = (cur & (ST_ND - 1)) << 8;
-    st32(st, sn, d, DS_FAULTED);
     st32(st, sn, d + D_FVEC, (u64)vec & 255);
     st32(st, sn, d + D_FCPU, (u64)cpu);
     st64(st, sn, d + D_FCR2, ld64(st, sn, pc + P_CR2));
     st64(st, sn, d + D_FRIP, ld64(f, fn, 136));
     st64(st, sn, d + D_FERR, ld64(f, fn, 128));
+    fence_rel();
+    st32(st, sn, d, DS_FAULTED);
     return sched_enter(st, sn, f, fn, cpu, -1);
 }
 

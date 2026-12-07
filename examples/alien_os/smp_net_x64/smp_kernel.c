@@ -391,8 +391,8 @@ static void switch_cr3(struct percpu *p, u64 cr3) {
 static void stop_timer_if_idle(struct percpu *p, i64 next) {
     if (next == -1 && g64(st, ST_STOP) != 0 && p->timer_on) {
         lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
-        p->timer_on = 0;
-        p->stopped = 1;
+        __atomic_store_n(&p->timer_on, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->stopped, 1, __ATOMIC_RELEASE);
     }
 }
 static void timer_tick(u64 *f, int eoi) {
@@ -467,8 +467,8 @@ void trap_dispatch(u64 *f) {
     else kernel_trap(f);
 }
 static void start_timer(struct percpu *p, u64 count) {
-    p->stopped = 0;
-    p->timer_on = 1;
+    __atomic_store_n(&p->stopped, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->timer_on, 1, __ATOMIC_RELEASE);
     lapic_timer(LAPIC, LAPIC_LEN, LVT_PERIODIC | VEC_TIMER, (i64)count);
 }
 /* Idle loop of every AP: wakes on IPIs, starts its own LAPIC timer when the BSP posts a new command. */
@@ -477,8 +477,8 @@ static _Noreturn void ap_idle(struct percpu *p) {
         __asm__ volatile("sti; hlt; cli" ::: "memory");
         u64 cmd = __atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE); /* pairs with start_aps' release store */
         if (cmd != p->seen_cmd) {
-            p->seen_cmd = cmd;
             if ((cmd & 1) && (sched_count >> 32 & (1ull << p->cpu))) start_timer(p, sched_count & 0xffffffffu);
+            __atomic_store_n(&p->seen_cmd, cmd, __ATOMIC_RELEASE);
         }
     }
 }
@@ -531,6 +531,8 @@ static void st_reset(void) {
 }
 /* Posts a timer start to the APs in `mask` (each programs its own LAPIC) and kicks them out of HLT. */
 static void start_aps(u32 mask, u64 count) {
+    for (unsigned c = 1; c < ncpu; ++c)
+        if (mask & (1u << c)) __atomic_store_n(&percpu[c].stopped, 0, __ATOMIC_RELAXED);
     sched_count = ((u64)mask << 32) | count;
     __atomic_store_n(&sched_cmd, (sched_cmd | 1) + 2, __ATOMIC_RELEASE);
     for (unsigned c = 1; c < ncpu; ++c)
@@ -540,7 +542,9 @@ static int wait_stopped(u32 mask, u64 ms) {
     u64 t0 = rdtsc();
     for (unsigned c = 0; c < ncpu; ++c) {
         if (!(mask & (1u << c))) continue;
-        while (!percpu[c].stopped || percpu[c].timer_on) {
+        while (!__atomic_load_n(&percpu[c].stopped, __ATOMIC_ACQUIRE) ||
+               __atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE) ||
+               (c && __atomic_load_n(&percpu[c].seen_cmd, __ATOMIC_ACQUIRE) != sched_cmd)) {
             if (c) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
             delay_us(50);
             if (rdtsc() - t0 > ms * tsc_khz) return 0;
@@ -655,7 +659,7 @@ static int wait_until(volatile const u64 *word, u64 at_least, u64 ms) {
 }
 static int wait_faulted(unsigned d, u64 ms) {
     u64 t0 = rdtsc();
-    while (*(volatile u32 *)(st + ST_DOM(d) + D_STATE) != DS_FAULTED)
+    while (__atomic_load_n((const volatile u32 *)(st + ST_DOM(d) + D_STATE), __ATOMIC_ACQUIRE) != DS_FAULTED)
         if (rdtsc() - t0 > ms * tsc_khz) return 0;
     return 1;
 }

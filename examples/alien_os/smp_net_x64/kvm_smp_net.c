@@ -183,9 +183,10 @@ static void write_start_info(int cpus) {
 
 /* ---- COM1 ---- */
 static void com1_out(uint8_t ch) {
-    if (!com1.quiet) fputc(ch, stdout);
+    if (com1.interactive && !com1.quiet) fputc(ch, stdout);
     if (ch == '\n') {
         com1.line[com1.line_len] = 0;
+        if (!com1.interactive && !com1.quiet) fprintf(stdout, "%s\n", com1.line);
         wire_on_line(&wire, com1.line);
         if (!strncmp(com1.line, "kernel panic", 12)) fflush(stdout);
         com1.line_len = 0;
@@ -586,6 +587,11 @@ int main(int argc, char **argv) {
         if (now_ns() - t0 > (uint64_t)opt.timeout * 1000000000ull) vm_finish(1, "timeout");
     }
     for (int i = 0; i < vm.ncpu; ++i) pthread_join(vm.thread[i], NULL);
+    if (!com1.interactive && !com1.quiet && com1.line_len > 0) {
+        com1.line[com1.line_len] = 0;
+        fprintf(stdout, "%s\n", com1.line);
+        com1.line_len = 0;
+    }
     pthread_mutex_lock(&wire.lock);
     wire.quit = 1;
     pthread_cond_broadcast(&wire.cond);

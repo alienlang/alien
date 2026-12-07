@@ -1508,7 +1508,7 @@
   ;; Open a WalWriter over an already-opened positional WAL fd (O_RDWR, no O_APPEND) with a shared lifecycle token.
   (def wal-writer-open ((fd i64) (file-off i64) (sync-mode WalSyncMode) (buf-cap i64)) -> WalWriter (!fs-ro)
     (let* ((cap (cond ((fx<= buf-cap 0) (WAL-BUF-CAP)) ((fx> buf-cap 1048576) 1048576) (t buf-cap)))
-           (tok (if (fx>= fd 0) (fd-mmap-ro fd 1 0) -1)))
+           (tok (if (and (fx>= fd 0) (fx>= file-off 0)) (fd-mmap-ro fd 1 0) -1)))
       (if (fx<= tok 0)
         (make-walwriter -1 file-off nil 0 cap sync-mode t (dbt/crc32c-make-table) -1 -1)
         (make-walwriter fd file-off nil 0 cap sync-mode nil (dbt/crc32c-make-table) 0 tok))))
