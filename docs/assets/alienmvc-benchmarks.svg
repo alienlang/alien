@@ -1,19 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 870" width="920" height="870" role="img" aria-labelledby="title desc">
-  <title id="title">AlienMVC benchmark results and matched App LOC</title>
-  <desc id="desc">Matched Multi-User Board MVC benchmark comparing AlienMVC, Raw AlienWeb, Go, Bun, Node.js, and Python across M1-M4 workloads, matched App LOC, and Peak RSS across all workloads.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 1944" width="640" height="1944" role="img" aria-labelledby="title desc">
+  <title id="title">AlienMVC Phase 5 benchmark results and matched App LOC</title>
+  <desc id="desc">Mobile-friendly Multi-User Board MVC benchmark comparing AlienMVC, Raw AlienWeb, Go, Bun, Node.js, and Python across M1-M4 workloads, matched App LOC, Peak RSS, and HTML microbenchmark.</desc>
   <style>
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1f2328; }
     .frame { fill: #fff; stroke: #d0d7de; }
     .card { fill: #f6f8fa; stroke: #d0d7de; }
     .track { fill: #eaeef2; }
     .rule { stroke: #d0d7de; }
-    .whisker { stroke: #1f2328; stroke-width: 1.2; opacity: 0.75; }
-    .title { font-size: 22px; font-weight: 700; }
-    .section { font-size: 14px; font-weight: 700; }
-    .endpoint { font-size: 12.5px; font-weight: 700; }
-    .label, .num, .muted { font-size: 10.5px; }
+    .pill-bg { fill: #e6f4f1; stroke: #99d6cc; }
+    .pill { font-size: 11px; font-weight: 700; fill: #0f766e; }
+    .whisker { stroke: #1f2328; stroke-width: 1.5; opacity: 0.78; }
+    .title { font-size: 21px; font-weight: 700; }
+    .section { font-size: 16px; font-weight: 700; }
+    .endpoint { font-size: 16px; font-weight: 700; }
+    .label, .num, .sub, .foot { font-size: 12px; }
     .num { font-variant-numeric: tabular-nums; }
-    .muted { fill: #57606a; }
+    .sub, .foot { fill: #57606a; }
     .num.lead { font-weight: 700; }
     .mvc { fill: #0f766e; }
     .raw { fill: #0d9488; }
@@ -27,8 +29,10 @@
       .card { fill: #161b22; stroke: #30363d; }
       .track { fill: #21262d; }
       .rule { stroke: #30363d; }
+      .pill-bg { fill: #122b29; stroke: #1f5c55; }
+      .pill { fill: #5eead4; }
       .whisker { stroke: #e6edf3; opacity: 0.85; }
-      .muted { fill: #a1abb6; }
+      .sub, .foot { fill: #a1abb6; }
       .mvc { fill: #5eead4; }
       .raw { fill: #2dd4bf; }
       .go { fill: #38bdf8; }
@@ -37,280 +41,321 @@
       .python { fill: #fbbf24; }
     }
   </style>
-  <rect x="0.5" y="0.5" width="919" height="869" rx="10" class="frame"/>
-  <text x="22" y="36" class="title">AlienMVC benchmark results (HTTP/1.1 keep-alive, pinned RUNS=5)</text>
-  <text x="22" y="54" class="muted">4 workers · 32 clients · Median of 5 runs (bars = median, whiskers = min-max) · 64 warmup/client · &gt;= 2000 ms/sample</text>
-  <line x1="22" y1="66" x2="898" y2="66" class="rule"/>
-  <text x="22" y="88" class="section">M1-M4 Throughput (median [min-max] req/s · higher is better)</text>
-  <rect x="22" y="98" width="10" height="10" rx="2" class="mvc"/>
-  <text x="37" y="107" class="label">AlienMVC</text>
-  <rect x="108" y="98" width="10" height="10" rx="2" class="raw"/>
-  <text x="123" y="107" class="label">Raw AlienWeb</text>
-  <rect x="218" y="98" width="10" height="10" rx="2" class="go"/>
-  <text x="233" y="107" class="label">Go 1.27</text>
-  <rect x="294" y="98" width="10" height="10" rx="2" class="bun"/>
-  <text x="309" y="107" class="label">Bun 1.3</text>
-  <rect x="369" y="98" width="10" height="10" rx="2" class="node"/>
-  <text x="384" y="107" class="label">Node.js v24</text>
-  <rect x="466" y="98" width="10" height="10" rx="2" class="python"/>
-  <text x="481" y="107" class="label">Python 3.9</text>
-  <text x="898" y="107" class="muted" text-anchor="end">Per-panel linear scale · bold = highest median</text>
-  <rect x="22" y="118" width="430" height="178" rx="8" class="card"/>
-  <text x="36" y="139" class="endpoint">M1: SSR Index (GET /)</text>
-  <text x="438" y="139" class="muted" text-anchor="end">0-30k req/s</text>
-  <text x="36" y="155" class="muted">AEAD cookie + CSRF + 50 posts + 100 comments (~20 KB HTML)</text>
-  <text x="36" y="179" class="label">AlienMVC</text>
-  <rect x="120" y="172" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="172" width="21.68" height="8" rx="2" class="mvc"/>
-  <line x1="135.31" y1="176" x2="146.07" y2="176" class="whisker"/>
-  <line x1="135.31" y1="173" x2="135.31" y2="179" class="whisker"/>
-  <line x1="146.07" y1="173" x2="146.07" y2="179" class="whisker"/>
-  <text x="438" y="179" class="num" text-anchor="end">3,497 [2.5k-4.2k]</text>
-  <text x="36" y="198" class="label">Raw AlienWeb</text>
-  <rect x="120" y="191" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="191" width="7.80" height="8" rx="2" class="raw"/>
-  <line x1="126.49" y1="195" x2="134.78" y2="195" class="whisker"/>
-  <line x1="126.49" y1="192" x2="126.49" y2="198" class="whisker"/>
-  <line x1="134.78" y1="192" x2="134.78" y2="198" class="whisker"/>
-  <text x="438" y="198" class="num" text-anchor="end">1,258 [1.0k-2.4k]</text>
-  <text x="36" y="217" class="label">Go 1.27</text>
-  <rect x="120" y="210" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="210" width="17.34" height="8" rx="2" class="go"/>
-  <line x1="133.99" y1="214" x2="142.28" y2="214" class="whisker"/>
-  <line x1="133.99" y1="211" x2="133.99" y2="217" class="whisker"/>
-  <line x1="142.28" y1="211" x2="142.28" y2="217" class="whisker"/>
-  <text x="438" y="217" class="num" text-anchor="end">2,797 [2.3k-3.6k]</text>
-  <text x="36" y="236" class="label">Bun 1.3</text>
-  <rect x="120" y="229" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="229" width="107.84" height="8" rx="2" class="bun"/>
-  <line x1="191.23" y1="233" x2="279.65" y2="233" class="whisker"/>
-  <line x1="191.23" y1="230" x2="191.23" y2="236" class="whisker"/>
-  <line x1="279.65" y1="230" x2="279.65" y2="236" class="whisker"/>
-  <text x="438" y="236" class="num lead" text-anchor="end">17,394 [11.5k-25.8k]</text>
-  <text x="36" y="255" class="label">Node.js v24</text>
-  <rect x="120" y="248" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="248" width="79.97" height="8" rx="2" class="node"/>
-  <line x1="187.70" y1="252" x2="218.51" y2="252" class="whisker"/>
-  <line x1="187.70" y1="249" x2="187.70" y2="255" class="whisker"/>
-  <line x1="218.51" y1="249" x2="218.51" y2="255" class="whisker"/>
-  <text x="438" y="255" class="num" text-anchor="end">12,898 [10.9k-15.9k]</text>
-  <text x="36" y="274" class="label">Python 3.9</text>
-  <rect x="120" y="267" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="267" width="51.94" height="8" rx="2" class="python"/>
-  <line x1="146.68" y1="271" x2="176.26" y2="271" class="whisker"/>
-  <line x1="146.68" y1="268" x2="146.68" y2="274" class="whisker"/>
-  <line x1="176.26" y1="268" x2="176.26" y2="274" class="whisker"/>
-  <text x="438" y="274" class="num" text-anchor="end">8,377 [4.3k-9.1k]</text>
-  <rect x="468" y="118" width="430" height="178" rx="8" class="card"/>
-  <text x="482" y="139" class="endpoint">M2: JSON REST API (GET /api/v1/posts)</text>
-  <text x="884" y="139" class="muted" text-anchor="end">0-60k req/s</text>
-  <text x="482" y="155" class="muted">HS256 Bearer JWT + 50 posts public JSON (~7.1-8.1 KB)</text>
-  <text x="482" y="179" class="label">AlienMVC</text>
-  <rect x="566" y="172" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="172" width="32.47" height="8" rx="2" class="mvc"/>
-  <line x1="592.17" y1="176" x2="603.45" y2="176" class="whisker"/>
-  <line x1="592.17" y1="173" x2="592.17" y2="179" class="whisker"/>
-  <line x1="603.45" y1="173" x2="603.45" y2="179" class="whisker"/>
-  <text x="884" y="179" class="num" text-anchor="end">10,473 [8.4k-12.1k]</text>
-  <text x="482" y="198" class="label">Raw AlienWeb</text>
-  <rect x="566" y="191" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="191" width="38.36" height="8" rx="2" class="raw"/>
-  <line x1="596.35" y1="195" x2="617.68" y2="195" class="whisker"/>
-  <line x1="596.35" y1="192" x2="596.35" y2="198" class="whisker"/>
-  <line x1="617.68" y1="192" x2="617.68" y2="198" class="whisker"/>
-  <text x="884" y="198" class="num" text-anchor="end">12,374 [9.8k-16.7k]</text>
-  <text x="482" y="217" class="label">Go 1.27</text>
-  <rect x="566" y="210" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="210" width="84.04" height="8" rx="2" class="go"/>
-  <line x1="640.62" y1="214" x2="682.77" y2="214" class="whisker"/>
-  <line x1="640.62" y1="211" x2="640.62" y2="217" class="whisker"/>
-  <line x1="682.77" y1="211" x2="682.77" y2="217" class="whisker"/>
-  <text x="884" y="217" class="num" text-anchor="end">27,108 [24.1k-37.7k]</text>
-  <text x="482" y="236" class="label">Bun 1.3</text>
-  <rect x="566" y="229" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="229" width="150.35" height="8" rx="2" class="bun"/>
-  <line x1="675.51" y1="233" x2="743.75" y2="233" class="whisker"/>
-  <line x1="675.51" y1="230" x2="675.51" y2="236" class="whisker"/>
-  <line x1="743.75" y1="230" x2="743.75" y2="236" class="whisker"/>
-  <text x="884" y="236" class="num lead" text-anchor="end">48,502 [35.3k-57.3k]</text>
-  <text x="482" y="255" class="label">Node.js v24</text>
-  <rect x="566" y="248" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="248" width="95.12" height="8" rx="2" class="node"/>
-  <line x1="641.35" y1="252" x2="693.19" y2="252" class="whisker"/>
-  <line x1="641.35" y1="249" x2="641.35" y2="255" class="whisker"/>
-  <line x1="693.19" y1="249" x2="693.19" y2="255" class="whisker"/>
-  <text x="884" y="255" class="num" text-anchor="end">30,682 [24.3k-41.0k]</text>
-  <text x="482" y="274" class="label">Python 3.9</text>
-  <rect x="566" y="267" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="267" width="60.72" height="8" rx="2" class="python"/>
-  <line x1="596.95" y1="271" x2="635.96" y2="271" class="whisker"/>
-  <line x1="596.95" y1="268" x2="596.95" y2="274" class="whisker"/>
-  <line x1="635.96" y1="268" x2="635.96" y2="274" class="whisker"/>
-  <text x="884" y="274" class="num" text-anchor="end">19,588 [10.0k-22.6k]</text>
-  <rect x="22" y="310" width="430" height="178" rx="8" class="card"/>
-  <text x="36" y="331" class="endpoint">M3: Form POST Create (POST /posts)</text>
-  <text x="438" y="331" class="muted" text-anchor="end">0-70k req/s</text>
-  <text x="36" y="347" class="muted">AEAD + Origin + CSRF + validate + DB commit -&gt; 303</text>
-  <text x="36" y="371" class="label">AlienMVC</text>
-  <rect x="120" y="364" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="364" width="24.18" height="8" rx="2" class="mvc"/>
-  <line x1="141.28" y1="368" x2="160.96" y2="368" class="whisker"/>
-  <line x1="141.28" y1="365" x2="141.28" y2="371" class="whisker"/>
-  <line x1="160.96" y1="365" x2="160.96" y2="371" class="whisker"/>
-  <text x="438" y="371" class="num" text-anchor="end">9,100 [8.0k-15.4k]</text>
-  <text x="36" y="390" class="label">Raw AlienWeb</text>
-  <rect x="120" y="383" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="383" width="55.97" height="8" rx="2" class="raw"/>
-  <line x1="170.88" y1="387" x2="195.76" y2="387" class="whisker"/>
-  <line x1="170.88" y1="384" x2="170.88" y2="390" class="whisker"/>
-  <line x1="195.76" y1="384" x2="195.76" y2="390" class="whisker"/>
-  <text x="438" y="390" class="num" text-anchor="end">21,065 [19.1k-28.5k]</text>
-  <text x="36" y="409" class="label">Go 1.27</text>
-  <rect x="120" y="402" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="402" width="160.34" height="8" rx="2" class="go"/>
-  <line x1="230.87" y1="406" x2="290.88" y2="406" class="whisker"/>
-  <line x1="230.87" y1="403" x2="230.87" y2="409" class="whisker"/>
-  <line x1="290.88" y1="403" x2="290.88" y2="409" class="whisker"/>
-  <text x="438" y="409" class="num lead" text-anchor="end">60,344 [41.7k-64.3k]</text>
-  <text x="36" y="428" class="label">Bun 1.3</text>
-  <rect x="120" y="421" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="421" width="38.55" height="8" rx="2" class="bun"/>
-  <line x1="139.24" y1="425" x2="161.47" y2="425" class="whisker"/>
-  <line x1="139.24" y1="422" x2="139.24" y2="428" class="whisker"/>
-  <line x1="161.47" y1="422" x2="161.47" y2="428" class="whisker"/>
-  <text x="438" y="428" class="num" text-anchor="end">14,507 [7.2k-15.6k]</text>
-  <text x="36" y="447" class="label">Node.js v24</text>
-  <rect x="120" y="440" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="440" width="29.54" height="8" rx="2" class="node"/>
-  <line x1="141.71" y1="444" x2="152.93" y2="444" class="whisker"/>
-  <line x1="141.71" y1="441" x2="141.71" y2="447" class="whisker"/>
-  <line x1="152.93" y1="441" x2="152.93" y2="447" class="whisker"/>
-  <text x="438" y="447" class="num" text-anchor="end">11,115 [8.2k-12.4k]</text>
-  <text x="36" y="466" class="label">Python 3.9</text>
-  <rect x="120" y="459" width="186" height="8" rx="2" class="track"/>
-  <rect x="120" y="459" width="28.68" height="8" rx="2" class="python"/>
-  <line x1="147.05" y1="463" x2="152.36" y2="463" class="whisker"/>
-  <line x1="147.05" y1="460" x2="147.05" y2="466" class="whisker"/>
-  <line x1="152.36" y1="460" x2="152.36" y2="466" class="whisker"/>
-  <text x="438" y="466" class="num" text-anchor="end">10,794 [10.2k-12.2k]</text>
-  <rect x="468" y="310" width="430" height="178" rx="8" class="card"/>
-  <text x="482" y="331" class="endpoint">M4: Validation Error 422 (POST /posts)</text>
-  <text x="884" y="331" class="muted" text-anchor="end">0-120k req/s</text>
-  <text x="482" y="347" class="muted">AEAD + Origin + CSRF + validate + escaped 422 SSR re-render</text>
-  <text x="482" y="371" class="label">AlienMVC</text>
-  <rect x="566" y="364" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="364" width="83.55" height="8" rx="2" class="mvc"/>
-  <line x1="622.34" y1="368" x2="658.35" y2="368" class="whisker"/>
-  <line x1="622.34" y1="365" x2="622.34" y2="371" class="whisker"/>
-  <line x1="658.35" y1="365" x2="658.35" y2="371" class="whisker"/>
-  <text x="884" y="371" class="num" text-anchor="end">53,903 [36.3k-59.6k]</text>
-  <text x="482" y="390" class="label">Raw AlienWeb</text>
-  <rect x="566" y="383" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="383" width="147.53" height="8" rx="2" class="raw"/>
-  <line x1="642.91" y1="387" x2="744.50" y2="387" class="whisker"/>
-  <line x1="642.91" y1="384" x2="642.91" y2="390" class="whisker"/>
-  <line x1="744.50" y1="384" x2="744.50" y2="390" class="whisker"/>
-  <text x="884" y="390" class="num lead" text-anchor="end">95,180 [49.6k-115k]</text>
-  <text x="482" y="409" class="label">Go 1.27</text>
-  <rect x="566" y="402" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="402" width="66.71" height="8" rx="2" class="go"/>
-  <line x1="606.87" y1="406" x2="657.34" y2="406" class="whisker"/>
-  <line x1="606.87" y1="403" x2="606.87" y2="409" class="whisker"/>
-  <line x1="657.34" y1="403" x2="657.34" y2="409" class="whisker"/>
-  <text x="884" y="409" class="num" text-anchor="end">43,036 [26.4k-58.9k]</text>
-  <text x="482" y="428" class="label">Bun 1.3</text>
-  <rect x="566" y="421" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="421" width="84.38" height="8" rx="2" class="bun"/>
-  <line x1="612.04" y1="425" x2="688.45" y2="425" class="whisker"/>
-  <line x1="612.04" y1="422" x2="612.04" y2="428" class="whisker"/>
-  <line x1="688.45" y1="422" x2="688.45" y2="428" class="whisker"/>
-  <text x="884" y="428" class="num" text-anchor="end">54,436 [29.7k-79.0k]</text>
-  <text x="482" y="447" class="label">Node.js v24</text>
-  <rect x="566" y="440" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="440" width="33.02" height="8" rx="2" class="node"/>
-  <line x1="593.83" y1="444" x2="600.19" y2="444" class="whisker"/>
-  <line x1="593.83" y1="441" x2="593.83" y2="447" class="whisker"/>
-  <line x1="600.19" y1="441" x2="600.19" y2="447" class="whisker"/>
-  <text x="884" y="447" class="num" text-anchor="end">21,301 [18.0k-22.1k]</text>
-  <text x="482" y="466" class="label">Python 3.9</text>
-  <rect x="566" y="459" width="186" height="8" rx="2" class="track"/>
-  <rect x="566" y="459" width="31.33" height="8" rx="2" class="python"/>
-  <line x1="593.78" y1="463" x2="605.68" y2="463" class="whisker"/>
-  <line x1="593.78" y1="460" x2="593.78" y2="466" class="whisker"/>
-  <line x1="605.68" y1="460" x2="605.68" y2="466" class="whisker"/>
-  <text x="884" y="466" class="num" text-anchor="end">20,214 [17.9k-25.6k]</text>
-  <line x1="22" y1="504" x2="898" y2="504" class="rule"/>
-  <text x="22" y="526" class="section">Matched Code Footprint &amp; Resident Memory Across All Workloads</text>
-  <rect x="22" y="538" width="430" height="236" rx="8" class="card"/>
-  <text x="36" y="560" class="endpoint">Matched Feature-Parity App LOC (lower is better)</text>
-  <text x="36" y="576" class="muted">Same M1-M4 board + 50/100 seeder: 2.5x smaller than Raw, 2.4x than Go</text>
-  <text x="36" y="604" class="label">AlienMVC</text>
-  <rect x="120" y="597" width="206" height="8" rx="2" class="track"/>
-  <rect x="120" y="597" width="72.44" height="8" rx="2" class="mvc"/>
-  <text x="438" y="604" class="num lead" text-anchor="end">211 LOC (base)</text>
-  <text x="36" y="628" class="label">Python 3.9</text>
-  <rect x="120" y="621" width="206" height="8" rx="2" class="track"/>
-  <rect x="120" y="621" width="134.93" height="8" rx="2" class="python"/>
-  <text x="438" y="628" class="num" text-anchor="end">393 LOC (1.9x)</text>
-  <text x="36" y="652" class="label">Bun 1.3</text>
-  <rect x="120" y="645" width="206" height="8" rx="2" class="track"/>
-  <rect x="120" y="645" width="135.96" height="8" rx="2" class="bun"/>
-  <text x="438" y="652" class="num" text-anchor="end">396 LOC (1.9x)</text>
-  <text x="36" y="676" class="label">Node.js v24</text>
-  <rect x="120" y="669" width="206" height="8" rx="2" class="track"/>
-  <rect x="120" y="669" width="135.96" height="8" rx="2" class="node"/>
-  <text x="438" y="676" class="num" text-anchor="end">396 LOC (1.9x)</text>
-  <text x="36" y="700" class="label">Go 1.27</text>
-  <rect x="120" y="693" width="206" height="8" rx="2" class="track"/>
-  <rect x="120" y="693" width="174.76" height="8" rx="2" class="go"/>
-  <text x="438" y="700" class="num" text-anchor="end">509 LOC (2.4x)</text>
-  <text x="36" y="724" class="label">Raw AlienWeb</text>
-  <rect x="120" y="717" width="206" height="8" rx="2" class="track"/>
-  <rect x="120" y="717" width="181.97" height="8" rx="2" class="raw"/>
-  <text x="438" y="724" class="num" text-anchor="end">530 LOC (2.5x)</text>
-  <text x="36" y="754" class="muted">Exact wc -l counts (Bun/Node include shared mvc_js_core.mjs)</text>
-  <rect x="468" y="538" width="430" height="236" rx="8" class="card"/>
-  <text x="482" y="560" class="endpoint">Peak RSS Across M1-M4 (VmHWM, lower is better)</text>
-  <text x="482" y="576" class="muted">Top bar: M1/M2/M4 read range · Bottom bar: M3 write peak (0-250 MB)</text>
-  <text x="482" y="604" class="label">AlienMVC</text>
-  <rect x="566" y="595" width="162" height="5" rx="1.5" class="track"/>
-  <rect x="566" y="595" width="24.40" height="5" rx="1.5" class="mvc"/>
-  <rect x="566" y="602" width="162" height="4" rx="1.5" class="track"/>
-  <rect x="566" y="602" width="71.91" height="4" rx="1.5" class="mvc" opacity="0.45"/>
-  <text x="884" y="604" class="num" text-anchor="end">24.7-37.7 / 111.0 MB</text>
-  <text x="482" y="628" class="label">Raw AlienWeb</text>
-  <rect x="566" y="619" width="162" height="5" rx="1.5" class="track"/>
-  <rect x="566" y="619" width="37.26" height="5" rx="1.5" class="raw"/>
-  <rect x="566" y="626" width="162" height="4" rx="1.5" class="track"/>
-  <rect x="566" y="626" width="151.16" height="4" rx="1.5" class="raw" opacity="0.45"/>
-  <text x="884" y="628" class="num" text-anchor="end">28.3-57.5 / 233.3 MB</text>
-  <text x="482" y="652" class="label">Go 1.27</text>
-  <rect x="566" y="643" width="162" height="5" rx="1.5" class="track"/>
-  <rect x="566" y="643" width="13.15" height="5" rx="1.5" class="go"/>
-  <rect x="566" y="650" width="162" height="4" rx="1.5" class="track"/>
-  <rect x="566" y="650" width="54.99" height="4" rx="1.5" class="go" opacity="0.45"/>
-  <text x="884" y="652" class="num lead" text-anchor="end">17.7-20.3 / 84.9 MB</text>
-  <text x="482" y="676" class="label">Bun 1.3</text>
-  <rect x="566" y="667" width="162" height="5" rx="1.5" class="track"/>
-  <rect x="566" y="667" width="94.36" height="5" rx="1.5" class="bun"/>
-  <rect x="566" y="674" width="162" height="4" rx="1.5" class="track"/>
-  <rect x="566" y="674" width="153.74" height="4" rx="1.5" class="bun" opacity="0.45"/>
-  <text x="884" y="676" class="num" text-anchor="end">122.8-145.6 / 237.3 MB</text>
-  <text x="482" y="700" class="label">Node.js v24</text>
-  <rect x="566" y="691" width="162" height="5" rx="1.5" class="track"/>
-  <rect x="566" y="691" width="139.85" height="5" rx="1.5" class="node"/>
-  <rect x="566" y="698" width="162" height="4" rx="1.5" class="track"/>
-  <rect x="566" y="698" width="149.46" height="4" rx="1.5" class="node" opacity="0.45"/>
-  <text x="884" y="700" class="num" text-anchor="end">174.0-215.8 / 230.6 MB</text>
-  <text x="482" y="724" class="label">Python 3.9</text>
-  <rect x="566" y="715" width="162" height="5" rx="1.5" class="track"/>
-  <rect x="566" y="715" width="63.92" height="5" rx="1.5" class="python"/>
-  <rect x="566" y="722" width="162" height="4" rx="1.5" class="track"/>
-  <rect x="566" y="722" width="63.55" height="4" rx="1.5" class="python" opacity="0.45"/>
-  <text x="884" y="724" class="num" text-anchor="end">97.9-98.6 / 98.1 MB*</text>
-  <text x="482" y="754" class="muted">* Python sums 4 worker processes (upper bound due to CoW pages)</text>
-  <line x1="22" y1="790" x2="898" y2="790" class="rule"/>
-  <text x="22" y="812" class="muted">Host: AMD EPYC-Genoa Processor (Pinned CPUs server=168-171 client=144-151; 1m load 156.20 -&gt; 244.28) · Conformance: 12 reqs / 28 checks per arm</text>
-  <text x="22" y="830" class="muted">Per-arm storage: AlienDB MVCC (AlienMVC/Raw), RWMutex slices (Go), worker_threads coordinator (Bun/Node), SQLite WAL synchronous=OFF (Python).</text>
-  <text x="22" y="848" class="muted">Auto-generated directly from bench/web/mvc/results.json via bench/web/mvc/render_svg.aln (zero hand-typed numbers).</text>
+  <rect x="0.5" y="0.5" width="639" height="1943" rx="10" class="frame"/>
+  <text x="20" y="34" class="title">AlienMVC Phase 5 Benchmarks</text>
+  <rect x="492" y="16" width="128" height="22" rx="11" class="pill-bg"/>
+  <text x="556" y="31" class="pill" text-anchor="middle">RUNS=5 · 4W · 32C</text>
+  <text x="20" y="56" class="sub">HTTP/1.1 keep-alive · 4 workers · 32 clients · Median [min-max] of 5 runs</text>
+  <text x="20" y="74" class="sub">64 warmup/client · &gt;= 2000 ms/sample · Bars = median, whiskers = min-max</text>
+  <line x1="20" y1="88" x2="620" y2="88" class="rule"/>
+  <text x="20" y="112" class="section">M1-M4 Throughput (req/s, higher is better)</text>
+  <rect x="20" y="123" width="11" height="11" rx="2" class="mvc"/>
+  <text x="36" y="133" class="label">AlienMVC</text>
+  <rect x="108" y="123" width="11" height="11" rx="2" class="raw"/>
+  <text x="124" y="133" class="label">Raw AlienWeb</text>
+  <rect x="224" y="123" width="11" height="11" rx="2" class="go"/>
+  <text x="240" y="133" class="label">Go 1.27</text>
+  <rect x="304" y="123" width="11" height="11" rx="2" class="bun"/>
+  <text x="320" y="133" class="label">Bun 1.3</text>
+  <rect x="384" y="123" width="11" height="11" rx="2" class="node"/>
+  <text x="400" y="133" class="label">Node.js v24</text>
+  <rect x="492" y="123" width="11" height="11" rx="2" class="python"/>
+  <text x="508" y="133" class="label">Python 3.9</text>
+  <text x="20" y="153" class="sub">Per-card linear scale · Bold = highest median per workload</text>
+  <rect x="20" y="166" width="600" height="214" rx="10" class="card"/>
+  <text x="36" y="192" class="endpoint">M1: SSR Index (GET /)</text>
+  <rect x="506" y="177" width="98" height="20" rx="10" class="pill-bg"/>
+  <text x="555" y="191" class="pill" text-anchor="middle">0-20k req/s</text>
+  <text x="36" y="212" class="sub">AEAD cookie + CSRF + 50 posts + 100 comments (~20 KB HTML)</text>
+  <text x="36" y="240" class="label">AlienMVC</text>
+  <rect x="140" y="231" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="231" width="31.09" height="10" rx="3" class="mvc"/>
+  <line x1="164.88" y1="236" x2="179.35" y2="236" class="whisker"/>
+  <line x1="164.88" y1="232" x2="164.88" y2="240" class="whisker"/>
+  <line x1="179.35" y1="232" x2="179.35" y2="240" class="whisker"/>
+  <text x="604" y="240" class="num" text-anchor="end">2,286 [1.8k-2.9k]</text>
+  <text x="36" y="264" class="label">Raw AlienWeb</text>
+  <rect x="140" y="255" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="255" width="11.41" height="10" rx="3" class="raw"/>
+  <line x1="150.10" y1="260" x2="156.40" y2="260" class="whisker"/>
+  <line x1="150.10" y1="256" x2="150.10" y2="264" class="whisker"/>
+  <line x1="156.40" y1="256" x2="156.40" y2="264" class="whisker"/>
+  <text x="604" y="264" class="num" text-anchor="end">839 [743-1.2k]</text>
+  <text x="36" y="288" class="label">Go 1.27</text>
+  <rect x="140" y="279" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="279" width="23.90" height="10" rx="3" class="go"/>
+  <line x1="156.22" y1="284" x2="166.89" y2="284" class="whisker"/>
+  <line x1="156.22" y1="280" x2="156.22" y2="288" class="whisker"/>
+  <line x1="166.89" y1="280" x2="166.89" y2="288" class="whisker"/>
+  <text x="604" y="288" class="num" text-anchor="end">1,758 [1.2k-2.0k]</text>
+  <text x="36" y="312" class="label">Bun 1.3</text>
+  <rect x="140" y="303" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="303" width="144.56" height="10" rx="3" class="bun"/>
+  <line x1="213.15" y1="308" x2="395.38" y2="308" class="whisker"/>
+  <line x1="213.15" y1="304" x2="213.15" y2="312" class="whisker"/>
+  <line x1="395.38" y1="304" x2="395.38" y2="312" class="whisker"/>
+  <text x="604" y="312" class="num lead" text-anchor="end">10,630 [5.4k-18.8k]</text>
+  <text x="36" y="336" class="label">Node.js v24</text>
+  <rect x="140" y="327" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="327" width="91.21" height="10" rx="3" class="node"/>
+  <line x1="190.51" y1="332" x2="257.66" y2="332" class="whisker"/>
+  <line x1="190.51" y1="328" x2="190.51" y2="336" class="whisker"/>
+  <line x1="257.66" y1="328" x2="257.66" y2="336" class="whisker"/>
+  <text x="604" y="336" class="num" text-anchor="end">6,707 [3.7k-8.7k]</text>
+  <text x="36" y="360" class="label">Python 3.9</text>
+  <rect x="140" y="351" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="351" width="65.08" height="10" rx="3" class="python"/>
+  <line x1="155.30" y1="356" x2="231.02" y2="356" class="whisker"/>
+  <line x1="155.30" y1="352" x2="155.30" y2="360" class="whisker"/>
+  <line x1="231.02" y1="352" x2="231.02" y2="360" class="whisker"/>
+  <text x="604" y="360" class="num" text-anchor="end">4,786 [1.1k-6.7k]</text>
+  <rect x="20" y="394" width="600" height="214" rx="10" class="card"/>
+  <text x="36" y="420" class="endpoint">M2: JSON REST API (GET /api/v1/posts)</text>
+  <rect x="506" y="405" width="98" height="20" rx="10" class="pill-bg"/>
+  <text x="555" y="419" class="pill" text-anchor="middle">0-50k req/s</text>
+  <text x="36" y="440" class="sub">HS256 Bearer JWT + 50 posts public JSON (~7.1-8.1 KB)</text>
+  <text x="36" y="468" class="label">AlienMVC</text>
+  <rect x="140" y="459" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="459" width="50.94" height="10" rx="3" class="mvc"/>
+  <line x1="168.15" y1="464" x2="236.09" y2="464" class="whisker"/>
+  <line x1="168.15" y1="460" x2="168.15" y2="468" class="whisker"/>
+  <line x1="236.09" y1="460" x2="236.09" y2="468" class="whisker"/>
+  <text x="604" y="468" class="num" text-anchor="end">9,364 [5.2k-17.7k]</text>
+  <text x="36" y="492" class="label">Raw AlienWeb</text>
+  <rect x="140" y="483" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="483" width="28.92" height="10" rx="3" class="raw"/>
+  <line x1="155.03" y1="488" x2="195.52" y2="488" class="whisker"/>
+  <line x1="155.03" y1="484" x2="155.03" y2="492" class="whisker"/>
+  <line x1="195.52" y1="484" x2="195.52" y2="492" class="whisker"/>
+  <text x="604" y="492" class="num" text-anchor="end">5,315 [2.8k-10.2k]</text>
+  <text x="36" y="516" class="label">Go 1.27</text>
+  <rect x="140" y="507" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="507" width="82.73" height="10" rx="3" class="go"/>
+  <line x1="190.11" y1="512" x2="254.61" y2="512" class="whisker"/>
+  <line x1="190.11" y1="508" x2="190.11" y2="516" class="whisker"/>
+  <line x1="254.61" y1="508" x2="254.61" y2="516" class="whisker"/>
+  <text x="604" y="516" class="num" text-anchor="end">15,207 [9.2k-21.1k]</text>
+  <text x="36" y="540" class="label">Bun 1.3</text>
+  <rect x="140" y="531" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="531" width="148.38" height="10" rx="3" class="bun"/>
+  <line x1="254.74" y1="536" x2="369.12" y2="536" class="whisker"/>
+  <line x1="254.74" y1="532" x2="254.74" y2="540" class="whisker"/>
+  <line x1="369.12" y1="532" x2="369.12" y2="540" class="whisker"/>
+  <text x="604" y="540" class="num lead" text-anchor="end">27,275 [21.1k-42.1k]</text>
+  <text x="36" y="564" class="label">Node.js v24</text>
+  <rect x="140" y="555" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="555" width="121.61" height="10" rx="3" class="node"/>
+  <line x1="197.41" y1="560" x2="377.55" y2="560" class="whisker"/>
+  <line x1="197.41" y1="556" x2="197.41" y2="564" class="whisker"/>
+  <line x1="377.55" y1="556" x2="377.55" y2="564" class="whisker"/>
+  <text x="604" y="564" class="num" text-anchor="end">22,355 [10.6k-43.7k]</text>
+  <text x="36" y="588" class="label">Python 3.9</text>
+  <rect x="140" y="579" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="579" width="63.04" height="10" rx="3" class="python"/>
+  <line x1="183.54" y1="584" x2="211.51" y2="584" class="whisker"/>
+  <line x1="183.54" y1="580" x2="183.54" y2="588" class="whisker"/>
+  <line x1="211.51" y1="580" x2="211.51" y2="588" class="whisker"/>
+  <text x="604" y="588" class="num" text-anchor="end">11,589 [8.0k-13.1k]</text>
+  <rect x="20" y="622" width="600" height="214" rx="10" class="card"/>
+  <text x="36" y="648" class="endpoint">M3: Form POST Create (POST /posts)</text>
+  <rect x="506" y="633" width="98" height="20" rx="10" class="pill-bg"/>
+  <text x="555" y="647" class="pill" text-anchor="middle">0-70k req/s</text>
+  <text x="36" y="668" class="sub">AEAD + Origin + CSRF + validate + DB commit -&gt; 303</text>
+  <text x="36" y="696" class="label">AlienMVC</text>
+  <rect x="140" y="687" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="687" width="23.83" height="10" rx="3" class="mvc"/>
+  <line x1="161.62" y1="692" x2="172.79" y2="692" class="whisker"/>
+  <line x1="161.62" y1="688" x2="161.62" y2="696" class="whisker"/>
+  <line x1="172.79" y1="688" x2="172.79" y2="696" class="whisker"/>
+  <text x="604" y="696" class="num" text-anchor="end">6,132 [5.6k-8.4k]</text>
+  <text x="36" y="720" class="label">Raw AlienWeb</text>
+  <rect x="140" y="711" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="711" width="64.17" height="10" rx="3" class="raw"/>
+  <line x1="178.05" y1="716" x2="214.03" y2="716" class="whisker"/>
+  <line x1="178.05" y1="712" x2="178.05" y2="720" class="whisker"/>
+  <line x1="214.03" y1="712" x2="214.03" y2="720" class="whisker"/>
+  <text x="604" y="720" class="num" text-anchor="end">16,514 [9.8k-19.1k]</text>
+  <text x="36" y="744" class="label">Go 1.27</text>
+  <rect x="140" y="735" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="735" width="187.08" height="10" rx="3" class="go"/>
+  <line x1="238.59" y1="740" x2="385.34" y2="740" class="whisker"/>
+  <line x1="238.59" y1="736" x2="238.59" y2="744" class="whisker"/>
+  <line x1="385.34" y1="736" x2="385.34" y2="744" class="whisker"/>
+  <text x="604" y="744" class="num lead" text-anchor="end">48,146 [25.4k-63.1k]</text>
+  <text x="36" y="768" class="label">Bun 1.3</text>
+  <rect x="140" y="759" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="759" width="40.50" height="10" rx="3" class="bun"/>
+  <line x1="175.06" y1="764" x2="187.47" y2="764" class="whisker"/>
+  <line x1="175.06" y1="760" x2="175.06" y2="768" class="whisker"/>
+  <line x1="187.47" y1="760" x2="187.47" y2="768" class="whisker"/>
+  <text x="604" y="768" class="num" text-anchor="end">10,422 [9.0k-12.2k]</text>
+  <text x="36" y="792" class="label">Node.js v24</text>
+  <rect x="140" y="783" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="783" width="42.43" height="10" rx="3" class="node"/>
+  <line x1="157.79" y1="788" x2="184.49" y2="788" class="whisker"/>
+  <line x1="157.79" y1="784" x2="157.79" y2="792" class="whisker"/>
+  <line x1="184.49" y1="784" x2="184.49" y2="792" class="whisker"/>
+  <text x="604" y="792" class="num" text-anchor="end">10,920 [4.6k-11.4k]</text>
+  <text x="36" y="816" class="label">Python 3.9</text>
+  <rect x="140" y="807" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="807" width="39.74" height="10" rx="3" class="python"/>
+  <line x1="171.21" y1="812" x2="186.03" y2="812" class="whisker"/>
+  <line x1="171.21" y1="808" x2="171.21" y2="816" class="whisker"/>
+  <line x1="186.03" y1="808" x2="186.03" y2="816" class="whisker"/>
+  <text x="604" y="816" class="num" text-anchor="end">10,227 [8.0k-11.8k]</text>
+  <rect x="20" y="850" width="600" height="214" rx="10" class="card"/>
+  <text x="36" y="876" class="endpoint">M4: Validation 422 (POST /posts)</text>
+  <rect x="506" y="861" width="98" height="20" rx="10" class="pill-bg"/>
+  <text x="555" y="875" class="pill" text-anchor="middle">0-80k req/s</text>
+  <text x="36" y="896" class="sub">AEAD + Origin + CSRF + validate + escaped 422 SSR re-render</text>
+  <text x="36" y="924" class="label">AlienMVC</text>
+  <rect x="140" y="915" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="915" width="108.33" height="10" rx="3" class="mvc"/>
+  <line x1="198.92" y1="920" x2="288.29" y2="920" class="whisker"/>
+  <line x1="198.92" y1="916" x2="198.92" y2="924" class="whisker"/>
+  <line x1="288.29" y1="916" x2="288.29" y2="924" class="whisker"/>
+  <text x="604" y="924" class="num" text-anchor="end">31,862 [17.3k-43.6k]</text>
+  <text x="36" y="948" class="label">Raw AlienWeb</text>
+  <rect x="140" y="939" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="939" width="179.51" height="10" rx="3" class="raw"/>
+  <line x1="268.32" y1="944" x2="391.93" y2="944" class="whisker"/>
+  <line x1="268.32" y1="940" x2="268.32" y2="948" class="whisker"/>
+  <line x1="391.93" y1="940" x2="391.93" y2="948" class="whisker"/>
+  <text x="604" y="948" class="num lead" text-anchor="end">52,798 [37.7k-74.1k]</text>
+  <text x="36" y="972" class="label">Go 1.27</text>
+  <rect x="140" y="963" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="963" width="127.38" height="10" rx="3" class="go"/>
+  <line x1="206.74" y1="968" x2="354.92" y2="968" class="whisker"/>
+  <line x1="206.74" y1="964" x2="206.74" y2="972" class="whisker"/>
+  <line x1="354.92" y1="964" x2="354.92" y2="972" class="whisker"/>
+  <text x="604" y="972" class="num" text-anchor="end">37,465 [19.6k-63.2k]</text>
+  <text x="36" y="996" class="label">Bun 1.3</text>
+  <rect x="140" y="987" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="987" width="109.99" height="10" rx="3" class="bun"/>
+  <line x1="227.29" y1="992" x2="326.16" y2="992" class="whisker"/>
+  <line x1="227.29" y1="988" x2="227.29" y2="996" class="whisker"/>
+  <line x1="326.16" y1="988" x2="326.16" y2="996" class="whisker"/>
+  <text x="604" y="996" class="num" text-anchor="end">32,351 [25.7k-54.8k]</text>
+  <text x="36" y="1020" class="label">Node.js v24</text>
+  <rect x="140" y="1011" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="1011" width="67.02" height="10" rx="3" class="node"/>
+  <line x1="167.92" y1="1016" x2="216.58" y2="1016" class="whisker"/>
+  <line x1="167.92" y1="1012" x2="167.92" y2="1020" class="whisker"/>
+  <line x1="216.58" y1="1012" x2="216.58" y2="1020" class="whisker"/>
+  <text x="604" y="1020" class="num" text-anchor="end">19,713 [8.2k-22.5k]</text>
+  <text x="36" y="1044" class="label">Python 3.9</text>
+  <rect x="140" y="1035" width="272" height="10" rx="3" class="track"/>
+  <rect x="140" y="1035" width="45.01" height="10" rx="3" class="python"/>
+  <line x1="171.40" y1="1040" x2="221.79" y2="1040" class="whisker"/>
+  <line x1="171.40" y1="1036" x2="171.40" y2="1044" class="whisker"/>
+  <line x1="221.79" y1="1036" x2="221.79" y2="1044" class="whisker"/>
+  <text x="604" y="1044" class="num" text-anchor="end">13,238 [9.2k-24.1k]</text>
+  <line x1="20" y1="1080" x2="620" y2="1080" class="rule"/>
+  <text x="20" y="1104" class="section">Code Footprint, Peak RSS &amp; HTML Microbenchmark</text>
+  <rect x="20" y="1118" width="600" height="240" rx="10" class="card"/>
+  <text x="36" y="1144" class="endpoint">Matched Feature-Parity App LOC (lower is better)</text>
+  <text x="36" y="1164" class="sub">Same M1-M4 board + 50/100 seeder: 2.5x smaller than Raw, 2.4x than Go</text>
+  <text x="36" y="1192" class="label">AlienMVC</text>
+  <rect x="140" y="1183" width="306" height="10" rx="3" class="track"/>
+  <rect x="140" y="1183" width="107.61" height="10" rx="3" class="mvc"/>
+  <text x="604" y="1192" class="num lead" text-anchor="end">211 LOC (base)</text>
+  <text x="36" y="1216" class="label">Python 3.9</text>
+  <rect x="140" y="1207" width="306" height="10" rx="3" class="track"/>
+  <rect x="140" y="1207" width="200.43" height="10" rx="3" class="python"/>
+  <text x="604" y="1216" class="num" text-anchor="end">393 LOC (1.9x)</text>
+  <text x="36" y="1240" class="label">Bun 1.3</text>
+  <rect x="140" y="1231" width="306" height="10" rx="3" class="track"/>
+  <rect x="140" y="1231" width="201.96" height="10" rx="3" class="bun"/>
+  <text x="604" y="1240" class="num" text-anchor="end">396 LOC (1.9x)</text>
+  <text x="36" y="1264" class="label">Node.js v24</text>
+  <rect x="140" y="1255" width="306" height="10" rx="3" class="track"/>
+  <rect x="140" y="1255" width="201.96" height="10" rx="3" class="node"/>
+  <text x="604" y="1264" class="num" text-anchor="end">396 LOC (1.9x)</text>
+  <text x="36" y="1288" class="label">Go 1.27</text>
+  <rect x="140" y="1279" width="306" height="10" rx="3" class="track"/>
+  <rect x="140" y="1279" width="259.59" height="10" rx="3" class="go"/>
+  <text x="604" y="1288" class="num" text-anchor="end">509 LOC (2.4x)</text>
+  <text x="36" y="1312" class="label">Raw AlienWeb</text>
+  <rect x="140" y="1303" width="306" height="10" rx="3" class="track"/>
+  <rect x="140" y="1303" width="270.30" height="10" rx="3" class="raw"/>
+  <text x="604" y="1312" class="num" text-anchor="end">530 LOC (2.5x)</text>
+  <text x="36" y="1342" class="sub">Exact wc -l counts (Bun/Node include shared mvc_js_core.mjs)</text>
+  <rect x="20" y="1372" width="600" height="268" rx="10" class="card"/>
+  <text x="36" y="1398" class="endpoint">Peak RSS Across M1-M4 (VmHWM, lower is better)</text>
+  <text x="36" y="1418" class="sub">Top bar: M1/M2/M4 read range · Bottom bar: M3 write peak (0-250 MB)</text>
+  <text x="36" y="1448" class="label">AlienMVC</text>
+  <rect x="140" y="1437" width="256" height="6" rx="2" class="track"/>
+  <rect x="140" y="1437" width="65.45" height="6" rx="2" class="mvc"/>
+  <rect x="140" y="1445" width="256" height="5" rx="2" class="track"/>
+  <rect x="140" y="1445" width="104.44" height="5" rx="2" class="mvc" opacity="0.45"/>
+  <text x="604" y="1448" class="num" text-anchor="end">25.5-63.9 / 102.0 MB</text>
+  <text x="36" y="1476" class="label">Raw AlienWeb</text>
+  <rect x="140" y="1465" width="256" height="6" rx="2" class="track"/>
+  <rect x="140" y="1465" width="58.98" height="6" rx="2" class="raw"/>
+  <rect x="140" y="1473" width="256" height="5" rx="2" class="track"/>
+  <rect x="140" y="1473" width="154.97" height="5" rx="2" class="raw" opacity="0.45"/>
+  <text x="604" y="1476" class="num" text-anchor="end">25.9-57.6 / 151.3 MB</text>
+  <text x="36" y="1504" class="label">Go 1.27</text>
+  <rect x="140" y="1493" width="256" height="6" rx="2" class="track"/>
+  <rect x="140" y="1493" width="18.62" height="6" rx="2" class="go"/>
+  <rect x="140" y="1501" width="256" height="5" rx="2" class="track"/>
+  <rect x="140" y="1501" width="66.68" height="5" rx="2" class="go" opacity="0.45"/>
+  <text x="604" y="1504" class="num lead" text-anchor="end">17.2-18.2 / 65.1 MB</text>
+  <text x="36" y="1532" class="label">Bun 1.3</text>
+  <rect x="140" y="1521" width="256" height="6" rx="2" class="track"/>
+  <rect x="140" y="1521" width="142.78" height="6" rx="2" class="bun"/>
+  <rect x="140" y="1529" width="256" height="5" rx="2" class="track"/>
+  <rect x="140" y="1529" width="211.76" height="5" rx="2" class="bun" opacity="0.45"/>
+  <text x="604" y="1532" class="num" text-anchor="end">117.9-139.4 / 206.8 MB</text>
+  <text x="36" y="1560" class="label">Node.js v24</text>
+  <rect x="140" y="1549" width="256" height="6" rx="2" class="track"/>
+  <rect x="140" y="1549" width="213.22" height="6" rx="2" class="node"/>
+  <rect x="140" y="1557" width="256" height="5" rx="2" class="track"/>
+  <rect x="140" y="1557" width="233.52" height="5" rx="2" class="node" opacity="0.45"/>
+  <text x="604" y="1560" class="num" text-anchor="end">176.4-208.2 / 228.1 MB</text>
+  <text x="36" y="1588" class="label">Python 3.9</text>
+  <rect x="140" y="1577" width="256" height="6" rx="2" class="track"/>
+  <rect x="140" y="1577" width="101.15" height="6" rx="2" class="python"/>
+  <rect x="140" y="1585" width="256" height="5" rx="2" class="track"/>
+  <rect x="140" y="1585" width="100.62" height="5" rx="2" class="python" opacity="0.45"/>
+  <text x="604" y="1588" class="num" text-anchor="end">97.9-98.8 / 98.3 MB*</text>
+  <text x="36" y="1622" class="sub">* Python sums 4 worker processes (upper bound due to CoW pages)</text>
+  <rect x="20" y="1654" width="600" height="182" rx="10" class="card"/>
+  <text x="36" y="1680" class="endpoint">HTML Microbenchmark (us/page, lower is better)</text>
+  <rect x="514" y="1665" width="90" height="20" rx="10" class="pill-bg"/>
+  <text x="559" y="1679" class="pill" text-anchor="middle">0-150 us</text>
+  <text x="36" y="1700" class="sub">Single-core pinned mvc_html_micro.aln · Median [min-max] of 5 x 2,000 iters</text>
+  <text x="36" y="1728" class="label">deferred TablePage</text>
+  <rect x="180" y="1719" width="250" height="10" rx="3" class="track"/>
+  <rect x="180" y="1719" width="29.88" height="10" rx="3" class="raw"/>
+  <line x1="206.00" y1="1724" x2="211.81" y2="1724" class="whisker"/>
+  <line x1="206.00" y1="1720" x2="206.00" y2="1728" class="whisker"/>
+  <line x1="211.81" y1="1720" x2="211.81" y2="1728" class="whisker"/>
+  <text x="604" y="1728" class="num lead" text-anchor="end">17.9 us [15.6-19.1]</text>
+  <text x="36" y="1754" class="label">defview M1 (20 KB)</text>
+  <rect x="180" y="1745" width="250" height="10" rx="3" class="track"/>
+  <rect x="180" y="1745" width="85.03" height="10" rx="3" class="mvc"/>
+  <line x1="258.67" y1="1750" x2="318.44" y2="1750" class="whisker"/>
+  <line x1="258.67" y1="1746" x2="258.67" y2="1754" class="whisker"/>
+  <line x1="318.44" y1="1746" x2="318.44" y2="1754" class="whisker"/>
+  <text x="604" y="1754" class="num lead" text-anchor="end">51.0 us [47.2-83.1]</text>
+  <text x="36" y="1780" class="label">HtmlNode (100 rows)</text>
+  <rect x="180" y="1771" width="250" height="10" rx="3" class="track"/>
+  <rect x="180" y="1771" width="102.74" height="10" rx="3" class="go"/>
+  <line x1="280.89" y1="1776" x2="291.88" y2="1776" class="whisker"/>
+  <line x1="280.89" y1="1772" x2="280.89" y2="1780" class="whisker"/>
+  <line x1="291.88" y1="1772" x2="291.88" y2="1780" class="whisker"/>
+  <text x="604" y="1780" class="num" text-anchor="end">61.6 us [60.5-67.1]</text>
+  <text x="36" y="1806" class="label">SafeHtmlBuilder</text>
+  <rect x="180" y="1797" width="250" height="10" rx="3" class="track"/>
+  <rect x="180" y="1797" width="167.38" height="10" rx="3" class="bun"/>
+  <line x1="327.66" y1="1802" x2="389.49" y2="1802" class="whisker"/>
+  <line x1="327.66" y1="1798" x2="327.66" y2="1806" class="whisker"/>
+  <line x1="389.49" y1="1798" x2="389.49" y2="1806" class="whisker"/>
+  <text x="604" y="1806" class="num" text-anchor="end">100.4 us [88.6-125.7]</text>
+  <line x1="20" y1="1852" x2="620" y2="1852" class="rule"/>
+  <text x="20" y="1874" class="foot">Host: AMD EPYC-Genoa Processor · 1m load 233.55 -&gt; 205.77</text>
+  <text x="20" y="1892" class="foot">Pinned CPUs: server=22,28,39,168 · client=9,25,124,144,163,175,186,188</text>
+  <text x="20" y="1910" class="foot">Conformance: 12 reqs / 28 checks per arm · Storage: AlienDB / Go / JS / SQLite</text>
+  <text x="20" y="1928" class="foot">Auto-generated from bench/web/mvc/results.json via bench/web/mvc/render_svg.aln</text>
 </svg>

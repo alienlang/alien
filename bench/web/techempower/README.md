@@ -71,9 +71,13 @@ uptime
 PATH="$PWD/build:$PATH" TMPDIR=/dev/shm RUNS=5 PYTHON_BIN=/usr/bin/python3 \
   SERVER_CPUS=16,53,125,143 CLIENT_CPUS=60,63,72,82,112,181,186,191 \
   ./bench/web/techempower/run_te_bench.aln /tmp/te-results.json
+
+# Regenerate and verify the mobile-friendly SVG chart directly from results.json (zero hand-typed numbers):
+PATH="$PWD/build:$PATH" ./bench/web/techempower/render_svg.aln
+PATH="$PWD/build:$PATH" ./bench/web/techempower/render_svg.aln --check
 ```
 
-Omit the output argument to replace `results.json`. The runner builds the AlienWeb arm, `te_go.go`, and the local `te_loadgen.go`. This driver follows the [Wave-4 raw TCP driver](../loadgen.go) but adds the five endpoint paths and randomized response verification. A failed arm or sample aborts without replacing the output. [Wave-4 historical data](../README.md) in the SVG comes from the core and extended tables at `944d1f30`. The separate core-only JSON snapshot in `bench/web/results.json` uses different rates and was not mixed into those historical figures.
+Omit the output argument to replace `results.json`. The runner builds the AlienWeb arm, `te_go.go`, and the local `te_loadgen.go`. This driver follows the [Wave-4 raw TCP driver](../loadgen.go) but adds the five endpoint paths and randomized response verification. A failed arm or sample aborts without replacing the output. `docs/assets/alienweb-benchmarks.svg` is auto-generated directly from `results.json` via [`render_svg.aln`](render_svg.aln).
 
 For a standalone strict-typed example with a writable MVCC counter, see [the starter API](../../../examples/web/starter_api.aln):
 
