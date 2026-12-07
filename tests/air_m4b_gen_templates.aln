@@ -3,9 +3,9 @@
 ;;; shard table stubbed out, builds the result, and calls xa-air-m4b-gen-templates-to. It compiles every portable
 ;;; runtime routine with the live backend, at -O1 and at -O2, and encodes the format documented in
 ;;; src/xa_air_rt_x64_tmpl.aln, one self-contained table per portable runtime source module so a change to one
-;;; module rewrites only its shard. Before writing anything it links every record with the shipped linker into three
-;;; modules per tier (fresh, label ids offset by a million, every string pre-interned) and requires exactly the live
-;;; compile into the same module each time.
+;;; module rewrites only its shard. Before writing anything it links every record with the shipped linker into up to
+;;; four modules per tier (fresh, label ids offset by a million, every string pre-interned, foreign static data
+;;; present) and requires exactly the live compile into the same module each time.
 ;;; Nothing in this file ships in the compiler.
 
 ;; Return the 64 table characters in value order.
@@ -447,9 +447,18 @@
     ((fx= (nth 1 (car evs)) 36) (xa-air-m4b-gen-preintern (cdr evs) (cdr (xa-cmod-intern-str (nth 2 (car evs)) mod))))
     (t (xa-air-m4b-gen-preintern (cdr evs) mod))))
 
-;; Require one routine's records to reproduce the live compile into a fresh module, a module whose label ids start a
-;; million higher, and a module that already holds the record's strings (so every intern takes the hit path), each
-;; built from the tier's fresh module `mod0`.
+;; Return a row's static data items as a module data list (newest first) with every label renamed `<label>_f`: data a
+;; routine compiled earlier into the same chunk could have emitted, so it holds pool entries for this routine's constants.
+(def xa-air-m4b-gen-foreign-data (items acc)
+  (if (null items)
+    acc
+    (let ((ins (car items)))
+      (xa-air-m4b-gen-foreign-data (cdr items)
+        (cons (if (or (fx= (car ins) 0) (fx= (car ins) 47)) (list (car ins) (cat (nth 1 ins) "_f")) ins) acc)))))
+
+;; Require one routine's records to reproduce the live compile into the tier's module `mod0`, one with label ids a million
+;; higher, one already holding the record's strings (every intern hits) and, with static data, one already holding a
+;; renamed copy of it (a live compile reusing another routine's FP pool entry would diverge from the record).
 (def xa-air-m4b-gen-verify-tier (row index ctx mod0 tier)
   (cond
     ((not (xa-air-m4b-gen-same-p row index ctx mod0))
@@ -458,6 +467,9 @@
      (error (cat "AIR M4b template record does not round-trip (" tier ", label ids offset): " (car row))))
     ((not (xa-air-m4b-gen-same-p row index ctx (xa-air-m4b-gen-preintern (reverse (nth 3 row)) mod0)))
      (error (cat "AIR M4b template record does not round-trip (" tier ", strings pre-interned): " (car row))))
+    ((and (pairp (nth 8 row))
+          (not (xa-air-m4b-gen-same-p row index ctx (xa-cmod-upd mod0 :data (xa-air-m4b-gen-foreign-data (nth 8 row) nil)))))
+     (error (cat "AIR M4b template record does not round-trip (" tier ", foreign data present): " (car row))))
     (t t)))
 
 ;; Require dependency prefixes to agree with the live raw scanner as well as round-tripping the machine bytes.
