@@ -988,6 +988,7 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 #      machine-code audit of every hand-emitted crypto leaf (`alien-ir-verify --ct-leaf` via
 #      `tests/crypto/ct_leaf_audit_test.aln`).
 #   7. PQ ACR TLS / QUIC suites (t63_acr_tls_aes256_mldsa_pq, t64_acr_quic_pq_hw_aead; x86-64 + qemu-aarch64).
+#   8. Repository crypto footgun audit, strict pure imports, and Web Live import-size budget.
 # Set VERIFY_CRYPTO_STRICT=1 to fail on any [SKIP].
 verify-crypto: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln

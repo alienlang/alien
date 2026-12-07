@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; From the repository root: PATH="$PWD/build:$PATH" tests/crypto/crypto_footgun_audit.aln
 ;;; The default is the fast source gate. Add --caps to also compile the pure crypto
-;;; import closure with --caps none --strict-types (a separate, slower check).
+;;; import closure with --caps none --strict-types and check the Web Live import-size budget.
 ;;; The fast source gate uses the builtin reader, not regexes over comments and strings.
 ;;; Reports the first issue per file. It recognizes names, byte transforms, and local let aliases;
 ;;; it does not infer interprocedural provenance or prove timing or TLS correctness.
@@ -19,6 +19,7 @@
 ;;; X.509 retains opt-in SHA-1 verification and legacy parsing/identifier derivation; TLS must not
 ;;; enable that policy by default. Git/FLAC checksums and WebSocket accept hashes are not authentication.
 
+(import exp.ct :as ct)
 (import exp.str :as s)
 (import exp.sh :as sh)
 
@@ -45,23 +46,25 @@
 
 ;; Recognize known auth operands and MAC producers without matching public ETags, JWT algs or key IDs.
 (def- auth-name-p ((n str)) -> bool
-  (or (s/starts-with n "hmac-")
-      (member n '("mac" "raw-mac" "expected-mac" "hmac-tag" "auth-tag" "csrf-token" "expected-token"
+  (and (fx>= (len n) 3) (or (s/starts-with n "hmac-")
+      (member n '("hmac" "api-key" "token" "access-token" "refresh-token" "bearer-token" "secret"
+                   "mac" "raw-mac" "expected-mac" "hmac-tag" "auth-tag" "csrf-token" "expected-token"
                    "cookie-tok" "req-tok" "stored-key" "recovered-stored" "got-sig" "exp-sig" "signature"
                    "sig-bytes" "binder" "verify-data" "expected-state" "expected-challenge" "session-id"
                    "got-auth" "want-auth" "argon2phc-hash" "reload-hmac-sha256" "expected-accept" "unmasked" "ct-tag"
                    "password" "attachgrant-session-id" "streamattachgrant-sid" "streamattachreq-sid" "streamsub-sid"
                    "ageheader-mac" "qpath-challenge" "oidcverifycfg-nonce"
                    "stored-hash" "password-hash" "challenge-response" "csrf-compute-mac" "tls13-finished-verify" "tls-psk-compute-binder"
-                   "aes256-gcm-tag" "poly1305-tag" "webhook-compute-mac"))))
+                   "aes256-gcm-tag" "poly1305-tag" "webhook-compute-mac")))))
 
 ;; Descend byte transforms used at comparison sites, but not public lengths or parser predicates.
 (def- auth-operand-p ((x any) (secrets (list str))) -> bool
-  (if (not (pairp x)) (or (auth-name-p (name x)) (member (name x) secrets))
+  (if (not (pairp x)) (and (symbolp x) (let ((n (name x))) (or (auth-name-p n) (member n secrets))))
     (let ((op (name (car x))))
-      (or (auth-name-p op)
+      (or (and (symbolp (car x)) (not (equal op "token")) (auth-name-p op))
           (and (member op '("sub" "slice" "car" "cdr" "at" "byte" "bytes-u32-at" "hex-encode"
-                            "hex" "trim-ows" "first" "rest" "nth" "ascii-lower" "base64url-nopad-encode" "compare"))
+                            "hex" "trim-ows" "first" "rest" "nth" "ascii-lower" "base64url-nopad-encode" "compare"
+                            "string-compare" "bytes-compare"))
                (auth-args-p (cdr x) secrets))))))
 
 ;; Preserve auth provenance across byte transformations regardless of the operand position.
@@ -82,6 +85,19 @@
            (equal (name (arg (arg x 1) 0)) "hmac-sha384-impl")
            (equal (name (arg (arg x 2) 0)) "unhex"))
       (and (equal p "lib/exp/ml/serve_gpu.aln") (equal fnm "shutdown-route") (equal x '(equal method "POST")))
+      ;; Public wire prefixes, encoding labels, and local transaction/cancellation counters.
+      (and (equal p "lib/exp/crypto_scram.aln") (equal fnm "scram-verify-server-final")
+           (member x '((string-eq-at got 0 "v=") (string-eq-at expected 0 "v="))))
+      (and (equal p "lib/exp/mvc/telemetry_core.aln") (equal fnm "bearer-hdr-matches-p") (equal x '(string-eq-at trimmed 0 "Bearer ")))
+      (and (equal p "lib/acr_grpc.aln")
+           (or (and (member fnm '("gs-cancel-pull" "gs-cancel-emit")) (equal x '(fx= (cdr w) token)))
+               (and (member fnm '("gs-await-emit" "gs-await-pull")) (equal x '(fx= tok token)))))
+      (and (equal p "lib/exp/touch/app.aln") (member fnm '("app-commit" "app-abort")) (equal x '(= token (appruntime-pending-token rt))))
+      (and (equal p "lib/exp/websocket.aln") (equal fnm "token-in") (equal x '(equal (trim-ows (sub s i e)) token)))
+      (and (equal p "lib/exp/web/http_cond.aln")
+           (or (and (equal fnm "coding-parse") (eq (arg x 0) 'equal) (eq (arg x 1) 's)
+                    (member (arg x 2) '("identity" "gzip" "x-gzip" "deflate" "zstd" "br")))
+               (and (equal fnm "commas") (equal x '(equal token "")))))
       ;; cron's mac is macro-expanded schedule text, not a message authentication code.
       (and (equal p "lib/exp/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))))
 
@@ -110,14 +126,13 @@
 
 ;; Catch known weak algorithm names and common suite spellings, not arbitrary substrings like 'desc'.
 (def- weak-p ((n str)) -> bool
-  (let ((lc (bytes-ascii-downcase n)))
-    (or (member lc '("md4" "md5" "sha1" "sha-1" "rc4" "arcfour" "des" "des3" "3des" "des-ede" "des-ede3" "ssh-rsa" "ssh-dss"
-                     "pg-md5-hex" "pg-md5-password" "pcm-md5" "md5-lanes" "md5-samples"))
-        (s/starts-with lc "sha1-") (s/starts-with lc "md5-")
-        (s/ends-with lc "-sha1") (s/ends-with lc "-md5")
-        (s/contains lc "-sha1-") (s/contains lc "-md5-")
-        (s/contains lc "_rc4_") (s/contains lc "_des_") (s/contains lc "_3des_")
-        (s/contains lc "rc4-") (s/contains lc "des-cbc") (s/contains lc "des-ede3-"))))
+  (and (fx>= (len n) 3) (let ((lc (bytes-ascii-downcase n)))
+    (or (and (s/contains lc "sha1") (or (equal lc "sha1") (s/starts-with lc "sha1-") (s/ends-with lc "-sha1") (s/contains lc "-sha1-")))
+        (and (s/contains lc "md5") (or (equal lc "md5") (s/starts-with lc "md5-") (s/ends-with lc "-md5") (s/contains lc "-md5-")))
+        (and (s/contains lc "rc4") (or (equal lc "rc4") (s/contains lc "_rc4_") (s/contains lc "rc4-")))
+        (and (s/contains lc "des") (or (member lc '("des" "des3" "3des" "des-ede" "des-ede3"))
+                                       (s/contains lc "_des_") (s/contains lc "_3des_") (s/contains lc "des-cbc") (s/contains lc "des-ede3-")))
+        (and (fx<= (len lc) 7) (member lc '("md4" "sha-1" "arcfour" "ssh-rsa" "ssh-dss")))))))
 
 ;; Compatibility entries do not exempt comparison, randomness, or TLS-default checks.
 (def- legacy-p ((p str) (fnm str) (n str)) -> bool
@@ -219,7 +234,8 @@
             (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal (arg x 11) 'insecure)))) "tls-default")
       ((and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal op "insecure")
             (not (equal x '(insecure (equal verify-opt "true"))))) "tls-default")
-      ((and (member op '("equal" "=" "eq" "string=" "string-equal" "bytes-equal" "bytes-eq" "fx="))
+      ((and (member op '("equal" "=" "eq" "string=" "string-equal" "bytes-equal" "bytes-eq" "fx="
+                         "string-eq-at" "string-compare" "bytes-compare"))
             (or (and (not (equal op "fx=")) (compare-helper-p p fnm))
                 (auth-args-p (cdr x) (aliases-auth aliases)))
             (not (public-comparison-p p fnm x))) "non-ct-compare")
@@ -288,10 +304,27 @@
       (scan-forms p "<top>" (at parsed 1) (security-path-p p) (jose-p p) (make-aliases nil nil))
       "reader-error")))
 
+;; Exercise chunk and tail mismatches, embedded NULs, and the public-length check.
+(def- ct-tests-p () -> bool
+  (let ((a (cat "AB" (bytes-byte 0) "CD")))
+    (and (ct/ct-eq "" "") (ct/ct-eq a (cat "AB" (bytes-byte 0) "CD"))
+         (not (ct/ct-eq a "ABXCD")) (not (ct/ct-eq a (cat "AB" (bytes-byte 0) "CE")))
+         (not (ct/ct-eq "AAAAA" "BAAAB"))
+         (not (ct/ct-eq a "AB")))))
+
 ;; Exercise the same source path as the file walk, including multiline and bar-quoted comparators.
 (def- self-tests-p () -> bool
   (let ((auth "lib/exp/web/auth.aln") (tls "lib/acr_tls.aln"))
     (and (equal (scan auth "(def verify (hmac-tag got) (|equal|\n ; multiline\n got hmac-tag))") "verify: non-ct-compare (equal)")
+         (equal (scan auth "(string-eq-at hmac-tag 0 got)") "<top>: non-ct-compare (string-eq-at)")
+         (equal (scan auth "(fx= (string-compare expected-mac got) 0)") "<top>: non-ct-compare (fx=)")
+         (equal (scan auth "(bytes-compare got bearer-token)") "<top>: non-ct-compare (bytes-compare)")
+         (equal (scan auth "(equal (hmac k m) tag)") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal api-key given)") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal token given)") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal access-token given)") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal refresh-token given)") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal secret given)") "<top>: non-ct-compare (equal)")
          (equal (scan auth "(= (cipher/hmac-sha256 secret msg) tag)") "<top>: non-ct-compare (=)")
          (equal (scan auth "(equal (hex hmac-tag) (hex got))") "<top>: non-ct-compare (equal)")
          (equal (scan auth "(read-file \"/proc/sys/kernel/random/uuid\")") "uuid-rng")
@@ -337,7 +370,7 @@
 ;; Discover the pure crypto family automatically; SecretBuf adapters intentionally need capabilities.
 (def- pure-module-p ((p str)) -> bool
   (and (not (member p '("lib/exp/crypto_secret.aln" "lib/exp/crypto_secret_ops.aln")))
-       (or (member p '("lib/exp/crypto.aln" "lib/exp/asn1.aln" "lib/exp/argon2.aln" "lib/exp/noise.aln" "lib/exp/age.aln" "lib/exp/webauth.aln" "lib/exp/x509.aln"))
+       (or (member p '("lib/exp/ct.aln" "lib/exp/crypto.aln" "lib/exp/asn1.aln" "lib/exp/argon2.aln" "lib/exp/noise.aln" "lib/exp/age.aln" "lib/exp/webauth.aln" "lib/exp/x509.aln"))
            (s/starts-with p "lib/exp/crypto_") (s/starts-with p "lib/exp/x509_")
            (s/starts-with p "lib/exp/webauth_") (s/starts-with p "lib/exp/asn1_") (s/starts-with p "lib/exp/noise_")
            (s/starts-with p "lib/exp/age_") (s/starts-with p "lib/exp/ssh_") (equal p "lib/exp/ssh.aln"))))
@@ -357,7 +390,20 @@
         ((null (sh/sys-which (car tools))) (car tools))
         (t (missing-tool (cdr tools)))))
 
-;; Compile once in a private temp directory; failed builds do not count as a pass.
+;; Budget a minimal x86-64 Linux importer, including unreferenced exported Web Live APIs.
+;; The pre-regression build was about 700 KB; the full crypto dependency pushed it over 1.1 MB.
+(def- check-live-size ((compiler str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((src (cat dir "/live.aln")) (bin (cat dir "/live"))
+         (_ (write-file src "(import exp.web.live)\n(def main () -> i64 0)\n"))
+         (r (sh/exec-cmd (list compiler "--target" "x86-64-linux" "-O1" "--lib-dir" "lib" "--file" src "--bin" bin) nil))
+         (size (sh/file-size bin)))
+    (cond
+      ((or (not (fx= (at r 0) 0)) (null size) (fx<= size 0))
+       (print (cat "[FAIL] Web Live importer build\n" (at r 1) (at r 2))) 1)
+      ((fx> size 819200) (print (cat "[FAIL] Web Live import-size budget: " (str size) " > 819200 B")) 1)
+      (t (print (cat "[PASS] Web Live import-size budget: " (str size) " <= 819200 B")) 0))))
+
+;; Compile the inventory in a private temp directory; failed builds do not count as a pass.
 (def- compile-modules ((files (list str))) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((compiler (sh/realpath-existing "build/alien")) (mods (imports files 0 (list "(def main () -> i64 0)\n"))))
     (cond
@@ -370,7 +416,8 @@
                     (r (sh/exec-cmd (list compiler "--no-shake" "--caps" "none" "--strict-types" "--lib-dir" "lib"
                                           "--file" src "--bin" (cat dir "/audit")) nil)))
                (if (fx= (at r 0) 0)
-                 (progn (print (cat "[PASS] " (str (car mods)) " pure crypto modules (--caps none --strict-types)")) 0)
+                 (progn (print (cat "[PASS] " (str (car mods)) " pure crypto modules (--caps none --strict-types)"))
+                   (check-live-size compiler dir))
                  (progn (print (cat "[FAIL] pure crypto compile\n" (at r 1) (at r 2))) 1)))))))))
 
 ;; Fail the compile gate if one of the helper commands cannot be run.
@@ -398,5 +445,5 @@
     (cond
       ((not (or (null args) (equal args '("--caps")) (equal args '("--source-only"))))
        (print "usage: crypto_footgun_audit.aln [--caps | --source-only]") 2)
-      ((not (self-tests-p)) (print "[FAIL] crypto footgun rule self-tests") 1)
+      ((not (and (ct-tests-p) (self-tests-p))) (print "[FAIL] crypto comparison or footgun rule self-tests") 1)
       (t (run-audit (equal args '("--caps")))))))
