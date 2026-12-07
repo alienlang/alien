@@ -310,11 +310,9 @@
           (fx< (string-find st-out "found=" 0) 0)))
     ((fx< (string-find log "(INJECTED)" 0) 0) nil)
     ((fx>= (string-find inj "renameat:error=" 0) 0)
-     ;; sys-rename returns nil on EIO without throwing; verify EIO left pager.db.vac intact or caused non-zero err.
-     (or (fx< (string-find st-out "found=1" 0) 0)
-         vac-exists
-         (and (fx>= (string-find st-out "err=" 0) 0)
-              (fx< (string-find st-out "err=0" 0) 0))))
+     ;; sys-rename EIO must roll back with PV-ERR-SWAP (val=4), found=0, and pager.db.vac unlinked.
+     (and (fx>= (string-find st-out (cat "found=0 val=" (str (pv/PV-ERR-SWAP))) 0) 0)
+          (not vac-exists)))
     (t
      (and (fx< (string-find st-out "found=1" 0) 0)
           (or (not (fx= st-rc 0))
