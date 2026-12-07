@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 30 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 31 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_t21_bor_head_p/1, xar_t21_bor_type_p/1, xar_t21_bor_base_head/1, xar_t21_bor_erase/1, xar_t21_bor_view/5, xar_t21_bor_view_cpp/4, xar_t21_py_bor_imports/1, xar_t21_bor_comment/3, xar_t21_prescan_borfns/3, xar_t21_rust_bor_slots/3, xar_t21_rust_bor_vars/2, xar_t21_rust_bor_let_vars/3, xar_t21_rust_bor_shadow/2, xar_t21_pat_binders/2, xar_t21_rust_is_bor_var_p/2, xar_t21_rust_bor_call_args/5]).
 
@@ -227,11 +227,43 @@ xar_t21_bor_view(Ty, Lang, Kw, Env, Stbl) ->
             end
     end.
 
-%% Render a borrowed C++20 parameter type as `const T&`, keeping any trailing record block comment outside `&`.
+%% Index of the first ` /* ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
+%% or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap /* record */>` stay put.
+% local
+% -spec xar_t21_cpp_top_cmt(string(), integer(), integer()) -> integer().
+xar_t21_cpp_top_cmt(B, I, Depth) ->
+    case (al_wrap((I + 1)) >= al_len(B)) of
+        true -> -1;
+        false -> case ((al_at(B, I) =:= 47) andalso (al_at(B, al_wrap((I + 1))) =:= 42)) of
+            true -> case (Depth =:= 0) of
+                true ->
+                    case ((I > 0) andalso (al_at(B, al_wrap((I - 1))) =:= 32)) of
+                        true -> al_wrap((I - 1));
+                        false -> I
+                    end;
+                false ->
+                    E = string_find(B, "*/", al_wrap((I + 2))),
+                    case (E < 0) of
+                        true -> -1;
+                        false -> xar_t21_cpp_top_cmt(B, al_wrap((E + 2)), Depth)
+                    end
+            end;
+            false -> case ((al_at(B, I) =:= 60) orelse (al_at(B, I) =:= 40)) of
+                true -> xar_t21_cpp_top_cmt(B, al_wrap((I + 1)), al_wrap((Depth + 1)));
+                false -> case (((al_at(B, I) =:= 62) andalso (not ((I > 0) andalso (al_at(B, al_wrap((I - 1))) =:= 45)))) orelse
+                    (al_at(B, I) =:= 41)) of
+                    true -> xar_t21_cpp_top_cmt(B, al_wrap((I + 1)), al_wrap((Depth - 1)));
+                    false -> xar_t21_cpp_top_cmt(B, al_wrap((I + 1)), Depth)
+                end
+            end
+        end
+    end.
+
+%% Render a borrowed C++20 parameter type as `const T&`, keeping a trailing top-level block comment outside `&`.
 % -spec xar_t21_bor_view_cpp(any(), any(), any(), any()) -> string().
 xar_t21_bor_view_cpp(Ty, Kw, Env, Stbl) ->
     B = xar_cpp_render_type(xar_t21_bor_erase(Ty), Kw, Env, Stbl),
-    Cpos = string_find(B, " /* ", 0),
+    Cpos = xar_t21_cpp_top_cmt(B, 0, 0),
     case (Cpos >= 0) of
         true -> ("const " ++ al_sub(B, 0, Cpos) ++ "&" ++ al_sub(B, Cpos, al_len(B)));
         false -> ("const " ++ B ++ "&")

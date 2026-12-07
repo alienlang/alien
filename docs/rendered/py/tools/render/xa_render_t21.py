@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 30 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 31 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from collections.abc import Mapping, Sequence
 # Alien semantics helpers used below
@@ -223,10 +223,36 @@ def xar_t21_bor_view(ty, lang: str, kw, env, stbl) -> str:
         else:
             return xar_render_type_in(ety, lang, kw, env, stbl)
 
-# Render a borrowed C++20 parameter type as `const T&`, keeping any trailing record block comment outside `&`.
+# Index of the first ` /* ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
+# or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap /* record */>` stay put.
+# local
+def xar_t21_cpp_top_cmt(b: str, i: int, depth: int) -> int:
+    if (al_wrap((i + 1)) >= al_len(b)):
+        return -1
+    elif (al_num_eq(al_at(b, i), 47) and al_num_eq(al_at(b, al_wrap((i + 1))), 42)):
+        if al_num_eq(depth, 0):
+            if ((i > 0) and al_num_eq(al_at(b, al_wrap((i - 1))), 32)):
+                return al_wrap((i - 1))
+            else:
+                return i
+        else:
+            e = string_find(b, "*/", al_wrap((i + 2)))
+            if (e < 0):
+                return -1
+            else:
+                return xar_t21_cpp_top_cmt(b, al_wrap((e + 2)), depth)
+    elif (al_num_eq(al_at(b, i), 60) or al_num_eq(al_at(b, i), 40)):
+        return xar_t21_cpp_top_cmt(b, al_wrap((i + 1)), al_wrap((depth + 1)))
+    elif ((al_num_eq(al_at(b, i), 62) and (not ((i > 0) and al_num_eq(al_at(b, al_wrap((i - 1))), 45)))) or
+        al_num_eq(al_at(b, i), 41)):
+        return xar_t21_cpp_top_cmt(b, al_wrap((i + 1)), al_wrap((depth - 1)))
+    else:
+        return xar_t21_cpp_top_cmt(b, al_wrap((i + 1)), depth)
+
+# Render a borrowed C++20 parameter type as `const T&`, keeping a trailing top-level block comment outside `&`.
 def xar_t21_bor_view_cpp(ty, kw, env, stbl) -> str:
     b = xar_cpp_render_type(xar_t21_bor_erase(ty), kw, env, stbl)
-    cpos = string_find(b, " /* ", 0)
+    cpos = xar_t21_cpp_top_cmt(b, 0, 0)
     if (cpos >= 0):
         return ("const " + al_sub(b, 0, cpos) + "&" + al_sub(b, cpos, al_len(b)))
     else:

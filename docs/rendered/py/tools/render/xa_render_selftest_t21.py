@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 10 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 12 fns, 0 structs | 5 effectful]
 # effects: sys-exec=4
 from __future__ import annotations
 from collections.abc import Mapping, Sequence
@@ -228,6 +228,42 @@ def xar_t21b_run_cpp(td, cpp: str, want: str) -> bool:
                 print(("  t21b-borrows cpp run: got=" + xar_trim(head(tail(rr))) + " want=" + want))
                 return None
 
+# C++20 fixture whose borrowed element types carry their own record/length comments inside template arguments.
+# local
+def xar_t21b_cpp_nested_src() -> str:
+    return ("(def- mk-k ((k i64)) -> (record (:k i64)) (map ':k k))\n" + "(def- nrec ((rs (&vec (record (:k i64))))) -> i64 (+ (len rs) (get (vec-ref rs 0) ':k)))\n" + "(def- nrec1 ((r (&record (:k i64)))) -> i64 (get r ':k))\n" + "(def- nopt ((os (&vec (? (record (:k i64)))))) -> i64 (len os))\n" + "(def- nlen ((vv (&vec (vec i64 3)))) -> i64 (len vv))\n" + "(def- nkey ((m (&map (record (:k i64)) i64))) -> i64 (len m))\n" + "(def- nfns ((fs (&vec (fn ((record (:k i64))) i64)))) -> i64 (len fs))\n" + "(def- nfix ((v (&vec i64 3))) -> i64 (len v))\n" + "(def run-bor () -> i64\n" + "  (let* (((rs (vec (record (:k i64)))) (vec (mk-k 5) (mk-k 6))))\n" + "    (+ (nrec rs) (nrec1 (mk-k 3)))))\n")
+
+# A borrowed C++20 parameter is `const T&` around the whole type: the `&` goes before a top-level trailing comment
+# only, never into a nested `std::vector<AlMap /* record */>` argument (which formed `std::vector<AlMap&>`).
+# local
+# !caps: (!io !fs !exec)
+def xar_t21b_chk_cpp_nested(td) -> bool:
+    src = xar_t21b_cpp_nested_src()
+    cpp = xar_st_m_rs(src, tail(xar_parse_lisp(src)), "cpp", None)
+    shape_ok = (
+        (
+            al_bool((not al_truthy(xar_str_contains_p(cpp, "AlMap& /* record {:k: int64_t} */>")))) and
+            (
+                al_bool((not al_truthy(xar_str_contains_p(cpp, "AlMap& /* record {:k: int64_t} */)")))) and
+                al_bool((not al_truthy(xar_str_contains_p(cpp, "int64_t>& /* len=3 */>"))))
+            )
+        )
+        if al_truthy(xar_has_all(
+            cpp,
+            "const std::vector<AlMap /* record {:k: int64_t} */>& rs",
+            "const AlMap& /* record {:k: int64_t} */ r",
+            "const std::vector<std::optional<AlMap /* record {:k: int64_t} */>>& os",
+            "const std::vector<std::vector<int64_t> /* len=3 */>& vv",
+            "const std::unordered_map<AlMap /* record {:k: int64_t} */, int64_t>& m",
+            "const std::vector<std::function<int64_t(AlMap /* record {:k: int64_t} */)>>& fs",
+            "const std::vector<int64_t>& /* len=3 */ v"
+        ))
+        else None
+    )
+    if (not al_truthy(shape_ok)):
+        print("  t21b-borrows cpp nested: a borrow `&` landed inside a template argument")
+    return (xar_t21b_run_cpp(td, cpp, "10") if al_truthy(shape_ok) else None)
+
 # Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 # local
 # !caps: (!io !fs !exec)
@@ -365,14 +401,19 @@ def xar_st_t18c_borrows(td) -> bool:
     sl = xar_t21b_live_src()
     fl = tail(xar_parse_lisp(sl))
     tc_ok = xar_t21b_check_toolchains(td, xar_st_m_rs(sl, fl, "py", None), xar_st_m_rs(sl, fl, "js", None), xar_st_m_rs(sl, fl, "ts", None), xar_st_m_rs(sl, fl, "rust", None), xar_st_m_rs(sl, fl, "cpp", None), xar_st_m_rs(sl, fl, "go", None), xar_st_m_rs(sl, fl, "erl", None), xar_st_m_rs(sl, fl, "swift", None), xar_st_m_rs(sl, fl, "kotlin", None))
-    ok = ((tc_ok if al_truthy(s_ok) else None) if al_truthy(p_ok) else None)
+    nest_ok = xar_t21b_chk_cpp_nested(td)
+    ok = (
+        ((nest_ok if al_truthy(tc_ok) else None) if al_truthy(s_ok) else None)
+        if al_truthy(p_ok)
+        else None
+    )
     return xar_st_report(
         "t21b-borrow-views (9 views + compact + live toolchains)",
         ok,
         (
-            "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, and live toolchains OK"
+            "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK"
             if al_truthy(ok)
-            else ("primary=" + str(p_ok) + " secondary=" + str(s_ok) + " toolchains=" + str(tc_ok))
+            else ("primary=" + str(p_ok) + " secondary=" + str(s_ok) + " toolchains=" + str(tc_ok) + " cpp-nested=" + str(nest_ok))
         )
     )
 
