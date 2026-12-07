@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 188 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 202 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -440,23 +440,87 @@ def xa_air_pwf_add_preds(edges, b, pm):
             else map_put(pm, tg, cons([b, nth(1, e), nth(2, e)], (None if (old is None) else old)))
         ))
 
+# Edges of a `switch` terminator `term` as `(target-index arm args)`, one per `sw-arm` and one for the default in
+# operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
+# scrutinee is not a `sw-arm` or `blk-ref` of a known block.
+def xa_air_pwf_sw_edges(term, blkidx):
+    if ((not (term is None)) and
+        al_equal(str(xa_air_term_op(term)), "switch") and
+        pairp(xa_air_term_args(term))):
+        return xa_air_pwf_sw_ops(tail(xa_air_term_args(term)), 3, blkidx, None)
+    else:
+        return None
+
+# Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges).
+def xa_air_pwf_sw_ops(ops, k, blkidx, acc):
+    if (ops is None):
+        return reverse(acc)
+    else:
+        o = head(ops)
+        r = (None if (not pairp(o)) else (o if al_eq(xa_air_v_op_tag(o), sym("blk-ref")) else (nth(2, o) if (al_eq(xa_air_v_op_tag(o), sym("sw-arm")) and
+            pairp(tail(o)) and
+            pairp(tail(tail(o))) and
+            pairp(nth(2, o)) and
+            al_eq(xa_air_v_op_tag(nth(2, o)), sym("blk-ref"))) else None)))
+        tg = (None if (r is None) else blkidx.get(xa_air_v_op_arg1(r)))
+        if (tg is None):
+            return None
+        else:
+            return xa_air_pwf_sw_ops(tail(ops), al_wrap((k + 1)), blkidx, cons([tg, k, xa_air_v_op_arg2(r)], acc))
+
+# True when some in-edge of `es` is a switch edge (arm 3 or more).
+def xa_air_pwf_sw_in_p(es):
+    if (es is None):
+        return None
+    elif (nth(1, head(es)) >= 3):
+        return True
+    else:
+        return xa_air_pwf_sw_in_p(tail(es))
+
+# True when every in-edge of `es` is a switch edge from block `s`.
+def xa_air_pwf_one_sw_p(es, s):
+    if (es is None):
+        return True
+    elif (al_num_eq(nth(0, head(es)), s) and (nth(1, head(es)) >= 3)):
+        return xa_air_pwf_one_sw_p(tail(es), s)
+    else:
+        return None
+
+# Irregular set `irr` with each block of `ks` (predecessor map `pm`) that a switch edge enters added, unless all its
+# in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
+# every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
+def xa_air_pwf_sw_irr(ks, pm, blocks, irr):
+    if (ks is None):
+        return irr
+    else:
+        es = pm.get(head(ks))
+        return xa_air_pwf_sw_irr(tail(ks), pm, blocks, (
+            map_put(irr, head(ks), True)
+            if (al_truthy(xa_air_pwf_sw_in_p(es)) and
+                (not ((xa_air_blk_params(al_vec_ref(blocks, head(ks))) is None) and
+                    al_truthy(xa_air_pwf_one_sw_p(es, nth(0, head(es)))))))
+            else irr
+        ))
+
 # Predecessor map and irregular-target set of the blocks `b..nb-1`: `(preds . irregular)`. Instruction operands that
-# name blocks (case dispatch, catch entry) and terminators other than `jump`/`br` make their targets irregular.
+# name blocks (case dispatch, catch entry) and terminators other than `jump`, `br` and `switch` make their targets
+# irregular, and so does a switch edge into a block with parameters or another predecessor (xa-air-pwf-sw-irr).
 def xa_air_pwf_cfg(blocks, b, nb, blkidx, pm, irr):
     if (b >= nb):
-        return cons(pm, irr)
+        return cons(pm, xa_air_pwf_sw_irr(map_keys(pm), pm, blocks, irr))
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
         term = xa_air_blk_term(blk)
         edges = xa_air_pwf_edges(term, b, blkidx)
+        sw = (None if ((term is None) or pairp(edges)) else xa_air_pwf_sw_edges(term, blkidx))
         irr1 = xa_air_pwf_irr_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, irr)
         irr2 = (
             irr1
-            if ((term is None) or pairp(edges))
+            if ((term is None) or pairp(edges) or pairp(sw))
             else xa_air_pwf_irr_stk(xa_air_term_args(term), blkidx, irr1)
         )
-        return xa_air_pwf_cfg(blocks, al_wrap((b + 1)), nb, blkidx, xa_air_pwf_add_preds(edges, b, pm), irr2)
+        return xa_air_pwf_cfg(blocks, al_wrap((b + 1)), nb, blkidx, xa_air_pwf_add_preds((edges if pairp(edges) else sw), b, pm), irr2)
 
 # Irregular targets named by the instruction operands `i..n-1` of one block.
 def xa_air_pwf_irr_insts(insts, i, n, blkidx, irr):
@@ -1077,18 +1141,114 @@ def xa_air_pwf_barrier_p(b, blk, es, irr, rn):
         )
     )
 
-# True when the second walk may carry proofs into cycle header `blk`: at most 6 parameters. A flag is one more value
-# live around the whole loop, and in a loop that already carries more (bench/tsdb's 13-parameter Gorilla encoder,
-# whose appends run only every few iterations) the extra spill cost more than the skipped checks saved.
-def xa_air_pwf_carry_ok_p(blk):
-    return al_bool((xa_list_len(xa_air_blk_params(blk)) <= 6))
+# True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
+# `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
+# in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
+# every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
+# sandbox, subtag and ownership checks each time, which outweighs that spill.
+def xa_air_pwf_carry_ok_p(blk, b, ev):
+    return (al_bool((xa_list_len(xa_air_blk_params(blk)) <= 6)) or al_bool((b in ev)))
+
+# Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
+def xa_air_pwf_latches(es, rb, rn, acc):
+    if (es is None):
+        return acc
+    else:
+        rp = xa_air_opt_rn_get(rn, nth(0, head(es)))
+        return xa_air_pwf_latches(tail(es), rb, rn, (cons(nth(0, head(es)), acc) if ((rp is None) or (rb is None) or (rp >= rb)) else acc))
+
+# Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`.
+def xa_air_pwf_succ_map(ks, preds, m):
+    if (ks is None):
+        return m
+    else:
+        return xa_air_pwf_succ_map(tail(ks), preds, xa_air_pwf_succ_add(preds.get(head(ks)), head(ks), m))
+
+# Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`.
+def xa_air_pwf_succ_add(es, tg, m):
+    if (es is None):
+        return m
+    else:
+        old = m.get(nth(0, head(es)))
+        return xa_air_pwf_succ_add(tail(es), tg, map_put(m, nth(0, head(es)), cons(tg, (None if (old is None) else old))))
+
+# True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
+# block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
+def xa_air_pwf_avoid_p(wl, b, hs, ls, succ, seen):
+    if (wl is None):
+        return None
+    else:
+        x = head(wl)
+        if ((x in hs) or (x in seen)):
+            return xa_air_pwf_avoid_p(tail(wl), b, hs, ls, succ, seen)
+        elif (x in ls):
+            return True
+        elif al_num_eq(x, b):
+            return xa_air_pwf_avoid_p(tail(wl), b, hs, ls, succ, seen)
+        else:
+            return xa_air_pwf_avoid_p(xa_rev_prepend(succ.get(x), tail(wl)), b, hs, ls, succ, map_put(seen, x, True))
+
+# Set of the check blocks H of the update sites `sites`.
+def xa_air_pwf_site_hs(sites, m):
+    if (sites is None):
+        return m
+    else:
+        return xa_air_pwf_site_hs(tail(sites), map_put(m, nth(0, head(sites)), True))
+
+# Set `m` of the elements of the list `xs`.
+def xa_air_pwf_set_of(xs, m):
+    if (xs is None):
+        return m
+    else:
+        return xa_air_pwf_set_of(tail(xs), map_put(m, head(xs), True))
+
+# True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`).
+def xa_air_pwf_disp_in_p(es, blocks):
+    if (es is None):
+        return None
+    elif al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, nth(0, head(es)))), "lv-wdisp")):
+        return True
+    else:
+        return xa_air_pwf_disp_in_p(tail(es), blocks)
+
+# True when cycle header `blk` (in-edges `es`) heads a loop of a writable-versioned pair (xa-air-opt-loop-bce-apply):
+# the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
+# checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
+def xa_air_pwf_versioned_p(blk, es, blocks):
+    return al_or(
+        xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "lv-wfh"),
+        lambda: xa_air_pwf_disp_in_p(es, blocks)
+    )
+
+# Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
+# runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
+# added to `acc`.
+def xa_air_pwf_every_hdrs(rpo, blocks, preds, rn, hs, succ, acc):
+    if (rpo is None):
+        return acc
+    else:
+        b = head(rpo)
+        blk = al_vec_ref(blocks, b)
+        es = preds.get(b)
+        rb = xa_air_opt_rn_get(rn, b)
+        return xa_air_pwf_every_hdrs(tail(rpo), blocks, preds, rn, hs, succ, (
+            map_put(acc, b, True)
+            if ((xa_list_len(xa_air_blk_params(blk)) > 6) and
+                pairp(es) and
+                al_truthy(xa_air_pwf_retreat_p(es, rb, rn)) and
+                (not al_truthy(xa_air_pwf_versioned_p(blk, es, blocks))) and
+                ((b in hs) or
+                    (not al_truthy(xa_air_pwf_avoid_p(succ.get(b), b, hs, xa_air_pwf_set_of(xa_air_pwf_latches(es, rb, rn, None), {}), succ, {})))))
+            else acc
+        ))
 
 # Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits fl hdrs)`, `exits` mapping each walked
 # block to the proofs at the end of its instructions and `hdrs` the cycle headers that may carry proofs. The first
 # walk (`pass2` nil) starts every cycle header empty; the second (`pass2` its dominance data, see
-# xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p), with the first walk's exits seeded into `exits`
-# (every block's own entry is rewritten before a later block reads it, so only back edges see a seeded state).
-def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs):
+# xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
+# exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
+# a seeded state).
+def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, ev):
     if (rpo is None):
         return [exits, fl, hdrs]
     else:
@@ -1097,7 +1257,7 @@ def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs):
         es = preds.get(b)
         hard = xa_air_pwf_barrier_p(b, blk, es, irr, rn)
         cyc = (xa_air_pwf_retreat_p(es, xa_air_opt_rn_get(rn, b), rn) if (not al_truthy(hard)) else None)
-        carry = (xa_air_pwf_carry_ok_p(blk) if al_truthy(cyc) else None)
+        carry = (xa_air_pwf_carry_ok_p(blk, b, ev) if al_truthy(cyc) else None)
         jr = (
             cons({}, fl)
             if (al_truthy(hard) or (al_truthy(cyc) and (not (al_truthy(pass2) and al_truthy(carry)))))
@@ -1105,7 +1265,7 @@ def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs):
         )
         insts = xa_air_blk_insts(blk)
         st = xa_air_pwf_xfer(insts, 0, xa_air_v_ninsts(insts), head(jr))
-        return xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (map_put(hdrs, b, True) if al_truthy(carry) else hdrs))
+        return xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (map_put(hdrs, b, True) if al_truthy(carry) else hdrs), ev)
 
 # Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 # check block H: proof t (H's checks are redundant) or the flag that proves it.
@@ -1364,14 +1524,16 @@ def xa_air_pwf_assemble(bv, i, nb, hmap, extra, acc):
 
 # Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
 # the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
-# dominance data its header joins need. Returns `(exits fl hdrs)`.
-def xa_air_pwf_walks(rr, blocks, preds, irr, wsite, fl0):
-    w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, {}, fl0, None, {})
+# dominance data its header joins need. The cycle headers with more than six parameters that may carry
+# (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+def xa_air_pwf_walks(rr, blocks, preds, irr, wsite, fl0, sites):
+    ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_pwf_site_hs(sites, {}), xa_air_pwf_succ_map(map_keys(preds), preds, {}), {})
+    w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, {}, fl0, None, {}, ev)
     if al_num_eq(al_len(nth(2, w1)), 0):
         return w1
     else:
         fl1 = nth(1, w1)
-        return xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), [nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], xa_air_pwf_dom_info(rr, blocks, al_len(blocks), preds), {})
+        return xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), [nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], xa_air_pwf_dom_info(rr, blocks, al_len(blocks), preds), {}, ev)
 
 # Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 # first-walk flag that the second walk did not recreate; a 0 always runs the checks).
@@ -1410,7 +1572,7 @@ def xa_air_pwf_run(fn, blocks, nb):
     wr = (
         None
         if (sites is None)
-        else xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, {}), [0, None, xa_air_fn_valtbl(fn), blkidx, {}])
+        else xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, {}), [0, None, xa_air_fn_valtbl(fn), blkidx, {}], sites)
     )
     decs = (None if (wr is None) else xa_air_pwf_decide(sites, nth(0, wr), None))
     if (decs is None):

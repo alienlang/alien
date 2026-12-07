@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 202 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -489,20 +489,103 @@ export function xaAirPwfAddPreds(edges: unknown, b: unknown, pm: unknown): unkno
 }
 
 /**
+ * Edges of a `switch` terminator `term` as `(target-index arm args)`, one per `sw-arm` and one for the default in
+ * operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
+ * scrutinee is not a `sw-arm` or `blk-ref` of a known block.
+ */
+export function xaAirPwfSwEdges(term: unknown, blkidx: unknown): unknown {
+  if (((!(term === null)) &&
+    al_equal(al_str(xaAirTermOp(term)), "switch") &&
+    pairp(xaAirTermArgs(term)))) {
+    return xaAirPwfSwOps(tail(xaAirTermArgs(term)), 3n, blkidx, null);
+  } else {
+    return null;
+  }
+}
+
+/** Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges). */
+export function xaAirPwfSwOps(ops: unknown, k: unknown, blkidx: unknown, acc: unknown): unknown {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const o = head(ops);
+    const r = ((!pairp(o)) ? null : (al_eq(xaAirVOpTag(o), sym("blk-ref")) ? o : ((al_eq(xaAirVOpTag(o), sym("sw-arm")) &&
+      pairp(tail(o)) &&
+      pairp(tail(tail(o))) &&
+      pairp(nth(2n, o)) &&
+      al_eq(xaAirVOpTag(nth(2n, o)), sym("blk-ref"))) ? nth(2n, o) : null)));
+    const tg = ((r === null) ? null : (blkidx.get(xaAirVOpArg1(r)) ?? null));
+    if ((tg === null)) {
+      return null;
+    } else {
+      return xaAirPwfSwOps(tail(ops), al_wrap((k + 1n)), blkidx, cons([tg, k, xaAirVOpArg2(r)], acc));
+    }
+  }
+}
+
+/** True when some in-edge of `es` is a switch edge (arm 3 or more). */
+export function xaAirPwfSwInP(es: unknown): unknown {
+  if ((es === null)) {
+    return null;
+  } else if ((nth(1n, head(es)) >= 3n)) {
+    return true;
+  } else {
+    return xaAirPwfSwInP(tail(es));
+  }
+}
+
+/** True when every in-edge of `es` is a switch edge from block `s`. */
+export function xaAirPwfOneSwP(es: unknown, s: unknown): unknown {
+  if ((es === null)) {
+    return true;
+  } else if (((nth(0n, head(es)) === s) && (nth(1n, head(es)) >= 3n))) {
+    return xaAirPwfOneSwP(tail(es), s);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Irregular set `irr` with each block of `ks` (predecessor map `pm`) that a switch edge enters added, unless all its
+ * in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
+ * every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
+ */
+export function xaAirPwfSwIrr(ks: unknown, pm: unknown, blocks: unknown, irr: unknown): unknown {
+  if ((ks === null)) {
+    return irr;
+  } else {
+    const es = (pm.get(head(ks)) ?? null);
+    return xaAirPwfSwIrr(tail(ks), pm, blocks, (
+      (al_truthy(xaAirPwfSwInP(es)) &&
+        (!((xaAirBlkParams(al_vec_ref(blocks, head(ks))) === null) &&
+          al_truthy(xaAirPwfOneSwP(es, nth(0n, head(es)))))))
+        ? mapPut(irr, head(ks), true)
+        : irr
+    ));
+  }
+}
+
+/**
  * Predecessor map and irregular-target set of the blocks `b..nb-1`: `(preds . irregular)`. Instruction operands that
- * name blocks (case dispatch, catch entry) and terminators other than `jump`/`br` make their targets irregular.
+ * name blocks (case dispatch, catch entry) and terminators other than `jump`, `br` and `switch` make their targets
+ * irregular, and so does a switch edge into a block with parameters or another predecessor (xa-air-pwf-sw-irr).
  */
 export function xaAirPwfCfg(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, pm: unknown, irr: unknown): unknown {
   if ((b >= nb)) {
-    return cons(pm, irr);
+    return cons(pm, xaAirPwfSwIrr(mapKeys(pm), pm, blocks, irr));
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
     const term = xaAirBlkTerm(blk);
     const edges = xaAirPwfEdges(term, b, blkidx);
+    const sw = (((term === null) || pairp(edges)) ? null : xaAirPwfSwEdges(term, blkidx));
     const irr1 = xaAirPwfIrrInsts(insts, 0n, xaAirVNinsts(insts), blkidx, irr);
-    const irr2 = (((term === null) || pairp(edges)) ? irr1 : xaAirPwfIrrStk(xaAirTermArgs(term), blkidx, irr1));
-    return xaAirPwfCfg(blocks, al_wrap((b + 1n)), nb, blkidx, xaAirPwfAddPreds(edges, b, pm), irr2);
+    const irr2 = (
+      ((term === null) || pairp(edges) || pairp(sw))
+        ? irr1
+        : xaAirPwfIrrStk(xaAirTermArgs(term), blkidx, irr1)
+    );
+    return xaAirPwfCfg(blocks, al_wrap((b + 1n)), nb, blkidx, xaAirPwfAddPreds((pairp(edges) ? edges : sw), b, pm), irr2);
   }
 }
 
@@ -1247,22 +1330,139 @@ export function xaAirPwfBarrierP(b: unknown, blk: unknown, es: unknown, irr: unk
 }
 
 /**
- * True when the second walk may carry proofs into cycle header `blk`: at most 6 parameters. A flag is one more value
- * live around the whole loop, and in a loop that already carries more (bench/tsdb's 13-parameter Gorilla encoder,
- * whose appends run only every few iterations) the extra spill cost more than the skipped checks saved.
+ * True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
+ * `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
+ * in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
+ * every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
+ * sandbox, subtag and ownership checks each time, which outweighs that spill.
  */
-export function xaAirPwfCarryOkP(blk: unknown): unknown {
-  return al_bool((xaListLen(xaAirBlkParams(blk)) <= 6n));
+export function xaAirPwfCarryOkP(blk: unknown, b: unknown, ev: unknown): unknown {
+  return (al_bool((xaListLen(xaAirBlkParams(blk)) <= 6n)) || al_bool(ev.has(b)));
+}
+
+/** Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`. */
+export function xaAirPwfLatches(es: unknown, rb: unknown, rn: unknown, acc: unknown): unknown {
+  if ((es === null)) {
+    return acc;
+  } else {
+    const rp = xaAirOptRnGet(rn, nth(0n, head(es)));
+    return xaAirPwfLatches(tail(es), rb, rn, (((rp === null) || (rb === null) || (rp >= rb)) ? cons(nth(0n, head(es)), acc) : acc));
+  }
+}
+
+/** Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`. */
+export function xaAirPwfSuccMap(ks: unknown, preds: unknown, m: unknown): unknown {
+  if ((ks === null)) {
+    return m;
+  } else {
+    return xaAirPwfSuccMap(tail(ks), preds, xaAirPwfSuccAdd((preds.get(head(ks)) ?? null), head(ks), m));
+  }
+}
+
+/** Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`. */
+export function xaAirPwfSuccAdd(es: unknown, tg: unknown, m: unknown): unknown {
+  if ((es === null)) {
+    return m;
+  } else {
+    const old = (m.get(nth(0n, head(es))) ?? null);
+    return xaAirPwfSuccAdd(tail(es), tg, mapPut(m, nth(0n, head(es)), cons(tg, ((old === null) ? null : old))));
+  }
+}
+
+/**
+ * True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
+ * block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
+ */
+export function xaAirPwfAvoidP(wl: unknown, b: unknown, hs: unknown, ls: unknown, succ: unknown, seen: unknown): unknown {
+  if ((wl === null)) {
+    return null;
+  } else {
+    const x = head(wl);
+    if ((hs.has(x) || seen.has(x))) {
+      return xaAirPwfAvoidP(tail(wl), b, hs, ls, succ, seen);
+    } else if (ls.has(x)) {
+      return true;
+    } else if ((x === b)) {
+      return xaAirPwfAvoidP(tail(wl), b, hs, ls, succ, seen);
+    } else {
+      return xaAirPwfAvoidP(xaRevPrepend((succ.get(x) ?? null), tail(wl)), b, hs, ls, succ, mapPut(seen, x, true));
+    }
+  }
+}
+
+/** Set of the check blocks H of the update sites `sites`. */
+export function xaAirPwfSiteHs(sites: unknown, m: unknown): unknown {
+  if ((sites === null)) {
+    return m;
+  } else {
+    return xaAirPwfSiteHs(tail(sites), mapPut(m, nth(0n, head(sites)), true));
+  }
+}
+
+/** Set `m` of the elements of the list `xs`. */
+export function xaAirPwfSetOf(xs: unknown, m: unknown): unknown {
+  if ((xs === null)) {
+    return m;
+  } else {
+    return xaAirPwfSetOf(tail(xs), mapPut(m, head(xs), true));
+  }
+}
+
+/** True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`). */
+export function xaAirPwfDispInP(es: unknown, blocks: unknown): unknown {
+  if ((es === null)) {
+    return null;
+  } else if (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, nth(0n, head(es)))), "lv-wdisp"))) {
+    return true;
+  } else {
+    return xaAirPwfDispInP(tail(es), blocks);
+  }
+}
+
+/**
+ * True when cycle header `blk` (in-edges `es`) heads a loop of a writable-versioned pair (xa-air-opt-loop-bce-apply):
+ * the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
+ * checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
+ */
+export function xaAirPwfVersionedP(blk: unknown, es: unknown, blocks: unknown): unknown {
+  return al_or(xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-wfh"), () => xaAirPwfDispInP(es, blocks));
+}
+
+/**
+ * Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
+ * runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
+ * added to `acc`.
+ */
+export function xaAirPwfEveryHdrs(rpo: unknown, blocks: unknown, preds: unknown, rn: unknown, hs: unknown, succ: unknown, acc: unknown): unknown {
+  if ((rpo === null)) {
+    return acc;
+  } else {
+    const b = head(rpo);
+    const blk = al_vec_ref(blocks, b);
+    const es = (preds.get(b) ?? null);
+    const rb = xaAirOptRnGet(rn, b);
+    return xaAirPwfEveryHdrs(tail(rpo), blocks, preds, rn, hs, succ, (
+      ((xaListLen(xaAirBlkParams(blk)) > 6n) &&
+        pairp(es) &&
+        al_truthy(xaAirPwfRetreatP(es, rb, rn)) &&
+        (!(al_truthy(xaAirPwfVersionedP(blk, es, blocks)))) &&
+        (hs.has(b) ||
+          (!(al_truthy(xaAirPwfAvoidP((succ.get(b) ?? null), b, hs, xaAirPwfSetOf(xaAirPwfLatches(es, rb, rn, null), new Map()), succ, new Map()))))))
+        ? mapPut(acc, b, true)
+        : acc
+    ));
+  }
 }
 
 /**
  * Forward proof walk over the blocks of `rpo` (reverse post-order): `(exits fl hdrs)`, `exits` mapping each walked
  * block to the proofs at the end of its instructions and `hdrs` the cycle headers that may carry proofs. The first
  * walk (`pass2` nil) starts every cycle header empty; the second (`pass2` its dominance data, see
- * xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p), with the first walk's exits seeded into `exits`
- * (every block's own entry is rewritten before a later block reads it, so only back edges see a seeded state).
+ * xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
+ * exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
+ * a seeded state).
  */
-export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr: unknown, rn: unknown, wsite: unknown, exits: unknown, fl: unknown, pass2: unknown, hdrs: unknown): unknown {
+export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr: unknown, rn: unknown, wsite: unknown, exits: unknown, fl: unknown, pass2: unknown, hdrs: unknown, ev: unknown): unknown {
   if ((rpo === null)) {
     return [exits, fl, hdrs];
   } else {
@@ -1271,7 +1471,7 @@ export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr:
     const es = (preds.get(b) ?? null);
     const hard = xaAirPwfBarrierP(b, blk, es, irr, rn);
     const cyc = ((!al_truthy(hard)) ? xaAirPwfRetreatP(es, xaAirOptRnGet(rn, b), rn) : null);
-    const carry = (al_truthy(cyc) ? xaAirPwfCarryOkP(blk) : null);
+    const carry = (al_truthy(cyc) ? xaAirPwfCarryOkP(blk, b, ev) : null);
     const jr = (
       (al_truthy(hard) || (al_truthy(cyc) && (!(al_truthy(pass2) && al_truthy(carry)))))
         ? cons(new Map(), fl)
@@ -1279,7 +1479,7 @@ export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr:
     );
     const insts = xaAirBlkInsts(blk);
     const st = xaAirPwfXfer(insts, 0n, xaAirVNinsts(insts), head(jr));
-    return xaAirPwfWalk(tail(rpo), blocks, preds, irr, rn, wsite, mapPut(exits, b, st), tail(jr), pass2, (al_truthy(carry) ? mapPut(hdrs, b, true) : hdrs));
+    return xaAirPwfWalk(tail(rpo), blocks, preds, irr, rn, wsite, mapPut(exits, b, st), tail(jr), pass2, (al_truthy(carry) ? mapPut(hdrs, b, true) : hdrs), ev);
   }
 }
 
@@ -1582,15 +1782,17 @@ export function xaAirPwfAssemble(bv: unknown, i: unknown, nb: unknown, hmap: unk
 /**
  * Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
  * the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
- * dominance data its header joins need. Returns `(exits fl hdrs)`.
+ * dominance data its header joins need. The cycle headers with more than six parameters that may carry
+ * (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
  */
-export function xaAirPwfWalks(rr: unknown, blocks: unknown, preds: unknown, irr: unknown, wsite: unknown, fl0: unknown): unknown {
-  const w1 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, new Map(), fl0, null, new Map());
+export function xaAirPwfWalks(rr: unknown, blocks: unknown, preds: unknown, irr: unknown, wsite: unknown, fl0: unknown, sites: unknown): unknown {
+  const ev = xaAirPwfEveryHdrs(head(rr), blocks, preds, tail(rr), xaAirPwfSiteHs(sites, new Map()), xaAirPwfSuccMap(mapKeys(preds), preds, new Map()), new Map());
+  const w1 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, new Map(), fl0, null, new Map(), ev);
   if ((al_len(nth(2n, w1)) === 0n)) {
     return w1;
   } else {
     const fl1 = nth(1n, w1);
-    return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], xaAirPwfDomInfo(rr, blocks, al_len(blocks), preds), new Map());
+    return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], xaAirPwfDomInfo(rr, blocks, al_len(blocks), preds), new Map(), ev);
   }
 }
 
@@ -1639,7 +1841,7 @@ export function xaAirPwfRun(fn: unknown, blocks: unknown, nb: unknown): unknown 
   const wr = (
     (sites === null)
       ? null
-      : xaAirPwfWalks(rr, blocks, preds, tail(cfg), xaAirPwfWsite(sites, new Map()), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()])
+      : xaAirPwfWalks(rr, blocks, preds, tail(cfg), xaAirPwfWsite(sites, new Map()), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()], sites)
   );
   const decs = ((wr === null) ? null : xaAirPwfDecide(sites, nth(0n, wr), null));
   if ((decs === null)) {
