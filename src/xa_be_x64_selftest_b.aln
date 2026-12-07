@@ -1908,3 +1908,95 @@
            (equal (xa-be-x64-st-dss-nhr-kept 0) (list nil nil nil)))
     t
     (error "x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")))
+
+;; Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+;; r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+(def- xa-be-x64-st-vsib-golden ()
+  (list (cons '(210 0 0 1 0 0 0) "660f100408") (cons '(210 15 5 1 0 0 0) "66440f107c0d00")
+        (cons '(210 0 13 0 0 0 1) "f3410f6f440500") (cons '(210 8 13 12 -129 3 1) "f3470f6f84e57fffffff")
+        (cons '(211 4 0 7 127 3 0) "660f117cc47f") (cons '(211 12 13 15 128 0 3) "c4017e7fbc2c80000000")
+        (cons '(210 0 0 1 0 0 2) "c4e17d100408")))
+
+;; True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
+(def- xa-be-x64-st-vsib-golden-ok (gs)
+  (cond
+    ((null gs) t)
+    ((let ((chs (xa-enc-inst-raw (car (car gs)) 0 (map) nil)))
+       (and (equal (xa-chunks-to-hex-safe (reverse chs)) (cdr (car gs)))
+            (fx= (xa-inst-size (car (car gs)) 0) (xa-enc-chunks-len chs 0))
+            (null (xa-be-x64-chk-one-inst (car (car gs)) 0 nil))))
+     (xa-be-x64-st-vsib-golden-ok (cdr gs)))
+    (t nil)))
+
+;; Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+;; r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+;; 128, -128, -129, 4096} x kinds 0..3 x load / store.
+(def- xa-be-x64-st-vsib-matrix (n bad)
+  (if (fx>= n 16128)
+    bad
+    (let* ((q1 (fx/ n 6)) (q2 (fx/ q1 6)) (q3 (fx/ q2 4)) (q4 (fx/ q3 2)) (q5 (fx/ q4 7))
+           (b (nth (fxmod n 6) '(0 5 4 8 12 13)))
+           (i (nth (fxmod q1 6) '(0 1 5 8 12 13)))
+           (x (nth (fxmod q2 4) '(0 7 8 15)))
+           (sc (fx* 3 (fxmod q3 2)))
+           (d (nth (fxmod q4 7) '(0 8 127 128 -128 -129 4096)))
+           (k (fxmod q5 4))
+           (ins (if (fx= (fx/ q5 4) 0) (list 210 x b i d sc k) (list 211 b i x d sc k))))
+      (xa-be-x64-st-vsib-matrix (fx+ n 1)
+        (if (fx= (xa-inst-size ins 0) (xa-enc-chunks-len (xa-enc-inst-raw ins 0 (map) nil) 0)) bad (fx+ bad 1))))))
+
+;; Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+;; disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+(def- xa-be-x64-st-vsib-addr (ob oo ext)
+  (let* ((fr (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -16 -24 -32 -40 48 48 (map) nil (map) nil 0 0 (map) 0 0 (map)))
+         (vm (put (put (put (put (map) "s" 3) "sp" 2) "i" 1) "b" 0))
+         (lm (put (put (put (put (map) 3 (list 'gc-slot 2)) 2 "rsp") 1 "r12") 0 "r13"))
+         (ad (xa-be-x64-v-mem-addr ob oo ext lm vm fr (list nil nil (xa-cmod-new)))))
+    (if (null ad) nil (list (nth 0 ad) (nth 1 ad) (nth 2 ad) (nth 3 ad) (nth 0 (nth 4 ad))))))
+
+;; AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+;; non-vector use and r is returned, so both stay.
+(def- xa-be-x64-st-vsib-fold-src ()
+  "(air-module vf
+     (func vf ((b val) (x i64) (y i64)) -> (i64)
+       (attrs (effects read write) (caps))
+       (block entry ((b val) (x i64) (y i64))
+         (= (o i64) (l.add x (i 24)))
+         (= (p i64) (l.sub x (i 8)))
+         (= (q i64) (l.add (i 16) y))
+         (= (r i64) (l.add y (i 8)))
+         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))
+         (v.store (type (v f64 2)) b p v)
+         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))
+         (= (z i64) (l.add r q))
+         (ret z))))")
+
+;; Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+;; checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+(def xa-be-x64-vsib-selftest ()
+  (let* ((pr (xa-air-parse-str (xa-be-x64-st-vsib-fold-src)))
+         (fn0 (if (car pr) (car (xa-air-mod-funcs (cdr pr))) nil))
+         (fn1 (if (null fn0) nil (xa-be-x64-vsib-fold-fn fn0)))
+         (ins1 (if (null fn1) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn1) 0))))
+         (vt1 (if (null fn1) nil (xa-air-fn-valtbl fn1))))
+    (if (and (xa-be-x64-st-vsib-golden-ok (xa-be-x64-st-vsib-golden))
+             (fx= (xa-be-x64-st-vsib-matrix 0 0) 0)
+             (not (null (xa-be-x64-chk-one-inst '(210 0 8 4 0 0 0) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(211 8 4 0 0 0 1) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 4) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 4 0) 0 nil)))
+             (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") nil) '(13 12 0 0 nil))
+             (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i -129))) '(13 12 -129 0 nil))
+             (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "sp") nil) '(4 13 0 0 nil))
+             (equal (xa-be-x64-st-vsib-addr '(var "s") '(var "i") '((imm-i 8))) '(11 12 8 0 ((2 11 5 -32))))
+             (equal (xa-be-x64-st-vsib-addr '(var "b") '(imm-i 4096) nil) '(13 -1 4096 0 nil))
+             (null (xa-be-x64-st-vsib-addr '(var "b") '(imm-i 4294967296) nil))
+             (null (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i 2147483648))))
+             (null (xa-be-x64-st-vsib-addr '(var "s") '(var "s") nil))
+             (not (null ins1)) (fx= (vec-len ins1) 6)
+             (equal (cdr (xa-air-inst-args (vec-ref ins1 2))) '((var "b") (var "x") (imm-i 24)))
+             (equal (cdr (xa-air-inst-args (vec-ref ins1 3))) '((var "b") (var "x") (var "v") (imm-i -8)))
+             (equal (cdr (xa-air-inst-args (vec-ref ins1 4))) '((var "b") (var "q")))
+             (null (xa-air-v-val-entry "o" vt1)) (equal (nth 4 (xa-air-v-val-entry "z" vt1)) 5))
+      t
+      (error "x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression"))))

@@ -2563,6 +2563,13 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
         return xa_lean_push_sib(188, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
     elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
         return xa_lean_push_sib(op, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+    elif al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211):
+        if (not (numberp(nth(6, ins)) and (not f64p(nth(6, ins))) and (nth(6, ins) >= 0) and (nth(6, ins) <= 3))):
+            return xa_lean_push_invalid(op, acc)
+        elif al_num_eq(op, 210):
+            return xa_lean_push_sib(210, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+        else:
+            return xa_lean_push_sib(211, nth(3, ins), nth(1, ins), nth(2, ins), nth(5, ins), nth(4, ins), acc)
     elif al_equal(__xar_case_k, 190):
         if al_truthy(xa_be_x64_rmw_alu_p(nth(5, ins))):
             return xa_lean_push_sib(190, nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
@@ -2619,7 +2626,9 @@ def xa_lean_collect_rt_vex_loop(insts, pos, vbase, tbl, acc):
             al_num_eq(op, 188) or
             al_num_eq(op, 190) or
             al_num_eq(op, 196) or
-            al_num_eq(op, 197)):
+            al_num_eq(op, 197) or
+            al_num_eq(op, 210) or
+            al_num_eq(op, 211)):
             va = al_wrap((vbase + pos))
             nacc = xa_lean_inst_checks(ins, va, tbl, acc)
             return xa_lean_collect_rt_vex_loop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc)
