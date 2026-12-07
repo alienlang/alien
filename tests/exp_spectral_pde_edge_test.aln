@@ -135,7 +135,16 @@
       (if pass (trials (fx+ i 1) seed u w lim (fx+ valid (if good 1 0)))
         (cat "SPDE_EDGE_FAILURE trial=" (str i) " tag=" (str tag) " seed=" (str seed))))))
 
+;; Review regression: KS and KdV fields that overflow on the first step must still report the checked path's exact
+;; error with the full 100,000-step budget (the unchecked run bails out at its first periodic sample instead of
+;; stepping NaNs through the whole budget before falling back).
+(def- blowup-bails? () -> bool
+  (let ((u (f64-vec-make 64 1.0e160)) (lim (p/spde-limits)) (msg "fft: input contains non-finite values"))
+    (and (match (etd/spde-ks-run u 64 32.0 0.05 100000 lim) ((r/Ok _) nil) ((r/Err e) (equal e msg)))
+         (match (etd/spde-kdv-run u 64 32.0 0.05 100000 lim) ((r/Ok _) nil) ((r/Err e) (equal e msg))))))
+
 ;; Run the same 56,000 cases unchanged under the ordinary and 64 KiB runtime heaps.
 (def main () -> str
   (let ((u (put (f64-vec-make 8 0.125) 0 -0.125)) (w (put (f64-vec-make 16 0.0625) 2 -0.0625)))
-    (trials 0 20261206 u w (p/spde-limits) 0)))
+    (if (not (blowup-bails?)) "SPDE_EDGE_FAILURE blowup bailout"
+      (trials 0 20261206 u w (p/spde-limits) 0))))

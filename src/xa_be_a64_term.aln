@@ -1779,9 +1779,10 @@
          (st1 (cdr cres)))
     (xa-be-a64-emit-select-csel dg eff-cc kt kf op-t op-f loc-map vmap fr data-map st1)))
 
-;; Match 64-bit `l.shr` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
+;; Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
 (def xa-be-a64-match-ubfx (ins0 ins1 use-cnt-m loc-map vmap fr)
-  (if (not (and (equal (str (xa-air-inst-op ins0)) "l.shr")
+  (if (not (and (let ((o0 (str (xa-air-inst-op ins0))))
+                  (or (equal o0 "l.shr") (equal o0 "l.sar")))
                 (equal (str (xa-air-inst-op ins1)) "l.and")))
     nil
     (let ((d0s (xa-air-inst-dsts ins0))
@@ -2141,7 +2142,7 @@
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
-             ((and (fx= c20 115) (fx= c21 97) (equal op0 "l.shr") (equal op1 "l.and"))
+             ((and (fx= c20 115) (fx= c21 97) (or (equal op0 "l.shr") (equal op0 "l.sar")) (equal op1 "l.and"))
               (let ((ub-m (xa-be-a64-match-ubfx ins ins1 use-cnt-m loc-map vmap fr)))
                 (if (not (null ub-m))
                   (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx

@@ -21,7 +21,7 @@
     dw-gpu-build-daemon
     dw-gpu-open dw-gpu-close
     dw-gpu-alloc-i32 dw-gpu-alloc-i64 dw-gpu-alloc-f32 dw-gpu-alloc-f64
-    dw-gpu-upload-i32 dw-gpu-upload-f32 dw-gpu-upload-f64 dw-gpu-free
+    dw-gpu-upload-i32 dw-gpu-upload-i64 dw-gpu-upload-f32 dw-gpu-upload-f64 dw-gpu-free
     dw-gpu-synth-sf10-vram dw-gpu-synth-shard-vram
     dw-gpu-synth-shard-launch dw-gpu-sync
     dw-gpu-ht-build
@@ -202,6 +202,11 @@
     (match (rt-ok-i64 (rt/rt-upload-i32 (dwgpuctx-sess ctx) v) "upload i32")
       ((res/Err e) (res/Err e))
       ((res/Ok h) (res/Ok (make-dwgpucol h (i32-vec-len v) 'i32)))))
+
+  (def dw-gpu-upload-i64 ((ctx DwGpuCtx) (v i64-vec)) -> (res/Result DwGpuCol s/DwErr) (!io !fs !net !try)
+    (match (rt-ok-i64 (rt/rt-upload-i64 (dwgpuctx-sess ctx) v) "upload i64")
+      ((res/Err e) (res/Err e))
+      ((res/Ok h) (res/Ok (make-dwgpucol h (i64-vec-len v) 'i64)))))
 
   ;; Upload packed f32-vec column into VRAM, returning opaque typed DwGpuCol.
   (def dw-gpu-upload-f32 ((ctx DwGpuCtx) (v f32-vec)) -> (res/Result DwGpuCol s/DwErr) (!io !fs !net !try)

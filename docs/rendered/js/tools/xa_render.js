@@ -204,7 +204,7 @@ function xarRunRenderFile(opts) {
           const [out, df, st, ef, lines] = (
           al_equal(lang, "compact")
             ? xarRenderCompactSrc(src, tail(pres), opts)
-            : xarRenderProgramSrc(src, tail(pres), lang, wantAnn)
+            : xarRenderProgramSrc(src, xarT18cEraseForms(tail(pres), null), lang, wantAnn)
         );
           return [out, df, st, ef, lines];
         })
@@ -267,8 +267,8 @@ function xaCliMain() {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);
-      if (((idx < 1n) || (idx > 51n))) {
-        return xarErr(("invalid --st-case index (expected 1..51): " + sidx));
+      if (((idx < 1n) || (idx > 52n))) {
+        return xarErr(("invalid --st-case index (expected 1..52): " + sidx));
       } else if (al_truthy(xarStRunOne(idx, nth(2n, args)))) {
         return 0n;
       } else {

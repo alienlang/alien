@@ -565,7 +565,7 @@ xa_acr_dio_abi_write() ->
                             ['!=', [load, i64, ['i64->ptr', job], 88], 0],
                             [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
                         ],
-                        [ret, [true]]
+                        [ret, ['$alien:sym:true']]
                     ]
                 ]
             ]
@@ -641,7 +641,7 @@ xa_acr_dio_abi_write() ->
                             ['!=', [load, i64, ['i64->ptr', job], 88], 0],
                             [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
                         ],
-                        [ret, [true]]
+                        [ret, ['$alien:sym:true']]
                     ]
                 ]
             ]
@@ -732,7 +732,7 @@ xa_acr_dio_abi_bytes_write() ->
                                     ['!=', [load, i64, ['i64->ptr', job], 88], 0],
                                     [progn, ['call-void', "rt_err_io"], [ret, [nil]]]
                                 ],
-                                [ret, [true]]
+                                [ret, ['$alien:sym:true']]
                             ]
                         ]
                     ]
@@ -793,7 +793,7 @@ xa_acr_dio_abi_metadata() ->
                                 [mode, i64, [load, i64, ['i64->ptr', job], 64]],
                                 [fsize, i64, [load, i64, ['i64->ptr', job], 72]],
                                 [mtime, i64, [load, i64, ['i64->ptr', job], 80]],
-                                [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], [true], [nil]]],
+                                [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], ['$alien:sym:true'], [nil]]],
                                 [l1, val, [call, "rt_b_cons", dir_v, [nil]]],
                                 [l2, val, [call, "rt_b_cons", ['fix-word', [shl, mode, 3]], l1]],
                                 [mt_v, val, [call, "rt_i64_to_val", mtime]],
@@ -838,7 +838,7 @@ xa_acr_dio_abi_metadata() ->
                     [
                         'let',
                         [[rc, i64, [load, i64, ['i64->ptr', job], 56]]],
-                        [ret, ['if', ['or', ['==', rc, 0], ['==', rc, -17]], [true], [nil]]]
+                        [ret, ['if', ['or', ['==', rc, 0], ['==', rc, -17]], ['$alien:sym:true'], [nil]]]
                     ]
                 ]
             ]
@@ -882,7 +882,7 @@ xa_acr_dio_abi_metadata() ->
                         ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                         ['call-void', "rt_acr_dio_free_buf", dbuf, dcap],
                         ['call-void', "rt_acr_dio_free_buf", sbuf, scap],
-                        [ret, ['if', ['==', [load, i64, ['i64->ptr', job], 56], 0], [true], [nil]]]
+                        [ret, ['if', ['==', [load, i64, ['i64->ptr', job], 56], 0], ['$alien:sym:true'], [nil]]]
                     ]
                 ]
             ]
@@ -916,7 +916,7 @@ xa_acr_dio_abi_metadata() ->
                     [store, i64, ['i64->ptr', job], 48, 0],
                     ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                     ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                    [ret, ['if', ['==', [load, i64, ['i64->ptr', job], 56], 0], [true], [nil]]]
+                    [ret, ['if', ['==', [load, i64, ['i64->ptr', job], 56], 0], ['$alien:sym:true'], [nil]]]
                 ]
             ]
         ]
@@ -974,7 +974,7 @@ xa_acr_dio_abi_paths() ->
                                 [mode, i64, [load, i64, ['i64->ptr', job], 64]],
                                 [fsize, i64, [load, i64, ['i64->ptr', job], 72]],
                                 [mtime, i64, [load, i64, ['i64->ptr', job], 80]],
-                                [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], [true], [nil]]],
+                                [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], ['$alien:sym:true'], [nil]]],
                                 [l1, val, [call, "rt_b_cons", dir_v, [nil]]],
                                 [l2, val, [call, "rt_b_cons", ['fix-word', [shl, mode, 3]], l1]],
                                 [mt_v, val, [call, "rt_i64_to_val", mtime]],
@@ -1466,7 +1466,7 @@ xa_acr_dio_abi_proc_input() ->
                                         [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
                                     ],
                                     ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ]
                         ],
@@ -1499,7 +1499,7 @@ xa_acr_dio_abi_proc_input() ->
                                         [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
                                     ],
                                     ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ]
                         ]

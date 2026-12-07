@@ -17,7 +17,8 @@
           MlGraph make-mlgraph mlgraph-p
           mlgraph-name mlgraph-version mlgraph-input-specs mlgraph-nodes
           mlgraph-output-idxs mlgraph-fast-math mlgraph-cache-key
-          ml-capture graph-optimize graph-cache-key graph-op-count graph-node-count)
+          ml-capture graph-optimize graph-cache-key graph-op-count graph-node-count
+          op-topk topk-values topk-indices topk-eval-pure)
 
   (type Id120 (pair i64 i64))
 
@@ -536,4 +537,134 @@
 
   ;; Returns the total number of nodes in an MlGraph.
   (def graph-node-count ((g MlGraph)) -> i64
-    (length (mlgraph-nodes g))))
+    (length (mlgraph-nodes g)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; First-class graph-level Top-K (pure IR + reference eager evaluator)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the last element of a non-empty list of i64 dimensions.
+  (def- last-dim-i64 ((dims (list i64))) -> i64
+    (if (null (cdr dims))
+      (car dims)
+      (last-dim-i64 (cdr dims))))
+
+  ;; Replaces the last dimension of a non-empty shape with k.
+  (def- replace-last-dim ((dims (list i64)) (k i64)) -> (list i64)
+    (if (null (cdr dims))
+      (list k)
+      (cons (car dims) (replace-last-dim (cdr dims) k))))
+
+  ;; Builds a lazy Top-K pair (values . indices) over the last dimension of an f32 Tensor.
+  ;; Lowers directly to a single ALLOC + TOPK_F32 pair inside plans and CUDA Graphs.
+  (def op-topk ((scores ten/Tensor) (k i64)) -> (pair ten/Tensor ten/Tensor)
+    (let* ((dt (ten/tensor-dtype scores))
+           (sh (ten/tensor-shape scores)))
+      (cond
+        ((not (eq dt 'f32))
+         (error "op-topk: scores must have dtype f32"))
+        ((null sh)
+         (error "op-topk: scores must have rank >= 1"))
+        (t
+         (let ((n (last-dim-i64 sh)))
+           (if (or (fx< k 0) (fx> k n) (fx> n 2147483647))
+             (error "op-topk: requires 0 <= k <= last_dim < 2^31")
+             (let* ((x (if (ten/tensor-contiguous-p scores) scores (ten/t-contiguous scores)))
+                    (out-sh (replace-last-dim sh k))
+                    (vals (ten/make-op-tensor 'topk-values 'f32 out-sh (list x) (list k)))
+                    (idx (ten/make-op-tensor 'topk-indices 'i64 out-sh (list x) (list k))))
+               (cons vals idx))))))))
+
+  ;; Extracts the f32 values Tensor from an op-topk result pair.
+  (def topk-values ((tk (pair ten/Tensor ten/Tensor))) -> ten/Tensor
+    (car tk))
+
+  ;; Extracts the i64 indices Tensor from an op-topk result pair.
+  (def topk-indices ((tk (pair ten/Tensor ten/Tensor))) -> ten/Tensor
+    (cdr tk))
+
+  ;; Returns t iff (va . ia) precedes (vb . ib) under TOPK_F32 total order (NaN first, descending, ties by index).
+  (def- topk-before-p ((a (pair f64 i64)) (b (pair f64 i64))) -> bool
+    (let* ((va (car a))
+           (vb (car b))
+           (na (num/f64-nan-p va))
+           (nb (num/f64-nan-p vb)))
+      (cond
+        ((and na nb) (fx< (cdr a) (cdr b)))
+        (na t)
+        (nb nil)
+        ((f64> va vb) t)
+        ((f64< va vb) nil)
+        (t (fx< (cdr a) (cdr b))))))
+
+  ;; Merges two sorted lists of (val . idx) pairs under topk-before-p.
+  (def- topk-merge-sorted ((xs (list (pair f64 i64))) (ys (list (pair f64 i64)))
+                           (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((topk-before-p (car xs) (car ys))
+       (topk-merge-sorted (cdr xs) ys (cons (car xs) acc)))
+      (t
+       (topk-merge-sorted xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Splits a list of (val . idx) pairs into two halves for bottom-up mergesort.
+  (def- topk-split-list ((xs (list (pair f64 i64))) (a (list (pair f64 i64)))
+                         (b (list (pair f64 i64)))) -> (pair (list (pair f64 i64)) (list (pair f64 i64)))
+    (if (null xs)
+      (cons a b)
+      (topk-split-list (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts a list of (val . idx) pairs in exact TOPK_F32 order.
+  (def- topk-sort-pairs ((xs (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (topk-split-list xs '() '())))
+        (topk-merge-sorted (topk-sort-pairs (car sp)) (topk-sort-pairs (cdr sp)) '()))))
+
+  ;; Reads one row of length n from f64 list xs starting at index 0 into (val . idx) pairs, returning (pairs . rest).
+  (def- topk-take-row ((xs (list f64)) (i i64) (n i64)
+                       (acc (list (pair f64 i64)))) -> (pair (list (pair f64 i64)) (list f64))
+    (if (fx>= i n)
+      (cons (reverse acc) xs)
+      (topk-take-row (cdr xs) (fx+ i 1) n (cons (cons (car xs) i) acc))))
+
+  ;; Appends the first k sorted pairs' values and indices onto reversed accumulators.
+  (def- topk-collect-k ((ps (list (pair f64 i64))) (k i64) (vs-rev (list f64))
+                        (is-rev (list i64))) -> (pair (list f64) (list i64))
+    (if (or (fx<= k 0) (null ps))
+      (cons vs-rev is-rev)
+      (topk-collect-k (cdr ps) (fx- k 1) (cons (car (car ps)) vs-rev) (cons (cdr (car ps)) is-rev))))
+
+  ;; Evaluates all b rows of length n, returning (vals-list . idxs-list).
+  (def- topk-eval-rows ((xs (list f64)) (b i64) (n i64) (k i64) (vs-rev (list f64))
+                        (is-rev (list i64))) -> (pair (list f64) (list i64))
+    (if (fx<= b 0)
+      (cons (reverse vs-rev) (reverse is-rev))
+      (let* ((tr (topk-take-row xs 0 n '()))
+             (sorted (topk-sort-pairs (car tr)))
+             (col (topk-collect-k sorted k vs-rev is-rev)))
+        (topk-eval-rows (cdr tr) (fx- b 1) n k (car col) (cdr col)))))
+
+  ;; Pure eager evaluator for Top-K matching TOPK_F32 ordering, tie-breaking, and NaN precedence.
+  ;; Values round-trip through f64 lists, so raw f32 NaN sign/payload bits are not preserved bit-for-bit.
+  (def topk-eval-pure ((scores ten/Tensor) (k i64)) -> (pair ten/Tensor ten/Tensor)
+    (let* ((ev (ten/ml-eval-pure scores))
+           (sh (ten/tensor-shape ev)))
+      (cond
+        ((not (eq (ten/tensor-dtype ev) 'f32))
+         (error "topk-eval-pure: scores must have dtype f32"))
+        ((null sh)
+         (error "topk-eval-pure: scores must have rank >= 1"))
+        (t
+         (let* ((n (last-dim-i64 sh))
+                (out-sh (replace-last-dim sh k)))
+           (if (or (fx< k 0) (fx> k n) (fx> n 2147483647))
+             (error "topk-eval-pure: requires 0 <= k <= last_dim < 2^31")
+             (let* ((b (if (fx= n 0) 0 (fx/ (ten/tensor-numel ev) n)))
+                    (raw (ten/tensor-to-list ev))
+                    (res (topk-eval-rows raw b n k '() '())))
+               (cons (ten/tensor-from-f32-list out-sh (car res))
+                     (ten/tensor-from-i64-list out-sh (cdr res))))))))))
+
+  )

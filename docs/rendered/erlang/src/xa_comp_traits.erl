@@ -795,6 +795,7 @@ xa_tr_parse_method(M, Tdisp, Tp) ->
             false -> nil
         end
     ),
+    _Bor = xa_bor_chk_trait_sig(Ps, Ret, Mdisp, Tdisp),
     _Bang = case (al_truthy(xa_tr_has_bang_p(Ps)) orelse al_truthy(xa_tr_has_bang_p(Ret))) of
         true -> error(("Trait error: uniqueness annotation ! is not supported in the signature of method " ++ (Mdisp ++ (" of trait " ++ Tdisp))));
         false -> true
@@ -910,6 +911,7 @@ xa_tr_parse_methods(Ms, Tdisp, Tp, Ctx, Seen, Acc) ->
                 false -> xa_tr_parse_method(al_car(Ms), Tdisp, Tp)
             end,
             Mlow = al_nth(0, Rec),
+            _Bal = xa_bor_chk_trait_rec(Rec, Tdisp, Ctx),
             _Dup = case al_truthy(xa_sb_has_p(Mlow, Seen)) of
                 true -> error(("Trait error: duplicate method " ++ (al_nth(1, Rec) ++ (" in trait " ++ Tdisp))));
                 false -> true

@@ -2894,9 +2894,13 @@ xa_be_a64_emit_fused_cmp_select(M, Ins0, AirFn, Ctx, St) ->
     St1 = al_cdr(Cres),
     xa_be_a64_emit_select_csel(Dg, EffCc, Kt, Kf, OpT, OpF, LocMap, Vmap, Fr, DataMap, St1).
 
-%% Match 64-bit `l.shr` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
+%% Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
 xa_be_a64_match_ubfx(Ins0, Ins1, UseCntM, LocMap, Vmap, Fr) ->
-    case (not ((al_str(xa_air_inst_op(Ins0)) =:= "l.shr") andalso (al_str(xa_air_inst_op(Ins1)) =:= "l.and"))) of
+    case (not (al_truthy(begin
+            O0 = al_str(xa_air_inst_op(Ins0)),
+            ((O0 =:= "l.shr") orelse (O0 =:= "l.sar"))
+        end) andalso
+        (al_str(xa_air_inst_op(Ins1)) =:= "l.and"))) of
         true -> nil;
         false ->
             D0s = xa_air_inst_dsts(Ins0),
@@ -3516,7 +3520,10 @@ xa_be_a64_lower_blk_insts_fuse(Insts, I, N, Bstart, AirFn, Ctx, St, Ins, Op0, C0
                                             St1_3 = xa_be_a64_lower_inst_op(Ins, Ipos_2, AirFn, Ctx, St, Op0, C0),
                                             xa_be_a64_lower_blk_insts_op(Insts, al_wrap((I + 1)), N, Bstart, AirFn, Ctx, St1_3, Ins1, Op1, C01)
                                     end;
-                                    false -> case ((C20 =:= 115) andalso (C21 =:= 97) andalso (Op0 =:= "l.shr") andalso (Op1 =:= "l.and")) of
+                                    false -> case ((C20 =:= 115) andalso
+                                        (C21 =:= 97) andalso
+                                        ((Op0 =:= "l.shr") orelse (Op0 =:= "l.sar")) andalso
+                                        (Op1 =:= "l.and")) of
                                         true -> UbM = xa_be_a64_match_ubfx(Ins, Ins1, UseCntM, LocMap, Vmap, Fr),
                                         case (not (UbM =:= nil orelse UbM =:= [])) of
                                             true ->

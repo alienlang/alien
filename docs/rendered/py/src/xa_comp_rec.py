@@ -38,19 +38,19 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+# Lowercased head name of a record type form (`"record"`, `"!record"` or the Wave-T18 borrow `"&record"`), else nil, so callers can test a raw
 # annotation without parsing it.
 def xa_rec_head_name(typ):
     if (pairp(typ) and symbolp(head(typ)) and (not (head(typ) is None))):
         s = string_downcase(str(head(typ)))
-        if (al_equal(s, "record") or al_equal(s, "!record")):
+        if (al_equal(s, "record") or al_equal(s, "!record") or al_equal(s, "&record")):
             return s
         else:
             return None
     else:
         return None
 
-# True when a raw type annotation is a `(record ...)` or `(!record ...)` form.
+# True when a raw type annotation is a `(record ...)`, `(!record ...)` or `(&record ...)` form.
 def xa_rec_type_p(typ):
     return al_bool((not (xa_rec_head_name(typ) is None)))
 

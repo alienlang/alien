@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2623,7 +2623,7 @@ def xa_air_l_uniq_param_map(kst, env, acc):
         ))
 
 # Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
-# `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+# `let`/`let*`/`mv-let` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
 # with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
 def xa_air_l_uniq_walk(stk, acc, env, st):
     if (stk is None):
@@ -2668,9 +2668,10 @@ def xa_air_l_uniq_sym_sh(e, sh, env, st):
     else:
         return xa_air_l_uniq_sym_base(e, env, st)
 
-# Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
-# read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
-# else the builtin step.
+# Step for a call form `(hn . args)`: a join yields its value arms (a two-armed `if`, which falls through to a shared
+# nil, yields none), `__xa_uniq` its initializer (a contract `cc-borrow` read, or the nil-based marker of a typed match,
+# whose third slot is not `cc-borrow`, is entered or refused accordingly), `return-val` diverges, a local head yields no
+# kind and a module function head its `!T` return kind, else the builtin step.
 def xa_air_l_uniq_form_step(hn, args, sh, env, st):
     argc = xa_list_len(args)
     if al_equal(hn, "if"):
@@ -2692,6 +2693,8 @@ def xa_air_l_uniq_form_step(hn, args, sh, env, st):
             return None
     elif (al_equal(hn, "let") or al_equal(hn, "let*")):
         return xa_air_l_uniq_let_arm(args, sh, st)
+    elif al_equal(hn, "mv-let"):
+        return xa_air_l_uniq_mvlet_arm(args, sh)
     elif al_equal(hn, "__xa_uniq"):
         if ((argc >= 2) and (not ((argc >= 3) and al_eq(nth(2, args), sym("cc-borrow"))))):
             return [cons(nth(1, args), sh)]
@@ -2707,7 +2710,8 @@ def xa_air_l_uniq_form_step(hn, args, sh, env, st):
     else:
         return xa_air_l_uniq_bi_step(xa_bi_name(hn), args, argc, sh, env, st)
 
-# Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+# Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
+# `__xa_b_error` alias, the `match` fallthrough), or nil.
 def xa_air_l_uniq_bi_step(bn, args, argc, sh, env, st):
     fp = xa_air_l_uniq_fresh_base(bn, argc)
     ui = (xa_air_l_uniq_upd_idx(bn, argc) if (fp is None) else -1)
@@ -2779,6 +2783,30 @@ def xa_air_l_uniq_let_arm(args, sh, st):
             return [cons(xa_air_l_uniq_last(tail(args)), sh2)]
     else:
         return None
+
+# Last body form of a walked `mv-let` as one arm whose shadow adds its binders as plain names (the uniqueness checker
+# binds them shared), else nil for a malformed form or an empty body.
+def xa_air_l_uniq_mvlet_arm(args, sh):
+    if (pairp(args) and
+        pairp(tail(args)) and
+        pairp(tail(tail(args))) and
+        al_truthy(xa_air_proper_list_p(head(args)))):
+        sh2 = xa_air_l_uniq_plain_shadow(head(args), sh)
+        if al_eq(sh2, sym("bad")):
+            return None
+        else:
+            return [cons(xa_air_l_uniq_last(tail(tail(args))), sh2)]
+    else:
+        return None
+
+# Shadow map extended with symbol binders that own nothing (""), or `'bad` for a non-symbol binder.
+def xa_air_l_uniq_plain_shadow(vars, sh):
+    if (vars is None):
+        return sh
+    elif ((not symbolp(head(vars))) or (head(vars) is None)):
+        return sym("bad")
+    else:
+        return xa_air_l_uniq_plain_shadow(tail(vars), xa_sb_put(symbol_to_string(head(vars)), "", sh))
 
 # Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a
 # `!T` binding the uniqueness checker verified) owns that kind; any other binder, or a name `__xa_setq` mutates, owns

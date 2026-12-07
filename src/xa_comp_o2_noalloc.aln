@@ -1761,12 +1761,13 @@
                              (let ((fres (xa-o2-vlin-init-flags fn arity params 0 params body mset cset nil funs nil)))
                                (if (null fres) v0 (xa-sb-put fn (list 0 0 (cdr fres)) v0)))
                              v0))
+                       (bmset (if (or need-m need-r) (xa-o2-borrow-mset fn params mod mset) mset))
                        (nm (if need-m
-                             (let ((fres (xa-o2-mlin-init-flags fn arity params 0 params body mset cset nil funs nil)))
+                             (let ((fres (xa-o2-mlin-init-flags fn arity params 0 params body bmset cset nil funs nil)))
                                (if (null fres) m0 (xa-sb-put fn (list 0 0 (cdr fres)) m0)))
                              m0))
                        (nr (if need-r
-                             (let ((fres (xa-o2-rlin-init-flags fn arity params 0 params body mset cset nil nil)))
+                             (let ((fres (xa-o2-rlin-init-flags fn arity params 0 params body bmset cset nil nil)))
                                (if (null fres) r0 (xa-sb-put fn (list 0 0 (cdr fres)) r0)))
                              r0)))
                   (xa-o2-fbip-seed-all (cdr names) mod funs hasexps expset fseed do-c do-r mres-tbl nc nv nm nr))))))))))
@@ -2212,21 +2213,68 @@
     ((equal s (car xs)) t)
     (t (xa-o2-str-in-list-p s (cdr xs)))))
 
-;; Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl`.
+;; Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl` (never a `&`
+;; borrow parameter, whose caller still owns the map).
 (def xa-o2-param-mlin-p (fname pname mod)
   (let ((mtbl (xa-lintbl-map (xa-cmod-lintbl mod))))
     (if (null mtbl)
       nil
       (let ((hit (xa-sb-get-val fname mtbl)))
-        (if (null hit) nil (xa-o2-str-in-list-p pname hit))))))
+        (and (not (null hit)) (xa-o2-str-in-list-p pname hit) (null (xa-o2-param-borrow-p fname pname mod)))))))
 
-;; Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl`.
+;; Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl` (never a `&`
+;; borrow parameter).
 (def xa-o2-param-rlin-p (fname pname mod)
   (let ((rtbl (xa-lintbl-rev (xa-cmod-lintbl mod))))
     (if (null rtbl)
       nil
       (let ((hit (xa-sb-get-val fname rtbl)))
-        (if (null hit) nil (xa-o2-str-in-list-p pname hit))))))
+        (and (not (null hit)) (xa-o2-str-in-list-p pname hit) (null (xa-o2-param-borrow-p fname pname mod)))))))
+
+;; True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
+;; container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
+(def xa-o2-borrow-rawt-p (rawt)
+  (let ((h (if (pairp rawt) (car rawt) rawt)))
+    (and (symbolp h) (not (null h))
+         (xa-str-in (string-downcase (str h)) "&vec" "&map" "&record" "&strbuf" "&i64-vec" "&f64-vec" "&f32-vec"
+           "&i32-vec" "&u8-vec"))))
+
+;; Element `i` of a list, or nil past its end (or for a non-list).
+(def xa-o2-nth-or-nil (xs i)
+  (cond
+    ((null (pairp xs)) nil)
+    ((<= i 0) (car xs))
+    (t (xa-o2-nth-or-nil (cdr xs) (- i 1)))))
+
+;; Index of the parameter named `pname` in `params` from `i`, or -1.
+(def xa-o2-param-index (params pname i)
+  (cond
+    ((null (pairp params)) -1)
+    ((equal (str (car params)) pname) i)
+    (t (xa-o2-param-index (cdr params) pname (+ i 1)))))
+
+;; True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
+;; its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
+(def xa-o2-param-borrow-p (fname pname mod)
+  (let* ((frec (xa-sb-get-val fname (xa-cmod-xcmfuns mod)))
+         (idx (if (pairp frec) (xa-o2-param-index (nth 2 frec) pname 0) -1))
+         (uh (xa-uq-utbl-get fname (xa-cmod-utbl mod)))
+         (slot (if (and (pairp uh) (pairp (cdr uh))) (xa-o2-nth-or-nil (car (cdr uh)) idx) nil))
+         (tt (xa-cmod-typtbl mod))
+         (st (if (pairp tt) (car (cdr tt)) nil))
+         (gf (if (null st) nil (xa-sb-get-val (cat " ?gfn:" fname) st))))
+    (and (>= idx 0)
+         (or (and (pairp slot) (eq (car slot) 'bor))
+             (and (pairp gf) (xa-o2-borrow-rawt-p (xa-o2-nth-or-nil (car gf) idx)))))))
+
+;; `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
+;; linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
+(def xa-o2-borrow-mset (fname params mod mset)
+  (cond
+    ((null (pairp params)) mset)
+    ((xa-o2-param-borrow-p fname (str (car params)) mod)
+     (xa-o2-borrow-mset fname (cdr params) mod (xa-avl-put (str (car params)) t mset)))
+    (t (xa-o2-borrow-mset fname (cdr params) mod mset))))
 
 ;; --- Fast O(AST) Single-Pass Validation Matching -O1 Rejections (xa-o2-precheck-mod-with) ---
 

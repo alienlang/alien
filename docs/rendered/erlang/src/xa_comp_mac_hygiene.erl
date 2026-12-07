@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 153 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_add_trait_defs/2, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_pat_eval/5, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4]).
+-export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_add_trait_defs/2, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_pat_eval/5, xa_mod_pat_rich/4, xa_mod_pat_rich_slots/5, xa_mod_rw_bform/5, xa_list_head_n/2, xa_list_head_n_acc/3, xa_mod_rw_some_spec/3, xa_mod_rw_some_ents/4, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4]).
 
 %% Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
 xa_mod_alpha_p(C) ->
@@ -1267,56 +1267,195 @@ xa_mod_rw_type(Texpr, Tpset, Env) ->
 %% Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 %% pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 xa_mod_pat_eval(Pat, Headp, Env, Pvars, Kstk) ->
-    case ((Pat =:= nil orelse Pat =:= []) orelse
-        (Pat =:= true) orelse
-        is_number(Pat) orelse
-        is_list(Pat)) of
-        true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
-        false -> case is_atom(Pat) of
-            true -> Sn = string:lowercase(al_str(Pat)),
-            case ((Sn =:= "_") orelse
-                (Sn =:= "nil") orelse
-                (Sn =:= "t") orelse
-                ((Sn =:= "else") andalso (Kstk =:= nil orelse Kstk =:= []))) of
-                true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
-                false -> case al_truthy(Headp) of
-                    true -> xa_mod_pat_cont(xa_mod_rw_sym(Pat, nil, nil, Env), Pvars, Env, Kstk);
-                    false -> case ((xa_mod_last_slash(Sn, 0, -1) >= 0) orelse
-                        al_truthy(xa_mod_is_adt_ctor_p(Sn, al_nth(4, Env), Env))) of
+    case ((Headp =:= nil orelse Headp =:= []) andalso
+        (is_list(Pat) andalso Pat =/= []) andalso
+        al_truthy(xa_mpat_rich_p(Pat))) of
+        true -> xa_mod_pat_rich(Pat, Env, Pvars, Kstk);
+        false -> case ((Pat =:= nil orelse Pat =:= []) orelse
+            (Pat =:= true) orelse
+            is_number(Pat) orelse
+            is_list(Pat)) of
+            true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
+            false -> case is_atom(Pat) of
+                true -> Sn = string:lowercase(al_str(Pat)),
+                case ((Sn =:= "_") orelse
+                    (Sn =:= "nil") orelse
+                    (Sn =:= "t") orelse
+                    ((Sn =:= "else") andalso (Kstk =:= nil orelse Kstk =:= []))) of
+                    true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
+                    false -> case al_truthy(Headp) of
                         true -> xa_mod_pat_cont(xa_mod_rw_sym(Pat, nil, nil, Env), Pvars, Env, Kstk);
-                        false -> case (al_null(xa_mod_is_nullary_adt_p(Sn, al_nth(3, Env))) andalso
-                            al_null(xa_avl_get(Sn, al_nth(4, Env))) andalso
-                            al_truthy(xa_mod_is_nullary_adt_p(Sn, xa_nth_safe(13, Env)))) of
-                            true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
-                            false -> xa_mod_pat_cont(Pat, xa_avl_put(Sn, true, Pvars), Env, Kstk)
+                        false -> case ((xa_mod_last_slash(Sn, 0, -1) >= 0) orelse
+                            al_truthy(xa_mod_is_adt_ctor_p(Sn, al_nth(4, Env), Env))) of
+                            true -> xa_mod_pat_cont(xa_mod_rw_sym(Pat, nil, nil, Env), Pvars, Env, Kstk);
+                            false -> case (al_null(xa_mod_is_nullary_adt_p(Sn, al_nth(3, Env))) andalso
+                                al_null(xa_avl_get(Sn, al_nth(4, Env))) andalso
+                                al_truthy(xa_mod_is_nullary_adt_p(Sn, xa_nth_safe(13, Env)))) of
+                                true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
+                                false -> xa_mod_pat_cont(Pat, xa_avl_put(Sn, true, Pvars), Env, Kstk)
+                            end
                         end
                     end
-                end
-            end;
-            false -> case al_null((is_list(Pat) andalso Pat =/= [])) of
-                true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
-                false -> Hd = al_car(Pat),
-                case al_null(is_atom(Hd)) of
+                end;
+                false -> case al_null((is_list(Pat) andalso Pat =/= [])) of
                     true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
-                    false ->
-                        Hn = string:lowercase(al_str(Hd)),
-                        case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
-                            true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
-                            false -> case al_null(xa_proper_list_p(al_cdr(Pat))) of
-                                true -> error(case (Hn =:= "or") of
+                    false -> Hd = al_car(Pat),
+                    case al_null(is_atom(Hd)) of
+                        true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
+                        false ->
+                            Hn = string:lowercase(al_str(Hd)),
+                            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                                true -> xa_mod_pat_cont(Pat, Pvars, Env, Kstk);
+                                false -> case al_null(xa_proper_list_p(al_cdr(Pat))) of
+                                    true -> error(case (Hn =:= "or") of
     true -> "match: invalid or pattern";
     false -> "match: invalid pattern list"
 end);
-                                false -> Nhd = case ((Hn =:= "cons") orelse (Hn =:= "vec") orelse (Hn =:= "list") orelse (Hn =:= "or")) of
-                                    true -> Hd;
-                                    false -> xa_mod_rw_sym(Hd, nil, nil, Env)
-                                end,
-                                xa_mod_pat_list(al_cdr(Pat), Env, Pvars, al_cons([0, [Nhd]], Kstk))
+                                    false -> Nhd = case ((Hn =:= "cons") orelse (Hn =:= "vec") orelse (Hn =:= "list") orelse (Hn =:= "or")) of
+                                        true -> Hd;
+                                        false -> xa_mod_rw_sym(Hd, nil, nil, Env)
+                                    end,
+                                    xa_mod_pat_list(al_cdr(Pat), Env, Pvars, al_cons([0, [Nhd]], Kstk))
+                                end
                             end
-                        end
+                    end
                 end
             end
         end
+    end.
+
+%% Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
+%% as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+xa_mod_pat_rich(Pat, Env, Pvars, Kstk) ->
+    R = xa_mod_pat_rich_slots(xa_mpat_pslots_full(Pat), Env, Pvars, Pvars, nil),
+    xa_mod_pat_cont(xa_mpat_pfill_full(Pat, al_car(R)), al_cdr(R), Env, Kstk).
+
+%% Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+xa_mod_pat_rich_slots(Slots, Env, Lex, Pvars, Acc) ->
+    case (Slots =:= nil orelse Slots =:= []) of
+        true -> al_cons(lists:reverse(Acc), Pvars);
+        false ->
+            S = al_car(Slots),
+            K = al_car(S),
+            V = al_nth(1, S),
+            case (K =:= "P") of
+                true -> R = xa_mod_pat_eval(V, nil, Env, Pvars, nil),
+                xa_mod_pat_rich_slots(al_cdr(Slots), Env, Lex, al_cdr(R), al_cons(al_car(R), Acc));
+                false -> case (K =:= "B") of
+                    true -> xa_mod_pat_rich_slots(
+                        al_cdr(Slots),
+                        Env,
+                        Lex,
+                        xa_avl_put(string:lowercase(al_str(V)), true, Pvars),
+                        al_cons(V, Acc)
+                    );
+                    false -> case (K =:= "T") of
+                        true -> xa_mod_pat_rich_slots(
+                            al_cdr(Slots),
+                            Env,
+                            Lex,
+                            Pvars,
+                            al_cons(xa_mod_rw_type(V, xa_nth_safe(11, Env), Env), Acc)
+                        );
+                        false -> xa_mod_pat_rich_slots(al_cdr(Slots), Env, Lex, Pvars, al_cons(xa_mod_rw_expr(V, Lex, Env), Acc))
+                    end
+                end
+            end
+    end.
+
+%% Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
+%% initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+xa_mod_rw_bform(Hd, Hn, Args, Lex, Env) ->
+    case al_truthy(xa_str_in(Hn, "if-match", "when-match")) of
+        true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+            true ->
+                Pr = xa_mod_pat_eval(al_car(Args), nil, Env, Lex, nil),
+                Ne = xa_mod_rw_expr(al_nth(1, Args), Lex, Env),
+                Nthen = xa_mod_rw_exprs(
+                    case (Hn =:= "if-match") of
+                        true -> xa_list_head_n(al_cdr(al_cdr(Args)), 1);
+                        false -> al_cdr(al_cdr(Args))
+                    end,
+                    al_cdr(Pr),
+                    Env
+                ),
+                Nelse = case (Hn =:= "if-match") of
+                    true -> xa_mod_rw_exprs(xa_list_tail_safe(Args, 3), Lex, Env);
+                    false -> nil
+                end,
+                [Hd | [al_car(Pr) | al_cons(Ne, xa_append_fast(Nthen, Nelse))]];
+            false -> al_cons(Hd, Args)
+        end;
+        false -> case (is_list(Args) andalso Args =/= []) of
+            true -> Sr = xa_mod_rw_some_spec(al_car(Args), Lex, Env),
+            Nthen_1 = xa_mod_rw_exprs(
+                case (Hn =:= "if-some") of
+                    true -> xa_list_head_n(al_cdr(Args), 1);
+                    false -> al_cdr(Args)
+                end,
+                al_cdr(Sr),
+                Env
+            ),
+            Nelse_1 = case (Hn =:= "if-some") of
+                true -> xa_mod_rw_exprs(xa_list_tail_safe(Args, 2), Lex, Env);
+                false -> nil
+            end,
+            [Hd | al_cons(al_car(Sr), xa_append_fast(Nthen_1, Nelse_1))];
+            false -> al_cons(Hd, Args)
+        end
+    end.
+
+%% First `n` elements of a list.
+xa_list_head_n(Xs, N) ->
+    xa_list_head_n_acc(Xs, N, nil).
+
+%% Worker of `xa-list-head-n`.
+xa_list_head_n_acc(Xs, N, Acc) ->
+    case ((N =< 0) orelse al_null((is_list(Xs) andalso Xs =/= []))) of
+        true -> lists:reverse(Acc);
+        false -> xa_list_head_n_acc(al_cdr(Xs), (N - 1), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+xa_mod_rw_some_spec(Spec, Lex, Env) ->
+    case ((is_list(Spec) andalso Spec =/= []) andalso
+        is_atom(al_car(Spec)) andalso
+        (not al_null(al_car(Spec)))) of
+        true -> al_cons(al_cons(al_car(Spec), xa_mod_rw_exprs(al_cdr(Spec), Lex, Env)), xa_avl_put(string:lowercase(al_str(al_car(Spec))), true, Lex));
+        false -> xa_mod_rw_some_ents(Spec, Lex, Env, nil)
+    end.
+
+%% Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+xa_mod_rw_some_ents(Bs, Lex, Env, Acc) ->
+    case al_null((is_list(Bs) andalso Bs =/= [])) of
+        true -> al_cons(lists:reverse(Acc), Lex);
+        false ->
+            B = al_car(Bs),
+            Lhs = case (is_list(B) andalso B =/= []) of
+                true -> al_car(B);
+                false -> nil
+            end,
+            X = case (is_list(Lhs) andalso Lhs =/= []) of
+                true -> al_car(Lhs);
+                false -> Lhs
+            end,
+            Nlhs = case ((is_list(Lhs) andalso Lhs =/= []) andalso al_pairp(al_cdr(Lhs))) of
+                true -> [al_car(Lhs), xa_mod_rw_type(al_nth(1, Lhs), xa_nth_safe(11, Env), Env)];
+                false -> Lhs
+            end,
+            Nb = case (is_list(B) andalso B =/= []) of
+                true -> al_cons(Nlhs, xa_mod_rw_exprs(al_cdr(B), Lex, Env));
+                false -> B
+            end,
+            xa_mod_rw_some_ents(
+                al_cdr(Bs),
+                case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+                    true -> xa_avl_put(string:lowercase(al_str(X)), true, Lex);
+                    false -> Lex
+                end,
+                Env,
+                al_cons(Nb, Acc)
+            )
     end.
 
 %% Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
@@ -2902,117 +3041,120 @@ xa_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                 true -> xa_mod_rw_expr_list(Expr, Lex, Env, Kstk);
                 false ->
                     Hn = string:lowercase(al_str(Hd)),
-                    case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
-                        true -> xa_mod_rw_expr_cont(
-                            case ((Hn =:= "quote") andalso
-                                (not al_null(al_nth(7, Env))) andalso
-                                (is_list(Args) andalso Args =/= []) andalso
-                                al_truthy(xa_mfl_memq(Expr, al_nth(8, Env)))) of
-                                true -> [Hd, xa_mtp_sym(al_car(Args), nil, Env)];
-                                false -> Expr
-                            end,
-                            Lex,
-                            Env,
-                            Kstk
-                        );
-                        false -> case (Hn =:= "quasiquote") of
-                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                                true ->
-                                    xa_mod_rw_expr_cont(
-                                        [
-                                            Hd,
-                                            case ((not al_null(al_nth(7, Env))) andalso al_truthy(xa_mfl_memq(Expr, al_nth(8, Env)))) of
-                                                true -> xa_mod_tpl_root(al_car(Args), Lex, Env);
-                                                false -> xa_mod_rw_qq_eval(al_car(Args), 0, Lex, Env, nil)
-                                            end
-                                        ],
-                                        Lex,
-                                        Env,
-                                        Kstk
-                                    );
-                                false -> error("Malformed quasiquote: expects 1 argument")
-                            end;
-                            false -> case (Hn =:= "module") of
-                                true -> error("Module error: module must be at top level");
-                                false -> case (Hn =:= "import") of
-                                    true -> error("Module error: (import ...) is only allowed at top level or inside (module ...)");
-                                    false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
-                                        (is_list(Args) andalso Args =/= []) andalso
-                                        al_truthy(xa_mod_bnds_pair_list_p(al_car(Args)))) of
-                                        true -> Bnds = al_car(Args),
-                                        Body = al_cdr(Args),
-                                        case (Bnds =:= nil orelse Bnds =:= []) of
-                                            true -> xa_mod_rw_expr_list(Body, Lex, Env, al_cons([1, [Hd, nil]], Kstk));
-                                            false ->
-                                                B0 = al_car(Bnds),
-                                                Nlhs = xa_mod_rw_bnd_pair(B0, Lex, nil, Env),
+                    case al_truthy(xa_str_in(Hn, "if-some", "when-some", "if-match", "when-match")) of
+                        true -> xa_mod_rw_expr_cont(xa_mod_rw_bform(Hd, Hn, Args, Lex, Env), Lex, Env, Kstk);
+                        false -> case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                            true -> xa_mod_rw_expr_cont(
+                                case ((Hn =:= "quote") andalso
+                                    (not al_null(al_nth(7, Env))) andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    al_truthy(xa_mfl_memq(Expr, al_nth(8, Env)))) of
+                                    true -> [Hd, xa_mtp_sym(al_car(Args), nil, Env)];
+                                    false -> Expr
+                                end,
+                                Lex,
+                                Env,
+                                Kstk
+                            );
+                            false -> case (Hn =:= "quasiquote") of
+                                true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                                    true ->
+                                        xa_mod_rw_expr_cont(
+                                            [
+                                                Hd,
+                                                case ((not al_null(al_nth(7, Env))) andalso al_truthy(xa_mfl_memq(Expr, al_nth(8, Env)))) of
+                                                    true -> xa_mod_tpl_root(al_car(Args), Lex, Env);
+                                                    false -> xa_mod_rw_qq_eval(al_car(Args), 0, Lex, Env, nil)
+                                                end
+                                            ],
+                                            Lex,
+                                            Env,
+                                            Kstk
+                                        );
+                                    false -> error("Malformed quasiquote: expects 1 argument")
+                                end;
+                                false -> case (Hn =:= "module") of
+                                    true -> error("Module error: module must be at top level");
+                                    false -> case (Hn =:= "import") of
+                                        true -> error("Module error: (import ...) is only allowed at top level or inside (module ...)");
+                                        false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                                            (is_list(Args) andalso Args =/= []) andalso
+                                            al_truthy(xa_mod_bnds_pair_list_p(al_car(Args)))) of
+                                            true -> Bnds = al_car(Args),
+                                            Body = al_cdr(Args),
+                                            case (Bnds =:= nil orelse Bnds =:= []) of
+                                                true -> xa_mod_rw_expr_list(Body, Lex, Env, al_cons([1, [Hd, nil]], Kstk));
+                                                false ->
+                                                    B0 = al_car(Bnds),
+                                                    Nlhs = xa_mod_rw_bnd_pair(B0, Lex, nil, Env),
+                                                    xa_mod_rw_expr_eval(
+                                                        al_nth(1, B0),
+                                                        Lex,
+                                                        Env,
+                                                        al_cons([2, Hd, nil, al_cdr(Bnds), Body, Nlhs, Lex, (Hn =:= "let*"), Lex], Kstk)
+                                                    )
+                                            end;
+                                            false -> case (((Hn =:= "mv-let") orelse (Hn =:= "bind")) andalso
+                                                (is_list(Args) andalso Args =/= []) andalso
+                                                al_pairp(al_cdr(Args)) andalso
+                                                al_truthy(xa_mod_proper_list_p(al_car(Args)))) of
+                                                true -> Pr = xa_mod_rw_params(al_car(Args), Lex, Env),
                                                 xa_mod_rw_expr_eval(
-                                                    al_nth(1, B0),
+                                                    al_nth(1, Args),
                                                     Lex,
                                                     Env,
-                                                    al_cons([2, Hd, nil, al_cdr(Bnds), Body, Nlhs, Lex, (Hn =:= "let*"), Lex], Kstk)
-                                                )
-                                        end;
-                                        false -> case (((Hn =:= "mv-let") orelse (Hn =:= "bind")) andalso
-                                            (is_list(Args) andalso Args =/= []) andalso
-                                            al_pairp(al_cdr(Args)) andalso
-                                            al_truthy(xa_mod_proper_list_p(al_car(Args)))) of
-                                            true -> Pr = xa_mod_rw_params(al_car(Args), Lex, Env),
-                                            xa_mod_rw_expr_eval(
-                                                al_nth(1, Args),
-                                                Lex,
-                                                Env,
-                                                al_cons([3, Hd, al_nth(0, Pr), al_cdr(al_cdr(Args)), al_nth(1, Pr)], Kstk)
-                                            );
-                                            false -> case ((Hn =:= "lambda") andalso
-                                                (is_list(Args) andalso Args =/= []) andalso
-                                                al_truthy(xa_mod_proper_list_p(al_car(Args)))) of
-                                                true -> Lh = xa_parse_lambda_hdr(Args),
-                                                Pr_1 = xa_mod_rw_params(al_nth(0, Lh), Lex, Env),
-                                                Pfx = case al_truthy(al_nth(2, Lh)) of
-                                                    true -> [Hd, al_nth(0, Pr_1), '->', xa_mod_rw_type(al_nth(3, Lh), xa_nth_safe(11, Env), Env)];
-                                                    false -> [Hd, al_nth(0, Pr_1)]
-                                                end,
-                                                xa_mod_rw_expr_list(al_nth(4, Lh), al_nth(1, Pr_1), Env, al_cons([1, Pfx], Kstk));
-                                                false -> case ((Hn =:= "case") andalso
+                                                    al_cons([3, Hd, al_nth(0, Pr), al_cdr(al_cdr(Args)), al_nth(1, Pr)], Kstk)
+                                                );
+                                                false -> case ((Hn =:= "lambda") andalso
                                                     (is_list(Args) andalso Args =/= []) andalso
-                                                    al_truthy(xa_mod_all_proper_pairs_p(al_cdr(Args)))) of
-                                                    true -> xa_mod_rw_expr_eval(al_car(Args), Lex, Env, al_cons([4, Hd, al_cdr(Args), Lex], Kstk));
-                                                    false -> case ((Hn =:= "cond") andalso al_truthy(xa_mod_all_proper_pairs_p(Args))) of
-                                                        true -> xa_mod_rw_expr_cond(Args, Lex, Env, Kstk);
-                                                        false -> case ((Hn =:= "match") andalso
-                                                            (is_list(Args) andalso Args =/= []) andalso
-                                                            al_truthy(xa_mod_all_proper_pairs_p(al_cdr(Args)))) of
-                                                            true -> xa_mod_rw_expr_eval(al_car(Args), Lex, Env, al_cons([6, Hd, al_cdr(Args), Lex], Kstk));
-                                                            false -> case ((Hn =:= "recv-match") andalso al_truthy(xa_mod_all_proper_pairs_p(Args))) of
-                                                                true -> xa_mod_rw_expr_matchcls(Args, true, Lex, Env, al_cons([1, [Hd]], Kstk));
-                                                                false -> case ((Hn =:= "if") orelse
-                                                                    (Hn =:= "and") orelse
-                                                                    (Hn =:= "or") orelse
-                                                                    (Hn =:= "progn") orelse
-                                                                    (Hn =:= "__xa_while") orelse
-                                                                    (Hn =:= "catch-return") orelse
-                                                                    (Hn =:= "return-val") orelse
-                                                                    (Hn =:= "values") orelse
-                                                                    (Hn =:= "with-arena") orelse
-                                                                    (Hn =:= "let") orelse
-                                                                    (Hn =:= "let*") orelse
-                                                                    (Hn =:= "par-let") orelse
-                                                                    (Hn =:= "mv-let") orelse
-                                                                    (Hn =:= "bind") orelse
-                                                                    (Hn =:= "lambda") orelse
-                                                                    (Hn =:= "case") orelse
-                                                                    (Hn =:= "cond") orelse
-                                                                    (Hn =:= "match") orelse
-                                                                    (Hn =:= "recv-match") orelse
-                                                                    (Hn =:= "future") orelse
-                                                                    (Hn =:= "->>")) of
-                                                                    true -> xa_mod_rw_expr_list(Args, Lex, Env, al_cons([1, [Hd]], Kstk));
-                                                                    false -> case (Hn =:= "__xa_setq") of
-                                                                        true -> V = xa_mod_rw_sym(al_car(Args), Lex, nil, Env),
-                                                                        xa_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons([1, [Hd, V]], Kstk));
-                                                                        false -> Nhd = xa_mod_rw_csym(Hd, Lex, Env, xa_mfl_memq(Expr, al_nth(8, Env))),
-                                                                        xa_mod_rw_expr_list(Args, Lex, Env, al_cons([1, [Nhd]], Kstk))
+                                                    al_truthy(xa_mod_proper_list_p(al_car(Args)))) of
+                                                    true -> Lh = xa_parse_lambda_hdr(Args),
+                                                    Pr_1 = xa_mod_rw_params(al_nth(0, Lh), Lex, Env),
+                                                    Pfx = case al_truthy(al_nth(2, Lh)) of
+                                                        true -> [Hd, al_nth(0, Pr_1), '->', xa_mod_rw_type(al_nth(3, Lh), xa_nth_safe(11, Env), Env)];
+                                                        false -> [Hd, al_nth(0, Pr_1)]
+                                                    end,
+                                                    xa_mod_rw_expr_list(al_nth(4, Lh), al_nth(1, Pr_1), Env, al_cons([1, Pfx], Kstk));
+                                                    false -> case ((Hn =:= "case") andalso
+                                                        (is_list(Args) andalso Args =/= []) andalso
+                                                        al_truthy(xa_mod_all_proper_pairs_p(al_cdr(Args)))) of
+                                                        true -> xa_mod_rw_expr_eval(al_car(Args), Lex, Env, al_cons([4, Hd, al_cdr(Args), Lex], Kstk));
+                                                        false -> case ((Hn =:= "cond") andalso al_truthy(xa_mod_all_proper_pairs_p(Args))) of
+                                                            true -> xa_mod_rw_expr_cond(Args, Lex, Env, Kstk);
+                                                            false -> case ((Hn =:= "match") andalso
+                                                                (is_list(Args) andalso Args =/= []) andalso
+                                                                al_truthy(xa_mod_all_proper_pairs_p(al_cdr(Args)))) of
+                                                                true -> xa_mod_rw_expr_eval(al_car(Args), Lex, Env, al_cons([6, Hd, al_cdr(Args), Lex], Kstk));
+                                                                false -> case ((Hn =:= "recv-match") andalso al_truthy(xa_mod_all_proper_pairs_p(Args))) of
+                                                                    true -> xa_mod_rw_expr_matchcls(Args, true, Lex, Env, al_cons([1, [Hd]], Kstk));
+                                                                    false -> case ((Hn =:= "if") orelse
+                                                                        (Hn =:= "and") orelse
+                                                                        (Hn =:= "or") orelse
+                                                                        (Hn =:= "progn") orelse
+                                                                        (Hn =:= "__xa_while") orelse
+                                                                        (Hn =:= "catch-return") orelse
+                                                                        (Hn =:= "return-val") orelse
+                                                                        (Hn =:= "values") orelse
+                                                                        (Hn =:= "with-arena") orelse
+                                                                        (Hn =:= "let") orelse
+                                                                        (Hn =:= "let*") orelse
+                                                                        (Hn =:= "par-let") orelse
+                                                                        (Hn =:= "mv-let") orelse
+                                                                        (Hn =:= "bind") orelse
+                                                                        (Hn =:= "lambda") orelse
+                                                                        (Hn =:= "case") orelse
+                                                                        (Hn =:= "cond") orelse
+                                                                        (Hn =:= "match") orelse
+                                                                        (Hn =:= "recv-match") orelse
+                                                                        (Hn =:= "future") orelse
+                                                                        (Hn =:= "->>")) of
+                                                                        true -> xa_mod_rw_expr_list(Args, Lex, Env, al_cons([1, [Hd]], Kstk));
+                                                                        false -> case (Hn =:= "__xa_setq") of
+                                                                            true -> V = xa_mod_rw_sym(al_car(Args), Lex, nil, Env),
+                                                                            xa_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons([1, [Hd, V]], Kstk));
+                                                                            false -> Nhd = xa_mod_rw_csym(Hd, Lex, Env, xa_mfl_memq(Expr, al_nth(8, Env))),
+                                                                            xa_mod_rw_expr_list(Args, Lex, Env, al_cons([1, [Nhd]], Kstk))
+                                                                        end
                                                                     end
                                                                 end
                                                             end

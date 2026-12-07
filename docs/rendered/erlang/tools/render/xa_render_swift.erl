@@ -1130,30 +1130,33 @@ xar_sw_render_cond(Expr, Env, Stbl) ->
         false -> nil
     end,
     N = xar_proper_list_len(Args),
-    case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
-        true -> Inner = al_car(Args),
-        case ((is_list(Inner) andalso Inner =/= []) andalso
-            is_atom(al_car(Inner)) andalso
-            (al_str(al_car(Inner)) =:= "null") andalso
-            (xar_proper_list_len(al_cdr(Inner)) =:= 1) andalso
-            al_null(maps:get("null", xar_env_rmap(Env), nil))) of
-            true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(al_cdr(Inner)), Env, Stbl)) ++ " != nil");
-            false -> ("!" ++ xar_sw_wrap_recv(xar_sw_render_cond(Inner, Env, Stbl)))
-        end;
-        false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
-            true -> xar_fmt_bin_chain(
-                xar_sw_render_cond_list(Args, Env, Stbl, nil),
-                case (Hn =:= "and") of
-                    true -> "&&";
-                    false -> "||"
-                end,
-                "    ",
-                96
-            );
-            false -> S = xar_sw_render_expr(Expr, Env, Stbl),
-            case al_truthy(xar_sw_bool_expr_p(Expr, Env, Stbl)) of
-                true -> S;
-                false -> (S ++ " != nil")
+    case al_truthy(xar_t18_predicate_p(Expr)) of
+        true -> xar_t18_expr(Expr, Env, Stbl, "swift");
+        false -> case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
+            true -> Inner = al_car(Args),
+            case ((is_list(Inner) andalso Inner =/= []) andalso
+                is_atom(al_car(Inner)) andalso
+                (al_str(al_car(Inner)) =:= "null") andalso
+                (xar_proper_list_len(al_cdr(Inner)) =:= 1) andalso
+                al_null(maps:get("null", xar_env_rmap(Env), nil))) of
+                true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(al_cdr(Inner)), Env, Stbl)) ++ " != nil");
+                false -> ("!" ++ xar_sw_wrap_recv(xar_sw_render_cond(Inner, Env, Stbl)))
+            end;
+            false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
+                true -> xar_fmt_bin_chain(
+                    xar_sw_render_cond_list(Args, Env, Stbl, nil),
+                    case (Hn =:= "and") of
+                        true -> "&&";
+                        false -> "||"
+                    end,
+                    "    ",
+                    96
+                );
+                false -> S = xar_sw_render_expr(Expr, Env, Stbl),
+                case al_truthy(xar_sw_bool_expr_p(Expr, Env, Stbl)) of
+                    true -> S;
+                    false -> (S ++ " != nil")
+                end
             end
         end
     end.
@@ -1901,50 +1904,53 @@ end ++ ")");
 %% Render any Alien expression in value position to an idiomatic Swift expression string.
 % -spec xar_sw_render_expr(any(), any(), any()) -> string().
 xar_sw_render_expr(Expr, Env, Stbl) ->
-    case (Expr =:= nil orelse Expr =:= []) of
-        true -> "nil";
-        false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_env_rmap(Env), nil))) of
-            true -> "true";
-            false -> case is_number(Expr) of
-                true -> xar_sw_int_lit(Expr);
-                false -> case is_float(Expr) of
-                    true -> xar_sw_f64_lit(Expr);
-                    false -> case is_list(Expr) of
-                        true -> xar_sw_escape_str(Expr);
-                        false -> case is_atom(Expr) of
-                            true -> Raw = al_str(Expr),
-                            case al_null(maps:get(Raw, xar_env_rmap(Env), nil)) of
-                                true ->
-                                    Vinfo = xar_sw_prescan_lookup("__sw_adts", Raw, Env, Stbl),
-                                    case ((not (Vinfo =:= nil orelse Vinfo =:= [])) andalso al_truthy(al_at(Vinfo, 3))) of
-                                        true -> (xar_sw_qual_type(al_at(Vinfo, 0), al_at(Vinfo, 1), Env, xar_env_kw(Env)) ++ "." ++ al_at(Vinfo, 2));
-                                        false -> xar_sw_env_lookup(Raw, Env, Stbl)
-                                    end;
-                                false -> xar_sw_env_lookup(Raw, Env, Stbl)
-                            end;
-                            false -> case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
-                                true -> xar_fmt_delim(
-                                    "[",
-                                    "]",
-                                    xar_sw_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, nil),
-                                    "    ",
-                                    nil,
-                                    96
-                                );
-                                false -> case (is_list(Expr) andalso Expr =/= []) of
-                                    true -> case is_atom(al_car(Expr)) of
-                                        true -> xar_sw_render_builtin_expr(Expr, Env, Stbl);
-                                        false ->
-                                            xar_fmt_delim(
-                                                (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Expr), Env, Stbl)) ++ "("),
-                                                ")",
-                                                xar_sw_render_expr_list(al_cdr(Expr), Env, Stbl, nil),
-                                                "    ",
-                                                nil,
-                                                96
-                                            )
-                                    end;
-                                    false -> "nil"
+    case al_truthy(xar_t18_marker_p(Expr)) of
+        true -> xar_t18_expr(Expr, Env, Stbl, "swift");
+        false -> case (Expr =:= nil orelse Expr =:= []) of
+            true -> "nil";
+            false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_env_rmap(Env), nil))) of
+                true -> "true";
+                false -> case is_number(Expr) of
+                    true -> xar_sw_int_lit(Expr);
+                    false -> case is_float(Expr) of
+                        true -> xar_sw_f64_lit(Expr);
+                        false -> case is_list(Expr) of
+                            true -> xar_sw_escape_str(Expr);
+                            false -> case is_atom(Expr) of
+                                true -> Raw = al_str(Expr),
+                                case al_null(maps:get(Raw, xar_env_rmap(Env), nil)) of
+                                    true ->
+                                        Vinfo = xar_sw_prescan_lookup("__sw_adts", Raw, Env, Stbl),
+                                        case ((not (Vinfo =:= nil orelse Vinfo =:= [])) andalso al_truthy(al_at(Vinfo, 3))) of
+                                            true -> (xar_sw_qual_type(al_at(Vinfo, 0), al_at(Vinfo, 1), Env, xar_env_kw(Env)) ++ "." ++ al_at(Vinfo, 2));
+                                            false -> xar_sw_env_lookup(Raw, Env, Stbl)
+                                        end;
+                                    false -> xar_sw_env_lookup(Raw, Env, Stbl)
+                                end;
+                                false -> case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
+                                    true -> xar_fmt_delim(
+                                        "[",
+                                        "]",
+                                        xar_sw_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, nil),
+                                        "    ",
+                                        nil,
+                                        96
+                                    );
+                                    false -> case (is_list(Expr) andalso Expr =/= []) of
+                                        true -> case is_atom(al_car(Expr)) of
+                                            true -> xar_sw_render_builtin_expr(Expr, Env, Stbl);
+                                            false ->
+                                                xar_fmt_delim(
+                                                    (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Expr), Env, Stbl)) ++ "("),
+                                                    ")",
+                                                    xar_sw_render_expr_list(al_cdr(Expr), Env, Stbl, nil),
+                                                    "    ",
+                                                    nil,
+                                                    96
+                                                )
+                                        end;
+                                        false -> "nil"
+                                    end
                                 end
                             end
                         end

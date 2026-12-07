@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -1912,6 +1912,144 @@ func xatPhase0ModlistSync(root any) any {
 	}
 }
 
+// Wave-T18 Stage-0 source guard: compiler modules may not use record or type patterns, the four optional binding
+// forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
+// !caps: !fs-ro
+func xatPhase0T18Selfcheck(root any) any {
+	if (!(alTruthy(xatStatExists(xatPathJoin(root, "Makefile"))))) {
+		return nil
+	} else {
+		return xatT18ModsLoop(root, xatCompilerModules())
+	}
+}
+
+// Scans each compiler module in turn for a Wave-T18 form.
+// local
+// !caps: !fs-ro
+func xatT18ModsLoop(root any, mods any) any {
+	if (mods == nil) {
+		return nil
+	} else {
+		rel := alCat("src/", alHead(mods), ".aln")
+		hit := xatT18Scan(xaStdParseLisp(readFile(xatPathJoin(root, rel))), 0)
+		if (hit == nil) {
+			return xatT18ModsLoop(root, alTail(mods))
+		} else {
+			return alCat(rel, ": ", hit)
+		}
+	}
+}
+
+// True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use.
+// local
+func xatT18BadSymP(s string) bool {
+	return xatMemberStrP(
+		s,
+		[]any{
+			"if-some",
+			"when-some",
+			"if-match",
+			"when-match",
+			"pack-dyn",
+			"&vec",
+			"&map",
+			"&record",
+			"&strbuf",
+			"&i64-vec",
+			"&f64-vec",
+			"&f32-vec",
+			"&i32-vec",
+			"&u8-vec",
+		},
+	)
+}
+
+// True when `s` is `equal` to an element of `xs`.
+// local
+func xatMemberStrP(s string, xs []string) bool {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(s, alHead(xs)) {
+		return true
+	} else {
+		return xatMemberStrP(s, alTail(xs))
+	}
+}
+
+// Lowercased head name of a list form, or "".
+// local
+func xatT18Head(x any) any {
+	if (pairp(x) && symbolp(alHead(x)) && (!(alHead(x) == nil))) {
+		return stringDowncase(alStr(alHead(x)))
+	} else {
+		return ""
+	}
+}
+
+// True when a `match` clause list holds a record or type pattern at any depth of a clause pattern.
+// local
+func xatT18ClsRichP(cls any) any {
+	if (pairp(cls) == nil) {
+		return nil
+	} else if (pairp(alHead(cls)) && alTruthy(xatT18PatRichP([]any{alHead(alHead(cls))}))) {
+		return true
+	} else {
+		return xatT18ClsRichP(alTail(cls))
+	}
+}
+
+// Explicit-stack scan of patterns for a `record` or `:` head (quoted data skipped).
+// local
+func xatT18PatRichP(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else if (pairp(alHead(stk)) == nil) {
+		return xatT18PatRichP(alTail(stk))
+	} else if alTruthy(xatMemberStrP(xatT18Head(alHead(stk)), []any{"record", ":"})) {
+		return true
+	} else if alTruthy(xatMemberStrP(xatT18Head(alHead(stk)), []any{"quote", "__xa_vec_lit"})) {
+		return xatT18PatRichP(alTail(stk))
+	} else {
+		return xatT18PatRichP(xatT18Push(alTail(alHead(stk)), alTail(stk)))
+	}
+}
+
+// Pushes the elements of a (possibly dotted) list.
+// local
+func xatT18Push(xs any, stk any) any {
+	if pairp(xs) {
+		return xatT18Push(alTail(xs), alCons(alHead(xs), stk))
+	} else if (xs == nil) {
+		return stk
+	} else {
+		return alCons(xs, stk)
+	}
+}
+
+// Explicit-stack scan of forms: a banned symbol anywhere outside quoted data, or a rich `match` clause pattern.
+// local
+func xatT18Scan(stk any, n any) any {
+	if (stk == nil) {
+		return nil
+	} else if symbolp(alHead(stk)) {
+		if ((!(alHead(stk) == nil)) && alTruthy(xatT18BadSymP(stringDowncase(alStr(alHead(stk)))))) {
+			return alCat("Wave-T18 form ", alStr(alHead(stk)), " is not allowed in a Stage-0 compiler module")
+		} else {
+			return xatT18Scan(alTail(stk), n)
+		}
+	} else if (pairp(alHead(stk)) == nil) {
+		return xatT18Scan(alTail(stk), n)
+	} else if alTruthy(xatMemberStrP(xatT18Head(alHead(stk)), []any{"quote", "__xa_vec_lit"})) {
+		return xatT18Scan(alTail(stk), n)
+	} else if (alEqual(xatT18Head(alHead(stk)), "match") &&
+		pairp(alTail(alHead(stk))) &&
+		alTruthy(xatT18ClsRichP(alTail(alTail(alHead(stk)))))) {
+		return "a record or type pattern is not allowed in a Stage-0 compiler module"
+	} else {
+		return xatT18Scan(xatT18Push(alHead(stk), alTail(stk)), (n + 1))
+	}
+}
+
 // Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text.
 // local
 func xatSlRt(maxw any, files any, funcs any) any {
@@ -2408,7 +2546,10 @@ func xatRunPhase0(cfg any) any {
 				issues := xatStaticAudit(forms, arities)
 				badTr := xatAuditTailRec(forms)
 				badNs := xatAppendList(xatCheckNsLoop(names, nil), xatCheckTypeNsLoop(tnames, nil))
-				if (!(dupDefs == nil)) {
+				borG := alOr(xatPhase0T18cGuardSelfcheck(), func() any { return xatPhase0T18cBorrowGuard(rawForms) })
+				if (!(borG == nil)) {
+					return alCat("Phase 0 Wave-T18 borrow source guard: ", borG)
+				} else if (!(dupDefs == nil)) {
 					return alCat("Phase 0 duplicate def: ", alHead(dupDefs))
 				} else if (!(dupTypes == nil)) {
 					return alCat("Phase 0 duplicate type alias: ", alHead(dupTypes))
@@ -2495,7 +2636,7 @@ func xatRunPhase0(cfg any) any {
 							return xatPhase0ModlistSync(root)
 						}
 					}()
-					sizeErr := func() any {
+					t18Err := func() any {
 						if (alTruthy(dups) ||
 							alTruthy(w12Sc) ||
 							alTruthy(t7Sc) ||
@@ -2508,6 +2649,25 @@ func xatRunPhase0(cfg any) any {
 							alTruthy(embedErr) ||
 							alTruthy(rgErr) ||
 							alTruthy(mlErr)) {
+							return nil
+						} else {
+							return xatPhase0T18Selfcheck(root)
+						}
+					}()
+					sizeErr := func() any {
+						if (alTruthy(dups) ||
+							alTruthy(w12Sc) ||
+							alTruthy(t7Sc) ||
+							alTruthy(t9aSc) ||
+							alTruthy(t9bSc) ||
+							alTruthy(t9cSc) ||
+							alTruthy(t11Sc) ||
+							alTruthy(slSc) ||
+							alTruthy(objErr) ||
+							alTruthy(embedErr) ||
+							alTruthy(rgErr) ||
+							alTruthy(mlErr) ||
+							alTruthy(t18Err)) {
 							return nil
 						} else {
 							return xatPhase0SizeLint(root)
@@ -2527,6 +2687,7 @@ func xatRunPhase0(cfg any) any {
 							alTruthy(embedErr) ||
 							alTruthy(rgErr) ||
 							alTruthy(mlErr) ||
+							alTruthy(t18Err) ||
 							alTruthy(sizeErr)) {
 							return nil
 						} else {
@@ -2558,6 +2719,8 @@ func xatRunPhase0(cfg any) any {
 						return alCat("Phase 0 regress corpus lint: ", rgErr)
 					} else if alTruthy(mlErr) {
 						return alCat("Phase 0 compiler module-list parity: ", mlErr)
+					} else if alTruthy(t18Err) {
+						return alCat("Phase 0 Wave-T18 Stage-0 source guard: ", t18Err)
 					} else if alTruthy(sizeErr) {
 						return alCat("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): ", sizeErr)
 					} else if stringp(ip) {
@@ -2733,5 +2896,52 @@ func xatIrTestArgsStr() any {
 			256,
 		},
 	)
+}
+
+// True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not.
+func xatT18cBorHeadP(s string) bool {
+	return (alEqual(s, "&vec") ||
+		alEqual(s, "&map") ||
+		alEqual(s, "&record") ||
+		alEqual(s, "&strbuf") ||
+		alEqual(s, "&i64-vec") ||
+		alEqual(s, "&f64-vec") ||
+		alEqual(s, "&f32-vec") ||
+		alEqual(s, "&i32-vec") ||
+		alEqual(s, "&u8-vec"))
+}
+
+// Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+// `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+// compiler's own tables) are not symbols and pass. Returns an error string or nil.
+func xatPhase0T18cBorrowGuard(forms any) any {
+	return xatT18cGuardLoop([]any{forms})
+}
+
+// Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil.
+func xatT18cGuardLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		if pairp(x) {
+			return xatT18cGuardLoop(alCons(alHead(x), alCons(alTail(x), alTail(stk))))
+		} else if (symbolp(x) && (!(x == nil)) && alTruthy(xatT18cBorHeadP(stringDowncase(alStr(x))))) {
+			return alCat("borrow type ", alCat(alStr(x), " used in a compiler module"))
+		} else {
+			return xatT18cGuardLoop(alTail(stk))
+		}
+	}
+}
+
+// Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not.
+func xatPhase0T18cGuardSelfcheck() any {
+	if (xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-f ((v (&vec i64))) 0)")) == nil) {
+		return "auditor self-check: a (&vec i64) parameter was not caught"
+	} else if alTruthy(xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))) {
+		return "auditor self-check: &rest, &open or a string literal was taken for a borrow type"
+	} else {
+		return nil
+	}
 }
 

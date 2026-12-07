@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -2375,4 +2377,338 @@ def xa_air_ra_loop_depths(ord, blks):
         return None
     else:
         return xa_air_ra_ld_groups(xa_air_ra_sort_car(hl), posv, xa_air_ra_liv_preds_pv(blks, n), n, ([0] * (al_wrap((2 * n)))))
+
+# Block indices named by the `blk-ref` and `sw-arm` operands of `args` (`bm`: block name -> index), consed onto `acc`.
+def xa_air_ra_xc_refs(args, bm, acc):
+    if (args is None):
+        return acc
+    else:
+        a = head(args)
+        tag = xa_air_v_op_tag(a)
+        r = (a if al_eq(tag, sym("blk-ref")) else (xa_air_v_op_arg2(a) if al_eq(tag, sym("sw-arm")) else None))
+        id = (
+            bm.get(xa_air_v_op_arg1(r))
+            if (pairp(r) and al_eq(xa_air_v_op_tag(r), sym("blk-ref")))
+            else None
+        )
+        return xa_air_ra_xc_refs(tail(args), bm, (acc if (id is None) else cons(id, acc)))
+
+# True for the call ops x86-64 MIR turns into cold safepoints in a cold block (xa-be-x64-mir-cold-call).
+def xa_air_ra_xc_call_op_p(op):
+    return (
+        al_equal(op, "call") or
+        (al_equal(op, "call.u") or (al_equal(op, "call.rt") or al_equal(op, "call.clo")))
+    )
+
+# Scans instructions [i, n) of a block: `(vec refs ncalls region-p)`, the block references of their operands consed
+# onto `refs`, the number of calls added to `ncalls`, and whether a catch or arena region opens.
+def xa_air_ra_xc_scan(insts, i, n, bm, refs, ncalls, region):
+    if (i >= n):
+        return [refs, ncalls, region]
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        call_p = xa_air_ra_xc_call_op_p(op)
+        return xa_air_ra_xc_scan(insts, al_wrap((i + 1)), n, bm, xa_air_ra_xc_refs(xa_air_inst_args(ins), bm, refs), (al_wrap((ncalls + 1)) if al_truthy(call_p) else ncalls), (
+            region
+            if al_truthy(region)
+            else (al_equal(op, "h.catch.enter") or al_equal(op, "h.arena.enter"))
+        ))
+
+# `(vec succs calls region-p)` of AIR blocks [i, n): successor index lists (a superset of the CFG edges: every block
+# reference of the terminator and the instructions), per-block call counts (0 for a block ending in `trap` or
+# `unreachable`, whose calls never resume), and whether a region or handler exists.
+def xa_air_ra_xc_blocks(blocks, i, n, bm, succs, calls, region):
+    if (i >= n):
+        return [xa_air_list_to_vec(reverse(succs)), reverse(calls), region]
+    else:
+        blk = al_vec_ref(blocks, i)
+        insts = xa_air_blk_insts(blk)
+        tm = xa_air_blk_term(blk)
+        sc = xa_air_ra_xc_scan(insts, 0, xa_air_v_ninsts(insts), bm, xa_air_ra_xc_refs((None if (tm is None) else xa_air_term_args(tm)), bm, None), 0, None)
+        top = ("trap" if (tm is None) else str(xa_air_term_op(tm)))
+        trap_p = (al_equal(top, "trap") or al_equal(top, "unreachable"))
+        ba = xa_air_blk_attrs(blk)
+        return xa_air_ra_xc_blocks(blocks, al_wrap((i + 1)), n, bm, cons(sc[0], succs), cons((0 if al_truthy(trap_p) else sc[1]), calls), (
+            region
+            if al_truthy(region)
+            else al_or(sc[2], lambda: (xa_air_v_has_attr_p(ba, "handler") if pairp(ba) else None))
+        ))
+
+# Adds block `b` to the predecessor list of each successor in `ss` (`preds`: index -> list, one entry per edge).
+def xa_air_ra_xc_add_preds(ss, b, preds):
+    if (ss is None):
+        return preds
+    else:
+        return xa_air_ra_xc_add_preds(tail(ss), b, map_put(preds, head(ss), cons(b, preds.get(head(ss)))))
+
+# `(preds . degs)` of the successor vector `sv` from index i: predecessor lists and out-degrees by block index.
+def xa_air_ra_xc_preds(sv, i, n, preds, degs):
+    if (i >= n):
+        return cons(preds, degs)
+    else:
+        return xa_air_ra_xc_preds(sv, al_wrap((i + 1)), n, xa_air_ra_xc_add_preds(al_vec_ref(sv, i), i, preds), map_put(degs, i, xa_list_len(al_vec_ref(sv, i))))
+
+# Lowers the out-degree of every predecessor in `ps` and queues the ones left with none: `(degs . q)`.
+def xa_air_ra_xc_dec(ps, degs, q):
+    if (ps is None):
+        return cons(degs, q)
+    else:
+        k = al_wrap((degs.get(head(ps)) - 1))
+        return xa_air_ra_xc_dec(tail(ps), map_put(degs, head(ps), k), (cons(head(ps), q) if al_num_eq(k, 0) else q))
+
+# Peels from the successor-free blocks queued in `q` every block whose successors all peel: the result `b -> t` holds
+# exactly the blocks that reach no cycle (and so belong to no loop).
+def xa_air_ra_xc_peel(q, preds, degs, done):
+    if (q is None):
+        return done
+    elif (head(q) in done):
+        return xa_air_ra_xc_peel(tail(q), preds, degs, done)
+    else:
+        r = xa_air_ra_xc_dec(preds.get(head(q)), degs, tail(q))
+        return xa_air_ra_xc_peel(tail(r), preds, head(r), map_put(done, head(q), True))
+
+# Block indices in [i, n) whose out-degree in `degs` is 0 (`want-p`) or with no `done` entry (otherwise).
+def xa_air_ra_xc_pick(degs, done, want_p, i, n, acc):
+    if (i >= n):
+        return acc
+    elif al_truthy((al_bool(al_num_eq(degs.get(i), 0)) if al_truthy(want_p) else al_bool((not (i in done))))):
+        return xa_air_ra_xc_pick(degs, done, want_p, al_wrap((i + 1)), n, cons(i, acc))
+    else:
+        return xa_air_ra_xc_pick(degs, done, want_p, al_wrap((i + 1)), n, acc)
+
+# Blocks reached from the worklist `wl` along the successor vector `sv`, added to `seen` (`b -> t`).
+def xa_air_ra_xc_reach(wl, sv, seen):
+    if (wl is None):
+        return seen
+    elif (head(wl) in seen):
+        return xa_air_ra_xc_reach(tail(wl), sv, seen)
+    else:
+        return xa_air_ra_xc_reach(xa_rev_prepend(al_vec_ref(sv, head(wl)), tail(wl)), sv, map_put(seen, head(wl), True))
+
+# In-degree map `b -> k` of blocks [i, n) from the predecessor lists `preds`.
+def xa_air_ra_xc_indeg(preds, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        return xa_air_ra_xc_indeg(preds, al_wrap((i + 1)), n, map_put(m, i, xa_list_len(preds.get(i))))
+
+# Forward peel from the predecessor-free blocks queued in `q`: every block whose predecessors all peel. The result
+# `b -> t` holds exactly the blocks that no cycle reaches (the region ahead of every loop).
+def xa_air_ra_xc_fpeel(q, sv, indeg, acc):
+    if (q is None):
+        return acc
+    elif (head(q) in acc):
+        return xa_air_ra_xc_fpeel(tail(q), sv, indeg, acc)
+    else:
+        r = xa_air_ra_xc_dec(al_vec_ref(sv, head(q)), indeg, tail(q))
+        return xa_air_ra_xc_fpeel(tail(r), sv, head(r), map_put(acc, head(q), True))
+
+# The worklist `ks` followed by the successors (in `sv`) of each of its blocks.
+def xa_air_ra_xc_with_succs(ks, sv, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_air_ra_xc_with_succs(tail(ks), sv, cons(head(ks), xa_rev_prepend(al_vec_ref(sv, head(ks)), acc)))
+
+# Exit-region (`done`) blocks reached from the worklist `wl` along `sv` without leaving the exit region, added to `seen`.
+def xa_air_ra_xc_reach_in(wl, sv, done, seen):
+    if (wl is None):
+        return seen
+    elif ((head(wl) in seen) or (not (head(wl) in done))):
+        return xa_air_ra_xc_reach_in(tail(wl), sv, done, seen)
+    else:
+        return xa_air_ra_xc_reach_in(xa_rev_prepend(al_vec_ref(sv, head(wl)), tail(wl)), sv, done, map_put(seen, head(wl), True))
+
+# Exit-region blocks some path from the entry reaches without passing a loop: those reached, inside the exit region,
+# from the blocks no cycle reaches (`preds`: predecessor lists, `sv`: successor vector).
+def xa_air_ra_xc_bypass(sv, preds, n, done):
+    ahead = xa_air_ra_xc_fpeel(xa_air_ra_xc_pick(xa_air_ra_xc_indeg(preds, 0, n, {}), None, True, 0, n, None), sv, xa_air_ra_xc_indeg(preds, 0, n, {}), {})
+    return xa_air_ra_xc_reach_in(xa_air_ra_xc_with_succs(map_keys(ahead), sv, None), sv, done, {})
+
+# `(marks . ncalls)`: marks (`acc`: index -> t) each non-entry, not yet cold block of [i, n) with calls (`calls`, the
+# per-block counts from index i) that reaches no cycle (`done`) and is reached only through one (`seen` holds it,
+# `byp` does not), and their calls.
+def xa_air_ra_xc_cands(blocks, i, n, calls, done, seen, byp, acc, k):
+    if (i >= n):
+        return cons(acc, k)
+    else:
+        ba = xa_air_blk_attrs(al_vec_ref(blocks, i))
+        ok = (
+            al_bool((i > 0)) and
+            (
+                al_bool((head(calls) > 0)) and
+                (
+                    al_bool((i in done)) and
+                    (
+                        al_bool((i in seen)) and
+                        (
+                            al_bool((not (i in byp))) and
+                            al_bool((not (pairp(ba) and al_truthy(xa_air_v_has_attr_p(ba, "cold")))))
+                        )
+                    )
+                )
+            )
+        )
+        return xa_air_ra_xc_cands(blocks, al_wrap((i + 1)), n, tail(calls), done, seen, byp, (map_put(acc, i, True) if al_truthy(ok) else acc), (al_wrap((k + head(calls))) if al_truthy(ok) else k))
+
+# Adds the names of the (name type) entries `ps` (block parameters or instruction destinations) to the set `d`.
+def xa_air_ra_xc_name_set(ps, d):
+    if (ps is None):
+        return d
+    else:
+        return xa_air_ra_xc_name_set(tail(ps), map_put(d, xa_air_v_param_name(head(ps)), True))
+
+# The set `d` plus every name defined in the `done` blocks of [i, n): the values the exit region computes itself.
+def xa_air_ra_xc_region_defs(blocks, i, n, done, d):
+    if (i >= n):
+        return d
+    elif (not (i in done)):
+        return xa_air_ra_xc_region_defs(blocks, al_wrap((i + 1)), n, done, d)
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, i))
+        return xa_air_ra_xc_region_defs(blocks, al_wrap((i + 1)), n, done, xa_air_ra_xc_inst_defs(insts, 0, xa_air_v_ninsts(insts), xa_air_ra_xc_name_set(xa_air_blk_params(al_vec_ref(blocks, i)), d)))
+
+# The set `d` plus the destination names of instructions [i, n).
+def xa_air_ra_xc_inst_defs(insts, i, n, d):
+    if (i >= n):
+        return d
+    else:
+        return xa_air_ra_xc_inst_defs(insts, al_wrap((i + 1)), n, xa_air_ra_xc_name_set(xa_air_inst_dsts(xa_air_v_inst_at(insts, i)), d))
+
+# True when a name of `vs` is a raw (neither `val` nor SIMD) value from outside the exit region; `dv` is `(defs .
+# valtbl)`, the names the region defines and the function's value table.
+def xa_air_ra_xc_any_out_p(vs, dv):
+    if (vs is None):
+        return None
+    elif ((not (head(vs) in head(dv))) and
+        al_truthy((
+            lambda ty:
+                (
+                    lambda r:
+                        al_bool((not (al_equal(r, "val") or al_equal(r, "simd"))))
+                )(xa_air_ra_norm_rep(("val" if (ty is None) else ty)))
+        )(xa_air_v_val_type(head(vs), tail(dv))))):
+        return True
+    else:
+        return xa_air_ra_xc_any_out_p(tail(vs), dv)
+
+# Index just past the first call among instructions [i, n), or n without one.
+def xa_air_ra_xc_after_call(insts, i, n):
+    if (i >= n):
+        return n
+    elif al_truthy(xa_air_ra_xc_call_op_p(str(xa_air_inst_op(xa_air_v_inst_at(insts, i))))):
+        return al_wrap((i + 1))
+    else:
+        return xa_air_ra_xc_after_call(insts, al_wrap((i + 1)), n)
+
+# True when block `blk` reads a raw value from outside the exit region (`dv`, xa-air-ra-xc-any-out-p) from
+# instruction `i` on, or in its terminator.
+def xa_air_ra_xc_blk_out_p(blk, i, dv):
+    insts = xa_air_blk_insts(blk)
+    tm = xa_air_blk_term(blk)
+    return al_or(
+        xa_air_ra_xc_insts_out_p(insts, i, xa_air_v_ninsts(insts), dv),
+        lambda: (xa_air_ra_xc_any_out_p(xa_air_v_term_vars(tm), dv) if (not (tm is None)) else None)
+    )
+
+# True when an instruction of [i, n) reads a raw value from outside the exit region (`dv`).
+def xa_air_ra_xc_insts_out_p(insts, i, n, dv):
+    if (i >= n):
+        return None
+    elif al_truthy(xa_air_ra_xc_any_out_p(xa_air_v_inst_vars(xa_air_v_inst_at(insts, i)), dv)):
+        return True
+    else:
+        return xa_air_ra_xc_insts_out_p(insts, al_wrap((i + 1)), n, dv)
+
+# True when an exit-region (`done`) block of the worklist `wl`, or one it reaches, reads a raw value from outside the
+# exit region (`dv`).
+def xa_air_ra_xc_reach_out_p(wl, blocks, sv, done, dv, seen):
+    if (wl is None):
+        return None
+    elif ((head(wl) in seen) or (not (head(wl) in done))):
+        return xa_air_ra_xc_reach_out_p(tail(wl), blocks, sv, done, dv, seen)
+    elif al_truthy(xa_air_ra_xc_blk_out_p(al_vec_ref(blocks, head(wl)), 0, dv)):
+        return True
+    else:
+        return xa_air_ra_xc_reach_out_p(xa_rev_prepend(al_vec_ref(sv, head(wl)), tail(wl)), blocks, sv, done, dv, map_put(seen, head(wl), True))
+
+# `(marks . ncalls)` restricted to the candidates `ks` (calls per block in the vector `cv`) after whose first call a
+# raw value from outside the exit region (`dv`) is read, in the block or in exit blocks it reaches.
+def xa_air_ra_xc_gainers(ks, blocks, sv, done, dv, cv, acc, k):
+    if (ks is None):
+        return cons(acc, k)
+    else:
+        b = head(ks)
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        g = al_or(
+            xa_air_ra_xc_blk_out_p(al_vec_ref(blocks, b), xa_air_ra_xc_after_call(insts, 0, xa_air_v_ninsts(insts)), dv),
+            lambda: xa_air_ra_xc_reach_out_p(al_vec_ref(sv, b), blocks, sv, done, dv, {})
+        )
+        return xa_air_ra_xc_gainers(tail(ks), blocks, sv, done, dv, cv, (map_put(acc, b, True) if al_truthy(g) else acc), (al_wrap((k + al_vec_ref(cv, b))) if al_truthy(g) else k))
+
+# Blocks [i, n) as a vector, with "cold" added to the attributes of the blocks marked in `mk`.
+def xa_air_ra_xc_mark(blocks, i, n, mk, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = al_vec_ref(blocks, i)
+        return xa_air_ra_xc_mark(blocks, al_wrap((i + 1)), n, mk, cons(
+            (
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_blk_insts(blk),
+                    xa_air_blk_term(blk),
+                    cons("cold", xa_air_blk_attrs(blk))
+                )
+                if (i in mk)
+                else blk
+            ),
+            acc
+        ))
+
+# `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
+# `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+def xa_air_ra_xc_mark_exit_calls(air_fn, target):
+    blocks = xa_air_fn_blocks(air_fn)
+    n = (al_len(blocks) if vecp(blocks) else 0)
+    if ((n < 2) or
+        (not al_equal(xa_air_ra_tgt_name(target), "x86-64")) or
+        (not al_truthy(xa_air_ra_tgt_is_pinned_p(target, "r12")))):
+        return air_fn
+    else:
+        bi = xa_air_ra_xc_blocks(blocks, 0, n, xa_air_ra_bridge_blk_map_loop(blocks, 0, n, {}), None, None, None)
+        pd = (None if al_truthy(bi[2]) else xa_air_ra_xc_preds(bi[0], 0, n, {}, {}))
+        done = (
+            None
+            if (pd is None)
+            else xa_air_ra_xc_peel(xa_air_ra_xc_pick(tail(pd), None, True, 0, n, None), head(pd), tail(pd), {})
+        )
+        cands = (
+            cons({}, 0)
+            if ((done is None) or al_num_eq(al_len(done), n))
+            else xa_air_ra_xc_cands(blocks, 0, n, bi[1], done, xa_air_ra_xc_reach(xa_air_ra_xc_pick(None, done, None, 0, n, None), bi[0], {}), xa_air_ra_xc_bypass(bi[0], head(pd), n, done), {}, 0)
+        )
+        mk = (
+            cands
+            if al_num_eq(al_len(head(cands)), 0)
+            else xa_air_ra_xc_gainers(map_keys(head(cands)), blocks, bi[0], done, cons(xa_air_ra_xc_region_defs(blocks, 0, n, done, {}), xa_air_fn_valtbl(air_fn)), xa_air_list_to_vec(bi[1]), {}, 0)
+        )
+        if (al_num_eq(al_len(head(mk)), 0) or (tail(mk) > 2)):
+            return air_fn
+        else:
+            return xa_air_mk_fn(
+                xa_air_fn_name(air_fn),
+                xa_air_fn_params(air_fn),
+                xa_air_fn_rets(air_fn),
+                xa_air_fn_effects(air_fn),
+                xa_air_fn_caps(air_fn),
+                xa_air_ra_xc_mark(blocks, 0, n, head(mk), None),
+                xa_air_fn_valtbl(air_fn),
+                xa_air_fn_valord(air_fn),
+                xa_air_fn_blkidx(air_fn),
+                xa_air_fn_attrs(air_fn)
+            )
 

@@ -6,6 +6,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
@@ -1313,7 +1315,7 @@ def xa_acr_reactor_core_sigs():
         ["rt_acr_reactor_fdsh_ptr", ["i64"], ["i64"]],
         ["rt_acr_reactor_lock_home", ["i64"], ["i64"]],
         ["rt_acr_reactor_claim_fallback", ["i64"], ["i64"]],
-        ["rt_acr_reactor_rehome", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_reactor_rehome", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_reactor_lock_route", ["i64", "i64"], ["i64"]],
         ["rt_acr_reactor_pack_ev", ["i64", "i64", "i64"], None],
         ["rt_acr_reactor_fdwt_ptr", ["i64"], ["i64"]],

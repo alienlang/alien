@@ -47,7 +47,7 @@ function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values wh
  * T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
  * T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
  * T15 multi-parameter traits, associated types and typed structural records,
- * T18D container-element refinements and open records).
+ * T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite.
  */
 /** @caps (!io !try) */
 export function xanRunSelfTest(): unknown {
@@ -81,6 +81,8 @@ export function xanRunSelfTest(): unknown {
   const p27 = xanStT12SymPolyvecRefine();
   const p28 = xanStT15TraitsRecords();
   const p29 = xanStT18ContainerRefOpenRec();
+  const p30 = xanStT18aPatterns();
+  const pt18c = xanStT18cBorrows();
   const ok = (
     al_truthy(p1)
       ? (
@@ -131,7 +133,15 @@ export function xanRunSelfTest(): unknown {
                                                                                                 al_truthy(p24)
                                                                                                   ? (
                                                                                                     al_truthy(p25)
-                                                                                                      ? (al_truthy(p26) ? (al_truthy(p27) ? (al_truthy(p28) ? p29 : null) : null) : null)
+                                                                                                      ? (
+                                                                                                        al_truthy(p26)
+                                                                                                          ? (
+                                                                                                            al_truthy(p27)
+                                                                                                              ? (al_truthy(p28) ? (al_truthy(p29) ? (al_truthy(p30) ? pt18c : null) : null) : null)
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
                                                                                                       : null
                                                                                                   )
                                                                                                   : null

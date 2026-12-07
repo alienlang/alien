@@ -5780,6 +5780,7 @@ export function xaoRunSelfTestIn(tmpDir: unknown): unknown {
     })(),
     xaoStTestT12(laws, tmpDir),
     xaoStTestT15(laws),
+    xaoStTestT18(laws),
     xaoStFinishLeanChain(chain, certs)
   );
   const ms = xaoFormatMs((sysTimeNs() - t0));

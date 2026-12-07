@@ -4,16 +4,21 @@ ENTRY(boot32)
 PHDRS {
     text PT_LOAD FLAGS(5);
     note PT_NOTE FLAGS(4);
+    ro PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
     leaves PT_LOAD FLAGS(5);
 }
 SECTIONS {
     . = 0x100000;
+    __kernel_text_start = .;
     .multiboot2 : { KEEP(*(.multiboot2)) } :text
     .note.Xen : { KEEP(*(.note.Xen)) } :text :note
     .text : { *(.text .text.*) } :text
-    .rodata : { *(.rodata .rodata.*) } :text
     . = ALIGN(4096);
+    __kernel_text_end = .;
+    .rodata : { *(.rodata .rodata.*) KEEP(*(.user.elf)) } :ro
+    . = ALIGN(4096);
+    __kernel_ro_end = .;
     .data : { *(.data .data.*) } :data
     .bss (NOLOAD) : {
         . = ALIGN(4096);
@@ -25,6 +30,7 @@ SECTIONS {
     /* Match the original VMA used to resolve the verified machine-code blob. */
     ASSERT(__alien_leaves_vma == 0x4000b0 || __alien_leaves_vma == 0x4000c0, "unexpected Alien-S leaves VMA")
     .alien.leaves __alien_leaves_vma : { *(.alien.leaves) } :leaves
+    __alien_leaves_end = .;
     __image_end = .;        /* kernel_main requires boot RAM to cover [0x100000, here). */
     ASSERT(. <= 0x800000, "guest image exceeds minimum RAM")
     /DISCARD/ : { *(.comment .eh_frame* .note.GNU-stack .note.gnu.build-id .note.gnu.property) }

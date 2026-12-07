@@ -90,11 +90,12 @@
     (t nil)))
 
 ;; Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
-;; `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+;; `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
 (def xa-ref-param-head-p (s)
-  (xa-str-in s
-    "fn" "function" "values" "struct" "data" "type" "module" "import" "?" "tuple" "or" "opt"
-    "map" "vec" "vector" "pvec" "list" "pair" "future" "pid" "t" "nil" "_" "any" "record" "!record"))
+  (or (xa-bor-head-p s)
+    (xa-str-in s
+      "fn" "function" "values" "struct" "data" "type" "module" "import" "?" "tuple" "or" "opt"
+      "map" "vec" "vector" "pvec" "list" "pair" "future" "pid" "t" "nil" "_" "any" "record" "!record")))
 
 ;; True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
 ;; or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
@@ -1804,7 +1805,7 @@
       forms
       (let* ((bt (xa-ref-build-tabs forms ft))
              (top (xa-ref-rw-top forms (nth 0 bt) (nth 1 bt) nil)))
-        (xa-ref-ctr-add-helpers (xa-ref-rw-lams top (nth 0 bt) (nth 1 bt) nil))))))
+        (xa-mpat-ref-mark (xa-ref-ctr-add-helpers (xa-ref-rw-lams top (nth 0 bt) (nth 1 bt) nil)) (nth 0 bt))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Generated struct and ADT helpers

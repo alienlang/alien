@@ -3022,7 +3022,7 @@ def xar_st_t12_sym_vecn_refine(td):
         )
     )
 
-# Dispatch one numbered self-test case (1..51) in an isolated temp directory for `--st-case` worker subprocesses.
+# Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -3128,6 +3128,8 @@ def xar_st_run_one(idx, td):
         return xar_st_swift(td)
     elif al_equal(__xar_case_k, 51):
         return xar_st_kotlin(td)
+    elif al_equal(__xar_case_k, 52):
+        return xar_st_t18(td)
     else:
         return None
 
@@ -3244,9 +3246,11 @@ def xar_run_self_test():
     else:
         _pf = xar_preflight_td(td)
         t0 = sys_time_ns()
+        t18c_ok = xar_st_t18c_borrows()
         argv0 = head(sys_argv())
         self_exe = (argv0 if (stringp(argv0) and (string_find(argv0, "/", 0) >= 0)) else "/proc/self/exe")
         order = [
+            52,
             15,
             46,
             49,
@@ -3302,8 +3306,9 @@ def xar_run_self_test():
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 51, td, rmap, True, 0)
+        all_ok0, nskip = xar_st_collect(1, 52, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
+        all_ok = (t18c_ok if al_truthy(all_ok0) else None)
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)
         print(("SELF-TEST " + ("ALL PASSED" if al_truthy(all_ok) else "FAILED") + " in " + ms + " ms"))

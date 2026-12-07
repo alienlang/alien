@@ -238,7 +238,8 @@
 (def xa-be-a64-peep-cset-neutral-p (ins r)
   (case (car ins)
     ((movz movn movk adr-ldr-x adr-lbl adr-lbl-add) (not (equal (nth 1 ins) r)))
-    (mov-rr (and (not (equal (nth 1 ins) r)) (not (equal (nth 2 ins) r))))
+    ((mov-rr add-i sub-i neg-r mvn-r)
+     (and (not (equal (nth 1 ins) r)) (not (equal (nth 2 ins) r))))
     (else nil)))
 
 ;; Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
@@ -374,6 +375,135 @@
       (let ((flag-m (if br-p (nth 1 (xa-be-a64-peep-label-info ir (map) (map) (map))) nil)))
         (xa-be-a64-peep-post-loop ir flag-m nil)))))
 
+;; True when any integer operand in `args` equals `29` (x29) or `30` (x30), conservatively guarding leaf frame elision.
+(def- xa-be-a64-peep-args-has-fp-lr-p (args)
+  (cond
+    ((null args) nil)
+    ((or (equal (car args) 29) (equal (car args) 30)) t)
+    (t (xa-be-a64-peep-args-has-fp-lr-p (cdr args)))))
+
+;; True when `ins` reads or writes `x29`, `x30`, or `sp` (register `31` in SP-bearing operand positions), or is a call/indirect jump.
+(def- xa-be-a64-peep-leaf-unsafe-p (ins)
+  (let ((op (car ins)))
+    (cond
+      ((case op ((lbl b bcond bcond-far ret brk nop dmb-ish) t) (else nil)) nil)
+      ((case op ((bl blr svc br) t) (else nil)) t)
+      ((xa-be-a64-chk-neg-fp-p ins) t)
+      ((case op
+         ((sub-i add-i sub-i12 add-i12)
+          (or (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
+         ((ldr-x ldur-x str-x stur-x ldr-w ldur-w str-w stur-w ldr-h ldur-h str-h stur-h ldr-b ldur-b str-b stur-b
+           ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q)
+          (equal (nth 2 ins) 31))
+         ((stp-off ldp-off stp-pre ldp-post stp-d-off ldp-d-off stp-q-off ldp-q-off)
+          (equal (nth 3 ins) 31))
+         ((mov-rr) (or (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
+         (else nil))
+       t)
+      (t
+       (case op
+         ((movz movn movk add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 cmp-i cmn-i cmp-i12 cmn-i12
+           ubfm sbfm and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 tst-bm tst-bm0 ror-i32 ror-i64
+           add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+           and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
+           cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr tbz tbnz
+           ldr-x ldur-x str-x stur-x ldr-w ldur-w str-w stur-w ldr-h ldur-h str-h stur-h ldr-b ldur-b str-b stur-b
+           ldrsw-x ldursw-x ldrsh-x ldursh-x ldrsb-x ldursb-x
+           ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
+           ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq)
+          (let ((r1 (nth 1 ins))
+                (r2 (if (pairp (cdr (cdr ins))) (nth 2 ins) nil))
+                (r3 (if (pairp (cdr (cdr (cdr ins)))) (nth 3 ins) nil)))
+            (or (and (not (case op ((ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) t) (else nil)))
+                     (or (equal r1 29) (equal r1 30)))
+                (and (not (case op ((movz movn movk tbz tbnz cmp-i cmn-i cmp-i12 cmn-i12) t) (else nil)))
+                     (or (equal r2 29) (equal r2 30)))
+                (and (case op ((add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+                                and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr
+                                eor-r-lsl eor-r-lsr eor-r-asr ldr-rx ldr-rw ldrsw-rx ldr-rh
+                                ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
+                                ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) t) (else nil))
+                     (or (equal r3 29) (equal r3 30))))))
+         ((fmov-di v-movi0 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
+           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd)
+          nil)
+         ((ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q)
+          (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 30)))
+         ((fmov-dx fmov-sx scvtf-dx)
+          (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 30)))
+         ((fmov-xd fmov-xs fcvtzs-xd)
+          (or (equal (nth 1 ins) 29) (equal (nth 1 ins) 30)))
+         (else (xa-be-a64-peep-args-has-fp-lr-p (cdr ins))))))))
+
+;; Scan `xs` for pure zero-call leaf frame elision: exactly one `stp x29,x30; mov x29,sp` prologue (with optional
+;; empty 16B `sub sp,#16; stur xzr,[x29,#-8]`), matching `ldp x29,x30` epilogue(s), and zero calls or fp/lr/sp uses.
+(def- xa-be-a64-pure-leaf-scan (xs pro-cnt)
+  (if (null xs)
+    (fx= pro-cnt 1)
+    (let ((ins (car xs)) (r1 (cdr xs)))
+      (cond
+        ((and (equal ins '(stp-pre 29 30 31 -2)) (pairp r1) (equal (car r1) '(mov-rr 29 31)))
+         (if (fx= pro-cnt 0)
+           (let ((r2 (cdr r1)))
+             (if (and (pairp r2) (equal (car r2) '(sub-i 31 31 16))
+                      (pairp (cdr r2)) (equal (car (cdr r2)) '(stur-x 31 29 -8)))
+               (xa-be-a64-pure-leaf-scan (cdr (cdr r2)) 1)
+               (xa-be-a64-pure-leaf-scan r2 1)))
+           nil))
+        ((and (equal ins '(mov-rr 31 29)) (pairp r1) (equal (car r1) '(ldp-post 29 30 31 2)))
+         (if (fx= pro-cnt 1) (xa-be-a64-pure-leaf-scan (cdr r1) pro-cnt) nil))
+        ((equal ins '(ldp-post 29 30 31 2))
+         (if (fx= pro-cnt 1) (xa-be-a64-pure-leaf-scan r1 pro-cnt) nil))
+        ((xa-be-a64-peep-leaf-unsafe-p ins) nil)
+        (t (xa-be-a64-pure-leaf-scan r1 pro-cnt))))))
+
+;; Strip the validated pure zero-call leaf frame (`stp-pre`/`mov-rr 29 31`/optional empty 16B slot and `ldp-post`).
+(def- xa-be-a64-pure-leaf-strip (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)) (r1 (cdr xs)))
+      (cond
+        ((and (equal ins '(stp-pre 29 30 31 -2)) (pairp r1) (equal (car r1) '(mov-rr 29 31)))
+         (let ((r2 (cdr r1)))
+           (if (and (pairp r2) (equal (car r2) '(sub-i 31 31 16))
+                    (pairp (cdr r2)) (equal (car (cdr r2)) '(stur-x 31 29 -8)))
+             (xa-be-a64-pure-leaf-strip (cdr (cdr r2)) acc)
+             (xa-be-a64-pure-leaf-strip r2 acc))))
+        ((and (equal ins '(mov-rr 31 29)) (pairp r1) (equal (car r1) '(ldp-post 29 30 31 2)))
+         (xa-be-a64-pure-leaf-strip (cdr r1) acc))
+        ((equal ins '(ldp-post 29 30 31 2))
+         (xa-be-a64-pure-leaf-strip r1 acc))
+        (t (xa-be-a64-pure-leaf-strip r1 (cons ins acc)))))))
+
+;; Fold `(add-i d s 1)` / `(neg-r d s)` / `(mvn-r d s)` + `(csel dst a b cc)` into one `csinc`/`csneg`/`csinv`
+;; (caller verifies `d == dst` or `d` is dead after `csel`). Returns the fused instruction or nil.
+(def xa-be-a64-peep-fold-csel-op (ins ins1)
+  (let ((op (car ins)))
+    (if (not (and (eq (car ins1) 'csel) (fx< (xa-be-a64-cc-code (nth 4 ins1)) 14)))
+      nil
+      (let ((cop (cond
+                   ((and (eq op 'add-i) (equal (nth 3 ins) 1)) 'csinc)
+                   ((eq op 'neg-r) 'csneg)
+                   ((eq op 'mvn-r) 'csinv)
+                   (t nil))))
+        (if (or (null cop) (not (fx< (nth 2 ins) 31)))
+          nil
+          (let ((d (nth 1 ins)) (s (nth 2 ins))
+                (dst (nth 1 ins1)) (a (nth 2 ins1)) (b (nth 3 ins1)) (cc (nth 4 ins1)))
+            (cond
+              ((and (equal a d) (not (equal b d)) (fx< b 31))
+               (list cop dst b s (xa-be-a64-invert-cc cc)))
+              ((and (equal b d) (not (equal a d)) (fx< a 31))
+               (list cop dst a s cc))
+              (t nil))))))))
+
+;; Elide unused `x29`/`x30` prologue/epilogue in pure zero-call `no-tc`+`noguard`+non-counted+non-fp-get leaves;
+;; returns `ir` unchanged whenever any call, trap, or `x29`/`x30`/`sp` use exists (preserving all user backtraces).
+(def xa-be-a64-elide-pure-leaf-frame (ir no-tc-p noguard-p counted-p has-fp)
+  (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (xa-be-a64-pure-leaf-scan ir 0))
+    (xa-be-a64-pure-leaf-strip ir nil)
+    ir))
+
 ;;; ============================================================================
 ;;; 4. Selftest (`--call xa-be-a64-p9-peep-selftest`, also run by `xa-be-a64-selftest`)
 ;;; ============================================================================
@@ -458,7 +588,35 @@
        (equal (xa-be-a64-peep-pre '((cset 0 "mi") (lbl 9) (movz 2 7 0) (cmp-i 0 0)))
               '((cset 0 "mi") (lbl 9) (movz 2 7 0) (cmp-i 0 0)))
        (equal (xa-be-a64-peep-pre '((cset 0 "mi") (movz 0 7 0) (cmp-i 0 0)))
-              '((cset 0 "mi") (movz 0 7 0) (cmp-i 0 0)))))
+              '((cset 0 "mi") (movz 0 7 0) (cmp-i 0 0)))
+       (equal (xa-be-a64-peep-pre '((cset 0 "eq") (add-i 2 1 1) (cmp-i 0 0) (csel 0 2 1 "ne")))
+              '((add-i 2 1 1) (cset 0 "eq") (cmp-i 0 0) (csel 0 2 1 "ne")))
+       (equal (xa-be-a64-peep-pre '((cset 0 "eq") (neg-r 2 1) (cmp-i 0 0) (csel 0 2 1 "ne")))
+              '((neg-r 2 1) (cset 0 "eq") (cmp-i 0 0) (csel 0 2 1 "ne")))
+       (equal (xa-be-a64-elide-pure-leaf-frame
+                '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 31 29 -8)
+                  (add-i 0 0 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                t t nil nil)
+              '((lbl "f") (add-i 0 0 1) (ret)))
+       (equal (xa-be-a64-elide-pure-leaf-frame
+                '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "g") (ldp-post 29 30 31 2) (ret))
+                t t nil nil)
+              '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "g") (ldp-post 29 30 31 2) (ret)))
+       (equal (xa-be-a64-elide-pure-leaf-frame
+                '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (add-i 0 0 1) (ldp-post 29 30 31 2) (ret))
+                nil t nil nil)
+              '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (add-i 0 0 1) (ldp-post 29 30 31 2) (ret)))
+       ;; ldp/stp pairing: positive/negative offsets, base-clobber negative test, same-dest negative test, simm7 edges
+       (equal (xa-be-a64-peep-pair-ldst '((ldur-x 1 29 -16) (ldur-x 2 29 -8) (ret)) nil)
+              '((ldp-off 1 2 29 -2) (ret)))
+       (equal (xa-be-a64-peep-pair-ldst '((str-d 0 31 16) (str-d 1 31 24) (ret)) nil)
+              '((stp-d-off 0 1 31 2) (ret)))
+       (equal (xa-be-a64-peep-pair-ldst '((ldr-x 0 0 0) (ldr-x 1 0 8) (ret)) nil)
+              '((ldr-x 0 0 0) (ldr-x 1 0 8) (ret)))
+       (equal (xa-be-a64-peep-pair-ldst '((ldr-x 1 0 0) (ldr-x 1 0 8) (ret)) nil)
+              '((ldr-x 1 0 0) (ldr-x 1 0 8) (ret)))
+       (equal (xa-be-a64-peep-pair-ldst '((ldr-x 1 0 512) (ldr-x 2 0 520) (ret)) nil)
+              '((ldr-x 1 0 512) (ldr-x 2 0 520) (ret)))))
 
 ;; Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.
 (def xa-be-a64-p9-peep-selftest ()

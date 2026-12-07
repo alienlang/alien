@@ -483,10 +483,19 @@ func xafDiscDelPatVars(patNd any, rmap any) any {
 		return xafDiscDelPatVars(xafItemNode(alAt(patNd, 2)), xafDiscDelPatVarsItems(alAt(patNd, 1), rmap))
 	} else if alEq(k, alSym("list")) {
 		items := alAt(patNd, 1)
-		if ((items == nil) || alEqual(xafSymLow(xafItemNode(alHead(items))), "quote")) {
+		if (items == nil) {
 			return rmap
 		} else {
-			return xafDiscDelPatVarsItems(alTail(items), rmap)
+			hn := xafSymLow(xafItemNode(alHead(items)))
+			if alEqual(hn, "quote") {
+				return rmap
+			} else if (alEqual(hn, ":") && pairp(alTail(items))) {
+				return xafDiscDelPatVars(xafItemNode(alHead(alTail(items))), rmap)
+			} else if alEqual(hn, "record") {
+				return xafT18DelRecPatVars(alTail(items), rmap)
+			} else {
+				return xafDiscDelPatVarsItems(alTail(items), rmap)
+			}
 		}
 	} else {
 		return rmap
@@ -588,13 +597,13 @@ func xafDiscAlphaMatchCls(cls any, rmap any, usedOrig any, gcnt any, acc any) (a
 		cnd := xafItemNode(alHead(cls))
 		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1)) && pairp(alTail(alAt(cnd, 1)))) {
 			pat := xafItemNode(alHead(alAt(cnd, 1)))
-			pat2 := xafDiscStripSpans(pat)
 			rmap2 := xafDiscDelPatVars(pat, rmap)
 			rest := alTail(alAt(cnd, 1))
+			pat2, u0, gc0 := xafT18DiscAlphaPat(pat, rmap, usedOrig, gcnt)
 			if (alEqual(xafSymLow(xafItemNode(alHead(rest))), ":when") &&
 				pairp(alTail(rest)) &&
 				pairp(alTail(alTail(rest)))) {
-				g2, u1, gc1 := xafDiscAlphaNode(xafItemNode(alHead(alTail(rest))), rmap2, usedOrig, gcnt)
+				g2, u1, gc1 := xafDiscAlphaNode(xafItemNode(alHead(alTail(rest))), rmap2, u0, gc0)
 				bd2, u2, gc2 := xafDiscAlphaItems(alTail(alTail(rest)), rmap2, u1, gc1, nil)
 				nc := xafMkListNode(
 					alCons(xafMkItem(nil, pat2, ""), alCons(xafMkSymItem(":when"), alCons(xafMkItem(nil, g2, ""), bd2))),
@@ -602,7 +611,7 @@ func xafDiscAlphaMatchCls(cls any, rmap any, usedOrig any, gcnt any, acc any) (a
 				)
 				return xafDiscAlphaMatchCls(alTail(cls), rmap, u2, gc2, alCons(xafMkItem(nil, nc, ""), acc))
 			} else {
-				bd2, u1, gc1 := xafDiscAlphaItems(rest, rmap2, usedOrig, gcnt, nil)
+				bd2, u1, gc1 := xafDiscAlphaItems(rest, rmap2, u0, gc0, nil)
 				nc := xafMkListNode(alCons(xafMkItem(nil, pat2, ""), bd2), nil)
 				return xafDiscAlphaMatchCls(alTail(cls), rmap, u1, gc1, alCons(xafMkItem(nil, nc, ""), acc))
 			}
@@ -696,6 +705,11 @@ func xafDiscAlphaNode(nd any, rmap any, usedOrig any, gcnt any) any {
 					alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), c2),
 					nil,
 				), u1, g1)
+			} else if (alEqual(hn, "if-some") ||
+				alEqual(hn, "when-some") ||
+				alEqual(hn, "if-match") ||
+				alEqual(hn, "when-match")) {
+				return xafT18DiscAlphaForm(hn, items, rmap, usedOrig, gcnt)
 			} else {
 				xs2, u1, g1 := xafDiscAlphaItems(items, rmap, usedOrig, gcnt, nil)
 				return alValues(xafMkListNode(xs2, nil), u1, g1)
@@ -799,6 +813,7 @@ func xafDiscPushMatchCls(rcls any, bound any, fctx any, stk any) any {
 			patNd := xafItemNode(alHead(alAt(cnd, 1)))
 			b1 := xafBindPatSpecials(patNd, bound)
 			b2 := xafBindPatVars(patNd, b1)
+			dflts := reverse(xafT18PatDfltItems(patNd, nil))
 			rest := alTail(alAt(cnd, 1))
 			if (alEqual(xafSymLow(xafItemNode(alHead(rest))), ":when") &&
 				pairp(alTail(rest)) &&
@@ -806,9 +821,15 @@ func xafDiscPushMatchCls(rcls any, bound any, fctx any, stk any) any {
 				__th_1 := stk
 				__th_2 := xafDiscPushItems(alTail(alTail(rest)), b2, fctx, __th_1)
 				__th_3 := alCons([]any{alSym("enter"), xafItemNode(alHead(alTail(rest))), b2, fctx}, __th_2)
-				return xafDiscPushMatchCls(alTail(rcls), bound, fctx, __th_3)
+				__th_4 := xafDiscPushItems(dflts, bound, fctx, __th_3)
+				return xafDiscPushMatchCls(alTail(rcls), bound, fctx, __th_4)
 			} else {
-				return xafDiscPushMatchCls(alTail(rcls), bound, fctx, xafDiscPushItems(rest, b2, fctx, stk))
+				return xafDiscPushMatchCls(
+					alTail(rcls),
+					bound,
+					fctx,
+					xafDiscPushItems(dflts, bound, fctx, xafDiscPushItems(rest, b2, fctx, stk)),
+				)
 			}
 		} else {
 			return xafDiscPushMatchCls(alTail(rcls), bound, fctx, stk)
@@ -1062,6 +1083,11 @@ func xafDiscWalkLoop(stk any, fileIdx any, fnHasCmts any, fileHasInt any, seq an
 								return alCons([]any{alSym("enter"), xafItemNode(alHead(alTail(items))), bound, fctx}, s1)
 							} else if alEqual(hn, "recv-match") {
 								return xafDiscPushMatchCls(reverse(alTail(items)), bound, fctx, rem1)
+							} else if (alEqual(hn, "if-some") ||
+								alEqual(hn, "when-some") ||
+								alEqual(hn, "if-match") ||
+								alEqual(hn, "when-match")) {
+								return xafT18DiscPushForm(hn, items, bound, fctx, rem1)
 							} else if alEqual(hn, "cond") {
 								return xafDiscPushCondCls(reverse(alTail(items)), bound, fctx, rem1)
 							} else if (alEqual(hn, "->>") && pairp(alTail(items))) {
@@ -2152,13 +2178,19 @@ func xafDiscExtractMatchCls(tcls any, ncls any, gsMap any, curB any, hmap any) a
 			(!(xafListLen(alAt(tc, 1)) == xafListLen(alAt(nc, 1))))) {
 			return alValues(nil, nil)
 		} else {
+			tpat := xafItemNode(alHead(alAt(tc, 1)))
 			npat := xafItemNode(alHead(alAt(nc, 1)))
 			b2 := xafBindPatVars(npat, curB)
-			ok1, hm1 := xafDiscExtractItems(alTail(alAt(tc, 1)), alTail(alAt(nc, 1)), gsMap, b2, hmap)
-			if (ok1 == nil) {
+			ok0, hm0 := xafT18DiscExtractPat(tpat, npat, gsMap, curB, hmap)
+			if (ok0 == nil) {
 				return alValues(nil, nil)
 			} else {
-				return xafDiscExtractMatchCls(alTail(tcls), alTail(ncls), gsMap, curB, hm1)
+				ok1, hm1 := xafDiscExtractItems(alTail(alAt(tc, 1)), alTail(alAt(nc, 1)), gsMap, b2, hm0)
+				if (ok1 == nil) {
+					return alValues(nil, nil)
+				} else {
+					return xafDiscExtractMatchCls(alTail(tcls), alTail(ncls), gsMap, curB, hm1)
+				}
 			}
 		}
 	}
@@ -2234,6 +2266,11 @@ func xafDiscExtractHoles(tnd any, nd any, gsMap any, curB any, hmap any) any {
 				} else {
 					return xafDiscExtractMatchCls(alTail(alTail(tits)), alTail(alTail(nits)), gsMap, curB, hm1)
 				}
+			} else if (alEqual(thn, "if-some") ||
+				alEqual(thn, "when-some") ||
+				alEqual(thn, "if-match") ||
+				alEqual(thn, "when-match")) {
+				return xafT18DiscExtractForm(thn, tits, nits, gsMap, curB, hmap)
 			} else {
 				return xafDiscExtractItems(tits, nits, gsMap, curB, hmap)
 			}

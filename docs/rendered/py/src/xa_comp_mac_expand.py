@@ -6,6 +6,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -274,6 +276,9 @@ def xa_mac_rw_eval(expr, kstk, stbl, gid):
                 return xa_mac_rw_eval(head(args), cons([5, hd, tail(args)], kstk), stbl, gid)
             elif al_equal(hn, "match"):
                 return xa_mac_rw_eval(head(args), cons([6, tail(args)], kstk), stbl, gid)
+            elif al_truthy(xa_str_in(hn, "if-some", "when-some", "if-match", "when-match")):
+                bf = xa_mpat_binding_form(hn, args, gid)
+                return xa_mac_rw_eval(head(bf), kstk, stbl, tail(bf))
             elif al_equal(hn, "recv-match"):
                 parsed = xa_mac_parse_recv_raw(args, None, None, None)
                 return xa_mac_rw_clauses(xa_mac_recv_to_clauses(parsed), cons([9], kstk), stbl, gid)
@@ -1005,6 +1010,8 @@ def xa_rest_list_type_p(rawt):
 def xa_chk_rest_type(rawt):
     if al_truthy(xa_type_is_unique_p(rawt)):
         raise RuntimeError("Type error: &rest parameter cannot be unique")
+    elif al_truthy(xa_bor_type_p(rawt)):
+        raise RuntimeError(xa_bor_pos_msg())
     elif al_truthy(xa_rest_list_type_p(rawt)):
         return True
     else:
@@ -1270,6 +1277,7 @@ def xa_chk_shape_lam_bind_params(ps):
             if al_truthy(xa_type_is_unique_p(nth(1, p))):
                 raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
             else:
+                _b = xa_bor_chk_lambda_param(nth(1, p))
                 return xa_chk_shape_lam_bind_params(tail(ps))
         else:
             raise RuntimeError("Malformed argument list")
@@ -2624,6 +2632,7 @@ def xa_pure_id_chk_loop(ps):
             if al_truthy(xa_type_is_unique_p(nth(1, p))):
                 raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
             else:
+                _b = xa_bor_chk_lambda_param(nth(1, p))
                 return xa_pure_id_chk_loop(tail(ps))
         else:
             raise RuntimeError("Malformed lambda/bind parameter specification")
@@ -2640,6 +2649,9 @@ def xa_chk_binder_uniq_loop(ps):
         return True
     elif (pairp(head(ps)) and pairp(tail(head(ps))) and al_truthy(xa_type_is_unique_p(nth(1, head(ps))))):
         raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
+    elif (pairp(head(ps)) and pairp(tail(head(ps)))):
+        _b = xa_bor_chk_lambda_param(nth(1, head(ps)))
+        return xa_chk_binder_uniq_loop(tail(ps))
     else:
         return xa_chk_binder_uniq_loop(tail(ps))
 
@@ -2662,6 +2674,8 @@ def xa_chk_lam_hdr_types(lh):
     _nv = xa_chk_binder_not_values_loop(ps)
     if (al_truthy(nth(2, lh)) and al_truthy(xa_lam_ret_has_uniq_p(nth(3, lh)))):
         raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind")
+    elif al_truthy(nth(2, lh)):
+        return xa_bor_chk_not_here(nth(3, lh))
     else:
         return True
 

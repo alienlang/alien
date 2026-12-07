@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C1 rejection: the value arm of and / or can be the borrow itself.
+(def- f ((v (&vec i64)) (w (vec i64))) -> (vec i64) (or v w))
+(def main () (len (f (vec 1 2) (vec 3))))

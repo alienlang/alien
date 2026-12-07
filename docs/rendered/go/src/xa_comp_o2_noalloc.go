@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3348,9 +3348,10 @@ func xaO2FbipSeedAll(names any, mod any, funs any, hasexps any, expset any, fsee
 							return v0
 						}
 					}()
+					bmset := func() any { if (alTruthy(needM) || alTruthy(needR)) { return xaO2BorrowMset(fn, params, mod, mset) }; return mset }()
 					nm := func() any {
 						if alTruthy(needM) {
-							fres := xaO2MlinInitFlags(fn, arity, params, 0, params, body, mset, cset, nil, funs, nil)
+							fres := xaO2MlinInitFlags(fn, arity, params, 0, params, body, bmset, cset, nil, funs, nil)
 							if (fres == nil) {
 								return m0
 							} else {
@@ -3362,7 +3363,7 @@ func xaO2FbipSeedAll(names any, mod any, funs any, hasexps any, expset any, fsee
 					}()
 					nr := func() any {
 						if alTruthy(needR) {
-							fres := xaO2RlinInitFlags(fn, arity, params, 0, params, body, mset, cset, nil, nil)
+							fres := xaO2RlinInitFlags(fn, arity, params, 0, params, body, bmset, cset, nil, nil)
 							if (fres == nil) {
 								return r0
 							} else {
@@ -4232,33 +4233,132 @@ func xaO2StrInListP(s string, xs XaCompAnaStrList) bool {
 	}
 }
 
-// Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl`.
+// Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl` (never a `&`
+// borrow parameter, whose caller still owns the map).
 func xaO2ParamMlinP(fname any, pname any, mod any) any {
 	mtbl := xaLintblMap(xaCmodLintbl(mod))
 	if (mtbl == nil) {
 		return nil
 	} else {
 		hit := xaSbGetVal(fname, mtbl)
-		if (hit == nil) {
-			return nil
-		} else {
-			return xaO2StrInListP(pname, hit)
-		}
+		return alAnd(
+			(!(hit == nil)),
+			func() any {
+				return alAnd(
+					xaO2StrInListP(pname, hit),
+					func() any {
+						return (xaO2ParamBorrowP(fname, pname, mod) == nil)
+					},
+				)
+			},
+		)
 	}
 }
 
-// Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl`.
+// Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl` (never a `&`
+// borrow parameter).
 func xaO2ParamRlinP(fname any, pname any, mod any) any {
 	rtbl := xaLintblRev(xaCmodLintbl(mod))
 	if (rtbl == nil) {
 		return nil
 	} else {
 		hit := xaSbGetVal(fname, rtbl)
-		if (hit == nil) {
-			return nil
-		} else {
-			return xaO2StrInListP(pname, hit)
-		}
+		return alAnd(
+			(!(hit == nil)),
+			func() any {
+				return alAnd(
+					xaO2StrInListP(pname, hit),
+					func() any {
+						return (xaO2ParamBorrowP(fname, pname, mod) == nil)
+					},
+				)
+			},
+		)
+	}
+}
+
+// True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
+// container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
+func xaO2BorrowRawtP(rawt any) any {
+	h := func() any { if pairp(rawt) { return alHead(rawt) }; return rawt }()
+	return alAnd(
+		symbolp(h),
+		func() any {
+			return alAnd(
+				(!(h == nil)),
+				func() any {
+					return xaStrIn(
+						stringDowncase(alStr(h)),
+						"&vec",
+						"&map",
+						"&record",
+						"&strbuf",
+						"&i64-vec",
+						"&f64-vec",
+						"&f32-vec",
+						"&i32-vec",
+						"&u8-vec",
+					)
+				},
+			)
+		},
+	)
+}
+
+// Element `i` of a list, or nil past its end (or for a non-list).
+func xaO2NthOrNil(xs any, i any) any {
+	if (pairp(xs) == nil) {
+		return nil
+	} else if (i <= 0) {
+		return alHead(xs)
+	} else {
+		return xaO2NthOrNil(alTail(xs), (i - 1))
+	}
+}
+
+// Index of the parameter named `pname` in `params` from `i`, or -1.
+func xaO2ParamIndex(params any, pname any, i any) any {
+	if (pairp(params) == nil) {
+		return -1
+	} else if alEqual(alStr(alHead(params)), pname) {
+		return i
+	} else {
+		return xaO2ParamIndex(alTail(params), pname, (i + 1))
+	}
+}
+
+// True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
+// its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
+func xaO2ParamBorrowP(fname any, pname any, mod any) any {
+	frec := xaSbGetVal(fname, xaCmodXcmfuns(mod))
+	idx := func() any { if pairp(frec) { return xaO2ParamIndex(nth(2, frec), pname, 0) }; return -1 }()
+	uh := xaUqUtblGet(fname, xaCmodUtbl(mod))
+	slot := func() any { if (pairp(uh) && pairp(alTail(uh))) { return xaO2NthOrNil(alHead(alTail(uh)), idx) }; return nil }()
+	tt := xaCmodTyptbl(mod)
+	st := func() any { if pairp(tt) { return alHead(alTail(tt)) }; return nil }()
+	gf := func() any { if (st == nil) { return nil }; return xaSbGetVal(alCat(" ?gfn:", fname), st) }()
+	return alAnd(
+		(idx >= 0),
+		func() any {
+			return alOr(
+				(pairp(slot) && alEq(alHead(slot), alSym("bor"))),
+				func() any {
+					return alAnd(pairp(gf), func() any { return xaO2BorrowRawtP(xaO2NthOrNil(alHead(gf), idx)) })
+				},
+			)
+		},
+	)
+}
+
+// `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
+// linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
+func xaO2BorrowMset(fname any, params any, mod any, mset any) any {
+	if (pairp(params) == nil) {
+		return mset
+	} else if alTruthy(xaO2ParamBorrowP(fname, alStr(alHead(params)), mod)) {
+		return xaO2BorrowMset(fname, alTail(params), mod, xaAvlPut(alStr(alHead(params)), true, mset))
+	} else {
+		return xaO2BorrowMset(fname, alTail(params), mod, mset)
 	}
 }
 

@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -737,6 +739,7 @@ def xa_tr_parse_method(m, tdisp, tp):
     ctrs = (tail(tail_2) if al_truthy(has) else tail_2)
     _eok = xa_tr_chk_contracts(ctrs, mdisp, tdisp)
     effs = xa_tr_norm_effs(has, (head(tail_2) if al_truthy(has) else None))
+    _bor = xa_bor_chk_trait_sig(ps, ret, mdisp, tdisp)
     _bang = (
         raise_err(("Trait error: uniqueness annotation ! is not supported in the signature of method " + (mdisp + (" of trait " + tdisp))))
         if (al_truthy(xa_tr_has_bang_p(ps)) or al_truthy(xa_tr_has_bang_p(ret)))
@@ -852,6 +855,7 @@ def xa_tr_parse_methods(ms, tdisp, tp, ctx, seen, acc):
             else xa_tr_parse_method(head(ms), tdisp, tp)
         )
         mlow = nth(0, rec)
+        _bal = xa_bor_chk_trait_rec(rec, tdisp, ctx)
         _dup = (
             raise_err(("Trait error: duplicate method " + (nth(1, rec) + (" in trait " + tdisp))))
             if al_truthy(xa_sb_has_p(mlow, seen))

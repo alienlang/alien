@@ -351,6 +351,89 @@
     (cons "blk-read4k 8" "blk-read: hello-4k-block\n")
     (cons "halt" "halt\n")))
 
+;; A live service writes the log, survives sibling faults, and responds again without restarting.
+(def- fs-first-steps () -> (list (pair str str))
+  (list
+    (cons "fs-status" "fs ready\n")
+    (cons "kv-get alpha" "error: kv-svc is not ready\n")
+    (cons "elf-wx" "elf rejected PF_W|PF_X\n")
+    (cons "elf-invalid" "elf-invalid ok\n")
+    (cons "elf-kv-bounds" "elf-kv-bounds ok\n")
+    (cons "elf-start" "kv-svc: ready\nelf-start ok\n")
+    (cons "elf-arch" "elf-arch ok\n")
+    (cons "elf-pointer-check" "elf-pointer-check ok\n")
+    (cons "kv-put alpha persisted across reboot" "kv-put ok\n")
+    (cons "fs-put dead remove me" "fs-put ok\n")
+    (cons "kv-del dead" "kv-del ok\n")
+    (cons "fs-get dead" "error: key not found\n")
+    (cons "kv-ls" "kv-ls:\nalpha\n")
+    (cons "blk-write 128 reserved" "error: reserved AlienFS sectors\n")
+    (cons "blk-write4k 124 reserved" "error: reserved AlienFS sectors\n")
+    (cons "elf-move" (cat "elf fault mover-worker #PF ERR_MOVED error=4 addr=1073807360\n"
+                          "elf-move ok: receiver verified page\n"))
+    (cons "elf-move-write" (cat "elf fault mover-worker #PF ERR_MOVED error=6 addr=1073811448\n"
+                                "elf-move ok: receiver verified page\n"))
+    (cons "elf-rogue kernel" "elf fault rogue-fault #PF error=5 addr=1048576\n")
+    (cons "elf-rogue sibling" "elf fault rogue-fault #PF error=4 addr=1073774592\n")
+    (cons "elf-rogue wx" "elf fault rogue-fault #PF error=7 addr=1073741824\n")
+    (cons "elf-rogue nx" "elf fault rogue-fault #PF error=21 addr=1073868800\n")
+    (cons "elf-rogue divide" "elf fault rogue-fault vector=0\n")
+    (cons "elf-bench-sys" "elf-bench-sys ok\n")
+    (cons "elf-bench-move" "elf-bench-move ok\n")
+    (cons "elf-ps" "elf kv-svc waiting\n")
+    (cons "kv-get alpha" "kv-get:\npersisted across reboot\n")
+    (cons "halt" "halt\n")))
+
+;; A new VM reads the same physical file; an uncommitted tail must never expose its key.
+(def- fs-read-steps ((torn bool)) -> (list (pair str str))
+  (list
+    (cons "fs-status" (if torn "fs ready: recovered torn tail\n" "fs ready\n"))
+    (cons "elf-ps" "elf kv-svc inactive\n")
+    (cons "elf-start" "kv-svc: ready\nelf-start ok\n")
+    (cons "kv-get alpha" "kv-get:\npersisted across reboot\n")
+    (cons "kv-get dead" "error: key not found\n")
+    (cons "kv-get ghost" "error: key not found\n")
+    (cons "fs-ls" "fs-ls:\nalpha\n")
+    (cons "halt" "halt\n")))
+
+;; Compute IEEE CRC32 independently of the guest C encoder, then write the oracle's little-endian CRC.
+(def- ieee-crc-bits ((crc i64) (bits i64)) -> i64
+  (if (= bits 0) crc
+    (ieee-crc-bits (fxxor (fxshr crc 1) (if (= (fxand crc 1) 0) 0 3988292384)) (- bits 1))))
+
+;; Walk all 508 data bytes of a sector; the disk format excludes the checksum itself.
+(def- ieee-crc-loop ((payload str) (i i64) (crc i64)) -> i64
+  (if (= i (len payload)) (fxxor crc 4294967295)
+    (ieee-crc-loop payload (+ i 1) (ieee-crc-bits (fxxor crc (byte payload i)) 8))))
+
+;; A flipped checksum creates a deterministic torn write with otherwise recognizable fields.
+(def- fs-sector ((header str) (torn bool)) -> str
+  (let* ((payload (cat header (zero-bytes (- 508 (len header)))))
+         (crc (ieee-crc-loop payload 0 4294967295)))
+    (cat payload (bytes-u32 (if torn (fxxor crc 1) crc)))))
+
+;; Encode one append record from the format contract, independent of any guest-produced bytes.
+(def- fs-record ((seq i64) (op i64) (key str) (value str) (torn bool)) -> str
+  (fs-sector (bytes-concat (list "AFR1" (bytes-u32 seq) (bytes-byte op) (bytes-byte (len key))
+                                (bytes-byte (fxand (len value) 255)) (bytes-byte (fxshr (len value) 8))
+                                key value)) torn))
+
+;; Encode a v1 superblock independently of the guest implementation.
+(def- fs-super () -> str
+  (fs-sector (bytes-concat (list "ALIENFS" (bytes-byte 0) (bytes-u32 1) (bytes-u32 128) (bytes-u32 128))) nil))
+
+;; Fixed committed prefix including a put, a second put, and a durable delete.
+(def- fs-disk-prefix () -> str
+  (bytes-concat (list (zero-bytes (* 128 512)) (fs-super)
+                      (fs-record 1 1 "alpha" "persisted across reboot" nil)
+                      (fs-record 2 1 "dead" "remove me" nil)
+                      (fs-record 3 2 "dead" "" nil))))
+
+;; Build the complete 256-sector image for exact on-disk comparison, not just CRC equality.
+(def- fs-disk ((append-sector str)) -> str
+  (let* ((used (cat (fs-disk-prefix) append-sector)))
+    (cat used (zero-bytes (- 131072 (len used))))))
+
 ;; Commands exercising a relocated block device with legacy used.len, on its own scratch disk.
 (def- quirk-blk-steps () -> (list (pair str str))
   (list
@@ -380,7 +463,9 @@
       (vec "virtio slot 3 + legacy used.len" (list "--blk-slot" "3" "--blk-legacy-used")
            (pairs-to-script (quirk-blk-steps) nil) (pairs-to-golden (quirk-blk-steps) nil) 0 "")
       (vec "virtio stall + reset" (list "--blk-stall") (pairs-to-script (quirk-stall-steps) nil)
-           (pairs-to-golden (quirk-stall-steps) nil) 0 "blk-stall: 1 stalled request(s) reset by the guest"))))
+           (pairs-to-golden (quirk-stall-steps) nil) 0 "blk-stall: 1 stalled request(s) reset by the guest")
+      (vec "virtio stall with AlienFS capacity" (list "--blk-stall") (pairs-to-script (quirk-stall-steps) nil)
+           (pairs-to-golden (quirk-stall-steps) nil) 0 "blk-stall: 1 stalled request(s) reset by the guest" 131072))))
 
 ;; The disk after VM1: zero except the 512-byte payload at sector 3 and the 4 KiB payload at sector 8.
 (def- expected-vm1-disk () -> str
@@ -678,6 +763,20 @@
             (print-err (cat "FAIL: build_boot.aln exited " (str rc) "\n" out err))
             "fail")))))))
 
+;; The fixed BSS request page belongs only to the service, not the worker or rogue image.
+(def- user-private-layout-p ((path str) (service bool)) -> bool !fs-ro
+  (match (elf/elf-parse (read-file path))
+    ((r/Err _) nil)
+    ((r/Ok image)
+     (let ((ph (elf/elffile-phdrs image)))
+       (and (= (len ph) 2)
+            (let ((rw (at ph 1)))
+              (and (= (elf/elfphdr-type rw) 1) (= (elf/elfphdr-flags rw) 6)
+                   (if service
+                     (and (= (elf/elfphdr-vaddr rw) 1073774592) (= (elf/elfphdr-filesz rw) 0)
+                          (> (elf/elfphdr-memsz rw) 0) (<= (elf/elfphdr-memsz rw) 4096))
+                     (= (elf/elfphdr-memsz rw) 0)))))))))
+
 ;; Verify emitted build artifacts exist and boot_probe emits "ready\n" cleanly.
 (def- check-build-artifacts ((work str)) -> bool (!fs-ro !io !exec)
   (let ((elf-p (cat work "/alienos-x64.elf"))
@@ -690,6 +789,10 @@
        (print-err (cat "FAIL: missing or non-executable VMM " vmm-p)) nil)
       ((not (sh/exec-p probe-p))
        (print-err (cat "FAIL: missing or non-executable probe " probe-p)) nil)
+      ((not (and (user-private-layout-p (cat work "/kv-svc.elf") t)
+                 (user-private-layout-p (cat work "/mover-worker.elf") nil)
+                 (user-private-layout-p (cat work "/rogue-fault.elf") nil)))
+       (print-err "FAIL: invalid user ELF mailbox layout") nil)
       (t
        (let ((pr (sh/exec-timeout 15 nil (list probe-p) "")))
          (if (and (fx= (at pr 0) 0) (equal (at pr 1) "ready\n"))
@@ -799,7 +902,7 @@
          (want-rc (at c 4))
          (needle (at c 5))
          (disk (cat work "/quirk" (str i) ".img"))
-         (_ (write-file disk (zero-bytes 65536)))
+         (_ (write-file disk (zero-bytes (if (= (len c) 7) (at c 6) 65536))))
          (res (exec-kvm vmm elf-path disk (cat work "/quirk" (str i) ".script") (at c 1) (at c 2)))
          (rc (at res 0))
          (out (at res 1))
@@ -938,18 +1041,295 @@
        "fail")
       (t (bench-json-verdict json-out out err)))))
 
+;; Count samples at or below x to reconstruct the nearest-rank quantiles.
+(def- rank-count ((xs (vec any)) (x int) (i i64) (n i64)) -> i64
+  (if (= i (len xs)) n
+    (rank-count xs x (+ i 1) (if (<= (at xs i) x) (+ n 1) n))))
+
+;; The smallest sample with rank at least k is the nearest-rank quantile.
+(def- nearest-rank ((xs (vec any)) (k i64) (i i64) (best int)) -> int
+  (if (= i (len xs)) best
+    (let ((x (at xs i)))
+      (nearest-rank xs k (+ i 1) (if (and (< x best) (>= (rank-count xs x 0 0) k)) x best)))))
+
+;; Keep the exact integer sum until the final conversion for the rounded mean.
+(def- sample-sum ((xs (vec any)) (i i64) (acc int)) -> int
+  (if (= i (len xs)) acc (sample-sum xs (+ i 1) (+ acc (at xs i)))))
+
+;; Derive endpoints directly from the observations, not the reported extrema.
+(def- sample-extreme ((xs (vec any)) (i i64) (best int) (largest bool)) -> int
+  (if (= i (len xs)) best
+    (let ((x (at xs i)))
+      (sample-extreme xs (+ i 1) (if (if largest (> x best) (< x best)) x best) largest))))
+
+;; Validate endpoints, rank and mean rather than trusting ordered labels in the report.
+(def- user-stats-p ((arm (map str any))) -> bool
+  (let ((xs (j/jget-vec arm "samples_ns" (vec))))
+    (if (not (= (len xs) 31))
+      nil
+      (let* ((mn (sample-extreme xs 1 (at xs 0) nil))
+             (mx (sample-extreme xs 1 (at xs 0) t))
+             (mean (f64/ (f64 (sample-sum xs 0 0)) 31.0))
+             (reported (j/jget-f64 arm "mean_ns" 0.0)))
+        (and (= mn (j/jget-int arm "min_ns" -1)) (= mx (j/jget-int arm "max_ns" -1))
+             (= (nearest-rank xs 16 0 mx) (j/jget-int arm "median_ns" -1))
+             (= (nearest-rank xs 30 0 mx) (j/jget-int arm "p95_ns" -1))
+             (= mx (j/jget-int arm "p99_ns" -1))
+             (not (f64< reported (f64- mean 0.051))) (not (f64> reported (f64+ mean 0.051))))))))
+
+;; Match the actual timing boundaries of the two workloads.
+(def- user-timing-scope ((moving bool)) -> str
+  (cat "Host prompt-to-reply: enqueue command through exact matching reply and next prompt. "
+       "Includes COM1 I/O, guest setup and teardown of two ELF processes, and 512 "
+       (if moving "guest-validated zero-copy transfers each followed by SYS_YIELD." "SYS_YIELD operations.")
+       " Excludes VM boot and halt."))
+
+;; Check the measured work, expected CPU set/policy, and both 31-sample arms.
+(def- validate-user-bench ((raw str) (expected-cpus (vec any)) (fallback bool)) -> (r/Result bool str)
+  (let ((dec (j/decode raw)))
+    (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+      (r/Err "invalid user benchmark JSON")
+      (let* ((root (cdr dec))
+             (m (j/jget-map root "meta" (map)))
+             (arms (j/jget-map root "results" (map)))
+             (sys (j/jget-map arms "elf-bench-sys" (map)))
+             (move (j/jget-map arms "elf-bench-move" (map))))
+        (cond
+          ((or (not (equal (j/jget-str root "schema" "") "alien-os-kvm-user-bench/1"))
+               (not (equal (j/jget-str root "clock" "") "CLOCK_MONOTONIC_RAW"))
+               (not (equal (j/jget-str root "percentile_method" "") "nearest-rank"))
+               (not (equal (j/jget-str root "units" "") "ns"))
+               (not (equal (j/jget-str root "round_order" "")
+                           "sys then move at warmup and even zero-based rounds; move then sys at odd rounds"))
+               (not (= (j/jget-int root "runs" -1) 31)) (not (= (j/jget-int root "warmup" -1) 1)))
+           (r/Err "invalid user benchmark schema, units or sample count"))
+          ((or (not (equal (j/jget-vec m "cpu_set" nil) expected-cpus))
+               (not (j/json-bool-p (get-or m "cpu_set_fallback" nil)))
+               (not (eq (j/json-true-p (get-or m "cpu_set_fallback" nil)) fallback))
+               (not (j/json-true-p (get-or m "pinned" nil)))
+               (not (j/json-true-p (get-or m "disk_read_only" nil)))
+               (equal (j/jget-str m "kernel" "") "") (equal (j/jget-str m "cpu_model" "") "")
+               (not (equal (j/jget-str m "affinity_policy" "")
+                           (if fallback "prefer 12-15; otherwise lowest four allowed" "exact inherited mask; no repinning")))
+               (not (equal (j/jget-str m "sys_reply" "") "elf-bench-sys ok\nos> "))
+               (not (equal (j/jget-str m "move_reply" "") "elf-bench-move ok\nos> "))
+               (not (= (j/jget-int m "guest_vms" -1) 1)) (not (= (j/jget-int m "guest_vcpus" -1) 1))
+               (not (= (j/jget-int m "guest_ram_bytes" -1) 8388608))
+               (not (= (j/jget-int m "operations_per_command" -1) 512))
+               (not (= (j/jget-int m "elf_processes_per_command" -1) 2))
+               (not (= (j/jget-int m "disk_bytes" -1) 65536)))
+           (r/Err "invalid user benchmark affinity, disk or workload metadata"))
+          ((or (not (= (length (map-keys arms)) 2))
+               (not (equal (j/jget-str sys "timing_scope" "") (user-timing-scope nil)))
+               (not (equal (j/jget-str move "timing_scope" "") (user-timing-scope t)))
+               (not (equal (j/jget-str sys "status" "") "ok"))
+               (not (equal (j/jget-str move "status" "") "ok"))
+               (<= (j/jget-int sys "min_ns" -1) 0) (<= (j/jget-int move "min_ns" -1) 0))
+           (r/Err "missing or unmeasured user benchmark arm"))
+          (t
+           (match (validate-ok-arm "elf-bench-sys" sys 31)
+             ((r/Err e) (r/Err e))
+             ((r/Ok _)
+              (match (validate-ok-arm "elf-bench-move" move 31)
+                ((r/Err e) (r/Err e))
+                ((r/Ok _) (if (and (user-stats-p sys) (user-stats-p move)) (r/Ok t)
+                            (r/Err "user benchmark statistics do not match raw samples"))))))))))))
+
+;; Prefer the strict and reproducible 12..15 mask whenever the host allows it.
+(def- user-bench-affinity-p ((allowed (? str))) -> bool
+  (and allowed
+       (let ((parts (s/split-char allowed ",")))
+         (and (cpu-in-list-p 12 parts) (cpu-in-list-p 13 parts)
+              (cpu-in-list-p 14 parts) (cpu-in-list-p 15 parts)))))
+
+;; Build user benchmark invocations with an exact inherited affinity mask.
+(def- user-bench-argv ((taskset str) (cpus str) (vmm str) (elf-path str) (disk str) (report str)) -> (list str)
+  (list taskset "-c" cpus vmm "--kernel" elf-path "--disk" disk "--bench-user" "--json" report))
+
+;; A skipped/failed run may not overwrite an input, create a missing disk, or emit a report.
+;; Verify media and path protection guards (always) plus strict 12-15 affinity rejection (when not in fallback mode).
+(def- user-bench-guards-p
+  ((work str) (taskset str) (vmm str) (elf-path str) (disk str) (report str) (seed str) (fallback bool))
+  -> bool (!fs-ro !fs !io !exec)
+  (let* ((before (read-file elf-path))
+         (missing (cat work "/user-bench-missing.img"))
+         (empty (cat work "/user-bench-empty.img"))
+         (_ (write-file empty ""))
+         (_ (if (sh/exists-p report) (sys-unlink report) t))
+         (_ (if (sh/exists-p missing) (sys-unlink missing) t))
+         (mk (lambda ((dk str) (dst str))
+               (if fallback
+                 (list vmm "--kernel" elf-path "--disk" dk "--bench-user-fallback" "--json" dst)
+                 (user-bench-argv taskset "12-15" vmm elf-path dk dst))))
+         (a (sh/exec-timeout 10 nil (mk disk disk) ""))
+         (b (sh/exec-timeout 10 nil (mk disk elf-path) ""))
+         (c-ok (if fallback
+                 (progn (print "[SKIP] user benchmark taskset affinity guard: CPUs 12-15 unavailable") t)
+                 (let ((c (sh/exec-timeout 10 nil (user-bench-argv taskset "12-14" vmm elf-path disk report) "")))
+                   (and (= (at c 0) 77) (s/contains (at c 2) "exact inherited CPU affinity")))))
+         (d (sh/exec-timeout 10 nil (mk missing report) ""))
+         (e (sh/exec-timeout 10 nil (mk empty report) "")))
+    (and (= (at a 0) 1) (s/contains (at a 2) "disk and JSON destination must be distinct")
+         (= (at b 0) 1) (s/contains (at b 2) "kernel and JSON destination must be distinct")
+         c-ok (= (at d 0) 1) (= (at e 0) 1) (not (sh/exists-p report)) (not (sh/exists-p missing))
+         (equal "" (read-file empty)) (equal seed (read-file disk)) (equal before (read-file elf-path)))))
+
+;; Find the lowest usable fallback CPUs in the launcher's Linux CPU mask range.
+(def- lowest-cpus ((parts (list str)) (cpu i64) (n i64)) -> (list i64)
+  (cond ((or (= n 0) (= cpu 1024)) nil)
+        ((cpu-in-list-p cpu parts) (cons cpu (lowest-cpus parts (+ cpu 1) (- n 1))))
+        (t (lowest-cpus parts (+ cpu 1) n))))
+
+;; Run a pinned workload and verify the report and unchanged read-only media.
+(def- run-user-bench-capture ((work str) (vmm str) (elf-path str) (taskset str) (cpus (vec any)) (fallback bool))
+  -> str (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/user-bench.img"))
+         (report (cat work "/user-bench.json"))
+         (tag "read-only ELF workload benchmark disk\n")
+         (seed (cat tag (zero-bytes (- 65536 (len tag)))))
+         (_ (write-file disk seed))
+         (_ (if (sh/exists-p report) (sys-unlink report) t)))
+    (if (not (user-bench-guards-p work taskset vmm elf-path disk report seed fallback))
+      (progn (print-err "FAIL: user benchmark input protection or affinity guard") "fail")
+      (let* ((argv (if fallback
+                     (list vmm "--kernel" elf-path "--disk" disk "--bench-user-fallback" "--json" report)
+                     (user-bench-argv taskset "12-15" vmm elf-path disk report)))
+             (res (sh/exec-timeout 60 nil argv "")))
+        (cond
+          ((or (not (= (at res 0) 0)) (not (sh/file-p report)) (not (equal seed (read-file disk))))
+           (print-err (cat "FAIL: user benchmark" (vm-fail-detail (at res 0) (at res 1) (at res 2)))) "fail")
+          (t (match (validate-user-bench (read-file report) cpus fallback)
+               ((r/Err e) (print-err (cat "FAIL: " e)) "fail")
+               ((r/Ok _) (print (s/rstrip-nl (at res 1))) (if fallback "ok-skip" "ok")))))))))
+
+;; Check 12..15 on the reference host and verify explicit fallback reports elsewhere.
+(def- run-user-bench ((work str) (vmm str) (elf-path str)) -> str (!fs-ro !fs !io !exec)
+  (let ((allowed (allowed-cpu-list)) (taskset (sh/which "taskset")))
+    (cond
+      ((null allowed) (print "[SKIP] AlienOS user ELF benchmark: host affinity not available") "ok-skip")
+      ((user-bench-affinity-p allowed)
+       (if (null taskset) (progn (print "[SKIP] AlienOS user ELF benchmark: taskset not found") "ok-skip")
+         (run-user-bench-capture work vmm elf-path taskset (vec 12 13 14 15) nil)))
+      (t (let ((cpus (lowest-cpus (s/split-char allowed ",") 0 4)))
+           (if (= (length cpus) 4)
+             (run-user-bench-capture work vmm elf-path "" (vec (car cpus) (cadr cpus) (nth 2 cpus) (nth 3 cpus)) t)
+             (progn (print "[SKIP] AlienOS user ELF benchmark: fewer than four allowed CPUs") "ok-skip")))))))
+
 ;; Emit final verdict, reporting [PASS-WITH-SKIPS] whenever any optional check was skipped.
 (def- print-final-pass ((readelf-skipped bool) (bench-status str)) -> i64 !io
   (let ((any-skip (or readelf-skipped (not (equal bench-status "ok")))))
     (cond
       ((not any-skip)
-       (print "[PASS] AlienOS x86-64 boot E2E + cold and warm-VM benchmarks ok") 0)
+       (print "[PASS] AlienOS x86-64 boot E2E, user ELF and AlienFS, plus cold, warm and user benchmarks ok") 0)
       ((equal bench-status "disabled")
-       (print "[PASS-WITH-SKIPS] AlienOS x86-64 boot E2E (VM1/VM2 + ELF/PVH/MB2 ok; benchmarks disabled)") 0)
+       (print "[PASS-WITH-SKIPS] AlienOS x86-64 boot E2E (including user ELF and AlienFS; benchmarks disabled)") 0)
       (t
        (print "[PASS-WITH-SKIPS] AlienOS x86-64 boot E2E (core checks ok; see [SKIP] lines for optional items)") 0))))
 
-;; Boot VM1, check its disk bytes, cold-boot VM2 on the same file, then run the regression VMs.
+;; Compare the backing file after each VM to detect any unintended replay writes or wrong sector encoding.
+(def- check-fs-disk ((disk str) (want str)) -> bool (!fs-ro !io)
+  (let ((got (read-file disk)))
+    (if (equal got want) t
+      (progn
+        (print-err (cat "FAIL: AlienFS disk differs: length=" (str (len got)) " first diff="
+                        (str (first-diff got want 0 (if (< (len got) (len want)) (len got) (len want))))))
+        nil))))
+
+;; Run a fresh VM on the same disk file, then require the full expected byte pattern.
+(def- fs-boot ((vmm str) (elf-path str) (disk str) (script str) (label str)
+               (steps (list (pair str str))) (want str)) -> bool (!fs-ro !fs !io !exec)
+  (and (equal (run-kvm-script vmm elf-path disk script label steps nil) "ok") (check-fs-disk disk want)))
+
+;; Recover a corrupt next record without mutating disk, overwrite it, then cold-boot once more.
+(def- run-fs-recovery ((vmm str) (elf-path str) (disk str) (script str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((torn (fs-disk (fs-record 4 1 "ghost" "never committed" t)))
+         (repaired (fs-disk (fs-record 4 1 "after" "repaired tail" nil)))
+         (_ (write-file disk torn)))
+    (and (fs-boot vmm elf-path disk script "AlienFS torn replay" (fs-read-steps t) torn)
+         (fs-boot vmm elf-path disk script "AlienFS replace torn slot"
+           (list (cons "fs-status" "fs ready: recovered torn tail\n")
+                 (cons "fs-put after repaired tail" "fs-put ok\n") (cons "halt" "halt\n")) repaired)
+         (fs-boot vmm elf-path disk script "AlienFS cold after repair"
+           (list (cons "fs-status" "fs ready\n")
+                 (cons "elf-start" "kv-svc: ready\nelf-start ok\n")
+                 (cons "kv-get after" "kv-get:\nrepaired tail\n")
+                 (cons "kv-get ghost" "error: key not found\n") (cons "halt" "halt\n")) repaired))))
+
+;; Simulate an interrupted sector-128 write with no records, then verify the exact repaired disk.
+(def- run-fs-format-recovery ((vmm str) (elf-path str) (disk str) (script str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((base (zero-bytes (* 128 512)))
+         (partial (sub (fs-super) 0 13))
+         (torn (cat base partial (zero-bytes (- (* 128 512) (len partial)))))
+         (repaired (cat base (fs-super) (fs-record 1 1 "first" "hello" nil) (zero-bytes (* 126 512))))
+         (_ (write-file disk torn)))
+    (and (fs-boot vmm elf-path disk script "AlienFS torn first format"
+           (list (cons "fs-status" "fs ready: recovered torn superblock\n") (cons "fs-ls" "fs-ls:\n")
+                 (cons "halt" "halt\n")) torn)
+         (fs-boot vmm elf-path disk script "AlienFS reformats on first put"
+           (list (cons "fs-put first hello" "fs-put ok\n") (cons "halt" "halt\n")) repaired)
+         (fs-boot vmm elf-path disk script "AlienFS replay after first-format repair"
+           (list (cons "fs-status" "fs ready\n") (cons "fs-get first" "fs-get:\nhello\n")
+                 (cons "halt" "halt\n")) repaired))))
+
+;; Flip one byte without changing the on-disk checksum or any other sector.
+(def- fs-flip-byte ((disk str) (i i64)) -> str
+  (cat (sub disk 0 i) (bytes-byte (fxxor (byte disk i) 1)) (sub disk (+ i 1) (len disk))))
+
+;; Corruption in a used volume's superblock or before a later occupied slot fails closed.
+(def- run-fs-corruption ((vmm str) (elf-path str) (disk str) (script str) (good str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((bad-super (fs-flip-byte good (+ (* 128 512) 508)))
+         (bad-interior (fs-flip-byte good (+ (* 129 512) 508)))
+         (bad-payload (fs-flip-byte good (+ (* 129 512) 17)))
+         (steps (list (cons "fs-status" "fs unavailable\n")
+                      (cons "fs-put repair not-authorized" "error: filesystem status=-19\n")
+                      (cons "halt" "halt\n")))
+         (_ (write-file disk bad-super)))
+    (and (fs-boot vmm elf-path disk script "AlienFS rejects corrupt superblock" steps bad-super)
+         (progn (write-file disk bad-interior)
+                (fs-boot vmm elf-path disk script "AlienFS rejects corrupt interior record" steps bad-interior))
+         (progn (write-file disk bad-payload)
+                (fs-boot vmm elf-path disk script "AlienFS rejects corrupt committed payload" steps bad-payload))
+         (let ((bad-tail (fs-disk (fs-record 99 1 "stray" "valid CRC; invalid sequence" nil))))
+           (write-file disk bad-tail)
+           (fs-boot vmm elf-path disk script "AlienFS rejects intact malformed tail" steps bad-tail)))))
+
+;; Generate distinct maximal-length keys to force pagination, including the last log sector.
+(def- bulk-fs-fixture ((n i64) (steps (list (pair str str))) (keys (list str))) -> (vec any)
+  (if (= n 0) (vec steps (bytes-concat keys))
+    (let* ((suffix (str n))
+           (key (cat (sub "key............................." 0 (- 32 (len suffix))) suffix)))
+      (bulk-fs-fixture (- n 1) (cons (cons (cat "fs-put " key " x") "fs-put ok\n") steps)
+        (cons key (cons "\n" keys))))))
+
+;; List every live key through both interfaces and fail writes when the log is full.
+(def- run-fs-capacity ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/alienfs-full.img"))
+         (fixture (bulk-fs-fixture 127 nil nil))
+         (keys (at fixture 1))
+         (steps (append (at fixture 0)
+                  (list (cons "fs-ls" (cat "fs-ls:\n" keys))
+                        (cons "elf-start" "kv-svc: ready\nelf-start ok\n")
+                        (cons "kv-ls" (cat "kv-ls:\n" keys))
+                        (cons "fs-put overflow x" "error: filesystem status=-28\n")
+                        (cons (cat "fs-del " (sub keys 0 32)) "error: filesystem status=-28\n")
+                        (cons "fs-del absent" "error: key not found\n") (cons "halt" "halt\n"))))
+         (_ (write-file disk (zero-bytes 131072))))
+    (equal (run-kvm-script vmm elf-path disk (cat work "/alienfs-full.script") "AlienFS paged listing" steps nil) "ok")))
+
+;; Keep legacy 64 KiB raw-sector fixtures independent from the new dedicated superblock and log.
+(def- run-elf-fs-vms ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/alienfs-disk.img"))
+         (script (cat work "/alienfs.script"))
+         (expected (fs-disk ""))
+         (_ (write-file disk (zero-bytes 131072))))
+    (and (fs-boot vmm elf-path disk script "Ring-3 ELF and AlienFS" (fs-first-steps) expected)
+         (fs-boot vmm elf-path disk script "AlienFS cold replay" (fs-read-steps nil) expected)
+         (run-fs-recovery vmm elf-path disk script)
+         (run-fs-format-recovery vmm elf-path (cat work "/alienfs-torn-super.img") script)
+         (run-fs-corruption vmm elf-path (cat work "/alienfs-corrupt.img") script expected)
+         (run-fs-capacity work elf-path vmm))))
+
+;; Boot the legacy VMs, verify their original assertions, then exercise the ELF and AlienFS image.
 (def- run-functional-vms ((work str) (elf-path str) (vmm str)) -> str (!fs-ro !fs !io !exec)
   (let* ((disk (cat work "/disk.img"))
          (_ (write-file disk (zero-bytes 65536)))
@@ -960,6 +1340,7 @@
       ((not (equal (run-kvm-script vmm elf-path disk (cat work "/vm2.script") "VM2" (vm2-steps) nil) "ok"))
        "fail")
       ((not (run-quirk-cases vmm elf-path work (quirk-cases) 0)) "fail")
+      ((not (run-elf-fs-vms work elf-path vmm)) "fail")
       (t "ok"))))
 
 ;; Execute all E2E stages inside prepared work directory and return process exit status.
@@ -986,11 +1367,11 @@
             (print-final-pass (equal estat "ok-skip") "disabled"))
            (t
             (let* ((json-path (if (null results-json) (cat work "/boot_bench.json") results-json))
-                   (bs (run-bench-json vmm elf-path (cat work "/bench.img") probe json-path)))
-              (cond
-                ((equal bs "skip-bench") 0)
-                ((equal bs "fail") 1)
-                (t (print-final-pass (equal estat "ok-skip") bs)))))))))))
+                   (bs (run-bench-json vmm elf-path (cat work "/bench.img") probe json-path))
+                   (us (if (equal bs "fail") "fail" (run-user-bench work vmm elf-path))))
+              (if (equal us "fail") 1
+                (print-final-pass (equal estat "ok-skip")
+                  (if (and (equal bs "ok") (equal us "ok")) "ok" "ok-skip")))))))))))
 
 ;; Strip optional leading --no-bench flag from CLI argv, returning #(flag-seen remaining-args).
 (def- strip-no-bench-flag ((args (list str))) -> (vec any)

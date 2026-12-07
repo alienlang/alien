@@ -21726,13 +21726,20 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         !rt_xf_check_exact_alias("XFORM_GEMM", &A[2], eC, &A[1], eB, false, errcode, errbuf, errsz)) return false;
     bool packed = batch == 1 && lda == ac && ldb == bc && ldc == N && alpha == 1.0 && beta == 0.0;
     bool bf16_decode = M <= 8 && !ta && tb && dab == DT_BF16 && dc == DT_BF16;
-    /* Skinny-M (2..8) tensor-core / strict FP32 kernels and FP32 prefill plans: rt_cuda_skinny_gemm.h. */
-    int sk = !packed || ta || !tb ? 0
-             : M <= 8 ? rt_sk_gemm(st, dab, dc, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, errcode, errbuf, errsz)
-             : dab == dc ? rt_sk_prefill(st, dab, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K,
-                                         A[1].ptr == A[1].slot->dev_ptr ? (int)(A[1].slot - st->slots) : 0,
-                                         errcode, errbuf, errsz)
-                         : 0;
+    /* Skinny-M (1..64) strict FP32 NN/NT, (2..8) BF16 tensor-core, and prefill plans: rt_cuda_skinny_gemm.h. */
+    int sk = 0;
+    if (batch == 1 && dab == DT_F32 && dc == DT_F32 && !ta && M <= 64) {
+        sk = rt_sk_gemm_f32(st, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, tb, (int)lda, (int)ldb,
+                            (int)ldc, (float)alpha, (float)beta, true, errcode, errbuf, errsz);
+    }
+    if (sk == 0 && packed && !ta && tb) {
+        if (M <= 8)
+            sk = rt_sk_gemm(st, dab, dc, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, errcode, errbuf, errsz);
+        else if (M > 8 && dab == dc)
+            sk = rt_sk_prefill(st, dab, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K,
+                               A[1].ptr == A[1].slot->dev_ptr ? (int)(A[1].slot - st->slots) : 0,
+                               errcode, errbuf, errsz);
+    }
     if (sk != 0) return sk > 0;
     /* cuBLAS wins on measured multi-row decode shapes. Also keep the library
      * path if this device cannot load the PTX or a cold graph is capturing. */

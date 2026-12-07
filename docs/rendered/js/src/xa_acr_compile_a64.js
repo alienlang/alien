@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 68 fns, 0 structs | 12 effectful]
+// [Alien pure view (js) | 69 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -703,6 +703,8 @@ function xaAcrA64CfgResolve(rawVec, i, nb, lblMap, jtblMap, fnName, icAcc, scAcc
         } else {
           return cons(ts, null);
         }
+      } else if ((!(jtblMap === null))) {
+        throw new Error(xaCat4("acr-cfg-a64: jump table ", al_str(targ), " missing from .data metadata in ", fnName));
       } else {
         const t1 = xaAcrA64ScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, null);
         const ts = ((t1 === null) ? xaAcrA64AllJtblTargets(rawVec, 0n, nb, null) : t1);
@@ -1275,6 +1277,27 @@ function xaAcrA64StExpectCfgErr(label, fnName, ir) {
   }
 }
 
+/**
+ * Like xa-acr-a64-st-expect-cfg-err, verifying with the exact jump-table map jm and requiring an acr-cfg-a64 reject
+ * whose message contains needle.
+ */
+// local
+/** @caps !try */
+function xaAcrA64StExpectCfgErrJt(label, fnName, ir, jm, needle) {
+  const r = xaTry(
+    (() => {
+      return xaAcrVerifyPostRaCfgA64Opts(fnName, ir, jm);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) &&
+    al_truthy(xaAcrA64StartsWithP(al_at(r, 1n), "acr-cfg-a64:")) &&
+    (stringFind(al_at(r, 1n), needle, 0n) >= 0n))) {
+    return true;
+  } else {
+    throw new Error(("acr-a64-selftest: expected CFG reject containing \"" + needle + "\" for " + label + ": " + formatSexp(r)));
+  }
+}
+
 /** Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges. */
 // local
 function xaAcrA64LowerAndVerifyOpt(man, optData, optRforms, mergedSigs, td) {
@@ -1706,6 +1729,20 @@ function xaAcrA64StCfgCases() {
     [sym("lbl"), 90000002n],
     [sym("b"), "other_fn"]
   ]);
+  const m5Ir = [
+    [sym("lbl"), "f_jt_missing"],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("lbl"), ".Ldisp"],
+    [sym("adr-lbl"), 16n, "xjtbl_9"],
+    [sym("ldr-rx"), 16n, 16n, 0n, 1n],
+    [sym("br"), 16n],
+    [sym("lbl"), "xjta_1"],
+    [sym("ret")],
+    [sym("lbl"), "xjtb_2"],
+    [sym("b"), ".Ldisp"]
+  ];
+  const _m5 = xaAcrA64StExpectCfgErrJt("jtbl-missing-table", "f_jt_missing", m5Ir, xaSbPut("xjtbl_1", ["xjtb_2"], new Map()), "missing from .data metadata");
+  const _m5e = xaAcrA64StExpectCfgErrJt("jtbl-missing-table-empty-map", "f_jt_missing", m5Ir, new Map(), "missing from .data metadata");
   const dtOk = xaAcrVerifyPostRaCfgA64("f_dead_tramp", [
     [sym("lbl"), "f_dead_tramp"],
     [sym("bl"), "rt_acr_poll"],

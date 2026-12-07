@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 217 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -1295,6 +1297,103 @@ def xa_tr_rw_bind(hd, args, e, env, tps, ctx, st):
 # Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
 # associated-type projection it carries, and failing closed if an unresolved projection remains.
 def xa_tr_rw_uniq(hd, args, env, tps, ctx, st):
+    if al_truthy(xa_mty_marker_spec(args)):
+        return xa_tr_rw_mty_marker(hd, args, env, tps, ctx, st)
+    else:
+        return xa_tr_rw_uniq_ann(hd, args, env, tps, ctx, st)
+
+# Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
+# patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+def xa_tr_rw_mty_marker(hd, args, env, tps, ctx, st):
+    spec = xa_mty_marker_spec(args)
+    sub = xa_tr_sub_of(tps)
+    nspec = (xa_trat_subst_sub(spec, sub) if al_truthy(sub) else spec)
+    r = xa_tr_rw_expr(nth(1, args), env, xa_trmp_want_clear(tps), ctx, st)
+    return [[hd, None, nth(0, r), None, [sym("quote"), nspec]], xa_tr_mty_ty(nspec, nth(1, r), env), nth(2, r)]
+
+# Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
+# non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+def xa_tr_mty_ty(spec, ity, env):
+    hd = str(head(spec))
+    if al_equal(hd, "__xa_mty"):
+        return xa_tr_mty_clip(spec, ity)
+    elif al_equal(hd, "__xa_nn"):
+        if al_equal(xa_mpat_hn(ity), "?"):
+            return nth(1, ity)
+        else:
+            return ity
+    elif al_equal(hd, "__xa_msrc"):
+        if (pairp(tail(spec)) and (tail(tail(spec)) is None)):
+            return xa_tr_sdx_ty(nth(1, spec), env)
+        else:
+            return None
+    elif al_equal(hd, "__xa_many"):
+        return None
+    else:
+        return ity
+
+# Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
+# marker path down to the root variable is collected, then applied innermost first.
+def xa_tr_sdx_ty(sdx, env):
+    return xa_tr_sdx_path(sdx, None, env)
+
+# Collects the marker path of a descriptor (innermost step first) and types its root.
+def xa_tr_sdx_path(sdx, ops, env):
+    spec = (
+        xa_mty_marker_spec(tail(sdx))
+        if (pairp(sdx) and al_equal(head(sdx), sym("__xa_uniq")))
+        else None
+    )
+    if (symbolp(sdx) and (not (sdx is None))):
+        return xa_tr_sdx_apply(ops, xa_tr_env_ty(str(sdx), env))
+    elif (spec is None):
+        return None
+    elif al_equal(str(head(spec)), "__xa_mty"):
+        return xa_tr_sdx_path(nth(2, sdx), cons(spec, ops), env)
+    elif al_equal(str(head(spec)), "__xa_mfld"):
+        return xa_tr_sdx_path(nth(1, spec), cons(spec, ops), env)
+    else:
+        return None
+
+# Applies collected descriptor steps to a root type.
+def xa_tr_sdx_apply(ops, ty):
+    if (ops is None):
+        return ty
+    elif al_equal(str(head(head(ops))), "__xa_mty"):
+        return xa_tr_sdx_apply(tail(ops), xa_tr_mty_clip(head(ops), ty))
+    else:
+        return xa_tr_sdx_apply(tail(ops), xa_tr_field_ty(ty, str(nth(2, head(ops))), str(nth(3, head(ops)))))
+
+# Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
+# `ity` without its `?` once an earlier unguarded arm matched `nil`.
+def xa_tr_mty_clip(spec, ity):
+    if ((symbolp(nth(1, spec)) and al_equal(string_downcase(str(nth(1, spec))), "any")) is None):
+        return nth(1, spec)
+    elif (al_equal(xa_mpat_hn(ity), "?") and al_truthy(xa_mpat_member_equal_p(["nil"], nth(2, spec)))):
+        return nth(1, ity)
+    else:
+        return ity
+
+# Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+def xa_tr_field_ty(ty, k, mode):
+    if al_truthy(xa_rec_type_p(ty)):
+        f = assoc(k, xa_rec_p_fields(xa_rec_parse(ty)))
+        if (f is None):
+            return None
+        elif (al_equal(mode, "opt") and (nth(1, f) is None)):
+            return [sym("?"), nth(2, f)]
+        else:
+            return nth(2, f)
+    elif (al_equal(xa_mpat_hn(ty), "map") and al_equal(xa_list_len(ty), 3)):
+        if al_equal(mode, "opt"):
+            return [sym("?"), nth(2, ty)]
+        else:
+            return nth(2, ty)
+    else:
+        return None
+
+# Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+def xa_tr_rw_uniq_ann(hd, args, env, tps, ctx, st):
     q0 = xa_nth_safe(2, args)
     qq = (pairp(q0) and (symbolp(head(q0)) and (al_equal(str(head(q0)), "quote") and pairp(tail(q0)))))
     sub = xa_tr_sub_of(tps)
@@ -2977,7 +3076,7 @@ def xa_fe_scan_expr(stk, flags):
                             if al_truthy(xa_str_has_upper_p(raw, 1, n)):
                                 return xa_fe_scan_expr(rem, xa_fe_scan_form(hd, string_downcase(raw), args, None, None, flags))
                             else:
-                                return xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
+                                return xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), xa_fe_flag_set(flags, 4, xa_mpat_bform_name_p(raw)))
                         else:
                             return xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
             else:
@@ -3264,7 +3363,7 @@ def xa_fe_scan_loop(stk, flags):
                     raw = str(hd)
                     n = al_len(raw)
                     if ((n > 0) and (not al_num_eq(al_at(raw, 0), 95)) and (xa_str_has_upper_p(raw, 0, n) is None)):
-                        return xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), flags)
+                        return xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), xa_fe_flag_set(flags, 4, xa_mpat_bform_name_p(raw)))
                     else:
                         return xa_fe_scan_form(hd, string_downcase(raw), args, istop, rem, flags)
             else:

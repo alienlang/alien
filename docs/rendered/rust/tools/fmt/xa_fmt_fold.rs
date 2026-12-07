@@ -782,6 +782,10 @@ pub fn xaf_bind_pat_vars(pat_nd: Val, bound: Val) -> Val {
             let hn = xaf_sym_low(xaf_item_node(head(items)));
             if (hn == "quote") {
                 bound
+            } else if ((hn == ":") && pairp(tail(items))) {
+                xaf_bind_pat_vars(xaf_item_node(head(tail(items))), bound)
+            } else if (hn == "record") {
+                xaf_t18_bind_rec_pat_vars(tail(items), bound)
             } else {
                 xaf_bind_pat_vars_items(tail(items), bound)
             }
@@ -3756,12 +3760,15 @@ fn xaf_bind_pat_specials_loop(pat_nd: Val, bound: HashMap<Val, Val>, names: XafS
     }
 }
 
-/// Keep formatter-introduced special forms from capturing pattern variables.
+/// Keep formatter-introduced special forms from capturing pattern variables (including record puns).
 pub fn xaf_bind_pat_specials(pat_nd: Val, bound: Val) -> Val {
-    xaf_bind_pat_specials_loop(pat_nd, bound, vec!["t", "cond", "and", "or", "->>", "let*"])
+    xaf_t18_bind_pat_pun_specials(
+        pat_nd,
+        xaf_bind_pat_specials_loop(pat_nd, bound, vec!["t", "cond", "and", "or", "->>", "let*"])
+    )
 }
 
-/// Transform `match`/`recv-match` clause guards and bodies with pattern variables added to the bound map.
+/// Transform `match`/`recv-match` clause patterns (record/type/defaults), guards, and bodies with pattern variables bound.
 pub fn xaf_xform_match_cls(cls: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
     if cls.is_none() {
         (any_chg, reverse(acc))
@@ -3769,21 +3776,24 @@ pub fn xaf_xform_match_cls(cls: Val, bound: Val, flags: Val, acc: Val, any_chg: 
         let ci = head(cls);
         let cnd = xaf_item_node(ci);
         if (al_eq(al_at(cnd, 0), sym("list")) && pairp(al_at(cnd, 1)) && pairp(tail(al_at(cnd, 1)))) {
-            let pat_nd = xaf_item_node(head(al_at(cnd, 1)));
+            let pat_it = head(al_at(cnd, 1));
+            let pat_nd = xaf_item_node(pat_it);
             let b1 = xaf_bind_pat_specials(pat_nd, bound);
             let b2 = (if al_truthy(&(al_at(flags, 4))) { xaf_bind_pat_vars(pat_nd, b1) } else { b1 });
             let rest = tail(al_at(cnd, 1));
+            let (pchg, pat_nd2) = xaf_t18_xform_pat(pat_nd, bound, flags);
+            let pat_it2 = (if al_truthy(&(pchg)) { xaf_item_with_node(pat_it, pat_nd2) } else { pat_it });
             if ((xaf_sym_low(xaf_item_node(head(rest))) == ":when") &&
                 pairp(tail(rest)) &&
                 pairp(tail(tail(rest)))) {
                 let (chg1, g2) = xaf_xform_node(xaf_item_node(head(tail(rest))), b2, flags);
                 let (chg2, bd2) = xaf_xform_items(tail(tail(rest)), b2, flags);
-                let chg = (if al_truthy(&(chg1)) { chg1 } else { chg2 });
+                let chg = (if al_truthy(&(pchg)) { pchg } else { (if al_truthy(&(chg1)) { chg1 } else { chg2 }) });
                 let ci2 = if al_truthy(&(chg)) {
                     xaf_item_with_node(
                         ci,
                         xaf_mk_list_node(
-                            cons(head(al_at(cnd, 1)), cons(head(rest), cons(xaf_item_with_node(head(tail(rest)), g2), bd2))),
+                            cons(pat_it2, cons(head(rest), cons(xaf_item_with_node(head(tail(rest)), g2), bd2))),
                             al_at(cnd, 2)
                         )
                     )
@@ -3792,9 +3802,10 @@ pub fn xaf_xform_match_cls(cls: Val, bound: Val, flags: Val, acc: Val, any_chg: 
                 };
                 xaf_xform_match_cls(tail(cls), bound, flags, cons(ci2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
             } else {
-                let (chg, bd2) = xaf_xform_items(rest, b2, flags);
+                let (chg0, bd2) = xaf_xform_items(rest, b2, flags);
+                let chg = (if al_truthy(&(pchg)) { pchg } else { chg0 });
                 let ci2 = if al_truthy(&(chg)) {
-                    xaf_item_with_node(ci, xaf_mk_list_node(cons(head(al_at(cnd, 1)), bd2), al_at(cnd, 2)))
+                    xaf_item_with_node(ci, xaf_mk_list_node(cons(pat_it2, bd2), al_at(cnd, 2)))
                 } else {
                     ci
                 };
@@ -4385,8 +4396,17 @@ pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
                         105 => {
                             if (hn == "if") {
                                 xaf_xform_if_form(nd, bound, flags)
+                            } else if ((hn == "if-some") || (hn == "if-match")) {
+                                xaf_t18_xform_form(nd, hn, items, bound, flags)
                             } else if ((hn == "impl") && bound.get(hn).is_none() && (xaf_list_len(items) >= 2)) {
                                 xaf_xform_trait_impl_form(nd, hn, items, bound, flags)
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        119 => {
+                            if ((hn == "when-some") || (hn == "when-match")) {
+                                xaf_t18_xform_form(nd, hn, items, bound, flags)
                             } else {
                                 xaf_xform_call_default(nd, items, bound, flags)
                             }

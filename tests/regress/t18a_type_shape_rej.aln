@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T18 Pillar A: A type pattern takes exactly a pattern and a type.
+(def f (v) (match v ((: x) 1) (_ 0)))
+(def main () (f 1))

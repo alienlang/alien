@@ -1166,6 +1166,10 @@ xao_improper_push_clauses(Cls, Kind, Stk) ->
             case (not al_truthy(xao_code_spine_ok_p(Cl))) of
                 true -> al_cons(nil, Cl);
                 false ->
+                    S0 = case ((Kind =:= match) orelse ((Kind =:= 'recv-match') andalso (not al_truthy(AfterP)))) of
+                        true -> xao_t18_improper_push_pat(al_car(Cl), Stk);
+                        false -> Stk
+                    end,
                     xao_improper_push_clauses(
                         al_cdr(Cls),
                         Kind,
@@ -1175,7 +1179,7 @@ xao_improper_push_clauses(Cls, Kind, Stk) ->
                                 false -> al_cdr(Cl)
                             end,
                             0,
-                            Stk
+                            S0
                         )
                     )
             end
@@ -1266,12 +1270,23 @@ xao_improper_loop(Stack, Macros) ->
                                                         false -> al_cdr(Pc)
                                                     end
                                             end;
-                                            false -> case (is_atom(al_car(X)) andalso al_truthy(xao_reader_macro_p(al_car(X), Macros))) of
-                                                true -> case al_truthy(xao_code_spine_ok_p(X)) of
-                                                    true -> xao_improper_loop(Rest, Macros);
-                                                    false -> X
+                                            false -> case ((al_car(X) =:= 'if-match') orelse (al_car(X) =:= 'when-match')) of
+                                                true -> case (not al_truthy(xao_code_spine_ok_p(X))) of
+                                                    true -> X;
+                                                    false ->
+                                                        S1 = case al_pairp(al_cdr(X)) of
+                                                            true -> xao_t18_improper_push_pat(al_car(al_cdr(X)), xao_improper_push(al_cdr(al_cdr(X)), 0, Rest));
+                                                            false -> Rest
+                                                        end,
+                                                        xao_improper_loop(S1, Macros)
                                                 end;
-                                                false -> xao_improper_walk(X, Rest, X, Macros)
+                                                false -> case (is_atom(al_car(X)) andalso al_truthy(xao_reader_macro_p(al_car(X), Macros))) of
+                                                    true -> case al_truthy(xao_code_spine_ok_p(X)) of
+                                                        true -> xao_improper_loop(Rest, Macros);
+                                                        false -> X
+                                                    end;
+                                                    false -> xao_improper_walk(X, Rest, X, Macros)
+                                                end
                                             end
                                         end
                                     end
@@ -1333,6 +1348,10 @@ xao_thread_bad_head_p(Hn) ->
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse
+        (Hn =:= "if-some") orelse
+        (Hn =:= "when-some") orelse
+        (Hn =:= "if-match") orelse
+        (Hn =:= "when-match") orelse
         (Hn =:= "let") orelse
         (Hn =:= "let*") orelse
         (Hn =:= "par-let") orelse
@@ -1542,27 +1561,32 @@ xao_check_thread_match(Cls, Macros) ->
                 al_truthy(xao_proper_list_p(Cl)) andalso
                 al_pairp(al_cdr(Cl))) of
                 true ->
-                    Rest = al_cdr(Cl),
-                    case (is_atom(al_car(Rest)) andalso
-                        (string:lowercase(al_str(al_car(Rest))) =:= ":when") andalso
-                        al_pairp(al_cdr(Rest)) andalso
-                        al_pairp(al_cdr(al_cdr(Rest)))) of
-                        true ->
-                            Err = xao_check_thread_expr(al_car(al_cdr(Rest)), Macros),
-                            case (Err =:= nil orelse Err =:= []) of
-                                true ->
-                                    Err2 = xao_check_thread_list(al_cdr(al_cdr(Rest)), Macros),
-                                    case (Err2 =:= nil orelse Err2 =:= []) of
-                                        true -> xao_check_thread_match(al_cdr(Cls), Macros);
-                                        false -> Err2
-                                    end;
-                                false -> Err
-                            end;
+                    De = xao_t18_check_thread_pat(al_car(Cl), Macros),
+                    case (not (De =:= nil orelse De =:= [])) of
+                        true -> De;
                         false ->
-                            Err_1 = xao_check_thread_list(Rest, Macros),
-                            case (Err_1 =:= nil orelse Err_1 =:= []) of
-                                true -> xao_check_thread_match(al_cdr(Cls), Macros);
-                                false -> Err_1
+                            Rest = al_cdr(Cl),
+                            case (is_atom(al_car(Rest)) andalso
+                                (string:lowercase(al_str(al_car(Rest))) =:= ":when") andalso
+                                al_pairp(al_cdr(Rest)) andalso
+                                al_pairp(al_cdr(al_cdr(Rest)))) of
+                                true ->
+                                    Err = xao_check_thread_expr(al_car(al_cdr(Rest)), Macros),
+                                    case (Err =:= nil orelse Err =:= []) of
+                                        true ->
+                                            Err2 = xao_check_thread_list(al_cdr(al_cdr(Rest)), Macros),
+                                            case (Err2 =:= nil orelse Err2 =:= []) of
+                                                true -> xao_check_thread_match(al_cdr(Cls), Macros);
+                                                false -> Err2
+                                            end;
+                                        false -> Err
+                                    end;
+                                false ->
+                                    Err_1 = xao_check_thread_list(Rest, Macros),
+                                    case (Err_1 =:= nil orelse Err_1 =:= []) of
+                                        true -> xao_check_thread_match(al_cdr(Cls), Macros);
+                                        false -> Err_1
+                                    end
                             end
                     end;
                 false -> xao_check_thread_match(al_cdr(Cls), Macros)
@@ -1682,7 +1706,13 @@ xao_check_thread_expr(Expr, Macros) ->
                                                             end;
                                                             false -> case (Hn =:= "recv-match") of
                                                                 true -> xao_check_thread_recv(Args, Macros);
-                                                                false -> xao_check_thread_list(Args, Macros)
+                                                                false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                                                    true -> xao_t18_check_thread_some(Args, Macros);
+                                                                    false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                                                        true -> xao_t18_check_thread_ifmatch(Args, Macros);
+                                                                        false -> xao_check_thread_list(Args, Macros)
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -1858,6 +1888,10 @@ xao_macro_reserved_p(S) ->
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse
+        (Hn =:= "if-some") orelse
+        (Hn =:= "when-some") orelse
+        (Hn =:= "if-match") orelse
+        (Hn =:= "when-match") orelse
         (Hn =:= "let") orelse
         (Hn =:= "let*") orelse
         (Hn =:= "par-let") orelse

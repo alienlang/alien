@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 260 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -330,8 +330,67 @@ pub fn xa_air_ra_parcopy_emit_mov(dst: Val, src: Val, mem_tmp: Val, acc: Val) ->
     }
 }
 
-/// Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded steps.
-pub fn xa_air_ra_parcopy_loop(rem: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle_tmp: Val, steps: Val, max_steps: Val, acc: Val) -> Val {
+/// The pending copy of `rem` reading location `loc`, or nil.
+pub fn xa_air_ra_parcopy_reader(rem: Val, loc: Val) -> Val {
+    if rem.is_none() {
+        None
+    } else if (tail(head(rem)) == loc) {
+        head(rem)
+    } else {
+        xa_air_ra_parcopy_reader(tail(rem), loc)
+    }
+}
+
+/// True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
+/// holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
+pub fn xa_air_ra_parcopy_cycle_m2m_p(rem: Val, p0: Val, p: Val, k: Val) -> Val {
+    let nx = xa_air_ra_parcopy_reader(rem, head(p));
+    if (nx.is_none() || (k <= 0)) {
+        true
+    } else if (al_truthy(&(xa_air_ra_parcopy_slot_p(head(p)))) &&
+        al_truthy(&(xa_air_ra_parcopy_slot_p(tail(p))))) {
+        true
+    } else if (head(nx) == head(p0)) {
+        None
+    } else {
+        xa_air_ra_parcopy_cycle_m2m_p(rem, p0, nx, al_wrap((k - 1)))
+    }
+}
+
+/// The first register of `rtmps` (`(reg . free-p)`) that may break the cycle through pending copy `p0` (all pending
+/// copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
+/// only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
+/// `m2m` is 'unknown until the cycle is walked; nil when no register may.
+pub fn xa_air_ra_parcopy_pick_rtmp(rem: Val, p0: Val, rtmps: Val, m2m: Val) -> Val {
+    if rtmps.is_none() {
+        None
+    } else if al_truthy(&(tail(head(rtmps)))) {
+        head(head(rtmps))
+    } else if al_eq(m2m, sym("unknown")) {
+        xa_air_ra_parcopy_pick_rtmp(rem, p0, rtmps, xa_air_ra_parcopy_cycle_m2m_p(rem, p0, p0, xa_list_len(rem)))
+    } else if (!al_truthy(&(m2m))) {
+        head(head(rtmps))
+    } else {
+        xa_air_ra_parcopy_pick_rtmp(rem, p0, tail(rtmps), m2m)
+    }
+}
+
+/// True when a copy of `copies` reads or writes location `loc`.
+pub fn xa_air_ra_parcopy_touches_p(copies: Val, loc: Val) -> Val {
+    if copies.is_none() {
+        None
+    } else if ((head(head(copies)) == loc) || (tail(head(copies)) == loc)) {
+        true
+    } else {
+        xa_air_ra_parcopy_touches_p(tail(copies), loc)
+    }
+}
+
+/// Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded
+/// steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
+/// and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
+/// one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
+pub fn xa_air_ra_parcopy_loop(rem: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle_tmp: Val, rtmps: Val, steps: Val, max_steps: Val, acc: Val) -> Val {
     if rem.is_none() {
         reverse(acc)
     } else if (steps >= max_steps) {
@@ -345,31 +404,40 @@ pub fn xa_air_ra_parcopy_loop(rem: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle
         if (!ready.is_none()) {
             let p = head(ready);
             let nrem = tail(ready);
-            xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, al_wrap((steps + 1)), max_steps, xa_air_ra_parcopy_emit_mov(head(p), tail(p), mem_tmp, acc))
+            xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, rtmps, al_wrap((steps + 1)), max_steps, xa_air_ra_parcopy_emit_mov(head(p), tail(p), mem_tmp, acc))
         } else {
-            let slot_p = xa_air_ra_parcopy_find_slot_pair(rem);
-            let use_slot_break = ((!slot_p.is_none()) && (!slot_cycle_tmp.is_none()));
-            let p0 = (if al_truthy(&(use_slot_break)) { slot_p } else { head(rem) });
+            let slot_p = (if slot_cycle_tmp.is_none() { None } else { xa_air_ra_parcopy_find_slot_pair(rem) });
+            let p0 = (if slot_p.is_none() { head(rem) } else { slot_p });
+            let rt = xa_air_ra_parcopy_pick_rtmp(rem, p0, rtmps, sym("unknown"));
             let d0 = head(p0);
-            let ctmp = (if al_truthy(&(use_slot_break)) { slot_cycle_tmp } else { cycle_tmp });
+            let ctmp = (if (!rt.is_none()) { rt } else { (if (!slot_p.is_none()) { slot_cycle_tmp } else { cycle_tmp }) });
             let nrem = xa_air_ra_parcopy_rewrite_src(rem, d0, ctmp, None);
             let acc1 = xa_air_ra_parcopy_emit_mov(ctmp, d0, mem_tmp, acc);
-            xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, al_wrap((steps + 1)), max_steps, acc1)
+            xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, rtmps, al_wrap((steps + 1)), max_steps, acc1)
         }
     }
 }
 
 /// Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
-pub fn xa_air_ra_parcopy_run_part(part: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle_tmp: Val) -> Val {
+pub fn xa_air_ra_parcopy_run_part(part: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle_tmp: Val, rtmps: Val) -> Val {
     if part.is_none() {
         None
     } else {
-        xa_air_ra_parcopy_loop(part, cycle_tmp, mem_tmp, slot_cycle_tmp, 0, al_wrap((4 * al_wrap((1 + xa_list_len(part))))), None)
+        xa_air_ra_parcopy_loop(part, cycle_tmp, mem_tmp, slot_cycle_tmp, rtmps, 0, al_wrap((4 * al_wrap((1 + xa_list_len(part))))), None)
     }
 }
 
-/// Top-level parallel-copy resolver validating inputs, partitioning GPR vs FP/SIMD copies, and emitting mem-to-mem-free moves.
+/// Top-level parallel-copy resolver without frame facts (xa-air-ra-resolve-parcopy-fp).
 pub fn xa_air_ra_resolve_parcopy(copies: Val, tmp_reg: Val) -> Val {
+    xa_air_ra_resolve_parcopy_fp(copies, tmp_reg, None)
+}
+
+/// Validates, partitions GPR vs FP/SIMD copies and emits mem-to-mem-free moves. x86-64 GPR cycles break through `r11`
+/// unless a slot-to-slot copy needs it (never through an XMM register: a `val` would lose its GC-root provenance).
+/// `fpo`, a frame fact of a function without SIMD values (nil: none), is `(list fp-reg)`: scalar FP slot-to-slot copies
+/// then move through `r11` and FP cycles break through `fp-reg` (the free FP scratch `xmm15`) or `r11`, never through a
+/// frame slot.
+pub fn xa_air_ra_resolve_parcopy_fp(copies: Val, tmp_reg: Val, fpo: Val) -> Val {
     let verr = if al_truthy(&(xa_air_ra_len_le_p(copies, 8))) {
         xa_air_ra_parcopy_validate_l(copies, tmp_reg, None)
     } else {
@@ -379,28 +447,39 @@ pub fn xa_air_ra_resolve_parcopy(copies: Val, tmp_reg: Val) -> Val {
         verr
     } else {
         let filtered = xa_air_ra_parcopy_filter_self(copies, None);
+        let is_a64 = (tmp_reg == "x16");
+        let scal_p = (pairp(fpo) && (!al_truthy(&(is_a64))));
+        let fpr = if (al_truthy(&(scal_p)) &&
+                (!head(fpo).is_none()) &&
+                (!(al_truthy(&(xa_air_ra_parcopy_touches_p(filtered, head(fpo))))))) {
+            head(fpo)
+        } else {
+            None
+        };
         if filtered.is_none() {
             None
         } else if tail(filtered).is_none() {
             let d = head(head(filtered));
             let s = tail(head(filtered));
-            reverse(xa_air_ra_parcopy_emit_mov(d, s, (if (!(al_truthy(&(xa_air_ra_parcopy_fp_simd_p(d))) || al_truthy(&(xa_air_ra_parcopy_fp_simd_p(s))))) { (if (tmp_reg == "x16") { "x17" } else { tmp_reg }) } else { (if (al_truthy(&(xa_air_ra_parcopy_simd_loc_p(d))) || al_truthy(&(xa_air_ra_parcopy_simd_loc_p(s)))) { vec![sym("simd-tmp2")] } else { vec![sym("fp-tmp2")] }) }), None))
+            reverse(xa_air_ra_parcopy_emit_mov(d, s, (if (!(al_truthy(&(xa_air_ra_parcopy_fp_simd_p(d))) || al_truthy(&(xa_air_ra_parcopy_fp_simd_p(s))))) { (if al_truthy(&(is_a64)) { "x17" } else { tmp_reg }) } else { (if (al_truthy(&(xa_air_ra_parcopy_simd_loc_p(d))) || al_truthy(&(xa_air_ra_parcopy_simd_loc_p(s)))) { vec![sym("simd-tmp2")] } else { (if al_truthy(&(scal_p)) { tmp_reg } else { vec![sym("fp-tmp2")] }) }) }), None))
         } else {
             let parts = xa_air_ra_parcopy_partition(filtered);
             let gpr_part = nth(0, parts);
             let fp_simd_part = nth(1, parts);
-            let is_a64 = (tmp_reg == "x16");
             let gpr_mem_tmp = (if al_truthy(&(is_a64)) { "x17" } else { tmp_reg });
             let gpr_slot_tmp = (if al_truthy(&(is_a64)) { None } else { vec![sym("scratch-slot")] });
-            let r_gpr = xa_air_ra_parcopy_run_part(gpr_part, tmp_reg, gpr_mem_tmp, gpr_slot_tmp);
+            let gpr_rt = (if al_truthy(&(is_a64)) { None } else { vec![cons(tmp_reg, None)] });
+            let r_gpr = xa_air_ra_parcopy_run_part(gpr_part, tmp_reg, gpr_mem_tmp, gpr_slot_tmp, gpr_rt);
             if (pairp(r_gpr) && al_eq(head(r_gpr), sym("err"))) {
                 r_gpr
             } else {
                 let has_ymm = xa_air_ra_parcopy_has_ymm_p(fp_simd_part);
                 let has_simd = xa_air_ra_parcopy_has_simd_p(fp_simd_part);
+                let scal = (if al_truthy(&(scal_p)) { (!al_truthy(&(has_simd))) } else { None });
                 let fp_cycle_tmp = (if al_truthy(&(has_ymm)) { vec![sym("ymm-tmp")] } else { (if al_truthy(&(has_simd)) { vec![sym("simd-tmp")] } else { vec![sym("fp-tmp")] }) });
-                let fp_mem_tmp = (if al_truthy(&(has_simd)) { vec![sym("simd-tmp2")] } else { vec![sym("fp-tmp2")] });
-                let r_fp_simd = xa_air_ra_parcopy_run_part(fp_simd_part, fp_cycle_tmp, fp_mem_tmp, None);
+                let fp_mem_tmp = (if al_truthy(&(has_simd)) { vec![sym("simd-tmp2")] } else { (if al_truthy(&(scal)) { tmp_reg } else { vec![sym("fp-tmp2")] }) });
+                let fp_rt = (if (!al_truthy(&(scal))) { None } else { (if fpr.is_none() { vec![cons(tmp_reg, None)] } else { vec![cons(fpr, true)] }) });
+                let r_fp_simd = xa_air_ra_parcopy_run_part(fp_simd_part, fp_cycle_tmp, fp_mem_tmp, None, fp_rt);
                 if (pairp(r_fp_simd) && al_eq(head(r_fp_simd), sym("err"))) {
                     r_fp_simd
                 } else {
@@ -4105,8 +4184,10 @@ pub fn xa_air_ra_remat_sp_split(blocks: Val, b: i64, nb: i64, defpos: Val, total
 
 /// Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
 /// its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
-/// allocation. Returns the function unchanged when no constant crosses a safepoint.
-pub fn xa_air_ra_remat_presplit(air_fn: Val, target: Val) -> Val {
+/// allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
+/// unchanged when neither applies.
+pub fn xa_air_ra_remat_presplit(air_fn0: Val, target: Val) -> Val {
+    let air_fn = xa_air_ra_xc_mark_exit_calls(air_fn0, target);
     let blocks = xa_air_fn_blocks(air_fn);
     let nb = blocks.len();
     let sc = xa_air_ra_remat_scan_blks(blocks, 0, nb, xa_air_ra_tgt_name(target), HashMap::new(), HashMap::new());

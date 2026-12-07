@@ -1343,7 +1343,9 @@ def xar_go_render_cond(expr, env, stbl):
     local = al_bool((not (xar_env_rmap(env).get(hn) is None)))
     args = (tail(expr) if pairp(expr) else None)
     n = xar_proper_list_len(args)
-    if ((not al_truthy(local)) and al_equal(hn, "not") and al_num_eq(n, 1)):
+    if al_truthy(xar_t18_predicate_p(expr)):
+        return xar_t18_expr(expr, env, stbl, "go")
+    elif ((not al_truthy(local)) and al_equal(hn, "not") and al_num_eq(n, 1)):
         return ("(!" + xar_go_wrap_recv(xar_go_render_cond(head(args), env, stbl)) + ")")
     elif ((not al_truthy(local)) and al_truthy(xar_str_eq2(hn, "and", "or")) and (n >= 2)):
         return xar_fmt_bin_chain(
@@ -1898,7 +1900,9 @@ def xar_go_render_builtin_expr(expr, env, stbl):
 
 # Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 def xar_go_render_expr(expr, env, stbl):
-    if (expr is None):
+    if al_truthy(xar_t18_marker_p(expr)):
+        return xar_t18_expr(expr, env, stbl, "go")
+    elif (expr is None):
         return "nil"
     elif (al_eq(expr, True) and (xar_env_rmap(env).get("t") is None)):
         return "true"

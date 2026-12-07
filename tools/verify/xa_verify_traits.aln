@@ -2539,9 +2539,10 @@
 ;; Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 (def xan-prepare-forms (raw-forms0)
   (let ((struct-forms (xan-norm-struct-forms raw-forms0 nil)))
-    (xan-let-ok ((nforms (if (xan-mnorm-needed-p struct-forms nil)
-                          (xan-mnorm-eval struct-forms nil)
-                          (cons t struct-forms)))
+    (xan-let-ok ((t18f (xan-t18a-desugar struct-forms))
+                 (nforms (if (xan-mnorm-needed-p t18f nil)
+                          (xan-mnorm-eval t18f nil)
+                          (cons t t18f)))
                (flat (xan-flatten-modules nforms))
                (threaded (xan-expand-thread-forms flat))
                (t15f (xan-t15-desugar threaded))
@@ -2585,4 +2586,4 @@
 ;; Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification.
 (def xan-verify-source ((src str)) -> xan-ResPair
   (xan-let-ok ((forms (xan-parse-lisp src)))
-    (xan-verify-forms forms)))
+    (xan-verify-forms (xan-t18c-erase-forms forms nil))))

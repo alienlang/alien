@@ -761,6 +761,10 @@ def xaf_bind_pat_vars(pat_nd, bound):
             hn = xaf_sym_low(xaf_item_node(head(items)))
             if al_equal(hn, "quote"):
                 return bound
+            elif (al_equal(hn, ":") and pairp(tail(items))):
+                return xaf_bind_pat_vars(xaf_item_node(head(tail(items))), bound)
+            elif al_equal(hn, "record"):
+                return xaf_t18_bind_rec_pat_vars(tail(items), bound)
             else:
                 return xaf_bind_pat_vars_items(tail(items), bound)
     else:
@@ -3352,11 +3356,14 @@ def xaf_bind_pat_specials_loop(pat_nd, bound: dict[Any, Any], names: XafStrlist)
         name = head(names)
         return xaf_bind_pat_specials_loop(pat_nd, (map_put(bound, name, True) if al_truthy(xaf_mentions_sym(pat_nd, name)) else bound), tail(names))
 
-# Keep formatter-introduced special forms from capturing pattern variables.
+# Keep formatter-introduced special forms from capturing pattern variables (including record puns).
 def xaf_bind_pat_specials(pat_nd, bound):
-    return xaf_bind_pat_specials_loop(pat_nd, bound, ["t", "cond", "and", "or", "->>", "let*"])
+    return xaf_t18_bind_pat_pun_specials(
+        pat_nd,
+        xaf_bind_pat_specials_loop(pat_nd, bound, ["t", "cond", "and", "or", "->>", "let*"])
+    )
 
-# Transform `match`/`recv-match` clause guards and bodies with pattern variables added to the bound map.
+# Transform `match`/`recv-match` clause patterns (record/type/defaults), guards, and bodies with pattern variables bound.
 def xaf_xform_match_cls(cls, bound, flags, acc, any_chg):
     if (cls is None):
         return (any_chg, reverse(acc))
@@ -3364,21 +3371,24 @@ def xaf_xform_match_cls(cls, bound, flags, acc, any_chg):
         ci = head(cls)
         cnd = xaf_item_node(ci)
         if (al_eq(al_at(cnd, 0), sym("list")) and pairp(al_at(cnd, 1)) and pairp(tail(al_at(cnd, 1)))):
-            pat_nd = xaf_item_node(head(al_at(cnd, 1)))
+            pat_it = head(al_at(cnd, 1))
+            pat_nd = xaf_item_node(pat_it)
             b1 = xaf_bind_pat_specials(pat_nd, bound)
             b2 = (xaf_bind_pat_vars(pat_nd, b1) if al_truthy(al_at(flags, 4)) else b1)
             rest = tail(al_at(cnd, 1))
+            pchg, pat_nd2 = xaf_t18_xform_pat(pat_nd, bound, flags)
+            pat_it2 = (xaf_item_with_node(pat_it, pat_nd2) if al_truthy(pchg) else pat_it)
             if (al_equal(xaf_sym_low(xaf_item_node(head(rest))), ":when") and
                 pairp(tail(rest)) and
                 pairp(tail(tail(rest)))):
                 chg1, g2 = xaf_xform_node(xaf_item_node(head(tail(rest))), b2, flags)
                 chg2, bd2 = xaf_xform_items(tail(tail(rest)), b2, flags)
-                chg = (chg1 if al_truthy(chg1) else chg2)
+                chg = (pchg if al_truthy(pchg) else (chg1 if al_truthy(chg1) else chg2))
                 ci2 = (
                     xaf_item_with_node(
                         ci,
                         xaf_mk_list_node(
-                            cons(head(al_at(cnd, 1)), cons(head(rest), cons(xaf_item_with_node(head(tail(rest)), g2), bd2))),
+                            cons(pat_it2, cons(head(rest), cons(xaf_item_with_node(head(tail(rest)), g2), bd2))),
                             al_at(cnd, 2)
                         )
                     )
@@ -3387,9 +3397,10 @@ def xaf_xform_match_cls(cls, bound, flags, acc, any_chg):
                 )
                 return xaf_xform_match_cls(tail(cls), bound, flags, cons(ci2, acc), (any_chg if al_truthy(any_chg) else chg))
             else:
-                chg, bd2 = xaf_xform_items(rest, b2, flags)
+                chg0, bd2 = xaf_xform_items(rest, b2, flags)
+                chg = (pchg if al_truthy(pchg) else chg0)
                 ci2 = (
-                    xaf_item_with_node(ci, xaf_mk_list_node(cons(head(al_at(cnd, 1)), bd2), al_at(cnd, 2)))
+                    xaf_item_with_node(ci, xaf_mk_list_node(cons(pat_it2, bd2), al_at(cnd, 2)))
                     if al_truthy(chg)
                     else ci
                 )
@@ -3906,8 +3917,15 @@ def xaf_xform_node_inner(nd, bound, flags):
                     elif al_equal(__xar_case_k, 105):
                         if al_equal(hn, "if"):
                             return xaf_xform_if_form(nd, bound, flags)
+                        elif (al_equal(hn, "if-some") or al_equal(hn, "if-match")):
+                            return xaf_t18_xform_form(nd, hn, items, bound, flags)
                         elif (al_equal(hn, "impl") and (bound.get(hn) is None) and (xaf_list_len(items) >= 2)):
                             return xaf_xform_trait_impl_form(nd, hn, items, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 119):
+                        if (al_equal(hn, "when-some") or al_equal(hn, "when-match")):
+                            return xaf_t18_xform_form(nd, hn, items, bound, flags)
                         else:
                             return xaf_xform_call_default(nd, items, bound, flags)
                     elif al_equal(__xar_case_k, 116):

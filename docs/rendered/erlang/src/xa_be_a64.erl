@@ -1152,6 +1152,29 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-rbit' -> xa_be_a64_dproc2_word(1851807744, A1, A2, 0);
         'v-zip1-d' -> xa_be_a64_dproc2_word(1321220096, A1, A2, A3);
         'v-ins-s' -> xa_be_a64_v_copy_word(1308630016, 32, A1, A2, A3);
+        'v-sha512h' -> xa_be_a64_dproc2_word(3462430720, A1, A2, A3);
+        'v-sha512h2' -> xa_be_a64_dproc2_word(3462431744, A1, A2, A3);
+        'v-sha512su1' -> xa_be_a64_dproc2_word(3462432768, A1, A2, A3);
+        'v-sha512su0' -> xa_be_a64_dproc2_word(3468722176, A1, A2, 0);
+        'v-rev64' -> xa_be_a64_dproc2_word(1310722048, A1, A2, 0);
+        'v-rev32-h' -> xa_be_a64_dproc2_word(1851787264, A1, A2, 0);
+        'v-shl-s4' -> xa_be_a64_dproc2_word(
+            (1325421568 bor al_wrap(((32 + xa_be_a64_chk_u(A3, 31, "shl imm")) bsl 16))),
+            A1,
+            A2,
+            0
+        );
+        'v-sri-s4' -> xa_be_a64_dproc2_word(
+            (1862288384 bor al_wrap(((64 - xa_be_a64_chk_u(A3, 32, "sri imm")) bsl 16))),
+            A1,
+            A2,
+            0
+        );
+        'v-zip1-s4' -> xa_be_a64_dproc2_word(1317025792, A1, A2, A3);
+        'v-zip2-s4' -> xa_be_a64_dproc2_word(1317042176, A1, A2, A3);
+        'v-zip2-d' -> xa_be_a64_dproc2_word(1321236480, A1, A2, A3);
+        adcs -> xa_be_a64_dproc2_word(3120562176, A1, A2, A3);
+        adc -> xa_be_a64_dproc2_word(2583691264, A1, A2, A3);
         _ -> error(("Unknown AArch64 opcode: " ++ al_str(Op)))
     end.
 

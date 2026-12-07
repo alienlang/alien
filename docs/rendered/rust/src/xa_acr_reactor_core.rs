@@ -233,7 +233,8 @@ fn xa_acr_reactor_core_shard_routines() -> Val {
                 vec![sym("fd"), sym("i64")],
                 vec![sym("hp"), sym("i64")],
                 vec![sym("cell"), sym("i64")],
-                vec![sym("want"), sym("i64")]
+                vec![sym("want"), sym("i64")],
+                vec![sym("local_p"), sym("i64")]
             ],
             sym("->"),
             vec![sym("i64")],
@@ -451,7 +452,12 @@ fn xa_acr_reactor_core_shard_routines() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("or"), vec![sym("=="), sym("want"), 0], vec![sym("<="), sym("nws"), 1]],
+                                vec![
+                                    sym("or"),
+                                    vec![sym("=="), sym("want"), 0],
+                                    vec![sym("<="), sym("nws"), 1],
+                                    vec![sym("!="), sym("local_p"), 0]
+                                ],
                                 vec![
                                     sym("progn"),
                                     vec![
@@ -663,7 +669,7 @@ fn xa_acr_reactor_core_heap_routines() -> Val {
                                 sym("i64"),
                                 vec![
                                     sym("if"),
-                                    vec![sym(">"), sym("nws"), 1],
+                                    vec![sym("and"), vec![sym(">"), sym("nws"), 1], vec![sym("!="), sym("persist"), 2]],
                                     vec![
                                         sym("+"),
                                         vec![
@@ -838,7 +844,7 @@ fn xa_acr_reactor_core_heap_routines() -> Val {
                                                         vec![
                                                             sym("rh"),
                                                             sym("i64"),
-                                                            vec![sym("call"), "rt_acr_reactor_rehome", sym("sp"), sym("fd"), sym("hp"), sym("cell"), 0]
+                                                            vec![sym("call"), "rt_acr_reactor_rehome", sym("sp"), sym("fd"), sym("hp"), sym("cell"), 0, 0]
                                                         ]
                                                     ],
                                                     vec![
@@ -896,7 +902,8 @@ fn xa_acr_reactor_core_heap_routines() -> Val {
                                                         sym("fd"),
                                                         sym("hp"),
                                                         sym("cell"),
-                                                        sym("want")
+                                                        sym("want"),
+                                                        vec![sym("if"), vec![sym("=="), sym("persist"), 2], 1, 0]
                                                     ]
                                                 ]
                                             ],
