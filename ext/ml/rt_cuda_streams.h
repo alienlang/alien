@@ -382,7 +382,7 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
     bool has_nccl = false;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         const RtDistGroup *pg = &g_dist_groups[i];
-        if (!pg->active) continue;
+        if (!pg->active || rt_dist_group_foreign(i)) continue; /* another in-process context's group */
         if (pg->nccl_comm_stream) has_pg_comm = true;
         if (!pg->is_nccl || !pg->nccl_comm) continue;
         has_nccl = true;
@@ -401,7 +401,7 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
             }
         }
         for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-            if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream) {
+            if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream && !rt_dist_group_foreign(i)) {
                 if (!rt_streams_sync_handle(st, g_dist_groups[i].nccl_comm_stream, NULL, NULL, 0)) return false;
             }
         }
@@ -434,7 +434,7 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
                 }
             }
             for (int i = 0; all_done && i < RT_MAX_DIST_GROUPS; ++i) {
-                if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream) {
+                if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream && !rt_dist_group_foreign(i)) {
                     CUresult pq = g_nccl_p2p.cuStreamQuery(g_dist_groups[i].nccl_comm_stream);
                     if (pq != CUDA_SUCCESS && pq != RT_CUDA_ERROR_NOT_READY) { st->poisoned = true; return false; }
                     if (pq != CUDA_SUCCESS) all_done = false;
@@ -448,7 +448,8 @@ static bool rt_streams_wait_comm(RtState *st, bool teardown) {
         if (!teardown) return false;
         if (phase == 0) {
             for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-                if (g_dist_groups[i].active && g_dist_groups[i].is_nccl) rt_nccl_abort_comm(&g_dist_groups[i]);
+                if (g_dist_groups[i].active && g_dist_groups[i].is_nccl && !rt_dist_group_foreign(i))
+                    rt_nccl_abort_comm(&g_dist_groups[i]);
             }
         }
     }
@@ -594,7 +595,7 @@ static void rt_streams_release_dev(RtState *st, CUdeviceptr p) {
     if (!busy && g_nccl_comm_stream_active > 0) {
         rt_nccl_p2p_resolve(st);
         for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-            if (!g_dist_groups[i].active || !g_dist_groups[i].nccl_comm_stream) continue;
+            if (!g_dist_groups[i].active || !g_dist_groups[i].nccl_comm_stream || rt_dist_group_foreign(i)) continue;
             CUresult q = g_nccl_p2p.cuStreamQuery
                 ? g_nccl_p2p.cuStreamQuery(g_dist_groups[i].nccl_comm_stream)
                 : st->cu.cuStreamSynchronize(g_dist_groups[i].nccl_comm_stream);
@@ -1673,7 +1674,9 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             snprintf(errbuf, errsz, "cannot switch stream during CUDA Graph capture");
             return -1;
         }
-        RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
+        /* The bare pool: re-selecting the default stream runs nothing off it, and the non-default
+         * branch below joins the default stream and marks user streams live itself. */
+        RtCudaStreamsState *ss = rt_streams_pool(st, errcode, errbuf, errsz);
         if (!ss) return -1;
         CUstream target = NULL;
         if (!rt_streams_resolve(st, ss, sid, &target, errcode, errbuf, errsz)) return -1;
@@ -1705,7 +1708,9 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             snprintf(errbuf, errsz, "STREAM_GET takes no args");
             return -1;
         }
-        RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
+        /* A read-only query runs no client work, so it must not mark user streams live (that would
+         * permanently turn every later PLAN_RUN ASYNC into a joined run): the bare pool suffices. */
+        RtCudaStreamsState *ss = rt_streams_pool(st, errcode, errbuf, errsz);
         if (!ss) return -1;
         snprintf(payload, payload_sz, "%d", ss->active_sid);
         return 1;
@@ -2164,7 +2169,7 @@ static bool rt_streams_comm_idle(RtState *st) {
         }
     }
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream &&
+        if (g_dist_groups[i].active && g_dist_groups[i].nccl_comm_stream && !rt_dist_group_foreign(i) &&
             g_nccl_p2p.cuStreamQuery(g_dist_groups[i].nccl_comm_stream) != CUDA_SUCCESS) {
             return false;
         }
@@ -2182,7 +2187,9 @@ static void rt_dg_streams_ensure(RtState *st) {
 static void rt_dg_abort_mask(RtState *st, uint32_t mask) {
     (void)st;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if ((mask & (1u << i)) && g_dist_groups[i].active) rt_nccl_abort_comm(&g_dist_groups[i]);
+        if ((mask & (1u << i)) && g_dist_groups[i].active && !rt_dist_group_foreign(i)) {
+            rt_nccl_abort_comm(&g_dist_groups[i]);
+        }
     }
 }
 /* This tree has no background drain helper (C4 B3), so report "not started": the caller then runs the synchronous

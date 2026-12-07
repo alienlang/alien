@@ -1518,7 +1518,7 @@ static inline bool rt_fx_lane_check(int scope, bool drained, char *errcode, char
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         if (scope >= 0 && i != scope) continue;
         RtDistGroup *pg = &g_dist_groups[i];
-        if (!pg->active || pg->fx_lane_k == 0 || pg->fx_lane_reported) continue;
+        if (!pg->active || pg->fx_lane_k == 0 || pg->fx_lane_reported || rt_dist_group_foreign(i)) continue;
         uint64_t tag = __atomic_load_n(&g_fx.vd_host[i].tag, __ATOMIC_ACQUIRE);
         if ((uint32_t)(tag >> 32) != pg->fx_lane_gen || (uint32_t)tag == 0) continue;
         const volatile RtFxVerdict *v = &g_fx.vd_host[i];

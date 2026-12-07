@@ -863,7 +863,7 @@ static void rt_os_graph_reset(int gid) {
 static inline int rt_os_ready_groups(void) {
     int n = 0;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_os[i].state == RT_OS_READY && g_os[i].gen == g_dist_close_gen[i] && g_dist_groups[i].active) n++;
+        if (g_os[i].state == RT_OS_READY && g_os[i].gen == g_dist_close_gen[i] && rt_dist_group_live(i)) n++;
     }
     return n;
 }
@@ -919,7 +919,7 @@ static int rt_os_try_dispatch(RtState *st, const char *verb, char **toks, int nt
             snprintf(errbuf, errsz, "DIST_TWOSHOT expects pg bytes|-1");
             return -1;
         }
-        if (id < 0 || id >= RT_MAX_DIST_GROUPS || !g_dist_groups[id].active) {
+        if (!rt_dist_group_live(id)) { /* another in-process context's group reads as inactive */
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "invalid or inactive pg_id %d", id);
             return -1;
@@ -947,7 +947,7 @@ static int rt_os_try_dispatch(RtState *st, const char *verb, char **toks, int nt
         snprintf(errbuf, errsz, "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p]");
         return -1;
     }
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || !g_dist_groups[pg_id].active) {
+    if (!rt_dist_group_live(pg_id)) { /* another in-process context's group reads as inactive */
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
         return -1;

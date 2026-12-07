@@ -298,6 +298,7 @@ static bool rt_p2p_ar_free_group(RtState *st, RtDistGroup *pg, bool do_barrier, 
                                  char *errcode, char *errbuf, size_t errsz);
 static bool rt_p2p_ar_check_poison(RtState *st, char *errcode, char *errbuf, size_t errsz);
 static void rt_p2p_ar_clear_ctrl(int pg_id);
+static bool rt_dist_group_foreign(int i);
 static void rt_p2p_ar_on_stream_free(CUstream stream);
 static void rt_p2p_ar_on_stream_sync(CUstream stream);
 static bool rt_p2p_ar_order_before_graph(RtState *st, CUstream stream, char *errcode, char *errbuf, size_t errsz);
@@ -1009,7 +1010,12 @@ static void rt_dist_cleanup_owner(RtState *st) {
         if (g_dist_groups[i].active && g_dist_groups[i].owner == (const void *)st) {
             char ec[64] = {0}, eb[256] = {0};
             (void)rt_p2p_ar_free_group(st, &g_dist_groups[i], true, 2000, ec, eb, sizeof(eb));
+            /* Same teardown as rt_dist_cleanup_all: drain the comm stream and release its wire buffers and events. */
+            rt_nccl_comm_free_group(st, &g_dist_groups[i]);
             rt_dist_close_group(&g_dist_groups[i]);
+            /* Like rt_dist_destroy: a latched P2P watchdog / stale-replay flag must not fail a surviving context
+             * once the slot reads inactive (the control block itself outlives the group until cleanup_all). */
+            rt_p2p_ar_clear_ctrl(i);
         }
     }
 }
@@ -1018,6 +1024,12 @@ static void rt_dist_cleanup_owner(RtState *st) {
 static bool rt_dist_group_live(int pg_id) {
     return pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS && g_dist_groups[pg_id].active &&
            g_dist_groups[pg_id].owner == g_rt_reg_owner;
+}
+
+/* True when slot i holds an active group another in-process context owns: process-wide scans (abort epochs,
+ * P2P ordering and poison checks) must skip it, so no context can tear down, order on or fail on it. */
+static bool rt_dist_group_foreign(int i) {
+    return i >= 0 && i < RT_MAX_DIST_GROUPS && g_dist_groups[i].active && g_dist_groups[i].owner != g_rt_reg_owner;
 }
 
 static RtDistGroup *rt_dist_get_group(int pg_id, char *errcode, char *errbuf, size_t errsz) {
