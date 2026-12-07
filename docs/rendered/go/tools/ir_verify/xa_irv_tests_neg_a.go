@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 25 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 26 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7438,6 +7438,245 @@ func xavAirNegGroup46() []any {
 					80,
 					true,
 					[]any{[]any{0, "xfn_lam_8713"}, []any{2, 0, 10, 36}, []any{21}},
+				},
+			},
+		}),
+	}
+}
+
+// Negative MIR tests 986..997 (R85 / R85b / R85c / R85d): cross-unit exported entries (`xfn:*`), XAO top-level entries
+// (`xfn_xa_top_*`), and bare whole-program top-level functions (`xfn_*` outside `xfn_lam_*`) may never read r10 on
+// entry even when grounded locally; mid-function `xfn_*`/`xfn:*` label definitions are forbidden; Tier A `lea-rip`
+// refuses undefined non-exported code labels; and every `<pfx>xclo_lam_*` static closure record is unit-private.
+// local
+func xavAirNegGroup47() []any {
+	return []any{
+		alCons("air-mir-neg-r85-ext-xfn-colon-reader", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn:r85g1",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn:r85g1"},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lr85x"},
+						[]any{1, 10, 7},
+						[]any{7, "xfn:r85e1"},
+						[]any{0, ".Lr85x"},
+						[]any{21},
+					},
+				},
+				[]any{"xfn:r85e1", 0, 80, true, []any{[]any{0, "xfn:r85e1"}, []any{2, 0, 10, 36}, []any{21}}},
+			},
+		}),
+		alCons("air-mir-neg-r85-ext-xfn-colon-fwd", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn:r85g2",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn:r85g2"},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lr85x"},
+						[]any{1, 10, 7},
+						[]any{7, "xfn:r85e2"},
+						[]any{0, ".Lr85x"},
+						[]any{21},
+					},
+				},
+				[]any{"xfn:r85e2", 0, 80, true, []any{[]any{0, "xfn:r85e2"}, []any{7, "xfn_lam_8502"}}},
+				[]any{
+					"xfn_lam_8502",
+					0,
+					80,
+					true,
+					[]any{[]any{0, "xfn_lam_8502"}, []any{2, 0, 10, 36}, []any{21}},
+				},
+			},
+		}),
+		xavAmirNeg(
+			"air-mir-neg-r85b-lrip-bare-xfn",
+			"xfn_r85b1",
+			0,
+			true,
+			[]any{0, "xfn_r85b1"},
+			[]any{4, 10, 42},
+			[]any{15, 11, "xfn_evil"},
+			[]any{60, 11},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r85b-lrip-lam",
+			"xfn_r85b2",
+			0,
+			true,
+			[]any{0, "xfn_r85b2"},
+			[]any{4, 10, 42},
+			[]any{15, 11, "xfn_lam_77"},
+			[]any{60, 11},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r85b-lrip-pfxlam",
+			"xfn_r85b3",
+			0,
+			true,
+			[]any{0, "xfn_r85b3"},
+			[]any{4, 10, 42},
+			[]any{15, 11, "o5a1_xfn_lam_77"},
+			[]any{60, 11},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r85b-lrip-dash-pfx",
+			"xfn_r85b4",
+			0,
+			true,
+			[]any{0, "xfn_r85b4"},
+			[]any{4, 10, 42},
+			[]any{15, 11, "o-5_xfn:evil"},
+			[]any{60, 11},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r85b-sclo-pfxlam-noncanon",
+			"xfn_r85b5",
+			0,
+			true,
+			[]any{0, "xfn_r85b5"},
+			[]any{15, 0, "o5a1_xclo_lam_foo"},
+			[]any{11, 0, 4},
+			[]any{21},
+		),
+		alCons("air-mir-neg-r85c-mid-xfn-colon-lbl", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn:r85cg",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn:r85cg"},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lr85x"},
+						[]any{1, 10, 7},
+						[]any{0, "xfn:mid"},
+						[]any{2, 0, 10, 36},
+						[]any{0, ".Lr85x"},
+						[]any{21},
+					},
+				},
+			},
+		}),
+		xavAmirNeg(
+			"air-mir-neg-r85c-mid-xfn-pfx-lbl",
+			"xfn_r85c2",
+			0,
+			true,
+			[]any{0, "xfn_r85c2"},
+			[]any{0, "o5a1_xfn_mid"},
+			[]any{21},
+		),
+		alCons("air-mir-neg-r85c-xaotop-reader", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_r85c3",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_r85c3"},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lr85x"},
+						[]any{1, 10, 7},
+						[]any{7, "xfn_xa_top_o9c3_"},
+						[]any{0, ".Lr85x"},
+						[]any{21},
+					},
+				},
+				[]any{
+					"xfn_xa_top_o9c3_",
+					0,
+					80,
+					true,
+					[]any{[]any{0, "xfn_xa_top_o9c3_"}, []any{2, 0, 10, 36}, []any{21}},
+				},
+			},
+		}),
+		alCons("air-mir-neg-r85d-wp-top-reader", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_r85d1",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_r85d1"},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lr85x"},
+						[]any{1, 10, 7},
+						[]any{7, "xfn_r85d1e"},
+						[]any{0, ".Lr85x"},
+						[]any{21},
+					},
+				},
+				[]any{"xfn_r85d1e", 0, 80, true, []any{[]any{0, "xfn_r85d1e"}, []any{2, 0, 10, 36}, []any{21}}},
+			},
+		}),
+		alCons("air-mir-neg-r85d-wp-top-fwd", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_r85d2",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_r85d2"},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lr85x"},
+						[]any{1, 10, 7},
+						[]any{7, "xfn_r85d2e"},
+						[]any{0, ".Lr85x"},
+						[]any{21},
+					},
+				},
+				[]any{"xfn_r85d2e", 0, 80, true, []any{[]any{0, "xfn_r85d2e"}, []any{7, "xfn_lam_85d2"}}},
+				[]any{
+					"xfn_lam_85d2",
+					0,
+					80,
+					true,
+					[]any{[]any{0, "xfn_lam_85d2"}, []any{2, 0, 10, 36}, []any{21}},
 				},
 			},
 		}),

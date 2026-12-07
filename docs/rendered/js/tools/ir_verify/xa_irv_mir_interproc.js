@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 84 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1097,13 +1097,101 @@ function xavAmirR10Readers(fents, masks, acc) {
 
 /**
  * True when `lbl` names the program's synthetic top-level entry, which the runtime start code calls by name
- * (`xfn___air_top_init*`, or the XAO `xa_top_*` init of an object module).
+ * (`xfn___air_top_init*`, or the XAO `xa_top_*` / `xfn_xa_top_*` init of an object module).
  */
 /** @returns {boolean} */
 function xavAmirTopEntryLblP(lbl) {
   return (
     stringp(lbl)
-      ? ((stringFind(lbl, "__air_top_init", 0n) >= 0n) ? true : stringEqAt(lbl, 0n, "xa_top_"))
+      ? (
+        (stringFind(lbl, "__air_top_init", 0n) >= 0n)
+          ? true
+          : al_or(stringEqAt(lbl, 0n, "xa_top_"), () => stringEqAt(lbl, 0n, "xfn_xa_top_"))
+      )
+      : null
+  );
+}
+
+/**
+ * True when `lbl` names an externally callable entry (`xfn:*` bare or object-prefixed, non-lambda `<objpfx>xfn_*`,
+ * or C-ABI `alien_*`) whose entry or 0-capture static closure record another unit or C caller may invoke without a
+ * verified closure environment (matching the cross-unit complement of xav-sclo-same-unit-p).
+ */
+/** @returns {boolean} */
+function xavEnvExtEntryP(lbl) {
+  return (
+    stringp(lbl)
+      ? al_or(
+        xavAmirUserNsP(lbl, "xfn:"),
+        () => al_or(
+          xavStrStartsWithP(lbl, "alien_"),
+          () => (
+            (xavAmirObjpfxLen(lbl) > 0n)
+              ? (
+                al_truthy(xavAmirUserNsP(lbl, "xfn_"))
+                  ? al_bool((!(al_truthy(xavAmirUserNsP(lbl, "xfn_lam_")))))
+                  : null
+              )
+              : null
+          )
+        )
+      )
+      : null
+  );
+}
+
+/**
+ * True when another Tier A unit may branch to, call, or take the entry address of undefined code label `lbl`:
+ * an externally callable Alien entry (xav-env-ext-entry-p), never a C-ABI `alien_*` wrapper, `rt_*`, or a
+ * runtime-reserved namespace. Exact caller-side dual of xav-env-ext-entry-p.
+ */
+/** @returns {boolean} */
+function xavEnvExtCallP(lbl) {
+  return (
+    stringp(lbl)
+      ? (
+        (!(al_truthy(xavStrStartsWithP(lbl, "rt_"))))
+          ? (
+            (!(al_truthy(xavStrStartsWithP(lbl, "alien_"))))
+              ? ((!al_truthy(xavAmirRtReservedLblP(lbl))) ? xavEnvExtEntryP(lbl) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when `lbl` may be defined as a function entry in an AArch64 MIR dump: user code namespaces (`xfn_*` / `xfn:*`,
+ * bare or behind an XAO object prefix), or (only for Tier B `a64-alien-s` Layer-0 leaf modules, `s-mode-p`) non-data,
+ * non-local identifiers; never `rt_*`, runtime-reserved namespaces, or C/M4b trampolines (`main`, `alien_*`).
+ */
+/** @param {boolean} sModeP @returns {boolean} */
+function xavA64FnLblOkP(lbl, sModeP) {
+  return (
+    stringp(lbl)
+      ? (
+        (al_len(lbl) > 0n)
+          ? (
+            (!(al_truthy(xavStrStartsWithP(lbl, "rt_"))))
+              ? (
+                (!al_truthy(xavAmirRtReservedLblP(lbl)))
+                  ? (
+                    (!al_truthy(xavAmirRtTrampCodeLblP(lbl)))
+                      ? (
+                        al_truthy(sModeP)
+                          ? (al_bool((!al_truthy(xavA64DataLblP(lbl)))) && al_bool((!al_truthy(xavA64LocalLblP(lbl)))))
+                          : al_or(xavAmirUserNsP(lbl, "xfn_"), () => xavAmirUserNsP(lbl, "xfn:"))
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
       : null
   );
 }
@@ -1203,10 +1291,13 @@ function xavEnvGroundTgts(ts, g, wl) {
 
 /**
  * Environment readers of the reference graph `adjl` (`(fn . targets)` for every function of the dump) with no verified
- * producer: the set of reader names (`readers`) that are the named program entry (xav-amir-top-entry-lbl-p), or that
- * no non-reader outside the dead lambdas reaches, unless dead themselves. O(V + E) apart from the dead-lambda fixpoint.
+ * producer: maps each refused reader name (`readers`) to `t` when it is the named program entry
+ * (xav-amir-top-entry-lbl-p), an externally callable entry (xav-env-ext-entry-p), or ungrounded (no non-reader outside
+ * the dead lambdas reaches it, unless dead itself), and to `'wp-top` when it is a locally grounded bare whole-program
+ * top-level function (`xfn_*` outside `xfn_lam_*`, which the host can enter via its static closure record or C/lib
+ * trampoline). O(V + E) apart from the dead-lambda fixpoint.
  */
-/** @param {readonly unknown[]} adjl @param {XaiStrSet} readers @returns {XaiStrSet} */
+/** @param {readonly unknown[]} adjl @param {XaiStrSet} readers @returns {ReadonlyMap<unknown, unknown>} */
 function xavEnvUngrounded(adjl, readers) {
   const nset = xavListFold(
     ((acc, c) => {
@@ -1262,8 +1353,14 @@ function xavEnvUngrounded(adjl, readers) {
   return xavListFold(
     ((acc, c) => {
       const fn = head(c);
-      if ((readers.has(fn) && (al_truthy(xavAmirTopEntryLblP(fn)) || ((!g.has(fn)) && (!dead.has(fn)))))) {
+      if ((!readers.has(fn))) {
+        return acc;
+      } else if ((al_truthy(xavAmirTopEntryLblP(fn)) ||
+        al_truthy(xavEnvExtEntryP(fn)) ||
+        ((!g.has(fn)) && (!dead.has(fn))))) {
         return mapPut(acc, fn, true);
+      } else if ((al_truthy(xavAmirUserNsP(fn, "xfn_")) && (!(al_truthy(xavAmirUserNsP(fn, "xfn_lam_")))))) {
+        return mapPut(acc, fn, sym("wp-top"));
       } else {
         return acc;
       }
@@ -1354,9 +1451,10 @@ function xavScloFirstIn(ls, m) {
 }
 
 /**
- * True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
- * private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
- * records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+ * True when static closure record `lbl` must hold a function of the dump itself: any lambda record (`<pfx>xclo_lam_*`,
+ * since the entire lambda namespace is private to its unit and never externally callable) or an unprefixed `xclo_*`
+ * record. Exact complement of xav-env-ext-entry-p on user static closure records: only non-lambda `<pfx>xclo_*` or
+ * exported `xclo:` records may name code outside the dump in Tier A.
  */
 // local
 /** @param {string} lbl @returns {boolean} */
@@ -1364,7 +1462,7 @@ function xavScloSameUnitP(lbl) {
   const p = xavAmirObjpfxLen(lbl);
   return (
     al_truthy(stringEqAt(lbl, p, "xclo_"))
-      ? (al_bool((p === 0n)) || al_bool((xavScloLamIdx(lbl, al_wrap((p + 5n)), al_len(lbl)) >= 0n)))
+      ? ((p === 0n) ? true : stringEqAt(lbl, p, "xclo_lam_"))
       : null
   );
 }
@@ -1373,7 +1471,7 @@ function xavScloSameUnitP(lbl) {
  * Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
  * closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
  * is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
- * is that unit's to check (its functions never read the environment unless a verified caller passes one).
+ * names an externally callable entry (xav-env-ext-entry-p), which that unit forbids from reading the environment.
  */
 /** @param {XaiStrSet} readers @param {string} env @param {boolean} strictP @returns {(string | null)} */
 function xavScloErr(lbl, fns, readers, env, strictP) {

@@ -2631,6 +2631,10 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
             return (vok, vmsg, vn)
         elif stringp(root_v):
             return (None, (fn_name + root_v), vn)
+        elif al_truthy(xav_env_ext_entry_p(fn_name)):
+            return (None, (fn_name + ": externally callable entry reads r10 as its closure environment on entry;" + " another unit can enter it without a verified environment"), vn)
+        elif al_eq(root_v, sym("wp-top")):
+            return (None, (fn_name + ": top-level function reads r10 as its closure environment on entry;" + " the host enters it through its static closure record"), vn)
         else:
             return (None, (fn_name + ": root entrypoint reads r10 as its closure environment on entry, but no verified" + " caller in this dump passes it one (no function that does not read r10 itself reaches it" + " through direct transfers or entry addresses)"), vn)
 
