@@ -1969,6 +1969,30 @@
       nil "M11_SERVE_RUNTIME_PASSED" (list 'o1))
     (run-modes repo-dir alien "m11_llama3_8b_serve_test" "tests/ml/m11_llama3_8b_serve_test.aln"
       nil "M11_ALL_TESTS_PASSED" (list 'o1))))
+;; Builds and runs a Wave 5+6 m11 GPU suite ELF with --require-gpu.
+(def- run-m11-elf-gpu (repo-dir alien tmp-dir bin-name src label marker env tally) (!io !fs !exec !try)
+  (let* ((bin-path (sh/path-join tmp-dir bin-name))
+         (comp (sh/exec-in-dir repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" src "--out-elf" bin-path) "")))
+    (if (not (fx= (at comp 0) 0))
+      (progn (print (cat "[FAIL] " bin-name " build: exited non-zero (" (str (at comp 0)) ")"))
+             (let ((cout (cat (at comp 1) (at comp 2))))
+               (if (fx> (len cout) 0) (print (s/rstrip-nl cout)) nil))
+             (tally-fail tally))
+      (run-marker-check repo-dir label (list bin-path "--call" "main" "--" "--require-gpu") env marker tally))))
+
+;; Builds and runs the ACR OpenAI HTTP/SSE continuous-batching server test on a live GPU.
+(def- run-m11-openai-server (repo-dir alien tmp-dir env tally) (!io !fs !exec !try)
+  (let* ((bin-path (sh/path-join tmp-dir "m11_openai_server_bin"))
+         (comp (sh/exec-in-dir repo-dir nil
+                 (list alien "--acr" "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_openai_server_test.aln"
+                       "--out-elf" bin-path) "")))
+    (if (not (fx= (at comp 0) 0))
+      (progn (print (cat "[FAIL] m11_openai_server_bin build: exited non-zero (" (str (at comp 0)) ")"))
+             (let ((cout (cat (at comp 1) (at comp 2))))
+               (if (fx> (len cout) 0) (print (s/rstrip-nl cout)) nil))
+             (tally-fail tally))
+      (run-marker-check repo-dir "m11 Pure-Alien OpenAI HTTP/SSE continuous-batching server (--acr, --require-gpu)"
+        (list bin-path "--call" "main" "--" "--require-gpu") env "M11_OPENAI_SERVER_PASSED" tally))))
 
 ;; Runs Wave 5+6 physical GPU suites stacked over core ML & RecSys CUDA gates.
 (def- run-w56-gpu-suites (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
@@ -1983,7 +2007,20 @@
         env "M11_SPARSE24_TESTS_PASSED")
       (run-marker-check repo-dir "cuda alien-quant universal quantizer & Wanda 2:4 suite (m11)"
         (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/m11_alien_quant_test.aln" "--run" "xa-cli-main")
-        env "M11_ALIEN_QUANT_PASSED"))))
+        env "M11_ALIEN_QUANT_PASSED")
+      (run-m11-elf-gpu repo-dir alien tmp-dir "m11_llm_serve_v2_bin" "tests/ml/m11_llm_serve_v2_test.aln"
+        "m11 serving engine v2: tiled prefill GEMM, live multi-LoRA continuous batching (--require-gpu)"
+        "M11_SERVE_V2_PASSED" env)
+      (run-m11-elf-gpu repo-dir alien tmp-dir "m11_structured_decode_bin" "tests/ml/m11_structured_decode_test.aln"
+        "m11 GPU constrained structured decoding (JSON-Schema/Regex/Tool FSM, --require-gpu)"
+        "M11_STRUCTURED_DECODE_PASSED" env)
+      (run-m11-elf-gpu repo-dir alien tmp-dir "m11_gpu_rag_bin" "tests/ml/m11_gpu_rag_test.aln"
+        "m11 Full-Stack GPU RAG & Vector-Search Engine (--require-gpu)"
+        "M11_GPU_RAG_PASSED" env)
+      (run-m11-elf-gpu repo-dir alien tmp-dir "m11_vision_foundation_bin" "tests/ml/m11_vision_foundation_test.aln"
+        "m11 Pure-Alien Vision Foundation (CLIP-ViT-H-14 & DINOv2-reg4 + 1M-ANN)"
+        "M11_VISION_FOUNDATION_PASSED" env)
+      (run-m11-openai-server repo-dir alien tmp-dir env))))
 
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
