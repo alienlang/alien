@@ -968,37 +968,50 @@
         (divsteps (fx+ i 1) (fx+ (ct-sel x delta (fx- 0 delta)) 2) nf (fxshr (fx+ ng (fxand nf c)) 1)
                   (fxshl nu 1) (fxshl nv 1) (fx+ nq (fxand nu c)) (fx+ nr (fxand nv c))))))
 
-  ;; f, g <- (u f + v g) / 2^26, (q f + r g) / 2^26 in place on st[0..10) and st[10..20) (exact divisions).
-  (def- upd-fg ((st !i64-vec) (u i64) (v i64) (q i64) (r i64) (j i64) (cf i64) (cg i64)) -> !i64-vec
-    (if (fx> j 9)
+  ;; Tail of f, g update for limbs k..8 (reading k+1 and storing at k, zero negative index offset).
+  (def- upd-fg-tail ((st !i64-vec) (u i64) (v i64) (q i64) (r i64) (k i64) (cf i64) (cg i64)) -> !i64-vec
+    (if (fx>= k 9)
       (let (((st !i64-vec) (put st 9 cf)))
         (put st 19 cg))
-      (let* ((fj (at st j))
-             (gj (at st (fx+ j 10)))
+      (let* ((fj (at st (fx+ k 1)))
+             (gj (at st (fx+ k 11)))
              (af (fx+ (fx+ (fx* u fj) (fx* v gj)) cf))
-             (ag (fx+ (fx+ (fx* q fj) (fx* r gj)) cg)))
-        (if (fx= j 0)
-          (upd-fg st u v q r 1 (fxshr af 26) (fxshr ag 26))
-          (let* (((st !i64-vec) (put st (fx- j 1) (fxand af 67108863)))
-                 ((st !i64-vec) (put st (fx+ j 9) (fxand ag 67108863))))
-            (upd-fg st u v q r (fx+ j 1) (fxshr af 26) (fxshr ag 26)))))))
+             (ag (fx+ (fx+ (fx* q fj) (fx* r gj)) cg))
+             ((st !i64-vec) (put st k (fxand af 67108863)))
+             ((st !i64-vec) (put st (fx+ k 10) (fxand ag 67108863))))
+        (upd-fg-tail st u v q r (fx+ k 1) (fxshr af 26) (fxshr ag 26)))))
 
-  ;; d, e <- (u d + v e + md M) / 2^26, (q d + r e + me M) / 2^26 in place on st[20..30) and st[30..40).
-  (def- upd-de ((st !i64-vec) (m i64-vec) (u i64) (v i64) (q i64) (r i64) (md i64) (me i64) (j i64) (cd i64)
-                (ce i64)) -> !i64-vec
-    (if (fx> j 9)
+  ;; f, g <- (u f + v g) / 2^26, (q f + r g) / 2^26 in place on st[0..10) and st[10..20) (exact divisions).
+  (def- upd-fg ((st !i64-vec) (u i64) (v i64) (q i64) (r i64)) -> !i64-vec
+    (let* ((f0 (at st 0))
+           (g0 (at st 10))
+           (af (fx+ (fx* u f0) (fx* v g0)))
+           (ag (fx+ (fx* q f0) (fx* r g0))))
+      (upd-fg-tail st u v q r 0 (fxshr af 26) (fxshr ag 26))))
+
+  ;; Tail of d, e update for limbs k..8 (reading k+1 and storing at k, zero negative index offset).
+  (def- upd-de-tail ((st !i64-vec) (m i64-vec) (u i64) (v i64) (q i64) (r i64) (md i64) (me i64) (k i64) (cd i64)
+                     (ce i64)) -> !i64-vec
+    (if (fx>= k 9)
       (let (((st !i64-vec) (put st 29 cd)))
         (put st 39 ce))
-      (let* ((dj (at st (fx+ j 20)))
-             (ej (at st (fx+ j 30)))
-             (mj (at m j))
+      (let* ((dj (at st (fx+ k 21)))
+             (ej (at st (fx+ k 31)))
+             (mj (at m (fx+ k 1)))
              (ad (fx+ (fx+ (fx* u dj) (fx* v ej)) (fx+ (fx* md mj) cd)))
-             (ae (fx+ (fx+ (fx* q dj) (fx* r ej)) (fx+ (fx* me mj) ce))))
-        (if (fx= j 0)
-          (upd-de st m u v q r md me 1 (fxshr ad 26) (fxshr ae 26))
-          (let* (((st !i64-vec) (put st (fx+ j 19) (fxand ad 67108863)))
-                 ((st !i64-vec) (put st (fx+ j 29) (fxand ae 67108863))))
-            (upd-de st m u v q r md me (fx+ j 1) (fxshr ad 26) (fxshr ae 26)))))))
+             (ae (fx+ (fx+ (fx* q dj) (fx* r ej)) (fx+ (fx* me mj) ce)))
+             ((st !i64-vec) (put st (fx+ k 20) (fxand ad 67108863)))
+             ((st !i64-vec) (put st (fx+ k 30) (fxand ae 67108863))))
+        (upd-de-tail st m u v q r md me (fx+ k 1) (fxshr ad 26) (fxshr ae 26)))))
+
+  ;; d, e <- (u d + v e + md M) / 2^26, (q d + r e + me M) / 2^26 in place on st[20..30) and st[30..40).
+  (def- upd-de ((st !i64-vec) (m i64-vec) (u i64) (v i64) (q i64) (r i64) (md i64) (me i64)) -> !i64-vec
+    (let* ((d0 (at st 20))
+           (e0 (at st 30))
+           (m0 (at m 0))
+           (ad (fx+ (fx+ (fx* u d0) (fx* v e0)) (fx* md m0)))
+           (ae (fx+ (fx+ (fx* q d0) (fx* r e0)) (fx* me m0))))
+      (upd-de-tail st m u v q r md me 0 (fxshr ad 26) (fxshr ae 26))))
 
   ;; Remaining safegcd batches k..22: divsteps on the low limbs, then the f, g and d, e updates, where md, me add
   ;; M for negative d, e and cancel the low limb (minv = M^-1 mod 2^26).
@@ -1016,8 +1029,8 @@
                (ce (fxand (fx+ (fx* q d0) (fx* r e0)) 67108863))
                (md (fx- md0 (fxand (fx+ (fx* minv cd) md0) 67108863)))
                (me (fx- me0 (fxand (fx+ (fx* minv ce) me0) 67108863)))
-               ((st !i64-vec) (upd-fg st u v q r 0 0 0))
-               ((st !i64-vec) (upd-de st m u v q r md me 0 0 0)))
+               ((st !i64-vec) (upd-fg st u v q r))
+               ((st !i64-vec) (upd-de st m u v q r md me)))
           (inv-batch st m minv (fx+ k 1) nd)))))
 
   ;; d <- d + (M & mask) (sel = 0) or d <- mask ? -d : d (sel = 1) on st[20..30), carry-normalized in place.
