@@ -1902,4 +1902,8 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
     return 0;
 }
 
+static inline bool rt_streams_is_comm(const RtCudaStreamsState *ss, CUstream s) {
+    return ss && s && s == ss->comm_stream;
+}
+
 #endif /* ALIEN_ML_RT_CUDA_STREAMS_H */

@@ -64,6 +64,11 @@ GENERATORS = {
     "rt_cuda_mxfp4": "nvcc",
     "rt_cuda_nvfp4": "nvcc",
     "rt_cuda_quant_suite": "nvcc",
+    "rt_cuda_serve_ext": "nvrtc",
+    "rt_cuda_qwen3_moe": "nvcc",
+    "rt_cuda_ann": "nvcc",
+    "rt_cuda_grammar": "nvcc",
+    "rt_cuda_vision_vit": "nvcc",
 }
 
 
@@ -173,6 +178,11 @@ def recompilations(path, nvrtc, nvcc):
     elif name == "rt_cuda_sparse24":
         ptx = nvcc_compile(nvcc, source, path.name, "", ["-x", "cu", "-O3", "-std=c++17", "-DRT_CUDA_SP24_DEVICE"])
         yield "RT_SP24_PTX", ptx
+    elif name == "rt_cuda_serve_ext":
+        match = re.search(r"^---- (\w+\.cu) \(CUDA C reference source of (\w+)\) ----\n(.*?)^#endif",
+                          source, re.M | re.S)
+        filename, symbol, device = match.groups()
+        yield symbol, nvrtc_compile(nvrtc, device, filename, nvopts)
     else:
         match = re.search(r"^---- (\w+\.cu) \(CUDA C reference source of (\w+)\) ----\n(.*?)^#endif",
                           source, re.M | re.S)

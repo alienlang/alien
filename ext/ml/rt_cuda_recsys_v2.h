@@ -1086,6 +1086,32 @@ static const char RT_CUDA_RECSYS_V2_PTX[] =
     "  cvt.u64.s32 %rd4, %r7; shl.b64 %rd4, %rd4, 1; add.u64 %rd5, %rd1, %rd4; st.global.u16 [%rd5], %h0;\n"
     "L_END: ret;\n"
     "}\n"
+    /* 10b. Scaled BF16 2D column-slice copy (64-bit offsets, optional scale) */
+    ".visible .entry alien_v2_copy_2d_slice_scaled_bf16(\n"
+    "  .param .u64 p_src, .param .u64 p_dst,\n"
+    "  .param .s32 p_B, .param .u64 p_ss, .param .u64 p_so,\n"
+    "  .param .u64 p_ds, .param .u64 p_do, .param .s32 p_w, .param .f32 p_scale\n"
+    ") {\n"
+    "  .reg .pred %p<2>; .reg .s32 %r<7>; .reg .u32 %u<2>; .reg .u16 %hu0; .reg .b16 %hb0;\n"
+    "  .reg .u64 %rd<12>; .reg .f32 %f<2>;\n"
+    "  ld.param.u64 %rd0, [p_src]; ld.param.u64 %rd1, [p_dst];\n"
+    "  ld.param.s32 %r0, [p_B]; ld.param.u64 %rd2, [p_ss]; ld.param.u64 %rd3, [p_so];\n"
+    "  ld.param.u64 %rd4, [p_ds]; ld.param.u64 %rd5, [p_do]; ld.param.s32 %r1, [p_w]; ld.param.f32 %f1, [p_scale];\n"
+    "  mov.u32 %r2, %ctaid.y; mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ntid.x; mov.u32 %r5, %tid.x;\n"
+    "  mad.lo.s32 %r6, %r3, %r4, %r5;\n"
+    "  setp.ge.s32 %p0, %r2, %r0; setp.ge.s32 %p1, %r6, %r1; or.pred %p0, %p0, %p1; @%p0 bra L_END;\n"
+    "  cvt.u64.s32 %rd6, %r2; cvt.u64.s32 %rd7, %r6;\n"
+    "  mad.lo.u64 %rd8, %rd6, %rd2, %rd3; add.u64 %rd8, %rd8, %rd7; shl.b64 %rd8, %rd8, 1;\n"
+    "  add.u64 %rd9, %rd0, %rd8; ld.global.u16 %hu0, [%rd9];\n"
+    "  mad.lo.u64 %rd10, %rd6, %rd4, %rd5; add.u64 %rd10, %rd10, %rd7; shl.b64 %rd10, %rd10, 1;\n"
+    "  add.u64 %rd11, %rd1, %rd10;\n"
+    "  setp.eq.f32 %p0, %f1, 0f3f800000; @%p0 bra L_RAW;\n"
+    "  cvt.u32.u16 %u0, %hu0; shl.b32 %u1, %u0, 16; mov.b32 %f0, %u1;\n"
+    "  mul.rn.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %hb0, %f0; st.global.u16 [%rd11], %hb0; bra L_END;\n"
+    "L_RAW:\n"
+    "  st.global.u16 [%rd11], %hu0;\n"
+    "L_END: ret;\n"
+    "}\n"
     /* 11. Unpack NCCL AllGather sharded embeddings [W, B, T_local, D] -> all_f [B, F_total, D] at f_off */
     ".visible .entry alien_v2_unpack_sharded_bf16(\n"
     "  .param .u64 p_gathered, .param .u64 p_all_f,\n"
@@ -1149,6 +1175,7 @@ static bool rt_cuda_ensure_recsys_v2_mod(RtState *st, char *errcode, char *errbu
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_v2_copy_2d_to_3d_bf16,  mod, "alien_v2_copy_2d_to_3d_bf16") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_v2_copy_3d_to_2d_bf16,  mod, "alien_v2_copy_3d_to_2d_bf16") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_v2_copy_2d_slice_bf16,  mod, "alien_v2_copy_2d_slice_bf16") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_v2_copy_2d_slice_scaled_bf16, mod, "alien_v2_copy_2d_slice_scaled_bf16") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_v2_unpack_sharded_bf16, mod, "alien_v2_unpack_sharded_bf16") == CUDA_SUCCESS);
     if (!ok) {
         st->cu.cuModuleUnload(mod);
@@ -1775,27 +1802,30 @@ static int rt_cuda_recsys_v2_try_dispatch(RtState *st, const char *verb, char **
         return 1;
     }
     if (strcmp(verb, "COPY_2D_SLICE_BF16") == 0) {
-        int B = 0, ss = 0, so = 0, ds = 0, doff = 0, w = 0;
-        if (ntoks != 11 || !rt_parse_int(toks[5], &B) || !rt_parse_int(toks[6], &ss) ||
-            !rt_parse_int(toks[7], &so) || !rt_parse_int(toks[8], &ds) ||
-            !rt_parse_int(toks[9], &doff) || !rt_parse_int(toks[10], &w)) {
+        int B = 0, w = 0;
+        int64_t ss = 0, so = 0, ds = 0, doff = 0;
+        float scale = 1.0f;
+        if ((ntoks != 11 && ntoks != 12) || !rt_parse_int(toks[5], &B) || !rt_parse_i64(toks[6], &ss) ||
+            !rt_parse_i64(toks[7], &so) || !rt_parse_i64(toks[8], &ds) ||
+            !rt_parse_i64(toks[9], &doff) || !rt_parse_int(toks[10], &w) ||
+            (ntoks == 12 && (!rt_ext_parse_f32(toks[11], &scale) || !isfinite(scale)))) {
             strcpy(errcode, "ERR_PARSE"); return -1;
         }
         if (!rt_cuda_ensure_recsys_v2_mod(st, errcode, errbuf, errsz)) return -1;
         RtSlot *src = rt_ext_slot(st, toks[3]), *dst = rt_ext_slot(st, toks[4]);
-        /* The kernel indexes b * ss + so + c and b * ds + doff + c in s32. */
-        if (B <= 0 || w <= 0 || ss <= 0 || ds <= 0 || so < 0 || doff < 0 ||
-            (int64_t)so + w > ss || (int64_t)doff + w > ds ||
-            (int64_t)B * ss > INT32_MAX || (int64_t)B * ds > INT32_MAX || (int64_t)B * w > (int64_t)INT32_MAX - 255 ||
-            !rt_rs2_slot(src, DT_BF16, (int64_t)B * ss) || !rt_rs2_slot(dst, DT_BF16, (int64_t)B * ds) || src == dst) {
-            (void)rt_rs2_fail(verb, "need B, w, ss, ds > 0, so + w <= ss, doff + w <= ds, B*ss and B*ds <= 2^31-1 "
-                               "and distinct bf16 CUDA slots of the expected sizes", errcode, errbuf, errsz);
+        int64_t sneed = (B > 0 && ss >= 0) ? (int64_t)(B - 1) * ss + so + w : -1;
+        int64_t dneed = (B > 0 && ds >= 0) ? (int64_t)(B - 1) * ds + doff + w : -1;
+        if (B <= 0 || w <= 0 || ss < 0 || ds < 0 || so < 0 || doff < 0 ||
+            !rt_rs2_slot(src, DT_BF16, sneed) || !rt_rs2_slot(dst, DT_BF16, dneed) ||
+            (ntoks == 11 && src == dst)) {
+            (void)rt_rs2_fail(verb, "bad COPY_2D_SLICE_BF16 args", errcode, errbuf, errsz);
             return -1;
         }
         CUdeviceptr p0 = src->dev_ptr, p1 = dst->dev_ptr;
-        void *params[8] = { &p0, &p1, &B, &ss, &so, &ds, &doff, &w };
-        unsigned int gx = (unsigned int)(((uint64_t)B * (uint64_t)w + 255ULL) / 256ULL);
-        CUresult r = st->cu.cuLaunchKernel(st->cu.fn_v2_copy_2d_slice_bf16, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
+        uint64_t uss = (uint64_t)ss, uso = (uint64_t)so, uds = (uint64_t)ds, udo = (uint64_t)doff;
+        void *params[9] = { &p0, &p1, &B, &uss, &uso, &uds, &udo, &w, &scale };
+        unsigned int gx = (unsigned int)(((uint64_t)w + 255ULL) / 256ULL);
+        CUresult r = st->cu.cuLaunchKernel(st->cu.fn_v2_copy_2d_slice_scaled_bf16, gx, (unsigned int)B, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
         if (r != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "COPY_2D_SLICE_BF16 failed: %d", r); return -1; }
         st->cuda_launches++;
         return 1;
