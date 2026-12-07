@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 104 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1464,6 +1464,127 @@ export function xaBeX64LvFoldLeaMem(r: unknown, base: unknown, disp: unknown, in
       return null;
     }
   } else {
+    return xaBeX64LvFoldLeaIdx(r, base, disp, ins1);
+  }
+}
+
+/**
+ * True when the value a `lea r, ...` leaves in `r` is dead after memory op `o0` (`l0` = live after `o0`): `r` is not
+ * live there, or `o0` is a load or `lea-sib` overwriting `r` after forming its address from it.
+ */
+// local
+function xaBeX64LvLeaDiesP(r: unknown, o0: unknown, l0: unknown): unknown {
+  return (
+    ((l0 & al_wrap((1n << (r & 63n)))) === 0n)
+      ? true
+      : (
+        pairp(o0)
+          ? (() => {
+            switch (head(o0)) {
+              case 2n:
+              case 38n:
+              case 135n:
+              case 143n:
+              case 40n:
+              case 42n:
+              case 44n:
+              case 187n:
+              case 120n:
+              case 148n:
+              {
+                return al_bool((nth(1n, o0) === r));
+              }
+              default:
+              {
+                return null;
+              }
+            }
+          })()
+          : null
+      )
+  );
+}
+
+/** Index scale (1, 4 or 8) of indexed load or store opcode `op`, or 0 for any other opcode. */
+// local
+function xaBeX64LvIdxScale(op: unknown): unknown {
+  switch (op) {
+    case 40n:
+    case 41n:
+    case 187n:
+    case 188n:
+    {
+      return 1n;
+    }
+    case 42n:
+    case 43n:
+    case 120n:
+    {
+      return 4n;
+    }
+    case 44n:
+    case 45n:
+    {
+      return 8n;
+    }
+    default:
+    {
+      return 0n;
+    }
+  }
+}
+
+/**
+ * Fold `(14 r base disp)` into a directly following indexed load, store or `lea-sib` `ins1` that uses `r` only as its
+ * index (the caller proves `r` dead after `ins1`): `[b + (base + disp) * sc + d2]` is `[b + base * sc + (d2 + disp * sc)]`
+ * in wrapping 64-bit address arithmetic. The new index is never rsp, rbp or r11 and the memory base is never rbp, so no
+ * frame-slot access shape changes. Returns the folded instruction or nil.
+ */
+// local
+function xaBeX64LvFoldLeaIdx(r: unknown, base: unknown, disp: unknown, ins1: unknown): unknown {
+  const op1 = head(ins1);
+  const sc = ((op1 === 148n) ? al_wrap((1n << (nth(4n, ins1) & 63n))) : xaBeX64LvIdxScale(op1));
+  if (((sc === 0n) || (base === 4n) || (base === 5n) || (base === 11n) || (!numberp(disp)))) {
+    return null;
+  } else if ((((op1 === 40n) || (op1 === 42n) || (op1 === 44n) || (op1 === 187n) || (op1 === 120n)) &&
+    (nth(3n, ins1) === r) &&
+    (!(nth(2n, ins1) === r)) &&
+    (!(nth(2n, ins1) === 5n)) &&
+    al_truthy(xaBeX64SibRegsOkP(nth(2n, ins1), base)))) {
+    const sum_2 = (xaIdxDisp(ins1) + (disp * sc));
+    if ((!al_truthy(xaBeX64I32Fits(sum_2)))) {
+      return null;
+    } else if ((sum_2 === 0n)) {
+      return [op1, nth(1n, ins1), nth(2n, ins1), base];
+    } else {
+      return [op1, nth(1n, ins1), nth(2n, ins1), base, sum_2];
+    }
+  } else if ((((op1 === 41n) || (op1 === 43n) || (op1 === 45n) || (op1 === 188n)) &&
+    (nth(2n, ins1) === r) &&
+    (!(nth(1n, ins1) === r)) &&
+    (!(nth(3n, ins1) === r)) &&
+    (!(nth(1n, ins1) === 5n)) &&
+    al_truthy(xaBeX64SibRegsOkP(nth(1n, ins1), base)))) {
+    const sum_2 = (xaIdxDisp(ins1) + (disp * sc));
+    if ((!al_truthy(xaBeX64I32Fits(sum_2)))) {
+      return null;
+    } else if ((sum_2 === 0n)) {
+      return [op1, nth(1n, ins1), base, nth(3n, ins1)];
+    } else {
+      return [op1, nth(1n, ins1), base, nth(3n, ins1), sum_2];
+    }
+  } else if (((op1 === 148n) &&
+    (nth(3n, ins1) === r) &&
+    (!(nth(2n, ins1) === r)) &&
+    (!(nth(2n, ins1) === 5n)) &&
+    al_truthy(xaBeX64SibRegsOkP(nth(2n, ins1), base)))) {
+    const sum_2 = (nth(5n, ins1) + (disp * sc));
+    if (al_truthy(xaBeX64I32Fits(sum_2))) {
+      return [148n, nth(1n, ins1), nth(2n, ins1), base, nth(4n, ins1), sum_2];
+    } else {
+      return null;
+    }
+  } else {
     return null;
   }
 }
@@ -2159,6 +2280,183 @@ function xaBeX64LvFinishBlk(nzR: unknown, out: unknown, outLives: unknown): unkn
   }
 }
 
+/** Live-in mask of local jump target `lbl`, or -1 when it is not a block of this function or liveness is unsolved. */
+// local
+function xaBeX64LvTgtIn(lbl: unknown, lblToBid: unknown, liveInM: unknown): unknown {
+  const tbid = (((liveInM === null) || (lblToBid === null)) ? null : (lblToBid.get(lbl) ?? null));
+  if ((tbid === null)) {
+    return -1n;
+  } else {
+    const v = xaBeX64LvGet(liveInM, tbid);
+    if ((v === null)) {
+      return 0n;
+    } else {
+      return v;
+    }
+  }
+}
+
+/**
+ * True when flags consumer `o0` (jcc, setcc or cmovcc) reads only ZF or SF (`e`, `ne`, `s`, `ns`) and RFLAGS is dead
+ * after it on every path (`l0` = live after `o0`; a jcc needs a local target whose live-in lacks RFLAGS). Signed and
+ * unsigned orderings also read OF or CF, which a zero test clears but arithmetic sets, so they never qualify.
+ */
+// local
+function xaBeX64LvZsUseP(o0: unknown, l0: unknown, lblToBid: unknown, liveInM: unknown): unknown {
+  return (
+    ((l0 & 65536n) === 0n)
+      ? (
+        al_truthy((() => {
+          const cc = nth(1n, o0);
+          return (al_equal(cc, "e") || (al_equal(cc, "ne") || (al_equal(cc, "s") || al_equal(cc, "ns"))));
+        })())
+          ? (() => {
+            switch (head(o0)) {
+              case 5n:
+              case 6n:
+              {
+                return al_bool(((xaBeX64LvTgtIn(nth(2n, o0), lblToBid, liveInM) & 65536n) === 0n));
+              }
+              case 76n:
+              case 140n:
+              {
+                return true;
+              }
+              default:
+              {
+                return null;
+              }
+            }
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when `p` leaves ZF and SF exactly as `test r, r` on its 64-bit result in `r` would: add, sub, and, or, xor, neg,
+ * or a shift by a count that is nonzero mod 64 (a zero count leaves RFLAGS untouched). Immediate forms with a zero
+ * operand are excluded because the assembler peepholes may delete them; `imul` leaves ZF and SF undefined.
+ */
+// local
+function xaBeX64LvZsSrcP(p: unknown, r: unknown): unknown {
+  return (
+    pairp(p)
+      ? (() => {
+        switch (head(p)) {
+          case 23n:
+          case 24n:
+          case 25n:
+          case 26n:
+          case 27n:
+          case 61n:
+          {
+            return al_bool((nth(1n, p) === r));
+          }
+          case 11n:
+          case 12n:
+          case 31n:
+          case 32n:
+          case 33n:
+          {
+            return (al_bool((nth(1n, p) === r)) && (numberp(nth(2n, p)) && al_bool((!(al_equal(nth(2n, p), 0n))))));
+          }
+          case 34n:
+          case 35n:
+          case 36n:
+          {
+            return (
+              al_bool((nth(1n, p) === r)) &&
+              (numberp(nth(2n, p)) && al_bool((!((nth(2n, p) & 63n) === 0n))))
+            );
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()
+      : null
+  );
+}
+
+/**
+ * `shr t, 63` (after an optional `mov t, r`) right before `test t, t` whose jcc `o0` reads ZF only: when `t` is dead
+ * after the jcc on both paths, returns `(cons src rest)` (the register whose sign bit the jcc can test directly and the
+ * instructions before the idiom), else nil.
+ */
+// local
+function xaBeX64LvSignSrc(tr: unknown, rem: unknown, o0: unknown, l0: unknown, lblToBid: unknown, liveInM: unknown): unknown {
+  const p = head(rem);
+  if ((((head(o0) === 5n) || (head(o0) === 6n)) &&
+    (al_equal(nth(1n, o0), "e") || al_equal(nth(1n, o0), "ne")) &&
+    (head(p) === 35n) &&
+    (nth(1n, p) === tr) &&
+    al_equal(nth(2n, p), 63n) &&
+    ((l0 & al_wrap((1n << (tr & 63n)))) === 0n) &&
+    ((xaBeX64LvTgtIn(nth(2n, o0), lblToBid, liveInM) & al_wrap((1n << (tr & 63n)))) === 0n))) {
+    const q = (pairp(tail(rem)) ? nth(1n, rem) : null);
+    if ((pairp(q) &&
+      (head(q) === 1n) &&
+      (nth(1n, q) === tr) &&
+      (!(nth(2n, q) === tr)) &&
+      (!(nth(2n, q) === 4n)) &&
+      (!(nth(2n, q) === 5n)))) {
+      return cons(nth(2n, q), tail(tail(rem)));
+    } else {
+      return cons(tr, tail(rem));
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Zero-test elision at `ins` = `test r, r` / `cmp r, 0` feeding only the ZF/SF consumer `o0`: the test vanishes when
+ * the instruction before it already set ZF and SF from `r`, and `mov t, r; shr t, 63; test t, t; jne/je L` with `t`
+ * dead becomes `test r, r; js/jns L`. Returns the rewrite continuation `(rem live out out-lives)` or nil.
+ */
+// local
+function xaBeX64LvRwTestElide(ins: unknown, rem: unknown, live: unknown, o0: unknown, l0: unknown, out: unknown, outLives: unknown, lblToBid: unknown, liveInM: unknown, callArityM: unknown, retMask: unknown): unknown {
+  const r = xaBeX64LvNzTestReg(ins);
+  if (((r < 0n) ||
+    (r === 4n) ||
+    (r === 5n) ||
+    (!pairp(rem)) ||
+    (!(al_truthy(xaBeX64LvZsUseP(o0, l0, lblToBid, liveInM)))))) {
+    return null;
+  } else {
+    const sg = xaBeX64LvSignSrc(r, rem, o0, l0, lblToBid, liveInM);
+    if ((!(sg === null))) {
+      const nt = [28n, head(sg), head(sg)];
+      const nj = [head(o0), (al_equal(nth(1n, o0), "ne") ? "s" : "ns"), nth(2n, o0)];
+      const lj = xaBeX64LvStep(nj, l0, lblToBid, liveInM, callArityM, retMask);
+      return [
+        tail(sg),
+        xaBeX64LvStep(nt, lj, lblToBid, liveInM, callArityM, retMask),
+        cons(nt, cons(nj, tail(out))),
+        cons(lj, cons(l0, tail(outLives)))
+      ];
+    } else if (al_truthy(xaBeX64LvZsSrcP(head(rem), r))) {
+      return [rem, live, out, outLives];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Zero-test rewrites at `ins` = `test r, r` / `cmp r, 0`: the guarded `bsf`/`bsr` cleanup, else zero-test elision. */
+// local
+function xaBeX64LvRwTest(ins: unknown, rem: unknown, live: unknown, o0: unknown, l0: unknown, out: unknown, outLives: unknown, lblToBid: unknown, liveInM: unknown, callArityM: unknown, retMask: unknown): unknown {
+  const h = xaBeX64LvRwNzCtz(ins, rem, o0, head(o0), out, outLives, lblToBid, liveInM, callArityM, retMask);
+  if ((h === null)) {
+    return xaBeX64LvRwTestElide(ins, rem, live, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
+  } else {
+    return h;
+  }
+}
+
 /** Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`. */
 // local
 function xaBeX64LvNzLblMerge(m: unknown, lbl: unknown, r: unknown): unknown {
@@ -2235,8 +2533,9 @@ function xaBeX64LvNzLbls(blks: unknown, i: unknown, nb: unknown, m: unknown): un
 /**
  * Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
  * live-after mask of each instruction in `out`): fast-dispatched dead-def deletion, zero-idiom `xor32`, dead-dst
- * `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, `lea-rip`/`lea+mem` folding, `movzx+shl 3+cmp`, spill-cache
- * promotion, commutative RMW-to-copy, `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
+ * `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision after ZF/SF-setting ALU ops, `lea-rip` and
+ * `lea` base/index folding into memory ops, `movzx+shl 3+cmp`, spill-cache promotion, commutative RMW-to-copy,
+ * `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
  */
 export function xaBeX64LvRewriteBlk(revInsts: unknown, live: unknown, out: unknown, outLives: unknown, lblToBid: unknown, liveInM: unknown, callArityM: unknown, retMask: unknown, safeSlotMin: unknown, nzR: unknown): unknown {
   if ((revInsts === null)) {
@@ -2333,7 +2632,7 @@ export function xaBeX64LvRewriteBlk(revInsts: unknown, live: unknown, out: unkno
             case 10n:
             case 28n:
             {
-              return xaBeX64LvRwNzCtz(ins, rem, o0, o0Op, out, outLives, lblToBid, liveInM, callArityM, retMask);
+              return xaBeX64LvRwTest(ins, rem, live, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
             }
             case 140n:
             {
@@ -2410,12 +2709,12 @@ export function xaBeX64LvRewriteBlk(revInsts: unknown, live: unknown, out: unkno
               const r = nth(1n, ins);
               const base = nth(2n, ins);
               const disp = nth(3n, ins);
-              const f0 = (((l0 & al_wrap((1n << (r & 63n)))) === 0n) ? xaBeX64LvFoldLeaMem(r, base, disp, o0) : null);
+              const f0 = (al_truthy(xaBeX64LvLeaDiesP(r, o0, l0)) ? xaBeX64LvFoldLeaMem(r, base, disp, o0) : null);
               if ((!(f0 === null))) {
                 const nlive = xaBeX64LvStep(f0, l0, lblToBid, liveInM, callArityM, retMask);
                 return [rem, nlive, cons(f0, tail(out)), cons(l0, tail(outLives))];
               } else if ((pairp(tail(out)) &&
-                ((nth(1n, outLives) & al_wrap((1n << (r & 63n)))) === 0n) &&
+                al_truthy(xaBeX64LvLeaDiesP(r, nth(1n, out), nth(1n, outLives))) &&
                 ((o0Op === 1n) ||
                   (o0Op === 2n) ||
                   (o0Op === 4n) ||
