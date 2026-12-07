@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 225 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_tr_env_ty/2, xa_tr_env_has_p/2, xa_tr_chk_local/1, xa_tr_params_env/2, xa_tr_pat_env/2, xa_tr_ty_args/2, xa_tr_bind_ty_args/3, xa_tr_vecref_head_p/1, xa_tr_vecref_var/1, xa_tr_case_tag_var/1, xa_tr_case_arm_env/3, xa_tr_name_low/1, xa_tr_rawvar_tys/2, xa_tr_meta_tps/2, xa_tr_add_vtags/5, xa_tr_collect_dmeta/2, xa_tr_rawvar_list/2, xa_tr_collect_dmetas/2, xa_tr_ty_head/1, xa_tr_common_field_ty/4, xa_tr_vtag_field/2, xa_tr_dv_field/3, xa_tr_adt_field_ty/3, xa_tr_unbound_loop/3, xa_tr_inst_ty/3, xa_tr_join_ty/2, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_slot_tys/1, xa_tr_pair_tys/1, xa_tr_lit_idx/1, xa_tr_elem_read_head_p/1, xa_tr_elem_read_ty/2, xa_tr_car_ty/1, xa_tr_cdr_ty/1, xa_tr_list_ty_p/1, xa_tr_all_ty_p/2, xa_tr_uniform_ty/2, xa_tr_builtin_ty/2, xa_tr_rec_ty/3, xa_tr_rec_key/2, xa_tr_rec_read_ty/5, xa_tr_call_ty/5, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify_pairs/3, xa_tr_unify1/4, xa_tr_unify_l/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_idents/4, xa_tr_cp_comps/4, xa_tr_zip_env/3, xa_tr_env_tys/3, xa_tr_has_impl_p/4, xa_tr_has_pimpl_p/4, xa_tr_has_cps_p/4, xa_tr_has_traits_p/4, xa_tr_ty_disp_of/2, xa_tr_chk_one_impl/3, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_cp_member_p/2, xa_tr_free_tps/3, xa_tr_syms/2, xa_tr_eff_syms/2, xa_tr_subst_params/3, xa_tr_spec_owner_loop/2, xa_tr_enqueue/7, xa_tr_sub_of/1, xa_tr_abs_p/1, xa_tr_tv_bound_p/3, xa_tr_subst_binder/2, xa_tr_subst_plist/2, xa_tr_rw_args/7, xa_tr_rw_body/6, xa_tr_rw_bnds/8, xa_tr_rw_cls/8, xa_tr_rw_case_cls/7, xa_tr_rw_match_cls/6, xa_tr_chk_args/6, xa_tr_stub_ptys/4, xa_tr_stub_params/3, xa_tr_stub_tmps/3, xa_tr_stub_caps/1, xa_tr_stub_call/4, xa_tr_binder_syms/2, xa_tr_impl_hit/4, xa_tr_rw_method/6, xa_tr_rw_method_1/6, xa_tr_rw_bmethod/11, xa_tr_chk_conc_supers/4, xa_tr_chk_tv_traits/3, xa_tr_chk_abs_traits/3, xa_tr_chk_abs_loop/4, xa_tr_chk_entail/5, xa_tr_rw_generic/6, xa_tr_ty_open_p/2, xa_tr_ty_open_loop/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_rw_bind/7, xa_tr_rw_uniq/6, xa_tr_rw_mty_marker/6, xa_tr_mty_ty/3, xa_tr_sdx_ty/2, xa_tr_sdx_path/3, xa_tr_sdx_apply/2, xa_tr_mty_clip/2, xa_tr_field_ty/3, xa_tr_rw_uniq_ann/6, xa_tr_rw_form/8, xa_tr_lit_ty/1, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_chk_cparams/3, xa_tr_close_bounds/2, xa_tr_close_bounds_loop/3, xa_tr_push_supers/3, xa_tr_cps_with_supers/3, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_macro_names/2, xa_tr_macro_hit/2, xa_tr_macro_hit_ms/4, xa_tr_chk_macro_set/3, xa_tr_chk_macro_collide/2, xa_tr_chk_unqual_imports/3, xa_tr_chk_collisions/2, xa_tr_split_ret/1, xa_tr_rw_prefs/6, xa_tr_rw_ctrs/7, xa_tr_rw_sig_body/8, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_bounds_of/2, xa_tr_low_list/2, xa_tr_abs_tps/3, xa_tr_make_chk/3, xa_tr_drain/3, xa_tr_rw_top/4, xa_tr_rw_top1/3, xa_tr_last_xat/3, xa_tr_gen_qual_names/2, xa_tr_auth_counts/2, xa_tr_auth_priv/2, xa_tr_own_privs/2, xa_tr_auth_mod_loop/5, xa_tr_auth_mod/3, xa_tr_spec_owner_ks/3, xa_tr_own_ks_cons/3, xa_tr_own_ks/3, xa_tr_pass_b/2, xa_tr_pass_b_x/3, xa_mac_seed_struct_meta/2, xa_mac_seed_data_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_expand_macros_seeded_x/5, xa_expand_seeded_pre_b/3, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_std_forms_sn/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_rev_kids/2, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_same_p/2, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_fe_match_pats_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_fe_scan_rev_forms/4, xa_nvl_apply_tagged/2, xa_prep_forms_opts/3, xa_prep_forms_with/2]).
+-export([xa_tr_env_ty/2, xa_tr_env_has_p/2, xa_tr_chk_local/1, xa_tr_params_env/2, xa_tr_pat_env/2, xa_tr_ty_args/2, xa_tr_bind_ty_args/3, xa_tr_vecref_head_p/1, xa_tr_vecref_var/1, xa_tr_case_tag_var/1, xa_tr_case_arm_env/3, xa_tr_name_low/1, xa_tr_rawvar_tys/2, xa_tr_meta_tps/2, xa_tr_add_vtags/5, xa_tr_collect_dmeta/2, xa_tr_rawvar_list/2, xa_tr_collect_dmetas/2, xa_tr_ty_head/1, xa_tr_common_field_ty/4, xa_tr_vtag_field/2, xa_tr_dv_field/3, xa_tr_adt_field_ty/3, xa_tr_unbound_loop/3, xa_tr_inst_ty/3, xa_tr_join_ty/2, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_slot_tys/1, xa_tr_pair_tys/1, xa_tr_lit_idx/1, xa_tr_elem_read_head_p/1, xa_tr_elem_read_ty/2, xa_tr_car_ty/1, xa_tr_cdr_ty/1, xa_tr_list_ty_p/1, xa_tr_all_ty_p/2, xa_tr_uniform_ty/2, xa_tr_builtin_ty/2, xa_tr_rec_ty/3, xa_tr_rec_key/2, xa_tr_rec_read_ty/5, xa_tr_call_ty/5, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify_pairs/3, xa_tr_unify1/4, xa_tr_unify_l/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_idents/4, xa_tr_cp_comps/4, xa_tr_zip_env/3, xa_tr_env_tys/3, xa_tr_has_impl_p/4, xa_tr_has_pimpl_p/4, xa_tr_has_cps_p/4, xa_tr_has_traits_p/4, xa_tr_ty_disp_of/2, xa_tr_chk_one_impl/3, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_cp_member_p/2, xa_tr_free_tps/3, xa_tr_syms/2, xa_tr_eff_syms/2, xa_tr_subst_params/3, xa_tr_spec_owner_loop/2, xa_tr_enqueue/7, xa_tr_sub_of/1, xa_tr_abs_p/1, xa_tr_tv_bound_p/3, xa_tr_subst_binder/2, xa_tr_subst_plist/2, xa_tr_rw_args/7, xa_tr_rw_body/6, xa_tr_rw_bnds/8, xa_tr_rw_cls/8, xa_tr_rw_case_cls/7, xa_tr_rw_match_cls/6, xa_tr_chk_args/6, xa_tr_stub_ptys/4, xa_tr_stub_params/3, xa_tr_stub_tmps/3, xa_tr_stub_caps/1, xa_tr_stub_call/4, xa_tr_binder_syms/2, xa_tr_impl_hit/4, xa_tr_rw_method/6, xa_tr_rw_method_1/6, xa_tr_rw_bmethod/11, xa_tr_chk_conc_supers/4, xa_tr_chk_tv_traits/3, xa_tr_chk_abs_traits/3, xa_tr_chk_abs_loop/4, xa_tr_chk_entail/5, xa_tr_rw_generic/6, xa_tr_ty_open_p/2, xa_tr_ty_open_loop/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_rw_bind/7, xa_tr_rw_uniq/6, xa_tr_rw_mty_marker/6, xa_tr_mty_ty/3, xa_tr_sdx_ty/2, xa_tr_sdx_path/3, xa_tr_sdx_apply/2, xa_tr_mty_clip/2, xa_tr_field_ty/3, xa_tr_rw_uniq_ann/6, xa_tr_rw_form/8, xa_tr_lit_ty/1, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_chk_cparams/3, xa_tr_close_bounds/2, xa_tr_close_bounds_loop/3, xa_tr_push_supers/3, xa_tr_cps_with_supers/3, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_macro_names/2, xa_tr_macro_hit/2, xa_tr_macro_hit_ms/4, xa_tr_chk_macro_set/3, xa_tr_chk_macro_collide/2, xa_tr_chk_unqual_imports/3, xa_tr_chk_collisions/2, xa_tr_split_ret/1, xa_tr_rw_prefs/6, xa_tr_rw_ctrs/7, xa_tr_rw_sig_body/8, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_bounds_of/2, xa_tr_low_list/2, xa_tr_abs_tps/3, xa_tr_make_chk/3, xa_tr_drain/3, xa_tr_rw_top/4, xa_tr_rw_top1/3, xa_tr_last_xat/3, xa_tr_gen_qual_names/2, xa_tr_auth_counts/2, xa_tr_auth_priv/2, xa_tr_own_privs/2, xa_tr_auth_mod_loop/5, xa_tr_auth_mod/3, xa_tr_spec_owner_ks/3, xa_tr_own_ks_cons/3, xa_tr_own_ks/3, xa_tr_pass_b/2, xa_tr_pass_b_x/3, xa_mac_seed_struct_meta/2, xa_mac_seed_data_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_expand_macros_seeded_x/6, xa_expand_seeded_pre_b/3, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_std_forms_sn/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_rev_kids/2, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_same_p/2, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_fe_match_pats_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_fe_scan_rev_forms/4, xa_nvl_apply_tagged/2, xa_prep_forms_opts/3, xa_prep_forms_with/2]).
 
 %% Returns the recorded gradual type of a local binding, or nil when it is unknown.
 xa_tr_env_ty(Nm, Env) ->
@@ -701,7 +701,7 @@ xa_tr_call_ty(Hn0, Tys, Args, Tps, Ctx) ->
                                     true -> xa_tr_rec_read_ty(nil, Tys, Args, Tps, Ctx);
                                     false -> case (al_truthy(xa_str_in(Hn, "get-or", "map-get-or")) andalso (xa_list_len(Args) =:= 3)) of
                                         true -> xa_tr_rec_read_ty(true, Tys, Args, Tps, Ctx);
-                                        false -> xa_tr_builtin_ty(Hn, Tys)
+                                        false -> xa_trxu_xf_ty(Hn0, Hn, Tys, Ctx)
                                     end
                                 end
                             end
@@ -1451,7 +1451,19 @@ xa_tr_rw_method_1(Hn, Args, Tys, Tps, Ctx, St) ->
         true -> [xa_tr_stub_call(Mrec, Tp, Dty, Args), Rty, St];
         false -> case (not (Impl =:= nil orelse Impl =:= [])) of
             true -> [al_cons(al_sym(al_cdr(Impl)), Args), Rty, St];
-            false -> xa_tr_rw_bmethod(Hn, Args, Tps, Ctx, St, Tlow, Tdisp, Tp, Mrec, Dty, Rty)
+            false -> xa_tr_rw_bmethod(
+                Hn,
+                Args,
+                Tps,
+                Ctx,
+                St,
+                Tlow,
+                Tdisp,
+                Tp,
+                Mrec,
+                xa_trdyn_disp_ty(Dty, Tlow, Tps, Ctx),
+                Rty
+            )
         end
     end.
 
@@ -1625,22 +1637,14 @@ xa_tr_rw_call(Hn, E, Env, Tps, Ctx, St) ->
     case al_truthy(xa_tr_env_has_p(Hn, Env)) of
         true -> [al_cons(al_car(E), al_nth(0, R)), nil, al_nth(2, R)];
         false -> case al_truthy(xa_sb_has_p(("f:" ++ Hn), Ctx)) of
-            true -> [
-                al_cons(al_car(E), al_nth(0, R)),
-                xa_tr_call_ty(Hn, al_nth(1, R), al_nth(0, R), Tps, Ctx),
-                al_nth(2, R)
-            ];
+            true -> xa_trdyn_null_wrap(Hn, R, E, Env, Tps, Ctx);
             false -> case al_truthy(xa_sb_has_p(("m:" ++ Hn), Ctx)) of
                 true -> xa_tr_rw_method(Hn, al_nth(0, R), al_nth(1, R), Tps, Ctx, al_nth(2, R));
                 false -> case al_truthy(xa_sb_has_p(("g:" ++ Hn), Ctx)) of
                     true -> xa_tr_rw_generic(Hn, al_nth(0, R), al_nth(1, R), Tps, Ctx, al_nth(2, R));
                     false -> case (string_find(Hn, "__xat__chk", 0) >= 0) of
                         true -> error(("Trait error: forbidden internal compiler name " ++ (Hn ++ ": a template check copy is never callable")));
-                        false -> [
-                            al_cons(al_car(E), al_nth(0, R)),
-                            xa_tr_call_ty(Hn, al_nth(1, R), al_nth(0, R), Tps, Ctx),
-                            al_nth(2, R)
-                        ]
+                        false -> xa_trdyn_null_wrap(Hn, R, E, Env, Tps, Ctx)
                     end
                 end
             end
@@ -2482,13 +2486,13 @@ xa_tr_make_spec(It, Ctx, St) ->
     Tyenv = xa_trmp_spec_env(
         case (Benv =:= nil orelse Benv =:= []) of
             true -> xa_tr_bind_cps(Cps, al_nth(2, It), nil);
-            false -> Benv
+            false -> xa_trdyn_unmark_env(al_nth(10, G), Benv)
         end,
         Ctx
     ),
     Rest = case (Benv =:= nil orelse Benv =:= []) of
         true -> xa_tr_free_tps(al_nth(10, G), Cps, nil);
-        false -> nil
+        false -> xa_trdyn_marked_vars(al_nth(10, G), Benv, nil)
     end,
     Effenv = xa_tref_spec_effenv(xa_nth_safe(14, G), xa_tref_bang_names(al_nth(11, G), nil), Tyenv, Fnlow, Ctx),
     Gp = xa_tref_spec_parts(G, Effenv),
@@ -3057,12 +3061,13 @@ xa_mac_seed_metas(Ms, Stbl, Alltp) ->
 %% Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 %% incremental `.xao` builds.
 xa_expand_macros_seeded(Forms0, Ifm) ->
-    al_car(xa_expand_macros_seeded_x(Forms0, Ifm, nil, nil, nil)).
+    al_car(xa_expand_macros_seeded_x(Forms0, Ifm, nil, nil, nil, nil)).
 
 %% Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
 %% (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
-%% the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
-xa_expand_macros_seeded_x(Forms0, Ifm, Tgen, Privmap, PlanP) ->
+%% the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`), and the
+%% `xif-sig` items of `sigs` give Pass B the result types of sibling functions (`xa-trxu-seed-sigs`).
+xa_expand_macros_seeded_x(Forms0, Ifm, Tgen, Privmap, PlanP, Sigs) ->
     case ((Ifm =:= nil orelse Ifm =:= []) andalso (Tgen =:= nil orelse Tgen =:= [])) of
         true -> xa_tgx_expand_plain(Forms0, Privmap, PlanP);
         false -> case (al_null(xa_mac_top_needs_p(Forms0)) andalso
@@ -3085,7 +3090,7 @@ xa_expand_macros_seeded_x(Forms0, Ifm, Tgen, Privmap, PlanP) ->
             al_cons(xa_mod_enforce_privs_opts(
     case (Pa =:= nil orelse Pa =:= []) of
         true -> Res0;
-        false -> xa_tr_pass_b_x(Res0, Imp, xa_trxu_seed_b(Tgen, al_cdr(Pa)))
+        false -> xa_tr_pass_b_x(Res0, Imp, xa_trxu_seed_sigs(Sigs, Ifm, xa_trxu_seed_b(Tgen, al_cdr(Pa))))
     end,
     nil
 ), Lk)

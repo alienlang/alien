@@ -40,6 +40,7 @@
         ((equal b "__acr_rt_trap_exit") (list "rt_acr_trap_exit" "actors" 1))
         ((equal b "__acr_rt_exit_signal") (list "rt_acr_exit_signal" "actors" 2))
         ((equal b "__acr_rt_demonitor") (list "rt_acr_demonitor" "actors" 1))
+        ((equal b "__acr_rt_make_ref") (list "rt_acr_make_ref" "actors" 0))
         ((equal b "__acr_rt_monotonic_ns") (list "rt_acr_monotonic_ns" "io" 1))
         ((equal b "__acr_rt_tcp_listen") (list "rt_acr_tcp_listen" "io" 1))
         ((equal b "__acr_rt_tcp_listen_reuseport") (list "rt_acr_tcp_listen_reuseport" "io" 1))

@@ -36,7 +36,7 @@
     - T3c (Strict Domain Isolation / Partition Confinement):
         If partition `S` neither creates/spawns `oid` nor receives any `capGrant`/`capSend` of
         `oid` crossing from outside `S`, no domain in `S` can ever hold a valid cap to `oid`.
-    - `alienos_master_kernel_safety` & 14-step full-protocol witness `kernel_reachable_witness`.
+    - `alienos_master_kernel_safety` & 15-step full-protocol witness `kernel_reachable_witness`.
 -/
 
 import AlienOSModel
@@ -1380,44 +1380,74 @@ theorem alloc_implies_map_succeeds {s : OSState} {actor : DomId} {writable exec 
     rfl
   exact ⟨_, hmapEq, OSStep.allocMapPage hlive halloc hmapEq⟩
 
-/-- Full-protocol non-vacuity witness: executes a 14-step reachable trace from boot exercising
-    13 distinct `OSAction` constructors (`spawnDomain`, `createChannel`, `createObj`, local
-    `capDerive`, parent `capGrant`, shared-channel `capSend`, bound-channel `ipcPush` & `ipcPop`,
-    `allocMapPage` (twice, including a 2nd frame owned by domain 2), shared-channel zero-copy
-    `movePage`, voluntary `unmapFreePage`, O(1) `capRevokeObj` verified via
-    `cap_revoke_obj_global_invalidation` for arbitrary `req`, and `killDomain` actively reclaiming
-    frame 1 from domain 2 with dead-domain cleanup quantified over arbitrary `slot` and `req`). -/
-theorem kernel_reachable_witness :
-    let initLive : DomId → Bool := fun d => d == 1
-    let s0 := initOSState 4 2 initLive
-    ∃ (tr0 tr : Trace) (sPreRevoke sPreKill sFinal : OSState),
-      ReachableTrace s0 tr0 sPreRevoke ∧
-      OSStep sPreRevoke 1 (.capRevokeObj 2) sPreKill ∧
-      OSStep sPreKill 1 (.killDomain 0 2) sFinal ∧
-      tr = (tr0 ++ [stepEvent sPreRevoke 1 (.capRevokeObj 2)]) ++
-           [stepEvent sPreKill 1 (.killDomain 0 2)] ∧
-      ReachableTrace s0 tr sFinal ∧
-      OSInvariant sFinal ∧
-      -- Step 13 (`capRevokeObj`) invalidates root & descendant caps for ALL `req : Rights`
-      (∀ req, dom_cap_valid sPreKill 1 2 req = false ∧
-              dom_cap_valid sPreKill 1 3 req = false ∧
-              dom_cap_valid sPreKill 2 1 req = false) ∧
-      -- Domain 2 still owns frame 1 (`free_cnt = 3`) immediately before `killDomain`
-      sPreRevoke.pages.owner 1 = .owned 2 ∧
-      sPreKill.pages.owner 1 = .owned 2 ∧
-      sPreKill.frames.free_cnt = 3 ∧
-      -- Step 14 (`killDomain`) actively reclaims frame 1 (`free_cnt = 4`), bumps gen, wipes caps
-      sFinal.dom_live 2 = false ∧
-      sFinal.dom_gen 2 = 2 ∧
-      sFinal.pages.owner 1 = .free ∧
-      sFinal.frames.free_cnt = 4 ∧
-      (∀ slot req, cap_active (sFinal.caps 2 slot) = false ∧
-                   dom_cap_valid sFinal 2 slot req = false) ∧
-      (∀ req, dom_cap_valid sFinal 1 2 req = false ∧
-              dom_cap_valid sFinal 1 3 req = false) ∧
-      ring_to_list (sFinal.rings 0) = [] := by
-  let initLive : DomId → Bool := fun d => d == 1
-  let s0 := initOSState 4 2 initLive
+/-- The mapped PTEs of any two domains for the same physical frame must agree on its owner
+    after every kernel step, in particular allocation, zero-copy transfer, and unmap/free. -/
+theorem os_step_frame_ownership_pairwise {s s' : OSState} {actor : DomId} {act : OSAction}
+    (hinv : OSInvariant s) (hstep : OSStep s actor act s') :
+    ∀ f d1 d2 w1 x1 w2 x2,
+      s'.pages.ptes d1 f = .mapped w1 x1 → s'.pages.ptes d2 f = .mapped w2 x2 → d1 = d2 := by
+  rcases os_step_preserves_inv hinv hstep with ⟨_, _, _, _, _, hpages, _, _, _⟩
+  intro f d1 d2 w1 x1 w2 x2 h1 h2
+  have ho1 := (hpages.2.1 d1 f w1 x1 h1).2.1
+  have ho2 := (hpages.2.1 d2 f w2 x2 h2).2.1
+  exact FrameOwner.owned.inj (ho1.symm.trans ho2)
+
+/-- Slot revocation rejects every request at the target while leaving every other slot's
+    validity unchanged. Unlike object revocation it does not invalidate aliases elsewhere. -/
+theorem cap_revoke_slot_step_invalidates {s s' : OSState} {actor : DomId} {slot : SlotId}
+    (hstep : OSStep s actor (.capRevokeSlot slot) s') :
+    (∀ req, dom_cap_valid s' actor slot req = false) ∧
+    (∀ d sl req, (d ≠ actor ∨ sl ≠ slot) →
+      dom_cap_valid s' d sl req = dom_cap_valid s d sl req) := by
+  cases hstep with
+  | capRevokeSlot _ =>
+    constructor
+    · intro req
+      unfold dom_cap_valid
+      dsimp only
+      rw [capTableSet_hit, cap_revoke_slot_invalidates, Bool.and_false]
+    · intro d sl req hne
+      unfold dom_cap_valid
+      dsimp only
+      rw [capTableSet_other _ _ hne]
+
+/-- Recover the actor and action without evaluating provenance fields such as derived object IDs. -/
+def trace_actor_action : TraceEvent → DomId × OSAction
+  | .createObj a oid kind slot rights => (a, .createObj oid kind slot rights)
+  | .createChannel a chan oid slot rights => (a, .createChannel chan oid slot rights)
+  | .spawnDomain a child oid slot rights => (a, .spawnDomain child oid slot rights)
+  | .capDerive a _ src dst mask => (a, .capDerive src dst mask)
+  | .capGrant a dst _ dom src sl mask => (a, .capGrant dom src sl dst mask)
+  | .capSend a dst _ _ chan src dstChan dstSlot mask => (a, .capSend chan src dstChan dstSlot dst mask)
+  | .other a act => (a, act)
+
+/-- Expected first 12 actions before slot revocation, object revocation, and domain kill. -/
+def kernel_witness_prefix_actions : List (DomId × OSAction) :=
+  let desc : IpcDesc := { frame_id := 0, src_dom := 1, dst_dom := 2, cap_slot := 1, byte_len := 4096 }
+  [(1, .spawnDomain 2 10#24 0 96#8), (1, .createChannel 0 20#24 1 120#8),
+   (1, .createObj 30#24 .generic 2 99#8), (1, .capDerive 2 3 1#8),
+   (1, .capGrant 0 1 0 2 16#8), (1, .capSend 1 2 0 1 2 1#8),
+   (1, .ipcPush 1 0 desc), (2, .ipcPop 0 0),
+   (1, .allocMapPage true false), (1, .movePage 1 0 2 0),
+   (2, .allocMapPage true false), (2, .unmapFreePage 0)]
+
+/-- Construct the concrete boot prefix once. Expose only the facts needed by the suffix,
+    so later proofs need not repeatedly reduce the full 12-step state. -/
+private theorem kernel_witness_prefix :
+    let s0 := initOSState 4 2 (fun d => d == 1)
+    ∃ (tr : Trace) (s : OSState),
+      ReachableTrace s0 tr s ∧ tr.map trace_actor_action = kernel_witness_prefix_actions ∧
+      dom_cap_valid s 2 0 RIGHT_V = true ∧ s.dom_live 1 = true ∧ s.dom_live 2 = true ∧
+      cap_check s.objs (s.caps 1 2) RIGHT_K = true ∧
+      cap_check s.objs (s.caps 1 0) RIGHT_K = true ∧
+      (s.objs (cap_obj_id (s.caps 1 0))).kind = .domain 2 ∧
+      cap_obj_id (s.caps 1 0) ≠ cap_obj_id (s.caps 1 2) ∧
+      cap_obj_id (s.caps 1 3) = cap_obj_id (s.caps 1 2) ∧
+      cap_obj_id (s.caps 2 1) = cap_obj_id (s.caps 1 2) ∧
+      s.dom_gen 2 = 1 ∧ s.pages.owner 1 = .owned 2 ∧ s.frames.free_cnt = 3 ∧
+      (reclaim_domain_frames s.frames s.pages.owner 2).free_cnt = 4 ∧
+      ring_to_list (s.rings 0) = [] := by
+  let s0 := initOSState 4 2 (fun d => d == 1)
   -- Step 1: domain 1 spawns domain 2, receiving control cap (G|K = 96) on oid 10 (.domain 2) in slot 0
   have hstep1 : OSStep s0 1 (.spawnDomain 2 10#24 0 96#8) _ :=
     OSStep.spawnDomain (by decide) ⟨by decide, by decide⟩ ⟨rfl, rfl⟩ (by decide)
@@ -1542,19 +1572,6 @@ theorem kernel_reachable_witness :
     pages := { s11.pages with
       owner := fun f => if f == 0 then .free else s11.pages.owner f
       ptes := fun d' f => if d' == 2 && f == 0 then .unmapped else s11.pages.ptes d' f } }
-  -- Step 13: domain 1 revokes data object 30 in O(1) (invalidates slots 2 & 3 on dom 1 and slot 1 on dom 2)
-  have hstep13 : OSStep s12 1 (.capRevokeObj 2) _ :=
-    OSStep.capRevokeObj (by decide) (by decide)
-  let s13 := { s12 with objs := cap_revoke_epoch s12.objs (cap_obj_id (s12.caps 1 2)) }
-  -- Step 14: domain 1 kills domain 2 via .domain 2 control cap in slot 0, actively reclaiming frame 1!
-  have hstep14 : OSStep s13 1 (.killDomain 0 2) _ :=
-    OSStep.killDomain (by decide) (by decide) (by decide) (by decide)
-  let s14 := { s13 with
-    dom_live := fun d => if d == 2 then false else s13.dom_live d
-    dom_gen  := fun d => if d == 2 then s13.dom_gen d + 1 else s13.dom_gen d
-    caps     := capTableClearDom s13.caps 2
-    frames   := reclaim_domain_frames s13.frames s13.pages.owner 2
-    pages    := revoke_domain s13.pages 2 }
   have hreach12 : ReachableTrace s0 _ s12 :=
     ReachableTrace.step
       (ReachableTrace.step
@@ -1579,32 +1596,102 @@ theorem kernel_reachable_witness :
           hstep10)
         hstep11)
       hstep12
-  have hreach13 : ReachableTrace s0 _ s13 := ReachableTrace.step hreach12 hstep13
-  have hreach14 : ReachableTrace s0 _ s14 := ReachableTrace.step hreach13 hstep14
-  have hinv12 : OSInvariant s12 :=
-    reachableTrace_preserves_inv (initOSState_inv 4 (by decide) initLive) hreach12
-  have hinv14 : OSInvariant s14 :=
-    reachableTrace_preserves_inv (initOSState_inv 4 (by decide) initLive) hreach14
-  -- Prove revocation invalidation via `cap_revoke_obj_global_invalidation` for ALL `req : Rights`
-  have hrev13 : ∀ req,
-      dom_cap_valid s13 1 2 req = false ∧
-      dom_cap_valid s13 1 3 req = false ∧
-      dom_cap_valid s13 2 1 req = false := by
-    intro req
-    have hglob := cap_revoke_obj_global_invalidation hinv12 hstep13
-    exact ⟨hglob 1 2 req rfl, hglob 1 3 req (by decide), hglob 2 1 req (by decide)⟩
-  have hrev14 : ∀ req,
-      dom_cap_valid s14 1 2 req = false ∧
-      dom_cap_valid s14 1 3 req = false := by
-    intro req
-    have ⟨h12, h13, _⟩ := hrev13 req
-    exact ⟨h12, h13⟩
-  have hdead14 : ∀ slot req,
-      cap_active (s14.caps 2 slot) = false ∧ dom_cap_valid s14 2 slot req = false := by
-    intro slot req
-    exact ⟨(dead_domain_all_caps_inactive hinv14 (by decide) slot req).1,
-           dead_domain_no_valid_caps (by decide) slot req⟩
-  exact ⟨_, _, s12, s13, s14, hreach12, hstep13, hstep14, rfl, hreach14, hinv14, hrev13, rfl, rfl, rfl,
-         by decide, by decide, by decide, by decide, hdead14, hrev14, rfl⟩
+  exact ⟨_, s12, hreach12, rfl, by decide, by decide, by decide, by decide, by decide,
+         by decide, by decide, by decide, by decide, rfl, rfl, rfl, by decide, rfl⟩
+
+/-- Full-protocol non-vacuity witness. The action sequence starts at boot and exercises all
+    14 actions in 15 steps (two allocations). A live slot is revoked before global object
+    invalidation, and a still-allocated frame is reclaimed when domain 2 is killed. -/
+theorem kernel_reachable_witness :
+    let s0 := initOSState 4 2 (fun d => d == 1)
+    ∃ (tr0 tr : Trace) (sPreSlot sPreRevoke sPreKill sFinal : OSState),
+      ReachableTrace s0 tr0 sPreSlot ∧ tr0.map trace_actor_action = kernel_witness_prefix_actions ∧
+      dom_cap_valid sPreSlot 2 0 RIGHT_V = true ∧
+      OSStep sPreSlot 2 (.capRevokeSlot 0) sPreRevoke ∧
+      (∀ req, dom_cap_valid sPreRevoke 2 0 req = false) ∧
+      OSStep sPreRevoke 1 (.capRevokeObj 2) sPreKill ∧
+      OSStep sPreKill 1 (.killDomain 0 2) sFinal ∧
+      tr = ((tr0 ++ [stepEvent sPreSlot 2 (.capRevokeSlot 0)]) ++
+            [stepEvent sPreRevoke 1 (.capRevokeObj 2)]) ++
+           [stepEvent sPreKill 1 (.killDomain 0 2)] ∧
+      tr.length = 15 ∧ ReachableTrace s0 tr sFinal ∧ OSInvariant sFinal ∧
+      (∀ req, dom_cap_valid sPreKill 1 2 req = false ∧
+              dom_cap_valid sPreKill 1 3 req = false ∧
+              dom_cap_valid sPreKill 2 1 req = false) ∧
+      sPreRevoke.pages.owner 1 = .owned 2 ∧ sPreKill.pages.owner 1 = .owned 2 ∧
+      sPreKill.frames.free_cnt = 3 ∧ sFinal.dom_live 2 = false ∧ sFinal.dom_gen 2 = 2 ∧
+      sFinal.pages.owner 1 = .free ∧ sFinal.frames.free_cnt = 4 ∧
+      (∀ slot req, cap_active (sFinal.caps 2 slot) = false ∧
+                   dom_cap_valid sFinal 2 slot req = false) ∧
+      (∀ req, dom_cap_valid sFinal 1 2 req = false ∧ dom_cap_valid sFinal 1 3 req = false) ∧
+      ring_to_list (sFinal.rings 0) = [] := by
+  intro s0
+  obtain ⟨tr0, s12, hreach12, hseq, hrecv, hlive1, hlive2, hroot, hctrl, hkind,
+    hne, haliasLocal, haliasRemote, hgen, howner, hfree, hreclaim, hring⟩ := kernel_witness_prefix
+  -- Step 13: domain 2 revokes its still-valid receive slot without affecting any data caps.
+  let s13 := { s12 with caps := capTableSet s12.caps 2 0 (cap_revoke_slot (s12.caps 2 0)) }
+  have hstep13 : OSStep s12 2 (.capRevokeSlot 0) s13 := OSStep.capRevokeSlot hlive2
+  have hcaps1 (slot : SlotId) : s13.caps 1 slot = s12.caps 1 slot :=
+    capTableSet_other s12.caps (slot := 0) (cap_revoke_slot (s12.caps 2 0))
+      (Or.inl (by decide : (1 : DomId) ≠ 2))
+  have hcaps21 : s13.caps 2 1 = s12.caps 2 1 :=
+    capTableSet_other s12.caps (d := 2) (d' := 2) (cap_revoke_slot (s12.caps 2 0))
+      (Or.inr (by decide : (1 : SlotId) ≠ 0))
+  -- Step 14: domain 1 revokes object 30 in O(1), invalidating its root and both aliases.
+  let oid := cap_obj_id (s13.caps 1 2)
+  let s14 := { s13 with objs := cap_revoke_epoch s13.objs oid }
+  have hstep14 : OSStep s13 1 (.capRevokeObj 2) s14 := by
+    refine OSStep.capRevokeObj (s := s13) hlive1 ?_
+    rw [hcaps1]
+    exact hroot
+  have hne13 : cap_obj_id (s13.caps 1 0) ≠ oid := by simpa [oid, hcaps1] using hne
+  -- Step 15: domain 1 kills domain 2 via its unaffected control cap and reclaims frame 1.
+  let s15 := { s14 with
+    dom_live := fun d => if d == 2 then false else s14.dom_live d
+    dom_gen  := fun d => if d == 2 then s14.dom_gen d + 1 else s14.dom_gen d
+    caps     := capTableClearDom s14.caps 2
+    frames   := reclaim_domain_frames s14.frames s14.pages.owner 2
+    pages    := revoke_domain s14.pages 2 }
+  have hstep15 : OSStep s14 1 (.killDomain 0 2) s15 := by
+    refine OSStep.killDomain (s := s14) hlive1 (by decide) ?_ ?_
+    · change cap_check (cap_revoke_epoch s13.objs oid) (s13.caps 1 0) RIGHT_K = true
+      rw [cap_revoke_epoch_preserves_other_objects hne13, hcaps1]
+      exact hctrl
+    · change (cap_revoke_epoch s13.objs oid (cap_obj_id (s13.caps 1 0))).kind = .domain 2
+      unfold cap_revoke_epoch
+      rw [beq_false_of_ne hne13]
+      simpa only [Bool.false_eq_true, ↓reduceIte, hcaps1] using hkind
+  have hreach13 := ReachableTrace.step hreach12 hstep13
+  have hreach15 := ReachableTrace.step (ReachableTrace.step hreach13 hstep14) hstep15
+  have hinv0 : OSInvariant s0 := initOSState_inv 4 (by decide) _
+  have hinv13 := reachableTrace_preserves_inv hinv0 hreach13
+  have hinv15 := reachableTrace_preserves_inv hinv0 hreach15
+  have hlen : tr0.length = 12 := by
+    simpa [kernel_witness_prefix_actions] using congrArg List.length hseq
+  have hrev14 (req : Rights) : dom_cap_valid s14 1 2 req = false ∧
+      dom_cap_valid s14 1 3 req = false ∧ dom_cap_valid s14 2 1 req = false := by
+    have hglob := cap_revoke_obj_global_invalidation hinv13 hstep14
+    refine ⟨hglob 1 2 req rfl, hglob 1 3 req ?_, hglob 2 1 req ?_⟩
+    · change cap_obj_id (s13.caps 1 3) = cap_obj_id (s13.caps 1 2)
+      simpa only [hcaps1] using haliasLocal
+    · change cap_obj_id (s13.caps 2 1) = cap_obj_id (s13.caps 1 2)
+      simpa only [hcaps21, hcaps1] using haliasRemote
+  have hdead : s15.dom_live 2 = false := rfl
+  refine ⟨tr0, _, s12, s13, s14, s15, hreach12, hseq, hrecv, hstep13,
+    (cap_revoke_slot_step_invalidates hstep13).1, hstep14, hstep15, rfl, ?_, hreach15,
+    hinv15, hrev14, howner, howner, hfree, hdead, ?_, ?_, hreclaim, ?_, ?_, hring⟩
+  · simp [hlen]
+  · change (if ((2 : DomId) == 2) then s12.dom_gen 2 + 1 else s12.dom_gen 2) = 2
+    simp [hgen]
+  · change (revoke_domain s12.pages 2).owner 1 = .free
+    simp [revoke_domain, howner]
+  · intro slot req
+    exact ⟨(dead_domain_all_caps_inactive hinv15 hdead slot req).1,
+           dead_domain_no_valid_caps hdead slot req⟩
+  · intro req
+    have ⟨hroot', halias', _⟩ := hrev14 req
+    change (s14.dom_live 1 && cap_check s14.objs (s14.caps 1 2) req) = false ∧
+           (s14.dom_live 1 && cap_check s14.objs (s14.caps 1 3) req) = false
+    exact ⟨hroot', halias'⟩
 
 end AlienOS

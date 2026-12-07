@@ -471,17 +471,21 @@
   ;; Exact SEQ-order top-k of nq queries over n rows; returns (distances f64-vec . labels i64-vec) of nq*k.
   (def ann-exact-topk ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (q f32-vec) (nq i64) (k i64)
                        (metric sym) (bm (? u8-vec))) -> (pair f64-vec i64-vec)
-    (pack-rows (ivf-like-rows x n d ids nil nil q nq k metric bm 0 nil) nq k metric))
+    (pack-rows (ivf-like-rows x n d ids nil nil 0 0 q nq k metric bm 0 nil) nq k metric))
 
   ;; Shared query loop for exact and IVF reference search; returns rows in query order.
-  (def- ivf-like-rows ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (member (? i64-vec)) (probe-fn any)
-                       (q f32-vec) (nq i64) (k i64) (metric sym) (bm (? u8-vec)) (qi i64)
-                       (acc (list (list ScoreId)))) -> (list (list ScoreId))
+  (def- ivf-like-rows ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (member (? i64-vec)) (cent (? f32-vec))
+                       (nlist i64) (nprobe i64) (q f32-vec) (nq i64) (k i64) (metric sym) (bm (? u8-vec))
+                       (qi i64) (acc (list (list ScoreId)))) -> (list (list ScoreId))
     (if (fx>= qi nq)
       (reverse acc)
-      (let* ((probed (if (null probe-fn) nil (funcall probe-fn qi)))
-             (row (scan-rows-loop x ids member probed q (fx* qi d) 0 n d k metric bm nil)))
-        (ivf-like-rows x n d ids member probe-fn q nq k metric bm (fx+ qi 1) (cons row acc)))))
+      (let* ((qo (fx* qi d))
+             (probed (if (null cent)
+                       nil
+                       (mark-loop (coarse-loop q qo cent 0 nlist d nprobe metric nil)
+                                  (i64-vec-make nlist 0))))
+             (row (scan-rows-loop x ids member probed q qo 0 n d k metric bm nil)))
+        (ivf-like-rows x n d ids member cent nlist nprobe q nq k metric bm (fx+ qi 1) (cons row acc)))))
 
   ;; Top-nprobe coarse cells of query qo as (score . list) ascending.
   (def- coarse-loop ((q f32-vec) (qo i64) (cent f32-vec) (c i64) (nlist i64) (d i64) (nprobe i64) (metric sym)
@@ -498,11 +502,8 @@
   ;; IVF-Flat reference: rows assigned to cells by the index metric, nprobe best cells scanned exactly.
   (def ann-ivf-topk ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (cent f32-vec) (nlist i64)
                      (q f32-vec) (nq i64) (k i64) (nprobe i64) (metric sym) (bm (? u8-vec))) -> (pair f64-vec i64-vec)
-    (let* ((member (ann-assign x n d cent nlist metric))
-           (probe-fn (lambda ((qi i64))
-                       (mark-loop (coarse-loop q (fx* qi d) cent 0 nlist d nprobe metric nil)
-                                  (i64-vec-make nlist 0)))))
-      (pack-rows (ivf-like-rows x n d ids member probe-fn q nq k metric bm 0 nil) nq k metric)))
+    (let ((member (ann-assign x n d cent nlist metric)))
+      (pack-rows (ivf-like-rows x n d ids member cent nlist nprobe q nq k metric bm 0 nil) nq k metric)))
 
   ;; ---------------------------------------------------------------------------
   ;; Residual product quantization reference (8-bit codes)

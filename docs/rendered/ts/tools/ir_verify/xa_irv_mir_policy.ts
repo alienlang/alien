@@ -2012,7 +2012,8 @@ function xavAmirRtArityAcr(nm: string): bigint {
     } else {
       return -1n;
     }
-  } else if ((al_equal(nm, "rt_acr_poll") ||
+  } else if ((al_equal(nm, "rt_acr_make_ref") ||
+    al_equal(nm, "rt_acr_poll") ||
     al_equal(nm, "rt_acr_recv") ||
     al_equal(nm, "rt_acr_self") ||
     al_equal(nm, "rt_acr_sys_time_ns"))) {

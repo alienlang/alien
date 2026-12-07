@@ -1034,17 +1034,33 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
         alloc_m = nth(1, ext)
         fstore_m = nth(2, ext)
         if (not stringp(d0)):
-            op = iop
-            opstr = (op if stringp(op) else str(op))
-            nalloc = (
-                map_put(({} if (alloc_m is None) else alloc_m), "__hcase__", True)
-                if al_equal(opstr, "h.case")
-                else alloc_m
+            return xa_air_opt_l_sr_void_inst(
+                insts,
+                i,
+                n,
+                valtbl,
+                blocks,
+                tag0_m,
+                ci64_m,
+                cb1_m,
+                not_b1_m,
+                def_m,
+                subst,
+                ext,
+                tmp_id,
+                acc,
+                chg,
+                iop,
+                iargs,
+                ifacts,
+                isrc,
+                iattrs,
+                ins,
+                sub_chg,
+                fit61_m,
+                alloc_m,
+                fstore_m
             )
-            nfstore = (xa_air_opt_l_update_fstore(iargs, valtbl, nalloc) if al_equal(opstr, "l.store") else (None if ((not (fstore_m is None)) and al_truthy(xa_air_opt_l_sr_kills_mem_p(ins))) else fstore_m))
-            next = (ext if (al_eq(nfstore, fstore_m) and al_eq(nalloc, alloc_m)) else [fit61_m, nalloc, nfstore])
-            nchg = (chg if al_truthy(chg) else sub_chg)
-            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, next, tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, sub_chg), nchg)
         else:
             op = iop
             opstr = (op if stringp(op) else str(op))
@@ -1096,6 +1112,9 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 al_equal(str(xa_air_v_dst_type(head(dsts))), "f64") and
                 pairp(args)):
                 return xa_air_opt_l_sr_f64_load(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, args, ins_2, fit61_m, fstore1)
+            elif (al_num_eq(c2, 108) and al_equal(opstr, "l.loadx") and pairp(args)):
+                lxf = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m)
+                return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, (acc_keep if (lxf is None) else xa_air_opt_l_sr_acc(insts, i, lxf, acc, chg, True)), (nchg_keep if al_truthy(nchg_keep) else al_bool((not (lxf is None)))))
             elif (al_num_eq(c2, 117) and
                 al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") and
                 (al_equal(opstr, "l.udiv") or al_equal(opstr, "l.urem")) and
@@ -3697,7 +3716,6 @@ def xa_air_opt_l_build_blkidx(blocks, i, n, acc):
         return xa_air_opt_l_build_blkidx(blocks, al_wrap((i + 1)), n, map_put(acc, xa_air_blk_name(al_vec_ref(blocks, i)), i))
 
 # Copies `blocks[0..nb)` into a list with `extra` appended.
-# local
 def xa_air_opt_l_append_blks(blocks, i, nb, extra, acc):
     if (i >= nb):
         return xa_air_list_to_vec(xa_append_fast(reverse(acc), extra))
@@ -3705,7 +3723,6 @@ def xa_air_opt_l_append_blks(blocks, i, nb, extra, acc):
         return xa_air_opt_l_append_blks(blocks, al_wrap((i + 1)), nb, extra, cons(al_vec_ref(blocks, i), acc))
 
 # True when operand list `ops` references SSA name `v1` or `v2` (strictly tail-recursive worklist).
-# local
 def xa_air_opt_l_sbpos_ops_use2_p(ops, v1, v2):
     if (ops is None):
         return None
@@ -3757,7 +3774,6 @@ def xa_air_opt_l_sbpos_insts_def_hit_p(insts, i, n, pfx, pn, v1, v2):
         return xa_air_opt_l_sbpos_insts_def_hit_p(insts, al_wrap((i + 1)), n, pfx, pn, v1, v2)
 
 # True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
-# local
 def xa_air_opt_l_sbpos_ssa_clash_p(blocks, i, nb, pfx, pn, v1, v2):
     if (i >= nb):
         return None
@@ -3771,7 +3787,6 @@ def xa_air_opt_l_sbpos_ssa_clash_p(blocks, i, nb, pfx, pn, v1, v2):
             return xa_air_opt_l_sbpos_ssa_clash_p(blocks, al_wrap((i + 1)), nb, pfx, pn, v1, v2)
 
 # True when any block other than `skip-b` references `v1` or `v2`.
-# local
 def xa_air_opt_l_sbpos_used_other_p(blocks, i, nb, skip_b, v1, v2):
     if (i >= nb):
         return None
@@ -3807,7 +3822,6 @@ def xa_air_opt_l_sbpos_lead_gated_call_p(insts, i, n):
             return None
 
 # True when block `lt-idx` unconditionally raises a Tier-1 sandbox capability trap when `sandbox == 2`.
-# local
 def xa_air_opt_l_sbpos_is_sbtrap_blk_p(blocks, lt_idx):
     if (lt_idx is None):
         return None
@@ -3830,7 +3844,6 @@ def xa_air_opt_l_sbpos_is_sbtrap_blk_p(blocks, lt_idx):
 
 # Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
 # with computed exit state, else `nil`.
-# local
 def xa_air_opt_l_sbpos_pred_sb_mix(ps, dst_b, blocks, out_m, blkidx, info, has_t, has_nil):
     if (ps is None):
         if (al_truthy(has_t) and al_truthy(has_nil)):
@@ -3894,7 +3907,6 @@ def xa_air_opt_l_sbpos_pred_sb_mix(ps, dst_b, blocks, out_m, blkidx, info, has_t
             return None
 
 # Builds fresh pre-check block params and forwarding var args mirroring `bparams`.
-# local
 def xa_air_opt_l_sbpos_mk_pre_params(bparams, pfx, k, pacc, aacc):
     if (bparams is None):
         return cons(reverse(pacc), reverse(aacc))
@@ -3907,7 +3919,6 @@ def xa_air_opt_l_sbpos_mk_pre_params(bparams, pfx, k, pacc, aacc):
         return xa_air_opt_l_sbpos_mk_pre_params(tail(bparams), pfx, al_wrap((k + 1)), cons(qp, pacc), cons([sym("var"), qnm], aacc))
 
 # Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`.
-# local
 def xa_air_opt_l_sbpos_redir_preds(ps, dst_b, pre_name, blocks, out_m, blkidx, info, blks_m):
     if (ps is None):
         return blks_m
@@ -4114,7 +4125,12 @@ def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
                     if (al_len(blks_m) > 0):
                         return cons(xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None), True)
                     else:
-                        sblks = xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, info, nb)
+                        s1 = xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, info, nb)
+                        sblks = (
+                            xa_air_opt_l_sbpos_try_split_hdr(rpo, blocks, preds, in_m, out_m, blkidx, info, nb)
+                            if (s1 is None)
+                            else s1
+                        )
                         if (sblks is None):
                             return cons(blocks, None)
                         else:

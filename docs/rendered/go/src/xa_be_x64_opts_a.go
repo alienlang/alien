@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4097,6 +4097,946 @@ func xaBeX64LoopLayout(xs any, ref any, coldFirst any, has51P any, jm0 any) any 
 		return dup
 	} else {
 		return alCons(xaBeX64DupRetJumps(alHead(dup), rets, coldFirst, nil, nil), alTail(dup))
+	}
+}
+
+// Bitmask of callee-saved GPRs (`rbx=3, r12..r15`) written by `ins`, or `61448` (all five) for unlisted ops.
+// Returning direct calls (op 9) preserve `saved-cs` in uncounted frames (`r12`/`r13` only enter `saved-cs` in NHR).
+// local
+func xaBeX64FcsWriteCsMask(ins any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 3, 5, 6, 7, 8, 9, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 50, 51, 52, 63, 64, 65, 66, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 188, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206:
+		return 0
+	case 1, 2, 4, 11, 12, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163, 177, 183, 187, 189:
+		r := nth(1, ins)
+		if ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15)) {
+			return alWrap(alShl(1, r))
+		} else {
+			return 0
+		}
+	case 76, 140, 145:
+		r := nth(2, ins)
+		if ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15)) {
+			return alWrap(alShl(1, r))
+		} else {
+			return 0
+		}
+	case 72, 73, 74:
+		r := nth(3, ins)
+		if ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15)) {
+			return alWrap(alShl(1, r))
+		} else {
+			return 0
+		}
+	default:
+		return 61448
+	}
+}
+
+// Skip leading entry labels and match canonical uncounted prologue; returns `(list rev-prefix saves tail)` or nil.
+func xaBeX64FcsSplitPro(xs any, acc any) any {
+	if (xs == nil) {
+		return nil
+	} else if (alHead(alHead(xs)) == 0) {
+		return xaBeX64FcsSplitPro(alTail(xs), alCons(alHead(xs), acc))
+	} else if (alEqual(alHead(xs), []any{18, 5}) &&
+		pairp(alTail(xs)) &&
+		alEqual(alHead(alTail(xs)), []any{1, 5, 4}) &&
+		pairp(alTail(alTail(xs))) &&
+		pairp(alHead(alTail(alTail(xs)))) &&
+		(alHead(alHead(alTail(alTail(xs)))) == 20)) {
+		a1 := alCons(alHead(alTail(alTail(xs))), alCons(alHead(alTail(xs)), alCons(alHead(xs), acc)))
+		r0 := alTail(alTail(alTail(xs)))
+		hasSub := (pairp(r0) && pairp(alHead(r0)) && (alHead(alHead(r0)) == 12) && (nth(1, alHead(r0)) == 4))
+		a2 := func() any { if alTruthy(hasSub) { return alCons(alHead(r0), a1) }; return a1 }()
+		r1 := func() any { if alTruthy(hasSub) { return alTail(r0) }; return r0 }()
+		return xaBeX64FcsMatchSaves(r1, map[any]any{}, nil, a2)
+	} else {
+		return nil
+	}
+}
+
+// Match consecutive callee-saved prologue stores `(3 5 off cs)` into `(list rev-prefix saves tail)`.
+// local
+func xaBeX64FcsMatchSaves(xs any, seen any, saves any, acc any) any {
+	if (pairp(xs) &&
+		pairp(alHead(xs)) &&
+		(alHead(alHead(xs)) == 3) &&
+		(nth(1, alHead(xs)) == 5) &&
+		(nth(2, alHead(xs)) < -8) &&
+		alTruthy(func() any {
+			r := nth(3, alHead(xs))
+			return (((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15)) && (!(alHas(seen, r))))
+		}())) {
+		off := nth(2, alHead(xs))
+		r := nth(3, alHead(xs))
+		return xaBeX64FcsMatchSaves(
+			alTail(xs),
+			alPut(seen, r, true),
+			alCons(alCons(off, r), saves),
+			alCons(alHead(xs), acc),
+		)
+	} else if (saves == nil) {
+		return nil
+	} else {
+		return []any{acc, reverse(saves), xs}
+	}
+}
+
+// Walk consecutive entry `(3 5 off src)` spills, `(1 dst src)` moves, and unreferenced entry labels recording origins
+// and chronological `cs-ord` (so duplicate coalescing always keeps the earliest-defined callee-saved register).
+// local
+func xaBeX64FcsScanEntry(xs any, refLbls any, savedCs any, savedOffs any, safeMin any, valM any, slotM any, csM any, csOrd any, acc any) any {
+	if (xs == nil) {
+		return []any{acc, slotM, csM, xs, reverse(csOrd)}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) && (!(alHas(refLbls, nth(1, ins))))) {
+			return xaBeX64FcsScanEntry(
+				alTail(xs),
+				refLbls,
+				savedCs,
+				savedOffs,
+				safeMin,
+				valM,
+				slotM,
+				csM,
+				csOrd,
+				alCons(ins, acc),
+			)
+		} else if ((op == 3) &&
+			(nth(1, ins) == 5) &&
+			(nth(2, ins) < -8) &&
+			(nth(2, ins) >= safeMin) &&
+			(!(alHas(savedOffs, nth(2, ins)))) &&
+			(!(nth(3, ins) == 4)) &&
+			(!(nth(3, ins) == 5))) {
+			off := nth(2, ins)
+			src := nth(3, ins)
+			orig := func() any { if alHas(valM, src) { return alGet(valM, src) }; return src }()
+			sm1 := alPut(slotM, off, func() any { if alHas(slotM, off) { return -1 }; return orig }())
+			return xaBeX64FcsScanEntry(
+				alTail(xs),
+				refLbls,
+				savedCs,
+				savedOffs,
+				safeMin,
+				valM,
+				sm1,
+				csM,
+				csOrd,
+				alCons(ins, acc),
+			)
+		} else if ((op == 1) &&
+			(!(nth(1, ins) == 4)) &&
+			(!(nth(1, ins) == 5)) &&
+			(!(nth(2, ins) == 4)) &&
+			(!(nth(2, ins) == 5))) {
+			dst := nth(1, ins)
+			src := nth(2, ins)
+			orig := func() any { if alHas(valM, src) { return alGet(valM, src) }; return src }()
+			vm1 := alPut(valM, dst, orig)
+			isCs := alHas(savedCs, dst)
+			cm1 := func() any { if alTruthy(isCs) { return alPut(csM, dst, func() any { if alHas(csM, dst) { return -1 }; return orig }()) }; return csM }()
+			co1 := func() any { if (alTruthy(isCs) && (!(alHas(csM, dst)))) { return alCons(dst, csOrd) }; return csOrd }()
+			return xaBeX64FcsScanEntry(
+				alTail(xs),
+				refLbls,
+				savedCs,
+				savedOffs,
+				safeMin,
+				vm1,
+				slotM,
+				cm1,
+				co1,
+				alCons(ins, acc),
+			)
+		} else {
+			return []any{acc, slotM, csM, xs, reverse(csOrd)}
+		}
+	}
+}
+
+// Build initial `off -> cs` candidate map from entry spills and callee-saved moves sharing an entry origin.
+// local
+func xaBeX64FcsBuildCands(offs any, slotM any, csKs any, csM any, acc any) any {
+	if (offs == nil) {
+		return acc
+	} else {
+		off := alHead(offs)
+		orig := alGet(slotM, off)
+		hit := func() any { if (orig < 0) { return -1 }; return xaBeX64FcsFindCs(csKs, csM, orig) }()
+		return xaBeX64FcsBuildCands(
+			alTail(offs),
+			slotM,
+			csKs,
+			csM,
+			func() any { if (hit >= 0) { return alPut(acc, off, hit) }; return acc }(),
+		)
+	}
+}
+
+// Find a callee-saved register in `cs-ks` whose entry origin equals `orig`, or -1.
+// local
+func xaBeX64FcsFindCs(ks any, csM any, orig any) any {
+	if (ks == nil) {
+		return -1
+	} else if (alGet(csM, alHead(ks)) == orig) {
+		return alHead(ks)
+	} else {
+		return xaBeX64FcsFindCs(alTail(ks), csM, orig)
+	}
+}
+
+// Match an epilogue restore suffix (0..6 restores matching `save-m` followed by `mov rsp,rbp; pop rbp; ret`).
+// local
+func xaBeX64FcsEpiTail(xs any, saveM any, n any) any {
+	if (n > 6) {
+		return nil
+	} else if (pairp(xs) &&
+		alEqual(alHead(xs), []any{1, 4, 5}) &&
+		pairp(alTail(xs)) &&
+		alEqual(alHead(alTail(xs)), []any{19, 5}) &&
+		pairp(alTail(alTail(xs))) &&
+		alEqual(alHead(alTail(alTail(xs))), []any{21})) {
+		return alTail(alTail(alTail(xs)))
+	} else if (pairp(xs) &&
+		(alHead(alHead(xs)) == 2) &&
+		(nth(2, alHead(xs)) == 5) &&
+		alTruthy(func() any {
+			r := nth(1, alHead(xs))
+			off := nth(3, alHead(xs))
+			return (alHas(saveM, r) && (alGet(saveM, r) == off))
+		}())) {
+		return xaBeX64FcsEpiTail(alTail(xs), saveM, alWrap((n + 1)))
+	} else {
+		return nil
+	}
+}
+
+// Drop every `off -> cs` entry in `cands` whose slot overlaps `[d, d+sz)` or whose register bit is in `wmask`.
+// local
+func xaBeX64FcsPrune(ks any, cands any, d any, sz any, wmask any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		off := alHead(ks)
+		cs := alGet(cands, off)
+		slotHit := ((!(d == nil)) && (alWrap((d + sz)) > off) && (d < alWrap((off + 8))))
+		regHit := (!((wmask & alWrap(alShl(1, cs))) == 0))
+		return xaBeX64FcsPrune(
+			alTail(ks),
+			cands,
+			d,
+			sz,
+			wmask,
+			func() any { if (alTruthy(slotHit) || alTruthy(regHit)) { return acc }; return alPut(acc, off, cs) }(),
+		)
+	}
+}
+
+// Validate `cands` over the entire post-entry body, dropping any candidate whose slot or callee-saved reg is written.
+// local
+func xaBeX64FcsValidate(xs any, cands any, saveM any) any {
+	if ((xs == nil) || (alLen(cands) == 0)) {
+		return cands
+	} else if (!(xaBeX64FcsEpiTail(xs, saveM, 0) == nil)) {
+		return xaBeX64FcsValidate(xaBeX64FcsEpiTail(xs, saveM, 0), cands, saveM)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 14) && (nth(2, ins) == 5)) {
+			return map[any]any{}
+		} else if ((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5))) {
+			return map[any]any{}
+		} else if (((op == 41) || (op == 43) || (op == 45) || (op == 188) || (op == 190)) &&
+			((nth(1, ins) == 5) || (nth(2, ins) == 5))) {
+			return map[any]any{}
+		} else {
+			stBp := alAnd(
+				func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case 3, 39, 136, 144, 142, 72, 73, 74, 96, 98, 115, 151, 107, 122, 128:
+						return true
+					default:
+						return nil
+					}
+				}(),
+				func() any {
+					return (nth(1, ins) == 5)
+				},
+			)
+			d := func() any { if alTruthy(stBp) { return nth(2, ins) }; return nil }()
+			sz := func() any {
+				if (!alTruthy(stBp)) {
+					return 0
+				} else if ((op == 107) || (op == 122) || (op == 128)) {
+					return 32
+				} else if ((op == 98) || (op == 151)) {
+					return 16
+				} else {
+					return 8
+				}
+			}()
+			wm := xaBeX64FcsWriteCsMask(ins)
+			c1 := func() any { if (alTruthy(stBp) || (!(wm == 0))) { return xaBeX64FcsPrune(mapKeys(cands), cands, d, sz, wm, map[any]any{}) }; return cands }()
+			return xaBeX64FcsValidate(alTail(xs), c1, saveM)
+		}
+	}
+}
+
+// Rewrite `(2 dst 5 off)` reloads in `xs` to `(1 dst cs)` for each proven invariant `off -> cs` in `cands`.
+// local
+func xaBeX64FcsRewrite(xs any, cands any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		if ((alHead(ins) == 2) && (nth(2, ins) == 5) && alHas(cands, nth(3, ins))) {
+			return xaBeX64FcsRewrite(
+				alTail(xs),
+				cands,
+				alCons([]any{1, nth(1, ins), alGet(cands, nth(3, ins))}, acc),
+			)
+		} else {
+			return xaBeX64FcsRewrite(alTail(xs), cands, alCons(ins, acc))
+		}
+	}
+}
+
+// Build maps `saved-cs` (`cs -> off`) and `saved-offs` (`off -> t`) from prologue `saves`.
+func xaBeX64FcsSaveMaps(saves any, csm any, offm any) any {
+	if (saves == nil) {
+		return alCons(csm, offm)
+	} else {
+		return xaBeX64FcsSaveMaps(
+			alTail(saves),
+			alPut(csm, alTail(alHead(saves)), alHead(alHead(saves))),
+			alPut(offm, alHead(alHead(saves)), true),
+		)
+	}
+}
+
+// Build `cs1 -> cs2` duplicate map for pairs of invariant entry callee-saved registers sharing the same origin.
+// local
+func xaBeX64FcsBuildDupCs(ks any, csM any, seen any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		cs := alHead(ks)
+		orig := alGet(csM, cs)
+		if (orig < 0) {
+			return xaBeX64FcsBuildDupCs(alTail(ks), csM, seen, acc)
+		} else if alHas(seen, orig) {
+			return xaBeX64FcsBuildDupCs(alTail(ks), csM, seen, alPut(acc, cs, alGet(seen, orig)))
+		} else {
+			return xaBeX64FcsBuildDupCs(alTail(ks), csM, alPut(seen, orig, cs), acc)
+		}
+	}
+}
+
+// Substitute every register occurrence of key `cs1` -> `cs2` in `dup-m` across straight-line/body instruction `ins`.
+// local
+func xaBeX64FcsSubstReg(r any, dupM any) any {
+	if (numberp(r) && alHas(dupM, r)) {
+		return alGet(dupM, r)
+	} else {
+		return r
+	}
+}
+
+// Substitute register operands of `ins` using `dup-m` (returns `(cons ok new-ins)`; `ok=nil` on unmodeled op).
+// Passthrough ops (`0 5 6 7 8 9 20 21 50 51 52 75 150 186 191`) have zero callee-saved GPR operands per xa_ir_asm_enc;
+// `18` (`push r`) and `19` (`pop r`) intentionally bail out via `else`.
+// local
+func xaBeX64FcsSubstIns(ins any, dupM any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 5, 6, 7, 8, 9, 20, 21, 50, 51, 52, 75, 150, 186, 191:
+		return alCons(true, ins)
+	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 78, 139, 189, 163:
+		return alCons(true, []any{op, xaBeX64FcsSubstReg(nth(1, ins), dupM), xaBeX64FcsSubstReg(nth(2, ins), dupM)})
+	case 2, 14, 38, 135, 143:
+		return alCons(true, []any{
+			op,
+			xaBeX64FcsSubstReg(nth(1, ins), dupM),
+			xaBeX64FcsSubstReg(nth(2, ins), dupM),
+			nth(3, ins),
+		})
+	case 3, 39, 136, 144, 72, 73, 74:
+		return alCons(true, []any{
+			op,
+			xaBeX64FcsSubstReg(nth(1, ins), dupM),
+			nth(2, ins),
+			xaBeX64FcsSubstReg(nth(3, ins), dupM),
+		})
+	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 137, 183:
+		return alCons(true, []any{op, xaBeX64FcsSubstReg(nth(1, ins), dupM), nth(2, ins)})
+	case 57, 58, 61, 62, 63, 64, 65, 66, 67, 138, 141:
+		return alCons(true, []any{op, xaBeX64FcsSubstReg(nth(1, ins), dupM)})
+	case 142:
+		return alCons(true, []any{op, xaBeX64FcsSubstReg(nth(1, ins), dupM), nth(2, ins), nth(3, ins)})
+	case 15, 16, 70:
+		return alCons(true, []any{op, xaBeX64FcsSubstReg(nth(1, ins), dupM), nth(2, ins)})
+	case 17, 71:
+		return alCons(true, []any{op, nth(1, ins), xaBeX64FcsSubstReg(nth(2, ins), dupM)})
+	case 40, 42, 44, 120, 187, 41, 43, 45, 188:
+		a1 := xaBeX64FcsSubstReg(nth(1, ins), dupM)
+		a2 := xaBeX64FcsSubstReg(nth(2, ins), dupM)
+		a3 := xaBeX64FcsSubstReg(nth(3, ins), dupM)
+		return alCons(true, func() any { if pairp(alTail(alTail(alTail(alTail(ins))))) { return []any{op, a1, a2, a3, nth(4, ins)} }; return []any{op, a1, a2, a3} }())
+	case 148, 190:
+		return alCons(true, []any{
+			op,
+			xaBeX64FcsSubstReg(nth(1, ins), dupM),
+			xaBeX64FcsSubstReg(nth(2, ins), dupM),
+			xaBeX64FcsSubstReg(nth(3, ins), dupM),
+			nth(4, ins),
+			nth(5, ins),
+		})
+	case 76, 145:
+		return alCons(true, []any{
+			op,
+			nth(1, ins),
+			xaBeX64FcsSubstReg(nth(2, ins), dupM),
+			xaBeX64FcsSubstReg(nth(3, ins), dupM),
+		})
+	case 77:
+		return alCons(true, []any{
+			op,
+			xaBeX64FcsSubstReg(nth(1, ins), dupM),
+			xaBeX64FcsSubstReg(nth(2, ins), dupM),
+			nth(3, ins),
+		})
+	case 140:
+		return alCons(true, []any{op, nth(1, ins), xaBeX64FcsSubstReg(nth(2, ins), dupM)})
+	default:
+		return alCons(nil, ins)
+	}
+}
+
+// Prune any `cs1 -> cs2` pair from `dup-m` where either `cs1` or `cs2` is written in `xs` (outside epilogues).
+// local
+func xaBeX64FcsValDup(xs any, dupM any, saveM any) any {
+	if ((xs == nil) || (alLen(dupM) == 0)) {
+		return dupM
+	} else if (!(xaBeX64FcsEpiTail(xs, saveM, 0) == nil)) {
+		return xaBeX64FcsValDup(xaBeX64FcsEpiTail(xs, saveM, 0), dupM, saveM)
+	} else {
+		ins := alHead(xs)
+		wm := xaBeX64FcsWriteCsMask(ins)
+		d1 := func() any { if (wm == 0) { return dupM }; return xaBeX64FcsPruneDup(mapKeys(dupM), dupM, wm, map[any]any{}) }()
+		return xaBeX64FcsValDup(alTail(xs), d1, saveM)
+	}
+}
+
+// Filter `dup-m` dropping any `cs1 -> cs2` where either `cs1` or `cs2` appears in `wmask`.
+// local
+func xaBeX64FcsPruneDup(ks any, dupM any, wmask any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		c1 := alHead(ks)
+		c2 := alGet(dupM, c1)
+		return xaBeX64FcsPruneDup(
+			alTail(ks),
+			dupM,
+			wmask,
+			func() any { if (((wmask & alWrap(alShl(1, c1))) == 0) && ((wmask & alWrap(alShl(1, c2))) == 0)) { return alPut(acc, c1, c2) }; return acc }(),
+		)
+	}
+}
+
+// Rewrite body `xs` substituting `dup-m` (leaving epilogues intact); returns rewritten list or nil on unmodeled op.
+// local
+func xaBeX64FcsRewriteDup(xs any, dupM any, saveM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (!(xaBeX64FcsEpiTail(xs, saveM, 0) == nil)) {
+		et := xaBeX64FcsEpiTail(xs, saveM, 0)
+		return xaBeX64FcsRewriteDup(et, dupM, saveM, xaBeX64FcsPushUntil(xs, et, acc))
+	} else {
+		sr := xaBeX64FcsSubstIns(alHead(xs), dupM)
+		if (alHead(sr) == nil) {
+			return nil
+		} else {
+			return xaBeX64FcsRewriteDup(alTail(xs), dupM, saveM, alCons(alTail(sr), acc))
+		}
+	}
+}
+
+// Push elements of `xs` onto `acc` until `eq` to `stop`.
+// local
+func xaBeX64FcsPushUntil(xs any, stop any, acc any) any {
+	if ((xs == nil) || alEq(xs, stop)) {
+		return acc
+	} else {
+		return xaBeX64FcsPushUntil(alTail(xs), stop, alCons(alHead(xs), acc))
+	}
+}
+
+// Drop entry `(1 cs1 src)` moves in reversed post-prologue `rev-ent` for eliminated duplicate regs in `dup-m`,
+// and substitute `cs1 -> cs2` in any remaining entry move/spill reading `cs1`.
+// local
+func xaBeX64FcsDropDupEntry(revEnt any, dupM any, acc any) any {
+	if (revEnt == nil) {
+		return acc
+	} else {
+		ins := alHead(revEnt)
+		op := alHead(ins)
+		if ((op == 1) && alHas(dupM, nth(1, ins))) {
+			return xaBeX64FcsDropDupEntry(alTail(revEnt), dupM, acc)
+		} else if (op == 1) {
+			return xaBeX64FcsDropDupEntry(
+				alTail(revEnt),
+				dupM,
+				alCons([]any{1, nth(1, ins), xaBeX64FcsSubstReg(nth(2, ins), dupM)}, acc),
+			)
+		} else if (op == 3) {
+			return xaBeX64FcsDropDupEntry(
+				alTail(revEnt),
+				dupM,
+				alCons([]any{3, nth(1, ins), nth(2, ins), xaBeX64FcsSubstReg(nth(3, ins), dupM)}, acc),
+			)
+		} else {
+			return xaBeX64FcsDropDupEntry(alTail(revEnt), dupM, alCons(ins, acc))
+		}
+	}
+}
+
+// Forward function-invariant entry spill slots `[rbp+off]` to callee-saved registers holding the same entry value,
+// and coalesce duplicate invariant entry callee-saved registers (`cs1 -> cs2`) so `trim-framed-cs` can drop `cs1`.
+// Runs only on uncounted framed functions (`counted-p == nil` strictly implies `n-tot == 0`, zero GC-rooted slots per
+// `xa-be-x64-build-frame-opts`) without `l.fp.get`, before forward peephole copy propagation.
+func xaBeX64FwdConstSlots(irList any, refLbls any, fr any, safeSlotMin any, hasFpGetP any) any {
+	if ((irList == nil) ||
+		alTruthy(hasFpGetP) ||
+		alTruthy(xaBeX64FrCountedP(fr)) ||
+		(!(xaBeX64FrNTot(fr) == 0)) ||
+		alTruthy(xaBeX64FrFramelessP(fr))) {
+		return irList
+	} else {
+		sp := xaBeX64FcsSplitPro(irList, nil)
+		if (sp == nil) {
+			return irList
+		} else {
+			sms := xaBeX64FcsSaveMaps(nth(1, sp), map[any]any{}, map[any]any{})
+			er := xaBeX64FcsScanEntry(
+				nth(2, sp),
+				refLbls,
+				alHead(sms),
+				alTail(sms),
+				safeSlotMin,
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				nil,
+				nil,
+			)
+			csOrd := nth(4, er)
+			c0 := xaBeX64FcsBuildCands(mapKeys(nth(1, er)), nth(1, er), csOrd, nth(2, er), map[any]any{})
+			c1 := func() any { if (alLen(c0) == 0) { return c0 }; return xaBeX64FcsValidate(nth(3, er), c0, alHead(sms)) }()
+			b1 := func() any { if (alLen(c1) == 0) { return nth(3, er) }; return xaBeX64FcsRewrite(nth(3, er), c1, nil) }()
+			d0 := xaBeX64FcsBuildDupCs(csOrd, nth(2, er), map[any]any{}, map[any]any{})
+			d1 := func() any { if (alLen(d0) == 0) { return d0 }; return xaBeX64FcsValDup(b1, d0, alHead(sms)) }()
+			b2 := func() any { if (alLen(d1) == 0) { return nil }; return xaBeX64FcsRewriteDup(b1, d1, alHead(sms), nil) }()
+			if (!(b2 == nil)) {
+				return xaRevPrepend(nth(0, sp), xaAppendFast(xaBeX64FcsDropDupEntry(nth(0, er), d1, nil), b2))
+			} else if (alLen(c1) > 0) {
+				return xaRevPrepend(nth(0, sp), xaRevPrepend(nth(0, er), b1))
+			} else {
+				return irList
+			}
+		}
+	}
+}
+
+// True when `(0 lbl)` is followed within `fuel` call-free instructions by a backward branch to `lbl` (tight inner loop).
+func xaBeX64PpTightLoopP(lbl any, xs any, fuel int64) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 5) || (op == 6)) && alEqual(nth(2, ins), lbl)) {
+			return true
+		} else if (((op == 7) || (op == 8)) && alEqual(nth(1, ins), lbl)) {
+			return true
+		} else if ((op == 9) || (op == 21) || (op == 59) || (op == 60)) {
+			return nil
+		} else {
+			return xaBeX64PpTightLoopP(lbl, alTail(xs), alWrap((fuel - 1)))
+		}
+	}
+}
+
+// True when `r11` (11) is definitely dead (written or clobbered by call/ret before any read) in `xs` (checking branches via `lt-m`).
+func xaBeX64CrfR11DeadP(xs any, ltM any, fuel int64) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 9) || (op == 21)) {
+			return true
+		} else if ((op == 4) && (nth(1, ins) == 11)) {
+			return true
+		} else if (((op == 27) || (op == 163)) && (nth(1, ins) == 11) && (nth(2, ins) == 11)) {
+			return true
+		} else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+			(nth(1, ins) == 11) &&
+			(!(nth(2, ins) == 11))) {
+			return true
+		} else if (((op == 40) || (op == 42) || (op == 44) || (op == 148) || (op == 187)) &&
+			(nth(1, ins) == 11) &&
+			(!(nth(2, ins) == 11)) &&
+			(!(nth(3, ins) == 11))) {
+			return true
+		} else if (op == 0) {
+			return xaBeX64CrfR11DeadP(alTail(xs), ltM, alWrap((fuel - 1)))
+		} else if ((op == 5) || (op == 6)) {
+			tgt := alGet(ltM, nth(2, ins))
+			return alAnd(
+				(!(tgt == nil)),
+				func() any {
+					return alAnd(
+						((alHead(alHead(tgt)) == 9) ||
+							(alHead(alHead(tgt)) == 21) ||
+							((alHead(alHead(tgt)) == 4) && (nth(1, alHead(tgt)) == 11))),
+						func() any {
+							return xaBeX64CrfR11DeadP(alTail(xs), ltM, alWrap((fuel - 1)))
+						},
+					)
+				},
+			)
+		} else if ((op == 7) || (op == 8)) {
+			tgt := alGet(ltM, nth(1, ins))
+			return ((!(tgt == nil)) && ((alHead(alHead(tgt)) == 9) || (alHead(alHead(tgt)) == 21)))
+		} else if ((op == 59) || (op == 60)) {
+			return nil
+		} else if ((op == 1) ||
+			(op == 2) ||
+			(op == 14) ||
+			(op == 22) ||
+			(op == 23) ||
+			(op == 24) ||
+			(op == 25) ||
+			(op == 26) ||
+			(op == 27) ||
+			(op == 28) ||
+			(op == 38) ||
+			(op == 135) ||
+			(op == 143) ||
+			(op == 163)) {
+			if ((nth(1, ins) == 11) || (nth(2, ins) == 11)) {
+				return nil
+			} else {
+				return xaBeX64CrfR11DeadP(alTail(xs), ltM, alWrap((fuel - 1)))
+			}
+		} else if ((op == 3) || (op == 39) || (op == 136) || (op == 144)) {
+			if ((nth(1, ins) == 11) || (nth(3, ins) == 11)) {
+				return nil
+			} else {
+				return xaBeX64CrfR11DeadP(alTail(xs), ltM, alWrap((fuel - 1)))
+			}
+		} else if ((op == 4) ||
+			(op == 10) ||
+			(op == 11) ||
+			(op == 12) ||
+			(op == 13) ||
+			(op == 31) ||
+			(op == 32) ||
+			(op == 33) ||
+			(op == 34) ||
+			(op == 35) ||
+			(op == 36) ||
+			(op == 142)) {
+			if (nth(1, ins) == 11) {
+				return nil
+			} else {
+				return xaBeX64CrfR11DeadP(alTail(xs), ltM, alWrap((fuel - 1)))
+			}
+		} else if ((op == 40) ||
+			(op == 41) ||
+			(op == 42) ||
+			(op == 43) ||
+			(op == 44) ||
+			(op == 45) ||
+			(op == 148) ||
+			(op == 187) ||
+			(op == 188) ||
+			(op == 190)) {
+			if ((nth(1, ins) == 11) || (nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+				return nil
+			} else {
+				return xaBeX64CrfR11DeadP(alTail(xs), ltM, alWrap((fuel - 1)))
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when RFLAGS is dead (overwritten before any flag-reading op) in straight-line `xs` (up to `fuel` ops).
+func xaBeX64PpFlagsDeadP(xs any, fuel int64) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 9) ||
+			(op == 21) ||
+			(op == 10) ||
+			(op == 11) ||
+			(op == 12) ||
+			(op == 13) ||
+			(op == 22) ||
+			(op == 23) ||
+			(op == 24) ||
+			(op == 25) ||
+			(op == 26) ||
+			(op == 27) ||
+			(op == 28) ||
+			(op == 31) ||
+			(op == 32) ||
+			(op == 33) ||
+			(op == 34) ||
+			(op == 35) ||
+			(op == 36) ||
+			(op == 163)) {
+			return true
+		} else if ((op == 5) ||
+			(op == 6) ||
+			(op == 7) ||
+			(op == 8) ||
+			(op == 76) ||
+			(op == 140) ||
+			(op == 29) ||
+			(op == 30)) {
+			return nil
+		} else if ((op == 0) ||
+			(op == 1) ||
+			(op == 2) ||
+			(op == 3) ||
+			(op == 4) ||
+			(op == 14) ||
+			(op == 38) ||
+			(op == 39) ||
+			(op == 40) ||
+			(op == 41) ||
+			(op == 42) ||
+			(op == 43) ||
+			(op == 44) ||
+			(op == 45) ||
+			(op == 51) ||
+			(op == 191) ||
+			(op == 135) ||
+			(op == 136) ||
+			(op == 142) ||
+			(op == 143) ||
+			(op == 144) ||
+			(op == 148) ||
+			(op == 187) ||
+			(op == 188)) {
+			return xaBeX64PpFlagsDeadP(alTail(xs), alWrap((fuel - 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Scan a framed `no-tc`+`noguard` body collecting callee-saved regs referenced outside exact save/restore slots.
+// local
+func xaBeX64FramedUsedCs(xs any, saveM any, used any) any {
+	if (xs == nil) {
+		return used
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 2) &&
+			(nth(2, ins) == 5) &&
+			alHas(saveM, nth(1, ins)) &&
+			(alGet(saveM, nth(1, ins)) == nth(3, ins))) {
+			return xaBeX64FramedUsedCs(alTail(xs), saveM, used)
+		} else if (alEqual(ins, []any{1, 4, 5}) || alEqual(ins, []any{19, 5}) || alEqual(ins, []any{18, 5})) {
+			return xaBeX64FramedUsedCs(alTail(xs), saveM, used)
+		} else {
+			return xaBeX64FramedUsedCs(alTail(xs), saveM, (used | xaBeX64CrfInsCsMask(ins)))
+		}
+	}
+}
+
+// Rewrite a callee-saved reg `cs` to `r11` (11) across `xs` when every non-save/restore use of `cs` lies in a short
+// `r11`-free copy pair `(2 cs b1 d1) [optional (14/148 ...)] (3/188 ... cs)`. Returns rewritten `xs` or nil.
+// local
+func xaBeX64CrfDemoteOne(xs any, cs any, saveOff any, ltM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) == saveOff) && (nth(3, ins) == cs)) {
+			return xaBeX64CrfDemoteOne(alTail(xs), cs, saveOff, ltM, alCons(ins, acc))
+		} else if ((op == 2) && (nth(1, ins) == cs) && (nth(2, ins) == 5) && (nth(3, ins) == saveOff)) {
+			return xaBeX64CrfDemoteOne(alTail(xs), cs, saveOff, ltM, alCons(ins, acc))
+		} else if (alEqual(ins, []any{18, 5}) || alEqual(ins, []any{19, 5}) || (op == 20)) {
+			return xaBeX64CrfDemoteOne(alTail(xs), cs, saveOff, ltM, alCons(ins, acc))
+		} else if ((op == 2) &&
+			(nth(1, ins) == cs) &&
+			(!(nth(2, ins) == cs)) &&
+			(!(nth(2, ins) == 11)) &&
+			pairp(alTail(xs))) {
+			i1 := alHead(alTail(xs))
+			op1 := alHead(i1)
+			skip1 := (((op1 == 14) || (op1 == 148)) &&
+				(!(nth(1, i1) == cs)) &&
+				(!(nth(1, i1) == 11)) &&
+				(!(nth(2, i1) == cs)) &&
+				(!(nth(2, i1) == 11)) &&
+				((op1 == 14) || ((!(nth(3, i1) == cs)) && (!(nth(3, i1) == 11)))) &&
+				pairp(alTail(alTail(xs))))
+			st := func() any { if alTruthy(skip1) { return alHead(alTail(alTail(xs))) }; return i1 }()
+			sop := alHead(st)
+			rest := func() any { if alTruthy(skip1) { return alTail(alTail(alTail(xs))) }; return alTail(alTail(xs)) }()
+			nld := []any{2, 11, nth(2, ins), nth(3, ins)}
+			if ((sop == 3) &&
+				(nth(3, st) == cs) &&
+				(!(nth(1, st) == cs)) &&
+				(!(nth(1, st) == 11)) &&
+				alTruthy(xaBeX64CrfR11DeadP(rest, ltM, 64))) {
+				nst := []any{3, nth(1, st), nth(2, st), 11}
+				return xaBeX64CrfDemoteOne(
+					rest,
+					cs,
+					saveOff,
+					ltM,
+					func() any { if alTruthy(skip1) { return alCons(nst, alCons(i1, alCons(nld, acc))) }; return alCons(nst, alCons(nld, acc)) }(),
+				)
+			} else if ((sop == 188) &&
+				(nth(3, st) == cs) &&
+				(!(nth(1, st) == cs)) &&
+				(!(nth(1, st) == 11)) &&
+				(!(nth(2, st) == cs)) &&
+				(!(nth(2, st) == 11)) &&
+				alTruthy(xaBeX64CrfR11DeadP(rest, ltM, 64))) {
+				nst := func() any { if pairp(alTail(alTail(alTail(alTail(st))))) { return []any{188, nth(1, st), nth(2, st), 11, nth(4, st)} }; return []any{188, nth(1, st), nth(2, st), 11} }()
+				return xaBeX64CrfDemoteOne(
+					rest,
+					cs,
+					saveOff,
+					ltM,
+					func() any { if alTruthy(skip1) { return alCons(nst, alCons(i1, alCons(nld, acc))) }; return alCons(nst, alCons(nld, acc)) }(),
+				)
+			} else {
+				return nil
+			}
+		} else if (!((xaBeX64CrfInsCsMask(ins) & alWrap(alShl(1, cs))) == 0)) {
+			return nil
+		} else {
+			return xaBeX64CrfDemoteOne(alTail(xs), cs, saveOff, ltM, alCons(ins, acc))
+		}
+	}
+}
+
+// Try to demote each callee-saved reg in `kept` to `r11` (eliminating `push`/`pop`); returns `(cons new-ir new-kept)`.
+func xaBeX64CrfDemoteLoop(ir any, kept any, ltM any, accKept any) any {
+	if (kept == nil) {
+		return alCons(ir, reverse(accKept))
+	} else {
+		sv := alHead(kept)
+		dem := xaBeX64CrfDemoteOne(ir, alTail(sv), alHead(sv), ltM, nil)
+		if (dem == nil) {
+			return xaBeX64CrfDemoteLoop(ir, alTail(kept), ltM, alCons(sv, accKept))
+		} else {
+			return xaBeX64CrfDemoteLoop(dem, alTail(kept), xaBeX64PpLblTails(dem, map[any]any{}), accKept)
+		}
+	}
+}
+
+// Drop unused callee-saved saves/restores from a framed `no-tc`+`noguard` function and update its `(20 hdr)` tag.
+// local
+func xaBeX64FramedStripCs(xs any, dropM any, newHdr any, donePro any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((!alTruthy(donePro)) && (op == 20)) {
+			return xaBeX64FramedStripCs(alTail(xs), dropM, newHdr, true, alCons([]any{20, newHdr}, acc))
+		} else if ((op == 3) &&
+			(nth(1, ins) == 5) &&
+			alHas(dropM, nth(3, ins)) &&
+			(alGet(dropM, nth(3, ins)) == nth(2, ins))) {
+			return xaBeX64FramedStripCs(alTail(xs), dropM, newHdr, donePro, acc)
+		} else if ((op == 2) &&
+			(nth(2, ins) == 5) &&
+			alHas(dropM, nth(1, ins)) &&
+			(alGet(dropM, nth(1, ins)) == nth(3, ins))) {
+			return xaBeX64FramedStripCs(alTail(xs), dropM, newHdr, donePro, acc)
+		} else {
+			return xaBeX64FramedStripCs(alTail(xs), dropM, newHdr, donePro, alCons(ins, acc))
+		}
+	}
+}
+
+// Build `cs -> off` map for unused saves (absent from `used-cs`) and `kept` `(reg-name . off)` pairs for hdr tag.
+// Names all 5 callee-saved GPRs (`rbx`, `r12`..`r15`) and returns nil if any kept register or `r12`/`r13` slot is unsupported.
+// local
+func xaBeX64FramedSplitCs(saves any, usedCs any, dropM any, kept any) any {
+	if (saves == nil) {
+		return alCons(dropM, reverse(kept))
+	} else {
+		sv := alHead(saves)
+		off := alHead(sv)
+		r := alTail(sv)
+		if ((usedCs & alWrap(alShl(1, r))) == 0) {
+			return xaBeX64FramedSplitCs(alTail(saves), usedCs, alPut(dropM, r, off), kept)
+		} else {
+			rn := func() any {
+				if (r == 3) {
+					return "rbx"
+				} else if (r == 12) {
+					return "r12"
+				} else if (r == 13) {
+					return "r13"
+				} else if (r == 14) {
+					return "r14"
+				} else if (r == 15) {
+					return "r15"
+				} else {
+					return nil
+				}
+			}()
+			q := alShr(alWrap((0 - off)), 3)
+			if ((rn == nil) || (((r == 12) || (r == 13)) && ((!((off & 7) == 0)) || (q < 2) || (q > 6)))) {
+				return nil
+			} else {
+				return xaBeX64FramedSplitCs(alTail(saves), usedCs, dropM, alCons(alCons(rn, off), kept))
+			}
+		}
+	}
+}
+
+// Trim unused callee-saved saves/restores in a framed `no-tc`+`noguard` function (when `crf` could not fire).
+func xaBeX64TrimFramedCs(ir any) any {
+	sp := xaBeX64FcsSplitPro(ir, nil)
+	if (sp == nil) {
+		return ir
+	} else {
+		saves := nth(1, sp)
+		sm := alHead(xaBeX64FcsSaveMaps(saves, map[any]any{}, map[any]any{}))
+		used := xaBeX64FramedUsedCs(nth(2, sp), sm, 0)
+		sd := xaBeX64FramedSplitCs(saves, used, map[any]any{}, nil)
+		if ((sd == nil) || (alLen(alHead(sd)) == 0)) {
+			return ir
+		} else {
+			return xaBeX64FramedStripCs(ir, alHead(sd), xaBeX64NhrHdrTag(alTail(sd)), nil, nil)
+		}
 	}
 }
 

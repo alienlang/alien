@@ -466,7 +466,7 @@ static void disk_command(char *args, unsigned wr, unsigned big) {
             err("reserved AlienFS sectors"); return;
         }
         zero(payload, len);
-        for (size_t i = 0; args[i]; ++i) payload[i] = (uint8_t)args[i];
+        for (size_t i = 0; i < len && args[i]; ++i) payload[i] = (uint8_t)args[i];
     }
     int64_t rc = disk_request(sector, wr, big);
     if (rc == -2 || rc == -3) {

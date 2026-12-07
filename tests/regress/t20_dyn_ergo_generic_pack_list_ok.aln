@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T20 Track 3: the erasable open-receiver pack also covers a builtin constructor with an unconstrained blanket
+;; impl (`(impl (a) (Candidate (list a)) ...)`), packed from an unconstrained generic.
+(trait (Candidate c) (score ((x c)) -> i64))
+(impl (a) (Candidate (list a)) (def score ((x (list a))) -> i64 (+ 100 (len x))))
+(def (mk a) ((v a)) -> (dyn Candidate) (pack-dyn Candidate (list v v v)))
+(def main () -> i64 (+ (score (mk 1)) (score (mk "s"))))

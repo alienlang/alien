@@ -2,7 +2,8 @@
 (module exp.delaunay_pred
   (import result :as r)
   (export Point2 make-point2 point2-x point2-y finite? finite-point?
-          orient2d incircle orient-sign incircle-sign diameter-sign)
+          orient2d incircle orient-sign incircle-sign diameter-sign
+          del-orient2d del-incircle del-circumcenter linear-at)
 
   ;; Cartesian coordinates with no implicit normalization or tolerance.
   (struct Point2 (x f64) (y f64))
@@ -10,9 +11,14 @@
   ;; Reject both infinities and NaNs without converting to an integer.
   (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
-  ;; Make domain validation available to polygon and mesh entry points.
-  (def finite-point? ((p Point2)) -> bool
-    (and (finite? (point2-x p)) (finite? (point2-y p))))
+  ;; Check the reader-visible shape before any typed access, including for forged tags.
+  (def (finite-point? a) ((p a)) -> bool
+    (and (point2-p p) (vecp p) (fx= (len p) 3) (equal (vec-ref p 0) '__struct_exp.delaunay_pred/point2)
+         (f64p (vec-ref p 1)) (f64p (vec-ref p 2))
+         (finite? (vec-ref p 1)) (finite? (vec-ref p 2))))
+
+  ;; Narrow only after the raw point shape and both lanes have been checked.
+  (def- (as-point a) ((p a)) -> Point2 (let ((v (if (eq 0 1) 0 p))) v))
 
   ;; One exact coefficient times a power of two. Zero does not constrain the common scale.
   (struct Dyadic (m i64) (e i64))
@@ -125,15 +131,98 @@
              (diameter-exact (list ax ay bx by x y)))
             (t 0))))
 
-  ;; Positive for a counter-clockwise triple; nonfinite points are outside the domain.
-  (def orient2d ((a Point2) (b Point2) (c Point2)) -> (r/Result int str)
-    (if (and (finite-point? a) (finite-point? b) (finite-point? c))
-      (r/Ok (orient-sign (point2-x a) (point2-y a) (point2-x b) (point2-y b) (point2-x c) (point2-y c)))
-      (r/Err "delaunay: nonfinite point")))
+  ;; Checked API: positive for a CCW triple, or Err for a malformed/nonfinite point.
+  (def (del-orient2d a b c) ((u a) (v b) (w c)) -> (r/Result int str)
+    (if (and (finite-point? u) (finite-point? v) (finite-point? w))
+      (let ((a0 (as-point u)) (b0 (as-point v)) (c0 (as-point w)))
+        (r/Ok (orient-sign (point2-x a0) (point2-y a0) (point2-x b0) (point2-y b0) (point2-x c0) (point2-y c0))))
+      (r/Err "delaunay: invalid point")))
 
-  ;; Positive inside an oriented CCW circle, zero on it, negative outside. Reversing the triple negates the sign.
-  (def incircle ((a Point2) (b Point2) (c Point2) (d Point2)) -> (r/Result int str)
-    (if (and (finite-point? a) (finite-point? b) (finite-point? c) (finite-point? d))
-      (r/Ok (incircle-sign (point2-x a) (point2-y a) (point2-x b) (point2-y b) (point2-x c) (point2-y c)
-              (point2-x d) (point2-y d)))
-      (r/Err "delaunay: nonfinite point"))))
+  ;; Compatibility name for the checked orientation predicate.
+  (def (orient2d a b c) ((u a) (v b) (w c)) -> (r/Result int str) (del-orient2d u v w))
+
+  ;; Positive inside a CCW circle; reversing the triple negates the sign.
+  (def (del-incircle a b c d) ((u a) (v b) (w c) (x d)) -> (r/Result int str)
+    (if (and (finite-point? u) (finite-point? v) (finite-point? w) (finite-point? x))
+      (let ((a0 (as-point u)) (b0 (as-point v)) (c0 (as-point w)) (d0 (as-point x)))
+        (r/Ok (incircle-sign (point2-x a0) (point2-y a0) (point2-x b0) (point2-y b0) (point2-x c0) (point2-y c0)
+                (point2-x d0) (point2-y d0))))
+      (r/Err "delaunay: invalid point")))
+
+  ;; Compatibility name for the checked incircle predicate.
+  (def (incircle a b c d) ((u a) (v b) (w c) (x d)) -> (r/Result int str) (del-incircle u v w x))
+
+  ;; Count bits in positive exact integers, consuming whole limbs before narrowing.
+  (def- bit-width ((x int) (k i64)) -> i64
+    (cond ((= x 0) k)
+          ((fixnump x) (bit-width (fxshr x 1) (fx+ k 1)))
+          (t (bit-width (/ x 4294967296) (fx+ k 32)))))
+
+  ;; Zero exponents and small shifts are common for ordinary coordinates.
+  (def- shift ((m int) (e i64)) -> int
+    (if (fx< e 60) (* m (fxshl 1 e)) (times-power2 m e 2)))
+
+  ;; Encode a rounded significand. This also handles the subnormal/normal carry.
+  (def- ieee-magnitude ((m int) (e i64)) -> int
+    (cond ((fx< e -1022) m)
+          ((fx> e 1023) 9218868437227405312)
+          (t (+ (* (fx+ e 1022) 4503599627370496) m))))
+
+  ;; Round n/d * 2^e once, including ties at subnormal and overflow boundaries.
+  (def- ratio-bits ((n int) (d int) (e i64)) -> int
+    (if (= n 0) 0
+      (let* ((k (fx- (bit-width n 0) (bit-width d 0)))
+             (below (if (fx< k 0) (< (shift n (fx- 0 k)) d) (< n (shift d k))))
+             (top (fx+ e (if below (fx- k 1) k))))
+        (cond ((fx< top -1075) 0) ((fx> top 1023) 9218868437227405312)
+              (t (let* ((unit (if (fx< top -1022) -1074 (fx- top 52))) (j (fx- e unit))
+                        (a (if (fx> j 0) (shift n j) n)) (b (if (fx< j 0) (shift d (fx- 0 j)) d))
+                        (q (/ a b)) (rem (* 2 (- a (* q b))))
+                        (m (if (or (> rem b) (and (= rem b) (= (mod q 2) 1))) (+ q 1) q)))
+                   (ieee-magnitude m top)))))))
+
+  ;; The denominator is known nonzero; sign is written independently to preserve negative underflow.
+  (def- ratio ((n int) (d int) (e i64)) -> f64
+    (let ((a (< n 0)) (b (< d 0)))
+      (bits->f64 (+ (if (and (not (= n 0)) (not (equal a b))) 9223372036854775808 0)
+                    (ratio-bits (if a (- 0 n) n) (if b (- 0 d) d) e)))))
+
+  ;; Convert three checked points to one exact grid and solve the translated bisector equations.
+  (def- center ((a Point2) (b Point2) (c Point2)) -> (r/Result Point2 str)
+    (let* ((ds (parts (list (point2-x a) (point2-y a) (point2-x b) (point2-y b) (point2-x c) (point2-y c)) nil 2048))
+           (e (cdr ds)) (v (lift (car ds) e nil)) (x (nth 0 v)) (y (nth 1 v))
+           (u (- (nth 2 v) x)) (w (- (nth 3 v) y)) (s (- (nth 4 v) x)) (z (- (nth 5 v) y))
+           (d (* 2 (cross u w s z))))
+      (if (= d 0) (r/Err "delaunay: collinear circumcenter")
+        (let* ((l (norm2 u w)) (m (norm2 s z))
+               (cx (ratio (+ (* x d) (- (* l z) (* m w))) d e))
+               (cy (ratio (+ (* y d) (- (* u m) (* s l))) d e)))
+          (if (and (finite? cx) (finite? cy)) (r/Ok (make-point2 cx cy))
+            (r/Err "delaunay: circumcenter overflow"))))))
+
+  ;; The exact rational circumcenter is rounded to binary64 only at the output boundary.
+  (def (del-circumcenter a b c) ((u a) (v b) (w c)) -> (r/Result Point2 str)
+    (if (and (finite-point? u) (finite-point? v) (finite-point? w))
+      (center (as-point u) (as-point v) (as-point w)) (r/Err "delaunay: invalid point")))
+
+  ;; Combine exact barycentric numerators with an independently lifted field before one rounding.
+  (def- field ((x f64) (y f64) (z f64) (a int) (b int) (c int) (d int)) -> (r/Result f64 str)
+    (let* ((ds (parts (list x y z) nil 2048)) (vs (lift (car ds) (cdr ds) nil))
+           (q (ratio (+ (+ (* a (nth 0 vs)) (* b (nth 1 vs))) (* c (nth 2 vs))) d (cdr ds))))
+      (if (finite? q) (r/Ok q) (r/Err "delaunay: interpolation overflow"))))
+
+  ;; Use an exact grid relative to the query so even subnormal triangle areas are usable.
+  (def- barycentric ((a Point2) (b Point2) (c Point2) (q Point2) (x f64) (y f64) (z f64)) -> (r/Result f64 str)
+    (let* ((ds (parts (list (point2-x a) (point2-y a) (point2-x b) (point2-y b)
+                            (point2-x c) (point2-y c) (point2-x q) (point2-y q)) nil 2048))
+           (v (lift (car ds) (cdr ds) nil)) (qx (nth 6 v)) (qy (nth 7 v))
+           (ax (- (nth 0 v) qx)) (ay (- (nth 1 v) qy)) (bx (- (nth 2 v) qx)) (by (- (nth 3 v) qy))
+           (cx (- (nth 4 v) qx)) (cy (- (nth 5 v) qy))
+           (u (cross bx by cx cy)) (w (cross cx cy ax ay)) (s (cross ax ay bx by)) (d (+ (+ u w) s)))
+      (if (= d 0) (r/Err "delaunay: degenerate interpolation face") (field x y z u w s d))))
+
+  ;; Evaluate the affine interpolant of one triangle, with exact arithmetic before conversion.
+  (def (linear-at a b c d) ((u a) (v b) (w c) (q d) (x f64) (y f64) (z f64)) -> (r/Result f64 str)
+    (if (and (finite-point? u) (finite-point? v) (finite-point? w) (finite-point? q) (finite? x) (finite? y) (finite? z))
+      (barycentric (as-point u) (as-point v) (as-point w) (as-point q) x y z)
+      (r/Err "delaunay: invalid interpolation input"))))

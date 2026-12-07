@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 49 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -109,30 +109,53 @@ function xaBeX64TrampSaveFprs(i, n, acc) {
  * Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
  * branching per argument; all C argument registers remain intact until the single guard branch completes.
  */
-function xaBeX64TrampLeafChkArgs(params, gi, lslow, acc) {
+// local
+function xaBeX64TrampLeafCntI64(params, n) {
+  if ((params === null)) {
+    return n;
+  } else {
+    const fty = xaBeX64ParamFty(head(params));
+    return xaBeX64TrampLeafCntI64(tail(params), ((al_equal(fty, "i64") || al_equal(fty, "int")) ? al_wrap((n + 1n)) : n));
+  }
+}
+
+// local
+function xaBeX64TrampLeafChkLoop(params, gi, useBias, lslow, acc) {
   if ((params === null)) {
     return acc;
   } else {
     const fty = xaBeX64ParamFty(head(params));
     const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
-    if ((al_equal(fty, "i64") || al_equal(fty, "int"))) {
+    if ((al_truthy(useBias) && (al_equal(fty, "i64") || al_equal(fty, "int")))) {
+      const __th_1 = acc;
+      const __th_2 = cons([148n, 0n, reg, 10n, 0n, 0n], __th_1);
+      const __th_3 = cons([35n, 0n, 61n], __th_2);
+      const __th_4 = cons([25n, 11n, 0n], __th_3);
+      return xaBeX64TrampLeafChkLoop(tail(params), al_wrap((gi + 1n)), useBias, lslow, __th_4);
+    } else if ((al_equal(fty, "i64") || al_equal(fty, "int"))) {
       const __th_1 = acc;
       const __th_2 = cons([1n, 0n, reg], __th_1);
       const __th_3 = cons([34n, 0n, 3n], __th_2);
       const __th_4 = cons([36n, 0n, 3n], __th_3);
       const __th_5 = cons([27n, 0n, reg], __th_4);
       const __th_6 = cons([25n, 11n, 0n], __th_5);
-      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, __th_6);
+      return xaBeX64TrampLeafChkLoop(tail(params), al_wrap((gi + 1n)), useBias, lslow, __th_6);
     } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
       const __th_1 = acc;
       const __th_2 = cons([1n, 0n, reg], __th_1);
       const __th_3 = cons([35n, 0n, 60n], __th_2);
       const __th_4 = cons([25n, 11n, 0n], __th_3);
-      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, __th_4);
+      return xaBeX64TrampLeafChkLoop(tail(params), al_wrap((gi + 1n)), useBias, lslow, __th_4);
     } else {
-      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, acc);
+      return xaBeX64TrampLeafChkLoop(tail(params), al_wrap((gi + 1n)), useBias, lslow, acc);
     }
   }
+}
+
+function xaBeX64TrampLeafChkArgs(params, gi, lslow, acc) {
+  const useBias = (al_bool((gi === 0n)) && al_bool((xaBeX64TrampLeafCntI64(params, 0n) >= 2n)));
+  const acc0 = (al_truthy(useBias) ? cons([4n, 10n, 1152921504606846976n], acc) : acc);
+  return xaBeX64TrampLeafChkLoop(params, gi, useBias, lslow, acc0);
 }
 
 /**

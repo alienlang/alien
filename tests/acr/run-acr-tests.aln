@@ -1004,6 +1004,7 @@
                                     "t_w11e_grpc_bidi_health"
                                     "t_w11e_http_pool_psk"
                                     "t_w11e_raft_wal_membership"
+                                    "t_w12c_raft_perf"
                                     "t_r98_acr_jtbl_restore"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))

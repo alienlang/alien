@@ -1670,7 +1670,8 @@ def xa_xif_scan_unit(forms, objid, items, ifm, privmap, mod):
         xa_append_fast(ifm, xa_xif_pick_dbase_pins(items, None)),
         xa_tgx_pick_items(items, None),
         privmap,
-        True
+        True,
+        items
     )
     linked = tail(xr)
     xforms = xa_tgx_globalize(
