@@ -1339,7 +1339,7 @@ function xarCppMemberPtysLoop(params, kw, env, stbl, acc) {
   }
 }
 
-/** Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N * /` stripped). */
+/** Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/ * len=N * /` stripped). */
 /** @param {string} tkey @returns {string} */
 function xarCppMemberSigKey(d, tkey, env, stbl) {
   const base = xarCppMethodRaw(tkey, xarImplMemberName(d), stbl);

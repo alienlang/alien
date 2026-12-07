@@ -1329,7 +1329,7 @@ export function xarCppMemberPtysLoop(params: unknown, kw: unknown, env: unknown,
   }
 }
 
-/** Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N * /` stripped). */
+/** Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/ * len=N * /` stripped). */
 export function xarCppMemberSigKey(d: unknown, tkey: string, env: unknown, stbl: unknown): string {
   const base = xarCppMethodRaw(tkey, xarImplMemberName(d), stbl);
   const kw = xarEnvKw(env);
