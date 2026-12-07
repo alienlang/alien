@@ -557,7 +557,12 @@
          (eval-spec (arg-or args "--eval-spec" ""))
          (out-dir (arg-or args "--out-dir" "/tmp/wave5_results/w8a8_eval"))
          (skip-synth (has-flag args "--skip-synth"))
-         (rtbin (arg-or args "--rt" "build/alien-ml-rt"))
+         (rtbin (let ((c0 (arg-or args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
          (dir (cat "/tmp/m11_w8a8_test_" (str (fxand (sys-time-ns) 1073741823))))
          (sr (rt/rt-start rtbin "cuda")))
     (if (eq (car sr) 'err)

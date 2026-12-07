@@ -580,7 +580,7 @@
          (ref-st (flag-val args "--ref-st"))
          (ref-use (if (null ref-st) "/tmp/alien-wave5/vis_parity_ref/parity_ref.safetensors" ref-st))
          (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
-         (rt-bin (if (and (stringp rt-env) (fx> (len rt-env) 0)) rt-env "build/alien-ml-rt"))
+         (rt-bin (if (and (stringp rt-env) (fx> (len rt-env) 0)) rt-env (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))
          (sess-r (rt/rt-start rt-bin "cuda")))
     (if (eq (car sess-r) 'err)
       (if req-gpu

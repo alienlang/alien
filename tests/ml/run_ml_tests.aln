@@ -2097,6 +2097,43 @@
       "cuda 8-GPU Qwen3-VL-MoE 235B: ViT + DeepStack, 3D MRoPE, TP=8 / EPxTP (m11)"
       "M11_QWEN3_VL_235B_PASSED" "8 CUDA GPUs required" env)))
 
+;; Runs Wave 5+6 Slice 5 distributed training, 4D parallelism, QLoRA/RL, elastic FT, & EP=8 MoE suites.
+(def- run-w56-slice5-suites (repo-dir alien tmp-dir env tally) (!io !fs !fs-ro !exec !try)
+  (->> tally
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_dcn_prod_bin" "tests/ml/m11_dcn_prod_test.aln"
+      "cuda fused DCNv2 / DIN / multi-task ranking kernels (m11)"
+      "M11_ALL_TESTS_PASSED" "" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_cuda_moe_bin" "tests/ml/m11_cuda_moe_test.aln"
+      "cuda fused MoE grouped kernels + PyTorch parity (m11)"
+      "M11_CUDA_MOE_SINGLE_PASS" "" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_qlora_bin" "tests/ml/m11_llama3_qlora_test.aln"
+      "cuda Llama-3 8B QLoRA W4A16 fine-tuning + hot-reload (m11)"
+      "M11_LLAMA3_QLORA_PASSED" "" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_llama3_rl_bin" "tests/ml/m11_llama3_rl_test.aln"
+      "cuda Llama-3 8B GRPO/DPO online RL post-training (m11)"
+      "M11_LLAMA3_RL_PASSED" "" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_pretrain_4gpu_bin" "tests/ml/m11_llm_pretrain_4gpu_test.aln"
+      "cuda 4-GPU LLM pretraining (DDP, ZeRO-1, TP2xDP2) + PyTorch parity (m11)"
+      "M11_LLM_PRETRAIN_4GPU_PASSED" "M11_LLM_PRETRAIN_1GPU_SUBSET_PASSED" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_8gpu_scale_bin" "tests/ml/m11_8gpu_scale_cert_test.aln"
+      "cuda 8-GPU mega-scale cert: EP=8 MoE, FSDP2 7B, 1M Ring-FA2, 171 GB DLRM (m11)"
+      "M11_8GPU_SCALE_CERT_PASSED" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_70b_qlora_bin" "tests/ml/m11_llama3_70b_qlora_test.aln"
+      "cuda 8-GPU Llama-3 70B TP=8 QLoRA fine-tuning (m11)"
+      "M11_LLAMA3_70B_QLORA_PASSED" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_4d_par_bin" "tests/ml/m11_8gpu_4d_parallel_test.aln"
+      "cuda 8-GPU 4D parallelism: PP4xTP2, PP2xTP2xDP2, CP4/CP8, CP2xTP2xDP2 (m11)"
+      "M11_8GPU_4D_PARALLEL_PASSED" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_70b_rl_bin" "tests/ml/m11_llama3_70b_rl_test.aln"
+      "cuda 8-GPU Llama-3 70B TP4xDP2 GRPO/DPO RL post-training (m11)"
+      "M11_LLAMA3_70B_RL_PASSED" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_elastic_ft_bin" "tests/ml/m11_elastic_ft_8gpu_test.aln"
+      "cuda 8-GPU Elastic FT: Async DCP, 4<->8 reshard, 3x SIGKILL hot-spare recovery (m11)"
+      "M11_ELASTIC_FT_8GPU_PASSED" "8 CUDA GPUs required" env)
+    (run-m11-elf-mgpu repo-dir alien tmp-dir "m11_ep8_moe_tr_bin" "tests/ml/m11_ep8_moe_train_test.aln"
+      "cuda 8-GPU EP=8 128E MoE QLoRA/PEFT training + hot-reload consensus (m11)"
+      "M11_EP8_MOE_TRAIN_PASSED" "no CUDA GPUs" env)))
+
 ;; Runs Wave 5+6 physical GPU suites stacked over core ML & RecSys CUDA gates.
 (def- run-w56-gpu-suites (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let ((_tmp tmp-dir)
@@ -2125,7 +2162,8 @@
         "M11_VISION_FOUNDATION_PASSED" env)
       (run-m11-openai-server repo-dir alien tmp-dir env)
       (run-w56-slice3-suites repo-dir alien tmp-dir env)
-      (run-w56-slice4-suites repo-dir alien tmp-dir env))))
+      (run-w56-slice4-suites repo-dir alien tmp-dir env)
+      (run-w56-slice5-suites repo-dir alien tmp-dir env))))
 
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
