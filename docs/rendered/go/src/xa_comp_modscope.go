@@ -1253,9 +1253,9 @@ func xaExpandProgramPm(forms0 any, ifm any) any {
 		_nchk := xaModChkNestedModimp(forms)
 		hasm := xaModHasFormsP(forms)
 		if (hasm == nil) {
-			return alCons(forms, spm)
+			return alCons(xaNtDesugarForms(forms), spm)
 		} else {
-			ex := xaExpandModulesIf(forms, ifm)
+			ex := xaExpandModulesIf(xaNtDesugarForms(forms), ifm)
 			pm := nth(1, xaModFindPrivmeta(ex, nil, nil, nil, nil))
 			return alCons(xaModEnforcePrivs(ex), func() any { if (pm == nil) { return spm }; return pm }())
 		}
@@ -1323,7 +1323,7 @@ func xaXaoIfaceWithXme(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
 	items0 := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
 	_ok := xaXaoChkIfitems(items0)
-	items := xaXaoDropUnitItems(items0, nil)
+	items := xaNteItems(items0)
 	_t18 := xaTrefChkItemsT18(items, nil, nil)
 	ifm := xaXifPickItemMetas(items, nil)
 	return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, nil), (ifm == nil), true)

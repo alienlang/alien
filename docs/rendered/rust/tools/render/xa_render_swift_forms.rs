@@ -1669,6 +1669,8 @@ fn xar_sw_render_top_form(f: Val, lvl: i64, in_mod: bool, env: Val, stbl: Val, a
             (flen >= 3) &&
             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
             xar_sw_render_type_alias_env(f, lvl, env, stbl)
+        } else if al_truthy(&(xar_t21a_newtype_form_p(f))) {
+            xar_t21a_render_sw_decl(f, lvl, env, stbl)
         } else if ((hn == "defvar") && (flen >= 2) && symbolp(head(tail(f)))) {
             let vnm = xar_sw_sanitize_ident(head(tail(f)).to_string(), xar_env_kw(env));
             let vval = (if (flen >= 3) { xar_sw_render_expr(head(tail(tail(f))), env, stbl) } else { "nil" });

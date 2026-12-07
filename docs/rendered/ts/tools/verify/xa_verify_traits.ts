@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 232 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -355,9 +355,22 @@ export function xanT9cMtsFix(cands: unknown, cur: unknown, fuel: unknown): unkno
   }
 }
 
-/** Declared struct and data types this verifier models exactly, keyed by canonical name. */
-export function xanT9cMts(forms: unknown): unknown {
-  const cands = xanT9cMtsCands(forms, new Map());
+/**
+ * Adds the Wave-T21 newtypes over a modelled scalar (`xan-t21a-nominal-scalars`) as field-free candidates, so
+ * `(impl (Trait UserId) ...)`, a struct field of such a type and the `dyn` ADT a `(pack-dyn Trait (make-port p))`
+ * generates all resolve on the newtype's own nominal key.
+ */
+export function xanT9cMtsAddNominal(ks: unknown, cands: unknown): unknown {
+  if ((ks === null)) {
+    return cands;
+  } else {
+    return xanT9cMtsAddNominal(tail(ks), mapPut(cands, head(ks), null));
+  }
+}
+
+/** Declared struct and data types (plus the nominal newtypes `nts`) this verifier models exactly, keyed by name. */
+export function xanT9cMts(forms: unknown, nts: unknown): unknown {
+  const cands = xanT9cMtsAddNominal(mapKeys(nts), xanT9cMtsCands(forms, new Map()));
   const ks = mapKeys(cands);
   return xanT9cMtsFix(cands, xanT9cMtsSeed(ks, new Map()), xanProperListLen(ks));
 }
@@ -4008,9 +4021,10 @@ export function xanT9cPickTraits(forms: unknown, want: unknown, acc: unknown): u
 /**
  * Desugar Wave-T9C traits, impls, and constrained generics into ordinary verifiable functions, or fail closed.
  * It runs after module flattening and thread expansion, so every trait, impl, method and constrained generic
- * it sees already carries its module-qualified name and every threaded receiver is explicit.
+ * it sees already carries its module-qualified name and every threaded receiver is explicit. `nts` holds the newtypes
+ * over a modelled scalar, which carry impls on their own nominal key.
  */
-export function xanT9cDesugar(forms0: unknown): unknown {
+export function xanT9cDesugar(forms0: unknown, nts: unknown): unknown {
   if ((!al_truthy(xanT9cPresentP(forms0)))) {
     return cons(true, forms0);
   } else {
@@ -4022,7 +4036,7 @@ export function xanT9cDesugar(forms0: unknown): unknown {
         if ((!(bad === null))) {
           return xanErrCat("Reserved Wave-T9C name is not allowed in source: ", bad);
         } else {
-          const mts = xanT9cMts(forms);
+          const mts = xanT9cMts(forms, nts);
           const sops = xanT9cSops(forms, new Map());
           return xanLetOk(
             (c(xanT9cCollectLoop(forms, new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), mts)))(),
@@ -4110,21 +4124,23 @@ export function xanPrepareForms(rawForms0: unknown): unknown {
 /** Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`). */
 export function xanPrepareForms1(rawForms0: unknown): unknown {
   const structForms = xanNormStructForms(rawForms0, null);
+  const nts = xanT21aNominalScalars(structForms);
   return xanLetOk(
-    t18f(xanT18aDesugar(structForms))(
+    t21af(xanT21aDesugar(structForms))(
+      t18f(xanT18aDesugar(t21af)),
       nforms((al_truthy(xanMnormNeededP(t18f, null)) ? xanMnormEval(t18f, null) : cons(true, t18f))),
       flat(xanFlattenModules(nforms)),
       threaded(xanExpandThreadForms(flat)),
       t21f(
         (
           al_truthy(xat21HasDynP([threaded]))
-            ? xanT21DynDesugar(threaded, nforms, xanT18bComputeReach(threaded))
+            ? xanT21DynDesugar(threaded, nforms, xanT18bComputeReach(threaded), nts)
             : cons(true, threaded)
         )
       ),
       t18bf(xanT18bDesugar(t21f)),
       t15f(xanT15Desugar(t18bf)),
-      forms(xanT9cDesugar(t15f)),
+      forms(xanT9cDesugar(t15f, nts)),
       tav(xanCollectTypeArities(forms, new Map(), new Map(), null, new Map())),
       rr(xanT12CollectRefines(al_at(tav, 2n), al_at(tav, 0n), al_at(tav, 1n), new Map())),
       rawmap(xanT12InheritRefines(al_at(tav, 2n), xanT12MaxRefDepth(), tail(rr), head(rr))),

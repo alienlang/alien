@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -277,9 +277,18 @@ def xan_t9c_mts_fix(cands, cur, fuel):
     else:
         return xan_t9c_mts_fix(cands, nxt, al_wrap((fuel - 1)))
 
-# Declared struct and data types this verifier models exactly, keyed by canonical name.
-def xan_t9c_mts(forms):
-    cands = xan_t9c_mts_cands(forms, {})
+# Adds the Wave-T21 newtypes over a modelled scalar (`xan-t21a-nominal-scalars`) as field-free candidates, so
+# `(impl (Trait UserId) ...)`, a struct field of such a type and the `dyn` ADT a `(pack-dyn Trait (make-port p))`
+# generates all resolve on the newtype's own nominal key.
+def xan_t9c_mts_add_nominal(ks, cands):
+    if (ks is None):
+        return cands
+    else:
+        return xan_t9c_mts_add_nominal(tail(ks), map_put(cands, head(ks), None))
+
+# Declared struct and data types (plus the nominal newtypes `nts`) this verifier models exactly, keyed by name.
+def xan_t9c_mts(forms, nts):
+    cands = xan_t9c_mts_add_nominal(map_keys(nts), xan_t9c_mts_cands(forms, {}))
     ks = map_keys(cands)
     return xan_t9c_mts_fix(cands, xan_t9c_mts_seed(ks, {}), xan_proper_list_len(ks))
 
@@ -3415,8 +3424,9 @@ def xan_t9c_pick_traits(forms, want, acc):
 
 # Desugar Wave-T9C traits, impls, and constrained generics into ordinary verifiable functions, or fail closed.
 # It runs after module flattening and thread expansion, so every trait, impl, method and constrained generic
-# it sees already carries its module-qualified name and every threaded receiver is explicit.
-def xan_t9c_desugar(forms0):
+# it sees already carries its module-qualified name and every threaded receiver is explicit. `nts` holds the newtypes
+# over a modelled scalar, which carry impls on their own nominal key.
+def xan_t9c_desugar(forms0, nts):
     if (not al_truthy(xan_t9c_present_p(forms0))):
         return cons(True, forms0)
     else:
@@ -3484,7 +3494,7 @@ def xan_t9c_desugar(forms0):
                                                     )
                                             )(al_at(c, 0), al_at(c, 1), al_at(c, 5), al_at(c, 6), al_at(c, 7))
                                         )
-                                )(xan_t9c_mts(forms), xan_t9c_sops(forms, {}))
+                                )(xan_t9c_mts(forms, nts), xan_t9c_sops(forms, {}))
                             )
                     )(xan_t9c_scan_reserved([forms]))
             )(xan_t9c_traits_first(xan_norm_struct_forms(forms1, None)))
@@ -3509,21 +3519,23 @@ def xan_prepare_forms(raw_forms0):
 # Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`).
 def xan_prepare_forms_1(raw_forms0):
     struct_forms = xan_norm_struct_forms(raw_forms0, None)
+    nts = xan_t21a_nominal_scalars(struct_forms)
     return xan_let_ok(
-        t18f(xan_t18a_desugar(struct_forms))(
+        t21af(xan_t21a_desugar(struct_forms))(
+            t18f(xan_t18a_desugar(t21af)),
             nforms((xan_mnorm_eval(t18f, None) if al_truthy(xan_mnorm_needed_p(t18f, None)) else cons(True, t18f))),
             flat(xan_flatten_modules(nforms)),
             threaded(xan_expand_thread_forms(flat)),
             t21f(
                 (
-                    xan_t21_dyn_desugar(threaded, nforms, xan_t18b_compute_reach(threaded))
+                    xan_t21_dyn_desugar(threaded, nforms, xan_t18b_compute_reach(threaded), nts)
                     if al_truthy(xat21_has_dyn_p([threaded]))
                     else cons(True, threaded)
                 )
             ),
             t18bf(xan_t18b_desugar(t21f)),
             t15f(xan_t15_desugar(t18bf)),
-            forms(xan_t9c_desugar(t15f)),
+            forms(xan_t9c_desugar(t15f, nts)),
             tav(xan_collect_type_arities(forms, {}, {}, None, {})),
             rr(xan_t12_collect_refines(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1), {})),
             rawmap(xan_t12_inherit_refines(al_at(tav, 2), xan_t12_max_ref_depth(), tail(rr), head(rr))),

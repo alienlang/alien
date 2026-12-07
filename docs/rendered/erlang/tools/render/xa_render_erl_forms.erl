@@ -769,7 +769,7 @@ xar_erl_collect_type_aliases_loop(Forms, Env, Stbl, PosPfx, Idx, Builtins, Seen,
                                 Seen1,
                                 xar_rev_append(SubEntries, Acc)
                             );
-                            false -> case ((Hn =:= "type") andalso
+                            false -> case (((Hn =:= "type") orelse (Hn =:= "newtype")) andalso
                                 (Flen >= 3) andalso
                                 (is_atom(al_car(al_cdr(F))) orelse
                                     (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
@@ -782,6 +782,13 @@ xar_erl_collect_type_aliases_loop(Forms, Env, Stbl, PosPfx, Idx, Builtins, Seen,
                                 TaKey = (Tatom ++ "/" ++ al_str(Arity)),
                                 PosKey = (PosPfx ++ al_str(Idx)),
                                 DupTp = xar_erl_tparams_dup_p(Tparams, #{}),
+                                RawTgt = al_car(al_cdr(al_cdr(F))),
+                                Tgt = case (Hn =:= "newtype") of
+                                    true ->
+                                        {values, Bc, _A} = xar_t21a_unwrap_base(RawTgt, Stbl, xar_env_to_mod_ctx(Env)),
+                                        Bc;
+                                    false -> RawTgt
+                                end,
                                 case (al_truthy(DupTp) orelse maps:is_key(TaKey, Seen) orelse maps:is_key(TaKey, Builtins)) of
                                     true -> xar_erl_collect_type_aliases_loop(Rem, Env, Stbl, PosPfx, Nidx, Builtins, Seen, Acc);
                                     false ->
@@ -793,7 +800,7 @@ xar_erl_collect_type_aliases_loop(Forms, Env, Stbl, PosPfx, Idx, Builtins, Seen,
                                             Nidx,
                                             Builtins,
                                             al_put(Seen, TaKey, true),
-                                            al_cons(al_vec([TaKey, PosKey, Tparams, al_car(al_cdr(al_cdr(F))), Env, Tparams0]), Acc)
+                                            al_cons(al_vec([TaKey, PosKey, Tparams, Tgt, Env, Tparams0]), Acc)
                                         )
                                 end;
                                 false -> xar_erl_collect_type_aliases_loop(Rem, Env, Stbl, PosPfx, Nidx, Builtins, Seen, Acc)
@@ -1060,21 +1067,8 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                         FnAcc,
                                         TopAcc
                                     );
-                                    false -> case ((Hn =:= "defvar") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                        true -> Raw = al_str(al_car(al_cdr(F))),
-                                        Kw = xar_erl_env_kw(Env),
-                                        Cm = xar_erl_env_curmod(Env),
-                                        Vfn = xar_erl_flat_fn_name(Raw, Cm, Kw, Stbl),
-                                        Init = case (Flen >= 3) of
-                                            true -> al_car(al_cdr(al_cdr(F)));
-                                            false -> nil
-                                        end,
-                                        Ann = case al_truthy(Annotate) of
-                                            true -> xar_erl_annotate_line(F);
-                                            false -> ""
-                                        end,
-                                        {values, Istr, _U} = xar_erl_expr(Init, Env, Stbl, true, 1),
-                                        Code_1 = (Ann ++ Vfn ++ "() ->\n    " ++ Istr ++ ".\n\n"),
+                                    false -> case al_truthy(xar_t21a_newtype_form_p(F)) of
+                                        true -> Tdecl_2 = xar_t21a_render_erl_decl(F, Env, Stbl, Doc, Annotate, (PosPfx ++ al_str(Idx))),
                                         xar_erl_render_forms_loop(
                                             Rem,
                                             Env,
@@ -1085,12 +1079,25 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                             Nidx,
                                             Annotate,
                                             RecAcc,
-                                            TypeAcc,
-                                            al_cons(Code_1, FnAcc),
+                                            al_cons(Tdecl_2, TypeAcc),
+                                            FnAcc,
                                             TopAcc
                                         );
-                                        false -> case al_truthy(xar_trait_form_p(F)) of
-                                            true -> Tdecl_2 = xar_erl_render_trait(F, Env, Stbl, Doc, Annotate),
+                                        false -> case ((Hn =:= "defvar") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                            true -> Raw = al_str(al_car(al_cdr(F))),
+                                            Kw = xar_erl_env_kw(Env),
+                                            Cm = xar_erl_env_curmod(Env),
+                                            Vfn = xar_erl_flat_fn_name(Raw, Cm, Kw, Stbl),
+                                            Init = case (Flen >= 3) of
+                                                true -> al_car(al_cdr(al_cdr(F)));
+                                                false -> nil
+                                            end,
+                                            Ann = case al_truthy(Annotate) of
+                                                true -> xar_erl_annotate_line(F);
+                                                false -> ""
+                                            end,
+                                            {values, Istr, _U} = xar_erl_expr(Init, Env, Stbl, true, 1),
+                                            Code_1 = (Ann ++ Vfn ++ "() ->\n    " ++ Istr ++ ".\n\n"),
                                             xar_erl_render_forms_loop(
                                                 Rem,
                                                 Env,
@@ -1101,12 +1108,12 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                 Nidx,
                                                 Annotate,
                                                 RecAcc,
-                                                al_cons(Tdecl_2, TypeAcc),
-                                                FnAcc,
+                                                TypeAcc,
+                                                al_cons(Code_1, FnAcc),
                                                 TopAcc
                                             );
-                                            false -> case al_truthy(xar_impl_form_p(F)) of
-                                                true -> Code_2 = xar_erl_render_impl(F, Env, Stbl, Doc, Annotate),
+                                            false -> case al_truthy(xar_trait_form_p(F)) of
+                                                true -> Tdecl_3 = xar_erl_render_trait(F, Env, Stbl, Doc, Annotate),
                                                 xar_erl_render_forms_loop(
                                                     Rem,
                                                     Env,
@@ -1117,12 +1124,13 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                     Nidx,
                                                     Annotate,
                                                     RecAcc,
-                                                    TypeAcc,
-                                                    al_cons(Code_2, FnAcc),
+                                                    al_cons(Tdecl_3, TypeAcc),
+                                                    FnAcc,
                                                     TopAcc
                                                 );
-                                                false -> case (Hn =:= "export") of
-                                                    true -> xar_erl_render_forms_loop(
+                                                false -> case al_truthy(xar_impl_form_p(F)) of
+                                                    true -> Code_2 = xar_erl_render_impl(F, Env, Stbl, Doc, Annotate),
+                                                    xar_erl_render_forms_loop(
                                                         Rem,
                                                         Env,
                                                         Stbl,
@@ -1133,12 +1141,11 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                         Annotate,
                                                         RecAcc,
                                                         TypeAcc,
-                                                        FnAcc,
+                                                        al_cons(Code_2, FnAcc),
                                                         TopAcc
                                                     );
-                                                    false -> case (Hn =:= "extern-c") of
-                                                        true -> Code_3 = (Doc ++ xar_render_extern_c(F, xar_env_empty_s("erl", Stbl), "erl")),
-                                                        xar_erl_render_forms_loop(
+                                                    false -> case (Hn =:= "export") of
+                                                        true -> xar_erl_render_forms_loop(
                                                             Rem,
                                                             Env,
                                                             Stbl,
@@ -1149,11 +1156,11 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                             Annotate,
                                                             RecAcc,
                                                             TypeAcc,
-                                                            al_cons(Code_3, FnAcc),
+                                                            FnAcc,
                                                             TopAcc
                                                         );
-                                                        false -> case (Hn =:= "export-c") of
-                                                            true -> Code_4 = (Doc ++ xar_render_export_c(F, xar_env_empty_s("erl", Stbl), "erl")),
+                                                        false -> case (Hn =:= "extern-c") of
+                                                            true -> Code_3 = (Doc ++ xar_render_extern_c(F, xar_env_empty_s("erl", Stbl), "erl")),
                                                             xar_erl_render_forms_loop(
                                                                 Rem,
                                                                 Env,
@@ -1165,14 +1172,14 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                                 Annotate,
                                                                 RecAcc,
                                                                 TypeAcc,
-                                                                al_cons(Code_4, FnAcc),
+                                                                al_cons(Code_3, FnAcc),
                                                                 TopAcc
                                                             );
-                                                            false -> case (Hn =:= "import") of
-                                                                true -> Env2_1 = xar_erl_env_apply_import(Env, F, Stbl),
+                                                            false -> case (Hn =:= "export-c") of
+                                                                true -> Code_4 = (Doc ++ xar_render_export_c(F, xar_env_empty_s("erl", Stbl), "erl")),
                                                                 xar_erl_render_forms_loop(
                                                                     Rem,
-                                                                    Env2_1,
+                                                                    Env,
                                                                     Stbl,
                                                                     Docs,
                                                                     DocPfx,
@@ -1181,40 +1188,14 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                                     Annotate,
                                                                     RecAcc,
                                                                     TypeAcc,
-                                                                    FnAcc,
+                                                                    al_cons(Code_4, FnAcc),
                                                                     TopAcc
                                                                 );
-                                                                false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                                                    true -> Mraw = al_str(al_car(al_cdr(F))),
-                                                                    Mlow = string:lowercase(Mraw),
-                                                                    Cpfx = case (DocPfx =:= "t:") of
-                                                                        true -> ("m:" ++ al_str(Idx) ++ ":");
-                                                                        false -> ""
-                                                                    end,
-                                                                    Pcpfx = case (PosPfx =:= "t:") of
-                                                                        true -> ("m:" ++ al_str(Idx) ++ ":");
-                                                                        false -> (PosPfx ++ al_str(Idx) ++ ":")
-                                                                    end,
-                                                                    Mhdr = (Doc ++ "% module " ++ xar_sanitize_comment(Mraw, nil) ++ "\n\n"),
-                                                                    Menv = xar_erl_env_with_mod(Env, Mlow, #{}, #{}),
-                                                                    {values, R1, T1, F1, Top1} = xar_erl_render_forms_loop(
-                                                                        al_cdr(al_cdr(F)),
-                                                                        Menv,
-                                                                        Stbl,
-                                                                        Docs,
-                                                                        Cpfx,
-                                                                        Pcpfx,
-                                                                        0,
-                                                                        Annotate,
-                                                                        RecAcc,
-                                                                        TypeAcc,
-                                                                        al_cons(Mhdr, FnAcc),
-                                                                        TopAcc
-                                                                    ),
-                                                                    xar_erl_render_forms_loop(Rem, Env, Stbl, Docs, DocPfx, PosPfx, Nidx, Annotate, R1, T1, F1, Top1);
-                                                                    false -> xar_erl_render_forms_loop(
+                                                                false -> case (Hn =:= "import") of
+                                                                    true -> Env2_1 = xar_erl_env_apply_import(Env, F, Stbl),
+                                                                    xar_erl_render_forms_loop(
                                                                         Rem,
-                                                                        Env,
+                                                                        Env2_1,
                                                                         Stbl,
                                                                         Docs,
                                                                         DocPfx,
@@ -1224,8 +1205,51 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                                         RecAcc,
                                                                         TypeAcc,
                                                                         FnAcc,
-                                                                        al_cons(F, TopAcc)
-                                                                    )
+                                                                        TopAcc
+                                                                    );
+                                                                    false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                                        true -> Mraw = al_str(al_car(al_cdr(F))),
+                                                                        Mlow = string:lowercase(Mraw),
+                                                                        Cpfx = case (DocPfx =:= "t:") of
+                                                                            true -> ("m:" ++ al_str(Idx) ++ ":");
+                                                                            false -> ""
+                                                                        end,
+                                                                        Pcpfx = case (PosPfx =:= "t:") of
+                                                                            true -> ("m:" ++ al_str(Idx) ++ ":");
+                                                                            false -> (PosPfx ++ al_str(Idx) ++ ":")
+                                                                        end,
+                                                                        Mhdr = (Doc ++ "% module " ++ xar_sanitize_comment(Mraw, nil) ++ "\n\n"),
+                                                                        Menv = xar_erl_env_with_mod(Env, Mlow, #{}, #{}),
+                                                                        {values, R1, T1, F1, Top1} = xar_erl_render_forms_loop(
+                                                                            al_cdr(al_cdr(F)),
+                                                                            Menv,
+                                                                            Stbl,
+                                                                            Docs,
+                                                                            Cpfx,
+                                                                            Pcpfx,
+                                                                            0,
+                                                                            Annotate,
+                                                                            RecAcc,
+                                                                            TypeAcc,
+                                                                            al_cons(Mhdr, FnAcc),
+                                                                            TopAcc
+                                                                        ),
+                                                                        xar_erl_render_forms_loop(Rem, Env, Stbl, Docs, DocPfx, PosPfx, Nidx, Annotate, R1, T1, F1, Top1);
+                                                                        false -> xar_erl_render_forms_loop(
+                                                                            Rem,
+                                                                            Env,
+                                                                            Stbl,
+                                                                            Docs,
+                                                                            DocPfx,
+                                                                            PosPfx,
+                                                                            Nidx,
+                                                                            Annotate,
+                                                                            RecAcc,
+                                                                            TypeAcc,
+                                                                            FnAcc,
+                                                                            al_cons(F, TopAcc)
+                                                                        )
+                                                                    end
                                                                 end
                                                             end
                                                         end

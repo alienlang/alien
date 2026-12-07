@@ -1362,8 +1362,8 @@ func xaModRwTypeList(xs any, tpset any, env any, kstk any) any {
 func xaModRwTypeEval(texpr any, tpset any, env any, kstk any) any {
 	if symbolp(texpr) {
 		s := alStr(texpr)
-		if ((alLen(s) > 0) && alEqual(alAt(s, 0), 33)) {
-			return xaModRwTypeCont(texpr, tpset, env, kstk)
+		if ((alLen(s) > 1) && (alEqual(alAt(s, 0), 33) || alEqual(alAt(s, 0), 38))) {
+			return xaModRwTypeCont(xaNtModRwPrefixed(texpr, tpset, env), tpset, env, kstk)
 		} else {
 			return xaModRwTypeCont(xaModRwSym(texpr, tpset, true, env), tpset, env, kstk)
 		}

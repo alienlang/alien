@@ -3164,6 +3164,8 @@ def xa_o2_pre_check_call(hn, args, argc, lex, rem, funs, globs, cspec, intop):
         return xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
     elif (not (xa_sb_has_p(hn, lex) is None)):
         return xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
+    elif (al_truthy(xa_nt_cast_head_p(hn)) and al_equal(argc, 2)):
+        return xa_o2_pre_loop(xa_push_exprs_with(lex, rem, tail(args)), funs, globs, cspec, intop)
     elif al_truthy(xa_o2_pre_special_call_p(hn, argc)):
         return xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
     else:

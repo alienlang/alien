@@ -1456,7 +1456,7 @@ def xa_mod_filter_pub_metas(metas, privmap, pub_set, pub_keys, sig_types, acc):
                             )((nm + "-"))
                     )((head(mp) + ("make-" + tail(mp))))
             )(xa_split_mod_prefix(nm))
-        ) if al_equal(mh, "__xa_struct_meta") else ((
+        ) if al_truthy(xa_str_in(mh, "__xa_struct_meta", "__xa_newtype_meta")) else ((
             True
             if ((xa_sb_has_p(nm, privmap) is None) or al_truthy(in_sig))
             else (
@@ -2197,7 +2197,7 @@ def xa_mod_enforce_loop(forms, privmap, hasauth, authcounts, chk_types_p, acc):
                 )
                 _ok = xa_mod_chk_priv_loop_ex([f], privmap, own, chk_types_p)
                 return xa_mod_enforce_loop(tail(forms), privmap, hasauth, tail(cr), chk_types_p, cons(f, acc))
-            elif (al_equal(hn, "__xa_struct_meta") or al_equal(hn, "__xa_data_meta")):
+            elif al_truthy(xa_str_in(hn, "__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta")):
                 if (al_truthy(hasauth) and
                     pairp(tail(f)) and
                     stringp(nth(1, f)) and
@@ -2708,6 +2708,8 @@ def xa_ta_collect_sd_loop(forms, acc):
             if (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
                 hinfo = xa_parse_type_hdr(nth(1, f), ("Data error" if al_equal(hn, "data") else "Struct error"))
                 return xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(0, hinfo), nth(1, hinfo), acc))
+            elif al_truthy(xa_nt_meta_form_p(f)):
+                return xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(1, f), nth(2, f), acc))
             elif (al_equal(hn, "__xa_struct_meta") or al_equal(hn, "__xa_data_meta")):
                 nt = (nth(4, f) if (pairp(tail(tail(tail(tail(f))))) and numberp(nth(4, f))) else 0)
                 return xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(1, f), nt, acc))
@@ -3537,7 +3539,8 @@ def xa_ta_rw_top_loop(forms, sdmap, declstbl, tamap, tlim, acc):
                 al_equal(hn, "__xa_mod_priv_meta") or
                 al_equal(hn, "__xa_struct_meta") or
                 al_equal(hn, "__xa_data_meta") or
-                al_equal(hn, "__xa_type_meta")):
+                al_equal(hn, "__xa_type_meta") or
+                al_equal(hn, "__xa_newtype_meta")):
                 return xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc))
             elif al_equal(hn, "__xa_mod_top"):
                 ni = xa_ta_rw_expr_eval(nth(2, f), None, sdmap, tamap, tlim, None)
@@ -3699,7 +3702,10 @@ def xa_expand_macros_pre_b(forms00, nodelim):
     forms = xa_expand_type_aliases_lim((head(pa) if al_truthy(need) else forms0), None, nodelim)
     stbl0 = xa_trat_mac_assoc_map(pa, xa_mac_collect_structs(forms, None))
     stbl = (xa_avl_put("__sbx_nodelim", nodelim, stbl0) if (nodelim > 0) else stbl0)
-    res0 = xa_mac_expand_top_loop(forms, stbl, cons(1, cons(sym("lazy"), forms)), None)
+    res0 = (
+        lambda rf:
+            xa_mac_expand_top_loop(rf, stbl, cons(1, cons(sym("lazy"), rf)), None)
+    )(xa_nt_rw_forms(forms, stbl0))
     return [res0, pa, stbl]
 
 # Finishes a `xa-expand-macros-pre-b` result: Pass B, the sandbox node-budget check and privacy enforcement.

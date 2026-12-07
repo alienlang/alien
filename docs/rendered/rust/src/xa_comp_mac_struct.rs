@@ -1432,7 +1432,8 @@ pub fn xa_mac_top_needs_p(forms: Val) -> Val {
                 (hn == "export-c") ||
                 (hn == "__xa_type_meta") ||
                 (hn == "__xa_struct_meta") ||
-                (hn == "__xa_data_meta")) {
+                (hn == "__xa_data_meta") ||
+                (hn == "__xa_newtype_meta")) {
                 xa_mac_top_needs_p(tail(forms))
             } else if ((hn == "defun") || (hn == "defun-local")) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
@@ -1821,6 +1822,9 @@ pub fn xa_mac_collect_hdrs(forms: Val, stbl: Val, alltp: Val) -> Val {
                 let tparams = (if pairp(tail(tail(tail(tail(tail(tail(f))))))) { nth(6, f) } else { None });
                 let st1 = xa_avl_put(concat("__typ_decl:", nstr), vec![None, ntparams, tparams], stbl);
                 xa_mac_collect_hdrs(tail(forms), st1, xa_str_list_to_avl(tparams, alltp))
+            } else if ((hn == "__xa_newtype_meta") && al_truthy(&(xa_nt_meta_form_p(f)))) {
+                let st1 = xa_avl_put(concat("__typ_decl:", nth(1, f)), vec![None, nth(2, f), nth(3, f)], stbl);
+                xa_mac_collect_hdrs(tail(forms), st1, xa_str_list_to_avl(xa_nt_plain_tps(nth(3, f), None), alltp))
             } else if (hn == "__xa_data_meta") {
                 let tname = nth(1, f);
                 let ntparams = (if (pairp(tail(tail(tail(tail(f))))) && numberp(nth(4, f))) { nth(4, f) } else { 0 });
@@ -1844,7 +1848,9 @@ pub fn xa_mac_collect_bodies(forms: Val, stbl: Val) -> Val {
         let f = head(forms);
         if (pairp(f) && symbolp(head(f))) {
             let hn = head(f).to_string();
-            if ((hn == "defstruct") || (hn == "struct")) {
+            if al_truthy(&(xa_nt_carrier_p(f))) {
+                xa_mac_collect_bodies(tail(forms), stbl)
+            } else if ((hn == "defstruct") || (hn == "struct")) {
                 let _pchk = if (al_truthy(&(xa_proper_list_p(f))) && pairp(tail(f))) {
                     true
                 } else {
@@ -1901,7 +1907,7 @@ pub fn xa_mac_collect_bodies(forms: Val, stbl: Val) -> Val {
 /// Two-pass entry point collecting all `defstruct`/`struct`/`data` declarations before macro expansion.
 pub fn xa_mac_collect_structs(forms: Val, stbl: Val) -> Val {
     let st1 = xa_mac_collect_hdrs(forms, stbl, None);
-    xa_mac_collect_bodies(forms, st1)
+    xa_nt_collect_bodies(forms, xa_nt_collect_bases(forms, st1))
 }
 
 /// Extracts the ordered list of field name symbols from a struct or variant field-spec list.
@@ -1926,11 +1932,18 @@ pub fn xa_mac_struct_mk_params(fields: Val, acc: Val) -> Val {
 
 /// Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
 /// which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
-pub fn xa_mac_struct_update_fields(i: Val, count: Val, updated: Val, refop: Val, acc: Val) -> Val {
+pub fn xa_mac_struct_update_fields(i: Val, count: Val, updated: Val, refop: Val, fts: Val, stbl: Val, acc: Val) -> Val {
     if (i > count) {
         reverse(acc)
     } else {
-        xa_mac_struct_update_fields((i + 1), count, updated, refop, cons((if (i == updated) { sym("__xa_snv") } else { vec![refop, sym("__xa_sv"), i] }), acc))
+        xa_mac_struct_update_fields((i + 1), count, updated, refop, (if pairp(fts) { tail(fts) } else { None }), stbl, cons(
+            if (i == updated) {
+                sym("__xa_snv")
+            } else {
+                xa_nt_raw_read(refop, i, (if pairp(fts) { head(fts) } else { None }), stbl)
+            },
+            acc
+        ))
     }
 }
 
@@ -1988,7 +2001,7 @@ pub fn xa_mac_gen_defun_pure(sym0: Val, tpsyms: Val, params: Val, rett: Val, bod
 
 /// Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
 /// ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
-pub fn xa_mac_struct_field_fns(nstr: Val, ptsym: Val, tpsyms: Val, fields: Val, idx: Val, accop: Val, mkop: Val, tag: Val, nf: Val, acc: Val) -> Val {
+pub fn xa_mac_struct_field_fns(nstr: Val, ptsym: Val, tpsyms: Val, fields: Val, idx: Val, accop: Val, mkop: Val, tag: Val, nf: Val, allf: Val, stbl: Val, acc: Val) -> Val {
     if fields.is_none() {
         acc
     } else {
@@ -1998,7 +2011,7 @@ pub fn xa_mac_struct_field_fns(nstr: Val, ptsym: Val, tpsyms: Val, fields: Val, 
         let updsym = string_to_symbol(concat(nstr, concat("-with-", fstr)));
         let hastyp = (pairp(sp) && pairp(tail(sp)));
         let accfn = if al_truthy(&(hastyp)) {
-            xa_mac_gen_defun_pure(accsym, tpsyms, vec![vec![sym("__xa_sv"), ptsym]], xa_ref_acc_ret(sp), vec![accop, sym("__xa_sv"), idx])
+            xa_mac_gen_defun_pure(accsym, tpsyms, vec![vec![sym("__xa_sv"), ptsym]], xa_ref_acc_ret(sp), xa_nt_raw_read(accop, idx, sp, stbl))
         } else {
             vec![
                 sym("defun"),
@@ -2007,7 +2020,10 @@ pub fn xa_mac_struct_field_fns(nstr: Val, ptsym: Val, tpsyms: Val, fields: Val, 
                 vec![accop, sym("__xa_sv"), idx]
             ]
         };
-        let upd_body = cons(mkop, cons(vec![sym("quote"), tag], xa_mac_struct_update_fields(1, nf, idx, accop, None)));
+        let upd_body = cons(
+            mkop,
+            cons(vec![sym("quote"), tag], xa_mac_struct_update_fields(1, nf, idx, accop, allf, stbl, None))
+        );
         let updfn = if al_truthy(&(hastyp)) {
             xa_mac_gen_defun(updsym, tpsyms, vec![vec![sym("__xa_sv"), ptsym], xa_ref_upd_param(sp, sym("__xa_snv"))], ptsym, upd_body)
         } else {
@@ -2020,7 +2036,7 @@ pub fn xa_mac_struct_field_fns(nstr: Val, ptsym: Val, tpsyms: Val, fields: Val, 
                 upd_body
             ]
         };
-        xa_mac_struct_field_fns(nstr, ptsym, tpsyms, tail(fields), (idx + 1), accop, mkop, tag, nf, cons(updfn, cons(accfn, acc)))
+        xa_mac_struct_field_fns(nstr, ptsym, tpsyms, tail(fields), (idx + 1), accop, mkop, tag, nf, allf, stbl, cons(updfn, cons(accfn, acc)))
     }
 }
 
@@ -2067,7 +2083,7 @@ pub fn xa_mac_expand_defstruct(form: Val, stbl: Val, acc: Val) -> Val {
         ]
     ] }) });
     let predfn = vec![sym("defun"), predsym, vec![sym("v")], sym("->"), sym("bool"), predbody];
-    xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, 1, accop, mkop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))))
+    xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, 1, accop, mkop, tag, nf, fields, stbl, cons(predfn, cons(mkfn, cons(metafn, acc))))
 }
 
 /// Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.

@@ -1376,6 +1376,7 @@ func xaGtypApcvPlain(hn any, args_orig any, arg_vals any, env any, state any, dy
 	hasf := ((!(fnent == nil)) || (!(fhit == nil)))
 	par := func() any { if (!(fnent == nil)) { return alAt(fnent, 0) }; return xaListLen(ptypes) }()
 	_sl := func() any { if alTruthy(alVecRef(state, 10)) { return xaGtypChkStrictLamArgs(args_orig, ptypes, state, dyn) }; return true }()
+	_nt := xaNtGchkCall(hn, argc, arg_vals, state, dyn)
 	dyn1 := func() any {
 		if alTruthy(xaGtypGenPredCallP(hn, argc, state)) {
 			return dyn
@@ -1546,8 +1547,11 @@ func xaGtypApcvGenCheck(hn any, args_orig any, arg_vals any, env any, state any,
 func xaGtypApcvBi(hn any, args_orig any, arg_vals any, env any, state any, dyn any, argc any) any {
 	hn_2 := xaBiName(hn)
 	_dop := xaTrdynBiOpaque(hn_2, arg_vals, state, dyn)
-	fastBi := xaGtypApcvFastBi(hn_2, argc, arg_vals, state)
-	if (!(alEq(fastBi, alSym("slow")))) {
+	_nte := xaNtGchkCall(hn_2, argc, arg_vals, state, dyn)
+	fastBi := func() any { if alTruthy(xaNtCastHeadP(hn_2)) { return alSym("slow") }; return xaGtypApcvFastBi(hn_2, argc, arg_vals, state) }()
+	if alTruthy(xaNtCastHeadP(hn_2)) {
+		return alCons(xaNtGcastTerm(args_orig, state), dyn)
+	} else if (!(alEq(fastBi, alSym("slow")))) {
 		return alCons(fastBi, dyn)
 	} else if (alEqual(hn_2, "error") || alEqual(hn_2, "__xa_contract_fail")) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)

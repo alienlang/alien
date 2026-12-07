@@ -2291,14 +2291,17 @@ def xal_struct_raw_f64_p(srec):
 
 # Emits the Lean `AVal -> Bool` runtime type-guard predicate matching AOT's subtag check for struct `sn` (152/120/104).
 def xal_struct_guard_pred(sn, srec):
-    tag = xal_lean_str(("__struct_" + str(sn)))
-    nf = str(xal_proper_list_len(al_at(srec, 1)))
-    if al_truthy(xal_struct_raw_i64_p(srec)):
-        return ("(aIsRawStruct 0 " + tag + " " + nf + ")")
-    elif al_truthy(xal_struct_raw_f64_p(srec)):
-        return ("(aIsRawStruct 1 " + tag + " " + nf + ")")
+    if al_truthy(xal_t21a_nt_srec_p(srec)):
+        return xal_t21a_nt_guard_pred(srec)
     else:
-        return ("(aIsBoxedStruct " + tag + " " + nf + ")")
+        tag = xal_lean_str(("__struct_" + str(sn)))
+        nf = str(xal_proper_list_len(al_at(srec, 1)))
+        if al_truthy(xal_struct_raw_i64_p(srec)):
+            return ("(aIsRawStruct 0 " + tag + " " + nf + ")")
+        elif al_truthy(xal_struct_raw_f64_p(srec)):
+            return ("(aIsRawStruct 1 " + tag + " " + nf + ")")
+        else:
+            return ("(aIsBoxedStruct " + tag + " " + nf + ")")
 
 # Strips one or more leading `(? ...)` nullable wrappers, returning `(cons is-opt inner-type)`.
 def xal_unwrap_opt_type(ty, is_opt):
@@ -3625,13 +3628,17 @@ def xal_parse_defstruct_form_with(f, tmap):
             eparams = al_at(hdr, 3)
             r2 = tail(tail(f))
             raw = xal_defstruct_raw_fields_with(r2, tmap, tparams)
-            pres = xal_parse_param_list(raw)
-            if ((head(pres) is None) or (not (al_at(tail(pres), 3) is None))):
-                return None
+            nt_sr = xal_t21a_parse_nt_struct(sn, raw, tparams, eparams, all_params)
+            if (not (nt_sr is None)):
+                return nt_sr
             else:
-                info = tail(pres)
-                has_t = al_or(al_at(info, 2), lambda: al_bool((not (all_params is None))))
-                return [sn, al_at(info, 0), al_at(info, 1), has_t, tparams, eparams, all_params]
+                pres = xal_parse_param_list(raw)
+                if ((head(pres) is None) or (not (al_at(tail(pres), 3) is None))):
+                    return None
+                else:
+                    info = tail(pres)
+                    has_t = al_or(al_at(info, 2), lambda: al_bool((not (all_params is None))))
+                    return [sn, al_at(info, 0), al_at(info, 1), has_t, tparams, eparams, all_params]
     else:
         return None
 

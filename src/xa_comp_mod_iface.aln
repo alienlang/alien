@@ -134,7 +134,7 @@
 ;; x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 (def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
-         (unit (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
+         (unit (xa-nt-unit forms0 xme-p))
          (mforms (xa-expand-program-if (car unit) ifm))
          (privmap (xa-mod-unit-privmap (car unit) ifm (cdr unit)))
          (_pchk (xa-check-pure-syntax mforms))
@@ -846,7 +846,7 @@
       (xa-xif-canon-vlin-rawvars (cdr rvs)
         (cons (if (and (pairp v) (pairp (cdr v))) (cons (car v) (xa-xif-canon-vlin-list (cdr v) nil)) v) acc)))))
 
-;; Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+;; Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
 (def xa-xif-canon-vlin-metas (ms acc)
   (if (null (pairp ms))
     (reverse acc)
@@ -869,6 +869,8 @@
                  ((and (equal mh "__xa_data_meta") (equal ml 7))
                   (list (nth 0 m) (nth 1 m) (nth 2 m) (nth 3 m) (nth 4 m) (nth 5 m)
                     (xa-xif-canon-vlin-rawvars (nth 6 m) nil)))
+                 ((and (equal mh "__xa_newtype_meta") (equal ml 7))
+                  (list (nth 0 m) (nth 1 m) (nth 2 m) (nth 3 m) (xa-xif-canon-vlin-raw (nth 4 m)) (nth 5 m) (nth 6 m)))
                  (t m))))
       (xa-xif-canon-vlin-metas (cdr ms) (cons nm acc)))))
 
@@ -881,8 +883,9 @@
 
 ;; Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 ;; without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
-(def xa-xif-sig-line-pair (f stypes isgen)
-  (let* ((hdr (nth 1 f))
+(def xa-xif-sig-line-pair (f0 stypes isgen)
+  (let* ((f (xa-nte-user-spell f0))
+         (hdr (nth 1 f))
          (isgenfn (pairp hdr))
          (hdn (xa-def-hdr-name hdr))
          (sthdr (xa-trm-hdr-bare hdr))
@@ -1080,7 +1083,7 @@
   (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
          (raw-items (if (pairp extforms) (car extforms) nil))
          (_ok (xa-xao-chk-ifitems raw-items))
-         (items (xa-xao-drop-unit-items raw-items nil))
+         (items (xa-nte-items raw-items))
          (_t18 (xa-tref-chk-items-t18 items nil nil))
          (ifm (xa-xif-pick-item-metas items nil)))
     (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) nil)))
@@ -1118,7 +1121,7 @@
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 (def xa-xao-iface-core (forms0 ifm pins partial xme-p) (!jit !try)
   (let* ((tp0 (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
-         (forms0b (car tp0))
+         (forms0b (xa-nt-desugar-forms (car tp0)))
          (_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0b nil nil)))
          (has-mac (xa-umac-has-defmacro-p forms0b))
          (has-mod (if has-mac nil (xa-mod-has-forms-p forms0b)))
@@ -1139,9 +1142,9 @@
          (init (if partial (xa-avl-put "__xif_partial_fields" t nil) nil))
          (seed (xa-mac-seed-metas (xa-append-fast ifm pins) init nil))
          (alltp (cdr (xa-avl-get "__all_tparams" seed)))
-         (stbl (xa-mac-collect-bodies sd (xa-mac-collect-hdrs sd seed alltp)))
+         (stbl (xa-nt-collect-all sd seed alltp))
          (exp (xa-mac-expand-top-loop sd stbl (cons 1 nil) nil))
-         (sdmetas (xa-xif-pick exp (list "__xa_struct_meta" "__xa_data_meta") nil))
+         (sdmetas (xa-xif-pick exp (list "__xa_struct_meta" "__xa_data_meta" "__xa_newtype_meta") nil))
          (mod1 (xa-scan-pre-metas sdmetas (xa-cmod-new)))
          (tt (xa-cmod-typtbl mod1))
          (stypes (if (null tt) nil (car (cdr tt))))
@@ -1184,7 +1187,10 @@
                     (list (list '__xa_xif_feat "t15") (list '__xa_xif_feat "t18"))
                     (list (list '__xa_xif_feat "t15")))
                   nil))
-         (t21p (or (nth 2 r2) (xa-xif-metas-need-t21-p metas0)))
+         ;; Pillar C (compound linear lengths) and Pillar A (newtype records, or signatures naming a local or
+         ;; imported newtype) share the one `(__xa_xif_feat "t21")` marker, emitted at most once.
+         (t21p (or (nth 2 r2) (xa-xif-metas-need-t21-p metas0)
+                   (xa-nte-iface-t21-p pub-metas (list udefs gdefs) (xa-nte-meta-names (xa-append-fast sdmetas ifm) nil))))
          (feat (if t21p (xa-append-fast feat0 (list (list '__xa_xif_feat "t21"))) feat0))
          (metas (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast (xa-append-fast feat trmetas) tgen))))
          ;; Trait names, trait method names and impl trait/type names are triggers too: mentioning any of them in
@@ -1469,7 +1475,8 @@
          (linked (cdr xr))
          (xforms (xa-tgx-globalize (xa-mod-localize-priv-defs (car xr) privmap nil) (xa-tgx-union (nth 1 linked) nil) nil))
          (_rsv (if (equal objid "std_") t (xa-xao-chk-reserved-defs xforms)))
-         (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm))))
+         (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm)))
+         (items (xa-nte-rw-items items ifm)))
     (->> mod
       (xa-scan-pre-metas ifm)
       (xa-xif-pre-mark-gen items alias-metas)

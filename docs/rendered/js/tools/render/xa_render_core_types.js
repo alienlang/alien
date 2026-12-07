@@ -2663,6 +2663,7 @@ function xarScanDeclCasesLoop(src, idx, n, depth, kind, inmod, quoted, cases) {
         const nk = (al_equal(low, "data") ? 2n : ((al_equal(low, "struct") ||
           al_equal(low, "defstruct") ||
           al_equal(low, "type") ||
+          al_equal(low, "newtype") ||
           al_equal(low, "trait")) ? 3n : (((depth === 1n) && al_equal(low, "module")) ? 10n : 0n)));
         if ((nk === 0n)) {
           return xarScanDeclCasesLoop(src, xarFastSkipSexpr(src, end, n, 1n), n, (al_truthy(inmod) ? 1n : 0n), (al_truthy(inmod) ? 11n : 0n), inmod, null, cases);
@@ -3586,6 +3587,8 @@ function xarPrescanTypeHdrsLoop(forms, stbl, cases, modPfx) {
         const st1 = ((tps === null) ? st0 : mapPut(st0, ("__type_tparams_" + key), tps));
         const st2 = xarModPutDef(st1, modPfx, tlow);
         return xarPrescanTypeHdrsLoop(rem, st2, cases, modPfx);
+      } else if (al_truthy(xarT21aNewtypeFormP(f))) {
+        return xarPrescanTypeHdrsLoop(rem, xarT21aPrescanNewtype(f, stbl, cases, modPfx), cases, modPfx);
       } else if ((al_truthy(xarStrEq2(hn, "defstruct", "struct")) &&
         pairp(tail(f)) &&
         al_truthy(xarCoreMTypeHdrP(head(tail(f)))))) {
@@ -4261,6 +4264,19 @@ function xarRenderBanner(stats, lang) {
       ) + "from typing import Protocol\n")
       : ""
   );
-  return (head_2 + effLine + intLine + pyDc + pyGen + pyAnn + pyLit + pyTr);
+  const pyNt = (
+    (al_equal(lang, "py") && (!(stbl === null)) && stbl.has("__has_newtype"))
+      ? ((
+        ((st > 0n) ||
+          al_truthy(hasGen) ||
+          (al_len(pyAnn) > 0n) ||
+          (al_len(pyLit) > 0n) ||
+          (al_len(pyTr) > 0n))
+          ? ""
+          : "from __future__ import annotations\n"
+      ) + "from typing import Any, NewType\n")
+      : ""
+  );
+  return (head_2 + effLine + intLine + pyDc + pyGen + pyAnn + pyLit + pyTr + pyNt);
 }
 

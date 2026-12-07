@@ -807,6 +807,8 @@ def xa_typ_eval_call(hn0, args, env, kstk, state):
         return xa_typ_cont(0, kstk, state)
     elif al_equal(hn0, "__xa_future"):
         return xa_typ_cont("future", kstk, state)
+    elif al_truthy(xa_nt_cast_head_p(hn0)):
+        return xa_typ_cont(xa_nt_cast_code(args, nth(2, state)), kstk, state)
     elif (not (xa_sb_has_p(hn0, env) is None)):
         return xa_typ_cont(0, kstk, state)
     elif al_truthy(xa_sb_has_p(hn0, nth(5, state))):
@@ -1944,6 +1946,7 @@ def xa_typ_chk_ret(expr, env, exp, state):
 # Bidirectional call-site checker validating return compatibility, callee/builtin argument types, and
 # recursively checking arguments.
 def xa_typ_chk_call(hn, args, expr, env, exp, rem, state):
+    _nt = xa_nt_chk_mono_call(hn, args, expr, env, exp, state)
     ok1 = (True if al_equal(exp, 0) else xa_typ_chk_ret(expr, env, exp, state))
     ok2 = (
         (
@@ -2008,7 +2011,8 @@ def xa_typ_chk_loop(stk, state):
         env = nth(1, item)
         exp = nth(2, item)
         if (pairp(expr) is None):
-            if (al_equal(exp, 0) or al_truthy(xa_typ_chk_ret(expr, env, exp, state))):
+            if (al_truthy(xa_nt_chk_sym_val(expr, env, nth(2, state))) and
+                (al_equal(exp, 0) or al_truthy(xa_typ_chk_ret(expr, env, exp, state)))):
                 return xa_typ_chk_loop(rem, state)
             else:
                 return None
@@ -2065,7 +2069,13 @@ def xa_typ_chk_loop(stk, state):
                     return xa_typ_chk_loop(xa_typ_chk_cond_cls(args, env, exp, rem, state, None), state)
                 elif al_equal(__xar_case_k, sym("case")):
                     s1 = (cons([head(args), env, 0], rem) if pairp(args) else rem)
-                    s2 = (xa_typ_chk_case_cls(tail(args), xa_sym_case_exh_mono(head(args), tail(args), env, state), env, exp, s1) if pairp(tail(args)) else (s1 if al_equal(exp, 0) else cons([None, env, exp], s1)))
+                    s2 = (xa_typ_chk_case_cls(tail(args), xa_nt_chk_case_mono(
+                        head(args),
+                        tail(args),
+                        env,
+                        state,
+                        xa_sym_case_exh_mono(head(args), tail(args), env, state)
+                    ), env, exp, s1) if pairp(tail(args)) else (s1 if al_equal(exp, 0) else cons([None, env, exp], s1)))
                     return xa_typ_chk_loop(s2, state)
                 elif al_equal(__xar_case_k, sym("error")):
                     if ((xa_sb_has_p("error", env) is None) and (xa_sb_has_p("error", nth(5, state)) is None)):
@@ -2584,7 +2594,9 @@ def xa_gtyp_chk_targ_kinds(hs, params, args):
 # Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
 # declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
 def xa_gtyp_sym_type(low, st0):
-    if (al_truthy(xa_num_prim_name_p(low)) and al_truthy(xa_tdecl_any_p(low, st0))):
+    if (not (xa_nt_code_of_raw(string_to_symbol(low), st0) is None)):
+        return xa_nt_norm_code(string_to_symbol(low), st0)
+    elif (al_truthy(xa_num_prim_name_p(low)) and al_truthy(xa_tdecl_any_p(low, st0))):
         return ("struct:" + low)
     else:
         return xa_norm_sym_type(low)
@@ -2609,6 +2621,8 @@ def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
             return xa_gtyp_raw_eval(nth(1, pr), tmap, st0, cons([10, vk, vn], kstk))
         else:
             return xa_gtyp_raw_cont(xa_gtyp_mk_vn(vk, xa_vecn_packed_elem(vk), vn), tmap, st0, kstk)
+    elif (al_truthy(xa_nt_ntu_p(rawt)) or al_truthy(xa_nt_ntb_p(rawt))):
+        return xa_gtyp_raw_eval(nth(1, rawt), tmap, st0, kstk)
     elif al_truthy(xa_bor_type_p(rawt)):
         return xa_gtyp_raw_eval(xa_bor_erase(rawt), tmap, st0, kstk)
     elif al_truthy(xa_rec_type_p(rawt)):
@@ -3074,6 +3088,8 @@ def xa_gtyp_fmt_eval_n(tp, subst, kstk, n):
             return xa_gtyp_fmt_cont_n("mixed", subst, kstk, n1)
         elif al_equal(d, "__err__"):
             return xa_gtyp_fmt_cont_n("?", subst, kstk, n1)
+        elif al_truthy(xa_nt_code_p(d)):
+            return xa_gtyp_fmt_cont_n(xa_nt_code_name(d), subst, kstk, n1)
         elif stringp(d):
             return xa_gtyp_fmt_cont_n((xa_sym_disp(d) if al_truthy(xa_sym_lit_p(d)) else d), subst, kstk, n1)
         elif (pairp(d) and al_equal(head(d), "uv")):

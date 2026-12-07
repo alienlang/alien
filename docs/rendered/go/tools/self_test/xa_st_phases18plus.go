@@ -4488,6 +4488,7 @@ func xatRunPhase21Body(dm any, cfg any, td any) any {
 					xatP21ThreadRun(dm, comp, evalBin, td),
 					xatP21FmtCliRun(alGet(cfg, "cli"), td),
 					xatP21DefmacroRun(dm, cfg, td),
+					xatT21aRun(cfg, td),
 					xatP21SeedCheck(bp1),
 				},
 			)

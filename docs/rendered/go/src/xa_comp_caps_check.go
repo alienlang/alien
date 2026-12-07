@@ -1863,9 +1863,10 @@ func xaUqEvalFnArgs(args any, idx any, pu any, fname any, env any, dead any, uid
 	} else {
 		pt := func() any { if (pu == nil) { return nil }; return alHead(pu) }()
 		rpu := func() any { if (pu == nil) { return nil }; return alTail(pu) }()
+		a0 := func() any { if alTruthy(xaBorSlotP(pt)) { return alHead(xaNtUnprojArgs([]any{alHead(args)}, xaNthSafe(4, state), nil)) }; return alHead(args) }()
 		return xaUqEval(
-			alHead(args),
-			alAnd(xaBorSlotP(pt), func() any { return symbolp(alHead(args)) }),
+			a0,
+			alAnd(xaBorSlotP(pt), func() any { return symbolp(a0) }),
 			env,
 			dead,
 			uid,
@@ -1928,7 +1929,8 @@ func xaUqEvalRoArgsLoop(args any, env any, dead any, uid any, kstk any, state an
 }
 
 // Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
-func xaUqEvalRoArgs(args any, env any, dead any, uid any, kstk any, state any) any {
+func xaUqEvalRoArgs(args0 any, env any, dead any, uid any, kstk any, state any) any {
+	args := xaNtUnprojArgs(args0, xaNthSafe(4, state), nil)
 	bs := xaUqCollectRoBorrows(args, env, nil)
 	return xaUqEvalRoArgsLoop(
 		args,
@@ -1940,10 +1942,11 @@ func xaUqEvalRoArgs(args any, env any, dead any, uid any, kstk any, state any) a
 	)
 }
 
-// Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
-// position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+// Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only (a newtype field projection `(buf-val b)`
+// borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
+// `!T` owners), guards `v` against sibling consumption, and returns fresh.
 func xaUqEvalVecPush(bhn any, args any, env any, dead any, uid any, kstk any, state any) any {
-	roArg := []any{nth(0, args)}
+	roArg := xaNtUnprojArgs([]any{nth(0, args)}, xaNthSafe(4, state), nil)
 	bs := xaUqCollectRoBorrows(roArg, env, nil)
 	rbase := xaUqVecxResBase(args, env)
 	k1 := alCons([]any{alSym("ret-fresh"), rbase}, kstk)
@@ -1961,7 +1964,9 @@ func xaUqEvalVecPush(bhn any, args any, env any, dead any, uid any, kstk any, st
 // Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
 // read-only borrows, updaters, and fresh constructors.
 func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kstk any, state any) any {
-	if alEqual(hn, "__xa_par_vec") {
+	if (alTruthy(xaNtCastHeadP(hn)) && pairp(alTail(args))) {
+		return xaUqEval(nth(1, args), borrowP, env, dead, uid, kstk, state)
+	} else if alEqual(hn, "__xa_par_vec") {
 		return xaUqEvalFnArgs(
 			args,
 			0,
@@ -2026,7 +2031,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 			if ((alEqual(bhn, "map-get-or") || alEqual(bhn, "get-or") || alEqual(bhn, "vec-get-or")) &&
 				alEqual(xaListLen(args), 3) &&
 				(alTruthy(isBi) || (stypes == nil) || (xaSbGetVal(alCat(" ?user_std:", bhn), stypes) == nil))) {
-				roPair := []any{nth(0, args), nth(1, args)}
+				roPair := alCons(alHead(xaNtUnprojArgs([]any{nth(0, args)}, stypes, nil)), []any{nth(1, args)})
 				bs := xaUqCollectRoBorrows(roPair, env, nil)
 				k1 := alCons([]any{alSym("ret-shared")}, kstk)
 				k2 := func() any { if (bs == nil) { return k1 }; return alCons([]any{alSym("chk-borrows"), bs}, k1) }()

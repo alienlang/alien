@@ -21,6 +21,7 @@
 ;; one (`(&vec i64)`).
 (def xa-bor-type-p (typ)
   (cond
+    ((xa-nt-ntb-p typ) t)
     ((and (symbolp typ) (not (null typ))) (xa-bor-head-p (string-downcase (str typ))))
     ((and (pairp typ) (symbolp (car typ)) (not (null (car typ))))
      (xa-bor-head-p (string-downcase (str (car typ)))))
@@ -35,6 +36,7 @@
 ;; `(record ...)`. Any other type is returned unchanged.
 (def xa-bor-erase (typ)
   (cond
+    ((xa-nt-ntb-p typ) (nth 1 typ))
     ((null (xa-bor-type-p typ)) typ)
     ((pairp typ) (cons (sym (xa-bor-tail (car typ))) (cdr typ)))
     (t (sym (xa-bor-tail typ)))))
@@ -65,7 +67,7 @@
 ;; Container base code of a borrow type (`"vec"`, `"map"`, `"strbuf"`, a packed kind), raising
 ;; `Type error: invalid borrow type <t>` for a malformed one.
 (def xa-bor-base (typ)
-  (let ((bang (xa-bor-to-bang typ)))
+  (let ((bang (if (xa-nt-ntb-p typ) (xa-bor-to-bang (nth 2 typ)) (xa-bor-to-bang typ))))
     (if (xa-bor-valid-bang-p bang)
       (xa-type-unique-base bang)
       (error (cat "Type error: invalid borrow type " (str typ))))))

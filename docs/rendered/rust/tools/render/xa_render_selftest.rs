@@ -3163,7 +3163,12 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                 });
                 let ok_t15 = xar_t15_test_run(td);
                 let ok_t18b = xar_t18b_test_run(td);
-                (if al_truthy(&(ok_orig)) { (if al_truthy(&(ok_t15)) { ok_t18b } else { None }) } else { None })
+                let ok_t21a = xar_t21a_test_run(td);
+                if al_truthy(&(ok_orig)) {
+                    (if al_truthy(&(ok_t15)) { (if al_truthy(&(ok_t18b)) { ok_t21a } else { None }) } else { None })
+                } else {
+                    None
+                }
             })
         })
     }

@@ -2128,6 +2128,8 @@ func xaoCollectTaintDeclsAl(forms []any, acc XaoSymAnyMap, aliases any) XaoSymAn
 						aliases,
 					)
 				}
+			} else if alEq(hd, alSym("newtype")) {
+				return xaoCollectTaintDeclsAl(alTail(forms), xaoT21aTaintNewtype(f, acc, aliases), aliases)
 			} else if alEq(hd, alSym("data")) {
 				if alTruthy(xaoProperListP(alTail(alTail(f)))) {
 					return xaoCollectTaintDeclsAl(
@@ -2271,6 +2273,8 @@ func xaoCollectTopShadow(forms []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
 					var m4 XaoUniqShadowSet = func() any { if (extra == nil) { return xaoShadowStructFields(sn, fields, m3) }; return xaoShadowStructFieldsUncertain(sn, extra, xaoShadowStructFields(sn, []any{alHead(fields)}, m3)) }()
 					return xaoCollectTopShadow(alTail(forms), m4)
 				}
+			} else if alEq(hd, alSym("newtype")) {
+				return xaoCollectTopShadow(alTail(forms), xaoT21aShadowNewtype(f, acc))
 			} else if alEq(hd, alSym("data")) {
 				tnSym := xaoTypeHdrName(alHead(alTail(f)))
 				if (tnSym == nil) {

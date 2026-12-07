@@ -245,10 +245,7 @@ xa_air_xao_x64_compile_par(Funcs, ModData, FnLblMap, DataMap, Cmod) ->
 % !caps: (!jit !io !try)
 xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P, XmeP) ->
     Ifm = xa_xif_pick_item_metas(Ifitems, nil),
-    Unit = case al_truthy(XmeP) of
-        true -> xa_mod_xao_privmeta(Forms0);
-        false -> [Forms0]
-    end,
+    Unit = xa_nt_unit(Forms0, XmeP),
     Mforms = xa_expand_program_if(al_car(Unit), Ifm),
     Privmap = xa_mod_unit_privmap(al_car(Unit), Ifm, al_cdr(Unit)),
     _Pchk = xa_check_pure_syntax(Mforms),
@@ -1421,7 +1418,7 @@ xa_xif_canon_vlin_rawvars(Rvs, Acc) ->
             )
     end.
 
-%% Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+%% Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
 xa_xif_canon_vlin_metas(Ms, Acc) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> lists:reverse(Acc);
@@ -1470,7 +1467,18 @@ xa_xif_canon_vlin_metas(Ms, Acc) ->
                             al_nth(5, M),
                             xa_xif_canon_vlin_rawvars(al_nth(6, M), nil)
                         ];
-                        false -> M
+                        false -> case ((Mh =:= "__xa_newtype_meta") andalso (Ml =:= 7)) of
+                            true -> [
+                                al_nth(0, M),
+                                al_nth(1, M),
+                                al_nth(2, M),
+                                al_nth(3, M),
+                                xa_xif_canon_vlin_raw(al_nth(4, M)),
+                                al_nth(5, M),
+                                al_nth(6, M)
+                            ];
+                            false -> M
+                        end
                     end
                 end
             end,
@@ -1489,7 +1497,8 @@ xa_xif_metas_need_t21_p(Ms) ->
 
 %% Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 %% without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
-xa_xif_sig_line_pair(F, Stypes, Isgen) ->
+xa_xif_sig_line_pair(F0, Stypes, Isgen) ->
+    F = xa_nte_user_spell(F0),
     Hdr = al_nth(1, F),
     Isgenfn = (is_list(Hdr) andalso Hdr =/= []),
     Hdn = xa_def_hdr_name(Hdr),
@@ -1814,7 +1823,7 @@ xa_xao_iface_with(Forms0, Extforms) ->
         false -> nil
     end,
     _Ok = xa_xao_chk_ifitems(RawItems),
-    Items = xa_xao_drop_unit_items(RawItems, nil),
+    Items = xa_nte_items(RawItems),
     _T18 = xa_tref_chk_items_t18(Items, nil, nil),
     Ifm = xa_xif_pick_item_metas(Items, nil),
     xa_xao_iface_core(
@@ -1874,7 +1883,7 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
         true -> xa_mod_xao_privmeta(Forms0);
         false -> [Forms0]
     end,
-    Forms0b = al_car(Tp0),
+    Forms0b = xa_nt_desugar_forms(al_car(Tp0)),
     _Pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(Forms0b, nil, nil)),
     HasMac = xa_umac_has_defmacro_p(Forms0b),
     HasMod = case al_truthy(HasMac) of
@@ -1911,9 +1920,9 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
     end,
     Seed = xa_mac_seed_metas(xa_append_fast(Ifm, Pins), Init, nil),
     Alltp = al_cdr(xa_avl_get("__all_tparams", Seed)),
-    Stbl = xa_mac_collect_bodies(Sd, xa_mac_collect_hdrs(Sd, Seed, Alltp)),
+    Stbl = xa_nt_collect_all(Sd, Seed, Alltp),
     Exp = xa_mac_expand_top_loop(Sd, Stbl, [1], nil),
-    Sdmetas = xa_xif_pick(Exp, ["__xa_struct_meta", "__xa_data_meta"], nil),
+    Sdmetas = xa_xif_pick(Exp, ["__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta"], nil),
     Mod1 = xa_scan_pre_metas(Sdmetas, xa_cmod_new()),
     Tt = xa_cmod_typtbl(Mod1),
     Stypes = case (Tt =:= nil orelse Tt =:= []) of
@@ -1991,7 +2000,11 @@ xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
     T21p = case al_nth(2, R2) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            xa_xif_metas_need_t21_p(Metas0)
+            case xa_xif_metas_need_t21_p(Metas0) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_nte_iface_t21_p(PubMetas, [Udefs, Gdefs], xa_nte_meta_names(xa_append_fast(Sdmetas, Ifm), nil))
+            end
     end,
     Feat = case al_truthy(T21p) of
         true -> xa_append_fast(Feat0, [['__xa_xif_feat', "t21"]]);
@@ -2542,12 +2555,13 @@ xa_xif_scan_unit(Forms, Objid, Items, Ifm, Privmap, Mod) ->
         false -> xa_xao_chk_reserved_defs(Xforms)
     end,
     AliasMetas = xa_append_fast(Ifm, xa_ta_own_metas(Mforms, Ifm)),
+    Items_1 = xa_nte_rw_items(Items, Ifm),
     _Th1 = Mod,
     _Th2 = xa_scan_pre_metas(Ifm, _Th1),
-    _Th3 = xa_xif_pre_mark_gen(Items, AliasMetas, _Th2),
+    _Th3 = xa_xif_pre_mark_gen(Items_1, AliasMetas, _Th2),
     _Th4 = xa_scan_pre_metas(Xforms, _Th3),
     _Th5 = xa_scan_top_raw(Xforms, _Th4),
-    _Th6 = xa_xif_apply_sigs_loop(Items, AliasMetas, _Th5),
+    _Th6 = xa_xif_apply_sigs_loop(Items_1, AliasMetas, _Th5),
     xa_tgx_mark_mod(Linked, _Th6).
 
 %% Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.

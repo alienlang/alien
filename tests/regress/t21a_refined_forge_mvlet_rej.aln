@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Refined flow through an mv-let binder of static type any.
+(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+(def pair-any ((x any)) -> (values any i64) (values x 1))
+(def forge ((x any)) -> Port (mv-let (a b) (pair-any x) a))
+(def main () (port-val (forge -5)))

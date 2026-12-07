@@ -2078,7 +2078,10 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                         } else {
                                             None
                                         }
-                                    } else if al_truthy(&(xal_t15_member_p(h, vec!["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"]))) {
+                                    } else if al_truthy(&(xal_t15_member_p(
+                                        h,
+                                        vec!["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"]
+                                    ))) {
                                         xal_xif_valid_meta2_p(h, m, f)
                                     } else if al_truthy(&(xal_xu_head_p(h))) {
                                         xal_xu_valid_p(h, m, f)
@@ -2798,10 +2801,13 @@ pub fn xal_iface_head_kw_p(tok: String) -> bool {
                 (
                     (tok == "defstruct") ||
                     (
-                        (tok == "data") ||
+                        (tok == "newtype") ||
                         (
-                            (tok == "trait") ||
-                            ((tok == "impl") || ((tok == "type") || ((tok == "extern-c") || (tok == "export-c"))))
+                            (tok == "data") ||
+                            (
+                                (tok == "trait") ||
+                                ((tok == "impl") || ((tok == "type") || ((tok == "extern-c") || (tok == "export-c"))))
+                            )
                         )
                     )
                 )
@@ -3042,6 +3048,7 @@ fn xal_iface_hdr_atom(s: String, i: i64, n: i64, depth: i64, bdepth: i64, mode: 
             (None, true)
         } else if ((tok == "struct") ||
             (tok == "defstruct") ||
+            (tok == "newtype") ||
             (tok == "data") ||
             (tok == "type") ||
             (tok == "export") ||
@@ -3584,8 +3591,11 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
                 al_or(
                     xal_xif_sd_needs_refine_p(idx, rec, ictx),
                     || al_or(
-                        (if al_truthy(&(has_iface)) { ((al_at(sum_2, 6)).len() > 0) } else { None }),
-                        || xal_xif_tgen_retry_p(al_at(rec, 1))
+                        xal_t21a_needs_refine_p(idx, rec, ictx),
+                        || al_or(
+                            (if al_truthy(&(has_iface)) { ((al_at(sum_2, 6)).len() > 0) } else { None }),
+                            || xal_xif_tgen_retry_p(al_at(rec, 1))
+                        )
                     )
                 )
             } else {
@@ -3766,6 +3776,8 @@ pub fn xal_xif_meta_name(m: String) -> Val {
 pub fn xal_xif_meta_dup_key(m: String) -> Val {
     if al_truthy(&(xal_t15_member_p(xal_t15_meta_head(m), vec!["__xa_impl_meta2", "__xa_xif_feat"]))) {
         None
+    } else if (xal_t15_meta_head(m) == "__xa_newtype_meta") {
+        xal_t21a_dup_key(m)
     } else if al_truthy(&(xal_xu_head_p(xal_t15_meta_head(m)))) {
         xal_xu_dup_key(m)
     } else {
@@ -3824,7 +3836,7 @@ pub fn xal_xif_dup_kind_msg(kind: String) -> String {
 
 /// Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
 /// reject cross-file module, type, or (trait, type) impl collisions.
-pub fn xal_xif_dup_metas(ms: XalStrlist, idx: i64, paths: XalStrlist, seen: XalIntmap) -> (Val, XalIntmap) {
+pub fn xal_xif_dup_metas(ms: XalStrlist, idx: i64, paths: XalStrlist, seen: HashMap<String, Val>) -> (Val, HashMap<String, Val>) {
     if ms.is_none() {
         cons(None, seen)
     } else {
@@ -3833,15 +3845,11 @@ pub fn xal_xif_dup_metas(ms: XalStrlist, idx: i64, paths: XalStrlist, seen: XalI
         if kn.is_none() {
             xal_xif_dup_metas(tail(ms), idx, paths, seen)
         } else {
-            let key = concat(head(kn), ":", tail(kn));
-            let prev = seen.get(key);
-            if ((!prev.is_none()) && (!(prev == idx))) {
-                cons(
-                    concat(xal_xif_dup_kind_msg(head(kn)), tail(kn), " defined in both ", nth(prev, paths), " and ", nth(idx, paths)),
-                    seen
-                )
+            let r = xal_t21a_dup_step(m, kn, idx, paths, seen);
+            if al_truthy(&(head(r))) {
+                r
             } else {
-                xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, key, idx))
+                xal_xif_dup_metas(tail(ms), idx, paths, tail(r))
             }
         }
     }
@@ -4290,7 +4298,7 @@ pub fn xal_imported_descs(names: XalStrlist, tname: String, acc: Vec<Val>) -> Ve
 }
 
 /// Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
-pub fn xal_xif_dup_check(i: i64, n: i64, imap: XalIdxvecmap, paths: XalStrlist, seen: XalIntmap) -> Val {
+pub fn xal_xif_dup_check(i: i64, n: i64, imap: XalIdxvecmap, paths: XalStrlist, seen: HashMap<String, Val>) -> Val {
     if (i >= n) {
         xal_xu_coherence(n, imap, paths)
     } else {
@@ -4344,18 +4352,10 @@ pub fn xal_xif_index_loop(i: i64, n: i64, imap: XalIdxvecmap, tmap: HashMap<Stri
     }
 }
 
-/// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
+/// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-info
 pub fn xal_xif_context(imap: XalIdxvecmap, n: i64, ovr: XalStrset) -> Vec<Val> {
     let ix = xal_xif_index_loop(0, n, imap, HashMap::new(), HashMap::new(), HashMap::new());
-    vec![
-        imap,
-        al_at(ix, 0),
-        al_at(ix, 1),
-        al_at(ix, 2),
-        ovr,
-        None,
-        xal_t21_status_map(imap, map_keys(imap), HashMap::new())
-    ]
+    vec![imap, al_at(ix, 0), al_at(ix, 1), al_at(ix, 2), ovr, None, xal_t21a_build_info(imap)]
 }
 
 /// Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
@@ -4408,11 +4408,11 @@ pub fn xal_xif_add_idxs(idxs: XalIntlist, self_: i64, mods: XalIdxset) -> XalIdx
     }
 }
 
-/// Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+/// Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer's t21 marker.
 pub fn xal_xif_add_sig(nm: String, self_: i64, ictx: Vec<Val>, sigs: XalStrset) -> XalStrset {
     let rec = (al_at(ictx, 2)).get(nm);
     if (al_truthy(&(rec)) && (!(al_at(rec, 0) == self_))) {
-        let _chk = xal_t21_chk_producer_ctx(al_at(rec, 0), ictx);
+        xal_t21a_chk_producer(al_at(rec, 0), ictx);
         map_put(sigs, nm, true)
     } else {
         sigs
@@ -4468,13 +4468,13 @@ pub fn xal_xif_scan_imports(ibin: String, pos: i64, n: i64, self_: i64, ictx: Ve
     }
 }
 
-/// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
-pub fn xal_xif_meta_items(idxs: XalIntlist, imap: XalIdxvecmap, acc: XalStrlist) -> XalStrlist {
+/// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer.
+pub fn xal_xif_meta_items(idxs: XalIntlist, ictx: Vec<Val>, acc: XalStrlist) -> XalStrlist {
     if idxs.is_none() {
         acc
     } else {
-        let _chk = xal_t21_chk_producer(head(idxs), imap);
-        xal_xif_meta_items(tail(idxs), imap, xal_xif_meta_items_one(al_at(imap.get(head(idxs)), 1), acc))
+        xal_t21a_chk_producer(head(idxs), ictx);
+        xal_xif_meta_items(tail(idxs), ictx, xal_xif_meta_items_one(al_at((al_at(ictx, 0)).get(head(idxs)), 1), acc))
     }
 }
 
@@ -4792,7 +4792,7 @@ pub fn xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset {
 
 /// Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 pub fn xal_xif_meta_text_for(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> String {
-    xal_t21_meta_text_for(al_at(xal_xif_mods_for(self_, cbin, pbin, ibin, ictx), 0), ictx)
+    xal_t21a_meta_text_for(al_at(xal_xif_mods_for(self_, cbin, pbin, ibin, ictx), 0), ictx)
 }
 
 /// Interface item text for module `self` (or "" when it references no sibling interface names)
@@ -4808,7 +4808,7 @@ pub fn xal_xif_text_of(ms: Vec<Val>, cbin: String, ictx: Vec<Val>) -> String {
     if ((xal_list_len(map_keys(mods)) == 0) && snames.is_none() && (xal_list_len(map_keys(ustd)) == 0)) {
         ""
     } else {
-        xal_t21_text_of(mods, snames, xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None), ictx)
+        xal_t21a_text_of(mods, snames, ustd, ictx)
     }
 }
 

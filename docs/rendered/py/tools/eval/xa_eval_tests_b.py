@@ -73,6 +73,8 @@ def xae_run_suite_by_name(nm):
         return xae_test_t18b()
     elif al_equal(nm, "t21c"):
         return xae_test_t21c()
+    elif al_equal(nm, "t21a"):
+        return xae_test_t21a()
     elif al_equal(nm, "parity"):
         return xae_test_parity()
     else:
@@ -2999,6 +3001,7 @@ def xae_run_self_test() -> int:
         "t18c",
         "t18b",
         "t21c",
+        "t21a",
         "parity"
     ], None, None)
 

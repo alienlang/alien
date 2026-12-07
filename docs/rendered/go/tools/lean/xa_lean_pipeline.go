@@ -221,6 +221,7 @@ func xalThreadBadHeadP(hn any) any {
 		alEqual(hn, "defun-local") ||
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
+		alEqual(hn, "newtype") ||
 		alEqual(hn, "data") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
@@ -1388,7 +1389,8 @@ func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) an
 				}
 			}(),
 		))(
-			rf0(xalT21RefineDesugar(forms0)),
+			t21af(xalT21aDesugar(forms0)),
+			rf0(xalT21RefineDesugar(t21af)),
 			t18f(xalT18aDesugar(xalMvBoxForms(rf0))),
 			nforms(func() any { if alTruthy(xalMnormNeededP(t18f, nil)) { return xalMnormEval(t18f, nil) }; return alCons(true, t18f) }()),
 			_pc(xalT9cPrecheckRaw(nforms)),
@@ -1403,7 +1405,7 @@ func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) an
 		),
 		func() any {
 			parsed := alTail(pinfo)
-			defuns, tdecls, laws, defMap, tenv0, topOther := xalCollectParsedLoop(
+			defuns, tdecls0, laws, defMap, tenv00, topOther := xalCollectParsedLoop(
 			parsed,
 			nil,
 			nil,
@@ -1415,6 +1417,7 @@ func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) an
 			map[any]any{},
 			map[any]any{},
 		)
+			tdecls, tenv0 := xalT21aResolveTenv(tdecls0, tenv00)
 			tenv := xalTenvWithRmap(tenv0, alAt(t15, 2))
 			vres := func() any {
 				// with-arena
@@ -3671,7 +3674,7 @@ func xalT9cMtsSfields(fs any, acc []any) struct{ Head bool; Tail any } {
 		(!(alHead(alHead(fs)) == nil)))) {
 		return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 	} else {
-		return xalT9cMtsSfields(alTail(fs), alCons(nth(1, alHead(fs)), acc))
+		return xalT9cMtsSfields(alTail(fs), alCons(xalT21aStripNtbase(nth(1, alHead(fs))), acc))
 	}
 }
 
@@ -3683,7 +3686,7 @@ func xalT9cFlatFields(fs any, acc []any) []any {
 	} else if (pairp(alHead(fs)) && pairp(alHead(alHead(fs)))) {
 		return xalT9cFlatFields(alTail(fs), xalRevAppend(xalT9cFlatFields(alHead(fs), nil), acc))
 	} else {
-		return xalT9cFlatFields(alTail(fs), alCons(alHead(fs), acc))
+		return xalT9cFlatFields(alTail(fs), alCons(xalT21aFlatField(alHead(fs)), acc))
 	}
 }
 

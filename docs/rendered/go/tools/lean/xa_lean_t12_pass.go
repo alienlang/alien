@@ -544,9 +544,14 @@ func xalT12FieldBinder() AlSym {
 // local
 func xalT12RwFieldType(ty any, amap map[any]any, tmap any) []any {
 	b := xalT12FieldBinder()
+	ntHit := func() any { if alTruthy(xalT21aNtbaseP(ty)) { return nil }; return xalT21aFieldNtref(ty, amap, b) }()
 	serr := xalT12SymtypeError(ty)
 	al := xalT12LookupAlias(ty, amap, tmap)
-	if (!(serr == nil)) {
+	if alTruthy(xalT21aNtbaseP(ty)) {
+		return xalT21aRwNtbase(ty, amap, tmap)
+	} else if (!(ntHit == nil)) {
+		return ntHit
+	} else if (!(serr == nil)) {
 		return []any{nil, serr}
 	} else if ((!(al == nil)) && alEq(alHead(al), alSym("symset"))) {
 		return []any{
@@ -2185,7 +2190,16 @@ func xalT12DesugarForms(forms any) struct{ Head bool; Tail any } {
 				return xalT12Err(pre)
 			} else {
 				return xalLetOk(
-					(d1(xalT12PassDecls(forms, amap, tmap, nil, map[any]any{}, map[any]any{})))(),
+					(d1(
+						xalT12PassDecls(
+							forms,
+							xalT21aWithNtrefs(forms, amap, tmap),
+							tmap,
+							nil,
+							map[any]any{},
+							map[any]any{},
+						),
+					))(),
 					func() any {
 						forms1 := alAt(d1, 0)
 						srefs := alAt(d1, 1)
@@ -2493,7 +2507,7 @@ func xalT12CtorRefNames(forms any) map[any]bool {
 	} else {
 		d1 := xalT12PassDecls(
 			forms,
-			xalT12ForwardAliases(forms, alTail(ar), 8),
+			xalT21aWithNtrefs(forms, xalT12ForwardAliases(forms, alTail(ar), 8), tmap),
 			tmap,
 			nil,
 			map[any]any{},

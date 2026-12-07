@@ -278,7 +278,7 @@ function xaAirXaoX64CompilePar(funcs, modData, fnLblMap, dataMap, cmod) {
 /** @caps (!jit !io !try) */
 function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P, xmeP) {
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const unit = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
+  const unit = xaNtUnit(forms0, xmeP);
   const mforms = xaExpandProgramIf(head(unit), ifm);
   const privmap = xaModUnitPrivmap(head(unit), ifm, tail(unit));
   const _pchk = xaCheckPureSyntax(mforms);
@@ -1364,7 +1364,7 @@ function xaXifCanonVlinRawvars(rvs, acc) {
   }
 }
 
-/** Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records. */
+/** Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records. */
 function xaXifCanonVlinMetas(ms, acc) {
   if ((pairp(ms) === null)) {
     return reverse(acc);
@@ -1404,7 +1404,15 @@ function xaXifCanonVlinMetas(ms, acc) {
       nth(4n, m),
       nth(5n, m),
       xaXifCanonVlinRawvars(nth(6n, m), null)
-    ] : m)));
+    ] : ((al_equal(mh, "__xa_newtype_meta") && al_equal(ml, 7n)) ? [
+      nth(0n, m),
+      nth(1n, m),
+      nth(2n, m),
+      nth(3n, m),
+      xaXifCanonVlinRaw(nth(4n, m)),
+      nth(5n, m),
+      nth(6n, m)
+    ] : m))));
     return xaXifCanonVlinMetas(tail(ms), cons(nm, acc));
   }
 }
@@ -1424,7 +1432,8 @@ function xaXifMetasNeedT21P(ms) {
  * Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
  * without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
  */
-function xaXifSigLinePair(f, stypes, isgen) {
+function xaXifSigLinePair(f0, stypes, isgen) {
+  const f = xaNteUserSpell(f0);
   const hdr = nth(1n, f);
   const isgenfn = pairp(hdr);
   const hdn = xaDefHdrName(hdr);
@@ -1729,7 +1738,7 @@ function xaXaoIfaceWith(forms0, extforms) {
   );
   const rawItems = (pairp(extforms) ? head(extforms) : null);
   const _ok = xaXaoChkIfitems(rawItems);
-  const items = xaXaoDropUnitItems(rawItems, null);
+  const items = xaNteItems(rawItems);
   const _t18 = xaTrefChkItemsT18(items, null, null);
   const ifm = xaXifPickItemMetas(items, null);
   return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)), null);
@@ -1783,7 +1792,7 @@ function xaXifUdefsSigTypes(defs, acc) {
 /** @caps (!jit !try) */
 function xaXaoIfaceCore(forms0, ifm, pins, partial, xmeP) {
   const tp0 = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
-  const forms0b = head(tp0);
+  const forms0b = xaNtDesugarForms(head(tp0));
   const _pgchk = xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0b, null, null));
   const hasMac = xaUmacHasDefmacroP(forms0b);
   const hasMod = (al_truthy(hasMac) ? null : xaModHasFormsP(forms0b));
@@ -1803,9 +1812,9 @@ function xaXaoIfaceCore(forms0, ifm, pins, partial, xmeP) {
   const init = (al_truthy(partial) ? xaAvlPut("__xif_partial_fields", true, null) : null);
   const seed = xaMacSeedMetas(xaAppendFast(ifm, pins), init, null);
   const alltp = tail(xaAvlGet("__all_tparams", seed));
-  const stbl = xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, alltp));
+  const stbl = xaNtCollectAll(sd, seed, alltp);
   const exp = xaMacExpandTopLoop(sd, stbl, cons(1n, null), null);
-  const sdmetas = xaXifPick(exp, ["__xa_struct_meta", "__xa_data_meta"], null);
+  const sdmetas = xaXifPick(exp, ["__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta"], null);
   const mod1 = xaScanPreMetas(sdmetas, xaCmodNew());
   const tt = xaCmodTyptbl(mod1);
   const stypes = ((tt === null) ? null : head(tail(tt)));
@@ -1840,7 +1849,13 @@ function xaXaoIfaceCore(forms0, ifm, pins, partial, xmeP) {
       )
       : null
   );
-  const t21p = al_or(nth(2n, r2), () => xaXifMetasNeedT21P(metas0));
+  const t21p = al_or(
+    nth(2n, r2),
+    () => al_or(
+      xaXifMetasNeedT21P(metas0),
+      () => xaNteIfaceT21P(pubMetas, [udefs, gdefs], xaNteMetaNames(xaAppendFast(sdmetas, ifm), null))
+    )
+  );
   const feat = (al_truthy(t21p) ? xaAppendFast(feat0, [[sym("__xa_xif_feat"), "t21"]]) : feat0);
   const metas = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)));
   const trigs0 = xaTgxTriggerNames(
@@ -2296,12 +2311,13 @@ function xaXifScanUnit(forms, objid, items, ifm, privmap, mod) {
   );
   const _rsv = (al_equal(objid, "std_") ? true : xaXaoChkReservedDefs(xforms));
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
+  const items_2 = xaNteRwItems(items, ifm);
   const __th_1 = mod;
   const __th_2 = xaScanPreMetas(ifm, __th_1);
-  const __th_3 = xaXifPreMarkGen(items, aliasMetas, __th_2);
+  const __th_3 = xaXifPreMarkGen(items_2, aliasMetas, __th_2);
   const __th_4 = xaScanPreMetas(xforms, __th_3);
   const __th_5 = xaScanTopRaw(xforms, __th_4);
-  const __th_6 = xaXifApplySigsLoop(items, aliasMetas, __th_5);
+  const __th_6 = xaXifApplySigsLoop(items_2, aliasMetas, __th_5);
   return xaTgxMarkMod(linked, __th_6);
 }
 

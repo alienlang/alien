@@ -384,9 +384,14 @@ fn xal_t12_field_binder() -> Symbol {
 // local
 fn xal_t12_rw_field_type(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Vec<Val> {
     let b = xal_t12_field_binder();
+    let nt_hit = (if al_truthy(&(xal_t21a_ntbase_p(ty))) { None } else { xal_t21a_field_ntref(ty, amap, b) });
     let serr = xal_t12_symtype_error(ty);
     let al = xal_t12_lookup_alias(ty, amap, tmap);
-    if (!serr.is_none()) {
+    if al_truthy(&(xal_t21a_ntbase_p(ty))) {
+        xal_t21a_rw_ntbase(ty, amap, tmap)
+    } else if (!nt_hit.is_none()) {
+        nt_hit
+    } else if (!serr.is_none()) {
         vec![None, serr]
     } else if ((!al.is_none()) && al_eq(head(al), sym("symset"))) {
         vec![
@@ -1869,7 +1874,7 @@ pub fn xal_t12_desugar_forms(forms: Val) -> (bool, Val) {
                 xal_t12_err(pre)
             } else {
                 xal_let_ok(
-                    (d1(xal_t12_pass_decls(forms, amap, tmap, None, HashMap::new(), HashMap::new())))(),
+                    (d1(xal_t12_pass_decls(forms, xal_t21a_with_ntrefs(forms, amap, tmap), tmap, None, HashMap::new(), HashMap::new())))(),
                     {
                         let forms1 = al_at(d1, 0);
                         let srefs = al_at(d1, 1);
@@ -2134,7 +2139,7 @@ pub fn xal_t12_ctor_ref_names(forms: Val) -> HashMap<Val, bool> {
     if head(ar).is_none() {
         HashMap::new()
     } else {
-        let d1 = xal_t12_pass_decls(forms, xal_t12_forward_aliases(forms, tail(ar), 8), tmap, None, HashMap::new(), HashMap::new());
+        let d1 = xal_t12_pass_decls(forms, xal_t21a_with_ntrefs(forms, xal_t12_forward_aliases(forms, tail(ar), 8), tmap), tmap, None, HashMap::new(), HashMap::new());
         if head(d1).is_none() {
             HashMap::new()
         } else {

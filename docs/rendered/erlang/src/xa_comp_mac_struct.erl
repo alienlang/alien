@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_str_has_upper_p/3, xa_mac_used_sym/2, xa_mac_used_list/3, xa_mac_used_names/2, xa_mac_gensym_pfx/2, xa_mac_gensym/1, xa_mac_bnds_typed_p/1, xa_mac_bnd_var/1, xa_mac_even_len_p/1, xa_rev_prepend_safe/2, xa_mac_build_map_put/2, xa_mac_has_match_str/3, xa_mac_has_match_loop/1, xa_defun_has_ret_p/1, xa_parse_lambda_hdr/1, xa_sym_bang_p/1, xa_defun_split_cap/1, xa_split_defun_sig/1, xa_ret_pred_head_sym_p/1, xa_ret_user_type_head_p/2, xa_ret_or_union_shape_p/1, xa_ret_or_type_args_loop/2, xa_ret_or_type_union_p/2, xa_ret_pred_head_ctx_p/2, xa_ret_pred_head_p/1, xa_split_ret_refinement_tp/4, xa_split_ret_refinement_in/3, xa_cap_name_valid_p/1, xa_fmt_cap_list_loop/2, xa_parse_one_cap_in/2, xa_parse_cap_list_in/4, xa_parse_fn_cap_spec_in/2, xa_split_defun_contracts/4, xa_wrap_ensures_loop/3, xa_wrap_requires_loop/3, xa_wrap_decreases_loop/3, xa_contract_result_names/3, xa_cc_copy_vec/2, xa_cc_copy_map/1, xa_cc_copy_tag_p/1, xa_cc_borrow_read_p/1, xa_cc_str_mem_p/2, xa_cc_pset_union/2, xa_cc_mut_mark/2, xa_cc_mut_init_env/3, xa_cc_mut_shadow_syms/2, xa_cc_mut_mark_call/3, xa_cc_mut_seq/5, xa_cc_mut_eval_let/7, xa_cc_mut_eval_letstar/6, xa_cc_mut_eval_cond/6, xa_cc_mut_eval_case/6, xa_cc_mut_eval_or/6, xa_cc_mut_finish_call/6, xa_cc_mut_eval/5, xa_cc_mut_cont/4, xa_cc_any_consumed_free_p/5, xa_cc_copy_bind/3, xa_cc_shared_binds/2, xa_cc_copy_binds_loop/8, xa_cc_copy_binds/7, xa_cc_copy_binds_u/7, xa_cc_any_free_p/3, xa_wrap_contracts_mv_uq/8, xa_mac_params_need_p/1, xa_mac_ret_needs_p/2, xa_mac_top_needs_p/1, xa_mac_field_name/1, xa_mac_field_type_in/3, xa_chk_not_values_type/1, xa_mac_field_texpr_p_in/3, xa_mac_struct_fields_in_with/3, xa_data_str_hash/4, xa_data_alloc_base_loop/3, xa_data_alloc_base_tag/2, xa_mac_struct_ftypes_in/4, xa_mac_struct_rawftypes/2, xa_mac_validate_fields/4, xa_mac_data_build_vmeta_in/8, xa_mac_data_put_vars/5, xa_chk_user_type_name/2, xa_mac_shad_bi_p/1, xa_mac_mark_shad_bi/2, xa_mac_mark_field_shad/4, xa_mac_mark_data_shad/2, xa_mac_bi_sym/2, xa_mac_collect_hdrs/3, xa_mac_collect_bodies/2, xa_mac_collect_structs/2, xa_mac_struct_fnames/2, xa_mac_struct_mk_params/2, xa_mac_struct_update_fields/5, xa_mac_gen_hdr/2, xa_mac_gen_eff_syms/2, xa_mac_gen_caps/1, xa_mac_gen_defun/5, xa_mac_gen_defun_pure/5, xa_mac_struct_field_fns/10, xa_mac_expand_defstruct/3, xa_mac_data_field_fns/10, xa_mac_data_expand_vars/8, xa_mac_expand_data/3]).
+-export([xa_str_has_upper_p/3, xa_mac_used_sym/2, xa_mac_used_list/3, xa_mac_used_names/2, xa_mac_gensym_pfx/2, xa_mac_gensym/1, xa_mac_bnds_typed_p/1, xa_mac_bnd_var/1, xa_mac_even_len_p/1, xa_rev_prepend_safe/2, xa_mac_build_map_put/2, xa_mac_has_match_str/3, xa_mac_has_match_loop/1, xa_defun_has_ret_p/1, xa_parse_lambda_hdr/1, xa_sym_bang_p/1, xa_defun_split_cap/1, xa_split_defun_sig/1, xa_ret_pred_head_sym_p/1, xa_ret_user_type_head_p/2, xa_ret_or_union_shape_p/1, xa_ret_or_type_args_loop/2, xa_ret_or_type_union_p/2, xa_ret_pred_head_ctx_p/2, xa_ret_pred_head_p/1, xa_split_ret_refinement_tp/4, xa_split_ret_refinement_in/3, xa_cap_name_valid_p/1, xa_fmt_cap_list_loop/2, xa_parse_one_cap_in/2, xa_parse_cap_list_in/4, xa_parse_fn_cap_spec_in/2, xa_split_defun_contracts/4, xa_wrap_ensures_loop/3, xa_wrap_requires_loop/3, xa_wrap_decreases_loop/3, xa_contract_result_names/3, xa_cc_copy_vec/2, xa_cc_copy_map/1, xa_cc_copy_tag_p/1, xa_cc_borrow_read_p/1, xa_cc_str_mem_p/2, xa_cc_pset_union/2, xa_cc_mut_mark/2, xa_cc_mut_init_env/3, xa_cc_mut_shadow_syms/2, xa_cc_mut_mark_call/3, xa_cc_mut_seq/5, xa_cc_mut_eval_let/7, xa_cc_mut_eval_letstar/6, xa_cc_mut_eval_cond/6, xa_cc_mut_eval_case/6, xa_cc_mut_eval_or/6, xa_cc_mut_finish_call/6, xa_cc_mut_eval/5, xa_cc_mut_cont/4, xa_cc_any_consumed_free_p/5, xa_cc_copy_bind/3, xa_cc_shared_binds/2, xa_cc_copy_binds_loop/8, xa_cc_copy_binds/7, xa_cc_copy_binds_u/7, xa_cc_any_free_p/3, xa_wrap_contracts_mv_uq/8, xa_mac_params_need_p/1, xa_mac_ret_needs_p/2, xa_mac_top_needs_p/1, xa_mac_field_name/1, xa_mac_field_type_in/3, xa_chk_not_values_type/1, xa_mac_field_texpr_p_in/3, xa_mac_struct_fields_in_with/3, xa_data_str_hash/4, xa_data_alloc_base_loop/3, xa_data_alloc_base_tag/2, xa_mac_struct_ftypes_in/4, xa_mac_struct_rawftypes/2, xa_mac_validate_fields/4, xa_mac_data_build_vmeta_in/8, xa_mac_data_put_vars/5, xa_chk_user_type_name/2, xa_mac_shad_bi_p/1, xa_mac_mark_shad_bi/2, xa_mac_mark_field_shad/4, xa_mac_mark_data_shad/2, xa_mac_bi_sym/2, xa_mac_collect_hdrs/3, xa_mac_collect_bodies/2, xa_mac_collect_structs/2, xa_mac_struct_fnames/2, xa_mac_struct_mk_params/2, xa_mac_struct_update_fields/7, xa_mac_gen_hdr/2, xa_mac_gen_eff_syms/2, xa_mac_gen_caps/1, xa_mac_gen_defun/5, xa_mac_gen_defun_pure/5, xa_mac_struct_field_fns/12, xa_mac_expand_defstruct/3, xa_mac_data_field_fns/10, xa_mac_data_expand_vars/8, xa_mac_expand_data/3]).
 
 %% Scans a string slice for any ASCII uppercase byte (`A`–`Z`) so frontend and macro scanners can skip
 %% `string-downcase` on already-lowercase identifiers.
@@ -1487,7 +1487,8 @@ xa_mac_top_needs_p(Forms) ->
                         (Hn =:= "export-c") orelse
                         (Hn =:= "__xa_type_meta") orelse
                         (Hn =:= "__xa_struct_meta") orelse
-                        (Hn =:= "__xa_data_meta")) of
+                        (Hn =:= "__xa_data_meta") orelse
+                        (Hn =:= "__xa_newtype_meta")) of
                         true -> xa_mac_top_needs_p(al_cdr(Forms));
                         false -> case ((Hn =:= "defun") orelse (Hn =:= "defun-local")) of
                             true -> Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
@@ -1910,19 +1911,27 @@ xa_mac_collect_hdrs(Forms, Stbl, Alltp) ->
                                     end,
                                     St1_3 = xa_avl_put(("__typ_decl:" ++ Nstr_1), [nil, Ntparams_2, Tparams_2], Stbl),
                                     xa_mac_collect_hdrs(al_cdr(Forms), St1_3, xa_str_list_to_avl(Tparams_2, Alltp));
-                                    false -> case (Hn =:= "__xa_data_meta") of
-                                        true -> Tname_1 = al_nth(1, F),
-                                        Ntparams_3 = case (al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(F))))) andalso is_number(al_nth(4, F))) of
-                                            true -> al_nth(4, F);
-                                            false -> 0
-                                        end,
-                                        Tparams_3 = case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F)))))) of
-                                            true -> al_nth(5, F);
-                                            false -> nil
-                                        end,
-                                        St1_4 = xa_avl_put(("__typ_decl:" ++ Tname_1), [true, Ntparams_3, Tparams_3], Stbl),
-                                        xa_mac_collect_hdrs(al_cdr(Forms), St1_4, xa_str_list_to_avl(Tparams_3, Alltp));
-                                        false -> xa_mac_collect_hdrs(al_cdr(Forms), Stbl, Alltp)
+                                    false -> case ((Hn =:= "__xa_newtype_meta") andalso al_truthy(xa_nt_meta_form_p(F))) of
+                                        true -> St1_4 = xa_avl_put(("__typ_decl:" ++ al_nth(1, F)), [nil, al_nth(2, F), al_nth(3, F)], Stbl),
+                                        xa_mac_collect_hdrs(
+                                            al_cdr(Forms),
+                                            St1_4,
+                                            xa_str_list_to_avl(xa_nt_plain_tps(al_nth(3, F), nil), Alltp)
+                                        );
+                                        false -> case (Hn =:= "__xa_data_meta") of
+                                            true -> Tname_1 = al_nth(1, F),
+                                            Ntparams_3 = case (al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(F))))) andalso is_number(al_nth(4, F))) of
+                                                true -> al_nth(4, F);
+                                                false -> 0
+                                            end,
+                                            Tparams_3 = case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F)))))) of
+                                                true -> al_nth(5, F);
+                                                false -> nil
+                                            end,
+                                            St1_5 = xa_avl_put(("__typ_decl:" ++ Tname_1), [true, Ntparams_3, Tparams_3], Stbl),
+                                            xa_mac_collect_hdrs(al_cdr(Forms), St1_5, xa_str_list_to_avl(Tparams_3, Alltp));
+                                            false -> xa_mac_collect_hdrs(al_cdr(Forms), Stbl, Alltp)
+                                        end
                                     end
                                 end
                             end
@@ -1941,55 +1950,58 @@ xa_mac_collect_bodies(Forms, Stbl) ->
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
                 true ->
                     Hn = al_str(al_car(F)),
-                    case ((Hn =:= "defstruct") orelse (Hn =:= "struct")) of
-                        true -> _Pchk = case (al_truthy(xa_proper_list_p(F)) andalso al_pairp(al_cdr(F))) of
-                            true -> true;
-                            false -> error("Struct error: malformed struct form")
-                        end,
-                        Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
-                        Nstr = al_nth(0, Hinfo),
-                        Ntparams = al_nth(1, Hinfo),
-                        Tparams = al_nth(2, Hinfo),
-                        Tpset = xa_str_list_to_avl(Tparams, nil),
-                        Fields = xa_mac_struct_fields_in_with(F, Stbl, Tpset),
-                        _Fchk = xa_mac_validate_fields(Fields, "Struct error", Nstr, nil),
-                        Ftypes = xa_mac_struct_ftypes_in(Fields, Stbl, Tpset, nil),
-                        Isf64raw = case (Ntparams =:= 0) of true -> xa_typ_all_f64_fields_p(Ftypes); false -> nil end,
-                        Isi64raw = case al_truthy(Isf64raw) of
-                            true -> nil;
-                            false -> case (Ntparams =:= 0) of true -> xa_typ_all_i64_fields_p(Ftypes); false -> nil end
-                        end,
-                        Rk = case al_truthy(Isf64raw) of
-                            true -> f64;
-                            false -> case al_truthy(Isi64raw) of
-                                true -> i64;
-                                false -> nil
+                    case al_truthy(xa_nt_carrier_p(F)) of
+                        true -> xa_mac_collect_bodies(al_cdr(Forms), Stbl);
+                        false -> case ((Hn =:= "defstruct") orelse (Hn =:= "struct")) of
+                            true -> _Pchk = case (al_truthy(xa_proper_list_p(F)) andalso al_pairp(al_cdr(F))) of
+                                true -> true;
+                                false -> error("Struct error: malformed struct form")
+                            end,
+                            Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
+                            Nstr = al_nth(0, Hinfo),
+                            Ntparams = al_nth(1, Hinfo),
+                            Tparams = al_nth(2, Hinfo),
+                            Tpset = xa_str_list_to_avl(Tparams, nil),
+                            Fields = xa_mac_struct_fields_in_with(F, Stbl, Tpset),
+                            _Fchk = xa_mac_validate_fields(Fields, "Struct error", Nstr, nil),
+                            Ftypes = xa_mac_struct_ftypes_in(Fields, Stbl, Tpset, nil),
+                            Isf64raw = case (Ntparams =:= 0) of true -> xa_typ_all_f64_fields_p(Ftypes); false -> nil end,
+                            Isi64raw = case al_truthy(Isf64raw) of
+                                true -> nil;
+                                false -> case (Ntparams =:= 0) of true -> xa_typ_all_i64_fields_p(Ftypes); false -> nil end
+                            end,
+                            Rk = case al_truthy(Isf64raw) of
+                                true -> f64;
+                                false -> case al_truthy(Isi64raw) of
+                                    true -> i64;
+                                    false -> nil
+                                end
+                            end,
+                            Tag = al_sym(("__struct_" ++ Nstr)),
+                            Nf = xa_list_len(Fields),
+                            St1 = xa_mac_mark_field_shad(Nstr, Fields, true, Stbl),
+                            St2 = case (Rk =:= nil orelse Rk =:= []) of
+                                true -> St1;
+                                false -> xa_avl_put(("__struct_raw:" ++ Nstr), Rk, St1)
+                            end,
+                            xa_mac_collect_bodies(al_cdr(Forms), xa_avl_put(Nstr, al_cons(Tag, Nf), St2));
+                            false -> case (Hn =:= "data") of
+                                true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
+                                Tname = al_nth(0, Hinfo_1),
+                                Ntparams_1 = al_nth(1, Hinfo_1),
+                                Tparams_1 = al_nth(2, Hinfo_1),
+                                Tpset_1 = xa_str_list_to_avl(Tparams_1, nil),
+                                Drec = al_cdr(xa_avl_get(("__data_type:" ++ Tname), Stbl)),
+                                Base = al_nth(1, Drec),
+                                Vres = xa_mac_data_build_vmeta_in(Tname, al_cdr(al_cdr(F)), Base, 0, nil, nil, Stbl, Tpset_1),
+                                Vmeta = al_car(Vres),
+                                Rawvars = al_cdr(Vres),
+                                _Th1 = Stbl,
+                                _Th2 = xa_avl_put(("__data_type:" ++ Tname), [Tname, Base, Vmeta, Ntparams_1, Tparams_1, Rawvars], _Th1),
+                                _Th3 = xa_mac_data_put_vars(Vmeta, Tname, Base, Vmeta, _Th2),
+                                xa_mac_collect_bodies(al_cdr(Forms), _Th3);
+                                false -> xa_mac_collect_bodies(al_cdr(Forms), Stbl)
                             end
-                        end,
-                        Tag = al_sym(("__struct_" ++ Nstr)),
-                        Nf = xa_list_len(Fields),
-                        St1 = xa_mac_mark_field_shad(Nstr, Fields, true, Stbl),
-                        St2 = case (Rk =:= nil orelse Rk =:= []) of
-                            true -> St1;
-                            false -> xa_avl_put(("__struct_raw:" ++ Nstr), Rk, St1)
-                        end,
-                        xa_mac_collect_bodies(al_cdr(Forms), xa_avl_put(Nstr, al_cons(Tag, Nf), St2));
-                        false -> case (Hn =:= "data") of
-                            true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
-                            Tname = al_nth(0, Hinfo_1),
-                            Ntparams_1 = al_nth(1, Hinfo_1),
-                            Tparams_1 = al_nth(2, Hinfo_1),
-                            Tpset_1 = xa_str_list_to_avl(Tparams_1, nil),
-                            Drec = al_cdr(xa_avl_get(("__data_type:" ++ Tname), Stbl)),
-                            Base = al_nth(1, Drec),
-                            Vres = xa_mac_data_build_vmeta_in(Tname, al_cdr(al_cdr(F)), Base, 0, nil, nil, Stbl, Tpset_1),
-                            Vmeta = al_car(Vres),
-                            Rawvars = al_cdr(Vres),
-                            _Th1 = Stbl,
-                            _Th2 = xa_avl_put(("__data_type:" ++ Tname), [Tname, Base, Vmeta, Ntparams_1, Tparams_1, Rawvars], _Th1),
-                            _Th3 = xa_mac_data_put_vars(Vmeta, Tname, Base, Vmeta, _Th2),
-                            xa_mac_collect_bodies(al_cdr(Forms), _Th3);
-                            false -> xa_mac_collect_bodies(al_cdr(Forms), Stbl)
                         end
                     end;
                 false -> xa_mac_collect_bodies(al_cdr(Forms), Stbl)
@@ -1999,7 +2011,7 @@ xa_mac_collect_bodies(Forms, Stbl) ->
 %% Two-pass entry point collecting all `defstruct`/`struct`/`data` declarations before macro expansion.
 xa_mac_collect_structs(Forms, Stbl) ->
     St1 = xa_mac_collect_hdrs(Forms, Stbl, nil),
-    xa_mac_collect_bodies(Forms, St1).
+    xa_nt_collect_bodies(Forms, xa_nt_collect_bases(Forms, St1)).
 
 %% Extracts the ordered list of field name symbols from a struct or variant field-spec list.
 xa_mac_struct_fnames(Fields, Acc) ->
@@ -2020,7 +2032,7 @@ xa_mac_struct_mk_params(Fields, Acc) ->
 
 %% Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
 %% which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
-xa_mac_struct_update_fields(I, Count, Updated, Refop, Acc) ->
+xa_mac_struct_update_fields(I, Count, Updated, Refop, Fts, Stbl, Acc) ->
     case (I > Count) of
         true -> lists:reverse(Acc);
         false ->
@@ -2029,9 +2041,23 @@ xa_mac_struct_update_fields(I, Count, Updated, Refop, Acc) ->
                 Count,
                 Updated,
                 Refop,
+                case (is_list(Fts) andalso Fts =/= []) of
+                    true -> al_cdr(Fts);
+                    false -> nil
+                end,
+                Stbl,
                 al_cons(case (I =:= Updated) of
                     true -> '__xa_snv';
-                    false -> [Refop, '__xa_sv', I]
+                    false ->
+                        xa_nt_raw_read(
+                            Refop,
+                            I,
+                            case (is_list(Fts) andalso Fts =/= []) of
+                                true -> al_car(Fts);
+                                false -> nil
+                            end,
+                            Stbl
+                        )
                 end, Acc)
             )
     end.
@@ -2089,7 +2115,7 @@ xa_mac_gen_defun_pure(Sym0, Tpsyms, Params, Rett, Body) ->
 
 %% Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
 %% ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
-xa_mac_struct_field_fns(Nstr, Ptsym, Tpsyms, Fields, Idx, Accop, Mkop, Tag, Nf, Acc) ->
+xa_mac_struct_field_fns(Nstr, Ptsym, Tpsyms, Fields, Idx, Accop, Mkop, Tag, Nf, Allf, Stbl, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> Acc;
         false ->
@@ -2105,11 +2131,11 @@ xa_mac_struct_field_fns(Nstr, Ptsym, Tpsyms, Fields, Idx, Accop, Mkop, Tag, Nf, 
                         Tpsyms,
                         [['__xa_sv', Ptsym]],
                         xa_ref_acc_ret(Sp),
-                        [Accop, '__xa_sv', Idx]
+                        xa_nt_raw_read(Accop, Idx, Sp, Stbl)
                     );
                 false -> [defun, xa_mac_gen_hdr(Accsym, Tpsyms), [['__xa_sv', Ptsym]], [Accop, '__xa_sv', Idx]]
             end,
-            UpdBody = [Mkop | al_cons([quote, Tag], xa_mac_struct_update_fields(1, Nf, Idx, Accop, nil))],
+            UpdBody = [Mkop | al_cons([quote, Tag], xa_mac_struct_update_fields(1, Nf, Idx, Accop, Allf, Stbl, nil))],
             Updfn = case al_truthy(Hastyp) of
                 true ->
                     xa_mac_gen_defun(
@@ -2131,6 +2157,8 @@ xa_mac_struct_field_fns(Nstr, Ptsym, Tpsyms, Fields, Idx, Accop, Mkop, Tag, Nf, 
                 Mkop,
                 Tag,
                 Nf,
+                Allf,
+                Stbl,
                 [Updfn | al_cons(Accfn, Acc)]
             )
     end.
@@ -2208,6 +2236,8 @@ xa_mac_expand_defstruct(Form, Stbl, Acc) ->
         Mkop,
         Tag,
         Nf,
+        Fields,
+        Stbl,
         [Predfn | [Mkfn | al_cons(Metafn, Acc)]]
     ).
 

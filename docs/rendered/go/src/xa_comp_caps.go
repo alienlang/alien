@@ -2816,6 +2816,8 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 						} else if alEqual(hn, "__xa_setq") {
 							s1 := func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), bnd), rem) }; return rem }()
 							return xaFncapScanLoop(s1, funs, xaFncapStUniqBit(st, 4), effctx)
+						} else if (alTruthy(xaNtCastHeadP(hn)) && pairp(alTail(args))) {
+							return xaFncapScanLoop(alCons(alCons(nth(1, args), bnd), rem), funs, st, effctx)
 						} else if alEqual(hn, "__xa_uniq") {
 							s1 := func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), bnd), rem) }; return rem }()
 							b1 := func() any { if (pairp(args) && (!(alHead(args) == nil))) { return 1 }; return 0 }()
