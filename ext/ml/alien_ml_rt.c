@@ -3888,6 +3888,13 @@ static bool handle_line(RtState *st, int fd, char *line) {
             break;
         case 'S':
             if (strcmp(verb, "SYNC") == 0) {
+                if (st->is_cuda && !st->cu.is_capturing) {
+                    char c_ec[64] = {0}, c_eb[256] = {0};
+                    if (!rt_dist_sync_comm_streams(st, true, false, c_ec, c_eb, sizeof(c_eb))) {
+                        send_err(fd, req_id, 0, c_ec[0] ? c_ec : "ERR_DIST_TIMEOUT", c_eb);
+                        return true;
+                    }
+                }
                 if (st->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
                     send_err(fd, req_id, 0,
                              st->poisoned ? "ERR_SESSION_POISONED" : "ERR_INVALID_ARG",
@@ -4448,9 +4455,20 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         if (s->nbytes <= 512u) {
-            if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
-                send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize before download failed");
-                return true;
+            if (s->is_cuda) {
+                CUresult sr = rt_cuda_sync(st);
+                if (sr != CUDA_SUCCESS) {
+                    send_err(fd, req_id, 0,
+                             st->poisoned ? "ERR_SESSION_POISONED"
+                                          : (sr == CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED
+                                                 ? "ERR_INVALID_ARG"
+                                                 : "ERR_DIST_TIMEOUT"),
+                             st->poisoned ? "cuStreamSynchronize before download failed"
+                                          : (sr == CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED
+                                                 ? "DOWNLOAD_INLINE is not allowed during CUDA Graph capture"
+                                                 : "nccl_comm_stream drain timed out before download"));
+                    return true;
+                }
             }
             static const char HEX[] = "0123456789abcdef";
             uint8_t tmp[512];
