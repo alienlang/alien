@@ -4,7 +4,9 @@
 ;;; `finally` after a throwing `catch`, and the max_image_bytes / max_font_bytes input caps. Groups 6-10 cover the R71
 ;;; review: CSS URL mediation through strings and escapes, comment/block/escape scanner agreement, the exact IEEE-754
 ;;; `%`, saturating Q4 paint geometry, and same-URL loads as history replaces. Groups 11-12 cover the R73 review: one
-;;; linear URL pass that reports each URL once and in source order, and form feed as CSS whitespace.
+;;; linear URL pass that reports each URL once and in source order, and form feed as CSS whitespace. Groups 13-14
+;;; cover the port onto the AlienBrowser V4 painter (visible-row clipped rounded rects and saturating TileGrid binning)
+;;; and JS numbers at or past 2^63 or non-finite in every js_vm conversion, plus correctly rounded decimal literals.
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin /tmp/treg && /tmp/treg --call main
 
 (import result :as res)
@@ -545,6 +547,153 @@
                    "r73-css-ff-separators-e2e" p)))
     p))
 
+;; Paints one frame of cmds into a w x h buffer through the TileGrid dirty-tile path with every tile dirty.
+(def paint-dirty ((cmds (list pt/DisplayCmd)) (w i64) (h i64)) -> u8-vec
+  (let* ((fr (pt/make-validatedframe "tab-0" 1 1 (lay/make-rectq4 0 0 (* w 16) (* h 16)) cmds nil))
+         (nx (pt/compositor-tile-hashes fr w h))
+         (tg (pt/compositor-build-tile-grid fr w h))
+         ((b0 !u8-vec) (r/buf-make w h)))
+    (pt/compositor-paint-dirty-tiles-indexed! b0 fr tg (zero-hashes (len nx) nil) nx w h 0 nil (map)
+                                              (lim/browser-default-limits))))
+
+;; n zero tile hashes (a previous frame that matches no tile).
+(def zero-hashes ((n i64) (acc (list i64))) -> (vec i64)
+  (if (<= n 0) (apply vec acc) (zero-hashes (- n 1) (cons 0 acc))))
+
+;; Byte k of pixel (x, y) of a w-pixel-wide RGBA buffer.
+(def bpx ((b u8-vec) (w i64) (x i64) (y i64) (k i64)) -> i64
+  (u8-vec-ref b (+ (* (+ (* y w) x) 4) k)))
+
+;; True when a and b hold the same bytes from i on.
+(def same-u8? ((a u8-vec) (b u8-vec) (i i64)) -> bool
+  (cond
+    ((not (= (u8-vec-len a) (u8-vec-len b))) nil)
+    ((>= i (u8-vec-len a)) t)
+    ((= (u8-vec-ref a i) (u8-vec-ref b i)) (same-u8? a b (+ i 1)))
+    (t nil)))
+
+;; Group 13 (R75, AlienBrowser V4 painter): the clipped rounded-rect fallback visits only visible cap rows and the
+;; TileGrid binning saturates Q4 geometry like the full paint, so the dirty-tile path paints what a frame paints.
+(def test-r75-paint ((p0 i64)) -> i64 !io
+  (let* ((q4max 536870911)
+         (m 1152921504606846975)
+         ;; 64 envelope-radius rounded rects repainted in all four 256 x 256 tiles: each tile clips them horizontally,
+         ;; and V4's fallback walked all 16.7M arc rows per command and tile (about 13 s).
+         (env (rep-cmd (pt/DFillRoundedRect (lay/make-rectq4 -268435456 0 q4max q4max) q4max (red)) 64 nil))
+         (t0 (sys-time-ns))
+         (d1 (paint-dirty env 512 512))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (< ms 5000) (= (bpx d1 512 300 300 3) 255) (= (bpx d1 512 0 0 3) 0))
+                   (cat "r75-paint-dirty-tiles-envelope-rrect-visible-rows (" (str ms) " ms)") p0))
+         ;; x + w past 2^60 wrapped negative in V4's tile binning (and paint), so visible rects were dropped.
+         (d2 (paint-dirty (list (pt/DFillRect (lay/make-rectq4 16 16 m m) (red))) 512 512))
+         (p (check (and (= (bpx d2 512 300 300 3) 255) (= (bpx d2 512 511 511 3) 255) (= (bpx d2 512 0 0 3) 0))
+                   "r75-paint-tile-grid-far-edge-saturates" p))
+         (d3 (paint-dirty (list (pt/DFillRoundedRect (lay/make-rectq4 16 16 m m) 4096 (red))) 512 512))
+         (p (check (and (= (bpx d3 512 300 300 3) 255) (= (bpx d3 512 1 300 3) 255) (= (bpx d3 512 2 2 3) 0))
+                   "r75-paint-tile-grid-rrect-far-edge-saturates" p))
+         ;; Extreme clips, radii, strokes and far edges: the dirty-tile repaint equals the full paint byte for byte.
+         (cmds (list (pt/DPushClip (lay/make-rectq4 0 160 m m))
+                     (pt/DFillRoundedRect (lay/make-rectq4 -288230376151711744 0 m 2048) m (red))
+                     (pt/DStrokeRect (lay/make-rectq4 64 64 m m) m (green))
+                     (pt/DPopClip)
+                     (pt/DFillRect (lay/make-rectq4 4000 4000 m m) (red))))
+         (p (check (match (paint cmds 512 512)
+                     ((res/Err _) nil)
+                     ((res/Ok cv) (and (same-u8? (r/canvas-pixels cv) (paint-dirty cmds 512 512) 0) (= (px cv 300 30 3) 255))))
+                   "r75-paint-dirty-tiles-match-full-extreme" p))
+         ;; Fallback with both arcs on screen: a 56 x 40 px rect at (4, -10) with a 20 px radius under a clip ending at
+         ;; x = 50, so scanlines 0-9 are top arc rows 10-19 and scanlines 10-29 are bottom arc rows 19-0.
+         (rs (paint (list (pt/DPushClip (lay/make-rectq4 0 0 800 1024))
+                          (pt/DFillRoundedRect (lay/make-rectq4 64 -160 896 640) 320 (red)) (pt/DPopClip))
+                    64 64)))
+    (check (match rs
+             ((res/Err _) nil)
+             ((res/Ok cv) (and (= (px cv 6 0 3) 0) (= (px cv 7 0 3) 255) (= (px cv 49 0 3) 255) (= (px cv 50 0 3) 0)
+                               (= (px cv 4 9 3) 0) (= (px cv 5 9 3) 255) (= (px cv 4 10 3) 0) (= (px cv 5 10 3) 255)
+                               (= (px cv 7 20 3) 0) (= (px cv 8 20 3) 255) (= (px cv 23 29 3) 0) (= (px cv 24 29 3) 255)
+                               (= (px cv 39 29 3) 255) (= (px cv 40 29 3) 0) (= (px cv 32 30 3) 0))))
+           "r75-paint-rrect-fallback-clipped-arcs" p)))
+
+;; Text of DOM node "o" (or its attribute k) after running src, through the interpreter or the bytecode fast path,
+;; in a realm whose DOM holds that one node ("ERR ..." on a Result error).
+(def js-dom ((src str) (fast? bool) (k str)) -> str
+  (let* ((r0 (js/js-realm-new (map "o" (js/make-jsdomnode "o" "div" "" (map) nil))))
+         (r (if fast?
+              (jc/js-exec-fast src r0 (lim/browser-default-limits))
+              (js/js-exec-source src r0 (lim/browser-default-limits)))))
+    (match r
+      ((res/Err e) (cat "ERR " e))
+      ((res/Ok pr)
+       (let ((nd (get (js/jsrealm-dom (cdr pr)) "o")))
+         (if (equal k "") (js/jsdomnode-text nd) (get-or (js/jsdomnode-attrs nd) k "missing")))))))
+
+;; Script assigning expression e to the textContent of node "o".
+(def tc ((e str)) -> str
+  (cat "document.getElementById(\"o\").textContent = " e ";"))
+
+;; Console log lines and fetch URLs (one string, `|`-separated) after running src in a fresh realm.
+(def js-io ((src str)) -> str
+  (match (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err e) (cat "ERR " e))
+    ((res/Ok pr)
+     (let ((rl (cdr pr)))
+       (cat (if (null (js/jsrealm-logs rl)) "" (car (js/jsrealm-logs rl))) "|"
+            (if (null (js/jsrealm-effects rl)) "" (js/jseffect-url (car (js/jsrealm-effects rl)))))))))
+
+;; Group 14 (R75): a number at or past 2^63, or a non-finite one, reaching any js_vm string or integer conversion
+;; (textContent, querySelector, setAttribute, classList, throw, console.log, fetch, `+`, `==`, object and array
+;; indices, `%`) raised an uncaught f64->int that crashed the VM; each now follows ES Number::toString. Decimal
+;; literals are correctly rounded (0.3 and 2^63 - 1 were an ulp or more off), in linear time.
+(def test-r75-js-f64 ((p0 i64)) -> i64 !io
+  (let* ((big (cat "1" (rep-str "0" 320 (strbuf-new 400))))
+         (e16 "4000000000 * 4000000000")
+         (p63 "2147483648 * 2147483648 * 2")
+         (mega (rep-str "0" 1000000 (strbuf-new 1000000)))
+         (p (check (equal (js-dom (tc e16) nil "") "16000000000000000000") "r75-js-textcontent-1.6e19" p0))
+         (p (check (equal (js-dom (tc e16) t "") "16000000000000000000") "r75-js-textcontent-1.6e19-fast-path" p))
+         (p (check (equal (js-dom (tc p63) nil "") "9223372036854776000") "r75-js-textcontent-2p63" p))
+         (p (check (equal (js-dom (tc (cat "0 - " p63)) nil "") "-9223372036854776000") "r75-js-textcontent-minus-2p63" p))
+         (p (check (equal (js-dom (tc "4294967296 * 4294967296") nil "") "18446744073709552000") "r75-js-textcontent-2p64" p))
+         (p (check (equal (js-dom (tc (cat e16 " * 4000000000")) nil "") "6.4e+28") "r75-js-textcontent-6.4e28" p))
+         (p (check (and (equal (js-dom (tc big) nil "") "Infinity") (equal (js-dom (tc (cat "0 - " big)) nil "") "-Infinity")
+                        (equal (js-dom (tc (cat big " - " big)) nil "") "NaN"))
+                   "r75-js-textcontent-non-finite" p))
+         (p (check (equal (js-dom (cat "document.querySelector(\"#o\").textContent = " e16 ";") nil "") "16000000000000000000")
+                   "r75-js-query-selector-textcontent" p))
+         (p (check (equal (js-dom (cat "document.getElementById(\"o\").setAttribute(\"title\", " e16 ");") nil "title")
+                          "16000000000000000000")
+                   "r75-js-set-attribute" p))
+         (p (check (equal (js-dom (cat "document.getElementById(\"o\").classList.add(" e16 ");") nil "class")
+                          "16000000000000000000")
+                   "r75-js-class-list" p))
+         (p (check (equal (js-dom (cat "let s = 0; try { throw " e16 "; } catch (e) { s = e; } " (tc "s")) nil "")
+                          "16000000000000000000")
+                   "r75-js-throw-catch" p))
+         (p (check (equal (js-io (cat "console.log(" e16 "); fetch(" p63 "); 1;")) "16000000000000000000|9223372036854776000")
+                   "r75-js-console-log-fetch" p))
+         (p (check (and (equal (js-run (cat "\"\" + " p63 ";")) "9223372036854776000")
+                        (equal (js-run (cat p63 " + \"\";")) "9223372036854776000"))
+                   "r75-js-concat-2p63" p))
+         (p (check (equal (js-run (cat p63 " == 4294967296 * 2147483648;")) "true") "r75-js-loose-eq-2p63" p))
+         (p (check (equal (js-run (cat "let o = {\"9223372036854776000\": 5}; o[" p63 "];")) "5") "r75-js-object-key-2p63" p))
+         (p (check (and (equal (js-run (cat "let a = [1, 2]; a[" p63 "];")) "undefined")
+                        (equal (js-run (cat "let a = [1, 2]; a[0 - " p63 "];")) "undefined")
+                        (equal (js-run (cat "let a = [1, 2]; a[" big "];")) "undefined"))
+                   "r75-js-array-index-2p63" p))
+         (p (check (and (equal (js-run (cat p63 " % 10;")) "8") (equal (js-run (cat "(0 - " p63 ") % 10;")) "-8"))
+                   "r75-js-rem-2p63" p))
+         (p (check (and (equal (js-run "0.3;") "0.3") (equal (js-run "0.7;") "0.7") (equal (js-run "0.000001;") "0.000001")
+                        (equal (js-run "0.0000001;") "1e-7") (equal (js-run "1.7976931348623157;") "1.7976931348623157")
+                        (equal (js-dom (tc "9223372036854775807") nil "") "9223372036854776000"))
+                   "r75-js-literal-correctly-rounded" p))
+         (t0 (sys-time-ns))
+         (l1 (js-run (cat "1" mega ";")))
+         (l2 (js-run (cat "0." mega "1;")))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (check (and (equal l1 "Infinity") (equal l2 "0") (< ms 2000))
+           (cat "r75-js-literal-1m-digits-linear (" (str ms) " ms)") p)))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-css 0))
@@ -558,7 +707,9 @@
          (p9 (test-r71-paint p8))
          (p10 (test-r71-session p9))
          (p11 (test-r73-css-url-pass p10))
-         (p12 (test-r73-css-ff p11)))
-    (if (< p12 0)
+         (p12 (test-r73-css-ff p11))
+         (p13 (test-r75-paint p12))
+         (p14 (test-r75-js-f64 p13)))
+    (if (< p14 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p12) "/" (str p12) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p14) "/" (str p14) " regression checks PASSED\n")) 0))))

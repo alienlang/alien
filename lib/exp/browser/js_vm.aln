@@ -283,31 +283,41 @@
         (t (res/Ok (make-jsrealm (jsrealm-vars r) (jsrealm-dom r) (jsrealm-logs r) (jsrealm-effects r)
                                  f1 b1 (jsrealm-dom-mutations r) (jsrealm-listeners r)))))))
 
-  ;; Pure zero-interning decimal/float number parser (NEVER calls try-parse-lisp -- zero symbol-table leak!).
-  (def- parse-dec-int-part ((s str) (i i64) (n i64) (acc f64)) -> (pair f64 i64)
-    (if (fx>= i n)
-      (cons acc i)
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (parse-dec-int-part s (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- b 48))))
-          (cons acc i)))))
+  ;; End index of the run of decimal digits of s starting at i.
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (jdigit? (byte s i))) (digits-end s (fx+ i 1) n) i))
 
-  (def- parse-dec-frac-part ((s str) (i i64) (n i64) (acc f64) (scale f64)) -> f64
-    (if (fx>= i n)
-      acc
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (parse-dec-frac-part s (fx+ i 1) n (f64+ acc (f64* (f64 (fx- b 48)) scale)) (f64* scale 0.1))
-          acc))))
+  ;; One pass over a number token from i: (m << 5) | k for its significand m (every digit, the `.` skipped) and its k
+  ;; fraction digits, stopping at a second `.` as the token's value always has; -1 once a 16th significant digit or a
+  ;; 23rd fraction digit appears, so m converts to a double exactly and 10^k is an exact double.
+  (def- num-token-scan ((s str) (i i64) (n i64) (acc i64) (sig i64) (k i64) (frac? bool)) -> i64
+    (cond
+      ((fx>= i n) (fxor (fxshl acc 5) k))
+      ((fx= (byte s i) 46) (if frac? (fxor (fxshl acc 5) k) (num-token-scan s (fx+ i 1) n acc sig k t)))
+      (t (let* ((acc1 (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+                (sig1 (if (fx= acc1 0) 0 (fx+ sig 1)))
+                (k1 (if frac? (fx+ k 1) k)))
+           (if (or (fx> sig1 15) (fx> k1 22)) -1 (num-token-scan s (fx+ i 1) n acc1 sig1 k1 frac?))))))
 
+  ;; acc * 10^k (exact for 10^k up to 10^22, the largest power of ten a double holds exactly).
+  (def- pow10 ((k i64) (acc f64)) -> f64
+    (if (fx<= k 0) acc (pow10 (fx- k 1) (f64* acc 10.0))))
+
+  ;; Value of a number token (digits, then an optional `.` and fraction digits; a further `.` ends it, as before),
+  ;; rounded to the nearest double like an ES NumericLiteral (accumulating digits in floating point made 0.3, 1e-6
+  ;; and 2^63 - 1 one or more ulps off). Up to 15 significant and 22 fraction digits take Clinger's exact fast path
+  ;; (one allocation-free pass, then at most one correctly rounded division of two exact doubles); longer tokens use
+  ;; the exact `f64` string conversion, linear in the token. Pure and zero-interning: it never calls try-parse-lisp.
   (def- parse-js-num ((s str)) -> f64
     (let* ((n (len s))
-           (pr (parse-dec-int-part s 0 n 0.0))
-           (ip (car pr))
-           (idx (cdr pr)))
-      (if (and (< idx n) (= (byte s idx) 46))
-        (parse-dec-frac-part s (+ idx 1) n ip 0.1)
-        ip)))
+           (r (num-token-scan s 0 n 0 0 0 nil)))
+      (cond
+        ((fx< r 0)
+         (let* ((ie (digits-end s 0 n))
+                (fe (if (and (fx< ie n) (fx= (byte s ie) 46)) (digits-end s (fx+ ie 1) n) ie)))
+           (f64 (sub s 0 (if (fx> fe (fx+ ie 1)) fe ie)))))
+        ((fx= (fxand r 31) 0) (f64 (fxshr r 5)))
+        (t (f64/ (f64 (fxshr r 5)) (pow10 (fxand r 31) 1.0))))))
 
   ;; Closed safe HTML attribute allowlist for mediated DOM setAttribute.
   (def- dom-attr-allowed? ((k str)) -> bool
