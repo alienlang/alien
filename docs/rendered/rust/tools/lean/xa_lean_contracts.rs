@@ -1965,7 +1965,15 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                     vec![true, "", tsigs]
                 }
             } else {
-                let allow_big = (if pairp(ret_k) { xaln_tag_p(ret_k, sym("struct")) } else { None });
+                let allow_big = if pairp(ret_k) {
+                    if al_truthy(&(xaln_tag_p(ret_k, sym("struct")))) {
+                        (!al_truthy(&(xal_mv_all_i64_p(ptypes))))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let vfacts = xal_vlen_param_facts(params, ptypes, None);
                 let rfacts = xal_t18_rec_param_facts(params, ptypes, xal_tenv_rmap(tenv1), None);
                 let param_vlens = xal_param_vlens_list(ptypes, None);

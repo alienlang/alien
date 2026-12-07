@@ -82,19 +82,19 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
 
 | File | Lines | Public theorems | Kind | What it covers |
 |---|---:|---:|---|---|
-| [`Field25519Extracted.lean`](../bench/verify/crypto/Field25519Extracted.lean) | 1,403 | 13 | Extraction bridge | `alien-lean` output for `lib/exp/crypto_field25519.aln` (13 generic value-model lemmas) |
+| [`Field25519Extracted.lean`](../bench/verify/crypto/Field25519Extracted.lean) | 2,014 | 84 | Extraction bridge | `alien-lean` output for `lib/exp/crypto_field25519.aln` (84 generic value-model lemmas) |
 | [`Field25519ExtractedProof.lean`](../bench/verify/crypto/Field25519ExtractedProof.lean) | 487 | 72 | **Extraction** | Field limb arithmetic over the extracted definitions |
-| [`Scalar25519Extracted.lean`](../bench/verify/crypto/Scalar25519Extracted.lean) | 1,342 | 13 | Extraction bridge | `cond-add-l`, `sub-l-borrow`, `muladd-inner` from `crypto_scalar25519.aln` |
+| [`Scalar25519Extracted.lean`](../bench/verify/crypto/Scalar25519Extracted.lean) | 1,953 | 84 | Extraction bridge | `cond-add-l`, `sub-l-borrow`, `muladd-inner` from `crypto_scalar25519.aln` |
 | [`Scalar25519ExtractedProof.lean`](../bench/verify/crypto/Scalar25519ExtractedProof.lean) | 453 | 23 | **Extraction** | CT `s < L` borrow chain, canonical `[0, L)` output, overflow-free diagonals |
-| [`MlKemNttExtracted.lean`](../bench/verify/crypto/MlKemNttExtracted.lean) | 1,401 | 13 | Extraction bridge | Montgomery / Barrett / `fqmul` / `compress-d` / `decompress-d` |
+| [`MlKemNttExtracted.lean`](../bench/verify/crypto/MlKemNttExtracted.lean) | 2,012 | 84 | Extraction bridge | Montgomery / Barrett / `fqmul` / `compress-d` / `decompress-d` |
 | [`MlKemNttExtractedProof.lean`](../bench/verify/crypto/MlKemNttExtractedProof.lean) | 460 | 54 | **Extraction** | Exact reduction mod 3329 with ranges, FIPS 203 `Compress_d` / `Decompress_d` |
 | [`MlDsaNttExtracted.lean`](../bench/verify/crypto/MlDsaNttExtracted.lean) | 2,117 | 84 | Extraction bridge | Scalar FIPS 204 source slice; generic value-model lemmas |
 | [`MlDsaNttExtractedProof.lean`](../bench/verify/crypto/MlDsaNttExtractedProof.lean) | 1,639 | 84 | **Extraction** | Montgomery and butterfly arithmetic, Power2Round, both Decompose parameter sets, bounded hint round trips, norm and reject mask semantics |
 | [`P256Extracted.lean`](../bench/verify/crypto/P256Extracted.lean) | 2,216 | 84 | Extraction bridge | Macro-expanded field and scalar limbs, including multiplication and squaring |
 | [`P256ExtractedProof.lean`](../bench/verify/crypto/P256ExtractedProof.lean) | 608 | 38 | **Extraction** | Field addition, subtraction, negation and canonicalization; scalar addition and reduction; borrow chains and mask semantics |
-| [`AesCtExtracted.lean`](../bench/verify/crypto/AesCtExtracted.lean) | 1,378 | 13 | Extraction bridge | Bitsliced AES core of `crypto_aes_ct.aln` |
+| [`AesCtExtracted.lean`](../bench/verify/crypto/AesCtExtracted.lean) | 1,989 | 84 | Extraction bridge | Bitsliced AES core of `crypto_aes_ct.aln` |
 | [`AesCtExtractedProof.lean`](../bench/verify/crypto/AesCtExtractedProof.lean) | 641 | 67 | **Extraction** | 113-gate S-box equals FIPS 197 S-box, MixColumns, ShiftRows, `rcon-next` |
-| [`Poly1305Extracted.lean`](../bench/verify/crypto/Poly1305Extracted.lean) | 1,342 | 13 | Extraction bridge | Poly1305 clamp, multiply-reduce and freeze limbs of `crypto.aln` |
+| [`Poly1305Extracted.lean`](../bench/verify/crypto/Poly1305Extracted.lean) | 1,953 | 84 | Extraction bridge | Poly1305 clamp, multiply-reduce and freeze limbs of `crypto.aln` |
 | [`Poly1305ExtractedProof.lean`](../bench/verify/crypto/Poly1305ExtractedProof.lean) | 299 | 37 | **Extraction** | RFC 8439 clamp, no 61-bit overflow, congruence mod `2^130 - 5`, canonical freeze |
 | [`Field25519Proofs.lean`](../bench/verify/crypto/Field25519Proofs.lean) | 1,576 | 132 | Reference model | `GF(2^255 - 19)` arithmetic, inversion, ladder invariants |
 | [`Ed25519Proofs.lean`](../bench/verify/crypto/Ed25519Proofs.lean) | 1,029 | 71 | Reference model | Edwards group laws, scalar reduction, canonical signature checks |
@@ -103,7 +103,7 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
 | [`MlKemProofs.lean`](../bench/verify/crypto/MlKemProofs.lean) | 3,496 | 123 | Reference model | NTT / INTT, basemul, `Compress_d`, modulus check, FO rejection |
 | [`MlDsaProofs.lean`](../bench/verify/crypto/MlDsaProofs.lean) | 267 | 17 | Reference model | ML-DSA reductions and rounding |
 | [`TlsAndAsn1Proofs.lean`](../bench/verify/crypto/TlsAndAsn1Proofs.lean) | 2,124 | 70 | Reference model | TLS single-owner epochs, record limits, DER / PKCS#1 / PSS canonicality |
-| **Total** | | **1,292** | | 375 in extraction proof files + 233 bridge lemmas + 684 reference model |
+| **Total** | | **1,647** | | 375 in extraction proof files + 588 bridge lemmas (7 x 84) + 684 reference model |
 
 **Remaining extraction gaps**: P-256's general Montgomery multiplication and squaring (including all intermediate bounds), point arithmetic and safegcd are not proved. The ML-DSA butterfly theorems use the extracted reduction but do not prove the live `i64-vec-ntt` builtin or the full forward/inverse transform. Mask theorems establish which values the masks select or reject, not timing guarantees.
 
