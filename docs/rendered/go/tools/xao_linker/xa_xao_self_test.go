@@ -672,7 +672,12 @@ func xalRunSelfTestSigs() *string {
 																	return alOr(
 																		xalRunSelfTestT14Tgen(),
 																		func() any {
-																			return alOr(xalRunSelfTestT15(), func() any { return xalStRefMarks() })
+																			return alOr(
+																				xalRunSelfTestT15(),
+																				func() any {
+																					return alOr(xalStRefMarks(), func() any { return xalRunSelfTestXu() })
+																				},
+																			)
 																		},
 																	)
 																},

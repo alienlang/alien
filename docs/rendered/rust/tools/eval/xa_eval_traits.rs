@@ -623,6 +623,7 @@ pub fn xae_parse_trait_hdr(hdr: Val, smap: Val) -> Val {
             xae_raise(concat("Trait error: invalid type parameter ", tplow, " in trait ", low))
         } else if (al_truthy(&(xae_sym_bang_p(head(hdr)))) ||
             al_truthy(&(xae_user_type_name_clash_p(string_to_symbol(xae_base_name(low))))) ||
+            al_truthy(&(xae_t15_kw_sym_p(xae_base_name(low)))) ||
             (!al_truthy(&(xae_qual_name_ok_p(low))))) {
             xae_raise(concat("Trait error: invalid trait name ", low))
         } else if (!(xae_lookup_trait(low, smap)).is_none()) {
@@ -1655,9 +1656,11 @@ pub fn xae_type_unstruct_list(xs: Val, acc: Val) -> Val {
 }
 
 /// Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
-/// xa-tr-exp-ty gives it. A malformed annotation comes back unexpanded (the expander leaves it to validation).
-pub fn xae_impl_sig_type(texpr: Val, smap: Val) -> Val {
-    xae_type_unstruct(xae_expand_type(texpr, smap, HashMap::new(), HashMap::new(), HashMap::new()))
+/// xa-tr-exp-ty gives it, with record fields in canonical key order (records are field-order insensitive). A
+/// malformed annotation comes back unexpanded (the expander leaves it to validation). The variables of `tpset` (a
+/// parameterized impl's own) shadow aliases of the same name, as in the compiler.
+pub fn xae_impl_sig_type(texpr: Val, smap: Val, tpset: Val) -> Val {
+    xae_t15_canon_ty(xae_type_unstruct(xae_expand_type(texpr, smap, tpset, HashMap::new(), HashMap::new())))
 }
 
 /// Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
@@ -1668,12 +1671,20 @@ pub fn xae_impl_sig_type(texpr: Val, smap: Val) -> Val {
 /// before any later parameter validation. An alias arity error in the annotation is raised by the expansion, as
 /// in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it. Wave-T11
 /// makes positively occurring effect arguments covariant: an impl return may narrow the trait's effects and an impl
-/// parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch.
-pub fn xae_impl_chk_type(actual: Val, expected: Val, pre: String, verb: String, tname: String, ty: String, tp: String, tysym: Val, smap: Val, is_ret: bool) -> Val {
-    let want = xae_impl_sig_type(xae_subst_tparam(expected, tp, tysym), smap);
+/// parameter may widen them (xae-ty-flows-p), so only the unsound direction is the mismatch. As in the compiler, the
+/// trait type is alias-expanded with its own parameter shadowing aliases before the target is substituted, and the
+/// impl's variables `btp` shadow aliases on the impl side.
+pub fn xae_impl_chk_type(actual: Val, expected: Val, pre: String, verb: String, tname: String, ty: String, tp: String, tysym: Val, smap: Val, is_ret: bool, btp: Val) -> Val {
+    let want = xae_impl_sig_type(xae_subst_tparam(xae_expand_type(
+        xae_t15r_strip_refine(expected, smap, map_put(HashMap::new(), tp, true)),
+        smap,
+        map_put(HashMap::new(), tp, true),
+        HashMap::new(),
+        HashMap::new()
+    ), tp, tysym), smap, btp);
     if (al_truthy(&(xae_type_tree_proper_p(vec![actual]))) &&
         al_truthy(&({
-            let got = xae_impl_sig_type(actual, smap);
+            let got = xae_impl_sig_type(xae_t15r_strip_refine(actual, smap, btp), smap, btp);
             if al_truthy(&(is_ret)) {
                 xae_ty_flows_p(got, want, smap)
             } else {
@@ -1689,7 +1700,7 @@ pub fn xae_impl_chk_type(actual: Val, expected: Val, pre: String, verb: String, 
 /// Checks each parameter type of an impl method against the substituted trait signature in declaration order.
 /// A `(name type pred)` entry is an inline parameter refinement (Wave-T11): its type is checked here and the
 /// predicate becomes a `requires` of the lowered method, exactly as it does on a plain typed `def`.
-pub fn xae_impl_chk_param_types(ps: Val, sigs: Val, mlow: String, tname: String, ty: String, tp: String, tysym: Val, smap: Val) -> Val {
+pub fn xae_impl_chk_param_types(ps: Val, sigs: Val, mlow: String, tname: String, ty: String, tp: String, tysym: Val, smap: Val, btp: Val) -> Val {
     if ((!pairp(ps)) || (!pairp(sigs))) {
         true
     } else if ((!pairp(head(ps))) ||
@@ -1701,8 +1712,8 @@ pub fn xae_impl_chk_param_types(ps: Val, sigs: Val, mlow: String, tname: String,
         head(head(ps)).is_none()) {
         xae_raise(concat("Impl error: method ", mlow, " of trait ", tname, " for ", ty, " requires typed parameters"))
     } else {
-        xae_impl_chk_type(head(tail(head(ps))), head(tail(head(sigs))), concat("parameter ", string_downcase(head(head(ps)).to_string()), " of method ", mlow), "must have type", tname, ty, tp, tysym, smap, None);
-        xae_impl_chk_param_types(tail(ps), tail(sigs), mlow, tname, ty, tp, tysym, smap)
+        xae_impl_chk_type(head(tail(head(ps))), head(tail(head(sigs))), concat("parameter ", string_downcase(head(head(ps)).to_string()), " of method ", mlow), "must have type", tname, ty, tp, tysym, smap, None, btp);
+        xae_impl_chk_param_types(tail(ps), tail(sigs), mlow, tname, ty, tp, tysym, smap, btp)
     }
 }
 
@@ -1811,8 +1822,8 @@ pub fn xae_impl_build_method(dform: Val, rec: Val, tname: String, ty: String, ty
             let treqs = xae_trait_ctr_preds(tctrs, "requires", binds, None);
             let tens = xae_trait_ctr_preds(tctrs, "ensures", binds, None);
             let _ar = xae_impl_chk_arity(params, rec, mlow, tname, ty);
-            let _pt = xae_impl_chk_param_types(params, al_at(rec, 1), mlow, tname, ty, tp, tysym, smap);
-            let _rt = xae_impl_chk_type(ret, head(xae_split_ret_refinement(al_at(rec, 2), smap, btp)), concat("method ", mlow), "must return", tname, ty, tp, tysym, smap, true);
+            let _pt = xae_impl_chk_param_types(params, al_at(rec, 1), mlow, tname, ty, tp, tysym, smap, btp);
+            let _rt = xae_impl_chk_type(ret, head(xae_split_ret_refinement(al_at(rec, 2), smap, btp)), concat("method ", mlow), "must return", tname, ty, tp, tysym, smap, true, btp);
             let _ec = if al_truthy(&(xae_eff_same_p(xae_defun_cap_spec(tail(tail(after))), al_at(rec, 3)))) {
                 true
             } else {
@@ -1833,7 +1844,7 @@ pub fn xae_impl_build_method(dform: Val, rec: Val, tname: String, ty: String, ty
             let _dv = xae_validate_exprs_types(decs, smap, btp, HashMap::new());
             let sh0 = xae_xat_shadow_params(params, HashMap::new(), btp, smap);
             let _au = xae_xat_audit_def_parts(body, reqs, ens, decs, sh0, xae_xat_decl_tyname(ret, btp, smap), smap, None);
-            xae_make_clo_tr(
+            xae_make_clo_trc(
                 al_at(pinfo, 0),
                 body,
                 if (btp.len() == 0) {
@@ -1848,7 +1859,8 @@ pub fn xae_impl_build_method(dform: Val, rec: Val, tname: String, ty: String, ty
                 decs,
                 xae_opt_pts(xae_params_ptypes(params, btp, smap)),
                 xae_ret_marker(ret, btp, smap),
-                -1
+                -1,
+                xae_caps_spec_mask(xae_defun_cap_spec(tail(tail(after))), HashMap::new(), true)
             )
         }
     }
@@ -2309,9 +2321,15 @@ pub fn xae_impl_chk_complete(ms: Val, tbl: Val, tname: String, ty: String) -> Va
 
 /// Evaluates an `(impl (Trait Type) (def m ...) ...)` declaration: validates the target type, rejects duplicate or
 /// unknown traits, checks every method against the trait signature, and registers the impl for dispatch. The
-/// parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
+/// parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par. A structural
+/// record target is rejected first, with the compiler's wording, whichever shape the impl has.
 pub fn xae_eval_impl(args: Val, genv: Val) -> Val {
-    if al_truthy(&(xae_t15_impl_needs_mp_p(args, xae_genv_structs(genv)))) {
+    if al_truthy(&({
+        xae_t15r_chk_rec_targets(args, xae_genv_structs(genv));
+        None
+    })) {
+        None
+    } else if al_truthy(&(xae_t15_impl_needs_mp_p(args, xae_genv_structs(genv)))) {
         xae_t15_eval_impl(args, genv)
     } else if (al_truthy(&(xae_impl_par_form_p(args))) &&
         (!(al_truthy(&(xae_impl_plain_hdr_p(head(args), xae_genv_structs(genv))))))) {

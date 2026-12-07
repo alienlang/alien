@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15: a return-only constrained parameter of a generic (with a :where constraint) is fixed by the expected type.
 (trait (Convert a b)
   (convert ((x a)) -> b))

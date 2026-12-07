@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 111 fns, 0 structs | 28 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -130,8 +130,9 @@ def xae_apply_nt(fn, args, genv):
 def xae_apply_task(fn, args, genv):
     b0 = xae_genv_barrier(genv)
     a0 = xae_genv_arena_depth(genv)
-    v, ng = xae_apply_tail(fn, args, xae_genv_with_arena_depth(xae_genv_with_barrier(genv, True), 0))
-    return (v, xae_genv_with_arena_depth(xae_genv_with_barrier(ng, b0), a0))
+    c0 = xae_genv_caps(genv)
+    v, ng = xae_apply_tail(fn, args, xae_genv_with_caps(xae_genv_with_arena_depth(xae_genv_with_barrier(genv, True), 0), 0))
+    return (v, xae_genv_with_caps(xae_genv_with_arena_depth(xae_genv_with_barrier(ng, b0), a0), c0))
 
 # Applies a parallel-task body in non-tail position under both the recursion-depth cap and task barrier.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -327,8 +328,9 @@ def xae_cond_default_p(tst, lenv, genv):
 def xae_eval_par_let_bnds_d(bnds, lenv, genv, d: int):
     b0 = xae_genv_barrier(genv)
     a0 = xae_genv_arena_depth(genv)
-    body_env, ng = xae_eval_let_bnds_d(bnds, lenv, xae_genv_with_arena_depth(xae_genv_with_barrier(genv, True), 0), d, lenv, None, "par-let")
-    return (body_env, xae_genv_with_arena_depth(xae_genv_with_barrier(ng, b0), a0))
+    c0 = xae_genv_caps(genv)
+    body_env, ng = xae_eval_let_bnds_d(bnds, lenv, xae_genv_with_caps(xae_genv_with_arena_depth(xae_genv_with_barrier(genv, True), 0), 0), d, lenv, None, "par-let")
+    return (body_env, xae_genv_with_caps(xae_genv_with_arena_depth(xae_genv_with_barrier(ng, b0), a0), c0))
 
 # Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -620,35 +622,59 @@ def xae_dispatch_builtin_d(bname: str, arg_vals, genv, d: int):
         v, ng = xae_dispatch_builtin(bname, arg_vals, g_sync)
         return (v, xae_unsync_depth(genv, g_sync, ng))
 
+# Applies an interpreted closure under its narrowed capability context: when the closure's declared capabilities
+# narrow the running context, the call runs in the narrowed context and the caller's is restored on return (a
+# non-tail frame, at most one per distinct narrowing along a call chain since contexts only shrink); otherwise it
+# stays a tail call.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_apply_clo_caps_d(desc, arg_vals, genv, d: int):
+    ctx = xae_genv_caps(genv)
+    nctx = xae_caps_narrow(ctx, xae_caps_resolve(al_vec_get_or(desc, 13, -1), arg_vals, genv))
+    if al_num_eq(nctx, ctx):
+        return xae_apply_clo_d(desc, arg_vals, genv, d)
+    else:
+        res, ng = xae_apply_clo_d(desc, arg_vals, xae_genv_with_caps(genv, nctx), d)
+        return (res, xae_genv_with_caps(ng, ctx))
+
 # Tail-applies a decoded callable descriptor `desc` with explicit unboxed depth `d`.
 # local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_apply_desc_d(desc, arg_vals, genv, d: int):
     kind = al_at(desc, 0)
     if al_eq(kind, sym("xae-clo")):
-        params = al_at(desc, 1)
-        body = al_at(desc, 2)
-        clenv = al_at(desc, 3)
-        cgenv = al_at(desc, 4)
-        cname = al_at(desc, 5)
-        flags = al_at(desc, 11)
-        same_env = al_eq(xae_genv_id(cgenv), xae_genv_id(genv))
-        if (al_num_eq(flags, 0) and al_truthy(same_env)):
-            call_lenv = xae_bind_params_fast(params, arg_vals, clenv, cname)
-            if (pairp(body) and (tail(body) is None)):
-                return xae_eval_raw_d(head(body), call_lenv, genv, d)
-            else:
-                return xae_eval_seq_d(body, call_lenv, genv, d)
+        return xae_apply_clo_caps_d(desc, arg_vals, genv, d)
+    else:
+        return xae_apply_desc_other_d(kind, desc, arg_vals, genv, d)
+
+# Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_apply_clo_d(desc, arg_vals, genv, d: int):
+    params = al_at(desc, 1)
+    body = al_at(desc, 2)
+    clenv = al_at(desc, 3)
+    cgenv = al_at(desc, 4)
+    cname = al_at(desc, 5)
+    flags = al_at(desc, 11)
+    same_env = al_eq(xae_genv_id(cgenv), xae_genv_id(genv))
+    if (al_num_eq(flags, 0) and al_truthy(same_env)):
+        call_lenv = xae_bind_params_fast(params, arg_vals, clenv, cname)
+        if (pairp(body) and (tail(body) is None)):
+            return xae_eval_raw_d(head(body), call_lenv, genv, d)
         else:
-            reqs = al_at(desc, 6)
-            ens = al_at(desc, 7)
-            decs = al_at(desc, 8)
-            ptypes = al_at(desc, 9)
-            rt = xae_t12_rt_lenvar(al_at(desc, 10), ptypes, arg_vals)
-            use_genv0 = (
-                genv
-                if al_truthy(same_env)
-                else xae_genv_with_arena_depth(
+            return xae_eval_seq_d(body, call_lenv, genv, d)
+    else:
+        reqs = al_at(desc, 6)
+        ens = al_at(desc, 7)
+        decs = al_at(desc, 8)
+        ptypes = al_at(desc, 9)
+        rt = xae_t12_rt_lenvar(al_at(desc, 10), ptypes, arg_vals)
+        use_genv0 = (
+            genv
+            if al_truthy(same_env)
+            else xae_genv_with_caps(
+                xae_genv_with_arena_depth(
                     xae_genv_with_nest_try(
                         xae_genv_with_try_depth(
                             xae_genv_with_barrier(xae_genv_with_depth(cgenv, d), xae_genv_barrier(genv)),
@@ -657,68 +683,75 @@ def xae_apply_desc_d(desc, arg_vals, genv, d: int):
                         xae_genv_nest_try(genv)
                     ),
                     xae_genv_arena_depth(genv)
-                )
+                ),
+                xae_genv_caps(genv)
             )
-            use_genv = (
-                map_put(use_genv0, 16, 1)
-                if ((not al_num_eq((flags & 32), 0)) and al_num_eq(xae_genv_hot_redef(use_genv0), 0))
-                else use_genv0
-            )
-            chk_ctr = xae_genv_ctr(use_genv)
-            has_rt = al_bool((not al_num_eq((flags & 4), 0)))
-            eff_args = (
-                arg_vals
-                if al_num_eq((flags & 16), 0)
-                else xae_pack_rest_args(arg_vals, al_at(desc, 12), cname)
-            )
-            call_lenv = xae_bind_params_fast(params, eff_args, clenv, cname)
-            if (not al_num_eq((flags & 2), 0)):
-                if al_num_eq((flags & 8), 0):
-                    xae_t12_check_lenvars(ptypes, eff_args, cname)
-                    xae_check_ptypes(ptypes, eff_args, xae_genv_structs(use_genv), cname)
-                else:
-                    xae_check_lam_ptypes(params, ptypes, eff_args, xae_genv_structs(use_genv))
-            if (((chk_ctr is None) or al_num_eq((flags & 1), 0)) and al_truthy(same_env)):
-                if al_truthy(has_rt):
-                    return xae_eval_seq_rt_d(body, call_lenv, use_genv, rt, cname, d)
-                else:
-                    return xae_eval_seq_d(body, call_lenv, use_genv, d)
+        )
+        use_genv = (
+            map_put(use_genv0, 16, 1)
+            if ((not al_num_eq((flags & 32), 0)) and al_num_eq(xae_genv_hot_redef(use_genv0), 0))
+            else use_genv0
+        )
+        chk_ctr = xae_genv_ctr(use_genv)
+        has_rt = al_bool((not al_num_eq((flags & 4), 0)))
+        eff_args = (
+            arg_vals
+            if al_num_eq((flags & 16), 0)
+            else xae_pack_rest_args(arg_vals, al_at(desc, 12), cname)
+        )
+        call_lenv = xae_bind_params_fast(params, eff_args, clenv, cname)
+        if (not al_num_eq((flags & 2), 0)):
+            if al_num_eq((flags & 8), 0):
+                xae_t12_check_lenvars(ptypes, eff_args, cname)
+                xae_check_ptypes(ptypes, eff_args, xae_genv_structs(use_genv), cname)
             else:
-                g_sync = xae_sync_depth(use_genv, d)
-                _rq, ng1 = (
+                xae_check_lam_ptypes(params, ptypes, eff_args, xae_genv_structs(use_genv))
+        if (((chk_ctr is None) or al_num_eq((flags & 1), 0)) and al_truthy(same_env)):
+            if al_truthy(has_rt):
+                return xae_eval_seq_rt_d(body, call_lenv, use_genv, rt, cname, d)
+            else:
+                return xae_eval_seq_d(body, call_lenv, use_genv, d)
+        else:
+            g_sync = xae_sync_depth(use_genv, d)
+            _rq, ng1 = (
     (True, g_sync)
     if ((reqs is None) or (chk_ctr is None))
     else xae_check_contract_list(reqs, call_lenv, g_sync, "requires", cname)
 )
-                _dc, ng2 = (
+            _dc, ng2 = (
     (True, ng1)
     if ((decs is None) or (chk_ctr is None))
     else xae_check_decreases_list(decs, call_lenv, ng1, cname)
 )
-                if ((ens is None) or (chk_ctr is None)):
-                    if al_truthy(same_env):
-                        ng2u = xae_unsync_depth(use_genv, g_sync, ng2)
-                        if al_truthy(has_rt):
-                            return xae_eval_seq_rt_d(body, call_lenv, ng2u, rt, cname, d)
-                        else:
-                            return xae_eval_seq_d(body, call_lenv, ng2u, d)
+            if ((ens is None) or (chk_ctr is None)):
+                if al_truthy(same_env):
+                    ng2u = xae_unsync_depth(use_genv, g_sync, ng2)
+                    if al_truthy(has_rt):
+                        return xae_eval_seq_rt_d(body, call_lenv, ng2u, rt, cname, d)
                     else:
-                        res, _ng3 = (
-    xae_eval_seq_rt_d(body, call_lenv, ng2, rt, cname, d)
-    if al_truthy(has_rt)
-    else xae_eval_seq_d(body, call_lenv, ng2, d)
-)
-                        return (res, genv)
+                        return xae_eval_seq_d(body, call_lenv, ng2u, d)
                 else:
-                    res, ng3 = (
+                    res, _ng3 = (
     xae_eval_seq_rt_d(body, call_lenv, ng2, rt, cname, d)
     if al_truthy(has_rt)
     else xae_eval_seq_d(body, call_lenv, ng2, d)
 )
-                    ens_lenv = xae_t12_bind_ens_results(res, call_lenv)
-                    _en, ng4 = xae_check_contract_list(ens, ens_lenv, ng3, "ensures", cname)
-                    return (res, (xae_unsync_depth(use_genv, g_sync, ng4) if al_truthy(same_env) else genv))
-    elif al_eq(kind, sym("xae-builtin")):
+                    return (res, genv)
+            else:
+                res, ng3 = (
+    xae_eval_seq_rt_d(body, call_lenv, ng2, rt, cname, d)
+    if al_truthy(has_rt)
+    else xae_eval_seq_d(body, call_lenv, ng2, d)
+)
+                ens_lenv = xae_t12_bind_ens_results(res, call_lenv)
+                _en, ng4 = xae_check_contract_list(ens, ens_lenv, ng3, "ensures", cname)
+                return (res, (xae_unsync_depth(use_genv, g_sync, ng4) if al_truthy(same_env) else genv))
+
+# Tail-applies a builtin, raw constructor or trait dispatcher descriptor.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_apply_desc_other_d(kind, desc, arg_vals, genv, d: int):
+    if al_eq(kind, sym("xae-builtin")):
         bname = al_at(desc, 1)
         if al_eq(bname, sym("funcall")):
             if (arg_vals is None):
@@ -865,7 +898,8 @@ def xae_call_fn_direct_d(fn, args, lenv, genv, d: int):
         desc = fn()
         if (al_eq(al_at(desc, 0), sym("xae-clo")) and
             al_num_eq(al_at(desc, 11), 0) and
-            al_eq(xae_genv_id(al_at(desc, 4)), xae_genv_id(genv))):
+            al_eq(xae_genv_id(al_at(desc, 4)), xae_genv_id(genv)) and
+            al_truthy(xae_caps_keeps_p(xae_genv_caps(genv), al_vec_get_or(desc, 13, -1)))):
             return xae_call_plain_d(desc, args, lenv, genv, d)
         else:
             return xae_eval_call_args_d(desc, args, lenv, genv, d)

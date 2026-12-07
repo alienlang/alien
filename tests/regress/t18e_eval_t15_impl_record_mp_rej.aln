@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: a multi-parameter parameterized impl with a record target position is rejected with the
+;; compiler's diagnostic before any call to its method is resolved (alien-eval used to fail later, at the call).
+(trait (Conv a b) (cv ((v a)) -> b))
+(impl (a) (Conv (record (:k a)) str)
+  (def cv ((v (record (:k a)))) -> str "r"))
+(def main () (cv (map (quote :k) 1)))

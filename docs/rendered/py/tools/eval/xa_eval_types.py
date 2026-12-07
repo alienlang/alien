@@ -3201,6 +3201,8 @@ def xae_t15_infer_call_raw_ty(h: str, args, env, ctx):
                 )
         )(xae_xat_dvar_owner(string_to_symbol(h), smap))):
             return string_to_symbol(xae_xat_dvar_owner(string_to_symbol(h), smap))
+        elif al_truthy(xae_t15r_raw_hook_p(h, smap)):
+            return xae_t15r_raw_hook(h, args, env, ctx)
         elif al_equal(h, "list"):
             u = xae_t15_uniform_raw_ty(args, env, ctx, None)
             if (u is None):

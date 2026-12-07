@@ -572,7 +572,7 @@
          (tycomp (if pimpl (xa-trmp-patterns-comp pats nil) (xa-trmp-tuple-comp targets nil)))
          (hps (if pimpl (xa-tr-pimpl-hps ivars nil) nil))
          (lr (xa-tr-lower-methods ds (list tdisp nil (nth 2 trec)) tlow tdisp tycomp tydisp env hps nil nil ctx))
-         (_sdf (xa-trmp-chk-seeded-defaults (xa-nth-safe 7 trec) (cdr lr) tdisp))
+         (_sdf (xa-trmp-chk-seeded-defaults (xa-nth-safe 7 trec) (cdr lr) tdisp tlow ctx))
          (inh (xa-tr-inherit-methods (nth 2 trec) (cdr lr) tlow nil tdisp tycomp tydisp env hps ctx nil))
          (info (list tlow tdisp pats targets tydisp ivars binds tycomp)))
     (cons (xa-append-fast (car lr) inh)
@@ -1352,7 +1352,7 @@
       ((null pm) (xa-trmp-no-impl tdisp tuple ctx))
       (t
        (let* ((rec (car pm))
-              (_sd (xa-trmp-chk-not-seeded rec tdisp))
+              (_sd (xa-trmp-chk-not-seeded rec tdisp tlow ctx))
               (ivars (nth 1 rec))
               (itys (xa-tr-env-tys ivars (cdr pm) nil))
               (_el (xa-tr-chk-impls ivars itys ctx))
@@ -1642,7 +1642,7 @@
              (_im (xa-tr-chk-impls cps tyargs ctx))
              (_mu (xa-trmp-chk-gcons mu eqs benv tps ctx hn))
              (spec (xa-tr-spec-name hn (xa-tr-cp-comps tyargs cps hn nil)))
-             (st1 (xa-tr-enqueue hn spec idents tyargs nil nil st)))
+             (st1 (xa-tr-enqueue hn spec idents tyargs nil (xa-trxu-gen-owner hn ctx) st)))
         (list (cons (sym spec) args) rty st1)))))
 
 ;; Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
@@ -2096,17 +2096,22 @@
 (def xa-trmp-seed-binds (es acc)
   (if (null es) (reverse acc) (xa-trmp-seed-binds (cdr es) (cons (cons (car (car es)) (nth 1 (car es))) acc))))
 
-;; Fails when a call would instantiate a parameterized impl seeded from a sibling unit (no template body here).
-(def xa-trmp-chk-not-seeded (rec tdisp)
+;; Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
+;; (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
+(def xa-trmp-chk-not-seeded (rec tdisp tlow ctx)
   (if (null (nth 4 rec))
-    (error (cat "Type error: " (cat tdisp (cat " " (cat (nth 2 rec)
-      " from a sibling unit is a template; instantiating it here needs template transport")))))
+    (let ((why (xa-trxu-pimpl-refusal tlow (xa-trmp-patterns-comp (nth 0 rec) nil) ctx)))
+      (if why (xa-trxu-refused tdisp (nth 2 rec) why) (error (cat "Type error: " (cat tdisp (cat " " (cat (nth 2 rec)
+      " from a sibling unit is a template; instantiating it here needs template transport")))))))
     t))
 
-;; Cross-unit default rule: an impl of a seeded trait must define every defaulted method itself.
-(def xa-trmp-chk-seeded-defaults (dl seen tdisp)
+;; Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
+;; published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
+(def xa-trmp-chk-seeded-defaults (dl seen tdisp tlow ctx)
   (cond
     ((null (pairp dl)) t)
-    ((xa-sb-has-p (car dl) seen) (xa-trmp-chk-seeded-defaults (cdr dl) seen tdisp))
+    ((or (xa-sb-has-p (car dl) seen) (xa-trxu-tdef-known-p tlow (car dl) ctx)
+       (xa-sb-has-p (cat "tdn:" (cat tlow (cat "|" (xa-tr-base-name (car dl))))) ctx))
+     (xa-trmp-chk-seeded-defaults (cdr dl) seen tdisp tlow ctx))
     (t (error (cat "Impl error: default method " (cat (car dl) (cat " of trait " (cat tdisp
       " is defined in another unit; define it in this impl"))))))))

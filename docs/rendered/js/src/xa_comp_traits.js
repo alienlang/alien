@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 246 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 247 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1429,10 +1429,24 @@ function xaTrFindMethod(recs, mlow) {
 }
 
 /**
- * Validates that an impl method's declared parameters match the trait signature at the target type, both sides
- * compared after type alias expansion.
+ * Lowercase names of a parameterized impl's type parameters, read from its lowered header parameters `hps` (`a` or
+ * `(a Trait ...)`), so the impl's method signatures expand aliases with those variables shadowing same-named aliases.
  */
-function xaTrChkParams(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i, ctx) {
+function xaTrHpsNames(hps, acc) {
+  if ((pairp(hps) === null)) {
+    return reverse(acc);
+  } else if (pairp(head(hps))) {
+    return xaTrHpsNames(tail(hps), cons(stringDowncase(al_str(head(head(hps)))), acc));
+  } else {
+    return xaTrHpsNames(tail(hps), cons(stringDowncase(al_str(head(hps))), acc));
+  }
+}
+
+/**
+ * Validates that an impl method's declared parameters match the trait signature at the target type, both sides
+ * compared after type alias expansion (the impl's type variables `tvs` shadowing aliases of the same name).
+ */
+function xaTrChkParams(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i, ctx, tvs) {
   if (((ips === null) && (tps === null))) {
     return true;
   } else if (((ips === null) || (tps === null))) {
@@ -1446,11 +1460,11 @@ function xaTrChkParams(ips, tps, tp, tysym, mdisp, tdisp, tydisp, i, ctx) {
         : (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + " requires typed parameters"))))))); })()
     );
     const _ty = (
-      al_equal(xaTrTyKey(xaTrExpTy(nth(1n, ip), null, ctx)), xaTrTyKey(want))
+      al_equal(xaTrTyKey(xaTrExpTy(nth(1n, ip), tvs, ctx)), xaTrTyKey(want))
         ? true
         : (() => { throw new Error(("Impl error: parameter " + (al_str(head(ip)) + (" of method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must have type " + xaTrTyShow(want))))))))))); })()
     );
-    return xaTrChkParams(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1n), ctx);
+    return xaTrChkParams(tail(ips), tail(tps), tp, tysym, mdisp, tdisp, tydisp, (i + 1n), ctx, tvs);
   }
 }
 
@@ -1524,10 +1538,11 @@ function xaTrLowerMethod(d, trec, tlow, tdisp, tycomp, tydisp, tysym, hps, seen,
       ? (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + " may not name a parameter result (result names the return value in contracts)"))))))); })()
       : true
   );
-  const _p = xaTrChkParams(ips, nth(2n, mrec), tp, tysym, mdisp, tdisp, tydisp, 0n, ctx);
+  const tvs = xaTrHpsNames(hps, null);
+  const _p = xaTrChkParams(ips, nth(2n, mrec), tp, tysym, mdisp, tdisp, tydisp, 0n, ctx, tvs);
   const want = xaTrSubstTp(nth(3n, mrec), tp, tysym);
   const _rt = (
-    al_equal(xaTrTyKey(xaTrExpTy(rawret, null, ctx)), xaTrTyKey(want))
+    al_equal(xaTrTyKey(xaTrExpTy(rawret, tvs, ctx)), xaTrTyKey(want))
       ? true
       : (() => { throw new Error(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + (" must return " + xaTrTyShow(want))))))))); })()
   );
@@ -1794,7 +1809,7 @@ function xaTrInheritMethods(recs, seen, tlow, tp, tdisp, tycomp, tydisp, tysym, 
   } else if (al_truthy(xaSbHasP(nth(0n, head(recs)), seen))) {
     return xaTrInheritMethods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, acc);
   } else if ((xaNthSafe(7n, head(recs)) === null)) {
-    throw new Error(("Impl error: impl of trait " + (tdisp + (" for " + (tydisp + (" is missing method " + nth(1n, head(recs))))))));
+    return xaTrInheritMethods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, cons(xaTrxuInheritX(head(recs), tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx), acc));
   } else {
     return xaTrInheritMethods(tail(recs), seen, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx, cons(xaTrDefaultDef(head(recs), tlow, tp, tycomp, tysym, hps, ctx), acc));
   }
@@ -2529,7 +2544,7 @@ function xaTrPassA(forms, seedctx) {
   const r = xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), null);
   const _sup = xaTrChkSupers(xaTrImplNotes(tail(r)), tail(r));
   const _msup = xaTrmpChkSupers(xaTrmpNotes(tail(r)), tail(r));
-  return r;
+  return xaTrxuPassAPost(forms, r);
 }
 
 /**
@@ -3011,6 +3026,8 @@ function xaTrSeedLoop(forms, ctx) {
         return xaTrSeedLoop(tail(forms), xaTrmpSeedTrait2(f, ctx));
       } else if (al_equal(hn, "__xa_impl_meta2")) {
         return xaTrSeedLoop(tail(forms), xaTrmpSeedImpl2(f, ctx));
+      } else if (al_truthy(xaTrxuTdefHeadP(hn))) {
+        return xaTrSeedLoop(tail(forms), xaTrxuSeedTdef(f, ctx));
       } else if ((al_equal(hn, "__xa_struct_meta") && stringp(nth(1n, f)))) {
         const low = stringDowncase(nth(1n, f));
         return xaTrSeedLoop(tail(forms), xaAvlPut(("mk:make-" + low), low, xaAvlPut(("ty:" + low), low, ctx)));
@@ -3369,19 +3386,22 @@ function xaTgxPrivateFns(ks, dtab, privmap, acc) {
  * Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
  * records, every unit function they call and the private ones among those. Interface derivation and the unit's
  * own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
+ * `ctx` is the unit's Pass A trait table, from which the Wave-T18E parameterized impls and default methods are
+ * planned too (`xa-trxu-plan-xu`).
  */
-function xaTgxPlan(forms, privmap) {
+function xaTgxPlan(forms, privmap, ctx) {
   const dtab = xaTgxDefTable(forms, null);
   const roots = xaTgxPubRoots(xaAvlKeysStk([dtab], null), dtab, privmap, null);
-  if ((roots === null)) {
+  const pr = xaTgxPlanRoots(roots, dtab, privmap, null, null, null);
+  const xu = xaTrxuPlanXu(forms, dtab, privmap, ctx, nth(0n, pr), nth(1n, pr));
+  if (((roots === null) && (nth(0n, xu) === null))) {
     return [null, null, null];
   } else {
-    const pr = xaTgxPlanRoots(roots, dtab, privmap, null, null, null);
-    const fks = xaAvlKeysStk([nth(1n, pr)], null);
+    const fks = xaAvlKeysStk([nth(2n, xu)], null);
     return [
       xaAppendFast(
-        xaTgxRecords(xaAvlKeysStk([nth(0n, pr)], null), dtab, privmap, null),
-        xaTgxNoneRecords(nth(2n, pr), null)
+        xaTgxRecords(xaAvlKeysStk([nth(1n, xu)], null), dtab, privmap, null),
+        xaAppendFast(xaTgxNoneRecords(nth(2n, pr), null), nth(0n, xu))
       ),
       fks,
       xaTgxPrivateFns(fks, dtab, privmap, null)
@@ -3396,6 +3416,8 @@ function xaTgxMaybeP(forms) {
   } else if ((pairp(head(forms)) && symbolp(head(head(forms))) && pairp(tail(head(forms))))) {
     const hn = stringDowncase(al_str(head(head(forms))));
     if ((al_truthy(xaStrIn(hn, "def", "defun")) && al_truthy(xaTrCparamHdrP(nth(1n, head(forms)))))) {
+      return true;
+    } else if (al_truthy(xaTrxuMaybeFormP(hn, head(forms)))) {
       return true;
     } else if ((al_equal(hn, "module") && al_truthy(xaProperListP(head(forms))))) {
       return xaTgxMaybeP(xaAppendFast(tail(tail(head(forms))), tail(forms)));
@@ -3420,14 +3442,15 @@ function xaTgxExpandPlain(forms, privmap, planP) {
     const pre = xaExpandMacrosPreB(forms, 0n);
     return cons(
       xaExpandMacrosPostB(pre, 0n),
-      ((nth(1n, pre) === null) ? null : tail(xaTgxPlan(nth(0n, pre), privmap)))
+      ((nth(1n, pre) === null) ? null : tail(xaTgxPlan(nth(0n, pre), privmap, tail(nth(1n, pre)))))
     );
   }
 }
 
 /**
  * Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
- * (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+ * (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), paired with its Pass A trait
+ * table as `(forms . ctx)`, or nil when it uses no traits.
  */
 /** @caps !jit */
 function xaTgxIfacePreB(forms0, ifm, pins) {
@@ -3441,14 +3464,14 @@ function xaTgxIfacePreB(forms0, ifm, pins) {
     if ((nth(1n, pre) === null)) {
       return null;
     } else {
-      return nth(0n, pre);
+      return cons(nth(0n, pre), tail(nth(1n, pre)));
     }
   } else {
     const pre = xaExpandSeededPreB(mf, ifa, null);
     if ((tail(pre) === null)) {
       return null;
     } else {
-      return head(pre);
+      return cons(head(pre), tail(tail(pre)));
     }
   }
 }
@@ -3486,7 +3509,7 @@ function xaTgxIfaceRecordsCore(forms0, ifm, pins, privmap) {
   if ((pre === null)) {
     return null;
   } else {
-    return head(xaTgxPlan(pre, privmap));
+    return head(xaTgxPlan(head(pre), privmap, tail(pre)));
   }
 }
 
@@ -3509,13 +3532,14 @@ function xaTgxPickItems(items, acc) {
   } else {
     const it = head(items);
     const m = ((al_truthy(xaXifItemKindP(it, "xif-meta")) && pairp(tail(it))) ? nth(1n, it) : null);
-    return xaTgxPickItems(tail(items), (al_truthy(xaTgxMetaP(m)) ? cons(m, acc) : acc));
+    return xaTgxPickItems(tail(items), ((al_truthy(xaTgxMetaP(m)) || al_truthy(xaTrxuTdefHeadP(xaTrxuHead(m)))) ? cons(m, acc) : acc));
   }
 }
 
 /**
  * Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
- * `__xa_tgen_retry` marker), case-insensitively.
+ * `__xa_tgen_retry` marker) or a Wave-T18E parameterized-impl record, case-insensitively: the records that reach
+ * Pass B only, never the trait table seeding (`xa-xif-pick-item-metas`).
  */
 function xaTgxMetaP(m) {
   return (
@@ -3524,7 +3548,10 @@ function xaTgxMetaP(m) {
         symbolp(head(m))
           ? (
             (!(head(m) === null))
-              ? xaStrIn(stringDowncase(al_str(head(m))), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry")
+              ? al_or(
+                xaStrIn(stringDowncase(al_str(head(m))), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry"),
+                () => xaTrxuPimplHeadP(stringDowncase(al_str(head(m))))
+              )
               : null
           )
           : null
@@ -3645,13 +3672,17 @@ function xaTgxChkCaptureAll(names, own) {
   }
 }
 
-/** Folds one template's link list into the private-name set, rejecting any linked name this unit redefines. */
+/**
+ * Folds one template's link list into the private-name set, rejecting any linked name this unit redefines and any
+ * entry that claims a module function public which its module does not export (`xa-trxu-chk-pub-link`).
+ */
 function xaTgxLinkPrivs(ls, own, mods, priv) {
   if ((pairp(ls) === null)) {
     return priv;
   } else {
     const e = head(ls);
     const _cap = xaTgxChkCapture(nth(0n, e), own);
+    const _pub = xaTrxuChkPubLink(nth(0n, e), nth(4n, e), mods);
     return xaTgxLinkPrivs(tail(ls), own, mods, (al_truthy(xaTgxPrivP(nth(0n, e), nth(4n, e), mods)) ? xaAvlPut(nth(0n, e), true, priv) : priv));
   }
 }
@@ -3704,7 +3735,7 @@ function xaTgxInject(forms, ifm, tgen) {
     return null;
   } else {
     const own = xaTgxDefTable(forms, null);
-    const sp = xaTgxSplitNone(tgen, null, null);
+    const sp = xaTgxSplitNone(xaTrxuNormRecs(tgen, null), null, null);
     const used = xaTgxSyms([forms], null);
     const _none = xaTgxChkNone(tail(sp), used);
     const r = xaTgxImports(head(sp), own, xaModIfmMods(ifm, null), null, null);
@@ -4174,7 +4205,7 @@ function xaTgxChkStub(nm, g, ctx) {
  * return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
  */
 function xaTgxExtItems(items) {
-  const recs = xaTgxPickItems(items, null);
+  const recs = xaTrxuNormRecs(xaTgxPickItems(items, null), null);
   if ((recs === null)) {
     return items;
   } else {

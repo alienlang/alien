@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: `(pid M)` is invariant, and invariant record equality ignores the rigid/literal mode, so a
 ;; literal record message is accepted by a pid declared over the same record.
 (def worker ((p pid)) !actors (let ((m (recv))) (send (get m ':reply) (fx+ (get m ':n) 1))))

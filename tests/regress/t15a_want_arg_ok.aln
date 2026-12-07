@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15: a return-only trait parameter is fixed by the declared type of the callee parameter it is passed to.
 (trait (Convert a b)
   (convert ((x a)) -> b))

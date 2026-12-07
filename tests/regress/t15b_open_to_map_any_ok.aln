@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: records widen to bare `map` and `(map any any)`; a closed record also to `(map sym V)`.
 (def size ((m map)) -> i64 (len m))
 (def size2 ((m (map any any))) -> i64 (len m))

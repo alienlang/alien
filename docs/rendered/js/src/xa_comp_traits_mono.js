@@ -1406,11 +1406,7 @@ function xaTrRwMethod1(hn, args, tys, tps, ctx, st) {
 function xaTrRwBmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, dty, rty) {
   const head_2 = ((pairp(dty) && al_truthy(xaProperListP(dty))) ? xaTrTyHead(dty) : null);
   const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + (tlow + ("|" + head_2))), ctx));
-  const _im = (
-    (pr === null)
-      ? (() => { throw new Error(("Type error: type " + (xaTrTyDispOf(dty, ctx) + (" does not implement trait " + tdisp)))); })()
-      : true
-  );
+  const _im = (al_truthy(pr) ? true : ((al_truthy(head_2) && al_truthy(xaTrxuPimplRefusal(tlow, xaTrZenc(head_2), ctx))) ? xaTrxuRefused(tdisp, xaTrTyShow(dty), xaTrxuPimplRefusal(tlow, xaTrZenc(head_2), ctx)) : (() => { throw new Error(("Type error: type " + (xaTrTyDispOf(dty, ctx) + (" does not implement trait " + tdisp)))); })()));
   const rec = tail(pr);
   const targs = nth(1n, rec);
   const tas = tail(dty);
@@ -2427,7 +2423,8 @@ function xaTrPassB(forms, ctx0) {
  * table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
  * defining unit checked them), and only the instances reached from this unit's code are emitted.
  */
-function xaTrPassBX(forms, extra, ctx0) {
+function xaTrPassBX(forms00, extra, ctx0) {
+  const forms = xaTrxuStripTdefs(forms00);
   const ctx = xaTrCollectSigs(((extra === null) ? forms : xaAppendFast(forms, extra)), xaTrCollectDmetas(forms, ctx0));
   const _col = xaTrChkCollisions(xaAvlKeysStk([ctx], null), ctx);
   const _atc = xaTratChkDefCollisions(xaAvlKeysStk([ctx], null), ctx);
@@ -2618,9 +2615,15 @@ function xaExpandMacrosSeededX(forms0, ifm, tgen, privmap, planP) {
     const pre = xaExpandSeededPreB(forms0, ifm, al_bool((!(tgen === null))));
     const res0 = head(pre);
     const pa = tail(pre);
-    const lk = ((al_truthy(planP) && al_truthy(pa)) ? tail(xaTgxPlan(res0, privmap)) : null);
+    const lk = ((al_truthy(planP) && al_truthy(pa)) ? tail(xaTgxPlan(res0, privmap, tail(pa))) : null);
     const imp = ((pa === null) ? null : xaTgxInject(res0, ifm, tgen));
-    return cons(xaModEnforcePrivsOpts(((pa === null) ? res0 : xaTrPassBX(res0, imp, tail(pa))), null), lk);
+    return cons(
+      xaModEnforcePrivsOpts(
+        ((pa === null) ? res0 : xaTrPassBX(res0, imp, xaTrxuSeedB(tgen, tail(pa)))),
+        null
+      ),
+      lk
+    );
   }
 }
 

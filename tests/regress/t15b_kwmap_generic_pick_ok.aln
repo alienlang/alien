@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; Wave-T15 review: two differently keyed keyword maps still unify into one generic type variable, and a fold seeded
 ;; with a keyword map accumulates dynamic keys.
 (def (pick a) ((x a) (y a)) -> a x)

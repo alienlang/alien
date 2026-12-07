@@ -1,0 +1,11 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: a handler that writes a file carries the builtin's `!fs-rw` effect (from the shared builtin capability
+;; table), so its router never reaches `(Router !pure)` and no file is written.
+;; Router: an effect-parameterized handler record, as in the other T18E effect cases.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") x)
+(def pure-h ((x i64)) -> i64 (+ x 1))
+(def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+(def pure-r ((r (Router !pure))) -> i64 (funcall (Router-h r) 41))
+(def fs-fn ((x i64)) -> i64 !fs (write-file "/nonexistent/t18e-eval-fsrw" "PWNED") x)
+(def main () -> i64 !fs (pure-r (make-Router fs-fn)))

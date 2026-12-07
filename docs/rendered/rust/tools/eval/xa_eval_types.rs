@@ -3651,6 +3651,8 @@ fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
             ((!(own == "")) && (smap.get(string_to_symbol(concat("__typ_decl:", own))) == 0))
         })) {
             string_to_symbol(xae_xat_dvar_owner(string_to_symbol(h), smap))
+        } else if al_truthy(&(xae_t15r_raw_hook_p(h, smap))) {
+            xae_t15r_raw_hook(h, args, env, ctx)
         } else if (h == "list") {
             let u = xae_t15_uniform_raw_ty(args, env, ctx, None);
             if u.is_none() {

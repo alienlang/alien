@@ -584,15 +584,46 @@ and impl keeps emitting today's records byte-for-byte, including the fifth const
   - **Final lowering** then runs Pass A and Pass B with the seeded records and emits the `S` lines, final `M`
     lines and helper definitions from one normalized pass. The linker checks that each final record matches its
     provisional record.
-- **Templates and defaults across units.** A sibling may instantiate an imported parameterized impl or
-  constrained generic only through Wave-T14 template transport (`__xa_tgen_meta`, which carries the normalized
-  template body). Until that lands on `main`, Pass B rejects such an instantiation instead of guessing:
-  `Type error: Convert (pair a b) from unit x is a template; instantiating it here needs template transport`.
-  Default methods are never instantiated across units in this wave: an impl in unit B of a trait from unit A that
-  omits a method listed in the trait's `<defaulted-method>` slot is rejected (`Impl error: default method neq of
-  trait m/Eq is defined in another unit; define it in this impl`), because default bodies are not published. For
-  a unary trait still published in the old `__xa_trait_meta` shape (no defaulted slot), the same impl gets today's
-  missing-method diagnostic.
+- **Templates and defaults across units.** Status: implemented (Wave-T18E, `src/xa_comp_traits_xu.aln`,
+  `tools/link/xa_xao_xu.aln`). A sibling instantiates an imported constrained generic through Wave-T14 template
+  transport (`__xa_tgen_meta`) and an imported parameterized impl through its Wave-T18E transport record:
+
+  ```text
+  (__xa_pimpl_meta "<trait>" "<comp>" (<target> ...) (("<var>" "<trait>" ...) ...) "<owner>"
+                   (<method-template> ...) (<link> ...) ("<free>" ...))
+  (__xa_tdef_meta  "<trait>" "<method>" "<owner>" <default-template> (<link> ...) ("<free>" ...))
+  (__xa_pimpl_none "<trait>" "<comp>" "<reason>")      (__xa_tdef_none "<trait>" "<method>" "<reason>")
+  ```
+
+  The method templates `__xat_bimpl_<trait>_<comp>_<m>` travel exactly as Pass B of the defining unit reads them
+  (module-flattened, alias- and macro-expanded), with the targets, the impl variables and their constraints, the
+  owning module and the Wave-T14 link and free lists, so the caller's Pass B instantiates the impl at its own types
+  (unit-local structs included) and checks every instance like local code; Wave-T11 traits register the impl as a
+  `p:` record and Wave-T15 traits complete the seeded `pp:` record with its mangled component. Every trait default
+  is published as a constrained generic `__xat_tdef_<trait>_<m>` over the trait's own parameters (synthesized in
+  Pass A, expanded with the unit, never compiled by the declaring unit), and an impl in unit B of a trait from unit
+  A that omits a defaulted method inherits it: Pass A of B generates the impl helper as a forwarding call of that
+  template, which Pass B instantiates at the impl's types. This holds for `meta2` traits and for single-parameter
+  traits in the old `__xa_trait_meta` shape alike, and the interface of B (and of a unit whose impl inherits a
+  default of its own trait) now lists the inherited helper in its impl record and as an `S` stub, so a third unit
+  calls it. Privacy follows Wave-T14: private module helpers the templates call become linkable non-exported
+  symbols, a caller may neither name them nor define them (or privately define a free name a template calls), and a
+  template whose closure calls a private top-level helper, or a variadic or effect-polymorphic one, is published as
+  a refusal record whose reason the sibling's diagnostic carries (`Impl error: default method louder of trait loud
+  cannot be inherited from its separately compiled unit: it calls hid, ...`, `Type error: show2 (list i64) from a
+  separately compiled unit cannot be instantiated across units: it calls hid, ...`). Both the compiler
+  (`xa-trxu-valid-meta-p`) and the linker (`xal-xu-valid-p`) validate every record, including that a transport's
+  targets mangle to its component and that its constraints name valid traits. The linker also ties every record to
+  the unit that publishes it (`xal-xu-own-err`): a transport names only method templates of its trait, at least one
+  listed by an impl record of the same unit, and an owner module that unit defines; a parameterized-impl refusal
+  matches an impl record of that unit; a default-method record or refusal comes from the unit that publishes the
+  trait, for a method the trait declares (and, for a `meta2` trait, lists as defaulted). Every link entry of a
+  transport, default or Wave-T14 template names a function of the publishing unit: one claimed public must be one of
+  that unit's `S` signatures, and a private one a function of the record's own module, which that unit must define
+  (a module-qualified Wave-T14 template must belong to such a module too); a caller's compile also refuses an entry
+  claiming a module function public that the module's `__xa_mod_meta` does not export. Transport targets join the
+  manifest-wide overlap pass, and each key has one transport. Records of traits a module keeps private are dropped
+  with the trait's own records.
 - **Three-unit test.** Trait in unit A, impl in unit B, caller in unit C, linked in both manifest orders (A B C and
   C B A): with the impl's associated type binding present, both orders build and produce identical results; with
   the binding missing, both orders fail with the same `Impl error: impl of trait Seq for (list a) does not bind
@@ -605,8 +636,8 @@ and impl keeps emitting today's records byte-for-byte, including the fifth const
 
 ### 3.6 Composition with Wave-T14 Symbol Folding
 
-Wave-T14's COMDAT-style folding (`xal-comdat-sym-p`, not yet on `main`) folds identically named generated symbols
-from different units into one. Associated types and unit-local impls make two same-named instances potentially
+Wave-T14's COMDAT-style folding (`xal-comdat-sym-p`, on `main`) folds identically named generated symbols from
+different units into one; Wave-T18E's transported impl and default instances fold through the same contract. Associated types and unit-local impls make two same-named instances potentially
 different: two units can instantiate `first-or__xat_<c>` through different `Seq` bindings, or generate the same
 blanket-impl helper or closure from different template bodies. The contract:
 
@@ -622,7 +653,12 @@ blanket-impl helper or closure from different template bodies. The contract:
    their canonical signature line, then by normalized body text) before hashing, and the whole SCC shares one
    group identity that every member records. Two units' groups fold only member by member with equal group
    identities; a group with any missing or differing identity is a link error, never a partial fold. Tests:
-   identical recursive groups fold; groups differing in one member's body are rejected.
+   identical recursive groups fold; groups differing in one member's body are rejected. Status: implemented
+   (`xa-trxu-gid-ctx`): every member of a self- or mutually recursive group of generated functions records an
+   identity derived from the whole canonical group text (each member's name, signature and body with member
+   references as local indices) and its own position in it, so a group differing in any member, or with the same
+   bodies over different member symbols, differs in every member's identity; `t18e_xao_pimpl_four_live` folds the self-recursive transported list
+   comparison across three units and `t18e_xao_forged_rej` rejects the instance whose template text was edited.
 4. Wave-T15 records the identity as one field on each generated-symbol entry of the object metadata, so Wave-T14
    compares strings. Whichever wave lands second carries `t15c_comdat_assoc_mismatch_rej` and
    `t15c_comdat_closure_mismatch_rej`.

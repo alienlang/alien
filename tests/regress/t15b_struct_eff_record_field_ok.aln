@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,notc
+;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Wave-T15 Feature B: an effect variable inside a record field type stays covariant, so a struct holding a record
 ;; of a `!pure` callback flows where the effect-polymorphic struct is expected.
 (struct (S !e) (cfg (record (:h (fn (str) i64 !e)))))

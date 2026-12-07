@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 112 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -818,22 +818,30 @@ export function xaTratCollectProjs(stk: unknown, tps: unknown, ctx: unknown, see
 
 /**
  * Adds each synthetic parameter of `projs` (not fixed by an equality constraint) to the abstract mode map with the
- * bounds its associated type declares, returning `(mode-map . header-symbols)`.
+ * bounds its associated type declares, returning `(mode-map . header-symbols)`. A projection that normalized to a
+ * plain type (the binding of the parameterized impl a default method's check copy belongs to) needs none.
  */
 export function xaTratAddSkolems(projs: unknown, tps: unknown, ctx: unknown, hs: unknown): unknown {
   if ((projs === null)) {
     return cons(tps, reverse(hs));
+  } else if ((pairp(head(projs)) === null)) {
+    return xaTratAddSkolems(tail(projs), tps, ctx, hs);
   } else {
-    const p = head(projs);
-    const eh = xaAvlGet(" ?eqs", tps);
-    const fixed = (al_truthy(eh) ? xaTratEqLookup(xaTrTyKey(p), tail(eh)) : null);
-    const nm = xaTratSkolemName(p);
-    const bs = xaTratAssocBounds(stringDowncase(al_str(head(p))), ctx);
-    if ((al_truthy(fixed) || al_truthy(xaStrInListP(nm, xaTratSymNames(hs, null))))) {
-      return xaTratAddSkolems(tail(projs), tps, ctx, hs);
-    } else {
-      return xaTratAddSkolems(tail(projs), xaAvlPut(nm, bs, tps), ctx, cons(stringToSymbol(nm), hs));
-    }
+    return xaTratAddSkolems1(projs, tps, ctx, hs);
+  }
+}
+
+/** One projection of `xa-trat-add-skolems`. */
+export function xaTratAddSkolems1(projs: unknown, tps: unknown, ctx: unknown, hs: unknown): unknown {
+  const p = head(projs);
+  const eh = xaAvlGet(" ?eqs", tps);
+  const fixed = (al_truthy(eh) ? xaTratEqLookup(xaTrTyKey(p), tail(eh)) : null);
+  const nm = xaTratSkolemName(p);
+  const bs = xaTratAssocBounds(stringDowncase(al_str(head(p))), ctx);
+  if ((al_truthy(fixed) || al_truthy(xaStrInListP(nm, xaTratSymNames(hs, null))))) {
+    return xaTratAddSkolems(tail(projs), tps, ctx, hs);
+  } else {
+    return xaTratAddSkolems(tail(projs), xaAvlPut(nm, bs, tps), ctx, cons(stringToSymbol(nm), hs));
   }
 }
 
@@ -1718,16 +1726,17 @@ export function xaTrmpGenIdent(txt: unknown): unknown {
 /**
  * `CAP_EXPORT __xat_gid:<fn> <identity>` object lines for every compiler-generated (`__xat_`) function of a unit:
  * the generated-body identity the linker requires to agree before it folds two units' definitions of one
- * generated symbol (carried in the CAP_EXPORT table under a name no function can take).
+ * generated symbol (carried in the CAP_EXPORT table under a name no function can take). `gctx` is the identity
+ * context of `xa-trxu-gid-ctx`, which gives the members of a recursive generated group their group identity.
  */
-export function xaTrmpFmtGenIdents(names: unknown, funs: unknown, sigs: unknown, objid: unknown, acc: unknown): unknown {
+export function xaTrmpFmtGenIdents(names: unknown, funs: unknown, gctx: unknown, objid: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
   } else {
     const nm = head(names);
     const low = stringDowncase(nm);
     const hit = ((stringFind(low, "__xat_", 0n) >= 0n) ? xaSbGet(nm, funs) : null);
-    return xaTrmpFmtGenIdents(tail(names), funs, sigs, objid, (
+    return xaTrmpFmtGenIdents(tail(names), funs, gctx, objid, (
       (hit === null)
         ? acc
         : cons(
@@ -1735,7 +1744,7 @@ export function xaTrmpFmtGenIdents(names: unknown, funs: unknown, sigs: unknown,
             "CAP_EXPORT ",
             xaXaoEsc(("__xat_gid:" + low)),
             " ",
-            al_str(xaTrmpGidOf(nm, hit, sigs, objid)),
+            al_str(xaTrxuGid(nm, hit, gctx, objid)),
             "\n"
           ),
           acc
@@ -1768,7 +1777,7 @@ export function xaTrmpTraitMetaHeadP(mh: unknown): unknown {
 
 /** XAO1 CAP_EXPORT lines of a unit's public functions followed by its generated-body identities. */
 export function xaTrmpFmtCapGid(pubs: unknown, mod: unknown, objid: unknown, acc: unknown): unknown {
-  return xaTrmpFmtGenIdents(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), xaTrmpGidSigs(mod), objid, xaXaoFmtCapExports(pubs, mod, acc));
+  return xaTrmpFmtGenIdents(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), xaTrxuGidCtx(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), xaTrmpGidSigs(mod), objid), objid, xaXaoFmtCapExports(pubs, mod, acc));
 }
 
 /** Function signature table of a unit (`xa-cmod-typtbl`), whose parameter and return types join each identity. */
@@ -1783,21 +1792,21 @@ export function xaTrmpGidSigs(mod: unknown): unknown {
 
 /** XAO7 CAP_EXPORT map of a unit: its public functions' capability masks plus its generated-body identities. */
 export function xaTrmpCexpGid(pubs: unknown, mod: unknown, objid: unknown): unknown {
-  return xaTrmpGenIdentPut(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), xaTrmpGidSigs(mod), objid, xaXao6CollectCexp(pubs, mod, new Map()));
+  return xaTrmpGenIdentPut(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), xaTrxuGidCtx(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), xaTrmpGidSigs(mod), objid), objid, xaXao6CollectCexp(pubs, mod, new Map()));
 }
 
 /**
  * Puts the generated-body identity of every compiler-generated (`__xat_`) function of a unit into an XAO7
  * CAP_EXPORT map under `__xat_gid:<fn>` (the binary-object twin of `xa-trmp-fmt-gen-idents`).
  */
-export function xaTrmpGenIdentPut(names: unknown, funs: unknown, sigs: unknown, objid: unknown, mp: unknown): unknown {
+export function xaTrmpGenIdentPut(names: unknown, funs: unknown, gctx: unknown, objid: unknown, mp: unknown): unknown {
   if ((names === null)) {
     return mp;
   } else {
     const nm = head(names);
     const low = stringDowncase(nm);
     const hit = ((stringFind(low, "__xat_", 0n) >= 0n) ? xaSbGet(nm, funs) : null);
-    return xaTrmpGenIdentPut(tail(names), funs, sigs, objid, ((hit === null) ? mp : mapPut(mp, ("__xat_gid:" + low), xaTrmpGidOf(nm, hit, sigs, objid))));
+    return xaTrmpGenIdentPut(tail(names), funs, gctx, objid, ((hit === null) ? mp : mapPut(mp, ("__xat_gid:" + low), xaTrxuGid(nm, hit, gctx, objid))));
   }
 }
 

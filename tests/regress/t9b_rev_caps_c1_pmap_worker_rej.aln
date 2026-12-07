@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; Merge-review C1: the same laundering inside a `pmap` worker is rejected too, where the untyped dynamic
 ;; call would additionally run on a parallel worker that must stay pure.
 (struct (Router !e) (routes (list (fn (map) map !e))))
