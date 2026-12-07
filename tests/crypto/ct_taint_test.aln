@@ -343,10 +343,12 @@
        "           (print (byte (s3/sha3-256 key) 0)) (print (byte (s3/sha3-512 key) 0)) (print (byte (s3/shake128 key 64) 0))\n"
        "           (print (aes/aes128-ct-block key key)) 0)))\n"))
 
-;; P-256 audit fixture: exp.x509_crypto with its import closure and a driver reaching the CT field/scalar code.
+;; P-256 audit fixture: exp.x509_crypto with its import closure (including exp.crypto_p256) and a driver reaching
+;; the CT field/scalar code.
 (def- x509-fixture ((repo str)) -> str (!fs-ro)
   (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_hash.aln" "lib/exp/crypto_field25519.aln"
-                          "lib/exp/crypto_scalar25519.aln" "lib/exp/crypto.aln" "lib/exp/x509_crypto.aln"))
+                          "lib/exp/crypto_scalar25519.aln" "lib/exp/crypto.aln" "lib/exp/crypto_p256.aln"
+                          "lib/exp/x509_crypto.aln"))
        "(import exp.x509_crypto :as xc)\n"
        "(def xa-cli-main () !io (progn (print (xc/p256-public-key \"01234567890123456789012345678901\")) 0))\n"))
 
@@ -372,15 +374,23 @@
         (list "aes-block-probe:0s,1s" "secret store into the thread control block")
         (list "aes-ct-key-schedule:0s" "unproven fixnum range")))
 
-;; P-256 scalar CT primitives that must PASS both levels on both targets.
-(def- x509-pass-specs () -> (list str)
-  (list "exp.x509_crypto/ct-sel:0x,1x,2x" "exp.x509_crypto/borrow52:0x" "mul52-lo:0x,1x" "mul52-hi:0x,1x"
-        "exp.x509_crypto/ct-eq-mask:0x,1x"))
+;; P-256 CT primitives that must PASS both levels; on AArch64 the allocation-free 5-limb reductions, which return
+;; their limbs in registers, PASS as well.
+(def- x509-pass-specs ((a64-p bool)) -> (list str)
+  (append (list "exp.crypto_p256/ct-sel:0x,1x,2x" "exp.crypto_p256/borrow52:0x" "exp.crypto_p256/ct-eq-mask:0x,1x"
+                "exp.crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x")
+          (if a64-p
+            (list "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
+                  "exp.crypto_p256/fe-wide:0x,1x,2x,3x,4x")
+            nil)))
 
-;; P-256 findings: the Fe256 limb constructors allocate through an unaudited rt_alloc (Level B fails closed).
-(def- x509-findings () -> (list (list str))
-  (list (list "fe256-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "unaudited runtime helper rt_alloc")
-        (list "scn-sub-n-if-ge:0x,1x,2x,3x,4x,5x" "unaudited runtime helper rt_alloc")))
+;; P-256 findings on x86-64: the allocation-free 5-limb reductions return some limbs through thread-control-block
+;; scratch slots, which Level B does not model (fails closed); no rt_alloc remains on the limb path.
+(def- x509-findings ((a64-p bool)) -> (list (list str))
+  (if a64-p
+    nil
+    (list (list "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "secret store into the thread control block")
+          (list "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x" "secret store into the thread control block"))))
 
 ;; Live audit of one bundled fixture on one target: every pass spec PASSes and every finding FAILs with its needle,
 ;; at -O1 and -O2: (pair fails count).
@@ -398,7 +408,8 @@
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
   (let ((a (check-audit ivf comp (cat dir "/ct_pq.aln") (pq-fixture repo) (pq-pass-specs) (pq-findings) a64-p))
-        (b (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs) (x509-findings) a64-p)))
+        (b (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs a64-p) (x509-findings a64-p)
+                        a64-p)))
     (cons (append (car a) (car b)) (fx+ (cdr a) (cdr b)))))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and

@@ -142,7 +142,7 @@ build/alien-ir-verify --arch aarch64 --file prog.aln --ct-check ed-reduce64-ct:0
 mkdir -p /tmp/crypto-bench && ./bench/crypto/run.aln /tmp/crypto-bench 7 5
 ```
 
-Gate steps (implemented in [`tests/crypto/run_verify_crypto.aln`](../tests/crypto/run_verify_crypto.aln)): (1) all 18 Lean files + hand-edit rejection + 3 extraction drift checks; (2) `tests/run_exp_pkg_test.aln crypto` (14 zero-capability module compiles, functional suites at `-O1`/`-O2`/GC64K/AArch64); (3) bitsliced AES, CSPRNG / `SecretBuf`, HW AEAD v2 (hardware, `ALIEN_NO_HW_AEAD=1`, `qemu-aarch64`) and ML-DSA X.509 / SSH PQ KEX; (4) `dudect` positive control; (5) 6 OpenSSL differential drivers; (6) CT-taint suite; (7) post-quantum ACR TLS / QUIC suites on x86-64 and AArch64.
+Gate steps (implemented in [`tests/crypto/run_verify_crypto.aln`](../tests/crypto/run_verify_crypto.aln)): (1) all 18 Lean files + hand-edit rejection + 3 extraction drift checks; (2) `tests/run_exp_pkg_test.aln crypto` (15 zero-capability module compiles, functional suites at `-O1`/`-O2`/GC64K/AArch64); (3) bitsliced AES, CSPRNG / `SecretBuf`, HW AEAD v2 (hardware, `ALIEN_NO_HW_AEAD=1`, `qemu-aarch64`) and ML-DSA X.509 / SSH PQ KEX; (4) `dudect` positive control; (5) 6 OpenSSL differential drivers; (6) CT-taint suite; (7) post-quantum ACR TLS / QUIC suites on x86-64 and AArch64.
 
 ## 7. Threat Model
 
