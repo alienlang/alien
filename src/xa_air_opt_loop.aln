@@ -10,21 +10,25 @@
 ;;; only predecessor is the header), E outside and L loop invariant. X is the basic induction variable: an `i64`
 ;;; header parameter p, or the raw bits of a `val` header parameter p. The latch passes `p + c` (c > 0 a small
 ;;; constant, a multiple of 8 for tagged p) through a plain `l.add` (wrapping) or through the `l.add.ovf` fast path of
-;;; tagged arithmetic whose overflow edge reaches a slow block only.
+;;; tagged arithmetic whose overflow edge reaches a slow block only. BCE also takes bodies of up to 128 blocks,
+;;; inclusive, offset and `l.ne`/`l.eq` guards (`X + k <= L`, `X != L`), a guard down the header's spine below
+;;; invariant exits, and loops of 2..4 latches rebuilt with one merged latch (two-latch loops also with one latch closing
+;;; an inner loop), after vectorization and only when it rewrote nothing.
 ;;;
 ;;; Transformations (each loop at most once per kind; the result is cleaned by the AIR-L core pipeline and LICM):
-;;;   - Loop BCE: in-body `br (l.ult I N)` checks with I the untagging of the IV value X or of `X + C`, `X - C`,
-;;;     `C - X` (C invariant) and N the immutable length word of a loop-invariant packed vector or string, or of a
+;;;   - Loop BCE: in-body `br (l.ult I N)` checks with I linear in the IV (`s*X*S + sum k_j t_j + c`, the stride S and
+;;;     terms t_j invariant) and N the immutable length word of a loop-invariant packed vector or string, or of a
 ;;;     length-stable loop-carried packed vector (section 7b), become jumps in a cloned fast loop. A dispatch entered
 ;;;     from the old preheader sends trips of fewer than eight iterations to the untouched original, then selects the
-;;;     fast loop only when `init >= 0`, `L + c` does not overflow and every check holds over the whole IV range;
-;;;     otherwise the original runs. The dispatch never traps, so a 0-trip loop with an out-of-bounds limit stays
-;;;     silent, and an out-of-bounds run traps exactly where the original does. In the fast loop the IV overflow slow
-;;;     path is dead too (`x < L` and `L + c` fits) and becomes a jump. Writable versioning (section 7b) also forces
-;;;     the inline setters' sandbox and ownership checks once the dispatch has proven them. The clone covers every
-;;;     block the header dominates when that is small; otherwise terminal exits entered only from the body are cloned
-;;;     with the loop, loop values read after a header-only exit become exit-block parameters, and any other shared
-;;;     exit leaves the loop alone.
+;;;     fast loop only when `L + c` does not overflow and every check holds, by exact overflow-checked arithmetic, over
+;;;     the whole IV range (one range test per container and index form for checks differing only in c); otherwise
+;;;     the original runs. The dispatch never traps, so a 0-trip loop with an out-of-bounds limit stays silent, and an
+;;;     out-of-bounds run traps exactly where the original does. In the fast loop the IV overflow slow path is dead
+;;;     too (`x < L` and `L + c` fits) and becomes a jump. Writable versioning (section 7b) also forces the inline
+;;;     setters' sandbox and ownership checks once the dispatch has proven them. The clone covers every block the
+;;;     header dominates when that is small; otherwise terminal exits entered only from the body are cloned with the
+;;;     loop, loop values read after a guard-only exit become exit-block parameters, shared traps stay shared, and any
+;;;     other shared exit leaves the loop alone.
 ;;;   - Strength reduction: `l.mul X K` / `l.shl X s` (and the untagged index `(l.sar X 3)` times a multiple of 8) of
 ;;;     a plain-add IV become an additive `i64` header parameter Q (Q_{n+1} = Q_n + c*K modulo 2^64, exact for every
 ;;;     wrap), at most two per loop.
@@ -234,9 +238,14 @@
     ((and (not (fx= (car bids) h)) (has hm (car bids))) t)
     (t (xa-air-opt-loop-nested-p (cdr bids) h hm))))
 
-;; Canonical innermost loop #(h body bids latch pre hname latch-args pre-args) for header `h`, or nil. `pre` is the
-;; unique outside predecessor, or 'entry for an entry-block header (which needs a preheader before any rewrite).
+;; Canonical innermost loop of at most 24 body blocks (the strength-reduction, unrolling and vectorizer limit).
 (def xa-air-opt-loop-rec (h fx)
+  (xa-air-opt-loop-rec-n h fx 24))
+
+;; Canonical innermost loop #(h body bids latch pre hname latch-args pre-args) of at most `lim` body blocks for header
+;; `h`, or nil. `pre` is the unique outside predecessor, or 'entry for an entry-block header (which needs a preheader
+;; before any rewrite).
+(def xa-air-opt-loop-rec-n (h fx (lim i64))
   (let* ((blocks (vec-ref fx 0))
          (preds-m (vec-ref fx 3))
          (latches (get (vec-ref fx 6) h))
@@ -252,7 +261,7 @@
                (xa-air-opt-loop-edge-args (vec-ref blocks (car latches)) hname)
                'no))
          (pa (if (numberp pre) (xa-air-opt-loop-edge-args (vec-ref blocks pre) hname) nil)))
-    (if (or (null pre) (eq la 'no) (eq pa 'no) (fx> (xa-list-len bids) 24)
+    (if (or (null pre) (eq la 'no) (eq pa 'no) (fx> (xa-list-len bids) lim)
             (xa-air-opt-loop-nested-p bids h (vec-ref fx 6)))
       nil
       (vec h body bids (car latches) pre hname la pa))))
@@ -287,11 +296,6 @@
     (list (list 'var n1) (list 'var n2)
           (vec (cons (xa-air-mk-inst (list (list n1 t1) (list n2 t2)) op args nil nil nil) (vec-ref ms 0))
                (put tk1 n2 t) (vec-ref ms 2)))))
-
-;; True when `b` is a `b1` value and emits `(= (notb b1) (l.eq (l.zext i64 b) 0))`: returns (operand . state).
-(def xa-air-opt-loop-not-b1 (b ms fx)
-  (let ((z (xa-air-opt-loop-emit ms "lv_ovz" "i64" "l.zext" (list (list 'imm-type "i64") b) fx)))
-    (xa-air-opt-loop-emit (cdr z) "lv_no" "b1" "l.eq" (list (car z) (list 'imm-i 0)) fx)))
 
 ;; True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
 ;; (off 6) whose kind V's facts prove.
@@ -353,21 +357,54 @@
        (cons (get am vn) ms))
       (t nil))))
 
-;; True unless `(l.val.bits A)` reads a `val` not proven a non-pointer in a loop with a safepoint (or an unknown or
-;; region op): the raw bits of a heap pointer taken at the loop entry go stale once the loop moves the object, the
-;; same rule as LICM (xa-air-opt-licm-stable-p hoists raw `val` bits out of safepoint loops only for non-pointers).
+;; True unless `(l.val.bits A)` reads a `val` not proven a non-pointer (by a fact or a dominating tag test) in a loop
+;; with a safepoint (or an unknown or region op): the raw bits of a heap pointer taken at the loop entry go stale once
+;; the loop moves the object, the rule LICM follows (xa-air-opt-licm-stable-p).
 (def xa-air-opt-loop-bits-ok-p (op args lp fx)
   (or (not (equal op "l.val.bits"))
       (and (pairp args) (xa-air-opt-licm-var-p (car args))
-           (xa-air-opt-licm-nonptr-facts-p (xa-air-opt-licm-facts-of (nth 1 (car args)) (vec-ref fx 2))))
+           (or (xa-air-opt-licm-nonptr-facts-p (xa-air-opt-licm-facts-of (nth 1 (car args)) (vec-ref fx 2)))
+               (xa-air-opt-loop-imm-dom-p (nth 1 (car args)) lp fx (vec-ref lp 0) 0)))
       (let* ((blocks (vec-ref fx 0))
              (sum (xa-air-opt-licm-summary (vec-ref lp 2) (xa-air-opt-licm-bm-init blocks 0 (vec-len blocks) (map))
                     blocks (list nil nil nil))))
         (not (or (nth 0 sum) (nth 2 sum))))))
 
+;; True when a branch on a dominator of block `b` (at most 32 up) tests the low tag bits of the `val` named `an` against
+;; 0 or 7 (an immediate, as the entry checks of an `i64` parameter do) and the loop header is reached only through its
+;; true arm: the true block is the header entered from outside only from the branch, or a block other than the entry
+;; (whose implicit function-entry edge no predecessor list shows) that the branch alone enters and that dominates the
+;; header. A then never moves, so its raw bits are stable across safepoints.
+(def xa-air-opt-loop-imm-dom-p (an lp fx (b i64) (n i64))
+  (let* ((d (xa-sb-get-val b (vec-ref fx 5)))
+         (term (if (and (numberp d) (not (fx= d b))) (xa-air-blk-term (vec-ref (vec-ref fx 0) d)) nil))
+         (args (if (null term) nil (xa-air-term-args term)))
+         (br (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br") (fx= (xa-list-len args) 3)
+                  (xa-air-opt-loop-ref-p (nth 1 args)) (xa-air-opt-loop-ref-p (nth 2 args))))
+         (x (if br (get (vec-ref fx 1) (nth 1 (nth 1 args))) nil))
+         (h (vec-ref lp 0)))
+    (cond
+      ((and (numberp x) (not (equal x (get (vec-ref fx 1) (nth 1 (nth 2 args)))))
+            (xa-air-opt-loop-tag-test-p (nth 0 args) an fx)
+            (if (fx= x h)
+              (equal (vec-ref lp 4) d)
+              (and (not (fx= x 0)) (equal (get (vec-ref fx 3) x) (list d)) (xa-air-v-dom-p x h (vec-ref fx 5)))))
+       t)
+      ((or (not (numberp d)) (fx= d b) (fx>= n 32)) nil)
+      (t (xa-air-opt-loop-imm-dom-p an lp fx d (fx+ n 1))))))
+
+;; True when operand `c` is `(l.eq (l.and (l.val.bits A) 7) k)` with k 0 or 7 and A the `val` named `an`.
+(def xa-air-opt-loop-tag-test-p (c an fx)
+  (let* ((ca (if (equal (xa-air-opt-loop-def-op c fx) "l.eq") (xa-air-opt-loop-def-args c fx) nil))
+         (k (xa-air-opt-loop-imm (nth 1 ca)))
+         (m (if (equal (xa-air-opt-loop-def-op (nth 0 ca) fx) "l.and") (xa-air-opt-loop-def-args (nth 0 ca) fx) nil))
+         (w (if (equal (xa-air-opt-loop-imm (nth 1 m)) 7) (nth 0 m) nil))
+         (va (if (equal (xa-air-opt-loop-def-op w fx) "l.val.bits") (nth 0 (xa-air-opt-loop-def-args w fx)) nil)))
+    (and (or (equal k 0) (equal k 7)) (xa-air-opt-licm-var-p va) (equal (nth 1 va) an))))
+
 ;; Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
 ;; bits only of a proven non-pointer). The length word of a vector length-equal to a length-stable header parameter
-;; reads that parameter's entry operand (xa-air-opt-loop-stable-len-hp).
+;; reads that parameter's entry operand (xa-air-opt-loop-stable-len-hp). Equal re-emitted instructions are shared.
 (def xa-air-opt-loop-mat-ins (ins lp fx am ms d)
   (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
          (dsts (xa-air-inst-dsts ins))
@@ -383,10 +420,13 @@
                   (cons (list (nth 0 args) (get am hp) (nth 2 args)) ms))))
         (if (null r)
           nil
-          (let* ((e (xa-air-opt-loop-emit (cdr r) (nth 0 (car dsts)) dty (xa-air-inst-op ins) (car r) fx))
+          (let* ((sig (cat "#" (str (list op dty (car r)))))
+                 (hit (get (vec-ref (cdr r) 2) sig))
+                 (e (if (null hit) (xa-air-opt-loop-emit (cdr r) (nth 0 (car dsts)) dty (xa-air-inst-op ins) (car r) fx)
+                      (cons hit (cdr r))))
                  (ms2 (cdr e)))
             (cons (car e)
-                  (vec (vec-ref ms2 0) (vec-ref ms2 1) (put (vec-ref ms2 2) (nth 0 (car dsts)) (car e))))))))))
+                  (vec (vec-ref ms2 0) (vec-ref ms2 1) (put (put (vec-ref ms2 2) (nth 0 (car dsts)) (car e)) sig (car e))))))))))
 
 ;; Materializes an operand list: (operands . state), or nil when any operand varies.
 (def xa-air-opt-loop-mat-args (args lp fx am ms d acc)
@@ -416,37 +456,93 @@
 ;;; 4. Guard & Basic Induction Variable
 ;;; ============================================================================
 
-;; Header guard (cname x-opnd l-opnd t-ref e-ref inv-p): `br c T E` ending the header with c = `l.lt X L` (or
-;; `l.gt L X`), or the inverted `br c E T` with c = `l.ge X L` (or `l.le L X`, inv-p t) that `(if (>= i n) done ...)`
-;; lowers to; c defined in the header, T in the body with the header as its only predecessor, E outside, L
-;; invariant. Else nil.
-(def xa-air-opt-loop-guard (lp fx)
-  (let* ((h (vec-ref lp 0))
-         (term (xa-air-blk-term (vec-ref (vec-ref fx 0) h)))
+;; Continue relation ("lt" "le" "gt" "ge" "ne") of a loop that stays on the true arm of a compare `op` (on its false arm
+;; when `inv`), or nil.
+(def xa-air-opt-loop-rel (op inv)
+  (cond
+    ((equal op "l.lt") (if inv "ge" "lt"))
+    ((equal op "l.le") (if inv "gt" "le"))
+    ((equal op "l.gt") (if inv "le" "gt"))
+    ((equal op "l.ge") (if inv "lt" "ge"))
+    ((equal op "l.ne") (if inv nil "ne"))
+    ((equal op "l.eq") (if inv "ne" nil))
+    (t nil)))
+
+;; (Y . k) when operand `a` is `(l.add Y (i k))` (either order) with k in 1..2^20, else nil.
+(def xa-air-opt-loop-goff (a fx)
+  (let* ((args (if (equal (xa-air-opt-loop-def-op a fx) "l.add") (xa-air-opt-loop-def-args a fx) nil))
+         (k0 (xa-air-opt-loop-imm (nth 1 args)))
+         (k1 (xa-air-opt-loop-imm (nth 0 args)))
+         (k (if (numberp k0) k0 k1)))
+    (if (and (fx= (xa-list-len args) 2) (numberp k) (fx> k 0) (fx<= k 1048576))
+      (cons (if (numberp k0) (nth 0 args) (nth 1 args)) k)
+      nil)))
+
+;; (x l incl k eq) of continue relation `rel` over the compare operands (P Q): the loop runs while X + k < L (incl nil)
+;; or X + k <= L (incl t), or while X != L (eq t), L invariant. Mode 0 accepts only the strict k = 0 forms.
+(def xa-air-opt-loop-gform (rel ca lp fx (gm i64))
+  (let* ((pq (or (equal rel "lt") (equal rel "le")))
+         (ne (equal rel "ne"))
+         (qi (xa-air-opt-loop-inv-p (nth 1 ca) lp fx))
+         (a (if (or pq (and ne qi)) (nth 0 ca) (nth 1 ca)))
+         (l (if (or pq (and ne qi)) (nth 1 ca) (nth 0 ca)))
+         (incl (or (equal rel "le") (equal rel "ge")))
+         (ao (if (or ne (fx= gm 0)) nil (xa-air-opt-loop-goff a fx))))
+    (cond
+      ((or (and (fx= gm 0) (or incl ne)) (xa-air-opt-loop-inv-p a lp fx)) nil)
+      ((not (xa-air-opt-loop-inv-p l lp fx)) nil)
+      ((null ao) (list a l incl 0 ne))
+      (t (list (car ao) l incl (cdr ao) nil)))))
+
+;; Guard (cname x-opnd l-opnd t-ref e-ref inv-p gblk incl k eq) ending block `b` of loop `lp`: `br c A B` with c defined
+;; in b, one arm T in the body entered only from b, the other E outside, and the loop continuing on T while X and L
+;; satisfy the relation of xa-air-opt-loop-gform. inv-p marks continuing on the false arm: mode 0 accepts `l.lt X L`
+;; or `l.gt L X`, or the inverted `l.ge X L` or `l.le L X` that `(if (>= i n) done ...)` lowers to; mode 1 adds
+;; inclusive, offset (`(fx<= (fx+ i 4) n)`) and `l.eq`/`l.ne` guards. Else nil.
+(def xa-air-opt-loop-guard-at (b lp fx (gm i64))
+  (let* ((term (xa-air-blk-term (vec-ref (vec-ref fx 0) b)))
          (args (if (null term) nil (xa-air-term-args term))))
     (if (not (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
                   (fx= (xa-list-len args) 3) (xa-air-opt-licm-var-p (nth 0 args))
-                  (xa-air-opt-loop-ref-p (nth 1 args)) (xa-air-opt-loop-ref-p (nth 2 args))))
+                  (xa-air-opt-loop-ref-p (nth 1 args)) (xa-air-opt-loop-ref-p (nth 2 args))
+                  (equal (xa-air-opt-loop-dblk (nth 1 (nth 0 args)) fx) b)))
       nil
-      (let* ((blkidx (vec-ref fx 1))
-             (cn (nth 1 (nth 0 args)))
-             (cop (if (equal (xa-air-opt-loop-dblk cn fx) h) (xa-air-opt-loop-def-op (nth 0 args) fx) nil))
-             (ca (xa-air-opt-loop-def-args (nth 0 args) fx))
-             (inv (or (equal cop "l.ge") (equal cop "l.le")))
-             (tref (nth (if inv 2 1) args))
-             (eref (nth (if inv 1 2) args))
-             (ti (get blkidx (nth 1 tref)))
-             (ei (get blkidx (nth 1 eref)))
+      (let* ((a1 (get (vec-ref fx 1) (nth 1 (nth 1 args))))
+             (inv (not (has (vec-ref lp 1) a1)))
+             (ti (get (vec-ref fx 1) (nth 1 (nth (if inv 2 1) args))))
+             (ei (get (vec-ref fx 1) (nth 1 (nth (if inv 1 2) args))))
              (tps (if (numberp ti) (get (vec-ref fx 3) ti) nil))
-             (xl (cond
-                   ((not (fx= (xa-list-len ca) 2)) nil)
-                   ((or (equal cop "l.lt") (equal cop "l.ge")) (list (nth 0 ca) (nth 1 ca)))
-                   ((or (equal cop "l.gt") (equal cop "l.le")) (list (nth 1 ca) (nth 0 ca)))
-                   (t nil))))
-        (if (and (not (null xl)) (numberp ti) (numberp ei) (has (vec-ref lp 1) ti) (not (has (vec-ref lp 1) ei))
-                 (pairp tps) (null (cdr tps)) (fx= (car tps) h) (xa-air-opt-loop-inv-p (nth 1 xl) lp fx))
-          (list cn (nth 0 xl) (nth 1 xl) tref eref inv)
+             (rel (xa-air-opt-loop-rel (xa-air-opt-loop-def-op (nth 0 args) fx) inv))
+             (ca (xa-air-opt-loop-def-args (nth 0 args) fx))
+             (f (if (and (stringp rel) (fx= (xa-list-len ca) 2)) (xa-air-opt-loop-gform rel ca lp fx gm) nil)))
+        (if (and (not (null f)) (numberp ti) (numberp ei) (has (vec-ref lp 1) ti) (not (has (vec-ref lp 1) ei))
+                 (pairp tps) (null (cdr tps)) (fx= (car tps) b))
+          (list (nth 1 (nth 0 args)) (nth 0 f) (nth 1 f) (nth (if inv 2 1) args) (nth (if inv 1 2) args) inv b
+                (nth 2 f) (nth 3 f) (nth 4 f))
           nil)))))
+
+;; Next block of the header's spine after body block `b` of loop `lp`: b ends in a branch with one arm outside the
+;; body and the other entering a non-header block that b alone enters, which is returned; else nil.
+(def xa-air-opt-loop-spine-next (b lp fx)
+  (let* ((rs (xa-air-opt-loop-blk-refs (vec-ref (vec-ref fx 0) b)))
+         (r1 (if (fx= (xa-list-len rs) 2) (get (vec-ref fx 1) (nth 1 (nth 0 rs))) nil))
+         (r2 (if (fx= (xa-list-len rs) 2) (get (vec-ref fx 1) (nth 1 (nth 1 rs))) nil))
+         (i1 (and (numberp r1) (has (vec-ref lp 1) r1)))
+         (i2 (and (numberp r2) (has (vec-ref lp 1) r2)))
+         (nx (cond ((and i1 (not i2)) r1) ((and i2 (not i1)) r2) (t nil)))
+         (ps (if (numberp nx) (get (vec-ref fx 3) nx) nil)))
+    (if (and (pairp ps) (null (cdr ps)) (fx= (car ps) b) (not (fx= nx (vec-ref lp 0)))) nx nil)))
+
+;; Guard of loop `lp` at block `b` (xa-air-opt-loop-guard-at) or, in mode 2, at a block of the header's spine
+;; (xa-air-opt-loop-spine-next, at most 4 deep), a deeper ordered guard beating the first `l.ne` one (`best`): the body
+;; past the guard is entered only through its continuing arm, and earlier spine exits just leave the loop sooner.
+(def xa-air-opt-loop-guard-sp (b lp fx (gm i64) (n i64) best)
+  (let ((g (xa-air-opt-loop-guard-at b lp fx (if (fx> gm 1) 1 gm)))
+        (nx (if (or (fx< gm 2) (fx>= n 4)) nil (xa-air-opt-loop-spine-next b lp fx))))
+    (cond
+      ((and (pairp g) (not (nth 9 g))) g)
+      ((null nx) (if (null best) g best))
+      (t (xa-air-opt-loop-guard-sp nx lp fx gm (fx+ n 1) (if (null best) g best))))))
 
 ;; True when operand `a` is the IV value X of parameter `p`: `(l.val.bits p)` for a tagged p, p itself otherwise.
 (def xa-air-opt-loop-x-p (a p pval fx)
@@ -483,6 +579,25 @@
          (xa-air-opt-loop-add-step "l.add" (xa-air-opt-loop-def-args w fx) p t fx)
          nil)))
     (t nil)))
+
+;; Plain step shared by the arguments that every in-edge passes for the parameter `u` of a non-header body block (a
+;; merged latch, xa-air-opt-loop-fwd), or nil.
+(def xa-air-opt-loop-join-step (u p pval lp fx)
+  (let* ((site (if (xa-air-opt-licm-var-p u) (xa-air-opt-licm-site (nth 1 u) (vec-ref fx 2) (vec-ref fx 0)) nil))
+         (m (if (and (pairp site) (null (nth 1 site))) (nth 0 site) nil))
+         (mb (if (numberp m) (vec-ref (vec-ref fx 0) m) nil))
+         (as (if (or (null mb) (fx= m (vec-ref lp 0)) (not (has (vec-ref lp 1) m)))
+               'no
+               (xa-air-opt-loop-in-args (xa-air-opt-loop-param-idx (xa-air-blk-params mb) (nth 1 u) 0)
+                 (get (vec-ref fx 3) m) (vec-ref fx 0) (xa-air-blk-name mb) nil))))
+    (if (or (eq as 'no) (null as)) nil (xa-air-opt-loop-same-step as p pval fx nil))))
+
+;; The plain step (xa-air-opt-loop-plain-step) every operand of `as` has, seeded by `c`, or nil.
+(def xa-air-opt-loop-same-step (as p pval fx c)
+  (if (null as)
+    c
+    (let ((c1 (xa-air-opt-loop-plain-step (car as) p pval fx)))
+      (if (and (numberp c1) (or (null c) (equal c c1))) (xa-air-opt-loop-same-step (cdr as) p pval fx c1) nil))))
 
 ;; Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
 ;; `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
@@ -542,11 +657,16 @@
              (r (xa-air-opt-loop-ovf-fold (get (vec-ref fx 3) m) (xa-air-blk-name mblk) j lp p fx nil nil nil)))
         (if (null r) nil (list (nth 0 r) (nth 2 r)))))))
 
-;; Induction record #(pidx pname pval x l c t-ref e-ref form slow-rs cname inv-p) of a canonical loop, or nil. A
-;; tagged IV must carry the `fix` fact: its raw bits then never move under a GC, so every `(l.val.bits p)` agrees.
-;; inv-p marks an inverted guard (exit on the true arm, see xa-air-opt-loop-guard).
+;; Induction record #(pidx pname pval x l c t-ref e-ref form slow-rs cname inv-p gblk incl k eq) of a canonical loop with
+;; a mode-0 header guard (xa-air-opt-loop-iv-x), or nil.
 (def xa-air-opt-loop-iv (lp fx)
-  (let* ((g (xa-air-opt-loop-guard lp fx))
+  (xa-air-opt-loop-iv-x lp fx 0))
+
+;; Induction record of loop `lp` under guard mode `gm` (xa-air-opt-loop-guard-sp), or nil. A tagged IV must carry the
+;; `fix` fact: its raw bits then never move under a GC, so every `(l.val.bits p)` agrees. inv-p marks an inverted
+;; guard (exit on the true arm), gblk is the guard block; an `l.ne`/`l.eq` guard needs a power-of-two step.
+(def xa-air-opt-loop-iv-x (lp fx (gm i64))
+  (let* ((g (xa-air-opt-loop-guard-sp (vec-ref lp 0) lp fx gm 0 nil))
          (h (vec-ref lp 0))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) h)))
          (x (if (null g) nil (nth 1 g)))
@@ -563,11 +683,15 @@
             (and pval (not (and (equal xop "l.val.bits") (xa-air-opt-licm-tag-p (nth 2 (nth k hps)) "fix")))))
       nil
       (let* ((u (nth k (vec-ref lp 6)))
-             (c0 (xa-air-opt-loop-plain-step u pn pval fx))
-             (ov (if (or (numberp c0) (not pval)) nil (xa-air-opt-loop-ovf-step u lp pn fx))))
+             (c1 (xa-air-opt-loop-plain-step u pn pval fx))
+             (c0 (if (or (numberp c1) (fx= gm 0)) c1 (xa-air-opt-loop-join-step u pn pval lp fx)))
+             (ov (if (or (numberp c0) (not pval)) nil (xa-air-opt-loop-ovf-step u lp pn fx)))
+             (c (if (pairp ov) (nth 0 ov) c0)))
         (cond
-          ((numberp c0) (vec k pn pval x (nth 2 g) c0 (nth 3 g) (nth 4 g) 'add nil (nth 0 g) (nth 5 g)))
-          ((pairp ov) (vec k pn pval x (nth 2 g) (nth 0 ov) (nth 3 g) (nth 4 g) 'ovf (nth 1 ov) (nth 0 g) (nth 5 g)))
+          ((and (nth 9 g) (numberp c) (not (fx= (fxand c (fx- c 1)) 0))) nil)
+          ((or (numberp c0) (pairp ov))
+           (vec k pn pval x (nth 2 g) c (nth 3 g) (nth 4 g) (if (numberp c0) 'add 'ovf) (if (numberp c0) nil (nth 1 ov))
+                (nth 0 g) (nth 5 g) (nth 6 g) (nth 7 g) (nth 8 g) (nth 9 g)))
           (t nil))))))
 
 ;;; ============================================================================
@@ -715,7 +839,7 @@
   (if (null (cdr cs))
     (cons (car cs) ms)
     (let* ((z (xa-air-opt-loop-zexts cs ms fx nil))
-           (a (xa-air-opt-loop-ands (cdr (car z)) (car (car z)) (cdr z) fx)))
+           (a (xa-air-opt-loop-chain "l.and" (cdr (car z)) (car (car z)) (cdr z) fx)))
       (xa-air-opt-loop-emit (cdr a) "lv_ok" "b1" "l.ne" (list (car a) (list 'imm-i 0)) fx))))
 
 ;; Zero-extends each `b1` operand to `i64`: returns (operands . state).
@@ -725,12 +849,12 @@
     (let ((e (xa-air-opt-loop-emit ms "lv_z" "i64" "l.zext" (list (list 'imm-type "i64") (car cs)) fx)))
       (xa-air-opt-loop-zexts (cdr cs) (cdr e) fx (cons (car e) acc)))))
 
-;; Bitwise and of `i64` operands onto an accumulator operand: returns (operand . state).
-(def xa-air-opt-loop-ands (zs acc ms fx)
+;; Bitwise `op` (`l.and` or `l.or`) of `i64` operands onto an accumulator operand: returns (operand . state).
+(def xa-air-opt-loop-chain (op zs acc ms fx)
   (if (null zs)
     (cons acc ms)
-    (let ((e (xa-air-opt-loop-emit ms "lv_a" "i64" "l.and" (list acc (car zs)) fx)))
-      (xa-air-opt-loop-ands (cdr zs) (car e) (cdr e) fx))))
+    (let ((e (xa-air-opt-loop-emit ms "lv_a" "i64" op (list acc (car zs)) fx)))
+      (xa-air-opt-loop-chain op (cdr zs) (car e) (cdr e) fx))))
 
 ;;; ============================================================================
 ;;; 7. Loop BCE Versioning (Affine Indices & Nested Fact Propagation)
@@ -851,125 +975,100 @@
       (and (xa-air-opt-licm-var-p k) (equal (xa-air-opt-licm-type-of (nth 1 k) (vec-ref fx 2)) "i64")
            (xa-air-opt-loop-inv-p k lp fx))))
 
-;; Constant stride `s` in 2..16 of an untagged product `u * s` or `u << sh`, or nil.
-(def xa-air-opt-loop-affine-mul (a pn pval fx)
-  (let ((op (xa-air-opt-loop-def-op a fx))
-        (args (xa-air-opt-loop-def-args a fx)))
-    (cond
-      ((and (equal op "l.mul") (fx= (xa-list-len args) 2))
-       (let ((c0 (xa-air-opt-loop-imm (nth 1 args)))
-             (c1 (xa-air-opt-loop-imm (nth 0 args))))
-         (cond
-           ((and (numberp c0) (fx>= c0 2) (fx<= c0 16) (xa-air-opt-loop-u-p (nth 0 args) pn pval fx)) c0)
-           ((and (numberp c1) (fx>= c1 2) (fx<= c1 16) (xa-air-opt-loop-u-p (nth 1 args) pn pval fx)) c1)
-           (t nil))))
-      ((and (equal op "l.shl") (fx= (xa-list-len args) 2))
-       (let ((sh (xa-air-opt-loop-imm (nth 1 args))))
-         (if (and (numberp sh) (fx>= sh 1) (fx<= sh 4) (xa-air-opt-loop-u-p (nth 0 args) pn pval fx))
-           (fxshl 1 sh)
-           nil)))
-      (t nil))))
+;; Linear form (s S ts c), S dropped when s = 0, or nil past the small ranges the dispatch assumes (|s|, |k| <= 2^20,
+;; |c| <= 2^32, at most 4 terms).
+(def xa-air-opt-loop-lin-mk ((s i64) sv ts (c i64))
+  (if (or (fx> s 1048576) (fx< s -1048576) (fx> c 4294967296) (fx< c -4294967296) (fx> (xa-list-len ts) 4)
+          (not (xa-air-opt-loop-lin-small-p ts)))
+    nil
+    (list s (if (fx= s 0) nil sv) ts c)))
 
-;; Constant stride `s` in 2..16 of a tagged product `X * s`, `u * (8*s)` or `X << sh`, or nil.
-(def xa-air-opt-loop-affine-tmul (a pn fx)
-  (let ((op (xa-air-opt-loop-def-op a fx))
-        (args (xa-air-opt-loop-def-args a fx)))
-    (cond
-      ((and (equal op "l.mul") (fx= (xa-list-len args) 2))
-       (let ((c0 (xa-air-opt-loop-imm (nth 1 args)))
-             (c1 (xa-air-opt-loop-imm (nth 0 args))))
-         (cond
-           ((and (numberp c0) (fx>= c0 2) (fx<= c0 16) (xa-air-opt-loop-x-p (nth 0 args) pn t fx)) c0)
-           ((and (numberp c1) (fx>= c1 2) (fx<= c1 16) (xa-air-opt-loop-x-p (nth 1 args) pn t fx)) c1)
-           ((and (numberp c0) (fx>= c0 16) (fx<= c0 128) (fx= (fxand c0 7) 0)
-                 (xa-air-opt-loop-u-p (nth 0 args) pn t fx))
-            (fx/ c0 8))
-           ((and (numberp c1) (fx>= c1 16) (fx<= c1 128) (fx= (fxand c1 7) 0)
-                 (xa-air-opt-loop-u-p (nth 1 args) pn t fx))
-            (fx/ c1 8))
-           (t nil))))
-      ((and (equal op "l.shl") (fx= (xa-list-len args) 2))
-       (let ((sh (xa-air-opt-loop-imm (nth 1 args))))
-         (cond
-           ((and (numberp sh) (fx>= sh 1) (fx<= sh 4) (xa-air-opt-loop-x-p (nth 0 args) pn t fx)) (fxshl 1 sh))
-           ((and (numberp sh) (fx>= sh 4) (fx<= sh 7) (xa-air-opt-loop-u-p (nth 0 args) pn t fx))
-            (fxshl 1 (fx- sh 3)))
-           (t nil))))
-      (t nil))))
+;; True when every term coefficient of `ts` lies in -2^20..2^20.
+(def xa-air-opt-loop-lin-small-p (ts)
+  (cond
+    ((null ts) t)
+    ((or (fx> (car (car ts)) 1048576) (fx< (car (car ts)) -1048576)) nil)
+    (t (xa-air-opt-loop-lin-small-p (cdr ts)))))
 
-;; Matches an untagged affine expression of `u`: `(tag stride k-opnd nil)`, or nil.
-(def xa-air-opt-loop-affine-untagged (i lp pn pval fx)
-  (let ((op (xa-air-opt-loop-def-op i fx))
-        (args (xa-air-opt-loop-def-args i fx)))
-    (cond
-      ((xa-air-opt-loop-u-p i pn pval fx) (list 'id 1 (list 'imm-i 0) nil))
-      ((and (equal op "l.add") (fx= (xa-list-len args) 2))
-       (let ((a (nth 0 args)) (b (nth 1 args)))
-         (cond
-           ((and (xa-air-opt-loop-u-p a pn pval fx) (xa-air-opt-loop-inv-i64-p b lp fx)) (list 'add 1 b nil))
-           ((and (xa-air-opt-loop-u-p b pn pval fx) (xa-air-opt-loop-inv-i64-p a lp fx)) (list 'add 1 a nil))
-           ((and (numberp (xa-air-opt-loop-affine-mul a pn pval fx)) (xa-air-opt-loop-inv-i64-p b lp fx))
-            (list 'mul-add (xa-air-opt-loop-affine-mul a pn pval fx) b nil))
-           ((and (numberp (xa-air-opt-loop-affine-mul b pn pval fx)) (xa-air-opt-loop-inv-i64-p a lp fx))
-            (list 'mul-add (xa-air-opt-loop-affine-mul b pn pval fx) a nil))
-           (t nil))))
-      ((and (equal op "l.sub") (fx= (xa-list-len args) 2))
-       (let ((a (nth 0 args)) (b (nth 1 args)))
-         (cond
-           ((and (xa-air-opt-loop-u-p a pn pval fx) (xa-air-opt-loop-inv-i64-p b lp fx)) (list 'sub 1 b nil))
-           ((and (xa-air-opt-loop-inv-i64-p a lp fx) (xa-air-opt-loop-u-p b pn pval fx)) (list 'rsub 1 a nil))
-           ((and (numberp (xa-air-opt-loop-affine-mul a pn pval fx)) (xa-air-opt-loop-inv-i64-p b lp fx))
-            (list 'mul-sub (xa-air-opt-loop-affine-mul a pn pval fx) b nil))
-           (t nil))))
-      ((numberp (xa-air-opt-loop-affine-mul i pn pval fx))
-       (list 'mul (xa-air-opt-loop-affine-mul i pn pval fx) (list 'imm-i 0) nil))
-      (t nil))))
+;; Term list `ts` with `(k . a)` added: k joins the coefficient of an equal operand (a zero sum drops the term).
+(def xa-air-opt-loop-lin-t1 (ts (k i64) a acc)
+  (cond
+    ((null ts) (if (fx= k 0) (reverse acc) (reverse (cons (cons k a) acc))))
+    ((equal (cdr (car ts)) a)
+     (xa-rev-prepend acc (if (fx= (fx+ k (car (car ts))) 0) (cdr ts) (cons (cons (fx+ k (car (car ts))) a) (cdr ts)))))
+    (t (xa-air-opt-loop-lin-t1 (cdr ts) k a (cons (car ts) acc)))))
 
-;; Matches a tagged affine expression `W` (either inside `(l.sar W 3)` with `mode = t` or raw with `mode = 'raw`):
-;; returns `(tag stride k-opnd mode)`, or nil.
-(def xa-air-opt-loop-affine-tagged (w lp pn fx mode)
-  (let ((op (xa-air-opt-loop-def-op w fx))
-        (args (xa-air-opt-loop-def-args w fx)))
-    (cond
-      ((and (equal op "l.add") (fx= (xa-list-len args) 2))
-       (let ((a (nth 0 args)) (b (nth 1 args)))
-         (cond
-           ((and (xa-air-opt-loop-x-p a pn t fx) (xa-air-opt-loop-inv-i64-p b lp fx)) (list 'add 1 b mode))
-           ((and (xa-air-opt-loop-x-p b pn t fx) (xa-air-opt-loop-inv-i64-p a lp fx)) (list 'add 1 a mode))
-           ((and (numberp (xa-air-opt-loop-affine-tmul a pn fx)) (xa-air-opt-loop-inv-i64-p b lp fx))
-            (list 'mul-add (xa-air-opt-loop-affine-tmul a pn fx) b mode))
-           ((and (numberp (xa-air-opt-loop-affine-tmul b pn fx)) (xa-air-opt-loop-inv-i64-p a lp fx))
-            (list 'mul-add (xa-air-opt-loop-affine-tmul b pn fx) a mode))
-           (t nil))))
-      ((and (equal op "l.sub") (fx= (xa-list-len args) 2))
-       (let ((a (nth 0 args)) (b (nth 1 args)))
-         (cond
-           ((and (xa-air-opt-loop-x-p a pn t fx) (xa-air-opt-loop-inv-i64-p b lp fx)) (list 'sub 1 b mode))
-           ((and (xa-air-opt-loop-inv-i64-p a lp fx) (xa-air-opt-loop-x-p b pn t fx)) (list 'rsub 1 a mode))
-           ((and (numberp (xa-air-opt-loop-affine-tmul a pn fx)) (xa-air-opt-loop-inv-i64-p b lp fx))
-            (list 'mul-sub (xa-air-opt-loop-affine-tmul a pn fx) b mode))
-           (t nil))))
-      ((numberp (xa-air-opt-loop-affine-tmul w pn fx))
-       (list 'mul (xa-air-opt-loop-affine-tmul w pn fx) (list 'imm-i 0) mode))
-      (t nil))))
+;; Term list `ts` plus every term of `us` scaled by `k`.
+(def xa-air-opt-loop-lin-ts (ts us (k i64))
+  (if (null us)
+    ts
+    (xa-air-opt-loop-lin-ts (xa-air-opt-loop-lin-t1 ts (fx* k (car (car us))) (cdr (car us)) nil) (cdr us) k)))
 
-;; Classifies bounds-check index `i` as an affine function of the IV: `(tag stride k-opnd mode)`, where `mode` is
-;; `nil` (untagged `u`), `t` (tagged `X` then `l.sar 3`), or `'raw` (raw tagged `X` compared against `len << 3`).
-(def xa-air-opt-loop-affine-idx (i lp iv fx)
-  (let* ((pn (vec-ref iv 1))
-         (pval (vec-ref iv 2))
-         (u0 (xa-air-opt-loop-affine-untagged i lp pn pval fx)))
+;; Linear form l1 + k*l2 (|k| at most 2^20), or nil when either is nil or both scale the base by different strides.
+(def xa-air-opt-loop-lin-add (l1 l2 (k i64))
+  (if (or (null l1) (null l2)
+          (and (not (fx= (nth 0 l1) 0)) (not (fx= (nth 0 l2) 0)) (not (equal (nth 1 l1) (nth 1 l2)))))
+    nil
+    (xa-air-opt-loop-lin-mk (fx+ (nth 0 l1) (fx* k (nth 0 l2))) (if (fx= (nth 0 l1) 0) (nth 1 l2) (nth 1 l1))
+      (xa-air-opt-loop-lin-ts (nth 2 l1) (nth 2 l2) k) (fx+ (nth 3 l1) (fx* k (nth 3 l2))))))
+
+;; Form (s y nil 0) when `l` is a pure multiple (s nil nil 0) of the base and `y` an invariant `i64` operand, else nil.
+(def xa-air-opt-loop-lin-str (l y lp fx)
+  (if (and (pairp l) (not (fx= (nth 0 l) 0)) (null (nth 1 l)) (null (nth 2 l)) (fx= (nth 3 l) 0)
+           (xa-air-opt-loop-inv-i64-p y lp fx))
+    (list (nth 0 l) y nil 0)
+    nil))
+
+;; Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
+;; invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
+;; constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+(def xa-air-opt-loop-lin (a b lp iv fx (d i64))
+  (let* ((op (xa-air-opt-loop-def-op a fx))
+         (args (xa-air-opt-loop-def-args a fx))
+         (x (nth 0 args))
+         (y (nth 1 args))
+         (ky (xa-air-opt-loop-imm y))
+         (kx (xa-air-opt-loop-imm x))
+         (ka (xa-air-opt-loop-imm a)))
     (cond
-      ((not (null u0)) u0)
-      ((and pval (equal (xa-air-opt-loop-def-op i fx) "l.sar")
-            (equal (nth 1 (xa-air-opt-loop-def-args i fx)) (list 'imm-i 3)))
-       (xa-air-opt-loop-affine-tagged (nth 0 (xa-air-opt-loop-def-args i fx)) lp pn fx t))
-      ((and pval (xa-air-opt-loop-x-p i pn t fx)) (list 'id 1 (list 'imm-i 0) 'raw))
-      (pval (xa-air-opt-loop-affine-tagged i lp pn fx 'raw))
-      (t nil))))
+      ((numberp ka) (xa-air-opt-loop-lin-mk 0 nil nil ka))
+      ((if (eq b 'u) (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx) (xa-air-opt-loop-x-p a (vec-ref iv 1) t fx))
+       (list 1 nil nil 0))
+      ((xa-air-opt-loop-inv-i64-p a lp fx) (list 0 nil (list (cons 1 a)) 0))
+      ((or (fx> d 8) (not (fx= (xa-list-len args) 2))) nil)
+      ((or (equal op "l.add") (equal op "l.sub"))
+       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 x b lp iv fx d) (xa-air-opt-loop-lin1 y b lp iv fx d)
+         (if (equal op "l.add") 1 -1)))
+      ((and (equal op "l.shl") (numberp ky) (fx>= ky 0) (fx<= ky 20))
+       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) (fxshl 1 ky)))
+      ((not (equal op "l.mul")) nil)
+      ((and (numberp ky) (fx<= ky 1048576) (fx>= ky -1048576))
+       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) ky))
+      ((and (numberp kx) (fx<= kx 1048576) (fx>= kx -1048576))
+       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 y b lp iv fx d) kx))
+      (t (let ((s1 (xa-air-opt-loop-lin-str (xa-air-opt-loop-lin1 x b lp iv fx d) y lp fx)))
+           (if (null s1) (xa-air-opt-loop-lin-str (xa-air-opt-loop-lin1 y b lp iv fx d) x lp fx) s1))))))
+
+;; Linear form (xa-air-opt-loop-lin) of the subexpression `a` one level deeper.
+(def xa-air-opt-loop-lin1 (a b lp iv fx (d i64))
+  (xa-air-opt-loop-lin a b lp iv fx (fx+ d 1)))
+
+;; Index spec (l base sar) of bounds-check index `i`: its linear form (xa-air-opt-loop-lin) over the untagged IV
+;; ('u), or for a tagged IV over its raw bits ('x), inside `(l.sar W 3)` (sar t) or raw (checked against the length
+;; shifted left by 3); else nil.
+(def xa-air-opt-loop-idx (i lp iv fx)
+  (let ((l (xa-air-opt-loop-lin i 'u lp iv fx 0))
+        (sa (xa-air-opt-loop-def-args i fx)))
+    (cond
+      ((not (null l)) (list l 'u nil))
+      ((not (vec-ref iv 2)) nil)
+      ((and (equal (xa-air-opt-loop-def-op i fx) "l.sar") (equal (nth 1 sa) (list 'imm-i 3)))
+       (let ((w (xa-air-opt-loop-lin (car sa) 'x lp iv fx 0))) (if (null w) nil (list w 'x t))))
+      (t (let ((w (xa-air-opt-loop-lin i 'x lp iv fx 0))) (if (null w) nil (list w 'x nil)))))))
 
 ;; Bounds check `(bid cname n-opnd spec)` of body block `b`: it ends in `br (l.ult I N) ...` defined in b, with I an
-;; affine expression of the IV (untagged, sar-untagged, or raw tagged) and N an invariant length operand; else nil.
+;; index of spec xa-air-opt-loop-idx (not a negative constant, which always wraps from the end) and N an invariant
+;; length operand; else nil.
 (def xa-air-opt-loop-check (b lp iv fx)
   (let* ((term (xa-air-blk-term (vec-ref (vec-ref fx 0) b)))
          (args (if (null term) nil (xa-air-term-args term)))
@@ -981,123 +1080,218 @@
                       (equal (xa-air-opt-loop-def-op c fx) "l.ult"))
                (xa-air-opt-loop-def-args c fx)
                nil))
-         (i (if (pairp ca) (nth 0 ca) nil))
          (n (if (pairp ca) (nth 1 ca) nil))
-         (sp (if (pairp ca) (xa-air-opt-loop-affine-idx i lp iv fx) nil)))
+         (sp (if (pairp ca) (xa-air-opt-loop-idx (nth 0 ca) lp iv fx) nil)))
     (if (and (not (null sp)) (xa-air-opt-licm-var-p n) (xa-air-opt-loop-len-opnd-p n lp fx 0)
+             (or (not (fx= (nth 0 (car sp)) 0)) (pairp (nth 2 (car sp))) (fx>= (nth 3 (car sp)) 0))
              (xa-air-opt-loop-inv-p n lp fx))
       (list b (nth 1 c) n sp)
       nil)))
 
-;; Bounds checks of the non-header, non-cold body blocks `bids` (at most 8). Cold negative-index wraparound blocks
-;; (e.g. `i + len <u len`) are skipped so they never pollute the fast-path dispatch conjunction.
+;; Bounds checks of the non-cold body blocks `bids` past the guard (dominated by its continuing arm, so the IV stays
+;; below its limit there), at most 64. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
+;; they never pollute the fast-path dispatch conjunction.
 (def xa-air-opt-loop-checks (bids lp iv fx acc)
   (cond
-    ((or (null bids) (fx>= (xa-list-len acc) 8)) (reverse acc))
+    ((or (null bids) (fx>= (xa-list-len acc) 64)) (reverse acc))
     ((or (fx= (car bids) (vec-ref lp 0))
-         (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) (car bids))) "cold"))
+         (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) (car bids))) "cold")
+         (not (xa-air-v-dom-p (get (vec-ref fx 1) (nth 1 (vec-ref iv 6))) (car bids) (vec-ref fx 5))))
      (xa-air-opt-loop-checks (cdr bids) lp iv fx acc))
     (t
      (let ((ck (xa-air-opt-loop-check (car bids) lp iv fx)))
        (xa-air-opt-loop-checks (cdr bids) lp iv fx (if (null ck) acc (cons ck acc)))))))
 
-;; Emits `(l.sar v 3)` when `mode` is `t`, else returns `v` unchanged (for untagged `nil` or raw `'raw`): `(operand . state)`.
-(def xa-air-opt-loop-untag-if (v mode ms fx)
-  (if (eq mode t) (xa-air-opt-loop-emit ms "lv_ix" "i64" "l.sar" (list v (list 'imm-i 3)) fx) (cons v ms)))
+;; Appends `(= (fresh dty) (op args...))` to the dispatch state #(good bad ms): returns (operand . state).
+(def xa-air-opt-loop-semit (st base dty op args fx)
+  (let ((e (xa-air-opt-loop-emit (vec-ref st 2) base dty op args fx)))
+    (cons (car e) (vec (vec-ref st 0) (vec-ref st 1) (cdr e)))))
 
-;; Emits overflow-safe range check for `(op a1 b1)` and `(op a2 b2)` (op = `l.add.ovf`/`l.sub.ovf`) against `[0, mn)`:
-;; returns `(conds . state)`.
-(def xa-air-opt-loop-ovf-bounds (op a1 b1 a2 b2 mode mn ms fx acc)
-  (let* ((e1 (xa-air-opt-loop-emit2 ms "lv_lo" "i64" "lv_o1" "b1" op (list a1 b1) fx))
-         (e2 (xa-air-opt-loop-emit2 (nth 2 e1) "lv_hi" "i64" "lv_o2" "b1" op (list a2 b2) fx))
-         (no1 (xa-air-opt-loop-not-b1 (nth 1 e1) (nth 2 e2) fx))
-         (no2 (xa-air-opt-loop-not-b1 (nth 1 e2) (cdr no1) fx))
-         (ilo (xa-air-opt-loop-untag-if (nth 0 e1) mode (cdr no2) fx))
-         (ihi (xa-air-opt-loop-untag-if (nth 0 e2) mode (cdr ilo) fx))
-         (c_ge (xa-air-opt-loop-emit (cdr ihi) "lv_ge" "b1" "l.ge" (list (car ilo) (list 'imm-i 0)) fx))
-         (c_lt (xa-air-opt-loop-emit (cdr c_ge) "lv_lt" "b1" "l.lt" (list (car ihi) mn) fx)))
-    (cons (cons (car no1) (cons (car no2) (cons (car c_ge) (cons (car c_lt) acc)))) (cdr c_lt))))
+;; Emits the test `(op a b)` into the dispatch state, its result joining the terms that must hold: returns the state.
+(def xa-air-opt-loop-good (op a b st fx)
+  (let ((e (xa-air-opt-loop-semit st "lv_c" "b1" op (list a b) fx)))
+    (vec (cons (car e) (vec-ref (cdr e) 0)) (vec-ref (cdr e) 1) (vec-ref (cdr e) 2))))
 
-;; Emits dispatch condition terms for one affine check `(bid cname n-opnd spec)` given endpoints `#(b0 xhi ulo uhi)`:
-;; returns `(conds . state)` or nil.
-(def xa-air-opt-loop-one-cond (ck lp fx am ep ms acc)
-  (let* ((rn (xa-air-opt-loop-mat (nth 2 ck) lp fx am ms 0))
-         (sp (nth 3 ck))
-         (tag (nth 0 sp))
-         (s (nth 1 sp))
-         (kop (nth 2 sp))
-         (tp (nth 3 sp))
-         (lo (if tp (vec-ref ep 0) (vec-ref ep 2)))
-         (hi (if tp (vec-ref ep 1) (vec-ref ep 3))))
+;; Emits `(op a b)` with its signed-overflow flag (op `l.add.ovf`, `l.sub.ovf` or `l.mul.ovf`), the flag joining the
+;; terms that must not hold: returns (result . state). Adding a zero constant emits nothing.
+(def xa-air-opt-loop-ovf (op a b st fx)
+  (if (and (equal op "l.add.ovf") (equal b (list 'imm-i 0)))
+    (cons a st)
+    (let ((e (xa-air-opt-loop-emit2 (vec-ref st 2) "lv_r" "i64" "lv_o" "b1" op (list a b) fx)))
+      (cons (nth 0 e) (vec (vec-ref st 0) (cons (nth 1 e) (vec-ref st 1)) (nth 2 e))))))
+
+;; Adds one term holding when no overflow flag of the state's `bad` list is set: returns the state (nil stays nil).
+(def xa-air-opt-loop-nobad (st fx)
+  (if (or (null st) (null (vec-ref st 1)))
+    st
+    (let* ((z (xa-air-opt-loop-zexts (vec-ref st 1) (vec-ref st 2) fx nil))
+           (o (xa-air-opt-loop-chain "l.or" (cdr (car z)) (car (car z)) (cdr z) fx))
+           (e (xa-air-opt-loop-emit (cdr o) "lv_nov" "b1" "l.eq" (list (car o) (list 'imm-i 0)) fx)))
+      (vec (cons (car e) (vec-ref st 0)) nil (cdr e)))))
+
+;; Effective exclusive IV limit L': L, else L - k (+ 1 when inclusive), wrapping for the short-trip test; with `ck` it
+;; and L + c are redone overflow-checked, so `X + k` never wraps below L' + c. A constant L' is folded only inside the
+;; fixnum range the compiler computes in. Returns (limit . state), or nil for a BigInt L or an out-of-range constant.
+(def xa-air-opt-loop-leff (iv l st fx ck)
+  (let ((k (vec-ref iv 14))
+        (incl (vec-ref iv 13))
+        (lv (xa-air-opt-loop-imm l)))
     (cond
-      ((null rn) nil)
-      ((eq tag 'id)
-       (let* ((c_ge (xa-air-opt-loop-emit (cdr rn) "lv_ge" "b1" "l.ge" (list lo (list 'imm-i 0)) fx))
-              (c_lt (xa-air-opt-loop-emit (cdr c_ge) "lv_ck" "b1" "l.lt" (list hi (car rn)) fx)))
-         (cons (cons (car c_ge) (cons (car c_lt) acc)) (cdr c_lt))))
-      ((eq tag 'mul)
-       (let* ((ms0 (if (eq tp 'raw) (fx* s 8) s))
-              (c_ge (xa-air-opt-loop-emit (cdr rn) "lv_ge" "b1" "l.ge" (list (vec-ref ep 2) (list 'imm-i 0)) fx))
-              (c_sm (xa-air-opt-loop-emit (cdr c_ge) "lv_sm" "b1" "l.lt"
-                      (list (vec-ref ep 3) (list 'imm-i 36028797018963968)) fx))
-              (phi (xa-air-opt-loop-emit (cdr c_sm) "lv_ph" "i64" "l.mul" (list (vec-ref ep 3) (list 'imm-i ms0)) fx))
-              (c_lt (xa-air-opt-loop-emit (cdr phi) "lv_ck" "b1" "l.lt" (list (car phi) (car rn)) fx)))
-         (cons (cons (car c_ge) (cons (car c_sm) (cons (car c_lt) acc))) (cdr c_lt))))
-      (t
-       (let ((rk (xa-air-opt-loop-mat kop lp fx am (cdr rn) 0)))
-         (cond
-           ((null rk) nil)
-           ((eq tag 'add) (xa-air-opt-loop-ovf-bounds "l.add.ovf" lo (car rk) hi (car rk) tp (car rn) (cdr rk) fx acc))
-           ((eq tag 'sub) (xa-air-opt-loop-ovf-bounds "l.sub.ovf" lo (car rk) hi (car rk) tp (car rn) (cdr rk) fx acc))
-           ((eq tag 'rsub) (xa-air-opt-loop-ovf-bounds "l.sub.ovf" (car rk) hi (car rk) lo tp (car rn) (cdr rk) fx acc))
-           (t
-            (let* ((c_ge (xa-air-opt-loop-emit (cdr rk) "lv_ge" "b1" "l.ge" (list (vec-ref ep 2) (list 'imm-i 0)) fx))
-                   (c_sm (xa-air-opt-loop-emit (cdr c_ge) "lv_sm" "b1" "l.lt"
-                           (list (vec-ref ep 3) (list 'imm-i 36028797018963968)) fx))
-                   (ms0 (if tp (fx* s 8) s))
-                   (plo (xa-air-opt-loop-emit (cdr c_sm) "lv_pl" "i64" "l.mul" (list (vec-ref ep 2) (list 'imm-i ms0)) fx))
-                   (phi (xa-air-opt-loop-emit (cdr plo) "lv_ph" "i64" "l.mul" (list (vec-ref ep 3) (list 'imm-i ms0)) fx))
-                   (oop (if (eq tag 'mul-add) "l.add.ovf" "l.sub.ovf")))
-              (xa-air-opt-loop-ovf-bounds oop (car plo) (car rk) (car phi) (car rk) tp (car rn) (cdr phi) fx
-                (cons (car c_ge) (cons (car c_sm) acc)))))))))))
+      ((and (fx= k 0) (not incl)) (cons l st))
+      ((numberp lv)
+       (if (or (fx< lv (fx+ -1152921504606846976 k)) (and incl (fx= k 0) (fx= lv 1152921504606846975)))
+         nil
+         (cons (list 'imm-i (fx+ (fx- lv k) (if incl 1 0))) st)))
+      ((not (xa-air-opt-licm-var-p l)) nil)
+      (t (let* ((lk (if (fx= k 0) (cons l st) (xa-air-opt-loop-op2 ck "l.sub" l (list 'imm-i k) st fx)))
+                (li (if incl (xa-air-opt-loop-op2 ck "l.add" (car lk) (list 'imm-i 1) (cdr lk) fx) lk)))
+           (if ck (cons (car li) (cdr (xa-air-opt-loop-ovf "l.add.ovf" l (list 'imm-i (vec-ref iv 5)) (cdr li) fx))) li))))))
 
-;; Dispatch condition terms for all affine checks: returns `(conds . state)` or nil.
-(def xa-air-opt-loop-check-conds (cks lp fx am ep ms acc)
+;; `(op a b)` into the dispatch state: overflow-checked (xa-air-opt-loop-ovf) when `ck`, else wrapping.
+(def xa-air-opt-loop-op2 (ck op a b st fx)
+  (if ck (xa-air-opt-loop-ovf (cat op ".ovf") a b st fx) (xa-air-opt-loop-semit st "lv_le" "i64" op (list a b) fx)))
+
+;; Materialized terms ((k . operand) ...) of the term list `ts` at the dispatch: (terms . state), or nil.
+(def xa-air-opt-loop-mat-ts (ts lp fx am ms acc)
+  (if (null ts)
+    (cons (reverse acc) ms)
+    (let ((r (xa-air-opt-loop-mat (cdr (car ts)) lp fx am ms 0)))
+      (if (null r) nil (xa-air-opt-loop-mat-ts (cdr ts) lp fx am (cdr r) (cons (cons (car (car ts)) (car r)) acc))))))
+
+;; Group list `gs` of (key cmin cmax) with the constant `c` joined to the group of `key` (a new one when absent).
+(def xa-air-opt-loop-gput (gs key (c i64) acc)
+  (cond
+    ((null gs) (reverse (cons (list key c c) acc)))
+    ((equal (car (car gs)) key)
+     (let ((g (car gs)))
+       (xa-rev-prepend acc (cons (list key (if (fx< c (nth 1 g)) c (nth 1 g)) (if (fx> c (nth 2 g)) c (nth 2 g))) (cdr gs)))))
+    (t (xa-air-opt-loop-gput (cdr gs) key c (cons (car gs) acc)))))
+
+;; Dispatch groups (key cmin cmax) of the checks `cks`: checks of one length N whose indices differ only in c share
+;; the key (N base sar s S terms) of materialized operands. Returns (groups . ms), or nil.
+(def xa-air-opt-loop-groups (cks lp fx am ms acc)
   (if (null cks)
     (cons acc ms)
-    (let ((r (xa-air-opt-loop-one-cond (car cks) lp fx am ep ms acc)))
-      (if (null r) nil (xa-air-opt-loop-check-conds (cdr cks) lp fx am ep (cdr r) (car r))))))
+    (let* ((sp (nth 3 (car cks)))
+           (l (nth 0 sp))
+           (rn (xa-air-opt-loop-mat (nth 2 (car cks)) lp fx am ms 0))
+           (rs (if (or (null rn) (null (nth 1 l))) rn (xa-air-opt-loop-mat (nth 1 l) lp fx am (cdr rn) 0)))
+           (rt (if (null rs) nil (xa-air-opt-loop-mat-ts (nth 2 l) lp fx am (cdr rs) nil))))
+      (if (null rt)
+        nil
+        (xa-air-opt-loop-groups (cdr cks) lp fx am (cdr rt)
+          (xa-air-opt-loop-gput acc (list (car rn) (nth 1 sp) (nth 2 sp) (nth 0 l) (if (null (nth 1 l)) nil (car rs))
+                                      (car rt))
+            (nth 3 l) nil))))))
 
-;; Builds the BCE dispatch state `#(ok sm k ms)`: `sm` tests for a short trip count (`L - B0 < 8c`) computed by the
-;; first `k` instructions, and `ok` conjoins `B0 < L`, `L + c > L`, the per-check affine endpoint bounds, and any
-;; writable-versioning container probes (`wf`). Returns nil when a term cannot be materialized.
+;; Sum of the materialized terms `ts` ((k . operand) ...) added to operand `acc` (nil when none yet), overflow-checked:
+;; returns (operand-or-nil . state).
+(def xa-air-opt-loop-tsum (ts acc st fx)
+  (if (null ts)
+    (cons acc st)
+    (let* ((p (if (fx= (car (car ts)) 1)
+                (cons (cdr (car ts)) st)
+                (xa-air-opt-loop-ovf "l.mul.ovf" (cdr (car ts)) (list 'imm-i (car (car ts))) st fx)))
+           (s (if (null acc) p (xa-air-opt-loop-ovf "l.add.ovf" acc (car p) (cdr p) fx))))
+      (xa-air-opt-loop-tsum (cdr ts) (car s) (cdr s) fx))))
+
+;; Group endpoint s*W + T + c (W the IV endpoint already times the stride, T the term sum or nil), shifted right by 3
+;; under `sar`, overflow-checked: returns (operand . state), an immediate when s = 0 and T is nil.
+(def xa-air-opt-loop-gend (w (s i64) tt (c i64) sar st fx)
+  (let* ((p (if (or (fx= s 0) (fx= s 1))
+              (cons (if (fx= s 0) nil w) st)
+              (xa-air-opt-loop-ovf "l.mul.ovf" w (list 'imm-i s) st fx)))
+         (q (if (or (null (car p)) (null tt))
+              (cons (if (null (car p)) tt (car p)) (cdr p))
+              (xa-air-opt-loop-ovf "l.add.ovf" (car p) tt (cdr p) fx)))
+         (e (if (null (car q))
+              (cons (list 'imm-i (cond ((not sar) c) ((fx< c 0) -1) (t (fx/ c 8)))) (cdr q))
+              (xa-air-opt-loop-ovf "l.add.ovf" (car q) (list 'imm-i c) (cdr q) fx))))
+    (if (and sar (not (null (car q))))
+      (xa-air-opt-loop-semit (cdr e) "lv_ix" "i64" "l.sar" (list (car e) (list 'imm-i 3)) fx)
+      e)))
+
+;; Dispatch terms of group `g` over the IV endpoints `ep` #(b0 xhi ulo uhi): S >= 0 for a stride S, lo = s*Wlo + T +
+;; cmin >= 0 and hi = s*Whi + T + cmax < N (W the endpoints times S, swapped for s < 0; shifted right by 3 under sar),
+;; exactly the conjunction of its checks. Returns the state, or nil for a negative constant endpoint.
+(def xa-air-opt-loop-gcond (g ep st fx)
+  (let* ((key (nth 0 g))
+         (s (nth 3 key))
+         (sv (nth 4 key))
+         (bx (eq (nth 1 key) 'x))
+         (st1 (if (null sv) st (xa-air-opt-loop-good "l.ge" sv (list 'imm-i 0) st fx)))
+         (w0 (if (null sv)
+               (cons (vec-ref ep (if bx 0 2)) st1)
+               (xa-air-opt-loop-ovf "l.mul.ovf" (vec-ref ep (if bx 0 2)) sv st1 fx)))
+         (w1 (if (null sv)
+               (cons (vec-ref ep (if bx 1 3)) (cdr w0))
+               (xa-air-opt-loop-ovf "l.mul.ovf" (vec-ref ep (if bx 1 3)) sv (cdr w0) fx)))
+         (tt (xa-air-opt-loop-tsum (nth 5 key) nil (cdr w1) fx))
+         (lo (xa-air-opt-loop-gend (car (if (fx< s 0) w1 w0)) s (car tt) (nth 1 g) (nth 2 key) (cdr tt) fx))
+         (hi (xa-air-opt-loop-gend (car (if (fx< s 0) w0 w1)) s (car tt) (nth 2 g) (nth 2 key) (cdr lo) fx))
+         (lv (xa-air-opt-loop-imm (car lo)))
+         (st2 (if (numberp lv) (cdr hi) (xa-air-opt-loop-good "l.ge" (car lo) (list 'imm-i 0) (cdr hi) fx))))
+    (cond
+      ((and (numberp lv) (fx< lv 0)) nil)
+      ((numberp (xa-air-opt-loop-imm (car hi))) (xa-air-opt-loop-good "l.gt" (nth 0 key) (car hi) st2 fx))
+      (t (xa-air-opt-loop-good "l.lt" (car hi) (nth 0 key) st2 fx)))))
+
+;; Dispatch terms of every group: returns the state or nil.
+(def xa-air-opt-loop-gconds (gs ep st fx)
+  (if (or (null gs) (null st)) st (xa-air-opt-loop-gconds (cdr gs) ep (xa-air-opt-loop-gcond (car gs) ep st fx) fx)))
+
+;; BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < 8c`, L' of xa-air-opt-loop-leff) by the first
+;; `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) & (c - 1))` for a
+;; power-of-two c (low bits are exact even when the difference wraps), else `L' - 1` (tagged: & -8). `ok` conjoins
+;; `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne` guard, every group test (xa-air-opt-loop-gcond)
+;; free of signed overflow, and the writable plan's probes (`wf`). Returns nil when a term cannot be materialized.
 (def xa-air-opt-loop-bce-cond (cks wf lp iv fx dk)
   (let* ((am (vec-ref dk 2))
          (pval (vec-ref iv 2))
+         (c (vec-ref iv 5))
          (b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms (vec-ref dk 3)) fx))
-         (ml (xa-air-opt-loop-mat (vec-ref iv 4) lp fx am (cdr b0) 0)))
-    (if (null ml)
+         (ml (xa-air-opt-loop-mat (vec-ref iv 4) lp fx am (cdr b0) 0))
+         (le (if (null ml) nil (xa-air-opt-loop-leff iv (car ml) (vec nil nil (cdr ml)) fx nil))))
+    (if (null le)
       nil
-      (let* ((tc (xa-air-opt-loop-emit (cdr ml) "lv_tc" "i64" "l.sub" (list (car ml) (car b0)) fx))
-             (sm (xa-air-opt-loop-emit (cdr tc) "lv_sm" "b1" "l.lt" (list (car tc) (list 'imm-i (fx* 8 (vec-ref iv 5)))) fx))
-             (k (xa-list-len (vec-ref (cdr sm) 0)))
-             (c_tr (xa-air-opt-loop-emit (cdr sm) "lv_tr" "b1" "l.lt" (list (car b0) (car ml)) fx))
-             (lc (xa-air-opt-loop-emit (cdr c_tr) "lv_lc" "i64" "l.add" (list (car ml) (list 'imm-i (vec-ref iv 5))) fx))
-             (c_nw (xa-air-opt-loop-emit (cdr lc) "lv_nw" "b1" "l.gt" (list (car lc) (car ml)) fx))
-             (lm1 (xa-air-opt-loop-emit (cdr c_nw) "lv_lm1" "i64" "l.sub" (list (car ml) (list 'imm-i 1)) fx))
-             (xhi (if pval
-                    (xa-air-opt-loop-emit (cdr lm1) "lv_xh" "i64" "l.and" (list (car lm1) (list 'imm-i -8)) fx)
-                    lm1))
+      (let* ((lim (car le))
+             (tc (xa-air-opt-loop-semit (cdr le) "lv_tc" "i64" "l.sub" (list lim (car b0)) fx))
+             (sm (xa-air-opt-loop-semit (cdr tc) "lv_sm" "b1" "l.lt" (list (car tc) (list 'imm-i (fx* 8 c))) fx))
+             (k (xa-list-len (vec-ref (vec-ref (cdr sm) 2) 0)))
+             (lc (xa-air-opt-loop-semit
+                   (xa-air-opt-loop-good "l.lt" (car b0) lim (cdr (xa-air-opt-loop-leff iv (car ml) (cdr sm) fx t)) fx) "lv_lc"
+                   "i64" "l.add" (list lim (list 'imm-i c)) fx))
+             (s2 (xa-air-opt-loop-good "l.gt" (car lc) lim (cdr lc) fx))
+             (dv (if (or (not (vec-ref iv 15)) (fx= c 1))
+                   (cons nil s2)
+                   (xa-air-opt-loop-semit s2 "lv_dv" "i64" "l.and" (list (car tc) (list 'imm-i (fx- c 1))) fx)))
+             (s3 (if (null (car dv)) (cdr dv) (xa-air-opt-loop-good "l.eq" (car dv) (list 'imm-i 0) (cdr dv) fx)))
+             (lm1 (xa-air-opt-loop-semit s3 "lv_lm1" "i64" "l.sub" (list lim (list 'imm-i 1)) fx))
+             (p2 (and (fx> c 1) (fx= (fxand c (fx- c 1)) 0)))
+             (rd (if p2 (xa-air-opt-loop-semit (cdr lm1) "lv_rd" "i64" "l.sub" (list (car lm1) (car b0)) fx) lm1))
+             (rm (if p2 (xa-air-opt-loop-semit (cdr rd) "lv_rm" "i64" "l.and" (list (car rd) (list 'imm-i (fx- c 1))) fx) rd))
+             (xhi (cond
+                    (p2 (xa-air-opt-loop-semit (cdr rm) "lv_xh" "i64" "l.sub" (list (car lm1) (car rm)) fx))
+                    (pval (xa-air-opt-loop-semit (cdr lm1) "lv_xh" "i64" "l.and" (list (car lm1) (list 'imm-i -8)) fx))
+                    (t lm1)))
              (ulo (if pval
-                    (xa-air-opt-loop-emit (cdr xhi) "lv_ul" "i64" "l.sar" (list (car b0) (list 'imm-i 3)) fx)
+                    (xa-air-opt-loop-semit (cdr xhi) "lv_ul" "i64" "l.sar" (list (car b0) (list 'imm-i 3)) fx)
                     (cons (car b0) (cdr xhi))))
              (uhi (if pval
-                    (xa-air-opt-loop-emit (cdr ulo) "lv_uh" "i64" "l.sar" (list (car lm1) (list 'imm-i 3)) fx)
-                    (cons (car lm1) (cdr ulo))))
-             (ep (vec (car b0) (car xhi) (car ulo) (car uhi)))
-             (cc (xa-air-opt-loop-check-conds cks lp fx am ep (cdr uhi) nil))
-             (wc (if (or (null cc) (null wf)) cc (xa-air-opt-loop-wf-conds wf am (cdr cc) (car cc) fx)))
-             (ok (if (null wc) nil (xa-air-opt-loop-all (cons (car c_tr) (cons (car c_nw) (car wc))) (cdr wc) fx))))
+                    (xa-air-opt-loop-semit (cdr ulo) "lv_uh" "i64" "l.sar" (list (car xhi) (list 'imm-i 3)) fx)
+                    (cons (car xhi) (cdr ulo))))
+             (gs (xa-air-opt-loop-groups cks lp fx am (vec-ref (cdr uhi) 2) nil))
+             (st (if (null gs)
+                   nil
+                   (xa-air-opt-loop-nobad
+                     (xa-air-opt-loop-gconds (car gs) (vec (car b0) (car xhi) (car ulo) (car uhi))
+                       (vec (vec-ref (cdr uhi) 0) (vec-ref (cdr uhi) 1) (cdr gs)) fx)
+                     fx)))
+             (wc (cond
+                   ((null st) nil)
+                   ((null wf) (cons (vec-ref st 0) (vec-ref st 2)))
+                   (t (xa-air-opt-loop-wf-conds wf am (vec-ref st 2) (vec-ref st 0) fx))))
+             (ok (if (null wc) nil (xa-air-opt-loop-all (car wc) (cdr wc) fx))))
         (if (null ok) nil (vec (car ok) (car sm) k (cdr ok)))))))
 
 ;; The first `k` elements of `xs` and the rest: (head . tail).
@@ -1185,10 +1379,11 @@
         (if (has body b) rm (put rm b (vec-ref one 0)))))))
 
 ;; Exit SSA repair for versioning region `rg` = (set . ids): loop values used outside it become new parameters of the
-;; header-only exit E passed by both copies. Returns (replacements . taken), or 'no for other exits or E predecessors.
+;; guard-only exit E (entered only from the guard block G) passed by both copies, each value defined in a body block
+;; dominating G. Returns (replacements . taken), or 'no for other exits or E predecessors.
 (def xa-air-opt-loop-lcssa (lp iv fx rg taken)
   (let* ((blocks (vec-ref fx 0))
-         (h (vec-ref lp 0))
+         (h (vec-ref iv 12))
          (defs (xa-air-opt-loop-defs (cdr rg) blocks (map)))
          (us (map-keys (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) (car rg) defs (map))))
          (en (nth 1 (vec-ref iv 7)))
@@ -1197,8 +1392,8 @@
     (cond
       ((null us) (cons (map) taken))
       ((not (and (pairp eps) (null (cdr eps)) (fx= (car eps) h)
-                 (xa-air-opt-loop-closed-p (cdr rg) h (car rg) blocks (vec-ref fx 1))
-                 (xa-air-opt-loop-all-in-p us h fx)))
+                 (xa-air-opt-loop-shut-p (cdr rg) h (car rg) blocks (vec-ref fx 1) defs)
+                 (xa-air-opt-loop-all-in-p us h lp fx)))
        'no)
       (t
        (let* ((ep (xa-air-opt-loop-exit-params us fx taken nil (map)))
@@ -1211,16 +1406,37 @@
                     h (xa-air-opt-loop-retarget hblk (map) en (xa-air-opt-loop-name-vars us nil)))
                (nth 2 ep)))))))
 
+;; True when every successor of the region blocks `bids` but the guard block `g` lies in the region `set` or is a
+;; terminal block reading no region value `defs` (a shared trap, which both copies may then enter).
+(def xa-air-opt-loop-shut-p (bids (g i64) set blocks blkidx defs)
+  (cond
+    ((null bids) t)
+    ((or (fx= (car bids) g) (xa-air-opt-loop-shut-refs-p (xa-air-opt-loop-blk-refs (vec-ref blocks (car bids))) set blocks blkidx defs))
+     (xa-air-opt-loop-shut-p (cdr bids) g set blocks blkidx defs))
+    (t nil)))
+
+;; Successor test of xa-air-opt-loop-shut-p over the block references `refs`.
+(def xa-air-opt-loop-shut-refs-p (refs set blocks blkidx defs)
+  (let ((s (if (null refs) nil (get blkidx (nth 1 (car refs))))))
+    (cond
+      ((null refs) t)
+      ((or (has set s)
+           (and (numberp s) (null (xa-air-opt-loop-blk-refs (vec-ref blocks s)))
+                (fx= (map-len (xa-air-opt-loop-out-uses blocks s (fx+ s 1) set defs (map))) 0)))
+       (xa-air-opt-loop-shut-refs-p (cdr refs) set blocks blkidx defs))
+      (t nil))))
+
 ;; Variable operands of a name list.
 (def xa-air-opt-loop-name-vars (ns acc)
   (if (null ns) (reverse acc) (xa-air-opt-loop-name-vars (cdr ns) (cons (list 'var (car ns)) acc))))
 
-;; True when every name is defined in block `h`.
-(def xa-air-opt-loop-all-in-p (ns h fx)
-  (cond
-    ((null ns) t)
-    ((equal (xa-air-opt-loop-dblk (car ns) fx) h) (xa-air-opt-loop-all-in-p (cdr ns) h fx))
-    (t nil)))
+;; True when every name is defined in a body block of loop `lp` that dominates block `g`.
+(def xa-air-opt-loop-all-in-p (ns g lp fx)
+  (let ((d (if (null ns) nil (xa-air-opt-loop-dblk (car ns) fx))))
+    (cond
+      ((null ns) t)
+      ((and (numberp d) (has (vec-ref lp 1) d) (xa-air-v-dom-p d g (vec-ref fx 5))) (xa-air-opt-loop-all-in-p (cdr ns) g lp fx))
+      (t nil))))
 
 ;; Turns, in the cloned blocks, the terminator of the clone of each block id in `bids` from `br c A B` into a jump
 ;; along arm `arm` (1 = true arm, 2 = false arm).
@@ -1242,12 +1458,16 @@
 (def xa-air-opt-loop-ck-bids (cks acc)
   (if (null cks) (reverse acc) (xa-air-opt-loop-ck-bids (cdr cks) (cons (nth 0 (car cks)) acc))))
 
-;; Loop BCE versioning of one canonical loop: returns (new-fn . header-names) or nil. When every inline setter of the
-;; loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their containers writable and the clone drops
-;; their sandbox and ownership checks with the bounds checks.
+;; Loop BCE versioning of one canonical loop with at least one bounds check.
 (def xa-air-opt-loop-bce (fn fx lp iv)
+  (xa-air-opt-loop-bce-n fn fx lp iv 1))
+
+;; Loop BCE versioning of one canonical loop with at least `mn` bounds checks: returns (new-fn . header-names) or nil.
+;; When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
+;; containers writable and the clone drops their sandbox and ownership checks with the bounds checks.
+(def xa-air-opt-loop-bce-n (fn fx lp iv (mn i64))
   (let ((cks (xa-air-opt-loop-checks (vec-ref lp 2) lp iv fx nil)))
-    (if (null cks)
+    (if (fx< (xa-list-len cks) mn)
       nil
       (let* ((rg (xa-air-opt-loop-region lp fx))
              (lc (xa-air-opt-loop-lcssa lp iv fx rg (map))))
@@ -1291,7 +1511,7 @@
   (if (null refs)
     (cons set rev)
     (let ((s (get (vec-ref fx 1) (nth 1 (car refs)))))
-      (if (and (numberp s) (not (has set s)) (fx< (xa-list-len rev) 32)
+      (if (and (numberp s) (not (has set s)) (fx< (xa-list-len rev) 160)
                (null (xa-air-opt-loop-blk-refs (vec-ref (vec-ref fx 0) s)))
                (xa-air-opt-loop-all-in-set-p (get (vec-ref fx 3) s) (vec-ref lp 1)))
         (xa-air-opt-loop-sinks-refs (cdr refs) lp fx (put set s t) (cons s rev))
@@ -2099,24 +2319,98 @@
     (xa-air-opt-rebuild-fn fn
       (xa-air-list-to-vec (xa-air-opt-licm-entry-pre blks nil (vec-ref fx 1) (vec-ref fx 2))))))
 
+;; Function `fn` with a fresh block O passing its parameters (copies of header h's, facts kept) on to h, entered instead
+;; of h by the predecessors `ps`: the outside ones and all latches but one (that latch alone then closes an inner loop
+;; nested in O's, as LLVM's loop-simplify separates nested loops), or every latch (O then is the only latch).
+(def xa-air-opt-loop-fwd (fn fx (h i64) ps)
+  (let* ((blocks (vec-ref fx 0))
+         (hb (vec-ref blocks h))
+         (on (xa-air-opt-loop-fresh-blk (xa-air-blk-name hb) "_lo" 0 (vec-ref fx 1) (map)))
+         (r (xa-air-opt-loop-name-vals (xa-air-blk-params hb) fx (map) (put (map) on t)))
+         (ops (xa-air-opt-loop-ren-params (xa-air-blk-params hb) (car r) nil))
+         (ob (xa-air-mk-blk -1 on ops (xa-air-list-to-vec nil)
+               (xa-air-opt-loop-jump (list 'blk-ref (xa-air-blk-name hb) (xa-air-opt-loop-param-vars ops nil))) nil)))
+    (xa-air-opt-rebuild-fn fn
+      (xa-air-list-to-vec
+        (xa-air-opt-loop-blk-list blocks 0 (vec-len blocks)
+          (xa-air-opt-loop-fwd-rm ps blocks (put (map) (xa-air-blk-name hb) on) (map)) (list ob) nil)))))
+
+;; Replacement map retargeting, through `bm`, the edges of every block of `ps`.
+(def xa-air-opt-loop-fwd-rm (ps blocks bm rm)
+  (if (null ps)
+    rm
+    (xa-air-opt-loop-fwd-rm (cdr ps) blocks bm (put rm (car ps) (xa-air-opt-loop-retarget (vec-ref blocks (car ps)) bm nil nil)))))
+
+;; BCE of a loop of header `h` with the latches `ls`, rebuilt by xa-air-opt-loop-fwd: first with every latch merged
+;; (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
+;; inner loop: (new-fn . header-names) for the first that versions, else nil. `cs` lists the candidate predecessor
+;; sets; an inner loop, whose dispatch runs on every outer iteration, needs at least `mn` (4) checks to pay for it.
+(def xa-air-opt-loop-sep-bce (cs fn fx (h i64) (mn i64))
+  (if (null cs)
+    nil
+    (let* ((f1 (xa-air-opt-loop-fwd fn fx h (car cs)))
+           (fx1 (xa-air-opt-loop-fcx f1))
+           (lp (if (null fx1) nil (xa-air-opt-loop-rec-n h fx1 128)))
+           (iv (if (and (not (null lp)) (numberp (vec-ref lp 4))) (xa-air-opt-loop-iv-x lp fx1 2) nil))
+           (r (if (null iv) nil (xa-air-opt-loop-bce-n f1 fx1 lp iv mn))))
+      (if (null r) (xa-air-opt-loop-sep-bce (cdr cs) fn fx h 4) r))))
+
+;; Candidate predecessor sets of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches, then, for two
+;; latches only, each by decreasing natural-loop instruction count with every other predecessor of h (splitting more
+;; latches, as radix-4 FFT stages, nests short inner trips behind a dispatch per outer trip and measured slower).
+(def xa-air-opt-loop-sep-sets (ls fx (h i64))
+  (cons ls
+    (if (pairp (cdr (cdr ls))) nil (xa-air-opt-loop-sep-each (xa-air-opt-loop-by-size ls fx h nil) (get (vec-ref fx 3) h) nil))))
+
+;; Predecessor lists `ps` without each latch of `ls` in turn.
+(def xa-air-opt-loop-sep-each (ls ps acc)
+  (if (null ls)
+    (reverse acc)
+    (xa-air-opt-loop-sep-each (cdr ls) ps (cons (xa-air-opt-licm-outside-preds ps (put (map) (car ls) t) nil) acc))))
+
+;; Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
+(def xa-air-opt-loop-by-size (ls fx (h i64) acc)
+  (if (null ls)
+    (xa-air-opt-loop-ck-bids acc nil)
+    (let ((sz (xa-air-opt-loop-ninsts (map-keys (xa-air-opt-licm-body-wl (list (car ls)) (put (map) h t) (vec-ref fx 3)
+                                                 (vec-ref fx 7)))
+                (vec-ref fx 0) 0)))
+      (xa-air-opt-loop-by-size (cdr ls) fx h (xa-air-opt-loop-ins-desc (list (car ls) sz) acc nil)))))
+
+;; List `ps` of (latch size) with `x` inserted before the first entry of a smaller size.
+(def xa-air-opt-loop-ins-desc (x ps acc)
+  (if (or (null ps) (fx> (nth 1 x) (nth 1 (car ps))))
+    (xa-rev-prepend acc (cons x ps))
+    (xa-air-opt-loop-ins-desc x (cdr ps) (cons (car ps) acc))))
+
 ;; Tries `kind` on the headers `hdrs` (inner loops first): returns (fn done real-p), or nil when no header is left.
+;; BCE takes loops of up to 128 blocks and guards down the header's spine, and 'mbce only multi-latch loops (2 to 4
+;; latches, xa-air-opt-loop-sep-bce); strength reduction takes the mode-1 guards, unrolling only the mode-0 ones.
 (def xa-air-opt-loop-try (kind hdrs fn fx done)
   (if (null hdrs)
     nil
     (let* ((h (car hdrs))
-           (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h)))
-           (key (cat (str kind) (cat ":" hn)))
-           (lp (if (has done key) nil (xa-air-opt-loop-rec h fx)))
-           (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx))))
+           (key (cat (str kind) (cat ":" (xa-air-blk-name (vec-ref (vec-ref fx 0) h)))))
+           (bce (or (eq kind 'bce) (eq kind 'mbce)))
+           (ls (get (vec-ref fx 6) h))
+           (lp (if (has done key) nil (xa-air-opt-loop-rec-n h fx (if bce 128 24))))
+           (iv (if (null lp) nil (xa-air-opt-loop-iv-x lp fx (cond (bce 2) ((eq kind 'lsr) 1) (t 0))))))
       (cond
         ((has done key) (xa-air-opt-loop-try kind (cdr hdrs) fn fx done))
-        ((null iv) (xa-air-opt-loop-try kind (cdr hdrs) fn fx (put done key t)))
+        ((and (eq kind 'mbce) (null lp) (pairp (cdr ls)) (fx<= (xa-list-len ls) 4))
+         (if (fx= h 0)
+           (list (xa-air-opt-loop-canon-entry fn fx) done nil)
+           (xa-air-opt-loop-took kind (xa-air-opt-loop-sep-bce (xa-air-opt-loop-sep-sets ls fx h) fn fx h 1) hdrs fn fx done key)))
+        ((or (null iv) (eq kind 'mbce)) (xa-air-opt-loop-try kind (cdr hdrs) fn fx (put done key t)))
         ((eq (vec-ref lp 4) 'entry) (list (xa-air-opt-loop-canon-entry fn fx) done nil))
-        (t
-         (let ((r (xa-air-opt-loop-apply kind fn fx lp iv)))
-           (if (or (null r) (not (xa-air-opt-loop-fn-ok-p (car r))))
-             (xa-air-opt-loop-try kind (cdr hdrs) fn fx (put done key t))
-             (list (car r) (xa-air-opt-loop-mark kind (cdr r) (put done key t)) t))))))))
+        (t (xa-air-opt-loop-took kind (xa-air-opt-loop-apply kind fn fx lp iv) hdrs fn fx done key))))))
+
+;; Outcome of xa-air-opt-loop-try for the rewrite `r` (or nil) of loop `key`: (fn done t) when it keeps SSA dominance
+;; (xa-air-opt-loop-fn-ok-p), else the search goes on past the loop.
+(def xa-air-opt-loop-took (kind r hdrs fn fx done key)
+  (if (or (null r) (not (xa-air-opt-loop-fn-ok-p (car r))))
+    (xa-air-opt-loop-try kind (cdr hdrs) fn fx (put done key t))
+    (list (car r) (xa-air-opt-loop-mark kind (cdr r) (put done key t)) t)))
 
 ;; Runs `kind` until no loop is left, the budget is spent or the function has grown past 600 blocks: (fn done count).
 (def xa-air-opt-loop-phase (kind fn done (cnt i64) (left i64))
@@ -2129,15 +2423,19 @@
           (xa-air-opt-loop-phase kind (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1)))))))
 
 ;; Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
-;; wasm32, marked `no-loop-vec`), strength-reduction and unrolling phases: returns (fn count).
+;; wasm32, marked `no-loop-vec`), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
+;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
 (def xa-air-opt-loop-phases (fn)
   (let* ((f0 (xa-air-opt-loop-prop-facts fn))
          (p1 (xa-air-opt-loop-phase 'bce f0 (map) 0 6))
          (f1 (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
          (no-vec (xa-air-opt-licm-tag-p (xa-air-fn-attrs f1) "no-loop-vec"))
          (pv (if no-vec (list f1 (nth 1 p1) (nth 2 p1)) (xa-air-opt-loop-vec-phase f1 (nth 1 p1) (nth 2 p1) 4)))
-         (f2 (if (fx> (nth 2 pv) (nth 2 p1)) (xa-air-opt-l-fn-core (nth 0 pv)) (nth 0 pv)))
-         (p2 (xa-air-opt-loop-phase 'lsr f2 (nth 1 pv) (nth 2 pv) 6))
+         (vd (fx> (nth 2 pv) (nth 2 p1)))
+         (f2 (if vd (xa-air-opt-l-fn-core (nth 0 pv)) (nth 0 pv)))
+         (pm (if vd (list f2 (nth 1 pv) (nth 2 pv)) (xa-air-opt-loop-phase 'mbce f2 (nth 1 pv) (nth 2 pv) 6)))
+         (f3 (if (fx> (nth 2 pm) (nth 2 pv)) (xa-air-opt-l-fn-core (nth 0 pm)) (nth 0 pm)))
+         (p2 (xa-air-opt-loop-phase 'lsr f3 (nth 1 pm) (nth 2 pm) 6))
          (p3 (xa-air-opt-loop-phase 'unroll (nth 0 p2) (nth 1 p2) (nth 2 p2) 6)))
     (list (nth 0 p3) (nth 2 p3))))
 
@@ -2180,98 +2478,37 @@
   (cat
     "  (func lp_bce ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) -> (val)\n"
     "    (attrs (effects read trap div noreturn) loop-opt)\n"
-    "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix)))\n"
-    "      (jump (hdr i acc)))\n"
-    "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header)\n"
-    "      (= (x i64) (l.val.bits bi))\n"
-    "      (= (lim i64) (l.val.bits n))\n"
-    "      (= (c b1) (l.lt x lim))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (x8 i64) (l.add x (i 8)))\n"
-    "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n"
-    "      (= (ix i64) (l.sar x (i 3)))\n"
-    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (ok b1) (l.ult ix ln))\n"
-    "      (br ok rd oob))\n"
-    "    (block rd ()\n"
-    "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11)))\n"
-    "      (= (ws i64) (l.shl w (i 3)))\n"
-    "      (= (ab i64) (l.val.bits ba))\n"
-    "      (= (s i64) (l.add ab ws))\n"
-    "      (= (na val) (l.fix.word s) (attr tag0 t))\n"
-    "      (jump (hdr nx na)))\n"
-    "    (block oob () (attrs cold)\n"
-    "      (trap (sym bounds)))\n"
-    "    (block done ()\n"
-    "      (ret ba)))\n"
+    "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) (jump (hdr i acc)))\n"
+    "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header) (= (x i64) (l.val.bits bi))\n"
+    "      (= (lim i64) (l.val.bits n)) (= (c b1) (l.lt x lim)) (br c body done)) (block body ()\n"
+    "      (= (x8 i64) (l.add x (i 8))) (= (nx val) (l.fix.word x8) (attr tag0 t)) (= (ix i64) (l.sar x (i 3)))\n"
+    "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult ix ln)) (br ok rd oob)) (block rd ()\n"
+    "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11))) (= (ws i64) (l.shl w (i 3)))\n"
+    "      (= (ab i64) (l.val.bits ba)) (= (s i64) (l.add ab ws)) (= (na val) (l.fix.word s) (attr tag0 t))\n"
+    "      (jump (hdr nx na))) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret ba)))\n"
     "  (func lp_var ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64)) -> (i64)\n"
     "    (attrs (effects read trap div noreturn) loop-opt)\n"
-    "    (block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0) (i 0) v)))\n"
-    "    (block hdr ((i i64) (acc i64) (cv val ((kind i64-vec)))) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (ln i64) (l.load (type i64) cv (i 3)))\n"
-    "      (= (ok b1) (l.ult i ln))\n"
-    "      (br ok rd oob))\n"
-    "    (block rd ()\n"
-    "      (= (e i64) (l.loadx (type i64) cv i (i 8) (i 11)))\n"
-    "      (= (a2 i64) (l.add acc e))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a2 w)))\n"
-    "    (block oob () (attrs cold)\n"
-    "      (trap (sym bounds)))\n"
-    "    (block done ()\n"
-    "      (ret acc)))\n"
-    "  (func lp_exit ((v val ((kind i64-vec))) (n i64)) -> (i64)\n"
-    "    (attrs (effects read trap div noreturn) loop-opt)\n"
-    "    (block entry ((v val ((kind i64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (ok b1) (l.ult i ln))\n"
-    "      (br ok rd oob))\n"
-    "    (block rd ()\n"
-    "      (= (e i64) (l.loadx (type i64) v i (i 8) (i 11)))\n"
-    "      (= (a2 i64) (l.add acc e))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a2)))\n"
-    "    (block oob () (attrs cold)\n"
-    "      (trap (sym bounds)))\n"
-    "    (block done ()\n"
-    "      (= (r i64) (l.add acc i))\n"
-    "      (jump (lc0 r)))\n"
+    "    (block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64)) (jump (hdr (i 0) (i 0) v)))\n"
+    "    (block hdr ((i i64) (acc i64) (cv val ((kind i64-vec)))) (attrs loop-header) (= (c b1) (l.lt i n))\n"
+    "      (br c body done)) (block body () (= (ln i64) (l.load (type i64) cv (i 3))) (= (ok b1) (l.ult i ln))\n"
+    "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) cv i (i 8) (i 11)))\n"
+    "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2 w))) (block oob () (attrs cold)\n"
+    "      (trap (sym bounds))) (block done () (ret acc)))\n"
+    "  (func lp_exit ((v val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n"
+    "    (block entry ((v val ((kind i64-vec))) (n i64)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n"
+    "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult i ln)) (br ok rd oob)) (block rd ()\n"
+    "      (= (e i64) (l.loadx (type i64) v i (i 8) (i 11))) (= (a2 i64) (l.add acc e))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold) (trap (sym bounds)))\n"
+    "    (block done () (= (r i64) (l.add acc i)) (jump (lc0 r)))\n"
     (xa-air-opt-loop-st-chain 0 44 "")
-    "    (block fin ((r2 i64))\n"
-    "      (ret r2)))\n"
-    "  (func lp_pass ((v val ((kind i64-vec))) (n i64)) -> (i64)\n"
-    "    (attrs (effects read trap div noreturn) loop-opt)\n"
-    "    (block entry ((v val ((kind i64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (ok b1) (l.ult i ln))\n"
-    "      (br ok rd oob))\n"
-    "    (block rd ()\n"
-    "      (= (e i64) (l.loadx (type i64) v i (i 8) (i 11)))\n"
-    "      (= (z b1) (l.eq e (i 0)))\n"
-    "      (br z pass cont))\n"
-    "    (block pass ()\n"
-    "      (jump done))\n"
-    "    (block cont ()\n"
-    "      (= (a2 i64) (l.add acc e))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a2)))\n"
-    "    (block oob () (attrs cold)\n"
-    "      (trap (sym bounds)))\n"
+    "    (block fin ((r2 i64)) (ret r2))) (func lp_pass ((v val ((kind i64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n"
+    "      (br c body done)) (block body () (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult i ln))\n"
+    "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v i (i 8) (i 11))) (= (z b1) (l.eq e (i 0)))\n"
+    "      (br z pass cont)) (block pass () (jump done)) (block cont () (= (a2 i64) (l.add acc e))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold) (trap (sym bounds)))\n"
     "    (block done ()\n"
     "      (ret acc)))\n"))
 
@@ -2289,161 +2526,72 @@
 ;; beside a store (kept), a tiny pure loop (unrolled 4x), and a zero-step loop (untouched).
 (def xa-air-opt-loop-st-sr-src ()
   (cat
-    "  (func lp_lsr ((p ptr) (n i64)) -> (i64)\n"
-    "    (attrs (effects read write trap div noreturn) loop-opt)\n"
-    "    (block entry ((p ptr) (n i64))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (tm i64) (l.mul i (i 24)))\n"
-    "      (= (a2 i64) (l.add acc tm))\n"
-    "      (l.store (type i64) p (i 0) a2)\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a2)))\n"
-    "    (block done ()\n"
-    "      (ret acc)))\n"
-    "  (func lp_sqr ((p ptr) (n i64)) -> (i64)\n"
-    "    (attrs (effects read write trap div noreturn) loop-opt)\n"
-    "    (block entry ((p ptr) (n i64))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (tm i64) (l.mul i i))\n"
-    "      (= (a2 i64) (l.add acc tm))\n"
-    "      (l.store (type i64) p (i 0) a2)\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a2)))\n"
-    "    (block done ()\n"
-    "      (ret acc)))\n"
-    "  (func lp_unroll ((n i64)) -> (i64)\n"
-    "    (attrs (effects div) loop-opt)\n"
-    "    (block entry ((n i64))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (sq i64) (l.mul i i))\n"
-    "      (= (a2 i64) (l.add acc sq))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a2)))\n"
-    "    (block done ()\n"
-    "      (ret acc)))\n"
-    "  (func lp_step0 ((n i64)) -> (i64)\n"
-    "    (attrs (effects div) loop-opt)\n"
-    "    (block entry ((n i64))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (sq i64) (l.mul i i))\n"
-    "      (= (a2 i64) (l.add acc sq))\n"
-    "      (= (i2 i64) (l.add i (i 0)))\n"
-    "      (jump (hdr i2 a2)))\n"
-    "    (block done ()\n"
+    "  (func lp_lsr ((p ptr) (n i64)) -> (i64) (attrs (effects read write trap div noreturn) loop-opt)\n"
+    "    (block entry ((p ptr) (n i64)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n"
+    "      (= (tm i64) (l.mul i (i 24))) (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2)\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n"
+    "  (func lp_sqr ((p ptr) (n i64)) -> (i64) (attrs (effects read write trap div noreturn) loop-opt)\n"
+    "    (block entry ((p ptr) (n i64)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n"
+    "      (= (tm i64) (l.mul i i)) (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2)\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n"
+    "  (func lp_unroll ((n i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((n i64))\n"
+    "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n"
+    "      (br c body done)) (block body () (= (sq i64) (l.mul i i)) (= (a2 i64) (l.add acc sq))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block done () (ret acc)))\n"
+    "  (func lp_step0 ((n i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((n i64))\n"
+    "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n"
+    "      (br c body done)) (block body () (= (sq i64) (l.mul i i)) (= (a2 i64) (l.add acc sq))\n"
+    "      (= (i2 i64) (l.add i (i 0))) (jump (hdr i2 a2))) (block done ()\n"
     "      (ret acc)))\n"))
 
 ;; Writable-versioning fixtures (inverted `l.ge` guards): an f64 fill through an inline setter site on a
 ;; loop-carried vector (versioned, its sandbox, ownership and bounds checks forced in the fast clone), the same fill
-;; with an allocation in the body (bounds versioned, ownership checks kept), and an i64 IV read loop with `j + 2`
-;; and `m - i` indices (both checks versioned).
+;; with an allocation in the body (bounds versioned, ownership checks kept), the fill over constant bounds 0..100 with
+;; a loop-invariant `l.fadd` (the short-trip test folds, so LICM hoists the invariant into the dispatch's second block,
+;; which ACR revocation must keep), and an i64 IV read loop with `j + 2` and `m - i` indices (both checks versioned).
 (def xa-air-opt-loop-st-wf-src ()
   (cat
-    "  (func lp_wf ((v val ((kind f64-vec))) (i val (fix)) (n val (fix))) -> (val)\n"
-    "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
-    "    (block entry ((v val ((kind f64-vec))) (i val (fix)) (n val (fix)))\n"
-    "      (jump (hdr v i)))\n"
-    "    (block hdr ((out val ((kind f64-vec))) (bi val (fix))) (attrs loop-header)\n"
-    "      (= (x i64) (l.val.bits bi))\n"
-    "      (= (lim i64) (l.val.bits n))\n"
-    "      (= (c b1) (l.ge x lim))\n"
-    "      (br c done body))\n"
-    "    (block body ()\n"
-    "      (= (ix i64) (l.sar x (i 3)))\n"
-    "      (= (fv f64) (l.cvt.f64.i64 ix))\n"
-    "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n"
-    "      (= (sok b1) (l.ne sb (i 2)))\n"
-    "      (br sok probe slow))\n"
-    "    (block probe ()\n"
-    "      (= (vw i64) (l.val.bits out))\n"
-    "      (= (ob i64) (l.sub vw (i 5)))\n"
-    "      (= (own i64) (call.rt (sym rt_w1d_vec_writable) ob))\n"
-    "      (= (wok b1) (l.ne own (i 0)))\n"
-    "      (br wok bnd slow))\n"
-    "    (block bnd ()\n"
-    "      (= (ln i64) (l.load (type i64) out (i 3)))\n"
-    "      (= (inb b1) (l.ult ix ln))\n"
-    "      (br inb st slow))\n"
-    "    (block st ()\n"
-    "      (l.storex (type f64) out ix (i 8) (i 11) fv)\n"
-    "      (jump (join out)))\n"
-    "    (block slow () (attrs cold)\n"
-    "      (= (bx ptr) (l.alloc (i 16) (i 4312)))\n"
-    "      (l.store (type f64) bx (i 8) fv)\n"
-    "      (= (bv val) (l.tag bx (i 5)))\n"
-    "      (= (r val) (call.rt (sym rt_fbip_f64_vec_set) out bi bv))\n"
-    "      (jump (join r)))\n"
-    "    (block join ((o2 val))\n"
-    "      (= (x8 i64) (l.add x (i 8)))\n"
-    "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n"
-    "      (jump (hdr o2 nx)))\n"
-    "    (block done ()\n"
-    "      (ret out)))\n"
-    (xa-air-opt-loop-st-wfa-src)
-    (xa-air-opt-loop-st-wfc-src)
+    (xa-air-opt-loop-st-fill "lp_wf" "(v val ((kind f64-vec))) (i val (fix)) (n val (fix))" "(jump (hdr v i))"
+      "(= (lim i64) (l.val.bits n))" "lim" "(= (fv f64) (l.cvt.f64.i64 ix))" "")
+    (xa-air-opt-loop-st-fill "lp_wfa" "(v val ((kind f64-vec))) (i val (fix)) (n val (fix))" "(jump (hdr v i))"
+      "(= (lim i64) (l.val.bits n))" "lim" "(= (fv f64) (l.cvt.f64.i64 ix))"
+      "(= (junk ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) junk (i 8) fv) (= (jv val) (l.tag junk (i 5)))")
+    (xa-air-opt-loop-st-fill "lp_const" "(v val ((kind f64-vec))) (scale f64)"
+      "(= (z val) (l.fix.word (i 0)) (attr tag0 t)) (jump (hdr v z))" "" "(i 100)"
+      "(= (fv0 f64) (l.cvt.f64.i64 ix)) (= (fv1 f64) (l.fadd scale (f 1.25))) (= (fv f64) (l.fmul fv0 fv1))" "")
     (xa-air-opt-loop-st-scaled-src)
+    (xa-air-opt-loop-st-r4-src)
     "  (func lp_off ((v val ((kind i64-vec))) (m i64) (n i64)) -> (i64)\n"
-    "    (attrs (effects read trap div noreturn) loop-opt)\n"
-    "    (block entry ((v val ((kind i64-vec))) (m i64) (n i64))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.ge i n))\n"
-    "      (br c done body))\n"
-    "    (block body ()\n"
-    "      (= (j i64) (l.add i (i 2)))\n"
-    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (ok b1) (l.ult j ln))\n"
-    "      (br ok rd oob))\n"
-    "    (block rd ()\n"
-    "      (= (e i64) (l.loadx (type i64) v j (i 8) (i 11)))\n"
-    "      (= (k i64) (l.sub m i))\n"
-    "      (= (ok2 b1) (l.ult k ln))\n"
-    "      (br ok2 rd2 oob))\n"
-    "    (block rd2 ()\n"
-    "      (= (e2 i64) (l.loadx (type i64) v k (i 8) (i 11)))\n"
-    "      (= (a2 i64) (l.add acc e))\n"
-    "      (= (a3 i64) (l.add a2 e2))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a3)))\n"
-    "    (block oob () (attrs cold)\n"
-    "      (trap (sym bounds)))\n"
-    "    (block done ()\n"
+    "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (m i64) (n i64))\n"
+    "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n))\n"
+    "      (br c done body)) (block body () (= (j i64) (l.add i (i 2))) (= (ln i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (ok b1) (l.ult j ln)) (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v j (i 8) (i 11)))\n"
+    "      (= (k i64) (l.sub m i)) (= (ok2 b1) (l.ult k ln)) (br ok2 rd2 oob)) (block rd2 ()\n"
+    "      (= (e2 i64) (l.loadx (type i64) v k (i 8) (i 11))) (= (a2 i64) (l.add acc e)) (= (a3 i64) (l.add a2 e2))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a3))) (block oob () (attrs cold) (trap (sym bounds)))\n"
+    "    (block done () (ret acc))) (func lp_big ((p ptr) (n i64)) -> (i64)\n"
+    "    (attrs (effects read write trap div noreturn) loop-opt) (block entry ((p ptr) (n i64))\n"
+    "      (jump (hdr (i 0) (i 0)))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n))\n"
+    "      (br c body done)) (block body () (= (tm i64) (l.mul i (i -8116567392432202711)))\n"
+    "      (= (a2 i64) (l.add acc tm)) (l.store (type i64) p (i 0) a2) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 a2))) (block done ()\n"
     "      (ret acc)))\n"))
 
-;; The `lp_wf` fill over constant bounds 0..100 with a loop-invariant `l.fadd`: the dispatch's short-trip test folds,
-;; so its second block is the original loop's only way in and LICM hoists the invariant there, which ACR revocation
-;; (xa-air-opt-loop-unforce-fn) must keep.
-(def xa-air-opt-loop-st-wfc-src ()
+;; f64 fill fixture `name` (xa-air-opt-loop-st-wf-src) through an inline setter site: parameters `ps`, entry text
+;; `ent`, header limit operand `lim` defined by `ld`, value text `fv` defining `fv`, and extra in-place block text `st`.
+(def xa-air-opt-loop-st-fill (name ps ent ld lim fv st)
   (cat
-    "  (func lp_const ((v val ((kind f64-vec))) (scale f64)) -> (val)\n"
+    "  (func " name " (" ps ") -> (val)\n"
     "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
-    "    (block entry ((v val ((kind f64-vec))) (scale f64))\n"
-    "      (= (z val) (l.fix.word (i 0)) (attr tag0 t))\n"
-    "      (jump (hdr v z)))\n"
+    "    (block entry (" ps ")\n      " ent ")\n"
     "    (block hdr ((out val ((kind f64-vec))) (bi val (fix))) (attrs loop-header)\n"
-    "      (= (x i64) (l.val.bits bi))\n"
-    "      (= (c b1) (l.ge x (i 100)))\n"
+    "      (= (x i64) (l.val.bits bi)) " ld "\n"
+    "      (= (c b1) (l.ge x " lim "))\n"
     "      (br c done body))\n"
     "    (block body ()\n"
-    "      (= (ix i64) (l.sar x (i 3)))\n"
-    "      (= (fv0 f64) (l.cvt.f64.i64 ix))\n"
-    "      (= (fv1 f64) (l.fadd scale (f 1.25)))\n"
-    "      (= (fv f64) (l.fmul fv0 fv1))\n"
+    "      (= (ix i64) (l.sar x (i 3))) " fv "\n"
     "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n"
     "      (= (sok b1) (l.ne sb (i 2)))\n"
     "      (br sok probe slow))\n"
@@ -2457,7 +2605,7 @@
     "      (= (ln i64) (l.load (type i64) out (i 3)))\n"
     "      (= (inb b1) (l.ult ix ln))\n"
     "      (br inb st slow))\n"
-    "    (block st ()\n"
+    "    (block st ()\n      " st "\n"
     "      (l.storex (type f64) out ix (i 8) (i 11) fv)\n"
     "      (jump (join out)))\n"
     "    (block slow () (attrs cold)\n"
@@ -2477,93 +2625,74 @@
 (def xa-air-opt-loop-st-scaled-src ()
   (cat
     "  (func lp_scaled ((v val ((kind f64-vec))) (n val (fix))) -> (f64)\n"
-    "    (attrs (effects read trap div noreturn) loop-opt)\n"
-    "    (block entry ((v val ((kind f64-vec))) (n val (fix)))\n"
-    "      (= (z val) (l.fix.word (i 0)) (attr tag0 t))\n"
-    "      (jump (hdr z (f 0.0))))\n"
-    "    (block hdr ((bi val (fix)) (acc f64)) (attrs loop-header)\n"
-    "      (= (x i64) (l.val.bits bi))\n"
-    "      (= (lim i64) (l.val.bits n))\n"
-    "      (= (c b1) (l.ge x lim))\n"
-    "      (br c done body))\n"
-    "    (block body ()\n"
-    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (ln8 i64) (l.shl ln (i 3)))\n"
-    "      (= (ok b1) (l.ult x ln8))\n"
-    "      (br ok rd oob))\n"
-    "    (block rd ()\n"
-    "      (= (e f64) (l.loadx (type f64) v x (i 1) (i 11)))\n"
-    "      (= (a2 f64) (l.fadd acc e))\n"
-    "      (= (x8 i64) (l.add x (i 8)))\n"
-    "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n"
-    "      (jump (hdr nx a2)))\n"
-    "    (block oob () (attrs cold)\n"
-    "      (trap (sym bounds)))\n"
-    "    (block done ()\n"
+    "    (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind f64-vec))) (n val (fix)))\n"
+    "      (= (z val) (l.fix.word (i 0)) (attr tag0 t)) (jump (hdr z (f 0.0))))\n"
+    "    (block hdr ((bi val (fix)) (acc f64)) (attrs loop-header) (= (x i64) (l.val.bits bi))\n"
+    "      (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done body)) (block body ()\n"
+    "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ln8 i64) (l.shl ln (i 3))) (= (ok b1) (l.ult x ln8))\n"
+    "      (br ok rd oob)) (block rd () (= (e f64) (l.loadx (type f64) v x (i 1) (i 11)))\n"
+    "      (= (a2 f64) (l.fadd acc e)) (= (x8 i64) (l.add x (i 8))) (= (nx val) (l.fix.word x8) (attr tag0 t))\n"
+    "      (jump (hdr nx a2))) (block oob () (attrs cold) (trap (sym bounds))) (block done ()\n"
     "      (ret acc)))\n"))
 
-;; The `lp_wf` fill with a fresh allocation in its in-place block (a GC safepoint on the loop cycle), and a loop
-;; multiplying by a 64-bit (BigInt) immediate, which strength reduction must leave alone without failing.
-(def xa-air-opt-loop-st-wfa-src ()
+;; Guard-form fixtures: a two-latch radix-4-style loop (separated inner loop, IV guard below an invariant spine exit,
+;; nested invariant offsets `b + j + q`, invariant stride `3 * j * s`), an `l.eq` guard with an invariant index, and an
+;; inclusive offset guard `i + 2 <= n` over two coalesced reads: all versioned.
+(def xa-air-opt-loop-st-r4-src ()
   (cat
-    "  (func lp_wfa ((v val ((kind f64-vec))) (i val (fix)) (n val (fix))) -> (val)\n"
-    "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
-    "    (block entry ((v val ((kind f64-vec))) (i val (fix)) (n val (fix)))\n"
-    "      (jump (hdr v i)))\n"
-    "    (block hdr ((out val ((kind f64-vec))) (bi val (fix))) (attrs loop-header)\n"
-    "      (= (x i64) (l.val.bits bi))\n"
-    "      (= (lim i64) (l.val.bits n))\n"
-    "      (= (c b1) (l.ge x lim))\n"
-    "      (br c done body))\n"
-    "    (block body ()\n"
-    "      (= (ix i64) (l.sar x (i 3)))\n"
-    "      (= (fv f64) (l.cvt.f64.i64 ix))\n"
-    "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n"
-    "      (= (sok b1) (l.ne sb (i 2)))\n"
-    "      (br sok probe slow))\n"
-    "    (block probe ()\n"
-    "      (= (vw i64) (l.val.bits out))\n"
-    "      (= (ob i64) (l.sub vw (i 5)))\n"
-    "      (= (own i64) (call.rt (sym rt_w1d_vec_writable) ob))\n"
-    "      (= (wok b1) (l.ne own (i 0)))\n"
-    "      (br wok bnd slow))\n"
-    "    (block bnd ()\n"
-    "      (= (ln i64) (l.load (type i64) out (i 3)))\n"
-    "      (= (inb b1) (l.ult ix ln))\n"
-    "      (br inb st slow))\n"
-    "    (block st ()\n"
-    "      (= (junk ptr) (l.alloc (i 16) (i 4312)))\n"
-    "      (l.store (type f64) junk (i 8) fv)\n"
-    "      (= (jv val) (l.tag junk (i 5)))\n"
-    "      (l.storex (type f64) out ix (i 8) (i 11) fv)\n"
-    "      (jump (join out)))\n"
-    "    (block slow () (attrs cold)\n"
-    "      (= (bx ptr) (l.alloc (i 16) (i 4312)))\n"
-    "      (l.store (type f64) bx (i 8) fv)\n"
-    "      (= (bv val) (l.tag bx (i 5)))\n"
-    "      (= (r val) (call.rt (sym rt_fbip_f64_vec_set) out bi bv))\n"
-    "      (jump (join r)))\n"
-    "    (block join ((o2 val))\n"
-    "      (= (x8 i64) (l.add x (i 8)))\n"
-    "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n"
-    "      (jump (hdr o2 nx)))\n"
-    "    (block done ()\n"
-    "      (ret out)))\n"
-    "  (func lp_big ((p ptr) (n i64)) -> (i64)\n"
-    "    (attrs (effects read write trap div noreturn) loop-opt)\n"
-    "    (block entry ((p ptr) (n i64))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (tm i64) (l.mul i (i -8116567392432202711)))\n"
-    "      (= (a2 i64) (l.add acc tm))\n"
-    "      (l.store (type i64) p (i 0) a2)\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a2)))\n"
-    "    (block done ()\n"
-    "      (ret acc)))\n"))
+    "  (func lp_r4 ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64) (q i64) (s i64)) -> (i64)\n"
+    "    (attrs (effects read trap div noreturn) loop-opt)\n"
+    "    (block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (n i64) (q i64) (s i64))\n"
+    "      (jump (hdr (i 0) (i 0) (i 0))))\n"
+    "    (block hdr ((b i64) (j i64) (acc i64)) (attrs loop-header) (= (c0 b1) (l.ge b n)) (br c0 done sp))\n"
+    "    (block sp () (= (c1 b1) (l.lt j q)) (br c1 body nxt))\n"
+    "    (block body () (= (i0 i64) (l.add b j)) (= (i1 i64) (l.add i0 q)) (= (i2 i64) (l.add i1 q))\n"
+    "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok0 b1) (l.ult i0 ln)) (br ok0 r0 oob))\n"
+    "    (block r0 () (= (e0 i64) (l.loadx (type i64) v i0 (i 8) (i 11))) (= (ok1 b1) (l.ult i1 ln)) (br ok1 r1 oob))\n"
+    "    (block r1 () (= (e1 i64) (l.loadx (type i64) v i1 (i 8) (i 11))) (= (ok2 b1) (l.ult i2 ln)) (br ok2 r2 oob))\n"
+    "    (block r2 () (= (e2 i64) (l.loadx (type i64) v i2 (i 8) (i 11))) (= (k i64) (l.mul j s))\n"
+    "      (= (k3 i64) (l.mul k (i 3))) (= (lw i64) (l.load (type i64) w (i 3))) (= (ok3 b1) (l.ult k3 lw)) (br ok3 r3 oob))\n"
+    "    (block r3 () (= (e3 i64) (l.loadx (type i64) w k3 (i 8) (i 11))) (= (a1 i64) (l.add acc e0))\n"
+    "      (= (a2 i64) (l.add a1 e1)) (= (a3 i64) (l.add a2 e2)) (= (a4 i64) (l.add a3 e3)) (= (j2 i64) (l.add j (i 1)))\n"
+    "      (jump (hdr b j2 a4)))\n"
+    "    (block nxt () (= (b2 i64) (l.add b q)) (jump (hdr b2 (i 0) acc)))\n"
+    "    (block oob () (attrs cold) (trap (sym bounds)))\n"
+    "    (block done () (ret acc)))\n"
+    (xa-air-opt-loop-st-g2 "lp_eq" "(= (c b1) (l.eq i n)) (br c done body)" "m" "(= (i2 i64) (l.add i (i 1)))" "(i 0)")
+    (xa-air-opt-loop-st-g2 "lp_inc" "(= (i2 i64) (l.add i (i 2))) (= (c b1) (l.le i2 n)) (br c body done)" "i" "" "(i 0)")
+    (xa-air-opt-loop-st-g2 "lp_lmax" "(= (c b1) (l.le i (i 1152921504606846975))) (br c body done)" "i"
+      "(= (i2 i64) (l.add i (i 1)))" "m")
+    (xa-air-opt-loop-st-g2 "lp_lmin" "(= (i2 i64) (l.add i (i 1))) (= (c b1) (l.le i2 (i -1152921504606846976))) (br c body done)"
+      "i" "" "m")
+    "  (func lp_tagent ((a val) (v val ((kind i64-vec))) (base i64) (n i64)) -> (i64)\n"
+    "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+    "    (block entry ((a val) (v val ((kind i64-vec))) (base i64) (n i64)) (attrs loop-header)\n"
+    "      (= (ab i64) (l.val.bits a)) (= (at i64) (l.and ab (i 7))) (= (isfix b1) (l.eq at (i 0)))\n"
+    "      (br isfix (entry a v base n) (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done))\n"
+    "    (block body () (= (bits i64) (l.val.bits a)) (= (off i64) (l.sub bits base)) (= (idx i64) (l.add i off))\n"
+    "      (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult idx ln)) (br ok rd oob))\n"
+    "    (block rd () (= (e i64) (l.loadx (type i64) v idx (i 8) (i 11))) (= (junk ptr) (l.alloc (i 16) (i 4312)))\n"
+    "      (l.store (type i64) junk (i 8) e) (= (jv val) (l.tag junk (i 5)))\n"
+    "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n"
+    "    (block oob () (attrs cold) (trap (sym bounds)))\n"
+    "    (block done () (ret acc)))\n"))
+
+;; i64 read loop `name` of xa-air-opt-loop-st-r4-src from IV value `i0`: header text `hd`, reads at `ia` and `ia + 1`,
+;; and the latch passing `i2` (defined by `nx` unless the header defines it).
+(def xa-air-opt-loop-st-g2 (name hd ia nx i0)
+  (cat
+    "  (func " name " ((v val ((kind i64-vec))) (m i64) (n i64)) -> (i64)\n"
+    "    (attrs (effects read trap div noreturn) loop-opt)\n"
+    "    (block entry ((v val ((kind i64-vec))) (m i64) (n i64)) (jump (hdr " i0 " (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) " hd ")\n"
+    "    (block body () (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult " ia " ln)) (br ok rd oob))\n"
+    "    (block rd () (= (e i64) (l.loadx (type i64) v " ia " (i 8) (i 11))) (= (j i64) (l.add " ia " (i 1)))\n"
+    "      (= (ok2 b1) (l.ult j ln)) (br ok2 rd2 oob))\n"
+    "    (block rd2 () (= (e2 i64) (l.loadx (type i64) v j (i 8) (i 11))) (= (a2 i64) (l.add acc e))\n"
+    "      (= (a3 i64) (l.add a2 e2)) " nx " (jump (hdr i2 a3)))\n"
+    "    (block oob () (attrs cold) (trap (sym bounds)))\n"
+    "    (block done () (ret acc)))\n"))
 
 ;; Number of instructions with opcode `op` in insts[i..n).
 (def xa-air-opt-loop-st-nop-insts (insts (i i64) (n i64) op (acc i64))
@@ -2599,70 +2728,29 @@
     "  (func lp_nested ((v val ((kind i64-vec))) (rows i64) (cols i64)) -> (i64)\n"
     "    (attrs (effects read trap div noreturn) loop-opt)\n"
     "    (block entry ((v val ((kind i64-vec))) (rows i64) (cols i64))\n"
-    "      (= (ln0 i64) (l.load (type i64) v (i 3)) (facts (len-of v)))\n"
-    "      (jump (ohdr (i 0) (i 0) v ln0)))\n"
-    "    (block ohdr ((r i64) (acc i64) (ov val) (oln i64)) (attrs loop-header)\n"
-    "      (= (oc b1) (l.lt r rows))\n"
-    "      (br oc op_in odone))\n"
-    "    (block op_in ()\n"
-    "      (= (base i64) (l.mul r cols))\n"
-    "      (jump (ihdr (i 0) acc ov oln)))\n"
-    "    (block ihdr ((c i64) (iacc i64) (iv val) (iln i64)) (attrs loop-header)\n"
-    "      (= (ic b1) (l.lt c cols))\n"
-    "      (br ic ibody idon))\n"
-    "    (block ibody ()\n"
-    "      (= (idx i64) (l.add base c))\n"
-    "      (= (ok b1) (l.ult idx iln))\n"
-    "      (br ok ird ioob))\n"
-    "    (block ird ()\n"
-    "      (= (e i64) (l.loadx (type i64) iv idx (i 8) (i 11)))\n"
-    "      (= (ia2 i64) (l.add iacc e))\n"
-    "      (= (c2 i64) (l.add c (i 1)))\n"
-    "      (jump (ihdr c2 ia2 iv iln)))\n"
-    "    (block ioob () (attrs cold)\n"
-    "      (trap (sym bounds)))\n"
-    "    (block idon ()\n"
-    "      (= (r2 i64) (l.add r (i 1)))\n"
-    "      (jump (ohdr r2 iacc ov oln)))\n"
-    "    (block odone ()\n"
-    "      (ret acc)))\n"
-    "  (func lp_rev ((v val ((kind i64-vec))) (n i64)) -> (i64)\n"
-    "    (attrs (effects read trap div noreturn) loop-opt)\n"
-    "    (block entry ((v val ((kind i64-vec))) (n i64))\n"
-    "      (= (nm1 i64) (l.sub n (i 1)))\n"
-    "      (jump (hdr (i 0) (i 0))))\n"
-    "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (ri i64) (l.sub nm1 i))\n"
-    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (ok b1) (l.ult ri ln))\n"
-    "      (br ok rd oob))\n"
-    "    (block rd ()\n"
-    "      (= (e i64) (l.loadx (type i64) v ri (i 8) (i 11)))\n"
-    "      (= (a2 i64) (l.add acc e))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 a2)))\n"
-    "    (block oob () (attrs cold)\n"
-    "      (trap (sym bounds)))\n"
-    "    (block done ()\n"
-    "      (ret acc)))\n"
+    "      (= (ln0 i64) (l.load (type i64) v (i 3)) (facts (len-of v))) (jump (ohdr (i 0) (i 0) v ln0)))\n"
+    "    (block ohdr ((r i64) (acc i64) (ov val) (oln i64)) (attrs loop-header) (= (oc b1) (l.lt r rows))\n"
+    "      (br oc op_in odone)) (block op_in () (= (base i64) (l.mul r cols)) (jump (ihdr (i 0) acc ov oln)))\n"
+    "    (block ihdr ((c i64) (iacc i64) (iv val) (iln i64)) (attrs loop-header) (= (ic b1) (l.lt c cols))\n"
+    "      (br ic ibody idon)) (block ibody () (= (idx i64) (l.add base c)) (= (ok b1) (l.ult idx iln))\n"
+    "      (br ok ird ioob)) (block ird () (= (e i64) (l.loadx (type i64) iv idx (i 8) (i 11)))\n"
+    "      (= (ia2 i64) (l.add iacc e)) (= (c2 i64) (l.add c (i 1))) (jump (ihdr c2 ia2 iv iln)))\n"
+    "    (block ioob () (attrs cold) (trap (sym bounds))) (block idon () (= (r2 i64) (l.add r (i 1)))\n"
+    "      (jump (ohdr r2 iacc ov oln))) (block odone () (ret acc)))\n"
+    "  (func lp_rev ((v val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n"
+    "    (block entry ((v val ((kind i64-vec))) (n i64)) (= (nm1 i64) (l.sub n (i 1))) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body ()\n"
+    "      (= (ri i64) (l.sub nm1 i)) (= (ln i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult ri ln))\n"
+    "      (br ok rd oob)) (block rd () (= (e i64) (l.loadx (type i64) v ri (i 8) (i 11)))\n"
+    "      (= (a2 i64) (l.add acc e)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2))) (block oob () (attrs cold)\n"
+    "      (trap (sym bounds))) (block done () (ret acc)))\n"
     "  (func lp_fsub ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n"
     "    (attrs (effects read write trap div noreturn) loop-opt)\n"
     "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0))))\n"
-    "    (block hdr ((i i64)) (attrs loop-header)\n"
-    "      (= (c b1) (l.lt i n))\n"
-    "      (br c body done))\n"
-    "    (block body ()\n"
-    "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n"
-    "      (= (xb f64) (l.loadx (type f64) b i (i 8) (i 11)))\n"
-    "      (= (df f64) (l.fsub xa xb))\n"
-    "      (l.storex (type f64) d i (i 8) (i 11) df)\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2)))\n"
-    "    (block done ()\n"
+    "      (jump (hdr (i 0)))) (block hdr ((i i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done))\n"
+    "    (block body () (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n"
+    "      (= (xb f64) (l.loadx (type f64) b i (i 8) (i 11))) (= (df f64) (l.fsub xa xb))\n"
+    "      (l.storex (type f64) d i (i 8) (i 11) df) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2))) (block done ()\n"
     "      (ret d)))\n"))
 
 ;; Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
@@ -2767,6 +2855,15 @@
         (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_off" "l.ult") 2) "loop-bce-offset-forms")
         (xa-air-opt-licm-st-check (fx>= (xa-air-opt-loop-st-n m "lp_off" 'loop-header) 2) "loop-bce-offset-versioned")
         (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_big" "l.mul") 1) "loop-lsr-bigint-imm-kept")
+        (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_r4" "l.ult") 4) (fx= (xa-air-opt-loop-st-n m "lp_r4" 'loop-header) 2))
+          "loop-bce-r4-split-spine")
+        (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_eq" "l.ult") 2) (fx= (xa-air-opt-loop-st-n m "lp_eq" 'loop-header) 2))
+          "loop-bce-eq-guard")
+        (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_inc" "l.ult") 2) (fx= (xa-air-opt-loop-st-n m "lp_inc" 'loop-header) 2))
+          "loop-bce-incl-offset-guard")
+        (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_lmax" 'loop-header) 1) "loop-bce-limit-max-no-wrap")
+        (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_lmin" 'loop-header) 1) "loop-bce-limit-min-no-wrap")
+        (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_tagent" 'loop-header) 2) "loop-entry-tag-test-not-proof")
         (xa-air-opt-licm-st-check (and (not (null um)) (fx= (xa-air-opt-loop-st-n um "lp_wf" 'lv-wfh) 0)
                                        (fx= (xa-air-opt-loop-st-n um "lp_wf" "call.rt") 2)
                                        (not (null (car (xa-air-verify-mod-opts um t)))))
