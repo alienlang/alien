@@ -1804,7 +1804,7 @@
                          "bench/dsp/run.aln" "bench/dsp/alien_arm.aln"
                          "bench/prob/alien_arm.aln" "bench/prob/run.aln"
                          "bench/bayes_nuts/alien_arm.aln" "bench/bayes_nuts/run.aln"
-                         "bench/spice/alien_arm.aln" "bench/spice/run.aln"
+                         "bench/spice/alien_arm.aln" "bench/spice/run.aln" "bench/hydro_pipe/alien_arm.aln" "bench/hydro_pipe/run.aln"
                          "bench/quant/alien_arm.aln" "bench/quant/run.aln"
                          "bench/html5/alien_arm.aln" "bench/html5/run.aln"
                          "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
@@ -1827,7 +1827,6 @@
                          "bench/quantum/alien_arm.aln" "bench/quantum/run.aln"
                          "bench/netflow/alien_arm.aln" "bench/netflow/run.aln"
                          "bench/textidx/alien_arm.aln" "bench/textidx/run.aln"))
-
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
   (list "tests/exp_echem_battery_test.aln" "tests/exp_echem_battery_edge_test.aln" "tests/exp_echem_battery_review_test.aln" "tests/exp_power_grid_test.aln" "tests/exp_power_grid_edge_test.aln" "tests/exp_power_grid_review_test.aln" "tests/exp_astro_ephem_test.aln" "tests/exp_astro_ephem_edge_test.aln" "tests/exp_rf_network_test.aln" "tests/exp_rf_network_edge_test.aln" "tests/exp_rf_network_review_test.aln" "tests/exp_sph_xpbd_test.aln" "tests/exp_sph_xpbd_edge_test.aln" "tests/exp_color_cie_test.aln" "tests/exp_color_cie_edge_test.aln" "tests/exp_mvg_sfm_test.aln" "tests/exp_mvg_sfm_edge_test.aln" "tests/exp_sharm_optics_test.aln" "tests/exp_sharm_optics_edge_test.aln" "tests/exp_mplan_ompl_test.aln" "tests/exp_mplan_ompl_edge_test.aln" "tests/exp_poly2d_bool_test.aln" "tests/exp_poly2d_bool_edge_test.aln" "tests/exp_poly2d_offset_regress_test.aln" "tests/exp_gopt_cmaes_test.aln" "tests/exp_gopt_cmaes_edge_test.aln"
@@ -1966,7 +1965,7 @@
                         "tests/exp_dsp_test.aln" "tests/exp_dsp_hostile_test.aln" "tests/exp_dsp_oracle_test.aln"
                         "tests/exp_prob_test.aln" "tests/exp_prob_edge_test.aln"
                         "tests/exp_bayes_nuts_test.aln" "tests/exp_bayes_nuts_edge_test.aln"
-                        "tests/exp_spice_test.aln" "tests/exp_spice_edge_test.aln" "tests/exp_spice_review_test.aln"
+                        "tests/exp_spice_test.aln" "tests/exp_spice_edge_test.aln" "tests/exp_spice_review_test.aln" "tests/exp_hydro_pipe_test.aln" "tests/exp_hydro_pipe_edge_test.aln" "tests/exp_hydro_pipe_review_test.aln"
                         "tests/exp_quant_test.aln" "tests/exp_quant_hostile_test.aln" "tests/exp_quant_regress_test.aln"
                         "tests/exp_html5_test.aln" "tests/exp_html5_hostile_test.aln" "tests/exp_html5_regress_test.aln"
                         "tests/exp_jsonschema_test.aln" "tests/exp_jsonschema_hostile_test.aln"
@@ -2305,6 +2304,7 @@
     (xrt-cmd-job "exp-cas-groebner-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cas_groebner")) env-s wd nil)
     (xrt-cmd-job "exp-dsp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "dsp")) env-s wd nil)
     (xrt-cmd-job "exp-spice-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "spice")) env-s wd nil)
+    (xrt-cmd-job "exp-hydro-pipe-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "hydro_pipe")) env-s wd nil)
     (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
     (xrt-cmd-job "exp-bayes-nuts-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bayes_nuts")) env-s wd nil)
     (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)
