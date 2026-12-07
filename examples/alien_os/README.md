@@ -8,7 +8,7 @@ This directory contains the Layer-1 capability/actor microkernel prototype, its 
 - [`os_shell.aln`](os_shell.aln): Pure (`--caps none`) interactive command shell and educational V1 MIR policy simulation. `apps` lists and `run <app> [args]` runs the SDK sample apps (`uam-demo` stops and rolls back cleanly on any step failure); `os-exec-cmd-fx` also returns structured effects.
 - [`os_apps.aln`](os_apps.aln): Sample apps `app-cat` (attenuated read-only `DirCap`, proves RO write and `../` denial), `app-pipe` (linear IPC across two domains, proves sender `ERR_MOVED`) and `app-monitor` (domain, clock and timer health via `ClockCap` + `InspectCap` + `ConsoleCap`), written only against the Tier 1 App API [`exp.os`](../../lib/exp/os.aln) ([`docs/ALIEN-OS-API.md`](../../docs/ALIEN-OS-API.md)).
 - [`os_app_driver.aln`](os_app_driver.aln): Pure (`--caps none`) AlienOS driver binding the Tier 2 trap interface to `os_kernel.aln` transitions (conformance profile 1, with atomic multi-page allocation rollback and canonical Tier 2 error passthrough); the same apps also run on the reference microkernel `exp.os_ref` and the host adapter `exp.os_host`.
-- [`os_wasm.aln`](os_wasm.aln) and [`os_snapshot.aln`](os_snapshot.aln): Idempotent `!ffi` adapter and pure snapshot validator. The caller owns the simulation state; validation is not authentication. Requests are limited to 2 MiB, commands to 64 KiB, and returned state to 1 MiB; null output pointers with nonzero capacity return `-1` while keeping zero-capacity size probes.
+- [`os_wasm.aln`](os_wasm.aln) and [`os_snapshot.aln`](os_snapshot.aln): Idempotent `!ffi` adapter and pure snapshot validator. The caller owns the simulation state; validation is not authentication. Requests are limited to 2 MiB, commands to 64 KiB, and returned state to 1 MiB; null output pointers with nonzero capacity return `-1` while keeping zero-capacity size probes. Commands exceeding 64 KiB are rejected at the Wasm wire envelope with `ERR_STATE:` (`ok: false`, no state) and in the native shell with `ERR_SIZE:`.
 - [`boot_x64/`](boot_x64/README.md) and [`smp_net_x64/`](smp_net_x64/README.md): Freestanding x86-64 `/dev/kvm` bootable images (Ring-3 ELF64 + AlienFS + warm replay in [`docs/ALIEN-OS-BOOT.md`](../../docs/ALIEN-OS-BOOT.md); 1-4 vCPU SMP + VirtIO-Net in [`docs/ALIEN-OS-SMP-NET.md`](../../docs/ALIEN-OS-SMP-NET.md)). Both guests verify every emitted leaf MIR under `alien-ir-verify --strict-unpriv` on x86-64 and AArch64. The SMP + VirtIO-Net C `-O3` twin ([`net_c.c`](smp_net_x64/net_c.c)) applies the same hardened S1 epoch and capability checks as the Typed Alien-S leaves, and [`leaf_security_test.c`](smp_net_x64/leaf_security_test.c) runs hostile inputs against both.
 - [`web/`](web/): Zero-server browser terminal + 4-tab visual kernel inspector (`index.html`, `os_demo.mjs`, `os_demo.css`).
 - [`build_os_wasm.aln`](build_os_wasm.aln): Builds both a multi-file static site and a portable single-file HTML bundle (`alien_os_standalone.html`).
@@ -19,8 +19,9 @@ Slot revocation invalidates derived capabilities without revoking siblings. A cr
 ## Quickstart
 
 ```bash
-# 1. Run native Layer-0 Typed Alien-S kernel primitives (x86-64 + qemu-aarch64)
+# 1. Run native Layer-0 Typed Alien-S S1 & S2 kernel primitives (x86-64 + qemu-aarch64 + --strict-unpriv MIR)
 ./build/alien-run --lib-dir lib tests/run_alien_s_os_selftest.aln
+./build/alien-run --lib-dir lib tests/run_alien_s_s2_mmio_test.aln
 
 # 2. Run pure --caps none Layer-1 kernel + shell tests natively
 ./build/alien-run --lib-dir lib examples/alien_os/test_os_native.aln

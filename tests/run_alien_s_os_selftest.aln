@@ -6,12 +6,12 @@
 (import exp.sh :as sh)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
-(def env-nonempty (name fallback) !exec
+(def- env-nonempty ((name str) (fallback str)) -> str !exec
   (let ((v (sh/getenv name)))
     (if (and (stringp v) (fx> (len v) 0)) v fallback)))
 
 ;; Invoke an exported function on the compiled self-test driver and require stdout `"ok"`.
-(def run-driver-ok (st-bin fn-name args-str) (!io !exec)
+(def- run-driver-ok ((st-bin str) (fn-name str) (args-str str)) -> bool (!io !exec)
   (let* ((argv (if (equal args-str "")
                  (list st-bin "--call" fn-name)
                  (list st-bin "--call" fn-name "--args" args-str)))
@@ -24,7 +24,7 @@
         nil))))
 
 ;; Execute an emitted native ELF (optionally under qemu) and check exact exit code.
-(def run-elf-expect (elf runner desc want) (!io !exec)
+(def- run-elf-expect ((elf str) (runner (? str)) (desc str) (want i64)) -> bool (!io !exec)
   (let* ((argv (if (null runner) (list elf) (list runner elf)))
          (res (sh/exec-cmd argv ""))
          (rc (at res 0)))
@@ -35,9 +35,9 @@
         nil))))
 
 ;; Run all native Layer-0 OS primitives and boundary-trap probes for one target architecture.
-(def run-arch-suite (st-bin work arch runner) (!io !exec)
+(def- run-arch-suite ((st-bin str) (work str) (arch str) (runner (? str))) -> bool (!io !exec)
   (let* ((elf (cat work "/os_" arch ".elf"))
-         (qelf (cat "\"" elf "\"")))
+         (qelf (format-sexp elf)))
     (and (run-driver-ok st-bin "xa-os-s-emit-kernel-e2e" (cat "(\"" arch "\" " qelf ")"))
          (run-elf-expect elf runner (cat arch " os_kernel_e2e") 42)
          (run-driver-ok st-bin "xa-os-s-emit-hardening-probe" (cat "(\"" arch "\" " qelf ")"))
@@ -71,30 +71,51 @@
          (run-driver-ok st-bin "xa-os-s-emit-p1c-probe" (cat "(\"" arch "\" -9223372036854775808 " qelf ")"))
          (run-elf-expect elf runner (cat arch " versioned loop slow copy keeps its guard (trap)") 99))))
 
-;; Run `alien-ir-verify --strict-unpriv --air-file` on one dumped MIR file and fail closed on rejection.
-(def run-mir-verify (verifier path desc) (!io !exec)
-  (let ((res (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" path) "")))
-    (if (fx= (at res 0) 0)
-      t
-      (progn
-        (print (cat "FAIL: MIR --strict-unpriv " desc ": " (s/rstrip-nl (cat (at res 1) (at res 2)))))
-        nil))))
+;; Share the exact MIR file inventory between stale-file cleanup and strict verification.
+;; AArch64 verifies all 31/31 functions; x86-64 verifies the 23/31 call-closed standalone leaves (12+10+1).
+(def- mir-cases () -> (list (pair str i64))
+  (list (cons "selftest_kernel_a64" 19) (cons "selftest_p1c_a64" 11) (cons "selftest_bounded_a64" 1)
+        (cons "selftest_kernel_x64" 12) (cons "selftest_p1c_x64" 10) (cons "selftest_bounded_x64" 1)))
 
-;; Emit and verify AArch64 (all 19 kernel + 11 p1c + 1 bounded = 31 fns, including inter-leaf call-leaf callers)
-;; and x86-64 standalone leaves (12 leaves + 1 bounded = 13 fns; un-inlined x86-64 inter-leaf callers are excluded
-;; here because the x86-64 MIR verifier classifies non-rt_* calls as GC-capable and rejects frameless callee saves).
-;; Fails closed if the repo-built `build/alien-ir-verify` binary is missing.
-(def run-mir-suite (st-bin work verifier) (!fs-ro !io !exec)
-  (if (not (sh/exec-p verifier))
-    (progn
-      (print (cat "FAIL: Alien-S S1 MIR --strict-unpriv: " verifier " not found (build tools first)"))
-      nil)
-    (and (run-driver-ok st-bin "xa-os-s-emit-selftest-mirs" (cat "(\"" work "\")"))
-         (run-mir-verify verifier (cat work "/selftest_kernel_a64.mir") "aarch64 kernel (19 fns)")
-         (run-mir-verify verifier (cat work "/selftest_p1c_a64.mir") "aarch64 p1c (11 fns)")
-         (run-mir-verify verifier (cat work "/selftest_bounded_a64.mir") "aarch64 bounded (1 fn)")
-         (run-mir-verify verifier (cat work "/selftest_leaves_x64.mir") "x86-64 standalone leaves (12 fns)")
-         (run-mir-verify verifier (cat work "/selftest_bounded_x64.mir") "x86-64 bounded (1 fn)"))))
+;; Unlink even dangling symlinks; do not run the emitter if any output cannot be cleared.
+(def- clear-mirs ((work str) (xs (list (pair str i64)))) -> bool (!fs-ro !fs !io)
+  (if (null xs) t
+    (let ((p (cat work "/" (car (car xs)) ".mir")))
+      (if (and (sys-lstat p) (not (sys-unlink p)))
+        (progn (print-err (cat "FAIL: cannot clear stale MIR " p)) nil)
+        (clear-mirs work (cdr xs))))))
+
+;; Require a clean strict verification exit and the exact function count in the verifier trailer.
+;; Exact `--air-file` format (tools/xa_ir_verify.aln):
+;; "IR-VERIFY PASS (<ms> ms): air-file=<path> air_fns=<N> mir_fns=<N> mir_insts=<N>"
+;; Parsing from the right keeps `air_fns=`, `mir_fns=`, and `mir_insts=` exact even if `<path>` has spaces.
+(def- run-mir-verify ((verifier str) (p str) (want i64)) -> bool (!fs-ro !io !exec)
+  (if (not (sh/file-p p))
+    (progn (print-err (cat "FAIL: missing S1 MIR dump " p)) nil)
+    (let* ((res (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" p) ""))
+           (out (s/rstrip-nl (at res 1)))
+           (fields (reverse (s/split-ws out))))
+      (if (and (fx= (at res 0) 0) (fx< (string-find out "\n" 0) 0)
+               (s/starts-with out "IR-VERIFY PASS (")
+               (pairp fields) (pairp (cdr fields)) (pairp (cdr (cdr fields)))
+               (s/starts-with (car fields) "mir_insts=")
+               (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
+               (s/starts-with (car (cdr (cdr fields))) "air_fns="))
+        (progn (print out) t)
+        (progn
+          (print-err (cat "FAIL: MIR --strict-unpriv " p " (wanted " (str want) " fns): " out (at res 2)))
+          nil)))))
+
+;; Verify every dump, including later groups when an earlier group fails, without weakening the aggregate gate.
+(def- verify-mirs ((verifier str) (work str) (xs (list (pair str i64))) (ok bool)) -> bool (!fs-ro !io !exec)
+  (if (null xs) ok
+    (let* ((c (car xs)) (pass (run-mir-verify verifier (cat work "/" (car c) ".mir") (cdr c))))
+      (verify-mirs verifier work (cdr xs) (and ok pass)))))
+
+;; Require the verifier independently of whether native execution can run on both targets.
+(def- run-mir-suite ((st-bin str) (work str) (verifier str)) -> bool (!fs-ro !io !exec)
+  (and (run-driver-ok st-bin "xa-os-s-emit-selftest-mirs" (cat "(" (format-sexp work) ")"))
+       (verify-mirs verifier work (mir-cases) t)))
 
 ;; Build combined compiler+test driver, run static S1 checks, and run native x86-64 + AArch64 suites.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
@@ -106,9 +127,15 @@
          (src-path (cat work "/driver.aln"))
          (st-bin (cat work "/driver.elf"))
          (qemu (sh/find-qemu-aarch64)))
-    (if (or (null work) (not (sh/mkdir-p work)))
-      (progn (print-err (cat "FAIL: cannot create " (str work))) 1)
-      (let* ((combined (bytes-concat (list (read-file "src/xa_compiler_all.aln")
+    (cond
+      ((or (null work) (not (sh/mkdir-p work))) (progn (print-err (cat "FAIL: cannot create " (str work))) 1))
+      ((or (not (clear-mirs work (cons (cons "selftest_leaves_x64" 0) (mir-cases)))) (not (sh/exec-p verifier)))
+       (progn
+         (if (not (sh/exec-p verifier)) (print-err (cat "FAIL: S1 strict MIR requires " verifier)))
+         (if own-work (sh/rm-rf work))
+         1))
+      (t
+       (let* ((combined (bytes-concat (list (read-file "src/xa_compiler_all.aln")
                                            "\n"
                                            (read-file "tests/alien_s_os_selftest.aln"))))
              (_ (write-file src-path combined))
@@ -121,12 +148,17 @@
             1)
           (let* ((ok-static (run-driver-ok st-bin "xa-os-s-check-static" ""))
                  (ok-mir (if ok-static (run-mir-suite st-bin work verifier) nil))
-                 (ok-x64 (if ok-mir (run-arch-suite st-bin work "x86-64" nil) nil))
+                 (ok-x64 (and ok-static (run-arch-suite st-bin work "x86-64" nil)))
                  (ok-a64 (cond
-                           ((not ok-x64) nil)
+                           ((not ok-static) nil)
                            ((null qemu) (progn (print "[SKIP] Alien-S S1 aarch64 execution: qemu-aarch64 not found") t))
                            (t (run-arch-suite st-bin work "aarch64" qemu)))))
+            (if ok-x64 (print "[PASS] S1 native x86-64 execution"))
+            (if (and qemu ok-a64) (print "[PASS] S1 native AArch64 execution under qemu-aarch64"))
             (if own-work (sh/rm-rf work))
             (if (and ok-static ok-mir ok-x64 ok-a64)
-              (progn (print "[PASS] alien-s S1 & Layer-0 OS primitives selftest ok (x86-64 + aarch64)") 0)
-              1)))))))
+              (progn
+                (print "[PASS] S1 strict MIR: x86-64 23/31 (8 tracked x64 compact-frame/local-call/SIB follow-ups), AArch64 31/31")
+                (print "[PASS] alien-s S1 & Layer-0 OS primitives selftest ok (x86-64 + aarch64)")
+                0)
+              1))))))))

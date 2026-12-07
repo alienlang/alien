@@ -2,6 +2,7 @@
 ;;; Deterministic state-machine property checks for the browser demo's pure kernel and shell.
 
 (import exp.json :as json)
+(import exp.str :as s)
 (import os_kernel :as k)
 (import os_shell :as shell)
 (import os_snapshot :as wire)
@@ -83,39 +84,60 @@
     next))
 
 ;; Exercise the fixed first-hop sender while the other two domains legally pass the same frame back and forth.
-(def- repeated-moves ((st (map str any)) (n i64)) -> (map str any)
-  (if (fx= n 0) st
+(def- repeated-moves ((st (map str any)) (n i64) (cnt i64)) -> (vec any)
+  (if (fx= n 0) (vec st cnt)
     (let* ((src (if (fx= (fxmod n 2) 0) "ramfs" "nic"))
            (dst (if (equal src "ramfs") "nic" "ramfs"))
            (after (checked-move st src dst "f2" (cat "hop " (str n)))))
       (need (starts-p (at (k/os-frame-read after "shell" "f2") 1) "TRAP ERR_MOVED") "multi-hop" "earliest tombstone lost")
-      (repeated-moves after (fx- n 1)))))
+      (repeated-moves after (fx- n 1) (fx+ cnt 1)))))
+
+;; Run one fixed transition and increment the executed-transition counter.
+(def- ft-step ((st (map str any)) (cnt i64) (cmd str) (delta i64) (prefix str) (tag str)) -> (vec any)
+  (vec (step st cmd delta prefix tag) (fx+ cnt 1)))
+
+;; Run one checked frame move and increment the executed-transition counter.
+(def- ft-move ((st (map str any)) (cnt i64) (src str) (dst str) (id str) (tag str)) -> (vec any)
+  (vec (checked-move st src dst id tag) (fx+ cnt 1)))
 
 ;; Cover the critical transition outcomes even if random command ordering has already revoked their prerequisites.
-(def- fixed-transitions () -> bool
+;; Returns the dynamically counted total of fixed transitions executed.
+(def- fixed-transitions () -> i64
   (let* ((st (checked (k/os-boot) 8 "boot"))
-         (s0 (step st "ipc-send sandbox shell f4" 0 "IPC DENIED" "SEND"))
-         (s1 (step s0 "ipc-send shell sandbox f2" 0 "IPC DENIED" "RECV"))
-         (s2 (step s1 "ipc-send shell shell f2" 0 "ERR_SELF_SEND" "self-send"))
-         (first (checked-move s2 "shell" "ramfs" "f2" "first move"))
-         (many (repeated-moves first 24))
-         (g1 (step many "grant c3 ramfs 56" 0 "GRANT OK" "parent"))
-         (g2 (step g1 "grant c8 shell 255" 0 "GRANT OK" "child"))
-         (g3 (step g2 "grant c9 sandbox 16" 0 "GRANT OK" "grandchild"))
-         (g4 (step g3 "grant c3 sandbox 16" 0 "GRANT OK" "sibling"))
-         (revoked (step g4 "revoke-slot c8" 0 "REVOKE-SLOT" "slot revoke"))
-         (crashed (step revoked "crash nic" 1 "CRASH+RECOVERY OK" "crash caps"))
-         (reclaimed (step crashed "crash ramfs" 1 "CRASH+RECOVERY OK" "crash frames"))
-         (epoch (step revoked "revoke-obj o2" 0 "REVOKE-OBJ" "epoch revoke"))
-         (untrusted (step st "grant c1 sandbox 33" 0 "GRANT OK" "live delegation"))
-         (delegated (step untrusted "grant c8 ramfs 1" 0 "GRANT OK" "cross-domain child"))
-         (child-stale (step delegated "crash sandbox" 1 "CRASH+RECOVERY OK" "crash delegate"))
-         (dup-s1 (step st "grant c7 shell 8" 0 "GRANT OK" "dup send cap"))
-         (dup-s2 (step dup-s1 "grant c7 sandbox 16" 0 "GRANT OK" "dup recv cap"))
-         (dup-ok (checked-move dup-s2 "shell" "sandbox" "f2" "dup send cap move"))
-         (bad-path (step st "write /etc/../tmp/p shell x" 0 "ERR_PATH" "ramfs canonical write"))
-         (bad-shape (step st "write /etc shell oops" 0 "ERR_EXIST" "ramfs dir conflict"))
-         (uam-fail (step epoch "uam-demo" 0 "UAM-DEMO FAILED (step 2" "uam-demo fail rollback")))
+         (r0 (ft-step st 0 "ipc-send sandbox shell f4" 0 "IPC DENIED" "SEND"))
+         (r1 (ft-step (at r0 0) (at r0 1) "ipc-send shell sandbox f2" 0 "IPC DENIED" "RECV"))
+         (r2 (ft-step (at r1 0) (at r1 1) "ipc-send shell shell f2" 0 "ERR_SELF_SEND" "self-send"))
+         (s2 (at r2 0))
+         (rf (ft-move s2 (at r2 1) "shell" "ramfs" "f2" "first move"))
+         (rm (repeated-moves (at rf 0) 24 (at rf 1)))
+         (rg1 (ft-step (at rm 0) (at rm 1) "grant c3 ramfs 56" 0 "GRANT OK" "parent"))
+         (rg2 (ft-step (at rg1 0) (at rg1 1) "grant c8 shell 255" 0 "GRANT OK" "child"))
+         (rg3 (ft-step (at rg2 0) (at rg2 1) "grant c9 sandbox 16" 0 "GRANT OK" "grandchild"))
+         (rg4 (ft-step (at rg3 0) (at rg3 1) "grant c3 sandbox 16" 0 "GRANT OK" "sibling"))
+         (g4 (at rg4 0))
+         (rrev (ft-step g4 (at rg4 1) "revoke-slot c8" 0 "REVOKE-SLOT" "slot revoke"))
+         (revoked (at rrev 0))
+         (rcr (ft-step revoked (at rrev 1) "crash nic" 1 "CRASH+RECOVERY OK" "crash caps"))
+         (crashed (at rcr 0))
+         (rrec (ft-step crashed (at rcr 1) "crash ramfs" 1 "CRASH+RECOVERY OK" "crash frames"))
+         (reclaimed (at rrec 0))
+         (rep (ft-step revoked (at rrec 1) "revoke-obj o2" 0 "REVOKE-OBJ" "epoch revoke"))
+         (epoch (at rep 0))
+         (runt (ft-step st (at rep 1) "grant c1 sandbox 33" 0 "GRANT OK" "live delegation"))
+         (rdel (ft-step (at runt 0) (at runt 1) "grant c8 ramfs 1" 0 "GRANT OK" "cross-domain child"))
+         (delegated (at rdel 0))
+         (rcs (ft-step delegated (at rdel 1) "crash sandbox" 1 "CRASH+RECOVERY OK" "crash delegate"))
+         (child-stale (at rcs 0))
+         (rds1 (ft-step st (at rcs 1) "grant c7 shell 8" 0 "GRANT OK" "dup send cap"))
+         (rds2 (ft-step (at rds1 0) (at rds1 1) "grant c7 sandbox 16" 0 "GRANT OK" "dup recv cap"))
+         (rdok (ft-move (at rds2 0) (at rds2 1) "shell" "sandbox" "f2" "dup send cap move"))
+         (dup-ok (at rdok 0))
+         (rbp (ft-step st (at rdok 1) "write /etc/../tmp/p shell x" 0 "ERR_PATH" "ramfs canonical write"))
+         (bad-path (at rbp 0))
+         (rbs (ft-step st (at rbp 1) "write /etc shell oops" 0 "ERR_EXIST" "ramfs dir conflict"))
+         (bad-shape (at rbs 0))
+         (ruam (ft-step epoch (at rbs 1) "uam-demo" 0 "UAM-DEMO FAILED (step 2" "uam-demo fail rollback"))
+         (uam-fail (at ruam 0)))
     (need (and (equal bad-path st) (equal bad-shape st) (equal uam-fail epoch))
           "hardened rejections" "rejected RamFS or uam-demo transition mutated state")
     (need (equal (get (get (get dup-ok "frames") "f2") "owner") "sandbox") "dup send" "duplicate SEND cap broke IPC")
@@ -130,7 +152,8 @@
       "crash delegate" "slot ancestry changed the wrong authority")
     (need (starts-p (at (k/os-frame-read reclaimed "ramfs" "f2") 1) "TRAP ERR_MOVED") "reclaim" "dead mapping is live")
     (need (starts-p (at (k/os-frame-read reclaimed "kernel" "f2") 1) "TRAP ERR_PERM") "reclaim" "kernel custody mapped")
-    (need (equal (get s2 "frames") (get st "frames")) "denied moves" "a denied move changed ownership")))
+    (need (equal (get s2 "frames") (get st "frames")) "denied moves" "a denied move changed ownership")
+    (at ruam 1)))
 
 ;; Check new slot provenance and the exact bitwise intersection against the pre-transition parent.
 (def- checked-grant ((st (map str any)) (parent str) (owner str) (mask i64) (tag str)) -> (map str any)
@@ -239,6 +262,108 @@
          (bad-src (put m2 "ipc" (vec bad-e0b bad-e1))))
     (need (not (wire/os-valid-snapshot-p bad-src)) "bad-src" "last IPC src mismatch with prev_owner accepted")))
 
+;; Replace one nested snapshot field without changing any unrelated fields.
+(def- change-field ((st (map str any)) (table str) (row str) (field str) (value any)) -> (map str any)
+  (let ((rows (get st table)))
+    (put st table (put rows row (put (get rows row) field value)))))
+
+;; Build a bounded synthetic file map for exact per-file, total and count limits.
+(def- sample-fs ((n i64) (body str) (acc (map str any))) -> (map str any)
+  (if (fx= n 0) acc
+    (sample-fs (fx- n 1) body (put acc (cat "/sample/f" (str n)) body))))
+
+;; Cover both sides of quotas and the path rules, including order-independent prefix conflicts.
+(def- check-snapshot-fs ((st (map str any))) -> bool
+  (let* ((chunk (s/repeat "x" 65536)) (count-max (sample-fs 256 "" (map))) (total-max (sample-fs 8 chunk (map))))
+    (need (wire/os-valid-snapshot-p (put st "fs" count-max)) "fs count" "exact limit rejected")
+    (need (wire/os-valid-snapshot-p (put st "fs" total-max)) "fs total" "exact limit rejected")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (put count-max "/extra" "")))) "fs count" "over limit accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (put total-max "/extra" "x")))) "fs total" "over limit accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/p" (cat chunk "x"))))) "fs file" "over limit accepted")
+    (need (wire/os-valid-snapshot-p (put st "fs" (map "/p" "x" "/p2/leaf" "x"))) "fs prefix" "valid sibling rejected")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/p" "x" "/p/leaf" "x")))) "fs shape" "file ancestor accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/p/leaf" "x" "/p" "x")))) "fs shape" "reverse file ancestor accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/p/../p" "x")))) "fs path" "dot traversal accepted")
+    (need (not (wire/os-valid-snapshot-p (put st "fs" (map "/" "x")))) "fs root" "root entry accepted")))
+
+;; Splice a duplicate `"o1"` object key on the JSON wire: plain parse accepts it, `parse-unique` rejects it.
+(def- check-dup-obj-wire ((st (map str any))) -> bool
+  (let* ((raw (json/stringify st))
+         (needle "\"objects\":{")
+         (pos (string-find raw needle 0))
+         (_ (need (fx>= pos 0) "dup object wire" "objects key missing from JSON"))
+         (ins (fx+ pos (len needle)))
+         (o1-json (json/stringify (get (get st "objects") "o1")))
+         (dup-json (cat (sub raw 0 ins) "\"o1\":" o1-json "," (sub raw ins (len raw))))
+         (plain (json/parse dup-json)))
+    (need (and (car plain) (wire/os-valid-snapshot-p (cdr plain))) "dup object wire"
+          "spliced JSON must remain valid under non-unique parse")
+    (need (not (car (json/parse-unique dup-json))) "dup object wire"
+          "duplicate object ID accepted on JSON wire")))
+
+;; Verify post-revoke and post-crash snapshots replay cleanly across JSON round-trips (normal and 10^12 retirement).
+(def- check-post-event-replays ((st (map str any)) (grant (map str any))) -> bool
+  (let* ((rev-obj (at (k/os-cap-revoke-obj grant "o1") 0))
+         (ret-obj (at (k/os-cap-revoke-obj (change-field grant "objects" "o1" "epoch" 1000000000000) "o1") 0))
+         (rev-slot (at (k/os-cap-revoke-slot grant "c8") 0))
+         (crashed (at (k/os-crash-domain st "nic") 0))
+         (crashed-ret (at (k/os-crash-domain (change-field st "objects" "o2" "epoch" 1000000000000) "nic") 0))
+         (replay-cr (shell/os-exec-cmd crashed "status"))
+         (replay-ret (shell/os-exec-cmd crashed-ret "status")))
+    (check-json-roundtrip rev-obj "post-revoke-obj round-trip")
+    (check-json-roundtrip ret-obj "post-retire-obj round-trip")
+    (check-json-roundtrip rev-slot "post-revoke-slot round-trip")
+    (check-json-roundtrip crashed "post-crash round-trip")
+    (check-json-roundtrip crashed-ret "post-crash-retire round-trip")
+    (need (not (at (k/os-cap-check rev-obj "c8" 1) 0)) "replay" "stale slot regained rights")
+    (need (not (at (k/os-cap-check ret-obj "c8" 1) 0)) "replay" "retired object slot regained rights")
+    (need (not (at (k/os-cap-check rev-slot "c8" 1) 0)) "replay" "revoked slot regained rights")
+    (need (and (starts-p (at replay-cr 1) "AlienOS tick=") (not (at (k/os-cap-check crashed "c7" 8) 0)))
+          "replay" "post-crash snapshot failed replay or left o2 cap live")
+    (need (and (starts-p (at replay-ret 1) "AlienOS tick=")
+               (not (json/json-true-p (get (get (get crashed-ret "objects") "o2") "active")))
+               (fx= (get (get (get crashed-ret "objects") "o2") "epoch") 1000000000000)
+               (not (at (k/os-cap-check crashed-ret "c7" 8) 0)))
+          "replay" "post-crash retired object snapshot failed replay")))
+
+;; Fixed negative schema mutations complement the seeded sequences of genuine transitions.
+(def- check-snapshot-fields () -> bool
+  (let* ((st (k/os-boot))
+         (grant (at (k/os-cap-derive st "c1" "sandbox" 33) 0))
+         (grant2 (at (k/os-cap-derive grant "c8" "ramfs" 33) 0))
+         (cyc2 (change-field grant2 "caps" "c8" "parent" "c9"))
+         (dup-extra (put st "objects" (put (get st "objects") "o5" (get (get st "objects") "o1"))))
+         (extra-self (put st "objects" (put (get st "objects") "o5" (put (get (get st "objects") "o1") "id" "o5")))))
+    (check-dup-obj-wire st)
+    (check-post-event-replays st grant)
+    (need (equal (get (get (get grant2 "caps") "c9") "parent") "c8") "parent" "derived cap ID fixture drifted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "nic" "id" -1))) "pid" "negative PID accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "nic" "id" 7))) "pid" "out-of-range PID accepted")
+    (need (wire/os-valid-snapshot-p (change-field st "domains" "nic" "restarts" 1000000000000)) "restarts" "max restart rejected")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "nic" "restarts" 1000000000001))) "restarts" "over-max restart accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "kernel" "restarts" 1))) "restarts" "kernel restart accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "domains" "init" "restarts" 1))) "restarts" "init restart accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "objects" "o2" "id" "o1"))) "object ID" "object key/id mismatch accepted")
+    (need (not (wire/os-valid-snapshot-p dup-extra)) "object ID" "extra duplicate object entry accepted")
+    (need (not (wire/os-valid-snapshot-p extra-self)) "object ID" "extra self-consistent object entry accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "caps" "c1" "obj_id" "o9"))) "object ref" "dangling reference accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "caps" "c1" "obj_epoch" 2))) "epoch" "future epoch accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "caps" "c1" "slot_epoch" 0))) "epoch" "zero slot epoch accepted")
+    (need (wire/os-valid-snapshot-p grant2) "parent" "valid 2-hop grant rejected")
+    (need (not (wire/os-valid-snapshot-p (change-field grant "caps" "c8" "parent" "c8"))) "parent" "self parent accepted")
+    (need (not (wire/os-valid-snapshot-p cyc2)) "parent" "2-hop cyclic delegation c8->c9->c8 accepted")
+    (need (and (not (at (k/os-cap-check cyc2 "c8" 1) 0)) (not (at (k/os-cap-check cyc2 "c9" 1) 0)))
+          "parent" "kernel cap-check accepted 2-hop cycle")
+    (need (not (wire/os-valid-snapshot-p (change-field st "objects" "o1" "active" (json/json-false)))) "epoch" "premature retirement accepted")
+    (need (wire/os-valid-snapshot-p (change-field st "frames" "f2" "data" (s/repeat "x" 4096))) "frame bytes" "exact limit rejected")
+    (need (not (wire/os-valid-snapshot-p (change-field st "frames" "f2" "data" (s/repeat "x" 4097)))) "frame bytes" "over limit accepted")
+    (need (not (wire/os-valid-snapshot-p (change-field st "frames" "f2" "label" ""))) "frame label" "empty label accepted")
+    (need (wire/os-valid-snapshot-p (change-field st "frames" "f2" "label" (s/repeat "L" 64))) "frame label" "exact label limit rejected")
+    (need (not (wire/os-valid-snapshot-p (change-field st "frames" "f2" "label" (s/repeat "L" 65)))) "frame label" "over-limit label accepted")
+    (need (wire/os-valid-snapshot-p (put st "audit" (vec (s/repeat "x" 256)))) "audit bytes" "exact audit limit rejected")
+    (need (not (wire/os-valid-snapshot-p (put st "audit" (vec (s/repeat "x" 257))))) "audit bytes" "over limit accepted")
+    (check-snapshot-fs st)))
+
 ;; UTF-8 continuation count implied by a lead byte, or -1 for a stray continuation or invalid byte.
 (def- utf8-tail ((b i64)) -> i64
   (cond ((fx< b 128) 0) ((fx< b 192) -1) ((fx< b 224) 1) ((fx< b 240) 2) ((fx< b 248) 3) (t -1)))
@@ -273,10 +398,13 @@
 
 ;; Run the pure properties and print seed and transition totals for reproducibility.
 (def xa-cli-main () -> i64 !io
-  (fixed-transitions)
-  (snapshot-roundtrip-checks)
-  (let ((last (campaigns 40 234217))
-        (nu (audit-utf8-checks (k/os-boot) (list "a" "é" "€" "𝄞") 0 0)))
-    (print (cat "[PASS] AlienOS properties: 2560 seeded commands, 42 fixed transitions (24 ring-wrap hops), "
-                (str nu) " multibyte audit truncations; seed=234217 final=" (str last))))
+  (let ((nfixed (fixed-transitions)))
+    (snapshot-roundtrip-checks)
+    (check-snapshot-fields)
+    (let ((last (campaigns 40 234217))
+          (nu (audit-utf8-checks (k/os-boot) (list "a" "é" "€" "𝄞") 0 0)))
+      (print (cat "[PASS] AlienOS properties: 2560 seeded commands, " (str nfixed)
+                  " fixed transitions (24 ring-wrap hops), "
+                  "snapshot/RamFS schema & post-crash/post-revoke replay checks, "
+                  (str nu) " multibyte audit truncations; seed=234217 final=" (str last)))))
   0)

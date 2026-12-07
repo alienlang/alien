@@ -38,18 +38,24 @@
         (and (mapp d) (fx= (map-len d) 7)
              (fx= (k/os-as-i64 (get-or d "id" nil) -1) i) (equal (get-or d "name" nil) nm)
              (equal (get-or d "role" nil) (at spec 1)) (equal (get-or d "supervisor" nil) (at spec 2))
-             (equal (get-or d "status" nil) "running") (counter-p (get-or d "restarts" nil) 0)
+             (equal (get-or d "status" nil) "running")
+             (if (or (equal nm "kernel") (equal nm "init"))
+               (fx= (k/os-as-i64 (get-or d "restarts" nil) -1) 0)
+               (counter-p (get-or d "restarts" nil) 0))
              (fx= (k/os-as-i64 (get-or d "heap_kb" nil) -1) (at spec 3))
              (domains-p specs doms (fx+ i 1))))))
 
-  ;; Verify immutable object metadata and check the current authoritative epoch.
+  ;; Verify immutable object metadata and authoritative epoch; `invalidate-object` only retires at epoch 10^12.
   (def- objects-p ((specs (vec any)) (objs (map str any)) (i i64)) -> bool
     (if (fx= i (len specs)) t
       (let* ((spec (at specs i)) (id (at spec 0)) (o (get-or objs id nil)))
         (and (mapp o) (fx= (map-len o) 6) (equal (get-or o "id" nil) id)
              (equal (get-or o "kind" nil) (at spec 1)) (equal (get-or o "name" nil) (at spec 2))
              (equal (get-or o "owner" nil) (at spec 3)) (counter-p (get-or o "epoch" nil) 1)
-             (json/json-bool-p (get-or o "active" nil)) (objects-p specs objs (fx+ i 1))))))
+             (let ((active (get-or o "active" nil))
+                   (ep (k/os-as-i64 (get-or o "epoch" nil) -1)))
+               (and (json/json-bool-p active) (or (json/json-true-p active) (fx= ep 1000000000000))))
+             (objects-p specs objs (fx+ i 1))))))
 
   ;; Check root authority against boot; derived slots must follow earlier, attenuated GRANT parents.
   (def- parent-p ((caps (map str any)) (c (map str any)) (num i64) (rights i64)) -> bool
@@ -119,7 +125,9 @@
       (let* ((id (car ids)) (num (id-number id 102)) (f (get frames id)))
         (and (fx>= num 0) (fx< num limit) (mapp f) (fx= (map-len f) 8)
              (equal (get-or f "id" nil) id) (reference-p doms (get-or f "owner" nil))
-             (stringp (get-or f "label" nil)) (stringp (get-or f "data" nil))
+             (let ((label (get-or f "label" nil)) (data (get-or f "data" nil)))
+               (and (stringp label) (fx>= (len label) 1) (fx<= (len label) 64)
+                    (stringp data) (fx<= (len data) 4096)))
              (frame-history-p f doms)
              (let ((mv (get f "moves")))
                (and (fx<= mv (fx- budget acc))
@@ -150,13 +158,11 @@
                       (and (ipc-history-p (get frames id) src dst retained (get-or next-srcs id ""))
                            (ipc-p xs (fx- i 1) (fx- seq 1) doms frames (put counts id retained) (put next-srcs id src))))))))))
 
-  ;; Reject non-string replay output in the audit ring.
+  ;; Enforce the same per-entry audit byte limit as the kernel producer.
   (def- audit-p ((xs (vec any)) (i i64)) -> bool
-    (or (fx= i (len xs)) (and (stringp (at xs i)) (audit-p xs (fx+ i 1)))))
-
-  ;; Reject non-string file contents before the snapshot can reach RamFS.
-  (def- fs-p ((paths (list str)) (fs (map str any))) -> bool
-    (or (null paths) (and (stringp (get fs (car paths))) (fs-p (cdr paths) fs))))
+    (or (fx= i (len xs))
+        (let ((line (at xs i)))
+          (and (stringp line) (fx<= (len line) 256) (audit-p xs (fx+ i 1))))))
 
   ;; Check the fixed envelope, then the referenced tables in dependency order.
   (def os-valid-snapshot-p ((st any)) -> bool
@@ -176,7 +182,7 @@
                 (mapp frames) (fx>= nf 8) (fx= (map-len frames) nf)
                 (fx>= ni 1)
                 (frames-p (map-keys frames) frames doms nf (fx- ni 1) 0)
-                (mapp fs) (fs-p (map-keys fs) fs)
+                (k/os-valid-ramfs-p fs)
                 (vecp ipc) (fx= (len ipc) (if (fx> ni 20) 20 (fx- ni 1)))
                 (or (fx= (len ipc) 0) (ipc-p ipc (fx- (len ipc) 1) (fx- ni 1) doms frames (map) (map)))
                 (vecp audit) (fx<= (len audit) 40) (audit-p audit 0))))))
