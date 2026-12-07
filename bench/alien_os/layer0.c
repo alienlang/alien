@@ -51,27 +51,21 @@ static inline int fits(size_t n, uint64_t off, size_t width) {
     return n >= width && off <= n - width;
 }
 
-_Static_assert(sizeof(Obj) == 16 && sizeof(Cap) == 32,
-               "shift bounds assume 16-byte Obj and 32-byte Cap entries");
-
 /* Read the authoritative object epoch, returning -1 for an invalid index. */
 LEAF int64_t obj_get_epoch(const byte *objs, size_t n, uint64_t id) {
-    if (id >= (n >> 4)) return -1;
     uint64_t off = id * sizeof(Obj);
+    if ((int64_t)id < 0 || !fits(n, off, sizeof(Obj))) return -1;
     return (int64_t)load64(objs + off + FIELD(Obj, epoch));
 }
 
-/* Mint the same packed slot/object handle and fields as the Alien-S leaf.
- * Reject a missing slot before reading the object; the slot limit need not survive the call.
- */
+/* Mint the same packed slot/object handle and fields as the Alien-S leaf. */
 LEAF int64_t cap_mint(byte *caps, size_t nc, const byte *objs, size_t no,
                       uint64_t slot_obj, uint64_t rights) {
     uint64_t id = slot_obj >> 32;
-    uint32_t slot = (uint32_t)slot_obj;
-    if (slot >= (nc >> 5)) return -1;
-    byte *p = caps + (uint64_t)slot * sizeof(Cap);
+    uint64_t off = (uint64_t)(uint32_t)slot_obj * sizeof(Cap);
     int64_t epoch = obj_get_epoch(objs, no, id);
-    if (epoch < 0) return -1;
+    if (epoch < 0 || !fits(nc, off, sizeof(Cap))) return -1;
+    byte *p = caps + off;
     store64(p + FIELD(Cap, object), id);
     store64(p + FIELD(Cap, epoch), (uint64_t)epoch);
     store32(p + FIELD(Cap, rights), rights);
@@ -84,8 +78,9 @@ LEAF int64_t cap_mint(byte *caps, size_t nc, const byte *objs, size_t no,
 /* Check the live bit, authoritative object epoch, and required rights. */
 LEAF int64_t cap_check(const byte *caps, size_t nc, const byte *objs, size_t no,
                        int64_t slot, uint64_t need) {
-    if ((uint64_t)slot >= (nc >> 5)) return 0;
-    const byte *p = caps + (uint64_t)slot * sizeof(Cap);
+    uint64_t off = (uint64_t)slot * sizeof(Cap);
+    if (slot < 0 || !fits(nc, off, sizeof(Cap))) return 0;
+    const byte *p = caps + off;
     if (!load16(p + FIELD(Cap, flags))) return 0;
     uint64_t id = load64(p + FIELD(Cap, object));
     uint64_t epoch = load64(p + FIELD(Cap, epoch));
@@ -96,8 +91,9 @@ LEAF int64_t cap_check(const byte *caps, size_t nc, const byte *objs, size_t no,
 
 /* Clear the live bit and saturating-increment the epoch of the specified slot. */
 LEAF int64_t cap_revoke_slot(byte *caps, size_t nc, int64_t slot) {
-    if ((uint64_t)slot >= (nc >> 5)) return -1;
-    byte *p = caps + (uint64_t)slot * sizeof(Cap);
+    uint64_t off = (uint64_t)slot * sizeof(Cap);
+    if (slot < 0 || !fits(nc, off, sizeof(Cap))) return -1;
+    byte *p = caps + off;
     uint32_t epoch = load32(p + FIELD(Cap, slot_epoch));
     store16(p + FIELD(Cap, flags), 0);
     if (epoch != UINT32_MAX) store32(p + FIELD(Cap, slot_epoch), epoch + 1);
