@@ -1,15 +1,18 @@
 ;;; lib/exp/mvc/schema.aln -- AlienMVC pure defschema macro and its checked mvc__ runtime support
-;;; 100% pure (--caps none --strict-types); imports ONLY result, exp.mvc.core, exp.mvc.changeset, exp.db.types and
-;;; exp.json / exp.json_scan (zero exp.web.* / acr_*), so schemas compile for native, AOT mobile and wasm32 targets. defschema expands
-;;; at compile time into a typed struct with an automatic row-ver CAS column, TableSchema metadata, DbRow codecs,
-;;; mandatory opt-in :permit allowlists (separate create/update), Changeset builders running the declared validators,
-;;; and mandatory opt-in :expose JSON serializers. Every emitted reference is fully qualified (no generated imports).
+;;; 100% pure (--caps none --strict-types); imports ONLY result, exp.mvc.core, exp.mvc.changeset, exp.mvc.rowpack,
+;;; exp.db.types and exp.json / exp.json_scan (zero exp.web.* / acr_*), so schemas compile for native, AOT mobile and
+;;; wasm32 targets. defschema expands at compile time into a typed struct with an automatic row-ver CAS column,
+;;; TableSchema metadata, DbRow codecs, a direct typed decoder of exp.mvc.rowpack-packed rows (zero intermediate
+;;; DbRow/DbVal allocation), mandatory opt-in :permit allowlists (separate create/update), Changeset builders running
+;;; the declared validators, and mandatory opt-in :expose JSON serializers. Every emitted reference is fully qualified
+;;; (no generated imports).
 
 (module exp.mvc.schema
   (export
     defschema
     mvc__permit mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
+    mvc__pk-check mvc__pk-i64 mvc__pk-str mvc__pk-bool
     mvc__jv-i64! mvc__jv-str! mvc__jv-bool! mvc__json-list mvc__json-cap
     mvc__col-name-error mvc__schema-symbols mvc__collision-error)
 
@@ -17,6 +20,7 @@
   (import exp.mvc.core :as core)
   (import exp.mvc.changeset :as chg)
   (import exp.db.types :as dbt)
+  (import exp.mvc.rowpack :as rp)
   (import exp.json :as json)
   (import exp.json_scan :as scan)
 
@@ -107,6 +111,18 @@
       ((dbt/DbBool b) b)
       (_ nil)))
 
+  ;; Decode precheck for packed-><name>: the row at p of packed bytes s against rowpack column tags.
+  (def mvc__pk-check ((s str) (p i64) (tags str)) -> str (rp/rowpack-row-check s p tags))
+
+  ;; Integer at column i of the prechecked packed row at p.
+  (def mvc__pk-i64 ((s str) (p i64) (i i64)) -> i64 (rp/rowpack-col-i64 s p i))
+
+  ;; String at column i of the prechecked packed row at p.
+  (def mvc__pk-str ((s str) (p i64) (i i64)) -> str (rp/rowpack-col-str s p i))
+
+  ;; Boolean at column i of the prechecked packed row at p.
+  (def mvc__pk-bool ((s str) (p i64) (i i64)) -> bool (rp/rowpack-col-bool s p i))
+
   ;; Append a pre-rendered JSON member prefix ({"k": or ,"k":) and an integer value.
   (def mvc__jv-i64! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
     (strbuf-push-i64! (strbuf-push-str! sb prefix) v))
@@ -194,6 +210,7 @@
   (def mvc__schema-symbols ((n str) (fs (list str))) -> (list str)
     (append fs (struct-names n fs
                  (list (cat n "-table-id") (cat n "-schema") (cat n "-unique-cols") (cat n "->dbrow") (cat "dbrow->" n)
+                       (cat "packed->" n)
                        (cat n "-permit-create") (cat n "-permit-update") (cat n "-changeset-create")
                        (cat n "-changeset-update") (cat n "->json") (cat n "s->json") (cat n "->json!")
                        (cat n "s->json!")))))
@@ -464,6 +481,21 @@
                        (t 'exp.mvc.schema/mvc__row-bool))))
         (cons (list rd r i) (gen-row-reads (cdr cols) r (+ i 1))))))
 
+  ;; Positional column readers for the prechecked packed row at offset p of packed bytes s.
+  (def- gen-packed-reads (cols s p i)
+    (if (null cols)
+      nil
+      (let* ((ty (col-type (car cols)))
+             (rd (cond ((eq ty 'i64) 'exp.mvc.schema/mvc__pk-i64) ((eq ty 'str) 'exp.mvc.schema/mvc__pk-str)
+                       (t 'exp.mvc.schema/mvc__pk-bool))))
+        (cons (list rd s p i) (gen-packed-reads (cdr cols) s p (+ i 1))))))
+
+  ;; exp.mvc.rowpack column tag digit string (1 int, 3 text, 4 bool), in column order.
+  (def- packed-tags (cols)
+    (if (null cols) ""
+      (let ((ty (col-type (car cols))))
+        (cat (cond ((eq ty 'i64) "1") ((eq ty 'str) "3") (t "4")) (packed-tags (cdr cols))))))
+
   ;; Quoted column type symbols, in column order.
   (def- quoted-types (cols)
     (if (null cols) nil (cons (list 'quote (col-type (car cols))) (quoted-types (cdr cols)))))
@@ -643,6 +675,11 @@
           (let ((mvc_why (exp.mvc.schema/mvc__row-check mvc_r (list ,@(quoted-types cols)))))
             (if (equal mvc_why "")
               (result/Ok (,(mksym "make-" n) ,@(gen-row-reads cols 'mvc_r 0)))
+              (result/Err mvc_why))))
+        (def ,(mksym "packed->" n) ((mvc_s str) (mvc_p i64)) -> (result/Result ,name str)
+          (let ((mvc_why (exp.mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
+            (if (equal mvc_why "")
+              (result/Ok (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
               (result/Err mvc_why))))
         (def ,(mksym n "-permit-create") ((mvc_raw exp.mvc.core/RawParams))
             -> (result/Result exp.mvc.core/PermittedParams exp.mvc.core/ParamErr)
