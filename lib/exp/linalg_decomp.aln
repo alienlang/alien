@@ -697,16 +697,28 @@
         ((res/Err _) (res/Err "linalg: numerical overflow in qr"))
         ((res/Ok out) (res/Ok (make-qrfactor (qrfactor-q q) out))))))
 
-  ;; Computes thin Householder QR. When the panel's peak leaves [1e-60, 1e60], every nonzero column is first scaled
-  ;; into [1, 2) by its own power of two (A*D = Q*(R*D)), so a tiny column beside a huge one keeps its digits instead
-  ;; of underflowing under one shared scale; an in-range panel takes the unscaled path at no extra cost.
+  ;; Largest magnitude of the column starting at lane i of a row-major panel with the given stride.
+  (def- col-max ((d f64-vec) (i i64) (n i64) (stride i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let* ((x (f64-vec-ref d i)) (v (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (col-max d (fx+ i stride) n stride (if (f64> v best) v best)))))
+
+  ;; True when every nonzero column peak from column j on lies in [1e-60, 1e60], where no reflector coefficient or
+  ;; dot product of the unscaled Householder sweep can underflow or overflow; stops at the first column outside.
+  (def- cols-in-range? ((d f64-vec) (j i64) (cols i64) (n i64)) -> bool
+    (or (fx>= j cols)
+      (let ((v (col-max d j n cols 0.0)))
+        (and (or (f64= v 0.0) (and (not (f64< v 1.0e-60)) (not (f64> v 1.0e+60)))) (cols-in-range? d (fx+ j 1) cols n)))))
+
+  ;; Computes thin Householder QR. When any nonzero column's peak leaves [1e-60, 1e60], every nonzero column is first
+  ;; scaled into [1, 2) by its own power of two (A*D = Q*(R*D)), so a tiny column beside a huge or unit one keeps its
+  ;; digits instead of losing a reflector to an underflowed coefficient; an in-range panel takes the unscaled path.
   (def qr ((a lc/Matrix)) -> (res/Result QrFactor str)
     (match (lc/mat-validate a)
       ((res/Err msg) (res/Err msg))
       ((res/Ok count)
-       (let* ((rows (lc/matrix-rows a)) (cols (lc/matrix-cols a)) (data (lc/matrix-data a))
-              (peak (lc/vec-max-abs data 0 count 0.0)))
-         (if (or (f64= peak 0.0) (and (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))))
+       (let* ((rows (lc/matrix-rows a)) (cols (lc/matrix-cols a)) (data (lc/matrix-data a)))
+         (if (cols-in-range? data 0 cols count)
            (qr-unscaled a)
            (let* ((f (col-factors (col-peaks data (lc/alloc-zeros-f64 cols) 0 0 cols) (lc/alloc-filled-f64 (fx* 4 cols) 1.0) 0))
                   (scaled (lc/make-matrix rows cols (col-scale data f (lc/alloc-zeros-f64 count) 0 0 cols 0))))
