@@ -2535,6 +2535,7 @@ export function xaeEvalProgram(forms0: unknown, genv: unknown): unknown {
   const expandedT15 = xaeT15StaticAndRewrite(expanded, smap1);
   const smap1d = xaeXatPrescanDefs(expandedT15, smap1);
   const g1 = xaeGenvWithStructs(genv, smap1d);
+  const evalForms = (al_truthy(xaeGenvCtr(genv)) ? xaeT12eWrProgram(expandedT15, smap1) : expandedT15);
   const g2 = (
     al_eq(al_at(genv, 17n), sym("check-maps"))
       ? mapPut(g1, 17n, (
@@ -2544,7 +2545,7 @@ export function xaeEvalProgram(forms0: unknown, genv: unknown): unknown {
       ))
       : g1
   );
-  const [v, ng] = xaeEvalFormsLoop(xaeTraitOrder(expandedT15), g2, null);
+  const [v, ng] = xaeEvalFormsLoop(xaeTraitOrder(evalForms), g2, null);
   const smap2 = xaeGenvStructs(ng);
   xaeImplChkPending(reverse(al_map_get_or(smap2, sym("__xat_pending_sup"), null)), smap2);
   xaeT15ChkPending(reverse(al_map_get_or(smap2, sym("__xat_t15_pending"), null)), smap2);

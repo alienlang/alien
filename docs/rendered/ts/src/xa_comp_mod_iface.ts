@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 164 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 167 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1212,7 +1212,7 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
         )
         : null
     );
-    const stub = ((al_truthy(hasret) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), rawret, rawcap, null] : (al_truthy(hasret) ? [sym("def"), sthdr, sp, sym("->"), rawret, null] : (((mvCnt > 1n) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), rawcap, null] : ((mvCnt > 1n) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null] : (al_truthy(keepCap) ? [sym("def"), sthdr, sp, rawcap, null] : [sym("def"), sthdr, sp, null])))));
+    const stub = ((al_truthy(hasret) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), rawret, rawcap, null] : (al_truthy(hasret) ? [sym("def"), sthdr, sp, sym("->"), rawret, xaXifNullBody(isgen, params, nth(4n, sig))] : (((mvCnt > 1n) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), rawcap, null] : ((mvCnt > 1n) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null] : (al_truthy(keepCap) ? [sym("def"), sthdr, sp, rawcap, null] : [sym("def"), sthdr, sp, null])))));
     return xaCat5(
       "S ",
       xaXaoEsc(fname),
@@ -1233,6 +1233,40 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
   } else {
     return null;
   }
+}
+
+/**
+ * Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
+ * `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
+ * instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
+ */
+export function xaXifNullBody(isgen: unknown, params: unknown, body: unknown): unknown {
+  if ((al_truthy(isgen) &&
+    (params === null) &&
+    pairp(body) &&
+    (tail(body) === null) &&
+    al_truthy(xaXifNullLitP(head(body))))) {
+    return head(body);
+  } else {
+    return null;
+  }
+}
+
+/** True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`. */
+export function xaXifNullLitP(b: unknown): unknown {
+  return (
+    pairp(b) &&
+    (
+      symbolp(head(b)) &&
+      (
+        al_equal(al_str(head(b)), "__xa_vec_lit") &&
+        (
+          pairp(tail(b)) &&
+          (al_bool((tail(tail(b)) === null)) && (numberp(nth(1n, b)) && al_bool((!(f64p(nth(1n, b)))))))
+        )
+      )
+    )
+  );
 }
 
 /**
@@ -1805,7 +1839,8 @@ export function xaXifApplySigIf(name: unknown, stub0: unknown, ifm: unknown, mod
   );
   const mod6 = xaScanRecordFneff(name, fneff, fneffdecl, mod5);
   const ridx = xaRestMarkerIdx(rawparams, 0n);
-  const mod7 = ((ridx < 0n) ? mod6 : xaXifRecordRest(name, ridx, mod6));
+  const mod6b = xaXifRecordXnull(name, sname, rawparams, nth(4n, sig), mod6);
+  const mod7 = ((ridx < 0n) ? mod6b : xaXifRecordRest(name, ridx, mod6b));
   if (al_equal(sname, name)) {
     return mod7;
   } else {
@@ -1815,6 +1850,26 @@ export function xaXifApplySigIf(name: unknown, stub0: unknown, ifm: unknown, mod
     } else {
       return xaXifRecordRest(sname, ridx, mod8);
     }
+  }
+}
+
+/**
+ * Records a sibling's generated nullary constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
+ * `" ?xnull:<name>"` = tag, which `xa-trdyn-null-ok-p` reads for a `(C)` call no local definition answers.
+ */
+export function xaXifRecordXnull(name: unknown, sname: unknown, rawparams: unknown, body: unknown, mod: unknown): unknown {
+  if (((rawparams === null) &&
+    pairp(body) &&
+    (tail(body) === null) &&
+    al_truthy(xaXifNullLitP(head(body))))) {
+    const tt = xaCmodTyptbl(mod);
+    const ft = ((tt === null) ? null : head(tt));
+    const st = ((tt === null) ? null : head(tail(tt)));
+    const k = nth(1n, head(body));
+    const st1 = xaSbPut((" ?xnull:" + stringDowncase(name)), k, st);
+    return xaCmodSetTyptbl(mod, [ft, xaSbPut((" ?xnull:" + stringDowncase(sname)), k, st1)]);
+  } else {
+    return mod;
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 132 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1649,7 +1649,9 @@ export function xaTrdynEvalNull(spec: unknown, rhs: unknown, env: unknown, kstk:
  * Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
  * are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
  * single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
- * definition replacing the constructor's name never matches.
+ * definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
+ * of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
+ * (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
  */
 export function xaTrdynNullOkP(rhs: unknown, ct: unknown, dt: unknown, env: unknown, state: unknown): unknown {
   const tname = (
@@ -1672,11 +1674,18 @@ export function xaTrdynNullOkP(rhs: unknown, ct: unknown, dt: unknown, env: unkn
                           ? (
                             (al_equal(ct, ("struct:" + tname)) ||
                               (pairp(ct) && al_equal(head(ct), "g") && al_equal(nth(1n, ct), tname)))
-                              ? (
-                                (!(al_vec_ref(state, 1n) === null))
-                                  ? xaTrdynNullCtorP(((al_vec_ref(state, 1n)).get(al_str(head(rhs))) ?? null), tname, al_vec_ref(state, 3n))
-                                  : null
-                              )
+                              ? (() => {
+                                const frec = (
+                                  (al_vec_ref(state, 1n) === null)
+                                    ? null
+                                    : ((al_vec_ref(state, 1n)).get(al_str(head(rhs))) ?? null)
+                                );
+                                if (((frec === null) || (pairp(frec) && al_equal(xaListLen(frec), 4n) && (nth(3n, frec) === null)))) {
+                                  return xaTrdynNullXctorP(al_str(head(rhs)), tname, al_vec_ref(state, 3n));
+                                } else {
+                                  return xaTrdynNullCtorP(frec, tname, al_vec_ref(state, 3n));
+                                }
+                              })()
                               : null
                           )
                           : null
@@ -1691,6 +1700,12 @@ export function xaTrdynNullOkP(rhs: unknown, ct: unknown, dt: unknown, env: unkn
       )
       : null
   );
+}
+
+/** Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`. */
+export function xaTrdynNullXctorP(nm: unknown, tname: unknown, st0: unknown): unknown {
+  const k = xaSbGetVal((" ?xnull:" + stringDowncase(nm)), st0);
+  return (numberp(k) && al_equal(xaSbGetVal(("datatag:" + al_str(k)), st0), ("struct:" + tname)));
 }
 
 /** Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`. */

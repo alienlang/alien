@@ -3043,13 +3043,17 @@ xa_tr_seed_loop(Forms, Ctx) ->
                                                 true -> Low_1 = string:lowercase(al_nth(1, F)),
                                                 xa_tr_seed_loop(
                                                     al_cdr(Forms),
-                                                    xa_tr_seed_variants(
-                                                        case al_pairp(al_cdr(al_cdr(al_cdr(F)))) of
-                                                            true -> al_nth(3, F);
-                                                            false -> nil
-                                                        end,
+                                                    xa_trxu_seed_vfields(
+                                                        F,
                                                         Low_1,
-                                                        xa_avl_put(("ty:" ++ Low_1), Low_1, Ctx)
+                                                        xa_tr_seed_variants(
+                                                            case al_pairp(al_cdr(al_cdr(al_cdr(F)))) of
+                                                                true -> al_nth(3, F);
+                                                                false -> nil
+                                                            end,
+                                                            Low_1,
+                                                            xa_avl_put(("ty:" ++ Low_1), Low_1, xa_tr_collect_dmeta(F, Ctx))
+                                                        )
                                                     )
                                                 );
                                                 false -> xa_tr_seed_loop(al_cdr(Forms), Ctx)

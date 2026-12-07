@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 164 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 package alien
 
@@ -1310,7 +1310,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 			if (alTruthy(hasret) && alTruthy(keepCap)) {
 				return []any{alSym("def"), sthdr, sp, alSym("->"), rawret, rawcap, nil}
 			} else if alTruthy(hasret) {
-				return []any{alSym("def"), sthdr, sp, alSym("->"), rawret, nil}
+				return []any{alSym("def"), sthdr, sp, alSym("->"), rawret, xaXifNullBody(isgen, params, nth(4, sig))}
 			} else if ((mvCnt > 1) && alTruthy(keepCap)) {
 				return []any{
 					alSym("def"),
@@ -1363,6 +1363,32 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 	} else {
 		return nil
 	}
+}
+
+// Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
+// `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
+// instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
+func xaXifNullBody(isgen any, params any, body any) any {
+	if (alTruthy(isgen) &&
+		(params == nil) &&
+		pairp(body) &&
+		(alTail(body) == nil) &&
+		alTruthy(xaXifNullLitP(alHead(body)))) {
+		return alHead(body)
+	} else {
+		return nil
+	}
+}
+
+// True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
+func xaXifNullLitP(b any) any {
+	return (pairp(b) &&
+		symbolp(alHead(b)) &&
+		alEqual(alStr(alHead(b)), "__xa_vec_lit") &&
+		pairp(alTail(b)) &&
+		(alTail(alTail(b)) == nil) &&
+		numberp(nth(1, b)) &&
+		(!(f64p(nth(1, b)))))
 }
 
 // Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
@@ -1964,7 +1990,8 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 	mod5 := func() any { if alEqual(sname, name) { return mod4 }; return xaXifRecordGfn(sname, rawptypes, rawret, retOk, fntps, needGen, mod4) }()
 	mod6 := xaScanRecordFneff(name, fneff, fneffdecl, mod5)
 	ridx := xaRestMarkerIdx(rawparams, 0)
-	mod7 := func() any { if (ridx < 0) { return mod6 }; return xaXifRecordRest(name, ridx, mod6) }()
+	mod6b := xaXifRecordXnull(name, sname, rawparams, nth(4, sig), mod6)
+	mod7 := func() any { if (ridx < 0) { return mod6b }; return xaXifRecordRest(name, ridx, mod6b) }()
 	if alEqual(sname, name) {
 		return mod7
 	} else {
@@ -1974,6 +2001,24 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 		} else {
 			return xaXifRecordRest(sname, ridx, mod8)
 		}
+	}
+}
+
+// Records a sibling's generated nullary constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
+// `" ?xnull:<name>"` = tag, which `xa-trdyn-null-ok-p` reads for a `(C)` call no local definition answers.
+func xaXifRecordXnull(name any, sname any, rawparams any, body any, mod any) any {
+	if ((rawparams == nil) &&
+		pairp(body) &&
+		(alTail(body) == nil) &&
+		alTruthy(xaXifNullLitP(alHead(body)))) {
+		tt := xaCmodTyptbl(mod)
+		ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+		st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+		k := nth(1, alHead(body))
+		st1 := xaSbPut(alCat(" ?xnull:", stringDowncase(name)), k, st)
+		return xaCmodSetTyptbl(mod, []any{ft, xaSbPut(alCat(" ?xnull:", stringDowncase(sname)), k, st1)})
+	} else {
+		return mod
 	}
 }
 

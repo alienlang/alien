@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 267 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 268 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -571,7 +571,11 @@ def xae_t12_preds_for(texpr, smap, tpset, to):
     else:
         r = xae_t12_refine_of(texpr, smap, tpset)
         if (r is None):
-            return xae_t15_rec_refine_preds(texpr, smap, tpset, to)
+            rp = xae_t15_rec_refine_preds(texpr, smap, tpset, to)
+            if (rp is None):
+                return xae_t12e_ctr_preds_for(texpr, smap, tpset, to, {})
+            else:
+                return rp
         else:
             return xae_t12_lvl_preds(tail(r), head(r), to, None)
 
@@ -2526,10 +2530,34 @@ def xae_t12_alias_part(rawt, smap, tpset, to, ret: bool):
         r = (xae_t12_refine_of(rawt, smap, tpset) if (symbolp(rawt) and (not (rawt is None))) else (xae_t12_refine_of(head(rawt), smap, tpset) if (pairp(rawt) and al_truthy(xae_t12_refine_p(rawt, smap, tpset))) else None))
         if (not (r is None)):
             return xae_t12_lvl_lets(tail(r), head(r), to, None, None)
+        elif (not al_equal(xae_t12_recal_name(rawt, smap, tpset), "")):
+            return xae_t12_rec_alias_part(rawt, smap, tpset, to)
         elif (symbolp(rawt) and (not (rawt is None))):
             return xae_t12_ctr_alias_part(rawt, smap, tpset, to)
         else:
             return None
+
+# Every field predicate of the record a record alias names (`(type E (record (:port Pos)))` or
+# `(type E (record (:port (i64 p (pos-p p)))))`, chained or generic), inline field specs included, plus any
+# alias-contributed predicates of a generic record alias's type arguments. Mirrors `xae-t12-ctr-alias-part`.
+def xae_t12_rec_alias_part(rawt, smap, tpset, to):
+    nm = xae_t12_recal_name(rawt, smap, tpset)
+    rhs = (None if al_equal(nm, "") else xae_t12_recal_rhs(nm, smap, 0))
+    arec = (None if al_equal(nm, "") else xae_lookup_alias(nm, smap))
+    rtps = (
+        xae_tparam_set(al_at(arec, 0), tpset)
+        if ((not (arec is None)) and pairp(al_at(arec, 0)))
+        else tpset
+    )
+    own = (
+        None
+        if (rhs is None)
+        else xae_t12_ctr_full_parts([rhs], smap, rtps, to, None, map_put({}, nm, True), 0)
+    )
+    if pairp(rawt):
+        return append(own, xae_t12_alias_parts(tail(rawt), smap, tpset, to, None))
+    else:
+        return own
 
 # Every element and key predicate of the container a container alias name declares (`(type Evens (list Even))`,
 # chained or nullable), inline element specs included: the declaration is expanded at the use site. nil for a type
@@ -2545,18 +2573,20 @@ def xae_t12_ctr_alias_part(rawt, smap, tpset, to):
         else:
             return xae_t12_ctr_full_parts([rhs], smap, tpset, to, None, map_put({}, nm, True), 0)
 
-# The target the non-generic alias `nm` declares, followed through plain alias chains (16 hops), when it is a container
-# or a nullable container whose elements may be refined; nil otherwise.
+# The target the non-generic alias `nm` declares, followed through plain and nullable alias chains (16 hops), when it
+# is a container or a nullable container whose elements may be refined; nil otherwise.
 def xae_t12_ctr_alias_rhs(nm: str, smap, n: int):
     arec = (None if (n > 16) else xae_lookup_alias(nm, smap))
     if ((arec is None) or (not (al_at(arec, 0) is None))):
         return None
-    elif pairp(xae_t12_ctr_ref_elems(xae_t12_unwrap_opt(al_at(arec, 1)), smap)):
-        return al_at(arec, 1)
-    elif (symbolp(al_at(arec, 1)) and (not (al_at(arec, 1) is None))):
-        return xae_t12_ctr_alias_rhs(string_downcase(str(al_at(arec, 1))), smap, al_wrap((n + 1)))
     else:
-        return None
+        u = xae_t12_unwrap_opt(al_at(arec, 1))
+        if pairp(xae_t12_ctr_ref_elems(u, smap)):
+            return al_at(arec, 1)
+        elif (symbolp(u) and (not (u is None))):
+            return xae_t12_ctr_alias_rhs(string_downcase(str(u)), smap, al_wrap((n + 1)))
+        else:
+            return None
 
 # Worker of `xae-t12-ctr-alias-part` over a worklist of types as written: the predicate levels of every refined alias
 # and inline refinement spec found through `(? ...)` wrappers, container elements, record fields and container aliases
@@ -2570,13 +2600,46 @@ def xae_t12_ctr_full_parts(todo, smap, tpset, to, acc, seen, n: int):
         if (symbolp(u) and (not (u is None))):
             nm = string_downcase(str(u))
             r = xae_t12_refine_of(u, smap, tpset)
-            crhs = (None if ((nm in seen) or (nm in tpset)) else xae_t12_ctr_alias_rhs(nm, smap, 0))
+            rnm = ("" if ((not (r is None)) or (nm in seen)) else xae_t12_recal_name(u, smap, tpset))
+            crhs = (
+                None
+                if ((not (r is None)) or (not al_equal(rnm, "")) or (nm in seen) or (nm in tpset))
+                else xae_t12_ctr_alias_rhs(nm, smap, 0)
+            )
             if (not (r is None)):
                 return xae_t12_ctr_full_parts(rest, smap, tpset, to, append(acc, xae_t12_lvl_lets(tail(r), head(r), to, None, None)), seen, al_wrap((n + 1)))
+            elif (not al_equal(rnm, "")):
+                arec = xae_lookup_alias(rnm, smap)
+                rtps = (
+                    xae_tparam_set(al_at(arec, 0), tpset)
+                    if ((not (arec is None)) and pairp(al_at(arec, 0)))
+                    else tpset
+                )
+                acc1 = xae_t12_ctr_full_parts([xae_t12_recal_rhs(rnm, smap, 0)], smap, rtps, to, acc, map_put(seen, rnm, True), al_wrap((n + 1)))
+                return xae_t12_ctr_full_parts(rest, smap, tpset, to, acc1, map_put(seen, rnm, True), al_wrap((n + 1)))
             elif (not (crhs is None)):
                 return xae_t12_ctr_full_parts(cons(crhs, rest), smap, tpset, to, acc, map_put(seen, nm, True), al_wrap((n + 1)))
             else:
                 return xae_t12_ctr_full_parts(rest, smap, tpset, to, acc, seen, al_wrap((n + 1)))
+        elif (not al_equal(xae_t12_recal_name(u, smap, tpset), "")):
+            rnm = xae_t12_recal_name(u, smap, tpset)
+            acc1 = (
+                acc
+                if (rnm in seen)
+                else (
+                    lambda arec:
+                        (
+                            lambda rtps:
+                                xae_t12_ctr_full_parts([xae_t12_recal_rhs(rnm, smap, 0)], smap, rtps, to, acc, map_put(seen, rnm, True), al_wrap((n + 1)))
+                        )((
+                                xae_tparam_set(al_at(arec, 0), tpset)
+                                if ((not (arec is None)) and pairp(al_at(arec, 0)))
+                                else tpset
+                            ))
+                )(xae_lookup_alias(rnm, smap))
+            )
+            acc2 = (append(acc1, xae_t12_alias_parts(tail(u), smap, tpset, to, None)) if pairp(u) else acc1)
+            return xae_t12_ctr_full_parts(rest, smap, tpset, to, acc2, map_put(seen, rnm, True), al_wrap((n + 1)))
         elif al_truthy(xae_t12_refine_p(u, smap, tpset)):
             return xae_t12_ctr_full_parts(cons(head(u), rest), smap, tpset, to, append(acc, xae_t12_lvl_lets(tail(tail(u)), string_downcase(str(head(tail(u)))), to, None, None)), seen, al_wrap((n + 1)))
         elif pairp(xae_t12_ctr_ref_elems(u, smap)):
@@ -3455,7 +3518,15 @@ def xae_t12_sc_push_sig(m, env, stk, smap):
 def xae_t12_sc_chk_node(x, hs: str, env, smap):
     tps = tail(env)
     if al_equal(hs, "lambda"):
-        return xae_t12_sc_chk_sig(xae_t12_nth_or(1, x), xae_t12_tail(2, x), smap, tps, 3)
+        ps = xae_t12_nth_or(1, x)
+        rest = xae_t12_tail(2, x)
+        locals = xae_t12_fv_add_names(ps, head(env))
+        xae_t12_sc_chk_sig(ps, rest, smap, tps, 3)
+        xae_t12_hy_chk_binders(ps, locals, smap, tps, "lambda")
+        if al_truthy(xae_t12_arrow_p(rest)):
+            return xae_t12_hy_chk_ret(head(tail(rest)), map_put(locals, "__xa_lrr", True), smap, tps, "lambda")
+        else:
+            return True
     elif (al_equal(hs, "let") or al_equal(hs, "par-let")):
         return xae_t12_sc_chk_let(xae_t12_nth_or(1, x), hs, head(env), smap, tps)
     elif al_equal(hs, "let*"):
@@ -3664,17 +3735,21 @@ def xae_t12_recal_name(u, smap, tpset) -> str:
     else:
         return s
 
-# The record form alias `nm` declares, followed through plain alias chains (16 hops) and as written, or nil.
+# The record form alias `nm` declares, followed through plain and (for 0-arity aliases) nullable alias chains (16 hops)
+# and as written, or nil.
 def xae_t12_recal_rhs(nm: str, smap, n: int):
     arec = (None if (n > 16) else xae_lookup_alias(nm, smap))
     if (arec is None):
         return None
-    elif al_truthy(xae_t15_record_form_p(al_at(arec, 1))):
-        return al_at(arec, 1)
-    elif (symbolp(al_at(arec, 1)) and (not (al_at(arec, 1) is None))):
-        return xae_t12_recal_rhs(string_downcase(str(al_at(arec, 1))), smap, al_wrap((n + 1)))
     else:
-        return None
+        rhs = al_at(arec, 1)
+        u = (xae_t12_unwrap_opt(rhs) if (al_at(arec, 0) is None) else rhs)
+        if al_truthy(xae_t15_record_form_p(u)):
+            return u
+        elif (symbolp(u) and (not (u is None))):
+            return xae_t12_recal_rhs(string_downcase(str(u)), smap, al_wrap((n + 1)))
+        else:
+            return None
 
 # Lowercase name of the container alias `u` names (`xae-t12-ctral-rhs`), or ""; a type parameter of `tpset` names no
 # alias. Mirrors the compiler's `xa-ref-ctral-name`.
@@ -3686,17 +3761,19 @@ def xae_t12_ctral_name(u, smap, tpset) -> str:
         return s
 
 # The container or nullable `(? T)` form the non-generic alias `nm` declares (`xae-t12-ctr-form-p`), followed through
-# plain alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
+# plain and nullable alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
 def xae_t12_ctral_rhs(nm: str, smap, n: int):
     arec = (None if (n > 16) else xae_lookup_alias(nm, smap))
     if ((arec is None) or (not (al_at(arec, 0) is None))):
         return None
-    elif al_truthy(xae_t12_ctr_form_p(al_at(arec, 1), smap)):
-        return al_at(arec, 1)
-    elif (symbolp(al_at(arec, 1)) and (not (al_at(arec, 1) is None))):
-        return xae_t12_ctral_rhs(string_downcase(str(al_at(arec, 1))), smap, al_wrap((n + 1)))
     else:
-        return None
+        u = xae_t12_unwrap_opt(al_at(arec, 1))
+        if al_truthy(xae_t12_ctr_form_p(al_at(arec, 1), smap)):
+            return al_at(arec, 1)
+        elif (symbolp(u) and (not (u is None))):
+            return xae_t12_ctral_rhs(string_downcase(str(u)), smap, al_wrap((n + 1)))
+        else:
+            return None
 
 # Qualifies a refinement spec annotation written inside lexical scope `lex`: the base as a type, and every predicate
 # as an expression with `lex` and the binder in scope, so a predicate calling a module helper names it qualified

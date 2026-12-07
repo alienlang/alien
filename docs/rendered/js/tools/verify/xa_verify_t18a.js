@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2332,7 +2332,10 @@ function xanT18aVcMatchPat(pat, sv, sk0, env, st, genv, trustInv) {
   } else if (al_eq(head(pat), sym("__xt18a_ty"))) {
     const ty = head(tail(head(tail(pat))));
     return xanLetOk(
-      (c(xanT18aTyClass(ty, genv)))(sp(xanT18aTySplit(c, ty, sv, sk0, st))),
+      (c(xanT18aTyClass(ty, genv)))(
+        cs(xanT18aBoolCases(sv, sk0, st)),
+        sp(xanT18aTySplitSts(c, ty, sv, sk0, cs, null, null))
+      ),
       xanT18aTySubs(nth(2n, pat), al_at(sp, 0n), env, genv, trustInv, null, al_at(sp, 1n))
     );
   } else if (al_eq(head(pat), sym("__xt18a_srec"))) {
@@ -2343,6 +2346,71 @@ function xanT18aVcMatchPat(pat, sv, sk0, env, st, genv, trustInv) {
       cons(true, [al_at(r, 0n), xanAppendFast(al_at(mv, 1n), al_at(r, 1n))])
     );
   }
+}
+
+/** Type pattern split over several states: `(cons t (vec matched-values fall-states))` as `xan-t18a-ty-split`. */
+// local
+function xanT18aTySplitSts(c, ty, sv, sk0, sts, macc, facc) {
+  if ((sts === null)) {
+    return cons(true, [macc, facc]);
+  } else {
+    return xanLetOk(
+      (r(xanT18aTySplit(c, ty, sv, sk0, head(sts))))(),
+      xanT18aTySplitSts(c, ty, sv, sk0, tail(sts), xanAppendFast(macc, al_at(r, 0n)), xanAppendFast(facc, al_at(r, 1n)))
+    );
+  }
+}
+
+/**
+ * Case split of a validated scrutinee with a `bool` member (a validated `bool` is exactly `t` or `nil`): the value is
+ * `t` (symbol tag), `nil` (null tag) or, when other members remain, neither (tagged by those members when each has a
+ * disjoint tag), so the `t` and `nil` arms of a typed match each close their half. An unvalidated value is not split.
+ */
+// local
+function xanT18aBoolCases(sv, sk0, st) {
+  const ms = (al_truthy(xanUtdP(sk0)) ? null : xanT18aMembers(xanT18aBase(sk0)));
+  if ((!(al_truthy(member(sym("bool"), ms))))) {
+    return cons(true, [st]);
+  } else {
+    const root = xanVcNarrowRootVid(sv, al_at(st, 1n));
+    const others = xanT18aFilter(((m) => {
+      return al_bool((!(al_eq(m, sym("bool")))));
+    }), ms);
+    const tags = xanT18aNoTags(others, xanListMap(
+      ((m) => {
+        return sym("no");
+      }),
+      others
+    ), null);
+    const rest = xanT18aBoolNe(sv, root, st);
+    const rs = ((others === null) ? null : ((tags === null) ? [rest] : xanListMap(
+      ((tg) => {
+        return xanStAssertValTagEq(rest, root, tg);
+      }),
+      tags
+    )));
+    return xanVcPruneStates(
+      cons(
+        xanT18aBoolIs(sv, root, xanStTrueId(), 3n, st),
+        cons(xanT18aBoolIs(sv, root, xanStFalseId(), 14n, st), rs)
+      ),
+      null
+    );
+  }
+}
+
+/** State where the scrutinee (its narrowed view and root term alike, one runtime value) is the boolean term `b`. */
+// local
+/** @param {bigint} b @param {bigint} tag */
+function xanT18aBoolIs(sv, root, b, tag, st) {
+  return xanStAssertValTagEq(xanStAddTeq(xanStAddTeq(st, sv, b), root, b), root, tag);
+}
+
+/** State where the scrutinee is neither `t` nor `nil`. */
+// local
+function xanT18aBoolNe(sv, root, st) {
+  const s1 = xanStAddTne(xanStAddTne(st, sv, xanStTrueId()), sv, xanStFalseId());
+  return xanStAddTne(xanStAddTne(s1, root, xanStTrueId()), root, xanStFalseId());
 }
 
 /**

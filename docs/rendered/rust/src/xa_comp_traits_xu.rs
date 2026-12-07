@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -48,6 +48,107 @@ pub fn xa_trxu_pimpl_head_p(h: Val) -> Val {
 /// Tests whether a head names a default-method transport record or its refusal.
 pub fn xa_trxu_tdef_head_p(h: Val) -> Val {
     xa_str_in(h, "__xa_tdef_meta", "__xa_tdef_none")
+}
+
+/// Records the variant field types of a sibling ADT from its `__xa_data_meta` (`vf:` entries, as a local `data`
+/// declaration does): slot 3 names each variant's fields, slot 6 keeps their raw types under the slot 5 type
+/// parameters. Pass B then types a sibling's variant arguments and wraps its nullary `(C)` at an expected instance
+/// (`xa-trdyn-null-wrap`); the checker still proves the callee a generated constructor. No `acc:` entry is added: a
+/// sibling accessor's result is instantiated from its interface stub (`xa-trxu-xf-ty`), never read as an open `a`.
+pub fn xa_trxu_seed_vfields(f: Val, tlow: Val, ctx: Val) -> Val {
+    let vs = xa_nth_safe(3, f);
+    let raws = xa_nth_safe(6, f);
+    let tps = xa_nth_safe(5, f);
+    if (pairp(vs).is_none() ||
+        pairp(raws).is_none() ||
+        xa_proper_list_p(tps).is_none() ||
+        xa_trxu_strs_p(tps).is_none()) {
+        ctx
+    } else {
+        xa_trxu_note_vfields(tlow, xa_trxu_meta_vdecls(vs, raws, None), xa_trxu_lows(tps, None), ctx)
+    }
+}
+
+/// `vf:<variant>` field records of rebuilt sibling variant declarations `(C (field T) ...)`.
+pub fn xa_trxu_note_vfields(tlow: Val, vds: Val, tvs: Val, ctx: Val) -> Val {
+    if vds.is_none() {
+        ctx
+    } else {
+        xa_trxu_note_vfields(tlow, tail(vds), tvs, xa_trmp_note_fields(
+            concat("vf:", string_downcase(head(head(vds)).to_string())),
+            tlow,
+            tvs,
+            tail(head(vds)),
+            ctx
+        ))
+    }
+}
+
+/// Lowercased copies of the strings `xs`.
+pub fn xa_trxu_lows(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_trxu_lows(tail(xs), cons(string_downcase(head(xs)), acc))
+    }
+}
+
+/// Variant declarations `(C (field T) ...)` rebuilt from a data meta's descriptors `("c" tag (field ...) ...)` and raw
+/// variants `("c" T ...)`, pairing them by name; a variant whose field names and types disagree in count is skipped.
+pub fn xa_trxu_meta_vdecls(vs: Val, raws: Val, acc: Val) -> Val {
+    if (pairp(vs).is_none() || pairp(raws).is_none()) {
+        reverse(acc)
+    } else {
+        let v = head(vs);
+        let r = head(raws);
+        let ok = if pairp(v) {
+            if stringp(head(v)) {
+                if pairp(tail(v)) {
+                    if pairp(r) {
+                        if stringp(head(r)) {
+                            if (head(v) == head(r)) {
+                                if al_truthy(&(xa_proper_list_p(xa_nth_safe(2, v)))) {
+                                    if al_truthy(&(xa_proper_list_p(tail(r)))) {
+                                        (xa_list_len(xa_nth_safe(2, v)) == xa_list_len(tail(r)))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_trxu_meta_vdecls(tail(vs), tail(raws), if al_truthy(&(ok)) {
+            cons(cons(string_to_symbol(head(v)), xa_trxu_zip_fields(xa_nth_safe(2, v), tail(r), None)), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// `(name type)` field entries from parallel name and raw type lists.
+pub fn xa_trxu_zip_fields(ns: Val, ts: Val, acc: Val) -> Val {
+    if (ns.is_none() || ts.is_none()) {
+        reverse(acc)
+    } else {
+        xa_trxu_zip_fields(tail(ns), tail(ts), cons(vec![head(ns), head(ts)], acc))
+    }
 }
 
 /// Tests whether a metadata form is any Wave-T18E transport record.

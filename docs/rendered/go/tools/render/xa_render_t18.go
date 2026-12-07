@@ -242,7 +242,8 @@ func xarT18Variants(vs any, owner any, index map[any]any, acc any) map[any]any {
 	}
 }
 
-// Keep raw aliases and nominal declarations available before target erasure.
+// Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
+// header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
 // local
 func xarT18Aliases(forms any, acc map[any]any) map[any]any {
 	if (!pairp(forms)) {
@@ -250,7 +251,8 @@ func xarT18Aliases(forms any, acc map[any]any) map[any]any {
 	} else {
 		f := alHead(forms)
 		h := func() any { if pairp(f) { return alHead(f) }; return nil }()
-		name := func() any { if pairp(f) { return alHead(alTail(f)) }; return nil }()
+		raw := func() any { if pairp(f) { return alHead(alTail(f)) }; return nil }()
+		name := func() any { if (pairp(raw) && (!(alEq(h, alSym("type")))) && symbolp(alHead(raw))) { return alHead(raw) }; return raw }()
 		return xarT18Aliases(
 			alTail(forms),
 			func() any {
@@ -491,6 +493,10 @@ func xarT18TypeTest(ty any, v any, aliases map[any]any, seen map[any]any, lang s
 		return xarT18Kind(ty, v)
 	} else if alEq(alHead(ty), alSym("quote")) {
 		return xarT18Equal(v, ty)
+	} else if (symbolp(alHead(ty)) && alHas(aliases, alCat("data:", alStr(alHead(ty))))) {
+		return xarT18NominalAny(alGet(aliases, alCat("data:", alStr(alHead(ty)))), v, nil)
+	} else if (symbolp(alHead(ty)) && alHas(aliases, alCat("struct:", alStr(alHead(ty))))) {
+		return xarT18Op(alSym("__xar_t18_nominal"), alHead(ty), v)
 	} else if alEq(alHead(ty), alSym("?")) {
 		return []any{
 			alSym("or"),

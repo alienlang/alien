@@ -1375,11 +1375,12 @@ pub fn xa_rec_refine_one(ftype: Val, to: Val, rtab: Val, tnames: Val, tpset: Val
     }
 }
 
-/// Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+/// Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined (or the
+/// name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling);
 /// the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
 /// expansion reduces refined field aliases to their base later.
 pub fn xa_rec_refine_pred(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val, ratab: Val) -> Val {
-    let rt = xa_rec_refine_target(rawt, ratab);
+    let rt = xa_ref_recal_tgt(rawt, ratab, tpset);
     if rt.is_none() {
         None
     } else {

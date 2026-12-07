@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 85 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -31,6 +31,13 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
 function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -1165,8 +1172,26 @@ function xaMtyClip(idxs, ms, term, cx, acc) {
     return reverse(acc);
   } else {
     const m = nth(head(idxs), ms);
-    return xaMtyClip(tail(idxs), ms, term, cx, cons((al_truthy(xaMtySubP(m, term, cx)) ? m : term), acc));
+    return xaMtyClip(tail(idxs), ms, term, cx, cons(((al_truthy(xaMtySubP(m, term, cx)) || al_truthy(xaMtySameAdtP(m, term, cx))) ? m : term), acc));
   }
+}
+
+/**
+ * True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
+ * arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
+ */
+function xaMtySameAdtP(m, term, cx) {
+  const d = xaGtypDeref(m, nth(0n, cx));
+  return (
+    stringp(term) &&
+    (
+      pairp(d) &&
+      (
+        al_equal(head(d), "g") &&
+        (pairp(tail(d)) && (stringp(nth(1n, d)) && al_equal(term, ("struct:" + nth(1n, d)))))
+      )
+    )
+  );
 }
 
 /** Residual atoms of type `st` after the prior unguarded arm summaries `pri`, with its members: `(atoms . ms)`. */
@@ -1192,11 +1217,49 @@ function xaMtyChkAdmAt(st, spec, cx) {
  */
 function xaMtyBinderType(st, rawt, pri, cx) {
   const tr = xaMtyTyTerm(rawt, cx);
-  const term = head(tr);
+  const term = xaMtyOpenAdt(head(tr), cx);
   const rs = xaMtyResidual(st, pri, cx);
   const tms = xaMtyMembers(term, nth(0n, cx));
   const idxs = xaMtyResIdx(head(rs), tail(rs), tms, cx, null);
   return xaMtyJoinAll(xaMtyClip(idxs, tail(rs), term, cx, null), term, nth(3n, cx));
+}
+
+/**
+ * A bare `"struct:<n>"` naming a parameterized ADT with no effect parameter becomes `(n ? ...)`, so an `any` member
+ * clipped to a variant arm's type still reaches that ADT's accessors; any other type is returned unchanged.
+ */
+function xaMtyOpenAdt(term, cx) {
+  const n = (
+    (stringp(term) && (al_len(term) > 7n) && al_equal(al_sub(term, 0n, 7n), "struct:"))
+      ? al_sub(term, 7n, al_len(term))
+      : ""
+  );
+  const tm = (al_equal(n, "") ? null : xaSbGetVal((" ?typmeta:" + n), nth(1n, cx)));
+  if ((pairp(tm) && (nth(0n, tm) > 0n) && al_truthy(xaMtyNoEffParamsP(nth(1n, tm))))) {
+    return ["g", n, xaMtyNils(nth(0n, tm), null)];
+  } else {
+    return term;
+  }
+}
+
+/** True when no declared parameter name carries the effect `!` prefix. */
+function xaMtyNoEffParamsP(ps) {
+  if ((ps === null)) {
+    return true;
+  } else if ((stringp(head(ps)) && (al_len(head(ps)) > 0n) && al_equal(al_at(head(ps), 0n), 33n))) {
+    return null;
+  } else {
+    return xaMtyNoEffParamsP(tail(ps));
+  }
+}
+
+/** A list of `n` gradual (`nil`) type arguments. */
+function xaMtyNils(n, acc) {
+  if ((n > 0n)) {
+    return xaMtyNils((n - 1n), cons(null, acc));
+  } else {
+    return acc;
+  }
 }
 
 /**

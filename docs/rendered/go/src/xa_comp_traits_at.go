@@ -1260,12 +1260,18 @@ func xaTratIfaceMetaNames(as any, acc any) any {
 	}
 }
 
-// Tests whether a type mentions a projection over a name of `atset`.
+// Tests whether a type mentions a projection over a name of `atset`. The left side of a dyn binding
+// `(= (Elem) T)` names an associated type, not a projection, so only its right side is scanned.
 func xaTratIfaceProjP(stk any, atset any) any {
 	if (stk == nil) {
 		return nil
 	} else if (pairp(alHead(stk)) == nil) {
 		return xaTratIfaceProjP(alTail(stk), atset)
+	} else if (symbolp(alHead(alHead(stk))) &&
+		alEqual(alStr(alHead(alHead(stk))), "=") &&
+		pairp(alTail(alHead(stk))) &&
+		pairp(alTail(alTail(alHead(stk))))) {
+		return xaTratIfaceProjP(alCons(alTail(alTail(alHead(stk))), alTail(stk)), atset)
 	} else if (symbolp(alHead(alHead(stk))) &&
 		(!(alHead(alHead(stk)) == nil)) &&
 		alTruthy(xaSbHasP(stringDowncase(alStr(alHead(alHead(stk)))), atset))) {

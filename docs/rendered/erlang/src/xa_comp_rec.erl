@@ -1390,11 +1390,12 @@ xa_rec_refine_one(Ftype, To, Rtab, Tnames, Tpset, Ctx, Ratab, Depth) ->
         end
     end.
 
-%% Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+%% Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined (or the
+%% name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling);
 %% the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
 %% expansion reduces refined field aliases to their base later.
 xa_rec_refine_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx, Ratab) ->
-    Rt = xa_rec_refine_target(Rawt, Ratab),
+    Rt = xa_ref_recal_tgt(Rawt, Ratab, Tpset),
     case (Rt =:= nil orelse Rt =:= []) of
         true -> nil;
         false ->
