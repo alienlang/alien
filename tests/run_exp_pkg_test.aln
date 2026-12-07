@@ -1168,7 +1168,7 @@
 (def- crypto-modules ()
   (list "crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct"
         "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem" "crypto_mldsa_ntt" "crypto_mldsa"
-        "crypto_slhdsa" "crypto_hpke" "crypto_scram" "webauth_jwks"))
+        "crypto_slhdsa" "crypto_hpke" "crypto_scram" "webauth_jwks" "crypto_p256"))
 
 ;; Compiles each named pure lib/exp/ crypto module standalone at -O2 with --caps none --strict-types.
 (def- run-crypto-compiles (repo-dir alien tmp-dir mods tally) (!io !exec)
@@ -1180,7 +1180,7 @@
               "--bin" (sh/path-join tmp-dir (cat (car mods) "_core")))
         nil nil tally))))
 
-;; Pure tests/crypto/ suites (name file marker): scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, and the
+;; Pure tests/crypto/ suites (name file marker): scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, and the
 ;; Wycheproof-derived classical corpus and ACVP-style PQC known-answer suites.
 (def- crypto-suites ()
   (list (list "crypto_scalar25519" "tests/crypto/scalar25519_test.aln" "ALL_TESTS_PASSED")
@@ -1189,7 +1189,8 @@
         (list "crypto_pqc_mlkem" "tests/crypto/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_pqc_mldsa" "tests/crypto/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
         (list "crypto_pqc_slhdsa_hpke" "tests/crypto/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
-        (list "crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))
+        (list "crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")
+        (list "crypto_p256_fast" "tests/crypto/p256_fast_test.aln" "ALL_TESTS_PASSED")))
 
 ;; Runs one pure crypto suite on AArch64 -O2 under qemu-aarch64 with its expected success marker.
 (def- run-crypto-suite-a64 (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
