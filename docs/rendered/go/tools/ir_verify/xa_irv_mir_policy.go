@@ -1188,7 +1188,9 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bits_to_f64") ||
 			alEqual(nm, "rt_b_bytes_ascii_upcase") ||
 			alEqual(nm, "rt_b_bytes_ascii_downcase") ||
-			alEqual(nm, "rt_b_bytes_keccak_f1600")) {
+			alEqual(nm, "rt_b_bytes_keccak_f1600") ||
+			alEqual(nm, "rt_b_bytes_sha512") ||
+			alEqual(nm, "rt_b_bytes_sha384")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_bytes_u32_at") ||
 			alEqual(nm, "rt_b_bytes_u64_at") ||

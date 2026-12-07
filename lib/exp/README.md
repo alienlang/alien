@@ -359,7 +359,7 @@ Pure, zero-dependency RFC-verified cryptography suite (imports only `result`):
   - `base64-encode`, `base64-decode`, `base64url-encode`, `base64url-decode`, `base64url-nopad-encode`, `base64url-nopad-decode`: strict alphabet enforcement (`+/` vs `-_`), canonical `=` padding validation, and zero trailing-bit checks.
   - All eight codecs run in linear time and build their output in page strings of 1024 pieces, so peak memory stays a small multiple of the data (decoding 16 MB of Base64 peaks at about 100 MB instead of 883 MB); `tests/exp_crypto_mem_test.aln` bounds it.
 - **Hashes, MAC & KDFs (FIPS 180-4, RFC 2104 / 4231 / 5869 / 2898 / 6070)**:
-  - `sha256`, `sha256-hex`, `sha512`, `sha512-hex`: streaming zero-copy block hashing; SHA-512 uses exact split 32+32-bit unsigned 64-bit arithmetic with zero 61-bit fixnum truncation.
+  - `sha256`, `sha256-hex`, `sha512`, `sha512-hex`, `sha384`, `sha384-hex`: zero-copy block hashing; SHA-512 and SHA-384 call the `bytes-sha512` / `bytes-sha384` runtime builtins (AArch64 `SHA512H`, x86-64 BMI2 + AVX, portable fallback).
   - `sha256-chunks`: hashes a list of byte strings with the portable scalar compressor, carrying a partial block without concatenating the input.
   - `hmac-sha256`, `hmac-sha256-hex`, `hmac-sha512`, `hmac-sha512-hex`: handles keys shorter and longer than block size (64 / 128 bytes).
   - `hkdf-extract`, `hkdf-expand`, `hkdf-sha256`: RFC 5869 Extract/Expand over SHA-256; `hkdf-expand` and `hkdf-sha256` take `(prk info length)` and `(salt ikm info length)`, rejecting `length < 0` or `length > 255 * 32` with `(res/Err ...)`.

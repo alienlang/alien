@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 44 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6,11 +6,12 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Data definitions for AEAD and Keccak: lazy CPUID flag word, public AES Rcon, Keccak iota constants, and error
-# strings.
+# Data definitions for AEAD, Keccak and SHA-512: lazy CPUID flag words, public AES Rcon, Keccak iota constants,
+# SHA-512 round constants and initial values, and error strings.
 def xa_air_rt_w1d_aead_data():
     return xa_append_fast(
         [
@@ -26,7 +27,10 @@ def xa_air_rt_w1d_aead_data():
             ],
             [sym("data"), "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
         ],
-        xa_append_fast(xa_air_rt_w1d_keccak_data(), xa_air_rt_w1d_pq_data())
+        xa_append_fast(
+            xa_air_rt_w1d_keccak_data(),
+            xa_append_fast(xa_air_rt_w1d_pq_data(), xa_air_rt_w1d_sha512_data())
+        )
     )
 
 # Keccak data: the 24 FIPS 202 iota round constants as little-endian 64-bit slots and the parameter error string.
@@ -1729,9 +1733,10 @@ def xa_air_rt_w1d_aead_aes_builtins():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
+            [sym("store"), sym("i64"), sym("ctx"), 72, [sym("call"), "rt_w1d_aead_hw_flags"]],
             [
                 sym("if"),
-                [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 2], 0],
+                [sym("!="), [sym("and"), [sym("load"), sym("i64"), sym("ctx"), 72], 2], 0],
                 [
                     sym("if"),
                     [sym("=="), sym("nr"), 14],
@@ -1896,7 +1901,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                         [
                             [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", [sym("+"), sym("plen"), 16]]],
                             [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]],
-                            [sym("ctx"), sym("ptr"), [sym("alloca"), 72]]
+                            [sym("ctx"), sym("ptr"), [sym("alloca"), 80]]
                         ],
                         [
                             sym("store"),
@@ -2030,7 +2035,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                             [
                                 [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("clen")]],
                                 [sym("cp"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("ct")], 2], 16]],
-                                [sym("ctx"), sym("ptr"), [sym("alloca"), 72]]
+                                [sym("ctx"), sym("ptr"), [sym("alloca"), 80]]
                             ],
                             [
                                 sym("store"),
@@ -2139,13 +2144,55 @@ def xa_air_rt_w1d_aead_aes_builtins():
         ]
     ]
 
-# ChaCha20-Poly1305 XOR dispatcher and seal/open builtin entrypoints.
+# ChaCha20-Poly1305 hardware-leaf adapter and seal/open builtin entrypoints.
 # local
 def xa_air_rt_w1d_aead_cc_builtins():
     return [
         [
             sym("routine"),
-            "rt_w1d_chacha20_xor_dispatch",
+            "rt_w1d_cc_aead_hw",
+            [
+                [sym("ctx"), sym("ptr")],
+                [sym("inp"), sym("i64")],
+                [sym("ilen"), sym("i64")],
+                [sym("outp"), sym("i64")],
+                [sym("isdec"), sym("i64")],
+                [sym("otk"), sym("ptr")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("store"), sym("i64"), sym("ctx"), 32, sym("inp")],
+            [sym("store"), sym("i64"), sym("ctx"), 40, sym("ilen")],
+            [sym("store"), sym("i64"), sym("ctx"), 48, sym("outp")],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("ctx"),
+                56,
+                [
+                    sym("if"),
+                    [sym("=="), sym("isdec"), 0],
+                    [sym("+"), sym("outp"), sym("ilen")],
+                    [sym("+"), sym("inp"), sym("ilen")]
+                ]
+            ],
+            [sym("store"), sym("i64"), sym("ctx"), 64, sym("isdec")],
+            [sym("store"), sym("i64"), sym("ctx"), 72, [sym("ptr->i64"), sym("otk")]],
+            [sym("store"), sym("i64"), sym("ctx"), 80, [sym("call"), "rt_w1d_aead_hw_flags"]],
+            [
+                sym("let"),
+                [[sym("rc"), sym("i64"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]],
+                [sym("store"), sym("i64"), sym("otk"), 0, 0],
+                [sym("store"), sym("i64"), sym("otk"), 8, 0],
+                [sym("store"), sym("i64"), sym("otk"), 16, 0],
+                [sym("store"), sym("i64"), sym("otk"), 24, 0],
+                [sym("ret"), sym("rc")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_chacha20_xor_simd",
             [
                 [sym("kp"), sym("i64")],
                 [sym("np"), sym("i64")],
@@ -2158,13 +2205,13 @@ def xa_air_rt_w1d_aead_cc_builtins():
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
-                [[sym("done"), sym("i64"), 0], [sym("ctr"), sym("i64"), 1]],
+                [[sym("done"), sym("i64"), 0]],
                 [
                     sym("if"),
                     [
                         sym("and"),
                         [sym(">="), sym("ilen"), 256],
-                        [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 4], 0]
+                        [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 32], 0]
                     ],
                     [
                         sym("let"),
@@ -2175,8 +2222,7 @@ def xa_air_rt_w1d_aead_cc_builtins():
                         [sym("store"), sym("i64"), sym("ctx"), 24, sym("inp")],
                         [sym("store"), sym("i64"), sym("ctx"), 32, sym("ilen")],
                         [sym("store"), sym("i64"), sym("ctx"), 40, sym("outp")],
-                        [sym("set!"), sym("done"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]],
-                        [sym("set!"), sym("ctr"), [sym("+"), 1, [sym("shr"), sym("done"), 6]]]
+                        [sym("set!"), sym("done"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]
                     ]
                 ],
                 [
@@ -2187,13 +2233,31 @@ def xa_air_rt_w1d_aead_cc_builtins():
                         "rt_w1d_chacha20_xor_sw",
                         sym("kp"),
                         sym("np"),
-                        sym("ctr"),
+                        [sym("+"), 1, [sym("shr"), sym("done"), 6]],
                         [sym("+"), sym("inp"), sym("done")],
                         [sym("-"), sym("ilen"), sym("done")],
                         [sym("+"), sym("outp"), sym("done")]
                     ]
                 ]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_cc_ctx_init",
+            [
+                [sym("ctx"), sym("ptr")],
+                [sym("kp"), sym("i64")],
+                [sym("np"), sym("i64")],
+                [sym("ap"), sym("i64")],
+                [sym("alen"), sym("i64")]
+            ],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [sym("store"), sym("i64"), sym("ctx"), 0, sym("kp")],
+            [sym("store"), sym("i64"), sym("ctx"), 8, sym("np")],
+            [sym("store"), sym("i64"), sym("ctx"), 16, sym("ap")],
+            [sym("store"), sym("i64"), sym("ctx"), 24, sym("alen")]
         ],
         [
             sym("routine"),
@@ -2283,10 +2347,29 @@ def xa_air_rt_w1d_aead_cc_builtins():
                         [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                         [
                             sym("if"),
+                            [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 4], 0],
+                            [
+                                sym("let"),
+                                [[sym("ctx"), sym("ptr"), [sym("alloca"), 88]]],
+                                [sym("call-void"), "rt_w1d_cc_ctx_init", sym("ctx"), sym("kp"), sym("np"), sym("ap"), sym("alen")],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("=="),
+                                        [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("pp"), sym("plen"), sym("op"), 0, sym("otk")],
+                                        1
+                                    ],
+                                    [sym("ret"), sym("out")],
+                                    [sym("ret"), [None]]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
                             [sym(">"), sym("plen"), 0],
                             [
                                 sym("call-void"),
-                                "rt_w1d_chacha20_xor_dispatch",
+                                "rt_w1d_chacha20_xor_simd",
                                 sym("kp"),
                                 sym("np"),
                                 sym("pp"),
@@ -2397,6 +2480,25 @@ def xa_air_rt_w1d_aead_cc_builtins():
                             ],
                             [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                             [
+                                sym("if"),
+                                [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 4], 0],
+                                [
+                                    sym("let"),
+                                    [[sym("ctx"), sym("ptr"), [sym("alloca"), 88]]],
+                                    [sym("call-void"), "rt_w1d_cc_ctx_init", sym("ctx"), sym("kp"), sym("np"), sym("ap"), sym("alen")],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("=="),
+                                            [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("cp"), sym("clen"), sym("op"), 1, sym("otk")],
+                                            1
+                                        ],
+                                        [sym("ret"), sym("out")],
+                                        [sym("ret"), [None]]
+                                    ]
+                                ]
+                            ],
+                            [
                                 sym("call-void"),
                                 "rt_w1d_poly1305_aead",
                                 sym("otk"),
@@ -2425,7 +2527,7 @@ def xa_air_rt_w1d_aead_cc_builtins():
                                 [sym(">"), sym("clen"), 0],
                                 [
                                     sym("call-void"),
-                                    "rt_w1d_chacha20_xor_dispatch",
+                                    "rt_w1d_chacha20_xor_simd",
                                     sym("kp"),
                                     sym("np"),
                                     sym("cp"),
@@ -4153,9 +4255,594 @@ def xa_air_rt_w1d_pq_ntt_builtins():
 def xa_air_rt_w1d_pq_ntt_routines():
     return xa_append_fast(xa_air_rt_w1d_pq_ntt_sw(), xa_air_rt_w1d_pq_ntt_builtins())
 
-# Portable stubs for the 5 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+# FIPS 180-4 SHA-512 round constants K[0..79] as (low32 high32) halves (Stage-0 never builds a 64-bit literal).
+def xa_air_rt_w1d_sha512_k_halves():
+    return [
+        [3609767458, 1116352408],
+        [602891725, 1899447441],
+        [3964484399, 3049323471],
+        [2173295548, 3921009573],
+        [4081628472, 961987163],
+        [3053834265, 1508970993],
+        [2937671579, 2453635748],
+        [3664609560, 2870763221],
+        [2734883394, 3624381080],
+        [1164996542, 310598401],
+        [1323610764, 607225278],
+        [3590304994, 1426881987],
+        [4068182383, 1925078388],
+        [991336113, 2162078206],
+        [633803317, 2614888103],
+        [3479774868, 3248222580],
+        [2666613458, 3835390401],
+        [944711139, 4022224774],
+        [2341262773, 264347078],
+        [2007800933, 604807628],
+        [1495990901, 770255983],
+        [1856431235, 1249150122],
+        [3175218132, 1555081692],
+        [2198950837, 1996064986],
+        [3999719339, 2554220882],
+        [766784016, 2821834349],
+        [2566594879, 2952996808],
+        [3203337956, 3210313671],
+        [1034457026, 3336571891],
+        [2466948901, 3584528711],
+        [3758326383, 113926993],
+        [168717936, 338241895],
+        [1188179964, 666307205],
+        [1546045734, 773529912],
+        [1522805485, 1294757372],
+        [2643833823, 1396182291],
+        [2343527390, 1695183700],
+        [1014477480, 1986661051],
+        [1206759142, 2177026350],
+        [344077627, 2456956037],
+        [1290863460, 2730485921],
+        [3158454273, 2820302411],
+        [3505952657, 3259730800],
+        [106217008, 3345764771],
+        [3606008344, 3516065817],
+        [1432725776, 3600352804],
+        [1467031594, 4094571909],
+        [851169720, 275423344],
+        [3100823752, 430227734],
+        [1363258195, 506948616],
+        [3750685593, 659060556],
+        [3785050280, 883997877],
+        [3318307427, 958139571],
+        [3812723403, 1322822218],
+        [2003034995, 1537002063],
+        [3602036899, 1747873779],
+        [1575990012, 1955562222],
+        [1125592928, 2024104815],
+        [2716904306, 2227730452],
+        [442776044, 2361852424],
+        [593698344, 2428436474],
+        [3733110249, 2756734187],
+        [2999351573, 3204031479],
+        [3815920427, 3329325298],
+        [3928383900, 3391569614],
+        [566280711, 3515267271],
+        [3454069534, 3940187606],
+        [4000239992, 4118630271],
+        [1914138554, 116418474],
+        [2731055270, 174292421],
+        [3203993006, 289380356],
+        [320620315, 460393269],
+        [587496836, 685471733],
+        [1086792851, 852142971],
+        [365543100, 1017036298],
+        [2618297676, 1126000580],
+        [3409855158, 1288033470],
+        [4234509866, 1501505948],
+        [987167468, 1607167915],
+        [1246189591, 1816402316]
+    ]
+
+# SHA-512 initial hash value H(0) as (low32 high32) halves.
+def xa_air_rt_w1d_sha512_iv_halves():
+    return [
+        [4089235720, 1779033703],
+        [2227873595, 3144134277],
+        [4271175723, 1013904242],
+        [1595750129, 2773480762],
+        [2917565137, 1359893119],
+        [725511199, 2600822924],
+        [4215389547, 528734635],
+        [327033209, 1541459225]
+    ]
+
+# SHA-384 initial hash value H(0) as (low32 high32) halves.
+def xa_air_rt_w1d_sha384_iv_halves():
+    return [
+        [3238371032, 3418070365],
+        [914150663, 1654270250],
+        [812702999, 2438529370],
+        [4144912697, 355462360],
+        [4290775857, 1731405415],
+        [1750603025, 2394180231],
+        [1694076839, 3675008525],
+        [3204075428, 1203062813]
+    ]
+
+# SHA-512 data: round constants, both initial hash values (little-endian u64 slots) and the lazy HW flag word.
+def xa_air_rt_w1d_sha512_data():
+    return [
+        [
+            sym("data"),
+            "rt_d_sha512_k",
+            "raw",
+            xa_air_rt_w1d_kk_rc_bytes(xa_air_rt_w1d_sha512_k_halves(), None)
+        ],
+        [
+            sym("data"),
+            "rt_d_sha512_iv",
+            "raw",
+            xa_air_rt_w1d_kk_rc_bytes(xa_air_rt_w1d_sha512_iv_halves(), None)
+        ],
+        [
+            sym("data"),
+            "rt_d_sha384_iv",
+            "raw",
+            xa_air_rt_w1d_kk_rc_bytes(xa_air_rt_w1d_sha384_iv_halves(), None)
+        ],
+        [sym("data"), "rt_d_sha512_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]]
+    ]
+
+# 64-bit rotate right of the expression `x` by the constant `n`.
+def xa_air_rt_w1d_rotr64(x, n):
+    return [sym("or"), [sym("shr"), x, n], [sym("shl"), x, (64 - n)]]
+
+# Bindings producing the message word `w0` for round position `idx` (0..15): a big-endian block load, or with
+# `is-sched` the schedule W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16] over the rolling 16-word buffer `wp`.
+def xa_air_rt_w1d_sha512_w(idx, is_sched):
+    if al_truthy(is_sched):
+        return [
+            [sym("y15"), sym("i64"), [sym("load"), sym("i64"), sym("wp"), (8 * ((idx + 1) % 16))]],
+            [sym("y2"), sym("i64"), [sym("load"), sym("i64"), sym("wp"), (8 * ((idx + 14) % 16))]],
+            [
+                sym("w0"),
+                sym("i64"),
+                [
+                    sym("+"),
+                    [sym("load"), sym("i64"), sym("wp"), (8 * idx)],
+                    [sym("load"), sym("i64"), sym("wp"), (8 * ((idx + 9) % 16))],
+                    [
+                        sym("xor"),
+                        xa_air_rt_w1d_rotr64(sym("y15"), 1),
+                        xa_air_rt_w1d_rotr64(sym("y15"), 8),
+                        [sym("shr"), sym("y15"), 7]
+                    ],
+                    [
+                        sym("xor"),
+                        xa_air_rt_w1d_rotr64(sym("y2"), 19),
+                        xa_air_rt_w1d_rotr64(sym("y2"), 61),
+                        [sym("shr"), sym("y2"), 6]
+                    ]
+                ]
+            ]
+        ]
+    else:
+        return [[sym("w0"), sym("i64"), [sym("bswap64"), [sym("load"), sym("i64"), sym("bp"), (8 * idx)]]]]
+
+# One unrolled SHA-512 round at position `idx` over the rotating state variable names `sv` (a..h).
+def xa_air_rt_w1d_sha512_round_form(idx, is_sched, sv):
+    va = nth(0, sv)
+    vb = nth(1, sv)
+    vc = nth(2, sv)
+    vd = nth(3, sv)
+    ve = nth(4, sv)
+    vf = nth(5, sv)
+    vg = nth(6, sv)
+    vh = nth(7, sv)
+    return [
+        sym("let*"),
+        append(
+            xa_air_rt_w1d_sha512_w(idx, is_sched),
+            [
+                [
+                    sym("t1"),
+                    sym("i64"),
+                    [
+                        sym("+"),
+                        vh,
+                        [
+                            sym("xor"),
+                            xa_air_rt_w1d_rotr64(ve, 14),
+                            xa_air_rt_w1d_rotr64(ve, 18),
+                            xa_air_rt_w1d_rotr64(ve, 41)
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        [sym("store"), sym("i64"), sym("wp"), (idx * 8), sym("w0")],
+        [
+            sym("set!"),
+            sym("t1"),
+            [
+                sym("+"),
+                sym("t1"),
+                [sym("xor"), vg, [sym("and"), ve, [sym("xor"), vf, vg]]],
+                [sym("load"), sym("i64"), sym("kp"), (idx * 8)],
+                sym("w0")
+            ]
+        ],
+        [sym("set!"), vd, [sym("+"), vd, sym("t1")]],
+        [
+            sym("set!"),
+            vh,
+            [
+                sym("+"),
+                sym("t1"),
+                [
+                    sym("xor"),
+                    xa_air_rt_w1d_rotr64(va, 28),
+                    xa_air_rt_w1d_rotr64(va, 34),
+                    xa_air_rt_w1d_rotr64(va, 39)
+                ],
+                [sym("or"), [sym("and"), va, vb], [sym("and"), vc, [sym("or"), va, vb]]]
+            ]
+        ]
+    ]
+
+# 16 consecutive SHA-512 round forms from position `idx`, rotating the state variable names each round.
+def xa_air_rt_w1d_sha512_rounds(idx, is_sched, sv, acc):
+    if (idx >= 16):
+        return reverse(acc)
+    else:
+        return xa_air_rt_w1d_sha512_rounds((idx + 1), is_sched, [nth(7, sv), nth(0, sv), nth(1, sv), nth(2, sv), nth(3, sv), nth(4, sv), nth(5, sv), nth(6, sv)], cons(xa_air_rt_w1d_sha512_round_form(idx, is_sched, sv), acc))
+
+# Portable `rt_w1d_sha512_block_sw(st, blk, kp)`: one 128-byte block, rounds 0..15 from the block then 4 x 16
+# scheduled rounds, with the round constants at `kp`.
+def xa_air_rt_w1d_sha512_block_routine():
+    sv = [sym("a"), sym("b"), sym("c"), sym("d"), sym("e"), sym("f"), sym("g"), sym("h")]
+    return [
+        sym("routine"),
+        "rt_w1d_sha512_block_sw",
+        [[sym("st"), sym("ptr")], [sym("blk"), sym("i64")], [sym("kp0"), sym("ptr")]],
+        sym("->"),
+        None,
+        [sym("attrs"), sym("noguard")],
+        [
+            sym("let"),
+            [
+                [sym("wp"), sym("ptr"), [sym("alloca"), 128]],
+                [sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("blk")]],
+                [sym("kp"), sym("ptr"), sym("kp0")],
+                [sym("a"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 0]],
+                [sym("b"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 8]],
+                [sym("c"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 16]],
+                [sym("d"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 24]],
+                [sym("e"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 32]],
+                [sym("f"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 40]],
+                [sym("g"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 48]],
+                [sym("h"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 56]],
+                [sym("rem"), sym("i64"), 4]
+            ],
+            cons(sym("progn"), xa_air_rt_w1d_sha512_rounds(0, None, sv, None)),
+            [
+                sym("while"),
+                [sym(">"), sym("rem"), 0],
+                cons(
+                    sym("progn"),
+                    cons(
+                        [sym("set!"), sym("kp"), [sym("ptr+"), sym("kp"), 128]],
+                        append(
+                            xa_air_rt_w1d_sha512_rounds(0, True, sv, None),
+                            [[sym("set!"), sym("rem"), [sym("-"), sym("rem"), 1]]]
+                        )
+                    )
+                )
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("st"),
+                0,
+                [sym("+"), [sym("load"), sym("i64"), sym("st"), 0], sym("a")]
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("st"),
+                8,
+                [sym("+"), [sym("load"), sym("i64"), sym("st"), 8], sym("b")]
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("st"),
+                16,
+                [sym("+"), [sym("load"), sym("i64"), sym("st"), 16], sym("c")]
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("st"),
+                24,
+                [sym("+"), [sym("load"), sym("i64"), sym("st"), 24], sym("d")]
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("st"),
+                32,
+                [sym("+"), [sym("load"), sym("i64"), sym("st"), 32], sym("e")]
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("st"),
+                40,
+                [sym("+"), [sym("load"), sym("i64"), sym("st"), 40], sym("f")]
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("st"),
+                48,
+                [sym("+"), [sym("load"), sym("i64"), sym("st"), 48], sym("g")]
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                sym("st"),
+                56,
+                [sym("+"), [sym("load"), sym("i64"), sym("st"), 56], sym("h")]
+            ]
+        ]
+    ]
+
+# SHA-512 multi-block driver, padding/finalization and the `bytes-sha512` / `bytes-sha384` builtin entrypoints.
+# local
+def xa_air_rt_w1d_sha512_drivers():
+    return [
+        [
+            sym("routine"),
+            "rt_w1d_sha512_hw_flags",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha512_hw_flags"]]]],
+                    [sym("f"), sym("i64"), [sym("load"), sym("i64"), sym("p"), 0]]
+                ],
+                [sym("if"), [sym("!="), sym("f"), 0], [sym("ret"), sym("f")]],
+                [
+                    sym("let"),
+                    [[sym("v"), sym("i64"), [sym("call"), "rt_sha512_hw_probe", 0]]],
+                    [sym("store"), sym("i64"), sym("p"), 0, sym("v")],
+                    [sym("ret"), sym("v")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_sha512_blocks",
+            [[sym("st"), sym("ptr")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("kp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha512_k"]]]],
+                    [sym("i"), sym("i64"), 0]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym(">"), sym("n"), 0],
+                        [sym("!="), [sym("and"), [sym("call"), "rt_w1d_sha512_hw_flags"], 2], 0]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("=="),
+                            [
+                                sym("call"),
+                                "rt_sha512_blocks_hw",
+                                [sym("ptr->i64"), sym("st")],
+                                sym("blk"),
+                                sym("n"),
+                                [sym("ptr->i64"), sym("kp")]
+                            ],
+                            1
+                        ],
+                        [sym("set!"), sym("i"), sym("n")]
+                    ]
+                ],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), sym("n")],
+                    [
+                        sym("call-void"),
+                        "rt_w1d_sha512_block_sw",
+                        sym("st"),
+                        [sym("+"), sym("blk"), [sym("shl"), sym("i"), 7]],
+                        sym("kp")
+                    ],
+                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_sha512_raw",
+            [
+                [sym("mp"), sym("i64")],
+                [sym("mlen"), sym("i64")],
+                [sym("op"), sym("i64")],
+                [sym("olen"), sym("i64")]
+            ],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("iv"),
+                        sym("ptr"),
+                        [
+                            sym("i64->ptr"),
+                            [
+                                sym("if"),
+                                [sym("=="), sym("olen"), 48],
+                                [sym("val->i64"), [sym("data"), "rt_d_sha384_iv"]],
+                                [sym("val->i64"), [sym("data"), "rt_d_sha512_iv"]]
+                            ]
+                        ]
+                    ],
+                    [sym("scr"), sym("ptr"), [sym("alloca"), 320]],
+                    [sym("st"), sym("ptr"), sym("scr")],
+                    [sym("blk"), sym("ptr"), [sym("ptr+"), sym("scr"), 64]],
+                    [sym("nfull"), sym("i64"), [sym("shr"), sym("mlen"), 7]],
+                    [sym("rem"), sym("i64"), [sym("and"), sym("mlen"), 127]],
+                    [sym("i"), sym("i64"), 0]
+                ],
+                [sym("memcpy"), sym("st"), sym("iv"), 64],
+                [sym("call-void"), "rt_w1d_sha512_blocks", sym("st"), sym("mp"), sym("nfull")],
+                [sym("memset"), sym("blk"), [sym("trunc"), sym("i8"), 0], 256],
+                [
+                    sym("memcpy"),
+                    sym("blk"),
+                    [sym("i64->ptr"), [sym("+"), sym("mp"), [sym("shl"), sym("nfull"), 7]]],
+                    sym("rem")
+                ],
+                [sym("store"), sym("i8"), sym("blk"), sym("rem"), [sym("trunc"), sym("i8"), 128]],
+                [
+                    sym("let"),
+                    [[sym("nb"), sym("i64"), [sym("if"), [sym(">="), sym("rem"), 112], 2, 1]]],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        sym("blk"),
+                        [sym("-"), [sym("shl"), sym("nb"), 7], 16],
+                        [sym("bswap64"), [sym("shr"), sym("mlen"), 61]]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        sym("blk"),
+                        [sym("-"), [sym("shl"), sym("nb"), 7], 8],
+                        [sym("bswap64"), [sym("shl"), sym("mlen"), 3]]
+                    ],
+                    [sym("call-void"), "rt_w1d_sha512_blocks", sym("st"), [sym("ptr->i64"), sym("blk")], sym("nb")]
+                ],
+                [
+                    sym("let"),
+                    [[sym("o"), sym("ptr"), [sym("i64->ptr"), sym("op")]]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), sym("olen")],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            sym("o"),
+                            sym("i"),
+                            [sym("bswap64"), [sym("load"), sym("i64"), sym("st"), sym("i")]]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 8]]
+                    ]
+                ],
+                [sym("memset"), sym("scr"), [sym("trunc"), sym("i8"), 0], 320]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_sha512_str",
+            [[sym("s"), sym("val")], [sym("olen"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("let"),
+                [[sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]]],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("and"), sym("ws"), 7], 2],
+                    [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [None]]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                    [
+                        sym("call-void"),
+                        "rt_w1d_sb_charge",
+                        [
+                            sym("+"),
+                            1,
+                            [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2]], 8], 7]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("olen")]],
+                        [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2]]
+                    ],
+                    [
+                        sym("call-void"),
+                        "rt_w1d_sha512_raw",
+                        [sym("+"), sym("os"), 16],
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os")], 8],
+                        [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16],
+                        sym("olen")
+                    ],
+                    [sym("ret"), sym("out")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_sha512",
+            [[sym("s"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_sha512_str", sym("s"), 64]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_sha384",
+            [[sym("s"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_sha512_str", sym("s"), 48]
+        ]
+    ]
+
+# Complete SHA-512 / SHA-384 routine list merged into `xa-air-rt-w1d-aead-routines`.
+def xa_air_rt_w1d_sha512_routines():
+    return cons(xa_air_rt_w1d_sha512_block_routine(), xa_air_rt_w1d_sha512_drivers())
+
+# Portable stubs for the 7 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 def xa_air_rt_w1d_aead_nonx64_stubs():
     return [
+        [
+            sym("routine"),
+            "rt_sha512_hw_probe",
+            [[sym("dummy"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 1]
+        ],
+        [
+            sym("routine"),
+            "rt_sha512_blocks_hw",
+            [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ],
         [
             sym("routine"),
             "rt_aead_hw_probe",
@@ -4204,9 +4891,28 @@ def xa_air_rt_w1d_aead_nonx64_stubs():
     ]
 
 # Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
-# hand-written AESE/AESMC + PMULL/PMULL2 leaf from `xa_comp_aead_a64.aln` (tree-shaken with the AEAD builtins).
+# hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
+# with the builtins that call them).
 def xa_air_rt_w1d_aead_a64_stubs():
     return [
+        [
+            sym("routine"),
+            "rt_sha512_hw_probe",
+            [[sym("dummy"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+            [sym("ret"), 1]
+        ],
+        [
+            sym("routine"),
+            "rt_sha512_blocks_hw",
+            [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+            [sym("ret"), 0]
+        ],
         [
             sym("routine"),
             "rt_aead_hw_probe",
@@ -4249,7 +4955,7 @@ def xa_air_rt_w1d_aead_a64_stubs():
             [[sym("ctx"), sym("i64")]],
             sym("->"),
             [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
             [sym("ret"), 0]
         ]
     ]
@@ -4268,7 +4974,10 @@ def xa_air_rt_w1d_aead_routines():
                         xa_air_rt_w1d_aead_aes_builtins(),
                         xa_append_fast(
                             xa_air_rt_w1d_aead_cc_builtins(),
-                            xa_append_fast(xa_air_rt_w1d_keccak_routines(), xa_air_rt_w1d_pq_ntt_routines())
+                            xa_append_fast(
+                                xa_air_rt_w1d_keccak_routines(),
+                                xa_append_fast(xa_air_rt_w1d_pq_ntt_routines(), xa_air_rt_w1d_sha512_routines())
+                            )
                         )
                     )
                 )
