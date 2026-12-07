@@ -912,8 +912,7 @@
     (if (null in-idxs)
       (rev-any acc nil)
       (let* ((pname (sym-idx "in" i))
-             (dt (car in-dts))
-             (elem-ty (if (eq dt 'bool) 'bool 'f32)))
+             (elem-ty (cfb/param-elem-ty (car in-dts))))
         (build-in-params (cdr in-idxs) (cdr in-dts) (fx+ i 1)
                          (cons (list pname (list 'slice elem-ty 'global)) acc)))))
 
@@ -1002,15 +1001,15 @@
                    (t (pw-op-expr op arg-syms cond-is-bool)))))
       (list (sym-idx "v" k) (cfb/node-elem-ty n) expr)))
 
-  ;; Builds put! statements for all cluster outputs.
-  (def- build-pw-stores ((ext any) (nmap vec) (out-idxs (list i64)) (i i64) (acc any)) -> any
+  ;; Builds put! statements for all cluster outputs; slice and CR8 concat stores write their source values.
+  (def- build-pw-stores ((ext any) (nmap vec) (out-idxs (list i64)) (c-set any) (target-sh (list i64)) (i i64) (acc any)) -> any
     (if (null out-idxs)
       (rev-any acc nil)
       (let ((k (car out-idxs)))
-        (build-pw-stores ext nmap (cdr out-idxs) (fx+ i 1)
+        (build-pw-stores ext nmap (cdr out-idxs) c-set target-sh (fx+ i 1)
                          (cons (if (cfb/store-member-p ext k)
                                  (cfb/ext-store ext k (sym-idx "out" i)
-                                                (sym-idx "v" (car (gr/mlnode-input-idxs (n-get nmap k)))))
+                                                (resolve-pw-args-loop ext nmap (gr/mlnode-input-idxs (n-get nmap k)) c-set target-sh nil))
                                  (list 'put! (sym-idx "out" i) 'idx64 (sym-idx "v" k)))
                                acc)))))
 
@@ -1033,7 +1032,7 @@
                      (append-any (build-out-params nmap out-idxs 0 nil) '((n i32)))))
            (load-binds (build-in-loads in-idxs in-modes in-dts 0 d-dim pw-bx nil))
            (comp-binds (build-pw-binds ext nmap c-nodes c-set target-sh nil))
-           (stores (build-pw-stores ext nmap out-idxs 0 nil))
+           (stores (build-pw-stores ext nmap out-idxs c-set target-sh 0 nil))
            (inner-body (cfb/ext-wrap in-modes 0 (cons 'let* (cons (append-any load-binds comp-binds) stores)))))
       (list (list 'def-kernel kname
                   params
@@ -1274,7 +1273,7 @@
   (def- add-stores ((cx any) (us (list i64)) (c-nodes (list i64)) (c-set any)) -> (pair (list i64) any)
     (cond
       ((null us) (cons c-nodes c-set))
-      ((and (cfb/store-member-p cx (car us)) (not (has c-set (car us))))
+      ((and (cfb/slice-store-p cx (car us)) (not (has c-set (car us))))
        (add-stores cx (cdr us) (cons (car us) c-nodes) (put c-set (car us) t)))
       (t (add-stores cx (cdr us) c-nodes c-set))))
 
@@ -1285,11 +1284,18 @@
     (if (null nodes) acc
       (let* ((n (car nodes)) (idx (gr/mlnode-idx n)) (ins (gr/mlnode-input-idxs n))
              (src (if (and (eq (gr/mlnode-kind n) 'op) (eq (gr/mlnode-op n) 'slice) (pairp ins)) (n-get nmap (car ins)) nil))
-             (info (if (and (not (null src)) (not (has claimed idx)) (not (has claimed (car ins)))
-                            (fusible-f32-node-p nmap src)
-                            (or (out-has out-set idx) (needs-buffer-p ext (users-get users idx) n nmap)))
-                     (cfb/slice-store-info n src) nil)))
+             (buf (and (not (has claimed idx)) (or (out-has out-set idx) (needs-buffer-p ext (users-get users idx) n nmap))))
+             (info (cond
+                     ((and buf (not (null src)) (not (has claimed (car ins))) (fusible-f32-node-p nmap src))
+                      (cfb/slice-store-info n src))
+                     ;; CR8: a concat of same-shape parts, one of them pointwise, is written by the parts' kernel.
+                     ((and buf (eq (gr/mlnode-op n) 'concat) (any-fusible-p ext nmap ins)) (cfb/concat-store-info n nmap))
+                     (t nil))))
         (stored-slices ext (cdr nodes) nmap users out-set claimed (if (null info) acc (put acc idx info))))))
+
+  ;; True when some node of idxs is a fusible pointwise op.
+  (def- any-fusible-p ((ext any) (nmap vec) (idxs (list i64))) -> bool
+    (and (pairp idxs) (or (fusible-pointwise-node-p ext nmap (n-get nmap (car idxs))) (any-fusible-p ext nmap (cdr idxs)))))
 
   ;; True when some user cannot read v in place (it is not a same-shape pointwise op).
   (def- needs-buffer-p ((ext any) (us (list i64)) (v gr/MlNode) (nmap vec)) -> bool
@@ -1419,9 +1425,35 @@
            (g (grow-pw-cluster cx (car frontier) nmap users target-sh claimed adj window lo
                                (car seed) (cdr seed) (cdr frontier) (map))))
       (if (cfb/ext-cuda-p cx)
-        (let ((p (pull-producers cx (nth 0 g) nmap users target-sh claimed (nth 0 g) (nth 1 g))))
-          (list (cfb/sort-idxs (nth 0 p) nil) (nth 1 p)))
+        (let* ((p (pull-producers cx (nth 0 g) nmap users target-sh claimed (nth 0 g) (nth 1 g)))
+               (sorted (cfb/sort-idxs (nth 0 p) nil)))
+          (drop-cyclic-concats (cfb/add-concat-stores cx sorted sorted (nth 1 p) users claimed nmap target-sh)
+                               (nth 1 p) nmap claimed adj window lo))
         g)))
+
+  ;; Drops each absorbed concat store whose outside parts reach the cluster through the quotient graph (a part
+  ;; claimed by an earlier group can sit behind a consumer of this cluster); returns (c-nodes c-set).
+  (def- drop-cyclic-concats ((g any) (pre any) (nmap vec) (claimed any) (adj any) (window any) (lo i64)) -> any
+    (let ((bad (cyclic-concats (nth 0 g) (nth 1 g) pre nmap claimed adj window lo nil)))
+      (if (null bad) g
+        (let ((kept (filter-out-idxs (nth 0 g) (mark-idxs bad t (map)) nil))) (list kept (mark-idxs kept t (map)))))))
+
+  ;; Concat members added after pre whose outside parts have a quotient path from c-set (checked conservatively
+  ;; against the full final c-set, so each kept store is safe on its own).
+  (def- cyclic-concats ((xs (list i64)) (c-set any) (pre any) (nmap vec) (claimed any) (adj any) (window any)
+                        (lo i64) (acc (list i64))) -> (list i64)
+    (if (null xs) acc
+      (let* ((i (car xs)) (w (spans-from window i))
+             (hi (if (and (not (null w)) (fx<= (car (car w)) i)) (cdr (car w)) (fx- i 1)))
+             (ext (if (has pre i) nil (outside-inputs (gr/mlnode-input-idxs (n-get nmap i)) c-set nil)))
+             (bad (and (not (null ext)) (car (quotient-search (list ext) (map) c-set claimed adj nmap lo hi)))))
+        (cyclic-concats (cdr xs) c-set pre nmap claimed adj window lo (if bad (cons i acc) acc)))))
+
+  ;; Returns xs without the idxs in the set drop (order kept).
+  (def- filter-out-idxs ((xs (list i64)) (drop any) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (rev-any acc nil))
+          ((has drop (car xs)) (filter-out-idxs (cdr xs) drop acc))
+          (t (filter-out-idxs (cdr xs) drop (cons (car xs) acc)))))
 
   ;; Kernel arguments of a cluster: input parameters, outputs and the element count.
   (def- cluster-nparams ((cx any) (nmap vec) (g any) (users (map i64 any)) (out-set u8-vec) (target-sh (list i64))) -> i64
@@ -1879,13 +1911,13 @@
       (list new-g dead-claimed live-nodes)))
 
   ;; True when every user reads v through its source: a pointwise-cluster member's kernel, or a
-  ;; dropped concat that reads v as a broadcast scalar part.
+  ;; dropped concat that reads v as a broadcast scalar part (a CR8 concat store reads its parts as inputs).
   (def- read-through-p ((us (list i64)) (v i64) (nmap vec) (claimed any) (pw-map any) (ext any)) -> bool
     (or (null us)
         (let* ((u (car us)) (a (get-or claimed u nil)) (info (if (null a) nil (get-or pw-map a nil))))
           (and (or (and (not (null info)) (has (nth 1 info) u)
                         (not (eq (nth 1 (classify-pw-input (nth 4 info) nmap v (nth 3 info))) 'same)))
-                   (and (not (null a)) (eq (gr/mlnode-op (n-get nmap u)) 'concat)
+                   (and (not (null a)) (eq (gr/mlnode-op (n-get nmap u)) 'concat) (not (cfb/store-member-p ext u))
                         (cfb/free-part-p nmap (n-get nmap v))))
                (read-through-p (cdr us) v nmap claimed pw-map ext)))))
 
