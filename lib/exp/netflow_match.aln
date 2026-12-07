@@ -417,35 +417,26 @@
        (hk-bfs-seed (put (put w (fx+ nl u) 0) (fx+ (fx* 3 nl) qt) u) nl (fx+ u 1) (fx+ qt 1) qt-slot fd-slot))
       (t (hk-bfs-seed (put w (fx+ nl u) -1) nl (fx+ u 1) qt qt-slot fd-slot))))
 
-  ;; Relax outgoing edges of left vertex u in Hopcroft-Karp BFS (8-arg register-friendly hot loop).
-  (def- hk-bfs-arcs ((to i32-vec) (w !i32-vec) (nl i64) (rm-off i64)
-                     (a i64) (end i64) (nd i64) (qt i64)) -> !i32-vec
-    (if (fx= a end)
-      (put w (fx- (len w) 2) qt)
-      (let* ((v (at to a))
-             (mate-v (at w (fx+ rm-off v))))
-        (cond
-          ((fx< mate-v 0)
-           (let* ((fds (fx- (len w) 1)) (fd (at w fds))
-                  ((w !i32-vec) (if (fx< fd 0) (put w fds nd) w)))
-             (hk-bfs-arcs to w nl rm-off (fx+ a 1) end nd qt)))
-          ((fx< (at w (fx+ nl mate-v)) 0)
-           (hk-bfs-arcs to (put (put w (fx+ nl mate-v) nd) (fx+ (fx* 3 nl) qt) mate-v)
-             nl rm-off (fx+ a 1) end nd (fx+ qt 1)))
-          (t (hk-bfs-arcs to w nl rm-off (fx+ a 1) end nd qt))))))
-
-  ;; Run Hopcroft-Karp level-graph BFS until queue empties.
-  (def- hk-bfs-loop ((head i32-vec) (to i32-vec) (w !i32-vec) (nl i64) (rm-off i64)
-                     (qt-slot i64) (fd-slot i64) (qh i64)) -> !i32-vec
-    (let ((qt (at w qt-slot)))
-      (if (fx= qh qt) w
-        (let* ((u (at w (fx+ (fx* 3 nl) qh)))
-               (du (at w (fx+ nl u))) (fd (at w fd-slot)))
-          (if (and (fx>= fd 0) (fx>= du fd))
-            (hk-bfs-loop head to w nl rm-off qt-slot fd-slot (fx+ qh 1))
-            (let (((w !i32-vec) (hk-bfs-arcs to w nl rm-off (at head u)
-                                  (at head (fx+ u 1)) (fx+ du 1) qt)))
-              (hk-bfs-loop head to w nl rm-off qt-slot fd-slot (fx+ qh 1))))))))
+  ;; Hopcroft-Karp level-graph BFS as one call-free loop: scans arcs [a, end) of the dequeued left vertex (next
+  ;; level nd), then dequeues the next vertex of [qh, qt) (skipping one at or beyond the first free-vertex distance
+  ;; fd once that is known) until the queue empties. qt and fd ride in registers and are stored in w[len-2] and
+  ;; w[len-1] at the end, the slots the per-vertex scan used to update.
+  (def- hk-bfs ((head i32-vec) (to i32-vec) (w !i32-vec) (nl i64) (rm-off i64)
+                (qh i64) (qt i64) (fd i64) (a i64) (end i64) (nd i64)) -> !i32-vec
+    (cond
+      ((fx< a end)
+       (let* ((v (at to a)) (mate-v (at w (fx+ rm-off v))))
+         (cond
+           ((fx< mate-v 0) (hk-bfs head to w nl rm-off qh qt (if (fx< fd 0) nd fd) (fx+ a 1) end nd))
+           ((fx< (at w (fx+ nl mate-v)) 0)
+            (hk-bfs head to (put (put w (fx+ nl mate-v) nd) (fx+ (fx* 3 nl) qt) mate-v)
+              nl rm-off qh (fx+ qt 1) fd (fx+ a 1) end nd))
+           (t (hk-bfs head to w nl rm-off qh qt fd (fx+ a 1) end nd)))))
+      ((fx= qh qt) (let ((n (len w))) (put (put w (fx- n 2) qt) (fx- n 1) fd)))
+      (t (let* ((u (at w (fx+ (fx* 3 nl) qh))) (du (at w (fx+ nl u))))
+           (if (and (fx>= fd 0) (fx>= du fd))
+             (hk-bfs head to w nl rm-off (fx+ qh 1) qt fd 0 0 0)
+             (hk-bfs head to w nl rm-off (fx+ qh 1) qt fd (at head u) (at head (fx+ u 1)) (fx+ du 1)))))))
 
   ;; Commit an augmenting path stored in stk-u[0..d] / stk-v[0..d].
   (def- hk-commit-path ((w !i32-vec) (nl i64) (rm-off i64) (k i64) (d i64)) -> !i32-vec
@@ -453,26 +444,36 @@
       (let ((u (at w (fx+ (fx* 4 nl) k))) (v (at w (fx+ (fx* 5 nl) k))))
         (hk-commit-path (put (put w u v) (fx+ rm-off v) u) nl rm-off (fx+ k 1) d))))
 
-  ;; Iterative Hopcroft-Karp DFS with current-arc pointers and dead-end pruning.
+  ;; Iterative Hopcroft-Karp DFS with current-arc pointers and dead-end pruning: enters the arc scan of the vertex
+  ;; on top of the stack at depth.
   (def- hk-dfs ((head i32-vec) (to i32-vec) (w !i32-vec) (nl i64) (rm-off i64)
                 (fd i64) (depth i64)) -> !i32-vec
     (let* ((u (at w (fx+ (fx* 4 nl) depth)))
-           (du (at w (fx+ nl u)))
-           (cu-i (fx+ (fx* 2 nl) u)) (a (at w cu-i)) (end (at head (fx+ u 1))))
-      (if (fx= a end)
-        (let (((w !i32-vec) (put w (fx+ nl u) -1)))
-          (if (fx= depth 0) w (hk-dfs head to w nl rm-off fd (fx- depth 1))))
-        (let* ((v (at to a)) (mv (at w (fx+ rm-off v)))
-               ((w !i32-vec) (put w cu-i (fx+ a 1))))
-          (cond
-            ((and (fx< mv 0) (fx= (fx+ du 1) fd))
-             (let (((w !i32-vec) (put w (fx+ (fx* 5 nl) depth) v)))
-               (hk-commit-path w nl rm-off 0 depth)))
-            ((and (fx>= mv 0) (fx= (at w (fx+ nl mv)) (fx+ du 1)))
-             (let* ((nd (fx+ depth 1))
-                    ((w !i32-vec) (put (put w (fx+ (fx* 5 nl) depth) v) (fx+ (fx* 4 nl) nd) mv)))
-               (hk-dfs head to w nl rm-off fd nd)))
-            (t (hk-dfs head to w nl rm-off fd depth)))))))
+           (cu-i (fx+ (fx* 2 nl) u)) (nd1 (fx+ (at w (fx+ nl u)) 1)) (a (at w cu-i)))
+      (hk-scan head to w nl rm-off fd depth u nd1 cu-i a (at head (fx+ u 1)))))
+
+  ;; Arc scan of DFS vertex u at depth over arcs [a, end) (next level nd1, current-arc slot cu-i), with u, nd1, a and
+  ;; end in registers. cur[u] is stored when the scan leaves u (a + 1 past the taken arc, end when exhausted),
+  ;; the value advancing it on every examined arc would leave; an exhausted u is marked dead (dist -1) and the
+  ;; scan resumes its parent from the stack, and a descent continues in the same loop at the matched vertex.
+  (def- hk-scan ((head i32-vec) (to i32-vec) (w !i32-vec) (nl i64) (rm-off i64) (fd i64) (depth i64)
+                 (u i64) (nd1 i64) (cu-i i64) (a i64) (end i64)) -> !i32-vec
+    (if (fx= a end)
+      (let (((w !i32-vec) (put (put w cu-i end) (fx+ nl u) -1)))
+        (if (fx= depth 0) w
+          (let* ((pd (fx- depth 1)) (pu (at w (fx+ (fx* 4 nl) pd))) (pci (fx+ (fx* 2 nl) pu))
+                 (pnd1 (fx+ (at w (fx+ nl pu)) 1)) (pa (at w pci)))
+            (hk-scan head to w nl rm-off fd pd pu pnd1 pci pa (at head (fx+ pu 1))))))
+      (let* ((v (at to a)) (mv (at w (fx+ rm-off v))))
+        (cond
+          ((and (fx< mv 0) (fx= nd1 fd))
+           (hk-commit-path (put (put w cu-i (fx+ a 1)) (fx+ (fx* 5 nl) depth) v) nl rm-off 0 depth))
+          ((and (fx>= mv 0) (fx= (at w (fx+ nl mv)) nd1))
+           (let* ((nd (fx+ depth 1)) (mci (fx+ (fx* 2 nl) mv))
+                  ((w !i32-vec) (put (put (put w cu-i (fx+ a 1)) (fx+ (fx* 5 nl) depth) v) (fx+ (fx* 4 nl) nd) mv))
+                  (ma (at w mci)))
+             (hk-scan head to w nl rm-off fd nd mv (fx+ nd1 1) mci ma (at head (fx+ mv 1)))))
+          (t (hk-scan head to w nl rm-off fd depth u nd1 cu-i (fx+ a 1) end))))))
 
   ;; Run Hopcroft-Karp DFS from every unmatched left vertex in the current phase.
   (def- hk-dfs-all ((head i32-vec) (to i32-vec) (w !i32-vec) (nl i64) (rm-off i64)
@@ -492,7 +493,8 @@
   (def- hk-phases ((head i32-vec) (to i32-vec) (w !i32-vec) (nl i64) (nr i64)) -> !i32-vec
     (let* ((rm-off (fx* 6 nl)) (qt-slot (fx+ rm-off nr)) (fd-slot (fx+ qt-slot 1))
            ((w !i32-vec) (hk-bfs-seed w nl 0 0 qt-slot fd-slot))
-           ((w !i32-vec) (hk-bfs-loop head to w nl rm-off qt-slot fd-slot 0))
+           (qt0 (at w qt-slot)) (fd0 (at w fd-slot))
+           ((w !i32-vec) (hk-bfs head to w nl rm-off 0 qt0 fd0 0 0 0))
            (fd (at w fd-slot)))
       (if (fx< fd 0) w
         (let* (((w !i32-vec) (copy-hk-cur head w (fx* 2 nl) 0 nl))
@@ -644,32 +646,32 @@
   (def- jv-init-r4c ((w !i64-vec) (j i64) (nc i64)) -> !i64-vec
     (if (fx= j nc) w (jv-init-r4c (put w (fx+ (fxshl j 2) 2) -1) (fx+ j 1) nc)))
 
-  ;; Ultra-tight 7-arg register-resident scan over single-cache-line 4-word AoS columns:
-  ;;   w[4*j + 0] = v[j], +1 = spc[j], +2 = r4c[j], +3 = path[j]; w[len-3..len-1] = (best-p, lowest, row-i).
+  ;; Continues jv-scan-fast at column position p (AoS base c, slack cur): takes p as the best position when cur is
+  ;; lower than lowest, or equal to it with this column free while the current best column is matched.
+  (defmacro jv-scan-pick (costs w row-off key p end-p lowest best-p row-i c cur)
+    `(let (((w# !i64-vec) ,w))
+       (cond
+         ((fx< ,cur ,lowest) (jv-scan-fast ,costs w# ,row-off ,key (fx+ ,p 1) ,end-p ,cur ,p ,row-i))
+         ((and (fx= ,cur ,lowest)
+               (or (fx< ,best-p 0) (and (fx< (at w# (fx+ ,c 2)) 0) (fx>= (at w# (fx+ (fxshl (at w# ,best-p) 2) 2)) 0))))
+          (jv-scan-fast ,costs w# ,row-off ,key (fx+ ,p 1) ,end-p ,cur ,p ,row-i))
+         (t (jv-scan-fast ,costs w# ,row-off ,key (fx+ ,p 1) ,end-p ,lowest ,best-p ,row-i)))))
+
+  ;; Register-resident scan over single-cache-line 4-word AoS columns:
+  ;;   w[4*j + 0] = v[j], +1 = spc[j], +2 = r4c[j], +3 = path[j]. The best position best-p (-1 before the first
+  ;;   column), the lowest slack and the scanned row row-i ride in parameters; best-p and lowest are stored in
+  ;;   w[len-3] and w[len-2] at the end.
   (def- jv-scan-fast ((costs i64-vec) (w !i64-vec) (row-off i64) (key i64)
-                      (p i64) (end-p i64) (lowest i64)) -> !i64-vec
+                      (p i64) (end-p i64) (lowest i64) (best-p i64) (row-i i64)) -> !i64-vec
     (if (fx= p end-p)
-      (put w (fx- (len w) 2) lowest)
+      (let ((n (len w))) (put (put w (fx- n 3) best-p) (fx- n 2) lowest))
       (let* ((j (at w p))
              (c (fxshl j 2))
              (r (fx- (fx+ key (at costs (fx+ row-off j))) (at w c)))
-             (old-s (at w (fx+ c 1)))
-             (imp (fx< r old-s))
-             (cur (if imp r old-s))
-             ((w !i64-vec) (if imp
-                             (let ((row-i (at w (fx- (len w) 1))))
-                               (put (put w (fx+ c 1) r) (fx+ c 3) row-i))
-                             w)))
-        (cond
-          ((fx< cur lowest)
-           (jv-scan-fast costs (put w (fx- (len w) 3) p) row-off key (fx+ p 1) end-p cur))
-          ((fx= cur lowest)
-           (let* ((m (fx- (len w) 3)) (bp (at w m)))
-             (if (or (fx< bp 0) (and (fx< (at w (fx+ c 2)) 0)
-                                     (fx>= (at w (fx+ (fxshl (at w bp) 2) 2)) 0)))
-               (jv-scan-fast costs (put w m p) row-off key (fx+ p 1) end-p cur)
-               (jv-scan-fast costs w row-off key (fx+ p 1) end-p lowest))))
-          (t (jv-scan-fast costs w row-off key (fx+ p 1) end-p lowest))))))
+             (old-s (at w (fx+ c 1))))
+        (if (fx< r old-s)
+          (jv-scan-pick costs (put (put w (fx+ c 1) r) (fx+ c 3) row-i) row-off key p end-p lowest best-p row-i c r)
+          (jv-scan-pick costs w row-off key p end-p lowest best-p row-i c old-s)))))
 
   ;; General scan handling transposed or negated (maximize) rectangular matrices over AoS columns.
   (def- jv-scan-rem ((costs i64-vec) (cols i64) (trans bool) (neg bool) (w !i64-vec)
@@ -722,7 +724,7 @@
            ((w !i64-vec) (put (put (put w (fx+ vr-off nvr) i) meta -1) (fx+ meta 2) i))
            ((w !i64-vec) (if (and (not trans) (not neg))
                            (jv-scan-fast costs w (fx* i cols) (fx- min-val ui)
-                             rem-off (fx+ rem-off nrem) (lsa-inf))
+                             rem-off (fx+ rem-off nrem) (lsa-inf) -1 i)
                            (jv-scan-rem costs cols trans neg w nr nc i ui min-val
                              rem-off (fx+ rem-off nrem) -1 (lsa-inf))))
            (bp (at w meta)) (nmin (at w (fx+ meta 1)))

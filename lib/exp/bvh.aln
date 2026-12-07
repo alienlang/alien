@@ -114,10 +114,10 @@
   ;; Number of lanes of a query scratch vector.
   (def- scratch-lanes () -> i64 16)
 
-  ;; Moller-Trumbore against triangle slot k of the 9-lane vertex vector tv for the ray in scratch rv: binds tvar,
-  ;; uvar and vvar and evaluates on-hit when det != 0 and u, v, u + v lie in [0, 1] (NaN fails every test), else
-  ;; on-miss.
-  (defmacro with-mt (tv k rv tvar uvar vvar on-hit on-miss)
+  ;; Moller-Trumbore against triangle slot k of the 9-lane vertex vector tv for the ray with origin (ox, oy, oz)
+  ;; (symbols or cheap pure expressions) and the direction in scratch rv: binds tvar, uvar and vvar and evaluates
+  ;; on-hit when det != 0 and u, v, u + v lie in [0, 1] (NaN fails every test), else on-miss.
+  (defmacro with-mt (tv k rv ox oy oz tvar uvar vvar on-hit on-miss)
     `(let* ((o# (fx* ,k 9))
             (v0x# (f64-vec-ref ,tv o#)) (v0y# (f64-vec-ref ,tv (fx+ o# 1))) (v0z# (f64-vec-ref ,tv (fx+ o# 2)))
             (e2x# (f64- (f64-vec-ref ,tv (fx+ o# 6)) v0x#)) (e2y# (f64- (f64-vec-ref ,tv (fx+ o# 7)) v0y#))
@@ -131,7 +131,7 @@
             (det# (f64+ (f64+ (f64* e1x# px#) (f64* e1y# py#)) (f64* e1z# pz#))))
        (if (f64= det# 0.0) ,on-miss
          (let* ((inv# (f64/ 1.0 det#))
-                (sx# (f64- (f64-vec-ref ,rv 0) v0x#)) (sy# (f64- (f64-vec-ref ,rv 1) v0y#)) (sz# (f64- (f64-vec-ref ,rv 2) v0z#))
+                (sx# (f64- ,ox v0x#)) (sy# (f64- ,oy v0y#)) (sz# (f64- ,oz v0z#))
                 (,uvar (f64* (f64+ (f64+ (f64* sx# px#) (f64* sy# py#)) (f64* sz# pz#)) inv#)))
            (if (and (or (f64> ,uvar 0.0) (f64= ,uvar 0.0)) (or (f64< ,uvar 1.0) (f64= ,uvar 1.0)))
              (let* ((qx# (f64- (f64* sy# e1z#) (f64* sz# e1y#)))
@@ -160,25 +160,16 @@
             (tfz (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 5) ,nzo)) oz#) iz#)))
        ,body))
 
-  ;; Binds one axis's slab endpoints so the traversal can reject before loading the next axis.
-  (defmacro with-axis-slab (v base rv off axis tn tf body)
-    `(let* ((origin# (f64-vec-ref ,rv ,axis))
-            (inv# (f64-vec-ref ,rv (fx+ 8 ,axis)))
-            (b# (fx+ ,base ,axis))
-            (,tn (f64* (f64- (f64-vec-ref ,v (fx+ b# ,off)) origin#) inv#))
-            (,tf (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 3) ,off)) origin#) inv#)))
+  ;; with-slab for a ray held in registers: origin (ox, oy, oz) and reciprocal direction (ix, iy, iz) symbols.
+  (defmacro with-slab-r (v base ox oy oz ix iy iz nxo nyo nzo body)
+    `(let* ((b# ,base)
+            (tnx (f64* (f64- (f64-vec-ref ,v (fx+ b# ,nxo)) ,ox) ,ix))
+            (tfx (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 3) ,nxo)) ,ox) ,ix))
+            (tny (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 1) ,nyo)) ,oy) ,iy))
+            (tfy (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 4) ,nyo)) ,oy) ,iy))
+            (tnz (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 2) ,nzo)) ,oz) ,iz))
+            (tfz (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 5) ,nzo)) ,oz) ,iz)))
        ,body))
-
-  ;; Rejects after each axis using the original ordered comparisons, so NaN bounds never constrain.
-  (defmacro slab-overlaps (v base rv nxo nyo nzo lo hi)
-    `(let ((base# ,base) (lo# ,lo) (hi# ,hi))
-       (with-axis-slab ,v base# ,rv ,nxo 0 nx# fx#
-         (and (not (or (f64> nx# hi#) (f64> lo# fx#)))
-              (with-axis-slab ,v base# ,rv ,nyo 1 ny# fy#
-                (and (not (or (f64> ny# hi#) (f64> lo# fy#) (f64> nx# fy#) (f64> ny# fx#)))
-                     (with-axis-slab ,v base# ,rv ,nzo 2 nz# fz#
-                       (not (or (f64> nz# hi#) (f64> lo# fz#) (f64> nx# fz#) (f64> ny# fz#)
-                                (f64> nz# fx#) (f64> nz# fy#))))))))))
 
   ;; True iff th lies in the slab interval bound by with-slab (NaN bounds never constrain).
   (defmacro slab-contains (th)
@@ -206,56 +197,89 @@
   ;; Traversal loops
   ;; ---------------------------------------------------------------------------
 
+  ;; Near offset (0 or 3) of axis bit (0 x, 1 y, 2 z) of the packed octant code (skip base * 8 + sign bits).
+  (defmacro code-near (code bit) `(fx* 3 (fxand (fxshr ,code ,bit) 1)))
+
+  ;; Skip link of node under the packed octant code.
+  (defmacro code-skip (sk code node) `(i32-vec-ref ,sk (fx+ (fxshr ,code 3) ,node)))
+
+  ;; Child to visit first below an interior node with first child a and split meta c (-1 - axis): a, or a + 1 when
+  ;; the ray runs toward the negative side of the split axis (the sign bit of that axis in code), with no branch.
+  (defmacro near-child (code a c) `(fx+ ,a (fxand (fxshr ,code (fx- -1 ,c)) 1)))
+
+  ;; Node box test of the traversal for the ray held in registers (origin ox, oy, oz and reciprocal direction ix,
+  ;; iy, iz symbols): computes all six slab values and rejects iff the largest entry (of tnx, tny, tnz, lo) exceeds
+  ;; the smallest exit (of tfx, tfy, tfz, hi). Each max/min keeps its second operand when the first is NaN, so NaN
+  ;; slab values never constrain, as in the pairwise test. Builder boxes have lo <= hi on every axis and the
+  ;; traversal keeps lo <= hi, so the same-axis and (lo, hi) pairs the pairwise test leaves out can never decide,
+  ;; and this is the same boolean computed without per-axis branches.
+  (defmacro node-overlaps (v base ox oy oz ix iy iz code lo hi)
+    `(let* ((b# ,base) (lo# ,lo) (hi# ,hi) (nxo# (code-near ,code 0)) (nyo# (code-near ,code 1)) (nzo# (code-near ,code 2))
+            (tnx# (f64* (f64- (f64-vec-ref ,v (fx+ b# nxo#)) ,ox) ,ix))
+            (tfx# (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 3) nxo#)) ,ox) ,ix))
+            (tny# (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 1) nyo#)) ,oy) ,iy))
+            (tfy# (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 4) nyo#)) ,oy) ,iy))
+            (tnz# (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 2) nzo#)) ,oz) ,iz))
+            (tfz# (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 5) nzo#)) ,oz) ,iz))
+            (n1# (if (f64> tnz# lo#) tnz# lo#)) (n2# (if (f64> tny# n1#) tny# n1#)) (n3# (if (f64> tnx# n2#) tnx# n2#))
+            (f1# (if (f64< tfz# hi#) tfz# hi#)) (f2# (if (f64< tfy# f1#) tfy# f1#)) (f3# (if (f64< tfx# f2#) tfx# f2#)))
+       (not (f64> n3# f3#))))
+
   ;; Closest-hit loop over the threaded tree: tests leaf slots [ti, tend), then node (when >= 0), moving to the
-  ;; near child on a box hit and to the octant's skip link (lane oo + node of sk) on a miss or after a leaf, so nodes
-  ;; are visited in the same near-first order as a stack traversal with no stack. The best t lives in lane 11 of st
-  ;; and the best leaf-order slot in bk, stored in lane 12 at the end.
+  ;; near child on a box hit and to the octant's skip link on a miss or after a leaf, so nodes are visited in the
+  ;; same near-first order as a stack traversal with no stack. code packs the octant's skip base (times 8) with
+  ;; the direction sign bits. The ray origin and reciprocal direction ride in unboxed parameters; tmin, the
+  ;; direction and the running best t live in st (lane 11), and the best leaf-order slot bk goes to lane 12 at the end.
   (def- trav-closest ((nb f64-vec) (nm i32-vec) (tv f64-vec) (tb f64-vec) (ids i32-vec) (sk i32-vec) (st !f64-vec)
-                      (oo i64) (nxo i64) (nyo i64) (nzo i64) (node i64) (ti i64) (tend i64) (bk i64)) -> !f64-vec
+                      (code i64) (node i64) (ti i64) (tend i64) (bk i64)
+                      (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
     (cond
       ((fx< ti tend)
-       (with-mt tv ti st th u v
+       (with-mt tv ti st ox oy oz th u v
          (if (and (f64>= th (f64-vec-ref st 6)) (f64<= th (f64-vec-ref st 11))
                   (or (f64< th (f64-vec-ref st 11)) (fx< bk 0) (fx< (i32-vec-ref ids ti) (i32-vec-ref ids bk)))
-                  (with-slab tb (fx* ti 6) st nxo nyo nzo (slab-contains th)))
-           (trav-closest nb nm tv tb ids sk (f64-vec-set st 11 th) oo nxo nyo nzo node (fx+ ti 1) tend ti)
-           (trav-closest nb nm tv tb ids sk st oo nxo nyo nzo node (fx+ ti 1) tend bk))
-         (trav-closest nb nm tv tb ids sk st oo nxo nyo nzo node (fx+ ti 1) tend bk)))
+                  (with-slab-r tb (fx* ti 6) ox oy oz ix iy iz (code-near code 0) (code-near code 1) (code-near code 2)
+                    (slab-contains th)))
+           (trav-closest nb nm tv tb ids sk (f64-vec-set st 11 th) code node (fx+ ti 1) tend ti ox oy oz ix iy iz)
+           (trav-closest nb nm tv tb ids sk st code node (fx+ ti 1) tend bk ox oy oz ix iy iz))
+         (trav-closest nb nm tv tb ids sk st code node (fx+ ti 1) tend bk ox oy oz ix iy iz)))
       ((fx>= node 0)
-       (if (slab-overlaps nb (fx* node 6) st nxo nyo nzo (f64-vec-ref st 6) (f64-vec-ref st 11))
+       (if (node-overlaps nb (fx* node 6) ox oy oz ix iy iz code (f64-vec-ref st 6) (f64-vec-ref st 11))
          (let ((a (i32-vec-ref nm (fx* node 2))) (c (i32-vec-ref nm (fx+ (fx* node 2) 1))))
            (if (fx>= c 0)
-             (trav-closest nb nm tv tb ids sk st oo nxo nyo nzo (i32-vec-ref sk (fx+ oo node)) a (fx+ a c) bk)
-             (let ((flip (cond ((fx= c -1) (fx= nxo 3)) ((fx= c -2) (fx= nyo 3)) (t (fx= nzo 3)))))
-               (trav-closest nb nm tv tb ids sk st oo nxo nyo nzo (if flip (fx+ a 1) a) ti tend bk))))
-         (trav-closest nb nm tv tb ids sk st oo nxo nyo nzo (i32-vec-ref sk (fx+ oo node)) ti tend bk)))
+             (trav-closest nb nm tv tb ids sk st code (code-skip sk code node) a (fx+ a c) bk ox oy oz ix iy iz)
+             (trav-closest nb nm tv tb ids sk st code (near-child code a c) ti tend bk ox oy oz ix iy iz)))
+         (trav-closest nb nm tv tb ids sk st code (code-skip sk code node) ti tend bk ox oy oz ix iy iz)))
       (t (f64-vec-set st 12 (f64 bk)))))
 
-  ;; Any-hit loop with the same node order: stores 1.0 in lane 11 of st at the first acceptable hit in
-  ;; [tmin, tmax], else 0.0.
+  ;; Any-hit loop with the same node order and register ray (tmin and tmax in lanes 6 and 7 of st): stores 1.0 in
+  ;; lane 11 of st at the first acceptable hit, else 0.0.
   (def- trav-any ((nb f64-vec) (nm i32-vec) (tv f64-vec) (tb f64-vec) (sk i32-vec) (st !f64-vec)
-                  (oo i64) (nxo i64) (nyo i64) (nzo i64) (node i64) (ti i64) (tend i64)) -> !f64-vec
+                  (code i64) (node i64) (ti i64) (tend i64)
+                  (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
     (cond
       ((fx< ti tend)
-       (with-mt tv ti st th u v
+       (with-mt tv ti st ox oy oz th u v
          (if (and (f64>= th (f64-vec-ref st 6)) (f64<= th (f64-vec-ref st 7))
-                  (with-slab tb (fx* ti 6) st nxo nyo nzo (slab-contains th)))
+                  (with-slab-r tb (fx* ti 6) ox oy oz ix iy iz (code-near code 0) (code-near code 1) (code-near code 2)
+                    (slab-contains th)))
            (f64-vec-set st 11 1.0)
-           (trav-any nb nm tv tb sk st oo nxo nyo nzo node (fx+ ti 1) tend))
-         (trav-any nb nm tv tb sk st oo nxo nyo nzo node (fx+ ti 1) tend)))
+           (trav-any nb nm tv tb sk st code node (fx+ ti 1) tend ox oy oz ix iy iz))
+         (trav-any nb nm tv tb sk st code node (fx+ ti 1) tend ox oy oz ix iy iz)))
       ((fx>= node 0)
-       (if (slab-overlaps nb (fx* node 6) st nxo nyo nzo (f64-vec-ref st 6) (f64-vec-ref st 7))
+       (if (node-overlaps nb (fx* node 6) ox oy oz ix iy iz code (f64-vec-ref st 6) (f64-vec-ref st 7))
          (let ((a (i32-vec-ref nm (fx* node 2))) (c (i32-vec-ref nm (fx+ (fx* node 2) 1))))
            (if (fx>= c 0)
-             (trav-any nb nm tv tb sk st oo nxo nyo nzo (i32-vec-ref sk (fx+ oo node)) a (fx+ a c))
-             (let ((flip (cond ((fx= c -1) (fx= nxo 3)) ((fx= c -2) (fx= nyo 3)) (t (fx= nzo 3)))))
-               (trav-any nb nm tv tb sk st oo nxo nyo nzo (if flip (fx+ a 1) a) ti tend))))
-         (trav-any nb nm tv tb sk st oo nxo nyo nzo (i32-vec-ref sk (fx+ oo node)) ti tend)))
+             (trav-any nb nm tv tb sk st code (code-skip sk code node) a (fx+ a c) ox oy oz ix iy iz)
+             (trav-any nb nm tv tb sk st code (near-child code a c) ti tend ox oy oz ix iy iz)))
+         (trav-any nb nm tv tb sk st code (code-skip sk code node) ti tend ox oy oz ix iy iz)))
       (t (f64-vec-set st 11 0.0))))
 
-  ;; Lane offset of the skip links for the octant of near offsets nxo, nyo, nzo in a tree of n nodes.
-  (defmacro octant-base (nxo nyo nzo n)
-    `(fx* (fx+ (fx+ (if (fx= ,nxo 3) 1 0) (if (fx= ,nyo 3) 2 0)) (if (fx= ,nzo 3) 4 0)) ,n))
+  ;; Packed octant code of the traversal for near offsets nxo, nyo, nzo in a tree of n nodes: the octant's skip-link
+  ;; lane offset (octant * n) times 8 plus the octant's direction sign bits (1 x, 2 y, 4 z).
+  (defmacro octant-code (nxo nyo nzo n)
+    `(let ((o# (fx+ (fx+ (if (fx= ,nxo 3) 1 0) (if (fx= ,nyo 3) 2 0)) (if (fx= ,nzo 3) 4 0))))
+       (fx+ (fx* (fx* o# ,n) 8) o#)))
 
   ;; A fresh query scratch vector.
   (def bvh-new-scratch ((b Bvh)) -> !f64-vec
@@ -282,20 +306,23 @@
     (let (((s0 !f64-vec) (usable-scratch b st)))
       (if (or (not (scratch-ray-ok? s0)) (fx= (bb/bvh-tri-count b) 0)) (f64-vec-set (f64-vec-set s0 11 0.0) 12 -1.0)
         (let* (((s1 !f64-vec) (set-recip s0))
-               (nxo (near-off (f64-vec-ref s1 8))) (nyo (near-off (f64-vec-ref s1 9))) (nzo (near-off (f64-vec-ref s1 10)))
-               (tmax (f64-vec-ref s1 7)))
+               (ix (f64-vec-ref s1 8)) (iy (f64-vec-ref s1 9)) (iz (f64-vec-ref s1 10))
+               (ox (f64-vec-ref s1 0)) (oy (f64-vec-ref s1 1)) (oz (f64-vec-ref s1 2)) (tmax (f64-vec-ref s1 7)))
           (trav-closest (bb/bvh-node-bounds b) (bb/bvh-node-meta b) (bb/bvh-tri-verts b) (bb/bvh-tri-bounds b) (bb/bvh-tri-ids b)
-                        (bb/bvh-skips b) (f64-vec-set s1 11 tmax) (octant-base nxo nyo nzo (bb/bvh-node-count b))
-                        nxo nyo nzo 0 0 0 -1)))))
+                        (bb/bvh-skips b) (f64-vec-set s1 11 tmax)
+                        (octant-code (near-off ix) (near-off iy) (near-off iz) (bb/bvh-node-count b))
+                        0 0 0 -1 ox oy oz ix iy iz)))))
 
   ;; Any hit of the ray stored in lanes 0..7 of st within [tmin, tmax]: returns st with 1.0 or 0.0 in lane 11.
   (def bvh-occluded-scratch ((b Bvh) (st !f64-vec)) -> !f64-vec
     (let (((s0 !f64-vec) (usable-scratch b st)))
       (if (or (not (scratch-ray-ok? s0)) (fx= (bb/bvh-tri-count b) 0)) (f64-vec-set s0 11 0.0)
         (let* (((s1 !f64-vec) (set-recip s0))
-               (nxo (near-off (f64-vec-ref s1 8))) (nyo (near-off (f64-vec-ref s1 9))) (nzo (near-off (f64-vec-ref s1 10))))
+               (ix (f64-vec-ref s1 8)) (iy (f64-vec-ref s1 9)) (iz (f64-vec-ref s1 10))
+               (ox (f64-vec-ref s1 0)) (oy (f64-vec-ref s1 1)) (oz (f64-vec-ref s1 2)))
           (trav-any (bb/bvh-node-bounds b) (bb/bvh-node-meta b) (bb/bvh-tri-verts b) (bb/bvh-tri-bounds b) (bb/bvh-skips b)
-                    s1 (octant-base nxo nyo nzo (bb/bvh-node-count b)) nxo nyo nzo 0 0 0)))))
+                    s1 (octant-code (near-off ix) (near-off iy) (near-off iz) (bb/bvh-node-count b)) 0 0 0
+                    ox oy oz ix iy iz)))))
 
   ;; Stores a ray into lanes 0..7 of a scratch vector.
   (def scratch-set-ray ((st !f64-vec) (r Ray)) -> !f64-vec
@@ -304,7 +331,7 @@
 
   ;; Full hit record for slot k of the 9-lane vertex vector tv whose original id is id, for the ray in scratch st.
   (def- hit-record ((tv f64-vec) (k i64) (id i64) (st f64-vec)) -> Hit
-    (with-mt tv k st th u v
+    (with-mt tv k st (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) th u v
       (let* ((o (fx* k 9))
              (e1x (f64- (f64-vec-ref tv (fx+ o 3)) (f64-vec-ref tv o))) (e1y (f64- (f64-vec-ref tv (fx+ o 4)) (f64-vec-ref tv (fx+ o 1))))
              (e1z (f64- (f64-vec-ref tv (fx+ o 5)) (f64-vec-ref tv (fx+ o 2))))
@@ -353,7 +380,7 @@
   ;; closer hits win, so ties keep the lower index.
   (def- brute-loop ((tv f64-vec) (tb f64-vec) (k i64) (n i64) (st f64-vec) (nxo i64) (nyo i64) (nzo i64) (best f64) (bk i64)) -> i64
     (if (fx>= k n) bk
-      (with-mt tv k st th u v
+      (with-mt tv k st (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) th u v
         (if (and (f64>= th (f64-vec-ref st 6)) (f64<= th best) (or (f64< th best) (fx< bk 0))
                  (with-slab tb (fx* k 6) st nxo nyo nzo (slab-contains th)))
           (brute-loop tv tb (fx+ k 1) n st nxo nyo nzo th k)
@@ -363,7 +390,7 @@
   ;; Brute-force any-hit loop over triangles [k, n).
   (def- brute-any-loop ((tv f64-vec) (tb f64-vec) (k i64) (n i64) (st f64-vec) (nxo i64) (nyo i64) (nzo i64)) -> bool
     (if (fx>= k n) nil
-      (with-mt tv k st th u v
+      (with-mt tv k st (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) th u v
         (if (and (f64>= th (f64-vec-ref st 6)) (f64<= th (f64-vec-ref st 7)) (with-slab tb (fx* k 6) st nxo nyo nzo (slab-contains th)))
           t
           (brute-any-loop tv tb (fx+ k 1) n st nxo nyo nzo))
