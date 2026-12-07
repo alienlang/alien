@@ -587,7 +587,7 @@
       (xa-borp-acr-bor-case (cdr cls) uenv
         (if (and (pairp cl) (pairp (cdr cl))) (cons (cons (xa-borp-acr-last (cdr cl)) uenv) stk) stk)))))
 
-;; Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for direct `'bor` aliases).
+;; Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for borrowed aliases).
 (def xa-borp-acr-bor-bnds (bnds base-uenv cur-uenv star-p)
   (if (not (pairp bnds))
     cur-uenv
@@ -597,8 +597,13 @@
         (let* ((vn (str (xa-mac-bnd-var b)))
                (rhs (nth 1 b))
                (lu (if star-p cur-uenv base-uenv))
-               (isb (and (symbolp rhs) (eq (xa-sb-get-val (str rhs) lu) 'bor))))
+               (isb (and (not (null lu)) (xa-borp-acr-bor-stk (list (cons rhs lu))))))
           (xa-borp-acr-bor-bnds (cdr bnds) base-uenv (xa-sb-put vn (if isb 'bor nil) cur-uenv) star-p))))))
+
+;; Updates `uenv` for an `mv-let` inside borrow-alias propagation (propagating `'bor` when the producer can return a borrow).
+(def xa-borp-acr-bor-mvlet (vars prod uenv)
+  (let ((isb (and (not (null uenv)) (xa-borp-acr-bor-stk (list (cons prod uenv))))))
+    (xa-borp-acr-set-syms (xa-pure-param-names vars nil) (if isb 'bor nil) uenv)))
 
 ;; Explicit-stack predicate: true when `expr` can evaluate to a borrowed alias of a `'bor` variable in `uenv`.
 (def xa-borp-acr-bor-stk (stk)
@@ -631,7 +636,9 @@
              ((equal hn "cond") (xa-borp-acr-bor-stk (xa-borp-acr-bor-cond args uenv rem)))
              ((equal hn "case")
               (xa-borp-acr-bor-stk (if (pairp args) (xa-borp-acr-bor-case (cdr args) uenv rem) rem)))
-             ((or (equal hn "and") (equal hn "or"))
+             ((equal hn "and")
+              (xa-borp-acr-bor-stk (if (pairp args) (cons (cons (xa-borp-acr-last args) uenv) rem) rem)))
+             ((equal hn "or")
               (xa-borp-acr-bor-stk (xa-borp-acr-push-all args uenv rem)))
              ((or (equal hn "let") (equal hn "let*"))
               (if (and (pairp args) (pairp (cdr args)))
@@ -640,7 +647,7 @@
                 (xa-borp-acr-bor-stk rem)))
              ((equal hn "mv-let")
               (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
-                (let ((u2 (xa-borp-acr-set-syms (xa-pure-param-names (car args) nil) nil uenv)))
+                (let ((u2 (xa-borp-acr-bor-mvlet (car args) (nth 1 args) uenv)))
                   (xa-borp-acr-bor-stk (cons (cons (xa-borp-acr-last (cdr (cdr args))) u2) rem)))
                 (xa-borp-acr-bor-stk rem)))
              (t (xa-borp-acr-bor-stk rem)))))))))
