@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -393,7 +393,8 @@ pub fn xct_tz(v: Val, i: i64) -> i64 {
     }
 }
 
-/// Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum).
+/// Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum;
+/// 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative).
 pub fn xct_shl_k(a: Val, k: i64) -> Val {
     if (k <= 0) {
         a
@@ -401,8 +402,17 @@ pub fn xct_shl_k(a: Val, k: i64) -> Val {
         xct_mk(xct_s(a), 65535, 0, None, None, xct_rs(a), None)
     } else {
         let hz_nn = (if al_truthy(&(xct_hz(a))) { (xct_rs(a).is_none() && xct_so(a).is_none()) } else { None });
+        let fx_nn = if (k <= 3) {
+            if al_truthy(&(xct_nn(a))) {
+                (if al_truthy(&(xct_fx(a))) { (xct_rs(a).is_none() && xct_so(a).is_none()) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, hz_nn, xct_rs(a), None);
-        if al_truthy(&(hz_nn)) {
+        if (al_truthy(&(hz_nn)) || al_truthy(&(fx_nn))) {
             xct_with_nn(r)
         } else {
             r
@@ -674,6 +684,11 @@ pub fn xct_meta_load_p(c: XaiCfgMap, base: Val, objrel: Val) -> bool {
     } else {
         None
     }
+}
+
+/// Tag a metadata load as non-negative, and as a fixnum when reading a length/capacity word (objrel >= 8).
+pub fn xct_meta_av(v: Val, objrel: Val) -> Val {
+    xct_with_nn((if (numberp(objrel) && (objrel >= 8)) { map_put(v, 4, true) } else { v }))
 }
 
 /// Region ids of a base value; a non-pointer base is unattributed.
@@ -1645,7 +1660,7 @@ pub fn xct_eval_load(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) -
         let (s, fx) = xct_rg_read_loop(c2, xct_base_ids(base), orel, None, true);
         let v = xct_loaded(ty, s, fx);
         xct_def_dsts(c2, dsts, if ((!al_truthy(&(indexed))) && al_truthy(&(xct_meta_load_p(c2, base, orel)))) {
-            xct_with_nn(v)
+            xct_meta_av(v, orel)
         } else {
             v
         })

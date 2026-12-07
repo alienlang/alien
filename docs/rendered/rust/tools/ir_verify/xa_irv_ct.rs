@@ -402,7 +402,11 @@ pub fn xcb_load(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, signe
         let orel = xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w);
         let (s, fx) = xct_rg_read_loop(c1, xct_base_ids(base), orel, None, true);
         let v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base));
-        (c1, (if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, base, orel)))) { xct_with_nn(v) } else { v }))
+        (c1, if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, base, orel)))) {
+            xct_meta_av(v, orel)
+        } else {
+            v
+        })
     }
 }
 

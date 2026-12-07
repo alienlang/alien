@@ -236,16 +236,18 @@
     ((fx= (fxand (fxshr (xct-kz v) i) 1) 0) i)
     (t (xct-tz v (fx+ i 1)))))
 
-;; Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum).
+;; Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum;
+;; 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative).
 (def xct-shl-k (a (k i64))
   (cond
     ((fx<= k 0) a)
     ((fx>= k 16) (xct-mk (xct-s a) 65535 0 nil nil (xct-rs a) nil))
     (t
      (let* ((hz-nn (and (xct-hz a) (null (xct-rs a)) (null (xct-so a))))
+            (fx-nn (and (fx<= k 3) (xct-nn a) (xct-fx a) (null (xct-rs a)) (null (xct-so a))))
             (r (xct-mk (xct-s a) (fxand (fxor (fxshl (xct-kz a) k) (xct-lomask k)) 65535)
                        (fxand (fxshl (xct-ko a) k) 65535) nil hz-nn (xct-rs a) nil)))
-       (if hz-nn (xct-with-nn r) r)))))
+       (if (or hz-nn fx-nn) (xct-with-nn r) r)))))
 
 ;; Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
 ;; non-negative (the sign bit shifted in by sar is 0).
@@ -398,6 +400,10 @@
        (xav-list-all-p (lambda ((id str)) -> bool
                          (let ((k (at (xct-rg-get c id) 3))) (and (xct-meta-kind-p k) (fx< objrel (xct-meta-end k)))))
                        (map-keys (xct-rs base)))))
+
+;; Tag a metadata load as non-negative, and as a fixnum when reading a length/capacity word (objrel >= 8).
+(def xct-meta-av (v objrel)
+  (xct-with-nn (if (and (numberp objrel) (fx>= objrel 8)) (put v 4 t) v)))
 
 ;; Region ids of a base value; a non-pointer base is unattributed.
 (def xct-base-ids (base) -> xai-str-list
@@ -987,7 +993,7 @@
                                (fxshr (fx+ (xct-ty-width ty) 7) 3))))
         (bind (s fx) (xct-rg-read-loop c2 (xct-base-ids base) orel nil t)
           (let ((v (xct-loaded ty s fx)))
-            (xct-def-dsts c2 dsts (if (and (not indexed) (xct-meta-load-p c2 base orel)) (xct-with-nn v) v))))))))
+            (xct-def-dsts c2 dsts (if (and (not indexed) (xct-meta-load-p c2 base orel)) (xct-meta-av v orel) v))))))))
 
 ;; True when an index operand (or its block-local alias) is proven non-negative by its value or a dominating bounds check.
 (def xct-idx-nn-p ((c xai-cfg-map) x idx) -> bool

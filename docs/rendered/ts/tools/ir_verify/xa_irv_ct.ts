@@ -430,7 +430,7 @@ export function xcbLoad(c: XaiCfgMap, st: unknown, b: bigint, ix: bigint, disp: 
     const orel = xctOrelW(xctObjrel(base, disp, al_bool((ix >= 0n)), xcbIdxNnP(st, ix)), w);
     const [s, fx_2] = xctRgReadLoop(c1, xctBaseIds(base), orel, null, true);
     const v = xcbLoadedAv(s, fx_2, w, signedP, xcbRawRegionsP(c1, base));
-    return [c1, (((ix < 0n) && al_truthy(xctMetaLoadP(c1, base, orel))) ? xctWithNn(v) : v)];
+    return [c1, (((ix < 0n) && al_truthy(xctMetaLoadP(c1, base, orel))) ? xctMetaAv(v, orel) : v)];
   }
 }
 
