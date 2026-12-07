@@ -219,38 +219,93 @@
              (v (col-index (narrow (se2edge-from edge)) (narrow (se2edge-to edge)) (if col j row))))
         (pattern-from es col (fx+ k 1) n (i64-vec-set out k (if (fx< v 0) 0 v))))))
 
-  ;; Combines A and B into a small 3 by 6 Jacobian, then optionally left-multiplies by information.
-  (def- joint-from ((a f64-vec) (b f64-vec) (w f64-vec) (weighted bool) (k i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= k 18) out
-      (let* ((row (fx/ k 6)) (j (fx- k (fx* row 6))) (left (fx< j 3)) (x (if left a b)) (c (if left j (fx- j 3)))
-             (v (if weighted (dot3 w x (fx* row 3) c 1 3) (f64-vec-ref x (fx+ (fx* row 3) c)))))
-        (joint-from a b w weighted (fx+ k 1) (f64-vec-set out k v)))))
+  ;; Fills one 39-lane scratch vector with e[0..2], p[3..20] (3x6 [A B]), and wp[21..38] (3x6 Omega*[A B]), 0 allocs.
+  (def- edge-scratch ((a Se2Pose) (b Se2Pose) (z Se2Pose) (w f64-vec) (scr !f64-vec)) -> !f64-vec
+    (let* ((ua (se2-wrap-angle (se2pose-theta a))) (ub (se2-wrap-angle (se2pose-theta b)))
+           (ca (m/cos ua)) (sa (m/sin ua))
+           (dx0 (f64- (se2pose-x b) (se2pose-x a))) (dy0 (f64- (se2pose-y b) (se2pose-y a)))
+           (ux (f64+ (f64* ca dx0) (f64* sa dy0))) (uy (f64- (f64* ca dy0) (f64* sa dx0)))
+           (ut (se2-wrap-angle (f64- ub ua)))
+           (tz (se2-wrap-angle (se2pose-theta z))) (cz (m/cos tz)) (sz (m/sin tz))
+           (tx0 (f64- ux (se2pose-x z))) (ty0 (f64- uy (se2pose-y z)))
+           (x (f64+ (f64* cz tx0) (f64* sz ty0))) (y (f64- (f64* cz ty0) (f64* sz tx0)))
+           (d (se2-wrap-angle (f64- ut tz))) (h (f64* 0.5 d))
+           (small (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 0.01))
+           (sc (if small
+                 (let ((zz (f64* d d)))
+                   (f64- 1.0 (f64* zz (f64+ 0.08333333333333333 (f64* zz (f64+ 0.001388888888888889 (f64* zz 0.00003306878306878307)))))))
+                 (f64* h (f64/ (m/cos h) (m/sin h)))))
+           (da (if small
+                 (let ((zz (f64* d d)))
+                   (f64* d (f64- 0.0 (f64+ 0.16666666666666666 (f64* zz (f64+ 0.005555555555555556 (f64* zz 0.0001984126984126984)))))))
+                 (let* ((sh (m/sin h)) (cot (f64/ (m/cos h) sh)))
+                   (f64* 0.5 (f64- cot (f64/ h (f64* sh sh)))))))
+           (c (f64- (f64* ca cz) (f64* sa sz))) (s (f64+ (f64* sa cz) (f64* ca sz)))
+           (u (f64- (f64* sc c) (f64* h s))) (v (f64+ (f64* sc s) (f64* h c)))
+           (rx (f64+ (f64* da x) (f64* 0.5 y))) (ry (f64- (f64* da y) (f64* 0.5 x)))
+           (tx (f64- (f64* cz uy) (f64* sz ux))) (ty (f64- 0.0 (f64+ (f64* cz ux) (f64* sz uy))))
+           (ax (f64- (f64+ (f64* sc tx) (f64* h ty)) rx)) (ay (f64- (f64- (f64* sc ty) (f64* h tx)) ry))
+           (nu (f64- 0.0 u)) (nv (f64- 0.0 v))
+           ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set scr 0 (f64+ (f64* sc x) (f64* h y))) 1 (f64- (f64* sc y) (f64* h x))) 2 d))
+           ((s2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s1 3 nu) 4 nv) 5 ax) 6 u) 7 v) 8 rx))
+           ((s3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s2 9 v) 10 nu) 11 ay) 12 nv) 13 u) 14 ry))
+           ((s4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s3 15 0.0) 16 0.0) 17 -1.0) 18 0.0) 19 0.0) 20 1.0)))
+      (fill-wp-scratch w s4 0)))
 
-  ;; Writes one symmetric 6 by 6 normal block; uses the same dot order for either triangle.
-  (def- normal-block ((a f64-vec) (wa f64-vec) (from i64) (to i64) (base i64) (k i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= k 36) out
-      (let* ((i (fx/ k 6)) (j (fx- k (fx* i 6))) (x (if (fx< i j) i j)) (y (if (fx< i j) j i))
-             (v (if (or (fx< (col-index from to i) 0) (fx< (col-index from to j) 0)) 0.0 (dot3 a wa x y 6 6))))
-        (normal-block a wa from to base (fx+ k 1) (f64-vec-set out (fx+ base k) v)))))
+  ;; Computes wp[21 + 6*r + c] = sum_k w[3*r + k] * p[3 + 6*k + c] in exact dot3 order inside scr (0 allocs).
+  (def- fill-wp-scratch ((w f64-vec) (scr !f64-vec) (k i64)) -> !f64-vec
+    (if (fx>= k 18)
+      scr
+      (let* ((row
+               (cond
+                 ((fx< k 6) 0)
+                 ((fx< k 12) 1)
+                 (t 2)))
+             (col (fx- k (fx* row 6)))
+             (r3 (fx* row 3))
+             (pc (fx+ 3 col))
+             (val (f64+ (f64+ (f64* (f64-vec-ref w r3) (f64-vec-ref scr pc))
+                              (f64* (f64-vec-ref w (fx+ r3 1)) (f64-vec-ref scr (fx+ pc 6))))
+                        (f64* (f64-vec-ref w (fx+ r3 2)) (f64-vec-ref scr (fx+ pc 12))))))
+        (fill-wp-scratch w (f64-vec-set scr (fx+ 21 k) val) (fx+ k 1)))))
 
-  ;; Accumulates -J^T Omega e into the reduced-system right-hand side.
-  (def- normal-rhs ((wa f64-vec) (e f64-vec) (from i64) (to i64) (k i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= k 6) out
+  ;; Writes one symmetric 6 by 6 normal block from scr[3..20] and scr[21..38], then tail-calls normal-rhs-scr.
+  (def- normal-block-scr ((xs (vec Se2Pose)) (es (vec Se2Edge)) (ei i64) (ne i64)
+                          (from i64) (to i64) (base i64) (i i64) (j i64)
+                          (scr !f64-vec) (data !f64-vec) (b !f64-vec)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx>= i 6) (normal-rhs-scr xs es ei ne from to 0 scr data b))
+      ((fx>= j 6) (normal-block-scr xs es ei ne from to base (fx+ i 1) 0 scr data b))
+      (t (let* ((x (if (fx< i j) i j)) (y (if (fx< i j) j i))
+                (v (if (or (fx< (col-index from to i) 0) (fx< (col-index from to j) 0)) 0.0
+                     (let ((px (fx+ 3 x)) (wy (fx+ 21 y)))
+                       (f64+ (f64+ (f64* (f64-vec-ref scr px) (f64-vec-ref scr wy))
+                                   (f64* (f64-vec-ref scr (fx+ px 6)) (f64-vec-ref scr (fx+ wy 6))))
+                             (f64* (f64-vec-ref scr (fx+ px 12)) (f64-vec-ref scr (fx+ wy 12))))))))
+           (normal-block-scr xs es ei ne from to base i (fx+ j 1) scr
+                             (f64-vec-set data (fx+ base (fx+ (fx* i 6) j)) v) b)))))
+
+  ;; Accumulates -J^T Omega e into b from scr[0..2] and scr[21..38], then tail-calls normal-from for the next edge.
+  (def- normal-rhs-scr ((xs (vec Se2Pose)) (es (vec Se2Edge)) (ei i64) (ne i64)
+                        (from i64) (to i64) (k i64)
+                        (scr !f64-vec) (data !f64-vec) (b !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= k 6) (normal-from xs es (fx+ ei 1) ne scr data b)
       (let ((i (col-index from to k)))
-        (if (fx< i 0) (normal-rhs wa e from to (fx+ k 1) out)
-          (let ((v (f64- (f64-vec-ref out i) (dot3 wa e k 0 6 1))))
-            (normal-rhs wa e from to (fx+ k 1) (f64-vec-set out i v)))))))
+        (if (fx< i 0) (normal-rhs-scr xs es ei ne from to (fx+ k 1) scr data b)
+          (let* ((wk (fx+ 21 k))
+                 (d (f64+ (f64+ (f64* (f64-vec-ref scr wk) (f64-vec-ref scr 0))
+                                (f64* (f64-vec-ref scr (fx+ wk 6)) (f64-vec-ref scr 1)))
+                          (f64* (f64-vec-ref scr (fx+ wk 12)) (f64-vec-ref scr 2))))
+                 (v (f64- (f64-vec-ref b i) d)))
+            (normal-rhs-scr xs es ei ne from to (fx+ k 1) scr data (f64-vec-set b i v)))))))
 
-  ;; Traverses each edge once, simultaneously assembling COO values and the gradient vector.
-  (def- normal-from ((xs (vec Se2Pose)) (es (vec Se2Edge)) (i i64) (ne i64) (data !f64-vec) (b !f64-vec)) -> (pair f64-vec f64-vec)
+  ;; Traverses each edge once reusing one 39-lane scratch vector (zero per-edge heap allocations).
+  (def- normal-from ((xs (vec Se2Pose)) (es (vec Se2Edge)) (i i64) (ne i64)
+                     (scr !f64-vec) (data !f64-vec) (b !f64-vec)) -> (pair f64-vec f64-vec)
     (if (fx>= i ne) (cons data b)
-      (let* ((e (at es i)) (u (narrow (se2edge-from e))) (v (narrow (se2edge-to e))) (a (at xs u))
-             (j (jacobians (log-chart a (at xs v) (se2edge-measurement e)) (se2-wrap-angle (se2pose-theta a))))
-             (ja (se2linearization-a j)) (jb (se2linearization-b j)) (w (se2edge-information e))
-             (p (joint-from ja jb w nil 0 (f64-vec-make 18 0.0)))
-             (wp (joint-from ja jb w t 0 (f64-vec-make 18 0.0))))
-        (normal-from xs es (fx+ i 1) ne (normal-block p wp u v (fx* 36 i) 0 data)
-                     (normal-rhs wp (se2linearization-error j) u v 0 b)))))
+      (let* ((e (at es i)) (u (narrow (se2edge-from e))) (v (narrow (se2edge-to e)))
+             ((s1 !f64-vec) (edge-scratch (at xs u) (at xs v) (se2edge-measurement e) (se2edge-information e) scr)))
+        (normal-block-scr xs es i ne u v (fx* 36 i) 0 0 s1 data b))))
 
   ;; Keeps a reusable COO layout for each accepted linearization.
   (struct Pattern (rows i64-vec) (cols i64-vec))
@@ -258,7 +313,7 @@
   ;; Builds the exact normal equations in canonical exp.sparse CSR with the anchor removed.
   (def- normal-system ((xs (vec Se2Pose)) (es (vec Se2Edge)) (p Pattern)) -> (r/Result (pair sp/CsrMatrix f64-vec) str)
     (let* ((d (fx* 3 (fx- (len xs) 1))) (n (i64-vec-len (pattern-rows p)))
-           (v (normal-from xs es 0 (len es) (f64-vec-make n 0.0) (f64-vec-make d 0.0))))
+           (v (normal-from xs es 0 (len es) (f64-vec-make 39 0.0) (f64-vec-make n 0.0) (f64-vec-make d 0.0))))
       (if (not (f/lanes-finite? (cdr v))) (r/Err "slam: non-finite gradient")
         (match (sp/csr-from-coo d d (pattern-rows p) (pattern-cols p) (car v))
           ((r/Err e) (r/Err e))
@@ -304,10 +359,9 @@
               ((fx< v j) (find-lane inds data j (fx+ mid 1) hi))
               (t (find-lane inds data j lo mid))))))
 
-  ;; Factors each diagonal pose block into triangular lanes for the block-Jacobi preconditioner.
-  (def- blocks-from ((ptr i32-vec) (inds i32-vec) (data f64-vec) (i i64) (n i64)
-                     (diag !f64-vec) (off !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
-    (if (fx>= i n) (r/Some (cons diag off))
+  ;; Factors each diagonal pose block into one interleaved 6-lane-per-block vector blk[2*i+0..5] = (a,b,c,u,v,w).
+  (def- blocks-from ((ptr i32-vec) (inds i32-vec) (data f64-vec) (i i64) (n i64) (blk !f64-vec)) -> (r/Option f64-vec)
+    (if (fx>= i n) (r/Some blk)
       (let* ((j (fx+ i 1)) (k (fx+ i 2))
              (pi0 (i32-vec-ref ptr i)) (pj0 (i32-vec-ref ptr j)) (pk0 (i32-vec-ref ptr k)) (pk1 (i32-vec-ref ptr (fx+ k 1)))
              (a (f64sqrt (find-lane inds data i pi0 pj0)))
@@ -316,9 +370,10 @@
              (w (f64/ (f64- (find-lane inds data j pk0 pk1) (f64* u v)) b))
              (c (f64sqrt (f64- (find-lane inds data k pk0 pk1) (f64+ (f64* v v) (f64* w w))))))
         (if (not (and (f64> a 0.0) (f64> b 0.0) (f64> c 0.0) (finite-m a) (finite-m b) (finite-m c))) (r/None)
-          (blocks-from ptr inds data (fx+ i 3) n
-                       (f64-vec-set (f64-vec-set (f64-vec-set diag i a) j b) k c)
-                       (f64-vec-set (f64-vec-set (f64-vec-set off i u) j v) k w))))))
+          (let* ((bi (fx+ i i))
+                 ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set blk bi a) (fx+ bi 1) b) (fx+ bi 2) c))
+                 ((b2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ bi 3) u) (fx+ bi 4) v) (fx+ bi 5) w)))
+            (blocks-from ptr inds data (fx+ i 3) n b2))))))
 
   ;; Packed 3x3 block-CSR matrix for pose-graph normal equations (bcol stores 3*bc directly).
   (struct Bsr3 (nb i64) (bptr i32-vec) (bcol i32-vec) (bdat f64-vec))
@@ -397,13 +452,57 @@
     (if (fx>= i n) sum
       (scalar-dot x y (fx+ i 1) n (f64+ sum (f64* (f64-vec-ref x i) (f64-vec-ref y i))))))
 
-  ;; Accumulates one 3-row block dot product into q[i..i+2] in exact left-to-right CSR order with zero boxing.
-  (def- bsr3-row ((bcol i32-vec) (bdat f64-vec) (p f64-vec) (k i64) (end i64)
-                  (a0 f64) (a1 f64) (a2 f64) (i i64) (q !f64-vec)) -> !f64-vec
+  ;; Checks that every block row of a BSR-3 matrix has at least one block so the flat single-loop SpMV is valid.
+  (def- bsr3-all-nonempty? ((bptr i32-vec) (br i64) (nb i64)) -> bool
+    (or (fx>= br nb)
+        (and (fx> (i32-vec-ref bptr (fx+ br 1)) (i32-vec-ref bptr br))
+             (bsr3-all-nonempty? bptr (fx+ br 1) nb))))
+
+  ;; Immutable PCG solver context shared across the zero-allocation disjoint-buffer pipeline stages.
+  (struct PcgCtx (b Bsr3) (blk f64-vec) (n i64) (tol f64) (flat bool))
+
+  ;; Flat single-loop BSR-3 SpMV into disjoint q with pq accumulated in registers (1 exit -> full loop-BCE).
+  (def- pcg-spmv-flat ((bptr i32-vec) (bcol i32-vec) (bdat f64-vec) (p !f64-vec) (q !f64-vec)
+                       (k i64) (nblk i64) (br i64) (rend i64) (ctx PcgCtx)
+                       (x !f64-vec) (r !f64-vec) (z !f64-vec) (left i64)
+                       (a0 f64) (a1 f64) (a2 f64) (pq f64) (rz f64)) -> f64-vec
+    (if (fx>= k nblk)
+      (if (not (and (f64> pq 0.0) (finite-m pq))) (f64-vec-make 0 0.0)
+        (pcg-axpy-x x p 0 (pcgctx-n ctx) ctx r q z left (f64/ rz pq) rz))
+      (let* ((c (i32-vec-ref bcol k)) (d (fx* k 9))
+             (p0 (f64-vec-ref p c)) (p1 (f64-vec-ref p (fx+ c 1))) (p2 (f64-vec-ref p (fx+ c 2)))
+             (na0 (f64+ (f64+ (f64+ a0 (f64* (f64-vec-ref bdat d) p0))
+                              (f64* (f64-vec-ref bdat (fx+ d 1)) p1))
+                        (f64* (f64-vec-ref bdat (fx+ d 2)) p2)))
+             (na1 (f64+ (f64+ (f64+ a1 (f64* (f64-vec-ref bdat (fx+ d 3)) p0))
+                              (f64* (f64-vec-ref bdat (fx+ d 4)) p1))
+                        (f64* (f64-vec-ref bdat (fx+ d 5)) p2)))
+             (na2 (f64+ (f64+ (f64+ a2 (f64* (f64-vec-ref bdat (fx+ d 6)) p0))
+                              (f64* (f64-vec-ref bdat (fx+ d 7)) p1))
+                        (f64* (f64-vec-ref bdat (fx+ d 8)) p2)))
+             (k1 (fx+ k 1)))
+        (if (fx< k1 rend)
+          (pcg-spmv-flat bptr bcol bdat p q k1 nblk br rend ctx x r z left na0 na1 na2 pq rz)
+          (let* ((i (fx* br 3))
+                 (npq (f64+ (f64+ (f64+ pq (f64* (f64-vec-ref p i) na0))
+                                  (f64* (f64-vec-ref p (fx+ i 1)) na1))
+                            (f64* (f64-vec-ref p (fx+ i 2)) na2)))
+                 ((q1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set q i na0) (fx+ i 1) na1) (fx+ i 2) na2))
+                 (nbr (fx+ br 1))
+                 (nrend (if (fx< k1 nblk) (i32-vec-ref bptr (fx+ nbr 1)) nblk)))
+            (pcg-spmv-flat bptr bcol bdat p q1 k1 nblk nbr nrend ctx x r z left 0.0 0.0 0.0 npq rz))))))
+
+  ;; Fallback BSR-3 SpMV row accumulator when a degenerate matrix has an empty block row.
+  (def- pcg-spmv-row ((bcol i32-vec) (bdat f64-vec) (p !f64-vec) (q !f64-vec) (k i64) (end i64)
+                      (i i64) (br i64) (nb i64) (bptr i32-vec) (ctx PcgCtx)
+                      (x !f64-vec) (r !f64-vec) (z !f64-vec) (left i64)
+                      (a0 f64) (a1 f64) (a2 f64) (pq f64) (rz f64)) -> f64-vec
     (if (fx>= k end)
-      (let* (((q1 !f64-vec) (f64-vec-set q i a0))
-             ((q2 !f64-vec) (f64-vec-set q1 (fx+ i 1) a1)))
-        (f64-vec-set q2 (fx+ i 2) a2))
+      (let* ((npq (f64+ (f64+ (f64+ pq (f64* (f64-vec-ref p i) a0))
+                              (f64* (f64-vec-ref p (fx+ i 1)) a1))
+                        (f64* (f64-vec-ref p (fx+ i 2)) a2)))
+             ((q1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set q i a0) (fx+ i 1) a1) (fx+ i 2) a2)))
+        (pcg-spmv-gen bptr bcol bdat p q1 (fx+ br 1) nb ctx x r z left npq rz))
       (let* ((c (i32-vec-ref bcol k)) (d (fx* k 9))
              (p0 (f64-vec-ref p c)) (p1 (f64-vec-ref p (fx+ c 1))) (p2 (f64-vec-ref p (fx+ c 2)))
              (na0 (f64+ (f64+ (f64+ a0 (f64* (f64-vec-ref bdat d) p0))
@@ -415,84 +514,110 @@
              (na2 (f64+ (f64+ (f64+ a2 (f64* (f64-vec-ref bdat (fx+ d 6)) p0))
                               (f64* (f64-vec-ref bdat (fx+ d 7)) p1))
                         (f64* (f64-vec-ref bdat (fx+ d 8)) p2))))
-        (bsr3-row bcol bdat p (fx+ k 1) end na0 na1 na2 i q))))
+        (pcg-spmv-row bcol bdat p q (fx+ k 1) end i br nb bptr ctx x r z left na0 na1 na2 pq rz))))
 
-  ;; Computes q = H p over all 3x3 block rows and stores pq = p . q in q[n].
-  (def- bsr3-spmv ((bptr i32-vec) (bcol i32-vec) (bdat f64-vec) (p f64-vec)
-                   (br i64) (nb i64) (pq f64) (q !f64-vec)) -> f64-vec
-    (if (fx>= br nb) (f64-vec-set q (fx* nb 3) pq)
-      (let* ((i (fx* br 3))
-             ((q1 !f64-vec) (bsr3-row bcol bdat p (i32-vec-ref bptr br) (i32-vec-ref bptr (fx+ br 1)) 0.0 0.0 0.0 i q))
-             (npq (f64+ (f64+ (f64+ pq (f64* (f64-vec-ref p i) (f64-vec-ref q1 i)))
-                              (f64* (f64-vec-ref p (fx+ i 1)) (f64-vec-ref q1 (fx+ i 1))))
-                        (f64* (f64-vec-ref p (fx+ i 2)) (f64-vec-ref q1 (fx+ i 2))))))
-        (bsr3-spmv bptr bcol bdat p (fx+ br 1) nb npq q1))))
+  ;; Fallback BSR-3 SpMV outer loop when a degenerate matrix has an empty block row.
+  (def- pcg-spmv-gen ((bptr i32-vec) (bcol i32-vec) (bdat f64-vec) (p !f64-vec) (q !f64-vec)
+                      (br i64) (nb i64) (ctx PcgCtx) (x !f64-vec) (r !f64-vec) (z !f64-vec)
+                      (left i64) (pq f64) (rz f64)) -> f64-vec
+    (if (fx>= br nb)
+      (if (not (and (f64> pq 0.0) (finite-m pq))) (f64-vec-make 0 0.0)
+        (pcg-axpy-x x p 0 (pcgctx-n ctx) ctx r q z left (f64/ rz pq) rz))
+      (pcg-spmv-row bcol bdat p q (i32-vec-ref bptr br) (i32-vec-ref bptr (fx+ br 1))
+                    (fx* br 3) br nb bptr ctx x r z left 0.0 0.0 0.0 pq rz)))
 
-  ;; Updates x += alpha * p in place with counted-loop BCE and writable versioning.
-  (def- axpy-in ((x !f64-vec) (p f64-vec) (alpha f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) x
-      (axpy-in (f64-vec-set x i (f64+ (f64-vec-ref x i) (f64* alpha (f64-vec-ref p i)))) p alpha (fx+ i 1) n)))
+  ;; Stage 2a: updates x += alpha * p in place with disjoint buffers (loop-BCE + 2-wide SSE2 SIMD).
+  (def- pcg-axpy-x ((x !f64-vec) (p !f64-vec) (i i64) (n i64) (ctx PcgCtx)
+                    (r !f64-vec) (q !f64-vec) (z !f64-vec) (left i64) (alpha f64) (rz f64)) -> f64-vec
+    (if (fx>= i n)
+      (pcg-update-r r q 0 n ctx x p z left (f64- 0.0 alpha) 0.0 rz)
+      (let ((v (f64+ (f64-vec-ref x i) (f64* alpha (f64-vec-ref p i)))))
+        (pcg-axpy-x (f64-vec-set x i v) p (fx+ i 1) n ctx r q z left alpha rz))))
 
-  ;; Computes r1 = r + (-alpha) * q into out[0..n) and stores rr = r1 . r1 in out[n] with counted-loop BCE.
-  (def- update-r-out ((r f64-vec) (q f64-vec) (nalpha f64) (i i64) (n i64) (rr f64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) (f64-vec-set out n rr)
+  ;; Stage 2b: updates r += (-alpha) * q in place while accumulating rr = r.r (disjoint BCE + writable versioning).
+  (def- pcg-update-r ((r !f64-vec) (q !f64-vec) (i i64) (n i64) (ctx PcgCtx)
+                      (x !f64-vec) (p !f64-vec) (z !f64-vec) (left i64) (nalpha f64) (rr f64) (rz f64)) -> f64-vec
+    (if (fx>= i n)
+      (cond ((not (finite-m rr)) (f64-vec-make 0 0.0))
+            ((not (f64> rr (pcgctx-tol ctx))) x)
+            (t (pcg-precond (pcgctx-blk ctx) r z 0 n ctx x p q left 0.0 rz)))
       (let ((ri (f64+ (f64-vec-ref r i) (f64* nalpha (f64-vec-ref q i)))))
-        (update-r-out r q nalpha (fx+ i 1) n (f64+ rr (f64* ri ri)) (f64-vec-set out i ri)))))
+        (pcg-update-r (f64-vec-set r i ri) q (fx+ i 1) n ctx x p z left nalpha (f64+ rr (f64* ri ri)) rz))))
 
-  ;; Applies 3x3 block-Jacobi preconditioner into z[0..n) and stores rz = r . z in z[n].
-  (def- precond-rz-out ((d f64-vec) (off f64-vec) (r f64-vec) (i i64) (n i64) (rz f64) (z !f64-vec)) -> !f64-vec
-    (if (fx>= i n) (f64-vec-set z n rz)
-      (let* ((j (fx+ i 1)) (k (fx+ i 2))
-             (a (f64-vec-ref d i)) (b (f64-vec-ref d j)) (c (f64-vec-ref d k))
-             (u (f64-vec-ref off i)) (v (f64-vec-ref off j)) (w (f64-vec-ref off k))
+  ;; Stage 3: 3x3 block-Jacobi preconditioner over 3 disjoint vectors (blk, r, z) with 0 spills, 0 setb, full BCE.
+  (def- pcg-precond ((blk f64-vec) (r !f64-vec) (z !f64-vec) (i i64) (n i64) (ctx PcgCtx)
+                     (x !f64-vec) (p !f64-vec) (q !f64-vec) (left i64) (rz1 f64) (rz f64)) -> f64-vec
+    (if (fx>= i n)
+      (let ((beta (f64/ rz1 rz)))
+        (if (and (f64> rz1 0.0) (finite-m beta))
+          (pcg-update-p p z 0 n ctx x r q left beta rz1)
+          (f64-vec-make 0 0.0)))
+      (let* ((bi (fx+ i i)) (j (fx+ i 1)) (k (fx+ i 2))
+             (a (f64-vec-ref blk bi)) (b (f64-vec-ref blk (fx+ bi 1))) (c (f64-vec-ref blk (fx+ bi 2)))
+             (u (f64-vec-ref blk (fx+ bi 3))) (v (f64-vec-ref blk (fx+ bi 4))) (w (f64-vec-ref blk (fx+ bi 5)))
              (r0 (f64-vec-ref r i)) (r1 (f64-vec-ref r j)) (r2 (f64-vec-ref r k))
-             (x (f64/ r0 a)) (y (f64/ (f64- r1 (f64* u x)) b))
-             (zz (f64/ (f64- r2 (f64+ (f64* v x) (f64* w y))) c))
-             (zc (f64/ zz c)) (yc (f64/ (f64- y (f64* w zc)) b))
-             (xc (f64/ (f64- x (f64+ (f64* u yc) (f64* v zc))) a))
-             (rz1 (f64+ (f64+ (f64+ rz (f64* r0 xc)) (f64* r1 yc)) (f64* r2 zc)))
-             ((z1 !f64-vec) (f64-vec-set z i xc))
-             ((z2 !f64-vec) (f64-vec-set z1 j yc)))
-        (precond-rz-out d off r (fx+ i 3) n rz1 (f64-vec-set z2 k zc)))))
+             (xx (f64/ r0 a)) (yy (f64/ (f64- r1 (f64* u xx)) b))
+             (zz (f64/ (f64- r2 (f64+ (f64* v xx) (f64* w yy))) c))
+             (zc (f64/ zz c)) (yc (f64/ (f64- yy (f64* w zc)) b))
+             (xc (f64/ (f64- xx (f64+ (f64* u yc) (f64* v zc))) a))
+             (nrz (f64+ (f64+ (f64+ rz1 (f64* r0 xc)) (f64* r1 yc)) (f64* r2 zc)))
+             ((z1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set z i xc) j yc) k zc)))
+        (pcg-precond blk r z1 (fx+ i 3) n ctx x p q left nrz rz))))
 
-  ;; Updates z = z + beta * p in place (forming the next search direction p) with counted-loop BCE.
-  (def- update-p-in ((z !f64-vec) (p f64-vec) (beta f64) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) z
-      (update-p-in (f64-vec-set z i (f64+ (f64-vec-ref z i) (f64* beta (f64-vec-ref p i)))) p beta (fx+ i 1) n)))
+  ;; Stage 4: updates p = z + beta * p in place with disjoint buffers (loop-BCE + 2-wide SSE2 SIMD).
+  (def- pcg-update-p ((p !f64-vec) (z !f64-vec) (i i64) (n i64) (ctx PcgCtx)
+                      (x !f64-vec) (r !f64-vec) (q !f64-vec) (left i64) (beta f64) (rz f64)) -> f64-vec
+    (if (fx>= i n)
+      (pcg-step ctx x r p q z (fx- left 1) rz)
+      (let ((v (f64+ (f64-vec-ref z i) (f64* beta (f64-vec-ref p i)))))
+        (pcg-update-p (f64-vec-set p i v) z (fx+ i 1) n ctx x r q left beta rz))))
 
-  ;; Block-Jacobi PCG using BSR-3 SpMV and BCE-friendly loops (x and p updated in place).
-  (def- pcg-bsr ((b Bsr3) (bd f64-vec) (bo f64-vec) (n i64) (tol f64) (left i64)
-                 (x !f64-vec) (r f64-vec) (p f64-vec) (rz f64)) -> f64-vec
+  ;; Dispatches one zero-allocation PCG iteration across the 4 disjoint-buffer pipeline stages.
+  (def- pcg-step ((ctx PcgCtx) (x !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec) (z !f64-vec)
+                  (left i64) (rz f64)) -> f64-vec
     (if (fx<= left 0) x
-      (let* ((q (bsr3-spmv (bsr3-bptr b) (bsr3-bcol b) (bsr3-bdat b) p 0 (bsr3-nb b) 0.0 (f64-vec-make (fx+ n 1) 0.0)))
-             (pq (f64-vec-ref q n)))
-        (if (not (and (f64> pq 0.0) (finite-m pq))) (f64-vec-make 0 0.0)
-          (let* ((alpha (f64/ rz pq))
-                 ((x1 !f64-vec) (axpy-in x p alpha 0 n))
-                 (r1 (update-r-out r q (f64- 0.0 alpha) 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
-                 (rr (f64-vec-ref r1 n)))
-            (cond ((not (finite-m rr)) (f64-vec-make 0 0.0))
-                  ((not (f64> rr tol)) x1)
-                  (t (let* (((z1 !f64-vec) (precond-rz-out bd bo r1 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
-                            (rz1 (f64-vec-ref z1 n)) (beta (f64/ rz1 rz)))
-                       (if (and (f64> rz1 0.0) (finite-m beta))
-                         (pcg-bsr b bd bo n tol (fx- left 1) x1 r1 (update-p-in z1 p beta 0 n) rz1)
-                         (f64-vec-make 0 0.0))))))))))
+      (let* ((b (pcgctx-b ctx)) (bptr (bsr3-bptr b)) (bcol (bsr3-bcol b)) (bdat (bsr3-bdat b)) (nb (bsr3-nb b)))
+        (if (pcgctx-flat ctx)
+          (pcg-spmv-flat bptr bcol bdat p q 0 (i32-vec-ref bptr nb) 0 (i32-vec-ref bptr 1) ctx x r z left 0.0 0.0 0.0 0.0 rz)
+          (pcg-spmv-gen bptr bcol bdat p q 0 nb ctx x r z left 0.0 rz)))))
 
-  ;; Starts BSR-3 block-Jacobi PCG at zero. Breakdown is reported to the outer LM damping controller.
+  ;; Copies src[0..n) into dst[0..n) in place (4 GPRs, counted-loop BCE).
+  (def- copy-vec-in ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-vec-in src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Initial preconditioner pass writing z0 into p[0..n) and rz into p[n] from interleaved blk.
+  (def- pcg-init-precond ((blk f64-vec) (r f64-vec) (p !f64-vec) (i i64) (n i64) (rz f64)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set p n rz)
+      (let* ((bi (fx+ i i)) (j (fx+ i 1)) (k (fx+ i 2))
+             (a (f64-vec-ref blk bi)) (b (f64-vec-ref blk (fx+ bi 1))) (c (f64-vec-ref blk (fx+ bi 2)))
+             (u (f64-vec-ref blk (fx+ bi 3))) (v (f64-vec-ref blk (fx+ bi 4))) (w (f64-vec-ref blk (fx+ bi 5)))
+             (r0 (f64-vec-ref r i)) (r1 (f64-vec-ref r j)) (r2 (f64-vec-ref r k))
+             (xx (f64/ r0 a)) (yy (f64/ (f64- r1 (f64* u xx)) b))
+             (zz (f64/ (f64- r2 (f64+ (f64* v xx) (f64* w yy))) c))
+             (zc (f64/ zz c)) (yc (f64/ (f64- yy (f64* w zc)) b))
+             (xc (f64/ (f64- xx (f64+ (f64* u yc) (f64* v zc))) a))
+             (nrz (f64+ (f64+ (f64+ rz (f64* r0 xc)) (f64* r1 yc)) (f64* r2 zc)))
+             ((p1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set p i xc) j yc) k zc)))
+        (pcg-init-precond blk r p1 (fx+ i 3) n nrz))))
+
+  ;; Starts zero-allocation disjoint-buffer BSR-3 block-Jacobi PCG at zero.
   (def- solve ((h sp/CsrMatrix) (rhs f64-vec) (o GraphOpts)) -> f64-vec
     (let* ((n (f64-vec-len rhs)) (rr (scalar-dot rhs rhs 0 n 0.0)) (tol (graphopts-pcg-rtol o)))
       (if (not (and (finite-m rr) (f64> rr 0.0))) (f64-vec-make 0 0.0)
         (let ((ptr (sp/csrmatrix-indptr h)) (inds (sp/csrmatrix-indices h)) (data (sp/csrmatrix-data h)))
-          (match (blocks-from ptr inds data 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+          (match (blocks-from ptr inds data 0 n (f64-vec-make (fx+ n n) 0.0))
             ((r/None) (f64-vec-make 0 0.0))
-            ((r/Some blocks)
-             (let* (((z0 !f64-vec) (precond-rz-out (car blocks) (cdr blocks) rhs 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
-                    (rz (f64-vec-ref z0 n)))
+            ((r/Some blk)
+             (let* (((p0 !f64-vec) (pcg-init-precond blk rhs (f64-vec-make (fx+ n 1) 0.0) 0 n 0.0))
+                    (rz (f64-vec-ref p0 n)))
                (if (and (f64> rz 0.0) (finite-m rz))
-                 (let ((bsr (csr-to-bsr3 ptr inds data n)))
-                   (pcg-bsr bsr (car blocks) (cdr blocks) n (f64* (f64* tol tol) rr)
-                            (narrow (graphopts-pcg-steps o)) (f64-vec-make n 0.0) rhs z0 rz))
+                 (let* ((bsr (csr-to-bsr3 ptr inds data n))
+                        (nb (bsr3-nb bsr))
+                        (flat (and (fx> nb 0) (bsr3-all-nonempty? (bsr3-bptr bsr) 0 nb)))
+                        (ctx (make-pcgctx bsr blk n (f64* (f64* tol tol) rr) flat)))
+                   (pcg-step ctx (f64-vec-make n 0.0) (copy-vec-in rhs (f64-vec-make n 0.0) 0 n)
+                             p0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) (narrow (graphopts-pcg-steps o)) rz))
                  (f64-vec-make 0 0.0)))))))))
 
   ;; Scalar absolute value for adaptive linear-system scaling.
