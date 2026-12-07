@@ -1,6 +1,8 @@
 #!/usr/bin/env alien-run
 ;; Builds the SMP + VirtIO-Net guest twice (Typed Alien-S leaves and the C -O3 twin), the kvm_smp_net VMM,
-;; the Linux socket baselines and both MIR dumps the IR verifier checks. Usage: build_smp_net.aln WORKDIR
+;; the Linux socket baselines and both MIR dumps, then gates the build on alien-ir-verify --strict-unpriv
+;; (45/45 x86-64 and 45/45 AArch64 leaves) and exact `.globl` export parity between the assembler wrapper and
+;; both dumps. Usage: build_smp_net.aln WORKDIR [LEAF-MODE] | build_smp_net.aln --check-mir WORKDIR [VERIFIER]
 
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -21,6 +23,21 @@
     (if (and (= (at r 0) 0) (or (equal (s/rstrip-nl (at r 1)) "\"ok\"") (equal (s/rstrip-nl (at r 1)) "\"OK\""))) t
       (progn (print-err (cat "FAIL: " fn ": " (at r 1) (at r 2))) nil))))
 
+;; Every file this build writes into WORKDIR; all of them are unlinked before anything is emitted.
+(def- outputs () -> (list str)
+  (list "emitter.aln" "emitter" "smp-net-leaves.elf" "smp-net-leaves.elf.map" "smp-net-leaves.S"
+        "smp-net-leaves.x64.airdump" "smp-net-leaves.a64.airdump" "smp-net-leaves.o" "smp_kernel.o" "net_c.o"
+        "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf" "kvm_smp_net" "net_linux"))
+
+;; Removes stale outputs of an earlier build so a failed step can never leave an old .S, MIR dump or ELF that a
+;; later test or benchmark would pick up; false (with a diagnostic) when a stale file cannot be removed.
+(def- rm-stale ((work str) (names (list str))) -> bool (!fs-ro !fs !io)
+  (if (null names) t
+    (let ((p (cat work "/" (car names))))
+      (if (and (sh/exists-p p) (not (sys-unlink p)))
+        (progn (print-err (cat "FAIL: cannot remove stale build output " p)) nil)
+        (rm-stale work (cdr names))))))
+
 ;; Compiles the emitter from the checked-in compiler, the S1 fixture, the KVM bench inliner and net_emit.aln,
 ;; then emits the leaf blob, its assembler wrapper and the x86-64 and AArch64 MIR dumps.
 (def- build-leaves ((work str) (mode str)) -> bool (!fs-ro !fs !io !exec)
@@ -37,6 +54,116 @@
          (emit-call exe "xa-sn-emit" (list (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")
                                            (cat work "/smp-net-leaves.x64.airdump") mode))
          (emit-call exe "xa-sn-emit-a64-dump" (list (cat work "/smp-net-leaves.a64.airdump"))))))
+
+;; Leaves the wrapper must export and that both MIR dumps must verify.
+(def- want-exports () -> i64 21)
+
+;; Functions each MIR dump must hold (every leaf of the module, exported or internal).
+(def- want-mir-fns () -> i64 45)
+
+;; Wrapper symbols that are not leaves: the blob VMA and the build-name string.
+(def- non-leaf-p ((name str)) -> bool
+  (or (equal name "__alien_leaves_vma") (equal name "smp_leaves_name")))
+
+;; Names declared `.globl` in the wrapper that alias a leaf, in file order.
+(def- wrapper-exports ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln ".globl ")
+        (let ((name (s/trim (sub ln 7 (len ln)))))
+          (wrapper-exports (cdr lines) (if (non-leaf-p name) acc (cons name acc))))
+        (wrapper-exports (cdr lines) acc)))))
+
+;; Byte size of the leaf blob named by the wrapper's `.incbin "file",offset,size`, or -1.
+(def- blob-size ((wrapper str)) -> i64
+  (let* ((i (string-find wrapper ".incbin " 0))
+         (e (if (fx< i 0) -1 (string-find wrapper "\n" i)))
+         (parts (if (fx< e 0) nil (s/split-char (sub wrapper i e) ",")))
+         (v (if (fx= (length parts) 3) (s/parse-uint (s/trim (nth 2 parts))) nil)))
+    (if (null v) -1 v)))
+
+;; Offset in `.set NAME, smp_net_leaves+OFF`, or -1 when the alias is absent or does not point into the blob.
+(def- alias-off ((wrapper str) (name str)) -> i64
+  (let* ((pat (cat "\n.set " name ", smp_net_leaves+"))
+         (i (string-find wrapper pat 0))
+         (b (fx+ i (len pat)))
+         (e (if (fx< i 0) -1 (string-find wrapper "\n" b)))
+         (v (if (fx< e 0) nil (s/parse-uint (sub wrapper b e)))))
+    (if (null v) -1 v)))
+
+;; True when `p` continues a `("NAME"` opening at quote index `q` as a dump entry header `"NAME" ARGS FRAME t`.
+(def- entry-header-p ((p str) (q i64)) -> bool
+  (let ((toks (s/split-ws (sub p (fx+ q 1) (if (fx< (len p) (fx+ q 48)) (len p) (fx+ q 48))))))
+    (and (fx> q 0) (fx>= (length toks) 3) (s/digits-p (car toks)) (s/digits-p (nth 1 toks))
+         (equal (nth 2 toks) "t"))))
+
+;; Function names of a MIR dump: every `("NAME" ARGS FRAME t` entry header, without the x86-64 `xfn:` prefix.
+(def- dump-fns ((pieces (list str)) (acc (list str))) -> (list str)
+  (if (null pieces) acc
+    (let* ((p (car pieces))
+           (q (string-find p "\"" 0))
+           (name (if (entry-header-p p q) (sub p 0 q) ""))
+           (bare (if (s/starts-with name "xfn:") (sub name 4 (len name)) name)))
+      (dump-fns (cdr pieces) (if (fx= (len bare) 0) acc (cons bare acc))))))
+
+;; Sorted function names of the MIR dump at `path` (nil when the file is missing).
+(def- dump-names ((path str)) -> (list str) !fs-ro
+  (if (not (sh/file-p path)) nil (s/sort-strings (dump-fns (s/split-str (read-file path) "(\"") nil))))
+
+;; First wrapper export without an in-blob alias or without a function in `names`, or "" when all are covered.
+(def- missing-export ((exports (list str)) (wrapper str) (size i64) (names (list str))) -> str
+  (cond
+    ((null exports) "")
+    ((let ((o (alias-off wrapper (car exports)))) (or (fx< o 0) (fx>= o size))) (car exports))
+    ((not (member (car exports) names)) (car exports))
+    (t (missing-export (cdr exports) wrapper size names))))
+
+;; Runs alien-ir-verify --strict-unpriv on one dump; "" on a PASS with exactly the wanted function count,
+;; otherwise the failure diagnostic.
+(def- verify-dump ((verifier str) (path str) (label str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (out (s/trim (cat (at r 1) (at r 2))))
+         (i (string-find (cat " " out " ") " mir_fns=" 0))
+         (e (if (fx< i 0) -1 (string-find (cat out " ") " " (fx+ i 8))))
+         (n (if (fx< e 0) nil (s/parse-uint (sub out (fx+ i 8) e)))))
+    (if (and (fx= (at r 0) 0) (fx>= (string-find out "IR-VERIFY PASS" 0) 0) (not (null n)) (fx= n (want-mir-fns))) ""
+      (cat label " MIR --strict-unpriv did not pass " (str (want-mir-fns)) "/" (str (want-mir-fns)) ": rc="
+           (str (at r 0)) " " out))))
+
+;; The MIR gate: both dumps verify 45/45 under --strict-unpriv, hold the same 45 leaves, and every wrapper
+;; export (exactly 21) aliases into the blob and is a verified function of both dumps. Returns "" or the reason.
+(def- mir-gate ((work str) (verifier str)) -> str (!fs-ro !exec)
+  (let* ((w-path (cat work "/smp-net-leaves.S"))
+         (x-path (cat work "/smp-net-leaves.x64.airdump"))
+         (a-path (cat work "/smp-net-leaves.a64.airdump"))
+         (wrapper (if (sh/file-p w-path) (cat "\n" (read-file w-path)) ""))
+         (exports (wrapper-exports (s/split-lines wrapper) nil))
+         (xs (dump-names x-path))
+         (as (dump-names a-path)))
+    (cond
+      ((not (sh/exec-p verifier)) (cat verifier " not found (build it with make): the MIR gate fails closed"))
+      ((fx= (len wrapper) 0) (cat "missing assembler wrapper " w-path))
+      ((not (fx= (length exports) (want-exports)))
+       (cat "expected " (str (want-exports)) " leaf exports in the wrapper, found " (str (length exports))))
+      ((or (null xs) (null as)) "missing x86-64 or AArch64 MIR dump")
+      ((not (and (fx= (length xs) (want-mir-fns)) (equal xs as)))
+       (cat "x86-64 (" (str (length xs)) ") and AArch64 (" (str (length as)) ") dumps do not hold the same "
+            (str (want-mir-fns)) " leaves"))
+      (t
+       (let ((miss (missing-export exports wrapper (blob-size wrapper) xs)))
+         (if (fx> (len miss) 0) (cat "wrapper export " miss " has no in-blob alias or no verified MIR function")
+           (let ((vx (verify-dump verifier x-path "x86-64")))
+             (if (fx> (len vx) 0) vx (verify-dump verifier a-path "AArch64")))))))))
+
+;; Prints the gate verdict; true only on a pass.
+(def- report-gate ((work str) (verifier str)) -> bool (!fs-ro !exec !io)
+  (let ((why (mir-gate work verifier)))
+    (if (fx= (len why) 0)
+      (progn
+        (print (cat "MIR-GATE PASS x64=" (str (want-mir-fns)) "/" (str (want-mir-fns)) " a64=" (str (want-mir-fns))
+                    "/" (str (want-mir-fns)) " exports=" (str (want-exports)) "/" (str (want-exports)) " parity=ok"))
+        t)
+      (progn (print-err (cat "FAIL: MIR gate: " why)) nil))))
 
 ;; Freestanding kernel flags shared by the glue and the C -O3 twin (no SSE/MMX/x87, no red zone, no PIC).
 (def- kflags () -> (list str)
@@ -64,7 +191,21 @@
        (run-ok (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-pthread" (src "net_linux.c")
                      "-o" (cat work "/net_linux")))))
 
-;; Prints a skip only for a missing build prerequisite; any build or emission failure is an error.
+;; Absolute form of a work directory argument.
+(def- abs-dir ((d str)) -> str !fs-ro
+  (if (equal (sub d 0 1) "/") d (cat (sys-getcwd) "/" d)))
+
+;; Gate-only mode for regression tests: re-checks the artifacts already in WORKDIR (optionally with another
+;; verifier path, so a missing verifier can be shown to fail closed).
+(def- check-mir-main ((args (list str))) -> i64 (!fs-ro !exec !io)
+  (cond
+    ((or (null args) (pairp (cdr (cdr args))))
+     (progn (print-err "usage: build_smp_net.aln --check-mir WORKDIR [VERIFIER]") 2))
+    ((report-gate (abs-dir (car args)) (if (pairp (cdr args)) (car (cdr args)) "build/alien-ir-verify"))
+     0)
+    (t 1)))
+
+;; Prints a skip only for a missing build prerequisite; any build, emission or MIR-gate failure is an error.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((args (cdr (sys-argv)))
          (cc (sh/which "cc"))
@@ -72,8 +213,9 @@
          (ld (sh/which "ld"))
          (mode (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "inline-opt-align")))
     (cond
+      ((and (pairp args) (equal (car args) "--check-mir")) (check-mir-main (cdr args)))
       ((or (null args) (and (pairp (cdr args)) (pairp (cdr (cdr args)))))
-       (print-err "usage: build_smp_net.aln WORKDIR [LEAF-MODE]") 2)
+       (print-err "usage: build_smp_net.aln WORKDIR [LEAF-MODE] | build_smp_net.aln --check-mir WORKDIR [VERIFIER]") 2)
       ((not (sh/exec-p "build/alien-compiler"))
        (print "[SKIP] smp-net build: build/alien-compiler not found") 77)
       ((not cc) (print "[SKIP] smp-net build: cc not found") 77)
@@ -81,5 +223,7 @@
       ((not ld) (print "[SKIP] smp-net build: ld not found") 77)
       ((not (sh/mkdir-p (car args))) (print-err "FAIL: cannot create work directory") 1)
       (t
-       (let ((work (if (equal (sub (car args) 0 1) "/") (car args) (cat (sys-getcwd) "/" (car args)))))
-         (if (and (build-leaves work mode) (build-guests work cc as ld) (build-host work cc)) 0 1))))))
+       (let ((work (abs-dir (car args))))
+         (if (and (rm-stale work (outputs)) (build-leaves work mode) (report-gate work "build/alien-ir-verify")
+                  (build-guests work cc as ld) (build-host work cc))
+           0 1))))))

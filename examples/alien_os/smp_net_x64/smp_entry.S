@@ -1,5 +1,8 @@
 /* AlienOS SMP + VirtIO-Net guest: Xen PVH 32-bit entry, the real-mode AP startup trampoline, the
- * uniform 22-quadword trap frame stubs (with SWAPGS for Ring-3 entries) and the Ring-3 domain code. */
+ * uniform 22-quadword trap frame stubs (with SWAPGS for Ring-3 entries) and the Ring-3 domain code.
+ * Flag discipline: the BSP and every AP load RFLAGS = 2 (AC, DF, IF, TF, NT and IOPL clear) as soon as they have
+ * a stack, and every trap stub clears RFLAGS.AC and DF before any Ring-0 C code runs, so a Ring-3 domain that sets
+ * them (u_spin and u_count do, on purpose) can never leak them into the kernel. */
 
 #include "smp_net.h"
 
@@ -23,8 +26,10 @@ boot32:
     mov %ax, %es
     mov %ax, %ss
     mov $bsp_boot_stack_top, %esp
-    test %ebx, %ebx
-    jz boot_reject
+    pushl $2                  /* known RFLAGS: AC=DF=IF=TF=NT=0, IOPL 0 */
+    popfl
+    cmp $0x1000, %ebx         /* start_info must lie in [0x1000, 0x7000 - 64): page 0 is never trusted */
+    jb boot_reject
     cmp $(0x7000 - 64), %ebx
     jae boot_reject
     cmpl $0x336ec578, (%ebx)
@@ -154,6 +159,8 @@ ap_tramp32:
     mov %ax, %es
     mov %ax, %ss
     mov $ap_boot_stack_top, %esp
+    pushl $2                  /* known RFLAGS on every AP, independent of its INIT state */
+    popfl
     call enter_long_mode32
     ljmp $0x18, $ap64
 .balign 8
@@ -216,6 +223,16 @@ ISR_NOERR 18
 ISR_NOERR 19
 ISR_NOERR 20
 ISR_ERR 21
+ISR_NOERR 22
+ISR_NOERR 23
+ISR_NOERR 24
+ISR_NOERR 25
+ISR_NOERR 26
+ISR_NOERR 27
+ISR_NOERR 28
+ISR_ERR 29                   /* #VC pushes an error code: a dedicated stub keeps the frame layout exact */
+ISR_ERR 30                   /* #SX pushes an error code */
+ISR_NOERR 31
 ISR_NOERR 48
 ISR_NOERR 64
 ISR_NOERR 65
@@ -274,17 +291,29 @@ trap_common:
     swapgs
 2:  iretq
 
-/* ---- Ring-3 domain code: one shared read/execute page mapped at U_CODE in every domain ---- */
+/* ---- Ring-3 domain code: one shared read/execute page mapped at U_CODE in every domain ----
+ * u_spin and u_count first set RFLAGS.DF and RFLAGS.AC (both are writable at CPL 3; CR0.AM is clear, so AC only
+ * matters to SMAP in Ring 0). Every timer tick that interrupts them therefore enters the kernel with both set,
+ * which the sched command uses to prove the trap stubs clear them before C code runs. */
+.macro DIRTY_FLAGS
+    std
+    pushfq
+    orq $(1 << 18), (%rsp)
+    popfq
+.endm
 .section .user_text,"ax",@progbits
 .balign 4096
 .global user_code_start, u_spin, u_count, u_probe, user_code_end
 user_code_start:
 u_spin:                      /* never yields: only the LAPIC timer can take the CPU away */
-    jmp u_spin
+    DIRTY_FLAGS
+1:  jmp 1b
 .balign 16
 u_count:                     /* work counter in the private data page */
-    incq 0x40002000
-    jmp u_count
+    DIRTY_FLAGS
+.balign 16                   /* the counting loop keeps its 16-byte alignment */
+2:  incq 0x40002000
+    jmp 2b
 .balign 16
 u_probe:                     /* reads the shared page through the TLB, records the value, counts */
     mov 0x40003000, %rax
