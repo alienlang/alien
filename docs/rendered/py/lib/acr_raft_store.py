@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 70 fns, 6 structs | 17 effectful]
-# effects: spawn=1
+# [Alien pure view (python) | 74 fns, 6 structs | 21 effectful]
+# effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -1253,9 +1253,93 @@ def acr_raft_store__store_actor_loop(data_dir: str, h: AcrRaftStore__StoreHandle
             send(reply_to, AcrRaftStore__StoreAck(True, ""))
             return sym("stopped")
 
+# Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use.
+# local
+# !caps: (!fs !actors !try)
+def acr_raft_store__dispatch_to_node(data_dir: str, workers: dict[int, Pid[AcrRaftStore__RaftStoreMsg]], nid: int, msg: AcrRaftStore__RaftStoreMsg) -> dict[int, Pid[AcrRaftStore__RaftStoreMsg]]:
+    if (nid in workers):
+        send(workers.get(nid), msg)
+        return workers
+    else:
+        w = spawn(acr_raft_store__store_actor_loop, [data_dir, acr_raft_store__make_storehandles({}, {})])
+        send(w, msg)
+        return map_put(workers, nid, w)
+
+# Monitor and send StoreShutdown to every worker in keys in parallel, returning the set of monitored PIDs.
+# local
+# !caps: !actors
+def acr_raft_store__send_shutdown_all(workers: dict[int, Pid[AcrRaftStore__RaftStoreMsg]], keys: list[int], pend: dict[Pid[AcrRaftStore__RaftStoreMsg], bool]) -> dict[Pid[AcrRaftStore__RaftStoreMsg], bool]:
+    if (keys is None):
+        return pend
+    else:
+        w = workers.get(head(keys))
+        monitor(w)
+        send(w, AcrRaftStore__StoreShutdown(self()))
+        return acr_raft_store__send_shutdown_all(workers, tail(keys), map_put(pend, w, True))
+
+# Wait until every monitored worker in pend exits (so every WAL fd is closed) and verify all total
+# workers reported StoreAck ok before exiting. Each worker sends StoreAck before returning so FIFO
+# per-sender ordering guarantees StoreAck arrives before its 3-tuple (list 'down p reason) notice.
+# local
+# !caps: !actors
+def acr_raft_store__await_shutdown_all(pend: dict[Pid[AcrRaftStore__RaftStoreMsg], bool], total: int, acks: int, ok: bool) -> bool:
+    if al_num_eq(al_len(pend), 0):
+        return (al_bool(al_num_eq(acks, total)) if al_truthy(ok) else None)
+    else:
+        __xar_msg = recv_timeout(5000)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrRaftStore__StoreAck(b, _):
+                    return acr_raft_store__await_shutdown_all(pend, total, al_wrap((acks + 1)), (b if al_truthy(ok) else None))
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and (p in pend)):
+                    return acr_raft_store__await_shutdown_all(map_del(pend, p), total, acks, ok)
+
+# Dispatcher actor routing each replica's disk operations to its own per-node storage worker so
+# independent replicas execute WAL/meta/snapshot fsyncs concurrently without cross-node serialization.
+# local
+# !caps: (!fs !actors !try)
+def acr_raft_store__store_dispatch_loop(data_dir: str, workers: dict[int, Pid[AcrRaftStore__RaftStoreMsg]]) -> str:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case AcrRaftStore__StoreInitNode(nid, dflt, reply_to):
+            return acr_raft_store__store_dispatch_loop(data_dir, acr_raft_store__dispatch_to_node(data_dir, workers, nid, AcrRaftStore__StoreInitNode(nid, dflt, reply_to)))
+        case AcrRaftStore__StoreSaveMeta(nid, term, vf, voters, base_voters, reply_to):
+            return acr_raft_store__store_dispatch_loop(data_dir, acr_raft_store__dispatch_to_node(data_dir, workers, nid, AcrRaftStore__StoreSaveMeta(nid, term, vf, voters, base_voters, reply_to)))
+        case AcrRaftStore__StoreAppend(nid, entries, reply_to):
+            return acr_raft_store__store_dispatch_loop(data_dir, acr_raft_store__dispatch_to_node(data_dir, workers, nid, AcrRaftStore__StoreAppend(nid, entries, reply_to)))
+        case AcrRaftStore__StoreTruncate(nid, keep_idx, reply_to):
+            return acr_raft_store__store_dispatch_loop(data_dir, acr_raft_store__dispatch_to_node(data_dir, workers, nid, AcrRaftStore__StoreTruncate(nid, keep_idx, reply_to)))
+        case AcrRaftStore__StoreSaveSnap(nid, term, vf, voters, sidx, sterm, svoters, skv, rem, reply_to):
+            return acr_raft_store__store_dispatch_loop(data_dir, acr_raft_store__dispatch_to_node(data_dir, workers, nid, AcrRaftStore__StoreSaveSnap(nid, term, vf, voters, sidx, sterm, svoters, skv, rem, reply_to)))
+        case AcrRaftStore__StoreCloseNode(nid, reply_to):
+            if (nid in workers):
+                send(workers.get(nid), AcrRaftStore__StoreCloseNode(nid, reply_to))
+                return acr_raft_store__store_dispatch_loop(data_dir, workers)
+            else:
+                send(reply_to, AcrRaftStore__StoreAck(True, ""))
+                return acr_raft_store__store_dispatch_loop(data_dir, workers)
+        case AcrRaftStore__StoreShutdown(reply_to):
+            spawn(
+                (lambda : (
+                    lambda pend:
+                        (
+                            lambda ok:
+                                (send(
+                                    reply_to,
+                                    AcrRaftStore__StoreAck(ok, ("" if al_truthy(ok) else "store worker shutdown failed"))
+                                ), sym("stopped"))[-1]
+                        )(acr_raft_store__await_shutdown_all(pend, al_len(pend), 0, True))
+                )(acr_raft_store__send_shutdown_all(workers, map_keys(workers), {}))),
+                None
+            )
+            return sym("stopped")
+
 # Spawn the per-cluster durable storage actor rooted at data-dir.
 # !caps: (!fs !actors !try)
 def acr_raft_store__raft_store_actor_start(data_dir: str) -> Pid[AcrRaftStore__RaftStoreMsg]:
     acr_raft_store__ensure_dir(data_dir)
-    return spawn(acr_raft_store__store_actor_loop, [data_dir, acr_raft_store__make_storehandles({}, {})])
+    return spawn(acr_raft_store__store_dispatch_loop, [data_dir, {}])
 

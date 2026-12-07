@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 153 fns, 14 structs | 85 effectful]
+% [Alien pure view (erlang) | 154 fns, 14 structs | 86 effectful]
 % effects: spawn=11
 -module(acr_raft).
 -export([raft_majority/2, raft_log_up_to_date/4, raft_term_at/2, raft_log_length/1, raft_log_entries/1, raft_role_of/1, raft_make_node/8, raft_apply_committed/1, raft_request_vote/5, raft_handle_vote_reply/3, raft_client_append/2, raft_become_leader/2, raft_append_entries/6, raft_advance_commit/2, raft_handle_append_reply/6, raft_install_snapshot/5, raft_handle_snapshot_reply/6, raft_compact_log/1, raft_read_ready/1, raft_cluster_start/1, raft_start_persistent/2, raft_add_voter/3, raft_add_voter_on/4, raft_remove_voter/3, raft_remove_voter_on/4, raft_voters/1, raft_node_voters/2, raft_kv_put/4, raft_kv_put_on/5, raft_kv_get/3, raft_kv_get_on/4, raft_kv_del/3, raft_kv_del_on/4, raft_kv_cas/5, raft_kv_cas_on/6, raft_partition/3, raft_heal/1, raft_kill_node/2, raft_restart_node/2, raft_set_chaos/4, raft_chaos_stats/1, raft_leader/1, raft_await_leader/2, raft_node_state/2, raft_snapshot/1, raft_cluster_stop/1]).
@@ -972,16 +972,34 @@ proxy_shutdown(Store, Back, Tok) ->
     (Back ! {routerstoredone, Tok, Ok}),
     done.
 
+%% Discard stale NodeTick messages queued while a replica was blocked on synchronous disk I/O
+%% so a slow fsync cannot trigger an immediate burst of election ticks right after returning.
+% local
+% !caps: !actors
+% -spec drain_stale_ticks(integer()) -> boolean().
+drain_stale_ticks(Rem) ->
+    case (Rem =< 0) of
+        true -> true;
+        false ->
+            receive
+                {nodetick} -> drain_stale_ticks(al_wrap((Rem - 1)))
+            after 0 ->
+                true
+            end
+    end.
+
 %% Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages.
 % local
 % !caps: !actors
 % -spec await_node_store(integer()) -> acr_raft_store:raftstorereply().
 await_node_store(Tok) ->
-    receive
+    Rep_1 = receive
         {nodestoredone, T0, Rep} when (T0 =:= Tok) -> Rep
     after 10000 ->
         acr_raft_store:storeack(nil, "store reply timeout")
-    end.
+    end,
+    drain_stale_ticks(256),
+    Rep_1.
 
 %% Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout).
 % local
