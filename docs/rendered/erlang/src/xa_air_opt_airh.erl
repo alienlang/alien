@@ -399,7 +399,9 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                     (Rtn =:= "rt_ffi_write_leb128") orelse
                     (Rtn =:= "rt_ffi_write_zigzag") orelse
                     (Rtn =:= "rt_ffi_write_zigzag_from") orelse
-                    (Rtn =:= "rt_ffi_write_zigzag_array")) of
+                    (Rtn =:= "rt_ffi_write_zigzag_array") orelse
+                    (Rtn =:= "rt_ffi_write_bytes") orelse
+                    (Rtn =:= "rt_ffi_write_i64_dec")) of
                     true -> "fix";
                     false -> case ((Rtn =:= "rt_ffi_write_i64") orelse
                         (Rtn =:= "rt_ffi_write_i32") orelse
@@ -2917,7 +2919,9 @@ xa_air_opt_h_inline_leaf_rt_p(RtName) ->
                 (RtName =:= "rt_ffi_write_leb128") orelse
                 (RtName =:= "rt_ffi_write_zigzag") orelse
                 (RtName =:= "rt_ffi_write_zigzag_from") orelse
-                (RtName =:= "rt_ffi_write_zigzag_array"))
+                (RtName =:= "rt_ffi_write_zigzag_array") orelse
+                (RtName =:= "rt_ffi_write_bytes") orelse
+                (RtName =:= "rt_ffi_write_i64_dec"))
     end.
 
 %% True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
