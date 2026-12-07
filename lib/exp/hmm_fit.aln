@@ -11,39 +11,53 @@
 
   ;; Sums one expected-count row before the corresponding M-step update.
   (def- total ((xs f64-vec) (i i64) (end i64) (acc f64)) -> f64
-    (if (fx= i end) acc (total xs (fx+ i 1) end (f64+ acc (f64-vec-ref xs i)))))
+    (if (fx>= i end) acc (total xs (fx+ i 1) end (f64+ acc (f64-vec-ref xs i)))))
 
-  ;; Updates one normalized row, keeping its old values when there is no mass or prior.
-  (def- normalized! ((old f64-vec) (counts f64-vec) (width i64) (i i64) (end i64)
-                     (den f64) (prior f64) (out !f64-vec)) -> f64-vec
-    (if (fx= i end) out
-      (let* ((d (if (fx= 0 (fxmod i width))
-                   (f64+ (total counts i (fx+ i width) 0.0) (f64* prior (f64 width))) den))
-             (x (if (f64> d 0.0) (f64/ (f64+ (f64-vec-ref counts i) prior) d) (f64-vec-ref old i))))
-        (normalized! old counts width (fx+ i 1) end d prior (f64-vec-set out i x)))))
+  ;; Updates one normalized row (lanes [i, end) of a row starting at i), keeping old values without mass or prior.
+  (def- normal-row! ((old f64-vec) (counts f64-vec) (i i64) (end i64) (d f64) (prior f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end) out
+      (let ((x (if (f64> d 0.0) (f64/ (f64+ (f64-vec-ref counts i) prior) d) (f64-vec-ref old i))))
+        (normal-row! old counts (fx+ i 1) end d prior (f64-vec-set out i x)))))
+
+  ;; Updates every contiguous row; each row's denominator is its count total plus width pseudocounts.
+  (def- normalized! ((old f64-vec) (counts f64-vec) (width i64) (i i64) (end i64) (prior f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i end) out
+      (let ((stop (fx+ i width)))
+        (normalized! old counts width stop end prior
+          (normal-row! old counts i stop (f64+ (total counts i stop 0.0) (f64* prior (f64 width))) prior out)))))
 
   ;; Normalizes contiguous expected count rows after adding the Laplace pseudocount.
   (def- update-probs ((old f64-vec) (counts f64-vec) (width i64) (prior f64)) -> f64-vec
     (let ((n (f64-vec-len old)))
-      (normalized! old counts width 0 n 0.0 prior (f64-vec-make n 0.0))))
+      (normalized! old counts width 0 n prior (f64-vec-make n 0.0))))
 
   ;; Fills a new initial count row from the first frame's posterior.
   (def- first-row! ((gamma f64-vec) (i i64) (k i64) (out !f64-vec)) -> f64-vec
     (if (fx= i k) out
       (first-row! gamma (fx+ i 1) k (f64-vec-set out i (f64-vec-ref gamma i)))))
 
-  ;; Adds expected outgoing-transition counts across all adjacent pairs.
-  (def- transitions! ((xi f64-vec) (i i64) (n i64) (kk i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let* ((j (fxmod i kk)) (v (f64+ (f64-vec-ref out j) (f64-vec-ref xi i))))
-        (transitions! xi (fx+ i 1) n kk (f64-vec-set out j v)))))
+  ;; Adds one adjacent pair's posterior slice xi[base..base+kk) into the counts, lane by lane.
+  (def- pair-add! ((xi f64-vec) (base i64) (j i64) (kk i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j kk) out (pair-add! xi base (fx+ j 1) kk (f64-vec-set out j (f64+ (f64-vec-ref out j) (f64-vec-ref xi (fx+ base j)))))))
 
-  ;; Tracks expected state/symbol counts in a single pass over the state posteriors.
-  (def- symbols! ((ids i32-vec) (gamma f64-vec) (i i64) (n i64) (k i64) (d i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let* ((j (fx+ (fx* (fxmod i k) d) (i32-vec-ref ids (fx/ i k))))
-             (v (f64+ (f64-vec-ref out j) (f64-vec-ref gamma i))))
-        (symbols! ids gamma (fx+ i 1) n k d (f64-vec-set out j v)))))
+  ;; Adds expected outgoing-transition counts across all adjacent pairs, in time order for every lane.
+  (def- transitions! ((xi f64-vec) (base i64) (n i64) (kk i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= base n) out (transitions! xi (fx+ base kk) n kk (pair-add! xi base 0 kk out))))
+
+  ;; Adds one frame's state posteriors into the symbol-major counts: out[sym*k + s] += gamma[off + s].
+  (def- symbol-add! ((gamma f64-vec) (off i64) (so i64) (s i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= s k) out
+      (symbol-add! gamma off so (fx+ s 1) k (f64-vec-set out (fx+ so s) (f64+ (f64-vec-ref out (fx+ so s)) (f64-vec-ref gamma (fx+ off s)))))))
+
+  ;; Tracks expected symbol-major counts in a single pass over the state posteriors, in time order for every cell.
+  (def- symbols! ((ids i32-vec) (gamma f64-vec) (t0 i64) (n i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= t0 n) out
+      (symbols! ids gamma (fx+ t0 1) n k (symbol-add! gamma (fx* t0 k) (fx* k (i32-vec-ref ids t0)) 0 k out))))
+
+  ;; Restores the state-major count layout: out[s*d + sym] = counts[sym*k + s].
+  (def- by-state! ((counts f64-vec) (d i64) (k i64) (i i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i end) out
+      (let ((s (fx/ i d))) (by-state! counts d k (fx+ i 1) end (f64-vec-set out i (f64-vec-ref counts (fx+ (fx* (fx- i (fx* s d)) k) s)))))))
 
   ;; Fits one Gaussian axis by weighted Welford updates, rather than subtracting raw second moments.
   (def- moment ((xs f64-vec) (g f64-vec) (x i64) (j i64) (end i64) (d i64) (k i64)
@@ -76,8 +90,9 @@
                 ((h/Categorical d b)
                  (match obs
                    ((h/Symbols ids)
-                    (h/Categorical d (update-probs b (symbols! ids g 0 (f64-vec-len g) k d
-                      (f64-vec-make (fx* k d) 0.0)) d prior)))
+                    (let ((kd (fx* k d)))
+                      (h/Categorical d (update-probs b (by-state! (symbols! ids g 0 (i32-vec-len ids) k (f64-vec-make kd 0.0))
+                                                         d k 0 kd (f64-vec-make kd 0.0)) d prior))))
                    (_ em)))
                 ((h/DiagonalGaussian d mu var)
                  (match obs
