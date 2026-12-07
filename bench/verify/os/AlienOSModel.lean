@@ -941,3 +941,120 @@ def OSInvariant (s : OSState) : Prop :=
   ChanBoundInv s
 
 end AlienOS
+
+namespace AlienOS
+
+/- Reference SDK slot projection only (`os_ref`, `os_ref_index`, `os_ref_ipc`, `os_ref_life`, `os_sys`).
+   This is separate from the packed 31-bit object epoch and from `OSStep`.
+   Natural numbers represent validated exact counters; missing `slot_retired` is false.
+   Numeric ids represent canonical `c<n>` within one boot. External principal, rights,
+   object/ancestor, scope, table-room, transfer existence/ownership, effect/sequence
+   room and reservation-pin checks are assumed by a
+   succeeding projected operation. Slot checks below are necessary local gates,
+   not sufficient authorization for a complete handler, and do not verify binaries.
+   No transition permits arbitrary slot overwrite or resetting `next_cap`.
+   IPC commit's temporary reactivation is a check view, never a stored slot update. -/
+
+/-- Exact JSON/JavaScript-safe SDK counter ceiling in `os-ctr-max`, not `maxEpoch`. -/
+def refSlotEpochMax : Nat := 4503599627370495
+
+/-- `os-ctr-next` on validated non-negative counters; `none` represents its -1 sentinel. -/
+def refSlotEpochNext (epoch : Nat) : Option Nat :=
+  if epoch < refSlotEpochMax then some (epoch + 1) else none
+
+/-- Only the reference slot fields affecting local revocation and reservation checks. -/
+structure RefSlot where
+  epoch : Nat
+  active : Bool
+  retired : Bool
+  oneshot : Bool
+  deriving DecidableEq
+
+/-- Shared deactivation update of `revoke-slot` and the one-shot branch of `ref-consume`. -/
+def refSlotDeactivate (c : RefSlot) : RefSlot :=
+  match refSlotEpochNext c.epoch with
+  | none => { c with active := false, retired := true }
+  | some ne => { c with active := false, epoch := ne }
+
+/-- Necessary local gate of `slot-live-err`, before owner/object/ancestor checks. -/
+def refSlotLive (c : RefSlot) : Bool := c.active && !c.retired
+
+/-- Necessary one-shot scope gate: exhausted slots fail before a successful use. -/
+def refSlotUseAllowed (c : RefSlot) : Bool :=
+  refSlotLive c && (!c.oneshot || (refSlotEpochNext c.epoch).isSome)
+
+/-- Local `commit-err` gate; matching one-shot reservations may use an inactive slot. -/
+def refSlotCommitAllowed (c : RefSlot) (savedEpoch : Nat) : Bool :=
+  !c.retired && (c.active || (c.oneshot && decide (c.epoch = savedEpoch)))
+
+/-- A single-boot authoritative slot table and monotonically issued numeric `next_cap`. -/
+structure RefSlotState where
+  slots : Nat → Option RefSlot
+  nextCap : Nat
+
+/-- Update one existing id or remove it; only the operational constructors call this. -/
+def refSlotPut (s : RefSlotState) (id : Nat) (c : Option RefSlot) : RefSlotState :=
+  { s with slots := fun k => if k = id then c else s.slots k }
+
+/-- Ordinary token lookup; an evicted id fails just like an inactive or retired record. -/
+def refSlotTokenAccepted (s : RefSlotState) (id : Nat) : Bool :=
+  match s.slots id with
+  | none => false
+  | some c => refSlotLive c
+
+/-- Reservation epoch lookup using `commit-err`'s local view, without persisting reactivation. -/
+def refSlotReservationAccepted (s : RefSlotState) (id savedEpoch : Nat) : Bool :=
+  match s.slots id with
+  | none => false
+  | some c => refSlotCommitAllowed c savedEpoch
+
+/-- Events record projected operations. Commit records its local slot gate, not delivery. -/
+inductive RefSlotEvent where
+  | revoke (id : Nat)
+  | use (id : Nat)
+  | evict (id : Nat)
+  | mint (id : Nat)
+  | commit (id savedEpoch : Nat) (passesLocalGate : Bool)
+  deriving DecidableEq
+
+/-- Operational slot projection: authorized revocation can act on a stale slot; one-shot use
+    obeys the scope ceiling. Eviction is an internal mint suboperation and admits any found
+    record here: full validity and reservation pinning are external, and a record that
+    passes `refSlotLive` can still be stale due to an owner, object or ancestor change.
+    Minting consumes only a fresh monotonic ID. Commit checks the local slot gate without
+    deciding delivery; reservation creation/deletion is external. A projected trace need
+    not satisfy all external guards. Operations that leave the projection unchanged stutter. -/
+inductive RefSlotStep : RefSlotState → RefSlotEvent → RefSlotState → Prop where
+  | revoke {s : RefSlotState} {id : Nat} {c : RefSlot}
+      (found : s.slots id = some c) :
+      RefSlotStep s (.revoke id) (refSlotPut s id (some (refSlotDeactivate c)))
+  | use {s : RefSlotState} {id : Nat} {c : RefSlot}
+      (found : s.slots id = some c) (allowed : refSlotUseAllowed c = true) :
+      RefSlotStep s (.use id)
+        (if c.oneshot then refSlotPut s id (some (refSlotDeactivate c)) else s)
+  | evict {s : RefSlotState} {id : Nat} {c : RefSlot}
+      (found : s.slots id = some c) :
+      RefSlotStep s (.evict id) (refSlotPut s id none)
+  | mint {s : RefSlotState} (oneshot : Bool)
+      (room : s.nextCap < refSlotEpochMax) (fresh : s.slots s.nextCap = none) :
+      RefSlotStep s (.mint s.nextCap)
+        { slots := (refSlotPut s s.nextCap
+            (some { epoch := 1, active := true, retired := false, oneshot := oneshot })).slots,
+          nextCap := s.nextCap + 1 }
+  | commit (s : RefSlotState) (id savedEpoch : Nat) :
+      RefSlotStep s (.commit id savedEpoch (refSlotReservationAccepted s id savedEpoch)) s
+
+/-- Non-arbitrary finite operational trace, preserving exact projected event provenance. -/
+inductive RefSlotTrace : RefSlotState → List RefSlotEvent → RefSlotState → Prop where
+  | refl (s : RefSlotState) : RefSlotTrace s [] s
+  | step {s0 s1 s2 : RefSlotState} {events : List RefSlotEvent} {event : RefSlotEvent}
+      (prior : RefSlotTrace s0 events s1) (op : RefSlotStep s1 event s2) :
+      RefSlotTrace s0 (events ++ [event]) s2
+
+/-- A previously issued retired id stays saturated and inactive, or is absent after eviction.
+    `id < nextCap` remembers issuance even after deletion and excludes ABA by later minting. -/
+def RefSlotRetiredAt (s : RefSlotState) (id : Nat) : Prop :=
+  id < s.nextCap ∧ ∀ c, s.slots id = some c →
+    c.epoch = refSlotEpochMax ∧ c.retired = true ∧ c.active = false
+
+end AlienOS
