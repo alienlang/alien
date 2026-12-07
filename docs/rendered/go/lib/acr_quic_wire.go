@@ -613,9 +613,8 @@ type SnNode[F any] struct {
 
 func (SnNode[F]) isSentTree() {}
 
-// One stream: chunked send queue (head chunk, read position in it, forward and reversed tail chunk lists,
-// unsent byte total), send offset/FIN/peer limit/reset, and receive reassembly, readable queue (reversed),
-// final size, highest offset, advertised limit, bytes read and reset code.
+// One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+// offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
 type QStream struct {
 	Id int64
 	TxHead string
@@ -1684,11 +1683,10 @@ func snJoin2[F any](l SentTree[F], r SentTree[F]) SentTree[F] {
 	}
 }
 
-// Tree without the packets numbered in [lo, hi]; every packet of st is numbered in (bl, bh), so a subtree
-// whose bounds lie inside the range is dropped whole. O(log n) node rebuilds per range, independent of the
-// number of packets removed, and st itself (eq) when nothing in range is in flight.
+// Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+// range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
 // local
-func snCut[F any](st SentTree[F], lo int64, hi int64, bl int64, bh int64) SentTree[F] {
+func snCut[F any](st SentTree[F], lo int64, hi int64, a int64, b int64) SentTree[F] {
 	__xar_m := st
 	if __xar_v, ok := __xar_m.(SnNode[F]); ok {
 		l := __xar_v.L
@@ -1698,24 +1696,26 @@ func snCut[F any](st SentTree[F], lo int64, hi int64, bl int64, bh int64) SentTr
 		r := __xar_v.R
 		_ = r
 		k := qsentPn(q)
-		if ((alWrap((bl + 1)) >= lo) && (alWrap((bh - 1)) <= hi)) {
+		lb := func() any { if (k > a) { return alWrap((k - 1)) }; return k }()
+		rb := func() any { if (k < b) { return alWrap((k + 1)) }; return k }()
+		if ((a >= lo) && (b <= hi)) {
 			return SnTip[F]{}
 		} else if (k < lo) {
-			r2 := snCut(r, lo, hi, k, bh)
+			r2 := snCut(r, lo, hi, rb, b)
 			if alEq(r2, r) {
 				return st
 			} else {
 				return snJoin3(l, q, r2)
 			}
 		} else if (k > hi) {
-			l2 := snCut(l, lo, hi, bl, k)
+			l2 := snCut(l, lo, hi, a, lb)
 			if alEq(l2, l) {
 				return st
 			} else {
 				return snJoin3(l2, q, r)
 			}
 		} else {
-			return snJoin2(snCut(l, lo, hi, bl, k), snCut(r, lo, hi, k, bh))
+			return snJoin2(snCut(l, lo, hi, a, lb), snCut(r, lo, hi, rb, b))
 		}
 	}
 	return st

@@ -561,9 +561,8 @@ pub mod acr_quic_wire {
         SnNode(Box<SentTree<F>>, QSent<F>, Box<SentTree<F>>, i64, i64, i64),
     }
 
-    /// One stream: chunked send queue (head chunk, read position in it, forward and reversed tail chunk lists,
-    /// unsent byte total), send offset/FIN/peer limit/reset, and receive reassembly, readable queue (reversed),
-    /// final size, highest offset, advertised limit, bytes read and reset code.
+    /// One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+    /// offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
     pub struct QStream {
         pub id: i64,
         pub tx_head: String,
@@ -1622,32 +1621,33 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Tree without the packets numbered in [lo, hi]; every packet of st is numbered in (bl, bh), so a subtree
-    /// whose bounds lie inside the range is dropped whole. O(log n) node rebuilds per range, independent of the
-    /// number of packets removed, and st itself (eq) when nothing in range is in flight.
+    /// Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+    /// range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
     // local
-    fn sn_cut<F>(st: SentTree<F>, lo: i64, hi: i64, bl: i64, bh: i64) -> SentTree<F> {
+    fn sn_cut<F>(st: SentTree<F>, lo: i64, hi: i64, a: i64, b: i64) -> SentTree<F> {
         match st {
             acr_quic_wire::SentTree::SnNode(l, q, r, _, _, _) => {
                 let k = qsent_pn(q);
-                if ((al_wrap((bl + 1)) >= lo) && (al_wrap((bh - 1)) <= hi)) {
+                let lb = (if (k > a) { al_wrap((k - 1)) } else { k });
+                let rb = (if (k < b) { al_wrap((k + 1)) } else { k });
+                if ((a >= lo) && (b <= hi)) {
                     acr_quic_wire::SentTree::SnTip
                 } else if (k < lo) {
-                    let r2 = sn_cut(r, lo, hi, k, bh);
+                    let r2 = sn_cut(r, lo, hi, rb, b);
                     if al_eq(r2, r) {
                         st
                     } else {
                         sn_join3(l, q, r2)
                     }
                 } else if (k > hi) {
-                    let l2 = sn_cut(l, lo, hi, bl, k);
+                    let l2 = sn_cut(l, lo, hi, a, lb);
                     if al_eq(l2, l) {
                         st
                     } else {
                         sn_join3(l2, q, r)
                     }
                 } else {
-                    sn_join2(sn_cut(l, lo, hi, bl, k), sn_cut(r, lo, hi, k, bh))
+                    sn_join2(sn_cut(l, lo, hi, a, lb), sn_cut(r, lo, hi, rb, b))
                 }
             }
             _ => {
