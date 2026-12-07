@@ -4241,7 +4241,7 @@ xa_ref_desugar_if(Forms, Ifm) ->
     case (al_null(al_car(Ft)) andalso al_null(al_cdr(Ft)) andalso al_null(xa_ref_needs_p(Forms))) of
         true -> Forms;
         false ->
-            Bt = xa_ref_build_tabs(Forms, Ft),
+            Bt = xa_ref_build_tabs(Forms, Ft, xa_ref_foreign_tnames(Ifm, nil)),
             Top = xa_ref_rw_top(Forms, al_nth(0, Bt), al_nth(1, Bt), nil),
             xa_mpat_ref_mark(
                 xa_ref_ctr_add_helpers(xa_ref_rw_lams(Top, al_nth(2, Bt), al_nth(3, Bt), nil)),

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 87 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1103,6 +1103,21 @@ def xa_ref_foreign_tabs(ifm, lt, ct):
         tail(raw)
     )
 
+# Type names (with arities) the sibling metas `ifm` declare, so the pass reads a foreign `Score` as a whole-program
+# compile would: unseen, `(struct Wrap (x Score))` was spliced as two bare fields ("make-wrap expects 2 arguments").
+def xa_ref_foreign_tnames(ifm, acc):
+    if (pairp(ifm) is None):
+        return acc
+    else:
+        m = head(ifm)
+        hd = (
+            xa_ref_low(head(m))
+            if (pairp(m) and symbolp(head(m)) and pairp(tail(m)) and stringp(nth(1, m)))
+            else ""
+        )
+        ar = (xa_nth_safe(2, m) if al_equal(hd, "__xa_type_meta") else ((nth(4, m) if numberp(xa_nth_safe(4, m)) else 0) if al_truthy(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta")) else None))
+        return xa_ref_foreign_tnames(tail(ifm), (xa_avl_put(string_downcase(nth(1, m)), ar, acc) if numberp(ar) else acc))
+
 # Copies every foreign alias's levels into the resolved table unless the unit resolved that name itself.
 def xa_ref_add_foreign(names, lt, rtab):
     if (names is None):
@@ -1154,9 +1169,9 @@ def xa_ref_foreign_split(names, ct, rec_p, tnames, acc):
 # every nested refined `let`, `bind` and `lambda` already lowered for the lambda pass, which never walks the checks it
 # synthesizes. `tnr` is the type names carrying the raw record and container alias tables for the use-site hygiene walk
 # (`xa-ref-hy-push-recal`), and `raw` the table with every predicate as written, which the unit's interface marks
-# publish (`xa-ref-export-marks`).
-def xa_ref_build_tabs(forms, ft):
-    tnames = xa_ref_collect_vars(forms, xa_ref_collect_tnames(forms, None))
+# publish (`xa-ref-export-marks`). `ftn` seeds the type names with the sibling units' (`xa-ref-foreign-tnames`).
+def xa_ref_build_tabs(forms, ft, ftn):
+    tnames = xa_ref_collect_vars(forms, xa_ref_collect_tnames(forms, ftn))
     col = xa_ref_collect_refs(forms, tnames, None, None, None)
     lt = head(ft)
     tab = (nth(0, col) if (lt is None) else xa_avl_put(" ?foreign", lt, nth(0, col)))
@@ -1374,7 +1389,7 @@ def xa_ref_export_marks(forms0, ifm):
         (xa_ref_collect_ctr_aliases(forms0, None, None) is None)):
         return None
     else:
-        bt = xa_ref_build_tabs(forms0, ft)
+        bt = xa_ref_build_tabs(forms0, ft, xa_ref_foreign_tnames(ifm, None))
         return xa_ref_export_loop(forms0, nth(4, bt), nth(1, bt), None)
 
 # Worker of `xa-ref-export-marks`.
