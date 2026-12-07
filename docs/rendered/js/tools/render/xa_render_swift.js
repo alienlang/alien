@@ -1582,6 +1582,8 @@ function xarSwRenderBuiltinExpr(expr, env, stbl) {
     return xarT18bSwDynPack(args, env, stbl);
   } else if (al_equal(hn, "__xar_t18b_dyn_call")) {
     return xarT18bSwDynCall(args, env, stbl);
+  } else if (al_equal(hn, "__xar_t21_vecop")) {
+    return xarT21RenderSwift(args, env, stbl);
   } else if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     return xarFmtDelim(
       (xarSwEnvLookup(hn, env, stbl) + "("),

@@ -4014,6 +4014,7 @@ xar_cpp_render_builtin_expr(Expr, Env, Stbl) ->
         ((Hn =:= "__xar_t15_call"))(xar_t15_cpp_render_call(Args, Env, Stbl)),
         ((Hn =:= "__xar_t18b_dyn_pack"))(xar_t18b_cpp_dyn_pack(Args, Env, Stbl)),
         ((Hn =:= "__xar_t18b_dyn_call"))(xar_t18b_cpp_dyn_call(Args, Env, Stbl)),
+        ((Hn =:= "__xar_t21_vecop"))(xar_t21_render_cpp(Args, Env, Stbl)),
         (((not al_truthy(xar_cpp_special_head_p(Hn))) andalso
             (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))))(xar_cpp_render_user_call(Hn, Args, Env, Stbl)),
         ((Hn =:= "quote"))(case (is_list(Args) andalso Args =/= []) of

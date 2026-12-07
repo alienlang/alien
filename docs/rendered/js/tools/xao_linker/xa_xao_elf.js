@@ -960,7 +960,7 @@ function xalPackImportsLoop(keys, selfMods, acc) {
  */
 /** @returns {string} */
 function xalSigScannerVer() {
-  return "xsg8-scan-v8";
+  return "xsg8-scan-v9";
 }
 
 /** Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries. */

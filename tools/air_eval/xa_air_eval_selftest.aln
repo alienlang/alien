@@ -2008,6 +2008,7 @@
     (xaire-tests-17)
     (xaire-tests-18)
     (xaire-tests-19)
+    (xaire-tests-20-t21)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

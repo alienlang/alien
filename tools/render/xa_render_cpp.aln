@@ -2222,6 +2222,8 @@
        (xar-t18b-cpp-dyn-pack args env stbl))
       ((equal hn "__xar_t18b_dyn_call")
        (xar-t18b-cpp-dyn-call args env stbl))
+      ((equal hn "__xar_t21_vecop")
+       (xar-t21-render-cpp args env stbl))
       ((and (not (xar-cpp-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-cpp-render-user-call hn args env stbl))
       ((equal hn "quote")

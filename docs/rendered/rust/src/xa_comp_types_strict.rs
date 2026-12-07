@@ -1448,28 +1448,24 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
             true
         };
         let rem_orig = (if pairp(args_orig) { tail(args_orig) } else { None });
-        let r = if al_truthy(&(strict_pid)) {
-            {
-                let ap = xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn_);
-                if al_truthy(&(nth(3, ap))) {
-                    xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+        let r = (if al_truthy(&(strict_pid)) { {
+            let ap = xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn_);
+            if al_truthy(&(nth(3, ap))) {
+                xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+            } else {
+                let tl = xa_gtyp_deref(tail(xa_gtyp_split_last(tail(arg_vals), None)), head(dyn_));
+                let _rt = if (al_truthy(&(state[10])) && pairp(tl) && (head(tl) == "tp")) {
+                    panic!("{}", concat("Type error in ", concat(state[0], concat(": ", concat(hn, concat(" spread argument must be a typed list under --strict-types, got ", xa_gtyp_fmt_eval(tl, head(dyn_), None)))))))
                 } else {
-                    let tl = xa_gtyp_deref(tail(xa_gtyp_split_last(tail(arg_vals), None)), head(dyn_));
-                    let _rt = if (al_truthy(&(state[10])) && pairp(tl) && (head(tl) == "tp")) {
-                        panic!("{}", concat("Type error in ", concat(state[0], concat(": ", concat(hn, concat(" spread argument must be a typed list under --strict-types, got ", xa_gtyp_fmt_eval(tl, head(dyn_), None)))))))
-                    } else {
-                        true
-                    };
-                    let dyn1 = xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
-                    xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
-                }
+                    true
+                };
+                let dyn1 = xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
+                xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
             }
-        } else {
-            {
-                let dyn1 = xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn_);
-                xa_gtyp_call_fn_type(hn, ft0, nth(1, ft0), None, env, state, dyn1)
-            }
-        };
+        } } else { (if al_truthy(&(xa_vlu_type_has_vn_p(ft0, head(dyn_)))) { xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn_) } else { {
+            let dyn1 = xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn_);
+            xa_gtyp_call_fn_type(hn, ft0, nth(1, ft0), None, env, state, dyn1)
+        } }) });
         if (hn == "spawn") {
             cons("pid", tail(r))
         } else {

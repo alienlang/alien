@@ -994,6 +994,7 @@
          (rawret (car retsp))
          (retpred (cdr retsp))
          (rtype (if (car sig) (xa-norm-type-val-in rawret stypes t fntpset t) 0))
+         (_lin (xa-vlin-check-signature params ptypes rtype rawptypes rawret))
          (_effok (if (or hastyp (car sig) (xa-list-has-nonnil-p rawptypes))
                    (xa-validate-fn-type-effs (if (car sig) (cons rawret rawptypes) rawptypes) fneffset)
                    t))

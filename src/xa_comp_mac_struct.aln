@@ -347,7 +347,7 @@
         ((or (null (pairp p0)) (xa-sym-type-quote-p p0)) (cons rawret nil))
         ((symbolp t0)
          (let ((ts (string-downcase (str t0))))
-           (if (or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple")
+           (if (or (xa-xif-lenvec-ret-p rawret) (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple")
                  (equal ts "record") (equal ts "!record"))
              (cons rawret nil)
              (let ((td (xa-lookup-tdecl-info ts stbl isstypes)))

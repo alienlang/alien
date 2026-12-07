@@ -486,7 +486,11 @@
   (cond
     ((not (pairp ty)) nil)
     ((not (xal-proper-list-p ty)) nil)
-    ((and (not top-p) (not (null (xal-t12-type-lenvar ty tparams)))) t)
+    ((and (not top-p)
+          (or (not (null (xal-t12-type-lenvar ty tparams)))
+              (let ((p (xal-t12-vec-type-parts ty)))
+                (and (not (null p)) (xal-t21c-lin-shape-p (cdr p))))))
+     t)
     (t (xal-t12-nested-lenvar-list (cdr ty) tparams))))
 
 ;; Walks the type-argument list looking for a nested length index.
@@ -1101,7 +1105,8 @@
           (let* ((info (cdr pinfo))
                  (names (at info 0))
                  (types (at info 1))
-                 (shape-msg (xal-t12-check-len-shapes types (if hasret rawret nil) tparams)))
+                 (has-cmp (xal-t21c-sig-has-compound-p types (if hasret rawret nil)))
+                 (shape-msg (if has-cmp nil (xal-t12-check-len-shapes types (if hasret rawret nil) tparams))))
             (if (not (null shape-msg))
               (xal-t12-err shape-msg)
               (xal-t12-rw-defun-in f hr praw tparams hasret rawret hascap rawcap bforms
@@ -1113,7 +1118,9 @@
                            (amap (map any any)) (tmap any) (srefs (map any any))
                            (crefs (map any any)) (decls (map any bool))
                            (lvsigs (map any any))) -> (pair bool any)
-  (let ((lvr (xal-t12-lenvar-loop tparams names types (if hasret rawret nil) tparams nil nil))
+  (let ((lvr (if (xal-t21c-sig-has-compound-p types (if hasret rawret nil))
+               (xal-t21c-vlen-sig-facts names types (if hasret rawret nil) tparams (str (at hr 0)))
+               (xal-t12-lenvar-loop tparams names types (if hasret rawret nil) tparams nil nil)))
         (pr (xal-t12-rw-params praw amap tmap srefs nil nil))
         (rr (xal-t12-rw-ret (if hasret rawret nil) amap tmap srefs)))
     (cond

@@ -768,9 +768,9 @@ xal_pure_special_p(Op) ->
 %% string-append and map accept any count).
 xal_builtin_arity_range(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= '/'; AlCase_1 =:= mod; AlCase_1 =:= 'fx+'; AlCase_1 =:= 'fx*'; AlCase_1 =:= 'fx/'; AlCase_1 =:= fxmod; AlCase_1 =:= fxand; AlCase_1 =:= fxor; AlCase_1 =:= fxxor; AlCase_1 =:= fxshl; AlCase_1 =:= fxshr; AlCase_1 =:= fxmulhi; AlCase_1 =:= '<'; AlCase_1 =:= '>'; AlCase_1 =:= '<='; AlCase_1 =:= '>='; AlCase_1 =:= '='; AlCase_1 =:= 'fx<'; AlCase_1 =:= 'fx>'; AlCase_1 =:= 'fx<='; AlCase_1 =:= 'fx>='; AlCase_1 =:= 'fx='; AlCase_1 =:= eq; AlCase_1 =:= equal; AlCase_1 =:= cons; AlCase_1 =:= nth; AlCase_1 =:= assoc; AlCase_1 =:= member; AlCase_1 =:= 'vec-ref'; AlCase_1 =:= 'i64-vec-make'; AlCase_1 =:= 'i64-vec-ref'; AlCase_1 =:= 'f32-vec-make'; AlCase_1 =:= 'f32-vec-ref'; AlCase_1 =:= 'f32-vec-add'; AlCase_1 =:= 'f32-vec-scale'; AlCase_1 =:= 'i32-vec-make'; AlCase_1 =:= 'i32-vec-ref'; AlCase_1 =:= 'i32-vec-add'; AlCase_1 =:= 'i32-vec-dot'; AlCase_1 =:= 'u8-vec-make'; AlCase_1 =:= 'u8-vec-ref'; AlCase_1 =:= 'map-get'; AlCase_1 =:= 'map-has'; AlCase_1 =:= 'map-del'; AlCase_1 =:= get; AlCase_1 =:= has; AlCase_1 =:= del; AlCase_1 =:= 'char-code-at'; AlCase_1 =:= byte; AlCase_1 =:= at; AlCase_1 =:= 'list-head-or' -> al_cons(2, 2);
-        AlCase_2 when AlCase_2 =:= car; AlCase_2 =:= cdr; AlCase_2 =:= cadr; AlCase_2 =:= cddr; AlCase_2 =:= caar; AlCase_2 =:= cdar; AlCase_2 =:= reverse; AlCase_2 =:= length; AlCase_2 =:= null; AlCase_2 =:= 'not'; AlCase_2 =:= pairp; AlCase_2 =:= numberp; AlCase_2 =:= fixnump; AlCase_2 =:= symbolp; AlCase_2 =:= stringp; AlCase_2 =:= vecp; AlCase_2 =:= mapp; AlCase_2 =:= pidp; AlCase_2 =:= 'i64-vecp'; AlCase_2 =:= 'f64-vecp'; AlCase_2 =:= 'f32-vecp'; AlCase_2 =:= 'i32-vecp'; AlCase_2 =:= 'u8-vecp'; AlCase_2 =:= 'vec-len'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-len'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-len'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-len'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-len'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'map-len'; AlCase_2 =:= 'string-length'; AlCase_2 =:= 'symbol-to-string'; AlCase_2 =:= 'string-to-symbol'; AlCase_2 =:= sym; AlCase_2 =:= 'number-to-string'; AlCase_2 =:= str; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= int; AlCase_2 =:= len -> al_cons(1, 1);
-        AlCase_3 when AlCase_3 =:= 'vec-set'; AlCase_3 =:= 'i64-vec-set'; AlCase_3 =:= 'f32-vec-set'; AlCase_3 =:= 'i32-vec-set'; AlCase_3 =:= 'u8-vec-set'; AlCase_3 =:= 'u8-vec-find'; AlCase_3 =:= 'map-put'; AlCase_3 =:= put; AlCase_3 =:= substring; AlCase_3 =:= sub; AlCase_3 =:= 'map-get-or'; AlCase_3 =:= 'get-or'; AlCase_3 =:= 'vec-get-or' -> al_cons(3, 3);
+        AlCase_1 when AlCase_1 =:= '/'; AlCase_1 =:= mod; AlCase_1 =:= 'fx+'; AlCase_1 =:= 'fx*'; AlCase_1 =:= 'fx/'; AlCase_1 =:= fxmod; AlCase_1 =:= fxand; AlCase_1 =:= fxor; AlCase_1 =:= fxxor; AlCase_1 =:= fxshl; AlCase_1 =:= fxshr; AlCase_1 =:= fxmulhi; AlCase_1 =:= '<'; AlCase_1 =:= '>'; AlCase_1 =:= '<='; AlCase_1 =:= '>='; AlCase_1 =:= '='; AlCase_1 =:= 'fx<'; AlCase_1 =:= 'fx>'; AlCase_1 =:= 'fx<='; AlCase_1 =:= 'fx>='; AlCase_1 =:= 'fx='; AlCase_1 =:= eq; AlCase_1 =:= equal; AlCase_1 =:= cons; AlCase_1 =:= nth; AlCase_1 =:= assoc; AlCase_1 =:= member; AlCase_1 =:= 'vec-ref'; AlCase_1 =:= 'vec-append'; AlCase_1 =:= 'vec-push'; AlCase_1 =:= 'vec-take'; AlCase_1 =:= 'vec-drop'; AlCase_1 =:= 'i64-vec-make'; AlCase_1 =:= 'i64-vec-ref'; AlCase_1 =:= 'f32-vec-make'; AlCase_1 =:= 'f32-vec-ref'; AlCase_1 =:= 'f32-vec-add'; AlCase_1 =:= 'f32-vec-scale'; AlCase_1 =:= 'i32-vec-make'; AlCase_1 =:= 'i32-vec-ref'; AlCase_1 =:= 'i32-vec-add'; AlCase_1 =:= 'i32-vec-dot'; AlCase_1 =:= 'u8-vec-make'; AlCase_1 =:= 'u8-vec-ref'; AlCase_1 =:= 'map-get'; AlCase_1 =:= 'map-has'; AlCase_1 =:= 'map-del'; AlCase_1 =:= get; AlCase_1 =:= has; AlCase_1 =:= del; AlCase_1 =:= 'char-code-at'; AlCase_1 =:= byte; AlCase_1 =:= at; AlCase_1 =:= 'list-head-or' -> al_cons(2, 2);
+        AlCase_2 when AlCase_2 =:= car; AlCase_2 =:= cdr; AlCase_2 =:= cadr; AlCase_2 =:= cddr; AlCase_2 =:= caar; AlCase_2 =:= cdar; AlCase_2 =:= reverse; AlCase_2 =:= length; AlCase_2 =:= null; AlCase_2 =:= 'not'; AlCase_2 =:= pairp; AlCase_2 =:= numberp; AlCase_2 =:= fixnump; AlCase_2 =:= symbolp; AlCase_2 =:= stringp; AlCase_2 =:= vecp; AlCase_2 =:= mapp; AlCase_2 =:= pidp; AlCase_2 =:= 'i64-vecp'; AlCase_2 =:= 'f64-vecp'; AlCase_2 =:= 'f32-vecp'; AlCase_2 =:= 'i32-vecp'; AlCase_2 =:= 'u8-vecp'; AlCase_2 =:= 'vec-len'; AlCase_2 =:= 'vec-tail'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-len'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-len'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-len'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-len'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'map-len'; AlCase_2 =:= 'string-length'; AlCase_2 =:= 'symbol-to-string'; AlCase_2 =:= 'string-to-symbol'; AlCase_2 =:= sym; AlCase_2 =:= 'number-to-string'; AlCase_2 =:= str; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= int; AlCase_2 =:= len -> al_cons(1, 1);
+        AlCase_3 when AlCase_3 =:= 'vec-set'; AlCase_3 =:= 'vec-sub'; AlCase_3 =:= 'i64-vec-set'; AlCase_3 =:= 'f32-vec-set'; AlCase_3 =:= 'i32-vec-set'; AlCase_3 =:= 'u8-vec-set'; AlCase_3 =:= 'u8-vec-find'; AlCase_3 =:= 'map-put'; AlCase_3 =:= put; AlCase_3 =:= substring; AlCase_3 =:= sub; AlCase_3 =:= 'map-get-or'; AlCase_3 =:= 'get-or'; AlCase_3 =:= 'vec-get-or' -> al_cons(3, 3);
         'make-map' -> al_cons(0, 0);
         '-' -> al_cons(1, -1);
         'fx-' -> al_cons(1, 2);
@@ -896,6 +896,12 @@ xal_pure_builtin_p(Op) ->
         'vec-set' -> true;
         'vec-len' -> true;
         'vec-get-or' -> true;
+        'vec-append' -> true;
+        'vec-push' -> true;
+        'vec-sub' -> true;
+        'vec-take' -> true;
+        'vec-drop' -> true;
+        'vec-tail' -> true;
         'i64-vec-make' -> true;
         'i64-vec-from-list' -> true;
         'i64-vec-len' -> true;
@@ -1085,7 +1091,8 @@ xal_valid_let_binds_eff_p(Binds, Tmap, Epset) ->
                     case ((not (Lp =:= nil orelse Lp =:= [])) andalso
                         (al_null(al_at(Lp, 1)) orelse
                             (al_truthy(xal_type_expr_p_with_eff(al_at(Lp, 2), Tmap, Epset, true, true)) andalso
-                                al_truthy(xal_type_pure_ok_p(al_at(Lp, 2)))))) of
+                                al_truthy(xal_type_pure_ok_p(al_at(Lp, 2))) andalso
+                                (not al_truthy(xal_t21c_type_has_lin_p(al_at(Lp, 2))))))) of
                         true -> xal_valid_let_binds_eff_p(al_cdr(Binds), Tmap, Epset);
                         false -> nil
                     end;
@@ -1127,7 +1134,8 @@ xal_valid_mv_binders_p(Bnds, Tmap, Epset, Seen) ->
                     case ((not maps:is_key(Key, Seen)) andalso
                         (al_null(al_at(Lp, 1)) orelse
                             (al_truthy(xal_type_expr_p_with_eff(al_at(Lp, 2), Tmap, Epset, nil, true)) andalso
-                                al_truthy(xal_type_pure_ok_p(al_at(Lp, 2)))))) of
+                                al_truthy(xal_type_pure_ok_p(al_at(Lp, 2))) andalso
+                                (not al_truthy(xal_t21c_type_has_lin_p(al_at(Lp, 2))))))) of
                         true -> xal_valid_mv_binders_p(al_cdr(Bnds), Tmap, Epset, al_put(Seen, Key, true));
                         false -> nil
                     end
@@ -3086,7 +3094,13 @@ xal_split_ret_refinement_in(Rawret, Tmap, Epset, ResIsTp) ->
                                         false -> [Rawret]
                                     end
                                 end;
-                                false -> al_cons(T0, P0)
+                                false -> case al_truthy(xal_packed_vec_base_p(xal_unbang_type_str(T0))) of
+                                    true -> case (al_truthy(Mres) orelse al_truthy(xal_ret_pred_head_p(P0))) of
+                                        true -> al_cons(T0, P0);
+                                        false -> [Rawret]
+                                    end;
+                                    false -> al_cons(T0, P0)
+                                end
                             end
                         end
                     end

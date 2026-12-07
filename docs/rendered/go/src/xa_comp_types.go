@@ -1190,6 +1190,17 @@ func xaTypEvalCall(hn0 any, args any, env any, kstk any, state any) any {
 		} else if (alEqual(argc, 2) &&
 			(alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "/"))) {
 			return xaTypEval(alHead(args), env, alCons([]any{9, nth(1, args), env}, kstk), state)
+		} else if alTruthy(xaVluBiP(hn, argc)) {
+			return xaTypEval(
+				alHead(args),
+				env,
+				alCons([]any{
+					16,
+					func() any { if (alEqual(hn, "vec-append") && alEqual(argc, 2)) { return nth(1, args) }; return nil }(),
+					env,
+				}, kstk),
+				state,
+			)
 		} else {
 			bt := xaTypBuiltinRet(hn, argc)
 			if (!(alEqual(bt, 0))) {
@@ -1616,6 +1627,15 @@ func xaTypCont(val any, kstk any, state any) any {
 			return xaTypCont(xaTypAnnWiden(nth(1, fr), val), rem, state)
 		} else if alEqual(kind, 15) {
 			return xaTypCont(xaRecMonoGet(val, nth(1, fr)), rem, state)
+		} else if alEqual(kind, 16) {
+			k := xaVluMonoVecKind(val)
+			if stringp(k) {
+				return xaTypCont(k, rem, state)
+			} else if (!(nth(1, fr) == nil)) {
+				return xaTypEval(nth(1, fr), nth(2, fr), alCons([]any{16, nil, nil}, rem), state)
+			} else {
+				return xaTypCont(0, rem, state)
+			}
 		} else {
 			return xaTypCont(0, rem, state)
 		}
@@ -2420,7 +2440,9 @@ func xaTypPairpEnvLoop(stk any, env any, state any) any {
 // Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 // `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 func xaTypChkBiArgs(hn any, argc any, args any, idx any, env any, state any) any {
-	if (args == nil) {
+	if (alEqual(idx, 0) && alTruthy(xaVluBiP(hn, argc))) {
+		return xaVluMonoChkBi(hn, argc, args, env, state)
+	} else if (args == nil) {
 		return true
 	} else {
 		tk := xaTypBiArgk(hn, argc, args, idx, env, state)
@@ -2738,11 +2760,12 @@ func xaGtypNormBase(t0 any) any {
 			return "fn"
 		} else if alTruthy(xaTypIsVecnP(t0)) {
 			vk := xaTypVecnKind(t0)
-			if (xaVecnDescSymName(t0) == nil) {
+			vl := xaTypVecnLen(t0)
+			if ((!(vl == nil)) && (!alTruthy(xaVlinDescSuffixP(xaVecnDescSuffix(t0))))) {
 				return xaGtypMkVn(
 					vk,
 					func() any { if alEqual(vk, "vec") { return nil }; return xaVecnPackedElem(vk) }(),
-					xaTypVecnLen(t0),
+					vl,
 				)
 			} else {
 				return vk
@@ -3871,7 +3894,12 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{9, ndone, alTail(todo), inf}, rem), n)
 			}
 		} else if alEqual(kind, 10) {
-			return xaGtypResolveCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), subst, rem, n)
+			return xaGtypResolveCont(
+				func() any { if (nth(2, fr) == nil) { return func() any { if alEqual(nth(1, fr), "vec") { return []any{"g", "vec", []any{val}} }; return nth(1, fr) }() }; return xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)) }(),
+				subst,
+				rem,
+				n,
+			)
 		} else {
 			ndone := alCons(val, nth(2, fr))
 			todo := nth(3, fr)
@@ -4094,6 +4122,8 @@ func xaGtypOccursN(uid any, stk any, subst any, n any) any {
 			return xaGtypOccursN(uid, alCons(nth(1, t0), alCons(nth(2, t0), rem)), subst, n1)
 		} else if alTruthy(xaGtypVnP(t0)) {
 			return xaGtypOccursN(uid, alCons(nth(2, t0), alCons(nth(3, t0), rem)), subst, n1)
+		} else if alTruthy(xaVlinP(t0)) {
+			return xaGtypOccursN(uid, xaVluPushVars(nth(2, t0), rem), subst, n1)
 		} else {
 			return xaGtypOccursN(uid, rem, subst, n1)
 		}

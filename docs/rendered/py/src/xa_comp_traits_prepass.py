@@ -1288,6 +1288,7 @@ def xa_scan_defun(f, isloc, rem, mod):
     rawret = head(retsp)
     retpred = tail(retsp)
     rtype = (xa_norm_type_val_in(rawret, stypes, True, fntpset, True) if al_truthy(head(sig)) else 0)
+    _lin = xa_vlin_check_signature(params, ptypes, rtype, rawptypes, rawret)
     _effok = (
         xa_validate_fn_type_effs((cons(rawret, rawptypes) if al_truthy(head(sig)) else rawptypes), fneffset)
         if (al_truthy(hastyp) or al_truthy(head(sig)) or al_truthy(xa_list_has_nonnil_p(rawptypes)))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 7 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2324,81 +2324,459 @@ func xaXaoDbasePinOkP(m any) any {
 	)
 }
 
-// Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
-func xaXaoChkIfitems(xs any) any {
+// Recognizes parameterized `vec` heads (bare, unique `!`, borrowed `&`) whose 3-element form carries a length slot.
+func xaXaoT21VecHeadP(hs any) any {
+	return (alEqual(hs, "vec") || alEqual(hs, "!vec") || alEqual(hs, "&vec"))
+}
+
+// Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
+func xaXaoT21LenvecHeadP(hs any) any {
+	return (alEqual(hs, "f64-vec") ||
+		alEqual(hs, "i64-vec") ||
+		alEqual(hs, "f32-vec") ||
+		alEqual(hs, "i32-vec") ||
+		alEqual(hs, "u8-vec") ||
+		alEqual(hs, "!f64-vec") ||
+		alEqual(hs, "!i64-vec") ||
+		alEqual(hs, "!f32-vec") ||
+		alEqual(hs, "!i32-vec") ||
+		alEqual(hs, "!u8-vec") ||
+		alEqual(hs, "&f64-vec") ||
+		alEqual(hs, "&i64-vec") ||
+		alEqual(hs, "&f32-vec") ||
+		alEqual(hs, "&i32-vec") ||
+		alEqual(hs, "&u8-vec"))
+}
+
+// Recognizes structural record type heads (bare, unique `!`, borrowed `&`).
+func xaXaoT21RecHeadP(hs any) any {
+	return (alEqual(hs, "record") || alEqual(hs, "!record") || alEqual(hs, "&record"))
+}
+
+// Returns the compound length AST of a direct length-indexed vector type, or nil when atomic or not a vector type.
+func xaXaoT21DirectVlinLen(ty any) any {
+	if (pairp(ty) && alTruthy(xaProperListP(ty)) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+		hs := stringDowncase(alStr(alHead(ty)))
+		if (alTruthy(xaXaoT21VecHeadP(hs)) && alEqual(xaListLen(ty), 3) && pairp(nth(2, ty))) {
+			return nth(2, ty)
+		} else if (alTruthy(xaXaoT21LenvecHeadP(hs)) && alEqual(xaListLen(ty), 2) && pairp(nth(1, ty))) {
+			return nth(1, ty)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Pushes record field types onto `stk`, rejecting any direct compound vector length in a record field with C9.
+func xaXaoT21RecFieldsPush(items any, stk any) any {
+	if (pairp(items) == nil) {
+		return stk
+	} else if (symbolp(alHead(items)) &&
+		(!(alHead(items) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(items))), "&open")) {
+		return stk
+	} else {
+		it := alHead(items)
+		fty := func() any {
+			if ((pairp(it) && pairp(alTail(it))) == nil) {
+				return nil
+			} else if pairp(alTail(alTail(it))) {
+				return nth(2, it)
+			} else {
+				return nth(1, it)
+			}
+		}()
+		bad := xaXaoT21DirectVlinLen(fty)
+		if (!(bad == nil)) {
+			panic(alCat("Type error: record field length ", alCat(xaStdFormatSexp(bad), " must be a length variable or a literal")))
+		} else {
+			return xaXaoT21RecFieldsPush(
+				alTail(items),
+				func() any { if (fty == nil) { return stk }; return alCons(fty, stk) }(),
+			)
+		}
+	}
+}
+
+// Pushes associated-type RHS types of a `(dyn (Trait ...))` spec onto `stk`.
+func xaXaoT21DynPush(items any, stk any) any {
+	if (pairp(items) == nil) {
+		return stk
+	} else if (pairp(alHead(items)) &&
+		alTruthy(xaProperListP(alHead(items))) &&
+		alEqual(xaListLen(alHead(items)), 3) &&
+		symbolp(alHead(alHead(items))) &&
+		alEqual(alStr(alHead(alHead(items))), "=")) {
+		return xaXaoT21DynPush(alTail(items), alCons(nth(2, alHead(items)), stk))
+	} else {
+		return xaXaoT21DynPush(alTail(items), stk)
+	}
+}
+
+// Validates and reports whether a descriptor string carries an internal `#L:` compound linear length suffix.
+func xaXaoT21DescStrP(s any) any {
+	idx := stringFind(s, "#L:", 0)
+	if (idx < 0) {
+		return nil
+	} else {
+		slot := xaVlinDescParse(alSub(s, idx, alLen(s)))
+		if (slot == nil) {
+			panic("Malformed XAO interface meta item")
+		} else {
+			return true
+		}
+	}
+}
+
+// Walks a type worklist, re-validating every compound length via `xa-vlin-parse` and returning true if any Wave-T21 length occurs.
+func xaXaoT21TypesChk(stk any, found any) any {
+	if (stk == nil) {
+		return found
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if stringp(x) {
+			return xaXaoT21TypesChk(rem, alOr(found, func() any { return xaXaoT21DescStrP(x) }))
+		} else if (alAnd(pairp(x), func() any { return xaProperListP(x) }) == nil) {
+			return xaXaoT21TypesChk(rem, found)
+		} else if ((symbolp(alHead(x)) && (!(alHead(x) == nil))) == nil) {
+			return xaXaoT21TypesChk(xaAppendFast(x, rem), found)
+		} else {
+			hs := stringDowncase(alStr(alHead(x)))
+			if alEqual(hs, "quote") {
+				return xaXaoT21TypesChk(rem, found)
+			} else if (alTruthy(xaXaoT21VecHeadP(hs)) && alEqual(xaListLen(x), 3)) {
+				if pairp(nth(2, x)) {
+					_v := xaVlinParse(nth(2, x))
+					return xaXaoT21TypesChk(alCons(nth(1, x), rem), true)
+				} else {
+					return xaXaoT21TypesChk(alCons(nth(1, x), rem), found)
+				}
+			} else if (alTruthy(xaXaoT21LenvecHeadP(hs)) && alEqual(xaListLen(x), 2)) {
+				if pairp(nth(1, x)) {
+					_v := xaVlinParse(nth(1, x))
+					return xaXaoT21TypesChk(rem, true)
+				} else {
+					return xaXaoT21TypesChk(rem, found)
+				}
+			} else if alTruthy(xaXaoT21RecHeadP(hs)) {
+				return xaXaoT21TypesChk(xaXaoT21RecFieldsPush(alTail(x), rem), found)
+			} else if (alEqual(hs, "fn") && pairp(alTail(x)) && pairp(alTail(alTail(x)))) {
+				rem1 := alCons(nth(2, x), rem)
+				return xaXaoT21TypesChk(
+					func() any { if alTruthy(xaProperListP(nth(1, x))) { return xaAppendFast(nth(1, x), rem1) }; return rem1 }(),
+					found,
+				)
+			} else if (alEqual(hs, "dyn") && pairp(alTail(x)) && pairp(nth(1, x))) {
+				return xaXaoT21TypesChk(xaXaoT21DynPush(alTail(nth(1, x)), rem), found)
+			} else {
+				return xaXaoT21TypesChk(xaAppendFast(alTail(x), rem), found)
+			}
+		}
+	}
+}
+
+// Collects `:where` constraint type arguments from a generic `def` header tail onto `acc`.
+func xaXaoT21WhereTypes(xs any, acc any) any {
+	if (pairp(xs) == nil) {
+		return acc
+	} else if (symbolp(alHead(xs)) &&
+		(!(alHead(xs) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(xs))), ":where")) {
+		return xaAppendFast(alTail(xs), acc)
+	} else {
+		return xaXaoT21WhereTypes(alTail(xs), acc)
+	}
+}
+
+// Collects parameter types, return type, and `:where` constraint types of one `def`/`defun` form onto `acc`.
+func xaXaoT21DefTypes(f any, acc any) any {
+	if ((pairp(f) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) == nil) {
+		return acc
+	} else {
+		hdr := nth(1, f)
+		a1 := func() any { if pairp(hdr) { return xaXaoT21WhereTypes(alTail(hdr), acc) }; return acc }()
+		a2 := xaXifParamRawTypes(nth(2, f), a1)
+		sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+		if (alTruthy(alHead(sig)) && (!(stringp(nth(1, sig))))) {
+			return alCons(nth(1, sig), a2)
+		} else {
+			return a2
+		}
+	}
+}
+
+// Collects parameter and return types from every method tuple of a `__xa_trait_meta` or `__xa_trait_meta2` record.
+func xaXaoT21TmethodsTypes(ms any, acc any) any {
+	if (pairp(ms) == nil) {
+		return acc
+	} else {
+		m := alHead(ms)
+		return xaXaoT21TmethodsTypes(
+			alTail(ms),
+			func() any { if (pairp(m) && pairp(alTail(m)) && pairp(alTail(alTail(m)))) { return xaXifParamRawTypes(nth(1, m), alCons(nth(2, m), acc)) }; return acc }(),
+		)
+	}
+}
+
+// Collects associated-type RHS types from `__xa_impl_meta2` bindings onto `acc`.
+func xaXaoT21BindsTypes(bs any, acc any) any {
+	if (pairp(bs) == nil) {
+		return acc
+	} else {
+		return xaXaoT21BindsTypes(
+			alTail(bs),
+			func() any { if (pairp(alHead(bs)) && pairp(alTail(alHead(bs)))) { return alCons(nth(1, alHead(bs)), acc) }; return acc }(),
+		)
+	}
+}
+
+// Collects descriptor codes from `__xa_data_meta` variant records and raw field types from `rawvars`.
+func xaXaoT21DataTypes(vmeta any, rawvars any, acc any) any {
+	if pairp(vmeta) {
+		v := alHead(vmeta)
+		return xaXaoT21DataTypes(
+			alTail(vmeta),
+			rawvars,
+			func() any { if (pairp(v) && (xaListLen(v) >= 4) && pairp(nth(3, v))) { return xaAppendFast(nth(3, v), acc) }; return acc }(),
+		)
+	} else if pairp(rawvars) {
+		v := alHead(rawvars)
+		return xaXaoT21DataTypes(
+			nil,
+			alTail(rawvars),
+			func() any { if (pairp(v) && pairp(alTail(v))) { return xaAppendFast(alTail(v), acc) }; return acc }(),
+		)
+	} else {
+		return acc
+	}
+}
+
+// Collects signature types from a list of `def`/`defun` forms and a template `links` stub table onto `acc`.
+func xaXaoT21DefsLinksTypes(defs any, links any, acc any) any {
+	if pairp(defs) {
+		return xaXaoT21DefsLinksTypes(alTail(defs), links, xaXaoT21DefTypes(alHead(defs), acc))
+	} else if pairp(links) {
+		e := alHead(links)
+		return xaXaoT21DefsLinksTypes(
+			nil,
+			alTail(links),
+			func() any { if (pairp(e) && (xaListLen(e) >= 6) && pairp(nth(5, e))) { return xaXaoT21DefTypes(nth(5, e), acc) }; return acc }(),
+		)
+	} else {
+		return acc
+	}
+}
+
+// Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+func xaXaoT21MetaTypes(m any) any {
+	mh := stringDowncase(alStr(alHead(m)))
+	ml := xaListLen(m)
+	if alEqual(mh, "__xa_type_meta") {
+		a0 := func() any { if (ml >= 5) { return []any{nth(4, m)} }; return nil }()
+		if (alEqual(ml, 6) &&
+			pairp(nth(5, m)) &&
+			symbolp(alHead(nth(5, m))) &&
+			alEqual(stringDowncase(alStr(alHead(nth(5, m)))), "ctr") &&
+			pairp(alTail(nth(5, m)))) {
+			return alCons(nth(1, nth(5, m)), a0)
+		} else {
+			return a0
+		}
+	} else if alEqual(mh, "__xa_struct_meta") {
+		a0 := func() any { if ((ml >= 4) && pairp(nth(3, m))) { return nth(3, m) }; return nil }()
+		if ((ml >= 6) && pairp(nth(5, m))) {
+			return xaAppendFast(nth(5, m), a0)
+		} else {
+			return a0
+		}
+	} else if alEqual(mh, "__xa_data_meta") {
+		return xaXaoT21DataTypes(
+			func() any { if (ml >= 4) { return nth(3, m) }; return nil }(),
+			func() any { if (ml >= 7) { return nth(6, m) }; return nil }(),
+			nil,
+		)
+	} else if (alEqual(mh, "__xa_trait_meta") || alEqual(mh, "__xa_trait_meta2")) {
+		if (ml >= 5) {
+			return xaXaoT21TmethodsTypes(nth(4, m), nil)
+		} else {
+			return nil
+		}
+	} else if alEqual(mh, "__xa_impl_meta2") {
+		if (ml >= 6) {
+			return xaXaoT21BindsTypes(nth(5, m), nil)
+		} else {
+			return nil
+		}
+	} else if alEqual(mh, "__xa_tgen_meta") {
+		return xaXaoT21DefsLinksTypes(
+			func() any { if (ml >= 4) { return []any{nth(3, m)} }; return nil }(),
+			func() any { if (ml >= 5) { return nth(4, m) }; return nil }(),
+			nil,
+		)
+	} else if alEqual(mh, "__xa_pimpl_meta") {
+		return xaXaoT21DefsLinksTypes(
+			func() any { if (ml >= 7) { return nth(6, m) }; return nil }(),
+			func() any { if (ml >= 8) { return nth(7, m) }; return nil }(),
+			nil,
+		)
+	} else if alEqual(mh, "__xa_tdef_meta") {
+		return xaXaoT21DefsLinksTypes(
+			func() any { if (ml >= 5) { return []any{nth(4, m)} }; return nil }(),
+			func() any { if (ml >= 6) { return nth(5, m) }; return nil }(),
+			nil,
+		)
+	} else {
+		return nil
+	}
+}
+
+// Validates any Pillar C compound lengths in metadata form `m` and returns true when `m` requires the `t21` marker.
+func xaXaoT21MetaNeedsP(m any) any {
+	return xaXaoT21TypesChk(xaXaoT21MetaTypes(m), nil)
+}
+
+// Validates any Pillar C compound lengths in signature stub `st` and returns true when `st` requires the `t21` marker.
+func xaXaoT21StubNeedsP(st any) any {
+	return xaXaoT21TypesChk(xaXaoT21DefTypes(st, nil), nil)
+}
+
+// Validates a `(xif-unit <index> <t21-p>)` producer boundary item.
+func xaXaoT21UnitOkP(it any) any {
+	return (pairp(alTail(it)) &&
+		pairp(alTail(alTail(it))) &&
+		(alTail(alTail(alTail(it))) == nil) &&
+		numberp(nth(1, it)) &&
+		(f64p(nth(1, it)) == nil) &&
+		(nth(1, it) >= 0) &&
+		(alEq(nth(2, it), true) || (nth(2, it) == nil)))
+}
+
+// Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group.
+func xaXaoT21ChkMarker(need any, inGrp any, grpId any, grpT21 any) any {
+	if (alTruthy(need) && ((inGrp == nil) || (grpT21 == nil))) {
+		panic(alCat("cross-unit interface of ", alCat(func() any { if alTruthy(inGrp) { return grpId }; return "unknown" }(), " uses Wave-T21 records without the t21 marker")))
+	} else {
+		return true
+	}
+}
+
+// Validates one `(xif-meta m)` payload and rejects forged `t21` markers inside a `nil`-boundary group.
+func xaXaoChkMetaItemP(it any, inGrp any, grpT21 any) any {
+	return alAnd(
+		pairp(alTail(it)),
+		func() any {
+			return alAnd(
+				(alTail(alTail(it)) == nil),
+				func() any {
+					return func() any {
+						m := nth(1, it)
+						return alAnd(
+							pairp(m),
+							func() any {
+								return alAnd(
+									symbolp(alHead(m)),
+									func() any {
+										return func() any {
+											mh := stringDowncase(alStr(alHead(m)))
+											return alAnd(
+												(!(alTruthy(inGrp) &&
+													(grpT21 == nil) &&
+													alEqual(mh, "__xa_xif_feat") &&
+													alEqual(alTail(m), []any{"t21"}))),
+												func() any {
+													return alOr(
+														alEqual(mh, "__xa_struct_meta"),
+														func() any {
+															return alOr(
+																alEqual(mh, "__xa_data_meta"),
+																func() any {
+																	return alOr(
+																		alAnd(alEqual(mh, "__xa_data_base"), func() any { return xaXaoDbasePinOkP(m) }),
+																		func() any {
+																			return alOr(
+																				alAnd(alEqual(mh, "__xa_type_meta"), func() any { return xaTaValidMetaP(m) }),
+																				func() any {
+																					return alOr(
+																						alAnd(alEqual(mh, "__xa_mod_meta"), func() any { return xaModValidMetaP(m) }),
+																						func() any {
+																							return alOr(
+																								alAnd(xaTrmpTraitMetaHeadP(mh), func() any { return xaTrValidMetaP(m) }),
+																								func() any {
+																									return alOr(
+																										alAnd(alEqual(mh, "__xa_tgen_meta"), func() any { return xaTgxValidMetaP(m) }),
+																										func() any {
+																											return alOr(
+																												alAnd(alEqual(mh, "__xa_tgen_none"), func() any { return xaTgxValidNoneP(m) }),
+																												func() any {
+																													return alOr(
+																														alAnd(xaTrxuMetaP(m), func() any { return xaTrxuValidMetaP(m) }),
+																														func() any {
+																															return (alEqual(mh, "__xa_xif_feat") &&
+																																(alEqual(alTail(m), []any{"t15"}) ||
+																																	alEqual(alTail(m), []any{"t18"}) ||
+																																	alEqual(alTail(m), []any{"t21"})))
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										}()
+									},
+								)
+							},
+						)
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
+func xaXaoChkIfitemsGrp(xs any, inGrp any, grpId any, grpT21 any, seenPre any) any {
 	if (xs == nil) {
 		return true
 	} else if (!pairp(xs)) {
 		panic("Malformed XAO interface items")
 	} else {
 		it := alHead(xs)
-		if alTruthy(xaXifItemKindP(it, "xif-meta")) {
-			if (pairp(alTail(it)) &&
-				(alTail(alTail(it)) == nil) &&
-				alTruthy(func() any {
-					m := nth(1, it)
-					return alAnd(
-						pairp(m),
-						func() any {
-							return alAnd(
-								symbolp(alHead(m)),
-								func() any {
-									return func() any {
-										mh := stringDowncase(alStr(alHead(m)))
-										return alOr(
-											alEqual(mh, "__xa_struct_meta"),
-											func() any {
-												return alOr(
-													alEqual(mh, "__xa_data_meta"),
-													func() any {
-														return alOr(
-															alAnd(alEqual(mh, "__xa_data_base"), func() any { return xaXaoDbasePinOkP(m) }),
-															func() any {
-																return alOr(
-																	alAnd(alEqual(mh, "__xa_type_meta"), func() any { return xaTaValidMetaP(m) }),
-																	func() any {
-																		return alOr(
-																			alAnd(alEqual(mh, "__xa_mod_meta"), func() any { return xaModValidMetaP(m) }),
-																			func() any {
-																				return alOr(
-																					alAnd(xaTrmpTraitMetaHeadP(mh), func() any { return xaTrValidMetaP(m) }),
-																					func() any {
-																						return alOr(
-																							alAnd(alEqual(mh, "__xa_tgen_meta"), func() any { return xaTgxValidMetaP(m) }),
-																							func() any {
-																								return alOr(
-																									alAnd(alEqual(mh, "__xa_tgen_none"), func() any { return xaTgxValidNoneP(m) }),
-																									func() any {
-																										return alOr(
-																											alAnd(xaTrxuMetaP(m), func() any { return xaTrxuValidMetaP(m) }),
-																											func() any {
-																												return (alEqual(mh, "__xa_xif_feat") &&
-																													(alEqual(alTail(m), []any{"t15"}) || alEqual(alTail(m), []any{"t18"})))
-																											},
-																										)
-																									},
-																								)
-																							},
-																						)
-																					},
-																				)
-																			},
-																		)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									}()
-								},
-							)
-						},
-					)
-				}())) {
-				return xaXaoChkIfitems(alTail(xs))
+		if alTruthy(xaXifItemKindP(it, "xif-unit")) {
+			if (xaXaoT21UnitOkP(it) == nil) {
+				panic("Malformed XAO interface unit item")
+			} else if alTruthy(seenPre) {
+				panic("Malformed XAO interface items: item before first xif-unit boundary")
+			} else {
+				return xaXaoChkIfitemsGrp(alTail(xs), true, alStr(nth(1, it)), (!(nth(2, it) == nil)), nil)
+			}
+		} else if alTruthy(xaXifItemKindP(it, "xif-meta")) {
+			if alTruthy(xaXaoChkMetaItemP(it, inGrp, grpT21)) {
+				neutral := xaXifDbasePinItemP(it)
+				_t21 := func() any { if alTruthy(neutral) { return true }; return xaXaoT21ChkMarker(xaXaoT21MetaNeedsP(nth(1, it)), inGrp, grpId, grpT21) }()
+				return xaXaoChkIfitemsGrp(
+					alTail(xs),
+					inGrp,
+					grpId,
+					grpT21,
+					func() any { if (alTruthy(inGrp) || alTruthy(neutral)) { return seenPre }; return true }(),
+				)
 			} else {
 				panic("Malformed XAO interface meta item")
 			}
@@ -2444,7 +2822,14 @@ func xaXaoChkIfitems(xs any) any {
 						},
 					)
 				}())) {
-				return xaXaoChkIfitems(alTail(xs))
+				_t21 := xaXaoT21ChkMarker(xaXaoT21StubNeedsP(nth(3, it)), inGrp, grpId, grpT21)
+				return xaXaoChkIfitemsGrp(
+					alTail(xs),
+					inGrp,
+					grpId,
+					grpT21,
+					func() any { if alTruthy(inGrp) { return seenPre }; return true }(),
+				)
 			} else {
 				panic("Malformed XAO interface sig item")
 			}
@@ -2453,13 +2838,29 @@ func xaXaoChkIfitems(xs any) any {
 				(alTail(alTail(it)) == nil) &&
 				stringp(nth(1, it)) &&
 				(alLen(nth(1, it)) > 0)) {
-				return xaXaoChkIfitems(alTail(xs))
+				return xaXaoChkIfitemsGrp(alTail(xs), inGrp, grpId, grpT21, seenPre)
 			} else {
 				panic("Malformed XAO interface ustd item")
 			}
 		} else {
 			panic("Unknown XAO interface item")
 		}
+	}
+}
+
+// Validate that every XAO interface item is a well-formed `(xif-unit ...)`, `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd ...)` tuple.
+func xaXaoChkIfitems(xs any) any {
+	return xaXaoChkIfitemsGrp(xs, nil, nil, nil, nil)
+}
+
+// Drops `(xif-unit ...)` boundary items after group validation so downstream consumers see one flat item list.
+func xaXaoDropUnitItems(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaXifItemKindP(alHead(xs), "xif-unit")) {
+		return xaXaoDropUnitItems(alTail(xs), acc)
+	} else {
+		return xaXaoDropUnitItems(alTail(xs), alCons(alHead(xs), acc))
 	}
 }
 
@@ -2474,9 +2875,11 @@ func xaXaoUnpackExtforms(extforms any) any {
 		return alCons(alHead(extforms), nil)
 	} else if (pairp(alTail(extforms)) && (alTail(alTail(extforms)) == nil)) {
 		_ok1 := xaXaoChkExtalist(alHead(extforms))
-		_ok2 := xaXaoChkIfitems(alHead(alTail(extforms)))
-		_t18 := xaTrefChkItemsT18(alHead(alTail(extforms)), nil, nil)
-		return alCons(alHead(extforms), alHead(alTail(extforms)))
+		rawItems := alHead(alTail(extforms))
+		_ok2 := xaXaoChkIfitems(rawItems)
+		items := xaXaoDropUnitItems(rawItems, nil)
+		_t18 := xaTrefChkItemsT18(items, nil, nil)
+		return alCons(alHead(extforms), items)
 	} else {
 		panic("Malformed XAO extforms: unexpected trailing forms")
 	}

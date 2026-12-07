@@ -322,7 +322,8 @@ def xa_gtyp_erase_uvset_eval(t0, uvset, kstk):
     elif al_equal(head(t0), "u"):
         return xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons([3, nth(2, t0)], kstk))
     elif al_equal(head(t0), "vn"):
-        return xa_gtyp_erase_uvset_eval(nth(2, t0), uvset, cons([10, nth(1, t0), nth(3, t0), xa_nth_safe(4, t0)], kstk))
+        len0 = (None if al_truthy(xa_vlu_len_has_uv_in_p(nth(3, t0), uvset)) else nth(3, t0))
+        return xa_gtyp_erase_uvset_eval(nth(2, t0), uvset, cons([10, nth(1, t0), len0, xa_nth_safe(4, t0)], kstk))
     else:
         return xa_gtyp_erase_uvset_cont(t0, uvset, kstk)
 
@@ -371,7 +372,11 @@ def xa_gtyp_erase_uvset_cont(val, uvset, kstk):
             else:
                 return xa_gtyp_erase_uvset_eval(head(rest), uvset, cons([9, ndone, tail(rest), inf], rem))
         elif al_equal(kind, 10):
-            return xa_gtyp_erase_uvset_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), uvset, rem)
+            return xa_gtyp_erase_uvset_cont((
+                (["g", "vec", [val]] if al_equal(nth(1, fr), "vec") else nth(1, fr))
+                if (nth(2, fr) is None)
+                else xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
+            ), uvset, rem)
         else:
             return xa_gtyp_erase_uvset_cont(xa_gtyp_mk_opt(val), uvset, rem)
 
@@ -1144,7 +1149,7 @@ def xa_gtyp_apcv_gen(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, grhit
 # concrete fn-type return.
 # local
 def xa_gtyp_apcv_gen_check(hn, args_orig, arg_vals, env, state, dyn, argc, rawps, rawret, fhit, fneff, tmap1, iptypes0, iptypes, la, grhit, curfn, ft2, st0, isinf, grtbl):
-    dyn2a = xa_gtyp_chk_arg_pairs(hn, head(la), iptypes, state, tail(la))
+    dyn2a = xa_vlu_chk_arg_pairs_tmap(hn, head(la), iptypes, tmap1, state, tail(la))
     _pe = xa_gtyp_strict_pid_chk_erasure(hn, head(la), iptypes, state, dyn2a)
     _sl = xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn2a)
     dyn2b = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
@@ -1248,7 +1253,14 @@ def xa_gtyp_apcv_bi(hn, args_orig, arg_vals, env, state, dyn, argc):
         )
     elif (al_equal(hn_2, "vec-make") and al_equal(argc, 2)):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
-        return xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn)
+        return xa_gtyp_eval_vec_make(args_orig, arg_vals, env, state, dyn)
+    elif al_truthy(xa_vlu_bi_p(hn_2, argc)):
+        _sl = (
+            True
+            if al_equal(hn_2, "vec-push")
+            else xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
+        )
+        return xa_vlu_eval_bi(hn_2, argc, args_orig, arg_vals, env, state, dyn)
     elif al_truthy(xa_gtyp_packed_bi_p(hn_2, argc)):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
         pres = xa_gtyp_eval_packed_vecn(hn_2, argc, args_orig, arg_vals, env, state, dyn)

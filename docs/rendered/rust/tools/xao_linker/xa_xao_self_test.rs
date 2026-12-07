@@ -1588,6 +1588,7 @@ pub fn xal_run_self_test() -> Val {
             fail_if(xal_st_uniq_link_checks()),
             fail_if(xal_st_cap_link_checks()),
             fail_if(xal_st_t18c_borrow_checks()),
+            fail_if(xal_run_self_test_t21()),
             rt_text(xal_bytes_of(vec![232, 0, 0, 0, 0, 232, 0, 0, 0, 0, 72, 137, 199, 184, 60, 0, 0, 0, 15, 5])),
             rt_cdata(bytes_concat(vec![bytes_u64(10), bytes_u64(0)])),
             mock_rt(

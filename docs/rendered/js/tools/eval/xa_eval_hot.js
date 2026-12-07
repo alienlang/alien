@@ -909,6 +909,9 @@ function xaeEvalDefForm(args, lenv, genv) {
         ? cons(cons(sym("__xa_tscope"), cons(tpset, effset)), lenv)
         : lenv
     );
+    const ptypes = xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap));
+    const rt = (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null);
+    const _vlinchk = xaeT21ChkSigAnchors(ptypes, rt);
     const clo = xaeMakeCloTrc(
       params,
       cbody,
@@ -918,8 +921,8 @@ function xaeEvalDefForm(args, lenv, genv) {
       reqs,
       ens,
       decs,
-      xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap)),
-      (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null),
+      ptypes,
+      rt,
       restIdx,
       xaeCapsOfDef(
         after1,

@@ -1610,7 +1610,7 @@ export function xarRenderErlProgramDocs(forms0: unknown, annotate: unknown, case
     const recStr = bytesConcat(reverse(recAcc));
     const typeStr = bytesConcat(reverse(typeAcc));
     const fnStr = (bytesConcat(reverse(fnAcc)) + topFn);
-    const helperStr = (xarErlRenderHelpers(fnStr) + xarT11ErlNumHelpers(info));
+    const helperStr = (xarErlRenderHelpers(fnStr) + xarT11ErlNumHelpers(info) + xarT21ErlPrelude(fnStr));
     const out = xarGoFixUtf8((banner + modHdr + recStr + typeStr + fnStr + helperStr));
     return [out, df, st, ef, xarCountLines(out)];
   })();

@@ -658,6 +658,8 @@ def xae_t12s_packed_sty(hn, args, env, cx):
         l = head(args)
         if (numberp(l) and (not f64p(l)) and (l >= 0) and (l <= 1048576)):
             return [sym("vn"), mk, None, l]
+        elif al_truthy(xae_t21_maybe_len_expr_p(l)):
+            return None
         else:
             return [sym("bare"), mk, mk]
     elif ((not (kk is None)) and al_num_eq(n, 2)):
@@ -1260,9 +1262,9 @@ def xae_t12s_vecn_parse(typ):
         else:
             return None
 
-# True for an integer literal or a plausible length parameter name in a vector length slot.
+# True for an integer literal, a plausible length parameter name, or a compound length form.
 def xae_t12s_len_arg_p(x) -> bool:
-    return (True if (numberp(x) and (not f64p(x))) else xae_t12_len_sym_p(x))
+    return (True if pairp(x) else (True if (numberp(x) and (not f64p(x))) else xae_t12_len_sym_p(x)))
 
 # Pushes a list of type arguments onto the role-scan worklist, all in value-type position.
 def xae_t12s_roles_push_args(xs, rem):
@@ -1288,7 +1290,8 @@ def xae_t12s_roles_push(typ, rem):
     pr = xae_t12s_vecn_parse(typ)
     hn = xae_t12s_hd(typ)
     if (not (pr is None)):
-        rem1 = cons(cons(al_at(pr, 2), True), rem)
+        l = al_at(pr, 2)
+        rem1 = (xae_t21_roles_push_len(l, rem) if pairp(l) else cons(cons(l, True), rem))
         if (al_at(pr, 1) is None):
             return rem1
         else:

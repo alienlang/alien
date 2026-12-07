@@ -767,8 +767,9 @@ function xarRenderPrelude(body, lang) {
   );
   const names = (al_equal(lang, "rust") ? xarDropName(names1, "sym") : names1);
   const t15Pre = xarT15PjtrPrelude(body, lang);
+  const t21Pre = xarT21PjtrPrelude(body, lang);
   if ((names === null)) {
-    return t15Pre;
+    return (t15Pre + t21Pre);
   } else {
     const nset = xarListToSet(names);
     const used0 = (nset.has("al_or") ? mapPut(nset, "al_truthy", true) : nset);
@@ -782,7 +783,7 @@ function xarRenderPrelude(body, lang) {
     );
     const cmt = (al_equal(lang, "py") ? "# " : "// ");
     const code = (al_equal(lang, "py") ? xarPreludePy(used) : (al_equal(lang, "js") ? xarPreludeJs(used, null) : (al_equal(lang, "ts") ? xarPreludeJs(used, true) : xarPreludeRust(used))));
-    return (t15Pre + cmt + "Alien semantics helpers used below\n" + code);
+    return (t15Pre + t21Pre + cmt + "Alien semantics helpers used below\n" + code);
   }
 }
 
@@ -2143,6 +2144,8 @@ function xarRenderBuiltinExpr(expr, env, stbl, lang) {
     return xarT18bPjtrDynPack(args, env, stbl, lang);
   } else if (al_equal(hn, "__xar_t18b_dyn_call")) {
     return xarT18bPjtrDynCall(args, env, stbl, lang);
+  } else if (al_equal(hn, "__xar_t21_vecop")) {
+    return xarT21RenderPjtr(args, env, stbl, lang);
   } else if (((!al_truthy(xarSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
     const vals1 = (

@@ -657,8 +657,9 @@ def xar_render_prelude(body, lang):
     )
     names = (xar_drop_name(names1, "sym") if al_equal(lang, "rust") else names1)
     t15_pre = xar_t15_pjtr_prelude(body, lang)
+    t21_pre = xar_t21_pjtr_prelude(body, lang)
     if (names is None):
-        return t15_pre
+        return (t15_pre + t21_pre)
     else:
         nset = xar_list_to_set(names)
         used0 = (map_put(nset, "al_truthy", True) if ("al_or" in nset) else nset)
@@ -672,7 +673,7 @@ def xar_render_prelude(body, lang):
         )
         cmt = ("# " if al_equal(lang, "py") else "// ")
         code = (xar_prelude_py(used) if al_equal(lang, "py") else (xar_prelude_js(used, None) if al_equal(lang, "js") else (xar_prelude_js(used, True) if al_equal(lang, "ts") else xar_prelude_rust(used))))
-        return (t15_pre + cmt + "Alien semantics helpers used below\n" + code)
+        return (t15_pre + t21_pre + cmt + "Alien semantics helpers used below\n" + code)
 
 # Parenthesize negative literals or unbracketed compound expressions before attaching method/indexing
 # suffixes.
@@ -1857,6 +1858,8 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
         return xar_t18b_pjtr_dyn_pack(args, env, stbl, lang)
     elif al_equal(hn, "__xar_t18b_dyn_call"):
         return xar_t18b_pjtr_dyn_call(args, env, stbl, lang)
+    elif al_equal(hn, "__xar_t21_vecop"):
+        return xar_t21_render_pjtr(args, env, stbl, lang)
     elif ((not al_truthy(xar_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
         vals0 = xar_render_expr_list(args, env, stbl, lang, None)
         vals1 = (

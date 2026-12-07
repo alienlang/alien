@@ -729,7 +729,12 @@ func xanT12TylenSlotP(x any, tpSet any) any {
 	return alOr(
 		xanTylenLitP(x),
 		func() any {
-			return alAnd(xanNameSymP(x), func() any { return ((!(tpSet == nil)) && alHas(tpSet, x)) })
+			return alOr(
+				alAnd(xanNameSymP(x), func() any { return ((!(tpSet == nil)) && alHas(tpSet, x)) }),
+				func() any {
+					return xanT21cLinSlotP(x, tpSet)
+				},
+			)
 		},
 	)
 }
@@ -737,7 +742,12 @@ func xanT12TylenSlotP(x any, tpSet any) any {
 // Length slot as seen when canonicalizing an ALREADY VALIDATED type into a kind, where the binding scope is no
 // longer available: the length never enters the kind, so admitting any bound name here loses nothing.
 func xanT12TylenSlotKP(x any) any {
-	return alOr(xanTylenLitP(x), func() any { return xanNameSymP(x) })
+	return alOr(
+		xanTylenLitP(x),
+		func() any {
+			return alOr(xanNameSymP(x), func() any { return xanT21cLinShapeP(x) })
+		},
+	)
 }
 
 // The top-level length index expression of a length-indexed vector type, or nil when the type carries none.
@@ -841,12 +851,7 @@ func xanT12LenTvars(tys any, tpSet any, acc any) any {
 	if (tys == nil) {
 		return acc
 	} else {
-		v := xanT12TylenVar(alHead(tys), tpSet)
-		return xanT12LenTvars(
-			alTail(tys),
-			tpSet,
-			func() any { if (v == nil) { return acc }; return alCons(v, acc) }(),
-		)
+		return xanT12LenTvars(alTail(tys), tpSet, xanT21cTypeLenVars(alHead(tys), tpSet, acc))
 	}
 }
 
@@ -950,7 +955,9 @@ func xanT12VlenFold(names any, types any, retTy any, tps any, tpSet any, ctx any
 // Whole-signature entry point for feature #5: reject a header symbol used as both a length index and an element
 // type, then return the implicit length preconditions and the implicit length return obligation.
 func xanT12VlenSigFacts(names any, types any, retTy any, tps any, ctx any) any {
-	if (tps == nil) {
+	if alTruthy(xanT21cSigHasCompoundP(types, retTy)) {
+		return xanT21cVlenSigFacts(names, types, retTy, tps, xanModBindSyms(tps, map[any]any{}), ctx)
+	} else if (tps == nil) {
 		return alCons(true, alCons(nil, nil))
 	} else {
 		tpSet := xanModBindSyms(tps, map[any]any{})

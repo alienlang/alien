@@ -211,7 +211,8 @@
          (xa-gtyp-absorb-deep-loop (xa-rev-prepend (nth 1 t0) rem) subst (+ n 1)))
         ((equal (car t0) "?") (xa-gtyp-absorb-deep-loop (cons (nth 1 t0) rem) subst (+ n 1)))
         ((equal (car t0) "u") (xa-gtyp-absorb-deep-loop (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst (+ n 1)))
-        ((equal (car t0) "vn") (xa-gtyp-absorb-deep-loop (cons (nth 2 t0) rem) subst (+ n 1)))
+        ((equal (car t0) "vn")
+         (xa-gtyp-absorb-deep-loop (cons (nth 2 t0) rem) (xa-vlu-tx-absorb-slot (nth 3 t0) subst) (+ n 1)))
         (t (xa-gtyp-absorb-deep-loop rem subst (+ n 1)))))))
 
 ;; Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
@@ -1154,7 +1155,8 @@
 (def- xa-gtyp-unify-nil-t1 (t2 rem subst n)
   (cond
     ((or (equal t2 "nil") (equal t2 "bool") (equal t2 "list")) (xa-gtyp-unify-loop-n rem subst n))
-    ((and (pairp t2) (equal (car t2) "?")) (xa-gtyp-unify-loop-n rem subst n))
+    ((and (pairp t2) (equal (car t2) "?"))
+     (xa-gtyp-unify-loop-n rem (xa-vlu-tx-absorb-type (nth 1 t2) subst) n))
     ((and (pairp t2) (or (equal (car t2) "g") (equal (car t2) "h")) (equal (nth 1 t2) "list")) (xa-gtyp-unify-loop-n rem subst n))
     ((and (pairp t2) (equal (car t2) "u")) (xa-gtyp-unify-loop-n (cons (cons "nil" (nth 1 t2)) (cons (cons "nil" (nth 2 t2)) rem)) subst n))
     ((xa-gtyp-or-p t2) (if (xa-gtyp-or-nil-ok-p (nth 1 t2)) (xa-gtyp-unify-loop-n rem subst n) (cons nil subst)))
@@ -1400,11 +1402,19 @@
 ;; `(ok . subst)`; failed attempts never leak their bindings because `subst` is persistent, and the shared
 ;; step count `n` bounds the search.
 (def xa-gtyp-unify-or-some (t1 ms subst n)
+  (if (and subst (not (null (get subst " ?vltx"))) (xa-vlu-or-has-vn-p ms subst))
+    (xa-vlu-or-some t1 ms subst n)
+    (xa-gtyp-unify-or-some-plain t1 ms subst n)))
+
+;; Plain member-by-member union matching when no active length-indexed disjunction is present.
+(def xa-gtyp-unify-or-some-plain (t1 ms subst n)
   (if (null ms)
     (cons nil subst)
     (let* ((_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
            (r (xa-gtyp-unify-loop-n (list (cons t1 (car ms))) subst n)))
-      (if (car r) r (xa-gtyp-unify-or-some t1 (cdr ms) subst (+ n 1))))))
+      (if (and (car r) (xa-vlu-tx-trial-ok-p (cdr r)))
+        r
+        (xa-gtyp-unify-or-some-plain t1 (cdr ms) subst (+ n 1))))))
 
 ;; Checks that every member of an actual closed union is accepted by some member of the expected union.
 (def xa-gtyp-unify-or-all (ss ms subst n)
@@ -1670,7 +1680,8 @@
                (xa-gtyp-inv-eq-loop (xa-gtyp-push-pairs (nth 1 a) (nth 1 b) rem) subst)
                nil))
             ((equal (car a) "vn")
-             (if (and (equal (nth 1 a) (nth 1 b)) (equal (nth 3 a) (nth 3 b)))
+             (if (and (equal (nth 1 a) (nth 1 b))
+                   (equal (xa-vecn-deref-len (nth 3 a) subst) (xa-vecn-deref-len (nth 3 b) subst)))
                (xa-gtyp-inv-eq-loop (cons (cons (nth 2 a) (nth 2 b)) rem) subst)
                nil))
             ((or (equal (car a) "g") (equal (car a) "m"))
@@ -2436,8 +2447,9 @@
      (cond
        ((null (equal (nth 1 d1) (nth 1 d2))) nil)
        ((null (equal (nth 2 d1) (nth 2 d2))) (if (equal (nth 1 d1) "vec") nil (nth 1 d1)))
-       ((equal (nth 3 d1) (nth 3 d2))
-        (xa-gtyp-mk-vn-k (nth 1 d1) (nth 2 d1) (nth 3 d1) (or (xa-nth-safe 4 d1) (xa-nth-safe 4 d2))))
+       ((and (not (null (xa-vecn-deref-len (nth 3 d1) subst)))
+             (equal (xa-vecn-deref-len (nth 3 d1) subst) (xa-vecn-deref-len (nth 3 d2) subst)))
+        (xa-gtyp-mk-vn-k (nth 1 d1) (nth 2 d1) (xa-vecn-deref-len (nth 3 d1) subst) (or (xa-nth-safe 4 d1) (xa-nth-safe 4 d2))))
        (t (xa-gtyp-vn-wide d1))))
     ((xa-gtyp-vn-p d1) (xa-gtyp-join-vn-one d1 d2 subst))
     (t (xa-gtyp-join-vn-one d2 d1 subst))))

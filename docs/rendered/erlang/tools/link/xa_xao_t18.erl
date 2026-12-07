@@ -511,10 +511,12 @@ xal_st_t18c_xif(Comp) ->
             end
     end.
 
-%% True for the two exact XIF1 feature markers accepted by the Wave-T18 linker: t15 and t18.
+%% True for the exact XIF1 feature markers accepted by the Wave-T21 linker: t15, t18, and t21.
 % -spec xal_t18_feat_marker_p(string()) -> boolean().
 xal_t18_feat_marker_p(M) ->
-    ((M =:= "(__xa_xif_feat \"t15\")") orelse (M =:= "(__xa_xif_feat \"t18\")")).
+    ((M =:= "(__xa_xif_feat \"t15\")") orelse
+        (M =:= "(__xa_xif_feat \"t18\")") orelse
+        (M =:= "(__xa_xif_feat \"t21\")")).
 
 %% Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/xa_comp_mac_struct.aln.
 % -spec xal_t18_cap_base_p(string()) -> boolean().

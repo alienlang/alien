@@ -607,7 +607,9 @@ fn xal_contract_term_struct(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val,
 /// Check i64-vector operations against index, length, and element facts in contracts.
 // local
 fn xal_contract_term_i64_vectors(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val, vmap: Val, sop: Val, smap: Val, dmap: Val) -> Val {
-    if (al_eq(hd, sym("i64-vec-len")) && (len_2 == 1)) {
+    if al_truthy(&(xal_t21c_vecx_op_p(hd))) {
+        xal_t21c_typed_expr(hd, args, len_2, vt, tsigs, tenv, true)
+    } else if (al_eq(hd, sym("i64-vec-len")) && (len_2 == 1)) {
         let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("i64vec"));
         if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i64vec"))))) {
             cons(sym("int"), concat("(aI64VecLenTyped ", tail(r), ")"))
@@ -2049,7 +2051,8 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                             };
                             let inv_thm = if ((!al_truthy(&(is_rec))) &&
                                     (!(al_truthy(&(xal_str_contains_p(emit_body, "aVecSetChecked"))))) &&
-                                    (!(al_truthy(&(xal_str_contains_p(emit_body, "aMapPutChecked")))))) {
+                                    (!(al_truthy(&(xal_str_contains_p(emit_body, "aMapPutChecked"))))) &&
+                                    (!al_truthy(&(xal_t21c_checked_body_p(emit_body))))) {
                                 xal_t18_emit_inv_theorem(
                                     lname,
                                     params,
@@ -2073,7 +2076,8 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                                     (emit_body.len() < 512) &&
                                     (inv_thm.len() == 0) &&
                                     (!(al_truthy(&(xal_str_contains_p(emit_body, "aVecSetChecked"))))) &&
-                                    (!(al_truthy(&(xal_str_contains_p(emit_body, "aMapPutChecked")))))) {
+                                    (!(al_truthy(&(xal_str_contains_p(emit_body, "aMapPutChecked"))))) &&
+                                    (!al_truthy(&(xal_t21c_checked_body_p(emit_body))))) {
                                 "@[simp] "
                             } else {
                                 ""

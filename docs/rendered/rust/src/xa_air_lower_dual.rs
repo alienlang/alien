@@ -419,7 +419,7 @@ pub fn xa_air_l_dual_wrapper(d: Val, cmod: Val) -> Val {
     let body = if sgi.is_none() {
         call
     } else {
-        xa_air_l_cw_rewrap_body(vec![call, nth(1, sgi), nth(2, sgi), nth(3, sgi)], None, cmod)
+        xa_air_l_cw_rewrap_body(vec![call, nth(1, sgi), nth(2, sgi), nth(3, sgi), nth(4, sgi)], None, cmod)
     };
     xa_dws_def_keep(
         d,

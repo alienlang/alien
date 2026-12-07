@@ -1964,7 +1964,7 @@ function xarRenderKotlinProgramFull(forms0, annotate, cases, docs) {
     const env0 = xarKtEnvSeedTopDefs(forms, xarKtEnvEmpty(stbl), stbl);
     const banner = xarKtRenderBanner(stats);
     const body = xarKtRenderTopLoop(forms, stbl, annotate, env0, docs, "t:", 0n, 0n, null);
-    const out = xarGoFixUtf8((banner + body));
+    const out = xarGoFixUtf8((banner + xarT21KotlinPrelude(body) + body));
     return [out, al_at(stats, 0n), al_at(stats, 1n), al_at(stats, 2n), xarCountLines(out)];
   })();
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n), al_at(r, 4n)];

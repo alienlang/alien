@@ -575,18 +575,21 @@ pub fn xan_t12_term_kind_view(k: Val) -> Val {
 pub fn xan_t12_tylen_slot_p(x: Val, tp_set: Val) -> Val {
     al_or(
         xan_tylen_lit_p(x),
-        || if al_truthy(&(xan_name_sym_p(x))) {
-            ((!tp_set.is_none()) && tp_set.contains_key(x))
-        } else {
-            None
-        }
+        || al_or(
+            if al_truthy(&(xan_name_sym_p(x))) {
+                ((!tp_set.is_none()) && tp_set.contains_key(x))
+            } else {
+                None
+            },
+            || xan_t21c_lin_slot_p(x, tp_set)
+        )
     )
 }
 
 /// Length slot as seen when canonicalizing an ALREADY VALIDATED type into a kind, where the binding scope is no
 /// longer available: the length never enters the kind, so admitting any bound name here loses nothing.
 pub fn xan_t12_tylen_slot_k_p(x: Val) -> Val {
-    al_or(xan_tylen_lit_p(x), || xan_name_sym_p(x))
+    al_or(xan_tylen_lit_p(x), || al_or(xan_name_sym_p(x), || xan_t21c_lin_shape_p(x)))
 }
 
 /// The top-level length index expression of a length-indexed vector type, or nil when the type carries none.
@@ -686,8 +689,7 @@ pub fn xan_t12_len_tvars(tys: Val, tp_set: Val, acc: Val) -> Val {
     if tys.is_none() {
         acc
     } else {
-        let v = xan_t12_tylen_var(head(tys), tp_set);
-        xan_t12_len_tvars(tail(tys), tp_set, (if v.is_none() { acc } else { cons(v, acc) }))
+        xan_t12_len_tvars(tail(tys), tp_set, xan_t21c_type_len_vars(head(tys), tp_set, acc))
     }
 }
 
@@ -779,7 +781,9 @@ pub fn xan_t12_vlen_fold(names: Val, types: Val, ret_ty: Val, tps: Val, tp_set: 
 /// Whole-signature entry point for feature #5: reject a header symbol used as both a length index and an element
 /// type, then return the implicit length preconditions and the implicit length return obligation.
 pub fn xan_t12_vlen_sig_facts(names: Val, types: Val, ret_ty: Val, tps: Val, ctx: Val) -> Val {
-    if tps.is_none() {
+    if al_truthy(&(xan_t21c_sig_has_compound_p(types, ret_ty))) {
+        xan_t21c_vlen_sig_facts(names, types, ret_ty, tps, xan_mod_bind_syms(tps, HashMap::new()), ctx)
+    } else if tps.is_none() {
         cons(true, cons(None, None))
     } else {
         let tp_set = xan_mod_bind_syms(tps, HashMap::new());

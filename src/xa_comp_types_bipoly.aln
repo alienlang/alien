@@ -707,7 +707,11 @@
              (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-or-k (reverse ndone) inf) tmap uvmap rem gid)
              (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 9 ndone (cdr todo) inf) rem) gid))))
         ((equal kind 10)
-         (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) tmap uvmap rem gid))
+         (xa-gtyp-fresh-uvs-cont
+           (if (null (nth 2 fr))
+             (if (equal (nth 1 fr) "vec") (list "g" "vec" (list val)) (nth 1 fr))
+             (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)))
+           tmap uvmap rem gid))
         (t
          (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-opt val) tmap uvmap rem gid))))))
 
@@ -791,7 +795,11 @@
              (xa-gtyp-inst-poly-cont (xa-gtyp-mk-or-k (reverse ndone) inf) min_gid uvmap rem gid)
              (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 9 ndone (cdr todo) inf) rem) gid))))
         ((equal kind 10)
-         (xa-gtyp-inst-poly-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) min_gid uvmap rem gid))
+         (xa-gtyp-inst-poly-cont
+           (if (null (nth 2 fr))
+             (if (equal (nth 1 fr) "vec") (list "g" "vec" (list val)) (nth 1 fr))
+             (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)))
+           min_gid uvmap rem gid))
         (t
          (xa-gtyp-inst-poly-cont (xa-gtyp-mk-opt val) min_gid uvmap rem gid))))))
 
@@ -826,7 +834,9 @@
     ((and (pairp tp) (equal (car tp) "u"))
      (xa-gtyp-inst-poly-eval (nth 1 tp) min_gid uvmap (cons (list 3 (nth 2 tp)) kstk) gid))
     ((xa-gtyp-vn-p tp)
-     (xa-gtyp-inst-poly-eval (nth 2 tp) min_gid uvmap (cons (list 10 (nth 1 tp) (nth 3 tp) (xa-nth-safe 4 tp)) kstk) gid))
+     (let ((lr (xa-vlu-inst-poly-len (nth 3 tp) min_gid uvmap gid)))
+       (xa-gtyp-inst-poly-eval (nth 2 tp) min_gid (nth 1 lr)
+         (cons (list 10 (nth 1 tp) (nth 0 lr) (xa-nth-safe 4 tp)) kstk) (nth 2 lr))))
     (t (xa-gtyp-inst-poly-cont tp min_gid uvmap kstk gid))))
 
 ;; Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`.
@@ -850,6 +860,9 @@
          (xa-gtyp-has-uv-ge-p (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) min_gid subst))
         ((and (pairp t0) (equal (car t0) "u"))
          (xa-gtyp-has-uv-ge-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) min_gid subst))
+        ((xa-gtyp-vn-p t0)
+         (if (xa-vlu-len-has-uv-ge-p (nth 3 t0) min_gid subst) t
+           (xa-gtyp-has-uv-ge-p (cons (nth 2 t0) rem) min_gid subst)))
         (t (xa-gtyp-has-uv-ge-p rem min_gid subst))))))
 
 ;; Tests whether the current function being checked has no declared parameter or return type annotations
@@ -2222,7 +2235,8 @@
               (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
               (tmap1 (car fr))
               (gid1 (cdr fr))
-              (subst1 (car (xa-gtyp-eff-tp-note-ref nm (xa-gtyp-tmap-names tmap1) tmap1 state dyn)))
+              (subst1 (xa-vlu-note-tmap-names tmap1
+                        (car (xa-gtyp-eff-tp-note-ref nm (xa-gtyp-tmap-names tmap1) tmap1 state dyn))))
               (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
               (iptypes (if (null fneff) iptypes0 (xa-gtyp-inst-eff-ptypes iptypes0 fneff nil)))
               (feff1 (if (null fneff) feff (xa-gtyp-eff-subst-one feff fneff nil 'erase nil))))
@@ -2362,7 +2376,7 @@
                   (feff2 (if (null emap) feff (xa-gtyp-eff-subst-one feff evs emap 'subst nil)))
                   (_efok (xa-gtyp-chk-call-eff-allowed callee feff2 state))
                   (fret2 (if (null emap) fret (xa-gtyp-rw-eff-eval fret evs emap 'substt nil))))
-             (cons (xa-gtyp-resolve-eval fret2 (car dyn2) nil) dyn2)))))
+             (cons (xa-vlu-widen-call-ret (xa-gtyp-resolve-eval fret2 (car dyn2) nil) (cons fret2 fps1)) dyn2)))))
       ((and (pairp ft) (equal (car ft) "uv"))
        (let* ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn))
               (gid (cdr dyn))
@@ -2408,7 +2422,9 @@
         ((and (pairp t0) (equal (car t0) "fn"))
          (xa-gtyp-count-uv uid (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) subst cnt))
         ((xa-gtyp-vn-p t0)
-         (xa-gtyp-count-uv uid (cons (nth 2 t0) rem) subst cnt))
+         (xa-gtyp-count-uv uid (cons (nth 2 t0) (cons (nth 3 t0) rem)) subst cnt))
+        ((xa-vlin-p t0)
+         (xa-gtyp-count-uv uid (xa-vlu-push-vars (nth 2 t0) rem) subst cnt))
         (t (xa-gtyp-count-uv uid rem subst cnt))))))
 
 ;; Widens unconstrained, disconnected lambda-parameter UVs (count == 1) to `nil` (`any`) for gradual interop.

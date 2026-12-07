@@ -96,6 +96,18 @@ pub fn xal_check_i64vec_expr(expr: Val, vt: Val, fn_name: Val, vmap: Val) -> Val
                 (rs(xal_check_i64vec_expr(head(tail(expr)), vt, fn_name, vmap)))(),
                 xal_check_i64vec_match_clauses(tail(tail(expr)), vt, al_eq(hd, sym("match")), fn_name, vmap)
             )
+        } else if al_truthy(&(xal_t21c_vecx_op_p(hd))) {
+            let args = tail(expr);
+            let ra = if al_truthy(&(xal_proper_list_p(args))) {
+                xal_check_i64vec_list(args, vt, fn_name, vmap)
+            } else {
+                cons(true, None)
+            };
+            if head(ra).is_none() {
+                ra
+            } else {
+                xal_t21c_audit_vecx_expr(hd, args, vt, fn_name)
+            }
         } else if al_truthy(&(xal_vec_safe_op_p(hd))) {
             let args = tail(expr);
             let ra = if al_truthy(&(xal_proper_list_p(args))) {
@@ -146,7 +158,7 @@ pub fn xal_has_vec_safe_op_loop(stk: Val) -> Val {
             let hd = head(expr);
             let tl = tail(expr);
             if symbolp(hd) {
-                if al_truthy(&(xal_vec_safe_op_p(hd))) {
+                if (al_truthy(&(xal_vec_safe_op_p(hd))) || al_truthy(&(xal_t21c_vecx_op_p(hd)))) {
                     true
                 } else {
                     xal_has_vec_safe_op_loop((if tl.is_none() { rem } else { cons(tl, rem) }))
@@ -2333,10 +2345,10 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
         if al_truthy(&(has_bang)) {
             if al_truthy(&(allow_bang)) {
                 (if (s == "vec") { (if (n == 1) { xal_mod_type_expr_p_with(head(args), env, None, true) } else { (if (n == 2) { if al_truthy(&(xal_mod_type_expr_p_with(head(args), env, None, true))) {
-                    xal_vec_len_lit_p(head(tail(args)))
+                    xal_t21c_len_slot_k_p(head(tail(args)))
                 } else {
                     None
-                } } else { None }) }) } else { (if al_truthy(&(xal_packed_vec_base_p(s))) { (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None }) } else { (if (s == "map") { (if (n == 2) { xal_mod_type_expr_list_p(args, env, None) } else { None }) } else { None }) }) })
+                } } else { None }) }) } else { (if al_truthy(&(xal_packed_vec_base_p(s))) { (if (n == 1) { xal_t21c_len_slot_k_p(head(args)) } else { None }) } else { (if (s == "map") { (if (n == 2) { xal_mod_type_expr_list_p(args, env, None) } else { None }) } else { None }) }) })
             } else {
                 None
             }
@@ -2345,7 +2357,7 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
                 xal_mod_type_expr_p_with(head(args), env, None, true)
             } else if (n == 2) {
                 if al_truthy(&(xal_mod_type_expr_p_with(head(args), env, None, true))) {
-                    xal_vec_len_lit_p(head(tail(args)))
+                    xal_t21c_len_slot_k_p(head(tail(args)))
                 } else {
                     None
                 }
@@ -2353,7 +2365,7 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
                 None
             }
         } else if al_truthy(&(xal_packed_vec_base_p(s))) {
-            (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None })
+            (if (n == 1) { xal_t21c_len_slot_k_p(head(args)) } else { None })
         } else if ((s == "list") || (s == "pvec") || (s == "?") || (s == "future") || (s == "pid")) {
             (if (n == 1) { xal_mod_type_expr_p_with(head(args), env, None, true) } else { None })
         } else if (s == "or") {

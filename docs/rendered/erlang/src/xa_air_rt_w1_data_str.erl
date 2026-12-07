@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 30 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_crypto_routines/0, xa_air_rt_w1d_vec_make_routines/0, xa_air_rt_w1d_f32_dots_win/0, xa_air_rt_w1d_beam_search_routines/0, xa_air_rt_w1d_code_scan_routines/0, xa_air_rt_w1d_rng/0, xa_air_rt_w1d_strbuf_freeze_routines/0]).
 
@@ -2594,131 +2594,134 @@ xa_air_rt_w1d_crypto_routines() ->
     ]
 )).
 
-%% Boxed `vec-make` and `list-to-vec` routines: inline nursery bump fills and checked slow paths keeping old-to-young
-%% write barriers for allocations outside the nursery or inside an arena.
+%% Boxed `vec-make`, `list-to-vec`, and family-polymorphic `vecx` routines: inline nursery bump fills and
+%% checked GC-safe paths keeping old-to-young and cross-arena write barriers for boxed vectors.
 xa_air_rt_w1d_vec_make_routines() ->
     xa_append_fast(
-        xa_air_rt_w1d_list_to_vec_routines(),
-        [
+        xa_air_rt_w1d_vecx_routines(),
+        xa_append_fast(
+            xa_air_rt_w1d_list_to_vec_routines(),
             [
-                routine,
-                "rt_w1d_vec_make_slow",
-                [[n, i64], [init, val]],
-                '->',
-                [val],
-                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
                 [
-                    'let*',
+                    routine,
+                    "rt_w1d_vec_make_slow",
+                    [[n, i64], [init, val]],
+                    '->',
+                    [val],
+                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
                     [
-                        [totb, i64, ['+', 16, [shl, n, 3]]],
-                        [p, i64, [call, "rt_alloc", totb]],
-                        [pp, ptr, ['i64->ptr', p]],
-                        [wi, i64, ['val->i64', init]],
-                        [ns, i64, ['tc-load', 'nursery-start']],
-                        [ne, i64, ['tc-load', 'nursery-end']],
-                        [dp, ptr, ['i64->ptr', ['+', p, 16]]],
-                        [k, i64, n]
-                    ],
-                    [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
-                    [store, i64, pp, 8, n],
-                    [
-                        while,
-                        ['>', k, 0],
-                        [store, i64, dp, 0, wi],
-                        ['set!', dp, ['ptr+', dp, 8]],
-                        ['set!', k, ['-', k, 1]]
-                    ],
-                    [
-                        'if',
+                        'let*',
                         [
-                            'and',
-                            ['>', n, 0],
-                            ['u<', ['-', ['and', wi, 7], 1], 6],
-                            ['or', ['!=', ['tc-load', 'arena-depth'], 0], ['u>=', ['-', p, ns], ['-', ne, ns]]]
+                            [totb, i64, ['+', 16, [shl, n, 3]]],
+                            [p, i64, [call, "rt_alloc", totb]],
+                            [pp, ptr, ['i64->ptr', p]],
+                            [wi, i64, ['val->i64', init]],
+                            [ns, i64, ['tc-load', 'nursery-start']],
+                            [ne, i64, ['tc-load', 'nursery-end']],
+                            [dp, ptr, ['i64->ptr', ['+', p, 16]]],
+                            [k, i64, n]
                         ],
-                        ['call-void', "rt_rem_slot", ['+', p, 16], wi]
-                    ],
-                    [ret, ['i64->val', ['or', p, 5]]]
-                ]
-            ],
-            [
-                routine,
-                "rt_b_vec_make",
-                [[n_v, val], [init, val]],
-                '->',
-                [val],
-                [attrs, noguard],
-                [
-                    'let',
-                    [[wn, i64, ['val->i64', n_v]]],
-                    ['if', ['!=', ['and', wn, 7], 0], [tailcall, "rt_w1d_err_not_num_val"]],
-                    [
-                        'let',
-                        [[n, i64, [sar, wn, 3]]],
-                        ['if', ['u>', n, 33554432], [tailcall, "rt_w1d_err_vsz_val", 33554432]],
+                        [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
+                        [store, i64, pp, 8, n],
+                        [
+                            while,
+                            ['>', k, 0],
+                            [store, i64, dp, 0, wi],
+                            ['set!', dp, ['ptr+', dp, 8]],
+                            ['set!', k, ['-', k, 1]]
+                        ],
                         [
                             'if',
-                            ['or', ['==', ['tc-load', sandbox], 2], ['!=', ['tc-load', 'arena-depth'], 0]],
-                            [tailcall, "rt_w1d_vec_make_slow", n, init]
-                        ],
-                        [
-                            'let*',
                             [
-                                [totb, i64, ['+', 16, [shl, n, 3]]],
-                                [cur, i64, ['hp-get']],
-                                [nxt, i64, ['+', cur, totb]],
-                                [ns, i64, ['tc-load', 'nursery-start']]
+                                'and',
+                                ['>', n, 0],
+                                ['u<', ['-', ['and', wi, 7], 1], 6],
+                                ['or', ['!=', ['tc-load', 'arena-depth'], 0], ['u>=', ['-', p, ns], ['-', ne, ns]]]
                             ],
+                            ['call-void', "rt_rem_slot", ['+', p, 16], wi]
+                        ],
+                        [ret, ['i64->val', ['or', p, 5]]]
+                    ]
+                ],
+                [
+                    routine,
+                    "rt_b_vec_make",
+                    [[n_v, val], [init, val]],
+                    '->',
+                    [val],
+                    [attrs, noguard],
+                    [
+                        'let',
+                        [[wn, i64, ['val->i64', n_v]]],
+                        ['if', ['!=', ['and', wn, 7], 0], [tailcall, "rt_w1d_err_not_num_val"]],
+                        [
+                            'let',
+                            [[n, i64, [sar, wn, 3]]],
+                            ['if', ['u>', n, 33554432], [tailcall, "rt_w1d_err_vsz_val", 33554432]],
                             [
                                 'if',
-                                [
-                                    'or',
-                                    ['u<', nxt, cur],
-                                    ['u>', nxt, ['hl-get']],
-                                    ['u>=', ['-', cur, ns], ['-', ['tc-load', 'nursery-end'], ns]]
-                                ],
+                                ['or', ['==', ['tc-load', sandbox], 2], ['!=', ['tc-load', 'arena-depth'], 0]],
                                 [tailcall, "rt_w1d_vec_make_slow", n, init]
                             ],
-                            ['hp-set', nxt],
                             [
-                                'let',
+                                'let*',
                                 [
-                                    [pp, ptr, ['i64->ptr', cur]],
-                                    [dp, ptr, ['i64->ptr', ['+', cur, 16]]],
-                                    [wi, i64, ['val->i64', init]],
-                                    [k, i64, [shr, n, 3]]
+                                    [totb, i64, ['+', 16, [shl, n, 3]]],
+                                    [cur, i64, ['hp-get']],
+                                    [nxt, i64, ['+', cur, totb]],
+                                    [ns, i64, ['tc-load', 'nursery-start']]
                                 ],
-                                [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
-                                [store, i64, pp, 8, n],
                                 [
-                                    while,
-                                    ['>', k, 0],
-                                    [store, i64, dp, 0, wi],
-                                    [store, i64, dp, 8, wi],
-                                    [store, i64, dp, 16, wi],
-                                    [store, i64, dp, 24, wi],
-                                    [store, i64, dp, 32, wi],
-                                    [store, i64, dp, 40, wi],
-                                    [store, i64, dp, 48, wi],
-                                    [store, i64, dp, 56, wi],
-                                    ['set!', dp, ['ptr+', dp, 64]],
-                                    ['set!', k, ['-', k, 1]]
+                                    'if',
+                                    [
+                                        'or',
+                                        ['u<', nxt, cur],
+                                        ['u>', nxt, ['hl-get']],
+                                        ['u>=', ['-', cur, ns], ['-', ['tc-load', 'nursery-end'], ns]]
+                                    ],
+                                    [tailcall, "rt_w1d_vec_make_slow", n, init]
                                 ],
-                                ['set!', k, ['and', n, 7]],
+                                ['hp-set', nxt],
                                 [
-                                    while,
-                                    ['>', k, 0],
-                                    [store, i64, dp, 0, wi],
-                                    ['set!', dp, ['ptr+', dp, 8]],
-                                    ['set!', k, ['-', k, 1]]
-                                ],
-                                [ret, ['i64->val', ['or', cur, 5]]]
+                                    'let',
+                                    [
+                                        [pp, ptr, ['i64->ptr', cur]],
+                                        [dp, ptr, ['i64->ptr', ['+', cur, 16]]],
+                                        [wi, i64, ['val->i64', init]],
+                                        [k, i64, [shr, n, 3]]
+                                    ],
+                                    [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
+                                    [store, i64, pp, 8, n],
+                                    [
+                                        while,
+                                        ['>', k, 0],
+                                        [store, i64, dp, 0, wi],
+                                        [store, i64, dp, 8, wi],
+                                        [store, i64, dp, 16, wi],
+                                        [store, i64, dp, 24, wi],
+                                        [store, i64, dp, 32, wi],
+                                        [store, i64, dp, 40, wi],
+                                        [store, i64, dp, 48, wi],
+                                        [store, i64, dp, 56, wi],
+                                        ['set!', dp, ['ptr+', dp, 64]],
+                                        ['set!', k, ['-', k, 1]]
+                                    ],
+                                    ['set!', k, ['and', n, 7]],
+                                    [
+                                        while,
+                                        ['>', k, 0],
+                                        [store, i64, dp, 0, wi],
+                                        ['set!', dp, ['ptr+', dp, 8]],
+                                        ['set!', k, ['-', k, 1]]
+                                    ],
+                                    [ret, ['i64->val', ['or', cur, 5]]]
+                                ]
                             ]
                         ]
                     ]
                 ]
             ]
-        ]
+        )
     ).
 
 %% Windows x64 one-row gather-dot loop of rt_w1d_f32_dots (src/xa_air_rt_w1_data_bytes.aln, kept here for that file's
@@ -4430,6 +4433,398 @@ xa_air_rt_w1d_list_to_vec_routines() ->
             ]
         ]
     ].
+
+%% Part 1 of the family-polymorphic vector bundle: family classification, boxed write-barrier sweep, and `vec-append`.
+% local
+xa_air_rt_w1d_vecx_part_01() ->
+    [
+        [
+            routine,
+            "rt_w1d_vecx_fam",
+            [[v, val]],
+            '->',
+            [i64, i64, i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', v]]],
+                ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_type"], [ret, 0, 0, 0]]],
+                [
+                    'let',
+                    [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]],
+                    ['if', ['or', ['==', sub, 104], ['==', sub, 136], ['==', sub, 56]], [ret, sub, 3, 33554432]],
+                    ['if', ['or', ['==', sub, 88], ['==', sub, 184]], [ret, sub, 2, 134217724]],
+                    ['if', ['==', sub, 248], [ret, sub, 0, 268435456]],
+                    ['call-void', "rt_err_type"],
+                    [ret, 0, 0, 0]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_vecx_wb_slots",
+            [[res, val], [n, i64]],
+            '->',
+            nil,
+            [
+                'let',
+                [[i, i64, 0]],
+                [
+                    while,
+                    ['<', i, n],
+                    [
+                        'let*',
+                        [
+                            [slot, i64, ['+', ['+', ['-', ['val->i64', res], 5], 16], [shl, i, 3]]],
+                            [vw, i64, [load, i64, ['i64->ptr', slot], 0]]
+                        ],
+                        ['call-void', "rt_rem_slot", slot, vw]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_vecx_append",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [
+                'let-mv',
+                [[sub, i64], [sh, i64], [mx, i64]],
+                [call, "rt_w1d_vecx_fam", a],
+                [
+                    'let',
+                    [[wb, i64, ['val->i64', b]]],
+                    ['if', ['!=', ['and', wb, 7], 5], [progn, ['call-void', "rt_err_type"], [ret, [nil]]]],
+                    [
+                        'let',
+                        [[sub_b, i64, ['and', [load, i64, ['i64->ptr', ['-', wb, 5]], 0], 248]]],
+                        ['if', ['!=', sub_b, sub], [progn, ['call-void', "rt_err_type"], [ret, [nil]]]]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [na, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', a], 5]], 8]],
+                            [nb, i64, [load, i64, ['i64->ptr', ['-', wb, 5]], 8]],
+                            [n, i64, ['+', na, nb]]
+                        ],
+                        ['if', ['u>', n, mx], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                        ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
+                        [
+                            'let*',
+                            [
+                                [totb, i64, ['and', ['+', ['+', 16, [shl, n, sh]], 7], -8]],
+                                [p, i64, [call, "rt_alloc", totb]],
+                                [pp, ptr, ['i64->ptr', p]],
+                                [oa, i64, ['-', ['val->i64', a], 5]],
+                                [ob, i64, ['-', ['val->i64', b], 5]],
+                                [ba, i64, [shl, na, sh]],
+                                [bb, i64, [shl, nb, sh]]
+                            ],
+                            [store, i64, pp, 0, ['or', [shl, totb, 8], sub]],
+                            [store, i64, pp, 8, n],
+                            ['if', ['and', ['!=', sub, 104], ['>', n, 0]], [store, i64, pp, ['-', totb, 8], 0]],
+                            ['if', ['>', ba, 0], [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', oa, 16]], ba]],
+                            [
+                                'if',
+                                ['>', bb, 0],
+                                [memcpy, ['i64->ptr', ['+', ['+', p, 16], ba]], ['i64->ptr', ['+', ob, 16]], bb]
+                            ],
+                            [
+                                'let',
+                                [[res, val, ['i64->val', ['or', p, 5]]]],
+                                [
+                                    'if',
+                                    ['and', ['==', sub, 104], ['>', n, 0]],
+                                    [
+                                        'let',
+                                        [[ns, i64, ['tc-load', 'nursery-start']], [ne, i64, ['tc-load', 'nursery-end']]],
+                                        [
+                                            'if',
+                                            ['or', ['!=', ['tc-load', 'arena-depth'], 0], ['u>=', ['-', p, ns], ['-', ne, ns]]],
+                                            ['call-void', "rt_w1d_vecx_wb_slots", res, n]
+                                        ]
+                                    ]
+                                ],
+                                [ret, res]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Part 2 of the family-polymorphic vector bundle: `vec-push` with exact family element conversion and barriers.
+% local
+xa_air_rt_w1d_vecx_part_02() ->
+    [
+        [
+            routine,
+            "rt_b_vecx_push",
+            [[v, val], [x, val]],
+            '->',
+            [val],
+            [
+                'let-mv',
+                [[sub, i64], [sh, i64], [mx, i64]],
+                [call, "rt_w1d_vecx_fam", v],
+                [
+                    'let',
+                    [[lane, i64, 0]],
+                    [
+                        'if',
+                        ['==', sub, 136],
+                        ['set!', lane, [call, "rt_w1d_val_to_i64", x]],
+                        [
+                            'if',
+                            ['==', sub, 56],
+                            ['set!', lane, ['f64->bits', [call, "rt_w1d_val_to_f64", x]]],
+                            [
+                                'if',
+                                ['==', sub, 88],
+                                ['set!', lane, [zext, i64, [call, "rt_w1d_val_to_f32_bits", x]]],
+                                [
+                                    'if',
+                                    ['==', sub, 184],
+                                    ['set!', lane, [call, "rt_w1d_val_to_i32", x]],
+                                    ['if', ['==', sub, 248], ['set!', lane, [call, "rt_w1d_val_to_u8", x]]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [[nv, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', v], 5]], 8]], [n, i64, ['+', nv, 1]]],
+                        ['if', ['u>', n, mx], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                        ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
+                        [
+                            'let*',
+                            [
+                                [totb, i64, ['and', ['+', ['+', 16, [shl, n, sh]], 7], -8]],
+                                [p, i64, [call, "rt_alloc", totb]],
+                                [pp, ptr, ['i64->ptr', p]],
+                                [ov, i64, ['-', ['val->i64', v], 5]],
+                                [bv, i64, [shl, nv, sh]]
+                            ],
+                            [store, i64, pp, 0, ['or', [shl, totb, 8], sub]],
+                            [store, i64, pp, 8, n],
+                            ['if', ['!=', sub, 104], [store, i64, pp, ['-', totb, 8], 0]],
+                            ['if', ['>', bv, 0], [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ov, 16]], bv]],
+                            [
+                                'if',
+                                ['==', sub, 104],
+                                [storex, val, pp, nv, 8, 16, x],
+                                [
+                                    'if',
+                                    ['==', sh, 3],
+                                    [storex, i64, pp, nv, 8, 16, lane],
+                                    [
+                                        'if',
+                                        ['==', sh, 2],
+                                        [storex, i32, pp, nv, 4, 16, [trunc, i32, lane]],
+                                        [storex, i8, pp, nv, 1, 16, [trunc, i8, lane]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[res, val, ['i64->val', ['or', p, 5]]]],
+                                [
+                                    'if',
+                                    ['==', sub, 104],
+                                    [
+                                        'let',
+                                        [[ns, i64, ['tc-load', 'nursery-start']], [ne, i64, ['tc-load', 'nursery-end']]],
+                                        [
+                                            'if',
+                                            ['or', ['!=', ['tc-load', 'arena-depth'], 0], ['u>=', ['-', p, ns], ['-', ne, ns]]],
+                                            ['call-void', "rt_w1d_vecx_wb_slots", res, n]
+                                        ]
+                                    ]
+                                ],
+                                [ret, res]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Part 3 of the family-polymorphic vector bundle: `vec-sub` and thin tail-calling `vec-take`, `vec-drop`, `vec-tail`.
+% local
+xa_air_rt_w1d_vecx_part_03() ->
+    [
+        [
+            routine,
+            "rt_b_vecx_sub",
+            [[v, val], [lo_v, val], [hi_v, val]],
+            '->',
+            [val],
+            [
+                'let-mv',
+                [[sub, i64], [sh, i64], [mx, i64]],
+                [call, "rt_w1d_vecx_fam", v],
+                [
+                    'let',
+                    [[wlo, i64, ['val->i64', lo_v]], [whi, i64, ['val->i64', hi_v]]],
+                    [
+                        'if',
+                        ['or', ['!=', ['and', wlo, 7], 0], ['!=', ['and', whi, 7], 0]],
+                        [progn, ['call-void', "rt_err_type"], [ret, [nil]]]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [lo, i64, [sar, wlo, 3]],
+                            [hi, i64, [sar, whi, 3]],
+                            [nv, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', v], 5]], 8]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['<', lo, 0], ['>', lo, hi], ['>', hi, nv]],
+                            [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                        ],
+                        [
+                            'let',
+                            [[n, i64, ['-', hi, lo]]],
+                            ['if', ['u>', n, mx], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                            ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
+                            [
+                                'let*',
+                                [
+                                    [totb, i64, ['and', ['+', ['+', 16, [shl, n, sh]], 7], -8]],
+                                    [p, i64, [call, "rt_alloc", totb]],
+                                    [pp, ptr, ['i64->ptr', p]],
+                                    [ov, i64, ['-', ['val->i64', v], 5]],
+                                    [nb, i64, [shl, n, sh]]
+                                ],
+                                [store, i64, pp, 0, ['or', [shl, totb, 8], sub]],
+                                [store, i64, pp, 8, n],
+                                ['if', ['and', ['!=', sub, 104], ['>', n, 0]], [store, i64, pp, ['-', totb, 8], 0]],
+                                [
+                                    'if',
+                                    ['>', nb, 0],
+                                    [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ['+', ov, 16], [shl, lo, sh]]], nb]
+                                ],
+                                [
+                                    'let',
+                                    [[res, val, ['i64->val', ['or', p, 5]]]],
+                                    [
+                                        'if',
+                                        ['and', ['==', sub, 104], ['>', n, 0]],
+                                        [
+                                            'let',
+                                            [[ns, i64, ['tc-load', 'nursery-start']], [ne, i64, ['tc-load', 'nursery-end']]],
+                                            [
+                                                'if',
+                                                ['or', ['!=', ['tc-load', 'arena-depth'], 0], ['u>=', ['-', p, ns], ['-', ne, ns]]],
+                                                ['call-void', "rt_w1d_vecx_wb_slots", res, n]
+                                            ]
+                                        ]
+                                    ],
+                                    [ret, res]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_vecx_take",
+            [[v, val], [k, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_b_vecx_sub", v, ['fix-word', 0], k]
+        ],
+        [
+            routine,
+            "rt_b_vecx_drop",
+            [[v, val], [k, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wv, i64, ['val->i64', v]]],
+                ['if', ['!=', ['and', wv, 7], 5], [tailcall, "rt_err_type_val"]],
+                [
+                    'let',
+                    [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', wv, 5]], 0], 248]]],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['==', sub, 104],
+                            ['==', sub, 136],
+                            ['==', sub, 56],
+                            ['==', sub, 88],
+                            ['==', sub, 184],
+                            ['==', sub, 248]
+                        ],
+                        [
+                            tailcall,
+                            "rt_b_vecx_sub",
+                            v,
+                            k,
+                            ['fix-word', [shl, [load, i64, ['i64->ptr', ['-', wv, 5]], 8], 3]]
+                        ],
+                        [tailcall, "rt_err_type_val"]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_vecx_tail",
+            [[v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wv, i64, ['val->i64', v]]],
+                ['if', ['!=', ['and', wv, 7], 5], [tailcall, "rt_err_type_val"]],
+                [
+                    'let',
+                    [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', wv, 5]], 0], 248]]],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['==', sub, 104],
+                            ['==', sub, 136],
+                            ['==', sub, 56],
+                            ['==', sub, 88],
+                            ['==', sub, 184],
+                            ['==', sub, 248]
+                        ],
+                        [
+                            tailcall,
+                            "rt_b_vecx_sub",
+                            v,
+                            ['fix-word', 8],
+                            ['fix-word', [shl, [load, i64, ['i64->ptr', ['-', wv, 5]], 8], 3]]
+                        ],
+                        [tailcall, "rt_err_type_val"]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Assembles the Wave-T21 Pillar C family-polymorphic vector routines merged via xa-air-rt-w1d-vec-make-routines.
+% local
+xa_air_rt_w1d_vecx_routines() ->
+    _Th1 = xa_air_rt_w1d_vecx_part_03(),
+    _Th2 = xa_append_fast(xa_air_rt_w1d_vecx_part_02(), _Th1),
+    xa_append_fast(xa_air_rt_w1d_vecx_part_01(), _Th2).
 
 %% Alien semantics helpers
 

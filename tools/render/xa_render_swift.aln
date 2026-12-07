@@ -931,6 +931,7 @@
       ((equal hn "__xar_t15_generic") (xar-t15-sw-render-generic-call args env stbl))
       ((equal hn "__xar_t18b_dyn_pack") (xar-t18b-sw-dyn-pack args env stbl))
       ((equal hn "__xar_t18b_dyn_call") (xar-t18b-sw-dyn-call args env stbl))
+      ((equal hn "__xar_t21_vecop") (xar-t21-render-swift args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-fmt-delim (cat (xar-sw-env-lookup hn env stbl) "(") ")" (xar-sw-render-expr-list args env stbl nil) "    " nil 96))
       ((equal hn "quote") (if (pairp args) (xar-sw-render-quote (car args)) "nil"))

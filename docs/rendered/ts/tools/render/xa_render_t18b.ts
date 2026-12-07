@@ -1547,6 +1547,14 @@ function xarT18bInferCallTy(hn: string, ts: unknown, idx: unknown, scope: string
     return xarT18bElemType(hn, head(tail(ts)), idx, scope);
   } else if ((al_equal(hn, "cdr") && pairp(ts))) {
     return head(ts);
+  } else if (((al_equal(hn, "vec-append") ||
+      al_equal(hn, "vec-push") ||
+      al_equal(hn, "vec-sub") ||
+      al_equal(hn, "vec-take") ||
+      al_equal(hn, "vec-drop") ||
+      al_equal(hn, "vec-tail")) &&
+    pairp(ts))) {
+    return head(ts);
   } else if ((al_equal(hn, "list") && pairp(ts) && (!(head(ts) === null)))) {
     return [sym("list"), head(ts)];
   } else if ((al_equal(hn, "vec") && pairp(ts) && (!(head(ts) === null)))) {

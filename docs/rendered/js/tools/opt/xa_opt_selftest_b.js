@@ -5786,6 +5786,7 @@ function xaoRunSelfTestIn(tmpDir) {
     xaoStTestT15(laws),
     xaoStTestT18(laws),
     xaoStTestT18b(laws),
+    xaoStTestT21(laws),
     xaoStFinishLeanChain(chain, certs)
   );
   const ms = xaoFormatMs((sysTimeNs() - t0));
