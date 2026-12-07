@@ -422,19 +422,19 @@
           ((f64= (f64-vec-ref x p) (f64-vec-ref x (fxmod p d))) (constant-rows? x d (fx+ p 1)))
           (t nil)))
 
-  ;; Normalizes before centering and rejects a shape whose scale is undefined.
+  ;; Normalizes before centering and rejects a shape whose scale is undefined. The exact row test runs on the normalized
+  ;; rows, so distinct rows that divide to identical values (ill-conditioned columns) are rejected as constant too.
   (def- procrustes-core ((reference f64-vec) (moving f64-vec) (n i64) (d i64))
     -> (r/Result (tuple f64-vec f64 f64-vec f64) str)
     (let ((sx (num/max-abs reference)) (sy (num/max-abs moving)))
-      (if (or (f64= sx 0.0) (f64= sy 0.0) (constant-rows? reference d d) (constant-rows? moving d d))
-        (r/Err "manifold: constant Procrustes input")
+      (if (or (f64= sx 0.0) (f64= sy 0.0)) (r/Err "manifold: constant Procrustes input")
         (let* ((rx (divided reference sx 0 (f64-vec-make (len reference) 0.0)))
                (ry (divided moving sy 0 (f64-vec-make (len moving) 0.0)))
                (mx (centroid rx n d 0 (f64-vec-make d 0.0))) (my (centroid ry n d 0 (f64-vec-make d 0.0)))
                (x (subtract-mean rx mx 0 (f64-vec-make (len rx) 0.0)))
                (y (subtract-mean ry my 0 (f64-vec-make (len ry) 0.0)))
                (xx (f64-vec-dot x x)) (yy (f64-vec-dot y y)))
-          (if (and (f64> xx 0.0) (f64> yy 0.0))
+          (if (and (f64> xx 0.0) (f64> yy 0.0) (not (constant-rows? rx d d)) (not (constant-rows? ry d d)))
             (procrustes-svd (make-procdata x y mx my sx sy xx yy) d)
             (r/Err "manifold: constant Procrustes input"))))))
 
