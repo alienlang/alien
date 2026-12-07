@@ -240,13 +240,8 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e);
-    let mod1 = xa_rstl_lower_cmod(
-        if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
-            mod1a
-        } else {
-            xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
-        }
-    );
+    let gen_refs = xa_xao_gen_std_refs(xa_cmod_xcmfuns(mod1a));
+    let mod1 = xa_rstl_lower_cmod(xa_xao_seed_gen_refs(gen_refs, mod1a));
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(xa_trm_keep_impls(mod1u), None);
     let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
@@ -257,11 +252,7 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f));
     let local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None);
-    let extalist1 = if (!(xa_sb_get("xa-std-proper-list-p", local_set)).is_none()) {
-        extalist
-    } else {
-        cons(cons("xa-std-proper-list-p", 1), extalist)
-    };
+    let extalist1 = xa_xao_gen_ref_externs(gen_refs, local_set, extalist);
     let alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
     let mv_ret_map = xa_xao_a64_mv_ret_map(xa_tgx_ext_items(ifitems), alias_metas, HashMap::new());
     let ext_sigs = xa_xao_a64_ext_sigs_loop(extalist1, local_set, mv_ret_map, HashMap::new());

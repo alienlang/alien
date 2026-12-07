@@ -265,12 +265,8 @@ xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xa
     Mod0 = xa_cmod_upd(Mod0b, ':objpfx', Objid),
     Mod0e = xa_xao_seed_externs(Extalist, Mod0),
     Mod1a = xa_xif_scan_unit(Mforms, Objid, xa_tgx_ext_items(Ifitems), Ifm, Privmap, Mod0e),
-    Mod1 = xa_rstl_lower_cmod(
-        case (not al_null(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(Mod1a)))) of
-            true -> Mod1a;
-            false -> xa_xao_seed_externs([al_cons("xa-std-proper-list-p", 1)], Mod1a)
-        end
-    ),
+    GenRefs = xa_xao_gen_std_refs(xa_cmod_xcmfuns(Mod1a)),
+    Mod1 = xa_rstl_lower_cmod(xa_xao_seed_gen_refs(GenRefs, Mod1a)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, nil)),
     Mod1s0 = xa_shake_mod(xa_trm_keep_impls(Mod1u), nil),
     Mod1s = case (xa_cmod_xcmfunord(Mod1s0) =:= xa_cmod_xcmfunord(Mod1u)) of
@@ -280,10 +276,7 @@ xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xa
     Mod1f = xa_infer_fixparams(Mod1s),
     Mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(Mod1f)),
     LocalSet = xa_build_name_set(xa_cmod_xcmfunord(Mod1ty), nil),
-    Extalist1 = case (not al_null(xa_sb_get("xa-std-proper-list-p", LocalSet))) of
-        true -> Extalist;
-        false -> al_cons(al_cons("xa-std-proper-list-p", 1), Extalist)
-    end,
+    Extalist1 = xa_xao_gen_ref_externs(GenRefs, LocalSet, Extalist),
     AliasMetas = xa_append_fast(Ifm, xa_ta_own_metas(Mforms, Ifm)),
     MvRetMap = xa_xao_a64_mv_ret_map(xa_tgx_ext_items(Ifitems), AliasMetas, #{}),
     ExtSigs = xa_xao_a64_ext_sigs_loop(Extalist1, LocalSet, MvRetMap, #{}),
