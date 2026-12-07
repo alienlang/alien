@@ -255,10 +255,14 @@ func xcbFlagsK(fl any) any {
 	}
 }
 
-// Value of b when it is a known public scalar constant below 2^16, else nil.
+// Value of b when it is a public scalar known to lie in [0, 2^16), else nil.
 func xcbSmallK(b any) any {
-	if (alTruthy(xctKnownP(b)) && (!alTruthy(xctS(b))) && (xctRs(b) == nil)) {
-		return xctKo(b)
+	if ((alTruthy(xctKnownP(b)) || alTruthy(xctHz(b))) && (!alTruthy(xctS(b))) && (xctRs(b) == nil)) {
+		if alTruthy(xctKnownP(b)) {
+			return xctKo(b)
+		} else {
+			return 65535
+		}
 	} else {
 		return nil
 	}
@@ -851,20 +855,17 @@ func xcbStepShiftCl(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any
 func xcbStepCmp(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	op := nth(0, ins)
 	ri := ((op == 10) || (op == 13))
+	cmpP := ((op == 10) || (op == 22))
 	a := xcbReg(st, nth(1, ins))
 	b := func() any { if alTruthy(ri) { return xctConst(nth(2, ins)) }; return xcbReg(st, nth(2, ins)) }()
-	va := xcbVn(st, nth(1, ins))
+	va0 := xcbVn(st, nth(1, ins))
 	vb := func() any { if alTruthy(ri) { return nil }; return xcbVn(st, nth(2, ins)) }()
-	same := (((!alTruthy(ri)) && (nth(1, ins) == nth(2, ins))) || ((!(va == nil)) && alEqual(va, vb)))
+	same := (((!alTruthy(ri)) && (nth(1, ins) == nth(2, ins))) || ((!(va0 == nil)) && alEqual(va0, vb)))
 	s := alOr(xctS(a), func() any { return xctS(b) })
-	if ((op == 10) || (op == 22)) {
-		return c, xcbSetFlagsXk(
-			st,
-			s,
-			xcbCmpSrc(a, b, same),
-			func() any { if (va == nil) { return nil }; return alCons(va, xctNn(b)) }(),
-			xcbSmallK(b),
-		), 0, nil
+	va := func() any { if (alTruthy(cmpP) && (va0 == nil)) { return xcbFresh(idx) }; return va0 }()
+	st1 := func() any { if (alTruthy(cmpP) && (va0 == nil)) { return xcbSetVn(st, nth(1, ins), a, va) }; return st }()
+	if alTruthy(cmpP) {
+		return c, xcbSetFlagsXk(st1, s, xcbCmpSrc(a, b, same), alCons(va, xctNn(b)), xcbSmallK(b)), 0, nil
 	} else {
 		return c, xcbSetFlags(
 			st,
@@ -1053,7 +1054,15 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 		return alValues(c, xcbSetFlags(
 			xcbSet(st, nth(1, ins), res),
 			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(a) }),
-			func() any { if alTruthy(noOvf) { return []any{"no-ovf"} }; return nil }(),
+			func() any {
+				if alTruthy(noOvf) {
+					return []any{"no-ovf"}
+				} else if (!alTruthy(xctS(a))) {
+					return []any{"pub-o"}
+				} else {
+					return nil
+				}
+			}(),
 		), 0, nil)
 	} else if (op == 69) {
 		a := xcbReg(st, nth(2, ins))
@@ -1770,8 +1779,12 @@ func xcbStepJcc(c XaiCfgMap, st any, ins any, idx int64) any {
 			)
 		},
 	)
+	cc := xcbCc(nth(1, ins))
+	pubO := (pairp(alAt(fl, 1)) &&
+		alEqual(alHead(alAt(fl, 1)), "pub-o") &&
+		(alEqual(cc, "o") || alEqual(cc, "no")))
 	c1 := func() any {
-		if ((dec < 0) && alTruthy(alAt(fl, 0)) && (!alTruthy(sel))) {
+		if ((dec < 0) && alTruthy(alAt(fl, 0)) && (!alTruthy(pubO)) && (!alTruthy(sel))) {
 			return xctViol(
 				c,
 				alCat(xcbWhere(c, idx), ": jcc ", alStr(nth(1, ins)), " on secret RFLAGS (secret branch)"),
@@ -1780,7 +1793,7 @@ func xcbStepJcc(c XaiCfgMap, st any, ins any, idx int64) any {
 			return c
 		}
 	}()
-	return xcbJccOut(c, c1, xcbEdgeStates(st, xcbCc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+	return xcbJccOut(c, c1, xcbEdgeStates(st, cc, fl), ins, idx, dec, tgt, local)
 }
 
 // (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
