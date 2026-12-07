@@ -1026,7 +1026,8 @@
       (if (supported? d) (r/Ok (lunar-ecliptic d))
         (r/Err "astro: lunar ephemeris limited to years 1800 through 2050"))))
 
-  ;; Meeus equation of time: apparent solar time minus mean solar time, in minutes.
+  ;; Meeus (28.3) equation of time, apparent minus mean solar time, in minutes: the (28.2) mean longitude
+  ;; uses the published 1/49931, -1/15300 and -1/2000000 terms, and the constant is 0.0057183 degrees.
   (def (astro-equation-of-time a) ((tt a)) -> (r/Result f64 str)
     (match (astro-sun-pos tt)
       ((r/Err why) (r/Err why))
@@ -1036,9 +1037,10 @@
           ((r/Err why) (r/Err why))
           ((r/Ok eps)
            (let* ((tau (f64/ (ephem-days tt) 365250.0))
-                  (ml (rad (horner tau -0.00000002 -0.000065 0.0020 0.03032028 360007.6982779 280.4664567)))
+                  (ml (rad (horner tau -5.0e-7 -6.535947712418301e-5 2.0027638140634075e-5 0.03032028
+                             360007.6982779 280.4664567)))
                   (eqeq (f64* (f64-vec-ref n 0) (m/cos (f64+ eps (f64-vec-ref n 1)))))
-                  (ang (signed (f64- (f64+ ml eqeq) (f64+ (f64-vec-ref sun 3) 0.0001001772294461402)))))
+                  (ang (signed (f64- (f64+ ml eqeq) (f64+ (f64-vec-ref sun 3) 9.980316261679174e-5)))))
              (r/Ok (f64* ang 229.1831180523293))))))))))
 
   ;; JPL SSD Table 1, elements and rates for 1800 through 2050.

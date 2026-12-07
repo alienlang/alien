@@ -5,8 +5,8 @@
 ;;; Compiles the strict-typed test with build/alien and runs its entry points:
 ;;; - `--call main`: NIST KATs, pinned vectors, tamper and length checks, pinned quick-sweep aggregate and MB/s.
 ;;; - `--call digests` / `--call digests-quick`: one `n sha256(seal256) sha256(seal128)` line per swept length.
-;;; Runs: x86-64 -O2 with automatic dispatch (VAES + VPCLMULQDQ when present), ALIEN_NO_HW_AEAD=2 (4-block AES-NI) and
-;;; ALIEN_NO_HW_AEAD=1, -O1, GC64K, and AArch64 under
+;;; Runs: x86-64 -O2 with automatic dispatch (512-bit / 256-bit VAES + VPCLMULQDQ when present), ALIEN_NO_HW_AEAD=3
+;;; (8-block ymm VAES), ALIEN_NO_HW_AEAD=2 (4-block AES-NI) and ALIEN_NO_HW_AEAD=1, -O1, GC64K, and AArch64 under
 ;;; `qemu-aarch64 -cpu max` (both dispatch settings, with QEMU op-log evidence that AESE/PMULL ran only when enabled).
 ;;; Every digest set must equal the live OpenSSL libcrypto oracle (python3 ctypes). Missing tools report [SKIP].
 
@@ -112,14 +112,14 @@
 (def- run ((argv StrList) (sw bool)) -> any !exec
   (if sw (sh/exec-env (list (cons "ALIEN_NO_HW_AEAD" "1")) argv "") (sh/exec-cmd argv "")))
 
-;; Run `argv` with ALIEN_NO_HW_AEAD=2 (x86-64: the 4-block AES-NI + PCLMULQDQ loop instead of VAES) and return the
-;; exec result.
-(def- run-narrow ((argv StrList)) -> any !exec
-  (sh/exec-env (list (cons "ALIEN_NO_HW_AEAD" "2")) argv ""))
+;; Run `argv` with ALIEN_NO_HW_AEAD=`mode` (x86-64: "2" = the 4-block AES-NI + PCLMULQDQ loop instead of VAES,
+;; "3" = the 8-block ymm VAES loop instead of the 16-block zmm loop) and return the exec result.
+(def- run-narrow ((argv StrList) (mode str)) -> any !exec
+  (sh/exec-env (list (cons "ALIEN_NO_HW_AEAD" mode)) argv ""))
 
-;; Narrow-HW digest sweep: every line of the 4-block AES-NI run must be in the oracle set `want-m`.
-(def- narrow-digest-run ((name str) (bin str) (want-m (map str bool)) (sc Score)) -> Score (!io !exec)
-  (let* ((r (run-narrow (list bin "--call" "digests")))
+;; Narrow-HW digest sweep: every line of the ALIEN_NO_HW_AEAD=`mode` run must be in the oracle set `want-m`.
+(def- narrow-digest-run ((name str) (mode str) (bin str) (want-m (map str bool)) (sc Score)) -> Score (!io !exec)
+  (let* ((r (run-narrow (list bin "--call" "digests") mode))
          (got (keep-digests (s/split-lines (at r 1)) nil))
          (expect (len (sweep-loop nil 16384 nil))))
     (chk (cat name ": " (str expect) " swept lengths in 0..16384 match the OpenSSL oracle")
@@ -189,7 +189,8 @@
         (->> sc2
           (digest-run "x86-64 -O2 auto digests" nil o2 nil nil nil want-m)
           (digest-run "x86-64 -O2 ALIEN_NO_HW_AEAD=1 digests" nil o2 nil t nil want-m)
-          (narrow-digest-run "x86-64 -O2 ALIEN_NO_HW_AEAD=2 (4-block AES-NI) digests" o2 want-m)
+          (narrow-digest-run "x86-64 -O2 ALIEN_NO_HW_AEAD=2 (4-block AES-NI) digests" "2" o2 want-m)
+          (narrow-digest-run "x86-64 -O2 ALIEN_NO_HW_AEAD=3 (8-block ymm VAES) digests" "3" o2 want-m)
           (digest-run "x86-64 -O1 GC64K digests" nil o1 (list "--gc-size" "65536") nil nil want-m))))))
 
 ;; QEMU op-log evidence: the automatic run calls the AESE, AESMC and PMULL helpers; the forced portable run calls none.
