@@ -116,6 +116,29 @@
 (def- grid9 () -> f64-vec
   (f64-vec-from-list (list 0.0 0.0 1.0 0.0 2.0 0.0 0.0 1.0 1.0 1.0 2.0 1.0 0.0 2.0 1.0 2.0 2.0 2.0)))
 
+;; Verify collinear hull ordering and distinct-point preservation (no triangles, exact sorted vertex list).
+(def- collinear-certified? ((c f64-vec) (want (list i64))) -> bool
+  (match (gt/delaunay-triangulate c)
+    ((r/Err _) nil)
+    ((r/Ok d)
+     (let ((t (gt/delaunay-triangles d)) (hu (gt/delaunay-hull d)))
+       (and (fx= (len t) 0) (equal (i32-vec-to-list hu) want))))))
+
+;; Convert an i32-vec to a list of i64s for exact hull-order comparison.
+(def- i32-vec-to-list ((v i32-vec)) -> (list i64)
+  (i32-vtl v (fx- (len v) 1) nil))
+
+;; Cons v[0..i] onto acc.
+(def- i32-vtl ((v i32-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (i32-vtl v (fx- i 1) (cons (at v i) acc))))
+
+;; Extreme-range and mixed-scale collinear inputs that previously dropped points via overflow or absorption in x - x0.
+(def- collinear-extreme? () -> bool
+  (and (collinear-certified? (f64-vec-from-list (list -1.0e308 0.0 1.0e308 0.0 1.5e308 0.0 1.0e-300 0.0)) (list 0 3 1 2))
+       (collinear-certified? (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0e-30 0.0)) (list 1 2 0))
+       (collinear-certified? (f64-vec-from-list (list 0.0 1.0 0.0 0.0 0.0 1.0e-30)) (list 1 2 0))
+       (collinear-certified? (f64-vec-from-list (list -1.0e308 -1.0e308 1.0e308 1.0e308 1.5e308 1.5e308 1.0e-300 1.0e-300 1.0e308 1.0e308)) (list 0 3 1 2))))
+
 ;; Name of a failed check prepended to the failure list.
 (def- chk ((name str) (ok bool) (fails (list str))) -> (list str)
   (if ok fails (cons name fails)))
@@ -128,5 +151,6 @@
                  (chk "huge6" (certified? (huge6)))
                  (chk "huge7" (certified? (huge7)))
                  (chk "tiny16" (certified? (tiny16)))
-                 (chk "grid9" (certified? (grid9))))))
+                 (chk "grid9" (certified? (grid9)))
+                 (chk "collinear-extreme" (collinear-extreme?)))))
     (if (null fails) "GEO_R93_OK ALL_TESTS_PASSED" (cat "GEO_R93_FAIL " (str (reverse fails))))))
