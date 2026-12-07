@@ -41,6 +41,21 @@
          (let ((dt (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
            (run-pq-reps nw cfg fp tn q (fx- reps 1) (cons dt ts) pr)))))))
 
+;; Serialize tagged cells and exact float bits outside the timed query for full-result parity.
+(def- pq-row-bits ((row (pvec s/DwVal)) (i i64) (rev (list str))) -> (list str)
+  (if (fx>= i (pvec-len row)) (reverse rev)
+    (let ((key (match (pvec-ref row i)
+                 ((s/DwValF64 f) (cat "f64:" (str (f64->bits f))))
+                 ((s/DwValF32 f) (cat "f32:" (str (f64->bits f))))
+                 (v (str v)))))
+      (pq-row-bits row (fx+ i 1) (cons key rev)))))
+
+;; Cover every result row; PQ4's existing human-readable checksum only displays the first group.
+(def- pq-result-bits ((rows (list (pvec s/DwVal))) (rev (list (list str)))) -> str
+  (if (null rows) (str (reverse rev))
+    (pq-result-bits (cdr rows) (cons (pq-row-bits (car rows) 0 nil) rev))))
+
+;; Report median query latency, I/O statistics, and both result checksums.
 (def- bench-pq ((name str) (fp str) (q str)) -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((cfg (s/dw-default-config))
          (_w (match (pqs/dw-parquet-query-file-stats 8 cfg fp "lineitem" q)
@@ -57,7 +72,7 @@
                "|cols=" (pqs/dwparquetscanstats-read-cols st) "/" (pqs/dwparquetscanstats-total-cols st)
                "|bytes=" (pqs/dwparquetscanstats-bytes-read st)
                "|footer_only=" (pqs/dwparquetscanstats-footer-only st)
-               "|chk=" chk)
+               "|chk=" chk "|result_bits=" (pq-result-bits rs nil))
         0))))
 
 (def- after-dd ((xs (list str))) -> (list str)
