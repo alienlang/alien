@@ -1065,6 +1065,8 @@ def xcb_simd_float_p(op: int) -> bool:
             201,
             202,
             203,
+            208,
+            209,
             184,
             185
         ]

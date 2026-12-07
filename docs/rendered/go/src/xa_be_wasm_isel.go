@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 223 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2825,7 +2825,19 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 			}(),
 		),
 		"h.arena.exit"(xaBeWasmEmitArenaExit(ins, bi, ii, fx, mc, acc)),
-		("v.add"("v.sub", "v.mul", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xaBeWasmEmitVbin(ins, op, fx, mc, acc)),
+		"v.add"(
+			"v.sub",
+			"v.mul",
+			"v.div",
+			"v.min",
+			"v.max",
+			"v.and",
+			"v.or",
+			"v.xor",
+			"v.cmpeq",
+			"v.cmpgt",
+		)(xaBeWasmEmitVbin(ins, op, fx, mc, acc)),
+		"v.sqrt"(xaBeWasmEmitVsqrt(ins, fx, mc, acc)),
 		"v.fma"(xaBeWasmEmitVfma(ins, fx, mc, acc)),
 		"v.broadcast"(xaBeWasmEmitVbcast(ins, fx, mc, acc)),
 		"v.extract"(xaBeWasmEmitVextract(ins, fx, mc, acc)),
@@ -4397,6 +4409,7 @@ func xaBeWasmVbinCode(op any, ety any) any {
 		"v.add"(nth(k, []any{110, 142, 174, 206, 228, 240})),
 		"v.sub"(nth(k, []any{113, 145, 177, 209, 229, 241})),
 		"v.mul"(nth(k, []any{nil, 149, 181, 213, 230, 242})),
+		"v.div"(nth(k, []any{nil, nil, nil, nil, nil, 243})),
 		"v.cmpeq"(nth(k, []any{35, 45, 55, 214, 65, 71})),
 		"v.cmpgt"(nth(k, []any{39, 49, 59, 217, 68, 74})),
 		"v.min"(nth(k, []any{118, 150, 182, nil, nil, nil})),
@@ -4450,7 +4463,7 @@ func xaBeWasmEmitVI8mul(a any, b any, fx any, mc any, acc any) any {
 	), alTail(r1))
 }
 
-// Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+// Lower a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) into its v128 destination, keeping
 // the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
 func xaBeWasmEmitVbin(ins any, op any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
@@ -4474,6 +4487,13 @@ func xaBeWasmEmitVbin(ins any, op any, fx any, mc any, acc any) any {
 		}
 	}()
 	return alCons(xaBeWasmSet(d0, 123, fx, alHead(r)), alTail(r))
+}
+
+// Lower `v.sqrt` of a `(vec f64 2)` as `f64x2.sqrt` (sub-opcode 239), lane-wise IEEE-754 exactly like `l.fsqrt`.
+func xaBeWasmEmitVsqrt(ins any, fx any, mc any, acc any) any {
+	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
+	r := xaBeWasmOp(alHead(xaAirInstArgs(ins)), 123, nil, fx, mc, acc)
+	return alCons(xaBeWasmSet(d0, 123, fx, xaObjWasmSimd(239, alHead(r))), alTail(r))
 }
 
 // Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
@@ -4833,7 +4853,9 @@ func xaBeWasmSimdOpP(op any) any {
 		alEqual(op, "v.extract") ||
 		alEqual(op, "v.movemask") ||
 		alEqual(op, "v.widen") ||
-		alEqual(op, "v.reduce"))
+		alEqual(op, "v.reduce") ||
+		alEqual(op, "v.div") ||
+		alEqual(op, "v.sqrt"))
 }
 
 // Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 223 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2598,7 +2598,8 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
             )(xa_be_wasm_across(bi, ii, fx))
         ),
         "h.arena.exit"(xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc)),
-        ("v.add"("v.sub", "v.mul", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xa_be_wasm_emit_vbin(ins, op, fx, mc, acc)),
+        ("v.add"("v.sub", "v.mul", "v.div", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xa_be_wasm_emit_vbin(ins, op, fx, mc, acc)),
+        "v.sqrt"(xa_be_wasm_emit_vsqrt(ins, fx, mc, acc)),
         "v.fma"(xa_be_wasm_emit_vfma(ins, fx, mc, acc)),
         "v.broadcast"(xa_be_wasm_emit_vbcast(ins, fx, mc, acc)),
         "v.extract"(xa_be_wasm_emit_vextract(ins, fx, mc, acc)),
@@ -3885,6 +3886,7 @@ def xa_be_wasm_vbin_code(op, ety):
         "v.add"(nth(k, [110, 142, 174, 206, 228, 240])),
         "v.sub"(nth(k, [113, 145, 177, 209, 229, 241])),
         "v.mul"(nth(k, [None, 149, 181, 213, 230, 242])),
+        "v.div"(nth(k, [None, None, None, None, None, 243])),
         "v.cmpeq"(nth(k, [35, 45, 55, 214, 65, 71])),
         "v.cmpgt"(nth(k, [39, 49, 59, 217, 68, 74])),
         "v.min"(nth(k, [118, 150, 182, None, None, None])),
@@ -3934,7 +3936,7 @@ def xa_be_wasm_emit_v_i8mul(a, b, fx, mc, acc):
         tail(r1)
     )
 
-# Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+# Lower a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) into its v128 destination, keeping
 # the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
 def xa_be_wasm_emit_vbin(ins, op, fx, mc, acc):
     args = xa_air_inst_args(ins)
@@ -3946,6 +3948,12 @@ def xa_be_wasm_emit_vbin(ins, op, fx, mc, acc):
     mm = (al_equal(op, "v.min") or al_equal(op, "v.max"))
     r = (xa_be_wasm_vpush2(a, b, code, fx, mc, acc) if (not (code is None)) else (xa_be_wasm_vpush2(b, a, xa_be_wasm_vfmm_code(al_equal(op, "v.min"), ety), fx, mc, acc) if (al_truthy(mm) and al_truthy(xa_be_wasm_vfl_p(ety))) else (xa_be_wasm_emit_v_i64mm(al_equal(op, "v.min"), a, b, fx, mc, acc) if (al_truthy(mm) and al_equal(ety, "i64")) else (xa_be_wasm_emit_v_i8mul(a, b, fx, mc, acc) if (al_equal(op, "v.mul") and al_equal(ety, "i8")) else raise_err(("unsupported on wasm32: " + (op + (" on " + ety))))))))
     return cons(xa_be_wasm_set(d0, 123, fx, head(r)), tail(r))
+
+# Lower `v.sqrt` of a `(vec f64 2)` as `f64x2.sqrt` (sub-opcode 239), lane-wise IEEE-754 exactly like `l.fsqrt`.
+def xa_be_wasm_emit_vsqrt(ins, fx, mc, acc):
+    d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)))
+    r = xa_be_wasm_op(head(xa_air_inst_args(ins)), 123, None, fx, mc, acc)
+    return cons(xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(239, head(r))), tail(r))
 
 # Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
 def xa_be_wasm_vlane_f64(op, ety, k, fx, mc, acc):
@@ -4281,7 +4289,13 @@ def xa_be_wasm_simd_op_p(op):
                                                     al_equal(op, "v.broadcast") or
                                                     (
                                                         al_equal(op, "v.extract") or
-                                                        (al_equal(op, "v.movemask") or (al_equal(op, "v.widen") or al_equal(op, "v.reduce")))
+                                                        (
+                                                            al_equal(op, "v.movemask") or
+                                                            (
+                                                                al_equal(op, "v.widen") or
+                                                                (al_equal(op, "v.reduce") or (al_equal(op, "v.div") or al_equal(op, "v.sqrt")))
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )

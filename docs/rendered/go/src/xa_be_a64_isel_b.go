@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 90 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1815,8 +1815,8 @@ func xaBeA64VWideOpsP(ops any, valtbl any) any {
 	}
 }
 
-// NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil where
-// NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
+// NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.div`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil
+// where NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
 func xaBeA64VNeonMn(opstr any, ety any) any {
 	fl := (alEqual(ety, "f64") || alEqual(ety, "f32"))
 	if alEqual(opstr, "v.add") {
@@ -1838,6 +1838,12 @@ func xaBeA64VNeonMn(opstr any, ety any) any {
 			return nil
 		} else {
 			return alSym("v-mul")
+		}
+	} else if alEqual(opstr, "v.div") {
+		if alTruthy(fl) {
+			return alSym("v-fdiv")
+		} else {
+			return nil
 		}
 	} else if alEqual(opstr, "v.min") {
 		if (alTruthy(fl) || alEqual(ety, "i64")) {
@@ -1957,6 +1963,14 @@ func xaBeA64EmitVNeonBin(mn any, arr any, d0Xloc any, opA any, opB any, locMap a
 	pb := xaBeA64VSrc(opB, 31, locMap, vmap, fr, dataMap, alTail(pa))
 	rd := xaBeA64VDstReg(d0Xloc, 30)
 	return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64Emit([]any{mn, arr, rd, alHead(pa), alHead(pb)}, alTail(pb)))
+}
+
+// Lower `v.sqrt` as one NEON FSQRT vD = sqrt(vA) (the result register is write-only, so any aliasing is exact); a
+// spilled operand stages in v30.
+func xaBeA64EmitVNeonUn(mn any, arr any, d0Xloc any, opA any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	pa := xaBeA64VSrc(opA, 30, locMap, vmap, fr, dataMap, st)
+	rd := xaBeA64VDstReg(d0Xloc, 30)
+	return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64Emit([]any{mn, arr, rd, alHead(pa)}, alTail(pa)))
 }
 
 // Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
@@ -3071,7 +3085,8 @@ func xaBeA64LowerInstOp(ins any, ipos any, airFn any, ctx any, st any, opstr any
 			alEqual(opstr, "v.cmpgt") ||
 			alEqual(opstr, "v.or") ||
 			alEqual(opstr, "v.and") ||
-			alEqual(opstr, "v.xor")) {
+			alEqual(opstr, "v.xor") ||
+			alEqual(opstr, "v.div")) {
 			opA := nth(0, args)
 			opB := nth(1, args)
 			vty := xaAirVOpType(opA, valtbl)
@@ -3105,6 +3120,18 @@ func xaBeA64LowerInstOp(ins any, ipos any, airFn any, ctx any, st any, opstr any
 			} else {
 				return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, nil, locMap, vmap, fr, dataMap, st)
 			}
+		} else if alEqual(opstr, "v.sqrt") {
+			return xaBeA64EmitVNeonUn(
+				alSym("v-fsqrt"),
+				xaBeA64VArrOf(d0Ty),
+				d0Xloc,
+				alHead(args),
+				locMap,
+				vmap,
+				fr,
+				dataMap,
+				st,
+			)
 		} else if alEqual(opstr, "v.fma") {
 			opA := nth(0, args)
 			opB := nth(1, args)

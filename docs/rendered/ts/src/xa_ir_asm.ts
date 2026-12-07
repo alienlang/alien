@@ -430,6 +430,8 @@ export function xaOpIdS(op: string): bigint {
     return 198n;
   } else if (al_equal(op, "sqrtsd-xx")) {
     return 90n;
+  } else if (al_equal(op, "sqrtpd-xx")) {
+    return 209n;
   } else if (al_equal(op, "setcc")) {
     return 140n;
   } else if (al_equal(op, "sha256rnds2-xx")) {
@@ -563,6 +565,8 @@ export function xaOpId(op: unknown): bigint {
           return 65n;
         } else if (al_equal(op, "divsd-xx")) {
           return 89n;
+        } else if (al_equal(op, "divpd-xx")) {
+          return 208n;
         } else {
           return xaOpIdBad(op);
         }
@@ -2651,6 +2655,8 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 204n:
     case 205n:
     case 206n:
+    case 208n:
+    case 209n:
     {
       return null;
     }
@@ -4061,6 +4067,8 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 204n:
     case 205n:
     case 206n:
+    case 208n:
+    case 209n:
     {
       return null;
     }
@@ -5879,6 +5887,14 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 206n:
     {
       return xaGasXx("  punpckldq ", nth(1n, ins), nth(2n, ins));
+    }
+    case 208n:
+    {
+      return xaGasXx("  divpd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 209n:
+    {
+      return xaGasXx("  sqrtpd ", nth(1n, ins), nth(2n, ins));
     }
     case 186n:
     {

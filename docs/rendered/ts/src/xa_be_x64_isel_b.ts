@@ -2373,8 +2373,11 @@ export function xaBeX64EmitVFast(opstr: unknown, args: unknown, d0Xloc: unknown,
     al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.or") ||
     al_equal(opstr, "v.and") ||
-    al_equal(opstr, "v.xor"))) {
+    al_equal(opstr, "v.xor") ||
+    al_equal(opstr, "v.div"))) {
     return xaBeX64VFastBinop(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, st);
+  } else if (al_equal(opstr, "v.sqrt")) {
+    return xaBeX64VFastSqrt(head(rem), d0Xloc, d0Ty, locMap, vmap, fr, st);
   } else if (al_equal(opstr, "v.fma")) {
     return xaBeX64VFastFma(args, d0Xloc, d0Ty, locMap, vmap, fr, st);
   } else if (al_equal(opstr, "v.broadcast")) {
@@ -4214,8 +4217,11 @@ export function xaBeX64LowerInstOpV(ins: unknown, ipos: unknown, airFn: unknown,
     al_equal(opstr, "v.min") ||
     al_equal(opstr, "v.max") ||
     al_equal(opstr, "v.cmpeq") ||
-    al_equal(opstr, "v.cmpgt"))) {
+    al_equal(opstr, "v.cmpgt") ||
+    al_equal(opstr, "v.div"))) {
     return xaBeX64EmitVBinop(opstr, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
+  } else if (al_equal(opstr, "v.sqrt")) {
+    return xaBeX64EmitVSqrtMem(d0Xloc, head(args), locMap, vmap, fr, dataMap, st);
   } else if (al_equal(opstr, "v.fma")) {
     return xaBeX64EmitVFma(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
   } else if (al_equal(opstr, "v.movemask")) {

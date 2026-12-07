@@ -444,7 +444,9 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
     203n,
     204n,
     205n,
-    206n
+    206n,
+    208n,
+    209n
   ], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_22);
   const __th_24 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_23);
   const __th_25 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_24);

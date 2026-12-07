@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 53 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 54 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1285,6 +1285,20 @@ def xaire_simd_map2(op: str, ety: str, xs: XaaeAnyList, ys: XaaeAnyList, acc: Xa
         r = (xaire_simd_lane_add(ety, a, b) if al_equal(op, "v.add") else (xaire_simd_lane_sub(ety, a, b) if al_equal(op, "v.sub") else (xaire_simd_lane_mul(ety, a, b) if al_equal(op, "v.mul") else (xaire_simd_lane_minmax(ety, a, b, True) if al_equal(op, "v.min") else (xaire_simd_lane_minmax(ety, a, b, None) if al_equal(op, "v.max") else (xaire_simd_lane_cmpgt(ety, a, b) if al_equal(op, "v.cmpgt") else xaire_simd_lane_cmpeq(ety, a, b)))))))
         return xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
 
+# Lane-wise `v.div` (xs[i] / ys[i]) or `v.sqrt` (sqrt of xs[i]) over f64 bit-pattern lanes, with the host IEEE-754
+# `f64/` and `f64sqrt` that scalar `l.fdiv` / `l.fsqrt` use (so every lane is bit-identical to the scalar op).
+def xaire_simd_fdiv_sqrt_loop(op: str, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList:
+    if ((xs is None) or (ys is None)):
+        return reverse(acc)
+    else:
+        a = xaire_simd_lane_to_f64("f64", head(xs))
+        r = (
+            al_div(float(a), float(xaire_simd_lane_to_f64("f64", head(ys))))
+            if al_equal(op, "v.div")
+            else f64sqrt(a)
+        )
+        return xaire_simd_fdiv_sqrt_loop(op, tail(xs), tail(ys), cons(xaire_simd_f64_to_lane("f64", r), acc))
+
 # Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
 def xaire_simd_bit_loop(op, ety, xs, ys, acc):
     if ((xs is None) or (ys is None)):
@@ -2074,11 +2088,32 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
             )((nth(1, head(args)) if al_truthy(has_ty) else None))
     )((pairp(args) and al_eq(head(head(args)), sym("imm-type")))) if al_equal(__xar_k, "v.movemask") else xaire_eval_simd_lanes(inst, st))))))))(op))
 
-# Executes the lane-wise SIMD ops `v.reduce`, `v.widen`, `v.extract` and the no-op
-# `v.zeroupper`, trapping on any other SIMD op.
+# Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
+# no-op `v.zeroupper`, trapping on any other SIMD op.
 # local
 def xaire_eval_simd_lanes(inst: XaaeAnyList, st: XaaeState):
     return xaire_with_simd_ctx((lambda __xar_k: ((
+        lambda n:
+            (
+                xaire_trap("arity", (op + (" expects 2 vectors" if al_num_eq(n, 2) else " expects 1 vector")))
+                if (not al_num_eq(xaire_list_len(args), n))
+                else xaire_ok_star_(
+                    (vals(xaire_eval_ops(args, env, mdata, vt)))(),
+                    (
+                        lambda v0, v1:
+                            (
+                                xaire_trap("type", (op + " expects matching f64 xaire-vec operands"))
+                                if ((not al_truthy(xaire_tag_head_p(v0, sym("xaire-vec")))) or
+                                    (not al_truthy(xaire_tag_head_p(v1, sym("xaire-vec")))) or
+                                    (not al_equal(nth(1, v0), "f64")) or
+                                    (not al_equal(nth(1, v1), "f64")) or
+                                    (not al_num_eq(xaire_list_len(nth(2, v0)), xaire_list_len(nth(2, v1)))))
+                                else xaire_finish1(st, dsts, xaire_mk_vec("f64", xaire_simd_fdiv_sqrt_loop(op, nth(2, v0), nth(2, v1), None)), facts)
+                            )
+                    )(nth(0, vals), nth(al_wrap((n - 1)), vals))
+                )
+            )
+    )((2 if al_equal(op, "v.div") else 1)) if al_equal(__xar_k, "v.div") or al_equal(__xar_k, "v.sqrt") else ((
         lambda has_rop:
             (
                 lambda rop:
@@ -2211,5 +2246,5 @@ def xaire_eval_simd_lanes(inst: XaaeAnyList, st: XaaeState):
                             )((nth(1, rem) if (pairp(rem) and pairp(tail(rem))) else None))
                     )(tail(mr))
             )(head(mr))
-    )(xaire_extract_mty_and_rest(args, d0ty)) if al_equal(__xar_k, "v.extract") else ((True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), env)) if al_equal(__xar_k, "v.zeroupper") else xaire_trap("user", ("unknown simd op " + op)))))))(op))
+    )(xaire_extract_mty_and_rest(args, d0ty)) if al_equal(__xar_k, "v.extract") else ((True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), env)) if al_equal(__xar_k, "v.zeroupper") else xaire_trap("user", ("unknown simd op " + op))))))))(op))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 53 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 54 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1717,6 +1717,18 @@ pub fn xaire_simd_map2(op: String, ety: String, xs: XaaeAnyList, ys: XaaeAnyList
     }
 }
 
+/// Lane-wise `v.div` (xs[i] / ys[i]) or `v.sqrt` (sqrt of xs[i]) over f64 bit-pattern lanes, with the host IEEE-754
+/// `f64/` and `f64sqrt` that scalar `l.fdiv` / `l.fsqrt` use (so every lane is bit-identical to the scalar op).
+pub fn xaire_simd_fdiv_sqrt_loop(op: String, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList {
+    if (xs.is_none() || ys.is_none()) {
+        reverse(acc)
+    } else {
+        let a = xaire_simd_lane_to_f64("f64", head(xs));
+        let r = (if (op == "v.div") { (a / xaire_simd_lane_to_f64("f64", head(ys))) } else { f64sqrt(a) });
+        xaire_simd_fdiv_sqrt_loop(op, tail(xs), tail(ys), cons(xaire_simd_f64_to_lane("f64", r), acc))
+    }
+}
+
 /// Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
 pub fn xaire_simd_bit_loop(op: Val, ety: Val, xs: Val, ys: Val, acc: Val) -> Val {
     if (xs.is_none() || ys.is_none()) {
@@ -2539,12 +2551,35 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
     })
 }
 
-/// Executes the lane-wise SIMD ops `v.reduce`, `v.widen`, `v.extract` and the no-op
-/// `v.zeroupper`, trapping on any other SIMD op.
+/// Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
+/// no-op `v.zeroupper`, trapping on any other SIMD op.
 // local
 fn xaire_eval_simd_lanes(inst: XaaeAnyList, st: XaaeState) -> Val {
     xaire_with_simd_ctx({
         match op {
+            "v.div" | "v.sqrt" => {
+                let n = (if (op == "v.div") { 2 } else { 1 });
+                if (!(xaire_list_len(args) == n)) {
+                    xaire_trap("arity", concat(op, (if (n == 2) { " expects 2 vectors" } else { " expects 1 vector" })))
+                } else {
+                    xaire_ok_star_(
+                        (vals(xaire_eval_ops(args, env, mdata, vt)))(),
+                        {
+                            let v0 = nth(0, vals);
+                            let v1 = nth(al_wrap((n - 1)), vals);
+                            if ((!(al_truthy(&(xaire_tag_head_p(v0, sym("xaire-vec")))))) ||
+                                (!(al_truthy(&(xaire_tag_head_p(v1, sym("xaire-vec")))))) ||
+                                (!(nth(1, v0) == "f64")) ||
+                                (!(nth(1, v1) == "f64")) ||
+                                (!(xaire_list_len(nth(2, v0)) == xaire_list_len(nth(2, v1))))) {
+                                xaire_trap("type", concat(op, " expects matching f64 xaire-vec operands"))
+                            } else {
+                                xaire_finish1(st, dsts, xaire_mk_vec("f64", xaire_simd_fdiv_sqrt_loop(op, nth(2, v0), nth(2, v1), None)), facts)
+                            }
+                        }
+                    )
+                }
+            }
             "v.reduce" => {
                 let has_rop = (pairp(args) && al_eq(head(head(args)), sym("imm-sym")));
                 let rop = (if al_truthy(&(has_rop)) { string_downcase(nth(1, head(args))) } else { "add" });

@@ -3866,6 +3866,8 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
+    case sym("v-fdiv"):
+    case sym("v-fsqrt"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
@@ -4375,6 +4377,8 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("v-fadd"):
       case sym("v-fsub"):
       case sym("v-fmul"):
+      case sym("v-fdiv"):
+      case sym("v-fsqrt"):
       case sym("v-fmla"):
       case sym("v-fcmeq"):
       case sym("v-fcmgt"):

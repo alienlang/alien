@@ -1966,6 +1966,14 @@ function xaBeA64InstWordG3(op, a1, a2, a3, a4) {
     {
       return xaBeA64Dproc2Word((782296064n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
     }
+    case sym("v-fdiv"):
+    {
+      return xaBeA64Dproc2Word((773913600n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
+    }
+    case sym("v-fsqrt"):
+    {
+      return xaBeA64Dproc2Word((782366720n | xaBeA64VFpArrBits(a1)), a2, a3, 0n);
+    }
     case sym("v-orr"):
     {
       return xaBeA64Dproc2Word((245373952n | (() => {

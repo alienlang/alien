@@ -2606,7 +2606,9 @@ func xaAirVTypingVecAOpP(opstr any) bool {
 		alEqual(opstr, "v.and") ||
 		alEqual(opstr, "v.xor") ||
 		alEqual(opstr, "v.broadcast") ||
-		alEqual(opstr, "v.widen"))
+		alEqual(opstr, "v.widen") ||
+		alEqual(opstr, "v.div") ||
+		alEqual(opstr, "v.sqrt"))
 }
 
 // SIMD loads, stores, arithmetic, broadcast, and widen ops.
@@ -2672,6 +2674,18 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 		alEqual(opstr, "v.and") ||
 		alEqual(opstr, "v.xor")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVVecTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce vec dst")) }()
+		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
+	} else if (alEqual(opstr, "v.div") || alEqual(opstr, "v.sqrt")) {
+		e1 := func() any {
+			if ((ndsts == 1) &&
+				alTruthy(xaAirVVecTypeP(d0ty)) &&
+				alEqual(alStr(nth(1, d0ty)), "f64") &&
+				alEqual(nth(2, d0ty), 2)) {
+				return errs
+			} else {
+				return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce one (vec f64 2) dst"))
+			}
+		}()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
 	} else if alEqual(opstr, "v.broadcast") {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))

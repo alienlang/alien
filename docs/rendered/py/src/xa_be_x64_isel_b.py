@@ -2529,8 +2529,11 @@ def xa_be_x64_emit_v_fast(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr
         al_equal(opstr, "v.cmpgt") or
         al_equal(opstr, "v.or") or
         al_equal(opstr, "v.and") or
-        al_equal(opstr, "v.xor")):
+        al_equal(opstr, "v.xor") or
+        al_equal(opstr, "v.div")):
         return xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr, st)
+    elif al_equal(opstr, "v.sqrt"):
+        return xa_be_x64_v_fast_sqrt(head(rem), d0_xloc, d0_ty, loc_map, vmap, fr, st)
     elif al_equal(opstr, "v.fma"):
         return xa_be_x64_v_fast_fma(args, d0_xloc, d0_ty, loc_map, vmap, fr, st)
     elif al_equal(opstr, "v.broadcast"):
@@ -4347,8 +4350,11 @@ def xa_be_x64_lower_inst_op_v(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, d
         al_equal(opstr, "v.min") or
         al_equal(opstr, "v.max") or
         al_equal(opstr, "v.cmpeq") or
-        al_equal(opstr, "v.cmpgt")):
+        al_equal(opstr, "v.cmpgt") or
+        al_equal(opstr, "v.div")):
         return xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+    elif al_equal(opstr, "v.sqrt"):
+        return xa_be_x64_emit_v_sqrt_mem(d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "v.fma"):
         return xa_be_x64_emit_v_fma(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "v.movemask"):

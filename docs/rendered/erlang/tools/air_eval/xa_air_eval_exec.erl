@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 53 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 54 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_lane_minmax/4, xaire_simd_map2/5, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
+-export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_lane_minmax/4, xaire_simd_map2/5, xaire_simd_fdiv_sqrt_loop/4, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
 
 %% Binds the arena stack, dead/arena generation sets and memory captured from `st` for the
 %% `xaire-call-rt*` runtime-routine groups (expects `st` in scope).
@@ -1784,6 +1784,26 @@ xaire_simd_map2(Op, Ety, Xs, Ys, Acc) ->
             xaire_simd_map2(Op, Ety, al_cdr(Xs), al_cdr(Ys), al_cons(R, Acc))
     end.
 
+%% Lane-wise `v.div` (xs[i] / ys[i]) or `v.sqrt` (sqrt of xs[i]) over f64 bit-pattern lanes, with the host IEEE-754
+%% `f64/` and `f64sqrt` that scalar `l.fdiv` / `l.fsqrt` use (so every lane is bit-identical to the scalar op).
+% -spec xaire_simd_fdiv_sqrt_loop(string(), xaae_any_list(), xaae_any_list(), xaae_any_list()) -> xaae_any_list().
+xaire_simd_fdiv_sqrt_loop(Op, Xs, Ys, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Ys =:= nil orelse Ys =:= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = xaire_simd_lane_to_f64("f64", al_car(Xs)),
+            R = case (Op =:= "v.div") of
+                true -> (A / xaire_simd_lane_to_f64("f64", al_car(Ys)));
+                false -> f64sqrt(A)
+            end,
+            xaire_simd_fdiv_sqrt_loop(
+                Op,
+                al_cdr(Xs),
+                al_cdr(Ys),
+                al_cons(xaire_simd_f64_to_lane("f64", R), Acc)
+            )
+    end.
+
 %% Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
 xaire_simd_bit_loop(Op, Ety, Xs, Ys, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (Ys =:= nil orelse Ys =:= [])) of
@@ -2730,13 +2750,49 @@ xaire_eval_simd(Inst, St) ->
         end]
     ).
 
-%% Executes the lane-wise SIMD ops `v.reduce`, `v.widen`, `v.extract` and the no-op
-%% `v.zeroupper`, trapping on any other SIMD op.
+%% Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
+%% no-op `v.zeroupper`, trapping on any other SIMD op.
 % local
 % -spec xaire_eval_simd_lanes(xaae_any_list(), xaae_state()) -> any().
 xaire_eval_simd_lanes(Inst, St) ->
     xaire_with_simd_ctx(
         [case op of
+            AlCase_1 when AlCase_1 =:= "v.div"; AlCase_1 =:= "v.sqrt" -> N = case (op =:= "v.div") of
+                true -> 2;
+                false -> 1
+            end,
+            case (not (xaire_list_len(args) == N)) of
+                true ->
+                    xaire_trap(
+                        "arity",
+                        (op ++ case (N == 2) of
+                            true -> " expects 2 vectors";
+                            false -> " expects 1 vector"
+                        end)
+                    );
+                false ->
+                    xaire_ok_star_(
+                        (vals(xaire_eval_ops(args, env, mdata, vt)))(),
+                        begin
+                            V0 = al_nth(0, vals),
+                            V1 = al_nth(al_wrap((N - 1)), vals),
+                            case ((not al_truthy(xaire_tag_head_p(V0, 'xaire-vec'))) orelse
+                                (not al_truthy(xaire_tag_head_p(V1, 'xaire-vec'))) orelse
+                                (not (al_nth(1, V0) =:= "f64")) orelse
+                                (not (al_nth(1, V1) =:= "f64")) orelse
+                                (not (xaire_list_len(al_nth(2, V0)) == xaire_list_len(al_nth(2, V1))))) of
+                                true -> xaire_trap("type", (op ++ " expects matching f64 xaire-vec operands"));
+                                false ->
+                                    xaire_finish1(
+                                        St,
+                                        dsts,
+                                        xaire_mk_vec("f64", xaire_simd_fdiv_sqrt_loop(op, al_nth(2, V0), al_nth(2, V1), nil)),
+                                        facts
+                                    )
+                            end
+                        end
+                    )
+            end;
             "v.reduce" -> HasRop = ((is_list(args) andalso args =/= []) andalso (al_car(al_car(args)) =:= 'imm-sym')),
             Rop = case al_truthy(HasRop) of
                 true -> string:lowercase(al_nth(1, al_car(args)));
@@ -2761,13 +2817,13 @@ xaire_eval_simd_lanes(Inst, St) ->
                     xaire_ok_star_(
                         (vals(xaire_eval_ops(Rem, env, mdata, vt)))(),
                         begin
-                            V0 = al_nth(0, vals),
-                            case ((not al_truthy(xaire_tag_head_p(V0, 'xaire-vec'))) orelse al_null(al_nth(2, V0))) of
+                            V0_1 = al_nth(0, vals),
+                            case ((not al_truthy(xaire_tag_head_p(V0_1, 'xaire-vec'))) orelse al_null(al_nth(2, V0_1))) of
                                 true -> xaire_trap("type", "v.reduce expects non-empty xaire-vec");
-                                false -> case (not al_truthy(xaire_simd_vec_matches_mty_p(V0, Mty))) of
+                                false -> case (not al_truthy(xaire_simd_vec_matches_mty_p(V0_1, Mty))) of
                                     true -> xaire_trap("type", "v.reduce operand mismatches imm-type");
-                                    false -> Ety = al_nth(1, V0),
-                                    Es = al_nth(2, V0),
+                                    false -> Ety = al_nth(1, V0_1),
+                                    Es = al_nth(2, V0_1),
                                     IsFl = ((Ety =:= "f64") orelse (Ety =:= "f32")),
                                     case (not al_truthy(xaire_simd_reduce_op_ok_p(Rop, IsFl))) of
                                         true -> xaire_trap("type", ("v.reduce invalid reduction op " ++ Rop));
@@ -2798,14 +2854,14 @@ xaire_eval_simd_lanes(Inst, St) ->
                     xaire_ok_star_(
                         (vals(xaire_eval_ops(Rem_1, env, mdata, vt)))(),
                         begin
-                            V0_1 = al_nth(0, vals),
-                            case ((not al_truthy(xaire_tag_head_p(V0_1, 'xaire-vec'))) orelse
-                                (xaire_list_len(al_nth(2, V0_1)) < al_nth(2, Vty))) of
+                            V0_2 = al_nth(0, vals),
+                            case ((not al_truthy(xaire_tag_head_p(V0_2, 'xaire-vec'))) orelse
+                                (xaire_list_len(al_nth(2, V0_2)) < al_nth(2, Vty))) of
                                 true -> xaire_trap("type", "v.widen expects a xaire-vec with enough lanes");
                                 false ->
                                     Res_1 = xaire_mk_vec(
                                         al_nth(1, Vty),
-                                        xaire_simd_widen_loop(al_nth(1, V0_1), al_nth(1, Vty), al_nth(2, V0_1), al_nth(2, Vty), nil)
+                                        xaire_simd_widen_loop(al_nth(1, V0_2), al_nth(1, Vty), al_nth(2, V0_2), al_nth(2, Vty), nil)
                                     ),
                                     xaire_finish1(St, dsts, Res_1, facts)
                             end
@@ -2829,14 +2885,14 @@ xaire_eval_simd_lanes(Inst, St) ->
                     xaire_ok_star_(
                         (vals(xaire_eval_ops_loop([al_car(Rem_2)], env, mdata, vt, nil)))(),
                         begin
-                            V0_2 = al_nth(0, vals),
-                            Ety_1 = case al_truthy(xaire_tag_head_p(V0_2, 'xaire-vec')) of
-                                true -> al_nth(1, V0_2);
+                            V0_3 = al_nth(0, vals),
+                            Ety_1 = case al_truthy(xaire_tag_head_p(V0_3, 'xaire-vec')) of
+                                true -> al_nth(1, V0_3);
                                 false -> nil
                             end,
                             Es_1 = case (Ety_1 =:= nil orelse Ety_1 =:= []) of
                                 true -> nil;
-                                false -> al_nth(2, V0_2)
+                                false -> al_nth(2, V0_3)
                             end,
                             VecP = ((is_list(Rty) andalso Rty =/= []) andalso (al_car(Rty) =:= vec)),
                             M = case al_truthy(VecP) of
