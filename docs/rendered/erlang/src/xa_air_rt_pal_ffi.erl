@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 36 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_bmi2_nonx64_stubs/0, xa_air_rt_pal_ffi_scan_routines/0]).
 
@@ -603,6 +603,53 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
             [attrs, noguard],
             ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wc, i64, ['val->i64', capv]], [wb, i64, ['val->i64', b]]],
+                [
+                    'if',
+                    ['and', ['==', ['and', ['or', wp, wc], 7], 0], ['>', wp, 0], ['u<=', wc, 2147483648]],
+                    [
+                        'let',
+                        [[tg, i64, ['and', wb, 7]]],
+                        [
+                            'if',
+                            ['==', tg, 2],
+                            [
+                                'let*',
+                                [[obj, i64, ['-', wb, 2]], [n, i64, [load, i64, ['i64->ptr', obj], 8]]],
+                                ['if', ['u<=', n, [shr, wc, 3]], [tailcall, "rt_ffi_memcpy_raw", [shr, wp, 3], ['+', obj, 16], n]]
+                            ],
+                            [
+                                'if',
+                                ['==', tg, 5],
+                                [
+                                    'let*',
+                                    [[obj, i64, ['-', wb, 5]], [hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                                    [
+                                        'if',
+                                        ['==', ['and', hdr, 248], 248],
+                                        [
+                                            'let',
+                                            [[n, i64, [load, i64, ['i64->ptr', obj], 8]]],
+                                            ['if', ['u<=', n, [shr, wc, 3]], [tailcall, "rt_ffi_memcpy_raw", [shr, wp, 3], ['+', obj, 16], n]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [tailcall, "rt_ffi_write_bytes_slow", pv, capv, b]
+        ],
+        [
+            routine,
+            "rt_ffi_write_bytes_slow",
+            [[pv, val], [capv, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [cap, i64, [call, "rt_ffi_val_to_i64", capv]]],
                 [
@@ -641,7 +688,7 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
                                         [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', obj, 16]], n]
                                     ]
                                 ],
-                                [tailcall, "rt_ffi_i64_to_val", n]
+                                [ret, ['fix-word', [shl, n, 3]]]
                             ]
                         ]
                     ],
@@ -667,7 +714,7 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
                                 [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', obj, 16]], n]
                             ]
                         ],
-                        [tailcall, "rt_ffi_i64_to_val", n]
+                        [ret, ['fix-word', [shl, n, 3]]]
                     ]
                 ]
             ]
@@ -5143,6 +5190,201 @@ xa_air_rt_pal_ffi_leb128_write_array_routines() ->
         ]
     ].
 
+%% Alien-S let* bindings converting `r` (`0 <= r < 10^8`) into 8 ASCII digits in i64 `out` (first digit in low byte).
+% local
+xa_air_rt_pal_swar8_binds(R, Out) ->
+    [
+        [sw_h, i64, [shr, ['*', R, 109951163], 40]],
+        [sw_v, i64, ['or', sw_h, [shl, ['-', R, ['*', sw_h, 10000]], 32]]],
+        [sw_t, i64, ['and', [shr, ['*', sw_v, 10486], 20], 545460846719]],
+        [sw_w, i64, ['+', [shl, sw_v, 16], ['*', sw_t, -6553599]]],
+        [sw_d, i64, ['and', [shr, ['*', sw_w, 103], 10], 4222189076152335]],
+        [Out, i64, ['+', ['+', [shl, sw_w, 8], ['*', sw_d, -2559]], 3472328296227680304]]
+    ].
+
+%% Alien-S expression returning exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons.
+% local
+xa_air_rt_pal_dlen8_expr(X) ->
+    [
+        'if',
+        ['u<', X, 10000],
+        ['if', ['u<', X, 100], ['if', ['u<', X, 10], 1, 2], ['if', ['u<', X, 1000], 3, 4]],
+        ['if', ['u<', X, 1000000], ['if', ['u<', X, 100000], 5, 6], ['if', ['u<', X, 10000000], 7, 8]]
+    ].
+
+%% Alien-S statement storing the exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` with zero overwrite.
+% local
+xa_air_rt_pal_store_d1to8(Dst, X, D) ->
+    [
+        'if',
+        ['==', D, 1],
+        [store, i8, Dst, 0, [trunc, i8, ['+', X, 48]]],
+        [
+            'let*',
+            (xa_air_rt_pal_swar8_binds(X, sw_o) ++ [[sw_r, i64, [shr, sw_o, [shl, ['-', 8, D], 3]]]]),
+            [
+                'if',
+                ['==', D, 8],
+                [store, i64, Dst, 0, sw_r],
+                [
+                    'if',
+                    ['u>=', D, 4],
+                    [
+                        'let',
+                        [[sh4, i64, [shl, ['-', D, 4], 3]]],
+                        [store, i32, Dst, 0, [trunc, i32, sw_r]],
+                        [store, i32, Dst, ['-', D, 4], [trunc, i32, [shr, sw_r, sh4]]]
+                    ],
+                    [
+                        'let',
+                        [[sh2, i64, [shl, ['-', D, 2], 3]]],
+                        [store, i16, Dst, 0, [trunc, i16, sw_r]],
+                        [store, i16, Dst, ['-', D, 2], [trunc, i16, [shr, sw_r, sh2]]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Zero-division SWAR8 decimal i64 formatter writing signed 64-bit ASCII digits into foreign memory (`ffi-write-i64-dec`).
+% local
+xa_air_rt_pal_ffi_write_i64_dec_routines() ->
+    [
+        [
+            routine,
+            "rt_ffi_write_i64_dec_core",
+            [[out, i64], [pos, i64], [cap, i64], [v, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[neg, i64, ['if', ['<', v, 0], 1, 0]], [m, i64, ['if', ['<', v, 0], ['-', 0, v], v]]],
+                [
+                    'if',
+                    ['u<', m, 100000000],
+                    [
+                        'let*',
+                        [[d, i64, xa_air_rt_pal_dlen8_expr(m)], [need, i64, ['+', d, neg]]],
+                        ['if', ['>', ['+', pos, need], cap], [ret, ['fix-word', -8]]],
+                        [
+                            'let',
+                            [[p, ptr, ['i64->ptr', ['+', out, pos]]]],
+                            ['if', ['!=', neg, 0], [progn, [store, i8, p, 0, [trunc, i8, 45]], ['set!', p, ['ptr+', p, 1]]]],
+                            xa_air_rt_pal_store_d1to8(p, m, d),
+                            [ret, ['fix-word', [shl, ['+', pos, need], 3]]]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['u<', m, 10000000000000000],
+                        [
+                            'let*',
+                            [
+                                [hi, i64, [shr, [umulh, m, -6067343680855748867], 26]],
+                                [lo, i64, ['-', m, ['*', hi, 100000000]]],
+                                [hd, i64, xa_air_rt_pal_dlen8_expr(hi)],
+                                [need, i64, ['+', ['+', hd, 8], neg]]
+                            ],
+                            ['if', ['>', ['+', pos, need], cap], [ret, ['fix-word', -8]]],
+                            [
+                                'let',
+                                [[p, ptr, ['i64->ptr', ['+', out, pos]]]],
+                                ['if', ['!=', neg, 0], [progn, [store, i8, p, 0, [trunc, i8, 45]], ['set!', p, ['ptr+', p, 1]]]],
+                                xa_air_rt_pal_store_d1to8(p, hi, hd),
+                                ['let*', xa_air_rt_pal_swar8_binds(lo, dw_lo), [store, i64, p, hd, dw_lo]],
+                                [ret, ['fix-word', [shl, ['+', pos, need], 3]]]
+                            ]
+                        ],
+                        [
+                            'let*',
+                            [
+                                [q1, i64, [shr, [umulh, m, -6067343680855748867], 26]],
+                                [lo, i64, ['-', m, ['*', q1, 100000000]]],
+                                [top, i64, [shr, [umulh, q1, -6067343680855748867], 26]],
+                                [mid, i64, ['-', q1, ['*', top, 100000000]]],
+                                [td, i64, ['if', ['u<', top, 100], ['if', ['u<', top, 10], 1, 2], ['if', ['u<', top, 1000], 3, 4]]],
+                                [need, i64, ['+', ['+', td, 16], neg]]
+                            ],
+                            ['if', ['>', ['+', pos, need], cap], [ret, ['fix-word', -8]]],
+                            [
+                                'let',
+                                [[p, ptr, ['i64->ptr', ['+', out, pos]]]],
+                                ['if', ['!=', neg, 0], [progn, [store, i8, p, 0, [trunc, i8, 45]], ['set!', p, ['ptr+', p, 1]]]],
+                                xa_air_rt_pal_store_d1to8(p, top, td),
+                                ['let*', xa_air_rt_pal_swar8_binds(mid, dw_mid), [store, i64, p, td, dw_mid]],
+                                ['let*', xa_air_rt_pal_swar8_binds(lo, dw_lo), [store, i64, p, ['+', td, 8], dw_lo]],
+                                [ret, ['fix-word', [shl, ['+', pos, need], 3]]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_write_i64_dec_slow",
+            [[ov, val], [pv, val], [cv, val], [vv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [out, i64, [call, "rt_ffi_val_to_u64", ov]],
+                    [pos, i64, [call, "rt_ffi_val_to_i64", pv]],
+                    [cap, i64, [call, "rt_ffi_val_to_i64", cv]]
+                ],
+                [
+                    'if',
+                    ['==', out, 0],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['<', pos, 0], ['u>', pos, cap], ['u>', cap, 268435456]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                [call, "rt_ffi_ptr_add_raw", out, cap],
+                [
+                    'let',
+                    [[v, i64, [call, "rt_ffi_val_to_i64", vv]]],
+                    [tailcall, "rt_ffi_write_i64_dec_core", out, pos, cap, v]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_write_i64_dec",
+            [[ov, val], [pv, val], [cv, val], [vv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [
+                    [wo, i64, ['val->i64', ov]],
+                    [wp, i64, ['val->i64', pv]],
+                    [wc, i64, ['val->i64', cv]],
+                    [wv, i64, ['val->i64', vv]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['and', ['or', ['or', wo, wp], ['or', wc, wv]], 7], 0],
+                        ['<=', wo, 0],
+                        ['u>', wp, wc],
+                        ['u>', wc, 2147483648]
+                    ],
+                    [tailcall, "rt_ffi_write_i64_dec_slow", ov, pv, cv, vv]
+                ],
+                [tailcall, "rt_ffi_write_i64_dec_core", [shr, wo, 3], [shr, wp, 3], [shr, wc, 3], [sar, wv, 3]]
+            ]
+        ]
+    ].
+
 %% Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.
 xa_air_rt_pal_ffi_scan_routines() ->
     xa_append_fast(
@@ -5156,7 +5398,7 @@ xa_air_rt_pal_ffi_scan_routines() ->
                 [attrs, noguard],
                 [
                     'if',
-                    ['u>', n, 32],
+                    ['u>', n, 64],
                     [progn, [memcpy, ['i64->ptr', d], ['i64->ptr', s], n], [ret, ['fix-word', [shl, n, 3]]]]
                 ],
                 ['if', ['<=', n, 0], [ret, ['fix-word', 0]]],
@@ -5167,27 +5409,26 @@ xa_air_rt_pal_ffi_scan_routines() ->
                         'if',
                         ['u<=', n, 8],
                         [
-                            progn,
-                            ['if', ['==', n, 1], [progn, [store, i8, dp, 0, [load, i8, sp, 0]], [ret, ['fix-word', 8]]]],
-                            ['if', ['==', n, 2], [progn, [store, i16, dp, 0, [load, i16, sp, 0]], [ret, ['fix-word', 16]]]],
-                            [
-                                'if',
-                                ['==', n, 3],
-                                [
-                                    'let',
-                                    [[h, i16, [load, i16, sp, 0]], [b, i8, [load, i8, sp, 2]]],
-                                    [store, i16, dp, 0, h],
-                                    [store, i8, dp, 2, b],
-                                    [ret, ['fix-word', 24]]
-                                ]
-                            ],
-                            ['if', ['==', n, 4], [progn, [store, i32, dp, 0, [load, i32, sp, 0]], [ret, ['fix-word', 32]]]],
+                            'if',
+                            ['u>=', n, 4],
                             [
                                 'let',
                                 [[a0, i32, [load, i32, sp, 0]], [a1, i32, [load, i32, sp, ['-', n, 4]]]],
                                 [store, i32, dp, 0, a0],
                                 [store, i32, dp, ['-', n, 4], a1],
                                 [ret, ['fix-word', [shl, n, 3]]]
+                            ],
+                            [
+                                'if',
+                                ['u>=', n, 2],
+                                [
+                                    'let',
+                                    [[a0, i16, [load, i16, sp, 0]], [a1, i16, [load, i16, sp, ['-', n, 2]]]],
+                                    [store, i16, dp, 0, a0],
+                                    [store, i16, dp, ['-', n, 2], a1],
+                                    [ret, ['fix-word', [shl, n, 3]]]
+                                ],
+                                [progn, [store, i8, dp, 0, [load, i8, sp, 0]], [ret, ['fix-word', 8]]]
                             ]
                         ]
                     ],
@@ -5203,6 +5444,56 @@ xa_air_rt_pal_ffi_scan_routines() ->
                         ]
                     ],
                     [
+                        'if',
+                        ['u<=', n, 32],
+                        [
+                            impl,
+                            [
+                                'x86-64',
+                                [
+                                    'let',
+                                    [
+                                        [v0, [vec, i8, 16], [vload, [vec, i8, 16], sp, 0]],
+                                        [v1, [vec, i8, 16], [vload, [vec, i8, 16], sp, ['-', n, 16]]]
+                                    ],
+                                    [vstore, [vec, i8, 16], dp, 0, v0],
+                                    [vstore, [vec, i8, 16], dp, ['-', n, 16], v1],
+                                    [ret, ['fix-word', [shl, n, 3]]]
+                                ]
+                            ],
+                            [
+                                aarch64,
+                                [
+                                    'let',
+                                    [
+                                        [v0, [vec, i8, 16], [vload, [vec, i8, 16], sp, 0]],
+                                        [v1, [vec, i8, 16], [vload, [vec, i8, 16], sp, ['-', n, 16]]]
+                                    ],
+                                    [vstore, [vec, i8, 16], dp, 0, v0],
+                                    [vstore, [vec, i8, 16], dp, ['-', n, 16], v1],
+                                    [ret, ['fix-word', [shl, n, 3]]]
+                                ]
+                            ],
+                            [
+                                portable,
+                                [
+                                    'let',
+                                    [
+                                        [q0, i64, [load, i64, sp, 0]],
+                                        [q1, i64, [load, i64, sp, 8]],
+                                        [q2, i64, [load, i64, sp, ['-', n, 16]]],
+                                        [q3, i64, [load, i64, sp, ['-', n, 8]]]
+                                    ],
+                                    [store, i64, dp, 0, q0],
+                                    [store, i64, dp, 8, q1],
+                                    [store, i64, dp, ['-', n, 16], q2],
+                                    [store, i64, dp, ['-', n, 8], q3],
+                                    [ret, ['fix-word', [shl, n, 3]]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
                         impl,
                         [
                             'x86-64',
@@ -5210,10 +5501,14 @@ xa_air_rt_pal_ffi_scan_routines() ->
                                 'let',
                                 [
                                     [v0, [vec, i8, 16], [vload, [vec, i8, 16], sp, 0]],
-                                    [v1, [vec, i8, 16], [vload, [vec, i8, 16], sp, ['-', n, 16]]]
+                                    [v1, [vec, i8, 16], [vload, [vec, i8, 16], sp, 16]],
+                                    [v2, [vec, i8, 16], [vload, [vec, i8, 16], sp, ['-', n, 32]]],
+                                    [v3, [vec, i8, 16], [vload, [vec, i8, 16], sp, ['-', n, 16]]]
                                 ],
                                 [vstore, [vec, i8, 16], dp, 0, v0],
-                                [vstore, [vec, i8, 16], dp, ['-', n, 16], v1],
+                                [vstore, [vec, i8, 16], dp, 16, v1],
+                                [vstore, [vec, i8, 16], dp, ['-', n, 32], v2],
+                                [vstore, [vec, i8, 16], dp, ['-', n, 16], v3],
                                 [ret, ['fix-word', [shl, n, 3]]]
                             ]
                         ],
@@ -5223,10 +5518,14 @@ xa_air_rt_pal_ffi_scan_routines() ->
                                 'let',
                                 [
                                     [v0, [vec, i8, 16], [vload, [vec, i8, 16], sp, 0]],
-                                    [v1, [vec, i8, 16], [vload, [vec, i8, 16], sp, ['-', n, 16]]]
+                                    [v1, [vec, i8, 16], [vload, [vec, i8, 16], sp, 16]],
+                                    [v2, [vec, i8, 16], [vload, [vec, i8, 16], sp, ['-', n, 32]]],
+                                    [v3, [vec, i8, 16], [vload, [vec, i8, 16], sp, ['-', n, 16]]]
                                 ],
                                 [vstore, [vec, i8, 16], dp, 0, v0],
-                                [vstore, [vec, i8, 16], dp, ['-', n, 16], v1],
+                                [vstore, [vec, i8, 16], dp, 16, v1],
+                                [vstore, [vec, i8, 16], dp, ['-', n, 32], v2],
+                                [vstore, [vec, i8, 16], dp, ['-', n, 16], v3],
                                 [ret, ['fix-word', [shl, n, 3]]]
                             ]
                         ],
@@ -5237,13 +5536,21 @@ xa_air_rt_pal_ffi_scan_routines() ->
                                 [
                                     [q0, i64, [load, i64, sp, 0]],
                                     [q1, i64, [load, i64, sp, 8]],
-                                    [q2, i64, [load, i64, sp, ['-', n, 16]]],
-                                    [q3, i64, [load, i64, sp, ['-', n, 8]]]
+                                    [q2, i64, [load, i64, sp, 16]],
+                                    [q3, i64, [load, i64, sp, 24]],
+                                    [q4, i64, [load, i64, sp, ['-', n, 32]]],
+                                    [q5, i64, [load, i64, sp, ['-', n, 24]]],
+                                    [q6, i64, [load, i64, sp, ['-', n, 16]]],
+                                    [q7, i64, [load, i64, sp, ['-', n, 8]]]
                                 ],
                                 [store, i64, dp, 0, q0],
                                 [store, i64, dp, 8, q1],
-                                [store, i64, dp, ['-', n, 16], q2],
-                                [store, i64, dp, ['-', n, 8], q3],
+                                [store, i64, dp, 16, q2],
+                                [store, i64, dp, 24, q3],
+                                [store, i64, dp, ['-', n, 32], q4],
+                                [store, i64, dp, ['-', n, 24], q5],
+                                [store, i64, dp, ['-', n, 16], q6],
+                                [store, i64, dp, ['-', n, 8], q7],
                                 [ret, ['fix-word', [shl, n, 3]]]
                             ]
                         ]
@@ -5389,85 +5696,83 @@ xa_air_rt_pal_ffi_scan_routines() ->
                         [
                             'or',
                             ['!=', ['and', ['or', ['or', ['or', wdp, wdo], ['or', wsp, wso]], wn], 7], 0],
-                            ['<=', wdp, 0],
-                            ['<=', wsp, 0],
+                            ['<', ['or', ['or', ['-', wdp, 8], wdp], ['or', ['-', wsp, 8], wsp]], 0],
                             ['u>', wn, 2147483648]
                         ],
                         [tailcall, "rt_ffi_copy_at_slow", dpv, dov, spv, sov, nv]
                     ],
                     [
                         'let',
-                        [[d, i64, ['+', [shr, wdp, 3], [sar, wdo, 3]]]],
-                        ['if', ['<=', d, 0], [tailcall, "rt_ffi_copy_at_slow", dpv, dov, spv, sov, nv]],
+                        [[d, i64, ['+', [shr, wdp, 3], [sar, wdo, 3]]], [s, i64, ['+', [shr, wsp, 3], [sar, wso, 3]]]],
+                        [
+                            'if',
+                            ['or', ['<=', d, 0], ['<=', s, 0]],
+                            [tailcall, "rt_ffi_copy_at_slow", dpv, dov, spv, sov, nv]
+                        ],
                         [
                             'let',
-                            [[s, i64, ['+', [shr, wsp, 3], [sar, wso, 3]]]],
-                            ['if', ['<=', s, 0], [tailcall, "rt_ffi_copy_at_slow", dpv, dov, spv, sov, nv]],
+                            [[n, i64, [shr, wn, 3]]],
+                            ['if', ['==', n, 0], [ret, ['fix-word', 0]]],
                             [
-                                'let',
-                                [[n, i64, [shr, wn, 3]]],
-                                ['if', ['==', n, 0], [ret, ['fix-word', 0]]],
+                                'if',
+                                ['u<=', n, 16],
                                 [
-                                    'if',
-                                    ['u<=', n, 16],
+                                    'let',
+                                    [[dp, ptr, ['i64->ptr', d]], [sp, ptr, ['i64->ptr', s]]],
                                     [
-                                        'let',
-                                        [[dp, ptr, ['i64->ptr', d]], [sp, ptr, ['i64->ptr', s]]],
+                                        'if',
+                                        ['u<=', n, 8],
                                         [
                                             'if',
-                                            ['u<=', n, 8],
+                                            ['u>=', n, 4],
                                             [
-                                                progn,
-                                                ['if', ['==', n, 1], [progn, [store, i8, dp, 0, [load, i8, sp, 0]], [ret, ['fix-word', 8]]]],
-                                                ['if', ['==', n, 2], [progn, [store, i16, dp, 0, [load, i16, sp, 0]], [ret, ['fix-word', 16]]]],
-                                                [
-                                                    'if',
-                                                    ['==', n, 3],
-                                                    [
-                                                        'let',
-                                                        [[h, i16, [load, i16, sp, 0]], [b, i8, [load, i8, sp, 2]]],
-                                                        [store, i16, dp, 0, h],
-                                                        [store, i8, dp, 2, b],
-                                                        [ret, ['fix-word', 24]]
-                                                    ]
-                                                ],
-                                                ['if', ['==', n, 4], [progn, [store, i32, dp, 0, [load, i32, sp, 0]], [ret, ['fix-word', 32]]]],
+                                                'let',
+                                                [[a0, i32, [load, i32, sp, 0]], [a1, i32, [load, i32, sp, ['-', n, 4]]]],
+                                                [store, i32, dp, 0, a0],
+                                                [store, i32, dp, ['-', n, 4], a1],
+                                                [ret, ['fix-word', [shl, n, 3]]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['u>=', n, 2],
                                                 [
                                                     'let',
-                                                    [[a0, i32, [load, i32, sp, 0]], [a1, i32, [load, i32, sp, ['-', n, 4]]]],
-                                                    [store, i32, dp, 0, a0],
-                                                    [store, i32, dp, ['-', n, 4], a1],
+                                                    [[a0, i16, [load, i16, sp, 0]], [a1, i16, [load, i16, sp, ['-', n, 2]]]],
+                                                    [store, i16, dp, 0, a0],
+                                                    [store, i16, dp, ['-', n, 2], a1],
                                                     [ret, ['fix-word', [shl, n, 3]]]
-                                                ]
+                                                ],
+                                                [progn, [store, i8, dp, 0, [load, i8, sp, 0]], [ret, ['fix-word', 8]]]
                                             ]
-                                        ],
-                                        [
-                                            'let',
-                                            [[b0, i64, [load, i64, sp, 0]], [b1, i64, [load, i64, sp, ['-', n, 8]]]],
-                                            [store, i64, dp, 0, b0],
-                                            [store, i64, dp, ['-', n, 8], b1],
-                                            [ret, ['fix-word', [shl, n, 3]]]
                                         ]
+                                    ],
+                                    [
+                                        'let',
+                                        [[b0, i64, [load, i64, sp, 0]], [b1, i64, [load, i64, sp, ['-', n, 8]]]],
+                                        [store, i64, dp, 0, b0],
+                                        [store, i64, dp, ['-', n, 8], b1],
+                                        [ret, ['fix-word', [shl, n, 3]]]
                                     ]
-                                ],
-                                [tailcall, "rt_ffi_memcpy_raw", d, s, n]
-                            ]
+                                ]
+                            ],
+                            [tailcall, "rt_ffi_memcpy_raw", d, s, n]
                         ]
                     ]
                 ]
             ]
         ],
         begin
-            _Th1 = xa_air_rt_pal_ffi_leb128_write_array_routines(),
-            _Th2 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_array_routines(), _Th1),
-            _Th3 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), _Th2),
-            _Th4 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), _Th3),
-            _Th5 = xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), _Th4),
-            _Th6 = xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), _Th5),
-            _Th7 = xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), _Th6),
-            _Th8 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), _Th7),
-            _Th9 = xa_append_fast(xa_air_rt_pal_ffi_json_entry(), _Th8),
-            xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), _Th9)
+            _Th1 = xa_air_rt_pal_ffi_write_i64_dec_routines(),
+            _Th2 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_array_routines(), _Th1),
+            _Th3 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_array_routines(), _Th2),
+            _Th4 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), _Th3),
+            _Th5 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), _Th4),
+            _Th6 = xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), _Th5),
+            _Th7 = xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), _Th6),
+            _Th8 = xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), _Th7),
+            _Th9 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), _Th8),
+            _Th10 = xa_append_fast(xa_air_rt_pal_ffi_json_entry(), _Th9),
+            xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), _Th10)
         end
     ).
 

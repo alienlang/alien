@@ -3,16 +3,22 @@
   (export MvcTestClient mvc-test-client mvctestclient-cookies mvctestclient-csrf test-with-clock
     TestReply testreply-client testreply-response test-request test-get test-post-form test-patch-form test-delete-form
     test-post-json test-bearer-post test-entropy test-header test-body
-    assert-status assert-redirect assert-html-contains assert-html-lacks assert-header)
+    assert-status assert-redirect assert-html-contains assert-html-lacks assert-header assert-openapi)
   (import result :as res)
   (import exp.crypto :as crypto)
   (import exp.uri :as uri)
   (import exp.mvc.types :as mvc)
   (import exp.mvc.controller :as ctrl)
   (import exp.mvc.router :as routes)
+  (import exp.mvc.openapi :as api)
+  (import exp.web.openapi :as oa)
   (import exp.mvc.session :as sess)
   (import exp.web.types :as wt)
   (import exp.web.html :as html)
+
+  ;; Check the captured pure dispatch response against the same wire contract as the generated clients.
+  (def assert-openapi ((spec oa/OpenApiSpec) (opts oa/OaEmitOpts) (op-id str) (r wt/WebResp)) -> bool
+    (res/ok-p (api/mvc-openapi-conformance spec opts op-id r)))
 
   (struct MvcTestClient
     (cfg ctrl/MvcDispatchCfg)

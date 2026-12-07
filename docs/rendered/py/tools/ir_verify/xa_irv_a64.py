@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 154 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,12 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Return true when `x` is a fixnum integer (not a float or BigInt).
@@ -1004,7 +1010,8 @@ def xav_a64_gpr_val_read_mask(ins: list[Any]) -> int:
 #   29:fuel-m (sandbox fuel copies, xav-a64-step-fuel: bits 0..29 x0..x29 equal [x28 + 328], bits 30..59 x0..x29
 #      hold it minus a positive immediate)
 #   30:env-w (closure-environment identity, xav-a64-step-env: bits 0..28 Q (x0..x28 other than x9 known bit-identical
-#      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9))
+#      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9), bit 58 EN (x9
+#      still holds the closure an x9 reader was entered with, xav-a64-env-en-p))
 #   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 # local
 def xav_a64_mk_st(sp_off: int, framed, fp_saved, fp_off: int, cs_dirty: int, cs_saves: XaiIntIntMap, ubnds: XaiIntIntMap, um: int, hp_pre: XaiIntIntMap, hp_cand: int, hp_rem: int, clo_m: int, clofn_m: int, consts: XaiIntIntMap, tc_ptrs: XaiIntIntMap, stk_ptrs: XaiIntIntMap, unk_m: int, ctop_m: int, ccand_m: int, crec_m: int, flags: int, x9_save_sp: int, elig_m: int, eslots: XaiIntIntMap, tcf: XaiIntIntMap, sa_m: int, hstk, ftop_m: int, fsa_m: int, fuel_m: int, env_w: int) -> list[Any]:
@@ -1077,17 +1084,8 @@ def xav_a64_map_eq_inter_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, 
         else:
             return xav_a64_map_eq_inter_loop(tail(ks), a, b, acc)
 
-# Exact equality check for two small `int -> int` maps.
-# local
-def xav_a64_map_eq_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap) -> bool:
-    if (ks is None):
-        return True
-    elif ((head(ks) in b) and al_num_eq(a.get(head(ks)), b.get(head(ks)))):
-        return xav_a64_map_eq_loop(tail(ks), a, b)
-    else:
-        return None
-
-# Compare two `int -> int` maps by pointer identity, length, then entries.
+# Compare two `int -> int` maps by pointer identity, length, then entries (every entry of `a` in `b` with the same
+# value: an unordered map-fold, so no sorted key list is built).
 # local
 def xav_a64_imap_eq_p(a: XaiIntIntMap, b: XaiIntIntMap) -> bool:
     if al_eq(a, b):
@@ -1097,7 +1095,7 @@ def xav_a64_imap_eq_p(a: XaiIntIntMap, b: XaiIntIntMap) -> bool:
     elif al_num_eq(al_len(a), 0):
         return True
     else:
-        return xav_a64_map_eq_loop(map_keys(a), a, b)
+        return al_map_fold((lambda acc, k, v: ((al_bool((k in b)) and al_bool(al_num_eq(v, b.get(k)))) if al_truthy(acc) else None)), True, a)
 
 # Merge two AArch64 unsigned upper-bound maps (`r in 0..30`, bitmask `um`), keeping `max` on common regs.
 # local
@@ -1296,18 +1294,21 @@ def xav_a64_ptr_merge_a(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, crec_k
         else:
             return xav_a64_ptr_merge_a(tail(ks), a, b, crec_keep, acc, (unk | xav_bit(k)))
 
-# Fold keys `ks` of word maps `a`/`b` into `acc` at a CFG join: a bit in `and-m` holds only when it holds on both edges
-# (a missing key reads 0), every other bit when it holds on either edge; zero values are dropped.
+# Fold the keys of word map `src` (one of `a`/`b`) into `acc` at a CFG join: a bit in `and-m` holds only when it holds
+# on both edges (a missing key reads 0), every other bit when it holds on either edge; zero values are dropped. Each
+# key's result depends on that key alone, so the unordered zero-allocation map-fold replaces a sorted key list.
 # local
-def xav_a64_word_merge_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, and_m: int, acc: XaiIntIntMap) -> XaiIntIntMap:
-    if (ks is None):
-        return acc
-    else:
-        k = head(ks)
-        va = al_map_get_or(a, k, 0)
-        vb = al_map_get_or(b, k, 0)
-        v = (((va & vb) & and_m) | ((va | vb) & (and_m ^ 3)))
-        return xav_a64_word_merge_loop(tail(ks), a, b, and_m, (map_del(acc, k) if al_num_eq(v, 0) else map_put(acc, k, v)))
+def xav_a64_word_merge(src: XaiIntIntMap, a: XaiIntIntMap, b: XaiIntIntMap, and_m: int, acc: XaiIntIntMap) -> XaiIntIntMap:
+    return al_map_fold((lambda m, k, _v: (
+        lambda va:
+            (
+                lambda vb:
+                    (
+                        lambda v:
+                            ((map_del(m, k) if (k in m) else m) if al_num_eq(v, 0) else (m if al_num_eq(al_map_get_or(m, k, -1), v) else map_put(m, k, v)))
+                    )((((va & vb) & and_m) | ((va | vb) & (and_m ^ 3))))
+            )(al_map_get_or(b, k, 0))
+    )(al_map_get_or(a, k, 0))), acc, src)
 
 # Merge closure provenance at a CFG join: eligible registers and eligible stack words must hold on both edges, while a
 # forged or static-address-tainted word on either edge stays so.
@@ -1317,7 +1318,7 @@ def xav_a64_elig_merge(a: list[Any], b: list[Any]) -> tuple[int, XaiIntIntMap, X
     eb = al_at(b, 23)
     ta = al_at(a, 24)
     tb = al_at(b, 24)
-    return ((al_at(a, 22) & al_at(b, 22)), xav_a64_word_merge_loop(map_keys(eb), ea, eb, 1, xav_a64_word_merge_loop(map_keys(ea), ea, eb, 1, ea)), (ta if al_num_eq(al_len(tb), 0) else xav_a64_word_merge_loop(map_keys(tb), ta, tb, 0, ta)))
+    return ((al_at(a, 22) & al_at(b, 22)), xav_a64_word_merge(eb, ea, eb, 1, xav_a64_word_merge(ea, ea, eb, 1, ea)), (ta if al_num_eq(al_len(tb), 0) else xav_a64_word_merge(tb, ta, tb, 0, ta)))
 
 # Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
 # local
@@ -1537,19 +1538,18 @@ def xav_a64_dyn_store_base(ins: list[Any]) -> int:
     else:
         return -1
 
-# Return the bitmask of all GPRs (bits 0..30) currently holding TC/stack/catch/unknown pointer provenance.
+# Return the bitmask of the GPR keys (0..30) of register map `m` (an unordered map-fold over its keys).
 # local
-def xav_a64_map_bitmask_loop(ks: XaiIntList, acc: int) -> int:
-    if (ks is None):
-        return acc
+def xav_a64_map_bitmask(m: XaiIntIntMap) -> int:
+    if al_num_eq(al_len(m), 0):
+        return 0
     else:
-        r = head(ks)
-        return xav_a64_map_bitmask_loop(tail(ks), ((acc | xav_bit(r)) if ((r >= 0) and (r < 31)) else acc))
+        return al_map_fold((lambda acc, r, _v: ((acc | xav_bit(r)) if ((r >= 0) and (r < 31)) else acc)), 0, m)
 
 # Return the bitmask of all GPRs (0..30) holding tracked or unknown TC/frame/stack/catch pointer provenance.
 # local
 def xav_a64_all_ptr_mask(st: list[Any]) -> int:
-    return (xav_bit(28) | (xav_bit(29) | (al_at(st, 16) | (al_at(st, 17) | (al_at(st, 18) | (al_at(st, 19) | (xav_a64_map_bitmask_loop(map_keys(al_at(st, 14)), 0) | xav_a64_map_bitmask_loop(map_keys(al_at(st, 15)), 0))))))))
+    return (xav_bit(28) | (xav_bit(29) | (al_at(st, 16) | (al_at(st, 17) | (al_at(st, 18) | (al_at(st, 19) | (xav_a64_map_bitmask(al_at(st, 14)) | xav_a64_map_bitmask(al_at(st, 15)))))))))
 
 # Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory.
 # local
@@ -2347,9 +2347,11 @@ def xav_a64_step_ubnds(ins: list[Any], ubnds: XaiIntIntMap, um: int, wmask: int)
         return xav_a64_ubnd_kill(ubnds, um, wmask)
 
 # Advance tracked small GPR constants `consts` (used for large `sub-ext sp` and `add-r x27` checks), plus the code
-# address markers of `adr-lbl` (local labels, and verified function entries / closure dispatchers for the A7 sinks).
+# address markers of `adr-lbl` (local labels, and verified function entries / closure dispatchers for the A7 sinks; an
+# x9 reader's own entry gets the self marker). `movk` only updates a non-negative constant: on a far-negative marker
+# its 48-bit field mask would drop the high bits and turn a code address into a small exact constant (W9-3).
 # local
-def xav_a64_step_consts(ins: list[Any], consts: XaiIntIntMap, wmask: int, fn_entries: XaiStrSet, strict_p: bool) -> XaiIntIntMap:
+def xav_a64_step_consts(ins: list[Any], consts: XaiIntIntMap, wmask: int, fn_entries: XaiStrSet, strict_p: bool, fn_name: str) -> XaiIntIntMap:
     op = head(ins)
     if (al_eq(op, sym("adr-lbl")) and
         (xav_i1(ins) < 31) and
@@ -2358,7 +2360,12 @@ def xav_a64_step_consts(ins: list[Any], consts: XaiIntIntMap, wmask: int, fn_ent
     elif (al_eq(op, sym("adr-lbl")) and
         (xav_i1(ins) < 31) and
         (not al_num_eq(xav_a64_code_addr_mark(xav_i2(ins), fn_entries, strict_p), 0))):
-        return map_put(consts, xav_i1(ins), xav_a64_code_addr_mark(xav_i2(ins), fn_entries, strict_p))
+        mk = xav_a64_code_addr_mark(xav_i2(ins), fn_entries, strict_p)
+        return map_put(consts, xav_i1(ins), (
+            xav_a64_self_entry_mark()
+            if (al_num_eq(mk, xav_a64_env_entry_mark()) and al_equal(xav_i2(ins), fn_name))
+            else mk
+        ))
     elif (al_eq(op, sym("movz")) and (xav_i1(ins) < 31)):
         rd = xav_i1(ins)
         imm = xav_i2(ins)
@@ -2370,7 +2377,8 @@ def xav_a64_step_consts(ins: list[Any], consts: XaiIntIntMap, wmask: int, fn_ent
     elif (al_eq(op, sym("movk")) and
         (xav_i1(ins) < 31) and
         (xav_i1(ins) in consts) and
-        (xav_i3(ins) <= 2)):
+        (xav_i3(ins) <= 2) and
+        (consts.get(xav_i1(ins)) >= 0)):
         rd = xav_i1(ins)
         imm = xav_i2(ins)
         sh = al_wrap((xav_i3(ins) * 16))
@@ -2731,8 +2739,8 @@ def xav_a64_fn_entry_mark() -> int:
     return -1152921504606846973
 
 # Marker value in `consts` of a register holding the address of a verified function entry that reads x9 as its
-# closure environment (xav-a64-env-fn-p): a legal rt_alloc_clo code pointer, and a rt_tail_guard target only
-# while x9 is a guarded closure.
+# closure environment (xav-a64-env-fn-p): a legal rt_alloc_clo code pointer, never a rt_tail_guard target (W9-3: only
+# the reader's own entry, xav-a64-self-entry-mark, while x9 is its unmodified entry closure).
 # local
 def xav_a64_env_entry_mark() -> int:
     return -1152921504606846972
@@ -2763,22 +2771,19 @@ def xav_a64_code_addr_mark(lbl, fn_entries: XaiStrSet, strict_p: bool) -> int:
     else:
         return xav_a64_fn_entry_mark()
 
-# Delete every key of `m` whose 8-byte word `[k, k + 8)` overlaps the byte span `[lo, hi)`.
+# `m` without every key whose 8-byte word `[k, k + 8)` overlaps the byte span `[lo, hi)` (an unordered map-fold: the
+# deletions do not depend on the visiting order, so no sorted key list is built).
 # local
-def xav_a64_del_overlap_loop(ks: XaiIntList, m: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
-    if (ks is None):
+def xav_a64_del_overlap(m: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
+    if al_num_eq(al_len(m), 0):
         return m
     else:
-        k = head(ks)
-        return xav_a64_del_overlap_loop(tail(ks), (map_del(m, k) if ((k < hi) and (al_wrap((k + 8)) > lo)) else m), lo, hi)
+        return al_map_fold((lambda acc, k, _v: (map_del(acc, k) if ((k < hi) and (al_wrap((k + 8)) > lo)) else acc)), m, m)
 
-# Delete every key below `lim` (stack words under sp, which a callee or signal frame may overwrite).
+# `m` without every key below `lim` (stack words under sp, which a callee or signal frame may overwrite).
 # local
-def xav_a64_del_below_loop(ks: XaiIntList, m: XaiIntIntMap, lim: int) -> XaiIntIntMap:
-    if (ks is None):
-        return m
-    else:
-        return xav_a64_del_below_loop(tail(ks), (map_del(m, head(ks)) if (head(ks) < lim) else m), lim)
+def xav_a64_del_below(m: XaiIntIntMap, lim: int) -> XaiIntIntMap:
+    return al_map_fold((lambda acc, k, _v: (map_del(acc, k) if (k < lim) else acc)), m, m)
 
 # True when GPR `r` (0..30) is closure-eligible in mask `em`.
 # local
@@ -2994,17 +2999,21 @@ def xav_a64_fp_to_gpr_op_p(op) -> bool:
     else:
         return None
 
-# True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)`.
+# True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)` (an unordered map-fold).
 # local
-def xav_a64_word_bit_overlap_p(ks: XaiIntList, m: XaiIntIntMap, lo: int, hi: int, bit: int) -> bool:
-    if (ks is None):
-        return None
-    elif ((head(ks) < hi) and
-        (al_wrap((head(ks) + 8)) > lo) and
-        (not al_num_eq((m.get(head(ks)) & bit), 0))):
-        return True
-    else:
-        return xav_a64_word_bit_overlap_p(tail(ks), m, lo, hi, bit)
+def xav_a64_word_bit_overlap_p(m: XaiIntIntMap, lo: int, hi: int, bit: int) -> bool:
+    return (
+        al_map_fold((lambda acc, k, v: (
+            acc
+            if al_truthy(acc)
+            else (
+                al_bool((k < hi)) and
+                (al_bool((al_wrap((k + 8)) > lo)) and al_bool((not al_num_eq((v & bit), 0))))
+            )
+        )), None, m)
+        if (al_len(m) > 0)
+        else None
+    )
 
 # Return the byte width read by GPR or FP/SIMD load `op` (a pair counts both registers), or 0 for any other op.
 # local
@@ -3074,12 +3083,12 @@ def xav_a64_load_reads_sa_p(ins: list[Any], st: list[Any]) -> bool:
             return (
                 True
                 if (lo < al_at(st, 0))
-                else xav_a64_word_bit_overlap_p(map_keys(al_at(st, 23)), al_at(st, 23), lo, al_wrap((lo + w)), 2)
+                else xav_a64_word_bit_overlap_p(al_at(st, 23), lo, al_wrap((lo + w)), 2)
             )
         else:
             is_tc, toff = xav_a64_tc_base_off(b, al_at(st, 14))
             return (
-                xav_a64_word_bit_overlap_p(map_keys(al_at(st, 24)), al_at(st, 24), al_wrap((toff + off)), al_wrap((toff + al_wrap((off + w)))), 2)
+                xav_a64_word_bit_overlap_p(al_at(st, 24), al_wrap((toff + off)), al_wrap((toff + al_wrap((off + w)))), 2)
                 if al_truthy(is_tc)
                 else None
             )
@@ -3183,7 +3192,7 @@ def xav_a64_step_words(ins: list[Any], st: list[Any], nsp: int) -> tuple[XaiIntI
     es1 = (
         (
             lambda elo, ehi:
-                xav_a64_word_mark_loop(ins, xav_a64_del_overlap_loop(map_keys(es), es, elo, ehi), es, (elo & -8), elo, ehi, em, sa, dsa, True)
+                xav_a64_word_mark_loop(ins, xav_a64_del_overlap(es, elo, ehi), es, (elo & -8), elo, ehi, em, sa, dsa, True)
         )(al_wrap((boff + lo)), al_wrap((boff + hi)))
         if al_truthy(is_stk)
         else es
@@ -3191,17 +3200,13 @@ def xav_a64_step_words(ins: list[Any], st: list[Any], nsp: int) -> tuple[XaiIntI
     tcf1 = (
         (
             lambda elo, ehi:
-                xav_a64_word_mark_loop(ins, xav_a64_del_overlap_loop(map_keys(tcf), tcf, elo, ehi), tcf, (elo & -8), elo, ehi, em, sa, dsa, None)
+                xav_a64_word_mark_loop(ins, xav_a64_del_overlap(tcf, elo, ehi), tcf, (elo & -8), elo, ehi, em, sa, dsa, None)
         )(al_wrap((toff + lo)), al_wrap((toff + hi)))
         if al_truthy(is_tc)
         else tcf
     )
     lim = (al_at(st, 0) if (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))) else (nsp if (nsp > al_at(st, 0)) else 1))
-    return ((
-        es1
-        if ((lim > 0) or al_num_eq(al_len(es1), 0))
-        else xav_a64_del_below_loop(map_keys(es1), es1, lim)
-    ), tcf1)
+    return ((es1 if ((lim > 0) or al_num_eq(al_len(es1), 0)) else xav_a64_del_below(es1, lim)), tcf1)
 
 # True when a closure dispatcher of kind `k` (xav-a64-clo-disp-kind) receives a verified closure: x0 eligible (kind 1),
 # or for the variadic kind 2 either argc x0 = 0 or `argv[0]` (x1 an exact stack pointer) an eligible stack word.
@@ -3231,18 +3236,20 @@ def xav_a64_env_x9_ok_p(st: list[Any]) -> bool:
 # Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
 # (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
 # rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry; a
-# function that reads x9 on entry needs a guarded closure in x9 that is no static closure record.
+# function that reads x9 on entry may be entered directly (or through rt_tail_guard) only by itself with its own
+# unmodified entry x9 (EN), its own closure's code word being the one other way in (xav-amir-cfi-env-err's analog).
 # local
 def xav_a64_sink_err(tgt, st: list[Any], fn_entries: XaiStrSet, fn_name: str, idx: int) -> str:
     consts = al_at(st, 13)
     if (not stringp(tgt)):
         return ""
-    elif ((not al_truthy(xav_a64_env_x9_ok_p(st))) and al_truthy(xav_a64_env_fn_p(tgt, fn_entries))):
-        return (fn_name + "@" + str(idx) + ": function " + tgt + " reads x9 as its closure environment but is entered with " + (
-            "an x9 that is not a guarded closure"
-            if al_num_eq((al_at(st, 11) & xav_bit(9)), 0)
-            else "a static closure record in x9 (no captured slots)"
-        ))
+    elif (al_truthy(xav_a64_env_fn_p(tgt, fn_entries)) and
+        (not (al_equal(tgt, fn_name) and al_truthy(xav_a64_env_en_p(st))))):
+        return (fn_name + "@" + str(idx) + ": function " + tgt + " reads x9 as its closure environment but is entered " + xav_a64_env_entry_why(st, al_equal(tgt, fn_name)))
+    elif (al_equal(tgt, "rt_tail_guard") and
+        al_num_eq(al_map_get_or(consts, 10, 0), xav_a64_env_entry_mark()) and
+        al_truthy(xav_a64_env_x9_ok_p(st))):
+        return (fn_name + "@" + str(idx) + ": rt_tail_guard target x10 is the entry of another function that reads x9 as its closure" + " environment, entered directly, not through the code word of its own closure")
     elif (xav_a64_clo_disp_kind(tgt) > 0):
         if al_truthy(xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(tgt), st)):
             return ""
@@ -3251,7 +3258,8 @@ def xav_a64_sink_err(tgt, st: list[Any], fn_entries: XaiStrSet, fn_name: str, id
     elif al_equal(tgt, "rt_alloc_clo"):
         if ((0 in consts) and
             (al_num_eq(consts.get(0), xav_a64_fn_entry_mark()) or
-                al_num_eq(consts.get(0), xav_a64_env_entry_mark()))):
+                al_num_eq(consts.get(0), xav_a64_env_entry_mark()) or
+                al_num_eq(consts.get(0), xav_a64_self_entry_mark()))):
             return ""
         else:
             return (fn_name + "@" + str(idx) + ": rt_alloc_clo code pointer x0 is not a verified function entry")
@@ -3266,7 +3274,7 @@ def xav_a64_sink_err(tgt, st: list[Any], fn_entries: XaiStrSet, fn_name: str, id
                 (not al_num_eq((al_at(st, 11) & xav_bit(9)), 0)) and
                 al_truthy(xav_a64_env_wr_p(st, 10))) or
             al_num_eq(m10, xav_a64_fn_entry_mark()) or
-            (al_num_eq(m10, xav_a64_env_entry_mark()) and al_truthy(xav_a64_env_x9_ok_p(st))) or
+            (al_num_eq(m10, xav_a64_self_entry_mark()) and al_truthy(xav_a64_env_en_p(st))) or
             (al_num_eq(m10, xav_a64_disp_mark(1)) and al_truthy(xav_a64_clo_disp_ok_p(1, st))) or
             (al_num_eq(m10, xav_a64_disp_mark(2)) and al_truthy(xav_a64_clo_disp_ok_p(2, st)))):
             return ""
@@ -3413,14 +3421,16 @@ def xav_a64_env_x9_p(e: int, s) -> bool:
 # write that may change x9 empties Q and WR (`mov-rr x9, s` of a register outside Q restarts Q as {s}; a copy from x9
 # or a Q register keeps x9's value); a `mov-rr` copy of x9 or a Q register joins Q, any other write leaves it; the
 # code-word load `ldur-x d s 4` of a guarded closure is WR when `s` is x9 or in Q. WR stays a subset of clofn-m, so
-# a blr / br / rt_tail_guard closure transfer passes the very closure its code word came from as the environment.
+# a blr / br / rt_tail_guard closure transfer passes the very closure its code word came from as the environment;
+# EN survives exactly while x9 keeps its value.
 # local
 def xav_a64_step_env(ins: list[Any], st: list[Any], wmask: int, nclofn: int) -> int:
     ew = al_at(st, 30)
     if al_num_eq((wmask & 1073741823), 0):
-        return (ew & (536870911 | al_wrap(((nclofn & 536870911) << 29))))
+        return (ew & (288230376151711744 | (536870911 | al_wrap(((nclofn & 536870911) << 29)))))
     else:
         op = head(ins)
+        en = (ew & 288230376151711744)
         q = (ew & 536870911)
         wr = ((ew >> 29) & 536870911)
         keep = ((wmask ^ -1) & 536870911)
@@ -3436,22 +3446,22 @@ def xav_a64_step_env(ins: list[Any], st: list[Any], wmask: int, nclofn: int) -> 
         s_x9 = xav_a64_env_x9_p(q, s)
         if (not al_num_eq((wmask & 512), 0)):
             if (al_truthy(mv) and al_equal(d, 9) and al_truthy(s_x9)):
-                return (q | al_wrap(((wr & nclofn) << 29)))
+                return (en | (q | al_wrap(((wr & nclofn) << 29))))
             elif (al_truthy(mv) and al_equal(d, 9) and al_truthy(fixnump(s)) and (s >= 0) and (s < 29)):
                 return xav_bit(s)
             else:
                 return 0
         elif (al_truthy(mv) and al_truthy(s_x9) and al_truthy(fixnump(d)) and (d >= 0) and (d < 29)):
-            return ((q1 | xav_bit(d)) | al_wrap((wr1 << 29)))
+            return (en | ((q1 | xav_bit(d)) | al_wrap((wr1 << 29))))
         elif (al_eq(op, sym("ldur-x")) and
             al_truthy(s_x9) and
             al_equal(xav_i3(ins), 4) and
             al_truthy(fixnump(d)) and
             (d >= 0) and
             (d < 29)):
-            return (q1 | al_wrap((((wr1 | xav_bit(d)) & nclofn) << 29)))
+            return (en | (q1 | al_wrap((((wr1 | xav_bit(d)) & nclofn) << 29))))
         else:
-            return (q1 | al_wrap((wr1 << 29)))
+            return (en | (q1 | al_wrap((wr1 << 29))))
 
 # True when code-word register `r` holds the code word of a guarded closure bit-identical to x9 (env-w WR, slot 30).
 # local
@@ -3493,7 +3503,7 @@ def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, loca
                 nsaves = ({} if (al_truthy(al_at(st, 2)) and (not al_truthy(nfps))) else nsaves1)
                 nub, num = xav_a64_step_ubnds(ins, al_at(st, 6), al_at(st, 7), wmask)
                 ntc, nstk, nunk, nctop, nccand, ncrec = xav_a64_step_ptrs(ins, st, wmask, nfr, nsp, nfpo)
-                nconsts = xav_a64_step_consts(ins, al_at(st, 13), wmask, fn_entries, strict_p)
+                nconsts = xav_a64_step_consts(ins, al_at(st, 13), wmask, fn_entries, strict_p, fn_name)
                 nhp_pre = xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), wmask)
                 keep = (wmask ^ 2147483647)
                 hp_cand = (0 if (not al_num_eq((wmask & (xav_bit(27) | xav_bit(26))), 0)) else (al_at(st, 9) & keep))
@@ -3905,7 +3915,7 @@ def xav_a64_unwind_edges(st: list[Any], h, fn_name: str, idx: int) -> tuple[bool
                     xav_a64_mk_st(hsp, True, True, hfp, 32767, xav_a64_inval_cs_slots(map_keys(al_at(st, 5)), al_at(st, 5), -1099511627776, hsp, -1, -1), {}, 0, {}, 0, 0, 0, 0, {}, map_put({}, 28, 0), {}, 0, 0, 0, 0, 0, 0, 255, (
                         al_at(st, 23)
                         if al_num_eq(al_len(al_at(st, 23)), 0)
-                        else xav_a64_del_below_loop(map_keys(al_at(st, 23)), al_at(st, 23), hsp)
+                        else xav_a64_del_below(al_at(st, 23), hsp)
                     ), al_at(st, 24), (al_at(st, 25) & 66584576), cons(sym("h"), tail(tail(h))), 0, (al_at(st, 28) & 65280), 0, 0)
                 )
             ], "")
@@ -4130,25 +4140,29 @@ def xav_a64_push_edges(edges: list[Any], in_map: dict[int, list[Any]], wl: list[
             else:
                 return xav_a64_push_edges(tail(edges), map_put(in_map, dst, mst), cons(dst, wl), fn_name)
 
-# True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9 that is no
-# static closure record (xav-a64-env-x9-ok-p).
+# The state of the first edge of `edges` that enters block 0 (the function entry) without the unmodified entry closure
+# in x9 (EN, xav-a64-env-en-p), or nil.
 # local
-def xav_a64_entry_edges_bad_p(edges: list[Any]) -> bool:
+def xav_a64_entry_edges_bad(edges: list[Any]):
     if (edges is None):
         return None
-    elif (al_num_eq(head(head(edges)), 0) and (not al_truthy(xav_a64_env_x9_ok_p(tail(head(edges)))))):
-        return True
+    elif (al_num_eq(head(head(edges)), 0) and (not al_truthy(xav_a64_env_en_p(tail(head(edges)))))):
+        return tail(head(edges))
     else:
-        return xav_a64_entry_edges_bad_p(tail(edges))
+        return xav_a64_entry_edges_bad(tail(edges))
 
 # xav-a64-push-edges after the entry check of a function that reads x9 on entry (xav-a64-env-fn-p): a branch back to
-# its entry block re-enters its body with that environment, so it must carry a guarded closure in x9 (instruction
-# `i` names the branch in the diagnostic).
+# its entry block re-enters its body with that environment, so it must still carry its unmodified entry closure in
+# x9 (instruction `i` names the branch in the diagnostic).
 # local
 def xav_a64_push_edges_env(edges: list[Any], in_map: dict[int, list[Any]], wl: list[Any], fn_name: str, fn_entries: XaiStrSet, i: int) -> tuple[bool, dict[int, list[Any]], list[Any], str]:
-    if (al_truthy(xav_a64_entry_edges_bad_p(edges)) and
-        al_truthy(xav_a64_env_fn_p(fn_name, fn_entries))):
-        return (None, in_map, None, (fn_name + "@" + str(i) + ": branch back to the entry of a function that reads x9 as its closure" + " environment with an x9 that is not a guarded closure (or is a static closure record)"))
+    bad = xav_a64_entry_edges_bad(edges)
+    if ((not (bad is None)) and al_truthy(xav_a64_env_fn_p(fn_name, fn_entries))):
+        return (None, in_map, None, (fn_name + "@" + str(i) + ": branch back to the entry of a function that reads x9 as its closure" + " environment with an x9 " + (
+            "other than its unmodified entry closure"
+            if al_truthy(xav_a64_env_x9_ok_p(bad))
+            else "that is not a guarded closure (or is a static closure record)"
+        )))
     else:
         return xav_a64_push_edges(edges, in_map, wl, fn_name)
 
@@ -4291,7 +4305,7 @@ def xav_a64_verify_fn_cfg(fent: list[Any], fn_entries: XaiStrSet, strict_p: bool
                     nb = al_len(bmap)
                     jtbl_m = xav_a64_build_jtbl_map(jtbls, {})
                     in_map = map_put({}, 0, (
-                        xav_a64_st_set_bit(xav_a64_entry_st(), 11, xav_bit(9))
+                        xav_a64_st_set_bit(xav_a64_st_set_bit(xav_a64_entry_st(), 11, xav_bit(9)), 30, 288230376151711744)
                         if al_truthy(xav_a64_env_fn_p(fn_name, fn_entries))
                         else xav_a64_entry_st()
                     ))
@@ -4364,7 +4378,13 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                 else:
                     cfgs, env1, added = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, {}))
                     entries = (env1 if al_num_eq(al_len(added), 0) else xav_a64_env_fix_rounds(cfgs, env1, added, 63))
-                    roots = xav_a64_env_roots(cfgs, entries, strict_p)
+                    roots = xav_a64_alloc_roots(
+                        cfgs,
+                        entries,
+                        xav_a64_env_extents(cfgs, entries, {}),
+                        strict_p,
+                        xav_a64_env_roots(cfgs, entries, strict_p)
+                    )
                     ok_m, msg_m, mf, mi = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, xav_list_fold(
     (lambda acc, c: (map_put(acc, head(c), tail(c)) if pairp(tail(c)) else acc)),
     {},

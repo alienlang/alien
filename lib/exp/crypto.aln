@@ -1198,10 +1198,6 @@
   ;; 6. RFC 7748 X25519
   ;; ---------------------------------------------------------------------------
 
-  ;; Compare two field elements by their canonical 32-byte encodings in constant time.
-  (def- fp-eq ((a Field) (b Field)) -> bool
-    (ct-eq (fp-to-bytes a) (fp-to-bytes b)))
-
   ;; Perform RFC 7748 X25519 Diffie-Hellman scalar multiplication, rejecting all-zero low-order outputs.
   (def x25519 ((scalar str) (u-coord str)) -> (res/Result str str)
     (cond
@@ -1226,138 +1222,6 @@
   ;; 7. RFC 8032 Ed25519 (strict canonical S < L, R, A and torsion rejection)
   ;; ---------------------------------------------------------------------------
 
-  ;; Extended twisted Edwards curve point (X : Y : Z : T) with x = X/Z, y = Y/Z, xy = T/Z.
-  (struct EdPoint (x Field) (y Field) (z Field) (t Field))
-
-  ;; Ed25519 neutral element (0 : 1 : 1 : 0).
-  (def- ed-identity () -> EdPoint
-    (make-edpoint (fp-small 0) (fp-small 1) (fp-small 1) (fp-small 0)))
-
-  ;; Compute v^((p - 5) / 8) mod p for RFC 8032 square-root decompression.
-  (def- ed-pow22523 ((v Field)) -> Field
-    (fp-mul (fp-squares (car (fp-chain250 v)) 2) v))
-
-  ;; Complete extended twisted Edwards addition for a = -1 (RFC 8032 Section 5.1.4).
-  (def- ed-add ((p1 EdPoint) (p2 EdPoint)) -> EdPoint
-    (let* ((x1 (edpoint-x p1)) (y1 (edpoint-y p1)) (z1 (edpoint-z p1)) (t1 (edpoint-t p1))
-           (x2 (edpoint-x p2)) (y2 (edpoint-y p2)) (z2 (edpoint-z p2)) (t2 (edpoint-t p2))
-           (a (fp-mul (fp-sub y1 x1) (fp-sub y2 x2)))
-           (b (fp-mul (fp-add y1 x1) (fp-add y2 x2)))
-           (c (fp-mul (ed-d2) (fp-mul t1 t2)))
-           (zz (fp-mul z1 z2))
-           (dd (fp-add zz zz))
-           (e (fp-sub b a))
-           (f (fp-sub dd c))
-           (g (fp-add dd c))
-           (hv (fp-add b a)))
-      (make-edpoint (fp-mul e f) (fp-mul g hv) (fp-mul f g) (fp-mul e hv))))
-
-  ;; Extended twisted Edwards point doubling for a = -1 (RFC 8032 Section 5.1.4). Doubling never reads T, so when the
-  ;; next step is another doubling want-t skips its product and leaves a placeholder that is never read.
-  (def- ed-double-t ((p EdPoint) (want-t bool)) -> EdPoint
-    (let* ((x (edpoint-x p)) (y (edpoint-y p)) (z (edpoint-z p))
-           (a (fp-square x)) (b (fp-square y)) (z2 (fp-square z))
-           (c (fp-add z2 z2))
-           (d (fp-sub (fp-small 0) a))
-           (e (fp-sub (fp-sub (fp-square (fp-add x y)) a) b))
-           (g (fp-add d b))
-           (f (fp-sub g c))
-           (h (fp-sub d b)))
-      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (if want-t (fp-mul e h) e))))
-
-  ;; Full extended doubling, T included.
-  (def- ed-double ((p EdPoint)) -> EdPoint (ed-double-t p t))
-
-  ;; Store one point of the variable-base table in cached form (Y+X, Y-X, 2Z, 2dT), so each addition saves a product.
-  (def- ed-cached-store ((tbl (!i64-vec 320)) (pt EdPoint) (base i64)) -> (!i64-vec 320)
-    (let* ((x (edpoint-x pt)) (y (edpoint-y pt)) (z (edpoint-z pt))
-           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (fp-add y x) base))
-           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (fp-sub y x) (fx+ base 5)))
-           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (fp-add z z) (fx+ base 10))))
-      (ed-table-store-field tbl (fp-mul (ed-d2) (edpoint-t pt)) (fx+ base 15))))
-
-  ;; Fill slots [2]P..[15]P of the radix-16 cached table.
-  (def- ed-cached-fill ((tbl (!i64-vec 320)) (p EdPoint) (prev EdPoint) (j i64)) -> (i64-vec 320)
-    (if (fx= j 16)
-      tbl
-      (let* ((cur (if (fx= j 2) (ed-double p) (ed-add prev p)))
-             ((tbl (!i64-vec 320)) (ed-cached-store tbl cur (fx* j 20))))
-        (ed-cached-fill tbl p cur (fx+ j 1)))))
-
-  ;; Precompute [0]P..[15]P in cached form in a flat 320-limb table for the public-scalar window walk.
-  (def- ed-cached-table ((p EdPoint)) -> (i64-vec 320)
-    (let* (((tbl (!i64-vec 320)) (ed-cached-store (i64-vec-make 320 0) (ed-identity) 0))
-           ((tbl (!i64-vec 320)) (ed-cached-store tbl p 20)))
-      (ed-cached-fill tbl p p 2)))
-
-  ;; Add the cached entry [digit]P (a public digit, read by direct index) to an extended point in eight products, or
-  ;; seven without T when the next step doubles; the placeholder T is never read.
-  (def- ed-add-cached ((p EdPoint) (tbl (i64-vec 320)) (digit i64) (want-t bool)) -> EdPoint
-    (let* ((qp (ed-table-coord tbl nil digit 0)) (qm (ed-table-coord tbl nil digit 5))
-           (qz (ed-table-coord tbl nil digit 10)) (qt (ed-table-coord tbl nil digit 15))
-           (x1 (edpoint-x p)) (y1 (edpoint-y p))
-           (a (fp-mul (fp-sub y1 x1) qm)) (b (fp-mul (fp-add y1 x1) qp))
-           (c (fp-mul (edpoint-t p) qt)) (d (fp-mul (edpoint-z p) qz))
-           (e (fp-sub b a)) (f (fp-sub d c)) (g (fp-add d c)) (h (fp-add b a)))
-      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (if want-t (fp-mul e h) e))))
-
-  ;; Walk the 64 nibbles of a public scalar from the top: four doublings and one cached addition per nibble. Only an
-  ;; addition reads T, so three doublings per nibble and every addition but the last skip that product.
-  (def- ed-vartime-loop ((scalar str) (tbl (i64-vec 320)) (w i64) (acc EdPoint)) -> EdPoint
-    (if (fx< w 0)
-      acc
-      (let* ((d (fxand (fxshr (byte scalar (fxshr w 1)) (fxshl (fxand w 1) 2)) 15))
-             (acc (ed-double-t (ed-double-t (ed-double-t (ed-double-t acc nil) nil) nil) t)))
-        (ed-vartime-loop scalar tbl (fx- w 1) (ed-add-cached acc tbl d (fx= w 0))))))
-
-  ;; [k]P for a public 32-byte little-endian scalar k (variable time: verification inputs only).
-  (def- ed-scalarmult-vartime ((scalar str) (p EdPoint)) -> EdPoint
-    (ed-vartime-loop scalar (ed-cached-table p) 63 (ed-identity)))
-
-  ;; Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb compile-time comb.
-  (def- ed-scalarmult-base ((s str)) -> EdPoint
-    (let ((st (ed-comb-mul5 s)))
-      (make-edpoint (make-field (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))
-                    (make-field (at st 5) (at st 6) (at st 7) (at st 8) (at st 9))
-                    (make-field (at st 10) (at st 11) (at st 12) (at st 13) (at st 14))
-                    (make-field (at st 15) (at st 16) (at st 17) (at st 18) (at st 19)))))
-
-  ;; Encode an extended Ed25519 point to its canonical 32-byte RFC 8032 representation.
-  (def- ed-encode-point ((pt EdPoint)) -> str
-    (let* ((zi (fp-inv (edpoint-z pt)))
-           (xn (fp-to-bytes (fp-mul (edpoint-x pt) zi)))
-           (enc (fp-to-bytes (fp-mul (edpoint-y pt) zi)))
-           (sign (fxshl (fxand (byte xn 0) 1) 7)))
-      (cat (sub enc 0 31) (bytes-byte (fxor (byte enc 31) sign)))))
-
-  ;; Strictly decode a 32-byte Ed25519 point, enforcing canonical y < p and canonical zero-x sign bit.
-  (def- ed-decode-point ((s str)) -> (? EdPoint)
-    (let* ((raw-y (cat (sub s 0 31) (bytes-byte (fxand (byte s 31) 127))))
-           (y (fp-load raw-y))
-           (x-sign (fxand (byte s 31) 128)))
-      (if (not (equal raw-y (fp-to-bytes y)))
-        nil
-        (let* ((y2 (fp-square y))
-               (num (fp-sub y2 (fp-small 1)))
-               (den (fp-add (fp-mul (ed-d) y2) (fp-small 1)))
-               (v2 (fp-square den))
-               (v3 (fp-mul v2 den))
-               (v7 (fp-mul (fp-square v3) den))
-               (x0 (fp-mul (fp-mul num v3) (ed-pow22523 (fp-mul num v7))))
-               (chk (fp-mul den (fp-square x0)))
-               (x (cond
-                    ((fp-eq chk num) x0)
-                    ((fp-eq chk (fp-sub (fp-small 0) num)) (fp-mul x0 (ed-sqrt-minus-one)))
-                    (t nil))))
-          (cond
-            ((null x) nil)
-            ((and (fp-eq x (fp-small 0)) (not (fx= x-sign 0))) nil)
-            (t
-             (let* ((xb (fxand (byte (fp-to-bytes x) 0) 1))
-                    (want (if (fx= x-sign 0) 0 1))
-                    (xf (if (fx= xb want) x (fp-sub (fp-small 0) x))))
-               (make-edpoint xf y (fp-small 1) (fp-mul xf y)))))))))
-
   ;; Reduce a 64-byte little-endian SHA-512 hash modulo the Ed25519 group order L in constant time.
   (def- ed-reduce64 ((h str)) -> str
     (ed-reduce64-ct h))
@@ -1378,26 +1242,9 @@
            (a (cat (bytes-byte b0) (sub h 1 31) (bytes-byte b31))))
       (cons a (sub h 32 64))))
 
-  ;; Detect pure torsion points by testing whether [8]P equals the identity.
-  (def- ed-small-order-p ((p EdPoint)) -> bool
-    (let ((q (ed-double (ed-double (ed-double p)))))
-      (and (fp-eq (edpoint-x q) (fp-small 0))
-           (fp-eq (edpoint-y q) (edpoint-z q)))))
-
-  ;; Separate canonicality and torsion from signature-equation failure.
-  (def- ed-decoded-point-status ((p (? EdPoint))) -> sym
-    (cond ((null p) 'invalid) ((ed-small-order-p p) 'small-order) (t 'valid)))
-
   ;; Classify a public RFC 8032 point encoding; valid excludes pure torsion, not mixed-order points.
   (def ed25519-point-status ((wire str)) -> sym
-    (if (fx= (len wire) 32) (ed-decoded-point-status (ed-decode-point wire)) 'invalid))
-
-  ;; Compare two extended Ed25519 points projectively without field inversions.
-  (def- ed-point-eq ((a EdPoint) (b EdPoint)) -> bool
-    (let ((az (edpoint-z a))
-          (bz (edpoint-z b)))
-      (and (fp-eq (fp-mul (edpoint-x a) bz) (fp-mul (edpoint-x b) az))
-           (fp-eq (fp-mul (edpoint-y a) bz) (fp-mul (edpoint-y b) az)))))
+    (ed-point-status5 wire))
 
   ;; Derive the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
   (def ed25519-public-key ((seed str)) -> (res/Result str str)
@@ -1447,11 +1294,9 @@
         (if (not (ed-scalar-lt-l s-bytes))
           nil
           (let* ((r-bytes (sub signature 0 32))
-                 (r-pt (ed-decode-point r-bytes))
-                 (a-pt (ed-decode-point public-key)))
-            (if (or (null r-pt) (null a-pt) (ed-small-order-p r-pt) (ed-small-order-p a-pt))
+                 (r-pt (ed-decode-valid5 r-bytes))
+                 (a-pt (ed-decode-valid5 public-key)))
+            (if (or (null r-pt) (null a-pt))
               nil
-              (let* ((k-sc (ed-reduce64 (sha512 (cat r-bytes public-key msg))))
-                     (sb (ed-scalarmult-base s-bytes))
-                     (ka (ed-scalarmult-vartime k-sc a-pt)))
-                (ed-point-eq sb (ed-add r-pt ka))))))))))
+              (let ((k-sc (ed-reduce64 (sha512 (cat r-bytes public-key msg)))))
+                (ed-verify-flat5 r-pt a-pt s-bytes k-sc)))))))))
