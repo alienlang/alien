@@ -821,7 +821,7 @@ All **31** core browser modules compile under `--caps none` (**30** under `--cap
   - **Safe widgets & sandboxed plugins:** Native form widgets + one-shot `CAP_CLIPBOARD_W`, zero-cap PDF viewing (`exp.pdf`), and `CAP_WASM` zero-import in-tab Wasm (`exp.wasm`).
 - **Formally Verified & Fuzz-Hardened:**
   - **Machine-checked proofs:** **102 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **90** in [`verify_sec_theorems.lean`](lib/exp/browser/verify_sec_theorems.lean)).
-  - **Adversarial & E2E gates:** **186/186** security assertions, **1,000,000** fuzz trials, **10-page** offline corpus, loopback H2 + AlienMVC E2E, and a **9-export** `wasm32-web` playground ([`examples/alien_browser/`](examples/alien_browser/README.md)).
+  - **Adversarial & E2E gates:** **201/201** security assertions, **1,000,000** fuzz trials, **10-page** offline corpus, loopback H2 + AlienMVC E2E, and a **9-export** `wasm32-web` playground ([`examples/alien_browser/`](examples/alien_browser/README.md)).
 
 **AML Page** (zero ambient authority, from [`examples/alien_browser/os_shell_browser_demo.aln`](examples/alien_browser/os_shell_browser_demo.aln)):
 

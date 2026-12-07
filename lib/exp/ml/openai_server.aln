@@ -21,7 +21,7 @@
   (import exp.ml.llama3_tokenizer :as l3t)
   (import exp.ml.structured_decode :as sd)
   (export oai-server-start! oai-server-run-main! oai-server-port oai-server-metrics oai-server-health
-          oai-server-leak-check oai-server-stop! oai-validate-chat-req oai-format-metrics)
+          oai-server-leak-check oai-server-stop! oai-validate-chat-req oai-format-metrics oai-json-object-regex)
 
   ;; ---------------------------------------------------------------------------
   ;; Small helpers & option accessors
@@ -100,10 +100,14 @@
   ;; OpenAI Request Validation & Error / Response Builders
   ;; ---------------------------------------------------------------------------
 
-  ;; Generic flat JSON object regex for response_format {"type": "json_object"}.
-  (def- json-object-regex () -> str
-    (cat "\\{\\\"[A-Za-z0-9_]{1,24}\\\":(\\\"[^\\\"\\\\\\r\\n]{0,64}\\\"|-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,6})?|true|false|null)"
-         "(,\\\"[A-Za-z0-9_]{1,24}\\\":(\\\"[^\\\"\\\\\\r\\n]{0,64}\\\"|-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,6})?|true|false|null)){0,7}\\}"))
+  ;; Generic flat JSON object regex for response_format {"type": "json_object"} (RFC 8259 ASCII + escapes + UTF-8).
+  (def oai-json-object-regex () -> str
+    (let* ((jch (cat "([\\x20-\\x21\\x23-\\x5b\\x5d-\\x7f]|\\\\[\"\\\\/bfnrt]|\\\\u[0-9a-fA-F]{4}"
+                     "|[\\xc2-\\xdf][\\x80-\\xbf]"
+                     "|\\xe0[\\xa0-\\xbf][\\x80-\\xbf]|[\\xe1-\\xec\\xee-\\xef][\\x80-\\xbf][\\x80-\\xbf]|\\xed[\\x80-\\x9f][\\x80-\\xbf]"
+                     "|\\xf0[\\x90-\\xbf][\\x80-\\xbf][\\x80-\\xbf]|[\\xf1-\\xf3][\\x80-\\xbf][\\x80-\\xbf][\\x80-\\xbf]|\\xf4[\\x80-\\x8f][\\x80-\\xbf][\\x80-\\xbf])"))
+           (kv (cat "\\\"[A-Za-z0-9_]+\\\":(\\\"" jch "*\\\"|-?(0|[1-9][0-9]*)(\\.[0-9]+)?|true|false|null)")))
+      (cat "\\{(|" kv "(," kv ")*)\\}")))
 
   ;; Builds an OpenAI-formatted JSON error HTTP response.
   (def- oai-error-resp ((status i64) (etype str) (code str) (msg str)) -> (map sym any)
@@ -267,7 +271,7 @@
       (if (not (null hit))
         (list 'ok hit gp)
         (let ((dr (if (eq (car rf) 'json-object)
-                    (sd/sd-compile-regex (json-object-regex))
+                    (sd/sd-compile-regex (oai-json-object-regex))
                     (sd/sd-compile-schema (nth 2 rf)))))
           (if (eq (car dr) 'err)
             (list 'err (cat "grammar compile failed: " (str (cdr dr))) gp)
