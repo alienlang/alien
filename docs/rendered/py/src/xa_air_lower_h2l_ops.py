@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 107 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -33,6 +33,7 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
@@ -3837,4 +3838,72 @@ def xa_air_h2l_vs_action(dsts, vs):
             return xa_sb_get_val(dst, vs[5])
     else:
         return None
+
+# True when operand list `args` references SSA variable `vn`.
+# local
+def xa_air_h2l_args_has_var_p(args, vn):
+    if (args is None):
+        return None
+    elif (al_eq(xa_air_v_op_tag(head(args)), sym("var")) and al_equal(xa_air_v_op_arg1(head(args)), vn)):
+        return True
+    else:
+        return xa_air_h2l_args_has_var_p(tail(args), vn)
+
+# True when `insts[j..lim)` reaches an `h.fx.*` instruction consuming `dst` after only pure non-trapping `h.const`/`copy` ops.
+# local
+def xa_air_h2l_fx_next_p(insts, j, lim, dst):
+    if (j >= lim):
+        return None
+    else:
+        ni = al_vec_ref(insts, j)
+        nop = str(xa_air_inst_op(ni))
+        if (al_equal(nop, "h.const") or al_equal(nop, "h.copy") or al_equal(nop, "l.copy")):
+            return xa_air_h2l_fx_next_p(insts, al_wrap((j + 1)), lim, dst)
+        elif (al_truthy(string_eq_at(nop, 0, "h.fx.")) and
+            ((not (xa_air_h2l_fx_bin_l_op(nop) is None)) or
+                (not (xa_air_h2l_fx_cmp_l_op(nop) is None)) or
+                al_equal(nop, "h.fx.mul") or
+                al_equal(nop, "h.fx.shl") or
+                al_equal(nop, "h.fx.shr") or
+                al_equal(nop, "h.fx.div") or
+                al_equal(nop, "h.fx.mod")) and
+            al_truthy(xa_air_h2l_args_has_var_p(xa_air_inst_args(ni), dst))):
+            return True
+        else:
+            return None
+
+# Tag an `rt_b_i64_vec_ref` call with transient `fxuse` when its result is immediately consumed by `h.fx.*`
+# (after only pure constants/copies) and the receiver may be an `i64-vec`, so out-of-range lanes trap `int` directly.
+def xa_air_h2l_maybe_fxuse_inst(ins, insts, i, n, valtbl, blocks, st):
+    op = str(xa_air_inst_op(ins))
+    dsts = xa_air_inst_dsts(ins)
+    args = xa_air_inst_args(ins)
+    if (al_equal(op, "call.rt") and
+        pairp(dsts) and
+        (tail(dsts) is None) and
+        (not (nth(0, head(dsts)) is None)) and
+        al_num_eq(xa_list_len(args), 3) and
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) and
+        al_equal(str(xa_air_v_op_arg1(nth(0, args))), "rt_b_i64_vec_ref") and
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+        al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+        al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val") and
+        al_truthy(xa_air_h2l_op_may_be_kind_p(
+            xa_air_h2l_subst_op(nth(1, args), xa_air_h2l_st_subst(st)),
+            xa_air_h2l_st_kmap(st),
+            valtbl,
+            blocks,
+            "i64-vec"
+        )) and
+        al_truthy(xa_air_h2l_fx_next_p(insts, al_wrap((i + 1)), (al_wrap((i + 6)) if (al_wrap((i + 6)) < n) else n), nth(0, head(dsts))))):
+        return xa_air_mk_inst(
+            dsts,
+            xa_air_inst_op(ins),
+            args,
+            xa_air_inst_facts(ins),
+            xa_air_inst_src(ins),
+            cons(["fxuse", True], xa_air_inst_attrs(ins))
+        )
+    else:
+        return ins
 

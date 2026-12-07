@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 104 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 107 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_ffi_f64_read_p/3, xa_air_h2l_ffi_f64_write_p/3, xa_air_h2l_ffi_f64_dot_p/4, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_emit_map_has/6, xa_air_h2l_emit_get_or/9, xa_air_h2l_drop_attr/2, xa_air_h2l_drop_attr_loop/3, xa_air_h2l_getor_callee/6, xa_air_h2l_lower_get_or/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_f2i_p/4, xa_air_h2l_emit_f64_to_int/5, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_check_known_p/3, xa_air_h2l_inst/4, xa_air_h2l_f64_const_raw/3, xa_air_h2l_arg_fix_p/7, xa_air_h2l_f64v_red_p/4, xa_air_h2l_emit_f64v_red/6, xa_air_h2l_inst_slow/11]).
+-export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_ffi_f64_read_p/3, xa_air_h2l_ffi_f64_write_p/3, xa_air_h2l_ffi_f64_dot_p/4, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_emit_map_has/6, xa_air_h2l_emit_get_or/9, xa_air_h2l_drop_attr/2, xa_air_h2l_drop_attr_loop/3, xa_air_h2l_getor_callee/6, xa_air_h2l_lower_get_or/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_f2i_p/4, xa_air_h2l_emit_f64_to_int/5, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_check_known_p/3, xa_air_h2l_inst/4, xa_air_h2l_f64_const_raw/3, xa_air_h2l_arg_fix_p/7, xa_air_h2l_f64v_red_p/4, xa_air_h2l_emit_f64v_red/6, xa_air_h2l_inst_slow/11, xa_air_h2l_maybe_fxuse_inst/7]).
 
 %% Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
 xa_air_h2l_resolve_var(Vn, Subst, Steps) ->
@@ -4081,6 +4081,86 @@ xa_air_h2l_vs_action(Dsts, Vs) ->
                 false -> xa_sb_get_val(Dst, al_at(Vs, 5))
             end;
         false -> nil
+    end.
+
+%% True when operand list `args` references SSA variable `vn`.
+% local
+xa_air_h2l_args_has_var_p(Args, Vn) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case ((xa_air_v_op_tag(al_car(Args)) =:= var) andalso (xa_air_v_op_arg1(al_car(Args)) =:= Vn)) of
+            true -> true;
+            false -> xa_air_h2l_args_has_var_p(al_cdr(Args), Vn)
+        end
+    end.
+
+%% True when `insts[j..lim)` reaches an `h.fx.*` instruction consuming `dst` after only pure non-trapping `h.const`/`copy` ops.
+% local
+xa_air_h2l_fx_next_p(Insts, J, Lim, Dst) ->
+    case (J >= Lim) of
+        true -> nil;
+        false ->
+            Ni = al_at(Insts, J),
+            Nop = al_str(xa_air_inst_op(Ni)),
+            case ((Nop =:= "h.const") orelse (Nop =:= "h.copy") orelse (Nop =:= "l.copy")) of
+                true -> xa_air_h2l_fx_next_p(Insts, al_wrap((J + 1)), Lim, Dst);
+                false -> case (al_truthy(string_eq_at(Nop, 0, "h.fx.")) andalso
+                    ((not al_null(xa_air_h2l_fx_bin_l_op(Nop))) orelse
+                        (not al_null(xa_air_h2l_fx_cmp_l_op(Nop))) orelse
+                        (Nop =:= "h.fx.mul") orelse
+                        (Nop =:= "h.fx.shl") orelse
+                        (Nop =:= "h.fx.shr") orelse
+                        (Nop =:= "h.fx.div") orelse
+                        (Nop =:= "h.fx.mod")) andalso
+                    al_truthy(xa_air_h2l_args_has_var_p(xa_air_inst_args(Ni), Dst))) of
+                    true -> true;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Tag an `rt_b_i64_vec_ref` call with transient `fxuse` when its result is immediately consumed by `h.fx.*`
+%% (after only pure constants/copies) and the receiver may be an `i64-vec`, so out-of-range lanes trap `int` directly.
+xa_air_h2l_maybe_fxuse_inst(Ins, Insts, I, N, Valtbl, Blocks, St) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    Dsts = xa_air_inst_dsts(Ins),
+    Args = xa_air_inst_args(Ins),
+    case ((Op =:= "call.rt") andalso
+        (is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts)) andalso
+        (not al_null(al_nth(0, al_car(Dsts)))) andalso
+        (xa_list_len(Args) =:= 3) andalso
+        (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-sym') andalso
+        (al_str(xa_air_v_op_arg1(al_nth(0, Args))) =:= "rt_b_i64_vec_ref") andalso
+        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+        (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
+        al_truthy(xa_air_h2l_op_may_be_kind_p(
+            xa_air_h2l_subst_op(al_nth(1, Args), xa_air_h2l_st_subst(St)),
+            xa_air_h2l_st_kmap(St),
+            Valtbl,
+            Blocks,
+            "i64-vec"
+        )) andalso
+        al_truthy(xa_air_h2l_fx_next_p(
+            Insts,
+            al_wrap((I + 1)),
+            case (al_wrap((I + 6)) < N) of
+                true -> al_wrap((I + 6));
+                false -> N
+            end,
+            al_nth(0, al_car(Dsts))
+        ))) of
+        true ->
+            xa_air_mk_inst(
+                Dsts,
+                xa_air_inst_op(Ins),
+                Args,
+                xa_air_inst_facts(Ins),
+                xa_air_inst_src(Ins),
+                al_cons(["fxuse", true], xa_air_inst_attrs(Ins))
+            );
+        false -> Ins
     end.
 
 %% Alien semantics helpers

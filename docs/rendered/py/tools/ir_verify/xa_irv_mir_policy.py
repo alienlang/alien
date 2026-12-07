@@ -1408,11 +1408,16 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
         else:
             return -1
     elif al_equal(__xar_case_k, 118):
-        if (al_equal(nm, "rt_b_vec_ref") or al_equal(nm, "rt_b_vec_make")):
+        if (al_equal(nm, "rt_b_vec_ref") or
+            al_equal(nm, "rt_b_vec_make") or
+            al_equal(nm, "rt_b_vecx_append") or
+            al_equal(nm, "rt_b_vecx_push") or
+            al_equal(nm, "rt_b_vecx_take") or
+            al_equal(nm, "rt_b_vecx_drop")):
             return 2
-        elif al_equal(nm, "rt_b_vec_set"):
+        elif (al_equal(nm, "rt_b_vec_set") or al_equal(nm, "rt_b_vecx_sub")):
             return 3
-        elif (al_equal(nm, "rt_b_vecp") or al_equal(nm, "rt_b_vec_len")):
+        elif (al_equal(nm, "rt_b_vecp") or al_equal(nm, "rt_b_vec_len") or al_equal(nm, "rt_b_vecx_tail")):
             return 1
         else:
             return -1

@@ -990,11 +990,11 @@ func xalPureSpecialP(op any) any {
 func xalBuiltinArityRange(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("/"), alSym("mod"), alSym("fx+"), alSym("fx*"), alSym("fx/"), alSym("fxmod"), alSym("fxand"), alSym("fxor"), alSym("fxxor"), alSym("fxshl"), alSym("fxshr"), alSym("fxmulhi"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("fx="), alSym("eq"), alSym("equal"), alSym("cons"), alSym("nth"), alSym("assoc"), alSym("member"), alSym("vec-ref"), alSym("i64-vec-make"), alSym("i64-vec-ref"), alSym("f32-vec-make"), alSym("f32-vec-ref"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-ref"), alSym("i32-vec-add"), alSym("i32-vec-dot"), alSym("u8-vec-make"), alSym("u8-vec-ref"), alSym("map-get"), alSym("map-has"), alSym("map-del"), alSym("get"), alSym("has"), alSym("del"), alSym("char-code-at"), alSym("byte"), alSym("at"), alSym("list-head-or"):
+	case alSym("/"), alSym("mod"), alSym("fx+"), alSym("fx*"), alSym("fx/"), alSym("fxmod"), alSym("fxand"), alSym("fxor"), alSym("fxxor"), alSym("fxshl"), alSym("fxshr"), alSym("fxmulhi"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("fx="), alSym("eq"), alSym("equal"), alSym("cons"), alSym("nth"), alSym("assoc"), alSym("member"), alSym("vec-ref"), alSym("vec-append"), alSym("vec-push"), alSym("vec-take"), alSym("vec-drop"), alSym("i64-vec-make"), alSym("i64-vec-ref"), alSym("f32-vec-make"), alSym("f32-vec-ref"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-ref"), alSym("i32-vec-add"), alSym("i32-vec-dot"), alSym("u8-vec-make"), alSym("u8-vec-ref"), alSym("map-get"), alSym("map-has"), alSym("map-del"), alSym("get"), alSym("has"), alSym("del"), alSym("char-code-at"), alSym("byte"), alSym("at"), alSym("list-head-or"):
 		return alCons(2, 2)
-	case alSym("car"), alSym("cdr"), alSym("cadr"), alSym("cddr"), alSym("caar"), alSym("cdar"), alSym("reverse"), alSym("length"), alSym("null"), alSym("not"), alSym("pairp"), alSym("numberp"), alSym("fixnump"), alSym("symbolp"), alSym("stringp"), alSym("vecp"), alSym("mapp"), alSym("pidp"), alSym("i64-vecp"), alSym("f64-vecp"), alSym("f32-vecp"), alSym("i32-vecp"), alSym("u8-vecp"), alSym("vec-len"), alSym("i64-vec-from-list"), alSym("i64-vec-len"), alSym("i64-vec-sum"), alSym("i64-popcnt"), alSym("i64-ctz"), alSym("i64-clz"), alSym("f32-vec-from-list"), alSym("f32-vec-len"), alSym("i32-vec-from-list"), alSym("i32-vec-len"), alSym("i32-vec-sum"), alSym("u8-vec-from-list"), alSym("u8-vec-len"), alSym("u8-vec-sum"), alSym("map-len"), alSym("string-length"), alSym("symbol-to-string"), alSym("string-to-symbol"), alSym("sym"), alSym("number-to-string"), alSym("str"), alSym("string-to-number"), alSym("int"), alSym("len"):
+	case alSym("car"), alSym("cdr"), alSym("cadr"), alSym("cddr"), alSym("caar"), alSym("cdar"), alSym("reverse"), alSym("length"), alSym("null"), alSym("not"), alSym("pairp"), alSym("numberp"), alSym("fixnump"), alSym("symbolp"), alSym("stringp"), alSym("vecp"), alSym("mapp"), alSym("pidp"), alSym("i64-vecp"), alSym("f64-vecp"), alSym("f32-vecp"), alSym("i32-vecp"), alSym("u8-vecp"), alSym("vec-len"), alSym("vec-tail"), alSym("i64-vec-from-list"), alSym("i64-vec-len"), alSym("i64-vec-sum"), alSym("i64-popcnt"), alSym("i64-ctz"), alSym("i64-clz"), alSym("f32-vec-from-list"), alSym("f32-vec-len"), alSym("i32-vec-from-list"), alSym("i32-vec-len"), alSym("i32-vec-sum"), alSym("u8-vec-from-list"), alSym("u8-vec-len"), alSym("u8-vec-sum"), alSym("map-len"), alSym("string-length"), alSym("symbol-to-string"), alSym("string-to-symbol"), alSym("sym"), alSym("number-to-string"), alSym("str"), alSym("string-to-number"), alSym("int"), alSym("len"):
 		return alCons(1, 1)
-	case alSym("vec-set"), alSym("i64-vec-set"), alSym("f32-vec-set"), alSym("i32-vec-set"), alSym("u8-vec-set"), alSym("u8-vec-find"), alSym("map-put"), alSym("put"), alSym("substring"), alSym("sub"), alSym("map-get-or"), alSym("get-or"), alSym("vec-get-or"):
+	case alSym("vec-set"), alSym("vec-sub"), alSym("i64-vec-set"), alSym("f32-vec-set"), alSym("i32-vec-set"), alSym("u8-vec-set"), alSym("u8-vec-find"), alSym("map-put"), alSym("put"), alSym("substring"), alSym("sub"), alSym("map-get-or"), alSym("get-or"), alSym("vec-get-or"):
 		return alCons(3, 3)
 	case alSym("make-map"):
 		return alCons(0, 0)
@@ -1183,6 +1183,18 @@ func xalPureBuiltinP(op any) any {
 	case alSym("vec-len"):
 		return true
 	case alSym("vec-get-or"):
+		return true
+	case alSym("vec-append"):
+		return true
+	case alSym("vec-push"):
+		return true
+	case alSym("vec-sub"):
+		return true
+	case alSym("vec-take"):
+		return true
+	case alSym("vec-drop"):
+		return true
+	case alSym("vec-tail"):
 		return true
 	case alSym("i64-vec-make"):
 		return true
@@ -1416,7 +1428,8 @@ func xalValidLetBindsEffP(binds any, tmap any, epset any) any {
 			if ((!(lp == nil)) &&
 				((alAt(lp, 1) == nil) ||
 					(alTruthy(xalTypeExprPWithEff(alAt(lp, 2), tmap, epset, true, true)) &&
-						alTruthy(xalTypePureOkP(alAt(lp, 2)))))) {
+						alTruthy(xalTypePureOkP(alAt(lp, 2))) &&
+						(!(alTruthy(xalT21cTypeHasLinP(alAt(lp, 2)))))))) {
 				return xalValidLetBindsEffP(alTail(binds), tmap, epset)
 			} else {
 				return nil
@@ -1460,7 +1473,8 @@ func xalValidMvBindersP(bnds any, tmap any, epset any, seen any) any {
 			if ((!(alHas(seen, key))) &&
 				((alAt(lp, 1) == nil) ||
 					(alTruthy(xalTypeExprPWithEff(alAt(lp, 2), tmap, epset, nil, true)) &&
-						alTruthy(xalTypePureOkP(alAt(lp, 2)))))) {
+						alTruthy(xalTypePureOkP(alAt(lp, 2))) &&
+						(!(alTruthy(xalT21cTypeHasLinP(alAt(lp, 2)))))))) {
 				return xalValidMvBindersP(alTail(bnds), tmap, epset, alPut(seen, key, true))
 			} else {
 				return nil
@@ -3417,6 +3431,12 @@ func xalSplitRetRefinementIn(rawret any, tmap any, epset any, resIsTp any) any {
 					alTruthy(xalTypeExprPWithEff(p0, tmap, epset, nil, true))) {
 					return alCons(rawret, nil)
 				} else if (alTruthy(mres) || alTruthy(xalRetPredHeadP(p0))) {
+					return alCons(t0, p0)
+				} else {
+					return alCons(rawret, nil)
+				}
+			} else if alTruthy(xalPackedVecBaseP(xalUnbangTypeStr(t0))) {
+				if (alTruthy(mres) || alTruthy(xalRetPredHeadP(p0))) {
 					return alCons(t0, p0)
 				} else {
 					return alCons(rawret, nil)
