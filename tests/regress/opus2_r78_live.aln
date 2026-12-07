@@ -41,15 +41,6 @@
 (def- r78-lam ((nm str) (prog str) (v str) (msg str)) -> (list str)
   (list nm prog msg msg msg msg msg (cat "=" v) (cat "=" v) msg "*" "*" msg msg msg msg))
 
-;; `c` with its `--xao-cache` expectation (tier 11) unchecked: that tier cannot compile the `pvec` element-check loop
-;; the desugaring appends (`Unbound variable: xa-pvec-len`, for a top-level `(pvec (i64 p ...))` parameter too).
-(def- r78-no-xao ((c (list str))) -> (list str)
-  (r78-set-at c 13 "*" 0 nil))
-
-;; `c` with its item at index `k` replaced by `v`, from index `i` on, onto the reversed prefix `acc`.
-(def- r78-set-at ((c (list str)) (k i64) (v str) (i i64) (acc (list str))) -> (list str)
-  (if (null c) (reverse acc) (r78-set-at (cdr c) k v (+ i 1) (cons (if (fx= i k) v (car c)) acc))))
-
 ;; The module prelude: a private helper `lim` that a parameter or local of the same name must hide.
 (def- r78-lim () -> str
   "(module m\n  (export f)\n  (def- lim ((n i64)) -> bool t)\n")
@@ -76,12 +67,11 @@
 (import m)
 (def main () -> i64 (m/f -5))")
         "1" lam)
-      (r78-no-xao
-        (r78-lam "lam-pvec-lex"
-          (cat (r78-lim) (cat "  (def f ((lim (fn (i64) bool)) (x i64)) -> i64
+      (r78-lam "lam-pvec-lex"
+        (cat (r78-lim) (cat "  (def f ((lim (fn (i64) bool)) (x i64)) -> i64
     (pvec-len (funcall (lambda ((y i64)) -> (pvec (i64 p (funcall lim p))) (pvec-push (pvec-empty) y)) x))))\n"
-                           (r78-lim-main "")))
-          "1" lam))
+                         (r78-lim-main "")))
+        "1" lam)
       (r78-cc "def-vec-lex"
         (cat (r78-lim) (cat "  (def f ((lim (fn (i64) bool)) (x i64)) -> (vec (i64 p (funcall lim p))) (vec x)))\n"
                          (r78-lim-main "len")))
@@ -90,13 +80,12 @@
         (cat (r78-lim) (cat "  (def f ((lim (fn (i64) bool)) (x i64)) -> (list (i64 p (funcall lim p))) (list x)))\n"
                          (r78-lim-main "len")))
         "1" ens)
-      (r78-no-xao
-        (r78-cc "def-pvec-lex"
-          (cat (r78-lim)
-            (cat "  (def f ((lim (fn (i64) bool)) (x i64)) -> (pvec (i64 p (funcall lim p)))
+      (r78-cc "def-pvec-lex"
+        (cat (r78-lim)
+          (cat "  (def f ((lim (fn (i64) bool)) (x i64)) -> (pvec (i64 p (funcall lim p)))
     (pvec-push (pvec-empty) x)))\n"
-              (r78-lim-main "pvec-len")))
-          "1" ens)))))
+            (r78-lim-main "pvec-len")))
+        "1" ens))))
 
 ;; The module prelude: a private helper `p` that an element spec's binder `p` must not become.
 (def- r78-p () -> str
