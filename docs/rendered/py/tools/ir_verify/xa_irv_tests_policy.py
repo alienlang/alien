@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -252,10 +252,73 @@ def xav_pol_pos_cases() -> list[Any]:
         ]
     ]
 
+# Jump-table fixture (Opus R107): `pre` leaves the index in rax, then `cmp r11, 2; jae` bounds r11 and the table load
+# indexes with rax. The x86-64 peephole leaves this shape after forwarding a spilled switch scrutinee into
+# `mov rax, r11` (mat_hyper -O2): rax is bounded only while it is a same-block copy of r11.
+# local
+def xav_pol_jtbl_copy_dump(p: str, pre: list[Any]) -> list[Any]:
+    f = ("xfn_" + p)
+    jt = ("xjtbl_" + p)
+    ja = ("xjta_" + p)
+    jd = ("xjtd_" + p)
+    return xav_pol_jtbl_dump(f, 0, append(
+        [[0, f], [18, 5], [1, 5, 4], [20, 0]],
+        append(
+            pre,
+            [
+                [10, 11, 2],
+                [5, "ae", jd],
+                [15, 11, jt],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, ja],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, jd],
+                [4, 0, 15],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]
+        )
+    ), [[jt, ja, jd]])
+
+# Jump-table index copies (Opus R107): the bound of a compared register also covers its same-block copy.
+# local
+def xav_pol_pos_jtbl_copy_cases() -> list[Any]:
+    return [
+        [
+            "v1-pos-jtbl-copy-of-compared",
+            True,
+            xav_pol_jtbl_copy_dump("v1cp1", [[1, 11, 0], [36, 11, 3], [1, 0, 11]])
+        ],
+        ["v1-pos-jtbl-compared-is-copy", True, xav_pol_jtbl_copy_dump("v1cp2", [[36, 0, 3], [1, 11, 0]])]
+    ]
+
 # Negative Phase V1.1 jump-table bounds fixtures: `(name strict-only-p dump expected-substr)`.
 # local
 def xav_pol_neg_jtbl_cases() -> list[Any]:
     return [
+        [
+            "v1-neg-jtbl-copy-index-rewritten",
+            None,
+            xav_pol_jtbl_copy_dump("v1cn1", [[1, 11, 0], [36, 11, 3], [1, 0, 11], [36, 0, 1]]),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v1-neg-jtbl-copy-source-rewritten",
+            None,
+            xav_pol_jtbl_copy_dump("v1cn2", [[1, 11, 0], [36, 11, 3], [1, 0, 11], [11, 11, 1]]),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v1-neg-jtbl-copy-before-join",
+            None,
+            xav_pol_jtbl_copy_dump("v1cn3", [[1, 11, 0], [36, 11, 3], [10, 0, 0], [5, "ne", 7201], [1, 0, 11], [0, 7201]]),
+            "not proven in [0, 2)"
+        ],
         [
             "v1-neg-jtbl-test-ri",
             None,
@@ -2941,6 +3004,52 @@ def xav_pol_clo_pop_push(p: str) -> list[Any]:
 def xav_pol_clo_add_rsp_push(p: str) -> list[Any]:
     return xav_pol_clo_slot_clob(p, 1, [[18, 5], [1, 5, 4], [20, 1], [12, 4, 24], [3, 5, -16, 7], [3, 5, -32, 7]], -32, [[11, 4, 8], [18, 6]])
 
+# Label-crossing closure fixture (Opus R107): `<p>f` copies its closure rdi to r8, runs `pre` (whose paths reach the
+# numeric label `lbl`), then at `lbl` guards rdi (closure tag, exact arity 0) and dispatches through the copy r8. It
+# passes exactly when every path into `lbl` is the scanned one, so r8 still holds the guarded closure (-O2 untyped
+# higher-order calls copy the closure in the entry block, before the label of the call block).
+# local
+def xav_pol_clo_cross(p: str, pre: list[Any], lbl: int) -> list[Any]:
+    return xav_pol_clo_fixture(p, 0, append(
+        [[18, 5], [1, 5, 4], [20, 0], [1, 8, 7]],
+        append(
+            pre,
+            [
+                [0, lbl],
+                [14, 10, 7, -4],
+                [13, 10, 7],
+                [5, "ne", "rt_type_err"],
+                [2, 10, 7, 12],
+                [10, 10, 0],
+                [5, "ne", "rt_type_err"],
+                [1, 10, 8],
+                [2, 0, 8, 4],
+                [59, 0],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]
+        )
+    ))
+
+# Tag check of r8 as a closure (tag 4), so the forward closure CFI accepts a later dispatch through it.
+# local
+def xav_pol_clo_tag_r8() -> list[Any]:
+    return [[14, 11, 8, -4], [13, 11, 7], [5, "ne", "rt_type_err"]]
+
+# r8 := another closure (a word loaded through rdi), tag-checked.
+# local
+def xav_pol_clo_other_r8() -> list[Any]:
+    return cons([2, 8, 7, 7], xav_pol_clo_tag_r8())
+
+# xav-pol-clo-cross with the jump-table metadata `jtbls` on `<p>f`.
+# local
+def xav_pol_clo_cross_jt(p: str, pre: list[Any], lbl: int, jtbls: list[Any]) -> list[Any]:
+    d = xav_pol_clo_cross(p, pre, lbl)
+    fs = nth(4, d)
+    return [nth(0, d), nth(1, d), nth(2, d), nth(3, d), [nth(0, fs), nth(1, fs), append(nth(2, fs), [jtbls])]]
+
 # Positive closure-arity regressions (Opus-2 R82): compiled dispatches whose arity guard tests a copy of the closure
 # register, or a reload of the frame slot the dispatch reloads, take only their proven arguments.
 # local
@@ -3020,7 +3129,13 @@ def xav_pol_pos_clo_cases() -> list[Any]:
                 [19, 5],
                 [21]
             ])
-        ]
+        ],
+        [
+            "clo-pos-label-single-jcc-pred",
+            True,
+            xav_pol_clo_cross("xfn_clop4", [[10, 7, 7], [5, "ne", 7101], [4, 0, 7], [1, 4, 5], [19, 5], [21]], 7101)
+        ],
+        ["clo-pos-label-fallthrough-only", True, xav_pol_clo_cross("xfn_clop5", None, 7102)]
     ]
 
 # Negative closure-arity regressions (Opus-2 R82): a guard that may test another object proves nothing, so the
@@ -3141,6 +3256,86 @@ def xav_pol_neg_clo_cases() -> list[Any]:
             True,
             xav_pol_clo_slot_clob("xfn_clon9", 0, [[18, 5], [1, 5, 4], [20, 0], [18, 7]], -16, [[11, 5, 0]]),
             "call-clobbered register passed in rcx to xfn_clon9f"
+        ],
+        [
+            "clo-neg-label-second-branch",
+            None,
+            xav_pol_clo_cross("xfn_clon10", append(
+                [[10, 7, 7], [5, "ne", 7110]],
+                append(
+                    xav_pol_clo_other_r8(),
+                    cons([7, 7103], cons([0, 7110], append(xav_pol_clo_tag_r8(), [[7, 7103]])))
+                )
+            ), 7103),
+            "call-clobbered register passed in rcx to xfn_clon10f"
+        ],
+        [
+            "clo-neg-label-branch-and-fallthrough",
+            None,
+            xav_pol_clo_cross("xfn_clon11", append(xav_pol_clo_tag_r8(), append([[10, 7, 7], [5, "ne", 7104]], xav_pol_clo_other_r8())), 7104),
+            "call-clobbered register passed in rcx to xfn_clon11f"
+        ],
+        [
+            "clo-neg-label-jtbl-arm",
+            None,
+            xav_pol_clo_cross_jt("xfn_clon13", append(
+                xav_pol_clo_tag_r8(),
+                append(
+                    [[10, 7, 7], [5, "ne", 7106]],
+                    append(xav_pol_clo_other_r8(), [[4, 0, 1], [15, 11, "xjtbl_clon13"], [44, 11, 11, 0], [60, 11]])
+                )
+            ), 7106, [["xjtbl_clon13", ".L#7106", ".L#7106"]]),
+            "call-clobbered register passed in rcx to xfn_clon13f"
+        ],
+        [
+            "clo-neg-label-key-alias-branch",
+            None,
+            xav_pol_clo_cross("xfn_clon15", append(
+                xav_pol_clo_tag_r8(),
+                append([[10, 7, 7], [5, "ne", 7108]], append(xav_pol_clo_other_r8(), [[7, ".L#7108"]]))
+            ), 7108),
+            "call-clobbered register passed in rcx to xfn_clon15f"
+        ],
+        [
+            "clo-neg-label-lea-rip",
+            None,
+            xav_pol_clo_cross("xfn_clon14", append(
+                xav_pol_clo_tag_r8(),
+                append(
+                    [[10, 7, 7], [5, "ne", 7107]],
+                    append(xav_pol_clo_other_r8(), [[15, 11, 7107], [4, 0, 7], [1, 4, 5], [19, 5], [21]])
+                )
+            ), 7107),
+            "call-clobbered register passed in rcx to xfn_clon14f"
+        ],
+        [
+            "clo-neg-label-guard-taken-edge",
+            None,
+            xav_pol_clo_fixture("xfn_clon12", 0, [
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [1, 8, 7],
+                [14, 10, 7, -4],
+                [13, 10, 7],
+                [5, "ne", "rt_type_err"],
+                [2, 10, 7, 12],
+                [10, 10, 0],
+                [5, "ne", 7105],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, 7105],
+                [1, 10, 8],
+                [2, 0, 8, 4],
+                [59, 0],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon12f"
         ]
     ]
 
@@ -4055,7 +4250,10 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
             xav_pol_pos_v2_cases(),
             append(
                 xav_pol_pos_v3_cases(),
-                append(xav_pol_pos_arity_cases(), append(xav_pol_pos_clo_cases(), xav_pol_pos_s1_cases()))
+                append(
+                    xav_pol_pos_arity_cases(),
+                    append(xav_pol_pos_clo_cases(), append(xav_pol_pos_s1_cases(), xav_pol_pos_jtbl_copy_cases()))
+                )
             )
         )
     ))

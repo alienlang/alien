@@ -3517,7 +3517,7 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 		}
 	}
 }()
-			ubBlk, ubReg, ubLim := func() any { if alTruthy(needUbnd) { return xavUbndBranchEdge(imap, s, e, l2b, nb1) }; return alValues(-1, -1, 0) }()
+			ubBlk, ubReg, ubLim, ubCopy := func() any { if alTruthy(needUbnd) { return xavUbndBranchEdge(imap, s, e, l2b, nb1) }; return alValues(-1, -1, 0, -1) }()
 			return true, []any{
 				s,
 				e,
@@ -3551,6 +3551,7 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 						}
 					}(),
 				),
+				ubCopy,
 			}
 		}
 	}
@@ -3646,7 +3647,8 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, lli
 					nil,
 				)
 				ubBlk := alAt(desc, 12)
-				ubEdges0 := func() any { if (ubBlk < 0) { return fxEdges }; return xavUbndMarkEdges(fxEdges, ubBlk, alAt(desc, 13), alAt(desc, 14), nil) }()
+				ubEdges1 := func() any { if (ubBlk < 0) { return fxEdges }; return xavUbndMarkEdges(fxEdges, ubBlk, alAt(desc, 13), alAt(desc, 14), nil) }()
+				ubEdges0 := func() any { if ((ubBlk < 0) || (alAt(desc, 18) < 0)) { return ubEdges1 }; return xavUbndMarkEdges(ubEdges1, ubBlk, alAt(desc, 18), alAt(desc, 14), nil) }()
 				ubEdges := func() any { if (alAt(desc, 17) == nil) { return ubEdges0 }; return xavAmirMarkCloEdges(ubEdges0, alAt(desc, 17), nil) }()
 				allEdges := func() any {
 					if (alLen(alAt(outSt, 10)) == 0) {

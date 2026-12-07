@@ -2893,7 +2893,11 @@ fn xav_amir_blk_desc(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
         }
     }
 };
-            let (ub_blk, ub_reg, ub_lim) = (if al_truthy(&(need_ubnd)) { xav_ubnd_branch_edge(imap, s, e, l2b, nb1) } else { (-1, -1, 0) });
+            let (ub_blk, ub_reg, ub_lim, ub_copy) = if al_truthy(&(need_ubnd)) {
+    xav_ubnd_branch_edge(imap, s, e, l2b, nb1)
+} else {
+    (-1, -1, 0, -1)
+};
             (true, vec![
                 s,
                 e,
@@ -2926,7 +2930,8 @@ fn xav_amir_blk_desc(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
                             None
                         }
                     }
-                )
+                ),
+                ub_copy
             ])
         }
     }
@@ -2974,10 +2979,15 @@ pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiBlkVec, imap: XaiInstV
                 let nb1 = al_wrap((b + 1));
                 let fx_edges = xav_amir_make_edges_fx(succs, out_st, nb1, al_at(desc, 7), al_at(desc, 8), al_at(desc, 11), al_at(desc, 9), al_at(desc, 10), al_at(desc, 15), al_at(desc, 16), None);
                 let ub_blk = al_at(desc, 12);
-                let ub_edges0 = if (ub_blk < 0) {
+                let ub_edges1 = if (ub_blk < 0) {
                     fx_edges
                 } else {
                     xav_ubnd_mark_edges(fx_edges, ub_blk, al_at(desc, 13), al_at(desc, 14), None)
+                };
+                let ub_edges0 = if ((ub_blk < 0) || (al_at(desc, 18) < 0)) {
+                    ub_edges1
+                } else {
+                    xav_ubnd_mark_edges(ub_edges1, ub_blk, al_at(desc, 18), al_at(desc, 14), None)
                 };
                 let ub_edges = if (al_at(desc, 17)).is_none() {
                     ub_edges0

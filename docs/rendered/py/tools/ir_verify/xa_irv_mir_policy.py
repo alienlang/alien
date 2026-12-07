@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 113 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 115 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -208,10 +208,45 @@ def xav_ubnd_step_inst(ins: list[Any], ubnds: XaiIntIntMap, um: int) -> tuple[Xa
         else:
             return xav_ubnd_del_mask(ubnds, um, xav_gpr_write_superset(ins))
 
+# Register equal to `r` at the bound's compare through a same-block copy (`s` the block start): scanning back from
+# `i`, the nearest `mov x, r` or `mov r, x` when neither register is written between it and the compare (`wm`, the
+# registers written so far), else -1. The x86-64 peephole forwards a scrutinee spill into a `mov rax, r11` and then
+# reads the compare from r11 while the jump-table load still indexes with rax.
+# local
+def xav_ubnd_copy_partner(imap: XaiInstVec, s: int, i: int, r: int, wm: int) -> int:
+    if (i < s):
+        return -1
+    else:
+        ins = al_at(imap, i)
+        w = xav_gpr_write_superset(ins)
+        d = xav_i1(ins)
+        src = xav_i2(ins)
+        if (al_num_eq(head(ins), 1) and
+            al_truthy(fixnump(d)) and
+            al_truthy(fixnump(src)) and
+            (not al_num_eq(d, src)) and
+            (al_num_eq(d, r) or al_num_eq(src, r))):
+            x = (src if al_num_eq(d, r) else d)
+            if al_num_eq((wm & (xav_bitm(r) | xav_bitm(x))), 0):
+                return x
+            else:
+                return -1
+        elif (not al_num_eq((w & xav_bitm(r)), 0)):
+            return -1
+        else:
+            return xav_ubnd_copy_partner(imap, s, al_wrap((i - 1)), r, (wm | w))
+
 # Detect an adjacent `cmp-ri r, K` (`op 10`, `0 <= K < 2^31`) immediately followed by an unsigned conditional
 # jump (`op 5|6`, cc in ae/a/b/be/e) ending block `[s, e)` with distinct taken and fallthrough blocks.
-# Returns `(values target-blk reg exclusive-ubnd)`, or `(values -1 -1 0)` when no unsigned bound is proved.
+# Returns `(values target-blk reg exclusive-ubnd partner)`, the same bound also holding for `partner` (a copy of `reg`
+# at the compare, xav-ubnd-copy-partner; -1 when none), or `(values -1 -1 0 -1)` when no unsigned bound is proved.
 def xav_ubnd_branch_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int):
+    tb, r, k = xav_ubnd_branch_edge0(imap, s, e, l2b, fall_blk)
+    return (tb, r, k, (-1 if (tb < 0) else xav_ubnd_copy_partner(imap, s, al_wrap((e - 3)), r, 0)))
+
+# xav-ubnd-branch-edge without the copy partner: `(values target-blk reg exclusive-ubnd)` or `(values -1 -1 0)`.
+# local
+def xav_ubnd_branch_edge0(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int):
     i0 = al_wrap((e - 1))
     if (i0 < al_wrap((s + 1))):
         return (-1, -1, 0)
