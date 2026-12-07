@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_rt_data_ir/0, xa_acr_rt_data_labels/0, xa_acr_rt_reloc_targets/0, xa_acr_x64_poll_ir/0, xa_acr_rt_asm_ir/0, xa_acr_rt_asm_ir_r15/0, xa_acr_rt_asm_roots/0, xa_acr_rt_stock_asm_refs/0, xa_acr_rt_forms/0, xa_acr_rt_expected_sigs/0, xa_acr_rt_manifest/0, xa_acr_rt_bclo_fn_lbls/1, xa_acr_selftest_runtime/0]).
 
@@ -90,6 +90,8 @@ xa_acr_rt_data_config_ir(Acc) ->
         quad_data(1),
         label("acr_nursery_bytes"),
         quad_data(16384),
+        label("acr_nursery_max"),
+        quad_data(0),
         label("acr_slab_free"),
         quad_data(0),
         label("acr_slab_lock"),
@@ -528,6 +530,7 @@ xa_acr_rt_data_labels() ->
         "acr_steal_enabled",
         "acr_slab_enabled",
         "acr_nursery_bytes",
+        "acr_nursery_max",
         "acr_slab_free",
         "acr_slab_lock",
         "acr_slab_cur",
@@ -781,7 +784,7 @@ xa_acr_rt_stock_asm_refs() ->
 %% Return static AIR (data ...) forms for ACR env keys, symbols, and diagnostics.
 % local
 xa_acr_rt_data_forms() ->
-    [[data, "acr_d_env_workers", "raw", "ALIEN_ACR_WORKERS="], [data, "acr_d_env_budget", "raw", "ALIEN_ACR_BUDGET="], [data, "acr_d_env_stack_kb", "raw", "ALIEN_ACR_STACK_KB="], [data, "acr_d_env_max_live", "raw", "ALIEN_ACR_MAX_LIVE="], [data, "acr_d_env_max_mbox", "raw", "ALIEN_ACR_MAX_MBOX="], [data, "acr_d_env_fsgsbase", "raw", "ALIEN_ACR_FSGSBASE="], [data, "acr_d_env_pool_cap", "raw", "ALIEN_ACR_POOL_CAP="], [data, "acr_d_env_work_steal", "raw", "ALIEN_ACR_WORK_STEAL="], [data, "acr_d_env_slab", "raw", "ALIEN_ACR_SLAB="], [data, "acr_d_env_guard_pages", "raw", "ALIEN_ACR_GUARD_PAGES="], [data, "acr_d_env_nursery_kb", "raw", "ALIEN_ACR_NURSERY_KB="], [data, "acr_d_env_sim_seed", "raw", "ALIEN_ACR_SIM_SEED="], [data, "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="], [data, "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="], [data, "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="], [data, "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="], [data, "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="], [data, "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="], [data, "acr_d_wake_stat_names", "raw", ("ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n" ++ "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n")], [data, "acr_d_auxv_path", "raw", "/proc/self/auxv"], [data, "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"], [data, "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"], [data, "acr_d_down_normal", "raw", [5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 6, 0, 0, 0, 110, 111, 114, 109, 97, 108]], [data, "acr_d_down_error", "raw", [5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 101, 114, 114, 111, 114, 0]], [data, "acr_d_sym_ok", "string", "ok"], [data, "acr_d_sym_err", "string", "err"], [data, "acr_d_sym_down", "string", "down"], [data, "acr_d_sym_normal", "string", "normal"], [data, "acr_d_sym_error", "string", "error"], [data, "acr_d_sym_noproc", "string", "noproc"], [data, "acr_d_msg_not_pid", "string", "Expected pid\n"], [data, "acr_d_msg_sched_err", "string", "ACR scheduler initialization error\n"], [data, "acr_d_msg_spawn_err", "string", "ACR actor spawn error\n"], [data, "acr_d_spawn_list", "string", "spawn: expected proper list, got "], [data, "acr_d_msg_max_live", "string", "ACR max live actors limit exceeded\n"], [data, "acr_d_msg_cap_err", "string", "ACR actor capture copy error\n"], [data, "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"], [data, "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"], [data, "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"], [data, "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"], [data, "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"], [data, "acr_d_msg_mv_timeout", "string", "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n"], [data, "acr_d_msg_mv_kind", "string", "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n"], [data, "acr_d_msg_mv_remap", "string", "ACR linear send: heap pages could not be restored after a failed remap"], [data, "acr_d_msg_unser", "string", "Unserializable message value\n"], [data, "acr_d_err_pfx", "string", "Error: "], [data, "acr_d_nl", "string", "\n"]].
+    [[data, "acr_d_env_workers", "raw", "ALIEN_ACR_WORKERS="], [data, "acr_d_env_budget", "raw", "ALIEN_ACR_BUDGET="], [data, "acr_d_env_stack_kb", "raw", "ALIEN_ACR_STACK_KB="], [data, "acr_d_env_max_live", "raw", "ALIEN_ACR_MAX_LIVE="], [data, "acr_d_env_max_mbox", "raw", "ALIEN_ACR_MAX_MBOX="], [data, "acr_d_env_fsgsbase", "raw", "ALIEN_ACR_FSGSBASE="], [data, "acr_d_env_pool_cap", "raw", "ALIEN_ACR_POOL_CAP="], [data, "acr_d_env_work_steal", "raw", "ALIEN_ACR_WORK_STEAL="], [data, "acr_d_env_slab", "raw", "ALIEN_ACR_SLAB="], [data, "acr_d_env_guard_pages", "raw", "ALIEN_ACR_GUARD_PAGES="], [data, "acr_d_env_nursery_kb", "raw", "ALIEN_ACR_NURSERY_KB="], [data, "acr_d_env_nursery_max", "raw", "ALIEN_ACR_NURSERY_MAX="], [data, "acr_d_env_sim_seed", "raw", "ALIEN_ACR_SIM_SEED="], [data, "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="], [data, "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="], [data, "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="], [data, "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="], [data, "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="], [data, "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="], [data, "acr_d_wake_stat_names", "raw", ("ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n" ++ "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n")], [data, "acr_d_auxv_path", "raw", "/proc/self/auxv"], [data, "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"], [data, "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"], [data, "acr_d_down_normal", "raw", [5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 6, 0, 0, 0, 110, 111, 114, 109, 97, 108]], [data, "acr_d_down_error", "raw", [5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 101, 114, 114, 111, 114, 0]], [data, "acr_d_sym_ok", "string", "ok"], [data, "acr_d_sym_err", "string", "err"], [data, "acr_d_sym_down", "string", "down"], [data, "acr_d_sym_normal", "string", "normal"], [data, "acr_d_sym_error", "string", "error"], [data, "acr_d_sym_noproc", "string", "noproc"], [data, "acr_d_msg_not_pid", "string", "Expected pid\n"], [data, "acr_d_msg_sched_err", "string", "ACR scheduler initialization error\n"], [data, "acr_d_msg_spawn_err", "string", "ACR actor spawn error\n"], [data, "acr_d_spawn_list", "string", "spawn: expected proper list, got "], [data, "acr_d_msg_max_live", "string", "ACR max live actors limit exceeded\n"], [data, "acr_d_msg_cap_err", "string", "ACR actor capture copy error\n"], [data, "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"], [data, "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"], [data, "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"], [data, "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"], [data, "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"], [data, "acr_d_msg_mv_timeout", "string", "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n"], [data, "acr_d_msg_mv_kind", "string", "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n"], [data, "acr_d_msg_mv_remap", "string", "ACR linear send: heap pages could not be restored after a failed remap"], [data, "acr_d_msg_unser", "string", "Unserializable message value\n"], [data, "acr_d_err_pfx", "string", "Error: "], [data, "acr_d_nl", "string", "\n"]].
 
 %% Emit minor-GC block transfer helper used by rt_acr_park_evac.
 % local
@@ -826,6 +829,105 @@ xa_acr_rt_abi_park_gc_move() ->
                     [store, i64, ['i64->ptr', tc], 168, g3],
                     [ret, written]
                 ]
+            ]
+        ]
+    ].
+
+%% Emit nursery resizing for exhausted and cleanly parked slab actors.
+% local
+xa_acr_rt_nursery_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_nursery_grow",
+            [[ns, i64], [size, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [tc, i64, ['tc-load', base]],
+                    [cap, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_max"]], 0]],
+                    [base_size, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_bytes"]], 0]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', [load, i64, ['i64->ptr', tc], 122904], 0],
+                        ['==', ns, 0],
+                        ['u<', size, base_size],
+                        ['u>=', size, cap],
+                        ['u<', ['tc-load', 'gc-bytes-alloc'], [shl, size, 2]],
+                        ['!=', ['tc-load', sandbox], 0],
+                        ['==', [load, i64, ['i64->ptr', tc], 122896], 0]
+                    ],
+                    [ret, 0]
+                ],
+                [
+                    'let*',
+                    [
+                        [act, i64, [load, i64, ['i64->ptr', tc], 122888]],
+                        [stk, i64, ['if', ['==', act, 0], 0, [load, i64, ['i64->ptr', act], 40]]]
+                    ],
+                    ['if', ['==', stk, 0], [ret, 0]],
+                    [
+                        'let*',
+                        [
+                            [cns, i64, ['+', ['+', stk, [load, i64, ['i64->ptr', act], 48]], 3456]],
+                            [next, i64, ['if', ['u<', [shl, size, 1], cap], [shl, size, 1], cap]],
+                            [mem, i64, [sys, mmap, 0, next, 3, 34, -1, 0]]
+                        ],
+                        ['if', ['or', ['<=', mem, 0], ['u>', mem, -4096]], [ret, 0]],
+                        [
+                            'if',
+                            ['==', ns, cns],
+                            ['call-void', "rt_acr_madvise_inward", ns, ['+', ns, size]],
+                            ['sys-void', munmap, ns, size]
+                        ],
+                        ['tc-store', 'nursery-start', mem],
+                        ['tc-store', 'nursery-end', ['+', mem, next]],
+                        ['tc-store', 'nursery-size', next],
+                        [ret, mem]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nursery_unspill",
+            [[cns, i64], [base_size, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[ns, i64, ['tc-load', 'nursery-start']]],
+                ['if', ['or', ['==', ns, 0], ['==', ns, cns]], [ret]],
+                [
+                    'if',
+                    ['or', ['!=', ['hp-get'], ns], ['!=', ['tc-load', 'remset-count'], 0]],
+                    [
+                        'let',
+                        [[tc, i64, ['tc-load', base]]],
+                        [store, i64, ['i64->ptr', tc], 122904, 1],
+                        ['call-void', "rt_gc_entry"],
+                        [store, i64, ['i64->ptr', tc], 122904, 0]
+                    ]
+                ],
+                ['set!', ns, ['tc-load', 'nursery-start']],
+                [
+                    'if',
+                    ['or', ['==', ns, cns], ['!=', ['hp-get'], ns], ['!=', ['tc-load', 'remset-count'], 0]],
+                    [ret]
+                ],
+                ['sys-void', munmap, ns, ['tc-load', 'nursery-size']],
+                ['tc-store', 'nursery-start', cns],
+                ['tc-store', 'nursery-end', ['+', cns, base_size]],
+                ['tc-store', 'nursery-size', base_size],
+                ['hp-set', cns],
+                ['hl-set', ['+', cns, base_size]]
             ]
         ]
     ].
@@ -905,8 +1007,6 @@ xa_acr_rt_abi_park_evac() ->
                         'if',
                         [
                             'or',
-                            ['!=', [load, i64, ['i64->ptr', tc], 16], cns],
-                            ['!=', [load, i64, ['i64->ptr', tc], 24], ['+', cns, nsz]],
                             ['!=', [load, i64, ['i64->ptr', tc], 120], ['+', cns, nsz]],
                             ['!=', [load, i64, ['i64->ptr', tc], 136], 512],
                             ['!=', [load, i64, ['i64->ptr', tc], 64], 0],
@@ -949,6 +1049,16 @@ xa_acr_rt_abi_park_evac() ->
                             [ret]
                         ]
                     ],
+                    ['if', ['!=', ['tc-load', 'nursery-start'], cns], ['call-void', "rt_acr_nursery_unspill", cns, nsz]],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['!=', ['tc-load', 'nursery-start'], cns],
+                            ['!=', ['tc-load', 'nursery-end'], ['+', cns, nsz]]
+                        ],
+                        [ret]
+                    ],
                     [
                         'let',
                         [
@@ -989,7 +1099,12 @@ xa_acr_rt_abi_park_evac() ->
                             [
                                 'if',
                                 ['!=', os, 0],
-                                ['call-void', "rt_gc_entry"],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', tc], 122904, 1],
+                                    ['call-void', "rt_gc_entry"],
+                                    [store, i64, ['i64->ptr', tc], 122904, 0]
+                                ],
                                 [
                                     'let',
                                     [
@@ -3131,6 +3246,7 @@ xa_acr_rt_forms() ->
             xa_acr_rt_core_routines(),
             xa_acr_rt_sched_routines(),
             xa_acr_rt_abi_routines(),
+            xa_acr_rt_nursery_routines(),
             xa_acr_rt_gate_links(xa_acr_links_routines(), nil),
             [xa_air_rt_w1s_rt_gc_run_form_for(true)]
         ]
@@ -3162,6 +3278,8 @@ xa_acr_rt_expected_sigs_w9b() ->
         ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], nil],
         ["rt_acr_old_pool_drain", nil, nil],
         ["rt_acr_gc_run", nil, nil],
+        ["rt_acr_nursery_grow", ["i64", "i64"], ["i64"]],
+        ["rt_acr_nursery_unspill", ["i64", "i64"], nil],
         ["rt_acr_auxv_ehdr", nil, ["i64"]],
         ["rt_acr_vdso_cstr_eq", ["i64", "i64"], ["i64"]],
         ["rt_acr_vdso_gnu_nsyms", ["i64"], ["i64"]],

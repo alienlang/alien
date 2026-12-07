@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -114,6 +114,8 @@ def xa_acr_rt_data_config_ir(acc):
         quad_data(1),
         label("acr_nursery_bytes"),
         quad_data(16384),
+        label("acr_nursery_max"),
+        quad_data(0),
         label("acr_slab_free"),
         quad_data(0),
         label("acr_slab_lock"),
@@ -574,6 +576,7 @@ def xa_acr_rt_data_labels():
         "acr_steal_enabled",
         "acr_slab_enabled",
         "acr_nursery_bytes",
+        "acr_nursery_max",
         "acr_slab_free",
         "acr_slab_lock",
         "acr_slab_cur",
@@ -825,7 +828,7 @@ def xa_acr_rt_stock_asm_refs():
 # Return static AIR (data ...) forms for ACR env keys, symbols, and diagnostics.
 # local
 def xa_acr_rt_data_forms():
-    return [[sym("data"), "acr_d_env_workers", "raw", "ALIEN_ACR_WORKERS="], [sym("data"), "acr_d_env_budget", "raw", "ALIEN_ACR_BUDGET="], [sym("data"), "acr_d_env_stack_kb", "raw", "ALIEN_ACR_STACK_KB="], [sym("data"), "acr_d_env_max_live", "raw", "ALIEN_ACR_MAX_LIVE="], [sym("data"), "acr_d_env_max_mbox", "raw", "ALIEN_ACR_MAX_MBOX="], [sym("data"), "acr_d_env_fsgsbase", "raw", "ALIEN_ACR_FSGSBASE="], [sym("data"), "acr_d_env_pool_cap", "raw", "ALIEN_ACR_POOL_CAP="], [sym("data"), "acr_d_env_work_steal", "raw", "ALIEN_ACR_WORK_STEAL="], [sym("data"), "acr_d_env_slab", "raw", "ALIEN_ACR_SLAB="], [sym("data"), "acr_d_env_guard_pages", "raw", "ALIEN_ACR_GUARD_PAGES="], [sym("data"), "acr_d_env_nursery_kb", "raw", "ALIEN_ACR_NURSERY_KB="], [sym("data"), "acr_d_env_sim_seed", "raw", "ALIEN_ACR_SIM_SEED="], [sym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="], [sym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="], [sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="], [sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="], [sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="], [sym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="], [sym("data"), "acr_d_wake_stat_names", "raw", ("ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n" + "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n")], [sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"], [sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"], [sym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"], [sym("data"), "acr_d_down_normal", "raw", [5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 6, 0, 0, 0, 110, 111, 114, 109, 97, 108]], [sym("data"), "acr_d_down_error", "raw", [5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 101, 114, 114, 111, 114, 0]], [sym("data"), "acr_d_sym_ok", "string", "ok"], [sym("data"), "acr_d_sym_err", "string", "err"], [sym("data"), "acr_d_sym_down", "string", "down"], [sym("data"), "acr_d_sym_normal", "string", "normal"], [sym("data"), "acr_d_sym_error", "string", "error"], [sym("data"), "acr_d_sym_noproc", "string", "noproc"], [sym("data"), "acr_d_msg_not_pid", "string", "Expected pid\n"], [sym("data"), "acr_d_msg_sched_err", "string", "ACR scheduler initialization error\n"], [sym("data"), "acr_d_msg_spawn_err", "string", "ACR actor spawn error\n"], [sym("data"), "acr_d_spawn_list", "string", "spawn: expected proper list, got "], [sym("data"), "acr_d_msg_max_live", "string", "ACR max live actors limit exceeded\n"], [sym("data"), "acr_d_msg_cap_err", "string", "ACR actor capture copy error\n"], [sym("data"), "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"], [sym("data"), "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"], [sym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"], [sym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"], [sym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"], [sym("data"), "acr_d_msg_mv_timeout", "string", "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n"], [sym("data"), "acr_d_msg_mv_kind", "string", "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n"], [sym("data"), "acr_d_msg_mv_remap", "string", "ACR linear send: heap pages could not be restored after a failed remap"], [sym("data"), "acr_d_msg_unser", "string", "Unserializable message value\n"], [sym("data"), "acr_d_err_pfx", "string", "Error: "], [sym("data"), "acr_d_nl", "string", "\n"]]
+    return [[sym("data"), "acr_d_env_workers", "raw", "ALIEN_ACR_WORKERS="], [sym("data"), "acr_d_env_budget", "raw", "ALIEN_ACR_BUDGET="], [sym("data"), "acr_d_env_stack_kb", "raw", "ALIEN_ACR_STACK_KB="], [sym("data"), "acr_d_env_max_live", "raw", "ALIEN_ACR_MAX_LIVE="], [sym("data"), "acr_d_env_max_mbox", "raw", "ALIEN_ACR_MAX_MBOX="], [sym("data"), "acr_d_env_fsgsbase", "raw", "ALIEN_ACR_FSGSBASE="], [sym("data"), "acr_d_env_pool_cap", "raw", "ALIEN_ACR_POOL_CAP="], [sym("data"), "acr_d_env_work_steal", "raw", "ALIEN_ACR_WORK_STEAL="], [sym("data"), "acr_d_env_slab", "raw", "ALIEN_ACR_SLAB="], [sym("data"), "acr_d_env_guard_pages", "raw", "ALIEN_ACR_GUARD_PAGES="], [sym("data"), "acr_d_env_nursery_kb", "raw", "ALIEN_ACR_NURSERY_KB="], [sym("data"), "acr_d_env_nursery_max", "raw", "ALIEN_ACR_NURSERY_MAX="], [sym("data"), "acr_d_env_sim_seed", "raw", "ALIEN_ACR_SIM_SEED="], [sym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="], [sym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="], [sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="], [sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="], [sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="], [sym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="], [sym("data"), "acr_d_wake_stat_names", "raw", ("ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n" + "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n")], [sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"], [sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"], [sym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"], [sym("data"), "acr_d_down_normal", "raw", [5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 6, 0, 0, 0, 110, 111, 114, 109, 97, 108]], [sym("data"), "acr_d_down_error", "raw", [5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 101, 114, 114, 111, 114, 0]], [sym("data"), "acr_d_sym_ok", "string", "ok"], [sym("data"), "acr_d_sym_err", "string", "err"], [sym("data"), "acr_d_sym_down", "string", "down"], [sym("data"), "acr_d_sym_normal", "string", "normal"], [sym("data"), "acr_d_sym_error", "string", "error"], [sym("data"), "acr_d_sym_noproc", "string", "noproc"], [sym("data"), "acr_d_msg_not_pid", "string", "Expected pid\n"], [sym("data"), "acr_d_msg_sched_err", "string", "ACR scheduler initialization error\n"], [sym("data"), "acr_d_msg_spawn_err", "string", "ACR actor spawn error\n"], [sym("data"), "acr_d_spawn_list", "string", "spawn: expected proper list, got "], [sym("data"), "acr_d_msg_max_live", "string", "ACR max live actors limit exceeded\n"], [sym("data"), "acr_d_msg_cap_err", "string", "ACR actor capture copy error\n"], [sym("data"), "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"], [sym("data"), "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"], [sym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"], [sym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"], [sym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"], [sym("data"), "acr_d_msg_mv_timeout", "string", "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n"], [sym("data"), "acr_d_msg_mv_kind", "string", "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n"], [sym("data"), "acr_d_msg_mv_remap", "string", "ACR linear send: heap pages could not be restored after a failed remap"], [sym("data"), "acr_d_msg_unser", "string", "Unserializable message value\n"], [sym("data"), "acr_d_err_pfx", "string", "Error: "], [sym("data"), "acr_d_nl", "string", "\n"]]
 
 # Emit minor-GC block transfer helper used by rt_acr_park_evac.
 # local
@@ -885,6 +888,156 @@ def xa_acr_rt_abi_park_gc_move():
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 168, sym("g3")],
                     [sym("ret"), sym("written")]
                 ]
+            ]
+        ]
+    ]
+
+# Emit nursery resizing for exhausted and cleanly parked slab actors.
+# local
+def xa_acr_rt_nursery_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_nursery_grow",
+            [[sym("ns"), sym("i64")], [sym("size"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+                    [
+                        sym("cap"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nursery_max"]], 0]
+                    ],
+                    [
+                        sym("base_size"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nursery_bytes"]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122904], 0],
+                        [sym("=="), sym("ns"), 0],
+                        [sym("u<"), sym("size"), sym("base_size")],
+                        [sym("u>="), sym("size"), sym("cap")],
+                        [sym("u<"), [sym("tc-load"), sym("gc-bytes-alloc")], [sym("shl"), sym("size"), 2]],
+                        [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122896], 0]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122888]],
+                        [
+                            sym("stk"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("=="), sym("act"), 0],
+                                0,
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 40]
+                            ]
+                        ]
+                    ],
+                    [sym("if"), [sym("=="), sym("stk"), 0], [sym("ret"), 0]],
+                    [
+                        sym("let*"),
+                        [
+                            [
+                                sym("cns"),
+                                sym("i64"),
+                                [
+                                    sym("+"),
+                                    [sym("+"), sym("stk"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 48]],
+                                    3456
+                                ]
+                            ],
+                            [
+                                sym("next"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("u<"), [sym("shl"), sym("size"), 1], sym("cap")],
+                                    [sym("shl"), sym("size"), 1],
+                                    sym("cap")
+                                ]
+                            ],
+                            [sym("mem"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("next"), 3, 34, -1, 0]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("<="), sym("mem"), 0], [sym("u>"), sym("mem"), -4096]],
+                            [sym("ret"), 0]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("ns"), sym("cns")],
+                            [sym("call-void"), "rt_acr_madvise_inward", sym("ns"), [sym("+"), sym("ns"), sym("size")]],
+                            [sym("sys-void"), sym("munmap"), sym("ns"), sym("size")]
+                        ],
+                        [sym("tc-store"), sym("nursery-start"), sym("mem")],
+                        [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("mem"), sym("next")]],
+                        [sym("tc-store"), sym("nursery-size"), sym("next")],
+                        [sym("ret"), sym("mem")]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_nursery_unspill",
+            [[sym("cns"), sym("i64")], [sym("base_size"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]]],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("=="), sym("ns"), 0], [sym("=="), sym("ns"), sym("cns")]],
+                    [sym("ret")]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("hp-get")], sym("ns")],
+                        [sym("!="), [sym("tc-load"), sym("remset-count")], 0]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122904, 1],
+                        [sym("call-void"), "rt_gc_entry"],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122904, 0]
+                    ]
+                ],
+                [sym("set!"), sym("ns"), [sym("tc-load"), sym("nursery-start")]],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("=="), sym("ns"), sym("cns")],
+                        [sym("!="), [sym("hp-get")], sym("ns")],
+                        [sym("!="), [sym("tc-load"), sym("remset-count")], 0]
+                    ],
+                    [sym("ret")]
+                ],
+                [sym("sys-void"), sym("munmap"), sym("ns"), [sym("tc-load"), sym("nursery-size")]],
+                [sym("tc-store"), sym("nursery-start"), sym("cns")],
+                [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("cns"), sym("base_size")]],
+                [sym("tc-store"), sym("nursery-size"), sym("base_size")],
+                [sym("hp-set"), sym("cns")],
+                [sym("hl-set"), [sym("+"), sym("cns"), sym("base_size")]]
             ]
         ]
     ]
@@ -1016,12 +1169,6 @@ def xa_acr_rt_abi_park_evac():
                         sym("if"),
                         [
                             sym("or"),
-                            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 16], sym("cns")],
-                            [
-                                sym("!="),
-                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 24],
-                                [sym("+"), sym("cns"), sym("nsz")]
-                            ],
                             [
                                 sym("!="),
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 120],
@@ -1077,6 +1224,20 @@ def xa_acr_rt_abi_park_evac():
                             ],
                             [sym("ret")]
                         ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("tc-load"), sym("nursery-start")], sym("cns")],
+                        [sym("call-void"), "rt_acr_nursery_unspill", sym("cns"), sym("nsz")]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym("!="), [sym("tc-load"), sym("nursery-start")], sym("cns")],
+                            [sym("!="), [sym("tc-load"), sym("nursery-end")], [sym("+"), sym("cns"), sym("nsz")]]
+                        ],
+                        [sym("ret")]
                     ],
                     [
                         sym("let"),
@@ -1136,7 +1297,12 @@ def xa_acr_rt_abi_park_evac():
                             [
                                 sym("if"),
                                 [sym("!="), sym("os"), 0],
-                                [sym("call-void"), "rt_gc_entry"],
+                                [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122904, 1],
+                                    [sym("call-void"), "rt_gc_entry"],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122904, 0]
+                                ],
                                 [
                                     sym("let"),
                                     [
@@ -4340,6 +4506,7 @@ def xa_acr_rt_forms():
         xa_acr_rt_core_routines(),
         xa_acr_rt_sched_routines(),
         xa_acr_rt_abi_routines(),
+        xa_acr_rt_nursery_routines(),
         xa_acr_rt_gate_links(xa_acr_links_routines(), None),
         [xa_air_rt_w1s_rt_gc_run_form_for(True)]
     ])
@@ -4370,6 +4537,8 @@ def xa_acr_rt_expected_sigs_w9b():
         ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], None],
         ["rt_acr_old_pool_drain", None, None],
         ["rt_acr_gc_run", None, None],
+        ["rt_acr_nursery_grow", ["i64", "i64"], ["i64"]],
+        ["rt_acr_nursery_unspill", ["i64", "i64"], None],
         ["rt_acr_auxv_ehdr", None, ["i64"]],
         ["rt_acr_vdso_cstr_eq", ["i64", "i64"], ["i64"]],
         ["rt_acr_vdso_gnu_nsyms", ["i64"], ["i64"]],

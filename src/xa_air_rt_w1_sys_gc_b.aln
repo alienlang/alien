@@ -204,7 +204,7 @@
         (append (xa-air-rt-w1s-rt-gc-run-preamble-stmts acr-pool-p)
           (list
             (xa-air-rt-w1s-rt-gc-run-path-a-form)
-            (xa-air-rt-w1s-rt-gc-run-path-b-form)
+            (xa-air-rt-w1s-rt-gc-run-path-b-form acr-pool-p)
             (xa-air-rt-w1s-rt-gc-run-path-c-form acr-pool-p)))))))
 
 ;; Initial old-gen lazy creation statement for `rt_gc_run`; when acr-pool-p is truthy, draws from rt_acr_old_alloc and clears TC+184.
@@ -309,8 +309,8 @@
            (ret))))))
 
 ;; Path B of `rt_gc_run`: 2-Gen minor GC (when no major request and nursery survivors fit in old-gen); promotes nursery live set into old-gen then publishes the new bump.
-(def- xa-air-rt-w1s-rt-gc-run-path-b-form ()
-  '(if (and (== maj_req 0) (!= ns 0) (!= os 0) (u<= (+ ob used_n) oe))
+(def- xa-air-rt-w1s-rt-gc-run-path-b-form (acr-pool-p)
+  `(if (and (== maj_req 0) (!= ns 0) (!= os 0) (u<= (+ ob used_n) oe))
      (let ((to_slot i64 (+ tc 56))
            (scan_s i64 ob)
            (nsz_cur i64 (if (u> ne ns) (- ne ns) 0)))
@@ -337,6 +337,7 @@
                (sys-void munmap alt_s (- alt_e alt_s)))
              (tc-store old-alt-start 0)
              (tc-store old-alt-end 0)))
+         ,@(if acr-pool-p (list (xa-air-rt-w1s-acr-grow-young)) nil)
          (set! ne (call "rt_w1s_nursery_next_end" ns ne (- new_ob scan_s)))
          (tc-store nursery-end ne)
          (hp-set ns)
@@ -348,6 +349,15 @@
              (store i64 (i64->ptr (+ tc 416)) 0 ns)))
          (call-void "rt_w1s_sync_arenas" tc ns)
          (ret)))))
+
+;; Move an emptied ACR nursery only after all roots and weak objects have been processed.
+(def- xa-air-rt-w1s-acr-grow-young ()
+  ;; A large allocation sent directly to old space can drive repeated major collections even when young is sparse.
+  '(if (and (== alt_s 0) (u>= nsz 16384)
+            (or (u>= used_n (shr nsz 1)) (and (u>= maj_req (shr nsz 1)) (u<= maj_req 131072))))
+     (let ((next i64 (call "rt_acr_nursery_grow" ns nsz)))
+       (if (!= next 0)
+         (progn (set! ns next) (set! ne (tc-load nursery-end)))))))
 
 ;; Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 (def- xa-air-rt-w1s-rt-gc-run-path-c-alloc (acr-pool-p)
@@ -484,6 +494,7 @@
            (sys-void munmap alt_s (- alt_e alt_s))))
        (tc-store old-alt-start 0)
        (tc-store old-alt-end 0)
+       ,@(if acr-pool-p (list (xa-air-rt-w1s-acr-grow-young)) nil)
        (if (!= ns 0)
          (progn
            (set! ne (call "rt_w1s_nursery_soft_end" ns ne))

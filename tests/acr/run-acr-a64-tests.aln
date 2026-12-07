@@ -940,7 +940,8 @@
                       (record-skip t149 "t_w12d_scale_footprint W=1 [aarch64]: build/alien CLI not found")))
               (t151 (run-a64-w13a t150 acr-comp alien-cli qemu verbose))
               (t152 (run-a64-tree-shake t151 acr-comp alien-cli qemu))
-              (final (run-a64-w13e t152 acr-comp alien-cli qemu verbose)))
+              (t153 (run-a64-w13e t152 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w13d t153 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -977,6 +978,17 @@
       (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "--strict-types" "-O2") nil
         " O2 W=1"))
     (record-skip tly "t_w13e_browser_pool [aarch64]: build/alien CLI not found")))
+
+;; Run shared-listener epoll and heap reclamation with default and explicitly capped nurseries.
+(def- run-a64-w13d ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t_w13d_linux_scale")
+           (env (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")))
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 120 verbose
+                 nil env " epoll W=4")))
+      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 120 verbose
+        (list "-O2" "--gc-size" "65536") env " epoll W=4 GC64K"))
+    (record-skip tly "t_w13d_linux_scale [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

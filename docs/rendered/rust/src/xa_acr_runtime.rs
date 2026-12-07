@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -108,6 +108,8 @@ fn xa_acr_rt_data_config_ir(acc: Val) -> Val {
         quad_data(1),
         label("acr_nursery_bytes"),
         quad_data(16384),
+        label("acr_nursery_max"),
+        quad_data(0),
         label("acr_slab_free"),
         quad_data(0),
         label("acr_slab_lock"),
@@ -552,6 +554,7 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_steal_enabled",
         "acr_slab_enabled",
         "acr_nursery_bytes",
+        "acr_nursery_max",
         "acr_slab_free",
         "acr_slab_lock",
         "acr_slab_cur",
@@ -818,7 +821,7 @@ pub fn xa_acr_rt_stock_asm_refs() -> Val {
 /// Return static AIR (data ...) forms for ACR env keys, symbols, and diagnostics.
 // local
 fn xa_acr_rt_data_forms() -> Val {
-    vec![vec![sym("data"), "acr_d_env_workers", "raw", "ALIEN_ACR_WORKERS="], vec![sym("data"), "acr_d_env_budget", "raw", "ALIEN_ACR_BUDGET="], vec![sym("data"), "acr_d_env_stack_kb", "raw", "ALIEN_ACR_STACK_KB="], vec![sym("data"), "acr_d_env_max_live", "raw", "ALIEN_ACR_MAX_LIVE="], vec![sym("data"), "acr_d_env_max_mbox", "raw", "ALIEN_ACR_MAX_MBOX="], vec![sym("data"), "acr_d_env_fsgsbase", "raw", "ALIEN_ACR_FSGSBASE="], vec![sym("data"), "acr_d_env_pool_cap", "raw", "ALIEN_ACR_POOL_CAP="], vec![sym("data"), "acr_d_env_work_steal", "raw", "ALIEN_ACR_WORK_STEAL="], vec![sym("data"), "acr_d_env_slab", "raw", "ALIEN_ACR_SLAB="], vec![sym("data"), "acr_d_env_guard_pages", "raw", "ALIEN_ACR_GUARD_PAGES="], vec![sym("data"), "acr_d_env_nursery_kb", "raw", "ALIEN_ACR_NURSERY_KB="], vec![sym("data"), "acr_d_env_sim_seed", "raw", "ALIEN_ACR_SIM_SEED="], vec![sym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="], vec![sym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="], vec![sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="], vec![sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="], vec![sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="], vec![sym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="], vec![sym("data"), "acr_d_wake_stat_names", "raw", concat("ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n", "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n")], vec![sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"], vec![sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"], vec![sym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"], vec![sym("data"), "acr_d_down_normal", "raw", vec![5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 6, 0, 0, 0, 110, 111, 114, 109, 97, 108]], vec![sym("data"), "acr_d_down_error", "raw", vec![5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 101, 114, 114, 111, 114, 0]], vec![sym("data"), "acr_d_sym_ok", "string", "ok"], vec![sym("data"), "acr_d_sym_err", "string", "err"], vec![sym("data"), "acr_d_sym_down", "string", "down"], vec![sym("data"), "acr_d_sym_normal", "string", "normal"], vec![sym("data"), "acr_d_sym_error", "string", "error"], vec![sym("data"), "acr_d_sym_noproc", "string", "noproc"], vec![sym("data"), "acr_d_msg_not_pid", "string", "Expected pid\n"], vec![sym("data"), "acr_d_msg_sched_err", "string", "ACR scheduler initialization error\n"], vec![sym("data"), "acr_d_msg_spawn_err", "string", "ACR actor spawn error\n"], vec![sym("data"), "acr_d_spawn_list", "string", "spawn: expected proper list, got "], vec![sym("data"), "acr_d_msg_max_live", "string", "ACR max live actors limit exceeded\n"], vec![sym("data"), "acr_d_msg_cap_err", "string", "ACR actor capture copy error\n"], vec![sym("data"), "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"], vec![sym("data"), "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"], vec![sym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"], vec![sym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"], vec![sym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"], vec![sym("data"), "acr_d_msg_mv_timeout", "string", "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n"], vec![sym("data"), "acr_d_msg_mv_kind", "string", "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n"], vec![sym("data"), "acr_d_msg_mv_remap", "string", "ACR linear send: heap pages could not be restored after a failed remap"], vec![sym("data"), "acr_d_msg_unser", "string", "Unserializable message value\n"], vec![sym("data"), "acr_d_err_pfx", "string", "Error: "], vec![sym("data"), "acr_d_nl", "string", "\n"]]
+    vec![vec![sym("data"), "acr_d_env_workers", "raw", "ALIEN_ACR_WORKERS="], vec![sym("data"), "acr_d_env_budget", "raw", "ALIEN_ACR_BUDGET="], vec![sym("data"), "acr_d_env_stack_kb", "raw", "ALIEN_ACR_STACK_KB="], vec![sym("data"), "acr_d_env_max_live", "raw", "ALIEN_ACR_MAX_LIVE="], vec![sym("data"), "acr_d_env_max_mbox", "raw", "ALIEN_ACR_MAX_MBOX="], vec![sym("data"), "acr_d_env_fsgsbase", "raw", "ALIEN_ACR_FSGSBASE="], vec![sym("data"), "acr_d_env_pool_cap", "raw", "ALIEN_ACR_POOL_CAP="], vec![sym("data"), "acr_d_env_work_steal", "raw", "ALIEN_ACR_WORK_STEAL="], vec![sym("data"), "acr_d_env_slab", "raw", "ALIEN_ACR_SLAB="], vec![sym("data"), "acr_d_env_guard_pages", "raw", "ALIEN_ACR_GUARD_PAGES="], vec![sym("data"), "acr_d_env_nursery_kb", "raw", "ALIEN_ACR_NURSERY_KB="], vec![sym("data"), "acr_d_env_nursery_max", "raw", "ALIEN_ACR_NURSERY_MAX="], vec![sym("data"), "acr_d_env_sim_seed", "raw", "ALIEN_ACR_SIM_SEED="], vec![sym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="], vec![sym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="], vec![sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="], vec![sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="], vec![sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="], vec![sym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="], vec![sym("data"), "acr_d_wake_stat_names", "raw", concat("ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n", "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n")], vec![sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"], vec![sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"], vec![sym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"], vec![sym("data"), "acr_d_down_normal", "raw", vec![5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 6, 0, 0, 0, 110, 111, 114, 109, 97, 108]], vec![sym("data"), "acr_d_down_error", "raw", vec![5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 101, 114, 114, 111, 114, 0]], vec![sym("data"), "acr_d_sym_ok", "string", "ok"], vec![sym("data"), "acr_d_sym_err", "string", "err"], vec![sym("data"), "acr_d_sym_down", "string", "down"], vec![sym("data"), "acr_d_sym_normal", "string", "normal"], vec![sym("data"), "acr_d_sym_error", "string", "error"], vec![sym("data"), "acr_d_sym_noproc", "string", "noproc"], vec![sym("data"), "acr_d_msg_not_pid", "string", "Expected pid\n"], vec![sym("data"), "acr_d_msg_sched_err", "string", "ACR scheduler initialization error\n"], vec![sym("data"), "acr_d_msg_spawn_err", "string", "ACR actor spawn error\n"], vec![sym("data"), "acr_d_spawn_list", "string", "spawn: expected proper list, got "], vec![sym("data"), "acr_d_msg_max_live", "string", "ACR max live actors limit exceeded\n"], vec![sym("data"), "acr_d_msg_cap_err", "string", "ACR actor capture copy error\n"], vec![sym("data"), "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"], vec![sym("data"), "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"], vec![sym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"], vec![sym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"], vec![sym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"], vec![sym("data"), "acr_d_msg_mv_timeout", "string", "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n"], vec![sym("data"), "acr_d_msg_mv_kind", "string", "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n"], vec![sym("data"), "acr_d_msg_mv_remap", "string", "ACR linear send: heap pages could not be restored after a failed remap"], vec![sym("data"), "acr_d_msg_unser", "string", "Unserializable message value\n"], vec![sym("data"), "acr_d_err_pfx", "string", "Error: "], vec![sym("data"), "acr_d_nl", "string", "\n"]]
 }
 
 /// Emit minor-GC block transfer helper used by rt_acr_park_evac.
@@ -897,6 +900,171 @@ fn xa_acr_rt_abi_park_gc_move() -> Val {
                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 168, sym("g3")],
                     vec![sym("ret"), sym("written")]
                 ]
+            ]
+        ]
+    ]
+}
+
+/// Emit nursery resizing for exhausted and cleanly parked slab actors.
+// local
+fn xa_acr_rt_nursery_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_acr_nursery_grow",
+            vec![vec![sym("ns"), sym("i64")], vec![sym("size"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]],
+                    vec![
+                        sym("cap"),
+                        sym("i64"),
+                        vec![
+                            sym("load-acq"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nursery_max"]],
+                            0
+                        ]
+                    ],
+                    vec![
+                        sym("base_size"),
+                        sym("i64"),
+                        vec![
+                            sym("load-acq"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nursery_bytes"]],
+                            0
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 122904], 0],
+                        vec![sym("=="), sym("ns"), 0],
+                        vec![sym("u<"), sym("size"), sym("base_size")],
+                        vec![sym("u>="), sym("size"), sym("cap")],
+                        vec![sym("u<"), vec![sym("tc-load"), sym("gc-bytes-alloc")], vec![sym("shl"), sym("size"), 2]],
+                        vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 0],
+                        vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 122896], 0]
+                    ],
+                    vec![sym("ret"), 0]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![
+                            sym("act"),
+                            sym("i64"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 122888]
+                        ],
+                        vec![
+                            sym("stk"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("act"), 0],
+                                0,
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 40]
+                            ]
+                        ]
+                    ],
+                    vec![sym("if"), vec![sym("=="), sym("stk"), 0], vec![sym("ret"), 0]],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("cns"),
+                                sym("i64"),
+                                vec![
+                                    sym("+"),
+                                    vec![sym("+"), sym("stk"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 48]],
+                                    3456
+                                ]
+                            ],
+                            vec![
+                                sym("next"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("u<"), vec![sym("shl"), sym("size"), 1], sym("cap")],
+                                    vec![sym("shl"), sym("size"), 1],
+                                    sym("cap")
+                                ]
+                            ],
+                            vec![sym("mem"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("next"), 3, 34, -1, 0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("or"), vec![sym("<="), sym("mem"), 0], vec![sym("u>"), sym("mem"), -4096]],
+                            vec![sym("ret"), 0]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("ns"), sym("cns")],
+                            vec![sym("call-void"), "rt_acr_madvise_inward", sym("ns"), vec![sym("+"), sym("ns"), sym("size")]],
+                            vec![sym("sys-void"), sym("munmap"), sym("ns"), sym("size")]
+                        ],
+                        vec![sym("tc-store"), sym("nursery-start"), sym("mem")],
+                        vec![sym("tc-store"), sym("nursery-end"), vec![sym("+"), sym("mem"), sym("next")]],
+                        vec![sym("tc-store"), sym("nursery-size"), sym("next")],
+                        vec![sym("ret"), sym("mem")]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_nursery_unspill",
+            vec![vec![sym("cns"), sym("i64")], vec![sym("base_size"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("ns"), sym("i64"), vec![sym("tc-load"), sym("nursery-start")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("=="), sym("ns"), 0], vec![sym("=="), sym("ns"), sym("cns")]],
+                    vec![sym("ret")]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("!="), vec![sym("hp-get")], sym("ns")],
+                        vec![sym("!="), vec![sym("tc-load"), sym("remset-count")], 0]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]]],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 122904, 1],
+                        vec![sym("call-void"), "rt_gc_entry"],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 122904, 0]
+                    ]
+                ],
+                vec![sym("set!"), sym("ns"), vec![sym("tc-load"), sym("nursery-start")]],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("=="), sym("ns"), sym("cns")],
+                        vec![sym("!="), vec![sym("hp-get")], sym("ns")],
+                        vec![sym("!="), vec![sym("tc-load"), sym("remset-count")], 0]
+                    ],
+                    vec![sym("ret")]
+                ],
+                vec![sym("sys-void"), sym("munmap"), sym("ns"), vec![sym("tc-load"), sym("nursery-size")]],
+                vec![sym("tc-store"), sym("nursery-start"), sym("cns")],
+                vec![sym("tc-store"), sym("nursery-end"), vec![sym("+"), sym("cns"), sym("base_size")]],
+                vec![sym("tc-store"), sym("nursery-size"), sym("base_size")],
+                vec![sym("hp-set"), sym("cns")],
+                vec![sym("hl-set"), vec![sym("+"), sym("cns"), sym("base_size")]]
             ]
         ]
     ]
@@ -1059,12 +1227,6 @@ fn xa_acr_rt_abi_park_evac() -> Val {
                         sym("if"),
                         vec![
                             sym("or"),
-                            vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 16], sym("cns")],
-                            vec![
-                                sym("!="),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 24],
-                                vec![sym("+"), sym("cns"), sym("nsz")]
-                            ],
                             vec![
                                 sym("!="),
                                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 120],
@@ -1134,6 +1296,20 @@ fn xa_acr_rt_abi_park_evac() -> Val {
                         ]
                     ],
                     vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("tc-load"), sym("nursery-start")], sym("cns")],
+                        vec![sym("call-void"), "rt_acr_nursery_unspill", sym("cns"), sym("nsz")]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("or"),
+                            vec![sym("!="), vec![sym("tc-load"), sym("nursery-start")], sym("cns")],
+                            vec![sym("!="), vec![sym("tc-load"), sym("nursery-end")], vec![sym("+"), sym("cns"), sym("nsz")]]
+                        ],
+                        vec![sym("ret")]
+                    ],
+                    vec![
                         sym("let"),
                         vec![
                             vec![sym("used"), sym("i64"), vec![sym("-"), vec![sym("hp-get")], sym("cns")]],
@@ -1199,7 +1375,12 @@ fn xa_acr_rt_abi_park_evac() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("!="), sym("os"), 0],
-                                vec![sym("call-void"), "rt_gc_entry"],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 122904, 1],
+                                    vec![sym("call-void"), "rt_gc_entry"],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("tc")], 122904, 0]
+                                ],
                                 vec![
                                     sym("let"),
                                     vec![
@@ -4894,6 +5075,7 @@ pub fn xa_acr_rt_forms() -> Val {
         xa_acr_rt_core_routines(),
         xa_acr_rt_sched_routines(),
         xa_acr_rt_abi_routines(),
+        xa_acr_rt_nursery_routines(),
         xa_acr_rt_gate_links(xa_acr_links_routines(), None),
         vec![xa_air_rt_w1s_rt_gc_run_form_for(true)]
     ])
@@ -4925,6 +5107,8 @@ fn xa_acr_rt_expected_sigs_w9b() -> Val {
         vec!["rt_acr_old_pool_trim_idle", vec!["i64", "i64", "i64", "i64"], None],
         vec!["rt_acr_old_pool_drain", None, None],
         vec!["rt_acr_gc_run", None, None],
+        vec!["rt_acr_nursery_grow", vec!["i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_nursery_unspill", vec!["i64", "i64"], None],
         vec!["rt_acr_auxv_ehdr", None, vec!["i64"]],
         vec!["rt_acr_vdso_cstr_eq", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_vdso_gnu_nsyms", vec!["i64"], vec!["i64"]],
