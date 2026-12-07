@@ -108,31 +108,37 @@
                    (cat web-core "/build_wasm.aln") "--dev" "--out-dir" out-dir))
     ;; 2. Build browser AMBC v1 compiler (alien_touch_compiler.wasm)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+                   "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/touch_compiler_wasm.aln")
                    "--out-obj" (cat out-dir "/alien_touch_compiler.wasm")))
     ;; 3. Build browser AlienWeb + AlienDB backend (alienpic_backend.wasm)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+                   "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/backend_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_backend.wasm")))
     ;; 4. Build browser AlienDW Warehouse engine (alienpic_warehouse.wasm)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+                   "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/warehouse_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_warehouse.wasm")))
     ;; 5. Build browser Alien-ML RecSys engine (alienpic_ml.wasm)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+                   "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/ml_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_ml.wasm")))
     ;; 6. Build browser Alien-ML KV-cached Mini-GPT engine (alienpic_llm.wasm)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+                   "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/llm_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_llm.wasm")))
     ;; 6b. Build stateful AlienOS microkernel binary (alien_os.wasm from examples/alien_os/os_wasm_live.aln)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--lib" "--no-macro-cache" "-O2"
+                   "--wasm-strip" "--wasm-min-pages" "16"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
                    "--out-obj" (cat out-dir "/alien_os.wasm")))
