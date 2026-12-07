@@ -15,6 +15,7 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_xform_ops :as xf)
+(import ml.cuda_cublaslt :as lt)
 (import ml.math_pure :as mp)
 
 ;; Unwraps (ok . v) or aborts with contextual diagnostics.
@@ -226,9 +227,9 @@
                       (next-norm i64)) -> i64 (!io !net !try)
   (let* ((d (tp-d)) (hq (tp-hq)) (hkv (tp-hkv)) (dh (tp-dh))
          (ff (tp-ff)) (qw (tp-qkv)))
-    ;; QKV linear
-    (must "pf qkv" (xf/xf-gemm! sess (pbuf-h pb) (layerw-wqkv lw)
-      (pbuf-qkv pb) 1 sl (tp-qkv) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    ;; QKV linear (cuBLASLt)
+    (must "pf qkv" (lt/lt-gemm! sess (pbuf-h pb) (layerw-wqkv lw)
+      (pbuf-qkv pb) sl (tp-qkv) d nil t))
     ;; RoPE Q
     (must "pf rope-q" (xf/xf-rope-fwd! sess
       (list (xf/xf-at (pbuf-qkv pb) 0) nil nil)
@@ -250,25 +251,25 @@
       " 0 1 " (str hq) " " (str hkv)
       " " (str sl) " " (str sl) " " (str dh)
       " " (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 1 bshd")))
-    ;; Wo linear -> AllReduce
-    (must "pf wo" (xf/xf-gemm! sess (pbuf-att pb) (layerw-wo lw)
-      (pbuf-tout pb) 1 sl d (tp-wo-in) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    ;; Wo linear (cuBLASLt) -> AllReduce
+    (must "pf wo" (lt/lt-gemm! sess (pbuf-att pb) (layerw-wo lw)
+      (pbuf-tout pb) sl d (tp-wo-in) nil t))
     (must "pf ar1" (rt/rt-dist-allreduce-into sess pg seq "sum"
       (pbuf-tout pb) (pbuf-tout pb)))
     ;; Residual + RMSNorm for MLP
     (must "pf rrn" (xf/xf-residual-rmsnorm-fwd! sess
       (pbuf-tout pb) (pbuf-x pb) nil (layerw-norm2 lw)
       (pbuf-x pb) (pbuf-h pb) nil sl d 0.00001))
-    ;; GateUp linear
-    (must "pf gu" (xf/xf-gemm! sess (pbuf-h pb) (layerw-wgu lw)
-      (pbuf-ff pb) 1 sl (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    ;; GateUp linear (cuBLASLt)
+    (must "pf gu" (lt/lt-gemm! sess (pbuf-h pb) (layerw-wgu lw)
+      (pbuf-ff pb) sl (fx* 2 ff) d nil t))
     ;; SwiGLU
     (must "pf swi" (xf/xf-swiglu-fwd! sess
       (xf/xf-at (pbuf-ff pb) 0) (xf/xf-at (pbuf-ff pb) ff)
       (pbuf-ffo pb) sl ff (fx* 2 ff)))
-    ;; Down linear -> AllReduce
-    (must "pf dn" (xf/xf-gemm! sess (pbuf-ffo pb) (layerw-wdn lw)
-      (pbuf-tout pb) 1 sl d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    ;; Down linear (cuBLASLt) -> AllReduce
+    (must "pf dn" (lt/lt-gemm! sess (pbuf-ffo pb) (layerw-wdn lw)
+      (pbuf-tout pb) sl d ff nil t))
     (must "pf ar2" (rt/rt-dist-allreduce-into sess pg (fx+ seq 1) "sum"
       (pbuf-tout pb) (pbuf-tout pb)))
     ;; Residual + RMSNorm for next layer
@@ -487,6 +488,21 @@
   -> f64 (!io !fs !net !try)
   (let* ((pb (alloc-pbuf! sess sl))
          (seq0 1000)
+         ;; cuBLASLt prepare: populate heuristic cache for all 4 prefill GEMM shapes
+         (lw0 (car (modelst-layers m)))
+         (_lp1 (must "lt-prep-qkv" (lt/lt-gemm-prepare! sess "none"
+           (pbuf-h pb) (layerw-wqkv lw0) (pbuf-qkv pb)
+           sl (tp-qkv) (tp-d) nil t 0 0)))
+         (_lp2 (must "lt-prep-wo" (lt/lt-gemm-prepare! sess "none"
+           (pbuf-att pb) (layerw-wo lw0) (pbuf-tout pb)
+           sl (tp-d) (tp-wo-in) nil t 0 0)))
+         (_lp3 (must "lt-prep-gu" (lt/lt-gemm-prepare! sess "none"
+           (pbuf-h pb) (layerw-wgu lw0) (pbuf-ff pb)
+           sl (fx* 2 (tp-ff)) (tp-d) nil t 0 0)))
+         (_lp4 (must "lt-prep-dn" (lt/lt-gemm-prepare! sess "none"
+           (pbuf-ffo pb) (layerw-wdn lw0) (pbuf-tout pb)
+           sl (tp-d) (tp-ff) nil t 0 0)))
+         ;; Eager warmup (also warms cuBLASLt algo cache)
          (_ws (prefill-fwd! sess m pb sl pg seq0))
          (_sy (must "sync-pf-w" (rt/rt-sync sess)))
          (seq1 (fx+ seq0 200))

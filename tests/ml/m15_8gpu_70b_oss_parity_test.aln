@@ -509,15 +509,19 @@
   t)
 
 ;; One graph-captured AllReduce at numel BF16 elements vs f64 host reference.
+;; Uses 1.0*(rank+1) scale so a missing rank causes a detectable 8.0 shortfall.
 (def- test-graph-ar-size! ((sess rt/RtSession) (pg i64) (rank i64)
                           (numel i64) (seq i64)) -> bool (!io !fs !net !try)
-  (let* ((val (f64* 0.01 (f64 (fx+ rank 1))))
+  (let* ((val (f64 (fx+ rank 1)))
          (src (must "ga-src" (rt/rt-fill sess "bf16" numel val)))
          (dst (must "ga-dst" (cg/cg-alloc! sess "bf16" numel)))
          ;; Eager warmup: out-of-place AR src -> dst
          (_ea (must "ga-eager" (rt/rt-dist-allreduce-into sess pg seq
                 "sum" src dst)))
          (_sy (must "ga-sync" (rt/rt-sync sess)))
+         ;; Zero dst between eager warmup and graph capture
+         (_zd (must "ga-zero" (xf/xf-zero! sess dst numel)))
+         (_sy1 (must "ga-sync1" (rt/rt-sync sess)))
          ;; CUDA Graph capture: out-of-place src -> dst (src unchanged)
          (_cb (must "ga-begin" (cg/cg-begin! sess)))
          (_ce (must "ga-cap" (rt/rt-dist-allreduce-into sess pg
@@ -530,12 +534,21 @@
          (_c (must "ga-cast" (xf/xf-cast! sess dst hf numel)))
          (_sy3 (must "ga-sync3" (rt/rt-sync sess)))
          (vals (must "ga-dl" (rt/rt-download-f32 sess hf)))
-         ;; Expected: 0.01*(1+2+..+8) = 0.36
-         (expected (f64* 0.01 36.0)))
-    (check-allreduce-elems! vals 0 32 expected)
+         ;; Expected: 1+2+..+8 = 36.0 (missing rank = -8 shortfall)
+         (expected 36.0))
+    (check-graph-ar-elems! vals 0 32 expected)
     (must "ga-free-g" (cg/cg-free! sess gid))
     (rt/rt-free sess src) (rt/rt-free sess dst) (rt/rt-free sess hf)
     t))
+
+;; Checks n consecutive elements of graph-captured AR within tight tolerance.
+(def- check-graph-ar-elems! ((vals f32-vec) (i i64) (n i64)
+                            (expected f64)) -> bool
+  (if (fx>= i n) t
+    (let ((err (f64abs (f64- (at vals i) expected))))
+      (check! (cat "graph-AR elem " (str i) " within 0.005")
+        (f64< err 0.005))
+      (check-graph-ar-elems! vals (fx+ i 1) n expected))))
 
 ;; ---------------------------------------------------------------------------
 ;; Worker & Coordinator
