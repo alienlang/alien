@@ -901,7 +901,7 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 #      + hand-edited Field25519Extracted.lean provenance negative check + ML-DSA, Scalar25519/ML-KEM
 #      (`check-crypto-extraction.aln --check`) and AES/Poly1305 (`check-aes-poly-extraction.aln --check`) drift
 #      checks (FAILS without lean).
-#   2. `tests/run_exp_pkg_test.aln crypto` (13 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
+#   2. `tests/run_exp_pkg_test.aln crypto` (15 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
 #      SLH-DSA/HPKE, JWKS, Wycheproof/ACVP, SHA-256 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
 #   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with
 #      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 / SSH PQ KEX with live OpenSSL and ssh-keygen).
