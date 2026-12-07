@@ -3504,9 +3504,9 @@
     ((rv-import-meta-component-p (car comps)) (car comps))
     (t (rv-first-meta-import-comp (cdr comps)))))
 
-;; Exact full-module allowlist of the project-local crypto bridge modules under bench/verify/crypto that a proof
-;; file may import, each #(module kind repo-path source roots [heads]). An 'extracted module is regenerated from its
-;; .aln source by `alien --expand-macros` + `alien-lean --roots` and must equal the checked-in file byte for byte;
+;; Exact full-module allowlist of the project-local bridge modules (bench/verify/crypto and bench/verify/privacy) that a
+;; proof file may import, each #(module kind repo-path source roots [heads]). An 'extracted module is regenerated from
+;; its .aln source by `alien --expand-macros` + `alien-lean --roots` and must equal the checked-in file byte for byte;
 ;; when heads is given, only the source declaration blocks starting with those lines are extracted (a module whose
 ;; other code the extractor cannot parse). A 'proof module is a hand-written proof file that passes the same gate
 ;; and axiom audit as the importing file.
@@ -3539,6 +3539,9 @@
                "  (def- power-high " "  (def- power-low " "  (def power2-round " "  (def- raw-high " "  (def- high-modulus "
                "  (def high-bits " "  (def low-bits " "  (def decompose " "  (def make-hint " "  (def use-hint "
                "  (def- norm-step " "  (def- reject-combine "))
+    (vec "PrivacyPolicyExtracted" 'extracted "bench/verify/privacy/PrivacyPolicyExtracted.lean" "lib/privacy/policy.aln"
+         (rv-privacy-roots))
+    (vec "PrivacySafety" 'proof "bench/verify/privacy/PrivacySafety.lean" nil nil)
     (vec "P256Extracted" 'extracted "bench/verify/crypto/P256Extracted.lean" "lib/crypto_p256.aln"
          (cat "p256-fe-add,p256-fe-sub,p256-fe-neg,p256-fe-mul,p256-fe-sqr,p256-fe-cond-sel,p256-scalar-add-n,"
               "p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-from-mont,fe-to-mont,fe-lt-p,ct-eq-mask,ct-zero-mask,"
@@ -3551,6 +3554,15 @@
                "  (def- sn-sub-n-if-ge " "  (def- sn-neg " "  (def- sn-add " "  (def- sn-mul " "  (def- sn-r2 "
                "  (def- sn-reduce " "  (def p256-fe-add " "  (def p256-fe-sub " "  (def p256-fe-neg " "  (def p256-fe-mul "
                "  (def p256-fe-sqr " "  (def p256-fe-cond-sel " "  (def p256-scalar-add-n " "  (def p256-scalar-mul-n "))))
+
+;; alien-lean roots of PrivacyPolicyExtracted: the pure lib/privacy/policy.aln decision core that PrivacySafety.lean
+;; and the AlienPic certificate (bench/verify/privacy/AlienPicPrivacyCert.lean) prove facts about.
+(def rv-privacy-roots ()
+  (cat "privacy.policy/privacy-single-purpose-p,privacy.policy/privacy-valid-id-p,"
+       "privacy.policy/privacy-valid-purp-mask-p,privacy.policy/privacy-valid-role-mask-p,"
+       "privacy.policy/privacy-vis-code-ok,privacy.policy/privacy-purpose-ok,privacy.policy/privacy-consent-ok,"
+       "privacy.policy/privacy-field-allowed-core,privacy.policy/privacy-public-sink-allowed-core,"
+       "privacy.policy/privacy-shared-export-allowed-core,privacy.policy/privacy-filter-field-pairs"))
 
 ;; alien-lean roots of ChaChaGhashExtracted: the ChaCha20 quarter round and the GHASH carry-less multiply,
 ;; GCM reduction and byte-swap helpers.
@@ -6841,7 +6853,31 @@
 (def rv-combine-out-err (r)
   (s/trim (cat (at r 2) "\n" (at r 3))))
 
-;; Run timed median-of-5 extraction of verif_targets.aln via alien-lean; returns (ok . #(med-ms stats)) or (err . msg).
+;; True in gate mode (UPDATE_BENCH_DOCS set to anything but "1", as `make check` and `make verify-*` gates run):
+;; extract once instead of the median-of-5 benchmark loop and keep the tracked bench/verify/verif_results.json intact.
+(def rv-gate-mode-p (env-map)
+  (let ((raw (if (has env-map "UPDATE_BENCH_DOCS") (get env-map "UPDATE_BENCH_DOCS") "1")))
+    (not (or (fx= (len raw) 0) (equal raw "1")))))
+
+;; Number of timed alien-lean extraction runs: 1 in gate mode, 5 (median reported) in benchmark mode.
+(def rv-extraction-runs (env-map)
+  (if (rv-gate-mode-p env-map) 1 5))
+
+;; Fail closed unless the fresh extraction at fresh-path equals the checked-in bench/verify/alien_extracted.lean byte
+;; for byte, so the tracked file can never drift from verif_targets.aln. Returns ('ok . nil) or ('err . msg).
+(def rv-check-extracted-fresh (verify-dir fresh-path) (!fs-ro !exec !try)
+  (let ((fr (rv-read-nonlink-file fresh-path))
+        (ck (rv-read-nonlink-file (sh/path-join verify-dir "alien_extracted.lean"))))
+    (cond
+      ((not (car fr)) (cons 'err (cat "cannot read fresh extraction " fresh-path ": " (cdr fr))))
+      ((not (car ck)) (cons 'err (cat "cannot read bench/verify/alien_extracted.lean: " (cdr ck))))
+      ((not (equal (cdr fr) (cdr ck)))
+       (cons 'err (cat "bench/verify/alien_extracted.lean is stale: it differs from a fresh alien-lean extraction of"
+                       " bench/verify/verif_targets.aln (regenerate with build/alien-lean --file"
+                       " bench/verify/verif_targets.aln --out bench/verify/alien_extracted.lean)")))
+      (t (cons 'ok nil)))))
+
+;; Run timed extraction of verif_targets.aln via alien-lean rem times; returns (ok . #(med-ms stats)) or (err . msg).
 (def rv-time-extraction-loop (alien-lean verif-targets extracted-lean timeout-s rem times last-stats) (!io !fs-ro !exec)
   (if (fx<= rem 0)
     (cons 'ok (vec (rv-round-ms-2 (s/median-f64 times)) last-stats))
@@ -7483,7 +7519,12 @@
                                            (vec "gc_hamt_proofs" (sh/path-join verify-dir "alien_gc_hamt_proofs.lean") 25)
                                            (vec "actor_sandbox_proofs" (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean") 45)
                                            (vec "macro_proofs" (sh/path-join verify-dir "alien_macro_proofs.lean") 86)))
-                                 (ext-r (rv-time-extraction-loop alien-lean verif-targets extracted-lean step-timeout 5 nil "")))
+                                 (ext-n (rv-extraction-runs env-map))
+                                 (ext-r0 (rv-time-extraction-loop alien-lean verif-targets extracted-lean step-timeout ext-n nil ""))
+                                 (ext-r (if (eq (car ext-r0) 'ok)
+                                          (let ((fr (rv-check-extracted-fresh verify-dir extracted-lean)))
+                                            (if (eq (car fr) 'ok) ext-r0 fr))
+                                          ext-r0)))
                             (if (not (eq (car ext-r) 'ok))
                               ext-r
                               (let* ((extract-ms (at (cdr ext-r) 0))
@@ -7626,7 +7667,9 @@
                                                             (cons 'err-rc (at vtc-r 1)))
                                                           (progn
                                                             (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
-                                                            (print (cat "  Extraction (median of 5): " (f64->str extract-ms) " ms | " ext-stats))
+                                                            (print (cat "  Extraction (" (if (rv-gate-mode-p env-map) "1 run, gate mode" "median of 5") "): "
+                                                                        (f64->str extract-ms) " ms | " ext-stats))
+                                                            (print "[OK] bench/verify/alien_extracted.lean matches a fresh extraction of verif_targets.aln")
                                                             (let* ((r-ext (get rmap "extracted"))
                                                                    (r-c (get rmap "c_proofs"))
                                                                    (r-laws (get rmap "builtin_laws"))
@@ -7727,12 +7770,12 @@
         ((s/contains (string-downcase ext-out) "warning:")
          (cons 'err (cat "alien_extracted.lean: Lean emitted warnings:\n" ext-out)))
         (t
-         ;; c_model_proofs.lean audits a 7-theorem subset of its public theorems by design, so full coverage is
-         ;; not required here; every theorem it does audit must still report exactly once under its exact name.
-         (let* ((c-cov (rv-audit-theorem-names (get strip-map "c_proofs") "c_model_proofs.lean" nil))
+         ;; c_model_proofs.lean audits every one of its 17 public theorems: full coverage is required, and every
+         ;; audited theorem must report exactly once under its exact name.
+         (let* ((c-cov (rv-audit-theorem-names (get strip-map "c_proofs") "c_model_proofs.lean" t))
                 (c-axr (if (not (eq (car c-cov) 'ok))
                          c-cov
-                         (rv-parse-and-verify-axioms cp-out 7 "c_model_proofs.lean" (cdr c-cov)))))
+                         (rv-parse-and-verify-axioms cp-out 17 "c_model_proofs.lean" (cdr c-cov)))))
            (if (not (eq (car c-axr) 'ok))
              c-axr
              (let* ((c-axioms (at (cdr c-axr) 0))
@@ -7978,13 +8021,17 @@
                        (w-tj (rv-try-write-file timings-json (cat (j/encode-pretty timings) "\n"))))
                   (if (not (car w-tj))
                     (cons 'err (cat "Failed to write " timings-json ": " (cdr w-tj)))
-                    (let* ((_ (print "\n--- Step 4: Run Static Verification-Surface Auditor & Save JSON ---"))
+                    (let* ((_ (print (if (rv-gate-mode-p env-map)
+                                       "\n--- Step 4: Run Static Verification-Surface Auditor (gate mode: JSON to temp, tracked verif_results.json untouched) ---"
+                                       "\n--- Step 4: Run Static Verification-Surface Auditor & Save JSON ---")))
                            (audit-res (sh/exec-cmd
                                         (list alien-run (sh/path-join verify-dir "audit_verif.aln")
                                               "--root" root
                                               "--timings-json" timings-json
                                               "--extracted-lean" extracted-lean
-                                              "--out" (sh/path-join verify-dir "verif_results.json"))
+                                              "--out" (if (rv-gate-mode-p env-map)
+                                                        (sh/path-join tmp-dir "verif_results.json")
+                                                        (sh/path-join verify-dir "verif_results.json")))
                                         "")))
                       (progn
                         (rv-write-stdout (at audit-res 1))
@@ -8187,11 +8234,19 @@
             "wrong_epoch_tag_rejected" "abandoned_tail_burned" "no_restart_same_epoch" "slots_pairwise_disjoint"
             "unified_nonces_96_unique" "cross_protocol_disjoint" "issue_witness"))))
 
+;; Fully-qualified AlienTouch LazyList headline obligations (TOUCH §4.2) that tests/touch/test_wave1c_verify.aln pins.
+(def rv-touch-required-theorems ()
+  (rv-prefix-names "AlienTouch."
+    (list "clamp_bounds" "max_rows_nonneg" "visible_order" "mob_lazy_max_rows_agrees" "mob_lazy_worst_vis_agrees"
+          "mob_lazy_guard_theorem" "mob_lazy_vis_le_worst" "mob_lazy_success_bounds" "mob_lazy_surface_runway"
+          "mob_lazy_window_runway" "mob_lazy_window_tight_budget_fixture")))
+
 ;; Headline obligations a domain proof file must keep declaring as public theorems, keyed by file name, so deleting or
 ;; renaming a planned obligation fails `--verify-acr-file` closed instead of silently shrinking the audited set.
 (def rv-required-theorems (label)
   (cond
     ((equal label "AlienWebWave6Safety.lean") (rv-wave6-required-theorems))
+    ((equal label "verify_touch_theorems.lean") (rv-touch-required-theorems))
     ((equal label "AlienWebWave7Safety.lean") (rvp/wave7-required-theorems))
     (t nil)))
 
@@ -8291,7 +8346,7 @@
          (progn (print (cat "[OK] " (at entry 2) " regenerated from " (at entry 3))) (rv-run-crypto-extract root (cdr entries)))
          (progn (print-err (cat "[FAIL] " (at entry 2) ": " (cdr w))) 1))))))
 
-;; Audits, regenerates (for 'extracted) and compiles one crypto bridge module and, first, every crypto module it
+;; Audits, regenerates (for 'extracted) and compiles one bridge module and, first, every bridge module it
 ;; imports, writing <Module>.olean into snap-dir. built maps finished modules; active lists the modules being
 ;; built, so an import cycle fails closed. Returns ('ok . built) or ('err . msg).
 (def rv-crypto-build-module (root entry snap-dir lean-bin built active) (!fs !exec !try)
@@ -8307,7 +8362,7 @@
               (cov (cond
                      ((not (eq (car g) 'ok)) g)
                      ((eq (at entry 1) 'proof) (rv-check-audit-coverage (cdr g) label t))
-                     (t (cons 'ok nil))))
+                     (t (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2)))))))
               (fresh (cond
                        ((not (eq (car cov) 'ok)) cov)
                        ((eq (at entry 1) 'extracted) (rv-crypto-regen-check root entry raw snap-dir))
@@ -8318,10 +8373,14 @@
                                                 (cons mod active))))
              (if (not (eq (car deps) 'ok))
                deps
-               (rv-crypto-compile-module mod raw label (cdr cov) snap-dir lean-bin (cdr deps))))))))))
+               (let* ((pub (at (cdr g) 0))
+                      (synth-p (and (null (cdr cov)) (not (null pub))))
+                      (bytes (if synth-p (cat raw "\n" (rv-build-synth-axiom-audits pub nil)) raw)))
+                 (rv-crypto-compile-module mod bytes label (if synth-p pub (cdr cov)) snap-dir lean-bin (cdr deps)))))))))))
 
-;; Compiles one audited crypto module snapshot to <Module>.olean under the isolated LEAN_PATH; its output may hold
-;; only its own axiom reports.
+;; Compiles one audited bridge module snapshot to <Module>.olean under the isolated LEAN_PATH; its output may hold
+;; only its own axiom reports. raw already carries a synthetic `#print axioms` per public theorem when the file
+;; has no audit commands of its own (an extracted module), so every public theorem of every module is audited.
 (def rv-crypto-compile-module (mod raw label audited snap-dir lean-bin built) (!fs !exec !try)
   (let* ((src (sh/path-join snap-dir (cat mod ".lean")))
          (olean (sh/path-join snap-dir (cat mod ".olean")))
