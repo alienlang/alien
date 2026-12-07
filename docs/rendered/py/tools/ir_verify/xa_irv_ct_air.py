@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -999,9 +999,12 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_keccak_sponge") or
         al_equal(name, "rt_b_bytes_sha512") or
         al_equal(name, "rt_b_bytes_sha384") or
+        al_equal(name, "rt_b_sha256") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x") or
         al_equal(name, "rt_b_bytes_keccak_xof4x")):
         return "keccak"
+    elif al_equal(name, "rt_b_hmac_sha256"):
+        return "hmac"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
     elif al_equal(name, "rt_alloc"):
@@ -1088,6 +1091,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_pqmul(c, name, args, site, where)
     elif al_equal(kind, "keccak"):
         return xct_rt_keccak(c, name, args, site, where)
+    elif al_equal(kind, "hmac"):
+        return xct_rt_hmac(c, name, args, site, where)
     elif al_equal(kind, "strcopy"):
         return xct_rt_strcopy(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
@@ -1227,13 +1232,14 @@ def xct_rt_pqmul(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str
 
 # CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
 # and `bytes-keccak-xof4x`) and the SHA-2 builtins
-# (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+# (`bytes-sha512`, `bytes-sha384`, `sha256`): the string pointer, its length, rate, domain byte and output length must be public
 # (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
 # independent control flow, so the message content taint joins into the content of the fresh result.
 def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     a0 = xct_arg(args, 0)
     na = (1 if (al_equal(name, "rt_b_bytes_keccak_f1600") or
         al_equal(name, "rt_b_bytes_sha512") or
+        al_equal(name, "rt_b_sha256") or
         al_equal(name, "rt_b_bytes_sha384") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x")) else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
     c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
@@ -1251,9 +1257,26 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
     cs, cfx = xct_rg_read_loop(c3, xct_base_ids(a0), 16, None, True)
     return (xct_rg_put((xct_viol(c3, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c3), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, 3))))
 
-# Length set of a SHA-2 or sponge digest: 64 or 48 bytes, or the sponge's known positive output length (else nil).
+# CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
+# key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
+# `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+def xct_rt_hmac(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    k = xct_base_ids(xct_arg(args, 0))
+    m = xct_base_ids(xct_arg(args, 1))
+    c1 = xct_need_pub(xct_need_pub(c, xct_arg(args, 0), ("key pointer passed to " + name), where), xct_arg(args, 1), ("message pointer passed to " + name), where)
+    ks, kfx = xct_rg_read_meta(c1, k)
+    ms, mfx = xct_rg_read_meta(c1, m)
+    kc, kcfx = xct_rg_read_loop(c1, k, 16, None, True)
+    mc, mcfx = xct_rg_read_loop(c1, m, 16, None, True)
+    c2 = (xct_viol(c1, (where + ": secret key length passed to " + name)) if al_truthy(ks) else c1)
+    c3 = (xct_viol(c2, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c2)
+    return (xct_rg_put(c3, site, None, (kc if al_truthy(kc) else mc), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, 32, True)))
+
+# Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
 def xct_hash_ln(name: str, a3):
-    if al_equal(name, "rt_b_bytes_sha512"):
+    if al_equal(name, "rt_b_sha256"):
+        return map_put({}, 32, True)
+    elif al_equal(name, "rt_b_bytes_sha512"):
         return map_put({}, 64, True)
     elif al_equal(name, "rt_b_bytes_sha384"):
         return map_put({}, 48, True)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -382,7 +382,8 @@ func xcbSer(st any) string {
 
 // Location string for violation messages.
 func xcbWhere(c XaiCfgMap, idx int64) string {
-	return alCat("[B] ", alGet(c, "fnname"), " (", alGet(c, "fn"), "): inst ", alStr(idx))
+	iv := alGet(c, "iv")
+	return alCat("[B] ", alGet(c, "fnname"), " (", alGet(c, "fn"), "): inst ", alStr(idx), func() any { if (vecp(iv) && (idx >= 0) && (idx < alLen(iv))) { return alCat(" ", alStr(alAt(iv, idx))) }; return "" }())
 }
 
 // Canonical condition-code name (aliases folded).
@@ -2648,18 +2649,20 @@ func xcbSplitDump(form any) any {
 	}
 }
 
-// Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
+// Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). The header keeps the
+// stable "CT-CHECK PASS|FAIL [tag] spec levelA=.. levelB=.." prefix and appends the ISA, optimization level, resolved
+// function and secret parameters; every violation is followed by its class and a one-line remediation hint.
 func xcbCheckForm(form any, spec string, tag string, level string, declass []any, rtTbls []any) any {
 	oks, fname, idxs, ovr, serr := xctParseSpec(spec)
 	okd, lmod, mir, derr, arch := xcbSplitDump(form)
 	if (oks == nil) {
-		return alValues(nil, []any{serr})
+		return alValues(nil, []any{alCat("CT-CHECK FAIL [", tag, "] ", spec, " error: ", serr)})
 	} else if (okd == nil) {
-		return alValues(nil, []any{derr})
+		return alValues(nil, []any{alCat("CT-CHECK FAIL [", tag, "] ", spec, " error: ", derr)})
 	} else if alTruthy(xcbLevelMissing(level, lmod, mir)) {
 		return alValues(nil, []any{alCat("CT-CHECK FAIL [", tag, "] ", spec, " ", xcbLevelMissing(level, lmod, mir))})
 	} else {
-		oka, msga, va, _ := func() any { if ((!(alEqual(level, "b"))) && (!(lmod == nil))) { return xctCheckAir(lmod, fname, idxs, ovr, declass) }; return alValues(true, "skipped", nil, fname) }()
+		oka, msga, va, namea := func() any { if ((!(alEqual(level, "b"))) && (!(lmod == nil))) { return xctCheckAir(lmod, fname, idxs, ovr, declass) }; return alValues(true, "skipped", nil, fname) }()
 		okb, msgb, vb := func() any { if ((!(alEqual(level, "a"))) && (!(mir == nil))) { return xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls, arch) }; return alValues(true, "skipped", nil) }()
 		ok := alAnd(oka, func() any { return okb })
 		head := alCat("CT-CHECK ", func() any { if alTruthy(ok) { return "PASS" }; return "FAIL" }(), " [", tag, "] ", spec, " levelA=", func() any {
@@ -2682,11 +2685,77 @@ func xcbCheckForm(form any, spec string, tag string, level string, declass []any
 			} else {
 				return "skipped"
 			}
-		}())
+		}(), " isa=", func() any {
+			if (mir == nil) {
+				return "none"
+			} else if alEqual(arch, "a64") {
+				return "aarch64"
+			} else {
+				return "x86-64"
+			}
+		}(), " opt=", xcbOptOf(tag), " fn=", func() any { if stringp(namea) { return namea }; return fname }(), " secret=", xcbSecretDesc(idxs, ovr))
 		return alValues(ok, alCons(head, xavAppendFast(
-			func() any { if ((oka == nil) && (va == nil)) { return []any{alCat("  error: ", msga)} }; return xcbViolLines(va) }(),
-			func() any { if ((okb == nil) && (vb == nil)) { return []any{alCat("  error: ", msgb)} }; return xcbViolLines(vb) }(),
+			xavAppendFast(
+				func() any { if ((oka == nil) && (va == nil)) { return []any{alCat("  error: ", msga)} }; return xcbViolLines(va) }(),
+				func() any { if ((okb == nil) && (vb == nil)) { return []any{alCat("  error: ", msgb)} }; return xcbViolLines(vb) }(),
+			),
+			func() any { if alTruthy(ok) { return nil }; return xcbKindNote(idxs, ovr) }(),
 		)))
+	}
+}
+
+// Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
+func xcbOptOf(tag string) string {
+	if alTruthy(xavStrContainsP(tag, "O1")) {
+		return "-O1"
+	} else if alTruthy(xavStrContainsP(tag, "O2")) {
+		return "-O2"
+	} else {
+		return tag
+	}
+}
+
+// Secret parameter positions with their declared kinds, e.g. "#0:str,#2:fix" ("auto" = inferred, "struct" = field list).
+func xcbSecretDesc(idxs []any, ovr XctAmap) string {
+	if (idxs == nil) {
+		return "none"
+	} else {
+		return stringJoin(
+			reverse(
+				xavListFold(
+					func(acc XaiStrList, i int64) XaiStrList {
+						k := alGet(ovr, i)
+						return alCons(alCat("#", alStr(i), ":", func() any {
+							if (k == nil) {
+								return "auto"
+							} else if stringp(k) {
+								return k
+							} else {
+								return "struct"
+							}
+						}()), acc)
+					},
+					nil,
+					idxs,
+				),
+			),
+			",",
+		)
+	}
+}
+
+// Note for a failing report whose secret parameters carry no kind suffix: a dynamic type guard on such a parameter is
+// itself checked as a secret branch.
+func xcbKindNote(idxs []any, ovr XctAmap) XaiStrList {
+	if alTruthy(xavListAnyP(
+		func(i int64) bool {
+			return (alGet(ovr, i) == nil)
+		},
+		idxs,
+	)) {
+		return []any{"  note: a secret index without a kind suffix keeps its dynamic type guard; declare x (fixnum), s (string), v/n (i64-vec) or [..] (struct) when the type is fixed"}
+	} else {
+		panic("non-exhaustive")
 	}
 }
 
@@ -2703,12 +2772,13 @@ func xcbLevelMissing(level string, lmod any, mir any) any {
 	}
 }
 
-// Indent violation strings for the report.
+// Report lines of violations: each "  violation: <msg>" line is followed by its class and remediation hint.
 func xcbViolLines(vs []any) XaiStrList {
 	return reverse(
 		xavListFold(
 			func(acc []any, v any) []any {
-				return alCons(alCat("  violation: ", v), acc)
+				cls, hint := xcbViolClass(v)
+				return alCons(alCat("    class: ", cls, "; hint: ", hint), alCons(alCat("  violation: ", v), acc))
 			},
 			nil,
 			vs,
@@ -2716,13 +2786,64 @@ func xcbViolLines(vs []any) XaiStrList {
 	)
 }
 
-// Run every spec against one dump file; prints the report and returns t when all pass.
+// True when msg contains any of the needles.
+func xcbHasAny(msg string, needles XaiStrList) bool {
+	return xavListAnyP(
+		func(n string) bool {
+			return xavStrContainsP(msg, n)
+		},
+		needles,
+	)
+}
+
+// Violation class and one-line remediation hint of a violation message: (values class hint). Order matters: the
+// more specific sinks are tested before the generic branch and memory patterns.
+func xcbViolClass(m string) any {
+	if alTruthy(xcbHasAny(m, []any{"floating-point"})) {
+		return alValues("secret floating-point operand", "keep secrets in integer limbs; floating-point latency can depend on the data")
+	} else if alTruthy(xcbHasAny(m, []any{"variable shift"})) {
+		return alValues("secret variable shift", "shift by public amounts only, or compute every candidate shift and mask-select the result")
+	} else if alTruthy(xcbHasAny(m, []any{"variable-latency"})) {
+		return alValues("secret division", "avoid div/rem on secrets: use Barrett/Montgomery reduction or multiply by a public precomputed inverse")
+	} else if alTruthy(xcbHasAny(m, []any{"allocation size", "capacity", "length passed to", "allocation length"})) {
+		return alValues("secret alloc length", "allocate a public (maximum) length and mask the payload; lengths must not depend on secrets")
+	} else if alTruthy(xcbHasAny(m, []any{"secret branch", "secret switch", "secret target register"})) {
+		return alValues("secret branch", alCat("replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq;", " if it only builds the returned verdict, pass --ct-declassify <fn>"))
+	} else if alTruthy(xcbHasAny(
+		m,
+		[]any{
+			"secret index",
+			"secret base address",
+			"secret address offset",
+			"table lookup",
+			"secret pointer",
+			"pointer passed to",
+		},
+	)) {
+		return alValues("secret memory index", "scan the whole table and mask-select the entry instead of indexing memory with a secret")
+	} else if alTruthy(xcbHasAny(m, []any{"passed to trap"})) {
+		return alValues("secret type-guard trap", "declare the secret parameter's kind in the spec (x, s, v, n or [..]) so its type guard is proven")
+	} else if alTruthy(xcbHasAny(m, []any{"unaudited runtime helper", "non-CT-summarized"})) {
+		return alValues("unaudited call", "pass only public values to this builtin or helper, or use a constant-time alternative")
+	} else if alTruthy(xcbHasAny(m, []any{"thread control block"})) {
+		return alValues("secret runtime-state store", "keep secrets out of runtime thread state; return them as ordinary values")
+	} else if alTruthy(xcbHasAny(
+		m,
+		[]any{"fail closed", "unmodeled", "malformed", "unknown", "mismatch", "not found", "converge"},
+	)) {
+		return alValues("unmodeled (fail closed)", "the verifier cannot model this code; simplify it or check a smaller function")
+	} else {
+		return alValues("constant-time violation", "remove the dependency of timing on secret data")
+	}
+}
+
+// Run every spec against one dump file; prints the report and returns (pair passed failed) report counts.
 // !caps: (!io !fs-ro !try)
 func xcbRunDump(path string, specs []any, tag string, level string, declass []any, rtTbls []any) any {
 	ok, form, err := xcbReadDump(path)
 	if (ok == nil) {
 		print(alCat("CT-CHECK FAIL [", tag, "] ", err))
-		return nil
+		return alCons(0, 1)
 	} else {
 		return xavListFold(
 			func(acc any, spec any) any {
@@ -2735,15 +2856,19 @@ func xcbRunDump(path string, specs []any, tag string, level string, declass []an
 					nil,
 					lines,
 				)
-				return alAnd(acc, func() any { return okc })
+				if alTruthy(okc) {
+					return alCons(alWrap((alHead(acc) + 1)), alTail(acc))
+				} else {
+					return alCons(alHead(acc), alWrap((alTail(acc) + 1)))
+				}
 			},
-			true,
+			alCons(0, 0),
 			specs,
 		)
 	}
 }
 
-// CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+// CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both: (pair passed failed).
 // With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
 // !caps: (!io !fs-ro !exec !try)
 func xcbRunFile(comp string, src string, td string, specs []any, level string, declass []any, a64P bool) any {
@@ -2767,7 +2892,7 @@ func xcbRunFile(comp string, src string, td string, specs []any, level string, d
 )
 	if (ok1 == nil) {
 		print(alCat("CT-CHECK FAIL [", t1, "] ", m1))
-		return nil
+		return alCons(0, 1)
 	} else {
 		ok2, m2 := xavRunCmd(
 	[]any{
@@ -2783,11 +2908,11 @@ func xcbRunFile(comp string, src string, td string, specs []any, level string, d
 )
 		if (ok2 == nil) {
 			print(alCat("CT-CHECK FAIL [", t2, "] ", m2))
-			return nil
+			return alCons(0, 1)
 		} else {
 			r1 := xcbRunDump(p1, specs, t1, level, declass, rtTbls)
 			r2 := xcbRunDump(p2, specs, t2, level, declass, rtTbls)
-			return alAnd(r1, func() any { return r2 })
+			return alCons(alWrap((alHead(r1) + alHead(r2))), alWrap((alTail(r1) + alTail(r2))))
 		}
 	}
 }

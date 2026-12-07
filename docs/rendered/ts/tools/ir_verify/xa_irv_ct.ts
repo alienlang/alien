@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 133 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -247,7 +247,8 @@ export function xcbSer(st: unknown): string {
 
 /** Location string for violation messages. */
 export function xcbWhere(c: XaiCfgMap, idx: bigint): string {
-  return ("[B] " + (c.get("fnname") ?? null) + " (" + (c.get("fn") ?? null) + "): inst " + al_str(idx));
+  const iv = (c.get("iv") ?? null);
+  return ("[B] " + (c.get("fnname") ?? null) + " (" + (c.get("fn") ?? null) + "): inst " + al_str(idx) + ((vecp(iv) && (idx >= 0n) && (idx < al_len(iv))) ? (" " + al_str(al_at(iv, idx))) : ""));
 }
 
 /** Canonical condition-code name (aliases folded). */
@@ -2339,14 +2340,18 @@ export function xcbSplitDump(form: unknown): unknown {
   }
 }
 
-/** Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). */
+/**
+ * Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). The header keeps the
+ * stable "CT-CHECK PASS|FAIL [tag] spec levelA=.. levelB=.." prefix and appends the ISA, optimization level, resolved
+ * function and secret parameters; every violation is followed by its class and a one-line remediation hint.
+ */
 export function xcbCheckForm(form: unknown, spec: string, tag: string, level: string, declass: readonly unknown[], rtTbls: readonly unknown[]): unknown {
   const [oks, fname, idxs, ovr, serr] = xctParseSpec(spec);
   const [okd, lmod, mir, derr, arch] = xcbSplitDump(form);
   if ((oks === null)) {
-    return [null, [serr]];
+    return [null, [("CT-CHECK FAIL [" + tag + "] " + spec + " error: " + serr)]];
   } else if ((okd === null)) {
-    return [null, [derr]];
+    return [null, [("CT-CHECK FAIL [" + tag + "] " + spec + " error: " + derr)]];
   } else if (al_truthy(xcbLevelMissing(level, lmod, mir))) {
     return [null, [("CT-CHECK FAIL [" + tag + "] " + spec + " " + xcbLevelMissing(level, lmod, mir))]];
   } else {
@@ -2361,14 +2366,66 @@ export function xcbCheckForm(form: unknown, spec: string, tag: string, level: st
     : [true, "skipped", null]
 );
     const ok = (al_truthy(oka) ? okb : null);
-    const head_2 = ("CT-CHECK " + (al_truthy(ok) ? "PASS" : "FAIL") + " [" + tag + "] " + spec + " levelA=" + ((!(al_equal(msga, "skipped"))) ? (al_truthy(oka) ? "pass" : "fail") : "skipped") + " levelB=" + ((!(al_equal(msgb, "skipped"))) ? (al_truthy(okb) ? "pass" : "fail") : "skipped"));
+    const head_2 = ("CT-CHECK " + (al_truthy(ok) ? "PASS" : "FAIL") + " [" + tag + "] " + spec + " levelA=" + ((!(al_equal(msga, "skipped"))) ? (al_truthy(oka) ? "pass" : "fail") : "skipped") + " levelB=" + ((!(al_equal(msgb, "skipped"))) ? (al_truthy(okb) ? "pass" : "fail") : "skipped") + " isa=" + ((mir === null) ? "none" : (al_equal(arch, "a64") ? "aarch64" : "x86-64")) + " opt=" + xcbOptOf(tag) + " fn=" + (stringp(namea) ? namea : fname) + " secret=" + xcbSecretDesc(idxs, ovr));
     return [ok, cons(
       head_2,
       xavAppendFast(
-        (((oka === null) && (va === null)) ? [("  error: " + msga)] : xcbViolLines(va)),
-        (((okb === null) && (vb === null)) ? [("  error: " + msgb)] : xcbViolLines(vb))
+        xavAppendFast(
+          (((oka === null) && (va === null)) ? [("  error: " + msga)] : xcbViolLines(va)),
+          (((okb === null) && (vb === null)) ? [("  error: " + msgb)] : xcbViolLines(vb))
+        ),
+        (al_truthy(ok) ? null : xcbKindNote(idxs, ovr))
       )
     )];
+  }
+}
+
+/** Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim. */
+export function xcbOptOf(tag: string): string {
+  if (al_truthy(xavStrContainsP(tag, "O1"))) {
+    return "-O1";
+  } else if (al_truthy(xavStrContainsP(tag, "O2"))) {
+    return "-O2";
+  } else {
+    return tag;
+  }
+}
+
+/** Secret parameter positions with their declared kinds, e.g. "#0:str,#2:fix" ("auto" = inferred, "struct" = field list). */
+export function xcbSecretDesc(idxs: readonly unknown[], ovr: XctAmap): string {
+  if ((idxs === null)) {
+    return "none";
+  } else {
+    return stringJoin(
+      reverse(
+        xavListFold(
+          ((acc: XaiStrList, i: bigint): XaiStrList => {
+            const k = (ovr.get(i) ?? null);
+            return cons(("#" + al_str(i) + ":" + ((k === null) ? "auto" : (stringp(k) ? k : "struct"))), acc);
+          }),
+          null,
+          idxs
+        )
+      ),
+      ","
+    );
+  }
+}
+
+/**
+ * Note for a failing report whose secret parameters carry no kind suffix: a dynamic type guard on such a parameter is
+ * itself checked as a secret branch.
+ */
+export function xcbKindNote(idxs: readonly unknown[], ovr: XctAmap): XaiStrList {
+  if (al_truthy(xavListAnyP(
+    ((i: bigint): boolean => {
+      return al_bool(((ovr.get(i) ?? null) === null));
+    }),
+    idxs
+  ))) {
+    return ["  note: a secret index without a kind suffix keeps its dynamic type guard; declare x (fixnum), s (string), v/n (i64-vec) or [..] (struct) when the type is fixed"];
+  } else {
+    return null;
   }
 }
 
@@ -2385,12 +2442,13 @@ export function xcbLevelMissing(level: string, lmod: unknown, mir: unknown): unk
   }
 }
 
-/** Indent violation strings for the report. */
+/** Report lines of violations: each "  violation: <msg>" line is followed by its class and remediation hint. */
 export function xcbViolLines(vs: readonly unknown[]): XaiStrList {
   return reverse(
     xavListFold(
       ((acc: readonly unknown[], v: any): readonly unknown[] => {
-        return cons(("  violation: " + v), acc);
+        const [cls, hint] = xcbViolClass(v);
+        return cons(("    class: " + cls + "; hint: " + hint), cons(("  violation: " + v), acc));
       }),
       null,
       vs
@@ -2398,13 +2456,60 @@ export function xcbViolLines(vs: readonly unknown[]): XaiStrList {
   );
 }
 
-/** Run every spec against one dump file; prints the report and returns t when all pass. */
+/** True when msg contains any of the needles. */
+export function xcbHasAny(msg: string, needles: XaiStrList): boolean {
+  return xavListAnyP(
+    ((n: string): boolean => {
+      return xavStrContainsP(msg, n);
+    }),
+    needles
+  );
+}
+
+/**
+ * Violation class and one-line remediation hint of a violation message: (values class hint). Order matters: the
+ * more specific sinks are tested before the generic branch and memory patterns.
+ */
+export function xcbViolClass(m: string): unknown {
+  if (al_truthy(xcbHasAny(m, ["floating-point"]))) {
+    return ["secret floating-point operand", "keep secrets in integer limbs; floating-point latency can depend on the data"];
+  } else if (al_truthy(xcbHasAny(m, ["variable shift"]))) {
+    return ["secret variable shift", "shift by public amounts only, or compute every candidate shift and mask-select the result"];
+  } else if (al_truthy(xcbHasAny(m, ["variable-latency"]))) {
+    return ["secret division", "avoid div/rem on secrets: use Barrett/Montgomery reduction or multiply by a public precomputed inverse"];
+  } else if (al_truthy(xcbHasAny(m, ["allocation size", "capacity", "length passed to", "allocation length"]))) {
+    return ["secret alloc length", "allocate a public (maximum) length and mask the payload; lengths must not depend on secrets"];
+  } else if (al_truthy(xcbHasAny(m, ["secret branch", "secret switch", "secret target register"]))) {
+    return ["secret branch", ("replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq;" + " if it only builds the returned verdict, pass --ct-declassify <fn>")];
+  } else if (al_truthy(xcbHasAny(m, [
+    "secret index",
+    "secret base address",
+    "secret address offset",
+    "table lookup",
+    "secret pointer",
+    "pointer passed to"
+  ]))) {
+    return ["secret memory index", "scan the whole table and mask-select the entry instead of indexing memory with a secret"];
+  } else if (al_truthy(xcbHasAny(m, ["passed to trap"]))) {
+    return ["secret type-guard trap", "declare the secret parameter's kind in the spec (x, s, v, n or [..]) so its type guard is proven"];
+  } else if (al_truthy(xcbHasAny(m, ["unaudited runtime helper", "non-CT-summarized"]))) {
+    return ["unaudited call", "pass only public values to this builtin or helper, or use a constant-time alternative"];
+  } else if (al_truthy(xcbHasAny(m, ["thread control block"]))) {
+    return ["secret runtime-state store", "keep secrets out of runtime thread state; return them as ordinary values"];
+  } else if (al_truthy(xcbHasAny(m, ["fail closed", "unmodeled", "malformed", "unknown", "mismatch", "not found", "converge"]))) {
+    return ["unmodeled (fail closed)", "the verifier cannot model this code; simplify it or check a smaller function"];
+  } else {
+    return ["constant-time violation", "remove the dependency of timing on secret data"];
+  }
+}
+
+/** Run every spec against one dump file; prints the report and returns (pair passed failed) report counts. */
 /** @caps (!io !fs-ro !try) */
 export function xcbRunDump(path: string, specs: readonly unknown[], tag: string, level: string, declass: readonly unknown[], rtTbls: readonly unknown[]): unknown {
   const [ok, form, err] = xcbReadDump(path);
   if ((ok === null)) {
     print(("CT-CHECK FAIL [" + tag + "] " + err));
-    return null;
+    return cons(0n, 1n);
   } else {
     return xavListFold(
       ((acc, spec) => {
@@ -2417,16 +2522,20 @@ export function xcbRunDump(path: string, specs: readonly unknown[], tag: string,
           null,
           lines
         );
-        return (al_truthy(acc) ? okc : null);
+        if (al_truthy(okc)) {
+          return cons(al_wrap((head(acc) + 1n)), tail(acc));
+        } else {
+          return cons(head(acc), al_wrap((tail(acc) + 1n)));
+        }
       }),
-      true,
+      cons(0n, 0n),
       specs
     );
   }
 }
 
 /**
- * CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+ * CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both: (pair passed failed).
  * With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
  */
 /** @caps (!io !fs-ro !exec !try) */
@@ -2451,7 +2560,7 @@ export function xcbRunFile(comp: string, src: string, td: string, specs: readonl
 );
   if ((ok1 === null)) {
     print(("CT-CHECK FAIL [" + t1 + "] " + m1));
-    return null;
+    return cons(0n, 1n);
   } else {
     const [ok2, m2] = xavRunCmd(
   [
@@ -2467,11 +2576,11 @@ export function xcbRunFile(comp: string, src: string, td: string, specs: readonl
 );
     if ((ok2 === null)) {
       print(("CT-CHECK FAIL [" + t2 + "] " + m2));
-      return null;
+      return cons(0n, 1n);
     } else {
       const r1 = xcbRunDump(p1, specs, t1, level, declass, rtTbls);
       const r2 = xcbRunDump(p2, specs, t2, level, declass, rtTbls);
-      return (al_truthy(r1) ? r2 : null);
+      return cons(al_wrap((head(r1) + head(r2))), al_wrap((tail(r1) + tail(r2))));
     }
   }
 }

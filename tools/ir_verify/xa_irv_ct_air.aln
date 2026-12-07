@@ -676,7 +676,8 @@
     ((or (equal name "rt_b_i64_vec_pqmul") (equal name "rt_fbip_i64_vec_pqmul")) "vpqmul")
     ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_keccak_absorb")
          (equal name "rt_b_bytes_keccak_sponge") (equal name "rt_b_bytes_sha512") (equal name "rt_b_bytes_sha384")
-         (equal name "rt_b_bytes_keccak_f1600_4x") (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
+         (equal name "rt_b_sha256") (equal name "rt_b_bytes_keccak_f1600_4x") (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
+    ((equal name "rt_b_hmac_sha256") "hmac")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((equal name "rt_alloc") "alloc")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
@@ -734,6 +735,7 @@
       ((equal kind "vntt") (xct-rt-ntt c name args site where))
       ((equal kind "vpqmul") (xct-rt-pqmul c name args site where))
       ((equal kind "keccak") (xct-rt-keccak c name args site where))
+      ((equal kind "hmac") (xct-rt-hmac c name args site where))
       ((equal kind "strcopy") (xct-rt-strcopy c name args site where))
       ((equal kind "vmake")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "allocation length passed to " name) where) a1 name where)))
@@ -848,12 +850,12 @@
 
 ;; CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
 ;; and `bytes-keccak-xof4x`) and the SHA-2 builtins
-;; (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+;; (`bytes-sha512`, `bytes-sha384`, `sha256`): the string pointer, its length, rate, domain byte and output length must be public
 ;; (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
 ;; independent control flow, so the message content taint joins into the content of the fresh result.
 (def xct-rt-keccak ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((a0 (xct-arg args 0))
-         (na (cond ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_sha512")
+         (na (cond ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_sha512") (equal name "rt_b_sha256")
                         (equal name "rt_b_bytes_sha384") (equal name "rt_b_bytes_keccak_f1600_4x")) 1)
                    ((equal name "rt_b_bytes_keccak_absorb") 3)
                    (t 4)))
@@ -869,9 +871,26 @@
                             "str")
                 (xct-with-ln (xct-ptr-av site "str") (xct-hash-ln name (xct-arg args 3))))))))
 
-;; Length set of a SHA-2 or sponge digest: 64 or 48 bytes, or the sponge's known positive output length (else nil).
+;; CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
+;; key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
+;; `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+(def xct-rt-hmac ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (let* ((k (xct-base-ids (xct-arg args 0)))
+         (m (xct-base-ids (xct-arg args 1)))
+         (c1 (xct-need-pub (xct-need-pub c (xct-arg args 0) (cat "key pointer passed to " name) where) (xct-arg args 1)
+                           (cat "message pointer passed to " name) where)))
+    (bind (ks kfx) (xct-rg-read-meta c1 k)
+      (bind (ms mfx) (xct-rg-read-meta c1 m)
+        (bind (kc kcfx) (xct-rg-read-loop c1 k 16 nil t)
+          (bind (mc mcfx) (xct-rg-read-loop c1 m 16 nil t)
+            (let* ((c2 (if ks (xct-viol c1 (cat where ": secret key length passed to " name)) c1))
+                   (c3 (if ms (xct-viol c2 (cat where ": secret message length passed to " name)) c2)))
+              (values (xct-rg-put c3 site nil (or kc mc) nil "str") (xct-with-ln (xct-ptr-av site "str") (put (map) 32 t))))))))))
+
+;; Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
 (def xct-hash-ln ((name str) a3)
   (cond
+    ((equal name "rt_b_sha256") (put (map) 32 t))
     ((equal name "rt_b_bytes_sha512") (put (map) 64 t))
     ((equal name "rt_b_bytes_sha384") (put (map) 48 t))
     ((and (equal name "rt_b_bytes_keccak_sponge") (xct-known-p a3) (fx= (fxand (xct-ko a3) 7) 0) (fx> (xct-ko a3) 0))
