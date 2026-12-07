@@ -1748,13 +1748,26 @@
     used-m
     (xa-be-x64-dss-mark-span (fx+ off 8) (fx- n 8) (if (has used-m off) used-m (put used-m off t)))))
 
-;; Scan IR for all read/address-taken `[rbp + off]` slots; returns `'bail` if any negative-rbp address escapes or is unaligned.
+;; Mark the `[rbp - 8q]` save slot of one no-heap-regs header field `q` (`2..6`, `0` = none) in `used-m`.
+(def- xa-be-x64-dss-nhr-q (q used-m)
+  (if (and (fx>= q 2) (fx<= q 6)) (put used-m (fx- 0 (fxshl q 3)) t) used-m))
+
+;; Mark the `r12`/`r13` save slots a `push-i` no-heap-regs header `0x5A5A5A00 | (q12 << 4) | q13` declares: on an error
+;; trap rt_restore_heap_regs reloads `r12`/`r13` from them, so their saves stay live after the epilogue reload is folded.
+(def- xa-be-x64-dss-nhr-mark (h used-m)
+  (if (and (numberp h) (fx= (fxand h -256) 1515870720))
+    (xa-be-x64-dss-nhr-q (fxand h 15) (xa-be-x64-dss-nhr-q (fxand (fxshr h 4) 15) used-m))
+    used-m))
+
+;; Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
+;; xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
 (def xa-be-x64-dss-scan (xs used-m)
   (if (null xs)
     used-m
     (let* ((ins (car xs))
            (op (car ins)))
       (case op
+        (20 (xa-be-x64-dss-scan (cdr xs) (xa-be-x64-dss-nhr-mark (nth 1 ins) used-m)))
         ((2 38 135 143)
          (if (fx= (nth 2 ins) 5)
            (let ((off (nth 3 ins)))
