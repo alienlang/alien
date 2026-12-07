@@ -7,6 +7,9 @@
 ;;; linear URL pass that reports each URL once and in source order, and form feed as CSS whitespace. Groups 13-14
 ;;; cover the port onto the AlienBrowser V4 painter (visible-row clipped rounded rects and saturating TileGrid binning)
 ;;; and JS numbers at or past 2^63 or non-finite in every js_vm conversion, plus correctly rounded decimal literals.
+;;; Groups 15-16 cover the R116 review of NUL bytes spelled "\x00", which string literals read as the 3 bytes "x00":
+;;; BIPC v1 ABORT and CREDIT_ACK frames carry a real 8-NUL sha256_prefix (they were 56 bytes and every control frame
+;;; was rejected), and pool partition keys join their fields with real NUL bytes, so distinct tuples never share one.
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin /tmp/treg && /tmp/treg --call main
 
 (import result :as res)
@@ -22,6 +25,10 @@
 (import browser.js_compile :as jc)
 (import browser.legacy_html :as lh)
 (import browser.decode :as dec)
+(import browser.bipc :as bp)
+(import browser.net_cache :as nc)
+(import browser.sec_url :as u)
+(import browser.verify_sec :as vs)
 
 ;; Counts a passing check, or prints the case name and poisons the count.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io
@@ -694,6 +701,69 @@
     (check (and (equal l1 "Infinity") (equal l2 "0") (< ms 2000))
            (cat "r75-js-literal-1m-digits-linear (" (str ms) " ms)") p)))
 
+;; Little-endian u32 bytes of v.
+(def bipc-u32le ((v i64)) -> str
+  (cat (bytes-byte v) (bytes-byte (fxshr v 8)) (bytes-byte (fxshr v 16)) (bytes-byte (fxshr v 24))))
+
+;; Byte-exact 40-byte BIPC v1 control frame for stream 5 and nav_token 7 (chunk_len 0, seq 0, total_chunks 1).
+(def bipc-control-frame ((flags i64) (credit i64) (pref8 str)) -> str
+  (cat "BIPC" (bipc-u32le 5) (bipc-u32le 7) (bipc-u32le 0) (bipc-u32le 0) (bipc-u32le 1) (blob (bytes-byte 0) 2)
+       (cat (bytes-byte flags) (bytes-byte 0)) (bipc-u32le credit) pref8))
+
+;; True iff raw decodes to a stream 5, nav_token 7 control frame with these flags and credit and an 8-NUL prefix.
+(def bipc-decodes-as? ((raw str) (flags i64) (credit i64)) -> bool
+  (match (bp/bipc-decode-frame raw)
+    ((res/Ok f) (and (= (bp/bipcframe-flags f) flags) (= (bp/bipcframe-credit-delta f) credit)
+                     (= (bp/bipcframe-stream-id f) 5) (= (bp/bipcframe-nav-token f) 7)
+                     (equal (bp/bipcframe-sha256-prefix f) (blob (bytes-byte 0) 8))
+                     (equal (bp/bipcframe-payload f) "")))
+    ((res/Err _) nil)))
+
+;; Group 15: the ABORT and CREDIT_ACK encoders emit exact 40-byte frames their own decoder accepts, spec-exact peer
+;; control frames decode, and a nonzero prefix or out-of-range credit_delta still fails closed.
+(def test-r116-bipc ((p0 i64)) -> i64 !io
+  (let* ((z8 (blob (bytes-byte 0) 8))
+         (ab (bp/bipc-encode-abort 5 7))
+         (ca (match (bp/bipc-encode-credit-ack 5 7 3) ((res/Ok f) f) ((res/Err _) "")))
+         (p (check (and (= (len ab) (bp/BIPC-HDR-BYTES)) (bipc-decodes-as? ab (bp/BIPC-FLAG-ABORT) 0))
+                   "r116-bipc-encode-abort-is-40-bytes-and-round-trips" p0))
+         (p (check (and (= (len ca) (bp/BIPC-HDR-BYTES)) (bipc-decodes-as? ca (bp/BIPC-FLAG-CREDIT-ACK) 3))
+                   "r116-bipc-encode-credit-ack-is-40-bytes-and-round-trips" p))
+         (p (check (and (bipc-decodes-as? (bipc-control-frame 2 0 z8) (bp/BIPC-FLAG-ABORT) 0)
+                        (bipc-decodes-as? (bipc-control-frame 4 8 z8) (bp/BIPC-FLAG-CREDIT-ACK) 8))
+                   "r116-bipc-spec-exact-peer-control-frames-decode" p))
+         (p (check (and (res/err-p (bp/bipc-decode-frame (bipc-control-frame 2 0 (cat (sub z8 0 7) (bytes-byte 1)))))
+                        (res/err-p (bp/bipc-decode-frame (bipc-control-frame 4 3 (cat "x00" (sub z8 0 5)))))
+                        (res/err-p (bp/bipc-decode-frame (bipc-control-frame 4 0 z8)))
+                        (res/err-p (bp/bipc-decode-frame (bipc-control-frame 2 1 z8))))
+                   "r116-bipc-control-frames-still-fail-closed-on-nonzero-prefix-or-credit" p))
+         (p (check (and (err-with? (bp/bipc-reassemble-stream (list ab) 7 4096 "") "ERR_BIPC: stream aborted")
+                        (err-with? (bp/bipc-reassemble-stream (list ca) 7 4096 "") "ERR_BIPC: unexpected control"))
+                   "r116-bipc-reassembly-reports-sender-abort-and-stray-credit-ack" p)))
+    p))
+
+;; Group 16: pool partition keys are injective although hosts and origins may contain the text "x00".
+(def test-r116-pool-keys ((p0 i64)) -> i64 !io
+  (let* ((o-a (u/make-origin (vs/SCHEME-HTTP) "http" "a" 80 nil))
+         (o-b (u/make-origin (vs/SCHEME-HTTP) "http" "ax00h2" 80 nil))
+         (o-c (u/make-origin (vs/SCHEME-HTTP) "http" "ax00b" 80 nil))
+         (k1 (nc/pool-partition-key o-a "h2" "h2x00c.example" 443))
+         (k2 (nc/pool-partition-key o-b "h2" "c.example" 443))
+         (s1 (nc/site-pool-key o-a "bx00c.example"))
+         (s2 (nc/site-pool-key o-c "c.example"))
+         (p (check (and (not (null k1)) (not (null k2)) (not (equal k1 k2)) (>= (bytes-find-byte k1 0 0) 0)
+                        (equal k1 (nc/pool-partition-key o-a "h2" "h2x00c.example" 443)))
+                   "r116-pool-partition-key-distinct-tuples-never-share-a-key" p0))
+         (p (check (and (null (nc/pool-partition-key o-a "h2" (cat "c" (bytes-byte 0) "d") 443))
+                        (null (nc/pool-partition-key o-a "h2" (cat "c" (bytes-byte 13) "d") 443))
+                        (null (nc/pool-partition-key (u/origin-opaque-new) "h2" "c.example" 443)))
+                   "r116-pool-partition-key-still-fails-closed-on-nul-cr-and-opaque" p))
+         (p (check (and (not (equal s1 s2)) (>= (bytes-find-byte s1 0 0) 0)
+                        (equal s1 (nc/site-pool-key o-a "bx00c.example"))
+                        (not (equal (nc/site-pool-key o-a "c.example") (nc/site-pool-key o-c "c.example"))))
+                   "r116-site-pool-key-distinct-partitions-never-share-an-http-pool" p)))
+    p))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-css 0))
@@ -709,7 +779,8 @@
          (p11 (test-r73-css-url-pass p10))
          (p12 (test-r73-css-ff p11))
          (p13 (test-r75-paint p12))
-         (p14 (test-r75-js-f64 p13)))
-    (if (< p14 0)
+         (p14 (test-r75-js-f64 p13))
+         (p16 (test-r116-pool-keys (test-r116-bipc p14))))
+    (if (< p16 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p14) "/" (str p14) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p16) "/" (str p16) " regression checks PASSED\n")) 0))))
