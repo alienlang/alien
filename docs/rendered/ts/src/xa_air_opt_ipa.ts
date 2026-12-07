@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1142,9 +1142,20 @@ export function xaAirIpaDropDeadCloBlks(blocks: unknown, b: bigint, nb: bigint, 
   }
 }
 
-/** Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function. */
+/** True when `fn` is a synthetic one-shot top-level init function (`__air_top_init` or `__air_top_init_<N>`). */
+export function xaAirIpaTopInitP(fn: unknown): unknown {
+  const nm = xaAirFnName(fn);
+  const n = al_len(nm);
+  return (
+    al_equal(nm, "__air_top_init")
+      ? true
+      : ((n > 15n) ? stringEqAt(nm, 0n, "__air_top_init_") : null)
+  );
+}
+
+/** Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`. */
 export function xaAirIpaHofCaller(fn: unknown, st: unknown): unknown {
-  if ((!al_truthy(xaAirIpaLoopOptP(fn)))) {
+  if (((!al_truthy(xaAirIpaLoopOptP(fn))) || al_truthy(xaAirIpaTopInitP(fn)))) {
     return cons(fn, st);
   } else {
     const blocks = xaAirFnBlocks(fn);

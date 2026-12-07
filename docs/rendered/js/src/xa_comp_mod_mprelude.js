@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 153 fns, 0 structs | 27 effectful]
+// [Alien pure view (js) | 156 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2474,13 +2474,43 @@ function xaStrLastByte(s, ch, i) {
   }
 }
 
+/** True when every byte of `s` from `i` to `n - 1` is an ASCII decimal digit (`0`..`9`). */
+function xaStrDigitsFromP(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy((() => {
+    const c = al_at(s, i);
+    return (al_bool((c >= 48n)) && al_bool((c <= 57n)));
+  })())) {
+    return xaStrDigitsFromP(s, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** Strip any trailing `__sroa_env<digits>` suffix(es) from `fname`, returning the base name. */
+function xaAirStripSroaEnv(fname) {
+  const n = al_len(fname);
+  const us = xaStrLastByte(fname, 95n, al_wrap((n - 1n)));
+  const p = al_wrap((us - 6n));
+  if (((p > 0n) &&
+    (al_wrap((us + 4n)) < n) &&
+    al_truthy(stringEqAt(fname, p, "__sroa_env")) &&
+    al_truthy(xaStrDigitsFromP(fname, al_wrap((us + 4n)), n)))) {
+    return xaAirStripSroaEnv(al_sub(fname, 0n, p));
+  } else {
+    return fname;
+  }
+}
+
 /** Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`. */
 function xaAirLamOwner(fname) {
-  const n = al_len(fname);
-  if (((n > 10n) && al_equal(al_sub(fname, 0n, 10n), "__air_lam_"))) {
-    const us = xaStrLastByte(fname, 95n, al_wrap((n - 1n)));
+  const base = xaAirStripSroaEnv(fname);
+  const n = al_len(base);
+  if (((n > 10n) && al_equal(al_sub(base, 0n, 10n), "__air_lam_"))) {
+    const us = xaStrLastByte(base, 95n, al_wrap((n - 1n)));
     if ((us > 10n)) {
-      return al_sub(fname, 10n, us);
+      return al_sub(base, 10n, us);
     } else {
       return null;
     }
@@ -2489,17 +2519,39 @@ function xaAirLamOwner(fname) {
   }
 }
 
-/** Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name. */
-function xaAirFnBtOwner(afn) {
+/** Return the integer function id for `name` in `fn-lbl-map` when it is a user function, else `nil`. */
+function xaAirLblUserFid(name, fnLblMap) {
+  const hit = (((name === null) || (fnLblMap === null)) ? null : xaSbGet(name, fnLblMap));
+  if (((!(hit === null)) && pairp(tail(tail(tail(tail(hit))))))) {
+    return nth(3n, tail(hit));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda
+ * name, skipping `xa-air-lam-owner` stripping whenever the name is a user function in `funs`.
+ */
+function xaAirFnBtOwner(afn, funs) {
+  const fname = xaAirFnName(afn);
   const a = xaAirVGetAttr(xaAirFnAttrs(afn), "ipa-owner");
   const io = ((pairp(a) && stringp(tail(a))) ? tail(a) : null);
-  const lo = ((!(io === null)) ? xaAirLamOwner(io) : null);
-  if (stringp(lo)) {
-    return lo;
-  } else if (stringp(io)) {
-    return io;
+  if (stringp(io)) {
+    if (((!(funs === null)) && (!(xaSbGet(io, funs) === null)))) {
+      return io;
+    } else {
+      const lo = xaAirLamOwner(io);
+      if (stringp(lo)) {
+        return lo;
+      } else {
+        return io;
+      }
+    }
+  } else if (((!(funs === null)) && (!(xaSbGet(fname, funs) === null)))) {
+    return null;
   } else {
-    return xaAirLamOwner(xaAirFnName(afn));
+    return xaAirLamOwner(fname);
   }
 }
 
@@ -2511,9 +2563,11 @@ function xaAirRegLiftedLamsPfxLoop(funcs, fnLblMap, objpfx, idx) {
     const afn = head(funcs);
     const fname = xaAirFnName(afn);
     if ((xaSbGet(fname, fnLblMap) === null)) {
-      const owner = xaAirFnBtOwner(afn);
-      const ohit = ((owner === null) ? null : xaSbGet(owner, fnLblMap));
-      const ofid = (((!(ohit === null)) && pairp(tail(tail(tail(tail(ohit)))))) ? nth(3n, tail(ohit)) : null);
+      const a = xaAirVGetAttr(xaAirFnAttrs(afn), "ipa-owner");
+      const io = ((pairp(a) && stringp(tail(a))) ? tail(a) : null);
+      const ofid0 = (stringp(io) ? xaAirLblUserFid(io, fnLblMap) : null);
+      const owner = ((!(ofid0 === null)) ? io : (stringp(io) ? xaAirLamOwner(io) : xaAirLamOwner(fname)));
+      const ofid = ((!(ofid0 === null)) ? ofid0 : xaAirLblUserFid(owner, fnLblMap));
       const flbl = xaCat3(objpfx, "xfn_lam_", al_str(idx));
       const clbl = (
         (ofid === null)
@@ -2835,15 +2889,15 @@ function xaDumpAirMirSexpCore(forms, m4bP, o2) {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
   const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-  const hfuncs0 = xaAirModFuncs(hmod);
   const modData = xaAirModData(hmod);
-  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
+  const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
   const sh = xaAirPrintMod(hmod);
   const sl = xaAirPrintMod(lmod);
-  const smir = xaDumpAirMirFnsLoop(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0b, cons("(\n", null));
+  const smir = xaDumpAirMirFnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, cons("(\n", null));
   const modeStr = (al_truthy(m4bP) ? (al_truthy(o2) ? "\"air-m4b-o2\"" : "\"air-m4b\"") : (al_truthy(o2) ? "\"air-o2\"" : "\"air\""));
   return xaCat5(xaCat4("(xa-air-mir-dump ", modeStr, "\n", sh), "\n", sl, "\n", (smir + ")\n"));
 }
@@ -2947,13 +3001,12 @@ function xaDumpAirA64MirSexpCore(forms, o2) {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
   const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-  const hfuncs0 = xaAirModFuncs(hmod);
   const modData = xaAirModData(hmod);
-  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
   const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
   const svM = xaBeA64ComputeSvLbls(lfuncs, fnLblMap);
   const sh = xaAirPrintMod(hmod);
   const sl = xaAirPrintMod(lmod);

@@ -74,15 +74,12 @@ xa_dump_air_lean_core(Forms, O2) ->
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
     end,
-    Hfuncs0 = xa_air_mod_funcs(Hmod),
-    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
     DataMap = xa_air_build_data_map_loop(xa_air_mod_data(Hmod), #{}),
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
-    Code = xa_air_lean_concat_rev(
-        xa_air_lean_code_loop(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod0b, nil),
-        nil
-    ),
+    Lfuncs = xa_air_mod_funcs(Lmod),
+    FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs, FnLblMap0, 0),
+    Cmod0b = xa_air_emit_lam_clos(Lfuncs, FnLblMap, TopFn, Cmod0),
+    Code = xa_air_lean_concat_rev(xa_air_lean_code_loop(Lfuncs, FnLblMap, DataMap, Cmod0b, nil), nil),
     Sets = xa_air_lean_label_sets(Code, #{}, #{}),
     Seed = xa_air_lean_seed_ext(maps:keys(al_car(Sets)), al_cdr(Sets), 71303168, nil),
     Rel = xa_relax_code_chunk(Code, xa_elf_code_off(), 4194304, Seed),
@@ -1240,7 +1237,7 @@ xa_air_split_top_fn(Funcs, TopFn, Funs, NonAcc, TopAcc) ->
         false ->
             Afn = al_car(Funcs),
             case (al_truthy(xa_air_top_fn_p(xa_air_fn_name(Afn), TopFn, Funs)) orelse
-                (xa_air_fn_bt_owner(Afn) =:= TopFn)) of
+                (xa_air_fn_bt_owner(Afn, Funs) =:= TopFn)) of
                 true -> xa_air_split_top_fn(al_cdr(Funcs), TopFn, Funs, NonAcc, al_cons(Afn, TopAcc));
                 false -> xa_air_split_top_fn(al_cdr(Funcs), TopFn, Funs, al_cons(Afn, NonAcc), TopAcc)
             end

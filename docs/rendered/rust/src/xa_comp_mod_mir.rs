@@ -92,12 +92,12 @@ pub fn xa_dump_air_lean_core(forms: Val, o2: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
     let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-    let hfuncs0 = xa_air_mod_funcs(hmod);
-    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
     let data_map = xa_air_build_data_map_loop(xa_air_mod_data(hmod), HashMap::new());
     let lmod = xa_air_opt_compile_hmod(None, hmod);
-    let code = xa_air_lean_concat_rev(xa_air_lean_code_loop(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0b, None), None);
+    let lfuncs = xa_air_mod_funcs(lmod);
+    let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
+    let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
+    let code = xa_air_lean_concat_rev(xa_air_lean_code_loop(lfuncs, fn_lbl_map, data_map, cmod0b, None), None);
     let sets = xa_air_lean_label_sets(code, HashMap::new(), HashMap::new());
     let seed = xa_air_lean_seed_ext(map_keys(head(sets)), tail(sets), 71303168, None);
     let rel = xa_relax_code_chunk(code, xa_elf_code_off(), 4194304, seed);
@@ -1039,7 +1039,7 @@ pub fn xa_air_split_top_fn(funcs: Val, top_fn: Val, funs: Val, non_acc: Val, top
     } else {
         let afn = head(funcs);
         if (al_truthy(&(xa_air_top_fn_p(xa_air_fn_name(afn), top_fn, funs))) ||
-            (xa_air_fn_bt_owner(afn) == top_fn)) {
+            (xa_air_fn_bt_owner(afn, funs) == top_fn)) {
             xa_air_split_top_fn(tail(funcs), top_fn, funs, non_acc, cons(afn, top_acc))
         } else {
             xa_air_split_top_fn(tail(funcs), top_fn, funs, cons(afn, non_acc), top_acc)
