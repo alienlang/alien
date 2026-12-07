@@ -2850,7 +2850,7 @@ def xat_p16e_mk_180_defuns(i: int, n: int, acc: list[Any]) -> list[Any]:
         )
         return xat_p16e_mk_180_defuns(al_wrap((i + 1)), n, cons(("(def f" + str(i) + " ((x i64)) -> i64 (+ x " + str(i) + "))"), acc1))
 
-# Return 15 static capability, internal-op, and uniqueness rejection cases for pure concurrency forms at a given `-O` level.
+# Return 17 static capability, internal-op, and uniqueness/borrow rejection cases for pure concurrency forms at a given `-O` level.
 def xat_p16e_reject_cases_at(opt_flag, opt_lbl):
     return [
         [
@@ -2946,10 +2946,24 @@ def xat_p16e_reject_cases_at(opt_flag, opt_lbl):
         ],
         [
             ("p16e_rej_parlet_capu_" + opt_lbl),
+            "(def f ((v !vec)) (par-let ((a (funcall (lambda () (at v 0)))) (b 1)) (+ a b)))\n",
+            [opt_flag],
+            ["Uniqueness error: cannot capture unique variable in closure: v"],
+            ("Phase16E-rej-parlet-capuniq-" + opt_lbl)
+        ],
+        [
+            ("p16e_rej_parlet_mutu_" + opt_lbl),
+            "(def f ((v !vec)) (par-let ((a (vec-set v 0 9)) (b 1)) (+ (at a 0) b)))\n",
+            [opt_flag],
+            ["Borrow error: par-let branch 1 cannot consume or update the outer unique variable v"],
+            ("Phase16E-rej-parlet-mutuniq-" + opt_lbl)
+        ],
+        [
+            ("p16e_rej_parlet_stou_" + opt_lbl),
             "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
             [opt_flag],
             ["cannot consume or update the outer unique variable"],
-            ("Phase16E-rej-parlet-capuniq-" + opt_lbl)
+            ("Phase16E-rej-parlet-storeuniq-" + opt_lbl)
         ],
         [
             ("p16e_rej_parlet_dup_" + opt_lbl),
@@ -2960,7 +2974,7 @@ def xat_p16e_reject_cases_at(opt_flag, opt_lbl):
         ]
     ]
 
-# Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 30 rejects.
+# Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 34 rejects.
 # !caps: (!io !fs !exec)
 def xat_check_p16e(cli_bin, comp, td):
     exp_conc = ("((t t t t) (t t t t) (72 44 72 36 116 36 204) " + "(77 42 42 105 6765 t 255 (7 12)) " + "(42 t nil 42 42 (1 2 3) (1 2 3) 39060 27 42) " + "(20 420) (t t t 30 (2 3 4 5 6 7)) " + "(120000 160000 240000 280000 240000 200000 60000 t 320000 480000 280000 480000 t t t t 420000))")

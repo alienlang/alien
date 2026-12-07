@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 81 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -885,7 +885,7 @@ pub fn xa_borp_acr_bor_case(cls: Val, uenv: Val, stk: Val) -> Val {
     }
 }
 
-/// Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for direct `'bor` aliases).
+/// Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for borrowed aliases).
 pub fn xa_borp_acr_bor_bnds(bnds: Val, base_uenv: Val, cur_uenv: Val, star_p: Val) -> Val {
     if (!pairp(bnds)) {
         cur_uenv
@@ -897,10 +897,16 @@ pub fn xa_borp_acr_bor_bnds(bnds: Val, base_uenv: Val, cur_uenv: Val, star_p: Va
             let vn = xa_mac_bnd_var(b).to_string();
             let rhs = nth(1, b);
             let lu = (if al_truthy(&(star_p)) { cur_uenv } else { base_uenv });
-            let isb = (symbolp(rhs) && al_eq(xa_sb_get_val(rhs.to_string(), lu), sym("bor")));
+            let isb = (if (!lu.is_none()) { xa_borp_acr_bor_stk(vec![cons(rhs, lu)]) } else { None });
             xa_borp_acr_bor_bnds(tail(bnds), base_uenv, xa_sb_put(vn, (if al_truthy(&(isb)) { sym("bor") } else { None }), cur_uenv), star_p)
         }
     }
+}
+
+/// Updates `uenv` for an `mv-let` inside borrow-alias propagation (propagating `'bor` when the producer can return a borrow).
+pub fn xa_borp_acr_bor_mvlet(vars: Val, prod: Val, uenv: Val) -> Val {
+    let isb = (if (!uenv.is_none()) { xa_borp_acr_bor_stk(vec![cons(prod, uenv)]) } else { None });
+    xa_borp_acr_set_syms(xa_pure_param_names(vars, None), (if al_truthy(&(isb)) { sym("bor") } else { None }), uenv)
 }
 
 /// Explicit-stack predicate: true when `expr` can evaluate to a borrowed alias of a `'bor` variable in `uenv`.
@@ -946,7 +952,9 @@ pub fn xa_borp_acr_bor_stk(stk: Val) -> Val {
                 xa_borp_acr_bor_stk(xa_borp_acr_bor_cond(args, uenv, rem))
             } else if (hn == "case") {
                 xa_borp_acr_bor_stk((if pairp(args) { xa_borp_acr_bor_case(tail(args), uenv, rem) } else { rem }))
-            } else if ((hn == "and") || (hn == "or")) {
+            } else if (hn == "and") {
+                xa_borp_acr_bor_stk((if pairp(args) { cons(cons(xa_borp_acr_last(args), uenv), rem) } else { rem }))
+            } else if (hn == "or") {
                 xa_borp_acr_bor_stk(xa_borp_acr_push_all(args, uenv, rem))
             } else if ((hn == "let") || (hn == "let*")) {
                 if (pairp(args) && pairp(tail(args))) {
@@ -957,7 +965,7 @@ pub fn xa_borp_acr_bor_stk(stk: Val) -> Val {
                 }
             } else if (hn == "mv-let") {
                 if (pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) {
-                    let u2 = xa_borp_acr_set_syms(xa_pure_param_names(head(args), None), None, uenv);
+                    let u2 = xa_borp_acr_bor_mvlet(head(args), nth(1, args), uenv);
                     xa_borp_acr_bor_stk(cons(cons(xa_borp_acr_last(tail(tail(args))), u2), rem))
                 } else {
                     xa_borp_acr_bor_stk(rem)

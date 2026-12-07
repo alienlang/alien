@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 80 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 81 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -747,7 +747,7 @@ def xa_borp_acr_bor_case(cls, uenv, stk):
         cl = head(cls)
         return xa_borp_acr_bor_case(tail(cls), uenv, (cons(cons(xa_borp_acr_last(tail(cl)), uenv), stk) if (pairp(cl) and pairp(tail(cl))) else stk))
 
-# Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for direct `'bor` aliases).
+# Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for borrowed aliases).
 def xa_borp_acr_bor_bnds(bnds, base_uenv, cur_uenv, star_p):
     if (not pairp(bnds)):
         return cur_uenv
@@ -759,8 +759,13 @@ def xa_borp_acr_bor_bnds(bnds, base_uenv, cur_uenv, star_p):
             vn = str(xa_mac_bnd_var(b))
             rhs = nth(1, b)
             lu = (cur_uenv if al_truthy(star_p) else base_uenv)
-            isb = (symbolp(rhs) and al_eq(xa_sb_get_val(str(rhs), lu), sym("bor")))
+            isb = (xa_borp_acr_bor_stk([cons(rhs, lu)]) if (not (lu is None)) else None)
             return xa_borp_acr_bor_bnds(tail(bnds), base_uenv, xa_sb_put(vn, (sym("bor") if al_truthy(isb) else None), cur_uenv), star_p)
+
+# Updates `uenv` for an `mv-let` inside borrow-alias propagation (propagating `'bor` when the producer can return a borrow).
+def xa_borp_acr_bor_mvlet(vars, prod, uenv):
+    isb = (xa_borp_acr_bor_stk([cons(prod, uenv)]) if (not (uenv is None)) else None)
+    return xa_borp_acr_set_syms(xa_pure_param_names(vars, None), (sym("bor") if al_truthy(isb) else None), uenv)
 
 # Explicit-stack predicate: true when `expr` can evaluate to a borrowed alias of a `'bor` variable in `uenv`.
 def xa_borp_acr_bor_stk(stk):
@@ -802,7 +807,9 @@ def xa_borp_acr_bor_stk(stk):
                 return xa_borp_acr_bor_stk(xa_borp_acr_bor_cond(args, uenv, rem))
             elif al_equal(hn, "case"):
                 return xa_borp_acr_bor_stk((xa_borp_acr_bor_case(tail(args), uenv, rem) if pairp(args) else rem))
-            elif (al_equal(hn, "and") or al_equal(hn, "or")):
+            elif al_equal(hn, "and"):
+                return xa_borp_acr_bor_stk((cons(cons(xa_borp_acr_last(args), uenv), rem) if pairp(args) else rem))
+            elif al_equal(hn, "or"):
                 return xa_borp_acr_bor_stk(xa_borp_acr_push_all(args, uenv, rem))
             elif (al_equal(hn, "let") or al_equal(hn, "let*")):
                 if (pairp(args) and pairp(tail(args))):
@@ -812,7 +819,7 @@ def xa_borp_acr_bor_stk(stk):
                     return xa_borp_acr_bor_stk(rem)
             elif al_equal(hn, "mv-let"):
                 if (pairp(args) and pairp(tail(args)) and pairp(tail(tail(args)))):
-                    u2 = xa_borp_acr_set_syms(xa_pure_param_names(head(args), None), None, uenv)
+                    u2 = xa_borp_acr_bor_mvlet(head(args), nth(1, args), uenv)
                     return xa_borp_acr_bor_stk(cons(cons(xa_borp_acr_last(tail(tail(args))), u2), rem))
                 else:
                     return xa_borp_acr_bor_stk(rem)
