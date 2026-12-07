@@ -123,12 +123,34 @@
                      (lp (fx- (fx- 1023 (fx+ e top)) (if (f64< mm 2.0) 0 1))))
                 (fit-bounds v (fx+ i 1) n s0 f (if (fx> la a) la a) (if (fx< lp bp) lp bp) l (fx+ c 1)))))))))
 
+  ;; Inline absolute value for fast 4x-unrolled max-abs loops.
+  (defmacro fabsv (x) `(let ((_x ,x)) (if (f64< _x 0.0) (f64- 0.0 _x) _x)))
+
+  ;; 4x-unrolled #505-BCE maximum absolute value over v[i..end4) (bit-exact with l/vec-max-abs).
+  (def- max-abs4 ((v f64-vec) (i i64) (end4 i64) (best f64)) -> f64
+    (if (fx>= i end4) best
+      (let* ((a0 (fabsv (f64-vec-ref v i))) (a1 (fabsv (f64-vec-ref v (fx+ i 1))))
+             (a2 (fabsv (f64-vec-ref v (fx+ i 2)))) (a3 (fabsv (f64-vec-ref v (fx+ i 3))))
+             (m01 (if (f64> a1 a0) a1 a0)) (m23 (if (f64> a3 a2) a3 a2))
+             (m (if (f64> m23 m01) m23 m01)))
+        (max-abs4 v (fx+ i 4) end4 (if (f64> m best) m best)))))
+
+  ;; Scalar tail maximum absolute value over remaining 0..3 lanes.
+  (def- max-abs1 ((v f64-vec) (i i64) (end i64) (best f64)) -> f64
+    (if (fx>= i end) best
+      (let ((a (fabsv (f64-vec-ref v i)))) (max-abs1 v (fx+ i 1) end (if (f64> a best) a best)))))
+
+  ;; Fast 4x-unrolled #505-BCE maximum absolute value over v[s..e).
+  (def- max-abs-range ((v f64-vec) (s i64) (e i64)) -> f64
+    (let* ((len (fx- e s)) (end4 (fx+ s (fxand len -4))))
+      (max-abs1 v end4 e (max-abs4 v s end4 0.0))))
+
   ;; Shift of lanes i..n-1 (0 when all are zero) before they multiply the next factor f. The slice rule from their own
   ;; peak and smallest lane comes first: a run spanning at most 1022 binades moves its peak into [1, 2). It then moves
   ;; only as far as the fit bounds require, so no product with the factor flushes and no sum overflows; when the
   ;; products span too much for any one shift, overflow is avoided first.
   (def- span-shift ((v f64-vec) (i i64) (n i64) (f Fit)) -> i64
-    (let ((p (l/vec-max-abs v i n 0.0)))
+    (let ((p (max-abs-range v i n)))
       (if (f64= p 0.0) 0
         (let ((g (slice-shift (c/tensor-expo2 (min-abs v i n 0.0)) (c/tensor-expo2 p) nil)))
           (if (fx= (len (fit-hi f)) 0) g
@@ -138,7 +160,7 @@
   ;; Fit data of every row r.. of m lanes of a core.
   (def- core-rows ((d f64-vec) (m i64) (lo !i64-vec) (hi !i64-vec) (pk !f64-vec) (r i64)) -> Fit
     (if (fx>= r (len lo)) (make-fit lo hi pk)
-      (let* ((s (fx* r m)) (n (fx+ s m)) (p (l/vec-max-abs d s n 0.0)))
+      (let* ((s (fx* r m)) (n (fx+ s m)) (p (max-abs-range d s n)))
         (if (f64= p 0.0) (core-rows d m lo (put hi r -1000000) pk (fx+ r 1))
           (core-rows d m (put lo r (c/tensor-expo2 (min-abs d s n 0.0))) (put hi r (c/tensor-expo2 p)) (put pk r p)
             (fx+ r 1))))))
@@ -235,7 +257,7 @@
 
   ;; Moves an intermediate whose peak left 2^-300..2^300 into [1, 2), returning it with the exponent taken out.
   (def- renorm ((v f64-vec)) -> (pair f64-vec i64)
-    (let ((p (l/vec-max-abs v 0 (len v) 0.0)))
+    (let ((p (max-abs-range v 0 (len v))))
       (if (c/tensor-pow2-safe? p) (cons v 0)
         (let ((k (c/tensor-expo2 p))) (cons (c/tensor-scale-pow2 v (fx- 0 k)) k)))))
 
@@ -243,7 +265,7 @@
   ;; for nonzero lanes spanning 2^lo..2^hi, so every lane lands in the band when they span fewer than 600 binades;
   ;; -1000000 when they span more and no single shift fits them all.
   (def- center ((v f64-vec)) -> i64
-    (let ((hi (c/tensor-expo2 (l/vec-max-abs v 0 (len v) 0.0))) (lo (c/tensor-expo2 (min-abs v 0 (len v) 0.0))))
+    (let ((hi (c/tensor-expo2 (max-abs-range v 0 (len v)))) (lo (c/tensor-expo2 (min-abs v 0 (len v) 0.0))))
       (if (fx< (fx- hi lo) 600) (floor-div (fx+ (fx+ lo hi) 1) 2) -1000000)))
 
   ;; Restores a scalar from balanced units, failing only when the true value overflows.
@@ -608,7 +630,7 @@
              (if (l/f64-vec-all-finite-p lead) (tt-new (tt-shape x) (tt-ranks x) (put cs 0 lead) lim)
                (r/Err "tt: train exceeds the floating-point range")))
             (t (let* ((bx (balanced x)) (bs (tt-cores (car bx))) (b0 (at bs 0))
-                      (k0 (c/tensor-expo2 alpha)) (k (if (f64< (l/vec-max-abs b0 0 (len b0) 0.0) 4.49423283715579e+307) k0 (fx+ k0 1)))
+                      (k0 (c/tensor-expo2 alpha)) (k (if (f64< (max-abs-range b0 0 (len b0)) 4.49423283715579e+307) k0 (fx+ k0 1)))
                       (y (make-tt (tt-shape x) (tt-ranks x) (put bs 0 (f64-vec-scale b0 (c/tensor-shift alpha (fx- 0 k)))))))
                  (m/let-result (r/Ok r/Err) ((z (spread y (fx+ k (cdr bx)))))
                    (tt-new (tt-shape z) (tt-ranks z) (tt-cores z) lim)))))))))
@@ -648,7 +670,7 @@
   ;; lane normal (span - 1022, at most 1023 so the peak stays finite; -1000000 for an all-zero core, which never binds).
   (def- core-expos ((cs (vec f64-vec)) (own !i64-vec) (fs !i64-vec) (i i64)) -> (pair i64-vec i64-vec)
     (if (fx>= i (len cs)) (cons own fs)
-      (let* ((d (at cs i)) (p (l/vec-max-abs d 0 (len d) 0.0)) (k (c/tensor-expo2 p))
+      (let* ((d (at cs i)) (p (max-abs-range d 0 (len d))) (k (c/tensor-expo2 p))
              (f (if (f64= p 0.0) -1000000 (fx- (fx- k (c/tensor-expo2 (min-abs d 0 (len d) 0.0))) 1022))))
         (core-expos cs (put own i k) (put fs i (if (fx> f 1023) 1023 f)) (fx+ i 1)))))
 
@@ -708,7 +730,7 @@
   (def- unscale ((x TT) (e i64)) -> (r/Result TT str)
     (if (fx= e 0) (r/Ok x)
       (let* ((cs (tt-cores x)) (d (len cs)) (last (at cs (fx- d 1)))
-             (k (fx+ e (c/tensor-expo2 (l/vec-max-abs last 0 (len last) 0.0)))))
+             (k (fx+ e (c/tensor-expo2 (max-abs-range last 0 (len last))))))
         (if (and (fx>= k -1022) (fx<= k 1023))
           (r/Ok (make-tt (tt-shape x) (tt-ranks x) (put cs (fx- d 1) (c/tensor-scale-pow2 last e))))
           (spread x e)))))

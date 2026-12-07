@@ -20,7 +20,8 @@
           zlib-compress zlib-compress-level
           gzip-decompress gzip-decompress-limit gzip-compress gzip-compress-level
           GzipOpts make-gzipopts gzipopts-name gzipopts-comment gzipopts-extra gzipopts-mtime gzipopts-hcrc
-          gzip-compress-opts)
+          gzip-compress-opts gzip-decompress-single zlib-decompress-budget
+          DeflateErr DeflateOutputLimit DeflateWorkBudget DeflateCorrupt DeflateTrailing)
 
   (import result :as res)
   (import exp.archive_crc :as crc)
@@ -210,11 +211,14 @@
 
   ;; Decoder context holding the fixed Huffman decode tables once built (empty until needed, or prebuilt
   ;; via deflate-fixed-ctx so callers decoding many small streams build them only once).
-  (struct DeflateCtx (flt i32-vec) (fdt i32-vec))
+  (struct DeflateCtx (flt i32-vec) (fdt i32-vec) (work (? InflateWork)))
+
+  ;; Track completed output and table-building blocks independently of the affine builder.
+  (struct InflateWork (data-left i64) (empty-left i64) (start i64) (dynamic bool))
 
   ;; An empty decoder context with no fixed tables built yet.
   (def- ctx0 () -> DeflateCtx
-    (make-deflatectx (i32-vec-make 0 0) (i32-vec-make 0 0)))
+    (make-deflatectx (i32-vec-make 0 0) (i32-vec-make 0 0) nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Huffman decode tables (packed 32-bit i32-vec: zero 64-bit overflow checks)
@@ -363,7 +367,18 @@
 
   ;; Raw inflate outcome: decoded bytes, the input offset just past the final block and the context (whose fixed
   ;; tables the next gzip member reuses), or an error.
-  (data InfRes (InfDone (out str) (end i64) (cx DeflateCtx)) (InfFail (msg str)))
+  (data InfRes (InfDone (out str) (end i64) (cx DeflateCtx)) (InfError (err DeflateErr)))
+
+  ;; Give bounded consumers structural errors without changing legacy public messages.
+  (data DeflateErr (DeflateOutputLimit) (DeflateWorkBudget) (DeflateCorrupt (msg str)) (DeflateTrailing))
+
+  ;; Report an invalid bitstream without mistaking it for a budget refusal.
+  (def- inf-fail ((msg str)) -> InfRes (InfError (DeflateCorrupt msg)))
+
+  ;; Translate internal errors at the legacy decoder boundary.
+  (def- inflate-error-msg ((err DeflateErr)) -> str
+    (match err ((DeflateCorrupt msg) msg) ((DeflateOutputLimit) (limit-msg))
+      ((DeflateWorkBudget) "deflate: block budget exceeded") ((DeflateTrailing) "deflate: trailing data after stream")))
 
   ;; Loads the 1..3 trailing bytes after the fast word-refill path runs out of input.
   (def- load-tail ((src str) (pos i64) (k i64)) -> i64
@@ -392,38 +407,53 @@
                    (olen i64) (lim i64)) -> InfRes
     (with-refill src n pos bb bc p1 b1 c1
       (if (fx< c1 3)
-        (InfFail (eof-msg))
-        (let ((fin (fx= (fxand b1 1) 1))
-              (ty (fxand (fxshr b1 1) 3))
-              (b2 (fxshr b1 3))
-              (c2 (fx- c1 3)))
+        (inf-fail (eof-msg))
+        (let* ((fin (fx= (fxand b1 1) 1)) (ty (fxand (fxshr b1 1) 3))
+               (b2 (fxshr b1 3)) (c2 (fx- c1 3)) (work (deflatectx-work cx))
+               (cx1 (if (null work) cx (with-work cx (make-inflatework (inflatework-data-left work)
+                                       (inflatework-empty-left work) olen (fx= ty 2))))))
           (cond
-            ((fx= ty 0) (inf-stored src n p1 c2 out cx olen lim fin))
+            ((fx= ty 0) (inf-stored src n p1 c2 out cx1 olen lim fin))
             ((fx= ty 1)
-             (let ((cf (if (fx> (i32-vec-len (deflatectx-flt cx)) 0) cx (fixed-context cx))))
+             (let ((cf (if (fx> (i32-vec-len (deflatectx-flt cx1)) 0) cx1 (fixed-context cx1))))
                (enter-inf-codes src n p1 c2 out cf olen lim (deflatectx-flt cf) (deflatectx-fdt cf) fin)))
-            ((fx= ty 2) (inf-dyn src n p1 b2 c2 out cx olen lim fin))
-            (t (InfFail "deflate: invalid block type")))))))
+            ((fx= ty 2) (inf-dyn src n p1 b2 c2 out cx1 olen lim fin))
+            (t (inf-fail "deflate: invalid block type")))))))
+
+  ;; Update only work bookkeeping, retaining reusable fixed decode tables.
+  (def- with-work ((cx DeflateCtx) (work InflateWork)) -> DeflateCtx
+    (make-deflatectx (deflatectx-flt cx) (deflatectx-fdt cx) work))
+
+  ;; Charge every data block and only table-building empty blocks, including the final block.
+  (def- inf-finish-block ((src str) (n i64) (p i64) (bb i64) (bc i64) (out !strbuf) (cx DeflateCtx)
+                          (olen i64) (lim i64) (fin bool)) -> InfRes
+    (let ((work (deflatectx-work cx)))
+      (if (null work)
+        (if fin (inf-done p bc out cx) (inf-block src n p bb bc out cx olen lim))
+        (let* ((data (fx> olen (inflatework-start work)))
+               (d (fx- (inflatework-data-left work) (if data 1 0)))
+               (e (fx- (inflatework-empty-left work) (if (and (not data) (inflatework-dynamic work)) 1 0))))
+          (cond ((or (fx< d 0) (fx< e 0)) (InfError (DeflateWorkBudget)))
+                (fin (inf-done p bc out cx))
+                (t (inf-block src n p bb bc out (with-work cx (make-inflatework d e olen nil)) olen lim)))))))
 
   ;; Decodes a stored block header: skips to the byte boundary, validates LEN == ~NLEN, and bulk-copies via strbuf-push-slice!.
   (def- inf-stored ((src str) (n i64) (pos i64) (bc i64) (out !strbuf) (cx DeflateCtx)
                     (olen i64) (lim i64) (fin bool)) -> InfRes
     (let ((p (fx- pos (fxshr bc 3))))
       (if (fx> (fx+ p 4) n)
-        (InfFail (eof-msg))
+        (inf-fail (eof-msg))
         (let ((ln (le16 src p))
               (nl (le16 src (fx+ p 2))))
           (cond
-            ((not (fx= ln (fxxor nl 65535))) (InfFail "deflate: invalid stored block lengths"))
-            ((fx> (fx+ (fx+ p 4) ln) n) (InfFail (eof-msg)))
-            ((fx> (fx+ olen ln) lim) (InfFail (limit-msg)))
+            ((not (fx= ln (fxxor nl 65535))) (inf-fail "deflate: invalid stored block lengths"))
+            ((fx> (fx+ (fx+ p 4) ln) n) (inf-fail (eof-msg)))
+            ((fx> (fx+ olen ln) lim) (InfError (DeflateOutputLimit)))
             (t
              (let* ((d (fx+ p 4))
                     (end (fx+ d ln))
                     ((o1 !strbuf) (if (fx= ln 0) out (strbuf-push-slice! out src d end))))
-               (if fin
-                 (inf-done end 0 o1 cx)
-                 (inf-block src n end 0 0 o1 cx (fx+ olen ln) lim)))))))))
+               (inf-finish-block src n end 0 0 o1 cx (fx+ olen ln) lim fin))))))))
 
   ;; Enter fast branchless bit-cursor loop from (pos, bb, bc) state.
   (defmacro enter-inf-codes (src n pos bc out cx olen lim lt dt fin)
@@ -472,7 +502,7 @@
              (if (and (fx> de 0) (fx<= (fxand (fxshr de 4) 31) 29))
                (let* ((dl (fxand de 15)) (dx (fxshr de 24)) (du (fx+ dl dx))
                       (dist (fx+ (fxand (fxshr de 9) 32767) (fxand (fxshr b1 dl) (fx- (fxshl 1 dx) 1)))))
-                 (if (fx> dist olen) (InfFail "deflate: invalid distance too far back")
+                 (if (fx> dist olen) (inf-fail "deflate: invalid distance too far back")
                    (inf-codes src lim-bits (fx+ bp (fx+ lu du)) (strbuf-push-backref! out dist ln)
                               (fx+ olen ln) lim lt dt cx n fin)))
                (exit-inf-slow src n bp out cx olen lim lt dt fin))))
@@ -480,11 +510,11 @@
 
   ;; Build fixed Huffman decode tables inside cx when first needed.
   (def- fixed-context ((cx DeflateCtx)) -> DeflateCtx
-    (make-deflatectx (fixed-table nil) (fixed-table t)))
+    (make-deflatectx (fixed-table nil) (fixed-table t) (deflatectx-work cx)))
 
   ;; Prebuild reusable fixed Huffman decode tables for callers decoding many streams.
   (def deflate-fixed-ctx () -> DeflateCtx
-    (make-deflatectx (fixed-table nil) (fixed-table t)))
+    (make-deflatectx (fixed-table nil) (fixed-table t) nil))
 
   ;; Decodes literal/length symbols of a Huffman block until end-of-block (checked boundary/long-code path).
   (def- inf-codes-slow ((src str) (n i64) (pos i64) (bb i64) (bc i64) (out !strbuf) (cx DeflateCtx)
@@ -493,27 +523,27 @@
       (let* ((e (huff-dec lt b1 10))
              (l (fxand e 15)))
         (cond
-          ((fx= e 0) (InfFail "deflate: invalid literal/length code"))
-          ((fx> l c1) (InfFail (eof-msg)))
+          ((fx= e 0) (inf-fail "deflate: invalid literal/length code"))
+          ((fx> l c1) (inf-fail (eof-msg)))
           (t (let ((sym (fxand (fxshr e 4) 511))
                    (b2 (fxshr b1 l))
                    (c2 (fx- c1 l)))
                (cond
                  ((fx< sym 256)
                   (if (fx>= olen lim)
-                    (InfFail (limit-msg))
+                    (InfError (DeflateOutputLimit))
                     (enter-inf-codes src n p1 c2 (strbuf-push-byte! out sym) cx (fx+ olen 1) lim lt dt fin)))
-                 ((fx= sym 256) (if fin (inf-done p1 c2 out cx) (inf-block src n p1 b2 c2 out cx olen lim)))
+                 ((fx= sym 256) (inf-finish-block src n p1 b2 c2 out cx olen lim fin))
                  (t (inf-match src n p1 b2 c2 out cx olen lim lt dt fin e)))))))))
 
   ;; Decodes a back-reference (length extra bits, distance code and extra bits), validates it, and copies via strbuf-push-backref!.
   (def- inf-match ((src str) (n i64) (pos i64) (bb i64) (bc i64) (out !strbuf) (cx DeflateCtx)
                    (olen i64) (lim i64) (lt i32-vec) (dt i32-vec) (fin bool) (le-code i64)) -> InfRes
     (if (fx> (fxand (fxshr le-code 4) 511) 285)
-      (InfFail "deflate: invalid literal/length code")
+      (inf-fail "deflate: invalid literal/length code")
       (let ((le (fxshr le-code 22)))
         (if (fx> le bc)
-          (InfFail (eof-msg))
+          (inf-fail (eof-msg))
           (let ((ln (fx+ (fxand (fxshr le-code 13) 511) (fxand bb (fx- (fxshl 1 le) 1))))
                 (b1 (fxshr bb le))
                 (c1 (fx- bc le)))
@@ -522,20 +552,20 @@
                      (dl (fxand e 15))
                      (ds (fxand (fxshr e 4) 31)))
                 (cond
-                  ((fx= e 0) (InfFail "deflate: invalid distance code"))
-                  ((fx> dl c2) (InfFail (eof-msg)))
-                  ((fx> ds 29) (InfFail "deflate: invalid distance code"))
+                  ((fx= e 0) (inf-fail "deflate: invalid distance code"))
+                  ((fx> dl c2) (inf-fail (eof-msg)))
+                  ((fx> ds 29) (inf-fail "deflate: invalid distance code"))
                   (t (let* ((de (fxshr e 24))
                             (b3 (fxshr b2 dl))
                             (c3 (fx- c2 dl)))
                        (if (fx> de c3)
-                         (InfFail (eof-msg))
+                         (inf-fail (eof-msg))
                          (let ((dist (fx+ (fxand (fxshr e 9) 32767) (fxand b3 (fx- (fxshl 1 de) 1))))
                                (b4 (fxshr b3 de))
                                (c4 (fx- c3 de)))
                            (cond
-                             ((fx> dist olen) (InfFail "deflate: invalid distance too far back"))
-                             ((fx> (fx+ olen ln) lim) (InfFail (limit-msg)))
+                             ((fx> dist olen) (inf-fail "deflate: invalid distance too far back"))
+                             ((fx> (fx+ olen ln) lim) (InfError (DeflateOutputLimit)))
                              (t (enter-inf-codes src n p2 c4 (strbuf-push-backref! out dist ln)
                                                  cx (fx+ olen ln) lim lt dt fin)))))))))))))))
 
@@ -544,12 +574,12 @@
                  (olen i64) (lim i64) (fin bool)) -> InfRes
     (with-refill src n pos bb bc p1 b1 c1
       (if (fx< c1 14)
-        (InfFail (eof-msg))
+        (inf-fail (eof-msg))
         (let ((nlen (fx+ (fxand b1 31) 257))
               (ndist (fx+ (fxand (fxshr b1 5) 31) 1))
               (ncl (fx+ (fxand (fxshr b1 10) 15) 4)))
           (if (or (fx> nlen 286) (fx> ndist 30))
-            (InfFail "deflate: too many length or distance codes")
+            (inf-fail "deflate: too many length or distance codes")
             (inf-cl src n p1 (fxshr b1 14) (fx- c1 14) out cx olen lim fin nlen ndist ncl 0 (i32-vec-make 19 0)))))))
 
   ;; Reads the 3-bit code length code lengths in cl-order, then builds the code length decode table.
@@ -557,11 +587,11 @@
                 (olen i64) (lim i64) (fin bool) (nlen i64) (ndist i64) (ncl i64) (i i64) (cl !i32-vec)) -> InfRes
     (if (fx>= i ncl)
       (match (hb-build cl 0 19 7 2)
-        ((HErr m) (InfFail m))
+        ((HErr m) (inf-fail m))
         ((HOk ct) (inf-lens src n pos bb bc out cx olen lim fin nlen ndist ct (i32-vec-make (fx+ nlen ndist) 0) 0)))
       (with-refill src n pos bb bc p1 b1 c1
         (if (fx< c1 3)
-          (InfFail (eof-msg))
+          (inf-fail (eof-msg))
           (inf-cl src n p1 (fxshr b1 3) (fx- c1 3) out cx olen lim fin nlen ndist ncl (fx+ i 1)
                   (i32-vec-set cl (vec-ref (cl-order) i) (fxand b1 7)))))))
 
@@ -578,7 +608,7 @@
         (let* ((e (i32-vec-ref ct (fxand b1 127)))
                (l (fxand e 15)))
           (if (or (fx= e 0) (fx> l c1))
-            (InfFail (eof-msg))
+            (inf-fail (eof-msg))
             (let ((sym (fxshr e 4))
                   (b2 (fxshr b1 l))
                   (c2 (fx- c1 l)))
@@ -588,8 +618,8 @@
                        (rep (fx+ (if (fx= sym 18) 11 3) (fxand b2 (fx- (fxshl 1 xb) 1))))
                        (v (cond ((fx> sym 16) 0) ((fx= i 0) -1) (t (i32-vec-ref lens (fx- i 1))))))
                   (cond
-                    ((fx> xb c2) (InfFail (eof-msg)))
-                    ((or (fx< v 0) (fx> (fx+ i rep) (fx+ nlen ndist))) (InfFail "deflate: invalid code length repeat"))
+                    ((fx> xb c2) (inf-fail (eof-msg)))
+                    ((or (fx< v 0) (fx> (fx+ i rep) (fx+ nlen ndist))) (inf-fail "deflate: invalid code length repeat"))
                     (t (inf-lens src n p1 (fxshr b2 xb) (fx- c2 xb) out cx olen lim fin nlen ndist ct
                                  (fill-lens lens i rep v) (fx+ i rep))))))))))))
 
@@ -597,12 +627,12 @@
   (def- inf-tables ((src str) (n i64) (pos i64) (bb i64) (bc i64) (out !strbuf) (cx DeflateCtx)
                     (olen i64) (lim i64) (fin bool) (nlen i64) (ndist i64) (lens i32-vec)) -> InfRes
     (if (fx= (i32-vec-ref lens 256) 0)
-      (InfFail "deflate: missing end-of-block code")
+      (inf-fail "deflate: missing end-of-block code")
       (match (hb-build lens 0 nlen 10 0)
-        ((HErr m) (InfFail m))
+        ((HErr m) (inf-fail m))
         ((HOk lt)
          (match (hb-build lens nlen ndist 9 1)
-           ((HErr m) (InfFail m))
+           ((HErr m) (inf-fail m))
            ((HOk dt) (enter-inf-codes src n pos bc out cx olen lim lt dt fin)))))))
 
   ;; Inflates the raw stream starting at src[start] with output capped at lim bytes using reusable context cx
@@ -629,7 +659,7 @@
     (let* ((lim (clamp-limit max-out))
            (hint (imax 4096 (imin 16777216 (fxshl (len src) 3)))))
       (match (inflate-at-ctx src 0 lim (ctx0) hint)
-        ((InfFail m) (res/Err m))
+        ((InfError err) (res/Err (inflate-error-msg err)))
         ((InfDone o e _) (if (fx= e (len src)) (res/Ok o) (res/Err "deflate: trailing data after end of stream"))))))
 
   ;; Decompresses the raw DEFLATE stream that starts at src[start] (output capped as in deflate-decompress-limit);
@@ -637,7 +667,7 @@
   (def deflate-decompress-at-limit ((src str) (start i64) (max-out i64)) -> (res/Result (pair str i64) str)
     (if (or (fx< start 0) (fx> start (len src))) (res/Err (eof-msg))
       (match (inflate-at src start (clamp-limit max-out))
-        ((InfFail m) (res/Err m))
+        ((InfError err) (res/Err (inflate-error-msg err)))
         ((InfDone o e _) (res/Ok (cons o e))))))
 
   ;; Decompresses a raw DEFLATE stream with the default 16 MiB output cap.
@@ -657,7 +687,7 @@
             ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (res/Err "zlib: header check failed"))
             ((fx= (fxand flg 32) 32) (res/Err "zlib: preset dictionary not supported"))
             (t (match (inflate-at-ctx src (fx+ offset 2) (clamp-limit max-out) cx init-cap)
-                 ((InfFail m) (res/Err m))
+                 ((InfError err) (res/Err (inflate-error-msg err)))
                  ((InfDone o e _)
                   (cond
                     ((fx> e (fx- n 4)) (res/Err "zlib: truncated adler-32 trailer"))
@@ -739,7 +769,7 @@
       ((GzBad m) (res/Err m))
       ((GzAt q)
        (match (inflate-with s q lim cx)
-         ((InfFail m) (res/Err m))
+         ((InfError err) (res/Err (inflate-error-msg err)))
          ((InfDone o e cx2)
           (cond
             ((fx> (fx+ e 8) (len s)) (res/Err "gzip: truncated trailer"))
@@ -760,6 +790,41 @@
   ;; Decompresses a gzip stream with the default 16 MiB output cap.
   (def gzip-decompress ((src str)) -> (res/Result str str)
     (gzip-decompress-limit src (default-max-out-bytes)))
+
+  ;; Inflate one bounded member using one linear output buffer, with no decode arena open.
+  (def- inflate-budget ((s str) (start i64) (cap i64) (empty i64)) -> InfRes
+    (inflate-at-ctx s start cap (with-work (ctx0) (make-inflatework (fx+ 1 (fx/ cap 1024)) (imax 0 empty) 0 nil))
+      (imin cap (imax 64 (fx* 4 (len s))))))
+
+  ;; Accept exactly one gzip member, without opening an arena around its output buffer.
+  (def gzip-decompress-single ((s str) (cap i64) (empty-blocks i64)) -> (res/Result str DeflateErr)
+    (let ((tb (crc-table t)))
+      (match (gz-header s 0 tb)
+        ((GzBad msg) (res/Err (DeflateCorrupt msg)))
+        ((GzAt start)
+         (match (inflate-budget s start (clamp-limit cap) empty-blocks)
+           ((InfError err) (res/Err err))
+           ((InfDone o end _)
+            (cond ((fx> (fx+ end 8) (len s)) (res/Err (DeflateCorrupt "gzip: truncated trailer")))
+                  ((or (not (fx= (le32 s end) (crc32-with tb o)))
+                       (not (fx= (le32 s (fx+ end 4)) (len o)))) (res/Err (DeflateCorrupt "gzip: invalid trailer")))
+                  ((fx< (fx+ end 8) (len s)) (res/Err (DeflateTrailing)))
+                  (t (res/Ok o)))))))))
+
+  ;; Accept exactly one zlib stream, using the same work caps as gzip and no decode arena.
+  (def zlib-decompress-budget ((s str) (cap i64) (empty-blocks i64)) -> (res/Result str DeflateErr)
+    (if (fx< (len s) 2) (res/Err (DeflateCorrupt "zlib: truncated header"))
+      (let ((cm (byte s 0)) (flg (byte s 1)))
+        (if (or (not (fx= (fxand cm 15) 8)) (fx> (fxshr cm 4) 7)
+                (not (fx= (fxmod (fx+ (fx* cm 256) flg) 31) 0)) (not (fx= (fxand flg 32) 0)))
+          (res/Err (DeflateCorrupt "zlib: invalid or unsupported header"))
+          (match (inflate-budget s 2 (clamp-limit cap) empty-blocks)
+            ((InfError err) (res/Err err))
+            ((InfDone o end _)
+             (cond ((fx> (fx+ end 4) (len s)) (res/Err (DeflateCorrupt "zlib: truncated trailer")))
+                   ((not (fx= (be32 s end) (adler32 o))) (res/Err (DeflateCorrupt "zlib: invalid checksum")))
+                   ((fx< (fx+ end 4) (len s)) (res/Err (DeflateTrailing)))
+                   (t (res/Ok o)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bit writer

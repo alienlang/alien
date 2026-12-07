@@ -790,7 +790,8 @@
                       (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
               (xav-pol-v3-chain 19 20 nil)))
       "thread-context pointer passed in rsi to xfn_v3c0")
-    ;; V3-N4: an indirect tail jump proves no multi-value count, so the caller may not read rdx after the call
+    ;; V3-N4: an indirect tail jump proves no multi-value count, so the caller may not read rdx after the call (the
+    ;; jump sets r10 first, so xfn_v3n4b is no closure body a direct call may not enter)
     (list "v3-neg-mvmin-indirect-tail" nil
       (xav-pol-fns-dump
         (list (list "xfn_v3n4a" 0 80 t
@@ -800,7 +801,7 @@
                 (list (list 0 "xfn_v3n4b") (list 18 5) (list 1 5 4) (list 20 0) (list 10 7 0) (list 5 "e" ".Lv3n4")
                       (list 4 0 8) (list 4 2 16) (list 4 11 2) (list 71 216 11) (list 14 11 5 16) (list 71 224 11)
                       (list 1 4 5) (list 19 5) (list 21)
-                      (list 0 ".Lv3n4") (list 1 4 5) (list 19 5) (list 2 11 7 8) (list 60 11)))))
+                      (list 0 ".Lv3n4") (list 1 4 5) (list 19 5) (list 2 11 7 8) (list 4 10 7) (list 60 11)))))
       "call-clobbered register passed in rax to <return>")
     ;; V3-N5: a multi-value publication followed by a call cannot reach `ret` (the callee leaves rdx garbage)
     (list "v3-neg-mv-publish-then-call" nil

@@ -187,10 +187,11 @@
       (churn-unreg-batches o (fx- batches 1) batch-sz))))
 
 ;; Spawn, register, and stop n short-lived supervisors to verify bounded dead-supervisor eviction.
-(def- churn-dead-sups-loop ((o obs/Observer) (i i64) (n i64)) -> bool (!io !actors !dyn)
+(def- churn-dead-sups-loop ((o obs/Observer) (i i64) (n i64)) -> bool (!io !actors)
   (if (fx> i n)
     t
-    (let ((sp (sup/start-supervisor-opts 'one-for-one nil 3 10)))
+    (let* (((empty-specs (list (sup/ChildSpec sym sym !pure))) nil)
+           (sp (sup/start-supervisor-typed-opts 'one-for-one empty-specs 3 10)))
       (recv-match ((list 'sup-ready p _) :when (equal p sp) 'ok) ((:after 2000) 'timeout))
       (obs/observer-register-supervisor o sp (cat "short-sup-" (str i)) "one-for-one" 0 nil 0 "healthy")
       (send sp 'stop)
@@ -267,7 +268,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Exercise default fail-closed observer over real HTTP and WebSocket plus crash & ring-buffer tests.
-(def- test-live-observer () -> bool (!io !fs-ro !actors !dyn !try)
+(def- test-live-observer () -> bool (!io !fs-ro !actors !try)
   (let* ((opts (obs/make-obsopts 256 nil "obs-<script>&\"'" t 5000))
          (o (require-some "observer-start" (obs/observer-start-opts 0 opts)))
          (port (obs/observer-port o))
@@ -280,9 +281,9 @@
     (let* ((w-alive (spawn worker-loop nil))
            (w-crash (spawn worker-loop nil))
            (w-norm (spawn worker-loop nil))
-           (sp (sup/start-supervisor-opts 'one-for-one (list (list 'kid sup-child-loop nil)) 3 10))
+           (sp (sup/start-supervisor-typed-opts 'one-for-one (list (sup/acr-child-spec 'kid sup-child-loop)) 3 10))
            (_sp-ready (recv-match ((list 'sup-ready p _) :when (equal p sp) 'ok) ((:after 5000) 'timeout)))
-           (sp2 (sup/start-supervisor-opts 'rest-for-one (list (list 'kid2 sup-child-loop nil)) 3 10))
+           (sp2 (sup/start-supervisor-typed-opts 'rest-for-one (list (sup/acr-child-spec 'kid2 sup-child-loop)) 3 10))
            (_sp2-ready (recv-match ((list 'sup-ready p _) :when (equal p sp2) 'ok) ((:after 5000) 'timeout)))
            (special-name "worker-\"quoted\"\\slash\nline")
            (id-alive (obs/observer-register o w-alive special-name "worker" (list "net" "io")))
@@ -415,7 +416,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Verify fail-closed bind ports, token/Origin auth, 61-bit PID overflow, duplicate query, and target checks.
-(def- test-opt-in-kill-and-security () -> bool (!io !fs-ro !actors !dyn !try)
+(def- test-opt-in-kill-and-security () -> bool (!io !fs-ro !actors !try)
   ;; Negative and out-of-range ports must fail closed (never bind 0.0.0.0).
   (assert-ok "neg-port-start-nil" (null (obs/observer-start -1)))
   (assert-ok "neg-port-opts-nil" (null (obs/observer-start-opts -8080 (obs/observer-default-opts))))
@@ -489,7 +490,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Verify all adversarial-review resilience and lifecycle fixes end-to-end.
-(def- test-resilience-regressions () -> bool (!io !fs-ro !actors !dyn !try)
+(def- test-resilience-regressions () -> bool (!io !fs-ro !actors !try)
   (let* ((opts (obs/make-obsopts 128 nil "resilience-node" t 5000))
          (o (require-some "res-obs-start" (obs/observer-start-opts 0 opts)))
          (port (obs/observer-port o))
@@ -554,7 +555,7 @@
     ;; 5. Remote (:DOWN ref pid reason) handling & observer-unregister-supervisor.
     (let* ((w-rem (spawn worker-loop nil))
            (_rid (obs/observer-register o w-rem "remote-sim" "worker" nil))
-           (sp (sup/start-supervisor-opts 'one-for-one (list (list 'rkid sup-child-loop nil)) 3 10))
+           (sp (sup/start-supervisor-typed-opts 'one-for-one (list (sup/acr-child-spec 'rkid sup-child-loop)) 3 10))
            (_sp-ready (recv-match ((list 'sup-ready p _) :when (equal p sp) 'ok) ((:after 5000) 'timeout))))
       (obs/observer-register-supervisor o sp "tmp-sup" "one-for-one" 0 nil 0 "healthy")
       (assert-ok "sup-registered" (fx= (len (obs/observer-tree o)) 1))
@@ -597,7 +598,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Verify bounded dead-queue under 2,100 unregister cycles, 600 dead supervisors, and 1,000 live unregisters.
-(def- test-lifetime-bounds () -> bool (!io !fs-ro !actors !dyn !try)
+(def- test-lifetime-bounds () -> bool (!io !fs-ro !actors !try)
   (let* ((opts (obs/make-obsopts 64 nil "lifetime-node" nil 5000))
          (o (require-some "life-obs-start" (obs/observer-start-opts 0 opts))))
     ;; 1. Keep 1 dead actor pinned so dead-count never drops to 0, then churn 2,100 register->die->unregister cycles.
@@ -653,7 +654,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Run all ACR observer test phases and report PASS.
-(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
   (test-escaping)
   (test-live-observer)
   (test-opt-in-kill-and-security)
