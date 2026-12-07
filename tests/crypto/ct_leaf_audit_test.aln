@@ -3,7 +3,7 @@
 ;;;
 ;;; Run from the repository root: build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run main
 ;;; Compiles one fixture that reaches every hardware leaf (AES-128 ECB, AES-128/256-GCM seal and open,
-;;; ChaCha20-Poly1305, SHA-256, SHA-512/384, Keccak-f[1600] 1x and 4x, i64-vec-ntt, i64-vec-pqmul) to -g ELF
+;;; ChaCha20-Poly1305, SHA-256, SHA-512/384, Keccak-f[1600] 1x and 4x, NTT, PQ multiply and ECC) to -g ELF
 ;;; binaries for x86-64 and aarch64-linux, then requires `alien-ir-verify --ct-leaf` to decode and PASS every leaf
 ;;; symbol: the AES-NI/VAES GCM, AES ECB, fused AVX2 ChaCha20-Poly1305, BMI2 SHA-512, SHA-NI SHA-256, scalar and
 ;;; AVX2 Keccak, AVX2 NTT / NTT-domain product leaves and their probes on x86-64; the AESE/PMULL GCM and ECB, NEON
@@ -53,7 +53,7 @@
 (def- chk ((ok bool) (label str) (fails (list str))) -> (list str)
   (if ok fails (cons label fails)))
 
-;; Fixture reaching every hardware AEAD, hash and PQC leaf (compiled only, never run).
+;; Fixture reaching hardware AEAD, hash, PQC and ECC leaves (compiled only, never run).
 (def- fixture-src () -> str
   (cat "(def main ()\n"
        "  (let* ((k (sub (sha256 \"k\") 0 16)) (k2 (sha256 \"k2\")) (n (sub (sha256 \"n\") 0 12))\n"
@@ -68,14 +68,17 @@
        "         (st (cat k2 k2 k2 k2 k2 k2 (sub k2 0 8)))\n"
        "         (kk (cat (bytes-keccak-f1600 st) (bytes-keccak-f1600-4x (cat st st st st))))\n"
        "         (v (i64-vec-ntt (i64-vec-make 256 1) 2 0 1))\n"
-       "         (w (i64-vec-pqmul (i64-vec-make 256 0) (i64-vec-make 256 1) (i64-vec-make 256 2) 4)))\n"
-       "    (len (cat c1 c2 c3 e h kk (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3)))))\n"))
+       "         (w (i64-vec-pqmul (i64-vec-make 256 0) (i64-vec-make 256 1) (i64-vec-make 256 2) 4))\n"
+       "         (ecc (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0)))\n"
+       "    (fx+ (len ecc) (len (cat c1 c2 c3 e h kk (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
 
 ;; Every hand-emitted crypto leaf symbol of the x86-64 fixture.
 (def- x64-leaves () -> (list str)
   (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
         "rt_aead_chacha20_avx2" "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_pqc_hw_probe" "rt_keccak1x_hw"
-        "rt_keccak4x_hw" "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani"))
+        "rt_keccak4x_hw" "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_ecc_hw_probe"
+        "rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
+        "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"))
 
 ;; Every hand-emitted crypto leaf symbol of the AArch64 fixture.
 (def- a64-leaves () -> (list str)
@@ -132,6 +135,14 @@
 (def- x64-cases () -> (list (list str))
   (list
     (list "x64 secret jz" "488b07 4885c0 7400 c3" "F" "conditional branch on secret data")
+    (list "x64 secret ADCX carry" "31c0 66480f38f607 7200 c3" "F" "conditional branch on secret data")
+    (list "x64 secret ADOX carry" "31c0 f3480f38f607 7000 c3" "F" "conditional branch on secret data")
+    (list "x64 ADCX preserves secret ZF" "488b07 4885c0 66480f38f6ca 7400 c3" "F" "conditional branch on secret data")
+    (list "x64 MULX taints the high destination" "c4e2fbf60f 4885c9 7400 c3" "F" "conditional branch on secret data")
+    (list "x64 MULX taints the low destination" "c4e2fbf60f 4885c0 7400 c3" "F" "conditional branch on secret data")
+    (list "x64 ECC secret in GPR" "488b07 c3" "F" "secret left in ECC registers" "rt_fe25519_mul_hw")
+    (list "x64 ECC secret in flags" "488507 c3" "F" "secret left in ECC registers" "rt_fe25519_mul_hw")
+    (list "x64 ECC ADX with scrub" "31c0 66480f38f607 f3480f38f607 31c0 c3" "P" "" "rt_fe25519_mul_hw")
     (list "x64 secret-indexed load [rsi + rax]" "488b07 488b1c06 c3" "F" "secret-indexed memory access")
     (list "x64 secret-indexed store" "488b07 48891c06 c3" "F" "secret-indexed memory access")
     (list "x64 idiv" "48f7f9 c3" "F" "idiv (variable-latency divide)")
@@ -193,6 +204,9 @@
 (def- a64-cases () -> (list (list str))
   (list
     (list "a64 secret cbz" "010040f9 410000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data")
+    (list "a64 UMULH and ADCS taint carry" "010040f9 227cc19b e30302ba 22000054 c0035fd6" "F" "conditional branch on secret data")
+    (list "a64 UMULH and ADCS without branch" "010040f9 227cc19b e30302ba c0035fd6" "P" "")
+    (list "a64 unallocated ADC encoding" "e30702ba c0035fd6" "F" "unmodeled data-processing")
     (list "a64 secret b.eq" "010040f9 3f1400f1 40000054 c0035fd6 c0035fd6" "F" "conditional branch on secret data")
     (list "a64 secret-indexed load [x3, x1]" "010040f9 626861f8 c0035fd6" "F" "secret-indexed memory access")
     (list "a64 udiv" "2008c29a c0035fd6" "F" "udiv (variable-latency divide)")
@@ -238,26 +252,43 @@
 (def- sum-groups ((gs (list (pair (list str) i64))) (fails (list str)) (n i64)) -> (pair (list str) i64)
   (if (null gs) (cons fails n) (sum-groups (cdr gs) (append fails (car (car gs))) (fx+ n (cdr (car gs))))))
 
+;; A single SQR instruction requests 1,000 squarings; a small sandbox budget must not admit it.
+(def- check-ecc-fuel ((compiler str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((src (cat dir "/ecc-fuel.aln"))
+         (_w (write-file src
+               (cat "(def run () !jit\n"
+                    "  (let* ((g '((def work ((code str)) (at (i64-vec-ecc (i64-vec-make 4 0) code 0 1) 0))))\n"
+                    "         (args (list (cat (bytes-u32 1) (bytes-u32 8000))))\n"
+                    "         (low (xa-jit-sandbox g \"work\" args \"none\" 8388608 100))\n"
+                    "         (high (xa-jit-sandbox g \"work\" args \"none\" 8388608 10000)))\n"
+                    "    (if (and (eq (at low 0) 'err) (equal (at low 1) \"Sandbox fuel limit exceeded\")\n"
+                    "             (eq (at high 0) 'ok) (= (at high 1) 0)) 'ecc-fuel-ok (list low high))))\n")))
+         (r (run (list compiler "--jit-aln" src "--call" "run"))))
+    (cons (chk (and (fx= (cdr r) 0) (str-has (car r) "ecc-fuel-ok")) (cat "ECC sandbox fuel: " (car r)) nil) 1)))
+
 ;; Run every group inside a private temporary directory: (pair fails count).
-(def- run-all ((alien str) (ivf str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+(def- run-all ((alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (in-temp-dir
     (lambda ((dir str)) -> (pair (list str) i64)
       (sum-groups
         (list (check-elf alien ivf dir nil) (check-elf alien ivf dir t) (check-elf-neg alien ivf dir)
-              (check-hex ivf "x86-64" (x64-cases) nil 0) (check-hex ivf "aarch64" (a64-cases) nil 0))
+              (check-hex ivf "x86-64" (x64-cases) nil 0) (check-hex ivf "aarch64" (a64-cases) nil 0)
+              (check-ecc-fuel compiler dir))
         nil 0))))
 
 ;; Entry point: preflight the tools, then run all groups from the repository root.
 (def- run-suite () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((repo (or (cwd-abs) "."))
          (ivf (cat repo "/build/alien-ir-verify"))
-         (alien (cat repo "/build/alien")))
+         (alien (cat repo "/build/alien"))
+         (compiler (cat repo "/build/alien-compiler")))
     (cond
       ((not (reg-file-p (cat repo "/src/xa_comp_aead_x64.aln"))) (progn (print "FAIL: run from the repository root") 1))
       ((not (exe-p ivf)) (progn (print "[SKIP] ct_leaf_audit_test: build/alien-ir-verify not found") 0))
       ((not (exe-p alien)) (progn (print "[SKIP] ct_leaf_audit_test: build/alien not found") 0))
+      ((not (exe-p compiler)) (progn (print "[SKIP] ct_leaf_audit_test: build/alien-compiler not found") 0))
       (t
-       (let ((r (run-all alien ivf)))
+       (let ((r (run-all alien ivf compiler)))
          (if (null (car r))
            (progn (print (cat "CT_LEAF_AUDIT_PASSED " (str (cdr r)) " checks")) 0)
            (progn (print (cat "FAIL: " (string-join (reverse (car r)) ", "))) 1)))))))

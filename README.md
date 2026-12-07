@@ -48,7 +48,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - **658.3k req/s** HTTP/1.1 keep-alive (ahead of C, Rust, Go, Erlang & Node; [ACR benchmarks](bench/acr/conc_bench/README.md))
   - **355-384 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust)
   - **0** static hazards (vs **146** Rust, **968** C11)
-  - Built-in verified post-quantum crypto (**1.3x-2.6x** OpenSSL, new & hardening)
+  - Built-in verified post-quantum crypto (**1.8x-3.3x** OpenSSL, new & hardening)
 
 <br>
 
@@ -224,7 +224,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **187-module** compiler (**167** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 - **Built-in Cryptography (new & still hardening):**
   - Zero-dependency post-quantum stack (ML-KEM-768, ML-DSA-65, TLS 1.3) with **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md)).
-  - **1.3x-2.6x** faster than OpenSSL 3.5.9 (up to **4.4x** Go) on 1-core ML-KEM/ML-DSA; **1,449 MB/s** SHA-256 ([benchmarks](bench/crypto/README.md)).
+  - **1.8x-3.3x** faster than OpenSSL 3.5.9 (up to **4.6x** Go) on 1-core ML-KEM/ML-DSA; **1,435 MB/s** SHA-256 ([benchmarks](bench/crypto/README.md)).
+  - X25519 at **16,302 ops/s**, **1.11x** OpenSSL and **1.47x** Go on one x86-64 core.
   - Constant-time checked on x86-64 and AArch64 machine IR, for your own code too: `alien-ir-verify --file app.aln --ct-check-all` ([example](examples/crypto_ct_verified.aln)).
   - *Not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).*
 

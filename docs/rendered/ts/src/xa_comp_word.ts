@@ -227,7 +227,7 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
     return "str";
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordSha512P(hn)))) {
     return "str";
-  } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul")))) {
+  } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
     return "i64-vec";
   } else {
     return 0n;
@@ -286,6 +286,14 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
   } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-pqmul"))) {
     if ((idx < 3n)) {
       return "i64-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ecc"))) {
+    if (al_equal(idx, 0n)) {
+      return "i64-vec";
+    } else if (al_equal(idx, 1n)) {
+      return "str";
     } else {
       return 1n;
     }
@@ -505,7 +513,7 @@ export function xaWordRtArity1P(rtn: unknown): unknown {
 }
 
 /**
- * The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+ * The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
  * forms, each returning an i64-vec or raising.
  */
 export function xaWordNttRtP(rtn: unknown): unknown {
@@ -514,7 +522,9 @@ export function xaWordNttRtP(rtn: unknown): unknown {
     "rt_b_i64_vec_ntt",
     "rt_fbip_i64_vec_ntt",
     "rt_b_i64_vec_pqmul",
-    "rt_fbip_i64_vec_pqmul"
+    "rt_fbip_i64_vec_pqmul",
+    "rt_b_i64_vec_ecc",
+    "rt_fbip_i64_vec_ecc"
   );
 }
 
@@ -546,7 +556,9 @@ export function xaWordRtArity4P(rtn: unknown): unknown {
     "rt_b_bytes_keccak_xof4x",
     "rt_ntt_avx2",
     "rt_b_i64_vec_pqmul",
-    "rt_fbip_i64_vec_pqmul"
+    "rt_fbip_i64_vec_pqmul",
+    "rt_b_i64_vec_ecc",
+    "rt_fbip_i64_vec_ecc"
   );
 }
 

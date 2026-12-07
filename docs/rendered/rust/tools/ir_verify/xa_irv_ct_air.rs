@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1152,6 +1152,8 @@ pub fn xct_rt_kind(name: String) -> Val {
         "vntt"
     } else if ((name == "rt_b_i64_vec_pqmul") || (name == "rt_fbip_i64_vec_pqmul")) {
         "vpqmul"
+    } else if ((name == "rt_b_i64_vec_ecc") || (name == "rt_fbip_i64_vec_ecc")) {
+        "vecc"
     } else if ((name == "rt_b_bytes_keccak_f1600") ||
         (name == "rt_b_bytes_keccak_absorb") ||
         (name == "rt_b_bytes_keccak_sponge") ||
@@ -1265,6 +1267,8 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         xct_rt_ntt(c, name, args, site, where_)
     } else if (kind == "vpqmul") {
         xct_rt_pqmul(c, name, args, site, where_)
+    } else if (kind == "vecc") {
+        xct_rt_ecc(c, name, args, site, where_)
     } else if (kind == "keccak") {
         xct_rt_keccak(c, name, args, site, where_)
     } else if (kind == "hmac") {
@@ -1448,6 +1452,38 @@ pub fn xct_rt_pqmul(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wh
         (xct_rg_write_loop(c3, xct_base_ids(a0), 16, taint, fx), a0)
     } else {
         (xct_rg_put(c3, site, None, taint, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
+    }
+}
+
+/// CT summary of `i64-vec-ecc` (`rt_b_` copy, `rt_fbip_` in place): the state pointer and length, the program
+/// string (pointer, length and content: it fixes every lane and code address) and lo / hi must be public; the field
+/// VM touches lanes at program-fixed addresses only, so the state content taint carries over. Lanes are provably in
+/// fixnum range afterwards only when hi carries the statically known sanitize bit (4096 -> tagged bit 32768), which
+/// makes the runtime mask every lane to 52 bits ([0, 2^52)) before returning.
+pub fn xct_rt_ecc(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a3 = xct_arg(args, 3);
+    let san = (if al_truthy(&(xct_known_p(a3))) { (!((xct_ko(a3) & 32768) == 0)) } else { None });
+    let c1 = xct_need_pub(xct_need_pub(c, a0, concat("object pointer passed to ", name), where_), a1, concat("program pointer passed to ", name), where_);
+    let c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), concat("range passed to ", name), where_), a3, concat("range passed to ", name), where_);
+    let (ms, mfx) = xct_rg_read_loop(c2, append(xct_base_ids(a0), xct_base_ids(a1)), 8, None, true);
+    let (ps, pfx) = xct_rg_read_loop(c2, xct_base_ids(a1), 16, None, true);
+    let (s, fx) = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, true);
+    let c3 = if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret vector or program length passed to ", name))
+    } else {
+        c2
+    };
+    let c4 = if al_truthy(&(ps)) {
+        xct_viol(c3, concat(where_, ": secret program passed to ", name))
+    } else {
+        c3
+    };
+    if (san.is_none() && (name == "rt_fbip_i64_vec_ecc")) {
+        (xct_rg_write_loop(c4, xct_base_ids(a0), 16, s, None), a0)
+    } else {
+        (xct_rg_put(c4, site, None, s, san, "i64vec"), xct_ptr_av(site, "i64vec"))
     }
 }
 

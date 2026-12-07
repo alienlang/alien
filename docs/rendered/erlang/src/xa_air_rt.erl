@@ -581,6 +581,15 @@ xa_air_rt_nogc_ext_p(Fnm) ->
         (Fnm =:= "rt_keccak1x_hw") orelse
         (Fnm =:= "rt_pqmul_avx2") orelse
         (Fnm =:= "rt_ntt_avx2") orelse
+        (Fnm =:= "rt_ecc_hw_probe") orelse
+        (Fnm =:= "rt_fe25519_mul_hw") orelse
+        (Fnm =:= "rt_fe25519_sq_hw") orelse
+        (Fnm =:= "rt_p256_mont_mul_hw") orelse
+        (Fnm =:= "rt_p256_mont_sq_hw") orelse
+        (Fnm =:= "rt_fe25519_add_hw") orelse
+        (Fnm =:= "rt_fe25519_sub_hw") orelse
+        (Fnm =:= "rt_p256_add_hw") orelse
+        (Fnm =:= "rt_p256_sub_hw") orelse
         (Fnm =:= "rt_ffi_bmi2_probe") orelse
         (Fnm =:= "rt_ffi_leb128_dec_bmi2") orelse
         (Fnm =:= "rt_ffi_leb128_enc_bmi2")).
@@ -610,15 +619,24 @@ xa_air_rt_default_sigs() ->
     M_20 = xa_sb_put("rt_keccak1x_hw", ["i64"], M_19),
     M_21 = xa_sb_put("rt_pqmul_avx2", ["i64"], M_20),
     M_22 = xa_sb_put("rt_ntt_avx2", ["i64"], M_21),
-    M_23 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], M_22),
-    M_24 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], M_23),
-    M_25 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], M_24),
-    M_26 = xa_sb_put("rt_b_xa_try", ["val"], M_25),
-    M_27 = xa_sb_put("rt_unwind_return", nil, M_26),
-    M_28 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_27),
-    M_29 = xa_sb_put("rt_restore_heap_regs", nil, M_28),
-    M_30 = xa_sb_put("xa_init_program", nil, M_29),
-    M_30.
+    M_23 = xa_sb_put("rt_ecc_hw_probe", ["i64"], M_22),
+    M_24 = xa_sb_put("rt_fe25519_mul_hw", ["i64"], M_23),
+    M_25 = xa_sb_put("rt_fe25519_sq_hw", ["i64"], M_24),
+    M_26 = xa_sb_put("rt_p256_mont_mul_hw", ["i64"], M_25),
+    M_27 = xa_sb_put("rt_p256_mont_sq_hw", ["i64"], M_26),
+    M_28 = xa_sb_put("rt_fe25519_add_hw", ["i64"], M_27),
+    M_29 = xa_sb_put("rt_fe25519_sub_hw", ["i64"], M_28),
+    M_30 = xa_sb_put("rt_p256_add_hw", ["i64"], M_29),
+    M_31 = xa_sb_put("rt_p256_sub_hw", ["i64"], M_30),
+    M_32 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], M_31),
+    M_33 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], M_32),
+    M_34 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], M_33),
+    M_35 = xa_sb_put("rt_b_xa_try", ["val"], M_34),
+    M_36 = xa_sb_put("rt_unwind_return", nil, M_35),
+    M_37 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_36),
+    M_38 = xa_sb_put("rt_restore_heap_regs", nil, M_37),
+    M_39 = xa_sb_put("xa_init_program", nil, M_38),
+    M_39.
 
 %% Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 xa_air_rt_scan_mod_sigs(Forms, Sigs) ->

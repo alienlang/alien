@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 134 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -865,6 +865,21 @@ pub fn xcl_sec_keys(st: Val, ks: Val, acc: Val) -> Val {
     }
 }
 
+/// ECC arithmetic leaves must clear scratch registers and flags, or restore their public entry values.
+pub fn xcl_ret_ecc(cx: Val, i: i64, st: Val) -> Val {
+    if (!(al_at(cx.get("pol"), 0) == 3)) {
+        cx
+    } else {
+        let lim = (if (cx.get("arch") == "aarch64") { 31 } else { 16 });
+        let ks = xcl_sec_keys(st, xcl_range(0, lim, vec![80]), None);
+        if ks.is_none() {
+            cx
+        } else {
+            xcl_err_k(cx, i, "gpr", "missing zeroization: secret left in ECC registers or flags at ret")
+        }
+    }
+}
+
 /// Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 pub fn xcl_ret(cx: Val, i: i64, st: Val) -> Val {
     let av = cx.get("av");
@@ -875,11 +890,12 @@ pub fn xcl_ret(cx: Val, i: i64, st: Val) -> Val {
     } else {
         cx0
     };
+    let cx1_2 = xcl_ret_ecc(cx1, i, st);
     let vs = xcl_sec_keys(st, append(cx.get("wipe-gprs"), al_at(av, 2)), None);
     let cx2 = if vs.is_none() {
-        cx1
+        cx1_2
     } else {
-        xcl_err_k(cx1, i, "vec", concat("missing zeroization: secret left in ", string_join(
+        xcl_err_k(cx1_2, i, "vec", concat("missing zeroization: secret left in ", string_join(
             xcl_mapl((|k| {
                 xcl_kname(cx, k)
             }), vs),
@@ -1019,8 +1035,23 @@ pub fn xcl_resolve(im: Val, om: Val, n: i64, addr: i64, i: i64, lead: Val, errs:
     }
 }
 
+/// The x86-64 ECC arithmetic leaves share the stricter register scrub policy and allow no verdict branches.
+pub fn xcl_x64_ecc_leaves() -> Val {
+    vec![
+        "rt_fe25519_mul_hw",
+        "rt_fe25519_sq_hw",
+        "rt_fe25519_add_hw",
+        "rt_fe25519_sub_hw",
+        "rt_p256_mont_mul_hw",
+        "rt_p256_mont_sq_hw",
+        "rt_p256_add_hw",
+        "rt_p256_sub_hw"
+    ]
+}
+
 /// Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-/// probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
+/// probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+/// pointer arguments with the ECC register and flag scrub.
 pub fn xcl_policy(arch: String, name: String) -> Val {
     let tbl = if (arch == "aarch64") {
         vec![
@@ -1054,7 +1085,13 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_sha256_blocks_shani", 2, 0]
         ]
     };
-    xcl_policy_find(tbl, name)
+    if ((arch == "x86-64") && (name == "rt_ecc_hw_probe")) {
+        vec![0, 0]
+    } else if ((arch == "x86-64") && al_truthy(&(member(name, xcl_x64_ecc_leaves())))) {
+        vec![3, 0]
+    } else {
+        xcl_policy_find(tbl, name)
+    }
 }
 
 /// Linear lookup in a policy table.
@@ -1091,21 +1128,25 @@ pub fn xcl_known_leaves(arch: String) -> Val {
             "rt_pqmul_a64"
         ]
     } else {
-        vec![
-            "rt_aead_hw_probe",
-            "rt_sha512_hw_probe",
-            "rt_pqc_hw_probe",
-            "rt_aead_aes128_ecb_hw",
-            "rt_aead_aes128_gcm_hw",
-            "rt_aead_aes256_gcm_hw",
-            "rt_aead_chacha20_avx2",
-            "rt_sha512_blocks_hw",
-            "rt_keccak1x_hw",
-            "rt_keccak4x_hw",
-            "rt_ntt_avx2",
-            "rt_pqmul_avx2",
-            "rt_sha256_blocks_shani"
-        ]
+        xav_append_fast(
+            vec![
+                "rt_aead_hw_probe",
+                "rt_sha512_hw_probe",
+                "rt_pqc_hw_probe",
+                "rt_aead_aes128_ecb_hw",
+                "rt_aead_aes128_gcm_hw",
+                "rt_aead_aes256_gcm_hw",
+                "rt_aead_chacha20_avx2",
+                "rt_sha512_blocks_hw",
+                "rt_keccak1x_hw",
+                "rt_keccak4x_hw",
+                "rt_ntt_avx2",
+                "rt_pqmul_avx2",
+                "rt_sha256_blocks_shani",
+                "rt_ecc_hw_probe"
+            ],
+            xcl_x64_ecc_leaves()
+        )
     }
 }
 
@@ -1932,13 +1973,28 @@ pub fn xcl_x86_sse(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, b
     }
 }
 
-/// Three-byte map 0F 38 (pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+/// ADX preserves every flag except its own carry bit. The shared flags key joins all flags, so it is both read
+/// and written, even when the two explicit operands are public.
+pub fn xcl_x86_adx(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) -> Val {
+    let mr = xcl_modrm(code, al_wrap((q + 1)), end, rex);
+    if mr.is_none() {
+        xcl_bad(0, "truncated ADX operand")
+    } else {
+        let g = al_at(mr, 2);
+        let n = al_wrap((al_wrap((al_wrap((q - p0)) + 1)) + al_at(mr, 0)));
+        xcl_eop(n, 0, mr, vec![al_at(mr, 3)], (if ((rex & 8) == 0) { 4 } else { 8 }), true, None, vec![g, 80], vec![g, 80], (if (pf == 1) { "adcx" } else { "adox" }))
+    }
+}
+
+/// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
 pub fn xcl_x86_0f38(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) -> Val {
     if (q >= end) {
         xcl_bad(0, "truncated")
     } else {
         let b = al_at(code, q);
-        if ((pf == 1) && al_truthy(&(member(b, vec![0, 220, 221, 222, 223, 4, 11, 28, 29, 30])))) {
+        if ((b == 246) && ((pf == 1) || (pf == 4))) {
+            xcl_x86_adx(code, p0, q, end, pf, rex)
+        } else if ((pf == 1) && al_truthy(&(member(b, vec![0, 220, 221, 222, 223, 4, 11, 28, 29, 30])))) {
             xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sse38", None, None, None)
         } else if ((pf == 1) && (b == 219)) {
             xcl_xop(code, p0, q, end, rex, 1, 16, 0, "aesimc", None, None, None)
@@ -2113,7 +2169,7 @@ pub fn xcl_vex_op(code: String, p0: i64, q: i64, end: i64, rx: i64, mm: i64, pp:
     } else {
         let f = xcl_vex_form(mm, pp, o);
         let mr = xcl_modrm(code, al_wrap((q + 1)), end, rx);
-        if ((f == 0) || mr.is_none()) {
+        if ((f == 0) || mr.is_none() || ((f == 8) && (!(l == 0)))) {
             xcl_bad(n1, concat("unmodeled VEX opcode map ", mm.to_string(), " 0x", xcl_hex(o)))
         } else {
             let isz = (if ((mm == 3) || ((mm == 1) && (o >= 112) && (o <= 115))) { 1 } else { 0 });
