@@ -3149,10 +3149,14 @@ func xaTrSeedLoop(forms any, ctx any) any {
 				low := stringDowncase(nth(1, f))
 				return xaTrSeedLoop(
 					alTail(forms),
-					xaTrSeedVariants(
-						func() any { if pairp(alTail(alTail(alTail(f)))) { return nth(3, f) }; return nil }(),
+					xaTrxuSeedVfields(
+						f,
 						low,
-						xaAvlPut(alCat("ty:", low), low, ctx),
+						xaTrSeedVariants(
+							func() any { if pairp(alTail(alTail(alTail(f)))) { return nth(3, f) }; return nil }(),
+							low,
+							xaAvlPut(alCat("ty:", low), low, xaTrCollectDmeta(f, ctx)),
+						),
 					),
 				)
 			} else {

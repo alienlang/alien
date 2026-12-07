@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 144 fns, 0 structs | 18 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -99,7 +99,7 @@ def xae_pv_xa_pfx_p(s):
 def xae_pv_licm_pfx_p(s):
     return (al_bool((al_len(s) >= 10)) and al_equal(al_sub(string_downcase(s), 0, 10), "__xa_licm_"))
 
-# Rejects forbidden internal names (__xa_*, __xam_*, quote, __xa_vec_lit) in binder positions.
+# Rejects forbidden internal names (__xa_*, __xae_b_*, __xam_*, quote, __xa_vec_lit) in binder positions.
 def xae_pv_bad_bind_p(s, allow_licm):
     low = string_downcase(s)
     if (al_equal(low, "quote") or al_equal(low, "__xa_vec_lit")):
@@ -107,6 +107,8 @@ def xae_pv_bad_bind_p(s, allow_licm):
     elif al_truthy(xae_pv_internal_op_p(low)):
         return True
     elif al_truthy(xae_mac_xam_pfx_p(low)):
+        return True
+    elif ((al_len(low) >= 8) and al_equal(al_sub(low, 0, 8), "__xae_b_")):
         return True
     elif al_truthy(xae_pv_xa_pfx_p(low)):
         if al_truthy(allow_licm):
@@ -126,7 +128,11 @@ def xae_pv_bad_val_sym_p(s):
             xae_pv_internal_op_p(low),
             lambda: al_or(
                 xae_mac_xam_pfx_p(low),
-                lambda: (al_bool((xae_pv_licm_pfx_p(low) is None)) if al_truthy(xae_pv_xa_pfx_p(low)) else None)
+                lambda: (
+                    True
+                    if ((al_len(low) >= 8) and al_equal(al_sub(low, 0, 8), "__xae_b_"))
+                    else (al_bool((xae_pv_licm_pfx_p(low) is None)) if al_truthy(xae_pv_xa_pfx_p(low)) else None)
+                )
             )
         )
     )
@@ -231,7 +237,33 @@ def xae_pv_shape_params(ps):
         else:
             return xae_raise("Malformed argument list")
 
-# Validates lambda/bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
+# Validates lambda binders (bare non-nil symbol, 2-elem (sym Type), or 3-elem (sym Type pred)) while rejecting top-level ! unique types.
+def xae_pv_shape_lambda_params(ps):
+    if (ps is None):
+        return True
+    elif (pairp(ps) is None):
+        return xae_raise("Malformed argument list")
+    else:
+        p = head(ps)
+        if (symbolp(p) and (not (p is None))):
+            if al_equal(string_downcase(str(p)), "&rest"):
+                return xae_pv_shape_lambda_bind_params(tail(ps))
+            else:
+                return xae_pv_shape_lambda_params(tail(ps))
+        elif (pairp(p) and
+            symbolp(head(p)) and
+            (not (head(p) is None)) and
+            pairp(tail(p)) and
+            ((tail(tail(p)) is None) or
+                (pairp(tail(tail(p))) and (tail(tail(tail(p))) is None) and pairp(nth(2, p))))):
+            if al_truthy(xae_type_has_top_bang_p(head(tail(p)))):
+                return xae_raise("Type error: uniqueness annotation ! is not supported in lambda/bind")
+            else:
+                return xae_pv_shape_lambda_params(tail(ps))
+        else:
+            return xae_raise("Malformed argument list")
+
+# Validates bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
 def xae_pv_shape_lambda_bind_params(ps):
     if (ps is None):
         return True
@@ -389,7 +421,7 @@ def xae_pv_shape_form_a(hn, args, n):
         if (n < 2):
             return xae_raise("lambda requires params and body")
         else:
-            _p = xae_pv_shape_lambda_bind_params(head(args))
+            _p = xae_pv_shape_lambda_params(head(args))
             after = tail(args)
             has_ret = (pairp(after) and (symbolp(head(after)) and al_equal(string_downcase(str(head(after))), "->")))
             if al_truthy(has_ret):
@@ -427,20 +459,30 @@ def xae_pv_shape_form_c(hn, args):
     else:
         return True
 
-# declarations (type names, binder heads): every symbol is checked as a binder name, skipping quoted payloads
-# (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol literal type such as `'ok`).
+# declarations (type names, binder heads, and vector literals inside refinement predicates): every symbol is checked
+# as a binder name, skipping quoted payloads (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol type).
 def xae_pv_decl(d):
     if symbolp(d):
         if al_truthy(xae_pv_bad_bind_p(str(d), None)):
             return xae_pv_forbid(str(d))
         else:
             return True
+    elif vecp(d):
+        return xae_pv_decl_vec(d, 0, al_len(d))
     elif (pairp(d) and al_eq(head(d), sym("quote")) and pairp(tail(d)) and (tail(tail(d)) is None)):
         return True
     elif pairp(d):
         return xae_pv_decl_list(d)
     else:
         return True
+
+# Walks elements of a vector literal inside a declaration with xae-pv-decl.
+def xae_pv_decl_vec(v, i: int, n: int):
+    if (i >= n):
+        return True
+    else:
+        _a = xae_pv_decl(al_at(v, i))
+        return xae_pv_decl_vec(v, al_wrap((i + 1)), n)
 
 # Walks a declaration list or dotted pair validating every symbol with xae-pv-decl.
 def xae_pv_decl_list(d):

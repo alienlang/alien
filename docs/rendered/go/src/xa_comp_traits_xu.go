@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -171,6 +171,120 @@ func xaTrxuPimplHeadP(h any) any {
 // Tests whether a head names a default-method transport record or its refusal.
 func xaTrxuTdefHeadP(h any) any {
 	return xaStrIn(h, "__xa_tdef_meta", "__xa_tdef_none")
+}
+
+// Records the variant field types of a sibling ADT from its `__xa_data_meta` (`vf:` entries, as a local `data`
+// declaration does): slot 3 names each variant's fields, slot 6 keeps their raw types under the slot 5 type
+// parameters. Pass B then types a sibling's variant arguments and wraps its nullary `(C)` at an expected instance
+// (`xa-trdyn-null-wrap`); the checker still proves the callee a generated constructor. No `acc:` entry is added: a
+// sibling accessor's result is instantiated from its interface stub (`xa-trxu-xf-ty`), never read as an open `a`.
+func xaTrxuSeedVfields(f any, tlow any, ctx any) any {
+	vs := xaNthSafe(3, f)
+	raws := xaNthSafe(6, f)
+	tps := xaNthSafe(5, f)
+	if ((pairp(vs) == nil) ||
+		(pairp(raws) == nil) ||
+		(xaProperListP(tps) == nil) ||
+		(xaTrxuStrsP(tps) == nil)) {
+		return ctx
+	} else {
+		return xaTrxuNoteVfields(tlow, xaTrxuMetaVdecls(vs, raws, nil), xaTrxuLows(tps, nil), ctx)
+	}
+}
+
+// `vf:<variant>` field records of rebuilt sibling variant declarations `(C (field T) ...)`.
+func xaTrxuNoteVfields(tlow any, vds any, tvs any, ctx any) any {
+	if (vds == nil) {
+		return ctx
+	} else {
+		return xaTrxuNoteVfields(
+			tlow,
+			alTail(vds),
+			tvs,
+			xaTrmpNoteFields(
+				alCat("vf:", stringDowncase(alStr(alHead(alHead(vds))))),
+				tlow,
+				tvs,
+				alTail(alHead(vds)),
+				ctx,
+			),
+		)
+	}
+}
+
+// Lowercased copies of the strings `xs`.
+func xaTrxuLows(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrxuLows(alTail(xs), alCons(stringDowncase(alHead(xs)), acc))
+	}
+}
+
+// Variant declarations `(C (field T) ...)` rebuilt from a data meta's descriptors `("c" tag (field ...) ...)` and raw
+// variants `("c" T ...)`, pairing them by name; a variant whose field names and types disagree in count is skipped.
+func xaTrxuMetaVdecls(vs any, raws any, acc any) any {
+	if ((pairp(vs) == nil) || (pairp(raws) == nil)) {
+		return reverse(acc)
+	} else {
+		v := alHead(vs)
+		r := alHead(raws)
+		ok := alAnd(
+			pairp(v),
+			func() any {
+				return alAnd(
+					stringp(alHead(v)),
+					func() any {
+						return alAnd(
+							pairp(alTail(v)),
+							func() any {
+								return alAnd(
+									pairp(r),
+									func() any {
+										return alAnd(
+											stringp(alHead(r)),
+											func() any {
+												return alAnd(
+													alEqual(alHead(v), alHead(r)),
+													func() any {
+														return alAnd(
+															xaProperListP(xaNthSafe(2, v)),
+															func() any {
+																return alAnd(
+																	xaProperListP(alTail(r)),
+																	func() any {
+																		return alEqual(xaListLen(xaNthSafe(2, v)), xaListLen(alTail(r)))
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaTrxuMetaVdecls(
+			alTail(vs),
+			alTail(raws),
+			func() any { if alTruthy(ok) { return alCons(alCons(alSym(alHead(v)), xaTrxuZipFields(xaNthSafe(2, v), alTail(r), nil)), acc) }; return acc }(),
+		)
+	}
+}
+
+// `(name type)` field entries from parallel name and raw type lists.
+func xaTrxuZipFields(ns any, ts any, acc any) any {
+	if ((ns == nil) || (ts == nil)) {
+		return reverse(acc)
+	} else {
+		return xaTrxuZipFields(alTail(ns), alTail(ts), alCons([]any{alHead(ns), alHead(ts)}, acc))
+	}
 }
 
 // Tests whether a metadata form is any Wave-T18E transport record.

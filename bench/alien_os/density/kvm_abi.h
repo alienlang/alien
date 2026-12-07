@@ -20,6 +20,8 @@
 #define K4_STACK_TOP  0x400000
 #define K4_FIRST_FREE 0x410000
 #define K4_CR3_LOADS_OFFSET 64
+#define K4_USER_BASE_PFN (1 << 27)
+#define K4_USER_STACK_PFN (K4_USER_BASE_PFN + 2)
 
 #define K4_PORT       0xe9
 #define K4_READY      1
@@ -39,8 +41,17 @@
 #include <stdint.h>
 
 #define K4_USER_BASE (UINT64_C(1) << 39)
+#define K4_MSR_SYSENTER_CS  0x174u
+#define K4_MSR_SYSENTER_ESP 0x175u
+#define K4_MSR_SYSENTER_EIP 0x176u
+#define K4_MSR_STAR         0xC0000081u
+#define K4_MSR_LSTAR        0xC0000082u
+#define K4_MSR_CSTAR        0xC0000083u
+#define K4_MSR_FMASK        0xC0000084u
+#define K4_STAR_VALUE       ((UINT64_C(0x0010) << 48) | (UINT64_C(0x0008) << 32))
+#define K4_FMASK_VALUE      UINT64_C(0x57700) /* TF|IF|DF|IOPL|NT|RF|AC */
 #define K4_LAYOUT_MAGIC UINT64_C(0x4b344c41594f5554) /* "K4LAYOUT" */
-#define K4_LAYOUT_VERSION UINT64_C(2)
+#define K4_LAYOUT_VERSION UINT64_C(3)
 #define K4_PAGE_ALIGN_UP(x) (((uint64_t)(x) + K4_PAGE - 1) & ~(uint64_t)(K4_PAGE - 1))
 #define K4_DOMAIN_ROOTS_BYTES K4_PAGE_ALIGN_UP((uint64_t)K4_NDOMAIN * sizeof(uint64_t))
 #define K4_RPC_BUF_BYTES K4_PAGE_ALIGN_UP((uint64_t)K4_NRPC * sizeof(uint64_t))
@@ -66,6 +77,7 @@ struct k4_guest_layout {
     uint64_t bss_start;
     uint64_t bss_end;
     uint64_t bss_page_end;
+    uint64_t syscall_entry;
 };
 
 struct k4_shared {
@@ -75,7 +87,14 @@ struct k4_shared {
     uint64_t map_count;
     struct k4_map_range map_ranges[K4_MAX_MAP_RANGES];
 };
-_Static_assert(sizeof(struct k4_guest_layout) == 10 * sizeof(uint64_t), "host guest-layout ABI");
+_Static_assert(sizeof(struct k4_guest_layout) == 11 * sizeof(uint64_t), "host guest-layout ABI");
+_Static_assert((K4_USER_BASE >> 12) == K4_USER_BASE_PFN, "user code PFN assembly ABI");
+_Static_assert(((K4_USER_BASE + 2 * K4_PAGE) >> 12) == K4_USER_STACK_PFN, "user stack PFN assembly ABI");
+_Static_assert(((K4_STAR_VALUE >> 32) & 0xffffu) == 0x0008u &&
+               (((K4_STAR_VALUE >> 32) & 0xffffu) + 8u) == 0x0010u &&
+               (((K4_STAR_VALUE >> 48) & 0xffffu) + 8u) == 0x0018u &&
+               (((K4_STAR_VALUE >> 48) & 0xffffu) + 16u) == 0x0020u,
+               "IA32_STAR selectors must match GDT Ring-0 CS/SS (0x08/0x10) and Ring-3 SS/CS (0x1b/0x23)");
 _Static_assert(offsetof(struct k4_shared, cr3_domain_loads) == K4_CR3_LOADS_OFFSET, "CR3 count assembly ABI");
 _Static_assert(K4_PAGE == 4096 && K4_MAX_MAP_RANGES >= 4, "page size and static batch capacity");
 _Static_assert((K4_SHARED % K4_PAGE) == 0 && (K4_PML4 % K4_PAGE) == 0 &&

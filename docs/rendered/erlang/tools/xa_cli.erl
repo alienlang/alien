@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 34 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 35 fns, 0 structs | 13 effectful]
 -module(alien_mod).
 -export([xac_compiler_modules/0, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_non_compile_mode_p/1, xac_has_action_after_assemble/1, xac_source_output_conflict_err/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_strict_types_conflict_err/1, xac_acr_rt_qos_entry/1, xac_acr_conflict_err/1, xac_daemon_like_mode/1, xac_daemon_dropped_flag/2, xac_daemon_flags_conflict_err/1, xac_no_typecheck_conflict_err/1, xac_output_mode_count/1, xac_first_mt_flag/1, xac_active_non_compile_flag/1, xac_mt_conflict_err/1, xa_cli_main/0]).
 
@@ -361,6 +361,37 @@ xac_source_output_conflict_err(Opts) ->
             false -> case (al_truthy(AutoXao) andalso al_truthy(ManP)) of
                 true -> "--auto-xao cannot be combined with --aln-manifest (use --file <path>)";
                 false -> nil
+            end
+        end
+    end.
+
+%% Reject --check-only without a source or with any artifact, run, ACR or non-compile mode (it never publishes or runs).
+% local
+% -spec xac_check_only_conflict_err(xac_opts()) -> any().
+xac_check_only_conflict_err(Opts) ->
+    Nc = xac_active_non_compile_flag(Opts),
+    case (not al_truthy(maps:get("check-only", Opts, nil))) of
+        true -> nil;
+        false -> case (al_null(maps:get("file", Opts, nil)) andalso al_null(maps:get("manifest", Opts, nil))) of
+            true -> "--check-only requires --file <path> or --aln-manifest <path>";
+            false -> case (not (Nc =:= nil orelse Nc =:= [])) of
+                true -> ("--check-only cannot be combined with " ++ Nc);
+                false -> case (xac_output_mode_count(Opts) > 0) of
+                    true -> "--check-only cannot be combined with --bin/--out-elf, --out-obj, --link-exe, --link-shared, or --link-staticlib";
+                    false -> case (not al_null(maps:get("run", Opts, nil))) of
+                        true -> "--check-only cannot be combined with --run";
+                        false -> case al_truthy(maps:get("acr", Opts, nil)) of
+                            true -> "--check-only cannot be combined with --acr";
+                            false -> case al_truthy(maps:get("lib", Opts, nil)) of
+                                true -> "--check-only cannot be combined with --lib";
+                                false -> case (not al_null(maps:get("assemble", Opts, nil))) of
+                                    true -> "--check-only cannot be combined with --assemble";
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
     end.
@@ -1360,55 +1391,58 @@ xa_cli_main() ->
                             true -> al_cons("cli", "--strict-types cannot be combined with --no-typecheck");
                             false -> case al_truthy(SourceOutputErr) of
                                 true -> al_cons("cli", SourceOutputErr);
-                                false -> case (al_truthy(maps:get("native", Opts0, nil)) andalso
-                                    al_null(maps:get("verify", Opts0, nil)) andalso
-                                    al_null(maps:get("verify-native", Opts0, nil))) of
-                                    true -> al_cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)");
-                                    false -> case (al_truthy(maps:get("verify-native", Opts0, nil)) orelse
-                                        (al_truthy(maps:get("verify", Opts0, nil)) andalso al_truthy(maps:get("native", Opts0, nil)))) of
-                                        true -> Ce = xac_verify_native_conflict_err(Opts0),
-                                        case (Ce =:= nil orelse Ce =:= []) of
-                                            true -> nil;
-                                            false -> al_cons("verify-native", Ce)
-                                        end;
-                                        false -> case (not al_null(xac_strict_types_conflict_err(Opts0))) of
-                                            true -> xac_strict_types_conflict_err(Opts0);
-                                            false -> case (not al_null(xac_acr_conflict_err(Opts0))) of
-                                                true -> xac_acr_conflict_err(Opts0);
-                                                false -> case (not al_null(xac_debug_info_mode_err(Opts0))) of
-                                                    true -> xac_debug_info_mode_err(Opts0);
-                                                    false -> case (not al_null(xac_daemon_flags_conflict_err(Opts0))) of
-                                                        true -> xac_daemon_flags_conflict_err(Opts0);
-                                                        false -> case (not al_null(xac_no_typecheck_conflict_err(Opts0))) of
-                                                            true -> xac_no_typecheck_conflict_err(Opts0);
-                                                            false -> case (not al_null(xac_fmt_only_opt_err(Opts0))) of
-                                                                true -> al_cons("cli", xac_fmt_only_opt_err(Opts0));
-                                                                false -> case al_truthy(maps:get("fmt", Opts0, nil)) of
-                                                                    true -> Ce_1 = xac_fmt_conflict_err(Opts0),
-                                                                    case (Ce_1 =:= nil orelse Ce_1 =:= []) of
-                                                                        true -> nil;
-                                                                        false -> al_cons("fmt", Ce_1)
-                                                                    end;
-                                                                    false -> case al_truthy(maps:get("expand-macros", Opts0, nil)) of
-                                                                        true -> Ce_2 = xac_expand_macros_conflict_err(Opts0),
-                                                                        case (Ce_2 =:= nil orelse Ce_2 =:= []) of
+                                false -> case (not al_null(xac_check_only_conflict_err(Opts0))) of
+                                    true -> al_cons("cli", xac_check_only_conflict_err(Opts0));
+                                    false -> case (al_truthy(maps:get("native", Opts0, nil)) andalso
+                                        al_null(maps:get("verify", Opts0, nil)) andalso
+                                        al_null(maps:get("verify-native", Opts0, nil))) of
+                                        true -> al_cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)");
+                                        false -> case (al_truthy(maps:get("verify-native", Opts0, nil)) orelse
+                                            (al_truthy(maps:get("verify", Opts0, nil)) andalso al_truthy(maps:get("native", Opts0, nil)))) of
+                                            true -> Ce = xac_verify_native_conflict_err(Opts0),
+                                            case (Ce =:= nil orelse Ce =:= []) of
+                                                true -> nil;
+                                                false -> al_cons("verify-native", Ce)
+                                            end;
+                                            false -> case (not al_null(xac_strict_types_conflict_err(Opts0))) of
+                                                true -> xac_strict_types_conflict_err(Opts0);
+                                                false -> case (not al_null(xac_acr_conflict_err(Opts0))) of
+                                                    true -> xac_acr_conflict_err(Opts0);
+                                                    false -> case (not al_null(xac_debug_info_mode_err(Opts0))) of
+                                                        true -> xac_debug_info_mode_err(Opts0);
+                                                        false -> case (not al_null(xac_daemon_flags_conflict_err(Opts0))) of
+                                                            true -> xac_daemon_flags_conflict_err(Opts0);
+                                                            false -> case (not al_null(xac_no_typecheck_conflict_err(Opts0))) of
+                                                                true -> xac_no_typecheck_conflict_err(Opts0);
+                                                                false -> case (not al_null(xac_fmt_only_opt_err(Opts0))) of
+                                                                    true -> al_cons("cli", xac_fmt_only_opt_err(Opts0));
+                                                                    false -> case al_truthy(maps:get("fmt", Opts0, nil)) of
+                                                                        true -> Ce_1 = xac_fmt_conflict_err(Opts0),
+                                                                        case (Ce_1 =:= nil orelse Ce_1 =:= []) of
                                                                             true -> nil;
-                                                                            false -> al_cons("expand-macros", Ce_2)
+                                                                            false -> al_cons("fmt", Ce_1)
                                                                         end;
-                                                                        false -> case (al_truthy(maps:get("emit-air", Opts0, nil)) orelse
-                                                                            al_truthy(maps:get("emit-air-l", Opts0, nil))) of
-                                                                            true -> Ce_3 = xac_emit_air_conflict_err(Opts0),
-                                                                            case (Ce_3 =:= nil orelse Ce_3 =:= []) of
+                                                                        false -> case al_truthy(maps:get("expand-macros", Opts0, nil)) of
+                                                                            true -> Ce_2 = xac_expand_macros_conflict_err(Opts0),
+                                                                            case (Ce_2 =:= nil orelse Ce_2 =:= []) of
                                                                                 true -> nil;
-                                                                                false ->
-                                                                                    al_cons(case al_truthy(maps:get("emit-air-l", Opts0, nil)) of
+                                                                                false -> al_cons("expand-macros", Ce_2)
+                                                                            end;
+                                                                            false -> case (al_truthy(maps:get("emit-air", Opts0, nil)) orelse
+                                                                                al_truthy(maps:get("emit-air-l", Opts0, nil))) of
+                                                                                true -> Ce_3 = xac_emit_air_conflict_err(Opts0),
+                                                                                case (Ce_3 =:= nil orelse Ce_3 =:= []) of
+                                                                                    true -> nil;
+                                                                                    false ->
+                                                                                        al_cons(case al_truthy(maps:get("emit-air-l", Opts0, nil)) of
                     true -> "emit-air-l";
                     false -> "emit-air"
                 end, Ce_3)
-                                                                            end;
-                                                                            false -> case (not al_null(xac_mt_conflict_err(Opts0))) of
-                                                                                true -> xac_mt_conflict_err(Opts0);
-                                                                                false -> nil
+                                                                                end;
+                                                                                false -> case (not al_null(xac_mt_conflict_err(Opts0))) of
+                                                                                    true -> xac_mt_conflict_err(Opts0);
+                                                                                    false -> nil
+                                                                                end
                                                                             end
                                                                         end
                                                                     end

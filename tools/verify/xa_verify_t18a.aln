@@ -1040,13 +1040,48 @@
     ((eq (car pat) '__xt18a_ty)
      (let ((ty (cadr (cadr pat))))
        (xan-let-ok ((c (xan-t18a-ty-class ty genv))
-                    (sp (xan-t18a-ty-split c ty sv sk0 st)))
+                    (cs (xan-t18a-bool-cases sv sk0 st))
+                    (sp (xan-t18a-ty-split-sts c ty sv sk0 cs nil nil)))
          (xan-t18a-ty-subs (nth 2 pat) (at sp 0) env genv trust-inv nil (at sp 1)))))
     ((eq (car pat) '__xt18a_srec) (xan-t18a-vc-srec pat sv sk0 env st genv))
     (t
      (xan-let-ok ((mv (xan-t18a-map-view sv sk0 st))
                   (r (xan-t18a-rec-views (eq (car (cadr (cadr pat))) 'closed) (cddr pat) (at mv 0) env genv nil nil)))
        (cons t (vec (at r 0) (xan-append-fast (at mv 1) (at r 1))))))))
+
+;; Type pattern split over several states: `(cons t (vec matched-values fall-states))` as `xan-t18a-ty-split`.
+(def- xan-t18a-ty-split-sts (c ty sv sk0 sts macc facc)
+  (if (null sts)
+    (cons t (vec macc facc))
+    (xan-let-ok ((r (xan-t18a-ty-split c ty sv sk0 (car sts))))
+      (xan-t18a-ty-split-sts c ty sv sk0 (cdr sts) (xan-append-fast macc (at r 0)) (xan-append-fast facc (at r 1))))))
+
+;; Case split of a validated scrutinee with a `bool` member (a validated `bool` is exactly `t` or `nil`): the value is
+;; `t` (symbol tag), `nil` (null tag) or, when other members remain, neither (tagged by those members when each has a
+;; disjoint tag), so the `t` and `nil` arms of a typed match each close their half. An unvalidated value is not split.
+(def- xan-t18a-bool-cases (sv sk0 st)
+  (let ((ms (if (xan-utd-p sk0) nil (xan-t18a-members (xan-t18a-base sk0)))))
+    (if (not (member 'bool ms))
+      (cons t (list st))
+      (let* ((root (xan-vc-narrow-root-vid sv (at st 1)))
+             (others (xan-t18a-filter (lambda (m) (not (eq m 'bool))) ms))
+             (tags (xan-t18a-no-tags others (xan-list-map (lambda (m) 'no) others) nil))
+             (rest (xan-t18a-bool-ne sv root st))
+             (rs (cond ((null others) nil)
+                       ((null tags) (list rest))
+                       (t (xan-list-map (lambda (tg) (xan-st-assert-val-tag-eq rest root tg)) tags)))))
+        (xan-vc-prune-states (cons (xan-t18a-bool-is sv root (xan-st-true-id) 3 st)
+                                   (cons (xan-t18a-bool-is sv root (xan-st-false-id) 14 st) rs))
+                             nil)))))
+
+;; State where the scrutinee (its narrowed view and root term alike, one runtime value) is the boolean term `b`.
+(def- xan-t18a-bool-is (sv root (b i64) (tag i64) st)
+  (xan-st-assert-val-tag-eq (xan-st-add-teq (xan-st-add-teq st sv b) root b) root tag))
+
+;; State where the scrutinee is neither `t` nor `nil`.
+(def- xan-t18a-bool-ne (sv root st)
+  (let ((s1 (xan-st-add-tne (xan-st-add-tne st sv (xan-st-true-id)) sv (xan-st-false-id))))
+    (xan-st-add-tne (xan-st-add-tne s1 root (xan-st-true-id)) root (xan-st-false-id))))
 
 ;; The inner pattern of a type pattern on every narrowed value.
 ;; A value narrowed to a data type is expanded into its variants first, as the ADT match does for its scrutinee.

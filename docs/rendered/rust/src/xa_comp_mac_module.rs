@@ -3341,7 +3341,7 @@ pub fn xa_ta_exp_eval_at(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: V
         let hd = head(texpr);
         let hs = string_downcase(hd.to_string());
         let args = tail(texpr);
-        if (hs == "struct") {
+        if ((hs == "struct") || (hs == "quote")) {
             xa_ta_exp_cont(texpr, sdmap, tamap, kstk, steps)
         } else if (hs == "fn") {
             let alen = xa_list_len(args);

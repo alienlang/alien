@@ -65,13 +65,6 @@
   (def cone-norm-inf ((v f64-vec)) -> f64
     (let ((y (max-abs-k v 0 (f64-vec-len v) 0.0))) y))
 
-  ;; Copies a validated span; invalid offsets return an empty vector.
-  (def- cone-slice ((v f64-vec) (off int) (n int)) -> f64-vec
-    (let ((size (f64-vec-len v)))
-      (if (and (cone-int-in? off 0 size) (cone-int-in? n 0 (fx- size (cone-fix off))))
-        (l/copy-f64-into v (cone-fix off) (f64-vec-make (cone-fix n) 0.0) 0 0 (cone-fix n))
-        (f64-vec-make 0 0.0))))
-
   ;; Computes a stable norm of the Lorentz tail even when its squared norm would overflow.
   (def- tail-squares ((v f64-vec) (i i64) (end i64) (scale f64) (acc f64)) -> f64
     (if (fx= i end)
@@ -89,10 +82,29 @@
     (if (fx= j n) d
       (row-dot a x off (fx+ j 1) n (f64+ d (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j))))))
 
+  ;; Writes the dots with x of the four rows of the n-column row-major a from lane b (rows b/n..b/n+3) to
+  ;; out[o..o+3]: four independent chains, each summed in row-dot's order, so their latencies overlap. Every lane
+  ;; is an invariant offset plus j, so the loop's bounds checks are hoisted.
+  (def- row-dot4 ((a f64-vec) (x f64-vec) (out !f64-vec) (o i64) (b i64) (n i64) (j i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx>= j n) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o s0) (fx+ o 1) s1) (fx+ o 2) s2) (fx+ o 3) s3)
+      (let ((xj (f64-vec-ref x j)))
+        (row-dot4 a x out o b n (fx+ j 1)
+                  (f64+ s0 (f64* (f64-vec-ref a (fx+ b j)) xj)) (f64+ s1 (f64* (f64-vec-ref a (fx+ (fx+ b n) j)) xj))
+                  (f64+ s2 (f64* (f64-vec-ref a (fx+ (fx+ b (fx* 2 n)) j)) xj))
+                  (f64+ s3 (f64* (f64-vec-ref a (fx+ (fx+ b (fx* 3 n)) j)) xj))))))
+
+  ;; Writes row r's dot with x to out[ob + r] for the rows [r, end) of the n-column row-major a, four rows per
+  ;; sweep and the rest one at a time, each summed in row-dot's order.
+  (def- rows-into ((a f64-vec) (x f64-vec) (out !f64-vec) (ob i64) (r i64) (end i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx>= r end) out)
+      ((fx<= (fx+ r 4) end) (rows-into a x (row-dot4 a x out (fx+ ob r) (fx* r n) n 0 0.0 0.0 0.0 0.0) ob (fx+ r 4) end n))
+      (t (rows-into a x (f64-vec-set out (fx+ ob r) (row-dot a x (fx* r n) 0 n 0.0)) ob (fx+ r 1) end n))))
+
   ;; Fills the output of a validated row-major matrix-vector multiplication.
   (def- matvec-loop ((a f64-vec) (x f64-vec) (out !f64-vec) (i i64) (m i64) (n i64)) -> !f64-vec
-    (if (fx= i m) out
-      (matvec-loop a x (f64-vec-set out i (row-dot a x (fx* i n) 0 n 0.0)) (fx+ i 1) m n)))
+    (rows-into a x out 0 i m n))
 
   ;; Multiplies a packed m-by-len(x) matrix; shape failure returns an empty vector.
   (def- cone-matvec ((a f64-vec) (x f64-vec) (m int)) -> f64-vec
@@ -101,14 +113,36 @@
         (matvec-loop a x (f64-vec-make (cone-fix m) 0.0) 0 (cone-fix m) n)
         (f64-vec-make 0 0.0))))
 
-  ;; Accumulates column lanes from ij (stride n) against x[i..m) in ascending row order.
-  (def- col-dot-at ((a f64-vec) (x f64-vec) (ij i64) (n i64) (i i64) (m i64) (d f64)) -> f64
+  ;; Accumulates column lanes from ij (stride n) against x[xo + i] for rows [i, m) in ascending row order.
+  (def- col-dot-at ((a f64-vec) (x f64-vec) (xo i64) (ij i64) (n i64) (i i64) (m i64) (d f64)) -> f64
     (if (fx= i m) d
-      (col-dot-at a x (fx+ ij n) n (fx+ i 1) m (f64+ d (f64* (f64-vec-ref a ij) (f64-vec-ref x i))))))
+      (col-dot-at a x xo (fx+ ij n) n (fx+ i 1) m (f64+ d (f64* (f64-vec-ref a ij) (f64-vec-ref x (fx+ xo i)))))))
 
   ;; Accumulates one column in the same order on all targets.
-  (def- col-dot ((a f64-vec) (x f64-vec) (j i64) (n i64) (i i64) (m i64) (d f64)) -> f64
-    (col-dot-at a x (fx+ (fx* i n) j) n i m d))
+  (def- col-dot ((a f64-vec) (x f64-vec) (xo i64) (j i64) (n i64) (i i64) (m i64) (d f64)) -> f64
+    (col-dot-at a x xo (fx+ (fx* i n) j) n i m d))
+
+  ;; Adds columns c..c+3 of the n-column a times x[xo + row] over rows [i, m) to four chains seeded with s0..s3,
+  ;; each in col-dot's row order, and writes the sums to out[c..c+3]; lanes are affine in the row, so the loop's
+  ;; bounds checks are hoisted.
+  (def- col-dot4 ((a f64-vec) (x f64-vec) (xo i64) (out !f64-vec) (c i64) (n i64) (i i64) (m i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx>= i m) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out c s0) (fx+ c 1) s1) (fx+ c 2) s2) (fx+ c 3) s3)
+      (let ((xi (f64-vec-ref x (fx+ xo i))) (ij (fx+ (fx* i n) c)))
+        (col-dot4 a x xo out c n (fx+ i 1) m
+                  (f64+ s0 (f64* (f64-vec-ref a ij) xi)) (f64+ s1 (f64* (f64-vec-ref a (fx+ ij 1)) xi))
+                  (f64+ s2 (f64* (f64-vec-ref a (fx+ ij 2)) xi)) (f64+ s3 (f64* (f64-vec-ref a (fx+ ij 3)) xi))))))
+
+  ;; Replaces out[c], c in [c, end), by its sum with the dot of column c of the n-column a over rows [i0, m) and
+  ;; x[xo + row] (out[c] seeds that dot), four columns per sweep and the rest one at a time.
+  (def- cols-into ((a f64-vec) (x f64-vec) (xo i64) (out !f64-vec) (c i64) (end i64) (n i64) (i0 i64) (m i64)) -> !f64-vec
+    (cond
+      ((fx>= c end) out)
+      ((fx<= (fx+ c 4) end)
+       (let ((u0 (f64-vec-ref out c)) (u1 (f64-vec-ref out (fx+ c 1))) (u2 (f64-vec-ref out (fx+ c 2))) (u3 (f64-vec-ref out (fx+ c 3))))
+         (cols-into a x xo (col-dot4 a x xo out c n i0 m u0 u1 u2 u3) (fx+ c 4) end n i0 m)))
+      (t (let ((u (col-dot a x xo c n i0 m (f64-vec-ref out c))))
+           (cols-into a x xo (f64-vec-set out c u) (fx+ c 1) end n i0 m)))))
 
   ;; Stores the tail of x o y after computing its scalar inner product.
   (def- jordan-tail ((x f64-vec) (y f64-vec) (out !f64-vec) (i i64) (n i64) (xh f64) (yh f64)) -> !f64-vec
@@ -196,6 +230,37 @@
       (let ((x (f64+ (f64-vec-ref v i) (f64* a (f64-vec-ref d i)))))
         (step-norm v d a (fx+ i 1) n (hypot-k acc x)))))
 
+  ;; Sums the squares of the trial lanes v_i + a d_i of [i, n) that step-norm combines, in two interleaved partial
+  ;; sums: trial-sign only needs this sum within a relative (n + 2) ulp, whatever its order.
+  (def- tail-sq ((v f64-vec) (d f64-vec) (a f64) (i i64) (n i64) (s0 f64) (s1 f64)) -> f64
+    (cond
+      ((fx< (fx+ i 1) n)
+       (let ((e0 (f64+ (f64-vec-ref v i) (f64* a (f64-vec-ref d i))))
+             (e1 (f64+ (f64-vec-ref v (fx+ i 1)) (f64* a (f64-vec-ref d (fx+ i 1))))))
+         (tail-sq v d a (fx+ i 2) n (f64+ s0 (f64* e0 e0)) (f64+ s1 (f64* e1 e1)))))
+      ((fx< i n) (let ((e0 (f64+ (f64-vec-ref v i) (f64* a (f64-vec-ref d i))))) (f64+ (f64+ s0 (f64* e0 e0)) s1)))
+      (t (f64+ s0 s1))))
+
+  ;; Decides the trial test h > step-norm(a) (h = h0 + a d0) from squared norms when they settle it: 1 inside,
+  ;; 0 outside, -1 when only the hypot chain can decide. The chain is within 4 n ulp of the tail norm of the same
+  ;; rounded lanes and their square sum within (n + 2) ulp, so a squared margin of (n + 4) 2^-46 decides exactly
+  ;; as the chain would; magnitudes are kept far from overflow and underflow, and h <= 0 is never inside.
+  (def- trial-sign ((v f64-vec) (d f64-vec) (n i64) (a f64) (h f64)) -> i64
+    (cond
+      ((not (f64> h 0.0)) 0)
+      ((or (f64< h 1.0e-120) (f64> h 1.0e120)) -1)
+      (t (let ((s (tail-sq v d a 1 n 0.0 0.0)) (h2 (f64* h h)) (m (f64* (f64 (fx+ n 4)) 1.4210854715202004e-14)))
+           (cond ((not (and (f64> s 1.0e-240) (f64< s 1.0e240))) -1)
+                 ((f64> h2 (f64* s (f64+ 1.0 m))) 1)
+                 ((f64< h2 (f64* s (f64- 1.0 m))) 0)
+                 (t -1))))))
+
+  ;; Whether the trial point v + a d is strictly inside the cone, exactly as h0 + a d0 > step-norm(a) decides it:
+  ;; squared norms settle most trials, and the hypot chain runs only near the boundary.
+  (def- trial-inside? ((v f64-vec) (d f64-vec) (n i64) (a f64)) -> bool
+    (let* ((h (f64+ (f64-vec-ref v 0) (f64* a (f64-vec-ref d 0)))) (s (trial-sign v d n a h)))
+      (if (fx< s 0) (f64> h (step-norm v d a 1 n 0.0)) (fx= s 1))))
+
   ;; Quarter of [lo, hi] holding the boundary after two bisection levels at midpoint b and the two candidate
   ;; second-level midpoints a (left) and c (right): the three trial norms are independent hypot chains, so they
   ;; are accumulated in lockstep (x, y, z) and their latencies overlap. Both levels make exactly the comparisons
@@ -213,12 +278,21 @@
         (step-quarter v d a b c (fx+ i 1) n (hypot-m x (f64+ vi (f64* a di))) (hypot-m y (f64+ vi (f64* b di)))
           (hypot-m z (f64+ vi (f64* c di)))))))
 
+  ;; Quarter of [lo, hi] holding the boundary after two bisection levels, as step-quarter decides it: a level that
+  ;; squared norms settle skips its hypot chain, and an unsettled first midpoint takes the lockstep chains.
+  (def- bisect-quarter ((v f64-vec) (d f64-vec) (n i64) (lo f64) (hi f64)) -> i64
+    (let* ((b (f64* 0.5 (f64+ lo hi))) (a (f64* 0.5 (f64+ lo b))) (c (f64* 0.5 (f64+ b hi)))
+           (sb (trial-sign v d n b (f64+ (f64-vec-ref v 0) (f64* b (f64-vec-ref d 0))))))
+      (cond ((fx< sb 0) (step-quarter v d a b c 1 n 0.0 0.0 0.0))
+            ((fx= sb 1) (if (trial-inside? v d n c) 3 2))
+            (t (if (trial-inside? v d n a) 1 0)))))
+
   ;; When the full step is outside the cone, brackets the first boundary on the segment: 52 bisection levels taken
   ;; two at a time (the same midpoints and decisions as one level per step).
   (def- step-bisect ((v f64-vec) (d f64-vec) (n i64) (lo f64) (hi f64) (iter i64)) -> f64
     (if (fx= iter 52) lo
-      (let* ((b (f64* 0.5 (f64+ lo hi))) (a (f64* 0.5 (f64+ lo b))) (c (f64* 0.5 (f64+ b hi)))
-             (q (step-quarter v d a b c 1 n 0.0 0.0 0.0)))
+      (let* ((q (bisect-quarter v d n lo hi))
+             (b (f64* 0.5 (f64+ lo hi))) (a (f64* 0.5 (f64+ lo b))) (c (f64* 0.5 (f64+ b hi))))
         (cond ((fx= q 0) (step-bisect v d n lo a (fx+ iter 2)))
               ((fx= q 1) (step-bisect v d n a b (fx+ iter 2)))
               ((fx= q 2) (step-bisect v d n b c (fx+ iter 2)))
@@ -245,11 +319,8 @@
 
   ;; Confirms a root bracket in the original coordinates and falls back to bisection if necessary.
   (def- bounded-step ((x f64-vec) (d f64-vec) (n i64)) -> f64
-    (let* ((a (boundary-root x d n)) (lo (f64* a 0.9999999999992)) (hi (minf 1.0 (f64* a 1.0000000000008)))
-           (xh (f64-vec-ref x 0)) (dh (f64-vec-ref d 0)))
-      (if (and (f64> lo 0.0) (f64< lo 1.0)
-               (f64> (f64+ xh (f64* lo dh)) (step-norm x d lo 1 n 0.0))
-               (f64<= (f64+ xh (f64* hi dh)) (step-norm x d hi 1 n 0.0)))
+    (let* ((a (boundary-root x d n)) (lo (f64* a 0.9999999999992)) (hi (minf 1.0 (f64* a 1.0000000000008))))
+      (if (and (f64> lo 0.0) (f64< lo 1.0) (trial-inside? x d n lo) (not (trial-inside? x d n hi)))
         lo (step-bisect x d n 0.0 1.0 0))))
 
   ;; Returns the maximum interior step capped at one (a lower bracket for Lorentz roots).
@@ -261,7 +332,7 @@
         ((fx= n 1)
          (let ((h (f64-vec-ref v 0)) (d0 (f64-vec-ref d 0)))
            (r/Ok (if (f64< d0 (f64- 0.0 h)) (f64/ h (f64- 0.0 d0)) 1.0))))
-        ((f64> (f64+ (f64-vec-ref v 0) (f64-vec-ref d 0)) (step-norm v d 1.0 1 n 0.0)) (r/Ok 1.0))
+        ((trial-inside? v d n 1.0) (r/Ok 1.0))
         (t (r/Ok (bounded-step v d n))))))
 
   ;; Returns the first boundary step without the IPM's unit cap. None denotes an unbounded step.
@@ -691,36 +762,37 @@
   ;; Gives shape validation a nonzero divisor even on malformed public input.
   (def- kkt-size ((n int)) -> i64 (if (cone-int-in? n 1 5792) (cone-fix n) 1))
 
-  ;; Assembles r_x + B^T r_c, preserving the equality rows in the reduced right-hand side.
-  (def- reduce-rhs ((a f64-vec) (bc f64-vec) (b !f64-vec) (n i64) (i i64) (eq i64) (m i64)) -> f64-vec
-    (if (fx= i n) b
-      (let ((u (col-dot a bc i n eq m (f64-vec-ref b i))))
-        (reduce-rhs a bc (f64-vec-set b i u) n (fx+ i 1) eq m))))
+  ;; Assembles r_x + B^T r_c in the reduced right-hand side b, whose first n lanes seed the column dots, with the
+  ;; cone rows' r_c read in place from rc at offset n; the equality rows of b are left as they are.
+  (def- reduce-rhs ((a f64-vec) (rc f64-vec) (b !f64-vec) (n i64) (eq i64) (m i64)) -> f64-vec
+    (cols-into a rc n b 0 n n eq m))
+
+  ;; Subtracts b[j] from out[j] over [j, end).
+  (def- sub-lanes ((out !f64-vec) (b f64-vec) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) out (sub-lanes (f64-vec-set out j (f64- (f64-vec-ref out j) (f64-vec-ref b j))) b (fx+ j 1) end)))
 
   ;; Recovers the eliminated cone rows by dz=B*dx-r_c.
   (def- extend-solution ((a f64-vec) (b f64-vec) (x f64-vec) (out !f64-vec) (n i64) (i i64) (m i64)) -> f64-vec
-    (if (fx= i m) out
-      (let ((u (f64- (row-dot a x (fx* i n) 0 n 0.0) (f64-vec-ref b (fx+ n i)))))
-        (extend-solution a b x (f64-vec-set out (fx+ n i) u) n (fx+ i 1) m))))
+    (sub-lanes (rows-into a x out n i m n) b (fx+ n i) (fx+ n m)))
 
-  ;; Computes the residual of a primal or equality row of the original scaled matrix.
-  (def- kkt-rp ((k ConeKKT) (b f64-vec) (d f64-vec) (x f64-vec) (out !f64-vec) (i i64) (m i64) (n i64)) -> !f64-vec
-    (if (fx= i m) out
-      (let* ((j (fx+ n i)) (rhs (f64-vec-ref b j)) (ax (row-dot (conekkt-a k) x (fx* i n) 0 n 0.0))
-             (z (if (fx< i (conekkt-eq k)) 0.0 (f64-vec-ref d j))))
-        (kkt-rp k b d x (f64-vec-set out j (f64- rhs (f64- ax z))) (fx+ i 1) m n))))
+  ;; Turns the raw row dots ax in out[j..end) into primal residuals b - (ax - z), with z the cone-row lane of d
+  ;; (zero on the equality rows below lane zs).
+  (def- rp-lanes ((b f64-vec) (d f64-vec) (out !f64-vec) (j i64) (end i64) (zs i64)) -> !f64-vec
+    (if (fx>= j end) out
+      (let ((z (if (fx< j zs) 0.0 (f64-vec-ref d j))))
+        (rp-lanes b d (f64-vec-set out j (f64- (f64-vec-ref b j) (f64- (f64-vec-ref out j) z))) (fx+ j 1) end zs))))
 
-  ;; Computes stationarity residuals in the uneliminated rows and appends primal residuals.
-  (def- kkt-rd ((k ConeKKT) (b f64-vec) (d f64-vec) (x f64-vec) (z f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx= i n) (kkt-rp k b d x out 0 (conekkt-m k) n)
-      (let* ((top (if (conekkt-p-zero? k) 0.0 (row-dot (conekkt-p k) x (fx* i n) 0 n 0.0)))
-             (rd (f64- 0.0 (col-dot (conekkt-a k) z i n 0 (conekkt-m k) (f64- top (f64-vec-ref b i))))))
-        (kkt-rd k b d x z (f64-vec-set out i rd) (fx+ i 1) n))))
+  ;; Negates lanes [j, end) as 0 - x.
+  (def- neg-lanes ((out !f64-vec) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) out (neg-lanes (f64-vec-set out j (f64- 0.0 (f64-vec-ref out j))) (fx+ j 1) end)))
 
-  ;; Recomputes the residual against the original scaled matrix without materializing its zero blocks.
+  ;; Recomputes the residual against the original scaled matrix without materializing its zero blocks: the
+  ;; stationarity rows 0 - (P x - b_x + A^T z) and the primal rows b - (A x - z), reading x and z from d in place.
   (def- kkt-residual ((k ConeKKT) (b f64-vec) (d f64-vec)) -> f64-vec
-    (let* ((n (conekkt-n k)) (m (conekkt-m k)))
-      (kkt-rd k b d (cone-slice d 0 n) (cone-slice d n m) (f64-vec-make (fx+ n m) 0.0) 0 n)))
+    (let* ((n (conekkt-n k)) (m (conekkt-m k)) (a (conekkt-a k)) ((z0 !f64-vec) (f64-vec-make (fx+ n m) 0.0))
+           ((px !f64-vec) (if (conekkt-p-zero? k) z0 (rows-into (conekkt-p k) d z0 0 0 n n)))
+           ((rd !f64-vec) (neg-lanes (cols-into a d n (sub-lanes px b 0 n) 0 n n 0 m) 0 n)))
+      (rp-lanes b d (rows-into a d rd n 0 m n) n (fx+ n m) (fx+ n (conekkt-eq k)))))
 
   ;; Accumulates sum_i |col[i]| * |d[off + i]| in 4x-unrolled sequential loads (6 unboxed params).
   (def- col-abs-packed ((col f64-vec) (d f64-vec) (i i64) (off i64) (n i64) (acc f64)) -> f64
@@ -822,8 +894,7 @@
   ;; Applies exact -I block elimination; the caller still checks accuracy after reconstruction.
   (def- schur-raw ((k ConeKKT) (b f64-vec)) -> (r/Result f64-vec str)
     (let* ((a (conekkt-a k)) (n (conekkt-n k)) (m (conekkt-m k)) (eq (conekkt-eq k)) (d (fx+ n eq))
-           (bc (cone-slice b n m))
-           (rhs (reduce-rhs a bc (l/copy-f64-into b 0 (f64-vec-make d 0.0) 0 0 d) n 0 eq m)))
+           (rhs (reduce-rhs a b (l/copy-f64-into b 0 (f64-vec-make d 0.0) 0 0 d) n eq m)))
       (match (cone-ldl-solve (conekkt-ldl k) rhs)
         ((r/Err e) (r/Err e))
         ((r/Ok y) (r/Ok (extend-solution a b y (l/copy-f64-into y 0 (f64-vec-make (fx+ n m) 0.0) 0 0 d) n eq m))))))

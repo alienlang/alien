@@ -101,21 +101,110 @@
       (axis-gains (powers (v w i) 0 p 1.0 (f64-vec-make p 0.0))
                   (powers (v w (fx+ i 1)) 0 p 1.0 (f64-vec-make p 0.0)) o 0 n (f64-vec-make n 0.0))))
 
-  ;; Deposit 16 Hann-windowed sinc taps, sharing sin(pi*fraction) across all taps.
-  (def- deposit ((out !f64-vec) (j i64) (end i64) (base i64) (frac f64) (sine f64) (gain f64)) -> !f64-vec
+  ;; Packs words into one little-endian byte-string literal at expansion time: an f64 literal as its IEEE bits.
+  (defmacro pack-words (&rest ws)
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u64 (if (f64p (car ws)) (f64->bits (car ws)) (car ws))) acc))))))
+      (pack pack ws nil)))
+  ;; math_pure's trig table: (sin, cos) weights of quadrants 0..3, then its kernel constants (read by trig-c),
+  ;; then the reduction's 2/pi, rounding magic and tiny-argument threshold, and the Hann phase step pi/8.
+  (defmacro trig-tab ()
+    `(pack-words 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 0.008333333333333331 -0.00019841269841265063 2.755731921933705e-06
+                 -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13 -0.16666666666666666 1.0 0.5
+                 0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05 -2.7557317271175225e-07
+                 2.087614613858505e-09 -1.1382622252384216e-11 1.5707963267341256 6.077100506506192e-11 1.0e-7
+                 0.6366197723675814 6755399441055744.0 5.551115123125783e-17 0.39269908169872414))
+  ;; Kernel constant i of trig-tab: one load at a constant offset past the 64 bytes of quadrant weights.
+  (defmacro trig-c (tab i) `(bytes-f64-at ,tab ,(fx+ 64 (fx* 8 i))))
+  ;; math_pure's degree-15 odd minimax sin(r + dr) for |r| <= pi/4 in Estrin form; arguments are variables.
+  (defmacro sin-kern (tab r dr)
+    `(let* ((z# (f64* ,r ,r))
+            (v# (f64* (f64* ,r ,r) ,r))
+            (z2# (f64* z# z#))
+            (p# (f64+ (f64+ (trig-c ,tab 0) (f64* z# (trig-c ,tab 1)))
+                      (f64* z2# (f64+ (f64+ (trig-c ,tab 2) (f64* z# (trig-c ,tab 3)))
+                                      (f64* z2# (f64+ (trig-c ,tab 4) (f64* z# (trig-c ,tab 5)))))))))
+       (f64+ ,r (f64+ (f64* v# (trig-c ,tab 6))
+                      (f64+ (f64* (f64* v# z#) p#)
+                            (f64* ,dr (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) (f64* ,r ,r)))))))))
+  ;; math_pure's degree-16 even minimax cos(r + dr) with its exact 1 - r^2/2 split; arguments are variables.
+  (defmacro cos-kern (tab r dr)
+    `(let* ((z# (f64* ,r ,r))
+            (z2# (f64* z# z#))
+            (q# (f64+ (f64+ (trig-c ,tab 9) (f64* z# (trig-c ,tab 10)))
+                      (f64* z2# (f64+ (f64+ (trig-c ,tab 11) (f64* z# (trig-c ,tab 12)))
+                                      (f64* z2# (f64+ (trig-c ,tab 13) (f64* z# (trig-c ,tab 14))))))))
+            (w# (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) z#))))
+       (f64+ w# (f64+ (f64- (f64- (trig-c ,tab 7) w#) (f64* (trig-c ,tab 8) z#))
+                      (f64- (f64* z2# q#) (f64* ,r ,dr))))))
+  ;; math_pure's branch-free quadrant value: both kernels weighted by the (sin, cos) weights of quadrant q.
+  (defmacro quad-value (tab q sk ck)
+    `(let ((o# (fxshl (fxand ,q 3) 4)))
+       (f64+ (f64* ,sk (bytes-f64-at ,tab o#)) (f64* ,ck (bytes-f64-at ,tab (fx+ o# 8))))))
+  ;; math_pure's quadrant reduction of x for body: binds the reduced pair (y, dr), the quadrant k and whether
+  ;; the single reduction provably matches math_pure (|x| < 2^20, not tiny, nonzero reduced argument).
+  (defmacro reduced (x tab y dr k ok body)
+    `(let* ((x# ,x) (z# (f64* x# x#))
+            (ks# (f64+ (f64* x# 0.6366197723675814) 6755399441055744.0))
+            (kd# (f64- ks# 6755399441055744.0))
+            (t0# (f64- x# (f64* kd# (trig-c ,tab 15))))
+            (w# (f64* kd# (trig-c ,tab 16)))
+            (,y (f64- t0# w#))
+            (tt# (f64* kd# (trig-c ,tab 17)))
+            (,ok (and (f64< x# 1048576.0) (f64> x# -1048576.0) (not (f64< z# 5.551115123125783e-17))
+                      (f64> (f64* (f64- ,y tt#) (f64+ ,y tt#)) 0.0)))
+            (,dr (f64- (f64- t0# ,y) w#))
+            (,k (if ,ok (let ((v# (f64->int ks#))) (if (fixnump v#) (fx- v# 6755399441055744) 0)) 0)))
+       ,body))
+  ;; math_pure's quadrant value of q from one kernel: on the proven range both kernels are nonzero (the cosine
+  ;; kernel exceeds 0.7, the sine kernel tracks y beyond |tt|), so its weighted blend sk*w_s + ck*w_c is
+  ;; exactly sk, ck, -sk or -ck, and only the selected kernel is evaluated.
+  (defmacro quadrant (tab q y dr)
+    `(let ((q# (fxand ,q 3)))
+       (if (fx= (fxand q# 1) 0)
+         (let ((v# (sin-kern ,tab ,y ,dr))) (if (fx= q# 0) v# (f64* v# -1.0)))
+         (let ((v# (cos-kern ,tab ,y ,dr))) (if (fx= q# 1) v# (f64* v# -1.0))))))
+  ;; (m/sin x) bit for bit, inline: one reduction and one kernel, or m/sin itself outside the proven range.
+  (defmacro sin-of (x)
+    `(let ((tab# (trig-tab)) (a# ,x))
+       (reduced a# tab# y# dr# k# ok# (if ok# (quadrant tab# k# y# dr#) (m/sin a#)))))
+
+  ;; (m/cos x) bit for bit for a tap's Hann phase |x| < pi: math_pure's reduction then has quadrant kd in
+  ;; [-2, 2], whose weighted kernel blend is exactly ck, sk, -sk or -ck (see quadrant); a tiny phase, a
+  ;; reduced argument within |tt| or any other quadrant takes m/cos itself.
+  (defmacro tap-cos (tab x)
+    `(let* ((x# ,x) (z# (f64* x# x#))
+            (ks# (f64+ (f64* x# (trig-c ,tab 18)) (trig-c ,tab 19)))
+            (kd# (f64- ks# (trig-c ,tab 19)))
+            (t0# (f64- x# (f64* kd# (trig-c ,tab 15))))
+            (w# (f64* kd# (trig-c ,tab 16)))
+            (y# (f64- t0# w#))
+            (tt# (f64* kd# (trig-c ,tab 17))))
+       (if (and (not (f64< z# (trig-c ,tab 20))) (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0))
+         (let ((dr# (f64- (f64- t0# y#) w#)))
+           (cond ((f64= kd# 0.0) (cos-kern ,tab y# dr#))
+                 ((f64= kd# -1.0) (sin-kern ,tab y# dr#))
+                 ((f64= kd# 1.0) (f64* (sin-kern ,tab y# dr#) -1.0))
+                 ((or (f64= kd# 2.0) (f64= kd# -2.0)) (f64* (cos-kern ,tab y# dr#) -1.0))
+                 (t (m/cos x#))))
+         (m/cos x#))))
+  ;; Deposit 16 Hann-windowed sinc taps, sharing sin(pi*fraction) and its negation across all taps.
+  (def- deposit ((out !f64-vec) (j i64) (end i64) (base i64) (frac f64) (sine f64) (nsine f64) (gain f64)) -> !f64-vec
     (if (fx>= j end) out
-      (let* ((k (fx- j base)) (x (f64- (f64 k) frac))
-             (s (if (fx= k 0) (f64/ (f64* -1.0 sine) x) (f64/ (if (fx= (fxand k 1) 0) (f64* -1.0 sine) sine) x)))
-             (w (f64* 0.5 (f64+ 1.0 (m/cos (f64* 0.39269908169872414 x)))))
+      (let* ((tab (trig-tab)) (k (fx- j base)) (x (f64- (f64 k) frac))
+             (s (f64/ (if (fx= (fxand k 1) 0) nsine sine) x))
+             (w (f64* (trig-c tab 8) (f64+ (trig-c tab 7) (tap-cos tab (f64* (trig-c tab 21) x)))))
              (y (f64+ (v out j) (f64* gain (f64* s w)))))
-        (deposit (f64-vec-set out j y) (fx+ j 1) end base frac sine gain))))
+        (deposit (f64-vec-set out j y) (fx+ j 1) end base frac sine nsine gain))))
   ;; Exact cardinal samples have only one nonzero tap; clipping never shifts the center.
   (def- arrival ((out !f64-vec) (n i64) (delay f64) (gain f64)) -> !f64-vec
     (let* ((j (f64->int delay)) (u (f64- delay (f64 j))))
       (if (f64= u 0.0) (f64-vec-set out j (f64+ (v out j) gain))
-        (let ((a (fx- j 7)) (b (fx+ j 9)) (folded (if (f64> u 0.5) (f64- 1.0 u) u)))
-          (deposit out (if (fx< a 0) 0 a) (if (fx> b n) n b) j u
-            (f64* 0.3183098861837907 (m/sin (f64* 3.141592653589793 folded))) gain)))))
+        (let* ((a (fx- j 7)) (b (fx+ j 9)) (folded (if (f64> u 0.5) (f64- 1.0 u) u))
+               (sine (f64* 0.3183098861837907 (sin-of (f64* 3.141592653589793 folded)))))
+          (deposit out (if (fx< a 0) 0 a) (if (fx> b n) n b) j u sine (f64* -1.0 sine) gain)))))
   ;; Carry immutable geometry and the compact coefficient tables through the lattice scans.
   (struct Ism (s f64-vec) (p f64-vec) (room f64-vec) (gx f64-vec) (gy f64-vec) (gz f64-vec)
               (order i64) (n i64) (fs f64) (speed f64) (cut f64))

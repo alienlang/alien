@@ -123,7 +123,8 @@
     ((eq (car e) 'quote) e)
     (t (cons (xal-t15-subst-sym (car e) from to) (xal-t15-subst-sym-list (cdr e) from to)))))
 
-;; True when a type (through plain aliases) contains a record anywhere below a container head.
+;; True when a type (through plain aliases) contains a record anywhere below a container head (a quoted singleton
+;; symbol `'circle` is a literal, never a type reference, even when it case-folds to an alias name).
 (def- xal-t15-nested-rec-p (ty rc (top bool) (depth i64)) -> bool
   (cond
     ((fx> depth 64) t)
@@ -132,6 +133,7 @@
      (let ((s (string-downcase (str ty))))
        (or (and (not top) (has (at rc 0) s))
            (and (not top) (string-eq-at s 0 (xal-t15-rec-pfx))))))
+    ((and (pairp ty) (eq (car ty) 'quote)) nil)
     ((and (pairp ty) (xal-proper-list-p ty)) (xal-t15-nested-rec-list-p (cdr ty) rc depth))
     (t nil)))
 

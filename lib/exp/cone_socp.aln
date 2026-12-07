@@ -123,10 +123,24 @@
     (if (fx= j n) d
       (row-dot a x off (fx+ j 1) n (f64+ d (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j))))))
 
-  ;; Fills the output of a validated row-major matrix-vector multiplication.
+  ;; Writes the dots with x of the four rows of the n-column row-major a from lane b (rows b/n..b/n+3) to
+  ;; out[o..o+3]: four independent chains, each summed in row-dot's order, so their latencies overlap. Every lane
+  ;; is an invariant offset plus j, so the loop's bounds checks are hoisted.
+  (def- row-dot4 ((a f64-vec) (x f64-vec) (out !f64-vec) (o i64) (b i64) (n i64) (j i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx>= j n) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o s0) (fx+ o 1) s1) (fx+ o 2) s2) (fx+ o 3) s3)
+      (let ((xj (f64-vec-ref x j)))
+        (row-dot4 a x out o b n (fx+ j 1)
+                  (f64+ s0 (f64* (f64-vec-ref a (fx+ b j)) xj)) (f64+ s1 (f64* (f64-vec-ref a (fx+ (fx+ b n) j)) xj))
+                  (f64+ s2 (f64* (f64-vec-ref a (fx+ (fx+ b (fx* 2 n)) j)) xj))
+                  (f64+ s3 (f64* (f64-vec-ref a (fx+ (fx+ b (fx* 3 n)) j)) xj))))))
+
+  ;; Fills the output of a validated row-major matrix-vector multiplication, four rows per sweep.
   (def- matvec-loop ((a f64-vec) (x f64-vec) (out !f64-vec) (i i64) (m i64) (n i64)) -> !f64-vec
-    (if (fx= i m) out
-      (matvec-loop a x (f64-vec-set out i (row-dot a x (fx* i n) 0 n 0.0)) (fx+ i 1) m n)))
+    (cond
+      ((fx>= i m) out)
+      ((fx<= (fx+ i 4) m) (matvec-loop a x (row-dot4 a x out i (fx* i n) n 0 0.0 0.0 0.0 0.0) (fx+ i 4) m n))
+      (t (matvec-loop a x (f64-vec-set out i (row-dot a x (fx* i n) 0 n 0.0)) (fx+ i 1) m n))))
 
   ;; Multiplies a packed m-by-len(x) matrix; shape failure returns an empty vector.
   (def- cone-matvec ((a f64-vec) (x f64-vec) (m int)) -> f64-vec
@@ -140,10 +154,22 @@
     (if (fx= i m) d
       (col-dot a x j n (fx+ i 1) m (f64+ d (f64* (entry a n i j) (f64-vec-ref x i))))))
 
-  ;; Fills the output of a validated transposed matrix-vector multiplication.
+  ;; Writes the dots of columns c..c+3 of the n-column a with x over rows [i, m) to out[c..c+3]: four chains, each
+  ;; summed in col-dot's row order, with lanes affine in the row so the loop's bounds checks are hoisted.
+  (def- col-dot4 ((a f64-vec) (x f64-vec) (out !f64-vec) (c i64) (n i64) (i i64) (m i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx>= i m) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out c s0) (fx+ c 1) s1) (fx+ c 2) s2) (fx+ c 3) s3)
+      (let ((xi (f64-vec-ref x i)) (ij (fx+ (fx* i n) c)))
+        (col-dot4 a x out c n (fx+ i 1) m
+                  (f64+ s0 (f64* (f64-vec-ref a ij) xi)) (f64+ s1 (f64* (f64-vec-ref a (fx+ ij 1)) xi))
+                  (f64+ s2 (f64* (f64-vec-ref a (fx+ ij 2)) xi)) (f64+ s3 (f64* (f64-vec-ref a (fx+ ij 3)) xi))))))
+
+  ;; Fills the output of a validated transposed matrix-vector multiplication, four columns per sweep.
   (def- matvec-t-loop ((a f64-vec) (x f64-vec) (out !f64-vec) (j i64) (n i64) (m i64)) -> !f64-vec
-    (if (fx= j n) out
-      (matvec-t-loop a x (f64-vec-set out j (col-dot a x j n 0 m 0.0)) (fx+ j 1) n m)))
+    (cond
+      ((fx>= j n) out)
+      ((fx<= (fx+ j 4) n) (matvec-t-loop a x (col-dot4 a x out j n 0 m 0.0 0.0 0.0 0.0) (fx+ j 4) n m))
+      (t (matvec-t-loop a x (f64-vec-set out j (col-dot a x j n 0 m 0.0)) (fx+ j 1) n m))))
 
   ;; Multiplies the transpose of a packed len(x)-by-n matrix; shape failure returns an empty vector.
   (def- cone-transpose-matvec ((a f64-vec) (x f64-vec) (n int)) -> f64-vec
@@ -562,13 +588,17 @@
           ((r/Err e) (r/Err e))
           ((r/Ok w) (scaling c v m (fx+ i n) lin (if single j (fx+ j 1)) (cons (make-scaleblock i s z w) out)))))))
 
-  ;; Pulls each Newton vector back by W^-1; equality rows are copied unchanged.
+  ;; Pulls each Newton vector back by W^-1; equality rows are copied unchanged. A scalar block, whose NT boost is
+  ;; the literal one, is the product (1 / eta) x that cone-nt-apply forms, and needs no slice or result vector.
   (def- scale-vector-blocks ((w (list ScaleBlock)) (v f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (null w) (r/Ok out)
-      (let* ((b (car w)) (i (scaleblock-start b)) (n (f64-vec-len (scaleblock-s b))))
-        (match (k/cone-nt-apply (scaleblock-w b) (cone-slice v i n) t)
-          ((r/Err e) (r/Err e))
-          ((r/Ok u) (scale-vector-blocks (cdr w) v (l/copy-f64-into u 0 out i 0 n)))))))
+      (let* ((b (car w)) (i (scaleblock-start b)) (n (f64-vec-len (scaleblock-s b))) (nt (scaleblock-w b)) (vn (k/conent-v nt)))
+        (if (and (fx= n 1) (fx= (f64-vec-len vn) 1) (f64= (f64-vec-ref vn 0) 1.0) (fx< i (f64-vec-len v)))
+          (let ((u (f64* (f64/ 1.0 (k/conent-eta nt)) (f64-vec-ref v i))))
+            (if (f64= (f64- u u) 0.0) (scale-vector-blocks (cdr w) v (f64-vec-set out i u)) (r/Err "cone: nonfinite Jordan result")))
+          (match (k/cone-nt-apply nt (cone-slice v i n) t)
+            ((r/Err e) (r/Err e))
+            ((r/Ok u) (scale-vector-blocks (cdr w) v (l/copy-f64-into u 0 out i 0 n))))))))
 
   ;; Applies the block-diagonal inverse NT map without ever forming a squared boost.
   (def- scale-vector ((w (list ScaleBlock)) (v f64-vec)) -> (r/Result f64-vec str)
@@ -592,11 +622,19 @@
              (y (f64* eta (f64- (f64* h x) w))) (tail (f64- (f64/ w (f64+ 1.0 h)) x)))
         (boost-columns a v (boost-col-tail a v (cell out n off j y) n off j 1 tail eta) n off (fx+ j 1) eta))))
 
+  ;; Scales lanes [k, end) of a by eta into out: the boost of a scalar block, whose v is the literal one, so
+  ;; boost-columns' eta (1 x - 0) is exactly eta x.
+  (def- scale-span ((a f64-vec) (out !f64-vec) (k i64) (end i64) (eta f64)) -> !f64-vec
+    (if (fx>= k end) out (scale-span a (f64-vec-set out k (f64* eta (f64-vec-ref a k))) (fx+ k 1) end eta)))
+
   ;; Assembles W^-1 A without building the dense constraint-by-constraint block.
   (def- scale-matrix-blocks ((a f64-vec) (w (list ScaleBlock)) (out !f64-vec) (n i64)) -> f64-vec
     (if (null w) out
-      (let* ((b (car w)) (nt (scaleblock-w b)) (eta (f64/ 1.0 (k/conent-eta nt))))
-        (scale-matrix-blocks a (cdr w) (boost-columns a (k/conent-v nt) out n (scaleblock-start b) 0 eta) n))))
+      (let* ((b (car w)) (nt (scaleblock-w b)) (eta (f64/ 1.0 (k/conent-eta nt))) (vn (k/conent-v nt)) (off (scaleblock-start b)))
+        (scale-matrix-blocks a (cdr w)
+          (if (and (fx= (f64-vec-len vn) 1) (f64= (f64-vec-ref vn 0) 1.0)) (scale-span a out (fx* off n) (fx* (fx+ off 1) n) eta)
+            (boost-columns a vn out n off 0 eta))
+          n))))
 
   ;; Joins the two vector right-hand side blocks in KKT order.
   (def- join ((a f64-vec) (b f64-vec)) -> f64-vec

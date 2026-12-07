@@ -435,15 +435,20 @@
             (fx= (xae-proper-list-len-loop (at arec 0) 0) (xae-proper-list-len-loop (cdr texpr) 0)))))
     (t nil)))
 
-;; Extracts `--check-contracts` refinement predicates from a record type (including record-valued type aliases).
+;; Extracts `--check-contracts` refinement predicates from a record type (including plain and nullable record aliases).
 (def xae-t15-rec-refine-preds (texpr smap tpset to)
   (if (not (xae-t15-maybe-rec-p texpr smap tpset))
     nil
     (let ((et (xae-expand-type texpr smap tpset (map) (map))))
-      (if (xae-t15-record-form-p et)
-        (let ((rec (xae-t15-parse-record et)))
-          (xae-t15-rec-field-preds (at rec 1) smap tpset to nil))
-        nil))))
+      (cond
+        ((xae-t15-record-form-p et)
+         (let ((rec (xae-t15-parse-record et)))
+           (xae-t15-rec-field-preds (at rec 1) smap tpset to nil)))
+        ((and (xae-t12-opt-type-p et) (xae-t15-record-form-p (xae-t12-unwrap-opt et)))
+         (let* ((rec (xae-t15-parse-record (xae-t12-unwrap-opt et)))
+                (fps (xae-t15-rec-field-preds (at rec 1) smap tpset to nil)))
+           (if (null fps) nil (list (list 'if (list 'null to) t (xae-t12-conj fps))))))
+        (t nil)))))
 
 ;;; ============================================================================
 ;;; T15.2 Module flattening helpers for Wave-T15 forms

@@ -524,15 +524,25 @@
           ((= (i64-vec-ref f i) 0) (free-map f (i64-vec-set z j i) (fx+ i 1) n (fx+ j 1)))
           (t (free-map f z (fx+ i 1) n j))))
 
-  ;; Copies one row of the free submatrix.
-  (def- reduce-row ((k &f64-vec) (map &i64-vec) (z !f64-vec) (p i64) (q i64) (j i64) (n i64)) -> !f64-vec
-    (if (fx>= j n) z
-      (reduce-row k map (f64-vec-set z (fx+ q j) (f64-vec-ref k (fx+ p (i64-vec-ref map j)))) p q (fx+ j 1) n)))
+  ;; Length of the run of consecutive free slots starting at column j.
+  (def- run-length ((map &i64-vec) (j i64) (t0 i64) (nf i64)) -> i64
+    (if (and (fx< (fx+ j t0) nf) (fx= (i64-vec-ref map (fx+ j t0)) (fx+ (i64-vec-ref map j) t0))) (run-length map j (fx+ t0 1) nf) t0))
+
+  ;; Maximal runs of consecutive free slots as (column, slot, length) triples, most recent first.
+  (def- free-runs ((map &i64-vec) (j i64) (nf i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j nf) acc
+      (let ((r (run-length map j 1 nf))) (free-runs map (fx+ j r) nf (cons r (cons (i64-vec-ref map j) (cons j acc)))))))
+
+  ;; Copies one row of the free submatrix run by run.
+  (def- reduce-row ((k f64-vec) (runs (list i64)) (z !f64-vec) (p i64) (q i64)) -> !f64-vec
+    (if (null runs) z
+      (let ((len (car runs)) (slot (car (cdr runs))) (j (car (cdr (cdr runs)))))
+        (reduce-row k (cdr (cdr (cdr runs))) (lc/copy-f64-into k (fx+ p slot) z (fx+ q j) 0 len) p q))))
 
   ;; Performs homogeneous Dirichlet elimination by restricting to free rows and columns.
-  (def- reduce-k ((k &f64-vec) (map &i64-vec) (z !f64-vec) (n i64) (nf i64) (i i64)) -> f64-vec
+  (def- reduce-k ((k f64-vec) (map &i64-vec) (runs (list i64)) (z !f64-vec) (n i64) (nf i64) (i i64)) -> f64-vec
     (if (fx>= i nf) z
-      (reduce-k k map (reduce-row k map z (fx* n (i64-vec-ref map i)) (fx* i nf) 0 nf) n nf (fx+ i 1))))
+      (reduce-k k map runs (reduce-row k runs z (fx* n (i64-vec-ref map i)) (fx* i nf)) n nf (fx+ i 1))))
 
   ;; Restricts a nodal vector to the free slots.
   (def- reduce-f ((f &f64-vec) (map &i64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
@@ -549,7 +559,7 @@
               (k (assemble-k m 'elastic (f64-vec-make 0 0.0) (f64-vec-make (fx* n n) 0.0) n 0))
               (f (assemble-f m (f64-vec-scale (structmodel-loads m) 1.0) 0)))
          (if (and (lc/f64-vec-all-finite-p k) (lc/f64-vec-all-finite-p f))
-           (r/Ok (make-structassembly (reduce-k k map (f64-vec-make (fx* nf nf) 0.0) n nf 0)
+           (r/Ok (make-structassembly (reduce-k k map (free-runs map 0 nf nil) (f64-vec-make (fx* nf nf) 0.0) n nf 0)
                    (reduce-f f map (f64-vec-make nf 0.0) 0 nf) map k f))
            (r/Err "struct: non-finite assembled stiffness or load"))))))
 
@@ -571,7 +581,7 @@
               ((not reduced) (r/Ok k))
               (t
                (let* ((nf (free-count fix 0 n 0)) (map (free-map fix (i64-vec-make nf 0) 0 n 0)))
-                 (r/Ok (reduce-k k map (f64-vec-make (fx* nf nf) 0.0) n nf 0))))))))))
+                 (r/Ok (reduce-k k map (free-runs map 0 nf nil) (f64-vec-make (fx* nf nf) 0.0) n nf 0))))))))))
 
   ;; Transforms the global displacement block to one local component.
   (def- local-component ((u &f64-vec) (a &f64-vec) (m StructMember) (j i64)) -> f64
@@ -634,18 +644,153 @@
       (let* ((j (fx* i (fx+ n 1))) (d (f64-vec-ref l j)) (ref (f64-vec-ref a j)))
         (and (f64> d (f64* 1.0e-7 (f64sqrt ref))) (healthy-pivots? a l (fx+ i 1) n)))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Left-looking row Cholesky, bit-identical to exp.linalg_decomp chol on an n-by-n operator: the same
+  ;; validation order and messages, the same 32-lane panel width for every f64-vec-dot and the same
+  ;; zero-scaled packing. While a row's computed lanes are all signed zeros its panel dot is exactly +0.0,
+  ;; so that dot is not formed.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Width of the 32-aligned panel holding column j, capped at n: the reduction width linalg_decomp uses.
+  (def- panel ((j i64) (n i64)) -> i64 (let ((w (fxand (fx+ j 32) -32))) (if (fx< w n) w n)))
+
+  ;; linalg_decomp's relative symmetry test (exact zeros and bitwise mirrors match through f64=).
+  (def- mirror? ((x f64) (y f64)) -> bool
+    (or (f64= x y)
+        (let* ((d0 (f64- x y)) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0))
+               (ax (if (f64< x 0.0) (f64- 0.0 x) x)) (ay (if (f64< y 0.0) (f64- 0.0 y) y)))
+          (not (f64> d (f64* 1.0e-12 (if (f64> ax ay) ax ay)))))))
+
+  ;; Mirror test over rows [i, i1) and columns [j, j1) of the strict upper triangle; equal mirrors (every pair
+  ;; of an assembled operator) pass inline before the relative test.
+  (def- mirror-tile? ((a &f64-vec) (n i64) (i i64) (i1 i64) (j i64) (j0 i64) (j1 i64)) -> bool
+    (cond ((fx>= i i1) t)
+          ((fx>= j j1) (mirror-tile? a n (fx+ i 1) i1 (if (fx> (fx+ i 2) j0) (fx+ i 2) j0) j0 j1))
+          (t (let ((x (f64-vec-ref a (fx+ (fx* i n) j))) (y (f64-vec-ref a (fx+ (fx* j n) i))))
+               (and (or (f64= x y) (mirror? x y)) (mirror-tile? a n i i1 (fx+ j 1) j0 j1))))))
+
+  ;; Visits the upper triangle in 16-by-16 tiles so the mirrored column reads stay in cache.
+  (def- symmetric? ((a &f64-vec) (n i64) (i0 i64) (j0 i64)) -> bool
+    (cond ((fx>= i0 n) t)
+          ((fx>= j0 n) (symmetric? a n (fx+ i0 16) (fx+ i0 16)))
+          (t (let ((i1 (if (fx< (fx+ i0 16) n) (fx+ i0 16) n)) (j1 (if (fx< (fx+ j0 16) n) (fx+ j0 16) n)))
+               (and (mirror-tile? a n i0 i1 (if (fx= i0 j0) (fx+ i0 1) j0) j0 j1) (symmetric? a n i0 (fx+ j0 16)))))))
+
+  ;; Columns [j, end) of a working row, grown panel by panel with its exact prefix as linalg_decomp grows it.
+  (def- chol-row ((a &f64-vec) (aoff i64) (rows (vec f64-vec)) (li !f64-vec) (j i64) (end i64) (n i64) (seen bool))
+    -> !f64-vec
+    (if (fx>= j end) li
+      (let* ((w (panel j n)) (m (f64-vec-len li))
+             ((lw !f64-vec) (if (fx= m w) li (lc/copy-f64-into li 0 (f64-vec-make w 0.0) 0 0 m)))
+             (lj (at rows j))
+             (v (f64/ (f64- (f64-vec-ref a (fx+ aoff j)) (if seen (f64-vec-dot lw lj) 0.0)) (f64-vec-ref lj j))))
+        (chol-row a aoff rows (f64-vec-set lw j v) (fx+ j 1) end n (or seen (not (f64= v 0.0)))))))
+
+  ;; Grows a working row to width w with its exact prefix (fresh lanes are +0.0), as linalg_decomp grows it.
+  (defmacro grown (li w)
+    `(let ((m# (f64-vec-len ,li))) (if (fx= m# ,w) ,li (lc/copy-f64-into ,li 0 (f64-vec-make ,w 0.0) 0 0 m#))))
+
+  ;; One column quotient of a working row: the panel dot is skipped while the row is all signed zeros.
+  (defmacro quotient (a aoff j li lj d seen)
+    `(f64/ (f64- (f64-vec-ref ,a (fx+ ,aoff ,j)) (if ,seen (f64-vec-dot ,li ,lj) 0.0)) ,d))
+
+  ;; Finishes one row with its pivot; an empty vector marks a non-finite or non-positive pivot.
+  (def- pivot ((a &f64-vec) (aoff i64) (i i64) (n i64) (l0 !f64-vec)) -> !f64-vec
+    (let* (((li !f64-vec) (grown l0 (panel i n))) (d (f64- (f64-vec-ref a (fx+ aoff i)) (f64-vec-dot li li))))
+      (if (or (not (finite? d)) (not (f64> d 0.0))) (f64-vec-make 0 0.0) (f64-vec-set li i (f64sqrt d)))))
+
+  ;; Columns [j, end) of four consecutive working rows at once; their divide and dot chains are independent.
+  (def- chol-quad ((a &f64-vec) (o i64) (n i64) (rows (vec f64-vec)) (j i64) (end i64)
+                   (w0 !f64-vec) (w1 !f64-vec) (w2 !f64-vec) (w3 !f64-vec) (s0 bool) (s1 bool) (s2 bool) (s3 bool))
+    -> (r/Result (vec f64-vec) str)
+    (if (fx>= j end) (chol-tri a o n rows w0 w1 w2 w3 s0 s1 s2 s3)
+      (let* ((w (panel j n)) ((g0 !f64-vec) (grown w0 w)) ((g1 !f64-vec) (grown w1 w)) ((g2 !f64-vec) (grown w2 w))
+             ((g3 !f64-vec) (grown w3 w)) (lj (at rows j)) (d (f64-vec-ref lj j))
+             (v0 (quotient a o j g0 lj d s0)) (v1 (quotient a (fx+ o n) j g1 lj d s1))
+             (v2 (quotient a (fx+ o (fx* 2 n)) j g2 lj d s2)) (v3 (quotient a (fx+ o (fx* 3 n)) j g3 lj d s3)))
+        (chol-quad a o n rows (fx+ j 1) end (f64-vec-set g0 j v0) (f64-vec-set g1 j v1) (f64-vec-set g2 j v2)
+          (f64-vec-set g3 j v3) (or s0 (not (f64= v0 0.0))) (or s1 (not (f64= v1 0.0))) (or s2 (not (f64= v2 0.0)))
+          (or s3 (not (f64= v3 0.0)))))))
+
+  ;; The triangle among four rows i..i+3 (one panel): each row takes the finished rows above it in order.
+  (def- chol-tri ((a &f64-vec) (o i64) (n i64) (rows (vec f64-vec))
+                  (w0 !f64-vec) (w1 !f64-vec) (w2 !f64-vec) (w3 !f64-vec) (s0 bool) (s1 bool) (s2 bool) (s3 bool))
+    -> (r/Result (vec f64-vec) str)
+    (let* ((i (fx/ o n))
+           (bad "linalg: matrix is not symmetric positive definite")
+           (p0 (pivot a o i n w0)))
+      (if (fx= (f64-vec-len p0) 0) (r/Err bad)
+        (let* ((d0 (f64-vec-ref p0 i)) (o1 (fx+ o n)) ((g1 !f64-vec) (grown w1 (panel i n)))
+               (x1 (quotient a o1 i g1 p0 d0 s1)) (p1 (pivot a o1 (fx+ i 1) n (f64-vec-set g1 i x1))))
+          (if (fx= (f64-vec-len p1) 0) (r/Err bad)
+            (chol-tri2 a o n (put (put rows i p0) (fx+ i 1) p1) w2 w3 s2 s3))))))
+
+  ;; Rows i+2 and i+3 of a four-row triangle, after rows i and i+1 are stored.
+  (def- chol-tri2 ((a &f64-vec) (o i64) (n i64) (rows (vec f64-vec)) (w2 !f64-vec) (w3 !f64-vec) (s2 bool) (s3 bool))
+    -> (r/Result (vec f64-vec) str)
+    (let* ((i (fx/ o n))
+           (p0 (at rows i))
+           (p1 (at rows (fx+ i 1)))
+           (d0 (f64-vec-ref p0 i))
+           (d1 (f64-vec-ref p1 (fx+ i 1)))
+           (o2 (fx+ o (fx* 2 n)))
+           ((g2 !f64-vec) (grown w2 (panel i n)))
+           (x2 (quotient a o2 i g2 p0 d0 s2))
+           ((h2 !f64-vec) (f64-vec-set g2 i x2))
+           (t2 (or s2 (not (f64= x2 0.0))))
+           (y2 (quotient a o2 (fx+ i 1) h2 p1 d1 t2))
+           (p2 (pivot a o2 (fx+ i 2) n (f64-vec-set h2 (fx+ i 1) y2))))
+      (if (fx= (f64-vec-len p2) 0) (r/Err "linalg: matrix is not symmetric positive definite")
+        (let* ((d2 (f64-vec-ref p2 (fx+ i 2))) (o3 (fx+ o (fx* 3 n))) ((g3 !f64-vec) (grown w3 (panel i n)))
+               (x3 (quotient a o3 i g3 p0 d0 s3)) ((h3 !f64-vec) (f64-vec-set g3 i x3)) (t3 (or s3 (not (f64= x3 0.0))))
+               (y3 (quotient a o3 (fx+ i 1) h3 p1 d1 t3)) ((k3 !f64-vec) (f64-vec-set h3 (fx+ i 1) y3))
+               (u3 (or t3 (not (f64= y3 0.0)))) (z3 (quotient a o3 (fx+ i 2) k3 p2 d2 u3))
+               (p3 (pivot a o3 (fx+ i 3) n (f64-vec-set k3 (fx+ i 2) z3))))
+          (if (fx= (f64-vec-len p3) 0) (r/Err "linalg: matrix is not symmetric positive definite")
+            (chol-rows a (put (put rows (fx+ i 2) p2) (fx+ i 3) p3) (fx+ i 4) n))))))
+
+  ;; Factors rows [i, n) four at a time (one at a time for a short tail), rejecting the first non-finite or
+  ;; non-positive pivot with linalg_decomp's message; the per-row lanes match its sequential order exactly.
+  (def- chol-rows ((a &f64-vec) (rows (vec f64-vec)) (i i64) (n i64)) -> (r/Result (vec f64-vec) str)
+    (cond
+      ((fx>= i n) (r/Ok rows))
+      ((fx<= (fx+ i 4) n)
+       (let ((w (panel 0 n)))
+         (chol-quad a (fx* i n) n rows 0 i (f64-vec-make w 0.0) (f64-vec-make w 0.0) (f64-vec-make w 0.0)
+           (f64-vec-make w 0.0) nil nil nil nil)))
+      (t (let ((li (pivot a (fx* i n) i n (chol-row a (fx* i n) rows (f64-vec-make (panel 0 n) 0.0) 0 i n nil))))
+           (if (fx= (f64-vec-len li) 0) (r/Err "linalg: matrix is not symmetric positive definite")
+             (chol-rows a (put rows i li) (fx+ i 1) n))))))
+
+  ;; Copies the lower triangle of every factored row over the zero-scaled operator, as linalg_decomp packs it.
+  (def- chol-pack ((rows (vec f64-vec)) (dst !f64-vec) (r i64) (n i64)) -> f64-vec
+    (if (fx>= r n) dst (chol-pack rows (lc/copy-f64-into (at rows r) 0 dst (fx* r n) 0 (fx+ r 1)) (fx+ r 1) n)))
+
+  ;; Validates and factors a row-major n-by-n operator exactly as (ld/chol (lc/make-matrix n n k)) does.
+  (def- factor ((k f64-vec) (n i64)) -> (r/Result f64-vec str)
+    (let ((tot (lc/checked-mul-max n n 16777216)))
+      (cond
+        ((fx< n 0) (r/Err "linalg: matrix dimensions must be non-negative"))
+        ((or (fx> n 16777216) (fx< tot 0)) (r/Err "linalg: matrix dimensions exceed maximum limit"))
+        ((not (fx= (f64-vec-len k) tot)) (r/Err "linalg: matrix data length does not match rows * cols"))
+        ((not (lc/f64-vec-all-finite-p k)) (r/Err "linalg: matrix contains non-finite values"))
+        ((fx= n 0) (r/Ok (f64-vec-make 0 0.0)))
+        ((not (symmetric? k n 0 0)) (r/Err "linalg: matrix is not symmetric positive definite"))
+        (t (match (chol-rows k (vec-make n (f64-vec-make 0 0.0)) 0 n)
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok rows) (r/Ok (chol-pack rows (f64-vec-scale k 0.0) 0 n))))))))
+
   ;; Factors a finite symmetric operator, failing closed on an elastic mechanism.
   (def (struct-cholesky a) ((k f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
     (match (struct-limit-check lim n 0)
       ((r/Err msg) (r/Err msg))
       ((r/Ok _)
         (let (((dim i64) (narrow n)))
-          (match (ld/chol (lc/make-matrix dim dim k))
+          (match (factor k dim)
             ((r/Err msg) (r/Err msg))
-            ((r/Ok factor)
-             (let ((l (lc/matrix-data factor)))
-               (if (and (lc/f64-vec-all-finite-p l) (healthy-pivots? k l 0 dim)) (r/Ok l)
-                 (r/Err "struct: singular or ill-conditioned operator")))))))))
+            ((r/Ok l)
+             (if (and (lc/f64-vec-all-finite-p l) (healthy-pivots? k l 0 dim)) (r/Ok l)
+               (r/Err "struct: singular or ill-conditioned operator"))))))))
 
   ;; Solves a bounded, pre-factored positive-definite system without refactorizing it.
   (def (struct-factor-solve a) ((l f64-vec) (f f64-vec) (lim a)) -> (r/Result f64-vec str)

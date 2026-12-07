@@ -626,9 +626,11 @@
 ;; Skipping records let `(r (record (:port Even)))` beside a parameter `even-p` waive `Even` on an odd port, and skipping
 ;; containers let `(v (vec Even))` waive it on every element.
 (def xa-ref-alias-part (rawt to rtab tn tpset ret)
-  (let ((uw (xa-ref-unwrap-opt rawt 0)))
+  (let ((uw (xa-ref-unwrap-opt rawt 0))
+        (rt (xa-ref-recal-tgt rawt (xa-ref-ratab rtab tn) tpset)))
     (cond
       ((> (cdr uw) 0) (xa-ref-alias-part (car uw) to rtab tn tpset nil))
+      ((and (not (null rt)) (null (xa-rec-type-p rawt))) (xa-ref-alias-parts-decl (xa-ref-rec-leaves (list rt) nil) to rtab tn nil 0))
       ((and (symbolp rawt) (not (null rawt)))
        (or (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset) (xa-ref-ctr-alias-part rawt to rtab tn tpset)))
       ((null (pairp rawt)) nil)
@@ -639,6 +641,37 @@
       ((and ret (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2) (xa-ref-ret-pred-form-p (nth 1 rawt) tn tpset))
        (xa-ref-alias-part (car rawt) to rtab tn tpset nil))
       (t nil))))
+
+;; Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
+;; declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
+;; records and container key and element types (bounded worklist).
+(def xa-ref-alias-parts-decl (ts to rtab tn acc n)
+  (if (or (null ts) (> n 512))
+    acc
+    (let* ((u (car (xa-ref-unwrap-opt (car ts) 0)))
+           (els (if (pairp u) (xa-ref-ctr-elems u tn) nil)))
+      (cond
+        ((not (null els)) (xa-ref-alias-parts-decl (xa-append-fast els (cdr ts)) to rtab tn acc (+ n 1)))
+        ((xa-rec-type-p u) (xa-ref-alias-parts-decl (xa-append-fast (xa-ref-rec-leaves (list u) nil) (cdr ts)) to rtab tn acc (+ n 1)))
+        (t
+         (let ((own (if (equal (xa-ref-spec-kind u tn nil) 2) (cons 'and (cdr (cdr u))) nil)))
+           (xa-ref-alias-parts-decl (cdr ts) to rtab tn (xa-ref-conj (xa-ref-conj acc own) (xa-ref-alias-part u to rtab tn nil nil))
+             (+ n 1))))))))
+
+;; Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
+;; when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
+(def xa-ref-recal-tgt (rawt ratab tpset)
+  (let ((h (cond
+             ((and (symbolp rawt) (not (null rawt))) rawt)
+             ((and (pairp rawt) (symbolp (car rawt)) (not (null (car rawt))) (null (xa-rec-type-p rawt))) (car rawt))
+             (t nil))))
+    (if (and (not (null h)) (not (null (xa-sb-has-p (xa-ref-low h) tpset))))
+      nil
+      (xa-rec-refine-target rawt ratab))))
+
+;; The record alias table the desugaring passes along in the refined-alias table or the type-name set.
+(def xa-ref-ratab (rtab tn)
+  (let ((a (xa-sb-get-val " ?recalias" rtab))) (if (null a) (xa-sb-get-val " ?recalias" tn) a)))
 
 ;; Alias-contributed predicate of a container alias name, every element and key check of its declared target, inline
 ;; element specs included: the declaration is expanded at the use site (`xa-ref-ctr-alias-pred`). nil for a type
@@ -1227,7 +1260,7 @@
 ;; alias of the same spelling.
 (def xa-ref-type-pred-base (rawt to rtab tnames tpset ctx)
   (cond
-    ((not (null (xa-rec-refine-target rawt (xa-sb-get-val " ?recalias" rtab))))
+    ((not (null (xa-ref-recal-tgt rawt (xa-sb-get-val " ?recalias" rtab) tpset)))
      (xa-rec-refine-pred rawt to rtab tnames tpset ctx (xa-sb-get-val " ?recalias" rtab)))
     ((and (symbolp rawt) (not (null rawt)))
      (let ((p (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset)))

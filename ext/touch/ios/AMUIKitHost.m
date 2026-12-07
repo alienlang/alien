@@ -200,6 +200,10 @@ static UIFontWeight weight(int32_t w) {
  * memory pressure, so zero unbounded growth on long sessions. */
 @property(nonatomic, strong)
     NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
+@property(nonatomic, strong) NSCache<NSString *, NSNumber *> *measureSizeCache;
+@property(nonatomic, strong) NSMutableArray<UIView *> *boxPool;
+@property(nonatomic, strong) NSMutableArray<UILabel *> *labelPool;
+@property(nonatomic, strong) NSMutableArray<UIImageView *> *imagePool;
 - (int)sendViewportRequestReset:(BOOL)reset;
 - (void)retryPendingScrollForNode:(AMUIKitNode *)node;
 - (void)dismissPresentation:(AMUIKitDismissControl *)sender;
@@ -393,25 +397,68 @@ static int ui_reset(void *c) {
   [v.nodes removeAllObjects];
   [v.modalViews removeAllObjects];
   [v.modalScreenIds removeAllObjects];
+  [v.boxPool removeAllObjects];
+  [v.labelPool removeAllObjects];
+  [v.imagePool removeAllObjects];
   v.rootNodeView = nil;
   v.suppressAnimations = NO;
   v.suppressCallbacks = wasSuppressed;
   return AM_OK;
+}
+static void resetPooledView(UIView *v) {
+  for (UIGestureRecognizer *g in [v.gestureRecognizers copy]) {
+    [v removeGestureRecognizer:g];
+  }
+  v.transform = CGAffineTransformIdentity;
+  v.alpha = 1.0;
+  v.hidden = NO;
+  v.userInteractionEnabled = YES;
+  v.backgroundColor = UIColor.clearColor;
+  v.opaque = NO;
+  v.clipsToBounds = NO;
+  v.layer.backgroundColor = NULL;
+  v.layer.contents = nil;
+  v.layer.cornerRadius = 0.0;
+  v.layer.borderWidth = 0.0;
+  v.layer.borderColor = NULL;
+  v.layer.shadowOpacity = 0.0;
+  v.layer.shadowRadius = 0.0;
+  v.layer.shadowOffset = CGSizeZero;
+  v.layer.zPosition = 0.0;
+  v.isAccessibilityElement = NO;
+  v.accessibilityLabel = nil;
+  v.accessibilityHint = nil;
+  v.accessibilityValue = nil;
+  v.accessibilityIdentifier = nil;
+  v.accessibilityTraits = UIAccessibilityTraitNone;
+  v.frame = CGRectZero;
+  [v setNeedsDisplay];
 }
 static int ui_create(void *c, uint32_t id, AmViewKind k) {
   AMUIKitViewController *vc = VC(c);
   if (N(vc, id))
     return AM_ERR_INVALID;
   UIView *v = nil;
+  BOOL needsFont = NO;
   switch (k) {
   case AM_VIEW_TEXT: {
-    UILabel *x = [UILabel new];
+    UILabel *x = vc.labelPool.lastObject;
+    if (x) {
+      [vc.labelPool removeLastObject];
+    } else {
+      x = [UILabel new];
+    }
     x.numberOfLines = 0;
+    x.text = nil;
+    x.textColor = UIColor.labelColor;
+    x.textAlignment = NSTextAlignmentNatural;
     v = x;
+    needsFont = YES;
     break;
   }
   case AM_VIEW_BUTTON:
     v = [UIButton buttonWithType:UIButtonTypeSystem];
+    needsFont = YES;
     break;
   case AM_VIEW_TEXT_FIELD: {
     UITextField *x = [UITextField new];
@@ -424,6 +471,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
                   action:@selector(textSubmitted:)
         forControlEvents:UIControlEventEditingDidEndOnExit];
     v = x;
+    needsFont = YES;
     break;
   }
   case AM_VIEW_TOGGLE: {
@@ -434,9 +482,19 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     v = x;
     break;
   }
-  case AM_VIEW_IMAGE:
-    v = [UIImageView new];
+  case AM_VIEW_IMAGE: {
+    UIImageView *x = vc.imagePool.lastObject;
+    if (x) {
+      [vc.imagePool removeLastObject];
+    } else {
+      x = [UIImageView new];
+    }
+    x.image = nil;
+    x.tintColor = nil;
+    x.contentMode = UIViewContentModeScaleAspectFit;
+    v = x;
     break;
+  }
   case AM_VIEW_SCROLL_VIEW:
   case AM_VIEW_LAZY_LIST: {
     UIScrollView *x = [UIScrollView new];
@@ -445,9 +503,16 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     v = x;
     break;
   }
-  default:
-    v = [UIView new];
+  default: {
+    UIView *x = vc.boxPool.lastObject;
+    if (x) {
+      [vc.boxPool removeLastObject];
+    } else {
+      x = [UIView new];
+    }
+    v = x;
     break;
+  }
   }
   AMUIKitNode *n = [AMUIKitNode new];
   n.nodeId = id;
@@ -463,7 +528,9 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   NSNumber *key = @(id);
   vc.nodes[key] = n;
   objc_setAssociatedObject(v, &nodeIdKey, key, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  applyFont(n);
+  if (needsFont) {
+    applyFont(n);
+  }
   return AM_OK;
 }
 static int ui_destroy(void *c, uint32_t id) {
@@ -474,7 +541,26 @@ static int ui_destroy(void *c, uint32_t id) {
   if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
   if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
   if (n.refreshControl) { [n.refreshControl endRefreshing]; n.refreshControl = nil; }
+  if (n.blurView) { [n.blurView removeFromSuperview]; n.blurView = nil; }
   [n.view removeFromSuperview];
+  objc_setAssociatedObject(n.view, &nodeIdKey, nil, OBJC_ASSOCIATION_ASSIGN);
+  if (n.view.subviews.count == 0 && n.chromeRole.length == 0) {
+    if (n.kind == AM_VIEW_TEXT && [n.view isKindOfClass:UILabel.class] && v.labelPool.count < 64) {
+      resetPooledView(n.view);
+      ((UILabel *)n.view).attributedText = nil;
+      ((UILabel *)n.view).text = nil;
+      [v.labelPool addObject:(UILabel *)n.view];
+    } else if (n.kind == AM_VIEW_IMAGE && [n.view isKindOfClass:UIImageView.class] && v.imagePool.count < 64) {
+      resetPooledView(n.view);
+      ((UIImageView *)n.view).image = nil;
+      [v.imagePool addObject:(UIImageView *)n.view];
+    } else if ((n.kind == AM_VIEW_BOX || n.kind == AM_VIEW_VSTACK || n.kind == AM_VIEW_HSTACK ||
+                n.kind == AM_VIEW_ZSTACK || n.kind == AM_VIEW_SPACER) &&
+               [n.view isMemberOfClass:UIView.class] && v.boxPool.count < 64) {
+      resetPooledView(n.view);
+      [v.boxPool addObject:n.view];
+    }
+  }
   [v.nodes removeObjectForKey:@(id)];
   return AM_OK;
 }
@@ -1826,6 +1912,17 @@ static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
                       int32_t *ow, int32_t *oh) {
   AMUIKitViewController *vc = VC(c);
   NSString *x = S(s, z);
+  NSString *skey = nil;
+  if (z <= 160U) {
+    skey = [NSString stringWithFormat:@"%u:%u:%d:%d:%u:%@", fid, fw, fs, mw, ml, x];
+    NSNumber *cached = [vc.measureSizeCache objectForKey:skey];
+    if (cached) {
+      uint64_t packed = cached.unsignedLongLongValue;
+      *ow = (int32_t)(uint32_t)(packed >> 32);
+      *oh = (int32_t)(uint32_t)(packed & 0xFFFFFFFFULL);
+      return AM_OK;
+    }
+  }
   NSDictionary<NSAttributedStringKey, id> *attrs =
       measureAttrsFor(vc, fid, fw, fs);
   UIFont *font = attrs[NSFontAttributeName];
@@ -1838,8 +1935,14 @@ static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
   CGFloat lh = font.lineHeight;
   if (ml && r.size.height > lh * ml)
     r.size.height = lh * ml;
-  *ow = MIN(mw, q4(ceil(r.size.width)));
-  *oh = q4(ceil(r.size.height));
+  int32_t rw = MIN(mw, q4(ceil(r.size.width)));
+  int32_t rh = q4(ceil(r.size.height));
+  *ow = rw;
+  *oh = rh;
+  if (skey) {
+    uint64_t packed = ((uint64_t)(uint32_t)rw << 32) | (uint32_t)rh;
+    [vc.measureSizeCache setObject:@(packed) forKey:skey];
+  }
   return AM_OK;
 }
 
@@ -1893,6 +1996,12 @@ AMUIKitOps am_uikit_host_ops(void) {
      * automatically under memory pressure. */
     _measureAttrCache.countLimit = 128;
     _measureAttrCache.name = @"com.alien.touch.ui_measure.attrs";
+    _measureSizeCache = [NSCache new];
+    _measureSizeCache.countLimit = 256;
+    _measureSizeCache.name = @"com.alien.touch.ui_measure.sizes";
+    _boxPool = [NSMutableArray arrayWithCapacity:64];
+    _labelPool = [NSMutableArray arrayWithCapacity:64];
+    _imagePool = [NSMutableArray arrayWithCapacity:64];
     AMUIKitOps o = am_uikit_host_ops();
     const AmSlabConfig *effective = (cfg != NULL) ? cfg : &AM_SLAB_MAX;
     _alienHost = am_ios_host_create_with_config_profile(profile, mask, &o,
@@ -2207,6 +2316,7 @@ AMUIKitOps am_uikit_host_ops(void) {
    * before applyFont avoids every subsequent ui_measure call feeding a
    * stale bag into NSStringDrawing. */
   [_measureAttrCache removeAllObjects];
+  [_measureSizeCache removeAllObjects];
   /* A Dynamic Type event implies the user has moved past any earlier
    * style transition, so clear any stuck themeSwitching latch as a
    * defense in depth against the main-queue async never firing (for

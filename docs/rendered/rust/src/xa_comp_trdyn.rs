@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 132 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1593,7 +1593,9 @@ pub fn xa_trdyn_eval_null(spec: Val, rhs: Val, env: Val, kstk: Val, state: Val, 
 /// Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
 /// are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
 /// single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
-/// definition replacing the constructor's name never matches.
+/// definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
+/// of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
+/// (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
 pub fn xa_trdyn_null_ok_p(rhs: Val, ct: Val, dt: Val, env: Val, state: Val) -> Val {
     let tname = if (pairp(dt) && (head(dt) == "g") && pairp(tail(dt)) && stringp(nth(1, dt))) {
         nth(1, dt)
@@ -1607,10 +1609,13 @@ pub fn xa_trdyn_null_ok_p(rhs: Val, ct: Val, dt: Val, env: Val, state: Val) -> V
                     if tail(rhs).is_none() {
                         if (xa_avl_get(head(rhs).to_string(), head(env))).is_none() {
                             if ((ct == concat("struct:", tname)) || (pairp(ct) && (head(ct) == "g") && (nth(1, ct) == tname))) {
-                                if (!state[1].is_none()) {
-                                    xa_trdyn_null_ctor_p(state[1].get(head(rhs).to_string()), tname, state[3])
-                                } else {
-                                    None
+                                {
+                                    let frec = (if state[1].is_none() { None } else { state[1].get(head(rhs).to_string()) });
+                                    if (frec.is_none() || (pairp(frec) && (xa_list_len(frec) == 4) && (nth(3, frec)).is_none())) {
+                                        xa_trdyn_null_xctor_p(head(rhs).to_string(), tname, state[3])
+                                    } else {
+                                        xa_trdyn_null_ctor_p(frec, tname, state[3])
+                                    }
                                 }
                             } else {
                                 None
@@ -1633,6 +1638,15 @@ pub fn xa_trdyn_null_ok_p(rhs: Val, ct: Val, dt: Val, env: Val, state: Val) -> V
     } else {
         None
     }
+}
+
+/// Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
+pub fn xa_trdyn_null_xctor_p(nm: Val, tname: Val, st0: Val) -> Val {
+    let k = xa_sb_get_val(concat(" ?xnull:", string_downcase(nm)), st0);
+    (
+        numberp(k) &&
+        (xa_sb_get_val(concat("datatag:", k.to_string()), st0) == concat("struct:", tname))
+    )
 }
 
 /// Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.

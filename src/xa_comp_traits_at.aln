@@ -704,11 +704,14 @@
 (def xa-trat-iface-meta-names (as acc)
   (if (null (pairp as)) acc (xa-trat-iface-meta-names (cdr as) (xa-avl-put (string-downcase (car (car as))) t acc))))
 
-;; Tests whether a type mentions a projection over a name of `atset`.
+;; Tests whether a type mentions a projection over a name of `atset`. The left side of a dyn binding
+;; `(= (Elem) T)` names an associated type, not a projection, so only its right side is scanned.
 (def xa-trat-iface-proj-p (stk atset)
   (cond
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-trat-iface-proj-p (cdr stk) atset))
+    ((and (symbolp (car (car stk))) (equal (str (car (car stk))) "=") (pairp (cdr (car stk))) (pairp (cdr (cdr (car stk)))))
+     (xa-trat-iface-proj-p (cons (cdr (cdr (car stk))) (cdr stk)) atset))
     ((and (symbolp (car (car stk))) (not (null (car (car stk)))) (xa-sb-has-p (string-downcase (str (car (car stk)))) atset)) t)
     (t (xa-trat-iface-proj-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) atset))))
 
