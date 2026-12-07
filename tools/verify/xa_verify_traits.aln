@@ -2538,6 +2538,11 @@
 
 ;; Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 (def xan-prepare-forms (raw-forms0)
+  (xan-let-ok ((rf (xan-t21-refine-desugar raw-forms0)))
+    (xan-prepare-forms-1 rf)))
+
+;; Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`).
+(def xan-prepare-forms-1 (raw-forms0)
   (let ((struct-forms (xan-norm-struct-forms raw-forms0 nil)))
     (xan-let-ok ((t18f (xan-t18a-desugar struct-forms))
                  (nforms (if (xan-mnorm-needed-p t18f nil)
@@ -2545,7 +2550,10 @@
                           (cons t t18f)))
                (flat (xan-flatten-modules nforms))
                (threaded (xan-expand-thread-forms flat))
-               (t18bf (xan-t18b-desugar threaded))
+               (t21f (if (xat21-has-dyn-p (list threaded))
+                       (xan-t21-dyn-desugar threaded nforms (xan-t18b-compute-reach threaded))
+                       (cons t threaded)))
+               (t18bf (xan-t18b-desugar t21f))
                (t15f (xan-t15-desugar t18bf))
                (forms (xan-t9c-desugar t15f))
                (tav (xan-collect-type-arities forms (map) (map) nil (map)))

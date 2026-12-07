@@ -2850,6 +2850,8 @@ func xalModRwTypeEval(texpr any, tpset any, env any, kstk any) any {
 				return xalModRwTypeCont(xalModRwSym(texpr, tpset, true, env), tpset, env, kstk)
 			}
 		}
+	} else if alTruthy(xalT21DynTypeP(texpr)) {
+		return xalModRwTypeCont(xalT21RwDynType(texpr, tpset, env), tpset, env, kstk)
 	} else if (pairp(texpr) && alTruthy(xalProperListP(texpr))) {
 		return xalModRwTypeList(texpr, tpset, env, kstk)
 	} else {
@@ -3255,7 +3257,7 @@ func xalModRwExprEval(expr any, lex any, env any, kstk any) any {
 				}
 			} else if (alEqual(hn, "pack-dyn") && (xalProperListLen(args) == 2)) {
 				return xalLetOk(
-					(sp(xalModRwType(alHead(args), nil, env)))(),
+					(sp(xalT21RwDynSpec(alHead(args), nil, env)))(),
 					xalModRwExprList(alTail(args), lex, env, alCons([]any{1, []any{hd, sp}}, kstk)),
 				)
 			} else if (alEqual(hn, "if") ||

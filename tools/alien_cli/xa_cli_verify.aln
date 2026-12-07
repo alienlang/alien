@@ -2173,7 +2173,7 @@
 (def xac-verify-native-conflict-err ((opts xac-Opts)) -> any
   (cond
     ((get opts "no-typecheck")
-     "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)")
+     "--verify-native cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program")
     ((get opts "opt-laws")
      "--verify-native requires built-in optimizer laws")
     ((not (null (get opts "manifest")))
@@ -2226,7 +2226,7 @@
     (let ((file-p (get opts "file")))
     (cond
       ((get opts "no-typecheck")
-       (xac-err-opts opts "verify" "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)" 1 t0))
+       (xac-err-opts opts "verify" "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program" 1 t0))
       ((not (null (get opts "manifest")))
        (xac-err-opts opts "verify" "--verify does not support --aln-manifest (use --file <path>)" 1 t0))
       ((null file-p)

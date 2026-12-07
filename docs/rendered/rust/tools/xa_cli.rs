@@ -1051,7 +1051,7 @@ pub fn xac_no_typecheck_conflict_err(opts: XacOpts) -> Val {
     } else if al_truthy(&(opts.get("verify"))) {
         cons(
             "verify",
-            "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)"
+            "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program"
         )
     } else if al_truthy(&(opts.get("lean"))) {
         cons(

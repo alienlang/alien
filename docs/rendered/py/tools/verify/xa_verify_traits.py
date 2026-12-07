@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3504,13 +3504,24 @@ def xan_t9c_rmap_sops(keys, sops, rmap):
 
 # Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 def xan_prepare_forms(raw_forms0):
+    return xan_let_ok(rf(xan_t21_refine_desugar(raw_forms0))(), xan_prepare_forms_1(rf))
+
+# Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`).
+def xan_prepare_forms_1(raw_forms0):
     struct_forms = xan_norm_struct_forms(raw_forms0, None)
     return xan_let_ok(
         t18f(xan_t18a_desugar(struct_forms))(
             nforms((xan_mnorm_eval(t18f, None) if al_truthy(xan_mnorm_needed_p(t18f, None)) else cons(True, t18f))),
             flat(xan_flatten_modules(nforms)),
             threaded(xan_expand_thread_forms(flat)),
-            t18bf(xan_t18b_desugar(threaded)),
+            t21f(
+                (
+                    xan_t21_dyn_desugar(threaded, nforms, xan_t18b_compute_reach(threaded))
+                    if al_truthy(xat21_has_dyn_p([threaded]))
+                    else cons(True, threaded)
+                )
+            ),
+            t18bf(xan_t18b_desugar(t21f)),
             t15f(xan_t15_desugar(t18bf)),
             forms(xan_t9c_desugar(t15f)),
             tav(xan_collect_type_arities(forms, {}, {}, None, {})),

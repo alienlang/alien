@@ -71,21 +71,22 @@
                  "   (def store-get ((x (Cached s)) (k str)) -> i64 !e (store-get (Cached-inner x) k)))"
                  " (def bad ((c (Cached Disk))) -> i64 (store-get c \"k\"))")
             "Impure trait instance: store for (cached disk) binds !e to !fs; only pure instances are verified")
-      ;; Exact Section 10.1 diagnostic: reachable dyn / pack-dyn in pure def, nested type, alias, plain trait, and law.
+      ;; Wave-T21 closed-world dyn (docs/WAVE-T21-DESIGN.md Section 5.2): a reached dyn with no pack site is D3, an
+      ;; impure packed instance is D4, an undetermined pack operand is D1 (pure def, nested type, alias, plain trait, law).
       (cons (cat src " (def bad ((d (dyn Source))) -> i64 0)")
-            "Unmodelled dyn value: (dyn source) in defun bad")
+            "Unmodelled dyn value: (dyn source) has no pack site in the verified program (needed by defun bad)")
       (cons (cat src " (def bad ((xs (list (dyn (Source !fs))))) -> i64 0)")
-            "Unmodelled dyn value: (dyn source) in defun bad")
-      (cons (cat src " (def bad ((m Mem)) -> any (pack-dyn Source m))")
-            "Unmodelled dyn value: (dyn source) in defun bad")
-      (cons (cat src " (def bad ((m Mem)) -> any (pack-dyn (Source !fs) m))")
-            "Unmodelled dyn value: (dyn source) in defun bad")
+            "Unmodelled dyn value: (dyn source) has no pack site in the verified program (needed by defun bad)")
+      (cons (cat src " (def bad ((d Disk)) -> any (pack-dyn (Source !fs) d))")
+            "Unmodelled dyn value: (dyn source) packs disk, whose method read-key is impure")
+      (cons (cat src " (def bad (m) (pack-dyn (Source !fs) m))")
+            "Unmodelled dyn pack site: cannot determine the concrete type packed at (pack-dyn (source !fs) ...) in defun bad")
       (cons (cat src " (type DynSrc (dyn Source)) (def bad ((d DynSrc)) -> i64 0)")
-            "Unmodelled dyn value: (dyn source) in defun bad")
+            "Unmodelled dyn value: (dyn source) has no pack site in the verified program")
       (cons "(trait (Show s) (shw ((x s)) -> i64)) (struct Pt (x i64)) (impl (Show Pt) (def shw ((x Pt)) -> i64 (Pt-x x))) (def bad ((d (dyn Show))) -> i64 0)"
-            "Unmodelled dyn value: (dyn show) in defun bad")
+            "Unmodelled dyn value: (dyn show) has no pack site in the verified program (needed by defun bad)")
       (cons (cat src " (law bad-dyn (m) (pack-dyn Source m) m)")
-            "Unmodelled dyn value: (dyn source) in law bad-dyn")
+            "Unmodelled dyn pack site: cannot determine the concrete type packed at (pack-dyn source ...) in law bad-dyn")
       ;; Zero checked instances (Wave-T15 rule -> ok:false): only impure impl exists.
       (cons (cat "(trait (Store s !e) (store-get ((x s) (k str)) -> i64 !e))"
                  " (struct Disk (v i64))"
@@ -107,7 +108,7 @@
             "has zero checked instances")
       ;; Transitive reachability: pure caller calling an effectful helper that uses dyn or an impure instance.
       (cons (cat src " (def io-h ((d (dyn (Source !fs)))) -> i64 !fs 0) (def pure-bad ((d (dyn (Source !fs)))) -> i64 (io-h d))")
-            "Unmodelled dyn value: (dyn source) in defun ")
+            "Unmodelled dyn value: (dyn source) has no pack site in the verified program (needed by defun pure-bad)")
       (cons (cat st " (def io-h ((d Disk)) -> i64 !fs (store-get d \"k\")) (def pure-bad ((d Disk)) -> i64 (io-h d))")
             "Impure trait instance: store for disk binds !e to !fs; only pure instances are verified")
       ;; Hardcoded !io in trait method alongside !e: even when !e := !pure, the instance is still impure.
