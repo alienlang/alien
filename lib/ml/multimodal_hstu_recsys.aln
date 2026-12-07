@@ -681,18 +681,36 @@
     (gated i64) (proj i64) (scores i64) (top-val i64) (top-idx i64)
     (handles (list i64)))
 
-  ;; Chooses optimal Split-K factor for candidate-parallel HSTU attention (floor-fit <= 108 SMs, zero tail wave).
+  ;; Chooses split_k for optimal A100 SM wave packing (108 SMs).
   (def hstu-choose-split-k ((c i64) (s-hist i64) (n-heads i64) (dtype str)) -> i64
-    (let* ((tile-c (if (equal dtype "bf16") (if (fx>= c 96) 128 64) 8))
-           (base-ctas (fx* (fx/ (fx+ c (fx- tile-c 1)) tile-c) n-heads))
-           (max-by-s (fx/ (fx+ s-hist 255) 256))
-           (want (if (fx>= base-ctas 108) 1 (fx/ 108 base-ctas)))
-           (sk1 (if (fx< want 1) 1 want))
-           (sk2 (if (fx> sk1 max-by-s) max-by-s sk1)))
-      (cond
-        ((fx< sk2 1) 1)
-        ((fx> sk2 16) 16)
-        (t sk2))))
+    (if (or (fx<= c 0) (fx<= s-hist 0) (fx<= n-heads 0)) 1
+      (let* ((tile-c (if (equal dtype "bf16") (if (fx>= c 96) 128 64) 8))
+             (base-ctas (fx* (fx/ (fx+ c (fx- tile-c 1)) tile-c) n-heads))
+             (max-by-s (fx/ (fx+ s-hist 63) 64))
+             (max-sk (if (fx> max-by-s 16) 16 max-by-s)))
+        (cond
+          ((fx<= base-ctas 0) 1)
+          ((fx<= max-sk 1) 1)
+          ((fx>= base-ctas 108) 1)
+          ((fx<= base-ctas 54)
+           (let ((fit (fx/ 108 base-ctas)))
+             (if (fx> fit max-sk) max-sk fit)))
+          (t (best-wave-sk base-ctas 1 max-sk 1 0))))))
+
+  ;; Finds best wave-packing split_k on 108 A100 SMs.
+  ;; Picks smallest sk where total CTAs nearly fill integer waves.
+  (def- best-wave-sk ((base i64) (sk i64) (max-sk i64)
+                      (best-sk i64) (best-score i64)) -> i64
+    (if (fx> sk max-sk)
+      (if (fx< best-sk 1) 1 best-sk)
+      (let* ((total (fx* base sk))
+             (waves (fx/ (fx+ total 107) 108))
+             (denom (fx* waves 108))
+             ;; score = total * 10000 / (waves * 108) [integer %]
+             (score (if (fx<= denom 0) 0 (fx/ (fx* total 10000) denom))))
+        (if (fx> score best-score)
+          (best-wave-sk base (fx+ sk 1) max-sk sk score)
+          (best-wave-sk base (fx+ sk 1) max-sk best-sk best-score)))))
 
   ;; Builds one synthetic HSTU layer on GPU.
   (def- hstu-layer-synth! ((sess rt/RtSession) (cfg HstuCfg)) -> (pair HstuLayer (list i64)) (!io !net !try)
