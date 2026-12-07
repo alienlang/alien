@@ -5109,7 +5109,10 @@
     (spice-edge repo-dir alien tmp-dir)
     (run-modes repo-dir alien "exp.spice fixed-grid and scaled MNA regressions" "tests/exp_spice_review_test.aln"
       (list "--strict-types" "--caps" "none") "SPICE_REVIEW_OK" (all-modes))
-    (run-pure-a64-marker repo-dir alien tmp-dir "exp_spice_review" "tests/exp_spice_review_test.aln" "SPICE_REVIEW_OK")))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_spice_review" "tests/exp_spice_review_test.aln" "SPICE_REVIEW_OK")
+    (run-modes repo-dir alien "exp.spice R100 vector-cap workspaces and start-point acceptance" "tests/exp_spice_r100_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "SPICE_R100_OK" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_spice_r100" "tests/exp_spice_r100_regress_test.aln" "SPICE_R100_OK")))
 
 ;; Hashes the complete numerical transcript only after its assertions have passed.
 (def- cheb-transcript ((repo-dir str) (args (list str)) (sha str) (timeout-bin str)) -> str (!io !exec)
