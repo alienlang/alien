@@ -60,10 +60,16 @@ xcb_flags_k(Fl) ->
         false -> nil
     end.
 
-%% Value of b when it is a known public scalar constant below 2^16, else nil.
+%% Value of b when it is a public scalar known to lie in [0, 2^16), else nil.
 xcb_small_k(B) ->
-    case (al_truthy(xct_known_p(B)) andalso (not al_truthy(xct_s(B))) andalso al_null(xct_rs(B))) of
-        true -> xct_ko(B);
+    case ((al_truthy(xct_known_p(B)) orelse al_truthy(xct_hz(B))) andalso
+        (not al_truthy(xct_s(B))) andalso
+        al_null(xct_rs(B))) of
+        true ->
+            case al_truthy(xct_known_p(B)) of
+                true -> xct_ko(B);
+                false -> 65535
+            end;
         false -> nil
     end.
 
@@ -715,31 +721,30 @@ xcb_step_shift_cl(C, St, Ins, Idx) ->
 xcb_step_cmp(C, St, Ins, Idx) ->
     Op = al_nth(0, Ins),
     Ri = ((Op =:= 10) orelse (Op =:= 13)),
+    CmpP = ((Op =:= 10) orelse (Op =:= 22)),
     A = xcb_reg(St, al_nth(1, Ins)),
     B = case al_truthy(Ri) of
         true -> xct_const(al_nth(2, Ins));
         false -> xcb_reg(St, al_nth(2, Ins))
     end,
-    Va = xcb_vn(St, al_nth(1, Ins)),
+    Va0 = xcb_vn(St, al_nth(1, Ins)),
     Vb = case al_truthy(Ri) of
         true -> nil;
         false -> xcb_vn(St, al_nth(2, Ins))
     end,
     Same = (((not al_truthy(Ri)) andalso (al_nth(1, Ins) =:= al_nth(2, Ins))) orelse
-        ((not (Va =:= nil orelse Va =:= [])) andalso (Va =:= Vb))),
+        ((not (Va0 =:= nil orelse Va0 =:= [])) andalso (Va0 =:= Vb))),
     S = case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
-    case ((Op =:= 10) orelse (Op =:= 22)) of
-        true ->
-            {values, C, xcb_set_flags_xk(
-    St,
-    S,
-    xcb_cmp_src(A, B, Same),
-    case (Va =:= nil orelse Va =:= []) of
-        true -> nil;
-        false -> al_cons(Va, xct_nn(B))
+    Va = case (al_truthy(CmpP) andalso (Va0 =:= nil orelse Va0 =:= [])) of
+        true -> xcb_fresh(Idx);
+        false -> Va0
     end,
-    xcb_small_k(B)
-), 0, nil};
+    St1 = case (al_truthy(CmpP) andalso (Va0 =:= nil orelse Va0 =:= [])) of
+        true -> xcb_set_vn(St, al_nth(1, Ins), A, Va);
+        false -> St
+    end,
+    case al_truthy(CmpP) of
+        true -> {values, C, xcb_set_flags_xk(St1, S, xcb_cmp_src(A, B, Same), al_cons(Va, xct_nn(B)), xcb_small_k(B)), 0, nil};
         false ->
             {values, C, xcb_set_flags(
     St,
@@ -974,7 +979,10 @@ xcb_step_unary(C, St, Ins, Idx) ->
     end,
     case al_truthy(NoOvf) of
         true -> ["no-ovf"];
-        false -> nil
+        false -> case (not al_truthy(xct_s(A_2))) of
+            true -> ["pub-o"];
+            false -> nil
+        end
     end
 ), 0, nil};
                             false -> case (Op =:= 69) of
@@ -1810,7 +1818,14 @@ xcb_step_jcc(C, St, Ins, Idx) ->
             end;
         false -> nil
     end,
-    C1 = case ((Dec < 0) andalso al_truthy(al_at(Fl, 0)) andalso (not al_truthy(Sel))) of
+    Cc = xcb_cc(al_nth(1, Ins)),
+    PubO = (al_pairp(al_at(Fl, 1)) andalso
+        (al_car(al_at(Fl, 1)) =:= "pub-o") andalso
+        ((Cc =:= "o") orelse (Cc =:= "no"))),
+    C1 = case ((Dec < 0) andalso
+        al_truthy(al_at(Fl, 0)) andalso
+        (not al_truthy(PubO)) andalso
+        (not al_truthy(Sel))) of
         true ->
             xct_viol(
                 C,
@@ -1818,7 +1833,7 @@ xcb_step_jcc(C, St, Ins, Idx) ->
             );
         false -> C
     end,
-    xcb_jcc_out(C, C1, xcb_edge_states(St, xcb_cc(al_nth(1, Ins)), Fl), Ins, Idx, Dec, Tgt, Local).
+    xcb_jcc_out(C, C1, xcb_edge_states(St, Cc, Fl), Ins, Idx, Dec, Tgt, Local).
 
 %% (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
 %% fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
