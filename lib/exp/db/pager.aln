@@ -18,6 +18,8 @@
 ;;; start from an interpolation guess and gallop. pager-bulk-load builds an empty tree bottom-up from sorted input.
 ;;; pager-put-batch merges each sorted run of keys that falls into one leaf; pager-update-batch walks a key-sorted
 ;;; batch leaf by leaf from a cached parent and overwrites in place. Every key is still WAL-logged as its own record.
+;;; pager-put and pager-get reuse the last leaf while a key fits its separator bounds, and a put that leaves it starts
+;;; from the cached leaf parent (dropped by any internal split); exp.db.pager_mmap layers an opt-in read-only mmap path.
 
 (module exp.db.pager
   (export
@@ -26,7 +28,7 @@
     pager-ix-rows pager-ix-reads pager-ix-writes pager-ix-evicts pager-ix-wal-bytes pager-ix-height pager-ix-npages
     pager-ix-flushes pager-scan-max pager-page-bytes PG-ERR-IO PG-ERR-CRC PG-ERR-FULL PG-ERR-WAL PG-ERR-CORRUPT
     PG-ERR-LOCKED pager-bulk-load PG-BULK-UNSORTED PG-BULK-LENGTH PG-BULK-NOT-EMPTY PG-BULK-RANGE pager-put-batch pager-update-batch
-    pager-ix-user)
+    pager-ix-user pager-ix-root pager-ix-dbfd pager-ix-mmap pager-ix-probe pager-resident)
 
   (import exp.db.pager_wb :as wb)
 
@@ -42,7 +44,7 @@
                            (mslot 25) (reads 26) (writes 27) (evicts 28) (walbytes 29) (scann 30) (dirlen 31)
                            (flushes 32) (oplsn 33) (fmb 34) (dirb 35) (pdb 36) (recov 37) (wbad 38)
                            (walthr 39) (r3 40) (mseq 41) (r4 42) (mfall 43) (rnext 44) (blo 45) (bhi 46) (bf 47) (bpid 48)
-                           (ppid 49) (plo 50) (phi 51) (clo 52) (chi 53)))))
+                           (ppid 49) (plo 50) (phi 51) (clo 52) (chi 53) (pfr 54)))))
       (if (null e) (error (cat "hx: unknown header field " (str name))) (car (cdr e)))))
 
   ;; Base word index of a fixed state region: root-to-leaf path, op pin list, directory path bytes, scan output,
@@ -89,8 +91,7 @@
     (let ((go (lambda (self k acc)
                 (if (= k n)
                   acc
-                  (let ((w (sym (cat "lw-w" (str k))))
-                        (a (sym (cat "lw-a" (str k)))))
+                  (let ((w (sym (cat "lw-w" (str k)))) (a (sym (cat "lw-a" (str k)))))
                     (list 'let*
                           (list (list w (list 'bytes-i64-at s (list 'fx+ so (* k 8))))
                                 (list (list a '!i64-vec)
@@ -169,6 +170,15 @@
   ;; State index of layered-module register i (0 <= i < 64): header words 64..127 are never read, written or
   ;; persisted by the pager, so a module built on it (exp.db.pager_schema) keeps its own per-handle registers there.
   (def pager-ix-user ((i i64)) -> i64 (fx+ 64 i))
+  ;; Root page id register (read-only for layered readers such as exp.db.pager_mmap).
+  (def pager-ix-root () -> i64 6)
+  ;; Register holding the pager.db file descriptor (read-only for layered modules).
+  (def pager-ix-dbfd () -> i64 2)
+  ;; State index of header word 56 + i (0 <= i < 8): never read, written or persisted by the pager, reserved for the
+  ;; opt-in read-only mapping registers of exp.db.pager_mmap.
+  (def pager-ix-mmap ((i i64)) -> i64 (fx+ 56 i))
+  ;; Result register of pager-resident.
+  (def pager-ix-probe () -> i64 16)
   ;; Capacity of the scan result buffer in (key, value) pairs.
   (def pager-scan-max () -> i64 1024)
   ;; Page size in bytes.
@@ -228,8 +238,7 @@
 
   ;; Look pid up in the directory, leaving its frame (or -1) in r2.
   (def- dir-find ((st !i64-vec) (pid i64)) -> !i64-vec
-    (let ((mask (rd st (hx mask)))
-          (b (rd st (hx dirb))))
+    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
       (dir-find-loop st b mask (dir-home pid mask) (fx+ pid 1))))
 
   ;; Insert pid -> frame f at the first empty slot from h (pid is known to be absent).
@@ -241,8 +250,7 @@
 
   ;; Map page pid to frame f in the directory.
   (def- dir-insert ((st !i64-vec) (pid i64) (f i64)) -> !i64-vec
-    (let ((mask (rd st (hx mask)))
-          (b (rd st (hx dirb))))
+    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
       (dir-insert-loop st b mask (dir-home pid mask) (fx+ pid 1) f)))
 
   ;; True when slot k's home h lies cyclically outside (i, j], so its entry may move back into the hole at i.
@@ -256,8 +264,7 @@
       (cond
         ((fx= v 0) (wr (wr st (fx+ b (fx* i 2)) 0) (fx+ b (fx+ (fx* i 2) 1)) 0))
         ((dir-movable-p (dir-home (fx- v 1) mask) i j)
-         (let ((ix (fx+ b (fx* i 2)))
-               (fv (rd st (fx+ jx 1))))
+         (let ((ix (fx+ b (fx* i 2))) (fv (rd st (fx+ jx 1))))
            (dir-shift-loop (wr (wr st ix v) (fx+ ix 1) fv) b mask j (fxand (fx+ j 1) mask))))
         (t (dir-shift-loop st b mask i (fxand (fx+ j 1) mask))))))
 
@@ -271,8 +278,7 @@
 
   ;; Remove page pid from the directory if present.
   (def- dir-delete ((st !i64-vec) (pid i64)) -> !i64-vec
-    (let ((mask (rd st (hx mask)))
-          (b (rd st (hx dirb))))
+    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
       (dir-delete-loop st b mask (dir-home pid mask) (fx+ pid 1))))
 
   ;; ---------------------------------------------------------------------------
@@ -281,6 +287,13 @@
 
   ;; First state word of frame f's page.
   (defmacro fb (st f) `(fx+ (rd ,st (hx pdb)) (fx* ,f 512)))
+
+  ;; Resident-page probe for layered readers: the state index of the first word of the frame holding page pid goes to
+  ;; pager-ix-probe, or -1 when pid is not resident (a directory lookup only: no fetch, pin or CLOCK update).
+  (def pager-resident ((st !i64-vec) (pid i64)) -> !i64-vec
+    (let* (((s1 !i64-vec) (dir-find st pid))
+           (f (rd s1 (hx r2))))
+      (wr s1 (hx r2) (if (fx< f 0) -1 (fb s1 f)))))
 
   ;; Copy state words b+k0 .. b+k0+n-1 into words k0.. of the scratch vector tmp as straight-line stores.
   (defmacro copy-out (tmp st b k0 n)
@@ -313,8 +326,7 @@
   (def- words-load-range ((st !i64-vec) (b i64) (s str) (so i64) (i i64) (e i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ i 16) e)
-       (let ((bi (fx+ b i))
-             (oi (fx+ so (fx* i 8))))
+       (let ((bi (fx+ b i)) (oi (fx+ so (fx* i 8))))
          (words-load-range (load-words st bi s oi 16) b s so (fx+ i 16) e)))
       ((fx< i e)
        (let* ((w (bytes-i64-at s (fx+ so (fx* i 8))))
@@ -326,8 +338,7 @@
   ;; the live slot words, which follow the header in a compact WAL image or sit at their slots in a full page. A
   ;; malformed layout, or a header or live word outside the fixnum range, is PG-ERR-CORRUPT.
   (def- page-load-live ((st !i64-vec) (b i64) (s str) (so i64) (compact bool)) -> !i64-vec
-    (let ((n (bytes-i64-at s (fx+ so 24)))
-          (w4 (bytes-i64-at s (fx+ so 32))))
+    (let ((n (bytes-i64-at s (fx+ so 24))) (w4 (bytes-i64-at s (fx+ so 32))))
       (if (not (wb/layout-ok-p n w4))
         (set-err st (PG-ERR-CORRUPT))
         (let* ((lo (fx+ 8 (fx* (fxand (fxshr w4 32) 65535) 2)))
@@ -447,8 +458,7 @@
   ;; where it starts so an eviction mid-operation flushes only the records of operations that already finished.
   (def- op-begin ((st !i64-vec)) -> !i64-vec (!fs)
     (let (((s1 !i64-vec) (if (fx> (fx+ (rd st (hx wblen)) 24576) (rx wbcap)) (wal-flush-all st) st)))
-      (let ((wl (rd s1 (hx wblen)))
-            (l (rd s1 (hx lsn))))
+      (let ((wl (rd s1 (hx wblen))) (l (rd s1 (hx lsn))))
         (wr (wr s1 (hx opstart) wl) (hx oplsn) l))))
 
   ;; Honor WAL-before-page for evicting a dirty page with LSN plsn: flush the finished operations' records first.
@@ -466,12 +476,9 @@
               (hx lsn) lsn)
           (hx r4) lsn)))
 
-  ;; Copy nw state words (nw even) from src to dst (disjoint ranges), 16 words per straight-line block.
+  ;; Copy nw state words from src to dst (disjoint ranges) with the ascending word loop.
   (def- copy-words ((st !i64-vec) (dst i64) (src i64) (nw i64)) -> !i64-vec
-    (cond
-      ((fx>= nw 16) (copy-words (move-words st dst src 16) (fx+ dst 16) (fx+ src 16) (fx- nw 16)))
-      ((fx> nw 0) (copy-words (move-words st dst src 2) (fx+ dst 2) (fx+ src 2) (fx- nw 2)))
-      (t st)))
+    (move-up st dst src 0 nw))
 
   ;; Append a compact page-image record for frame f (record header, LSN, pid, the 8 page header words, then the n live
   ;; entries: 11 + 2n words), stamping the page with the record's LSN first; LSN in r4.
@@ -558,8 +565,7 @@
 
   ;; Find a frame for a new resident page (a never-used frame, else a CLOCK victim), left in r2 (-1 sets PG-ERR-FULL).
   (def- frame-acquire ((st !i64-vec)) -> !i64-vec (!fs !try)
-    (let ((used (rd st (hx used)))
-          (cap (rd st (hx cap))))
+    (let ((used (rd st (hx used))) (cap (rd st (hx cap))))
       (if (fx< used cap)
         (wr (wr st (hx used) (fx+ used 1)) (hx r2) used)
         (let* ((hand (rd st (hx hand)))
@@ -578,8 +584,7 @@
       (let* ((pc (fx+ (rd st (fmx f 1)) 1))
              ((s1 !i64-vec) (wr (wr st (fmx f 1) pc) (fmx f 3) 1)))
         (if (fx= track 1)
-          (let ((n (rd s1 (hx pinlen))))
-            (wr (wr s1 (fx+ (rx pins) n) f) (hx pinlen) (fx+ n 1)))
+          (let ((n (rd s1 (hx pinlen)))) (wr (wr s1 (fx+ (rx pins) n) f) (hx pinlen) (fx+ n 1)))
           s1))))
 
   ;; Release one pin on frame f.
@@ -678,8 +683,7 @@
   (def- lb-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
     (if (fx< n 8)
       (lb-loop st eb 0 n key)
-      (let ((k0 (rd st eb))
-            (kl (rd st (fx+ eb (fx* (fx- n 1) 2)))))
+      (let ((k0 (rd st eb)) (kl (rd st (fx+ eb (fx* (fx- n 1) 2)))))
         (cond
           ((fx<= key k0) (wr st (hx r2) 0))
           ((fx> key kl) (wr st (hx r2) n))
@@ -700,56 +704,40 @@
     (wr (wr st (fx+ b (px n)) n) (fx+ b (px free))
         (fx+ (fx+ (fx+ 64 (fx* (fx+ start n) 16)) (fx* 4096 65536)) (fx* start 4294967296))))
 
-  ;; Copy n state words src.. to dst.. as one straight-line chain of load-store pairs, ascending (asc t: exact when
-  ;; dst <= src, like a forward memmove) or descending (asc nil: exact when dst >= src). Each word is stored right
-  ;; after it is loaded, so a 32-word block needs one live temporary instead of 32 spilled ones.
-  (defmacro move-dir (st dst src n asc)
-    (let ((go (lambda (self j acc)
-                (if (= j n)
-                  acc
-                  (let ((k (if asc j (- (- n 1) j)))
-                        (a (sym (cat "md-a" (str j)))))
-                    (list 'let*
-                          (list (list (list a '!i64-vec)
-                                      (list 'i64-vec-set acc (list 'fx+ dst k) (list 'i64-vec-ref acc (list 'fx+ src k)))))
-                          (self self (+ j 1) a)))))))
-      (go go 0 st)))
-
-  ;; Move nw words from src to dst (any overlap): 32-, 8- then 2-word straight-line blocks taken from the end that
-  ;; moves first, each copied in the direction that never overwrites a word before it is read.
+  ;; Move nw words from src to dst (any overlap): ascending when dst <= src (a forward memmove), else descending, so
+  ;; no word is overwritten before it is read. Plain counted loops, which -O2 turns into unrolled leaf loops.
   (def- move-block ((st !i64-vec) (dst i64) (src i64) (nw i64)) -> !i64-vec
-    (cond
-      ((fx<= nw 0) st)
-      ((fx> dst src) (move-block-up st dst src nw))
-      ((fx>= nw 32) (move-block (move-dir st dst src 32 t) (fx+ dst 32) (fx+ src 32) (fx- nw 32)))
-      ((fx>= nw 8) (move-block (move-dir st dst src 8 t) (fx+ dst 8) (fx+ src 8) (fx- nw 8)))
-      (t (move-block (move-dir st dst src 2 t) (fx+ dst 2) (fx+ src 2) (fx- nw 2)))))
+    (if (fx> dst src) (move-down st (fx+ dst (fx- nw 1)) (fx+ src (fx- nw 1)) 0 nw) (move-up st dst src 0 nw)))
 
-  ;; move-block toward higher indices (dst > src): blocks are copied from the top end down.
-  (def- move-block-up ((st !i64-vec) (dst i64) (src i64) (nw i64)) -> !i64-vec
-    (cond
-      ((fx<= nw 0) st)
-      ((fx>= nw 32)
-       (let ((s32 (fx+ src (fx- nw 32)))
-             (d32 (fx+ dst (fx- nw 32))))
-         (move-block-up (move-dir st d32 s32 32 nil) dst src (fx- nw 32))))
-      ((fx>= nw 8)
-       (let ((s8 (fx+ src (fx- nw 8)))
-             (d8 (fx+ dst (fx- nw 8))))
-         (move-block-up (move-dir st d8 s8 8 nil) dst src (fx- nw 8))))
-      (t
-       (let ((s2 (fx+ src (fx- nw 2)))
-             (d2 (fx+ dst (fx- nw 2))))
-         (move-block-up (move-dir st d2 s2 2 nil) dst src (fx- nw 2))))))
+  ;; Ascending copy of words k .. nw-1 from src.. to dst.. (exact when dst <= src or the ranges are disjoint).
+  (def- move-up ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
+    (if (fx>= k nw) st (move-up (wr st (fx+ dst k) (rd st (fx+ src k))) dst src (fx+ k 1) nw)))
+
+  ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (exact when the destination lies above the source).
+  (def- move-down ((st !i64-vec) (dtop i64) (stop i64) (j i64) (nw i64)) -> !i64-vec
+    (if (fx>= j nw) st (move-down (wr st (fx- dtop j) (rd st (fx- stop j))) dtop stop (fx+ j 1) nw)))
 
   ;; Insert (key, v) at entry pos of the page at b (which has room), moving the shorter side; when that side has no
-  ;; free slot the page is re-centered first (30% fewer word moves on random loads than shifting the longer side).
+  ;; free slot the page is re-centered around the new entry (30% fewer word moves on random loads than shifting the
+  ;; longer side).
   (def- entry-insert ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
     (let* ((n0 (rd st (fx+ b (px n))))
            (start0 (pstart st b)) (half (fx< pos (fxshr n0 1)))
            (packed (if half (fx= start0 0) (fx>= (fx+ start0 n0) (MAXE))))
-           ((s0 !i64-vec) (if (and packed (fx< n0 (fx- (MAXE) 1))) (page-center st b) st)))
-      (entry-insert-at s0 b pos key v)))
+           (relay (and packed (fx< n0 (fx- (MAXE) 1)))))
+      (if relay (entry-relay st b pos key v) (entry-insert-at st b pos key v))))
+
+  ;; Re-center the n entries of the page at b around a new entry pos holding (key, v) in one pass: the part that moves
+  ;; away from the other goes first, so each entry moves once (instead of a re-center and then a shift).
+  (def- entry-relay ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (s0 (pstart st b)) (ns (fxshr (fx- (MAXE) (fx+ n 1)) 1)) (e0 (fx+ b (fx+ 8 (fx* s0 2))))
+           (e1 (fx+ b (fx+ 8 (fx* ns 2)))) (lw (fx* pos 2)) (rw (fx* (fx- n pos) 2))
+           ((s1 !i64-vec) (if (fx> ns s0)
+                            (move-block (move-block st (fx+ e1 (fx+ lw 2)) (fx+ e0 lw) rw) e1 e0 lw)
+                            (move-block (move-block st e1 e0 lw) (fx+ e1 (fx+ lw 2)) (fx+ e0 lw) rw)))
+           (e (fx+ e1 lw)))
+      (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) ns)))
 
   ;; Shift one side of the page at b (which has room) to open entry pos and store (key, v) there.
   (def- entry-insert-at ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
@@ -776,8 +764,7 @@
 
   ;; Re-lay the page at b with its n entries starting at slot ns (0 <= ns <= 252 - n).
   (def- page-move ((st !i64-vec) (b i64) (ns i64)) -> !i64-vec
-    (let ((n (rd st (fx+ b (px n))))
-          (start (pstart st b)))
+    (let ((n (rd st (fx+ b (px n)))) (start (pstart st b)))
       (if (fx= ns start)
         st
         (set-count (move-block st (fx+ b (fx+ 8 (fx* ns 2))) (fx+ b (fx+ 8 (fx* start 2))) (fx* n 2)) b n ns))))
@@ -822,8 +809,7 @@
   ;; Drop cnt entries from the high end (side 1) or the low end (side 0) of the page at b; a count outside [1, n] or a
   ;; side other than 0 or 1 is PG-ERR-WAL.
   (def- ltrim-raw ((st !i64-vec) (b i64) (cnt i64) (side i64)) -> !i64-vec
-    (let ((n (rd st (fx+ b (px n))))
-          (start (pstart st b)))
+    (let ((n (rd st (fx+ b (px n)))) (start (pstart st b)))
       (cond
         ((or (fx< cnt 1) (fx> cnt n) (not (or (fx= side 0) (fx= side 1)))) (set-err st (PG-ERR-WAL)))
         ((fx= side 1) (set-count st b (fx- n cnt) start))
@@ -882,7 +868,7 @@
   ;; Split the full internal page in frame f at its middle separator (which moves up), insert (key, child) into the
   ;; proper half, log both halves as images and continue one level up with the promoted separator.
   (def- int-split ((st !i64-vec) (lvl i64) (f i64) (key i64) (child i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (new-page st 1)))
+    (let* (((s1 !i64-vec) (new-page (wr st (hx pfr) 0) 1)))
       (if (not (fx= (rd s1 (hx err)) 0))
         s1
         (let* ((g (rd s1 (hx r2)))
@@ -934,8 +920,7 @@
   ;; Insert the new key (key, v) at entry pos of the pinned leaf in frame g (which has room) and log it; r1 = 1 and
   ;; the row count grows.
   (def- sib-insert ((st !i64-vec) (g i64) (pos i64) (key i64) (v i64)) -> !i64-vec
-    (let ((rows (fx+ (rd st (hx rows)) 1))
-          (b (fb st g)))
+    (let ((rows (fx+ (rd st (hx rows)) 1)) (b (fb st g)))
       (wr (wr (log-change (entry-insert st b pos key v) g (wx ins) 5 key v) (hx r1) 1) (hx rows) rows)))
 
   ;; Split the full leaf in frame f for the new key at pos (logging a meta record when the tree grew); r1 = 1.
@@ -1107,9 +1092,13 @@
   ;; The put descent is pin-free: an update or an insert into a leaf with room allocates nothing, so nothing can
   ;; evict the leaf before the edit is logged (that leaf becomes the cached one). Only a full leaf (a split or sibling
   ;; redistribution, which allocate or fetch) re-descends with every path page pinned.
+  ;; A key inside the bounds of the cached leaf parent (recorded by the last mode-1 descent) starts there instead.
   (def- put-descend ((st !i64-vec) (key i64) (v i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((root (rd st (hx root)))
-           ((s1 !i64-vec) (descend-get st root key 0 (PG-FIXMIN) (PG-FIXMAX) 1)) (f (rd s1 (hx r2)))
+           (pf (fx- (rd st (hx pfr)) 1))
+           (ph (and (fx>= pf 0) (fx= (rd st (fmx pf 0)) (rd st (hx ppid))) (fx<= (rd st (hx plo)) key) (fx< key (rd st (hx phi)))))
+           ((s1 !i64-vec) (if ph (upd-child st pf key) (descend-get st root key 0 (PG-FIXMIN) (PG-FIXMAX) 1)))
+           (f (rd s1 (hx r2)))
            (lo (rd s1 (hx blo)))
            (hi (rd s1 (hx bhi))))
       (cond
@@ -1222,8 +1211,7 @@
       (cond
         ((fx< g 0) s2)
         ((fx= (ptype s2 (fb s2 g)) 2)
-         (let ((lo (rd s2 (hx clo)))
-               (hi (rd s2 (hx chi))))
+         (let ((lo (rd s2 (hx clo))) (hi (rd s2 (hx chi))))
            (wr (wr (wr (wr (wr s2 (hx bf) (fx+ g 1)) (hx bpid) c) (hx blo) lo) (hx bhi) hi) (hx r3) pf)))
         (t (wr (set-err s2 (PG-ERR-CORRUPT)) (hx r2) -1)))))
 
@@ -1417,8 +1405,8 @@
       (wr (wr (wr s1 (hx r2) c) (hx clo) clo) (hx chi) chi)))
 
   ;; Read-only, pin-free descent from page pid recording (pid, frame) hints and narrowing (lo, hi) to each child's
-  ;; separator bounds: it ends in leaf-get (mode 0), leaves the leaf frame in r2 and its bounds in blo / bhi (mode 1,
-  ;; the put descent) or only the leaf frame in r2 (mode 2: deletes and scans).
+  ;; separator bounds: it ends in leaf-get (mode 0, caching the leaf as the put / get hint), leaves the leaf frame in
+  ;; r2 and its bounds in blo / bhi (mode 1, the put descent) or only the leaf frame in r2 (mode 2: deletes, scans).
   (def- descend-get ((st !i64-vec) (pid i64) (key i64) (depth i64) (lo i64) (hi i64) (mode i64)) -> !i64-vec
     (!fs !fs-ro !try)
     (let* (((s0 !i64-vec) (fetch-at st pid -1 depth))
@@ -1434,23 +1422,28 @@
            (cond
              ((fx= ty 2)
               (cond
-                ((fx= mode 0) (leaf-get s1 b key lo hi))
+                ((fx= mode 0) (leaf-get (wr (wr (wr (wr s1 (hx bf) (fx+ f 1)) (hx bpid) pid) (hx blo) lo) (hx bhi) hi) b key lo hi))
                 ((fx= mode 1) (wr (wr (wr s1 (hx r2) f) (hx blo) lo) (hx bhi) hi))
                 (t (wr s1 (hx r2) f))))
              ((fx= ty 1)
-              (let* (((s2 !i64-vec) (child-pick s1 b key lo hi))
+              (let* (((s1p !i64-vec) (if (fx= mode 1) (wr (wr (wr (wr s1 (hx pfr) (fx+ f 1)) (hx ppid) pid) (hx plo) lo) (hx phi) hi) s1))
+                     ((s2 !i64-vec) (child-pick s1p b key lo hi))
                      (c (rd s2 (hx r2)))
                  (clo (rd s2 (hx clo)))
                  (chi (rd s2 (hx chi))))
                 (descend-get s2 c key (fx+ depth 1) clo chi mode)))
              (t (wr (set-err s1 (PG-ERR-CORRUPT)) (hx r2) -1))))))))
 
-  ;; Look key up; r1 = 1 and r0 = its value when present, else r1 = 0.
+  ;; Look key up; r1 = 1 and r0 = its value when present, else r1 = 0. A key inside the cached leaf's separator bounds
+  ;; (the put / get hint, so a run of nearby keys such as one index lookup's pks) skips the root-to-leaf descent.
   (def pager-get ((st !i64-vec) (key i64)) -> !i64-vec (!fs !fs-ro !try)
-    (if (errp st)
-      st
-      (let ((root (rd st (hx root))))
-        (descend-get st root key 0 (PG-FIXMIN) (PG-FIXMAX) 0))))
+    (let* ((cf (fx- (rd st (hx bf)) 1))
+           (lo (rd st (hx blo))) (hi (rd st (hx bhi)))
+           (b (fb st cf)))
+      (cond
+        ((errp st) st)
+        ((and (fx>= cf 0) (fx<= lo key) (fx< key hi) (fx= (rd st (fmx cf 0)) (rd st (hx bpid)))) (leaf-get st b key lo hi))
+        (t (let ((root (rd st (hx root)))) (descend-get st root key 0 (PG-FIXMIN) (PG-FIXMAX) 0))))))
 
   ;; Delete key if present (r1 = 1 when removed). Leaves are not merged: an emptied leaf stays linked and is skipped.
   ;; A delete allocates nothing, so the descent is pin-free like an in-place put.
@@ -1490,8 +1483,7 @@
       ((fx>= cnt limit) (wr (wr st (hx scann) cnt) (hx r0) sum))
       ((fx>= e end) (scan-next st f hi limit cnt sum))
       (t
-       (let ((k (rd st e))
-             (v (rd st (fx+ e 1))))
+       (let ((k (rd st e)) (v (rd st (fx+ e 1))))
          (cond
            ((fx> k hi) (wr (wr st (hx scann) cnt) (hx r0) sum))
            ((fx< cnt 1024)
@@ -1615,8 +1607,7 @@
   ;; Redo a bulk-add record (cnt entries at byte po+16 of p, side 0 prepend / 1 append, sz record words) on the page
   ;; at b; a size mismatch, a page without room or an entry word outside the fixnum range is PG-ERR-WAL.
   (def- bulk-replay ((st !i64-vec) (b i64) (p str) (po i64) (sz i64)) -> !i64-vec
-    (let ((cnt (bytes-i64-at p po))
-          (side (bytes-i64-at p (fx+ po 8))))
+    (let ((cnt (bytes-i64-at p po)) (side (bytes-i64-at p (fx+ po 8))))
       (if (not (and (>= cnt 1) (<= cnt (MAXE)) (or (= side 0) (= side 1)) (fx= sz (fx+ 5 (fx* cnt 2)))))
         (set-err st (PG-ERR-WAL))
         (let* (((s1 !i64-vec) (bulk-room (wr st (hx wbad) 0) b cnt side))
@@ -1635,8 +1626,7 @@
   ;; Redo one logical record of type ty (payload words a, c at byte po of p) on the page at b; payload words outside
   ;; the fixnum range are PG-ERR-WAL.
   (def- replay-logical ((st !i64-vec) (b i64) (ty i64) (p str) (po i64) (sz i64)) -> !i64-vec
-    (let ((a (bytes-i64-at p po))
-          (c (if (fx>= sz 5) (bytes-i64-at p (fx+ po 8)) 0)))
+    (let ((a (bytes-i64-at p po)) (c (if (fx>= sz 5) (bytes-i64-at p (fx+ po 8)) 0)))
       (cond
         ((and (not (fx= ty (wx bulk))) (not (and (wb/fixp a) (wb/fixp c)))) (set-err st (PG-ERR-WAL)))
         ((or (fx= ty (wx put)) (fx= ty (wx ins))) (leaf-upsert-raw st b a c))
@@ -1667,8 +1657,7 @@
   ;; Redo a bulk-load row count add at byte o of p (count in the first payload word); a count that is not a
   ;; non-negative fixnum, or that would carry the row count past the fixnum range, is PG-ERR-WAL.
   (def- replay-rowadd ((st !i64-vec) (p str) (o i64)) -> !i64-vec
-    (let ((a (bytes-i64-at p (fx+ o 24)))
-          (rows (rd st (hx rows))))
+    (let ((a (bytes-i64-at p (fx+ o 24))) (rows (rd st (hx rows))))
       (if (and (wb/fixp a) (>= a 0) (<= a (fx- 1152921504606846975 rows)))
         (wr st (hx rows) (fx+ rows a))
         (set-err st (PG-ERR-WAL)))))
@@ -1905,8 +1894,7 @@
   (def- bulk-fill-leaf ((st !i64-vec) (e i64) (keys i64-vec) (vals i64-vec) (i i64) (hi i64)) -> !i64-vec
     (if (fx>= i hi)
       st
-      (let ((k (i64-vec-ref keys i))
-            (v (i64-vec-ref vals i)))
+      (let ((k (i64-vec-ref keys i)) (v (i64-vec-ref vals i)))
         (bulk-fill-leaf (wr (wr st e k) (fx+ e 1) v) (fx+ e 2) keys vals (fx+ i 1) hi))))
 
   ;; Store separators for children [i, hi) of level clvl (pids cbase + i, keyed by their minimum keys) from word e.
@@ -1981,7 +1969,7 @@
   ;; in place (pages of an emptied taller tree become unreachable). found = 1 and val = n on success; a rejection
   ;; leaves the tree untouched with found = 0, a PG-BULK-* code in val and the error register clear.
   (def pager-bulk-load ((st0 !i64-vec) (keys i64-vec) (vals i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((st !i64-vec) (wr st0 (hx bf) 0))
+    (let* (((st !i64-vec) (wr (wr st0 (hx bf) 0) (hx pfr) 0))
            (n (i64-vec-len keys))
            (code (cond
                    ((not (fx= n (i64-vec-len vals))) (PG-BULK-LENGTH))
