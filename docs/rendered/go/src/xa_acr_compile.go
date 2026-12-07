@@ -1798,6 +1798,7 @@ func xaAcrLibStopRoutines() any {
 										0,
 									},
 									[]any{alSym("call-void"), "rt_acr_lib_drain_old_mags", alSym("tc")},
+									[]any{alSym("call-void"), "rt_acr_lib_zero_words", []any{alSym("+"), alSym("tc"), 127616}, 22},
 									[]any{alSym("call-void"), "rt_lib_tc_free", alSym("tc")},
 									[]any{
 										alSym("if"),
@@ -2424,7 +2425,7 @@ func xaAcrLibFreeRoutines() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("!="), alSym("tbl"), 0},
-					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("tbl"), 540672},
+					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("tbl"), 2113536},
 				},
 				[]any{
 					alSym("while"),
@@ -2563,6 +2564,12 @@ func xaAcrLibGateRoutines() any {
 				"rt_acr_lib_zero_words",
 				[]any{alSym("sym-addr"), "acr_cblk_batches"},
 				32,
+			},
+			[]any{
+				alSym("call-void"),
+				"rt_acr_lib_zero_words",
+				[]any{alSym("sym-addr"), "acr_dimg_hints"},
+				64,
 			},
 			[]any{
 				alSym("store-rel"),
@@ -2757,6 +2764,27 @@ func xaAcrLibGateRoutines() any {
 				alSym("store-rel"),
 				alSym("i64"),
 				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_cblk_end"}},
+				0,
+				0,
+			},
+			[]any{
+				alSym("store-rel"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_stpl_ptr"}},
+				0,
+				0,
+			},
+			[]any{
+				alSym("store-rel"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_stpl_end"}},
+				0,
+				0,
+			},
+			[]any{
+				alSym("store-rel"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_stpl_bytes"}},
 				0,
 				0,
 			},

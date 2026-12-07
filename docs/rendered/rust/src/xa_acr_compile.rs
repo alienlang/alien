@@ -1423,6 +1423,7 @@ fn xa_acr_lib_stop_routines() -> Val {
                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127600]], 0, 0],
                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127600]], 8, 0],
                                     vec![sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
+                                    vec![sym("call-void"), "rt_acr_lib_zero_words", vec![sym("+"), sym("tc"), 127616], 22],
                                     vec![sym("call-void"), "rt_lib_tc_free", sym("tc")],
                                     vec![
                                         sym("if"),
@@ -1942,7 +1943,7 @@ fn xa_acr_lib_free_routines() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("!="), sym("tbl"), 0],
-                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 540672]
+                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 2113536]
                 ],
                 vec![
                     sym("while"),
@@ -2048,6 +2049,7 @@ fn xa_acr_lib_gate_routines() -> Val {
             vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![sym("call-void"), "rt_acr_lib_zero_words", vec![sym("sym-addr"), "acr_cblk_free"], 32],
             vec![sym("call-void"), "rt_acr_lib_zero_words", vec![sym("sym-addr"), "acr_cblk_batches"], 32],
+            vec![sym("call-void"), "rt_acr_lib_zero_words", vec![sym("sym-addr"), "acr_dimg_hints"], 64],
             vec![
                 sym("store-rel"),
                 sym("i64"),
@@ -2241,6 +2243,27 @@ fn xa_acr_lib_gate_routines() -> Val {
                 sym("store-rel"),
                 sym("i64"),
                 vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_cblk_end"]],
+                0,
+                0
+            ],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_stpl_ptr"]],
+                0,
+                0
+            ],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_stpl_end"]],
+                0,
+                0
+            ],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_stpl_bytes"]],
                 0,
                 0
             ],
