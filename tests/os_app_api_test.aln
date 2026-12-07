@@ -310,7 +310,8 @@
          (a (tr (at fi 0) "nic" "mem_alloc_pages" (vec 1 "n" "nicdata")))
          (fl (expect (tr (at a 0) "init" "domain_fail" (vec "nic")) "OK" "domain_fail"))
          (_ (check (equal (get (r/ref-dom (at fl 0) "nic") "state") "FAILED") "nic FAILED"))
-         (_ (expect (tr (at fl 0) "ramfs" "ipc_send_move" (vec "c4" "f1@0" "nic")) "ERR_MOVED" "failed domain frames reclaimed"))
+         (_ (check (equal (get (get (get (at fl 0) "frames") "f1") "state") "reclaimed") "failed domain frames reclaimed"))
+         (_ (expect (tr (at fl 0) "ramfs" "ipc_send_move" (vec "c4" "f1@0" "nic")) "ERR_PERM" "reclaimed foreign frame stays opaque"))
          (b0 (at (r/ref-boot 4 0 (put (r/ref-default-manifest) "restart_budget" 0)) 1))
          (c0 (tr b0 "init" "domain_begin_crash" (vec "uart")))
          (r0 (tr (at c0 0) "init" "domain_begin_recovery" (vec "uart"))))
@@ -1511,11 +1512,11 @@
     (check-slot-liveness st (put c "obj_epoch" 0) nil "wrong object epoch")
     (check-slot-liveness st (put c "parent" "c999") nil "orphaned ancestor")))
 
-;; Fill the frame table with real unrelated allocations in 16-page batches.
-(def- fill-pressure-frames ((st (map str any)) (n i64)) -> (map str any)
+;; Allocate `n` 16-page batches for `dom`; two domains together fill the table within their per-domain quotas.
+(def- fill-pressure-frames ((st (map str any)) (dom str) (n i64)) -> (map str any)
   (if (fx= n 0) st
-    (let ((a (expect (tr st "shell" "mem_alloc_pages" (vec 16 "pressure" "p")) "OK" "pressure alloc")))
-      (fill-pressure-frames (at a 0) (fx- n 1)))))
+    (let ((a (expect (tr st dom "mem_alloc_pages" (vec 16 "pressure" "p")) "OK" "pressure alloc")))
+      (fill-pressure-frames (at a 0) dom (fx- n 1)))))
 
 ;; Move the first 64 unrelated frames into one full channel.
 (def- fill-pressure-queue ((st (map str any)) (i i64)) -> (map str any)
@@ -1531,7 +1532,7 @@
 
 ;; Hydrate without effect capacity; finish must preserve state until the broker drains.
 (def- test-recovery-under-pressure () -> any
-  (let* ((full (fill-pressure-queue (fill-pressure-frames (boot) 16) 1))
+  (let* ((full (fill-pressure-queue (fill-pressure-frames (fill-pressure-frames (boot) "shell" 8) "nic" 8) 1))
          (_ (expect-unchanged full "sandbox" "mem_alloc_pages" (vec 1 "full" "") "ERR_LIMIT"))
          (_ (expect-unchanged full "shell" "ipc_send_move" (vec "c7" "f65@0" "ramfs") "ERR_LIMIT"))
          (cr (expect (tr full "init" "domain_begin_crash" (vec "sandbox")) "OK" "crash despite frame pressure"))
@@ -1684,7 +1685,7 @@
          (r4 (expect (tr (at b 0) "shell" "mem_unmap" (vec "f4@0")) "OK" "free fourth"))
          (r2 (expect (tr (at r4 0) "shell" "mem_unmap" (vec "f2@0")) "OK" "free second"))
          (cr (expect (tr (at r2 0) "init" "domain_begin_crash" (vec "sandbox")) "OK" "reclaim batch"))
-         (st (put (at cr 0) "limits" (put (get (at cr 0) "limits") "frames" 12)))
+         (st (put (at cr 0) "limits" (put (put (get (at cr 0) "limits") "frames" 12) "dom_frames" 12)))
          (m (expect (tr st "shell" "mem_alloc_pages" (vec 8 "reuse" "")) "OK" "evict eight oldest"))
          (frames (get (at m 0) "frames")) (idx (ci/current st)))
     (check (and (mapp idx) (equal idx (ci/current (at m 0)))) "frame eviction preserves capability index contents")
@@ -2130,6 +2131,198 @@
       (and (equal (at a i) (cat "[t=1] DERIVE c1 -> c" (str (fx+ 29 i)) " for shell rights=0"))
            (audit-lines-ok a (fx+ i 1)))))
 
+;; ---------------------------------------------------------------------------
+;; Per-domain frame quota, per-sender reservation cap and foreign frame non-disclosure (docs section 6.3, 9.3)
+;; ---------------------------------------------------------------------------
+
+;; Allocate `n` batches of `k` pages for `dom`, each expected to succeed.
+(def- alloc-batches ((st (map str any)) (dom str) (k i64) (n i64)) -> (map str any)
+  (if (fx= n 0) st
+    (alloc-batches (at (expect (tr st dom "mem_alloc_pages" (vec k "q" "q")) "OK" (cat dom " batch alloc")) 0) dom k (fx- n 1))))
+
+;; `st` with extra `limits` keys (the frame or reservation quota overrides) and no capability or frame index.
+(def- with-limits ((st (map str any)) (kvs (list any))) -> (map str any)
+  (if (null kvs) st (with-limits (put st "limits" (put (get st "limits") (car kvs) (cadr kvs))) (cddr kvs))))
+
+;; The same trap on an indexed state and its unindexed copy must agree on reply and authoritative state.
+(def- tr-both ((st (map str any)) (dom str) (op str) (args (vec any))) -> (vec any)
+  (let ((a (tr st dom op args)) (b (tr (del st "_cap_index") dom op args)))
+    (check (and (equal (at a 1) (at b 1)) (equal (at a 2) (at b 2)) (equal (del (at a 0) "_cap_index") (del (at b 0) "_cap_index")))
+           (cat op " for " dom ": indexed and unindexed quota paths disagree"))
+    a))
+
+;; A zero-capability sandbox fills only its half of the frame table: shell and ramfs still allocate and move
+;; frames, freeing or a crash restores the sandbox's headroom, and the quota error names only the caller's count.
+(def- test-frame-quota-hog () -> any
+  (let* ((full (alloc-batches (boot) "sandbox" 16 8))
+         (_ (check (fx= (map-len (get full "frames")) 128) "sandbox allocated exactly its 128-frame quota"))
+         (over (expect (tr-both full "sandbox" "mem_alloc_pages" (vec 1 "hog" "")) "ERR_LIMIT" "sandbox past its quota"))
+         (_ (check (and (has-p (at over 2) "sandbox holds 128 of its 128 frames") (eq (at over 0) full)) "quota error leaves state"))
+         (sh (expect (tr-both full "shell" "mem_alloc_pages" (vec 16 "ok" "shell data")) "OK" "shell still allocates"))
+         (sm (expect (tr (at sh 0) "shell" "ipc_send_move" (vec "c7" "f129@0" "ramfs")) "OK" "shell still sends IPC"))
+         (rv (expect (tr (at sm 0) "ramfs" "ipc_recv" (vec "c4")) "OK" "ramfs still receives"))
+         (ra (expect (tr-both (at rv 0) "ramfs" "mem_alloc_pages" (vec 4 "rf" "r")) "OK" "ramfs still allocates"))
+         (fr (expect (tr (at ra 0) "sandbox" "mem_unmap" (vec "f1@0")) "OK" "sandbox frees one frame"))
+         (one (expect (tr-both (at fr 0) "sandbox" "mem_alloc_pages" (vec 1 "hog" "")) "OK" "freed frame restores headroom"))
+         (_ (expect (tr-both (at one 0) "sandbox" "mem_alloc_pages" (vec 1 "hog" "")) "ERR_LIMIT" "quota reached again"))
+         (cr (expect (tr (at one 0) "init" "domain_begin_crash" (vec "sandbox")) "OK" "crash the hog"))
+         (rc (expect (tr (at cr 0) "init" "domain_begin_recovery" (vec "sandbox")) "OK" "recover"))
+         (fi (expect (tr (at rc 0) "init" "domain_finish_respawn" (vec "sandbox")) "OK" "respawn")))
+    (expect (tr-both (at fi 0) "sandbox" "mem_alloc_pages" (vec 16 "hog" "")) "OK" "crash reclaim returns the quota")))
+
+;; Staged and in-flight (queued, not yet received) frames stay charged to their sender, a receiver is charged
+;; only by `ipc_recv`, which a full receiver cannot complete, pinned DMA frames share the quota, and
+;; `limits.dom_frames` overrides (capped at the table) the default half.
+(def- test-frame-quota-accounting () -> any
+  (let* ((st (with-limits (boot) (list "dom_frames" 4)))
+         (a (expect (tr st "shell" "mem_alloc_pages" (vec 4 "s" "s")) "OK" "shell takes its 4 frames"))
+         (r1 (expect (tr (at a 0) "shell" "ipc_reserve_move" (vec "c7" "f1@0" "ramfs")) "OK" "stage one"))
+         (_ (expect (tr-both (at r1 0) "shell" "mem_alloc_pages" (vec 1 "s" "s")) "ERR_LIMIT" "a staged frame still counts"))
+         (cm (expect (tr (at r1 0) "shell" "ipc_commit_detach" (vec (at r1 2))) "OK" "commit queues the frame for ramfs"))
+         (_ (expect (tr-both (at cm 0) "shell" "mem_alloc_pages" (vec 1 "s" "s")) "ERR_LIMIT" "a committed frame in flight counts"))
+         (q (at (expect (tr (at cm 0) "shell" "ipc_send_move" (vec "c7" "f2@0" "ramfs")) "OK" "queue a second frame") 0))
+         (_ (expect (tr-both q "shell" "mem_alloc_pages" (vec 1 "s" "s")) "ERR_LIMIT" "a direct send in flight counts"))
+         (rq (expect (tr-both q "ramfs" "mem_alloc_pages" (vec 4 "r" "r")) "OK" "queued frames do not charge the receiver"))
+         (full (expect (tr-both (at rq 0) "ramfs" "ipc_recv" (vec "c4")) "ERR_LIMIT" "a full receiver cannot receive"))
+         (_ (check (and (eq (at full 0) (at rq 0)) (has-p (at full 2) "ramfs holds 4 of its 4 frames")) "refused receive keeps the frame queued"))
+         (fr (expect (tr (at rq 0) "ramfs" "mem_unmap" (vec "f5@0")) "OK" "ramfs frees one frame"))
+         (rr (expect (tr-both (at fr 0) "ramfs" "ipc_recv" (vec "c4")) "OK" "receiving within the quota"))
+         (_ (expect (tr-both (at rr 0) "ramfs" "mem_alloc_pages" (vec 1 "r" "r")) "ERR_LIMIT" "a received frame counts"))
+         (_ (expect (tr-both (at rr 0) "shell" "mem_alloc_pages" (vec 1 "s" "s")) "OK" "the receive released the sender's charge"))
+         (d1 (expect (tr st "nic" "dma_alloc_pinned" (vec "c11" 4)) "OK" "nic pins its 4 DMA frames"))
+         (_ (expect (tr-both (at d1 0) "nic" "mem_alloc_pages" (vec 1 "n" "n")) "ERR_LIMIT" "DMA frames share the quota"))
+         (_ (expect (tr-both (at d1 0) "nic" "dma_alloc_pinned" (vec "c11" 1)) "ERR_LIMIT" "DMA allocation is quota checked"))
+         (big (with-limits (boot) (list "frames" 6 "dom_frames" 1000)))
+         (b6 (expect (tr big "shell" "mem_alloc_pages" (vec 6 "b" "b")) "OK" "override is capped at the table size")))
+    (check (has-p (at (tr (at b6 0) "shell" "mem_alloc_pages" (vec 1 "b" "b")) 2) "of its 6 frames") "capped quota is the table")
+    (expect (tr (with-limits (boot) (list "frames" 6)) "shell" "mem_alloc_pages" (vec 4 "b" "b")) "ERR_LIMIT"
+            "default quota is half of a lowered frame table")))
+
+;; Both quota bypasses through queued frames are closed at the default 128: a sender at its quota stays at it while
+;; its frames sit in another domain's queue, and a receiver at its quota cannot take more. A sender crash leaves its
+;; in-flight frames charged to its successor until received; a receiver crash reclaims them and frees the charge.
+(def- test-frame-quota-inflight () -> any
+  (let* ((full (alloc-batches (boot) "shell" 16 8))
+         (s1 (at (expect (tr full "shell" "ipc_send_move" (vec "c7" "f1@0" "ramfs")) "OK" "park a frame in a queue") 0))
+         (s2 (at (expect (tr s1 "shell" "ipc_send_move" (vec "c7" "f2@0" "ramfs")) "OK" "park a second frame") 0))
+         (_ (expect (tr-both s2 "shell" "mem_alloc_pages" (vec 1 "x" "x")) "ERR_LIMIT" "queued frames keep the sender at 128"))
+         (r128 (alloc-batches s2 "ramfs" 16 8))
+         (_ (check (fx= (map-len (get r128 "frames")) 256) "two domains fill the table exactly"))
+         (_ (expect-unchanged r128 "ramfs" "ipc_recv" (vec "c4") "ERR_LIMIT"))
+         (cr (expect (tr r128 "init" "domain_begin_crash" (vec "shell")) "OK" "crash the sender"))
+         (rc (expect (tr (at cr 0) "init" "domain_begin_recovery" (vec "shell")) "OK" "recover the sender"))
+         (fi (at (expect (tr (at rc 0) "init" "domain_finish_respawn" (vec "shell")) "OK" "respawn the sender") 0))
+         (_ (expect (tr fi "shell" "mem_alloc_pages" (vec 16 "x" "x")) "OK" "the successor allocates"))
+         (two (with-limits fi (list "dom_frames" 2)))
+         (_ (check (has-p (at (tr two "shell" "mem_alloc_pages" (vec 1 "x" "x")) 2) "shell holds 2 of its 2 frames")
+                   "the successor carries its predecessor's two frames in flight"))
+         (rx (expect (tr two "init" "domain_begin_crash" (vec "ramfs")) "OK" "crash the receiver"))
+         (_ (expect (tr (at rx 0) "shell" "mem_alloc_pages" (vec 2 "x" "x")) "OK" "reclaiming the queued frames frees the charge"))
+         (q (at (expect (tr (boot) "shell" "mem_alloc_pages" (vec 1 "q" "q")) "OK" "allocate f1") 0))
+         (qs (at (expect (tr q "shell" "ipc_send_move" (vec "c7" "f1@0" "ramfs")) "OK" "queue f1 for ramfs") 0))
+         (qc (expect (tr qs "init" "domain_begin_crash" (vec "ramfs")) "OK" "crash ramfs before it receives"))
+         (qr (expect (tr (at qc 0) "init" "domain_begin_recovery" (vec "ramfs")) "OK" "recover ramfs"))
+         (qf (at (expect (tr (at qr 0) "init" "domain_finish_respawn" (vec "ramfs")) "OK" "respawn ramfs") 0)))
+    (check (equal (get (get (get qf "frames") "f1") "tombs") (map "shell" (vec 1 0))) "a crash reclaim tombstones nobody")
+    (probe-gens qf "shell" "f1" 0 1 0 "the live sender keeps ERR_MOVED")
+    (probe-gens qf "ramfs" "f1" 0 2 -1 "an unreceived queued frame is no tombstone for the crashed receiver")))
+
+;; Probe one handle as `dom` through every frame-handle op it can reach and expect `want` from each.
+(def- probe-handle ((st (map str any)) (dom str) (h str) (want str) (tag str)) -> bool
+  (expect-unchanged st dom "frame_read" (vec h) want)
+  (expect-unchanged st dom "mem_unmap" (vec h) want)
+  (expect-unchanged st dom "ipc_release_frame" (vec h) want)
+  (check (has-p (at (tr st dom "frame_read" (vec h)) 2) (if (equal want "ERR_PERM") "is not held by caller" ""))
+         (cat tag ": uniform message")))
+
+;; Probe handles `f@0 .. f@n` as `dom`, expecting ERR_MOVED up to generation `moved` and ERR_PERM after it.
+(def- probe-gens ((st (map str any)) (dom str) (fid str) (k i64) (n i64) (moved i64) (tag str)) -> bool
+  (or (fx> k n)
+      (and (probe-handle st dom (y/os-handle-id fid k) (if (fx<= k moved) "ERR_MOVED" "ERR_PERM") tag)
+           (probe-gens st dom fid (fx+ k 1) n moved tag))))
+
+;; A domain that never owned a frame gets one uniform ERR_PERM for every handle on it (owned, queued, staged,
+;; free, reclaimed, evicted, never issued, any generation), so it cannot learn whether the frame exists, its
+;; state or its move count; a former owner still learns ERR_MOVED, but only for generations it held.
+(def- test-foreign-frame-nondisclosure () -> any
+  (let* ((a (expect (tr (boot) "shell" "mem_alloc_pages" (vec 3 "f" "secret")) "OK" "shell allocates"))
+         (s1 (at (expect (tr (at a 0) "shell" "ipc_send_move" (vec "c7" "f1@0" "ramfs")) "OK" "move f1 to ramfs") 0))
+         (_ (probe-gens s1 "sandbox" "f1" 0 3 -1 "queued foreign frame"))
+         (_ (probe-gens s1 "shell" "f1" 0 0 0 "sender of a queued frame"))
+         (_ (expect-unchanged s1 "ramfs" "frame_read" (vec "f1@1") "ERR_STATE"))
+         (rv (at (expect (tr s1 "ramfs" "ipc_recv" (vec "c4")) "OK" "ramfs receives f1@1") 0))
+         (bk (at (expect (tr rv "ramfs" "ipc_send_move" (vec "c4" "f1@1" "shell")) "OK" "move f1 back") 0))
+         (s2 (at (expect (tr bk "shell" "ipc_recv" (vec "c7")) "OK" "shell receives f1@2") 0))
+         (s3 (at (expect (tr s2 "shell" "ipc_send_move" (vec "c7" "f1@2" "ramfs")) "OK" "move f1 a third time") 0))
+         (_ (check (equal (get (get (get s3 "frames") "f1") "tombs") (map "shell" (vec 1 2) "ramfs" (vec 1 1)))
+                   "tombstones record each former owner's incarnation and last generation"))
+         (_ (probe-gens s3 "sandbox" "f1" 0 5 -1 "move count hidden from a stranger"))
+         (_ (probe-gens s2 "ramfs" "f1" 0 5 1 "former owner sees only generations it held"))
+         (_ (probe-gens s3 "shell" "f1" 0 5 2 "earlier owner: ERR_MOVED up to the last generation it held, incl. ramfs's"))
+         (rl (at (expect (tr s3 "shell" "mem_unmap" (vec "f2@0")) "OK" "release f2") 0))
+         (_ (probe-gens rl "sandbox" "f2" 0 1 -1 "free foreign frame"))
+         (_ (probe-gens rl "shell" "f2" 0 0 0 "owner of a free frame"))
+         (rs (expect (tr rl "shell" "ipc_reserve_move" (vec "c7" "f3@0" "ramfs")) "OK" "stage f3"))
+         (_ (probe-gens (at rs 0) "sandbox" "f3" 0 1 -1 "staged foreign frame"))
+         (_ (expect-unchanged (at rs 0) "ramfs" "ipc_send_move" (vec "c4" "f3@0" "shell") "ERR_PERM"))
+         (_ (expect-unchanged (at rs 0) "ramfs" "ipc_reserve_move" (vec "c4" "f3@0" "shell") "ERR_PERM"))
+         (_ (probe-gens (at rs 0) "sandbox" "f999" 0 1 -1 "never-issued frame"))
+         (ha (expect (tr (at rs 0) "sandbox" "mem_alloc_pages" (vec 1 "own" "mine")) "OK" "sandbox allocates f4"))
+         (cr (expect (tr (at ha 0) "init" "domain_begin_crash" (vec "sandbox")) "OK" "crash sandbox"))
+         (rc (expect (tr (at cr 0) "init" "domain_begin_recovery" (vec "sandbox")) "OK" "recover sandbox"))
+         (fi (at (expect (tr (at rc 0) "init" "domain_finish_respawn" (vec "sandbox")) "OK" "respawn sandbox") 0))
+         (_ (probe-gens fi "sandbox" "f4" 0 1 -1 "a successor never held its predecessor's reclaimed frame"))
+         (_ (probe-gens fi "shell" "f4" 0 1 -1 "reclaimed foreign frame"))
+         (ev (expect (tr (with-limits fi (list "frames" 4 "dom_frames" 4)) "shell" "mem_alloc_pages" (vec 1 "e" "e")) "OK"
+                     "evict the oldest released frame")))
+    (check (not (has (get (at ev 0) "frames") "f2")) "f2 was evicted")
+    (probe-gens (at ev 0) "sandbox" "f2" 0 1 -1 "evicted foreign frame")
+    (probe-gens (at ev 0) "shell" "f2" 0 1 -1 "evicted frame keeps no tombstone")))
+
+;; Stage `n` reservations of `fN@0` .. from `dom` on `slot` to `dst`, starting at frame number `i`.
+(def- reserve-run ((st (map str any)) (dom str) (slot str) (dst str) (i i64) (n i64)) -> (map str any)
+  (if (fx= n 0) st
+    (reserve-run (at (expect (tr st dom "ipc_reserve_move" (vec slot (cat "f" (str i) "@0") dst)) "OK" "reserve within cap") 0)
+                 dom slot dst (fx+ i 1) (fx- n 1))))
+
+;; One sender can hold at most half of a channel queue in uncommitted reservations, leaving the rest to other
+;; senders; committing, aborting or crashing frees its share, and `limits.dom_xfers` overrides the cap.
+(def- test-reservation-cap () -> any
+  (let* ((a (alloc-batches (alloc-batches (boot) "shell" 16 2) "shell" 2 1))
+         (r32 (reserve-run a "shell" "c7" "ramfs" 1 32))
+         (over (expect (tr-both r32 "shell" "ipc_reserve_move" (vec "c7" "f33@0" "ramfs")) "ERR_LIMIT" "33rd reservation"))
+         (_ (check (and (eq (at over 0) r32) (has-p (at over 2) "pending reservations")) "cap error leaves state"))
+         (_ (expect (tr r32 "shell" "ipc_send_move" (vec "c7" "f33@0" "ramfs")) "OK" "direct sends are not capped"))
+         (ra (expect (tr r32 "ramfs" "mem_alloc_pages" (vec 1 "r" "r")) "OK" "ramfs allocates"))
+         (rr (expect (tr-both (at ra 0) "ramfs" "ipc_reserve_move" (vec "c4" "f35@0" "shell")) "OK" "another sender still reserves"))
+         (na (expect (tr (at rr 0) "nic" "mem_alloc_pages" (vec 1 "n" "n")) "OK" "nic allocates"))
+         (_ (expect (tr (at na 0) "nic" "ipc_reserve_move" (vec "c3" "f36@0" "ramfs")) "OK" "a third sender still reserves"))
+         (cm (expect (tr r32 "shell" "ipc_commit_detach" (vec "x:f1@0")) "OK" "commit frees one share"))
+         (_ (expect (tr-both (at cm 0) "shell" "ipc_reserve_move" (vec "c7" "f33@0" "ramfs")) "OK" "reserve after commit"))
+         (ab (expect (tr r32 "shell" "ipc_abort_move" (vec "x:f2@0")) "OK" "abort frees one share"))
+         (_ (expect (tr (at ab 0) "shell" "ipc_reserve_move" (vec "c7" "f33@0" "ramfs")) "OK" "reserve after abort"))
+         (cr (expect (tr r32 "init" "domain_begin_crash" (vec "shell")) "OK" "crash drops the sender's reservations"))
+         (_ (check (fx= (map-len (get (at cr 0) "xfers")) 0) "no reservation survives its sender"))
+         (two (reserve-run (with-limits a (list "dom_xfers" 2)) "shell" "c7" "ramfs" 1 2)))
+    (expect (tr-both two "shell" "ipc_reserve_move" (vec "c7" "f3@0" "ramfs")) "ERR_LIMIT" "dom_xfers override")
+    (expect (tr (reserve-run (with-limits a (list "queue" 4)) "shell" "c7" "ramfs" 1 2) "shell" "ipc_reserve_move"
+                (vec "c7" "f3@0" "ramfs"))
+            "ERR_LIMIT" "default cap is half of a lowered queue bound")))
+
+;; Allocate frames until the kernel refuses, then exit with the count and the refusal code.
+(def- hog-loop ((n i64)) -> os/OsProg
+  (os/os-try (r (os/os-alloc-frame "hog" "x"))
+    (if (os/osres-ok r) (hog-loop (fx+ n 1)) (os/os-exit 0 (cat (str n) " " (os/os-err-code (os/osres-err r)))))))
+
+;; An untrusted Tier 1 app with no grants, launched in `sandbox`, takes at most its quota; shell still allocates.
+(def- test-sdk-frame-hog () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         (la (os/os-launch drv st (list (map "role" "main" "principal" (r/ref-principal-of st "sandbox") "grants" (vec)))))
+         (out (os/os-run drv (at la 0) (at la 2) (os/make-appspec "hog" "" (list "main") (lambda ((ctx os/AppCtx)) -> os/OsProg (hog-loop 0)))
+                         nil 400)))
+    (check (and (fx= (os/runout-code out) 0) (equal (os/runout-msg out) "128 ERR_LIMIT")) "sandboxed app stops at its frame quota")
+    (expect (tr (os/runout-kst out) "shell" "mem_alloc_pages" (vec 16 "s" "s")) "OK" "other domains keep their frames")))
+
 ;; Run every suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
@@ -2150,6 +2343,8 @@
     (test-staged-ipc-model-invariants)
     (test-sdk-borrowed-k-strip) (test-sdk-borrowed-k-oneshot-strip) (test-sdk-oneshot-stat-rights) (test-sdk-malformed-programs) (test-host-fault-boundary)
     (test-index-shadow-walk) (test-frame-index-fallbacks) (test-audit-ring-shift)
+    (test-frame-quota-hog) (test-frame-quota-accounting) (test-frame-quota-inflight) (test-foreign-frame-nondisclosure) (test-reservation-cap)
+    (test-sdk-frame-hog)
     (test-caps-none root) (test-demo-child root) (test-wasm-null-buf-guard root)
     (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")
     0))
