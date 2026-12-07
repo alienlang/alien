@@ -2736,6 +2736,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/bvp_colloc/alien_arm.aln",
+        "bench/bvp_colloc/run.aln",
         "bench/sat/run.aln",
         "bench/sat/sat_alien.aln",
         "bench/sat/dlx_alien.aln",
@@ -2923,6 +2925,10 @@ xrt_fmt_check_test_files() ->
         "tests/exp_specfn_edge_test.aln",
         "tests/exp_quad_cubature_test.aln",
         "tests/exp_quad_cubature_edge_test.aln",
+        "tests/exp_bvp_colloc_test.aln",
+        "tests/exp_bvp_colloc_edge_test.aln",
+        "tests/exp_specfn_test.aln",
+        "tests/exp_specfn_edge_test.aln",
         "tests/exp_pcloud_icp_test.aln",
         "tests/exp_pcloud_icp_edge_test.aln",
         "tests/exp_pcloud_scaling_test.aln",
@@ -3994,6 +4000,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 % local
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
+        xrt_cmd_job(
+            "exp-bvp-colloc-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["bvp_colloc"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job(
             "exp-specfn-test",
             "",
