@@ -799,7 +799,7 @@ test-darwin-full:
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
 else
-test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval
+test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 2
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/win64_simd_spill_r16_test.aln
@@ -809,6 +809,7 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p8_a64_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/r16_loop_pwf_bce_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/r16_slp_multistore_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/irv_file_imports_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p9_mt_a64_android_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p9_a64_opt_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p10_a64_codegen_w2_test.aln
