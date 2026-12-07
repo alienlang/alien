@@ -20,7 +20,7 @@ import * as q from "./acr_quic";
 
 import * as qc from "./acr_quic_crypto";
 
-import * as cs from "./exp/crypto_secret";
+import * as cs from "./crypto_secret";
 
 export namespace acr_quic_pqc {
   // export: quic-mldsa-server-config, quic-new-mldsa-server-config, quic-secret-vault, quic-ku-vault-next!, quic-vault-packet-keys, quic-vault-scrub-all!

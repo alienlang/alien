@@ -3893,7 +3893,7 @@ function xaAirRtW1dKeccakRoutines() {
   );
 }
 
-/** FIPS 204 centered Montgomery twiddles 1753^BitRev8(i) * 2^32 mod q (index 0 unused), as in exp.crypto_mldsa_ntt. */
+/** FIPS 204 centered Montgomery twiddles 1753^BitRev8(i) * 2^32 mod q (index 0 unused), as in crypto_mldsa_ntt. */
 function xaAirRtW1dPqMldsaZetas() {
   return [
     -4186625n,
@@ -4155,7 +4155,7 @@ function xaAirRtW1dPqMldsaZetas() {
   ];
 }
 
-/** FIPS 203 centered Montgomery twiddles 17^BitRev7(i) * 2^16 mod q, as in exp.crypto_mlkem_ntt. */
+/** FIPS 203 centered Montgomery twiddles 17^BitRev7(i) * 2^16 mod q, as in crypto_mlkem_ntt. */
 function xaAirRtW1dPqMlkemZetas() {
   return [
     -1044n,
@@ -4387,7 +4387,7 @@ function xaAirRtW1dPqData() {
 /**
  * Portable constant-time transforms over one 256-coefficient polynomial of raw i64 lanes at vp. Every loop bound,
  * index and twiddle depends only on public layer counters; the arithmetic is the exact sequence of the matching
- * exp.crypto_mldsa_ntt / exp.crypto_mlkem_ntt functions, so the results are bit-identical.
+ * crypto_mldsa_ntt / crypto_mlkem_ntt functions, so the results are bit-identical.
  */
 // local
 function xaAirRtW1dPqNttSw() {
@@ -5160,8 +5160,8 @@ function xaAirRtW1dPqNttBuiltins() {
 
 /**
  * NTT-domain products (`i64-vec-pqmul`): every i64 product and sum is wrapped to 61 bits (sar (shl x 3) 3) before each
- * shift, so the results equal the wrapping fixnum arithmetic of exp.crypto_mldsa_ntt/product-at and the deferred
- * BaseCaseMultiply of exp.crypto_mlkem_ntt/basemul-acc-at bit for bit on every input; loop bounds, offsets and twiddles
+ * shift, so the results equal the wrapping fixnum arithmetic of crypto_mldsa_ntt/product-at and the deferred
+ * BaseCaseMultiply of crypto_mlkem_ntt/basemul-acc-at bit for bit on every input; loop bounds, offsets and twiddles
  * are public.
  */
 // local

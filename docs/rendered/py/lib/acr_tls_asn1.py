@@ -63,7 +63,7 @@ import acr_tls_crypto
 
 import result as r
 
-import exp.x509_pqc as pqc
+import x509_pqc as pqc
 
 # Compare ASCII DNS names case-insensitively without allocating normalized copies.
 # local
@@ -680,7 +680,7 @@ def acr_tls_asn1__parse_pkcs8_key(der: str) -> tuple[str, str] | None:
     else:
         return None
 
-# Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+# Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by x509_pqc) to (cons 'mldsaNN seed);
 # nil for an expanded-only key, since TLS signing needs the 32-byte seed.
 # local
 def acr_tls_asn1__parse_pkcs8_mldsa(der: str) -> tuple[str, str] | None:

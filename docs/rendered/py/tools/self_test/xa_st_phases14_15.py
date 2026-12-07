@@ -2483,7 +2483,7 @@ def xat_p15u_names_loop(comp, lp, gc, names):
         )
 
 # Return the Phase 15E module fixture: an imported module function with a unique parameter (a library kit helper,
-# as in exp.crypto_mlkem_ntt) compiles under --jit-aln and runs internally, but the host cannot resolve it by name.
+# as in crypto_mlkem_ntt) compiles under --jit-aln and runs internally, but the host cannot resolve it by name.
 def xat_p15u_mod_src():
     return ("(module p15m (export bump) (def bump ((q !vec)) -> !vec (vec-set q 0 7)))\n(import p15m)\n" + "(def p15u-modq () (vec-ref (p15m/bump (vec 5 2)) 0))\n")
 

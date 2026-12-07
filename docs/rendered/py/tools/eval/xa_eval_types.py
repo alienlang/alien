@@ -1653,7 +1653,7 @@ def xae_norm_sym_type(s):
 
 # Normalizes an atomic type name in a program's declaration scope. An explicit user `struct` or `data`
 # declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
-# alias already does and as the compiler and `lib/exp/semver.aln` expect; every other name is unaffected.
+# alias already does and as the compiler and `lib/semver.aln` expect; every other name is unaffected.
 def xae_norm_sym_type_in(s: str, smap):
     if ((al_equal(s, "num") or al_equal(s, "number")) and
         (not (smap.get(string_to_symbol(("__typ_decl:" + s))) is None))):

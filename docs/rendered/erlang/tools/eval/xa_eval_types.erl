@@ -1985,7 +1985,7 @@ xae_norm_sym_type(S) ->
 
 %% Normalizes an atomic type name in a program's declaration scope. An explicit user `struct` or `data`
 %% declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
-%% alias already does and as the compiler and `lib/exp/semver.aln` expect; every other name is unaffected.
+%% alias already does and as the compiler and `lib/semver.aln` expect; every other name is unaffected.
 % -spec xae_norm_sym_type_in(string(), any()) -> any().
 xae_norm_sym_type_in(S, Smap) ->
     case (((S =:= "num") orelse (S =:= "number")) andalso

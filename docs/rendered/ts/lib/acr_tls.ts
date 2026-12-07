@@ -65,9 +65,9 @@ import * as acr_net from "./acr_net";
 
 import * as acr_tls_crypto from "./acr_tls_crypto";
 
-import * as expDotcrypto_field25519 from "./exp/crypto_field25519";
+import * as crypto_field25519 from "./crypto_field25519";
 
-import * as expDotcrypto_scalar25519 from "./exp/crypto_scalar25519";
+import * as crypto_scalar25519 from "./crypto_scalar25519";
 
 import * as acr_tls_asn1 from "./acr_tls_asn1";
 
@@ -557,7 +557,7 @@ export namespace acr_tls {
    * Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
    * (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
    * masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
-   * constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
+   * constant-time fixed-limb crypto_scalar25519 arithmetic (no BigInt, no secret branches).
    */
   // local
   function edSignCore(seed: string, pub: string | null, msg: string): string {
