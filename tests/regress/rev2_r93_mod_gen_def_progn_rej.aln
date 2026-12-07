@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R92 H1 through one macro call: `(def2 1 2)` emits two `h1` definitions in one `progn`. The first matches module ma's
+;; copy and used to take ma's ownership, so the second passed as a repeat within mb and made ma's `(h1)` return 2
+;; (main printed (2 2)); it is now rejected because `h1` is already shared by two modules.
+(module mk
+  (export def2)
+  (defmacro def2 (a b)
+    (list 'progn (list 'def- 'h1 '() a) (list 'def- 'h1 '() b))))
+
+(module ma (export a-get) (import mk) (def2 1 1) (def a-get () (h1)))
+(module mb (export b-get) (import mk) (def2 1 2) (def b-get () (h1)))
+
+(import ma)
+(import mb)
+(def main () (list (a-get) (b-get)))
