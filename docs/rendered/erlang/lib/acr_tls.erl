@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 179 fns, 3 structs | 70 effectful]
+% [Alien pure view (erlang) | 177 fns, 3 structs | 70 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -78,17 +78,13 @@ x25519_scalarmult(K, U) ->
         false -> x25519_raw(K, U)
     end.
 
-%% X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
-%% comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
+%% X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the flat-limb
+%% fixed-base comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
 % -spec x25519_base(string()) -> string().
 x25519_base(K) ->
     case (not (al_len(K) =:= 32)) of
         true -> error("X25519 requires 32-byte inputs");
-        false ->
-            Pt = ed_scalarmult_base(x25519_clamp_scalar(K)),
-            Y = al_nth(1, Pt),
-            Z = al_nth(2, Pt),
-            fp_to_bytes(fp_mul(fp_add(Z, Y), fp_inv(fp_sub(Z, Y))))
+        false -> x25519_base_raw(K)
     end.
 
 %% Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
@@ -558,49 +554,17 @@ ed_window_loop(Scalar, Tbl, Secret, W, Acc) ->
 ed_scalarmult(Scalar, Tbl, Secret) ->
     ed_window_loop(Scalar, Tbl, Secret, 63, ed_identity()).
 
-%% Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
-%% swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
-% local
-% -spec ed_comb_madd(list(field()), {list(field()), integer()}) -> list(field()).
-ed_comb_madd(P, Entry) ->
-    N = al_car(Entry),
-    Neg = al_cdr(Entry),
-    Ypx = al_nth(0, N),
-    Ymx = al_nth(1, N),
-    T2d = al_nth(2, N),
-    Qp = fp_select(Ypx, Ymx, Neg),
-    Qm = fp_select(Ymx, Ypx, Neg),
-    Qt = fp_select(T2d, fp_sub(fp_small(0), T2d), Neg),
-    X1 = al_nth(0, P),
-    Y1 = al_nth(1, P),
-    Z1 = al_nth(2, P),
-    A = fp_mul(fp_sub(Y1, X1), Qm),
-    B = fp_mul(fp_add(Y1, X1), Qp),
-    C = fp_mul(al_nth(3, P), Qt),
-    Dd = fp_add(Z1, Z1),
-    E = fp_sub(B, A),
-    F = fp_sub(Dd, C),
-    G = fp_add(Dd, C),
-    H = fp_add(B, A),
-    [fp_mul(E, F), fp_mul(G, H), fp_mul(F, G), fp_mul(E, H)].
-
-%% Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
-% local
-% -spec ed_comb_loop(list(integer()), integer(), list(field())) -> list(field()).
-ed_comb_loop(E, I, Acc) ->
-    case (I > 63) of
-        true -> Acc;
-        false -> ed_comb_loop(E, al_wrap((I + 2)), ed_comb_madd(Acc, ed_comb_entry((I bsr 1), al_at(E, I))))
-    end.
-
-%% Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
-%% then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+%% Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
 % local
 % -spec ed_scalarmult_base(string()) -> list(field()).
 ed_scalarmult_base(S) ->
-    E = ed_comb_digits(S),
-    Odd = ed_comb_loop(E, 1, ed_identity()),
-    ed_comb_loop(E, 0, ed_point_double(ed_point_double(ed_point_double(ed_point_double(Odd))))).
+    St = ed_comb_mul5(S),
+    [
+        make_field(al_at(St, 0), al_at(St, 1), al_at(St, 2), al_at(St, 3), al_at(St, 4)),
+        make_field(al_at(St, 5), al_at(St, 6), al_at(St, 7), al_at(St, 8), al_at(St, 9)),
+        make_field(al_at(St, 10), al_at(St, 11), al_at(St, 12), al_at(St, 13), al_at(St, 14)),
+        make_field(al_at(St, 15), al_at(St, 16), al_at(St, 17), al_at(St, 18), al_at(St, 19))
+    ].
 
 %% The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
 %% [L]B = identity.
@@ -691,13 +655,13 @@ ed_decode_point(S) ->
     al_assert(al_truthy([field]), "ensures"),
     Result_1.
 
-%% Compute Ed25519 public key from seed with the constant-time base-point multiplication.
+%% Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
 % local
 % -spec ed25519_pubkey(string()) -> string().
 ed25519_pubkey(Seed) ->
     Expanded = ed_expand_secret(Seed),
     A = al_car(Expanded),
-    ed_encode_point(ed_scalarmult_base(A)).
+    ed_base_encode5(A).
 
 %% Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
 % -spec ed25519_sign(string(), string()) -> string().
@@ -718,12 +682,12 @@ ed_sign_core(Seed, Pub, Msg) ->
     A = al_car(Expanded),
     Prefix = al_cdr(Expanded),
     Pub_1 = case (Pub =:= nil orelse Pub =:= []) of
-        true -> ed_encode_point(ed_scalarmult_base(A));
+        true -> ed_base_encode5(A);
         false -> Pub
     end,
     RHash = sha512((Prefix ++ Msg)),
     RSc = ed_hash_to_scalar(RHash),
-    REnc = ed_encode_point(ed_scalarmult_base(RSc)),
+    REnc = ed_base_encode5(RSc),
     KHash = sha512((REnc ++ Pub_1 ++ Msg)),
     K = ed_hash_to_scalar(KHash),
     Sv = ed_scalar_muladd_ct(RSc, K, A),

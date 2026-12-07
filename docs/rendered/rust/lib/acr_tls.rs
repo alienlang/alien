@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 3 structs | 70 effectful]
+// [Alien pure view (rust) | 177 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -183,16 +183,13 @@ pub mod acr_tls {
         }
     }
 
-    /// X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
-    /// comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
+    /// X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the flat-limb
+    /// fixed-base comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
     pub fn x25519_base(k: String) -> String {
         if (!(k.len() == 32)) {
             panic!("{}", "X25519 requires 32-byte inputs");
         } else {
-            let pt = ed_scalarmult_base(x25519_clamp_scalar(k));
-            let y = nth(1, pt);
-            let z = nth(2, pt);
-            fp_to_bytes(fp_mul(fp_add(z, y), fp_inv(fp_sub(z, y))))
+            x25519_base_raw(k)
         }
     }
 
@@ -640,49 +637,16 @@ pub mod acr_tls {
         ed_window_loop(scalar, tbl, secret, 63, ed_identity())
     }
 
-    /// Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
-    /// swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
-    // local
-    fn ed_comb_madd(p: Vec<Field>, entry: (Vec<Field>, i64)) -> Vec<Field> {
-        let n = entry.0;
-        let neg = entry.1;
-        let ypx = nth(0, n);
-        let ymx = nth(1, n);
-        let t2d = nth(2, n);
-        let qp = fp_select(ypx, ymx, neg);
-        let qm = fp_select(ymx, ypx, neg);
-        let qt = fp_select(t2d, fp_sub(fp_small(0), t2d), neg);
-        let x1 = nth(0, p);
-        let y1 = nth(1, p);
-        let z1 = nth(2, p);
-        let a = fp_mul(fp_sub(y1, x1), qm);
-        let b = fp_mul(fp_add(y1, x1), qp);
-        let c = fp_mul(nth(3, p), qt);
-        let dd = fp_add(z1, z1);
-        let e = fp_sub(b, a);
-        let f = fp_sub(dd, c);
-        let g = fp_add(dd, c);
-        let h = fp_add(b, a);
-        vec![fp_mul(e, f), fp_mul(g, h), fp_mul(f, g), fp_mul(e, h)]
-    }
-
-    /// Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
-    // local
-    fn ed_comb_loop(e: [i64; 64], i: i64, acc: Vec<Field>) -> Vec<Field> {
-        if (i > 63) {
-            acc
-        } else {
-            ed_comb_loop(e, al_wrap((i + 2)), ed_comb_madd(acc, ed_comb_entry((i >> 1), al_vec_ref(e, i))))
-        }
-    }
-
-    /// Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
-    /// then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+    /// Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
     // local
     fn ed_scalarmult_base(s: String) -> Vec<Field> {
-        let e = ed_comb_digits(s);
-        let odd = ed_comb_loop(e, 1, ed_identity());
-        ed_comb_loop(e, 0, ed_point_double(ed_point_double(ed_point_double(ed_point_double(odd)))))
+        let st = ed_comb_mul5(s);
+        vec![
+            make_field(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4)),
+            make_field(al_at(st, 5), al_at(st, 6), al_at(st, 7), al_at(st, 8), al_at(st, 9)),
+            make_field(al_at(st, 10), al_at(st, 11), al_at(st, 12), al_at(st, 13), al_at(st, 14)),
+            make_field(al_at(st, 15), al_at(st, 16), al_at(st, 17), al_at(st, 18), al_at(st, 19))
+        ]
     }
 
     /// The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
@@ -772,12 +736,12 @@ pub mod acr_tls {
         result
     }
 
-    /// Compute Ed25519 public key from seed with the constant-time base-point multiplication.
+    /// Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
     // local
     fn ed25519_pubkey(seed: String) -> String {
         let expanded = ed_expand_secret(seed);
         let a = head(expanded);
-        ed_encode_point(ed_scalarmult_base(a))
+        ed_base_encode5(a)
     }
 
     /// Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
@@ -798,10 +762,10 @@ pub mod acr_tls {
         let expanded = ed_expand_secret(seed);
         let a = head(expanded);
         let prefix = tail(expanded);
-        let pub__2 = (if pub_.is_none() { ed_encode_point(ed_scalarmult_base(a)) } else { pub_ });
+        let pub__2 = (if pub_.is_none() { ed_base_encode5(a) } else { pub_ });
         let r_hash = sha512(concat(prefix, msg));
         let r_sc = ed_hash_to_scalar(r_hash);
-        let r_enc = ed_encode_point(ed_scalarmult_base(r_sc));
+        let r_enc = ed_base_encode5(r_sc);
         let k_hash = sha512(concat(r_enc, pub__2, msg));
         let k = ed_hash_to_scalar(k_hash);
         let sv = ed_scalar_muladd_ct(r_sc, k, a);

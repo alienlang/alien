@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 3 structs | 70 effectful]
+# [Alien pure view (python) | 177 fns, 3 structs | 70 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -40,7 +40,6 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
-def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -109,16 +108,13 @@ def acr_tls__x25519_scalarmult(k: str, u: str) -> str:
     else:
         return x25519_raw(k, u)
 
-# X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
-# comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
+# X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the flat-limb
+# fixed-base comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
 def acr_tls__x25519_base(k: str) -> str:
     if (not al_num_eq(al_len(k), 32)):
         raise RuntimeError("X25519 requires 32-byte inputs")
     else:
-        pt = acr_tls__ed_scalarmult_base(x25519_clamp_scalar(k))
-        y = nth(1, pt)
-        z = nth(2, pt)
-        return fp_to_bytes(fp_mul(fp_add(z, y), fp_inv(fp_sub(z, y))))
+        return x25519_base_raw(k)
 
 # Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
 # macro
@@ -502,46 +498,16 @@ def acr_tls__ed_window_loop(scalar: str, tbl: Annotated[list[int], 320], secret:
 def acr_tls__ed_scalarmult(scalar: str, tbl: Annotated[list[int], 320], secret: bool) -> list[Field]:
     return acr_tls__ed_window_loop(scalar, tbl, secret, 63, ed_identity())
 
-# Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
-# swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
-# local
-def acr_tls__ed_comb_madd(p: list[Field], entry: tuple[list[Field], int]) -> list[Field]:
-    n = entry[0]
-    neg = entry[1]
-    ypx = nth(0, n)
-    ymx = nth(1, n)
-    t2d = nth(2, n)
-    qp = fp_select(ypx, ymx, neg)
-    qm = fp_select(ymx, ypx, neg)
-    qt = fp_select(t2d, fp_sub(fp_small(0), t2d), neg)
-    x1 = nth(0, p)
-    y1 = nth(1, p)
-    z1 = nth(2, p)
-    a = fp_mul(fp_sub(y1, x1), qm)
-    b = fp_mul(fp_add(y1, x1), qp)
-    c = fp_mul(nth(3, p), qt)
-    dd = fp_add(z1, z1)
-    e = fp_sub(b, a)
-    f = fp_sub(dd, c)
-    g = fp_add(dd, c)
-    h = fp_add(b, a)
-    return [fp_mul(e, f), fp_mul(g, h), fp_mul(f, g), fp_mul(e, h)]
-
-# Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
-# local
-def acr_tls__ed_comb_loop(e: Annotated[list[int], 64], i: int, acc: list[Field]) -> list[Field]:
-    if (i > 63):
-        return acc
-    else:
-        return acr_tls__ed_comb_loop(e, al_wrap((i + 2)), acr_tls__ed_comb_madd(acc, ed_comb_entry((i >> 1), al_vec_ref(e, i))))
-
-# Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
-# then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+# Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
 # local
 def acr_tls__ed_scalarmult_base(s: str) -> list[Field]:
-    e = ed_comb_digits(s)
-    odd = acr_tls__ed_comb_loop(e, 1, ed_identity())
-    return acr_tls__ed_comb_loop(e, 0, acr_tls__ed_point_double(acr_tls__ed_point_double(acr_tls__ed_point_double(acr_tls__ed_point_double(odd)))))
+    st = ed_comb_mul5(s)
+    return [
+        make_field(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4)),
+        make_field(al_at(st, 5), al_at(st, 6), al_at(st, 7), al_at(st, 8), al_at(st, 9)),
+        make_field(al_at(st, 10), al_at(st, 11), al_at(st, 12), al_at(st, 13), al_at(st, 14)),
+        make_field(al_at(st, 15), al_at(st, 16), al_at(st, 17), al_at(st, 18), al_at(st, 19))
+    ]
 
 # The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
 # [L]B = identity.
@@ -621,12 +587,12 @@ def acr_tls__ed_decode_point(s: str) -> P:
     assert al_truthy([field]), "ensures"
     return result
 
-# Compute Ed25519 public key from seed with the constant-time base-point multiplication.
+# Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
 # local
 def acr_tls__ed25519_pubkey(seed: str) -> str:
     expanded = ed_expand_secret(seed)
     a = head(expanded)
-    return acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(a))
+    return ed_base_encode5(a)
 
 # Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
 def acr_tls__ed25519_sign(seed: str, msg: str) -> str:
@@ -644,10 +610,10 @@ def acr_tls__ed_sign_core(seed: str, pub: str | None, msg: str) -> str:
     expanded = ed_expand_secret(seed)
     a = head(expanded)
     prefix = tail(expanded)
-    pub_2 = (acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(a)) if (pub is None) else pub)
+    pub_2 = (ed_base_encode5(a) if (pub is None) else pub)
     r_hash = acr_tls__sha512((prefix + msg))
     r_sc = ed_hash_to_scalar(r_hash)
-    r_enc = acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(r_sc))
+    r_enc = ed_base_encode5(r_sc)
     k_hash = acr_tls__sha512((r_enc + pub_2 + msg))
     k = ed_hash_to_scalar(k_hash)
     sv = ed_scalar_muladd_ct(r_sc, k, a)

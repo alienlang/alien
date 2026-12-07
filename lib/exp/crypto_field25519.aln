@@ -5,8 +5,9 @@
 (module exp.crypto_field25519
   (export Field make-field field-v0 field-v1 field-v2 field-v3 field-v4
           fp-small fp-load fp-to-bytes fp-add fp-sub fp-mul fp-square
-          fp-inv fp-squares fp-chain250 fp-select x25519-raw x25519-clamp-scalar ed-d2 ed-d ed-bx ed-by ed-sqrt-minus-one
-          ed-table-store-field ed-table-masks ed-table-coord ed-comb-digits ed-comb-entry)
+          fp-inv fp-squares fp-chain250 fp-select x25519-raw x25519-base-raw x25519-clamp-scalar ed-d2 ed-d ed-bx ed-by ed-sqrt-minus-one
+          ed-table-store-field ed-table-masks ed-table-coord ed-comb-digits ed-comb-entry
+          ed-comb-mul5 ed-base-encode5)
 
   ;; Store radix R = 2^51 limbs; each is below R except limb 1, which is below R + 128.
   (struct Field (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64))
@@ -305,14 +306,26 @@
                                               (fp5-squares p250_0 p250_1 p250_2 p250_3 p250_4 5)
                                               (fp5-mul r0 r1 r2 r3 r4 d0 d1 d2 d3 d4)))))))))))))))))))))))
 
-  ;; Canonicalize five bounded limbs modulo p and serialize to 32 little-endian bytes.
-  (def- fp5-to-bytes ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> str
+  ;; Canonicalize five bounded limbs modulo p and serialize to 32 little-endian bytes, ORing sign-bit (0 or 1)
+  ;; into bit 255 (bit 51 of limb 4 -> bit 31 of the final u32).
+  (def- fp5-to-bytes-sign ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (sign-bit i64)) -> str
     (let* ((m 2251799813685247)
            (c0 (fxshr (fx+ v0 19) 51)) (c1 (fxshr (fx+ v1 c0) 51))
            (c2 (fxshr (fx+ v2 c1) 51)) (c3 (fxshr (fx+ v3 c2) 51)) (q (fxshr (fx+ v4 c3) 51))
            (w0 (fx+ v0 (fx* 19 q))) (w1 (fx+ v1 (fxshr w0 51))) (w2 (fx+ v2 (fxshr w1 51)))
            (w3 (fx+ v3 (fxshr w2 51))) (w4 (fx+ v4 (fxshr w3 51))))
-      (fp-store (fxand w0 m) (fxand w1 m) (fxand w2 m) (fxand w3 m) (fxand w4 m))))
+      (fp-store (fxand w0 m) (fxand w1 m) (fxand w2 m) (fxand w3 m)
+                (fxor (fxand w4 m) (fxshl (fxand sign-bit 1) 51)))))
+
+  ;; Canonicalize five bounded limbs modulo p and serialize to 32 little-endian bytes.
+  (def- fp5-to-bytes ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> str
+    (fp5-to-bytes-sign v0 v1 v2 v3 v4 0))
+
+  ;; Parity bit (LSB) of five bounded limbs after canonical reduction modulo p (no allocation).
+  (def- fp5-parity ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> i64
+    (let* ((c0 (fxshr (fx+ v0 19) 51)) (c1 (fxshr (fx+ v1 c0) 51))
+           (c2 (fxshr (fx+ v2 c1) 51)) (c3 (fxshr (fx+ v3 c2) 51)) (q (fxshr (fx+ v4 c3) 51)))
+      (fxand (fx+ v0 (fx* 19 q)) 1)))
 
   ;; Store five bounded limbs into st[off..off+4] with a 52-bit identity mask so reloads stay provably in fixnum range.
   (def- fp5-put ((st !i64-vec) (off i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> !i64-vec
@@ -445,8 +458,9 @@
   ;; Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
   ;; arithmetic carries only, so no step branches on a secret nibble.
   (def- ed-comb-recode ((s str) (i i64) (carry i64) (e (!i64-vec 64))) -> (i64-vec 64)
-    (if (fx= i 64) e
-      (let* ((v (fx+ (fxand (fxshr (byte s (fxshr i 1)) (fxshl (fxand i 1) 2)) 15) carry))
+    (if (fx>= i 64) e
+      (let* ((mask (if (fx= i 63) 7 15))
+             (v (fx+ (fxand (fxshr (byte s (fxshr i 1)) (fxshl (fxand i 1) 2)) mask) carry))
              (c (if (fx= i 63) 0 (fxshr (fx+ v 8) 4)))
              ((e (!i64-vec 64)) (put e i (fx- v (fxshl c 4)))))
         (ed-comb-recode s (fx+ i 1) c e))))
@@ -494,6 +508,140 @@
                   (ed-comb-coord tbl (fx+ base 35) 1 m0 m1 m2 m3 m4 m5 m6 m7 m8)
                   (ed-comb-coord tbl (fx+ base 70) 0 m0 m1 m2 m3 m4 m5 m6 m7 m8))
             neg)))
+
+  ;; Select b when all-ones mask m = -1, else a when m = 0 (branch-free constant time).
+  (defmacro fp5-sel (m a b)
+    `(fxxor ,a (fxand ,m (fxxor ,a ,b))))
+
+  ;; Read five limbs of one comb coordinate into multiple values (zero allocation).
+  (def- ed-comb-coord5 ((tbl str) (off i64) (one i64) (m0 i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64) (m5 i64) (m6 i64)
+                        (m7 i64) (m8 i64)) -> (values i64 i64 i64 i64 i64)
+    (values (fxor (ed-comb-limb tbl off m1 m2 m3 m4 m5 m6 m7 m8) (fxand one m0))
+            (ed-comb-limb tbl (fx+ off 7) m1 m2 m3 m4 m5 m6 m7 m8)
+            (ed-comb-limb tbl (fx+ off 14) m1 m2 m3 m4 m5 m6 m7 m8)
+            (ed-comb-limb tbl (fx+ off 21) m1 m2 m3 m4 m5 m6 m7 m8)
+            (ed-comb-limb tbl (fx+ off 28) m1 m2 m3 m4 m5 m6 m7 m8)))
+
+  ;; Allocation-free mixed addition of Niels comb entry (row, digit) into extended point st[0..20) = (X, Y, Z, T).
+  (def- ed-comb-madd5 ((st !i64-vec) (tbl str) (row i64) (digit i64)) -> !i64-vec
+    (let* ((neg (fxxor (fxshr (fx+ digit 16) 4) 1))
+           (nm (fx- 0 neg))
+           (a (fx- digit (fx* (fx* 2 neg) digit)))
+           (m0 (ct-eq-mask a 0)) (m1 (ct-eq-mask a 1)) (m2 (ct-eq-mask a 2)) (m3 (ct-eq-mask a 3))
+           (m4 (ct-eq-mask a 4)) (m5 (ct-eq-mask a 5)) (m6 (ct-eq-mask a 6)) (m7 (ct-eq-mask a 7))
+           (m8 (ct-eq-mask a 8))
+           (base (fx* row 840))
+           (x0 (at st 0)) (x1 (at st 1)) (x2 (at st 2)) (x3 (at st 3)) (x4 (at st 4))
+           (y0 (at st 5)) (y1 (at st 6)) (y2 (at st 7)) (y3 (at st 8)) (y4 (at st 9))
+           (z0 (at st 10)) (z1 (at st 11)) (z2 (at st 12)) (z3 (at st 13)) (z4 (at st 14))
+           (t0 (at st 15)) (t1 (at st 16)) (t2 (at st 17)) (t3 (at st 18)) (t4 (at st 19)))
+      (bind ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64))
+        (ed-comb-coord5 tbl base 1 m0 m1 m2 m3 m4 m5 m6 m7 m8)
+        (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64) (q4 i64))
+          (ed-comb-coord5 tbl (fx+ base 35) 1 m0 m1 m2 m3 m4 m5 m6 m7 m8)
+          (bind ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64))
+            (ed-comb-coord5 tbl (fx+ base 70) 0 m0 m1 m2 m3 m4 m5 m6 m7 m8)
+            (bind ((nk0 i64) (nk1 i64) (nk2 i64) (nk3 i64) (nk4 i64))
+              (fp5-sub 0 0 0 0 0 k0 k1 k2 k3 k4)
+              (bind ((ymx0 i64) (ymx1 i64) (ymx2 i64) (ymx3 i64) (ymx4 i64))
+                (fp5-sub y0 y1 y2 y3 y4 x0 x1 x2 x3 x4)
+                (bind ((ypx0 i64) (ypx1 i64) (ypx2 i64) (ypx3 i64) (ypx4 i64))
+                  (fp5-add y0 y1 y2 y3 y4 x0 x1 x2 x3 x4)
+                  (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64))
+                    (fp5-mul ymx0 ymx1 ymx2 ymx3 ymx4
+                             (fp5-sel nm q0 p0) (fp5-sel nm q1 p1) (fp5-sel nm q2 p2) (fp5-sel nm q3 p3) (fp5-sel nm q4 p4))
+                    (bind ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64))
+                      (fp5-mul ypx0 ypx1 ypx2 ypx3 ypx4
+                               (fp5-sel nm p0 q0) (fp5-sel nm p1 q1) (fp5-sel nm p2 q2) (fp5-sel nm p3 q3) (fp5-sel nm p4 q4))
+                      (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64))
+                        (fp5-mul t0 t1 t2 t3 t4
+                                 (fp5-sel nm k0 nk0) (fp5-sel nm k1 nk1) (fp5-sel nm k2 nk2) (fp5-sel nm k3 nk3) (fp5-sel nm k4 nk4))
+                        (bind ((d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64))
+                          (fp5-add z0 z1 z2 z3 z4 z0 z1 z2 z3 z4)
+                          (bind ((e0 i64) (e1 i64) (e2 i64) (e3 i64) (e4 i64))
+                            (fp5-sub b0 b1 b2 b3 b4 a0 a1 a2 a3 a4)
+                            (bind ((f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64))
+                              (fp5-sub d0 d1 d2 d3 d4 c0 c1 c2 c3 c4)
+                              (bind ((g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64))
+                                (fp5-add d0 d1 d2 d3 d4 c0 c1 c2 c3 c4)
+                                (bind ((h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64))
+                                  (fp5-add b0 b1 b2 b3 b4 a0 a1 a2 a3 a4)
+                                  (bind ((nx0 i64) (nx1 i64) (nx2 i64) (nx3 i64) (nx4 i64)) (fp5-mul e0 e1 e2 e3 e4 f0 f1 f2 f3 f4)
+                                    (bind ((ny0 i64) (ny1 i64) (ny2 i64) (ny3 i64) (ny4 i64)) (fp5-mul g0 g1 g2 g3 g4 h0 h1 h2 h3 h4)
+                                      (bind ((nz0 i64) (nz1 i64) (nz2 i64) (nz3 i64) (nz4 i64)) (fp5-mul f0 f1 f2 f3 f4 g0 g1 g2 g3 g4)
+                                        (bind ((nt0 i64) (nt1 i64) (nt2 i64) (nt3 i64) (nt4 i64)) (fp5-mul e0 e1 e2 e3 e4 h0 h1 h2 h3 h4)
+                                          (let* (((st !i64-vec) (fp5-put st 0 nx0 nx1 nx2 nx3 nx4))
+                                                 ((st !i64-vec) (fp5-put st 5 ny0 ny1 ny2 ny3 ny4))
+                                                 ((st !i64-vec) (fp5-put st 10 nz0 nz1 nz2 nz3 nz4)))
+                                            (fp5-put st 15 nt0 nt1 nt2 nt3 nt4))))))))))))))))))))))
+
+  ;; Allocation-free extended point doubling in place on st[0..20) = (X, Y, Z, T), repeated n times.
+  (def- ed-dbl5 ((st !i64-vec) (n i64)) -> !i64-vec
+    (if (fx<= n 0) st
+      (let ((x0 (at st 0)) (x1 (at st 1)) (x2 (at st 2)) (x3 (at st 3)) (x4 (at st 4))
+            (y0 (at st 5)) (y1 (at st 6)) (y2 (at st 7)) (y3 (at st 8)) (y4 (at st 9))
+            (z0 (at st 10)) (z1 (at st 11)) (z2 (at st 12)) (z3 (at st 13)) (z4 (at st 14)))
+        (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (fp5-sqr x0 x1 x2 x3 x4)
+          (bind ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) (fp5-sqr y0 y1 y2 y3 y4)
+            (bind ((z2_0 i64) (z2_1 i64) (z2_2 i64) (z2_3 i64) (z2_4 i64)) (fp5-sqr z0 z1 z2 z3 z4)
+              (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fp5-add z2_0 z2_1 z2_2 z2_3 z2_4 z2_0 z2_1 z2_2 z2_3 z2_4)
+                (bind ((d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64)) (fp5-sub 0 0 0 0 0 a0 a1 a2 a3 a4)
+                  (bind ((xy0 i64) (xy1 i64) (xy2 i64) (xy3 i64) (xy4 i64)) (fp5-add x0 x1 x2 x3 x4 y0 y1 y2 y3 y4)
+                    (bind ((xys0 i64) (xys1 i64) (xys2 i64) (xys3 i64) (xys4 i64)) (fp5-sqr xy0 xy1 xy2 xy3 xy4)
+                      (bind ((e1_0 i64) (e1_1 i64) (e1_2 i64) (e1_3 i64) (e1_4 i64)) (fp5-sub xys0 xys1 xys2 xys3 xys4 a0 a1 a2 a3 a4)
+                        (bind ((e0 i64) (e1 i64) (e2 i64) (e3 i64) (e4 i64)) (fp5-sub e1_0 e1_1 e1_2 e1_3 e1_4 b0 b1 b2 b3 b4)
+                          (bind ((g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64)) (fp5-add d0 d1 d2 d3 d4 b0 b1 b2 b3 b4)
+                            (bind ((f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64)) (fp5-sub g0 g1 g2 g3 g4 c0 c1 c2 c3 c4)
+                              (bind ((h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) (fp5-sub d0 d1 d2 d3 d4 b0 b1 b2 b3 b4)
+                                (bind ((nx0 i64) (nx1 i64) (nx2 i64) (nx3 i64) (nx4 i64)) (fp5-mul e0 e1 e2 e3 e4 f0 f1 f2 f3 f4)
+                                  (bind ((ny0 i64) (ny1 i64) (ny2 i64) (ny3 i64) (ny4 i64)) (fp5-mul g0 g1 g2 g3 g4 h0 h1 h2 h3 h4)
+                                    (bind ((nz0 i64) (nz1 i64) (nz2 i64) (nz3 i64) (nz4 i64)) (fp5-mul f0 f1 f2 f3 f4 g0 g1 g2 g3 g4)
+                                      (bind ((nt0 i64) (nt1 i64) (nt2 i64) (nt3 i64) (nt4 i64)) (fp5-mul e0 e1 e2 e3 e4 h0 h1 h2 h3 h4)
+                                        (let* (((st !i64-vec) (fp5-put st 0 nx0 nx1 nx2 nx3 nx4))
+                                               ((st !i64-vec) (fp5-put st 5 ny0 ny1 ny2 ny3 ny4))
+                                               ((st !i64-vec) (fp5-put st 10 nz0 nz1 nz2 nz3 nz4))
+                                               ((st !i64-vec) (fp5-put st 15 nt0 nt1 nt2 nt3 nt4)))
+                                          (ed-dbl5 st (fx- n 1))))))))))))))))))))))
+
+  ;; Add comb entries for digits i, i+2, .. < 64 into st[0..20) in place (public loop index).
+  (def- ed-comb-loop5 ((e (i64-vec 64)) (tbl str) (i i64) (st !i64-vec)) -> !i64-vec
+    (if (fx>= i 64) st
+      (ed-comb-loop5 e tbl (fx+ i 2) (ed-comb-madd5 st tbl (fxshr i 1) (at e i)))))
+
+  ;; Allocation-free constant-time fixed-base [s]B for a 32-byte scalar below 2^255: returns 20 flat limbs (X, Y, Z, T).
+  (def ed-comb-mul5 ((s str)) -> i64-vec
+    (if (not (fx= (len s) 32))
+      (error "Ed25519 comb scalar must be 32 bytes")
+      (let* ((e (ed-comb-recode s 0 0 (i64-vec-make 64 0)))
+             (tbl (ed-comb-table))
+             ((st !i64-vec) (i64-vec-make 20 0))
+             ((st !i64-vec) (put st 5 1))
+             ((st !i64-vec) (put st 10 1))
+             ((st !i64-vec) (ed-comb-loop5 e tbl 1 st))
+             ((st !i64-vec) (ed-dbl5 st 4)))
+        (ed-comb-loop5 e tbl 0 st))))
+
+  ;; Allocation-free constant-time X25519 base-point multiplication (u = 9) via [clamp(k)]B and u = (Z + Y) / (Z - Y).
+  (def x25519-base-raw ((k str)) -> str
+    (let ((st (ed-comb-mul5 (x25519-clamp-scalar k))))
+      (bind ((num0 i64) (num1 i64) (num2 i64) (num3 i64) (num4 i64))
+        (fp5-add (at st 10) (at st 11) (at st 12) (at st 13) (at st 14) (at st 5) (at st 6) (at st 7) (at st 8) (at st 9))
+        (bind ((den0 i64) (den1 i64) (den2 i64) (den3 i64) (den4 i64))
+          (fp5-sub (at st 10) (at st 11) (at st 12) (at st 13) (at st 14) (at st 5) (at st 6) (at st 7) (at st 8) (at st 9))
+          (bind ((inv0 i64) (inv1 i64) (inv2 i64) (inv3 i64) (inv4 i64)) (fp5-inv den0 den1 den2 den3 den4)
+            (bind ((u0 i64) (u1 i64) (u2 i64) (u3 i64) (u4 i64)) (fp5-mul num0 num1 num2 num3 num4 inv0 inv1 inv2 inv3 inv4)
+              (fp5-to-bytes u0 u1 u2 u3 u4)))))))
+
+  ;; Allocation-free constant-time RFC 8032 encoding of [s]B for a 32-byte scalar s < 2^255.
+  (def ed-base-encode5 ((s str)) -> str
+    (let ((st (ed-comb-mul5 s)))
+      (bind ((zi0 i64) (zi1 i64) (zi2 i64) (zi3 i64) (zi4 i64))
+        (fp5-inv (at st 10) (at st 11) (at st 12) (at st 13) (at st 14))
+        (bind ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64))
+          (fp5-mul (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) zi0 zi1 zi2 zi3 zi4)
+          (bind ((y0 i64) (y1 i64) (y2 i64) (y3 i64) (y4 i64))
+            (fp5-mul (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) zi0 zi1 zi2 zi3 zi4)
+            (fp5-to-bytes-sign y0 y1 y2 y3 y4 (fp5-parity x0 x1 x2 x3 x4)))))))
 
   ;; Edwards curve constant d = -121665/121666 mod p.
   (def ed-d () -> Field (make-field 929955233495203 466365720129213 1662059464998953 2033849074728123 1442794654840575))
