@@ -3,6 +3,7 @@
   (import result :as r)
   (import exp.acoust_room :as policy)
   (import exp.fft :as fft)
+  (import exp.fft_core :as fc)
   (import exp.linalg :as la)
   (import exp.ml.math_pure :as m)
   (export acoust-gcc-phat acoust-tdoa-locate acoust-steering acoust-delay-and-sum
@@ -41,10 +42,14 @@
       (and (fx>= n (fx* 3 low)) (fx<= n (fx* 3 high)) (fx= (fxmod n 3) 0) (lanes? mic 0 n 1e6))))
   ;; Euclidean norm of metre-scale XYZ displacements.
   (def- norm3 ((x f64) (y f64) (z f64)) -> f64 (f64sqrt (sum3 (sq x) (sq y) (sq z))))
-  ;; Stable magnitude keeps small nonzero complex bins from underflowing on squaring.
+  ;; Stable magnitude keeps small nonzero complex bins from underflowing on squaring. The larger component
+  ;; over itself is exactly 1.0 when finite, so only the smaller one is divided; other cases keep the full form.
   (def- mag ((x f64) (y f64)) -> f64
     (let* ((a (absf x)) (b (absf y)) (s (if (f64> a b) a b)))
-      (if (f64= s 0.0) 0.0 (f64* s (f64sqrt (f64+ (sq (f64/ a s)) (sq (f64/ b s))))))))
+      (cond ((f64= s 0.0) 0.0)
+            ((not (finite? s)) (f64* s (f64sqrt (f64+ (sq (f64/ a s)) (sq (f64/ b s))))))
+            ((f64> a b) (f64* s (f64sqrt (f64+ 1.0 (sq (f64/ b s))))))
+            (t (f64* s (f64sqrt (f64+ (sq (f64/ a s)) 1.0)))))))
 
   ;; Increase a positive power of two until it can contain the full linear correlation.
   (def- pow2-size ((goal i64) (n i64)) -> i64 (if (fx>= n goal) n (pow2-size goal (fx* n 2))))
@@ -68,9 +73,12 @@
             (f64-vec-set im i (if (or (fx= i 0) (fx= i nyq)) 0.0 (f64/ y q))))
           (cross-lanes xr xi yr yi (fx+ i 1) nyq threshold split re im)))))
   ;; FFT phase transform with conjugate(reference)*observed, yielding positive lag when observed arrives later.
+  ;; Both forward transforms share the one plan fft/rfft would build for each (length n/2, real forward).
   (def- correlation ((x f64-vec) (y f64-vec) (n i64) (u i64)) -> (r/Result f64-vec str)
-    (ok-let ((s (fft/rfft (if (fx= n (len x)) x (copy-prefix x 0 (len x) (f64-vec-make n 0.0)))))
-             (t0 (fft/rfft (if (fx= n (len y)) y (copy-prefix y 0 (len y) (f64-vec-make n 0.0))))))
+    (ok-let ((plan (let ((pn (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fxshr n 1) n)))
+                     (fc/fft-plan-create-for pn (if (fx= pn n) 'complex 'forward))))
+             (s (fft/rfft-with-plan (if (fx= n (len x)) x (copy-prefix x 0 (len x) (f64-vec-make n 0.0))) plan))
+             (t0 (fft/rfft-with-plan (if (fx= n (len y)) y (copy-prefix y 0 (len y) (f64-vec-make n 0.0))) plan)))
       (let* ((a (fft/complexvec-re s)) (b (fft/complexvec-im s)) (c (fft/complexvec-re t0)) (d (fft/complexvec-im t0))
              (p (cross-peak a b c d 0 (len a) 0.0)) (out (fx* n u)) (bins (fx+ 1 (fx/ out 2))))
         (if (le p 0.0) (r/Err "acoustics: no usable cross spectrum")
