@@ -61,10 +61,109 @@
                     (effs (list JsEffect)) (fuel i64) (heap i64) (muts i64) (ls (map str (list str)))) -> JsRealm
     (make-jsrealm vars dom logs effs fuel heap muts ls))
 
+  ;; True when x is finite with magnitude below 2^53, so `(int x)` (truncating toward zero) is exact and cannot raise:
+  ;; f64->int refuses NaN, infinities and values past the 64-bit range, which a 20-digit literal or 1e300 * 10 reach.
+  (def- js-small? ((x f64)) -> bool
+    (and (f64< x 9007199254740992.0) (f64> x -9007199254740992.0)))
+
+  ;; True when x is an integer of magnitude below 2^53.
+  (def- js-safe-int? ((x f64)) -> bool
+    (and (js-small? x) (f64= x (f64 (int x)))))
+
+  ;; Count of leading "0" bytes of s from i.
+  (def- lead-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48)) (lead-zeros s (fx+ i 1) n) i))
+
+  ;; Length of s without its trailing "0" bytes.
+  (def- trim-zeros-end ((s str) (n i64)) -> i64
+    (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 48)) (trim-zeros-end s (fx- n 1)) n))
+
+  ;; k "0" bytes.
+  (def- js-zeros ((k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (js-zeros (fx- k 1) (strbuf-push-byte! sb 48))))
+
+  ;; ES Number::toString layout of the shortest digit string ds (k digits, value 0.ds * 10^p, k >= 1).
+  (def- js-layout-digits ((ds str) (k i64) (p i64)) -> str
+    (cond
+      ((and (fx<= k p) (fx<= p 21)) (cat ds (js-zeros (fx- p k) (strbuf-new 8))))
+      ((and (fx< 0 p) (fx<= p 21)) (cat (sub ds 0 p) "." (sub ds p k)))
+      ((and (fx< -6 p) (fx<= p 0)) (cat "0." (js-zeros (fx- 0 p) (strbuf-new 8)) ds))
+      (t (let ((e (fx- p 1)))
+           (cat (sub ds 0 1) (if (fx= k 1) "" (cat "." (sub ds 1 k))) "e" (if (fx< e 0) "-" "+")
+                (str (if (fx< e 0) (fx- 0 e) e)))))))
+
+  ;; ES Number::toString of a finite x > 0, from the shortest round-trip digits Alien prints (`123.456`, `1.0e-7`).
+  (def- js-pos-num-to-str ((x f64)) -> str
+    (let* ((s (str x))
+           (n (len s))
+           (e (find-byte-pos s 0 n 101))
+           (mant (if (fx< e 0) s (sub s 0 e)))
+           (ex-s (if (fx< e 0) "0" (sub s (fx+ e 1) n)))
+           (ex (int (if (and (fx> (len ex-s) 0) (fx= (byte ex-s 0) 43)) (sub ex-s 1 (len ex-s)) ex-s)))
+           (dot (find-byte-pos mant 0 (len mant) 46))
+           (ip (if (fx< dot 0) mant (sub mant 0 dot)))
+           (raw (if (fx< dot 0) mant (cat ip (sub mant (fx+ dot 1) (len mant)))))
+           (lz (lead-zeros raw 0 (len raw)))
+           (body (sub raw lz (len raw)))
+           (k (trim-zeros-end body (len body))))
+      (if (fx= (len body) 0)
+        "0"
+        (js-layout-digits (sub body 0 k) k (+ (fx- (len ip) lz) ex)))))
+
+  ;; ES Number::toString subset: NaN, Infinity and -Infinity by name, -0 as "0", decimal notation for magnitudes in
+  ;; [1e-6, 1e21) and exponent notation (`1e+21`, `1.5e-7`) outside it.
+  (def- js-num-to-str ((x f64)) -> str
+    (cond
+      ((not (f64= x x)) "NaN")
+      ((f64> x 1.7976931348623157e308) "Infinity")
+      ((f64< x -1.7976931348623157e308) "-Infinity")
+      ((f64= x 0.0) "0")
+      ((js-safe-int? x) (str (int x)))
+      ((f64< x 0.0) (cat "-" (js-pos-num-to-str (f64- 0.0 x))))
+      (t (js-pos-num-to-str x))))
+
+  ;; Largest d * 2^k (k >= 0) not above x, for finite d > 0 and d <= x: doubling is exact until it would pass x, and a
+  ;; doubling past the largest double overflows to Infinity, which is above every finite x.
+  (def- js-fmod-top ((d f64) (x f64)) -> f64
+    (let ((d2 (f64* d 2.0)))
+      (if (f64> d2 x) d (js-fmod-top d2 x))))
+
+  ;; Remainder of r < 2d by y, where d = y * 2^k: subtracts d when it fits, then halves d down to y. Each r - d is
+  ;; exact (d <= r < 2d, Sterbenz's lemma) and every halving undoes an exact doubling, so the result is the true
+  ;; remainder for any exponent gap (at most about 2,100 steps between 2^-1074 and 2^1024).
+  (def- js-fmod-down ((r f64) (d f64) (y f64)) -> f64
+    (let ((r1 (if (f64< r d) r (f64- r d))))
+      (if (f64> d y) (js-fmod-down r1 (f64* d 0.5) y) r1)))
+
+  ;; ES `%` on numbers (Number::remainder, IEEE-754 fmod): NaN when an operand is NaN, the dividend is infinite or the
+  ;; divisor is zero; the dividend when the divisor is infinite or the dividend is zero; otherwise the exact
+  ;; a - b * trunc(a / b) with the dividend's sign (-7 % 3 is -1, -4 % 2 is -0), so |a % b| < |b| at every magnitude
+  ;; (1e17 % 11 is 10, 1 % 0.1 is 0.09999999999999995, a quotient past 2^1024 no longer returns a).
+  (def- js-rem ((a f64) (b f64)) -> f64
+    (cond
+      ((or (not (f64= a a)) (not (f64= b b)) (f64> a 1.7976931348623157e308) (f64< a -1.7976931348623157e308)
+           (f64= b 0.0))
+       (f64/ 0.0 0.0))
+      ((or (f64> b 1.7976931348623157e308) (f64< b -1.7976931348623157e308) (f64= a 0.0)) a)
+      ((and (js-safe-int? a) (js-safe-int? b))
+       (let* ((ia (int a))
+              (ib (int b))
+              (m (mod (if (< ia 0) (- 0 ia) ia) (if (< ib 0) (- 0 ib) ib))))
+         (if (< ia 0) (f64* -1.0 (f64 m)) (f64 m))))
+      (t
+       (let* ((x (if (f64< a 0.0) (f64- 0.0 a) a))
+              (y (if (f64< b 0.0) (f64- 0.0 b) b))
+              (r (if (f64< x y) x (js-fmod-down x (js-fmod-top y x) y))))
+         (if (f64< a 0.0) (f64* -1.0 r) r)))))
+
+  ;; Index of an array element named by the number x, or -1 unless x is an integer in [0, n).
+  (def- js-array-index ((x f64) (n i64)) -> i64
+    (if (and (js-safe-int? x) (not (f64< x 0.0)) (f64< x (f64 n))) (int x) -1))
+
   ;; Convert JsVal to display string.
   (def js-val-to-str ((v JsVal)) -> str
     (match v
-      ((JNum x) (if (f64= x (f64 (int x))) (str (int x)) (str x)))
+      ((JNum x) (js-num-to-str x))
       ((JStr s) s)
       ((JBool b) (if b "true" "false"))
       ((JNull) "null")
@@ -184,31 +283,41 @@
         (t (res/Ok (make-jsrealm (jsrealm-vars r) (jsrealm-dom r) (jsrealm-logs r) (jsrealm-effects r)
                                  f1 b1 (jsrealm-dom-mutations r) (jsrealm-listeners r)))))))
 
-  ;; Pure zero-interning decimal/float number parser (NEVER calls try-parse-lisp -- zero symbol-table leak!).
-  (def- parse-dec-int-part ((s str) (i i64) (n i64) (acc f64)) -> (pair f64 i64)
-    (if (fx>= i n)
-      (cons acc i)
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (parse-dec-int-part s (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- b 48))))
-          (cons acc i)))))
+  ;; End index of the run of decimal digits of s starting at i.
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (jdigit? (byte s i))) (digits-end s (fx+ i 1) n) i))
 
-  (def- parse-dec-frac-part ((s str) (i i64) (n i64) (acc f64) (scale f64)) -> f64
-    (if (fx>= i n)
-      acc
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (parse-dec-frac-part s (fx+ i 1) n (f64+ acc (f64* (f64 (fx- b 48)) scale)) (f64* scale 0.1))
-          acc))))
+  ;; One pass over a number token from i: (m << 5) | k for its significand m (every digit, the `.` skipped) and its k
+  ;; fraction digits, stopping at a second `.` as the token's value always has; -1 once a 16th significant digit or a
+  ;; 23rd fraction digit appears, so m converts to a double exactly and 10^k is an exact double.
+  (def- num-token-scan ((s str) (i i64) (n i64) (acc i64) (sig i64) (k i64) (frac? bool)) -> i64
+    (cond
+      ((fx>= i n) (fxor (fxshl acc 5) k))
+      ((fx= (byte s i) 46) (if frac? (fxor (fxshl acc 5) k) (num-token-scan s (fx+ i 1) n acc sig k t)))
+      (t (let* ((acc1 (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+                (sig1 (if (fx= acc1 0) 0 (fx+ sig 1)))
+                (k1 (if frac? (fx+ k 1) k)))
+           (if (or (fx> sig1 15) (fx> k1 22)) -1 (num-token-scan s (fx+ i 1) n acc1 sig1 k1 frac?))))))
 
+  ;; acc * 10^k (exact for 10^k up to 10^22, the largest power of ten a double holds exactly).
+  (def- pow10 ((k i64) (acc f64)) -> f64
+    (if (fx<= k 0) acc (pow10 (fx- k 1) (f64* acc 10.0))))
+
+  ;; Value of a number token (digits, then an optional `.` and fraction digits; a further `.` ends it, as before),
+  ;; rounded to the nearest double like an ES NumericLiteral (accumulating digits in floating point made 0.3, 1e-6
+  ;; and 2^63 - 1 one or more ulps off). Up to 15 significant and 22 fraction digits take Clinger's exact fast path
+  ;; (one allocation-free pass, then at most one correctly rounded division of two exact doubles); longer tokens use
+  ;; the exact `f64` string conversion, linear in the token. Pure and zero-interning: it never calls try-parse-lisp.
   (def- parse-js-num ((s str)) -> f64
     (let* ((n (len s))
-           (pr (parse-dec-int-part s 0 n 0.0))
-           (ip (car pr))
-           (idx (cdr pr)))
-      (if (and (< idx n) (= (byte s idx) 46))
-        (parse-dec-frac-part s (+ idx 1) n ip 0.1)
-        ip)))
+           (r (num-token-scan s 0 n 0 0 0 nil)))
+      (cond
+        ((fx< r 0)
+         (let* ((ie (digits-end s 0 n))
+                (fe (if (and (fx< ie n) (fx= (byte s ie) 46)) (digits-end s (fx+ ie 1) n) ie)))
+           (f64 (sub s 0 (if (fx> fe (fx+ ie 1)) fe ie)))))
+        ((fx= (fxand r 31) 0) (f64 (fxshr r 5)))
+        (t (f64/ (f64 (fxshr r 5)) (pow10 (fxand r 31) 1.0))))))
 
   ;; Closed safe HTML attribute allowlist for mediated DOM setAttribute.
   (def- dom-attr-allowed? ((k str)) -> bool
@@ -372,7 +481,7 @@
               (StepFatal "SyntaxError: expected ']' after index")
               (match val
                 ((JArr xs)
-                 (let ((idx (match idx-v ((JNum x) (int x)) (_ -1))))
+                 (let ((idx (match idx-v ((JNum x) (js-array-index x (len xs))) (_ -1))))
                    (eval-postfix toks (if (and (>= idx 0) (< idx (len xs))) (at xs idx) (JUndef)) (+ p1 1) r1 lims depth)))
                 ((JObj m)
                  (let ((k (js-val-to-str idx-v)))
@@ -660,7 +769,7 @@
                   (b (match rhs ((JNum x) x) (_ 0.0)))
                   (res-v (cond ((equal op "*") (JNum (f64* a b)))
                                ((equal op "/") (JNum (if (f64= b 0.0) 0.0 (f64/ a b))))
-                               (t (JNum (if (= (int b) 0) 0.0 (f64 (mod (int a) (int b)))))))))
+                               (t (JNum (js-rem a b))))))
              (eval-mul-tail toks res-v p1 r1 lims depth)))
           (other other)))))
 
@@ -833,7 +942,13 @@
                             (jsrealm-dom-mutations r1) (jsrealm-listeners r1))))
                  (match (exec-block toks catch-body r2 lims (+ depth 1))
                    ((StepFatal err) (StepFatal err))
-                   ((StepThrow m2 r3) (StepThrow m2 r3))
+                   ;; A throw out of catch still runs finally (whose own throw, if any, wins), as in ES.
+                   ((StepThrow m2 r3)
+                    (if has-fin
+                      (match (exec-block toks fin-body r3 lims (+ depth 1))
+                        ((StepOk _ _ r4) (StepThrow m2 r4))
+                        (other other))
+                      (StepThrow m2 r3)))
                    ((StepOk v _ r3)
                     (if has-fin
                       (match (exec-block toks fin-body r3 lims (+ depth 1))
