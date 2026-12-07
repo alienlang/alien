@@ -23,6 +23,7 @@
          (_mk (sys-mkdir dir))
          (s-pure "(def main () (par-let ((a (fx+ 10 20)) (b (fx+ 30 40))) (fx+ a b)))\n")
          (s-shadow "(def main () (let* (((v !i64-vec) (i64-vec-from-list '(1 2 3))) (s (par-let ((a (let ((v 7)) (fx+ v 1))) (b 2)) (fx+ a b))) ((w !i64-vec) (i64-vec-set v 0 s))) (i64-vec-sum w)))\n")
-         (res (list (t21b-acr-run dir "pure" s-pure) (t21b-acr-run dir "shadow" s-shadow)))
+         (s-and "(def- f ((v &i64-vec)) -> i64 (let ((w (and v 1))) (par-let ((a (fx+ w 1)) (b 2)) (fx+ a b))))\n(def main () (f (i64-vec-make 4 1)))\n")
+         (res (list (t21b-acr-run dir "pure" s-pure) (t21b-acr-run dir "shadow" s-shadow) (t21b-acr-run dir "and" s-and)))
          (_rm (sys-exec (list "rm" "-rf" dir) "")))
     res))
