@@ -273,32 +273,42 @@ int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {
 /* Measurement cache                                                         */
 /* ========================================================================= */
 
-/* FNV1a over the measurement key: the 6 numeric fields are folded into two
- * 64-bit header words (identical bit pattern across call sites, no wire
- * serialization), then the text bytes are hashed with the same prime. The
- * hash is a transient in-RAM cache key (AmMEntry.hash / AmMReq.hash), never
- * reaches the AMBP wire, so the mixing can diverge from the old scheme. */
+/* 64-bit word-at-a-time measurement key hash: folds header words w0/w1 directly
+ * and hashes k->text in 8-byte chunks via splitmix64 mixing. Strictly a transient
+ * in-RAM cache key (AmMEntry.hash / AmMReq.hash) that never reaches the AMBP wire. */
+static inline uint64_t mk_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= UINT64_C(0xBF58476D1CE4E5B9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31);
+}
+
 static uint64_t mk_hash(const AmMKey *k) {
-    uint64_t h = 1469598103934665603ULL;
     uint64_t w0 = ((uint64_t)k->font_id) |
                   ((uint64_t)k->font_weight << 16) |
                   ((uint64_t)k->max_lines << 32) |
                   ((uint64_t)k->text_len << 48);
     uint64_t w1 = ((uint64_t)(uint32_t)k->font_size_q4) |
                   ((uint64_t)(uint32_t)k->max_w_q4 << 32);
-    for (uint32_t i = 0; i < 8U; ++i) {
-        h ^= (w0 >> (i * 8U)) & 0xFFU;
-        h *= 1099511628211ULL;
+    uint64_t h = mk_mix64(w0 ^ UINT64_C(0x9E3779B97F4A7C15));
+    h = mk_mix64(h ^ w1);
+    const uint8_t *p = k->text;
+    uint32_t n = k->text_len;
+    while (n >= 8U) {
+        uint64_t chunk = 0;
+        am_memcpy(&chunk, p, 8U);
+        h = (h ^ chunk) * UINT64_C(0x9E3779B97F4A7C15);
+        h ^= h >> 32;
+        p += 8U;
+        n -= 8U;
     }
-    for (uint32_t i = 0; i < 8U; ++i) {
-        h ^= (w1 >> (i * 8U)) & 0xFFU;
-        h *= 1099511628211ULL;
+    if (n != 0U) {
+        uint64_t tail = 0;
+        am_memcpy(&tail, p, n);
+        h = (h ^ tail) * UINT64_C(0x9E3779B97F4A7C15);
     }
-    for (uint32_t i = 0; i < k->text_len; ++i) {
-        h ^= k->text[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
+    return mk_mix64(h);
 }
 
 static bool mk_entry_eq(const AmApp *app, const AmMEntry *e, const AmMKey *k, uint64_t h) {
@@ -346,8 +356,9 @@ uint32_t am_mcache_lookup(AmApp *app, const AmMKey *k, int32_t *w, int32_t *h) {
 
 int am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h) {
     if ((uint32_t)k->text_len > app->cfg.mcache_pool_bytes) return AM_ERR_OOM;
+    uint64_t hs = mk_hash(k);
     int32_t ow, oh;
-    if (am_mcache_lookup(app, k, &ow, &oh)) return AM_OK;
+    if (mcache_lookup_h(app, k, hs, &ow, &oh)) return AM_OK;
     if (app->mcache_count >= app->cfg.mcache_max_entries ||
         (uint32_t)k->text_len > app->cfg.mcache_pool_bytes - app->mcache_pool_used) {
         /* Every layout round restarts from scratch and needs all of the turn's measurements at
@@ -358,7 +369,6 @@ int am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h) {
         app->turn.mcache_evicted = true;
         am_mcache_flush(app, app->mcache_env_gen);
     }
-    uint64_t hs = mk_hash(k);
     uint32_t mask = app->mcache_mask;
     uint32_t slots = app->cfg.mcache_slots;
     uint32_t s = (uint32_t)(hs & mask);
