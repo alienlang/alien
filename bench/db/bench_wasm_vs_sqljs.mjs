@@ -288,11 +288,63 @@ async function benchAlienWasm(wasmPath, truth) {
   const mod = await WebAssembly.compile(wasmBytes);
   const freshExports = async () => (await WebAssembly.instantiate(mod, {})).exports;
 
-  // 10k inserts + secondary B+Tree index build
+  // 10k transactional batch inserts + secondary B+Tree index build (in-wasm)
   let e = await freshExports();
   const buildRes = measureMedian(() => e.alndb_wasm_build_10k(BigInt(N_ROWS)));
   if (buildRes.val !== BigInt(N_ROWS)) {
     throw new Error(`AlienDB build_10k mismatch: got ${buildRes.val}, want ${N_ROWS}`);
+  }
+
+  // 10k transactional batch ingest FROM JS linear memory (pack 10k rows in JS + alndb_put_batch)
+  e = await freshExports();
+  const packAndIngest = (thresh) => {
+    const sz = N_ROWS * 16 + 1;
+    const ptr = e.alien_wasm_alloc(sz);
+    if (!ptr) throw new Error('alien_wasm_alloc failed');
+    const u8 = new Uint8Array(e.memory.buffer, ptr, sz);
+    for (let id = 0; id < N_ROWS; id++) {
+      const off = id * 16;
+      const c = genCode(id);
+      const b = genBal(id);
+      const t = id & 3;
+      u8[off] = 0x80 | (id & 0x7f);
+      u8[off + 1] = 0x80 | ((id >>> 7) & 0x7f);
+      u8[off + 2] = 0x80 | ((id >>> 14) & 0x7f);
+      u8[off + 3] = 0x80 | ((id >>> 21) & 0x7f);
+      u8[off + 4] = 0x80 | (c & 0x7f);
+      u8[off + 5] = 0x80 | ((c >>> 7) & 0x7f);
+      u8[off + 6] = 0x80 | ((c >>> 14) & 0x7f);
+      u8[off + 7] = 0x80 | ((c >>> 21) & 0x7f);
+      u8[off + 8] = 0x80 | (b & 0x7f);
+      u8[off + 9] = 0x80 | ((b >>> 7) & 0x7f);
+      u8[off + 10] = 0x80 | ((b >>> 14) & 0x7f);
+      u8[off + 11] = 0x80 | ((b >>> 21) & 0x7f);
+      u8[off + 12] = 0x80 | t;
+      u8[off + 13] = 0x80;
+      u8[off + 14] = 0x80;
+      u8[off + 15] = 0x80;
+    }
+    u8[N_ROWS * 16] = 0;
+    try {
+      return e.alndb_put_batch(ptr, BigInt(N_ROWS), thresh);
+    } finally {
+      e.alien_wasm_free(ptr, sz);
+    }
+  };
+  const putBatchRes = measureMedian(() => packAndIngest(-1n));
+  if (putBatchRes.val !== BigInt(N_ROWS)) {
+    throw new Error(`AlienDB alndb_put_batch mismatch: got ${putBatchRes.val}, want ${N_ROWS}`);
+  }
+  const putBatchVerify = packAndIngest(BigInt(SUM_THRESH));
+  if (putBatchVerify !== truth.wantSumGe) {
+    throw new Error(`AlienDB alndb_put_batch verify mismatch: got ${putBatchVerify}, want ${truth.wantSumGe}`);
+  }
+
+  // Honest 1-by-1 single-row st/db-snap-put baseline (pre-W11-3 path)
+  e = await freshExports();
+  const buildSingleRes = measureMedian(() => e.alndb_wasm_build_10k_single(BigInt(N_ROWS)), 3);
+  if (buildSingleRes.val !== BigInt(N_ROWS)) {
+    throw new Error(`AlienDB build_10k_single mismatch: got ${buildSingleRes.val}, want ${N_ROWS}`);
   }
 
   // Exact JS->Wasm per-call boundary cost (50k calls and 10k calls)
@@ -395,7 +447,10 @@ async function benchAlienWasm(wasmPath, truth) {
     total_raw_bytes: wasmBytes.length,
     total_gzip_bytes: wasmGz,
     cold_start_ms: +coldStartMs.toFixed(3),
-    build_10k_ms: +buildRes.ms.toFixed(3),
+    build_10k_ms: +putBatchRes.ms.toFixed(3),
+    build_10k_js_batch_ms: +putBatchRes.ms.toFixed(3),
+    build_10k_in_wasm_ms: +buildRes.ms.toFixed(3),
+    build_10k_single_row_ms: +buildSingleRes.ms.toFixed(3),
     pk_50k_in_wasm_batch_ms: +pkPure50kMs.toFixed(3),
     pk_50k_js_wasm_boundary_ms: +bnd50kRes.ms.toFixed(3),
     pk_50k_projected_per_call_ms: +(pkPure50kMs + bnd50kRes.ms).toFixed(3),
@@ -458,7 +513,10 @@ async function main() {
       ratios: {
         gzip_total_size_ratio_sqljs_over_aliendb: +(sqljs.total_gzip_bytes / aliendb.total_gzip_bytes).toFixed(2),
         cold_start_speedup: +(sqljs.cold_start_ms / aliendb.cold_start_ms).toFixed(2),
-        build_10k_speedup: +(sqljs.build_10k_ms / aliendb.build_10k_ms).toFixed(2),
+        build_10k_speedup: +(sqljs.build_10k_ms / aliendb.build_10k_js_batch_ms).toFixed(2),
+        build_10k_js_batch_speedup: +(sqljs.build_10k_ms / aliendb.build_10k_js_batch_ms).toFixed(2),
+        build_10k_in_wasm_speedup: +(sqljs.build_10k_ms / aliendb.build_10k_in_wasm_ms).toFixed(2),
+        build_10k_single_row_speedup: +(sqljs.build_10k_ms / aliendb.build_10k_single_row_ms).toFixed(2),
         pk_50k_in_wasm_batch_speedup: +(sqljs.pk_50k_ms / aliendb.pk_50k_in_wasm_batch_ms).toFixed(2),
         pk_50k_projected_per_call_speedup: +(sqljs.pk_50k_ms / aliendb.pk_50k_projected_per_call_ms).toFixed(2),
         idx_10k_in_wasm_batch_speedup: +(sqljs.idx_10k_ms / aliendb.idx_10k_in_wasm_batch_ms).toFixed(2),
@@ -470,7 +528,7 @@ async function main() {
     console.log(`=== AlienDB Pure AQL (wasm32) vs sql.js [${runtimeName}] ===`);
     console.log(`Wasm size (raw / gzip):  AlienDB=${aliendb.wasm_raw_bytes} B / ${aliendb.wasm_gzip_bytes} B (0 B JS glue) vs sql.js=${sqljs.total_raw_bytes} B / ${sqljs.total_gzip_bytes} B (${sqljs.wasm_gzip_bytes} B wasm + ${sqljs.js_glue_gzip_bytes} B js)`);
     console.log(`Cold start:              AlienDB=${aliendb.cold_start_ms} ms vs sql.js=${sqljs.cold_start_ms} ms (${report.ratios.cold_start_speedup}x)`);
-    console.log(`10k insert + B+Tree idx: AlienDB=${aliendb.build_10k_ms} ms vs sql.js=${sqljs.build_10k_ms} ms (${report.ratios.build_10k_speedup}x)`);
+    console.log(`10k insert + B+Tree idx: AlienDB JS-packed alndb_put_batch=${aliendb.build_10k_js_batch_ms} ms (in-wasm=${aliendb.build_10k_in_wasm_ms} ms, 1-by-1 single=${aliendb.build_10k_single_row_ms} ms) vs sql.js=${sqljs.build_10k_ms} ms (${report.ratios.build_10k_speedup}x JS-batch / ${report.ratios.build_10k_in_wasm_speedup}x in-wasm)`);
     console.log(`50k PK lookups:          AlienDB in-wasm=${aliendb.pk_50k_in_wasm_batch_ms} ms (+${aliendb.pk_50k_js_wasm_boundary_ms} ms 50k JS->Wasm = ${aliendb.pk_50k_projected_per_call_ms} ms per-call; stateless E2E=${aliendb.pk_50k_stateless_e2e_ms} ms) vs sql.js=${sqljs.pk_50k_ms} ms`);
     console.log(`10k B+Tree idx lookups:  AlienDB in-wasm=${aliendb.idx_10k_in_wasm_batch_ms} ms (+${aliendb.idx_10k_js_wasm_boundary_ms} ms 10k JS->Wasm = ${aliendb.idx_10k_projected_per_call_ms} ms per-call; stateless E2E=${aliendb.idx_10k_stateless_e2e_ms} ms) vs sql.js=${sqljs.idx_10k_ms} ms`);
     console.log(`50x SUM(bal>=50000):     AlienDB ColSegment=${aliendb.sum_ge_50x_in_wasm_batch_ms} ms (stateless E2E=${aliendb.sum_ge_50x_stateless_e2e_ms} ms) vs sql.js=${sqljs.sum_ge_50x_ms} ms (${report.ratios.sum_ge_50x_in_wasm_batch_speedup}x)`);
