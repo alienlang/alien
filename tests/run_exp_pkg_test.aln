@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|combopt|netflow|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|ssm|ecc] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|combopt|netflow|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|ssm|ecc|pcloud] ...
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
 ;;;   pgm     Exact HMM/CRF/tree and elimination oracles, SHA-256 parity, and 52,224 edge trials per heap mode.
 ;;;   (default: all)
@@ -2940,6 +2940,35 @@
       "tests/exp_pgm_hmm_crf_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "PGM_EDGE_OK TRIALS=52224" (mem-limits 16777216 67108864 0) (list 'o2 'o2gc))))
 
+;; Enforces both collector and process memory bounds for the pure malformed-input corpus.
+(def- run-pcloud-edge ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "pcloud-edge")) (timer (sh/find-gnu-time))
+         (built (run-marker-check repo-dir "exp.pcloud edge build -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/exp_pcloud_icp_edge_test.aln" "--bin" bin) nil nil tally))
+         (cmd (if timer (list timer "-q" "-f" "VMHWM_KB=%M" "--" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 16777216 134217728 (if timer 65536 0) 30))
+         (marker "PCLOUD_EDGE_OK trials=51200 raises=0 nonfinite_ok=0"))
+    (if timer nil (print "[SKIP] exp.pcloud edge RSS: GNU time not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "exp.pcloud 51,200 hostile inputs -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp.pcloud 51,200 hostile inputs GC64K" "main" marker bounds))
+      built)))
+
+;; Compile each pure point-cloud module and compare numerical transcripts and hostile-input bounds.
+(def- run-pcloud ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "pcloud_kdtree" "pcloud_icp" "pcloud_fit"))
+    (run-reject-check repo-dir alien tmp-dir "pcloud-private-limits.aln" "point-cloud raw policy constructor is private"
+      "(import exp.pcloud_kdtree :as k)\n(def main () (k/make-pcloudlimits 64 100))\n" "not exported")
+    (run-reject-check repo-dir alien tmp-dir "pcloud-private-tree.aln" "point-cloud raw tree constructor is private"
+      "(import exp.pcloud_kdtree :as k)\n(def main () (k/make-pcloudtree nil nil nil))\n" "not exported")
+    (transcript-parity repo-dir alien tmp-dir "exp_pcloud_icp" "tests/exp_pcloud_icp_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_pcloud_scaling" "tests/exp_pcloud_scaling_test.aln")
+    (run-pcloud-edge repo-dir alien tmp-dir)))
+
 ;; Compile the three pure orbit modules and verify exact numerical parity and bounded malformed inputs.
 (def- run-orbital ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
@@ -5224,7 +5253,8 @@
          (t57sp (if (or all-p (equal section "spatial")) (run-spatial repo-dir alien tmp-dir t57del) t57del))
          (t57orb (if (or all-p (equal section "orbital")) (run-orbital repo-dir alien tmp-dir t57sp) t57sp))
          (t57pgm (if (or all-p (equal section "pgm")) (run-pgm repo-dir alien tmp-dir t57orb) t57orb))
-         (t57c (if (or all-p (equal section "ann")) (run-ann repo-dir alien tmp-dir t57pgm) t57pgm))
+         (t57pc (if (or all-p (equal section "pcloud")) (run-pcloud repo-dir alien tmp-dir t57pgm) t57pgm))
+         (t57c (if (or all-p (equal section "ann")) (run-ann repo-dir alien tmp-dir t57pc) t57pc))
          (t57ddg (if (or all-p (equal section "ddg")) (run-ddg repo-dir alien tmp-dir t57c) t57c))
          (t57d (if (or all-p (equal section "nbody")) (run-nbody repo-dir alien tmp-dir t57ddg) t57ddg))
          (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57d) t57d))
@@ -5604,7 +5634,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow"))
+        "scicomp" "stiff_dae" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "pcloud"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
