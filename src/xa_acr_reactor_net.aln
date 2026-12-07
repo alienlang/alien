@@ -889,16 +889,21 @@
           (if (== (call "rt_acr_tcp_fd_live_p" lh) 0) (ret -9))
           (let ((saved i64 (call "rt_acr_upb_accept_saved" lh -1)))
             (if (>= saved 0) (tailcall "rt_acr_upb_accept_result" act lh lfd (+ saved 1))))
-          (let ((rc i64 (sys accept4 lfd 0 0 526336)))
+          ;; A linked peer can consume the edge and accept only one of several arrivals. Sample
+          ;; before accept4: if dispatch advanced the epoch, retry instead of parking on that edge.
+          ;; No table yet means epoch zero, not an opt-out: a peer can register the fd in the gap.
+          (let* ((epp i64 (if (== tmo_ms 0) 0 (call "rt_acr_reactor_fdep_ptr" lfd)))
+                 (tok i64 (if (u< lfd 65536) (+ (if (== epp 0) 0 (zext i64 (load-acq i32 (i64->ptr epp) 0))) 1) 0))
+                 (rc i64 (sys accept4 lfd 0 0 526336))
+                 (wdl i64 -1))
             (if (== rc -4) (continue))
-            (if (or (!= rc -11) (== tmo_ms 0)) (ret rc)))
-          (let ((wdl i64 -1))
+            (if (or (!= rc -11) (== tmo_ms 0)) (ret rc))
             (if (> tmo_ms 0)
               (let-mv ((d2 i64) (w2 i64)) (call "rt_acr_net_wait_dl" deadline tmo_ms)
                 (set! deadline d2)
                 (set! wdl w2)))
             (if (or (and (> tmo_ms 0) (< wdl 0))
-                    (<= (call "rt_acr_reactor_wait_fd_dl" lfd 1 wdl (+ lh 1)) 0)) (ret -11))))
+                    (<= (call "rt_acr_reactor_wait_fd_tok" lfd 1 wdl (+ lh 1) tok) 0)) (ret -11))))
         (ret -11)))
 
     ;; Apply TCP_NODELAY and publish ownership identically for the two accept backends.

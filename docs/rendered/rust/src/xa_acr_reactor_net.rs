@@ -2737,18 +2737,50 @@ fn xa_acr_reactor_tcp_accept_routines() -> Val {
                         ]
                     ],
                     vec![
-                        sym("let"),
-                        vec![vec![sym("rc"), sym("i64"), vec![sym("sys"), sym("accept4"), sym("lfd"), 0, 0, 526336]]],
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("epp"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("tmo_ms"), 0],
+                                    0,
+                                    vec![sym("call"), "rt_acr_reactor_fdep_ptr", sym("lfd")]
+                                ]
+                            ],
+                            vec![
+                                sym("tok"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("u<"), sym("lfd"), 65536],
+                                    vec![
+                                        sym("+"),
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("=="), sym("epp"), 0],
+                                            0,
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load-acq"), sym("i32"), vec![sym("i64->ptr"), sym("epp")], 0]
+                                            ]
+                                        ],
+                                        1
+                                    ],
+                                    0
+                                ]
+                            ],
+                            vec![sym("rc"), sym("i64"), vec![sym("sys"), sym("accept4"), sym("lfd"), 0, 0, 526336]],
+                            vec![sym("wdl"), sym("i64"), -1]
+                        ],
                         vec![sym("if"), vec![sym("=="), sym("rc"), -4], vec![sym("continue")]],
                         vec![
                             sym("if"),
                             vec![sym("or"), vec![sym("!="), sym("rc"), -11], vec![sym("=="), sym("tmo_ms"), 0]],
                             vec![sym("ret"), sym("rc")]
-                        ]
-                    ],
-                    vec![
-                        sym("let"),
-                        vec![vec![sym("wdl"), sym("i64"), -1]],
+                        ],
                         vec![
                             sym("if"),
                             vec![sym(">"), sym("tmo_ms"), 0],
@@ -2769,11 +2801,12 @@ fn xa_acr_reactor_tcp_accept_routines() -> Val {
                                     sym("<="),
                                     vec![
                                         sym("call"),
-                                        "rt_acr_reactor_wait_fd_dl",
+                                        "rt_acr_reactor_wait_fd_tok",
                                         sym("lfd"),
                                         1,
                                         sym("wdl"),
-                                        vec![sym("+"), sym("lh"), 1]
+                                        vec![sym("+"), sym("lh"), 1],
+                                        sym("tok")
                                     ],
                                     0
                                 ]
