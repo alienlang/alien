@@ -88,9 +88,30 @@
     (or (fx= i (len p))
       (let ((x (f64-vec-ref p i)))
         (and (finite? x) (le (f64-vec-ref lo i) x) (le x (f64-vec-ref hi i)) (inside? p lo hi (fx+ i 1))))))
-  ;; Intersect the closed parameter intervals for each slab; a tangent is a collision.
+  ;; 2^n as an exact integer, squaring so no intermediate product narrows to a fixnum.
+  (def- power2 ((n i64)) -> int
+    (if (fx< n 60) (fxshl 1 n)
+      (let* ((h (power2 (fxshr n 1))) (s (* h h))) (if (fx= (fxand n 1) 0) s (* 2 s)))))
+  ;; x * 2^1074 as an exact integer: every finite binary64 is a multiple of the least subnormal.
+  (def- scaled ((x f64)) -> int
+    (let* ((bits (f64->bits x)) (top 9223372036854775808) (neg (>= bits top)) (mag (if neg (- bits top) bits))
+           (e (/ mag 4503599627370496)) (f (mod mag 4503599627370496))
+           (v (if (fixnump e) (if (fx= e 0) f (* (+ f 4503599627370496) (power2 (fx- e 1)))) 0)))
+      (if neg (- 0 v) v)))
+  ;; Exact closed slab test on scaled lanes: the interval ends are fractions with positive denominators.
+  (def- exact-box? ((a f64-vec) (b f64-vec) (lo f64-vec) (hi f64-vec) (i i64) (n0 int) (d0 int) (n1 int) (d1 int)) -> bool
+    (if (fx= i (len a)) (<= (* n0 d1) (* n1 d0))
+      (let* ((x (scaled (f64-vec-ref a i))) (d (- (scaled (f64-vec-ref b i)) x))
+             (l (- (scaled (f64-vec-ref lo i)) x)) (h (- (scaled (f64-vec-ref hi i)) x)))
+        (if (= d 0) (and (<= l 0) (<= 0 h) (exact-box? a b lo hi (fx+ i 1) n0 d0 n1 d1))
+          (let* ((p (if (> d 0) l (- 0 h))) (q (if (> d 0) h (- 0 l))) (w (if (> d 0) d (- 0 d)))
+                 (up (> (* p d0) (* n0 w))) (down (< (* q d1) (* n1 w))))
+            (exact-box? a b lo hi (fx+ i 1) (if up p n0) (if up w d0) (if down q n1) (if down w d1)))))))
+  ;; Intersect the closed parameter intervals for each slab; a tangent is a collision. Rounded ends are
+  ;; within 1e-12 of the exact ones wherever they can still meet in [0,1], so only near-ties go exact.
   (def- hits-box? ((a f64-vec) (b f64-vec) (lo f64-vec) (hi f64-vec) (i i64) (enter f64) (leave f64)) -> bool
-    (cond ((f64> enter leave) nil) ((fx= i (len a)) t)
+    (cond ((f64> enter (f64+ leave 1.0e-12)) nil)
+          ((fx= i (len a)) (or (f64< enter (f64- leave 1.0e-12)) (exact-box? a b lo hi 0 0 1 1 1)))
       (t (let* ((x (f64-vec-ref a i)) (d (f64- (f64-vec-ref b i) x))
                 (l (f64-vec-ref lo i)) (h (f64-vec-ref hi i)))
            (if (f64= d 0.0)
@@ -133,21 +154,40 @@
   (def- residual-sq ((a f64-vec) (b f64-vec) (c f64-vec) (u f64) (s f64) (i i64) (q f64)) -> f64
     (if (fx= i (len a)) q
       (let ((x (f64/ (residual a b c u i) s))) (residual-sq a b c u s (fx+ i 1) (f64+ q (f64* x x))))))
-  ;; Find the closest point of the segment to the sphere center, with no sampling.
+  ;; Exact dot product of the lane differences (q - p) and (s - r), on scaled integers.
+  (def- exact-dot ((p f64-vec) (q f64-vec) (r f64-vec) (s f64-vec) (i i64) (acc int)) -> int
+    (if (fx= i (len p)) acc
+      (exact-dot p q r s (fx+ i 1)
+        (+ acc (* (- (scaled (f64-vec-ref q i)) (scaled (f64-vec-ref p i))) (- (scaled (f64-vec-ref s i)) (scaled (f64-vec-ref r i))))))))
+  ;; Exact closed-ball test: the squared distance from the nearest point of the segment against r^2.
+  (def- exact-ball? ((a f64-vec) (b f64-vec) (c f64-vec) (radius f64)) -> bool
+    (let* ((dd (exact-dot a b a b 0 0)) (dw (exact-dot a b a c 0 0)) (ww (exact-dot a c a c 0 0))
+           (r (scaled radius)) (r2 (* r r)))
+      (cond ((or (= dd 0) (<= dw 0)) (<= ww r2))
+            ((>= dw dd) (<= (exact-dot b c b c 0 0) r2))
+            (t (<= (- (* ww dd) (* dw dw)) (* r2 dd))))))
+  ;; Rounded distance from the segment to the center through the scaled projection, with no sampling.
+  ;; Its largest residual lane already bounds the distance from below, so a lane past far ends the work.
+  (def- ball-distance ((a f64-vec) (b f64-vec) (c f64-vec) (d f64) (s f64) (far f64)) -> f64
+    (cond ((f64= d 0.0) (dist a c))
+      ((fx= (len a) 1)
+       (let* ((x (f64-vec-ref a 0)) (y (f64-vec-ref b 0)) (z (f64-vec-ref c 0))
+              (near (maxf (minf x y) (minf (maxf x y) z))))
+         (mag (f64- near z))))
+      (t (let* ((dot (span-dot a b c d s 0 0.0)) (norm (span-dot a b b d d 0 0.0))
+                (u (if (f64> dot 0.0) (minf 1.0 (f64/ (f64* dot s) (f64* norm d))) 0.0))
+                (p (if (le u 0.5) a b)) (q (if (le u 0.5) b a))
+                (w (if (le u 0.5) u (f64- 1.0 u))) (scale (residual-max p q c w 0 0.0)))
+           (if (or (f64= scale 0.0) (f64> scale far)) scale (f64* scale (f64sqrt (residual-sq p q c w scale 0 0.0))))))))
+  ;; Decide in binary64 when the margin is clear. Rounding in the projection moves the distance by far
+  ;; less than 1e-9 of the spans, so tangent contacts and point obstacles on the segment go exact.
   (def- hits-sphere? ((a f64-vec) (b f64-vec) (c f64-vec) (radius f64)) -> bool
     (let* ((d (max-span a b 0 0.0)) (s (max-span a c 0 0.0)))
-      (cond ((f64= s 0.0) t) ((f64= d 0.0) (le (dist a c) radius))
-        ((fx= (len a) 1)
-         (let* ((x (f64-vec-ref a 0)) (y (f64-vec-ref b 0)) (z (f64-vec-ref c 0))
-                (near (maxf (minf x y) (minf (maxf x y) z))))
-           (le (mag (f64- near z)) radius)))
-        ((le (dist b c) radius) t)
-        (t (let* ((dot (span-dot a b c d s 0 0.0)) (norm (span-dot a b b d d 0 0.0))
-                  (u (if (f64> dot 0.0) (minf 1.0 (f64/ (f64* dot s) (f64* norm d))) 0.0))
-                  (p (if (le u 0.5) a b)) (q (if (le u 0.5) b a))
-                  (w (if (le u 0.5) u (f64- 1.0 u))) (scale (residual-max p q c w 0 0.0)))
-             (and (le scale radius)
-               (or (f64= scale 0.0) (le (f64* scale (f64sqrt (residual-sq p q c w scale 0 0.0))) radius))))))))
+      (or (f64= s 0.0)
+        (let* ((slack (f64* 1.0e-9 (f64+ (f64* (f64 (len a)) (f64+ d s)) radius)))
+               (g (ball-distance a b c d s (f64+ radius slack))))
+          (cond ((f64> g (f64+ radius slack)) nil) ((f64< g (f64- radius slack)) t)
+                (t (exact-ball? a b c radius)))))))
   ;; Test each closed primitive, stopping at the first intersection.
   (def- clear? ((o (vec MplanObstacle)) (a f64-vec) (b f64-vec) (i i64)) -> bool
     (or (fx= i (len o))

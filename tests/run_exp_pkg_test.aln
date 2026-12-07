@@ -4280,6 +4280,7 @@
       (run-reject-check repo-dir alien tmp-dir "mplan-private-trajectory.aln" "mplan raw trajectory constructor is private"
         "(import exp.mplan_traj :as t0)\n(def main () (t0/make-mplantrajectory 1 7 nil nil nil))\n" "not exported")
       (transcript-parity repo-dir alien tmp-dir "exp_mplan_ompl" "tests/exp_mplan_ompl_test.aln")
+      (transcript-parity repo-dir alien tmp-dir "exp_mplan_r90_regress" "tests/exp_mplan_r90_regress_test.aln")
       (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.mplan 51,200 malformed and wide-int inputs"
         "tests/exp_mplan_ompl_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
         "MPLAN_EDGE_OK TRIALS=51200 rejects=46080 finite_ok=5120 raises=0 nonfinite_ok=0"
