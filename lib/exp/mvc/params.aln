@@ -142,8 +142,10 @@
   (def- (json-fields a) ((obj (map str a)) (ks (list str)) (raw core/RawParams)) -> (res/Result core/RawParams core/ParamErr)
     (if (null ks) (res/Ok raw)
       (let ((key (car ks)) (value (get obj (car ks))))
-        (if (fx> (len key) (MAX-KEY-BYTES)) (bad 'param-limit "JSON key too long")
-          (json-fields obj (cdr ks) (core/rawparams-add raw key (if (stringp value) value (json/stringify value))))))))
+        (cond
+          ((fx> (len key) (MAX-KEY-BYTES)) (bad 'param-limit "JSON key too long"))
+          ((or (equal key "") (fx>= (bytes-find-byte key 0 0) 0)) (bad 'bad-key "empty key or NUL in key"))
+          (t (json-fields obj (cdr ks) (core/rawparams-add raw key (if (stringp value) value (json/stringify value)))))))))
 
   (def- json-body ((s str)) -> (res/Result core/RawParams core/ParamErr)
     (match (params-parse-json s)

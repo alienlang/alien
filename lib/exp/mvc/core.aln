@@ -140,14 +140,14 @@
   (def- digits-val ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc (digits-val s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
 
-  ;; Strict decimal i64: optional "-", then 1..18 digits (no "+", spaces or leading-zero padding beyond "0").
+  ;; Strict decimal i64: optional "-", then 1..18 digits (no "+", spaces, "-0" or leading-zero padding beyond "0").
   (def parse-i64-strict ((s str)) -> (? i64)
     (let* ((n (len s))
            (neg (and (fx> n 0) (fx= (byte s 0) 45)))
            (i (if neg 1 0))
            (nd (fx- n i)))
       (if (and (fx>= nd 1) (fx<= nd 18) (digits-p s i n)
-               (or (fx= nd 1) (not (fx= (byte s i) 48))))
+               (or (and (not neg) (fx= nd 1)) (not (fx= (byte s i) 48))))
         (let ((v (digits-val s i n 0)))
           (if neg (fx- 0 v) v))
         nil)))
