@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3013,7 +3013,22 @@ def xa_be_wasm_ret_after_call(pvt, fx, mc, acc):
 def xa_be_wasm_retguard(attrs):
     return xa_be_a64_retguard_code(attrs)
 
-# Lower tailcall / tailcall.u: wasm `return_call` when result types match, else call + return.
+# Tail call f: `return_call`, or `call` + `return` under --wasm-no-tail-call (hosts without the tail-call proposal).
+def xa_be_wasm_rcall(f, mc, acc):
+    if al_truthy(xa_be_wasm_o(mc, "no-tail-call")):
+        return xa_obj_wasm_return(xa_obj_wasm_call(f, acc))
+    else:
+        return xa_obj_wasm_return_call(f, acc)
+
+# Tail call through the closure table at type ty: `return_call_indirect`, or `call_indirect` + `return`.
+def xa_be_wasm_ricall(ty, mc, acc):
+    if al_truthy(xa_be_wasm_o(mc, "no-tail-call")):
+        return xa_obj_wasm_return(xa_obj_wasm_call_indirect(ty, acc))
+    else:
+        return xa_obj_wasm_return_call_indirect(ty, acc)
+
+# Lower tailcall / tailcall.u: wasm `return_call` (call + return under --wasm-no-tail-call) when result types
+# match, else call + return.
 def xa_be_wasm_emit_tailcall(tm, fx, mc, acc):
     args = xa_air_term_args(tm)
     nm = xa_air_v_callee_name(args)
@@ -3028,7 +3043,7 @@ def xa_be_wasm_emit_tailcall(tm, fx, mc, acc):
     tg = xa_be_wasm_retguard(xa_air_term_attrs(tm))
     if (al_truthy(same) and (tg is None) and (not al_truthy(xa_be_wasm_variadic_p(nm, mc)))):
         r = xa_be_wasm_ops(tail(args), xa_be_wasm_info_pvts(info), fx, mc, acc)
-        return cons(xa_obj_wasm_return_call(nth(0, info), xa_be_wasm_epi(fx, tail(r), head(r))), tail(r))
+        return cons(xa_be_wasm_rcall(nth(0, info), tail(r), xa_be_wasm_epi(fx, tail(r), head(r))), tail(r))
     else:
         cr = xa_be_wasm_emit_call_core(nm, tail(args), fx, mc, acc)
         return cons(
@@ -3084,7 +3099,7 @@ def xa_be_wasm_emit_tailcall_clo(tm, fx, mc, acc):
     r2 = xa_be_wasm_clo_callee(head(args), argc, tail_p, fx, tail(r1), head(r1))
     if al_truthy(tail_p):
         return cons(
-            xa_obj_wasm_return_call_indirect(xa_be_wasm_clo_type(), xa_be_wasm_epi(fx, tail(r2), head(r2))),
+            xa_be_wasm_ricall(xa_be_wasm_clo_type(), tail(r2), xa_be_wasm_epi(fx, tail(r2), head(r2))),
             tail(r2)
         )
     else:
@@ -3749,7 +3764,7 @@ def xa_be_wasm_alloc_pro(nm, mc, acc):
         __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), __th_1)
         __th_3 = xa_obj_wasm_if(64, __th_2)
         __th_4 = xa_obj_wasm_local_get(0, __th_3)
-        __th_5 = xa_obj_wasm_return_call(xa_be_wasm_fidx("rt_alloc_slow", mc), __th_4)
+        __th_5 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_alloc_slow", mc), mc, __th_4)
         return xa_obj_wasm_end(__th_5)
     elif al_equal(nm, "rt_b_cons"):
         __th_1 = acc
@@ -3757,7 +3772,7 @@ def xa_be_wasm_alloc_pro(nm, mc, acc):
         __th_3 = xa_obj_wasm_if(64, __th_2)
         __th_4 = xa_obj_wasm_local_get(0, __th_3)
         __th_5 = xa_obj_wasm_local_get(1, __th_4)
-        __th_6 = xa_obj_wasm_return_call(xa_be_wasm_fidx("rt_cons_slow", mc), __th_5)
+        __th_6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_cons_slow", mc), mc, __th_5)
         return xa_obj_wasm_end(__th_6)
     elif al_equal(nm, "rt_alloc_slow"):
         __th_1 = acc
@@ -3940,16 +3955,14 @@ def xa_be_wasm_ns_split(ins, nm, bi, i, vt, acc):
     hi = (str(nm) + "%hi")
     ty = [sym("imm-type"), "i64"]
     base = nth(1, args)
+    vt0 = (vt if al_truthy(imm) else xa_be_wasm_mput(tmp, [tmp, "i64", None], vt))
     vt1 = (
         lambda __th_1:
             (
                 lambda __th_2:
-                    (
-                        lambda __th_3:
-                            xa_be_wasm_mput(hi, [hi, "i64", None], __th_3)
-                    )(xa_be_wasm_mput(lo, [lo, "i64", None], __th_2))
-            )(xa_be_wasm_mput(tmp, [tmp, "i64", None], __th_1))
-    )(vt)
+                    xa_be_wasm_mput(hi, [hi, "i64", None], __th_2)
+            )(xa_be_wasm_mput(lo, [lo, "i64", None], __th_1))
+    )(vt0)
     return cons(
         (
             cons(
