@@ -2717,6 +2717,8 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/pcloud/alien_arm.aln",
+    "bench/pcloud/run.aln",
     "bench/pgm/alien_arm.aln",
     "bench/pgm/run.aln",
     "bench/ssm/alien_arm.aln",
@@ -2877,6 +2879,9 @@ function xrtFmtCheckBenchFiles() {
 // local
 function xrtFmtCheckTestFiles() {
   return [
+    "tests/exp_pcloud_icp_test.aln",
+    "tests/exp_pcloud_icp_edge_test.aln",
+    "tests/exp_pcloud_scaling_test.aln",
     "tests/exp_pgm_hmm_crf_test.aln",
     "tests/exp_pgm_hmm_crf_edge_test.aln",
     "tests/exp_ssm_kalman_test.aln",
@@ -3408,6 +3413,7 @@ function xrtWave1ExpJobsB(repo, envS, wd) {
     xrtCmdJob("exp-autodiff-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["autodiff"]), envS, wd, null),
     xrtCmdJob("exp-geom3d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), envS, wd, null),
     xrtCmdJob("exp-delaunay-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["delaunay"]), envS, wd, null),
+    xrtCmdJob("exp-pcloud-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pcloud"]), envS, wd, null),
     xrtCmdJob("exp-orbital-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["orbital"]), envS, wd, null),
     xrtCmdJob("exp-pgm-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pgm"]), envS, wd, null),
     xrtCmdJob("exp-spatial-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["spatial"]), envS, wd, null),

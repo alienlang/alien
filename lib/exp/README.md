@@ -1,6 +1,6 @@
 # Alien Opt-In Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (175 documented package entries: 168 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (176 documented package entries: 169 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -38,6 +38,43 @@ Pure zero-dependency exact network flows, minimum-cost flows, and general non-bi
 - **Min-Cost Flow** ([source](netflow_mincost.aln)): `netflow-mincost-max-flow` and bounded `netflow-mincost-flow` implement Successive Shortest Augmenting Path with multi-source SPFA negative-cost initialization (returning `Err` on any reachable or unreachable negative-cost cycle) and indexed binary-heap Dijkstra Johnson potentials over single-cache-line 4-word AoS vertex records. Every `Ok` computes exact arbitrary-precision `int` total cost and independently certifies primal bounds, conservation, maximality, and exact complementary slackness (`c_e + pi[u] - pi[v] >= 0` on all active forward arcs and `<= 0` on all positive-flow arcs), matched by `netflow-verify-mincost` (max-flow) and `netflow-verify-mincost-flow` (bounded `k`-flow).
 - **General Matching and Linear Sum Assignment** ([source](netflow_match.aln)): `netflow-blossom-matching` implements Edmonds' Blossom algorithm for arbitrary non-bipartite graphs (greedy warm-start, sparse touched-vertex reset, timestamped LCA/blossom marks) and certifies global maximality via a terminal Gallai-Edmonds forest and independent Tutte-Berge identity (`2 * |M| == n + |U| - odd(G \ U)`). `netflow-bipartite-matching` runs Hopcroft-Karp (`O(E sqrt(V))`) and certifies an exact Konig minimum vertex cover (`|M| == |VC|`, covering every edge). `netflow-linear-assignment` (`i64-vec`, exact zero-gap integer duals with rectangular dual sign rules) and `netflow-linear-assignment-f64` (`f64-vec`, exact IEEE-754 power-of-two scaling, non-negative slack clamping, cost-scaled feasibility tolerance, bounded duals, and rectangular dual sign certification) solve rectangular `m x n` minimization and maximization via Crouse / Jonker-Volgenant shortest augmenting paths.
 - **Verification and Benchmark**: `./tests/run_exp_pkg_test.aln netflow` verifies strict zero-caps compiles, private raw constructors, 64 Dinic vs Push-Relabel max-flow instances, 32 Stoer-Wagner vs all-pairs Dinic instances, 30 SciPy HiGHS LP min-cost max-flow and k-flow networks plus 10 negative cycles, 58 Edmonds' Blossom graphs (Petersen, nested blossoms, odd wheels, 50 exact bitmask-DP graphs, and `n = 400`), 30 Hopcroft-Karp + Konig graphs, 44 SciPy LSA-pinned int/f64 rectangular matrices, exact SHA-256 parity across `-O1`, `-O2`, GC64K, and AArch64 `-O2`, and 57,600 hostile/wide-int/forged-struct trials per heap mode and AArch64. See the [six-language benchmark](../../bench/netflow/README.md).
+
+### `exp.pcloud_kdtree`, `exp.pcloud_icp`, and `exp.pcloud_fit`
+
+Pure 3D point-cloud tools (`--strict-types --caps none`). Clouds are nonempty
+packed `f64-vec` XYZ triples. Coordinates must be finite, with magnitude at
+most `1e100` to leave room for squared distances and moments. Use
+`pcloud-default-limits` or the checked `pcloud-limits` constructor to bound
+packed buffer lengths and solver iterations. Validation failures return `Err`.
+
+- **`exp.pcloud_kdtree`**: `pcloud-kdtree-build` builds a flat preorder tree,
+  using the longest tight axis and a sliding midpoint with a balanced median
+  fallback. `pcloud-kdtree-knn` and `pcloud-kdtree-knn-batch` return contiguous
+  `[distance², original-index]` pairs sorted by distance then index, clipping
+  `k` to the number of points. Tiny nonzero distances are ordered before
+  rounding the reported squares to binary64. `pcloud-kdtree-radius` includes
+  the boundary and returns pairs in deterministic preorder. Public queries revalidate the
+  tree; use batch queries to pay that linear cost only once. Voxel centroids
+  follow first voxel occurrence, and `pcloud-sor-filter` preserves source order.
+- **`exp.pcloud_icp`**: `pcloud-kabsch source target weights limits` computes a
+  proper rotation and translation by weighted Horn alignment. Empty weights
+  mean unit masses. Poses store a row-major `3×3` rotation, then three translation
+  lanes. `pcloud-transform` applies a pose. Both ICP solvers take an initial pose,
+  an update budget, maximum correspondence distance (`0` disables the cutoff),
+  loss (`'none`, `'huber`, or `'tukey`), loss scale, update tolerance (`0` runs\n  the full update budget), and limits.
+  Point-to-plane takes packed unit normals for the target. The result is
+  `[pose, iterations, weighted RMS, converged?]`. ICP is a local solver;
+  insufficient correspondences and singular plane systems return `Err`.
+- **`exp.pcloud_fit`**: `pcloud-estimate-normals` gives `[nx, ny, nz, curvature]`
+  per point. Its optional viewpoint is an empty vector or one XYZ triple.
+  `pcloud-ransac-plane` and `pcloud-ransac-sphere` sample with SplitMix64 and
+  return `[coefficients, original inlier indices]`. Plane coefficients are
+  `[nx, ny, nz, offset]`, refit by total least squares. Sphere coefficients
+  are `[cx, cy, cz, radius]`, refit by decreasing geometric least-squares loss.
+  Both refit on the winning pre-refit consensus.
+
+Run `./tests/run_exp_pkg_test.aln pcloud` for exact, cross-target and malformed-input checks.
+See the [six-language benchmark](../../bench/pcloud/README.md) for reproduction and checksum details.
 
 ### `exp.orbit_kepler`, `exp.orbit_lambert`, and `exp.orbit_prop`
 
