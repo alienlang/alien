@@ -2818,7 +2818,10 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (list 'o2 'o2gc))
     (run-modes repo-dir alien "exp_autodiff review regressions" "tests/exp_autodiff_review_test.aln"
       (list "--strict-types" "--caps" "none") "AUTODIFF_REVIEW_OK" (all-modes))
-    (run-pure-a64-marker repo-dir alien tmp-dir "exp_autodiff_review" "tests/exp_autodiff_review_test.aln" "AUTODIFF_REVIEW_OK")))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_autodiff_review" "tests/exp_autodiff_review_test.aln" "AUTODIFF_REVIEW_OK")
+    (run-modes repo-dir alien "exp_autodiff subnormal hypot and tiny pow partials" "tests/exp_autodiff_subnormal_test.aln"
+      (list "--strict-types" "--caps" "none") "AUTODIFF_SUBNORMAL_OK checks=17" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_autodiff_subnormal" "tests/exp_autodiff_subnormal_test.aln" "AUTODIFF_SUBNORMAL_OK")))
 
 ;; Compile each module through the AIR-L verifier, independently of the package smoke build.
 (def- hull3d-air ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64)))
