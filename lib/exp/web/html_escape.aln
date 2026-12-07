@@ -8,7 +8,9 @@
     html-ascii-lower html-reserved-dom-id-p html-sanitize-user-id
     html-safe-url html-url-has-bad-byte-p html-local-single-slash-p
     strbuf-push-html-text! strbuf-push-html-attr! strbuf-push-user-id! strbuf-push-safe-url!
-    html-escape-text html-escape-attr)
+    html-escape-text html-escape-attr
+    fmt-form-open fmt-form-input fmt-form-label fmt-form-textarea fmt-form-submit fmt-form-err
+    valid-json-script-id-p html-nonce-valid-p strbuf-push-i64-fast! push-json-script-loop safe-url-int-prefix-p)
 
   ;; Local ASCII lowercase loop (keeps this module dependency-free).
   (def- lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -305,4 +307,118 @@
 
   ;; Escape text for double-quoted HTML attribute context.
   (def html-escape-attr ((s str)) -> str
-    (strbuf-to-str (strbuf-push-html-attr! (strbuf-new (len s)) s))))
+    (strbuf-to-str (strbuf-push-html-attr! (strbuf-new (len s)) s)))
+  ;; Render escaped <form action=... method="POST"> plus hidden _method (when override) and _csrf inputs into one string.
+  (def fmt-form-open ((action str) (method str) (csrf str)) -> str
+    (let* ((ovr (or (equal method "PATCH") (equal method "PUT") (equal method "DELETE")))
+           ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 256) "<form action=\""))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-safe-url! sb0 action) "\" method=\"POST\">"))
+           ((sb2 !strbuf) (if ovr
+                            (strbuf-push-str! (strbuf-push-html-attr! (strbuf-push-str! sb1 "<input type=\"hidden\" name=\"u-_method\" value=\"") method) "\">")
+                            sb1))
+           ((sb3 !strbuf) (strbuf-push-str! (strbuf-push-html-attr! (strbuf-push-str! sb2 "<input type=\"hidden\" name=\"u-_csrf\" value=\"") csrf) "\">")))
+      (strbuf-to-str sb3)))
+
+  ;; Render escaped <input type=... name="u-..." value=... [id="u-..."]>.
+  (def fmt-form-input ((kind str) (key str) (val str) (with-id bool)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-push-html-attr! (strbuf-push-str! (strbuf-new 128) "<input type=\"") kind) "\" name=\""))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-user-id! sb0 key) "\" value=\""))
+           ((sb2 !strbuf) (strbuf-push-html-attr! sb1 val))
+           ((sb3 !strbuf) (if with-id
+                            (strbuf-push-str! (strbuf-push-user-id! (strbuf-push-str! sb2 "\" id=\"") key) "\">")
+                            (strbuf-push-str! sb2 "\">"))))
+      (strbuf-to-str sb3)))
+
+  ;; Render escaped <label for="u-...">...</label>.
+  (def fmt-form-label ((key str) (label str)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-push-user-id! (strbuf-push-str! (strbuf-new 64) "<label for=\"") key) "\">"))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-html-text! sb0 label) "</label>")))
+      (strbuf-to-str sb1)))
+
+  ;; Render escaped <textarea id="u-..." name="u-...">...</textarea>.
+  (def fmt-form-textarea ((key str) (val str)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-push-user-id! (strbuf-push-str! (strbuf-new 128) "<textarea id=\"") key) "\" name=\""))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-user-id! sb0 key) "\">"))
+           ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-html-text! sb1 val) "</textarea>")))
+      (strbuf-to-str sb2)))
+
+  ;; Render escaped <button type="submit">...</button>.
+  (def fmt-form-submit ((text str)) -> str
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-html-text! (strbuf-push-str! (strbuf-new 64) "<button type=\"submit\">") text) "</button>")))
+
+  ;; Render escaped <p class="field-error">...</p>.
+  (def fmt-form-err ((msg str)) -> str
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-html-text! (strbuf-push-str! (strbuf-new 64) "<p class=\"field-error\">") msg) "</p>")))
+
+  ;; Verify HJsonScript reserved ID syntax: ^aw-[a-z0-9_-]{1,60}$.
+  (def- json-id-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 45) (fx= b 95))
+          (json-id-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff id matches the strict reserved HJsonScript id pattern ^aw-[a-z0-9_-]{1,60}$ and is not the trusted
+  ;; stream container id "aw-live-root" (shared by the tree renderer, the builder and html-sb-embed).
+  (def valid-json-script-id-p ((id str)) -> bool
+    (let ((n (len id)))
+      (and (fx>= n 4) (fx<= n 63) (string-eq-at id 0 "aw-") (json-id-loop id 3 n) (not (equal id "aw-live-root")))))
+
+  ;; 128-entry ASCII lookup table ('1' = base64/base64url nonce byte [A-Za-z0-9+/=_-], '0' = rejected).
+  (def- nonce-tbl () -> str
+    "00000000000000000000000000000000000000000001010111111111110001000111111111111111111111111110000101111111111111111111111111100000")
+
+  ;; Verify CSP nonce bytes belong strictly to base64/base64url alphabet (16..128 bytes) via O(1) table lookup.
+  (def- nonce-loop ((s str) (tbl str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx< b 128) (fx= (byte tbl b) 49))
+          (nonce-loop s tbl (fx+ i 1) n)
+          nil))))
+
+  ;; True iff nonce is a safe CSP script nonce (16..128 base64/base64url chars).
+  (def html-nonce-valid-p ((nonce str)) -> bool
+    (let ((n (len nonce)))
+      (and (fx>= n 16) (fx<= n 128) (nonce-loop nonce (nonce-tbl) 0 n))))
+
+
+  ;; Fast inline decimal integer emitter into !strbuf (u8/u16 fast path for 0..99, fallback to strbuf-push-i64!).
+  (def strbuf-push-i64-fast! ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((and (fx>= v 0) (fx< v 10)) (strbuf-push-byte! sb (fx+ 48 v)))
+      ((and (fx>= v 10) (fx< v 100))
+       (strbuf-push-u16! sb (bytes-u16-at "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899" (fxshl v 1))))
+      (t (strbuf-push-i64! sb v))))
+
+  (def push-json-script-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if (fx< run-start n) (strbuf-push-slice! sb s run-start n) sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 60)
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u003c")))
+          ((fx= b 62)
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u003e")))
+          ((fx= b 38)
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u0026")))
+          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128)
+                (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169)))
+           (let ((esc (if (fx= (byte s (fx+ i 2)) 168) "\\u2028" "\\u2029")))
+             (push-json-script-loop s (fx+ i 3) n (fx+ i 3)
+               (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) esc))))
+          (t (push-json-script-loop s (fx+ i 1) n run-start sb))))))
+
+
+  ;; True iff prefix pfx is a safe URL prefix to which appending decimal digits [-0-9]+ yields a valid safe URL.
+  (def safe-url-int-prefix-p ((pfx str)) -> bool
+    (let ((n (len pfx)))
+      (and (fx>= n 1) (not (html-url-has-bad-byte-p pfx 0 n))
+           (or (html-local-single-slash-p pfx) (equal (html-safe-url pfx) pfx)))))
+)

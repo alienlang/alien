@@ -25,28 +25,47 @@
   (def- control-key-p ((key str)) -> bool
     (or (equal key "_csrf") (equal key "_method")))
 
-  (struct FormAcc (raw core/RawParams) (spellings (map str str)))
+  ;; spellings records ONLY u- prefixed keys (nil when no u- key was seen, avoiding a second map on normal forms).
+  (struct FormAcc (raw core/RawParams) (spellings (? (map str str))))
 
   (def- empty-form () -> FormAcc
-    (make-formacc (core/rawparams-empty) (map)))
+    (make-formacc (core/rawparams-empty) nil))
+
+  ;; True iff s[i..n) is pure ASCII (< 128), proving UTF-8 validity without invoking the full UTF-8 state machine.
+  (def- ascii-clean-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (and (fx= (fxand (bytes-u56-at s i) 36170086419038336) 0) (ascii-clean-p s (fx+ i 7) n)))
+      ((fx>= i n) t)
+      ((fx< (byte s i) 128) (ascii-clean-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Fast UTF-8 validity check: 7-byte SWAR ASCII fast path with full scan/valid-utf8-p fallback.
+  (def- fast-utf8-p ((s str)) -> bool
+    (or (ascii-clean-p s 0 (len s)) (scan/valid-utf8-p s)))
 
   (def- field-add ((acc FormAcc) (spelling str) (value str)) -> (res/Result FormAcc core/ParamErr)
-    (cond
-      ((not (and (scan/valid-utf8-p spelling) (scan/valid-utf8-p value)))
-       (bad 'bad-utf8 "invalid parameter UTF-8"))
-      ((or (fx> (len spelling) (MAX-KEY-BYTES)) (fx>= (core/rawparams-raw-count (formacc-raw acc)) (MAX-FORM-FIELDS)))
-       (bad 'param-limit "too many fields or key too long"))
-      (t
-       (let* ((key (if (string-eq-at spelling 0 "u-") (sub spelling 2 (len spelling)) spelling))
-              (seen (formacc-spellings acc))
-              (old (get seen key)))
-         (cond
-           ((or (equal key "") (fx>= (bytes-find-byte key 0 0) 0)) (bad 'bad-key "empty key or NUL in key"))
-           ((and (not (null old)) (not (equal old spelling)))
-            (res/Err (core/make-paramerr 'spelling-conflict key "ParamSpellingConflict")))
-           ((and (not (null old)) (control-key-p key))
-            (res/Err (core/make-paramerr 'ambiguous-key key "duplicate control parameter")))
-           (t (res/Ok (make-formacc (core/rawparams-add (formacc-raw acc) key value) (put seen key spelling)))))))))
+    (let ((raw (formacc-raw acc)))
+      (cond
+        ((not (and (fast-utf8-p spelling) (fast-utf8-p value)))
+         (bad 'bad-utf8 "invalid parameter UTF-8"))
+        ((or (fx> (len spelling) (MAX-KEY-BYTES)) (fx>= (core/rawparams-raw-count raw) (MAX-FORM-FIELDS)))
+         (bad 'param-limit "too many fields or key too long"))
+        (t
+         (let* ((is-u (string-eq-at spelling 0 "u-"))
+                (key (if is-u (sub spelling 2 (len spelling)) spelling))
+                (already (has (core/rawparams-values raw) key))
+                (sp (formacc-spellings acc))
+                (old (if already (if (null sp) key (or (get sp key) key)) nil)))
+           (cond
+             ((or (equal key "") (fx>= (bytes-find-byte key 0 0) 0)) (bad 'bad-key "empty key or NUL in key"))
+             ((and (not (null old)) (not (equal old spelling)))
+              (res/Err (core/make-paramerr 'spelling-conflict key "ParamSpellingConflict")))
+             ((and already (control-key-p key))
+              (res/Err (core/make-paramerr 'ambiguous-key key "duplicate control parameter")))
+             (t
+              (let ((sp1 (if is-u (put (if (null sp) (map) sp) key spelling) sp)))
+                (res/Ok (make-formacc (core/rawparams-add raw key value) sp1))))))))))
 
   ;; Bound tokenization itself, not only the final multimap. Decode after splitting delimiters.
   (def- plus-copy ((s str) (i i64) (out !strbuf)) -> str
@@ -74,27 +93,33 @@
     (let ((s1 (if (fx< (bytes-find-byte s 0 43) 0) s (plus-copy s 0 (strbuf-new (len s))))))
       (if (fx< (bytes-find-byte s1 0 37) 0) s1 (unescape s1 0 (strbuf-new (len s1))))))
 
-  (def- url-fields ((s str) (i i64) (acc FormAcc)) -> (res/Result core/RawParams core/ParamErr)
-    (if (fx>= i (len s)) (res/Ok (formacc-raw acc))
+  (def- url-fields ((s str) (i i64) (n i64) (acc FormAcc)) -> (res/Result core/RawParams core/ParamErr)
+    (if (fx>= i n) (res/Ok (formacc-raw acc))
       (let* ((amp (bytes-find-byte s i 38))
-             (end (if (fx< amp 0) (len s) amp)))
-        (if (fx= i end) (url-fields s (fx+ end 1) acc)
-          (let* ((field (sub s i end))
-                 (eq-at (bytes-find-byte field 0 61))
-                 (key (decode (if (fx< eq-at 0) field (sub field 0 eq-at))))
-                 (value (if (fx< eq-at 0) "" (decode (sub field (fx+ eq-at 1) (len field))))))
+             (end (if (fx< amp 0) n amp)))
+        (if (fx= i end) (url-fields s (fx+ end 1) n acc)
+          (let* ((eq0 (bytes-find-byte s i 61))
+                 (has-eq (and (fx>= eq0 i) (fx< eq0 end)))
+                 (key (decode (sub s i (if has-eq eq0 end))))
+                 (value (if has-eq (decode (sub s (fx+ eq0 1) end)) "")))
             (if (or (null key) (null value)) (bad 'bad-escape "invalid percent escape")
               (match (field-add acc key value)
                 ((res/Err e) (res/Err e))
-                ((res/Ok next) (url-fields s (fx+ end 1) next)))))))))
+                ((res/Ok next) (url-fields s (fx+ end 1) n next)))))))))
 
   (def params-parse-query ((s str)) -> (res/Result core/RawParams core/ParamErr)
-    (if (fx> (len s) (wt/WEB-MAX-REQ-LINE)) (bad 'too-large "query too large")
-      (url-fields s 0 (empty-form))))
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok (core/rawparams-empty)))
+        ((fx> n (wt/WEB-MAX-REQ-LINE)) (bad 'too-large "query too large"))
+        (t (url-fields s 0 n (empty-form))))))
 
   (def params-parse-form ((s str)) -> (res/Result core/RawParams core/ParamErr)
-    (if (fx> (len s) (wt/WEB-DEFAULT-BODY-BYTES)) (bad 'too-large "form too large")
-      (url-fields s 0 (empty-form))))
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok (core/rawparams-empty)))
+        ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (bad 'too-large "form too large"))
+        (t (url-fields s 0 n (empty-form))))))
 
   (def- multipart-fields ((xs (list upload/MultipartPart)) (acc FormAcc)) -> (res/Result core/RawParams core/ParamErr)
     (if (null xs) (res/Ok (formacc-raw acc))
@@ -157,13 +182,18 @@
              (json-fields obj ks (core/rawparams-empty))))))))
 
   (def params-body-kind ((req wt/WebReq)) -> sym
-    (let* ((ct (or (wt/req-header-get req "content-type") ""))
-           (semi (bytes-find-byte ct 0 59))
-           (media (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) ct (sub ct 0 semi))))))
-      (cond ((equal media "application/x-www-form-urlencoded") 'form)
-            ((equal media "multipart/form-data") 'multipart)
-            ((equal media "application/json") 'json)
-            (t 'other))))
+    (let ((ct (wt/req-header-get req "content-type")))
+      (cond
+        ((null ct) 'other)
+        ((equal ct "application/x-www-form-urlencoded") 'form)
+        ((equal ct "application/json") 'json)
+        (t
+         (let* ((semi (bytes-find-byte ct 0 59))
+                (media (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) ct (sub ct 0 semi))))))
+           (cond ((equal media "application/x-www-form-urlencoded") 'form)
+                 ((equal media "multipart/form-data") 'multipart)
+                 ((equal media "application/json") 'json)
+                 (t 'other)))))))
 
   (def params-parse-body ((req wt/WebReq)) -> (res/Result core/RawParams core/ParamErr)
     (let ((data (match (wt/webreq-body req) ((wt/ReqBytes s) s) ((wt/ReqEmpty) ""))))
@@ -198,20 +228,26 @@
                (t (bad 'bad-method "invalid method override")))))
       (res/Ok method)))
 
-  ;; Return the bit flag (1..64) for a singleton header name (already lowercase or mixed-case), or 0 otherwise.
+  ;; Return the bit flag (1..64) for a singleton header name (checks exact lowercase common names before lowering).
   (def- singleton-bit ((raw str)) -> i64
     (case (len raw)
       (4 (if (or (equal raw "host") (equal (wt/ascii-lower raw) "host")) 1 0))
-      (6 (if (or (equal raw "origin") (equal (wt/ascii-lower raw) "origin")) 2 0))
+      (6 (cond
+           ((equal raw "origin") 2)
+           ((or (equal raw "cookie") (equal raw "accept")) 0)
+           ((equal (wt/ascii-lower raw) "origin") 2)
+           (t 0)))
       (12 (cond
-            ((or (equal raw "content-type") (equal (wt/ascii-lower raw) "content-type")) 8)
-            ((or (equal raw "x-csrf-token") (equal (wt/ascii-lower raw) "x-csrf-token")) 64)
-            (t 0)))
+            ((equal raw "content-type") 8)
+            ((equal raw "x-csrf-token") 64)
+            (t (let ((lo (wt/ascii-lower raw)))
+                 (cond ((equal lo "content-type") 8) ((equal lo "x-csrf-token") 64) (t 0))))))
       (13 (if (or (equal raw "authorization") (equal (wt/ascii-lower raw) "authorization")) 32 0))
       (14 (cond
-            ((or (equal raw "sec-fetch-site") (equal (wt/ascii-lower raw) "sec-fetch-site")) 4)
-            ((or (equal raw "content-length") (equal (wt/ascii-lower raw) "content-length")) 16)
-            (t 0)))
+            ((equal raw "sec-fetch-site") 4)
+            ((equal raw "content-length") 16)
+            (t (let ((lo (wt/ascii-lower raw)))
+                 (cond ((equal lo "sec-fetch-site") 4) ((equal lo "content-length") 16) (t 0))))))
       (else 0)))
 
   ;; Scan request headers for duplicate singleton fields using a 7-bit mask (zero heap allocation).

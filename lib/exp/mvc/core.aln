@@ -91,10 +91,12 @@
     (let ((vs (get (rawparams-values rp) k)))
       (if (null vs) nil vs)))
 
-  ;; Append value v to key k.
+  ;; Append value v to key k (zero append allocation when key is new).
   (def rawparams-add ((rp RawParams) (k str) (v str)) -> RawParams
-    (make-rawparams (put (rawparams-values rp) k (append (rawparams-get-list rp k) (list v)))
-      (fx+ (rawparams-raw-count rp) 1)))
+    (let* ((m (rawparams-values rp))
+           (old (get m k))
+           (next (if (null old) (list v) (append old (list v)))))
+      (make-rawparams (put m k next) (fx+ (rawparams-raw-count rp) 1))))
 
   ;; Fold (key . value) pairs into acc in order.
   (def- rawparams-from-pairs-loop ((ps (list (pair str str))) (acc RawParams)) -> RawParams

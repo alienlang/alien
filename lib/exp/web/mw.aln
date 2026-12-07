@@ -15,8 +15,8 @@
     jwt-profile-verify mw-jwt-auth
     CookieCfg make-cookiecfg cookiecfg-name cookiecfg-key-id cookiecfg-keys cookiecfg-host cookiecfg-tls
     cookiecfg-max-age cookiecfg-same-site
-    cookie-seal cookie-open req-cookie-get
-    csrf-make-token csrf-verify-token csrf-safe-method-p mw-csrf
+    cookie-seal cookie-open cookie-open-with-exp req-cookie-get
+    csrf-make-token csrf-verify-token csrf-verify-and-remask csrf-safe-method-p mw-csrf
     response-sensitive-p mw-gzip)
 
   (import result :as res)
@@ -81,15 +81,38 @@
       (build-wasm-csp nonce (cspcfg-dev-ws-port cfg))
       (build-csp nonce)))
 
-  ;; Attach hardened security headers and configurable CSP to a handler response.
+  ;; True iff header name k is one of the managed security headers (dispatched by byte length first).
+  (def- sec-hdr-name-p ((k str) (tls-p bool)) -> bool
+    (case (len k)
+      (15 (or (equal k "x-frame-options") (equal k "referrer-policy")
+              (let ((lo (wt/ascii-lower k))) (or (equal lo "x-frame-options") (equal lo "referrer-policy")))))
+      (22 (or (equal k "x-content-type-options") (equal (wt/ascii-lower k) "x-content-type-options")))
+      (23 (or (equal k "content-security-policy") (equal (wt/ascii-lower k) "content-security-policy")))
+      (25 (and tls-p (or (equal k "strict-transport-security") (equal (wt/ascii-lower k) "strict-transport-security"))))
+      (else nil)))
+
+  ;; True iff hs contains any managed security header.
+  (def- has-sec-hdr-p ((hs (list (pair str str))) (tls-p bool)) -> bool
+    (and (not (null hs)) (or (sec-hdr-name-p (car (car hs)) tls-p) (has-sec-hdr-p (cdr hs) tls-p))))
+
+  ;; Drop any pre-existing managed security headers from hs in one pass.
+  (def- strip-sec-hdrs ((hs (list (pair str str))) (tls-p bool) (acc (list (pair str str)))) -> (list (pair str str))
+    (cond
+      ((null hs) (reverse acc))
+      ((sec-hdr-name-p (car (car hs)) tls-p) (strip-sec-hdrs (cdr hs) tls-p acc))
+      (t (strip-sec-hdrs (cdr hs) tls-p (cons (car hs) acc)))))
+
+  ;; Attach hardened security headers and configurable CSP to a handler response in a single pass.
   (def- apply-sec-headers ((r0 wt/WebResp) (env wt/ReqEnv) (tls-p bool) (cfg CspCfg)) -> wt/WebResp
-    (let* ((r1 (wt/resp-with-header r0 "x-content-type-options" "nosniff"))
-           (r2 (wt/resp-with-header r1 "x-frame-options" "DENY"))
-           (r3 (wt/resp-with-header r2 "referrer-policy" "strict-origin-when-cross-origin"))
-           (r4 (wt/resp-with-header r3 "content-security-policy" (csp-policy-str-opt (wt/reqenv-nonce env) cfg))))
-      (if tls-p
-        (wt/resp-with-header r4 "strict-transport-security" "max-age=63072000; includeSubDomains")
-        r4)))
+    (let* ((hs0 (wt/webresp-headers r0))
+           (base (if (has-sec-hdr-p hs0 tls-p) (strip-sec-hdrs hs0 tls-p nil) hs0))
+           (h1 (cons (cons "x-content-type-options" "nosniff") base))
+           (h2 (cons (cons "x-frame-options" "DENY") h1))
+           (h3 (cons (cons "referrer-policy" "strict-origin-when-cross-origin") h2))
+           (h4 (cons (cons "content-security-policy" (csp-policy-str-opt (wt/reqenv-nonce env) cfg)) h3))
+           (h5 (if tls-p (cons (cons "strict-transport-security" "max-age=63072000; includeSubDomains") h4) h4)))
+      (wt/make-webresp (wt/webresp-status r0) h5 (wt/webresp-trailers r0)
+        (wt/webresp-body r0) (wt/webresp-raw-html-unsafe r0))))
 
   ;; Attach hardened security headers and default CSP (plus HSTS when tls-p is truthy) directly with zero closures.
   (def apply-security-headers ((r0 wt/WebResp) (env wt/ReqEnv) (tls-p bool)) -> wt/WebResp
@@ -213,6 +236,108 @@
     (max-age i64))
 
   ;; Verify a compact JWT strictly against a pinned JwtProfile, failing closed when now-unix <= 0!
+  ;; Skip ASCII JSON whitespace starting at i.
+  (def- jwt-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          (jwt-skip-ws s (fx+ i 1) n) i))))
+
+  ;; End quote index of an unescaped RFC 8259 JSON string starting at i (rejects controls < 32 and escapes).
+  (def- jwt-simple-str-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((b (byte s i)))
+        (cond ((fx= b 34) i) ((or (fx= b 92) (fx< b 32)) -1) (t (jwt-simple-str-end s (fx+ i 1) n))))))
+
+  ;; Check every byte in s[i..end) is ASCII digit 0..9.
+  (def- jwt-digits-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((b (byte s i)))
+        (and (fx>= b 48) (fx<= b 57) (jwt-digits-loop s (fx+ i 1) end)))))
+
+  ;; True iff s[i..end) is a valid RFC 8259 non-negative integer (1..18 digits, no leading zeros unless "0").
+  (def- jwt-nonneg-digits-p ((s str) (i i64) (end i64)) -> bool
+    (let ((d (fx- end i)))
+      (and (fx>= d 1) (fx<= d 18) (or (fx= d 1) (not (fx= (byte s i) 48))) (jwt-digits-loop s i end))))
+
+  ;; Scan end of a strict non-negative integer token (digits only), returning -1 on any non-digit / leading zero.
+  (def- jwt-scan-int-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57)) (jwt-scan-int-end s (fx+ i 1) n) i))))
+
+  ;; End index of a flat RFC 8259 scalar value (simple string, nonneg integer, true/false/null); -1 triggers fallback.
+  (def- jwt-skip-flat-val ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (let ((e (jwt-simple-str-end s (fx+ i 1) n))) (if (fx< e 0) -1 (fx+ e 1))))
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((e (jwt-scan-int-end s i n)))
+             (if (jwt-nonneg-digits-p s i e) e -1)))
+          ((and (fx<= (fx+ i 4) n) (or (string-eq-at s i "true") (string-eq-at s i "null"))) (fx+ i 4))
+          ((and (fx<= (fx+ i 5) n) (string-eq-at s i "false")) (fx+ i 5))
+          (t -1)))))
+
+  ;; Bit flag (1..64) for canonical flat JWT claim names, or 0 for any unknown key (triggers json/parse-unique fallback).
+  (def- jwt-known-key-bit ((s str) (p i64) (klen i64)) -> i64
+    (cond
+      ((not (fx= klen 3)) 0)
+      ((string-eq-at s p "iss") 1)
+      ((string-eq-at s p "aud") 2)
+      ((string-eq-at s p "sub") 4)
+      ((string-eq-at s p "exp") 8)
+      ((string-eq-at s p "iat") 16)
+      ((string-eq-at s p "nbf") 32)
+      ((string-eq-at s p "jti") 64)
+      (t 0)))
+
+  ;; Scan verified flat canonical JWT JSON object with 7-bit uniqueness mask; any duplicate/unknown/nested/malformed returns nil -> fallback.
+  (def- jwt-scan-flat ((s str) (i i64) (n i64) (seen i64) (sub-v (? str)) (after-comma bool)) -> (? str)
+    (let ((p (jwt-skip-ws s i n)))
+      (cond
+        ((fx>= p n) nil)
+        ((fx= (byte s p) 125)
+         (if (and (not after-comma) (fx= (jwt-skip-ws s (fx+ p 1) n) n)
+                  (not (fx= (fxand seen 8) 0)) (not (null sub-v)))
+           sub-v nil))
+        ((not (fx= (byte s p) 34)) nil)
+        (t
+         (let ((ke (jwt-simple-str-end s (fx+ p 1) n)))
+           (if (fx< ke 0) nil
+             (let* ((kbit (jwt-known-key-bit s (fx+ p 1) (fx- ke (fx+ p 1))))
+                    (colon (jwt-skip-ws s (fx+ ke 1) n)))
+               (if (or (fx= kbit 0) (not (fx= (fxand seen kbit) 0)) (fx>= colon n) (not (fx= (byte s colon) 58)))
+                 nil
+                 (let* ((vs (jwt-skip-ws s (fx+ colon 1) n))
+                        (ve (jwt-skip-flat-val s vs n)))
+                   (if (fx< ve 0) nil
+                     (let* ((is-exp (fx= kbit 8))
+                            (is-sub (fx= kbit 4))
+                            (exp-ok (if is-exp (jwt-nonneg-digits-p s vs ve) t))
+                            (next-sub (if is-sub
+                                        (if (and (fx>= (fx- ve vs) 2) (fx= (byte s vs) 34))
+                                          (sub s (fx+ vs 1) (fx- ve 1))
+                                          nil)
+                                        sub-v))
+                            (after (jwt-skip-ws s ve n))
+                            (seen1 (fxor seen kbit)))
+                       (cond
+                         ((or (not exp-ok) (and is-sub (null next-sub)) (fx>= after n)) nil)
+                         ((fx= (byte s after) 44) (jwt-scan-flat s (fx+ after 1) n seen1 next-sub t))
+                         ((fx= (byte s after) 125)
+                          (if (and (fx= (jwt-skip-ws s (fx+ after 1) n) n)
+                                   (not (fx= (fxand seen1 8) 0)) (not (null next-sub)))
+                            next-sub nil))
+                         (t nil)))))))))))))
+
+  ;; Fast-path extraction of verified sub (after confirming unique keys & nonneg integer exp) from flat JWT JSON; nil => fallback.
+  (def- jwt-fast-exp-sub ((s str)) -> (? str)
+    (let* ((n (len s)) (p (jwt-skip-ws s 0 n)))
+      (if (and (fx< p n) (fx= (byte s p) 123))
+        (jwt-scan-flat s (fx+ p 1) n 0 nil nil)
+        nil)))
+
   (def jwt-profile-verify ((prof JwtProfile) (token str) (now-unix i64)) -> (res/Result str str)
     (if (fx<= now-unix 0)
       (res/Err "jwt: trusted wall-clock time unavailable (fail-closed)")
@@ -225,16 +350,21 @@
         (match (webauth/jwt-verify-opts alg-s (jwtprofile-key prof) token opts)
           ((res/Err e) (res/Err e))
           ((res/Ok payload-json)
-           (let ((pr (json/parse-unique payload-json)))
-             (if (not (car pr))
-               (res/Err "jwt: invalid payload JSON")
-               (let* ((claims (cdr pr))
-                      (exp-v (json/json-get-int claims "exp" -1))
-                      (sub-v (json/json-get-str claims "sub" "")))
-                 (cond
-                   ((fx< exp-v 0) (res/Err "jwt: exp claim is mandatory"))
-                   ((fx= (len sub-v) 0) (res/Err "jwt: sub claim is mandatory"))
-                   (t (res/Ok sub-v)))))))))))
+           (let ((fast (jwt-fast-exp-sub payload-json)))
+             (if (not (null fast))
+               (if (fx= (len fast) 0)
+                 (res/Err "jwt: sub claim is mandatory")
+                 (res/Ok fast))
+               (let ((pr (json/parse-unique payload-json)))
+                 (if (not (car pr))
+                   (res/Err "jwt: invalid payload JSON")
+                   (let* ((claims (cdr pr))
+                          (exp-v (json/json-get-int claims "exp" -1))
+                          (sub-v (json/json-get-str claims "sub" "")))
+                     (cond
+                       ((fx< exp-v 0) (res/Err "jwt: exp claim is mandatory"))
+                       ((fx= (len sub-v) 0) (res/Err "jwt: sub claim is mandatory"))
+                       (t (res/Ok sub-v)))))))))))))
 
   ;; Extract Bearer token from Authorization header, or nil if absent/malformed.
   (def- extract-bearer ((req wt/WebReq)) -> (? str)
@@ -330,8 +460,8 @@
                                "; SameSite=" ss
                                "; Max-Age=" (str ma))))))))))))
 
-  ;; Open and authenticate a sealed cookie value, failing closed when now-unix <= 0 and verifying exp in AEAD plaintext.
-  (def cookie-open ((cfg CookieCfg) (val str) (now-unix i64)) -> (res/Result str str)
+  ;; Open and authenticate a sealed cookie value, returning (exp-unix . payload) on success.
+  (def cookie-open-with-exp ((cfg CookieCfg) (val str) (now-unix i64)) -> (res/Result (pair i64 str) str)
     (if (fx<= now-unix 0)
       (res/Err "cookie: trusted wall-clock time unavailable (fail-closed)")
       (let ((dot (bytes-find-byte val 0 46)))
@@ -361,7 +491,13 @@
                               (cond
                                 ((null exp-u) (res/Err "cookie: malformed expiry"))
                                 ((fx>= now-unix exp-u) (res/Err "cookie: expired"))
-                                (t (res/Ok (sub framed (fx+ bar 1) (len framed))))))))))))))))))))
+                                (t (res/Ok (cons exp-u (sub framed (fx+ bar 1) (len framed)))))))))))))))))))))
+
+  ;; Open and authenticate a sealed cookie value, failing closed when now-unix <= 0 and verifying exp in AEAD plaintext.
+  (def cookie-open ((cfg CookieCfg) (val str) (now-unix i64)) -> (res/Result str str)
+    (match (cookie-open-with-exp cfg val now-unix)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (cdr pr)))))
 
   ;; Scan Cookie header string for name=value pairs separated by ';'.
   (def- cookie-scan ((s str) (pos i64) (n i64) (want str)) -> (? str)
@@ -418,8 +554,33 @@
     (if (not (fx= (len mask32) 32))
       (res/Err "csrf: mask must be 32 bytes")
       (let* ((mac (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id)))
-             (masked (xor-bytes-loop mask32 mac 0 32 (strbuf-new 32))))
-        (res/Ok (crypto/base64url-nopad-encode (cat mask32 masked))))))
+             (frame (strbuf-to-str (push-xor32! (strbuf-push-str! (strbuf-new 64) mask32) mask32 0 mac 0))))
+        (res/Ok (crypto/base64url-nopad-encode frame)))))
+
+  ;; XOR 32 bytes a[ao..ao+32) with b[bo..bo+32) into sb using 4x 7-byte u56 + 1x 4-byte u32 stores (5 ops vs 32).
+  (def- push-xor32! ((sb !strbuf) (a str) (ao i64) (b str) (bo i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-u56! sb (fxxor (bytes-u56-at a ao) (bytes-u56-at b bo))))
+           ((s2 !strbuf) (strbuf-push-u56! s1 (fxxor (bytes-u56-at a (fx+ ao 7)) (bytes-u56-at b (fx+ bo 7)))))
+           ((s3 !strbuf) (strbuf-push-u56! s2 (fxxor (bytes-u56-at a (fx+ ao 14)) (bytes-u56-at b (fx+ bo 14)))))
+           ((s4 !strbuf) (strbuf-push-u56! s3 (fxxor (bytes-u56-at a (fx+ ao 21)) (bytes-u56-at b (fx+ bo 21))))))
+      (strbuf-push-u32! s4 (fxxor (bytes-u32-at a (fx+ ao 28)) (bytes-u32-at b (fx+ bo 28))))))
+
+  ;; Constant-time verify a masked CSRF token against (secret, session-id) and return a fresh BREACH-masked token
+  ;; using new-mask32 from the single computed HMAC-SHA256, or nil on verification failure.
+  (def csrf-verify-and-remask ((secret str) (session-id str) (token str) (new-mask32 str)) -> (? str)
+    (if (not (fx= (len new-mask32) 32))
+      nil
+      (match (crypto/base64url-nopad-decode token)
+        ((res/Err _) nil)
+        ((res/Ok raw)
+         (if (not (fx= (len raw) 64))
+           nil
+           (let* ((unmasked (strbuf-to-str (push-xor32! (strbuf-new 32) raw 0 raw 32)))
+                  (expected (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id))))
+             (if (crypto/ct-eq unmasked expected)
+               (let ((frame (strbuf-to-str (push-xor32! (strbuf-push-str! (strbuf-new 64) new-mask32) new-mask32 0 expected 0))))
+                 (crypto/base64url-nopad-encode frame))
+               nil)))))))
 
   ;; Constant-time verify a masked CSRF token against (secret, session-id).
   (def csrf-verify-token ((secret str) (session-id str) (token str)) -> bool

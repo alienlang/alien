@@ -11,6 +11,12 @@
 (import exp.mvc.changeset :as chg)
 (import exp.mvc.controller :as ctl)
 (import exp.mvc.core :as core)
+(import exp.mvc.form :as form)
+(import exp.mvc.schema :as sch)
+(import exp.mvc.session :as sess)
+(import exp.crypto :as crypto)
+(import exp.web.auth :as auth)
+(import exp.web.mw :as mw)
 (import exp.mvc.migrate :as mig)
 (import exp.mvc.model :as mdl)
 (import exp.mvc.params :as params)
@@ -31,11 +37,21 @@
   (:col label str :permit (create update) :expose t :validate ((required) (length 1 128)))
   (:unique-index code))
 
+(mdl/defmodel P6FastPost
+  (:table-id 21)
+  (:pk id i64 :auto t :expose t)
+  (:col title str :permit (create) :expose t :validate ((required) (length 1 200)))
+  (:col body str :permit (create) :expose t :validate ((required) (length 1 500))))
+
 (mig/defmigration m-p6-init (:version 1) (:schema-key "p6-test:v1")
   (:up (lambda ((tx db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
-         (db/db-txn-create-table tx (p6item-schema)))))
+         (match (db/db-txn-create-table tx (p6item-schema))
+           ((res/Err e) (res/Err e))
+           ((res/Ok tx1) (db/db-txn-create-table tx1 (p6fastpost-schema)))))))
 
 ;; Fail immediately with a clear diagnostic when a check does not hold.
+(def- has-sub ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
+
 (def- chk ((name str) (ok bool)) -> bool
   (if ok t (error (cat "FAIL mvc_p6_perf_test: " name))))
 
@@ -373,6 +389,211 @@
       (chk "drain-shards-stopped" (and stop0 stop1)))))
 
 ;; Entry point returning 42 when every Phase 6 fast-path regression check passes.
+
+;; View exercising DxPrefixInt (:id and :href), DxLitEnd, and zero-reverse forward FlatAcc.
+(v/defview p6b-fwd-view ((xs (list P6FastPost)))
+  (:section :class "list"
+    (:for (p P6FastPost) xs
+      (:article :id (cat "post-" (str (p6fastpost-id p)))
+        (:a :href (cat "/posts/" (str (p6fastpost-id p))) (p6fastpost-title p))
+        (:p (p6fastpost-body p))))))
+
+;; Format one integer via exp.mvc.schema/mvc__jv-i64! to check exact parity with (str v).
+(def- jv-i64-str ((v i64)) -> str
+  (strbuf-to-str (sch/mvc__jv-i64! (strbuf-new 32) "" v)))
+
+;; Verify Phase 6B SWAR ascii-lower, single-pass security headers, JWT fast-path & fallback, cookie-exp, and SWAR CSRF.
+(def- test-p6b-web-headers-csrf-jwt () -> bool (!fs-ro)
+  (let* ((lo-ok (and (equal (wt/ascii-lower "") "")
+                     (equal (wt/ascii-lower "abcdefg") "abcdefg")
+                     (equal (wt/ascii-lower "@AZ[az09") "@az[az09")
+                     (equal (wt/ascii-lower "X-Content-Type-Options") "x-content-type-options")
+                     (equal (wt/ascii-lower "caf\xc3\x89-HEADER-1234567") "caf\xc3\x89-header-1234567")))
+         (r0 (wt/resp-with-header (wt/resp-text 200 "ok") "X-Frame-Options" "SAMEORIGIN"))
+         (env (wt/make-reqenv 1700000100 100 "abcdefghijklmnop" nil "" ""))
+         (r1 (mw/apply-security-headers r0 env t))
+         (hs1 (wt/webresp-headers r1))
+         (sec-ok (and (fx= (len hs1) 6)
+                      (equal (cdr (car hs1)) "max-age=63072000; includeSubDomains")))
+         (key "0123456789abcdef0123456789abcdef")
+         (prof (mw/make-jwtprofile (mw/PinHs256) key "iss1" "aud1" 3600))
+         (t-flat (match (auth/jwt-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"u42\",\"iat\":1700000000,\"exp\":1700003600}")
+                   ((res/Ok tk) tk) ((res/Err e) (error e))))
+         (t-nest (match (auth/jwt-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"meta\":{\"a\":1},\"sub\":\"u\\n9\",\"iat\":1700000000,\"exp\":1700003600}")
+                   ((res/Ok tk) tk) ((res/Err e) (error e))))
+         (t-nosub (match (auth/jwt-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"iat\":1700000000,\"exp\":1700003600}")
+                    ((res/Ok tk) tk) ((res/Err e) (error e))))
+         (m1 (sys-random-bytes 32)) (m2 (sys-random-bytes 32))
+         (sid "AAAAAAAAAAAAAAAAAAAAAA")
+         (tok1 (match (mw/csrf-make-token key sid m1) ((res/Ok tk) tk) ((res/Err e) (error e))))
+         (tok2 (mw/csrf-verify-and-remask key sid tok1 m2))
+         (tok-bad (mw/csrf-verify-and-remask key "QQQQQQQQQQQQQQQQQQQQQA" tok1 m2))
+         (cc (mw/make-cookiecfg "sid" "k1" (put (map) "k1" key) "127.0.0.1" nil 3600 "Lax"))
+         (sealed (match (mw/cookie-seal cc "123456789012" "hello" 1700000000) ((res/Ok s) s) ((res/Err e) (error e))))
+         (cval (sub sealed 4 (bytes-find-byte sealed 0 59)))
+         (opened (mw/cookie-open-with-exp cc cval 1700000100)))
+    (and
+      (chk "p6b-swar-ascii-lower" lo-ok)
+      (chk "p6b-single-pass-sec-headers" sec-ok)
+      (chk "p6b-jwt-flat-fast-path" (match (mw/jwt-profile-verify prof t-flat 1700000100) ((res/Ok u) (equal u "u42")) (_ nil)))
+      (chk "p6b-jwt-nested-escaped-fallback" (match (mw/jwt-profile-verify prof t-nest 1700000100) ((res/Ok u) (equal u "u\n9")) (_ nil)))
+      (chk "p6b-jwt-missing-sub-rejected" (match (mw/jwt-profile-verify prof t-nosub 1700000100) ((res/Err _) t) (_ nil)))
+      (chk "p6b-swar-csrf-remask-ok" (and (not (null tok2)) (mw/csrf-verify-token key sid tok2) (null tok-bad)))
+      (chk "p6b-cookie-open-with-exp" (match opened ((res/Ok pr) (and (fx= (car pr) 1700003600) (equal (cdr pr) "hello"))) (_ nil))))))
+
+;; Verify Phase 6B zero-spellings form parser, fast form emitters, DxPrefixInt/forward FlatAcc, and fast i64 JSON.
+(def- test-p6b-params-form-view-schema () -> bool
+  (let* ((f-ok (params/params-parse-form "title=Hello+World&body=ok"))
+         (f-c1 (params/params-parse-form "title=a&u-title=b"))
+         (f-c2 (params/params-parse-form "u-title=a&title=b"))
+         (f-dup (params/params-parse-form "_csrf=a&_csrf=b"))
+         (f-utf8 (params/params-parse-form "title=caf%C3%A9"))
+         (f-badu (params/params-parse-form "title=%FF"))
+         (cs (chg/cs-add-error (chg/cs-for-create 'P6FastPost (make-p6fastpost 1 "" "" 1)) "title" "req" "<bad>"))
+         (fb (form/form-close
+               (form/form-submit
+                 (form/form-field-errors
+                   (form/form-textarea
+                     (form/form-text-input
+                       (form/form-label (form/form-open (html/html-builder-new) "/posts" "PATCH" "tok<1>") "title" "Title")
+                       "title" "v\"1")
+                     "body" "b<2>")
+                   cs "title")
+                 "Save")))
+         (fhtml (html/safehtml-bytes (html/html-sb-finish fb)))
+         (items (list (make-p6fastpost 1 "First <1>" "Body 1" 1) (make-p6fastpost 2 "Second & 2" "Body 2" 1)))
+         (vhtml (html/safehtml-bytes (p6b-fwd-view items)))
+         (jv-ok (and (equal (jv-i64-str 0) "0") (equal (jv-i64-str 7) "7") (equal (jv-i64-str 42) "42")
+                     (equal (jv-i64-str 999) "999") (equal (jv-i64-str 12345) "12345")
+                     (equal (jv-i64-str 1700000000) "1700000000") (equal (jv-i64-str -42) "-42")
+                     (equal (jv-i64-str 1099511627776) "1099511627776")))
+         (bad-pk (packed->p6fastpost "short" 0)))
+    (and
+      (chk "p6b-form-normal-ok" (match f-ok ((res/Ok _) t) (_ nil)))
+      (chk "p6b-form-conflict-plain-then-u" (match f-c1 ((res/Err e) (eq (core/paramerr-code e) 'spelling-conflict)) (_ nil)))
+      (chk "p6b-form-conflict-u-then-plain" (match f-c2 ((res/Err e) (eq (core/paramerr-code e) 'spelling-conflict)) (_ nil)))
+      (chk "p6b-form-dup-csrf-rejected" (match f-dup ((res/Err e) (eq (core/paramerr-code e) 'ambiguous-key)) (_ nil)))
+      (chk "p6b-form-utf8-ok" (match f-utf8 ((res/Ok _) t) (_ nil)))
+      (chk "p6b-form-bad-utf8-rejected" (match f-badu ((res/Err e) (eq (core/paramerr-code e) 'bad-utf8)) (_ nil)))
+      (chk "p6b-fast-form-patch-xss-safe"
+        (and (has-sub fhtml "name=\"u-_method\" value=\"PATCH\"")
+             (has-sub fhtml "value=\"tok&lt;1&gt;\"")
+             (has-sub fhtml "id=\"u-title\"")
+             (has-sub fhtml "value=\"v&quot;1\"")
+             (has-sub fhtml "&lt;bad&gt;")))
+      (chk "p6b-dx-prefix-int-and-fwd-view"
+        (and (has-sub vhtml "id=\"u-post-1\"")
+             (has-sub vhtml "href=\"/posts/1\"")
+             (has-sub vhtml "First &lt;1&gt;")
+             (has-sub vhtml "id=\"u-post-2\"")
+             (has-sub vhtml "href=\"/posts/2\"")
+             (has-sub vhtml "Second &amp; 2")))
+      (chk "p6b-jv-i64-fast-parity" jv-ok)
+      (chk "p6b-packed-decoder-trunc-rejected" (match bad-pk ((res/Err _) t) (_ nil))))))
+
+;; Seed n rapid unindexed posts (> 16 triggers behind-mask burst coalescing & bulk staging, > 4 KiB triggers multi-chunk streaming).
+(def- seed-burst-posts ((repo mdl/MvcRepo) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx> i n) t
+    (let* ((pad "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+           (raw (core/rawparams-from-pairs (list (cons "title" (cat "Burst-" (str i) "-" pad)) (cons "body" (cat "Body-" (str i) "-" pad))))))
+      (match (p6fastpost-permit-create raw)
+        ((res/Err _) nil)
+        ((res/Ok perm)
+         (match (p6fastpost-create! repo (p6fastpost-changeset-create perm))
+           ((res/Err _) nil)
+           ((res/Ok _) (seed-burst-posts repo (fx+ i 1) n))))))))
+
+;; Verify Phase 6B behind-mask burst coalescing, multi-chunk streaming decode, and no-rev-pid sentinel fail-closed revocation!
+(def- test-p6b-burst-chunks-and-norev () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((ddb0 (match (mig/disk-db-create "" "66778899aabbccdd" (mig/DurableMemory) 100000) ((res/Ok d) d) (_ (error "ddb"))))
+         (mr (mig/migrate-up! ddb0 (list (m-p6-init)) 1700001000))
+         (repo (match (mdl/mvc-repo-start (car mr) (list (p6item-table-meta) (p6fastpost-table-meta)) 2 nil) ((res/Ok r) r) (_ (error "repo"))))
+         ;; Anonymous check hits 5ns no-rev-pid fast path before any revocation
+         (anon-pre (mdl/repo-check-session-auth repo 0 0 "sid-burst-test-1234567" 1700001010))
+         ;; Sustained burst of 36 large writes (>16 -> behind-mask active; >8 KiB -> multi-chunk streaming!)
+         (seeded (seed-burst-posts repo 1 36))
+         ;; Multi-chunk whole-row streaming read immediately syncs behind Reader and returns all 36 rows in order!
+         (page (p6fastpost-paginate-after repo 0 50))
+         ;; Fire another burst of 20 writes so Readers go behind again, THEN revoke SID via RevokeBarrier!
+         (seeded2 (seed-burst-posts repo 37 56))
+         (rev (mdl/repo-revoke-sid! repo 0 "sid-burst-test-1234567" 1700090000))
+         ;; Post-revoke anonymous check MUST fail closed with RepoErrConflict (no-rev-pid killed + Readers caught up!)
+         (anon-post (mdl/repo-check-session-auth repo 0 0 "sid-burst-test-1234567" 1700001020))
+         (f56 (p6fastpost-find repo 56))
+         (stopped (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "p6b-norev-anon-validation-before-revoke" (match anon-pre ((res/Err (core/RepoErrValidation _)) t) (_ nil)))
+      (chk "p6b-burst-36-seeded" seeded)
+      (chk "p6b-multi-chunk-stream-36-rows"
+        (match page ((res/Ok xs) (and (fx= (len xs) 36) (fx= (p6fastpost-id (car xs)) 1))) (_ nil)))
+      (chk "p6b-burst-56-seeded" seeded2)
+      (chk "p6b-revoke-barrier-while-behind-ok" (match rev ((res/Ok _) t) (_ nil)))
+      (chk "p6b-norev-killed-and-revoked-sid-rejected" (match anon-post ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+      (chk "p6b-find-56-after-barrier" (match f56 ((res/Ok r) (fx= (p6fastpost-id r) 56)) (_ nil)))
+      (chk "p6b-repo-stopped-clean" (and stopped (mdl/mvc-repo-stopped-p repo))))))
+
+
+;; View exercising polymorphic DxPfxVal with BOTH i64 and non-i64 (str) operands + unsafe URL rejection!
+(v/defview p6b-poly-pfx-view ((n i64) (s str))
+  (:article :id (cat "id-" (str n)) :data-tag "ok"
+    (:a :href (cat "/items/" (str n)) "int")
+    (:a :href (cat "/users/" (str s)) "str")
+    (:a :href (cat "javascript:alert(" (str n)) "xss")))
+
+;; Verify all Round 1 adversarial review seals (JWT syntax/dup keys, PreVerified Origin binding,
+;; DxPfxVal non-i64 & URL XSS safety, form nesting/depth parity, SI lease rejection in bulk put, trailing packed bytes).
+
+;; Raw HS256 JWT signer for adversarial wire-payload tests (bypasses jwt-sign-hs256 claim validation).
+(def- raw-sign-hs256 ((key str) (payload str)) -> str
+  (let* ((hdr (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+         (pl (crypto/base64url-nopad-encode payload))
+         (inp (cat hdr "." pl))
+         (sig (crypto/base64url-nopad-encode (crypto/hmac-sha256 key inp))))
+    (cat inp "." sig)))
+
+(def- test-p6b-review-seals () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((key "0123456789abcdef0123456789abcdef")
+         (prof (mw/make-jwtprofile (mw/PinHs256) key "iss1" "aud1" 3600))
+         (t-dup (raw-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"a\",\"sub\":\"b\",\"exp\":1700003600}"))
+         (t-garb (raw-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"a\",\"exp\":1700003600}GARB"))
+         (t-comma (raw-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"a\",\"exp\":1700003600,}"))
+         (t-lead0 (raw-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"a\",\"exp\":01700003600}"))
+         ;; Polymorphic DxPfxVal with i64, str, and blocked javascript: URL!
+         (phtml (html/safehtml-bytes (p6b-poly-pfx-view 7 "bob<1>")))
+         ;; Nested <form> via html-sb-embed must be refused because fast form-open sets form-depth & contains-form!
+         (inner-f (html/html-sb-finish (form/form-close (form/form-open (html/html-builder-new) "/b" "POST" "t2"))))
+         (nf (html/safehtml-bytes (html/html-sb-finish
+               (form/form-close (html/html-sb-embed (form/form-open (html/html-builder-new) "/a" "POST" "t1") inner-f)))))
+         ;; SI lease-id != 0 must fail closed in stage-unindexed-auto-puts
+         (ddb0 (match (mig/disk-db-create "" "seal-si-test" (mig/DurableMemory) 100000) ((res/Ok d) d) (_ (error "ddb"))))
+         (snap0 (mig/diskdb-snap (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000))))
+         (tx-si (db/db-txn-begin snap0 99 1700005000))
+         (si-rej (rf/stage-unindexed-auto-puts tx-si (p6fastpost-table-id) 0 nil))
+         ;; Trailing garbage bytes in packed chunk must be rejected!
+         (bad-trail (mdl/mvc__decode-packed-list-chunks (res/Ok (list (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                                                          (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) "EXTRA")))
+                      packed->p6fastpost))
+         ;; Overlong 20-digit decimal in session payload must fail cleanly without fixnum overflow!
+         (cc (mw/make-cookiecfg "sid" "k1" (put (map) "k1" key) "127.0.0.1" nil 3600 "Lax"))
+         (s-big (match (mw/cookie-seal cc "123456789012" "{\"sid\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"uid\":0,\"ep\":0,\"abs\":99999999999999999999}" 1700000000)
+                  ((res/Ok s) s) ((res/Err e) (error e))))
+         (cval-big (sub s-big 4 (bytes-find-byte s-big 0 59))))
+    (and
+      (chk "seal-jwt-dup-key-rejected" (match (mw/jwt-profile-verify prof t-dup 1700000100) ((res/Err _) t) (_ nil)))
+      (chk "seal-jwt-trailing-garbage-rejected" (match (mw/jwt-profile-verify prof t-garb 1700000100) ((res/Err _) t) (_ nil)))
+      (chk "seal-jwt-trailing-comma-rejected" (match (mw/jwt-profile-verify prof t-comma 1700000100) ((res/Err _) t) (_ nil)))
+      (chk "seal-jwt-leading-zero-exp-rejected" (match (mw/jwt-profile-verify prof t-lead0 1700000100) ((res/Err _) t) (_ nil)))
+      (chk "seal-poly-pfx-i64-and-str-and-xss-blocked"
+        (and (has-sub phtml "id=\"u-id-7\"")
+             (has-sub phtml "href=\"/items/7\"")
+             (has-sub phtml "href=\"/users/bob&lt;1&gt;\"")
+             (has-sub phtml "href=\"#blocked-url\"")
+             (not (has-sub phtml "javascript:"))))
+      (chk "seal-nested-form-refused" (not (has-sub nf "action=\"/b\"")))
+      (chk "seal-si-lease-rejected-in-bulk" (match si-rej ((res/Err _) t) (_ nil)))
+      (chk "seal-trailing-chunk-bytes-rejected" (match bad-trail ((res/Err _) t) (_ nil)))
+      (chk "seal-20-digit-session-no-overflow" (match (sess/session-cookie-open cc cval-big 1700000100) ((res/Err _) t) (_ nil))))))
+
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (and
     (test-swar-escaping)
@@ -381,6 +602,10 @@
     (test-h1-reuse-and-headers)
     (test-repo-cache-group-revoke)
     (test-disk-group-commit)
-    (test-sharded-drain-simultaneous))
+    (test-sharded-drain-simultaneous)
+    (test-p6b-web-headers-csrf-jwt)
+    (test-p6b-params-form-view-schema)
+    (test-p6b-burst-chunks-and-norev)
+    (test-p6b-review-seals))
   (print "PASS mvc_p6_perf_test")
   42)
