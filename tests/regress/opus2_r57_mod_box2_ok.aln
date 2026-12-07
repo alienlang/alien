@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R57 (Neon R56 MED-1): the module rewriter classified a spec-shaped annotation without the top-level types or
+;; an `:as`-imported head, so `(Box2 Elem (vec Elem))` over a two-parameter `Box2` read as a refinement of `Box2` and
+;; its `(vec Elem)` argument was rewritten as an expression calling the module's private `vec` helper ("unknown
+;; parameterized type m/vec"). Both type applications stay types.
+(struct (Box2 a b) (fst a) (snd b))
+(struct Elem (v i64))
+(module pa
+  (export Pair2 make-pair2 pair2-snd)
+  (struct (Pair2 x y) (fst x) (snd y)))
+(module m
+  (import pa :as ga)
+  (export Wrap Wrap2 mk mk2)
+  (def- vec ((x i64)) -> i64 x)
+  (type Wrap (Box2 Elem (vec Elem)))
+  (type Wrap2 (ga/Pair2 Elem (vec Elem)))
+  (def mk ((w Wrap)) -> i64 (elem-v (at (box2-snd w) 0)))
+  (def mk2 ((w Wrap2)) -> i64 (elem-v (at (ga/pair2-snd w) 0))))
+(import m)
+(import pa)
+(def main () -> (list i64)
+  (list (m/mk (make-box2 (make-elem 1) (vec (make-elem 42))))
+    (m/mk2 (pa/make-pair2 (make-elem 1) (vec (make-elem 43))))))

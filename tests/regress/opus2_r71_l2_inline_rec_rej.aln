@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R71 (R70 LOW-2): a field of an inline record typed with a refined alias, `(record (:port Even))`, takes the
+;; use-site hygiene check, so a parameter `even-p` cannot waive `Even` on the odd port 3.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((even-p (fn (i64) bool)) (r (record (:port Even)))) -> i64 (get r ':port))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t) (map ':port 3)))

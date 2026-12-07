@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R61 (Neon R60 HIGH-2): a required trait method's contract clauses run inside every impl, where its
+;; parameters are bound, but the hygiene walker visited them as plain code. A refined lambda in the `requires` whose
+;; `NonEmptyStr` guard calls `len` was therefore not checked against the trait parameter `len`, and the impl's carried
+;; copy called that parameter: `--check-contracts` accepted "" (a `(len i64)` parameter failed to compile, an untyped
+;; one trapped "Not callable" on valid data). The capture is a compile-time error. alien-eval models no lambda guard.
+(type NonEmptyStr (str s (> (len s) 0)))
+(def mk-any ((v any)) -> any v)
+(trait (C a)
+  (mk ((x a) (len (fn (any) i64))) -> i64
+    (requires (progn (funcall (lambda ((s NonEmptyStr)) -> i64 7) (mk-any "")) t))))
+(impl (C i64)
+  (def mk ((x i64) (len (fn (any) i64))) -> i64 x))
+(def main () -> i64 (mk 42 (lambda ((s any)) -> i64 1)))

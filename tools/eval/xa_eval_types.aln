@@ -496,8 +496,10 @@
     et))
 
 ;; Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
+;; The written annotation alone is also checked for a refinement binder naming a type parameter (`xae-t12-chk-binder-tp-own`).
 (def xae-validate-and-expand-type-opts (texpr smap tpset effset allow-val)
   (progn
+    (xae-t12-chk-binder-tp-own texpr smap tpset)
     (xae-validate-type-expr texpr smap tpset effset nil allow-val)
     (let ((et (xae-expand-type texpr smap tpset (map) (map))))
       (xae-validate-type-expr et smap tpset effset nil allow-val)
@@ -874,14 +876,17 @@
        (xae-or-members-type-p (cdr p0) smap tpset)))
 
 ;; Separates a declared return type from an optional refinement predicate attached to a -> annotation: a Wave-T12
-;; refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape.
+;; refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape,
+;; whose refined alias base contributes its own predicates too.
 (def xae-split-ret-refinement (rawret smap tpset)
   (let ((t12 (xae-t12-ret-refine rawret smap tpset)))
     (if (null t12)
-      (xae-split-ret-refinement-tp rawret smap tpset)
+      (xae-t12-ret-alias2 (xae-split-ret-refinement-tp rawret smap tpset) smap tpset)
       t12)))
 
-;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
+;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. A quoted
+;; datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it, and neither is
+;; an element type reaching a refinement spec (`xae-t12-ctr-spec-p`), even one reading `result`.
 (def xae-split-ret-refinement-tp (rawret smap tpset)
   (if (and (pairp rawret)
            (fx= (xae-proper-list-len-loop rawret 0) 2))
@@ -897,7 +902,7 @@
            (has-res (and (not res-tp) (xae-ret-mentions-result-p p0))))
       (cond
         ((and (not res-tp) (not res-ty) (not t0-non-atomic) (eq p0 'result)) (cons t0 p0))
-        ((not (pairp p0)) (cons rawret nil))
+        ((or (not (pairp p0)) (xae-t12-quote-type-p p0)) (cons rawret nil))
         ((and (symbolp t0) (not (null t0)))
          (let ((ts (string-downcase (str t0))))
            (cond
@@ -906,7 +911,8 @@
               (cons rawret nil))
              ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                   (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
-              (if (or has-res (and (xae-ret-pred-head-p p0) (not (xae-or-type-expr-p p0 smap tpset))))
+              (if (and (or has-res (and (xae-ret-pred-head-p p0) (not (xae-or-type-expr-p p0 smap tpset))))
+                       (not (xae-t12-ctr-spec-p rawret smap tpset)))
                 (cons t0 p0)
                 (cons rawret nil)))
              (t
@@ -1767,8 +1773,9 @@
         (else t)))))
 
 ;; Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
-;; `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `nv` parameter.
-(def xae-defstruct-fields-loop (nstr fields idx genv pts cpts rawi64 fupds)
+;; `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `__xa_snv` parameter, and
+;; `tsc` is the generic struct's type scope those invariants are checked under (`xae-t12-tscope`).
+(def xae-defstruct-fields-loop (nstr fields idx genv pts cpts rawi64 fupds tsc)
   (if (null fields)
     genv
     (let* ((fstr (str (car fields)))
@@ -1782,12 +1789,13 @@
                    (list stpt) (if rawi64 "i64raw" (car pts)))
                  genv))
            (g2 (xae-env-define-global updsym
-                 (xae-make-clo-t '(v nv) (list (list '__xae_b_vec-set 'v idx 'nv)) nil g1 (str updsym)
+                 (xae-make-clo-t '(__xa_sv __xa_snv) (list (list '__xae_b_vec-set '__xa_sv idx '__xa_snv)) tsc g1
+                   (str updsym)
                    (if (pairp fupds) (car fupds) nil) nil nil
                    (list stpt (car cpts)) nil)
                  g1)))
       (xae-defstruct-fields-loop nstr (cdr fields) (fx+ idx 1) g2 (cdr pts) (cdr cpts) rawi64
-        (if (pairp fupds) (cdr fupds) nil)))))
+        (if (pairp fupds) (cdr fupds) nil) tsc))))
 
 ;; Mirrors the compiler's xa-mac-validate-fields with identical messages: every struct/variant field spec is a bare
 ;; symbol or a 2-element proper (field type) list with a symbol name, and field names are unique case-insensitively.
@@ -1860,8 +1868,8 @@
            (g1 (xae-genv-with-structs genv smap1))
            (g2 (xae-env-define-global mksym
                  (if (null raw-kind)
-                   (xae-make-clo-t fields (list (cons '__xae_b_vec (cons (list 'quote tag) fields))) nil g1 (str mksym)
-                     freqs nil nil (xae-opt-pts cpts) nil)
+                   (xae-make-clo-t fields (list (cons '__xae_b_vec (cons (list 'quote tag) fields))) (xae-t12-tscope tpset) g1
+                     (str mksym) freqs nil nil (xae-opt-pts cpts) nil)
                    (xae-make-raw-ctor fields tag raw-kind (xae-opt-pts cpts) g1 (str mksym) freqs))
                  g1))
            (g3 (xae-env-define-global predsym
@@ -1878,7 +1886,7 @@
                                     (list '__xae_b_eq (list '__xae_b_vec-ref 'v 0) (list 'quote tag)))))))
                    nil g2 (str predsym))
                  g2))
-           (g4 (xae-defstruct-fields-loop nstr fields 1 g3 pts cpts rawi64 fupds)))
+           (g4 (xae-defstruct-fields-loop nstr fields 1 g3 pts cpts rawi64 fupds (xae-t12-tscope tpset))))
       (values sname g4))))
 
 ;; Index of a string in a list of strings, or -1.
@@ -2023,8 +2031,9 @@
                        acc)
                  tpset)))))))))
 
-;; Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors.
-(def xae-data-commit-loop (vspecs base-tag k genv arities-rev tpt)
+;; Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors; `tsc`
+;; is the generic ADT's type scope its constructors check field invariants under (`xae-t12-tscope`).
+(def xae-data-commit-loop (vspecs base-tag k genv arities-rev tpt tsc)
   (if (null vspecs)
     (values (reverse arities-rev) genv)
     (let* ((spec (car vspecs))
@@ -2045,7 +2054,7 @@
            ;; reads from its static vector literal, so `eq` on two `(Variant)` calls agrees with every compiled mode.
            (ctor-body (if (fx= nf 0) (vec vtag) (cons '__xae_b_vec (cons vtag fields))))
            (g2 (xae-env-define-global vsym
-                 (xae-make-clo-t fields (list ctor-body) nil g1 vlow (at spec 3) nil nil (xae-opt-pts fpts) nil)
+                 (xae-make-clo-t fields (list ctor-body) tsc g1 vlow (at spec 3) nil nil (xae-opt-pts fpts) nil)
                  g1))
            (g3 (xae-env-define-global vpredsym
                  (xae-make-clo '(v)
@@ -2055,7 +2064,7 @@
                    nil g2 (str vpredsym))
                  g2))
            (g4 (xae-data-fields-loop vlow fields 1 nf vtag g3 fpts tpt)))
-      (xae-data-commit-loop (cdr vspecs) base-tag (fx+ k 1) g4 (cons nf arities-rev) tpt))))
+      (xae-data-commit-loop (cdr vspecs) base-tag (fx+ k 1) g4 (cons nf arities-rev) tpt tsc))))
 
 ;; Evaluates (data ...), rejecting a duplicate type, allocating its tag base as the compiler does, and defining the type
 ;; predicate plus all variants.
@@ -2093,7 +2102,8 @@
                        (xae-evar-register
                          (put smapd (sym (cat "__gslots:" tlow)) (vec 'data (xae-gslot-variants (cdr args) (at hinfo 2) nil)))
                          tlow (at hinfo 2) (xae-variant-field-types (cdr args) nil))))))
-          (bind (arities g2) (xae-data-commit-loop vspecs base-tag 0 g1 nil (xae-struct-pt tlow))
+          (bind (arities g2) (xae-data-commit-loop vspecs base-tag 0 g1 nil (xae-struct-pt tlow)
+                               (xae-t12-tscope (xae-tparam-set (at hinfo 2) (map))))
             (let* ((nv (xae-proper-list-len-loop arities 0))
                    (g3 (if (fx= nv 0)
                          (xae-env-define-global tpredsym
