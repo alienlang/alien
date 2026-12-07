@@ -71,6 +71,8 @@ fn xa_acr_p_hook_info(nm: Val) -> Val {
             vec!["rt_acr_exit_signal", "actors", 2]
         } else if (b == "__acr_rt_demonitor") {
             vec!["rt_acr_demonitor", "actors", 1]
+        } else if (b == "__acr_rt_make_ref") {
+            vec!["rt_acr_make_ref", "actors", 0]
         } else if (b == "__acr_rt_monotonic_ns") {
             vec!["rt_acr_monotonic_ns", "io", 1]
         } else if (b == "__acr_rt_tcp_listen") {
