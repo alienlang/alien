@@ -1730,7 +1730,7 @@
 
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
-  (list "bench/astro_ephem/alien_arm.aln" "bench/astro_ephem/run.aln" "bench/rf_network/alien_arm.aln" "bench/rf_network/run.aln" "bench/sph_xpbd/alien_arm.aln" "bench/sph_xpbd/run.aln" "bench/color_cie/alien_arm.aln" "bench/color_cie/run.aln" "bench/mvg/alien_arm.aln" "bench/mvg/run.aln" "bench/sharm_optics/alien_arm.aln" "bench/sharm_optics/run.aln" "bench/mplan/alien_arm.aln" "bench/mplan/run.aln" "bench/poly2d/alien_arm.aln" "bench/poly2d/run.aln" "bench/gopt/alien_arm.aln" "bench/gopt/run.aln"
+  (list "bench/power_grid/alien_arm.aln" "bench/power_grid/run.aln" "bench/astro_ephem/alien_arm.aln" "bench/astro_ephem/run.aln" "bench/rf_network/alien_arm.aln" "bench/rf_network/run.aln" "bench/sph_xpbd/alien_arm.aln" "bench/sph_xpbd/run.aln" "bench/color_cie/alien_arm.aln" "bench/color_cie/run.aln" "bench/mvg/alien_arm.aln" "bench/mvg/run.aln" "bench/sharm_optics/alien_arm.aln" "bench/sharm_optics/run.aln" "bench/mplan/alien_arm.aln" "bench/mplan/run.aln" "bench/poly2d/alien_arm.aln" "bench/poly2d/run.aln" "bench/gopt/alien_arm.aln" "bench/gopt/run.aln"
         "bench/manifold/alien_arm.aln" "bench/manifold/run.aln"
         "bench/bvp_colloc/alien_arm.aln" "bench/bvp_colloc/run.aln" "bench/tomo_radon/alien_arm.aln" "bench/tomo_radon/run.aln" "bench/struct_frame/alien_arm.aln" "bench/struct_frame/run.aln"
         "bench/sat/run.aln" "bench/sat/sat_alien.aln" "bench/sat/dlx_alien.aln" "bench/sat/maxsat_alien.aln"
@@ -1830,7 +1830,7 @@
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
-  (list "tests/exp_astro_ephem_test.aln" "tests/exp_astro_ephem_edge_test.aln" "tests/exp_rf_network_test.aln" "tests/exp_rf_network_edge_test.aln" "tests/exp_rf_network_review_test.aln" "tests/exp_sph_xpbd_test.aln" "tests/exp_sph_xpbd_edge_test.aln" "tests/exp_color_cie_test.aln" "tests/exp_color_cie_edge_test.aln" "tests/exp_mvg_sfm_test.aln" "tests/exp_mvg_sfm_edge_test.aln" "tests/exp_sharm_optics_test.aln" "tests/exp_sharm_optics_edge_test.aln" "tests/exp_mplan_ompl_test.aln" "tests/exp_mplan_ompl_edge_test.aln" "tests/exp_poly2d_bool_test.aln" "tests/exp_poly2d_bool_edge_test.aln" "tests/exp_poly2d_offset_regress_test.aln" "tests/exp_gopt_cmaes_test.aln" "tests/exp_gopt_cmaes_edge_test.aln"
+  (list "tests/exp_power_grid_test.aln" "tests/exp_power_grid_edge_test.aln" "tests/exp_power_grid_review_test.aln" "tests/exp_astro_ephem_test.aln" "tests/exp_astro_ephem_edge_test.aln" "tests/exp_rf_network_test.aln" "tests/exp_rf_network_edge_test.aln" "tests/exp_rf_network_review_test.aln" "tests/exp_sph_xpbd_test.aln" "tests/exp_sph_xpbd_edge_test.aln" "tests/exp_color_cie_test.aln" "tests/exp_color_cie_edge_test.aln" "tests/exp_mvg_sfm_test.aln" "tests/exp_mvg_sfm_edge_test.aln" "tests/exp_sharm_optics_test.aln" "tests/exp_sharm_optics_edge_test.aln" "tests/exp_mplan_ompl_test.aln" "tests/exp_mplan_ompl_edge_test.aln" "tests/exp_poly2d_bool_test.aln" "tests/exp_poly2d_bool_edge_test.aln" "tests/exp_poly2d_offset_regress_test.aln" "tests/exp_gopt_cmaes_test.aln" "tests/exp_gopt_cmaes_edge_test.aln"
         "tests/exp_manifold_tsne_test.aln" "tests/exp_manifold_tsne_edge_test.aln" "tests/exp_manifold_review_test.aln"
         "tests/exp_quad_cubature_test.aln" "tests/exp_quad_cubature_edge_test.aln" "tests/exp_bvp_colloc_test.aln" "tests/exp_bvp_colloc_edge_test.aln" "tests/exp_tomo_radon_test.aln" "tests/exp_struct_frame_test.aln" "tests/exp_struct_frame_edge_test.aln" "tests/exp_tomo_radon_edge_test.aln" "tests/exp_tomo_radon_review_test.aln"
         "tests/exp_specfn_test.aln" "tests/exp_specfn_edge_test.aln" "tests/exp_seis_ray_test.aln" "tests/exp_seis_ray_edge_test.aln"
@@ -2207,6 +2207,7 @@
     (xrt-cmd-job "exp-color-cie-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "color_cie")) env-s wd nil)
     (xrt-cmd-job "exp-astro-ephem-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "astro_ephem")) env-s wd nil)
     (xrt-cmd-job "exp-rf-network-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "rf_network")) env-s wd nil)
+    (xrt-cmd-job "exp-power-grid-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "power_grid")) env-s wd nil)
     (xrt-cmd-job "exp-sharm-optics-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sharm_optics")) env-s wd nil)
     (xrt-cmd-job "exp-mvg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "mvg")) env-s wd nil)
     (xrt-cmd-job "exp-mplan-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "mplan")) env-s wd nil)
@@ -2224,8 +2225,7 @@
     (xrt-cmd-job "exp-geodesy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geodesy")) env-s wd nil)
     (xrt-cmd-job "exp-gopt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gopt")) env-s wd nil)
     (xrt-cmd-job "exp-prox-opt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prox_opt")) env-s wd nil)
-    (xrt-cmd-job "exp-survival-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "survival")) env-s wd nil)
+    (xrt-cmd-job "exp-survival-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "survival")) env-s wd nil)
     (xrt-cmd-job "exp-econ-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "econ")) env-s wd nil)
     (xrt-cmd-job "exp-milp-test" ""
