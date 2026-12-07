@@ -2736,6 +2736,10 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/sat/run.aln",
+        "bench/sat/sat_alien.aln",
+        "bench/sat/dlx_alien.aln",
+        "bench/sat/maxsat_alien.aln",
         "bench/pcloud/alien_arm.aln",
         "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
@@ -3688,14 +3692,6 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
-            "exp-sat-test",
-            "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sat"]),
-            EnvS,
-            Wd,
-            nil
-        ),
-        xrt_cmd_job(
             "exp-sql-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sql"]),
@@ -3985,6 +3981,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-tsa-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["tsa"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-sat-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sat"]),
             EnvS,
             Wd,
             nil
