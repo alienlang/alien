@@ -75,7 +75,86 @@
 (def- check-text ((x (r/Result bool str))) -> str
   (match x ((r/Ok _) " PASS") ((r/Err why) (cat " FAIL: " why ";"))))
 
-;; Appends the suite marker only if every extreme-scale case succeeded.
+;; Builds the 6x4 repeated-row rank-1 matrix with tiny perturbations that broke unguarded SVD column normalization.
+(def- fill-rank1-6x4 ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i 6) out
+    (let* ((o (fx* i 4))
+           ((a !f64-vec) (f64-vec-set out o 5.291502622129181))
+           ((b !f64-vec) (f64-vec-set a (fx+ o 1) 6.0e-17))
+           ((d !f64-vec) (f64-vec-set b (fx+ o 2) -3.0e-16)))
+      (fill-rank1-6x4 (fx+ i 1) (f64-vec-set d (fx+ o 3) 4.0e-17)))))
+
+;; Measures inner product between columns 0 and 1 of a 6-row left singular matrix.
+(def- u01-dot ((u f64-vec) (cols i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i 6) acc
+    (u01-dot u cols (fx+ i 1) (f64+ acc (f64* (f64-vec-ref u (fx* i cols)) (f64-vec-ref u (fx+ (fx* i cols) 1)))))))
+
+;; Builds exact rank-1 tensor X[i,j,k] = (1+i)*(2-0.3*j) on 6x5x4.
+(def- fill-rank1-6x5x4 ((i i64) (j i64) (k i64) (out !f64-vec)) -> f64-vec
+  (cond ((fx>= i 6) out)
+        ((fx>= j 5) (fill-rank1-6x5x4 (fx+ i 1) 0 0 out))
+        ((fx>= k 4) (fill-rank1-6x5x4 i (fx+ j 1) 0 out))
+        (t (let ((v (f64* (f64 (fx+ 1 i)) (f64- 2.0 (f64* 0.3 (f64 j))))))
+             (fill-rank1-6x5x4 i j (fx+ k 1) (f64-vec-set out (fx+ (fx* (fx+ (fx* i 5) j) 4) k) v))))))
+
+;; C1: fast SVD and Tucker must stay orthonormal and accurate on repeated-row / exact rank-1 tensors.
+(def- rank-deficient-oracle ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let ((m64 (l/make-matrix 6 4 (fill-rank1-6x4 0 (f64-vec-make 24 0.0))))
+        (rk2 (i64-vec-from-list (list 2 2 2))))
+    (m/let-result (r/Ok r/Err) ((sv (c/tensor-fast-svd m64 lim))
+                               (ub (c/tensor-left-basis m64 2 lim))
+                               (xc (c/tensor-new (i64-vec-from-list (list 8 7 6)) (f64-vec-make 336 0.5) lim))
+                               (st1 (tk/tensor-st-hosvd xc rk2 lim))
+                               (y1 (tk/tensor-tucker-reconstruct st1 lim))
+                               (e1 (relative (c/tensor-data xc) (c/tensor-data y1) 1.0))
+                               (h1 (tk/tensor-hooi xc rk2 5 0.0 lim))
+                               (y2 (tk/tensor-tucker-reconstruct h1 lim))
+                               (e2 (relative (c/tensor-data xc) (c/tensor-data y2) 1.0))
+                               (xr (c/tensor-new (i64-vec-from-list (list 6 5 4)) (fill-rank1-6x5x4 0 0 0 (f64-vec-make 120 0.0)) lim))
+                               (st2 (tk/tensor-st-hosvd xr rk2 lim))
+                               (y3 (tk/tensor-tucker-reconstruct st2 lim))
+                               (e3 (relative (c/tensor-data xr) (c/tensor-data y3) 1.0)))
+      (let ((d1 (l/f64-abs (u01-dot (l/matrix-data (c/tensorsvd-u sv)) 4 0 0.0)))
+            (d2 (l/f64-abs (u01-dot (l/matrix-data ub) 2 0 0.0))))
+        (if (and (f64< d1 1.0e-14) (f64< d2 1.0e-14) (f64< e1 1.0e-13) (f64< e2 1.0e-13) (f64< e3 1.0e-13))
+          (r/Ok t)
+          (r/Err (cat "C1 rank-deficient errors " (str (vec d1 d2 e1 e2 e3)))))))))
+
+;; Runs 25 HOOI sweeps on a scaled 8x7x6 random tensor and returns its scale-invariant relative error.
+(def- hooi-at-scale ((lim c/TensorLimits) (scale f64)) -> (r/Result f64 str)
+  (let ((sh (i64-vec-from-list (list 8 7 6))) (rk (i64-vec-from-list (list 3 3 2))))
+    (m/let-result (r/Ok r/Err) ((x (c/tensor-new sh (fill (f64-vec-make 336 0.0) scale 0 12345) lim))
+                               (h (tk/tensor-hooi x rk 25 0.0 lim))
+                               (y (tk/tensor-tucker-reconstruct h lim)))
+      (relative (c/tensor-data x) (c/tensor-data y) scale))))
+
+;; H2: HOOI error shortcut must not overflow at 1e160 or underflow at 2^-560.
+(def- hooi-scale-oracle ((lim c/TensorLimits)) -> (r/Result bool str)
+  (m/let-result (r/Ok r/Err) ((e0 (hooi-at-scale lim 1.0))
+                             (ehi (hooi-at-scale lim 1.0e160))
+                             (elo (hooi-at-scale lim (l/pow2-f64 -560))))
+    (if (and (f64< (l/f64-abs (f64- ehi e0)) 1.0e-12) (f64< (l/f64-abs (f64- elo e0)) 1.0e-12))
+      (r/Ok t)
+      (r/Err (cat "H2 HOOI scale errors " (str (vec e0 ehi elo)))))))
+
+;; Accepts only a typed Err result from a validated public export.
+(def- (rejected-res A) ((x (r/Result A str))) -> bool (match x ((r/Err _) t) ((r/Ok _) nil)))
+
+;; M2: new tensor_core public exports must reject negative, zero, oversized, wide-int and NaN inputs cleanly.
+(def- export-validation-oracle ((lim c/TensorLimits)) -> (r/Result bool str)
+  (let* ((m22 (l/make-matrix 2 2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0))))
+         (mbad (l/make-matrix 2 2 (f64-vec-from-list (list 1.0 (f64 "nan") 0.0 1.0))))
+         (big (+ 1000000000000000000 1000000000000000000)))
+    (if (and (rejected-res (c/tensor-left-basis m22 -1 lim))
+             (rejected-res (c/tensor-left-basis m22 0 lim))
+             (rejected-res (c/tensor-left-basis m22 3 lim))
+             (rejected-res (c/tensor-left-basis m22 big lim))
+             (rejected-res (c/tensor-left-basis mbad 1 lim))
+             (rejected-res (c/tensor-fast-svd mbad lim)))
+      (r/Ok t)
+      (r/Err "M2 tensor export accepted invalid input"))))
+
+;; Appends the suite marker only if every extreme-scale and adversarial regression case succeeded.
 (def main () -> str
   (let* ((lim (c/tensor-default-limits))
          (qr (check-text (qr-oracle lim)))
@@ -88,7 +167,12 @@
          (cpd (check-text (cp-oracle lim 1.0e-310 2 0.0 nil)))
          (cpw (check-text (cp-oracle lim 1.0e-310 1 0.0 t)))
          (tiny (check-text (train-oracle lim 1.0e-315 1.0e-6)))
+         (c1 (check-text (rank-deficient-oracle lim)))
+         (h2 (check-text (hooi-scale-oracle lim)))
+         (m2 (check-text (export-validation-oracle lim)))
          (ok (and (equal qr " PASS") (equal tln " PASS") (equal ttl " PASS") (equal cps " PASS") (equal cpl " PASS")
-               (equal cpt " PASS") (equal cph " PASS") (equal cpd " PASS") (equal cpw " PASS") (equal tiny " PASS"))))
+               (equal cpt " PASS") (equal cph " PASS") (equal cpd " PASS") (equal cpw " PASS") (equal tiny " PASS")
+               (equal c1 " PASS") (equal h2 " PASS") (equal m2 " PASS"))))
     (cat "H2/QR" qr " H2/TT-norm" tln " H2/TT-round" ttl " H3/1e-120" cps " H3/1e120" cpl " H3/1e-160" cpt " H3/1e160" cph
-      " H3/subnormal-cold" cpd " H3/subnormal-warm" cpw " M1/subnormal-TT" tiny (if ok " ALL_TESTS_PASSED" ""))))
+      " H3/subnormal-cold" cpd " H3/subnormal-warm" cpw " M1/subnormal-TT" tiny " R16/C1" c1 " R16/H2" h2 " R16/M2" m2
+      (if ok " ALL_TESTS_PASSED" ""))))
