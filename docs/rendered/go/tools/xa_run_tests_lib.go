@@ -384,6 +384,7 @@ func xrtFmtCheckTestFilesA() []any {
 		"tests/compiler/p11_autovec_v4_wasm_simd_test.aln",
 		"tests/compiler/p11_ra_loop_opt_test.aln",
 		"tests/compiler/p13_slp_divsqrt_test.aln",
+		"tests/compiler/p13_simd_lane_emul_test.aln",
 		[]any{"p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", nil},
 		[]any{"p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", nil},
 		[]any{

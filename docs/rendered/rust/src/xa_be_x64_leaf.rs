@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2255,13 +2255,16 @@ pub fn xa_be_x64_v_fast_broadcast_16(ety: Val, src_op: Val, dx: Val, loc_map: Va
     }
 }
 
-/// Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+/// Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled, 64-bit or
+/// narrower than 16 bytes: i8 / i16 / i32 lanes arrive zero-extended, so both are sign-extended first and the compare
+/// is signed like NEON `smin`/`smax`, wasm `min_s`/`max_s` and alien-air-eval.
 pub fn xa_be_x64_simd_int_minmax(opstr: Val, ety: Val, st: Val) -> Val {
-    let s0 = if (ety == "i32") {
+    let w = (if (ety == "i8") { 8 } else { (if (ety == "i16") { 16 } else { (if (ety == "i32") { 32 } else { 0 }) }) });
+    let s0 = if (w > 0) {
         {
             let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![145, 32, 0, 0], __th_1);
-            xa_be_x64_emit(vec![145, 32, 11, 11], __th_2)
+            let __th_2 = xa_be_x64_emit(vec![145, w, 0, 0], __th_1);
+            xa_be_x64_emit(vec![145, w, 11, 11], __th_2)
         }
     } else {
         st
@@ -2270,5 +2273,32 @@ pub fn xa_be_x64_simd_int_minmax(opstr: Val, ety: Val, st: Val) -> Val {
     let __th_1 = s0;
     let __th_2 = xa_be_x64_emit(vec![22, 0, 11], __th_1);
     xa_be_x64_emit(vec![76, cc, 0, 11], __th_2)
+}
+
+/// SSE opcode of one emulated f32 (`addss`, `mulss`, or packed `subps`/`minps`/`maxps`, exact on a `movss`-loaded lane
+/// whose upper lanes are zero) or f64 (`addsd`/`subsd`/`mulsd`/`minsd`/`maxsd`) lane of `v.add`/`v.sub`/`v.mul`/
+/// `v.min`/`v.max`, or nil.
+pub fn xa_be_x64_simd_flt_lane_opc(opstr: Val, ety: Val) -> Val {
+    let k = (if (opstr == "v.add") { 0 } else { (if (opstr == "v.sub") { 1 } else { (if (opstr == "v.mul") { 2 } else { (if (opstr == "v.min") { 3 } else { (if (opstr == "v.max") { 4 } else { -1 }) }) }) }) });
+    if (k < 0) {
+        None
+    } else if (ety == "f32") {
+        nth(k, vec![118, 198, 119, 200, 202])
+    } else if (ety == "f64") {
+        nth(k, vec![86, 87, 88, 184, 185])
+    } else {
+        None
+    }
+}
+
+/// One emulated f32/f64 lane `a op b` (opcode `opc`, operand order kept so NaN payloads and min/max selection match the
+/// native packed op): loads lane a at [rbp + d-a] into `tx` and lane b at [rbp + d-b] into `t2`, stores the result to d-a.
+pub fn xa_be_x64_simd_flt_lane_binop(opc: Val, ety: Val, d_a: Val, d_b: Val, tx: Val, t2: Val, st: Val) -> Val {
+    let f32_p = (ety == "f32");
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit(vec![(if al_truthy(&(f32_p)) { 114 } else { 95 }), tx, 5, d_a], __th_1);
+    let __th_3 = xa_be_x64_emit(vec![(if al_truthy(&(f32_p)) { 114 } else { 95 }), t2, 5, d_b], __th_2);
+    let __th_4 = xa_be_x64_emit(vec![opc, tx, t2], __th_3);
+    xa_be_x64_emit(vec![(if al_truthy(&(f32_p)) { 115 } else { 96 }), 5, d_a, tx], __th_4)
 }
 

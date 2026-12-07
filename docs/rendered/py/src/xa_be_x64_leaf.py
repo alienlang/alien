@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 80 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2056,21 +2056,48 @@ def xa_be_x64_v_fast_broadcast_16(ety, src_op, dx, loc_map, vmap, fr, st):
     else:
         return None
 
-# Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+# Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled, 64-bit or
+# narrower than 16 bytes: i8 / i16 / i32 lanes arrive zero-extended, so both are sign-extended first and the compare
+# is signed like NEON `smin`/`smax`, wasm `min_s`/`max_s` and alien-air-eval.
 def xa_be_x64_simd_int_minmax(opstr, ety, st):
+    w = (8 if al_equal(ety, "i8") else (16 if al_equal(ety, "i16") else (32 if al_equal(ety, "i32") else 0)))
     s0 = (
         (
             lambda __th_1:
                 (
                     lambda __th_2:
-                        xa_be_x64_emit([145, 32, 11, 11], __th_2)
-                )(xa_be_x64_emit([145, 32, 0, 0], __th_1))
+                        xa_be_x64_emit([145, w, 11, 11], __th_2)
+                )(xa_be_x64_emit([145, w, 0, 0], __th_1))
         )(st)
-        if al_equal(ety, "i32")
+        if (w > 0)
         else st
     )
     cc = ("g" if al_equal(opstr, "v.min") else "l")
     __th_1 = s0
     __th_2 = xa_be_x64_emit([22, 0, 11], __th_1)
     return xa_be_x64_emit([76, cc, 0, 11], __th_2)
+
+# SSE opcode of one emulated f32 (`addss`, `mulss`, or packed `subps`/`minps`/`maxps`, exact on a `movss`-loaded lane
+# whose upper lanes are zero) or f64 (`addsd`/`subsd`/`mulsd`/`minsd`/`maxsd`) lane of `v.add`/`v.sub`/`v.mul`/
+# `v.min`/`v.max`, or nil.
+def xa_be_x64_simd_flt_lane_opc(opstr, ety):
+    k = (0 if al_equal(opstr, "v.add") else (1 if al_equal(opstr, "v.sub") else (2 if al_equal(opstr, "v.mul") else (3 if al_equal(opstr, "v.min") else (4 if al_equal(opstr, "v.max") else -1)))))
+    if (k < 0):
+        return None
+    elif al_equal(ety, "f32"):
+        return nth(k, [118, 198, 119, 200, 202])
+    elif al_equal(ety, "f64"):
+        return nth(k, [86, 87, 88, 184, 185])
+    else:
+        return None
+
+# One emulated f32/f64 lane `a op b` (opcode `opc`, operand order kept so NaN payloads and min/max selection match the
+# native packed op): loads lane a at [rbp + d-a] into `tx` and lane b at [rbp + d-b] into `t2`, stores the result to d-a.
+def xa_be_x64_simd_flt_lane_binop(opc, ety, d_a, d_b, tx, t2, st):
+    f32_p = al_equal(ety, "f32")
+    __th_1 = st
+    __th_2 = xa_be_x64_emit([(114 if al_truthy(f32_p) else 95), tx, 5, d_a], __th_1)
+    __th_3 = xa_be_x64_emit([(114 if al_truthy(f32_p) else 95), t2, 5, d_b], __th_2)
+    __th_4 = xa_be_x64_emit([opc, tx, t2], __th_3)
+    return xa_be_x64_emit([(115 if al_truthy(f32_p) else 96), 5, d_a, tx], __th_4)
 
