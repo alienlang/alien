@@ -1,0 +1,51 @@
+;;; examples/traits_fs_demo.aln -- Wave-T18B effectful trait instances, the companion of examples/traits_demo.aln
+;;; Showcases the effect-polymorphic (trait (Store s !e)) with a pure MemStore and an !fs-ro FileStore that
+;;; reads one file per key. The generic (fetch-or a !e :where (Store a !e)) specializes to a pure lookup for
+;;; MemStore and to an !fs-ro lookup for FileStore, and one (dyn (Store !fs-ro)) list mixes both instances,
+;;; because !e is covariant and a pure instance packs into an !fs-ro trait object. --caps none refuses this
+;;; module (the FileStore methods declare !fs-ro), so it runs under --caps fs-ro instead. The FileStore reads the
+;;; Linux procfs entry /proc/sys/kernel/ostype, so its hit path needs a mounted /proc.
+;;; Run: build/alien --strict-types --caps fs-ro --file examples/traits_fs_demo.aln --run main
+
+;; Key-value source whose lookups perform effect !e, bound by each impl.
+(trait (Store s !e)
+  (store-get ((x s) (k str)) -> (? str) !e))
+
+;; Pure in-memory store.
+(struct MemStore (m (map str str)))
+
+;; Read-only directory store: key k names the file dir/k.
+(struct FileStore (dir str))
+
+(impl (Store MemStore)
+  ;; Plain map lookup, so this instance binds !e to !pure.
+  (def store-get ((x MemStore) (k str)) -> (? str) (get (MemStore-m x) k)))
+
+;; Drops one trailing newline, so a one-line file reads as its bare value.
+(def- chomp ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (byte s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s))
+
+(impl (Store FileStore !fs-ro)
+  ;; Reads dir/k when it exists (nil otherwise), so this instance binds !e to !fs-ro.
+  (def store-get ((x FileStore) (k str)) -> (? str) !fs-ro
+    (let ((path (cat (FileStore-dir x) "/" k)))
+      (if (sys-stat path) (chomp (read-file path)) nil))))
+
+;; Effect-polymorphic lookup with a default: pure for MemStore, !fs-ro for FileStore.
+(def (fetch-or a !e :where (Store a !e)) ((st a) (k str) (d str)) -> str !e
+  (let ((v (store-get st k))) (if v v d)))
+
+;; First store in a (dyn (Store !fs-ro)) chain holding k, or d; each call is charged !fs-ro.
+(def- dyn-fetch ((xs (list (dyn (Store !fs-ro)))) (k str) (d str)) -> str !fs-ro
+  (if (null xs)
+    d
+    (let ((v (store-get (car xs) k))) (if v v (dyn-fetch (cdr xs) k d)))))
+
+;; Pure and !fs-ro lookups, then one heterogeneous trait-object chain over both instances.
+(def main () -> (list str) !fs-ro
+  (let* (((mem MemStore) (make-MemStore (map "ostype" "mem-first" "lang" "alien")))
+         ((disk FileStore) (make-FileStore "/proc/sys/kernel"))
+         ((chain (list (dyn (Store !fs-ro)))) (list (pack-dyn (Store !fs-ro) disk) (pack-dyn (Store !fs-ro) mem))))
+    (list (cat "mem=" (fetch-or mem "lang" "?"))
+          (cat "disk=" (fetch-or disk "ostype" "?") "/" (fetch-or disk "no-such-key" "-"))
+          (cat "chain=" (dyn-fetch chain "ostype" "-") "/" (dyn-fetch chain "lang" "-") "/" (dyn-fetch chain "zz" "-")))))

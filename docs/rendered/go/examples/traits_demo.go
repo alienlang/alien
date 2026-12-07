@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 35 fns, 1 structs | 2 effectful]
+// [Alien pure view (go) | 41 fns, 3 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10,6 +10,7 @@ type AlPair struct {
 }
 
 func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -196,8 +197,8 @@ type Ord[A any] interface {
 
 // Rendering of one type to a stable, human-readable string.
 // Alien trait Show: statically monomorphized, zero runtime dispatch.
-type Show[A any] interface {
-	show(x A) string
+type Show interface {
+	show() string
 }
 
 // Three-way integer comparison normalized to -1/0/1, contracted so callers may rely on the sign
@@ -235,13 +236,13 @@ func showI64Show(x int64) string {
 }
 
 // Alien impl (Show i64)
-type ShowI64 struct{}
+type ShowDynI64 struct{ recv int64 }
 
-func (ShowI64) show(x int64) string {
-	return showI64Show(x)
+func (w ShowDynI64) show() string {
+	return showI64Show(w.recv)
 }
 
-var _ Show[int64] = ShowI64{}
+var _ Show = ShowDynI64{}
 
 // Compares two strings byte by byte from index i, the loop behind the (Ord str) impl.
 // local
@@ -281,13 +282,13 @@ func showStrShow(x string) string {
 }
 
 // Alien impl (Show str)
-type ShowStr struct{}
+type ShowDynStr struct{ recv string }
 
-func (ShowStr) show(x string) string {
-	return showStrShow(x)
+func (w ShowDynStr) show() string {
+	return showStrShow(w.recv)
 }
 
-var _ Show[string] = ShowStr{}
+var _ Show = ShowDynStr{}
 
 func ordScoreCmp(x Score, y Score) int64 {
 	d := cmp(scorePts(x), scorePts(y))
@@ -323,13 +324,11 @@ func showScoreShow(x Score) string {
 }
 
 // Alien impl (Show score)
-type ShowScore struct{}
-
-func (ShowScore) show(x Score) string {
+func (x Score) show() string {
 	return showScoreShow(x)
 }
 
-var _ Show[Score] = ShowScore{}
+var _ Show = Score{}
 
 // Alien resolves trait method show statically; this view forwards to the impls.
 func show(x any) string {
@@ -597,7 +596,131 @@ func withTag(rec map[any]any /* record {:tag string} open */, tag string) map[an
 	return alNarrow[map[any]any](alPut(rec, alSym(":tag"), tag))
 }
 
-// One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
+// Key-value source whose lookups perform effect !e: each impl binds !e, to !pure for an in-memory map or
+// to a capability for an effectful source (the !fs-ro FileStore of examples/traits_fs_demo.aln).
+// Alien trait Store: statically monomorphized, zero runtime dispatch.
+// Effects: !e
+type Store interface {
+	storeGet(k string) *string
+}
+
+// Pure in-memory store.
+type MemStore struct {
+	M map[string]string
+}
+
+func makeMemstore(m map[string]string) MemStore {
+	return MemStore{M: m}
+}
+
+// Overlay store: a pure top map consulted before a base store of any type and any effects.
+type Layered[S any] struct {
+	Top map[string]string
+	Base S
+}
+
+func makeLayered[S any](top map[string]string, base S) Layered[S] {
+	return Layered[S]{Top: top, Base: base}
+}
+
+func storeMemstoreStoreGet(x MemStore, k string) *string {
+	return alNarrow[*string](alGet(memstoreM(x), k))
+}
+
+// Alien impl (Store memstore)
+func (x MemStore) storeGet(k string) *string {
+	return storeMemstoreStoreGet(x, k)
+}
+
+var _ Store = MemStore{}
+
+// requires: S: Store (checked by Alien; Go reaches impls through the trait forwarders)
+func storeLayeredSStoreGet[S any](x Layered[S], k string) *string {
+	h := alGet(layeredTop(x), k)
+	if alTruthy(h) {
+		return h
+	} else {
+		return storeGet(layeredBase(x), k)
+	}
+}
+
+func (x Layered[S]) alDispStoreStoreGet(k string) *string {
+	return storeLayeredSStoreGet[S](x, k)
+}
+
+// Alien impl (Store layered-s)
+// Alien resolves trait method store-get statically; this view forwards to the impls.
+func storeGet(x any, k any) *string {
+	if _, ok := x.(MemStore); ok {
+		return storeMemstoreStoreGet(x.(MemStore), k.(string))
+	}
+	return x.(interface{ alDispStoreStoreGet(string) *string }).alDispStoreStoreGet(k.(string))
+}
+
+// Effect-polymorphic lookup with a default: each specialization takes its store's effects, so the pure
+// instances below run under --caps none and an effectful store requires its capability at the caller.
+// requires: A: Store (checked by Alien; Go reaches impls through the trait forwarders)
+// !caps: !e
+func fetchOr[A any](st A, k string, d string) string {
+	v := storeGet(st, k)
+	if alTruthy(v) {
+		return v
+	} else {
+		return d
+	}
+}
+
+// Joins a heterogeneous list of (dyn Show) trait objects, each dispatched through its own pack's vtable.
+// local
+func showDyns(xs []Show, acc string) string {
+	if (xs == nil) {
+		return acc
+	} else {
+		return showDyns(
+			alTail(xs),
+			func() any {
+				s := alNarrow[Show](alHead(xs)).show()
+				if alEqual(acc, "") {
+					return s
+				} else {
+					return alCat(acc, ",", s)
+				}
+			}(),
+		)
+	}
+}
+
+// First store in a (dyn Store) chain holding k, or d; one loop serves packs of different concrete types.
+// local
+func dynFetch(xs []Store, k string, d string) string {
+	if (xs == nil) {
+		return d
+	} else {
+		v := alNarrow[Store](alHead(xs)).storeGet(k)
+		if alTruthy(v) {
+			return v
+		} else {
+			return dynFetch(alTail(xs), k, d)
+		}
+	}
+}
+
+// The Wave-T18B rows: effect-polymorphic lookups on a pure and a layered store, then the same Show and
+// Store traits used as runtime trait objects over heterogeneous element types.
+// local
+func t18bRows() []string {
+	var mem MemStore = makeMemstore(map[any]any{"lang": "alien", "ed": "mem"})
+	var layered Layered[MemStore] = makeLayered(map[any]any{"ed": "top"}, mem)
+	var shows []Show = []Show{Show(ShowDynI64{recv: 42}), Show(ShowDynStr{recv: "fig"}), Show(makeScore("mu", 30))}
+	var chain []Store = []Store{Store(StoreDynLayeredMemstore{recv: layered}), Store(mem)}
+	return []any{
+		alCat("fetch=", fetchOr(mem, "lang", "?"), "/", fetchOr(layered, "ed", "?"), "/", fetchOr(layered, "zz", "-")),
+		alCat("dyn=", showDyns(shows, "")),
+		alCat("chain=", dynFetch(chain, "ed", "-"), "/", dynFetch(chain, "lang", "-"), "/", dynFetch(chain, "zz", "-")),
+	}
+}
+
+// One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 and Wave-T18B demos.
 func main() []string {
 	var clampedI64 []int64 = []any{clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)}
 	var clampedStr []string = []any{clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")}
@@ -608,18 +731,21 @@ func main() []string {
 	var convS string = convertScoreStr{}.Convert(makeScore("omega", 42))
 	var lead Score = firstOr(Seq[[]Score, Score](seqList[Score]{}), mergeSort(roster()), makeScore("none", 0))
 	leadByte := firstOr(Seq[string, int64](seqStr{}), "Alien", 0)
-	return []any{
-		render(mergeSort(nums())),
-		render(mergeSort(fruits())),
-		render(mergeSort(roster())),
-		render(clampedI64),
-		render(clampedStr),
-		render(clampedScore),
-		render(mapSorted(doublePts, roster())),
-		alCat(convN, "/", convS),
-		formatRec(rec1),
-		alCat(show(lead), "/", alStr(seqList[Score]{}.SeqLen(roster()))),
-		alCat("b0=", alStr(leadByte), "/len=", alStr(seqStr{}.SeqLen("Alien"))),
-	}
+	return append(
+		[]any{
+			render(mergeSort(nums())),
+			render(mergeSort(fruits())),
+			render(mergeSort(roster())),
+			render(clampedI64),
+			render(clampedStr),
+			render(clampedScore),
+			render(mapSorted(doublePts, roster())),
+			alCat(convN, "/", convS),
+			formatRec(rec1),
+			alCat(show(lead), "/", alStr(seqList[Score]{}.SeqLen(roster()))),
+			alCat("b0=", alStr(leadByte), "/len=", alStr(seqStr{}.SeqLen("Alien"))),
+		},
+		t18bRows(),
+	)
 }
 
