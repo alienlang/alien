@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 7 structs | 83 effectful]
+// [Alien pure view (go) | 117 fns, 7 structs | 85 effectful]
 // effects: spawn=6
 package acr_http
 
@@ -460,16 +460,6 @@ func tlsConnFd(conn tls.Tlsconnection) int64 {
 	panic("non-exhaustive")
 }
 
-// Extracts an integer option from opts (or default-val when absent or nil).
-// local
-func optI64(val *int64, defaultVal int64) int64 {
-	if (val == nil) {
-		return defaultVal
-	} else {
-		return *val
-	}
-}
-
 // Builds an HTTP response record with :status, :headers, and :body fields.
 func acrHttpResponse(status int64, headers *HttpRespHeaders, body string) HttpResp {
 	return map[any]any{
@@ -681,10 +671,17 @@ func formatHttpResponseParts(status int64, hdrs HttpRespHeaders, body0 string, k
 		return formatSimpleResponse(statusLine, "", connHdr, body, alLen(body0), noBody)
 	} else if ((hlen == 1) && alHas(hdrs, "content-type")) {
 		ct := alGet(hdrs, "content-type")
-		line := canonicalContentTypeLine(ct)
 		return formatSimpleResponse(
 			statusLine,
-			func() any { if (line == nil) { return alCat("content-type: ", sanitizeHdrStr(alStr(ct)), "\r\n") }; return line }(),
+			func() any {
+				__xar_t18_tmp644 := canonicalContentTypeLine(ct)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
+					return alCat("content-type: ", sanitizeHdrStr(alStr(ct)), "\r\n")
+				} else {
+					line := __xar_t18_tmp644
+					return line
+				}
+			}(),
 			connHdr,
 			body,
 			alLen(body0),
@@ -723,8 +720,13 @@ func formatHttpResponseParts(status int64, hdrs HttpRespHeaders, body0 string, k
 // local
 // !caps: !io
 func writeHttpWire(fd int64, wire string, timeoutMs int64) bool {
-	nw := net.acrTcpWriteOpt(fd, wire, timeoutMs)
-	return ((!(nw == nil)) && (nw == alLen(wire)))
+	__xar_t18_tmp644 := net.acrTcpWriteOpt(fd, wire, timeoutMs)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
+		return nil
+	} else {
+		nw := __xar_t18_tmp644
+		return (nw == alLen(wire))
+	}
 }
 
 // Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
@@ -738,15 +740,18 @@ func writeHttpResponseParts(fd int64, status int64, hdrs HttpRespHeaders, body s
 // local
 // !caps: !io
 func writeHttpResponse(fd int64, resp HttpResp, keepAlive bool, timeoutMs int64, headP bool) bool {
-	return writeHttpResponseParts(
-		fd,
-		alNarrow[int64](alGet(resp, alSym(":status"))),
-		alNarrow[HttpRespHeaders](alGet(resp, alSym(":headers"))),
-		alNarrow[string](alGet(resp, alSym(":body"))),
-		keepAlive,
-		timeoutMs,
-		headP,
-	)
+	__xar_t18_tmp644 := resp
+	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":status")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":headers")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":body"))) {
+		status := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":status")))
+		hdrs := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":headers"))
+		body := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":body")))
+		return writeHttpResponseParts(fd, status, hdrs, body, keepAlive, timeoutMs, headP)
+	} else {
+		panic("Match failure")
+	}
 }
 
 // Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
@@ -761,14 +766,18 @@ func tlsWriteHttpResponseParts(conn tls.Tlsconnection, status int64, hdrs HttpRe
 // local
 // !caps: !io
 func tlsWriteHttpResponse(conn tls.Tlsconnection, resp HttpResp, keepAlive bool, headP bool) *tls.Tlsconnection {
-	return tlsWriteHttpResponseParts(
-		conn,
-		alNarrow[int64](alGet(resp, alSym(":status"))),
-		alNarrow[HttpRespHeaders](alGet(resp, alSym(":headers"))),
-		alNarrow[string](alGet(resp, alSym(":body"))),
-		keepAlive,
-		headP,
-	)
+	__xar_t18_tmp644 := resp
+	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":status")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":headers")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":body"))) {
+		status := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":status")))
+		hdrs := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":headers"))
+		body := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":body")))
+		return tlsWriteHttpResponseParts(conn, status, hdrs, body, keepAlive, headP)
+	} else {
+		panic("Match failure")
+	}
 }
 
 // Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
@@ -1112,18 +1121,25 @@ func tlsGateRequest(gate AlPid[TlsGateCmd], cmd TlsGateCmd, key int64, nonce int
 // local
 // !caps: (!io !actors)
 func tlsGateCall(st HttpStreamHandle, wire string, finish bool) bool {
-	if (alHas(st, alSym(":tls-gate")) && alHas(st, alSym(":tls-sid")) && alHas(st, alSym(":tls-fd"))) {
+	__xar_t18_tmp644 := st
+	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":tls-gate")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":tls-sid")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":tls-fd")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":timeout-ms"))) {
+		gate := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":tls-gate"))
+		sid := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":tls-sid")))
+		rawFd := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":tls-fd")))
+		tmo := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":timeout-ms")))
 		var me AlPid[TlsGateAns] = self()
-		sid := alNarrow[*int64](alGet(st, alSym(":tls-sid")))
-		tmo := alNarrow[int64](alGet(st, alSym(":timeout-ms")))
 		nonce := sysTimeNs()
 		res := tlsGateRequest(
-			alNarrow[*AlPid[TlsGateCmd]](alGet(st, alSym(":tls-gate"))),
+			gate,
 			TlsGateWrite{ReplyTo: me, Sid: sid, Nonce: nonce, Wire: wire, Finish: finish},
 			sid,
 			nonce,
 			func() any { if (tmo > 0) { return tmo }; return 15000 }(),
-			alNarrow[*int64](alGet(st, alSym(":tls-fd"))),
+			rawFd,
 		)
 		return alEq(alAt(res, 0), alSym("ok"))
 	} else {
@@ -1162,51 +1178,70 @@ func streamHeadWire[K any, U any](status int64, hdrs map[K]U, noBody bool, raw b
 // connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
 // !caps: (!io !actors)
 func acrHttpStreamStart[K any, U any](rq HttpStreamReq, status int64, headers *map[K]U) HttpStreamHandle {
-	fd := alNarrow[int64](alGet(rq, alSym(":fd")))
-	noBody := alOr(
-		statusNoBodyP(status),
-		func() any {
-			return alEqual(alNarrow[string](alGet(rq, alSym(":method"))), "HEAD")
-		},
-	)
-	raw := ((!alTruthy(noBody)) && alEqual(alNarrow[string](alGet(rq, alSym(":version"))), "HTTP/1.0"))
-	ka := func() any { if alTruthy(statusInterimP(status)) { return nil }; return alNarrow[bool](alGet(rq, alSym(":keep-alive"))) }()
-	tmo := alNarrow[int64](alGet(rq, alSym(":write-timeout-ms")))
-	hdrs := func() any { if (headers == nil) { return map[any]any{} }; return headers }()
-	kaEff := alAnd(ka, func() any { return ((!alTruthy(raw)) && (!alTruthy(headersClosesConnP(hdrs)))) })
-	wire := streamHeadWire(status, hdrs, noBody, raw, kaEff)
-	if alHas(rq, alSym(":tls-conn")) {
-		var me AlPid[TlsGateAns] = self()
-		if (alHas(rq, alSym(":tls-owner")) &&
-			alEqual(me, alNarrow[*AlPid[TlsGateAns]](alGet(rq, alSym(":tls-owner")))) &&
-			alHas(rq, alSym(":tls-gate")) &&
-			alHas(rq, alSym(":tls-epoch"))) {
-			gate := alNarrow[*AlPid[TlsGateCmd]](alGet(rq, alSym(":tls-gate")))
-			epoch := alNarrow[*int64](alGet(rq, alSym(":tls-epoch")))
-			tlsConn := alNarrow[*tls.Tlsconnection](alGet(rq, alSym(":tls-conn")))
-			rawFd := tlsConnFd(tlsConn)
-			nonce := sysTimeNs()
-			res := tlsGateRequest(
-				gate,
-				TlsGateClaim{ReplyTo: me, Epoch: epoch, Nonce: nonce, Conn: tlsConn, Wire: wire, Ka: kaEff},
-				epoch,
-				nonce,
-				func() any { if (tmo > 0) { return tmo }; return 15000 }(),
-				rawFd,
-			)
-			return map[any]any{
-				alSym(":fd"): fd,
-				alSym(":keep-alive"): kaEff,
-				alSym(":timeout-ms"): tmo,
-				alSym(":ok"): alEq(alAt(res, 0), alSym("ok")),
-				alSym(":no-body"): noBody,
-				alSym(":raw"): raw,
-				alSym(":tls-gate"): gate,
-				alSym(":tls-sid"): epoch,
-				alSym(":tls-fd"): rawFd,
-				alSym(":tls-starter"): me,
+	__xar_t18_tmp644 := rq
+	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":fd")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":method")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":version")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":keep-alive")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":write-timeout-ms"))) {
+		fd := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":fd")))
+		method := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":method")))
+		version := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":version")))
+		reqKa := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":keep-alive"))
+		tmo := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":write-timeout-ms")))
+		noBody := alOr(statusNoBodyP(status), func() any { return alEqual(method, "HEAD") })
+		raw := ((!alTruthy(noBody)) && alEqual(version, "HTTP/1.0"))
+		ka := func() any { if alTruthy(statusInterimP(status)) { return nil }; return reqKa }()
+		hdrs := func() any { if (headers == nil) { return map[any]any{} }; return headers }()
+		kaEff := alAnd(ka, func() any { return ((!alTruthy(raw)) && (!alTruthy(headersClosesConnP(hdrs)))) })
+		wire := streamHeadWire(status, hdrs, noBody, raw, kaEff)
+		__xar_t18_tmp644_2 := rq
+		if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644_2) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":tls-conn")) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":tls-owner")) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":tls-gate")) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":tls-epoch"))) {
+			tlsConn := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":tls-conn"))
+			owner := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":tls-owner"))
+			gate := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":tls-gate"))
+			epoch := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":tls-epoch")))
+			var me AlPid[TlsGateAns] = self()
+			if alEqual(me, owner) {
+				rawFd := tlsConnFd(tlsConn)
+				nonce := sysTimeNs()
+				res := tlsGateRequest(
+					gate,
+					TlsGateClaim{ReplyTo: me, Epoch: epoch, Nonce: nonce, Conn: tlsConn, Wire: wire, Ka: kaEff},
+					epoch,
+					nonce,
+					func() any { if (tmo > 0) { return tmo }; return 15000 }(),
+					rawFd,
+				)
+				return map[any]any{
+					alSym(":fd"): fd,
+					alSym(":keep-alive"): kaEff,
+					alSym(":timeout-ms"): tmo,
+					alSym(":ok"): alEq(alAt(res, 0), alSym("ok")),
+					alSym(":no-body"): noBody,
+					alSym(":raw"): raw,
+					alSym(":tls-gate"): gate,
+					alSym(":tls-sid"): epoch,
+					alSym(":tls-fd"): rawFd,
+					alSym(":tls-starter"): me,
+				}
+			} else {
+				return map[any]any{
+					alSym(":fd"): fd,
+					alSym(":keep-alive"): nil,
+					alSym(":timeout-ms"): tmo,
+					alSym(":ok"): nil,
+					alSym(":no-body"): noBody,
+					alSym(":raw"): nil,
+				}
 			}
-		} else {
+		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644_2) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":tls-conn"))) {
 			return map[any]any{
 				alSym(":fd"): fd,
 				alSym(":keep-alive"): nil,
@@ -1215,18 +1250,27 @@ func acrHttpStreamStart[K any, U any](rq HttpStreamReq, status int64, headers *m
 				alSym(":no-body"): noBody,
 				alSym(":raw"): nil,
 			}
+		} else {
+			ok := func() any {
+				__xar_t18_tmp644_3 := net.acrTcpWriteOpt(fd, wire, tmo)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_3) {
+					return nil
+				} else {
+					nw := __xar_t18_tmp644_3
+					return (nw == alLen(wire))
+				}
+			}()
+			return map[any]any{
+				alSym(":fd"): fd,
+				alSym(":keep-alive"): kaEff,
+				alSym(":timeout-ms"): tmo,
+				alSym(":ok"): ok,
+				alSym(":no-body"): noBody,
+				alSym(":raw"): raw,
+			}
 		}
 	} else {
-		nw := net.acrTcpWriteOpt(fd, wire, tmo)
-		ok := ((!(nw == nil)) && (nw == alLen(wire)))
-		return map[any]any{
-			alSym(":fd"): fd,
-			alSym(":keep-alive"): kaEff,
-			alSym(":timeout-ms"): tmo,
-			alSym(":ok"): ok,
-			alSym(":no-body"): noBody,
-			alSym(":raw"): raw,
-		}
+		panic("Match failure")
 	}
 }
 
@@ -1234,23 +1278,40 @@ func acrHttpStreamStart[K any, U any](rq HttpStreamReq, status int64, headers *m
 // handle st (HTTP or HTTPS), returning t on success.
 // !caps: (!io !actors)
 func acrHttpStreamChunk(st HttpStreamHandle, data string) bool {
-	if (!(alTruthy(alNarrow[bool](alGet(st, alSym(":ok")))))) {
-		return nil
-	} else {
-		n := alLen(data)
-		if (alTruthy(alNarrow[bool](alGet(st, alSym(":no-body")))) || (n == 0)) {
+	__xar_t18_tmp644 := st
+	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":ok")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":no-body")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":fd")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":timeout-ms")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":raw"))) {
+		ok := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":ok"))
+		noBody := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":no-body"))
+		fd := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":fd")))
+		tmo := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":timeout-ms")))
+		raw := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":raw"))
+		gate := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":tls-gate"))
+		if (!alTruthy(ok)) {
+			return nil
+		} else if (alTruthy(noBody) || (alLen(data) == 0)) {
 			return true
 		} else {
-			tmo := alNarrow[int64](alGet(st, alSym(":timeout-ms")))
-			frame := func() any { if alTruthy(alNarrow[bool](alGet(st, alSym(":raw")))) { return data }; return alCat(intToHex(n), "\r\n", data, "\r\n") }()
-			if alHas(st, alSym(":tls-gate")) {
-				return tlsGateCall(st, frame, nil)
+			frame := func() any { if alTruthy(raw) { return data }; return alCat(intToHex(alLen(data)), "\r\n", data, "\r\n") }()
+			__xar_t18_tmp644_2 := gate
+			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_2) {
+				__xar_t18_tmp644_3 := net.acrTcpWriteOpt(fd, frame, tmo)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_3) {
+					return nil
+				} else {
+					nw := __xar_t18_tmp644_3
+					return (nw == alLen(frame))
+				}
 			} else {
-				fd := alNarrow[int64](alGet(st, alSym(":fd")))
-				nw := net.acrTcpWriteOpt(fd, frame, tmo)
-				return ((!(nw == nil)) && (nw == alLen(frame)))
+				return tlsGateCall(st, frame, nil)
 			}
 		}
+	} else {
+		panic("Match failure")
 	}
 }
 
@@ -1258,43 +1319,54 @@ func acrHttpStreamChunk(st HttpStreamHandle, data string) bool {
 // returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
 // !caps: (!io !actors)
 func acrHttpStreamEnd(st HttpStreamHandle) HttpStreamDone {
-	if (!(alTruthy(alNarrow[bool](alGet(st, alSym(":ok")))))) {
-		return map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil}
-	} else if alHas(st, alSym(":tls-gate")) {
-		ok := tlsGateCall(
-			st,
-			func() any {
-				if (alTruthy(alNarrow[bool](alGet(st, alSym(":no-body")))) ||
-					alTruthy(alNarrow[bool](alGet(st, alSym(":raw"))))) {
-					return ""
+	__xar_t18_tmp644 := st
+	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":ok")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":keep-alive")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":no-body")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":raw")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":fd")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":timeout-ms"))) {
+		ok := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":ok"))
+		ka := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":keep-alive"))
+		noBody := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":no-body"))
+		raw := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":raw"))
+		fd := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":fd")))
+		tmo := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":timeout-ms")))
+		gate := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":tls-gate"))
+		if (!alTruthy(ok)) {
+			return map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil}
+		} else if (!(gate == nil)) {
+			wroteOk := tlsGateCall(
+				st,
+				func() any { if (alTruthy(noBody) || alTruthy(raw)) { return "" }; return "0\r\n\r\n" }(),
+				true,
+			)
+			return map[any]any{
+				alSym(":streamed"): true,
+				alSym(":keep-alive"): alAnd(wroteOk, func() any { return ka }),
+				alSym(":ok"): wroteOk,
+			}
+		} else if (alTruthy(noBody) || alTruthy(raw)) {
+			return map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): ka, alSym(":ok"): true}
+		} else {
+			wroteOk := func() any {
+				__xar_t18_tmp644_2 := net.acrTcpWriteOpt(fd, "0\r\n\r\n", tmo)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_2) {
+					return nil
 				} else {
-					return "0\r\n\r\n"
+					nw := __xar_t18_tmp644_2
+					return (nw == 5)
 				}
-			}(),
-			true,
-		)
-		return map[any]any{
-			alSym(":streamed"): true,
-			alSym(":keep-alive"): alAnd(ok, func() any { return alNarrow[bool](alGet(st, alSym(":keep-alive"))) }),
-			alSym(":ok"): ok,
-		}
-	} else if (alTruthy(alNarrow[bool](alGet(st, alSym(":no-body")))) ||
-		alTruthy(alNarrow[bool](alGet(st, alSym(":raw"))))) {
-		return map[any]any{
-			alSym(":streamed"): true,
-			alSym(":keep-alive"): alNarrow[bool](alGet(st, alSym(":keep-alive"))),
-			alSym(":ok"): true,
+			}()
+			return map[any]any{
+				alSym(":streamed"): true,
+				alSym(":keep-alive"): alAnd(wroteOk, func() any { return ka }),
+				alSym(":ok"): wroteOk,
+			}
 		}
 	} else {
-		fd := alNarrow[int64](alGet(st, alSym(":fd")))
-		tmo := alNarrow[int64](alGet(st, alSym(":timeout-ms")))
-		nw := net.acrTcpWriteOpt(fd, "0\r\n\r\n", tmo)
-		ok := ((!(nw == nil)) && (nw == 5))
-		return map[any]any{
-			alSym(":streamed"): true,
-			alSym(":keep-alive"): alAnd(ok, func() any { return alNarrow[bool](alGet(st, alSym(":keep-alive"))) }),
-			alSym(":ok"): ok,
-		}
+		panic("Match failure")
 	}
 }
 
@@ -1337,6 +1409,72 @@ func copyStrHeaders[K any, U any](hdrs map[K]U, keys []K, acc map[string]string)
 	}
 }
 
+// Read path into a buffered HTTP response for HTTPS or fd-less requests, turning any read failure into 404.
+// local
+// !caps: (!fs-ro !try)
+func sendFileReadFallback[K any, U any](status int64, hdrs map[K]U, closes bool, path string) HttpHandlerOut {
+	rd := xaTry(
+		func() string {
+			return readFile(path)
+		},
+	)
+	hdrsTls := copyStrHeaders(
+		hdrs,
+		mapKeys(hdrs),
+		func() any { if alTruthy(closes) { return map[any]any{"connection": "close"} }; return map[any]any{} }(),
+	)
+	if (vecp(rd) && alEq(alAt(rd, 0), alSym("ok")) && stringp(alAt(rd, 1))) {
+		return acrHttpResponse(status, hdrsTls, alAt(rd, 1))
+	} else {
+		return acrHttpText(404, "Not Found")
+	}
+}
+
+// Zero-copy send-file path for plain TCP: writes headers and file bytes directly to fd.
+// local
+// !caps: (!io !fs-ro !actors)
+func sendFileZeroCopy[K any, U any](fd int64, method string, reqKa bool, tmo int64, status int64, hdrs map[K]U, closes bool, path string, size int64) HttpHandlerOut {
+	bodyless := alOr(statusNoBodyP(status), func() any { return alEqual(method, "HEAD") })
+	ka := func() any { if alTruthy(statusInterimP(status)) { return nil }; return reqKa }()
+	kaEff := alAnd(ka, func() any { return (!alTruthy(closes)) })
+	ft := formatHeadersTracked(
+		hdrs,
+		mapKeys(hdrs),
+		[]any{formatStatusLine(status)},
+		nil,
+		nil,
+		nil,
+		nil,
+		true,
+		true,
+	)
+	h1 := alAt(ft, 0)
+	h2 := func() any { if alTruthy(statusNoBodyP(status)) { return h1 }; return alCons(alCat("content-length: ", alStr(size), "\r\n"), h1) }()
+	h3 := alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2)
+	wire := bytesConcat(reverse(alCons("\r\n", h3)))
+	bodyCnt := func() any { if alTruthy(bodyless) { return 0 }; return size }()
+	if ((bodyCnt + alLen(wire)) > 1152921504606846975) {
+		return acrHttpText(500, "Internal Server Error")
+	} else {
+		__xar_t18_tmp644 := net.acrNetSendfileStatus(fd, wire, path, 0, bodyCnt, tmo)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
+			return map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil}
+		} else {
+			nw := __xar_t18_tmp644
+			if (nw < 0) {
+				return acrHttpText(404, "Not Found")
+			} else {
+				ok := (nw == alWrap((alLen(wire) + bodyCnt)))
+				return map[any]any{
+					alSym(":streamed"): true,
+					alSym(":keep-alive"): alAnd(ok, func() any { return kaEff }),
+					alSym(":ok"): ok,
+				}
+			}
+		}
+	}
+}
+
 // Serves regular file path as a complete response from inside a handler. Handler Content-Length,
 // Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
 // if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
@@ -1353,64 +1491,23 @@ func acrHttpSendFile[K any, U any](rq HttpSendFileReq, status int64, headers *ma
 		return acrHttpText(404, "Not Found")
 	} else if (alHead(st) > 1152921504606846975) {
 		return acrHttpText(500, "Internal Server Error")
-	} else if (alHas(rq, alSym(":tls-conn")) || (!(alHas(rq, alSym(":fd"))))) {
-		rd := xaTry(
-			func() string {
-				return readFile(path)
-			},
-		)
-		hdrsTls := copyStrHeaders(
-			hdrs,
-			mapKeys(hdrs),
-			func() any { if alTruthy(closes) { return map[any]any{"connection": "close"} }; return map[any]any{} }(),
-		)
-		if (vecp(rd) && alEq(alAt(rd, 0), alSym("ok")) && stringp(alAt(rd, 1))) {
-			return acrHttpResponse(status, hdrsTls, alAt(rd, 1))
-		} else {
-			return acrHttpText(404, "Not Found")
-		}
 	} else {
-		size := alHead(st)
-		fd := alNarrow[*int64](alGet(rq, alSym(":fd")))
-		bodyless := alOr(
-			statusNoBodyP(status),
-			func() any {
-				return alEqual(alNarrow[string](alGet(rq, alSym(":method"))), "HEAD")
-			},
-		)
-		ka := func() any { if (alHas(rq, alSym(":keep-alive")) && (!alTruthy(statusInterimP(status)))) { return alNarrow[*bool](alGet(rq, alSym(":keep-alive"))) }; return nil }()
-		tmo := func() any { if alHas(rq, alSym(":write-timeout-ms")) { return alNarrow[*int64](alGet(rq, alSym(":write-timeout-ms"))) }; return 15000 }()
-		kaEff := alAnd(ka, func() any { return (!alTruthy(closes)) })
-		ft := formatHeadersTracked(
-			hdrs,
-			mapKeys(hdrs),
-			[]any{formatStatusLine(status)},
-			nil,
-			nil,
-			nil,
-			nil,
-			true,
-			true,
-		)
-		h1 := alAt(ft, 0)
-		h2 := func() any { if alTruthy(statusNoBodyP(status)) { return h1 }; return alCons(alCat("content-length: ", alStr(size), "\r\n"), h1) }()
-		h3 := alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2)
-		wire := bytesConcat(reverse(alCons("\r\n", h3)))
-		bodyCnt := func() any { if alTruthy(bodyless) { return 0 }; return size }()
-		if ((bodyCnt + alLen(wire)) > 1152921504606846975) {
-			return acrHttpText(500, "Internal Server Error")
+		__xar_t18_tmp644 := rq
+		if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":tls-conn"))) {
+			return sendFileReadFallback(status, hdrs, closes, path)
+		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":fd")) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":method"))) {
+			__xar_t18_tmp645 := func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":keep-alive")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":keep-alive")) }; return nil }()
+			__xar_t18_tmp646 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":write-timeout-ms")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":write-timeout-ms")) }; return 15000 }())
+			fd := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":fd")))
+			method := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":method")))
+			reqKa := __xar_t18_tmp645
+			tmo := __xar_t18_tmp646
+			return sendFileZeroCopy(fd, method, reqKa, tmo, status, hdrs, closes, path, alHead(st))
 		} else {
-			nw := net.acrNetSendfileStatus(fd, wire, path, 0, bodyCnt, tmo)
-			if ((!(nw == nil)) && (nw < 0)) {
-				return acrHttpText(404, "Not Found")
-			} else {
-				ok := ((!(nw == nil)) && (nw == alWrap((alLen(wire) + bodyCnt))))
-				return map[any]any{
-					alSym(":streamed"): true,
-					alSym(":keep-alive"): alAnd(ok, func() any { return kaEff }),
-					alSym(":ok"): ok,
-				}
-			}
+			return sendFileReadFallback(status, hdrs, closes, path)
 		}
 	}
 }
@@ -1463,8 +1560,15 @@ func indexRoutes(routes []Route, rank int64, exact ExactRoutes, dynamic []int64)
 		if (alTruthy(routePrefix(r)) || alEqual(method, "*")) {
 			return indexRoutes(alTail(routes), alWrap((rank + 1)), exact, alCons(rank, dynamic))
 		} else {
-			old := alGet(exact, method)
-			paths := func() any { if (old == nil) { return map[any]any{} }; return old }()
+			paths := func() any {
+				__xar_t18_tmp644 := alGet(exact, method)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
+					return map[any]any{}
+				} else {
+					old := __xar_t18_tmp644
+					return old
+				}
+			}()
 			return indexRoutes(
 				alTail(routes),
 				alWrap((rank + 1)),
@@ -1506,11 +1610,19 @@ func acrHttpRouterTyped(routes []Route) func(HttpReq) HttpHandlerOut {
 		action := routeHandler(r)
 		anyMethod := alEqual(method, "*")
 		return func(req HttpReq) HttpHandlerOut {
-			if ((alTruthy(anyMethod) || alEqual(method, alGet(req, alSym(":method")))) &&
-				alEqual(path, alGet(req, alSym(":path")))) {
-				return action(req)
+			__xar_t18_tmp644 := req
+			if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+				func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":method")) &&
+				func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":path"))) {
+				m := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":method")))
+				p := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":path")))
+				if ((alTruthy(anyMethod) || alEqual(method, m)) && alEqual(path, p)) {
+					return action(req)
+				} else {
+					return acrHttpText(404, "Not Found")
+				}
 			} else {
-				return acrHttpText(404, "Not Found")
+				panic("Match failure")
 			}
 		}
 	} else {
@@ -1519,11 +1631,25 @@ func acrHttpRouterTyped(routes []Route) func(HttpReq) HttpHandlerOut {
 		dynamic := alTail(table)
 		var entries []Route = alApply(vec, routes)
 		return func(req HttpReq) HttpHandlerOut {
-			method := alGet(req, alSym(":method"))
-			path := alGet(req, alSym(":path"))
-			byPath := alGet(exact, method)
-			hit := func() any { if (byPath == nil) { return nil }; return alGet(byPath, path) }()
-			return routeDispatchLoop(entries, dynamic, req, method, path, hit)
+			__xar_t18_tmp644 := req
+			if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+				func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":method")) &&
+				func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":path"))) {
+				method := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":method")))
+				path := func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":path")))
+				hit := func() any {
+					__xar_t18_tmp644_2 := alGet(exact, method)
+					if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_2) {
+						return nil
+					} else {
+						byPath := __xar_t18_tmp644_2
+						return alGet(byPath, path)
+					}
+				}()
+				return routeDispatchLoop(entries, dynamic, req, method, path, hit)
+			} else {
+				panic("Match failure")
+			}
 		}
 	}
 }
@@ -1839,10 +1965,11 @@ func connServeRepeated[V any](fd int64, handler func(HttpReq) map[AlSym]V, cfg H
 	} else if (alLen(chunk) == 0) {
 		return alSym("eof")
 	} else if ((remReqs > 1) && (!(req == nil)) && alEqual(chunk, wire)) {
-		next := serveKeepAlive(fd, handler, req, headP, wrTmo, cache)
-		if (next == nil) {
+		__xar_t18_tmp644 := serveKeepAlive(fd, handler, req, headP, wrTmo, cache)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 			return alSym("done")
 		} else {
+			next := __xar_t18_tmp644
 			return connServeRepeated(
 				fd,
 				handler,
@@ -1870,64 +1997,77 @@ func connServeLoop[V any](fd int64, buf string, start int64, handler func(HttpRe
 	if (remReqs <= 0) {
 		return alSym("max-requests")
 	} else {
-		rr := readHttpRequestFrom(
-			fd,
-			buf,
-			start,
-			alGet(cfg, alSym(":read-timeout-ms")),
-			alGet(cfg, alSym(":max-header-bytes")),
-			alGet(cfg, alSym(":max-body-bytes")),
-			alGet(cfg, alSym(":write-timeout-ms")),
-			prev,
-		)
-		req0 := alAt(rr, 2)
-		if ((!(alEq(alAt(rr, 0), alSym("ok")))) || (req0 == nil)) {
-			tag := alAt(rr, 0)
-			wrTmo := alGet(cfg, alSym(":write-timeout-ms"))
-			if alEq(tag, alSym("too-large")) {
-				writeHttpResponse(fd, acrHttpText(431, "Request Header Fields Too Large"), nil, wrTmo, nil)
-			} else if alEq(tag, alSym("body-too-large")) {
-				writeHttpResponse(fd, acrHttpText(413, "Content Too Large"), nil, wrTmo, nil)
-			} else if alEq(tag, alSym("bad-request")) {
-				writeHttpResponse(fd, acrHttpText(400, "Bad Request"), nil, wrTmo, nil)
-			} else {
-				_ = nil
-			}
-			return tag
-		} else {
-			nextBuf := alAt(rr, 3)
-			nextStart := alAt(rr, 4)
-			reqKa := alGet(req0, alSym(":keep-alive"))
-			ka := alAnd(reqKa, func() any { return (remReqs > 1) })
-			req := func() any { if alEq(reqKa, ka) { return req0 }; return alPut(req0, alSym(":keep-alive"), ka) }()
-			wrTmo := alGet(cfg, alSym(":write-timeout-ms"))
-			headP := alEqual(alGet(req, alSym(":method")), "HEAD")
-			if (!alTruthy(ka)) {
-				serveTcpRequest(fd, handler, req, nil, headP, wrTmo)
-				return alSym("done")
-			} else {
-				next := serveKeepAlive(fd, handler, req, headP, wrTmo, cache)
-				if (next == nil) {
-					return alSym("done")
-				} else if alTruthy(alAt(rr, 5)) {
-					lim := alWrap((alGet(cfg, alSym(":max-header-bytes")) + 4))
-					return connServeRepeated(
-						fd,
-						handler,
-						cfg,
-						alWrap((remReqs - 1)),
-						nextBuf,
-						rr,
-						headP,
-						func() any { if (lim < 4096) { return lim }; return 4096 }(),
-						alGet(cfg, alSym(":read-timeout-ms")),
-						wrTmo,
-						next,
-					)
+		__xar_t18_tmp644 := cfg
+		if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":read-timeout-ms")) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":write-timeout-ms")) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":max-header-bytes")) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":max-body-bytes"))) {
+			rdTmo := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":read-timeout-ms"))
+			wrTmo := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":write-timeout-ms"))
+			maxHdr := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":max-header-bytes"))
+			maxBody := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":max-body-bytes"))
+			rr := readHttpRequestFrom(fd, buf, start, rdTmo, maxHdr, maxBody, wrTmo, prev)
+			req0 := alAt(rr, 2)
+			if ((!(alEq(alAt(rr, 0), alSym("ok")))) || (req0 == nil)) {
+				tag := alAt(rr, 0)
+				if alEq(tag, alSym("too-large")) {
+					writeHttpResponse(fd, acrHttpText(431, "Request Header Fields Too Large"), nil, wrTmo, nil)
+				} else if alEq(tag, alSym("body-too-large")) {
+					writeHttpResponse(fd, acrHttpText(413, "Content Too Large"), nil, wrTmo, nil)
+				} else if alEq(tag, alSym("bad-request")) {
+					writeHttpResponse(fd, acrHttpText(400, "Bad Request"), nil, wrTmo, nil)
 				} else {
-					return connServeLoop(fd, nextBuf, nextStart, handler, cfg, alWrap((remReqs - 1)), next, rr)
+					_ = nil
+				}
+				return tag
+			} else {
+				__xar_t18_tmp644_2 := req0
+				if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644_2) &&
+					func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":keep-alive")) &&
+					func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":method"))) {
+					reqKa := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":keep-alive"))
+					method := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":method"))
+					nextBuf := alAt(rr, 3)
+					nextStart := alAt(rr, 4)
+					ka := alAnd(reqKa, func() any { return (remReqs > 1) })
+					req := func() any { if alEq(reqKa, ka) { return req0 }; return alPut(req0, alSym(":keep-alive"), ka) }()
+					headP := alEqual(method, "HEAD")
+					if (!alTruthy(ka)) {
+						serveTcpRequest(fd, handler, req, nil, headP, wrTmo)
+						return alSym("done")
+					} else {
+						__xar_t18_tmp644_3 := serveKeepAlive(fd, handler, req, headP, wrTmo, cache)
+						if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_3) {
+							return alSym("done")
+						} else {
+							next := __xar_t18_tmp644_3
+							if alTruthy(alAt(rr, 5)) {
+								lim := alWrap((maxHdr + 4))
+								return connServeRepeated(
+									fd,
+									handler,
+									cfg,
+									alWrap((remReqs - 1)),
+									nextBuf,
+									rr,
+									headP,
+									func() any { if (lim < 4096) { return lim }; return 4096 }(),
+									rdTmo,
+									wrTmo,
+									next,
+								)
+							} else {
+								return connServeLoop(fd, nextBuf, nextStart, handler, cfg, alWrap((remReqs - 1)), next, rr)
+							}
+						}
+					}
+				} else {
+					panic("Match failure")
 				}
 			}
+		} else {
+			panic("Match failure")
 		}
 	}
 }
@@ -2019,10 +2159,11 @@ func reaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64) boo
 		if (remMs <= 0) {
 			return nil
 		} else {
-			got := recvTimeout(remMs)
-			if (got == nil) {
+			__xar_t18_tmp644 := recvTimeout(remMs)
+			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 				return nil
 			} else {
+				got := __xar_t18_tmp644
 				msg := alTail(got)
 				if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
 					cpid := nth(1, msg)
@@ -2203,14 +2344,17 @@ func acceptorPark() AlSym {
 // local
 // !caps: (!io !actors)
 func acceptLoopActor(lfd int64, reaper AlPid[HttpReaperMsg], pollMs int64) AlSym {
-	cfd := net.acrTcpAcceptOpt(lfd, pollMs)
-	if (!(cfd == nil)) {
-		send(reaper, cfd)
-		return acceptLoopActor(lfd, reaper, pollMs)
-	} else if alTruthy(listenerClosedP(lfd)) {
-		send(reaper, alCons(alSym("drained"), alCons(self(), nil)))
-		return acceptorPark()
+	__xar_t18_tmp644 := net.acrTcpAcceptOpt(lfd, pollMs)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
+		if alTruthy(listenerClosedP(lfd)) {
+			send(reaper, alCons(alSym("drained"), alCons(self(), nil)))
+			return acceptorPark()
+		} else {
+			return acceptLoopActor(lfd, reaper, pollMs)
+		}
 	} else {
+		cfd := __xar_t18_tmp644
+		send(reaper, cfd)
 		return acceptLoopActor(lfd, reaper, pollMs)
 	}
 }
@@ -2234,11 +2378,12 @@ func bindHttpListeners(port int64, remaining int64, listeners []int64) []int64 {
 	if (remaining <= 0) {
 		return reverse(listeners)
 	} else {
-		lp := net.acrTcpListenReuseportOpt(port)
-		if (lp == nil) {
+		__xar_t18_tmp644 := net.acrTcpListenReuseportOpt(port)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 			closeHttpListeners(listeners)
 			return nil
 		} else {
+			lp := __xar_t18_tmp644
 			return bindHttpListeners(port, alWrap((remaining - 1)), alCons(alHead(lp), listeners))
 		}
 	}
@@ -2279,7 +2424,8 @@ func httpListenerSpecs(listeners []int64, reaper AlPid[HttpReaperMsg], pollMs in
 // Build an HttpCfg record from optional startup options.
 // local
 func buildHttpCfg(opts *HttpStartOpts) Httpcfg {
-	if (opts == nil) {
+	__xar_t18_tmp644 := opts
+	if (__xar_t18_tmp644 == nil) {
 		return map[any]any{
 			alSym(":read-timeout-ms"): 15000,
 			alSym(":write-timeout-ms"): 15000,
@@ -2287,14 +2433,26 @@ func buildHttpCfg(opts *HttpStartOpts) Httpcfg {
 			alSym(":max-body-bytes"): 16777216,
 			alSym(":max-keep-alive-requests"): 1000,
 		}
-	} else {
+	} else if func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) {
+		__xar_t18_tmp645 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":read-timeout-ms")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":read-timeout-ms")) }; return 15000 }())
+		__xar_t18_tmp646 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":write-timeout-ms")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":write-timeout-ms")) }; return 15000 }())
+		__xar_t18_tmp647 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":max-header-bytes")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":max-header-bytes")) }; return 65536 }())
+		__xar_t18_tmp648 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":max-body-bytes")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":max-body-bytes")) }; return 16777216 }())
+		__xar_t18_tmp649 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":max-keep-alive-requests")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":max-keep-alive-requests")) }; return 1000 }())
+		rd := __xar_t18_tmp645
+		wr := __xar_t18_tmp646
+		mh := __xar_t18_tmp647
+		mb := __xar_t18_tmp648
+		mk := __xar_t18_tmp649
 		return map[any]any{
-			alSym(":read-timeout-ms"): optI64(alGet(opts, alSym(":read-timeout-ms")), 15000),
-			alSym(":write-timeout-ms"): optI64(alGet(opts, alSym(":write-timeout-ms")), 15000),
-			alSym(":max-header-bytes"): optI64(alGet(opts, alSym(":max-header-bytes")), 65536),
-			alSym(":max-body-bytes"): optI64(alGet(opts, alSym(":max-body-bytes")), 16777216),
-			alSym(":max-keep-alive-requests"): optI64(alGet(opts, alSym(":max-keep-alive-requests")), 1000),
+			alSym(":read-timeout-ms"): rd,
+			alSym(":write-timeout-ms"): wr,
+			alSym(":max-header-bytes"): mh,
+			alSym(":max-body-bytes"): mb,
+			alSym(":max-keep-alive-requests"): mk,
 		}
+	} else {
+		panic("Match failure")
 	}
 }
 
@@ -2302,10 +2460,11 @@ func buildHttpCfg(opts *HttpStartOpts) Httpcfg {
 // local
 // !caps: (!io !actors !e)
 func httpStartImpl[V any](port int64, handler func(HttpReq) map[AlSym]V, opts *HttpStartOpts, n int64, reuseport bool) *HttpServerHandle {
-	lp := func() any { if alTruthy(reuseport) { return net.acrTcpListenReuseportOpt(port) }; return net.acrTcpListenOpt(port) }()
-	if (lp == nil) {
+	__xar_t18_tmp644 := func() any { if alTruthy(reuseport) { return net.acrTcpListenReuseportOpt(port) }; return net.acrTcpListenOpt(port) }()
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 		return nil
 	} else {
+		lp := __xar_t18_tmp644
 		lfd := alHead(lp)
 		boundPort := alTail(lp)
 		listeners := func() any {
@@ -2324,7 +2483,16 @@ func httpStartImpl[V any](port int64, handler func(HttpReq) map[AlSym]V, opts *H
 			return nil
 		} else {
 			cfg := buildHttpCfg(opts)
-			pollMs := func() any { if (opts == nil) { return 200 }; return optI64(alGet(opts, alSym(":accept-poll-ms")), 200) }()
+			pollMs := func() any {
+				__xar_t18_tmp644_2 := opts
+				if func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644_2) {
+					__xar_t18_tmp645 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":accept-poll-ms")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":accept-poll-ms")) }; return 200 }())
+					p := __xar_t18_tmp645
+					return p
+				} else {
+					return 200
+				}
+			}()
 			var reaper AlPid[HttpReaperMsg] = spawn(
 				func() any {
 					return connReaperLoop(handler, cfg, self(), map[any]any{}, nil)
@@ -2368,20 +2536,24 @@ func httpStartImpl[V any](port int64, handler func(HttpReq) map[AlSym]V, opts *H
 // !caps: (!io !actors !e)
 func acrHttpStart[V any](port int64, handler func(HttpReq) map[AlSym]V, opts *HttpStartOpts) *HttpServerHandle {
 	defN := func() any { if (port < 0) { return 1 }; return 4 }()
-	n := func() any { if (opts == nil) { return defN }; return optI64(alGet(opts, alSym(":acceptors")), defN) }()
-	reuseport := alAnd(
-		(!(opts == nil)),
-		func() any {
-			return alAnd(alHas(opts, alSym(":reuseport")), func() any { return alGet(opts, alSym(":reuseport")) })
-		},
-	)
-	return httpStartImpl(
-		port,
-		handler,
-		opts,
-		func() any { if (n < 1) { return 1 }; return func() any { if (n > 16) { return 16 }; return n }() }(),
-		reuseport,
-	)
+	__xar_t18_tmp644 := opts
+	if (__xar_t18_tmp644 == nil) {
+		return httpStartImpl(port, handler, opts, defN, nil)
+	} else if func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) {
+		__xar_t18_tmp645 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":acceptors")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":acceptors")) }; return defN }())
+		__xar_t18_tmp646 := func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":reuseport")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":reuseport")) }; return nil }()
+		n := __xar_t18_tmp645
+		reuseport := __xar_t18_tmp646
+		return httpStartImpl(
+			port,
+			handler,
+			opts,
+			func() any { if (n < 1) { return 1 }; return func() any { if (n > 16) { return 16 }; return n }() }(),
+			reuseport,
+		)
+	} else {
+		panic("Match failure")
+	}
 }
 
 // Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle record.
@@ -2398,10 +2570,15 @@ func acrHttpServe[V any](port int64, handler func(HttpReq) map[AlSym]V) *HttpSer
 
 // Returns the bound TCP port number of a running HTTP server handle.
 func acrHttpPort(handle *HttpServerHandle) int64 {
-	if (handle == nil) {
+	__xar_t18_tmp644 := handle
+	if (__xar_t18_tmp644 == nil) {
 		panic("acr-http-port: nil server handle")
+	} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":port"))) {
+		port := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":port")))
+		return port
 	} else {
-		return alNarrow[int64](alGet(handle, alSym(":port")))
+		panic("Match failure")
 	}
 }
 
@@ -2453,22 +2630,30 @@ func stopAwaitDown[P any](child P) bool {
 // Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
 // !caps: (!io !actors)
 func acrHttpStop(handle *HttpServerHandle) bool {
-	if (handle == nil) {
+	__xar_t18_tmp644 := handle
+	if (__xar_t18_tmp644 == nil) {
 		return nil
-	} else {
-		supPid := alGet(handle, alSym(":sup"))
-		lfd := alGet(handle, alSym(":lfd"))
-		reaper := alGet(handle, alSym(":reaper"))
+	} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":sup")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":lfd")) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":reaper"))) {
+		__xar_t18_tmp645 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":acceptors")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":acceptors")) }; return 1 }())
+		supPid := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":sup"))
+		lfd := alNarrow[int64](func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":lfd")))
+		reaper := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":reaper"))
+		acceptors := __xar_t18_tmp645
 		var me AlPid[sup.Supnotice] = self()
 		monitor(reaper)
-		send(
-			reaper,
-			alCons(alSym("drain"), alCons(func() any { if alHas(handle, alSym(":acceptors")) { return alGet(handle, alSym(":acceptors")) }; return 1 }(), alCons(me, nil))),
-		)
-		if alHas(handle, alSym(":listeners")) {
-			closeHttpListeners(alGet(handle, alSym(":listeners")))
-		} else {
-			net.acrTcpClose(lfd)
+		send(reaper, alCons(alSym("drain"), alCons(acceptors, alCons(me, nil))))
+		{
+			__xar_t18_tmp644_2 := handle
+			if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644_2) &&
+				func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":listeners"))) {
+				ls := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":listeners"))
+				closeHttpListeners(ls)
+			} else {
+				net.acrTcpClose(lfd)
+			}
 		}
 		reaperDead := func() any {
 			__xar_msg := alRecvTimeout(5000) // recv-match
@@ -2511,6 +2696,8 @@ func acrHttpStop(handle *HttpServerHandle) bool {
 		}
 		stopDrainReply(alSym("reaper-drained"), reaper)
 		return true
+	} else {
+		panic("Match failure")
 	}
 }
 
@@ -2545,66 +2732,89 @@ func httpsConnServeLoop[V any](conn tls.Tlsconnection, buf string, handler func(
 				return c1
 			}
 		} else {
-			var me AlPid[TlsGateAns] = self()
-			gate := func() any { if (gate0 == nil) { return tlsGateSpawn(me) }; return gate0 }()
-			nextBuf := alAt(rr, 3)
-			ka := alAnd(alGet(req0, alSym(":keep-alive")), func() any { return (remReqs > 1) })
-			req := httpsBindReq(req0, ka, me, gate, epoch)
-			headP := alEqual(alGet(req, alSym(":method")), "HEAD")
-			resp := handler(req)
-			tmo := alGet(cfg, alSym(":write-timeout-ms"))
-			nonce := sysTimeNs()
-			closed := tlsGateRequest(
-				gate,
-				TlsGateClose{ReplyTo: me, Epoch: epoch, Nonce: nonce},
-				epoch,
-				nonce,
-				func() any { if (tmo > 0) { return tmo }; return 15000 }(),
-				tlsConnFd(c1),
-			)
-			outcome := alAt(closed, 0)
-			if alEq(outcome, alSym("done")) {
-				cf := alAt(closed, 1)
-				if (cf == nil) {
-					return nil
-				} else if (alTruthy(ka) &&
-					alTruthy(alAt(closed, 2)) &&
-					mapp(resp) &&
-					alHas(resp, alSym(":streamed")) &&
-					(!(alGet(resp, alSym(":streamed")) == nil)) &&
-					alHas(resp, alSym(":keep-alive")) &&
-					(!(alGet(resp, alSym(":keep-alive")) == nil))) {
-					return httpsConnServeLoop(cf, nextBuf, handler, cfg, alWrap((remReqs - 1)), gate, alWrap((epoch + 1)))
-				} else {
-					return cf
-				}
-			} else if (!(alEq(outcome, alSym("free")))) {
-				return nil
-			} else if (!mapp(resp)) {
-				return tlsWriteHttpResponse(c1, acrHttpText(500, "Invalid Handler Response"), nil, nil)
-			} else if (alHas(resp, alSym(":streamed")) && (!(alGet(resp, alSym(":streamed")) == nil))) {
-				return nil
-			} else {
-				s0 := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
-				status := func() any { if (numberp(s0) && (!f64p(s0))) { return alInt(s0) }; return 200 }()
-				h0 := func() any { if alHas(resp, alSym(":headers")) { return alGet(resp, alSym(":headers")) }; return nil }()
-				hdrs := func() any { if mapp(h0) { return coerceRespHdrs(h0) }; return map[any]any{} }()
-				b0 := func() any { if alHas(resp, alSym(":body")) { return alGet(resp, alSym(":body")) }; return "" }()
-				body := func() any { if stringp(b0) { return b0 }; return "" }()
-				ka2 := alAnd(
-					ka,
-					func() any {
-						return ((!alTruthy(statusInterimP(status))) && (!alTruthy(hdrsClosesConnP(hdrs))))
-					},
+			__xar_t18_tmp644 := req0
+			if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644) &&
+				func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":keep-alive")) &&
+				func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644, alSym(":method"))) {
+				reqKa := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":keep-alive"))
+				method := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644, alSym(":method"))
+				var me AlPid[TlsGateAns] = self()
+				gate := func() any {
+					__xar_t18_tmp644_2 := gate0
+					if (__xar_t18_tmp644_2 == nil) {
+						return tlsGateSpawn(me)
+					} else {
+						g := (*__xar_t18_tmp644_2)
+						return g
+					}
+				}()
+				nextBuf := alAt(rr, 3)
+				ka := alAnd(reqKa, func() any { return (remReqs > 1) })
+				req := httpsBindReq(req0, ka, me, gate, epoch)
+				headP := alEqual(method, "HEAD")
+				resp := handler(req)
+				tmo := alGet(cfg, alSym(":write-timeout-ms"))
+				nonce := sysTimeNs()
+				closed := tlsGateRequest(
+					gate,
+					TlsGateClose{ReplyTo: me, Epoch: epoch, Nonce: nonce},
+					epoch,
+					nonce,
+					func() any { if (tmo > 0) { return tmo }; return 15000 }(),
+					tlsConnFd(c1),
 				)
-				c2 := tlsWriteHttpResponseParts(c1, status, hdrs, body, ka2, headP)
-				if (c2 == nil) {
+				outcome := alAt(closed, 0)
+				if alEq(outcome, alSym("done")) {
+					__xar_t18_tmp644_2 := alAt(closed, 1)
+					if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_2) {
+						return nil
+					} else {
+						cf := __xar_t18_tmp644_2
+						if (alTruthy(ka) &&
+							alTruthy(alAt(closed, 2)) &&
+							mapp(resp) &&
+							alHas(resp, alSym(":streamed")) &&
+							(!(alGet(resp, alSym(":streamed")) == nil)) &&
+							alHas(resp, alSym(":keep-alive")) &&
+							(!(alGet(resp, alSym(":keep-alive")) == nil))) {
+							return httpsConnServeLoop(cf, nextBuf, handler, cfg, alWrap((remReqs - 1)), gate, alWrap((epoch + 1)))
+						} else {
+							return cf
+						}
+					}
+				} else if (!(alEq(outcome, alSym("free")))) {
 					return nil
-				} else if alTruthy(ka2) {
-					return httpsConnServeLoop(c2, nextBuf, handler, cfg, alWrap((remReqs - 1)), gate, alWrap((epoch + 1)))
+				} else if (!mapp(resp)) {
+					return tlsWriteHttpResponse(c1, acrHttpText(500, "Invalid Handler Response"), nil, nil)
+				} else if (alHas(resp, alSym(":streamed")) && (!(alGet(resp, alSym(":streamed")) == nil))) {
+					return nil
 				} else {
-					return c2
+					s0 := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
+					status := func() any { if (numberp(s0) && (!f64p(s0))) { return alInt(s0) }; return 200 }()
+					h0 := func() any { if alHas(resp, alSym(":headers")) { return alGet(resp, alSym(":headers")) }; return nil }()
+					hdrs := func() any { if mapp(h0) { return coerceRespHdrs(h0) }; return map[any]any{} }()
+					b0 := func() any { if alHas(resp, alSym(":body")) { return alGet(resp, alSym(":body")) }; return "" }()
+					body := func() any { if stringp(b0) { return b0 }; return "" }()
+					ka2 := alAnd(
+						ka,
+						func() any {
+							return ((!alTruthy(statusInterimP(status))) && (!alTruthy(hdrsClosesConnP(hdrs))))
+						},
+					)
+					__xar_t18_tmp644_2 := tlsWriteHttpResponseParts(c1, status, hdrs, body, ka2, headP)
+					if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_2) {
+						return nil
+					} else {
+						c2 := __xar_t18_tmp644_2
+						if alTruthy(ka2) {
+							return httpsConnServeLoop(c2, nextBuf, handler, cfg, alWrap((remReqs - 1)), gate, alWrap((epoch + 1)))
+						} else {
+							return c2
+						}
+					}
 				}
+			} else {
+				panic("Match failure")
 			}
 		}
 	}
@@ -2616,24 +2826,38 @@ func httpsConnServeLoop[V any](conn tls.Tlsconnection, buf string, handler func(
 // local
 // !caps: (!io !fs-ro !actors !e)
 func httpsConnActor[V any](cfd int64, tcfg *tls.Tlsservercfg, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, hsTmo int64, reaper AlPid[HttpsReaperMsg]) AlSym {
-	conn := func() any { if (tcfg == nil) { return nil }; return tls.acrTlsAcceptFdOpts(cfd, tcfg, hsTmo) }()
-	if (conn == nil) {
+	__xar_t18_tmp644 := func() any {
+		__xar_t18_tmp644 := tcfg
+		if (__xar_t18_tmp644 == nil) {
+			return nil
+		} else {
+			tc := (*__xar_t18_tmp644)
+			return tls.acrTlsAcceptFdOpts(cfd, tc, hsTmo)
+		}
+	}()
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 		net.acrTcpClose(cfd)
 		send(reaper, alCons(alSym("closed"), alCons(self(), nil)))
 		return alSym("bad-handshake")
 	} else {
-		finalConn := httpsConnServeLoop(
-			conn,
-			"",
-			handler,
-			cfg,
-			alGet(cfg, alSym(":max-keep-alive-requests")),
-			nil,
-			1,
-		)
-		if (!(finalConn == nil)) {
-			tls.acrTlsCloseNotify(finalConn)
-			lingerDrain(cfd, 20)
+		conn := __xar_t18_tmp644
+		{
+			__xar_t18_tmp644_2 := httpsConnServeLoop(
+				conn,
+				"",
+				handler,
+				cfg,
+				alGet(cfg, alSym(":max-keep-alive-requests")),
+				nil,
+				1,
+			)
+			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644_2) {
+				_ = nil
+			} else {
+				finalConn := __xar_t18_tmp644_2
+				tls.acrTlsCloseNotify(finalConn)
+				lingerDrain(cfd, 20)
+			}
 		}
 		net.acrTcpClose(cfd)
 		send(reaper, alCons(alSym("closed"), alCons(self(), nil)))
@@ -2652,10 +2876,11 @@ func httpsReaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64
 		if (remMs <= 0) {
 			return nil
 		} else {
-			got := recvTimeout(remMs)
-			if (got == nil) {
+			__xar_t18_tmp644 := recvTimeout(remMs)
+			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 				return nil
 			} else {
+				got := __xar_t18_tmp644
 				msg := alTail(got)
 				if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
 					cpid := nth(1, msg)
@@ -2730,14 +2955,17 @@ func httpsReaperLoop[V any](tcfg *tls.Tlsservercfg, handler func(HttpReq) map[Al
 // local
 // !caps: (!io !actors)
 func httpsAcceptLoopActor(lfd int64, reaper AlPid[HttpsReaperMsg], pollMs int64) AlSym {
-	cfd := net.acrTcpAcceptOpt(lfd, pollMs)
-	if (!(cfd == nil)) {
-		send(reaper, alCons(alSym("accept-fd"), alCons(cfd, nil)))
-		return httpsAcceptLoopActor(lfd, reaper, pollMs)
-	} else if alTruthy(listenerClosedP(lfd)) {
-		send(reaper, alCons(alSym("drained"), alCons(self(), nil)))
-		return acceptorPark()
+	__xar_t18_tmp644 := net.acrTcpAcceptOpt(lfd, pollMs)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
+		if alTruthy(listenerClosedP(lfd)) {
+			send(reaper, alCons(alSym("drained"), alCons(self(), nil)))
+			return acceptorPark()
+		} else {
+			return httpsAcceptLoopActor(lfd, reaper, pollMs)
+		}
 	} else {
+		cfd := __xar_t18_tmp644
+		send(reaper, alCons(alSym("accept-fd"), alCons(cfd, nil)))
 		return httpsAcceptLoopActor(lfd, reaper, pollMs)
 	}
 }
@@ -2746,16 +2974,35 @@ func httpsAcceptLoopActor(lfd int64, reaper AlPid[HttpsReaperMsg], pollMs int64)
 // local
 // !caps: (!io !fs-ro !actors !e)
 func httpsStartImpl[V any](port int64, handler func(HttpReq) map[AlSym]V, certDer string, privSeed string, opts *HttpStartOpts) *HttpServerHandle {
-	lp := net.acrTcpListenOpt(port)
-	if (lp == nil) {
+	__xar_t18_tmp644 := net.acrTcpListenOpt(port)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 		return nil
 	} else {
+		lp := __xar_t18_tmp644
 		lfd := alHead(lp)
 		boundPort := alTail(lp)
 		cfg := buildHttpCfg(opts)
 		rdTmo := alGet(cfg, alSym(":read-timeout-ms"))
-		hsTmo := func() any { if (opts == nil) { return rdTmo }; return optI64(alGet(opts, alSym(":handshake-timeout-ms")), rdTmo) }()
-		pollMs := func() any { if (opts == nil) { return 200 }; return optI64(alGet(opts, alSym(":accept-poll-ms")), 200) }()
+		hsTmo := func() any {
+			__xar_t18_tmp644_2 := opts
+			if func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644_2) {
+				__xar_t18_tmp645 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":handshake-timeout-ms")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":handshake-timeout-ms")) }; return rdTmo }())
+				h := __xar_t18_tmp645
+				return h
+			} else {
+				return rdTmo
+			}
+		}()
+		pollMs := func() any {
+			__xar_t18_tmp644_2 := opts
+			if func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp644_2) {
+				__xar_t18_tmp645 := alNarrow[int64](func() any { if func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp644_2, alSym(":accept-poll-ms")) { return func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp644_2, alSym(":accept-poll-ms")) }; return 200 }())
+				p := __xar_t18_tmp645
+				return p
+			} else {
+				return 200
+			}
+		}()
 		tcfg := tls.acrTlsServerCfgOpts(certDer, privSeed, map[any]any{})
 		var reaper AlPid[HttpsReaperMsg] = spawn(
 			func() any {
@@ -2860,10 +3107,11 @@ func acrHttpsConnectPinned(host string, port int64, expectedPub string, timeoutM
 	if (!(alTruthy(wireAtomP(host)) && (alLen(expectedPub) == 32))) {
 		return nil
 	} else {
-		conn := tls.acrTlsConnectPinned(host, port, expectedPub, timeoutMs)
-		if (conn == nil) {
+		__xar_t18_tmp644 := tls.acrTlsConnectPinned(host, port, expectedPub, timeoutMs)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 			return nil
 		} else {
+			conn := __xar_t18_tmp644
 			return makeHttpssession(conn, host, port, "")
 		}
 	}
@@ -2886,10 +3134,11 @@ func httpsSessionRequestImpl[K any, U any](sess HttpsSession, method string, pat
 		port := httpssessionPort(sess)
 		buf := httpssessionBuf(sess)
 		wire := hc.formatHttpRequestWire(host, port, method, reqPath, headers, body, true)
-		c2 := tls.acrTlsWrite(conn, wire)
-		if (c2 == nil) {
+		__xar_t18_tmp644 := tls.acrTlsWrite(conn, wire)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 			return nil
 		} else {
+			c2 := __xar_t18_tmp644
 			rr := hc.tlsReadHttpResponseLoop(c2, buf, method, timeoutMs, 16)
 			resp := alAt(rr, 1)
 			if (alEq(alAt(rr, 0), alSym("ok")) && (!(resp == nil))) {
@@ -2998,12 +3247,17 @@ func poolExpireIdle(idle HttpPoolIdle, keys []string, nowNs int64, stop bool) Ht
 // local
 // !caps: !io
 func poolExchange(fd int64, wire string, method string, timeoutMs int64) []any {
-	nw := net.acrTcpWriteOpt(fd, wire, timeoutMs)
-	if ((!(nw == nil)) && (nw == alLen(wire))) {
-		result := hc.readHttpResponseLoop(fd, "", method, timeoutMs, 16)
-		return []any{alHead(result), alTail(result), true}
-	} else {
+	__xar_t18_tmp644 := net.acrTcpWriteOpt(fd, wire, timeoutMs)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp644) {
 		return []any{nil, nil, nil}
+	} else {
+		nw := __xar_t18_tmp644
+		if (nw == alLen(wire)) {
+			result := hc.readHttpResponseLoop(fd, "", method, timeoutMs, 16)
+			return []any{alHead(result), alTail(result), true}
+		} else {
+			return []any{nil, nil, nil}
+		}
 	}
 }
 

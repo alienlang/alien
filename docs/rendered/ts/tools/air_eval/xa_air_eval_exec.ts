@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 52 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 53 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1889,14 +1889,44 @@ export function xaireSimdLaneCmpgt(ety: string, a: unknown, b: unknown): unknown
   }
 }
 
-/** Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists. */
+/** Computes single-lane SIMD min (`min-p = t`: a < b ? a : b) or max (`min-p = nil`: a > b ? a : b), matching SSE min/max. */
+export function xaireSimdLaneMinmax(ety: string, a: unknown, b: unknown, minP: boolean): unknown {
+  if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
+    const fa = xaireSimdLaneToF64(ety, a);
+    const fb = xaireSimdLaneToF64(ety, b);
+    const takeA = (
+      (fa === fa)
+        ? ((fb === fb) ? (al_truthy(minP) ? al_bool((fa < fb)) : al_bool((fa > fb))) : null)
+        : null
+    );
+    if (al_truthy(takeA)) {
+      return a;
+    } else {
+      return b;
+    }
+  } else if (al_truthy(minP)) {
+    if ((a < b)) {
+      return a;
+    } else {
+      return b;
+    }
+  } else {
+    if ((a > b)) {
+      return a;
+    } else {
+      return b;
+    }
+  }
+}
+
+/** Applies a binary lane op (`v.add`, `v.mul`, `v.min`, `v.max`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists. */
 export function xaireSimdMap2(op: string, ety: string, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList): XaaeAnyList {
   if (((xs === null) || (ys === null))) {
     return reverse(acc);
   } else {
     const a = head(xs);
     const b = head(ys);
-    const r = (al_equal(op, "v.add") ? xaireSimdLaneAdd(ety, a, b) : (al_equal(op, "v.sub") ? xaireSimdLaneSub(ety, a, b) : (al_equal(op, "v.mul") ? xaireSimdLaneMul(ety, a, b) : (al_equal(op, "v.cmpgt") ? xaireSimdLaneCmpgt(ety, a, b) : xaireSimdLaneCmpeq(ety, a, b)))));
+    const r = (al_equal(op, "v.add") ? xaireSimdLaneAdd(ety, a, b) : (al_equal(op, "v.sub") ? xaireSimdLaneSub(ety, a, b) : (al_equal(op, "v.mul") ? xaireSimdLaneMul(ety, a, b) : (al_equal(op, "v.min") ? xaireSimdLaneMinmax(ety, a, b, true) : (al_equal(op, "v.max") ? xaireSimdLaneMinmax(ety, a, b, null) : (al_equal(op, "v.cmpgt") ? xaireSimdLaneCmpgt(ety, a, b) : xaireSimdLaneCmpeq(ety, a, b)))))));
     return xaireSimdMap2(op, ety, tail(xs), tail(ys), cons(r, acc));
   }
 }
@@ -2687,6 +2717,8 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
       case "v.add":
       case "v.sub":
       case "v.mul":
+      case "v.min":
+      case "v.max":
       case "v.cmpeq":
       case "v.cmpgt":
       case "v.or":

@@ -138,6 +138,10 @@
     ((equal op "mulsd-xx") 88)
     ((equal op "minsd-xx") 184)
     ((equal op "maxsd-xx") 185)
+    ((equal op "minps-xx") 200)
+    ((equal op "minpd-xx") 201)
+    ((equal op "maxps-xx") 202)
+    ((equal op "maxpd-xx") 203)
     ((equal op "mulpd-xx") 100)
     ((equal op "movsd-xx") 94)
     ((equal op "movsd-xm") 95)
@@ -181,6 +185,10 @@
     ((equal op "paddq-xx") 192)
     ((equal op "psubq-xx") 193)
     ((equal op "pand-xx") 195)
+    ((equal op "psubd-xx") 199)
+    ((equal op "pcmpgtd-xx") 204)
+    ((equal op "pmuludq-xx") 205)
+    ((equal op "punpckldq-xx") 206)
     ((equal op "pshufd-xxi") 155)
     ((equal op "pshufb-xx") 156)
     ((equal op "palignr-xxi") 157)
@@ -202,6 +210,7 @@
     ((equal op "sar-rcl") 67)
     ((equal op "subsd-xx") 87)
     ((equal op "subpd-xx") 194)
+    ((equal op "subps-xx") 198)
     ((equal op "sqrtsd-xx") 90)
     ((equal op "setcc") 140)
     ((equal op "sha256rnds2-xx") 158)
@@ -1395,7 +1404,8 @@
         79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102
         105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
         121 122 123 124 125 126 127 128 129 130 131 133 134 161 162
-        164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 192 193 194 195 196 197)
+        164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 192 193 194 195 196 197
+        198 199 200 201 202 203 204 205 206)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187
         56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 139 141 143 148 163 177)
@@ -1910,7 +1920,8 @@
     ((76 145) '(2 3))
     ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
       119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162
-      164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195)
+      164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195
+      198 199 200 201 202 203 204 205 206)
      nil)
     (else 'unk)))
 
@@ -2645,6 +2656,15 @@
     (193 (xa-gas-xx "  psubq " (nth 1 ins) (nth 2 ins)))
     (194 (xa-gas-xx "  subpd " (nth 1 ins) (nth 2 ins)))
     (195 (xa-gas-xx "  pand " (nth 1 ins) (nth 2 ins)))
+    (198 (xa-gas-xx "  subps " (nth 1 ins) (nth 2 ins)))
+    (199 (xa-gas-xx "  psubd " (nth 1 ins) (nth 2 ins)))
+    (200 (xa-gas-xx "  minps " (nth 1 ins) (nth 2 ins)))
+    (201 (xa-gas-xx "  minpd " (nth 1 ins) (nth 2 ins)))
+    (202 (xa-gas-xx "  maxps " (nth 1 ins) (nth 2 ins)))
+    (203 (xa-gas-xx "  maxpd " (nth 1 ins) (nth 2 ins)))
+    (204 (xa-gas-xx "  pcmpgtd " (nth 1 ins) (nth 2 ins)))
+    (205 (xa-gas-xx "  pmuludq " (nth 1 ins) (nth 2 ins)))
+    (206 (xa-gas-xx "  punpckldq " (nth 1 ins) (nth 2 ins)))
     (186 (case (nth 1 ins) (0 "  lfence\n") (1 "  sfence\n") (2 "  mfence\n")
            (else (error (cat "xa-gas-inst: invalid fence kind: " (str (nth 1 ins)))))))
     (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))

@@ -1684,6 +1684,8 @@ func xavAirOpRows() []any {
 		[]any{"v.add", 2, 2, nil},
 		[]any{"v.sub", 2, 2, nil},
 		[]any{"v.mul", 2, 2, nil},
+		[]any{"v.min", 2, 2, nil},
+		[]any{"v.max", 2, 2, nil},
 		[]any{"v.or", 2, 2, nil},
 		[]any{"v.and", 2, 2, nil},
 		[]any{"v.xor", 2, 2, nil},
@@ -3270,6 +3272,8 @@ func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 	if (alEqual(op, "v.add") ||
 		alEqual(op, "v.sub") ||
 		alEqual(op, "v.mul") ||
+		alEqual(op, "v.min") ||
+		alEqual(op, "v.max") ||
 		alEqual(op, "v.fma") ||
 		alEqual(op, "v.cmpeq") ||
 		alEqual(op, "v.cmpgt") ||

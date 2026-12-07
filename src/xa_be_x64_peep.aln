@@ -494,7 +494,8 @@
 (def xa-be-x64-peep-flag-transp-p (op)
   (case op
     ((0 1 2 3 4 14 15 16 17 18 19 20 34 35 36 38 39 40 41 42 43 44 187 45 188 51 191 56 70 71
-      79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 168 180 181 192 193 194 195 196 197) t)
+      79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 168 180 181 192 193 194 195 196 197
+      198 199 200 201 202 203 204 205 206) t)
     (else nil)))
 
 ;; Look through a bounded run of transparent instructions or to a separately proven jump target or non-local tailcall.
@@ -1562,3 +1563,17 @@
                 (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map (put m1 (nth 0 h) (nth 2 h)))
                 (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map m1)))
             (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map m1)))))))
+
+;; Frame facts `fr` for xa-air-ra-resolve-parcopy-fp: nil when the function has SIMD values (their 16-byte XMM moves
+;; go through the frame scratch), else `(list "xmm15")` when the RA target reserves the free FP scratch `xmm15` (SysV
+;; and Android x86-64), or `(list nil)` (Win64, where `xmm15` is callee-saved and only `r11` may break FP cycles).
+(def xa-be-x64-parcopy-fpo (fr)
+  (cond
+    ((xa-be-x64-fr-has-simd fr) nil)
+    ((xa-be-x64-xmm-free-p fr 15) (list "xmm15"))
+    (t (list nil))))
+
+;; Resolves the x86-64 parallel copy `pairs` of a call, entry, result or syscall setup with the frame facts of `fr`, so
+;; its cycles break through registers instead of frame scratch slots (xa-air-ra-resolve-parcopy-fp).
+(def xa-be-x64-resolve-parcopy-fr (pairs fr)
+  (xa-air-ra-resolve-parcopy-fp pairs "r11" (xa-be-x64-parcopy-fpo fr)))

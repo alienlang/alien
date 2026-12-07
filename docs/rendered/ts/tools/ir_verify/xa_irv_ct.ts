@@ -1140,6 +1140,11 @@ export function xcbSimdFloatP(op: bigint): boolean {
       170n,
       175n,
       176n,
+      198n,
+      200n,
+      201n,
+      202n,
+      203n,
       184n,
       185n
     ]
@@ -1208,7 +1213,11 @@ export function xcbSimdOpP(op: bigint): boolean {
           192n,
           193n,
           194n,
-          195n
+          195n,
+          199n,
+          204n,
+          205n,
+          206n
         ]
       )
     )

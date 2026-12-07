@@ -1,9 +1,18 @@
-// [Alien pure view (rust) | 31 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
 /// Emit `dst = SubWord(src)` for a 32-bit word: broadcast it to all four columns so ShiftRows is the identity, then
 /// AESE against the zero key in v6 (clobbers v7).
@@ -530,9 +539,10 @@ fn xa_a64ae_stack_str(acc: Val, s: Val, off: Val) -> Val {
     }
 }
 
-/// Emit `rt_aead_hw_probe(x0) -> flags` at label `lbl`: 1 = portable, 3 = AESE + PMULL usable. Walks the saved
-/// envp (an exact `ALIEN_NO_HW_AEAD=1` forces 1) and then the auxv after it for AT_HWCAP (16) bits 3 (AES) and
-/// 4 (PMULL). A zero `rt_cli_envp` (C-main embeddings) reports the portable path.
+/// Emit `rt_aead_hw_probe(x0) -> flags` at label `lbl`: 1 = portable, bit 5 (32) = NEON ChaCha20 keystream leaf
+/// (baseline Advanced SIMD), bit 1 (2) = AESE + PMULL usable. Walks the saved envp (an exact `ALIEN_NO_HW_AEAD=1`
+/// forces 1) and then the auxv after it for AT_HWCAP (16) bits 3 (AES) and 4 (PMULL). A zero `rt_cli_envp` (C-main
+/// embeddings) reports the portable path.
 // local
 fn xa_a64ae_probe_ir(lbl: Val) -> Val {
     let a0 = xa_a64ae_stack_str(cons(vec![sym("sub-i"), 31, 31, 32], vec![vec![sym("lbl"), lbl]]), "ALIEN_NO_HW_AEAD=1", 0);
@@ -546,7 +556,7 @@ fn xa_a64ae_probe_ir(lbl: Val) -> Val {
             let __th_6 = cons(vec![sym("lbl"), ".La_aeadp_env"], __th_5);
             let __th_7 = cons(vec![sym("ldr-x"), 10, 9, 0], __th_6);
             let __th_8 = cons(vec![sym("add-i"), 9, 9, 8], __th_7);
-            let __th_9 = cons(vec![sym("cbz"), 10, ".La_aeadp_aux"], __th_8);
+            let __th_9 = cons(vec![sym("cbz"), 10, ".La_aeadp_aux0"], __th_8);
             let __th_10 = cons(vec![sym("add-i"), 11, 31, 0], __th_9);
             let __th_11 = cons(vec![sym("lbl"), ".La_aeadp_cmp"], __th_10);
             let __th_12 = cons(vec![sym("ldr-b"), 12, 10, 0], __th_11);
@@ -557,20 +567,458 @@ fn xa_a64ae_probe_ir(lbl: Val) -> Val {
             let __th_17 = cons(vec![sym("add-i"), 10, 10, 1], __th_16);
             let __th_18 = cons(vec![sym("add-i"), 11, 11, 1], __th_17);
             let __th_19 = cons(vec![sym("b"), ".La_aeadp_cmp"], __th_18);
-            let __th_20 = cons(vec![sym("lbl"), ".La_aeadp_aux"], __th_19);
+            let __th_20 = cons(vec![sym("lbl"), ".La_aeadp_aux0"], __th_19);
+            let __th_21 = cons(vec![sym("movz"), 0, 33, 0], __th_20);
+            let __th_22 = cons(vec![sym("lbl"), ".La_aeadp_aux"], __th_21);
+            let __th_23 = cons(vec![sym("ldr-x"), 10, 9, 0], __th_22);
+            let __th_24 = cons(vec![sym("ldr-x"), 11, 9, 8], __th_23);
+            let __th_25 = cons(vec![sym("add-i"), 9, 9, 16], __th_24);
+            let __th_26 = cons(vec![sym("cbz"), 10, ".La_aeadp_ret"], __th_25);
+            let __th_27 = cons(vec![sym("cmp-i"), 10, 16], __th_26);
+            let __th_28 = cons(vec![sym("bcond"), "ne", ".La_aeadp_aux"], __th_27);
+            let __th_29 = cons(vec![sym("tbz"), 11, 3, ".La_aeadp_ret"], __th_28);
+            let __th_30 = cons(vec![sym("tbz"), 11, 4, ".La_aeadp_ret"], __th_29);
+            let __th_31 = cons(vec![sym("movz"), 0, 35, 0], __th_30);
+            let __th_32 = cons(vec![sym("lbl"), ".La_aeadp_ret"], __th_31);
+            let __th_33 = cons(vec![sym("add-i"), 31, 31, 32], __th_32);
+            let __th_34 = cons(vec![sym("str-x"), 31, 28, 224], __th_33);
+            cons(vec![sym("ret")], __th_34)
+        }
+    )
+}
+
+/// Emit `x = rotl(x, n)` on 4 lanes through the temporary `t` (rotate by 16 is one REV32 on halfwords).
+// local
+fn xa_a64cc_rot(acc: Val, x: Val, t: Val, n: Val) -> Val {
+    if (n == 16) {
+        cons(vec![sym("v-rev32-h"), x, x], acc)
+    } else {
+        let __th_1 = acc;
+        let __th_2 = cons(vec![sym("v-shl-s4"), t, x, n], __th_1);
+        let __th_3 = cons(vec![sym("v-sri-s4"), t, x, (32 - n)], __th_2);
+        cons(vec![sym("v-mov"), x, t], __th_3)
+    }
+}
+
+/// Emit `w[x] += w[y]` (4 lanes) for every quarter round in `qs`.
+// local
+fn xa_a64cc_adds(acc: Val, qs: Val, x: Val, y: Val) -> Val {
+    if qs.is_none() {
+        acc
+    } else {
+        xa_a64cc_adds(cons(vec![sym("v-add"), sym("s4"), nth(x, head(qs)), nth(x, head(qs)), nth(y, head(qs))], acc), tail(qs), x, y)
+    }
+}
+
+/// Emit `w[z] ^= w[x]` for every quarter round in `qs`.
+// local
+fn xa_a64cc_eors(acc: Val, qs: Val, z: Val, x: Val) -> Val {
+    if qs.is_none() {
+        acc
+    } else {
+        xa_a64cc_eors(cons(vec![sym("v-eor"), nth(z, head(qs)), nth(z, head(qs)), nth(x, head(qs))], acc), tail(qs), z, x)
+    }
+}
+
+/// Rotate word `z` of every quarter round in `qs` by `n`, each through its own temporary from v`t`.
+// local
+fn xa_a64cc_rots(acc: Val, qs: Val, z: Val, n: Val, t: Val) -> Val {
+    if qs.is_none() {
+        acc
+    } else {
+        xa_a64cc_rots(xa_a64cc_rot(acc, nth(z, head(qs)), t, n), tail(qs), z, n, (t + 1))
+    }
+}
+
+/// Emit one ChaCha20 step `w[x] += w[y]; w[z] ^= w[x]; w[z] <<<= n` for every quarter round in `qs` (temporaries
+/// v16..v19).
+// local
+fn xa_a64cc_step(acc: Val, qs: Val, x: Val, y: Val, z: Val, n: Val) -> Val {
+    xa_a64cc_rots(xa_a64cc_eors(xa_a64cc_adds(acc, qs, x, y), qs, z, x), qs, z, n, 16)
+}
+
+/// Emit the 4 quarter rounds `qs` (each (a b c d) word registers) interleaved step by step.
+// local
+fn xa_a64cc_qr4(acc: Val, qs: Val) -> Val {
+    let a0 = xa_a64cc_step(acc, qs, 0, 1, 3, 16);
+    let a1 = xa_a64cc_step(a0, qs, 2, 3, 1, 12);
+    let a2 = xa_a64cc_step(a1, qs, 0, 1, 3, 8);
+    xa_a64cc_step(a2, qs, 2, 3, 1, 7)
+}
+
+/// Emit one double round: 4 column quarter rounds, then 4 diagonal ones.
+// local
+fn xa_a64cc_dround(acc: Val) -> Val {
+    xa_a64cc_qr4(xa_a64cc_qr4(acc, vec![vec![0, 4, 8, 12], vec![1, 5, 9, 13], vec![2, 6, 10, 14], vec![3, 7, 11, 15]]), vec![vec![0, 5, 10, 15], vec![1, 6, 11, 12], vec![2, 7, 8, 13], vec![3, 4, 9, 14]])
+}
+
+/// Emit `[sp + off] = splat(w9)` through v16.
+// local
+fn xa_a64cc_splat(acc: Val, off: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = cons(vec![sym("v-dup-gpr"), sym("s4"), 16, 9], __th_1);
+    cons(vec![sym("str-q"), 16, 31, off], __th_2)
+}
+
+/// Emit the splats of the 32-bit words at `[base + 4 i]`, i = 0.., into frame slots from `off`.
+// local
+fn xa_a64cc_splat_words(acc: Val, base: Val, i: Val, n: Val, off: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_a64cc_splat_words(xa_a64cc_splat(cons(vec![sym("ldr-w"), 9, base, (4 * i)], acc), (off + (16 * i))), base, (i + 1), n, off)
+    }
+}
+
+/// Emit the sigma constant splats into frame slots 0..3.
+// local
+fn xa_a64cc_sigma(acc: Val, ws: Val, i: Val) -> Val {
+    if ws.is_none() {
+        acc
+    } else {
+        xa_a64cc_sigma(xa_a64cc_splat(xa_be_a64_emit_imm64_onto(9, head(ws), acc), (16 * i)), tail(ws), (i + 1))
+    }
+}
+
+/// Emit the frame setup: sigma, key, counter lanes (c, c + 1, c + 2, c + 3), nonce and the counter step (x15 = ctx).
+// local
+fn xa_a64cc_setup(acc: Val) -> Val {
+    let a0 = xa_a64cc_sigma(acc, vec![1634760805, 857760878, 2036477234, 1797285236], 0);
+    let a1 = xa_a64cc_splat_words(cons(vec![sym("ldr-x"), 10, 15, 0], a0), 10, 0, 8, 64);
+    let a2 = {
+        let __th_1 = a1;
+        let __th_2 = cons(vec![sym("ldr-w"), 9, 15, 16], __th_1);
+        let __th_3 = cons(vec![sym("v-dup-gpr"), sym("s4"), 16, 9], __th_2);
+        let __th_4 = cons(vec![sym("v-movi0"), 17], __th_3);
+        let __th_5 = cons(vec![sym("movz"), 10, 1, 0], __th_4);
+        let __th_6 = cons(vec![sym("v-ins-s"), 17, 10, 1], __th_5);
+        let __th_7 = cons(vec![sym("movz"), 10, 2, 0], __th_6);
+        let __th_8 = cons(vec![sym("v-ins-s"), 17, 10, 2], __th_7);
+        let __th_9 = cons(vec![sym("movz"), 10, 3, 0], __th_8);
+        let __th_10 = cons(vec![sym("v-ins-s"), 17, 10, 3], __th_9);
+        let __th_11 = cons(vec![sym("v-add"), sym("s4"), 16, 16, 17], __th_10);
+        cons(vec![sym("str-q"), 16, 31, 192], __th_11)
+    };
+    let a3 = xa_a64cc_splat_words(cons(vec![sym("ldr-x"), 10, 15, 8], a2), 10, 0, 3, 208);
+    xa_a64cc_splat(cons(vec![sym("movz"), 9, 4, 0], a3), 256)
+}
+
+/// Emit `v_i (+)= [sp + 16 i]` for words i..15: a load when `add` is nil, else a feed-forward add through v16.
+// local
+fn xa_a64cc_words(acc: Val, i: Val, add: Val) -> Val {
+    if (i > 15) {
+        acc
+    } else {
+        xa_a64cc_words(if al_truthy(&(add)) {
+            {
+                let __th_1 = acc;
+                let __th_2 = cons(vec![sym("ldr-q"), 16, 31, (16 * i)], __th_1);
+                cons(vec![sym("v-add"), sym("s4"), i, i, 16], __th_2)
+            }
+        } else {
+            cons(vec![sym("ldr-q"), i, 31, (16 * i)], acc)
+        }, (i + 1), add)
+    }
+}
+
+/// Emit the XOR + store of block rows v(20 + b), b = 0..3, at byte offset `64 b + off`.
+// local
+fn xa_a64cc_out_rows(acc: Val, off: Val, b: Val) -> Val {
+    if (b > 3) {
+        acc
+    } else {
+        xa_a64cc_out_rows({
+            let __th_1 = acc;
+            let __th_2 = cons(vec![sym("ldr-q"), 24, 10, (off + (64 * b))], __th_1);
+            let __th_3 = cons(vec![sym("v-eor"), 24, 24, (20 + b)], __th_2);
+            cons(vec![sym("str-q"), 24, 11, (off + (64 * b))], __th_3)
+        }, off, (b + 1))
+    }
+}
+
+/// Emit the transpose of words 4g..4g+3 into 4 block rows and their XOR into `[x11 + 64 b + 16 g]` from `[x10 ..]`.
+// local
+fn xa_a64cc_out_group(acc: Val, g: Val) -> Val {
+    let w = (4 * g);
+    let off = (16 * g);
+    let a0 = {
+        let __th_1 = acc;
+        let __th_2 = cons(vec![sym("v-zip1-s4"), 16, w, (w + 1)], __th_1);
+        let __th_3 = cons(vec![sym("v-zip2-s4"), 17, w, (w + 1)], __th_2);
+        let __th_4 = cons(vec![sym("v-zip1-s4"), 18, (w + 2), (w + 3)], __th_3);
+        let __th_5 = cons(vec![sym("v-zip2-s4"), 19, (w + 2), (w + 3)], __th_4);
+        let __th_6 = cons(vec![sym("v-zip1-d"), 20, 16, 18], __th_5);
+        let __th_7 = cons(vec![sym("v-zip2-d"), 21, 16, 18], __th_6);
+        let __th_8 = cons(vec![sym("v-zip1-d"), 22, 17, 19], __th_7);
+        cons(vec![sym("v-zip2-d"), 23, 17, 19], __th_8)
+    };
+    xa_a64cc_out_rows(a0, off, 0)
+}
+
+/// Emit zero stores of v16 over the 288-byte frame from `[sp + off]`.
+// local
+fn xa_a64cc_wipe(acc: Val, off: Val) -> Val {
+    if (off >= 288) {
+        acc
+    } else {
+        xa_a64cc_wipe(cons(vec![sym("str-q"), 16, 31, off], acc), (off + 16))
+    }
+}
+
+/// Emit `rt_aead_chacha20_avx2` (AArch64 NEON keystream contract) at label `lbl`.
+// local
+fn xa_a64cc_ir(lbl: Val) -> Val {
+    let a0 = {
+        let __th_1 = vec![vec![sym("lbl"), lbl]];
+        let __th_2 = cons(vec![sym("ldr-x"), 12, 0, 32], __th_1);
+        let __th_3 = cons(vec![sym("cmp-i"), 12, 256], __th_2);
+        let __th_4 = cons(vec![sym("bcond"), "lo", ".La_cc_zero"], __th_3);
+        let __th_5 = cons(vec![sym("ldr-x"), 9, 0, 16], __th_4);
+        let __th_6 = cons(vec![sym("movz"), 10, 1, 2], __th_5);
+        let __th_7 = cons(vec![sym("cmp-r"), 9, 10], __th_6);
+        let __th_8 = cons(vec![sym("bcond"), "hs", ".La_cc_zero"], __th_7);
+        let __th_9 = cons(vec![sym("sub-r"), 10, 10, 9], __th_8);
+        let __th_10 = cons(vec![sym("ubfm"), 10, 10, 58, 57], __th_9);
+        let __th_11 = cons(vec![sym("cmp-r"), 12, 10], __th_10);
+        let __th_12 = cons(vec![sym("bcond"), "hi", ".La_cc_zero"], __th_11);
+        let __th_13 = cons(vec![sym("sub-i"), 31, 31, 352], __th_12);
+        let __th_14 = cons(vec![sym("stp-d-off"), 8, 9, 31, 36], __th_13);
+        let __th_15 = cons(vec![sym("stp-d-off"), 10, 11, 31, 38], __th_14);
+        let __th_16 = cons(vec![sym("stp-d-off"), 12, 13, 31, 40], __th_15);
+        let __th_17 = cons(vec![sym("stp-d-off"), 14, 15, 31, 42], __th_16);
+        cons(vec![sym("mov-rr"), 15, 0], __th_17)
+    };
+    let a1 = {
+        let __th_1 = xa_a64cc_setup(a0);
+        let __th_2 = cons(vec![sym("ldr-x"), 10, 15, 24], __th_1);
+        let __th_3 = cons(vec![sym("ldr-x"), 11, 15, 40], __th_2);
+        let __th_4 = cons(vec![sym("movz"), 13, 0, 0], __th_3);
+        let __th_5 = cons(vec![sym("lbl"), ".La_cc_lp"], __th_4);
+        let __th_6 = cons(vec![sym("cmp-i"), 12, 256], __th_5);
+        cons(vec![sym("bcond"), "lo", ".La_cc_done"], __th_6)
+    };
+    let a2 = {
+        let __th_1 = xa_a64cc_dround({
+            let __th_1 = xa_a64cc_words(a1, 0, None);
+            let __th_2 = cons(vec![sym("movz"), 14, 10, 0], __th_1);
+            cons(vec![sym("lbl"), ".La_cc_rnd"], __th_2)
+        });
+        let __th_2 = cons(vec![sym("sub-i"), 14, 14, 1], __th_1);
+        cons(vec![sym("cbnz"), 14, ".La_cc_rnd"], __th_2)
+    };
+    let a3 = xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_words(a2, 0, true), 0), 1), 2), 3);
+    let a4 = {
+        let __th_1 = a3;
+        let __th_2 = cons(vec![sym("ldr-q"), 16, 31, 192], __th_1);
+        let __th_3 = cons(vec![sym("ldr-q"), 17, 31, 256], __th_2);
+        let __th_4 = cons(vec![sym("v-add"), sym("s4"), 16, 16, 17], __th_3);
+        let __th_5 = cons(vec![sym("str-q"), 16, 31, 192], __th_4);
+        let __th_6 = cons(vec![sym("add-i"), 10, 10, 256], __th_5);
+        let __th_7 = cons(vec![sym("add-i"), 11, 11, 256], __th_6);
+        let __th_8 = cons(vec![sym("sub-i"), 12, 12, 256], __th_7);
+        let __th_9 = cons(vec![sym("add-i"), 13, 13, 256], __th_8);
+        let __th_10 = cons(vec![sym("b"), ".La_cc_lp"], __th_9);
+        let __th_11 = cons(vec![sym("lbl"), ".La_cc_done"], __th_10);
+        cons(vec![sym("v-movi0"), 16], __th_11)
+    };
+    reverse(
+        {
+            let __th_1 = xa_a64ae_zero_vregs(xa_a64cc_wipe(a4, 0), vec![0, 1, 2, 3, 4, 5, 6, 7, 17, 18, 19, 20, 21, 22, 23, 24]);
+            let __th_2 = cons(vec![sym("ldp-d-off"), 8, 9, 31, 36], __th_1);
+            let __th_3 = cons(vec![sym("ldp-d-off"), 10, 11, 31, 38], __th_2);
+            let __th_4 = cons(vec![sym("ldp-d-off"), 12, 13, 31, 40], __th_3);
+            let __th_5 = cons(vec![sym("ldp-d-off"), 14, 15, 31, 42], __th_4);
+            let __th_6 = cons(vec![sym("add-i"), 31, 31, 352], __th_5);
+            let __th_7 = cons(vec![sym("mov-rr"), 0, 13], __th_6);
+            let __th_8 = cons(vec![sym("str-x"), 31, 28, 224], __th_7);
+            let __th_9 = cons(vec![sym("ret")], __th_8);
+            let __th_10 = cons(vec![sym("lbl"), ".La_cc_zero"], __th_9);
+            let __th_11 = cons(vec![sym("movz"), 0, 0, 0], __th_10);
+            let __th_12 = cons(vec![sym("str-x"), 31, 28, 224], __th_11);
+            cons(vec![sym("ret")], __th_12)
+        }
+    )
+}
+
+/// Rotating working-state register roles (i0 i1 i2 i3 i4) of double round `d` (period 5).
+// local
+fn xa_a64ae_sha512_roles(d: Val) -> Val {
+    nth(
+        al_mod(d, 5),
+        vec![
+            vec![0, 1, 2, 3, 4],
+            vec![3, 0, 4, 2, 1],
+            vec![2, 3, 1, 4, 0],
+            vec![4, 2, 0, 1, 3],
+            vec![1, 4, 3, 0, 2]
+        ]
+    )
+}
+
+/// Message register holding words 2(d + k) and 2(d + k) + 1.
+// local
+fn xa_a64ae_sha512_wreg(d: Val, k: Val) -> Val {
+    (24 + al_mod((d + k), 8))
+}
+
+/// Emit double round `d` (rounds 2d, 2d + 1): add K + W, SHA512H / SHA512H2, and for d < 32 the SHA512SU0 / SHA512SU1
+/// expansion of the message pair used 8 double rounds later (K table base in x4).
+// local
+fn xa_a64ae_sha512_dround(acc: Val, d: Val) -> Val {
+    let r = xa_a64ae_sha512_roles(d);
+    let i0 = nth(0, r);
+    let i1 = nth(1, r);
+    let i2 = nth(2, r);
+    let i3 = nth(3, r);
+    let i4 = nth(4, r);
+    let w0 = xa_a64ae_sha512_wreg(d, 0);
+    let w1 = xa_a64ae_sha512_wreg(d, 1);
+    let w2 = xa_a64ae_sha512_wreg(d, 7);
+    let w3 = xa_a64ae_sha512_wreg(d, 4);
+    let w4 = xa_a64ae_sha512_wreg(d, 5);
+    let su = (d < 32);
+    let a0 = {
+        let __th_1 = acc;
+        let __th_2 = cons(vec![sym("ldr-q"), 16, 4, (16 * d)], __th_1);
+        let __th_3 = cons(vec![sym("v-add"), sym("d2"), 5, 16, w0], __th_2);
+        let __th_4 = cons(vec![sym("v-ext"), 6, i2, i3, 8], __th_3);
+        let __th_5 = cons(vec![sym("v-ext"), 5, 5, 5, 8], __th_4);
+        let __th_6 = cons(vec![sym("v-ext"), 7, i1, i2, 8], __th_5);
+        cons(vec![sym("v-add"), sym("d2"), i3, i3, 5], __th_6)
+    };
+    let a1 = if al_truthy(&(su)) {
+        {
+            let __th_1 = a0;
+            let __th_2 = cons(vec![sym("v-ext"), 5, w3, w4, 8], __th_1);
+            cons(vec![sym("v-sha512su0"), w0, w1], __th_2)
+        }
+    } else {
+        a0
+    };
+    let a2 = cons(vec![sym("v-sha512h"), i3, 6, 7], a1);
+    let a3 = (if al_truthy(&(su)) { cons(vec![sym("v-sha512su1"), w0, w2, 5], a2) } else { a2 });
+    let __th_1 = a3;
+    let __th_2 = cons(vec![sym("v-add"), sym("d2"), i4, i1, i3], __th_1);
+    cons(vec![sym("v-sha512h2"), i3, i1, i0], __th_2)
+}
+
+/// Emit double rounds d..39.
+// local
+fn xa_a64ae_sha512_drounds(acc: Val, d: Val) -> Val {
+    if (d > 39) {
+        acc
+    } else {
+        xa_a64ae_sha512_drounds(xa_a64ae_sha512_dround(acc, d), (d + 1))
+    }
+}
+
+/// Load message pair i..7 from `[x1 + 16 i]` into v(24 + i) and byte-reverse each 64-bit word.
+// local
+fn xa_a64ae_load_wq(acc: Val, i: Val) -> Val {
+    if (i > 7) {
+        acc
+    } else {
+        xa_a64ae_load_wq({
+            let __th_1 = acc;
+            let __th_2 = cons(vec![sym("ldr-q"), (24 + i), 1, (16 * i)], __th_1);
+            cons(vec![sym("v-rev64"), (24 + i), (24 + i)], __th_2)
+        }, (i + 1))
+    }
+}
+
+/// Emit `movi vN.2d, #0` for each register in `regs`.
+// local
+fn xa_a64ae_zero_vregs(acc: Val, regs: Val) -> Val {
+    if regs.is_none() {
+        acc
+    } else {
+        xa_a64ae_zero_vregs(cons(vec![sym("v-movi0"), head(regs)], acc), tail(regs))
+    }
+}
+
+/// Emit `rt_sha512_blocks_hw` at label `lbl`; the scratch vector registers are zeroed before return.
+// local
+fn xa_a64ae_sha512_ir(lbl: Val) -> Val {
+    let a0 = {
+        let __th_1 = vec![vec![sym("lbl"), lbl]];
+        let __th_2 = cons(vec![sym("ldr-q"), 20, 0, 0], __th_1);
+        let __th_3 = cons(vec![sym("ldr-q"), 21, 0, 16], __th_2);
+        let __th_4 = cons(vec![sym("ldr-q"), 22, 0, 32], __th_3);
+        let __th_5 = cons(vec![sym("ldr-q"), 23, 0, 48], __th_4);
+        let __th_6 = cons(vec![sym("mov-rr"), 4, 3], __th_5);
+        cons(vec![sym("lbl"), ".La_sha512_blk"], __th_6)
+    };
+    let a1 = xa_a64ae_load_wq(a0, 0);
+    let a2 = {
+        let __th_1 = a1;
+        let __th_2 = cons(vec![sym("add-i"), 1, 1, 128], __th_1);
+        let __th_3 = cons(vec![sym("v-mov"), 0, 20], __th_2);
+        let __th_4 = cons(vec![sym("v-mov"), 1, 21], __th_3);
+        let __th_5 = cons(vec![sym("v-mov"), 2, 22], __th_4);
+        cons(vec![sym("v-mov"), 3, 23], __th_5)
+    };
+    let a3 = {
+        let __th_1 = xa_a64ae_sha512_drounds(a2, 0);
+        let __th_2 = cons(vec![sym("v-add"), sym("d2"), 20, 20, 0], __th_1);
+        let __th_3 = cons(vec![sym("v-add"), sym("d2"), 21, 21, 1], __th_2);
+        let __th_4 = cons(vec![sym("v-add"), sym("d2"), 22, 22, 2], __th_3);
+        let __th_5 = cons(vec![sym("v-add"), sym("d2"), 23, 23, 3], __th_4);
+        let __th_6 = cons(vec![sym("sub-i"), 2, 2, 1], __th_5);
+        let __th_7 = cons(vec![sym("cbnz"), 2, ".La_sha512_blk"], __th_6);
+        let __th_8 = cons(vec![sym("str-q"), 20, 0, 0], __th_7);
+        let __th_9 = cons(vec![sym("str-q"), 21, 0, 16], __th_8);
+        let __th_10 = cons(vec![sym("str-q"), 22, 0, 32], __th_9);
+        cons(vec![sym("str-q"), 23, 0, 48], __th_10)
+    };
+    reverse(
+        {
+            let __th_1 = xa_a64ae_zero_vregs(a3, vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+            let __th_2 = cons(vec![sym("movz"), 0, 1, 0], __th_1);
+            let __th_3 = cons(vec![sym("str-x"), 31, 28, 224], __th_2);
+            cons(vec![sym("ret")], __th_3)
+        }
+    )
+}
+
+/// Emit `rt_sha512_hw_probe(x0) -> flags` at label `lbl`: 1 = portable, 3 = SHA512H usable. Walks the saved envp (an
+/// exact `ALIEN_NO_HW_SHA=1` forces 1) and then the auxv after it for AT_HWCAP (16) bit 21 (SHA512).
+// local
+fn xa_a64ae_sha_probe_ir(lbl: Val) -> Val {
+    let a0 = xa_a64ae_stack_str(cons(vec![sym("sub-i"), 31, 31, 32], vec![vec![sym("lbl"), lbl]]), "ALIEN_NO_HW_SHA=1", 0);
+    reverse(
+        {
+            let __th_1 = a0;
+            let __th_2 = cons(vec![sym("adr-lbl"), 9, "rt_cli_envp"], __th_1);
+            let __th_3 = cons(vec![sym("ldr-x"), 9, 9, 0], __th_2);
+            let __th_4 = cons(vec![sym("movz"), 0, 1, 0], __th_3);
+            let __th_5 = cons(vec![sym("cbz"), 9, ".La_shap_ret"], __th_4);
+            let __th_6 = cons(vec![sym("lbl"), ".La_shap_env"], __th_5);
+            let __th_7 = cons(vec![sym("ldr-x"), 10, 9, 0], __th_6);
+            let __th_8 = cons(vec![sym("add-i"), 9, 9, 8], __th_7);
+            let __th_9 = cons(vec![sym("cbz"), 10, ".La_shap_aux"], __th_8);
+            let __th_10 = cons(vec![sym("add-i"), 11, 31, 0], __th_9);
+            let __th_11 = cons(vec![sym("lbl"), ".La_shap_cmp"], __th_10);
+            let __th_12 = cons(vec![sym("ldr-b"), 12, 10, 0], __th_11);
+            let __th_13 = cons(vec![sym("ldr-b"), 13, 11, 0], __th_12);
+            let __th_14 = cons(vec![sym("cmp-r"), 12, 13], __th_13);
+            let __th_15 = cons(vec![sym("bcond"), "ne", ".La_shap_env"], __th_14);
+            let __th_16 = cons(vec![sym("cbz"), 13, ".La_shap_ret"], __th_15);
+            let __th_17 = cons(vec![sym("add-i"), 10, 10, 1], __th_16);
+            let __th_18 = cons(vec![sym("add-i"), 11, 11, 1], __th_17);
+            let __th_19 = cons(vec![sym("b"), ".La_shap_cmp"], __th_18);
+            let __th_20 = cons(vec![sym("lbl"), ".La_shap_aux"], __th_19);
             let __th_21 = cons(vec![sym("ldr-x"), 10, 9, 0], __th_20);
             let __th_22 = cons(vec![sym("ldr-x"), 11, 9, 8], __th_21);
             let __th_23 = cons(vec![sym("add-i"), 9, 9, 16], __th_22);
-            let __th_24 = cons(vec![sym("cbz"), 10, ".La_aeadp_ret"], __th_23);
+            let __th_24 = cons(vec![sym("cbz"), 10, ".La_shap_ret"], __th_23);
             let __th_25 = cons(vec![sym("cmp-i"), 10, 16], __th_24);
-            let __th_26 = cons(vec![sym("bcond"), "ne", ".La_aeadp_aux"], __th_25);
-            let __th_27 = cons(vec![sym("tbz"), 11, 3, ".La_aeadp_ret"], __th_26);
-            let __th_28 = cons(vec![sym("tbz"), 11, 4, ".La_aeadp_ret"], __th_27);
-            let __th_29 = cons(vec![sym("movz"), 0, 3, 0], __th_28);
-            let __th_30 = cons(vec![sym("lbl"), ".La_aeadp_ret"], __th_29);
-            let __th_31 = cons(vec![sym("add-i"), 31, 31, 32], __th_30);
-            let __th_32 = cons(vec![sym("str-x"), 31, 28, 224], __th_31);
-            cons(vec![sym("ret")], __th_32)
+            let __th_26 = cons(vec![sym("bcond"), "ne", ".La_shap_aux"], __th_25);
+            let __th_27 = cons(vec![sym("tbz"), 11, 21, ".La_shap_ret"], __th_26);
+            let __th_28 = cons(vec![sym("movz"), 0, 3, 0], __th_27);
+            let __th_29 = cons(vec![sym("lbl"), ".La_shap_ret"], __th_28);
+            let __th_30 = cons(vec![sym("add-i"), 31, 31, 32], __th_29);
+            let __th_31 = cons(vec![sym("str-x"), 31, 28, 224], __th_30);
+            cons(vec![sym("ret")], __th_31)
         }
     )
 }
@@ -585,6 +1033,12 @@ pub fn xa_a64_aead_leaf_ir(fname: Val, lbl: Val) -> Val {
         xa_a64ae_gcm_ir(lbl, 10, ".La_g128")
     } else if (fname == "rt_aead_aes256_gcm_hw") {
         xa_a64ae_gcm_ir(lbl, 14, ".La_g256")
+    } else if (fname == "rt_aead_chacha20_avx2") {
+        xa_a64cc_ir(lbl)
+    } else if (fname == "rt_sha512_hw_probe") {
+        xa_a64ae_sha_probe_ir(lbl)
+    } else if (fname == "rt_sha512_blocks_hw") {
+        xa_a64ae_sha512_ir(lbl)
     } else {
         panic!("{}", concat("xa-a64-aead-leaf-ir: unknown AEAD leaf ", fname));
     }

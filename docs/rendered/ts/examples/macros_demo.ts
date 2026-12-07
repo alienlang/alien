@@ -1,9 +1,24 @@
-// [Alien pure view (ts) | 13 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 17 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
   for (const ch of s) {
@@ -23,6 +38,9 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -58,6 +76,18 @@ export type ScoreCard = [string, bigint];
 
 /** Closed-union payload of a parse-positive result: the accepted score or its error message. */
 export type ParseOut = bigint | string;
+
+/** Request record demonstrating Wave-T18A structural record patterns with an optional :timeout field. */
+export type JobReq = AlRecord<{ ":kind": string; ":path": string; ":timeout"?: bigint | null }>;
+
+/** Closed union matched exhaustively via nil, (: p T) type patterns, and open record patterns. */
+export type EventPayload = bigint | string | JobReq | null;
+
+/** Strict element type for tagged demo summary rows (zero explicit 'any'). */
+export type DemoAtom = string | bigint | readonly bigint[] | [string, ParseOut] | null;
+
+/** Strict top-level entry in the demo summary list. */
+export type DemoRow = string | readonly DemoAtom[];
 
 newtype(score, i64);
 
@@ -169,8 +199,209 @@ function lookupPosOpt(m: ScoreMap, key: string): result.Option<bigint> {
   }
 }
 
-/** Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list. */
-export function demo(): readonly unknown[] {
+/** Routes a JobReq exhaustively using Wave-T18A structural record patterns and an :opt default. */
+// local
+function routeJob(q: JobReq): bigint {
+  const __xar_t18_tmp183 = q;
+  const __xar_t18_tmp184 = (__xar_t18_tmp183 instanceof Map);
+  const __xar_t18_tmp185 = (al_truthy(__xar_t18_tmp184) ? ((__xar_t18_tmp183).get(sym(":kind")) ?? null) : null);
+  const __xar_t18_tmp186 = (
+    al_truthy(__xar_t18_tmp184)
+      ? ((__xar_t18_tmp185 === null) ? (__xar_t18_tmp183).has(sym(":kind")) : true)
+      : null
+  );
+  const __xar_t18_tmp187 = (
+    al_truthy((al_truthy(__xar_t18_tmp184) ? __xar_t18_tmp186 : null))
+      ? (al_equal(__xar_t18_tmp185, "GET") === true)
+      : null
+  );
+  const __xar_t18_tmp188 = (al_truthy(__xar_t18_tmp187) ? ((__xar_t18_tmp183).get(sym(":path")) ?? null) : null);
+  const __xar_t18_tmp189 = (
+    al_truthy(__xar_t18_tmp187)
+      ? ((__xar_t18_tmp188 === null) ? (__xar_t18_tmp183).has(sym(":path")) : true)
+      : null
+  );
+  const __xar_t18_tmp190 = (al_truthy(__xar_t18_tmp187) ? __xar_t18_tmp189 : null);
+  const __xar_t18_tmp191 = (al_truthy(__xar_t18_tmp190) ? ((__xar_t18_tmp183).get(sym(":timeout")) ?? null) : null);
+  const __xar_t18_tmp192 = (
+    al_truthy(__xar_t18_tmp190)
+      ? ((__xar_t18_tmp191 === null) ? (__xar_t18_tmp183).has(sym(":timeout")) : true)
+      : null
+  );
+  if ((al_truthy(__xar_t18_tmp190) &&
+    (BigInt((__xar_t18_tmp183).size) === (((al_truthy(__xar_t18_tmp192) ? 1n : 0n)) + (1n) + (1n))))) {
+    const __xar_t18_tmp193 = (al_truthy(__xar_t18_tmp192) ? __xar_t18_tmp191 : 5000n);
+    const p = __xar_t18_tmp188;
+    const tmo = __xar_t18_tmp193;
+    return (al_len(p) + tmo);
+  } else {
+    const __xar_t18_tmp184_2 = (__xar_t18_tmp183 instanceof Map);
+    const __xar_t18_tmp185_2 = (al_truthy(__xar_t18_tmp184_2) ? ((__xar_t18_tmp183).get(sym(":kind")) ?? null) : null);
+    const __xar_t18_tmp186_2 = (
+      al_truthy(__xar_t18_tmp184_2)
+        ? ((__xar_t18_tmp185_2 === null) ? (__xar_t18_tmp183).has(sym(":kind")) : true)
+        : null
+    );
+    const __xar_t18_tmp187_2 = (al_truthy(__xar_t18_tmp184_2) ? __xar_t18_tmp186_2 : null);
+    const __xar_t18_tmp188_2 = (al_truthy(__xar_t18_tmp187_2) ? ((__xar_t18_tmp183).get(sym(":path")) ?? null) : null);
+    const __xar_t18_tmp189_2 = (
+      al_truthy(__xar_t18_tmp187_2)
+        ? ((__xar_t18_tmp188_2 === null) ? (__xar_t18_tmp183).has(sym(":path")) : true)
+        : null
+    );
+    const __xar_t18_tmp190_2 = (al_truthy(__xar_t18_tmp187_2) ? __xar_t18_tmp189_2 : null);
+    const __xar_t18_tmp191_2 = (al_truthy(__xar_t18_tmp190_2) ? ((__xar_t18_tmp183).get(sym(":timeout")) ?? null) : null);
+    const __xar_t18_tmp192_2 = (
+      al_truthy(__xar_t18_tmp190_2)
+        ? ((__xar_t18_tmp191_2 === null) ? (__xar_t18_tmp183).has(sym(":timeout")) : true)
+        : null
+    );
+    if ((al_truthy(__xar_t18_tmp190_2) &&
+      (BigInt((__xar_t18_tmp183).size) === (((al_truthy(__xar_t18_tmp192_2) ? 1n : 0n)) + (1n) + (1n))))) {
+      const k = __xar_t18_tmp185_2;
+      return al_len(k);
+    } else {
+      throw new Error("Match failure");
+    }
+  }
+}
+
+/** Summarizes an EventPayload exhaustively via nil, (: p T) type patterns, and an open record pattern. */
+// local
+function describePayload(v: EventPayload): bigint {
+  const __xar_t18_tmp183 = v;
+  if ((__xar_t18_tmp183 === null)) {
+    return 0n;
+  } else if ((typeof __xar_t18_tmp183 === "bigint" && __xar_t18_tmp183 >= -(1n << 60n) && __xar_t18_tmp183 < (1n << 60n))) {
+    const n = (__xar_t18_tmp183 as bigint);
+    return n;
+  } else if ((__xar_t18_tmp183 === true || typeof __xar_t18_tmp183 === "symbol")) {
+    const tag = __xar_t18_tmp183;
+    return al_len(al_str(tag));
+  } else {
+    const __xar_t18_tmp184 = (__xar_t18_tmp183 instanceof Map);
+    const __xar_t18_tmp185 = (al_truthy(__xar_t18_tmp184) ? ((__xar_t18_tmp183).get(sym(":path")) ?? null) : null);
+    const __xar_t18_tmp186 = (
+      al_truthy(__xar_t18_tmp184)
+        ? ((__xar_t18_tmp185 === null) ? (__xar_t18_tmp183).has(sym(":path")) : true)
+        : null
+    );
+    if ((al_truthy(__xar_t18_tmp184) && al_truthy(__xar_t18_tmp186))) {
+      const p = __xar_t18_tmp185;
+      return al_len(p);
+    } else {
+      throw new Error("Match failure");
+    }
+  }
+}
+
+/** Exercises Wave-T18A record patterns, :opt defaults, typed union match, and if-some/when-some/if-match. */
+// local
+function demoT18a(scores: ScoreMap): readonly DemoAtom[] {
+  const getDflt: JobReq = new Map<any, any>([[sym(":kind"), "GET"], [sym(":path"), "/jobs"]]);
+  const getFast: JobReq = new Map<any, any>([[sym(":kind"), "GET"], [sym(":path"), "/jobs"], [sym(":timeout"), 75n]]);
+  const postReq: JobReq = new Map<any, any>([[sym(":kind"), "POST"], [sym(":path"), "/jobs"]]);
+  const pNil: EventPayload = null;
+  const pInt: EventPayload = 17n;
+  const pSym: EventPayload = sym("hello");
+  const pReq: EventPayload = getDflt;
+  const rDflt = routeJob(getDflt);
+  const rFast = routeJob(getFast);
+  const rPost = routeJob(postReq);
+  const uSum = ((describePayload(pNil) + describePayload(pInt)) + (describePayload(pSym) + describePayload(pReq)));
+  const isChain = (() => {
+    const __xar_t18_tmp183 = lookupPos(scores, "alpha");
+    const __xar_t18_tmp184 = (
+      (__xar_t18_tmp183 === null)
+        ? null
+        : (() => {
+          const x = __xar_t18_tmp183;
+          return safeHalf(x);
+        })()
+    );
+    if ((__xar_t18_tmp184 === null)) {
+      return 0n;
+    } else {
+      const y = __xar_t18_tmp184;
+      const x = __xar_t18_tmp183;
+      return (x + y);
+    }
+  })();
+  const wsHit = (() => {
+    const __xar_t18_tmp183 = lookupPos(scores, "alpha");
+    if ((__xar_t18_tmp183 === null)) {
+      return null;
+    } else {
+      const x = __xar_t18_tmp183;
+      return (x + 2n);
+    }
+  })();
+  const imRec = (() => {
+    const __xar_t18_tmp183 = getDflt;
+    const __xar_t18_tmp184 = (__xar_t18_tmp183 instanceof Map);
+    const __xar_t18_tmp185 = (al_truthy(__xar_t18_tmp184) ? ((__xar_t18_tmp183).get(sym(":kind")) ?? null) : null);
+    const __xar_t18_tmp186 = (
+      al_truthy(__xar_t18_tmp184)
+        ? ((__xar_t18_tmp185 === null) ? (__xar_t18_tmp183).has(sym(":kind")) : true)
+        : null
+    );
+    const __xar_t18_tmp187 = (
+      al_truthy((al_truthy(__xar_t18_tmp184) ? __xar_t18_tmp186 : null))
+        ? (al_equal(__xar_t18_tmp185, "GET") === true)
+        : null
+    );
+    const __xar_t18_tmp188 = (al_truthy(__xar_t18_tmp187) ? ((__xar_t18_tmp183).get(sym(":timeout")) ?? null) : null);
+    const __xar_t18_tmp189 = (
+      al_truthy(__xar_t18_tmp187)
+        ? ((__xar_t18_tmp188 === null) ? (__xar_t18_tmp183).has(sym(":timeout")) : true)
+        : null
+    );
+    if (al_truthy(__xar_t18_tmp187)) {
+      const __xar_t18_tmp190 = (al_truthy(__xar_t18_tmp189) ? __xar_t18_tmp188 : 250n);
+      const tmo = __xar_t18_tmp190;
+      return tmo;
+    } else {
+      return 0n;
+    }
+  })();
+  const imTy = (() => {
+    const __xar_t18_tmp183 = pInt;
+    if ((typeof __xar_t18_tmp183 === "bigint" && __xar_t18_tmp183 >= -(1n << 60n) && __xar_t18_tmp183 < (1n << 60n))) {
+      const n = (__xar_t18_tmp183 as bigint);
+      return (n * 2n);
+    } else {
+      return 0n;
+    }
+  })();
+  return [
+    sym("t18a"),
+    sym("route-dflt"),
+    rDflt,
+    sym("route-fast"),
+    rFast,
+    sym("route-post"),
+    rPost,
+    sym("union-sum"),
+    uSum,
+    sym("if-some"),
+    isChain,
+    sym("when-some"),
+    scoreOr(wsHit, 0n),
+    sym("if-match-rec"),
+    imRec,
+    sym("if-match-ty"),
+    imTy
+  ];
+}
+
+/** Widens any DemoAtom value uniformly so heterogeneous summary rows check under --strict-types. */
+// local
+function da(x: DemoAtom): DemoAtom {
+  return x;
+}
+
+/** Exercises all 16 standard macros from lib/macros.aln alongside Wave-T7/T9A/T18A typed forms. */
+export function demo(): readonly DemoRow[] {
   const scores: ScoreMap = new Map<any, any>([["alpha", 10n], ["beta", 0n]]);
   const a = when(al_bool((3n > 2n)), 10n, 11n);
   const b = unless(null, 22n);
@@ -208,22 +439,41 @@ export function demo(): readonly unknown[] {
     const [q, r]: [bigint, bigint] = splitScore(boosted);
     return (q + r);
   })();
-  return [
-    sym("macros-ok"),
-    [sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d],
-    [sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h],
-    [sym("some-ok"), i, sym("some-nil"), j, sym("as"), k, sym("cond"), l, sym("and-let"), m],
-    [
-      sym("newtype"),
-      nt,
-      sym("let-result"),
-      result.resultUnwrapOr(lr, 0n),
-      sym("let-some"),
-      result.optionUnwrapOr(ls, 0n),
-      sym("do-with"),
-      result.optionUnwrapOr(dw, 0n)
-    ],
-    [sym("card-label"), al_at(card, 0n), sym("boosted"), boosted, sym("split-sum"), splitSum]
+  const r1: readonly DemoAtom[] = [
+    da(sym("when")),
+    da(a),
+    da(sym("unless")),
+    da(b),
+    da(sym("if-let")),
+    da(c),
+    da(sym("when-let")),
+    da(d)
   ];
+  const r2: readonly DemoAtom[] = [sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h];
+  const r3: readonly DemoAtom[] = [
+    da(sym("some-ok")),
+    da(i),
+    da(sym("some-nil")),
+    da(j),
+    da(sym("as")),
+    da(k),
+    da(sym("cond")),
+    da(l),
+    da(sym("and-let")),
+    da(m)
+  ];
+  const r4: readonly DemoAtom[] = [
+    da(sym("newtype")),
+    da(nt),
+    da(sym("let-result")),
+    da(result.resultUnwrapOr(lr, 0n)),
+    da(sym("let-some")),
+    da(result.optionUnwrapOr(ls, 0n)),
+    da(sym("do-with")),
+    da(result.optionUnwrapOr(dw, 0n))
+  ];
+  const r5: readonly DemoAtom[] = [sym("card-label"), al_at(card, 0n), sym("boosted"), boosted, sym("split-sum"), splitSum];
+  const r6: readonly DemoAtom[] = demoT18a(scores);
+  return [sym("macros-ok"), r1, r2, r3, r4, r5, r6];
 }
 

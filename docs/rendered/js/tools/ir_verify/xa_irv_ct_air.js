@@ -832,7 +832,9 @@ function xctRtKind(name) {
     return "vntt";
   } else if ((al_equal(name, "rt_b_bytes_keccak_f1600") ||
     al_equal(name, "rt_b_bytes_keccak_absorb") ||
-    al_equal(name, "rt_b_bytes_keccak_sponge"))) {
+    al_equal(name, "rt_b_bytes_keccak_sponge") ||
+    al_equal(name, "rt_b_bytes_sha512") ||
+    al_equal(name, "rt_b_bytes_sha384"))) {
     return "keccak";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
@@ -967,14 +969,17 @@ function xctRtNtt(c, name, args, site, where) {
 }
 
 /**
- * CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
- * rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
- * permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+ * CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+ * (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+ * (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
+ * independent control flow, so the message content taint joins into the content of the fresh result.
  */
 /** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
 function xctRtKeccak(c, name, args, site, where) {
   const a0 = xctArg(args, 0n);
-  const na = (al_equal(name, "rt_b_bytes_keccak_f1600") ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
+  const na = ((al_equal(name, "rt_b_bytes_keccak_f1600") ||
+    al_equal(name, "rt_b_bytes_sha512") ||
+    al_equal(name, "rt_b_bytes_sha384")) ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
   const c1 = xctNeedPub(c, a0, ("string pointer passed to " + name), where);
   const c2 = (
     (na < 3n)

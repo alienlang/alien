@@ -129,9 +129,11 @@ xa_air_rt_add_tramp_lbls(M) ->
     _Th16 = xa_sb_put("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", nil, 1], _Th15),
     _Th17 = xa_sb_put("rt_aead_aes256_gcm_hw", ["rt_aead_aes256_gcm_hw", nil, 1], _Th16),
     _Th18 = xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", nil, 1], _Th17),
-    _Th19 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], _Th18),
-    _Th20 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], _Th19),
-    xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], _Th20).
+    _Th19 = xa_sb_put("rt_sha512_hw_probe", ["rt_sha512_hw_probe", nil, 1], _Th18),
+    _Th20 = xa_sb_put("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", nil, 4], _Th19),
+    _Th21 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", nil, 1], _Th20),
+    _Th22 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", nil, 5], _Th21),
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], _Th22).
 
 %% True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 xa_air_rt_target_x64_sysv_p(Target) ->
@@ -672,6 +674,8 @@ xa_air_rt_bclo_table() ->
             ["bytes_aes256_gcm_open", 4],
             ["bytes_chacha20_poly1305_seal", 4],
             ["bytes_chacha20_poly1305_open", 4],
+            ["bytes_sha512", 1],
+            ["bytes_sha384", 1],
             ["bytes_keccak_f1600", 1],
             ["bytes_keccak_absorb", 3],
             ["bytes_keccak_sponge", 4],
@@ -2184,6 +2188,8 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_aead_aes128_gcm_hw",
         "rt_aead_aes256_gcm_hw",
         "rt_aead_chacha20_avx2",
+        "rt_sha512_hw_probe",
+        "rt_sha512_blocks_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",

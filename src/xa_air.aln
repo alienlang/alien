@@ -1067,6 +1067,8 @@
     ((equal op "v.add")       '("l" "op" 2 2 0 0))
     ((equal op "v.sub")       '("l" "op" 2 2 0 0))
     ((equal op "v.mul")       '("l" "op" 2 2 0 0))
+    ((equal op "v.min")       '("l" "op" 2 2 0 0))
+    ((equal op "v.max")       '("l" "op" 2 2 0 0))
     ((equal op "v.or")        '("l" "op" 2 2 0 0))
     ((equal op "v.and")       '("l" "op" 2 2 0 0))
     ((equal op "v.xor")       '("l" "op" 2 2 0 0))

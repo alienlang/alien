@@ -21,6 +21,7 @@ import (
 	"crypto/mlkem/mlkemtest"
 	"crypto/sha256"
 	"crypto/sha3"
+	"crypto/sha512"
 	"encoding/asn1"
 	"encoding/hex"
 	"fmt"
@@ -75,11 +76,28 @@ func wAES(n int) []byte {
 	return aeadLoop(g, n, gen(12, 37, 2))
 }
 
+func wAES256(n int) []byte {
+	blk, err := aes.NewCipher(gen(32, 37, 13))
+	must(err, "aes")
+	g, err := cipher.NewGCM(blk)
+	must(err, "gcm")
+	return aeadLoop(g, n, gen(12, 37, 14))
+}
+
 func wSHA256(n int) []byte {
 	buf := gen(65536, 131, 17)
 	var d [32]byte
 	for i := 0; i < n; i++ {
 		d = sha256.Sum256(buf)
+	}
+	return d[:]
+}
+
+func wSHA512(n int) []byte {
+	buf := gen(65536, 131, 17)
+	var d [64]byte
+	for i := 0; i < n; i++ {
+		d = sha512.Sum512(buf)
 	}
 	return d[:]
 }
@@ -254,8 +272,10 @@ type workload struct {
 // primitive the Go standard library does not export (ChaCha20-Poly1305 lives in golang.org/x/crypto),
 // reported as SKIP rather than pulling in an external module.
 var workloads = []workload{
-	{"aes128gcm_16k", 20000, wAES}, {"chacha20poly1305_16k", 10000, nil},
-	{"sha256_64k", 10000, wSHA256}, {"sha3_256_16k", 2000, wSHA3},
+	{"aes128gcm_16k", 20000, wAES}, {"aes256gcm_16k", 20000, wAES256},
+	{"chacha20poly1305_16k", 10000, nil},
+	{"sha256_64k", 10000, wSHA256}, {"sha512_64k", 10000, wSHA512},
+	{"sha3_256_16k", 2000, wSHA3},
 	{"x25519", 1000, wX25519}, {"ed25519_sign", 1000, wEdSign},
 	{"ed25519_verify", 1000, wEdVerify}, {"p256_sign", 1000, wP256Sign},
 	{"p256_verify", 1000, wP256Verify}, {"mlkem768_keygen", 1000, wKemKeygen},
