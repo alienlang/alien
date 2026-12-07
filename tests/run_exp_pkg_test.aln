@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|timeseries|scicomp|stiff_dae|nlp_opt|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d] ...
 ;;;   specfn Pure real special functions, independent numerical oracles, AIR-L and SHA-256 parity, 57,600 edge trials per heap mode.
 ;;;   bvp_colloc Pure 4th-order Lobatto IIIA BVP collocation, O(M*n^3) pivoted ABD, eigenvalue/continuation oracles, SHA-256 parity across all targets, and 51,200 hostile/wide-int/forged-struct trials per heap mode.
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
@@ -297,6 +297,7 @@
 ;;;   physics2d   strict pure convex collision and rigid-body world suites, exact state parity across modes and AArch64,
 ;;;               four review regressions, and 40,000 rejection and degeneracy trials at -O2 and -O2 GC64K.
 ;;;   physics3d  Pure rigid-body mechanics, SHA-256 transcript parity, and 64,000 bounded edge trials in two GC modes.
+;;;   robo       Articulated dynamics and IK oracles, strict AIR-L verification, and 51,200 bounded edge trials.
 ;;;   stiff_dae Strict Radau IIA, variable-order BDF and index-1 DAE numerical oracles, target SHA-256 parity and 51,200 bounded trials.
 ;;;   nlp_opt Strict SQP and interior-point Hock-Schittkowski oracles, review regressions, private constructors, target SHA-256 parity and 50,400 bounded trials.
 ;;;   scicomp  exp.sparse, exp.ode and exp.interp (and their submodules) zero-caps strict compiles, the pure suite
@@ -4050,6 +4051,51 @@
              (run-peak-live-case (append cmd (list "--gc-size" "65536"))
                "exp.physics3d edges -O2 GC64K" "main" marker limits)))))))
 
+;; Verify every emitted zero-capability AIR-L module with the native CFG/SSA checker.
+(def- robo-air-checks ((repo-dir str) (alien str) (tmp-dir str) (ir str) (mods (list str)) (tally (pair i64 i64)))
+  -> (pair i64 i64) (!io !exec)
+  (if (null mods) tally
+    (let* ((name (car mods)) (out (sh/path-join tmp-dir (cat name ".air.l")))
+           (next (->> tally
+                   (run-marker-check repo-dir (cat name " emits strict pure AIR-L")
+                     (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--emit-air-l"
+                       "--file" (cat "lib/exp/" name ".aln") "--out" out) nil nil)
+                   (run-marker-check repo-dir (cat name " AIR-L verification") (list ir "--air-file" out) nil "IR-VERIFY PASS"))))
+      (robo-air-checks repo-dir alien tmp-dir ir (cdr mods) next))))
+
+;; Bound elapsed time, heap usage, and process RSS under both runtime nursery sizes.
+(def- robo-edge-bounds ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "robo-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (marker "ROBO_EDGE_OK trials=51200 rejected=48000 valid=3200 raises=0 nonfinite_ok=0")
+         (limit (vec 16777216 268435456 (if measure 65536 0) 30))
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin))))
+    (if measure nil (print "[SKIP] exp.robo edge RSS: GNU time or sh not found"))
+    (cond
+      ((null (sh/which "timeout")) (progn (print "[SKIP] exp.robo edge deadline: timeout not found") tally))
+      ((transcript-build repo-dir alien (list "-O2") "tests/exp_robo_dyn_ik_edge_test.aln" bin)
+       (->> tally
+         (run-peak-live-case cmd "exp.robo 51,200 edge trials -O2" "main" marker limit)
+         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp.robo 51,200 edge trials GC64K" "main" marker limit)))
+      (t (progn (print "[FAIL] exp.robo edge build") (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Exercise strict module compiles, exact mechanics, and malformed inputs under bounded resources.
+(def- run-robo ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods (list "robo_spatial" "robo_dyn" "robo_ik"))
+         (ir-local (sh/path-join repo-dir "build/alien-ir-verify"))
+         (ir (if (sh/exec-p ir-local) ir-local (sh/which "alien-ir-verify")))
+         (before (if (stringp ir) (robo-air-checks repo-dir alien tmp-dir ir mods tally)
+                   (progn (print "[SKIP] exp.robo AIR-L verification: alien-ir-verify not found") tally))))
+    (->> before
+      (run-catalog-count repo-dir)
+      (run-pdf-compiles repo-dir alien tmp-dir mods)
+      (run-reject-check repo-dir alien tmp-dir "robo-private-limits.aln" "robotics raw constructors are private"
+        "(import exp.robo_spatial :as s)\n(def main () (s/make-robolimits 4 144 20))\n" "not exported")
+      (run-reject-check repo-dir alien tmp-dir "robo-private-model.aln" "robotics raw model constructor is private"
+        "(import exp.robo_spatial :as s)\n(def main () (s/make-robomodel nil nil nil nil))\n" "not exported")
+      (transcript-parity repo-dir alien tmp-dir "exp_robo" "tests/exp_robo_dyn_ik_test.aln")
+      (robo-edge-bounds repo-dir alien tmp-dir))))
+
 ;; Exercise all three strict modules, the deterministic mechanics transcript and the bounded edge campaign.
 (def- run-physics3d ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64)))
   -> (pair i64 i64) (!io !fs-ro !exec)
@@ -5738,7 +5784,8 @@
          (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74))
          (t76a (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
          (t76 (if (or all-p (equal section "physics3d")) (run-physics3d repo-dir alien tmp-dir t76a) t76a))
-         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76))
+         (t76b (if (or all-p (equal section "robo")) (run-robo repo-dir alien tmp-dir t76) t76))
+         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76b) t76b))
          (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77))
          (t79 (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78))
          (t80 (if (or all-p (equal section "vision")) (run-vision repo-dir alien tmp-dir t79) t79))
@@ -6080,7 +6127,7 @@
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt" "http2" "peg" "physics2d" "physics3d" "timeseries"
+        "ropecrdt" "http2" "peg" "physics2d" "physics3d" "robo" "timeseries"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
@@ -6156,7 +6203,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|sdp|quad_nd|bvp_colloc|hull3d] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|sdp|quad_nd|bvp_colloc|hull3d] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
