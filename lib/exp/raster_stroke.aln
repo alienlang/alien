@@ -68,21 +68,26 @@
         (values idx (m/f64-max 0.0 (f64- d off)) on)
         (init-dash-state dv dn (f64- off d) (fx+ idx 1) (not on)))))
 
-  ;; Removes consecutive duplicate points from a Subpath for clean tangent computation.
-  (def- dedup-sub-loop ((xs f64-vec) (ys f64-vec) (i i64) (n i64) (px f64) (py f64)
-                        (rxs (list f64)) (rys (list f64)) (cnt i64)) -> (values (list f64) (list f64) i64)
+  ;; Removes consecutive duplicate points directly into flat affine !f64-vec buffers (zero boxed-f64 consing).
+  (def- dedup-flat! ((xs f64-vec) (ys f64-vec) (i i64) (n i64) (px f64) (py f64)
+                     (ox !f64-vec) (oy !f64-vec) (cnt i64) (cl bool)) -> rp/Subpath
     (if (fx>= i n)
-      (values rxs rys cnt)
+      (let* ((x0 (f64-vec-ref ox 0)) (y0 (f64-vec-ref oy 0))
+             (drop-last (and cl (fx> cnt 1)
+                             (f64< (m/f64-hypot (f64- (f64-vec-ref ox (fx- cnt 1)) x0)
+                                                (f64- (f64-vec-ref oy (fx- cnt 1)) y0)) 1.0e-7)))
+             (cnt1 (if drop-last (fx- cnt 1) cnt)))
+        (rp/make-subpath ox oy cnt1 cl))
       (let ((x (f64-vec-ref xs i)) (y (f64-vec-ref ys i)))
         (if (f64< (m/f64-hypot (f64- x px) (f64- y py)) 1.0e-7)
-          (dedup-sub-loop xs ys (fx+ i 1) n px py rxs rys cnt)
-          (dedup-sub-loop xs ys (fx+ i 1) n x y (cons x rxs) (cons y rys) (fx+ cnt 1))))))
+          (dedup-flat! xs ys (fx+ i 1) n px py ox oy cnt cl)
+          (dedup-flat! xs ys (fx+ i 1) n x y (f64-vec-set ox cnt x) (f64-vec-set oy cnt y) (fx+ cnt 1) cl)))))
 
   ;; Copies reversed list into affine !f64-vec from index i down to 0.
   (def- rev-to-vec ((xs (list f64)) (dst !f64-vec) (i i64)) -> f64-vec
     (if (or (null xs) (fx< i 0)) dst (rev-to-vec (cdr xs) (f64-vec-set dst i (car xs)) (fx- i 1))))
 
-  ;; Builds a deduplicated Subpath (trimming closing point if equal to start when closed).
+  ;; Builds a deduplicated Subpath (trimming closing point if equal to start when closed) with zero consing.
   (def- clean-subpath ((sp rp/Subpath)) -> rp/Subpath
     (let ((n (rp/subpath-n sp))
           (xs (rp/subpath-xs sp))
@@ -90,18 +95,10 @@
           (cl (rp/subpath-closed sp)))
       (if (fx<= n 1)
         sp
-        (let ((x0 (f64-vec-ref xs 0)) (y0 (f64-vec-ref ys 0)))
-          (bind (rxs rys cnt) (dedup-sub-loop xs ys 1 n x0 y0 (list x0) (list y0) 1)
-            (let* ((drop-last (and cl (fx> cnt 1)
-                                   (f64< (m/f64-hypot (f64- (car rxs) x0) (f64- (car rys) y0)) 1.0e-7)))
-                   (rxs1 (if drop-last (cdr rxs) rxs))
-                   (rys1 (if drop-last (cdr rys) rys))
-                   (cnt1 (if drop-last (fx- cnt 1) cnt))
-                   ((vx !f64-vec) (f64-vec-make cnt1 0.0))
-                   ((vy !f64-vec) (f64-vec-make cnt1 0.0)))
-              (rp/make-subpath (rev-to-vec rxs1 vx (fx- cnt1 1))
-                               (rev-to-vec rys1 vy (fx- cnt1 1))
-                               cnt1 cl)))))))
+        (let* ((x0 (f64-vec-ref xs 0)) (y0 (f64-vec-ref ys 0))
+               ((ox !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 x0))
+               ((oy !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 y0)))
+          (dedup-flat! xs ys 1 n x0 y0 ox oy 1 cl)))))
 
   ;; Packs a list of (x . y) vertices into a closed Subpath.
   (def- pts-to-sub ((pts (list (pair f64 f64)))) -> rp/Subpath
@@ -420,14 +417,281 @@
                       ((res/Err e) (res/Err e))
                       ((res/Ok dsubs) (stroke-solid-list dsubs hw cap join mlim budget nil))))))))))))
 
+  ;; Appends one non-horizontal edge directly into packed affine ebuf while counting every polygon edge (including
+  ;; horizontal ones) in ebuf[1] against ecap so max-edges matches subpaths-to-edges identically.
+  (def- se-edge! ((ebuf !f64-vec) (ecap i64) (ax f64) (ay f64) (bx f64) (by f64)) -> !f64-vec
+    (let ((pc (f64->int (f64-vec-ref ebuf 1))))
+      (if (fx>= pc ecap)
+        (f64-vec-set ebuf 0 -1.0)
+        (let (((ebuf !f64-vec) (f64-vec-set ebuf 1 (f64 (fx+ pc 1)))))
+          (if (f64= ay by)
+            ebuf
+            (let ((k (f64->int (f64-vec-ref ebuf 0))))
+              (if (fx< k 0)
+                ebuf
+                (let* ((base (fx+ 5 (fxshl k 2)))
+                       ((ebuf !f64-vec) (f64-vec-set ebuf base ax))
+                       ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 1) ay))
+                       ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 2) bx))
+                       ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) by)))
+                  (f64-vec-set ebuf 0 (f64 (fx+ k 1)))))))))))
+
+  ;; Emits a positively-oriented (CW in Y-down) triangle directly into ebuf (0 Subpath/cons allocations).
+  (def- se-tri! ((ebuf !f64-vec) (ecap i64) (ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> !f64-vec
+    (let ((cross (f64- (f64* (f64- bx ax) (f64- cy ay)) (f64* (f64- by ay) (f64- cx ax)))))
+      (if (m/f64-ge cross 0.0)
+        (se-edge! (se-edge! (se-edge! ebuf ecap ax ay bx by) ecap bx by cx cy) ecap cx cy ax ay)
+        (se-edge! (se-edge! (se-edge! ebuf ecap ax ay cx cy) ecap cx cy bx by) ecap bx by ax ay))))
+
+  ;; Emits a quad (p0->p1->p2->p3->p0) directly into ebuf (0 Subpath/cons allocations).
+  (def- se-quad! ((ebuf !f64-vec) (ecap i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                  (nx f64) (ny f64)) -> !f64-vec
+    (let* ((ax (f64- x0 nx)) (ay (f64- y0 ny))
+           (bx (f64- x1 nx)) (by (f64- y1 ny))
+           (cx (f64+ x1 nx)) (cy (f64+ y1 ny))
+           (dx (f64+ x0 nx)) (dy (f64+ y0 ny))
+           ((ebuf !f64-vec) (se-edge! ebuf ecap ax ay bx by))
+           ((ebuf !f64-vec) (se-edge! ebuf ecap bx by cx cy))
+           ((ebuf !f64-vec) (se-edge! ebuf ecap cx cy dx dy)))
+      (se-edge! ebuf ecap dx dy ax ay)))
+
+  ;; Emits arc chord edges from step i..k directly into ebuf and closes back to (ex, ey) (0 intermediate allocations).
+  (def- se-fan-loop! ((ebuf !f64-vec) (ecap i64) (i i64) (k i64) (cx f64) (cy f64)
+                      (r f64) (start f64) (step f64) (px f64) (py f64) (ex f64) (ey f64)) -> !f64-vec
+    (if (fx> i k)
+      (se-edge! ebuf ecap px py ex ey)
+      (let* ((ang (f64+ start (f64* (f64 i) step)))
+             (nx (f64+ cx (f64* r (m/f64-cos ang))))
+             (ny (f64+ cy (f64* r (m/f64-sin ang))))
+             ((ebuf !f64-vec) (se-edge! ebuf ecap px py nx ny)))
+        (se-fan-loop! ebuf ecap (fx+ i 1) k cx cy r start step nx ny ex ey))))
+
+  ;; Emits a positively-oriented circular arc fan directly into ebuf without building any vertex list or Subpath.
+  (def- se-fan! ((ebuf !f64-vec) (ecap i64) (cx f64) (cy f64) (r f64) (a0 f64) (da f64)
+                 (include-center bool)) -> !f64-vec
+    (let* ((ada (m/f64-abs da))
+           (k0 (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max r 1.0)))) 2 24))
+           (k (if (fx< k0 2) 2 k0))
+           (start (if (f64< da 0.0) (f64+ a0 da) a0))
+           (step (f64/ ada (f64 k)))
+           (x0 (f64+ cx (f64* r (m/f64-cos start))))
+           (y0 (f64+ cy (f64* r (m/f64-sin start)))))
+      (if include-center
+        (se-fan-loop! (se-edge! ebuf ecap cx cy x0 y0) ecap 1 k cx cy r start step x0 y0 cx cy)
+        (se-fan-loop! ebuf ecap 1 k cx cy r start step x0 y0 x0 y0))))
+
+  ;; Emits an endpoint cap directly into ebuf at (px, py) pointing outward along unit direction (tx, ty).
+  (def- se-cap! ((ebuf !f64-vec) (ecap i64) (px f64) (py f64) (tx f64) (ty f64)
+                 (hw f64) (cap sym)) -> !f64-vec
+    (cond
+      ((eq cap 'square)
+       (se-quad! ebuf ecap px py (f64+ px (f64* tx hw)) (f64+ py (f64* ty hw))
+                 (f64* (f64- 0.0 ty) hw) (f64* tx hw)))
+      ((eq cap 'round)
+       (se-fan! ebuf ecap px py hw (m/f64-atan2 (f64- 0.0 tx) ty) (m/pi) nil))
+      (t ebuf)))
+
+  ;; Emits a line join directly into ebuf at vertex (vx, vy) between unit tangents (t0x, t0y) and (t1x, t1y).
+  (def- se-join! ((ebuf !f64-vec) (ecap i64) (vx f64) (vy f64) (t0x f64) (t0y f64)
+                  (t1x f64) (t1y f64) (hw f64) (join sym) (mlim f64)) -> !f64-vec
+    (let* ((cross (f64- (f64* t0x t1y) (f64* t0y t1x)))
+           (dot (f64+ (f64* t0x t1x) (f64* t0y t1y))))
+      (if (and (f64< (m/f64-abs cross) 1.0e-7) (f64> dot 0.0))
+        ebuf
+        (let* ((sgn (if (f64< cross 0.0) 1.0 -1.0))
+               (n0x (f64* sgn (f64- 0.0 t0y))) (n0y (f64* sgn t0x))
+               (n1x (f64* sgn (f64- 0.0 t1y))) (n1y (f64* sgn t1x))
+               (p0x (f64+ vx (f64* hw n0x))) (p0y (f64+ vy (f64* hw n0y)))
+               (p1x (f64+ vx (f64* hw n1x))) (p1y (f64+ vy (f64* hw n1y))))
+          (cond
+            ((eq join 'round)
+             (let* ((a0 (m/f64-atan2 n0y n0x))
+                    (a1 (m/f64-atan2 n1y n1x))
+                    (da0 (f64- a1 a0))
+                    (da (cond
+                          ((and (f64> cross 0.0) (f64< da0 0.0)) (f64+ da0 (m/two-pi)))
+                          ((and (f64< cross 0.0) (f64> da0 0.0)) (f64- da0 (m/two-pi)))
+                          (t da0))))
+               (se-fan! ebuf ecap vx vy hw a0 da t)))
+            ((eq join 'miter)
+             (let* ((bx (f64+ n0x n1x)) (by (f64+ n0y n1y))
+                    (b2 (f64+ (f64* bx bx) (f64* by by))))
+               (if (f64< b2 1.0e-12)
+                 (se-tri! ebuf ecap vx vy p0x p0y p1x p1y)
+                 (let* ((sc (f64/ 2.0 b2))
+                        (mx (f64+ vx (f64* hw (f64* bx sc))))
+                        (my (f64+ vy (f64* hw (f64* by sc))))
+                        (mlen (m/f64-hypot (f64- mx vx) (f64- my vy))))
+                   (if (m/f64-le mlen (f64* mlim hw))
+                     (se-tri! (se-tri! ebuf ecap vx vy p0x p0y mx my) ecap vx vy mx my p1x p1y)
+                     (se-tri! ebuf ecap vx vy p0x p0y p1x p1y))))))
+            (t (se-tri! ebuf ecap vx vy p0x p0y p1x p1y)))))))
+
+  ;; Emits all segment quads, joins, and caps of one subpath directly into ebuf from segment i down to 0,
+  ;; preserving exact edge accumulation order and carrying each tangent so f64-hypot runs once per segment.
+  (def- se-solid-segs! ((ebuf !f64-vec) (ecap i64) (xs f64-vec) (ys f64-vec) (n i64) (cl bool) (nsegs i64)
+                        (hw f64) (cap sym) (join sym) (mlim f64) (i i64)
+                        (tx2 f64) (ty2 f64) (ok2 bool)) -> !f64-vec
+    (if (fx< i 0)
+      ebuf
+      (let* ((j (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))
+             (x0 (f64-vec-ref xs i)) (y0 (f64-vec-ref ys i))
+             (x1 (f64-vec-ref xs j)) (y1 (f64-vec-ref ys j))
+             (dx (f64- x1 x0)) (dy (f64- y1 y0))
+             (sl (m/f64-hypot dx dy))
+             (ok (f64> sl 1.0e-9))
+             (tx (if ok (f64/ dx sl) 1.0))
+             (ty (if ok (f64/ dy sl) 0.0))
+             (need-join (or cl (fx< i (fx- nsegs 1))))
+             ((ebuf !f64-vec)
+              (if (and need-join ok ok2)
+                (se-join! ebuf ecap x1 y1 tx ty tx2 ty2 hw join mlim)
+                ebuf))
+             ((ebuf !f64-vec)
+              (if (and (not cl) (fx= i (fx- nsegs 1)))
+                (se-cap! ebuf ecap x1 y1 tx ty hw cap)
+                ebuf))
+             ((ebuf !f64-vec)
+              (if (and (not cl) (fx= i 0))
+                (se-cap! ebuf ecap x0 y0 (f64- 0.0 tx) (f64- 0.0 ty) hw cap)
+                ebuf))
+             ((ebuf !f64-vec)
+              (if ok
+                (let ((inv (f64/ hw sl)))
+                  (se-quad! ebuf ecap x0 y0 x1 y1 (f64* (f64- 0.0 dy) inv) (f64* dx inv)))
+                ebuf)))
+        (se-solid-segs! ebuf ecap xs ys n cl nsegs hw cap join mlim (fx- i 1) tx ty ok))))
+
+  ;; Cleans subpaths and checks segment budget plus tight upper-bound edge count before allocating ebuf.
+  (def- prep-stroke-subs ((subs (list rp/Subpath)) (hw f64) (cap sym) (join sym) (cost i64)
+                          (jmax i64) (cmax i64) (budget i64) (etot i64)
+                          (acc (list rp/Subpath))) -> (res/Result (pair (list rp/Subpath) i64) str)
+    (if (null subs)
+      (res/Ok (cons acc etot))
+      (let* ((sp (clean-subpath (car subs)))
+             (n (rp/subpath-n sp))
+             (cl (rp/subpath-closed sp)))
+        (cond
+          ((fx<= n 0) (prep-stroke-subs (cdr subs) hw cap join cost jmax cmax budget etot acc))
+          ((fx= n 1)
+           (let ((need (cond ((eq cap 'square) 4) ((eq cap 'round) 24) (t 0)))
+                 (eadd (cond ((eq cap 'square) 4) ((eq cap 'round) (fx+ cmax 1)) (t 0))))
+             (if (fx< budget need)
+               (res/Err "raster: stroke exceeds segment limit")
+               (prep-stroke-subs (cdr subs) hw cap join cost jmax cmax (fx- budget need) (fx+ etot eadd)
+                                 (cons sp acc)))))
+          (t
+           (let* ((nsegs (if cl n (fx- n 1)))
+                  (scost (fx* nsegs cost))
+                  (eadd (fx+ (fx* nsegs (fx+ 4 jmax)) (if cl 0 (fxshl cmax 1)))))
+             (if (fx> scost budget)
+               (res/Err "raster: stroke exceeds segment limit")
+               (prep-stroke-subs (cdr subs) hw cap join cost jmax cmax (fx- budget scost) (fx+ etot eadd)
+                                 (cons sp acc)))))))))
+
+  ;; Emits all cleaned subpaths directly into ebuf (0 intermediate Subpaths/lists).
+  (def- emit-stroke-subs! ((subs (list rp/Subpath)) (ebuf !f64-vec) (ecap i64)
+                           (hw f64) (cap sym) (join sym) (mlim f64)) -> !f64-vec
+    (if (null subs)
+      ebuf
+      (let* ((sp (car subs))
+             (n (rp/subpath-n sp))
+             (xs (rp/subpath-xs sp))
+             (ys (rp/subpath-ys sp))
+             (cl (rp/subpath-closed sp)))
+        (cond
+          ((fx<= n 0) (emit-stroke-subs! (cdr subs) ebuf ecap hw cap join mlim))
+          ((fx= n 1)
+           (let* ((x (f64-vec-ref xs 0)) (y (f64-vec-ref ys 0))
+                  ((ebuf !f64-vec)
+                   (cond
+                     ((eq cap 'square) (se-quad! ebuf ecap (f64- x hw) y (f64+ x hw) y 0.0 hw))
+                     ((eq cap 'round) (se-fan! ebuf ecap x y hw 0.0 (m/two-pi) nil))
+                     (t ebuf))))
+             (emit-stroke-subs! (cdr subs) ebuf ecap hw cap join mlim)))
+          (t
+           (let* ((nsegs (if cl n (fx- n 1)))
+                  (dx0 (if cl (f64- (f64-vec-ref xs 1) (f64-vec-ref xs 0)) 0.0))
+                  (dy0 (if cl (f64- (f64-vec-ref ys 1) (f64-vec-ref ys 0)) 0.0))
+                  (sl0 (if cl (m/f64-hypot dx0 dy0) 0.0))
+                  (ok0 (and cl (f64> sl0 1.0e-9)))
+                  (tx0 (if ok0 (f64/ dx0 sl0) 1.0))
+                  (ty0 (if ok0 (f64/ dy0 sl0) 0.0))
+                  ((ebuf !f64-vec) (se-solid-segs! ebuf ecap xs ys n cl nsegs hw cap join mlim
+                                                   (fx- nsegs 1) tx0 ty0 ok0)))
+             (emit-stroke-subs! (cdr subs) ebuf ecap hw cap join mlim)))))))
+
+  ;; Single-pass #505-BCE bounding-box scan finalizing a direct stroke edge buffer into rp/Edges,
+  ;; populating header bbox slots data[1..4].
+  (def- stroke-bbox-loop ((ebuf !f64-vec) (cnt i64) (i i64) (end i64)
+                          (mnx f64) (mny f64) (mxx f64) (mxy f64)) -> rp/Edges
+    (if (fx>= i end)
+      (let* (((ebuf !f64-vec) (f64-vec-set ebuf 1 mnx))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 2 mny))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 4 mxy)))
+        (rp/make-edges ebuf cnt mnx mny mxx mxy))
+      (let* ((x0 (f64-vec-ref ebuf i)) (y0 (f64-vec-ref ebuf (fx+ i 1)))
+             (x1 (f64-vec-ref ebuf (fx+ i 2))) (y1 (f64-vec-ref ebuf (fx+ i 3)))
+             (lox (if (f64< x0 x1) x0 x1)) (hix (if (f64> x0 x1) x0 x1))
+             (loy (if (f64< y0 y1) y0 y1)) (hiy (if (f64> y0 y1) y0 y1)))
+        (stroke-bbox-loop ebuf cnt (fx+ i 4) end
+                          (if (f64< mnx lox) mnx lox) (if (f64< mny loy) mny loy)
+                          (if (f64> mxx hix) mxx hix) (if (f64> mxy hiy) mxy hiy)))))
+
+  ;; Finalizes a direct stroke edge buffer, reporting Err if the max-edges ceiling was exceeded.
+  (def- finish-stroke-edges ((ebuf !f64-vec)) -> (res/Result rp/Edges str)
+    (let ((cnt (f64->int (f64-vec-ref ebuf 0))))
+      (cond
+        ((fx< cnt 0) (res/Err "raster: stroke edges exceed limit"))
+        ((fx= cnt 0) (res/Ok (rp/make-edges (f64-vec-make 5 0.0) 0 0.0 0.0 0.0 0.0)))
+        (t (let ((x0 (f64-vec-ref ebuf 5)) (y0 (f64-vec-ref ebuf 6))
+                 (x1 (f64-vec-ref ebuf 7)) (y1 (f64-vec-ref ebuf 8)))
+             (res/Ok (stroke-bbox-loop ebuf cnt 9 (fx+ 5 (fxshl cnt 2))
+                                       (if (f64< x0 x1) x0 x1) (if (f64< y0 y1) y0 y1)
+                                       (if (f64> x0 x1) x0 x1) (if (f64> y0 y1) y0 y1))))))))
+
   ;; Expands path p into a fillable Path representing its stroked outline (caps, joins, dashes).
   (def stroke-path ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits)) -> (res/Result rp/Path str)
     (match (expand-stroke-subs p style lim)
       ((res/Err e) (res/Err e))
       ((res/Ok polys) (res/Ok (subs-to-path polys (rp/path-empty))))))
 
-  ;; Expands path p directly into packed SoA Edges for immediate non-zero rasterization.
+  ;; Expands path p directly into packed SoA Edges for immediate non-zero rasterization with zero intermediate
+  ;; polygon Subpath or cons allocations, enforcing RasterLimits before buffer allocation.
   (def stroke-path-edges ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits)) -> (res/Result rp/Edges str)
-    (match (expand-stroke-subs p style lim)
-      ((res/Err e) (res/Err e))
-      ((res/Ok polys) (rp/subpaths-to-edges polys lim)))))
+    (let ((w (strokestyle-width style))
+          (doff (strokestyle-dash-offset style)))
+      (cond
+        ((or (not (m/f64-finite? w)) (not (m/f64-finite? doff)))
+         (res/Err "raster: non-finite stroke parameter"))
+        ((m/f64-le w 0.0) (res/Ok (rp/make-edges (f64-vec-make 5 0.0) 0 0.0 0.0 0.0 0.0)))
+        (t (let* ((hw (f64* 0.5 w))
+                  (cap (strokestyle-cap style))
+                  (join (strokestyle-join style))
+                  (mlim (strokestyle-miter-limit style))
+                  (budget (rp/rasterlimits-max-segments lim))
+                  (me0 (rp/rasterlimits-max-edges lim))
+                  (max-e (if (fx< me0 8388600) me0 8388600))
+                  (cost (if (or (eq cap 'round) (eq join 'round)) 28 8))
+                  (rk (m/safe-ceil-i64 (f64* (m/pi) (f64sqrt (m/f64-max hw 1.0))) 2 24))
+                  (jmax (cond ((eq join 'round) (fx+ rk 2)) ((eq join 'miter) 6) (t 3)))
+                  (cmax (cond ((eq cap 'round) (fx+ rk 1)) ((eq cap 'square) 4) (t 0))))
+             (match (rp/path-flatten-subpaths p 0.15 lim)
+               ((res/Err e) (res/Err e))
+               ((res/Ok subs0)
+                (bind (dv dn cycle) (prepare-dash-vec (strokestyle-dash-array style))
+                  (match (if (fx= dn 0) (res/Ok subs0) (dash-all-subs subs0 dv dn cycle doff budget nil))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok subs1)
+                     (match (prep-stroke-subs subs1 hw cap join cost jmax cmax budget 0 nil)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pr)
+                        (let ((etot (cdr pr)))
+                          (if (fx<= etot 0)
+                            (res/Ok (rp/make-edges (f64-vec-make 5 0.0) 0 0.0 0.0 0.0 0.0))
+                            (let* ((ecap (if (fx< etot max-e) etot max-e))
+                                   (alloc-e (if (fx> ecap 0) ecap 0))
+                                   ((ebuf !f64-vec) (f64-vec-make (fx+ 5 (fxshl alloc-e 2)) 0.0))
+                                   ((ebuf !f64-vec) (emit-stroke-subs! (car pr) ebuf ecap hw cap join mlim)))
+                              (finish-stroke-edges ebuf)))))))))))))))))

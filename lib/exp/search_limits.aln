@@ -153,19 +153,11 @@
   (def f64-vec-zeros ((n i64)) -> !f64-vec
     (f64-vec-fill n 0.0))
 
-  ;; Copies the first copy-n lanes from src into dst (4x unrolled).
+  ;; Copies the first n lanes from src into dst (#505 writable-BCE + #508 AVX2 auto-vectorization).
   (def- copy-i32-loop ((dst !i32-vec) (src &i32-vec) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((d1 !i32-vec) (i32-vec-set dst i (i32-vec-ref src i)))
-              ((d2 !i32-vec) (i32-vec-set d1 (fx+ i 1) (i32-vec-ref src (fx+ i 1))))
-              ((d3 !i32-vec) (i32-vec-set d2 (fx+ i 2) (i32-vec-ref src (fx+ i 2))))
-              ((d4 !i32-vec) (i32-vec-set d3 (fx+ i 3) (i32-vec-ref src (fx+ i 3)))))
-         (copy-i32-loop d4 src (fx+ i 4) n)))
-      ((fx< i n)
-       (let (((d1 !i32-vec) (i32-vec-set dst i (i32-vec-ref src i))))
-         (copy-i32-loop d1 src (fx+ i 1) n)))
-      (t dst)))
+    (if (fx>= i n)
+      dst
+      (copy-i32-loop (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
 
   ;; Computes doubled growth capacity >= need, clamped to hard-max so doubling never overshoots container lane limits.
   (def grow-cap-clamped ((cur-cap i64) (need i64) (hard-max i64)) -> i64
@@ -178,38 +170,22 @@
     (let ((n (min-i64 copy-n (min-i64 (i32-vec-len src) new-len))))
       (copy-i32-loop (i32-vec-make new-len fill) src 0 n)))
 
-  ;; Copies the first copy-n bytes from src into dst (4x unrolled).
+  ;; Copies the first n bytes from src into dst (#505 writable-BCE + #508 AVX2 auto-vectorization).
   (def- copy-u8-loop ((dst !u8-vec) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((d1 !u8-vec) (u8-vec-set dst i (u8-vec-ref src i)))
-              ((d2 !u8-vec) (u8-vec-set d1 (fx+ i 1) (u8-vec-ref src (fx+ i 1))))
-              ((d3 !u8-vec) (u8-vec-set d2 (fx+ i 2) (u8-vec-ref src (fx+ i 2))))
-              ((d4 !u8-vec) (u8-vec-set d3 (fx+ i 3) (u8-vec-ref src (fx+ i 3)))))
-         (copy-u8-loop d4 src (fx+ i 4) n)))
-      ((fx< i n)
-       (let (((d1 !u8-vec) (u8-vec-set dst i (u8-vec-ref src i))))
-         (copy-u8-loop d1 src (fx+ i 1) n)))
-      (t dst)))
+    (if (fx>= i n)
+      dst
+      (copy-u8-loop (u8-vec-set dst i (u8-vec-ref src i)) src (fx+ i 1) n)))
 
   ;; Allocates a new !u8-vec of size new-len (filled with fill) and copies the first copy-n bytes of src.
   (def grow-u8-vec ((src &u8-vec) (copy-n i64) (new-len i64) (fill i64)) -> !u8-vec
     (let ((n (min-i64 copy-n (min-i64 (u8-vec-len src) new-len))))
       (copy-u8-loop (u8-vec-make new-len fill) src 0 n)))
 
-  ;; Copies the first copy-n lanes from src into dst (4x unrolled).
+  ;; Copies the first n lanes from src into dst (#505 writable-BCE + #508 AVX2 auto-vectorization).
   (def- copy-f64-loop ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* (((d1 !f64-vec) (f64-vec-set dst i (f64-vec-ref src i)))
-              ((d2 !f64-vec) (f64-vec-set d1 (fx+ i 1) (f64-vec-ref src (fx+ i 1))))
-              ((d3 !f64-vec) (f64-vec-set d2 (fx+ i 2) (f64-vec-ref src (fx+ i 2))))
-              ((d4 !f64-vec) (f64-vec-set d3 (fx+ i 3) (f64-vec-ref src (fx+ i 3)))))
-         (copy-f64-loop d4 src (fx+ i 4) n)))
-      ((fx< i n)
-       (let (((d1 !f64-vec) (f64-vec-set dst i (f64-vec-ref src i))))
-         (copy-f64-loop d1 src (fx+ i 1) n)))
-      (t dst)))
+    (if (fx>= i n)
+      dst
+      (copy-f64-loop (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n)))
 
   ;; Allocates a new !f64-vec of size new-len (filled with fill) and copies the first copy-n lanes of src.
   (def grow-f64-vec ((src &f64-vec) (copy-n i64) (new-len i64) (fill f64)) -> !f64-vec
@@ -229,61 +205,56 @@
            (hi (fxand (fxshr seed 32) 4294967295)))
       (make-rngstate lo hi)))
 
-  ;; Exact unsigned 64-bit multiplication modulo 2^64 over 32-bit halves via 16-bit partial products.
-  (def- mul64 ((alo i64) (ahi i64) (blo i64) (bhi i64)) -> (pair i64 i64)
-    (let* ((a0 (fxand alo 65535))
-           (a1 (fxshr alo 16))
-           (b0 (fxand blo 65535))
-           (b1 (fxshr blo 16))
-           (p00 (fx* a0 b0))
-           (p01 (fx* a0 b1))
-           (p10 (fx* a1 b0))
-           (p11 (fx* a1 b1))
-           (mid (fx+ (fxshr p00 16) (fx+ (fxand p01 65535) (fxand p10 65535))))
-           (lo (fxor (fxand p00 65535) (fxshl (fxand mid 65535) 16)))
-           (carry (fx+ (fxshr mid 16) (fx+ (fxshr p01 16) (fx+ (fxshr p10 16) p11))))
-           (cross1 (fxand (fx+ (fx* (fxand alo 65535) (fxand bhi 65535))
-                               (fxshl (fxand (fx+ (fx* (fxand alo 65535) (fxshr bhi 16))
-                                                  (fx* (fxshr alo 16) (fxand bhi 65535))) 65535) 16))
-                          4294967295))
-           (cross2 (fxand (fx+ (fx* (fxand ahi 65535) (fxand blo 65535))
-                               (fxshl (fxand (fx+ (fx* (fxand ahi 65535) (fxshr blo 16))
-                                                  (fx* (fxshr ahi 16) (fxand blo 65535))) 65535) 16))
-                          4294967295))
-           (hi (fxand (fx+ carry (fx+ cross1 cross2)) 4294967295)))
-      (cons lo hi)))
+  ;; Inline exact unsigned 64-bit multiplication modulo 2^64 over 32-bit halves via 16-bit partial products
+  ;; (binds out-lo and out-hi with zero heap pair allocations).
+  (defmacro mul64-let (out-lo out-hi alo ahi blo bhi body)
+    `(let* ((ma0# (fxand ,alo 65535))
+            (ma1# (fxshr ,alo 16))
+            (mb0# (fxand ,blo 65535))
+            (mb1# (fxshr ,blo 16))
+            (mp00# (fx* ma0# mb0#))
+            (mp01# (fx* ma0# mb1#))
+            (mp10# (fx* ma1# mb0#))
+            (mp11# (fx* ma1# mb1#))
+            (mmid# (fx+ (fxshr mp00# 16) (fx+ (fxand mp01# 65535) (fxand mp10# 65535))))
+            (,out-lo (fxor (fxand mp00# 65535) (fxshl (fxand mmid# 65535) 16)))
+            (mcar# (fx+ (fxshr mmid# 16) (fx+ (fxshr mp01# 16) (fx+ (fxshr mp10# 16) mp11#))))
+            (mc1# (fxand (fx+ (fx* ma0# (fxand ,bhi 65535))
+                              (fxshl (fxand (fx+ (fx* ma0# (fxshr ,bhi 16))
+                                                 (fx* ma1# (fxand ,bhi 65535))) 65535) 16))
+                         4294967295))
+            (mc2# (fxand (fx+ (fx* (fxand ,ahi 65535) mb0#)
+                              (fxshl (fxand (fx+ (fx* (fxand ,ahi 65535) mb1#)
+                                                 (fx* (fxshr ,ahi 16) mb0#)) 65535) 16))
+                         4294967295))
+            (,out-hi (fxand (fx+ mcar# (fx+ mc1# mc2#)) 4294967295)))
+       ,body))
+
+  ;; Inline SplitMix64 transition binding next state halves (nlo, shi) and output halves (ol, oh) with zero consing.
+  (defmacro splitmix-let (st nlo shi ol oh body)
+    `(let* ((slo# (fx+ (rngstate-lo ,st) 2135587861))
+            (,shi (fxand (fx+ (rngstate-hi ,st) (fx+ 2654435769 (fxshr slo# 32))) 4294967295))
+            (,nlo (fxand slo# 4294967295))
+            (x1l# (fxxor ,nlo (fxor (fxshr ,nlo 30) (fxand (fxshl ,shi 2) 4294967295))))
+            (x1h# (fxxor ,shi (fxshr ,shi 30))))
+       (mul64-let z1l# z1h# x1l# x1h# 484763065 3210233709
+         (let ((x2l# (fxxor z1l# (fxor (fxshr z1l# 27) (fxand (fxshl z1h# 5) 4294967295))))
+               (x2h# (fxxor z1h# (fxshr z1h# 27))))
+           (mul64-let z2l# z2h# x2l# x2h# 321982955 2496678331
+             (let ((,ol (fxxor z2l# (fxor (fxshr z2l# 31) (fxand (fxshl z2h# 1) 4294967295))))
+                   (,oh (fxxor z2h# (fxshr z2h# 31))))
+               ,body))))))
 
   ;; Advances SplitMix64 by one step (standard + 0x9e3779b97f4a7c15), returning (next-state . (out-lo32 . out-hi32)).
   (def rng-step ((st RngState)) -> (pair RngState (pair i64 i64))
-    (let* ((slo (fx+ (rngstate-lo st) 2135587861))
-           (shi (fxand (fx+ (rngstate-hi st) (fx+ 2654435769 (fxshr slo 32))) 4294967295))
-           (nlo (fxand slo 4294967295))
-           (nxt (make-rngstate nlo shi))
-           ;; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-           (x1l (fxxor nlo (fxor (fxshr nlo 30) (fxand (fxshl shi 2) 4294967295))))
-           (x1h (fxxor shi (fxshr shi 30)))
-           (m1 (mul64 x1l x1h 484763065 3210233709))
-           (z1l (car m1))
-           (z1h (cdr m1))
-           ;; z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-           (x2l (fxxor z1l (fxor (fxshr z1l 27) (fxand (fxshl z1h 5) 4294967295))))
-           (x2h (fxxor z1h (fxshr z1h 27)))
-           (m2 (mul64 x2l x2h 321982955 2496678331))
-           (z2l (car m2))
-           (z2h (cdr m2))
-           ;; z = z ^ (z >> 31)
-           (ol (fxxor z2l (fxor (fxshr z2l 31) (fxand (fxshl z2h 1) 4294967295))))
-           (oh (fxxor z2h (fxshr z2h 31))))
-      (cons nxt (cons ol oh))))
+    (splitmix-let st nlo shi ol oh
+      (cons (make-rngstate nlo shi) (cons ol oh))))
 
-  ;; Returns (next-state . u) with u strictly in (0.0, 1.0] from the top 53 uniform random bits (r >> 11).
+  ;; Returns (next-state . u) with u strictly in (0.0, 1.0] from the top 53 uniform random bits (r >> 11);
+  ;; zero intermediate pair allocations.
   (def rng-unit-pos ((st RngState)) -> (pair RngState f64)
-    (let* ((step (rng-step st))
-           (nxt (car step))
-           (out (cdr step))
-           (lo (car out))
-           (hi (cdr out))
-           (u53 (fxor (fxshl (fxshr hi 11) 32)
-                      (fxor (fxshl (fxand hi 2047) 21) (fxshr lo 11))))
-           (u (f64/ (f64 (fx+ u53 1)) 9007199254740992.0)))
-      (cons nxt u))))
+    (splitmix-let st nlo shi ol oh
+      (let* ((u53 (fxor (fxshl (fxshr oh 11) 32)
+                        (fxor (fxshl (fxand oh 2047) 21) (fxshr ol 11))))
+             (u (f64/ (f64 (fx+ u53 1)) 9007199254740992.0)))
+        (cons (make-rngstate nlo shi) u)))))
