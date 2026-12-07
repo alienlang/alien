@@ -2,6 +2,9 @@
 ;;; defined in ext/ml/rt_bulk_io.h. Small uploads use the SHM request tail;
 ;;; large frames use a reusable arena. Serialize each session through the entire
 ;;; handoff (including the readback), and stop the session after a transport timeout.
+;;; Repeated large downloads should use a reusable DlBuf (rt-dl-buf-alloc and
+;;; rt-download-multi-into!): the daemon's DMA lands directly in pages the caller keeps
+;;; mapped, so a call allocates no heap payload, takes no page faults and copies nothing.
 
 (module exp.ml.runtime_bulk
   (import exp.ml.runtime :as rt)
@@ -12,7 +15,8 @@
           rt-pack-multi rt-unpack-multi rt-upload-multi-frame
           rt-upload-multi-bytes rt-upload-multi-into rt-download-multi-bytes
           ArenaView arenaview-dtype arenaview-numel arenaview-handle arenaview-size
-          arena-read-bytes rt-with-download-multi-arena)
+          arena-read-bytes arena-read-f32-vec arena-view-live? rt-with-download-multi-arena
+          DlBuf dlbuf-cap dlbuf-fd rt-dl-buf-alloc rt-dl-buf-free rt-download-multi-into!)
 
   ;; Raw little-endian tensor storage, as accepted by single-tensor rt-upload-bytes.
   (struct BulkTensor (dtype str) (numel i64) (bytes str))
@@ -454,26 +458,53 @@
       ((fx> (rt/rtsession-shm-handle sess) 0) (download-ring sess hs))
       (t (download-files sess hs))))
 
-  ;; A read-only tensor range tied to a mapping generation, valid within the download callback.
-  (struct ArenaView (dtype str) (numel i64) (handle i64) (size i64) (mapping i64) (off i64))
+  ;; A read-only tensor range of a mapped arena. Scoped views (stamp 0) die with their mapping; DlBuf
+  ;; views carry the daemon's download stamp and die at the next download into the same arena.
+  (struct ArenaView (dtype str) (numel i64) (handle i64) (size i64) (mapping i64) (off i64) (stamp i64))
 
-  ;; Copy only the requested window. The runtime rejects expired mappings even if a view escapes.
+  ;; True while the view's mapping is still mapped (false once its scope ended or its DlBuf was freed).
+  (def- arena-mapped? ((v ArenaView)) -> bool !fs-ro
+    (fx>= (fd-mmap-len (arenaview-mapping v)) 8))
+
+  ;; A view is live while its mapping is; a DlBuf view also needs the arena to still carry its stamp.
+  ;; Never raises: a closed scoped view or a freed DlBuf view is simply not live.
+  (def arena-view-live? ((v ArenaView)) -> bool !fs-ro
+    (and (arena-mapped? v)
+         (or (fx= (arenaview-stamp v) 0)
+             (equal (fd-mmap-read-i64 (arenaview-mapping v) 0) (arenaview-stamp v)))))
+
+  ;; Fail closed on a range outside the view, then on a view retired by a newer download.
+  (def- arena-window ((v ArenaView) (off i64) (n i64)) -> i64 !fs-ro
+    (cond
+      ((or (fx< off 0) (fx< n 0) (fx> off (arenaview-size v)) (fx> n (fx- (arenaview-size v) off)))
+       (error "bulk arena byte range is out of bounds"))
+      ((not (arena-mapped? v)) (error "bulk download view is released: its scope ended or its buffer was freed"))
+      ((not (arena-view-live? v)) (error "bulk download view is stale: a newer download reused the buffer"))
+      (t (fx+ (arenaview-off v) off))))
+
+  ;; Copy only the requested window. The runtime rejects expired mappings even if a view escapes;
+  ;; the stamp is checked again after the copy, so a torn read is never returned.
   (def arena-read-bytes ((v ArenaView) (off i64) (n i64)) -> u8-vec !fs-ro
-    (if (or (fx< off 0) (fx< n 0) (fx> off (arenaview-size v)) (fx> n (fx- (arenaview-size v) off)))
-      (error "bulk arena byte range is out of bounds")
-      (fd-mmap-read-u8 (arenaview-mapping v) (fx+ (arenaview-off v) off) n)))
+    (let ((out (fd-mmap-read-u8 (arenaview-mapping v) (arena-window v off n) n)))
+      (if (arena-view-live? v) out (error "bulk download view is stale: a newer download reused the buffer"))))
+
+  ;; Decode n f32 elements starting at byte off (4-byte multiples), with the same checks as above.
+  (def arena-read-f32-vec ((v ArenaView) (off i64) (n i64)) -> f32-vec !fs-ro
+    (if (or (fx< n 0) (fx> n 16777216) (not (fx= (fxand off 3) 0))) (error "bulk arena f32 range is invalid")
+      (let ((out (fd-mmap-read-f32-vec (arenaview-mapping v) (arena-window v off (fx* n 4)) n)))
+        (if (arena-view-live? v) out (error "bulk download view is stale: a newer download reused the buffer")))))
 
   ;; Associate validated tensor ranges with the scoped mapping, checking requested order.
-  (def- lease-views ((rs (list BulkRange)) (hs (list i64)) (mh i64) (acc (list ArenaView)))
+  (def- lease-views ((rs (list BulkRange)) (hs (list i64)) (mh i64) (stamp i64) (acc (list ArenaView)))
     -> (r/Result (list ArenaView) str)
     (cond
       ((and (null rs) (null hs)) (r/Ok (reverse acc)))
       ((or (null rs) (null hs) (not (fx= (bulkrange-handle (car rs)) (car hs))))
        (r/Err "bulk download handle mismatch"))
       (t (let ((v (car rs)))
-           (lease-views (cdr rs) (cdr hs) mh
+           (lease-views (cdr rs) (cdr hs) mh stamp
                         (cons (make-arenaview (bulkrange-dtype v) (bulkrange-numel v) (car hs)
-                                              (bulkrange-size v) mh (fx+ 8 (bulkrange-off v))) acc))))))
+                                              (bulkrange-size v) mh (fx+ 8 (bulkrange-off v)) stamp) acc))))))
 
   ;; Take an owned snapshot of exactly the expected table, not the payload.
   (def- arena-ranges ((fd i64) (size i64) (nh i64)) -> (r/Result (list BulkRange) str) (!fs-ro !try)
@@ -486,7 +517,7 @@
   ;; Unmap even on callback failure; escaped views never alias a later generation.
   (def- (use-arena a !e) ((mh i64) (hs (list i64)) (rs (list BulkRange)) (use (fn ((list ArenaView)) a !e)))
     -> (r/Result a str) (!fs-ro !try !e)
-    (let* ((views (lease-views rs hs mh nil))
+    (let* ((views (lease-views rs hs mh 0 nil))
            (out (match views
                   ((r/Err e) (r/Err e))
                   ((r/Ok vs)
@@ -515,4 +546,66 @@
                                (if (fx< mh 0) (r/Err "could not map bulk arena readback")
                                  (use-arena mh hs rs use))))))))
                   (_ (fd-close fd)))
-             out)))))))
+             out))))))
+
+  ;; A caller-owned reusable download buffer: the daemon's pinned download arena, mapped read-only once,
+  ;; the descriptor used to snapshot each reply's descriptor table, and the owning session directory.
+  (struct DlBuf (fd i64) (mapping i64) (cap i64) (dir str))
+
+  ;; Reserve the session's download arena and map cap payload bytes (at most 64 MiB) once. Pages are left
+  ;; to the daemon to populate and pin: prefaulting them from the client measured 1.5x slower DMA on A100.
+  ;; Free it with rt-dl-buf-free; it stays valid until then, across any number of downloads.
+  (def rt-dl-buf-alloc ((sess rt/RtSession) (cap i64)) -> (r/Result DlBuf str) (!io !fs !fs-ro !net !try)
+    (if (or (fx< cap 8) (fx> cap (frame-cap)))
+      (r/Err "download buffer capacity must be 8 bytes..64 MiB")
+      (match (arena-fd sess nil)
+        ((r/Err e) (r/Err e))
+        ((r/Ok fd)
+         (if (fx< fd 0) (r/Err "bulk arena unavailable")
+           (let ((mh (fd-mmap-ro fd (fx+ cap 8) 0)))
+             (if (fx< mh 0)
+               (progn (fd-close fd) (r/Err "could not map the bulk download arena"))
+               (r/Ok (make-dlbuf fd mh cap (rt/rtsession-dir sess))))))))))
+
+  ;; True until rt-dl-buf-free unmaps the buffer (the generational mapping handle is never reused).
+  (def- dlbuf-live? ((b DlBuf)) -> bool !fs-ro
+    (fx>= (fd-mmap-len (dlbuf-mapping b)) 8))
+
+  ;; Unmap, then close; views taken from this buffer fail closed afterwards. Ok t on release, Ok nil on a
+  ;; repeated free. The descriptor is closed only after this call's unmap succeeded, so a repeated free
+  ;; never closes a descriptor number the kernel has since reused.
+  (def rt-dl-buf-free ((b DlBuf)) -> (r/Result bool str) (!fs !fs-ro)
+    (cond
+      ((not (dlbuf-live? b)) (r/Ok nil))
+      ((not (fx= (fd-munmap (dlbuf-mapping b)) 0)) (r/Err "could not unmap the download buffer"))
+      ((fx= (fd-close (dlbuf-fd b)) 0) (r/Ok t))
+      (t (r/Err "could not close the download buffer"))))
+
+  ;; Snapshot the stamp and descriptor table in one small read, then validate them against the frame.
+  (def- stamped-ranges ((b DlBuf) (n i64) (nh i64)) -> (r/Result (pair i64 (list BulkRange)) str) (!fs-ro !try)
+    (let ((k (fx+ 16 (fx* 32 nh))))
+      (if (fx> (fx- k 8) n) (r/Err "truncated bulk download table")
+        (let ((rd (xa-try (lambda () (fd-pread (dlbuf-fd b) k 0)))))
+          (if (or (not (eq (at rd 0) 'ok)) (not (fx= (len (at rd 1)) k)))
+            (r/Err "could not read the bulk download table")
+            (let* (((head str) (at rd 1)) (stamp (get64 head 0)))
+              (if (fx<= stamp 0) (r/Err "daemon did not stamp the bulk download arena")
+                (match (unpack-ranges (sub head 8 k) n)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok rs) (r/Ok (cons stamp rs)))))))))))
+
+  ;; Download into the reusable buffer: one RPC and the DMA, with no payload copy or allocation. The
+  ;; views (in handle order) stay valid until the next download on this session, then fail closed.
+  (def rt-download-multi-into! ((sess rt/RtSession) (b DlBuf) (hs (list i64)))
+    -> (r/Result (list ArenaView) str) (!io !fs !fs-ro !net !try)
+    (cond
+      ((or (null hs) (fx> (len hs) 256)) (r/Err "bulk download requires 1..256 handles"))
+      ((not (equal (dlbuf-dir b) (rt/rtsession-dir sess))) (r/Err "download buffer belongs to another session"))
+      ((not (dlbuf-live? b)) (r/Err "download buffer has been released"))
+      (t (match (download-size sess t hs)
+           ((r/Err e) (r/Err e))
+           ((r/Ok n)
+            (if (fx> n (dlbuf-cap b)) (r/Err "bulk download exceeds the download buffer capacity")
+              (match (stamped-ranges b n (len hs))
+                ((r/Err e) (r/Err e))
+                ((r/Ok sr) (lease-views (cdr sr) hs (dlbuf-mapping b) (car sr) nil))))))))))

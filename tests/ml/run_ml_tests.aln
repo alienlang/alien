@@ -1786,6 +1786,8 @@
         nil "main" "m13_bp_bug15_recsys_test: PASS (11 kernels)" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr7_skinny_gemm_test" "tests/ml/m13_cr7_skinny_gemm_test.aln"
         nil "main" "[PASS] m13_cr7_skinny_gemm_test ALL GATES PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr7_zerocopy_dl_test" "tests/ml/m13_cr7_zerocopy_dl_test.aln"
+        nil "main" "[PASS] HSTU auto dispatch rule matches the measured A100 decisions" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
