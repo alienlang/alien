@@ -52,7 +52,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
  */
 /** @returns {string} */
 function xavSelfTestUsage() {
-  return ("  --self-test         Run AIR/MIR (" + al_str(xavListLen(xavAirSelfTestTargets())) + "x2+" + al_str(xavListLen(xavAirO2SelfTestTargets())) + "xO2 + " + al_str(al_wrap((al_wrap((3n * xavListLen(xavAirReg3Tags()))) + 4n))) + " regress + " + al_str(al_wrap((xavListLen(xavAirNegativeTests()) + 2n))) + " neg), " + al_str(xavListLen(xavGcdUnitCases())) + " gcd + " + al_str(xavListLen(xavShUnitCases())) + " stub-hoist units & encoder cross-check");
+  return ("  --self-test         Run AIR/MIR (" + al_str(xavListLen(xavAirSelfTestTargets())) + "x2+" + al_str(xavListLen(xavAirO2SelfTestTargets())) + "xO2 + " + al_str(al_wrap((al_wrap((3n * xavListLen(xavAirReg3Tags()))) + 4n))) + " regress + " + al_str(al_wrap((xavListLen(xavAirNegativeTests()) + 2n))) + " neg), " + al_str(xavListLen(xavGcdUnitCases())) + " gcd + " + al_str(xavListLen(xavShUnitCases())) + " stub-hoist + " + al_str(xavListLen(xclUnitCases())) + " ct-leaf units & encoder cross-check");
 }
 
 /** Print CLI usage and option descriptions for alien-ir-verify. */
@@ -73,6 +73,12 @@ function xavPrintHelp() {
   print("                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)");
   print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)");
   print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)");
+  print("  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g");
+  print("                      x86-64 or AArch64 ELF: allowlisted opcodes, no secret branches or addresses, wiped");
+  print("                      vector registers and stack frame at every ret");
+  print("  --ct-leaf-hex <hex> Audit a raw instruction stream for --arch (default x86-64)");
+  print("  --leaf <sym>        With --ct-leaf: audit exactly these symbols (repeatable, each must exist); with");
+  print("                      --ct-leaf-hex: use the policy of this known leaf");
   print(xavSelfTestUsage());
   print("  --selftest          Alias for --self-test");
   print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
@@ -162,7 +168,10 @@ function xavDefaultCfg() {
   const m_12 = mapPut(m_11, "ct-specs", null);
   const m_13 = mapPut(m_12, "ct-declass", null);
   const m_14 = mapPut(m_13, "ct-level", "both");
-  return m_14;
+  const m_15 = mapPut(m_14, "ct-leaf", null);
+  const m_16 = mapPut(m_15, "ct-leaf-hex", null);
+  const m_17 = mapPut(m_16, "leaves", null);
+  return m_17;
 }
 
 /** Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits. */
@@ -256,6 +265,24 @@ function xavParseArgsLoop(args, cfg) {
         return cons(null, "invalid --ct-level value (expected a, b or both)");
       } else {
         return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-level", head(rem)));
+      }
+    } else if (al_equal(a, "--ct-leaf")) {
+      if ((rem === null)) {
+        return cons(null, "missing value for --ct-leaf");
+      } else {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-leaf", head(rem)));
+      }
+    } else if (al_equal(a, "--ct-leaf-hex")) {
+      if ((rem === null)) {
+        return cons(null, "missing value for --ct-leaf-hex");
+      } else {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-leaf-hex", head(rem)));
+      }
+    } else if (al_equal(a, "--leaf")) {
+      if ((rem === null)) {
+        return cons(null, "missing value for --leaf");
+      } else {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "leaves", xavAppendFast((cfg.get("leaves") ?? null), [head(rem)])));
       }
     } else if (al_equal(a, "--compiler")) {
       if ((rem === null)) {
@@ -367,6 +394,18 @@ function xaCliMain() {
     const cfg = xavFillDefaults(tail(pres));
     if (al_truthy((cfg.get("help") ?? null))) {
       return xavPrintHelp();
+    } else if ((!((cfg.get("ct-leaf") ?? null) === null))) {
+      if ((!(al_truthy(xavFileExistsP((cfg.get("ct-leaf") ?? null)))))) {
+        return xavErr(("ELF file not found: " + (cfg.get("ct-leaf") ?? null)));
+      } else {
+        return xavFinish(null, t0, xclRunElf((cfg.get("ct-leaf") ?? null), (cfg.get("leaves") ?? null)), ("ct-leaf " + (cfg.get("ct-leaf") ?? null)));
+      }
+    } else if ((!((cfg.get("ct-leaf-hex") ?? null) === null))) {
+      return xavFinish(null, t0, xclRunHex(
+        (cfg.get("ct-leaf-hex") ?? null),
+        (cfg.get("arch") ?? null),
+        (((cfg.get("leaves") ?? null) === null) ? null : head((cfg.get("leaves") ?? null)))
+      ), "ct-leaf-hex");
     } else if ((!((cfg.get("ct-specs") ?? null) === null))) {
       return xavRunCtMode(cfg, t0);
     } else if ((!((cfg.get("air-file") ?? null) === null))) {

@@ -2204,7 +2204,8 @@ xa_air_m4b_tramp_par_sb_ir_c(Acc) ->
     ).
 
 %% Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
-%% Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
+%% Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
+%% before return so no hash state or message words survive.
 xa_air_m4b_tramp_shani_ir(Acc) ->
     xa_asm(
         xa_rt_crc32c_hw_onto(Acc),
@@ -2235,6 +2236,17 @@ xa_air_m4b_tramp_shani_ir(Acc) ->
         pshufd_xxi(5, 5, 27),
         movdqu_mx(7, 0, 4),
         movdqu_mx(7, 16, 5),
+        pxor_xx(0, 0),
+        pxor_xx(1, 1),
+        pxor_xx(2, 2),
+        pxor_xx(3, 3),
+        pxor_xx(4, 4),
+        pxor_xx(5, 5),
+        pxor_xx(6, 6),
+        pxor_xx(7, 7),
+        pxor_xx(8, 8),
+        pxor_xx(9, 9),
+        pxor_xx(10, 10),
         label(".Lm4b_shani_ret"),
         ret()
     ).
