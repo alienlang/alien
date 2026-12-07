@@ -544,6 +544,28 @@
                 (xav-amir-user-ns-p lbl "xfn_")
                 (not (xav-amir-user-ns-p lbl "xfn_lam_"))))))
 
+;; True when another Tier A unit may branch to, call, or take the entry address of undefined code label `lbl`:
+;; an externally callable Alien entry (xav-env-ext-entry-p), never a C-ABI `alien_*` wrapper, `rt_*`, or a
+;; runtime-reserved namespace. Exact caller-side dual of xav-env-ext-entry-p.
+(def xav-env-ext-call-p (lbl) -> bool
+  (and (stringp lbl)
+       (not (xav-str-starts-with-p lbl "rt_"))
+       (not (xav-str-starts-with-p lbl "alien_"))
+       (not (xav-amir-rt-reserved-lbl-p lbl))
+       (xav-env-ext-entry-p lbl)))
+
+;; True when `lbl` may be defined as a function entry in an AArch64 MIR dump: user code namespaces (`xfn_*` / `xfn:*`,
+;; bare or behind an XAO object prefix), or (only for Tier B `a64-alien-s` Layer-0 leaf modules, `s-mode-p`) non-data,
+;; non-local identifiers; never `rt_*`, runtime-reserved namespaces, or C/M4b trampolines (`main`, `alien_*`).
+(def xav-a64-fn-lbl-ok-p (lbl (s-mode-p bool)) -> bool
+  (and (stringp lbl) (fx> (len lbl) 0)
+       (not (xav-str-starts-with-p lbl "rt_"))
+       (not (xav-amir-rt-reserved-lbl-p lbl))
+       (not (xav-amir-rt-tramp-code-lbl-p lbl))
+       (if s-mode-p
+         (and (not (xav-a64-data-lbl-p lbl)) (not (xav-a64-local-lbl-p lbl)))
+         (or (xav-amir-user-ns-p lbl "xfn_") (xav-amir-user-ns-p lbl "xfn:")))))
+
 ;;; ---- Closure-environment grounding (both architectures): which environment readers have a verified producer ----
 ;;; A function that reads its closure environment (r10 / x9) on entry trusts its entry environment to be a guarded
 ;;; closure. That trust is earned only through a verified chain: a function that does NOT read it (a "producer")
@@ -672,17 +694,18 @@
 (def- xav-sclo-first-in (ls m)
   (cond ((null ls) nil) ((has m (car ls)) (car ls)) (t (xav-sclo-first-in (cdr ls) m))))
 
-;; True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
-;; private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
-;; records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+;; True when static closure record `lbl` must hold a function of the dump itself: any lambda record (`<pfx>xclo_lam_*`,
+;; since the entire lambda namespace is private to its unit and never externally callable) or an unprefixed `xclo_*`
+;; record. Exact complement of xav-env-ext-entry-p on user static closure records: only non-lambda `<pfx>xclo_*` or
+;; exported `xclo:` records may name code outside the dump in Tier A.
 (def- xav-sclo-same-unit-p ((lbl str)) -> bool
   (let ((p (xav-amir-objpfx-len lbl)))
-    (and (string-eq-at lbl p "xclo_") (or (fx= p 0) (fx>= (xav-sclo-lam-idx lbl (fx+ p 5) (len lbl)) 0)))))
+    (and (string-eq-at lbl p "xclo_") (or (fx= p 0) (string-eq-at lbl p "xclo_lam_")))))
 
 ;; Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
 ;; closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
 ;; is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
-;; is that unit's to check (its functions never read the environment unless a verified caller passes one).
+;; names an externally callable entry (xav-env-ext-entry-p), which that unit forbids from reading the environment.
 (def xav-sclo-err (lbl fns (readers xai-str-set) (env str) (strict-p bool)) -> (? str)
   (let* ((cs (xav-sclo-code-lbls lbl))
          (rd (xav-sclo-first-in cs readers)))

@@ -1733,6 +1733,10 @@
           (cond
             ((or (not vok) (null root-v)) (values vok vmsg vn))
             ((stringp root-v) (values nil (cat fn-name root-v) vn))
+            ((xav-env-ext-entry-p fn-name)
+             (values nil (cat fn-name ": externally callable entry reads r10 as its closure environment on entry;"
+                              " another unit can enter it without a verified environment")
+                     vn))
             (t
              (values nil (cat fn-name ": root entrypoint reads r10 as its closure environment on entry, but no verified"
                               " caller in this dump passes it one (no function that does not read r10 itself reaches it"
