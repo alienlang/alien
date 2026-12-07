@@ -2279,15 +2279,14 @@
 ;;;   (4) pure CSE of `l.ptr.add` (across non-call ops including stores) and `l.add (var x) (imm-i k)` (across
 ;;;       non-call ops, plus `nogc` calls in `no-tc` functions).
 
-;; Increments predecessor counts in `pm` for every `blk-ref` or `sw-arm` operand in `args`.
+;; Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
 (def xa-air-opt-l-dp-count-ops (args blkidx pm)
   (if (not (pairp args))
     pm
     (let* ((o (car args))
            (tag (xa-air-v-op-tag o))
-           (tname (cond ((eq tag 'blk-ref) (xa-air-v-op-arg1 o))
-                        ((eq tag 'sw-arm) (xa-air-v-op-arg2 o))
-                        (t nil)))
+           (bref (if (eq tag 'sw-arm) (xa-air-v-op-arg2 o) o))
+           (tname (if (and (pairp bref) (eq (xa-air-v-op-tag bref) 'blk-ref)) (xa-air-v-op-arg1 bref) nil))
            (tid (if (null tname) nil (get blkidx tname))))
       (xa-air-opt-l-dp-count-ops (cdr args) blkidx
         (if (null tid) pm (let ((c (get pm tid))) (put pm tid (fx+ (if (null c) 0 c) 1))))))))
