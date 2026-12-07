@@ -1253,6 +1253,7 @@ xa_acr_lib_stop_routines() ->
                                     [store, i64, ['i64->ptr', ['+', tc, 127600]], 0, 0],
                                     [store, i64, ['i64->ptr', ['+', tc, 127600]], 8, 0],
                                     ['call-void', "rt_acr_lib_drain_old_mags", tc],
+                                    ['call-void', "rt_acr_lib_zero_words", ['+', tc, 127616], 22],
                                     ['call-void', "rt_lib_tc_free", tc],
                                     ['if', ['!=', etc, 0], ['call-void', "rt_pal_munmap_raw", etc, 131072]]
                                 ]
@@ -1512,7 +1513,7 @@ xa_acr_lib_free_routines() ->
                         ['call-void', "rt_pal_munmap_raw", warr, ['and', ['+', ['*', nw, 192], 4095], -4096]]
                     ]
                 ],
-                ['if', ['!=', tbl, 0], ['call-void', "rt_pal_munmap_raw", tbl, 540672]],
+                ['if', ['!=', tbl, 0], ['call-void', "rt_pal_munmap_raw", tbl, 2113536]],
                 [
                     while,
                     ['!=', cold, 0],
@@ -1583,6 +1584,7 @@ xa_acr_lib_gate_routines() ->
             [attrs, noguard, 'no-tc'],
             ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_cblk_free"], 32],
             ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_cblk_batches"], 32],
+            ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_dimg_hints"], 64],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_n"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_map_tab"]], 0, 0],
@@ -1611,6 +1613,9 @@ xa_acr_lib_gate_routines() ->
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_attached"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_ptr"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_stpl_ptr"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_stpl_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_stpl_bytes"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_msg_cap"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0, 0],
