@@ -131,6 +131,15 @@
     (check (and (equal (s/spectral-labels x) (i32-vec-make 5 0))
                 (not (fx= (i32-vec-ref (s/spectral-labels y) 0) (i32-vec-ref (s/spectral-labels y) 3)))) "initial k-means assignment")))
 
+;; M1: Louvain must stay within the 33,554,432 vector cap on graphs with n > 16,777,216 vertices.
+(def main-m3-large-louvain () -> bool
+  (let* ((lim (ok (g/graph-analytics-limits 20000000 8388608 16777216)))
+         (gr (ok (g/graph-build 16777217 (i32-vec-from-list '(0)) (i32-vec-from-list '(1)) (f64-vec-make 0 0.0) t lim)))
+         (cm (ok (g/graph-louvain gr 1 1 nil))))
+    (check (= (g/community-count cm) 16777216) "large-graph Louvain split workspace")))
+
 ;; The package gate checks every review regression together.
 (def main () -> str
-  (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2)) "GRAPH_REVIEW_OK" (error "graph review failed")))
+  (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain))
+    "GRAPH_REVIEW_OK"
+    (error "graph review failed")))
