@@ -2634,6 +2634,10 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
 // local
 fn xrt_fmt_check_bench_files() -> Val {
     vec![
+        "bench/sat/run.aln",
+        "bench/sat/sat_alien.aln",
+        "bench/sat/dlx_alien.aln",
+        "bench/sat/maxsat_alien.aln",
         "bench/pcloud/alien_arm.aln",
         "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
@@ -3326,7 +3330,6 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-webauth-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["webauth"]), env_s, wd, None),
         xrt_cmd_job("exp-wasm-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["wasm"]), env_s, wd, None),
         xrt_cmd_job("exp-archive-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["archive"]), env_s, wd, None),
-        xrt_cmd_job("exp-sat-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sat"]), env_s, wd, None),
         xrt_cmd_job("exp-sql-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sql"]), env_s, wd, None),
         xrt_cmd_job("exp-toml-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["toml"]), env_s, wd, None),
         xrt_cmd_job("exp-graph-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["graph"]), env_s, wd, None),
@@ -3370,6 +3373,7 @@ fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
         xrt_cmd_job("exp-interp-rbf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["interp_rbf"]), env_s, wd, None),
         xrt_cmd_job("exp-tsa-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["tsa"]), env_s, wd, None),
+        xrt_cmd_job("exp-sat-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sat"]), env_s, wd, None),
         xrt_cmd_job("exp-ssm-kalman-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ssm"]), env_s, wd, None),
         xrt_cmd_job("exp-ecc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ecc"]), env_s, wd, None),
         xrt_cmd_job("exp-geodesy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geodesy"]), env_s, wd, None),

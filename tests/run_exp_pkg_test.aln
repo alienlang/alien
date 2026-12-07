@@ -1373,6 +1373,29 @@
             "ALL_TESTS_PASSED" t1)
           t1)))))
 
+;; Requires the full hostile campaign within both a wall deadline and a bounded live heap/RSS.
+(def- sat-bounded-edges ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "exp_sat_edge")) (tm (sh/find-gnu-time))
+         (built (run-marker-check repo-dir "exp_sat combinatorial edge build"
+                  (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file"
+                        "tests/exp_sat_cdcl_dlx_edge_test.aln" "--bin" bin) nil nil tally))
+         (cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 67108864 536870912 (if tm 98304 0) 30)) (marker "51200 ALL_TESTS_PASSED"))
+    (if tm nil (print "[SKIP] exp_sat edge RSS: GNU time not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "exp_sat 51,200 invalid requests -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_sat 51,200 invalid requests GC64K" "main" marker bounds))
+      built)))
+
+;; Checks strict package builds, exact native/AArch64 transcripts and wide-input fuzzing.
+(def- run-sat-combinatorial ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "sat_cdcl" "sat_maxsat" "sat_dlx"))
+    (transcript-parity repo-dir alien tmp-dir "exp_sat_combinatorial" "tests/exp_sat_cdcl_dlx_test.aln")
+    (sat-bounded-edges repo-dir alien tmp-dir)))
+
 ;; Checks exp.sat and its certificate suite in every strict zero-capability mode.
 (def run-sat (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
@@ -1382,7 +1405,8 @@
       nil nil)
     (run-modes repo-dir alien "exp_sat --strict-types --caps none" "tests/exp_sat_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-sat-a64 repo-dir alien tmp-dir)))
+    (run-sat-a64 repo-dir alien tmp-dir)
+    (run-sat-combinatorial repo-dir alien tmp-dir)))
 
 ;; Builds tests/exp_sql_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
 ;; qemu-aarch64 is missing (a skip is never counted as a pass).
