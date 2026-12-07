@@ -2084,7 +2084,7 @@ export function xaBeX64TrapLabel(kind: unknown): unknown {
   }
 }
 
-/** Lower all AIR block terminators (jump, br, switch, ret, tailcall/*, h.catch-ret with arena unwind, trap, unreachable). */
+/** Lower all AIR block terminators (jump, br, switch, ret, tailcall/ *, h.catch-ret with arena unwind, trap, unreachable). */
 export function xaBeX64LowerTerm(bid: unknown, term: unknown, nextBid: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
   if ((term === null)) {
     return st;

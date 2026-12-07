@@ -58,10 +58,10 @@ xar_t12_sym_tick_join(Names, Acc) ->
         false -> xar_t12_sym_tick_join(al_cdr(Names), al_cons(("'" ++ al_car(Names)), Acc))
     end.
 
-%% `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20.
+%% `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
 % -spec xar_t12_sym_cmt(any()) -> string().
 xar_t12_sym_cmt(Names) ->
-    (" /* " ++ xar_t12_sym_tick_join(Names, nil) ++ " */").
+    (" /* " ++ xar_sanitize_comment(xar_t12_sym_tick_join(Names, nil), true) ++ " */").
 
 %% Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
 %% TypeScript/JavaScript literal unions both need.
@@ -165,10 +165,10 @@ xar_t12_prim_vec_len_sym(Args, Stbl, Tpset) ->
         false -> ""
     end.
 
-%% `/* len=N */` provenance comment for a symbolic length, the counterpart of `xar-len-cmt`.
+%% `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
 % -spec xar_t12_len_cmt_s(string()) -> string().
 xar_t12_len_cmt_s(S) ->
-    (" /* len=" ++ S ++ " */").
+    (" /* len=" ++ xar_sanitize_comment(S, true) ++ " */").
 
 %% Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 % -spec xar_t12_len_ident(string(), any()) -> string().

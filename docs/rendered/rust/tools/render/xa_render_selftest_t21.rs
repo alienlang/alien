@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 12 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 13 fns, 0 structs | 6 effectful]
 // effects: sys-exec=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -271,6 +271,98 @@ fn xar_t21b_chk_cpp_nested(td: Val) -> bool {
     (if al_truthy(&(shape_ok)) { xar_t21b_run_cpp(td, cpp, "10") } else { None })
 }
 
+/// Verify singleton symbol types and JSDoc docblocks containing `*/`, `/*`, `opt/*/bin`, `/*/*/`, and `/**/*/`
+/// are sanitized across Rust, Go, C++20, JS, and TS and pass live toolchains (`rustc`, `gofmt`, `g++`, `node`).
+// local
+// !caps: (!io !fs !exec)
+fn xar_t21b_chk_sym_cmt(td: Val) -> bool {
+    let src = concat(";; path opt/*/bin and a/*/ globalThis.pwned = 1; //\n", "(def sym-cmt ((a '|a*/b|) (b '|c/*d|) (c '|opt/*/bin|) (d '|/*/*/|) (e '|/**/*/|) (f '|/*/|) (g '|*/*|)) -> '|opt/*/bin| c)\n", "(def run-bor () -> i64 (if (equal (sym-cmt '|a*/b| '|c/*d| '|opt/*/bin| '|/*/*/| '|/**/*/| '|/*/| '|*/*|) '|opt/*/bin|) 10 0))\n");
+    let forms = tail(xar_parse_lisp(src));
+    let rs = xar_st_m_rs(src, forms, "rust", None);
+    let go_s = xar_st_m_rs(src, forms, "go", None);
+    let cpp = xar_st_m_rs(src, forms, "cpp", None);
+    let js = xar_st_m_rs(src, forms, "js", None);
+    let ts = xar_st_m_rs(src, forms, "ts", None);
+    let txt_ok = if al_truthy(&(xar_has_all(
+            rs,
+            "Symbol /* 'a* /b */",
+            "Symbol /* 'c/ *d */",
+            "Symbol /* 'opt/ * /bin */",
+            "Symbol /* '/ * / * / */",
+            "Symbol /* '/ ** / * / */",
+            "Symbol /* '/ * / */",
+            "Symbol /* '* / * */"
+        ))) {
+        if al_truthy(&(xar_has_all(go_s, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */"))) {
+            if al_truthy(&(xar_has_all(cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */"))) {
+                if al_truthy(&(xar_has_all(js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //"))) {
+                    if al_truthy(&(xar_has_all(ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //"))) {
+                        (
+                            (!(al_truthy(&(xar_str_contains_p(rs, "'a*/b"))))) &&
+                            (
+                                (!(al_truthy(&(xar_str_contains_p(rs, "'c/*d"))))) &&
+                                (
+                                    (!(al_truthy(&(xar_str_contains_p(rs, "opt/ */bin"))))) &&
+                                    (
+                                        (!(al_truthy(&(xar_str_contains_p(js, "opt/ */bin"))))) &&
+                                        (
+                                            (!(al_truthy(&(xar_str_contains_p(js, "a/ */"))))) &&
+                                            (!(al_truthy(&(xar_str_contains_p(ts, "opt/ */bin")))))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let f_js = xar_path_join(td, "t21b_symcmt.js");
+    let _wj = write_file(f_js, js);
+    let js_ok = {
+        let (ok, _e) = xar_validate_js(f_js);
+        ok
+    };
+    let _uj = xar_safe_unlink(f_js);
+    let f_go = xar_path_join(td, "t21b_symcmt.go");
+    let _wg = write_file(f_go, go_s);
+    let gf_ok = {
+        let (ok, _e) = xar_validate_go(f_go);
+        ok
+    };
+    let _ug = xar_safe_unlink(f_go);
+    let cpp_ok = xar_t21b_run_cpp(td, cpp, "10");
+    let rs_pre = "type Symbol = &'static str;\nfn sym(s: &'static str) -> Symbol { s }\n";
+    let rs_ok = xar_t18_st_run_rust(
+        td,
+        "t21b_symcmt",
+        rs_pre,
+        rs,
+        "fn main() { println!(\"{}\", run_bor()); }\n",
+        "10"
+    );
+    if al_truthy(&(txt_ok)) {
+        if al_truthy(&(js_ok)) {
+            (if al_truthy(&(gf_ok)) { (if al_truthy(&(cpp_ok)) { rs_ok } else { None }) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 // local
 // !caps: (!io !fs !exec)
@@ -423,8 +515,13 @@ pub fn xar_st_t18c_borrows(td: Val) -> bool {
     let fl = tail(xar_parse_lisp(sl));
     let tc_ok = xar_t21b_check_toolchains(td, xar_st_m_rs(sl, fl, "py", None), xar_st_m_rs(sl, fl, "js", None), xar_st_m_rs(sl, fl, "ts", None), xar_st_m_rs(sl, fl, "rust", None), xar_st_m_rs(sl, fl, "cpp", None), xar_st_m_rs(sl, fl, "go", None), xar_st_m_rs(sl, fl, "erl", None), xar_st_m_rs(sl, fl, "swift", None), xar_st_m_rs(sl, fl, "kotlin", None));
     let nest_ok = xar_t21b_chk_cpp_nested(td);
+    let scmt_ok = xar_t21b_chk_sym_cmt(td);
     let ok = if al_truthy(&(p_ok)) {
-        (if al_truthy(&(s_ok)) { (if al_truthy(&(tc_ok)) { nest_ok } else { None }) } else { None })
+        if al_truthy(&(s_ok)) {
+            (if al_truthy(&(tc_ok)) { (if al_truthy(&(nest_ok)) { scmt_ok } else { None }) } else { None })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -432,9 +529,9 @@ pub fn xar_st_t18c_borrows(td: Val) -> bool {
         "t21b-borrow-views (9 views + compact + live toolchains)",
         ok,
         if al_truthy(&(ok)) {
-            "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK"
+            "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt sanitize, and live toolchains OK"
         } else {
-            concat("primary=", p_ok.to_string(), " secondary=", s_ok.to_string(), " toolchains=", tc_ok.to_string(), " cpp-nested=", nest_ok.to_string())
+            concat("primary=", p_ok.to_string(), " secondary=", s_ok.to_string(), " toolchains=", tc_ok.to_string(), " cpp-nested=", nest_ok.to_string(), " sym-cmt=", scmt_ok.to_string())
         }
     )
 }

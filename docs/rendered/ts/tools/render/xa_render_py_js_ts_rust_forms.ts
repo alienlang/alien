@@ -1800,7 +1800,7 @@ export function xarJsdocContractTags(exprs: unknown, tag: unknown, env: unknown,
 }
 
 /**
- * Assemble a single-line JSDoc `/** ... * /` block combining `@param` (with a `...` rest marker on a
+ * Assemble a single-line JSDoc `/ ** ... * /` block combining `@param` (with a `...` rest marker on a
  * variadic tail), `@returns`, `@caps`, `@unique`, and contract tags.
  */
 export function xarJsJsdocTags(pnames: unknown, ptypes: unknown, hasRet: unknown, retTy: unknown, hasRest: unknown, extraTags: unknown, acc: unknown): unknown {

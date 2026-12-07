@@ -128,7 +128,7 @@ export function xarStT9bJsOk(js: unknown): unknown {
 
 /**
  * Assert the TypeScript view erases effect arguments and carries every vector length in a
- * `/* len=N * /` comment, parenthesizing a commented element before the array suffix.
+ * `/ * len=N * /` comment, parenthesizing a commented element before the array suffix.
  */
 export function xarStT9bTsOk(ts: unknown): unknown {
   return xarStMChk(
@@ -197,7 +197,7 @@ export function xarStT9bRsOk(rs: unknown, rsLive: unknown): unknown {
 
 /**
  * Assert the Go view erases effect arguments from instantiations and documents each slice length in
- * a `/* len=N * /` comment, keeping a nested length with its own `[]`.
+ * a `/ * len=N * /` comment, keeping a nested length with its own `[]`.
  */
 export function xarStT9bGoOk(goOut: unknown): unknown {
   return xarStMChk(
@@ -254,7 +254,7 @@ export function xarStT9bErlOk(erlOut: unknown): unknown {
 
 /**
  * Assert the C++20 view erases effect arguments from alias templates and documents each
- * `std::vector` length in a non-nesting `/* len=N * /` comment.
+ * `std::vector` length in a non-nesting `/ * len=N * /` comment.
  */
 export function xarStT9bCppOk(cppOut: unknown): unknown {
   return xarStMChk(
@@ -2853,7 +2853,7 @@ export function xarStT12JsOk(js: unknown): unknown {
 
 /**
  * Assert the TypeScript view: literal-union singleton types, refinement block comments on aliases
- * and fields, `/* len=N * /` on the packed vectors, and no erased length type parameter.
+ * and fields, `/ * len=N * /` on the packed vectors, and no erased length type parameter.
  */
 export function xarStT12TsOk(ts: unknown): unknown {
   return xarStMChk(
@@ -2874,7 +2874,7 @@ export function xarStT12TsOk(ts: unknown): unknown {
 /**
  * Assert the Rust view: `Symbol` plus the closed member list for singleton unions, refinement
  * comments on aliases, struct and ADT fields, the literal-length array path preserved beside the
- * symbolic `Vec<f64> /* len=N * /` one, and a diverging arm closing the exhaustive `case`.
+ * symbolic `Vec<f64> / * len=N * /` one, and a diverging arm closing the exhaustive `case`.
  */
 export function xarStT12RsOk(rs: unknown): unknown {
   return xarStMChk(
@@ -2895,7 +2895,7 @@ export function xarStT12RsOk(rs: unknown): unknown {
 
 /**
  * Assert the Go view: `AlSym` plus the member comment for singleton unions, refinement comments,
- * `/* len=N * /` on both the parameter and the return type, and `(pick T N)` keeping `T` as a Go
+ * `/ * len=N * /` on both the parameter and the return type, and `(pick T N)` keeping `T` as a Go
  * type parameter while the length variable is gone.
  */
 export function xarStT12GoOk(go: unknown): unknown {
@@ -2935,7 +2935,7 @@ export function xarStT12ErlOk(erl: unknown): unknown {
 
 /**
  * Assert the C++20 view: `AlSym` singleton unions, refinement comments on aliases, struct fields and
- * parameters, and `/* len=N * /` beside the literal-length vectors.
+ * parameters, and `/ * len=N * /` beside the literal-length vectors.
  */
 export function xarStT12CppOk(cpp: unknown): unknown {
   return xarStMChk(

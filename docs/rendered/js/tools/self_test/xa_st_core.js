@@ -3152,7 +3152,7 @@ function xatScanToolSubdirsLoop(toolsDir, entries, sibMap, fcnt) {
   }
 }
 
-/** Report any compiler `src/` definition name that collides with a `tools/*.aln` definition. */
+/** Report any compiler `src/` definition name that collides with a `tools/ *.aln` definition. */
 function xatFindCollisionsLoop(names, sibMap, acc) {
   if ((names === null)) {
     return reverse(acc);

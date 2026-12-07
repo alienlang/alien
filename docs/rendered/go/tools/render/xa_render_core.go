@@ -1120,7 +1120,7 @@ func xarCompactStrLoop(s any, i any, n any, seg any, acc any, lastWs any) any {
 }
 
 // Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
-// inside block comments so rendered comments stay syntactically safe across all targets.
+// and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 func xarSanitizeCommentLoop(s any, i any, n any, seg any, isBlock any, acc any) any {
 	if (i >= n) {
 		if ((acc == nil) && (seg == 0)) {
@@ -1139,9 +1139,14 @@ func xarSanitizeCommentLoop(s any, i any, n any, seg any, isBlock any, acc any) 
 		} else if alTruthy(xarCoreMLsPsP(s, i, n, cc)) {
 			acc2 := xarCoreMFlush(s, seg, i, acc)
 			return xarSanitizeCommentLoop(s, alWrap((i + 3)), n, alWrap((i + 3)), isBlock, alCons(" ", acc2))
-		} else if (alTruthy(isBlock) && (cc == 42) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 47)) {
-			acc2 := xarCoreMFlush(s, seg, i, acc)
-			return xarSanitizeCommentLoop(s, alWrap((i + 2)), n, alWrap((i + 2)), isBlock, alCons("* /", acc2))
+		} else if (alTruthy(isBlock) &&
+			(alWrap((i + 1)) < n) &&
+			alTruthy(func() any {
+				d := alAt(s, alWrap((i + 1)))
+				return (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
+			}())) {
+			acc2 := xarCoreMFlush(s, seg, alWrap((i + 1)), acc)
+			return xarSanitizeCommentLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), isBlock, alCons(" ", acc2))
 		} else if (cc >= 128) {
 			k := xarUtf8SeqLen(s, i, n)
 			if (k > 0) {

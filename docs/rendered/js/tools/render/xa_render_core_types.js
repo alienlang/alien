@@ -1000,7 +1000,7 @@ function xarPrimVecHeadP(nm) {
   );
 }
 
-/** `/* len=N * /` provenance comment appended to targets whose type system cannot carry the length itself. */
+/** `/ * len=N * /` provenance comment appended to targets whose type system cannot carry the length itself. */
 /** @param {bigint} n @returns {string} */
 function xarLenCmt(n) {
   return (" /* len=" + al_str(n) + " */");
@@ -1022,7 +1022,7 @@ function xarPrimVecElem(nm, lang) {
   }
 }
 
-/** Go element type of a primitive length-indexed vector, used to build `[]T /* len=N * /`. */
+/** Go element type of a primitive length-indexed vector, used to build `[]T / * len=N * /`. */
 /** @param {string} nm @returns {string} */
 function xarGoPrimVecElem(nm) {
   if (al_equal(nm, "f64-vec")) {
@@ -1038,7 +1038,7 @@ function xarGoPrimVecElem(nm) {
   }
 }
 
-/** C++20 element type of a primitive length-indexed vector, used to build `std::vector<T> /* len=N * /`. */
+/** C++20 element type of a primitive length-indexed vector, used to build `std::vector<T> / * len=N * /`. */
 /** @param {string} nm @returns {string} */
 function xarCppPrimVecElem(nm) {
   if (al_equal(nm, "f64-vec")) {
@@ -1688,7 +1688,7 @@ function xarDedupStrs(xs) {
 }
 
 /**
- * Remove `/* ... * /` spans from a rendered type string so a nested union comment never lands inside
+ * Remove `/ * ... * /` spans from a rendered type string so a nested union comment never lands inside
  * an enclosing union comment (block comments nest in neither Go nor C++).
  */
 function xarStripBlkCmts(s) {

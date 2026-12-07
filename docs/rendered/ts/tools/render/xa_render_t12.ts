@@ -122,9 +122,9 @@ function xarT12SymTickJoin(names: unknown, acc: unknown): unknown {
   }
 }
 
-/** `/* 'get | 'post * /` provenance comment appended by Rust, Go and C++20. */
+/** `/ * 'get | 'post * /` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout. */
 export function xarT12SymCmt(names: unknown): string {
-  return (" /* " + xarT12SymTickJoin(names, null) + " */");
+  return (" /* " + xarSanitizeComment(xarT12SymTickJoin(names, null), true) + " */");
 }
 
 /**
@@ -235,9 +235,9 @@ export function xarT12PrimVecLenSym(args: unknown, stbl: unknown, tpset: unknown
   }
 }
 
-/** `/* len=N * /` provenance comment for a symbolic length, the counterpart of `xar-len-cmt`. */
+/** `/ * len=N * /` provenance comment for a symbolic length, sanitized against block-comment breakout. */
 export function xarT12LenCmtS(s: string): string {
-  return (" /* len=" + s + " */");
+  return (" /* len=" + xarSanitizeComment(s, true) + " */");
 }
 
 /** Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact. */
