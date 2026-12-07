@@ -56,7 +56,7 @@
     (if (and (not (null tail)) (not (null (cdr tail)))) (car (cdr tail)) default)))
 
 ;; Resolves the alien-ml-rt daemon binary path.
-(def rt-bin-path ((args (list str))) -> str (!io !exec)
+(def rt-bin-path ((args (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((cli (arg-val args "--rt" ""))
          (env-v (sh/getenv "ALIEN_ML_RT")))
     (cond

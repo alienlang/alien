@@ -36,7 +36,8 @@
 
 (def ms (ns) (f64/ (f64 ns) 1000000.0))
 (def gib (b) (f64/ (f64 b) 1073741824.0))
-(def median (xs) (s/median-f64 xs))
+;; Median of a list of f64 (-1.0 for an empty list, since s/median-f64 returns (? f64)).
+(def median ((xs (list f64))) -> f64 (let ((m (s/median-f64 xs))) (if (null m) -1.0 m)))
 
 ;; Driver-level used bytes and allocator peak bytes.
 (def kv-int (toks pfx)
