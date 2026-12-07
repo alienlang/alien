@@ -1,0 +1,34 @@
+;;; examples/alien_browser/os_shell_browser_demo.aln -- Live AlienOS Tier-1 `app-browser` Execution Demo
+;;; Runs `examples/alien_browser/os_app_browser.aln` (`--caps none` Tier-1 user-space browser app) inside
+;;; the scoped AlienOS host adapter (`exp.os_host/os-host-run`) with explicit capability rights (35 = READ|STAT|GRANT),
+;;; verifying:
+;;;   1. Attenuated read-only DirCap opens and audits a local `.aml` page -> canonical `.amlb` v1 encoding.
+;;;   2. Tampering write via RO DirCap is trapped with `ERR_RIGHTS`.
+;;;   3. Parent traversal `../` is trapped with `ERR_PATH`.
+;;;   4. 20-domain AlienOS browser slot boot + crash/recover/respawn lifecycle stays healthy.
+;;; Build & run:
+;;;   build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin /tmp/ab_os && /tmp/ab_os --call main
+
+(import result :as res)
+(import exp.sh :as sh)
+(import exp.os_host :as h)
+(import exp.browser.os_browser :as ob)
+(import os_app_browser :as bapp)
+
+(def main () -> i64 (!io !exec !fs-ro !fs !try)
+  (let* ((dir "/tmp/alien_os_browser_vfs_v4")
+         (_ (sh/exec-cmd (list "mkdir" "-p" dir) ""))
+         (aml "(aml 1 (head (title \"AlienOS Shell Page\") (caps none) (theme (style r (bg #0e1116) (fg #e6edf3) (pad 12px)))) (view (page :style r (h1 \"Launched from AlienOS\") (p \"Zero ambient authority.\"))))")
+         (_ (write-file (cat dir "/page.aml") aml))
+         (r (h/os-host-run dir (bapp/os-app-browser) (list "page.aml") 35))
+         (exit-code (at r 0))
+         (msg (str (at r 1)))
+         (ok-os (match (ob/browser-os-boot 1 "os-shell-v4")
+                  ((res/Err _) nil)
+                  ((res/Ok bs)
+                   (match (ob/os-browser-recycle-slot bs "tab-0")
+                     ((res/Ok _) t)
+                     ((res/Err _) nil))))))
+    (if (and (= exit-code 0) ok-os)
+      (progn (print (cat "[PASS] os_shell_browser_demo: " msg "\n")) 0)
+      (progn (print (cat "[FAIL] os_shell_browser_demo: code=" (str exit-code) " msg=" msg "\n")) 1))))

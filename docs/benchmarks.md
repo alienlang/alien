@@ -24,8 +24,9 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
 7. [Token Efficiency, Code & Binary Footprint](#7-token-efficiency-code--binary-footprint)
    - [7.1 Agent Token Efficiency & Code Compactness](#71-agent-token-efficiency--code-compactness)
    - [7.2 Code & Compiled Binary Footprint](#72-code--compiled-binary-footprint)
-8. [Additional A/B Harnesses](#8-additional-ab-harnesses)
-9. [Reproducing & Auto-Updating](#9-reproducing--auto-updating)
+8. [AlienBrowser Benchmarks (AML vs Legacy & 5-Engine Scorecard)](#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard)
+9. [Additional A/B Harnesses](#9-additional-ab-harnesses)
+10. [Reproducing & Auto-Updating](#10-reproducing--auto-updating)
 
 ---
 
@@ -561,7 +562,28 @@ Total source size and compiled binary/bytecode footprint across all 7 languages.
 
 ---
 
-## 8. Additional A/B Harnesses
+## 8. AlienBrowser Benchmarks (AML vs Legacy & 5-Engine Scorecard)
+
+Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card / ~1,000-node interactive page, `1280x720` RGBA; full tables and baselines in [`bench/browser/README.md`](../bench/browser/README.md)):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-1-light.svg"><img src="assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-2-light.svg"><img src="assets/browser/browser-2-light.svg" alt="AlienBrowser: AML vs Legacy Pipeline" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-3-light.svg"><img src="assets/browser/browser-3-light.svg" alt="AlienBrowser: Tab Isolation Recycle" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-4-light.svg"><img src="assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactive Update" width="390"></picture>
+</p>
+
+| Workload (200-Card Interactive Page, `1280x720` RGBA) | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) |
+|---|---:|---:|---:|---:|---:|
+| **Full-Fidelity 720p Paint** *(rounded + 4-side borders + glyphs)* | **268 us** | 224 us | 276 us | 922 us | 1,212 us |
+| **Dirty-Tile Repaint (1/15 tile)** | **24 us** (full) | 11 us (flat) | 12 us (flat) | 26 us (flat) | 36 us (flat) |
+| **Tab Isolation Recycle** *(20-domain `DRAIN_SLOT` vs vm/proc)* | **34 us** (**#1**) | 301 us | 523 us | 114 us | 390 us |
+| **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs)* | **148 ns** (**#1** vs VMs) | 40 ns (unsafe) | 32 ns (native) | 247 ns | 190 ns |
+| **AML (`.amlb`) vs Legacy Cold First Frame** | **536 us** (`.amlb` parse 118 us) | Legacy HTML5+CSS4: 1,207 us (parse 932 us) | n/a | n/a | n/a |
+
+---
+
+## 9. Additional A/B Harnesses
 
 Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
 
@@ -591,7 +613,7 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 
 ---
 
-## 9. Reproducing & Auto-Updating
+## 10. Reproducing & Auto-Updating
 
 Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 130 managed outputs (12 combined SVGs, 114 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`).
 
