@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -286,10 +286,13 @@ pub fn xa_air_opt_bw_peel(vn: Val, cx: Val, d: i64) -> Val {
     }
 }
 
-/// Length root of block parameter `vn` (xa-air-opt-bw-lroot): the root all its incoming values share, else `vn`.
+/// Length root of block parameter `vn` (xa-air-opt-bw-lroot): the root all its incoming values share, else `vn`. A
+/// parameter of the entry block is its own root: the function's arguments reach it too, along no edge, and a self
+/// tail call can make the entry block a loop header whose only edges are back edges (functions with handler blocks,
+/// also entered along no edge, never reach this pass).
 pub fn xa_air_opt_bw_plroot(vn: Val, cx: Val, d: i64, stk: Val) -> Val {
     let b = xa_air_opt_loop_dblk(vn, cx);
-    let blk = (if numberp(b) { xa_air_opt_bw_blk(b, cx) } else { None });
+    let blk = (if (numberp(b) && (!(b == 0))) { xa_air_opt_bw_blk(b, cx) } else { None });
     let j = (if blk.is_none() { None } else { xa_air_opt_bw_pidx(xa_air_blk_params(blk), vn, 0) });
     let args = if j.is_none() {
         None
@@ -2315,6 +2318,13 @@ pub fn xa_air_opt_bw_st_fhd(name: Val, ps: Val) -> Val {
     concat("  (func ", name, " (", ps, ") -> (f64)\n    (attrs (effects read trap noreturn) loop-opt)\n    (block entry (", ps, ")\n")
 }
 
+/// Fixture `bw_ent` (Opus R113): the entry block is the header of a self-tail loop whose back edge passes `v` for `u`,
+/// so `u` holds the caller's vector on the first trip. Lanes b and b+1 of `v` and lane b+2 of `u` must not form one
+/// window, whose guard would test b+2 against `v`'s count and drop `u`'s own check.
+pub fn xa_air_opt_bw_st_src3() -> Val {
+    concat("  (func bw_ent ((v val ((kind f64-vec))) (u val ((kind f64-vec))) (b val (fix))) -> (f64)\n", "    (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind f64-vec))) (u val ((kind f64-vec))) (b val (fix)))\n", "      (= (w i64) (l.val.bits b))\n      (= (n i64) (l.load (type i64) v (i 3)))\n      (= (l i64) (l.shl n (i 3)))\n", xa_air_opt_bw_st_rd("entry", "w", "c0", "ld0", "p0", "x0", "      (= (w1 i64) (l.add w (i 8)))\n"), xa_air_opt_bw_st_rd("ld0", "w1", "c1", "ld1", "p1", "x1", "      (= (w2 i64) (l.add w (i 16)))\n"), "      (= (m i64) (l.load (type i64) u (i 3)))\n      (= (k i64) (l.shl m (i 3)))\n", "      (= (c2 b1) (l.ult w2 k))\n      (br c2 (ld2 w2) urb))\n", "    (block urb () (attrs cold)\n      (= (urbr i64) (l.sar w2 (i 3)))\n      (= (urbs i64) (l.add urbr m))\n", "      (= (urbk b1) (l.ult urbs m))\n      (= (urbo i64) (l.shl urbs (i 3)))\n      (br urbk (ld2 urbo) oob))\n", "    (block ld2 ((p2 i64))\n      (= (x2 f64) (l.loadx (type f64) u p2 (i 1) (i 11)))\n", "      (= (t0 f64) (l.fadd x1 x2))\n      (= (t1 f64) (l.fadd x0 t0))\n      (= (c3 b1) (l.lt w (i 0)))\n", "      (br c3 back done))\n    (block back ()\n      (jump entry v v b))\n    (block done ()\n      (ret t1))\n", "    (block oob () (attrs cold)\n      (trap (sym bounds))))\n")
+}
+
 /// Blocks reading lane words `w0`, `w`+8 and `w`+16 of `v` from the entry block on and returning their sum.
 pub fn xa_air_opt_bw_st_lanes(w0: Val, w: Val) -> Val {
     concat(xa_air_opt_bw_st_rd("entry", w0, "c0", "ld0", "p0", "x0", concat("      (= (w1 i64) (l.add ", w, " (i 8)))\n")), xa_air_opt_bw_st_rd("ld0", "w1", "c1", "ld1", "p1", "x1", concat("      (= (w2 i64) (l.add ", w, " (i 16)))\n")), xa_air_opt_bw_st_rd("ld1", "w2", "c2", "ld2", "p2", "x2", "      (= (t0 f64) (l.fadd x1 x2))\n      (= (t1 f64) (l.fadd x0 t0))\n      (ret t1))\n"))
@@ -2395,9 +2405,10 @@ pub fn xa_air_opt_bw_st_fns(fns: Val, acc: Val) -> Val {
 /// Window self-test (part of xa-air-opt-lv-selftest): the fixtures verify before and after the pass, three reads keep
 /// two hot checks (the head's and one guard), two reads stay as they were, a descending window adds a sign test, a
 /// window whose slow arm joins later still verifies, the soundness fixtures (xa-air-opt-bw-st-src2) keep all three
-/// checks but `bw_ft0`, and the unit checks hold (xa-air-opt-bw-st-units). Returns the failing check names.
+/// checks but `bw_ft0`, `bw_ent` keeps all three (xa-air-opt-bw-st-src3), and the unit checks hold
+/// (xa-air-opt-bw-st-units). Returns the failing check names.
 pub fn xa_air_opt_bw_selftest() -> Val {
-    let pr = xa_air_parse_str(concat("(air-module bw_st (attrs privileged)\n", xa_air_opt_bw_st_src(), xa_air_opt_bw_st_src2(), ")\n"));
+    let pr = xa_air_parse_str(concat("(air-module bw_st (attrs privileged)\n", xa_air_opt_bw_st_src(), xa_air_opt_bw_st_src2(), xa_air_opt_bw_st_src3(), ")\n"));
     if al_truthy(&(xa_air_err_p(pr))) {
         vec![concat("bw-parse: ", tail(pr).to_string())]
     } else {
@@ -2422,6 +2433,10 @@ pub fn xa_air_opt_bw_selftest() -> Val {
                 xa_air_opt_licm_st_check(
                     (xa_air_opt_bw_st_hot(m, "bw_pb", "l.ult") == 3),
                     "bw-pb-pointer-bits-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_opt_bw_st_hot(m, "bw_ent", "l.ult") == 3),
+                    "bw-ent-entry-param-own-root"
                 )
             ],
             xa_air_opt_licm_st_fails(xa_air_opt_bw_st_units(), None)
