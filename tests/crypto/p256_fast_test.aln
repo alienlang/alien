@@ -282,6 +282,19 @@
     (check-collision (rand-scalar 77))
     (test-q-collision)))
 
+;; Check a chosen u2 with Q = 7G, empty digest (u1 = 0), and s = r/u2 mod N.
+(def- check-q-digit ((u2 i64) (pub str) (tl Tally)) -> Tally
+  (let* ((n (order))
+         (r (mod (uint (car (p/p256-base-mul-ladder (be32 (* u2 7))))) n))
+         (s (mod (* r (modpow u2 (- n 2) n 1)) n)))
+    (record (vfy pub "" r s) (cat "Q table: u2 = " (str u2)) tl)))
+
+;; Exercise every Q-table entry with both signs: width-5 wNAF of 32-odd starts with -odd.
+(def- test-q-table ((odd i64) (pub str) (tl Tally)) -> Tally
+  (if (fx> odd 15)
+    tl
+    (test-q-table (fx+ odd 2) pub (check-q-digit (fx- 32 odd) pub (check-q-digit odd pub tl)))))
+
 ;; Short digests are interpreted as their big-endian value (left-padded to 32 bytes).
 (def- test-short-digest ((tl Tally)) -> Tally
   (let* ((d (be32 (rand-scalar 7)))
@@ -397,6 +410,7 @@
                (test-key-edges)
                (test-verify-edges)
                (test-verify-collisions)
+               (test-q-table 1 (ok-or (p/p256-public-key (be32 7)) ""))
                (test-short-digest)
                (test-limb-api 0)
                (test-inv 0 64)
