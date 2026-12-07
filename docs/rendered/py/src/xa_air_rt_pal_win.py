@@ -2365,6 +2365,40 @@ def xa_air_rt_pal_win_socket_options():
         ],
         [
             sym("routine"),
+            "rt_pal_getpeername",
+            [[sym("fd"), sym("i64")], [sym("addr"), sym("i64")], [sym("addrlen_ptr"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("s"), sym("i64"), [sym("call"), "rt_win_sock_of", sym("fd")]]],
+                [sym("if"), [sym("=="), sym("s"), -1], [sym("ret"), -88]],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("rc"),
+                            sym("i64"),
+                            [
+                                sym("sext"),
+                                sym("i64"),
+                                [
+                                    sym("trunc"),
+                                    sym("i32"),
+                                    [sym("call-ext-raw"), "getpeername", 0, sym("s"), sym("addr"), sym("addrlen_ptr")]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [sym("if"), [sym("<"), sym("rc"), 0], [sym("ret"), [sym("call"), "rt_win_wsa_neg_errno"]]],
+                    [sym("call-void"), "rt_win_sa_out", sym("addr")],
+                    [sym("ret"), 0]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_pal_shutdown",
             [[sym("fd"), sym("i64")], [sym("how"), sym("i64")]],
             sym("->"),

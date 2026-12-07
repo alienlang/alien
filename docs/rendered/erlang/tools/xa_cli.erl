@@ -868,11 +868,9 @@ xac_acr_conflict_err(Opts) ->
                         ((not al_null(maps:get("manifest", Opts, nil))) orelse
                             (not al_null(maps:get("minos", Opts, nil))) orelse
                             (not al_null(maps:get("sdk-version", Opts, nil))))) of
-                        true -> al_cons("compile", ("--acr on " ++ maps:get("target", Opts, nil) ++ " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" ++ " -O2"));
-                        false -> case (al_truthy(xac_acr_obj_target_p(Opts)) andalso
-                            (al_truthy(maps:get("strict-types", Opts, nil)) orelse
-                                al_truthy(maps:get("no-typecheck", Opts, nil)))) of
-                            true -> al_cons("compile", ("--acr on " ++ maps:get("target", Opts, nil) ++ " does not support --strict-types or --no-typecheck"));
+                        true -> al_cons("compile", ("--acr on " ++ maps:get("target", Opts, nil) ++ " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," ++ " --strict-types and -O2"));
+                        false -> case (al_truthy(xac_acr_obj_target_p(Opts)) andalso al_truthy(maps:get("no-typecheck", Opts, nil))) of
+                            true -> al_cons("compile", ("--acr on " ++ maps:get("target", Opts, nil) ++ " does not support --no-typecheck"));
                             false -> case (al_truthy(xac_acr_obj_target_p(Opts)) andalso
                                 (al_truthy(maps:get("check-contracts", Opts, nil)) orelse
                                     al_truthy(maps:get("debug-info", Opts, nil)) orelse

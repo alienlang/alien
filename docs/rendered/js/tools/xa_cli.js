@@ -953,14 +953,10 @@ function xacAcrConflictErr(opts) {
       (!((opts.get("sdk-version") ?? null) === null))))) {
     return cons(
       "compile",
-      ("--acr on " + (opts.get("target") ?? null) + " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" + " -O2")
+      ("--acr on " + (opts.get("target") ?? null) + " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size," + " --strict-types and -O2")
     );
-  } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
-    (al_truthy((opts.get("strict-types") ?? null)) || al_truthy((opts.get("no-typecheck") ?? null))))) {
-    return cons(
-      "compile",
-      ("--acr on " + (opts.get("target") ?? null) + " does not support --strict-types or --no-typecheck")
-    );
+  } else if ((al_truthy(xacAcrObjTargetP(opts)) && al_truthy((opts.get("no-typecheck") ?? null)))) {
+    return cons("compile", ("--acr on " + (opts.get("target") ?? null) + " does not support --no-typecheck"));
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
     (al_truthy((opts.get("check-contracts") ?? null)) ||
       al_truthy((opts.get("debug-info") ?? null)) ||

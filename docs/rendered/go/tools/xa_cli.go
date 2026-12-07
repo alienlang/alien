@@ -983,10 +983,9 @@ func xacAcrConflictErr(opts XacOpts) any {
 		((!(alGet(opts, "manifest") == nil)) ||
 			(!(alGet(opts, "minos") == nil)) ||
 			(!(alGet(opts, "sdk-version") == nil)))) {
-		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and", " -O2"))
-	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
-		(alTruthy(alGet(opts, "strict-types")) || alTruthy(alGet(opts, "no-typecheck")))) {
-		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " does not support --strict-types or --no-typecheck"))
+		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types and -O2"))
+	} else if (alTruthy(xacAcrObjTargetP(opts)) && alTruthy(alGet(opts, "no-typecheck"))) {
+		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " does not support --no-typecheck"))
 	} else if (alTruthy(xacAcrObjTargetP(opts)) &&
 		(alTruthy(alGet(opts, "check-contracts")) ||
 			alTruthy(alGet(opts, "debug-info")) ||

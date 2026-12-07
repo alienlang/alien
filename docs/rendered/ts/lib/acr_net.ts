@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 119 fns, 0 structs | 68 effectful]
+// [Alien pure view (ts) | 125 fns, 0 structs | 74 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -56,7 +56,7 @@ function al_div(a: any, b: any): any { // integers (BigInt): floored division (r
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 export namespace acr_net {
-  // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-udp-set-gro, acr-udp-send-gso, acr-udp-recv-gro, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
+  // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp-peer-addr, acr-signal-arm, acr-signal-wait, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-udp-set-gro, acr-udp-send-gso, acr-udp-recv-gro, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
 
   /** Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls. */
   export type FdPort = [bigint, bigint];
@@ -171,6 +171,30 @@ export namespace acr_net {
     return acrNetHookIf(null, al_bool((fd >= 0n)));
   }
 
+  /** Late-bound address lookup. Keep the effectful call site available to ACR; stock fails closed. */
+  // local
+  /** @caps !io */
+  function __acr_rt_tcp_peer_addr(_fd: bigint): string | null {
+    const _clock = sysTimeNs();
+    return null;
+  }
+
+  /** Late-bound opt-in signal handling. Stock never changes process signal dispositions. */
+  // local
+  /** @caps !io */
+  function __acr_rt_signal_arm(): boolean {
+    const _clock = sysTimeNs();
+    return null;
+  }
+
+  /** Late-bound cooperative wait. Stock has no ACR timer and returns nil without waiting. */
+  // local
+  /** @caps !io */
+  function __acr_rt_signal_wait(_timeoutMs: bigint): bigint | null {
+    const _clock = sysTimeNs();
+    return null;
+  }
+
   /** Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch. */
   // local
   /** @caps !io */
@@ -189,6 +213,27 @@ export namespace acr_net {
   /** @caps !io */
   export function acrMonotonicNs(): bigint {
     return __acr_rt_monotonic_ns(0n);
+  }
+
+  /** Return the remote IP and port of a live ACR TCP handle, or nil if no IP peer is available. */
+  /** @caps !io */
+  export function acrTcpPeerAddr(fd: bigint): string | null {
+    return __acr_rt_tcp_peer_addr(fd);
+  }
+
+  /** Opt in process-wide to collecting SIGINT and SIGTERM until process exit. Call before advertising readiness. */
+  /** @caps !io */
+  export function acrSignalArm(): boolean {
+    return __acr_rt_signal_arm();
+  }
+
+  /**
+   * Consume a pending SIGINT (2) or SIGTERM (15), waiting cooperatively if needed.
+   * Negative waits indefinitely, zero polls, and expiration or error returns nil.
+   */
+  /** @caps !io */
+  export function acrSignalWait(timeoutMs: bigint): bigint | null {
+    return __acr_rt_signal_wait(timeoutMs);
   }
 
   /** Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen. */

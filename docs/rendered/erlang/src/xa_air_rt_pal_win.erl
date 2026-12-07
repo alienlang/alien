@@ -1515,6 +1515,26 @@ xa_air_rt_pal_win_socket_options() ->
         ],
         [
             routine,
+            "rt_pal_getpeername",
+            [[fd, i64], [addr, i64], [addrlen_ptr, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[s, i64, [call, "rt_win_sock_of", fd]]],
+                ['if', ['==', s, -1], [ret, -88]],
+                [
+                    'let',
+                    [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "getpeername", 0, s, addr, addrlen_ptr]]]]],
+                    ['if', ['<', rc, 0], [ret, [call, "rt_win_wsa_neg_errno"]]],
+                    ['call-void', "rt_win_sa_out", addr],
+                    [ret, 0]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_pal_shutdown",
             [[fd, i64], [how, i64]],
             '->',
