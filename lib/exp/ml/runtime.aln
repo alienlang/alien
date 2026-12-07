@@ -20,8 +20,9 @@
           rt-enable-fast-ipc! rt-fast-raw-rpc! rt-rpc-pair-i64
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
           rt-reset-peak rt-sync rt-set-tf32 rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
-          rt-dist-init rt-dist-allreduce rt-dist-allgather rt-dist-reducescatter
-          rt-dist-broadcast rt-dist-all-to-all rt-dist-all-to-all-v rt-dist-all-to-all-v-quant
+          rt-dist-init rt-dist-allreduce rt-dist-allreduce-into rt-dist-allgather rt-dist-allgather-into
+          rt-dist-reducescatter rt-dist-broadcast rt-dist-broadcast-into
+          rt-dist-all-to-all rt-dist-all-to-all-v rt-dist-all-to-all-v-quant
           rt-dist-barrier rt-dist-destroy
           with-ml-epoch
           rt-upload-f16 rt-download-f16
@@ -1604,6 +1605,17 @@
                 (cat "DIST_ALLREDUCE " (str pg-id) " " (str seq-num) " " op " " (str in-h))
                 "rt-dist-allreduce"))
 
+  ;; All-reduce of in-h into pre-allocated out-h (same dtype/numel; in-place allowed).
+  (def rt-dist-allreduce-into ((sess RtSession)
+                               (pg-id i64)
+                               (seq-num i64)
+                               (op str)
+                               (in-h i64)
+                               (out-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALLREDUCE " (str pg-id) " " (str seq-num) " " op " " (str in-h) " " (str out-h))
+                "rt-dist-allreduce-into"))
+
   ;; Runs an all-gather collective concatenating per-rank buffers in rank order 0..W-1.
   (def rt-dist-allgather ((sess RtSession)
                           (pg-id i64)
@@ -1612,6 +1624,16 @@
     (rt-rpc-i64 sess
                 (cat "DIST_ALLGATHER " (str pg-id) " " (str seq-num) " " (str in-h))
                 "rt-dist-allgather"))
+
+  ;; All-gather of in-h into pre-allocated out-h (world_size x in numel, same dtype).
+  (def rt-dist-allgather-into ((sess RtSession)
+                               (pg-id i64)
+                               (seq-num i64)
+                               (in-h i64)
+                               (out-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALLGATHER " (str pg-id) " " (str seq-num) " " (str in-h) " " (str out-h))
+                "rt-dist-allgather-into"))
 
   ;; Runs a reduce-scatter collective (op: "sum" or "mean") returning rank's chunk.
   (def rt-dist-reducescatter ((sess RtSession)
@@ -1633,6 +1655,18 @@
                 (cat "DIST_BROADCAST " (str pg-id) " " (str seq-num) " "
                      (str src-rank) " " (str in-h))
                 "rt-dist-broadcast"))
+
+  ;; Broadcasts src-rank's buffer into pre-allocated out-h.
+  (def rt-dist-broadcast-into ((sess RtSession)
+                               (pg-id i64)
+                               (seq-num i64)
+                               (src-rank i64)
+                               (in-h i64)
+                               (out-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_BROADCAST " (str pg-id) " " (str seq-num) " "
+                     (str src-rank) " " (str in-h) " " (str out-h))
+                "rt-dist-broadcast-into"))
 
   ;; Runs an equal-split AllToAll collective across all ranks in the process group.
   (def rt-dist-all-to-all ((sess RtSession)
