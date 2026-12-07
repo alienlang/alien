@@ -2730,6 +2730,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/geodesy/alien_arm.aln",
+        "bench/geodesy/run.aln",
         "bench/prox_opt/alien_arm.aln",
         "bench/prox_opt/run.aln",
         "bench/mini_alien.aln",
@@ -2867,6 +2869,9 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_geodesy_test.aln",
+        "tests/exp_geodesy_edge_test.aln",
+        "tests/exp_geodesy_regress_test.aln",
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
         "tests/compiler/p10_phi_clo_sroa_test.aln",
@@ -3868,6 +3873,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 % local
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
+        xrt_cmd_job(
+            "exp-geodesy-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["geodesy"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job(
             "exp-prox-opt-test",
             "",

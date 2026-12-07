@@ -2315,6 +2315,8 @@ def xrt_tool_shard_files(repo_root):
 # local
 def xrt_fmt_check_bench_files():
     return [
+        "bench/geodesy/alien_arm.aln",
+        "bench/geodesy/run.aln",
         "bench/prox_opt/alien_arm.aln",
         "bench/prox_opt/run.aln",
         "bench/mini_alien.aln",
@@ -2452,6 +2454,9 @@ def xrt_fmt_check_bench_files():
 # local
 def xrt_fmt_check_test_files():
     return [
+        "tests/exp_geodesy_test.aln",
+        "tests/exp_geodesy_edge_test.aln",
+        "tests/exp_geodesy_regress_test.aln",
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
         "tests/compiler/p10_phi_clo_sroa_test.aln",
@@ -2947,6 +2952,7 @@ def xrt_wave1_exp_jobs_a(repo, env_s, wd):
 # local
 def xrt_wave1_exp_jobs_b(repo, env_s, wd):
     return [
+        xrt_cmd_job("exp-geodesy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geodesy"]), env_s, wd, None),
         xrt_cmd_job("exp-prox-opt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prox_opt"]), env_s, wd, None),
         xrt_cmd_job("exp-survival-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["survival"]), env_s, wd, None),
         xrt_cmd_job("exp-econ-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["econ"]), env_s, wd, None),

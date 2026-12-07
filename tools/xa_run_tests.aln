@@ -1730,7 +1730,8 @@
 
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
-  (list "bench/prox_opt/alien_arm.aln" "bench/prox_opt/run.aln"
+  (list "bench/geodesy/alien_arm.aln" "bench/geodesy/run.aln"
+        "bench/prox_opt/alien_arm.aln" "bench/prox_opt/run.aln"
         "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/survival/run.aln" "bench/survival/alien_arm.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1803,7 +1804,8 @@
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
-  (list "tests/exp_prox_opt_test.aln" "tests/exp_prox_opt_edge_test.aln" "tests/compiler/p10_phi_clo_sroa_test.aln"
+  (list "tests/exp_geodesy_test.aln" "tests/exp_geodesy_edge_test.aln" "tests/exp_geodesy_regress_test.aln"
+        "tests/exp_prox_opt_test.aln" "tests/exp_prox_opt_edge_test.aln" "tests/compiler/p10_phi_clo_sroa_test.aln"
         "tests/multi_target/p10_a64_codegen_w2_test.aln"
         "tests/multi_target/p10_mt_apple_android_ml_test.aln"
         "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
@@ -2144,6 +2146,7 @@
 ;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
   (list
+    (xrt-cmd-job "exp-geodesy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geodesy")) env-s wd nil)
     (xrt-cmd-job "exp-prox-opt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prox_opt")) env-s wd nil)
     (xrt-cmd-job "exp-survival-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "survival")) env-s wd nil)

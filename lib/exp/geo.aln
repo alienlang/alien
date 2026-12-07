@@ -123,7 +123,7 @@
   ;; Vincenty iteration count (-1 for Karney's method).
   (def geoinverse-iterations ((g GeoInverse)) -> i64 (gd/geoinverse-iterations g))
   ;; Geohash of (lat, lon) with 1..20 characters.
-  (def geohash-encode ((lat f64) (lon f64) (precision i64)) -> (res/Result str str) (gd/geohash-encode lat lon precision))
+  (def geohash-encode ((lat f64) (lon f64) (precision int)) -> (res/Result str str) (gd/geohash-encode lat lon precision))
   ;; Cell center (lat lon) of a geohash.
   (def geohash-decode ((h str)) -> (res/Result f64-vec str) (gd/geohash-decode h))
   ;; Cell bounds (min-lat min-lon max-lat max-lon) of a geohash.
@@ -131,7 +131,7 @@
   ;; The 8 neighbors N, NE, E, SE, S, SW, W, NW ("" beyond a pole).
   (def geohash-neighbors ((h str)) -> (res/Result (vec str) str) (gd/geohash-neighbors h))
   ;; Adjacent cell dlat rows north and dlon columns east.
-  (def geohash-neighbor ((h str) (dlat i64) (dlon i64)) -> (res/Result str str) (gd/geohash-neighbor h dlat dlon))
+  (def geohash-neighbor ((h str) (dlat int) (dlon int)) -> (res/Result str str) (gd/geohash-neighbor h dlat dlon))
   ;; True for a well-formed geohash.
   (def geohash-valid? ((h str)) -> bool (gd/geohash-valid? h))
 

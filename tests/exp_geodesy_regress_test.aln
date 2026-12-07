@@ -1,0 +1,78 @@
+;;; Review regressions for the antipodal solver and projection boundaries.
+(import exp.geo_ellipsoid :as e)
+(import exp.geo_geodesic :as g)
+(import exp.geo_proj :as p)
+(import result :as r)
+
+;; Compare to independently generated GeographicLib reference values.
+(def- close? ((got f64) (want f64) (tol f64)) -> bool
+  (f64< (e/geo-abs (f64- got want)) tol))
+
+;; A near-equatorial path outside the oblate cut must not lose the almost eastbound root.
+(def oblate-astroid () -> bool
+  (match (g/geo-inverse (e/geo-wgs84) 0.1 0.0 -0.1 178.5)
+    ((r/Err _) nil)
+    ((r/Ok a) (and (close? (g/geoinversesolution-s12 a) 19870529.257584855 5.0e-8)
+                (close? (g/geoinversesolution-azi1 a) 90.00078235514138 2.0e-12)))))
+
+;; Preserve the legacy inverse near the same almost eastbound root, including its result type.
+(def legacy-bracket () -> bool
+  (match (g/geodesic-inverse 0.001 0.0 -0.001 179.0)
+    ((r/Err _) nil)
+    ((r/Ok a) (and (close? (g/geoinverse-s12 a) 19926188.852002647 5.0e-8)
+                (close? (g/geoinverse-azi1 a) 90.00000346007748 2.0e-12)))))
+
+;; The prolate astroid has a different cut but shares the nearly equatorial cancellation.
+(def prolate-astroid () -> bool
+  (match (e/geo-ellipsoid 6378137.0 -0.006666666666666667)
+    ((r/Err _) nil)
+    ((r/Ok w) (match (g/geo-inverse w 0.0001 0.0 -0.0001 179.8)
+                ((r/Err _) nil)
+                ((r/Ok a) (and (close? (g/geoinversesolution-s12 a) 20015244.444630828 5.0e-8)
+                            (close? (g/geoinversesolution-azi1 a) 90.00000122179047 2.0e-12)))))))
+
+;; The prolate pole-to-pole path is a meridian even when the reduced length rounds negative.
+(def prolate-poles () -> bool
+  (match (e/geo-ellipsoid 6378137.0 -1.0e-16)
+    ((r/Err _) nil)
+    ((r/Ok w) (match (g/geo-inverse w 90.0 45.0 -90.0 -135.0)
+                ((r/Err _) nil)
+                ((r/Ok a) (and (close? (g/geoinversesolution-s12 a) 20037508.342789244 2.0e-8)
+                            (f64= (g/geoinversesolution-m12 a) 0.0)
+                            (f64= (g/geoinversesolution-scale12 a) -1.0)
+                            (f64= (g/geoinversesolution-scale21 a) -1.0)))))))
+
+;; An exact boundary in projected space must map back into the forward domain.
+(def- webmerc-corner? ((sign f64)) -> bool
+  (let ((x (f64* sign 20037508.342789244)))
+    (match (p/geo-webmerc-inv x x)
+      ((r/Err _) nil)
+      ((r/Ok a) (and (f64= (p/geolatlon-lon a) (f64* sign 180.0))
+                  (match (p/geo-webmerc-fwd (p/geolatlon-lat a) (p/geolatlon-lon a))
+                    ((r/Err _) nil)
+                    ((r/Ok b) (and (close? (p/geoxy-x b) x 8.0e-9) (close? (p/geoxy-y b) x 8.0e-9)))))))))
+
+;; Check both signs because atan and unit conversion are rounded independently of map clipping.
+(def webmerc-corners () -> bool
+  (and (webmerc-corner? 1.0) (webmerc-corner? -1.0)))
+
+;; Inverse longitude becomes poorly conditioned near the poles. Test the projected round trip too.
+(def polar-tm-strip () -> bool
+  (let ((w (e/geo-wgs84)))
+    (match (p/geo-tm-fwd w 0.0 1.0 89.9999 30.0)
+      ((r/Err _) nil)
+      ((r/Ok a)
+       (match (p/geo-tm-inv w 0.0 1.0 (p/geoprojected-x a) (p/geoprojected-y a))
+         ((r/Err _) nil)
+         ((r/Ok b) (and (close? (p/geounprojected-lat b) 89.9999 5.0e-13)
+                     (close? (p/geounprojected-lon b) 30.0 2.0e-8)
+                     (match (p/geo-tm-fwd w 0.0 1.0 (p/geounprojected-lat b) (p/geounprojected-lon b))
+                       ((r/Err _) nil)
+                       ((r/Ok c) (and (close? (p/geoprojected-x c) (p/geoprojected-x a) 2.0e-8)
+                                   (close? (p/geoprojected-y c) (p/geoprojected-y a) 2.0e-8)))))))))))
+
+;; Require every regression and expose each check separately for baseline replay.
+(def main () -> str
+  (if (and (oblate-astroid) (legacy-bracket) (prolate-astroid) (prolate-poles) (webmerc-corners) (polar-tm-strip))
+    "GEODESY_REVIEW_OK ALL_TESTS_PASSED"
+    (error "geodesy review regression failed")))
