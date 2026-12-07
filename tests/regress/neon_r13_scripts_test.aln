@@ -549,10 +549,11 @@
                   "docs/assets/bench-verification.svg docs/assets/bench-tokens.svg docs/assets/bench-code-and-binary.svg; do "
                   "  cmp -s \"$root/$f\" \"$dst/$f\" || { echo \"MISMATCH:$f\" >&2; exit 1; }; "
                   "done; "
-                  "for p in \"$root\"/docs/assets/bench/*.svg; do "
+                  "cnt=0; for p in \"$dst\"/docs/assets/bench/*.svg; do "
                   "  bn=$(basename \"$p\"); "
-                  "  cmp -s \"$p\" \"$dst/docs/assets/bench/$bn\" || { echo \"MISMATCH:docs/assets/bench/$bn\" >&2; exit 1; }; "
-                  "done")
+                  "  cmp -s \"$root/docs/assets/bench/$bn\" \"$p\" || { echo \"MISMATCH:docs/assets/bench/$bn\" >&2; exit 1; }; "
+                  "  cnt=$((cnt+1)); "
+                  "done; [ \"$cnt\" -eq 114 ] || { echo \"COUNT:$cnt\" >&2; exit 1; }")
              (list root copy-root)))
          (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 130-file byte parity" (nth 2 r-cmp)))
          (r-chk2 (r13-exec (list runner script "--root" copy-root "--check")))

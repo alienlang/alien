@@ -1,0 +1,400 @@
+;;; Dense SQP: Powell-damped BFGS, Goldfarb-Idnani QP subproblems with an elastic restoration QP, and an l1 merit line search.
+(module exp.nlp_sqp
+  (import result :as r)
+  (import exp.nlp_core :as c)
+  (import exp.nlp_qp :as q)
+  (export nlp-solve-sqp)
+
+  ;; Module-private scalar helpers keep the unboxed f64 calling convention on these hot paths.
+  ;; True for every finite double including +-DBL_MAX: x - x is exactly 0 then, and NaN for NaN or an infinity.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Absolute value that maps -0.0 to 0.0.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0)))
+
+  ;; Larger of two doubles; a NaN first argument yields the second.
+  (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Smaller of two doubles; a NaN first argument yields the second.
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Dot product of n lanes at the given offsets in index order (private, so the f64 result stays unboxed).
+  (def- dot ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (n i64)) -> f64 (dot-from a a0 b b0 0 n 0.0))
+
+  ;; Accumulates a[a0+k] * b[b0+k] for k in [k, n).
+  (def- dot-from ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n) acc
+      (dot-from a a0 b b0 (fx+ k 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ a0 k)) (f64-vec-ref b (fx+ b0 k)))))))
+
+  ;; Fresh copy of n lanes of src starting at off.
+  (def- copy-v ((src &f64-vec) (off i64) (n i64)) -> !f64-vec (copy-into src off (f64-vec-make n 0.0) 0 n))
+
+  ;; Copies lanes [i, n) from offset off.
+  (def- copy-into ((src &f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (copy-into src off (f64-vec-set out i (f64-vec-ref src (fx+ off i))) (fx+ i 1) n)))
+
+  ;; Infinity norm by a left-to-right scan.
+  (def- inf-norm ((v &f64-vec)) -> f64 (norm-from v 0 (f64-vec-len v) 0.0 nil))
+
+  ;; l1 norm by a left-to-right scan.
+  (def- l1-norm ((v &f64-vec)) -> f64 (norm-from v 0 (f64-vec-len v) 0.0 t))
+
+  ;; Accumulates max |v_i| (sum = nil) or sum |v_i| (sum = t).
+  (def- norm-from ((v &f64-vec) (i i64) (n i64) (acc f64) (sum bool)) -> f64
+    (if (fx>= i n) acc
+      (let ((a (absf (f64-vec-ref v i)))) (norm-from v (fx+ i 1) n (if sum (f64+ acc a) (maxf acc a)) sum))))
+
+  ;; Lane-wise difference of equal-length vectors.
+  (def- sub-v ((a &f64-vec) (b &f64-vec)) -> !f64-vec (sub-into a b (f64-vec-make (f64-vec-len a) 0.0) 0 (f64-vec-len a)))
+
+  ;; Writes a - b into out.
+  (def- sub-into ((a &f64-vec) (b &f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (sub-into a b (f64-vec-set out i (f64- (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
+
+  ;; y = A x for a row-major m*n matrix.
+  (def- mat-v ((a &f64-vec) (x &f64-vec) (m i64) (n i64)) -> !f64-vec (mat-v-into a x (f64-vec-make m 0.0) 0 m n))
+
+  ;; Fills rows [i, m) of A x.
+  (def- mat-v-into ((a &f64-vec) (x &f64-vec) (out !f64-vec) (i i64) (m i64) (n i64)) -> !f64-vec
+    (if (fx>= i m) out (mat-v-into a x (f64-vec-set out i (dot a (fx* i n) x 0 n)) (fx+ i 1) m n)))
+
+  ;; z = A^T y for a row-major m*n matrix.
+  (def- mat-t ((a &f64-vec) (y &f64-vec) (m i64) (n i64)) -> !f64-vec (mat-t-into a y (f64-vec-make n 0.0) 0 m n))
+
+  ;; Fills lane j of A^T y by a sequential row scan.
+  (def- mat-t-into ((a &f64-vec) (y &f64-vec) (out !f64-vec) (j i64) (m i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) out (mat-t-into a y (f64-vec-set out j (col-dot a y 0 j m n 0.0)) (fx+ j 1) m n)))
+
+  ;; Accumulates column j of A^T y.
+  (def- col-dot ((a &f64-vec) (y &f64-vec) (i i64) (j i64) (m i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i m) acc (col-dot a y (fx+ i 1) j m n (f64+ acc (f64* (f64-vec-ref a (fx+ (fx* i n) j)) (f64-vec-ref y i))))))
+
+  ;; Projects each lane onto [lo, hi].
+  (def- clamp ((x &f64-vec) (lo &f64-vec) (hi &f64-vec)) -> !f64-vec (clamp-into x lo hi (f64-vec-make (f64-vec-len x) 0.0) 0 (f64-vec-len x)))
+
+  ;; Writes min(hi, max(lo, x)) lane by lane.
+  (def- clamp-into ((x &f64-vec) (lo &f64-vec) (hi &f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (clamp-into x lo hi (f64-vec-set out i (minf (f64-vec-ref hi i) (maxf (f64-vec-ref lo i) (f64-vec-ref x i)))) (fx+ i 1) n)))
+
+  ;; Evaluations at one point: x, f, gradient, constraints [ceq; cin] and row-major Jacobian.
+  (struct It (x f64-vec) (f f64) (g f64-vec) (cv f64-vec) (jac f64-vec))
+
+  ;; Solver state: iterate, BFGS matrix (eye = t while it is the identity), scaled multipliers, penalty, counters and the
+  ;; first-update flag.
+  (struct St (it It) (b f64-vec) (lam f64-vec) (zl f64-vec) (zu f64-vec) (nu f64) (k i64) (stall i64) (fresh bool) (flat i64)
+    (eye bool))
+
+  ;; Problem constants: parts, finite lower/upper bound indices, objective scale, tolerance, budget, and the dimensions
+  ;; and bounds read once from the validated parts.
+  (struct Env (p c/Parts) (los (list i64)) (his (list i64)) (sf f64) (tol f64) (maxit i64) (n i64) (meq i64) (mineq i64)
+    (lo f64-vec) (hi f64-vec))
+
+  ;; Row-major entry index.
+  (def- ix ((i i64) (j i64) (n i64)) -> i64 (fx+ (fx* i n) j))
+
+  ;; Indices of finite entries of a bound vector.
+  (def- finite-idx ((v f64-vec) (i i64)) -> (list i64)
+    (cond ((fx< i 0) nil) ((finite? (f64-vec-ref v i)) (cons i (finite-idx v (fx- i 1)))) (t (finite-idx v (fx- i 1)))))
+
+  ;; Reverses into increasing order.
+  (def- ascending ((v f64-vec)) -> (list i64) (reverse (finite-idx v (fx- (f64-vec-len v) 1))))
+
+  ;; Evaluates objective, gradient, constraints and Jacobian at x.
+  (def- evaluate ((p c/Parts) (x f64-vec)) -> (r/Result It str)
+    (match (c/eval-obj p x)
+      ((r/Err e) (r/Err e))
+      ((r/Ok f) (match (c/eval-grad p x)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok g) (match (c/eval-cons p x)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok cv) (match (c/eval-jac p x)
+                                           ((r/Err e) (r/Err e))
+                                           ((r/Ok j) (r/Ok (make-it x f g cv j)))))))))))
+
+  ;; Identity matrix scaled by s.
+  (def- scaled-eye ((n i64) (s f64) (out !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i n) out (scaled-eye n s (f64-vec-set out (ix i i n) s) (fx+ i 1))))
+
+  ;; Copies row i of the Jacobian into QP row r, with an optional elastic column value.
+  (def- put-jrow ((cm !f64-vec) (jac &f64-vec) (i i64) (row i64) (n i64) (nv i64) (k i64)) -> !f64-vec
+    (if (fx>= k n) cm (put-jrow (f64-vec-set cm (ix row k nv) (f64-vec-ref jac (ix i k n))) jac i row n nv (fx+ k 1))))
+
+  ;; Writes linearized constraint rows J_i d >= -c_i (equalities: = -c_i) with right-hand sides.
+  (def- cons-rows ((cm !f64-vec) (b !f64-vec) (it It) (i i64) (m i64) (n i64) (nv i64)) -> !f64-vec
+    (if (fx>= i m) (merge-b cm b 0 (f64-vec-len b) (fx* (f64-vec-len b) nv))
+      (cons-rows (put-jrow cm (it-jac it) i i n nv 0) (f64-vec-set b i (f64- 0.0 (f64-vec-ref (it-cv it) i))) it (fx+ i 1) m n nv)))
+
+  ;; Appends the right-hand side after the matrix lanes so both travel in one affine buffer.
+  (def- merge-b ((cm !f64-vec) (b &f64-vec) (i i64) (mc i64) (off i64)) -> !f64-vec
+    (if (fx>= i mc) cm (merge-b (f64-vec-set cm (fx+ off i) (f64-vec-ref b i)) b (fx+ i 1) mc off)))
+
+  ;; Bound rows: +e_i d >= lo_i - x_i and -e_i d >= x_i - hi_i, written after the constraint rows.
+  (def- bound-rows ((w !f64-vec) (ids (list i64)) (row i64) (x f64-vec) (bv f64-vec) (sgn f64) (nv i64) (off i64)) -> !f64-vec
+    (if (null ids) w
+      (let* ((i (car ids)) (rhs (if (f64> sgn 0.0) (f64- (f64-vec-ref bv i) (f64-vec-ref x i)) (f64- (f64-vec-ref x i) (f64-vec-ref bv i)))))
+        (bound-rows (f64-vec-set (f64-vec-set w (ix row i nv) sgn) (fx+ off row) rhs) (cdr ids) (fx+ row 1) x bv sgn nv off))))
+
+  ;; Builds the QP rows and right-hand side in one buffer: matrix lanes then rhs lanes.
+  (def- qp-rows ((env Env) (it It)) -> f64-vec
+    (let* ((p (env-p env)) (n (env-n env)) (m (fx+ (env-meq env) (env-mineq env)))
+           (nlo (len (env-los env))) (nhi (len (env-his env))) (mc (fx+ m (fx+ nlo nhi))) (off (fx* mc n))
+           ((w0 !f64-vec) (cons-rows (f64-vec-make (fx+ off mc) 0.0) (f64-vec-make mc 0.0) it 0 m n n))
+           ((w1 !f64-vec) (bound-rows w0 (env-los env) m (it-x it) (env-lo env) 1.0 n off)))
+      (bound-rows w1 (env-his env) (fx+ m nlo) (it-x it) (env-hi env) -1.0 n off)))
+
+  ;; Objective gradient in scaled units.
+  (def- qp-grad ((g f64-vec) (sf f64) (nv i64)) -> f64-vec (f64-vec-scale g sf))
+
+  ;; Solves the regular QP, falling back to the always-feasible elastic QP; returns (d, multipliers, delta).
+  (def- subproblem ((env Env) (st St) (it It)) -> (r/Result (tuple f64-vec f64-vec f64) str)
+    (let* ((p (env-p env)) (n (env-n env)) (meq (env-meq env)) (g (qp-grad (it-g it) (env-sf env) n))
+           (w (qp-rows env it)) (mc (fx/ (f64-vec-len w) (fx+ n 1))) (cap (fx* 50 (fx+ n (fx+ mc 4)))))
+      (match (q/qp-solve (st-b st) g (copy-v w 0 (fx* mc n)) (copy-v w (fx* mc n) mc) n mc meq cap)
+        ((r/Err e) (r/Err e))
+        ((r/Ok o) (if (fx= (at o 2) 0)
+                    (let (((out (tuple f64-vec f64-vec f64)) (vec (at o 0) (at o 1) 0.0))) (r/Ok out))
+                    (elastic env st it g))))))
+
+  ;; Embeds B and an eps*I block for the elastic variables in the nv*nv Hessian.
+  (def- elastic-h ((b f64-vec) (n i64) (nv i64) (eps f64) (out !f64-vec) (i i64) (j i64)) -> f64-vec
+    (cond ((fx>= i nv) out)
+      ((fx>= j nv) (elastic-h b n nv eps out (fx+ i 1) 0))
+      ((and (fx< i n) (fx< j n)) (elastic-h b n nv eps (f64-vec-set out (ix i j nv) (f64-vec-ref b (ix i j n))) i (fx+ j 1)))
+      ((fx= i j) (elastic-h b n nv eps (f64-vec-set out (ix i j nv) eps) i (fx+ j 1)))
+      (t (elastic-h b n nv eps out i (fx+ j 1)))))
+
+  ;; Elastic gradient: scaled objective gradient, then rho on every elastic variable.
+  (def- elastic-g ((g f64-vec) (n i64) (nv i64) (rho f64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i nv) out (elastic-g g n nv rho (f64-vec-set out i (if (fx< i n) (f64-vec-ref g i) rho)) (fx+ i 1))))
+
+  ;; Elastic rows: cE_i + JE_i d - p_i + q_i = 0, cI_i + JI_i d + t_i >= 0, the bound rows, then p, q, t >= 0.
+  (def- elastic-rows ((env Env) (it It) (nv i64)) -> f64-vec
+    (let* ((p (env-p env)) (n (env-n env)) (meq (env-meq env)) (mi (env-mineq env)) (m (fx+ meq mi))
+           (nlo (len (env-los env))) (nhi (len (env-his env))) (ne (fx- nv n)) (mc (fx+ (fx+ m (fx+ nlo nhi)) ne)) (off (fx* mc nv))
+           ((w0 !f64-vec) (cons-rows (f64-vec-make (fx+ off mc) 0.0) (f64-vec-make mc 0.0) it 0 m n nv))
+           ((w1 !f64-vec) (elastic-cols w0 0 m meq n nv))
+           ((w2 !f64-vec) (bound-rows w1 (env-los env) m (it-x it) (env-lo env) 1.0 nv off))
+           ((w3 !f64-vec) (bound-rows w2 (env-his env) (fx+ m nlo) (it-x it) (env-hi env) -1.0 nv off)))
+      (nonneg w3 (fx+ m (fx+ nlo nhi)) n 0 ne nv off)))
+
+  ;; Elastic columns: -p_i and +q_i on equality rows, +t_i on inequality rows.
+  (def- elastic-cols ((w !f64-vec) (i i64) (m i64) (meq i64) (n i64) (nv i64)) -> !f64-vec
+    (cond ((fx>= i m) w)
+      ((fx< i meq) (elastic-cols (f64-vec-set (f64-vec-set w (ix i (fx+ n i) nv) -1.0) (ix i (fx+ n (fx+ meq i)) nv) 1.0) (fx+ i 1) m meq n nv))
+      (t (elastic-cols (f64-vec-set w (ix i (fx+ n (fx+ meq i)) nv) 1.0) (fx+ i 1) m meq n nv))))
+
+  ;; Unit rows e >= 0 for each elastic variable.
+  (def- nonneg ((w !f64-vec) (row i64) (n i64) (k i64) (ne i64) (nv i64) (off i64)) -> f64-vec
+    (if (fx>= k ne) w (nonneg (f64-vec-set (f64-vec-set w (ix (fx+ row k) (fx+ n k) nv) 1.0) (fx+ off (fx+ row k)) 0.0) row n (fx+ k 1) ne nv off)))
+
+  ;; Linearized l1 violation of c + J d, the elastic QP's measure of achievable feasibility.
+  (def- lin-viol ((it It) (d f64-vec) (meq i64) (n i64)) -> f64
+    (let ((m (f64-vec-len (it-cv it))))
+      (violation (sub-v (it-cv it) (f64-vec-scale (mat-v (it-jac it) d m n) -1.0)) meq 0 m 0.0)))
+
+  ;; l1-elastic QP: always feasible; returns d, the constraint and bound multipliers, and delta = linearized/actual violation.
+  (def- elastic ((env Env) (st St) (it It) (g f64-vec)) -> (r/Result (tuple f64-vec f64-vec f64) str)
+    (let* ((p (env-p env)) (n (env-n env)) (meq (env-meq env)) (mi (env-mineq env)) (nv (fx+ n (fx+ meq (fx+ meq mi))))
+           (w (elastic-rows env it nv)) (mc (fx/ (f64-vec-len w) (fx+ nv 1)))
+           (rho (maxf 100.0 (f64* 10.0 (maxf (st-nu st) (inf-norm (st-lam st))))))
+           (h (elastic-h (st-b st) n nv (f64* 1.0e-8 rho) (f64-vec-make (fx* nv nv) 0.0) 0 0)))
+      (match (q/qp-solve h (elastic-g g n nv rho (f64-vec-make nv 0.0) 0) (copy-v w 0 (fx* mc nv)) (copy-v w (fx* mc nv) mc) nv mc meq (fx* 50 (fx+ nv (fx+ mc 4))))
+        ((r/Err e) (r/Err e))
+        ((r/Ok o) (if (fx= (at o 2) 1) (r/Err "nlp: elastic QP failed")
+                    (let* ((d (copy-v (at o 0) 0 n)) (viol (violation (it-cv it) meq 0 (f64-vec-len (it-cv it)) 0.0))
+                           (ratio (if (f64> viol 0.0) (minf 1.0 (f64/ (lin-viol it d meq n) viol)) 0.0))
+                           ((out (tuple f64-vec f64-vec f64)) (vec d (at o 1) (maxf ratio 1.0e-300))))
+                      (r/Ok out)))))))
+
+  ;; l1 infeasibility of the constraint block (bounds always hold).
+  (def- violation ((cv f64-vec) (meq i64) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m) acc
+      (let ((v (f64-vec-ref cv i)))
+        (violation cv meq (fx+ i 1) m (f64+ acc (if (fx< i meq) (absf v) (maxf 0.0 (f64- 0.0 v))))))))
+
+  ;; Exact l1 merit: scaled objective plus mu times the constraint violation.
+  (def- merit ((env Env) (it It) (nu f64)) -> f64
+    (let ((p (env-p env)))
+      (f64+ (f64* (env-sf env) (it-f it)) (f64* nu (violation (it-cv it) (env-meq env) 0 (f64-vec-len (it-cv it)) 0.0)))))
+
+  ;; Powell's penalty rule on one scalar: mu > max|lambda| makes the QP step a descent direction; mu may relax by at most
+  ;; half per iteration toward that bound, and grows further when needed for descent, capped at max(1e20, 10 * base) so
+  ;; a vanishing room can never drive it to infinity.
+  (def- update-nu ((nu f64) (lam f64-vec) (gd f64) (viol f64) (delta f64)) -> f64
+    (let* ((need (f64+ (f64* 1.1 (inf-norm lam)) 1.0e-6)) (base (maxf need (f64* 0.5 (f64+ nu need)))) (room (f64* (f64- 1.0 delta) viol)))
+      (if (and (f64> room 0.0) (not (f64< (f64- gd (f64* base room)) (f64* -0.5 (f64* base room)))))
+        (let ((v (maxf base (f64/ (f64* 2.0 gd) room)))) (if (finite? v) (minf v (maxf 1.0e20 (f64* 10.0 base))) base))
+        base)))
+
+  ;; Armijo test with a rounding allowance of 10 ulps of the reference merit (merit noise near a solution); a nonfinite
+  ;; merit never passes.
+  (def- armijo? ((phi f64) (ref f64) (a f64) (dd f64)) -> bool
+    (and (finite? phi) (not (f64> phi (f64+ (f64+ ref (f64* 1.0e-4 (f64* a dd))) (f64* 2.220446049250313e-15 (f64+ 1.0 (absf ref))))))))
+
+  ;; Moves to x + a*d projected onto the box (removes rounding outside bounds).
+  (def- trial-x ((env Env) (x f64-vec) (d f64-vec) (a f64)) -> f64-vec
+    (clamp (f64-vec-axpy a d (copy-v x 0 (f64-vec-len x))) (env-lo env) (env-hi env)))
+
+  ;; Second-order correction: re-solves the QP with c(x+d) - J d to counter the Maratos effect.
+  (def- soc ((env Env) (st St) (it It) (d f64-vec) (tr It)) -> (r/Result f64-vec str)
+    (let* ((p (env-p env)) (n (env-n env)) (m (f64-vec-len (it-cv it)))
+           (shifted (sub-v (it-cv tr) (mat-v (it-jac it) d m n)))
+           (fake (make-it (it-x it) (it-f it) (it-g it) shifted (it-jac it))))
+      (match (subproblem env st fake)
+        ((r/Err e) (r/Err e))
+        ((r/Ok o) (if (f64> (at o 2) 0.0) (r/Err "nlp: inconsistent correction") (r/Ok (at o 0)))))))
+
+  ;; Backtracking on the merit with safeguarded quadratic interpolation; returns the accepted iterate and step.
+  (def- backtrack ((env Env) (it It) (d f64-vec) (nu f64) (ref f64) (dd f64) (a f64) (left i64)) -> (r/Result It str)
+    (if (fx<= left 0) (r/Err "nlp: line search failed")
+      (match (evaluate (env-p env) (trial-x env (it-x it) d a))
+        ((r/Err _) (backtrack env it d nu ref dd (f64* a 0.25) (fx- left 1)))
+        ((r/Ok tr) (let ((phi (merit env tr nu)))
+                     (if (armijo? phi ref a dd) (r/Ok tr)
+                       (let* ((den (f64* 2.0 (f64- (f64- phi ref) (f64* a dd))))
+                              (aq (if (f64> den 0.0) (f64/ (f64* (f64- 0.0 dd) (f64* a a)) den) (f64* 0.5 a))))
+                         (backtrack env it d nu ref dd (maxf (f64* 0.1 a) (minf (f64* 0.5 a) aq)) (fx- left 1)))))))))
+
+  ;; Full step, then a second-order correction, then backtracking.
+  (def- line-search ((env Env) (st St) (it It) (d f64-vec) (nu f64) (dd f64)) -> (r/Result It str)
+    (let ((ref (merit env it nu)) (p (env-p env)))
+      (match (evaluate p (trial-x env (it-x it) d 1.0))
+        ((r/Err _) (backtrack env it d nu (merit env it nu) dd 0.25 40))
+        ((r/Ok tr) (if (armijo? (merit env tr nu) ref 1.0 dd) (r/Ok tr)
+                     (match (soc env st it d tr)
+                       ((r/Err _) (backtrack env it d nu (merit env it nu) dd 0.5 40))
+                       ((r/Ok ds) (match (evaluate p (trial-x env (it-x it) ds 1.0))
+                                    ((r/Err _) (backtrack env it d nu (merit env it nu) dd 0.5 40))
+                                    ((r/Ok t2) (if (armijo? (merit env t2 nu) ref 1.0 dd) (r/Ok t2)
+                                                 (backtrack env it d nu (merit env it nu) dd 0.5 40)))))))))))
+
+  ;; Lagrangian gradient sf*g - J^T lambda (bound terms cancel in BFGS differences).
+  (def- lag ((it It) (lam f64-vec) (sf f64) (m i64) (n i64)) -> f64-vec
+    (f64-vec-axpy -1.0 (mat-t (it-jac it) lam m n) (f64-vec-scale (it-g it) sf)))
+
+  ;; Rank-two BFGS update with Powell damping; skips numerically meaningless pairs.
+  (def- bfgs ((b f64-vec) (s f64-vec) (y0 f64-vec) (n i64) (fresh bool)) -> f64-vec
+    (let* ((sy0 (dot s 0 y0 0 n)) (yy (dot y0 0 y0 0 n))
+           (b0 (if (and fresh (f64> sy0 0.0) (f64> yy 0.0)) (scaled-eye n (f64/ yy sy0) (f64-vec-make (fx* n n) 0.0) 0) b))
+           (bs (mat-v b0 s n n)) (sbs (dot s 0 bs 0 n)))
+      (if (not (and (f64> sbs 0.0) (finite? sbs))) b0
+        (let* ((theta (if (n-ge sy0 (f64* 0.2 sbs)) 1.0 (f64/ (f64* 0.8 sbs) (f64- sbs sy0))))
+               (y (f64-vec-axpy (f64- 1.0 theta) bs (f64-vec-scale y0 theta))) (sy (dot s 0 y 0 n)))
+          (if (not (and (f64> sy (f64* 1.0e-14 sbs)) (finite? sy))) b0
+            (rank2 (copy-v b0 0 (fx* n n)) bs y sbs sy 0 0 n))))))
+
+  ;; NaN-safe greater-or-equal.
+  (def- n-ge ((a f64) (b f64)) -> bool (not (f64< a b)))
+
+  ;; B + y y'/sy - Bs (Bs)'/sBs entry by entry.
+  (def- rank2 ((b !f64-vec) (bs f64-vec) (y f64-vec) (sbs f64) (sy f64) (i i64) (j i64) (n i64)) -> f64-vec
+    (cond ((fx>= i n) b)
+      ((fx>= j n) (rank2 b bs y sbs sy (fx+ i 1) 0 n))
+      (t (let ((v (f64+ (f64-vec-ref b (ix i j n))
+                    (f64- (f64/ (f64* (f64-vec-ref y i) (f64-vec-ref y j)) sy) (f64/ (f64* (f64-vec-ref bs i) (f64-vec-ref bs j)) sbs)))))
+           (rank2 (f64-vec-set b (ix i j n) v) bs y sbs sy i (fx+ j 1) n)))))
+
+  ;; Splits QP multipliers into constraint, lower-bound and upper-bound blocks (scaled units).
+  (def- split ((lam f64-vec) (env Env)) -> (tuple f64-vec f64-vec f64-vec)
+    (let* ((p (env-p env)) (n (env-n env)) (m (fx+ (env-meq env) (env-mineq env))) (nlo (len (env-los env)))
+           ((out (tuple f64-vec f64-vec f64-vec))
+            (vec (copy-v lam 0 m) (spread lam (env-los env) m (f64-vec-make n 0.0)) (spread lam (env-his env) (fx+ m nlo) (f64-vec-make n 0.0)))))
+      out))
+
+  ;; Scatters consecutive bound multipliers to their variable indices.
+  (def- spread ((lam f64-vec) (ids (list i64)) (k i64) (out !f64-vec)) -> f64-vec
+    (if (null ids) out (spread lam (cdr ids) (fx+ k 1) (f64-vec-set out (car ids) (f64-vec-ref lam k)))))
+
+  ;; KKT residual triple in scaled units for multipliers (lam-constraints, zl, zu).
+  (def- kkt-scaled ((env Env) (it It) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> c/Kkt
+    (let* ((p (env-p env)) (meq (env-meq env)) (m (f64-vec-len lc)))
+      (c/kkt-core p (it-x it) (it-cv it) (f64-vec-scale (it-g it) (env-sf env)) (it-jac it)
+        (copy-v lc 0 meq) (copy-v lc meq (fx- m meq)) zl zu)))
+
+  ;; IPOPT-style dual scale max(1, mean |multiplier| / 100) over the m + n multiplier slots (user units).
+  (def- dual-scale ((l1 f64) (cnt i64)) -> f64 (maxf 1.0 (f64/ l1 (f64* 100.0 (f64 cnt)))))
+
+  ;; Termination certificate on user-unit residuals: primal <= tol, dual and complementarity <= tol * dual-scale. The
+  ;; objective scale may only tighten the test (by max(1, sf)); a small sf from a steep start never loosens it.
+  (def- certified? ((prim f64) (dual f64) (comp f64) (l1 f64) (cnt i64) (tol f64) (sf f64)) -> bool
+    (let ((lim (f64/ (f64* tol (dual-scale l1 cnt)) (maxf 1.0 sf))))
+      (and (not (f64> prim tol)) (not (f64> dual lim)) (not (f64> comp lim)))))
+
+  ;; The certificate for scaled-unit residuals and multipliers (dual and complementarity scale by sf).
+  (def- certified-scaled? ((env Env) (kk c/Kkt) (lc f64-vec) (zl f64-vec) (zu f64-vec)) -> bool
+    (let ((sf (env-sf env)) (cnt (fx+ (f64-vec-len lc) (f64-vec-len zl))))
+      (certified? (at kk 0) (f64/ (at kk 1) sf) (f64/ (at kk 2) sf) (f64/ (f64+ (l1-norm lc) (f64+ (l1-norm zl) (l1-norm zu))) sf) cnt
+        (env-tol env) sf)))
+
+  ;; State with B reset to the identity (fresh, so the next update rescales it).
+  (def- with-eye ((st St) (n i64)) -> St
+    (make-st (st-it st) (scaled-eye n 1.0 (f64-vec-make (fx* n n) 0.0) 0) (st-lam st) (st-zl st) (st-zu st) (st-nu st) (st-k st)
+      (st-stall st) t (st-flat st) t))
+
+  ;; One major iteration: QP, convergence test, merit weights, line search and BFGS. A QP failure with a quasi-Newton
+  ;; matrix (for example one that lost positive definiteness to rounding) retries once from B = I.
+  (def- iterate ((env Env) (st St)) -> (r/Result St str)
+    (let ((it (st-it st)) (p (env-p env)))
+      (match (subproblem env st it)
+        ((r/Err e) (if (st-eye st) (r/Err e) (iterate env (with-eye st (env-n env)))))
+        ((r/Ok o)
+         (let* ((d (at o 0)) (delta (at o 2)) (parts (split (at o 1) env)) (lc (at parts 0)) (n (env-n env)) (m (f64-vec-len lc))
+                (kk (kkt-scaled env it lc (at parts 1) (at parts 2))))
+           (if (and (f64= delta 0.0) (certified-scaled? env kk lc (at parts 1) (at parts 2)))
+             (r/Ok (make-st it (st-b st) lc (at parts 1) (at parts 2) (st-nu st) (st-k st) -1 (st-fresh st) (st-flat st) (st-eye st)))
+             (let* ((meq (env-meq env)) (gd (f64* (env-sf env) (dot (it-g it) 0 d 0 n)))
+                    (viol (violation (it-cv it) meq 0 m 0.0)) (nu (update-nu (st-nu st) lc gd viol delta))
+                    (dd (f64- gd (f64* (f64* (f64- 1.0 delta) viol) nu))))
+               (match (line-search env st it d nu (minf dd (f64* -1.0e-300 1.0)))
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok tr) (advance env st it tr lc parts nu delta))))))))))
+
+  ;; Accepts a trial iterate: BFGS update (reset to the identity when the step stagnates) and stall counters.
+  (def- advance ((env Env) (st St) (it It) (tr It) (lc f64-vec) (parts (tuple f64-vec f64-vec f64-vec)) (nu f64) (delta f64)) -> (r/Result St str)
+    (let* ((p (env-p env)) (n (env-n env)) (m (f64-vec-len lc)) (sf (env-sf env))
+           (s (sub-v (it-x tr) (it-x it))) (y (sub-v (lag tr lc sf m n) (lag it lc sf m n)))
+           (flat (not (f64> (inf-norm s) (f64* 1.0e-13 (f64+ 1.0 (inf-norm (it-x it)))))))
+           (b (if flat (scaled-eye n 1.0 (f64-vec-make (fx* n n) 0.0) 0) (bfgs (st-b st) s y n (st-fresh st))))
+           (stall (if (f64> delta 0.999999) (fx+ (st-stall st) 1) 0)))
+      (r/Ok (make-st tr b lc (at parts 1) (at parts 2) nu (fx+ (st-k st) 1) stall flat
+              (if flat (fx+ (st-flat st) 1) 0) flat))))
+
+  ;; Iterates until convergence (stall = -1), the budget, persistent elastic stalls, or three stagnant steps in a row.
+  (def- run ((env Env) (st St)) -> (r/Result St str)
+    (cond ((fx< (st-stall st) 0) (r/Ok st))
+      ((or (fx>= (st-k st) (env-maxit env)) (fx>= (st-stall st) 8) (fx>= (st-flat st) 3)) (r/Ok st))
+      (t (match (iterate env st)
+           ((r/Err e) (if (fx> (st-k st) 0) (r/Ok st) (r/Err e)))
+           ((r/Ok s2) (run env s2))))))
+
+  ;; Certifies the final iterate in user units; infeasible endpoints are errors, never results.
+  (def- finish ((env Env) (st St)) -> (r/Result c/NlpResult str)
+    (let* ((it (st-it st)) (p (env-p env)) (sf (env-sf env)) (inv (f64/ 1.0 sf)) (meq (env-meq env)) (m (f64-vec-len (st-lam st)))
+           (le (f64-vec-scale (copy-v (st-lam st) 0 meq) inv)) (li (f64-vec-scale (copy-v (st-lam st) meq (fx- m meq)) inv))
+           (zl (f64-vec-scale (st-zl st) inv)) (zu (f64-vec-scale (st-zu st) inv))
+           (k (c/kkt-core p (it-x it) (it-cv it) (it-g it) (it-jac it) le li zl zu)) (tol (env-tol env))
+           (ok (certified? (at k 0) (at k 1) (at k 2) (f64+ (f64+ (l1-norm le) (l1-norm li)) (f64+ (l1-norm zl) (l1-norm zu)))
+                 (fx+ m (f64-vec-len zl)) tol sf)))
+      (if (f64> (at k 0) tol) (r/Err "nlp: SQP did not find a feasible point (locally infeasible or budget exhausted)")
+        (c/nlp-result (it-x it) (it-f it) le li zl zu k (st-k st) ok))))
+
+  ;; Solves min f s.t. ceq=0, cin>=0, lo<=x<=hi from x0 (projected onto the box) by SQP.
+  (def (nlp-solve-sqp a b c) ((prob a) (x0 f64-vec) (opts b) (lim c)) -> (r/Result c/NlpResult str)
+    (match (c/problem-parts prob lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok p)
+       (let ((tol (c/options-tol opts)) (maxit (c/options-iters opts)) (n (c/parts-n p)))
+         (cond ((not (and (f64> tol 0.0) (fx> maxit 0))) (r/Err "nlp: malformed options"))
+           ((not (and (fx= (f64-vec-len x0) n) (c/vfinite? x0))) (r/Err "nlp: invalid starting point"))
+           (t (match (evaluate p (clamp x0 (c/parts-lo p) (c/parts-hi p)))
+                ((r/Err e) (r/Err e))
+                ((r/Ok it)
+                 (let* ((m (f64-vec-len (it-cv it)))
+                        (env (make-env p (ascending (c/parts-lo p)) (ascending (c/parts-hi p)) (c/obj-scale (inf-norm (it-g it))) tol maxit
+                               n (c/parts-meq p) (c/parts-mineq p) (c/parts-lo p) (c/parts-hi p)))
+                        (st (make-st it (scaled-eye n 1.0 (f64-vec-make (fx* n n) 0.0) 0) (f64-vec-make m 0.0) (f64-vec-make n 0.0)
+                              (f64-vec-make n 0.0) 0.0 0 0 t 0 t)))
+                   (match (run env st)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok fin) (finish env fin)))))))))))))
