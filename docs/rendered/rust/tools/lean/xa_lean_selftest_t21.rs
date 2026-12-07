@@ -24,6 +24,36 @@ fn xal_st_t21_extra_bad() -> Val {
             "t21_dyn_rec_measured",
             concat("(trait (Get a) (get-val ((x a) (n i64)) -> i64 (requires (>= n 0)))) (struct One (v i64))", " (def walk ((n i64)) -> i64 (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (get-val (pack-dyn Get (make-One 1)) (- n 1))))", " (impl (Get One) (def get-val ((x One) (n i64)) -> i64 (decreases n) (walk n)))", " (def run ((d (dyn Get))) -> (i64 (>= result 0)) (get-val d 3)) (def main () -> i64 (run (pack-dyn Get (make-One 3))))"),
             "cannot extract contract for walk"
+        ],
+        vec![
+            "t21_rf_bad_cond_capture",
+            "(def f ((y bool) (x (i64 y (cond (y (> y 0)) (t (> y 100)))))) -> (i64 (> result 50)) (if y 51 x))",
+            "cannot extract contract for f"
+        ],
+        vec![
+            "t21_rf_bad_cond_let_capture",
+            "(def f ((y bool) (x (i64 b (let ((y (> b 0))) (cond (y (> b 0)) (t (> b 100))))))) -> (i64 (> result 50)) (if y 51 x))",
+            "cannot extract contract for f"
+        ],
+        vec![
+            "t21_rf_bad_alias_cond_capture",
+            "(type Small (i64 b (let ((y (> b 0))) (cond (y (> b 0)) (t (> b 100)))))) (def f ((y bool) (x Small)) -> (i64 (> result 50)) (if y 51 x))",
+            "cannot extract contract for f"
+        ],
+        vec![
+            "t21_rf_bad_callhead_not",
+            "(def f ((x (i64 not (not (= not 0))))) -> (i64 (not (= result 0))) x)",
+            "purity violation in defun f: disallowed or unmodeled op (x ...)"
+        ],
+        vec![
+            "t21_rf_bad_callhead_fn",
+            "(def max2 ((a i64) (b i64)) -> i64 (if (> a b) a b)) (def h ((x (i64 max2 (= (max2 max2 0) -1)))) -> (i64 (= result 99)) 5)",
+            "purity violation in defun h: disallowed or unmodeled op (x ...)"
+        ],
+        vec![
+            "t21_rf_bad_rp_callhead",
+            "(def max2 ((a i64) (b i64)) -> i64 (if (> a b) a b)) (def h ((x (i64 b (let ((max2 b)) (= (max2 b 0) -1))))) -> (i64 (= result 99)) 5)",
+            "purity violation in defun h: disallowed or unmodeled op (__xa_rf0 ...)"
         ]
     ]
 }
