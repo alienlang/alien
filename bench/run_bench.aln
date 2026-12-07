@@ -999,7 +999,7 @@
           (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout node-bin))
         node-bin))))
 
-;; Resolve Python sys.executable when py-bin is a telemetry wrapper (such as fbpython), validating ownership and permissions.
+;; Resolve Python sys.executable when py-bin is a launcher or telemetry wrapper, validating ownership and permissions.
 (def resolve-real-python (py-bin) (!fs-ro !exec)
   (if (null py-bin)
     nil
