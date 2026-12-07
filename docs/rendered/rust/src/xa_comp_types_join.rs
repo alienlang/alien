@@ -1641,7 +1641,11 @@ pub fn xa_gtyp_nth_front_loop(i: Val, xs: Val, acc: Val) -> Val {
 /// and then with all non-covariant arguments partitioned first. Under `--strict-types` a successful fit then goes through
 /// `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol.
 pub fn xa_gtyp_chk_arg_pairs(hn: Val, args: Val, exps: Val, state: Val, dyn_: Val) -> Val {
-    let r = xa_gtyp_arg_pairs_fit(args, exps, dyn_, 0);
+    let r = if al_truthy(&(xa_nt_gchk_refined_args(args, exps, state, dyn_))) {
+        xa_gtyp_arg_pairs_fit(args, exps, dyn_, 0)
+    } else {
+        None
+    };
     if (head(r) < 0) {
         xa_gtyp_strict_pid_fix(hn, args, exps, state, tail(r))
     } else {

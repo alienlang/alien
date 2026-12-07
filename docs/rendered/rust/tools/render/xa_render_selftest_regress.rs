@@ -1117,7 +1117,11 @@ pub fn xar_st_neon_r1_r9(td: Val) -> Val {
                                 sys_exec(vec![nodeb, "-"], concat(r8_js, "\nconsole.log(main().map(String).join(','));\n"))
                             };
                             let ok8j = ((head(jr8) == 0) && (xar_trim(head(tail(jr8))) == "2,2.5"));
-                            let txt_ok = if al_truthy(&(xar_str_contains_p(r2_rs, "pub fn al_toplevel()"))) {
+                            let txt_ok = if al_truthy(&(xar_st_m_chk(
+                                    r2_rs,
+                                    _has("#[repr(transparent)]", "pub struct Score(pub i64);"),
+                                    _no("newtype(", "al_toplevel")
+                                ))) {
                                 if al_truthy(&(xar_str_contains_p(r2_erl, "[quasiquote, ['+', [unquote, X], 1]]"))) {
                                     if al_truthy(&(xar_str_contains_p(r2_go, "alList(alSym(\"unquote\"), alUnquote(x))"))) {
                                         if al_truthy(&(xar_st_m_chk(r3_ts, _has("adt.core.unwrapOr(adt.core.Some(7n), 0n)"), _no("import adt = adt.core;")))) {

@@ -1684,6 +1684,16 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeEvalTraitCheckForm(args, lenv, genv)
 	case alSym("__xae_b_ref_all"):
 		return xaeT12eEvalRefAllD(args, lenv, genv, d)
+	case alSym("__xae_b_nt_ok_p"):
+		return xaeT21aEvalNtOkP(args, lenv, genv, d)
+	case alSym("newtype"):
+		if (alTruthy(xaeLenvFind(hd, lenv)) || alHas(xaeGenvBindings(genv), hd)) {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		} else if (pairp(args) && pairp(alTail(args))) {
+			return xaeRaise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
+		} else {
+			return xaeEvalNontopDeclD(hd, args, lenv, genv, d)
+		}
 	case alSym("match"):
 		return xaeEvalMatchD(args, lenv, genv, d)
 	case alSym("recv-match"):
@@ -1972,6 +1982,7 @@ func xaeThreadBadHeadP(hn any) any {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
+		alEqual(hn, "newtype") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "trait") ||
 		alEqual(hn, "impl") ||

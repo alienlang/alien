@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Through any, equal compares base values; one type compares normally.
+(newtype UserId i64)
+(def- as-any (x) x)
+(def main () (list (equal (make-userid 1) (make-userid 1)) (equal (as-any (make-userid 2)) 2)))

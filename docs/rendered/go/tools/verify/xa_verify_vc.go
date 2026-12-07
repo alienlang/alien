@@ -2060,7 +2060,13 @@ func xanVcCondEqBrs(brs any, tacc any, facc any) any {
 				(alEq(kb, alSym("bool")) || alEq(kb, alSym("null")))) ||
 			(alEq(xanT12SymView(ka), alSym("sym")) && alEq(xanT12SymView(kb), alSym("sym"))) ||
 			(alEq(xanT12SymView(xanStripUtd(ka)), alSym("sym")) && alEq(xanT12SymView(kb), alSym("sym"))) ||
-			(alEq(xanT12SymView(ka), alSym("sym")) && alEq(xanT12SymView(xanStripUtd(kb)), alSym("sym")))) {
+			(alEq(xanT12SymView(ka), alSym("sym")) && alEq(xanT12SymView(xanStripUtd(kb)), alSym("sym"))) ||
+			(pairp(ka) &&
+				alEq(alHead(ka), alSym("tparam")) &&
+				(alEq(kb, alSym("bool")) || alEq(kb, alSym("null")) || alEq(xanT12SymView(kb), alSym("sym")))) ||
+			(pairp(kb) &&
+				alEq(alHead(kb), alSym("tparam")) &&
+				(alEq(ka, alSym("bool")) || alEq(ka, alSym("null")) || alEq(xanT12SymView(ka), alSym("sym"))))) {
 			return xanVcCondEqBrs(
 				alTail(brs),
 				alCons(xanStAddTeq(st0, a, v2), tacc),
@@ -2667,6 +2673,7 @@ func xanVcCondListPred(op any, brs any, tacc any, facc any) any {
 				return xanVcCondListPred(op, alTail(brs), alCons(ge1, tacc), alCons(eq0, facc))
 			}
 		} else if (alTruthy(xanUnionKindP(xanStripUtd(k))) ||
+			(pairp(xanStripUtd(k)) && alEq(alHead(xanStripUtd(k)), alSym("tparam"))) ||
 			(alEq(op, alSym("pairp")) &&
 				(alTruthy(xanOptKindP(xanStripUtd(k))) || alTruthy(xanNonnullValidatedKindP(xanStripUtd(k)))))) {
 			sp := xanVcSplitTypePredOne(op, vid, k, st)

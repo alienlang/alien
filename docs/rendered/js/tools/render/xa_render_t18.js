@@ -1229,6 +1229,7 @@ function xarT18Walk(e, index, used, lang) {
       al_eq(h, sym("struct")) ||
       al_eq(h, sym("defstruct")) ||
       al_eq(h, sym("data")) ||
+      al_eq(h, sym("newtype")) ||
       al_eq(h, sym("import")) ||
       al_eq(h, sym("export")))) {
       return e;

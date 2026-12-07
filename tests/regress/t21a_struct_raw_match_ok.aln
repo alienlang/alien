@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; match on a raw struct with newtype fields binds wrapped field reads.
+(newtype Meters f64)
+(struct Pt (x Meters) (y Meters))
+(def- sum ((p Pt)) -> f64 (match p ((Pt a b) (f64+ (meters-val a) (meters-val b)))))
+(def main () (sum (make-pt (make-meters 1.25) (make-meters 2.0))))

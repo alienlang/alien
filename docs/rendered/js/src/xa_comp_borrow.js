@@ -71,7 +71,9 @@ function xaBorHeadP(s) {
  * one (`(&vec i64)`).
  */
 function xaBorTypeP(typ) {
-  if ((symbolp(typ) && (!(typ === null)))) {
+  if (al_truthy(xaNtNtbP(typ))) {
+    return true;
+  } else if ((symbolp(typ) && (!(typ === null)))) {
     return xaBorHeadP(stringDowncase(al_str(typ)));
   } else if ((pairp(typ) && symbolp(head(typ)) && (!(head(typ) === null)))) {
     return xaBorHeadP(stringDowncase(al_str(head(typ))));
@@ -91,7 +93,9 @@ function xaBorTail(s) {
  * `(record ...)`. Any other type is returned unchanged.
  */
 function xaBorErase(typ) {
-  if ((xaBorTypeP(typ) === null)) {
+  if (al_truthy(xaNtNtbP(typ))) {
+    return nth(1n, typ);
+  } else if ((xaBorTypeP(typ) === null)) {
     return typ;
   } else if (pairp(typ)) {
     return cons(stringToSymbol(xaBorTail(head(typ))), tail(typ));
@@ -146,7 +150,7 @@ function xaBorValidBangP(bang) {
  * `Type error: invalid borrow type <t>` for a malformed one.
  */
 function xaBorBase(typ) {
-  const bang = xaBorToBang(typ);
+  const bang = (al_truthy(xaNtNtbP(typ)) ? xaBorToBang(nth(2n, typ)) : xaBorToBang(typ));
   if (al_truthy(xaBorValidBangP(bang))) {
     return xaTypeUniqueBase(bang);
   } else {

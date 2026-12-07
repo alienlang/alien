@@ -342,6 +342,7 @@ func xaGtypEvalSym(expr any, env any, state any, dyn any) any {
 	} else if alEq(expr, true) {
 		return alCons("bool", dyn)
 	} else {
+		_n := xaNtChkPredValue(nm, alVecRef(state, 3))
 		return xaGtypFnRefType(nm, state, dyn)
 	}
 }
@@ -898,6 +899,7 @@ func xaGtypChkRet(expr any, env any, exp any, state any, dyn any) any {
 	er := xaGtypEval(expr, env, nil, state, dyn)
 	tr := alHead(er)
 	dyn1 := alTail(er)
+	_nt := func() any { if (exp == nil) { return true }; return xaNtGchkRefined(tr, exp, state, dyn1) }()
 	if ((exp == nil) && (xaGtypEffClaimNegP(tr, alHead(dyn1)) == nil)) {
 		return dyn1
 	} else {
@@ -3627,7 +3629,10 @@ func xaInferTypesModCore(mod any, doChk any, doF64abi any, defer_ any) any {
 		},
 	)
 	fixp0 := xaCmodXcmfixparams(mod)
-	if ((hasexp == nil) && (untyped_ho == nil) && (xaCmodO2P(mod) == nil)) {
+	if ((hasexp == nil) &&
+		(untyped_ho == nil) &&
+		(xaCmodO2P(mod) == nil) &&
+		(xaNteNeededP(st0pre) == nil)) {
 		if (fixp0 == nil) {
 			return alCons(mod, nil)
 		} else {
@@ -3772,9 +3777,9 @@ func xaInferTypesModCore(mod any, doChk any, doF64abi any, defer_ any) any {
 		if alTruthy(alHead(okc)) {
 			v := alTail(alTail(alTail(mod)))
 			mod1 := xaCmodWithV(mod, alPut(v, 17, alTail(synced)))
-			mod2 := xaCmodSetTyptbl(mod1, []any{ft2, st0})
+			mod2 := func() any { if (alTruthy(xaNteNeededP(st0)) && (xaSbHasP(" ?nt_erased", st0) == nil)) { return xaNteFinish(xaNteCmodWith(mod1, ft2, st0)) }; return xaCmodSetTyptbl(mod1, []any{ft2, st0}) }()
 			mod3 := xaStripLetAnnMod(mod2)
-			return alCons(func() any { if (alTruthy(doF64abi) && (notc == nil)) { return xaO2AttachF64abi(mod3) }; return mod3 }(), alTail(okc))
+			return alCons(xaNteAssertDone(func() any { if (alTruthy(doF64abi) && (notc == nil)) { return xaO2AttachF64abi(mod3) }; return mod3 }()), alTail(okc))
 		} else {
 			return alCons(mod, nil)
 		}

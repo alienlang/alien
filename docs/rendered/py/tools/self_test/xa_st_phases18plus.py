@@ -3803,6 +3803,7 @@ def xat_run_phase21_body(dm, cfg, td):
                 xat_p21_thread_run(dm, comp, eval_bin, td),
                 xat_p21_fmt_cli_run(cfg.get("cli"), td),
                 xat_p21_defmacro_run(dm, cfg, td),
+                xat_t21a_run(cfg, td),
                 xat_p21_seed_check(bp1)
             ]
         )

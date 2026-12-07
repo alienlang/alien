@@ -615,6 +615,7 @@ function xalScanAtomHead(s, e, n, depth, hst, hkind, hname, pc, defuns, ldefuns,
       return xalScanLoop(s, e, n, depth, null, 7n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, xalDeclStart(mstTr, "export"));
     } else if ((al_equal(tok, "struct") ||
       al_equal(tok, "defstruct") ||
+      al_equal(tok, "newtype") ||
       al_equal(tok, "data") ||
       al_equal(tok, "type") ||
       al_equal(tok, "trait") ||

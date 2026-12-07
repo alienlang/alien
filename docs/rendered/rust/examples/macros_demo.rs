@@ -39,6 +39,10 @@ pub type DemoAtom = Option<AlienVal<(Symbol, AlienInt, String, Vec<AlienInt>, (S
 /// Strict top-level entry in the demo summary list.
 pub type DemoRow = AlienVal<(Symbol, Vec<DemoAtom>)>;
 
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Score(pub i64);
+
 /// Increments a number by 1; used as a bare-symbol step in some-> demos.
 // local
 fn inc(n: i64) -> i64 {
@@ -309,7 +313,7 @@ pub fn demo() -> Vec<DemoRow> {
     let k = as_to_(3, n, (n + 7), (n * 2), (100 - n));
     let l = cond_to_(10, (2 > 1), 5, (2 < 1), 99, true, dbl);
     let m = and_let_star_((x(lookup_pos(scores, "alpha")))(y(safe_half(x))), (x + y));
-    let nt = score_val(make_score(42));
+    let nt = Score(42).0;
     let lr = {
         // let-result: short-circuits on Err
         let x = check_pos_res(7)?;
@@ -371,9 +375,5 @@ pub fn demo() -> Vec<DemoRow> {
     let r5: Vec<DemoAtom> = vec![sym("card-label"), al_at(card, 0), sym("boosted"), boosted, sym("split-sum"), split_sum];
     let r6: Vec<DemoAtom> = demo_t18a(scores);
     vec![sym("macros-ok"), r1, r2, r3, r4, r5, r6]
-}
-
-pub fn al_toplevel() {
-    newtype(score, i64);
 }
 

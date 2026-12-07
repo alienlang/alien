@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -81,28 +81,6 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alVecGetOr(v any, i any, d any) any {
-	xs, ok := v.([]any)
-	if !ok {
-		panic("vec-get-or: expected vec")
-	}
-	var idx int64
-	switch iv := i.(type) {
-	case int64:
-		idx = iv
-	case int:
-		idx = int64(iv)
-	default:
-		panic("vec-get-or: expected integer index")
-	}
-	if idx < 0 {
-		idx += int64(len(xs))
-	}
-	if idx < 0 || idx >= int64(len(xs)) {
-		return d
-	}
-	return xs[idx]
-}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -164,17 +142,6 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
-func alMapGetOr(m any, k any, d any) any {
-	mp, ok := m.(map[any]any)
-	if !ok {
-		panic("map-get-or: expected map")
-	}
-	if v, found := mp[k]; found {
-		return v
-	}
-	return d
-}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -184,7 +151,6 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Recognizes parameterized `vec` heads (bare, `!` unique, `&` borrowed) whose 3-element form carries a length slot.
 func xalT21VecHeadP(hs string) bool {
@@ -744,7 +710,7 @@ func xalT21DefsLinksTypes(defs any, links any, acc any) any {
 	}
 }
 
-// Extracts the type-position worklist of a parsed XIF1 metadata record `f`.
+// Extracts the type-position worklist of a parsed XIF1 metadata record `f` (a `__xa_newtype_meta` contributes its base type).
 func xalT21MetaFormTypes(f any) any {
 	h := stringDowncase(alStr(alHead(f)))
 	ml := xalListLen(f)
@@ -802,6 +768,12 @@ func xalT21MetaFormTypes(f any) any {
 			func() any { if (ml >= 6) { return nth(5, f) }; return nil }(),
 			nil,
 		)
+	} else if alEqual(h, "__xa_newtype_meta") {
+		if (ml >= 5) {
+			return []any{nth(4, f)}
+		} else {
+			return nil
+		}
 	} else {
 		return nil
 	}
@@ -922,138 +894,6 @@ func xalT21IfaceOkP(metas XalStrlist, sigs XalVeclist) bool {
 		alTruthy(func() any { if alTruthy(xalT15MemberP(xalT21MarkerStr(), metas)) { return true }; return (!(alTruthy(xalT21MetasNeedMarkerP(metas)) || alTruthy(xalT21SigsNeedMarkerP(sigs)))) }()))
 }
 
-// Classifies one producer interface record: `2` (has `t21` marker), `1` (valid without `t21`), or `-1` (missing `t21`).
-func xalT21ProducerStatus(rec []any) int64 {
-	metas := alAt(rec, 1)
-	sigs := alAt(rec, 2)
-	if alTruthy(xalT15MemberP(xalT21MarkerStr(), metas)) {
-		return 2
-	} else if (alTruthy(xalT21MetasNeedMarkerP(metas)) || alTruthy(xalT21SigsNeedMarkerP(sigs))) {
-		return -1
-	} else {
-		return 1
-	}
-}
-
-// Builds the per-producer Wave-T21 status cache (`idx -> 1|2|-1`) stored in `ictx` slot 6.
-func xalT21StatusMap(imap XalIdxvecmap, ks XalIntlist, acc XalIdxintmap) XalIdxintmap {
-	if (ks == nil) {
-		return acc
-	} else {
-		u := alHead(ks)
-		rec := alGet(imap, u)
-		return xalT21StatusMap(
-			imap,
-			alTail(ks),
-			alPut(acc, u, func() any { if alTruthy(rec) { return xalT21ProducerStatus(rec) }; return 1 }()),
-		)
-	}
-}
-
-// Formats the exact Section 7.1 missing-marker diagnostic for producer unit `u`.
-func xalT21MissingErr(u int64) string {
-	return alCat("cross-unit interface of ", alStr(u), " uses Wave-T21 records without the t21 marker")
-}
-
-// Validates producer `u` directly against `imap` before flattening metadata, raising on a missing `t21` marker.
-func xalT21ChkProducer(u int64, imap XalIdxvecmap) bool {
-	rec := alGet(imap, u)
-	if (alTruthy(rec) && (xalT21ProducerStatus(rec) == -1)) {
-		panic(xalT21MissingErr(u))
-	} else {
-		return true
-	}
-}
-
-// Validates producer `u` using the cached status map in `ictx` slot 6 (or `imap`), raising on a missing `t21` marker.
-func xalT21ChkProducerCtx(u int64, ictx []any) bool {
-	stmap := alVecGetOr(ictx, 6, nil)
-	if (stmap == nil) {
-		return xalT21ChkProducer(u, alAt(ictx, 0))
-	} else if (alMapGetOr(stmap, u, 1) == -1) {
-		panic(xalT21MissingErr(u))
-	} else {
-		return true
-	}
-}
-
-// True when producer `u`'s interface carries `(__xa_xif_feat "t21")`.
-func xalT21ProducerHasMarkerP(u int64, ictx []any) bool {
-	stmap := alVecGetOr(ictx, 6, nil)
-	if (stmap == nil) {
-		rec := alGet(alAt(ictx, 0), u)
-		return ((!(rec == nil)) && alTruthy(xalT15MemberP(xalT21MarkerStr(), alAt(rec, 1))))
-	} else {
-		return (alMapGetOr(stmap, u, 1) == 2)
-	}
-}
-
-// Partitions sorted signature names by their producing unit index, adding every signature producer to `pset`.
-func xalT21GroupSigs(snames XalStrlist, smap XalVecmap, pset XalIdxset, psigs map[int64]XalStrlist) any {
-	if (snames == nil) {
-		return alCons(pset, psigs)
-	} else {
-		nm := alHead(snames)
-		rec := alGet(smap, nm)
-		u := alAt(rec, 0)
-		return xalT21GroupSigs(
-			alTail(snames),
-			smap,
-			alPut(pset, u, true),
-			alPut(psigs, u, alCons(nm, alMapGetOr(psigs, u, nil))),
-		)
-	}
-}
-
-// Emits `(xif-unit <idx> <t21-p>)` followed by that producer's metadata and sorted signatures for each producer in `pids`.
-func xalT21EmitGroups(pids XalIntlist, mset XalIdxset, psigs map[int64]XalStrlist, ictx []any, acc XalStrlist) XalStrlist {
-	if (pids == nil) {
-		return acc
-	} else {
-		u := alHead(pids)
-		_chk := xalT21ChkProducerCtx(u, ictx)
-		imap := alAt(ictx, 0)
-		smap := alAt(ictx, 2)
-		umRev := func() any { if alHas(mset, u) { return xalXifMetaItemsOne(alAt(alGet(imap, u), 1), nil) }; return nil }()
-		usRev := xalXifSigItems(reverse(alMapGetOr(psigs, u, nil)), smap, nil)
-		if ((umRev == nil) && (usRev == nil)) {
-			return xalT21EmitGroups(alTail(pids), mset, psigs, ictx, acc)
-		} else {
-			hdr := alCat("(xif-unit ", alStr(u), func() any { if alTruthy(xalT21ProducerHasMarkerP(u, ictx)) { return " t)\n" }; return " nil)\n" }())
-			return xalT21EmitGroups(
-				alTail(pids),
-				mset,
-				psigs,
-				ictx,
-				append(usRev, append(umRev, alCons(hdr, acc))),
-			)
-		}
-	}
-}
-
-// Shared producer-grouped serializer for `xal-xif-meta-text-for` (phase-2 metadata imports; pins stay outside groups).
-func xalT21MetaTextFor(mods XalIdxset, ictx []any) string {
-	pids := xalXifSortFx(mapKeys(mods))
-	items := func() any { if (pids == nil) { return nil }; return xalT21EmitGroups(pids, mods, map[any]any{}, ictx, nil) }()
-	if (items == nil) {
-		return ""
-	} else {
-		return bytesConcat(alCons("(", append(reverse(items), []any{")\n"})))
-	}
-}
-
-// Shared producer-grouped serializer for `xal-xif-text-of` (both metadata and signatures grouped per producer; `xif-ustd` outside).
-func xalT21TextOf(mods XalIdxset, snames XalStrlist, uItems XalStrlist, ictx []any) string {
-	sg := xalT21GroupSigs(snames, alAt(ictx, 2), mods, map[any]any{})
-	pids := xalXifSortFx(mapKeys(alHead(sg)))
-	gItems := func() any { if (pids == nil) { return nil }; return xalT21EmitGroups(pids, mods, alTail(sg), ictx, nil) }()
-	if ((gItems == nil) && (uItems == nil)) {
-		return ""
-	} else {
-		return bytesConcat(alCons("(", append(reverse(gItems), append(reverse(uItems), []any{")\n"}))))
-	}
-}
-
 // Verifies linear-length grammar, budgets, canonical bounds, record C9 rejection, and `t21` marker validation.
 func xalT21StGrammar() *string {
 	okStubs := []any{
@@ -1082,9 +922,17 @@ func xalT21StGrammar() *string {
 		return "Self-test failed: XIF1 rejected a valid Pillar C linear-length stub"
 	} else if (!(alTruthy(xalT21StAllStubsP(badStubs, nil)))) {
 		return "Self-test failed: XIF1 accepted an invalid Pillar C linear-length stub"
+	} else if (!((xalErrOf(xalXifParse(xalT21StNtXif("(+ 2 3)"))) == nil) &&
+		alTruthy(xalErrOf(xalXifParse(xalT21StNtXif("(* 1048576 (* 2 3))")))))) {
+		return "Self-test failed: XIF1 newtype base type skipped Pillar C linear-length validation"
 	} else {
 		return nil
 	}
+}
+
+// One-newtype XIF1 interface (marker plus a `__xa_newtype_meta` whose base is `(vec i64 <len>)`).
+func xalT21StNtXif(lenSrc string) string {
+	return alCat("XIF1\nT big\nM (__xa_xif_feat \"t21\")\nM (__xa_newtype_meta \"big\" 0 () (vec i64 ", lenSrc, ") \"val\" nil)\n")
 }
 
 // Checks that every stub in `xs` matches expected validity `want`.
@@ -1170,7 +1018,7 @@ func xalT21StProvenance() *string {
 	)
 	errMiBad := xaTry(
 		func() any {
-			return xalXifMetaItems([]any{0}, imapMBad, nil)
+			return xalXifMetaItems([]any{0}, ictxMBad, nil)
 		},
 	)
 	errSelBad := xaTry(

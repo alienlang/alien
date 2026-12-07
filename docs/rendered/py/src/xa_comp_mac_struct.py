@@ -1284,7 +1284,8 @@ def xa_mac_top_needs_p(forms):
                 al_equal(hn, "export-c") or
                 al_equal(hn, "__xa_type_meta") or
                 al_equal(hn, "__xa_struct_meta") or
-                al_equal(hn, "__xa_data_meta")):
+                al_equal(hn, "__xa_data_meta") or
+                al_equal(hn, "__xa_newtype_meta")):
                 return xa_mac_top_needs_p(tail(forms))
             elif (al_equal(hn, "defun") or al_equal(hn, "defun-local")):
                 sig = xa_split_defun_sig(tail(tail(tail(f))))
@@ -1612,6 +1613,9 @@ def xa_mac_collect_hdrs(forms, stbl, alltp):
                 tparams = (nth(6, f) if pairp(tail(tail(tail(tail(tail(tail(f))))))) else None)
                 st1 = xa_avl_put(("__typ_decl:" + nstr), [None, ntparams, tparams], stbl)
                 return xa_mac_collect_hdrs(tail(forms), st1, xa_str_list_to_avl(tparams, alltp))
+            elif (al_equal(hn, "__xa_newtype_meta") and al_truthy(xa_nt_meta_form_p(f))):
+                st1 = xa_avl_put(("__typ_decl:" + nth(1, f)), [None, nth(2, f), nth(3, f)], stbl)
+                return xa_mac_collect_hdrs(tail(forms), st1, xa_str_list_to_avl(xa_nt_plain_tps(nth(3, f), None), alltp))
             elif al_equal(hn, "__xa_data_meta"):
                 tname = nth(1, f)
                 ntparams = (nth(4, f) if (pairp(tail(tail(tail(tail(f))))) and numberp(nth(4, f))) else 0)
@@ -1631,7 +1635,9 @@ def xa_mac_collect_bodies(forms, stbl):
         f = head(forms)
         if (pairp(f) and symbolp(head(f))):
             hn = str(head(f))
-            if (al_equal(hn, "defstruct") or al_equal(hn, "struct")):
+            if al_truthy(xa_nt_carrier_p(f)):
+                return xa_mac_collect_bodies(tail(forms), stbl)
+            elif (al_equal(hn, "defstruct") or al_equal(hn, "struct")):
                 _pchk = (
                     True
                     if (al_truthy(xa_proper_list_p(f)) and pairp(tail(f)))
@@ -1680,7 +1686,7 @@ def xa_mac_collect_bodies(forms, stbl):
 # Two-pass entry point collecting all `defstruct`/`struct`/`data` declarations before macro expansion.
 def xa_mac_collect_structs(forms, stbl):
     st1 = xa_mac_collect_hdrs(forms, stbl, None)
-    return xa_mac_collect_bodies(forms, st1)
+    return xa_nt_collect_bodies(forms, xa_nt_collect_bases(forms, st1))
 
 # Extracts the ordered list of field name symbols from a struct or variant field-spec list.
 def xa_mac_struct_fnames(fields, acc):
@@ -1700,11 +1706,18 @@ def xa_mac_struct_mk_params(fields, acc):
 
 # Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
 # which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
-def xa_mac_struct_update_fields(i, count, updated, refop, acc):
+def xa_mac_struct_update_fields(i, count, updated, refop, fts, stbl, acc):
     if (i > count):
         return reverse(acc)
     else:
-        return xa_mac_struct_update_fields((i + 1), count, updated, refop, cons((sym("__xa_snv") if al_equal(i, updated) else [refop, sym("__xa_sv"), i]), acc))
+        return xa_mac_struct_update_fields((i + 1), count, updated, refop, (tail(fts) if pairp(fts) else None), stbl, cons(
+            (
+                sym("__xa_snv")
+                if al_equal(i, updated)
+                else xa_nt_raw_read(refop, i, (head(fts) if pairp(fts) else None), stbl)
+            ),
+            acc
+        ))
 
 # Wraps a generated struct/ADT function name with generic type parameters when `tpsyms` is non-empty.
 def xa_mac_gen_hdr(sym0, tpsyms):
@@ -1751,7 +1764,7 @@ def xa_mac_gen_defun_pure(sym0, tpsyms, params, rett, body):
 
 # Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
 # ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
-def xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, idx, accop, mkop, tag, nf, acc):
+def xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, idx, accop, mkop, tag, nf, allf, stbl, acc):
     if (fields is None):
         return acc
     else:
@@ -1761,7 +1774,7 @@ def xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, idx, accop, mkop, tag, 
         updsym = string_to_symbol((nstr + ("-with-" + fstr)))
         hastyp = (pairp(sp) and pairp(tail(sp)))
         accfn = (
-            xa_mac_gen_defun_pure(accsym, tpsyms, [[sym("__xa_sv"), ptsym]], xa_ref_acc_ret(sp), [accop, sym("__xa_sv"), idx])
+            xa_mac_gen_defun_pure(accsym, tpsyms, [[sym("__xa_sv"), ptsym]], xa_ref_acc_ret(sp), xa_nt_raw_read(accop, idx, sp, stbl))
             if al_truthy(hastyp)
             else [
                 sym("defun"),
@@ -1770,7 +1783,10 @@ def xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, idx, accop, mkop, tag, 
                 [accop, sym("__xa_sv"), idx]
             ]
         )
-        upd_body = cons(mkop, cons([sym("quote"), tag], xa_mac_struct_update_fields(1, nf, idx, accop, None)))
+        upd_body = cons(
+            mkop,
+            cons([sym("quote"), tag], xa_mac_struct_update_fields(1, nf, idx, accop, allf, stbl, None))
+        )
         updfn = (
             xa_mac_gen_defun(updsym, tpsyms, [[sym("__xa_sv"), ptsym], xa_ref_upd_param(sp, sym("__xa_snv"))], ptsym, upd_body)
             if al_truthy(hastyp)
@@ -1783,7 +1799,7 @@ def xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, idx, accop, mkop, tag, 
                 upd_body
             ]
         )
-        return xa_mac_struct_field_fns(nstr, ptsym, tpsyms, tail(fields), (idx + 1), accop, mkop, tag, nf, cons(updfn, cons(accfn, acc)))
+        return xa_mac_struct_field_fns(nstr, ptsym, tpsyms, tail(fields), (idx + 1), accop, mkop, tag, nf, allf, stbl, cons(updfn, cons(accfn, acc)))
 
 # Expands `defstruct`/`struct` into `__xa_struct_meta`, constructor (raw-f64/raw-i64 when eligible),
 # predicate, and accessors.
@@ -1828,7 +1844,7 @@ def xa_mac_expand_defstruct(form, stbl, acc):
         ]
     ]))
     predfn = [sym("defun"), predsym, [sym("v")], sym("->"), sym("bool"), predbody]
-    return xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, 1, accop, mkop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))))
+    return xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, 1, accop, mkop, tag, nf, fields, stbl, cons(predfn, cons(mkfn, cons(metafn, acc))))
 
 # Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
 def xa_mac_data_field_fns(vname, tsym, tpsyms, tagk, nf, fspecs, idx, tpset, stbl, acc):

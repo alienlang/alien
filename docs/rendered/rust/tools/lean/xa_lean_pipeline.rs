@@ -67,38 +67,41 @@ pub fn xal_thread_bad_head_p(hn: Val) -> Val {
                                                                                         (
                                                                                             (hn == "defstruct") ||
                                                                                             (
-                                                                                                (hn == "data") ||
+                                                                                                (hn == "newtype") ||
                                                                                                 (
-                                                                                                    (hn == "module") ||
+                                                                                                    (hn == "data") ||
                                                                                                     (
-                                                                                                        (hn == "import") ||
+                                                                                                        (hn == "module") ||
                                                                                                         (
-                                                                                                            (hn == "export") ||
+                                                                                                            (hn == "import") ||
                                                                                                             (
-                                                                                                                (hn == "setq") ||
+                                                                                                                (hn == "export") ||
                                                                                                                 (
-                                                                                                                    (hn == "defvar") ||
+                                                                                                                    (hn == "setq") ||
                                                                                                                     (
-                                                                                                                        (hn == "while") ||
+                                                                                                                        (hn == "defvar") ||
                                                                                                                         (
-                                                                                                                            (hn == "with-arena") ||
+                                                                                                                            (hn == "while") ||
                                                                                                                             (
-                                                                                                                                (hn == "catch-return") ||
+                                                                                                                                (hn == "with-arena") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "return-val") ||
+                                                                                                                                    (hn == "catch-return") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "values") ||
+                                                                                                                                        (hn == "return-val") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "future") ||
+                                                                                                                                            (hn == "values") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "map") ||
+                                                                                                                                                (hn == "future") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "->>") ||
+                                                                                                                                                    (hn == "map") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "quasiquote") ||
+                                                                                                                                                        (hn == "->>") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "unquote") ||
-                                                                                                                                                            ((hn == "unquote-splicing") || ((hn == "defmacro") || ((hn == "nil") || (hn == "t"))))
+                                                                                                                                                            (hn == "quasiquote") ||
+                                                                                                                                                            (
+                                                                                                                                                                (hn == "unquote") ||
+                                                                                                                                                                ((hn == "unquote-splicing") || ((hn == "defmacro") || ((hn == "nil") || (hn == "t"))))
+                                                                                                                                                            )
                                                                                                                                                         )
                                                                                                                                                     )
                                                                                                                                                 )
@@ -1256,7 +1259,8 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
     xal_let_ok_or(
         xal_fail_mv4,
         (_internal((if al_truthy(&(xal_has_sym_loop(vec![forms0], sym("__xat_match_field")))) { cons(None, "Type error: reserved ADT field marker") } else { (if (!(xal_t15_find_sym(vec![forms0], "__xal_t18_")).is_none()) { cons(None, "Reserved extractor name is not allowed in source: __xal_t18_") } else { cons(true, None) }) })))(
-            rf0(xal_t21_refine_desugar(forms0)),
+            t21af(xal_t21a_desugar(forms0)),
+            rf0(xal_t21_refine_desugar(t21af)),
             t18f(xal_t18a_desugar(xal_mv_box_forms(rf0))),
             nforms(
                 if al_truthy(&(xal_mnorm_needed_p(t18f, None))) {
@@ -1277,7 +1281,7 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
         ),
         {
             let parsed = tail(pinfo);
-            let (defuns, tdecls, laws, def_map, tenv0, top_other) = xal_collect_parsed_loop(
+            let (defuns, tdecls0, laws, def_map, tenv00, top_other) = xal_collect_parsed_loop(
             parsed,
             None,
             None,
@@ -1289,6 +1293,7 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
             HashMap::new(),
             HashMap::new()
         );
+            let (tdecls, tenv0) = xal_t21a_resolve_tenv(tdecls0, tenv00);
             let tenv = xal_tenv_with_rmap(tenv0, al_at(t15, 2));
             let vres = xal_translate_validate(tdecls, defuns, laws, top_other, tenv);
             if head(vres).is_none() {
@@ -3574,7 +3579,7 @@ fn xal_t9c_mts_sfields(fs: Val, acc: Vec<Val>) -> (bool, Val) {
         (!head(head(fs)).is_none()))) {
         cons(None, None)
     } else {
-        xal_t9c_mts_sfields(tail(fs), cons(nth(1, head(fs)), acc))
+        xal_t9c_mts_sfields(tail(fs), cons(xal_t21a_strip_ntbase(nth(1, head(fs))), acc))
     }
 }
 
@@ -3586,7 +3591,7 @@ fn xal_t9c_flat_fields(fs: Val, acc: Vec<Val>) -> Vec<Val> {
     } else if (pairp(head(fs)) && pairp(head(head(fs)))) {
         xal_t9c_flat_fields(tail(fs), xal_rev_append(xal_t9c_flat_fields(head(fs), None), acc))
     } else {
-        xal_t9c_flat_fields(tail(fs), cons(head(fs), acc))
+        xal_t9c_flat_fields(tail(fs), cons(xal_t21a_flat_field(head(fs)), acc))
     }
 }
 

@@ -698,7 +698,7 @@ pub fn xar_erl_collect_type_aliases_loop(forms: Val, env: Val, stbl: Val, pos_pf
                 let menv = xar_erl_env_with_mod(env, mlow, HashMap::new(), HashMap::new());
                 let (sub_entries, seen1) = xar_erl_collect_type_aliases_loop(tail(tail(f)), menv, stbl, cpfx, 0, builtins, seen, None);
                 xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen1, xar_rev_append(sub_entries, acc))
-            } else if ((hn == "type") &&
+            } else if (((hn == "type") || (hn == "newtype")) &&
                 (flen >= 3) &&
                 (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
                 let (_tsym, traw, tparams0) = xar_split_type_hdr(head(tail(f)));
@@ -710,10 +710,19 @@ pub fn xar_erl_collect_type_aliases_loop(forms: Val, env: Val, stbl: Val, pos_pf
                 let ta_key = concat(tatom, "/", arity.to_string());
                 let pos_key = concat(pos_pfx, idx.to_string());
                 let dup_tp = xar_erl_tparams_dup_p(tparams, HashMap::new());
+                let raw_tgt = head(tail(tail(f)));
+                let tgt = if (hn == "newtype") {
+                    {
+                        let (bc, _a) = xar_t21a_unwrap_base(raw_tgt, stbl, xar_env_to_mod_ctx(env));
+                        bc
+                    }
+                } else {
+                    raw_tgt
+                };
                 if (al_truthy(&(dup_tp)) || seen.contains_key(ta_key) || builtins.contains_key(ta_key)) {
                     xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen, acc)
                 } else {
-                    xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, map_put(seen, ta_key, true), cons(vec![ta_key, pos_key, tparams, head(tail(tail(f))), env, tparams0], acc))
+                    xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, map_put(seen, ta_key, true), cons(vec![ta_key, pos_key, tparams, tgt, env, tparams0], acc))
                 }
             } else {
                 xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen, acc)
@@ -868,6 +877,9 @@ pub fn xar_erl_render_forms_loop(forms: Val, env: Val, stbl: Val, docs: Val, doc
                 (flen >= 3) &&
                 (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
                 let tdecl = xar_erl_render_type_alias(f, env, stbl, doc, annotate, concat(pos_pfx, idx.to_string()));
+                xar_erl_render_forms_loop(rem, env, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, cons(tdecl, type_acc), fn_acc, top_acc)
+            } else if al_truthy(&(xar_t21a_newtype_form_p(f))) {
+                let tdecl = xar_t21a_render_erl_decl(f, env, stbl, doc, annotate, concat(pos_pfx, idx.to_string()));
                 xar_erl_render_forms_loop(rem, env, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, cons(tdecl, type_acc), fn_acc, top_acc)
             } else if ((hn == "defvar") && (flen >= 2) && symbolp(head(tail(f)))) {
                 let raw = head(tail(f)).to_string();

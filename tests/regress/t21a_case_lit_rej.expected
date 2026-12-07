@@ -1,0 +1,1 @@
+COMPILE-ERROR: case compares userid with i64

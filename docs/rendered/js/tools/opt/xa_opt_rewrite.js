@@ -1455,6 +1455,8 @@ function xaoCollectTaintDeclsAl(forms, acc, aliases) {
           );
           return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsFields(al_str(snSym), fields, acc1, aliases, tps, raw), aliases);
         }
+      } else if (al_eq(hd, sym("newtype"))) {
+        return xaoCollectTaintDeclsAl(tail(forms), xaoT21aTaintNewtype(f, acc, aliases), aliases);
       } else if (al_eq(hd, sym("data"))) {
         if (al_truthy(xaoProperListP(tail(tail(f))))) {
           return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsDataVariants(tail(tail(f)), acc, aliases, xaoHdrTparamNames(head(tail(f)))), aliases);
@@ -1590,6 +1592,8 @@ function xaoCollectTopShadow(forms, acc) {
           );
           return xaoCollectTopShadow(tail(forms), m4);
         }
+      } else if (al_eq(hd, sym("newtype"))) {
+        return xaoCollectTopShadow(tail(forms), xaoT21aShadowNewtype(f, acc));
       } else if (al_eq(hd, sym("data"))) {
         const tnSym = xaoTypeHdrName(head(tail(f)));
         if ((tnSym === null)) {

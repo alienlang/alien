@@ -2495,7 +2495,8 @@ pub fn xar_cpp_scope_last_defs(forms: Val, idx: Val, env: Val, stbl: Val, last_v
                 xar_cpp_scope_last_defs(rem, al_wrap((idx + 1)), env, stbl, map_put(last_val, vn, idx), last_ty, all_tys, map_put(raw_vals, raw, true))
             } else if ((al_truthy(&(xar_str_eq2(hn, "struct", "defstruct"))) ||
                     al_truthy(&(xar_str_eq2(hn, "data", "deftype"))) ||
-                    (hn == "type")) &&
+                    (hn == "type") ||
+                    (hn == "newtype")) &&
                 (flen >= 2) &&
                 (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
                 let (_ts, traw, _tps) = xar_split_type_hdr(head(tail(f)));
@@ -2576,7 +2577,7 @@ pub fn xar_cpp_type_decl_form_p(f: Val) -> Val {
                         None
                     },
                     || (
-                        (hn == "type") &&
+                        ((hn == "type") || (hn == "newtype")) &&
                         (
                             (flen >= 3) &&
                             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))
@@ -2641,7 +2642,7 @@ pub fn xar_cpp_find_fwd_types(forms: Val, idx: Val, last_ty: Val, all_tys: Val, 
                 let refs = (if al_truthy(&(xar_str_eq2(hn, "struct", "defstruct"))) { {
                     let fields = xar_struct_fields_ctx(f, stbl, HashMap::new(), xar_env_to_mod_ctx(env));
                     xar_cpp_collect_fields_ty_refs(fields, all_tys, HashMap::new())
-                } } else { (if al_truthy(&(xar_str_eq2(hn, "data", "deftype"))) { xar_cpp_collect_variants_ty_refs(tail(tail(f)), all_tys, HashMap::new()) } else { (if (hn == "type") { xar_cpp_collect_ty_refs(head(tail(tail(f))), all_tys, HashMap::new()) } else { HashMap::new() }) }) });
+                } } else { (if al_truthy(&(xar_str_eq2(hn, "data", "deftype"))) { xar_cpp_collect_variants_ty_refs(tail(tail(f)), all_tys, HashMap::new()) } else { (if ((hn == "type") || (hn == "newtype")) { xar_cpp_collect_ty_refs(head(tail(tail(f))), all_tys, HashMap::new()) } else { HashMap::new() }) }) });
                 let nf2 = xar_cpp_mark_undef_refs(map_keys(refs), defined, tlow, need_fwd);
                 xar_cpp_find_fwd_types(rem, al_wrap((idx + 1)), last_ty, all_tys, map_put(defined, tlow, true), env, stbl, nf2)
             }
@@ -2853,7 +2854,7 @@ pub fn xar_cpp_render_pass1(items: Val, last_ty: Val, all_tys: Val, fwd_types: V
                 xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, acc)
             } else {
                 let undef_set = xar_cpp_diff_sets(map_keys(all_tys), defined, HashMap::new());
-                let code = (if al_truthy(&(xar_str_eq2(hn, "struct", "defstruct"))) { xar_cpp_render_defstruct_env(f, env, stbl, fwd_types, undef_set) } else { (if al_truthy(&(xar_str_eq2(hn, "data", "deftype"))) { xar_cpp_render_data_env(f, env, stbl, fwd_types, undef_set) } else { xar_cpp_render_type_alias_env(f, env, stbl) }) });
+                let code = (if al_truthy(&(xar_str_eq2(hn, "struct", "defstruct"))) { xar_cpp_render_defstruct_env(f, env, stbl, fwd_types, undef_set) } else { (if al_truthy(&(xar_str_eq2(hn, "data", "deftype"))) { xar_cpp_render_data_env(f, env, stbl, fwd_types, undef_set) } else { (if (hn == "newtype") { xar_t21a_render_cpp_decl(f, env, stbl) } else { xar_cpp_render_type_alias_env(f, env, stbl) }) }) });
                 let ann = (if al_truthy(&(annotate)) { xar_cpp_annotate_line(f) } else { "" });
                 let doc = xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx);
                 xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, map_put(defined, tlow, true), split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))

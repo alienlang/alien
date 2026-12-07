@@ -166,6 +166,8 @@ func xaeRunSuiteByName(nm any) any {
 		return xaeTestT18b()
 	} else if alEqual(nm, "t21c") {
 		return xaeTestT21c()
+	} else if alEqual(nm, "t21a") {
+		return xaeTestT21a()
 	} else if alEqual(nm, "parity") {
 		return xaeTestParity()
 	} else {
@@ -3531,6 +3533,7 @@ func xaeRunSelfTest() int64 {
 			"t18c",
 			"t18b",
 			"t21c",
+			"t21a",
 			"parity",
 		},
 		nil,

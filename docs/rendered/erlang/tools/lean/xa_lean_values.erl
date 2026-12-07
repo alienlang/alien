@@ -2885,7 +2885,10 @@ xal_emit_struct(Srec, Smap, Dmap) ->
     end,
     Gpred = xal_struct_guard_pred(Sn, Srec),
     Fdefs = xal_struct_acc_fns(Sn, Gpred, Fields, Ftypes, AllowBig, TenvS, 1, nil),
-    (Sdef ++ MkDef ++ PDef ++ Fdefs ++ "\n").
+    case al_truthy(xal_t21a_nt_srec_p(Srec)) of
+        true -> (Sdef ++ xal_t21a_emit_nt_aval(Srec, Smap, Dmap));
+        false -> (Sdef ++ MkDef ++ PDef ++ Fdefs ++ "\n")
+    end.
 
 %% Formats an ADT variant's fields as Lean `(field : Type)` ctor params, renaming a binder that spells a type
 %% parameter (it would capture it in the result type, e.g. `(Err (err err))`; fields are positional).

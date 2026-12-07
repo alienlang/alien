@@ -193,9 +193,7 @@ type DemoAtom = any /* AlSym | AlInt | string | []AlInt | struct{ Head AlSym; Ta
 // Strict top-level entry in the demo summary list.
 type DemoRow = any /* AlSym | []DemoAtom */
 
-func init() {
-	newtype(score, i64)
-}
+type Score int64
 
 // Increments a number by 1; used as a bare-symbol step in some-> demos.
 // local
@@ -460,7 +458,7 @@ func demo() []DemoRow {
 	k := asTo(3, n, (n + 7), (n * 2), (100 - n))
 	l := condTo(10, (2 > 1), 5, (2 < 1), 99, true, dbl)
 	m := andLetStar((x(lookupPos(scores, "alpha")))(y(safeHalf(x))), (x + y))
-	nt := scoreVal(makeScore(42))
+	nt := int64(Score(42))
 	lr := letResult(x(checkPosRes(7))(y(checkPosRes((x + 3)))), result.ok((y * 2)))
 	ls := letSome((x(lookupPosOpt(scores, "alpha")))(y(result.some(5))), result.some((x + y)))
 	dw := doWith(

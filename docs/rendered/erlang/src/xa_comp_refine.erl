@@ -2176,7 +2176,9 @@ xa_ref_rw_binder(P, Rtab, Tnames, Tpset, Ctx) ->
         al_null(xa_proper_list_p(P)) orelse
         al_null(is_atom(al_car(P))) orelse
         al_null(al_pairp(al_cdr(P))) orelse
-        (xa_list_len(P) > 3)) of
+        (xa_list_len(P) > 3) orelse
+        al_truthy(xa_nt_ntu_p(al_nth(1, P))) orelse
+        al_truthy(xa_nt_ntb_p(al_nth(1, P)))) of
         true -> P;
         false ->
             Nm = al_car(P),
@@ -2184,10 +2186,24 @@ xa_ref_rw_binder(P, Rtab, Tnames, Tpset, Ctx) ->
                 true -> al_nth(2, P);
                 false -> nil
             end,
-            R = xa_ref_type_pred(al_nth(1, P), Nm, Rtab, Tnames, Tpset, Ctx),
+            Ntb = xa_nt_marker_p(al_nth(1, P)),
+            R = xa_ref_type_pred(
+                case al_truthy(Ntb) of
+                    true -> al_nth(1, al_nth(1, P));
+                    false -> al_nth(1, P)
+                end,
+                Nm,
+                Rtab,
+                Tnames,
+                Tpset,
+                Ctx
+            ),
             case (R =:= nil orelse R =:= []) of
                 true -> P;
-                false -> [Nm, al_car(R), xa_ref_conj(al_cdr(R), Old)]
+                false -> case al_truthy(Ntb) of
+                    true -> [Nm, ['__xa_ntbase', al_car(R)], xa_ref_conj(al_cdr(R), Old)];
+                    false -> [Nm, al_car(R), xa_ref_conj(al_cdr(R), Old)]
+                end
             end
     end.
 
@@ -2213,33 +2229,36 @@ xa_ref_rw_binders(Ps, Rtab, Tnames, Tpset, Ctx, Acc) ->
 %% type parameter of `tpset` stays as written. A two-element `(T p0)` over a refined `T` conjoins `T`'s predicate only
 %% when `p0` can be a predicate (`xa-ref-ret-pred-form-p`).
 xa_ref_rw_ret(Rawret, Rtab, Tnames, Tpset, Ctx) ->
-    case (is_atom(Rawret) andalso (not (Rawret =:= nil orelse Rawret =:= []))) of
-        true -> P = case xa_ref_alias_pred_tp(xa_ref_low(Rawret), result, Rtab, Tpset) of
-            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-            _ ->
-                case al_cdr(xa_rec_refine_pred(Rawret, result, Rtab, Tnames, Tpset, Ctx, xa_sb_get_val(" ?recalias", Rtab))) of
-                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                    _ ->
-                        case (not al_null(xa_sb_has_p(xa_ref_low(Rawret), Tpset))) of
-                            true -> nil;
-                            false -> al_cdr(xa_ref_ctr_alias_pred(Rawret, result, Rtab, Tnames, Tpset, Ctx))
-                        end
-                end
-        end,
-        case (P =:= nil orelse P =:= []) of
-            true -> Rawret;
-            false -> [Rawret, P]
-        end;
-        false -> case ((is_list(Rawret) andalso Rawret =/= []) andalso
-            al_truthy(xa_proper_list_p(Rawret)) andalso
-            (xa_list_len(Rawret) =:= 2) andalso
-            al_truthy(xa_ref_ret_pred_form_p(al_nth(1, Rawret), Tnames, Tpset))) of
-            true -> R = xa_ref_type_pred(al_car(Rawret), result, Rtab, Tnames, Tpset, Ctx),
-            case (R =:= nil orelse R =:= []) of
-                true -> xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx);
-                false -> [al_car(R), xa_ref_conj(al_cdr(R), al_nth(1, Rawret))]
+    case (al_truthy(xa_nt_ntu_p(Rawret)) orelse al_truthy(xa_nt_ntb_p(Rawret))) of
+        true -> Rawret;
+        false -> case (is_atom(Rawret) andalso (not (Rawret =:= nil orelse Rawret =:= []))) of
+            true -> P = case xa_ref_alias_pred_tp(xa_ref_low(Rawret), result, Rtab, Tpset) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_cdr(xa_rec_refine_pred(Rawret, result, Rtab, Tnames, Tpset, Ctx, xa_sb_get_val(" ?recalias", Rtab))) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (not al_null(xa_sb_has_p(xa_ref_low(Rawret), Tpset))) of
+                                true -> nil;
+                                false -> al_cdr(xa_ref_ctr_alias_pred(Rawret, result, Rtab, Tnames, Tpset, Ctx))
+                            end
+                    end
+            end,
+            case (P =:= nil orelse P =:= []) of
+                true -> Rawret;
+                false -> [Rawret, P]
             end;
-            false -> xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx)
+            false -> case ((is_list(Rawret) andalso Rawret =/= []) andalso
+                al_truthy(xa_proper_list_p(Rawret)) andalso
+                (xa_list_len(Rawret) =:= 2) andalso
+                al_truthy(xa_ref_ret_pred_form_p(al_nth(1, Rawret), Tnames, Tpset))) of
+                true -> R = xa_ref_type_pred(al_car(Rawret), result, Rtab, Tnames, Tpset, Ctx),
+                case (R =:= nil orelse R =:= []) of
+                    true -> xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx);
+                    false -> [al_car(R), xa_ref_conj(al_cdr(R), al_nth(1, Rawret))]
+                end;
+                false -> xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx)
+            end
         end
     end.
 

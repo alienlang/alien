@@ -1757,6 +1757,15 @@ function xanVcEvalAppB(hd, args, alen, expr, env, st, genv, expK) {
       (ar(xanVcEvalArgsTyped(args, pkinds, env, st, genv)))(),
       xanVcEvalFnCall(hd, ar, genv, expK, null)
     );
+  } else if (((alen === 1n) && (!(xanT21aNomPredTarget(hd, xanGeSmap(genv), xanGeDmap(genv)) === null)))) {
+    return xanT21aEvalNomPred(
+      xanT21aNomPredTarget(hd, xanGeSmap(genv), xanGeDmap(genv)),
+      hd,
+      args,
+      env,
+      st,
+      genv
+    );
   } else {
     return cons(null, ("Unsupported or unmodeled op in verified contract/body: (" + al_str(hd) + " ...)"));
   }

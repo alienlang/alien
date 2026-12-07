@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 85 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 87 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -133,7 +133,9 @@ pub fn xa_mty_nom_classes(nm: Val, st0: Val) -> Val {
 
 /// Classes a base-type string occupies.
 pub fn xa_mty_base_classes(m: Val, st0: Val) -> Val {
-    if al_truthy(&(xa_str_in(m, "i64", "fixnum"))) {
+    if al_truthy(&(xa_nt_code_p(m))) {
+        xa_mty_nt_classes(xa_nt_code_name(m), st0)
+    } else if al_truthy(&(xa_str_in(m, "i64", "fixnum"))) {
         vec!["FIX"]
     } else if al_truthy(&(xa_str_in(m, "int", "integer"))) {
         vec!["FIX", "BIG"]
@@ -168,6 +170,34 @@ pub fn xa_mty_base_classes(m: Val, st0: Val) -> Val {
     }
 }
 
+/// Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+pub fn xa_mty_nt_classes(n: Val, st0: Val) -> Val {
+    let c = xa_nte_name_code(n, st0);
+    if (c == 0) {
+        vec!["ANY"]
+    } else if (c == 1) {
+        xa_mty_base_classes("i64", st0)
+    } else if stringp(c) {
+        xa_mty_base_classes(c, st0)
+    } else {
+        vec!["ANY"]
+    }
+}
+
+/// Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+pub fn xa_mty_nt_may_p(n: Val, m: Val, cls: Val, cx: Val) -> Val {
+    let c = xa_nte_name_code(n, nth(1, cx));
+    if (c == 0) {
+        true
+    } else if (c == 1) {
+        xa_mty_str_may_p("i64", m, cls, cx)
+    } else if stringp(c) {
+        xa_mty_str_may_p(c, m, cls, cx)
+    } else {
+        true
+    }
+}
+
 /// Runtime classes of one member; unknown and parametric members are `"ANY"`.
 pub fn xa_mty_classes(m: Val, st0: Val) -> Val {
     if m.is_none() {
@@ -176,7 +206,9 @@ pub fn xa_mty_classes(m: Val, st0: Val) -> Val {
         xa_mty_base_classes(m, st0)
     } else if (pairp(m) && (head(m) == "g")) {
         let nm = nth(1, m);
-        if al_truthy(&(xa_gtrec_name_p(nm))) {
+        if (!(xa_nt_rep(nm, st0)).is_none()) {
+            xa_mty_nt_classes(nm, st0)
+        } else if al_truthy(&(xa_gtrec_name_p(nm))) {
             vec!["R"]
         } else if (nm == "list") {
             vec!["NIL", "PAIR"]
@@ -328,6 +360,10 @@ pub fn xa_mty_exact_loop(stk: Val, cx: Val) -> Val {
             xa_mty_exact_loop(rem, cx)
         } else if (pairp(d) && ((head(d) == "?") || (head(d) == "or"))) {
             xa_mty_exact_loop(xa_append_fast(xa_mty_members(d, nth(0, cx)), rem), cx)
+        } else if al_truthy(&(xa_nt_code_p(d))) {
+            None
+        } else if (pairp(d) && (head(d) == "g") && (!(xa_nt_rep(nth(1, d), nth(1, cx))).is_none())) {
+            None
         } else if stringp(d) {
             if al_truthy(&(xa_typ_is_struct_p(d))) {
                 let tm = xa_sb_get_val(
@@ -427,7 +463,9 @@ pub fn xa_mty_nom_may_p(nm: Val, m: Val, cls: Val, cx: Val) -> Val {
 
 /// Predicate inclusion for a base-type string member `tm` of a pattern type.
 pub fn xa_mty_str_may_p(tm: Val, m: Val, cls: Val, cx: Val) -> Val {
-    if al_truthy(&(xa_str_in(tm, "i64", "fixnum"))) {
+    if al_truthy(&(xa_nt_code_p(tm))) {
+        xa_mty_nt_may_p(xa_nt_code_name(tm), m, cls, cx)
+    } else if al_truthy(&(xa_str_in(tm, "i64", "fixnum"))) {
         (cls == "FIX")
     } else if al_truthy(&(xa_str_in(tm, "int", "integer"))) {
         xa_str_in(cls, "FIX", "BIG")
@@ -537,6 +575,8 @@ pub fn xa_mty_tm_may_p(tm: Val, m: Val, cls: Val, cx: Val) -> Val {
             xa_str_in(cls, "MAP", "R")
         } else if al_truthy(&(xa_str_in(nm, "pid", "future"))) {
             (cls == concat("K:", nm))
+        } else if (!(xa_nt_rep(nm, nth(1, cx))).is_none()) {
+            xa_mty_nt_may_p(nm, m, cls, cx)
         } else {
             xa_mty_nom_may_p(nm, m, cls, cx)
         }

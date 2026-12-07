@@ -554,6 +554,13 @@ export function xaScanPreMetasLoop(forms: unknown, mod: unknown, instd: unknown,
       );
       const nf = ((pairp(tail(tail(f))) && numberp(nth(2n, f))) ? nth(2n, f) : 0n);
       return xaScanPreMetasLoop(tail(forms), m2, instd, (al_truthy(strictP) ? (2n + (2n * nf)) : 0n), strictP);
+    } else if ((pairp(f) && al_equal(head(f), sym("__xa_newtype_meta")))) {
+      const m2 = (
+        (al_truthy(strictP) && (instd === null))
+          ? xaScanPreStCons(" ?user_types", nth(1n, f), mod)
+          : mod
+      );
+      return xaScanPreMetasLoop(tail(forms), m2, instd, (al_truthy(strictP) ? xaNtGenfnCount(f, mod) : 0n), strictP);
     } else if ((pairp(f) && al_equal(head(f), sym("__xa_data_meta")))) {
       const m1 = xaScanPreDataMeta(f, mod);
       const m2 = (
@@ -645,7 +652,7 @@ export function xaScanPreMetas(forms: unknown, mod00: unknown): unknown {
   );
   const strictP = xaCmodStrictTypesP(mod);
   const mod0 = (al_truthy(strictP) ? xaScanPreMarkGen(mod) : mod);
-  return xaScanPreMetasLoop(forms, mod0, null, 0n, strictP);
+  return xaScanPreMetasLoop(forms, xaNtScanSeed(forms, mod0), null, 0n, strictP);
 }
 
 /** Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`). */
@@ -739,7 +746,8 @@ export function xaScanTopRaw(forms: unknown, mod: unknown): unknown {
           al_equal(head(f), sym("__xa_type_meta")) ||
           al_equal(head(f), sym("__xa_mod_priv_meta")) ||
           al_equal(head(f), sym("__xa_std_begin")) ||
-          al_equal(head(f), sym("__xa_std_end"))))) {
+          al_equal(head(f), sym("__xa_std_end")) ||
+          al_equal(head(f), sym("__xa_newtype_meta"))))) {
         return xaScanTopRaw(rem, mod);
       } else if ((pairp(f) && al_equal(head(f), sym("__xa_data_meta")))) {
         return xaScanTopRaw(rem, mod);
@@ -845,6 +853,7 @@ export function xaScanCbRewriteTop(f: unknown): unknown {
     al_eq(head(f), sym("__xa_struct_meta")) ||
     al_eq(head(f), sym("__xa_type_meta")) ||
     al_eq(head(f), sym("__xa_data_meta")) ||
+    al_eq(head(f), sym("__xa_newtype_meta")) ||
     al_eq(head(f), sym("__xa_mod_priv_meta")) ||
     al_eq(head(f), sym("__xa_std_begin")) ||
     al_eq(head(f), sym("__xa_std_end")))) {

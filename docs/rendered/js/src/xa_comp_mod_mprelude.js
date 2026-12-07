@@ -2279,7 +2279,7 @@ function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, trace
   const cflags = xaCflagsWithMt(xaCflagsWithTc(cflags0, noTc, strictTc), mtOpts);
   const upm = (
     al_truthy(preP)
-      ? cons(forms, (al_eq(preP, true) ? null : preP))
+      ? cons(xaNtDesugarForms(forms), (al_eq(preP, true) ? null : preP))
       : xaExpandUserMacrosPm(forms, allowStash, null)
   );
   const uforms = head(upm);
@@ -2340,9 +2340,7 @@ function xaAirMtStdRoots(mtOpts, mod, stdRoots) {
  */
 /** @caps (!jit !try) */
 function xaAirPrepCmodTail(mod1c, mres0, o2, preDone, deferGtyp) {
-  const mod1pre = (al_truthy(o2) ? xaO2PrecheckModWith(mod1c, mres0) : mod1c);
-  const mod1t = (al_truthy(o2) ? nth(0n, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) : mod1pre);
-  const tr = xaInferTypesModCore(mod1t, al_bool((!al_truthy(preDone))), true, deferGtyp);
+  const tr = xaNteStage(mod1c, mres0, o2, preDone, deferGtyp);
   return cons(xaTraceCacheRetcounts(head(tr)), tail(tr));
 }
 

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A lambda parameter shadowing a typed parameter does not inherit its known kind: the guard stays.
+(newtype Meters f64)
+(def f ((x Meters))
+  (let ((g (lambda ((x any)) (make-meters x))))
+    (funcall g "not-a-float")))
+(def main () (f (make-meters 2.0)))

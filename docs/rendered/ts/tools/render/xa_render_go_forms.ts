@@ -1595,10 +1595,14 @@ export function xarGoRenderTopForm(f: unknown, env: unknown, stbl: unknown, anno
       (flen >= 2n) &&
       (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
       return xarGoRenderDataEnv(f, env, stbl);
-    } else if ((al_equal(hn, "type") &&
+    } else if (((al_equal(hn, "type") || al_equal(hn, "newtype")) &&
       (flen >= 3n) &&
       (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
-      return xarGoRenderTypeAliasEnv(f, env, stbl);
+      if (al_equal(hn, "newtype")) {
+        return xarT21aRenderGoDecl(f, env, stbl);
+      } else {
+        return xarGoRenderTypeAliasEnv(f, env, stbl);
+      }
     } else if ((al_equal(hn, "defvar") && (flen >= 2n) && symbolp(head(tail(f))))) {
       const vnm = xarGoSanitizeIdent(al_str(head(tail(f))), xarEnvKw(env));
       const vval = ((flen >= 3n) ? xarGoRenderExpr(head(tail(tail(f))), env, stbl) : "nil");

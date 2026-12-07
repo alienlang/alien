@@ -1489,6 +1489,7 @@ func xarT18Walk(e any, index map[any]any, used map[any]any, lang string) any {
 			alEq(h, alSym("struct")) ||
 			alEq(h, alSym("defstruct")) ||
 			alEq(h, alSym("data")) ||
+			alEq(h, alSym("newtype")) ||
 			alEq(h, alSym("import")) ||
 			alEq(h, alSym("export"))) {
 			return e

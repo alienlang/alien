@@ -2214,7 +2214,8 @@ def xar_cpp_scope_last_defs(forms, idx, env, stbl, last_val, last_ty, all_tys, r
                 return xar_cpp_scope_last_defs(rem, al_wrap((idx + 1)), env, stbl, map_put(last_val, vn, idx), last_ty, all_tys, map_put(raw_vals, raw, True))
             elif ((al_truthy(xar_str_eq2(hn, "struct", "defstruct")) or
                     al_truthy(xar_str_eq2(hn, "data", "deftype")) or
-                    al_equal(hn, "type")) and
+                    al_equal(hn, "type") or
+                    al_equal(hn, "newtype")) and
                 (flen >= 2) and
                 (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
                 _ts, traw, _tps = xar_split_type_hdr(head(tail(f)))
@@ -2283,7 +2284,7 @@ def xar_cpp_type_decl_form_p(f):
                             else None
                         ),
                         lambda: (
-                            al_equal(hn, "type") and
+                            (al_equal(hn, "type") or al_equal(hn, "newtype")) and
                             (
                                 al_bool((flen >= 3)) and
                                 (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))
@@ -2345,7 +2346,7 @@ def xar_cpp_find_fwd_types(forms, idx, last_ty, all_tys, defined, env, stbl, nee
                 refs = ((
                     lambda fields:
                         xar_cpp_collect_fields_ty_refs(fields, all_tys, {})
-                )(xar_struct_fields_ctx(f, stbl, {}, xar_env_to_mod_ctx(env))) if al_truthy(xar_str_eq2(hn, "struct", "defstruct")) else (xar_cpp_collect_variants_ty_refs(tail(tail(f)), all_tys, {}) if al_truthy(xar_str_eq2(hn, "data", "deftype")) else (xar_cpp_collect_ty_refs(head(tail(tail(f))), all_tys, {}) if al_equal(hn, "type") else {})))
+                )(xar_struct_fields_ctx(f, stbl, {}, xar_env_to_mod_ctx(env))) if al_truthy(xar_str_eq2(hn, "struct", "defstruct")) else (xar_cpp_collect_variants_ty_refs(tail(tail(f)), all_tys, {}) if al_truthy(xar_str_eq2(hn, "data", "deftype")) else (xar_cpp_collect_ty_refs(head(tail(tail(f))), all_tys, {}) if (al_equal(hn, "type") or al_equal(hn, "newtype")) else {})))
                 nf2 = xar_cpp_mark_undef_refs(map_keys(refs), defined, tlow, need_fwd)
                 return xar_cpp_find_fwd_types(rem, al_wrap((idx + 1)), last_ty, all_tys, map_put(defined, tlow, True), env, stbl, nf2)
 
@@ -2534,7 +2535,7 @@ def xar_cpp_render_pass1(items, last_ty, all_tys, fwd_types, defined, split_mods
                 return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, acc)
             else:
                 undef_set = xar_cpp_diff_sets(map_keys(all_tys), defined, {})
-                code = (xar_cpp_render_defstruct_env(f, env, stbl, fwd_types, undef_set) if al_truthy(xar_str_eq2(hn, "struct", "defstruct")) else (xar_cpp_render_data_env(f, env, stbl, fwd_types, undef_set) if al_truthy(xar_str_eq2(hn, "data", "deftype")) else xar_cpp_render_type_alias_env(f, env, stbl)))
+                code = (xar_cpp_render_defstruct_env(f, env, stbl, fwd_types, undef_set) if al_truthy(xar_str_eq2(hn, "struct", "defstruct")) else (xar_cpp_render_data_env(f, env, stbl, fwd_types, undef_set) if al_truthy(xar_str_eq2(hn, "data", "deftype")) else (xar_t21a_render_cpp_decl(f, env, stbl) if al_equal(hn, "newtype") else xar_cpp_render_type_alias_env(f, env, stbl))))
                 ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
                 doc = xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx)
                 return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, map_put(defined, tlow, True), split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
