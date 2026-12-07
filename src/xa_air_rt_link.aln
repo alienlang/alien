@@ -799,7 +799,9 @@
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl
                 (cons "rt_div_zero" acc)))
              ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-load-u64") (equal hd "xa-s-byte-put")
-                  (equal hd "xa-s-mmio-load") (equal hd "xa-s-mmio-put"))
+                  (equal hd "xa-s-mmio-load") (equal hd "xa-s-mmio-put")
+                  (equal hd "xa-s-atomic-load") (equal hd "xa-s-atomic-store")
+                  (equal hd "xa-s-atomic-cas") (equal hd "xa-s-atomic-xadd"))
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
                 (cons "rt_prim_oob" acc)))
              ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))

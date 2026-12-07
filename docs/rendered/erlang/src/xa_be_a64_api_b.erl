@@ -3489,15 +3489,14 @@ xa_be_a64_compact_raw_frame(Ir, NoTcP, NoguardP, CountedP, HasFp, IpraLblM) ->
     Ir0 = xa_be_a64_elide_pure_leaf_frame(Ir, NoTcP, NoguardP, CountedP, HasFp),
     case (not (Ir0 =:= Ir)) of
         true -> Ir0;
-        false ->
-            case (al_truthy(NoTcP) andalso
-                al_truthy(NoguardP) andalso
-                (not al_truthy(CountedP)) andalso
-                (not al_truthy(HasFp)) andalso
-                al_truthy(xa_be_a64_compact_scan(Ir, IpraLblM, 0))) of
-                true -> xa_be_a64_compact_strip_loop(Ir, nil, nil);
-                false -> Ir
-            end
+        false -> case (al_truthy(NoTcP) andalso
+            al_truthy(NoguardP) andalso
+            (not al_truthy(CountedP)) andalso
+            (not al_truthy(HasFp)) andalso
+            al_truthy(xa_be_a64_compact_scan(Ir, IpraLblM, 0))) of
+            true -> xa_be_a64_compact_strip_loop(Ir, nil, nil);
+            false -> Ir
+        end
     end.
 
 %% True when no block in `blks` forwards multi-value returns via tailcall or `h.catch-ret`.
@@ -3809,13 +3808,32 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                     false -> -1000000000
                 end
             end,
-            IrPeep = xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(al_car(Em)), SafeSlotMin, HasSw, CallUseM, SvM),
-            IrTco = xa_be_a64_peep_sibling_tco(IrPeep, Fr, HasFp, SvM),
-            IrRcs = xa_be_a64_remap_callee_saved(IrTco, Fr, CloSelfVids, HasFp, CallUseM),
-            IrDss = xa_be_a64_dead_slot_stores(IrRcs, Fr, SafeSlotMin, HasFp),
+            IsrP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "isr"),
+            IrPeep = case al_truthy(IsrP) of
+                true -> al_car(Em);
+                false -> xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(al_car(Em)), SafeSlotMin, HasSw, CallUseM, SvM)
+            end,
+            IrTco = case al_truthy(IsrP) of
+                true -> IrPeep;
+                false -> xa_be_a64_peep_sibling_tco(IrPeep, Fr, HasFp, SvM)
+            end,
+            IrRcs = case al_truthy(IsrP) of
+                true -> IrTco;
+                false -> xa_be_a64_remap_callee_saved(IrTco, Fr, CloSelfVids, HasFp, CallUseM)
+            end,
+            IrDss = case al_truthy(IsrP) of
+                true -> IrRcs;
+                false -> xa_be_a64_dead_slot_stores(IrRcs, Fr, SafeSlotMin, HasFp)
+            end,
             IrTrim = xa_be_a64_trim_frame(IrDss, Fr),
-            IrCcsw = xa_be_a64_cold_call_sw(IrTrim, Fr, CloSelfVids, HasFp, CallUseM, al_cdr(Em)),
-            SwRes = xa_be_a64_shrink_wrap(IrCcsw, Fr, NoguardP, HasFp, al_cdr(Em)),
+            IrCcsw = case al_truthy(IsrP) of
+                true -> IrTrim;
+                false -> xa_be_a64_cold_call_sw(IrTrim, Fr, CloSelfVids, HasFp, CallUseM, al_cdr(Em))
+            end,
+            SwRes = case al_truthy(IsrP) of
+                true -> al_cons(IrCcsw, al_cdr(Em));
+                false -> xa_be_a64_shrink_wrap(IrCcsw, Fr, NoguardP, HasFp, al_cdr(Em))
+            end,
             IrScm = xa_be_a64_peep_sink_cold_mov(al_car(SwRes)),
             IrThr = xa_be_a64_peep_thread_jmps_late(IrScm),
             HasVol = xa_be_a64_fn_has_vol_p(Blks, 0, Nblks),
@@ -3831,11 +3849,17 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                     end;
                 false -> nil
             end,
-            IrPp = xa_be_a64_post_peep(IrRelo, CallUseM, SingleRetP),
+            IrPp = case al_truthy(IsrP) of
+                true -> IrRelo;
+                false -> xa_be_a64_post_peep(IrRelo, CallUseM, SingleRetP)
+            end,
             NewCmod = al_cdr(SwRes),
             NGcSlots = xa_be_a64_fr_n_tot(Fr),
             TotBytes = xa_be_a64_fr_tot_below(Fr),
-            IrList = xa_be_a64_compact_raw_frame(IrPp, NoTcP, NoguardP, xa_be_a64_fr_counted_p(Fr), HasFp, IpraLblM),
+            IrList = case al_truthy(IsrP) of
+                true -> IrPp;
+                false -> xa_be_a64_compact_raw_frame(IrPp, NoTcP, NoguardP, xa_be_a64_fr_counted_p(Fr), HasFp, IpraLblM)
+            end,
             MinGuard = case al_truthy(xa_be_a64_fr_frameless_p(Fr)) of
                 true -> 0;
                 false -> al_wrap((TotBytes + 16))

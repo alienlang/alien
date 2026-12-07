@@ -2546,29 +2546,44 @@ end, al_nth(1, ColdFirst), true);
         true -> nil;
         false -> xa_be_x64_collect_fn_arities(Blks, 0, xa_air_v_nblks(Blks), FnLblMap, #{})
     end,
-    IrPeep = xa_be_x64_peephole_sv(IrRaw, Fr, HasSw, HasFpGet, Cmod1, al_nth(2, St3), ColdFirst, CallArM, SvM),
-    IrRcs = xa_be_x64_remap_callee_saved(IrPeep, Fr, CloSelfVids, HasFpGet, CallArM),
-    IrGcd = xa_be_x64_gcd(xa_be_x64_trim_frame(IrRcs, Fr), Fr, Cmod1, al_nth(2, St3), GcdColdM),
-    CcwRes = xa_be_x64_cold_call_wrap(
-        IrGcd,
-        AirLFn,
-        Fr,
-        GcdColdM,
-        CloSelfVids,
-        HasSw,
-        HasFpGet,
-        CallArM,
-        al_nth(2, St3)
-    ),
-    SwRes = xa_be_x64_shrink_wrap_ex(al_car(CcwRes), AirLFn, Fr, FnLbl, NoguardP, SvM, UseCntM, al_cdr(CcwRes)),
+    IsrP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "isr"),
+    IrPeep = case al_truthy(IsrP) of
+        true -> IrRaw;
+        false -> xa_be_x64_peephole_sv(IrRaw, Fr, HasSw, HasFpGet, Cmod1, al_nth(2, St3), ColdFirst, CallArM, SvM)
+    end,
+    IrRcs = case al_truthy(IsrP) of
+        true -> IrPeep;
+        false -> xa_be_x64_remap_callee_saved(IrPeep, Fr, CloSelfVids, HasFpGet, CallArM)
+    end,
+    IrGcd = case al_truthy(IsrP) of
+        true -> xa_be_x64_trim_frame(IrRcs, Fr);
+        false -> xa_be_x64_gcd(xa_be_x64_trim_frame(IrRcs, Fr), Fr, Cmod1, al_nth(2, St3), GcdColdM)
+    end,
+    CcwRes = case al_truthy(IsrP) of
+        true -> al_cons(IrGcd, al_nth(2, St3));
+        false ->
+            xa_be_x64_cold_call_wrap(
+                IrGcd,
+                AirLFn,
+                Fr,
+                GcdColdM,
+                CloSelfVids,
+                HasSw,
+                HasFpGet,
+                CallArM,
+                al_nth(2, St3)
+            )
+    end,
+    SwRes = case al_truthy(IsrP) of
+        true -> CcwRes;
+        false -> xa_be_x64_shrink_wrap_ex(al_car(CcwRes), AirLFn, Fr, FnLbl, NoguardP, SvM, UseCntM, al_cdr(CcwRes))
+    end,
     FxRes = xa_be_x64_fix_ext_jcc(al_car(SwRes), Fr, al_cdr(SwRes), (not (IrRcs =:= IrPeep))),
-    IrClean = xa_be_x64_compact_raw_frame(
-        xa_be_x64_drop_dead_blks(al_car(FxRes), nil),
-        AirLFn,
-        Fr,
-        NoguardP,
-        HasFpGet
-    ),
+    IrDead = xa_be_x64_drop_dead_blks(al_car(FxRes), nil),
+    IrClean = case al_truthy(IsrP) of
+        true -> IrDead;
+        false -> xa_be_x64_compact_raw_frame(IrDead, AirLFn, Fr, NoguardP, HasFpGet)
+    end,
     al_cons(xa_dws_x64_label(xa_be_x64_guard_sink(IrClean, al_cdr(FxRes)), DbgM, FnLbl), xa_dws_x64_reset(al_cdr(FxRes))).
 
 %% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.

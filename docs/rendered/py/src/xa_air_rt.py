@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1219,6 +1219,21 @@ def xa_air_rt_fresh_mv_dsts(bs, pfx, st, dsts_rev, vars_rev):
         vn = head(vr)
         return xa_air_rt_fresh_mv_dsts(tail(bs), pfx, tail(vr), cons([vn, ty], dsts_rev), cons([nm, ty, [sym("var"), vn]], vars_rev))
 
+# Emits branchless 64-bit SWAR Hamming weight using pure integer ALU ops (ISR-safe, zero CPUID/FP/SIMD).
+def xa_air_rt_emit_popcnt_swar(op, st):
+    s1 = xa_air_rt_emit1("ps_", "i64", "l.shr", [op, [sym("imm-i"), 1]], st)
+    m1 = xa_air_rt_emit1("ps_", "i64", "l.and", [head(head(s1)), [sym("imm-i"), 6148914691236517205]], tail(s1))
+    x1 = xa_air_rt_emit1("ps_", "i64", "l.sub", [op, head(head(m1))], tail(m1))
+    a2 = xa_air_rt_emit1("ps_", "i64", "l.and", [head(head(x1)), [sym("imm-i"), 3689348814741910323]], tail(x1))
+    s2 = xa_air_rt_emit1("ps_", "i64", "l.shr", [head(head(x1)), [sym("imm-i"), 2]], tail(a2))
+    b2 = xa_air_rt_emit1("ps_", "i64", "l.and", [head(head(s2)), [sym("imm-i"), 3689348814741910323]], tail(s2))
+    x2 = xa_air_rt_emit1("ps_", "i64", "l.add", [head(head(a2)), head(head(b2))], tail(b2))
+    s3 = xa_air_rt_emit1("ps_", "i64", "l.shr", [head(head(x2)), [sym("imm-i"), 4]], tail(x2))
+    a3 = xa_air_rt_emit1("ps_", "i64", "l.add", [head(head(x2)), head(head(s3))], tail(s3))
+    x3 = xa_air_rt_emit1("ps_", "i64", "l.and", [head(head(a3)), [sym("imm-i"), 1085102592571150095]], tail(a3))
+    p4 = xa_air_rt_emit1("ps_", "i64", "l.mul", [head(head(x3)), [sym("imm-i"), 72340172838076673]], tail(x3))
+    return xa_air_rt_emit1("ps_", "i64", "l.shr", [head(head(p4)), [sym("imm-i"), 56]], tail(p4))
+
 # Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not).
 def xa_air_rt_apply_unop(hd, pair_op, st):
     op = head(pair_op)
@@ -1246,6 +1261,8 @@ def xa_air_rt_apply_unop(hd, pair_op, st):
         return xa_air_rt_emit1("cf_", "f32", "l.cvt.f32.f64", [op], st)
     elif al_equal(hd, "popcnt"):
         return xa_air_rt_emit1("pc_", "i64", "l.popcnt", [op], st)
+    elif al_equal(hd, "popcnt-swar"):
+        return xa_air_rt_emit_popcnt_swar(op, st)
     elif al_equal(hd, "clz"):
         return xa_air_rt_emit1("lz_", "i64", "l.clz", [op], st)
     elif al_equal(hd, "ctz"):
@@ -1505,6 +1522,68 @@ def xa_air_rt_s_mmio_put(extra, vals, st):
     )
     return xa_air_rt_emit0("l.store.vol", [[sym("imm-type"), ty], ptr, idx, head(v)], tail(v))
 
+# Checks 8-byte alignment (unless already proven) and bounds for a 64-bit atomic slice operation.
+def xa_air_rt_s_atomic_checked(extra, len_2, base, idx, st):
+    al_p = head(extra)
+    mode = xa_air_rt_kw_str(tail(extra))
+    _chk = (
+        raise_err("Alien-S: atomic slice ops are not supported on wasm32")
+        if al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
+        else True
+    )
+    bchecks = xa_air_rt_s_idx_specs(mode, len_2, idx, 8)
+    if al_truthy(al_p):
+        if (bchecks is None):
+            return st
+        else:
+            return xa_air_rt_s_guarded(bchecks, st)
+    else:
+        idx_al = (
+            al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and
+            al_bool(al_num_eq((xa_air_v_op_arg1(idx) % 8), 0))
+        )
+        low = (
+            xa_air_rt_emit1("aa_", "i64", "l.and", [base, [sym("imm-i"), 7]], st)
+            if al_truthy(idx_al)
+            else (
+                lambda bits:
+                    xa_air_rt_emit1("aa_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), 7]], tail(bits))
+            )(xa_air_rt_emit1("ao_", "i64", "l.or", [base, idx], st))
+        )
+        return xa_air_rt_s_guarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], bchecks), tail(low))
+
+# Issues a checked 64-bit acquire atomic load from a byte slice.
+def xa_air_rt_s_atomic_load(extra, vals, st):
+    ptr = head(nth(0, vals))
+    idx = head(nth(3, vals))
+    st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
+    return xa_air_rt_emit1_attrs("la_", "i64", "l.load.acq", [[sym("imm-type"), "i64"], ptr, idx], [["ord", "acq"]], st1)
+
+# Issues a checked 64-bit release atomic store to a mutable byte slice.
+def xa_air_rt_s_atomic_store(extra, vals, st):
+    ptr = head(nth(0, vals))
+    idx = head(nth(3, vals))
+    val = head(nth(4, vals))
+    st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
+    return xa_air_rt_emit0_attrs("l.store.rel", [[sym("imm-type"), "i64"], ptr, idx, val], [["ord", "rel"]], st1)
+
+# Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
+def xa_air_rt_s_atomic_cas(extra, vals, st):
+    ptr = head(nth(0, vals))
+    idx = head(nth(3, vals))
+    exp = head(nth(4, vals))
+    des = head(nth(5, vals))
+    st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
+    return xa_air_rt_emit1_attrs("ac_", "i64", "l.cas", [[sym("imm-type"), "i64"], ptr, idx, exp, des], [["ord", "sc"]], st1)
+
+# Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
+def xa_air_rt_s_atomic_xadd(extra, vals, st):
+    ptr = head(nth(0, vals))
+    idx = head(nth(3, vals))
+    delta = head(nth(4, vals))
+    st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
+    return xa_air_rt_emit1_attrs("ax_", "i64", "l.xadd", [[sym("imm-type"), "i64"], ptr, idx, delta], [["ord", "sc"]], st1)
+
 # Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
 def xa_air_rt_s_call_leaf(callee, vals, st):
     ops = xa_air_rt_collect_ops(vals, None)
@@ -1547,6 +1626,12 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         return xa_air_rt_s_load_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     elif al_equal(kind, sym("s-mmio-load")):
         return xa_air_rt_s_mmio_load(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-load")):
+        return xa_air_rt_s_atomic_load(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-cas")):
+        return xa_air_rt_s_atomic_cas(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-xadd")):
+        return xa_air_rt_s_atomic_xadd(extra, vals, st)
     elif al_equal(kind, sym("s-call-leaf")):
         return xa_air_rt_s_call_leaf(extra, vals, st)
     elif al_equal(kind, sym("load")):
@@ -1649,6 +1734,12 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
         return xa_air_rt_s_put_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
     elif al_equal(kind, sym("s-mmio-put")):
         return xa_air_rt_s_mmio_put(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-store")):
+        return xa_air_rt_s_atomic_store(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-cas-void")):
+        return tail(xa_air_rt_s_atomic_cas(extra, vals, st))
+    elif al_equal(kind, sym("s-atomic-xadd-void")):
+        return tail(xa_air_rt_s_atomic_xadd(extra, vals, st))
     elif al_equal(kind, sym("store")):
         return xa_air_rt_emit0("l.store", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif al_equal(kind, sym("store-rel")):
@@ -2225,6 +2316,7 @@ def xa_air_rt_step_expr_alu(hd, form, kstk, st):
         al_equal(hd, "f32->f64") or
         al_equal(hd, "f64->f32") or
         al_equal(hd, "popcnt") or
+        al_equal(hd, "popcnt-swar") or
         al_equal(hd, "clz") or
         al_equal(hd, "ctz") or
         al_equal(hd, "bswap32") or
@@ -2333,6 +2425,12 @@ def xa_air_rt_step_expr_mem(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("s-load-w"), [nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), None, kstk, st)
     elif al_equal(hd, "xa-s-mmio-load"):
         return xa_air_rt_eval_args(sym("s-mmio-load"), nth(1, form), tail(tail(form)), None, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-load"):
+        return xa_air_rt_eval_args(sym("s-atomic-load"), nth(1, form), tail(tail(form)), None, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-cas"):
+        return xa_air_rt_eval_args(sym("s-atomic-cas"), nth(1, form), tail(tail(form)), None, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-xadd"):
+        return xa_air_rt_eval_args(sym("s-atomic-xadd"), nth(1, form), tail(tail(form)), None, kstk, st)
     elif (al_equal(hd, "xa-s-call-leaf") or al_equal(hd, "xa-s-call-leaf-sync")):
         return xa_air_rt_eval_args(sym("s-call-leaf"), cons(xa_air_rt_lbl_str(nth(1, form)), al_equal(hd, "xa-s-call-leaf-sync")), tail(tail(form)), None, kstk, st)
     elif al_equal(hd, "load"):
@@ -2593,6 +2691,12 @@ def xa_air_rt_step_stmt_ctl(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("s-put-w"), [nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), True, kstk, st)
     elif al_equal(hd, "xa-s-mmio-put"):
         return xa_air_rt_eval_args(sym("s-mmio-put"), nth(1, form), tail(tail(form)), True, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-store"):
+        return xa_air_rt_eval_args(sym("s-atomic-store"), nth(1, form), tail(tail(form)), True, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-cas"):
+        return xa_air_rt_eval_args(sym("s-atomic-cas-void"), nth(1, form), tail(tail(form)), True, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-xadd"):
+        return xa_air_rt_eval_args(sym("s-atomic-xadd-void"), nth(1, form), tail(tail(form)), True, kstk, st)
     else:
         return xa_air_rt_step_stmt_mem(hd, form, kstk, st)
 

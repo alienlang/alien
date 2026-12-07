@@ -208,6 +208,7 @@
       "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
       "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
       "tests/run_alien_s_s2_mmio_test.aln" "tests/alien_s_s2_mmio_test.aln"
+      "tests/run_alien_s_s2_atomics_test.aln" "tests/alien_s_s2_atomics_selftest.aln"
       "tests/run_air_selftest.aln" "tests/run_air_m1_selftest.aln"
       "tests/run_air_m2_selftest.aln" "tests/run_air_m3_selftest.aln"
       "tests/run_air_m4b_selftest.aln"

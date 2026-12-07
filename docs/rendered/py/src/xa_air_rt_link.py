@@ -1281,7 +1281,11 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                 al_equal(hd, "xa-s-load-u64") or
                 al_equal(hd, "xa-s-byte-put") or
                 al_equal(hd, "xa-s-mmio-load") or
-                al_equal(hd, "xa-s-mmio-put")):
+                al_equal(hd, "xa-s-mmio-put") or
+                al_equal(hd, "xa-s-atomic-load") or
+                al_equal(hd, "xa-s-atomic-store") or
+                al_equal(hd, "xa-s-atomic-cas") or
+                al_equal(hd, "xa-s-atomic-xadd")):
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
             elif (al_equal(hd, "xa-s-load-w") or al_equal(hd, "xa-s-put-w")):
                 mode = xa_air_rt_kw_str(nth(3, form))

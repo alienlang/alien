@@ -1938,11 +1938,11 @@
 ;; frame for pure zero-call leaves, or strip the empty 16B slot down to bare `stp/mov x29,sp ... ldp/ret`.
 (def- xa-be-a64-compact-raw-frame (ir no-tc-p noguard-p counted-p has-fp ipra-lbl-m)
   (let ((ir0 (xa-be-a64-elide-pure-leaf-frame ir no-tc-p noguard-p counted-p has-fp)))
-    (if (not (eq ir0 ir))
-      ir0
-      (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (xa-be-a64-compact-scan ir ipra-lbl-m 0))
-        (xa-be-a64-compact-strip-loop ir nil nil)
-        ir))))
+    (cond
+      ((not (eq ir0 ir)) ir0)
+      ((and no-tc-p noguard-p (not counted-p) (not has-fp) (xa-be-a64-compact-scan ir ipra-lbl-m 0))
+       (xa-be-a64-compact-strip-loop ir nil nil))
+      (t ir))))
 
 ;; True when no block in `blks` forwards multi-value returns via tailcall or `h.catch-ret`.
 (def- xa-be-a64-no-mv-fwd-blks-p (blks i n)
@@ -2098,13 +2098,16 @@
                               (has-fp 0)
                               ((fx< (xa-be-a64-fr-alloca-base fr) 0) (xa-be-a64-fr-tmp3 fr))
                               (t -1000000000)))
-             (ir-peep (xa-be-a64-peephole-core-sv (xa-be-a64-peep-pre (car em)) safe-slot-min has-sw call-use-m sv-m))
-             (ir-tco (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m))
-             (ir-rcs (xa-be-a64-remap-callee-saved ir-tco fr clo-self-vids has-fp call-use-m))
-             (ir-dss (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp))
+             ;; ISR leaves skip optional peephole/remap/shrink-wrap/compact passes (all pseudo-ops lower before
+             ;; peepholes) so caller-saved prologue saves and epilogue reloads are never elided or reordered.
+             (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr"))
+             (ir-peep (if isr-p (car em) (xa-be-a64-peephole-core-sv (xa-be-a64-peep-pre (car em)) safe-slot-min has-sw call-use-m sv-m)))
+             (ir-tco (if isr-p ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
+             (ir-rcs (if isr-p ir-tco (xa-be-a64-remap-callee-saved ir-tco fr clo-self-vids has-fp call-use-m)))
+             (ir-dss (if isr-p ir-rcs (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp)))
              (ir-trim (xa-be-a64-trim-frame ir-dss fr))
-             (ir-ccsw (xa-be-a64-cold-call-sw ir-trim fr clo-self-vids has-fp call-use-m (cdr em)))
-             (sw-res (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em)))
+             (ir-ccsw (if isr-p ir-trim (xa-be-a64-cold-call-sw ir-trim fr clo-self-vids has-fp call-use-m (cdr em))))
+             (sw-res (if isr-p (cons ir-ccsw (cdr em)) (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em))))
              (ir-scm (xa-be-a64-peep-sink-cold-mov (car sw-res)))
              (ir-thr (xa-be-a64-peep-thread-jmps-late ir-scm))
              (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
@@ -2113,11 +2116,12 @@
              (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc"))
              (single-ret-p (and no-tc-p (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
                                 (xa-be-a64-no-mv-fwd-blks-p blks 0 nblks)))
-             (ir-pp (xa-be-a64-post-peep ir-relo call-use-m single-ret-p))
+             (ir-pp (if isr-p ir-relo (xa-be-a64-post-peep ir-relo call-use-m single-ret-p)))
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
              (tot-bytes (xa-be-a64-fr-tot-below fr))
-             (ir-list (xa-be-a64-compact-raw-frame ir-pp no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m))
+             (ir-list (if isr-p ir-pp
+                        (xa-be-a64-compact-raw-frame ir-pp no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m)))
              (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
              (chk (if check-p
                     (xa-be-a64-check-ir-full ir-list (xa-be-a64-fr-counted-p fr) n-gc-slots noguard-p min-guard)

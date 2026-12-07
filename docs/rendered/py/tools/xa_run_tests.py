@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 90 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 90 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -634,15 +634,6 @@ def xrt_detect_jobs():
 def xrt_cap16(n):
     if (n > 16):
         return 16
-    elif (n < 1):
-        return 1
-    else:
-        return n
-
-# Clamp a parallel worker count to the 1..64 range accepted by alien-test --jobs.
-def xrt_cap64(n):
-    if (n > 64):
-        return 64
     elif (n < 1):
         return 1
     else:
@@ -2412,6 +2403,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             xrt_aln_script(repo, "tests/run_alien_s_s2_mmio_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "alien-s-s2-atomics-test", "", [
+            repo,
+            need_cd,
+            "alien-s-atomics",
+            xrt_aln_script(repo, "tests/run_alien_s_s2_atomics_test.aln", None),
+            env_s
+        ]),
         xrt_cmd_job("alien-s-num-selftest", "", xrt_aln_script(repo, "tests/run_alien_s_num_selftest.aln", ["--use-compiler", "build/alien-compiler"]), env_s, wd, None),
         xrt_mk_job(sym("temp-cmd"), "air-selftest", "", [repo, need_cd, "air-st", xrt_aln_script(repo, "tests/run_air_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m1-selftest", "", [repo, need_cd, "air-m1", xrt_aln_script(repo, "tests/run_air_m1_selftest.aln", None), env_s]),
@@ -2529,14 +2527,7 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             env_s
         ]),
         xrt_mk_job(sym("temp-cmd"), "p8-loop-opt", "", [repo, need_cd, "p8lo", xrt_aln_script(repo, "tests/compiler/p8_loop_opt_test.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "p9-loop-v2", "", [repo, need_cd, "p9lv2", xrt_aln_script(repo, "tests/compiler/p9_loop_v2_test.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "r16-bce-window-airl", "", [
-            repo,
-            need_cd,
-            "r16bw",
-            xrt_aln_script(repo, "tests/compiler/r16_bce_window_airl_test.aln", None),
-            env_s
-        ])
+        xrt_mk_job(sym("temp-cmd"), "p9-loop-v2", "", [repo, need_cd, "p9lv2", xrt_aln_script(repo, "tests/compiler/p9_loop_v2_test.aln", None), env_s])
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
@@ -2600,7 +2591,7 @@ def xrt_wave2_jobs(cfg, test_config, test_jobs, lean_jobs, fuzz_jobs, lean_log):
     repo = cfg.get("repo")
     wd = (repo if al_truthy(cfg.get("need-cd")) else None)
     script_path = cfg.get("script-path")
-    tj_str = str(xrt_cap64(test_jobs))
+    tj_str = str(xrt_cap16(test_jobs))
     lj_str = str(xrt_cap16(lean_jobs))
     fj_str = str(xrt_cap16(fuzz_jobs))
     env_s = [cons("PATH", script_path)]

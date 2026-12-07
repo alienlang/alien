@@ -4146,13 +4146,26 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
         : em0
     );
     const safeSlotMin = (al_truthy(hasFp) ? 0n : ((xaBeA64FrAllocaBase(fr) < 0n) ? xaBeA64FrTmp3(fr) : -1000000000n));
-    const irPeep = xaBeA64PeepholeCoreSv(xaBeA64PeepPre(head(em)), safeSlotMin, hasSw, callUseM, svM);
-    const irTco = xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM);
-    const irRcs = xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM);
-    const irDss = xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp);
+    const isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr");
+    const irPeep = (
+      al_truthy(isrP)
+        ? head(em)
+        : xaBeA64PeepholeCoreSv(xaBeA64PeepPre(head(em)), safeSlotMin, hasSw, callUseM, svM)
+    );
+    const irTco = (al_truthy(isrP) ? irPeep : xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM));
+    const irRcs = (al_truthy(isrP) ? irTco : xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM));
+    const irDss = (al_truthy(isrP) ? irRcs : xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp));
     const irTrim = xaBeA64TrimFrame(irDss, fr);
-    const irCcsw = xaBeA64ColdCallSw(irTrim, fr, cloSelfVids, hasFp, callUseM, tail(em));
-    const swRes = xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, tail(em));
+    const irCcsw = (
+      al_truthy(isrP)
+        ? irTrim
+        : xaBeA64ColdCallSw(irTrim, fr, cloSelfVids, hasFp, callUseM, tail(em))
+    );
+    const swRes = (
+      al_truthy(isrP)
+        ? cons(irCcsw, tail(em))
+        : xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, tail(em))
+    );
     const irScm = xaBeA64PeepSinkColdMov(head(swRes));
     const irThr = xaBeA64PeepThreadJmpsLate(irScm);
     const hasVol = xaBeA64FnHasVolP(blks, 0n, nblks);
@@ -4164,11 +4177,15 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
         ? ((xaListLen(xaAirFnRets(airLFn)) <= 1n) ? xaBeA64NoMvFwdBlksP(blks, 0n, nblks) : null)
         : null
     );
-    const irPp = xaBeA64PostPeep(irRelo, callUseM, singleRetP);
+    const irPp = (al_truthy(isrP) ? irRelo : xaBeA64PostPeep(irRelo, callUseM, singleRetP));
     const newCmod = tail(swRes);
     const nGcSlots = xaBeA64FrNTot(fr);
     const totBytes = xaBeA64FrTotBelow(fr);
-    const irList = xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM);
+    const irList = (
+      al_truthy(isrP)
+        ? irPp
+        : xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM)
+    );
     const minGuard = (al_truthy(xaBeA64FrFramelessP(fr)) ? 0n : al_wrap((totBytes + 16n)));
     const chk = (
       al_truthy(checkP)

@@ -1446,7 +1446,11 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                                     (Hd =:= "xa-s-load-u64") orelse
                                                                     (Hd =:= "xa-s-byte-put") orelse
                                                                     (Hd =:= "xa-s-mmio-load") orelse
-                                                                    (Hd =:= "xa-s-mmio-put")) of
+                                                                    (Hd =:= "xa-s-mmio-put") orelse
+                                                                    (Hd =:= "xa-s-atomic-load") orelse
+                                                                    (Hd =:= "xa-s-atomic-store") orelse
+                                                                    (Hd =:= "xa-s-atomic-cas") orelse
+                                                                    (Hd =:= "xa-s-atomic-xadd")) of
                                                                     true -> xa_air_rt_raw_scan_body(
                                                                         xa_air_rt_raw_push_list(al_cdr(al_cdr(Form)), Rem),
                                                                         Target,

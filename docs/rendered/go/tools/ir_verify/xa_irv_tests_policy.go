@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 54 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5861,6 +5861,351 @@ func xavPolNegS1R2Cases() []any {
 	}
 }
 
+// Positive ISR callee-save exemption regressions: saving/reloading caller-saved GPRs (never rax, zero gs: ops) in
+// entry block / epilogue tail does not mark those registers live-on-entry for callers.
+// local
+func xavPolPosIsrCases() []any {
+	return []any{
+		[]any{
+			"isr-pos-save-reload-caller-saved",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_isrp1a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_isrp1a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{9, "rt_b_cons"},
+							[]any{4, 7, 8},
+							[]any{9, "xfn_isrp1b"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_isrp1b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_isrp1b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 24},
+							[]any{3, 5, -16, 1},
+							[]any{3, 5, -24, 2},
+							[]any{3, 5, -32, 10},
+							[]any{1, 0, 7},
+							[]any{2, 1, 5, -16},
+							[]any{2, 2, 5, -24},
+							[]any{2, 10, 5, -32},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+	}
+}
+
+// Build one x86-64 negative case where caller passes `rsp` in exempt GPR `(reg . rname)` and callee tries to launder
+// the saved slot via `pop rcx` before epilogue reload.
+// local
+func xavPolNegIsrPopFpCases(regs []any) []any {
+	if (regs == nil) {
+		return nil
+	} else {
+		r := alHead(alHead(regs))
+		rn := alTail(alHead(regs))
+		fa := alCat("xfn_isrfpa_", rn)
+		fb := alCat("xfn_isrfpb_", rn)
+		popR := func() any { if (r == 1) { return 2 }; return 1 }()
+		return alCons([]any{
+			alCat("isr-neg-pop-fp-", rn),
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						fa,
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, fa},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{1, r, 4},
+							[]any{9, fb},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						fb,
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, fb},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 16},
+							[]any{3, 5, -16, r},
+							[]any{19, popR},
+							[]any{4, 6, 4919},
+							[]any{3, popR, 16, 6},
+							[]any{4, 0, 7},
+							[]any{2, r, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+			func() any { if (r == 10) { return alCat("function ", fb, " reads r10 as its closure environment") }; return alCat("frame pointer passed in ", rn, " to ", fb) }(),
+		}, xavPolNegIsrPopFpCases(alTail(regs)))
+	}
+}
+
+// Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), pop laundering of r10 and frame
+// pointers across all 8 exempt GPRs, and post-save stack adjustments must never bypass liveness checks.
+// local
+func xavPolNegIsrCases() []any {
+	return append(
+		[]any{
+			[]any{
+				"isr-neg-save-reload-rax",
+				true,
+				xavPolFnsDump(
+					[]any{
+						[]any{
+							"xfn_isrn1a",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn1a"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{1, 0, 4},
+								[]any{9, "xfn_isrn1b"},
+								[]any{1, 7, 0},
+								[]any{1, 6, 0},
+								[]any{9, "rt_b_cons"},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+						[]any{
+							"xfn_isrn1b",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn1b"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{3, 5, -16, 0},
+								[]any{2, 0, 5, -16},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+					},
+				),
+				"frame pointer passed in rax to xfn_isrn1b",
+			},
+			[]any{
+				"isr-neg-save-reload-mv-rdx",
+				true,
+				xavPolFnsDump(
+					[]any{
+						[]any{
+							"xfn_isrn2a",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn2a"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{1, 2, 4},
+								[]any{9, "xfn_isrn2b"},
+								[]any{1, 7, 0},
+								[]any{1, 6, 2},
+								[]any{9, "rt_b_cons"},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+						[]any{
+							"xfn_isrn2b",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn2b"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{3, 5, -16, 2},
+								[]any{4, 2, 8},
+								[]any{4, 0, 8},
+								[]any{4, 11, 2},
+								[]any{71, 216, 11},
+								[]any{14, 11, 5, 16},
+								[]any{71, 224, 11},
+								[]any{2, 2, 5, -16},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+					},
+				),
+				"frame pointer passed in rdx to xfn_isrn2b",
+			},
+			[]any{
+				"isr-neg-pop-r10-clo",
+				true,
+				xavPolFnsDump(
+					[]any{
+						[]any{
+							"xfn_isrn3a",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn3a"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{4, 10, 4096},
+								[]any{9, "xfn_isrn3b"},
+								[]any{4, 0, 7},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+						[]any{
+							"xfn_isrn3b",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn3b"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 16},
+								[]any{3, 5, -16, 10},
+								[]any{19, 1},
+								[]any{2, 2, 1, 36},
+								[]any{4, 0, 7},
+								[]any{2, 10, 5, -16},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+					},
+				),
+				"reads r10",
+			},
+			[]any{
+				"isr-neg-post-save-sub-rsp",
+				true,
+				xavPolFnsDump(
+					[]any{
+						[]any{
+							"xfn_isrn4a",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn4a"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 8},
+								[]any{1, 2, 4},
+								[]any{9, "xfn_isrn4b"},
+								[]any{4, 0, 7},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+						[]any{
+							"xfn_isrn4b",
+							0,
+							80,
+							true,
+							[]any{
+								[]any{0, "xfn_isrn4b"},
+								[]any{18, 5},
+								[]any{1, 5, 4},
+								[]any{20, 0},
+								[]any{12, 4, 16},
+								[]any{3, 5, -16, 2},
+								[]any{12, 4, 8},
+								[]any{4, 0, 7},
+								[]any{2, 2, 5, -16},
+								[]any{1, 4, 5},
+								[]any{19, 5},
+								[]any{21},
+							},
+						},
+					},
+				),
+				"frame pointer passed in rdx to xfn_isrn4b",
+			},
+		},
+		xavPolNegIsrPopFpCases(
+			[]any{
+				alCons(1, "rcx"),
+				alCons(2, "rdx"),
+				alCons(6, "rsi"),
+				alCons(7, "rdi"),
+				alCons(8, "r8"),
+				alCons(9, "r9"),
+				alCons(10, "r10"),
+				alCons(11, "r11"),
+			},
+		),
+	)
+}
+
 // Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 // the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
@@ -5875,7 +6220,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 					xavPolPosV3Cases(),
 					append(
 						xavPolPosArityCases(),
-						append(xavPolPosCloCases(), append(xavPolPosS1Cases(), xavPolPosJtblCopyCases())),
+						append(
+							xavPolPosCloCases(),
+							append(xavPolPosS1Cases(), append(xavPolPosJtblCopyCases(), xavPolPosIsrCases())),
+						),
 					),
 				),
 			),
@@ -5899,7 +6247,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 									xavPolNegCloCases(),
 									append(
 										xavPolNegS1FrameCases(),
-										append(xavPolNegS1NhrCases(), append(xavPolNegS1IpraCases(), xavPolNegS1R2Cases())),
+										append(
+											xavPolNegS1NhrCases(),
+											append(xavPolNegS1IpraCases(), append(xavPolNegS1R2Cases(), xavPolNegIsrCases())),
+										),
 									),
 								),
 							),

@@ -1799,6 +1799,8 @@
       (vec repo need-cd "alien-s" (xrt-aln-script repo "tests/run_alien_s_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-s2-mmio-test" ""
       (vec repo need-cd "alien-s-mmio" (xrt-aln-script repo "tests/run_alien_s_s2_mmio_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "alien-s-s2-atomics-test" ""
+      (vec repo need-cd "alien-s-atomics" (xrt-aln-script repo "tests/run_alien_s_s2_atomics_test.aln" nil) env-s))
     (xrt-cmd-job "alien-s-num-selftest" "" (xrt-aln-script repo "tests/run_alien_s_num_selftest.aln" (list "--use-compiler" "build/alien-compiler"))
       env-s wd nil)
     (xrt-mk-job 'temp-cmd "air-selftest" ""

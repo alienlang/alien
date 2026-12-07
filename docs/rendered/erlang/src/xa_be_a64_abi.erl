@@ -1475,8 +1475,10 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
     TotalAllocaBytes = al_car(AllocaScan),
     AllocaOffsMap = al_cdr(AllocaScan),
     HasAlloca = (TotalAllocaBytes > 0),
+    IsrP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirFn), "isr"),
     CanFramelessBase = ((not al_truthy(ForceFrameP)) andalso
         (not al_truthy(EffCounted)) andalso
+        (not al_truthy(IsrP)) andalso
         (not al_truthy(HasCall)) andalso
         (not al_truthy(HasSimd)) andalso
         (SavedRoots =:= nil orelse SavedRoots =:= []) andalso
@@ -1512,7 +1514,31 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
     end,
     SavedRawRegs = case al_truthy(EffCounted) of
         true -> nil;
-        false -> SavedRoots
+        false -> case al_truthy(IsrP) of
+            true -> xa_append_fast(
+                SavedRoots,
+                [
+                    "x16",
+                    "x17",
+                    "x1",
+                    "x2",
+                    "x3",
+                    "x4",
+                    "x5",
+                    "x6",
+                    "x7",
+                    "x8",
+                    "x9",
+                    "x10",
+                    "x11",
+                    "x12",
+                    "x13",
+                    "x14",
+                    "x15"
+                ]
+            );
+            false -> SavedRoots
+        end
     end,
     SavedRawOffs = xa_be_a64_map_saved_regs(SavedRawRegs, PosAfter16, nil),
     PosAfterRr = al_wrap((PosAfter16 + al_wrap((8 * xa_list_len(SavedRawRegs))))),

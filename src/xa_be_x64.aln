@@ -1226,7 +1226,9 @@
          (alloca-offs-map (cdr alloca-scan))
          (has-alloca (fx> total-alloca-bytes 0))
          (has-mv-extras (fx> (xa-list-len (xa-air-fn-rets air-fn)) 4))
+         (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
          (can-frameless-base (and (not eff-counted)
+                                  (not isr-p)
                                   (not has-call)
                                   (null saved-roots)
                                   (not has-raw)
@@ -1250,7 +1252,12 @@
          (n8 (xa-list-len s8))
          ;; Bottom of pushed header+GC slots: 8*(1 + n-tot) below rbp
          (top-used (fx* 8 (fx+ 1 n-tot)))
-         (saved-raw-regs (if eff-counted nil saved-roots))
+         (saved-raw-regs
+           (cond
+             (eff-counted nil)
+             (isr-p
+              (xa-append-fast saved-roots '("rcx" "rdx" "rsi" "rdi" "r8" "r9" "r10" "r11")))
+             (t saved-roots)))
          (n-saved-raw (xa-list-len saved-raw-regs))
          ;; Saved roots first right below [rbp - 8] in uncounted frames (compact disp8 -16..-48, q in 2..6)
          (saved-raw-offs (xa-be-x64-map-saved-regs saved-raw-regs top-used nil))

@@ -3557,13 +3557,38 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
             em0
         };
         let safe_slot_min = (if al_truthy(&(has_fp)) { 0 } else { (if (xa_be_a64_fr_alloca_base(fr) < 0) { xa_be_a64_fr_tmp3(fr) } else { -1000000000 }) });
-        let ir_peep = xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m);
-        let ir_tco = xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m);
-        let ir_rcs = xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m);
-        let ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp);
+        let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
+        let ir_peep = if al_truthy(&(isr_p)) {
+            head(em)
+        } else {
+            xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m)
+        };
+        let ir_tco = if al_truthy(&(isr_p)) {
+            ir_peep
+        } else {
+            xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m)
+        };
+        let ir_rcs = if al_truthy(&(isr_p)) {
+            ir_tco
+        } else {
+            xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m)
+        };
+        let ir_dss = if al_truthy(&(isr_p)) {
+            ir_rcs
+        } else {
+            xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp)
+        };
         let ir_trim = xa_be_a64_trim_frame(ir_dss, fr);
-        let ir_ccsw = xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em));
-        let sw_res = xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em));
+        let ir_ccsw = if al_truthy(&(isr_p)) {
+            ir_trim
+        } else {
+            xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em))
+        };
+        let sw_res = if al_truthy(&(isr_p)) {
+            cons(ir_ccsw, tail(em))
+        } else {
+            xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
+        };
         let ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res));
         let ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm);
         let has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks);
@@ -3579,11 +3604,19 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         } else {
             None
         };
-        let ir_pp = xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p);
+        let ir_pp = if al_truthy(&(isr_p)) {
+            ir_relo
+        } else {
+            xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p)
+        };
         let new_cmod = tail(sw_res);
         let n_gc_slots = xa_be_a64_fr_n_tot(fr);
         let tot_bytes = xa_be_a64_fr_tot_below(fr);
-        let ir_list = xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m);
+        let ir_list = if al_truthy(&(isr_p)) {
+            ir_pp
+        } else {
+            xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
+        };
         let min_guard = (if al_truthy(&(xa_be_a64_fr_frameless_p(fr))) { 0 } else { al_wrap((tot_bytes + 16)) });
         let chk = if al_truthy(&(check_p)) {
             xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)

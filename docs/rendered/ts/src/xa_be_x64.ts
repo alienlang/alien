@@ -2710,17 +2710,21 @@ export function xaBeX64BuildFrameOpts(airFn: unknown, mfn: unknown, raRes: unkno
   const allocaOffsMap = tail(allocaScan);
   const hasAlloca = al_bool((totalAllocaBytes > 0n));
   const hasMvExtras = al_bool((xaListLen(xaAirFnRets(airFn)) > 4n));
+  const isrP = xaAirVHasAttrP(xaAirFnAttrs(airFn), "isr");
   const canFramelessBase = (
     al_bool((!al_truthy(effCounted))) &&
     (
-      al_bool((!al_truthy(hasCall))) &&
+      al_bool((!al_truthy(isrP))) &&
       (
-        al_bool((savedRoots === null)) &&
+        al_bool((!al_truthy(hasCall))) &&
         (
-          al_bool((!al_truthy(hasRaw))) &&
+          al_bool((savedRoots === null)) &&
           (
-            al_bool((profFid === null)) &&
-            (al_bool((!al_truthy(hasAlloca))) && al_bool((!al_truthy(hasMvExtras))))
+            al_bool((!al_truthy(hasRaw))) &&
+            (
+              al_bool((profFid === null)) &&
+              (al_bool((!al_truthy(hasAlloca))) && al_bool((!al_truthy(hasMvExtras))))
+            )
           )
         )
       )
@@ -2752,7 +2756,7 @@ export function xaBeX64BuildFrameOpts(airFn: unknown, mfn: unknown, raRes: unkno
   const n16 = xaListLen(s16);
   const n8 = xaListLen(s8);
   const topUsed = al_wrap((8n * al_wrap((1n + nTot))));
-  const savedRawRegs = (al_truthy(effCounted) ? null : savedRoots);
+  const savedRawRegs = (al_truthy(effCounted) ? null : (al_truthy(isrP) ? xaAppendFast(savedRoots, ["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]) : savedRoots));
   const nSavedRaw = xaListLen(savedRawRegs);
   const savedRawOffs = xaBeX64MapSavedRegs(savedRawRegs, topUsed, null);
   const posAfterSaved = al_wrap((topUsed + al_wrap((8n * nSavedRaw))));

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 54 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4240,6 +4240,340 @@ def xav_pol_neg_s1_r2_cases() -> list[Any]:
         ]
     ]
 
+# Positive ISR callee-save exemption regressions: saving/reloading caller-saved GPRs (never rax, zero gs: ops) in
+# entry block / epilogue tail does not mark those registers live-on-entry for callers.
+# local
+def xav_pol_pos_isr_cases() -> list[Any]:
+    return [
+        [
+            "isr-pos-save-reload-caller-saved",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_isrp1a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_isrp1a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [9, "rt_b_cons"],
+                        [4, 7, 8],
+                        [9, "xfn_isrp1b"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_isrp1b",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_isrp1b"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 24],
+                        [3, 5, -16, 1],
+                        [3, 5, -24, 2],
+                        [3, 5, -32, 10],
+                        [1, 0, 7],
+                        [2, 1, 5, -16],
+                        [2, 2, 5, -24],
+                        [2, 10, 5, -32],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ])
+        ]
+    ]
+
+# Build one x86-64 negative case where caller passes `rsp` in exempt GPR `(reg . rname)` and callee tries to launder
+# the saved slot via `pop rcx` before epilogue reload.
+# local
+def xav_pol_neg_isr_pop_fp_cases(regs: list[Any]) -> list[Any]:
+    if (regs is None):
+        return None
+    else:
+        r = head(head(regs))
+        rn = tail(head(regs))
+        fa = ("xfn_isrfpa_" + rn)
+        fb = ("xfn_isrfpb_" + rn)
+        pop_r = (2 if al_num_eq(r, 1) else 1)
+        return cons(
+            [
+                ("isr-neg-pop-fp-" + rn),
+                True,
+                xav_pol_fns_dump([
+                    [
+                        fa,
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, fa],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [1, r, 4],
+                            [9, fb],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        fb,
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, fb],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 16],
+                            [3, 5, -16, r],
+                            [19, pop_r],
+                            [4, 6, 4919],
+                            [3, pop_r, 16, 6],
+                            [4, 0, 7],
+                            [2, r, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]),
+                (
+                    ("function " + fb + " reads r10 as its closure environment")
+                    if al_num_eq(r, 10)
+                    else ("frame pointer passed in " + rn + " to " + fb)
+                )
+            ],
+            xav_pol_neg_isr_pop_fp_cases(tail(regs))
+        )
+
+# Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), pop laundering of r10 and frame
+# pointers across all 8 exempt GPRs, and post-save stack adjustments must never bypass liveness checks.
+# local
+def xav_pol_neg_isr_cases() -> list[Any]:
+    return append(
+        [
+            [
+                "isr-neg-save-reload-rax",
+                True,
+                xav_pol_fns_dump([
+                    [
+                        "xfn_isrn1a",
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_isrn1a"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [1, 0, 4],
+                            [9, "xfn_isrn1b"],
+                            [1, 7, 0],
+                            [1, 6, 0],
+                            [9, "rt_b_cons"],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        "xfn_isrn1b",
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_isrn1b"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [3, 5, -16, 0],
+                            [2, 0, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]),
+                "frame pointer passed in rax to xfn_isrn1b"
+            ],
+            [
+                "isr-neg-save-reload-mv-rdx",
+                True,
+                xav_pol_fns_dump([
+                    [
+                        "xfn_isrn2a",
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_isrn2a"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [1, 2, 4],
+                            [9, "xfn_isrn2b"],
+                            [1, 7, 0],
+                            [1, 6, 2],
+                            [9, "rt_b_cons"],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        "xfn_isrn2b",
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_isrn2b"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [3, 5, -16, 2],
+                            [4, 2, 8],
+                            [4, 0, 8],
+                            [4, 11, 2],
+                            [71, 216, 11],
+                            [14, 11, 5, 16],
+                            [71, 224, 11],
+                            [2, 2, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]),
+                "frame pointer passed in rdx to xfn_isrn2b"
+            ],
+            [
+                "isr-neg-pop-r10-clo",
+                True,
+                xav_pol_fns_dump([
+                    [
+                        "xfn_isrn3a",
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_isrn3a"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [4, 10, 4096],
+                            [9, "xfn_isrn3b"],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        "xfn_isrn3b",
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_isrn3b"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 16],
+                            [3, 5, -16, 10],
+                            [19, 1],
+                            [2, 2, 1, 36],
+                            [4, 0, 7],
+                            [2, 10, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]),
+                "reads r10"
+            ],
+            [
+                "isr-neg-post-save-sub-rsp",
+                True,
+                xav_pol_fns_dump([
+                    [
+                        "xfn_isrn4a",
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_isrn4a"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [1, 2, 4],
+                            [9, "xfn_isrn4b"],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        "xfn_isrn4b",
+                        0,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_isrn4b"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 16],
+                            [3, 5, -16, 2],
+                            [12, 4, 8],
+                            [4, 0, 7],
+                            [2, 2, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]),
+                "frame pointer passed in rdx to xfn_isrn4b"
+            ]
+        ],
+        xav_pol_neg_isr_pop_fp_cases([
+            cons(1, "rcx"),
+            cons(2, "rdx"),
+            cons(6, "rsi"),
+            cons(7, "rdi"),
+            cons(8, "r8"),
+            cons(9, "r9"),
+            cons(10, "r10"),
+            cons(11, "r11")
+        ])
+    )
+
 # Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 # the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 def xav_run_v1_policy_tests(rt_a: list[Any]):
@@ -4252,7 +4586,10 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                 xav_pol_pos_v3_cases(),
                 append(
                     xav_pol_pos_arity_cases(),
-                    append(xav_pol_pos_clo_cases(), append(xav_pol_pos_s1_cases(), xav_pol_pos_jtbl_copy_cases()))
+                    append(
+                        xav_pol_pos_clo_cases(),
+                        append(xav_pol_pos_s1_cases(), append(xav_pol_pos_jtbl_copy_cases(), xav_pol_pos_isr_cases()))
+                    )
                 )
             )
         )
@@ -4273,7 +4610,10 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                                 xav_pol_neg_clo_cases(),
                                 append(
                                     xav_pol_neg_s1_frame_cases(),
-                                    append(xav_pol_neg_s1_nhr_cases(), append(xav_pol_neg_s1_ipra_cases(), xav_pol_neg_s1_r2_cases()))
+                                    append(
+                                        xav_pol_neg_s1_nhr_cases(),
+                                        append(xav_pol_neg_s1_ipra_cases(), append(xav_pol_neg_s1_r2_cases(), xav_pol_neg_isr_cases()))
+                                    )
                                 )
                             )
                         )
