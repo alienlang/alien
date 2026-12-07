@@ -2635,6 +2635,8 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
 // local
 fn xrt_fmt_check_bench_files() -> Val {
     vec![
+        "bench/vib_rotor/alien_arm.aln",
+        "bench/vib_rotor/run.aln",
         "bench/plasma_mhd/alien_arm.aln",
         "bench/plasma_mhd/run.aln",
         "bench/echem_battery/alien_arm.aln",
@@ -2877,6 +2879,9 @@ fn xrt_fmt_check_bench_files() -> Val {
 // local
 fn xrt_fmt_check_test_files() -> Val {
     vec![
+        "tests/exp_vib_rotor_test.aln",
+        "tests/exp_vib_rotor_edge_test.aln",
+        "tests/exp_vib_rotor_review_test.aln",
         "tests/exp_plasma_mhd_test.aln",
         "tests/exp_plasma_mhd_edge_test.aln",
         "tests/exp_plasma_mhd_review_test.aln",
@@ -3534,6 +3539,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 // local
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
+        xrt_cmd_job("exp-vib-rotor-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["vib_rotor"]), env_s, wd, None),
         xrt_cmd_job("exp-heat-transfer-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["heat_transfer"]), env_s, wd, None),
         xrt_cmd_job("exp-echem-battery-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["echem_battery"]), env_s, wd, None),
         xrt_cmd_job("exp-sph-xpbd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sph_xpbd"]), env_s, wd, None),
