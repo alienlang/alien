@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -576,7 +576,8 @@ export function xaBeX64DeadMvClear(ir: unknown, fr: unknown, svM: unknown): unkn
 
 /**
  * Run the full x86-64 peephole pipeline: exact jump-table label seeding, forward-edge/cold-stub merges, 17-bit GPR+flag
- * liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear and dead slot-store removal.
+ * liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear, scalar XMM peepholes and dead
+ * slot-store removal.
  */
 export function xaBeX64PeepholeSv(irList: unknown, fr: unknown, hasJtblP: unknown, hasFpGetP: unknown, cmodIn: unknown, cmodOut: unknown, coldFirst: unknown, callArityM: unknown, svM: unknown): unknown {
   if ((irList === null)) {
@@ -623,7 +624,8 @@ export function xaBeX64PeepholeSv(irList: unknown, fr: unknown, hasJtblP: unknow
     const p3 = xaBeX64PostLvBrClean(p2, ref0, coldFirst, xaBeX64FrCountedP(fr));
     const p3h = xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut);
     const p4 = xaBeX64DeadMvClear(p3h, fr, svM);
-    return xaBeX64DeadSlotStores(p4, fr, safeSlotMin, hasFpGetP);
+    const p4x = xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin);
+    return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP);
   }
 }
 
@@ -5233,6 +5235,635 @@ export function xaBeX64CompactRawFrame(ir: unknown, airFn: unknown, fr: unknown,
         return xaBeX64CrfRewrite(ir1, saves, proRev, epiRev, padTraps, null, null);
       }
     }
+  }
+}
+
+/**
+ * Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM
+ * op, 2 is a branch, call or return ending straight-line facts, 3 is a vector op that can observe or move bits 127:64
+ * of an XMM register (it disqualifies the whole function; unknown future opcodes count as vector ops).
+ */
+export function xaBeX64XsClass(op: unknown): unknown {
+  switch (op) {
+    case 79n:
+    case 80n:
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 91n:
+    case 92n:
+    case 93n:
+    case 94n:
+    case 95n:
+    case 96n:
+    case 105n:
+    case 114n:
+    case 115n:
+    case 116n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 152n:
+    case 161n:
+    case 162n:
+    case 168n:
+    case 184n:
+    case 185n:
+    case 196n:
+    case 197n:
+    {
+      return 1n;
+    }
+    case 5n:
+    case 6n:
+    case 7n:
+    case 8n:
+    case 9n:
+    case 21n:
+    case 46n:
+    case 47n:
+    case 48n:
+    case 49n:
+    case 50n:
+    case 53n:
+    case 59n:
+    case 60n:
+    {
+      return 2n;
+    }
+    case 81n:
+    case 82n:
+    case 83n:
+    case 84n:
+    case 85n:
+    case 97n:
+    case 98n:
+    case 99n:
+    case 100n:
+    case 101n:
+    case 102n:
+    case 106n:
+    case 107n:
+    case 108n:
+    case 109n:
+    case 110n:
+    case 111n:
+    case 112n:
+    case 113n:
+    case 121n:
+    case 122n:
+    case 123n:
+    case 124n:
+    case 125n:
+    case 126n:
+    case 127n:
+    case 128n:
+    case 129n:
+    case 130n:
+    case 131n:
+    case 132n:
+    case 133n:
+    case 134n:
+    case 151n:
+    case 153n:
+    case 154n:
+    case 155n:
+    case 156n:
+    case 157n:
+    case 158n:
+    case 159n:
+    case 160n:
+    case 164n:
+    case 165n:
+    case 166n:
+    case 167n:
+    case 169n:
+    case 170n:
+    case 171n:
+    case 172n:
+    case 173n:
+    case 174n:
+    case 175n:
+    case 176n:
+    case 179n:
+    case 180n:
+    case 181n:
+    {
+      return 3n;
+    }
+    default:
+    {
+      if ((op >= 192n)) {
+        return 3n;
+      } else {
+        return 0n;
+      }
+    }
+  }
+}
+
+/**
+ * True when `xs` touches XMM registers only through scalar ops, so no instruction reads, stores or moves bits 127:64
+ * into a low lane, a GPR, memory or RFLAGS, and touches at least one: every XMM register is then a 64-bit scalar.
+ */
+export function xaBeX64XsScalarIrP(xs: unknown, seen: unknown): unknown {
+  if ((xs === null)) {
+    return seen;
+  } else {
+    switch (xaBeX64XsClass(head(head(xs)))) {
+      case 3n:
+      {
+        return null;
+      }
+      case 1n:
+      {
+        return xaBeX64XsScalarIrP(tail(xs), true);
+      }
+      default:
+      {
+        return xaBeX64XsScalarIrP(tail(xs), seen);
+      }
+    }
+  }
+}
+
+/**
+ * Packed scalar-view XMM effect of an allowed op: bits 0..15 = registers read, bits 16..31 = registers whose low lane
+ * is overwritten without being read. Read-modify-write ops (`addsd`, `cvtsd2ss`, `addss`, `vfmadd`) only read.
+ */
+export function xaBeX64XsUd(ins: unknown): unknown {
+  switch (head(ins)) {
+    case 79n:
+    case 92n:
+    case 95n:
+    case 114n:
+    case 196n:
+    case 197n:
+    {
+      return al_wrap((1n << (al_wrap((16n + nth(1n, ins))) & 63n)));
+    }
+    case 80n:
+    case 93n:
+    {
+      return al_wrap((1n << (nth(2n, ins) & 63n)));
+    }
+    case 96n:
+    case 115n:
+    {
+      return al_wrap((1n << (nth(3n, ins) & 63n)));
+    }
+    case 90n:
+    case 94n:
+    case 116n:
+    case 152n:
+    {
+      return (al_wrap((1n << (al_wrap((16n + nth(1n, ins))) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
+    }
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 91n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 184n:
+    case 185n:
+    {
+      return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
+    }
+    case 161n:
+    case 162n:
+    {
+      return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+    }
+    case 168n:
+    {
+      if ((nth(1n, ins) === nth(2n, ins))) {
+        return al_wrap((1n << (al_wrap((16n + nth(1n, ins))) & 63n)));
+      } else {
+        return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
+      }
+    }
+    default:
+    {
+      return 0n;
+    }
+  }
+}
+
+/**
+ * Scalar-view XMM liveness before `ins` from the 16-bit mask `live` after it. Branches, calls and returns make every
+ * XMM register live (their targets and callees are not analysed); labels pass liveness through to the fallthrough.
+ */
+export function xaBeX64XsLiveBefore(ins: unknown, live: unknown): unknown {
+  const cls = xaBeX64XsClass(head(ins));
+  if ((cls === 2n)) {
+    return 65535n;
+  } else if ((cls === 1n)) {
+    const ud = xaBeX64XsUd(ins);
+    return ((live & (65535n ^ (ud >> 16n))) | (ud & 65535n));
+  } else {
+    return live;
+  }
+}
+
+/** The XMM register an allowed scalar op writes, fully or partially, or -1 when it writes none. */
+export function xaBeX64XsDst(ins: unknown): unknown {
+  switch (head(ins)) {
+    case 79n:
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 92n:
+    case 94n:
+    case 95n:
+    case 114n:
+    case 116n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 152n:
+    case 161n:
+    case 162n:
+    case 168n:
+    case 184n:
+    case 185n:
+    case 196n:
+    case 197n:
+    {
+      return nth(1n, ins);
+    }
+    default:
+    {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register
+ * copy, a GPR move, a frame load or a zero idiom), so it can be deleted once that register is dead.
+ */
+export function xaBeX64XsPureDefP(ins: unknown): unknown {
+  switch (head(ins)) {
+    case 79n:
+    case 94n:
+    case 152n:
+    {
+      return true;
+    }
+    case 95n:
+    case 114n:
+    {
+      return al_bool((nth(2n, ins) === 5n));
+    }
+    case 168n:
+    {
+      return al_bool((nth(1n, ins) === nth(2n, ins)));
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, GPR move, int conversion, copy, `sqrtsd`,
+ * `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
+ */
+export function xaBeX64XsRetarget(ins: unknown, b: unknown): unknown {
+  switch (head(ins)) {
+    case 79n:
+    case 92n:
+    case 90n:
+    case 94n:
+    case 116n:
+    case 152n:
+    {
+      return [head(ins), b, nth(2n, ins)];
+    }
+    case 95n:
+    case 114n:
+    {
+      return [head(ins), b, nth(2n, ins), nth(3n, ins)];
+    }
+    case 196n:
+    case 197n:
+    {
+      return [head(ins), b, nth(2n, ins), nth(3n, ins), nth(4n, ins), nth(5n, ins)];
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Fold `ins` with the instruction `o0` emitted right after it (`l0` = XMM live after `o0`): `movsd d, s; sqrtsd d, d`
+ * becomes `sqrtsd d, s`, and a pure producer of `a` whose value `o0` = `movsd b, a` copies on while `a` dies is
+ * retargeted to write `b`. Returns the replacement for both instructions, `'drop` when both vanish, or nil.
+ */
+export function xaBeX64XsPairRw(ins: unknown, o0: unknown, l0: unknown): unknown {
+  const op = head(ins);
+  const op0 = head(o0);
+  if (((op === 94n) &&
+    ((op0 === 90n) || (op0 === 116n)) &&
+    (nth(1n, o0) === nth(1n, ins)) &&
+    (nth(2n, o0) === nth(1n, ins)))) {
+    return [op0, nth(1n, ins), nth(2n, ins)];
+  } else if ((((op0 === 94n) || (op0 === 152n)) &&
+    (nth(2n, o0) === nth(1n, ins)) &&
+    (!(nth(1n, o0) === nth(1n, ins))) &&
+    ((l0 & al_wrap((1n << (nth(1n, ins) & 63n)))) === 0n))) {
+    const n = xaBeX64XsRetarget(ins, nth(1n, o0));
+    if ((n === null)) {
+      return null;
+    } else if ((((head(n) === 94n) || (head(n) === 152n)) && (nth(1n, n) === nth(2n, n)))) {
+      return sym("drop");
+    } else if ((head(n) === 94n)) {
+      return [152n, nth(1n, n), nth(2n, n)];
+    } else {
+      return n;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Emit `ins` (a scalar `movsd d, s` register copy becomes the full-width `movdqa d, s`, which register renaming
+ * eliminates and which carries no false dependency on `d`) or fold it into the next emitted instruction.
+ */
+export function xaBeX64XsBwdPair(ins: unknown, rem: unknown, live: unknown, out: unknown, outl: unknown): unknown {
+  const o0 = (pairp(out) ? head(out) : null);
+  const l0 = (pairp(outl) ? head(outl) : 65535n);
+  const n = ((o0 === null) ? null : xaBeX64XsPairRw(ins, o0, l0));
+  if ((n === null)) {
+    const e = ((head(ins) === 94n) ? [152n, nth(1n, ins), nth(2n, ins)] : ins);
+    return xaBeX64XsBwd(rem, xaBeX64XsLiveBefore(ins, live), cons(e, out), cons(live, outl));
+  } else if (al_eq(n, sym("drop"))) {
+    return xaBeX64XsBwd(rem, l0, tail(out), tail(outl));
+  } else {
+    return xaBeX64XsBwd(rem, xaBeX64XsLiveBefore(n, l0), cons(n, tail(out)), cons(l0, tail(outl)));
+  }
+}
+
+/**
+ * Backward block-local scalar XMM liveness rewrite of reversed IR `rev` (`live` = XMM live after `(car rev)`, `outl`
+ * parallels `out` with each instruction's live-after mask): drops self copies and dead pure defs, then folds pairs.
+ */
+export function xaBeX64XsBwd(rev: unknown, live: unknown, out: unknown, outl: unknown): unknown {
+  if ((rev === null)) {
+    return out;
+  } else {
+    const ins = head(rev);
+    const op = head(ins);
+    const cls = xaBeX64XsClass(op);
+    if ((cls === 2n)) {
+      return xaBeX64XsBwd(tail(rev), 65535n, cons(ins, out), cons(live, outl));
+    } else if ((!(cls === 1n))) {
+      return xaBeX64XsBwd(tail(rev), live, cons(ins, out), cons(live, outl));
+    } else if ((((op === 94n) || (op === 152n)) && (nth(1n, ins) === nth(2n, ins)))) {
+      return xaBeX64XsBwd(tail(rev), live, out, outl);
+    } else if ((al_truthy(xaBeX64XsPureDefP(ins)) && ((live & al_wrap((1n << (nth(1n, ins) & 63n)))) === 0n))) {
+      return xaBeX64XsBwd(tail(rev), live, out, outl);
+    } else {
+      return xaBeX64XsBwdPair(ins, tail(rev), live, out, outl);
+    }
+  }
+}
+
+/** Drop every `(key . x)` fact of alist `m` whose XMM register is `x`. */
+export function xaBeX64XsKillReg(m: unknown, x: unknown, acc: unknown): unknown {
+  if ((m === null)) {
+    return acc;
+  } else if ((tail(head(m)) === x)) {
+    return xaBeX64XsKillReg(tail(m), x, acc);
+  } else {
+    return xaBeX64XsKillReg(tail(m), x, cons(head(m), acc));
+  }
+}
+
+/** Drop every register-equality fact `(a . b)` of alist `m` naming XMM register `x` on either side. */
+export function xaBeX64XsKillEq(m: unknown, x: unknown, acc: unknown): unknown {
+  if ((m === null)) {
+    return acc;
+  } else if (((head(head(m)) === x) || (tail(head(m)) === x))) {
+    return xaBeX64XsKillEq(tail(m), x, acc);
+  } else {
+    return xaBeX64XsKillEq(tail(m), x, cons(head(m), acc));
+  }
+}
+
+/** Drop every slot fact `(off . x)` whose 8-byte slot `[rbp + off]` overlaps the written bytes `[k, k + w)`. */
+export function xaBeX64XsKillSlot(m: unknown, k: unknown, w: unknown, acc: unknown): unknown {
+  if ((m === null)) {
+    return acc;
+  } else if (al_truthy((() => {
+    const off = head(head(m));
+    return (al_bool((off < al_wrap((k + w)))) && al_bool((k < al_wrap((off + 8n)))));
+  })())) {
+    return xaBeX64XsKillSlot(tail(m), k, w, acc);
+  } else {
+    return xaBeX64XsKillSlot(tail(m), k, w, cons(head(m), acc));
+  }
+}
+
+/** The XMM register a slot fact records for `[rbp + off]`, or -1. */
+export function xaBeX64XsSlotGet(m: unknown, off: unknown): unknown {
+  if ((m === null)) {
+    return -1n;
+  } else if ((head(head(m)) === off)) {
+    return tail(head(m));
+  } else {
+    return xaBeX64XsSlotGet(tail(m), off);
+  }
+}
+
+/** True when equality alist `m` records that XMM registers `a` and `b` hold the same low lane. */
+export function xaBeX64XsEqP(m: unknown, a: unknown, b: unknown): unknown {
+  if ((m === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const p = head(m);
+    return (
+      (al_bool((head(p) === a)) && al_bool((tail(p) === b))) ||
+      (al_bool((head(p) === b)) && al_bool((tail(p) === a)))
+    );
+  })())) {
+    return true;
+  } else {
+    return xaBeX64XsEqP(tail(m), a, b);
+  }
+}
+
+/**
+ * The frame bytes `(off . width)` that `ins` stores at `[rbp + off]`, `'all` when it may write any frame slot
+ * (rbp-based indexed stores and atomics, string moves, writing rbp or letting the frame address escape), else nil.
+ * Stores through any other base register never reach the unescaped frame, as in the forward GPR slot cache.
+ */
+export function xaBeX64XsFrameWrite(ins: unknown): unknown {
+  switch (head(ins)) {
+    case 3n:
+    case 142n:
+    case 96n:
+    {
+      if ((nth(1n, ins) === 5n)) {
+        return cons(nth(2n, ins), 8n);
+      } else {
+        return null;
+      }
+    }
+    case 136n:
+    case 115n:
+    {
+      if ((nth(1n, ins) === 5n)) {
+        return cons(nth(2n, ins), 4n);
+      } else {
+        return null;
+      }
+    }
+    case 144n:
+    {
+      if ((nth(1n, ins) === 5n)) {
+        return cons(nth(2n, ins), 2n);
+      } else {
+        return null;
+      }
+    }
+    case 39n:
+    {
+      if ((nth(1n, ins) === 5n)) {
+        return cons(nth(2n, ins), 1n);
+      } else {
+        return null;
+      }
+    }
+    case 41n:
+    case 43n:
+    case 45n:
+    case 188n:
+    case 190n:
+    {
+      if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
+        return sym("all");
+      } else {
+        return null;
+      }
+    }
+    case 72n:
+    case 73n:
+    case 74n:
+    {
+      if ((nth(1n, ins) === 5n)) {
+        return sym("all");
+      } else {
+        return null;
+      }
+    }
+    case 54n:
+    case 55n:
+    {
+      return sym("all");
+    }
+    default:
+    {
+      if ((al_truthy(xaBeX64ShRbpEscapeP(ins)) || (!((xaBeX64RcsDefMask(ins, null) & 32n) === 0n)))) {
+        return sym("all");
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/**
+ * Same-block XMM fact update for an instruction kept as is: kill slot facts its frame store overlaps and every fact
+ * about the XMM register it writes, then record a frame spill `movsd [rbp + off], x` (off within `smin..-8`).
+ */
+export function xaBeX64XsFwdStep(ins: unknown, smin: unknown, sm: unknown, em: unknown): unknown {
+  const w = xaBeX64XsFrameWrite(ins);
+  const sm1 = (al_eq(w, sym("all")) ? null : ((w === null) ? sm : xaBeX64XsKillSlot(sm, head(w), tail(w), null)));
+  const x = xaBeX64XsDst(ins);
+  const sm2 = ((x < 0n) ? sm1 : xaBeX64XsKillReg(sm1, x, null));
+  const em2 = ((x < 0n) ? em : xaBeX64XsKillEq(em, x, null));
+  if (((head(ins) === 96n) &&
+    (nth(1n, ins) === 5n) &&
+    (nth(2n, ins) < 0n) &&
+    (nth(2n, ins) >= smin) &&
+    (!(al_truthy(xaBeX64ListLongerP(sm2, 24n)))))) {
+    return cons(cons(cons(nth(2n, ins), nth(3n, ins)), sm2), em2);
+  } else {
+    return cons(sm2, em2);
+  }
+}
+
+/**
+ * Forward same-block XMM store-to-load forwarding and copy elimination over straight-line code: a reload of a frame
+ * slot whose spilled value still sits in an XMM register becomes a register copy (or vanishes), and a copy between
+ * registers already holding the same low lane vanishes. Labels, calls, jumps and returns clear every fact; frame
+ * slots are raw (non-GC) scalar spills, so no copying-GC update can reach them.
+ */
+export function xaBeX64XsFwd(xs: unknown, smin: unknown, sm: unknown, em: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if (((op === 0n) || ((xaBeX64XsClass(op) === 2n) && (!(op === 5n)) && (!(op === 6n))))) {
+      return xaBeX64XsFwd(r1, smin, null, null, cons(ins, acc));
+    } else if (((op === 95n) && (nth(2n, ins) === 5n) && (nth(3n, ins) < 0n) && (nth(3n, ins) >= smin))) {
+      const x = nth(1n, ins);
+      const off = nth(3n, ins);
+      const y = xaBeX64XsSlotGet(sm, off);
+      const sm1 = xaBeX64XsKillReg(sm, x, null);
+      const em1 = xaBeX64XsKillEq(em, x, null);
+      if ((y === x)) {
+        return xaBeX64XsFwd(r1, smin, sm, em, acc);
+      } else if ((y >= 0n)) {
+        return xaBeX64XsFwd(r1, smin, cons(cons(off, x), sm1), cons(cons(x, y), em1), cons([94n, x, y], acc));
+      } else {
+        return xaBeX64XsFwd(r1, smin, (al_truthy(xaBeX64ListLongerP(sm1, 24n)) ? null : cons(cons(off, x), sm1)), em1, cons(ins, acc));
+      }
+    } else if ((((op === 94n) || (op === 152n)) &&
+      ((nth(1n, ins) === nth(2n, ins)) || al_truthy(xaBeX64XsEqP(em, nth(1n, ins), nth(2n, ins)))))) {
+      return xaBeX64XsFwd(r1, smin, sm, em, acc);
+    } else if (((op === 94n) || (op === 152n))) {
+      const d = nth(1n, ins);
+      return xaBeX64XsFwd(r1, smin, xaBeX64XsKillReg(sm, d, null), cons(cons(d, nth(2n, ins)), xaBeX64XsKillEq(em, d, null)), cons(ins, acc));
+    } else {
+      const st = xaBeX64XsFwdStep(ins, smin, sm, em);
+      return xaBeX64XsFwd(r1, smin, head(st), tail(st), cons(ins, acc));
+    }
+  }
+}
+
+/**
+ * Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
+ * store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
+ * liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`. Bits
+ * 127:64 of an XMM register are unobservable in such a function, so only the low lanes must be preserved.
+ */
+export function xaBeX64XsPeep(ir: unknown, fr: unknown, hasFpGetP: unknown, safeSlotMin: unknown): unknown {
+  if (((ir === null) ||
+    al_truthy(xaBeX64FrHasSimd(fr)) ||
+    (!(al_truthy(xaBeX64XsScalarIrP(ir, null)))))) {
+    return ir;
+  } else {
+    const f = (
+      (al_truthy(hasFpGetP) || al_truthy(xaBeX64FrFramelessP(fr)))
+        ? ir
+        : xaBeX64XsFwd(ir, safeSlotMin, null, null, null)
+    );
+    return xaBeX64XsBwd(reverse(f), 65535n, null, null);
   }
 }
 

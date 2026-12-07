@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1083,6 +1083,100 @@ func xaBeX64LvFoldLeaMem(r any, base any, disp any, ins1 any) any {
 			return nil
 		}
 	} else {
+		return xaBeX64LvFoldLeaIdx(r, base, disp, ins1)
+	}
+}
+
+// True when the value a `lea r, ...` leaves in `r` is dead after memory op `o0` (`l0` = live after `o0`): `r` is not
+// live there, or `o0` is a load or `lea-sib` overwriting `r` after forming its address from it.
+// local
+func xaBeX64LvLeaDiesP(r any, o0 any, l0 any) any {
+	return alOr(
+		((l0 & alWrap(alShl(1, r))) == 0),
+		func() any {
+			return alAnd(
+				pairp(o0),
+				func() any {
+					return func() any {
+						__xar_case_k := alHead(o0)
+						switch __xar_case_k {
+						case 2, 38, 135, 143, 40, 42, 44, 187, 120, 148:
+							return (nth(1, o0) == r)
+						default:
+							return nil
+						}
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Index scale (1, 4 or 8) of indexed load or store opcode `op`, or 0 for any other opcode.
+// local
+func xaBeX64LvIdxScale(op any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 40, 41, 187, 188:
+		return 1
+	case 42, 43, 120:
+		return 4
+	case 44, 45:
+		return 8
+	default:
+		return 0
+	}
+}
+
+// Fold `(14 r base disp)` into a directly following indexed load, store or `lea-sib` `ins1` that uses `r` only as its
+// index (the caller proves `r` dead after `ins1`): `[b + (base + disp) * sc + d2]` is `[b + base * sc + (d2 + disp * sc)]`
+// in wrapping 64-bit address arithmetic. The new index is never rsp, rbp or r11 and the memory base is never rbp, so no
+// frame-slot access shape changes. Returns the folded instruction or nil.
+// local
+func xaBeX64LvFoldLeaIdx(r any, base any, disp any, ins1 any) any {
+	op1 := alHead(ins1)
+	sc := func() any { if (op1 == 148) { return alWrap(alShl(1, nth(4, ins1))) }; return xaBeX64LvIdxScale(op1) }()
+	if ((sc == 0) || (base == 4) || (base == 5) || (base == 11) || (!numberp(disp))) {
+		return nil
+	} else if (((op1 == 40) || (op1 == 42) || (op1 == 44) || (op1 == 187) || (op1 == 120)) &&
+		(nth(3, ins1) == r) &&
+		(!(nth(2, ins1) == r)) &&
+		(!(nth(2, ins1) == 5)) &&
+		alTruthy(xaBeX64SibRegsOkP(nth(2, ins1), base))) {
+		sum := (xaIdxDisp(ins1) + (disp * sc))
+		if (!alTruthy(xaBeX64I32Fits(sum))) {
+			return nil
+		} else if (sum == 0) {
+			return []any{op1, nth(1, ins1), nth(2, ins1), base}
+		} else {
+			return []any{op1, nth(1, ins1), nth(2, ins1), base, sum}
+		}
+	} else if (((op1 == 41) || (op1 == 43) || (op1 == 45) || (op1 == 188)) &&
+		(nth(2, ins1) == r) &&
+		(!(nth(1, ins1) == r)) &&
+		(!(nth(3, ins1) == r)) &&
+		(!(nth(1, ins1) == 5)) &&
+		alTruthy(xaBeX64SibRegsOkP(nth(1, ins1), base))) {
+		sum := (xaIdxDisp(ins1) + (disp * sc))
+		if (!alTruthy(xaBeX64I32Fits(sum))) {
+			return nil
+		} else if (sum == 0) {
+			return []any{op1, nth(1, ins1), base, nth(3, ins1)}
+		} else {
+			return []any{op1, nth(1, ins1), base, nth(3, ins1), sum}
+		}
+	} else if ((op1 == 148) &&
+		(nth(3, ins1) == r) &&
+		(!(nth(2, ins1) == r)) &&
+		(!(nth(2, ins1) == 5)) &&
+		alTruthy(xaBeX64SibRegsOkP(nth(2, ins1), base))) {
+		sum := (nth(5, ins1) + (disp * sc))
+		if alTruthy(xaBeX64I32Fits(sum)) {
+			return []any{148, nth(1, ins1), nth(2, ins1), base, nth(4, ins1), sum}
+		} else {
+			return nil
+		}
+	} else {
 		return nil
 	}
 }
@@ -1591,6 +1685,177 @@ func xaBeX64LvFinishBlk(nzR any, out any, outLives any) any {
 	}
 }
 
+// Live-in mask of local jump target `lbl`, or -1 when it is not a block of this function or liveness is unsolved.
+// local
+func xaBeX64LvTgtIn(lbl any, lblToBid any, liveInM any) any {
+	tbid := func() any { if ((liveInM == nil) || (lblToBid == nil)) { return nil }; return alGet(lblToBid, lbl) }()
+	if (tbid == nil) {
+		return -1
+	} else {
+		v := xaBeX64LvGet(liveInM, tbid)
+		if (v == nil) {
+			return 0
+		} else {
+			return v
+		}
+	}
+}
+
+// True when flags consumer `o0` (jcc, setcc or cmovcc) reads only ZF or SF (`e`, `ne`, `s`, `ns`) and RFLAGS is dead
+// after it on every path (`l0` = live after `o0`; a jcc needs a local target whose live-in lacks RFLAGS). Signed and
+// unsigned orderings also read OF or CF, which a zero test clears but arithmetic sets, so they never qualify.
+// local
+func xaBeX64LvZsUseP(o0 any, l0 any, lblToBid any, liveInM any) any {
+	return alAnd(
+		((l0 & 65536) == 0),
+		func() any {
+			return alAnd(
+				func() any {
+					cc := nth(1, o0)
+					return (alEqual(cc, "e") || alEqual(cc, "ne") || alEqual(cc, "s") || alEqual(cc, "ns"))
+				}(),
+				func() any {
+					return func() any {
+						__xar_case_k := alHead(o0)
+						switch __xar_case_k {
+						case 5, 6:
+							return ((xaBeX64LvTgtIn(nth(2, o0), lblToBid, liveInM) & 65536) == 0)
+						case 76, 140:
+							return true
+						default:
+							return nil
+						}
+					}()
+				},
+			)
+		},
+	)
+}
+
+// True when `p` leaves ZF and SF exactly as `test r, r` on its 64-bit result in `r` would: add, sub, and, or, xor, neg,
+// or a shift by a count that is nonzero mod 64 (a zero count leaves RFLAGS untouched). Immediate forms with a zero
+// operand are excluded because the assembler peepholes may delete them; `imul` leaves ZF and SF undefined.
+// local
+func xaBeX64LvZsSrcP(p any, r any) any {
+	return alAnd(
+		pairp(p),
+		func() any {
+			return func() any {
+				__xar_case_k := alHead(p)
+				switch __xar_case_k {
+				case 23, 24, 25, 26, 27, 61:
+					return (nth(1, p) == r)
+				case 11, 12, 31, 32, 33:
+					return ((nth(1, p) == r) && numberp(nth(2, p)) && (!(alEqual(nth(2, p), 0))))
+				case 34, 35, 36:
+					return ((nth(1, p) == r) && numberp(nth(2, p)) && (!((nth(2, p) & 63) == 0)))
+				default:
+					return nil
+				}
+			}()
+		},
+	)
+}
+
+// `shr t, 63` (after an optional `mov t, r`) right before `test t, t` whose jcc `o0` reads ZF only: when `t` is dead
+// after the jcc on both paths, returns `(cons src rest)` (the register whose sign bit the jcc can test directly and the
+// instructions before the idiom), else nil.
+// local
+func xaBeX64LvSignSrc(tr any, rem any, o0 any, l0 any, lblToBid any, liveInM any) any {
+	p := alHead(rem)
+	if (((alHead(o0) == 5) || (alHead(o0) == 6)) &&
+		(alEqual(nth(1, o0), "e") || alEqual(nth(1, o0), "ne")) &&
+		(alHead(p) == 35) &&
+		(nth(1, p) == tr) &&
+		alEqual(nth(2, p), 63) &&
+		((l0 & alWrap(alShl(1, tr))) == 0) &&
+		((xaBeX64LvTgtIn(nth(2, o0), lblToBid, liveInM) & alWrap(alShl(1, tr))) == 0)) {
+		q := func() any { if pairp(alTail(rem)) { return nth(1, rem) }; return nil }()
+		if (pairp(q) &&
+			(alHead(q) == 1) &&
+			(nth(1, q) == tr) &&
+			(!(nth(2, q) == tr)) &&
+			(!(nth(2, q) == 4)) &&
+			(!(nth(2, q) == 5))) {
+			return alCons(nth(2, q), alTail(alTail(rem)))
+		} else {
+			return alCons(tr, alTail(rem))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Zero-test elision at `ins` = `test r, r` / `cmp r, 0` feeding only the ZF/SF consumer `o0`: the test vanishes when
+// the instruction before it already set ZF and SF from `r`, and `mov t, r; shr t, 63; test t, t; jne/je L` with `t`
+// dead becomes `test r, r; js/jns L`. Returns the rewrite continuation `(rem live out out-lives)` or nil.
+// local
+func xaBeX64LvRwTestElide(ins any, rem any, live any, o0 any, l0 any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any) any {
+	r := xaBeX64LvNzTestReg(ins)
+	if ((r < 0) ||
+		(r == 4) ||
+		(r == 5) ||
+		(!pairp(rem)) ||
+		(!(alTruthy(xaBeX64LvZsUseP(o0, l0, lblToBid, liveInM))))) {
+		return nil
+	} else {
+		sg := xaBeX64LvSignSrc(r, rem, o0, l0, lblToBid, liveInM)
+		if (!(sg == nil)) {
+			nt := []any{28, alHead(sg), alHead(sg)}
+			nj := []any{
+				alHead(o0),
+				func() any { if alEqual(nth(1, o0), "ne") { return "s" }; return "ns" }(),
+				nth(2, o0),
+			}
+			lj := xaBeX64LvStep(nj, l0, lblToBid, liveInM, callArityM, retMask)
+			return []any{
+				alTail(sg),
+				xaBeX64LvStep(nt, lj, lblToBid, liveInM, callArityM, retMask),
+				alCons(nt, alCons(nj, alTail(out))),
+				alCons(lj, alCons(l0, alTail(outLives))),
+			}
+		} else if alTruthy(xaBeX64LvZsSrcP(alHead(rem), r)) {
+			return []any{rem, live, out, outLives}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Zero-test rewrites at `ins` = `test r, r` / `cmp r, 0`: the guarded `bsf`/`bsr` cleanup, else zero-test elision.
+// local
+func xaBeX64LvRwTest(ins any, rem any, live any, o0 any, l0 any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any) any {
+	h := xaBeX64LvRwNzCtz(
+		ins,
+		rem,
+		o0,
+		alHead(o0),
+		out,
+		outLives,
+		lblToBid,
+		liveInM,
+		callArityM,
+		retMask,
+	)
+	if (h == nil) {
+		return xaBeX64LvRwTestElide(
+			ins,
+			rem,
+			live,
+			o0,
+			l0,
+			out,
+			outLives,
+			lblToBid,
+			liveInM,
+			callArityM,
+			retMask,
+		)
+	} else {
+		return h
+	}
+}
+
 // Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`.
 // local
 func xaBeX64LvNzLblMerge(m any, lbl any, r any) any {
@@ -1648,8 +1913,9 @@ func xaBeX64LvNzLbls(blks any, i any, nb any, m any) any {
 
 // Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
 // live-after mask of each instruction in `out`): fast-dispatched dead-def deletion, zero-idiom `xor32`, dead-dst
-// `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, `lea-rip`/`lea+mem` folding, `movzx+shl 3+cmp`, spill-cache
-// promotion, commutative RMW-to-copy, `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
+// `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision after ZF/SF-setting ALU ops, `lea-rip` and
+// `lea` base/index folding into memory ops, `movzx+shl 3+cmp`, spill-cache promotion, commutative RMW-to-copy,
+// `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
 func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any, safeSlotMin any, nzR any) any {
 	if (revInsts == nil) {
 		return xaBeX64LvFinishBlk(nzR, out, outLives)
@@ -1785,7 +2051,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 					__xar_case_k := op
 					switch __xar_case_k {
 					case 10, 28:
-						return xaBeX64LvRwNzCtz(ins, rem, o0, o0Op, out, outLives, lblToBid, liveInM, callArityM, retMask)
+						return xaBeX64LvRwTest(ins, rem, live, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask)
 					case 140:
 						return xaBeX64LvRwSetcc(ins, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask)
 					case 38, 40:
@@ -1860,12 +2126,12 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 						r := nth(1, ins)
 						base := nth(2, ins)
 						disp := nth(3, ins)
-						f0 := func() any { if ((l0 & alWrap(alShl(1, r))) == 0) { return xaBeX64LvFoldLeaMem(r, base, disp, o0) }; return nil }()
+						f0 := func() any { if alTruthy(xaBeX64LvLeaDiesP(r, o0, l0)) { return xaBeX64LvFoldLeaMem(r, base, disp, o0) }; return nil }()
 						if (!(f0 == nil)) {
 							nlive := xaBeX64LvStep(f0, l0, lblToBid, liveInM, callArityM, retMask)
 							return []any{rem, nlive, alCons(f0, alTail(out)), alCons(l0, alTail(outLives))}
 						} else if (pairp(alTail(out)) &&
-							((nth(1, outLives) & alWrap(alShl(1, r))) == 0) &&
+							alTruthy(xaBeX64LvLeaDiesP(r, nth(1, out), nth(1, outLives))) &&
 							((o0Op == 1) ||
 								(o0Op == 2) ||
 								(o0Op == 4) ||

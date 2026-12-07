@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -715,6 +715,89 @@ def xa_be_x64_lv_fold_lea_mem(r, base, disp, ins1):
         else:
             return None
     else:
+        return xa_be_x64_lv_fold_lea_idx(r, base, disp, ins1)
+
+# True when the value a `lea r, ...` leaves in `r` is dead after memory op `o0` (`l0` = live after `o0`): `r` is not
+# live there, or `o0` is a load or `lea-sib` overwriting `r` after forming its address from it.
+# local
+def xa_be_x64_lv_lea_dies_p(r, o0, l0):
+    return (
+        True
+        if al_num_eq((l0 & al_wrap((1 << (r & 63)))), 0)
+        else (
+            (lambda __xar_k: (al_bool(al_num_eq(nth(1, o0), r)) if al_equal(__xar_k, 2) or al_equal(__xar_k, 38) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) or al_equal(__xar_k, 40) or al_equal(__xar_k, 42) or al_equal(__xar_k, 44) or al_equal(__xar_k, 187) or al_equal(__xar_k, 120) or al_equal(__xar_k, 148) else None))(head(o0))
+            if pairp(o0)
+            else None
+        )
+    )
+
+# Index scale (1, 4 or 8) of indexed load or store opcode `op`, or 0 for any other opcode.
+# local
+def xa_be_x64_lv_idx_scale(op):
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 188):
+        return 1
+    elif al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 120):
+        return 4
+    elif al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 45):
+        return 8
+    else:
+        return 0
+
+# Fold `(14 r base disp)` into a directly following indexed load, store or `lea-sib` `ins1` that uses `r` only as its
+# index (the caller proves `r` dead after `ins1`): `[b + (base + disp) * sc + d2]` is `[b + base * sc + (d2 + disp * sc)]`
+# in wrapping 64-bit address arithmetic. The new index is never rsp, rbp or r11 and the memory base is never rbp, so no
+# frame-slot access shape changes. Returns the folded instruction or nil.
+# local
+def xa_be_x64_lv_fold_lea_idx(r, base, disp, ins1):
+    op1 = head(ins1)
+    sc = (al_wrap((1 << (nth(4, ins1) & 63))) if al_num_eq(op1, 148) else xa_be_x64_lv_idx_scale(op1))
+    if (al_num_eq(sc, 0) or
+        al_num_eq(base, 4) or
+        al_num_eq(base, 5) or
+        al_num_eq(base, 11) or
+        (not numberp(disp))):
+        return None
+    elif ((al_num_eq(op1, 40) or
+            al_num_eq(op1, 42) or
+            al_num_eq(op1, 44) or
+            al_num_eq(op1, 187) or
+            al_num_eq(op1, 120)) and
+        al_num_eq(nth(3, ins1), r) and
+        (not al_num_eq(nth(2, ins1), r)) and
+        (not al_num_eq(nth(2, ins1), 5)) and
+        al_truthy(xa_be_x64_sib_regs_ok_p(nth(2, ins1), base))):
+        sum_2 = (xa_idx_disp(ins1) + (disp * sc))
+        if (not al_truthy(xa_be_x64_i32_fits(sum_2))):
+            return None
+        elif al_num_eq(sum_2, 0):
+            return [op1, nth(1, ins1), nth(2, ins1), base]
+        else:
+            return [op1, nth(1, ins1), nth(2, ins1), base, sum_2]
+    elif ((al_num_eq(op1, 41) or al_num_eq(op1, 43) or al_num_eq(op1, 45) or al_num_eq(op1, 188)) and
+        al_num_eq(nth(2, ins1), r) and
+        (not al_num_eq(nth(1, ins1), r)) and
+        (not al_num_eq(nth(3, ins1), r)) and
+        (not al_num_eq(nth(1, ins1), 5)) and
+        al_truthy(xa_be_x64_sib_regs_ok_p(nth(1, ins1), base))):
+        sum_2 = (xa_idx_disp(ins1) + (disp * sc))
+        if (not al_truthy(xa_be_x64_i32_fits(sum_2))):
+            return None
+        elif al_num_eq(sum_2, 0):
+            return [op1, nth(1, ins1), base, nth(3, ins1)]
+        else:
+            return [op1, nth(1, ins1), base, nth(3, ins1), sum_2]
+    elif (al_num_eq(op1, 148) and
+        al_num_eq(nth(3, ins1), r) and
+        (not al_num_eq(nth(2, ins1), r)) and
+        (not al_num_eq(nth(2, ins1), 5)) and
+        al_truthy(xa_be_x64_sib_regs_ok_p(nth(2, ins1), base))):
+        sum_2 = (nth(5, ins1) + (disp * sc))
+        if al_truthy(xa_be_x64_i32_fits(sum_2)):
+            return [148, nth(1, ins1), nth(2, ins1), base, nth(4, ins1), sum_2]
+        else:
+            return None
+    else:
         return None
 
 # Check whether a flag-free instruction `ins` touches (reads or writes) register `r` (for `setcc+cmovcc` collapse).
@@ -1160,6 +1243,118 @@ def xa_be_x64_lv_finish_blk(nz_r, out, out_lives):
     else:
         return out
 
+# Live-in mask of local jump target `lbl`, or -1 when it is not a block of this function or liveness is unsolved.
+# local
+def xa_be_x64_lv_tgt_in(lbl, lbl_to_bid, live_in_m):
+    tbid = (None if ((live_in_m is None) or (lbl_to_bid is None)) else lbl_to_bid.get(lbl))
+    if (tbid is None):
+        return -1
+    else:
+        v = xa_be_x64_lv_get(live_in_m, tbid)
+        if (v is None):
+            return 0
+        else:
+            return v
+
+# True when flags consumer `o0` (jcc, setcc or cmovcc) reads only ZF or SF (`e`, `ne`, `s`, `ns`) and RFLAGS is dead
+# after it on every path (`l0` = live after `o0`; a jcc needs a local target whose live-in lacks RFLAGS). Signed and
+# unsigned orderings also read OF or CF, which a zero test clears but arithmetic sets, so they never qualify.
+# local
+def xa_be_x64_lv_zs_use_p(o0, l0, lbl_to_bid, live_in_m):
+    return (
+        (
+            (lambda __xar_k: (al_bool(al_num_eq((xa_be_x64_lv_tgt_in(nth(2, o0), lbl_to_bid, live_in_m) & 65536), 0)) if al_equal(__xar_k, 5) or al_equal(__xar_k, 6) else (True if al_equal(__xar_k, 76) or al_equal(__xar_k, 140) else None)))(head(o0))
+            if al_truthy((
+                lambda cc:
+                    (al_equal(cc, "e") or (al_equal(cc, "ne") or (al_equal(cc, "s") or al_equal(cc, "ns"))))
+            )(nth(1, o0)))
+            else None
+        )
+        if al_num_eq((l0 & 65536), 0)
+        else None
+    )
+
+# True when `p` leaves ZF and SF exactly as `test r, r` on its 64-bit result in `r` would: add, sub, and, or, xor, neg,
+# or a shift by a count that is nonzero mod 64 (a zero count leaves RFLAGS untouched). Immediate forms with a zero
+# operand are excluded because the assembler peepholes may delete them; `imul` leaves ZF and SF undefined.
+# local
+def xa_be_x64_lv_zs_src_p(p, r):
+    return (
+        (lambda __xar_k: (al_bool(al_num_eq(nth(1, p), r)) if al_equal(__xar_k, 23) or al_equal(__xar_k, 24) or al_equal(__xar_k, 25) or al_equal(__xar_k, 26) or al_equal(__xar_k, 27) or al_equal(__xar_k, 61) else ((
+            al_bool(al_num_eq(nth(1, p), r)) and
+            (numberp(nth(2, p)) and al_bool((not al_equal(nth(2, p), 0))))
+        ) if al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 31) or al_equal(__xar_k, 32) or al_equal(__xar_k, 33) else ((
+            al_bool(al_num_eq(nth(1, p), r)) and
+            (numberp(nth(2, p)) and al_bool((not al_num_eq((nth(2, p) & 63), 0))))
+        ) if al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) else None))))(head(p))
+        if pairp(p)
+        else None
+    )
+
+# `shr t, 63` (after an optional `mov t, r`) right before `test t, t` whose jcc `o0` reads ZF only: when `t` is dead
+# after the jcc on both paths, returns `(cons src rest)` (the register whose sign bit the jcc can test directly and the
+# instructions before the idiom), else nil.
+# local
+def xa_be_x64_lv_sign_src(tr, rem, o0, l0, lbl_to_bid, live_in_m):
+    p = head(rem)
+    if ((al_num_eq(head(o0), 5) or al_num_eq(head(o0), 6)) and
+        (al_equal(nth(1, o0), "e") or al_equal(nth(1, o0), "ne")) and
+        al_num_eq(head(p), 35) and
+        al_num_eq(nth(1, p), tr) and
+        al_equal(nth(2, p), 63) and
+        al_num_eq((l0 & al_wrap((1 << (tr & 63)))), 0) and
+        al_num_eq((xa_be_x64_lv_tgt_in(nth(2, o0), lbl_to_bid, live_in_m) & al_wrap((1 << (tr & 63)))), 0)):
+        q = (nth(1, rem) if pairp(tail(rem)) else None)
+        if (pairp(q) and
+            al_num_eq(head(q), 1) and
+            al_num_eq(nth(1, q), tr) and
+            (not al_num_eq(nth(2, q), tr)) and
+            (not al_num_eq(nth(2, q), 4)) and
+            (not al_num_eq(nth(2, q), 5))):
+            return cons(nth(2, q), tail(tail(rem)))
+        else:
+            return cons(tr, tail(rem))
+    else:
+        return None
+
+# Zero-test elision at `ins` = `test r, r` / `cmp r, 0` feeding only the ZF/SF consumer `o0`: the test vanishes when
+# the instruction before it already set ZF and SF from `r`, and `mov t, r; shr t, 63; test t, t; jne/je L` with `t`
+# dead becomes `test r, r; js/jns L`. Returns the rewrite continuation `(rem live out out-lives)` or nil.
+# local
+def xa_be_x64_lv_rw_test_elide(ins, rem, live, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
+    r = xa_be_x64_lv_nz_test_reg(ins)
+    if ((r < 0) or
+        al_num_eq(r, 4) or
+        al_num_eq(r, 5) or
+        (not pairp(rem)) or
+        (not al_truthy(xa_be_x64_lv_zs_use_p(o0, l0, lbl_to_bid, live_in_m)))):
+        return None
+    else:
+        sg = xa_be_x64_lv_sign_src(r, rem, o0, l0, lbl_to_bid, live_in_m)
+        if (not (sg is None)):
+            nt = [28, head(sg), head(sg)]
+            nj = [head(o0), ("s" if al_equal(nth(1, o0), "ne") else "ns"), nth(2, o0)]
+            lj = xa_be_x64_lv_step(nj, l0, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+            return [
+                tail(sg),
+                xa_be_x64_lv_step(nt, lj, lbl_to_bid, live_in_m, call_arity_m, ret_mask),
+                cons(nt, cons(nj, tail(out))),
+                cons(lj, cons(l0, tail(out_lives)))
+            ]
+        elif al_truthy(xa_be_x64_lv_zs_src_p(head(rem), r)):
+            return [rem, live, out, out_lives]
+        else:
+            return None
+
+# Zero-test rewrites at `ins` = `test r, r` / `cmp r, 0`: the guarded `bsf`/`bsr` cleanup, else zero-test elision.
+# local
+def xa_be_x64_lv_rw_test(ins, rem, live, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
+    h = xa_be_x64_lv_rw_nz_ctz(ins, rem, o0, head(o0), out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+    if (h is None):
+        return xa_be_x64_lv_rw_test_elide(ins, rem, live, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+    else:
+        return h
+
 # Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`.
 # local
 def xa_be_x64_lv_nz_lbl_merge(m, lbl, r):
@@ -1208,8 +1403,9 @@ def xa_be_x64_lv_nz_lbls(blks, i, nb, m):
 
 # Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
 # live-after mask of each instruction in `out`): fast-dispatched dead-def deletion, zero-idiom `xor32`, dead-dst
-# `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, `lea-rip`/`lea+mem` folding, `movzx+shl 3+cmp`, spill-cache
-# promotion, commutative RMW-to-copy, `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
+# `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision after ZF/SF-setting ALU ops, `lea-rip` and
+# `lea` base/index folding into memory ops, `movzx+shl 3+cmp`, spill-cache promotion, commutative RMW-to-copy,
+# `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
 def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r):
     if (rev_insts is None):
         return xa_be_x64_lv_finish_blk(nz_r, out, out_lives)
@@ -1295,7 +1491,7 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                 res = xa_be_x64_lv_prepend_rewritten(all_rev, l_ld, tail_o, tail_l, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
                 return xa_be_x64_lv_rewrite_blk(rem, nth(0, res), nth(1, res), nth(2, res), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
             else:
-                op_hit = (lambda __xar_k: (xa_be_x64_lv_rw_nz_ctz(ins, rem, o0, o0_op, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 10) or al_equal(__xar_k, 28) else (xa_be_x64_lv_rw_setcc(ins, rem, o0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 140) else ((
+                op_hit = (lambda __xar_k: (xa_be_x64_lv_rw_test(ins, rem, live, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 10) or al_equal(__xar_k, 28) else (xa_be_x64_lv_rw_setcc(ins, rem, o0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 140) else ((
                     (
                         lambda o1:
                             (
@@ -1396,7 +1592,7 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                                                             )(nth(1, out_lives))
                                                         )
                                                 )(xa_be_x64_lv_fold_lea_mem(r, base, disp, nth(1, out))) if (pairp(tail(out)) and
-                                                    al_num_eq((nth(1, out_lives) & al_wrap((1 << (r & 63)))), 0) and
+                                                    al_truthy(xa_be_x64_lv_lea_dies_p(r, nth(1, out), nth(1, out_lives))) and
                                                     (al_num_eq(o0_op, 1) or
                                                         al_num_eq(o0_op, 2) or
                                                         al_num_eq(o0_op, 4) or
@@ -1414,7 +1610,7 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                                                         (not al_num_eq(nth(2, o0), r)))) else None))
                                         )((
                                                 xa_be_x64_lv_fold_lea_mem(r, base, disp, o0)
-                                                if al_num_eq((l0 & al_wrap((1 << (r & 63)))), 0)
+                                                if al_truthy(xa_be_x64_lv_lea_dies_p(r, o0, l0))
                                                 else None
                                             ))
                                 )(nth(3, ins))

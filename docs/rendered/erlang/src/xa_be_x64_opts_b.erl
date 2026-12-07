@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 145 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_mv_prescan/2, xa_be_x64_mv_user_call_p/1, xa_be_x64_mv_step/5, xa_be_x64_mv_rw_blk/6, xa_be_x64_mv_scan_live_p/2, xa_be_x64_mv_all_live_p/2, xa_be_x64_mv_any_dead_p/6, xa_be_x64_mv_dead_in_blk_p/5, xa_be_x64_dead_mv_clear/3, xa_be_x64_peephole_sv/9, xa_be_x64_peephole_ex/8, xa_be_x64_peephole/4, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_rcs_build_saved/4, xa_be_x64_rcs_check/3, xa_be_x64_rcs_mask_sr/3, xa_be_x64_rcs_def_mask/2, xa_be_x64_rcs_upd_interf/5, xa_be_x64_rcs_interf_blk/8, xa_be_x64_rcs_interf_blks/9, xa_be_x64_rcs_assign/5, xa_be_x64_rcs_r/2, xa_be_x64_rcs_subst_ins/2, xa_be_x64_rcs_rewrite/4, xa_be_x64_rcs_can_strip_frame_p/2, xa_be_x64_rcs_strip_frame/3, xa_be_x64_rcs_ban_entry_live/3, xa_be_x64_remap_callee_saved/5, xa_be_x64_sw_pure_info/2, xa_be_x64_sw_pure_rw/2, xa_be_x64_sw_cs_reg_p/1, xa_be_x64_sw_caller_src_p/1, xa_be_x64_sw_cs_reads_ok_p/2, xa_be_x64_sw_cs_srcs_unclob_p/3, xa_be_x64_sw_subst_body/6, xa_be_x64_sw_split_pro/6, xa_be_x64_sw_parse_epi/2, xa_be_x64_sw_parse_exit_body/4, xa_be_x64_sw_parse_split_exit/4, xa_be_x64_sw_prefix_cands/5, xa_be_x64_sw_collect_exits/7, xa_be_x64_sw_build_stub/5, xa_be_x64_sw_scan_prefix/9, xa_be_x64_sw_arg_reg_idx/1, xa_be_x64_sw_val_param_map/3, xa_be_x64_sw_save_args/5, xa_be_x64_sw_args_mask/2, xa_be_x64_sw_pro_hdr/1, xa_be_x64_sw_find_lbl/3, xa_be_x64_blk_has_mv_dst_p/4, xa_be_x64_fn_has_mv_call_loop/4, xa_be_x64_ir_reads_mv_p/1, xa_be_x64_sw_fc_callee_ok_p/3, xa_be_x64_sw_fc_setup/8, xa_be_x64_sw_fc_check/5, xa_be_x64_sw_parse_fast_call/6, xa_be_x64_sw_push_args/2, xa_be_x64_sw_reload_args/3, xa_be_x64_sw_inject_lbls/4, xa_be_x64_sw_mini_save_args/5, xa_be_x64_sw_rewrite_pfx/13, xa_be_x64_shrink_wrap_ex/8, xa_be_x64_shrink_wrap/5, xa_be_x64_cold_lbl_set/5, xa_be_x64_ext_tail_lbls/2, xa_be_x64_scan_short_ret/3, xa_be_x64_fix_ext_jcc_loop/4, xa_be_x64_ext_jcc_used/3, xa_be_x64_guard_ext_tails/3, xa_be_x64_fix_ext_jcc/4, xa_be_x64_ccw_entry_mask/1, xa_be_x64_ccw_split_cold/3, xa_be_x64_ccw_split_pro/6, xa_be_x64_ccw_collect_lbls/2, xa_be_x64_ccw_cs_set/2, xa_be_x64_ccw_peel_entry_copies/3, xa_be_x64_ccw_check_cold/2, xa_be_x64_ccw_match_epi/2, xa_be_x64_ccw_ins_gpr_mask/1, xa_be_x64_ccw_scan_hot/8, xa_be_x64_ccw_assign_cs/6, xa_be_x64_ccw_assign_raw/5, xa_be_x64_ccw_cold_fdead_ok_p/2, xa_be_x64_ccw_alloc_hc/3, xa_be_x64_ccw_r11_dead_p/4, xa_be_x64_ccw_cold_live_u/4, xa_be_x64_ccw_vals_mask/3, xa_be_x64_ccw_rw_hot/8, xa_be_x64_ccw_cs_mask/2, xa_be_x64_ccw_ins_cs_def/2, xa_be_x64_ccw_def_edge/7, xa_be_x64_ccw_def_seed_ch/5, xa_be_x64_ccw_def_pass/15, xa_be_x64_ccw_def_fix/12, xa_be_x64_ccw_hc_defs_ok_p/7, xa_be_x64_ccw_hc_cs_moves/5, xa_be_x64_ccw_hc_raw_moves/3, xa_be_x64_ccw_build_hc/12, xa_be_x64_ccw_rw_cold/5, xa_be_x64_ccw_ch_cs_moves/3, xa_be_x64_ccw_ch_raw_moves/3, xa_be_x64_ccw_ch_restores/2, xa_be_x64_ccw_build_ch/7, xa_be_x64_cold_call_wrap/9, xa_be_x64_post_peep_raw/1, xa_be_x64_compact_raw_frame/5]).
+-export([xa_be_x64_mv_prescan/2, xa_be_x64_mv_user_call_p/1, xa_be_x64_mv_step/5, xa_be_x64_mv_rw_blk/6, xa_be_x64_mv_scan_live_p/2, xa_be_x64_mv_all_live_p/2, xa_be_x64_mv_any_dead_p/6, xa_be_x64_mv_dead_in_blk_p/5, xa_be_x64_dead_mv_clear/3, xa_be_x64_peephole_sv/9, xa_be_x64_peephole_ex/8, xa_be_x64_peephole/4, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_rcs_build_saved/4, xa_be_x64_rcs_check/3, xa_be_x64_rcs_mask_sr/3, xa_be_x64_rcs_def_mask/2, xa_be_x64_rcs_upd_interf/5, xa_be_x64_rcs_interf_blk/8, xa_be_x64_rcs_interf_blks/9, xa_be_x64_rcs_assign/5, xa_be_x64_rcs_r/2, xa_be_x64_rcs_subst_ins/2, xa_be_x64_rcs_rewrite/4, xa_be_x64_rcs_can_strip_frame_p/2, xa_be_x64_rcs_strip_frame/3, xa_be_x64_rcs_ban_entry_live/3, xa_be_x64_remap_callee_saved/5, xa_be_x64_sw_pure_info/2, xa_be_x64_sw_pure_rw/2, xa_be_x64_sw_cs_reg_p/1, xa_be_x64_sw_caller_src_p/1, xa_be_x64_sw_cs_reads_ok_p/2, xa_be_x64_sw_cs_srcs_unclob_p/3, xa_be_x64_sw_subst_body/6, xa_be_x64_sw_split_pro/6, xa_be_x64_sw_parse_epi/2, xa_be_x64_sw_parse_exit_body/4, xa_be_x64_sw_parse_split_exit/4, xa_be_x64_sw_prefix_cands/5, xa_be_x64_sw_collect_exits/7, xa_be_x64_sw_build_stub/5, xa_be_x64_sw_scan_prefix/9, xa_be_x64_sw_arg_reg_idx/1, xa_be_x64_sw_val_param_map/3, xa_be_x64_sw_save_args/5, xa_be_x64_sw_args_mask/2, xa_be_x64_sw_pro_hdr/1, xa_be_x64_sw_find_lbl/3, xa_be_x64_blk_has_mv_dst_p/4, xa_be_x64_fn_has_mv_call_loop/4, xa_be_x64_ir_reads_mv_p/1, xa_be_x64_sw_fc_callee_ok_p/3, xa_be_x64_sw_fc_setup/8, xa_be_x64_sw_fc_check/5, xa_be_x64_sw_parse_fast_call/6, xa_be_x64_sw_push_args/2, xa_be_x64_sw_reload_args/3, xa_be_x64_sw_inject_lbls/4, xa_be_x64_sw_mini_save_args/5, xa_be_x64_sw_rewrite_pfx/13, xa_be_x64_shrink_wrap_ex/8, xa_be_x64_shrink_wrap/5, xa_be_x64_cold_lbl_set/5, xa_be_x64_ext_tail_lbls/2, xa_be_x64_scan_short_ret/3, xa_be_x64_fix_ext_jcc_loop/4, xa_be_x64_ext_jcc_used/3, xa_be_x64_guard_ext_tails/3, xa_be_x64_fix_ext_jcc/4, xa_be_x64_ccw_entry_mask/1, xa_be_x64_ccw_split_cold/3, xa_be_x64_ccw_split_pro/6, xa_be_x64_ccw_collect_lbls/2, xa_be_x64_ccw_cs_set/2, xa_be_x64_ccw_peel_entry_copies/3, xa_be_x64_ccw_check_cold/2, xa_be_x64_ccw_match_epi/2, xa_be_x64_ccw_ins_gpr_mask/1, xa_be_x64_ccw_scan_hot/8, xa_be_x64_ccw_assign_cs/6, xa_be_x64_ccw_assign_raw/5, xa_be_x64_ccw_cold_fdead_ok_p/2, xa_be_x64_ccw_alloc_hc/3, xa_be_x64_ccw_r11_dead_p/4, xa_be_x64_ccw_cold_live_u/4, xa_be_x64_ccw_vals_mask/3, xa_be_x64_ccw_rw_hot/8, xa_be_x64_ccw_cs_mask/2, xa_be_x64_ccw_ins_cs_def/2, xa_be_x64_ccw_def_edge/7, xa_be_x64_ccw_def_seed_ch/5, xa_be_x64_ccw_def_pass/15, xa_be_x64_ccw_def_fix/12, xa_be_x64_ccw_hc_defs_ok_p/7, xa_be_x64_ccw_hc_cs_moves/5, xa_be_x64_ccw_hc_raw_moves/3, xa_be_x64_ccw_build_hc/12, xa_be_x64_ccw_rw_cold/5, xa_be_x64_ccw_ch_cs_moves/3, xa_be_x64_ccw_ch_raw_moves/3, xa_be_x64_ccw_ch_restores/2, xa_be_x64_ccw_build_ch/7, xa_be_x64_cold_call_wrap/9, xa_be_x64_post_peep_raw/1, xa_be_x64_compact_raw_frame/5, xa_be_x64_xs_class/1, xa_be_x64_xs_scalar_ir_p/2, xa_be_x64_xs_ud/1, xa_be_x64_xs_live_before/2, xa_be_x64_xs_dst/1, xa_be_x64_xs_pure_def_p/1, xa_be_x64_xs_retarget/2, xa_be_x64_xs_pair_rw/3, xa_be_x64_xs_bwd_pair/5, xa_be_x64_xs_bwd/4, xa_be_x64_xs_kill_reg/3, xa_be_x64_xs_kill_eq/3, xa_be_x64_xs_kill_slot/4, xa_be_x64_xs_slot_get/2, xa_be_x64_xs_eq_p/3, xa_be_x64_xs_frame_write/1, xa_be_x64_xs_fwd_step/4, xa_be_x64_xs_fwd/5, xa_be_x64_xs_peep/4]).
 
 %% Prescan `xs` for `(150 224 0)` MV-marker clears and absence of `h.catch.enter` (`(71 208 _)`) or raw TC-base
 %% loads (`(70 _ 0)` which could indirectly alias `gs:[224]` through memory ops).
@@ -360,7 +360,8 @@ xa_be_x64_dead_mv_clear(Ir, Fr, SvM) ->
     end.
 
 %% Run the full x86-64 peephole pipeline: exact jump-table label seeding, forward-edge/cold-stub merges, 17-bit GPR+flag
-%% liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear and dead slot-store removal.
+%% liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear, scalar XMM peepholes and dead
+%% slot-store removal.
 xa_be_x64_peephole_sv(IrList, Fr, HasJtblP, HasFpGetP, CmodIn, CmodOut, ColdFirst, CallArityM, SvM) ->
     case (IrList =:= nil orelse IrList =:= []) of
         true -> IrList;
@@ -408,7 +409,8 @@ xa_be_x64_peephole_sv(IrList, Fr, HasJtblP, HasFpGetP, CmodIn, CmodOut, ColdFirs
             P3 = xa_be_x64_post_lv_br_clean(P2, Ref0, ColdFirst, xa_be_x64_fr_counted_p(Fr)),
             P3h = xa_be_x64_steady_peep(P3, Fr, HasFpGetP, CallArityM, SafeSlotMin, CmodOut),
             P4 = xa_be_x64_dead_mv_clear(P3h, Fr, SvM),
-            xa_be_x64_dead_slot_stores(P4, Fr, SafeSlotMin, HasFpGetP)
+            P4x = xa_be_x64_xs_peep(P4, Fr, HasFpGetP, SafeSlotMin),
+            xa_be_x64_dead_slot_stores(P4x, Fr, SafeSlotMin, HasFpGetP)
     end.
 
 %% Backwards-compatible 8-argument peephole entry point without module-wide `sv-m`.
@@ -4771,6 +4773,383 @@ xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
                             xa_be_x64_crf_rewrite(Ir1, Saves, ProRev, EpiRev, PadTraps, nil, nil)
                     end
             end
+    end.
+
+%% Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM
+%% op, 2 is a branch, call or return ending straight-line facts, 3 is a vector op that can observe or move bits 127:64
+%% of an XMM register (it disqualifies the whole function; unknown future opcodes count as vector ops).
+xa_be_x64_xs_class(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 105; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 152; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 168; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 196; AlCase_1 =:= 197 -> 1;
+        AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 7; AlCase_2 =:= 8; AlCase_2 =:= 9; AlCase_2 =:= 21; AlCase_2 =:= 46; AlCase_2 =:= 47; AlCase_2 =:= 48; AlCase_2 =:= 49; AlCase_2 =:= 50; AlCase_2 =:= 53; AlCase_2 =:= 59; AlCase_2 =:= 60 -> 2;
+        AlCase_3 when AlCase_3 =:= 81; AlCase_3 =:= 82; AlCase_3 =:= 83; AlCase_3 =:= 84; AlCase_3 =:= 85; AlCase_3 =:= 97; AlCase_3 =:= 98; AlCase_3 =:= 99; AlCase_3 =:= 100; AlCase_3 =:= 101; AlCase_3 =:= 102; AlCase_3 =:= 106; AlCase_3 =:= 107; AlCase_3 =:= 108; AlCase_3 =:= 109; AlCase_3 =:= 110; AlCase_3 =:= 111; AlCase_3 =:= 112; AlCase_3 =:= 113; AlCase_3 =:= 121; AlCase_3 =:= 122; AlCase_3 =:= 123; AlCase_3 =:= 124; AlCase_3 =:= 125; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 128; AlCase_3 =:= 129; AlCase_3 =:= 130; AlCase_3 =:= 131; AlCase_3 =:= 132; AlCase_3 =:= 133; AlCase_3 =:= 134; AlCase_3 =:= 151; AlCase_3 =:= 153; AlCase_3 =:= 154; AlCase_3 =:= 155; AlCase_3 =:= 156; AlCase_3 =:= 157; AlCase_3 =:= 158; AlCase_3 =:= 159; AlCase_3 =:= 160; AlCase_3 =:= 164; AlCase_3 =:= 165; AlCase_3 =:= 166; AlCase_3 =:= 167; AlCase_3 =:= 169; AlCase_3 =:= 170; AlCase_3 =:= 171; AlCase_3 =:= 172; AlCase_3 =:= 173; AlCase_3 =:= 174; AlCase_3 =:= 175; AlCase_3 =:= 176; AlCase_3 =:= 179; AlCase_3 =:= 180; AlCase_3 =:= 181 -> 3;
+        _ -> case (Op >= 192) of
+            true -> 3;
+            false -> 0
+        end
+    end.
+
+%% True when `xs` touches XMM registers only through scalar ops, so no instruction reads, stores or moves bits 127:64
+%% into a low lane, a GPR, memory or RFLAGS, and touches at least one: every XMM register is then a 64-bit scalar.
+xa_be_x64_xs_scalar_ir_p(Xs, Seen) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Seen;
+        false ->
+            case xa_be_x64_xs_class(al_car(al_car(Xs))) of
+                3 -> nil;
+                1 -> xa_be_x64_xs_scalar_ir_p(al_cdr(Xs), true);
+                _ -> xa_be_x64_xs_scalar_ir_p(al_cdr(Xs), Seen)
+            end
+    end.
+
+%% Packed scalar-view XMM effect of an allowed op: bits 0..15 = registers read, bits 16..31 = registers whose low lane
+%% is overwritten without being read. Read-modify-write ops (`addsd`, `cvtsd2ss`, `addss`, `vfmadd`) only read.
+xa_be_x64_xs_ud(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 79; AlCase_1 =:= 92; AlCase_1 =:= 95; AlCase_1 =:= 114; AlCase_1 =:= 196; AlCase_1 =:= 197 -> al_wrap((1 bsl (al_wrap((16 + al_nth(1, Ins))) band 63)));
+        AlCase_2 when AlCase_2 =:= 80; AlCase_2 =:= 93 -> al_wrap((1 bsl (al_nth(2, Ins) band 63)));
+        AlCase_3 when AlCase_3 =:= 96; AlCase_3 =:= 115 -> al_wrap((1 bsl (al_nth(3, Ins) band 63)));
+        AlCase_4 when AlCase_4 =:= 90; AlCase_4 =:= 94; AlCase_4 =:= 116; AlCase_4 =:= 152 -> (al_wrap((1 bsl (al_wrap((16 + al_nth(1, Ins))) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
+        AlCase_5 when AlCase_5 =:= 86; AlCase_5 =:= 87; AlCase_5 =:= 88; AlCase_5 =:= 89; AlCase_5 =:= 91; AlCase_5 =:= 117; AlCase_5 =:= 118; AlCase_5 =:= 119; AlCase_5 =:= 184; AlCase_5 =:= 185 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
+        AlCase_6 when AlCase_6 =:= 161; AlCase_6 =:= 162 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
+        168 -> case (al_nth(1, Ins) =:= al_nth(2, Ins)) of
+            true -> al_wrap((1 bsl (al_wrap((16 + al_nth(1, Ins))) band 63)));
+            false -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))))
+        end;
+        _ -> 0
+    end.
+
+%% Scalar-view XMM liveness before `ins` from the 16-bit mask `live` after it. Branches, calls and returns make every
+%% XMM register live (their targets and callees are not analysed); labels pass liveness through to the fallthrough.
+xa_be_x64_xs_live_before(Ins, Live) ->
+    Cls = xa_be_x64_xs_class(al_car(Ins)),
+    case (Cls =:= 2) of
+        true -> 65535;
+        false -> case (Cls =:= 1) of
+            true -> Ud = xa_be_x64_xs_ud(Ins),
+            ((Live band (65535 bxor (Ud bsr 16))) bor (Ud band 65535));
+            false -> Live
+        end
+    end.
+
+%% The XMM register an allowed scalar op writes, fully or partially, or -1 when it writes none.
+xa_be_x64_xs_dst(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 79; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 92; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 114; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 152; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 168; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 196; AlCase_1 =:= 197 -> al_nth(1, Ins);
+        _ -> -1
+    end.
+
+%% True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register
+%% copy, a GPR move, a frame load or a zero idiom), so it can be deleted once that register is dead.
+xa_be_x64_xs_pure_def_p(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 79; AlCase_1 =:= 94; AlCase_1 =:= 152 -> true;
+        AlCase_2 when AlCase_2 =:= 95; AlCase_2 =:= 114 -> (al_nth(2, Ins) =:= 5);
+        168 -> (al_nth(1, Ins) =:= al_nth(2, Ins));
+        _ -> nil
+    end.
+
+%% Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, GPR move, int conversion, copy, `sqrtsd`,
+%% `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
+xa_be_x64_xs_retarget(Ins, B) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 79; AlCase_1 =:= 92; AlCase_1 =:= 90; AlCase_1 =:= 94; AlCase_1 =:= 116; AlCase_1 =:= 152 -> [al_car(Ins), B, al_nth(2, Ins)];
+        AlCase_2 when AlCase_2 =:= 95; AlCase_2 =:= 114 -> [al_car(Ins), B, al_nth(2, Ins), al_nth(3, Ins)];
+        AlCase_3 when AlCase_3 =:= 196; AlCase_3 =:= 197 -> [al_car(Ins), B, al_nth(2, Ins), al_nth(3, Ins), al_nth(4, Ins), al_nth(5, Ins)];
+        _ -> nil
+    end.
+
+%% Fold `ins` with the instruction `o0` emitted right after it (`l0` = XMM live after `o0`): `movsd d, s; sqrtsd d, d`
+%% becomes `sqrtsd d, s`, and a pure producer of `a` whose value `o0` = `movsd b, a` copies on while `a` dies is
+%% retargeted to write `b`. Returns the replacement for both instructions, `'drop` when both vanish, or nil.
+xa_be_x64_xs_pair_rw(Ins, O0, L0) ->
+    Op = al_car(Ins),
+    Op0 = al_car(O0),
+    case ((Op =:= 94) andalso
+        ((Op0 =:= 90) orelse (Op0 =:= 116)) andalso
+        (al_nth(1, O0) =:= al_nth(1, Ins)) andalso
+        (al_nth(2, O0) =:= al_nth(1, Ins))) of
+        true -> [Op0, al_nth(1, Ins), al_nth(2, Ins)];
+        false -> case (((Op0 =:= 94) orelse (Op0 =:= 152)) andalso
+            (al_nth(2, O0) =:= al_nth(1, Ins)) andalso
+            (not (al_nth(1, O0) =:= al_nth(1, Ins))) andalso
+            ((L0 band al_wrap((1 bsl (al_nth(1, Ins) band 63)))) =:= 0)) of
+            true -> N = xa_be_x64_xs_retarget(Ins, al_nth(1, O0)),
+            case (N =:= nil orelse N =:= []) of
+                true -> nil;
+                false -> case (((al_car(N) =:= 94) orelse (al_car(N) =:= 152)) andalso (al_nth(1, N) =:= al_nth(2, N))) of
+                    true -> drop;
+                    false -> case (al_car(N) =:= 94) of
+                        true -> [152, al_nth(1, N), al_nth(2, N)];
+                        false -> N
+                    end
+                end
+            end;
+            false -> nil
+        end
+    end.
+
+%% Emit `ins` (a scalar `movsd d, s` register copy becomes the full-width `movdqa d, s`, which register renaming
+%% eliminates and which carries no false dependency on `d`) or fold it into the next emitted instruction.
+xa_be_x64_xs_bwd_pair(Ins, Rem, Live, Out, Outl) ->
+    O0 = case (is_list(Out) andalso Out =/= []) of
+        true -> al_car(Out);
+        false -> nil
+    end,
+    L0 = case (is_list(Outl) andalso Outl =/= []) of
+        true -> al_car(Outl);
+        false -> 65535
+    end,
+    N = case (O0 =:= nil orelse O0 =:= []) of
+        true -> nil;
+        false -> xa_be_x64_xs_pair_rw(Ins, O0, L0)
+    end,
+    case (N =:= nil orelse N =:= []) of
+        true -> E = case (al_car(Ins) =:= 94) of
+            true -> [152, al_nth(1, Ins), al_nth(2, Ins)];
+            false -> Ins
+        end,
+        xa_be_x64_xs_bwd(Rem, xa_be_x64_xs_live_before(Ins, Live), al_cons(E, Out), al_cons(Live, Outl));
+        false -> case (N =:= drop) of
+            true -> xa_be_x64_xs_bwd(Rem, L0, al_cdr(Out), al_cdr(Outl));
+            false -> xa_be_x64_xs_bwd(
+                Rem,
+                xa_be_x64_xs_live_before(N, L0),
+                al_cons(N, al_cdr(Out)),
+                al_cons(L0, al_cdr(Outl))
+            )
+        end
+    end.
+
+%% Backward block-local scalar XMM liveness rewrite of reversed IR `rev` (`live` = XMM live after `(car rev)`, `outl`
+%% parallels `out` with each instruction's live-after mask): drops self copies and dead pure defs, then folds pairs.
+xa_be_x64_xs_bwd(Rev, Live, Out, Outl) ->
+    case (Rev =:= nil orelse Rev =:= []) of
+        true -> Out;
+        false ->
+            Ins = al_car(Rev),
+            Op = al_car(Ins),
+            Cls = xa_be_x64_xs_class(Op),
+            case (Cls =:= 2) of
+                true -> xa_be_x64_xs_bwd(al_cdr(Rev), 65535, al_cons(Ins, Out), al_cons(Live, Outl));
+                false -> case (not (Cls =:= 1)) of
+                    true -> xa_be_x64_xs_bwd(al_cdr(Rev), Live, al_cons(Ins, Out), al_cons(Live, Outl));
+                    false -> case (((Op =:= 94) orelse (Op =:= 152)) andalso (al_nth(1, Ins) =:= al_nth(2, Ins))) of
+                        true -> xa_be_x64_xs_bwd(al_cdr(Rev), Live, Out, Outl);
+                        false -> case (al_truthy(xa_be_x64_xs_pure_def_p(Ins)) andalso
+                            ((Live band al_wrap((1 bsl (al_nth(1, Ins) band 63)))) =:= 0)) of
+                            true -> xa_be_x64_xs_bwd(al_cdr(Rev), Live, Out, Outl);
+                            false -> xa_be_x64_xs_bwd_pair(Ins, al_cdr(Rev), Live, Out, Outl)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Drop every `(key . x)` fact of alist `m` whose XMM register is `x`.
+xa_be_x64_xs_kill_reg(M, X, Acc) ->
+    case (M =:= nil orelse M =:= []) of
+        true -> Acc;
+        false -> case (al_cdr(al_car(M)) =:= X) of
+            true -> xa_be_x64_xs_kill_reg(al_cdr(M), X, Acc);
+            false -> xa_be_x64_xs_kill_reg(al_cdr(M), X, al_cons(al_car(M), Acc))
+        end
+    end.
+
+%% Drop every register-equality fact `(a . b)` of alist `m` naming XMM register `x` on either side.
+xa_be_x64_xs_kill_eq(M, X, Acc) ->
+    case (M =:= nil orelse M =:= []) of
+        true -> Acc;
+        false -> case ((al_car(al_car(M)) =:= X) orelse (al_cdr(al_car(M)) =:= X)) of
+            true -> xa_be_x64_xs_kill_eq(al_cdr(M), X, Acc);
+            false -> xa_be_x64_xs_kill_eq(al_cdr(M), X, al_cons(al_car(M), Acc))
+        end
+    end.
+
+%% Drop every slot fact `(off . x)` whose 8-byte slot `[rbp + off]` overlaps the written bytes `[k, k + w)`.
+xa_be_x64_xs_kill_slot(M, K, W, Acc) ->
+    case (M =:= nil orelse M =:= []) of
+        true -> Acc;
+        false -> case al_truthy(begin
+            Off = al_car(al_car(M)),
+            ((Off < al_wrap((K + W))) andalso (K < al_wrap((Off + 8))))
+        end) of
+            true -> xa_be_x64_xs_kill_slot(al_cdr(M), K, W, Acc);
+            false -> xa_be_x64_xs_kill_slot(al_cdr(M), K, W, al_cons(al_car(M), Acc))
+        end
+    end.
+
+%% The XMM register a slot fact records for `[rbp + off]`, or -1.
+xa_be_x64_xs_slot_get(M, Off) ->
+    case (M =:= nil orelse M =:= []) of
+        true -> -1;
+        false -> case (al_car(al_car(M)) =:= Off) of
+            true -> al_cdr(al_car(M));
+            false -> xa_be_x64_xs_slot_get(al_cdr(M), Off)
+        end
+    end.
+
+%% True when equality alist `m` records that XMM registers `a` and `b` hold the same low lane.
+xa_be_x64_xs_eq_p(M, A, B) ->
+    case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            P = al_car(M),
+            (((al_car(P) =:= A) andalso (al_cdr(P) =:= B)) orelse
+                ((al_car(P) =:= B) andalso (al_cdr(P) =:= A)))
+        end) of
+            true -> true;
+            false -> xa_be_x64_xs_eq_p(al_cdr(M), A, B)
+        end
+    end.
+
+%% The frame bytes `(off . width)` that `ins` stores at `[rbp + off]`, `'all` when it may write any frame slot
+%% (rbp-based indexed stores and atomics, string moves, writing rbp or letting the frame address escape), else nil.
+%% Stores through any other base register never reach the unescaped frame, as in the forward GPR slot cache.
+xa_be_x64_xs_frame_write(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 142; AlCase_1 =:= 96 -> case (al_nth(1, Ins) =:= 5) of
+            true -> al_cons(al_nth(2, Ins), 8);
+            false -> nil
+        end;
+        AlCase_2 when AlCase_2 =:= 136; AlCase_2 =:= 115 -> case (al_nth(1, Ins) =:= 5) of
+            true -> al_cons(al_nth(2, Ins), 4);
+            false -> nil
+        end;
+        144 -> case (al_nth(1, Ins) =:= 5) of
+            true -> al_cons(al_nth(2, Ins), 2);
+            false -> nil
+        end;
+        39 -> case (al_nth(1, Ins) =:= 5) of
+            true -> al_cons(al_nth(2, Ins), 1);
+            false -> nil
+        end;
+        AlCase_3 when AlCase_3 =:= 41; AlCase_3 =:= 43; AlCase_3 =:= 45; AlCase_3 =:= 188; AlCase_3 =:= 190 -> case ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)) of
+            true -> all;
+            false -> nil
+        end;
+        AlCase_4 when AlCase_4 =:= 72; AlCase_4 =:= 73; AlCase_4 =:= 74 -> case (al_nth(1, Ins) =:= 5) of
+            true -> all;
+            false -> nil
+        end;
+        AlCase_5 when AlCase_5 =:= 54; AlCase_5 =:= 55 -> all;
+        _ -> case (al_truthy(xa_be_x64_sh_rbp_escape_p(Ins)) orelse
+            (not ((xa_be_x64_rcs_def_mask(Ins, nil) band 32) =:= 0))) of
+            true -> all;
+            false -> nil
+        end
+    end.
+
+%% Same-block XMM fact update for an instruction kept as is: kill slot facts its frame store overlaps and every fact
+%% about the XMM register it writes, then record a frame spill `movsd [rbp + off], x` (off within `smin..-8`).
+xa_be_x64_xs_fwd_step(Ins, Smin, Sm, Em) ->
+    W = xa_be_x64_xs_frame_write(Ins),
+    Sm1 = case (W =:= all) of
+        true -> nil;
+        false -> case (W =:= nil orelse W =:= []) of
+            true -> Sm;
+            false -> xa_be_x64_xs_kill_slot(Sm, al_car(W), al_cdr(W), nil)
+        end
+    end,
+    X = xa_be_x64_xs_dst(Ins),
+    Sm2 = case (X < 0) of
+        true -> Sm1;
+        false -> xa_be_x64_xs_kill_reg(Sm1, X, nil)
+    end,
+    Em2 = case (X < 0) of
+        true -> Em;
+        false -> xa_be_x64_xs_kill_eq(Em, X, nil)
+    end,
+    case ((al_car(Ins) =:= 96) andalso
+        (al_nth(1, Ins) =:= 5) andalso
+        (al_nth(2, Ins) < 0) andalso
+        (al_nth(2, Ins) >= Smin) andalso
+        (not al_truthy(xa_be_x64_list_longer_p(Sm2, 24)))) of
+        true -> al_cons(al_cons(al_cons(al_nth(2, Ins), al_nth(3, Ins)), Sm2), Em2);
+        false -> al_cons(Sm2, Em2)
+    end.
+
+%% Forward same-block XMM store-to-load forwarding and copy elimination over straight-line code: a reload of a frame
+%% slot whose spilled value still sits in an XMM register becomes a register copy (or vanishes), and a copy between
+%% registers already holding the same low lane vanishes. Labels, calls, jumps and returns clear every fact; frame
+%% slots are raw (non-GC) scalar spills, so no copying-GC update can reach them.
+xa_be_x64_xs_fwd(Xs, Smin, Sm, Em, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case ((Op =:= 0) orelse
+                ((xa_be_x64_xs_class(Op) =:= 2) andalso (not (Op =:= 5)) andalso (not (Op =:= 6)))) of
+                true -> xa_be_x64_xs_fwd(R1, Smin, nil, nil, al_cons(Ins, Acc));
+                false -> case ((Op =:= 95) andalso
+                    (al_nth(2, Ins) =:= 5) andalso
+                    (al_nth(3, Ins) < 0) andalso
+                    (al_nth(3, Ins) >= Smin)) of
+                    true -> X = al_nth(1, Ins),
+                    Off = al_nth(3, Ins),
+                    Y = xa_be_x64_xs_slot_get(Sm, Off),
+                    Sm1 = xa_be_x64_xs_kill_reg(Sm, X, nil),
+                    Em1 = xa_be_x64_xs_kill_eq(Em, X, nil),
+                    case (Y =:= X) of
+                        true -> xa_be_x64_xs_fwd(R1, Smin, Sm, Em, Acc);
+                        false -> case (Y >= 0) of
+                            true -> xa_be_x64_xs_fwd(
+                                R1,
+                                Smin,
+                                al_cons(al_cons(Off, X), Sm1),
+                                al_cons(al_cons(X, Y), Em1),
+                                al_cons([94, X, Y], Acc)
+                            );
+                            false -> xa_be_x64_xs_fwd(
+                                R1,
+                                Smin,
+                                case al_truthy(xa_be_x64_list_longer_p(Sm1, 24)) of
+                                    true -> nil;
+                                    false -> al_cons(al_cons(Off, X), Sm1)
+                                end,
+                                Em1,
+                                al_cons(Ins, Acc)
+                            )
+                        end
+                    end;
+                    false -> case (((Op =:= 94) orelse (Op =:= 152)) andalso
+                        ((al_nth(1, Ins) =:= al_nth(2, Ins)) orelse
+                            al_truthy(xa_be_x64_xs_eq_p(Em, al_nth(1, Ins), al_nth(2, Ins))))) of
+                        true -> xa_be_x64_xs_fwd(R1, Smin, Sm, Em, Acc);
+                        false -> case ((Op =:= 94) orelse (Op =:= 152)) of
+                            true -> D = al_nth(1, Ins),
+                            xa_be_x64_xs_fwd(
+                                R1,
+                                Smin,
+                                xa_be_x64_xs_kill_reg(Sm, D, nil),
+                                al_cons(al_cons(D, al_nth(2, Ins)), xa_be_x64_xs_kill_eq(Em, D, nil)),
+                                al_cons(Ins, Acc)
+                            );
+                            false -> St = xa_be_x64_xs_fwd_step(Ins, Smin, Sm, Em),
+                            xa_be_x64_xs_fwd(R1, Smin, al_car(St), al_cdr(St), al_cons(Ins, Acc))
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
+%% store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
+%% liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`. Bits
+%% 127:64 of an XMM register are unobservable in such a function, so only the low lanes must be preserved.
+xa_be_x64_xs_peep(Ir, Fr, HasFpGetP, SafeSlotMin) ->
+    case ((Ir =:= nil orelse Ir =:= []) orelse
+        al_truthy(xa_be_x64_fr_has_simd(Fr)) orelse
+        (not al_truthy(xa_be_x64_xs_scalar_ir_p(Ir, nil)))) of
+        true -> Ir;
+        false ->
+            F = case (al_truthy(HasFpGetP) orelse al_truthy(xa_be_x64_fr_frameless_p(Fr))) of
+                true -> Ir;
+                false -> xa_be_x64_xs_fwd(Ir, SafeSlotMin, nil, nil, nil)
+            end,
+            xa_be_x64_xs_bwd(lists:reverse(F), 65535, nil, nil)
     end.
 
 %% Alien semantics helpers
