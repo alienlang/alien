@@ -5,7 +5,6 @@
   (export os-exec-cmd os-exec-cmd-fx os-run-app)
 
   (import str :as s)
-  (import json_scan :as utf8)
   (import os :as os)
   (import os_sys :as y)
   (import os_kernel :as k)
@@ -328,19 +327,12 @@
             ((and (equal cmd "reset") (fx= na 0)) (vec (map "kind" "reboot")))
             (t (vec)))))
 
-  ;; Reject ASCII and C1 terminal control bytes except the supported token separators (tab, CR, LF).
-  (def- command-controls-ok-p ((line str) (i i64) (n i64)) -> bool
-    (or (fx= i n)
-        (let ((b (byte line i)))
-          (and (or (fx>= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (not (fx= b 127))
-               (not (and (fx= b 194) (fx< (fx+ i 1) n) (fx<= (byte line (fx+ i 1)) 159)))
-               (command-controls-ok-p line (fx+ i 1) n)))))
-
-  ;; Dispatch the same bounded, well-formed command line for both native and Wasm callers.
+  ;; Dispatch the same bounded, well-formed command line for both native and Wasm callers: UTF-8 without C0/C1
+  ;; terminal controls (tab, CR and LF stay token separators), bidi overrides/isolates or U+2028/9 line breaks.
   (def- command-error ((line str)) -> str
     (cond ((fx> (len line) 65536) "ERR_SIZE: command exceeds 65536 bytes")
-          ((not (and (utf8/valid-utf8-p line) (command-controls-ok-p line 0 (len line))))
-           "ERR_ARG: command must be UTF-8 without terminal controls")
+          ((not (k/os-text-safe-p line t))
+           "ERR_ARG: command must be UTF-8 without terminal or bidi controls")
           (t "")))
 
   ;; Execute one command and also return its structured effects (`run` forwards the app's own effects).

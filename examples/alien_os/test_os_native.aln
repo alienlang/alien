@@ -292,10 +292,96 @@
     (rejected-command st (cat "tick 1 " (bytes-byte 195)) "ERR_ARG:")
     (rejected-command st (cat "status" (bytes-byte 194) (bytes-byte 133)) "ERR_ARG:")))
 
+;; Grant `n` successive children starting at `parent`, each from the previous one: `(vec state last-msg)`.
+(def- grant-chain ((st (map str any)) (parent str) (n i64) (dom str) (last str)) -> (vec any)
+  (if (fx= n 0) (vec st last)
+    (let* ((nid (get st "next_cap")) (r (k/os-cap-derive st parent dom 33)))
+      (if (has (get (at r 0) "caps") (cat "c" (str nid)))
+        (grant-chain (at r 0) (cat "c" (str nid)) (fx- n 1) dom (at r 1))
+        (vec (at r 0) (at r 1))))))
+
+;; Depth-8 delegation bound: kernel refusal, fail-closed checks on hand-built deep or cyclic chains, and the
+;; snapshot validator; before the bound, one RamFS check on a 7,800-slot chain scanned O(n^2) ancestors.
+(def- test-delegation-depth () -> bool
+  (let* ((st (k/os-boot))
+         (g8 (grant-chain st "c1" 8 "nic" ""))
+         (d8 (at g8 0))
+         (_ (assert-true (and (starts-p (at g8 1) "GRANT OK: minted c15") (wire/os-valid-snapshot-p d8)
+                              (fx= (k/os-cap-depth (get d8 "caps") (get (get d8 "caps") "c15")) 8))
+                         "eight nested grants reach depth 8 and stay a valid snapshot"))
+         (r9 (k/os-cap-derive d8 "c15" "nic" 33))
+         (_ (assert-true (and (starts-p (at r9 1) "ERR_LIMIT: delegation depth 8") (equal (at r9 0) d8))
+                         "ninth nested grant refused with no slot or audit change"))
+         (sh9 (sh/os-exec-cmd d8 "grant c15 sandbox 1"))
+         (_ (assert-true (and (starts-p (at sh9 1) "ERR_LIMIT:") (equal (at sh9 0) d8)) "shell grant past depth 8 refused"))
+         (_ (assert-true (starts-p (at (sh/os-exec-cmd d8 "grant c14 sandbox 1") 1) "GRANT OK") "sibling at depth 8 still allowed"))
+         (_ (assert-true (and (at (k/os-cap-check d8 "c15" 1) 0) (get (k/os-cap-validities d8) "c15")) "depth-8 leaf usable"))
+         ;; Hand-built depth-9 slot: the validator rejects it and both kernel views fail closed in O(8) hops.
+         (c16 (put (put (put (get (get d8 "caps") "c15") "id" "c16") "parent" "c15") "rights" 1))
+         (deep (put (put d8 "caps" (put (get d8 "caps") "c16" c16)) "next_cap" 17))
+         (_ (assert-true (not (wire/os-valid-snapshot-p deep)) "depth-9 snapshot rejected"))
+         (_ (assert-true (and (not (at (k/os-cap-check deep "c16" 1) 0)) (not (get (k/os-cap-validities deep) "c16"))
+                              (at (k/os-cap-check deep "c15" 1) 0))
+                         "depth-9 slot fails closed in cap-check and the batch view; depth 8 unaffected"))
+         (cyc (put d8 "caps" (put (get d8 "caps") "c8" (put (get (get d8 "caps") "c8") "parent" "c15"))))
+         (_ (assert-true (and (not (wire/os-valid-snapshot-p cyc)) (not (at (k/os-cap-check cyc "c15" 1) 0))
+                              (fx> (k/os-cap-depth (get cyc "caps") (get (get cyc "caps") "c15")) 8))
+                         "8-cycle rejected and bounded"))
+         ;; Revoking the chain root still invalidates the whole depth-8 chain.
+         (rv (at (k/os-cap-revoke-slot d8 "c8") 0)))
+    (assert-true (and (not (at (k/os-cap-check rv "c15" 1) 0)) (wire/os-valid-snapshot-p rv)) "root revoke reaches depth 8")))
+
+;; Assert a rejected command left state and host effects untouched.
+(def- rejects-cmd ((st (map str any)) (line str) (why str)) -> bool
+  (let ((r (sh/os-exec-cmd-fx st line)))
+    (assert-true (and (starts-p (at r 1) "ERR_ARG:") (equal (at r 0) st) (fx= (len (at r 2)) 0)) why)))
+
+;; Terminal, bidi and line-separator controls are rejected in commands and labels and folded out of audit lines.
+(def- test-display-safety () -> bool
+  (let* ((st (k/os-boot))
+         (rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
+         (lri (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 166)))
+         (ls (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
+         (lrm (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 142)))
+         (alm (cat (bytes-byte 216) (bytes-byte 156)))
+         (esc (bytes-byte 27))
+         (_ (rejects-cmd st (cat "write /tmp/x shell abc" rlo "cba") "RLO override rejected"))
+         (_ (rejects-cmd st (cat "grant c1 sandbox 1" lri) "LRI isolate rejected"))
+         (_ (rejects-cmd st (cat "cat /etc/motd" ls "sandbox") "U+2028 line separator rejected"))
+         (_ (rejects-cmd st (cat "alloc shell lbl x" lrm) "LRM mark rejected"))
+         (_ (rejects-cmd st (cat "alloc shell lbl x" alm) "ALM mark rejected"))
+         (_ (rejects-cmd st (cat "alloc shell " esc "[2J x") "ANSI escape rejected"))
+         (heb (sh/os-exec-cmd st (cat "write /tmp/he shell שלום café € 𝄞 " ls "x")))
+         (_ (assert-true (starts-p (at heb 1) "ERR_ARG:") "trailing U+2028 inside text rejected"))
+         (ok (sh/os-exec-cmd st "write /tmp/he shell שלום café € 𝄞"))
+         (_ (assert-true (starts-p (at ok 1) "RAMFS WRITE OK") "RTL letters and astral characters without controls accepted"))
+         (_ (assert-true (starts-p (at (sh/os-exec-cmd st "alloc shell café-𝄞 x") 1) "ALLOC") "UTF-8 label accepted"))
+         (bad-labels (list (cat "a" esc "b") "a\nb" (cat "a" rlo) (cat "a" (bytes-byte 255)) (cat "a" (bytes-byte 127))
+                           (cat "a" (bytes-byte 194) (bytes-byte 155))))
+         (_ (assert-true (labels-rejected-p st bad-labels) "unsafe frame labels rejected by os-frame-alloc"))
+         ;; Direct native callers bypass the shell: the audit sink folds unsafe bytes instead of storing them.
+         (forged (cat "c" esc "[31m\n[t=1] BOOT: forged" rlo (bytes-byte 255)))
+         (d (k/os-cap-derive st forged "sandbox" 1))
+         (au (get (at d 0) "audit")) (line (at au (fx- (len au) 1))))
+    (assert-true (and (starts-p (at d 1) "GRANT DENIED") (k/os-text-safe-p line nil)
+                      (contains-p line "c?[31m?[t=1] BOOT: forged????") (wire/os-valid-snapshot-p (at d 0))
+                      (not (wire/os-valid-snapshot-p (put st "audit" (vec (cat "x" esc)))))
+                      (not (wire/os-valid-snapshot-p (put st "frames" (put (get st "frames") "f2"
+                                                       (put (get (get st "frames") "f2") "label" (cat "a" rlo)))))))
+                 (cat "audit sink folds forged controls and validator rejects unsafe audit/label text: " line))))
+
+;; True when every label in `xs` is refused with ERR_ARG and no state change.
+(def- labels-rejected-p ((st (map str any)) (xs (list str))) -> bool
+  (or (null xs)
+      (let ((r (k/os-frame-alloc st "shell" (car xs) "x")))
+        (and (starts-p (at r 1) "ERR_ARG:") (equal (at r 0) st) (labels-rejected-p st (cdr xs))))))
+
 ;; Run all pure AlienOS kernel and shell invariant assertions natively.
 (def xa-cli-main () -> i64 !io
   (test-shell-validation)
   (test-shell-wire-bounds)
+  (test-delegation-depth)
+  (test-display-safety)
   (test-domain-precedence)
   (test-transfer-destroy-precedence)
   (test-kernel-hardening)
