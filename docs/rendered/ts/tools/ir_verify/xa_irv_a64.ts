@@ -382,10 +382,21 @@ function xavA64ChkInstG1(ins: readonly unknown[], fnName: string, idx: bigint, o
   switch (op) {
     case sym("lbl"):
     {
-      if (((n === 2n) && (!(xavI1(ins) === null)))) {
+      const l = xavI1(ins);
+      if ((!((n === 2n) && (!(l === null))))) {
+        return (fnName + "@" + al_str(idx) + ": invalid lbl");
+      } else if (al_truthy(fixnump(l))) {
+        return "";
+      } else if ((!stringp(l))) {
+        return (fnName + "@" + al_str(idx) + ": invalid lbl");
+      } else if ((al_equal(l, fnName) && ((idx === 0n) || (idx === 1n)))) {
+        return "";
+      } else if ((al_truthy(xavA64LocalLblP(l)) &&
+        (!al_truthy(xavAmirRtReservedLblP(l))) &&
+        (!(al_truthy(xavStrContainsP(l, "#")))))) {
         return "";
       } else {
-        return (fnName + "@" + al_str(idx) + ": invalid lbl");
+        return (fnName + "@" + al_str(idx) + ": forbidden AArch64 label definition outside local code namespaces: " + l);
       }
     }
     case sym("movz"):
@@ -1318,7 +1329,10 @@ export function xavA64TrapLblP(lbl: unknown): boolean {
   );
 }
 
-/** Check call/tail-branch target `tgt` against Tier A and Tier B (`--strict-unpriv`) runtime/module policies. */
+/**
+ * Check call/tail-branch target `tgt` against Tier A (defined function entries, callable `rt_*`, or externally
+ * callable entries xav-env-ext-call-p) and Tier B (`--strict-unpriv`) runtime/module policies.
+ */
 export function xavA64TargetPolicyErr(tgt: unknown, fnEntries: XaiStrSet, strictP: boolean, fnName: string, idx: bigint): string {
   if ((!stringp(tgt))) {
     return (fnName + "@" + al_str(idx) + ": invalid non-string external target: " + al_str(tgt));
@@ -1332,16 +1346,20 @@ export function xavA64TargetPolicyErr(tgt: unknown, fnEntries: XaiStrSet, strict
     } else {
       return "";
     }
-  } else if ((al_truthy(strictP) && (!fnEntries.has(tgt)))) {
+  } else if (fnEntries.has(tgt)) {
+    return "";
+  } else if (al_truthy(strictP)) {
     return (fnName + "@" + al_str(idx) + ": forbidden cross-unit call/jump under --strict-unpriv: " + tgt);
+  } else if ((!al_truthy(xavEnvExtCallP(tgt)))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden cross-unit call/jump to non-exported label: " + tgt);
   } else {
     return "";
   }
 }
 
 /**
- * Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies, and
- * (both tiers) reject runtime data or internal labels other than static closures and user-callable routines (the
+ * Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier A/B closure and cross-unit policies, and (both tiers)
+ * reject runtime data, trampoline, or internal labels other than static closures and user-callable routines (the
  * address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias).
  */
 // local
@@ -1358,6 +1376,8 @@ function xavA64AdrPolicyErr(lbl: unknown, fnEntries: XaiStrSet, localLbls: XaiSt
     } else {
       return (fnName + "@" + al_str(idx) + ": adr-lbl references undefined local label: " + lbl);
     }
+  } else if ((al_truthy(xavAmirRtReservedLblP(lbl)) || al_truthy(xavAmirRtTrampCodeLblP(lbl)))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden adr-lbl of runtime or trampoline label: " + lbl);
   } else if ((al_truthy(xavStrStartsWithP(lbl, "rt_")) &&
     (!(al_truthy(xavStrStartsWithP(lbl, "rt_clo_")))) &&
     (!(al_truthy(xavStrStartsWithP(lbl, "rt_acr_clo_")))) &&
@@ -1365,10 +1385,15 @@ function xavA64AdrPolicyErr(lbl: unknown, fnEntries: XaiStrSet, localLbls: XaiSt
     return (fnName + "@" + al_str(idx) + ": forbidden adr-lbl of runtime data or internal label: " + lbl);
   } else if ((al_truthy(strictP) && (!al_truthy(xavAmirCloStrictUnprivP(lbl))))) {
     return (fnName + "@" + al_str(idx) + ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " + lbl);
-  } else if ((al_truthy(strictP) &&
-    (al_truthy(xavStrStartsWithP(lbl, "xfn_")) || al_truthy(xavStrStartsWithP(lbl, "std_xfn:"))) &&
+  } else if (((al_truthy(xavAmirUserNsP(lbl, "xfn_")) || al_truthy(xavAmirUserNsP(lbl, "xfn:"))) &&
     (!fnEntries.has(lbl)))) {
-    return (fnName + "@" + al_str(idx) + ": forbidden cross-unit code address under --strict-unpriv: " + lbl);
+    if (al_truthy(strictP)) {
+      return (fnName + "@" + al_str(idx) + ": forbidden cross-unit code address under --strict-unpriv: " + lbl);
+    } else if ((!al_truthy(xavEnvExtCallP(lbl)))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden cross-unit adr-lbl of non-exported code label: " + lbl);
+    } else {
+      return "";
+    }
   } else {
     return "";
   }
@@ -1385,11 +1410,13 @@ function xavA64AdrLdrPolicyErr(lbl: unknown, fnEntries: XaiStrSet, fnName: strin
     return (fnName + "@" + al_str(idx) + ": forbidden adr-ldr-x of local code label: " + al_str(lbl));
   } else if ((al_truthy(xavA64LocalLblP(lbl)) ||
     fnEntries.has(lbl) ||
-    al_truthy(xavStrStartsWithP(lbl, "xfn_")) ||
-    al_truthy(xavStrStartsWithP(lbl, "std_xfn:")) ||
-    al_truthy(xavStrStartsWithP(lbl, "xjtbl_")))) {
+    al_truthy(xavAmirUserNsP(lbl, "xfn_")) ||
+    al_truthy(xavAmirUserNsP(lbl, "xfn:")) ||
+    al_truthy(xavAmirUserNsP(lbl, "xjtbl_")) ||
+    al_truthy(xavAmirRtTrampCodeLblP(lbl)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden adr-ldr-x of code or jump-table label: " + lbl);
-  } else if ((al_truthy(xavStrStartsWithP(lbl, "rt_")) && (!(al_truthy(xavStrStartsWithP(lbl, "rt_val_")))))) {
+  } else if ((al_truthy(xavAmirRtReservedLblP(lbl)) ||
+    (al_truthy(xavStrStartsWithP(lbl, "rt_")) && (!(al_truthy(xavStrStartsWithP(lbl, "rt_val_"))))))) {
     return (fnName + "@" + al_str(idx) + ": forbidden adr-ldr-x of runtime cell: " + lbl);
   } else {
     return "";
@@ -4324,8 +4351,8 @@ function xavA64StepHpPre(ins: readonly unknown[], hpPre: XaiIntIntMap, consts: X
 }
 
 /**
- * True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*`), whose tagged address `+ 4` is
- * a real closure value.
+ * True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
+ * object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
  */
 // local
 function xavA64CloLblP(lbl: unknown): boolean {
@@ -4333,7 +4360,7 @@ function xavA64CloLblP(lbl: unknown): boolean {
     stringp(lbl)
       ? al_or(
         xavStrStartsWithP(lbl, "rt_clo_"),
-        () => al_or(xavStrStartsWithP(lbl, "rt_acr_clo_"), () => xavStrStartsWithP(lbl, "xclo_"))
+        () => al_or(xavStrStartsWithP(lbl, "rt_acr_clo_"), () => xavScloLblP(lbl))
       )
       : null
   );
@@ -6290,19 +6317,21 @@ function xavA64CollectEntries(fents: unknown, m: XaiStrSet): XaiStrSet {
   }
 }
 
-/** Check for duplicate function entry labels in an AArch64 MIR dump. */
+/** Check for malformed, forbidden-namespace (xav-a64-fn-lbl-ok-p), or duplicate function entry labels in an AArch64 MIR dump. */
 // local
-function xavA64DupEntryErr(fents: unknown, seen: XaiStrSet): string | null {
+function xavA64DupEntryErr(fents: unknown, seen: XaiStrSet, sModeP: boolean): string | null {
   if ((!pairp(fents))) {
     return null;
   } else {
     const fe = head(fents);
     if ((!(pairp(fe) && stringp(head(fe))))) {
       return "malformed AArch64 MIR function entry";
+    } else if ((!(al_truthy(xavA64FnLblOkP(head(fe), sModeP))))) {
+      return ("forbidden AArch64 MIR function label outside the user code namespaces: " + head(fe));
     } else if (seen.has(head(fe))) {
       return ("duplicate AArch64 MIR function label: " + head(fe));
     } else {
-      return xavA64DupEntryErr(tail(fents), mapPut(seen, head(fe), true));
+      return xavA64DupEntryErr(tail(fents), mapPut(seen, head(fe), true), sModeP);
     }
   }
 }
@@ -6384,7 +6413,9 @@ function xavA64VerifyFnsLoop(fents: unknown, fnEntries: XaiStrSet, strictP: bool
     } else if (((al_len(roots) > 0n) && stringp(al_map_get_or(roots, nth(0n, head(fents)), null)))) {
       return [null, (nth(0n, head(fents)) + (roots.get(nth(0n, head(fents))) ?? null)), nf, ni];
     } else if (((al_len(roots) > 0n) && roots.has(nth(0n, head(fents))))) {
-      return [null, (nth(0n, head(fents)) + ": root entrypoint reads x9 as its closure environment on entry, but no" + " verified caller in this dump passes it one (no function that does not read x9 itself reaches it" + " through direct transfers or entry addresses)"), nf, ni];
+      const fn = nth(0n, head(fents));
+      const rv = (roots.get(fn) ?? null);
+      return [null, (al_truthy(xavEnvExtEntryP(fn)) ? (fn + ": externally callable entry reads x9 as its closure environment on entry;" + " another unit can enter it without a verified environment") : (al_eq(rv, sym("wp-top")) ? (fn + ": top-level function reads x9 as its closure environment on entry;" + " the host enters it through its static closure record") : (fn + ": root entrypoint reads x9 as its closure environment on entry, but no" + " verified caller in this dump passes it one (no function that does not read x9 itself reaches it" + " through direct transfers or entry addresses)"))), nf, ni];
     } else {
       return xavA64VerifyFnsLoop(tail(fents), fnEntries, strictP, roots, cfgm, al_wrap((nf + 1n)), al_wrap((ni + cnt)));
     }
@@ -6418,7 +6449,7 @@ export function xavA64VerifyFormRt(form: unknown, rtTbls: readonly unknown[]): [
       } else if ((mirFns === null)) {
         return [true, "OK", al_wrap((nfH + nfL)), 0n, 0n];
       } else {
-        const dup = xavA64DupEntryErr(mirFns, new Map());
+        const dup = xavA64DupEntryErr(mirFns, new Map(), (al_truthy(strictP) ? al_equal(mode, "a64-alien-s") : null));
         if ((!(dup === null))) {
           return [null, ("[" + mode + " A64-MIR] " + dup), al_wrap((nfH + nfL)), 0n, 0n];
         } else {

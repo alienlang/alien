@@ -3354,6 +3354,31 @@ func xavAirMirPosGroup09() []any {
 			[]any{11, 0, 4},
 			[]any{21},
 		),
+		alCons("air-mir-pos-r85d-objpfx-entries", []any{
+			alSym("xa-air-mir-dump"),
+			"pos",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"o5a1_xfn:p",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "o5a1_xfn:p"},
+						[]any{4, 0, 7},
+						[]any{5, "e", ".Lq"},
+						[]any{0, ".Lq"},
+						[]any{0, 12},
+						[]any{21},
+					},
+				},
+				[]any{"std_xfn_3", 0, 80, true, []any{[]any{0, "std_xfn_3"}, []any{4, 0, 7}, []any{21}}},
+				[]any{"o12ab_2_xfn:r", 0, 80, true, []any{[]any{0, "o12ab_2_xfn:r"}, []any{4, 0, 7}, []any{21}}},
+				[]any{"xfn:q", 0, 80, true, []any{[]any{0, "xfn:q"}, []any{4, 0, 7}, []any{21}}},
+			},
+		}),
 	}
 }
 
@@ -4479,6 +4504,18 @@ func xavAirNegExpectedGroup14() XaiStrPairList {
 		alCons("air-mir-neg-w87-xmm-st96-tcb-mvcnt-reload", "xfn_w87t_980@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-w87-xmm-st115-tcb-mvcnt-reload", "xfn_w87t_981@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-w87-tcb-mvcnt-xmm95-movq", "xfn_w87t_982@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-r85-ext-xfn-colon-reader", "xfn:r85e1: externally callable entry reads r10 as its closure environment on entry; another unit can enter it without a verified environment"),
+		alCons("air-mir-neg-r85-ext-xfn-colon-fwd", "xfn:r85e2: externally callable entry reads r10 as its closure environment on entry; another unit can enter it without a verified environment"),
+		alCons("air-mir-neg-r85b-lrip-bare-xfn", "xfn_r85b1@2: forbidden lea-rip of a label outside the user code and static data namespaces: xfn_evil"),
+		alCons("air-mir-neg-r85b-lrip-lam", "xfn_r85b2@2: forbidden lea-rip of a label outside the user code and static data namespaces: xfn_lam_77"),
+		alCons("air-mir-neg-r85b-lrip-pfxlam", "xfn_r85b3@2: forbidden lea-rip of a label outside the user code and static data namespaces: o5a1_xfn_lam_77"),
+		alCons("air-mir-neg-r85b-lrip-dash-pfx", "xfn_r85b4@2: forbidden lea-rip of a label outside the user code and static data namespaces: o-5_xfn:evil"),
+		alCons("air-mir-neg-r85b-sclo-pfxlam-noncanon", "xfn_r85b5@1: static closure record o5a1_xclo_lam_foo of a function this dump does not define"),
+		alCons("air-mir-neg-r85c-mid-xfn-colon-lbl", "xfn:r85cg@5: forbidden label definition outside the user code namespaces: xfn:mid"),
+		alCons("air-mir-neg-r85c-mid-xfn-pfx-lbl", "xfn_r85c2@1: forbidden label definition outside the user code namespaces: o5a1_xfn_mid"),
+		alCons("air-mir-neg-r85c-xaotop-reader", "xfn_xa_top_o9c3_: root entrypoint reads r10 as its closure environment on entry, but no verified caller in this dump passes it one"),
+		alCons("air-mir-neg-r85d-wp-top-reader", "xfn_r85d1e: top-level function reads r10 as its closure environment on entry; the host enters it through its static closure record"),
+		alCons("air-mir-neg-r85d-wp-top-fwd", "xfn_r85d2e: top-level function reads r10 as its closure environment on entry; the host enters it through its static closure record"),
 	}
 }
 
@@ -4726,7 +4763,7 @@ func xavStShapeErrors(rtTbls []any) *string {
 // check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 func xavAirMirPosCount() int64 {
-	return 109
+	return 110
 }
 
 // First string of `xs` already in `seen` (a repeated fixture name), or nil.
