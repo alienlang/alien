@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 130 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 131 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_t18_unsupported/2, xar_t18_binding_p/1, xar_t18_forms/2, xar_t18_marker_p/1, xar_t18_predicate_p/1, xar_t18_render_operand/4, xar_t18_erl_symbol_spelling/1, xar_t18_go_let_type/4, xar_t18_swift_prelude/1, xar_t18_rust_fn_types/5, xar_t18_expr/4, xar_t18_static_expr/4]).
 
@@ -3090,6 +3090,45 @@ xar_t18_st_rs_kind_concrete(Cls, Ty0, Ty, Nm, V, Env, Stbl) ->
         end
     end.
 
+%% Emit a Rust view-mode kind predicate on a universal value (matching `xa_render_py_js_ts_rust_expr` predicates).
+% local
+% -spec xar_t18_st_rs_kind_dyn(string(), string()) -> string().
+xar_t18_st_rs_kind_dyn(Nm, V) ->
+    case (Nm =:= "nil") of
+        true -> ("(" ++ V ++ ").is_none()");
+        false -> case (Nm =:= "map") of
+            true -> ("mapp(" ++ V ++ ")");
+            false -> case al_truthy(xar_str_eq2(Nm, "i64", "fixnum")) of
+                true -> ("fixnump(" ++ V ++ ")");
+                false -> case (Nm =:= "int") of
+                    true -> ("intp(" ++ V ++ ")");
+                    false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
+                        true -> ("f64p(" ++ V ++ ")");
+                        false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
+                            true -> ("numberp(" ++ V ++ ")");
+                            false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
+                                true -> ("boolp(" ++ V ++ ")");
+                                false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
+                                    true -> ("stringp(" ++ V ++ ")");
+                                    false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
+                                        true -> ("symbolp(" ++ V ++ ")");
+                                        false -> case (Nm =:= "vec") of
+                                            true -> ("vecp(" ++ V ++ ")");
+                                            false -> case (Nm =:= "list") of
+                                                true -> ("listp(" ++ V ++ ")");
+                                                false -> ("al_is_" ++ xar_sanitize_ident(Nm, "rust", #{}) ++ "(" ++ V ++ ")")
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Emit a Rust kind test on `Option<Inner>`, preserving fix61, strict bool, and `Some(false)` nil.
 % local
 % -spec xar_t18_st_rs_kind_opt(any(), any(), any(), string(), string(), any(), any()) -> string().
@@ -3102,7 +3141,7 @@ xar_t18_st_rs_kind_opt(InnerTy, Ty0, Ty, Nm, V, Env, Stbl) ->
     case (Itag =:= dyn) of
         true -> case (Nm =:= "nil") of
             true -> ("(" ++ V ++ ").is_none()");
-            false -> xar_t18_unsupported(("type pattern " ++ format_sexp(Ty0) ++ " on universal value"), "rust")
+            false -> ("(" ++ V ++ ").as_ref().map_or(false, |__v| " ++ xar_t18_st_rs_kind_dyn(Nm, "__v") ++ ")")
         end;
         false -> case (not al_truthy(xar_t18_st_rs_known_kind_p(Nm, Ty, Env, Stbl))) of
             true -> xar_t18_unsupported(("type pattern " ++ format_sexp(Ty0)), "rust");
@@ -3255,7 +3294,7 @@ xar_t18_st_rs_as(Ty0, OpExpr, V, Env, Stbl) ->
     case (Tag =:= opt) of
         true -> xar_t18_st_rs_as_opt(Det, Ty0, Ty, Nm, V, Env, Stbl);
         false -> case (Tag =:= dyn) of
-            true -> xar_t18_unsupported(("type narrow " ++ format_sexp(Ty0) ++ " on universal value"), "rust");
+            true -> ("((" ++ V ++ ").clone())");
             false -> case ((Tag =:= i64) andalso al_truthy(xar_str_eq2(Nm, "i64", "fixnum"))) of
                 true -> V;
                 false -> case ((Tag =:= i64) andalso (Nm =:= "int")) of
@@ -3313,7 +3352,7 @@ xar_t18_st_rs_expr(Expr, Env, Stbl) ->
             case (al_at(Cls, 0) =:= opt) of
                 true -> xar_t18_st_rs_kind_opt(al_at(Cls, 1), Ty0, Ty, Nm, V, Env, Stbl);
                 false -> case (al_at(Cls, 0) =:= dyn) of
-                    true -> xar_t18_unsupported(("type pattern " ++ format_sexp(Ty0) ++ " on universal value"), "rust");
+                    true -> xar_t18_st_rs_kind_dyn(Nm, V);
                     false -> xar_t18_st_rs_kind_concrete(Cls, Ty0, Ty, Nm, V, Env, Stbl)
                 end
             end;
@@ -3337,9 +3376,14 @@ xar_t18_st_rs_expr(Expr, Env, Stbl) ->
                         true -> xar_t18_st_rs_classify(al_at(Mc, 1), Env, Stbl);
                         false -> Mc
                     end,
-                    OptHmap = ((Tag =:= opt) andalso (al_at(Inner, 0) =:= hmap)),
-                    ValOpt = xar_ty_opt_p(xar_canon_or_nil_ty(al_at(Inner, 1))),
-                    case (not ((Tag =:= hmap) orelse al_truthy(OptHmap))) of
+                    OptHmap = ((Tag =:= opt) andalso
+                        ((al_at(Inner, 0) =:= hmap) orelse (al_at(Inner, 0) =:= umap) orelse (al_at(Inner, 0) =:= dyn))),
+                    ValOpt = case (al_at(Inner, 0) =:= hmap) of
+                        true ->
+                            xar_ty_opt_p(xar_canon_or_nil_ty(al_at(Inner, 1)));
+                        false -> nil
+                    end,
+                    case (not ((Tag =:= hmap) orelse (Tag =:= umap) orelse (Tag =:= dyn) orelse al_truthy(OptHmap))) of
                         true -> xar_t18_unsupported("record pattern on universal map", "rust");
                         false -> case (H =:= '__xar_t18_map_size') of
                             true -> case al_truthy(OptHmap) of

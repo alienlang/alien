@@ -1,12 +1,13 @@
-;;; examples/macros_demo.aln -- Standard pure, hygienic macro library showcase
+;;; examples/macros_demo.aln -- Standard pure, hygienic macro library and Wave-T18A showcase
 ;;; Demonstrates all 16 macros exported by lib/macros.aln:
 ;;;   when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
 ;;;   some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
-;;; Also showcases Wave-T7 nullable (? T) narrowing, Wave-T9A closed unions (or i64 str) with
-;;; flow-sensitive narrowing, (tuple ...), (values ...) + typed bind,
+;;; Also showcases Wave-T7 nullable (? T) narrowing, Wave-T9A closed unions (or i64 str),
+;;; Wave-T18A structural record patterns with :opt defaults, (: p T) typed union matching,
+;;; and compiler-builtin if-some / when-some / if-match alongside (tuple ...), (values ...),
 ;;; typed lambda, and effect-polymorphic (fn ... !e) helpers.
 ;;; Run:
-;;;   build/alien --lib-dir lib --file examples/macros_demo.aln --out-elf /tmp/macros_demo && /tmp/macros_demo --call demo
+;;;   build/alien --strict-types --lib-dir lib --file examples/macros_demo.aln --out-elf /tmp/macros_demo && /tmp/macros_demo --call demo
 
 (import macros)
 (import result :as result)
@@ -22,6 +23,18 @@
 
 ;; Closed-union payload of a parse-positive result: the accepted score or its error message.
 (type ParseOut (or i64 str))
+
+;; Request record demonstrating Wave-T18A structural record patterns with an optional :timeout field.
+(type JobReq (record (:kind str) (:path str) (:timeout :opt i64)))
+
+;; Closed union matched exhaustively via nil, (: p T) type patterns, and open record patterns.
+(type EventPayload (or i64 sym (? JobReq)))
+
+;; Strict element type for tagged demo summary rows (zero explicit 'any').
+(type DemoAtom (? (or sym int str (list int) (pair sym ParseOut))))
+
+;; Strict top-level entry in the demo summary list.
+(type DemoRow (or sym (list DemoAtom)))
 
 ;; Nominal integer wrapper generated via `newtype` to demonstrate type-safe score values.
 (newtype Score i64)
@@ -78,8 +91,55 @@
   (let ((v (map-get-or m key 0)))
     (if (> v 0) (result/Some v) (result/None))))
 
-;; Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list.
-(def demo () -> (list any)
+;; Routes a JobReq exhaustively using Wave-T18A structural record patterns and an :opt default.
+(def- route-job ((q JobReq)) -> i64
+  (match q
+    ((record (:kind "GET") (:path p) (:timeout :opt tmo 5000)) (+ (len p) tmo))
+    ((record (:kind k) (:path _) (:timeout :opt _)) (len k))))
+
+;; Summarizes an EventPayload exhaustively via nil, (: p T) type patterns, and an open record pattern.
+(def- describe-payload ((v EventPayload)) -> i64
+  (match v
+    (nil 0)
+    ((: n i64) n)
+    ((: tag sym) (len (str tag)))
+    ((record (:path p) &open) (len p))))
+
+;; Exercises Wave-T18A record patterns, :opt defaults, typed union match, and if-some/when-some/if-match.
+(def- demo-t18a ((scores ScoreMap)) -> (list DemoAtom)
+  (let* (((get-dflt JobReq) (map ':kind "GET" ':path "/jobs"))
+         ((get-fast JobReq) (map ':kind "GET" ':path "/jobs" ':timeout 75))
+         ((post-req JobReq) (map ':kind "POST" ':path "/jobs"))
+         ((p-nil EventPayload) nil)
+         ((p-int EventPayload) 17)
+         ((p-sym EventPayload) 'hello)
+         ((p-req EventPayload) get-dflt)
+         (r-dflt (route-job get-dflt))
+         (r-fast (route-job get-fast))
+         (r-post (route-job post-req))
+         (u-sum (+ (+ (describe-payload p-nil) (describe-payload p-int))
+                   (+ (describe-payload p-sym) (describe-payload p-req))))
+         (is-chain (if-some ((x (lookup-pos scores "alpha"))
+                             (y (safe-half x)))
+                     (+ x y)
+                     0))
+         (ws-hit (when-some (x (lookup-pos scores "alpha")) (+ x 2)))
+         (im-rec
+           (if-match (record (:kind "GET") (:timeout :opt tmo 250) &open)
+             get-dflt
+             tmo
+             0))
+         (im-ty (if-match (: n i64) p-int (* n 2) 0)))
+    (list 't18a
+          'route-dflt r-dflt 'route-fast r-fast 'route-post r-post
+          'union-sum u-sum 'if-some is-chain 'when-some (score-or ws-hit 0)
+          'if-match-rec im-rec 'if-match-ty im-ty)))
+
+;; Widens any DemoAtom value uniformly so heterogeneous summary rows check under --strict-types.
+(def- da ((x DemoAtom)) -> DemoAtom x)
+
+;; Exercises all 16 standard macros from lib/macros.aln alongside Wave-T7/T9A/T18A typed forms.
+(def demo () -> (list DemoRow)
   (let* (((scores ScoreMap) (map "alpha" 10 "beta" 0))
          (a (when (> 3 2) 10 11))
          (b (unless nil 22))
@@ -118,13 +178,14 @@
                (result/Some (* x y))))
          (card (make-score-card "alpha" (lookup-pos scores "alpha")))
          (boosted (apply-score (lambda ((x i64)) -> i64 (+ x 1)) (at card 1)))
-         (split-sum (bind ((q i64) (r i64)) (split-score boosted) (+ q r))))
-    (list 'macros-ok
-          (list 'when a 'unless b 'if-let c 'when-let d)
-          (list 'thread e 'doto f 'let-ok g 'cond-let h)
-          (list 'some-ok i 'some-nil j 'as k 'cond l 'and-let m)
-          (list 'newtype nt
-                'let-result (result/result-unwrap-or lr 0)
-                'let-some (result/option-unwrap-or ls 0)
-                'do-with (result/option-unwrap-or dw 0))
-          (list 'card-label (at card 0) 'boosted boosted 'split-sum split-sum))))
+         (split-sum (bind ((q i64) (r i64)) (split-score boosted) (+ q r)))
+         ((r1 (list DemoAtom)) (list (da 'when) (da a) (da 'unless) (da b) (da 'if-let) (da c) (da 'when-let) (da d)))
+         ((r2 (list DemoAtom)) (list 'thread e 'doto f 'let-ok g 'cond-let h))
+         ((r3 (list DemoAtom)) (list (da 'some-ok) (da i) (da 'some-nil) (da j) (da 'as) (da k) (da 'cond) (da l) (da 'and-let) (da m)))
+         ((r4 (list DemoAtom)) (list (da 'newtype) (da nt)
+                                     (da 'let-result) (da (result/result-unwrap-or lr 0))
+                                     (da 'let-some) (da (result/option-unwrap-or ls 0))
+                                     (da 'do-with) (da (result/option-unwrap-or dw 0))))
+         ((r5 (list DemoAtom)) (list 'card-label (at card 0) 'boosted boosted 'split-sum split-sum))
+         ((r6 (list DemoAtom)) (demo-t18a scores)))
+    (list 'macros-ok r1 r2 r3 r4 r5 r6)))
