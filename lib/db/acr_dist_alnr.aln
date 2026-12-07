@@ -63,9 +63,22 @@
   ;; True when the program was started as a shard node child; pass (cdr args) to dan-node-main.
   (def dist-alnr-child-p ((args (list str))) -> bool (and (not (null args)) (equal (car args) "--dan-node")))
 
+  ;; ACR scheduler workers of a shard node process: one storage owner serializes every request, so two workers (the
+  ;; owner and its connection actors share them, with far fewer cross-worker wakeups per request than one worker per
+  ;; CPU) keep frame parsing off the owner's thread when many sessions hit one shard; fdatasync and other blocking
+  ;; file work still run on the dirty I/O pool.
+  (def- node-workers () -> str "ALIEN_ACR_WORKERS=2")
+
+  ;; Create a node data directory (mode 0700) and, best effort, mark it no-copy-on-write so that the WAL and
+  ;; checkpoints created inside skip CoW and compression on btrfs (the usual database setting there; fdatasync
+  ;; semantics are unchanged, WAL frames keep their own CRC32C); elsewhere the chattr simply fails and is ignored.
+  (def- prep-dir ((dir str)) -> bool (!exec !try)
+    (let* ((_m (xa-try (lambda () (sys-exec (list "mkdir" "-p" "-m" "700" dir) "")))) (_c (xa-try (lambda () (sys-exec (list "chattr" "+C" dir) ""))))) t))
+
   ;; Spawn one node under a hard 900 s kill timeout and parse its "READY <pid> <port>" banner.
   (def- spawn-node ((exe str) (gid i64) (rep i64) (args (list str)) (primary bool)) -> (? DanProc) (!exec !try)
-    (match (res/from-try (xa-try (lambda () -> i64 (proc-spawn (append (list "timeout" "-s" "KILL" "900" exe "--call" "main" "--" "--dan-node") args)))))
+    (match (res/from-try (xa-try (lambda () -> i64 (let ((_d (prep-dir (nth 2 args))))
+                                                     (proc-spawn (append (list "env" (node-workers) "timeout" "-s" "KILL" "900" exe "--call" "main" "--" "--dan-node") args))))))
       ((res/Err _) nil)
       ((res/Ok h)
        (let* ((line (proc-read-line h)) (ws (if (null line) nil (words line))))
@@ -307,10 +320,25 @@
 
   ;; One request/reply on port; the reply starts with a status byte (NOT-SENT / LOST when transport fails).
   (def- call-port ((s DanSess) (port i64) (op i64) (body str)) -> (pair DanSess str) !io
-    (let ((c (conn-for s port)))
-      (if (fx< (cdr c) 0) (cons (car c) (bytes-byte (NOT-SENT)))
-        (let ((r (rpc/alnr-client-call (cdr c) op 7 body)))
-          (if (or (null r) (fx= (len r) 0)) (cons (forget (car c) port) (bytes-byte (LOST))) (cons (touch (car c) port) r))))))
+    (let ((fd (get-or (dansess-conns s) port -1)))
+      (if (and (fx>= fd 0) (fx> (get-or (dansess-pend s) port 0) 0)) (piped-call s port fd op body)
+        (let ((c (conn-for s port)))
+          (if (fx< (cdr c) 0) (cons (car c) (bytes-byte (NOT-SENT)))
+            (let ((r (rpc/alnr-client-call (cdr c) op 7 body)))
+              (if (or (null r) (fx= (len r) 0)) (cons (forget (car c) port) (bytes-byte (LOST))) (cons (touch (car c) port) r))))))))
+
+  ;; A request on a session that still owes pipelined replies (asynchronous 2PC secondary commits): written at once,
+  ;; so the node can stage it in the same commit group as the owed request instead of the client first waiting for
+  ;; that reply; then the owed replies are collected and this request's reply is read. An unwritten request is
+  ;; NOT-SENT, one whose session broke afterwards LOST.
+  (def- piped-call ((s DanSess) (port i64) (fd i64) (op i64) (body str)) -> (pair DanSess str) !io
+    (let* ((frame (rpc/alnr-frame op 7 body)) (n (if (fx= (len frame) 0) nil (net/acr-tcp-write-opt fd frame 5000))))
+      (if (or (null n) (not (fx= n (len frame)))) (cons (forget s port) (bytes-byte (NOT-SENT)))
+        (let ((d (drain s port)))
+          (if (not (fx= (get-or (dansess-conns d) port -1) fd)) (cons d (bytes-byte (LOST)))
+            (let ((r (rpc/alnr-read-frame fd 30000)))
+              (if (or (null r) (fx< (len r) 14) (not (fx= (byte r 8) op))) (cons (forget d port) (bytes-byte (LOST)))
+                (cons (touch d port) (sub r 13 (len r))))))))))
 
   ;; Copy of s recording a reply just received on port (lets conn-for skip its liveness probe for 2 ms).
   (def- touch ((s DanSess) (port i64)) -> DanSess !io

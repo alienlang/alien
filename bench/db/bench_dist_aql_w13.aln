@@ -9,12 +9,20 @@
 ;;; run) and the speedup over one shard; every single query result is compared with the single-node reference
 ;;; (exact parity) and its checksum is recorded. A 4-shard keep-alive mTLS row measures the same workloads through
 ;;; the opt-in mTLS front end. Results go to bench/db/results_dist_aql_w13.json. Argument: quick (1 run, no file).
+;;; Argument w14 (or w14quick: 1 run, no file) instead benchmarks the opt-in db.acr_dist_aql_join and
+;;; db.acr_dist_stream modules at 1, 2, 4 and 8 shards: broadcast hash join against a 500-row dimension table,
+;;; co-partitioned KV x document join (pushed-down aggregate and joined rows), secondary-index equality and range
+;;; lookups (each query checked against the single-node reference), plus live 4-shard change-stream
+;;; publish-to-receive latency (p50 / p99) with exactly-once delivery verified; it stores its results as the
+;;; "wave_14_3" section of the same file (a W13 run keeps that section, a W14 run keeps the W13 document).
 (import result :as res)
 (import acr_net :as net)
 (import db.types :as dbt)
 (import db.aql :as aq)
 (import db.acr_dist_alnr :as da)
 (import db.acr_dist_aql_alnr :as daq)
+(import db.acr_dist_aql_join :as dj)
+(import db.acr_dist_stream :as ds)
 
 ;; Rows loaded per configuration.
 (def- NROW () -> i64 40000)
@@ -85,7 +93,8 @@
     ((fx= kind 0) (let ((r (daq/dist-aql-scan s 0 (KMAX) (scan-pred) -1))) (cons (car r) (if (null (cdr r)) (ANone) (ARows (cdr r))))))
     ((fx= kind 1) (let ((r (daq/dist-aql-agg s 0 (KMAX) 1 1 1000 (aq/AqlTrue)))) (cons (car r) (if (null (cdr r)) (ANone) (ARows (cdr r))))))
     ((fx= kind 2) (let ((r (daq/dist-aql-topk s 0 (KMAX) (list (cons 1 t)) 10 (aq/AqlTrue)))) (cons (car r) (if (null (cdr r)) (ANone) (ARows (cdr r))))))
-    (t (let ((r (daq/dist-aql-rrf s 0 (KMAX) (ranks) 20 (aq/AqlTrue) 10 60.0))) (cons (car r) (if (null (cdr r)) (ANone) (AHits (cdr r))))))))
+    ((fx= kind 3) (let ((r (daq/dist-aql-rrf s 0 (KMAX) (ranks) 20 (aq/AqlTrue) 10 60.0))) (cons (car r) (if (null (cdr r)) (ANone) (AHits (cdr r))))))
+    (t (w14-query s kind))))
 
 ;; Single-node reference answer of workload kind.
 (def- oracle ((rows (list (vec dbt/DbVal))) (kind i64)) -> Ans
@@ -93,7 +102,8 @@
     ((fx= kind 0) (ARows (daq/dist-aql-oracle-scan rows 0 (KMAX) (scan-pred) -1)))
     ((fx= kind 1) (let ((x (daq/dist-aql-oracle-agg rows 0 (KMAX) 1 1 1000 (aq/AqlTrue)))) (if (null x) (ANone) (ARows x))))
     ((fx= kind 2) (ARows (daq/dist-aql-oracle-topk rows 0 (KMAX) (list (cons 1 t)) 10 (aq/AqlTrue))))
-    (t (AHits (daq/dist-aql-oracle-rrf rows 0 (KMAX) (ranks) 20 (aq/AqlTrue) 10 60.0)))))
+    ((fx= kind 3) (AHits (daq/dist-aql-oracle-rrf rows 0 (KMAX) (ranks) 20 (aq/AqlTrue) 10 60.0)))
+    (t (w14-oracle rows kind))))
 
 ;; Integer checksum of an answer: sum over rows of (position + 1) x (sum of integer columns), or over hits of
 ;; (position + 1) x pk.
@@ -275,7 +285,7 @@
     (match r
       ((res/Err e) (error e))
       ((res/Ok cs)
-       (let* ((_w (if quick t (write-file "bench/db/results_dist_aql_w13.json" (json cs (sub cpus 0 (fx- (len cpus) 1))))))
+       (let* ((_w (if quick t (write-file "bench/db/results_dist_aql_w13.json" (keep-w14 (old-results) (json cs (sub cpus 0 (fx- (len cpus) 1)))))))
               (ok (and (fx= left 0) (null (sys-lstat base)) (parity-ok cs))))
          (if ok (let ((_ (print "[PASS] bench_dist_aql_w13: every query matched the single-node reference"))) 0) (error "parity or cleanup failed")))))))
 
@@ -283,8 +293,223 @@
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let ((args (cli-args)))
     (cond ((da/dist-alnr-child-p args) (daq/dist-aql-node-main (cdr args)))
+          ((and (not (null args)) (or (equal (car args) "w14") (equal (car args) "w14quick"))) (run-w14 (equal (car args) "w14quick")))
           (t (run-bench (and (not (null args)) (equal (car args) "quick")))))))
 
 ;; One-minute host load average when the results were written (the benchmark host is shared).
 (def- load1 () -> str !fs-ro
   (let* ((s (read-file "/proc/loadavg")) (i (string-find s " " 0))) (if (fx< i 0) "0" (sub s 0 i))))
+
+;; ---------------------------------------------------------------------------
+;; W14-3: Distributed Joins, Secondary Index & Change Streams
+;; ---------------------------------------------------------------------------
+
+;; Documents stored (one on every 10th row key).
+(def- NDOC () -> i64 4000)
+
+;; Body of document j.
+(def- dbody ((j i64)) -> str (cat "document " (str j) (if (fx= (fxmod j 3) 0) " with a longer co-partitioned body" "")))
+
+;; Reference documents (pk . body).
+(def- ref-docs ((j i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx< j 0) acc (ref-docs (fx- j 1) (cons (cons (rkey (fx* j 10)) (dbody j)) acc))))
+
+;; Store documents j..NDOC-1.
+(def- put-docs ((s da/DanSess) (j i64)) -> da/DanSess (!io !actors)
+  (if (fx= j (NDOC)) s
+    (let ((p (da/dist-alnr-doc-put s (rkey (fx* j 10)) (f32-vec-from-list (list (f64 j) 1.0 0.5 0.25)) (dbody j))))
+      (if (fx= (cdr p) 0) (put-docs (car p) (fx+ j 1)) (error "doc put failed")))))
+
+;; Dimension table (key, name, weight) on every 20th value: about 500 rows.
+(def- dims ((k i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx> k 5006) (reverse acc) (dims (fx+ k 20) (cons (vec (dbt/DbInt k) (dbt/DbText (cat "d" (str k))) (dbt/DbInt (fxmod k 7))) acc))))
+
+;; Value looked up by the equality workload (occurs on several rows).
+(def- probe-val () -> i64 (rval 123))
+
+;; Run W14 workload kind (10 broadcast join, 11 co-partitioned aggregate, 12 co-partitioned rows, 13 index equality,
+;; 14 index range) once.
+(def- w14-query ((s daq/DaqSess) (kind i64)) -> (pair daq/DaqSess Ans) (!actors !try)
+  (cond
+    ((fx= kind 10) (rows-ans (dj/dist-aql-broadcast-join s 0 (KMAX) (aq/AqlTrue) 1 (dims -5000 nil) 0 3 nil -1)))
+    ((fx= kind 11) (let* ((r (dj/dist-aql-copart-agg s 0 (KMAX) (aq/AqlTrue))) (x (cdr r))) (cons (car r) (if (null x) (ANone) (ARows (list (agg-row x)))))))
+    ((fx= kind 12) (rows-ans (dj/dist-aql-copart-join s 0 (KMAX) (aq/AqlLt 1 (dbt/DbInt -4000)) -1)))
+    ((fx= kind 13) (rows-ans (dj/dist-aql-sec-idx-eq s (probe-val) 0 (KMAX) -1)))
+    (t (rows-ans (dj/dist-aql-sec-idx-range s -50 50 0 (KMAX) -1)))))
+
+;; Answer of a row query.
+(def- rows-ans ((r (pair daq/DaqSess (? (list (vec dbt/DbVal)))))) -> (pair daq/DaqSess Ans) (cons (car r) (if (null (cdr r)) (ANone) (ARows (cdr r)))))
+
+;; (COUNT, SUM, bytes) as one integer row.
+(def- agg-row ((t3 (tuple i64 i64 i64))) -> (vec dbt/DbVal) (vec (dbt/DbInt (at t3 0)) (dbt/DbInt (at t3 1)) (dbt/DbInt (at t3 2))))
+
+;; Single-node reference answer of W14 workload kind.
+(def- w14-oracle ((rows (list (vec dbt/DbVal))) (kind i64)) -> Ans
+  (cond
+    ((fx= kind 10) (ARows (dj/dist-aql-oracle-join rows 0 (KMAX) (aq/AqlTrue) 1 (dims -5000 nil) 0 3 nil -1)))
+    ((fx= kind 11) (ARows (list (agg-row (dj/dist-aql-oracle-copart-agg rows (ref-docs (fx- (NDOC) 1) nil) 0 (KMAX) (aq/AqlTrue))))))
+    ((fx= kind 12) (ARows (dj/dist-aql-oracle-copart rows (ref-docs (fx- (NDOC) 1) nil) 0 (KMAX) (aq/AqlLt 1 (dbt/DbInt -4000)) -1)))
+    ((fx= kind 13) (ARows (dj/dist-aql-oracle-sec-idx rows (probe-val) (probe-val) 0 (KMAX) -1)))
+    (t (ARows (dj/dist-aql-oracle-sec-idx rows -50 50 0 (KMAX) -1)))))
+
+;; Measure the W14 workloads ks.
+(def- w14-workloads ((eps (list daq/DaqEp)) (rows (list (vec dbt/DbVal))) (runs i64) (ks (list i64)) (acc (list WMeas))) -> (list WMeas) (!actors !io !try !fs-ro)
+  (if (null ks) (reverse acc)
+    (let ((want (oracle rows (car ks))))
+      (w14-workloads eps rows runs (cdr ks) (cons (measure eps nil (car ks) want runs (make-wmeas nil nil 0 (checksum want))) acc)))))
+
+;; Change-stream measurement: events received, distinct keys, duplicates suppressed, latencies (ns) and elapsed ns.
+(struct CsMeas (n i64) (keys i64) (dups i64) (lat (list i64)) (ns i64))
+
+;; Stream writer: put keys (w + 4 i) x 524 (even, so never a loaded row) with value = monotonic ns at issue.
+(def- cs-writer ((seeds (list i64)) (w i64) (n i64)) -> i64 (!io !actors)
+  (cs-put (da/dist-alnr-session seeds nil (fx+ 2100 w)) w 0 n))
+
+;; Put loop behind cs-writer.
+(def- cs-put ((s da/DanSess) (w i64) (i i64) (n i64)) -> i64 (!io !actors)
+  (if (fx= i n) (let ((_ (da/dist-alnr-close s))) n)
+    (let ((p (da/dist-alnr-put s (fx* (fx+ w (fx* 4 i)) 524) (net/acr-monotonic-ns)))) (if (fx= (cdr p) 0) (cs-put (car p) w (fx+ i 1) n) (error "stream put failed")))))
+
+;; Poll until want events arrived (or tries ran out), recording each event's publish-to-receive latency.
+(def- cs-poll ((st ds/DistChangeStream) (want i64) (tries i64) (keys (map i64 bool)) (lat (list i64)) (n i64)) -> (tuple ds/DistChangeStream i64 (map i64 bool) (list i64)) (!actors !try !io)
+  (if (or (fx>= n want) (fx<= tries 0)) (vec st n keys lat)
+    (let* ((r (ds/dist-stream-poll st)) (now (net/acr-monotonic-ns)) (x (cs-fold (cdr r) now keys lat 0)))
+      (cs-poll (car r) want (fx- tries 1) (at x 0) (at x 1) (fx+ n (at x 2))))))
+
+;; Fold received events: key set, latencies, count.
+(def- cs-fold ((evs (list ds/DStreamEv)) (now i64) (keys (map i64 bool)) (lat (list i64)) (n i64)) -> (tuple (map i64 bool) (list i64) i64)
+  (if (null evs) (vec keys lat n)
+    (let ((e (car evs))) (cs-fold (cdr evs) now (put keys (ds/dstreamev-key e) t) (cons (fx- now (ds/dstreamev-val e)) lat) (fx+ n 1)))))
+
+;; Live change stream over the cluster: 4 writers x per puts while the coordinator polls continuously.
+(def- cs-bench ((eps (list daq/DaqEp)) (seeds (list i64)) (per i64)) -> CsMeas (!actors !io !try !fs-ro)
+  (let* ((st (ds/dist-stream-open eps nil)) (t0 (net/acr-monotonic-ns)) (_w (spawn-cs seeds 0 per))
+         (r (cs-poll st (fx* 4 per) 2000000 (map) nil 0)) (dt (fx- (net/acr-monotonic-ns) t0)) (_c (ds/dist-stream-close (at r 0))))
+    (make-csmeas (at r 1) (len (at r 2)) (ds/distchangestream-dups (at r 0)) (at r 3) dt)))
+
+;; Spawn stream writers w..3.
+(def- spawn-cs ((seeds (list i64)) (w i64) (per i64)) -> bool (!io !actors !try)
+  (if (fx= w 4) t
+    (let ((_ (spawn (lambda ((sd (list i64)) (x i64) (n i64)) -> i64 (match (res/from-try (xa-try (lambda () -> i64 (cs-writer sd x n)))) ((res/Ok k) k) ((res/Err _) 0)))
+               (list seeds w per))))
+      (spawn-cs seeds (fx+ w 1) per))))
+
+;; W14 workload kinds, in reporting order.
+(def- w14-kinds () -> (list i64) (list 10 11 12 13 14))
+
+;; W14 workload name of kind k.
+(def- w14-name ((k i64)) -> str
+  (nth (fx- k 10) (list "broadcast_join_500_row_dim" "copart_join_agg_count_sum" "copart_join_rows" "sec_idx_eq" "sec_idx_range_101_values")))
+
+;; One W14 configuration: shards, workloads and the change-stream measurement (4 shards only).
+(struct W14Cfg (shards i64) (ws (list WMeas)) (cs (? CsMeas)))
+
+;; Launch n shards, load rows and documents, measure the W14 workloads (and the stream at 4 shards), shut down.
+(def- w14-config ((exe str) (base str) (n i64) (rows (list (vec dbt/DbVal))) (runs i64)) -> W14Cfg (!io !fs !fs-ro !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/w" (str n)) n 0 1 1 nil (KMAX)))) (eps (daq/dist-aql-endpoints cl)) (seeds (da/dancluster-seeds cl))
+         (ld (load-all seeds)) (_l (if (fx= ld (NROW)) t (error "load incomplete"))) (_d (da/dist-alnr-close (put-docs (da/dist-alnr-session seeds nil 2050) 0)))
+         (ws (w14-workloads eps rows runs (w14-kinds) nil)) (cs (if (fx= n 4) (cs-bench eps seeds (if (fx= runs 1) 250 1000)) nil))
+         (down (da/dist-alnr-shutdown cl)))
+    (if (fx= down n) (make-w14cfg n ws cs) (error "unclean shutdown"))))
+
+;; JSON object of one W14 workload with its speedup over the 1-shard median.
+(def- jw14 ((k i64) (m WMeas) (b i64)) -> str
+  (let ((med (pct (wmeas-rates m) 50)))
+    (cat "\"" (w14-name k) "\": {\"median_qps\": " (fmt1 med) ", \"runs_qps\": " (jarr (wmeas-rates m) "") ", \"p50_latency_us\": "
+      (str (fx/ (pct (wmeas-lat m) 50) 1000)) ", \"p99_latency_us\": " (str (fx/ (pct (wmeas-lat m) 99) 1000)) ", \"speedup_vs_1_shard\": " (fmt2 med b)
+      ", \"parity_mismatches\": " (str (wmeas-bad m)) ", \"parity_verified\": " (if (fx= (wmeas-bad m) 0) "true" "false")
+      ", \"reference_checksum\": " (str (wmeas-check m)) "}")))
+
+;; Median QPS of the i-th W14 workload at 1 shard.
+(def- w14-base ((cs (list W14Cfg)) (i i64)) -> i64
+  (cond ((null cs) 0) ((fx= (w14cfg-shards (car cs)) 1) (pct (wmeas-rates (nth i (w14cfg-ws (car cs)))) 50)) (t (w14-base (cdr cs) i))))
+
+;; JSON workloads of one configuration.
+(def- jws14 ((ws (list WMeas)) (ks (list i64)) (cs (list W14Cfg)) (i i64) (acc str)) -> str
+  (if (null ws) acc (jws14 (cdr ws) (cdr ks) cs (fx+ i 1) (cat acc (if (equal acc "") "" ", ") (jw14 (car ks) (car ws) (w14-base cs i))))))
+
+;; JSON rows of every configuration.
+(def- jrows14 ((xs (list W14Cfg)) (cs (list W14Cfg)) (acc str)) -> str
+  (if (null xs) acc
+    (jrows14 (cdr xs) cs
+      (cat acc (if (equal acc "") "" ",\n") "      {\"shards\": " (str (w14cfg-shards (car xs))) ", \"transport\": \"tcp\", \"rows\": " (str (NROW))
+        ", \"docs\": " (str (NDOC)) ", " (jws14 (w14cfg-ws (car xs)) (w14-kinds) cs 0 "") "}"))))
+
+;; The 4-shard change-stream measurement.
+(def- stream-of ((cs (list W14Cfg))) -> (? CsMeas) (cond ((null cs) nil) ((not (null (w14cfg-cs (car cs)))) (w14cfg-cs (car cs))) (t (stream-of (cdr cs)))))
+
+;; True when every event arrived once and every key was seen.
+(def- cs-ok ((m CsMeas) (want i64)) -> bool (and (fx= (csmeas-n m) want) (fx= (csmeas-keys m) want) (fx= (csmeas-dups m) 0)))
+
+;; JSON object of the change-stream measurement.
+(def- jstream ((m CsMeas) (want i64)) -> str
+  (cat "{\"shards\": 4, \"writers\": 4, \"committed_puts\": " (str want) ", \"events_received\": " (str (csmeas-n m)) ", \"distinct_keys\": " (str (csmeas-keys m))
+    ", \"duplicates_suppressed\": " (str (csmeas-dups m)) ", \"p50_publish_to_receive_us\": " (str (fx/ (pct (csmeas-lat m) 50) 1000))
+    ", \"p99_publish_to_receive_us\": " (str (fx/ (pct (csmeas-lat m) 99) 1000)) ", \"events_per_s\": " (fmt1 (rate10 (csmeas-n m) (csmeas-ns m)))
+    ", \"exactly_once_verified\": " (if (cs-ok m want) "true" "false") "}"))
+
+;; The "wave_14_3" results section.
+(def- json14 ((cs (list W14Cfg)) (cpus str) (want i64)) -> str !fs-ro
+  (let ((m (stream-of cs)))
+    (cat "{\n    \"track\": \"W14-3\",\n    \"benchmark\": \"Opt-in distributed AQL joins, secondary-index scatter-gather (db.acr_dist_aql_join) and live change streams (db.acr_dist_stream) over live ALNR TCP shard processes\",\n"
+      "    \"method\": \"" (str (NROW)) " KV rows (id, val, ver) and " (str (NDOC)) " documents range-partitioned over N independent shard processes (async tier); "
+      (str (CLIENTS)) " concurrent query sessions x " (str (QUERIES)) " queries per run, median of 3 runs, latency percentiles over every query; "
+      "broadcast_join = KV JOIN a 500-row dimension table ON val (build side shipped to every shard, probe local, pk-order merge); "
+      "copart_join = KV JOIN documents ON id inside each shard (COUNT/SUM(val)/body bytes partials, or the rows with val < -4000); "
+      "sec_idx = val = v and -50 <= val <= 50 through each shard's lazily built sorted (val, pk) index; every query result compared "
+      "with the single-node reference (exact parity); change_stream = 4 writer sessions x puts (value = issue time) while one "
+      "coordinator polls CDC_SINCE on all 4 shards in parallel without pause, latency = receive time - issue time\",\n"
+      "    \"host_cpus\": " cpus ",\n    \"host_load_avg_1m_at_end\": " (load1) ",\n    \"results\": [\n" (jrows14 cs cs "") "\n    ],\n"
+      "    \"change_stream\": " (if (null m) "null" (jstream m want)) "\n  }")))
+
+;; Text of the results file ("" when absent).
+(def- old-results () -> str !fs-ro
+  (if (null (sys-lstat "bench/db/results_dist_aql_w13.json")) "" (read-file "bench/db/results_dist_aql_w13.json")))
+
+;; Position of the last '}' of s at or before i (-1 when none).
+(def- last-brace ((s str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte s i) 125) i) (t (last-brace s (fx- i 1)))))
+
+;; s without trailing ASCII whitespace.
+(def- rtrim ((s str)) -> str
+  (if (and (fx> (len s) 0) (let ((b (byte s (fx- (len s) 1)))) (or (fx= b 10) (fx= b 32)))) (rtrim (sub s 0 (fx- (len s) 1))) s))
+
+;; doc with the "wave_14_3" section of old (if any) re-appended, so a W13 run keeps the W14 results.
+(def- keep-w14 ((old str) (doc str)) -> str
+  (let ((i (string-find old ",\n  \"wave_14_3\": " 0)) (e (last-brace old (fx- (len old) 1))) (j (last-brace doc (fx- (len doc) 1))))
+    (if (or (fx< i 0) (fx< e i) (fx< j 1)) doc (cat (rtrim (sub doc 0 j)) (sub old i e) "}\n"))))
+
+;; old with its "wave_14_3" section replaced by (or extended with) section; the W13 document is kept byte for byte.
+(def- merge-w14 ((old str) (section str)) -> str
+  (let* ((i (string-find old ",\n  \"wave_14_3\": " 0)) (j (if (fx>= i 0) i (last-brace old (fx- (len old) 1)))))
+    (if (fx< j 1) (cat "{\n  \"wave_14_3\": " section "\n}\n") (cat (rtrim (sub old 0 j)) ",\n  \"wave_14_3\": " section "\n}\n"))))
+
+;; Printed line of a W14 configuration.
+(def- line14 ((c W14Cfg)) -> str
+  (cat (str (w14cfg-shards c)) " shard(s)  bjoin=" (fmt1 (pct (wmeas-rates (nth 0 (w14cfg-ws c))) 50)) "  copart_agg=" (fmt1 (pct (wmeas-rates (nth 1 (w14cfg-ws c))) 50))
+    "  copart_rows=" (fmt1 (pct (wmeas-rates (nth 2 (w14cfg-ws c))) 50)) "  sidx_eq=" (fmt1 (pct (wmeas-rates (nth 3 (w14cfg-ws c))) 50))
+    "  sidx_range=" (fmt1 (pct (wmeas-rates (nth 4 (w14cfg-ws c))) 50)) " q/s  parity=" (if (all-good (w14cfg-ws c)) "yes" "NO")
+    (let ((m (w14cfg-cs c))) (if (null m) "" (cat "  stream p50=" (str (fx/ (pct (csmeas-lat m) 50) 1000)) "us p99=" (str (fx/ (pct (csmeas-lat m) 99) 1000)) "us")))))
+
+;; Run the W14 shard counts in order.
+(def- w14-configs ((exe str) (base str) (ns (list i64)) (rows (list (vec dbt/DbVal))) (runs i64) (acc (list W14Cfg))) -> (list W14Cfg) (!io !fs !fs-ro !actors !try !exec)
+  (if (null ns) (reverse acc)
+    (let* ((c (w14-config exe base (car ns) rows runs)) (_ (print (line14 c)))) (w14-configs exe base (cdr ns) rows runs (cons c acc)))))
+
+;; True when every W14 configuration kept parity and the stream delivered exactly once.
+(def- w14-ok ((cs (list W14Cfg)) (want i64)) -> bool
+  (or (null cs) (and (all-good (w14cfg-ws (car cs))) (let ((m (w14cfg-cs (car cs)))) (or (null m) (cs-ok m want))) (w14-ok (cdr cs) want))))
+
+;; Own a scratch root, run the W14 benchmark, merge its section (unless quick), always clean up.
+(def- run-w14 ((quick bool)) -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "daql-w14-bench.XXXXXXXX") "")) ((out str) (at mk 1)) (base (sub out 0 (fx- (len out) 1)))
+         (rows (ref-rows (fx- (NROW) 1) nil)) (runs (if quick 1 3)) (want (fx* 4 (if quick 250 1000)))
+         (r (res/from-try (xa-try (lambda () -> (list W14Cfg) (w14-configs (sys-readlink "/proc/self/exe") base (list 1 2 4 8) rows runs nil)))))
+         (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) "")))) (_n (nap 200))
+         (left (da/dist-alnr-lingering base)) (_rm (sys-exec (list "rm" "-rf" "--" base) "")) (np (sys-exec (list "nproc") "")) ((cpus str) (at np 1)))
+    (match r
+      ((res/Err e) (error e))
+      ((res/Ok cs)
+       (let* ((_w (if quick t (write-file "bench/db/results_dist_aql_w13.json" (merge-w14 (old-results) (json14 cs (sub cpus 0 (fx- (len cpus) 1)) want)))))
+              (ok (and (fx= left 0) (null (sys-lstat base)) (w14-ok cs want))))
+         (if ok (let ((_ (print "[PASS] bench_dist_aql_w13 w14: every query matched the reference, every stream event arrived once"))) 0)
+           (error "parity, stream or cleanup failed")))))))

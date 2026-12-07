@@ -22,6 +22,11 @@
 ;;; 0 ok, 1 not found / aborted, 2 invalid, 3 conflict, 4 uncertain, 5 too large, 6 not owner, 7 migrating,
 ;;; 8 not primary. Opcodes 1 PING, 2 GET, 3 PUT, 4 DEL, 5 RANGE and 6 AGG keep their ALNR v1 bodies; 11 STATS
 ;;; returns u64 commits, attached followers, commit groups and largest group; cluster opcodes are listed below (dan-op-*).
+;;; Opt-in reads (never on the write path): AQL pushdown 65-67, 69 BJOIN and 70 CJOIN (db.acr_dist_aql_push), 71 SIDX
+;;; through a sorted (val, pk) index rebuilt lazily from the committed snapshot, and 72 CDC_SINCE, the log-tail poll
+;;; of db.acr_dist_stream (committed KV changes by seq, PUT / DEL decoded from the replication log, 2PC commits from
+;;; events recorded at commit). On the fdatasync tier a group of only 2PC secondary COMMITs may wait up to 1 ms to
+;;; share the next fdatasync; its replies are still held until that fdatasync.
 (module db.acr_dist_alnr_node
   (export
     dan-op-prepare dan-op-commit dan-op-abort dan-op-txstatus dan-op-commit-la dan-op-listprep dan-op-docput dan-op-vsearch
@@ -39,6 +44,7 @@
   (import db.store :as st)
   (import db.storage :as disk)
   (import db.aql :as aq)
+  (import db.btree :as bt)
   (import db.acr_dist_alnr_side :as sd)
   (import db.acr_alnr_srv :as rpc)
   (import db.acr_dist_aql_push :as pq)
@@ -728,10 +734,11 @@
                          (reply 0 (bytes-byte (cond ((done-p snap txid) 0) ((null (txn-intents snap txid)) 2) (t 1))))))
           ((fx= op 36) (let ((m (prep-list (all-rows snap 2) (map)))) (reply 0 (dan-enc-i61s (prep-flat m (map-keys m) nil)))))
           ((fx= op 56) (health snap gid primary))
-          ((and (fx>= op 65) (fx<= op 67)) (push-read snap hash op b))
+          ((pq/daq-push-op-p op) (push-read snap hash op b))
           (t (reply 2 ""))))
 
-  ;; AQL pushdown reads (65 SCAN_FILTER, 66 AGG, 67 TOPK) over the owned KV rows; refused while migrating.
+  ;; AQL pushdown reads (65 SCAN_FILTER, 66 AGG, 67 TOPK, 69 BJOIN, 70 CJOIN) over the owned rows; refused while
+  ;; migrating.
   (def- push-read ((snap st/DbSnap) (hash bool) (op i64) (b str)) -> str
     (let ((m (own-of snap)))
       (if (freeze-p m) (reply 7 "")
@@ -823,7 +830,11 @@
   ;; deadline, lazily built document indexes, the committed operation count, the last 4096 shipped mutations by seq
   ;; and the volatile bookkeeping.
   (struct NodeSt (db disk/DiskDb) (gid i64) (hash bool) (primary bool) (rf i64) (fols (list (pair i64 i64)))
-    (mode i64) (dirty i64) (cache (? DocCache)) (ops i64) (log (map i64 str)) (aux Aux))
+    (mode i64) (dirty i64) (cache (? DocCache)) (ops i64) (log (map i64 str)) (aux Aux) (ext NodeExt))
+
+  ;; Opt-in read-side state: change events of logged 2PC commits by seq (PUT / DEL events are decoded from the log on
+  ;; demand, so point writes pay nothing) and the secondary value index with the snapshot it was built from.
+  (struct NodeExt (cdc (map i64 str)) (sx (? st/DbSnap)) (sidx bt/OrdTree))
 
   ;; Committed snapshot of the node.
   (def- snap-of ((s NodeSt)) -> st/DbSnap (disk/diskdb-snap (nodest-db s)))
@@ -831,17 +842,22 @@
   ;; Copy of s with new storage handle, dirty deadline, cache and op count.
   (def- with-db ((s NodeSt) (db disk/DiskDb) (dirty i64) (cache (? DocCache)) (ops i64)) -> NodeSt
     (make-nodest db (nodest-gid s) (nodest-hash s) (nodest-primary s) (nodest-rf s) (nodest-fols s) (nodest-mode s) dirty cache ops
-      (nodest-log s) (nodest-aux s)))
+      (nodest-log s) (nodest-aux s) (nodest-ext s)))
 
   ;; Copy of s with a new role and follower set.
   (def- with-role ((s NodeSt) (primary bool) (fols (list (pair i64 i64)))) -> NodeSt
     (make-nodest (nodest-db s) (nodest-gid s) (nodest-hash s) primary (nodest-rf s) fols (nodest-mode s) (nodest-dirty s)
-      (nodest-cache s) (nodest-ops s) (nodest-log s) (nodest-aux s)))
+      (nodest-cache s) (nodest-ops s) (nodest-log s) (nodest-aux s) (nodest-ext s)))
 
   ;; Copy of s with a new mutation log and bookkeeping.
   (def- with-aux ((s NodeSt) (l (map i64 str)) (a Aux)) -> NodeSt
     (make-nodest (nodest-db s) (nodest-gid s) (nodest-hash s) (nodest-primary s) (nodest-rf s) (nodest-fols s) (nodest-mode s)
-      (nodest-dirty s) (nodest-cache s) (nodest-ops s) l a))
+      (nodest-dirty s) (nodest-cache s) (nodest-ops s) l a (nodest-ext s)))
+
+  ;; Copy of s with new read-side state.
+  (def- with-ext ((s NodeSt) (x NodeExt)) -> NodeSt
+    (make-nodest (nodest-db s) (nodest-gid s) (nodest-hash s) (nodest-primary s) (nodest-rf s) (nodest-fols s) (nodest-mode s)
+      (nodest-dirty s) (nodest-cache s) (nodest-ops s) (nodest-log s) (nodest-aux s) x))
 
   ;; Empty bookkeeping (no tracked interval, no rejoin snapshot).
   (def- aux0 () -> Aux (make-aux 1 0 (map) nil 0 (map) 0 0 (vec 0 0 0)))
@@ -865,7 +881,7 @@
   ;; Copy of s with a new replica group size.
   (def- with-rf ((s NodeSt) (rf i64)) -> NodeSt
     (make-nodest (nodest-db s) (nodest-gid s) (nodest-hash s) (nodest-primary s) rf (nodest-fols s) (nodest-mode s) (nodest-dirty s)
-      (nodest-cache s) (nodest-ops s) (nodest-log s) (nodest-aux s)))
+      (nodest-cache s) (nodest-ops s) (nodest-log s) (nodest-aux s) (nodest-ext s)))
 
   ;; Followers whose port is in ports; the sessions of the others are closed.
   (def- keep-fols ((fs (list (pair i64 i64))) (ports (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) !io
@@ -1038,7 +1054,29 @@
          (let* ((l (cond ((and (fx= op 61) (fx= (byte b 0) 0)) (map)) ((fx= op 61) (nodest-log s))
                          (t (put (del (nodest-log s) (fx- seq 4096)) seq (cat (bytes-byte op) b)))))
                 (a (if (and (fx= op 61) (fx= (byte b 0) 1)) (aux-snap (nodest-aux s) (fx- (len b) 5)) (nodest-aux s))))
-           (after-commit (with-aux s l (note a (nodest-hash s) op b ms now)) (cdr items) (fx+ seq 1) now))))))
+           (after-commit (cdc-note (with-aux s l (note a (nodest-hash s) op b ms now)) op b ms seq) (cdr items) (fx+ seq 1) now))))))
+
+  ;; Change events (u8 1 put / 2 delete, i61 key, i61 value after the change) of the KV mutations in ms.
+  (def- cdc-bytes ((ms (list Mut)) (acc (list str))) -> str
+    (if (null ms) (bytes-concat (reverse acc))
+      (cdc-bytes (cdr ms)
+        (match (car ms)
+          ((MPut tid r) (if (fx= tid 1) (cons (cat (bytes-byte 1) (dan-i61 (dbt/dbrow-pk r)) (dan-i61 (int-at r 1))) acc) acc))
+          ((MDel tid pk) (if (fx= tid 1) (cons (cat (bytes-byte 2) (dan-i61 pk) (dan-i61 0)) acc) acc))))))
+
+  ;; Record the change events of a committed 2PC member (COMMIT / COMMIT_LA) under its seq; an install wipe drops
+  ;; them with the log. Past 8192 entries only the last 4096 seqs (the log window) are kept.
+  (def- cdc-note ((s NodeSt) (op i64) (b str) (ms (list Mut)) (seq i64)) -> NodeSt
+    (let ((x (nodest-ext s)))
+      (cond ((and (fx= op 61) (fx= (byte b 0) 0)) (with-ext s (make-nodeext (map) (nodeext-sx x) (nodeext-sidx x))))
+            ((not (or (fx= op 33) (fx= op 37))) s)
+            (t (let* ((ev (cdc-bytes ms nil)) (m0 (if (fx= (len ev) 0) (nodeext-cdc x) (put (nodeext-cdc x) seq ev)))
+                      (m (if (fx> (len m0) 8192) (cdc-trim m0 (map-keys m0) (fx- seq 4096) (map)) m0)))
+                 (with-ext s (make-nodeext m (nodeext-sx x) (nodeext-sidx x))))))))
+
+  ;; Entries of m with seq above floor.
+  (def- cdc-trim ((m (map i64 str)) (ks (list i64)) (floor i64) (acc (map i64 str))) -> (map i64 str)
+    (cond ((null ks) acc) ((fx> (car ks) floor) (cdc-trim m (cdr ks) floor (put acc (car ks) (get m (car ks))))) (t (cdc-trim m (cdr ks) floor acc))))
 
   ;; REPL frames (seq, u8 opcode, body) of the staged members, numbered from seq.
   (def- repl-frames ((items (list GItem)) (seq i64) (acc (list str))) -> (list str)
@@ -1190,6 +1228,48 @@
       (reply 0 (cat (dan-i61 (if (null m) 0 (member-epoch m))) (dan-i61 (nodest-rf s)) (dan-enc-i61s (if (null m) nil (member-ports m)))
                  (dan-i61 (at x 0)) (dan-i61 (at x 1)) (dan-i61 (at x 2))))))
 
+  ;; SIDX (71): secondary-value lookup through the lazily built sorted (val, pk) index of the committed snapshot. The
+  ;; index is rebuilt only when the snapshot changed since it was built, so writes never maintain it; refused while
+  ;; migrating, status 2 when the body is malformed.
+  (def- sidx-read ((s NodeSt) (b str)) -> (pair NodeSt str) !try
+    (let* ((snap (snap-of s)) (m (own-of snap)) (x (nodest-ext s))
+           (s1 (if (eq (nodeext-sx x) snap) s (with-ext s (make-nodeext (nodeext-cdc x) snap (pq/daq-sidx-index snap)))))
+           (tr (nodeext-sidx (nodest-ext s1))) (hash (nodest-hash s)))
+      (if (freeze-p m) (cons s1 (reply 7 ""))
+        (cons s1 (match (res/from-try (xa-try (lambda () -> str (pq/daq-sidx-serve snap tr b (lambda ((pk i64)) -> bool (in-p (dan-route-key hash pk) (own-lo m) (own-hi m)))))))
+                   ((res/Ok r) r) ((res/Err _) (reply 2 "")))))))
+
+  ;; Change events of seqs from..upto onto parts (newest first), stopping early past 256 KiB at a seq boundary;
+  ;; returns (last seq covered . parts). PUT / DEL come from the logged bodies, 2PC commits from the recorded events.
+  (def- cdc-evs ((s NodeSt) (from i64) (upto i64) (nb i64) (parts (list str))) -> (pair i64 (list str))
+    (if (or (fx> from upto) (fx> nb 262144)) (cons (fx- from 1) parts)
+      (let* ((e (get (nodest-log s) from)) (op (byte e 0))
+             (ev (cond ((fx= op 3) (let ((r (cdr (db-ok (dbt/dec-dbrow (sub e 5 (len e)))))))
+                                     (cat (bytes-byte 1) (dan-i61 (dbt/dbrow-pk r)) (dan-i61 (int-at r 1)))))
+                       ((fx= op 4) (cat (bytes-byte 2) (sub e 5 13) (dan-i61 0)))
+                       ((or (fx= op 33) (fx= op 37)) (get-or (nodeext-cdc (nodest-ext s)) from ""))
+                       (t "")))
+             (p (cdc-seq-parts ev (dan-i61 from) 0 parts)))
+        (cdc-evs s (fx+ from 1) upto (fx+ nb (len ev)) p))))
+
+  ;; Prefix every 17-byte event of ev with the seq bytes onto parts.
+  (def- cdc-seq-parts ((ev str) (sq str) (i i64) (parts (list str))) -> (list str)
+    (if (fx>= i (len ev)) parts (cdc-seq-parts ev sq (fx+ i 17) (cons (cat sq (sub ev i (fx+ i 17))) parts))))
+
+  ;; CDC_SINCE (72): i61 cursor seq (exclusive), u32 most seqs -> i61 high-water seq, i61 last seq covered, u32 n,
+  ;; then n events (i61 seq, u8 1 put / 2 delete, i61 key, i61 value) in seq order. Only a primary answers (8), and a
+  ;; replicated primary only with an attached majority (4), so every event served survives failover; a cursor past
+  ;; the high water is 3 and one older than the retained log window is 1. Read-only: writers are never blocked.
+  (def- cdc-read ((s NodeSt) (b str)) -> str
+    (let* ((from (dan-rd-i61 b 0)) (n (rd-u32 b 8)) (hw (own-seq (own-of (snap-of s)))))
+      (cond ((or (not (fx= (len b) 12)) (fx< from 0) (fx< n 1) (fx> n 4096)) (reply 2 ""))
+            ((not (nodest-primary s)) (reply 8 ""))
+            ((and (fx> (nodest-rf s) 1) (not (quorum-p s))) (reply 4 ""))
+            ((fx> from hw) (reply 3 (dan-i61 hw)))
+            ((and (fx< from hw) (not (has (nodest-log s) (fx+ from 1)))) (reply 1 (dan-i61 hw)))
+            (t (let* ((r (cdc-evs s (fx+ from 1) (if (fx> (fx+ from n) hw) hw (fx+ from n)) 0 nil)))
+                 (reply 0 (cat (dan-i61 hw) (dan-i61 (car r)) (bytes-u32 (len (cdr r))) (bytes-concat (reverse (cdr r))))))))))
+
   ;; Txids of m keyed to their first-seen time (now for txids not seen before; resolved ones are forgotten).
   (def- seen-all ((old (map i64 i64)) (ks (list i64)) (now i64) (acc (map i64 i64))) -> (map i64 i64)
     (if (null ks) acc (seen-all old (cdr ks) now (put acc (car ks) (get-or old (car ks) now)))))
@@ -1263,6 +1343,8 @@
       ((fx= op 60) (guarded s (lambda () -> (pair NodeSt str) (do-aged s b))))
       ((fx= op 64) (guarded s (lambda () -> (pair NodeSt str) (do-snap-chunk s b))))
       ((fx= op 68) (cons s (members-reply s)))
+      ((fx= op 71) (sidx-read s b))
+      ((fx= op 72) (cons s (match (res/from-try (xa-try (lambda () -> str (cdc-read s b)))) ((res/Ok r) r) ((res/Err _) (reply 2 "")))))
       ((or (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44)) (do-search s op b))
       ((fx= op 11) (cons s (stats-reply s)))
       (t (cons s (match (res/from-try (xa-try (lambda () -> str (read-op (snap-of s) (nodest-gid s) (nodest-hash s) (nodest-primary s) op b))))
@@ -1346,7 +1428,7 @@
 
   ;; True for read requests answerable from any durable snapshot without touching node state.
   (def- pure-op-p ((op i64)) -> bool
-    (or (fx= op 1) (fx= op 2) (fx= op 5) (fx= op 6) (fx= op 11) (fx= op 35) (fx= op 36) (fx= op 56) (and (fx>= op 65) (fx<= op 67))))
+    (or (fx= op 1) (fx= op 2) (fx= op 5) (fx= op 6) (fx= op 11) (fx= op 35) (fx= op 36) (fx= op 56) (pq/daq-push-op-p op)))
 
   ;; True when every request is a pure read, or (with writes allowed) a mutation that the commit group stages.
   (def- light-p ((s NodeSt) (reqs (list (pair i64 str))) (writes bool)) -> bool
@@ -1378,8 +1460,11 @@
 
   ;; Pipelined group-commit state: the syncer actor, the seq whose fdatasync is in flight (-1: none) with the
   ;; snapshot it will make durable, the last durable seq and snapshot (nil: everything appended is durable), held
-  ;; inboxes newest first, and whether a failed fdatasync killed the node (every later request answers 4).
-  (struct Pipe (syncer (pid NMsg)) (inflight i64) (ssnap (? st/DbSnap)) (synced i64) (dsnap (? st/DbSnap)) (held (list Held)) (dead bool))
+  ;; inboxes newest first, whether a failed fdatasync killed the node (every later request answers 4), and the
+  ;; deadline (monotonic ns, 0: none) until which appended groups holding only 2PC secondary COMMITs may wait to share
+  ;; the next fdatasync instead of paying their own.
+  (struct Pipe (syncer (pid NMsg)) (inflight i64) (ssnap (? st/DbSnap)) (synced i64) (dsnap (? st/DbSnap)) (held (list Held)) (dead bool)
+    (due i64))
 
   ;; Current replication seq of the node (the seq of its last committed group).
   (def- seq-now ((s NodeSt)) -> i64 (own-seq (own-of (snap-of s))))
@@ -1403,14 +1488,33 @@
 
   ;; Copy of p with new in-flight, durable and held fields.
   (def- pipe-with ((p Pipe) (inflight i64) (ssnap (? st/DbSnap)) (synced i64) (dsnap (? st/DbSnap)) (held (list Held))) -> Pipe
-    (make-pipe (pipe-syncer p) inflight ssnap synced dsnap held (pipe-dead p)))
+    (make-pipe (pipe-syncer p) inflight ssnap synced dsnap held (pipe-dead p) (pipe-due p)))
 
-  ;; Ask the syncer to fdatasync the WAL up to the current seq when groups await it and none is in flight; groups
-  ;; appended meanwhile are covered by the next fdatasync, issued as soon as this one completes.
-  (def- kick ((s NodeSt) (p Pipe)) -> Pipe !actors
-    (if (or (pipe-dead p) (fx>= (pipe-inflight p) 0) (fx<= (seq-now s) (pipe-synced p))) p
+  ;; Copy of p with a new lazy fdatasync deadline.
+  (def- pipe-due-with ((p Pipe) (d i64)) -> Pipe
+    (make-pipe (pipe-syncer p) (pipe-inflight p) (pipe-ssnap p) (pipe-synced p) (pipe-dsnap p) (pipe-held p) (pipe-dead p) d))
+
+  ;; Ask the syncer to fdatasync the WAL up to the current seq when groups await it, none is in flight and no lazy
+  ;; deadline is pending; groups appended meanwhile are covered by the next fdatasync, issued as soon as this one
+  ;; completes. Replies stay held until their fdatasync either way.
+  (def- kick ((s NodeSt) (p Pipe)) -> Pipe (!actors !io)
+    (if (or (pipe-dead p) (fx>= (pipe-inflight p) 0) (fx<= (seq-now s) (pipe-synced p))
+            (and (fx> (pipe-due p) 0) (fx< (net/acr-monotonic-ns) (pipe-due p))))
+      p
       (let ((_ (send (pipe-syncer p) (NSync (self) (disk/diskdb-wal-fd (nodest-db s)) (seq-now s)))))
-        (pipe-with p (seq-now s) (snap-of s) (pipe-synced p) (pipe-dsnap p) (pipe-held p)))))
+        (pipe-due-with (pipe-with p (seq-now s) (snap-of s) (pipe-synced p) (pipe-dsnap p) (pipe-held p)) 0))))
+
+  ;; Lazy fdatasync deadline after appending a batch: a batch of only 2PC secondary COMMITs (op 33, whose outcome is
+  ;; already decided durably at the primary participant) waits up to 1 ms for another write's fdatasync when nothing
+  ;; else is pending; any other write needs its fdatasync at once.
+  (def- next-due ((p Pipe) (before i64) (rwi (list (pair i64 str)))) -> i64 !io
+    (cond ((not (commits-only-p rwi)) 0)
+          ((fx> (pipe-due p) 0) (pipe-due p))
+          ((fx> before (if (fx>= (pipe-inflight p) 0) (pipe-inflight p) (pipe-synced p))) 0)
+          (t (fx+ (net/acr-monotonic-ns) 1000000))))
+
+  ;; True when every request is a 2PC COMMIT.
+  (def- commits-only-p ((xs (list (pair i64 str)))) -> bool (or (null xs) (and (fx= (car (car xs)) 33) (commits-only-p (cdr xs)))))
 
   ;; Answer held inboxes (given oldest first) whose seq is durable; returns the still held ones, newest first.
   (def- release ((oldest (list Held)) (seq i64) (keep (list Held))) -> (list Held) !actors
@@ -1432,9 +1536,9 @@
 
   ;; Apply an fdatasync completion: release what it made durable, sync any newer groups, and checkpoint once idle.
   ;; A failed fdatasync leaves the WAL contents unknown: every held and later request answers 4 (fail-stop).
-  (def- on-synced ((s NodeSt) (p Pipe) (seq i64) (rc i64)) -> (pair NodeSt Pipe) (!fs !try !actors)
+  (def- on-synced ((s NodeSt) (p Pipe) (seq i64) (rc i64)) -> (pair NodeSt Pipe) (!fs !try !actors !io)
     (if (fx< rc 0)
-      (let ((_ (fail-held (reverse (pipe-held p))))) (cons s (make-pipe (pipe-syncer p) -1 nil (pipe-synced p) nil nil t)))
+      (let ((_ (fail-held (reverse (pipe-held p))))) (cons s (make-pipe (pipe-syncer p) -1 nil (pipe-synced p) nil nil t 0)))
       (let* ((done (fx>= seq (seq-now s))) (held (release (reverse (pipe-held p)) seq nil))
              (p1 (pipe-with p -1 nil seq (if done nil (pipe-ssnap p)) held))
              (s1 (if (and done (null held)) (maybe-ckpt s) s)))
@@ -1444,7 +1548,7 @@
   ;; A 60 s fdatasync stall is treated like a failed fdatasync: held requests answer 4 and the pipe goes dead.
   (def- await-all ((s NodeSt) (p Pipe)) -> (pair NodeSt Pipe) (!fs !try !actors !io)
     (if (or (pipe-dead p) (and (fx< (pipe-inflight p) 0) (fx<= (seq-now s) (pipe-synced p)))) (cons s p)
-      (let ((p1 (kick s p)))
+      (let ((p1 (kick s (pipe-due-with p 0))))
         (recv-match ((NSynced seq rc) (let ((r (on-synced s p1 seq rc))) (await-all (car r) (cdr r))))
                     ((:after 60000) (on-synced s p1 (pipe-synced p1) -1))))))
 
@@ -1484,7 +1588,7 @@
            (p1 (if (or (null (split-rw sp)) (not (null (pipe-dsnap p)))) p (pipe-with p (pipe-inflight p) (pipe-ssnap p) (pipe-synced p) (snap-of s) (pipe-held p))))
            (r2 (if (null (split-rw sp)) (cons s nil) (run-items s (split-rwi sp) (group0 s) nil nil))) (s2 (car r2))
            (p2 (if (null (split-rw sp)) p1
-                 (kick s2 (pipe-with p1 (pipe-inflight p1) (pipe-ssnap p1) (pipe-synced p1) (pipe-dsnap p1)
+                 (kick s2 (pipe-with (pipe-due-with p1 (next-due p (seq-now s) (split-rwi sp))) (pipe-inflight p1) (pipe-ssnap p1) (pipe-synced p1) (pipe-dsnap p1)
                             (release (reverse (hold (split-rw sp) (cdr r2) (seq-now s2) (pipe-held p1))) (pipe-synced p1) nil)))))
            (c (pipe-ckpt s2 p2)))
       (if (null (split-bar sp)) c
@@ -1526,8 +1630,8 @@
 
   ;; Serialize every request against the storage owner (conns counts live TCP sessions); idle ticks run the
   ;; buffered-tier flush. On the async fast path each batch is answered as soon as it ran (no gather, no window).
-  (def- owner-loop ((s NodeSt) (conns i64) (p Pipe)) -> i64 (!fs !try !actors !io)
-    (let* ((x (flush-due s)) (m (recv-timeout 50)))
+  (def- owner-loop ((s NodeSt) (conns i64) (p0 Pipe)) -> i64 (!fs !try !actors !io)
+    (let* ((x (flush-due s)) (p (if (and (fx> (pipe-due p0) 0) (pipelined-p x)) (kick x p0) p0)) (m (recv-timeout (if (fx> (pipe-due p) 0) 1 50))))
       (if (null m) (owner-loop x conns p)
         (match (cdr m)
           ((NBatch who tag reqs)
@@ -1588,7 +1692,7 @@
               (fs (if (nodecfg-primary c) (attach-all seq (map) (members-only snap (nodecfg-fols c) nil) nil) nil))
               (_ (send who (NAnsN tag (list "")))))
          (owner-loop (make-nodest d (nodecfg-gid c) (nodecfg-hash c) (nodecfg-primary c) (if (null mb) (nodecfg-rf c) (member-rf mb)) fs
-                       (nodecfg-mode c) 0 nil 0 (map) (aux0)) 0 (make-pipe (spawn (lambda () -> i64 (syncer)) nil) -1 nil seq nil nil nil))))))
+                       (nodecfg-mode c) 0 nil 0 (map) (aux0) (make-nodeext (map) nil (bt/ord-empty))) 0 (make-pipe (spawn (lambda () -> i64 (syncer)) nil) -1 nil seq nil nil nil 0))))))
 
   ;; Split complete ALNR frames off buf from off: ((op, id, body) frames . unconsumed rest), or nil on a bad header.
   (def- split-frames ((buf str) (off i64) (acc (list (tuple i64 i64 str)))) -> (? (pair (list (tuple i64 i64 str)) str))
