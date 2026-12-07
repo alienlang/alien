@@ -28,7 +28,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **7 languages** 
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers on this page are a point-in-time snapshot and may continue to improve as optimizations land.
 
-All 12 charts and all tables in Sections 2–7 (plus stack charts for AlienDB, AlienWeb, AlienDW, and Alien-ML A100 GPU) are generated automatically from [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/dw/results.json`](../bench/dw/results.json), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) (pure Alien, zero Python; 16 managed outputs: 12 SVG charts plus 4 Markdown files).
+All combined and responsive Light/Dark charts plus all auto-generated tables in Sections 2–7 (including stack charts for AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100 GPU) are generated automatically from all 13 benchmark JSONs ([`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/web/techempower/results.json`](../bench/web/techempower/results.json), [`bench/web/mvc/results.json`](../bench/web/mvc/results.json), [`bench/dw/results.json`](../bench/dw/results.json), [`bench/alien_os/results.json`](../bench/alien_os/results.json), [`bench/alien_os/kvm_md_results.json`](../bench/alien_os/kvm_md_results.json), [`bench/alien_os/density_results.json`](../bench/alien_os/density_results.json), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json)) by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) (pure Alien, zero Python; 130 managed outputs: 12 combined SVGs, 114 responsive Light/Dark per-panel SVGs, plus 4 Markdown files).
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Node.js`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Node.js uses a persistent 32-way HAMT, `node:worker_threads`, and `new Function`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), scoped [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena), and static zero-libc ELF64 emission.
@@ -61,20 +61,20 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `parse-audit` (`2,191,965` nodes) | **116.08 ms** | 197.69 ms | 150.37 ms | 139.78 ms | 294.02 ms | 283.92 ms | 751.29 ms | 2,283.07 ms | 343.1 / 1,089.9 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **9.22 ms** | 10.12 ms | 12.91 ms | 23.01 ms | 18.79 ms | 86.07 ms | 165.70 ms | 373.98 ms | 21.8 / 74.0 ms |
-| `parallel-batch` (`72` files, `6,126,716` nodes, 4c) | **24.52 ms** | 28.57 ms | 71.17 ms | 81.46 ms | 155.15 ms | 241.42 ms | 413.13 ms | 1,162.39 ms | 207.5 / 502.0 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **20.95 ms** *(1-shot 29.33)* | 723.02 ms | 6,555.17 ms | 3,097.91 ms | 50.16 ms | 273.13 ms | 138.23 ms | 685.0 / 3,030.0 ms |
+| `parse-audit` (`2,282,925` nodes) | **132.99 ms** | 208.61 ms | 158.32 ms | 148.99 ms | 325.82 ms | 292.27 ms | 867.89 ms | 2,491.61 ms | 365.5 / 1,152.1 ms |
+| `eval-symbolic` (`50k` TCO + HAMT) | **9.31 ms** | 10.15 ms | 12.63 ms | 21.73 ms | 18.62 ms | 92.55 ms | 164.47 ms | 382.53 ms | 21.8 / 72.8 ms |
+| `parallel-batch` (`72` files, `6,126,716` nodes, 4c) | **26.36 ms** | 32.83 ms | 74.64 ms | 82.85 ms | 168.33 ms | 246.93 ms | 413.52 ms | 1,242.00 ms | 215.9 / 524.2 ms |
+| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **21.67 ms** *(1-shot 34.76)* | 652.43 ms | 6,534.54 ms | 3,153.58 ms | 49.34 ms | 284.40 ms | 132.36 ms | 646.8 / 3,069.7 ms |
 
 Verified bit-for-bit identical stdout across all 10 execution arms (7 languages):
-- `parse-audit`: `AUDIT defuns=15557 forms=15660 nodes=2191965 issues=20532`
+- `parse-audit`: `AUDIT defuns=16257 forms=16360 nodes=2282925 issues=21564`
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
 - `parallel-batch`: `PAR files=72 defuns=47828 forms=48888 nodes=6126716`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
 <!-- BENCH:STEADY_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `2.19M`-node corpus, Alien `-O2` beats `rustc -O` by **2.53x** on `parse-audit` (`116.1` vs `294.0 ms`) and **6.33x** on `parallel-batch` (`24.5` vs `155.2 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.50x** on `eval-symbolic` (`9.2` vs `23.0 ms`), beats Node.js by **2.4x–9.8x**, Erlang/BEAM by **6.5x–18.0x**, and Python by **19.7x–47.4x**, and beats `gcc -O2` (`150.4` / `71.2 ms`), while compiling **7.5x–38.4x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **7.8x–13.3x** faster than Erlang `erlc`.
+In runtime comparison on the `2.28M`-node corpus, Alien `-O2` beats `rustc -O` by **2.45x** on `parse-audit` (`133.0` vs `325.8 ms`) and **6.39x** on `parallel-batch` (`26.4` vs `168.3 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.33x** on `eval-symbolic` (`9.3` vs `21.7 ms`), beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x**, and beats `gcc -O2` (`158.3` / `74.6 ms`), while compiling **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` methodology note: `live-codegen` is not a like-for-like compiler comparison. Alien runs an in-process W^X JIT (host binary compile time excluded from steady-state; `1-shot` is the single `--jit-aln` invocation), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Node.js uses `new Function`, Python uses `exec`, and C, Rust, and Go fork `cc`/`rustc`/`go build -buildmode=plugin` + `dlopen` to compile the 20 generated functions. The ratio measures dynamic-codegen latency rather than general compiler throughput. Node.js and Python have no separate ahead-of-time compile step (`n/a`).*
@@ -159,23 +159,23 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`), runs the MiniGPT training step **1.80x faster** (`4.40` vs `7.92 ms`), runs fused RMSNorm+GELU **3.50x faster** (`0.024` vs `0.083 ms`), and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`), runs the MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`), runs fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`), and runs `256x256` single GEMM **2.56x faster** (`982` vs `384 GF/s`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <!-- BENCH:ML_BENCH_TABLE:START -->
-#### Alien-ML vs. PyTorch (`2.5.1+cpu`) (CPU Training, Fusion & Graph Compilation)
+#### Alien-ML vs. PyTorch (`2.15.0+cpu`) (CPU Training, Fusion & Graph Compilation)
 
-| Workload | **Alien-ML** | PyTorch (`2.5.1+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
+| Workload | **Alien-ML** | PyTorch (`2.15.0+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
 |---|---:|---:|---:|---:|---:|
-| `gemm_f32_256` (single) | **0.069 ms (488 GF/s)** | 0.094 ms (358 GF/s) | **1.36x faster single** | 6.00 MiB | 213.8 MiB |
-| `gemm_f32_256` (batch-8) | **0.477 ms (563 GF/s)** | 0.558 ms (481 GF/s) | **1.17x faster batch-8** | 6.00 MiB | 213.8 MiB |
-| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.093 ms** | 0.248 ms | **2.67x faster eager** | 0.44 MiB | 310.7 MiB |
-| `fused_rmsnorm_gelu_block` (fused) | **0.024 ms** (29 -> 1 launches) | 0.083 ms | **3.50x faster fused** | 0.44 MiB | 310.7 MiB |
-| `fused_rmsnorm_gelu_block` (graph compile) | **0.124 ms** | 5,329 ms | **42,900x faster** | 0.44 MiB | 310.7 MiB |
-| `cold_compile_plan` (1st) | **0.119 ms** | 84.4 ms | **708x faster** | 0 B | 312.0 MiB |
-| `cold_compile_plan` (median) | **0.044 ms** | 80.3 ms | **1,835x faster** | 0 B | 312.0 MiB |
-| `gpt2_kv_decode` (16 tok) | **0.312 ms/tok (3,203 tok/s)** | 0.468 ms/tok (2,139 tok/s) | **1.50x faster** (1.36x vs recompute) | 0.54 MiB | 310.7 MiB |
-| `minigpt_step_small` (64 tok/step) | **4.40 ms (14,551 tok/s)** | 7.92 ms (8,076 tok/s) | **1.80x faster** | 2.82 MiB | 269.1 MiB |
+| `gemm_f32_256` (single) | **0.034 ms (982 GF/s)** | 0.087 ms (384 GF/s) | **2.56x faster single** | 6.00 MiB | 232.1 MiB |
+| `gemm_f32_256` (batch-8) | **0.204 ms (1319 GF/s)** | 0.504 ms (532 GF/s) | **2.48x faster batch-8** | 6.00 MiB | 232.1 MiB |
+| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.077 ms** | 0.121 ms | **1.57x faster eager** | 0.44 MiB | 411.2 MiB |
+| `fused_rmsnorm_gelu_block` (fused) | **0.016 ms** (29 -> 1 launches) | 0.032 ms | **1.98x faster fused** | 0.44 MiB | 411.2 MiB |
+| `fused_rmsnorm_gelu_block` (graph compile) | **0.087 ms** | 2,938 ms | **33,579x faster** | 0.44 MiB | 411.2 MiB |
+| `cold_compile_plan` (1st) | **0.098 ms** | 867.7 ms | **8,847x faster** | 0 B | 419.3 MiB |
+| `cold_compile_plan` (median) | **0.027 ms** | 57.0 ms | **2,128x faster** | 0 B | 419.3 MiB |
+| `gpt2_kv_decode` (16 tok) | **0.106 ms/tok (9,466 tok/s)** | 0.266 ms/tok (3,757 tok/s) | **2.52x faster** (1.57x vs recompute) | 0.51 MiB | 411.2 MiB |
+| `minigpt_step_small` (64 tok/step) | **1.84 ms (34,865 tok/s)** | 4.85 ms (13,209 tok/s) | **2.64x faster** | 2.63 MiB | 310.7 MiB |
 
 *Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
 
@@ -183,15 +183,15 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 
 | Inference Mode / Feature | Metric | Storage / Speedup | Notes |
 |---|---|---:|---|
-| FP32 | 0.33 ms TTFT / 0.09 ms TPOT (10,742 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
-| Q8_0 | 0.28 ms TTFT / 0.09 ms TPOT (10,780 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
-| Q8_VNNI | 0.27 ms TTFT / 0.08 ms TPOT (**12,960 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
-| **Q4_G32** | 0.31 ms TTFT / 0.09 ms TPOT (11,011 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
-| **Radix Prefix Cache** (32-tok prefix) | 1.59 ms cold -> **0.12 ms** warm TTFT | **14x faster** | 93% lower warm TTFT |
-| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 3.59 ms indep -> **2.34 ms** fork | **1.53x faster** | Copy-on-write KV sharing |
-| Speculative Decode (Q4 draft `k=4` -> FP32) | 2.80 ms vs **2.04 ms** FP32 ref (12 tok) | 0.73x | Exact speculative-decode parity verified |
+| FP32 | 0.15 ms TTFT / 0.04 ms TPOT (27,750 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
+| Q8_0 | 0.14 ms TTFT / 0.03 ms TPOT (35,391 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
+| Q8_VNNI | 0.12 ms TTFT / 0.02 ms TPOT (**42,547 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
+| **Q4_G32** | 0.15 ms TTFT / 0.03 ms TPOT (33,332 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
+| **Radix Prefix Cache** (32-tok prefix) | 0.64 ms cold -> **0.08 ms** warm TTFT | **7.58x faster** | 87% lower warm TTFT |
+| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.98 ms indep -> **1.18 ms** fork | **1.68x faster** | Copy-on-write KV sharing |
+| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.29 ms vs **0.82 ms** FP32 ref (12 tok) | 0.64x | Exact speculative-decode parity verified |
 
-*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `3fc64913`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `a7fe4640b`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
 <p align="center">
@@ -200,7 +200,7 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 </p>
 
 <!-- BENCH:ML_INFER_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **7.58x** with radix prefix caching (`0.08` vs `0.64 ms`), and speeds up CoW fork rollouts by **1.68x** (`1.18` vs `1.98 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
 ### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
@@ -227,7 +227,7 @@ Measured on `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent proce
 | **Llama-3 8B `W4A16`** | **24.66** vs 99.94 (**4.05x**) | **93.22** vs 389.82 (**4.18x**) | **4.88** vs 6.02 (**1.24x**) | **7.05** vs 10.16 (**1.44x**) | **10.60** vs 27.63 (**2.61x**) |
 | **Llama-3 8B `FP32`** | 111.61 vs 110.92 (0.99x tie) | 420.89 vs 417.41 (0.99x tie) | **19.92** vs 20.67 (**1.04x**) | **32.67** vs 35.29 (**1.08x**) | **37.07** vs 45.75 (**1.23x**) |
 
-*All 7 ties (`1B BF16 S=128`, `1B FP32 S=128`, `3B FP32 S=128/S=512`, `8B BF16 B=8`, `8B FP32 S=128/S=512`) fall within the 3% / overlapping-interval tie band. Single-GPU A100 training optimization and BF16 parity remain in progress ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)): PyTorch `torch.compile(mode="max-autotune-no-cudagraphs")` currently leads 4/8 cells (`gpt-f32` `0.94x`, `gpt-bf16` `0.87x`, `350m-b4` `0.89x`, `350m-b8` `0.85x`), and no single-GPU A100 training wins are claimed here.*
+*All 7 inference ties (`1B BF16 S=128`, `1B FP32 S=128`, `3B FP32 S=128/S=512`, `8B BF16 B=8`, `8B FP32 S=128/S=512`) fall within the 3% / overlapping-interval tie band. On single-GPU NVIDIA A100-SXM4 LLM pre-training ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)), `gpt-f32` (1/8) is a parity-verified win (`128.56 ms`, `1.007x` vs PyTorch 2.17, `1.057x` vs JAX 0.12.1), while all 7 BF16 cells (`gpt-bf16`, `350m-b4`, `350m-b8`, `1b-v32k`, `1b-v128k`, `8b-block`, `8b-4layer`) currently record `parity_failed` on strict 5-step gradient parity (timing-only ratios of `1.080x-1.281x` vs PyTorch / `1.070x-1.184x` vs JAX; BF16 parity remains in progress and no BF16 training wins are claimed here).*
 
 ### 5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard
 
@@ -413,14 +413,14 @@ Total source size and compiled binary/bytecode footprint across all 7 languages.
 <!-- BENCH:CODE_TABLE:START -->
 | Arm | Compile (med) | Compile (min) | Binary / Bytecode | Deps / Runtime | Source LOC | Source Bytes | Est. LLM Tokens |
 |---|---:|---:|---:|---|---:|---:|---:|
-| **Alien (`-O1`)** | **61.37 ms** | 61.36 ms | **354.7 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
-| **Alien (`-O2`)** | **104.38 ms** | 102.37 ms | **380.7 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
-| Go (`go1.27.3`) | 76.18 ms | 70.34 ms | 5.65 MB | dynamic (1 libs) | 3,182 | 76.1 KB | ~19,025 |
-| Erlang (`erlc`, BEAM OTP 26) | 815.32 ms | 779.60 ms | 38.0 KB | BEAM OTP 26 | 1,642 | 65.3 KB | ~16,336 |
-| C11 (`gcc -O0`) | 157.27 ms | 157.26 ms | 71.9 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
-| C11 (`gcc -O2`) | 780.03 ms | 773.85 ms | 65.7 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
-| Rust (`rustc -O0`) | 503.20 ms | 494.15 ms | 11.22 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
-| Rust (`rustc -O`) | 2,359.17 ms | 2,316.06 ms | 10.78 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
+| **Alien (`-O1`)** | **35.55 ms** | 34.71 ms | **354.7 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
+| **Alien (`-O2`)** | **70.76 ms** | 66.27 ms | **384.5 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
+| Go (`go1.27.3`) | 69.23 ms | 61.09 ms | 5.65 MB | dynamic (1 libs) | 3,182 | 76.1 KB | ~19,025 |
+| Erlang (`erlc`, BEAM OTP 26) | 844.27 ms | 837.86 ms | 38.0 KB | BEAM OTP 26 | 1,642 | 65.3 KB | ~16,336 |
+| C11 (`gcc -O0`) | 158.21 ms | 157.29 ms | 71.9 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
+| C11 (`gcc -O2`) | 816.09 ms | 788.32 ms | 65.7 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
+| Rust (`rustc -O0`) | 528.48 ms | 523.10 ms | 11.22 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
+| Rust (`rustc -O`) | 2,392.62 ms | 2,384.57 ms | 10.78 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
 | Node.js (v24.19.0) | n/a | n/a | n/a | Node.js v24.19.0 | 1,899 | 72.7 KB | ~18,167 |
 | Python (CPython 3.12.16) | n/a | n/a | n/a | CPython 3.12.16 | 1,641 | 52.8 KB | ~13,197 |
 <!-- BENCH:CODE_TABLE:END -->
@@ -445,7 +445,7 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 
 ## 9. Reproducing & Auto-Updating
 
-Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 12 SVG charts and delimited Markdown tables whenever full results are written (unless `UPDATE_BENCH_DOCS=0`). For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
+Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 130 managed outputs (12 combined SVGs, 114 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`). For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
 ```bash
 make all                                                               # Build self-hosted compiler + all 15 native tools
@@ -453,7 +453,7 @@ make bench                                                             # Workloa
 ./bench/acr/conc_bench/run_conc_bench.sh                               # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
 ./bench/ml/run_bench.aln --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (writes bench/ml/results.json; updates docs if path resolves to <repo>/bench/ml/results.json)
 make verify                                                            # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
-make update-bench-docs                                                 # Regenerate all 16 managed outputs (12 docs/assets/bench-*.svg charts + 4 Markdown docs)
+make update-bench-docs                                                 # Regenerate all 130 managed outputs (12 combined SVGs + 114 responsive Light/Dark SVGs + 4 Markdown docs)
 ```
 
 Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):
