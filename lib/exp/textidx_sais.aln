@@ -33,7 +33,7 @@
   (def textidx-default-limits () -> TextIdxLimits (make-textidxlimits 4194304 16777216))
 
   ;; Inspect a runtime value only after its representation has been checked.
-  (def- (view a b) ((raw a)) -> b (at (vec 0 raw) 1))
+  (def- (view a b) ((raw a)) -> b (let ((k 1)) (at (vec 0 raw) k)))
 
   ;; Check the tag, exact arity, integer representation and bounds before allocation.
   (def (textidx-budget? a) ((limits a) (bytes int) (cells int)) -> bool
