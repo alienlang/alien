@@ -1,0 +1,299 @@
+;;; Reference ellipsoids, geocentric coordinates and local east/north/up frames.
+;;; Angles at the public coordinate boundary are degrees; Cartesian values are meters.
+;;; The geocentric inverse follows GeographicLib's Vermeille/Karney branch selection.
+(module exp.geo_ellipsoid
+  (import result :as r)
+  (import exp.ml.math_pure :as m)
+  (export Ellipsoid GeoLimits geo-ellipsoid geo-ellipsoid-valid? ellipsoid-a ellipsoid-f
+    geo-wgs84 geo-grs80 geo-wgs72 geo-sphere geo-limits geo-default-limits geo-limits-valid? geolimits-max-points
+    GeoCartesian geocartesian-x geocartesian-y geocartesian-z GeoPosition geoposition-lat geoposition-lon geoposition-h
+    geo-geodetic-to-ecef geo-ecef-to-geodetic geo-ecef-to-enu geo-enu-to-ecef
+    geo-surface-area geo-meridian-arc geo-authalic-latitude
+    geo-finite? geo-latlon? geo-sincosd geo-degrees geo-radians geo-wrap geo-atan geo-atan2 geo-hypot geo-abs geo-esatanhe geo-authalic-q geo-area0)
+
+  ;; Source parameters only: derived constants are never trusted from a caller.
+  (struct Ellipsoid (a f64) (f f64))
+  ;; Bounds the number of points that a batch operation may examine or generate.
+  (struct GeoLimits (max-points int))
+  ;; Three metric components; ENU results use x=east, y=north, z=up.
+  (struct GeoCartesian (x f64) (y f64) (z f64))
+  ;; A geodetic latitude, longitude and signed ellipsoid height.
+  (struct GeoPosition (lat f64) (lon f64) (h f64))
+
+  ;; IEEE finiteness without relying on the ordering of NaNs.
+  (def geo-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Inclusive IEEE comparison; NaNs never satisfy spatial bounds.
+  (def- le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; Bounds geographic angular inputs without an unbounded reduction.
+  (def geo-latlon? ((lat f64) (lon f64)) -> bool
+    (and (le -90.0 lat) (le lat 90.0) (le -180.0 lon) (le lon 180.0)))
+  ;; Degrees to radians.
+  (def geo-radians ((d f64)) -> f64 (f64* d 0.017453292519943295))
+  ;; Radians to degrees.
+  (def geo-degrees ((a f64)) -> f64 (f64* a 57.29577951308232))
+  ;; Longitude normalization for sums or differences of two legal angles.
+  (def geo-wrap ((d f64)) -> f64
+    (cond ((f64> d 180.0) (f64- d 360.0)) ((f64< d -180.0) (f64+ d 360.0)) (t d)))
+  ;; Trig at coordinates uses exact cardinal zeros rather than sin(pi) or cos(pi/2).
+  (def geo-sincosd ((d f64)) -> (values f64 f64)
+    (cond
+      ((not (and (le -360.0 d) (le d 360.0))) (values (f64/ 0.0 0.0) (f64/ 0.0 0.0)))
+      (t (let* ((d0 (geo-wrap d)) (a (if (f64< d0 0.0) (f64- 0.0 d0) d0))
+                (q (cond ((f64< a 45.0) 0) ((f64< a 135.0) 1) (t 2)))
+                (r (geo-radians (f64- a (f64* 90.0 (f64 q)))))
+                (s (m/sin r)) (c (m/cos r))
+                (ss (case q ((0) s) ((1) c) (else (f64- 0.0 s))))
+                (cc (case q ((0) c) ((1) (f64- 0.0 s)) (else (f64- 0.0 c)))))
+           (values (if (f64< d0 0.0) (f64- 0.0 ss) ss) cc)))))
+  ;; Absolute magnitude, preserving non-finite inputs for validation.
+  (def geo-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Detect negative zero as well as negative finite values.
+  (def- neg-sign? ((x f64)) -> bool
+    (or (f64< x 0.0) (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0))))
+  ;; Applies an IEEE sign without losing negative zero.
+  (def- copysign ((x f64) (s f64)) -> f64
+    (let ((a (if (f64= x 0.0) 0.0 (geo-abs x))))
+      (if (neg-sign? s) (f64* -1.0 a) a)))
+
+  ;; atan polynomial part shared by every reduction branch.
+  (def- atan-poly ((x f64)) -> f64
+    (let* ((z (f64* x x)) (w (f64* z z))
+           (s1 (f64* z (f64+ 3.33333333333329318027e-01
+                             (f64* w (f64+ 1.42857142725034663711e-01
+                                           (f64* w (f64+ 9.09088713343650656196e-02
+                                                         (f64* w (f64+ 6.66107313738753120669e-02
+                                                                       (f64* w (f64+ 4.97687799461593236017e-02
+                                                                                     (f64* w 1.62858201153657823623e-02))))))))))))
+           (s2 (f64* w (f64+ -1.99999999998764832476e-01
+                             (f64* w (f64+ -1.11111104054623557880e-01
+                                           (f64* w (f64+ -7.69187620504482999495e-02
+                                                         (f64* w (f64+ -5.83357013379057348645e-02
+                                                                       (f64* w -3.65315727442169155270e-02)))))))))))
+      (f64* x (f64+ s1 s2))))
+
+  ;; atan of a nonnegative argument (fdlibm reduction table).
+  (def- atan-pos ((x f64)) -> f64
+    (cond
+      ((f64< x 0.4375) (f64- x (atan-poly x)))
+      ((f64< x 0.6875) (let ((t (f64/ (f64- (f64* 2.0 x) 1.0) (f64+ 2.0 x))))
+                         (f64- 4.63647609000806093515e-01 (f64- (f64- (atan-poly t) 2.26987774529616870924e-17) t))))
+      ((f64< x 1.1875) (let ((t (f64/ (f64- x 1.0) (f64+ x 1.0))))
+                         (f64- 7.85398163397448278999e-01 (f64- (f64- (atan-poly t) 3.06161699786838301793e-17) t))))
+      ((f64< x 2.4375) (let ((t (f64/ (f64- x 1.5) (f64+ 1.0 (f64* 1.5 x)))))
+                         (f64- 9.82793723247329054082e-01 (f64- (f64- (atan-poly t) 1.39033110312309984516e-17) t))))
+      ((f64< x 7.378697629483821e+19) (let ((t (f64/ -1.0 x)))
+                                       (f64- 1.57079632679489655800e+00 (f64- (f64- (atan-poly t) 6.12323399573676603587e-17) t))))
+      (t 1.5707963267948966)))
+
+  ;; Arctangent in radians (NaN stays NaN).
+  (def geo-atan ((x f64)) -> f64
+    (cond ((not (f64= x x)) x) ((neg-sign? x) (f64- 0.0 (atan-pos (f64- 0.0 x)))) (t (atan-pos x))))
+
+  ;; Four-quadrant arctangent of y/x in radians, following C99 atan2 for zeros, infinities and NaN.
+  (def geo-atan2 ((y f64) (x f64)) -> f64
+    (cond
+      ((or (not (f64= x x)) (not (f64= y y))) (f64/ 0.0 0.0))
+      ((f64= y 0.0) (if (neg-sign? x) (copysign 3.141592653589793 y) y))
+      ((f64= x 0.0) (copysign 1.5707963267948966 y))
+      ((and (not (geo-finite? x)) (not (geo-finite? y)))
+       (copysign (if (f64> x 0.0) 0.7853981633974483 2.356194490192345) y))
+      ((not (geo-finite? x)) (if (f64> x 0.0) (copysign 0.0 y) (copysign 3.141592653589793 y)))
+      ((not (geo-finite? y)) (copysign 1.5707963267948966 y))
+      (t (let* ((ax (geo-abs x)) (ay (geo-abs y)) (z (atan-pos (f64/ ay ax))))
+           (if (f64> x 0.0)
+             (copysign z y)
+             (copysign (f64- 3.141592653589793 (f64- z 1.2246467991473532e-16)) y))))))
+
+  ;; Euclidean norm that does not square values at their original scale.
+  (def geo-hypot ((x f64) (y f64)) -> f64
+    (let* ((u (geo-abs x)) (v (geo-abs y)) (hi (if (f64> u v) u v)) (lo (if (f64> u v) v u)))
+      (if (f64= hi 0.0) 0.0 (let ((q (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* q q))))))))
+
+  ;; Views a boxed value after checking its runtime tag or scalar kind.
+  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  ;; The axes and their squares must remain well inside the binary64 exponent range.
+  (def- shape? ((a f64) (f f64)) -> bool
+    (and (le 1.0e-100 a) (le a 1.0e100) (f64< (geo-abs f) 0.1)))
+  ;; Reject malformed tagged vectors before narrowing their fields or computing any geometry.
+  (def (geo-ellipsoid-valid? g) ((e g)) -> bool
+    (and (ellipsoid-p e)
+      (let* (((v (vec g)) (narrow e)) (a (at v 1)) (f (at v 2)))
+        (and (f64p a) (f64p f) (shape? (narrow a) (narrow f))))))
+  ;; Internal field access follows shape validation, so the narrowing is total.
+  (def- (axis g) ((e g)) -> f64
+    (let (((e0 Ellipsoid) (narrow e))) (ellipsoid-a e0)))
+  ;; Internal access after validation keeps the public inputs generic.
+  (def- (flat g) ((e g)) -> f64
+    (let (((e0 Ellipsoid) (narrow e))) (ellipsoid-f e0)))
+  ;; Constructs a sphere, oblate spheroid or prolate spheroid in the supported range.
+  (def geo-ellipsoid ((a f64) (f f64)) -> (r/Result Ellipsoid str)
+    (if (shape? a f) (r/Ok (make-ellipsoid a f)) (r/Err "geodesy: invalid ellipsoid axes")))
+  ;; GPS reference ellipsoid.
+  (def geo-wgs84 () -> Ellipsoid (make-ellipsoid 6378137.0 (f64/ 1.0 298.257223563)))
+  ;; Geodetic Reference System 1980.
+  (def geo-grs80 () -> Ellipsoid (make-ellipsoid 6378137.0 (f64/ 1.0 298.257222101)))
+  ;; World Geodetic System 1972.
+  (def geo-wgs72 () -> Ellipsoid (make-ellipsoid 6378135.0 (f64/ 1.0 298.26)))
+  ;; IUGG mean-radius sphere.
+  (def geo-sphere () -> Ellipsoid (make-ellipsoid 6371008.8 0.0))
+
+  ;; Allow interleaved (lat, lon) lanes without ever exceeding the hard vector cap.
+  (def- point-limit? ((n int)) -> bool (and (fixnump n) (fx<= 1 n) (fx<= n 16777216)))
+  ;; A parsed struct must satisfy the same budget as a newly constructed one.
+  (def (geo-limits-valid? g) ((l g)) -> bool
+    (and (geolimits-p l)
+      (let* (((v (vec g)) (narrow l)) (n (at v 1)))
+        (and (fixnump n) (point-limit? (narrow n))))))
+  ;; Returns Err without narrowing if the limit is wider than a fixnum.
+  (def geo-limits ((n int)) -> (r/Result GeoLimits str)
+    (if (point-limit? n) (r/Ok (make-geolimits n)) (r/Err "geodesy: invalid point budget")))
+  ;; Keeps default allocations practical; callers can opt into larger batches.
+  (def geo-default-limits () -> GeoLimits (make-geolimits 1048576))
+
+  ;; Flattening to signed first eccentricity squared.
+  (def- eccentricity2 ((f f64)) -> f64 (f64* f (f64- 2.0 f)))
+  ;; Horner evaluation of atanh(x)/x, or atan(x)/x for signed negative x^2.
+  (def- arc-ratio-poly ((z f64) (i i64) (acc f64)) -> f64
+    (if (fx= i 0) (f64+ 1.0 (f64* z acc))
+      (arc-ratio-poly z (fx- i 1) (f64+ (f64/ 1.0 (f64 (fx+ (fx* 2 i) 1))) (f64* z acc)))))
+  ;; |e^2*sin(phi)^2| <= 0.21, so the chosen series tails are smaller than binary64 roundoff.
+  (def- arc-ratio ((s f64) (e2 f64)) -> f64
+    (let* ((z (f64* e2 (f64* s s))) (u (geo-abs z))
+           (n (cond ((f64< u 0.0003) 4) ((f64< u 0.01) 8) ((f64< u 0.06) 13) (t 23))))
+      (f64* s (arc-ratio-poly z n 0.0))))
+  ;; Signed eccentric correction to the isometric latitude.
+  (def geo-esatanhe ((s f64) (e2 f64)) -> f64 (f64* e2 (arc-ratio s e2)))
+  ;; Snyder's dimensionless area strip integral, allowing signed eccentricity squared.
+  (def geo-authalic-q ((s f64) (e2 f64)) -> f64
+    (f64* (f64- 1.0 e2) (f64+ (f64/ s (f64- 1.0 (f64* e2 (f64* s s)))) (arc-ratio s e2))))
+  ;; Metric area from the major radius and its signed eccentricity squared.
+  (def geo-area0 ((a f64) (e2 f64)) -> f64
+    (f64* (f64* (f64* 6.283185307179586 a) a) (geo-authalic-q 1.0 e2)))
+  ;; Closed-form area of the complete spheroid, in square meters.
+  (def (geo-surface-area g) ((e g)) -> (r/Result f64 str)
+    (if (not (geo-ellipsoid-valid? e)) (r/Err "geodesy: invalid ellipsoid")
+      (r/Ok (geo-area0 (axis e) (eccentricity2 (flat e))))))
+  ;; Latitude on the equal-area sphere; the atan2 form stays well-conditioned at the poles.
+  (def (geo-authalic-latitude g) ((e g) (lat f64)) -> (r/Result f64 str)
+    (if (not (and (geo-ellipsoid-valid? e) (geo-latlon? lat 0.0))) (r/Err "geodesy: invalid authalic latitude")
+      (bind ((s f64) (_ f64)) (geo-sincosd lat)
+        (let* ((e2 (eccentricity2 (flat e))) (q (geo-authalic-q s e2)) (qp (geo-authalic-q 1.0 e2))
+               (d (f64* (f64- qp q) (f64+ qp q))))
+          (r/Ok (geo-degrees (geo-atan2 q (f64sqrt (if (f64> d 0.0) d 0.0)))))))))
+
+  ;; Meridian integrand in equatorial radii, divided later by the quadrature mapping.
+  (def- meridian-rate ((phi f64) (e2 f64)) -> f64
+    (let* ((s (m/sin phi)) (q (f64- 1.0 (f64* e2 (f64* s s)))))
+      (f64/ (f64- 1.0 e2) (f64* q (f64sqrt q)))))
+  ;; One symmetric Gauss-Legendre node pair on [0, 2*mid].
+  (def- meridian-node ((mid f64) (e2 f64) (x f64) (w f64)) -> f64
+    (let ((d (f64* mid x))) (f64* w (f64+ (meridian-rate (f64- mid d) e2) (meridian-rate (f64+ mid d) e2)))))
+  ;; 16-point Gauss-Legendre quadrature of the defining meridian integral.
+  (def (geo-meridian-arc g) ((e g) (lat f64)) -> (r/Result f64 str)
+    (if (not (and (geo-ellipsoid-valid? e) (geo-latlon? lat 0.0))) (r/Err "geodesy: invalid meridian latitude")
+      (let* ((x (f64* 0.5 (geo-radians lat))) (e2 (eccentricity2 (flat e)))
+             (lo (f64+ (f64+ (meridian-node x e2 0.09501250983763744 0.1894506104550685)
+                             (meridian-node x e2 0.2816035507792589 0.1826034150449236))
+                       (f64+ (meridian-node x e2 0.4580167776572274 0.16915651939500254)
+                             (meridian-node x e2 0.6178762444026438 0.14959598881657674))))
+             (hi (f64+ (f64+ (meridian-node x e2 0.755404408355003 0.12462897125553387)
+                             (meridian-node x e2 0.8656312023878318 0.09515851168249278))
+                       (f64+ (meridian-node x e2 0.9445750230732326 0.06225352393864789)
+                             (meridian-node x e2 0.9894009349916499 0.027152459411754095)))))
+        (r/Ok (f64* (axis e) (f64* x (f64+ lo hi)))))))
+
+  ;; Keep subsequent affine translations and hypot finite for all admitted triples.
+  (def- metric? ((x f64)) -> bool (le (geo-abs x) 1.0e150))
+  ;; Standard prime-vertical radius and Cartesian conversion for a validated frame.
+  (def- ecef ((a f64) (f f64) (h f64) (s f64) (c f64) (sl f64) (cl f64)) -> GeoCartesian
+    (let* ((e2 (eccentricity2 f)) (f1 (f64- 1.0 f))
+           (n (f64/ a (f64sqrt (f64- 1.0 (f64* e2 (f64* s s))))))
+           (rho (f64* (f64+ n h) c)))
+      (make-geocartesian (f64* rho cl) (f64* rho sl) (f64* (f64+ (f64* (f64* f1 f1) n) h) s))))
+  ;; ECEF axes are x at Greenwich, y at 90E and z at the north pole.
+  (def (geo-geodetic-to-ecef g) ((e g) (lat f64) (lon f64) (h f64)) -> (r/Result GeoCartesian str)
+    (if (not (and (geo-ellipsoid-valid? e) (geo-latlon? lat lon) (metric? h)))
+      (r/Err "geodesy: invalid ellipsoid or geodetic position")
+      (bind ((s f64) (c f64)) (geo-sincosd lat)
+        (bind ((sl f64) (cl f64)) (geo-sincosd lon)
+          (r/Ok (ecef (axis e) (flat e) h s c sl cl))))))
+
+  ;; Real cube root with a scale-independent binary64 seed and two Newton refinements.
+  (def- cube-root ((x f64)) -> f64
+    (if (f64= x 0.0) x
+      (let* ((a (geo-abs x)) (u (m/exp2 (f64/ (m/log2 a) 3.0)))
+             (v (f64/ (f64+ (f64* 2.0 u) (f64/ a (f64* u u))) 3.0))
+             (w (f64/ (f64+ (f64* 2.0 v) (f64/ a (f64* v v))) 3.0)))
+        (if (f64< x 0.0) (f64- 0.0 w) w))))
+  ;; Vermeille's auxiliary cubic: choose the root that avoids cancellation.
+  (def- reverse-u ((r f64) (s f64)) -> f64
+    (let* ((r2 (f64* r r)) (r3 (f64* r r2)) (v (f64+ s r3)) (disc (f64* s (f64+ s (f64* 2.0 r3)))))
+      (if (f64< disc 0.0)
+        (let ((theta (geo-atan2 (f64sqrt (f64- 0.0 disc)) (f64- 0.0 v))))
+          (f64+ r (f64* (f64* 2.0 r) (m/cos (f64/ theta 3.0)))))
+        (let ((t0 (cube-root (if (f64< v 0.0) (f64- v (f64sqrt disc)) (f64+ v (f64sqrt disc))))))
+          (f64+ r (f64+ t0 (if (f64= t0 0.0) 0.0 (f64/ r2 t0))))))))
+  ;; Normal solution of the geocentric inverse on either side of the evolute.
+  (def- reverse-normal ((rho f64) (z f64) (e2 f64) (e2m f64) (p f64) (eq4 f64) (r f64) (q f64)) -> (values f64 f64)
+    (let* ((u (reverse-u r (f64* (f64* 0.25 p) eq4)))
+           (v (f64sqrt (f64+ (f64* u u) eq4)))
+           (uv (if (f64< u 0.0) (f64/ eq4 (f64- v u)) (f64+ u v)))
+           (w0 (f64/ (f64* (geo-abs e2) (f64- uv q)) (f64* 2.0 v)))
+           (w (if (f64> w0 0.0) w0 0.0))
+           (k (f64/ uv (f64+ (f64sqrt (f64+ uv (f64* w w))) w)))
+           (k1 (if (f64< e2 0.0) (f64- k e2) k))
+           (k2 (if (f64< e2 0.0) k (f64+ k e2)))
+           (rz (f64/ z k1)) (rr (f64/ rho k2)))
+      (values (geo-degrees (geo-atan2 rz rr))
+        (f64* (f64- k1 e2m) (geo-hypot rr rz)))))
+  ;; Closest ellipsoid normal on the equatorial disk (oblate) or polar axis (prolate).
+  (def- reverse-limit ((a f64) (z f64) (e2 f64) (e2m f64) (e4 f64) (p f64)) -> (values f64 f64)
+    (let* ((ob (not (f64< e2 0.0))) (d (f64- e4 p)) (d (if (f64> d 0.0) d 0.0))
+           (zz (f64sqrt (f64/ (if ob d p) e2m))) (xx (f64sqrt (if ob p d))))
+      (values (geo-degrees (geo-atan2 (if (f64< z 0.0) (f64- 0.0 zz) zz) xx))
+        (f64* (f64- 0.0 a) (f64/ (f64* (if ob e2m 1.0) (geo-hypot zz xx)) (geo-abs e2))))))
+  ;; Special spherical and distant solutions avoid degenerate or oversized intermediates.
+  (def- reverse-lat-height ((a f64) (f f64) (rho f64) (z f64)) -> (values f64 f64)
+    (let* ((radius (geo-hypot rho z)) (f1 (f64- 1.0 f)) (e2m (f64* f1 f1))
+           (e2 (eccentricity2 f)) (e4 (f64* e2 e2)))
+      (cond
+        ((f64> radius (f64* a 9.007199254740992e15)) (values (geo-degrees (geo-atan2 z rho)) (f64- radius a)))
+        ((f64< (geo-abs e2) 1.0e-17)
+         (values (if (f64= radius 0.0) 90.0 (geo-degrees (geo-atan2 z rho))) (f64- radius a)))
+        (t (let* ((ra (f64/ rho a)) (za (f64/ z a)) (p0 (f64* ra ra)) (q0 (f64* e2m (f64* za za)))
+                  (r (f64/ (f64- (f64+ p0 q0) e4) 6.0)) (pro (f64< e2 0.0))
+                  (p (if pro q0 p0)) (q (if pro p0 q0)) (eq4 (f64* e4 q)))
+             (if (and (f64< eq4 1.0e-300) (le r 0.0)) (reverse-limit a z e2 e2m e4 p)
+               (reverse-normal rho z e2 e2m p eq4 r q)))))))
+  ;; Selects the closest normal; on the axis longitude is 0, and ties use the northward normal.
+  (def (geo-ecef-to-geodetic g) ((e g) (x f64) (y f64) (z f64)) -> (r/Result GeoPosition str)
+    (if (not (and (geo-ellipsoid-valid? e) (metric? x) (metric? y) (metric? z)))
+      (r/Err "geodesy: invalid ellipsoid or Cartesian position")
+      (let* ((rho (geo-hypot x y)) (lon (if (f64= rho 0.0) 0.0 (geo-degrees (geo-atan2 y x)))))
+        (bind ((lat f64) (h f64)) (reverse-lat-height (axis e) (flat e) rho z)
+          (if (and (geo-finite? lat) (geo-finite? lon) (geo-finite? h)) (r/Ok (make-geoposition lat lon h))
+            (r/Err "geodesy: unrepresentable Cartesian inverse"))))))
+
+  ;; Factor the frame rotation into longitude and latitude 2x2 rotations.
+  (def- local ((a f64) (f f64) (lat f64) (lon f64) (h f64) (x f64) (y f64) (z f64) (inv bool)) -> GeoCartesian
+    (bind ((s f64) (c f64)) (geo-sincosd lat)
+      (bind ((sl f64) (cl f64)) (geo-sincosd lon)
+        (let* ((o (ecef a f h s c sl cl)) (ox (geocartesian-x o)) (oy (geocartesian-y o)) (oz (geocartesian-z o)))
+          (if inv
+            (let ((v (f64- (f64* c z) (f64* s y))))
+              (make-geocartesian (f64+ ox (f64- (f64* cl v) (f64* sl x)))
+                (f64+ oy (f64+ (f64* sl v) (f64* cl x))) (f64+ oz (f64+ (f64* c y) (f64* s z)))))
+            (let* ((dx (f64- x ox)) (dy (f64- y oy)) (dz (f64- z oz)) (v (f64+ (f64* cl dx) (f64* sl dy))))
+              (make-geocartesian (f64- (f64* cl dy) (f64* sl dx))
+                (f64- (f64* c dz) (f64* s v)) (f64+ (f64* s dz) (f64* c v)))))))))
+  ;; Checks the origin and all triple components before either rotation.
+  (def- (local-checked g) ((e g) (lat f64) (lon f64) (h f64) (x f64) (y f64) (z f64) (inv bool)) -> (r/Result GeoCartesian str)
+    (if (and (geo-ellipsoid-valid? e) (geo-latlon? lat lon) (metric? h) (metric? x) (metric? y) (metric? z))
+      (r/Ok (local (axis e) (flat e) lat lon h x y z inv))
+      (r/Err "geodesy: invalid local frame or vector")))
+  ;; ECEF to local east, north and up relative to the geodetic origin.
+  (def (geo-ecef-to-enu g) ((e g) (lat f64) (lon f64) (h f64) (x f64) (y f64) (z f64)) -> (r/Result GeoCartesian str)
+    (local-checked e lat lon h x y z nil))
+  ;; Local east, north and up back to ECEF using the transposed rotation.
+  (def (geo-enu-to-ecef g) ((e g) (lat f64) (lon f64) (h f64) (x f64) (y f64) (z f64)) -> (r/Result GeoCartesian str)
+    (local-checked e lat lon h x y z t)))
