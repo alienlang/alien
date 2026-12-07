@@ -1279,6 +1279,7 @@ def xa_acr_lib_stop_routines():
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 0, 0],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 8, 0],
                                     [sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
+                                    [sym("call-void"), "rt_acr_lib_zero_words", [sym("+"), sym("tc"), 127616], 22],
                                     [sym("call-void"), "rt_lib_tc_free", sym("tc")],
                                     [sym("if"), [sym("!="), sym("etc"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("etc"), 131072]]
                                 ]
@@ -1645,7 +1646,11 @@ def xa_acr_lib_free_routines():
                         ]
                     ]
                 ],
-                [sym("if"), [sym("!="), sym("tbl"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 540672]],
+                [
+                    sym("if"),
+                    [sym("!="), sym("tbl"), 0],
+                    [sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 2113536]
+                ],
                 [
                     sym("while"),
                     [sym("!="), sym("cold"), 0],
@@ -1735,6 +1740,7 @@ def xa_acr_lib_gate_routines():
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [sym("call-void"), "rt_acr_lib_zero_words", [sym("sym-addr"), "acr_cblk_free"], 32],
             [sym("call-void"), "rt_acr_lib_zero_words", [sym("sym-addr"), "acr_cblk_batches"], 32],
+            [sym("call-void"), "rt_acr_lib_zero_words", [sym("sym-addr"), "acr_dimg_hints"], 64],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_tab"]], 0, 0],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_n"]], 0, 0],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_map_tab"]], 0, 0],
@@ -1763,6 +1769,9 @@ def xa_acr_lib_gate_routines():
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_attached"]], 0, 0],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_ptr"]], 0, 0],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_end"]], 0, 0],
+            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stpl_ptr"]], 0, 0],
+            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stpl_end"]], 0, 0],
+            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stpl_bytes"]], 0, 0],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_cap"]], 0, 0],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_sleepers"]], 0, 0],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_nappers"]], 0, 0],

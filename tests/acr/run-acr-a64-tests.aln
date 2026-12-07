@@ -915,10 +915,17 @@
                         (list "--strict-types"))
                       (record-skip t145 "t_w12c_raft_perf [aarch64]: build/alien CLI not found")))
               (t147 (run-a64-w12e t146 acr-comp alien-cli qemu verbose))
-              (t148 (run-a64-w65 t147 acr-comp alien-cli qemu verbose)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t148 0))
-                     " FAIL=" (str (at t148 1)) " SKIP=" (str (at t148 2)) " ==="))
-         (if (fx= (at t148 1) 0) 0 1))))))
+              (t148 (run-a64-w65 t147 acr-comp alien-cli qemu verbose))
+              ;; Wave 12D: template-delta parked images and native main's lock-free fan-in lane.
+              (t149 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t148 acr-comp alien-cli qemu "t_w12d_scale_footprint" "4" 240 verbose)
+                      (record-skip t148 "t_w12d_scale_footprint [aarch64]: build/alien CLI not found")))
+              (t150 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t149 acr-comp alien-cli qemu "t_w12d_scale_footprint" "1" 240 verbose)
+                      (record-skip t149 "t_w12d_scale_footprint W=1 [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t150 0))
+                     " FAIL=" (str (at t150 1)) " SKIP=" (str (at t150 2)) " ==="))
+         (if (fx= (at t150 1) 0) 0 1))))))
 
 ;; Cover the QUIC stream-accept race on one worker as well as the multi-worker protocol path.
 (def- run-a64-w12e ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

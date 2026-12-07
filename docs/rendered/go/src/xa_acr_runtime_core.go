@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2624,6 +2624,29 @@ func xaAcrRtCoreCompactBlocks() any {
 						},
 						[]any{alSym("if"), []any{alSym("!="), alSym("mb"), 0}, []any{alSym("ret"), alSym("mb")}},
 						[]any{
+							alSym("if"),
+							[]any{alSym("<"), alSym("cls"), 31},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("ub"),
+										alSym("i64"),
+										[]any{
+											alSym("call"),
+											"rt_acr_mag_pop",
+											[]any{alSym("+"), alSym("mslot"), 16},
+											0,
+											8,
+											alSym("lk"),
+											[]any{alSym("+"), alSym("gb"), 8},
+										},
+									},
+								},
+								[]any{alSym("if"), []any{alSym("!="), alSym("ub"), 0}, []any{alSym("ret"), alSym("ub")}},
+							},
+						},
+						[]any{
 							alSym("let*"),
 							[]any{
 								[]any{alSym("bp"), alSym("i64"), []any{alSym("call"), "rt_acr_mag_slot", 124640}},
@@ -2968,43 +2991,40 @@ func xaAcrRtCoreCompactBlocks() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("!="), alSym("has_free"), 0},
 						[]any{
-							alSym("progn"),
+							alSym("and"),
+							[]any{alSym("!="), alSym("has_free"), 0},
+							[]any{
+								alSym("=="),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("b")}, 16},
+								0,
+							},
+						},
+						[]any{
+							alSym("let"),
+							[]any{[]any{alSym("nb"), alSym("i64"), []any{alSym("call"), "rt_acr_cblk_pop_free", alSym("ncls")}}},
 							[]any{
 								alSym("if"),
+								[]any{alSym("!="), alSym("nb"), 0},
 								[]any{
-									alSym("=="),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("b")}, 16},
-									0,
-								},
-								[]any{
-									alSym("let"),
-									[]any{[]any{alSym("nb"), alSym("i64"), []any{alSym("call"), "rt_acr_cblk_pop_free", alSym("ncls")}}},
+									alSym("progn"),
+									[]any{
+										alSym("memcpy"),
+										[]any{alSym("i64->ptr"), alSym("nb")},
+										[]any{alSym("i64->ptr"), alSym("b")},
+										alSym("used_bytes"),
+									},
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("nb")}, 0, alSym("ncls")},
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 248, alSym("nb")},
 									[]any{
 										alSym("if"),
-										[]any{alSym("!="), alSym("nb"), 0},
-										[]any{
-											alSym("progn"),
-											[]any{
-												alSym("memcpy"),
-												[]any{alSym("i64->ptr"), alSym("nb")},
-												[]any{alSym("i64->ptr"), alSym("b")},
-												alSym("used_bytes"),
-											},
-											[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("nb")}, 0, alSym("ncls")},
-											[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 248, alSym("nb")},
-											[]any{
-												alSym("if"),
-												[]any{alSym("!="), alSym("newest"), 0},
-												[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("bp")}, 0, alSym("b")},
-												[]any{alSym("call-void"), "rt_acr_cblk_free", alSym("b")},
-											},
-										},
+										[]any{alSym("!="), alSym("newest"), 0},
+										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("bp")}, 0, alSym("b")},
+										[]any{alSym("call-void"), "rt_acr_cblk_free", alSym("b")},
 									},
+									[]any{alSym("ret")},
 								},
 							},
-							[]any{alSym("ret")},
 						},
 					},
 					[]any{
@@ -5060,23 +5080,6 @@ func xaAcrRtCoreStackImage() any {
 					},
 				},
 				[]any{
-					alSym("if"),
-					[]any{
-						alSym("u>"),
-						[]any{
-							alSym("+"),
-							[]any{
-								alSym("+"),
-								96,
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 16},
-							},
-							alSym("used"),
-						},
-						alSym("cap"),
-					},
-					[]any{alSym("ret"), 0},
-				},
-				[]any{
 					alSym("let*"),
 					[]any{
 						[]any{
@@ -5097,20 +5100,105 @@ func xaAcrRtCoreStackImage() any {
 							},
 						},
 						[]any{
-							alSym("send"),
+							alSym("hkey"),
+							alSym("i64"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 56},
+								1099511627775,
+							},
+						},
+						[]any{
+							alSym("hinted"),
+							alSym("i64"),
+							[]any{
+								alSym("shr"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 56},
+								40,
+							},
+						},
+						[]any{
+							alSym("dend"),
 							alSym("i64"),
 							[]any{
 								alSym("call"),
-								"rt_acr_snap_sparse",
+								"rt_acr_dimg_store",
+								alSym("act"),
 								alSym("atc"),
-								[]any{alSym("+"), alSym("blk"), alSym("soff")},
+								alSym("blk"),
+								alSym("soff"),
+								alSym("srsp"),
+								alSym("used"),
+								alSym("top"),
+								[]any{alSym("+"), alSym("blk"), alSym("cap")},
+							},
+						},
+						[]any{
+							alSym("send"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("!="), alSym("dend"), 0},
+									[]any{
+										alSym("u>"),
+										[]any{
+											alSym("+"),
+											[]any{
+												alSym("+"),
+												96,
+												[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 16},
+											},
+											alSym("used"),
+										},
+										alSym("cap"),
+									},
+								},
 								0,
 								[]any{
-									alSym("+"),
-									alSym("blk"),
-									[]any{alSym("and"), []any{alSym("-"), alSym("cap"), alSym("used")}, -16},
+									alSym("call"),
+									"rt_acr_snap_sparse",
+									alSym("atc"),
+									[]any{alSym("+"), alSym("blk"), alSym("soff")},
+									0,
+									[]any{
+										alSym("+"),
+										alSym("blk"),
+										[]any{alSym("and"), []any{alSym("-"), alSym("cap"), alSym("used")}, -16},
+									},
 								},
 							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("dend"), 0},
+						[]any{alSym("call-void"), "rt_acr_dimg_learn", alSym("hkey"), -1},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("dend"), 0},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 32, alSym("used")},
+							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 40, alSym("top")},
+							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 48, alSym("soff")},
+							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 56, 0},
+							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 24, 1},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), alSym("hinted"), 0},
+								[]any{
+									alSym("call-void"),
+									"rt_acr_cblk_shrink",
+									alSym("act"),
+									alSym("blk"),
+									[]any{alSym("shr"), []any{alSym("+"), []any{alSym("-"), alSym("dend"), alSym("blk")}, 31}, 6},
+									[]any{alSym("-"), alSym("dend"), alSym("blk")},
+								},
+							},
+							[]any{alSym("ret"), 1},
 						},
 					},
 					[]any{alSym("if"), []any{alSym("=="), alSym("send"), 0}, []any{alSym("ret"), 0}},
@@ -5210,6 +5298,13 @@ func xaAcrRtCoreStackImage() any {
 				[]any{alSym("ret"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("q")}, 0}},
 			},
 		},
+	}
+}
+
+// Emit the release and the re-attach of a stack-detached parked image.
+// local
+func xaAcrRtCoreStackAttach() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_acr_stk_drop",
@@ -5226,21 +5321,24 @@ func xaAcrRtCoreStackImage() any {
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 248},
 					},
 					[]any{
-						alSym("sn"),
+						alSym("os"),
 						alSym("i64"),
-						[]any{
-							alSym("+"),
-							alSym("blk"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 48},
-						},
+						[]any{alSym("call"), "rt_acr_dimg_word", alSym("act"), alSym("blk"), 18},
 					},
-					[]any{alSym("os"), alSym("i64"), []any{alSym("call"), "rt_acr_snap_word", alSym("sn"), 18}},
-					[]any{alSym("oe"), alSym("i64"), []any{alSym("call"), "rt_acr_snap_word", alSym("sn"), 19}},
-					[]any{alSym("ob"), alSym("i64"), []any{alSym("call"), "rt_acr_snap_word", alSym("sn"), 20}},
+					[]any{
+						alSym("oe"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_acr_dimg_word", alSym("act"), alSym("blk"), 19},
+					},
+					[]any{
+						alSym("ob"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_acr_dimg_word", alSym("act"), alSym("blk"), 20},
+					},
 					[]any{
 						alSym("os_split"),
 						alSym("i64"),
-						[]any{alSym("call"), "rt_acr_snap_word", alSym("sn"), 36},
+						[]any{alSym("call"), "rt_acr_dimg_word", alSym("act"), alSym("blk"), 36},
 					},
 				},
 				[]any{
@@ -5438,33 +5536,53 @@ func xaAcrRtCoreStackImage() any {
 						},
 						[]any{
 							alSym("if"),
-							[]any{alSym("=="), alSym("nfresh"), 0},
-							[]any{alSym("call-void"), "rt_acr_clear_tc", alSym("ntc")},
-						},
-						[]any{
-							alSym("call"),
-							"rt_acr_snap_sparse",
-							alSym("ntc"),
 							[]any{
-								alSym("+"),
-								alSym("blk"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 48},
+								alSym("!="),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 8},
+								0,
 							},
-							1,
-							0,
-						},
-						[]any{
-							alSym("memcpy"),
-							[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("top"), alSym("used")}},
 							[]any{
-								alSym("i64->ptr"),
+								alSym("call-void"),
+								"rt_acr_dimg_restore",
+								alSym("act"),
+								alSym("blk"),
+								alSym("ntc"),
+								alSym("top"),
+								alSym("nfresh"),
+							},
+							[]any{
+								alSym("progn"),
 								[]any{
-									alSym("+"),
-									alSym("blk"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 56},
+									alSym("if"),
+									[]any{alSym("=="), alSym("nfresh"), 0},
+									[]any{alSym("call-void"), "rt_acr_clear_tc", alSym("ntc")},
+								},
+								[]any{
+									alSym("call"),
+									"rt_acr_snap_sparse",
+									alSym("ntc"),
+									[]any{
+										alSym("+"),
+										alSym("blk"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 48},
+									},
+									1,
+									0,
+								},
+								[]any{
+									alSym("memcpy"),
+									[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("top"), alSym("used")}},
+									[]any{
+										alSym("i64->ptr"),
+										[]any{
+											alSym("+"),
+											alSym("blk"),
+											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("blk")}, 56},
+										},
+									},
+									alSym("used"),
 								},
 							},
-							alSym("used"),
 						},
 						[]any{
 							alSym("while"),
@@ -6584,7 +6702,7 @@ func xaAcrRtCoreActorTable() any {
 					},
 					[]any{
 						alSym("let"),
-						[]any{[]any{alSym("m"), alSym("i64"), []any{alSym("sys"), alSym("mmap"), 0, 540672, 3, 34, -1, 0}}},
+						[]any{[]any{alSym("m"), alSym("i64"), []any{alSym("sys"), alSym("mmap"), 0, 2113536, 3, 34, -1, 0}}},
 						[]any{
 							alSym("if"),
 							[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
@@ -6625,13 +6743,13 @@ func xaAcrRtCoreActorTable() any {
 								4294967295,
 							},
 						},
-						[]any{alSym("bkt"), alSym("i64"), []any{alSym("and"), alSym("lid"), 65535}},
+						[]any{alSym("bkt"), alSym("i64"), []any{alSym("and"), alSym("lid"), 262143}},
 						[]any{
 							alSym("lk"),
 							alSym("i64"),
 							[]any{
 								alSym("+"),
-								[]any{alSym("+"), alSym("tbl"), 524288},
+								[]any{alSym("+"), alSym("tbl"), 2097152},
 								[]any{alSym("shl"), []any{alSym("and"), alSym("bkt"), 255}, 6},
 							},
 						},
@@ -6704,13 +6822,13 @@ func xaAcrRtCoreActorTable() any {
 					alSym("let*"),
 					[]any{
 						[]any{alSym("lid"), alSym("i64"), []any{alSym("and"), alSym("local_id"), 4294967295}},
-						[]any{alSym("bkt"), alSym("i64"), []any{alSym("and"), alSym("lid"), 65535}},
+						[]any{alSym("bkt"), alSym("i64"), []any{alSym("and"), alSym("lid"), 262143}},
 						[]any{
 							alSym("lk"),
 							alSym("i64"),
 							[]any{
 								alSym("+"),
-								[]any{alSym("+"), alSym("tbl"), 524288},
+								[]any{alSym("+"), alSym("tbl"), 2097152},
 								[]any{alSym("shl"), []any{alSym("and"), alSym("bkt"), 255}, 6},
 							},
 						},
@@ -6797,13 +6915,13 @@ func xaAcrRtCoreActorTable() any {
 								4294967295,
 							},
 						},
-						[]any{alSym("bkt"), alSym("i64"), []any{alSym("and"), alSym("lid"), 65535}},
+						[]any{alSym("bkt"), alSym("i64"), []any{alSym("and"), alSym("lid"), 262143}},
 						[]any{
 							alSym("lk"),
 							alSym("i64"),
 							[]any{
 								alSym("+"),
-								[]any{alSym("+"), alSym("tbl"), 524288},
+								[]any{alSym("+"), alSym("tbl"), 2097152},
 								[]any{alSym("shl"), []any{alSym("and"), alSym("bkt"), 255}, 6},
 							},
 						},
@@ -11871,6 +11989,6 @@ func xaAcrRtCoreOldPoolMaint() any {
 // Return Alien-S v2 routines for env config parsing, the refcounted descriptor pool,
 // 65536-bucket actor hash table, runqueue helpers, and lazy main actor setup.
 func xaAcrRtCoreRoutines() any {
-	return alQuasiquote(alList(alUnquoteSplice(xaAcrRtCoreEnvAndTcCleanup()), alUnquoteSplice(xaAcrRtCoreSlabAlloc()), alUnquoteSplice(xaAcrRtCoreSlabRelease()), alUnquoteSplice(xaAcrRtCoreSlabIdle()), alUnquoteSplice(xaAcrRtCoreTcPoolGet()), alUnquoteSplice(xaAcrRtCoreTcPoolState()), alUnquoteSplice(xaAcrRtCoreCapPool()), alUnquoteSplice(xaAcrRtCoreCapCopy()), alUnquoteSplice(xaAcrRtCoreOldPool()), alUnquoteSplice(xaAcrRtCoreOldPoolMaint()), alUnquoteSplice(xaAcrRtCoreCompactBlocks()), alUnquoteSplice(xaAcrRtCoreMsgMag()), alUnquoteSplice(xaAcrRtCoreMsgPool()), alUnquoteSplice(xaAcrRtCoreMsgPoolMaint()), alUnquoteSplice(xaAcrRtCoreSparseSnapshot()), alUnquoteSplice(xaAcrRtCoreStackImage()), alUnquoteSplice(xaAcrRtCoreSpawnArgs()), alUnquoteSplice(xaAcrRtCoreDescriptors()), alUnquoteSplice(xaAcrRtCoreActorTable()), alUnquoteSplice(xaAcrRtCoreTimerHeap()), alUnquoteSplice(xaAcrRtCoreRunqueuePop()), alUnquoteSplice(xaAcrRtCorePeerWake()), alUnquoteSplice(xaAcrRtCoreSteal()), alUnquoteSplice(xaAcrRtCoreIoWake()), alUnquoteSplice(xaAcrRtCoreIoWakeBatch()), alUnquoteSplice(xaAcrRtCoreMainActor())))
+	return alQuasiquote(alList(alUnquoteSplice(xaAcrRtCoreEnvAndTcCleanup()), alUnquoteSplice(xaAcrRtCoreSlabAlloc()), alUnquoteSplice(xaAcrRtCoreSlabRelease()), alUnquoteSplice(xaAcrRtCoreSlabIdle()), alUnquoteSplice(xaAcrRtCoreTcPoolGet()), alUnquoteSplice(xaAcrRtCoreTcPoolState()), alUnquoteSplice(xaAcrRtCoreCapPool()), alUnquoteSplice(xaAcrRtCoreCapCopy()), alUnquoteSplice(xaAcrRtCoreOldPool()), alUnquoteSplice(xaAcrRtCoreOldPoolMaint()), alUnquoteSplice(xaAcrRtCoreCompactBlocks()), alUnquoteSplice(xaAcrRtCoreMsgMag()), alUnquoteSplice(xaAcrRtCoreMsgPool()), alUnquoteSplice(xaAcrRtCoreMsgPoolMaint()), alUnquoteSplice(xaAcrRtCoreSparseSnapshot()), alUnquoteSplice(xaAcrRtCoreStackImage()), alUnquoteSplice(xaAcrRtCoreStackAttach()), alUnquoteSplice(xaAcrRtCoreSpawnArgs()), alUnquoteSplice(xaAcrRtCoreDescriptors()), alUnquoteSplice(xaAcrRtCoreActorTable()), alUnquoteSplice(xaAcrRtCoreTimerHeap()), alUnquoteSplice(xaAcrRtCoreRunqueuePop()), alUnquoteSplice(xaAcrRtCorePeerWake()), alUnquoteSplice(xaAcrRtCoreSteal()), alUnquoteSplice(xaAcrRtCoreIoWake()), alUnquoteSplice(xaAcrRtCoreIoWakeBatch()), alUnquoteSplice(xaAcrRtCoreMainActor())))
 }
 

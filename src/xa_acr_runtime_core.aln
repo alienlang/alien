@@ -647,7 +647,8 @@
 (def- xa-acr-rt-core-compact-blocks ()
   '(
     ;; Pop a compact parked-actor block of class cls ((cls + 1) * 64 bytes, 64-byte aligned, cls < 32) from the
-    ;; worker magazine (sched TC+124128 + cls*16) or the class freelist / a split batch, else bump-carve it. A worker
+    ;; worker magazine (sched TC+124128 + cls*16, then the class above's) or the class freelist / a split batch, else
+    ;; bump-carve it (the caller files the block under cls; a larger one only wastes its tail). A worker
     ;; carves from its own prefaulted 256 KiB chunk (bump [ptr, end] at sched TC+124640), so concurrent parks neither
     ;; share cache lines nor fault pages under one page-table lock; other threads carve under acr_cblk_lock.
     ;; Returns 0 on OOM. Free blocks link through +0 (node) and +8 (batch).
@@ -661,6 +662,10 @@
         (if (!= mslot 0)
           (let ((mb i64 (call "rt_acr_mag_pop" mslot 0 8 lk gb)))
             (if (!= mb 0) (ret mb))
+            ;; A free block one class up (left over when parked image sizes shift) serves before fresh memory.
+            (if (< cls 31)
+              (let ((ub i64 (call "rt_acr_mag_pop" (+ mslot 16) 0 8 lk (+ gb 8))))
+                (if (!= ub 0) (ret ub))))
             (let* ((bp i64 (call "rt_acr_mag_slot" 124640))
                    (p i64 (load i64 (i64->ptr bp) 0)))
               (if (or (== p 0) (u> (+ p bsz) (load i64 (i64->ptr bp) 8)))
@@ -710,8 +715,8 @@
 
     ;; Shrink block b (class at +0) to class ncls. When class ncls already holds free blocks and b has no evacuated
     ;; heap pointers (hlen == 0), pop a free ncls block, copy the used_bytes image into it, update act+248, and rewind
-    ;; the bump cursor (or free b back to cls) so stranded ncls blocks are reused with zero RSS inflation. When ncls
-    ;; has no free blocks and b is the newest bump carve, shrink b in-place.
+    ;; the bump cursor (or free b back to cls) so stranded ncls blocks are reused with zero RSS inflation. Otherwise,
+    ;; when b is the newest bump carve, shrink b in place (rt_acr_park_evac's class hint then reuses freed ncls blocks).
     (routine "rt_acr_cblk_shrink" ((act i64) (b i64) (ncls i64) (used_bytes i64)) -> ()
       (attrs noguard)
       (let ((cls i64 (load i64 (i64->ptr b) 0))
@@ -723,19 +728,17 @@
                                      (!= (load-acq i64 (i64->ptr (+ (sym-addr "acr_cblk_batches") (shl ncls 3))) 0) 0)
                                      (!= (load-acq i64 (i64->ptr (+ (sym-addr "acr_cblk_free") (shl ncls 3))) 0) 0))
                                1 0)))
-          (if (!= has_free 0)
-            (progn
-              (if (== (load i64 (i64->ptr b) 16) 0)
-                (let ((nb i64 (call "rt_acr_cblk_pop_free" ncls)))
-                  (if (!= nb 0)
-                    (progn
-                      (memcpy (i64->ptr nb) (i64->ptr b) used_bytes)
-                      (store i64 (i64->ptr nb) 0 ncls)
-                      (store i64 (i64->ptr act) 248 nb)
-                      (if (!= newest 0)
-                        (store i64 (i64->ptr bp) 0 b)
-                        (call-void "rt_acr_cblk_free" b))))))
-              (ret)))
+          (if (and (!= has_free 0) (== (load i64 (i64->ptr b) 16) 0))
+            (let ((nb i64 (call "rt_acr_cblk_pop_free" ncls)))
+              (if (!= nb 0)
+                (progn
+                  (memcpy (i64->ptr nb) (i64->ptr b) used_bytes)
+                  (store i64 (i64->ptr nb) 0 ncls)
+                  (store i64 (i64->ptr act) 248 nb)
+                  (if (!= newest 0)
+                    (store i64 (i64->ptr bp) 0 b)
+                    (call-void "rt_acr_cblk_free" b))
+                  (ret)))))
           (if (!= newest 0)
             (progn
               (store i64 (i64->ptr bp) 0 (+ b (shl (+ ncls 1) 6)))
@@ -1212,8 +1215,9 @@
     ;; validate that the only stack-interior words are the frame-pointer chain (strictly ascending inside
     ;; [saved_sp, top), ending in the 0 root link) and the TC+122920 restore record, then pack the sparse TC snapshot and
     ;; the live stack bytes [saved_sp, top) into blk and shrink it to the bytes used. Returns 1 when stored, 0 to keep
-    ;; the slot (block too small). Block header: +0 class, +16 heap bytes (image at +64), +24 flags (1 = stack stored),
-    ;; +32 stack bytes, +40 old stack top, +48 snapshot offset, +56 stack image offset.
+    ;; the slot (block too small). Block header: +0 class, +8 image template (0 = sparse), +16 heap bytes (image at +64),
+    ;; +24 flags (1 = stack stored), +32 stack bytes, +40 old stack top, +48 snapshot (or delta bitmap) offset, +56 stack
+    ;; image offset. rt_acr_dimg_store first tries the template-delta format, which stores no raw stack copy.
     (routine "rt_acr_stk_detach" ((act i64) (atc i64) (blk i64)) -> (i64)
       (attrs noguard)
       (let* ((stk i64 (load i64 (i64->ptr act) 40))
@@ -1233,9 +1237,27 @@
           (if (or (!= (and fp 7) 0) (u<= fp prev) (u> (+ fp 16) top)) (ret 0))
           (set! prev fp)
           (set! fp (load i64 (i64->ptr fp) 0)))
-        (if (u> (+ (+ 96 (load i64 (i64->ptr blk) 16)) used) cap) (ret 0))
         (let* ((soff i64 (+ 64 (and (+ (load i64 (i64->ptr blk) 16) 15) -16)))
-               (send i64 (call "rt_acr_snap_sparse" atc (+ blk soff) 0 (+ blk (and (- cap used) -16)))))
+               (hkey i64 (and (load i64 (i64->ptr blk) 56) 1099511627775))
+               (hinted i64 (shr (load i64 (i64->ptr blk) 56) 40))
+               (dend i64 (call "rt_acr_dimg_store" act atc blk soff srsp used top (+ blk cap)))
+               ;; The sparse format also needs room for the raw stack bytes.
+               (send i64 (if (or (!= dend 0) (u> (+ (+ 96 (load i64 (i64->ptr blk) 16)) used) cap)) 0
+                           (call "rt_acr_snap_sparse" atc (+ blk soff) 0 (+ blk (and (- cap used) -16))))))
+          ;; A failed delta store sends the next park of this shape back to the sparse-format estimate.
+          (if (== dend 0) (call-void "rt_acr_dimg_learn" hkey -1))
+          ;; Delta-coded image (blk+8 names its template): no raw stack copy.
+          (if (!= dend 0)
+            (progn
+              (store i64 (i64->ptr blk) 32 used)
+              (store i64 (i64->ptr blk) 40 top)
+              (store i64 (i64->ptr blk) 48 soff)
+              (store i64 (i64->ptr blk) 56 0)
+              (store i64 (i64->ptr blk) 24 1)
+              ;; A hinted block keeps its class, so freed blocks keep serving the shape's later parks; otherwise 32
+              ;; bytes of slack keep the class rt_acr_dimg_store teaches rt_acr_park_evac's hint.
+              (if (== hinted 0) (call-void "rt_acr_cblk_shrink" act blk (shr (+ (- dend blk) 31) 6) (- dend blk)))
+              (ret 1)))
           (if (== send 0) (ret 0))
           (let ((stoff i64 (and (+ (- send blk) 15) -16)))
             (memcpy (i64->ptr (+ blk stoff)) (i64->ptr srsp) used)
@@ -1257,19 +1279,21 @@
             (set! q (+ q 8)))
           (set! i (+ i 1)))
         (if (== (and (load i64 (i64->ptr (+ s (shl (shr idx 6) 3))) 0) (shl 1 (and idx 63))) 0) (ret 0))
-        (ret (load i64 (i64->ptr q) 0))))
+        (ret (load i64 (i64->ptr q) 0))))))
 
+;; Emit the release and the re-attach of a stack-detached parked image.
+(def- xa-acr-rt-core-stack-attach ()
+  '(
     ;; Release what a stack-detached actor that can never run again still owns: its old generation (TC+40/+48/+56/+184
     ;; in the sparse snapshot, bits 18/19/20/36; rt_acr_park_evac admitted no grown nursery, remset, old-alt, futures
     ;; or shared binaries) and its compact block.
     (routine "rt_acr_stk_drop" ((act i64)) -> ()
       (attrs noguard)
       (let* ((blk i64 (load i64 (i64->ptr act) 248))
-             (sn i64 (+ blk (load i64 (i64->ptr blk) 48)))
-             (os i64 (call "rt_acr_snap_word" sn 18))
-             (oe i64 (call "rt_acr_snap_word" sn 19))
-             (ob i64 (call "rt_acr_snap_word" sn 20))
-             (os_split i64 (call "rt_acr_snap_word" sn 36)))
+             (os i64 (call "rt_acr_dimg_word" act blk 18))
+             (oe i64 (call "rt_acr_dimg_word" act blk 19))
+             (ob i64 (call "rt_acr_dimg_word" act blk 20))
+             (os_split i64 (call "rt_acr_dimg_word" act blk 36)))
         (if (and (!= os 0) (u> oe os))
           (if (!= os_split 0)
             (sys-void munmap os (- oe os))
@@ -1320,9 +1344,13 @@
                  (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
                  (x64 i64 (if (== (arch-id) 0) 1 0))
                  (slot i64 (+ srsp (if (!= x64 0) 40 0))))
-            (if (== nfresh 0) (call-void "rt_acr_clear_tc" ntc))
-            (call "rt_acr_snap_sparse" ntc (+ blk (load i64 (i64->ptr blk) 48)) 1 0)
-            (memcpy (i64->ptr (- top used)) (i64->ptr (+ blk (load i64 (i64->ptr blk) 56))) used)
+            ;; A delta-coded image writes every snapshot word itself, so a reused TC needs no clear.
+            (if (!= (load i64 (i64->ptr blk) 8) 0)
+              (call-void "rt_acr_dimg_restore" act blk ntc top nfresh)
+              (progn
+                (if (== nfresh 0) (call-void "rt_acr_clear_tc" ntc))
+                (call "rt_acr_snap_sparse" ntc (+ blk (load i64 (i64->ptr blk) 48)) 1 0)
+                (memcpy (i64->ptr (- top used)) (i64->ptr (+ blk (load i64 (i64->ptr blk) 56))) used)))
             (while (== 1 1)
               (let ((ofp i64 (load i64 (i64->ptr slot) 0)))
                 (if (== ofp 0) (break))
@@ -1583,8 +1611,9 @@
 ;; Emit sharded actor-table operations and reference acquisition.
 (def- xa-acr-rt-core-actor-table ()
   '(
-    ;; Reserve the 65536 actor buckets followed by 256 cacheline-separated stripe locks (bucket & 255), so 16..64
-    ;; workers spawning, looking up and exiting concurrently rarely share a stripe or its cache line.
+    ;; Reserve the 262,144 actor buckets (2 MiB of demand-zero pages, so a lookup among half a million live actors
+    ;; walks about two descriptors) followed by 256 cacheline-separated stripe locks (bucket & 255), so 16..64 workers
+    ;; spawning, looking up and exiting concurrently rarely share a stripe or its cache line.
     (routine "rt_acr_tbl_ensure" () -> (i64)
       (attrs noguard)
       (let* ((tp i64 (sym-addr "acr_tbl_ptr"))
@@ -1595,7 +1624,7 @@
           (set! tbl (load-acq i64 (i64->ptr tp) 0))
           (if (!= tbl 0)
             (progn (call-void "rt_spin_unlock" lk) (ret tbl)))
-          (let ((m i64 (sys mmap 0 540672 3 34 -1 0)))
+          (let ((m i64 (sys mmap 0 2113536 3 34 -1 0)))
             (if (or (<= m 0) (u> m -4096))
               (progn
                 (call-void "rt_spin_unlock" lk)
@@ -1611,8 +1640,8 @@
       (let ((tbl i64 (call "rt_acr_tbl_ensure")))
         (if (== tbl 0) (ret))
         (let* ((lid i64 (and (load i64 (i64->ptr act) 0) 4294967295))
-               (bkt i64 (and lid 65535))
-               (lk i64 (+ (+ tbl 524288) (shl (and bkt 255) 6))))
+               (bkt i64 (and lid 262143))
+               (lk i64 (+ (+ tbl 2097152) (shl (and bkt 255) 6))))
           (call-void "rt_spin_lock" lk)
           (let ((bkts ptr (i64->ptr tbl)))
             (store i64 (i64->ptr act) 160 (loadx i64 bkts bkt 8 0))
@@ -1630,8 +1659,8 @@
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tbl_ptr")) 0)))
         (if (== tbl 0) (ret 0))
         (let* ((lid i64 (and local_id 4294967295))
-               (bkt i64 (and lid 65535))
-               (lk i64 (+ (+ tbl 524288) (shl (and bkt 255) 6))))
+               (bkt i64 (and lid 262143))
+               (lk i64 (+ (+ tbl 2097152) (shl (and bkt 255) 6))))
           (call-void "rt_spin_lock" lk)
           (let ((cur i64 (loadx i64 (i64->ptr tbl) bkt 8 0)))
             (while (!= cur 0)
@@ -1653,8 +1682,8 @@
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tbl_ptr")) 0)))
         (if (== tbl 0) (ret))
         (let* ((lid i64 (and (load i64 (i64->ptr act) 0) 4294967295))
-               (bkt i64 (and lid 65535))
-               (lk i64 (+ (+ tbl 524288) (shl (and bkt 255) 6))))
+               (bkt i64 (and lid 262143))
+               (lk i64 (+ (+ tbl 2097152) (shl (and bkt 255) 6))))
           (call-void "rt_spin_lock" lk)
           (let ((cur i64 (loadx i64 (i64->ptr tbl) bkt 8 0))
                 (prev i64 0))
@@ -2900,6 +2929,7 @@
     ,@(xa-acr-rt-core-msg-pool-maint)
     ,@(xa-acr-rt-core-sparse-snapshot)
     ,@(xa-acr-rt-core-stack-image)
+    ,@(xa-acr-rt-core-stack-attach)
     ,@(xa-acr-rt-core-spawn-args)
     ,@(xa-acr-rt-core-descriptors)
     ,@(xa-acr-rt-core-actor-table)

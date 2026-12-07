@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_rt_core_routines/0]).
 
@@ -1218,6 +1218,15 @@ xa_acr_rt_core_compact_blocks() ->
                         [[mb, i64, [call, "rt_acr_mag_pop", mslot, 0, 8, lk, gb]]],
                         ['if', ['!=', mb, 0], [ret, mb]],
                         [
+                            'if',
+                            ['<', cls, 31],
+                            [
+                                'let',
+                                [[ub, i64, [call, "rt_acr_mag_pop", ['+', mslot, 16], 0, 8, lk, ['+', gb, 8]]]],
+                                ['if', ['!=', ub, 0], [ret, ub]]
+                            ]
+                        ],
+                        [
                             'let*',
                             [[bp, i64, [call, "rt_acr_mag_slot", 124640]], [p, i64, [load, i64, ['i64->ptr', bp], 0]]],
                             [
@@ -1355,34 +1364,27 @@ xa_acr_rt_core_compact_blocks() ->
                     ],
                     [
                         'if',
-                        ['!=', has_free, 0],
+                        ['and', ['!=', has_free, 0], ['==', [load, i64, ['i64->ptr', b], 16], 0]],
                         [
-                            progn,
+                            'let',
+                            [[nb, i64, [call, "rt_acr_cblk_pop_free", ncls]]],
                             [
                                 'if',
-                                ['==', [load, i64, ['i64->ptr', b], 16], 0],
+                                ['!=', nb, 0],
                                 [
-                                    'let',
-                                    [[nb, i64, [call, "rt_acr_cblk_pop_free", ncls]]],
+                                    progn,
+                                    [memcpy, ['i64->ptr', nb], ['i64->ptr', b], used_bytes],
+                                    [store, i64, ['i64->ptr', nb], 0, ncls],
+                                    [store, i64, ['i64->ptr', act], 248, nb],
                                     [
                                         'if',
-                                        ['!=', nb, 0],
-                                        [
-                                            progn,
-                                            [memcpy, ['i64->ptr', nb], ['i64->ptr', b], used_bytes],
-                                            [store, i64, ['i64->ptr', nb], 0, ncls],
-                                            [store, i64, ['i64->ptr', act], 248, nb],
-                                            [
-                                                'if',
-                                                ['!=', newest, 0],
-                                                [store, i64, ['i64->ptr', bp], 0, b],
-                                                ['call-void', "rt_acr_cblk_free", b]
-                                            ]
-                                        ]
-                                    ]
+                                        ['!=', newest, 0],
+                                        [store, i64, ['i64->ptr', bp], 0, b],
+                                        ['call-void', "rt_acr_cblk_free", b]
+                                    ],
+                                    [ret]
                                 ]
-                            ],
-                            [ret]
+                            ]
                         ]
                     ],
                     [
@@ -2294,15 +2296,48 @@ xa_acr_rt_core_stack_image() ->
                     ['set!', prev, fp],
                     ['set!', fp, [load, i64, ['i64->ptr', fp], 0]]
                 ],
-                ['if', ['u>', ['+', ['+', 96, [load, i64, ['i64->ptr', blk], 16]], used], cap], [ret, 0]],
                 [
                     'let*',
                     [
                         [soff, i64, ['+', 64, ['and', ['+', [load, i64, ['i64->ptr', blk], 16], 15], -16]]],
+                        [hkey, i64, ['and', [load, i64, ['i64->ptr', blk], 56], 1099511627775]],
+                        [hinted, i64, [shr, [load, i64, ['i64->ptr', blk], 56], 40]],
+                        [dend, i64, [call, "rt_acr_dimg_store", act, atc, blk, soff, srsp, used, top, ['+', blk, cap]]],
                         [
                             send,
                             i64,
-                            [call, "rt_acr_snap_sparse", atc, ['+', blk, soff], 0, ['+', blk, ['and', ['-', cap, used], -16]]]
+                            [
+                                'if',
+                                ['or', ['!=', dend, 0], ['u>', ['+', ['+', 96, [load, i64, ['i64->ptr', blk], 16]], used], cap]],
+                                0,
+                                [call, "rt_acr_snap_sparse", atc, ['+', blk, soff], 0, ['+', blk, ['and', ['-', cap, used], -16]]]
+                            ]
+                        ]
+                    ],
+                    ['if', ['==', dend, 0], ['call-void', "rt_acr_dimg_learn", hkey, -1]],
+                    [
+                        'if',
+                        ['!=', dend, 0],
+                        [
+                            progn,
+                            [store, i64, ['i64->ptr', blk], 32, used],
+                            [store, i64, ['i64->ptr', blk], 40, top],
+                            [store, i64, ['i64->ptr', blk], 48, soff],
+                            [store, i64, ['i64->ptr', blk], 56, 0],
+                            [store, i64, ['i64->ptr', blk], 24, 1],
+                            [
+                                'if',
+                                ['==', hinted, 0],
+                                [
+                                    'call-void',
+                                    "rt_acr_cblk_shrink",
+                                    act,
+                                    blk,
+                                    [shr, ['+', ['-', dend, blk], 31], 6],
+                                    ['-', dend, blk]
+                                ]
+                            ],
+                            [ret, 1]
                         ]
                     ],
                     ['if', ['==', send, 0], [ret, 0]],
@@ -2363,7 +2398,13 @@ xa_acr_rt_core_stack_image() ->
                 ],
                 [ret, [load, i64, ['i64->ptr', q], 0]]
             ]
-        ],
+        ]
+    ].
+
+%% Emit the release and the re-attach of a stack-detached parked image.
+% local
+xa_acr_rt_core_stack_attach() ->
+    [
         [
             routine,
             "rt_acr_stk_drop",
@@ -2375,11 +2416,10 @@ xa_acr_rt_core_stack_image() ->
                 'let*',
                 [
                     [blk, i64, [load, i64, ['i64->ptr', act], 248]],
-                    [sn, i64, ['+', blk, [load, i64, ['i64->ptr', blk], 48]]],
-                    [os, i64, [call, "rt_acr_snap_word", sn, 18]],
-                    [oe, i64, [call, "rt_acr_snap_word", sn, 19]],
-                    [ob, i64, [call, "rt_acr_snap_word", sn, 20]],
-                    [os_split, i64, [call, "rt_acr_snap_word", sn, 36]]
+                    [os, i64, [call, "rt_acr_dimg_word", act, blk, 18]],
+                    [oe, i64, [call, "rt_acr_dimg_word", act, blk, 19]],
+                    [ob, i64, [call, "rt_acr_dimg_word", act, blk, 20]],
+                    [os_split, i64, [call, "rt_acr_dimg_word", act, blk, 36]]
                 ],
                 [
                     'if',
@@ -2460,13 +2500,21 @@ xa_acr_rt_core_stack_image() ->
                             [x64, i64, ['if', ['==', ['arch-id'], 0], 1, 0]],
                             [slot, i64, ['+', srsp, ['if', ['!=', x64, 0], 40, 0]]]
                         ],
-                        ['if', ['==', nfresh, 0], ['call-void', "rt_acr_clear_tc", ntc]],
-                        [call, "rt_acr_snap_sparse", ntc, ['+', blk, [load, i64, ['i64->ptr', blk], 48]], 1, 0],
                         [
-                            memcpy,
-                            ['i64->ptr', ['-', top, used]],
-                            ['i64->ptr', ['+', blk, [load, i64, ['i64->ptr', blk], 56]]],
-                            used
+                            'if',
+                            ['!=', [load, i64, ['i64->ptr', blk], 8], 0],
+                            ['call-void', "rt_acr_dimg_restore", act, blk, ntc, top, nfresh],
+                            [
+                                progn,
+                                ['if', ['==', nfresh, 0], ['call-void', "rt_acr_clear_tc", ntc]],
+                                [call, "rt_acr_snap_sparse", ntc, ['+', blk, [load, i64, ['i64->ptr', blk], 48]], 1, 0],
+                                [
+                                    memcpy,
+                                    ['i64->ptr', ['-', top, used]],
+                                    ['i64->ptr', ['+', blk, [load, i64, ['i64->ptr', blk], 56]]],
+                                    used
+                                ]
+                            ]
                         ],
                         [
                             while,
@@ -2957,7 +3005,7 @@ xa_acr_rt_core_actor_table() ->
                     ['if', ['!=', tbl, 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret, tbl]]],
                     [
                         'let',
-                        [[m, i64, [sys, mmap, 0, 540672, 3, 34, -1, 0]]],
+                        [[m, i64, [sys, mmap, 0, 2113536, 3, 34, -1, 0]]],
                         [
                             'if',
                             ['or', ['<=', m, 0], ['u>', m, -4096]],
@@ -2985,8 +3033,8 @@ xa_acr_rt_core_actor_table() ->
                     'let*',
                     [
                         [lid, i64, ['and', [load, i64, ['i64->ptr', act], 0], 4294967295]],
-                        [bkt, i64, ['and', lid, 65535]],
-                        [lk, i64, ['+', ['+', tbl, 524288], [shl, ['and', bkt, 255], 6]]]
+                        [bkt, i64, ['and', lid, 262143]],
+                        [lk, i64, ['+', ['+', tbl, 2097152], [shl, ['and', bkt, 255], 6]]]
                     ],
                     ['call-void', "rt_spin_lock", lk],
                     [
@@ -3024,8 +3072,8 @@ xa_acr_rt_core_actor_table() ->
                     'let*',
                     [
                         [lid, i64, ['and', local_id, 4294967295]],
-                        [bkt, i64, ['and', lid, 65535]],
-                        [lk, i64, ['+', ['+', tbl, 524288], [shl, ['and', bkt, 255], 6]]]
+                        [bkt, i64, ['and', lid, 262143]],
+                        [lk, i64, ['+', ['+', tbl, 2097152], [shl, ['and', bkt, 255], 6]]]
                     ],
                     ['call-void', "rt_spin_lock", lk],
                     [
@@ -3068,8 +3116,8 @@ xa_acr_rt_core_actor_table() ->
                     'let*',
                     [
                         [lid, i64, ['and', [load, i64, ['i64->ptr', act], 0], 4294967295]],
-                        [bkt, i64, ['and', lid, 65535]],
-                        [lk, i64, ['+', ['+', tbl, 524288], [shl, ['and', bkt, 255], 6]]]
+                        [bkt, i64, ['and', lid, 262143]],
+                        [lk, i64, ['+', ['+', tbl, 2097152], [shl, ['and', bkt, 255], 6]]]
                     ],
                     ['call-void', "rt_spin_lock", lk],
                     [
@@ -5514,5 +5562,5 @@ xa_acr_rt_core_old_pool_maint() ->
 %% Return Alien-S v2 routines for env config parsing, the refcounted descriptor pool,
 %% 65536-bucket actor hash table, runqueue helpers, and lazy main actor setup.
 xa_acr_rt_core_routines() ->
-    (xa_acr_rt_core_env_and_tc_cleanup() ++ xa_acr_rt_core_slab_alloc() ++ xa_acr_rt_core_slab_release() ++ xa_acr_rt_core_slab_idle() ++ xa_acr_rt_core_tc_pool_get() ++ xa_acr_rt_core_tc_pool_state() ++ xa_acr_rt_core_cap_pool() ++ xa_acr_rt_core_cap_copy() ++ xa_acr_rt_core_old_pool() ++ xa_acr_rt_core_old_pool_maint() ++ xa_acr_rt_core_compact_blocks() ++ xa_acr_rt_core_msg_mag() ++ xa_acr_rt_core_msg_pool() ++ xa_acr_rt_core_msg_pool_maint() ++ xa_acr_rt_core_sparse_snapshot() ++ xa_acr_rt_core_stack_image() ++ xa_acr_rt_core_spawn_args() ++ xa_acr_rt_core_descriptors() ++ xa_acr_rt_core_actor_table() ++ xa_acr_rt_core_timer_heap() ++ xa_acr_rt_core_runqueue_pop() ++ xa_acr_rt_core_peer_wake() ++ xa_acr_rt_core_steal() ++ xa_acr_rt_core_io_wake() ++ xa_acr_rt_core_io_wake_batch() ++ xa_acr_rt_core_main_actor()).
+    (xa_acr_rt_core_env_and_tc_cleanup() ++ xa_acr_rt_core_slab_alloc() ++ xa_acr_rt_core_slab_release() ++ xa_acr_rt_core_slab_idle() ++ xa_acr_rt_core_tc_pool_get() ++ xa_acr_rt_core_tc_pool_state() ++ xa_acr_rt_core_cap_pool() ++ xa_acr_rt_core_cap_copy() ++ xa_acr_rt_core_old_pool() ++ xa_acr_rt_core_old_pool_maint() ++ xa_acr_rt_core_compact_blocks() ++ xa_acr_rt_core_msg_mag() ++ xa_acr_rt_core_msg_pool() ++ xa_acr_rt_core_msg_pool_maint() ++ xa_acr_rt_core_sparse_snapshot() ++ xa_acr_rt_core_stack_image() ++ xa_acr_rt_core_stack_attach() ++ xa_acr_rt_core_spawn_args() ++ xa_acr_rt_core_descriptors() ++ xa_acr_rt_core_actor_table() ++ xa_acr_rt_core_timer_heap() ++ xa_acr_rt_core_runqueue_pop() ++ xa_acr_rt_core_peer_wake() ++ xa_acr_rt_core_steal() ++ xa_acr_rt_core_io_wake() ++ xa_acr_rt_core_io_wake_batch() ++ xa_acr_rt_core_main_actor()).
 
