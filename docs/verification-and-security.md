@@ -305,7 +305,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across the repository (`bench/verify/**/*.lean`), **47** Lean 4 files prove **2,923 public / 3,410 total theorems** with **`0 sorry`** and **`0 axiom`**. `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, and `make verify-crypto`:
+Across the repository (`bench/verify/**/*.lean`), **50** Lean 4 files prove **3,565 public / 4,091 total theorems** with **`0 sorry`** and **`0 axiom`**. `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, and `make verify-crypto`:
 
 | Subsystem | Directory / Files | Files | Public Theorems | Total Theorems | Make Target / Notes |
 |---|---|---:|---:|---:|---|
@@ -318,7 +318,7 @@ Across the repository (`bench/verify/**/*.lean`), **47** Lean 4 files prove **2,
 | **AlienMVC Safety** | [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) | 1 | 128 | 128 | `run_verify.aln --verify-acr-file` |
 | **AlienDB Safety** | [`bench/verify/db/AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean) | 1 | 107 | 129 | `run_verify.aln --verify-acr-file` |
 | **AlienDW Optimizer** | [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) | 1 | 60 | 64 | `run_verify.aln --verify-acr-file` |
-| **Total** | `bench/verify/**/*.lean` | **47** | **2,923** | **3,410** | **`0 sorry`, `0 axiom`** |
+| **Total** | `bench/verify/**/*.lean` | **50** | **3,565** | **4,091** | **`0 sorry`, `0 axiom`** |
 
 ---
 

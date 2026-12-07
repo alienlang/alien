@@ -2192,7 +2192,12 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 					return []any{true, "", tsigs}
 				}
 			} else {
-				allowBig := alAnd(pairp(retK), func() any { return xalnTagP(retK, alSym("struct")) })
+				allowBig := alAnd(
+					pairp(retK),
+					func() any {
+						return alAnd(xalnTagP(retK, alSym("struct")), func() any { return (!alTruthy(xalMvAllI64P(ptypes))) })
+					},
+				)
 				vfacts := xalVlenParamFacts(params, ptypes, nil)
 				rfacts := xalT18RecParamFacts(params, ptypes, xalTenvRmap(tenv1), nil)
 				paramVlens := xalParamVlensList(ptypes, nil)

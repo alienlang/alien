@@ -1150,7 +1150,7 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
                     false -> [true]
                 end
             end
-        ))(t18f(xal_t18a_desugar(Forms0)), nforms(
+        ))(t18f(xal_t18a_desugar(xal_mv_box_forms(Forms0))), nforms(
             case al_truthy(xal_mnorm_needed_p(t18f, nil)) of
                 true -> xal_mnorm_eval(t18f, nil);
                 false -> al_cons(true, t18f)

@@ -105,9 +105,13 @@ function xalRunSelfTestIn(opts, tmpDir) {
       ? (
         al_truthy(xalStT18cLeanErasure())
           ? (
-            ((leanBin === null) || (njobs <= 1n))
-              ? xalRunSelfTestSerial(leanBin, tmpDir)
-              : xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads)
+            al_truthy(xalStMvBoxing())
+              ? (
+                ((leanBin === null) || (njobs <= 1n))
+                  ? xalRunSelfTestSerial(leanBin, tmpDir)
+                  : xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads)
+              )
+              : null
           )
           : null
       )

@@ -88,9 +88,13 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     all_ok = (
         (
             (
-                xal_run_self_test_serial(lean_bin, tmp_dir)
-                if ((lean_bin is None) or (njobs <= 1))
-                else xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
+                (
+                    xal_run_self_test_serial(lean_bin, tmp_dir)
+                    if ((lean_bin is None) or (njobs <= 1))
+                    else xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
+                )
+                if al_truthy(xal_st_mv_boxing())
+                else None
             )
             if al_truthy(xal_st_t18c_lean_erasure())
             else None
