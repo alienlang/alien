@@ -5,7 +5,7 @@
 
   ;; Fills the reusable bitset scratch without allocating a new vector.
   (def- fill ((w !i64-vec) (p i64) (stop i64) (value i64)) -> !i64-vec
-    (if (fx= p stop) w (fill (put w p value) (fx+ p 1) stop value)))
+    (if (fx>= p stop) w (fill (put w p value) (fx+ p 1) stop value)))
 
   ;; A constant Element literal must agree with itself if index and output alias.
   (def- element-indices ((w !i64-vec) (x i64) (y i64) (items i64-vec) (i i64) (hi i64) (support i64)) -> !i64-vec
@@ -16,14 +16,21 @@
       (t
        (let ((v (at items i)))
          (if (and (fixnump v) (or (not (fx= x y)) (fx= i v)) (c/member-of w y v))
-           (let* ((off (fx- v (c/word-origin w y))) (j (fx/ off 60)) (p (fx+ support j))
-                  (bit (fxshl 1 (fxmod off 60))) (bits (fxor (at w p) bit)))
+           (let* ((off (fx- v (c/word-origin w y)))
+                  (j
+                    (cond
+                      ((fx< off 60) 0)
+                      ((fx< off 120) 1)
+                      (t (fx/ off 60))))
+                  (p (fx+ support j))
+                  (bit (fxshl 1 (fx- off (fx* j 60))))
+                  (bits (fxor (at w p) bit)))
              (element-indices (put w p bits) x y items (fx+ i 1) hi support))
            (element-indices (c/remove-value w x i) x y items (fx+ i 1) hi support))))))
 
   ;; Intersects the output with the values of surviving indices.
   (def- element-mask ((w !i64-vec) (v i64) (p i64) (stop i64) (support i64)) -> !i64-vec
-    (if (or (fx= p stop) (c/failed w)) w
+    (if (or (fx>= p stop) (c/failed w)) w
       (let ((bits (at w support)))
         (element-mask (c/restrict-word w v p bits) v (fx+ p 1) stop (fx+ support 1)))))
 
@@ -60,7 +67,7 @@
 
   ;; Visits each word of one projected column, preserving original value-to-head offsets.
   (def- words ((w !i64-vec) (index i64-vec) (area i64) (head i64) (v i64) (origin i64) (p i64) (stop i64) (collect bool)) -> !i64-vec
-    (if (or (fx= p stop) (c/failed w)) w
+    (if (or (fx>= p stop) (c/failed w)) w
       (let ((bits (at w p)))
         (words (literals w index area head v origin bits collect) index area (fx+ head 60) v (fx+ origin 60)
           (fx+ p 1) stop collect))))
@@ -72,22 +79,22 @@
 
   ;; Intersects the live rows with one variable's supported rows, detecting an empty table.
   (def- intersect ((w !i64-vec) (live i64) (tmp i64) (end i64) (any-live i64)) -> !i64-vec
-    (if (fx= tmp end) (if (fx= any-live 0) (c/fail w) w)
+    (if (fx>= tmp end) (if (fx= any-live 0) (c/fail w) w)
       (let ((bits (fxand (at w live) (at w tmp))))
         (intersect (put w live bits) (fx+ live 1) (fx+ tmp 1) end (fxor any-live bits)))))
 
   ;; Records the intersection of every column union, then filters each literal.
-  (def- columns ((w !i64-vec) (vs i64-vec) (index i64-vec) (live i64) (tmp i64) (end i64) (i i64) (collect bool)) -> !i64-vec
+  (def- columns ((w !i64-vec) (vs i64-vec) (index i64-vec) (live i64) (tmp i64) (end i64) (i i64) (n i64) (collect bool)) -> !i64-vec
     (cond
       ((c/failed w) w)
-      ((fx= i (len vs)) (if collect (columns w vs index live tmp end 0 nil) w))
+      ((fx>= i n) (if collect (columns w vs index live tmp end 0 n nil) w))
       (collect
         (columns (intersect (project (fill w tmp end 0) index tmp i (at vs i) t) live tmp end 0)
-          vs index live tmp end (fx+ i 1) t))
-      (t (columns (project w index live i (at vs i) nil) vs index live tmp end (fx+ i 1) nil))))
+          vs index live tmp end (fx+ i 1) n t))
+      (t (columns (project w index live i (at vs i) nil) vs index live tmp end (fx+ i 1) n nil))))
 
   ;; Rebuilds the live bitset at each wake instead of trailing a second mutable table state.
   (def table ((w !i64-vec) (vs i64-vec) (index i64-vec) (rows i64)) -> !i64-vec
     (if (fx= rows 0) (c/fail w)
       (let* ((live (c/cp-scratch w)) (words (fx/ (fx+ rows 59) 60)) (tmp (fx+ live words)))
-        (columns (fill w live tmp 1152921504606846975) vs index live tmp (fx+ tmp words) 0 t)))))
+        (columns (fill w live tmp 1152921504606846975) vs index live tmp (fx+ tmp words) 0 (len vs) t)))))
