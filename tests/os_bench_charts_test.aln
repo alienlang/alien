@@ -1,4 +1,5 @@
-;;; From the repo root: build/alien --lib-dir lib --file tests/os_bench_charts_test.aln --run main
+#!/usr/bin/env alien-run
+;;; From the repo root: build/alien-run --lib-dir lib tests/os_bench_charts_test.aln
 
 (import sh :as sh)
 (import sjson :as json)
@@ -315,6 +316,8 @@
                          "tools/scripts/bench_docs_svg.aln" "bench/alien_os/os_chart.aln"))
     (write-file entry
       (cat src "\n(import bench_docs_os_svg :as os)\n(import os_chart :as chart)\n"
+           ;; Export only the callback so the nested binary honors --call instead of re-running this script.
+           "(export chart-test-driver)\n"
            "(def- render-panels ((dir str) (data map)) -> (list (pair str str))\n"
            "  (os/build-os-responsive-svgs dir (map \"os\" data)))\n"
            "(def chart-test-driver () -> bool (!fs-ro !try)\n"
@@ -328,7 +331,7 @@
     0))
 
 ;; Use a private scratch tree and remove it even on a failing chart assertion.
-(def main () -> i64 (!fs-ro !fs !exec !io !try)
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
   (if (not (and (sh/exec-p "./build/alien") (sh/sys-which "mktemp") (sh/sys-which "chmod") (sh/sys-which "rm")))
     (error "AlienOS charts: missing ./build/alien or POSIX mktemp/chmod/rm (run from repo root after make build/alien)")
     (sh/with-temp-dir "alien-os-charts" run-staged)))
