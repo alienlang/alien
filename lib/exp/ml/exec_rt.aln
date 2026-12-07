@@ -26,7 +26,7 @@
   (import exp.ml.exec_rt_cuda :as erc)
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
-          RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs
+          RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs rtplan-n-casts
           ml-plan-compile! ml-plan-compile-fused! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
           ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
           ml-plan-compile-cpu-via! ml-plan-run-via! ml-plan-free-via!)
@@ -164,7 +164,7 @@
                     (cons 'ok (cons out-ref st2))
                     (let* ((bx (fz/fzplan-block plan))
                            (args (fz/fz-plan-launch-args plan refs out-ref (car rs)))
-                           (em (erl/emit-op st2 (erc/fmt-cuda-launch kid (cops/cuda-op-grid-1d numel bx) (list bx 1 1) args))))
+                           (em (erl/emit-op st2 (erc/fmt-cuda-launch kid (cops/cuda-op-grid-1d (fz/fz-plan-nthreads plan) bx) (list bx 1 1) args))))
                       (cons 'ok (cons out-ref (cdr em)))))))))))))
 
   ;; Lowers a resolved view chain as a zero-copy alias of its base ref or one collapsed copy_strided.
@@ -862,7 +862,7 @@
          (if (eq (car r) 'err)
            r
            (let ((p (cdr r)))
-             (cons 'ok (make-rtplan (at p 0) (at p 1) (at p 2) (at p 3) (at p 4) owner))))))))
+             (cons 'ok (make-rtplan (at p 0) (at p 1) (at p 2) (at p 3) (at p 4) owner 0))))))))
 
   ;; Validates a plan run (owner session, input count) and collects its handles as (ok . (in-hs . donate-hs)).
   ;; Plan ids are per runtime, so a plan compiled for another owner session is refused, never run as a foreign plan.
@@ -1002,15 +1002,22 @@
                          (mp/mp-adamw-step master-params unscaled state lr beta1 beta2 eps wd))))
           (cons 'ok (cons update next))))))
 
-  ;; Compiled PLAN_CREATE handle with output metadata, captured constant handles and the owner token of
-  ;; the runtime session that created it (plan ids are only meaningful inside that runtime).
+  ;; Compiled PLAN_CREATE handle with output metadata, captured constant handles, the owner token of
+  ;; the runtime session that created it, and the lowered CAST op count (for fusion diagnostics).
   (struct RtPlan
     (plan-id i64)
     (n-inputs i64)
     (out-dtypes (list sym))
     (out-shapes (list (list i64)))
     (temp-hs (list i64))
-    (owner str))
+    (owner str)
+    (n-casts i64))
+
+  ;; Counts native CAST verb lines in a lowered plan op list.
+  (def- count-cast-ops ((ops (list str)) (acc i64)) -> i64
+    (if (null ops)
+      acc
+      (count-cast-ops (cdr ops) (if (s/starts-with (car ops) "CAST ") (fx+ acc 1) acc))))
 
   ;; Owner token binding daemon plans to one RtSession: its unique runtime session dir (in-process sessions
   ;; pass their own unique dir). Returning the session's own string keeps the per-run owner check O(1).
@@ -1066,14 +1073,16 @@
                   (let* ((out-regs (car (cdr er)))
                          (st2 (cdr (cdr er)))
                          (n-in (length inputs))
-                         (rp (rt/rt-plan-create sess n-in out-regs (reverse (erl/lowerstate-ops st2)))))
+                         (ops (reverse (erl/lowerstate-ops st2)))
+                         (rp (rt/rt-plan-create sess n-in out-regs ops)))
                     (if (eq (car rp) 'err)
                       (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs st2))))
                         rp)
                       (cons 'ok (make-rtplan (cdr rp) n-in
                                              (ew/collect-out-dtypes outputs nil)
                                              (ew/collect-out-shapes outputs nil)
-                                             (erl/lowerstate-temp-hs st2) (daemon-owner sess)))))))))))))
+                                             (erl/lowerstate-temp-hs st2) (daemon-owner sess)
+                                             (count-cast-ops ops 0)))))))))))))
 
   ;; Runs a compiled daemon RtPlan on realized input Tensors and optional donated Tensors.
   (def ml-plan-run! ((sess rt/RtSession) (plan RtPlan) (inputs (list ten/Tensor))
