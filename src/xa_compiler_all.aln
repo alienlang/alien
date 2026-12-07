@@ -228414,7 +228414,7 @@ lF U2 ^ !lF0 xA8w
        (xa-tr-rec-read-ty nil tys args tps ctx))
       ((and (xa-str-in hn "get-or" "map-get-or") (equal (xa-list-len args) 3))
        (xa-tr-rec-read-ty t tys args tps ctx))
-      (t (xa-tr-builtin-ty hn tys)))))
+      (t (xa-trxu-xf-ty hn0 hn tys ctx)))))
 
 ;; Instantiates a generic function's declared return type from one call site's argument types; nil when the
 ;; result still mentions an unbound type parameter, exactly as an unannotated return does.
@@ -228857,7 +228857,7 @@ lF U2 ^ !lF0 xA8w
     (cond
       (tvar (list (xa-tr-stub-call mrec tp dty args) rty st))
       ((not (null impl)) (list (cons (sym (cdr impl)) args) rty st))
-      (t (xa-tr-rw-bmethod hn args tps ctx st tlow tdisp tp mrec dty rty)))))
+      (t (xa-tr-rw-bmethod hn args tps ctx st tlow tdisp tp mrec (xa-trdyn-disp-ty dty tlow tps ctx) rty)))))
 
 ;; Resolves a trait-method call whose receiver is a structured type through the parameterized impl of its
 ;; constructor: the impl's type parameters are bound from the receiver, every element constraint is enforced,
@@ -228988,7 +228988,7 @@ lF U2 ^ !lF0 xA8w
     (cond
       ((xa-tr-env-has-p hn env) (list (cons (car e) (nth 0 r)) nil (nth 2 r)))
       ((xa-sb-has-p (cat "f:" hn) ctx)
-       (list (cons (car e) (nth 0 r)) (xa-tr-call-ty hn (nth 1 r) (nth 0 r) tps ctx) (nth 2 r)))
+       (xa-trdyn-null-wrap hn r e env tps ctx))
       ((xa-sb-has-p (cat "m:" hn) ctx)
        (xa-tr-rw-method hn (nth 0 r) (nth 1 r) tps ctx (nth 2 r)))
       ((xa-sb-has-p (cat "g:" hn) ctx)
@@ -228996,7 +228996,7 @@ lF U2 ^ !lF0 xA8w
       ((>= (string-find hn "__xat__chk" 0) 0)
        (error (cat "Trait error: forbidden internal compiler name " (cat hn
          ": a template check copy is never callable"))))
-      (t (list (cons (car e) (nth 0 r)) (xa-tr-call-ty hn (nth 1 r) (nth 0 r) tps ctx) (nth 2 r))))))
+      (t (xa-trdyn-null-wrap hn r e env tps ctx)))))
 
 ;; Rewrites a `lambda`, binding its parameters before walking the body. Inside a specialization the parameter and
 ;; return annotations are instantiated at the concrete types.
@@ -229446,8 +229446,8 @@ lF U2 ^ !lF0 xA8w
          (g (cdr (xa-avl-get (cat "g:" fnlow) ctx)))
          (cps (nth 8 g))
          (benv (xa-nth-safe 4 it))
-         (tyenv (xa-trmp-spec-env (if (null benv) (xa-tr-bind-cps cps (nth 2 it) nil) benv) ctx))
-         (rest (if (null benv) (xa-tr-free-tps (nth 10 g) cps nil) nil))
+         (tyenv (xa-trmp-spec-env (if (null benv) (xa-tr-bind-cps cps (nth 2 it) nil) (xa-trdyn-unmark-env (nth 10 g) benv)) ctx))
+         (rest (if (null benv) (xa-tr-free-tps (nth 10 g) cps nil) (xa-trdyn-marked-vars (nth 10 g) benv nil)))
          (effenv (xa-tref-spec-effenv (xa-nth-safe 14 g) (xa-tref-bang-names (nth 11 g) nil) tyenv fnlow ctx))
          (gp (xa-tref-spec-parts g effenv))
          (hps (xa-append-fast (xa-tr-syms rest nil) (xa-tr-eff-syms (xa-tref-undet (nth 11 g) effenv nil) nil)))
@@ -229777,12 +229777,13 @@ lF U2 ^ !lF0 xA8w
 ;; Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 ;; incremental `.xao` builds.
 (def xa-expand-macros-seeded (forms0 ifm)
-  (car (xa-expand-macros-seeded-x forms0 ifm nil nil nil)))
+  (car (xa-expand-macros-seeded-x forms0 ifm nil nil nil nil)))
 
 ;; Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
 ;; (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
-;; the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
-(def xa-expand-macros-seeded-x (forms0 ifm tgen privmap plan-p)
+;; the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`), and the
+;; `xif-sig` items of `sigs` give Pass B the result types of sibling functions (`xa-trxu-seed-sigs`).
+(def xa-expand-macros-seeded-x (forms0 ifm tgen privmap plan-p sigs)
   (cond
     ((and (null ifm) (null tgen)) (xa-tgx-expand-plain forms0 privmap plan-p))
     ((and (null (xa-mac-top-needs-p forms0)) (null (xa-ta-has-alias-p forms0 ifm))
@@ -229794,7 +229795,7 @@ lF U2 ^ !lF0 xA8w
             (pa (cdr pre))
             (lk (if (and plan-p pa) (cdr (xa-tgx-plan res0 privmap (cdr pa))) nil))
             (imp (if (null pa) nil (xa-tgx-inject res0 ifm tgen))))
-       (cons (xa-mod-enforce-privs-opts (if (null pa) res0 (xa-tr-pass-b-x res0 imp (xa-trxu-seed-b tgen (cdr pa)))) nil) lk)))))
+       (cons (xa-mod-enforce-privs-opts (if (null pa) res0 (xa-tr-pass-b-x res0 imp (xa-trxu-seed-sigs sigs ifm (xa-trxu-seed-b tgen (cdr pa))))) nil) lk)))))
 
 ;; Seeded expansion up to (not including) trait Pass B: `(res0 . pa)`, with `pa` the Pass A result or nil;
 ;; `force` runs the trait passes even for a unit whose own forms and interface metas need none.
@@ -237160,6 +237161,60 @@ lF U2 ^ !lF0 xA8w
       (t (error (cat "Module error: " (cat nm
         " is linked as a public function by a template of a separately compiled unit, but its module does not export it")))))))
 
+;; Pass B call-result types of sibling functions (Wave-T20): each plain `xif-sig` stub, its aliases expanded and its
+;; dyn types rewritten to this unit's nominals, is recorded as `xf:<name>`, a fallback `xa-tr-call-ty` reads only
+;; when no local definition answers, so `(read-key (mk-mem) "k")` dispatches on a sibling's `(dyn Source)` result.
+(def xa-trxu-seed-sigs (items ifm ctx)
+  (if (null items)
+    ctx
+    (let ((it (car items)))
+      (xa-trxu-seed-sigs (cdr items) ifm
+        (if (and (xa-xif-item-kind-p it "xif-sig") (stringp (nth 1 it)) (pairp (cdr (cdr (cdr it)))))
+          (xa-trxu-seed-sig (nth 1 it) (nth 3 it) ifm ctx)
+          ctx)))))
+
+;; Records one sibling stub `(def hdr params -> ret ...)` under its interface name and its header name.
+(def xa-trxu-seed-sig (nm stub0 ifm ctx)
+  (let* ((stub1 (if (null ifm) stub0 (let ((ex (xa-expand-type-aliases-if (list stub0) ifm))) (if (pairp ex) (car ex) stub0))))
+         (specs (xa-trdyn-collect (list stub1) nil 'all))
+         (ctx0 (if (null specs) ctx (xa-trdyn-note-noms (xa-trdyn-collect (list stub1) nil ctx) ctx)))
+         (stub (if (null specs) stub1 (xa-trdyn-rw stub1 ctx0)))
+         (hdr (if (and (pairp stub) (pairp (cdr stub))) (nth 1 stub) nil))
+         (sig (if (and (pairp hdr) (null (xa-trxu-plain-hdr-p (cdr hdr)))) nil (xa-trxu-stub-sig stub hdr))))
+    (if (null sig)
+      ctx0
+      (let ((c1 (xa-avl-put (cat "xf:" (string-downcase nm)) sig ctx0))
+            (hn (xa-def-hdr-name hdr)))
+        (if (and (symbolp hn) (not (null hn))) (xa-avl-put (cat "xf:" (string-downcase (str hn))) sig c1) c1)))))
+
+;; `(params ret-or-nil tpset ret)` of a stub with a declared return, the `f:` record shape; nil otherwise.
+(def xa-trxu-stub-sig (stub hdr)
+  (let* ((sig (if (pairp (cdr (cdr stub))) (xa-split-defun-sig (cdr (cdr (cdr stub)))) nil))
+         (tpset (if (pairp hdr) (xa-str-list-to-avl (xa-trxu-hdr-names (cdr hdr) nil) nil) nil))
+         (ret (if (and sig (nth 0 sig)) (nth 1 sig) nil)))
+    (if (null ret) nil (list (nth 2 stub) (if (xa-tr-ty-open-p ret tpset) nil ret) tpset ret))))
+
+;; True when a generic stub header lists only type and effect parameter names (no constraint, no keyword).
+(def xa-trxu-plain-hdr-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (symbolp (car xs)) (not (null (car xs))) (not (equal (at (str (car xs)) 0) 58))) (xa-trxu-plain-hdr-p (cdr xs)))
+    (t nil)))
+
+;; Lowercase names of a plain header's type and effect parameters: a result mentioning either stays open, so it is
+;; instantiated from the call's argument types or left unknown, never recorded with a free `!e`.
+(def xa-trxu-hdr-names (xs acc)
+  (if (null xs) (reverse acc) (xa-trxu-hdr-names (cdr xs) (cons (string-downcase (str (car xs))) acc))))
+
+;; `xa-tr-call-ty` fallback for a name no local definition, constructor or accessor answers: a sibling function's
+;; recorded result (instantiated at the call's argument types when generic), else the builtin's type.
+(def xa-trxu-xf-ty (hn0 hn tys ctx)
+  (let ((xf (xa-avl-get (cat "xf:" hn0) ctx)))
+    (cond
+      ((null xf) (xa-tr-builtin-ty hn tys))
+      ((null (nth 2 (cdr xf))) (nth 1 (cdr xf)))
+      (t (xa-tr-inst-ret (nth 3 (cdr xf)) (nth 0 (cdr xf)) tys (nth 2 (cdr xf)))))))
+
 ;;; xa_comp_tref.aln -- Wave-T18 Pillar B1: effect-polymorphic traits, impl effect arguments and :where effects
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
@@ -238441,10 +238496,17 @@ lF U2 ^ !lF0 xA8w
 (def xa-trdyn-name-p (nm)
   (and (stringp nm) (> (len nm) 5) (equal (sub nm 0 5) " dyn:")))
 
-;; Name of the dyn nominal a raw type denotes (`| dyn:t|` or `(| dyn:t| E ...)`), or nil.
+;; Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
+;; alias expansion writes for `(type A (dyn T))`), or nil.
 (def xa-trdyn-ty-name (ty)
-  (let ((h (cond ((symbolp ty) ty) ((and (pairp ty) (symbolp (car ty))) (car ty)) (t nil))))
+  (let* ((u (xa-trdyn-unref ty))
+         (h (cond ((symbolp u) u) ((and (pairp u) (symbolp (car u))) (car u)) (t nil))))
     (if (and h (xa-trdyn-name-p (string-downcase (str h)))) (string-downcase (str h)) nil)))
+
+;; Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
+;; dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
+(def xa-trdyn-unref (ty)
+  (if (and (xa-tr-struct-ref-p ty) (xa-trdyn-name-p (string-downcase (str (nth 1 ty))))) (nth 1 ty) ty))
 
 ;; Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
 (def xa-trdyn-name-trait (nm)
@@ -238561,6 +238623,14 @@ lF U2 ^ !lF0 xA8w
     ((pairp (car stk)) (xa-trdyn-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) tp))
     ((and (symbolp (car stk)) (not (null (car stk))) (equal (string-downcase (str (car stk))) tp)) t)
     (t (xa-trdyn-mentions-p (cdr stk) tp))))
+
+;; Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
+(def xa-trdyn-has-nom-p (stk)
+  (cond
+    ((null stk) nil)
+    ((pairp (car stk)) (xa-trdyn-has-nom-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    ((and (symbolp (car stk)) (not (null (car stk))) (xa-trdyn-name-p (string-downcase (str (car stk))))) t)
+    (t (xa-trdyn-has-nom-p (cdr stk)))))
 
 ;; Rules O1 to O4 for one trait (supertraits included): one type parameter, every method dispatching on Self in
 ;; its first parameter, Self nowhere else once bound associated types are substituted, object-safe supertraits.
@@ -239011,7 +239081,7 @@ lF U2 ^ !lF0 xA8w
              (sigma (xa-tref-mk-sigma (xa-tref-trec-eps trec) (xa-tref-inst-effs (car ent) (list c) ctx 0) nil))
              (fty (xa-trdyn-method-fty ent dt binds ctx sigma))
              (ps (xa-trdyn-thunk-ps (cdr (nth 1 fty)) 1 nil))
-             (recv (list '__xa_uniq nil (list '__xa_b_vec-ref '__xa_dyn_d 1) nil (list 'quote (list '__xa_dynself c dt))))
+             (recv (list '__xa_uniq nil (list '__xa_b_vec-ref '__xa_dyn_d 1) nil (list 'quote (list '__xa_dynself (xa-trdyn-unmark c) dt c))))
              (body (cons (sym (nth 1 (cdr ent))) (cons recv (xa-tr-binder-syms ps nil))))
              (eff (nth 3 fty))
              (tail (if (xa-tref-pure-sym-p eff) (list body) (list eff body)))
@@ -239049,13 +239119,92 @@ lF U2 ^ !lF0 xA8w
       ((and (xa-tr-abs-p tps) c (xa-tr-ty-open-p c tps))
        (let ((_e (xa-trmp-chk-entailed tlow tdisp (list c) tps ctx)))
          (list (list '__xa_uniq nil (nth 0 re) nil (list 'quote (list '__xa_dynabs nt))) nt (nth 2 re))))
+      ((xa-trdyn-erasable-p c (nth 1 info) tlow tps ctx)
+       (xa-trdyn-rw-pack-c nt nm info tlow tdisp (nth 0 re) (xa-trdyn-mark c) ctx (nth 2 re)))
       ((xa-trdyn-bad-recv-p c tps)
        (error (cat "Type error: pack-dyn needs a statically known receiver type for trait " (cat tdisp "; annotate the operand"))))
       (t (xa-trdyn-rw-pack-c nt nm info tlow tdisp (nth 0 re) c ctx (nth 2 re))))))
 
+;; Tests whether a pack receiver that mentions type variables of an unconstrained generic may pack through the one
+;; generic instance of a blanket impl (`xa-trdyn-mark`): outside a template's check copy, a structured receiver whose
+;; trait and every supertrait resolve through a blanket impl of its constructor with no element constraint (so no
+;; impl body or effect depends on its arguments), and no associated-type binding on the dyn spec (so no slot type
+;; mentions them).
+(def xa-trdyn-erasable-p (c binds tlow tps ctx)
+  (and c (null binds) (null (xa-tr-abs-p tps)) (pairp c) (xa-proper-list-p c) (xa-tr-ty-open-p c tps)
+    (not (null (xa-tr-ty-head c)))
+    (xa-trdyn-free-impls-p (cons tlow (xa-tr-all-supers tlow ctx)) (xa-tr-ty-head c) ctx)))
+
+;; True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
+(def xa-trdyn-free-impls-p (tls head ctx)
+  (if (null tls)
+    t
+    (let ((pr (xa-avl-get (cat "p:" (cat (car tls) (cat "|" head))) ctx)))
+      (and pr (xa-trdyn-cps-free-p (nth 0 (cdr pr))) (xa-trdyn-free-impls-p (cdr tls) head ctx)))))
+
+;; True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
+(def xa-trdyn-cps-free-p (cps)
+  (cond
+    ((null cps) t)
+    ((and (pairp (car cps)) (null (cdr (car cps)))) (xa-trdyn-cps-free-p (cdr cps)))
+    (t nil)))
+
+;; The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
+;; replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
+;; own header parameters instead of fixing them, and its name differs from every concrete instance.
+(def xa-trdyn-mark (c)
+  (cons (car c) (xa-trdyn-marks (cdr c) nil)))
+
+;; One `__xat_any` marker per element of a list.
+(def xa-trdyn-marks (xs acc)
+  (if (null (pairp xs)) acc (xa-trdyn-marks (cdr xs) (cons '__xat_any acc))))
+
+;; Tests whether a type is the `__xat_any` marker.
+(def xa-trdyn-mark-p (x)
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "__xat_any")))
+
+;; The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
+(def xa-trdyn-unmark (c)
+  (if (and (pairp c) (xa-proper-list-p c) (xa-trdyn-some-mark-p (cdr c))) (cons (car c) (xa-trdyn-unmarks (cdr c) nil)) c))
+
+;; Tests whether a list holds a `__xat_any` marker.
+(def xa-trdyn-some-mark-p (xs)
+  (cond ((null (pairp xs)) nil) ((xa-trdyn-mark-p (car xs)) t) (t (xa-trdyn-some-mark-p (cdr xs)))))
+
+;; Each marker of a list replaced by `any`.
+(def xa-trdyn-unmarks (xs acc)
+  (if (null (pairp xs)) (reverse acc) (xa-trdyn-unmarks (cdr xs) (cons (if (xa-trdyn-mark-p (car xs)) 'any (car xs)) acc))))
+
+;; The receiver a blanket-impl method call dispatches on: outside a check copy, a structured receiver open in
+;; `tps` whose constructor's impl of `tlow` constrains no element goes to the impl's generic instance (marked);
+;; any other receiver is returned unchanged.
+(def xa-trdyn-disp-ty (dty tlow tps ctx)
+  (let ((pr (if (and (pairp dty) (xa-proper-list-p dty) (null (xa-tr-abs-p tps)) (xa-tr-ty-open-p dty tps)
+                  (not (null (xa-tr-ty-head dty))))
+              (xa-avl-get (cat "p:" (cat tlow (cat "|" (xa-tr-ty-head dty)))) ctx)
+              nil)))
+    (if (and pr (xa-trdyn-cps-free-p (nth 0 (cdr pr))) (equal (xa-list-len (nth 1 (cdr pr))) (xa-list-len (cdr dty))))
+      (xa-trdyn-mark dty)
+      dty)))
+
+;; Type variables of a blanket-impl template that an instance binds to the marker (its generic header parameters).
+(def xa-trdyn-marked-vars (tvs benv acc)
+  (cond
+    ((null tvs) (reverse acc))
+    ((let ((h (xa-avl-get (car tvs) benv))) (and h (xa-trdyn-mark-p (cdr h)))) (xa-trdyn-marked-vars (cdr tvs) benv (cons (car tvs) acc)))
+    (t (xa-trdyn-marked-vars (cdr tvs) benv acc))))
+
+;; An instance substitution with each marker-bound type variable mapped to itself, so it stays generic.
+(def xa-trdyn-unmark-env (tvs benv)
+  (cond
+    ((null tvs) benv)
+    ((let ((h (xa-avl-get (car tvs) benv))) (and h (xa-trdyn-mark-p (cdr h))))
+     (xa-trdyn-unmark-env (cdr tvs) (xa-avl-put (car tvs) (sym (car tvs)) benv)))
+    (t (xa-trdyn-unmark-env (cdr tvs) benv))))
+
 ;; The concrete-receiver half of `xa-trdyn-rw-pack`.
 (def xa-trdyn-rw-pack-c (nt nm info tlow tdisp e c ctx st)
-  (let* ((cshow (xa-tr-ty-show c))
+  (let* ((cshow (xa-tr-ty-show (xa-trdyn-unmark c)))
          (spec (sub (xa-trdyn-show nt ctx) 1 (- (len (xa-trdyn-show nt ctx)) 1)))
          (_im (if (xa-trmp-has-impl-p tlow (list c) ctx 0) t (xa-trmp-no-impl tdisp (list c) ctx)))
          (trec (xa-trmp-trec tlow ctx))
@@ -239066,7 +239215,7 @@ lF U2 ^ !lF0 xA8w
          (tr (xa-trdyn-thunks (xa-trdyn-slot-order tlow ctx) c dt nm (nth 1 info) ctx st nil))
          (vecf (cons '__xa_b_vec (cons (list 'quote (sym (cat "__struct_" nm))) (cons e (car tr))))))
     (list (list '__xa_uniq nil vecf nil
-            (list 'quote (list '__xa_dynpack nt c (if (xa-str-in-list-p "contra" (xa-tref-trec-vars trec)) nil dt))))
+            (list 'quote (list '__xa_dynpack nt (xa-trdyn-unmark c) (if (xa-str-in-list-p "contra" (xa-tref-trec-vars trec)) nil dt))))
       nt (cdr tr))))
 
 ;; Index of a method in a slot order, or -1.
@@ -239084,7 +239233,7 @@ lF U2 ^ !lF0 xA8w
 ;; sibling's transported template still spells in source form.
 (def xa-trdyn-nominal (x ctx)
   (cond
-    ((not (null (xa-trdyn-ty-name x))) x)
+    ((not (null (xa-trdyn-ty-name x))) (xa-trdyn-unref x))
     ((and (xa-trdyn-head-p x "dyn") (pairp (cdr x))) (xa-trdyn-spec-type (nth 1 x) ctx))
     (t (xa-trdyn-spec-type x ctx))))
 
@@ -239112,14 +239261,32 @@ lF U2 ^ !lF0 xA8w
 
 ;;; ---- markers in Pass B, the checker and the capability checker ------------------------------
 
-;; The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` of a
-;; 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
+;; Types a nullary variant of a generic ADT at its expected type (Wave-T20): the checker gives `(LNil)` the type
+;; `(LSeq any)`, which no dyn element or claiming type parameter accepts, so a call `(C)` whose expected type is
+;; `(Owner T ...)` mentioning a dyn nominal or an open type variable is wrapped in
+;; `(__xa_uniq nil (C) nil '(__xa_dynnull (Owner T ...)))`. Sound because a nullary variant holds no value, so it
+;; inhabits every instance. Otherwise returns the plain call's `(form type state)` built from the rewritten
+;; arguments `r0`.
+(def xa-trdyn-null-wrap (hn r0 e env tps ctx)
+  (let* ((r (list (cons (car e) (nth 0 r0)) (xa-tr-call-ty hn (nth 1 r0) (nth 0 r0) tps ctx) (nth 2 r0)))
+         (vf (if (or (pairp (cdr e)) (xa-tr-env-has-p hn env)) nil (xa-avl-get (cat "vf:" hn) ctx)))
+         (w (if (null vf) nil (xa-trmp-unopt (xa-trmp-want-get tps)))))
+    (if (and vf (null (cdr (cdr (cdr vf)))) (pairp (car (cdr (cdr vf)))) (pairp w) (symbolp (car w))
+          (equal (string-downcase (str (car w))) (car (cdr vf)))
+          (equal (xa-list-len (cdr w)) (xa-list-len (car (cdr (cdr vf)))))
+          (null (xa-trdyn-mentions-p (list w) "__xat_w")) (null (xa-trat-has-proj-p w ctx))
+          (or (xa-tr-ty-open-p w tps) (xa-trdyn-has-nom-p (list w))))
+      (list (list '__xa_uniq nil (nth 0 r) nil (list 'quote (list '__xa_dynnull w))) w (nth 2 r))
+      r)))
+
+;; The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` /
+;; `(__xa_dynnull ...)` of a 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
 (def xa-trdyn-mspec (args)
   (if (and (pairp args) (null (car args)) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (nth 2 args))
         (pairp (cdr (cdr (cdr args)))) (null (cdr (cdr (cdr (cdr args))))))
     (let ((q (nth 3 args)))
       (if (and (xa-trdyn-head-p q "quote") (pairp (cdr q)) (pairp (nth 1 q)) (symbolp (car (nth 1 q))) (not (null (car (nth 1 q))))
-            (xa-str-in (string-downcase (str (car (nth 1 q)))) "__xa_dynpack" "__xa_dynm" "__xa_dynself" "__xa_dynabs"))
+            (xa-str-in (string-downcase (str (car (nth 1 q)))) "__xa_dynpack" "__xa_dynm" "__xa_dynself" "__xa_dynabs" "__xa_dynnull"))
         (nth 1 q)
         nil))
     nil))
@@ -239129,7 +239296,8 @@ lF U2 ^ !lF0 xA8w
   (string-downcase (str (car spec))))
 
 ;; Pass B's local type of a dyn marker form (the form itself is already lowered): the packed nominal, the slot's
-;; `fn` type, the receiver type of a `__xa_dynself` read, or the abstract nominal.
+;; `fn` type, the receiver type of a `__xa_dynself` read (its marked dispatch type when it records one), the abstract
+;; nominal, or a nullary variant's expected type.
 (def xa-trdyn-rw-marker (hd args st)
   (let* ((spec (xa-trdyn-mspec args))
          (k (xa-trdyn-mkind spec)))
@@ -239137,6 +239305,7 @@ lF U2 ^ !lF0 xA8w
       (cond
         ((equal k "__xa_dynabs") (nth 1 spec))
         ((equal k "__xa_dynm") (nth 2 spec))
+        ((and (equal k "__xa_dynself") (pairp (cdr (cdr (cdr spec))))) (nth 3 spec))
         (t (nth 1 spec)))
       st)))
 
@@ -239154,6 +239323,7 @@ lF U2 ^ !lF0 xA8w
          (rhs (nth 1 args)))
     (cond
       ((equal k "__xa_dynpack") (xa-trdyn-eval-pack spec rhs env kstk state dyn))
+      ((equal k "__xa_dynnull") (xa-trdyn-eval-null spec rhs env kstk state dyn))
       ((equal k "__xa_dynm")
        (xa-gtyp-cont (xa-trdyn-raw (nth 2 spec) state) env kstk state
          (xa-trdyn-chk-recv (nth 1 rhs) (xa-trdyn-raw (nth 1 spec) state) env state dyn)))
@@ -239176,6 +239346,37 @@ lF U2 ^ !lF0 xA8w
       (xa-gtyp-cont nt env kstk state (cdr ur))
       (error (cat "Type error in " (cat (vec-ref state 0) (cat ": pack-dyn: the receiver's dyn type "
         (cat (xa-gtyp-fmt-eval dt (car d1) nil) (cat " does not flow into " (xa-gtyp-fmt-eval nt (car d1) nil))))))))))
+
+;; A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
+;; variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
+;; so a marker on anything else keeps the call's own type and the ordinary checks apply.
+(def xa-trdyn-eval-null (spec rhs env kstk state dyn)
+  (let* ((r (xa-gtyp-eval rhs env nil state dyn))
+         (dt (xa-trdyn-raw (nth 1 spec) state))
+         (ct (xa-gtyp-deref (car r) (car (cdr r)))))
+    (xa-gtyp-cont (if (xa-trdyn-null-ok-p rhs ct dt env state) dt (car r)) env kstk state (cdr r))))
+
+;; Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
+;; are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
+;; single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
+;; definition replacing the constructor's name never matches.
+(def xa-trdyn-null-ok-p (rhs ct dt env state)
+  (let ((tname (if (and (pairp dt) (equal (car dt) "g") (pairp (cdr dt)) (stringp (nth 1 dt))) (nth 1 dt) nil)))
+    (and tname (pairp rhs) (symbolp (car rhs)) (not (null (car rhs))) (null (cdr rhs))
+      (null (xa-avl-get (str (car rhs)) (car env)))
+      (or (equal ct (cat "struct:" tname)) (and (pairp ct) (equal (car ct) "g") (equal (nth 1 ct) tname)))
+      (not (null (vec-ref state 1)))
+      (xa-trdyn-null-ctor-p (get (vec-ref state 1) (str (car rhs))) tname (vec-ref state 3)))))
+
+;; Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
+(def xa-trdyn-null-ctor-p (frec tname st0)
+  (let ((b (if (and (pairp frec) (equal (xa-list-len frec) 4) (null (nth 2 frec)) (pairp (nth 3 frec))
+                 (null (cdr (nth 3 frec))))
+             (car (nth 3 frec))
+             nil)))
+    (and (pairp b) (symbolp (car b)) (equal (str (car b)) "__xa_vec_lit") (pairp (cdr b)) (null (cdr (cdr b)))
+      (numberp (nth 1 b)) (not (f64p (nth 1 b)))
+      (equal (xa-sb-get-val (cat "datatag:" (str (nth 1 b))) st0) (cat "struct:" tname)))))
 
 ;; Checks a marker's receiver expression against the type the marker records, like an argument against a
 ;; parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
@@ -279540,7 +279741,7 @@ lF U2 ^ !lF0 xA8w
          (_nchk (xa-mod-chk-nested-modimp forms))
          (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules-if forms ifm) forms))
          (xr (xa-expand-macros-seeded-x mforms (xa-append-fast ifm (xa-xif-pick-dbase-pins items nil))
-               (xa-tgx-pick-items items nil) privmap t))
+               (xa-tgx-pick-items items nil) privmap t items))
          ;; Wave-T14: the private functions this unit's published templates call become linkable symbols.
          (linked (cdr xr))
          (xforms (xa-tgx-globalize (xa-mod-localize-priv-defs (car xr) privmap nil) (xa-tgx-union (nth 1 linked) nil) nil))

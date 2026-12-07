@@ -1690,12 +1690,28 @@ compile-time and runtime performance round.
   effectful source, and adding an effect parameter to an exported trait rejects the constraint shorthand
   (`(c Seq)`, `(a Ord)`) that pure callers may use (rule 10 of Section 3.2). `Ord` (binary `Self`), `Convert` and
   `Cast` (two type parameters) are not object safe, and no caller needs a heterogeneous `Seq` collection.
-- **Compiler follow-ups found by the `prop.aln` prototype** (`src/` was out of Track 3 scope): (1) a trait method
-  call on a value typed by an alias of a `dyn` type, `(type PropCand (dyn Candidate))`, is resolved as a static call
-  (`type  dyn:t does not implement trait t`); (2) inside a constrained template's check copy, and in a generic such as
-  `lseq-map` called from one with a `dyn` type argument, a nullary constructor such as `(LNil)` returned at `(LSeq (dyn T))` types
-  as `(LSeq any)` and is rejected; (3) `pack-dyn` of a receiver type with an unconstrained type variable is refused
-  outside a constrained template, even when a blanket impl covers every instance.
+- **Compiler follow-ups found by the `prop.aln` prototype: fixed in Wave-T20 Track 3.** (1) A trait method call on a
+  value typed by an alias of a `dyn` type, `(type PropCand (dyn Candidate))`, used to resolve as a static call
+  (`type  dyn:t does not implement trait t`). Alias expansion writes the nominal as a `(struct | dyn:t|)` reference,
+  which the dyn receiver test now looks through, so the call dispatches, packs and stays opaque exactly as through the
+  spelled type. (2) Inside a constrained template's check copy, and in a generic such as `lseq-map` re-checked at a
+  `dyn` type argument, a nullary constructor such as `(LNil)` returned at `(LSeq (dyn T))` used to type as
+  `(LSeq any)` and was rejected. Pass B now gives such a call its expected type when that type applies the
+  constructor's own ADT and mentions a dyn nominal or an open type variable (a `__xa_dynnull` marker). The checker
+  honors the marker only when the callee is that ADT's generated nullary constructor (no parameters, a tag-only body
+  no source can spell), so a user definition that reuses the constructor's name never matches: a nullary variant
+  holds no value, so it inhabits every instance. (3) `pack-dyn` of a receiver type with an unconstrained type
+  variable used to be refused outside a constrained template. When the trait and every supertrait resolve through a
+  blanket impl of the receiver's constructor with no element constraint, and the dyn spec binds no associated type,
+  the pack now goes through that impl's one generic instance (its type variables stay header parameters of the
+  generated helper, which also serves a blanket-impl method call on an open receiver such as `(list a)`); a
+  constrained blanket impl is still refused. Separately compiled units also resolve a trait method called directly
+  on a sibling function's result (`(read-key (mk-mem) "k")` with `mk-mem` returning `(dyn Source)` from another
+  unit), because Pass B now reads the result types of sibling `xif-sig` stubs, associated-type bindings and effect
+  parameters included. The `t20_dyn_ergo_*` regression cases cover all four. Still open: a sibling unit's nullary
+  constructor gets no marker (it fails closed with the previous diagnostic), and a dyn type binding an associated
+  type, returned by a function in the trait's own unit, still reads as `any` in another unit even through a typed
+  binder (as before this wave; it works when the packing function lives in a third unit).
 
 ## 14. Documentation Updates
 

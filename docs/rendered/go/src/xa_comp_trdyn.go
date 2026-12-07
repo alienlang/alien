@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -143,6 +143,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Tests whether a lowercase name is one of the two Wave-T18 dyn names a definition, macro or type may not take.
 func xaTrdynReservedNameP(nm any) any {
@@ -162,13 +163,15 @@ func xaTrdynNameP(nm any) any {
 	return (stringp(nm) && (alLen(nm) > 5) && alEqual(alSub(nm, 0, 5), " dyn:"))
 }
 
-// Name of the dyn nominal a raw type denotes (`| dyn:t|` or `(| dyn:t| E ...)`), or nil.
+// Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
+// alias expansion writes for `(type A (dyn T))`), or nil.
 func xaTrdynTyName(ty any) any {
+	u := xaTrdynUnref(ty)
 	h := func() any {
-		if symbolp(ty) {
-			return ty
-		} else if (pairp(ty) && symbolp(alHead(ty))) {
-			return alHead(ty)
+		if symbolp(u) {
+			return u
+		} else if (pairp(u) && symbolp(alHead(u))) {
+			return alHead(u)
 		} else {
 			return nil
 		}
@@ -177,6 +180,16 @@ func xaTrdynTyName(ty any) any {
 		return stringDowncase(alStr(h))
 	} else {
 		return nil
+	}
+}
+
+// Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
+// dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
+func xaTrdynUnref(ty any) any {
+	if (alTruthy(xaTrStructRefP(ty)) && alTruthy(xaTrdynNameP(stringDowncase(alStr(nth(1, ty)))))) {
+		return nth(1, ty)
+	} else {
+		return ty
 	}
 }
 
@@ -387,6 +400,21 @@ func xaTrdynMentionsP(stk any, tp any) any {
 		return true
 	} else {
 		return xaTrdynMentionsP(alTail(stk), tp)
+	}
+}
+
+// Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
+func xaTrdynHasNomP(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else if pairp(alHead(stk)) {
+		return xaTrdynHasNomP(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))))
+	} else if (symbolp(alHead(stk)) &&
+		(!(alHead(stk) == nil)) &&
+		alTruthy(xaTrdynNameP(stringDowncase(alStr(alHead(stk)))))) {
+		return true
+	} else {
+		return xaTrdynHasNomP(alTail(stk))
 	}
 }
 
@@ -1247,7 +1275,7 @@ func xaTrdynThunk(ent any, c any, dt any, nm any, binds any, ctx any, st any) an
 			nil,
 			[]any{alSym("__xa_b_vec-ref"), alSym("__xa_dyn_d"), 1},
 			nil,
-			[]any{alSym("quote"), []any{alSym("__xa_dynself"), c, dt}},
+			[]any{alSym("quote"), []any{alSym("__xa_dynself"), xaTrdynUnmark(c), dt, c}},
 		}
 		body := alCons(alSym(nth(1, alTail(ent))), alCons(recv, xaTrBinderSyms(ps, nil)))
 		eff := nth(3, fty)
@@ -1313,6 +1341,8 @@ func xaTrdynRwPack(args any, env any, tps any, ctx any, st any) any {
 			nt,
 			nth(2, re),
 		}
+	} else if alTruthy(xaTrdynErasableP(c, nth(1, info), tlow, tps, ctx)) {
+		return xaTrdynRwPackC(nt, nm, info, tlow, tdisp, nth(0, re), xaTrdynMark(c), ctx, nth(2, re))
 	} else if alTruthy(xaTrdynBadRecvP(c, tps)) {
 		panic(alCat("Type error: pack-dyn needs a statically known receiver type for trait ", alCat(tdisp, "; annotate the operand")))
 	} else {
@@ -1320,9 +1350,189 @@ func xaTrdynRwPack(args any, env any, tps any, ctx any, st any) any {
 	}
 }
 
+// Tests whether a pack receiver that mentions type variables of an unconstrained generic may pack through the one
+// generic instance of a blanket impl (`xa-trdyn-mark`): outside a template's check copy, a structured receiver whose
+// trait and every supertrait resolve through a blanket impl of its constructor with no element constraint (so no
+// impl body or effect depends on its arguments), and no associated-type binding on the dyn spec (so no slot type
+// mentions them).
+func xaTrdynErasableP(c any, binds any, tlow any, tps any, ctx any) any {
+	return alAnd(
+		c,
+		func() any {
+			return alAnd(
+				(binds == nil),
+				func() any {
+					return alAnd(
+						(xaTrAbsP(tps) == nil),
+						func() any {
+							return alAnd(
+								pairp(c),
+								func() any {
+									return alAnd(
+										xaProperListP(c),
+										func() any {
+											return alAnd(
+												xaTrTyOpenP(c, tps),
+												func() any {
+													return alAnd(
+														(!(xaTrTyHead(c) == nil)),
+														func() any {
+															return xaTrdynFreeImplsP(alCons(tlow, xaTrAllSupers(tlow, ctx)), xaTrTyHead(c), ctx)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
+func xaTrdynFreeImplsP(tls any, head any, ctx any) any {
+	if (tls == nil) {
+		return true
+	} else {
+		pr := xaAvlGet(alCat("p:", alCat(alHead(tls), alCat("|", head))), ctx)
+		return alAnd(
+			pr,
+			func() any {
+				return alAnd(
+					xaTrdynCpsFreeP(nth(0, alTail(pr))),
+					func() any {
+						return xaTrdynFreeImplsP(alTail(tls), head, ctx)
+					},
+				)
+			},
+		)
+	}
+}
+
+// True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
+func xaTrdynCpsFreeP(cps any) any {
+	if (cps == nil) {
+		return true
+	} else if (pairp(alHead(cps)) && (alTail(alHead(cps)) == nil)) {
+		return xaTrdynCpsFreeP(alTail(cps))
+	} else {
+		return nil
+	}
+}
+
+// The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
+// replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
+// own header parameters instead of fixing them, and its name differs from every concrete instance.
+func xaTrdynMark(c any) any {
+	return alCons(alHead(c), xaTrdynMarks(alTail(c), nil))
+}
+
+// One `__xat_any` marker per element of a list.
+func xaTrdynMarks(xs any, acc any) any {
+	if (pairp(xs) == nil) {
+		return acc
+	} else {
+		return xaTrdynMarks(alTail(xs), alCons(alSym("__xat_any"), acc))
+	}
+}
+
+// Tests whether a type is the `__xat_any` marker.
+func xaTrdynMarkP(x any) any {
+	return (symbolp(x) && (!(x == nil)) && alEqual(stringDowncase(alStr(x)), "__xat_any"))
+}
+
+// The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
+func xaTrdynUnmark(c any) any {
+	if (pairp(c) && alTruthy(xaProperListP(c)) && alTruthy(xaTrdynSomeMarkP(alTail(c)))) {
+		return alCons(alHead(c), xaTrdynUnmarks(alTail(c), nil))
+	} else {
+		return c
+	}
+}
+
+// Tests whether a list holds a `__xat_any` marker.
+func xaTrdynSomeMarkP(xs any) any {
+	if (pairp(xs) == nil) {
+		return nil
+	} else if alTruthy(xaTrdynMarkP(alHead(xs))) {
+		return true
+	} else {
+		return xaTrdynSomeMarkP(alTail(xs))
+	}
+}
+
+// Each marker of a list replaced by `any`.
+func xaTrdynUnmarks(xs any, acc any) any {
+	if (pairp(xs) == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrdynUnmarks(
+			alTail(xs),
+			alCons(func() any { if alTruthy(xaTrdynMarkP(alHead(xs))) { return alSym("any") }; return alHead(xs) }(), acc),
+		)
+	}
+}
+
+// The receiver a blanket-impl method call dispatches on: outside a check copy, a structured receiver open in
+// `tps` whose constructor's impl of `tlow` constrains no element goes to the impl's generic instance (marked);
+// any other receiver is returned unchanged.
+func xaTrdynDispTy(dty any, tlow any, tps any, ctx any) any {
+	pr := func() any {
+		if (pairp(dty) &&
+			alTruthy(xaProperListP(dty)) &&
+			(xaTrAbsP(tps) == nil) &&
+			alTruthy(xaTrTyOpenP(dty, tps)) &&
+			(!(xaTrTyHead(dty) == nil))) {
+			return xaAvlGet(alCat("p:", alCat(tlow, alCat("|", xaTrTyHead(dty)))), ctx)
+		} else {
+			return nil
+		}
+	}()
+	if (alTruthy(pr) &&
+		alTruthy(xaTrdynCpsFreeP(nth(0, alTail(pr)))) &&
+		alEqual(xaListLen(nth(1, alTail(pr))), xaListLen(alTail(dty)))) {
+		return xaTrdynMark(dty)
+	} else {
+		return dty
+	}
+}
+
+// Type variables of a blanket-impl template that an instance binds to the marker (its generic header parameters).
+func xaTrdynMarkedVars(tvs any, benv any, acc any) any {
+	if (tvs == nil) {
+		return reverse(acc)
+	} else if alTruthy(func() any {
+		h := xaAvlGet(alHead(tvs), benv)
+		return alAnd(h, func() any { return xaTrdynMarkP(alTail(h)) })
+	}()) {
+		return xaTrdynMarkedVars(alTail(tvs), benv, alCons(alHead(tvs), acc))
+	} else {
+		return xaTrdynMarkedVars(alTail(tvs), benv, acc)
+	}
+}
+
+// An instance substitution with each marker-bound type variable mapped to itself, so it stays generic.
+func xaTrdynUnmarkEnv(tvs any, benv any) any {
+	if (tvs == nil) {
+		return benv
+	} else if alTruthy(func() any {
+		h := xaAvlGet(alHead(tvs), benv)
+		return alAnd(h, func() any { return xaTrdynMarkP(alTail(h)) })
+	}()) {
+		return xaTrdynUnmarkEnv(alTail(tvs), xaAvlPut(alHead(tvs), alSym(alHead(tvs)), benv))
+	} else {
+		return xaTrdynUnmarkEnv(alTail(tvs), benv)
+	}
+}
+
 // The concrete-receiver half of `xa-trdyn-rw-pack`.
 func xaTrdynRwPackC(nt any, nm any, info any, tlow any, tdisp any, e any, c any, ctx any, st any) any {
-	cshow := xaTrTyShow(c)
+	cshow := xaTrTyShow(xaTrdynUnmark(c))
 	spec := alSub(xaTrdynShow(nt, ctx), 1, (alLen(xaTrdynShow(nt, ctx)) - 1))
 	_im := func() any { if alTruthy(xaTrmpHasImplP(tlow, []any{c}, ctx, 0)) { return true }; return xaTrmpNoImpl(tdisp, []any{c}, ctx) }()
 	trec := xaTrmpTrec(tlow, ctx)
@@ -1351,7 +1561,7 @@ func xaTrdynRwPackC(nt any, nm any, info any, tlow any, tdisp any, e any, c any,
 				[]any{
 					alSym("__xa_dynpack"),
 					nt,
-					c,
+					xaTrdynUnmark(c),
 					func() any { if alTruthy(xaStrInListP("contra", xaTrefTrecVars(trec))) { return nil }; return dt }(),
 				},
 			},
@@ -1391,7 +1601,7 @@ func xaTrdynRecvP(tys any) any {
 // sibling's transported template still spells in source form.
 func xaTrdynNominal(x any, ctx any) any {
 	if (!(xaTrdynTyName(x) == nil)) {
-		return x
+		return xaTrdynUnref(x)
 	} else if (alTruthy(xaTrdynHeadP(x, "dyn")) && pairp(alTail(x))) {
 		return xaTrdynSpecType(nth(1, x), ctx)
 	} else {
@@ -1432,8 +1642,48 @@ func xaTrdynRwCall(hn any, args any, tys any, ctx any, st any) any {
 	}
 }
 
-// The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` of a
-// 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
+// Types a nullary variant of a generic ADT at its expected type (Wave-T20): the checker gives `(LNil)` the type
+// `(LSeq any)`, which no dyn element or claiming type parameter accepts, so a call `(C)` whose expected type is
+// `(Owner T ...)` mentioning a dyn nominal or an open type variable is wrapped in
+// `(__xa_uniq nil (C) nil '(__xa_dynnull (Owner T ...)))`. Sound because a nullary variant holds no value, so it
+// inhabits every instance. Otherwise returns the plain call's `(form type state)` built from the rewritten
+// arguments `r0`.
+func xaTrdynNullWrap(hn any, r0 any, e any, env any, tps any, ctx any) any {
+	r := []any{
+		alCons(alHead(e), nth(0, r0)),
+		xaTrCallTy(hn, nth(1, r0), nth(0, r0), tps, ctx),
+		nth(2, r0),
+	}
+	vf := func() any { if (pairp(alTail(e)) || alTruthy(xaTrEnvHasP(hn, env))) { return nil }; return xaAvlGet(alCat("vf:", hn), ctx) }()
+	w := func() any { if (vf == nil) { return nil }; return xaTrmpUnopt(xaTrmpWantGet(tps)) }()
+	if (alTruthy(vf) &&
+		(alTail(alTail(alTail(vf))) == nil) &&
+		pairp(alHead(alTail(alTail(vf)))) &&
+		pairp(w) &&
+		symbolp(alHead(w)) &&
+		alEqual(stringDowncase(alStr(alHead(w))), alHead(alTail(vf))) &&
+		alEqual(xaListLen(alTail(w)), xaListLen(alHead(alTail(alTail(vf))))) &&
+		(xaTrdynMentionsP([]any{w}, "__xat_w") == nil) &&
+		(xaTratHasProjP(w, ctx) == nil) &&
+		(alTruthy(xaTrTyOpenP(w, tps)) || alTruthy(xaTrdynHasNomP([]any{w})))) {
+		return []any{
+			[]any{
+				alSym("__xa_uniq"),
+				nil,
+				nth(0, r),
+				nil,
+				[]any{alSym("quote"), []any{alSym("__xa_dynnull"), w}},
+			},
+			w,
+			nth(2, r),
+		}
+	} else {
+		return r
+	}
+}
+
+// The dyn marker spec `(__xa_dynpack ...)` / `(__xa_dynm ...)` / `(__xa_dynself ...)` / `(__xa_dynabs ...)` /
+// `(__xa_dynnull ...)` of a 4-slot `__xa_uniq` argument list `(nil X nil 'spec)`, or nil.
 func xaTrdynMspec(args any) any {
 	if (pairp(args) &&
 		(alHead(args) == nil) &&
@@ -1454,6 +1704,7 @@ func xaTrdynMspec(args any) any {
 				"__xa_dynm",
 				"__xa_dynself",
 				"__xa_dynabs",
+				"__xa_dynnull",
 			))) {
 			return nth(1, q)
 		} else {
@@ -1470,7 +1721,8 @@ func xaTrdynMkind(spec any) any {
 }
 
 // Pass B's local type of a dyn marker form (the form itself is already lowered): the packed nominal, the slot's
-// `fn` type, the receiver type of a `__xa_dynself` read, or the abstract nominal.
+// `fn` type, the receiver type of a `__xa_dynself` read (its marked dispatch type when it records one), the abstract
+// nominal, or a nullary variant's expected type.
 func xaTrdynRwMarker(hd any, args any, st any) any {
 	spec := xaTrdynMspec(args)
 	k := xaTrdynMkind(spec)
@@ -1481,6 +1733,8 @@ func xaTrdynRwMarker(hd any, args any, st any) any {
 				return nth(1, spec)
 			} else if alEqual(k, "__xa_dynm") {
 				return nth(2, spec)
+			} else if (alEqual(k, "__xa_dynself") && pairp(alTail(alTail(alTail(spec))))) {
+				return nth(3, spec)
 			} else {
 				return nth(1, spec)
 			}
@@ -1504,6 +1758,8 @@ func xaTrdynEvalMarker(args any, env any, kstk any, state any, dyn any) any {
 	rhs := nth(1, args)
 	if alEqual(k, "__xa_dynpack") {
 		return xaTrdynEvalPack(spec, rhs, env, kstk, state, dyn)
+	} else if alEqual(k, "__xa_dynnull") {
+		return xaTrdynEvalNull(spec, rhs, env, kstk, state, dyn)
 	} else if alEqual(k, "__xa_dynm") {
 		return xaGtypCont(
 			xaTrdynRaw(nth(2, spec), state),
@@ -1546,6 +1802,95 @@ func xaTrdynEvalPack(spec any, rhs any, env any, kstk any, state any, dyn any) a
 	} else {
 		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": pack-dyn: the receiver's dyn type ", alCat(xaGtypFmtEval(dt, alHead(d1), nil), alCat(" does not flow into ", xaGtypFmtEval(nt, alHead(d1), nil)))))))
 	}
+}
+
+// A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
+// variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
+// so a marker on anything else keeps the call's own type and the ordinary checks apply.
+func xaTrdynEvalNull(spec any, rhs any, env any, kstk any, state any, dyn any) any {
+	r := xaGtypEval(rhs, env, nil, state, dyn)
+	dt := xaTrdynRaw(nth(1, spec), state)
+	ct := xaGtypDeref(alHead(r), alHead(alTail(r)))
+	return xaGtypCont(
+		func() any { if alTruthy(xaTrdynNullOkP(rhs, ct, dt, env, state)) { return dt }; return alHead(r) }(),
+		env,
+		kstk,
+		state,
+		alTail(r),
+	)
+}
+
+// Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
+// are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
+// single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
+// definition replacing the constructor's name never matches.
+func xaTrdynNullOkP(rhs any, ct any, dt any, env any, state any) any {
+	tname := func() any { if (pairp(dt) && alEqual(alHead(dt), "g") && pairp(alTail(dt)) && stringp(nth(1, dt))) { return nth(1, dt) }; return nil }()
+	return alAnd(
+		tname,
+		func() any {
+			return alAnd(
+				pairp(rhs),
+				func() any {
+					return alAnd(
+						symbolp(alHead(rhs)),
+						func() any {
+							return alAnd(
+								(!(alHead(rhs) == nil)),
+								func() any {
+									return alAnd(
+										(alTail(rhs) == nil),
+										func() any {
+											return alAnd(
+												(xaAvlGet(alStr(alHead(rhs)), alHead(env)) == nil),
+												func() any {
+													return alAnd(
+														(alEqual(ct, alCat("struct:", tname)) ||
+															(pairp(ct) && alEqual(alHead(ct), "g") && alEqual(nth(1, ct), tname))),
+														func() any {
+															return alAnd(
+																(!(alVecRef(state, 1) == nil)),
+																func() any {
+																	return xaTrdynNullCtorP(alGet(alVecRef(state, 1), alStr(alHead(rhs))), tname, alVecRef(state, 3))
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
+func xaTrdynNullCtorP(frec any, tname any, st0 any) any {
+	b := func() any {
+		if (pairp(frec) &&
+			alEqual(xaListLen(frec), 4) &&
+			(nth(2, frec) == nil) &&
+			pairp(nth(3, frec)) &&
+			(alTail(nth(3, frec)) == nil)) {
+			return alHead(nth(3, frec))
+		} else {
+			return nil
+		}
+	}()
+	return (pairp(b) &&
+		symbolp(alHead(b)) &&
+		alEqual(alStr(alHead(b)), "__xa_vec_lit") &&
+		pairp(alTail(b)) &&
+		(alTail(alTail(b)) == nil) &&
+		numberp(nth(1, b)) &&
+		(!(f64p(nth(1, b)))) &&
+		alEqual(xaSbGetVal(alCat("datatag:", alStr(nth(1, b))), st0), alCat("struct:", tname)))
 }
 
 // Checks a marker's receiver expression against the type the marker records, like an argument against a

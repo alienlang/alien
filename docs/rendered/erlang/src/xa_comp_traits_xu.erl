@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 106 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trxu_tdef_name/2, xa_trxu_tdef_name_p/1, xa_trxu_head/1, xa_trxu_pimpl_head_p/1, xa_trxu_tdef_head_p/1, xa_trxu_meta_p/1, xa_trxu_own_traits/2, xa_trxu_pass_a_post/2, xa_trxu_tdef_traits/4, xa_trxu_tdef_methods/5, xa_trxu_tdef_def/4, xa_trxu_drop_tdefs/2, xa_trxu_has_tdefs_p/1, xa_trxu_strip_tdefs/1, xa_trxu_maybe_form_p/2, xa_trxu_any_dmethod_p/1, xa_trxu_spec_table/2, xa_trxu_local_pimpls/3, xa_trxu_pp_recs/3, xa_trxu_p_rec/4, xa_trxu_pub_ivars/2, xa_trxu_pick_defs/3, xa_trxu_bimpl_names/4, xa_trxu_roots_closure/4, xa_trxu_defs_stk/2, xa_trxu_group_links/3, xa_trxu_group_frees/3, xa_trxu_plan_pimpls/8, xa_trxu_refusal/1, xa_trxu_plan_tdefs/7, xa_trxu_plan_xu/6, xa_trxu_seed_tdef/2, xa_trxu_inherit_x/9, xa_trxu_fwd_mrec/2, xa_trxu_param_syms/2, xa_trxu_tdef_known_p/3, xa_trxu_norm_recs/2, xa_trxu_norm_defs/4, xa_trxu_seed_b/2, xa_trxu_owners/3, xa_trxu_seed_pimpl/2, xa_trxu_seed_p1/4, xa_trxu_sym_list_p/1, xa_trxu_seed_pp/3, xa_trxu_split_pp/4, xa_trxu_pimpl_refusal/3, xa_trxu_refused/3, xa_trxu_gen_owner/2, xa_trxu_tname_p/1, xa_trxu_comp_p/1, xa_trxu_comp_loop/3, xa_trxu_owner_p/1, xa_trxu_ivars_p/2, xa_trxu_strs_p/1, xa_trxu_targets_p/1, xa_trxu_bdef_p/2, xa_trxu_bdefs_p/3, xa_trxu_links_p/2, xa_trxu_valid_meta_p/1, xa_trxu_meth_p/1, xa_trxu_iface_inh/3, xa_trxu_inh_walk/4, xa_trxu_find_trait_meta/2, xa_trxu_tdef_methods_of/3, xa_trxu_xinh_stubs/4, xa_trxu_xinh_loop/8, xa_trxu_xinh_stub/4, xa_trxu_stub_params/4, xa_trxu_subst/3, xa_trxu_subst1/3, xa_trxu_bind_of/2, xa_trxu_metas_inh/4, xa_trxu_meta_inh/3, xa_trxu_defaulted_of/3, xa_trxu_form_defaults/2, xa_trxu_mangled_pfx/1, xa_trxu_add_inh/4, xa_trxu_gid_ctx/4, xa_trxu_gid/4, xa_trxu_gen_list/5, xa_trxu_gen_set/2, xa_trxu_ref_map/3, xa_trxu_mentions/3, xa_trxu_reach/3, xa_trxu_push_new/3, xa_trxu_add_all/2, xa_trxu_group_loop/4, xa_trxu_all_gen/2, xa_trxu_scc_members/5, xa_trxu_group_put/2, xa_trxu_order/1, xa_trxu_order_keys/3, xa_trxu_order_vals/3, xa_trxu_anon/3, xa_trxu_replace/5, xa_trxu_delim_p/2, xa_trxu_group_text/4, xa_trxu_index_refs/3, xa_trxu_group_assign/4, xa_trxu_tnames_p/1, xa_trxu_ivar_names/2, xa_trxu_ivars_in_p/2, xa_trxu_targets_comp/3, xa_trxu_pimpl_shape_ok_p/3, xa_trxu_pub_recs/4, xa_trxu_chk_pub_link/3]).
+-export([xa_trxu_tdef_name/2, xa_trxu_tdef_name_p/1, xa_trxu_head/1, xa_trxu_pimpl_head_p/1, xa_trxu_tdef_head_p/1, xa_trxu_meta_p/1, xa_trxu_own_traits/2, xa_trxu_pass_a_post/2, xa_trxu_tdef_traits/4, xa_trxu_tdef_methods/5, xa_trxu_tdef_def/4, xa_trxu_drop_tdefs/2, xa_trxu_has_tdefs_p/1, xa_trxu_strip_tdefs/1, xa_trxu_maybe_form_p/2, xa_trxu_any_dmethod_p/1, xa_trxu_spec_table/2, xa_trxu_local_pimpls/3, xa_trxu_pp_recs/3, xa_trxu_p_rec/4, xa_trxu_pub_ivars/2, xa_trxu_pick_defs/3, xa_trxu_bimpl_names/4, xa_trxu_roots_closure/4, xa_trxu_defs_stk/2, xa_trxu_group_links/3, xa_trxu_group_frees/3, xa_trxu_plan_pimpls/8, xa_trxu_refusal/1, xa_trxu_plan_tdefs/7, xa_trxu_plan_xu/6, xa_trxu_seed_tdef/2, xa_trxu_inherit_x/9, xa_trxu_fwd_mrec/2, xa_trxu_param_syms/2, xa_trxu_tdef_known_p/3, xa_trxu_norm_recs/2, xa_trxu_norm_defs/4, xa_trxu_seed_b/2, xa_trxu_owners/3, xa_trxu_seed_pimpl/2, xa_trxu_seed_p1/4, xa_trxu_sym_list_p/1, xa_trxu_seed_pp/3, xa_trxu_split_pp/4, xa_trxu_pimpl_refusal/3, xa_trxu_refused/3, xa_trxu_gen_owner/2, xa_trxu_tname_p/1, xa_trxu_comp_p/1, xa_trxu_comp_loop/3, xa_trxu_owner_p/1, xa_trxu_ivars_p/2, xa_trxu_strs_p/1, xa_trxu_targets_p/1, xa_trxu_bdef_p/2, xa_trxu_bdefs_p/3, xa_trxu_links_p/2, xa_trxu_valid_meta_p/1, xa_trxu_meth_p/1, xa_trxu_iface_inh/3, xa_trxu_inh_walk/4, xa_trxu_find_trait_meta/2, xa_trxu_tdef_methods_of/3, xa_trxu_xinh_stubs/4, xa_trxu_xinh_loop/8, xa_trxu_xinh_stub/4, xa_trxu_stub_params/4, xa_trxu_subst/3, xa_trxu_subst1/3, xa_trxu_bind_of/2, xa_trxu_metas_inh/4, xa_trxu_meta_inh/3, xa_trxu_defaulted_of/3, xa_trxu_form_defaults/2, xa_trxu_mangled_pfx/1, xa_trxu_add_inh/4, xa_trxu_gid_ctx/4, xa_trxu_gid/4, xa_trxu_gen_list/5, xa_trxu_gen_set/2, xa_trxu_ref_map/3, xa_trxu_mentions/3, xa_trxu_reach/3, xa_trxu_push_new/3, xa_trxu_add_all/2, xa_trxu_group_loop/4, xa_trxu_all_gen/2, xa_trxu_scc_members/5, xa_trxu_group_put/2, xa_trxu_order/1, xa_trxu_order_keys/3, xa_trxu_order_vals/3, xa_trxu_anon/3, xa_trxu_replace/5, xa_trxu_delim_p/2, xa_trxu_group_text/4, xa_trxu_index_refs/3, xa_trxu_group_assign/4, xa_trxu_tnames_p/1, xa_trxu_ivar_names/2, xa_trxu_ivars_in_p/2, xa_trxu_targets_comp/3, xa_trxu_pimpl_shape_ok_p/3, xa_trxu_pub_recs/4, xa_trxu_chk_pub_link/3, xa_trxu_seed_sigs/3, xa_trxu_seed_sig/4, xa_trxu_stub_sig/2, xa_trxu_plain_hdr_p/1, xa_trxu_hdr_names/2, xa_trxu_xf_ty/4]).
 
 %% Name of the template one default method of a trait is published under: the shared naming contract's z-encoded
 %% trait and method base name, in the reserved `__xat_` namespace no source definition can take.
@@ -1708,6 +1708,125 @@ xa_trxu_chk_pub_link(Nm, Pub, Mods) ->
         end) of
             true -> true;
             false -> error(("Module error: " ++ (Nm ++ " is linked as a public function by a template of a separately compiled unit, but its module does not export it")))
+        end
+    end.
+
+%% Pass B call-result types of sibling functions (Wave-T20): each plain `xif-sig` stub, its aliases expanded and its
+%% dyn types rewritten to this unit's nominals, is recorded as `xf:<name>`, a fallback `xa-tr-call-ty` reads only
+%% when no local definition answers, so `(read-key (mk-mem) "k")` dispatches on a sibling's `(dyn Source)` result.
+xa_trxu_seed_sigs(Items, Ifm, Ctx) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> Ctx;
+        false ->
+            It = al_car(Items),
+            xa_trxu_seed_sigs(
+                al_cdr(Items),
+                Ifm,
+                case (al_truthy(xa_xif_item_kind_p(It, "xif-sig")) andalso
+                    is_list(al_nth(1, It)) andalso
+                    al_pairp(al_cdr(al_cdr(al_cdr(It))))) of
+                    true -> xa_trxu_seed_sig(al_nth(1, It), al_nth(3, It), Ifm, Ctx);
+                    false -> Ctx
+                end
+            )
+    end.
+
+%% Records one sibling stub `(def hdr params -> ret ...)` under its interface name and its header name.
+xa_trxu_seed_sig(Nm, Stub0, Ifm, Ctx) ->
+    Stub1 = case (Ifm =:= nil orelse Ifm =:= []) of
+        true -> Stub0;
+        false ->
+            Ex = xa_expand_type_aliases_if([Stub0], Ifm),
+            case (is_list(Ex) andalso Ex =/= []) of
+                true -> al_car(Ex);
+                false -> Stub0
+            end
+    end,
+    Specs = xa_trdyn_collect([Stub1], nil, all),
+    Ctx0 = case (Specs =:= nil orelse Specs =:= []) of
+        true -> Ctx;
+        false -> xa_trdyn_note_noms(xa_trdyn_collect([Stub1], nil, Ctx), Ctx)
+    end,
+    Stub = case (Specs =:= nil orelse Specs =:= []) of
+        true -> Stub1;
+        false -> xa_trdyn_rw(Stub1, Ctx0)
+    end,
+    Hdr = case ((is_list(Stub) andalso Stub =/= []) andalso al_pairp(al_cdr(Stub))) of
+        true -> al_nth(1, Stub);
+        false -> nil
+    end,
+    Sig = case ((is_list(Hdr) andalso Hdr =/= []) andalso al_null(xa_trxu_plain_hdr_p(al_cdr(Hdr)))) of
+        true -> nil;
+        false -> xa_trxu_stub_sig(Stub, Hdr)
+    end,
+    case (Sig =:= nil orelse Sig =:= []) of
+        true -> Ctx0;
+        false ->
+            C1 = xa_avl_put(("xf:" ++ string:lowercase(Nm)), Sig, Ctx0),
+            Hn = xa_def_hdr_name(Hdr),
+            case (is_atom(Hn) andalso (not (Hn =:= nil orelse Hn =:= []))) of
+                true -> xa_avl_put(("xf:" ++ string:lowercase(al_str(Hn))), Sig, C1);
+                false -> C1
+            end
+    end.
+
+%% `(params ret-or-nil tpset ret)` of a stub with a declared return, the `f:` record shape; nil otherwise.
+xa_trxu_stub_sig(Stub, Hdr) ->
+    Sig = case al_pairp(al_cdr(al_cdr(Stub))) of
+        true -> xa_split_defun_sig(al_cdr(al_cdr(al_cdr(Stub))));
+        false -> nil
+    end,
+    Tpset = case (is_list(Hdr) andalso Hdr =/= []) of
+        true -> xa_str_list_to_avl(xa_trxu_hdr_names(al_cdr(Hdr), nil), nil);
+        false -> nil
+    end,
+    Ret = case (al_truthy(Sig) andalso al_truthy(al_nth(0, Sig))) of
+        true -> al_nth(1, Sig);
+        false -> nil
+    end,
+    case (Ret =:= nil orelse Ret =:= []) of
+        true -> nil;
+        false ->
+            [
+                al_nth(2, Stub),
+                case al_truthy(xa_tr_ty_open_p(Ret, Tpset)) of
+                    true -> nil;
+                    false -> Ret
+                end,
+                Tpset,
+                Ret
+            ]
+    end.
+
+%% True when a generic stub header lists only type and effect parameter names (no constraint, no keyword).
+xa_trxu_plain_hdr_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (is_atom(al_car(Xs)) andalso
+            (not al_null(al_car(Xs))) andalso
+            (not (al_at(al_str(al_car(Xs)), 0) =:= 58))) of
+            true -> xa_trxu_plain_hdr_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Lowercase names of a plain header's type and effect parameters: a result mentioning either stays open, so it is
+%% instantiated from the call's argument types or left unknown, never recorded with a free `!e`.
+xa_trxu_hdr_names(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_trxu_hdr_names(al_cdr(Xs), al_cons(string:lowercase(al_str(al_car(Xs))), Acc))
+    end.
+
+%% `xa-tr-call-ty` fallback for a name no local definition, constructor or accessor answers: a sibling function's
+%% recorded result (instantiated at the call's argument types when generic), else the builtin's type.
+xa_trxu_xf_ty(Hn0, Hn, Tys, Ctx) ->
+    Xf = xa_avl_get(("xf:" ++ Hn0), Ctx),
+    case (Xf =:= nil orelse Xf =:= []) of
+        true -> xa_tr_builtin_ty(Hn, Tys);
+        false -> case al_null(al_nth(2, al_cdr(Xf))) of
+            true -> al_nth(1, al_cdr(Xf));
+            false -> xa_tr_inst_ret(al_nth(3, al_cdr(Xf)), al_nth(0, al_cdr(Xf)), Tys, al_nth(2, al_cdr(Xf)))
         end
     end.
 
