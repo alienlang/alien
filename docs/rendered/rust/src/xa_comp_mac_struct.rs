@@ -797,22 +797,37 @@ pub fn xa_contract_result_names(n: Val, idx: Val, acc: Val) -> Val {
 
 /// Emits a persistent vector update through the builtin closure, never the FBIP updater.
 /// The predicate and nonempty guard make the same-element update total on valid input.
+/// A `strbuf` has no `-ref`/`-set` pair and stays appendable when empty, so it is always cloned into a fresh builder
+/// from a `strbuf-to-str` snapshot taken through the builtin closure (never the consuming FBIP `strbuf-to-str`).
 pub fn xa_cc_copy_vec(v: Val, base: Val) -> Val {
-    let pred = string_to_symbol(concat("__xa_b_", concat(base, "p")));
-    let lenop = string_to_symbol(concat("__xa_b_", concat(base, "-len")));
-    let refop = string_to_symbol(concat("__xa_b_", concat(base, "-ref")));
-    let setop = string_to_symbol(concat("__xa_b_", concat(base, "-set")));
-    let idx = if (base == "vec") {
-        vec![sym("if"), vec![sym("__xa_b_fx>"), vec![lenop, v], 1], 1, 0]
+    if (base == "strbuf") {
+        vec![
+            sym("if"),
+            vec![sym("__xa_b_strbufp"), v],
+            vec![
+                sym("__xa_b_strbuf-push-str!"),
+                vec![sym("__xa_b_strbuf-new"), 0],
+                vec![sym("__xa_b_funcall"), sym("__xa_b_strbuf-to-str"), v]
+            ],
+            v
+        ]
     } else {
-        0
-    };
-    vec![
-        sym("if"),
-        vec![sym("and"), vec![pred, v], vec![sym("__xa_b_fx>"), vec![lenop, v], 0]],
-        vec![sym("__xa_b_funcall"), setop, v, idx, vec![refop, v, idx]],
-        v
-    ]
+        let pred = string_to_symbol(concat("__xa_b_", concat(base, "p")));
+        let lenop = string_to_symbol(concat("__xa_b_", concat(base, "-len")));
+        let refop = string_to_symbol(concat("__xa_b_", concat(base, "-ref")));
+        let setop = string_to_symbol(concat("__xa_b_", concat(base, "-set")));
+        let idx = if (base == "vec") {
+            vec![sym("if"), vec![sym("__xa_b_fx>"), vec![lenop, v], 1], 1, 0]
+        } else {
+            0
+        };
+        vec![
+            sym("if"),
+            vec![sym("and"), vec![pred, v], vec![sym("__xa_b_fx>"), vec![lenop, v], 0]],
+            vec![sym("__xa_b_funcall"), setop, v, idx, vec![refop, v, idx]],
+            v
+        ]
+    }
 }
 
 /// Copy the body input, leaving the original handle in scope for `ensures`. Persistent insertion and

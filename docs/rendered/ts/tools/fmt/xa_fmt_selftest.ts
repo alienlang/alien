@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 46 fns, 0 structs | 42 effectful]
-// effects: sys-exec=15
+// [Alien pure view (ts) | 49 fns, 0 structs | 45 effectful]
+// effects: sys-exec=21
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -69,6 +69,8 @@ function xafCollectCmtsLoop(s: string, i: bigint, n: bigint, acc: XafStrlist): X
       } else {
         return reverse(acc);
       }
+    } else if (al_truthy(xafSpliceAtP(s, p, n))) {
+      return xafCollectCmtsLoop(s, al_wrap((p + 2n)), n, acc);
     } else {
       const end = bytesScanAtom(s, p);
       return xafCollectCmtsLoop(s, ((p === end) ? al_wrap((p + 1n)) : end), n, acc);
@@ -105,9 +107,12 @@ export function xafStCase(name: string, src: string, expected: string, flags: re
   } else if ((!(al_truthy(xafCheckCommentsPreserved(src, out))))) {
     print(("[FAIL] " + name + ": comment mismatch"));
     return null;
+  } else if ((!(al_eq(al_bool((!al_truthy(chg))), al_equal(src, out))))) {
+    print(("[FAIL] " + name + ": change flag disagrees with the output bytes"));
+    return null;
   } else {
     const [ok2, chg2, out2] = xafFormatSource(out, flags);
-    if (((ok2 === null) || (!(al_equal(out2, out))))) {
+    if (((ok2 === null) || al_truthy(chg2) || (!(al_equal(out2, out))))) {
       print(("[FAIL] " + name + ": not idempotent\n" + out2));
       return null;
     } else {
@@ -129,7 +134,7 @@ export function xafStCmtOk(name: string, src: string, flags: readonly unknown[])
     return null;
   } else {
     const [ok2, chg2, out2] = xafFormatSource(out, flags);
-    if (((ok2 === null) || (!(al_equal(out2, out))))) {
+    if (((ok2 === null) || al_truthy(chg2) || (!(al_equal(out2, out))))) {
       print(("[FAIL] " + name + ": not idempotent\n  out1:\n" + out + "\n  out2:\n" + out2));
       return null;
     } else {
@@ -1923,6 +1928,139 @@ export function xafRunWaveT12SelfTests(): unknown {
   );
 }
 
+/** Regression: on a mis-indented file `--check` exits 1, `-i` writes exactly the stdout output, and `--check` then passes. */
+// local
+/** @caps (!io !fs !exec) */
+function xafStIndentCli(): unknown {
+  const d0 = sysExec(
+    [
+      "/bin/sh",
+      "-c",
+      "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_in.XXXXXX\") && printf %s \"$d\""
+    ],
+    ""
+  );
+  const d = nth(1n, d0);
+  const self = sysReadlink("/proc/self/exe");
+  const f = (d + "/mis.aln");
+  const _w = writeFile(f, "(module m\n(def g ()\n        1))\n");
+  const rCheck = sysExec([self, "--check", f], "");
+  const rOut = sysExec([self, f], "");
+  const rFix = sysExec([self, "-i", f], "");
+  const fixed = readFile(f);
+  const rAgain = sysExec([self, "--check", f], "");
+  const _rm = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; rm -rf -- \"$1\"", "_", d], "");
+  const ok = (
+    al_bool((nth(0n, d0) === 0n)) &&
+    (
+      al_bool((nth(0n, rCheck) === 1n)) &&
+      (
+        al_bool((stringFind(nth(1n, rCheck), "[DIFF]", 0n) >= 0n)) &&
+        (
+          al_bool((nth(0n, rOut) === 0n)) &&
+          (
+            al_equal(nth(1n, rOut), "(module m\n  (def g ()\n    1))\n") &&
+            (
+              al_bool((nth(0n, rFix) === 0n)) &&
+              (al_equal(fixed, nth(1n, rOut)) && al_bool((nth(0n, rAgain) === 0n)))
+            )
+          )
+        )
+      )
+    )
+  );
+  print(((al_truthy(ok) ? "  [PASS] " : "[FAIL] ") + "indent-cli-check-exit-1-and-in-place-matches-stdout"));
+  return ok;
+}
+
+/**
+ * Regression (`--check` passed mis-indented files): every mode canonicalizes structural indentation, moving top-level
+ * forms, module bodies and definition bodies to the emitter's columns while header continuations, deeper layout and
+ * the bytes of multi-line literals stay as written, in small files and in large streamed ones.
+ */
+// local
+/** @caps (!io !fs !exec) */
+function xafStIndentCanon(): unknown {
+  const all = [true, true, true, true, null, null];
+  const big = xafStRepeat(300n, "(def pad (x)\n  (list x x))\n", null);
+  return xafAllPass(
+    xafStCase("indent-def-body-over-indented", "(def f ()\n        1)\n", "(def f ()\n  1)\n", all),
+    xafStCase("indent-module-items-and-docblock-at-column-0", "(module m\n;; Doc.\n(def- g ((x i64)) -> bool\n  (fx> x 0)))\n", "(module m\n  ;; Doc.\n  (def- g ((x i64)) -> bool\n    (fx> x 0)))\n", all),
+    xafStCase("indent-module-def-body-over-indented", "(module m\n  (def- k ((s str)) -> bool\n            (and (p s) (q s))))\n", "(module m\n  (def- k ((s str)) -> bool\n    (and (p s) (q s))))\n", all),
+    xafStCase("indent-top-level-form-and-comment", "  ;; Note.\n  (def f () 1)\n\n   (def g ()\n     2)\n", ";; Note.\n(def f () 1)\n\n(def g ()\n  2)\n", all),
+    xafStCase("indent-shifted-module-carries-its-definitions", "  (module m\n    (def f ()\n      1))\n", "(module m\n  (def f ()\n    1))\n", all),
+    xafStCase("indent-shift-keeps-inner-layout-and-literal-bytes", "(def f ()\n      (list \"a\n  b\"\n            2))\n", "(def f ()\n  (list \"a\n  b\"\n        2))\n", all),
+    xafStCase("indent-def-comments-and-defmacro-body", "(defmacro m (x)\n      x)\n(def f ()\n      ;; Lead.\n  1\n    ;; Trail.\n  )\n", "(defmacro m (x)\n  x)\n(def f ()\n  ;; Lead.\n  1\n  ;; Trail.\n  )\n", all),
+    xafStUnchanged(
+      "indent-header-continuations-and-deeper-layout-kept",
+      "(def f ((a i64)\n       (b i64))\n    -> i64 !io\n  (if (fx> a b)\n        a\n     b))\n",
+      all
+    ),
+    xafStCase("indent-then-flatten", "(def f ()\n      (let ((a 1))\n        (let ((b 2))\n          (+ a b))))\n", "(def f ()\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all),
+    xafStCaseWithPrefix("indent-streamed-large-file", big, "(def h ()\n   (list 1 2))\n", "(def h ()\n  (list 1 2))\n", all),
+    xafStIndentCli()
+  );
+}
+
+/**
+ * Regression (review of the Section 5c pass): `,@` is one reader token, so a following bar opens a |symbol| literal. The
+ * raw scanners read `@|` as a plain atom, so re-indenting rewrote multi-line literal bytes after `,@|...|` (also when a
+ * flatten moved such a span), and a `;` inside `,@|a;b|` read as a comment (paren breaks, false comment drift).
+ */
+// local
+/** @caps (!io !fs !exec) */
+function xafStSpliceLiterals(): unknown {
+  const all = [true, true, true, true, null, null];
+  return xafAllPass(
+    xafStCase("splice-bar-literal-reindent-keeps-literal-bytes", "(def f ()\n      `(list ,@|foo\n    bar|))\n", "(def f ()\n  `(list ,@|foo\n    bar|))\n", all),
+    xafStCase("splice-bar-quote-does-not-desync-later-string", "(def f ()\n      `(list ,@|a \"|)\n      \"real\n    string\")\n", "(def f ()\n  `(list ,@|a \"|)\n  \"real\n    string\")\n", all),
+    xafStCase("splice-bar-semicolon-is-not-a-comment-cond", "(def f (x) (if x `(,@|a;b|) (if (not x) 1 2)))\n", "(def f (x)\n  (cond\n    (x `(,@|a;b|))\n    ((not x) 1)\n    (t 2)))\n", all),
+    xafStCase("splice-bar-semicolon-is-not-a-comment-letstar", "(def f () (let ((x `(list ,@|a;b|))) (let ((y 1)) x)))\n", "(def f ()\n  (let* ((x `(list ,@|a;b|))\n         (y 1))\n    x))\n", all),
+    xafStCase("splice-bar-literal-survives-flatten-move", "(def f ()\n  (let ((a 1))\n    (let ((b `(,@|x\n  y|)))\n      (list a b))))\n", "(def f ()\n  (let* ((a 1)\n         (b `(,@|x\n  y|)))\n    (list a b)))\n", all),
+    (() => {
+      const ok = (
+        al_equal(xafScanMode(",@|foo", 0n, 6n, null, null), 124n)
+          ? (
+            (xafScanMode("a,@|f|", 0n, 6n, null, null) === null)
+              ? (
+                (xafScanMode(", @|foo", 0n, 7n, null, null) === null)
+                  ? (
+                    (xafScanMode("a@|foo", 0n, 6n, null, null) === null)
+                      ? (
+                        (xafLineHasCmtLoop("`(,@|a;b|)", 0n, 10n, null, null) === null)
+                          ? (
+                            al_truthy(xafLineHasCmtLoop("`(,@a ;b", 0n, 8n, null, null))
+                              ? al_equal(xafCollectCmtsLoop("`(,@|a;b|) ; real", 0n, 17n, null), ["; real"])
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      print(((al_truthy(ok) ? "  [PASS] " : "[FAIL] ") + "splice-token-raw-scanners-match-reader"));
+      return ok;
+    })(),
+    (() => {
+      const ok = (
+        al_truthy(xafIndSameFormsP("(a\n      b)", "(a\n  b)"))
+          ? (
+            al_bool((!(al_truthy(xafIndSameFormsP("(f |a\n  b|)", "(f |a\nb|)"))))) &&
+            al_bool((!(al_truthy(xafIndSameFormsP("(f \"a\n  b\")", "(f \"a\nb\")")))))
+          )
+          : null
+      );
+      print(((al_truthy(ok) ? "  [PASS] " : "[FAIL] ") + "indent-normalize-one-reader-backstop"));
+      return ok;
+    })()
+  );
+}
+
 /** Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery. */
 /** @caps (!io !fs !exec !try) */
 export function xafRunSelfTest(): unknown {
@@ -1930,6 +2068,8 @@ export function xafRunSelfTest(): unknown {
     xafStCoreRewrites(),
     xafStCoreScoping(),
     xafStCoreReader(),
+    xafStIndentCanon(),
+    xafStSpliceLiterals(),
     xafStAtomicGuards(),
     xafStShebangEofStdout(),
     xafStCliDiscoveryModes(),
@@ -1948,7 +2088,7 @@ export function xafRunSelfTest(): unknown {
     xafRunWaveT18SelfTests()
   );
   if (al_truthy(ok)) {
-    print("[PASS] alien-fmt self-test: 281/281 cases passed");
+    print("[PASS] alien-fmt self-test: 299/299 cases passed");
     return 0n;
   } else {
     print("[FAIL] alien-fmt self-test failed");

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 60 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -46,6 +46,10 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 function al_vec_get_or(v: any, i: any, d: any): any { // negative i counts from the end; out of range returns default
   if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
@@ -1273,8 +1277,273 @@ export function xafCheckedOut(sbPfx: string, out: string): unknown {
   }
 }
 
-/** Public formatting pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors. */
+/** Leading horizontal whitespace bytes (space, tab, CR) that indentation replaces. */
+// local
+function xafIndHwsP(c: bigint): boolean {
+  return (al_bool((c === 32n)) || (al_bool((c === 9n)) || al_bool((c === 13n))));
+}
+
+/** True when only horizontal whitespace separates offset `pos` from the start of its line. */
+// local
+function xafIndLeadP(src: string, pos: bigint): boolean {
+  if ((pos <= 0n)) {
+    return true;
+  } else if ((al_at(src, al_wrap((pos - 1n))) === 10n)) {
+    return true;
+  } else if (al_truthy(xafIndHwsP(al_at(src, al_wrap((pos - 1n)))))) {
+    return xafIndLeadP(src, al_wrap((pos - 1n)));
+  } else {
+    return null;
+  }
+}
+
+/** First offset in [i, end) that is not horizontal whitespace, or `end`. */
+// local
+function xafIndSkipHws(src: string, i: bigint, end: bigint): bigint {
+  if (((i < end) && al_truthy(xafIndHwsP(al_at(src, i))))) {
+    return xafIndSkipHws(src, al_wrap((i + 1n)), end);
+  } else {
+    return i;
+  }
+}
+
+/**
+ * Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
+ * shift `pd` of the enclosing span already puts it there.
+ */
+// local
+function xafIndGapEdits(src: string, i: bigint, end: bigint, target: bigint, pd: bigint, acc: readonly (readonly unknown[])[]): readonly (readonly unknown[])[] {
+  const p = xafIndSkipHws(src, i, end);
+  if ((p >= end)) {
+    return reverse(acc);
+  } else if ((!(al_at(src, p) === 59n))) {
+    return xafIndGapEdits(src, al_wrap((p + 1n)), end, target, pd, acc);
+  } else {
+    const nl = bytesFindByte(src, p, 10n);
+    const eol = (((nl < 0n) || (nl > end)) ? end : nl);
+    const delta = al_wrap((target - al_wrap((p - al_wrap((xafFindLastNl(src, al_wrap((p - 1n))) + 1n))))));
+    const rec = ((!(delta === pd)) ? xafIndLeadP(src, p) : null);
+    return xafIndGapEdits(src, eol, end, target, pd, (al_truthy(rec) ? cons([p, eol, delta], acc) : acc));
+  }
+}
+
+/**
+ * Shift spans for the body items of a module (`mod-p`) or definition and the comments around them, in source order:
+ * each line-leading item goes to `target` unless the enclosing shift `pd` already puts it there, and a module's
+ * definitions recurse with their own shift. `prev` ends the preceding item; `close` is the closing paren.
+ */
+// local
+function xafIndItemsLoop(src: string, items: unknown, prev: bigint, close: bigint, target: bigint, pd: bigint, modP: boolean, acc: readonly (readonly unknown[])[]): readonly (readonly unknown[])[] {
+  if ((items === null)) {
+    return xafRevAppend(acc, xafIndGapEdits(src, prev, close, target, pd, null));
+  } else {
+    const nd = xafItemNode(head(items));
+    const st = xafNodeStart(nd);
+    const cm = xafIndGapEdits(src, prev, st, target, pd, null);
+    const lead = xafIndLeadP(src, st);
+    const delta = al_wrap((target - xafNodeCol(nd)));
+    const own = ((al_truthy(lead) && (!(delta === pd))) ? [[st, xafNodeEnd(nd), delta]] : null);
+    const inner = ((al_truthy(lead) && al_truthy(modP)) ? xafIndBodyEdits(src, nd, target, delta, null) : null);
+    return xafIndItemsLoop(src, tail(items), xafNodeEnd(nd), close, target, pd, modP, xafRevAppend(xafAppend(own, inner), xafRevAppend(cm, acc)));
+  }
+}
+
+/**
+ * Shift spans for the body of a definition, or of a `(module ...)` when `top-p`, whose head now starts at column
+ * `ncol` after its own lines moved by `pd`; any other form yields none.
+ */
+// local
+function xafIndBodyEdits(src: string, nd: readonly unknown[], ncol: bigint, pd: bigint, topP: boolean): readonly (readonly unknown[])[] {
+  const hn = xafListHeadLow(nd);
+  const items = ((hn === null) ? null : al_at(nd, 1n));
+  const close = al_wrap((xafNodeEnd(nd) - 1n));
+  if (((items === null) || (tail(items) === null) || (tail(tail(items)) === null))) {
+    return null;
+  } else if (al_equal(hn, "module")) {
+    if (al_truthy(topP)) {
+      return xafIndItemsLoop(src, tail(tail(items)), xafNodeEnd(xafItemNode(head(tail(items)))), close, al_wrap((ncol + 2n)), pd, true, null);
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(xafDefunHeadP(hn)) || al_equal(hn, "defmacro"))) {
+    const params = head(tail(tail(items)));
+    const rest = tail(tail(tail(items)));
+    const [hdr, body] = (al_equal(hn, "defmacro") ? [null, rest] : xafSkipDefunHeader(rest));
+    const lastHdr = ((hdr === null) ? params : head(reverse(hdr)));
+    return xafIndItemsLoop(src, body, xafNodeEnd(xafItemNode(lastHdr)), close, al_wrap((ncol + 2n)), pd, null, null);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Shift spans for one top-level item that starts its line: the item moves to column 0, then its body is checked. An
+ * atom on the first line that starts with `#!` stays put, since at byte 0 it would become a shebang.
+ */
+// local
+function xafIndTopEdits(src: string, nd: readonly unknown[]): readonly (readonly unknown[])[] {
+  const st = xafNodeStart(nd);
+  const col = xafNodeCol(nd);
+  if (((!(al_truthy(xafIndLeadP(src, st)))) ||
+    ((st === col) &&
+      (al_wrap((st + 1n)) < al_len(src)) &&
+      (al_at(src, st) === 35n) &&
+      (al_at(src, al_wrap((st + 1n))) === 33n)))) {
+    return null;
+  } else {
+    return xafAppend(
+      ((col === 0n) ? null : [[st, xafNodeEnd(nd), al_wrap((0n - col))]]),
+      xafIndBodyEdits(src, nd, 0n, al_wrap((0n - col)), true)
+    );
+  }
+}
+
+/** Record `delta` for every line that starts in [ls, end). */
+// local
+function xafIndMarkLines(src: string, ls: bigint, end: bigint, delta: bigint, m: ReadonlyMap<bigint, bigint>): ReadonlyMap<bigint, bigint> {
+  if ((ls >= end)) {
+    return m;
+  } else {
+    const nl = bytesFindByte(src, ls, 10n);
+    if ((nl < 0n)) {
+      return mapPut(m, ls, delta);
+    } else {
+      return xafIndMarkLines(src, al_wrap((nl + 1n)), end, delta, mapPut(m, ls, delta));
+    }
+  }
+}
+
+/** Fold shift spans (outer before inner, so a nested span wins) into a map from line start offset to delta. */
+// local
+function xafIndLineMap(src: string, spans: readonly (readonly unknown[])[], m: ReadonlyMap<bigint, bigint>): ReadonlyMap<bigint, bigint> {
+  if ((spans === null)) {
+    return m;
+  } else {
+    const sp = head(spans);
+    return xafIndLineMap(src, tail(spans), xafIndMarkLines(src, al_wrap((xafFindLastNl(src, al_wrap((al_at(sp, 0n) - 1n))) + 1n)), al_at(sp, 1n), al_at(sp, 2n), m));
+  }
+}
+
+/**
+ * Collect the line deltas of every top-level form and comment, parsing one form at a time inside its own arena so
+ * large files never hold a whole CST; the symbol err on a reader error.
+ */
+// local
+function xafIndScanLoop(src: string, pos: bigint, n: bigint, ls: bigint, m: ReadonlyMap<bigint, bigint>): unknown {
+  const step = (() => {
+    const [st, it, nextPos, nextLs] = xafParseOneLoop(src, pos, n, ls, null, null, null);
+    if (al_eq(st, sym("eof"))) {
+      return [sym("eof"), xafIndGapEdits(src, pos, n, 0n, 0n, null), 0n, 0n];
+    } else if (al_eq(st, sym("err"))) {
+      return [sym("err"), null, 0n, 0n];
+    } else {
+      const nd = xafItemNode(it);
+      return [
+        sym("ok"),
+        xafAppend(xafIndGapEdits(src, pos, xafNodeStart(nd), 0n, 0n, null), xafIndTopEdits(src, nd)),
+        nextPos,
+        nextLs
+      ];
+    }
+  })();
+  if (al_eq(al_at(step, 0n), sym("err"))) {
+    return sym("err");
+  } else if (al_eq(al_at(step, 0n), sym("eof"))) {
+    return xafIndLineMap(src, al_at(step, 1n), m);
+  } else {
+    return xafIndScanLoop(src, al_at(step, 2n), n, al_at(step, 3n), xafIndLineMap(src, al_at(step, 1n), m));
+  }
+}
+
+/**
+ * Rewrite the leading whitespace of each line in `m` by its delta (clamped at column 0). Lines that start inside a
+ * multi-line string or |symbol| literal and whitespace-only lines stay byte-identical.
+ */
+// local
+function xafIndApplyLoop(src: string, i: bigint, n: bigint, m: ReadonlyMap<bigint, bigint>, instr: unknown, acc: XafStrlist): string {
+  if ((i >= n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const nl = bytesFindByte(src, i, 10n);
+    const lend = ((nl < 0n) ? n : nl);
+    const nxt = ((nl < 0n) ? n : al_wrap((nl + 1n)));
+    const instr2 = xafScanMode(src, i, lend, instr, null);
+    const d = (al_truthy(xafLitP(instr)) ? 0n : al_map_get_or(m, i, 0n));
+    const p = ((d === 0n) ? lend : xafIndSkipHws(src, i, lend));
+    if ((p >= lend)) {
+      return xafIndApplyLoop(src, nxt, n, m, instr2, cons(al_sub(src, i, nxt), acc));
+    } else {
+      const w = al_wrap((al_wrap((p - i)) + d));
+      return xafIndApplyLoop(src, nxt, n, m, instr2, cons((xafSpaces(((w < 0n) ? 0n : w)) + al_sub(src, p, nxt)), acc));
+    }
+  }
+}
+
+/**
+ * One-Reader backstop for Section 5c: true when the re-indented text reads to exactly the forms of the source under the
+ * builtin reader (both parse, same AST), so a scanner/reader disagreement can never silently change a literal.
+ */
+export function xafIndSameFormsP(a: string, b: string): boolean {
+  {
+    // with-arena
+    const ra = tryParseLisp(a);
+    const rb = tryParseLisp(b);
+    return (
+      al_eq(al_at(ra, 0n), sym("ok")) &&
+      (al_eq(al_at(rb, 0n), sym("ok")) && al_equal(al_at(ra, 1n), al_at(rb, 1n)))
+    );
+  }
+}
+
+/**
+ * Canonicalize structural indentation: nil when `src` already conforms (no byte would change), the symbol err when it
+ * does not parse, the symbol drift when re-indenting would change what the reader sees (fail closed), else the
+ * re-indented text (identical tokens, comments and literals; only line-leading whitespace changes).
+ */
+export function xafIndentNormalize(src: string): unknown {
+  const n = al_len(src);
+  const sbEnd = xafShebangEnd(src);
+  const start = (((sbEnd > 0n) && (al_at(src, al_wrap((sbEnd - 1n))) === 10n)) ? al_wrap((sbEnd - 1n)) : sbEnd);
+  const m = xafIndScanLoop(src, start, n, sbEnd, new Map());
+  if (al_eq(m, sym("err"))) {
+    return sym("err");
+  } else if ((al_len(m) === 0n)) {
+    return null;
+  } else {
+    const out = xafIndApplyLoop(src, sbEnd, n, m, null, [al_sub(src, 0n, sbEnd)]);
+    if (al_equal(out, src)) {
+      return null;
+    } else if (al_truthy(xafIndSameFormsP(src, out))) {
+      return out;
+    } else {
+      return sym("drift");
+    }
+  }
+}
+
+/**
+ * Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
+ * stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
+ */
 export function xafFormatSource(src: string, flags: readonly unknown[]): unknown {
+  const norm = xafIndentNormalize(src);
+  if (al_eq(norm, sym("drift"))) {
+    return [null, "internal error: indentation normalization would change the program (scanner/reader disagreement)", null];
+  } else if (((norm === null) || al_eq(norm, sym("err")))) {
+    return xafFormatFlatten(src, flags);
+  } else {
+    const [ok, chg, out] = xafFormatFlatten(norm, flags);
+    if ((ok === null)) {
+      return [ok, chg, out];
+    } else {
+      return [true, al_bool((!(al_equal(src, out)))), out];
+    }
+  }
+}
+
+/** Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors. */
+// local
+function xafFormatFlatten(src: string, flags: readonly unknown[]): unknown {
   const n = al_len(src);
   if ((al_truthy(al_vec_get_or(flags, 4n, null)) || (n <= 4096n))) {
     return xafFormatFull(src, flags);

@@ -7,7 +7,8 @@
 ;;;   4. Identical-else then-if guards -> (if (and ...) ...)
 ;;;   5. Opt-in (--fold-macros) deterministic Tier 1 & Tier 2 macro folding
 ;;;   6. Opt-in (--discover-macros) deterministic Plotkin anti-unification + MDL discovery
-;;; Preserves all comments, string literals, quotes, #(...) vectors, and untouched spans.
+;;; Preserves all comments, string literals, quotes, #(...) vectors, and untouched spans; only the structural indentation of
+;;; top-level forms, module bodies and definition bodies is canonicalized (Section 5c, xa_fmt_emit.aln).
 
 ;;; ============================================================================
 ;;; Section 1: Pure Macros & Low-level Byte / String / List Utilities
@@ -147,6 +148,11 @@
     ((xaf-delim-p c) nil)
     (t 1)))
 
+;; True when s[i] starts the two-byte `,@` reader token before `end`. Like parse-lisp, the scanners consume it whole and
+;; stay at a token start, so `,@|a b|` opens a |symbol| literal (a lone `@` would instead begin a plain atom).
+(def xaf-splice-at-p ((s str) (i i64) (end i64)) -> bool
+  (and (fx= (byte s i) 44) (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 64)))
+
 ;; Mode after consuming s[i,end). A `;` outside a literal skips to the end of its line. Mode 1 never survives a line end.
 (def xaf-scan-mode (s i end m esc)
   (if (fx>= i end)
@@ -162,6 +168,7 @@
         ((fx= c 59)
          (let ((nl (bytes-find-byte s i 10)))
            (if (or (fx< nl 0) (fx>= nl end)) nil (xaf-scan-mode s nl end nil nil))))
+        ((xaf-splice-at-p s i end) (xaf-scan-mode s (fx+ i 2) end nil nil))
         ((and (eq m 1) (fx= c 124)) (xaf-scan-mode s (fx+ i 1) end 1 nil))
         (t (xaf-scan-mode s (fx+ i 1) end (xaf-step-mode c) nil))))))
 
@@ -178,6 +185,7 @@
            ((fx= c m) (xaf-line-has-cmt-loop s (fx+ i 1) n nil nil))
            (t (xaf-line-has-cmt-loop s (fx+ i 1) n m nil))))
         ((fx= c 59) t)
+        ((xaf-splice-at-p s i n) (xaf-line-has-cmt-loop s (fx+ i 2) n nil nil))
         ((and (eq m 1) (fx= c 124)) (xaf-line-has-cmt-loop s (fx+ i 1) n 1 nil))
         (t (xaf-line-has-cmt-loop s (fx+ i 1) n (xaf-step-mode c) nil))))))
 

@@ -587,7 +587,7 @@
   ;; Search and invariant checking
   ;; ---------------------------------------------------------------------------
 
-;; Searches a short needle (at most 64 bytes) from byte i: windows of 4096 new positions plus the needle length minus
+  ;; Searches a short needle (at most 64 bytes) from byte i: windows of 4096 new positions plus the needle length minus
   ;; one bytes of overlap are extracted, so matches across leaf boundaries are found and the work stays O(64 N); -1 when
   ;; absent.
   (def- find-loop ((r Rope) (nd str) (i i64) (n i64)) -> i64

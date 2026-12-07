@@ -19,6 +19,8 @@
           ((or (fx= c 34) (fx= c 124))
            (bind (ok end ls) (xaf-skip-lit-loop s (fx+ p 1) n c 0)
              (if ok (xaf-collect-cmts-loop s end n acc) (reverse acc))))
+          ;; `,@` is one reader token, so a following bar opens a literal.
+          ((xaf-splice-at-p s p n) (xaf-collect-cmts-loop s (fx+ p 2) n acc))
           (t
            ;; A bar starts a literal only at a token boundary. Inside a plain atom
            ;; bytes-scan-atom consumes it. At delimiters it returns p unchanged.
@@ -46,10 +48,12 @@
          nil))
       ((not (xaf-check-comments-preserved src out))
        (progn (print (cat "[FAIL] " name ": comment mismatch")) nil))
-      ;; Check idempotency!
+      ((not (eq (not chg) (equal src out)))
+       (progn (print (cat "[FAIL] " name ": change flag disagrees with the output bytes")) nil))
+      ;; Check idempotency, and that `--check` passes on the output (a second pass reports no change).
       (t
        (bind (ok2 chg2 out2) (xaf-format-source out flags)
-         (if (or (null ok2) (not (equal out2 out)))
+         (if (or (null ok2) chg2 (not (equal out2 out)))
            (progn (print (cat "[FAIL] " name ": not idempotent\n" out2)) nil)
            (progn (print (cat "  [PASS] " name)) t)))))))
 
@@ -63,7 +67,7 @@
        (progn (print (cat "[FAIL] " name ": comment mismatch\n  got:\n" out)) nil))
       (t
        (bind (ok2 chg2 out2) (xaf-format-source out flags)
-         (if (or (null ok2) (not (equal out2 out)))
+         (if (or (null ok2) chg2 (not (equal out2 out)))
            (progn (print (cat "[FAIL] " name ": not idempotent\n  out1:\n" out "\n  out2:\n" out2)) nil)
            (progn (print (cat "  [PASS] " name)) t)))))))
 
@@ -2708,6 +2712,116 @@
     (xaf-st-t12-fold-discover-stream)
     (xaf-st-t12-review-regress)))
 
+;; Regression: on a mis-indented file `--check` exits 1, `-i` writes exactly the stdout output, and `--check` then passes.
+(def- xaf-st-indent-cli () (!io !fs !exec)
+  (let* ((d0 (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_in.XXXXXX\") && printf %s \"$d\"") ""))
+         (d (nth 1 d0))
+         (self (sys-readlink "/proc/self/exe"))
+         (f (cat d "/mis.aln"))
+         (_w (write-file f "(module m\n(def g ()\n        1))\n"))
+         (r-check (sys-exec (list self "--check" f) ""))
+         (r-out (sys-exec (list self f) ""))
+         (r-fix (sys-exec (list self "-i" f) ""))
+         (fixed (read-file f))
+         (r-again (sys-exec (list self "--check" f) ""))
+         (_rm (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; rm -rf -- \"$1\"" "_" d) ""))
+         (ok (and (fx= (nth 0 d0) 0)
+                  (fx= (nth 0 r-check) 1) (fx>= (string-find (nth 1 r-check) "[DIFF]" 0) 0)
+                  (fx= (nth 0 r-out) 0) (equal (nth 1 r-out) "(module m\n  (def g ()\n    1))\n")
+                  (fx= (nth 0 r-fix) 0) (equal fixed (nth 1 r-out))
+                  (fx= (nth 0 r-again) 0))))
+    (print (cat (if ok "  [PASS] " "[FAIL] ") "indent-cli-check-exit-1-and-in-place-matches-stdout"))
+    ok))
+
+;; Regression (`--check` passed mis-indented files): every mode canonicalizes structural indentation, moving top-level
+;; forms, module bodies and definition bodies to the emitter's columns while header continuations, deeper layout and
+;; the bytes of multi-line literals stay as written, in small files and in large streamed ones.
+(def- xaf-st-indent-canon () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (big (xaf-st-repeat 300 "(def pad (x)\n  (list x x))\n" nil)))
+    (xaf-all-pass
+      (xaf-st-case "indent-def-body-over-indented"
+        "(def f ()\n        1)\n"
+        "(def f ()\n  1)\n"
+        all)
+      (xaf-st-case "indent-module-items-and-docblock-at-column-0"
+        "(module m\n;; Doc.\n(def- g ((x i64)) -> bool\n  (fx> x 0)))\n"
+        "(module m\n  ;; Doc.\n  (def- g ((x i64)) -> bool\n    (fx> x 0)))\n"
+        all)
+      (xaf-st-case "indent-module-def-body-over-indented"
+        "(module m\n  (def- k ((s str)) -> bool\n            (and (p s) (q s))))\n"
+        "(module m\n  (def- k ((s str)) -> bool\n    (and (p s) (q s))))\n"
+        all)
+      (xaf-st-case "indent-top-level-form-and-comment"
+        "  ;; Note.\n  (def f () 1)\n\n   (def g ()\n     2)\n"
+        ";; Note.\n(def f () 1)\n\n(def g ()\n  2)\n"
+        all)
+      (xaf-st-case "indent-shifted-module-carries-its-definitions"
+        "  (module m\n    (def f ()\n      1))\n"
+        "(module m\n  (def f ()\n    1))\n"
+        all)
+      (xaf-st-case "indent-shift-keeps-inner-layout-and-literal-bytes"
+        "(def f ()\n      (list \"a\n  b\"\n            2))\n"
+        "(def f ()\n  (list \"a\n  b\"\n        2))\n"
+        all)
+      (xaf-st-case "indent-def-comments-and-defmacro-body"
+        "(defmacro m (x)\n      x)\n(def f ()\n      ;; Lead.\n  1\n    ;; Trail.\n  )\n"
+        "(defmacro m (x)\n  x)\n(def f ()\n  ;; Lead.\n  1\n  ;; Trail.\n  )\n"
+        all)
+      (xaf-st-unchanged "indent-header-continuations-and-deeper-layout-kept"
+        "(def f ((a i64)\n       (b i64))\n    -> i64 !io\n  (if (fx> a b)\n        a\n     b))\n"
+        all)
+      (xaf-st-case "indent-then-flatten"
+        "(def f ()\n      (let ((a 1))\n        (let ((b 2))\n          (+ a b))))\n"
+        "(def f ()\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
+        all)
+      (xaf-st-case-with-prefix "indent-streamed-large-file" big
+        "(def h ()\n   (list 1 2))\n"
+        "(def h ()\n  (list 1 2))\n"
+        all)
+      (xaf-st-indent-cli))))
+
+;; Regression (review of the Section 5c pass): `,@` is one reader token, so a following bar opens a |symbol| literal. The
+;; raw scanners read `@|` as a plain atom, so re-indenting rewrote multi-line literal bytes after `,@|...|` (also when a
+;; flatten moved such a span), and a `;` inside `,@|a;b|` read as a comment (paren breaks, false comment drift).
+(def- xaf-st-splice-literals () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil)))
+    (xaf-all-pass
+      (xaf-st-case "splice-bar-literal-reindent-keeps-literal-bytes"
+        "(def f ()\n      `(list ,@|foo\n    bar|))\n"
+        "(def f ()\n  `(list ,@|foo\n    bar|))\n"
+        all)
+      (xaf-st-case "splice-bar-quote-does-not-desync-later-string"
+        "(def f ()\n      `(list ,@|a \"|)\n      \"real\n    string\")\n"
+        "(def f ()\n  `(list ,@|a \"|)\n  \"real\n    string\")\n"
+        all)
+      (xaf-st-case "splice-bar-semicolon-is-not-a-comment-cond"
+        "(def f (x) (if x `(,@|a;b|) (if (not x) 1 2)))\n"
+        "(def f (x)\n  (cond\n    (x `(,@|a;b|))\n    ((not x) 1)\n    (t 2)))\n"
+        all)
+      (xaf-st-case "splice-bar-semicolon-is-not-a-comment-letstar"
+        "(def f () (let ((x `(list ,@|a;b|))) (let ((y 1)) x)))\n"
+        "(def f ()\n  (let* ((x `(list ,@|a;b|))\n         (y 1))\n    x))\n"
+        all)
+      (xaf-st-case "splice-bar-literal-survives-flatten-move"
+        "(def f ()\n  (let ((a 1))\n    (let ((b `(,@|x\n  y|)))\n      (list a b))))\n"
+        "(def f ()\n  (let* ((a 1)\n         (b `(,@|x\n  y|)))\n    (list a b)))\n"
+        all)
+      (let ((ok (and (equal (xaf-scan-mode ",@|foo" 0 6 nil nil) 124)
+                     (null (xaf-scan-mode "a,@|f|" 0 6 nil nil))
+                     (null (xaf-scan-mode ", @|foo" 0 7 nil nil))
+                     (null (xaf-scan-mode "a@|foo" 0 6 nil nil))
+                     (null (xaf-line-has-cmt-loop "`(,@|a;b|)" 0 10 nil nil))
+                     (xaf-line-has-cmt-loop "`(,@a ;b" 0 8 nil nil)
+                     (equal (xaf-collect-cmts-loop "`(,@|a;b|) ; real" 0 17 nil) (list "; real")))))
+        (print (cat (if ok "  [PASS] " "[FAIL] ") "splice-token-raw-scanners-match-reader"))
+        ok)
+      (let ((ok (and (xaf-ind-same-forms-p "(a\n      b)" "(a\n  b)")
+                     (not (xaf-ind-same-forms-p "(f |a\n  b|)" "(f |a\nb|)"))
+                     (not (xaf-ind-same-forms-p "(f \"a\n  b\")" "(f \"a\nb\")")))))
+        (print (cat (if ok "  [PASS] " "[FAIL] ") "indent-normalize-one-reader-backstop"))
+        ok))))
+
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 (def xaf-run-self-test () (!io !fs !exec !try)
   (let ((ok
@@ -2715,6 +2829,8 @@
            (xaf-st-core-rewrites)
            (xaf-st-core-scoping)
            (xaf-st-core-reader)
+           (xaf-st-indent-canon)
+           (xaf-st-splice-literals)
            (xaf-st-atomic-guards)
            (xaf-st-shebang-eof-stdout)
            (xaf-st-cli-discovery-modes)
@@ -2732,5 +2848,5 @@
            (xaf-run-wave-t15-self-tests)
            (xaf-run-wave-t18-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 281/281 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 299/299 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))

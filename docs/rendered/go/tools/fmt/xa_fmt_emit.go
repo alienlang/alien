@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -140,6 +140,16 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -150,6 +160,28 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Scan string literal state across [i, end)
 // Count leading ASCII space characters on a line to compute relative indentation shifts.
@@ -1336,8 +1368,304 @@ func xafCheckedOut(sbPfx string, out string) any {
 	}
 }
 
-// Public formatting pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
+// Leading horizontal whitespace bytes (space, tab, CR) that indentation replaces.
+// local
+func xafIndHwsP(c int64) bool {
+	return ((c == 32) || (c == 9) || (c == 13))
+}
+
+// True when only horizontal whitespace separates offset `pos` from the start of its line.
+// local
+func xafIndLeadP(src string, pos int64) bool {
+	if (pos <= 0) {
+		return true
+	} else if (alAt(src, alWrap((pos - 1))) == 10) {
+		return true
+	} else if alTruthy(xafIndHwsP(alAt(src, alWrap((pos - 1))))) {
+		return xafIndLeadP(src, alWrap((pos - 1)))
+	} else {
+		return nil
+	}
+}
+
+// First offset in [i, end) that is not horizontal whitespace, or `end`.
+// local
+func xafIndSkipHws(src string, i int64, end int64) int64 {
+	if ((i < end) && alTruthy(xafIndHwsP(alAt(src, i)))) {
+		return xafIndSkipHws(src, alWrap((i + 1)), end)
+	} else {
+		return i
+	}
+}
+
+// Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
+// shift `pd` of the enclosing span already puts it there.
+// local
+func xafIndGapEdits(src string, i int64, end int64, target int64, pd int64, acc [][]any) [][]any {
+	p := xafIndSkipHws(src, i, end)
+	if (p >= end) {
+		return reverse(acc)
+	} else if (!(alAt(src, p) == 59)) {
+		return xafIndGapEdits(src, alWrap((p + 1)), end, target, pd, acc)
+	} else {
+		nl := bytesFindByte(src, p, 10)
+		eol := func() any { if ((nl < 0) || (nl > end)) { return end }; return nl }()
+		delta := alWrap((target - alWrap((p - alWrap((xafFindLastNl(src, alWrap((p - 1))) + 1))))))
+		rec := alAnd((!(delta == pd)), func() any { return xafIndLeadP(src, p) })
+		return xafIndGapEdits(
+			src,
+			eol,
+			end,
+			target,
+			pd,
+			func() any { if alTruthy(rec) { return alCons([]any{p, eol, delta}, acc) }; return acc }(),
+		)
+	}
+}
+
+// Shift spans for the body items of a module (`mod-p`) or definition and the comments around them, in source order:
+// each line-leading item goes to `target` unless the enclosing shift `pd` already puts it there, and a module's
+// definitions recurse with their own shift. `prev` ends the preceding item; `close` is the closing paren.
+// local
+func xafIndItemsLoop(src string, items any, prev int64, close_2 int64, target int64, pd int64, modP bool, acc [][]any) [][]any {
+	if (items == nil) {
+		return xafRevAppend(acc, xafIndGapEdits(src, prev, close_2, target, pd, nil))
+	} else {
+		nd := xafItemNode(alHead(items))
+		st := xafNodeStart(nd)
+		cm := xafIndGapEdits(src, prev, st, target, pd, nil)
+		lead := xafIndLeadP(src, st)
+		delta := alWrap((target - xafNodeCol(nd)))
+		own := func() any { if (alTruthy(lead) && (!(delta == pd))) { return []any{[]any{st, xafNodeEnd(nd), delta}} }; return nil }()
+		inner := func() any { if (alTruthy(lead) && alTruthy(modP)) { return xafIndBodyEdits(src, nd, target, delta, nil) }; return nil }()
+		return xafIndItemsLoop(
+			src,
+			alTail(items),
+			xafNodeEnd(nd),
+			close_2,
+			target,
+			pd,
+			modP,
+			xafRevAppend(xafAppend(own, inner), xafRevAppend(cm, acc)),
+		)
+	}
+}
+
+// Shift spans for the body of a definition, or of a `(module ...)` when `top-p`, whose head now starts at column
+// `ncol` after its own lines moved by `pd`; any other form yields none.
+// local
+func xafIndBodyEdits(src string, nd []any, ncol int64, pd int64, topP bool) [][]any {
+	hn := xafListHeadLow(nd)
+	items := func() any { if (hn == nil) { return nil }; return alAt(nd, 1) }()
+	close_2 := alWrap((xafNodeEnd(nd) - 1))
+	if ((items == nil) || (alTail(items) == nil) || (alTail(alTail(items)) == nil)) {
+		return nil
+	} else if alEqual(hn, "module") {
+		if alTruthy(topP) {
+			return xafIndItemsLoop(
+				src,
+				alTail(alTail(items)),
+				xafNodeEnd(xafItemNode(alHead(alTail(items)))),
+				close_2,
+				alWrap((ncol + 2)),
+				pd,
+				true,
+				nil,
+			)
+		} else {
+			panic("non-exhaustive")
+		}
+	} else if (alTruthy(xafDefunHeadP(hn)) || alEqual(hn, "defmacro")) {
+		params := alHead(alTail(alTail(items)))
+		rest := alTail(alTail(alTail(items)))
+		hdr, body := func() any { if alEqual(hn, "defmacro") { return alValues(nil, rest) }; return xafSkipDefunHeader(rest) }()
+		lastHdr := func() any { if (hdr == nil) { return params }; return alHead(reverse(hdr)) }()
+		return xafIndItemsLoop(
+			src,
+			body,
+			xafNodeEnd(xafItemNode(lastHdr)),
+			close_2,
+			alWrap((ncol + 2)),
+			pd,
+			nil,
+			nil,
+		)
+	} else {
+		return nil
+	}
+}
+
+// Shift spans for one top-level item that starts its line: the item moves to column 0, then its body is checked. An
+// atom on the first line that starts with `#!` stays put, since at byte 0 it would become a shebang.
+// local
+func xafIndTopEdits(src string, nd []any) [][]any {
+	st := xafNodeStart(nd)
+	col := xafNodeCol(nd)
+	if ((!(alTruthy(xafIndLeadP(src, st)))) ||
+		((st == col) &&
+			(alWrap((st + 1)) < alLen(src)) &&
+			(alAt(src, st) == 35) &&
+			(alAt(src, alWrap((st + 1))) == 33))) {
+		return nil
+	} else {
+		return xafAppend(
+			func() any { if (col == 0) { return nil }; return []any{[]any{st, xafNodeEnd(nd), alWrap((0 - col))}} }(),
+			xafIndBodyEdits(src, nd, 0, alWrap((0 - col)), true),
+		)
+	}
+}
+
+// Record `delta` for every line that starts in [ls, end).
+// local
+func xafIndMarkLines(src string, ls int64, end int64, delta int64, m map[int64]int64) map[int64]int64 {
+	if (ls >= end) {
+		return m
+	} else {
+		nl := bytesFindByte(src, ls, 10)
+		if (nl < 0) {
+			return alNarrow[map[int64]int64](alPut(m, ls, delta))
+		} else {
+			return xafIndMarkLines(src, alWrap((nl + 1)), end, delta, alPut(m, ls, delta))
+		}
+	}
+}
+
+// Fold shift spans (outer before inner, so a nested span wins) into a map from line start offset to delta.
+// local
+func xafIndLineMap(src string, spans [][]any, m map[int64]int64) map[int64]int64 {
+	if (spans == nil) {
+		return m
+	} else {
+		sp := alHead(spans)
+		return xafIndLineMap(
+			src,
+			alTail(spans),
+			xafIndMarkLines(
+				src,
+				alWrap((xafFindLastNl(src, alWrap((alAt(sp, 0) - 1))) + 1)),
+				alAt(sp, 1),
+				alAt(sp, 2),
+				m,
+			),
+		)
+	}
+}
+
+// Collect the line deltas of every top-level form and comment, parsing one form at a time inside its own arena so
+// large files never hold a whole CST; the symbol err on a reader error.
+// local
+func xafIndScanLoop(src string, pos int64, n int64, ls int64, m map[int64]int64) any {
+	step := func() any {
+		// with-arena
+		st, it, nextPos, nextLs := xafParseOneLoop(src, pos, n, ls, nil, nil, nil)
+		if alEq(st, alSym("eof")) {
+			return []any{alSym("eof"), xafIndGapEdits(src, pos, n, 0, 0, nil), 0, 0}
+		} else if alEq(st, alSym("err")) {
+			return []any{alSym("err"), nil, 0, 0}
+		} else {
+			nd := xafItemNode(it)
+			return []any{
+				alSym("ok"),
+				xafAppend(xafIndGapEdits(src, pos, xafNodeStart(nd), 0, 0, nil), xafIndTopEdits(src, nd)),
+				nextPos,
+				nextLs,
+			}
+		}
+	}()
+	if alEq(alAt(step, 0), alSym("err")) {
+		return alSym("err")
+	} else if alEq(alAt(step, 0), alSym("eof")) {
+		return xafIndLineMap(src, alAt(step, 1), m)
+	} else {
+		return xafIndScanLoop(src, alAt(step, 2), n, alAt(step, 3), xafIndLineMap(src, alAt(step, 1), m))
+	}
+}
+
+// Rewrite the leading whitespace of each line in `m` by its delta (clamped at column 0). Lines that start inside a
+// multi-line string or |symbol| literal and whitespace-only lines stay byte-identical.
+// local
+func xafIndApplyLoop(src string, i int64, n int64, m map[int64]int64, instr any, acc XafStrlist) string {
+	if (i >= n) {
+		return bytesConcat(reverse(acc))
+	} else {
+		nl := bytesFindByte(src, i, 10)
+		lend := func() any { if (nl < 0) { return n }; return nl }()
+		nxt := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
+		instr2 := xafScanMode(src, i, lend, instr, nil)
+		d := func() any { if alTruthy(xafLitP(instr)) { return 0 }; return alMapGetOr(m, i, 0) }()
+		p := func() any { if (d == 0) { return lend }; return xafIndSkipHws(src, i, lend) }()
+		if (p >= lend) {
+			return xafIndApplyLoop(src, nxt, n, m, instr2, alCons(alSub(src, i, nxt), acc))
+		} else {
+			w := alWrap((alWrap((p - i)) + d))
+			return xafIndApplyLoop(
+				src,
+				nxt,
+				n,
+				m,
+				instr2,
+				alCons(alCat(xafSpaces(func() any { if (w < 0) { return 0 }; return w }()), alSub(src, p, nxt)), acc),
+			)
+		}
+	}
+}
+
+// One-Reader backstop for Section 5c: true when the re-indented text reads to exactly the forms of the source under the
+// builtin reader (both parse, same AST), so a scanner/reader disagreement can never silently change a literal.
+func xafIndSameFormsP(a string, b string) bool {
+	// with-arena
+	ra := tryParseLisp(a)
+	rb := tryParseLisp(b)
+	return (alEq(alAt(ra, 0), alSym("ok")) &&
+		alEq(alAt(rb, 0), alSym("ok")) &&
+		alEqual(alAt(ra, 1), alAt(rb, 1)))
+}
+
+// Canonicalize structural indentation: nil when `src` already conforms (no byte would change), the symbol err when it
+// does not parse, the symbol drift when re-indenting would change what the reader sees (fail closed), else the
+// re-indented text (identical tokens, comments and literals; only line-leading whitespace changes).
+func xafIndentNormalize(src string) any {
+	n := alLen(src)
+	sbEnd := xafShebangEnd(src)
+	start := func() any { if ((sbEnd > 0) && (alAt(src, alWrap((sbEnd - 1))) == 10)) { return alWrap((sbEnd - 1)) }; return sbEnd }()
+	m := xafIndScanLoop(src, start, n, sbEnd, map[any]any{})
+	if alEq(m, alSym("err")) {
+		return alSym("err")
+	} else if (alLen(m) == 0) {
+		return nil
+	} else {
+		out := xafIndApplyLoop(src, sbEnd, n, m, nil, []any{alSub(src, 0, sbEnd)})
+		if alEqual(out, src) {
+			return nil
+		} else if alTruthy(xafIndSameFormsP(src, out)) {
+			return out
+		} else {
+			return alSym("drift")
+		}
+	}
+}
+
+// Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
+// stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
 func xafFormatSource(src string, flags []any) any {
+	norm := xafIndentNormalize(src)
+	if alEq(norm, alSym("drift")) {
+		return alValues(nil, "internal error: indentation normalization would change the program (scanner/reader disagreement)", nil)
+	} else if ((norm == nil) || alEq(norm, alSym("err"))) {
+		return xafFormatFlatten(src, flags)
+	} else {
+		ok, chg, out := xafFormatFlatten(norm, flags)
+		if (ok == nil) {
+			return alValues(ok, chg, out)
+		} else {
+			return alValues(true, (!(alEqual(src, out))), out)
+		}
+	}
+}
+
+// Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
+// local
+func xafFormatFlatten(src string, flags []any) any {
 	n := alLen(src)
 	if (alTruthy(alVecGetOr(flags, 4, nil)) || (n <= 4096)) {
 		return xafFormatFull(src, flags)

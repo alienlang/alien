@@ -606,7 +606,7 @@
 ;; Mock JIT-capable AArch64 AIR compiler: its xa-jit-compile returns a hand-made package (init `ret`, add42 =
 ;; `add x0, x0, #(42<<3)` on tagged fixnums) so --jit-aln runs end-to-end under qemu without an AArch64 compiler.
 (def- mock-a64-src ()
-"(def xa-jit-compile (forms symalist jitvbase)
+  "(def xa-jit-compile (forms symalist jitvbase)
   (let* ((has-a64 (not (null (assoc \"__xa_arch_a64\" symalist))))
          (tbytes (bytes-concat (list (bytes-u32 3596551104)
                                      (bytes-u32 2433040384)
