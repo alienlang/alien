@@ -889,7 +889,7 @@ func xaeParseTraitMethod(msig any, tname string, tp string, seen any, smap any) 
 		} else {
 			_rn := xaeChkReservedName(alSym(mlow))
 			_ct := xaeTraitChkContracts(ctrs, mlow, tname)
-			_ef := func() any { if (eff == nil) { return true }; return xaeCheckCapSpec(eff, map[any]any{}) }()
+			_ef := xaeT18bChkMethodEff(eff, map[any]any{}, mlow, tname)
 			_uq := xaeTraitChkUnique(params, ret, mlow, tname)
 			_pc := xaeTraitChkParams(params, mlow, tname, smap, tpset)
 			_rt := xaeValidateAndExpandRetType(
@@ -1186,6 +1186,8 @@ func xaeTraitChkDefaults(ms any, tname string, tp string, sups any, smap any) bo
 func xaeEvalTrait(args any, genv any) any {
 	if ((!pairp(args)) || (!alTruthy(xaeProperListP(args)))) {
 		return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+	} else if alTruthy(xaeT18bTraitHasEffP(args)) {
+		return xaeT18bEvalTrait(args, genv)
 	} else if alTruthy(xaeT15TraitNeedsMpP(args)) {
 		return xaeT15EvalTrait(args, genv)
 	} else {
@@ -1714,6 +1716,8 @@ func xaeTypeHasUniqueP(texpr any) bool {
 		return (alTruthy(xaeTypeHasUniqueP(alHead(texpr))) || alTruthy(xaeTypeHasUniqueP(alTail(texpr))))
 	} else if alTruthy(xaeSymBangP(alHead(texpr))) {
 		return true
+	} else if alTruthy(xaeT18bDynFormP(texpr)) {
+		return xaeT18bDynHasUniqueP(texpr)
 	} else if (symbolp(alHead(texpr)) &&
 		(!(alHead(texpr) == nil)) &&
 		alTruthy(func() any {
@@ -2604,6 +2608,8 @@ func xaeEvalImpl(args any, genv any) any {
 		return nil
 	}()) {
 		return nil
+	} else if alTruthy(xaeT18bImplNeedsP(args, xaeGenvStructs(genv))) {
+		return xaeT18bEvalImpl(args, genv)
 	} else if alTruthy(xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv))) {
 		return xaeT15EvalImpl(args, genv)
 	} else if (alTruthy(xaeImplParFormP(args)) &&
@@ -3248,6 +3254,12 @@ func xaeTcallWalkOne(f any, pmap any, smap any) any {
 		rest := alTail(f)
 		if alEqual(hn, "quote") {
 			return true
+		} else if alEqual(hn, "pack-dyn") {
+			if (pairp(rest) && pairp(alTail(rest))) {
+				return xaeTcallWalkOne(alHead(alTail(rest)), pmap, smap)
+			} else {
+				return true
+			}
 		} else if alEqual(hn, "quasiquote") {
 			if pairp(rest) {
 				return xaeTcallWalkQq(alHead(rest), 0, pmap, smap)
@@ -4275,6 +4287,13 @@ func xaeXatAuditForm(f any, sh any, smap any, chkImpls bool) string {
 		rest := alTail(f)
 		if alEqual(hn, "quote") {
 			return xaeXatQuoteTy(rest)
+		} else if alEqual(hn, "pack-dyn") {
+			if (pairp(rest) && pairp(alTail(rest))) {
+				xaeXatAuditForm(alHead(alTail(rest)), sh, smap, chkImpls)
+			} else {
+				_ = ""
+			}
+			return ""
 		} else if (alEqual(hn, "__xa_vec_lit") || alEqual(hn, "ffi-callback")) {
 			return ""
 		} else if alEqual(hn, "quasiquote") {

@@ -1893,6 +1893,14 @@ func xarT15Expr(x any, want any, st any) any {
 	} else if (alEqual(h, "case") || alEqual(h, "match")) {
 		e, _ := xarT15Expr(alHead(alTail(x)), nil, st)
 		return alValues(alCons(alHead(x), alCons(e, xarT15WalkClauses(alTail(alTail(x)), want, st, h, nil))), want)
+	} else if alTruthy(xarT18bDynFormP(h)) {
+		return xarT18bWalkT15Dyn(
+			x,
+			func(e any) any {
+				e2, _ := xarT15Expr(e, nil, st)
+				return e2
+			},
+		)
 	} else {
 		return xarT15OrdinaryExpr(x, want, st)
 	}

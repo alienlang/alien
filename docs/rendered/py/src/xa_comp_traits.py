@@ -505,7 +505,7 @@ def xa_tr_has_bang_loop(stk):
         if (x is None):
             return xa_tr_has_bang_loop(rem)
         elif symbolp(x):
-            if al_truthy(xa_sym_bang_p(x)):
+            if (al_truthy(xa_sym_bang_p(x)) and (xa_tref_efftok_p(x) is None)):
                 return True
             else:
                 return xa_tr_has_bang_loop(rem)
@@ -1030,11 +1030,7 @@ def xa_tr_add_trait_1(f, ctx):
         if (pairp(tps) and (tail(tps) is None) and symbolp(head(tps)))
         else raise_err(("Trait error: trait " + (disp + " expects exactly 1 type parameter")))
     )
-    _eff = (
-        raise_err(("Trait error: effect parameters are not supported in the header of trait " + disp))
-        if al_truthy(xa_sym_bang_p(head(tps)))
-        else True
-    )
+    _eff = (True if (xa_sym_bang_p(head(tps)) is None) else (raise_err(("Trait error: trait " + (disp + " expects at least 1 type parameter"))) if al_truthy(xa_tref_evar_name(head(tps))) else raise_err(("Trait error: invalid effect parameter " + (str(head(tps)) + (" in the header of trait " + disp))))))
     tpraw = str(head(tps))
     tp = string_downcase(tpraw)
     _tpok = (
@@ -1060,6 +1056,7 @@ def xa_tr_add_trait_1(f, ctx):
     _m0 = (True if pairp(ms) else raise_err(("Trait error: trait " + (disp + " declares no methods"))))
     recs = xa_tr_exp_recs(xa_tr_parse_methods(ms, disp, tp, ctx, None, None), tp, ctx, None)
     _mm = xa_tr_chk_method_mods(recs, xa_tr_name_mod(low), disp)
+    _ef = xa_tref_chk_trait(recs, None, disp)
     ctx1 = xa_avl_put(("t:" + low), [disp, tp, recs, supers], ctx)
     return xa_tr_add_methods(recs, low, ctx1)
 
@@ -1282,7 +1279,10 @@ def xa_tr_lower_method(d, trec, tlow, tdisp, tycomp, tydisp, tysym, hps, seen, c
     )
     _ef = (
         True
-        if al_truthy(xa_tr_eff_same_p(xa_tr_norm_effs(hascap, rawcap), nth(4, mrec)))
+        if al_truthy(xa_tref_set_eq_p(
+            xa_tref_norm((rawcap if al_truthy(hascap) else None), None),
+            xa_tref_norm(nth(4, mrec), None)
+        ))
         else raise_err(("Impl error: method " + (mdisp + (" of trait " + (tdisp + (" for " + (tydisp + " declares effects that differ from the trait")))))))
     )
     nm = xa_tr_method_sym(tlow, tycomp, mlow, hps)
@@ -1672,8 +1672,13 @@ def xa_tr_lower_pimpl(f, ctx):
     trhit = xa_avl_get(("t:" + tlow), ctx)
     _tk = (raise_err(("Impl error: unknown trait " + tdisp)) if (trhit is None) else True)
     trec = tail(trhit)
-    tps = xa_tr_pimpl_tps(tpsraw, tdisp, None, None)
-    _ct = xa_tr_chk_pimpl_tps(tps, tdisp, ctx)
+    psplit = xa_tref_pimpl_split(tpsraw, tdisp, None, None, None)
+    tps0 = xa_tr_pimpl_tps(head(psplit), tdisp, None, None)
+    _ct = xa_tr_chk_pimpl_tps(tps0, tdisp, ctx)
+    _cs = xa_tref_chk_shorthand(tps0, ("impl of trait " + tdisp), ctx)
+    wcons = xa_tref_wcons(nth(2, psplit), nth(1, psplit), ("impl of trait " + tdisp), ctx, None)
+    _dt = xa_tref_chk_determined(nth(1, psplit), wcons, tdisp)
+    tps = xa_tref_merge_ivars(tps0, wcons, None)
     tysym = nth(1, hdr)
     tydisp = xa_tr_ty_show(tysym)
     _tc = (
@@ -1699,7 +1704,7 @@ def xa_tr_lower_pimpl(f, ctx):
         if al_truthy(xa_sb_has_p(pkey, ctx))
         else True
     )
-    hps = xa_tr_pimpl_hps(tps, None)
+    hps = xa_tref_pimpl_hps(xa_tr_pimpl_hps(tps0, None), nth(1, psplit), nth(2, psplit))
     hcomp = xa_tr_zenc(chead)
     ds = tail(tail(tail(f)))
     _d0 = (
@@ -1874,6 +1879,8 @@ def xa_tr_needs_loop(forms):
                 al_truthy(xa_tr_cparam_hdr_p(nth(1, f)))):
                 return True
             elif (not (xa_tr_first_reserved(xa_tr_binder_names(f)) is None)):
+                return True
+            elif al_truthy(xa_trdyn_needs_p([f], 0)):
                 return True
             else:
                 return xa_tr_needs_loop(tail(forms))
@@ -2080,7 +2087,10 @@ def xa_tr_chk_supers(notes, ctx):
 def xa_tr_pass_a(forms, seedctx):
     _rsv = xa_tr_chk_reserved(forms)
     ctx0 = xa_tr_alias_env(forms, seedctx)
-    r = xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None)
+    r = xa_trdyn_pass_a(
+        forms,
+        xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None)
+    )
     _sup = xa_tr_chk_supers(xa_tr_impl_notes(tail(r)), tail(r))
     _msup = xa_trmp_chk_supers(xa_trmp_notes(tail(r)), tail(r))
     return xa_trxu_pass_a_post(forms, r)

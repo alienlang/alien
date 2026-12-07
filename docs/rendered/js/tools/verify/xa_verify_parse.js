@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 200 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 201 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3267,6 +3267,7 @@ function xanModRewriteSym(sym_2, curMod, localDefs, localTyps, impenv, mods, bnd
 function xanModRwType(ty, curMod, localTyps, impenv, mods, tparams) {
   if (symbolp(ty)) {
     if ((tparams.has(ty) ||
+      al_truthy(xanSymBangP(ty)) ||
       al_truthy(xanKnownPrimTypeP(ty)) ||
       al_truthy((() => {
         const s = stringDowncase(al_str(ty));
@@ -3280,7 +3281,13 @@ function xanModRwType(ty, curMod, localTyps, impenv, mods, tparams) {
                 al_equal(s, "struct") ||
                 (
                   al_equal(s, "?") ||
-                  (al_equal(s, "or") || (al_equal(s, "nil") || (al_equal(s, "tuple") || al_equal(s, "future"))))
+                  (
+                    al_equal(s, "or") ||
+                    (
+                      al_equal(s, "nil") ||
+                      (al_equal(s, "tuple") || (al_equal(s, "future") || (al_equal(s, "dyn") || al_equal(s, "="))))
+                    )
+                  )
                 )
               )
             )
@@ -3586,6 +3593,8 @@ function xanModRwExpr(expr, curMod, ldefs, ltyps, impenv, mods, tparams, bnd) {
       } else {
         return xanLetOk((s1(xanModRwExpr(head(tail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, bnd)))(c1(xanModRwMatchClauses(tail(tail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, bnd, null))), cons(true, cons(sym("match"), cons(s1, c1))));
       }
+    } else if ((al_eq(hd, sym("pack-dyn")) && (!bnd.has(hd)) && (xanProperListLen(expr) === 3n))) {
+      return xanLetOk((sp(xanModRwType(head(tail(expr)), curMod, ltyps, impenv, mods, tparams)))(v1(xanModRwExpr(nth(2n, expr), curMod, ldefs, ltyps, impenv, mods, tparams, bnd))), cons(true, [sym("pack-dyn"), sp, v1]));
     } else {
       const hs = stringDowncase(al_str(hd));
       const shadowRes = (
@@ -4028,7 +4037,13 @@ function xanModRwMethodSpec(m, curMod, ldefs, ltyps, impenv, mods, tps) {
   } else {
     return xanLetOk((nm(xanModRewriteSym(head(m), curMod, ldefs, new Map(), impenv, mods, new Map())))(pr(xanModRwParams(head(tail(m)), curMod, ldefs, ltyps, impenv, mods, tps, new Map(), null))), (() => {
       const bnd = tail(pr);
-      return xanLetOk((rr(xanModRwRetSpec(nth(3n, m), curMod, ldefs, ltyps, impenv, mods, tps, bnd)))(cr(xanModRwClausesAndBody(tail(tail(tail(tail(m)))), curMod, ldefs, ltyps, impenv, mods, tps, bnd, null))), cons(true, cons(nm, cons(head(pr), cons(sym("->"), cons(rr, cr))))));
+      const tail0 = tail(tail(tail(tail(m))));
+      const hasCap = (pairp(tail0) ? xanCapFormP(head(tail0)) : null);
+      const tail1 = (al_truthy(hasCap) ? tail(tail0) : tail0);
+      return xanLetOk((rr(xanModRwRetSpec(nth(3n, m), curMod, ldefs, ltyps, impenv, mods, tps, bnd)))(cr(xanModRwClausesAndBody(tail1, curMod, ldefs, ltyps, impenv, mods, tps, bnd, null))), (() => {
+        const tail2 = (al_truthy(hasCap) ? cons(head(tail0), cr) : cr);
+        return cons(true, cons(nm, cons(head(pr), cons(sym("->"), cons(rr, tail2)))));
+      })());
     })());
   }
 }
@@ -4050,16 +4065,22 @@ function xanModRwTraitDef(d, curMod, ldefs, ltyps, impenv, mods, tps, nmfx) {
       const bnd = tail(pr);
       const rest0 = tail(tail(tail(d)));
       const hasRet = (pairp(rest0) ? (al_truthy(xanArrowSymP(head(rest0))) ? pairp(tail(rest0)) : null) : null);
+      const rest1 = (al_truthy(hasRet) ? tail(tail(rest0)) : rest0);
+      const hasCap = (pairp(rest1) ? (al_truthy(xanCapFormP(head(rest1))) ? pairp(tail(rest1)) : null) : null);
+      const rest2 = (al_truthy(hasCap) ? tail(rest1) : rest1);
       return xanLetOk((rr(
         (
           al_truthy(hasRet)
             ? xanModRwRetSpec(head(tail(rest0)), curMod, ldefs, ltyps, impenv, mods, tps, bnd)
             : cons(true, null)
         )
-      ))(br(xanModRwClausesAndBody((al_truthy(hasRet) ? tail(tail(rest0)) : rest0), curMod, ldefs, ltyps, impenv, mods, tps, bnd, null))), cons(
-        true,
-        cons(head(d), cons(nm, cons(head(pr), (al_truthy(hasRet) ? cons(sym("->"), cons(rr, br)) : br))))
-      ));
+      ))(br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, tps, bnd, null))), (() => {
+        const br2 = (al_truthy(hasCap) ? cons(head(rest1), br) : br);
+        return cons(
+          true,
+          cons(head(d), cons(nm, cons(head(pr), (al_truthy(hasRet) ? cons(sym("->"), cons(rr, br2)) : br2))))
+        );
+      })());
     })());
   }
 }
@@ -4173,20 +4194,45 @@ function xanModRwImpl(f, curMod, ldefs, ltyps, impenv, mods) {
     ((!al_truthy(parm)) || al_truthy(xanProperListP(consPs)))))) {
     return cons(null, "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)");
   } else {
-    const tps = xanModBindSyms(xanModImplTyvars(consPs, null), new Map());
+    const sw = xanModSplitImplWhere(consPs, null);
+    const prePs = head(sw);
+    const wtail = tail(sw);
+    const tps = xanModBindSyms(xanModImplTyvars(prePs, null), new Map());
     return xanLetOk((trn(xanModRewriteSym(head(hdr), curMod, new Map(), ltyps, impenv, mods, new Map())))(
-      cps(xanModRwHdrParams(consPs, curMod, ltyps, impenv, mods, null)),
+      cps0(xanModRwHdrParams(prePs, curMod, ltyps, impenv, mods, null)),
+      wcs(
+        (
+          (wtail === null)
+            ? cons(true, null)
+            : xanModRwWhereCons(tail(wtail), curMod, ltyps, impenv, mods, tps, null)
+        )
+      ),
       tyr(xanModRwTypeList(tail(hdr), curMod, ltyps, impenv, mods, tps, null)),
       dr(xanModRwImplDefs(ds, curMod, ldefs, ltyps, impenv, mods, tps, xanModTraitPrefix(trn, head(hdr)), null))
-    ), cons(
-      true,
-      [
-        cons(
-          sym("impl"),
-          (al_truthy(parm) ? cons(cps, cons(cons(trn, tyr), dr)) : cons(cons(trn, tyr), dr))
-        )
-      ]
-    ));
+    ), (() => {
+      const cps = ((wtail === null) ? cps0 : xanAppendFast(cps0, cons(head(wtail), wcs)));
+      return cons(
+        true,
+        [
+          cons(
+            sym("impl"),
+            (al_truthy(parm) ? cons(cps, cons(cons(trn, tyr), dr)) : cons(cons(trn, tyr), dr))
+          )
+        ]
+      );
+    })());
+  }
+}
+
+/** Split a parameterized impl parameter list at `:where` into `(cons pre-params where-tail-or-nil)`. */
+// local
+function xanModSplitImplWhere(ps, acc) {
+  if ((!pairp(ps))) {
+    return cons(reverse(acc), null);
+  } else if (al_eq(head(ps), sym(":where"))) {
+    return cons(reverse(acc), ps);
+  } else {
+    return xanModSplitImplWhere(tail(ps), cons(head(ps), acc));
   }
 }
 

@@ -768,6 +768,10 @@ function xaMpatCountExpr(nreq, hs) {
 function xaMpatTtEval(rt, v, stbl, gid, kstk) {
   if ((rt === null)) {
     return xaMpatTtCont([sym("__xa_b_null"), v], stbl, gid, kstk);
+  } else if ((symbolp(rt) && al_truthy(xaTrdynNameP(stringDowncase(al_str(rt)))))) {
+    return xaTrdynPatUntestable(stringDowncase(al_str(rt)));
+  } else if ((pairp(rt) && symbolp(head(rt)) && al_truthy(xaTrdynNameP(stringDowncase(al_str(head(rt))))))) {
+    return xaTrdynPatUntestable(stringDowncase(al_str(head(rt))));
   } else if (symbolp(rt)) {
     const r = xaMpatTtName(rt, v, stbl, gid);
     return xaMpatTtCont(head(r), stbl, tail(r), kstk);

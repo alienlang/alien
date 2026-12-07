@@ -891,6 +891,10 @@ func xaMpatCountExpr(nreq any, hs any) any {
 func xaMpatTtEval(rt any, v any, stbl any, gid any, kstk any) any {
 	if (rt == nil) {
 		return xaMpatTtCont([]any{alSym("__xa_b_null"), v}, stbl, gid, kstk)
+	} else if (symbolp(rt) && alTruthy(xaTrdynNameP(stringDowncase(alStr(rt))))) {
+		return xaTrdynPatUntestable(stringDowncase(alStr(rt)))
+	} else if (pairp(rt) && symbolp(alHead(rt)) && alTruthy(xaTrdynNameP(stringDowncase(alStr(alHead(rt)))))) {
+		return xaTrdynPatUntestable(stringDowncase(alStr(alHead(rt))))
 	} else if symbolp(rt) {
 		r := xaMpatTtName(rt, v, stbl, gid)
 		return xaMpatTtCont(alHead(r), stbl, alTail(r), kstk)

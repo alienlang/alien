@@ -2076,7 +2076,8 @@ func xafT2BadTmplHeadP(hd any) any {
 																																						return alOr(
 																																							xafTraitImplHeadP(hn),
 																																							func() any {
-																																								return (alEqual(hn, "quote") ||
+																																								return (alEqual(hn, "pack-dyn") ||
+																																									alEqual(hn, "quote") ||
 																																									alEqual(hn, "quasiquote") ||
 																																									alEqual(hn, "unquote") ||
 																																									alEqual(hn, "unquote-splicing"))
@@ -4294,7 +4295,12 @@ func xafXformTraitImplForm(nd any, hn any, items any, bound any, flags any) any 
 	nil,
 	nil,
 )
-	return xafRetListIf(chg, alCons(alHead(items), xafAppend(hdr, ms)), alAt(nd, 2), nd)
+	return xafRetListIf(
+		alOr(chg, func() any { return xafT18bTraitHdrChangeP(hdr, bound) }),
+		alCons(alHead(items), xafAppend(hdr, ms)),
+		alAt(nd, 2),
+		nd,
+	)
 }
 
 // Top-level CST node transformer; folds discovered templates in preorder before descending.
@@ -4569,7 +4575,9 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 							return xafXformCallDefault(nd, items, bound, flags)
 						}
 					case 112:
-						if (alEqual(hn, "par-let") && (xafListLen(items) >= 3)) {
+						if alEqual(hn, "pack-dyn") {
+							return xafT18bXformPack(nd, items, bound, flags)
+						} else if (alEqual(hn, "par-let") && (xafListLen(items) >= 3)) {
 							return xafXformLetForm(nd, hn, bound, flags)
 						} else {
 							return xafXformCallDefault(nd, items, bound, flags)

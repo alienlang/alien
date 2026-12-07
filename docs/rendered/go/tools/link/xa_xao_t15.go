@@ -11,6 +11,8 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -209,7 +211,7 @@ func xalT15IdxsP(xs any, n int64) bool {
 }
 
 // Validates the method tuples of a meta2 trait record: name, parameter pairs, return type, effects, contracts.
-func xalT15MethodsP(ms any) bool {
+func xalT15MethodsP(ms any, eparams XalStrlist) bool {
 	if (ms == nil) {
 		return true
 	} else if (!pairp(ms)) {
@@ -222,9 +224,9 @@ func xalT15MethodsP(ms any) bool {
 			alTruthy(xalT15StrP(nth(0, m))) &&
 			alTruthy(xalXifTraitParamsP(nth(1, m))) &&
 			(!(nth(2, m) == nil)) &&
-			alTruthy(xalXifStrListP(nth(3, m))) &&
+			alTruthy(xalT18MethodEffsP(nth(3, m), eparams)) &&
 			((nth(4, m) == nil) || alTruthy(xalXifTraitCtrsP(nth(4, m)))) &&
-			alTruthy(xalT15MethodsP(alTail(ms))))
+			alTruthy(xalT15MethodsP(alTail(ms), eparams)))
 	}
 }
 
@@ -262,20 +264,60 @@ func xalT15AssocsP(as any) bool {
 	}
 }
 
-// Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler).
+// Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler; length 8 or 9).
 func xalT15Trait2P(f any) bool {
-	return ((xalListLen(f) == 8) &&
-		alTruthy(xalT15NameP(nth(1, f))) &&
-		alTruthy(xalT15StrP(nth(2, f))) &&
-		pairp(nth(3, f)) &&
-		alTruthy(xalT15StrsP(nth(3, f))) &&
-		alTruthy(xalT15DistinctP(nth(3, f), map[any]any{})) &&
-		pairp(nth(4, f)) &&
-		alTruthy(xalT15MethodsP(nth(4, f))) &&
-		alTruthy(xalT15SupersP(nth(5, f), xalListLen(nth(3, f)))) &&
-		(!(alTruthy(xalT15SelfSuperP(nth(5, f), nth(1, f))))) &&
-		alTruthy(xalT15AssocsP(nth(6, f))) &&
-		alTruthy(xalT15StrsP(nth(7, f))))
+	n := xalListLen(f)
+	return (((n == 8) || (n == 9)) &&
+		((n == 8) || alTruthy(xalT18TraitEffP(nth(8, f)))) &&
+		alTruthy(func() any {
+			eps := func() any { if (n == 9) { return nth(1, nth(8, f)) }; return nil }()
+			return alAnd(
+				xalT15NameP(nth(1, f)),
+				func() any {
+					return alAnd(
+						xalT15StrP(nth(2, f)),
+						func() any {
+							return alAnd(
+								pairp(nth(3, f)),
+								func() any {
+									return alAnd(
+										xalT15StrsP(nth(3, f)),
+										func() any {
+											return alAnd(
+												xalT15DistinctP(nth(3, f), map[any]any{}),
+												func() any {
+													return alAnd(
+														pairp(nth(4, f)),
+														func() any {
+															return alAnd(
+																xalT15MethodsP(nth(4, f), eps),
+																func() any {
+																	return alAnd(
+																		xalT15SupersP(nth(5, f), alWrap((xalListLen(nth(3, f)) + xalListLen(eps)))),
+																		func() any {
+																			return alAnd(
+																				(!(alTruthy(xalT15SelfSuperP(nth(5, f), nth(1, f))))),
+																				func() any {
+																					return alAnd(xalT15AssocsP(nth(6, f)), func() any { return xalT15StrsP(nth(7, f)) })
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
 }
 
 // A published trait name: a non-empty string that is neither space-led (reserved) nor a keyword.
@@ -342,13 +384,13 @@ func xalT15IvarNames(es any, acc XalStrlist) XalStrlist {
 	}
 }
 
-// Validates the variable slot: each entry a non-empty proper list of strings.
+// Validates the variable slot: each entry a non-empty proper list of non-effect, non-keyword strings.
 func xalT15IvarsP(es any) bool {
 	if (es == nil) {
 		return true
 	} else if (!pairp(es)) {
 		return nil
-	} else if (pairp(alHead(es)) && alTruthy(xalT15StrsP(alHead(es)))) {
+	} else if (pairp(alHead(es)) && alTruthy(xalT18IvarEntryP(alHead(es)))) {
 		return xalT15IvarsP(alTail(es))
 	} else {
 		return nil
@@ -425,30 +467,59 @@ func xalT15BindsP(bs any) bool {
 	}
 }
 
-// Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler).
+// Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler; length 6 or 7).
 func xalT15Impl2P(f any) bool {
-	return ((xalListLen(f) == 6) &&
+	n := xalListLen(f)
+	return (((n == 6) || (n == 7)) &&
 		alTruthy(xalT15NameP(nth(1, f))) &&
 		pairp(nth(2, f)) &&
 		alTruthy(xalXifProperListP(nth(2, f))) &&
 		alTruthy(xalXifProperListP(nth(4, f))) &&
 		alTruthy(xalT15IvarsP(nth(4, f))) &&
-		alTruthy(xalT15PatsP(nth(2, f), xalT15IvarNames(nth(4, f), nil), map[any]any{}, nil)) &&
-		alTruthy(xalT15IvarsUsedP(xalT15IvarNames(nth(4, f), nil), nth(2, f))) &&
-		alTruthy(xalXifProperListP(nth(3, f))) &&
-		alTruthy(xalXifImplMethodsP(nth(3, f))) &&
-		alTruthy(xalXifProperListP(nth(5, f))) &&
-		alTruthy(xalT15BindsP(nth(5, f))))
+		alTruthy(func() any {
+			ivs := xalT15IvarNames(nth(4, f), nil)
+			return alAnd(
+				xalT15PatsP(nth(2, f), ivs, map[any]any{}, nil),
+				func() any {
+					return alAnd(
+						xalT15IvarsUsedP(ivs, nth(2, f)),
+						func() any {
+							return alAnd(
+								xalXifProperListP(nth(3, f)),
+								func() any {
+									return alAnd(
+										xalXifImplMethodsP(nth(3, f)),
+										func() any {
+											return alAnd(
+												xalXifProperListP(nth(5, f)),
+												func() any {
+													return alAnd(
+														xalT15BindsP(nth(5, f)),
+														func() any {
+															return alOr((n == 6), func() any { return xalT18ImplEffP(nth(6, f), ivs) })
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
 }
 
-// `xal-xif-valid-meta-p` arm for the Wave-T15 heads: the two meta2 records and the feature marker.
+// `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
 func xalXifValidMeta2P(h string, m string, f any) bool {
 	if alEqual(h, "__xa_trait_meta2") {
 		return (alTruthy(stringEqAt(m, 0, "(__xa_trait_meta2 ")) && alTruthy(xalT15Trait2P(f)))
 	} else if alEqual(h, "__xa_impl_meta2") {
 		return (alTruthy(stringEqAt(m, 0, "(__xa_impl_meta2 ")) && alTruthy(xalT15Impl2P(f)))
 	} else if alEqual(h, "__xa_xif_feat") {
-		return alEqual(m, "(__xa_xif_feat \"t15\")")
+		return xalT18FeatMarkerP(m)
 	} else {
 		return nil
 	}
@@ -457,7 +528,8 @@ func xalXifValidMeta2P(h string, m string, f any) bool {
 // Member names (`(name . trait)`) one meta2 trait record declares: its methods and its associated types, which
 // share one program-wide namespace, so a collision across units is caught like a method collision.
 func xalT15Trait2Members(f any, acc []any) []any {
-	if (pairp(f) && (xalListLen(f) == 8) && stringp(nth(1, f))) {
+	n := func() any { if pairp(f) { return xalListLen(f) }; return 0 }()
+	if (((n == 8) || (n == 9)) && stringp(nth(1, f))) {
 		return xalT15AssocNames(nth(6, f), nth(1, f), xalXifTraitMethNames(nth(4, f), nth(1, f), acc))
 	} else {
 		return acc

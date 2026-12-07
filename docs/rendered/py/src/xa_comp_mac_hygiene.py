@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -949,10 +949,26 @@ def xa_mod_rw_type_eval(texpr, tpset, env, kstk):
             return xa_mod_rw_type_cont(texpr, tpset, env, kstk)
         else:
             return xa_mod_rw_type_cont(xa_mod_rw_sym(texpr, tpset, True, env), tpset, env, kstk)
+    elif (pairp(texpr) and
+        symbolp(head(texpr)) and
+        al_equal(string_downcase(str(head(texpr))), "dyn") and
+        pairp(tail(texpr)) and
+        (tail(tail(texpr)) is None)):
+        return xa_mod_rw_type_cont([head(texpr), xa_mod_rw_dyn_spec(nth(1, texpr), tpset, env)], tpset, env, kstk)
     elif (pairp(texpr) and al_truthy(xa_proper_list_p(texpr))):
         return xa_mod_rw_type_list(texpr, tpset, env, kstk)
     else:
         return xa_mod_rw_type_cont(texpr, tpset, env, kstk)
+
+# Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
+# types (effect arguments stay as written) through the type scope.
+def xa_mod_rw_dyn_spec(spec, tpset, env):
+    if symbolp(spec):
+        return xa_mod_rw_sym(spec, None, None, env)
+    elif (pairp(spec) and al_truthy(xa_proper_list_p(spec)) and symbolp(head(spec))):
+        return cons(xa_mod_rw_sym(head(spec), None, None, env), xa_mod_rw_type_all(tail(spec), tpset, env, None))
+    else:
+        return spec
 
 # Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
 def xa_mod_rw_type_cont(val, tpset, env, kstk):
@@ -2551,6 +2567,8 @@ def xa_mod_rw_expr_eval(expr, lex, env, kstk):
                 al_equal(hn, "future") or
                 al_equal(hn, "->>")):
                 return xa_mod_rw_expr_list(args, lex, env, cons([1, [hd]], kstk))
+            elif (al_equal(hn, "pack-dyn") and pairp(args)):
+                return xa_mod_rw_expr_list(tail(args), lex, env, cons([1, [hd, xa_mod_rw_dyn_spec(head(args), xa_nth_safe(11, env), env)]], kstk))
             elif al_equal(hn, "__xa_setq"):
                 v = xa_mod_rw_sym(head(args), lex, None, env)
                 return xa_mod_rw_expr_list(tail(args), lex, env, cons([1, [hd, v]], kstk))

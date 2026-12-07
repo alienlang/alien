@@ -1358,6 +1358,7 @@ pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
     };
     let items = (if pairp(extforms) { head(extforms) } else { None });
     let _ok = xa_xao_chk_ifitems(items);
+    let _t18 = xa_tref_chk_items_t18(items, None, None);
     let ifm = xa_xif_pick_item_metas(items, None);
     xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), ifm.is_none(), None)
 }
@@ -1476,9 +1477,15 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
         None
     );
     let metas0 = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_append_fast(trmetas, tgen)));
+    let dynp = xa_trdyn_forms_use_p(vec![udefs, gdefs]);
     let feat = if (al_truthy(&(xa_trmp_has_meta2_p(trmetas))) ||
-            al_truthy(&(xa_rec_forms_use_p(vec![udefs, gdefs, metas0])))) {
-        vec![vec![sym("__xa_xif_feat"), "t15"]]
+            al_truthy(&(xa_rec_forms_use_p(vec![udefs, gdefs, metas0]))) ||
+            al_truthy(&(dynp))) {
+        if (al_truthy(&(dynp)) || al_truthy(&(xa_tref_xif_t18_p(trmetas)))) {
+            vec![vec![sym("__xa_xif_feat"), "t15"], vec![sym("__xa_xif_feat"), "t18"]]
+        } else {
+            vec![vec![sym("__xa_xif_feat"), "t15"]]
+        }
     } else {
         None
     };
@@ -1487,8 +1494,8 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
         xa_append_fast(pub_metas, xa_append_fast(xa_append_fast(feat, trmetas), tgen))
     );
     let atset = xa_trat_iface_names(xa_append_fast(mforms, ifm), None);
-    let r1 = xa_xif_sig_lines(reverse(xa_trat_iface_strip(udefs, atset, None)), stypes, None, None, None);
-    let r2 = xa_xif_sig_lines(reverse(xa_trat_iface_strip(gdefs, atset, None)), stypes, true, tail(r1), head(r1));
+    let r1 = xa_xif_sig_lines(reverse(xa_trdyn_canon(xa_trat_iface_strip(udefs, atset, None))), stypes, None, None, None);
+    let r2 = xa_xif_sig_lines(reverse(xa_trdyn_canon(xa_trat_iface_strip(gdefs, atset, None))), stypes, true, tail(r1), head(r1));
     let trigs0 = xa_tgx_trigger_names(
         tgen,
         xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))
@@ -1811,7 +1818,8 @@ pub fn xa_xif_apply_sigs_loop(items: Val, ifm: Val, mod_: Val) -> Val {
     } else {
         let it = head(items);
         if al_truthy(&(xa_xif_item_kind_p(it, "xif-sig"))) {
-            xa_xif_apply_sigs_loop(tail(items), ifm, xa_xif_apply_sig_if(nth(1, it), nth(3, it), ifm, mod_))
+            let fx = xa_trdyn_stub_fix(nth(3, it), ifm, mod_);
+            xa_xif_apply_sigs_loop(tail(items), ifm, xa_xif_apply_sig_if(nth(1, it), head(fx), ifm, tail(fx)))
         } else if al_truthy(&(xa_xif_item_kind_p(it, "xif-ustd"))) {
             xa_xif_apply_sigs_loop(tail(items), ifm, xa_scan_pre_mark_user_std(nth(1, it), mod_))
         } else {

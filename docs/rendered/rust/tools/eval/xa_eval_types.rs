@@ -127,6 +127,8 @@ pub fn xae_alias_refs_loop(texpr: Val, tpset: XaeStrSet, smap: XaeSymMap, acc: X
         }
     } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
         acc
+    } else if al_truthy(&(xae_t18b_dyn_form_p(texpr))) {
+        xae_t18b_alias_refs_dyn(texpr, tpset, smap, acc)
     } else if al_truthy(&(xae_t15_record_form_p(texpr))) {
         xae_t15_alias_refs_record(texpr, tpset, smap, acc)
     } else if al_truthy(&(xae_t12_refine_p(texpr, smap, tpset))) {
@@ -406,6 +408,8 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 } else {
                     true
                 }
+            } else if (s == "dyn") {
+                xae_t18b_validate_dyn_type(args, smap, tpset, effset)
             } else if ((s == "fn") || (s == "function")) {
                 if (((!(n == 2)) && (!(n == 3))) || (xae_proper_list_len_loop(head(args), 0) < 0)) {
                     xae_raise(concat("Type error: invalid ", s, " type specifier"))
@@ -698,6 +702,8 @@ pub fn xae_expand_type_in(texpr: Val, smap: Val, tpset: Val, submap: Val, visiti
                 } else {
                     (texpr, 1, b0)
                 }
+            } else if (hs == "dyn") {
+                xae_t18b_expand_dyn_in(texpr, smap, tpset, submap, visiting, b0)
             } else if al_truthy(&(xae_eff_arg_shape_p(hd))) {
                 let se = xae_subst_eff_elems(texpr, submap, None);
                 let sz = (if pairp(se) { al_wrap((1 + xae_proper_list_len_loop(se, 0))) } else { 1 });
@@ -1023,6 +1029,8 @@ pub fn xae_validate_expr_types(expr: Val, smap: Val, tpset: Val, effset: Val) ->
                 xae_t18_validate_some_types(hn, args, smap, tpset, effset)
             } else if ((hn == "if-match") || (hn == "when-match")) {
                 xae_t18_validate_ifmatch_types(hn, args, smap, tpset, effset)
+            } else if (hn == "pack-dyn") {
+                xae_t18b_validate_pack_dyn_expr(args, smap, tpset, effset)
             } else if ((hn == "def") ||
                 (hn == "def-") ||
                 (hn == "defun") ||
@@ -1169,6 +1177,8 @@ pub fn xae_type_expr_p(expr: Val, smap: Val, tpset: Val) -> Val {
             (if (n >= 1) { xae_type_expr_list_p(args, smap, tpset) } else { None })
         } else if (s == "struct") {
             (if (n == 1) { xae_type_expr_p(head(args), smap, tpset) } else { None })
+        } else if (s == "dyn") {
+            xae_t18b_dyn_type_expr_p(args, smap, tpset)
         } else if ((s == "fn") || (s == "function")) {
             if al_truthy(&((if (n == 2) { true } else { (if (n == 3) { xae_fn_eff_shape_p(nth(2, args)) } else { None }) }))) {
                 if (xae_proper_list_len_loop(head(args), 0) >= 0) {
@@ -2059,6 +2069,8 @@ pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
             xae_norm_opt_type((if pairp(tail(typ)) { xae_norm_type(head(tail(typ)), tpset, smap) } else { 0 }))
         } else if ((hs == "struct") && pairp(tail(typ)) && symbolp(head(tail(typ)))) {
             xae_struct_pt(string_downcase(head(tail(typ)).to_string()))
+        } else if (hs == "dyn") {
+            xae_t18b_norm_dyn(typ, smap)
         } else {
             xae_struct_pt(hs)
         }
@@ -2245,6 +2257,8 @@ pub fn xae_type_expected_name(pt: Val) -> String {
         concat("'", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else if al_truthy(&(xae_str_pfx_p(pt, "rec:"))) {
         (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else if al_truthy(&(xae_str_pfx_p(pt, "dyn:"))) {
+        concat("(dyn ", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ")")
     } else if al_truthy(&(xae_t12_lenvar_pt_p(pt))) {
         xae_t12_lenvar_name(pt)
     } else if stringp(pt) {
@@ -2395,6 +2409,8 @@ pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
         xae_t12_singleton_ok_p(pt, v)
     } else if al_truthy(&(xae_str_pfx_p(pt, "rec:"))) {
         xae_t15_rec_ok_p(pt, v, smap)
+    } else if al_truthy(&(xae_str_pfx_p(pt, "dyn:"))) {
+        xae_t18b_dyn_ok_p(pt, v, smap)
     } else if al_truthy(&(xae_t12_lenvar_pt_p(pt))) {
         xae_type_ok_p(xae_t12_lenvar_head(pt), v, smap)
     } else if (stringp(pt) &&
@@ -3590,6 +3606,8 @@ fn xae_t15_infer_seq_raw_ty(es: Val, env: Val, ctx: Val) -> Val {
 fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
     if (h == "quote") {
         xae_t15_quote_raw_ty(args)
+    } else if ((h == "pack-dyn") && pairp(args)) {
+        vec![sym("dyn"), head(args)]
     } else if (h == "__xa_vec_lit") {
         sym("vec")
     } else if ((h == "let") || (h == "let*") || (h == "par-let")) {
@@ -3657,6 +3675,8 @@ fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
             }
         } else if (!(smap.get(string_to_symbol(concat("__t15_ctor:", h)))).is_none()) {
             smap.get(string_to_symbol(concat("__t15_ctor:", h)))
+        } else if (!(smap.get(string_to_symbol(concat("__t15_gctor:", h)))).is_none()) {
+            xae_t18b_infer_t15_gctor(smap.get(string_to_symbol(concat("__t15_gctor:", h))), args, env, ctx)
         } else if ((h.len() > 5) &&
             ((&h[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "make-") &&
             (!(smap.get(string_to_symbol(concat("__stype:", (&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))).is_none()) &&

@@ -740,9 +740,21 @@
        (if (and (> (len s) 0) (equal (at s 0) 33))
          (xa-mod-rw-type-cont texpr tpset env kstk)
          (xa-mod-rw-type-cont (xa-mod-rw-sym texpr tpset t env) tpset env kstk))))
+    ((and (pairp texpr) (symbolp (car texpr)) (equal (string-downcase (str (car texpr))) "dyn") (pairp (cdr texpr))
+       (null (cdr (cdr texpr))))
+     (xa-mod-rw-type-cont (list (car texpr) (xa-mod-rw-dyn-spec (nth 1 texpr) tpset env)) tpset env kstk))
     ((and (pairp texpr) (xa-proper-list-p texpr))
      (xa-mod-rw-type-list texpr tpset env kstk))
     (t (xa-mod-rw-type-cont texpr tpset env kstk))))
+
+;; Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
+;; types (effect arguments stay as written) through the type scope.
+(def xa-mod-rw-dyn-spec (spec tpset env)
+  (cond
+    ((symbolp spec) (xa-mod-rw-sym spec nil nil env))
+    ((and (pairp spec) (xa-proper-list-p spec) (symbolp (car spec)))
+     (cons (xa-mod-rw-sym (car spec) nil nil env) (xa-mod-rw-type-all (cdr spec) tpset env nil)))
+    (t spec)))
 
 ;; Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
 (def xa-mod-rw-type-cont (val tpset env kstk)
@@ -1918,6 +1930,9 @@
                (equal hn "future")
                (equal hn "->>"))
              (xa-mod-rw-expr-list args lex env (cons (list 1 (list hd)) kstk)))
+            ((and (equal hn "pack-dyn") (pairp args))
+             (xa-mod-rw-expr-list (cdr args) lex env
+               (cons (list 1 (list hd (xa-mod-rw-dyn-spec (car args) (xa-nth-safe 11 env) env))) kstk)))
             ((equal hn "__xa_setq")
              (let ((v (xa-mod-rw-sym (car args) lex nil env)))
                (xa-mod-rw-expr-list (cdr args) lex env (cons (list 1 (list hd v)) kstk))))

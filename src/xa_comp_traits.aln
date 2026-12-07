@@ -409,7 +409,7 @@
           (rem (cdr stk)))
       (cond
         ((null x) (xa-tr-has-bang-loop rem))
-        ((symbolp x) (if (xa-sym-bang-p x) t (xa-tr-has-bang-loop rem)))
+        ((symbolp x) (if (and (xa-sym-bang-p x) (null (xa-tref-efftok-p x))) t (xa-tr-has-bang-loop rem)))
         ((pairp x) (xa-tr-has-bang-loop (cons (car x) (cons (cdr x) rem))))
         (t (xa-tr-has-bang-loop rem))))))
 
@@ -794,9 +794,10 @@
          (_np (if (and (pairp tps) (null (cdr tps)) (symbolp (car tps)))
                 t
                 (error (cat "Trait error: trait " (cat disp " expects exactly 1 type parameter")))))
-         (_eff (if (xa-sym-bang-p (car tps))
-                 (error (cat "Trait error: effect parameters are not supported in the header of trait " disp))
-                 t))
+         (_eff (cond
+                 ((null (xa-sym-bang-p (car tps))) t)
+                 ((xa-tref-evar-name (car tps)) (error (cat "Trait error: trait " (cat disp " expects at least 1 type parameter"))))
+                 (t (error (cat "Trait error: invalid effect parameter " (cat (str (car tps)) (cat " in the header of trait " disp)))))))
          (tpraw (str (car tps)))
          (tp (string-downcase tpraw))
          (_tpok (if (or (xa-prim-type-name-p tp) (>= (string-find tpraw "/" 0) 0))
@@ -815,6 +816,7 @@
          (_m0 (if (pairp ms) t (error (cat "Trait error: trait " (cat disp " declares no methods")))))
          (recs (xa-tr-exp-recs (xa-tr-parse-methods ms disp tp ctx nil nil) tp ctx nil))
          (_mm (xa-tr-chk-method-mods recs (xa-tr-name-mod low) disp))
+         (_ef (xa-tref-chk-trait recs nil disp))
          (ctx1 (xa-avl-put (cat "t:" low) (list disp tp recs supers) ctx)))
     (xa-tr-add-methods recs low ctx1)))
 
@@ -999,7 +1001,7 @@
                 (error (cat "Impl error: method " (cat mdisp
                   (cat " of trait " (cat tdisp (cat " for " (cat tydisp
                     (cat " must return " (xa-tr-ty-show want)))))))))))
-         (_ef (if (xa-tr-eff-same-p (xa-tr-norm-effs hascap rawcap) (nth 4 mrec))
+         (_ef (if (xa-tref-set-eq-p (xa-tref-norm (if hascap rawcap nil) nil) (xa-tref-norm (nth 4 mrec) nil))
                 t
                 (error (cat "Impl error: method " (cat mdisp
                   (cat " of trait " (cat tdisp (cat " for " (cat tydisp
@@ -1325,8 +1327,13 @@
          (trhit (xa-avl-get (cat "t:" tlow) ctx))
          (_tk (if (null trhit) (error (cat "Impl error: unknown trait " tdisp)) t))
          (trec (cdr trhit))
-         (tps (xa-tr-pimpl-tps tpsraw tdisp nil nil))
-         (_ct (xa-tr-chk-pimpl-tps tps tdisp ctx))
+         (psplit (xa-tref-pimpl-split tpsraw tdisp nil nil nil))
+         (tps0 (xa-tr-pimpl-tps (car psplit) tdisp nil nil))
+         (_ct (xa-tr-chk-pimpl-tps tps0 tdisp ctx))
+         (_cs (xa-tref-chk-shorthand tps0 (cat "impl of trait " tdisp) ctx))
+         (wcons (xa-tref-wcons (nth 2 psplit) (nth 1 psplit) (cat "impl of trait " tdisp) ctx nil))
+         (_dt (xa-tref-chk-determined (nth 1 psplit) wcons tdisp))
+         (tps (xa-tref-merge-ivars tps0 wcons nil))
          (tysym (nth 1 hdr))
          (tydisp (xa-tr-ty-show tysym))
          (_tc (if (and (pairp tysym) (xa-proper-list-p tysym) (symbolp (car tysym)) (not (null (car tysym)))
@@ -1345,7 +1352,7 @@
                  (error (cat "Impl error: overlapping impls of trait " (cat tdisp
                    (cat " for " (cat tydisp " and for an earlier target of the same constructor")))))
                  t))
-         (hps (xa-tr-pimpl-hps tps nil))
+         (hps (xa-tref-pimpl-hps (xa-tr-pimpl-hps tps0 nil) (nth 1 psplit) (nth 2 psplit)))
          (hcomp (xa-tr-zenc chead))
          (ds (cdr (cdr (cdr f))))
          (_d0 (if (pairp ds)
@@ -1485,6 +1492,7 @@
             ((or (equal hn "trait") (equal hn "impl")) t)
             ((and (xa-str-in hn "def" "def-" "defun" "defun-local") (xa-tr-cparam-hdr-p (nth 1 f))) t)
             ((not (null (xa-tr-first-reserved (xa-tr-binder-names f)))) t)
+            ((xa-trdyn-needs-p (list f) 0) t)
             (t (xa-tr-needs-loop (cdr forms)))))
         (xa-tr-needs-loop (cdr forms))))))
 
@@ -1648,7 +1656,7 @@
 (def xa-tr-pass-a (forms seedctx)
   (let* ((_rsv (xa-tr-chk-reserved forms))
          (ctx0 (xa-tr-alias-env forms seedctx))
-         (r (xa-tr-lower-loop forms (xa-tr-collect-traits forms (xa-tr-collect-types forms ctx0)) nil))
+         (r (xa-trdyn-pass-a forms (xa-tr-lower-loop forms (xa-tr-collect-traits forms (xa-tr-collect-types forms ctx0)) nil)))
          (_sup (xa-tr-chk-supers (xa-tr-impl-notes (cdr r)) (cdr r)))
          (_msup (xa-trmp-chk-supers (xa-trmp-notes (cdr r)) (cdr r))))
     (xa-trxu-pass-a-post forms r)))

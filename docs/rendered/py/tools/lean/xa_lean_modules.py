@@ -2205,7 +2205,9 @@ def xal_mod_rw_type_eval(texpr, tpset, env, kstk):
             return xal_mod_rw_type_cont(cons(True, texpr), tpset, env, kstk)
         else:
             s = str(texpr)
-            if ((al_len(s) > 0) and al_num_eq(al_at(s, 0), 33)):
+            if (((al_len(s) > 0) and al_num_eq(al_at(s, 0), 33)) or
+                al_equal(string_downcase(s), "dyn") or
+                al_equal(s, "=")):
                 return xal_mod_rw_type_cont(cons(True, texpr), tpset, env, kstk)
             else:
                 return xal_mod_rw_type_cont(xal_mod_rw_sym(texpr, tpset, True, env), tpset, env, kstk)
@@ -2517,6 +2519,11 @@ def xal_mod_rw_expr_eval(expr, lex, env, kstk):
                     return xal_mod_rw_expr_cont(cons(True, expr), lex, env, kstk)
                 else:
                     return xal_mod_rw_expr_eval(head(args), lex, env, cons([6, hd, tail(args), lex], kstk))
+            elif (al_equal(hn, "pack-dyn") and al_num_eq(xal_proper_list_len(args), 2)):
+                return xal_let_ok(
+                    (sp(xal_mod_rw_type(head(args), None, env)))(),
+                    xal_mod_rw_expr_list(tail(args), lex, env, cons([1, [hd, sp]], kstk))
+                )
             elif (al_equal(hn, "if") or
                 al_equal(hn, "and") or
                 al_equal(hn, "or") or
@@ -2985,10 +2992,29 @@ def xal_mod_rw_trait_spec(m, curmod, env2):
             ),
             (
                 lambda lex0:
-                    xal_let_ok(
-                        (rr(xal_mod_rw_ret_sig(nth(3, m), lex0, env2)))(cr(xal_mod_rw_contracts_body(tail(tail(tail(tail(m)))), lex0, env2, None))),
-                        cons(True, cons(nnm, cons(head(pr), cons(sym("->"), cons(rr, cr)))))
-                    )
+                    (
+                        lambda tail0:
+                            (
+                                lambda has_cap:
+                                    (
+                                        lambda tail1:
+                                            xal_let_ok(
+                                                (rr(xal_mod_rw_ret_sig(nth(3, m), lex0, env2)))(cr(xal_mod_rw_contracts_body(tail1, lex0, env2, None))),
+                                                (
+                                                    lambda tail2:
+                                                        cons(True, cons(nnm, cons(head(pr), cons(sym("->"), cons(rr, tail2)))))
+                                                )((cons(head(tail0), cr) if al_truthy(has_cap) else cr))
+                                            )
+                                    )((tail(tail0) if al_truthy(has_cap) else tail0))
+                            )((
+                                    al_or(
+                                        xal_sym_bang_p(head(tail0)),
+                                        lambda: (xal_sym_bang_p(head(head(tail0))) if pairp(head(tail0)) else None)
+                                    )
+                                    if pairp(tail0)
+                                    else None
+                                ))
+                    )(tail(tail(tail(tail(m)))))
             )(tail(pr))
         )
 
@@ -3189,19 +3215,26 @@ def xal_mod_rw_type_all(ts, tpset, env, acc):
             xal_mod_rw_type_all(tail(ts), tpset, env, cons(r, acc))
         )
 
-# Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained.
+# Collects the type variables of a parameterized impl's `((a Ord) b !e :where ...)` parameter list.
 def xal_mod_impl_cstr_tvs(cs, acc):
     if (not pairp(cs)):
         return acc
+    elif al_eq(head(cs), sym(":where")):
+        return acc
     else:
-        return xal_mod_impl_cstr_tvs(tail(cs), (map_put(acc, string_downcase(str(head(head(cs)))), True) if (pairp(head(cs)) and symbolp(head(head(cs)))) else (map_put(acc, string_downcase(str(head(cs))), True) if (symbolp(head(cs)) and (not (head(cs) is None))) else acc)))
+        return xal_mod_impl_cstr_tvs(tail(cs), (map_put(acc, string_downcase(str(head(head(cs)))), True) if (pairp(head(cs)) and symbolp(head(head(cs)))) else (map_put(acc, string_downcase(str(head(cs))), True) if (symbolp(head(cs)) and (not (head(cs) is None)) and (not al_truthy(xal_sym_bang_p(head(cs))))) else acc)))
 
-# Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept.
+# Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b !e :where ...)`.
 def xal_mod_rw_impl_cstrs(cs, env, acc):
     if (cs is None):
         return cons(True, reverse(acc))
     elif (not pairp(cs)):
         return cons(None, "Trait error: malformed impl constraint list")
+    elif al_eq(head(cs), sym(":where")):
+        return xal_let_ok(
+            (wr(xal_mod_rw_where_cons(tail(cs), env, None)))(),
+            cons(True, xal_mod_rev_onto(acc, cons(head(cs), wr)))
+        )
     elif (symbolp(head(cs)) and (not (head(cs) is None)) and (not al_eq(head(cs), True))):
         return xal_mod_rw_impl_cstrs(tail(cs), env, cons(head(cs), acc))
     elif (not (pairp(head(cs)) and

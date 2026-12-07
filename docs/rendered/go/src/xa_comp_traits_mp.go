@@ -311,7 +311,7 @@ func xaTrmpChkTparams(xs any, disp any, seen any, acc any) any {
 		if alTruthy(xaTrmpKwP(p)) {
 			panic(alCat("Type error: keyword ", alCat(raw, " is not a type parameter")))
 		} else if alTruthy(xaSymBangP(p)) {
-			panic(alCat("Trait error: effect parameters are not supported in the header of trait ", disp))
+			panic(alCat("Trait error: invalid effect parameter ", alCat(raw, alCat(" in the header of trait ", disp))))
 		} else if (alEqual(raw, "") ||
 			alTruthy(xaPrimTypeNameP(low)) ||
 			(stringFind(raw, "/", 0) >= 0) ||
@@ -413,8 +413,9 @@ func xaTrmpNonidentLoop(es any, tp any) any {
 	}
 }
 
-// Validates one `(Super tpi ...)` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
-// supertrait must be declared, applied at its own arity, to parameters of the declaring trait.
+// Validates one `(Super tpi ... [E ...])` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
+// supertrait must be declared, applied at its own arity, to parameters of the declaring trait (trailing effect
+// arguments, Wave-T18 rule 15, are validated and recorded by `xa-tref-super-effs`).
 func xaTrmpSuperEntry(e any, disp any, low any, tps any, ctx any) any {
 	_sh := func() any {
 		if (pairp(e) &&
@@ -433,8 +434,9 @@ func xaTrmpSuperEntry(e any, disp any, low any, tps any, ctx any) any {
 	srec := xaTrmpTrec(slow, ctx)
 	prov := alAnd((srec == nil), func() any { return xaSbHasP(" ?iface", ctx) })
 	_k := func() any { if ((srec == nil) && (prov == nil)) { return func() any { panic(alCat("Trait error: unknown supertrait ", alCat(sdisp, alCat(" of trait ", disp)))) }() }; return true }()
-	_ar := func() any { if alTruthy(prov) { return true }; return xaTrmpChkArity(sdisp, xaTrmpTrecN(srec), xaListLen(alTail(e))) }()
-	idx := xaTrmpSuperIdxs(alTail(e), tps, sdisp, disp, nil)
+	targs := alTail(xaTrefStripApp(e))
+	_ar := func() any { if alTruthy(prov) { return true }; return xaTrmpChkArity(sdisp, xaTrmpTrecN(srec), xaListLen(targs)) }()
+	idx := xaTrmpSuperIdxs(targs, tps, sdisp, disp, nil)
 	_cy := func() any { if alTruthy(xaTrEffMemberP(low, xaTrmpSuperNamesClose([]any{slow}, ctx))) { return func() any { panic(alCat("Trait error: supertrait cycle between ", alCat(disp, alCat(" and ", sdisp)))) }() }; return true }()
 	return alCons(slow, idx)
 }
@@ -575,8 +577,10 @@ func xaTrmpAddTrait(f any, ctx any) any {
 			return true
 		}
 	}()
-	_np := func() any { if pairp(alTail(hdr)) { return true }; return func() any { panic(alCat("Trait error: trait ", alCat(disp, " expects at least 1 type parameter"))) }() }()
-	tps := xaTrmpChkTparams(alTail(hdr), disp, nil, nil)
+	eps := xaTrefHdrEps(alTail(hdr), disp, nil, nil)
+	thdr := xaTrefHdrTypes(alTail(hdr), nil)
+	_np := func() any { if pairp(thdr) { return true }; return func() any { panic(alCat("Trait error: trait ", alCat(disp, " expects at least 1 type parameter"))) }() }()
+	tps := xaTrmpChkTparams(thdr, disp, nil, nil)
 	_dup := func() any { if alTruthy(xaSbHasP(alCat("t:", low), ctx)) { return func() any { panic(alCat("Trait error: duplicate trait ", disp)) }() }; return true }()
 	sp := xaTrSplitSuper(alTail(alTail(f)), disp)
 	smaps := xaTrmpSuperEntries(alHead(sp), disp, low, tps, ctx, nil)
@@ -590,7 +594,14 @@ func xaTrmpAddTrait(f any, ctx any) any {
 	recs0 := xaTrExpRecs(xaTrParseMethods(ms2, disp, tp1, actx, nil, nil), tps, actx, nil)
 	recs := xaTrmpMethodDets(recs0, tps, disp, actx, nil)
 	_mm := xaTrChkMethodMods(recs, xaTrNameMod(low), disp)
-	rec := []any{disp, alHead(tps), recs, xaTrmpIdentNames(smaps, xaListLen(tps), nil), tps, smaps, assocs}
+	eff := xaTrefWithSuperEffs(
+		xaTrefChkTrait(recs, eps, disp),
+		xaTrefSuperEffs(alHead(sp), eps, disp, ctx, nil),
+	)
+	rec := xaTrefTrecWithEff(
+		[]any{disp, alHead(tps), recs, xaTrmpIdentNames(smaps, xaListLen(tps), nil), tps, smaps, assocs},
+		eff,
+	)
 	ctx1 := xaAvlPut(alCat("t:", low), rec, actx)
 	return xaTrAddMethods(recs, low, ctx1)
 }
@@ -748,9 +759,9 @@ func xaTrmpPimplFormP(f any) any {
 // Trait application header of an impl form (`(Trait T ...)`), whichever of the two shapes it takes.
 func xaTrmpImplHdr(f any) any {
 	if alTruthy(xaTrmpPimplFormP(f)) {
-		return nth(2, f)
+		return xaTrefStripApp(nth(2, f))
 	} else if pairp(alTail(f)) {
-		return nth(1, f)
+		return xaTrefStripApp(nth(1, f))
 	} else {
 		return nil
 	}
@@ -1023,10 +1034,15 @@ func xaTrmpLowerImpl(f any, ctx any) any {
 	_tk := func() any { if (trec == nil) { return func() any { panic(alCat("Impl error: unknown trait ", tdisp)) }() }; return true }()
 	targets := alTail(hdr)
 	_ar := xaTrmpChkArity(tdisp, xaTrmpTrecN(trec), xaListLen(targets))
-	ivars := func() any { if alTruthy(pimpl) { return xaTrPimplTps(nth(1, f), tdisp, nil, nil) }; return nil }()
-	_ct := xaTrChkPimplTps(ivars, tdisp, ctx)
-	ivs := xaTrmpCars(ivars, nil)
+	psplit := func() any { if alTruthy(pimpl) { return xaTrefPimplSplit(nth(1, f), tdisp, nil, nil, nil) }; return nil }()
+	ivars0 := func() any { if alTruthy(pimpl) { return xaTrPimplTps(alHead(psplit), tdisp, nil, nil) }; return nil }()
+	_ct := xaTrChkPimplTps(ivars0, tdisp, ctx)
+	_cs := xaTrefChkShorthand(ivars0, alCat("impl of trait ", tdisp), ctx)
+	ivs := xaTrmpCars(ivars0, nil)
 	tydisp := func() any { if (alTail(targets) == nil) { return xaTrTyShow(alHead(targets)) }; return xaTrmpTupleShow(targets) }()
+	ie := xaTrefImplEff(f, trec, tdisp, tydisp, pimpl, nth(1, psplit), nth(2, psplit), ctx)
+	ivars := xaTrefMergeIvars(ivars0, nth(3, ie), nil)
+	srecs := func() any { if (nth(0, ie) == nil) { return nth(2, trec) }; return xaTrefSigmaRecs(nth(2, trec), nth(0, ie), nil) }()
 	pats := xaTrmpParsePatterns(targets, ivs, tdisp, tydisp, ctx, nil)
 	pvs := xaTrmpPatternVars(pats, nil)
 	_ln := xaTrmpChkLinear(pvs, nil, tdisp)
@@ -1042,10 +1058,10 @@ func xaTrmpLowerImpl(f any, ctx any) any {
 	ds := xaTratExpandBareMs(alTail(sa), xaTrmpTrecAssocs(trec), nil, binds)
 	env := xaTrmpImplEnv(xaTrmpTrecTps(trec), targets, tlow, pats, binds, ctx)
 	tycomp := func() any { if alTruthy(pimpl) { return xaTrmpPatternsComp(pats, nil) }; return xaTrmpTupleComp(targets, nil) }()
-	hps := func() any { if alTruthy(pimpl) { return xaTrPimplHps(ivars, nil) }; return nil }()
+	hps := func() any { if alTruthy(pimpl) { return xaTrefPimplHps(xaTrPimplHps(ivars0, nil), nth(1, psplit), nth(2, psplit)) }; return nil }()
 	lr := xaTrLowerMethods(
 		ds,
-		[]any{tdisp, nil, nth(2, trec)},
+		[]any{tdisp, nil, srecs},
 		tlow,
 		tdisp,
 		tycomp,
@@ -1057,24 +1073,24 @@ func xaTrmpLowerImpl(f any, ctx any) any {
 		ctx,
 	)
 	_sdf := xaTrmpChkSeededDefaults(xaNthSafe(7, trec), alTail(lr), tdisp, tlow, ctx)
-	inh := xaTrInheritMethods(
-		nth(2, trec),
-		alTail(lr),
-		tlow,
-		nil,
-		tdisp,
-		tycomp,
-		tydisp,
-		env,
-		hps,
-		ctx,
-		nil,
-	)
+	inh := xaTrInheritMethods(srecs, alTail(lr), tlow, nil, tdisp, tycomp, tydisp, env, hps, ctx, nil)
 	info := []any{tlow, tdisp, pats, targets, tydisp, ivars, binds, tycomp}
 	return alCons(xaAppendFast(alHead(lr), inh), xaTrmpNoteDc(
 		inh,
 		xaTrmpConsOf(alCons(tlow, targets), ivars, ctx),
-		xaTrNoteInherited(inh, xaTrNameMod(tlow), xaTrmpRegImpl(info, trec, ctx)),
+		xaTrNoteInherited(
+			inh,
+			xaTrNameMod(tlow),
+			xaTrefReg(
+				tlow,
+				trec,
+				pimpl,
+				xaTrmpTupleIdent(targets),
+				tycomp,
+				ie,
+				xaTrmpRegImpl(info, trec, ctx),
+			),
+		),
 	))
 }
 
@@ -1925,6 +1941,8 @@ func xaTrmpMatchLoop(stk any, tpset any, env any, ctx any) any {
 			return xaTrmpMatchLoop(rem, tpset, env, ctx)
 		} else if (pairp(pat) && alTruthy(xaTratProjP(pat, ctx))) {
 			return xaTrmpMatchLoop(rem, tpset, env, ctx)
+		} else if alTruthy(xaTrefEffargP(pat)) {
+			return xaTrmpMatchLoop(rem, tpset, env, ctx)
 		} else if symbolp(pat) {
 			return xaTrmpMatchSym(pat, ty, rem, tpset, env, ctx)
 		} else if alTruthy(xaTrStructRefP(pat)) {
@@ -2330,7 +2348,18 @@ func xaTrmpRwMethod(hn any, args any, tys any, tps any, ctx any, st any) any {
 		return xaTrmpRwConc(hn, args, tlow, tdisp, trec, tuple, rty, ctx, st)
 	} else if alTruthy(xaTrAbsP(tps)) {
 		_e := xaTrmpChkEntailed(tlow, tdisp, tuple, tps, ctx)
-		return []any{xaTrmpStubCall(mrec, xaTrmpInstPtys(ps, env2, tps, ctx, nil), rty, args), rty, st}
+		return xaTrefStub(
+			tlow,
+			trec,
+			mrec,
+			xaTrmpInstPtys(ps, env2, tps, ctx, nil),
+			rty,
+			args,
+			tuple,
+			tps,
+			ctx,
+			st,
+		)
 	} else {
 		return xaTrmpRwOpenLive(hn, args, tlow, tdisp, trec, tuple, rty, tps, ctx, st, mdisp)
 	}
@@ -2581,14 +2610,15 @@ func xaTrmpWhereCons(cs any, fname any, alltp any, ctx any, un any, mu any, eqs 
 		) == nil) {
 			panic(alCat("Type error: invalid constraint ", alCat(formatSexp(c), alCat(" in ", fname))))
 		} else {
-			tdisp := alStr(alHead(c))
+			c_2 := alCons(alHead(c), alHead(xaTrefSplitArgs(alTail(c))))
+			tdisp := alStr(alHead(c_2))
 			tlow := stringDowncase(tdisp)
 			trec := xaTrmpTrec(tlow, ctx)
 			_k := func() any { if (trec == nil) { return func() any { panic(alCat("Type error: unknown trait ", alCat(tdisp, alCat(" in constraint of ", fname)))) }() }; return true }()
-			_a := xaTrmpChkArity(tdisp, xaTrmpTrecN(trec), xaListLen(alTail(c)))
-			a1 := nth(1, c)
+			_a := xaTrmpChkArity(tdisp, xaTrmpTrecN(trec), xaListLen(alTail(c_2)))
+			a1 := nth(1, c_2)
 			unary := alAnd(
-				(alTail(alTail(c)) == nil),
+				(alTail(alTail(c_2)) == nil),
 				func() any {
 					return alAnd(
 						symbolp(a1),
@@ -2609,7 +2639,7 @@ func xaTrmpWhereCons(cs any, fname any, alltp any, ctx any, un any, mu any, eqs 
 					eqs,
 				)
 			} else {
-				return xaTrmpWhereCons(alTail(cs), fname, alltp, ctx, un, alCons(alCons(tlow, alTail(c)), mu), eqs)
+				return xaTrmpWhereCons(alTail(cs), fname, alltp, ctx, un, alCons(alCons(tlow, alTail(c_2)), mu), eqs)
 			}
 		}
 	}
@@ -2963,7 +2993,7 @@ func xaTrmpRwGeneric(hn any, args any, tys any, tps any, ctx any, st any) any {
 	if alTruthy(xaTrAbsP(tps)) {
 		_en := xaTrChkEntail(cps, tyargs, tps, ctx, hn)
 		_mu := xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
-		call := alCons(alSym(xaTrChkName(hn)), args)
+		call := xaTrefWrapCharge(xaTrefGenCharge(g, benv, tps, ctx), alCons(alSym(xaTrChkName(hn)), args))
 		needTy := alAnd(
 			rty,
 			func() any {
@@ -3260,16 +3290,19 @@ func xaTrmpSubstAll(tys any, env any, acc any) any {
 
 // Metadata record of a Wave-T15 trait the unit declares, from its validated trait table record.
 func xaTrmpMeta2Trait(tlow any, trec any) any {
-	return []any{
-		alSym("__xa_trait_meta2"),
-		tlow,
-		nth(0, trec),
-		xaTrmpTrecTps(trec),
-		xaTrmpMeta2Methods(nth(2, trec), nil),
-		xaTrmpTrecSmaps(trec),
-		xaTrmpMeta2Assocs(xaTrmpTrecAssocs(trec), nil),
-		xaTrmpDefaulted(nth(2, trec), nil),
-	}
+	return xaAppendFast(
+		[]any{
+			alSym("__xa_trait_meta2"),
+			tlow,
+			nth(0, trec),
+			xaTrmpTrecTps(trec),
+			xaTrmpMeta2Methods(nth(2, trec), nil),
+			xaTrmpTrecSmaps(trec),
+			xaTrmpMeta2Assocs(xaTrmpTrecAssocs(trec), nil),
+			xaTrmpDefaulted(nth(2, trec), nil),
+		},
+		xaTrefMeta2TraitSlot(trec),
+	)
 }
 
 // Method tuples of a meta2 trait record (the contract slot always present).
@@ -3345,7 +3378,7 @@ func xaTrmpMeta2Impl(f any, ctx any) any {
 	pimpl := xaTrmpPimplFormP(f)
 	h := xaTrmpImplHdr(f)
 	tlow := stringDowncase(alStr(alHead(h)))
-	ivars := func() any { if alTruthy(pimpl) { return xaTrmpIfaceIvars(nth(1, f), nil) }; return nil }()
+	ivars := func() any { if alTruthy(pimpl) { return xaTrmpIfaceIvars(xaTrefPimplTparams(nth(1, f)), nil) }; return nil }()
 	ivs := xaTrmpCars(ivars, nil)
 	pats := xaTrmpIfacePats(alTail(h), ivs, nil)
 	comp := func() any { if alTruthy(pimpl) { return xaTrmpIfacePcomp(pats, nil) }; return xaTrmpTupleComp(alTail(h), nil) }()
@@ -3354,20 +3387,23 @@ func xaTrmpMeta2Impl(f any, ctx any) any {
 	if (comp == nil) {
 		return nil
 	} else {
-		return []any{
-			alSym("__xa_impl_meta2"),
-			tlow,
-			pats,
-			xaTrmpIfaceInhMethods(
-				xaTrmpIfaceMethods(alTail(sa), tlow, comp, pimpl, nil),
+		return xaAppendFast(
+			[]any{
+				alSym("__xa_impl_meta2"),
 				tlow,
-				comp,
-				pimpl,
-				ctx,
-			),
-			ivars,
-			xaTrmpIfaceBinds(alHead(sa), nil),
-		}
+				pats,
+				xaTrmpIfaceInhMethods(
+					xaTrmpIfaceMethods(alTail(sa), tlow, comp, pimpl, nil),
+					tlow,
+					comp,
+					pimpl,
+					ctx,
+				),
+				ivars,
+				xaTrmpIfaceBinds(alHead(sa), nil),
+			},
+			xaTrefMeta2ImplSlot(f),
+		)
 	}
 }
 
@@ -3673,16 +3709,19 @@ func xaTrmpSeedTrait2(f any, ctx any) any {
 	recs := xaTrmpSeedMethods2(nth(4, f), tps, nil)
 	smaps := nth(5, f)
 	assocs := xaTrmpSeedAssocs(nth(6, f), nil)
-	rec := []any{
-		nth(2, f),
-		alHead(tps),
-		recs,
-		xaTrmpIdentNames(smaps, xaListLen(tps), nil),
-		tps,
-		smaps,
-		assocs,
-		nth(7, f),
-	}
+	rec := xaTrefTrecWithEff(
+		[]any{
+			nth(2, f),
+			alHead(tps),
+			recs,
+			xaTrmpIdentNames(smaps, xaListLen(tps), nil),
+			tps,
+			smaps,
+			assocs,
+			nth(7, f),
+		},
+		func() any { if pairp(xaNthSafe(8, f)) { return alTail(nth(8, f)) }; return nil }(),
+	)
 	return xaTratAddNames(assocs, tlow, xaTrAddMethods(recs, tlow, xaAvlPut(alCat("t:", tlow), rec, ctx)))
 }
 
@@ -3773,7 +3812,7 @@ func xaTrmpSeedImpl2(f any, ctx any) any {
 	tys := xaTrmpPatTypes(nth(2, f), nil)
 	tydisp := func() any { if (alTail(tys) == nil) { return xaTrTyShow(alHead(tys)) }; return xaTrmpTupleShow(tys) }()
 	binds := xaTrmpSeedBinds(nth(5, f), nil)
-	ctx1 := xaTrmpNoteIp(tlow, pats, tydisp, ctx)
+	ctx1 := xaTrefSeedImpl(f, tlow, trec, pats, tys, xaTrmpNoteIp(tlow, pats, tydisp, ctx))
 	if (trec == nil) {
 		return ctx1
 	} else if pairp(nth(4, f)) {

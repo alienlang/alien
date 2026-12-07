@@ -2740,7 +2740,9 @@ xal_mod_rw_type_eval(Texpr, Tpset, Env, Kstk) ->
             true -> xal_mod_rw_type_cont(al_cons(true, Texpr), Tpset, Env, Kstk);
             false ->
                 S = al_str(Texpr),
-                case ((al_len(S) > 0) andalso (al_at(S, 0) =:= 33)) of
+                case (((al_len(S) > 0) andalso (al_at(S, 0) =:= 33)) orelse
+                    (string:lowercase(S) =:= "dyn") orelse
+                    (S =:= "=")) of
                     true -> xal_mod_rw_type_cont(al_cons(true, Texpr), Tpset, Env, Kstk);
                     false -> xal_mod_rw_type_cont(xal_mod_rw_sym(Texpr, Tpset, true, Env), Tpset, Env, Kstk)
                 end
@@ -3165,29 +3167,35 @@ xal_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                                                             true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
                                                             false -> xal_mod_rw_expr_eval(al_car(Args), Lex, Env, al_cons(al_vec([6, Hd, al_cdr(Args), Lex]), Kstk))
                                                         end;
-                                                        false -> case ((Hn =:= "if") orelse
-                                                            (Hn =:= "and") orelse
-                                                            (Hn =:= "or") orelse
-                                                            (Hn =:= "progn") orelse
-                                                            (Hn =:= "while") orelse
-                                                            (Hn =:= "with-arena") orelse
-                                                            (Hn =:= "values") orelse
-                                                            (Hn =:= "future") orelse
-                                                            (Hn =:= "->>")) of
-                                                            true -> xal_mod_rw_expr_list(Args, Lex, Env, al_cons(al_vec([1, [Hd]]), Kstk));
-                                                            false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar")) of
-                                                                true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                                    true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
-                                                                    false ->
-                                                                        xal_let_ok(
-                                                                            (vr(xal_mod_rw_sym(al_car(Args), Lex, nil, Env)))(),
-                                                                            xal_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons(al_vec([1, [Hd, vr]]), Kstk))
-                                                                        )
-                                                                end;
-                                                                false -> xal_let_ok(
-                                                                    (hr(xal_mod_rw_sym(Hd, Lex, nil, Env)))(),
-                                                                    xal_mod_rw_expr_list(Args, Lex, Env, al_cons(al_vec([1, [hr]]), Kstk))
-                                                                )
+                                                        false -> case ((Hn =:= "pack-dyn") andalso (xal_proper_list_len(Args) =:= 2)) of
+                                                            true -> xal_let_ok(
+                                                                (sp(xal_mod_rw_type(al_car(Args), nil, Env)))(),
+                                                                xal_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons(al_vec([1, [Hd, sp]]), Kstk))
+                                                            );
+                                                            false -> case ((Hn =:= "if") orelse
+                                                                (Hn =:= "and") orelse
+                                                                (Hn =:= "or") orelse
+                                                                (Hn =:= "progn") orelse
+                                                                (Hn =:= "while") orelse
+                                                                (Hn =:= "with-arena") orelse
+                                                                (Hn =:= "values") orelse
+                                                                (Hn =:= "future") orelse
+                                                                (Hn =:= "->>")) of
+                                                                true -> xal_mod_rw_expr_list(Args, Lex, Env, al_cons(al_vec([1, [Hd]]), Kstk));
+                                                                false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar")) of
+                                                                    true -> case (not (is_list(Args) andalso Args =/= [])) of
+                                                                        true -> xal_mod_rw_expr_cont(al_cons(true, Expr), Lex, Env, Kstk);
+                                                                        false ->
+                                                                            xal_let_ok(
+                                                                                (vr(xal_mod_rw_sym(al_car(Args), Lex, nil, Env)))(),
+                                                                                xal_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons(al_vec([1, [Hd, vr]]), Kstk))
+                                                                            )
+                                                                    end;
+                                                                    false -> xal_let_ok(
+                                                                        (hr(xal_mod_rw_sym(Hd, Lex, nil, Env)))(),
+                                                                        xal_mod_rw_expr_list(Args, Lex, Env, al_cons(al_vec([1, [hr]]), Kstk))
+                                                                    )
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -3729,9 +3737,29 @@ xal_mod_rw_trait_spec(M, Curmod, Env2) ->
                 (a__n(xal_mod_check_no_slash_sym(al_car(M), "trait method")))(nnm(xal_mod_check_trait_name(al_car(M), Curmod, Env2, "trait method")), pr(xal_mod_rw_params(al_car(al_cdr(M)), nil, Env2))),
                 begin
                     Lex0 = al_cdr(pr),
+                    Tail0 = al_cdr(al_cdr(al_cdr(al_cdr(M)))),
+                    HasCap = case (is_list(Tail0) andalso Tail0 =/= []) of
+                        true ->
+                            case xal_sym_bang_p(al_car(Tail0)) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case al_pairp(al_car(Tail0)) of true -> xal_sym_bang_p(al_car(al_car(Tail0))); false -> nil end
+                            end;
+                        false -> nil
+                    end,
+                    Tail1 = case al_truthy(HasCap) of
+                        true -> al_cdr(Tail0);
+                        false -> Tail0
+                    end,
                     xal_let_ok(
-                        (rr(xal_mod_rw_ret_sig(al_nth(3, M), Lex0, Env2)))(cr(xal_mod_rw_contracts_body(al_cdr(al_cdr(al_cdr(al_cdr(M)))), Lex0, Env2, nil))),
-                        [true | [nnm | [al_car(pr) | ['->' | al_cons(rr, cr)]]]]
+                        (rr(xal_mod_rw_ret_sig(al_nth(3, M), Lex0, Env2)))(cr(xal_mod_rw_contracts_body(Tail1, Lex0, Env2, nil))),
+                        begin
+                            Tail2 = case al_truthy(HasCap) of
+                                true -> al_cons(al_car(Tail0), cr);
+                                false -> cr
+                            end,
+                            [true | [nnm | [al_car(pr) | ['->' | al_cons(rr, Tail2)]]]]
+                        end
                     )
                 end
             )
@@ -3946,39 +3974,49 @@ xal_mod_rw_type_all(Ts, Tpset, Env, Acc) ->
             )
     end.
 
-%% Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained.
+%% Collects the type variables of a parameterized impl's `((a Ord) b !e :where ...)` parameter list.
 xal_mod_impl_cstr_tvs(Cs, Acc) ->
     case (not (is_list(Cs) andalso Cs =/= [])) of
         true -> Acc;
-        false ->
-            xal_mod_impl_cstr_tvs(
+        false -> case (al_car(Cs) =:= ':where') of
+            true -> Acc;
+            false -> xal_mod_impl_cstr_tvs(
                 al_cdr(Cs),
                 case (al_pairp(al_car(Cs)) andalso is_atom(al_car(al_car(Cs)))) of
                     true -> al_put(Acc, string:lowercase(al_str(al_car(al_car(Cs)))), true);
-                    false -> case (is_atom(al_car(Cs)) andalso (not al_null(al_car(Cs)))) of
+                    false -> case (is_atom(al_car(Cs)) andalso
+                        (not al_null(al_car(Cs))) andalso
+                        (not al_truthy(xal_sym_bang_p(al_car(Cs))))) of
                         true -> al_put(Acc, string:lowercase(al_str(al_car(Cs))), true);
                         false -> Acc
                     end
                 end
             )
+        end
     end.
 
-%% Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept.
+%% Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b !e :where ...)`.
 xal_mod_rw_impl_cstrs(Cs, Env, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> al_cons(true, lists:reverse(Acc));
         false -> case (not (is_list(Cs) andalso Cs =/= [])) of
             true -> al_cons(nil, "Trait error: malformed impl constraint list");
-            false -> case (is_atom(al_car(Cs)) andalso (not al_null(al_car(Cs))) andalso (not (al_car(Cs) =:= true))) of
-                true -> xal_mod_rw_impl_cstrs(al_cdr(Cs), Env, al_cons(al_car(Cs), Acc));
-                false -> case (not (al_pairp(al_car(Cs)) andalso
-                    al_truthy(xal_proper_list_p(al_car(Cs))) andalso
-                    (xal_proper_list_len(al_car(Cs)) >= 2))) of
-                    true -> al_cons(nil, "Trait error: malformed impl constraint, expected (tyvar Trait ...)");
-                    false -> xal_let_ok(
-                        (br(xal_mod_rw_super_many(al_cdr(al_car(Cs)), Env, nil)))(),
-                        xal_mod_rw_impl_cstrs(al_cdr(Cs), Env, al_cons(al_cons(al_car(al_car(Cs)), br), Acc))
-                    )
+            false -> case (al_car(Cs) =:= ':where') of
+                true -> xal_let_ok(
+                    (wr(xal_mod_rw_where_cons(al_cdr(Cs), Env, nil)))(),
+                    al_cons(true, xal_mod_rev_onto(Acc, al_cons(al_car(Cs), wr)))
+                );
+                false -> case (is_atom(al_car(Cs)) andalso (not al_null(al_car(Cs))) andalso (not (al_car(Cs) =:= true))) of
+                    true -> xal_mod_rw_impl_cstrs(al_cdr(Cs), Env, al_cons(al_car(Cs), Acc));
+                    false -> case (not (al_pairp(al_car(Cs)) andalso
+                        al_truthy(xal_proper_list_p(al_car(Cs))) andalso
+                        (xal_proper_list_len(al_car(Cs)) >= 2))) of
+                        true -> al_cons(nil, "Trait error: malformed impl constraint, expected (tyvar Trait ...)");
+                        false -> xal_let_ok(
+                            (br(xal_mod_rw_super_many(al_cdr(al_car(Cs)), Env, nil)))(),
+                            xal_mod_rw_impl_cstrs(al_cdr(Cs), Env, al_cons(al_cons(al_car(al_car(Cs)), br), Acc))
+                        )
+                    end
                 end
             end
         end

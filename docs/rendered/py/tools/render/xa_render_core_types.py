@@ -402,8 +402,12 @@ def xar_num_impls_last(xs, label_of):
 # `un` (whether `int` / `num` types appear) and `helpers` (checked helpers called) read off the AST.
 def xar_t11_prepare(forms, lang: str):
     norms = xar_user_norms(forms)
-    ui, un = xar_num_type_uses(forms)
-    out = xar_t15_prepare(xar_t11_num_pass(xar_t11_desugar(forms, lang), lang), lang)
+    pre = xar_t18b_prepare_pre(forms, lang)
+    ui, un = xar_num_type_uses(pre)
+    out = xar_t15_prepare(
+        xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(pre, lang), lang), lang),
+        lang
+    )
     return (out, map_put(map_put(map_put(map_put({}, "norms", norms), "ui", ui), "un", un), "helpers", xar_t11_helper_uses(out, {})))
 
 # Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
@@ -1035,7 +1039,9 @@ def xar_is_type_expr_list_ctx_p(xs, stbl, tpset, mod_ctx):
 # Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 # compound, or user type).
 def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
-    if (al_truthy(xar_t15_record_p(ty)) or al_truthy(xar_t15_projection_trait(ty, stbl))):
+    if (al_truthy(xar_t15_record_p(ty)) or
+        al_truthy(xar_t15_projection_trait(ty, stbl)) or
+        al_truthy(xar_t18b_dyn_type_p(ty))):
         return True
     elif al_truthy(xar_t12_sym_lit_p(ty)):
         return True
@@ -1637,6 +1643,8 @@ def xar_render_type_in(ty0, lang, kw, env, stbl):
     ty = xar_canon_or_nil_ty(ty0)
     if al_truthy(xar_t15_record_p(ty)):
         return xar_t15_render_record(ty, lang, kw, env, stbl, None)
+    elif al_truthy(xar_t18b_dyn_type_p(ty)):
+        return xar_t18b_render_dyn_type(ty, lang, kw, env, stbl, None)
     elif al_truthy(xar_t15_projection_trait(ty, stbl)):
         return xar_t15_render_projection(ty, lang, kw, env, stbl)
     elif al_truthy(xar_t12_sym_lit_p(ty)):

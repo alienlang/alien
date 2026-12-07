@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B2: a covariant effect parameter only widens: an !fs instance cannot be packed as (dyn (Source !pure)).
+(trait (Source s !e)
+  (read-key ((x s) (k str)) -> (? str) !e))
+(struct Mem (m (map str str)))
+(struct Disk (dir str))
+(impl (Source Mem)
+  (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))
+(impl (Source Disk !fs)
+  (def read-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) "/" k))))
+(def main () -> i64 (len (or (read-key (pack-dyn (Source !pure) (make-Disk "/tmp")) "k") "")))

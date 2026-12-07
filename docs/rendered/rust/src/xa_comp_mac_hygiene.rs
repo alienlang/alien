@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1073,10 +1073,28 @@ pub fn xa_mod_rw_type_eval(texpr: Val, tpset: Val, env: Val, kstk: Val) -> Val {
         } else {
             xa_mod_rw_type_cont(xa_mod_rw_sym(texpr, tpset, true, env), tpset, env, kstk)
         }
+    } else if (pairp(texpr) &&
+        symbolp(head(texpr)) &&
+        (string_downcase(head(texpr).to_string()) == "dyn") &&
+        pairp(tail(texpr)) &&
+        tail(tail(texpr)).is_none()) {
+        xa_mod_rw_type_cont(vec![head(texpr), xa_mod_rw_dyn_spec(nth(1, texpr), tpset, env)], tpset, env, kstk)
     } else if (pairp(texpr) && al_truthy(&(xa_proper_list_p(texpr)))) {
         xa_mod_rw_type_list(texpr, tpset, env, kstk)
     } else {
         xa_mod_rw_type_cont(texpr, tpset, env, kstk)
+    }
+}
+
+/// Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
+/// types (effect arguments stay as written) through the type scope.
+pub fn xa_mod_rw_dyn_spec(spec: Val, tpset: Val, env: Val) -> Val {
+    if symbolp(spec) {
+        xa_mod_rw_sym(spec, None, None, env)
+    } else if (pairp(spec) && al_truthy(&(xa_proper_list_p(spec))) && symbolp(head(spec))) {
+        cons(xa_mod_rw_sym(head(spec), None, None, env), xa_mod_rw_type_all(tail(spec), tpset, env, None))
+    } else {
+        spec
     }
 }
 
@@ -2905,6 +2923,8 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 (hn == "future") ||
                 (hn == "->>")) {
                 xa_mod_rw_expr_list(args, lex, env, cons(vec![1, vec![hd]], kstk))
+            } else if ((hn == "pack-dyn") && pairp(args)) {
+                xa_mod_rw_expr_list(tail(args), lex, env, cons(vec![1, vec![hd, xa_mod_rw_dyn_spec(head(args), xa_nth_safe(11, env), env)]], kstk))
             } else if (hn == "__xa_setq") {
                 let v = xa_mod_rw_sym(head(args), lex, None, env);
                 xa_mod_rw_expr_list(tail(args), lex, env, cons(vec![1, vec![hd, v]], kstk))

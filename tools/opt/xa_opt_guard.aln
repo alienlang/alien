@@ -308,6 +308,7 @@
     (let ((e (car stk)))
       (cond
         ((not (pairp e)) (xao-mg-walk (cdr stk) macros))
+        ((and (eq (car e) 'pack-dyn) (pairp (cdr e))) (xao-mg-walk (xao-mg-push-elems (cddr e) (cdr stk)) macros))
         ((and (symbolp (car e)) (has macros (car e))) t)
         (t (xao-mg-walk (xao-mg-push-elems e (cdr stk)) macros))))))
 

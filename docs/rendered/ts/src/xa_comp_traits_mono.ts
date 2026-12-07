@@ -1348,7 +1348,9 @@ export function xaTrImplHit(tlow: unknown, dty: unknown, hn: unknown, ctx: unkno
  * receiver with no impl of its own shape goes to the parameterized impl of its constructor.
  */
 export function xaTrRwMethod(hn: unknown, args: unknown, tys: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
-  if (al_truthy(xaTrmpMpTrecP(xaTrmpTrec(tail(xaAvlGet(("m:" + hn), ctx)), ctx)))) {
+  if (al_truthy(xaTrdynRecvP(tys))) {
+    return xaTrdynRwCall(hn, args, tys, ctx, st);
+  } else if (al_truthy(xaTrmpMpTrecP(xaTrmpTrec(tail(xaAvlGet(("m:" + hn), ctx)), ctx)))) {
     return xaTrmpRwMethod(hn, args, tys, tps, ctx, st);
   } else {
     return xaTrRwMethod1(hn, args, tys, tps, ctx, st);
@@ -1786,8 +1788,12 @@ export function xaTrRwForm(hd: unknown, hn: unknown, args: unknown, e: unknown, 
   } else if (al_truthy(xaStrIn(hn, "progn", "with-arena", "catch-return"))) {
     const r = xaTrRwBody(args, env, tps, ctx, st, null);
     return [cons(hd, nth(0n, r)), nth(1n, r), nth(2n, r)];
+  } else if ((al_equal(hn, "__xa_uniq") && al_truthy(xaTrdynMspec(args)))) {
+    return xaTrdynRwMarker(hd, args, st);
   } else if (al_equal(hn, "__xa_uniq")) {
     return xaTrRwUniq(hd, args, env, tps, ctx, st);
+  } else if ((al_equal(hn, "pack-dyn") && al_truthy(xaTrdynPackFormP(cons(hd, args))))) {
+    return xaTrdynRwPack(args, env, tps, ctx, st);
   } else {
     return xaTrRwCall(hn, e, env, tps, ctx, st);
   }
@@ -1944,8 +1950,10 @@ export function xaTrAddSig(f: unknown, ctx: unknown): unknown {
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
   const ret = (al_truthy(nth(0n, sig)) ? nth(1n, sig) : null);
   const _c = xaTrChkCparams(cps0, fname, ctx);
+  const _sh = xaTrefChkShorthand(cps0, fname, ctx);
   const gc = (
-    al_truthy(xaTrBimplNameP(fname))
+    (al_truthy(xaTrBimplNameP(fname)) &&
+      ((pairp(hdr) ? xaTrmpSplitWhere(tail(hdr)) : null) === null))
       ? [cps0, null, null]
       : xaTrmpGenericCons(hdr, fname, alltp, cps0, nth(2n, f), ret, ctx)
   );
@@ -1973,7 +1981,8 @@ export function xaTrAddSig(f: unknown, ctx: unknown): unknown {
         alltp,
         eps,
         nth(1n, gc),
-        nth(2n, gc)
+        nth(2n, gc),
+        xaTrefHdrEcons(hdr, eps, fname, ctx)
       ],
       ctx
     );
@@ -2237,14 +2246,20 @@ export function xaTrMakeSpec(it: unknown, ctx: unknown, st: unknown): unknown {
   const benv = xaNthSafe(4n, it);
   const tyenv = xaTrmpSpecEnv(((benv === null) ? xaTrBindCps(cps, nth(2n, it), null) : benv), ctx);
   const rest = ((benv === null) ? xaTrFreeTps(nth(10n, g), cps, null) : null);
-  const hps = xaAppendFast(xaTrSyms(rest, null), xaTrEffSyms(nth(11n, g), null));
-  const nps = xaTrSubstParams(nth(2n, g), tyenv, null);
+  const effenv = xaTrefSpecEffenv(xaNthSafe(14n, g), xaTrefBangNames(nth(11n, g), null), tyenv, fnlow, ctx);
+  const gp = xaTrefSpecParts(g, effenv);
+  const hps = xaAppendFast(xaTrSyms(rest, null), xaTrEffSyms(xaTrefUndet(nth(11n, g), effenv, null), null));
+  const nps = xaTrSubstParams(nth(0n, gp), tyenv, null);
   const nhdr = ((hps === null) ? stringToSymbol(nth(1n, it)) : cons(stringToSymbol(nth(1n, it)), hps));
-  const spl = (al_truthy(nth(3n, g)) ? xaTrSplitRet(nth(4n, g)) : cons(null, null));
+  const spl = (al_truthy(nth(3n, g)) ? xaTrSplitRet(nth(1n, gp)) : cons(null, null));
   const rty = xaTratSubstSub(head(spl), tyenv);
-  const r = xaTrRwSigBody(nps, nth(7n, g), xaTrParamsEnv(nps, null), rty, tail(spl), xaTrmpSpecTps(fnlow, g, tyenv, xaStrListToAvl(rest, null), ctx), ctx, [nth(0n, st), nth(1n, st), nth(3n, it)]);
+  const r = xaTrRwSigBody(nps, nth(3n, gp), xaTrParamsEnv(nps, null), rty, tail(spl), xaTrmpSpecTps(fnlow, g, tyenv, xaStrListToAvl(rest, null), ctx), ctx, [nth(0n, st), nth(1n, st), nth(3n, it)]);
   const ret = ((tail(spl) === null) ? rty : [rty, nth(1n, r)]);
-  const tail_2 = (al_truthy(nth(5n, g)) ? cons(nth(6n, g), nth(2n, r)) : nth(2n, r));
+  const tail_2 = (
+    (al_truthy(nth(5n, g)) && (xaTrefPureSymP(nth(2n, gp)) === null))
+      ? cons(nth(2n, gp), nth(2n, r))
+      : nth(2n, r)
+  );
   const full = (al_truthy(nth(3n, g)) ? cons(sym("->"), cons(ret, tail_2)) : tail_2);
   const st2 = nth(3n, r);
   return cons(
@@ -2550,7 +2565,7 @@ export function xaTrPassBX(forms00: unknown, extra: unknown, ctx0: unknown): unk
   const r = xaTrRwTop(forms, ctx, [null, null, 0n], null);
   const d = xaTrDrain(nth(1n, r), ctx, null);
   const seen = nth(0n, tail(d));
-  const out = xaAppendFast(nth(0n, r), head(d));
+  const out = xaAppendFast(nth(0n, r), xaAppendFast(head(d), xaTrdynThunkForms(seen)));
   return xaTrAuthMod(((extra === null) ? out : xaAppendFast(out, xaTgxChkStubs(out, extra, ctx))), ctx, xaTrSpecOwnerKs(xaAvlKeysStk([seen], null), seen, null));
 }
 
@@ -2758,7 +2773,10 @@ export function xaExpandSeededPreB(forms0: unknown, ifm: unknown, force_2: unkno
       ? xaTrPassA(forms0, xaTratRefinedSeedInto(forms0, xaTrSeedCtx(ifm, null)))
       : null
   );
-  const forms = xaExpandTypeAliasesIf((al_truthy(need) ? head(pa) : forms0), ifm);
+  const forms = xaTrdynPostAlias(
+    xaExpandTypeAliasesIf((al_truthy(need) ? head(pa) : forms0), ifm),
+    (al_truthy(need) ? tail(pa) : null)
+  );
   const seed = xaMacSeedMetas(ifm, null, null);
   const alltp = (() => {
     const h = xaAvlGet("__all_tparams", seed);

@@ -2112,7 +2112,7 @@ export function xalXifValidMetaP(m: string): boolean {
                                   : null
                               );
                             } else if (al_equal(h, "__xa_xif_feat")) {
-                              return (al_equal(m, "(__xa_xif_feat \"t15\")") && al_bool((xalListLen(f) === 2n)));
+                              return (al_truthy(xalT18FeatMarkerP(m)) ? al_bool((xalListLen(f) === 2n)) : null);
                             } else if (al_equal(h, "__xa_mod_meta")) {
                               return (
                                 (xalListLen(f) === 6n)
@@ -2168,23 +2168,36 @@ export function xalXifSymListP(xs: unknown): boolean {
   }
 }
 
-/** Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint. */
+/** Check one def header type-parameter entry: a bare `a`/`!e` symbol, a `(a Trait ...)` constraint, or a constraint with list effect args like `(Store a (!io !fs))`. */
 export function xalXifHdrTparamP(x: unknown): boolean {
   return (
     (symbolp(x) && (!(x === null)))
       ? true
       : (
         pairp(x)
-          ? (al_truthy(xalXifProperListP(x)) ? (pairp(tail(x)) ? xalXifSymListP(x) : null) : null)
+          ? (
+            al_truthy(xalXifProperListP(x))
+              ? (
+                pairp(tail(x))
+                  ? (symbolp(head(x)) ? ((!(head(x) === null)) ? xalT18HdrEntryArgsP(tail(x)) : null) : null)
+                  : null
+              )
+              : null
+          )
           : null
       )
   );
 }
 
-/** Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams. */
+/** Check a def header's type-parameter list, accepting trait-constrained entries and Wave-T15/T18 `:where` tails beside plain tparams. */
 export function xalXifHdrTparamListP(xs: unknown): boolean {
   if ((xs === null)) {
     return true;
+  } else if ((pairp(xs) &&
+    symbolp(head(xs)) &&
+    (!(head(xs) === null)) &&
+    al_equal(stringDowncase(al_str(head(xs))), ":where"))) {
+    return xalT15WhereP(tail(xs));
   } else if ((pairp(xs) && al_truthy(xalXifHdrTparamP(head(xs))))) {
     return xalXifHdrTparamListP(tail(xs));
   } else {
@@ -2548,6 +2561,12 @@ export function xalXifRecordsOkP(stk: unknown, n: bigint): boolean {
         ? xalXifRecordsOkP(xalXifRecPushTypes(tail(head(stk)), tail(stk)), al_wrap((n + 1n)))
         : null
     );
+  } else if (al_truthy(xalT18DynHeadP(head(head(stk))))) {
+    return (
+      al_truthy(xalT18DynTypeP(head(stk)))
+        ? xalXifRecordsOkP(xalT18DynPushTypes(head(stk), tail(stk)), al_wrap((n + 1n)))
+        : null
+    );
   } else {
     return xalXifRecordsOkP(xalXifPushElems(head(stk), tail(stk)), al_wrap((n + 1n)));
   }
@@ -2723,7 +2742,11 @@ export function xalXifParseSig(body: string): unknown {
 /** Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order. */
 export function xalXifParseLoop(text: string, pos: bigint, n: bigint, seenT: boolean, trigs: XalStrlist, metas: XalStrlist, sigs: XalVeclist): unknown {
   if ((pos >= n)) {
-    return [[trigs, reverse(metas), reverse(sigs)], null];
+    if (al_truthy(xalT18IfaceMetaOkP(metas))) {
+      return [[trigs, reverse(metas), reverse(sigs)], null];
+    } else {
+      return [null, "Malformed interface metadata line"];
+    }
   } else {
     const e = xalXifLineEnd(text, pos, n);
     const nxt = al_wrap((e + 1n));

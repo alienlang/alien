@@ -298,6 +298,8 @@ def xao_special_opaque_head_p(sym_2):
         return True
     elif al_equal(__xar_case_k, sym("->>")):
         return True
+    elif al_equal(__xar_case_k, sym("pack-dyn")):
+        return True
     elif al_equal(__xar_case_k, sym("future")):
         return True
     elif al_equal(__xar_case_k, sym("lambda")):

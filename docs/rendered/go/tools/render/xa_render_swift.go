@@ -1001,6 +1001,8 @@ func xarSwRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) string {
 	effTp := xarEffTpset(tpset, stbl)
 	if alTruthy(xarT15RecordP(ty)) {
 		return xarT15RenderRecord(ty, "swift", kw, env, stbl, effTp)
+	} else if alTruthy(xarT18bDynTypeP(ty)) {
+		return xarT18bRenderDynType(ty, "swift", kw, env, stbl, effTp)
 	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
 		return xarT15SwRenderProjection(ty, kw, env, stbl, effTp)
 	} else if alTruthy(xarT12SymLitP(ty)) {
@@ -1719,6 +1721,10 @@ func xarSwRenderBuiltinExpr(expr any, env any, stbl any) string {
 		return xarT15SwRenderCall(args, env, stbl)
 	} else if alEqual(hn, "__xar_t15_generic") {
 		return xarT15SwRenderGenericCall(args, env, stbl)
+	} else if alEqual(hn, "__xar_t18b_dyn_pack") {
+		return xarT18bSwDynPack(args, env, stbl)
+	} else if alEqual(hn, "__xar_t18b_dyn_call") {
+		return xarT18bSwDynCall(args, env, stbl)
 	} else if ((!alTruthy(xarGoSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
 		return xarFmtDelim(
 			alCat(xarSwEnvLookup(hn, env, stbl), "("),

@@ -884,6 +884,7 @@
 ;; valid step, only `nil` is refused separately).
 (def xao-thread-bad-head-p ((hn str)) -> bool
   (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "if") (equal hn "cond")
+      (equal hn "pack-dyn")
       (equal hn "case") (equal hn "match") (equal hn "recv-match")
       (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
       (equal hn "let")
@@ -1076,6 +1077,7 @@
               ((and (equal hn "case") (pairp args))
                (let ((err (xao-check-thread-expr (car args) macros)))
                  (if (null err) (xao-check-thread-case (cdr args) macros) err)))
+              ((and (equal hn "pack-dyn") (xao-list-len-eq-fast args 2)) (xao-check-thread-expr (cadr args) macros))
               ((and (equal hn "match") (pairp args))
                (let ((err (xao-check-thread-expr (car args) macros)))
                  (if (null err) (xao-check-thread-match (cdr args) macros) err)))
@@ -1176,6 +1178,7 @@
          (n (len hn)))
     (or (equal hn "nil") (equal hn "t") (equal hn "quote") (equal hn "quasiquote")
         (equal hn "unquote") (equal hn "unquote-splicing") (equal hn "if") (equal hn "cond")
+        (equal hn "pack-dyn")
         (equal hn "case") (equal hn "match") (equal hn "recv-match")
         (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
         (equal hn "let")

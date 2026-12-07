@@ -509,7 +509,7 @@ xa_tr_has_bang_loop(Stk) ->
             case (X =:= nil orelse X =:= []) of
                 true -> xa_tr_has_bang_loop(Rem);
                 false -> case is_atom(X) of
-                    true -> case al_truthy(xa_sym_bang_p(X)) of
+                    true -> case (al_truthy(xa_sym_bang_p(X)) andalso al_null(xa_tref_efftok_p(X))) of
                         true -> true;
                         false -> xa_tr_has_bang_loop(Rem)
                     end;
@@ -1106,9 +1106,12 @@ xa_tr_add_trait_1(F, Ctx) ->
         true -> true;
         false -> error(("Trait error: trait " ++ (Disp ++ " expects exactly 1 type parameter")))
     end,
-    _Eff = case al_truthy(xa_sym_bang_p(al_car(Tps))) of
-        true -> error(("Trait error: effect parameters are not supported in the header of trait " ++ Disp));
-        false -> true
+    _Eff = case al_null(xa_sym_bang_p(al_car(Tps))) of
+        true -> true;
+        false -> case al_truthy(xa_tref_evar_name(al_car(Tps))) of
+            true -> error(("Trait error: trait " ++ (Disp ++ " expects at least 1 type parameter")));
+            false -> error(("Trait error: invalid effect parameter " ++ (al_str(al_car(Tps)) ++ (" in the header of trait " ++ Disp))))
+        end
     end,
     Tpraw = al_str(al_car(Tps)),
     Tp = string:lowercase(Tpraw),
@@ -1135,6 +1138,7 @@ xa_tr_add_trait_1(F, Ctx) ->
     end,
     Recs = xa_tr_exp_recs(xa_tr_parse_methods(Ms, Disp, Tp, Ctx, nil, nil), Tp, Ctx, nil),
     _Mm = xa_tr_chk_method_mods(Recs, xa_tr_name_mod(Low), Disp),
+    _Ef = xa_tref_chk_trait(Recs, nil, Disp),
     Ctx1 = xa_avl_put(("t:" ++ Low), [Disp, Tp, Recs, Supers], Ctx),
     xa_tr_add_methods(Recs, Low, Ctx1).
 
@@ -1417,7 +1421,16 @@ xa_tr_lower_method(D, Trec, Tlow, Tdisp, Tycomp, Tydisp, Tysym, Hps, Seen, Ctx) 
         true -> true;
         false -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ (" must return " ++ xa_tr_ty_show(Want)))))))))
     end,
-    _Ef = case al_truthy(xa_tr_eff_same_p(xa_tr_norm_effs(Hascap, Rawcap), al_nth(4, Mrec))) of
+    _Ef = case al_truthy(xa_tref_set_eq_p(
+        xa_tref_norm(
+            case al_truthy(Hascap) of
+                true -> Rawcap;
+                false -> nil
+            end,
+            nil
+        ),
+        xa_tref_norm(al_nth(4, Mrec), nil)
+    )) of
         true -> true;
         false -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " declares effects that differ from the trait")))))))
     end,
@@ -1919,8 +1932,13 @@ xa_tr_lower_pimpl(F, Ctx) ->
         false -> true
     end,
     Trec = al_cdr(Trhit),
-    Tps = xa_tr_pimpl_tps(Tpsraw, Tdisp, nil, nil),
-    _Ct = xa_tr_chk_pimpl_tps(Tps, Tdisp, Ctx),
+    Psplit = xa_tref_pimpl_split(Tpsraw, Tdisp, nil, nil, nil),
+    Tps0 = xa_tr_pimpl_tps(al_car(Psplit), Tdisp, nil, nil),
+    _Ct = xa_tr_chk_pimpl_tps(Tps0, Tdisp, Ctx),
+    _Cs = xa_tref_chk_shorthand(Tps0, ("impl of trait " ++ Tdisp), Ctx),
+    Wcons = xa_tref_wcons(al_nth(2, Psplit), al_nth(1, Psplit), ("impl of trait " ++ Tdisp), Ctx, nil),
+    _Dt = xa_tref_chk_determined(al_nth(1, Psplit), Wcons, Tdisp),
+    Tps = xa_tref_merge_ivars(Tps0, Wcons, nil),
     Tysym = al_nth(1, Hdr),
     Tydisp = xa_tr_ty_show(Tysym),
     _Tc = case ((is_list(Tysym) andalso Tysym =/= []) andalso
@@ -1943,7 +1961,7 @@ xa_tr_lower_pimpl(F, Ctx) ->
         true -> error(("Impl error: overlapping impls of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " and for an earlier target of the same constructor")))));
         false -> true
     end,
-    Hps = xa_tr_pimpl_hps(Tps, nil),
+    Hps = xa_tref_pimpl_hps(xa_tr_pimpl_hps(Tps0, nil), al_nth(1, Psplit), al_nth(2, Psplit)),
     Hcomp = xa_tr_zenc(Chead),
     Ds = al_cdr(al_cdr(al_cdr(F))),
     _D0 = case (is_list(Ds) andalso Ds =/= []) of
@@ -2172,7 +2190,10 @@ xa_tr_needs_loop(Forms) ->
                             true -> true;
                             false -> case (not al_null(xa_tr_first_reserved(xa_tr_binder_names(F)))) of
                                 true -> true;
-                                false -> xa_tr_needs_loop(al_cdr(Forms))
+                                false -> case al_truthy(xa_trdyn_needs_p([F], 0)) of
+                                    true -> true;
+                                    false -> xa_tr_needs_loop(al_cdr(Forms))
+                                end
                             end
                         end
                     end;
@@ -2429,7 +2450,10 @@ xa_tr_chk_supers(Notes, Ctx) ->
 xa_tr_pass_a(Forms, Seedctx) ->
     _Rsv = xa_tr_chk_reserved(Forms),
     Ctx0 = xa_tr_alias_env(Forms, Seedctx),
-    R = xa_tr_lower_loop(Forms, xa_tr_collect_traits(Forms, xa_tr_collect_types(Forms, Ctx0)), nil),
+    R = xa_trdyn_pass_a(
+        Forms,
+        xa_tr_lower_loop(Forms, xa_tr_collect_traits(Forms, xa_tr_collect_types(Forms, Ctx0)), nil)
+    ),
     _Sup = xa_tr_chk_supers(xa_tr_impl_notes(al_cdr(R)), al_cdr(R)),
     _Msup = xa_trmp_chk_supers(xa_trmp_notes(al_cdr(R)), al_cdr(R)),
     xa_trxu_pass_a_post(Forms, R).

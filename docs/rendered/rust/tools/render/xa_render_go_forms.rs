@@ -755,7 +755,9 @@ pub fn xar_go_trait_methods(ms: Val, env: Val, stbl: Val, kw: Val, tpset: Val, a
 /// struct its impls embed.
 pub fn xar_go_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
     if al_truthy(&(xar_t15_trait_p(f))) {
-        xar_t15_go_render_trait(f, env, stbl)
+        concat(xar_t18b_trait_eff_comment(f, "// "), xar_t15_go_render_trait(f, env, stbl), xar_t18b_go_t15_dyn_iface(f, env, stbl))
+    } else if al_truthy(&(xar_t18b_trait_is_dyn_p(f))) {
+        xar_t18b_go_dyn_trait(f, env, stbl)
     } else {
         let (traw, tyvar) = xar_trait_hdr(f);
         let kw = xar_env_kw(env);
@@ -770,7 +772,7 @@ pub fn xar_go_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
                 concat("\t", xar_go_trait_name_in(r, env, stbl, kw), (if (tv == "") { "" } else { concat("[", tv, "]") }), "\n")
             })
         );
-        concat("// ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", "type ", tname, (if (tv == "") { "" } else { concat("[", tv, " any]") }), " interface {\n", bytes_concat(sups), body, "}\n\n", xar_go_trait_defaults(f, tname, tv, env, stbl_tp, kw, tpset))
+        concat("// ", xar_sanitize_comment(xar_trait_note(tname), None), "\n", xar_t18b_trait_eff_comment(f, "// "), "type ", tname, (if (tv == "") { "" } else { concat("[", tv, " any]") }), " interface {\n", bytes_concat(sups), body, "}\n\n", xar_go_trait_defaults(f, tname, tv, env, stbl_tp, kw, tpset))
     }
 }
 
@@ -924,13 +926,10 @@ pub fn xar_go_forwarder_clauses(recs: Val, tkey: String, mlow: String, fnames: X
         let vlen = xar_ty_sized_len(ty);
         let lchk = (if (vlen >= 0) { concat(" && len(", vn, ".(", gty, ")) == ", vlen.to_string()) } else { "" });
         let (params, _hr, _rt) = xar_def_sig_parts(d);
+        let pclause = xar_t18b_go_pstruct_fwd_clause(f, d, tkey, mlow, fnames, vn, last, ienv, stbl, kw);
         let call = concat(fn_, "(", xar_go_assert_args(fnames, params, ienv, stbl_a, kw, None), ")");
         xar_go_forwarder_clauses(tail(recs), tkey, mlow, fnames, vn, env, stbl, kw, cons(
-            if al_truthy(&(last)) {
-                concat("\treturn ", call, "\n")
-            } else {
-                concat("\tif _, ok := ", vn, ".(", gty, "); ok", lchk, " {\n", "\t\treturn ", call, "\n\t}\n")
-            },
+            (if (!pclause.is_none()) { pclause } else { (if al_truthy(&(last)) { concat("\treturn ", call, "\n") } else { concat("\tif _, ok := ", vn, ".(", gty, "); ok", lchk, " {\n", "\t\treturn ", call, "\n\t}\n") }) }),
             acc
         ))
     }
@@ -1077,7 +1076,7 @@ pub fn xar_go_impl_ty_label(ty: Val, env: Val, stbl: Val) -> String {
 /// impls of declared traits), and the monomorphic forwarders.
 pub fn xar_go_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
     if al_truthy(&(xar_t15_impl_p(f, env, stbl))) {
-        xar_t15_go_render_impl(f, env, stbl)
+        concat(xar_t15_go_render_impl(f, env, stbl), xar_t18b_go_dyn_impl_extra(f, env, stbl))
     } else {
         let (traw, ty) = xar_impl_hdr(f);
         let kw = xar_env_kw(env);
@@ -1108,6 +1107,7 @@ pub fn xar_go_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
         );
         let bodies = xar_go_render_impl_bodies(xar_impl_renamed_members_in(f, tkey, cm), env, stbl, None);
         let tf = xar_trait_form_of(tkey, stbl);
+        let is_dyn = (if (!tf.is_none()) { xar_t18b_trait_is_dyn_p(tf) } else { None });
         let recs = xar_trait_impl_recs(tkey, stbl);
         let gen = if tf.is_none() {
             None
@@ -1123,40 +1123,46 @@ pub fn xar_go_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
         } else {
             xar_go_impl_embeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw)
         };
-        let conf = if (tf.is_none() || (!cs.is_none())) {
+        let conf = if (tf.is_none() || (!cs.is_none()) || al_truthy(&(is_dyn))) {
             ""
         } else {
             concat("var _ ", tname, (if al_truthy(&(gen)) { concat("[", tystr, "]") } else { "" }), " = ", recv0, "{}\n\n")
         };
+        let dyn_extra = (if al_truthy(&(is_dyn)) { xar_t18b_go_dyn_impl_extra(f, env, stbl) } else { "" });
+        let pstruct_extra = xar_t18b_go_pstruct_methods(f, tkey, base, tvars, stbl_ip, env, stbl, kw);
         let fwd = if al_truthy(&(xar_impl_is_last_rec_p(f, cm, recs))) {
             xar_go_trait_forwarders(xar_trait_method_lows(tf, xar_trait_impls(tkey, stbl)), tkey, tf, recs, env, stbl, kw, None)
         } else {
             ""
         };
-        concat(bodies, "// ", xar_sanitize_comment(concat("Alien impl (", tname, " ", xar_ty_expr_label(ty), ")"), None), "\n", "type ", recv0, if tvars.is_none() {
+        concat(bodies, pstruct_extra, "// ", xar_sanitize_comment(concat("Alien impl (", tname, " ", xar_ty_expr_label(ty), ")"), None), "\n", if al_truthy(&(is_dyn)) {
             ""
         } else {
-            concat("[", string_join(
-                xar_map_list(
-                    tvars,
-                    (|v| {
-                        concat(v, " any")
-                    })
-                ),
-                ", "
-            ), "]")
-        }, if embeds.is_none() {
-            " struct{}\n\n"
-        } else {
-            concat(" struct {\n", bytes_concat(
-                xar_map_list(
-                    embeds,
-                    (|e| {
-                        concat("\t", e, "\n")
-                    })
-                )
-            ), "}\n\n")
-        }, xar_go_impl_methods(ds, recv, base, env, stbl_ip, kw, None), conf, fwd)
+            concat("type ", recv0, if tvars.is_none() {
+                ""
+            } else {
+                concat("[", string_join(
+                    xar_map_list(
+                        tvars,
+                        (|v| {
+                            concat(v, " any")
+                        })
+                    ),
+                    ", "
+                ), "]")
+            }, if embeds.is_none() {
+                " struct{}\n\n"
+            } else {
+                concat(" struct {\n", bytes_concat(
+                    xar_map_list(
+                        embeds,
+                        (|e| {
+                            concat("\t", e, "\n")
+                        })
+                    )
+                ), "}\n\n")
+            }, xar_go_impl_methods(ds, recv, base, env, stbl_ip, kw, None))
+        }, conf, dyn_extra, fwd)
     }
 }
 

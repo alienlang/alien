@@ -738,6 +738,12 @@ pub fn xa_mpat_count_expr(nreq: Val, hs: Val) -> Val {
 pub fn xa_mpat_tt_eval(rt: Val, v: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
     if rt.is_none() {
         xa_mpat_tt_cont(vec![sym("__xa_b_null"), v], stbl, gid, kstk)
+    } else if (symbolp(rt) && al_truthy(&(xa_trdyn_name_p(string_downcase(rt.to_string()))))) {
+        xa_trdyn_pat_untestable(string_downcase(rt.to_string()))
+    } else if (pairp(rt) &&
+        symbolp(head(rt)) &&
+        al_truthy(&(xa_trdyn_name_p(string_downcase(head(rt).to_string()))))) {
+        xa_trdyn_pat_untestable(string_downcase(head(rt).to_string()))
     } else if symbolp(rt) {
         let r = xa_mpat_tt_name(rt, v, stbl, gid);
         xa_mpat_tt_cont(head(r), stbl, tail(r), kstk)

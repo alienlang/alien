@@ -765,7 +765,8 @@
        ;; or method name rejected, since only the flattener may introduce a `/`.
        (_pc (xal-t9c-precheck-raw nforms))
        (mforms (xal-expand-modules nforms))
-       (t15 (xal-t15-desugar mforms))
+       (t18bf (xal-t18b-desugar mforms roots))
+       (t15 (xal-t15-desugar t18bf))
        (tforms (xal-t9c-desugar (at t15 0)))
        (forms1 (xal-expand-thread-forms tforms))
        (forms (if (null roots) (cons t forms1) (xal-roots-prune forms1 roots)))

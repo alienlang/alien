@@ -148,7 +148,7 @@ xa_trmp_chk_tparams(Xs, Disp, Seen, Acc) ->
             case al_truthy(xa_trmp_kw_p(P)) of
                 true -> error(("Type error: keyword " ++ (Raw ++ " is not a type parameter")));
                 false -> case al_truthy(xa_sym_bang_p(P)) of
-                    true -> error(("Trait error: effect parameters are not supported in the header of trait " ++ Disp));
+                    true -> error(("Trait error: invalid effect parameter " ++ (Raw ++ (" in the header of trait " ++ Disp))));
                     false -> case ((Raw =:= "") orelse
                         al_truthy(xa_prim_type_name_p(Low)) orelse
                         (string_find(Raw, "/", 0) >= 0) orelse
@@ -254,8 +254,9 @@ xa_trmp_nonident_loop(Es, Tp) ->
         end
     end.
 
-%% Validates one `(Super tpi ...)` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
-%% supertrait must be declared, applied at its own arity, to parameters of the declaring trait.
+%% Validates one `(Super tpi ... [E ...])` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
+%% supertrait must be declared, applied at its own arity, to parameters of the declaring trait (trailing effect
+%% arguments, Wave-T18 rule 15, are validated and recorded by `xa-tref-super-effs`).
 xa_trmp_super_entry(E, Disp, Low, Tps, Ctx) ->
     _Sh = case ((is_list(E) andalso E =/= []) andalso
         al_truthy(xa_proper_list_p(E)) andalso
@@ -277,11 +278,12 @@ xa_trmp_super_entry(E, Disp, Low, Tps, Ctx) ->
         true -> error(("Trait error: unknown supertrait " ++ (Sdisp ++ (" of trait " ++ Disp))));
         false -> true
     end,
+    Targs = al_cdr(xa_tref_strip_app(E)),
     _Ar = case al_truthy(Prov) of
         true -> true;
-        false -> xa_trmp_chk_arity(Sdisp, xa_trmp_trec_n(Srec), xa_list_len(al_cdr(E)))
+        false -> xa_trmp_chk_arity(Sdisp, xa_trmp_trec_n(Srec), xa_list_len(Targs))
     end,
-    Idx = xa_trmp_super_idxs(al_cdr(E), Tps, Sdisp, Disp, nil),
+    Idx = xa_trmp_super_idxs(Targs, Tps, Sdisp, Disp, nil),
     _Cy = case al_truthy(xa_tr_eff_member_p(Low, xa_trmp_super_names_close([Slow], Ctx))) of
         true -> error(("Trait error: supertrait cycle between " ++ (Disp ++ (" and " ++ Sdisp))));
         false -> true
@@ -419,11 +421,13 @@ xa_trmp_add_trait(F, Ctx) ->
         true -> error(("Trait error: invalid trait name " ++ Disp));
         false -> true
     end,
-    _Np = case al_pairp(al_cdr(Hdr)) of
+    Eps = xa_tref_hdr_eps(al_cdr(Hdr), Disp, nil, nil),
+    Thdr = xa_tref_hdr_types(al_cdr(Hdr), nil),
+    _Np = case (is_list(Thdr) andalso Thdr =/= []) of
         true -> true;
         false -> error(("Trait error: trait " ++ (Disp ++ " expects at least 1 type parameter")))
     end,
-    Tps = xa_trmp_chk_tparams(al_cdr(Hdr), Disp, nil, nil),
+    Tps = xa_trmp_chk_tparams(Thdr, Disp, nil, nil),
     _Dup = case al_truthy(xa_sb_has_p(("t:" ++ Low), Ctx)) of
         true -> error(("Trait error: duplicate trait " ++ Disp));
         false -> true
@@ -446,7 +450,14 @@ xa_trmp_add_trait(F, Ctx) ->
     Recs0 = xa_tr_exp_recs(xa_tr_parse_methods(Ms2, Disp, Tp1, Actx, nil, nil), Tps, Actx, nil),
     Recs = xa_trmp_method_dets(Recs0, Tps, Disp, Actx, nil),
     _Mm = xa_tr_chk_method_mods(Recs, xa_tr_name_mod(Low), Disp),
-    Rec = [Disp, al_car(Tps), Recs, xa_trmp_ident_names(Smaps, xa_list_len(Tps), nil), Tps, Smaps, Assocs],
+    Eff = xa_tref_with_super_effs(
+        xa_tref_chk_trait(Recs, Eps, Disp),
+        xa_tref_super_effs(al_car(Sp), Eps, Disp, Ctx, nil)
+    ),
+    Rec = xa_tref_trec_with_eff(
+        [Disp, al_car(Tps), Recs, xa_trmp_ident_names(Smaps, xa_list_len(Tps), nil), Tps, Smaps, Assocs],
+        Eff
+    ),
     Ctx1 = xa_avl_put(("t:" ++ Low), Rec, Actx),
     xa_tr_add_methods(Recs, Low, Ctx1).
 
@@ -605,9 +616,9 @@ xa_trmp_pimpl_form_p(F) ->
 %% Trait application header of an impl form (`(Trait T ...)`), whichever of the two shapes it takes.
 xa_trmp_impl_hdr(F) ->
     case al_truthy(xa_trmp_pimpl_form_p(F)) of
-        true -> al_nth(2, F);
+        true -> xa_tref_strip_app(al_nth(2, F));
         false -> case al_pairp(al_cdr(F)) of
-            true -> al_nth(1, F);
+            true -> xa_tref_strip_app(al_nth(1, F));
             false -> nil
         end
     end.
@@ -883,15 +894,26 @@ xa_trmp_lower_impl(F, Ctx) ->
     end,
     Targets = al_cdr(Hdr),
     _Ar = xa_trmp_chk_arity(Tdisp, xa_trmp_trec_n(Trec), xa_list_len(Targets)),
-    Ivars = case al_truthy(Pimpl) of
-        true -> xa_tr_pimpl_tps(al_nth(1, F), Tdisp, nil, nil);
+    Psplit = case al_truthy(Pimpl) of
+        true -> xa_tref_pimpl_split(al_nth(1, F), Tdisp, nil, nil, nil);
         false -> nil
     end,
-    _Ct = xa_tr_chk_pimpl_tps(Ivars, Tdisp, Ctx),
-    Ivs = xa_trmp_cars(Ivars, nil),
+    Ivars0 = case al_truthy(Pimpl) of
+        true -> xa_tr_pimpl_tps(al_car(Psplit), Tdisp, nil, nil);
+        false -> nil
+    end,
+    _Ct = xa_tr_chk_pimpl_tps(Ivars0, Tdisp, Ctx),
+    _Cs = xa_tref_chk_shorthand(Ivars0, ("impl of trait " ++ Tdisp), Ctx),
+    Ivs = xa_trmp_cars(Ivars0, nil),
     Tydisp = case al_null(al_cdr(Targets)) of
         true -> xa_tr_ty_show(al_car(Targets));
         false -> xa_trmp_tuple_show(Targets)
+    end,
+    Ie = xa_tref_impl_eff(F, Trec, Tdisp, Tydisp, Pimpl, al_nth(1, Psplit), al_nth(2, Psplit), Ctx),
+    Ivars = xa_tref_merge_ivars(Ivars0, al_nth(3, Ie), nil),
+    Srecs = case al_null(al_nth(0, Ie)) of
+        true -> al_nth(2, Trec);
+        false -> xa_tref_sigma_recs(al_nth(2, Trec), al_nth(0, Ie), nil)
     end,
     Pats = xa_trmp_parse_patterns(Targets, Ivs, Tdisp, Tydisp, Ctx, nil),
     Pvs = xa_trmp_pattern_vars(Pats, nil),
@@ -918,41 +940,29 @@ xa_trmp_lower_impl(F, Ctx) ->
         false -> xa_trmp_tuple_comp(Targets, nil)
     end,
     Hps = case al_truthy(Pimpl) of
-        true -> xa_tr_pimpl_hps(Ivars, nil);
+        true -> xa_tref_pimpl_hps(xa_tr_pimpl_hps(Ivars0, nil), al_nth(1, Psplit), al_nth(2, Psplit));
         false -> nil
     end,
-    Lr = xa_tr_lower_methods(
-        Ds,
-        [Tdisp, nil, al_nth(2, Trec)],
-        Tlow,
-        Tdisp,
-        Tycomp,
-        Tydisp,
-        Env,
-        Hps,
-        nil,
-        nil,
-        Ctx
-    ),
+    Lr = xa_tr_lower_methods(Ds, [Tdisp, nil, Srecs], Tlow, Tdisp, Tycomp, Tydisp, Env, Hps, nil, nil, Ctx),
     _Sdf = xa_trmp_chk_seeded_defaults(xa_nth_safe(7, Trec), al_cdr(Lr), Tdisp, Tlow, Ctx),
-    Inh = xa_tr_inherit_methods(
-        al_nth(2, Trec),
-        al_cdr(Lr),
-        Tlow,
-        nil,
-        Tdisp,
-        Tycomp,
-        Tydisp,
-        Env,
-        Hps,
-        Ctx,
-        nil
-    ),
+    Inh = xa_tr_inherit_methods(Srecs, al_cdr(Lr), Tlow, nil, Tdisp, Tycomp, Tydisp, Env, Hps, Ctx, nil),
     Info = [Tlow, Tdisp, Pats, Targets, Tydisp, Ivars, Binds, Tycomp],
     al_cons(xa_append_fast(al_car(Lr), Inh), xa_trmp_note_dc(
     Inh,
     xa_trmp_cons_of(al_cons(Tlow, Targets), Ivars, Ctx),
-    xa_tr_note_inherited(Inh, xa_tr_name_mod(Tlow), xa_trmp_reg_impl(Info, Trec, Ctx))
+    xa_tr_note_inherited(
+        Inh,
+        xa_tr_name_mod(Tlow),
+        xa_tref_reg(
+            Tlow,
+            Trec,
+            Pimpl,
+            xa_trmp_tuple_ident(Targets),
+            Tycomp,
+            Ie,
+            xa_trmp_reg_impl(Info, Trec, Ctx)
+        )
+    )
 )).
 
 %% Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
@@ -1799,24 +1809,27 @@ xa_trmp_match_loop(Stk, Tpset, Env, Ctx) ->
                     true -> xa_trmp_match_loop(Rem, Tpset, Env, Ctx);
                     false -> case ((is_list(Pat) andalso Pat =/= []) andalso al_truthy(xa_trat_proj_p(Pat, Ctx))) of
                         true -> xa_trmp_match_loop(Rem, Tpset, Env, Ctx);
-                        false -> case is_atom(Pat) of
-                            true -> xa_trmp_match_sym(Pat, Ty, Rem, Tpset, Env, Ctx);
-                            false -> case al_truthy(xa_tr_struct_ref_p(Pat)) of
-                                true -> xa_trmp_match_loop(al_cons(al_cons(al_nth(1, Pat), Ty), Rem), Tpset, Env, Ctx);
-                                false -> case (al_truthy(xa_rec_type_p(Pat)) andalso al_truthy(xa_rec_type_p(Ty))) of
-                                    true -> Prs = xa_trmp_rec_pairs(Pat, Ty, true),
-                                    case (Prs =:= fail) of
-                                        true -> fail;
-                                        false -> xa_trmp_match_loop(xa_tr_rev_onto(Prs, Rem), Tpset, Env, Ctx)
-                                    end;
-                                    false -> case ((is_list(Pat) andalso Pat =/= []) andalso
-                                        (is_list(Ty) andalso Ty =/= []) andalso
-                                        al_truthy(xa_proper_list_p(Pat)) andalso
-                                        al_truthy(xa_proper_list_p(Ty)) andalso
-                                        (xa_tr_ty_head(Pat) =:= xa_tr_ty_head(Ty)) andalso
-                                        (xa_list_len(Pat) =:= xa_list_len(Ty))) of
-                                        true -> xa_trmp_match_loop(xa_trmp_zip_pairs(al_cdr(Pat), al_cdr(Ty), Rem), Tpset, Env, Ctx);
-                                        false -> fail
+                        false -> case al_truthy(xa_tref_effarg_p(Pat)) of
+                            true -> xa_trmp_match_loop(Rem, Tpset, Env, Ctx);
+                            false -> case is_atom(Pat) of
+                                true -> xa_trmp_match_sym(Pat, Ty, Rem, Tpset, Env, Ctx);
+                                false -> case al_truthy(xa_tr_struct_ref_p(Pat)) of
+                                    true -> xa_trmp_match_loop(al_cons(al_cons(al_nth(1, Pat), Ty), Rem), Tpset, Env, Ctx);
+                                    false -> case (al_truthy(xa_rec_type_p(Pat)) andalso al_truthy(xa_rec_type_p(Ty))) of
+                                        true -> Prs = xa_trmp_rec_pairs(Pat, Ty, true),
+                                        case (Prs =:= fail) of
+                                            true -> fail;
+                                            false -> xa_trmp_match_loop(xa_tr_rev_onto(Prs, Rem), Tpset, Env, Ctx)
+                                        end;
+                                        false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+                                            (is_list(Ty) andalso Ty =/= []) andalso
+                                            al_truthy(xa_proper_list_p(Pat)) andalso
+                                            al_truthy(xa_proper_list_p(Ty)) andalso
+                                            (xa_tr_ty_head(Pat) =:= xa_tr_ty_head(Ty)) andalso
+                                            (xa_list_len(Pat) =:= xa_list_len(Ty))) of
+                                            true -> xa_trmp_match_loop(xa_trmp_zip_pairs(al_cdr(Pat), al_cdr(Ty), Rem), Tpset, Env, Ctx);
+                                            false -> fail
+                                        end
                                     end
                                 end
                             end
@@ -2212,7 +2225,18 @@ xa_trmp_rw_method(Hn, Args, Tys, Tps, Ctx, St) ->
         true -> xa_trmp_rw_conc(Hn, Args, Tlow, Tdisp, Trec, Tuple, Rty, Ctx, St);
         false -> case al_truthy(xa_tr_abs_p(Tps)) of
             true -> _E = xa_trmp_chk_entailed(Tlow, Tdisp, Tuple, Tps, Ctx),
-            [xa_trmp_stub_call(Mrec, xa_trmp_inst_ptys(Ps, Env2, Tps, Ctx, nil), Rty, Args), Rty, St];
+            xa_tref_stub(
+                Tlow,
+                Trec,
+                Mrec,
+                xa_trmp_inst_ptys(Ps, Env2, Tps, Ctx, nil),
+                Rty,
+                Args,
+                Tuple,
+                Tps,
+                Ctx,
+                St
+            );
             false -> xa_trmp_rw_open_live(Hn, Args, Tlow, Tdisp, Trec, Tuple, Rty, Tps, Ctx, St, Mdisp)
         end
     end.
@@ -2476,16 +2500,17 @@ xa_trmp_where_cons(Cs, Fname, Alltp, Ctx, Un, Mu, Eqs) ->
                     false -> nil
                 end) of
                     true -> error(("Type error: invalid constraint " ++ (format_sexp(C) ++ (" in " ++ Fname))));
-                    false -> Tdisp = al_str(al_car(C)),
+                    false -> C_1 = al_cons(al_car(C), al_car(xa_tref_split_args(al_cdr(C)))),
+                    Tdisp = al_str(al_car(C_1)),
                     Tlow = string:lowercase(Tdisp),
                     Trec = xa_trmp_trec(Tlow, Ctx),
                     _K = case (Trec =:= nil orelse Trec =:= []) of
                         true -> error(("Type error: unknown trait " ++ (Tdisp ++ (" in constraint of " ++ Fname))));
                         false -> true
                     end,
-                    _A = xa_trmp_chk_arity(Tdisp, xa_trmp_trec_n(Trec), xa_list_len(al_cdr(C))),
-                    A1 = al_nth(1, C),
-                    Unary = case al_null(al_cdr(al_cdr(C))) of
+                    _A = xa_trmp_chk_arity(Tdisp, xa_trmp_trec_n(Trec), xa_list_len(al_cdr(C_1))),
+                    A1 = al_nth(1, C_1),
+                    Unary = case al_null(al_cdr(al_cdr(C_1))) of
                         true ->
                             case is_atom(A1) of
                                 true ->
@@ -2509,7 +2534,7 @@ xa_trmp_where_cons(Cs, Fname, Alltp, Ctx, Un, Mu, Eqs) ->
                                 Mu,
                                 Eqs
                             );
-                        false -> xa_trmp_where_cons(al_cdr(Cs), Fname, Alltp, Ctx, Un, al_cons(al_cons(Tlow, al_cdr(C)), Mu), Eqs)
+                        false -> xa_trmp_where_cons(al_cdr(Cs), Fname, Alltp, Ctx, Un, al_cons(al_cons(Tlow, al_cdr(C_1)), Mu), Eqs)
                     end
                 end
             end
@@ -2886,7 +2911,10 @@ xa_trmp_rw_generic(Hn, Args, Tys, Tps, Ctx, St) ->
         true ->
             _En = xa_tr_chk_entail(Cps, Tyargs, Tps, Ctx, Hn),
             _Mu = xa_trmp_chk_gcons(Mu, Eqs, Benv, Tps, Ctx, Hn),
-            Call = al_cons(al_sym(xa_tr_chk_name(Hn)), Args),
+            Call = xa_tref_wrap_charge(
+                xa_tref_gen_charge(G, Benv, Tps, Ctx),
+                al_cons(al_sym(xa_tr_chk_name(Hn)), Args)
+            ),
             NeedTy = case al_truthy(Rty) of
                 true ->
                     case al_truthy(al_nth(3, G)) of
@@ -3170,16 +3198,19 @@ xa_trmp_subst_all(Tys, Env, Acc) ->
 
 %% Metadata record of a Wave-T15 trait the unit declares, from its validated trait table record.
 xa_trmp_meta2_trait(Tlow, Trec) ->
-    [
-        '__xa_trait_meta2',
-        Tlow,
-        al_nth(0, Trec),
-        xa_trmp_trec_tps(Trec),
-        xa_trmp_meta2_methods(al_nth(2, Trec), nil),
-        xa_trmp_trec_smaps(Trec),
-        xa_trmp_meta2_assocs(xa_trmp_trec_assocs(Trec), nil),
-        xa_trmp_defaulted(al_nth(2, Trec), nil)
-    ].
+    xa_append_fast(
+        [
+            '__xa_trait_meta2',
+            Tlow,
+            al_nth(0, Trec),
+            xa_trmp_trec_tps(Trec),
+            xa_trmp_meta2_methods(al_nth(2, Trec), nil),
+            xa_trmp_trec_smaps(Trec),
+            xa_trmp_meta2_assocs(xa_trmp_trec_assocs(Trec), nil),
+            xa_trmp_defaulted(al_nth(2, Trec), nil)
+        ],
+        xa_tref_meta2_trait_slot(Trec)
+    ).
 
 %% Method tuples of a meta2 trait record (the contract slot always present).
 xa_trmp_meta2_methods(Recs, Acc) ->
@@ -3253,7 +3284,7 @@ xa_trmp_meta2_impl(F, Ctx) ->
     H = xa_trmp_impl_hdr(F),
     Tlow = string:lowercase(al_str(al_car(H))),
     Ivars = case al_truthy(Pimpl) of
-        true -> xa_trmp_iface_ivars(al_nth(1, F), nil);
+        true -> xa_trmp_iface_ivars(xa_tref_pimpl_tparams(al_nth(1, F)), nil);
         false -> nil
     end,
     Ivs = xa_trmp_cars(Ivars, nil),
@@ -3270,20 +3301,23 @@ xa_trmp_meta2_impl(F, Ctx) ->
     case (Comp =:= nil orelse Comp =:= []) of
         true -> nil;
         false ->
-            [
-                '__xa_impl_meta2',
-                Tlow,
-                Pats,
-                xa_trmp_iface_inh_methods(
-                    xa_trmp_iface_methods(al_cdr(Sa), Tlow, Comp, Pimpl, nil),
+            xa_append_fast(
+                [
+                    '__xa_impl_meta2',
                     Tlow,
-                    Comp,
-                    Pimpl,
-                    Ctx
-                ),
-                Ivars,
-                xa_trmp_iface_binds(al_car(Sa), nil)
-            ]
+                    Pats,
+                    xa_trmp_iface_inh_methods(
+                        xa_trmp_iface_methods(al_cdr(Sa), Tlow, Comp, Pimpl, nil),
+                        Tlow,
+                        Comp,
+                        Pimpl,
+                        Ctx
+                    ),
+                    Ivars,
+                    xa_trmp_iface_binds(al_car(Sa), nil)
+                ],
+                xa_tref_meta2_impl_slot(F)
+            )
     end.
 
 %% A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
@@ -3584,16 +3618,22 @@ xa_trmp_seed_trait2(F, Ctx) ->
     Recs = xa_trmp_seed_methods2(al_nth(4, F), Tps, nil),
     Smaps = al_nth(5, F),
     Assocs = xa_trmp_seed_assocs(al_nth(6, F), nil),
-    Rec = [
-        al_nth(2, F),
-        al_car(Tps),
-        Recs,
-        xa_trmp_ident_names(Smaps, xa_list_len(Tps), nil),
-        Tps,
-        Smaps,
-        Assocs,
-        al_nth(7, F)
-    ],
+    Rec = xa_tref_trec_with_eff(
+        [
+            al_nth(2, F),
+            al_car(Tps),
+            Recs,
+            xa_trmp_ident_names(Smaps, xa_list_len(Tps), nil),
+            Tps,
+            Smaps,
+            Assocs,
+            al_nth(7, F)
+        ],
+        case al_pairp(xa_nth_safe(8, F)) of
+            true -> al_cdr(al_nth(8, F));
+            false -> nil
+        end
+    ),
     xa_trat_add_names(Assocs, Tlow, xa_tr_add_methods(Recs, Tlow, xa_avl_put(("t:" ++ Tlow), Rec, Ctx))).
 
 %% Method records of a seeded meta2 trait.
@@ -3678,7 +3718,7 @@ xa_trmp_seed_impl2(F, Ctx) ->
         false -> xa_trmp_tuple_show(Tys)
     end,
     Binds = xa_trmp_seed_binds(al_nth(5, F), nil),
-    Ctx1 = xa_trmp_note_ip(Tlow, Pats, Tydisp, Ctx),
+    Ctx1 = xa_tref_seed_impl(F, Tlow, Trec, Pats, Tys, xa_trmp_note_ip(Tlow, Pats, Tydisp, Ctx)),
     case (Trec =:= nil orelse Trec =:= []) of
         true -> Ctx1;
         false -> case al_pairp(al_nth(4, F)) of

@@ -2305,7 +2305,7 @@ xa_xao_chk_ifitems(Xs) ->
                                                                                                             case case al_truthy(xa_trxu_meta_p(M)) of true -> xa_trxu_valid_meta_p(M); false -> nil end of
                                                                                                                 AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                                                                 _ ->
-                                                                                                                    ((Mh =:= "__xa_xif_feat") andalso (al_cdr(M) =:= ["t15"]))
+                                                                                                                    ((Mh =:= "__xa_xif_feat") andalso ((al_cdr(M) =:= ["t15"]) orelse (al_cdr(M) =:= ["t18"])))
                                                                                                             end
                                                                                                     end
                                                                                             end
@@ -2391,6 +2391,7 @@ xa_xao_unpack_extforms(Extforms) ->
                 false -> case (al_pairp(al_cdr(Extforms)) andalso al_null(al_cdr(al_cdr(Extforms)))) of
                     true -> _Ok1 = xa_xao_chk_extalist(al_car(Extforms)),
                     _Ok2 = xa_xao_chk_ifitems(al_car(al_cdr(Extforms))),
+                    _T18 = xa_tref_chk_items_t18(al_car(al_cdr(Extforms)), nil, nil),
                     al_cons(al_car(Extforms), al_car(al_cdr(Extforms)));
                     false -> error("Malformed XAO extforms: unexpected trailing forms")
                 end

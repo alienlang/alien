@@ -1796,8 +1796,10 @@ func xarKtTraitMethods(ms any, lvl int64, env any, stbl any, kw any, tpset any, 
 // Render a `(trait ...)` declaration as a Kotlin `interface` (dispatching Wave-T15 traits to multi-param/assoc interfaces).
 // local
 func xarKtRenderTraitEnv(f any, lvl int64, env any, stbl any) string {
-	if alTruthy(xarT15TraitP(f)) {
-		return xarT15KtRenderTrait(f, lvl, env, stbl)
+	if alTruthy(xarT18bTraitIsDynP(f)) {
+		return xarT18bKtDynTrait(f, lvl, env, stbl)
+	} else if alTruthy(xarT15TraitP(f)) {
+		return alCat(xarT18bTraitEffComment(f, alCat(xarKtIndent(lvl), "// ")), xarT15KtRenderTrait(f, lvl, env, stbl))
 	} else {
 		traw, tyvar := xarTraitHdr(f)
 		kw := xarEnvKw(env)
@@ -1806,7 +1808,7 @@ func xarKtRenderTraitEnv(f any, lvl int64, env any, stbl any) string {
 		tv := func() any { if alEqual(tyvar, "") { return "" }; return xarKtPascalIdent(tyvar, kw) }()
 		tpset := func() any { if alEqual(tyvar, "") { return nil }; return alPut(map[any]any{}, tyvar, tv) }()
 		stblTp := xarStblWithTpset(stbl, tpset)
-		return alCat(pad, "interface ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("<", tv, ">") }(), " {\n", xarKtTraitMethods(xarTraitMethods(f), alWrap((lvl + 1)), env, stblTp, kw, tpset, nil), pad, "}\n\n")
+		return alCat(xarT18bTraitEffComment(f, alCat(pad, "// ")), pad, "interface ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("<", tv, ">") }(), " {\n", xarKtTraitMethods(xarTraitMethods(f), alWrap((lvl + 1)), env, stblTp, kw, tpset, nil), pad, "}\n\n")
 	}
 }
 

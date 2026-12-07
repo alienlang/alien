@@ -173,6 +173,8 @@ function xaeAliasRefsLoop(texpr, tpset, smap, acc) {
     }
   } else if (al_truthy(xaeT12QuoteTypeP(texpr))) {
     return acc;
+  } else if (al_truthy(xaeT18bDynFormP(texpr))) {
+    return xaeT18bAliasRefsDyn(texpr, tpset, smap, acc);
   } else if (al_truthy(xaeT15RecordFormP(texpr))) {
     return xaeT15AliasRefsRecord(texpr, tpset, smap, acc);
   } else if (al_truthy(xaeT12RefineP(texpr, smap, tpset))) {
@@ -459,6 +461,8 @@ function xaeValidateTypeExpr(texpr, smap, tpset, effset, intarg, allowVal) {
         } else {
           return true;
         }
+      } else if (al_equal(s, "dyn")) {
+        return xaeT18bValidateDynType(args, smap, tpset, effset);
       } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
         if ((((!(n === 2n)) && (!(n === 3n))) || (xaeProperListLenLoop(head(args), 0n) < 0n))) {
           return xaeRaise(("Type error: invalid " + s + " type specifier"));
@@ -756,6 +760,8 @@ function xaeExpandTypeIn(texpr, smap, tpset, submap, visiting, budget) {
         } else {
           return [texpr, 1n, b0];
         }
+      } else if (al_equal(hs, "dyn")) {
+        return xaeT18bExpandDynIn(texpr, smap, tpset, submap, visiting, b0);
       } else if (al_truthy(xaeEffArgShapeP(hd))) {
         const se = xaeSubstEffElems(texpr, submap, null);
         const sz = (pairp(se) ? al_wrap((1n + xaeProperListLenLoop(se, 0n))) : 1n);
@@ -1083,6 +1089,8 @@ function xaeValidateExprTypes(expr, smap, tpset, effset) {
         return xaeT18ValidateSomeTypes(hn, args, smap, tpset, effset);
       } else if ((al_equal(hn, "if-match") || al_equal(hn, "when-match"))) {
         return xaeT18ValidateIfmatchTypes(hn, args, smap, tpset, effset);
+      } else if (al_equal(hn, "pack-dyn")) {
+        return xaeT18bValidatePackDynExpr(args, smap, tpset, effset);
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun") ||
@@ -1221,6 +1229,8 @@ function xaeTypeExprP(expr, smap, tpset) {
       return ((n >= 1n) ? xaeTypeExprListP(args, smap, tpset) : null);
     } else if (al_equal(s, "struct")) {
       return ((n === 1n) ? xaeTypeExprP(head(args), smap, tpset) : null);
+    } else if (al_equal(s, "dyn")) {
+      return xaeT18bDynTypeExprP(args, smap, tpset);
     } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
       return (
         al_truthy(((n === 2n) ? true : ((n === 3n) ? xaeFnEffShapeP(nth(2n, args)) : null)))
@@ -2146,6 +2156,8 @@ function xaeNormType(typ0, tpset, smap) {
       return xaeNormOptType((pairp(tail(typ)) ? xaeNormType(head(tail(typ)), tpset, smap) : 0n));
     } else if ((al_equal(hs, "struct") && pairp(tail(typ)) && symbolp(head(tail(typ))))) {
       return xaeStructPt(stringDowncase(al_str(head(tail(typ)))));
+    } else if (al_equal(hs, "dyn")) {
+      return xaeT18bNormDyn(typ, smap);
     } else {
       return xaeStructPt(hs);
     }
@@ -2341,6 +2353,8 @@ function xaeTypeExpectedName(pt) {
     return ("'" + al_sub(pt, 4n, al_len(pt)));
   } else if (al_truthy(xaeStrPfxP(pt, "rec:"))) {
     return al_sub(pt, 4n, al_len(pt));
+  } else if (al_truthy(xaeStrPfxP(pt, "dyn:"))) {
+    return ("(dyn " + al_sub(pt, 4n, al_len(pt)) + ")");
   } else if (al_truthy(xaeT12LenvarPtP(pt))) {
     return xaeT12LenvarName(pt);
   } else if (stringp(pt)) {
@@ -2483,6 +2497,8 @@ function xaeTypeOkP(pt, v, smap) {
     return xaeT12SingletonOkP(pt, v);
   } else if (al_truthy(xaeStrPfxP(pt, "rec:"))) {
     return xaeT15RecOkP(pt, v, smap);
+  } else if (al_truthy(xaeStrPfxP(pt, "dyn:"))) {
+    return xaeT18bDynOkP(pt, v, smap);
   } else if (al_truthy(xaeT12LenvarPtP(pt))) {
     return xaeTypeOkP(xaeT12LenvarHead(pt), v, smap);
   } else if ((stringp(pt) && (al_len(pt) > 4n) && al_equal(al_sub(pt, 0n, 4n), "tup:"))) {
@@ -3703,6 +3719,8 @@ function xaeT15InferSeqRawTy(es, env, ctx) {
 function xaeT15InferCallRawTy(h, args, env, ctx) {
   if (al_equal(h, "quote")) {
     return xaeT15QuoteRawTy(args);
+  } else if ((al_equal(h, "pack-dyn") && pairp(args))) {
+    return [sym("dyn"), head(args)];
   } else if (al_equal(h, "__xa_vec_lit")) {
     return sym("vec");
   } else if ((al_equal(h, "let") || al_equal(h, "let*") || al_equal(h, "par-let"))) {
@@ -3766,6 +3784,8 @@ function xaeT15InferCallRawTy(h, args, env, ctx) {
       }
     } else if ((!((smap.get(stringToSymbol(("__t15_ctor:" + h))) ?? null) === null))) {
       return (smap.get(stringToSymbol(("__t15_ctor:" + h))) ?? null);
+    } else if ((!((smap.get(stringToSymbol(("__t15_gctor:" + h))) ?? null) === null))) {
+      return xaeT18bInferT15Gctor((smap.get(stringToSymbol(("__t15_gctor:" + h))) ?? null), args, env, ctx);
     } else if (((al_len(h) > 5n) &&
       al_equal(al_sub(h, 0n, 5n), "make-") &&
       (!((smap.get(stringToSymbol(("__stype:" + al_sub(h, 5n, al_len(h))))) ?? null) === null)) &&

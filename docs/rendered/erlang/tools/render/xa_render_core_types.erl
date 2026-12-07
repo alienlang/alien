@@ -517,8 +517,12 @@ xar_num_impls_last(Xs, LabelOf) ->
 % -spec xar_t11_prepare(any(), string()) -> any().
 xar_t11_prepare(Forms, Lang) ->
     Norms = xar_user_norms(Forms),
-    {values, Ui, Un} = xar_num_type_uses(Forms),
-    Out = xar_t15_prepare(xar_t11_num_pass(xar_t11_desugar(Forms, Lang), Lang), Lang),
+    Pre = xar_t18b_prepare_pre(Forms, Lang),
+    {values, Ui, Un} = xar_num_type_uses(Pre),
+    Out = xar_t15_prepare(
+        xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(Pre, Lang), Lang), Lang),
+        Lang
+    ),
     {values, Out, al_put(al_put(al_put(al_put(#{}, "norms", Norms), "ui", Ui), "un", Un), "helpers", xar_t11_helper_uses(Out, #{}))}.
 
 %% Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
@@ -1216,7 +1220,9 @@ xar_is_type_expr_list_ctx_p(Xs, Stbl, Tpset, ModCtx) ->
 %% Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 %% compound, or user type).
 xar_is_type_expr_ctx_p(Ty, Stbl, Tpset, ModCtx) ->
-    case (al_truthy(xar_t15_record_p(Ty)) orelse al_truthy(xar_t15_projection_trait(Ty, Stbl))) of
+    case (al_truthy(xar_t15_record_p(Ty)) orelse
+        al_truthy(xar_t15_projection_trait(Ty, Stbl)) orelse
+        al_truthy(xar_t18b_dyn_type_p(Ty))) of
         true -> true;
         false -> case al_truthy(xar_t12_sym_lit_p(Ty)) of
             true -> true;
@@ -1986,21 +1992,24 @@ xar_render_type_in(Ty0, Lang, Kw, Env, Stbl) ->
     Ty = xar_canon_or_nil_ty(Ty0),
     case al_truthy(xar_t15_record_p(Ty)) of
         true -> xar_t15_render_record(Ty, Lang, Kw, Env, Stbl, nil);
-        false -> case al_truthy(xar_t15_projection_trait(Ty, Stbl)) of
-            true -> xar_t15_render_projection(Ty, Lang, Kw, Env, Stbl);
-            false -> case al_truthy(xar_t12_sym_lit_p(Ty)) of
-                true -> xar_t12_sym_union_str([xar_t12_sym_lit_name(Ty)], Lang);
-                false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
-                    true -> xar_t12_refine_decorate(
-                        xar_render_type_in(xar_t12_refine_base(Ty), Lang, Kw, Env, Stbl),
-                        xar_t12_refine_note(Ty),
-                        Lang
-                    );
-                    false -> case is_atom(Ty) of
-                        true -> xar_render_type_symbol(Ty, Lang, Kw, Env, Stbl);
-                        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-                            true -> xar_render_type_application(Ty, Lang, Kw, Env, Stbl);
-                            false -> xar_render_type_in(any, Lang, Kw, Env, Stbl)
+        false -> case al_truthy(xar_t18b_dyn_type_p(Ty)) of
+            true -> xar_t18b_render_dyn_type(Ty, Lang, Kw, Env, Stbl, nil);
+            false -> case al_truthy(xar_t15_projection_trait(Ty, Stbl)) of
+                true -> xar_t15_render_projection(Ty, Lang, Kw, Env, Stbl);
+                false -> case al_truthy(xar_t12_sym_lit_p(Ty)) of
+                    true -> xar_t12_sym_union_str([xar_t12_sym_lit_name(Ty)], Lang);
+                    false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
+                        true -> xar_t12_refine_decorate(
+                            xar_render_type_in(xar_t12_refine_base(Ty), Lang, Kw, Env, Stbl),
+                            xar_t12_refine_note(Ty),
+                            Lang
+                        );
+                        false -> case is_atom(Ty) of
+                            true -> xar_render_type_symbol(Ty, Lang, Kw, Env, Stbl);
+                            false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                                true -> xar_render_type_application(Ty, Lang, Kw, Env, Stbl);
+                                false -> xar_render_type_in(any, Lang, Kw, Env, Stbl)
+                            end
                         end
                     end
                 end
