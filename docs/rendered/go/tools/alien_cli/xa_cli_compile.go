@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 132 fns, 0 structs | 61 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 61 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -1386,9 +1386,9 @@ func xacBuildHostLinkArgv(opts XacOpts, tool string, objPath string, outPath str
 			if alTruthy(apple) {
 				return append([]any{tool, "-dynamiclib"}, xacDarwinLinkArchArgs(opts), []any{objPath})
 			} else if alTruthy(android) {
-				return []any{tool, "-shared", objPath}
+				return append([]any{tool, "-shared", objPath}, xacAndroidSharedArgs(opts))
 			} else {
-				return []any{tool, "-shared", objPath, "-pthread"}
+				return append([]any{tool, "-shared", objPath, "-pthread"}, xacSonameArgs(opts))
 			}
 		}()
 		return append(
@@ -1415,6 +1415,90 @@ func xacBuildHostLinkArgv(opts XacOpts, tool string, objPath string, outPath str
 			func() any { if alTruthy(xacDarwinTargetP(opts)) { return []any{"-lpthread", "-lm"} }; return nil }(),
 		)
 	}
+}
+
+// Return the final path component of a POSIX path (the whole path when it has no slash).
+// local
+func xacPathBasename(path string) string {
+	return alSub(path, alWrap((xacLastSlash(path, alWrap((alLen(path) - 1))) + 1)), alLen(path))
+}
+
+// Return t when every byte from i on is in the portable DT_SONAME set [A-Za-z0-9._+-] (no '/', ',', blanks or controls).
+// local
+func xacSonameCharsOkP(s string, i int64) bool {
+	if (i >= alLen(s)) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if (((c >= 48) && (c <= 57)) ||
+			((c >= 65) && (c <= 90)) ||
+			((c >= 97) && (c <= 122)) ||
+			(c == 46) ||
+			(c == 95) ||
+			(c == 43) ||
+			(c == 45)) {
+			return xacSonameCharsOkP(s, alWrap((i + 1)))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// DT_SONAME of an ELF --link-shared output: --soname when given, else the --link-shared basename on Android
+// (Bionic's loader and Gradle jniLibs resolve libraries by soname); nil when the link sets no soname.
+func xacLinkSoname(opts XacOpts) any {
+	explicit := alGet(opts, "soname")
+	dest := alGet(opts, "link-shared")
+	if (!(explicit == nil)) {
+		return explicit
+	} else if ((!(dest == nil)) && alTruthy(xacAndroidTargetP(opts))) {
+		return xacPathBasename(dest)
+	} else {
+		return nil
+	}
+}
+
+// Diagnostic for an unusable --soname (or derived Android soname), or nil: it needs an ELF --link-shared output
+// and 1..255 portable bytes other than "." and "..".
+func xacSonameErr(opts XacOpts) any {
+	so := xacLinkSoname(opts)
+	explicit := (!(alGet(opts, "soname") == nil))
+	if (alTruthy(explicit) && (alGet(opts, "link-shared") == nil)) {
+		return "--soname requires --link-shared"
+	} else if (alTruthy(explicit) &&
+		(alTruthy(xacAppleTargetP(opts)) ||
+			alTruthy(xacWindowsTargetP(opts)) ||
+			alTruthy(xacWasmTargetP(opts)))) {
+		return "--soname applies only to ELF (Linux / Android) --link-shared outputs"
+	} else if (so == nil) {
+		return nil
+	} else if ((alLen(so) == 0) ||
+		(alLen(so) > 255) ||
+		alEqual(so, ".") ||
+		alEqual(so, "..") ||
+		(!(alTruthy(xacSonameCharsOkP(so, 0))))) {
+		return alCat("invalid ", func() any { if alTruthy(explicit) { return "--soname" }; return "Android soname derived from the --link-shared file name" }(), " value: '", so, "' (expected 1..255 bytes of [A-Za-z0-9._+-]", func() any { if alTruthy(explicit) { return ")" }; return "; pass --soname <name>)" }())
+	} else {
+		return nil
+	}
+}
+
+// `-Xlinker -soname -Xlinker <name>` (the -Wl, form would split a name on commas), or nil without a soname.
+// local
+func xacSonameArgs(opts XacOpts) XacStrlist {
+	so := xacLinkSoname(opts)
+	if (so == nil) {
+		return nil
+	} else {
+		return []any{"-Xlinker", "-soname", "-Xlinker", so}
+	}
+}
+
+// Android .so hardening flags: DT_SONAME, a non-executable PT_GNU_STACK and a hard link error on any text
+// relocation (DF_TEXTREL), which Android 6.0+ refuses to load for 64-bit libraries.
+// local
+func xacAndroidSharedArgs(opts XacOpts) XacStrlist {
+	return append(xacSonameArgs(opts), []any{"-Wl,-z,noexecstack", "-Wl,-z,text"})
 }
 
 // clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
@@ -2698,6 +2782,8 @@ func xacValidateObjOutputs(opts XacOpts, compiler string) any {
 	e6 := func() any { if alTruthy(e5) { return e5 }; return xacValidateOutPath(opts, "--emit-modulemap", mm, compiler) }()
 	if (!(e6 == nil)) {
 		return e6
+	} else if (!(xacSonameErr(opts) == nil)) {
+		return xacSonameErr(opts)
 	} else if ((!(hdr == nil)) &&
 		(!(primary == nil)) &&
 		(alEqual(hdr, primary) || alTruthy(xacOutputAliasP(hdr, primary)))) {

@@ -1721,6 +1721,8 @@ xa_be_x64_inst_may_use_tmp_p(Ins) ->
         (Op =:= "v.store") orelse
         (Op =:= "v.add") orelse
         (Op =:= "v.mul") orelse
+        (Op =:= "v.min") orelse
+        (Op =:= "v.max") orelse
         (Op =:= "v.fma") orelse
         (Op =:= "v.cmpeq") orelse
         (Op =:= "v.cmpgt") orelse
@@ -3433,6 +3435,8 @@ xa_be_x64_mir_v_tie_idx(Opstr, RawArgs, Dsts) ->
         false -> case ((Opstr =:= "v.add") orelse
             (Opstr =:= "v.sub") orelse
             (Opstr =:= "v.mul") orelse
+            (Opstr =:= "v.min") orelse
+            (Opstr =:= "v.max") orelse
             (Opstr =:= "v.cmpeq") orelse
             (Opstr =:= "v.cmpgt") orelse
             (Opstr =:= "v.or") orelse

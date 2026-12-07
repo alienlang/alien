@@ -24,6 +24,16 @@
  *   5 gemm     : A, B, C          / {M, N, K, trans_a, trans_b} 16x16 tiles
  *   6 gemv     : a, B, y          / {N, K, trans_b}
  *   7 q8_0_gemv: a, W(u32 words), scales, y / {N, K}  W int8 [N, K] packed LE
+ *   8 embed    : table, ids(u32 words), out / {T, D, V, id_kind}
+ *                out[t, d] = table[ids[t], d]; id_kind 0 u32, 1 i32, 2 i64 (lo, hi words); an id outside
+ *                [0, V) never reads the table and yields a zero row (the host also rejects it first)
+ *   9 q4_g32   : a, W(u32 words), scales, y / {N, K, group_size}
+ *                y[n] = sum_g scales[n, g] * sum_{k in g} a[k] * (nib(W[n, k/2]) - 8), low nibble even k,
+ *                W u8 [N, K/2] packed LE, scales f32 [N, K/group_size] (rt_neon_ops.h / Metal layout)
+ *  10 sdpa     : Q, K, V, O / {rows, H, H_kv, gqa, Sq, Sk, Sk_cap, D, scale, causal}
+ *                Q/O [B, H, Sq, D], K/V [B, H_kv, Sk_cap, D] (first Sk rows live), head h reads kv
+ *                head h / gqa; bottom-right causal mask (query i sees keys [0, i + Sk - Sq + 1));
+ *                no visible key -> 0, a NaN / +Inf score or only -Inf scores -> NaN (Metal parity)
  * ------------------------------------------------------------------------- */
 
 #include <stdarg.h>
@@ -39,7 +49,8 @@
 #define RT_SPV_WG      64u
 #define RT_SPV_TILE    16u
 #define RT_SPV_MAX_ELEMS 0x7FFFFFFFu
-#define RT_SPV_KERNEL_COUNT 8
+#define RT_SPV_KERNEL_COUNT 11
+#define RT_SPV_MAX_PC_WORDS 10u /* largest push constant block (sdpa) */
 
 /* SPIR-V opcodes used by the emitter, verifier and reference interpreter. */
 enum {
@@ -84,7 +95,8 @@ enum {
 
 enum {
     RT_SPV_K_ADD = 0, RT_SPV_K_SWIGLU = 1, RT_SPV_K_RMSNORM = 2, RT_SPV_K_SOFTMAX = 3,
-    RT_SPV_K_ROPE = 4, RT_SPV_K_GEMM = 5, RT_SPV_K_GEMV = 6, RT_SPV_K_Q8_0_GEMV = 7
+    RT_SPV_K_ROPE = 4, RT_SPV_K_GEMM = 5, RT_SPV_K_GEMV = 6, RT_SPV_K_Q8_0_GEMV = 7,
+    RT_SPV_K_EMBED = 8, RT_SPV_K_Q4_G32_GEMV = 9, RT_SPV_K_SDPA = 10
 };
 
 typedef struct {
@@ -105,7 +117,10 @@ static inline const RtSpvKernelInfo *rt_spv_kernel_info(int k) {
         { "alien_vk_rope_f32",    4, UINT32_MAX, 4, 0u, RT_SPV_WG, 1 },
         { "alien_vk_gemm_f32",    3, UINT32_MAX, 5, 0u, RT_SPV_TILE, RT_SPV_TILE },
         { "alien_vk_gemv_f32",    3, UINT32_MAX, 3, 0u, RT_SPV_WG, 1 },
-        { "alien_vk_q8_0_gemv",   4, 1u,         2, 0u, RT_SPV_WG, 1 }
+        { "alien_vk_q8_0_gemv",   4, 1u,         2, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_embed_f32",   3, 1u,         4, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_q4_g32_gemv", 4, 1u,         3, 0u, RT_SPV_WG, 1 },
+        { "alien_vk_sdpa_f32",    4, UINT32_MAX, 10, 0x100u, RT_SPV_WG, 1 }
     };
     if (k < 0 || k >= RT_SPV_KERNEL_COUNT) return NULL;
     return &tab[k];
@@ -921,6 +936,229 @@ static inline void rt_spv_body_gemv(RtSpvB *b, bool q8) {
     rt_spv_for_end(b, &R);
 }
 
+/* Loads u32 word `idx` of storage buffer variable `var`. */
+static inline uint32_t rt_spv_ldu(RtSpvB *b, uint32_t var, uint32_t idx) {
+    return rt_spv_ld(b, b->t_u32, rt_spv_sb_ptr(b, var, b->t_u32, idx));
+}
+
+/* embed: grid-stride over T * D outputs; the id (lo word, plus hi word for i64) is range-checked
+ * in the shader too, so an out-of-range id takes the zero-row branch and never indexes the table. */
+static inline void rt_spv_body_embed(RtSpvB *b) {
+    uint32_t vt = rt_spv_ssbo(b, 0, 0), vi = rt_spv_ssbo(b, 1, 1), vo = rt_spv_ssbo(b, 2, 0);
+    uint32_t u = b->t_u32, bo = b->t_bool;
+    rt_spv_push_block(b, 4, 0u);
+    rt_spv_fn_begin(b);
+    uint32_t T = rt_spv_pc(b, 0), D = rt_spv_pc(b, 1), V = rt_spv_pc(b, 2);
+    uint32_t is64 = rt_spv_op2(b, SpvOpIEqual, bo, rt_spv_pc(b, 3), rt_spv_cu(b, 2u));
+    uint32_t hi_v = rt_spv_local(b, u);
+    RtSpvFor L;
+    uint32_t i = rt_spv_grid_loop(b, &L, rt_spv_op2(b, SpvOpIMul, u, T, D));
+    uint32_t t = rt_spv_op2(b, SpvOpUDiv, u, i, D);
+    uint32_t d = rt_spv_op2(b, SpvOpISub, u, i, rt_spv_op2(b, SpvOpIMul, u, t, D));
+    uint32_t lo_i = rt_spv_sel(b, u, is64, rt_spv_op2(b, SpvOpShiftLeftLogical, u, t, rt_spv_cu(b, 1u)), t);
+    uint32_t lo = rt_spv_ldu(b, vi, lo_i);
+    rt_spv_st(b, hi_v, rt_spv_cu(b, 0u));
+    RtSpvIf H;
+    rt_spv_if(b, &H, is64, false);
+    rt_spv_st(b, hi_v, rt_spv_ldu(b, vi, rt_spv_op2(b, SpvOpIAdd, u, lo_i, rt_spv_cu(b, 1u))));
+    rt_spv_endif(b, &H);
+    /* i32 ids: a negative id reinterpreted as u32 is >= 2^31 > V, so one unsigned compare covers it. */
+    uint32_t ok = rt_spv_op2(b, SpvOpLogicalAnd, bo, rt_spv_op2(b, SpvOpULessThan, bo, lo, V),
+                             rt_spv_op2(b, SpvOpIEqual, bo, rt_spv_ld(b, u, hi_v), rt_spv_cu(b, 0u)));
+    RtSpvIf I;
+    rt_spv_if(b, &I, ok, true);
+    rt_spv_stf(b, vo, i, rt_spv_ldf(b, vt, rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, lo, D), d)));
+    rt_spv_else(b, &I);
+    rt_spv_stf(b, vo, i, rt_spv_cf(b, 0.0f));
+    rt_spv_endif(b, &I);
+    rt_spv_for_end(b, &L);
+}
+
+/* Signed Q4 nibble (0..15 minus 8) of byte `byte` shifted right by `sh`, converted to f32. */
+static inline uint32_t rt_spv_q4_nib(RtSpvB *b, uint32_t byte, uint32_t sh) {
+    uint32_t u = b->t_u32;
+    uint32_t q = rt_spv_op2(b, SpvOpBitwiseAnd, u, rt_spv_op2(b, SpvOpShiftRightLogical, u, byte, rt_spv_cu(b, sh)),
+                            rt_spv_cu(b, 15u));
+    return rt_spv_op2(b, SpvOpFSub, b->t_f32, rt_spv_op1(b, SpvOpConvertUToF, b->t_f32, q), rt_spv_cf(b, 8.0f));
+}
+
+/* One Q4 group dot: sum over the group's packed bytes of a[k] * lo + a[k + 1] * hi (CPU fmaf order). */
+static inline uint32_t rt_spv_q4_group(RtSpvB *b, uint32_t va, uint32_t vw, uint32_t wbase, uint32_t abase,
+                                       uint32_t half_g) {
+    uint32_t u = b->t_u32, f = b->t_f32;
+    uint32_t gd = rt_spv_facc(b, rt_spv_cf(b, 0.0f));
+    RtSpvFor J;
+    uint32_t j = rt_spv_for_begin(b, &J, rt_spv_local(b, u), rt_spv_cu(b, 0u), half_g, rt_spv_cu(b, 1u));
+    uint32_t bi = rt_spv_op2(b, SpvOpIAdd, u, wbase, j);
+    uint32_t word = rt_spv_ldu(b, vw, rt_spv_op2(b, SpvOpShiftRightLogical, u, bi, rt_spv_cu(b, 2u)));
+    uint32_t sh = rt_spv_op2(b, SpvOpShiftLeftLogical, u, rt_spv_op2(b, SpvOpBitwiseAnd, u, bi, rt_spv_cu(b, 3u)), rt_spv_cu(b, 3u));
+    uint32_t byte = rt_spv_op2(b, SpvOpBitwiseAnd, u, rt_spv_op2(b, SpvOpShiftRightLogical, u, word, sh), rt_spv_cu(b, 255u));
+    uint32_t k0 = rt_spv_op2(b, SpvOpIAdd, u, abase, rt_spv_op2(b, SpvOpShiftLeftLogical, u, j, rt_spv_cu(b, 1u)));
+    uint32_t acc = rt_spv_fma(b, rt_spv_ldf(b, va, k0), rt_spv_q4_nib(b, byte, 0u), rt_spv_ld(b, f, gd));
+    uint32_t k1 = rt_spv_op2(b, SpvOpIAdd, u, k0, rt_spv_cu(b, 1u));
+    rt_spv_st(b, gd, rt_spv_fma(b, rt_spv_ldf(b, va, k1), rt_spv_q4_nib(b, byte, 4u), acc));
+    rt_spv_for_end(b, &J);
+    return rt_spv_ld(b, f, gd);
+}
+
+/* q4_g32: one workgroup per output n, lane-strided over groups (scale applied per group), tree reduced. */
+static inline void rt_spv_body_q4(RtSpvB *b) {
+    uint32_t va = rt_spv_ssbo(b, 0, 0), vw = rt_spv_ssbo(b, 1, 1);
+    uint32_t vs = rt_spv_ssbo(b, 2, 0), vy = rt_spv_ssbo(b, 3, 0);
+    uint32_t arr = rt_spv_wg_array(b, RT_SPV_WG);
+    uint32_t f = b->t_f32, u = b->t_u32, bo = b->t_bool;
+    rt_spv_push_block(b, 3u, 0u);
+    rt_spv_fn_begin(b);
+    uint32_t N = rt_spv_pc(b, 0), K = rt_spv_pc(b, 1), G = rt_spv_pc(b, 2);
+    uint32_t tid = rt_spv_bi(b, 3, SpvBILocalInvocationId, 0u);
+    uint32_t ng = rt_spv_op2(b, SpvOpUDiv, u, K, G);
+    uint32_t half_k = rt_spv_op2(b, SpvOpShiftRightLogical, u, K, rt_spv_cu(b, 1u));
+    uint32_t half_g = rt_spv_op2(b, SpvOpShiftRightLogical, u, G, rt_spv_cu(b, 1u));
+    RtSpvFor R, L;
+    uint32_t n = rt_spv_group_loop(b, &R, N);
+    uint32_t acc = rt_spv_facc(b, rt_spv_cf(b, 0.0f));
+    uint32_t g = rt_spv_lane_loop(b, &L, rt_spv_local(b, u), tid, ng);
+    uint32_t wbase = rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, n, half_k), rt_spv_op2(b, SpvOpIMul, u, g, half_g));
+    uint32_t gd = rt_spv_q4_group(b, va, vw, wbase, rt_spv_op2(b, SpvOpIMul, u, g, G), half_g);
+    uint32_t sc = rt_spv_ldf(b, vs, rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, n, ng), g));
+    rt_spv_st(b, acc, rt_spv_fma(b, gd, sc, rt_spv_ld(b, f, acc)));
+    rt_spv_for_end(b, &L);
+    uint32_t tot = rt_spv_wg_reduce(b, tid, arr, rt_spv_ld(b, f, acc), RT_SPV_RED_SUM);
+    RtSpvIf I;
+    rt_spv_if(b, &I, rt_spv_op2(b, SpvOpIEqual, bo, tid, rt_spv_cu(b, 0u)), false);
+    rt_spv_stf(b, vy, n, tot);
+    rt_spv_endif(b, &I);
+    rt_spv_for_end(b, &R);
+}
+
+/* SDPA per-row state: v = {Q, K, V, O, shared scores}; m/l/acc/bad are Function f32 variables. */
+typedef struct {
+    uint32_t v[5];
+    uint32_t tid, qoff, kvb, D, scale, klim, d, dok;
+    uint32_t m_v, l_v, acc_v, bad_v;
+} RtSpvSdpa;
+
+/* Lane tid scores key key0 + tid (full-D FMA dot times scale, -Inf past klim) into shared memory. */
+static inline void rt_spv_sdpa_scores(RtSpvB *b, const RtSpvSdpa *S, uint32_t key0) {
+    uint32_t u = b->t_u32, f = b->t_f32;
+    uint32_t key = rt_spv_op2(b, SpvOpIAdd, u, key0, S->tid);
+    uint32_t s_v = rt_spv_facc(b, rt_spv_cf_bits(b, 0xFF800000u));
+    RtSpvIf I;
+    rt_spv_if(b, &I, rt_spv_op2(b, SpvOpULessThan, b->t_bool, key, S->klim), false);
+    uint32_t koff = rt_spv_op2(b, SpvOpIMul, u, rt_spv_op2(b, SpvOpIAdd, u, S->kvb, key), S->D);
+    uint32_t dot = rt_spv_facc(b, rt_spv_cf(b, 0.0f));
+    RtSpvFor L;
+    uint32_t dd = rt_spv_for_begin(b, &L, rt_spv_local(b, u), rt_spv_cu(b, 0u), S->D, rt_spv_cu(b, 1u));
+    uint32_t q = rt_spv_ldf(b, S->v[0], rt_spv_op2(b, SpvOpIAdd, u, S->qoff, dd));
+    uint32_t k = rt_spv_ldf(b, S->v[1], rt_spv_op2(b, SpvOpIAdd, u, koff, dd));
+    rt_spv_st(b, dot, rt_spv_fma(b, q, k, rt_spv_ld(b, f, dot)));
+    rt_spv_for_end(b, &L);
+    rt_spv_st(b, s_v, rt_spv_op2(b, SpvOpFMul, f, rt_spv_ld(b, f, dot), S->scale));
+    rt_spv_endif(b, &I);
+    rt_spv_st(b, rt_spv_wg_ptr(b, S->v[4], S->tid), rt_spv_ld(b, f, s_v));
+    rt_spv_barrier(b);
+}
+
+/* Online-softmax update over the 64 shared scores of one key tile (identical m / l in every lane;
+ * lane tid owns head dim d). Only finite scores carry mass, so V is read only for keys < klim. */
+static inline void rt_spv_sdpa_update(RtSpvB *b, const RtSpvSdpa *S, uint32_t key0) {
+    uint32_t u = b->t_u32, f = b->t_f32, bo = b->t_bool;
+    uint32_t ninf = rt_spv_cf_bits(b, 0xFF800000u), pinf = rt_spv_cf_bits(b, 0x7F800000u);
+    RtSpvFor J;
+    uint32_t j = rt_spv_for_begin(b, &J, rt_spv_local(b, u), rt_spv_cu(b, 0u), rt_spv_cu(b, RT_SPV_WG), rt_spv_cu(b, 1u));
+    uint32_t s = rt_spv_ld(b, f, rt_spv_wg_ptr(b, S->v[4], j));
+    uint32_t badp = rt_spv_op2(b, SpvOpLogicalOr, bo, rt_spv_op1(b, SpvOpIsNan, bo, s), rt_spv_op2(b, SpvOpFOrdEqual, bo, s, pinf));
+    rt_spv_st(b, S->bad_v, rt_spv_sel(b, f, badp, rt_spv_cf(b, 1.0f), rt_spv_ld(b, f, S->bad_v)));
+    uint32_t live = rt_spv_op2(b, SpvOpLogicalAnd, bo, rt_spv_op2(b, SpvOpFOrdGreaterThan, bo, s, ninf),
+                               rt_spv_op2(b, SpvOpFOrdLessThan, bo, s, pinf));
+    RtSpvIf I, W;
+    rt_spv_if(b, &I, live, false);
+    uint32_t m = rt_spv_ld(b, f, S->m_v);
+    uint32_t mn = rt_spv_ext2(b, SpvGlslFMax, m, s);
+    uint32_t c = rt_spv_sel(b, f, rt_spv_op2(b, SpvOpFOrdEqual, bo, m, ninf), rt_spv_cf(b, 0.0f),
+                            rt_spv_ext1(b, SpvGlslExp, rt_spv_op2(b, SpvOpFSub, f, m, mn)));
+    uint32_t p = rt_spv_ext1(b, SpvGlslExp, rt_spv_op2(b, SpvOpFSub, f, s, mn));
+    rt_spv_st(b, S->l_v, rt_spv_fma(b, rt_spv_ld(b, f, S->l_v), c, p));
+    rt_spv_if(b, &W, S->dok, false);
+    uint32_t row = rt_spv_op2(b, SpvOpIAdd, u, S->kvb, rt_spv_op2(b, SpvOpIAdd, u, key0, j));
+    uint32_t vv = rt_spv_ldf(b, S->v[2], rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, row, S->D), S->d));
+    rt_spv_st(b, S->acc_v, rt_spv_fma(b, rt_spv_ld(b, f, S->acc_v), c, rt_spv_op2(b, SpvOpFMul, f, p, vv)));
+    rt_spv_endif(b, &W);
+    rt_spv_st(b, S->m_v, mn);
+    rt_spv_endif(b, &I);
+    rt_spv_for_end(b, &J);
+    rt_spv_barrier(b);
+}
+
+/* Visible key count of query qi: Sk, or with the bottom-right causal mask min(max(qi + Sk + 1 - Sq, 0), Sk). */
+static inline uint32_t rt_spv_sdpa_klim(RtSpvB *b, uint32_t qi, uint32_t Sq, uint32_t Sk, uint32_t causal) {
+    uint32_t u = b->t_u32, bo = b->t_bool;
+    uint32_t lim = rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIAdd, u, qi, Sk), rt_spv_cu(b, 1u));
+    uint32_t vis = rt_spv_sel(b, u, rt_spv_op2(b, SpvOpULessThan, bo, Sq, lim), rt_spv_op2(b, SpvOpISub, u, lim, Sq),
+                              rt_spv_cu(b, 0u));
+    uint32_t cl = rt_spv_sel(b, u, rt_spv_op2(b, SpvOpULessThan, bo, vis, Sk), vis, Sk);
+    return rt_spv_sel(b, u, causal, cl, Sk);
+}
+
+/* Head-dim chunk loop of one query row: reset state, walk key tiles, then write O[qoff + d]. */
+static inline void rt_spv_sdpa_row(RtSpvB *b, RtSpvSdpa *S) {
+    uint32_t u = b->t_u32, f = b->t_f32, bo = b->t_bool;
+    RtSpvFor DL, KL;
+    uint32_t dbase = rt_spv_for_begin(b, &DL, rt_spv_local(b, u), rt_spv_cu(b, 0u), S->D, rt_spv_cu(b, RT_SPV_WG));
+    S->d = rt_spv_op2(b, SpvOpIAdd, u, dbase, S->tid);
+    S->dok = rt_spv_op2(b, SpvOpULessThan, bo, S->d, S->D);
+    rt_spv_st(b, S->m_v, rt_spv_cf_bits(b, 0xFF800000u));
+    rt_spv_st(b, S->l_v, rt_spv_cf(b, 0.0f));
+    rt_spv_st(b, S->acc_v, rt_spv_cf(b, 0.0f));
+    rt_spv_st(b, S->bad_v, rt_spv_cf(b, 0.0f));
+    uint32_t key0 = rt_spv_for_begin(b, &KL, rt_spv_local(b, u), rt_spv_cu(b, 0u), S->klim, rt_spv_cu(b, RT_SPV_WG));
+    rt_spv_sdpa_scores(b, S, key0);
+    rt_spv_sdpa_update(b, S, key0);
+    rt_spv_for_end(b, &KL);
+    RtSpvIf I;
+    rt_spv_if(b, &I, S->dok, false);
+    uint32_t l = rt_spv_ld(b, f, S->l_v);
+    uint32_t nan_row = rt_spv_op2(b, SpvOpLogicalOr, bo, rt_spv_op2(b, SpvOpFOrdGreaterThan, bo, rt_spv_ld(b, f, S->bad_v), rt_spv_cf(b, 0.0f)),
+                                  rt_spv_op1(b, SpvOpLogicalNot, bo, rt_spv_op2(b, SpvOpFOrdGreaterThan, bo, l, rt_spv_cf(b, 0.0f))));
+    uint32_t o = rt_spv_sel(b, f, nan_row, rt_spv_cf_bits(b, 0x7FC00000u), rt_spv_op2(b, SpvOpFDiv, f, rt_spv_ld(b, f, S->acc_v), l));
+    o = rt_spv_sel(b, f, rt_spv_op2(b, SpvOpIEqual, bo, S->klim, rt_spv_cu(b, 0u)), rt_spv_cf(b, 0.0f), o);
+    rt_spv_stf(b, S->v[3], rt_spv_op2(b, SpvOpIAdd, u, S->qoff, S->d), o);
+    rt_spv_endif(b, &I);
+    rt_spv_for_end(b, &DL);
+}
+
+/* sdpa: one workgroup per (b, h, qi) row (workgroup-strided), 64-key shared score tiles, online softmax. */
+static inline void rt_spv_body_sdpa(RtSpvB *b) {
+    RtSpvSdpa S;
+    uint32_t u = b->t_u32, f = b->t_f32;
+    for (uint32_t i = 0; i < 4u; ++i) S.v[i] = rt_spv_ssbo(b, i, 0);
+    S.v[4] = rt_spv_wg_array(b, RT_SPV_WG);
+    rt_spv_push_block(b, RT_SPV_MAX_PC_WORDS, 0x100u);
+    rt_spv_fn_begin(b);
+    uint32_t rows = rt_spv_pc(b, 0), H = rt_spv_pc(b, 1), Hkv = rt_spv_pc(b, 2), gqa = rt_spv_pc(b, 3);
+    uint32_t Sq = rt_spv_pc(b, 4), Sk = rt_spv_pc(b, 5), cap = rt_spv_pc(b, 6);
+    S.D = rt_spv_pc(b, 7);
+    S.scale = rt_spv_pc(b, 8);
+    uint32_t causal = rt_spv_op2(b, SpvOpINotEqual, b->t_bool, rt_spv_pc(b, 9), rt_spv_cu(b, 0u));
+    S.tid = rt_spv_bi(b, 3, SpvBILocalInvocationId, 0u);
+    S.m_v = rt_spv_local(b, f);
+    S.l_v = rt_spv_local(b, f);
+    S.acc_v = rt_spv_local(b, f);
+    S.bad_v = rt_spv_local(b, f);
+    RtSpvFor R;
+    uint32_t r = rt_spv_group_loop(b, &R, rows);
+    uint32_t bh = rt_spv_op2(b, SpvOpUDiv, u, r, Sq);
+    uint32_t qi = rt_spv_op2(b, SpvOpISub, u, r, rt_spv_op2(b, SpvOpIMul, u, bh, Sq));
+    uint32_t bb = rt_spv_op2(b, SpvOpUDiv, u, bh, H);
+    uint32_t h = rt_spv_op2(b, SpvOpISub, u, bh, rt_spv_op2(b, SpvOpIMul, u, bb, H));
+    uint32_t bkv = rt_spv_op2(b, SpvOpIAdd, u, rt_spv_op2(b, SpvOpIMul, u, bb, Hkv), rt_spv_op2(b, SpvOpUDiv, u, h, gqa));
+    S.kvb = rt_spv_op2(b, SpvOpIMul, u, bkv, cap);
+    S.qoff = rt_spv_op2(b, SpvOpIMul, u, r, S.D);
+    S.klim = rt_spv_sdpa_klim(b, qi, Sq, Sk, causal);
+    rt_spv_sdpa_row(b, &S);
+    rt_spv_for_end(b, &R);
+}
+
 /* Emits kernel `k` as a complete SPIR-V 1.0 module (caller frees with rt_spv_module_free). */
 static inline bool rt_spv_emit_kernel(int k, RtSpvModule *out) {
     const RtSpvKernelInfo *ki = rt_spv_kernel_info(k);
@@ -939,7 +1177,10 @@ static inline bool rt_spv_emit_kernel(int k, RtSpvModule *out) {
     case RT_SPV_K_ROPE:      rt_spv_body_rope(b); break;
     case RT_SPV_K_GEMM:      rt_spv_body_gemm(b); break;
     case RT_SPV_K_GEMV:      rt_spv_body_gemv(b, false); break;
-    default:                 rt_spv_body_gemv(b, true); break;
+    case RT_SPV_K_Q8_0_GEMV: rt_spv_body_gemv(b, true); break;
+    case RT_SPV_K_EMBED:     rt_spv_body_embed(b); break;
+    case RT_SPV_K_Q4_G32_GEMV: rt_spv_body_q4(b); break;
+    default:                 rt_spv_body_sdpa(b); break;
     }
     bool ok = rt_spv_finish(b, ki->lx, ki->ly, out);
     free(b);

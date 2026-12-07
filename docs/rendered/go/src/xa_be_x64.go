@@ -1970,6 +1970,8 @@ func xaBeX64InstMayUseTmpP(ins any) any {
 		alEqual(op, "v.store") ||
 		alEqual(op, "v.add") ||
 		alEqual(op, "v.mul") ||
+		alEqual(op, "v.min") ||
+		alEqual(op, "v.max") ||
 		alEqual(op, "v.fma") ||
 		alEqual(op, "v.cmpeq") ||
 		alEqual(op, "v.cmpgt") ||
@@ -3550,6 +3552,8 @@ func xaBeX64MirVTieIdx(opstr any, rawArgs any, dsts any) any {
 	} else if (alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
+		alEqual(opstr, "v.min") ||
+		alEqual(opstr, "v.max") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.or") ||

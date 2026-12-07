@@ -3859,6 +3859,8 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
@@ -3870,6 +3872,7 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("v-orr"):
     case sym("v-and"):
     case sym("v-eor"):
+    case sym("v-bsl"):
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
@@ -4365,6 +4368,8 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("v-sub"):
       case sym("v-mul"):
       case sym("v-mla"):
+      case sym("v-smin"):
+      case sym("v-smax"):
       case sym("v-cmeq"):
       case sym("v-cmgt"):
       case sym("v-fadd"):
@@ -4376,6 +4381,7 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("v-orr"):
       case sym("v-and"):
       case sym("v-eor"):
+      case sym("v-bsl"):
       case sym("v-mov"):
       case sym("v-fcvtl"):
       case sym("v-fcvtl2"):

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 174 fns, 0 structs | 90 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2768,6 +2768,7 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_prox_opt_edge_test.aln",
         "tests/compiler/p10_phi_clo_sroa_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
+        "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -3123,6 +3124,14 @@ pub fn xrt_compression_jobs(cfg: Val) -> Val {
     ]
 }
 
+/// Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
+    let repo = cfg.get("repo");
+    let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
+    let env = vec![cons("PATH", cfg.get("script-path"))];
+    vec![xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300)]
+}
+
 /// Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 // local
 fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_path: Val, env_s: Val, env_m5b: Val) -> Val {
@@ -3182,6 +3191,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
         ]),
         xrt_mk_job(sym("temp-cmd"), "air-m6-features", "", vec![repo, need_cd, "air-m6f", xrt_aln_script(repo, "tests/air_m6_features_test.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", vec![repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "p10-autovec-v3", "", vec![
+            repo,
+            need_cd,
+            "p10-autovec-v3",
+            xrt_aln_script(repo, "tests/compiler/p10_autovec_v3_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p10-phi-clo-sroa", "", vec![
             repo,
             need_cd,
@@ -3453,7 +3469,7 @@ pub fn xrt_do_linux_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_l
     if test_config.is_none() {
         xrt_record_step(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
     } else {
-        let w1 = append(xrt_wave1_jobs(cfg, irv_log), xrt_compression_jobs(cfg));
+        let w1 = append(xrt_wave1_jobs(cfg, irv_log), append(xrt_compression_jobs(cfg), xrt_mt_ml_jobs(cfg)));
         let st1 = (if (jobs > 1) { xrt_run_wave(st, jobs, w1) } else { xrt_run_serial_list(st, w1) });
         let st2 = (if (jobs >= 6) { {
             let q = al_div(jobs, 4);

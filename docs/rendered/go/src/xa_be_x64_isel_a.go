@@ -684,7 +684,7 @@ func xaBeX64EmitEntryParams(airFn any, raRes any, locMap any, vmap any, fr any, 
 	regPairs := xaAppendFast(nth(0, sp), cloPairs)
 	extras := nth(1, sp)
 	hasExtraP := nth(2, sp)
-	movs := func() any { if (regPairs == nil) { return nil }; return xaAirRaResolveParcopy(regPairs, "r11") }()
+	movs := func() any { if (regPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(regPairs, fr) }()
 	if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
 		panic(alCat("Entry parcopy error: ", nth(1, movs)))
 	} else {
@@ -3220,7 +3220,7 @@ func xaBeX64EmitFixedArgsSetup(args any, extraPairs any, valtbl any, locMap any,
 	extras := nth(2, sp)
 	nQwords := nth(3, sp)
 	st1 := xaBeX64StoreExtraCallArgs(extras, nQwords, locMap, vmap, fr, dataMap, st)
-	movs := func() any { if (regPairs == nil) { return nil }; return xaAirRaResolveParcopy(regPairs, "r11") }()
+	movs := func() any { if (regPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(regPairs, fr) }()
 	if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
 		panic(alCat("Call parcopy error: ", nth(1, movs)))
 	} else {
@@ -3480,7 +3480,7 @@ func xaBeX64EmitRecvResults(dsts any, locMap any, vmap any, fr any, st any) any 
 		gprXl := nth(1, sp)
 		gprLive := nth(2, sp)
 		fpPairs := nth(3, sp)
-		fpMovs := func() any { if (fpPairs == nil) { return nil }; return xaAirRaResolveParcopy(fpPairs, "r11") }()
+		fpMovs := func() any { if (fpPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(fpPairs, fr) }()
 		st1 := func() any { if (pairp(fpMovs) && alEq(alHead(fpMovs), alSym("err"))) { return func() any { panic(alCat("Recv FP parcopy error: ", nth(1, fpMovs))) }() }; return xaBeX64EmitParcopyMovs(fpMovs, fr, st) }()
 		ng := xaListLen(gprXl)
 		if (ng == 0) {
@@ -3536,7 +3536,7 @@ func xaBeX64EmitRecvExact(dsts any, locMap any, vmap any, fr any, st any) any {
 	gprXl := nth(1, sp)
 	gprLive := nth(2, sp)
 	fpPairs := nth(3, sp)
-	fpMovs := func() any { if (fpPairs == nil) { return nil }; return xaAirRaResolveParcopy(fpPairs, "r11") }()
+	fpMovs := func() any { if (fpPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(fpPairs, fr) }()
 	st1 := func() any { if (pairp(fpMovs) && alEq(alHead(fpMovs), alSym("err"))) { return func() any { panic(alCat("Recv FP parcopy error: ", nth(1, fpMovs))) }() }; return xaBeX64EmitParcopyMovs(fpMovs, fr, st) }()
 	pairs := xaBeX64MvBuildParcopy123(gprRa, gprLive, 0, nil)
 	movs := func() any { if (pairs == nil) { return nil }; return xaAirRaResolveParcopy(pairs, "r11") }()
@@ -4099,7 +4099,7 @@ func xaBeX64EmitCRegArgs(items any, win64P any, nfixed any, locMap any, vmap any
 	sp := xaBeX64SplitCRegArgs(items, win64P, vmap, locMap, nil, nil)
 	regPairs := alHead(sp)
 	immRegs := alTail(sp)
-	movs := func() any { if (regPairs == nil) { return nil }; return xaAirRaResolveParcopy(regPairs, "r11") }()
+	movs := func() any { if (regPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(regPairs, fr) }()
 	if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
 		panic(alCat("C-ABI call parcopy error: ", nth(1, movs)))
 	} else {

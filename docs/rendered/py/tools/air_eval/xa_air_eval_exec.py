@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 52 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 53 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1246,14 +1246,43 @@ def xaire_simd_lane_cmpgt(ety: str, a: Any, b: Any):
     else:
         return 0
 
-# Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
+# Computes single-lane SIMD min (`min-p = t`: a < b ? a : b) or max (`min-p = nil`: a > b ? a : b), matching SSE min/max.
+def xaire_simd_lane_minmax(ety: str, a: Any, b: Any, min_p: bool):
+    if (al_equal(ety, "f64") or al_equal(ety, "f32")):
+        fa = xaire_simd_lane_to_f64(ety, a)
+        fb = xaire_simd_lane_to_f64(ety, b)
+        take_a = (
+            (
+                (al_bool((fa < fb)) if al_truthy(min_p) else al_bool((fa > fb)))
+                if al_num_eq(fb, fb)
+                else None
+            )
+            if al_num_eq(fa, fa)
+            else None
+        )
+        if al_truthy(take_a):
+            return a
+        else:
+            return b
+    elif al_truthy(min_p):
+        if (a < b):
+            return a
+        else:
+            return b
+    else:
+        if (a > b):
+            return a
+        else:
+            return b
+
+# Applies a binary lane op (`v.add`, `v.mul`, `v.min`, `v.max`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
 def xaire_simd_map2(op: str, ety: str, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList:
     if ((xs is None) or (ys is None)):
         return reverse(acc)
     else:
         a = head(xs)
         b = head(ys)
-        r = (xaire_simd_lane_add(ety, a, b) if al_equal(op, "v.add") else (xaire_simd_lane_sub(ety, a, b) if al_equal(op, "v.sub") else (xaire_simd_lane_mul(ety, a, b) if al_equal(op, "v.mul") else (xaire_simd_lane_cmpgt(ety, a, b) if al_equal(op, "v.cmpgt") else xaire_simd_lane_cmpeq(ety, a, b)))))
+        r = (xaire_simd_lane_add(ety, a, b) if al_equal(op, "v.add") else (xaire_simd_lane_sub(ety, a, b) if al_equal(op, "v.sub") else (xaire_simd_lane_mul(ety, a, b) if al_equal(op, "v.mul") else (xaire_simd_lane_minmax(ety, a, b, True) if al_equal(op, "v.min") else (xaire_simd_lane_minmax(ety, a, b, None) if al_equal(op, "v.max") else (xaire_simd_lane_cmpgt(ety, a, b) if al_equal(op, "v.cmpgt") else xaire_simd_lane_cmpeq(ety, a, b)))))))
         return xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
 
 # Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
@@ -2003,7 +2032,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
                     )
             )(nth(0, vals), nth(1, vals))
         )
-    ) if al_equal(__xar_k, "v.add") or al_equal(__xar_k, "v.sub") or al_equal(__xar_k, "v.mul") or al_equal(__xar_k, "v.cmpeq") or al_equal(__xar_k, "v.cmpgt") or al_equal(__xar_k, "v.or") or al_equal(__xar_k, "v.and") or al_equal(__xar_k, "v.xor") else ((
+    ) if al_equal(__xar_k, "v.add") or al_equal(__xar_k, "v.sub") or al_equal(__xar_k, "v.mul") or al_equal(__xar_k, "v.min") or al_equal(__xar_k, "v.max") or al_equal(__xar_k, "v.cmpeq") or al_equal(__xar_k, "v.cmpgt") or al_equal(__xar_k, "v.or") or al_equal(__xar_k, "v.and") or al_equal(__xar_k, "v.xor") else ((
         xaire_trap("arity", "v.fma expects 3 vectors")
         if (xaire_list_len(args) < 3)
         else xaire_ok_star_(

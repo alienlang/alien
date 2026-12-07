@@ -1,9 +1,10 @@
-// [Alien pure view (ts) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 44 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -21,8 +22,8 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
- * Data definitions for AEAD and Keccak: lazy CPUID flag word, public AES Rcon, Keccak iota constants, and error
- * strings.
+ * Data definitions for AEAD, Keccak and SHA-512: lazy CPUID flag words, public AES Rcon, Keccak iota constants,
+ * SHA-512 round constants and initial values, and error strings.
  */
 export function xaAirRtW1dAeadData(): unknown {
   return xaAppendFast(
@@ -44,7 +45,7 @@ export function xaAirRtW1dAeadData(): unknown {
         [1n, 2n, 4n, 8n, 16n, 32n, 64n, 128n, 27n, 54n, 0n, 0n, 0n, 0n, 0n, 0n]
       ]
     ],
-    xaAppendFast(xaAirRtW1dKeccakData(), xaAirRtW1dPqData())
+    xaAppendFast(xaAirRtW1dKeccakData(), xaAppendFast(xaAirRtW1dPqData(), xaAirRtW1dSha512Data()))
   );
 }
 
@@ -1767,9 +1768,10 @@ function xaAirRtW1dAeadAesBuiltins(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("store"), sym("i64"), sym("ctx"), 72n, [sym("call"), "rt_w1d_aead_hw_flags"]],
       [
         sym("if"),
-        [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 2n], 0n],
+        [sym("!="), [sym("and"), [sym("load"), sym("i64"), sym("ctx"), 72n], 2n], 0n],
         [
           sym("if"),
           [sym("=="), sym("nr"), 14n],
@@ -1954,7 +1956,7 @@ function xaAirRtW1dAeadAesBuiltins(): unknown {
             [
               [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", [sym("+"), sym("plen"), 16n]]],
               [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2n], 16n]],
-              [sym("ctx"), sym("ptr"), [sym("alloca"), 72n]]
+              [sym("ctx"), sym("ptr"), [sym("alloca"), 80n]]
             ],
             [
               sym("store"),
@@ -2100,7 +2102,7 @@ function xaAirRtW1dAeadAesBuiltins(): unknown {
               [
                 [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("clen")]],
                 [sym("cp"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("ct")], 2n], 16n]],
-                [sym("ctx"), sym("ptr"), [sym("alloca"), 72n]]
+                [sym("ctx"), sym("ptr"), [sym("alloca"), 80n]]
               ],
               [
                 sym("store"),
@@ -2210,13 +2212,55 @@ function xaAirRtW1dAeadAesBuiltins(): unknown {
   ];
 }
 
-/** ChaCha20-Poly1305 XOR dispatcher and seal/open builtin entrypoints. */
+/** ChaCha20-Poly1305 hardware-leaf adapter and seal/open builtin entrypoints. */
 // local
 function xaAirRtW1dAeadCcBuiltins(): unknown {
   return [
     [
       sym("routine"),
-      "rt_w1d_chacha20_xor_dispatch",
+      "rt_w1d_cc_aead_hw",
+      [
+        [sym("ctx"), sym("ptr")],
+        [sym("inp"), sym("i64")],
+        [sym("ilen"), sym("i64")],
+        [sym("outp"), sym("i64")],
+        [sym("isdec"), sym("i64")],
+        [sym("otk"), sym("ptr")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("store"), sym("i64"), sym("ctx"), 32n, sym("inp")],
+      [sym("store"), sym("i64"), sym("ctx"), 40n, sym("ilen")],
+      [sym("store"), sym("i64"), sym("ctx"), 48n, sym("outp")],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("ctx"),
+        56n,
+        [
+          sym("if"),
+          [sym("=="), sym("isdec"), 0n],
+          [sym("+"), sym("outp"), sym("ilen")],
+          [sym("+"), sym("inp"), sym("ilen")]
+        ]
+      ],
+      [sym("store"), sym("i64"), sym("ctx"), 64n, sym("isdec")],
+      [sym("store"), sym("i64"), sym("ctx"), 72n, [sym("ptr->i64"), sym("otk")]],
+      [sym("store"), sym("i64"), sym("ctx"), 80n, [sym("call"), "rt_w1d_aead_hw_flags"]],
+      [
+        sym("let"),
+        [[sym("rc"), sym("i64"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]],
+        [sym("store"), sym("i64"), sym("otk"), 0n, 0n],
+        [sym("store"), sym("i64"), sym("otk"), 8n, 0n],
+        [sym("store"), sym("i64"), sym("otk"), 16n, 0n],
+        [sym("store"), sym("i64"), sym("otk"), 24n, 0n],
+        [sym("ret"), sym("rc")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_chacha20_xor_simd",
       [
         [sym("kp"), sym("i64")],
         [sym("np"), sym("i64")],
@@ -2229,13 +2273,13 @@ function xaAirRtW1dAeadCcBuiltins(): unknown {
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
-        [[sym("done"), sym("i64"), 0n], [sym("ctr"), sym("i64"), 1n]],
+        [[sym("done"), sym("i64"), 0n]],
         [
           sym("if"),
           [
             sym("and"),
             [sym(">="), sym("ilen"), 256n],
-            [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 4n], 0n]
+            [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 32n], 0n]
           ],
           [
             sym("let"),
@@ -2246,8 +2290,7 @@ function xaAirRtW1dAeadCcBuiltins(): unknown {
             [sym("store"), sym("i64"), sym("ctx"), 24n, sym("inp")],
             [sym("store"), sym("i64"), sym("ctx"), 32n, sym("ilen")],
             [sym("store"), sym("i64"), sym("ctx"), 40n, sym("outp")],
-            [sym("set!"), sym("done"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]],
-            [sym("set!"), sym("ctr"), [sym("+"), 1n, [sym("shr"), sym("done"), 6n]]]
+            [sym("set!"), sym("done"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]
           ]
         ],
         [
@@ -2258,13 +2301,31 @@ function xaAirRtW1dAeadCcBuiltins(): unknown {
             "rt_w1d_chacha20_xor_sw",
             sym("kp"),
             sym("np"),
-            sym("ctr"),
+            [sym("+"), 1n, [sym("shr"), sym("done"), 6n]],
             [sym("+"), sym("inp"), sym("done")],
             [sym("-"), sym("ilen"), sym("done")],
             [sym("+"), sym("outp"), sym("done")]
           ]
         ]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_cc_ctx_init",
+      [
+        [sym("ctx"), sym("ptr")],
+        [sym("kp"), sym("i64")],
+        [sym("np"), sym("i64")],
+        [sym("ap"), sym("i64")],
+        [sym("alen"), sym("i64")]
+      ],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [sym("store"), sym("i64"), sym("ctx"), 0n, sym("kp")],
+      [sym("store"), sym("i64"), sym("ctx"), 8n, sym("np")],
+      [sym("store"), sym("i64"), sym("ctx"), 16n, sym("ap")],
+      [sym("store"), sym("i64"), sym("ctx"), 24n, sym("alen")]
     ],
     [
       sym("routine"),
@@ -2366,10 +2427,29 @@ function xaAirRtW1dAeadCcBuiltins(): unknown {
             [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0n, sym("otk")],
             [
               sym("if"),
+              [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 4n], 0n],
+              [
+                sym("let"),
+                [[sym("ctx"), sym("ptr"), [sym("alloca"), 88n]]],
+                [sym("call-void"), "rt_w1d_cc_ctx_init", sym("ctx"), sym("kp"), sym("np"), sym("ap"), sym("alen")],
+                [
+                  sym("if"),
+                  [
+                    sym("=="),
+                    [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("pp"), sym("plen"), sym("op"), 0n, sym("otk")],
+                    1n
+                  ],
+                  [sym("ret"), sym("out")],
+                  [sym("ret"), [null]]
+                ]
+              ]
+            ],
+            [
+              sym("if"),
               [sym(">"), sym("plen"), 0n],
               [
                 sym("call-void"),
-                "rt_w1d_chacha20_xor_dispatch",
+                "rt_w1d_chacha20_xor_simd",
                 sym("kp"),
                 sym("np"),
                 sym("pp"),
@@ -2488,6 +2568,25 @@ function xaAirRtW1dAeadCcBuiltins(): unknown {
               ],
               [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0n, sym("otk")],
               [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 4n], 0n],
+                [
+                  sym("let"),
+                  [[sym("ctx"), sym("ptr"), [sym("alloca"), 88n]]],
+                  [sym("call-void"), "rt_w1d_cc_ctx_init", sym("ctx"), sym("kp"), sym("np"), sym("ap"), sym("alen")],
+                  [
+                    sym("if"),
+                    [
+                      sym("=="),
+                      [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("cp"), sym("clen"), sym("op"), 1n, sym("otk")],
+                      1n
+                    ],
+                    [sym("ret"), sym("out")],
+                    [sym("ret"), [null]]
+                  ]
+                ]
+              ],
+              [
                 sym("call-void"),
                 "rt_w1d_poly1305_aead",
                 sym("otk"),
@@ -2516,7 +2615,7 @@ function xaAirRtW1dAeadCcBuiltins(): unknown {
                 [sym(">"), sym("clen"), 0n],
                 [
                   sym("call-void"),
-                  "rt_w1d_chacha20_xor_dispatch",
+                  "rt_w1d_chacha20_xor_simd",
                   sym("kp"),
                   sym("np"),
                   sym("cp"),
@@ -4316,9 +4415,595 @@ export function xaAirRtW1dPqNttRoutines(): unknown {
   return xaAppendFast(xaAirRtW1dPqNttSw(), xaAirRtW1dPqNttBuiltins());
 }
 
-/** Portable stubs for the 5 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows). */
+/** FIPS 180-4 SHA-512 round constants K[0..79] as (low32 high32) halves (Stage-0 never builds a 64-bit literal). */
+export function xaAirRtW1dSha512KHalves(): unknown {
+  return [
+    [3609767458n, 1116352408n],
+    [602891725n, 1899447441n],
+    [3964484399n, 3049323471n],
+    [2173295548n, 3921009573n],
+    [4081628472n, 961987163n],
+    [3053834265n, 1508970993n],
+    [2937671579n, 2453635748n],
+    [3664609560n, 2870763221n],
+    [2734883394n, 3624381080n],
+    [1164996542n, 310598401n],
+    [1323610764n, 607225278n],
+    [3590304994n, 1426881987n],
+    [4068182383n, 1925078388n],
+    [991336113n, 2162078206n],
+    [633803317n, 2614888103n],
+    [3479774868n, 3248222580n],
+    [2666613458n, 3835390401n],
+    [944711139n, 4022224774n],
+    [2341262773n, 264347078n],
+    [2007800933n, 604807628n],
+    [1495990901n, 770255983n],
+    [1856431235n, 1249150122n],
+    [3175218132n, 1555081692n],
+    [2198950837n, 1996064986n],
+    [3999719339n, 2554220882n],
+    [766784016n, 2821834349n],
+    [2566594879n, 2952996808n],
+    [3203337956n, 3210313671n],
+    [1034457026n, 3336571891n],
+    [2466948901n, 3584528711n],
+    [3758326383n, 113926993n],
+    [168717936n, 338241895n],
+    [1188179964n, 666307205n],
+    [1546045734n, 773529912n],
+    [1522805485n, 1294757372n],
+    [2643833823n, 1396182291n],
+    [2343527390n, 1695183700n],
+    [1014477480n, 1986661051n],
+    [1206759142n, 2177026350n],
+    [344077627n, 2456956037n],
+    [1290863460n, 2730485921n],
+    [3158454273n, 2820302411n],
+    [3505952657n, 3259730800n],
+    [106217008n, 3345764771n],
+    [3606008344n, 3516065817n],
+    [1432725776n, 3600352804n],
+    [1467031594n, 4094571909n],
+    [851169720n, 275423344n],
+    [3100823752n, 430227734n],
+    [1363258195n, 506948616n],
+    [3750685593n, 659060556n],
+    [3785050280n, 883997877n],
+    [3318307427n, 958139571n],
+    [3812723403n, 1322822218n],
+    [2003034995n, 1537002063n],
+    [3602036899n, 1747873779n],
+    [1575990012n, 1955562222n],
+    [1125592928n, 2024104815n],
+    [2716904306n, 2227730452n],
+    [442776044n, 2361852424n],
+    [593698344n, 2428436474n],
+    [3733110249n, 2756734187n],
+    [2999351573n, 3204031479n],
+    [3815920427n, 3329325298n],
+    [3928383900n, 3391569614n],
+    [566280711n, 3515267271n],
+    [3454069534n, 3940187606n],
+    [4000239992n, 4118630271n],
+    [1914138554n, 116418474n],
+    [2731055270n, 174292421n],
+    [3203993006n, 289380356n],
+    [320620315n, 460393269n],
+    [587496836n, 685471733n],
+    [1086792851n, 852142971n],
+    [365543100n, 1017036298n],
+    [2618297676n, 1126000580n],
+    [3409855158n, 1288033470n],
+    [4234509866n, 1501505948n],
+    [987167468n, 1607167915n],
+    [1246189591n, 1816402316n]
+  ];
+}
+
+/** SHA-512 initial hash value H(0) as (low32 high32) halves. */
+export function xaAirRtW1dSha512IvHalves(): unknown {
+  return [
+    [4089235720n, 1779033703n],
+    [2227873595n, 3144134277n],
+    [4271175723n, 1013904242n],
+    [1595750129n, 2773480762n],
+    [2917565137n, 1359893119n],
+    [725511199n, 2600822924n],
+    [4215389547n, 528734635n],
+    [327033209n, 1541459225n]
+  ];
+}
+
+/** SHA-384 initial hash value H(0) as (low32 high32) halves. */
+export function xaAirRtW1dSha384IvHalves(): unknown {
+  return [
+    [3238371032n, 3418070365n],
+    [914150663n, 1654270250n],
+    [812702999n, 2438529370n],
+    [4144912697n, 355462360n],
+    [4290775857n, 1731405415n],
+    [1750603025n, 2394180231n],
+    [1694076839n, 3675008525n],
+    [3204075428n, 1203062813n]
+  ];
+}
+
+/** SHA-512 data: round constants, both initial hash values (little-endian u64 slots) and the lazy HW flag word. */
+export function xaAirRtW1dSha512Data(): unknown {
+  return [
+    [sym("data"), "rt_d_sha512_k", "raw", xaAirRtW1dKkRcBytes(xaAirRtW1dSha512KHalves(), null)],
+    [sym("data"), "rt_d_sha512_iv", "raw", xaAirRtW1dKkRcBytes(xaAirRtW1dSha512IvHalves(), null)],
+    [sym("data"), "rt_d_sha384_iv", "raw", xaAirRtW1dKkRcBytes(xaAirRtW1dSha384IvHalves(), null)],
+    [sym("data"), "rt_d_sha512_hw_flags", "raw", [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]]
+  ];
+}
+
+/** 64-bit rotate right of the expression `x` by the constant `n`. */
+export function xaAirRtW1dRotr64(x: unknown, n: unknown): unknown {
+  return [sym("or"), [sym("shr"), x, n], [sym("shl"), x, (64n - n)]];
+}
+
+/**
+ * Bindings producing the message word `w0` for round position `idx` (0..15): a big-endian block load, or with
+ * `is-sched` the schedule W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16] over the rolling 16-word buffer `wp`.
+ */
+export function xaAirRtW1dSha512W(idx: unknown, isSched: unknown): unknown {
+  if (al_truthy(isSched)) {
+    return [
+      [sym("y15"), sym("i64"), [sym("load"), sym("i64"), sym("wp"), (8n * al_mod((idx + 1n), 16n))]],
+      [sym("y2"), sym("i64"), [sym("load"), sym("i64"), sym("wp"), (8n * al_mod((idx + 14n), 16n))]],
+      [
+        sym("w0"),
+        sym("i64"),
+        [
+          sym("+"),
+          [sym("load"), sym("i64"), sym("wp"), (8n * idx)],
+          [sym("load"), sym("i64"), sym("wp"), (8n * al_mod((idx + 9n), 16n))],
+          [
+            sym("xor"),
+            xaAirRtW1dRotr64(sym("y15"), 1n),
+            xaAirRtW1dRotr64(sym("y15"), 8n),
+            [sym("shr"), sym("y15"), 7n]
+          ],
+          [
+            sym("xor"),
+            xaAirRtW1dRotr64(sym("y2"), 19n),
+            xaAirRtW1dRotr64(sym("y2"), 61n),
+            [sym("shr"), sym("y2"), 6n]
+          ]
+        ]
+      ]
+    ];
+  } else {
+    return [[sym("w0"), sym("i64"), [sym("bswap64"), [sym("load"), sym("i64"), sym("bp"), (8n * idx)]]]];
+  }
+}
+
+/** One unrolled SHA-512 round at position `idx` over the rotating state variable names `sv` (a..h). */
+export function xaAirRtW1dSha512RoundForm(idx: unknown, isSched: unknown, sv: unknown): unknown {
+  const va = nth(0n, sv);
+  const vb = nth(1n, sv);
+  const vc = nth(2n, sv);
+  const vd = nth(3n, sv);
+  const ve = nth(4n, sv);
+  const vf = nth(5n, sv);
+  const vg = nth(6n, sv);
+  const vh = nth(7n, sv);
+  return [
+    sym("let*"),
+    append(
+      xaAirRtW1dSha512W(idx, isSched),
+      [
+        [
+          sym("t1"),
+          sym("i64"),
+          [
+            sym("+"),
+            vh,
+            [sym("xor"), xaAirRtW1dRotr64(ve, 14n), xaAirRtW1dRotr64(ve, 18n), xaAirRtW1dRotr64(ve, 41n)]
+          ]
+        ]
+      ]
+    ),
+    [sym("store"), sym("i64"), sym("wp"), (idx * 8n), sym("w0")],
+    [
+      sym("set!"),
+      sym("t1"),
+      [
+        sym("+"),
+        sym("t1"),
+        [sym("xor"), vg, [sym("and"), ve, [sym("xor"), vf, vg]]],
+        [sym("load"), sym("i64"), sym("kp"), (idx * 8n)],
+        sym("w0")
+      ]
+    ],
+    [sym("set!"), vd, [sym("+"), vd, sym("t1")]],
+    [
+      sym("set!"),
+      vh,
+      [
+        sym("+"),
+        sym("t1"),
+        [sym("xor"), xaAirRtW1dRotr64(va, 28n), xaAirRtW1dRotr64(va, 34n), xaAirRtW1dRotr64(va, 39n)],
+        [sym("or"), [sym("and"), va, vb], [sym("and"), vc, [sym("or"), va, vb]]]
+      ]
+    ]
+  ];
+}
+
+/** 16 consecutive SHA-512 round forms from position `idx`, rotating the state variable names each round. */
+export function xaAirRtW1dSha512Rounds(idx: unknown, isSched: unknown, sv: unknown, acc: unknown): unknown {
+  if ((idx >= 16n)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1dSha512Rounds((idx + 1n), isSched, [
+      nth(7n, sv),
+      nth(0n, sv),
+      nth(1n, sv),
+      nth(2n, sv),
+      nth(3n, sv),
+      nth(4n, sv),
+      nth(5n, sv),
+      nth(6n, sv)
+    ], cons(xaAirRtW1dSha512RoundForm(idx, isSched, sv), acc));
+  }
+}
+
+/**
+ * Portable `rt_w1d_sha512_block_sw(st, blk, kp)`: one 128-byte block, rounds 0..15 from the block then 4 x 16
+ * scheduled rounds, with the round constants at `kp`.
+ */
+export function xaAirRtW1dSha512BlockRoutine(): unknown {
+  const sv = [sym("a"), sym("b"), sym("c"), sym("d"), sym("e"), sym("f"), sym("g"), sym("h")];
+  return [
+    sym("routine"),
+    "rt_w1d_sha512_block_sw",
+    [[sym("st"), sym("ptr")], [sym("blk"), sym("i64")], [sym("kp0"), sym("ptr")]],
+    sym("->"),
+    null,
+    [sym("attrs"), sym("noguard")],
+    [
+      sym("let"),
+      [
+        [sym("wp"), sym("ptr"), [sym("alloca"), 128n]],
+        [sym("bp"), sym("ptr"), [sym("i64->ptr"), sym("blk")]],
+        [sym("kp"), sym("ptr"), sym("kp0")],
+        [sym("a"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 0n]],
+        [sym("b"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 8n]],
+        [sym("c"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 16n]],
+        [sym("d"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 24n]],
+        [sym("e"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 32n]],
+        [sym("f"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 40n]],
+        [sym("g"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 48n]],
+        [sym("h"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 56n]],
+        [sym("rem"), sym("i64"), 4n]
+      ],
+      cons(sym("progn"), xaAirRtW1dSha512Rounds(0n, null, sv, null)),
+      [
+        sym("while"),
+        [sym(">"), sym("rem"), 0n],
+        cons(
+          sym("progn"),
+          cons(
+            [sym("set!"), sym("kp"), [sym("ptr+"), sym("kp"), 128n]],
+            append(
+              xaAirRtW1dSha512Rounds(0n, true, sv, null),
+              [[sym("set!"), sym("rem"), [sym("-"), sym("rem"), 1n]]]
+            )
+          )
+        )
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("st"),
+        0n,
+        [sym("+"), [sym("load"), sym("i64"), sym("st"), 0n], sym("a")]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("st"),
+        8n,
+        [sym("+"), [sym("load"), sym("i64"), sym("st"), 8n], sym("b")]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("st"),
+        16n,
+        [sym("+"), [sym("load"), sym("i64"), sym("st"), 16n], sym("c")]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("st"),
+        24n,
+        [sym("+"), [sym("load"), sym("i64"), sym("st"), 24n], sym("d")]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("st"),
+        32n,
+        [sym("+"), [sym("load"), sym("i64"), sym("st"), 32n], sym("e")]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("st"),
+        40n,
+        [sym("+"), [sym("load"), sym("i64"), sym("st"), 40n], sym("f")]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("st"),
+        48n,
+        [sym("+"), [sym("load"), sym("i64"), sym("st"), 48n], sym("g")]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        sym("st"),
+        56n,
+        [sym("+"), [sym("load"), sym("i64"), sym("st"), 56n], sym("h")]
+      ]
+    ]
+  ];
+}
+
+/** SHA-512 multi-block driver, padding/finalization and the `bytes-sha512` / `bytes-sha384` builtin entrypoints. */
+// local
+function xaAirRtW1dSha512Drivers(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_w1d_sha512_hw_flags",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha512_hw_flags"]]]],
+          [sym("f"), sym("i64"), [sym("load"), sym("i64"), sym("p"), 0n]]
+        ],
+        [sym("if"), [sym("!="), sym("f"), 0n], [sym("ret"), sym("f")]],
+        [
+          sym("let"),
+          [[sym("v"), sym("i64"), [sym("call"), "rt_sha512_hw_probe", 0n]]],
+          [sym("store"), sym("i64"), sym("p"), 0n, sym("v")],
+          [sym("ret"), sym("v")]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_sha512_blocks",
+      [[sym("st"), sym("ptr")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("kp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha512_k"]]]],
+          [sym("i"), sym("i64"), 0n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym(">"), sym("n"), 0n],
+            [sym("!="), [sym("and"), [sym("call"), "rt_w1d_sha512_hw_flags"], 2n], 0n]
+          ],
+          [
+            sym("if"),
+            [
+              sym("=="),
+              [
+                sym("call"),
+                "rt_sha512_blocks_hw",
+                [sym("ptr->i64"), sym("st")],
+                sym("blk"),
+                sym("n"),
+                [sym("ptr->i64"), sym("kp")]
+              ],
+              1n
+            ],
+            [sym("set!"), sym("i"), sym("n")]
+          ]
+        ],
+        [
+          sym("while"),
+          [sym("<"), sym("i"), sym("n")],
+          [
+            sym("call-void"),
+            "rt_w1d_sha512_block_sw",
+            sym("st"),
+            [sym("+"), sym("blk"), [sym("shl"), sym("i"), 7n]],
+            sym("kp")
+          ],
+          [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_sha512_raw",
+      [
+        [sym("mp"), sym("i64")],
+        [sym("mlen"), sym("i64")],
+        [sym("op"), sym("i64")],
+        [sym("olen"), sym("i64")]
+      ],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [
+            sym("iv"),
+            sym("ptr"),
+            [
+              sym("i64->ptr"),
+              [
+                sym("if"),
+                [sym("=="), sym("olen"), 48n],
+                [sym("val->i64"), [sym("data"), "rt_d_sha384_iv"]],
+                [sym("val->i64"), [sym("data"), "rt_d_sha512_iv"]]
+              ]
+            ]
+          ],
+          [sym("scr"), sym("ptr"), [sym("alloca"), 320n]],
+          [sym("st"), sym("ptr"), sym("scr")],
+          [sym("blk"), sym("ptr"), [sym("ptr+"), sym("scr"), 64n]],
+          [sym("nfull"), sym("i64"), [sym("shr"), sym("mlen"), 7n]],
+          [sym("rem"), sym("i64"), [sym("and"), sym("mlen"), 127n]],
+          [sym("i"), sym("i64"), 0n]
+        ],
+        [sym("memcpy"), sym("st"), sym("iv"), 64n],
+        [sym("call-void"), "rt_w1d_sha512_blocks", sym("st"), sym("mp"), sym("nfull")],
+        [sym("memset"), sym("blk"), [sym("trunc"), sym("i8"), 0n], 256n],
+        [
+          sym("memcpy"),
+          sym("blk"),
+          [sym("i64->ptr"), [sym("+"), sym("mp"), [sym("shl"), sym("nfull"), 7n]]],
+          sym("rem")
+        ],
+        [sym("store"), sym("i8"), sym("blk"), sym("rem"), [sym("trunc"), sym("i8"), 128n]],
+        [
+          sym("let"),
+          [[sym("nb"), sym("i64"), [sym("if"), [sym(">="), sym("rem"), 112n], 2n, 1n]]],
+          [
+            sym("store"),
+            sym("i64"),
+            sym("blk"),
+            [sym("-"), [sym("shl"), sym("nb"), 7n], 16n],
+            [sym("bswap64"), [sym("shr"), sym("mlen"), 61n]]
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            sym("blk"),
+            [sym("-"), [sym("shl"), sym("nb"), 7n], 8n],
+            [sym("bswap64"), [sym("shl"), sym("mlen"), 3n]]
+          ],
+          [sym("call-void"), "rt_w1d_sha512_blocks", sym("st"), [sym("ptr->i64"), sym("blk")], sym("nb")]
+        ],
+        [
+          sym("let"),
+          [[sym("o"), sym("ptr"), [sym("i64->ptr"), sym("op")]]],
+          [
+            sym("while"),
+            [sym("<"), sym("i"), sym("olen")],
+            [
+              sym("store"),
+              sym("i64"),
+              sym("o"),
+              sym("i"),
+              [sym("bswap64"), [sym("load"), sym("i64"), sym("st"), sym("i")]]
+            ],
+            [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]
+          ]
+        ],
+        [sym("memset"), sym("scr"), [sym("trunc"), sym("i8"), 0n], 320n]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_sha512_str",
+      [[sym("s"), sym("val")], [sym("olen"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("let"),
+        [[sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]]],
+        [
+          sym("if"),
+          [sym("!="), [sym("and"), sym("ws"), 7n], 2n],
+          [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [
+            sym("call-void"),
+            "rt_w1d_sb_charge",
+            [
+              sym("+"),
+              1n,
+              [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2n]], 8n], 7n]
+            ]
+          ]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("olen")]],
+            [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]
+          ],
+          [
+            sym("call-void"),
+            "rt_w1d_sha512_raw",
+            [sym("+"), sym("os"), 16n],
+            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os")], 8n],
+            [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2n], 16n],
+            sym("olen")
+          ],
+          [sym("ret"), sym("out")]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bytes_sha512",
+      [[sym("s"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("tailcall"), "rt_w1d_sha512_str", sym("s"), 64n]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bytes_sha384",
+      [[sym("s"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("tailcall"), "rt_w1d_sha512_str", sym("s"), 48n]
+    ]
+  ];
+}
+
+/** Complete SHA-512 / SHA-384 routine list merged into `xa-air-rt-w1d-aead-routines`. */
+export function xaAirRtW1dSha512Routines(): unknown {
+  return cons(xaAirRtW1dSha512BlockRoutine(), xaAirRtW1dSha512Drivers());
+}
+
+/** Portable stubs for the 7 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows). */
 export function xaAirRtW1dAeadNonx64Stubs(): unknown {
   return [
+    [
+      sym("routine"),
+      "rt_sha512_hw_probe",
+      [[sym("dummy"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), 1n]
+    ],
+    [
+      sym("routine"),
+      "rt_sha512_blocks_hw",
+      [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), 0n]
+    ],
     [
       sym("routine"),
       "rt_aead_hw_probe",
@@ -4369,10 +5054,29 @@ export function xaAirRtW1dAeadNonx64Stubs(): unknown {
 
 /**
  * Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
- * hand-written AESE/AESMC + PMULL/PMULL2 leaf from `xa_comp_aead_a64.aln` (tree-shaken with the AEAD builtins).
+ * hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
+ * with the builtins that call them).
  */
 export function xaAirRtW1dAeadA64Stubs(): unknown {
   return [
+    [
+      sym("routine"),
+      "rt_sha512_hw_probe",
+      [[sym("dummy"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+      [sym("ret"), 1n]
+    ],
+    [
+      sym("routine"),
+      "rt_sha512_blocks_hw",
+      [[sym("st"), sym("i64")], [sym("blk"), sym("i64")], [sym("n"), sym("i64")], [sym("kp"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
+      [sym("ret"), 0n]
+    ],
     [
       sym("routine"),
       "rt_aead_hw_probe",
@@ -4415,7 +5119,7 @@ export function xaAirRtW1dAeadA64Stubs(): unknown {
       [[sym("ctx"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
       [sym("ret"), 0n]
     ]
   ];
@@ -4435,7 +5139,10 @@ export function xaAirRtW1dAeadRoutines(): unknown {
             xaAirRtW1dAeadAesBuiltins(),
             xaAppendFast(
               xaAirRtW1dAeadCcBuiltins(),
-              xaAppendFast(xaAirRtW1dKeccakRoutines(), xaAirRtW1dPqNttRoutines())
+              xaAppendFast(
+                xaAirRtW1dKeccakRoutines(),
+                xaAppendFast(xaAirRtW1dPqNttRoutines(), xaAirRtW1dSha512Routines())
+              )
             )
           )
         )

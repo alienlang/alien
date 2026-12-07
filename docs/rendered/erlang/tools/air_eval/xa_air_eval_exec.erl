@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 52 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 53 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_map2/5, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
+-export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_lane_minmax/4, xaire_simd_map2/5, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
 
 %% Binds the arena stack, dead/arena generation sets and memory captured from `st` for the
 %% `xaire-call-rt*` runtime-routine groups (expects `st` in scope).
@@ -1720,7 +1720,41 @@ xaire_simd_lane_cmpgt(Ety, A, B) ->
         end
     end.
 
-%% Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
+%% Computes single-lane SIMD min (`min-p = t`: a < b ? a : b) or max (`min-p = nil`: a > b ? a : b), matching SSE min/max.
+% -spec xaire_simd_lane_minmax(string(), any(), any(), boolean()) -> any().
+xaire_simd_lane_minmax(Ety, A, B, MinP) ->
+    case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
+        true -> Fa = xaire_simd_lane_to_f64(Ety, A),
+        Fb = xaire_simd_lane_to_f64(Ety, B),
+        TakeA = case (Fa == Fa) of
+            true ->
+                case (Fb == Fb) of
+                    true ->
+                        case al_truthy(MinP) of
+                            true -> (Fa < Fb);
+                            false -> (Fa > Fb)
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        case al_truthy(TakeA) of
+            true -> A;
+            false -> B
+        end;
+        false -> case al_truthy(MinP) of
+            true -> case (A < B) of
+                true -> A;
+                false -> B
+            end;
+            false -> case (A > B) of
+                true -> A;
+                false -> B
+            end
+        end
+    end.
+
+%% Applies a binary lane op (`v.add`, `v.mul`, `v.min`, `v.max`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
 % -spec xaire_simd_map2(string(), string(), xaae_any_list(), xaae_any_list(), xaae_any_list()) -> xaae_any_list().
 xaire_simd_map2(Op, Ety, Xs, Ys, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (Ys =:= nil orelse Ys =:= [])) of
@@ -1734,9 +1768,15 @@ xaire_simd_map2(Op, Ety, Xs, Ys, Acc) ->
                     true -> xaire_simd_lane_sub(Ety, A, B);
                     false -> case (Op =:= "v.mul") of
                         true -> xaire_simd_lane_mul(Ety, A, B);
-                        false -> case (Op =:= "v.cmpgt") of
-                            true -> xaire_simd_lane_cmpgt(Ety, A, B);
-                            false -> xaire_simd_lane_cmpeq(Ety, A, B)
+                        false -> case (Op =:= "v.min") of
+                            true -> xaire_simd_lane_minmax(Ety, A, B, true);
+                            false -> case (Op =:= "v.max") of
+                                true -> xaire_simd_lane_minmax(Ety, A, B, nil);
+                                false -> case (Op =:= "v.cmpgt") of
+                                    true -> xaire_simd_lane_cmpgt(Ety, A, B);
+                                    false -> xaire_simd_lane_cmpeq(Ety, A, B)
+                                end
+                            end
                         end
                     end
                 end
@@ -2604,7 +2644,7 @@ xaire_eval_simd(Inst, St) ->
                         xaire_finish1(St, dsts, xaire_mk_vec(Ety_2, xaire_simd_bcast_loop(Lanes_1, sv, nil)), facts)
                     )
             end;
-            AlCase_1 when AlCase_1 =:= "v.add"; AlCase_1 =:= "v.sub"; AlCase_1 =:= "v.mul"; AlCase_1 =:= "v.cmpeq"; AlCase_1 =:= "v.cmpgt"; AlCase_1 =:= "v.or"; AlCase_1 =:= "v.and"; AlCase_1 =:= "v.xor" -> case (xaire_list_len(args) < 2) of
+            AlCase_1 when AlCase_1 =:= "v.add"; AlCase_1 =:= "v.sub"; AlCase_1 =:= "v.mul"; AlCase_1 =:= "v.min"; AlCase_1 =:= "v.max"; AlCase_1 =:= "v.cmpeq"; AlCase_1 =:= "v.cmpgt"; AlCase_1 =:= "v.or"; AlCase_1 =:= "v.and"; AlCase_1 =:= "v.xor" -> case (xaire_list_len(args) < 2) of
                 true -> xaire_trap("arity", (op ++ " expects 2 vectors"));
                 false ->
                     xaire_ok_star_(

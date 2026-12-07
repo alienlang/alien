@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 260 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -385,8 +385,72 @@ export function xaAirRaParcopyEmitMov(dst: unknown, src: unknown, memTmp: unknow
   }
 }
 
-/** Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded steps. */
-export function xaAirRaParcopyLoop(rem: unknown, cycleTmp: unknown, memTmp: unknown, slotCycleTmp: unknown, steps: unknown, maxSteps: unknown, acc: unknown): unknown {
+/** The pending copy of `rem` reading location `loc`, or nil. */
+export function xaAirRaParcopyReader(rem: unknown, loc: unknown): unknown {
+  if ((rem === null)) {
+    return null;
+  } else if (al_equal(tail(head(rem)), loc)) {
+    return head(rem);
+  } else {
+    return xaAirRaParcopyReader(tail(rem), loc);
+  }
+}
+
+/**
+ * True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
+ * holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
+ */
+export function xaAirRaParcopyCycleM2mP(rem: unknown, p0: unknown, p: unknown, k: unknown): unknown {
+  const nx = xaAirRaParcopyReader(rem, head(p));
+  if (((nx === null) || (k <= 0n))) {
+    return true;
+  } else if ((al_truthy(xaAirRaParcopySlotP(head(p))) && al_truthy(xaAirRaParcopySlotP(tail(p))))) {
+    return true;
+  } else if (al_equal(head(nx), head(p0))) {
+    return null;
+  } else {
+    return xaAirRaParcopyCycleM2mP(rem, p0, nx, al_wrap((k - 1n)));
+  }
+}
+
+/**
+ * The first register of `rtmps` (`(reg . free-p)`) that may break the cycle through pending copy `p0` (all pending
+ * copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
+ * only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
+ * `m2m` is 'unknown until the cycle is walked; nil when no register may.
+ */
+export function xaAirRaParcopyPickRtmp(rem: unknown, p0: unknown, rtmps: unknown, m2m: unknown): unknown {
+  if ((rtmps === null)) {
+    return null;
+  } else if (al_truthy(tail(head(rtmps)))) {
+    return head(head(rtmps));
+  } else if (al_eq(m2m, sym("unknown"))) {
+    return xaAirRaParcopyPickRtmp(rem, p0, rtmps, xaAirRaParcopyCycleM2mP(rem, p0, p0, xaListLen(rem)));
+  } else if ((!al_truthy(m2m))) {
+    return head(head(rtmps));
+  } else {
+    return xaAirRaParcopyPickRtmp(rem, p0, tail(rtmps), m2m);
+  }
+}
+
+/** True when a copy of `copies` reads or writes location `loc`. */
+export function xaAirRaParcopyTouchesP(copies: unknown, loc: unknown): unknown {
+  if ((copies === null)) {
+    return null;
+  } else if ((al_equal(head(head(copies)), loc) || al_equal(tail(head(copies)), loc))) {
+    return true;
+  } else {
+    return xaAirRaParcopyTouchesP(tail(copies), loc);
+  }
+}
+
+/**
+ * Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded
+ * steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
+ * and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
+ * one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
+ */
+export function xaAirRaParcopyLoop(rem: unknown, cycleTmp: unknown, memTmp: unknown, slotCycleTmp: unknown, rtmps: unknown, steps: unknown, maxSteps: unknown, acc: unknown): unknown {
   if ((rem === null)) {
     return reverse(acc);
   } else if ((steps >= maxSteps)) {
@@ -400,31 +464,42 @@ export function xaAirRaParcopyLoop(rem: unknown, cycleTmp: unknown, memTmp: unkn
     if ((!(ready === null))) {
       const p = head(ready);
       const nrem = tail(ready);
-      return xaAirRaParcopyLoop(nrem, cycleTmp, memTmp, slotCycleTmp, al_wrap((steps + 1n)), maxSteps, xaAirRaParcopyEmitMov(head(p), tail(p), memTmp, acc));
+      return xaAirRaParcopyLoop(nrem, cycleTmp, memTmp, slotCycleTmp, rtmps, al_wrap((steps + 1n)), maxSteps, xaAirRaParcopyEmitMov(head(p), tail(p), memTmp, acc));
     } else {
-      const slotP = xaAirRaParcopyFindSlotPair(rem);
-      const useSlotBreak = (al_bool((!(slotP === null))) && al_bool((!(slotCycleTmp === null))));
-      const p0 = (al_truthy(useSlotBreak) ? slotP : head(rem));
+      const slotP = ((slotCycleTmp === null) ? null : xaAirRaParcopyFindSlotPair(rem));
+      const p0 = ((slotP === null) ? head(rem) : slotP);
+      const rt = xaAirRaParcopyPickRtmp(rem, p0, rtmps, sym("unknown"));
       const d0 = head(p0);
-      const ctmp = (al_truthy(useSlotBreak) ? slotCycleTmp : cycleTmp);
+      const ctmp = ((!(rt === null)) ? rt : ((!(slotP === null)) ? slotCycleTmp : cycleTmp));
       const nrem = xaAirRaParcopyRewriteSrc(rem, d0, ctmp, null);
       const acc1 = xaAirRaParcopyEmitMov(ctmp, d0, memTmp, acc);
-      return xaAirRaParcopyLoop(nrem, cycleTmp, memTmp, slotCycleTmp, al_wrap((steps + 1n)), maxSteps, acc1);
+      return xaAirRaParcopyLoop(nrem, cycleTmp, memTmp, slotCycleTmp, rtmps, al_wrap((steps + 1n)), maxSteps, acc1);
     }
   }
 }
 
 /** Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound. */
-export function xaAirRaParcopyRunPart(part: unknown, cycleTmp: unknown, memTmp: unknown, slotCycleTmp: unknown): unknown {
+export function xaAirRaParcopyRunPart(part: unknown, cycleTmp: unknown, memTmp: unknown, slotCycleTmp: unknown, rtmps: unknown): unknown {
   if ((part === null)) {
     return null;
   } else {
-    return xaAirRaParcopyLoop(part, cycleTmp, memTmp, slotCycleTmp, 0n, al_wrap((4n * al_wrap((1n + xaListLen(part))))), null);
+    return xaAirRaParcopyLoop(part, cycleTmp, memTmp, slotCycleTmp, rtmps, 0n, al_wrap((4n * al_wrap((1n + xaListLen(part))))), null);
   }
 }
 
-/** Top-level parallel-copy resolver validating inputs, partitioning GPR vs FP/SIMD copies, and emitting mem-to-mem-free moves. */
+/** Top-level parallel-copy resolver without frame facts (xa-air-ra-resolve-parcopy-fp). */
 export function xaAirRaResolveParcopy(copies: unknown, tmpReg: unknown): unknown {
+  return xaAirRaResolveParcopyFp(copies, tmpReg, null);
+}
+
+/**
+ * Validates, partitions GPR vs FP/SIMD copies and emits mem-to-mem-free moves. x86-64 GPR cycles break through `r11`
+ * unless a slot-to-slot copy needs it (never through an XMM register: a `val` would lose its GC-root provenance).
+ * `fpo`, a frame fact of a function without SIMD values (nil: none), is `(list fp-reg)`: scalar FP slot-to-slot copies
+ * then move through `r11` and FP cycles break through `fp-reg` (the free FP scratch `xmm15`) or `r11`, never through a
+ * frame slot.
+ */
+export function xaAirRaResolveParcopyFp(copies: unknown, tmpReg: unknown, fpo: unknown): unknown {
   const verr = (
     al_truthy(xaAirRaLenLeP(copies, 8n))
       ? xaAirRaParcopyValidateL(copies, tmpReg, null)
@@ -434,28 +509,39 @@ export function xaAirRaResolveParcopy(copies: unknown, tmpReg: unknown): unknown
     return verr;
   } else {
     const filtered = xaAirRaParcopyFilterSelf(copies, null);
+    const isA64 = al_equal(tmpReg, "x16");
+    const scalP = (pairp(fpo) && al_bool((!al_truthy(isA64))));
+    const fpr = (
+      (al_truthy(scalP) &&
+        (!(head(fpo) === null)) &&
+        (!(al_truthy(xaAirRaParcopyTouchesP(filtered, head(fpo))))))
+        ? head(fpo)
+        : null
+    );
     if ((filtered === null)) {
       return null;
     } else if ((tail(filtered) === null)) {
       const d = head(head(filtered));
       const s = tail(head(filtered));
-      return reverse(xaAirRaParcopyEmitMov(d, s, ((!(al_truthy(xaAirRaParcopyFpSimdP(d)) || al_truthy(xaAirRaParcopyFpSimdP(s)))) ? (al_equal(tmpReg, "x16") ? "x17" : tmpReg) : ((al_truthy(xaAirRaParcopySimdLocP(d)) || al_truthy(xaAirRaParcopySimdLocP(s))) ? [sym("simd-tmp2")] : [sym("fp-tmp2")])), null));
+      return reverse(xaAirRaParcopyEmitMov(d, s, ((!(al_truthy(xaAirRaParcopyFpSimdP(d)) || al_truthy(xaAirRaParcopyFpSimdP(s)))) ? (al_truthy(isA64) ? "x17" : tmpReg) : ((al_truthy(xaAirRaParcopySimdLocP(d)) || al_truthy(xaAirRaParcopySimdLocP(s))) ? [sym("simd-tmp2")] : (al_truthy(scalP) ? tmpReg : [sym("fp-tmp2")]))), null));
     } else {
       const parts = xaAirRaParcopyPartition(filtered);
       const gprPart = nth(0n, parts);
       const fpSimdPart = nth(1n, parts);
-      const isA64 = al_equal(tmpReg, "x16");
       const gprMemTmp = (al_truthy(isA64) ? "x17" : tmpReg);
       const gprSlotTmp = (al_truthy(isA64) ? null : [sym("scratch-slot")]);
-      const rGpr = xaAirRaParcopyRunPart(gprPart, tmpReg, gprMemTmp, gprSlotTmp);
+      const gprRt = (al_truthy(isA64) ? null : [cons(tmpReg, null)]);
+      const rGpr = xaAirRaParcopyRunPart(gprPart, tmpReg, gprMemTmp, gprSlotTmp, gprRt);
       if ((pairp(rGpr) && al_eq(head(rGpr), sym("err")))) {
         return rGpr;
       } else {
         const hasYmm = xaAirRaParcopyHasYmmP(fpSimdPart);
         const hasSimd = xaAirRaParcopyHasSimdP(fpSimdPart);
+        const scal = (al_truthy(scalP) ? al_bool((!al_truthy(hasSimd))) : null);
         const fpCycleTmp = (al_truthy(hasYmm) ? [sym("ymm-tmp")] : (al_truthy(hasSimd) ? [sym("simd-tmp")] : [sym("fp-tmp")]));
-        const fpMemTmp = (al_truthy(hasSimd) ? [sym("simd-tmp2")] : [sym("fp-tmp2")]);
-        const rFpSimd = xaAirRaParcopyRunPart(fpSimdPart, fpCycleTmp, fpMemTmp, null);
+        const fpMemTmp = (al_truthy(hasSimd) ? [sym("simd-tmp2")] : (al_truthy(scal) ? tmpReg : [sym("fp-tmp2")]));
+        const fpRt = ((!al_truthy(scal)) ? null : ((fpr === null) ? [cons(tmpReg, null)] : [cons(fpr, true)]));
+        const rFpSimd = xaAirRaParcopyRunPart(fpSimdPart, fpCycleTmp, fpMemTmp, null, fpRt);
         if ((pairp(rFpSimd) && al_eq(head(rFpSimd), sym("err")))) {
           return rFpSimd;
         } else {
@@ -4284,9 +4370,11 @@ export function xaAirRaRematSpSplit(blocks: unknown, b: bigint, nb: bigint, defp
 /**
  * Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
  * its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
- * allocation. Returns the function unchanged when no constant crosses a safepoint.
+ * allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
+ * unchanged when neither applies.
  */
-export function xaAirRaRematPresplit(airFn: unknown, target: unknown): unknown {
+export function xaAirRaRematPresplit(airFn0: unknown, target: unknown): unknown {
+  const airFn = xaAirRaXcMarkExitCalls(airFn0, target);
   const blocks = xaAirFnBlocks(airFn);
   const nb = al_len(blocks);
   const sc = xaAirRaRematScanBlks(blocks, 0n, nb, xaAirRaTgtName(target), new Map(), new Map());
