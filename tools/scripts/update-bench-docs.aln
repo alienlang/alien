@@ -15,9 +15,9 @@
 ;;;   - bench/alien_os/{results,kvm_md_results,density_results}.json
 ;;;   - bench/crypto/results.json
 ;;;
-;;; Generates 128 self-contained publication-grade SVG charts (12 combined under
-;;; docs/assets/bench-*.svg + 116 responsive Light/Dark per-panel SVGs under
-;;; docs/assets/bench/) and updates 4 Markdown files (132 managed outputs total):
+;;; Generates 130 self-contained publication-grade SVG charts (12 combined under
+;;; docs/assets/bench-*.svg + 118 responsive Light/Dark per-panel SVGs under
+;;; docs/assets/bench/) and updates 4 Markdown files (134 managed outputs total):
 ;;;
 ;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
 ;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
@@ -450,7 +450,7 @@
         r
         (load-optional-inputs (cdr specs) (put acc (at sp 0) (cdr r)))))))
 
-;; Generates all 128 SVG charts (12 combined + 116 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
+;; Generates all 130 SVG charts (12 combined + 118 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
 (def- generate-all-artifacts (assets-dir results opt-maps)
   (let* ((verif (get opt-maps "verif"))
          (conc (get opt-maps "conc"))
@@ -459,7 +459,7 @@
          (web (get opt-maps "web"))
          (dw (get opt-maps "dw"))
          (ml-a100 (get opt-maps "ml_a100"))
-         (svg-outputs
+         (combined-svgs
            (list
              (cons (sh/path-join assets-dir "bench-compile-time.svg")
                    (bsvg/build-svg-compile-time results))
@@ -484,13 +484,13 @@
              (cons (sh/path-join assets-dir "bench-tokens.svg")
                    (bsvg/build-svg-tokens results))
              (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
-                   (bsvg/build-svg-code-and-binary results)))
-           )
-         (svg-outputs
-           (append svg-outputs
+                   (bsvg/build-svg-code-and-binary results))))
+         (resp-svgs
+           (bresp/equalize-svg-panels
              (append (bresp/build-responsive-svgs assets-dir results opt-maps)
                (append (bos/build-os-responsive-svgs assets-dir opt-maps)
                        (bextra/build-extra-responsive-svgs assets-dir results opt-maps)))))
+         (svg-outputs (append combined-svgs resp-svgs))
          (blocks
            (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
              "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
@@ -571,7 +571,7 @@
                                      (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
                                            "ML_HEADLINE"
                                            "HIGHLIGHTS_CONC"
-                                           "HEADLINE_TABLE" "STEADY_SUMMARY"
+                                           "HEADLINE_TABLE"
                                            "ML_BENCH_SUMMARY"))
                                (cons (sh/path-join root "docs/benchmarks.md")
                                      (list "STEADY_SUMMARY" "STEADY_TABLE"
