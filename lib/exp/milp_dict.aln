@@ -37,8 +37,9 @@
     (Unpriced (x f64-vec) (hint Hint) (reason str)))
 
   ;; Slack identities are p+i; the artificial variable has identity -1. The pivot loops carry the same fields
-  ;; unpacked, with the dictionary as a private vector updated in place.
-  (struct Tableau (d f64-vec) (basic i32-vec) (free i32-vec) (m i64) (p i64))
+  ;; unpacked, with the dictionary as a private vector updated in place. Without drift the feasibility floor is the
+  ;; absolute 1e-12; drift scales it by max(1, |x_B|_inf) for the last-resort cold retry.
+  (struct Tableau (d f64-vec) (basic i32-vec) (free i32-vec) (m i64) (p i64) (drift bool))
 
   ;; Copies the constraint rows i.. into the zeroed dictionary, each followed by the artificial -1 and its RHS.
   (def- fill-rows ((a f64-vec) (b f64-vec) (d !f64-vec) (m i64) (p i64) (i i64)) -> !f64-vec
@@ -93,7 +94,7 @@
   (def- pivot ((t0 Tableau) (r i64) (s i64)) -> Tableau
     (let* ((m (tableau-m t0)) (p (tableau-p t0)) (b (tableau-basic t0)) (f (tableau-free t0))
            (d (eliminate (f64-vec-scale (tableau-d t0) 1.0) (fx+ p 2) (fx+ m 2) r s 0 (entry t0 r s))))
-      (make-tableau d (put b r (at f s)) (put f s (at b r)) m p)))
+      (make-tableau d (put b r (at f s)) (put f s (at b r)) m p (tableau-drift t0))))
 
   ;; The same affine update on a private dictionary, in place.
   (def- pivot-in ((dv !f64-vec) (m i64) (p i64) (r i64) (s i64)) -> !f64-vec
@@ -179,9 +180,22 @@
         (basis-values t0 (if (and (fx>= id 0) (fx< id (len out)))
                            (put out id (if ray (max-f 0.0 (f64- 0.0 x)) (max-f 0.0 x))) out) (fx+ i 1) col ray))))
 
+  ;; Largest basic magnitude; elimination roundoff in a degenerate zero-level row scales with it.
+  (def- rhs-scale ((dv &f64-vec) (m i64) (p i64) (i i64) (best f64)) -> f64
+    (if (fx>= i m) best (rhs-scale dv m p (fx+ i 1) (max-f best (abs-f (cell dv p i (fx+ p 1)))))))
+
+  ;; Feasibility floor for basic values and the artificial coordinate: 1e-12, or 1e-12 of max(1, |x_B|_inf)
+  ;; in drift mode, where cancelling eliminations leave zero-level basics near -eps*|x_B|_inf.
+  (def- drift-floor ((dv &f64-vec) (m i64) (p i64) (drift bool)) -> f64
+    (if drift (f64* 1e-12 (max-f 1.0 (rhs-scale dv m p 0 0.0))) 1e-12))
+
+  ;; Checks basic rows from i against the floor.
+  (def- basic-within? ((dv &f64-vec) (m i64) (p i64) (i i64) (floor f64)) -> bool
+    (or (fx>= i m) (and (not (f64< (cell dv p i (fx+ p 1)) floor)) (basic-within? dv m p (fx+ i 1) floor))))
+
   ;; Rejects feasibility drift before extracting either the primal point or a direction.
-  (def- basic-ok? ((dv &f64-vec) (m i64) (p i64) (i i64)) -> bool
-    (or (fx>= i m) (and (not (f64< (cell dv p i (fx+ p 1)) -1e-12)) (basic-ok? dv m p (fx+ i 1)))))
+  (def- basic-ok? ((dv &f64-vec) (m i64) (p i64) (drift bool)) -> bool
+    (basic-within? dv m p 0 (f64- 0.0 (drift-floor dv m p drift))))
 
   ;; Supplies the primal point in transformed coordinates without rounding integer variables.
   (def- primal ((t0 Tableau)) -> f64-vec
@@ -260,13 +274,13 @@
   ;; (infeasible) or an exactly feasible point (the basic point, or the basis solved in rationals) rules it
   ;; out as roundoff; otherwise the solve fails closed.
   (def- end-phase1 ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (left i64) (tries i64)) -> Detailed
-    (let* ((m (tableau-m t0)) (p (tableau-p t0)) (q (entry t0 (fx+ m 1) (fx+ p 1))))
+    (let* ((m (tableau-m t0)) (p (tableau-p t0)) (q (entry t0 (fx+ m 1) (fx+ p 1))) (drift (tableau-drift t0)))
       (cond
-        ((f64> q 1e-12) (Numerical "milp: inconsistent phase-I objective"))
+        ((f64> q (drift-floor (tableau-d t0) m p drift)) (Numerical "milp: inconsistent phase-I objective"))
         ((not (f64< q 0.0)) (finish-phase1 t0 a b c 0 left))
         (t (match (infeasibility t0 a b m p)
              ((Infeasible) (Infeasible))
-             (_ (if (or (and (basic-ok? (tableau-d t0) m p 0) (ex/standard-anchor? a b (primal t0)))
+             (_ (if (or (and (basic-ok? (tableau-d t0) m p drift) (ex/standard-anchor? a b (primal t0)))
                         (ex/basis-anchor? a b (tableau-basic t0) (tableau-free t0) p t))
                   (finish-phase1 t0 a b c 0 left)
                   (retry-phase1 t0 a b c left tries))))))))
@@ -284,13 +298,13 @@
 
   ;; Drops the zero artificial coordinate after feasibility or a harmless phase-I roundoff residual.
   (def- finish-phase1 ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (i i64) (left i64)) -> Detailed
-    (let* ((m (tableau-m t0)) (p (tableau-p t0)) (rhs (fx+ p 1)))
+    (let* ((m (tableau-m t0)) (p (tableau-p t0)) (rhs (fx+ p 1)) (drift (tableau-drift t0)))
       (cond
         ((fx= i m) (iterate t0 a b c nil left))
         ((fx>= (at (tableau-basic t0) i) 0) (finish-phase1 t0 a b c (fx+ i 1) left))
-        ((f64> (abs-f (entry t0 i rhs)) 1e-12) (Numerical "milp: nonzero artificial variable"))
+        ((f64> (abs-f (entry t0 i rhs)) (drift-floor (tableau-d t0) m p drift)) (Numerical "milp: nonzero artificial variable"))
         (t (let* ((s (remove-artificial t0 i 0 -1 1e-12)) (k (fx+ (fx* i (fx+ p 2)) rhs))
-                  (d (put (tableau-d t0) k 0.0)) (clean (make-tableau d (tableau-basic t0) (tableau-free t0) m p)))
+                  (d (put (tableau-d t0) k 0.0)) (clean (make-tableau d (tableau-basic t0) (tableau-free t0) m p drift)))
              (cond ((fx< s 0) (iterate clean a b c nil left))
                ((fx= left 0) (Numerical "milp: LP pivot budget exhausted"))
                (t (repivot clean a b c nil (fx- left 1) i s))))))))
@@ -349,18 +363,19 @@
 
   ;; Pivots on a stable coefficient in place, else hands the dictionary to the recession proof.
   (def- step-in ((dv !f64-vec) (basic i32-vec) (free i32-vec) (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec)
-                 (phase1 bool) (left i64) (s i64)) -> Detailed
+                 (phase1 bool) (drift bool) (left i64) (s i64)) -> Detailed
     (if (fx= left 0) (Numerical "milp: LP pivot budget exhausted")
       (let ((r (leaving-row dv basic m p s left)))
         (if (fx>= r 0)
           (let ((bi (at basic r)) (fs (at free s)))
-            (iterate-in (pivot-in dv m p r s) (put basic r fs) (put free s bi) m p a b c phase1 (fx- left 1)))
-          (step-ray (make-tableau dv basic free m p) a b c phase1 left s)))))
+            (iterate-in (pivot-in dv m p r s) (put basic r fs) (put free s bi) m p a b c phase1 drift (fx- left 1)))
+          (step-ray (make-tableau dv basic free m p drift) a b c phase1 left s)))))
 
   ;; With no stable pivot, proves a recession ray, and only then accepts a sub-floor pivot.
   (def- step-ray ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (left i64) (s i64)) -> Detailed
     (let* ((m (tableau-m t0)) (p (tableau-p t0))
-           (ray (if (or phase1 (not (basic-ok? (tableau-d t0) m p 0))) (Numerical "milp: invalid basic point for recession")
+           (ray (if (or phase1 (not (basic-ok? (tableau-d t0) m p (tableau-drift t0))))
+                  (Numerical "milp: invalid basic point for recession")
                   (recession-result t0 a b c s))))
       (match ray
         ((Ray _ _) ray)
@@ -370,29 +385,30 @@
   ;; A tiny genuine improving reduced cost may still pivot when the exact-scale dual check fails. The dictionary is
   ;; private to the loop, so each pivot updates it in place.
   (def- iterate-in ((dv !f64-vec) (basic i32-vec) (free i32-vec) (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec)
-                    (phase1 bool) (left i64)) -> Detailed
+                    (phase1 bool) (drift bool) (left i64)) -> Detailed
     (if (not (finite-lanes? dv)) (Numerical "milp: non-finite LP tableau")
       (let ((s (enter dv free p (if phase1 (fx+ m 1) m) 0 -1 1e-12)))
         (cond
-          ((fx>= s 0) (step-in dv basic free m p a b c phase1 left s))
-          (phase1 (end-phase1 (make-tableau dv basic free m p) a b c left 8))
-          ((not (basic-ok? dv m p 0)) (Numerical "milp: LP primal basis drift"))
+          ((fx>= s 0) (step-in dv basic free m p a b c phase1 drift left s))
+          (phase1 (end-phase1 (make-tableau dv basic free m p drift) a b c left 8))
+          ((not (basic-ok? dv m p drift)) (Numerical "milp: LP primal basis drift"))
           (t (let ((y (prices dv free p m (f64-vec-make m 0.0) 0)))
-               (if (dual-ok? a c y 0) (optimal (make-tableau dv basic free m p) a b c y)
+               (if (dual-ok? a c y 0) (optimal (make-tableau dv basic free m p drift) a b c y)
                  (let ((small (enter dv free p m 0 -1 0.0)))
-                   (if (fx< small 0) (repaired (make-tableau dv basic free m p) a b c y)
-                     (step-in dv basic free m p a b c nil left small))))))))))
+                   (if (fx< small 0) (repaired (make-tableau dv basic free m p drift) a b c y)
+                     (step-in dv basic free m p a b c nil drift left small))))))))))
 
   ;; Enters the in-place primal loop from a stored tableau through one private copy.
   (def- iterate ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (left i64)) -> Detailed
     (iterate-in (f64-vec-scale (tableau-d t0) 1.0) (tableau-basic t0) (tableau-free t0) (tableau-m t0) (tableau-p t0)
-                a b c phase1 left))
+                a b c phase1 (tableau-drift t0) left))
 
   ;; Pivots a stored tableau into a private copy and continues the in-place primal loop.
   (def- repivot ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (left i64) (r i64) (s i64)) -> Detailed
     (let* ((m (tableau-m t0)) (p (tableau-p t0)) (basic (tableau-basic t0)) (free (tableau-free t0))
            (bi (at basic r)) (fs (at free s)))
-      (iterate-in (pivot-in (f64-vec-scale (tableau-d t0) 1.0) m p r s) (put basic r fs) (put free s bi) m p a b c phase1 left)))
+      (iterate-in (pivot-in (f64-vec-scale (tableau-d t0) 1.0) m p r s) (put basic r fs) (put free s bi) m p a b c phase1
+                  (tableau-drift t0) left)))
 
   ;; Locates the most negative RHS for the initial auxiliary pivot.
   (def- min-row ((b f64-vec) (i i64) (best i64)) -> i64
@@ -424,7 +440,7 @@
               (= (len d) (* (+ m 2) (+ p 2)))
               (n/finite-vector? d)
               (scan-labels b f 0 (u8-vec-make (fx+ (fx+ m p) 1) 0)))
-          (make-tableau d b f m p)
+          (make-tableau d b f m p nil)
           nil))))
 
   ;; Returns the row-ordered basic identities of a structurally valid dictionary.
@@ -564,7 +580,8 @@
         (cond
           ((fx< r 0)
            (let ((y (prices dv free p m (f64-vec-make m 0.0) 0)))
-             (if (dual-ok? a c y 0) (optimal (make-tableau dv basic free m p) a b c y) (Numerical "milp: warm dual certificate failed"))))
+             (if (dual-ok? a c y 0) (optimal (make-tableau dv basic free m p nil) a b c y)
+               (Numerical "milp: warm dual certificate failed"))))
           ((fx= left 0) (Numerical "milp: dual pivot budget exhausted"))
           (t (let ((s (dual-enter dv free m p r 0 (f64* 1e-12 (max-f 1.0 (row-scale dv free p r 0 0.0))) -1 0.0)))
                (if (fx< s 0) (Infeasible)
@@ -573,15 +590,15 @@
 
   ;; Starts with the slack basis and introduces the auxiliary variable only if needed; the filled dictionary is
   ;; private to the primal loop from the start.
-  (def- cold ((a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)) -> Detailed
+  (def- cold ((a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64) (drift bool)) -> Detailed
     (let* (((d !f64-vec) (fill a b c (f64-vec-make cells 0.0) m p))
            (free (put (labels (i32-vec-make (fx+ p 1) 0) 0 0) p -1))
            (basic (labels (i32-vec-make m 0) 0 p))
            (r (if (fx= m 0) -1 (min-row b 1 0))))
       (if (and (fx>= r 0) (f64< (f64-vec-ref b r) 0.0))
         (let ((bi (at basic r)) (fs (at free p)))
-          (iterate-in (pivot-in d m p r p) (put basic r fs) (put free p bi) m p a b c t (fx- limit 1)))
-        (iterate-in d basic free m p a b c nil limit))))
+          (iterate-in (pivot-in d m p r p) (put basic r fs) (put free p bi) m p a b c t drift (fx- limit 1)))
+        (iterate-in d basic free m p a b c nil drift limit))))
 
   ;; A reversed structural order supplies a second deterministic pivot path after numerical breakdown.
   (def- reverse-columns ((x f64-vec) (w i64) (i i64) (out !f64-vec)) -> !f64-vec
@@ -620,29 +637,40 @@
         (Certified x y (max-f 0.0 gap) hint) (Numerical reason))))
 
   ;; Re-establishes dual prices independently when a feasible primal dictionary lost numerical dual accuracy.
-  (def- solve-prices ((raw Detailed) (a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)) -> Detailed
+  (def- solve-prices ((raw Detailed) (a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)
+                      (drift bool)) -> Detailed
     (match raw
       ((Unpriced x hint reason)
        (let ((da (transpose-negated a m p 0 (f64-vec-make (len a) 0.0)))
              (db (f64-vec-scale c -1.0)) (dc (f64-vec-scale b -1.0)))
-         (match (cold da db dc limit p m cells)
+         (match (cold da db dc limit p m cells drift)
            ((Certified y _ _ _) (certify-pair a b c x y hint reason))
            ((Unpriced y _ _) (certify-pair a b c x y hint reason))
            (_ (Numerical reason)))))
       (_ raw)))
 
   ;; Failure recovery first changes the pivot path, then solves the dual as a separate LP.
-  (def- cold-retry ((a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)) -> Detailed
-    (let ((r (cold a b c limit m p cells)))
+  (def- strict-retry ((a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)) -> Detailed
+    (let ((r (cold a b c limit m p cells nil)))
       (if (or (fx<= p 1) (match r ((Numerical _) nil) ((Unpriced _ _ _) nil) (_ t)))
-        (solve-prices r a b c limit m p cells)
+        (solve-prices r a b c limit m p cells nil)
         (let ((v (cold (reverse-columns a p 0 (f64-vec-make (len a) 0.0)) b
-                   (reverse-columns c p 0 (f64-vec-make p 0.0)) limit m p cells)))
+                   (reverse-columns c p 0 (f64-vec-make p 0.0)) limit m p cells nil)))
           (match v
             ((Certified _ _ _ _) (reverse-result v p))
             ((Ray _ _) (reverse-result v p))
             ((Infeasible) (Infeasible))
-            (_ (solve-prices r a b c limit m p cells)))))))
+            (_ (solve-prices r a b c limit m p cells nil)))))))
+
+  ;; Only after every strict path fails, re-solves once with the magnitude-scaled drift floor. Every result
+  ;; still meets the same residual, exact dual-bound and exact ray checks; the strict reason is kept otherwise.
+  (def- cold-retry ((a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)) -> Detailed
+    (let ((r (strict-retry a b c limit m p cells)))
+      (match r
+        ((Numerical reason)
+         (let ((v (solve-prices (cold a b c limit m p cells t) a b c limit m p cells t)))
+           (match v ((Numerical _) r) ((Unpriced _ _ _) r) (_ v))))
+        (_ r))))
 
   ;; Validates dimensions and budgets before allocating, then attempts dual reoptimization of one appended row.
   (def (solve-detailed h) ((a f64-vec) (b f64-vec) (c f64-vec) (limit int) (hint h)) -> Detailed
