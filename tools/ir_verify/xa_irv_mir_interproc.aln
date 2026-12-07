@@ -107,10 +107,14 @@
         (t 966)))))
 
 ;; True when `ins` may write the 8-byte frame slot `[rbp + off]`: a store to an overlapping rbp offset, any store
-;; through another base or a SIB address (a frame address can escape into a register), or a string move or syscall.
+;; through another base or a SIB address (a frame address can escape into a register), a `push r` or `push imm`
+;; (xav-amir-mem-info classes neither as a store, and after a `pop` or an rsp adjustment `[rsp - 8]` may be the slot),
+;; a string move or syscall, or any write to rbp, which moves the slot (MIR rejects such writes on its own). A call
+;; writes its return address below rsp: it writes every GPR in xav-gpr-write-superset, rbp included.
 (def- xav-amir-may-write-slot-p ((ins list) (off i64)) -> bool
   (let ((op (car ins)))
-    (or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 72) (fx= op 73) (fx= op 74)
+    (or (fx= op 18) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 72) (fx= op 73) (fx= op 74)
+        (not (fx= (fxand (xav-gpr-write-superset ins) 32) 0))
         (bind (mk b d w) (xav-amir-mem-info ins)
           (or (fx= mk 7)
               (and (or (fx= mk 3) (fx= mk 4) (fx= mk 5))
