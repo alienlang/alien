@@ -51,6 +51,9 @@
 (import ml.gpu_ir)
 (import dw.gpu_kernels)
 (import dw.gpu_kernels_jagged)
+(import ml.ptx_parse :as jagged-ptx)
+(import ml.ptx_interp :as jagged-interp)
+(import ml.cpu_emit :as jagged-c11)
 (import ml.num)
 (import ml.math_pure)
 (import ml.bin_codec)
@@ -3093,15 +3096,13 @@
 ;;   CPU reference implementations vs the deterministic SIMT simulator, plus sm_80/sm_90 PTX emission.
 ;; ---------------------------------------------------------------------------
 
-;; Sequential list helpers (map, concat, drop, all) and f64 min/max/abs for the CPU references.
+;; Sequential list helpers and f64 min/max/abs for the CPU references.
 (def- w12-map ((f any) (xs (list any))) -> (list any)
   (if (null xs) nil (cons (funcall f (car xs)) (w12-map f (cdr xs)))))
 (def- w12-concat ((xss (list any))) -> (list any)
   (if (null xss) nil (append (car xss) (w12-concat (cdr xss)))))
 (def- w12-drop ((xs (list any)) (k i64)) -> (list any)
   (if (or (null xs) (fx<= k 0)) xs (w12-drop (cdr xs) (fx- k 1))))
-(def- w12-all ((f any) (xs (list any))) -> bool
-  (cond ((null xs) t) ((funcall f (car xs)) (w12-all f (cdr xs))) (t nil)))
 (def- w12-fmin ((a f64) (b f64)) -> f64 (if (f64< b a) b a))
 (def- w12-fmax ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
 (def- w12-fabs ((a f64)) -> f64 (if (f64< a 0.0) (f64- 0.0 a) a))
@@ -3150,8 +3151,9 @@
 ;; Exact integer (fixnum or BigInt) -> U64 limb pair scalar, so >61-bit i64 launch args reach the simulator.
 (def- w12-limb ((x any)) -> any
   (let ((u (w12-u64 x))) (cons (mod u (w12-two32)) (/ u (w12-two32)))))
-(def- w12-buf-u32 ((n i64)) -> any
-  (ml.simt_sim/make-simbuf -1 'u32 (dw.schema/dw-pvec-from-list (w12-repeat n 0))))
+;; Construct the packed BF16 output buffer, modeled as unsigned 16-bit cells.
+(def- w12-buf-u16 ((n i64)) -> any
+  (ml.simt_sim/make-simbuf -1 'u16 (dw.schema/dw-pvec-from-list (w12-repeat n 0))))
 
 ;; List of n copies of v.
 (def- w12-repeat ((n i64) (v any)) -> (list any)
@@ -3244,23 +3246,53 @@
      (w12-close (cdr as) (cdr bs)))
     (t nil)))
 
-;; Run k24 on the simulator; returns (out . bf16-bits) lists or nil.
+;; Build the shared k24 positional arguments for either output storage type.
+(def- w12-dense-args ((xs (list f64)) (means (list f64)) (iss (list f64)) (b any) (d i64)
+                     (lo f64) (hi f64) (lg i64) (out any)) -> (list any)
+  (list (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-from-list xs))
+        (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-from-list means))
+        (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-from-list iss)) out
+        (ml.simt_sim/sim-arg-scalar 'i64 (w12-limb b)) (ml.simt_sim/sim-arg-scalar 'i64 d)
+        (ml.simt_sim/sim-arg-scalar 'f32 lo) (ml.simt_sim/sim-arg-scalar 'f32 hi)
+        (ml.simt_sim/sim-arg-scalar 'i32 lg)))
+
+;; Run either k24 entry on the simulator; returns (t . output-cells) or nil on a fault.
 (def- w12-dense-sim ((xs (list f64)) (means (list f64)) (iss (list f64)) (b any) (d i64)
-                     (lo f64) (hi f64) (lg i64) (bf i64)) -> any !io
+                     (lo f64) (hi f64) (lg i64) (bf bool)) -> any !io
   (let* ((n (length xs))
-         (sr (w12-sim (dw.gpu_kernels_jagged/dw-gpu-dense-preproc-f32-kernel) 1
-                      (list (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-from-list xs))
-                            (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-from-list means))
-                            (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-from-list iss))
-                            (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-make n 7.0))
-                            (ml.simt_sim/sim-arg-slice 'u32 (w12-buf-u32 n))
-                            (ml.simt_sim/sim-arg-scalar (quote i64) (w12-limb b))
-                            (ml.simt_sim/sim-arg-scalar 'i64 d)
-                            (ml.simt_sim/sim-arg-scalar 'f32 lo)
-                            (ml.simt_sim/sim-arg-scalar 'f32 hi)
-                            (ml.simt_sim/sim-arg-scalar 'i32 lg)
-                            (ml.simt_sim/sim-arg-scalar 'i32 bf)))))
-    (if (or (null sr) (not (fx= (car sr) 0))) nil (cons (w12-out sr "out") (w12-out sr "out_bf16")))))
+         (kernel (if bf (dw.gpu_kernels_jagged/dw-gpu-dense-preproc-bf16-kernel)
+                        (dw.gpu_kernels_jagged/dw-gpu-dense-preproc-f32-kernel)))
+         (out (if bf (ml.simt_sim/sim-arg-slice 'u16 (w12-buf-u16 n))
+                    (ml.simt_sim/sim-arg-slice 'f32 (ml.simt_sim/buf-f32-make n 7.0))))
+         (sr (w12-sim kernel 1 (w12-dense-args xs means iss b d lo hi lg out))))
+    (if (or (null sr) (not (fx= (car sr) 0))) nil (cons t (w12-out sr "out")))))
+
+;; Execute exact BF16 PTX on a non-1D launch and check packed ties plus an untouched canary.
+(def- w12-bf16-ptx-ok ((k any) (arch sym)) -> bool !io
+  (match (dw.gpu_kernels_jagged/dw-gpu-jagged-emit-ptx k arch)
+    ((result/Err _) nil)
+    ((result/Ok p)
+     (let* ((out (ml.simt_sim/make-simbuf -1 'u16 (dw.schema/dw-pvec-from-list '(0 0 0 43981))))
+            (args (w12-dense-args '(1.00390625 1.01171875 -1.00390625) '(0.0) '(1.0)
+                                  5 1 -10.0 10.0 0 (ml.simt_sim/sim-arg-slice 'u16 out)))
+            (grid '(1 2 2))
+            (r (jagged-interp/ptx-launch-for-kernel p k grid args 4000000))
+            (sim (ml.simt_sim/sim-launch k grid args 4000000))
+            (expected '(16256 16258 49024 43981)))
+       (if (or (eq (car r) 'err) (eq (car sim) 'err))
+         (progn (print "w12 packed launch:" (car r) (car sim)) nil)
+         (and (= (nth 0 (cdr r)) 0) (= (nth 0 (cdr sim)) 0)
+              (equal (w12-out (cons 0 (nth 1 (cdr r))) "out") expected)
+              (equal (w12-out (cons 0 (nth 1 (cdr sim))) "out") expected)))))))
+
+;; Cover packed layouts on both PTX targets and enforce a 16-bit C11 output pointer.
+(def- w12-packed-backends-ok () -> bool !io
+  (match (dw.gpu_kernels_jagged/dw-gpu-dense-preproc-bf16-kernel)
+    ((result/Err _) nil)
+    ((result/Ok k)
+     (let ((c (jagged-c11/emit-c11 k)))
+       (and (eq (car c) 'ok) (>= (string-find (cdr c) "(uint16_t *)_args[3].ptr" 0) 0)
+            (w12-bf16-ptx-ok k 'sm_80) (w12-bf16-ptx-ok k 'sm_90))))))
 
 ;; k24 cases: NaN/+-Inf impute, clamp, log1p (incl. tiny x), z-score, BF16 bits, empty and bad-column guards.
 (def- w12-test-dense () -> bool !io
@@ -3269,44 +3301,47 @@
          (means (list 0.5 -1.0 0.25))
          (iss (list 2.0 0.5 4.0))
          (mv (dw.schema/dw-pvec-from-list means)) (iv (dw.schema/dw-pvec-from-list iss))
-         (lin (w12-dense-sim xs means iss 4 3 -10.0 10.0 0 1))
-         (lgr (w12-dense-sim xs means iss 4 3 -10.0 10.0 1 0))
-         (emp (w12-dense-sim nil means iss 0 3 -10.0 10.0 1 1))
-         (bad (w12-dense-sim xs means iss 3 4 -10.0 10.0 0 0))
+         (lin (w12-dense-sim xs means iss 4 3 -10.0 10.0 0 nil))
+         (packed (w12-dense-sim xs means iss 4 3 -10.0 10.0 0 t))
+         (ties (w12-dense-sim (list 1.00390625 1.01171875 -1.00390625) (list 0.0) (list 1.0)
+                             3 1 -10.0 10.0 0 t))
+         (lgr (w12-dense-sim xs means iss 4 3 -10.0 10.0 1 nil))
+         (emp (w12-dense-sim nil means iss 0 3 -10.0 10.0 1 t))
+         (bad (w12-dense-sim xs means iss 3 4 -10.0 10.0 0 nil))
          ;; Overflow guards: n_rows * n_cols wraps i64 (2^62 * 2 -> INT64_MIN, (2^62+1) * 4 -> 4); must clamp to slice len.
          (m4 (list 0.5 -1.0 0.25 2.0)) (i4 (list 2.0 0.5 4.0 1.0))
-         (ov2 (w12-dense-sim xs (list 0.5 -1.0) (list 2.0 0.5) 4611686018427387904 2 -10.0 10.0 0 0))
-         (ov4 (w12-dense-sim xs m4 i4 4611686018427387905 4 -10.0 10.0 0 0)))
-    (and (not (null lin))
-         (w12-close (car lin) (w12-dense-ref xs mv iv 3 0 -10.0 10.0 nil))
-         (equal (cdr lin) (w12-map (lambda (z) (ml.bin_codec/bf16-to-bits z)) (car lin)))
-         (not (null lgr))
-         (w12-close (car lgr) (w12-dense-ref xs mv iv 3 0 -10.0 10.0 t))
-         (equal (cdr lgr) (w12-repeat 12 0))
-         (not (null emp)) (null (car emp))
+         (ov2 (w12-dense-sim xs (list 0.5 -1.0) (list 2.0 0.5) 4611686018427387904 2 -10.0 10.0 0 nil))
+         (ov4 (w12-dense-sim xs m4 i4 4611686018427387905 4 -10.0 10.0 0 nil)))
+    (and lin packed ties lgr emp bad ov2 ov4
+         (w12-close (cdr lin) (w12-dense-ref xs mv iv 3 0 -10.0 10.0 nil))
+         (equal (cdr packed) (w12-map (lambda (z) (ml.bin_codec/bf16-to-bits z)) (cdr lin)))
+         (equal (cdr ties) (list 16256 16258 49024))
+         (w12-close (cdr lgr) (w12-dense-ref xs mv iv 3 0 -10.0 10.0 t))
+         (null (cdr emp))
          ;; n_cols = 4 > len(mean) = 3 -> nothing decoded, sentinel 7.0 survives everywhere.
-         (not (null bad)) (equal (car bad) (w12-repeat 12 7.0))
-         (not (null ov2))
-         (w12-close (car ov2) (w12-dense-ref xs (dw.schema/dw-pvec-from-list (list 0.5 -1.0))
+         (equal (cdr bad) (w12-repeat 12 7.0))
+         (w12-close (cdr ov2) (w12-dense-ref xs (dw.schema/dw-pvec-from-list (list 0.5 -1.0))
                                              (dw.schema/dw-pvec-from-list (list 2.0 0.5)) 2 0 -10.0 10.0 nil))
-         (not (null ov4))
-         (w12-close (car ov4) (w12-dense-ref xs (dw.schema/dw-pvec-from-list m4) (dw.schema/dw-pvec-from-list i4)
+         (w12-close (cdr ov4) (w12-dense-ref xs (dw.schema/dw-pvec-from-list m4) (dw.schema/dw-pvec-from-list i4)
                                              4 0 -10.0 10.0 nil)))))
 
 ;; --- k25 jagged hash/mod -------------------------------------------------------
 
-;; CPU reference: feature-major jagged ids -> tbl_off[f] + fmix64(u64(v) ^ u64(seed)) mod tbl_size[f], else -1.
-(def- w12-hash-ref ((feats (list any)) (seed any)) -> (list any)
+;; Exact CPU oracle for unsigned pre-mixing, optional modulus and per-table remapping.
+(def- w12-hash-ref ((feats (list any)) (seed any) (mult any) (modulus any)) -> (list any)
   (if (null feats)
     nil
     (let* ((f (car feats)) (ids (nth 0 f)) (ts (nth 1 f)) (to (nth 2 f)))
       (append (w12-map (lambda (v)
-                     (if (<= ts 0) -1 (+ to (mod (w12-fmix64 (w12-xor64 (w12-u64 v) (w12-u64 seed))) ts))))
-                   ids)
-              (w12-hash-ref (cdr feats) seed)))))
+                         (if (or (<= ts 0) (< to 0)) -1
+                           (let* ((hash (w12-fmix64 (w12-u64 (* (w12-xor64 (w12-u64 v) seed) mult))))
+                                  (row (+ to (mod (if (= modulus 0) hash (mod hash modulus)) ts))))
+                             (if (> row 9223372036854775807) -1 row))))
+                       ids)
+              (w12-hash-ref (cdr feats) seed mult modulus)))))
 
 ;; Run k25 over `feats` ((ids tbl-size tbl-offset) ...); returns (t . signed-output-list) or nil.
-(def- w12-hash-sim ((feats (list any)) (seed i64) (grid i64)) -> any !io
+(def- w12-hash-sim ((feats (list any)) (seed any) (mult any) (modulus any) (grid i64)) -> any !io
   (let* ((vals (w12-concat (w12-map (lambda (f) (nth 0 f)) feats)))
          (offs (w12-offsets (w12-map (lambda (f) (length (nth 0 f))) feats) 0))
          (n (length vals))
@@ -3318,7 +3353,9 @@
                             (ml.simt_sim/sim-arg-slice 'i64 (w12-buf-i64 (w12-repeat n 5)))
                             (ml.simt_sim/sim-arg-scalar 'i64 n)
                             (ml.simt_sim/sim-arg-scalar 'i64 (length feats))
-                            (ml.simt_sim/sim-arg-scalar 'i64 seed)))))
+                            (ml.simt_sim/sim-arg-scalar 'u64 (w12-limb seed))
+                            (ml.simt_sim/sim-arg-scalar 'u64 (w12-limb mult))
+                            (ml.simt_sim/sim-arg-scalar 'u64 (w12-limb modulus))))))
     (if (or (null sr) (not (fx= (car sr) 0))) nil (cons t (w12-map (lambda (p) (w12-pair-to-i64 p)) (w12-out sr "out"))))))
 
 ;; k25 cases: fmix64 golden vectors, negative ids, empty feature, zero-size table, empty input, 2 blocks.
@@ -3332,17 +3369,20 @@
                       (list (list 9 -9 2147483648) 0 1050)
                       (list (list 5 6 7 8 -100 -200 300 400) 97 1050)))
          (big (list (list (w12-map (lambda (i) (fx- (fx* i 7919) 1000)) (w12-iota 0 300)) 4093 17)))
-         (r1 (w12-hash-sim feats 0 1)) (h1 (cdr r1))
-         (r2 (w12-hash-sim feats 12345 1)) (h2 (cdr r2))
-         (r3 (w12-hash-sim big 99 2))
-         (r0 (w12-hash-sim nil 0 1)))
-    (and gold
-         (not (null r1)) (equal h1 (w12-hash-ref feats 0))
-         (equal (nth 1 h1) (+ 0 (mod 9297814886316923340 1000)))
+         (r1 (w12-hash-sim feats 0 1 0 1)) (h1 (cdr r1))
+         (r2 (w12-hash-sim feats 12345 18446744073709551615 127 1)) (h2 (cdr r2))
+         (r3 (w12-hash-sim big 99 1 0 2))
+         (edge (w12-hash-sim (list (list (list 42) 1000 9223372036854775807)
+                                    (list (list 42) 1000 -10)) 0 1 0 1))
+         (r0 (w12-hash-sim nil 0 1 0 1)))
+    (and gold r1 r2 r3 r0 edge
+         (equal h1 (w12-hash-ref feats 0 1 0))
+         (equal (nth 1 h1) (mod 9297814886316923340 1000))
          (equal (nth 6 h1) -1) (equal (nth 8 h1) -1)
-         (not (null r2)) (equal h2 (w12-hash-ref feats 12345)) (not (equal h1 h2))
-         (not (null r3)) (equal (cdr r3) (w12-hash-ref big 99))
-         (not (null r0)) (null (cdr r0)))))
+         (equal h2 (w12-hash-ref feats 12345 18446744073709551615 127)) (not (equal h1 h2))
+         (equal (cdr r3) (w12-hash-ref big 99 1 0))
+         (equal (cdr edge) (list -1 -1))
+         (null (cdr r0)))))
 
 ;; Integers [a, b).
 (def- w12-iota ((a i64) (b i64)) -> (list i64)
@@ -3406,26 +3446,56 @@
 
 ;; --- PTX emission + catalog ----------------------------------------------------
 
-;; Every catalog entry has a matching `.visible .entry` symbol and the requested `.target`.
-(def- w12-catalog-ok ((cat0 (list any)) (tgt str)) -> bool
-  (and (fx= (length cat0) 4)
-       (equal (w12-map (lambda (p) (car p)) cat0)
-              (list "dw_gpu_rle_delta_decode_i32" "dw_gpu_dense_preproc_f32"
-                    "dw_gpu_jagged_hash_mod_i64" "dw_gpu_jagged_trunc_pad_i64"))
-       (w12-all (lambda (p) (and (fx>= (string-find (cdr p) (cat ".visible .entry " (car p) "(") 0) 0)
-                                 (fx>= (string-find (cdr p) tgt 0) 0)))
-                cat0)))
+;; Expand public buffer names into the launcher's ordered pointer/element-count pairs.
+(def- w12-abi-buffers ((names (list str))) -> (list any)
+  (if (null names) nil
+    (let ((p (cat "p_" (car names))))
+      (cons (list (cat p "_ptr") 'u64)
+        (cons (list (cat p "_len") 's64) (w12-abi-buffers (cdr names)))))))
 
+;; Parse each actual entry and compare the complete native ABI, including checked-launch fault storage.
+(def- w12-entry-ok ((entry any) (name str) (tgt str) (buffers (list str)) (scalars (list any))) -> bool
+  (let ((r (jagged-ptx/ptx-parse (cdr entry))))
+    (and (eq (car r) 'ok)
+         (let ((p (cdr r)))
+           (and (equal (car entry) name) (equal (jagged-ptx/ptxprog-name p) name)
+                (equal (jagged-ptx/ptxprog-version p) "7.8") (equal (jagged-ptx/ptxprog-target p) tgt)
+                (= (jagged-ptx/ptxprog-bx p) 256) (= (jagged-ptx/ptxprog-by p) 1)
+                (= (jagged-ptx/ptxprog-bz p) 1) (= (jagged-ptx/ptxprog-smem-total p) 0)
+                (equal (w12-map (lambda (q) (list (jagged-ptx/ptxparam-name q) (jagged-ptx/ptxparam-ty q)))
+                                (jagged-ptx/ptxprog-params p))
+                       (append (w12-abi-buffers buffers) (append scalars '(("p__err_flag" u64))))))))))
+
+;; Both architectures must expose the same ABI and the packed entry must write 16-bit cells.
+(def- w12-catalog-ok ((cat0 (list any)) (tgt str)) -> bool
+  (let ((dense '("x" "mean" "inv_std" "out"))
+        (dense-scalars '(("p_n_rows" s64) ("p_n_cols" s64) ("p_lo" f32) ("p_hi" f32) ("p_log_mode" s32))))
+    (and (= (length cat0) 5)
+         (w12-entry-ok (nth 0 cat0) "dw_gpu_rle_delta_decode_i32" tgt
+                       '("run_vals" "run_deltas" "run_starts" "out" "out_bad") '(("p_n_runs" s64) ("p_n_out" s64)))
+         (w12-entry-ok (nth 1 cat0) "dw_gpu_dense_preproc_f32" tgt dense dense-scalars)
+         (w12-entry-ok (nth 2 cat0) "dw_gpu_dense_preproc_bf16" tgt dense dense-scalars)
+         (>= (string-find (cdr (nth 2 cat0)) "cvt.rn.bf16.f32 " 0) 0)
+         (>= (string-find (cdr (nth 2 cat0)) "st.global.u16 " 0) 0)
+         (< (string-find (cdr (nth 2 cat0)) "st.global.f32 " 0) 0)
+         (w12-entry-ok (nth 3 cat0) "dw_gpu_jagged_hash_mod_i64" tgt
+                       '("values" "feat_offsets" "tbl_sizes" "tbl_offsets" "out")
+                       '(("p_nnz" s64) ("p_n_feats" s64) ("p_seed" u64) ("p_mult" u64) ("p_modulus" u64)))
+         (w12-entry-ok (nth 4 cat0) "dw_gpu_jagged_trunc_pad_i64" tgt '("offsets" "values" "out" "out_lengths")
+                       '(("p_n_rows" s64) ("p_nnz" s64) ("p_max_len" s64) ("p_pad_val" s64) ("p_keep_last" s32))))))
+
+;; Compare independently evaluated CPU references and verified emitted PTX for each kernel family.
 (def- test-w12-jagged-ptx-kernels () -> i64 !io
   (let* ((ptx-ok (and (check-gpu-kernel-ptx (dw.gpu_kernels_jagged/dw-gpu-rle-delta-decode-i32-kernel))
                       (check-gpu-kernel-ptx (dw.gpu_kernels_jagged/dw-gpu-dense-preproc-f32-kernel))
+                      (check-gpu-kernel-ptx (dw.gpu_kernels_jagged/dw-gpu-dense-preproc-bf16-kernel))
                       (check-gpu-kernel-ptx (dw.gpu_kernels_jagged/dw-gpu-jagged-hash-mod-i64-kernel))
                       (check-gpu-kernel-ptx (dw.gpu_kernels_jagged/dw-gpu-jagged-trunc-pad-i64-kernel))))
-         (cat-ok (and (w12-catalog-ok (dw.gpu_kernels_jagged/dw-gpu-jagged-kernel-catalog 'sm_80) ".target sm_80")
-                      (w12-catalog-ok (dw.gpu_kernels_jagged/dw-gpu-jagged-kernel-catalog 'sm_90) ".target sm_90")
+         (cat-ok (and (w12-catalog-ok (dw.gpu_kernels_jagged/dw-gpu-jagged-kernel-catalog 'sm_80) "sm_80")
+                      (w12-catalog-ok (dw.gpu_kernels_jagged/dw-gpu-jagged-kernel-catalog 'sm_90) "sm_90")
                       (null (dw.gpu_kernels_jagged/dw-gpu-jagged-kernel-catalog 'sm_00))))
          (rle-ok (w12-test-rle))
-         (dense-ok (w12-test-dense))
+         (dense-ok (and (w12-test-dense) (w12-packed-backends-ok)))
          (hash-ok (w12-test-hash))
          (pad-ok (w12-test-pad)))
     (if (not (and ptx-ok cat-ok rle-ok dense-ok hash-ok pad-ok))
