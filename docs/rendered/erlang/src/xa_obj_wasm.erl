@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 146 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_f32/0, xa_obj_wasm_f64/0, xa_obj_wasm_bt_void/0, xa_obj_wasm_b/2, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_str_bytes/4, xa_obj_wasm_fwd/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_rev/1, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_op_uu/4, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_idx_loop/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body/5, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_lcount/2, xa_obj_wasm_pp_lents/4, xa_obj_wasm_pp_bytype/2, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_relocal/3, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_revcat/2, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_run/2, xa_obj_wasm_pp_rec/1, xa_obj_wasm_pp_check/2, xa_obj_wasm_pp_selftest/0, xa_obj_wasm_pp_copy_test/1, xa_obj_wasm_pp_copy_selftest/0, xa_obj_wasm_pp_selftest_cli/0, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
+-export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_f32/0, xa_obj_wasm_f64/0, xa_obj_wasm_bt_void/0, xa_obj_wasm_b/2, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_str_bytes/4, xa_obj_wasm_fwd/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_rev/1, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_op_uu/4, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_idx_loop/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_swap_binop/1, xa_obj_wasm_pp_aliased_srcs/3, xa_obj_wasm_pp_simple_push/3, xa_obj_wasm_pp_match_spg/3, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body/5, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_lcount/2, xa_obj_wasm_pp_lents/4, xa_obj_wasm_pp_bytype/2, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_relocal/3, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_revcat/2, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_add_calls/2, xa_obj_wasm_pp_call_counts/4, xa_obj_wasm_pp_hot_ents/5, xa_obj_wasm_pp_hot_renum/3, xa_obj_wasm_pp_hot_keep/3, xa_obj_wasm_pp_hot_lt/2, xa_obj_wasm_pp_hot_merge/3, xa_obj_wasm_pp_hot_runs/2, xa_obj_wasm_pp_hot_pass/2, xa_obj_wasm_pp_hot_fold/1, xa_obj_wasm_pp_sort_hot/1, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_run/2, xa_obj_wasm_pp_rec/1, xa_obj_wasm_pp_check/2, xa_obj_wasm_pp_selftest/0, xa_obj_wasm_pp_copy_test/1, xa_obj_wasm_pp_copy_selftest/0, xa_obj_wasm_pp_selftest_cli/0, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
 
 %% Valtype byte for i32 values.
 xa_obj_wasm_i32() ->
@@ -981,7 +981,115 @@ xa_obj_wasm_pp_inv_cmp_hi(Op) ->
     end
 end)).
 
-%% Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+%% Swapped-operand equivalent of a commutative or flippable integer binary opcode (`op(b, a) == swap(op)(a, b)`), or -1.
+xa_obj_wasm_pp_swap_binop(Op) ->
+    case ((Op =:= 70) orelse
+        (Op =:= 71) orelse
+        (Op =:= 81) orelse
+        (Op =:= 82) orelse
+        (Op =:= 106) orelse
+        (Op =:= 108) orelse
+        (Op =:= 113) orelse
+        (Op =:= 114) orelse
+        (Op =:= 115) orelse
+        (Op =:= 124) orelse
+        (Op =:= 126) orelse
+        (Op =:= 131) orelse
+        (Op =:= 132) orelse
+        (Op =:= 133)) of
+        true -> Op;
+        false -> case ((Op =:= 72) orelse
+            (Op =:= 73) orelse
+            (Op =:= 76) orelse
+            (Op =:= 77) orelse
+            (Op =:= 83) orelse
+            (Op =:= 84) orelse
+            (Op =:= 87) orelse
+            (Op =:= 88)) of
+            true -> al_wrap((Op + 2));
+            false -> case ((Op =:= 74) orelse
+                (Op =:= 75) orelse
+                (Op =:= 78) orelse
+                (Op =:= 79) orelse
+                (Op =:= 85) orelse
+                (Op =:= 86) orelse
+                (Op =:= 89) orelse
+                (Op =:= 90)) of
+                true -> al_wrap((Op - 2));
+                false -> -1
+            end
+        end
+    end.
+
+%% Collect the set of copy-source locals that have at least one copy alias in `copies`.
+xa_obj_wasm_pp_aliased_srcs(Ks, Copies, M) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> M;
+        false -> xa_obj_wasm_pp_aliased_srcs(al_cdr(Ks), Copies, al_put(M, maps:get(al_car(Ks), Copies, nil), true))
+    end.
+
+%% Parse one pure push instruction (`i32.const`, `i64.const`, `global.get`, or `local.get != pend`) for set-push-get fusion.
+%% Returns `(rest-after-push . emitted-rev-bytes)` or nil.
+xa_obj_wasm_pp_simple_push(Xs, Pend, Lp) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse al_pairp(al_car(Xs))) of
+        true -> nil;
+        false ->
+            Op = al_car(Xs),
+            case ((Op =:= 65) orelse (Op =:= 66) orelse (Op =:= 35)) of
+                true -> R = xa_obj_wasm_pp_copy_imm(Op, al_cdr(Xs), [Op]),
+                al_cons(al_car(R), al_cdr(R));
+                false -> case (Op =:= 32) of
+                    true -> R_1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+                    Src = maps:get(al_car(R_1), al_nth(1, Lp), nil),
+                    U = case (Src =:= nil orelse Src =:= []) of
+                        true -> al_car(R_1);
+                        false -> Src
+                    end,
+                    case ((al_car(R_1) =:= Pend) orelse
+                        (U =:= Pend) orelse
+                        (not al_null(xa_obj_wasm_pp_copy_dst(al_cdr(R_1))))) of
+                        true -> nil;
+                        false -> al_cons(al_cdr(R_1), xa_obj_wasm_pp_lop(32, U, nil))
+                    end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Match `pend` (unaliased 1-use `local.set pend`) followed by `simple-push; local.get pend; comm/flip-binop`.
+%% Rejects any `pend` with copy aliases (`nth 2 lp`) so eliding `local.set pend` can never break alias reads.
+xa_obj_wasm_pp_match_spg(Xs, Pend, Lp) ->
+    case ((Pend < 0) orelse
+        (not (maps:get(Pend, al_nth(0, Lp), nil) =:= 1)) orelse
+        (not al_null(maps:get(Pend, al_nth(2, Lp), nil)))) of
+        true -> nil;
+        false ->
+            P = xa_obj_wasm_pp_simple_push(Xs, Pend, Lp),
+            case (P =:= nil orelse P =:= []) of
+                true -> nil;
+                false ->
+                    R1 = al_car(P),
+                    case ((is_list(R1) andalso R1 =/= []) andalso (not al_pairp(al_car(R1))) andalso (al_car(R1) =:= 32)) of
+                        true ->
+                            G = xa_obj_wasm_pp_uleb(al_cdr(R1), 0, 1),
+                            R2 = al_cdr(G),
+                            case ((al_car(G) =:= Pend) andalso
+                                (is_list(R2) andalso R2 =/= []) andalso
+                                (not al_pairp(al_car(R2)))) of
+                                true ->
+                                    Sw = xa_obj_wasm_pp_swap_binop(al_car(R2)),
+                                    case (Sw >= 0) of
+                                        true -> [al_cdr(R2), Sw, al_cdr(P)];
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
 xa_obj_wasm_pp_rw(Xs, Lp, D, W, Pend, Lc, Cs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(xa_obj_wasm_pp_flush(Pend, Acc), Cs);
@@ -996,74 +1104,90 @@ xa_obj_wasm_pp_rw(Xs, Lp, D, W, Pend, Lc, Cs, Acc) ->
                 Cs,
                 xa_obj_wasm_br_if(al_wrap((D + al_wrap((W - 1)))), xa_obj_wasm_pp_flush(Pend, Acc))
             );
-            false -> Op = al_car(Xs),
-            case (Op =:= 32) of
-                true -> R = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
-                Dst = xa_obj_wasm_pp_copy_dst(al_cdr(R)),
-                Src = maps:get(al_car(R), al_cdr(Lp), nil),
-                case ((not (Dst =:= nil orelse Dst =:= [])) andalso
-                    (maps:get(al_car(Dst), al_cdr(Lp), nil) =:= al_car(R))) of
-                    true -> xa_obj_wasm_pp_rw(al_cdr(Dst), Lp, D, W, Pend, Lc, Cs, Acc);
-                    false ->
-                        xa_obj_wasm_pp_rw_get(
-                            al_cdr(R),
-                            case (Src =:= nil orelse Src =:= []) of
-                                true -> al_car(R);
-                                false -> Src
-                            end,
-                            Lp,
-                            D,
-                            W,
-                            Pend,
-                            Lc,
-                            Cs,
-                            Acc
-                        )
-                end;
-                false -> case (Op =:= 33) of
-                    true -> R_1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+            false -> Spg = xa_obj_wasm_pp_match_spg(Xs, Pend, Lp),
+            case (not (Spg =:= nil orelse Spg =:= [])) of
+                true ->
+                    Sw = al_nth(1, Spg),
                     xa_obj_wasm_pp_rw(
-                        al_cdr(R_1),
+                        al_nth(0, Spg),
                         Lp,
                         D,
                         W,
-                        al_car(R_1),
-                        case al_truthy(Lc) of true -> (Pend < 0); false -> nil end,
+                        -1,
+                        (xa_obj_wasm_pp_inv_cmp(Sw) >= 0),
                         Cs,
-                        xa_obj_wasm_pp_flush(Pend, Acc)
+                        al_cons(Sw, xa_obj_wasm_pp_revcat(lists:reverse(al_nth(2, Spg)), Acc))
                     );
-                    false -> case (Op =:= 34) of
-                        true -> R_2 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
-                        xa_obj_wasm_pp_rw(
-                            al_cdr(R_2),
-                            Lp,
-                            D,
-                            W,
-                            -1,
-                            nil,
-                            Cs,
-                            xa_obj_wasm_pp_lop(34, al_car(R_2), xa_obj_wasm_pp_flush(Pend, Acc))
-                        );
-                        false -> case ((Op =:= 69) andalso al_truthy(Lc) andalso (Pend < 0)) of
-                            true -> xa_obj_wasm_pp_rw(
-                                al_cdr(Xs),
+                false ->
+                    Op = al_car(Xs),
+                    case (Op =:= 32) of
+                        true -> R = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+                        Dst = xa_obj_wasm_pp_copy_dst(al_cdr(R)),
+                        Src = maps:get(al_car(R), al_nth(1, Lp), nil),
+                        case ((not (Dst =:= nil orelse Dst =:= [])) andalso
+                            (maps:get(al_car(Dst), al_nth(1, Lp), nil) =:= al_car(R))) of
+                            true -> xa_obj_wasm_pp_rw(al_cdr(Dst), Lp, D, W, Pend, Lc, Cs, Acc);
+                            false ->
+                                xa_obj_wasm_pp_rw_get(
+                                    al_cdr(R),
+                                    case (Src =:= nil orelse Src =:= []) of
+                                        true -> al_car(R);
+                                        false -> Src
+                                    end,
+                                    Lp,
+                                    D,
+                                    W,
+                                    Pend,
+                                    Lc,
+                                    Cs,
+                                    Acc
+                                )
+                        end;
+                        false -> case (Op =:= 33) of
+                            true -> R_1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+                            xa_obj_wasm_pp_rw(
+                                al_cdr(R_1),
                                 Lp,
                                 D,
                                 W,
-                                -1,
-                                nil,
+                                al_car(R_1),
+                                case al_truthy(Lc) of true -> (Pend < 0); false -> nil end,
                                 Cs,
-                                al_cons(xa_obj_wasm_pp_inv_cmp(al_car(Acc)), al_cdr(Acc))
+                                xa_obj_wasm_pp_flush(Pend, Acc)
                             );
-                            false -> xa_obj_wasm_pp_rw_op(Op, al_cdr(Xs), Lp, D, W, Cs, xa_obj_wasm_pp_flush(Pend, Acc))
+                            false -> case (Op =:= 34) of
+                                true -> R_2 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
+                                xa_obj_wasm_pp_rw(
+                                    al_cdr(R_2),
+                                    Lp,
+                                    D,
+                                    W,
+                                    -1,
+                                    nil,
+                                    Cs,
+                                    xa_obj_wasm_pp_lop(34, al_car(R_2), xa_obj_wasm_pp_flush(Pend, Acc))
+                                );
+                                false -> case ((Op =:= 69) andalso al_truthy(Lc) andalso (Pend < 0)) of
+                                    true -> xa_obj_wasm_pp_rw(
+                                        al_cdr(Xs),
+                                        Lp,
+                                        D,
+                                        W,
+                                        -1,
+                                        nil,
+                                        Cs,
+                                        al_cons(xa_obj_wasm_pp_inv_cmp(al_car(Acc)), al_cdr(Acc))
+                                    );
+                                    false -> xa_obj_wasm_pp_rw_op(Op, al_cdr(Xs), Lp, D, W, Cs, xa_obj_wasm_pp_flush(Pend, Acc))
+                                end
+                            end
                         end
                     end
-                end
             end
         end
     end.
 
-%% Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+%% Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 xa_obj_wasm_pp_rw_get(Xs, V, Lp, D, W, Pend, Lc, Cs, Acc) ->
     case (not (V =:= Pend)) of
         true -> xa_obj_wasm_pp_rw(
@@ -1076,7 +1200,7 @@ xa_obj_wasm_pp_rw_get(Xs, V, Lp, D, W, Pend, Lc, Cs, Acc) ->
             Cs,
             xa_obj_wasm_pp_lop(32, V, xa_obj_wasm_pp_flush(Pend, Acc))
         );
-        false -> case (maps:get(V, al_car(Lp), nil) =:= 1) of
+        false -> case ((maps:get(V, al_nth(0, Lp), nil) =:= 1) andalso al_null(maps:get(V, al_nth(2, Lp), nil))) of
             true -> xa_obj_wasm_pp_rw(Xs, Lp, D, W, -1, Lc, Cs, Acc);
             false -> xa_obj_wasm_pp_rw(Xs, Lp, D, W, -1, nil, Cs, xa_obj_wasm_pp_lop(34, V, Acc))
         end
@@ -1183,7 +1307,8 @@ xa_obj_wasm_pp_body_rw(Body, Np, Locals, Rv, TrapFn) ->
             )
         end
     end,
-    R = xa_obj_wasm_pp_rw(Body, al_cons(al_nth(0, Sc), Copies), 0, W, -1, nil, nil, Pre),
+    Aliased = xa_obj_wasm_pp_aliased_srcs(maps:keys(Copies), Copies, #{}),
+    R = xa_obj_wasm_pp_rw(Body, [al_nth(0, Sc), Copies, Aliased], 0, W, -1, nil, nil, Pre),
     case (W =:= 0) of
         true -> R;
         false -> Tail = case (W =:= 2) of
@@ -1349,12 +1474,144 @@ xa_obj_wasm_pp_keep(Fs, I, Seen, Remap, Acc) ->
         end
     end.
 
+%% Accumulate call-site counts of targets `ts` into `m`.
+xa_obj_wasm_pp_add_calls(Ts, M) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> M;
+        false -> xa_obj_wasm_pp_add_calls(al_cdr(Ts), xa_obj_wasm_pp_inc(M, al_car(Ts)))
+    end.
+
+%% Count total call occurrences to every function across all reachable bodies in `fs`.
+xa_obj_wasm_pp_call_counts(Fs, I, Seen, M) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> M;
+        false -> case al_null(maps:get(I, Seen, nil)) of
+            true -> xa_obj_wasm_pp_call_counts(al_cdr(Fs), al_wrap((I + 1)), Seen, M);
+            false -> xa_obj_wasm_pp_call_counts(
+                al_cdr(Fs),
+                al_wrap((I + 1)),
+                Seen,
+                xa_obj_wasm_pp_add_calls(al_nth(3, al_car(Fs)), M)
+            )
+        end
+    end.
+
+%% Collect `(neg-call-count . (old-idx . fn-rec))` pairs for reachable functions so hot callees get 1-byte indices.
+xa_obj_wasm_pp_hot_ents(Fs, I, Seen, Cnts, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null(maps:get(I, Seen, nil)) of
+            true -> xa_obj_wasm_pp_hot_ents(al_cdr(Fs), al_wrap((I + 1)), Seen, Cnts, Acc);
+            false -> C = begin
+                V = maps:get(I, Cnts, nil),
+                case (V =:= nil orelse V =:= []) of
+                    true -> 0;
+                    false -> V
+                end
+            end,
+            xa_obj_wasm_pp_hot_ents(
+                al_cdr(Fs),
+                al_wrap((I + 1)),
+                Seen,
+                Cnts,
+                al_cons([al_wrap((0 - C)) | al_cons(I, al_car(Fs))], Acc)
+            )
+        end
+    end.
+
+%% Assign consecutive new indices from `next` to sorted `(neg-cnt . (old-idx . fn-rec))` entries.
+xa_obj_wasm_pp_hot_renum(Es, Next, M) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> M;
+        false ->
+            xa_obj_wasm_pp_hot_renum(
+                al_cdr(Es),
+                al_wrap((Next + 1)),
+                al_put(M, al_car(al_cdr(al_car(Es))), Next)
+            )
+    end.
+
+%% Materialize sorted surviving functions in their final index order, renumbering calls and locals.
+xa_obj_wasm_pp_hot_keep(Es, Remap, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_cdr(al_cdr(al_car(Es))),
+            xa_obj_wasm_pp_hot_keep(
+                al_cdr(Es),
+                Remap,
+                al_cons([al_nth(0, F), al_nth(1, F), xa_obj_wasm_pp_fix(al_nth(2, F), Remap, al_nth(4, F), nil)], Acc)
+            )
+    end.
+
+%% Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
+xa_obj_wasm_pp_hot_lt(A, B) ->
+    ((al_car(A) < al_car(B)) orelse
+        ((al_car(A) =:= al_car(B)) andalso (al_car(al_cdr(A)) < al_car(al_cdr(B))))).
+
+%% Merge two sorted hot-entry lists preserving `(neg-cnt, old-idx)` order.
+xa_obj_wasm_pp_hot_merge(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_obj_wasm_pp_revcat(B, Acc);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> xa_obj_wasm_pp_revcat(A, Acc);
+            false -> case al_truthy(xa_obj_wasm_pp_hot_lt(al_car(A), al_car(B))) of
+                true -> xa_obj_wasm_pp_hot_merge(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> xa_obj_wasm_pp_hot_merge(A, al_cdr(B), al_cons(al_car(B), Acc))
+            end
+        end
+    end.
+
+%% Wrap each entry as a 1-element sorted run for tail-recursive bottom-up merge sort.
+xa_obj_wasm_pp_hot_runs(Es, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> Acc;
+        false -> xa_obj_wasm_pp_hot_runs(al_cdr(Es), al_cons([al_car(Es)], Acc))
+    end.
+
+%% Merge adjacent sorted run pairs in one tail-recursive pass.
+xa_obj_wasm_pp_hot_pass(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> Acc;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_cons(al_car(Runs), Acc);
+            false -> xa_obj_wasm_pp_hot_pass(
+                al_cdr(al_cdr(Runs)),
+                al_cons(lists:reverse(xa_obj_wasm_pp_hot_merge(al_car(Runs), al_car(al_cdr(Runs)), nil)), Acc)
+            )
+        end
+    end.
+
+%% Repeatedly merge sorted runs until one sorted list remains (100% tail-recursive, Stage-0 safe).
+xa_obj_wasm_pp_hot_fold(Runs) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_car(Runs);
+            false -> xa_obj_wasm_pp_hot_fold(xa_obj_wasm_pp_hot_pass(Runs, nil))
+        end
+    end.
+
+%% Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
+xa_obj_wasm_pp_sort_hot(Es) ->
+    xa_obj_wasm_pp_hot_fold(xa_obj_wasm_pp_hot_runs(Es, nil)).
+
 %% Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
-%% (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices).
+%% (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices). When more
+%% than 128 functions survive, sort by `(neg-call-count, old-index)` so hot callees take 1-byte LEB indices.
 xa_obj_wasm_pp_shake(Fs, Nimp, Roots) ->
     Seen = xa_obj_wasm_pp_reach(Roots, xa_obj_wasm_pp_callmap(Fs, Nimp, #{}), #{}),
-    Remap = xa_obj_wasm_pp_renum(Fs, Nimp, Nimp, Seen, xa_obj_wasm_pp_imp_map(0, Nimp, #{})),
-    al_cons(xa_obj_wasm_pp_keep(Fs, Nimp, Seen, Remap, nil), Remap).
+    ImpM = xa_obj_wasm_pp_imp_map(0, Nimp, #{}),
+    case (al_wrap((Nimp + al_len(Seen))) =< 128) of
+        true ->
+            Remap = xa_obj_wasm_pp_renum(Fs, Nimp, Nimp, Seen, ImpM),
+            al_cons(xa_obj_wasm_pp_keep(Fs, Nimp, Seen, Remap, nil), Remap);
+        false ->
+            Cnts = xa_obj_wasm_pp_call_counts(Fs, Nimp, Seen, #{}),
+            Sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(Fs, Nimp, Seen, Cnts, nil)),
+            Remap_1 = xa_obj_wasm_pp_hot_renum(Sorted, Nimp, ImpM),
+            al_cons(xa_obj_wasm_pp_hot_keep(Sorted, Remap_1, nil), Remap_1)
+    end.
 
 %% Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
 xa_obj_wasm_pp_run(Body, Rv) ->
@@ -1427,6 +1684,51 @@ xa_obj_wasm_pp_selftest() ->
                 "relocal-body",
                 xa_obj_wasm_pp_fix(al_nth(0, Rl), #{}, al_nth(3, Rl), nil),
                 [32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26]
+            ],
+            ["spg-add", xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 32, 1, 124, 26], nil), [32, 0, 66, 5, 124, 26]],
+            [
+                "spg-lt-flip",
+                xa_obj_wasm_pp_run([32, 0, 33, 1, 32, 2, 32, 1, 83, 69, 26], nil),
+                [32, 0, 32, 2, 87, 26]
+            ],
+            [
+                "spg-i32-add",
+                xa_obj_wasm_pp_run([32, 0, 33, 1, 65, 5, 32, 1, 106, 26], nil),
+                [32, 0, 65, 5, 106, 26]
+            ],
+            [
+                "spg-i32-lt-flip",
+                xa_obj_wasm_pp_run([32, 0, 33, 1, 32, 2, 32, 1, 72, 69, 26], nil),
+                [32, 0, 32, 2, 76, 26]
+            ],
+            [
+                "spg-neg-two-reads",
+                xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26], nil),
+                [32, 0, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26]
+            ],
+            [
+                "spg-neg-push-pend",
+                xa_obj_wasm_pp_run([32, 0, 33, 1, 32, 1, 32, 1, 124, 26], nil),
+                [32, 0, 34, 1, 32, 1, 124, 26]
+            ],
+            [
+                "spg-neg-sub",
+                xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 32, 1, 125, 26], nil),
+                [32, 0, 33, 1, 66, 5, 32, 1, 125, 26]
+            ],
+            [
+                "spg-neg-tee",
+                xa_obj_wasm_pp_run([32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26], nil),
+                [32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26]
+            ],
+            [
+                "shake-ref-func",
+                al_nth(2, al_car(al_car(xa_obj_wasm_pp_shake(
+                    [xa_obj_wasm_pp_rec([210, 3, 26]), xa_obj_wasm_pp_rec([16, 1]), xa_obj_wasm_pp_rec([16, 0])],
+                    1,
+                    [1]
+                )))),
+                [210, 2, 26]
             ]
         ],
         nil
@@ -1443,6 +1745,8 @@ xa_obj_wasm_pp_copy_selftest() ->
     Branch = [32, 0, 33, 1, 65, 1, 4, 64, 66, 5, 33, 0, 11, 32, 1, 26],
     Reload = [32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 33, 1, 32, 1, 26],
     Twice = [32, 0, 33, 1, 1, 32, 1, 32, 1, 124, 26],
+    SpgAlias = [32, 0, 66, 1, 124, 33, 1, 32, 1, 33, 2, 66, 5, 32, 2, 124, 26],
+    SpgAlias2 = [32, 0, 66, 1, 124, 33, 1, 32, 1, 33, 2, 66, 5, 32, 2, 124, 32, 1, 124, 26],
     xa_obj_wasm_pp_check(
         [
             ["copy-single", xa_obj_wasm_pp_copy_test([32, 0, 33, 1, 1, 32, 1, 26]), [1, 32, 0, 26]],
@@ -1454,6 +1758,16 @@ xa_obj_wasm_pp_copy_selftest() ->
                 "copy-chain",
                 xa_obj_wasm_pp_copy_test([32, 0, 33, 1, 1, 32, 1, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]),
                 [1, 32, 0, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]
+            ],
+            [
+                "spg-neg-aliased",
+                xa_obj_wasm_pp_copy_test(SpgAlias),
+                [32, 0, 66, 1, 124, 33, 1, 66, 5, 32, 1, 124, 26]
+            ],
+            [
+                "spg-neg-aliased-extra",
+                xa_obj_wasm_pp_copy_test(SpgAlias2),
+                [32, 0, 66, 1, 124, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26]
             ]
         ],
         nil
@@ -1465,7 +1779,7 @@ xa_obj_wasm_pp_selftest_cli() ->
     Bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest()),
     case (Bad =:= nil orelse Bad =:= []) of
         true ->
-            print("[PASS] wasm body post-pass self-test (18 cases)"),
+            print("[PASS] wasm body post-pass self-test (29 cases)"),
             0;
         false -> error(("wasm body post-pass self-test failed: " ++ format_sexp(Bad)))
     end.

@@ -694,7 +694,65 @@
       ;; cap_mint guards only the variable `rights` value; the literal kind/flags/slot-epoch stores need none.
       ((not (fx= (xa-os-s-count-traps (xa-air-fn-blocks mint) 0 (xa-air-v-nblks (xa-air-fn-blocks mint)) 0) 1))
        (error "Alien-S S1: cap_mint should keep exactly one value guard"))
+      ;; sar-scaled bounds checks eliminate all residual bounds traps in obj_get_epoch, cap_check, cap_revoke_slot.
+      ((not (xa-os-s-check-sar-bce m fns))
+       (error "Alien-S S1: sar-scaled BCE regression check failed"))
       (t t))))
+
+;; Verifies positive sar-scaled BCE elimination, stale sar-fact invalidation, and negative soundness guards.
+(def xa-os-s-check-sar-bce (m fns)
+  (let* ((oge (xa-os-s-find-fn fns "obj_get_epoch"))
+         (chk (xa-os-s-find-fn fns "cap_check"))
+         (rev (xa-os-s-find-fn fns "cap_revoke_slot"))
+         (opt-fns (xa-air-mod-funcs (cdr (xa-air-opt-l-mod m))))
+         (rev-opt (xa-os-s-find-fn opt-fns "cap_revoke_slot"))
+         (neg-src '((def sar_missing_nonneg ((s (slice u8)) (i i64)) -> i64
+                      (if (>= i (sar (len s) 4)) (return -1))
+                      (return (load-u64 s (* i 16))))
+                    (def sar_wrong_stride ((s (slice u8)) (i i64)) -> i64
+                      (if (or (< i 0) (>= i (sar (len s) 4))) (return -1))
+                      (return (load-u64 s (* i 32))))
+                    (def sar_past_stride ((s (slice u8)) (i i64)) -> i64
+                      (if (or (< i 0) (>= i (sar (len s) 4))) (return -1))
+                      (return (load-u64 s (+ (* i 16) 12))))
+                    (def sar_mutated_idx ((s (slice u8)) (i i64)) -> i64
+                      (if (or (< i 0) (>= i (sar (len s) 4))) (return -1))
+                      (set! i (+ i 1))
+                      (return (load-u64 s (* i 16))))
+                    (def sar_big_shift ((s (slice u8)) (i i64)) -> i64
+                      (if (or (< i 0) (>= i (sar (len s) 63))) (return -1))
+                      (return (load-u64 s (* i 16))))
+                    (def sar_extreme_min ((s (slice u8)) (i i64)) -> i64
+                      (let ((j i64 -9223372036854775808))
+                        (if (>= j (sar (len s) 4)) (return -1))
+                        (return (load-u64 s (* j 16)))))
+                    (def sar_extreme_max ((s (slice u8)) (i i64)) -> i64
+                      (let ((j i64 9223372036854775807))
+                        (if (< j 0) (return -1))
+                        (return (load-u64 s (* j 16)))))))
+         (nfns (xa-air-mod-funcs (xa-os-s-lower-and-verify (xa-air-rt-s-expand-mod neg-src) "x86-64")))
+         ;; Verify xa-air-rt-s-elim removes derived xa-s-sar-*-<len> facts whenever xa-s-len-<n> is eliminated.
+         (fs0 (xa-air-rt-s-fact-add
+                (xa-air-rt-s-fact-add nil "i" "xa-s-sar-4-xa-s-len-s" -1)
+                "xa-s-zero" "i" 0))
+         (fs1 (xa-air-rt-s-elim fs0 "xa-s-len-s"))
+         (stale-gone (null (xa-air-rt-s-bound fs1 "i" "xa-s-sar-4-xa-s-len-s"))))
+    (and stale-gone
+         (fx= (xa-os-s-count-traps (xa-air-fn-blocks oge) 0 (xa-air-v-nblks (xa-air-fn-blocks oge)) 0) 0)
+         (fx= (xa-os-s-count-traps (xa-air-fn-blocks chk) 0 (xa-air-v-nblks (xa-air-fn-blocks chk)) 0) 0)
+         (fx= (xa-os-s-count-traps (xa-air-fn-blocks rev) 0 (xa-air-v-nblks (xa-air-fn-blocks rev)) 0) 1)
+         (fx= (xa-os-s-count-traps (xa-air-fn-blocks rev-opt) 0 (xa-air-v-nblks (xa-air-fn-blocks rev-opt)) 0) 0)
+         (xa-os-s-all-have-traps nfns '("sar_missing_nonneg" "sar_wrong_stride" "sar_past_stride"
+                                        "sar_mutated_idx" "sar_big_shift" "sar_extreme_min" "sar_extreme_max")))))
+
+;; True when every function name in `names` retains at least one bounds-check trap block.
+(def xa-os-s-all-have-traps (fns names)
+  (if (null names)
+    t
+    (let ((f (xa-os-s-find-fn fns (car names))))
+      (and (not (null f))
+           (fx> (xa-os-s-count-traps (xa-air-fn-blocks f) 0 (xa-air-v-nblks (xa-air-fn-blocks f)) 0) 0)
+           (xa-os-s-all-have-traps fns (cdr names))))))
 
 ;; Leaves for the loop-versioning, eager-condition, nonzero-ctz and read-modify-write probes (see
 ;; xa-os-s-emit-p1c-probe); p1c_probe returns 42 when every result matches.
