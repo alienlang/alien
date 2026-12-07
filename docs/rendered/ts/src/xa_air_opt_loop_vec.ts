@@ -1387,12 +1387,12 @@ export function xaAirOptLvMapExpr(val: unknown, ety: unknown, kind: unknown, sc:
       (!(l1 === null)) &&
       (al_eq(head(l0), sym("vec")) || al_eq(head(l1), sym("vec"))))) {
       return [sym("bin"), vop, l0, l1];
-    } else if (((al_equal(ety, "f64") || al_equal(ety, "f32")) &&
+    } else if ((al_equal(ety, "f64") &&
       al_equal(op, "l.fadd") &&
       (!(l1 === null)) &&
       al_eq(head(l1), sym("vec")))) {
       return xaAirOptLvMatchAxpy(nth(0n, args), nth(1n, l1), ety, kind, sc, null, lp, iv, fx);
-    } else if (((al_equal(ety, "f64") || al_equal(ety, "f32")) &&
+    } else if ((al_equal(ety, "f64") &&
       al_equal(op, "l.fadd") &&
       (!(l0 === null)) &&
       al_eq(head(l0), sym("vec")))) {
@@ -1425,11 +1425,12 @@ export function xaAirOptLvMatchI32Mul(a0: unknown, a1: unknown, lp: unknown, iv:
 }
 
 /**
- * Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])`, preserving scalar operand order for
- * IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
+ * Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])` for `f64` only (scalar `f32` saxpy
+ * widens to `f64` before adding and rounds once, whereas `mulps+addps` rounds the intermediate product), preserving
+ * scalar operand order for IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
  */
 export function xaAirOptLvMatchAxpy(mulOp: unknown, bVec: unknown, ety: unknown, kind: unknown, sc: bigint, addSwap: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
-  if ((!(al_equal(xaAirOptLoopDefOp(mulOp, fx), "l.fmul")))) {
+  if (((!(al_equal(ety, "f64"))) || (!(al_equal(xaAirOptLoopDefOp(mulOp, fx), "l.fmul"))))) {
     return null;
   } else {
     const ma = xaAirOptLoopDefArgs(mulOp, fx);
@@ -2812,8 +2813,9 @@ export function xaAirOptLvIntMmExit(veNm: unknown, lp: unknown, dps: unknown, sp
 }
 
 /**
- * Recognizes an `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block `br l.fcmp`):
- * returns `#(ety vop src aidx cidx acc-first-p)` or nil.
+ * Recognizes an element-first `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block
+ * `br l.fcmp`): returns `#(ety vop src aidx cidx)` or nil. Accumulator-first forms are refused because a NaN element
+ * can overwrite `acc` and later be washed out by a subsequent element, making reduction order observable.
  */
 export function xaAirOptLvMatchFltMm(lp: unknown, iv: unknown, fx: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
@@ -2840,7 +2842,7 @@ export function xaAirOptLvMatchFltMm2b(lp: unknown, iv: unknown, fx: unknown): u
   return xaAirOptLvFindFmm2Param(hps, 0n, lp, iv, fx);
 }
 
-/** Scans header params for a 2-block `f64` `l.fmin`/`l.fmax` accumulator. */
+/** Scans header params for a 2-block element-first `f64` `l.fmin`/`l.fmax` accumulator (`l.fmin x acc`). */
 export function xaAirOptLvFindFmm2Param(hps: unknown, k: bigint, lp: unknown, iv: unknown, fx: unknown): unknown {
   if ((hps === null)) {
     return null;
@@ -2864,14 +2866,13 @@ export function xaAirOptLvFindFmm2Param(hps: unknown, k: bigint, lp: unknown, iv
       } else {
         const a0 = nth(0n, args);
         const a1 = nth(1n, args);
-        const accFirst = al_equal(a0, [sym("var"), pn]);
-        const xop = (al_truthy(accFirst) ? a1 : (al_equal(a1, [sym("var"), pn]) ? a0 : null));
+        const xop = (al_equal(a1, [sym("var"), pn]) ? a0 : null);
         const s64 = ((xop === null) ? null : xaAirOptLvLoadxOp(xop, "f64", 8n, 11n, "f64-vec", lp, iv, fx));
         const s32 = (((xop === null) || (!(s64 === null))) ? null : xaAirOptLvF32Load(xop, lp, iv, fx));
         if ((!(s64 === null))) {
-          return ["f64", vop, s64, k, -1n, accFirst];
+          return ["f64", vop, s64, k, -1n];
         } else if ((!(s32 === null))) {
-          return ["f32", vop, s32, k, -1n, accFirst];
+          return ["f32", vop, s32, k, -1n];
         } else {
           return null;
         }
@@ -2880,7 +2881,7 @@ export function xaAirOptLvFindFmm2Param(hps: unknown, k: bigint, lp: unknown, iv
   }
 }
 
-/** Matches a 3-block `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache companion param `cidx`). */
+/** Matches a 3-block element-first `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache param `cidx`). */
 export function xaAirOptLvMatchFltMm3b(tblk: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const lbid = al_vec_ref(lp, 3n);
@@ -2928,12 +2929,20 @@ export function xaAirOptLvMatchFltMm3b(tblk: unknown, lp: unknown, iv: unknown, 
           ? null
           : xaAirOptLvMmDir(cc, nth(1n, fa), nth(2n, fa), xop, [sym("var"), anm], fIsA)
       );
-      const s64 = ((dir === null) ? null : xaAirOptLvLoadxOp(xop, "f64", 8n, 11n, "f64-vec", lp, iv, fx));
-      const s32 = (((dir === null) || (!(s64 === null))) ? null : xaAirOptLvF32Load(xop, lp, iv, fx));
+      const s64 = (
+        ((dir === null) || al_truthy(tail(dir)))
+          ? null
+          : xaAirOptLvLoadxOp(xop, "f64", 8n, 11n, "f64-vec", lp, iv, fx)
+      );
+      const s32 = (
+        ((dir === null) || al_truthy(tail(dir)) || (!(s64 === null)))
+          ? null
+          : xaAirOptLvF32Load(xop, lp, iv, fx)
+      );
       if ((!(s64 === null))) {
-        return ["f64", head(dir), s64, aidx, cidx, tail(dir)];
+        return ["f64", head(dir), s64, aidx, cidx];
       } else if ((!(s32 === null))) {
-        return ["f32", head(dir), s32, aidx, cidx, tail(dir)];
+        return ["f32", head(dir), s32, aidx, cidx];
       } else {
         return null;
       }
@@ -3009,14 +3018,13 @@ export function xaAirOptLvEmitFltMm(fn: unknown, fx: unknown, lp: unknown, iv: u
   }
 }
 
-/** Builds the `f32`/`f64` `min`/`max` reduction loop body preserving exact scalar operand order: returns `(blk . taken)`. */
+/** Builds the element-first `f32`/`f64` `min`/`max` reduction loop body (`v.min`/`v.max ld acc`): returns `(blk . taken)`. */
 export function xaAirOptLvFltMmBody(vbNm: unknown, vhNm: unknown, hvars: unknown, evars: unknown, xv: unknown, msrc: unknown, iv: unknown, spec: unknown, vty: unknown, lanes: bigint, fx: unknown, taken: unknown): unknown {
   const sc = ((lanes === 4n) ? 4n : 8n);
   const ms0 = xaAirOptLoopMs(taken);
   const off = xaAirOptLvByteOff(xv, iv, sc, 11n, ms0, fx);
   const ld = xaAirOptLoopEmit(tail(off), "lv_ld", vty, "v.load", [[sym("imm-type"), vty], msrc, head(off)], fx);
-  const args = (al_truthy(al_vec_ref(spec, 5n)) ? [nth(0n, evars), head(ld)] : [head(ld), nth(0n, evars)]);
-  const va2 = xaAirOptLoopEmit(tail(ld), "lv_va", vty, al_vec_ref(spec, 1n), args, fx);
+  const va2 = xaAirOptLoopEmit(tail(ld), "lv_va", vty, al_vec_ref(spec, 1n), [head(ld), nth(0n, evars)], fx);
   const in_ = xaAirOptLvStepIv(xv, iv, lanes, tail(va2), fx);
   const args1 = xaAirOptLvSetNth(hvars, al_vec_ref(iv, 0n), head(in_), 0n, null);
   const blk = xaAirMkBlk(
@@ -3030,8 +3038,8 @@ export function xaAirOptLvFltMmBody(vbNm: unknown, vhNm: unknown, hvars: unknown
   return cons(blk, al_vec_ref(tail(in_), 1n));
 }
 
-/** Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines with `acc` using `sop` (`l.fmin`/`l.fmax`). */
-export function xaAirOptLvFltMmLane(vop: unknown, k: bigint, f32P: unknown, sop: unknown, accFirst: unknown, acc: unknown, ms: unknown, fx: unknown): unknown {
+/** Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines element-first with `acc` via `l.fmin`/`l.fmax`. */
+export function xaAirOptLvFltMmLane(vop: unknown, k: bigint, f32P: unknown, sop: unknown, acc: unknown, ms: unknown, fx: unknown): unknown {
   const e0 = xaAirOptLoopEmit(
     ms,
     "lv_el",
@@ -3045,17 +3053,15 @@ export function xaAirOptLvFltMmLane(vop: unknown, k: bigint, f32P: unknown, sop:
       ? xaAirOptLoopEmit(tail(e0), "lv_ew", "f64", "l.cvt.f64.f32", [head(e0)], fx)
       : e0
   );
-  const args = (al_truthy(accFirst) ? [acc, head(ef)] : [head(ef), acc]);
-  return xaAirOptLoopEmit(tail(ef), "lv_rd", "f64", sop, args, fx);
+  return xaAirOptLoopEmit(tail(ef), "lv_rd", "f64", sop, [head(ef), acc], fx);
 }
 
-/** Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero/NaN fallback exit block. */
+/** Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero fallback exit block. */
 export function xaAirOptLvFltMmExit(veNm: unknown, lp: unknown, dps: unknown, spec: unknown, vty: unknown, fx: unknown, taken: unknown): unknown {
   const f32P = al_equal(al_vec_ref(spec, 0n), "f32");
   const sop = (al_equal(al_vec_ref(spec, 1n), "v.min") ? "l.fmin" : "l.fmax");
   const aidx = al_vec_ref(spec, 3n);
   const cidx = al_vec_ref(spec, 4n);
-  const af = al_vec_ref(spec, 5n);
   const hps = xaAirBlkParams(al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 0n)));
   const r = xaAirOptLoopNameVals(hps, fx, new Map(), taken);
   const eps0 = xaAirOptLoopRenParams(hps, head(r), null);
@@ -3063,13 +3069,13 @@ export function xaAirOptLvFltMmExit(veNm: unknown, lp: unknown, dps: unknown, sp
   const vaN = xaAirOptLicmFresh("lv_ea", "_", 0n, al_vec_ref(fx, 2n), tail(r));
   const ms0 = xaAirOptLoopMs(mapPut(tail(r), vaN, true));
   const vop = [sym("var"), vaN];
-  const r0 = xaAirOptLvFltMmLane(vop, 0n, f32P, sop, af, nth(aidx, hvs), ms0, fx);
-  const r1 = xaAirOptLvFltMmLane(vop, 1n, f32P, sop, af, head(r0), tail(r0), fx);
+  const r0 = xaAirOptLvFltMmLane(vop, 0n, f32P, sop, nth(aidx, hvs), ms0, fx);
+  const r1 = xaAirOptLvFltMmLane(vop, 1n, f32P, sop, head(r0), tail(r0), fx);
   const rf = (
     al_truthy(f32P)
       ? (() => {
-        const r2 = xaAirOptLvFltMmLane(vop, 2n, true, sop, af, head(r1), tail(r1), fx);
-        return xaAirOptLvFltMmLane(vop, 3n, true, sop, af, head(r2), tail(r2), fx);
+        const r2 = xaAirOptLvFltMmLane(vop, 2n, true, sop, head(r1), tail(r1), fx);
+        return xaAirOptLvFltMmLane(vop, 3n, true, sop, head(r2), tail(r2), fx);
       })()
       : r1
   );
@@ -3081,28 +3087,10 @@ export function xaAirOptLvFltMmExit(veNm: unknown, lp: unknown, dps: unknown, sp
     [[sym("imm-sym"), "oeq"], head(rf), [sym("imm-f"), "0.0"]],
     fx
   );
-  const bad = (
-    al_truthy(af)
-      ? (() => {
-        const cn = xaAirOptLoopEmit(
-          tail(cz),
-          "lv_cn",
-          "b1",
-          "l.fcmp",
-          [[sym("imm-sym"), "uno"], head(rf), head(rf)],
-          fx
-        );
-        const z0 = xaAirOptLoopEmit(tail(cn), "lv_z0", "i64", "l.zext", [[sym("imm-type"), "i64"], head(cz)], fx);
-        const z1 = xaAirOptLoopEmit(tail(z0), "lv_z1", "i64", "l.zext", [[sym("imm-type"), "i64"], head(cn)], fx);
-        const bo = xaAirOptLoopEmit(tail(z1), "lv_bo", "i64", "l.or", [head(z0), head(z1)], fx);
-        return xaAirOptLoopEmit(tail(bo), "lv_bd", "b1", "l.ne", [head(bo), [sym("imm-i"), 0n]], fx);
-      })()
-      : cz
-  );
   const cnil = (
     (cidx >= 0n)
-      ? xaAirOptLoopEmit(tail(bad), "lv_nl", "val", "h.const", [[sym("imm-nil")]], fx)
-      : cons(null, tail(bad))
+      ? xaAirOptLoopEmit(tail(cz), "lv_nl", "val", "h.const", [[sym("imm-nil")]], fx)
+      : cons(null, tail(cz))
   );
   const rem1 = xaAirOptLvSetNth(hvs, aidx, head(rf), 0n, null);
   const rem2 = ((cidx >= 0n) ? xaAirOptLvSetNth(rem1, cidx, head(cnil), 0n, null) : rem1);
@@ -3113,7 +3101,7 @@ export function xaAirOptLvFltMmExit(veNm: unknown, lp: unknown, dps: unknown, sp
     xaAirListToVec(reverse(al_vec_ref(tail(cnil), 0n))),
     xaAirMkTerm(
       "br",
-      [head(bad), [sym("blk-ref"), al_vec_ref(lp, 5n), dps], [sym("blk-ref"), al_vec_ref(lp, 5n), rem2]],
+      [head(cz), [sym("blk-ref"), al_vec_ref(lp, 5n), dps], [sym("blk-ref"), al_vec_ref(lp, 5n), rem2]],
       null,
       null
     ),

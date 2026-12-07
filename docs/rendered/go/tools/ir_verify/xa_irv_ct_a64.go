@@ -1059,7 +1059,7 @@ func xcaStepAdr(c XaiCfgMap, st any, ins any, idx int64) any {
 func xcaFloatOpP(op any) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("scvtf-dx"), alSym("fcvtzs-xd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-faddp-d"):
+	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("scvtf-dx"), alSym("fcvtzs-xd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-faddp-d"):
 		return true
 	default:
 		return nil
@@ -1071,7 +1071,7 @@ func xcaSimdSrcs(ins []any) []any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("v-add"), alSym("v-mul"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fcmeq"), alSym("v-fcmgt"):
+	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fcmeq"), alSym("v-fcmgt"):
 		return []any{xcaV(nth(3, ins)), xcaV(nth(4, ins))}
 	case alSym("v-mla"), alSym("v-fmla"), alSym("v-bsl"):
 		return []any{xcaV(nth(2, ins)), xcaV(nth(3, ins)), xcaV(nth(4, ins))}

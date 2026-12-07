@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 31 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 33 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4709,7 +4709,188 @@ func xavA64RunRealDumps(comp string, td string, rtA []any, rtB []any, verbose an
 	}
 }
 
-// Run the complete AArch64 MIR verifier self-test suite (positives + 257 negatives + real compiled dumps).
+// Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
+// through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
+// local
+func xavA64CtSimdCases() []any {
+	return []any{
+		[]any{
+			"a64-ct-v-smin-vn",
+			"xfn_ct_smin1",
+			"secret",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_smin1"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-smin"), alSym("s4"), 3, 1, 2},
+				[]any{alSym("fmov-xd"), 2, 3},
+				[]any{alSym("cbz"), 2, "L1"},
+				[]any{alSym("lbl"), "L1"},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			"a64-ct-v-smin-vm",
+			"xfn_ct_smin2",
+			"secret",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_smin2"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-smin"), alSym("s4"), 3, 2, 1},
+				[]any{alSym("fmov-xd"), 2, 3},
+				[]any{alSym("cbz"), 2, "L1"},
+				[]any{alSym("lbl"), "L1"},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			"a64-ct-v-smax-vn",
+			"xfn_ct_smax1",
+			"secret",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_smax1"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-smax"), alSym("s4"), 3, 1, 2},
+				[]any{alSym("fmov-xd"), 2, 3},
+				[]any{alSym("cbz"), 2, "L1"},
+				[]any{alSym("lbl"), "L1"},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			"a64-ct-v-smax-vm",
+			"xfn_ct_smax2",
+			"secret",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_smax2"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-smax"), alSym("s4"), 3, 2, 1},
+				[]any{alSym("fmov-xd"), 2, 3},
+				[]any{alSym("cbz"), 2, "L1"},
+				[]any{alSym("lbl"), "L1"},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			"a64-ct-v-sub-vn",
+			"xfn_ct_sub1",
+			"secret",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_sub1"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-sub"), alSym("s4"), 3, 1, 2},
+				[]any{alSym("fmov-xd"), 2, 3},
+				[]any{alSym("cbz"), 2, "L1"},
+				[]any{alSym("lbl"), "L1"},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			"a64-ct-v-sub-vm",
+			"xfn_ct_sub2",
+			"secret",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_sub2"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-sub"), alSym("s4"), 3, 2, 1},
+				[]any{alSym("fmov-xd"), 2, 3},
+				[]any{alSym("cbz"), 2, "L1"},
+				[]any{alSym("lbl"), "L1"},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			"a64-ct-v-and-vn",
+			"xfn_ct_and1",
+			"secret",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_and1"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-and"), alSym("b16"), 3, 1, 2},
+				[]any{alSym("fmov-xd"), 2, 3},
+				[]any{alSym("cbz"), 2, "L1"},
+				[]any{alSym("lbl"), "L1"},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			"a64-ct-v-and-vm",
+			"xfn_ct_and2",
+			"secret",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_and2"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-and"), alSym("b16"), 3, 2, 1},
+				[]any{alSym("fmov-xd"), 2, 3},
+				[]any{alSym("cbz"), 2, "L1"},
+				[]any{alSym("lbl"), "L1"},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			"a64-ct-v-fsub-fp-sink",
+			"xfn_ct_fsub1",
+			"floating-point MIR opcode v-fsub",
+			[]any{
+				[]any{alSym("lbl"), "xfn_ct_fsub1"},
+				[]any{alSym("fmov-dx"), 1, 0},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-fsub"), alSym("s4"), 3, 1, 2},
+				[]any{alSym("ret")},
+			},
+		},
+	}
+}
+
+// Run every AArch64 CT SIMD taint case via `xcb-check-mir`, asserting each rejects with its expected violation substring.
+// local
+func xavA64RunCtSimdLoop(cases []any, rtA []any, cnt int64) (bool, int64, *string) {
+	if (cases == nil) {
+		return true, cnt, nil
+	} else {
+		c := alHead(cases)
+		nm := nth(0, c)
+		lbl := nth(1, c)
+		want := nth(2, c)
+		insts := nth(3, c)
+		mir := []any{[]any{lbl, 0, 0, true, insts}}
+		ok, msg, viols := xcbCheckMir(nil, mir, lbl, []any{0}, map[any]any{}, nil, rtA, "a64")
+		joined := bytesConcat(
+			xavListFold(
+				func(acc []any, v any) []any {
+					return alCons(alStr(v), alCons(" ", acc))
+				},
+				nil,
+				viols,
+			),
+		)
+		if alTruthy(ok) {
+			return nil, cnt, alCat("A64 CT SIMD negative unexpectedly passed: ", nm)
+		} else if (!(alTruthy(xavStrContainsP(joined, want)))) {
+			return nil, cnt, alCat("A64 CT SIMD wrong reason: ", nm, " (want \"", want, "\", got \"", joined, "\" / ", msg, ")")
+		} else {
+			return xavA64RunCtSimdLoop(alTail(cases), rtA, alWrap((cnt + 1)))
+		}
+	}
+}
+
+// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 // Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
 func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
@@ -4757,11 +4938,22 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 		if (okn == nil) {
 			return []any{nil, nn, np, nil, errn}
 		} else {
-			okr, rf, ri, logs, errr := xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
-			if (okr == nil) {
-				return []any{nil, nn, np, logs, errr}
+			okct, nct, errct := xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0)
+			if (okct == nil) {
+				return []any{nil, nn, np, nil, errct}
 			} else {
-				return []any{true, nn, np, logs, alCat("a64_fns=", alStr(rf), " a64_insts=", alStr(ri))}
+				okr, rf, ri, logs, errr := xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
+				if (okr == nil) {
+					return []any{nil, nn, np, logs, errr}
+				} else {
+					return []any{
+						true,
+						alWrap((nn + nct)),
+						np,
+						logs,
+						alCat("a64_fns=", alStr(rf), " a64_insts=", alStr(ri)),
+					}
+				}
 			}
 		}
 	}
