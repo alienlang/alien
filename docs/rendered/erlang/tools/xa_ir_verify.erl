@@ -395,8 +395,8 @@ xav_ct_tok_end(S, I) ->
 
 %% Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
 %% follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-%% "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
-%% at is the line of the newest pending annotation.
+%% "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
+%% empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
 % local
 % -spec xav_ct_annots(xai_str_list(), integer(), integer(), string(), boolean(), xai_str_list(), xai_str_list(), integer()) -> any().
 xav_ct_annots(Lines, No, At, Pend, Dc, Specs, Decl, Orph) ->
@@ -411,8 +411,12 @@ end};
             Ln = xav_trim(al_car(Lines)),
             N1 = al_wrap((No + 1)),
             case al_truthy(xav_str_starts_with_p(Ln, ";; ct-check:")) of
-                true -> xav_ct_annots(al_cdr(Lines), N1, N1, xav_trim(al_sub(Ln, 12, al_len(Ln))), Dc, Specs, Decl, Orph);
-                false -> case al_truthy(xav_str_starts_with_p(Ln, ";; ct-declassify")) of
+                true -> P = xav_trim(al_sub(Ln, 12, al_len(Ln))),
+                case ((al_len(P) =:= 0) orelse (al_len(Pend) > 0)) of
+                    true -> {values, nil, nil, al_wrap((0 - N1))};
+                    false -> xav_ct_annots(al_cdr(Lines), N1, N1, P, Dc, Specs, Decl, Orph)
+                end;
+                false -> case (Ln =:= ";; ct-declassify") of
                     true -> xav_ct_annots(al_cdr(Lines), N1, N1, Pend, true, Specs, Decl, Orph);
                     false -> case al_truthy(xav_str_starts_with_p(Ln, ";")) of
                         true -> xav_ct_annots(al_cdr(Lines), N1, At, Pend, Dc, Specs, Decl, Orph);
@@ -452,11 +456,14 @@ xav_ct_add_annots(Cfg) ->
         false -> case ((F =:= nil orelse F =:= []) orelse (not al_truthy(xav_file_exists_p(F)))) of
             true -> al_cons(nil, "--ct-check-all requires an existing --file <aln>");
             false -> {values, Specs, Decl, Orph} = xav_ct_annots(xav_split_lines(read_file(F)), 0, 0, "", nil, nil, nil, 0),
-            case (Orph > 0) of
-                true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(Orph) ++ ": ct-check / ct-declassify annotation is not attached to a " ++ "(def name ...) or (def- name ...) header (the docblock must end directly above it)"));
-                false -> case (Specs =:= nil orelse Specs =:= []) of
-                    true -> al_cons(nil, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " ++ F));
-                    false -> al_cons(true, al_put(al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), Specs)), "ct-declass", xav_append_fast(Decl, maps:get("ct-declass", Cfg, nil))))
+            case (Orph < 0) of
+                true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(al_wrap((0 - Orph))) ++ ": empty ';; ct-check:' annotation or a second " ++ "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')"));
+                false -> case (Orph > 0) of
+                    true -> al_cons(nil, ("--ct-check-all: " ++ F ++ ":" ++ al_str(Orph) ++ ": ct-check / ct-declassify annotation is not attached to a " ++ "(def name ...) or (def- name ...) header (the docblock must end directly above it)"));
+                    false -> case (Specs =:= nil orelse Specs =:= []) of
+                        true -> al_cons(nil, ("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " ++ F));
+                        false -> al_cons(true, al_put(al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), Specs)), "ct-declass", xav_append_fast(Decl, maps:get("ct-declass", Cfg, nil))))
+                    end
                 end
             end
         end
