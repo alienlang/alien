@@ -50,7 +50,14 @@
         "AlienOS.Smp.arm_tlb_shootdown_safe"
         "AlienOS.Smp.tso_tlb_shootdown_safe"
         "AlienOS.Smp.tlb_no_release_fence_unsafe"
-        "AlienOS.Smp.tlb_no_acquire_fence_unsafe"))
+        "AlienOS.Smp.tlb_no_acquire_fence_unsafe"
+        "AlienOSExtract.extracted_kernel_e2e_witness"
+        "AlienOSExtract.extracted_hardening_e2e_witness"
+        "AlienOSExtract.corr_ring_to_list"
+        "AlienOS.Smp.arm_spsc_delivery_witness"
+        "AlienOS.Smp.tso_spsc_delivery_witness"
+        "AlienOS.Smp.arm_tlb_fenced_done_witness"
+        "AlienOS.Smp.tso_tlb_done_witness"))
 
 ;; Return the first required qualified theorem name missing from `pubs`, or "" when all are present.
 (def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
@@ -427,6 +434,49 @@
       (progn (print out) t)
       (progn (print-err (cat "[FAIL] os_lean_extract --check (exit " (str rc) "): " out " " err)) nil))))
 
+;; Fail-closed self-test of the drift check: a copy of ExtractedS1.lean with its last byte changed must be rejected.
+(def- check-drift-rejects-mutation ((runner str)) -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "os-extract-drift"
+    (lambda ((tmp str))
+      (let* ((orig (sh/read-file-or "bench/verify/os/extract/ExtractedS1.lean" ""))
+             (mut (sh/path-join tmp "ExtractedS1.mutated.lean"))
+             (ok (and (fx> (len orig) 2) (sh/write-atomic mut (cat (sub orig 0 (fx- (len orig) 2)) "X\n") 420)))
+             (res (if ok
+                    (sh/exec-cmd (list runner "--lib-dir" "lib" "tools/os_lean_extract.aln" "--check" "--out" mut) "")
+                    (vec 0 "" ""))))
+        (if (and ok (not (fx= (at res 0) 0)))
+          (progn (print "[PASS] os_lean_extract --check rejects a one-byte-mutated ExtractedS1.lean (fail-closed)") t)
+          (progn (print-err "[FAIL] os_lean_extract --check accepted a mutated ExtractedS1.lean") nil))))))
+
+;; Runs the canonical run_verify.aln scanner on an import-stripped copy of every extract module.
+(def- canonical-scan-all ((runner str) (mods (list (vec any)))) -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "os-extract-scan"
+    (lambda ((tmp str))
+      (canonical-scan-loop runner tmp mods))))
+
+;; Helper of canonical-scan-all.
+(def- canonical-scan-loop ((runner str) (tmp str) (mods (list (vec any)))) -> bool (!io !fs !exec !try)
+  (if (null mods)
+    (progn (print "[PASS] canonical run_verify.aln --scan-lean-file on all 3 extract modules") t)
+    (let* ((mod (at (car mods) 0))
+           (src (cat "bench/verify/os/extract/" mod ".lean"))
+           (lines (s/split-lines (sh/read-file-or src "")))
+           (body (cat (string-join (drop-import-lines lines nil) "\n") "\n"))
+           (f (sh/path-join tmp (cat mod ".scan.lean")))
+           (res (if (sh/write-atomic f body 420)
+                  (sh/exec-cmd (list runner "bench/verify/run_verify.aln" "--scan-lean-file" f) "")
+                  (vec 1 "" "cannot write scan copy"))))
+      (if (fx= (at res 0) 0)
+        (canonical-scan-loop runner tmp (cdr mods))
+        (progn (print-err (cat "[FAIL] canonical scan " src ": " (at res 1) (at res 2))) nil)))))
+
+;; Source lines without their `import` lines.
+(def- drop-import-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/starts-with (car lines) "import ") (drop-import-lines (cdr lines) acc))
+    (t (drop-import-lines (cdr lines) (cons (car lines) acc)))))
+
 ;; Check that each discovered `.lean` path under `bench/verify/os/extract/` is registered.
 (def- all-paths-covered-p ((lines (list str)) (stems (list str))) -> bool !io
   (cond
@@ -551,8 +601,10 @@
     (cond
       ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
       ((not (check-extractor-drift runner)) 1)
+      ((not (check-drift-rejects-mutation runner)) 1)
       ((not (run-scanner-self-tests)) 1)
       ((not (check-all-lean-covered)) 1)
+      ((not (canonical-scan-all runner (extract-lean-modules))) 1)
       (t
        (let ((st (audit-all-static (extract-lean-modules) nil 0)))
          (cond

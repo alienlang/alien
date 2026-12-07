@@ -3,7 +3,7 @@
 Machine-checked **Init-only Lean 4.36.0** proofs that close two gaps left by the hand-written model in [AlienOS Layer-0 Formal Verification](ALIEN-OS-FORMAL.md): the gap between the abstract model and the Typed Alien-S kernel leaves that actually run, and the gap between a sequential model and multi-core weak memory.
 
 - **Zero hand-translation**: [`tools/os_lean_extract.aln`](../tools/os_lean_extract.aln) reads [`tests/alien_s_os_selftest.aln`](../tests/alien_s_os_selftest.aln) directly and emits [`ExtractedS1.lean`](../bench/verify/os/extract/ExtractedS1.lean). `--check` fails closed on one byte of drift.
-- **Zero `sorry`, zero `native_decide` / `bv_decide`, zero custom axioms**: every public theorem (174 in the two proof files) is audited 1-to-1 with `#print axioms` (only `propext`, `Quot.sound`, `Classical.choice`).
+- **Zero `sorry`, zero `native_decide` / `bv_decide`, zero custom axioms**: every public theorem (178 in the two proof files) is audited 1-to-1 with `#print axioms` (only `propext`, `Quot.sound`, `Classical.choice`).
 - **Model fidelity is tested, not assumed**: inside the Lean kernel, the extracted model replays the native self-test vectors. `os_kernel_e2e` and `os_hardening_e2e` both return `42`, and every frame and slot reject probe returns `0`, just as the x86-64 and AArch64 ELFs do.
 
 ## Files
@@ -50,6 +50,7 @@ Headline results, over every interleaving, every stale but coherent read, and ev
 - **`arm_spsc_ring_linearizable`, `tso_spsc_ring_linearizable`**: the producer writes the descriptor words and then `store-rel tail`. The consumer does `load-acq tail`, reads the words, and then `store-rel head`. The consumer delivers exactly the published stream in FIFO order with both words from the same descriptor (zero torn reads). The producer writes a slot only after the descriptor `N` positions earlier has been consumed (zero overwrite of unread slots).
 - **`arm_tlb_shootdown_safe`, `tso_tlb_shootdown_safe`**: this is the [`tlb_shoot`/`tlb_wait`/`tlb_ack`](../examples/alien_os/smp_net_x64/net_emit.aln) protocol for any number `n` of remote APs. The BSP clears the PTE, bumps the epoch, and publishes `addr`, then `seq` behind a release fence. Each AP acquires `seq`, reads `addr`, runs `INVLPG`, fences, and acknowledges. Once the BSP has seen every acknowledgement, no AP caches the old translation, and every page walk any AP can still perform reads the cleared PTE.
 - **`tlb_no_release_fence_unsafe`, `tlb_no_acquire_fence_unsafe`**: concrete ARMv8 executions for `n = 1`. Removing either fence lets the AP refill its TLB from the stale PTE after it acknowledges, so the BSP finishes while the stale entry is live. On TSO the release ordering is free (FIFO buffer), which the TSO proof uses.
+- **Non-vacuity** (`arm_spsc_delivery_witness`, `tso_spsc_delivery_witness`, `arm_tlb_fenced_done_witness`, `tso_tlb_done_witness`): concrete executions of the fenced protocols deliver a descriptor and complete a shootdown, so none of the safety theorems holds vacuously.
 
 ## Findings
 
@@ -74,9 +75,9 @@ build/alien-run --lib-dir lib tests/run_os_extract_lean_test.aln --require-lean
 
 [`tests/run_os_extract_lean_test.aln`](../tests/run_os_extract_lean_test.aln) runs these checks in order:
 
-1. A scanner self-test.
-2. The extractor drift check, plus a one-byte mutation that must be rejected.
-3. A static anti-cheating audit: `sorry`, `sorryAx`, `axiom`, `admit`, `native_decide`, `bv_decide`, `unsafe`, `implemented_by` and other escape hatches, `!`-interpolation, imports, and Unicode dashes.
-4. The canonical `run_verify.aln --scan-lean-file` scanner.
+1. The extractor drift check, plus a one-byte mutation that must be rejected.
+2. A scanner self-test against smuggling attacks.
+3. The canonical `run_verify.aln --scan-lean-file` scanner on every module.
+4. A static anti-cheating audit: `sorry`, `sorryAx`, `axiom`, `admit`, `native_decide`, `bv_decide`, `unsafe`, `implemented_by` and other escape hatches, `!`-interpolation, imports, Unicode dashes, and the 19 required headline theorems.
 5. `lean -DwarningAsError=true` on all three modules, with `AlienOSModel.lean` built read-only as a dependency.
 6. The 1-to-1 `#print axioms` audit.
