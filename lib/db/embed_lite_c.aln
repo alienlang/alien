@@ -1,6 +1,6 @@
 ;;; lib/db/embed_lite_c.aln -- Featherweight C-ABI embedded OLTP + WAL persistence library
 ;;; Targets x86-64, aarch64-linux, and aarch64-macos mobile/edge apps via --strict-types -O2 --lib.
-;;; Imports ONLY db.types, db.store, and db.wal (ZERO vector, FTS, JSONB, graph, or sql_render).
+;;; Uses the shared integer accounts paths and pure WAL (no vector, FTS, JSONB, graph, or SQL parser).
 ;;; Provides real DbSnap + ordered B+Tree secondary index + ColSegment + pure WAL/checkpoint persistence
 ;;; roundtrip + reactive incremental aggregate view with fail-closed bounds checks.
 
@@ -16,6 +16,8 @@
   (import db.types :as dbt)
   (import db.store :as st)
   (import db.wal :as wal)
+  (import db.embed_wasm_accounts :as acct)
+  (import db.btree :as bt)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Deterministic Schema & Dataset Generators
@@ -45,31 +47,9 @@
   (def- valid-rows-p ((n i64)) -> bool
     (and (fx> n 0) (fx<= n (max-rows))))
 
-  ;; Canonical accounts TableSchema with an ordered B+Tree secondary index on code.
-  (def- accounts-schema () -> dbt/TableSchema
-    (dbt/make-tableschema
-      1 "accounts" 1 "id"
-      (list (dbt/make-coldef "id" 'i64 nil "")
-            (dbt/make-coldef "code" 'i64 nil "")
-            (dbt/make-coldef "balance" 'i64 nil "")
-            (dbt/make-coldef "tier" 'i64 nil ""))
-      (list (dbt/make-indexdef "idx_code" "code" t))
-      'local))
-
-  ;; Construct one DbRow for account id matching accounts-schema column order.
+  ;; Use the shared accounts layout for bulk loading, mutation and WAL roundtrips.
   (def- make-acct-row ((id i64) (bal i64)) -> dbt/DbRow
-    (dbt/make-dbrow
-      id
-      (vec (dbt/DbInt id)
-           (dbt/DbInt (gen-code id))
-           (dbt/DbInt bal)
-           (dbt/DbInt (fxand id 3)))))
-
-  ;; Extract the i64 balance column (column 2) from a DbRow, returning 0 if non-integer.
-  (def- row-balance ((row dbt/DbRow)) -> i64
-    (match (at (dbt/dbrow-vals row) 2)
-      ((dbt/DbInt n) n)
-      (_ 0)))
+    (acct/account-row id bal (gen-code id)))
 
   ;; Generate n deterministic account DbRow values into a packed vector for bulk load.
   (def- gen-rows-loop ((out (!vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
@@ -79,30 +59,18 @@
 
   ;; Build a fresh DbSnap with accounts table and n deterministic rows via transactional bulk load.
   (def- build-snap ((n i64)) -> st/DbSnap
-    (let ((s0 (st/db-empty-snap "0123456789abcdef")))
-      (match (st/db-create-table s0 (accounts-schema))
-        ((res/Err _) s0)
-        ((res/Ok s1)
-         (let* ((dummy (make-acct-row 0 0))
-                (rows (gen-rows-loop (vec-make n dummy) 0 n)))
-           (match (st/db-snap-bulk-put-rows s1 1 rows)
-             ((res/Ok s2) s2)
-             ((res/Err _) s1)))))))
+    (let ((snap (acct/load-integer-rows (gen-rows-loop (vec-make n (make-acct-row 0 0)) 0 n))))
+      (if snap snap (error "invalid accounts fixture"))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Core OLTP Exports: PK Lookup, B+Tree Secondary Index & ColSegment SUM
   ;; ---------------------------------------------------------------------------
 
-  ;; Run rem primary-key lookups via st/db-snap-get and accumulate balance checksum.
-  (def- pk-loop ((snap st/DbSnap) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
-    (if (fx<= rem 0)
-      acc
-      (let ((k (probe-key im cm n)))
-        (match (st/db-snap-get snap 1 k)
-          ((res/Ok row)
-           (pk-loop snap n cm (next-mod im n) (fx- rem 1) (fx+ acc (row-balance row))))
-          ((res/Err _)
-           (pk-loop snap n cm (next-mod im n) (fx- rem 1) acc))))))
+  ;; Probe the PK map without allocating result wrappers.
+  (def- pk-loop ((rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0) acc
+      (let ((row (get rows (probe-key im cm n))))
+        (pk-loop rows n cm (next-mod im n) (fx- rem 1) (fx+ acc (acct/row-balance row))))))
 
   ;; Build DbSnap (n_rows) and execute n_lookups PK lookups, returning balance checksum (-1 on invalid args).
   (def alndb-lite-pk-batch ((n-rows i64) (n-lookups i64)) -> i64
@@ -110,24 +78,15 @@
       -1
       (with-arena
         (let ((snap (build-snap n-rows)))
-          (pk-loop snap n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+          (pk-loop (acct/account-rows snap) n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
 
   (export-c "alndb_lite_pk_batch" alndb-lite-pk-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
-  ;; Sum the balance column across a list of DbRow values from a secondary index lookup.
-  (def- sum-rows-bal ((rows (list dbt/DbRow)) (acc i64)) -> i64
-    (if (null rows)
-      acc
-      (sum-rows-bal (cdr rows) (fx+ acc (row-balance (car rows))))))
-
-  ;; Run rem B+Tree secondary-index equality lookups via st/db-index-eq and sum balances.
-  (def- idx-loop ((snap st/DbSnap) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
-    (if (fx<= rem 0)
-      acc
-      (let* ((k (probe-key im cm n))
-             (c (gen-code k))
-             (rows (st/db-index-eq snap 1 "idx_code" (dbt/DbInt c))))
-        (idx-loop snap n cm (next-mod im n) (fx- rem 1) (sum-rows-bal rows acc)))))
+  ;; Traverse each equality range directly instead of materializing a list of matches.
+  (def- idx-loop ((tree bt/OrdTree) (rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0) acc
+      (let ((code (gen-code (probe-key im cm n))))
+        (idx-loop tree rows n cm (next-mod im n) (fx- rem 1) (acct/code-balance tree rows code acc)))))
 
   ;; Build DbSnap (n_rows) and execute n_lookups B+Tree secondary-index queries (-1 on invalid args).
   (def alndb-lite-idx-batch ((n-rows i64) (n-lookups i64)) -> i64
@@ -135,7 +94,7 @@
       -1
       (with-arena
         (let ((snap (build-snap n-rows)))
-          (idx-loop snap n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+          (idx-loop (acct/index-tree snap) (acct/account-rows snap) n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
 
   (export-c "alndb_lite_idx_batch" alndb-lite-idx-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
@@ -208,12 +167,9 @@
   (def- react-step ((rv LiteReactView) (pk i64) (new-bal i64)) -> LiteReactView
     (let* ((snap (litereactview-snap rv))
            (th (litereactview-thresh rv))
-           (old-bal (match (st/db-snap-get snap 1 pk)
-                      ((res/Ok r) (row-balance r))
-                      ((res/Err _) 0)))
-           (snap1 (match (st/db-snap-put snap 1 (make-acct-row pk new-bal))
-                    ((res/Ok s) s)
-                    ((res/Err _) snap)))
+           (old-bal (acct/row-balance (get (acct/account-rows snap) pk)))
+           (next (acct/try-update-balance-row snap (make-acct-row pk new-bal)))
+           (snap1 (if next next (error "invalid accounts fixture update")))
            (old-in (fx>= old-bal th))
            (new-in (fx>= new-bal th))
            (dsum (fx- (if new-in new-bal 0) (if old-in old-bal 0)))
