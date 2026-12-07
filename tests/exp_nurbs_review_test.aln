@@ -166,7 +166,40 @@
         (checked "clustered degree elevation" (c/nurbs-curve-elevate-degree cv) rv
           (elevation-sites cv rv 0 0.0))))))
 
+;; Builds a bicubic control net with unit weights and DBL_MAX x on inactive row 3.
+(def- m2-dblmax-controls ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 16) out
+    (let* ((o (fx* i 4))
+           ((h1 !f64-vec) (f64-vec-set out (fx+ o 3) 1.0))
+           ((h2 !f64-vec) (if (fx>= i 12) (f64-vec-set h1 o 1.7976931348623157e308) h1)))
+      (m2-dblmax-controls (fx+ i 1) h2))))
+
+;; Zero basis weights on inactive u-rows must skip DBL_MAX controls rather than forming 0 * Inf = NaN.
+(def- m2-zero-weight () -> Report
+  (checked "m2 patch" (s/nurbs-bicubic-patch (m2-dblmax-controls 0 (f64-vec-make 64 0.0)) (b/nurbs-default-limits)) surf
+    (checked "m2 eval 0.061" (s/nurbs-surface-eval surf 0.0 0.061) p1
+      (checked "m2 eval 0.063" (s/nurbs-surface-eval surf 0.0 0.063) p2
+        (checked "m2 eval 0.065" (s/nurbs-surface-eval surf 0.0 0.065) p3
+          (let ((e (maxf (m/norm3 (at p1 0) (at p1 1) (at p1 2))
+                     (maxf (m/norm3 (at p2 0) (at p2 1) (at p2 2))
+                       (m/norm3 (at p3 0) (at p3 1) (at p3 2))))))
+            (check "m2 bicubic zero-weight guard" e 1e-15)))))))
+
+;; Extreme-scale curve interpolation parameters must match exp.mesh_core/norm3 bit for bit.
+(def- m4-norm3-parity () -> Report
+  (let* ((pts (f64-vec-from-list (list 0.0 0.0 0.0 1.3e160 2.7e160 3.1e160
+                                       4.9e160 -1.1e160 5.2e160 7.3e160 2.4e160 -3.8e160)))
+         (d0 (m/norm3 1.3e160 2.7e160 3.1e160))
+         (d1 (m/norm3 (f64- 4.9e160 1.3e160) (f64- -1.1e160 2.7e160) (f64- 5.2e160 3.1e160)))
+         (d2 (m/norm3 (f64- 7.3e160 4.9e160) (f64- 2.4e160 -1.1e160) (f64- -3.8e160 5.2e160)))
+         (tot (f64+ (f64+ d0 d1) d2))
+         (w1 (f64/ d0 tot)) (w2 (f64/ (f64+ d0 d1) tot)))
+    (checked "m4 interp" (c/nurbs-curve-interpolate pts 'chord (b/nurbs-default-limits)) res
+      (let* ((p (c/nurbsinterpolation-parameters res))
+             (ok (and (= (f64->bits (at p 1)) (f64->bits w1)) (= (f64->bits (at p 2)) (f64->bits w2)))))
+        (check "m4 extreme norm3 parity" (if ok 0.0 1.0) 0.5)))))
+
 ;; The runner hashes the complete transcript and rejects missing success markers.
 (def main () -> str
-  (let ((r (join (h1) (join (h2) (join (h3) (join (m4) (l6)))))))
+  (let ((r (join (h1) (join (h2) (join (h3) (join (m4) (join (l6) (join (m2-zero-weight) (m4-norm3-parity)))))))))
     (cat (cdr r) (if (car r) "NURBS_REVIEW_ALL_TESTS_PASSED" "NURBS_REVIEW_FAILED"))))
