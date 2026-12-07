@@ -2860,6 +2860,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/geodesy/alien_arm.aln",
+		"bench/geodesy/run.aln",
 		"bench/prox_opt/alien_arm.aln",
 		"bench/prox_opt/run.aln",
 		"bench/mini_alien.aln",
@@ -2998,6 +3000,9 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_geodesy_test.aln",
+		"tests/exp_geodesy_edge_test.aln",
+		"tests/exp_geodesy_regress_test.aln",
 		"tests/exp_prox_opt_test.aln",
 		"tests/exp_prox_opt_edge_test.aln",
 		"tests/compiler/p10_phi_clo_sroa_test.aln",
@@ -4011,6 +4016,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 // local
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
+		xrtCmdJob(
+			"exp-geodesy-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"geodesy"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"exp-prox-opt-test",
 			"",
