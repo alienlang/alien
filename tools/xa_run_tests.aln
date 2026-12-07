@@ -1730,7 +1730,8 @@
 
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
-  (list "bench/orbital/alien_arm.aln" "bench/orbital/run.aln"
+  (list "bench/ssm/alien_arm.aln" "bench/ssm/run.aln"
+        "bench/orbital/alien_arm.aln" "bench/orbital/run.aln"
         "bench/cas_poly/alien_arm.aln" "bench/cas_poly/run.aln"
         "bench/geodesy/alien_arm.aln" "bench/geodesy/run.aln"
         "bench/dist_copula/run.aln" "bench/dist_copula/alien_arm.aln"
@@ -1808,7 +1809,8 @@
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
-  (list "tests/exp_orbital_test.aln" "tests/exp_orbital_edge_test.aln" "tests/exp_orbital_review_test.aln"
+  (list "tests/exp_ssm_kalman_test.aln" "tests/exp_ssm_kalman_edge_test.aln" "tests/exp_ssm_kalman_review_test.aln"
+        "tests/exp_orbital_test.aln" "tests/exp_orbital_edge_test.aln" "tests/exp_orbital_review_test.aln"
         "tests/exp_geodesy_test.aln" "tests/exp_geodesy_edge_test.aln" "tests/exp_geodesy_regress_test.aln"
         "tests/exp_dist_copula_test.aln" "tests/exp_dist_copula_edge_test.aln"
         "tests/exp_prox_opt_test.aln" "tests/exp_prox_opt_edge_test.aln" "tests/compiler/p10_phi_clo_sroa_test.aln"
@@ -2155,6 +2157,7 @@
 ;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
   (list
+    (xrt-cmd-job "exp-ssm-kalman-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ssm")) env-s wd nil)
     (xrt-cmd-job "exp-geodesy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geodesy")) env-s wd nil)
     (xrt-cmd-job "exp-prox-opt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prox_opt")) env-s wd nil)
     (xrt-cmd-job "exp-survival-test" ""
