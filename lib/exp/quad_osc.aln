@@ -49,6 +49,10 @@
   ;; Type-refining cast invoked strictly after dynamic runtime representation checks.
   (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
+  ;; Identity on f64 that hands an integrand's boxed return to the caller as a raw value, so the finiteness checks
+  ;; and Chebyshev sample sums applied to it do not re-box every intermediate result.
+  (def- rawf ((x f64)) -> f64 x)
+
   ;; Unboxes an already fixnump-verified exact integer to i64.
   (def- to-fx ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
 
@@ -98,7 +102,7 @@
   (def- rule-sum ((f qk/QuadFn) (xs f64-vec) (ws f64-vec) (i i64) (n i64) (acc f64)) -> (values f64 bool)
     (if (fx>= i n)
       (values acc (fin acc))
-      (let ((y (f (f64-vec-ref xs i))))
+      (let ((y (rawf (f (f64-vec-ref xs i)))))
         (if (not (fin y))
           (values 0.0 nil)
           (rule-sum f xs ws (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref ws i) y)))))))
@@ -146,44 +150,46 @@
   ;; Samples f at 25 Chebyshev-Lobatto points into one 25-lane !f64-vec (0..12=fe, 13..24=fo; NaN in 0 on fail).
   (def- sample-cheb24-in ((f qk/QuadFn) (c f64) (h f64) (cos48 f64-vec) (j i64) (fefo !f64-vec)) -> !f64-vec
     (if (fx= j 12)
-      (let ((fc (f c)))
+      (let ((fc (rawf (f c))))
         (if (fin fc) (f64-vec-set fefo 12 fc) (f64-vec-set fefo 0 (f64/ 0.0 0.0))))
       (let* ((d (f64* h (f64-vec-ref cos48 j)))
-             (fp (f (f64+ c d))) (fm (f (f64- c d))))
+             (fp (rawf (f (f64+ c d)))) (fm (rawf (f (f64- c d)))))
         (if (and (fin fp) (fin fm))
           (sample-cheb24-in f c h cos48 (fx+ j 1)
             (f64-vec-set (f64-vec-set fefo j (f64* 0.5 (f64+ fp fm)))
               (fx+ j 13) (f64* 0.5 (f64- fp fm))))
           (f64-vec-set fefo 0 (f64/ 0.0 0.0))))))
 
-  ;; Accumulates even-j and odd-j cosine sums simultaneously so c[k] and c[24-k] share every multiply (zero idiv).
-  (def- dct24-pair-sum ((fefo f64-vec) (cos48 f64-vec) (off i64) (j i64) (ang i64) (step i64) (se f64) (so f64))
-    -> (values f64 f64)
-    (if (fx>= j 12) (values se so)
-      (let* ((a1 (fx+ ang step)) (an (if (fx>= a1 48) (fx- a1 48) a1))
-             (term (f64* (f64-vec-ref fefo (fx+ off j)) (f64-vec-ref cos48 ang))))
-        (if (fx= (fxand j 1) 0)
-          (dct24-pair-sum fefo cos48 off (fx+ j 1) an step (f64+ se term) so)
-          (dct24-pair-sum fefo cos48 off (fx+ j 1) an step se (f64+ so term))))))
+  ;; Accumulates the DCT-I cosine terms fefo[off+j] * cos48[(j*k) mod 48] for j = j0, j0+2, ... < 12 onto acc in
+  ;; increasing j (ang starts at (j0*k) mod 48, step2 = 2k <= 24), one parity at a time, so the even-j and odd-j
+  ;; sums each come back as a raw f64 rather than a boxed pair.
+  (def- dct24-half-sum ((fefo f64-vec) (cos48 f64-vec) (off i64) (j i64) (ang i64) (step2 i64) (acc f64)) -> f64
+    (if (fx>= j 12) acc
+      (let* ((a1 (fx+ ang step2)) (an (if (fx>= a1 48) (fx- a1 48) a1)))
+        (dct24-half-sum fefo cos48 off (fx+ j 2) an step2
+          (f64+ acc (f64* (f64-vec-ref fefo (fx+ off j)) (f64-vec-ref cos48 ang)))))))
 
-  ;; Computes both c24[k] and c24[24-k] in one pass for k in 0..11 (and c24[12] at k=12).
-  (def- dct24-pair ((fefo f64-vec) (cos48 f64-vec) (k i64)) -> (values f64 f64)
-    (let ((scale 0.16666666666666666))
-      (if (fx= (fxand k 1) 0)
-        (let* ((r (fx/ k 2))
-               (end-sgn (if (fx= (fxand r 1) 0) 0.5 -0.5))
-               (s0 (f64+ (f64* 0.5 (f64-vec-ref fefo 0)) (f64* end-sgn (f64-vec-ref fefo 12)))))
-          (bind ((se f64) (so f64)) (dct24-pair-sum fefo cos48 0 1 k k s0 0.0)
-            (let ((cp (f64* scale (f64+ se so))) (cm (f64* scale (f64- se so))))
-              (if (fx= k 0) (values (f64* 0.5 cp) (f64* 0.5 cm)) (values cp cm)))))
-        (bind ((se f64) (so f64))
-          (dct24-pair-sum fefo cos48 13 1 k k (f64* 0.5 (f64-vec-ref fefo 13)) 0.0)
-          (values (f64* scale (f64+ se so)) (f64* scale (f64- se so)))))))
+  ;; Binds ck = c24[k] and cm = c24[24-k] for k in 0..12 (c24[12] at k = 12) around body: the even-k sums run
+  ;; over the folded fefo[0..12] half, odd k over fefo[13..24], sharing one even and one odd pass per pair.
+  (defmacro dct24-bind (ck cm fefo cos48 k &rest body)
+    `(let* ((qd-k# ,k) (qd-fe# ,fefo) (qd-cs# ,cos48) (qd-ev# (fx= (fxand qd-k# 1) 0))
+            (qd-s0# (if qd-ev#
+                      (f64+ (f64* 0.5 (f64-vec-ref qd-fe# 0))
+                            (f64* (if (fx= (fxand (fx/ qd-k# 2) 1) 0) 0.5 -0.5) (f64-vec-ref qd-fe# 12)))
+                      (f64* 0.5 (f64-vec-ref qd-fe# 13))))
+            (qd-off# (if qd-ev# 0 13))
+            (qd-se# (dct24-half-sum qd-fe# qd-cs# qd-off# 2 (fx* 2 qd-k#) (fx* 2 qd-k#) qd-s0#))
+            (qd-so# (dct24-half-sum qd-fe# qd-cs# qd-off# 1 qd-k# (fx* 2 qd-k#) 0.0))
+            (qd-cp# (f64* 0.16666666666666666 (f64+ qd-se# qd-so#)))
+            (qd-cq# (f64* 0.16666666666666666 (f64- qd-se# qd-so#)))
+            (,ck (if (fx= qd-k# 0) (f64* 0.5 qd-cp#) qd-cp#))
+            (,cm (if (fx= qd-k# 0) (f64* 0.5 qd-cq#) qd-cq#)))
+       ,@body))
 
   ;; Fills c24[0..24] and aliased c12[0..12] (c12[k] = c24[k] + c24[24-k]) in only 13 paired passes.
   (def- dct-fill-pair ((fefo f64-vec) (cos48 f64-vec) (k i64) (c24 !f64-vec)) -> !f64-vec
     (if (fx> k 12) c24
-      (bind ((ck f64) (cm f64)) (dct24-pair fefo cos48 k)
+      (dct24-bind ck cm fefo cos48 k
         (if (fx= k 12)
           (f64-vec-set c24 12 ck)
           (dct-fill-pair fefo cos48 (fx+ k 1) (f64-vec-set (f64-vec-set c24 k ck) (fx- 24 k) cm))))))
@@ -209,7 +215,7 @@
     -> (values f64 f64 f64 f64 f64)
     (if (fx> k 12)
       (values ev24 od24 ev12 od12 tail)
-      (bind ((ck f64) (cm f64)) (dct24-pair fefo cos48 k)
+      (dct24-bind ck cm fefo cos48 k
         (let ((mk (f64-vec-ref ms k)) (even (fx= (fxand k 1) 0)))
           (if (fx= k 12)
             (let ((t12 (f64* ck mk)))

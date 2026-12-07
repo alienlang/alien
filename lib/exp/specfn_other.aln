@@ -16,23 +16,37 @@
                 (if (null (cdr co)) (car co) `(f64+ ,(car co) (f64* ,x ,(self self (cdr co))))))))
       (go go cs)))
 
+  ;; The scalar helpers below mirror exp.stats_num bit for bit as raw f64 calls: its exported helpers take boxed
+  ;; arguments, so each call from a kernel would allocate. Returns |x| (NaN and -0.0 pass through unchanged).
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; True when x is neither NaN nor infinite.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Wraps a finite value in Ok and anything else in the shared non-finite error.
+  (def- finite-result ((x f64)) -> (r/Result f64 str)
+    (if (finite? x) (r/Ok x) (r/Err "non-finite numerical result")))
+
   ;; Evaluates the Puiseux series before the ordinary Lambert residual becomes ill-conditioned.
   (def- branch-w ((delta f64) (sign f64)) -> f64
     (let ((p (f64* sign (f64sqrt (f64* 5.43656365691809 delta)))))
       (f64+ -1.0 (f64* p (horner p 1.0 -0.3333333333333333 0.1527777777777778 -0.07962962962962963
         0.044502314814814814 -0.02598471487360376 0.01563563253233392 -0.009616892024299432 0.006014543252956118)))))
 
-  ;; Applies Halley to w*exp(w) - x. This residual is well scaled around zero.
+  ;; Applies Halley to w*exp(w) - x. This residual is well scaled around zero. Stops once |step| <= 2e-16 |v|.
   (def- halley-w ((x f64) (w f64) (left i64)) -> f64
     (let* ((a (f64+ 1.0 w)) (r0 (f64- w (f64* x (m/exp (f64* -1.0 w)))))
-           (step (f64/ r0 (f64- a (f64* (f64/ (f64+ w 2.0) (f64* 2.0 a)) r0)))) (v (f64- w step)))
-      (if (or (fx= left 0) (ieee/f64-le (n/abs step) (f64* 2e-16 (n/abs v)))) v (halley-w x v (fx- left 1)))))
+           (step (f64/ r0 (f64- a (f64* (f64/ (f64+ w 2.0) (f64* 2.0 a)) r0)))) (v (f64- w step))
+           (as (if (f64< step 0.0) (f64- 0.0 step) step)) (tol (f64* 2e-16 (if (f64< v 0.0) (f64- 0.0 v) v))))
+      (if (or (fx= left 0) (f64< as tol) (f64= as tol)) v (halley-w x v (fx- left 1)))))
 
-  ;; Uses w+log(|w|)=log(|x|) so the lower branch and huge positive inputs never overflow exp.
+  ;; Uses w+log(|w|)=log(|x|) so the lower branch and huge positive inputs never overflow exp. Stops once
+  ;; |step| <= 2e-16 |z|.
   (def- log-halley-w ((lx f64) (w f64) (left i64)) -> f64
-    (let* ((a (f64+ w 1.0)) (d (f64+ (f64- w lx) (m/log (n/abs w))))
-           (step (f64/ (f64* w d) (f64+ a (f64/ d (f64* 2.0 a))))) (z (f64- w step)))
-      (if (or (fx= left 0) (ieee/f64-le (n/abs step) (f64* 2e-16 (n/abs z)))) z (log-halley-w lx z (fx- left 1)))))
+    (let* ((a (f64+ w 1.0)) (d (f64+ (f64- w lx) (m/log (if (f64< w 0.0) (f64- 0.0 w) w))))
+           (step (f64/ (f64* w d) (f64+ a (f64/ d (f64* 2.0 a))))) (z (f64- w step))
+           (as (if (f64< step 0.0) (f64- 0.0 step) step)) (tol (f64* 2e-16 (if (f64< z 0.0) (f64- 0.0 z) z))))
+      (if (or (fx= left 0) (f64< as tol) (f64= as tol)) z (log-halley-w lx z (fx- left 1)))))
 
   ;; Constructs a seed on the correct branch, reducing branch-point cancellation with a split constant.
   (def- lambert-kernel ((x f64) (lower bool)) -> f64
@@ -44,14 +58,14 @@
       (lower
        (let* ((lx (m/log (f64* -1.0 x))) (w (f64- lx (m/log (f64* -1.0 lx)))))
          (log-halley-w lx w 40)))
-      ((f64< x 2.0) (halley-w x (if (f64< x -0.3) -0.7 (f64/ x (f64+ 1.0 (n/abs x)))) 40))
+      ((f64< x 2.0) (halley-w x (if (f64< x -0.3) -0.7 (f64/ x (f64+ 1.0 (fabs x)))) 40))
       (t (let* ((lx (m/log x)) (w (if (f64< lx 2.0) 1.0 (f64- lx (m/log lx)))))
            (log-halley-w lx w 40)))))
 
   ;; Rejects out-of-domain arguments before evaluating a real branch.
   (def- lambert ((x f64) (lower bool)) -> (r/Result f64 str)
-    (if (and (n/finite? x) (ieee/f64-ge x -0.36787944117144233) (or (not lower) (f64< x 0.0)))
-      (n/finite-result (lambert-kernel x lower)) (r/Err "Lambert W: argument outside the selected real branch")))
+    (if (and (finite? x) (or (f64> x -0.36787944117144233) (f64= x -0.36787944117144233)) (or (not lower) (f64< x 0.0)))
+      (finite-result (lambert-kernel x lower)) (r/Err "Lambert W: argument outside the selected real branch")))
 
   ;; Evaluates the principal real Lambert branch, including zero and the branch point.
   (def specfn-lambert-w0 ((x f64)) -> (r/Result f64 str) (lambert x nil))
@@ -62,7 +76,7 @@
   ;; Computes the positive erfcx arm. The rational coefficients are shared with exp.ml.math_pure's erf approximation.
   (def- erfcx-pos ((x f64)) -> f64
     (cond
-      ((f64< x 0.5) (f64* (m/exp (n/square x)) (f64- 1.0 (m/erf x))))
+      ((f64< x 0.5) (f64* (m/exp (f64* x x)) (f64- 1.0 (m/erf x))))
       ((f64< x 4.0)
        (f64/ (horner x 0.999999999993401 1.6708737004411147 1.3973553824311757 0.7212968600630232 0.24477847494859467
                0.05433339975471231 0.0073219914945896174 0.0004668487473350498 1.6466568823391594e-11)
@@ -77,30 +91,30 @@
 
   ;; Reflects erfcx for negative arguments, retaining the rounding error of x*x in the exponent.
   (def- erfcx-neg ((x f64)) -> f64
-    (let* ((a (f64* x 134217729.0)) (h (f64- a (f64- a x))) (l (f64- x h)) (s (n/square x))
-           (se (f64+ (f64+ (f64- (n/square h) s) (f64* (f64* 2.0 h) l)) (n/square l))))
+    (let* ((a (f64* x 134217729.0)) (h (f64- a (f64- a x))) (l (f64- x h)) (s (f64* x x))
+           (se (f64+ (f64+ (f64- (f64* h h) s) (f64* (f64* 2.0 h) l)) (f64* l l))))
       (f64- (f64* (f64* 2.0 (m/exp se)) (m/exp s)) (erfcx-pos (f64* -1.0 x)))))
 
   ;; Computes scaled erfc without constructing underflowed erfc or overflowing a positive square.
   (def specfn-erfcx ((x f64)) -> (r/Result f64 str)
-    (if (and (n/finite? x) (ieee/f64-ge x -26.62873571375149))
-      (n/finite-result (if (f64< x 0.0) (erfcx-neg x) (erfcx-pos x))) (r/Err "erfcx: non-finite argument or result")))
+    (if (and (finite? x) (or (f64> x -26.62873571375149) (f64= x -26.62873571375149)))
+      (finite-result (if (f64< x 0.0) (erfcx-neg x) (erfcx-pos x))) (r/Err "erfcx: non-finite argument or result")))
 
   ;; Accumulates the Dawson tail's descending positive asymptotic terms.
   (def- dawson-tail ((z f64) (k f64) (term f64) (sum f64)) -> f64
     (let* ((u (f64* term (f64* k z))) (s (f64+ sum u)))
-      (if (or (f64= s sum) (ieee/f64-ge k 67.0) (f64> u term)) sum (dawson-tail z (f64+ 2.0 k) u s))))
+      (if (or (f64= s sum) (f64> k 67.0) (f64= k 67.0) (f64> u term)) sum (dawson-tail z (f64+ 2.0 k) u s))))
 
   ;; Uses a local Taylor polynomial for F' = 1 - 2xF, or the asymptotic expansion.
   (def- dawson-pos ((x f64)) -> f64
-    (if (ieee/f64-ge x 7.0)
+    (if (or (f64> x 7.0) (f64= x 7.0))
       (let ((u (f64/ 0.5 x))) (f64* u (dawson-tail (f64/ u x) 1.0 1.0 1.0)))
       (let* ((k (f64->int x)) (d (f64- x (f64+ (f64 k) 0.5))))
-        (if (fx= k 0) (f64* x (dawson-zero (n/square x))) (dawson-piece k d)))))
+        (if (fx= k 0) (f64* x (dawson-zero (f64* x x))) (dawson-piece k d)))))
 
   ;; Evaluates Dawson's odd, real integral without squaring large arguments.
   (def specfn-dawson ((x f64)) -> (r/Result f64 str)
-    (if (n/finite? x) (n/finite-result (if (f64< x 0.0) (f64* -1.0 (dawson-pos (f64* -1.0 x))) (dawson-pos x)))
+    (if (finite? x) (finite-result (if (f64< x 0.0) (f64* -1.0 (dawson-pos (f64* -1.0 x))) (dawson-pos x)))
       (r/Err "dawson: non-finite argument")))
 
   ;; Euler-Maclaurin coefficients B_(2k)/(2k)! for k=1..12, in rising order.
@@ -121,12 +135,12 @@
   (def- zeta-sum ((s f64) (a f64) (k i64) (sum f64) (err f64)) -> f64
     (let* ((x (f64+ a (f64 k))) (p (m/pow x (f64* -1.0 s))) (q (f64/ s x)))
       (cond
-        ((not (n/finite? p)) p)
-        ((or (and (ieee/f64-ge x 9.0) (f64< q 0.5)) (fx>= k 24))
+        ((not (f64= (f64- p p) 0.0)) p)
+        ((or (and (or (f64> x 9.0) (f64= x 9.0)) (f64< q 0.5)) (fx>= k 24))
          (let ((integ (if (f64> p 2.2250738585072014e-308) (f64* p (f64/ x (f64- s 1.0)))
                         (f64/ (m/pow x (f64- 1.0 s)) (f64- s 1.0)))))
            (cond
-             ((ieee/f64-le (f64+ integ p) (f64* 6e-17 sum)) sum)
+             ((let ((ip (f64+ integ p)) (lim (f64* 6e-17 sum))) (or (f64< ip lim) (f64= ip lim))) sum)
              ((or (f64< q 0.75) (fx>= k 128))
               (f64+ sum (zeta-tail s x 1 (f64* q p) (f64+ integ (f64* 0.5 p)))))
              (t (zeta-add s a k sum err p)))))
@@ -135,11 +149,11 @@
   ;; Carries the rounding error of one direct term into the next iteration.
   (def- zeta-add ((s f64) (a f64) (k i64) (sum f64) (err f64) (u f64)) -> f64
     (let* ((v (f64- u err)) (z (f64+ sum v)))
-      (if (n/finite? z) (zeta-sum s a (fx+ k 1) z (f64- (f64- z sum) v)) z)))
+      (if (f64= (f64- z z) 0.0) (zeta-sum s a (fx+ k 1) z (f64- (f64- z sum) v)) z)))
 
   ;; Computes real Hurwitz zeta in its absolutely convergent domain.
   (def specfn-zeta ((s f64) (a f64)) -> (r/Result f64 str)
-    (if (and (n/finite? s) (n/finite? a) (f64> s 1.0) (f64> a 0.0)) (n/finite-result (zeta-sum s a 0 0.0 0.0))
+    (if (and (finite? s) (finite? a) (f64> s 1.0) (f64> a 0.0)) (finite-result (zeta-sum s a 0 0.0 0.0))
       (r/Err "zeta: expected s > 1 and a > 0")))
 
   ;; Specializes the Hurwitz series at a=1 (real s>1).
@@ -148,7 +162,7 @@
   ;; Uses the digamma asymptotic series only after shifting into its stable region.
   (def- digamma ((x f64) (sum f64)) -> f64
     (if (f64< x 14.0) (digamma (f64+ x 1.0) (f64- sum (f64/ 1.0 x)))
-      (let* ((v (f64/ 1.0 x)) (z (n/square v))
+      (let* ((v (f64/ 1.0 x)) (z (f64* v v))
              (p (horner z 0.08333333333333333 -0.008333333333333333 0.003968253968253968 -0.004166666666666667
                   0.007575757575757576 -0.021092796092796092 0.08333333333333333 -0.4432598039215686)))
         (f64+ (f64- (m/log x) (f64+ (f64* 0.5 v) (f64* z p))) sum))))
@@ -165,29 +179,29 @@
   ;; Applies the differentiated reflection formula after reducing the cotangent to a half period.
   (def- poly-reflect ((j i64) (x f64) (f f64)) -> f64
     (let* ((d (cond ((f64< f -0.5) (f64+ f 1.0)) ((f64> f 0.5) (f64- f 1.0)) (t f)))
-           (a (f64* 3.141592653589793 d)) (c (if (f64= (n/abs d) 0.5) 0.0 (f64/ (m/cos a) (m/sin a))))
+           (a (f64* 3.141592653589793 d)) (c (if (f64= (fabs d) 0.5) 0.0 (f64/ (m/cos a) (m/sin a))))
            (p (poly-pos j (f64- 1.0 x))) (s (if (fx= (fxand j 1) 1) -1.0 1.0)))
       (f64- (f64* s p) (f64* (m/pow 3.141592653589793 (f64 (fx+ j 1))) (cot-derivative j c)))))
 
   ;; Evaluates digamma and its first ten derivatives, reflecting negative nonintegers.
   (def specfn-polygamma ((j int) (x f64)) -> (r/Result f64 str)
     (cond
-      ((not (and (fixnump j) (fx>= j 0) (fx<= j 10) (n/finite? x))) (r/Err "polygamma: invalid order or argument"))
-      ((f64> x 0.0) (n/finite-result (poly-pos j x)))
+      ((not (and (fixnump j) (fx>= j 0) (fx<= j 10) (finite? x))) (r/Err "polygamma: invalid order or argument"))
+      ((f64> x 0.0) (finite-result (poly-pos j x)))
       (t (let ((f (f64- x (ieee/f64-trunc x))))
-           (if (f64= f 0.0) (r/Err "polygamma: nonpositive integer pole") (n/finite-result (poly-reflect j x f)))))))
+           (if (f64= f 0.0) (r/Err "polygamma: nonpositive integer pole") (finite-result (poly-reflect j x f)))))))
 
   ;; Rejects unbounded degree before the recurrence and any fixnum narrowing.
-  (def- degree? ((k int) (x f64)) -> bool (and (fixnump k) (fx>= k 0) (fx<= k 100000) (n/finite? x)))
+  (def- degree? ((k int) (x f64)) -> bool (and (fixnump k) (fx>= k 0) (fx<= k 100000) (finite? x)))
 
   ;; Validates classical real weight parameters; the cap keeps recurrence coefficient products in range.
-  (def- weight? ((x f64)) -> bool (and (f64> x -1.0) (ieee/f64-le x 1e100)))
+  (def- weight? ((x f64)) -> bool (and (f64> x -1.0) (or (f64< x 1e100) (f64= x 1e100))))
 
   ;; Rearranges the Jacobi recurrence before multiplying by x. Shifted weight
   ;; parameters preserve the small denominator at alpha,beta close to -1.
   (def- jacobi-step ((k i64) (end i64) (ap f64) (bp f64) (ab f64) (x f64) (prev f64) (cur f64)) -> f64
     (cond
-      ((or (fx> k end) (not (n/finite? cur))) cur)
+      ((or (fx> k end) (not (f64= (f64- cur cur) 0.0))) cur)
       (t (let* ((j (f64 k)) (j2 (f64- j 2.0)) (s (f64+ ap bp)) (d (f64+ j2 s))
                 (u (f64+ (f64* 2.0 j2) s)) (v (f64+ u 2.0))
                 (w (f64/ (f64+ u 1.0) (f64* 2.0 j)))
@@ -205,14 +219,14 @@
       ((fx= k 0) (r/Ok 1.0))
       (t (let* ((ap (f64+ 1.0 a)) (bp (f64+ 1.0 b)) (ab (f64- a b))
                 (p1 (f64+ (f64* 0.5 ab) (f64* (f64* 0.5 (f64+ ap bp)) x))))
-           (n/finite-result (jacobi-step 2 k ap bp ab x 1.0 p1))))))
+           (finite-result (jacobi-step 2 k ap bp ab x 1.0 p1))))))
 
   ;; Evaluates the Legendre normalization as a zero-weight Jacobi polynomial.
   (def specfn-legendre ((k int) (x f64)) -> (r/Result f64 str) (specfn-jacobi k 0.0 0.0 x))
 
   ;; Shares the scalar recurrence machinery for Chebyshev, Hermite and Laguerre.
   (def- polynomial-step ((kind i64) (k i64) (end i64) (a f64) (x f64) (prev f64) (cur f64)) -> f64
-    (if (or (fx>= k end) (not (n/finite? cur))) cur
+    (if (or (fx>= k end) (not (f64= (f64- cur cur) 0.0))) cur
       (let* ((j (f64 k))
              (y (case kind
                   ((0) (f64- (f64* (f64* 2.0 x) cur) prev))
@@ -224,7 +238,7 @@
   ;; Checks the common recurrence domain without narrowing on entry.
   (def- polynomial ((kind i64) (k int) (a f64) (x f64) (p1 f64)) -> (r/Result f64 str)
     (if (and (degree? k x) (fixnump k))
-      (if (fx= k 0) (r/Ok 1.0) (n/finite-result (polynomial-step kind 1 k a x 1.0 p1)))
+      (if (fx= k 0) (r/Ok 1.0) (finite-result (polynomial-step kind 1 k a x 1.0 p1)))
       (r/Err "orthogonal polynomial: invalid degree or argument")))
 
   ;; Evaluates the Chebyshev polynomial of the first kind, T_n.
@@ -239,7 +253,7 @@
   ;; Carries the first difference of consecutive Laguerre values as an independent state.
   ;; This avoids repeatedly reconstructing a small difference when x is close to zero.
   (def- laguerre-step ((k i64) (end i64) (a f64) (x f64) (cur f64) (delta f64)) -> f64
-    (if (or (fx>= k end) (not (n/finite? cur))) cur
+    (if (or (fx>= k end) (not (f64= (f64- cur cur) 0.0))) cur
       (let* ((j (f64 k)) (v (f64/ (f64- (f64* (f64+ j a) delta) (f64* x cur)) (f64+ j 1.0))))
         (laguerre-step (fx+ k 1) end a x (f64+ cur v) v))))
 
@@ -247,7 +261,7 @@
   (def specfn-laguerre ((k int) (a f64) (x f64)) -> (r/Result f64 str)
     (if (and (degree? k x) (fixnump k) (weight? a))
       (if (fx= k 0) (r/Ok 1.0)
-        (let ((d (f64- a x))) (n/finite-result (laguerre-step 1 k a x (f64+ 1.0 d) d))))
+        (let ((d (f64- a x))) (finite-result (laguerre-step 1 k a x (f64+ 1.0 d) d))))
       (r/Err "Laguerre polynomial: invalid degree or weight parameter")))
 
   ;; Supplies the kth diagonal entry in the orthonormal Jacobi multiplication operator.
@@ -301,17 +315,17 @@
 
   ;; Computes weights from the first component of each normalized eigenvector.
   (def- gauss-weights ((vecs f64-vec) (mass f64) (i i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i (len out)) out (gauss-weights vecs mass (fx+ i 1) (put out i (f64* mass (n/square (at vecs i)))))))
+    (if (fx= i (len out)) out (gauss-weights vecs mass (fx+ i 1) (put out i (f64* mass (let ((e (at vecs i))) (f64* e e)))))))
 
   ;; Uses the dense symmetric eigensolver to construct sorted nodes and weights, with a bounded matrix extent.
   (def specfn-gauss ((kind sym) (k int) (a f64) (b f64)) -> (r/Result (pair f64-vec f64-vec) str)
-    (if (not (and (fixnump k) (fx> k 0) (fx<= k 256) (n/finite? a) (n/finite? b)
-                  (cond ((eq kind 'jacobi) (and (weight? a) (weight? b) (ieee/f64-le a 1000.0) (ieee/f64-le b 1000.0)))
-                        ((eq kind 'laguerre) (and (weight? a) (ieee/f64-le a 170.0)))
+    (if (not (and (fixnump k) (fx> k 0) (fx<= k 256) (finite? a) (finite? b)
+                  (cond ((eq kind 'jacobi) (and (weight? a) (weight? b) (or (f64< a 1000.0) (f64= a 1000.0)) (or (f64< b 1000.0) (f64= b 1000.0))))
+                        ((eq kind 'laguerre) (and (weight? a) (or (f64< a 170.0) (f64= a 170.0))))
                         (t (or (eq kind 'hermite) (eq kind 'chebyshev-t) (eq kind 'chebyshev-u))))))
       (r/Err "Gaussian quadrature: invalid family, degree, or parameters")
       (let ((mass (gauss-mass kind a b)))
-        (if (not (and (n/finite? mass) (f64> mass 0.0))) (r/Err "Gaussian quadrature: unrepresentable zeroth moment")
+        (if (not (and (finite? mass) (f64> mass 0.0))) (r/Err "Gaussian quadrature: unrepresentable zeroth moment")
           (match (la/mat-new k k (gauss-matrix kind a b 0 k (f64-vec-make (fx* k k) 0.0)))
             ((r/Err e) (r/Err e))
             ((r/Ok j) (match (la/sym-eig j)
