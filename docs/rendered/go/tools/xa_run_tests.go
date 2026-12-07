@@ -2866,6 +2866,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/bvp_colloc/alien_arm.aln",
+		"bench/bvp_colloc/run.aln",
 		"bench/sat/run.aln",
 		"bench/sat/sat_alien.aln",
 		"bench/sat/dlx_alien.aln",
@@ -3054,6 +3056,10 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_specfn_edge_test.aln",
 		"tests/exp_quad_cubature_test.aln",
 		"tests/exp_quad_cubature_edge_test.aln",
+		"tests/exp_bvp_colloc_test.aln",
+		"tests/exp_bvp_colloc_edge_test.aln",
+		"tests/exp_specfn_test.aln",
+		"tests/exp_specfn_edge_test.aln",
 		"tests/exp_pcloud_icp_test.aln",
 		"tests/exp_pcloud_icp_edge_test.aln",
 		"tests/exp_pcloud_scaling_test.aln",
@@ -4137,6 +4143,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 // local
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
+		xrtCmdJob(
+			"exp-bvp-colloc-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"bvp_colloc"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"exp-specfn-test",
 			"",
