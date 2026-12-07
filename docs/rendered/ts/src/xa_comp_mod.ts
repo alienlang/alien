@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 194 fns, 0 structs | 15 effectful]
+// [Alien pure view (ts) | 196 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1603,14 +1603,44 @@ export function xaParseUintUntil(s: unknown, i: unknown, n: unknown, endCh: unkn
   }
 }
 
-/** Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>xclo_lam_f<fid>_*`), or `nil`. */
+/** Advance `i` past contiguous ASCII decimal digits in `s` up to `n`. */
+export function xaSkipDigits(s: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) &&
+    al_truthy((() => {
+      const c = al_at(s, i);
+      return (al_bool((c >= 48n)) && al_bool((c <= 57n)));
+    })()))) {
+    return xaSkipDigits(s, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Skip an optional parallel-chunk prefix `_c<digits>_` starting at `pos` in `lbl`, returning the index after it. */
+export function xaSkipChunkPfx(lbl: unknown, pos: unknown, n: unknown): unknown {
+  if (((al_wrap((n - pos)) >= 4n) && al_truthy(stringEqAt(lbl, pos, "_c")))) {
+    const p = xaSkipDigits(lbl, al_wrap((pos + 2n)), n);
+    if (((p > al_wrap((pos + 2n))) && (p < n) && (al_at(lbl, p) === 95n))) {
+      return al_wrap((p + 1n));
+    } else {
+      return pos;
+    }
+  } else {
+    return pos;
+  }
+}
+
+/** Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>[_c<k>_]xclo_lam_f<fid>_*`), or `nil`. */
 export function xaParseLamBtblFid(lbl: unknown, objpfx: unknown): unknown {
   const pl = al_len(objpfx);
   const n = al_len(lbl);
-  if (((n >= al_wrap((pl + 12n))) &&
-    ((pl === 0n) || al_truthy(stringEqAt(lbl, 0n, objpfx))) &&
-    al_truthy(stringEqAt(lbl, pl, "xclo_lam_f")))) {
-    return xaParseUintUntil(lbl, al_wrap((pl + 10n)), n, 95n, 0n, null);
+  if (((n >= al_wrap((pl + 12n))) && ((pl === 0n) || al_truthy(stringEqAt(lbl, 0n, objpfx))))) {
+    const p = xaSkipChunkPfx(lbl, pl, n);
+    if (((al_wrap((n - p)) >= 12n) && al_truthy(stringEqAt(lbl, p, "xclo_lam_f")))) {
+      return xaParseUintUntil(lbl, al_wrap((p + 10n)), n, 95n, 0n, null);
+    } else {
+      return null;
+    }
   } else {
     return null;
   }
