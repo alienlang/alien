@@ -5497,6 +5497,8 @@
       (verify-lib-air repo-dir alien tmp-dir (sh/path-join repo-dir "build/alien-ir-verify") mods)
       (run-reject-check repo-dir alien tmp-dir "seis-private-limits.aln" "seismology hides the raw limits constructor"
         "(import seis_ray :as s)\n(def main () (s/make-seislimits 8 64 32 8))\n" "not exported")
+      (run-modes repo-dir alien "seis_ray --strict-types --caps none" "tests/seis_ray_test.aln"
+        (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
       (transcript-parity repo-dir alien tmp-dir "seis_ray" "tests/seis_ray_test.aln")
       (seis-ray-edges repo-dir alien tmp-dir))))
 
