@@ -122,26 +122,39 @@
       ((f64< x 0.0) (cat "-" (js-pos-num-to-str (f64- 0.0 x))))
       (t (js-pos-num-to-str x))))
 
-  ;; ES `%` on numbers: the remainder takes the dividend's sign (-7 % 3 is -1); NaN when the dividend is infinite or
-  ;; an operand is NaN, the dividend when the divisor is infinite, and 0 for a zero divisor (as `/` does here).
+  ;; Largest d * 2^k (k >= 0) not above x, for finite d > 0 and d <= x: doubling is exact until it would pass x, and a
+  ;; doubling past the largest double overflows to Infinity, which is above every finite x.
+  (def- js-fmod-top ((d f64) (x f64)) -> f64
+    (let ((d2 (f64* d 2.0)))
+      (if (f64> d2 x) d (js-fmod-top d2 x))))
+
+  ;; Remainder of r < 2d by y, where d = y * 2^k: subtracts d when it fits, then halves d down to y. Each r - d is
+  ;; exact (d <= r < 2d, Sterbenz's lemma) and every halving undoes an exact doubling, so the result is the true
+  ;; remainder for any exponent gap (at most about 2,100 steps between 2^-1074 and 2^1024).
+  (def- js-fmod-down ((r f64) (d f64) (y f64)) -> f64
+    (let ((r1 (if (f64< r d) r (f64- r d))))
+      (if (f64> d y) (js-fmod-down r1 (f64* d 0.5) y) r1)))
+
+  ;; ES `%` on numbers (Number::remainder, IEEE-754 fmod): NaN when an operand is NaN, the dividend is infinite or the
+  ;; divisor is zero; the dividend when the divisor is infinite or the dividend is zero; otherwise the exact
+  ;; a - b * trunc(a / b) with the dividend's sign (-7 % 3 is -1, -4 % 2 is -0), so |a % b| < |b| at every magnitude
+  ;; (1e17 % 11 is 10, 1 % 0.1 is 0.09999999999999995, a quotient past 2^1024 no longer returns a).
   (def- js-rem ((a f64) (b f64)) -> f64
     (cond
-      ((f64= b 0.0) 0.0)
-      ((or (not (f64= a a)) (not (f64= b b)) (f64> a 1.7976931348623157e308) (f64< a -1.7976931348623157e308))
+      ((or (not (f64= a a)) (not (f64= b b)) (f64> a 1.7976931348623157e308) (f64< a -1.7976931348623157e308)
+           (f64= b 0.0))
        (f64/ 0.0 0.0))
-      ((or (f64> b 1.7976931348623157e308) (f64< b -1.7976931348623157e308)) a)
+      ((or (f64> b 1.7976931348623157e308) (f64< b -1.7976931348623157e308) (f64= a 0.0)) a)
       ((and (js-safe-int? a) (js-safe-int? b))
        (let* ((ia (int a))
               (ib (int b))
               (m (mod (if (< ia 0) (- 0 ia) ia) (if (< ib 0) (- 0 ib) ib))))
-         (if (< ia 0) (f64 (- 0 m)) (f64 m))))
+         (if (< ia 0) (f64* -1.0 (f64 m)) (f64 m))))
       (t
-       ;; a - b * trunc(a / b); a quotient past 2^53 is already integral (approximate there, never raising).
-       (let* ((q (f64/ a b))
-              (tq (cond ((js-small? q) (f64 (int q)))
-                        ((f64< (f64- q q) 1.0) q)
-                        (t 0.0))))
-         (f64- a (f64* b tq))))))
+       (let* ((x (if (f64< a 0.0) (f64- 0.0 a) a))
+              (y (if (f64< b 0.0) (f64- 0.0 b) b))
+              (r (if (f64< x y) x (js-fmod-down x (js-fmod-top y x) y))))
+         (if (f64< a 0.0) (f64* -1.0 r) r)))))
 
   ;; Index of an array element named by the number x, or -1 unless x is an integer in [0, n).
   (def- js-array-index ((x f64) (n i64)) -> i64
