@@ -168,7 +168,10 @@
              (dxy (f64+ (math/pow x (f64- y 1.0)) (f64* dx lx))))
         (make-rule v dx dy dxx dxy (f64* dy lx)))))
 
-  ;; A fixed exponent permits integer powers on negative bases and finite derivatives at zero.
+  ;; A fixed exponent permits integer powers on negative bases and finite derivatives at zero. The second partial scales
+  ;; x^(y-2) by y (y-1), which is exact for the usual integer and half-integer exponents; once that product overflows
+  ;; (|y| > 1.3e154, so x^(y-2) is 0, 1 or infinite) it is formed as y ((y-1) x^(y-2)), the order power uses, so an
+  ;; underflowed power gives 0 instead of inf * 0 = NaN.
   (def- power-fixed ((x f64) (y f64)) -> Rule
     (cond
       ((f64= y 0.0) (one 1.0 0.0 0.0))
@@ -178,8 +181,8 @@
        (cond ((f64> y 2.0) (one 0.0 0.0 0.0))
              ((f64> y 1.0) (one 0.0 0.0 (bits->f64 9218868437227405312)))
              (t (invalid))))
-      (t (let ((d (f64* y (math/pow x (f64- y 1.0)))))
-           (one (math/pow x y) d (f64* (f64* y (f64- y 1.0)) (math/pow x (f64- y 2.0))))))))
+      (t (let* ((d (f64* y (math/pow x (f64- y 1.0)))) (v (math/pow x y)) (p (math/pow x (f64- y 2.0))) (c (f64* y (f64- y 1.0))))
+           (one v d (if (finite-i c) (f64* c p) (f64* y (f64* (f64- y 1.0) p))))))))
 
   ;; Scaled angle partials avoid overflow from x*x+y*y. Arguments are (y,x).
   (def- angle ((y f64) (x f64)) -> Rule
