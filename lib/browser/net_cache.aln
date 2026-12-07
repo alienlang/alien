@@ -29,7 +29,7 @@
           SseEvent make-sseevent sseevent-p sseevent-id sseevent-event sseevent-data
           sse-parse-events
           ws-url-allowed? sse-url-allowed?
-          pool-partition-key pool-partitions-disjoint?)
+          pool-partition-key site-pool-key pool-partitions-disjoint?)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -540,7 +540,8 @@
 
   ;; Pure site-partitioned connection pool key: `(top-origin, proto, host, port)`.
   ;; Fails closed (returns nil) on opaque top origins, unsupported schemes, invalid ports, or NUL/CRLF bytes
-  ;; so cross-site tabs NEVER coalesce TCP/H2/QUIC sockets or share TLS session tickets!
+  ;; so cross-site tabs NEVER coalesce TCP/H2/QUIC sockets or share TLS session tickets! Fields are joined by real
+  ;; NUL bytes (no origin, proto or checked host holds one), so distinct tuples never map to one key.
   (def pool-partition-key ((top-origin u/Origin) (proto str) (host str) (port i64)) -> (? str)
     (let ((ok-proto (or (equal proto "http") (equal proto "https")
                         (equal proto "h2c") (equal proto "h2") (equal proto "h3"))))
@@ -552,7 +553,13 @@
               (>= (bytes-find-byte host 0 13) 0)
               (>= (bytes-find-byte host 0 10) 0))
         nil
-        (cat (u/origin-to-str top-origin) "\x00" proto "\x00" host ":" (str port)))))
+        (let ((nul (bytes-byte 0)))
+          (cat (u/origin-to-str top-origin) nul proto nul host ":" (str port))))))
+
+  ;; SitePool partition key `(top-origin, host)` joined by a NUL byte, which no serialized origin or parsed host
+  ;; contains, so two partitions never share an HttpPool (a "\x00" literal is the text "x00", which hosts can hold).
+  (def site-pool-key ((top-origin u/Origin) (host str)) -> str
+    (cat (u/origin-to-str top-origin) (bytes-byte 0) host))
 
   ;; True iff two top-level origins MUST use strictly disjoint connection pools (always true if either is opaque!).
   (def pool-partitions-disjoint? ((top-a u/Origin) (top-b u/Origin)) -> bool
