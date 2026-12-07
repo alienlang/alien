@@ -107,6 +107,7 @@ static _Alignas(16) struct gate64 idt[256];
 static _Alignas(16) u8 rsp0_stacks[MAX_CPUS][16384];
 static _Alignas(16) u8 irq_stacks[MAX_CPUS][8192];
 static _Alignas(16) u8 df_stacks[MAX_CPUS][4096];
+static _Alignas(16) u8 nmi_stacks[MAX_CPUS][4096];
 static _Alignas(64) u8 st[ST_LEN];
 static _Alignas(64) u8 mbox[MBOX_LEN];
 static _Alignas(16) u8 mem_caps[8 * 32], mem_objs[8 * 16];
@@ -250,7 +251,7 @@ static int readline(char *line, size_t cap) {
 }
 static _Noreturn void poweroff(int failure) {
     while (!(in8(0x3fd) & 0x40)) pause();
-    out16(0x604, failure ? 0x2001 : 0x2000);
+    out16(G_SHUTDOWN_PORT, failure ? 0x2001 : 0x2000);
     for (;;) __asm__ volatile("cli; hlt");
 }
 static _Noreturn void panic(const char *why) {
@@ -276,7 +277,7 @@ static void idt_init(void) {
                                           isr_16, isr_17, isr_18, isr_19, isr_20, isr_21};
     for (unsigned v = 0; v < 256; ++v) set_gate(v, isr_other, 0);
     for (unsigned v = 0; v < 22; ++v) set_gate(v, exc[v], 0);
-    set_gate(2, isr_2, 1);
+    set_gate(2, isr_2, 3); /* NMI must not overwrite a double-fault frame. */
     set_gate(8, isr_8, 1);
     /* Timer, shootdown and kick share IST2: interrupt gates never nest them on one CPU. */
     set_gate(VEC_TIMER, isr_48, 2);
@@ -329,15 +330,20 @@ static void protect_kernel(void) {
 }
 /* Read back live CR0, CR4 and IA32_EFER on the current CPU and publish the protection snapshot. */
 static void record_cpu_prot(struct percpu *p) {
-    u64 cr0, cr4;
-    __asm__ volatile("mov %%cr0, %0; mov %%cr4, %1" : "=r"(cr0), "=r"(cr4));
+    u64 gen = __atomic_load_n(&prot_req_gen, __ATOMIC_ACQUIRE);
+    /* A delayed or duplicate kick must not rewrite a snapshot after publishing its generation. */
+    if (__atomic_load_n(&p->prot_gen, __ATOMIC_RELAXED) == gen) return;
+    u64 cr0, cr3, cr4;
+    __asm__ volatile("mov %%cr0, %0; mov %%cr3, %1; mov %%cr4, %2" : "=r"(cr0), "=r"(cr3), "=r"(cr4));
     u64 efer = rdmsr(0xc0000080u);
     p->cr0 = cr0;
     p->cr4 = cr4;
     p->efer = efer;
-    p->prot_ok = ((cr0 & 0x1000aull) == 0x1000aull) && ((cr4 & cr4_prot_bits) == cr4_prot_bits) &&
-                 ((efer & 1ull) == 0) && kernel_pt0[0] == 0;
-    __atomic_store_n(&p->prot_gen, __atomic_load_n(&prot_req_gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    p->prot_ok = (cr0 & 0x8001000bull) == 0x8001000bull && /* PG | WP | TS | MP | PE */
+                 (cr4 & (cr4_prot_bits | 0x20ull)) == (cr4_prot_bits | 0x20ull) && /* PAE */
+                 (efer & 0xc01ull) == 0xc00ull && /* NXE | LMA, no SCE */
+                 cr3 == (u64)(uintptr_t)kernel_pml4 && kernel_pt0[0] == 0;
+    __atomic_store_n(&p->prot_gen, gen, __ATOMIC_RELEASE);
 }
 static void cpu_init(unsigned c) {
     struct percpu *p = &percpu[c];
@@ -351,6 +357,7 @@ static void cpu_init(unsigned c) {
     t->rsp[0] = (u64)(uintptr_t)(rsp0_stacks[c] + sizeof rsp0_stacks[c]);
     t->ist[0] = (u64)(uintptr_t)(df_stacks[c] + sizeof df_stacks[c]);
     t->ist[1] = (u64)(uintptr_t)(irq_stacks[c] + sizeof irq_stacks[c]);
+    t->ist[2] = (u64)(uintptr_t)(nmi_stacks[c] + sizeof nmi_stacks[c]);
     t->iomap = sizeof *t;
     u64 *g = gdt[c];
     g[0] = 0;
@@ -383,7 +390,6 @@ static void cpu_init(unsigned c) {
     cr0 |= 0x1000aull; /* WP | TS | MP */
     cr4 |= cr4_prot_bits;
     __asm__ volatile("mov %0, %%cr0; mov %1, %%cr4" : : "r"(cr0), "r"(cr4) : "memory");
-    record_cpu_prot(p);
     wrmsr(0xc0000101, (u64)(uintptr_t)p); /* IA32_GS_BASE */
     wrmsr(0xc0000102, 0);                 /* IA32_KERNEL_GS_BASE: the Ring-3 GS base */
     u64 self, idx;
@@ -474,11 +480,11 @@ static void timer_tick(u64 *f, int eoi) {
     u64 t0 = rdtsc();
     unsigned c = cpu_id();
     struct percpu *p = &percpu[c];
+    spin_lock(&sched_lock);
     if (c == 0 && sched_deadline && t0 >= sched_deadline) {
         sched_deadline = 0;
         __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
     }
-    spin_lock(&sched_lock);
     i64 next = sched_tick(st, ST_LEN, f, CTX_BYTES, c);
     u64 cr3 = next >= 0 ? dom_cr3(next) : (u64)(uintptr_t)kernel_pml4;
     spin_unlock(&sched_lock);
@@ -541,15 +547,17 @@ void trap_dispatch(u64 *f) {
         ++percpu[cpu_id()].kicks;
         record_cpu_prot(&percpu[cpu_id()]);
         lapic_eoi(LAPIC, LAPIC_LEN);
-        if (percpu[cpu_id()].timer_on) timer_tick(f, 0);
+        if (__atomic_load_n(&percpu[cpu_id()].timer_on, __ATOMIC_ACQUIRE)) timer_tick(f, 0);
     } else if (vec == VEC_SPURIOUS) {
     } else if (vec < 32 && (f[F_CS] & 3) == 3) domain_fault(f, vec);
     else kernel_trap(f);
 }
 static void start_timer(struct percpu *p, u64 count) {
+    /* The caller has interrupts disabled until both the timer and accounting are ready. */
+    if (!count || count > 0xffffffffull || lapic_timer(LAPIC, LAPIC_LEN, LVT_PERIODIC | VEC_TIMER, (i64)count) != 0)
+        panic("cannot start LAPIC timer");
     __atomic_store_n(&p->stopped, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&p->timer_on, 1, __ATOMIC_RELEASE);
-    lapic_timer(LAPIC, LAPIC_LEN, LVT_PERIODIC | VEC_TIMER, (i64)count);
 }
 /* Idle loop of every AP: wakes on IPIs, starts its own LAPIC timer when the BSP posts a new command. */
 static _Noreturn void ap_idle(struct percpu *p) {
@@ -611,12 +619,14 @@ static void st_reset(void) {
 }
 /* Posts a timer start to the APs in `mask` (each programs its own LAPIC) and kicks them out of HLT. */
 static void start_aps(u32 mask, u64 count) {
+    if (!count || count > 0xffffffffull) panic("AP timer count out of range");
     for (unsigned c = 1; c < ncpu; ++c)
         if (mask & (1u << c)) __atomic_store_n(&percpu[c].stopped, 0, __ATOMIC_RELAXED);
     sched_count = ((u64)mask << 32) | count;
     __atomic_store_n(&sched_cmd, (sched_cmd | 1) + 2, __ATOMIC_RELEASE);
     for (unsigned c = 1; c < ncpu; ++c)
-        if (mask & (1u << c)) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
+        if ((mask & (1u << c)) && ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK) != 0)
+            panic("scheduler start IPI");
 }
 static int wait_stopped(u32 mask, u64 ms) {
     u64 t0 = rdtsc();
@@ -626,7 +636,7 @@ static int wait_stopped(u32 mask, u64 ms) {
         while (!__atomic_load_n(&percpu[c].stopped, __ATOMIC_ACQUIRE) ||
                __atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE) ||
                (c > 0 && __atomic_load_n(&percpu[c].seen_cmd, __ATOMIC_ACQUIRE) != want_cmd)) {
-            if (c) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
+            if (c && ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK) != 0) return 0;
             delay_us(50);
             if (rdtsc() - t0 > ms * tsc_khz) return 0;
         }
@@ -649,7 +659,8 @@ static void cmd_smp(void) {
     print("\n");
 }
 static void cmd_prot(void) {
-    const u64 nx = 1ull << 63;
+    const u64 nx = 1ull << 63, addr = 0x000ffffffffff000ull;
+    const u64 perm = nx | 0x87ull; /* NX | PS/PAT | U | W | P, excluding hardware A/D bits. */
     u64 want_gen = __atomic_add_fetch(&prot_req_gen, 1, __ATOMIC_RELEASE);
     record_cpu_prot(&percpu[0]);
     for (unsigned c = 1; c < ncpu; ++c) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
@@ -672,29 +683,33 @@ static void cmd_prot(void) {
     u64 leaves_lo = leaves_vma & ~4095ull;
     u64 leaves_hi = (u64)(uintptr_t)__alien_leaves_end;
     int has_leaves = leaves_hi > leaves_vma;
-    int wx_ok = page0_ok;
+    int wx_ok = page0_ok &&
+                (kernel_pml4[0] & (addr | perm)) == ((u64)(uintptr_t)kernel_pdpt | 3) &&
+                (kernel_pdpt[0] & (addr | perm)) == ((u64)(uintptr_t)kernel_pd | 3) &&
+                (kernel_pdpt[3] & (addr | perm)) == ((u64)(uintptr_t)kernel_pd_mmio | 3) &&
+                (kernel_pd[0] & (addr | perm)) == ((u64)(uintptr_t)kernel_pt0 | 3) &&
+                (kernel_pd[2] & (addr | perm)) == ((u64)(uintptr_t)kernel_pt2 | 3);
     for (u64 i = 1; i < 512; ++i) {
         u64 pa = i * 4096ull, e = kernel_pt0[i];
         int exec = (pa == G_AP_TRAMP) || (pa >= text_lo && pa < text_hi);
         int ro = pa >= text_hi && pa < ro_hi;
         u64 want = exec ? 0ull : ro ? nx : (2ull | nx);
-        if ((e & (2ull | nx)) != want) wx_ok = 0;
+        if ((e & (addr | perm)) != (pa | want | 1)) wx_ok = 0;
     }
     for (u64 i = 0; i < 512; ++i) {
         u64 pa = 0x400000ull + i * 4096ull, e = kernel_pt2[i];
         int exec = has_leaves && pa >= leaves_lo && pa < leaves_hi;
         u64 want = exec ? 0ull : (2ull | nx);
-        if ((e & (2ull | nx)) != want) wx_ok = 0;
+        if ((e & (addr | perm)) != (pa | want | 1)) wx_ok = 0;
     }
-    if ((kernel_pd[1] & nx) == 0) wx_ok = 0;
-    for (unsigned i = 3; i < 512; ++i)
-        if ((kernel_pd[i] & nx) == 0) wx_ok = 0;
-    for (unsigned i = 0; i < 512; ++i)
-        if ((kernel_pd_mmio[i] & nx) == 0) wx_ok = 0;
-    int cr0_ts_all = 1, cr4_all = 1, no_sce_all = 1, prot_all = 1;
-    int smep_all = (cr4_prot_bits & (1ull << 20)) != 0;
-    int smap_all = (cr4_prot_bits & (1ull << 21)) != 0;
-    for (unsigned c = 0; c < ncpu; ++c) {
+    for (u64 i = 1; i < 512; ++i)
+        if (i != 2 && (kernel_pd[i] & (addr | perm)) != ((i << 21) | nx | 0x83ull)) wx_ok = 0;
+    for (u64 i = 0; i < 512; ++i)
+        if ((kernel_pd_mmio[i] & (addr | perm)) != ((0xc0000000ull + (i << 21)) | nx | 0x83ull)) wx_ok = 0;
+    int cr0_ts_all = synced, cr4_all = synced, no_sce_all = synced, prot_all = synced;
+    int smep_all = synced && (cr4_prot_bits & (1ull << 20)) != 0;
+    int smap_all = synced && (cr4_prot_bits & (1ull << 21)) != 0;
+    for (unsigned c = 0; synced && c < ncpu; ++c) {
         u64 c0 = percpu[c].cr0, c4 = percpu[c].cr4, ef = percpu[c].efer;
         if ((c0 & 0x1000aull) != 0x1000aull) cr0_ts_all = 0;
         if ((c4 & cr4_prot_bits) != cr4_prot_bits) cr4_all = 0;
@@ -703,7 +718,10 @@ static void cmd_prot(void) {
         if ((ef & 1ull) != 0) no_sce_all = 0;
         if (!percpu[c].prot_ok) prot_all = 0;
     }
-    int ok = synced && page0_ok && wx_ok && cr0_ts_all && cr4_all && no_sce_all && prot_all;
+    int nmi_ist = idt[2].ist == 3;
+    for (unsigned c = 0; c < ncpu; ++c)
+        if (tss[c].ist[2] != (u64)(uintptr_t)(nmi_stacks[c] + sizeof nmi_stacks[c])) nmi_ist = 0;
+    int ok = synced && page0_ok && wx_ok && cr0_ts_all && cr4_all && no_sce_all && prot_all && nmi_ist;
     print(ok ? "prot ok" : "prot fail");
     kv("cpus", ncpu);
     kv("cr0_ts", (u64)cr0_ts_all);
@@ -711,6 +729,7 @@ static void cmd_prot(void) {
     kv("smap", (u64)smap_all);
     kv("wx", (u64)wx_ok);
     kv("no_sce", (u64)no_sce_all);
+    kv("nmi_ist", (u64)nmi_ist);
     print(" page0=");
     print(page0_ok ? "unmapped" : "mapped");
     print("\n");
@@ -807,9 +826,14 @@ static int wait_until(volatile const u64 *word, u64 at_least, u64 ms) {
 }
 static int wait_faulted(unsigned d, u64 ms) {
     u64 t0 = rdtsc();
-    while (__atomic_load_n((const volatile u32 *)(st + ST_DOM(d) + D_STATE), __ATOMIC_ACQUIRE) != DS_FAULTED)
+    for (;;) {
+        spin_lock(&sched_lock);
+        int faulted = g32(st, ST_DOM(d) + D_STATE) == DS_FAULTED;
+        spin_unlock(&sched_lock);
+        if (faulted) return 1; /* The caller alone can re-arm this domain. */
         if (rdtsc() - t0 > ms * tsc_khz) return 0;
-    return 1;
+        pause();
+    }
 }
 /* Re-mints every probe's capability to the shared frame, maps it again and restarts the probes. */
 static void shoot_arm(unsigned nprobe) {
@@ -919,10 +943,16 @@ static void cmd_shoot(u64 iters) {
         if (s > stale) stale = s;
         faults += nprobe;
         if (s > 1) panic("stale TLB read after the shootdown acknowledgement");
-        shoot_arm(nprobe);
+        if (i + 1 < iters) shoot_arm(nprobe);
     }
+    spin_lock(&sched_lock);
     __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
+    spin_unlock(&sched_lock);
     if (!wait_stopped(apmask, 2000)) panic("an AP did not stop its scheduler");
+    for (unsigned d = 0; d < nprobe; ++d)
+        if (g32(st, ST_DOM(d) + D_STATE) != DS_FAULTED || g64(dom_pt(d), ((U_SHARED >> 12) & 511) * 8) != 0 ||
+            cap_check(mem_caps, sizeof mem_caps, mem_objs, sizeof mem_objs, d, 1) != 0)
+            panic("probe re-armed after the final shootdown");
     u64 acks = 0;
     for (unsigned c = 1; c < ncpu; ++c) acks += percpu[c].shoot_ipis;
     print("shoot result=ok");
@@ -932,6 +962,7 @@ static void cmd_shoot(u64 iters) {
     kv("faults", faults);
     kv("ipis", acks);
     kv("stale_max", stale);
+    kv("final_revoked", 1);
     print_stats("full", full, (unsigned)iters);
     print_stats("ipi", ipi, (unsigned)iters);
     print("\n");
@@ -1078,6 +1109,11 @@ static void dispatch(char *line) {
         print("trap: csum_add over a truncated slice\n");
         csum_fold(csum_add(NETP, 64, 60, 8, 0));
         print("error: the out-of-bounds access returned\n");
+    } else if (eq(cmd, "nmi-test")) {
+        /* Exercise the fatal vector and its IST gate without injecting an asynchronous event. */
+        print("nmi-test: entering fatal handler\n");
+        __asm__ volatile("int $2" ::: "memory");
+        panic("NMI handler returned");
     } else if (eq(cmd, "halt")) {
         print("halt\n");
         poweroff(0);
@@ -1093,6 +1129,11 @@ _Noreturn void kernel_main(void) {
     out8(0xa1, 0xff);
     idt_init();
     protect_kernel();
+    /* The reference VMM supplies an enabled xAPIC at G_LAPIC and contiguous IDs starting at zero. */
+    u64 apic_base = rdmsr(0x1bu);
+    const u64 apic_base_mask = 0x000ffffffffff000ull | 0xc00ull; /* Address, enable and x2APIC bits. */
+    if ((apic_base & apic_base_mask) != (G_LAPIC | 0x800ull) || (lapic_read(0x20) >> 24) != 0)
+        panic("unexpected BSP xAPIC configuration");
     cpu_init(0);
     percpu[0].online = 1;
     lapic_calibrate();
