@@ -2741,7 +2741,11 @@ xa_be_x64_ddb_index(Xs, AfterTerm, AllM, AddrM, Dead, Tramps) ->
                         false -> AllM
                     end,
                     AddrM,
-                    Dead,
+                    case (al_truthy(AfterTerm) andalso
+                        ((Dead =:= nil orelse Dead =:= []) orelse (not (al_car(Dead) =:= 'unlabeled-dead')))) of
+                        true -> al_cons('unlabeled-dead', Dead);
+                        false -> Dead
+                    end,
                     Tramps
                 );
                 AlCase_2 when AlCase_2 =:= 7; AlCase_2 =:= 8 -> L_2 = al_nth(1, Ins),
@@ -2753,7 +2757,11 @@ xa_be_x64_ddb_index(Xs, AfterTerm, AllM, AddrM, Dead, Tramps) ->
                         false -> AllM
                     end,
                     AddrM,
-                    Dead,
+                    case (al_truthy(AfterTerm) andalso
+                        ((Dead =:= nil orelse Dead =:= []) orelse (not (al_car(Dead) =:= 'unlabeled-dead')))) of
+                        true -> al_cons('unlabeled-dead', Dead);
+                        false -> Dead
+                    end,
                     Tramps
                 );
                 AlCase_3 when AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 17; AlCase_3 =:= 47 -> L_3 = case (Op =< 16) of
@@ -2771,12 +2779,38 @@ xa_be_x64_ddb_index(Xs, AfterTerm, AllM, AddrM, Dead, Tramps) ->
                         true -> al_put(AddrM, L_3, true);
                         false -> AddrM
                     end,
-                    Dead,
+                    case (al_truthy(AfterTerm) andalso
+                        ((Dead =:= nil orelse Dead =:= []) orelse (not (al_car(Dead) =:= 'unlabeled-dead')))) of
+                        true -> al_cons('unlabeled-dead', Dead);
+                        false -> Dead
+                    end,
                     Tramps
                 );
-                AlCase_4 when AlCase_4 =:= 21; AlCase_4 =:= 60; AlCase_4 =:= 75 -> xa_be_x64_ddb_index(Rest, true, AllM, AddrM, Dead, Tramps);
+                AlCase_4 when AlCase_4 =:= 21; AlCase_4 =:= 60; AlCase_4 =:= 75 -> xa_be_x64_ddb_index(
+                    Rest,
+                    true,
+                    AllM,
+                    AddrM,
+                    case (al_truthy(AfterTerm) andalso
+                        ((Dead =:= nil orelse Dead =:= []) orelse (not (al_car(Dead) =:= 'unlabeled-dead')))) of
+                        true -> al_cons('unlabeled-dead', Dead);
+                        false -> Dead
+                    end,
+                    Tramps
+                );
                 AlCase_5 when AlCase_5 =:= 51; AlCase_5 =:= 191 -> xa_be_x64_ddb_index(Rest, AfterTerm, AllM, AddrM, Dead, Tramps);
-                _ -> xa_be_x64_ddb_index(Rest, nil, AllM, AddrM, Dead, Tramps)
+                _ -> xa_be_x64_ddb_index(
+                    Rest,
+                    nil,
+                    AllM,
+                    AddrM,
+                    case (al_truthy(AfterTerm) andalso
+                        ((Dead =:= nil orelse Dead =:= []) orelse (not (al_car(Dead) =:= 'unlabeled-dead')))) of
+                        true -> al_cons('unlabeled-dead', Dead);
+                        false -> Dead
+                    end,
+                    Tramps
+                )
             end
     end.
 
@@ -2835,6 +2869,11 @@ xa_be_x64_ddb_index_bs(Xs, AfterTerm, AllM, Sb, Lo, Hi, AddrM, Dead, Tramps) ->
                     false -> al_nth(1, Ins)
                 end,
                 TermP = ((Op =:= 7) orelse (Op =:= 8)),
+                Dead1_1 = case (al_truthy(AfterTerm) andalso
+                    ((Dead =:= nil orelse Dead =:= []) orelse (not (al_car(Dead) =:= 'unlabeled-dead')))) of
+                    true -> al_cons('unlabeled-dead', Dead);
+                    false -> Dead
+                end,
                 AddrM1 = case ((Op =:= 15) orelse (Op =:= 16) orelse (Op =:= 17) orelse (Op =:= 47)) of
                     true ->
                         case (al_truthy(xa_be_x64_peep_local_lbl_p(L_1)) andalso (not maps:is_key(L_1, AddrM))) of
@@ -2853,7 +2892,7 @@ xa_be_x64_ddb_index_bs(Xs, AfterTerm, AllM, Sb, Lo, Hi, AddrM, Dead, Tramps) ->
                             Lo,
                             Hi,
                             AddrM1,
-                            Dead,
+                            Dead1_1,
                             Tramps
                         );
                     false ->
@@ -2868,13 +2907,41 @@ xa_be_x64_ddb_index_bs(Xs, AfterTerm, AllM, Sb, Lo, Hi, AddrM, Dead, Tramps) ->
                             Lo,
                             Hi,
                             AddrM1,
-                            Dead,
+                            Dead1_1,
                             Tramps
                         )
                 end;
-                AlCase_2 when AlCase_2 =:= 21; AlCase_2 =:= 60; AlCase_2 =:= 75 -> xa_be_x64_ddb_index_bs(Rest, true, AllM, Sb, Lo, Hi, AddrM, Dead, Tramps);
+                AlCase_2 when AlCase_2 =:= 21; AlCase_2 =:= 60; AlCase_2 =:= 75 -> xa_be_x64_ddb_index_bs(
+                    Rest,
+                    true,
+                    AllM,
+                    Sb,
+                    Lo,
+                    Hi,
+                    AddrM,
+                    case (al_truthy(AfterTerm) andalso
+                        ((Dead =:= nil orelse Dead =:= []) orelse (not (al_car(Dead) =:= 'unlabeled-dead')))) of
+                        true -> al_cons('unlabeled-dead', Dead);
+                        false -> Dead
+                    end,
+                    Tramps
+                );
                 AlCase_3 when AlCase_3 =:= 51; AlCase_3 =:= 191 -> xa_be_x64_ddb_index_bs(Rest, AfterTerm, AllM, Sb, Lo, Hi, AddrM, Dead, Tramps);
-                _ -> xa_be_x64_ddb_index_bs(Rest, nil, AllM, Sb, Lo, Hi, AddrM, Dead, Tramps)
+                _ -> xa_be_x64_ddb_index_bs(
+                    Rest,
+                    nil,
+                    AllM,
+                    Sb,
+                    Lo,
+                    Hi,
+                    AddrM,
+                    case (al_truthy(AfterTerm) andalso
+                        ((Dead =:= nil orelse Dead =:= []) orelse (not (al_car(Dead) =:= 'unlabeled-dead')))) of
+                        true -> al_cons('unlabeled-dead', Dead);
+                        false -> Dead
+                    end,
+                    Tramps
+                )
             end
     end.
 
