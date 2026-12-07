@@ -2639,8 +2639,10 @@
              (slots i64 (call "rt_acr_mag_slot" 127616)))
         (if (or (== slots 0) (> nw 384) (u> (+ bm (shl nbw 3)) lim)) (ret 0))
         (let ((q i64 (call "rt_acr_dimg_scan" slots tc srsp used bm nbw lim otop act 1)))
-          ;; Only a matched image teaches rt_acr_dimg_hint its class: a fresh template stores no differing words.
-          (if (!= q 0)
+          ;; Only an unhinted matched image teaches rt_acr_dimg_hint its class: a fresh template stores no differing
+          ;; words, and a hinted block whose match already fit within its class (q <= lim) must not ratchet upward on
+          ;; the +31 B slack and strand all freed blocks of the current class.
+          (if (and (!= q 0) (== (shr (load i64 (i64->ptr blk) 56) 40) 0))
             (call-void "rt_acr_dimg_learn" (and (load i64 (i64->ptr blk) 56) 1099511627775) (shr (+ (- q blk) 31) 6)))
           (if (== q 0)
             (let ((nt i64 (call "rt_acr_stpl_new" tc srsp used otop act)))
