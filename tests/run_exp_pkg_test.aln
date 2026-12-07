@@ -5191,6 +5191,9 @@
     (scicomp-compiles repo-dir alien tmp-dir (list "ssm_kalman" "ssm_smoother" "ssm_fit"))
     (transcript-parity repo-dir alien tmp-dir "exp_ssm_kalman" "tests/exp_ssm_kalman_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_ssm_kalman review regressions" "tests/exp_ssm_kalman_review_test.aln")
+    (run-modes repo-dir alien "exp_ssm R77 diffuse residue regressions" "tests/exp_ssm_kalman_r77_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "SSM_R77_OK" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_ssm R77 diffuse residue regressions" "tests/exp_ssm_kalman_r77_regress_test.aln")
     (ssm-edge repo-dir alien tmp-dir)))
 
 ;; Exercises parser forgeries, wide integers and a 50,000-particle bank under both native heap sizes.

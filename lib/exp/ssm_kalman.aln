@@ -862,6 +862,42 @@
     (if (fx= i n) out
       (row-scales root n (f64-vec-set out i (d/mat-max-abs (ssm-slice root (fx* i n) n))) (fx+ i 1))))
 
+  ;; A factor column is cancellation residue when no entry clears the rank tolerance of its reference magnitude.
+  (def- residue-column? ((b f64-vec) (env f64-vec) (n i64) (j i64) (i i64)) -> bool
+    (or (fx= i n)
+      (let ((k (fx+ (fx* i n) j)))
+        (and (not (f64> (d/ctrl-abs (f64-vec-ref b k)) (f64* 1.0e-10 (f64-vec-ref env k))))
+          (residue-column? b env n j (fx+ i 1))))))
+
+  ;; Flags each residue column once, before the factor is copied.
+  (def- residue-flags ((b f64-vec) (env f64-vec) (n i64) (out !u8-vec) (j i64)) -> u8-vec
+    (if (fx= j n) out
+      (residue-flags b env n (u8-vec-set out j (if (residue-column? b env n j 0) 1 0)) (fx+ j 1))))
+
+  ;; Copies the factor with flagged columns exactly zero, so a vanished direction never pivots again.
+  (def- zero-columns ((b f64-vec) (flags u8-vec) (n i64) (out !f64-vec) (k i64) (end i64)) -> f64-vec
+    (if (fx= k end) out
+      (zero-columns b flags n (f64-vec-set out k (if (seen? flags (fxmod k n)) 0.0 (f64-vec-ref b k))) (fx+ k 1) end)))
+
+  ;; Rescaling noise left by cancellation would otherwise pass a tolerance relative to itself.
+  (def- drop-residue ((b f64-vec) (env f64-vec) (n i64)) -> f64-vec
+    (zero-columns b (residue-flags b env n (u8-vec-make n 0) 0) n (f64-vec-make (fx* n n) 0.0) 0 (fx* n n)))
+
+  ;; Repeats each pre-rotation row magnitude across its row, bounding the rounding of a reflection.
+  (def- row-envelope ((scales f64-vec) (n i64) (out !f64-vec) (k i64) (end i64)) -> f64-vec
+    (if (fx= k end) out (row-envelope scales n (f64-vec-set out k (f64-vec-ref scales (fx/ k n))) (fx+ k 1) end)))
+
+  ;; Entrywise magnitudes for an absolute rounding envelope of a matrix product.
+  (def- magnitudes ((v f64-vec) (out !f64-vec) (k i64)) -> f64-vec
+    (if (fx= k (f64-vec-len v)) out (magnitudes v (f64-vec-set out k (d/ctrl-abs (f64-vec-ref v k))) (fx+ k 1))))
+
+  ;; Predicts the diffuse factor against |F| |B|, so directions F annihilates become exact zeros.
+  ;; An overflowing envelope poisons the factor and fails the next frame's finiteness check.
+  (def- predict-root ((f f64-vec) (b f64-vec) (n i64)) -> f64-vec
+    (let* ((nn (fx* n n)) (raw (d/mat-mul f b n n n))
+           (env (d/mat-mul (magnitudes f (f64-vec-make nn 0.0) 0) (magnitudes b (f64-vec-make nn 0.0) 0) n n n)))
+      (if (d/ctrl-vec-finite? env) (drop-residue raw env n) (f64-vec-scale raw (f64/ 0.0 0.0)))))
+
   ;; Computes a componentwise backward-error bound on a diffuse observation row.
   (def- diffuse-tolerance ((h f64-vec) (scales f64-vec) (off i64) (n i64) (i i64) (tol f64)) -> f64
     (if (fx= i n) tol
@@ -918,7 +954,9 @@
   (type Joint (tuple f64-vec f64-vec f64-vec f64 f64 i64))
 
   ;; Resolves a diffuse pivot via an orthogonal column rotation, not a large finite prior.
-  (def- diffuse-pivot ((j Joint) (design f64-vec) (brow f64-vec) (scale f64) (k i64) (z i64) (n i64) (rows i64) (v f64)) -> Joint
+  ;; Columns left as reflection residue, judged against the pre-pivot row magnitudes, become exact zeros.
+  (def- diffuse-pivot ((j Joint) (design f64-vec) (brow f64-vec) (scale f64) (k i64) (z i64) (n i64) (rows i64) (v f64)
+                       (scales f64-vec)) -> Joint
     (let* ((b (at j 2)) (c (at j 1)) (u (divide-row brow scale (f64-vec-make n 0.0) n 0))
            (norm (f64sqrt (inner u u n))) (sig (f64* scale norm))
            (unit (d/mat-scale u (f64/ 1.0 norm)))
@@ -927,7 +965,8 @@
            (w (f64-vec-set unit k (f64+ sgn (f64-vec-ref unit k))))
            (bw (d/mat-scale (d/mat-vec b w rows n) (f64/ -2.0 (inner w w n))))
            (rotated (clear-root (f64-vec-add b (d/mat-mul-t bw w rows 1 n)) n rows k z 0 0))
-           (newb (d/mat-mul design (ssm-slice rotated 0 (fx* n n)) rows n n))
+           (nn (fx* n n)) (env (row-envelope scales n (f64-vec-make nn 0.0) 0 nn))
+           (newb (d/mat-mul design (drop-residue (ssm-slice rotated 0 nn) env n) rows n n))
            (c0 (ssm-slice c (fx* z rows) rows))
            (newc (scalar-cov c gain c0 (f64-vec-ref c0 z) t rows z (f64-vec-make (fx* rows rows) 0.0) 0 0))
            (mean (f64-vec-add (at j 0) (d/mat-scale gain v)))
@@ -969,7 +1008,7 @@
              (cond
                ((not (d/ctrl-finite? tol)) (r/Err "ssm: diffuse rank bound overflow"))
                ((f64> mag tol)
-                (let* ((next (diffuse-pivot j g brow mag k z n rows v))
+                (let* ((next (diffuse-pivot j g brow mag k z n rows v scales))
                        (new-scales (row-scales (at next 2) n (f64-vec-make n 0.0) 0)))
                   (diffuse-observe next m g y mask off (fx+ i 1) new-scales floors)))
                (t (let* ((c (ssm-slice (at j 1) (fx* z rows) rows)) (s (f64-vec-ref c z)) (floor (f64-vec-ref floors i)))
@@ -1011,7 +1050,7 @@
                        (last (fx= (fx+ i 1) steps)))
                   (if (d/ctrl-vec-finite? pi)
                     (diffuse-loop m g y mask (fx+ i 1) steps (if last af (d/mat-vec f af n n))
-                      (if last cf (pred-cov f cf (at m 4) n)) (if last bf (d/mat-mul f bf n n n)) hf c (at q 3) (at q 4) (at q 5) keep
+                      (if last cf (pred-cov f cf (at m 4) n)) (if last bf (predict-root f bf n)) hf c (at q 3) (at q 4) (at q 5) keep
                       (if keep (blit means af (fx* i n) 0 n) means) (if keep (blit finite cf (fx* i nn) 0 nn) finite)
                       (if keep (blit diffuse pi (fx* i nn) 0 nn) diffuse))
                     (r/Err "ssm: diffuse covariance overflow"))))))))))
