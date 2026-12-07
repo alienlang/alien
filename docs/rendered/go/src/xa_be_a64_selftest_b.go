@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 43 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -237,6 +237,38 @@ func xaBeA64Cmp0TstCase(tail any) any {
 			tail,
 		),
 	)
+}
+
+// Regression: the forward pass drops label 34's repeated `cmp x9, x23` (its only edge already set those flags), so
+// the backward pass must keep `lsl + cmp + b.le 34` unfused: a swapped `cmp-r-lsl` would invert what 34's reader sees.
+func xaBeA64ShcmpReuseSelftest() any {
+	out := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "shcmp_reuse"},
+			[]any{alSym("ldur-x"), 4, 19, 3},
+			[]any{alSym("ubfm"), 9, 4, 61, 60},
+			[]any{alSym("cmp-r"), 9, 23},
+			[]any{alSym("bcond"), "le", 34},
+			[]any{alSym("movn"), 0, 63, 0},
+			[]any{alSym("b"), 44},
+			[]any{alSym("lbl"), 34},
+			[]any{alSym("cmp-r"), 9, 23},
+			[]any{alSym("bcond"), "lt", 35},
+			[]any{alSym("movn"), 0, 31, 0},
+			[]any{alSym("b"), 44},
+			[]any{alSym("lbl"), 35},
+			[]any{alSym("movz"), 0, 8, 0},
+			[]any{alSym("lbl"), 44},
+			[]any{alSym("ret")},
+		},
+	)
+	if ((!(alTruthy(xaBeA64IrHasOpP(out, alSym("cmp-r-lsl"))))) &&
+		alTruthy(xaBeA64IrHasExactOpP(out, []any{alSym("cmp-r"), 9, 23})) &&
+		alTruthy(xaBeA64IrHasExactOpP(out, []any{alSym("bcond"), "le", 34}))) {
+		return true
+	} else {
+		panic(alCat("a64 shifted-compare flag-reuse selftest failed: ", formatSexp(out)))
+	}
 }
 
 // Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
@@ -1898,6 +1930,7 @@ func xaBeA64Selftest() any {
 		alTruthy(xaBeA64R2CodegenSelftest()) &&
 		alTruthy(xaBeA64R3CodegenSelftest()) &&
 		alTruthy(xaBeA64Cmp0TstSelftest()) &&
+		alTruthy(xaBeA64ShcmpReuseSelftest()) &&
 		alTruthy(xaBeA64R12Selftest()) &&
 		(alHead(badChk) == nil) &&
 		(alHead(badBig) == nil) &&
@@ -3482,11 +3515,22 @@ func xaBeA64SelftestR4PerfCodegenChecks(lmod any, cmod0 any, fmap any, irs any, 
 																																																																					return alAnd(
 																																																																						xaBeA64RtNogcP("rt_ffi_read_leb128_to"),
 																																																																						func() any {
-																																																																							return ((!alTruthy(xaBeA64RtNogcP("rt_b_int"))) &&
-																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_f64_to_int"))) &&
-																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_string_to_number"))) &&
-																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_string_ref"))) &&
-																																																																								(!alTruthy(xaBeA64RtNogcP("rt_b_elt"))))
+																																																																							return alAnd(
+																																																																								xaBeA64RtNogcP("rt_b_f64_vec_dot_u"),
+																																																																								func() any {
+																																																																									return alAnd(
+																																																																										xaBeA64RtNogcP("rt_b_f64_vec_sum_u"),
+																																																																										func() any {
+																																																																											return ((!alTruthy(xaBeA64RtNogcP("rt_fbip_f64_vec_axpy_u"))) &&
+																																																																												(!alTruthy(xaBeA64RtNogcP("rt_b_int"))) &&
+																																																																												(!alTruthy(xaBeA64RtNogcP("rt_b_f64_to_int"))) &&
+																																																																												(!alTruthy(xaBeA64RtNogcP("rt_b_string_to_number"))) &&
+																																																																												(!alTruthy(xaBeA64RtNogcP("rt_b_string_ref"))) &&
+																																																																												(!alTruthy(xaBeA64RtNogcP("rt_b_elt"))))
+																																																																										},
+																																																																									)
+																																																																								},
+																																																																							)
 																																																																						},
 																																																																					)
 																																																																				},

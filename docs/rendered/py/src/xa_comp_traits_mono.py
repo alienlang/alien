@@ -2257,13 +2257,15 @@ def xa_mac_seed_metas_loop(ms, seed_mods, stbl, alltp):
             return xa_mac_seed_metas_loop(tail(ms), seed_mods, xa_mac_seed_data_meta_vis(f, seed_mods, stbl), xa_str_list_to_avl(xa_mac_meta_tparams(f), alltp))
         elif (pairp(f) and al_equal(head(f), sym("__xa_data_base"))):
             return xa_mac_seed_metas_loop(tail(ms), seed_mods, xa_avl_put(("__data_base_pin:" + string_downcase(nth(1, f))), nth(2, f), stbl), alltp)
+        elif al_truthy(xa_nt_meta_form_p(f)):
+            return xa_mac_seed_metas_loop(tail(ms), seed_mods, xa_avl_put(("__typ_decl:" + nth(1, f)), [None, nth(2, f), nth(3, f)], stbl), xa_str_list_to_avl(xa_nt_plain_tps(nth(3, f), None), alltp))
         else:
             return xa_mac_seed_metas_loop(tail(ms), seed_mods, stbl, alltp)
 
 # Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
 # `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
 def xa_mac_seed_metas(ms, stbl, alltp):
-    return xa_mac_seed_metas_loop(ms, xa_mod_ifm_mods(ms, None), stbl, alltp)
+    return xa_nt_collect_bases(ms, xa_mac_seed_metas_loop(ms, xa_mod_ifm_mods(ms, None), stbl, alltp))
 
 # Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 # incremental `.xao` builds.
@@ -2282,7 +2284,7 @@ def xa_expand_macros_seeded_x(forms0, ifm, tgen, privmap, plan_p, sigs):
         (xa_tr_needs_p(forms0) is None) and
         (xa_tr_ifm_needs_p(ifm) is None) and
         (tgen is None)):
-        return cons(forms0, None)
+        return cons(xa_nt_rw_forms(forms0, xa_mac_seed_metas(ifm, None, None)), None)
     else:
         pre = xa_expand_seeded_pre_b(forms0, ifm, al_bool((not (tgen is None))))
         res0 = head(pre)
@@ -2322,8 +2324,16 @@ def xa_expand_seeded_pre_b(forms0, ifm, force_2):
     seed = xa_mac_seed_metas(ifm, None, None)
     alltp = (lambda h: (None if (h is None) else tail(h)))(xa_avl_get("__all_tparams", seed))
     st1 = xa_mac_collect_hdrs(forms, seed, alltp)
-    stbl = xa_trat_mac_assoc_map(pa, xa_mac_collect_bodies(forms, st1))
-    return cons(xa_mac_expand_top_loop(forms, stbl, cons(1, xa_mac_used_names(forms, None)), None), pa)
+    stbl = xa_trat_mac_assoc_map(pa, xa_nt_collect_bodies(forms, xa_nt_collect_bases(forms, st1)))
+    return cons(
+        xa_mac_expand_top_loop(
+            xa_nt_rw_forms(forms, stbl),
+            stbl,
+            cons(1, xa_mac_used_names(forms, None)),
+            None
+        ),
+        pa
+    )
 
 # Reserved stdlib names: a program may define xa-std-* only when it carries the
 # complete genuine stdlib itself (the compiler compiling its own sources).
@@ -3235,7 +3245,7 @@ def xa_fe_scan_form_b(hd, hn, args, istop, rem, flags):
             al_equal(hn, "struct") or
             al_equal(hn, "data") or
             al_equal(hn, "type"))):
-        _dok = xa_chk_decl_loop(xa_chk_push_list(args, None))
+        _dok = xa_chk_decl_loop(xa_chk_push_list(xa_nt_decl_args(hn, args), None))
         f1 = xa_fe_flag_set(flags, 4, True)
         f2 = xa_fe_flag_set(f1, 1, (xa_nvl_has_vec(args) if al_equal((f1 & 1), 0) else None))
         return xa_fe_scan_loop(rem, f2)

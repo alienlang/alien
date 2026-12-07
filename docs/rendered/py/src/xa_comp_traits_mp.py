@@ -1350,7 +1350,7 @@ def xa_trmp_field_tys(fs, tvs, adt, ctx, acc):
     else:
         f = head(fs)
         return xa_trmp_field_tys(tail(fs), tvs, adt, ctx, cons(
-            (xa_tr_exp_ty(nth(1, f), tvs, ctx) if (pairp(f) and
+            (xa_tr_exp_ty(xa_nt_strip_marker(nth(1, f)), tvs, ctx) if (pairp(f) and
                 pairp(tail(f)) and
                 ((adt is None) or (xa_trmp_field_ty_head_p(head(f), ctx) is None))) else (xa_tr_exp_ty(f, tvs, ctx) if (pairp(f) and pairp(tail(f))) else (xa_tr_exp_ty(f, tvs, ctx) if (al_truthy(adt) and
                 symbolp(f) and

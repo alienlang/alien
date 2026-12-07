@@ -1533,6 +1533,8 @@
                       ((equal hn "__xa_setq")
                        (let ((s1 (if (pairp (cdr args)) (cons (cons (nth 1 args) bnd) rem) rem)))
                          (xa-fncap-scan-loop s1 funs (xa-fncap-st-uniq-bit st 4) effctx)))
+                      ((and (xa-nt-cast-head-p hn) (pairp (cdr args)))
+                       (xa-fncap-scan-loop (cons (cons (nth 1 args) bnd) rem) funs st effctx))
                       ((equal hn "__xa_uniq")
                        (let* ((s1 (if (pairp (cdr args)) (cons (cons (nth 1 args) bnd) rem) rem))
                               (b1 (if (and (pairp args) (not (null (car args)))) 1 0))

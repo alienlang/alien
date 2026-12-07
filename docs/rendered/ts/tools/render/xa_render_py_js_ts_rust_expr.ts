@@ -1691,39 +1691,43 @@ export function xarThreadBadHeadP(hn: unknown): unknown {
                                                                                             al_equal(hn, "data")
                                                                                               ? true
                                                                                               : (
-                                                                                                al_equal(hn, "module")
+                                                                                                al_equal(hn, "newtype")
                                                                                                   ? true
                                                                                                   : (
-                                                                                                    al_equal(hn, "import")
+                                                                                                    al_equal(hn, "module")
                                                                                                       ? true
                                                                                                       : (
-                                                                                                        al_equal(hn, "export")
+                                                                                                        al_equal(hn, "import")
                                                                                                           ? true
                                                                                                           : (
-                                                                                                            al_equal(hn, "setq")
+                                                                                                            al_equal(hn, "export")
                                                                                                               ? true
                                                                                                               : (
-                                                                                                                al_equal(hn, "defvar")
+                                                                                                                al_equal(hn, "setq")
                                                                                                                   ? true
                                                                                                                   : (
-                                                                                                                    al_equal(hn, "while")
+                                                                                                                    al_equal(hn, "defvar")
                                                                                                                       ? true
                                                                                                                       : (
-                                                                                                                        al_equal(hn, "with-arena")
+                                                                                                                        al_equal(hn, "while")
                                                                                                                           ? true
                                                                                                                           : (
-                                                                                                                            al_equal(hn, "catch-return")
+                                                                                                                            al_equal(hn, "with-arena")
                                                                                                                               ? true
                                                                                                                               : (
-                                                                                                                                al_equal(hn, "return-val")
+                                                                                                                                al_equal(hn, "catch-return")
                                                                                                                                   ? true
                                                                                                                                   : (
-                                                                                                                                    al_equal(hn, "values")
+                                                                                                                                    al_equal(hn, "return-val")
                                                                                                                                       ? true
                                                                                                                                       : (
-                                                                                                                                        al_equal(hn, "future")
+                                                                                                                                        al_equal(hn, "values")
                                                                                                                                           ? true
-                                                                                                                                          : (al_equal(hn, "map") ? true : (al_equal(hn, "->>") ? true : xarT18BindingP(stringToSymbol(hn))))
+                                                                                                                                          : (
+                                                                                                                                            al_equal(hn, "future")
+                                                                                                                                              ? true
+                                                                                                                                              : (al_equal(hn, "map") ? true : (al_equal(hn, "->>") ? true : xarT18BindingP(stringToSymbol(hn))))
+                                                                                                                                          )
                                                                                                                                       )
                                                                                                                                   )
                                                                                                                               )
@@ -2064,6 +2068,8 @@ function xarRenderCompoundCall(expr: unknown, hd: unknown, hn: string, args: unk
     return xarRenderCompoundExpr(expr, env, stbl, lang);
   } else if (al_truthy(xarPjtrMStrIn(hn, "mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close"))) {
     return xarPjtrMCallList(xarEnvLookupStr(hn, env, lang), args, env, stbl, lang);
+  } else if (al_truthy(xarT21aCallP(hn, env, stbl))) {
+    return xarT21aPjtrCall(hn, args, env, stbl, lang);
   } else if (al_truthy(xarAdtCtorHeadP(hn, env, stbl))) {
     const [adtKey, baseKey, vmem, tmod] = xarResolveAdtVar(hn, env, stbl);
     const kw = xarEnvKw(env);

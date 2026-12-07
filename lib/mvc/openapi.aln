@@ -507,9 +507,19 @@
          (CallerVerified (cat "uid:" principal)))
         (t (CallerAnonymous)))))
 
-  ;; Treat only a nonempty recorded reason as an explicit decision to publish.
+  ;; True iff s[i..n) has zero C0/DEL control bytes and at least one non-space visible byte.
+  (def- public-reason-ok-p ((s str) (i i64) (n i64) (has-vis bool)) -> bool
+    (if (fx>= i n)
+      has-vis
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) nil)
+          ((fx= b 32) (public-reason-ok-p s (fx+ i 1) n has-vis))
+          (t (public-reason-ok-p s (fx+ i 1) n t))))))
+
+  ;; Treat only a nonempty printable reason (zero CTL/CR/LF bytes) as an explicit decision to publish.
   (def- public-mode-p ((s MvcApiServeCfg)) -> bool
-    (match (mvcapiservecfg-mode s) ((ApiServePublic reason) (not (equal reason ""))) (_ nil)))
+    (match (mvcapiservecfg-mode s) ((ApiServePublic reason) (public-reason-ok-p reason 0 (len reason) nil)) (_ nil)))
 
   ;; Check authenticated allowlists without treating an empty operator list as a wildcard.
   (def- permitted-caller-p ((who ApiCaller) (allow (list str)) (any-verified bool)) -> bool

@@ -236,7 +236,22 @@
                (hdr-multiset-sub-p (wt/webresp-trailers in) (wt/webresp-trailers out) nm)
                (floor-hdrs-preserved-p in out (cdr names))))))
 
-  ;; Filter-specific guard: header-only, no body/status/trailer/provenance/ETag/Content-* mutation.
+  ;; True iff one Cache-Control line has balanced double-quotes and no trailing escape.
+  (def- cc-quotes-balanced-p ((s str) (i i64) (in-q bool) (esc bool)) -> bool
+    (if (fx>= i (len s))
+      (and (not in-q) (not esc))
+      (let ((b (byte s i)))
+        (cond
+          (esc (cc-quotes-balanced-p s (fx+ i 1) in-q nil))
+          ((and in-q (fx= b 92)) (cc-quotes-balanced-p s (fx+ i 1) t t))
+          ((fx= b 34) (cc-quotes-balanced-p s (fx+ i 1) (not in-q) nil))
+          (t (cc-quotes-balanced-p s (fx+ i 1) in-q nil))))))
+
+  ;; True iff every Cache-Control line in lines has balanced quotes.
+  (def- cc-lines-balanced-p ((lines (list str))) -> bool
+    (or (null lines) (and (cc-quotes-balanced-p (car lines) 0 nil nil) (cc-lines-balanced-p (cdr lines)))))
+
+  ;; Filter-specific guard: header-only, no body/status/trailer/provenance/ETag/Content-*/Transfer-Encoding mutation.
   (def- guard-filter-p ((in wt/WebResp) (out wt/WebResp)) -> bool
     (let ((ih (wt/webresp-headers in)) (oh (wt/webresp-headers out)))
       (and (fx= (wt/webresp-status in) (wt/webresp-status out))
@@ -246,6 +261,7 @@
            (hdr-multiset-eq-p ih oh "content-type")
            (hdr-multiset-eq-p ih oh "content-encoding")
            (hdr-multiset-eq-p ih oh "content-length")
+           (hdr-multiset-eq-p ih oh "transfer-encoding")
            (hdr-multiset-eq-p ih oh "etag")
            (floor-hdrs-preserved-p in out
              (list "x-csrf-token" "x-aw-grant" "www-authenticate" "proxy-authenticate")))))
@@ -282,10 +298,12 @@
                               (not (null (hc/header-values it "set-cookie")))))
            (out-has-cookie (or (not (null (hc/header-values oh "set-cookie")))
                                (not (null (hc/header-values ot "set-cookie")))))
-           (in-ts (cc-tokens (append (hc/header-values ih "cache-control")
-                               (hc/header-values it "cache-control")) nil))
-           (out-ts (cc-tokens (append (hc/header-values oh "cache-control")
-                                (hc/header-values ot "cache-control")) nil))
+           (in-cc-lines (append (hc/header-values ih "cache-control")
+                          (hc/header-values it "cache-control")))
+           (in-ts (cc-tokens in-cc-lines nil))
+           (out-cc-lines (append (hc/header-values oh "cache-control")
+                           (hc/header-values ot "cache-control")))
+           (out-ts (cc-tokens out-cc-lines nil))
            (in-sets (cc-build-sets in-ts (map) (map)))
            (in-exact (car in-sets)) (in-names (cdr in-sets))
            (out-sets (cc-build-sets out-ts (map) (map)))
@@ -297,8 +315,10 @@
            (in-bare-priv (or (has in-exact "private") (has in-exact "no-store")))
            (in-any-priv (or (has in-names "private") (has in-names "no-store") (has in-names "no-cache")))
            (pub-ok (or (not (has out-names "public"))
-                       (and (not in-bare-priv) (or (not in-any-priv) (has in-names "public"))))))
+                       (and (not in-bare-priv) (or (not in-any-priv) (has in-names "public")))))
+           (cc-bal-ok (or (equal in-cc-lines out-cc-lines) (cc-lines-balanced-p out-cc-lines))))
       (and cookies-ok pub-ok
+           cc-bal-ok
            (cc-preserved-p in-ts out-exact)
            (cond
              ((eq kind 'filter) (guard-filter-p in out))
@@ -459,8 +479,12 @@
   (def mvc-unpack-local-resp ((st i64) (hs (list (pair str str))) (ts (list (pair str str)))
                               (kind sym) (bytes str) (raw-html bool)) -> wt/WebResp
     (wt/make-webresp st hs ts
-      (case kind (empty (wt/RespEmpty)) (asset (wt/RespAssetId bytes)) (else (wt/RespBytes bytes)))
+      (case kind (empty (wt/RespEmpty)) (asset (wt/RespAssetId bytes)) (head-len (head-len-body bytes)) (else (wt/RespBytes bytes)))
       raw-html))
+
+  ;; Decode a packed RespHeadLen length (decimal, or "-1" for an omitted Content-Length).
+  (def- head-len-body ((bytes str)) -> wt/RespBody
+    (let ((n (wt/parse-nonneg-i64-strict bytes))) (wt/RespHeadLen (if (null n) -1 n))))
 
   ;; True iff req carries a non-empty request body.
   (def mvc-body-present-p ((req wt/WebReq)) -> bool
@@ -483,6 +507,7 @@
       ((wt/RespEmpty) (cons 'empty ""))
       ((wt/RespBytes s) (cons 'bytes s))
       ((wt/RespAssetId id) (cons 'asset id))
+      ((wt/RespHeadLen n) (cons 'head-len (if (fx< n 0) "-1" (str n))))
       ((wt/RespHtml d) (cons 'html (html/safehtml-bytes d)))))
 
   ;; Reconstruct a WebResp for FilterBox fallback, preserving RespHtml as a real RespHtml variant.
@@ -492,6 +517,7 @@
       (case kind
         (empty (wt/RespEmpty))
         (asset (wt/RespAssetId bytes))
+        (head-len (head-len-body bytes))
         (html (wt/RespHtml (html/html-render-safe (html/h-text bytes))))
         (else (wt/RespBytes bytes)))
       raw-html))

@@ -3492,9 +3492,14 @@ xar_st_containers_and_helpers(Td) ->
                             ),
                             OkT15 = xar_t15_test_run(Td),
                             OkT18b = xar_t18b_test_run(Td),
+                            OkT21a = xar_t21a_test_run(Td),
                             case al_truthy(OkOrig) of
                                 true ->
-                                    case al_truthy(OkT15) of true -> OkT18b; false -> nil end;
+                                    case al_truthy(OkT15) of
+                                        true ->
+                                            case al_truthy(OkT18b) of true -> OkT21a; false -> nil end;
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end
                         end]

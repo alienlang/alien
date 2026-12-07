@@ -1652,6 +1652,8 @@ fn xar_kt_render_top_form(f: Val, lvl: i64, env: Val, stbl: Val, annotate: Val, 
             (flen >= 3) &&
             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
             xar_kt_render_type_alias_env(f, lvl, env, stbl)
+        } else if al_truthy(&(xar_t21a_newtype_form_p(f))) {
+            xar_t21a_render_kt_decl(f, lvl, env, stbl)
         } else if ((hn == "defvar") && (flen >= 2) && symbolp(head(tail(f)))) {
             let vnm = xar_kt_sanitize_ident(head(tail(f)).to_string(), xar_env_kw(env));
             let vval = (if (flen >= 3) { xar_kt_render_expr(head(tail(tail(f))), env, stbl) } else { "null" });

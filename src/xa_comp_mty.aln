@@ -79,6 +79,7 @@
 ;; Classes a base-type string occupies.
 (def xa-mty-base-classes (m st0)
   (cond
+    ((xa-nt-code-p m) (xa-mty-nt-classes (xa-nt-code-name m) st0))
     ((xa-str-in m "i64" "fixnum") (list "FIX"))
     ((xa-str-in m "int" "integer") (list "FIX" "BIG"))
     ((xa-str-in m "num" "number") (list "FIX" "BIG" "F64"))
@@ -96,6 +97,24 @@
     ((xa-typ-is-struct-p m) (xa-mty-nom-classes (sub m 7 (len m)) st0))
     (t (list (cat "K:" m)))))
 
+;; Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+(def xa-mty-nt-classes (n st0)
+  (let ((c (xa-nte-name-code n st0)))
+    (cond
+      ((equal c 0) (list "ANY"))
+      ((equal c 1) (xa-mty-base-classes "i64" st0))
+      ((stringp c) (xa-mty-base-classes c st0))
+      (t (list "ANY")))))
+
+;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+(def xa-mty-nt-may-p (n m cls cx)
+  (let ((c (xa-nte-name-code n (nth 1 cx))))
+    (cond
+      ((equal c 0) t)
+      ((equal c 1) (xa-mty-str-may-p "i64" m cls cx))
+      ((stringp c) (xa-mty-str-may-p c m cls cx))
+      (t t))))
+
 ;; Runtime classes of one member; unknown and parametric members are `"ANY"`.
 (def xa-mty-classes (m st0)
   (cond
@@ -104,6 +123,7 @@
     ((and (pairp m) (equal (car m) "g"))
      (let ((nm (nth 1 m)))
        (cond
+         ((not (null (xa-nt-rep nm st0))) (xa-mty-nt-classes nm st0))
          ((xa-gtrec-name-p nm) (list "R"))
          ((equal nm "list") (list "NIL" "PAIR"))
          ((equal nm "pair") (list "PAIR"))
@@ -196,6 +216,8 @@
         ((null d) (xa-mty-exact-loop rem cx))
         ((and (pairp d) (or (equal (car d) "?") (equal (car d) "or")))
          (xa-mty-exact-loop (xa-append-fast (xa-mty-members d (nth 0 cx)) rem) cx))
+        ((xa-nt-code-p d) nil)
+        ((and (pairp d) (equal (car d) "g") (not (null (xa-nt-rep (nth 1 d) (nth 1 cx))))) nil)
         ((stringp d)
          (if (xa-typ-is-struct-p d)
            (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub d 7 (len d))) (nth 1 cx))))
@@ -237,6 +259,7 @@
 ;; Predicate inclusion for a base-type string member `tm` of a pattern type.
 (def xa-mty-str-may-p (tm m cls cx)
   (cond
+    ((xa-nt-code-p tm) (xa-mty-nt-may-p (xa-nt-code-name tm) m cls cx))
     ((xa-str-in tm "i64" "fixnum") (equal cls "FIX"))
     ((xa-str-in tm "int" "integer") (xa-str-in cls "FIX" "BIG"))
     ((xa-str-in tm "num" "number") (xa-str-in cls "FIX" "BIG" "F64"))
@@ -297,6 +320,7 @@
          ((equal nm "pvec") (equal cls "PVEC"))
          ((equal nm "map") (xa-str-in cls "MAP" "R"))
          ((xa-str-in nm "pid" "future") (equal cls (cat "K:" nm)))
+         ((not (null (xa-nt-rep nm (nth 1 cx)))) (xa-mty-nt-may-p nm m cls cx))
          (t (xa-mty-nom-may-p nm m cls cx)))))
     ((and (pairp tm) (equal (car tm) "fn")) (equal cls "K:fn"))
     (t t)))

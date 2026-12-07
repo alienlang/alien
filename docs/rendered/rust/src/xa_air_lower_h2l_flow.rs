@@ -521,8 +521,8 @@ pub fn xa_air_h2l_prop_multi_pred(blocks: Val, nb: Val, sc: Val, kind_map: Val) 
 }
 
 /// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
-/// `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that
-/// can read `f64-unbox-map` directly.
+/// `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
+/// `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
 pub fn xa_air_h2l_is_f64_consumer_op_p(op: Val, args: Val, dsts: Val, attrs: Val, valtbl: Val) -> Val {
     if ((op == "h.f64.unbox") &&
         (xa_list_len(args) == 1) &&
@@ -552,6 +552,8 @@ pub fn xa_air_h2l_is_f64_consumer_op_p(op: Val, args: Val, dsts: Val, attrs: Val
             sym("f64-set")
         } else if (!ca.is_none()) {
             None
+        } else if (!(xa_air_h2l_f64v_sc_site(cname, args, nth(0, head(dsts)), valtbl)).is_none()) {
+            head(xa_air_h2l_f64v_sc_site(cname, args, nth(0, head(dsts)), valtbl))
         } else if ((cname == "rt_b_f64_sqrt") &&
             (xa_list_len(args) == 2) &&
             (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
@@ -772,10 +774,13 @@ pub fn xa_air_h2l_scan_f64_uses_insts(insts: Val, i: Val, n: Val, b: Val, valtbl
         } } else { (if al_eq(ckind, sym("f64-push")) { {
             let mb1 = xa_air_h2l_mark_vars_stk(vec![nth(1, orig_args)], subst, must_box);
             xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, None, None, None, def_blk, kmap, pbox, mb1)
+        } } else { (if (al_eq(ckind, sym("f64-sc1")) || al_eq(ckind, sym("f64-sc2"))) { {
+            let si = xa_air_h2l_f64v_sc_idx(ckind);
+            xa_air_h2l_mark_f64_arg(nth(si, args), nth(si, orig_args), b, None, None, None, def_blk, kmap, pbox, xa_air_h2l_mark_vars_stk(xa_air_h2l_f64v_sc_rest(ckind, orig_args), subst, must_box))
         } } else { (if al_eq(ckind, sym("bin")) { {
             let mb1 = xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), true, def_blk, kmap, pbox, must_box);
             xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), true, def_blk, kmap, pbox, mb1)
-        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) });
+        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) }) });
         xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
     }
 }
@@ -1105,7 +1110,7 @@ pub fn xa_air_h2l_fp_scan_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: 
         let nbad = (if (al_eq(ck, sym("skip")) ||
             al_eq(ck, sym("unbox")) ||
             al_eq(ck, sym("sqrt")) ||
-            al_eq(ck, sym("f64-to-str"))) { bad } else { (if al_eq(ck, sym("f64-set")) { xa_air_h2l_fp_bad_ops(vec![nth(1, args), nth(2, args)], cands, bad) } else { (if al_eq(ck, sym("bin")) { xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) } else { xa_air_h2l_fp_bad_ops(args, cands, bad) }) }) });
+            al_eq(ck, sym("f64-to-str"))) { bad } else { (if al_eq(ck, sym("f64-set")) { xa_air_h2l_fp_bad_ops(vec![nth(1, args), nth(2, args)], cands, bad) } else { (if (al_eq(ck, sym("f64-sc1")) || al_eq(ck, sym("f64-sc2"))) { xa_air_h2l_fp_bad_ops(xa_air_h2l_f64v_sc_rest(ck, args), cands, bad) } else { (if al_eq(ck, sym("bin")) { xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) } else { xa_air_h2l_fp_bad_ops(args, cands, bad) }) }) }) });
         xa_air_h2l_fp_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, cands, kmap, nbad)
     }
 }

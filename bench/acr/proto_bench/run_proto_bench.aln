@@ -15,7 +15,8 @@
 ;;; Every response is verified and every sample must reproduce the exact checksum. Servers run on SERVER_CPUS with W=4 workers
 ;;; (ALIEN_ACR_WORKERS=4, GOMAXPROCS=4, erl +S 4:4; Node is one event loop); the client runs on CLIENT_CPUS.
 ;;; Environment: RUNS, WORKERS, CLIENT_WORKERS, SERVER_CPUS, CLIENT_CPUS, ONLY (comma list of workloads),
-;;; LANGS (comma list), OUT_JSON. Use --only and --out to override ONLY and OUT_JSON.
+;;; LANGS (comma list), OUT_JSON. All workloads run by default. Use --runs, --only and --out
+;;; to override the corresponding environment values.
 ;;; A partial run (ONLY, LANGS or a skipped arm) writes results.partial.json
 ;;; unless OUT_JSON is set. Optional tools are preflighted: a missing one prints "[SKIP] <check>: <tool> not
 ;;; found" and its arms are recorded as skipped, never as passing.
@@ -135,6 +136,11 @@
   (let ((v (s/parse-pos-int (env-str env k ""))))
     (if (null v) dflt v)))
 
+;; Reject oversized round counts and leave room for the loop's final i64 increment.
+(def- parse-runs ((value str)) -> (? i64)
+  (let ((n (s/parse-pos-int value)))
+    (if (and (not (null n)) (< n 1152921504606846975)) n nil)))
+
 ;; Default CPU sets: the top four CPUs serve and the eight below them drive the load (no pinning below 16 CPUs).
 (def- default-cpus ((ncpu i64) (server bool)) -> str
   (cond
@@ -147,8 +153,9 @@
   (let* ((env (sh/getenv-many (list "RUNS" "WORKERS" "CLIENT_WORKERS" "SERVER_CPUS" "CLIENT_CPUS" "ONLY" "LANGS"
                                     "OUT_JSON")))
          (ncpu (sh/nproc))
+         (runs (parse-runs (env-str env "RUNS" "")))
          (out (env-str env "OUT_JSON" "")))
-    (make-cfg root work (env-int env "RUNS" 5) (env-int env "WORKERS" 4) (env-int env "CLIENT_WORKERS" 8)
+    (make-cfg root work (if (null runs) 5 runs) (env-int env "WORKERS" 4) (env-int env "CLIENT_WORKERS" 8)
       (env-str env "SERVER_CPUS" (default-cpus ncpu t)) (env-str env "CLIENT_CPUS" (default-cpus ncpu nil))
       (csv (env-str env "ONLY" "")) (csv (env-str env "LANGS" ""))
       (if (equal out "") (cat root "/bench/acr/proto_bench/results.json") out) (not (equal out "")))))
@@ -158,12 +165,16 @@
   (let ((args (cdr (sys-argv))))
     (if (and (not (null args)) (equal (car args) "--")) (cdr args) args)))
 
-;; Allow explicit workload and output selection without changing the environment defaults.
+;; Allow explicit round count, workload and output overrides without changing the environment defaults.
 (def- apply-args ((cfg Cfg) (args (list str))) -> Cfg
   (cond
     ((null args) cfg)
     ((or (null (cdr args)) (equal (cadr args) "") (s/starts-with (cadr args) "--"))
      (error (cat "run_proto_bench: missing value for " (car args))))
+    ((equal (car args) "--runs")
+     (let ((runs (parse-runs (cadr args))))
+       (if (null runs) (error "run_proto_bench: --runs requires a positive integer smaller than i64 max")
+         (apply-args (cfg-with-runs cfg runs) (cddr args)))))
     ((equal (car args) "--only")
      (let ((names (csv (cadr args))))
        (if (null names) (error "run_proto_bench: --only requires a workload")
@@ -620,13 +631,12 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; Run every selected workload, accumulating cells.
+;; Run every workload unless a nonempty filter excludes it, accumulating cells.
 (def- run-all ((cfg Cfg) (tools Tools) (works (list Work)) (all (map str (map str Samples)))) -> (map str (map str Samples))
     (!io !exec)
   (if (null works) all
     (let ((w (car works)))
-      (if (if (null (cfg-only cfg)) (equal (work-name w) "https-psk")
-            (not (member-p (work-name w) (cfg-only cfg))))
+      (if (and (not (null (cfg-only cfg))) (not (member-p (work-name w) (cfg-only cfg))))
         (run-all cfg tools (cdr works) all)
         (progn
           (print (cat "=== " (work-name w) " (median of " (str (cfg-runs cfg)) ")"))

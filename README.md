@@ -59,7 +59,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Highlights:**
   - AlienQL-only embedded & distributed engine; **1.6x-1.7x** PostgreSQL 17.2 TPCB throughput (**14,323 TPS** with `fsync`).
   - **2.5x-17x** faster embedded lookups & scans than RocksDB/SQLite3/LMDB (**7.7x** DuckDB on 1M agg, **48x-66x** `sql.js` in Wasm).
-  - **99.1 KiB** gzip lite Wasm and **316** public proofs (**306** Lean 4.36.0).
+  - **89.8 KiB** gzip lite Wasm and **316** public proofs (**306** Lean 4.36.0).
 
 <p>
   <a href="#3-web-alienweb">
@@ -88,8 +88,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
-  - **0.17 ms** iOS / **0.33 ms** Android frames (**49x** / **25x** under the **8.33 ms** 120 Hz budget).
-  - **108x** faster iOS & **234x** faster Android live edits with preserved state.
+  - **0.11 ms** iOS / **0.25 ms** Android frames (**78x** / **34x** under the **8.33 ms** 120 Hz budget).
+  - **232.5x** faster iOS edit-to-patch (`64.4x` incl. poll) & **1,009x** faster Android live edits over `adb` (**4,792x** edit-to-patch) with preserved state.
 
 <p>
   <a href="#5-machine-learning-alien-ml">
@@ -119,8 +119,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Alternative to:** DuckDB, ClickHouse, Polars, DataFusion ([Details, code & benchmarks](#6-data-warehouse-aliendw) · [Guide](docs/ALIEN-DW-GUIDE.md))
 - **Highlights:**
   - AlienQL-only lakehouse: **2.0x-56x** faster Core OLAP and **3.6x-460x** faster Parquet metadata (**0.227 ms**).
-  - Faster 22-query TPC-H SF1 than DuckDB (**1,180 ms** vs `1,258 ms`); **101.8 KiB** `AlienDW-Lite` Wasm (**344x** smaller than DuckDB-Wasm).
-  - **10B-row (480 GB)** 8xA100 OOV in **1.98 s** (**5.06B rows/s**); **112** audited (**114** public) Lean proofs.
+  - Faster 22-query TPC-H SF1 than DuckDB (**1,180 ms** vs `1,258 ms`); **85.9 KiB** `AlienDW-Lite` Wasm (**>400x** smaller than DuckDB-Wasm).
+  - **10B-row (480 GB)** 8xA100 OOV in **1.98 s** (**5.06B rows/s**); **132** audited (**134** public) Lean proofs.
 
 <p>
   <a href="#7-operating-system-alienos">
@@ -185,7 +185,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **15x** smaller than Go (`5.65 MB`) and **28x** smaller than Rust (`10.78 MB`), second only to dynamic C (`66 KB`).
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - **185-module** compiler (**165** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
+  - **187-module** compiler (**167** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 - **Built-in Cryptography (new & still hardening):**
   - Zero-dependency post-quantum stack (ML-KEM-768, ML-DSA-65, TLS 1.3) with **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - **1.3x-2.6x** faster than OpenSSL 3.5.9 (up to **4.4x** Go) on 1-core ML-KEM/ML-DSA; **1,449 MB/s** SHA-256 ([benchmarks](bench/crypto/README.md)).
@@ -302,7 +302,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 67 modules, 44,136 LOC)** scales from a zero-runtime embedded library (**99.1 KiB** gzip lite `wasm32`, or **205.8 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, and HA Raft.
+**AlienDB (`lib/db/`, 70 modules, 45,710 LOC)** scales from a zero-runtime embedded library (**89.8 KiB** gzip lite `wasm32`, or **191.0 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Embedded & distributed speed ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
@@ -315,12 +315,12 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, and live HTAP deltas.
   - Verified across **9,100** chaos-swarm trials (zero lingering processes), **4,700+** fuzz seeds, and live `kill -9` Raft/2PC/Jepsen runs.
 - **Engine capabilities:**
-  - Cost-based `aql_opt` optimizer (**515.6x** over a bad join order) and live Zero-ETL HTAP into AlienDW (**38.8x** faster than full rebuild for 100 edits).
+  - Cost-based `aql_opt` optimizer (**515.6x** over a bad join order) and live Zero-ETL HTAP into AlienDW (**53.4x** faster than full rebuild for 100 mutations).
   - **7.36 ns** O(1) copy-on-write `branch` forks (at **100k** rows) with time travel and 3-way merge.
   - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN, and live push streams (**1.53x-2.40x** PostgreSQL `LISTEN/NOTIFY`).
 - **Built for anything from mobile apps to web-scale services:**
-  - **Mobile & browser core:** **25-module** lite profile (**99.1 KiB** gzip `wasm32`, zero JS glue; **205.8 KiB** gzip arm64 C-ABI).
-  - **Opt-in extensions:** **42** modular extensions (`embed_wasm_wal`, `dw_htap_delta`, `acr_dist_aql_alnr`, `ai_memory`, `jsonb_gin`, `aql_multi`).
+  - **Mobile & browser core:** **25-module** lite profile (**89.8 KiB** gzip `wasm32`, zero JS glue; **191.0 KiB** gzip arm64 C-ABI).
+  - **Opt-in extensions:** **45** modular extensions (`embed_wasm_wal`, `wasm_release`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_alnr`, `ai_memory`, `jsonb_gin`, `aql_multi`).
   - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**10.2x-15.2x** on 8 shards).
 
 <p align="center">
@@ -539,8 +539,8 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 **AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
 
 - **Sub-millisecond 120 Hz frames & stateful live edits:**
-  - **iOS 26.2 (`AlienPic`, iPhone 17 Pro):** **0.17 ms** gesture p50 (**49x** under **8.33 ms** 120 Hz), **0.27 ms** 10K scroll, **25.9 ms** stateful edits (**108x** `swiftc`).
-  - **Android 15 (`AlienPic`, SDK 35):** **0.33 ms** gesture p50 (**25x** under **8.33 ms** 120 Hz), **0.51 ms** 10K scroll, **25.6 ms** stateful edits (**234x** Android SDK).
+  - **iOS 26.2 (`AlienPic`, iPhone 17 Pro):** **0.11 ms** gesture p50 (**78x** under **8.33 ms** 120 Hz), **0.28 ms** 10K scroll, **13.42 ms** edit-to-patch (**232.5x** `swiftc`).
+  - **Android 15 (`AlienPic`, SDK 35):** **0.25 ms** gesture p50 (**34x** under **8.33 ms** 120 Hz), **0.54 ms** 10K scroll, **2.19 ms** edit-to-patch (**10.4 ms** over `adb`, **1,009x** Android SDK).
 - **Compact, deterministic & safe:**
   - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
   - Fuel-bounded `AMBC v1` bytecode for instant stateful hot reload (preserves zoom & likes, zero W^X JIT), plus C11 and [Direct ARM64 AOT](docs/TOUCH-WAVE3.md).
@@ -664,7 +664,7 @@ fun view(s: State): Any? {
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 190 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 196 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **NVIDIA A100 single- & multi-GPU:**
   - **A100-80GB Llama-3 (1B/3B/8B):** Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full parity).
@@ -756,7 +756,7 @@ def loss_and_grads(params, x, target):
 
 ## 6. Data Warehouse (AlienDW)
 
-**AlienDW (`lib/dw/`, 47 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **22 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
+**AlienDW (`lib/dw/`, 48 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **22 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
 It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, Arrow/Iceberg v2, live AlienDB HTAP delta-stripes, and zero-copy 8xA100 GPU VRAM feature-store handoff into Alien-ML DDP.
 
 - **CPU OLAP, `io_uring` Parquet, disk spill & 8xA100 GPU ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-9)):**
@@ -765,13 +765,13 @@ It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, A
   - **850 ms @ 108 MB RSS** external HashAgg (**2.4x** less RAM than DuckDB, which OOMs at `48-128 MB`).
   - **1B-row** Q6 in **1.86 ms**, **10B-row (480 GB)** 8xA100 OOV in **1.98 s** (**5.06B rows/s**), and **11.7x** faster zero-copy GPU VRAM OLAP-to-ML handoff.
 - **Verified optimizer & lakehouse:**
-  - **112 `#print axioms`-audited (114 public / 118 total)** zero-sorry Lean 4.36.0 theorems ([`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)).
+  - **132 `#print axioms`-audited (134 public / 138 total)** zero-sorry Lean 4.36.0 theorems ([`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)).
   - Covers zone maps, 3VL, pushdown, bitset/direct joins, zero-DOM Thrift, Iceberg v2, HTAP delta-stripes, spill, and GPU striping.
   - Backed by **2,500** 4-oracle DuckDB fuzz trials and **24** test suites.
-- **Clean AQL perimeter & `<102 KiB` edge Wasm:**
+- **Clean AQL perimeter, `<90 KiB` edge Wasm & open-format interop:**
   - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB.
-  - **`101.8 KiB` raw / `46.1 KiB` gz `AlienDW-Lite`** (`embed_lite_wasm.aln`, **344x** smaller than DuckDB-Wasm), `2.76 MiB` full Wasm, `224 KiB` arm64 C-ABI.
-  - Bidirectional Parquet, Arrow, and Iceberg v2 interop with zero-C direct-on-disk `io_uring` pushdown.
+  - **`85.9 KiB` raw / `39.5 KiB` gz `AlienDW-Lite`** (`embed_lite_wasm.aln`, **>400x** smaller than ~35 MiB DuckDB-Wasm), `2.76 MiB` full Wasm, `224 KiB` arm64 C-ABI.
+  - Bidirectional Parquet, Arrow, and Iceberg v2 interop with zero-C direct-on-disk `io_uring` pushdown. The [6M-row Snappy group-by sweep](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw) took **33.51 ms** with bit-exact results.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-1-light.svg"><img src="docs/assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -1006,7 +1006,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 40 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, and 167 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
-- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`, 47 modules), `io_uring` Parquet, `AlienDW-Lite` Wasm, 22 PTX kernels, 112 Lean proofs.
+- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`, 48 modules), `io_uring` Parquet, `AlienDW-Lite` Wasm, 22 PTX kernels, 132 audited (134 public) Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [204 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).
 
 **Verification, Security & Internals**
@@ -1017,19 +1017,19 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
-- **[Compiler Internals](docs/internals.md):** 185-module compiler (`165` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
+- **[Compiler Internals](docs/internals.md):** 187-module compiler (`167` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 185 Stage-0 compiler sources (`165` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 187 Stage-0 compiler sources (`167` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 15 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
   - Also holds [`tools/scripts/`](tools/scripts/), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
-  - [`lib/`](lib/README.md) (`1,220+` `.aln` modules): [`db/`](lib/db/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`dw/`](lib/dw/), [`browser/`](lib/browser/).
+  - [`lib/`](lib/README.md) (`1,341` `.aln` modules): [`db/`](lib/db/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`dw/`](lib/dw/), [`browser/`](lib/browser/).
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/touch/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 9 AlienTouch, AlienWeb, and AlienOS (`examples/alien_os/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).

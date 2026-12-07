@@ -641,8 +641,8 @@ xa_air_h2l_prop_multi_pred(Blocks, Nb, Sc, KindMap) ->
     end.
 
 %% Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
-%% `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that
-%% can read `f64-unbox-map` directly.
+%% `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
+%% `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
 xa_air_h2l_is_f64_consumer_op_p(Op, Args, Dsts, Attrs, Valtbl) ->
     case ((Op =:= "h.f64.unbox") andalso
         (xa_list_len(Args) =:= 1) andalso
@@ -672,35 +672,38 @@ xa_air_h2l_is_f64_consumer_op_p(Op, Args, Dsts, Attrs, Valtbl) ->
                 true -> 'f64-set';
                 false -> case (not (Ca =:= nil orelse Ca =:= [])) of
                     true -> nil;
-                    false -> case ((Cname =:= "rt_b_f64_sqrt") andalso
-                        (xa_list_len(Args) =:= 2) andalso
-                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-                        true -> sqrt;
-                        false -> case ((Cname =:= "rt_b_f64_to_str") andalso
+                    false -> case (not al_null(xa_air_h2l_f64v_sc_site(Cname, Args, al_nth(0, al_car(Dsts)), Valtbl))) of
+                        true -> al_car(xa_air_h2l_f64v_sc_site(Cname, Args, al_nth(0, al_car(Dsts)), Valtbl));
+                        false -> case ((Cname =:= "rt_b_f64_sqrt") andalso
                             (xa_list_len(Args) =:= 2) andalso
                             (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-                            true -> 'f64-to-str';
-                            false -> case (((Cname =:= "rt_fbip_f64_vec_set") orelse (Cname =:= "rt_fbip_f32_vec_set")) andalso
-                                (xa_list_len(Args) =:= 4) andalso
-                                (not al_null(al_nth(0, al_car(Dsts)))) andalso
-                                (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
-                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
-                                (xa_air_v_op_type(al_nth(3, Args), Valtbl) =:= "val")) of
-                                true -> 'f64-set';
-                                false -> case al_truthy(xa_air_h2l_word_pushf_p(Cname, Args, Valtbl, al_nth(0, al_car(Dsts)))) of
-                                    true -> 'f64-push';
-                                    false -> case al_truthy(xa_air_h2l_word_f2b_p(Cname, Args, Valtbl, al_nth(0, al_car(Dsts)))) of
-                                        true -> sqrt;
-                                        false -> case al_truthy(xa_air_h2l_f2i_p(Cname, Args, Valtbl, al_nth(0, al_car(Dsts)))) of
+                            true -> sqrt;
+                            false -> case ((Cname =:= "rt_b_f64_to_str") andalso
+                                (xa_list_len(Args) =:= 2) andalso
+                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
+                                true -> 'f64-to-str';
+                                false -> case (((Cname =:= "rt_fbip_f64_vec_set") orelse (Cname =:= "rt_fbip_f32_vec_set")) andalso
+                                    (xa_list_len(Args) =:= 4) andalso
+                                    (not al_null(al_nth(0, al_car(Dsts)))) andalso
+                                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                                    (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                    (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
+                                    (xa_air_v_op_type(al_nth(3, Args), Valtbl) =:= "val")) of
+                                    true -> 'f64-set';
+                                    false -> case al_truthy(xa_air_h2l_word_pushf_p(Cname, Args, Valtbl, al_nth(0, al_car(Dsts)))) of
+                                        true -> 'f64-push';
+                                        false -> case al_truthy(xa_air_h2l_word_f2b_p(Cname, Args, Valtbl, al_nth(0, al_car(Dsts)))) of
                                             true -> sqrt;
-                                            false -> case (((not al_null(xa_air_h2l_f64_bin_lop(Cname))) orelse
-                                                    (not al_null(xa_air_h2l_f64_cmp_pred(Cname)))) andalso
-                                                (xa_list_len(Args) =:= 3) andalso
-                                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
-                                                true -> bin;
-                                                false -> nil
+                                            false -> case al_truthy(xa_air_h2l_f2i_p(Cname, Args, Valtbl, al_nth(0, al_car(Dsts)))) of
+                                                true -> sqrt;
+                                                false -> case (((not al_null(xa_air_h2l_f64_bin_lop(Cname))) orelse
+                                                        (not al_null(xa_air_h2l_f64_cmp_pred(Cname)))) andalso
+                                                    (xa_list_len(Args) =:= 3) andalso
+                                                    (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                                    (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
+                                                    true -> bin;
+                                                    false -> nil
+                                                end
                                             end
                                         end
                                     end
@@ -984,32 +987,47 @@ xa_air_h2l_scan_f64_uses_insts(Insts, I, N, B, Valtbl, Subst, DefBlk, Kmap, Pbox
                                         Pbox,
                                         Mb1_1
                                     );
-                                    false -> case (Ckind =:= bin) of
-                                        true -> Mb1_2 = xa_air_h2l_mark_f64_arg(
-                                            al_nth(1, Args),
-                                            al_nth(1, OrigArgs),
-                                            B,
-                                            al_nth(2, Args),
-                                            al_nth(2, OrigArgs),
-                                            true,
-                                            DefBlk,
-                                            Kmap,
-                                            Pbox,
-                                            MustBox
-                                        ),
+                                    false -> case ((Ckind =:= 'f64-sc1') orelse (Ckind =:= 'f64-sc2')) of
+                                        true -> Si = xa_air_h2l_f64v_sc_idx(Ckind),
                                         xa_air_h2l_mark_f64_arg(
-                                            al_nth(2, Args),
-                                            al_nth(2, OrigArgs),
+                                            al_nth(Si, Args),
+                                            al_nth(Si, OrigArgs),
                                             B,
-                                            al_nth(1, Args),
-                                            al_nth(1, OrigArgs),
-                                            true,
+                                            nil,
+                                            nil,
+                                            nil,
                                             DefBlk,
                                             Kmap,
                                             Pbox,
-                                            Mb1_2
+                                            xa_air_h2l_mark_vars_stk(xa_air_h2l_f64v_sc_rest(Ckind, OrigArgs), Subst, MustBox)
                                         );
-                                        false -> xa_air_h2l_mark_vars_stk(OrigArgs, Subst, MustBox)
+                                        false -> case (Ckind =:= bin) of
+                                            true -> Mb1_2 = xa_air_h2l_mark_f64_arg(
+                                                al_nth(1, Args),
+                                                al_nth(1, OrigArgs),
+                                                B,
+                                                al_nth(2, Args),
+                                                al_nth(2, OrigArgs),
+                                                true,
+                                                DefBlk,
+                                                Kmap,
+                                                Pbox,
+                                                MustBox
+                                            ),
+                                            xa_air_h2l_mark_f64_arg(
+                                                al_nth(2, Args),
+                                                al_nth(2, OrigArgs),
+                                                B,
+                                                al_nth(1, Args),
+                                                al_nth(1, OrigArgs),
+                                                true,
+                                                DefBlk,
+                                                Kmap,
+                                                Pbox,
+                                                Mb1_2
+                                            );
+                                            false -> xa_air_h2l_mark_vars_stk(OrigArgs, Subst, MustBox)
+                                        end
                                     end
                                 end
                             end
@@ -1491,16 +1509,19 @@ xa_air_h2l_fp_scan_insts(Insts, I, N, Subst, Valtbl, Cands, Kmap, Bad) ->
                 true -> Bad;
                 false -> case (Ck =:= 'f64-set') of
                     true -> xa_air_h2l_fp_bad_ops([al_nth(1, Args), al_nth(2, Args)], Cands, Bad);
-                    false -> case (Ck =:= bin) of
-                        true -> xa_air_h2l_fp_bin_opnd(
-                            al_nth(2, Args),
-                            al_nth(1, Args),
-                            al_nth(1, OrigArgs),
-                            Cands,
-                            Kmap,
-                            xa_air_h2l_fp_bin_opnd(al_nth(1, Args), al_nth(2, Args), al_nth(2, OrigArgs), Cands, Kmap, Bad)
-                        );
-                        false -> xa_air_h2l_fp_bad_ops(Args, Cands, Bad)
+                    false -> case ((Ck =:= 'f64-sc1') orelse (Ck =:= 'f64-sc2')) of
+                        true -> xa_air_h2l_fp_bad_ops(xa_air_h2l_f64v_sc_rest(Ck, Args), Cands, Bad);
+                        false -> case (Ck =:= bin) of
+                            true -> xa_air_h2l_fp_bin_opnd(
+                                al_nth(2, Args),
+                                al_nth(1, Args),
+                                al_nth(1, OrigArgs),
+                                Cands,
+                                Kmap,
+                                xa_air_h2l_fp_bin_opnd(al_nth(1, Args), al_nth(2, Args), al_nth(2, OrigArgs), Cands, Kmap, Bad)
+                            );
+                            false -> xa_air_h2l_fp_bad_ops(Args, Cands, Bad)
+                        end
                     end
                 end
             end,

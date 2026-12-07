@@ -1068,7 +1068,11 @@ def xa_tr_add_fields(owner, fields, tvs, ctx):
     else:
         fl = head(fields)
         fname = (string_downcase(str(fl)) if symbolp(fl) else (string_downcase(str(head(fl))) if (pairp(fl) and symbolp(head(fl))) else None))
-        fty = (xa_tr_exp_ty(nth(1, fl), tvs, ctx) if (pairp(fl) and pairp(tail(fl))) else None)
+        fty = (
+            xa_tr_exp_ty(xa_nt_strip_marker(nth(1, fl)), tvs, ctx)
+            if (pairp(fl) and pairp(tail(fl)))
+            else None
+        )
         ctx1 = (ctx if (fname is None) else xa_avl_put(("acc:" + (owner + ("-" + fname))), fty, ctx))
         return xa_tr_add_fields(owner, tail(fields), tvs, ctx1)
 

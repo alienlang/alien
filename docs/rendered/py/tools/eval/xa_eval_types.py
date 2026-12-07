@@ -259,13 +259,18 @@ def xae_validate_type_expr(texpr, smap, tpset, effset, intarg, allow_val):
     elif symbolp(texpr):
         s = string_downcase(str(texpr))
         if al_truthy(xae_sym_bang_p(texpr)):
-            if al_truthy(intarg):
+            if ((al_len(s) > 1) and (string_to_symbol(("__nt_erased:" + al_sub(s, 1, al_len(s)))) in smap)):
+                return xae_t21a_validate_qual_sym(None, al_sub(s, 1, al_len(s)), smap, intarg)
+            elif al_truthy(intarg):
                 return xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
             elif al_equal(s, "!record"):
                 return xae_raise("Type error: !record must be applied as (!record (:k T) ...)")
             else:
                 xae_check_bang_type(texpr)
                 return True
+        elif (al_truthy(xae_t21a_sym_amp_p(texpr)) and
+            (string_to_symbol(("__nt_erased:" + al_sub(s, 1, al_len(s)))) in smap)):
+            return xae_t21a_validate_qual_sym(True, al_sub(s, 1, al_len(s)), smap, intarg)
         elif al_truthy(xae_atomic_type_sym_p(texpr)):
             if (al_truthy(intarg) and (al_equal(s, "t") or al_equal(s, "nil") or al_equal(s, "_"))):
                 return xae_raise(("Type error: invalid type argument " + s))
@@ -291,10 +296,22 @@ def xae_validate_type_expr(texpr, smap, tpset, effset, intarg, allow_val):
         else:
             hd = head(texpr)
             args = tail(texpr)
+            raw_h = string_downcase(str(hd))
             isb = xae_sym_bang_p(hd)
-            s = (xae_check_bang_type(hd) if al_truthy(isb) else string_downcase(str(hd)))
+            isa = xae_t21a_sym_amp_p(hd)
+            is_qnt = (
+                (
+                    al_bool((al_len(raw_h) > 1)) and
+                    al_bool((string_to_symbol(("__nt_erased:" + al_sub(raw_h, 1, al_len(raw_h)))) in smap))
+                )
+                if al_truthy((isb if al_truthy(isb) else isa))
+                else None
+            )
+            s = (al_sub(raw_h, 1, al_len(raw_h)) if al_truthy(is_qnt) else (xae_check_bang_type(hd) if al_truthy(isb) else raw_h))
             n = xae_proper_list_len_loop(args, 0)
-            if al_truthy(xae_t12_quote_type_p(texpr)):
+            if al_truthy(is_qnt):
+                return xae_t21a_validate_qual_app(isa, s, args, smap, tpset, effset, intarg)
+            elif al_truthy(xae_t12_quote_type_p(texpr)):
                 xae_t12_chk_singleton(texpr)
                 return True
             elif al_truthy(xae_t15_record_head_p(s)):
@@ -635,7 +652,7 @@ def xae_expand_type_in(texpr, smap, tpset, submap, visiting, budget):
                     return (texpr, 1, b0)
             elif al_equal(hs, "dyn"):
                 return xae_t18b_expand_dyn_in(texpr, smap, tpset, submap, visiting, b0)
-            elif al_truthy(xae_eff_arg_shape_p(hd)):
+            elif (al_truthy(xae_eff_arg_shape_p(hd)) and (not al_truthy(xae_t21a_qual_nt_head_p(hd, smap)))):
                 se = xae_subst_eff_elems(texpr, submap, None)
                 sz = (al_wrap((1 + xae_proper_list_len_loop(se, 0))) if pairp(se) else 1)
                 if (budget < sz):
@@ -964,7 +981,11 @@ def xae_type_expr_list_p(xs, smap, tpset):
 # Recognizes valid type expressions so return-type refinements (T pred) are not confused with parameterized types.
 def xae_type_expr_p(expr, smap, tpset):
     if symbolp(expr):
-        s = xae_unbang_type_str(expr)
+        s = (
+            al_sub(string_downcase(str(expr)), 1, al_len(str(expr)))
+            if al_truthy(xae_t21a_sym_amp_p(expr))
+            else xae_unbang_type_str(expr)
+        )
         return al_or(
             xae_atomic_type_sym_p(expr),
             lambda: al_or(
@@ -1006,6 +1027,15 @@ def xae_type_expr_p(expr, smap, tpset):
             return (xae_type_expr_list_p(args, smap, tpset) if al_num_eq(n, 2) else None)
         elif (al_truthy(is_bang) and al_truthy(xae_typed_vec_head_p(s))):
             return (xae_vec_len_ok_p(head(args)) if al_num_eq(n, 1) else None)
+        elif ((al_truthy(is_bang) or al_truthy(xae_t21a_sym_amp_p(hd))) and
+            al_truthy(xae_t21a_qual_nt_head_p(hd, smap))):
+            nt = al_sub(raw_s, 1, al_len(raw_s))
+            ar = xae_lookup_tdecl_arity(nt, smap)
+            return (
+                ((xae_targ_list_p(args, smap, tpset) if al_num_eq(n, ar) else None) if (ar > 0) else None)
+                if (not (ar is None))
+                else None
+            )
         elif al_truthy(is_bang):
             return None
         elif al_equal(s, "vec"):
@@ -1655,7 +1685,9 @@ def xae_norm_sym_type(s):
 # declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
 # alias already does and as the compiler and `lib/semver.aln` expect; every other name is unaffected.
 def xae_norm_sym_type_in(s: str, smap):
-    if ((al_equal(s, "num") or al_equal(s, "number")) and
+    if (string_to_symbol(("__nt_erased:" + s)) in smap):
+        return smap.get(string_to_symbol(("__nt_erased:" + s)))
+    elif ((al_equal(s, "num") or al_equal(s, "number")) and
         (not (smap.get(string_to_symbol(("__typ_decl:" + s))) is None))):
         return xae_struct_pt(s)
     else:
@@ -1778,7 +1810,10 @@ def xae_norm_type(typ0, tpset, smap):
         return 0
     elif symbolp(typ):
         s = string_downcase(str(typ))
-        if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33)):
+        if ((al_len(s) > 1) and
+            (al_num_eq(al_at(s, 0), 33) or
+                (al_num_eq(al_at(s, 0), 38) and
+                    (string_to_symbol(("__nt_erased:" + al_sub(s, 1, al_len(s)))) in smap)))):
             return xae_norm_sym_type_in(al_sub(s, 1, al_len(s)), smap)
         elif (s in tpset):
             return 0
@@ -1842,6 +1877,11 @@ def xae_norm_type(typ0, tpset, smap):
             return xae_struct_pt(string_downcase(str(head(tail(typ)))))
         elif al_equal(hs, "dyn"):
             return xae_t18b_norm_dyn(typ, smap)
+        elif (string_to_symbol(("__nt_erased:" + hs)) in smap):
+            return smap.get(string_to_symbol(("__nt_erased:" + hs)))
+        elif (al_truthy(xae_t21a_sym_amp_p(head(typ))) and
+            (string_to_symbol(("__nt_erased:" + al_sub(hs, 1, al_len(hs)))) in smap)):
+            return smap.get(string_to_symbol(("__nt_erased:" + al_sub(hs, 1, al_len(hs)))))
         else:
             return xae_struct_pt(hs)
     else:
@@ -2395,6 +2435,8 @@ def xae_field_texpr_p(texpr, tpset, smap):
 def xae_defstruct_raw_fields(r2, tpset, smap):
     if (r2 is None):
         return None
+    elif al_truthy(xae_t21a_carrier_r2_p(r2)):
+        return xae_t21a_unwrap_carrier_r2(r2)
     elif ((tail(r2) is None) and ((head(r2) is None) or pairp(head(r2)))):
         f0 = head(r2)
         if (f0 is None):
@@ -2568,6 +2610,8 @@ def xae_chk_struct_redecl(nstr: str, smap) -> bool:
 def xae_eval_defstruct(args, genv):
     if (not pairp(args)):
         return xae_raise("defstruct requires struct name")
+    elif al_truthy(xae_t21a_carrier_args_p(args)):
+        return xae_t21a_eval_newtype(args, genv)
     else:
         hinfo = xae_parse_type_hdr(head(args), "Struct error")
         nstr = al_at(hinfo, 0)

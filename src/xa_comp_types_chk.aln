@@ -104,7 +104,7 @@
        (let ((typ (cdr bh)))
          (if (null typ) (cons nil dyn) (xa-gtyp-env-lookup-inst typ dyn))))
       ((eq expr t) (cons "bool" dyn))
-      (t (xa-gtyp-fn-ref-type nm state dyn)))))
+      (t (let ((_n (xa-nt-chk-pred-value nm (vec-ref state 3)))) (xa-gtyp-fn-ref-type nm state dyn))))))
 
 ;; `xa-gtyp-eval` `lambda` arm helper: allocates fresh param uvars, computes the body effect, and directly tail-calls
 ;; `xa-gtyp-cont` with the computed `(fn ...)` value when the lambda has a declared return, else tail-calls
@@ -479,7 +479,8 @@
 (def xa-gtyp-chk-ret (expr env exp state dyn)
   (let* ((er (xa-gtyp-eval expr env nil state dyn))
          (tr (car er))
-         (dyn1 (cdr er)))
+         (dyn1 (cdr er))
+         (_nt (if (null exp) t (xa-nt-gchk-refined tr exp state dyn1))))
     (if (and (null exp) (null (xa-gtyp-eff-claim-neg-p tr (car dyn1))))
       dyn1
       (let* ((dtr (xa-gtyp-deref tr (car dyn1)))
@@ -2067,7 +2068,7 @@
              (null (xa-cmod-sandbox-p mod))
              (null (xa-sb-has-p " ?o2_transformed" st0pre))))
          (fixp0 (xa-cmod-xcmfixparams mod)))
-    (if (and (null hasexp) (null untyped_ho) (null (xa-cmod-o2-p mod)))
+    (if (and (null hasexp) (null untyped_ho) (null (xa-cmod-o2-p mod)) (null (xa-nte-needed-p st0pre)))
       (if (null fixp0)
         (cons mod nil)
         (let* ((names (xa-cmod-xcmfunord mod))
@@ -2128,9 +2129,11 @@
         (if (car okc)
           (let* ((v (cdr (cdr (cdr mod))))
                  (mod1 (xa-cmod-with-v mod (put v 17 (cdr synced))))
-                 (mod2 (xa-cmod-set-typtbl mod1 (list ft2 st0)))
+                 (mod2 (if (and (xa-nte-needed-p st0) (null (xa-sb-has-p " ?nt_erased" st0)))
+                         (xa-nte-finish (xa-nte-cmod-with mod1 ft2 st0))
+                         (xa-cmod-set-typtbl mod1 (list ft2 st0))))
                  (mod3 (xa-strip-let-ann-mod mod2)))
-            (cons (if (and do-f64abi (null notc)) (xa-o2-attach-f64abi mod3) mod3) (cdr okc)))
+            (cons (xa-nte-assert-done (if (and do-f64abi (null notc)) (xa-o2-attach-f64abi mod3) mod3)) (cdr okc)))
           (cons mod nil))))))
 
 ;; Top-level gradual/generic type inference and checking pass syncing fixparams, running 2 infer rounds,

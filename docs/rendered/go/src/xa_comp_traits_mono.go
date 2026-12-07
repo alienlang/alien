@@ -2972,6 +2972,13 @@ func xaMacSeedMetasLoop(ms any, seedMods any, stbl any, alltp any) any {
 				xaAvlPut(alCat("__data_base_pin:", stringDowncase(nth(1, f))), nth(2, f), stbl),
 				alltp,
 			)
+		} else if alTruthy(xaNtMetaFormP(f)) {
+			return xaMacSeedMetasLoop(
+				alTail(ms),
+				seedMods,
+				xaAvlPut(alCat("__typ_decl:", nth(1, f)), []any{nil, nth(2, f), nth(3, f)}, stbl),
+				xaStrListToAvl(xaNtPlainTps(nth(3, f), nil), alltp),
+			)
 		} else {
 			return xaMacSeedMetasLoop(alTail(ms), seedMods, stbl, alltp)
 		}
@@ -2981,7 +2988,7 @@ func xaMacSeedMetasLoop(ms any, seedMods any, stbl any, alltp any) any {
 // Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
 // `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
 func xaMacSeedMetas(ms any, stbl any, alltp any) any {
-	return xaMacSeedMetasLoop(ms, xaModIfmMods(ms, nil), stbl, alltp)
+	return xaNtCollectBases(ms, xaMacSeedMetasLoop(ms, xaModIfmMods(ms, nil), stbl, alltp))
 }
 
 // Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
@@ -3002,7 +3009,7 @@ func xaExpandMacrosSeededX(forms0 any, ifm any, tgen any, privmap any, planP any
 		(xaTrNeedsP(forms0) == nil) &&
 		(xaTrIfmNeedsP(ifm) == nil) &&
 		(tgen == nil)) {
-		return alCons(forms0, nil)
+		return alCons(xaNtRwForms(forms0, xaMacSeedMetas(ifm, nil, nil)), nil)
 	} else {
 		pre := xaExpandSeededPreB(forms0, ifm, (!(tgen == nil)))
 		res0 := alHead(pre)
@@ -3044,8 +3051,8 @@ func xaExpandSeededPreB(forms0 any, ifm any, force any) any {
 		}
 	}()
 	st1 := xaMacCollectHdrs(forms, seed, alltp)
-	stbl := xaTratMacAssocMap(pa, xaMacCollectBodies(forms, st1))
-	return alCons(xaMacExpandTopLoop(forms, stbl, alCons(1, xaMacUsedNames(forms, nil)), nil), pa)
+	stbl := xaTratMacAssocMap(pa, xaNtCollectBodies(forms, xaNtCollectBases(forms, st1)))
+	return alCons(xaMacExpandTopLoop(xaNtRwForms(forms, stbl), stbl, alCons(1, xaMacUsedNames(forms, nil)), nil), pa)
 }
 
 // Reserved stdlib names: a program may define xa-std-* only when it carries the
@@ -4077,7 +4084,7 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 			alEqual(hn, "struct") ||
 			alEqual(hn, "data") ||
 			alEqual(hn, "type"))) {
-		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
+		_dok := xaChkDeclLoop(xaChkPushList(xaNtDeclArgs(hn, args), nil))
 		f1 := xaFeFlagSet(flags, 4, true)
 		f2 := xaFeFlagSet(f1, 1, alAnd(alEqual((f1 & 1), 0), func() any { return xaNvlHasVec(args) }))
 		return xaFeScanLoop(rem, f2)

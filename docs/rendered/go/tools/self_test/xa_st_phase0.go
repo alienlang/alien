@@ -2547,7 +2547,12 @@ func xatRunPhase0(cfg any) any {
 				badTr := xatAuditTailRec(forms)
 				badNs := xatAppendList(xatCheckNsLoop(names, nil), xatCheckTypeNsLoop(tnames, nil))
 				borG := xatPhase0T21Selfcheck(rawForms)
-				t18g := alOr(xatPhase0T18cGuardSelfcheck(), func() any { return xatPhase0T18cBorrowGuard(rawForms) })
+				t18g := alOr(
+					xatPhase0T18cGuardSelfcheck(),
+					func() any {
+						return alOr(xatPhase0T18cBorrowGuard(rawForms), func() any { return xatPhase0T21aGuard(rawForms) })
+					},
+				)
 				if alTruthy(borG) {
 					return alCat("Phase 0 linear length source guard: ", borG)
 				} else if alTruthy(t18g) {

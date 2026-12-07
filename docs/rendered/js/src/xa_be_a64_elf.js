@@ -3401,7 +3401,8 @@ function xaBeA64PeepholeCoreSv(irList, safeSlotMin, hasJtblP, callUseM, svM) {
       null
     );
     const ir2d = xaBeA64PeepStripDeadBlks(ir2);
-    const ir3 = xaBeA64PeepDceRetarget(ir2d, nth(1n, info), callUseM);
+    const flagM2 = nth(1n, xaBeA64PeepLabelInfoEx(ir2d, new Map(), new Map(), new Map(), new Map(), new Map()));
+    const ir3 = xaBeA64PeepDceRetarget(ir2d, flagM2, callUseM);
     return xaBeA64PeepMvclrOpt(ir3, svM);
   }
 }

@@ -2907,7 +2907,18 @@ pub fn xa_be_a64_peephole_core_sv(ir_list: Val, safe_slot_min: Val, has_jtbl_p: 
             None
         );
         let ir2d = xa_be_a64_peep_strip_dead_blks(ir2);
-        let ir3 = xa_be_a64_peep_dce_retarget(ir2d, nth(1, info), call_use_m);
+        let flag_m2 = nth(
+            1,
+            xa_be_a64_peep_label_info_ex(
+                ir2d,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new()
+            )
+        );
+        let ir3 = xa_be_a64_peep_dce_retarget(ir2d, flag_m2, call_use_m);
         xa_be_a64_peep_mvclr_opt(ir3, sv_m)
     }
 }

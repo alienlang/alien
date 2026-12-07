@@ -3213,7 +3213,8 @@ export function xarStContainersAndHelpers(td: unknown): unknown {
         ));
         const okT15 = xarT15TestRun(td);
         const okT18b = xarT18bTestRun(td);
-        return (al_truthy(okOrig) ? (al_truthy(okT15) ? okT18b : null) : null);
+        const okT21a = xarT21aTestRun(td);
+        return (al_truthy(okOrig) ? (al_truthy(okT15) ? (al_truthy(okT18b) ? okT21a : null) : null) : null);
       })());
     })());
   }

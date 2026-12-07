@@ -474,8 +474,8 @@ def xa_air_h2l_prop_multi_pred(blocks, nb, sc, kind_map):
         return xa_air_h2l_mp_merge(map_keys(pk), pk, kind_map)
 
 # Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
-# `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that
-# can read `f64-unbox-map` directly.
+# `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
+# `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
 def xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, attrs, valtbl):
     if (al_equal(op, "h.f64.unbox") and
         al_num_eq(xa_list_len(args), 1) and
@@ -502,6 +502,8 @@ def xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, attrs, valtbl):
             return sym("f64-set")
         elif (not (ca is None)):
             return None
+        elif (not (xa_air_h2l_f64v_sc_site(cname, args, nth(0, head(dsts)), valtbl) is None)):
+            return head(xa_air_h2l_f64v_sc_site(cname, args, nth(0, head(dsts)), valtbl))
         elif (al_equal(cname, "rt_b_f64_sqrt") and
             al_num_eq(xa_list_len(args), 2) and
             al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
@@ -703,9 +705,12 @@ def xa_air_h2l_scan_f64_uses_insts(insts, i, n, b, valtbl, subst, def_blk, kmap,
             lambda mb1:
                 xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, None, None, None, def_blk, kmap, pbox, mb1)
         )(xa_air_h2l_mark_vars_stk([nth(1, orig_args)], subst, must_box)) if al_eq(ckind, sym("f64-push")) else ((
+            lambda si:
+                xa_air_h2l_mark_f64_arg(nth(si, args), nth(si, orig_args), b, None, None, None, def_blk, kmap, pbox, xa_air_h2l_mark_vars_stk(xa_air_h2l_f64v_sc_rest(ckind, orig_args), subst, must_box))
+        )(xa_air_h2l_f64v_sc_idx(ckind)) if (al_eq(ckind, sym("f64-sc1")) or al_eq(ckind, sym("f64-sc2"))) else ((
             lambda mb1:
                 xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), True, def_blk, kmap, pbox, mb1)
-        )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("bin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box))))))))
+        )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("bin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box)))))))))
         return xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
 
 # Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
@@ -990,7 +995,7 @@ def xa_air_h2l_fp_scan_insts(insts, i, n, subst, valtbl, cands, kmap, bad):
         nbad = (bad if (al_eq(ck, sym("skip")) or
             al_eq(ck, sym("unbox")) or
             al_eq(ck, sym("sqrt")) or
-            al_eq(ck, sym("f64-to-str"))) else (xa_air_h2l_fp_bad_ops([nth(1, args), nth(2, args)], cands, bad) if al_eq(ck, sym("f64-set")) else (xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) if al_eq(ck, sym("bin")) else xa_air_h2l_fp_bad_ops(args, cands, bad))))
+            al_eq(ck, sym("f64-to-str"))) else (xa_air_h2l_fp_bad_ops([nth(1, args), nth(2, args)], cands, bad) if al_eq(ck, sym("f64-set")) else (xa_air_h2l_fp_bad_ops(xa_air_h2l_f64v_sc_rest(ck, args), cands, bad) if (al_eq(ck, sym("f64-sc1")) or al_eq(ck, sym("f64-sc2"))) else (xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) if al_eq(ck, sym("bin")) else xa_air_h2l_fp_bad_ops(args, cands, bad)))))
         return xa_air_h2l_fp_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, cands, kmap, nbad)
 
 # Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything

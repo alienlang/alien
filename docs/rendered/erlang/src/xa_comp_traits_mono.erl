@@ -3047,7 +3047,15 @@ xa_mac_seed_metas_loop(Ms, SeedMods, Stbl, Alltp) ->
                             xa_avl_put(("__data_base_pin:" ++ string:lowercase(al_nth(1, F))), al_nth(2, F), Stbl),
                             Alltp
                         );
-                        false -> xa_mac_seed_metas_loop(al_cdr(Ms), SeedMods, Stbl, Alltp)
+                        false -> case al_truthy(xa_nt_meta_form_p(F)) of
+                            true -> xa_mac_seed_metas_loop(
+                                al_cdr(Ms),
+                                SeedMods,
+                                xa_avl_put(("__typ_decl:" ++ al_nth(1, F)), [nil, al_nth(2, F), al_nth(3, F)], Stbl),
+                                xa_str_list_to_avl(xa_nt_plain_tps(al_nth(3, F), nil), Alltp)
+                            );
+                            false -> xa_mac_seed_metas_loop(al_cdr(Ms), SeedMods, Stbl, Alltp)
+                        end
                     end
                 end
             end
@@ -3056,7 +3064,7 @@ xa_mac_seed_metas_loop(Ms, SeedMods, Stbl, Alltp) ->
 %% Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
 %% `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
 xa_mac_seed_metas(Ms, Stbl, Alltp) ->
-    xa_mac_seed_metas_loop(Ms, xa_mod_ifm_mods(Ms, nil), Stbl, Alltp).
+    xa_nt_collect_bases(Ms, xa_mac_seed_metas_loop(Ms, xa_mod_ifm_mods(Ms, nil), Stbl, Alltp)).
 
 %% Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 %% incremental `.xao` builds.
@@ -3075,7 +3083,7 @@ xa_expand_macros_seeded_x(Forms0, Ifm, Tgen, Privmap, PlanP, Sigs) ->
             al_null(xa_tr_needs_p(Forms0)) andalso
             al_null(xa_tr_ifm_needs_p(Ifm)) andalso
             (Tgen =:= nil orelse Tgen =:= [])) of
-            true -> [Forms0];
+            true -> [xa_nt_rw_forms(Forms0, xa_mac_seed_metas(Ifm, nil, nil))];
             false -> Pre = xa_expand_seeded_pre_b(Forms0, Ifm, (not (Tgen =:= nil orelse Tgen =:= []))),
             Res0 = al_car(Pre),
             Pa = al_cdr(Pre),
@@ -3136,8 +3144,13 @@ xa_expand_seeded_pre_b(Forms0, Ifm, Force) ->
         end
     end,
     St1 = xa_mac_collect_hdrs(Forms, Seed, Alltp),
-    Stbl = xa_trat_mac_assoc_map(Pa, xa_mac_collect_bodies(Forms, St1)),
-    al_cons(xa_mac_expand_top_loop(Forms, Stbl, al_cons(1, xa_mac_used_names(Forms, nil)), nil), Pa).
+    Stbl = xa_trat_mac_assoc_map(Pa, xa_nt_collect_bodies(Forms, xa_nt_collect_bases(Forms, St1))),
+    al_cons(xa_mac_expand_top_loop(
+    xa_nt_rw_forms(Forms, Stbl),
+    Stbl,
+    al_cons(1, xa_mac_used_names(Forms, nil)),
+    nil
+), Pa).
 
 %% Reserved stdlib names: a program may define xa-std-* only when it carries the
 %% complete genuine stdlib itself (the compiler compiling its own sources).
@@ -4232,7 +4245,7 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
                                         end;
                                         false -> case (al_truthy(Istop) andalso
                                             ((Hn =:= "defstruct") orelse (Hn =:= "struct") orelse (Hn =:= "data") orelse (Hn =:= "type"))) of
-                                            true -> _Dok = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                            true -> _Dok = xa_chk_decl_loop(xa_chk_push_list(xa_nt_decl_args(Hn, Args), nil)),
                                             F1_5 = xa_fe_flag_set(Flags, 4, true),
                                             F2_2 = xa_fe_flag_set(
                                                 F1_5,

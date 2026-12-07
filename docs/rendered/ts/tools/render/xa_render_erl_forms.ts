@@ -733,7 +733,7 @@ export function xarErlCollectTypeAliasesLoop(forms: unknown, env: unknown, stbl:
         const menv = xarErlEnvWithMod(env, mlow, new Map(), new Map());
         const [subEntries, seen1] = xarErlCollectTypeAliasesLoop(tail(tail(f)), menv, stbl, cpfx, 0n, builtins, seen, null);
         return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen1, xarRevAppend(subEntries, acc));
-      } else if ((al_equal(hn, "type") &&
+      } else if (((al_equal(hn, "type") || al_equal(hn, "newtype")) &&
         (flen >= 3n) &&
         (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
         const [_tsym, traw, tparams0] = xarSplitTypeHdr(head(tail(f)));
@@ -745,10 +745,19 @@ export function xarErlCollectTypeAliasesLoop(forms: unknown, env: unknown, stbl:
         const taKey = (tatom + "/" + al_str(arity));
         const posKey = (posPfx + al_str(idx));
         const dupTp = xarErlTparamsDupP(tparams, new Map());
+        const rawTgt = head(tail(tail(f)));
+        const tgt = (
+          al_equal(hn, "newtype")
+            ? (() => {
+              const [bc, _a] = xarT21aUnwrapBase(rawTgt, stbl, xarEnvToModCtx(env));
+              return bc;
+            })()
+            : rawTgt
+        );
         if ((al_truthy(dupTp) || seen.has(taKey) || builtins.has(taKey))) {
           return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen, acc);
         } else {
-          return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, mapPut(seen, taKey, true), cons([taKey, posKey, tparams, head(tail(tail(f))), env, tparams0], acc));
+          return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, mapPut(seen, taKey, true), cons([taKey, posKey, tparams, tgt, env, tparams0], acc));
         }
       } else {
         return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen, acc);
@@ -906,6 +915,9 @@ export function xarErlRenderFormsLoop(forms: unknown, env: unknown, stbl: unknow
         (flen >= 3n) &&
         (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
         const tdecl = xarErlRenderTypeAlias(f, env, stbl, doc, annotate, (posPfx + al_str(idx)));
+        return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, cons(tdecl, typeAcc), fnAcc, topAcc);
+      } else if (al_truthy(xarT21aNewtypeFormP(f))) {
+        const tdecl = xarT21aRenderErlDecl(f, env, stbl, doc, annotate, (posPfx + al_str(idx)));
         return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, cons(tdecl, typeAcc), fnAcc, topAcc);
       } else if ((al_equal(hn, "defvar") && (flen >= 2n) && symbolp(head(tail(f))))) {
         const raw = al_str(head(tail(f)));

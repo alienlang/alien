@@ -745,6 +745,8 @@ pub fn xa_mpat_tt_eval(rt: Val, v: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
         symbolp(head(rt)) &&
         al_truthy(&(xa_trdyn_name_p(string_downcase(head(rt).to_string()))))) {
         xa_trdyn_pat_untestable(string_downcase(head(rt).to_string()))
+    } else if (!(xa_nt_step_name(rt, stbl)).is_none()) {
+        xa_mpat_tt_cont(xa_nt_rep_test(v, head(xa_nt_rep(xa_nt_step_name(rt, stbl), stbl)), stbl), stbl, gid, kstk)
     } else if symbolp(rt) {
         let r = xa_mpat_tt_name(rt, v, stbl, gid);
         xa_mpat_tt_cont(head(r), stbl, tail(r), kstk)

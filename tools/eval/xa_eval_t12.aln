@@ -2738,6 +2738,7 @@
 ;; module's own. Mirrors the compiler's `xa-mod-rw-type-lex`.
 (def xae-mod-rw-type-lex (texpr tpset env lex)
   (cond
+    ((xae-t21a-ntbase-p texpr) (list xae-t21a-ntbase-tag (xae-mod-rw-type-lex (cadr texpr) tpset env lex)))
     ((xae-t12-wrap-type-p texpr) (cons (car texpr) (xae-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
     ((xae-t15-record-form-p texpr) (xae-t15-mod-rw-record texpr tpset env lex))
     ((xae-t12-mod-ctr-p texpr tpset env)

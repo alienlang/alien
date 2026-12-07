@@ -1188,6 +1188,8 @@
             (pkinds (if (null (at sig 8)) (at sig 1) nil)))
        (xan-let-ok ((ar (xan-vc-eval-args-typed args pkinds env st genv)))
          (xan-vc-eval-fn-call hd ar genv exp-k nil))))
+    ((and (fx= alen 1) (not (null (xan-t21a-nom-pred-target hd (xan-ge-smap genv) (xan-ge-dmap genv)))))
+     (xan-t21a-eval-nom-pred (xan-t21a-nom-pred-target hd (xan-ge-smap genv) (xan-ge-dmap genv)) hd args env st genv))
     (t
      (cons nil (cat "Unsupported or unmodeled op in verified contract/body: (" (str hd) " ...)")))))
 

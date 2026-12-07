@@ -76,6 +76,8 @@ function xaeRunSuiteByName(nm) {
     return xaeTestT18b();
   } else if (al_equal(nm, "t21c")) {
     return xaeTestT21c();
+  } else if (al_equal(nm, "t21a")) {
+    return xaeTestT21a();
   } else if (al_equal(nm, "parity")) {
     return xaeTestParity();
   } else {
@@ -3020,6 +3022,7 @@ function xaeRunSelfTest() {
     "t18c",
     "t18b",
     "t21c",
+    "t21a",
     "parity"
   ], null, null);
 }

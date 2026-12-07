@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 17 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 18 effectful]
 # effects: xa-jit-call=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -283,12 +283,15 @@ def xa_umac_reserved_p(hn):
                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                 al_equal(hn, "when-match") or
                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                    (al_bool((al_len(hn) >= 5)) and al_equal(al_sub(hn, 0, 5), "__xa_")) or
+                                                                                                                                                                                                                                    al_equal(hn, "newtype") or
                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                        (al_bool((al_len(hn) >= 6)) and al_equal(al_sub(hn, 0, 6), "__xam_")) or
+                                                                                                                                                                                                                                        (al_bool((al_len(hn) >= 5)) and al_equal(al_sub(hn, 0, 5), "__xa_")) or
                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                            (al_bool((al_len(hn) >= 7)) and al_equal(al_sub(hn, 0, 7), "xa-std-")) or
-                                                                                                                                                                                                                                            (al_bool((al_len(hn) >= 8)) and al_equal(al_sub(hn, 0, 8), "xa-pvec-"))
+                                                                                                                                                                                                                                            (al_bool((al_len(hn) >= 6)) and al_equal(al_sub(hn, 0, 6), "__xam_")) or
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                (al_bool((al_len(hn) >= 7)) and al_equal(al_sub(hn, 0, 7), "xa-std-")) or
+                                                                                                                                                                                                                                                (al_bool((al_len(hn) >= 8)) and al_equal(al_sub(hn, 0, 8), "xa-pvec-"))
+                                                                                                                                                                                                                                            )
                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                 )
@@ -3205,9 +3208,27 @@ def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
             out = xa_umac_prune_dead_helpers(out1, hset)
             return cons(True, cons(out, xa_umac_out_privmap(hasm, out0)))
 
-# Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
+# Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
+# or `(nil . err-msg)`, with macro-generated newtype declarations desugared too.
 # !caps: (!try !jit)
 def xa_expand_user_macros_try(forms0):
+    dtry = xa_try((lambda : xa_nt_desugar_forms(forms0)))
+    if (not al_equal(al_at(dtry, 0), sym("ok"))):
+        return cons(None, (al_at(dtry, 1) if stringp(al_at(dtry, 1)) else format_sexp(al_at(dtry, 1))))
+    else:
+        r = xa_expand_user_macros_try_core(al_at(dtry, 1))
+        if (head(r) is None):
+            return r
+        else:
+            etry = xa_try((lambda : xa_nt_desugar_forms(head(tail(r)))))
+            if al_equal(al_at(etry, 0), sym("ok")):
+                return cons(True, cons(al_at(etry, 1), tail(tail(r))))
+            else:
+                return cons(None, (al_at(etry, 1) if stringp(al_at(etry, 1)) else format_sexp(al_at(etry, 1))))
+
+# Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
+# !caps: (!try !jit)
+def xa_expand_user_macros_try_core(forms0):
     htry = xa_try((lambda : xa_umac_has_defmacro_p(forms0)))
     if (not al_equal(al_at(htry, 0), sym("ok"))):
         return cons(None, (al_at(htry, 1) if stringp(al_at(htry, 1)) else format_sexp(al_at(htry, 1))))
@@ -3264,7 +3285,7 @@ def xa_expand_user_macros_opts(forms0, allow_stash):
 # returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 # !caps: !jit
 def xa_expand_user_macros_pm(forms0, allow_stash, ifm):
-    forms1 = forms0
+    forms1 = xa_nt_desugar_forms(forms0)
     spm = None
     if (xa_umac_has_defmacro_p(forms1) is None):
         _chkx = xa_umac_chk_no_xam_defs(forms1)
@@ -3272,7 +3293,7 @@ def xa_expand_user_macros_pm(forms0, allow_stash, ifm):
     else:
         r = xa_expand_user_macros_safe_opts(forms1, allow_stash, ifm)
         if al_truthy(head(r)):
-            return cons(head(tail(r)), (spm if (tail(tail(r)) is None) else tail(tail(r))))
+            return cons(xa_nt_desugar_forms(head(tail(r))), (spm if (tail(tail(r)) is None) else tail(tail(r))))
         else:
             raise RuntimeError(("Macro expansion error: " + tail(r)))
 

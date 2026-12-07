@@ -3591,6 +3591,7 @@ fn xar_cpp_render_compound_call(expr: Val, hn: String, args: Val, n: i64, env: V
                 )
             )
         )(xar_cpp_render_iife(expr, env, stbl)),
+        (xar_t21a_call_p(hn, env, stbl))(xar_t21a_cpp_call(hn, args, env, stbl)),
         (xar_adt_ctor_head_p(hn, env, stbl))(xar_cpp_render_adt_lit(hn, args, env, stbl)),
         t(
             {

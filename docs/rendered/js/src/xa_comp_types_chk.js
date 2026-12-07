@@ -242,6 +242,7 @@ function xaGtypEvalSym(expr, env, state, dyn) {
   } else if (al_eq(expr, true)) {
     return cons("bool", dyn);
   } else {
+    const _n = xaNtChkPredValue(nm, al_vec_ref(state, 3n));
     return xaGtypFnRefType(nm, state, dyn);
   }
 }
@@ -758,6 +759,7 @@ function xaGtypChkRet(expr, env, exp, state, dyn) {
   const er = xaGtypEval(expr, env, null, state, dyn);
   const tr = head(er);
   const dyn1 = tail(er);
+  const _nt = ((exp === null) ? true : xaNtGchkRefined(tr, exp, state, dyn1));
   if (((exp === null) && (xaGtypEffClaimNegP(tr, head(dyn1)) === null))) {
     return dyn1;
   } else {
@@ -3071,7 +3073,10 @@ function xaInferTypesModCore(mod, doChk, doF64abi, defer) {
       : null
   );
   const fixp0 = xaCmodXcmfixparams(mod);
-  if (((hasexp === null) && (untyped_ho === null) && (xaCmodO2P(mod) === null))) {
+  if (((hasexp === null) &&
+    (untyped_ho === null) &&
+    (xaCmodO2P(mod) === null) &&
+    (xaNteNeededP(st0pre) === null))) {
     if ((fixp0 === null)) {
       return cons(mod, null);
     } else {
@@ -3185,9 +3190,16 @@ function xaInferTypesModCore(mod, doChk, doF64abi, defer) {
     if (al_truthy(head(okc))) {
       const v = tail(tail(tail(mod)));
       const mod1 = xaCmodWithV(mod, mapPut(v, 17n, tail(synced)));
-      const mod2 = xaCmodSetTyptbl(mod1, [ft2, st0]);
+      const mod2 = (
+        (al_truthy(xaNteNeededP(st0)) && (xaSbHasP(" ?nt_erased", st0) === null))
+          ? xaNteFinish(xaNteCmodWith(mod1, ft2, st0))
+          : xaCmodSetTyptbl(mod1, [ft2, st0])
+      );
       const mod3 = xaStripLetAnnMod(mod2);
-      return cons(((al_truthy(doF64abi) && (notc === null)) ? xaO2AttachF64abi(mod3) : mod3), tail(okc));
+      return cons(
+        xaNteAssertDone(((al_truthy(doF64abi) && (notc === null)) ? xaO2AttachF64abi(mod3) : mod3)),
+        tail(okc)
+      );
     } else {
       return cons(mod, null);
     }

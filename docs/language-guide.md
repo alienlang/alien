@@ -63,7 +63,8 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Exhaustive Typed `match`](#exhaustive-typed-match)
    - [`if-some`, `when-some`, `if-match`, `when-match`](#if-some-when-some-if-match-when-match)
    - [Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields](#non-generic-structdata-with-generic-parameterized-or-fn-fields)
-   - [Nominal `newtype` & Generic `do-with` Macros](#nominal-newtype--generic-do-with-macros)
+   - [Nominal `newtype`](#nominal-newtype)
+   - [Generic `do-with` Macro](#generic-do-with-macro)
 5. [Affine Uniqueness (`!T`) & Scoped Arenas (`with-arena`)](#affine-uniqueness-t--scoped-arenas-with-arena)
    - [Explicit Affine Unique Types (`!T`)](#explicit-affine-unique-types-t)
    - [Scoped Pure Bump Arenas (`with-arena`)](#scoped-pure-bump-arenas-with-arena)
@@ -195,7 +196,7 @@ Key rules for `f64` literals:
   - Scientific `d.ddde+X` / `d.ddde-X` (`1.0e+22`, `1.234e-5`) outside that range.
   - Special values: `-0.0` prints `-0.0`, NaN prints `nan`, infinities print `inf` and `-inf`.
   - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` (they print as those names and read back as symbols); construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
-- **Printer implementation ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1914))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
+- **Printer implementation ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L2040))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
   1. Native fast path ([`rt_f64_parse_fast_raw`](../src/xa_air_rt_w1_num.aln#L1464)) for plain spellings of at most 32 bytes with at most 19 significant digits and an exponent of at most 4 digits: one exact rounding when the mantissa is at most `2^53` and `|exponent| <= 22`, otherwise the Eisel-Lemire core ([`rt_el_core`](../src/xa_air_rt_w1_num.aln#L1097), sharing the `5^k` tables).
   2. Full native scanner ([`rt_w1n_f64_parse_general`](../src/xa_air_rt_w1_num.aln#L1586)) for every other spelling (leading whitespace, ignored trailing text, `nan`/`inf`, longer inputs, more than 19 significant digits kept as a sticky tail): the same exact rounding for `<= 15` digits and `|exponent| <= 22`, else Eisel-Lemire.
@@ -1549,26 +1550,32 @@ export type MyData = { tag: "Nums"; xs: readonly bigint[] } | { tag: "EmptyData"
 
 Field types are checked statically across constructors (`make-maybeid`, `Nums`), accessors (`scores-xs`, `namedfn-f`), functional `-with-` updaters (`maybeid-with-val`, `scores-with-xs`), and `match` destructuring.
 
-### Nominal `newtype` & Generic `do-with` Macros
+### Nominal `newtype`
 
-[`lib/macros.aln`](../lib/macros.aln) provides two typing and monadic-composition helpers (import via `(import macros)` with `--lib-dir lib`):
+`newtype` is a compiler declaration (no import needed). It declares a distinct nominal type that is **erased to its base representation**, so a newtype costs nothing at run time: no wrapper object, no allocation, no extra guard when the operand's kind is statically known, and the unboxed `f64` calling convention wherever the base gets it. It is legal at top level and directly inside `(module ...)`:
 
-- **Nominal [`newtype`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros)**: Defines a distinct single-field `struct` wrapper at top level with default field `val` or an optional custom field name:
-  ```lisp
-  (newtype UserId i64)              ; unboxed RAW_I64_STRUCT; make-userid / userid-val
-  (newtype Price f64 amount)        ; unboxed RAW_F64_STRUCT; make-price / price-amount
-  (newtype (Tagged a) a)            ; generic single-field struct
-  (newtype Scores (vec i64))        ; nominal wrapper over parameterized container
-  ```
-  TypeScript is structurally typed (so nominal primitives need branded types), whereas Rust's tuple-struct newtype pattern matches Alien's nominal safety and unboxed storage directly:
-  ```rust
-  struct UserId(i64);              // distinct from i64; unboxed 64-bit
-  struct Price { amount: f64 }     // distinct from f64; unboxed 64-bit
-  struct Tagged<A>(A);
-  struct Scores(Vec<i64>);
-  ```
-  `newtype` provides full nominal type safety (a `UserId` cannot be passed where a plain `i64` is expected), preserves unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` layout for `i64`/`f64`, and rejects field name `p` (which would collide with the generated `<name>-p` predicate) as well as `_`. Because `(module ...)` declarations expand before user macros, write `(struct Name ((field BaseType)))` directly inside modules.
-- **Generic [`do-with`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) notation**: Haskell-style `do`-notation parameterized by any binary bind function (`option-and-then`, `result-and-then`, or custom monads):
+```lisp
+(newtype UserId i64)                          ; make-userid / userid-val / userid-with-val / userid-p
+(newtype Price f64 amount)                    ; custom field: make-price / price-amount
+(newtype (Id a) i64)                          ; phantom parameter: (Id User) and (Id Order) are distinct
+(newtype (Tagged a) a)                        ; generic: erases to the boxed universal value
+(newtype (Handler !e) (fn (i64) i64 !e))      ; effect-parameterized
+(newtype Port (i64 p (and (>= p 1) (<= p 65535))))  ; refined: make-port requires the predicate
+(newtype Buf (!vec i64))                      ; affine: consumed like !vec, borrowed as &Buf
+(module acct (export UserId make-userid userid-val) (newtype UserId i64))
+```
+
+- **Nominal typing**: both checkers give a newtype its own identity, so `UserId` is compatible only with itself and `any`; passing an `OrderId` (or a plain `i64`) where a `UserId` is expected, `(+ (make-userid 1) 1)`, or `(equal user-id order-id)` is a static error. Impls for a newtype and for its base coexist (`(impl (Show UserId) ...)` and `(impl (Show i64) ...)`), with zero runtime dispatch.
+- **`<n>-p` and type patterns**: newtypes share their base's runtime representation, so `(userid-p x)` and `(: x UserId)` test the base representation only, and are admitted only when every other member of `x`'s static type is representation-disjoint from the base (`(or UserId str)` is fine; `any`, `i64` or `(or UserId OrderId)` is rejected). `<n>-p` never checks a refinement and cannot be used as a first-class value.
+- **Refined newtypes**: `make-<n>` and `<n>-with-<field>` carry the predicate as a constructor contract, and a value of static type `any` can never flow into a refined newtype (construct it with `make-<n>`).
+- **Affine and borrowed newtypes**: a newtype over an FBIP base (`!vec`, `!map`, the packed vectors, `!strbuf`) is affine; `!N` / `&N` parameters work like `!vec` / `&vec`, in-place updates stay in place, and in a borrow position (a read-only builtin operand) `(<n>-<field> b)` projects `b` without consuming it. `!UserId` and `&UserId` are rejected because `i64` has no unique form.
+- **Observable behavior**: a newtype value prints as its base value, `vecp` and other runtime class tests answer for the base, `equal` through `any` compares base values, and a struct whose fields are all `f64`-based newtypes gets the raw `f64` layout. Programs that `(import macros)` keep working unchanged; `macros/newtype` and `m/newtype` (with `(import macros :as m)`) are accepted too.
+
+### Generic `do-with` Macro
+
+[`lib/macros.aln`](../lib/macros.aln) provides a monadic-composition helper (import via `(import macros)` with `--lib-dir lib`):
+
+- **Generic [`do-with`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros) notation**: Haskell-style `do`-notation parameterized by any binary bind function (`option-and-then`, `result-and-then`, or custom monads):
   ```lisp
   (def add-opts ((a (Option i64)) (b (Option i64))) -> (Option i64)
     (do-with option-and-then
@@ -1785,9 +1792,9 @@ For typed, composable error handling, import the standard modules with `--lib-di
   - `try-result` is an effect-polymorphic function. Importing its module requires `--caps try` or a superset. A direct call propagates the thunk's effects without `!dyn`; storing the wrapper itself as a function value requires `!dyn`.
   - `try-read-file` and `try-mmap-file` (`!fs-ro !try`), `try-write-file` (`!fs-rw !try`), and `try-sys-exec` (`!exec !try`) are macros with typed bindings. Their filesystem and execution capabilities are checked at the expansion site, not on import.
 - **Hygienic propagation macros ([`lib/macros.aln`](../lib/macros.aln))**:
-  - [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) and [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) short-circuit on `Err` / `None` using `result/Ok`/`result/Err` and `result/Some`/`result/None` by default, or accept an explicit leading constructor pair `(let-result (MyOk MyErr) ...)` / `(let-some (MySome MyNone) ...)` for custom or module-local ADTs.
-  - [`let-ok`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) propagates tuple/vector pairs `(cons 'ok v)` / `(cons t v)` / `#(ok v)` vs. `(cons 'err e)` / `(cons nil e)` / `#(err e)`.
-  - [`do-with`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) provides generic Haskell-style `do`-notation over any binary bind function (`option-and-then`, `result-and-then`, or custom monads).
+  - [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros) and [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros) short-circuit on `Err` / `None` using `result/Ok`/`result/Err` and `result/Some`/`result/None` by default, or accept an explicit leading constructor pair `(let-result (MyOk MyErr) ...)` / `(let-some (MySome MyNone) ...)` for custom or module-local ADTs.
+  - [`let-ok`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros) propagates tuple/vector pairs `(cons 'ok v)` / `(cons t v)` / `#(ok v)` vs. `(cons 'err e)` / `(cons nil e)` / `#(err e)`.
+  - [`do-with`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros) provides generic Haskell-style `do`-notation over any binary bind function (`option-and-then`, `result-and-then`, or custom monads).
 
 ```lisp
 (import result)
@@ -1845,7 +1852,7 @@ For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted
 
 - **100% native execution**: Macro bodies compile and run natively inside `xa-jit-sandbox` with `--caps none`, with no VM or interpreter involved during native compilation.
 - **Inspection**: View expanded code with `alien --expand-macros --file <path>` (or its alias `--macroexpand`).
-- **Standard library**: Import the 16 pure hygienic macros in [`lib/macros.aln`](../lib/macros.aln) via `(import macros)` with `--lib-dir lib` (demonstrated in [`examples/macros_demo.aln`](../examples/macros_demo.aln) and documented in [API Reference: Standard Pure Macro Library](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros)).
+- **Standard library**: Import the 15 pure hygienic macros in [`lib/macros.aln`](../lib/macros.aln) via `(import macros)` with `--lib-dir lib` (demonstrated in [`examples/macros_demo.aln`](../examples/macros_demo.aln) and documented in [API Reference: Standard Pure Macro Library](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros)).
 
 ### Hygiene & `var#` Auto-Gensym Rules
 
@@ -2029,9 +2036,9 @@ Every concurrent task body (each `pmap`, `pmap-vec` and `pfold` element or combi
 These guidelines reflect the conventions enforced across Alien's standard library, native tools, and scripts.
 
 - **Functional Core, Imperative Shell (Minimize Impure Code)**: Keep parsing, domain logic, transformations, formatting, and validation pure (no capability tags). Pure functions are `--caps none` testable, eligible for `-O2` CSE/DCE, parallelizable via [`par-let`](api-reference.md#zero-capability-pure-concurrency)/[`pmap-vec`](api-reference.md#zero-capability-pure-concurrency)/[`pfold`](api-reference.md#zero-capability-pure-concurrency), and directly extractable to Lean 4. Push `!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, and `!try` to thin outer entrypoints and adapters, and prefer `!fs-ro` over `!fs` for read-only filesystem helpers.
-- **Use Gradual Static Typing & Parameterized Containers**: Annotate function parameters, return types (`-> T`), `struct` and `data` fields, and typed collections (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(fn (A ...) R)`), along with `(type ...)` aliases and [`newtype`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros), to catch mismatches at compile time and unlock unboxed native storage (`RAW_I64_STRUCT`, `RAW_F64_STRUCT`, unboxed `f64`). Note that `src/xa_*.aln` compiler modules must remain Stage-0 compliant, whereas `tools/`, `lib/`, `tools/scripts/`, `examples/`, and user code should adopt full gradual typing. Reserve [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility) only for rapid scratch iteration.
+- **Use Gradual Static Typing & Parameterized Containers**: Annotate function parameters, return types (`-> T`), `struct` and `data` fields, and typed collections (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(fn (A ...) R)`), along with `(type ...)` aliases and [`newtype`](#nominal-newtype), to catch mismatches at compile time and unlock unboxed native storage (`RAW_I64_STRUCT`, `RAW_F64_STRUCT`, unboxed `f64`). Note that `src/xa_*.aln` compiler modules must remain Stage-0 compliant, whereas `tools/`, `lib/`, `tools/scripts/`, `examples/`, and user code should adopt full gradual typing. Reserve [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility) only for rapid scratch iteration.
 - **Mark Internal Helpers `def-` & Use Canonical 1-Token Defaults**: Mark module-private helpers `def-` rather than `def`: this unlocks closed-world guard elision and the unboxed `f64` internal calling convention with no boxed entry wrapper (a public `def` keeps one for external callers), `-O2` inter-procedural bounds-check elimination (BCE), macro-only dead-code pruning, and clean module exports. Prefer canonical 1-token forms (`def`, `def-`, `struct`, `bind`) and [polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`) over verbose long-form aliases.
-- **Follow the 3-Layer Error Handling Split & Safe Equality**: Prefer Layer 1 safe lookups ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)/`get-or`, [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) and Layer 2 pure `Option`/`Result` ([`lib/result.aln`](../lib/result.aln), [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros), [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros) from [`lib/macros.aln`](../lib/macros.aln)) for expected domain errors. Reserve Layer 3 ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and actor [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)+[`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) for coarse fault boundaries. Always compare strings, BigInts, floats, and compound structures with [`equal`](api-reference.md#predicates--equality) (or `=`/`f64=`), never `eq`.
+- **Follow the 3-Layer Error Handling Split & Safe Equality**: Prefer Layer 1 safe lookups ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)/`get-or`, [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) and Layer 2 pure `Option`/`Result` ([`lib/result.aln`](../lib/result.aln), [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros), [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros) from [`lib/macros.aln`](../lib/macros.aln)) for expected domain errors. Reserve Layer 3 ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and actor [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)+[`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) for coarse fault boundaries. Always compare strings, BigInts, floats, and compound structures with [`equal`](api-reference.md#predicates--equality) (or `=`/`f64=`), never `eq`.
 - **Performance & Memory Idioms (Zero-GC Hot Paths)**: Write loops with tail recursion (keeping in mind the [tail-call return-guard caveat](#tail-calls) for indirect `funcall`/`apply` calls returning composite types). Use affine `!T` unique containers (`!map`, `!vec`, `!i64-vec`, `!f64-vec`) for zero-branch FBIP updates, wrap short-lived intermediate allocations in [`(with-arena ...)`](#scoped-pure-bump-arenas-with-arena), use [`slice`](api-reference.md#zero-copy-slices-slice), [`bytes-*`](api-reference.md#5-byte-scanners--immutable-binary-operations), [`string-eq-at`](api-reference.md#zero-allocation-string-helpers), and [`string-find`](api-reference.md#zero-allocation-string-helpers) for zero-allocation scanning, and use pure `par-let`/`pmap-vec`/`pfold` for deterministic multicore work.
 - **Inline Contracts & Verification**: Attach `requires`/`ensures`/`decreases` clauses or inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` to core pure invariants and prove them with [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) or [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) (zero runtime overhead by default unless `--check-contracts` is enabled).
 - **Documentation, Formatting & Alien-First Scripting**: Place a concise 1–2 line `;;` docblock directly above every top-level definition explaining **why** it exists and **what** it guarantees (never repeating basic parameter/return signatures, avoiding prose em dashes, and leaving no blank line before `def`/`def-` so [`alien-render`](cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) preserves it). Format code with [`alien-fmt --check`](cli-and-tooling.md#8-formatting--automatic-macro-discovery-alien-fmt), and author repo scripts and tooling as executable `.aln` programs (`#!/usr/bin/env alien-run`, reusing `lib/*`; see [`lib/SCRIPTING.md`](../lib/SCRIPTING.md)) instead of shell or Python unless there is a strong reason to stay outside Alien.
@@ -2172,6 +2179,6 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1790)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1792)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

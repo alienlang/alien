@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; A length parameter in a unique vector base is message 17.
+(newtype (Buf N) (!vec i64 N))
+(def main () 0)

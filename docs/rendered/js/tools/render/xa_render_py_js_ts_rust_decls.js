@@ -3058,26 +3058,29 @@ function xarTopDeclFormP(f) {
                     (flen >= 3n) &&
                     (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))
                     ? true
-                    : (
-                      al_equal(hn, "export")
-                        ? true
-                        : (
-                          al_equal(hn, "import")
-                            ? true
-                            : (
-                              al_equal(hn, "extern-c")
-                                ? true
-                                : (
-                                  al_equal(hn, "export-c")
-                                    ? true
-                                    : (
-                                      (al_equal(hn, "module") && (flen >= 2n) && symbolp(head(tail(f))))
-                                        ? true
-                                        : al_or(xarTraitFormP(f), () => xarImplFormP(f))
-                                    )
-                                )
-                            )
-                        )
+                    : al_or(
+                      xarT21aNewtypeFormP(f),
+                      () => (
+                        al_equal(hn, "export")
+                          ? true
+                          : (
+                            al_equal(hn, "import")
+                              ? true
+                              : (
+                                al_equal(hn, "extern-c")
+                                  ? true
+                                  : (
+                                    al_equal(hn, "export-c")
+                                      ? true
+                                      : (
+                                        (al_equal(hn, "module") && (flen >= 2n) && symbolp(head(tail(f))))
+                                          ? true
+                                          : al_or(xarTraitFormP(f), () => xarImplFormP(f))
+                                      )
+                                  )
+                              )
+                          )
+                      )
                     )
                 )
             )
@@ -3118,6 +3121,8 @@ function xarRenderTopFormEnv(f, env, stbl, lang, annotate, docmap, docPfx, idx) 
       (flen >= 3n) &&
       (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
       return xarRenderTypeAliasEnv(f, env, stbl, lang);
+    } else if (al_truthy(xarT21aNewtypeFormP(f))) {
+      return xarT21aRenderPjtrDecl(f, env, stbl, lang);
     } else if (al_equal(hn, "export")) {
       return xarRenderExport(tail(f), lang);
     } else if (al_equal(hn, "extern-c")) {

@@ -3,19 +3,19 @@
   "note": "All numbers measured live on Apple Silicon M1 iOS Simulator (iPhone 17 Pro, iOS 26.2), Android 15 Emulator (SDK 35, Material 3), Wasm32 freestanding, and Linux x86-64 engine harness.",
   "live_device_ios_26": {
     "device": "Apple Silicon M1 iOS Simulator (iPhone 17 Pro / iOS 26.2)",
-    "alien_scroll_p50_us": 233.5,
-    "alien_scroll_max_us": 3847.8,
-    "alien_touch_p50_us": 226.3,
-    "alien_touch_max_us": 2607.6,
-    "alien_hot_reload_ms": 16.81,
+    "alien_scroll_p50_us": 284.3,
+    "alien_scroll_max_us": 22621.7,
+    "alien_touch_p50_us": 106.8,
+    "alien_touch_max_us": 728.6,
+    "alien_hot_reload_ms": 13.42,
     "alien_ambc_bytes": 10672,
     "alien_state_preserved": true,
-    "swiftui_warm_rebuild_ms": 1159.4,
-    "swiftui_install_ms": 313.4,
-    "swiftui_cold_launch_ms": 1008.5,
-    "swiftui_total_ms": 2481.3,
+    "swiftui_warm_rebuild_ms": 1678.6,
+    "swiftui_install_ms": 381.2,
+    "swiftui_cold_launch_ms": 1060.2,
+    "swiftui_total_ms": 3120.0,
     "swiftui_state_preserved": false,
-    "reload_speedup_vs_swiftui": 147.6,
+    "reload_speedup_vs_swiftui": 232.5,
     "iphoneos_arm64_release_text_bytes": {
       "core_aot_only": 77240,
       "core_with_vm": 104444,
@@ -29,22 +29,22 @@
   },
   "live_device_android_15": {
     "device": "Android 15 Emulator (SDK 35, 720x1600 @ 320dpi, Material 3)",
-    "alien_scroll_p50_us": 591.0,
-    "alien_scroll_max_us": 13115.0,
-    "alien_touch_p50_us": 246.5,
-    "alien_touch_max_us": 2831.0,
-    "alien_hot_reload_ms": 2.28,
-    "alien_adb_total_ms": 10.5,
+    "alien_scroll_p50_us": 540.0,
+    "alien_scroll_max_us": 12675.0,
+    "alien_touch_p50_us": 245.5,
+    "alien_touch_max_us": 1089.0,
+    "alien_hot_reload_ms": 2.19,
+    "alien_adb_total_ms": 10.4,
     "alien_ambc_bytes": 10672,
     "alien_state_preserved": true,
     "native_android_build_ms": 10132,
-    "native_android_install_ms": 115.2,
-    "native_android_launch_ms": 212.4,
-    "native_android_total_ms": 10459.6,
+    "native_android_install_ms": 150.4,
+    "native_android_launch_ms": 213.1,
+    "native_android_total_ms": 10495.5,
     "native_android_state_preserved": false,
-    "reload_speedup_vs_native_android": 4587.5,
+    "reload_speedup_vs_native_android": 4792.5,
     "alien_warm_compile_ms": 1.38,
-    "alien_device_apply_ms": 0.9
+    "alien_device_apply_ms": 0.81
   },
   "wasm32_web_pwa": {
     "vm_wasm_gzip_bytes": 38917,
@@ -54,17 +54,22 @@
     "cold_shell_total_gzip_bytes": 79025,
     "wasm_static_stack_audit_bytes": 12688,
     "direct_wasm32_aot": {
-      "compiler": "lib/touch/aot_wasm32.aln (zero clang, --caps none --strict-types)",
-      "aot_core_wasm_raw_bytes": 72617,
-      "aot_core_wasm_gzip9_bytes": 32338,
-      "alienpic_aot_wasm_raw_bytes": 61677,
-      "alienpic_aot_wasm_gzip9_bytes": 16093,
-      "combined_core_plus_alienpic_gzip9_bytes": 48431,
+      "compiler": "lib/touch/aot_wasm32.aln + aot_wasm32_stubs.aln (zero clang, --caps none --strict-types)",
+      "aot_core_wasm_raw_bytes": 82256,
+      "aot_core_wasm_gzip9_bytes": 34128,
+      "alienpic_aot_wasm_raw_bytes": 62411,
+      "alienpic_aot_wasm_gzip9_bytes": 16432,
+      "combined_core_plus_alienpic_gzip9_bytes": 50560,
       "counter_aot_wasm_gzip9_bytes": 1222,
       "node_v24_ambp_parity": "5/5 exact + 6/6 WebAssembly.validate",
       "bun_1_3_ambp_parity": "5/5 exact + 6/6 WebAssembly.validate",
-      "node_v24_alienpic_speedup_vs_wasm_vm": 1.43,
-      "node_v24_counter_speedup_vs_wasm_vm": 1.53
+      "node_v24_alienpic_speedup_vs_wasm_vm": 1.37,
+      "node_v24_counter_speedup_vs_wasm_vm": 1.53,
+      "node_v24_alienpic_aot_us": 65.5,
+      "bun_1_3_alienpic_speedup_vs_wasm_vm": 1.45,
+      "bun_1_3_w1_speedup_vs_wasm_vm": 1.51,
+      "live_pwa_url": "https://yariv.github.io/alien/alienpic/",
+      "live_touch_demo_url": "https://yariv.github.io/alien/touch/"
     }
   },
   "direct_arm64_aot": {
@@ -210,6 +215,56 @@
         }
       },
       "wins_vs_c11_o2": "6/6 clean sweep (counter, w1, w2, w4, w5, alienpic)"
+    },
+    "milestone_6_live_m1": {
+      "apple_silicon_m1_5run_median_us": {
+        "counter": {
+          "a64": 0.57,
+          "c11_o2": 0.62,
+          "vm": 0.75,
+          "vs_c11": 1.088,
+          "vs_vm": 1.32
+        },
+        "w1_flex500": {
+          "a64": 64.84,
+          "c11_o2": 64.44,
+          "vm": 126.5,
+          "vs_c11": 0.994,
+          "vs_vm": 1.95
+        },
+        "w2_diff1k": {
+          "a64": 82.97,
+          "c11_o2": 76.28,
+          "vm": 135.89,
+          "vs_c11": 0.919,
+          "vs_vm": 1.64
+        },
+        "w4_bump10k": {
+          "a64": 4.53,
+          "c11_o2": 4.71,
+          "vm": 6.38,
+          "vs_c11": 1.04,
+          "vs_vm": 1.41
+        },
+        "w5_chat60": {
+          "a64": 11.01,
+          "c11_o2": 10.69,
+          "vm": 16.63,
+          "vs_c11": 0.971,
+          "vs_vm": 1.51
+        },
+        "alienpic_3screen": {
+          "a64": 13.28,
+          "c11_o2": 13.8,
+          "vm": 21.94,
+          "vs_c11": 1.039,
+          "vs_vm": 1.65
+        }
+      },
+      "alienpic_3screen_macho_bytes": 62673,
+      "iphoneos_release_dylib_bytes": 224256,
+      "android_ndk_r27b_release_so_bytes": 211968,
+      "parity": "6/6 byte-exact AMBP vs VM & Clang C11 -O2 on Apple Silicon M1 & qemu-aarch64"
     }
   },
   "memory_slab_tiers_release_bytes": {
@@ -563,7 +618,7 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 41,
+    "theorems_verified": 51,
     "file": "lib/touch/verify_touch_theorems.lean"
   }
 }

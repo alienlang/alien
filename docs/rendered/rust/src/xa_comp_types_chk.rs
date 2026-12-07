@@ -162,6 +162,7 @@ fn xa_gtyp_eval_sym(expr: Val, env: Val, state: Val, dyn_: Val) -> Val {
     } else if al_eq(expr, true) {
         cons("bool", dyn_)
     } else {
+        let _n = xa_nt_chk_pred_value(nm, state[3]);
         xa_gtyp_fn_ref_type(nm, state, dyn_)
     }
 }
@@ -658,6 +659,7 @@ pub fn xa_gtyp_chk_ret(expr: Val, env: Val, exp: Val, state: Val, dyn_: Val) -> 
     let er = xa_gtyp_eval(expr, env, None, state, dyn_);
     let tr = head(er);
     let dyn1 = tail(er);
+    let _nt = (if exp.is_none() { true } else { xa_nt_gchk_refined(tr, exp, state, dyn1) });
     if (exp.is_none() && (xa_gtyp_eff_claim_neg_p(tr, head(dyn1))).is_none()) {
         dyn1
     } else {
@@ -2913,7 +2915,10 @@ pub fn xa_infer_types_mod_core(mod_: Val, do_chk: Val, do_f64abi: Val, defer: Va
         None
     };
     let fixp0 = xa_cmod_xcmfixparams(mod_);
-    if (hasexp.is_none() && untyped_ho.is_none() && xa_cmod_o2_p(mod_).is_none()) {
+    if (hasexp.is_none() &&
+        untyped_ho.is_none() &&
+        xa_cmod_o2_p(mod_).is_none() &&
+        xa_nte_needed_p(st0pre).is_none()) {
         if fixp0.is_none() {
             cons(mod_, None)
         } else {
@@ -3031,10 +3036,14 @@ pub fn xa_infer_types_mod_core(mod_: Val, do_chk: Val, do_f64abi: Val, defer: Va
         if al_truthy(&(head(okc))) {
             let v = tail(tail(tail(mod_)));
             let mod1 = xa_cmod_with_v(mod_, map_put(v, 17, tail(synced)));
-            let mod2 = xa_cmod_set_typtbl(mod1, vec![ft2, st0]);
+            let mod2 = if (al_truthy(&(xa_nte_needed_p(st0))) && (xa_sb_has_p(" ?nt_erased", st0)).is_none()) {
+                xa_nte_finish(xa_nte_cmod_with(mod1, ft2, st0))
+            } else {
+                xa_cmod_set_typtbl(mod1, vec![ft2, st0])
+            };
             let mod3 = xa_strip_let_ann_mod(mod2);
             cons(
-                (if (al_truthy(&(do_f64abi)) && notc.is_none()) { xa_o2_attach_f64abi(mod3) } else { mod3 }),
+                xa_nte_assert_done((if (al_truthy(&(do_f64abi)) && notc.is_none()) { xa_o2_attach_f64abi(mod3) } else { mod3 })),
                 tail(okc)
             )
         } else {

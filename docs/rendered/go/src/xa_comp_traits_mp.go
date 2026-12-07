@@ -1740,7 +1740,7 @@ func xaTrmpFieldTys(fs any, tvs any, adt any, ctx any, acc any) any {
 			ctx,
 			alCons(func() any {
 				if (pairp(f) && pairp(alTail(f)) && ((adt == nil) || (xaTrmpFieldTyHeadP(alHead(f), ctx) == nil))) {
-					return xaTrExpTy(nth(1, f), tvs, ctx)
+					return xaTrExpTy(xaNtStripMarker(nth(1, f)), tvs, ctx)
 				} else if (pairp(f) && pairp(alTail(f))) {
 					return xaTrExpTy(f, tvs, ctx)
 				} else if (alTruthy(adt) &&

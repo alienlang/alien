@@ -177,20 +177,22 @@
 (def- xae-t18-builtin-leaf-p ((s str)) -> bool
   (pairp (xae-t18-leaf-test s nil)))
 
-;; Tests `val` against a nominal struct or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
+;; Tests `val` against a nominal struct, newtype, or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
 (def- xae-t18-nominal-test (nm val smap)
   (let ((st (xae-struct-lookup nm smap)))
     (if (not (null st))
       (cons 'ok (not (null (xae-pattern-payload val (car st) (fx+ (cdr st) 1) smap))))
       (let* ((low (string-downcase (str nm)))
              (dt (get smap (sym (cat "__dtype:" low)))))
-        (if (null dt)
-          'unknown
-          (cons 'ok
-            (and (xae-plain-vec-p val) (fx>= (len val) 1)
-                 (let ((tg (at val 0)))
-                   (and (numberp tg) (not (f64p tg)) (xae-fix61p tg)
-                        (fx>= tg (car dt)) (fx< tg (fx+ (car dt) (cdr dt))))))))))))
+        (cond
+          ((xae-t21a-is-newtype-p low smap) (cons 'ok (xae-t21a-type-pat-test low val smap)))
+          ((null dt) 'unknown)
+          (t
+           (cons 'ok
+             (and (xae-plain-vec-p val) (fx>= (len val) 1)
+                  (let ((tg (at val 0)))
+                    (and (numberp tg) (not (f64p tg)) (xae-fix61p tg)
+                         (fx>= tg (car dt)) (fx< tg (fx+ (car dt) (cdr dt)))))))))))))
 
 ;; Tests every field of a parsed record type against map value `val` using strict T18 field tests.
 (def- xae-t18-rectype-fields-test (fields val smap tpset (present-cnt i64))
@@ -347,6 +349,7 @@
             (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty))))
            ((xae-t18-builtin-leaf-p low) t)
            ((or (not (null (xae-struct-lookup ty smap)))
+                (xae-t21a-is-newtype-p low smap)
                 (not (null (get smap (sym (cat "__dtype:" low))))))
             t)
            (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
@@ -354,6 +357,7 @@
        (xae-t18-chk-compound-ty ty raw-ty
          (lambda (hs)
            (or (not (null (xae-struct-lookup (sym hs) smap)))
+               (xae-t21a-is-newtype-p hs smap)
                (not (null (get smap (sym (cat "__dtype:" hs)))))))
          (lambda (x) (xae-t12-refine-p x smap tpset))
          (lambda (sub) (xae-t18-rt-type-valid-p sub smap tpset))))
@@ -378,6 +382,7 @@
            ((or (not (null (get tbl (cat "s:" low))))
                 (not (null (get tbl (cat "d:" low))))
                 (not (null (xae-struct-lookup ty smap)))
+                (xae-t21a-is-newtype-p low smap)
                 (not (null (get smap (sym (cat "__dtype:" low))))))
             t)
            (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
@@ -387,6 +392,7 @@
            (or (not (null (get tbl (cat "s:" hs))))
                (not (null (get tbl (cat "d:" hs))))
                (not (null (xae-struct-lookup (sym hs) smap)))
+               (xae-t21a-is-newtype-p hs smap)
                (not (null (get smap (sym (cat "__dtype:" hs)))))))
          (lambda (x) (and (fx> (len smap) 0) (xae-t12-refine-p x smap fntps)))
          (lambda (subt) (xae-t18-smv-type-valid-p subt tbl fntps))))

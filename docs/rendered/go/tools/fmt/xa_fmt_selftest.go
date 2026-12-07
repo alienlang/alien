@@ -2881,6 +2881,7 @@ func xafRunSelfTest() any {
 		xafRunWaveT18SelfTests(),
 		xafRunWaveT18bSelfTests(),
 		xafRunWaveT21SelfTests(),
+		xafRunWaveT21aSelfTests(),
 	)
 	if alTruthy(ok) {
 		print("[PASS] alien-fmt self-test: 302/302 cases passed")

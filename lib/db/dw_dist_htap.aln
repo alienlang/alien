@@ -1,0 +1,413 @@
+;;; lib/db/dw_dist_htap.aln -- Opt-in Multi-Shard Zero-ETL HTAP Collector on AlienDW DwDeltaTable
+;;; 100% pure (--caps none --strict-types -O2). Strictly opt-in (never imported by core/lite modules).
+;;; Aggregates ordered OLTP commit batches from S independent shards into ONE unified live
+;;; dw.htap_delta/DwDeltaTable (via db.dw_htap_delta) with:
+;;;   - Per-shard monotonic vector watermark (shard_id -> last_lsn) rejecting stale/duplicate batches
+;;;   - Out-of-order inter-shard arrival with strict per-shard causal ordering
+;;;   - Disjoint shard PK range ownership validation (fail-closed on cross-shard PK violations)
+;;;   - Upsert, delete, and delete+reinsert PK suppression with zero ghost rows or double-counting
+;;;   - Explicit and automatic compaction plus end-to-end union-rebuild analytical parity verification
+
+(module db.dw_dist_htap
+  (export
+    ShardRange make-shardrange shardrange-p
+    shardrange-shard-id shardrange-pk-min shardrange-pk-max
+    DistHtapCollector make-disthtapcollector disthtapcollector-p
+    disthtapcollector-ranges disthtapcollector-shard-snaps
+    disthtapcollector-watermarks disthtapcollector-global-seq
+    disthtapcollector-session
+    dist-htap-uniform-ranges
+    dist-htap-open-opts
+    dist-htap-open
+    dist-htap-apply-shard-batch
+    dist-htap-compact
+    dist-htap-watermark
+    dist-htap-watermarks
+    dist-htap-shard-count
+    dist-htap-shard-snap
+    dist-htap-total-rows
+    dist-htap-stripe-count
+    dist-htap-delta-table
+    dist-htap-session
+    dist-htap-query-snapshot
+    dist-htap-query-aql
+    dist-htap-query-plan
+    dist-htap-query-exact
+    dist-htap-rebuild-union
+    dist-htap-verify-parity)
+
+  (import result :as r)
+  (import db.types :as dt)
+  (import db.store :as st)
+  (import db.dw_htap_delta :as hd)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.plan :as p)
+  (import dw.aql :as da)
+  (import dw.htap_delta :as dd)
+
+  ;; Inclusive primary-key range [pk-min, pk-max] owned exclusively by one OLTP shard.
+  (struct ShardRange
+    (shard-id i64)
+    (pk-min i64)
+    (pk-max i64))
+
+  ;; Multi-shard Zero-ETL HTAP collector feeding S OLTP shards into one unified DwDeltaTable session.
+  (struct DistHtapCollector
+    (ranges (map i64 ShardRange))
+    (shard-snaps (map i64 st/DbSnap))
+    (watermarks (map i64 i64))
+    (global-seq i64)
+    (session hd/HtapDeltaSession))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Shard Range Construction & Ownership Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build num-shards contiguous disjoint ShardRanges of width stride starting at pk-min.
+  (def- uniform-ranges-loop ((i i64) (n i64) (pk-min i64) (stride i64) (acc (list ShardRange)))
+      -> (list ShardRange)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((lo (fx+ pk-min (fx* i stride)))
+             (hi (fx- (fx+ lo stride) 1)))
+        (uniform-ranges-loop (fx+ i 1) n pk-min stride (cons (make-shardrange i lo hi) acc)))))
+
+  ;; Create num-shards uniform contiguous ShardRanges [pk-min + i*stride, pk-min + (i+1)*stride - 1].
+  (def dist-htap-uniform-ranges ((num-shards i64) (pk-min i64) (stride i64))
+      -> (r/Result (list ShardRange) s/DwErr)
+    (cond
+      ((fx<= num-shards 0)
+       (r/Err (s/DwErrInvalidArg "dw_dist_htap: num-shards must be >= 1")))
+      ((fx<= stride 0)
+       (r/Err (s/DwErrInvalidArg "dw_dist_htap: shard stride must be >= 1")))
+      (t (r/Ok (uniform-ranges-loop 0 num-shards pk-min stride nil)))))
+
+  ;; True when pk falls within the inclusive ownership range of sr.
+  (def- pk-in-range-p ((sr ShardRange) (pk i64)) -> bool
+    (and (fx>= pk (shardrange-pk-min sr))
+         (fx<= pk (shardrange-pk-max sr))))
+
+  ;; True when two inclusive ShardRanges share at least one primary key.
+  (def- ranges-overlap-p ((a ShardRange) (b ShardRange)) -> bool
+    (and (fx<= (shardrange-pk-min a) (shardrange-pk-max b))
+         (fx<= (shardrange-pk-min b) (shardrange-pk-max a))))
+
+  ;; Verify that candidate range sr does not overlap any range in prior.
+  (def- check-disjoint-against ((sr ShardRange) (prior (list ShardRange))) -> bool
+    (cond
+      ((null prior) t)
+      ((ranges-overlap-p sr (car prior)) nil)
+      (t (check-disjoint-against sr (cdr prior)))))
+
+  ;; Validate all shard ranges for uniqueness, valid bounds, and pairwise disjointness.
+  (def- validate-ranges-loop ((xs (list ShardRange)) (seen (list ShardRange))
+                              (rmap (map i64 ShardRange))) -> (r/Result (map i64 ShardRange) s/DwErr)
+    (if (null xs)
+      (r/Ok rmap)
+      (let* ((sr (car xs))
+             (sid (shardrange-shard-id sr)))
+        (cond
+          ((fx< sid 0)
+           (r/Err (s/DwErrInvalidArg "dw_dist_htap: shard-id must be >= 0")))
+          ((fx> (shardrange-pk-min sr) (shardrange-pk-max sr))
+           (r/Err (s/DwErrInvalidArg (cat "dw_dist_htap: empty PK range for shard " (str sid)))))
+          ((has rmap sid)
+           (r/Err (s/DwErrInvalidArg (cat "dw_dist_htap: duplicate shard-id " (str sid)))))
+          ((not (check-disjoint-against sr seen))
+           (r/Err (s/DwErrInvalidArg (cat "dw_dist_htap: overlapping PK range for shard " (str sid)))))
+          (t (validate-ranges-loop (cdr xs) (cons sr seen) (put rmap sid sr)))))))
+
+  ;; Verify every row in rows has its primary key inside sr and append rows into acc.
+  (def- collect-shard-rows ((sr ShardRange) (rows (list dt/DbRow)) (acc (list dt/DbRow)))
+      -> (r/Result (list dt/DbRow) s/DwErr)
+    (if (null rows)
+      (r/Ok acc)
+      (let* ((row (car rows))
+             (pk (dt/dbrow-pk row)))
+        (if (not (pk-in-range-p sr pk))
+          (r/Err (s/DwErrInvalidArg
+                   (cat "dw_dist_htap: initial row PK " (str pk)
+                        " out of range for shard " (str (shardrange-shard-id sr)))))
+          (collect-shard-rows sr (cdr rows) (cons row acc))))))
+
+  ;; Validate every shard snapshot against schema and range ownership, collecting union rows and watermarks.
+  (def- collect-all-shards ((ranges (list ShardRange)) (snaps (map i64 st/DbSnap))
+                            (schema dt/TableSchema) (tid i64)
+                            (wms (map i64 i64)) (valid-snaps (map i64 st/DbSnap))
+                            (rows-acc (list dt/DbRow)))
+      -> (r/Result (tuple (map i64 i64) (map i64 st/DbSnap) (list dt/DbRow)) s/DwErr)
+    (if (null ranges)
+      (r/Ok (vec wms valid-snaps rows-acc))
+      (let* ((sr (car ranges))
+             (sid (shardrange-shard-id sr)))
+        (if (not (has snaps sid))
+          (r/Err (s/DwErrNotFound (cat "dw_dist_htap: missing initial snapshot for shard " (str sid))))
+          (let ((snap (get snaps sid)))
+            (match (st/db-table-by-id snap tid)
+              ((r/Err e) (r/Err (s/DwErrNotFound (dt/db-err-msg e))))
+              ((r/Ok td)
+               (if (not (equal (st/tabledata-schema td) schema))
+                 (r/Err (s/DwErrSchemaMismatch
+                          (cat "dw_dist_htap: schema mismatch on shard " (str sid))))
+                 (let ((lsn (st/dbsnap-lsn snap)))
+                   (if (not (dt/db-u60-valid-p lsn))
+                     (r/Err (s/DwErrInvalidArg
+                              (cat "dw_dist_htap: invalid initial LSN on shard " (str sid))))
+                     (match (collect-shard-rows sr (st/db-snap-all-rows snap tid) rows-acc)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok rows2)
+                        (collect-all-shards (cdr ranges) snaps schema tid
+                                            (put wms sid lsn)
+                                            (put valid-snaps sid snap)
+                                            rows2)))))))))))))
+
+  ;; Copy a list of DbRows into a preallocated affine vector for O(N) bulk loading.
+  (def- rows-list->vec-loop ((xs (list dt/DbRow)) (i i64) (out (!vec dt/DbRow))) -> (vec dt/DbRow)
+    (if (null xs)
+      out
+      (rows-list->vec-loop (cdr xs) (fx+ i 1) (put out i (car xs)))))
+
+  ;; Build a unified DbSnap containing schema and all rows from rows-list.
+  (def- build-unified-snap ((schema dt/TableSchema) (rows-list (list dt/DbRow)))
+      -> (r/Result st/DbSnap s/DwErr)
+    (match (st/db-create-table (st/db-empty-snap "dist-htap-00001!") schema)
+      ((r/Err e) (r/Err (s/DwErrInvalidArg (dt/db-err-msg e))))
+      ((r/Ok empty-snap)
+       (if (null rows-list)
+         (r/Ok empty-snap)
+         (let* ((n (len rows-list))
+                (v (rows-list->vec-loop rows-list 0 (vec-make n (car rows-list)))))
+           (match (st/db-snap-bulk-put-rows empty-snap (dt/tableschema-id schema) v)
+             ((r/Err e) (r/Err (s/DwErrInvalidArg (dt/db-err-msg e))))
+             ((r/Ok snap) (r/Ok snap))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Collector Open & Accessors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Open a multi-shard DistHtapCollector over S shard snapshots with configurable DwStrDict encoding.
+  (def dist-htap-open-opts ((ranges (list ShardRange)) (shard-snaps (map i64 st/DbSnap))
+                            (schema dt/TableSchema) (compact-thresh i64) (use-str-dict bool))
+      -> (r/Result DistHtapCollector s/DwErr)
+    (if (null ranges)
+      (r/Err (s/DwErrInvalidArg "dw_dist_htap: at least one shard range is required"))
+      (match (validate-ranges-loop ranges nil (map))
+        ((r/Err e) (r/Err e))
+        ((r/Ok rmap)
+         (let ((tid (dt/tableschema-id schema)))
+           (match (collect-all-shards ranges shard-snaps schema tid (map) (map) nil)
+             ((r/Err e) (r/Err e))
+             ((r/Ok info)
+              (let ((wms (at info 0))
+                    (vsnaps (at info 1))
+                    (all-rows (at info 2)))
+                (match (build-unified-snap schema all-rows)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok unified)
+                   (match (hd/htap-delta-open-opts unified schema compact-thresh use-str-dict)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok sess)
+                      (r/Ok (make-disthtapcollector rmap vsnaps wms 0 sess))))))))))))))
+
+  ;; Open a multi-shard DistHtapCollector with DwStrDict enabled by default.
+  (def dist-htap-open ((ranges (list ShardRange)) (shard-snaps (map i64 st/DbSnap))
+                       (schema dt/TableSchema) (compact-thresh i64))
+      -> (r/Result DistHtapCollector s/DwErr)
+    (dist-htap-open-opts ranges shard-snaps schema compact-thresh t))
+
+  ;; Return the last committed LSN watermark for shard-id, failing closed on unknown shard-id.
+  (def dist-htap-watermark ((col DistHtapCollector) (shard-id i64)) -> (r/Result i64 s/DwErr)
+    (let ((wms (disthtapcollector-watermarks col)))
+      (if (has wms shard-id)
+        (r/Ok (get wms shard-id))
+        (r/Err (s/DwErrNotFound (cat "dw_dist_htap: unknown shard-id " (str shard-id)))))))
+
+  ;; Return the full per-shard monotonic vector watermark map (shard_id -> last_lsn).
+  (def dist-htap-watermarks ((col DistHtapCollector)) -> (map i64 i64)
+    (disthtapcollector-watermarks col))
+
+  ;; Return the number of shards registered in the collector.
+  (def dist-htap-shard-count ((col DistHtapCollector)) -> i64
+    (len (map-keys (disthtapcollector-ranges col))))
+
+  ;; Return the latest committed OLTP DbSnap for shard-id.
+  (def dist-htap-shard-snap ((col DistHtapCollector) (shard-id i64)) -> (r/Result st/DbSnap s/DwErr)
+    (let ((snaps (disthtapcollector-shard-snaps col)))
+      (if (has snaps shard-id)
+        (r/Ok (get snaps shard-id))
+        (r/Err (s/DwErrNotFound (cat "dw_dist_htap: unknown shard-id " (str shard-id)))))))
+
+  ;; Return the total live row count across all shards in the unified DwDeltaTable.
+  (def dist-htap-total-rows ((col DistHtapCollector)) -> i64
+    (hd/htap-delta-total-rows (disthtapcollector-session col)))
+
+  ;; Return the number of uncompacted delta stripes in the unified DwDeltaTable.
+  (def dist-htap-stripe-count ((col DistHtapCollector)) -> i64
+    (hd/htap-delta-stripe-count (disthtapcollector-session col)))
+
+  ;; Return the underlying unified dw.htap_delta/DwDeltaTable.
+  (def dist-htap-delta-table ((col DistHtapCollector)) -> dd/DwDeltaTable
+    (hd/htap-delta-table (disthtapcollector-session col)))
+
+  ;; Return the underlying unified db.dw_htap_delta/HtapDeltaSession.
+  (def dist-htap-session ((col DistHtapCollector)) -> hd/HtapDeltaSession
+    (disthtapcollector-session col))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Per-Shard CDC Batch Application (Out-of-Order Inter-Shard, Strict Per-Shard LSN)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate every TxnOp against watched table tid and shard ownership range sr before mutating state.
+  (def- validate-shard-ops ((tid i64) (sr ShardRange) (ops (list st/TxnOp))) -> (r/Result bool s/DwErr)
+    (if (null ops)
+      (r/Ok t)
+      (match (car ops)
+        ((st/TxnPut t0 pk row)
+         (cond
+           ((not (fx= t0 tid))
+            (r/Err (s/DwErrInvalidArg "dw_dist_htap: TxnPut targets unexpected table id")))
+           ((not (fx= pk (dt/dbrow-pk row)))
+            (r/Err (s/DwErrInvalidArg "dw_dist_htap: TxnPut key does not match row PK")))
+           ((not (pk-in-range-p sr pk))
+            (r/Err (s/DwErrInvalidArg
+                     (cat "dw_dist_htap: TxnPut PK " (str pk)
+                          " violates ownership of shard " (str (shardrange-shard-id sr))))))
+           (t (validate-shard-ops tid sr (cdr ops)))))
+        ((st/TxnDel t0 pk)
+         (cond
+           ((not (fx= t0 tid))
+            (r/Err (s/DwErrInvalidArg "dw_dist_htap: TxnDel targets unexpected table id")))
+           ((not (pk-in-range-p sr pk))
+            (r/Err (s/DwErrInvalidArg
+                     (cat "dw_dist_htap: TxnDel PK " (str pk)
+                          " violates ownership of shard " (str (shardrange-shard-id sr))))))
+           (t (validate-shard-ops tid sr (cdr ops)))))
+        ((st/TxnSchemaReg _)
+         (r/Err (s/DwErrUnsupported "dw_dist_htap: DDL not supported on live multi-shard collector"))))))
+
+  ;; Apply validated TxnOps to one shard's DbSnap.
+  (def- apply-ops-to-shard-snap ((snap st/DbSnap) (ops (list st/TxnOp))) -> (r/Result st/DbSnap s/DwErr)
+    (if (null ops)
+      (r/Ok snap)
+      (match (car ops)
+        ((st/TxnPut t0 _ row)
+         (match (st/db-snap-put snap t0 row)
+           ((r/Err e) (r/Err (s/DwErrInvalidArg (dt/db-err-msg e))))
+           ((r/Ok s2) (apply-ops-to-shard-snap s2 (cdr ops)))))
+        ((st/TxnDel t0 pk)
+         (match (st/db-snap-del snap t0 pk)
+           ((r/Err e) (r/Err (s/DwErrInvalidArg (dt/db-err-msg e))))
+           ((r/Ok s2) (apply-ops-to-shard-snap s2 (cdr ops)))))
+        ((st/TxnSchemaReg _)
+         (r/Err (s/DwErrUnsupported "dw_dist_htap: DDL not supported"))))))
+
+  ;; Ingest one shard's committed batch at shard-lsn into the unified DwDeltaTable.
+  ;; Rejects unknown shards, stale/duplicate per-shard LSNs, and cross-shard PK violations fail-closed.
+  (def dist-htap-apply-shard-batch ((col DistHtapCollector) (shard-id i64) (shard-lsn i64)
+                                    (ops (list st/TxnOp))) -> (r/Result DistHtapCollector s/DwErr)
+    (let ((ranges (disthtapcollector-ranges col))
+          (wms (disthtapcollector-watermarks col))
+          (snaps (disthtapcollector-shard-snaps col))
+          (sess (disthtapcollector-session col)))
+      (cond
+        ((not (has ranges shard-id))
+         (r/Err (s/DwErrNotFound (cat "dw_dist_htap: unknown shard-id " (str shard-id)))))
+        ((not (dt/db-u60-valid-p shard-lsn))
+         (r/Err (s/DwErrInvalidArg "dw_dist_htap: invalid u60 shard-lsn")))
+        ((fx<= shard-lsn (get wms shard-id))
+         (r/Err (s/DwErrInvalidArg
+                  (cat "dw_dist_htap: stale or duplicate LSN " (str shard-lsn)
+                       " <= " (str (get wms shard-id)) " on shard " (str shard-id)))))
+        (t
+         (let ((sr (get ranges shard-id))
+               (tid (hd/htapdeltasession-table-id sess)))
+           (match (validate-shard-ops tid sr ops)
+             ((r/Err e) (r/Err e))
+             ((r/Ok _)
+              (let ((old-snap (get snaps shard-id)))
+                (match (apply-ops-to-shard-snap old-snap ops)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok s2)
+                   (let ((next-shard-snap (st/make-dbsnap (st/dbsnap-db-uuid s2)
+                                                          (fx+ (st/dbsnap-tx-id old-snap) 1)
+                                                          shard-lsn
+                                                          (st/dbsnap-tables s2)
+                                                          (st/dbsnap-name-to-id s2)))
+                         (next-seq (fx+ (disthtapcollector-global-seq col) 1)))
+                     (match (hd/htap-delta-apply-batch sess next-seq next-seq ops)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok next-sess)
+                        (r/Ok (make-disthtapcollector ranges
+                                                      (put snaps shard-id next-shard-snap)
+                                                      (put wms shard-id shard-lsn)
+                                                      next-seq
+                                                      next-sess)))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Compaction, Live Analytical Queries & Union-Rebuild Parity Verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compact all pending delta stripes in the unified DwDeltaTable while preserving shard watermarks.
+  (def dist-htap-compact ((col DistHtapCollector)) -> DistHtapCollector
+    (make-disthtapcollector (disthtapcollector-ranges col)
+                            (disthtapcollector-shard-snaps col)
+                            (disthtapcollector-watermarks col)
+                            (disthtapcollector-global-seq col)
+                            (hd/htap-delta-compact (disthtapcollector-session col))))
+
+  ;; Expose an O(1) immutable DwTable snapshot of the unified multi-shard DwDeltaTable.
+  (def dist-htap-query-snapshot ((col DistHtapCollector)) -> c/DwTable
+    (hd/htap-delta-query-snapshot (disthtapcollector-session col)))
+
+  ;; Execute an AlienDW AQL query string on the live unified multi-shard DwDeltaTable snapshot.
+  (def dist-htap-query-aql ((col DistHtapCollector) (aql-query str)) -> (r/Result da/DwAqlResult s/DwErr)
+    (hd/htap-delta-query-aql (disthtapcollector-session col) aql-query))
+
+  ;; Execute a typed AlienDW DwPlan on the live unified multi-shard DwDeltaTable snapshot.
+  (def dist-htap-query-plan ((col DistHtapCollector) (plan p/DwPlan))
+      -> (r/Result (list (pvec s/DwVal)) s/DwErr)
+    (hd/htap-delta-query-plan (disthtapcollector-session col) plan))
+
+  ;; Execute canonical row-order reference evaluation on the live unified multi-shard snapshot.
+  (def dist-htap-query-exact ((col DistHtapCollector) (aql-query str)) -> (r/Result da/DwAqlResult s/DwErr)
+    (hd/htap-delta-query-exact (disthtapcollector-session col) aql-query))
+
+  ;; Collect all rows across shard IDs [sids] into one flat list for full union rebuild.
+  (def- gather-union-rows ((sids (list i64)) (snaps (map i64 st/DbSnap)) (tid i64)
+                           (acc (list dt/DbRow))) -> (list dt/DbRow)
+    (if (null sids)
+      acc
+      (let ((rows (st/db-snap-all-rows (get snaps (car sids)) tid)))
+        (gather-union-rows (cdr sids) snaps tid (append rows acc)))))
+
+  ;; Rebuild a complete DwTable from scratch over the union of all shard snapshots for parity verification.
+  (def dist-htap-rebuild-union ((col DistHtapCollector)) -> (r/Result c/DwTable s/DwErr)
+    (let* ((sess (disthtapcollector-session col))
+           (schema (hd/htapdeltasession-source-schema sess))
+           (tid (hd/htapdeltasession-table-id sess))
+           (use-dict (hd/htapdeltasession-str-dict sess))
+           (snaps (disthtapcollector-shard-snaps col))
+           (all-rows (gather-union-rows (map-keys snaps) snaps tid nil)))
+      (match (build-unified-snap schema all-rows)
+        ((r/Err e) (r/Err e))
+        ((r/Ok unified) (hd/htap-delta-rebuild-baseline unified schema use-dict)))))
+
+  ;; Verify exact live analytical parity of aql-query against a full multi-shard snapshot union rebuild.
+  (def dist-htap-verify-parity ((col DistHtapCollector) (aql-query str)) -> (r/Result bool s/DwErr)
+    (match (dist-htap-query-aql col aql-query)
+      ((r/Err e) (r/Err e))
+      ((r/Ok live-res)
+       (match (dist-htap-rebuild-union col)
+         ((r/Err e) (r/Err e))
+         ((r/Ok rebuilt)
+          (let* ((tabs (put (map) (s/dwschema-name (c/dwtable-schema rebuilt)) rebuilt)))
+            (match (da/dw-aql-query (s/dw-default-config) tabs aql-query)
+              ((r/Err e) (r/Err e))
+              ((r/Ok ref-res)
+               (cond
+                 ((not (fx= (dist-htap-total-rows col) (c/dwtable-total-rows rebuilt)))
+                  (r/Err (s/DwErrCdcGap "dw_dist_htap: live row count diverged from shard union rebuild")))
+                 ((not (equal (da/dwaqlresult-rows live-res) (da/dwaqlresult-rows ref-res)))
+                  (r/Err (s/DwErrCdcGap "dw_dist_htap: live AQL result diverged from shard union rebuild")))
+                 (t (r/Ok t))))))))))))

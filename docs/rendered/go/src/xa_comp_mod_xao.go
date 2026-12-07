@@ -2570,7 +2570,7 @@ func xaXaoT21DefsLinksTypes(defs any, links any, acc any) any {
 	}
 }
 
-// Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+// Extracts the type-position worklist of one XIF1 metadata record `m` (a `__xa_newtype_meta` contributes its base type) for Pillar C validation and `t21` marker checks.
 func xaXaoT21MetaTypes(m any) any {
 	mh := stringDowncase(alStr(alHead(m)))
 	ml := xaListLen(m)
@@ -2628,6 +2628,12 @@ func xaXaoT21MetaTypes(m any) any {
 			func() any { if (ml >= 6) { return nth(5, m) }; return nil }(),
 			nil,
 		)
+	} else if alEqual(mh, "__xa_newtype_meta") {
+		if (ml >= 5) {
+			return []any{nth(4, m)}
+		} else {
+			return nil
+		}
 	} else {
 		return nil
 	}
@@ -2714,10 +2720,15 @@ func xaXaoChkMetaItemP(it any, inGrp any, grpT21 any) any {
 																													return alOr(
 																														alAnd(xaTrxuMetaP(m), func() any { return xaTrxuValidMetaP(m) }),
 																														func() any {
-																															return (alEqual(mh, "__xa_xif_feat") &&
-																																(alEqual(alTail(m), []any{"t15"}) ||
-																																	alEqual(alTail(m), []any{"t18"}) ||
-																																	alEqual(alTail(m), []any{"t21"})))
+																															return alOr(
+																																alAnd(alEqual(mh, "__xa_newtype_meta"), func() any { return xaNteValidMetaP(m) }),
+																																func() any {
+																																	return (alEqual(mh, "__xa_xif_feat") &&
+																																		(alEqual(alTail(m), []any{"t15"}) ||
+																																			alEqual(alTail(m), []any{"t18"}) ||
+																																			alEqual(alTail(m), []any{"t21"})))
+																																},
+																															)
 																														},
 																													)
 																												},
@@ -2877,7 +2888,7 @@ func xaXaoUnpackExtforms(extforms any) any {
 		_ok1 := xaXaoChkExtalist(alHead(extforms))
 		rawItems := alHead(alTail(extforms))
 		_ok2 := xaXaoChkIfitems(rawItems)
-		items := xaXaoDropUnitItems(rawItems, nil)
+		items := xaNteItems(rawItems)
 		_t18 := xaTrefChkItemsT18(items, nil, nil)
 		return alCons(alHead(extforms), items)
 	} else {
@@ -3053,7 +3064,7 @@ func xaXaoOptHooksA64(localSet any, force any) any {
 // !caps: (!jit !io !try)
 func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any, xmeP any) any {
 	ifm := xaXifPickItemMetas(ifitems, nil)
-	unit := func() any { if alTruthy(xmeP) { return xaModXaoPrivmeta(forms0) }; return alCons(forms0, nil) }()
+	unit := xaNtUnit(forms0, xmeP)
 	mforms := xaExpandProgramIf(alHead(unit), ifm)
 	privmap := xaModUnitPrivmap(alHead(unit), ifm, alTail(unit))
 	_pchk := xaCheckPureSyntax(mforms)

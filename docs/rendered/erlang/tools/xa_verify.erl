@@ -45,6 +45,7 @@ xan_run_self_test() ->
     P30 = xan_st_t18a_patterns(),
     Pt18c = xan_st_t18c_borrows(),
     Pt21 = xan_st_t21_dyn_refines(),
+    Pt21a = xan_st_t21a_newtypes(),
     Ok = case al_truthy(P1) of
         true ->
             case al_truthy(P2) of
@@ -105,7 +106,11 @@ xan_run_self_test() ->
                                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                                             case al_truthy(P30) of
                                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                                    case al_truthy(Pt18c) of true -> Pt21; false -> nil end;
+                                                                                                                                                                                                                                                    case al_truthy(Pt18c) of
+                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                            case al_truthy(Pt21) of true -> Pt21a; false -> nil end;
+                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                    end;
                                                                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                                                                             end;
                                                                                                                                                                                                                                         false -> nil

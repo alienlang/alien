@@ -238,7 +238,7 @@ def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod):
 # !caps: (!jit !io !try)
 def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p, xme_p):
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    unit = (xa_mod_xao_privmeta(forms0) if al_truthy(xme_p) else cons(forms0, None))
+    unit = xa_nt_unit(forms0, xme_p)
     mforms = xa_expand_program_if(head(unit), ifm)
     privmap = xa_mod_unit_privmap(head(unit), ifm, tail(unit))
     _pchk = xa_check_pure_syntax(mforms)
@@ -1169,7 +1169,7 @@ def xa_xif_canon_vlin_rawvars(rvs, acc):
             acc
         ))
 
-# Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+# Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
 def xa_xif_canon_vlin_metas(ms, acc):
     if (pairp(ms) is None):
         return reverse(acc)
@@ -1213,7 +1213,7 @@ def xa_xif_canon_vlin_metas(ms, acc):
             nth(4, m),
             nth(5, m),
             xa_xif_canon_vlin_rawvars(nth(6, m), None)
-        ] if (al_equal(mh, "__xa_data_meta") and al_equal(ml, 7)) else m)))
+        ] if (al_equal(mh, "__xa_data_meta") and al_equal(ml, 7)) else ([nth(0, m), nth(1, m), nth(2, m), nth(3, m), xa_xif_canon_vlin_raw(nth(4, m)), nth(5, m), nth(6, m)] if (al_equal(mh, "__xa_newtype_meta") and al_equal(ml, 7)) else m))))
         return xa_xif_canon_vlin_metas(tail(ms), cons(nm, acc))
 
 # Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
@@ -1227,7 +1227,8 @@ def xa_xif_metas_need_t21_p(ms):
 
 # Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 # without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
-def xa_xif_sig_line_pair(f, stypes, isgen):
+def xa_xif_sig_line_pair(f0, stypes, isgen):
+    f = xa_nte_user_spell(f0)
     hdr = nth(1, f)
     isgenfn = pairp(hdr)
     hdn = xa_def_hdr_name(hdr)
@@ -1484,7 +1485,7 @@ def xa_xao_iface_with(forms0, extforms):
     )
     raw_items = (head(extforms) if pairp(extforms) else None)
     _ok = xa_xao_chk_ifitems(raw_items)
-    items = xa_xao_drop_unit_items(raw_items, None)
+    items = xa_nte_items(raw_items)
     _t18 = xa_tref_chk_items_t18(items, None, None)
     ifm = xa_xif_pick_item_metas(items, None)
     return xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), al_bool((ifm is None)), None)
@@ -1526,7 +1527,7 @@ def xa_xif_udefs_sig_types(defs, acc):
 # !caps: (!jit !try)
 def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
     tp0 = (xa_mod_xao_privmeta(forms0) if al_truthy(xme_p) else cons(forms0, None))
-    forms0b = head(tp0)
+    forms0b = xa_nt_desugar_forms(head(tp0))
     _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0b, None, None))
     has_mac = xa_umac_has_defmacro_p(forms0b)
     has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0b))
@@ -1550,9 +1551,9 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
     init = (xa_avl_put("__xif_partial_fields", True, None) if al_truthy(partial) else None)
     seed = xa_mac_seed_metas(xa_append_fast(ifm, pins), init, None)
     alltp = tail(xa_avl_get("__all_tparams", seed))
-    stbl = xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, alltp))
+    stbl = xa_nt_collect_all(sd, seed, alltp)
     exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None)
-    sdmetas = xa_xif_pick(exp, ["__xa_struct_meta", "__xa_data_meta"], None)
+    sdmetas = xa_xif_pick(exp, ["__xa_struct_meta", "__xa_data_meta", "__xa_newtype_meta"], None)
     mod1 = xa_scan_pre_metas(sdmetas, xa_cmod_new())
     tt = xa_cmod_typtbl(mod1)
     stypes = (None if (tt is None) else head(tail(tt)))
@@ -1611,7 +1612,13 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
             al_truthy(dynp))
         else None
     )
-    t21p = al_or(nth(2, r2), lambda: xa_xif_metas_need_t21_p(metas0))
+    t21p = al_or(
+        nth(2, r2),
+        lambda: al_or(
+            xa_xif_metas_need_t21_p(metas0),
+            lambda: xa_nte_iface_t21_p(pub_metas, [udefs, gdefs], xa_nte_meta_names(xa_append_fast(sdmetas, ifm), None))
+        )
+    )
     feat = (xa_append_fast(feat0, [[sym("__xa_xif_feat"), "t21"]]) if al_truthy(t21p) else feat0)
     metas = xa_append_fast(
         mod_metas,
@@ -1987,12 +1994,13 @@ def xa_xif_scan_unit(forms, objid, items, ifm, privmap, mod):
     )
     _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(xforms))
     alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm))
+    items_2 = xa_nte_rw_items(items, ifm)
     __th_1 = mod
     __th_2 = xa_scan_pre_metas(ifm, __th_1)
-    __th_3 = xa_xif_pre_mark_gen(items, alias_metas, __th_2)
+    __th_3 = xa_xif_pre_mark_gen(items_2, alias_metas, __th_2)
     __th_4 = xa_scan_pre_metas(xforms, __th_3)
     __th_5 = xa_scan_top_raw(xforms, __th_4)
-    __th_6 = xa_xif_apply_sigs_loop(items, alias_metas, __th_5)
+    __th_6 = xa_xif_apply_sigs_loop(items_2, alias_metas, __th_5)
     return xa_tgx_mark_mod(linked, __th_6)
 
 # Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.

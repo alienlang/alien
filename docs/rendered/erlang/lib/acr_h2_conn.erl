@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 16 structs | 26 effectful]
+% [Alien pure view (erlang) | 77 fns, 16 structs | 27 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4, srv_send_resp/5]).
 
 %% Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
 -record(h2resphpcache, {st, hdrs, hp, blk}).
@@ -33,7 +33,7 @@
 -record(readframeres, {tag, frame, err_code, err_detail, rest}).
 
 %% Commands accepted by a connection's dedicated writer actor.
-%% -type h2writercmd() :: {h2wsendraw, string()} | {h2wsendctl, string()} | {h2wopenstream, integer()} | {h2wsendreq, integer(), string(), string(), string(), string(), #{string() => string()}, string()} | {h2wsendresp, integer(), integer(), #{string() => string()}, string()} | {h2wwindowupdate, integer(), integer()} | {h2wpeersettings, integer(), integer(), integer()} | {h2wcancelstream, integer()} | {h2wcancelandreset, integer(), integer()} | {h2wresetifopen, integer(), integer()} | {h2wgoaway, integer(), integer(), string()} | {h2wgoawayandclose, integer(), integer(), string(), pid() | nil} | {h2wstop, pid() | nil}.
+%% -type h2writercmd() :: {h2wsendraw, string()} | {h2wsendctl, string()} | {h2wopenstream, integer()} | {h2wsendreq, integer(), string(), string(), string(), string(), #{string() => string()}, string()} | {h2wsendresp, integer(), integer(), #{string() => string()}, string()} | {h2wsendinfo, integer(), #{string() => string()}} | {h2wwindowupdate, integer(), integer()} | {h2wpeersettings, integer(), integer(), integer()} | {h2wcancelstream, integer()} | {h2wcancelandreset, integer(), integer()} | {h2wresetifopen, integer(), integer()} | {h2wgoaway, integer(), integer(), string()} | {h2wgoawayandclose, integer(), integer(), string(), pid() | nil} | {h2wstop, pid() | nil}.
 
 %% Synchronous completion acknowledgement from the writer actor on shutdown.
 %% -type h2writerack() :: {h2wdone, pid()} | {h2wcloseresult, pid(), boolean()}.
@@ -1192,6 +1192,47 @@ resp_hpack_encode(Hp, Rc, St, Headers) ->
                 end
             ])
     end.
+
+%% Fields of the interim RFC 8297 103 Early Hints HEADERS frame a handler requested through the reserved
+%% :early-hints key (comma-joined Link values), or nil when absent, empty, or the final status is 304, 4xx or 5xx.
+% local
+% -spec resp_early_hints_info(integer(), #{string() => string()}) -> #{string() => string()} | nil.
+resp_early_hints_info(St, Headers) ->
+    V = maps:get(":early-hints", Headers, nil),
+    case (is_list(V) andalso
+        (al_len(V) > 0) andalso
+        (St >= 200) andalso
+        (St =< 399) andalso
+        (not (St =:= 304))) of
+        true -> #{"link" => V};
+        false -> nil
+    end.
+
+%% The final response fields without the reserved :early-hints key (zero copy when it is absent).
+% local
+% -spec resp_strip_early_hints(#{string() => string()}) -> #{string() => string()}.
+resp_strip_early_hints(Headers) ->
+    case maps:is_key(":early-hints", Headers) of
+        true -> maps:remove(":early-hints", Headers);
+        false -> Headers
+    end.
+
+%% Queue a handler response on the writer: the interim 103 Early Hints HEADERS frame first when requested
+%% (no END_STREAM), then the final HEADERS and DATA.
+% !caps: !actors
+% -spec srv_send_resp(pid(), integer(), integer(), #{string() => string()}, string()) -> boolean().
+srv_send_resp(Writer, Sid, Status, Headers, Body) ->
+    begin
+        _XarT18Tmp454 = resp_early_hints_info(Status, Headers),
+        case (_XarT18Tmp454 =:= nil orelse _XarT18Tmp454 =:= false) of
+            true -> nil;
+            false ->
+                Info = _XarT18Tmp454,
+                (Writer ! {h2wsendinfo, Sid, Info})
+        end
+    end,
+    (Writer ! {h2wsendresp, Sid, Status, resp_strip_early_hints(Headers), Body}),
+    true.
 
 %% Alien semantics helpers
 

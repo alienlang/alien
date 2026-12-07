@@ -1774,6 +1774,16 @@ pub fn xan_vc_eval_app_b(hd: Val, args: Val, alen: Val, expr: Val, env: Val, st:
             (ar(xan_vc_eval_args_typed(args, pkinds, env, st, genv)))(),
             xan_vc_eval_fn_call(hd, ar, genv, exp_k, None)
         )
+    } else if ((alen == 1) &&
+        (!(xan_t21a_nom_pred_target(hd, xan_ge_smap(genv), xan_ge_dmap(genv))).is_none())) {
+        xan_t21a_eval_nom_pred(
+            xan_t21a_nom_pred_target(hd, xan_ge_smap(genv), xan_ge_dmap(genv)),
+            hd,
+            args,
+            env,
+            st,
+            genv
+        )
     } else {
         cons(
             None,

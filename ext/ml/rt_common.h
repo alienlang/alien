@@ -759,6 +759,9 @@ typedef struct {
     bool l3am_tried;
     bool q3_wide_ok;  /* this session's chunk kernels accepted RT_Q3_WIDE_SMEM of dynamic shared memory */
     int q3_wide_mode; /* Q3_MOE_WIDE of this session: 0 = auto (default), 1 = on, 2 = off */
+    /* BF16 Active-Expert MoE kernels (Q3_MOE_BF16_GATE_UP_SILU / Q3_MOE_BF16_DOWN_ACC) */
+    CUmodule q3_bf16_mod;
+    CUfunction q3_bf16_fn[2];
     /* Jagged FlashAttention-2 / HSTU state (RtJagState*, rt_cuda_jagged_attn.h) */
     void *jagged;
     void (*jagged_teardown)(void *st);
@@ -974,6 +977,9 @@ typedef struct {
     CUdeviceptr dev_ptr;
     bool is_metal;         /* host_ptr is the CPU view of a shared MTLBuffer (rt_metal_dispatch.h) */
     uint64_t metal_handle;
+    bool is_external;      /* caller-owned device/host buffer (rt_dlpack.h): never freed to pools */
+    void (*ext_free_fn)(void *);
+    void *ext_free_ctx;
     /* Non-NULL once the buffer was exported as DLPack: while its dlpack_exports count is non-zero,
      * rt_free_slot_idx detaches the buffer instead of recycling it. NULL whenever the slot is free. */
     struct RtDlPin *dl_pin;
@@ -1034,6 +1040,11 @@ typedef struct {
     uint64_t ext_handles[RT_PLAN_MMAP_EXT_INLINE];
     uint64_t non_tbe_in_mask[RT_PLAN_MMAP_MAX_IO_WORDS];
 } RtPlanMmapCache;
+
+typedef struct {
+    void (*fn)(void *);
+    void *ctx;
+} RtExtDefer;
 
 typedef struct {
     bool is_cuda;
@@ -1169,6 +1180,11 @@ typedef struct {
     size_t colred_eager_alloc;
     CUevent colred_ev;
     CUstream colred_ev_stream;
+    CUstream dlpack_saved_stream;
+    bool dlpack_stream_active;
+    RtExtDefer *ext_defers;
+    int n_ext_defers;
+    int cap_ext_defers;
     bool colred_ev_pending;
     /* CR5-W1: nonzero only while PLAN_RUN parks its pre-capture warm-up outputs in cu_pool: the
      * pool limit that admits every one of them (<= RT_MAX_POOL). Trimmed back after the run. */

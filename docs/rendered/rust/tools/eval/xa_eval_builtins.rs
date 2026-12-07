@@ -1822,7 +1822,8 @@ pub fn xae_mod_raw_struct_fields(r2: Val, tpset: Val, typmap: Val) -> Val {
         } else if (symbolp(head(f0)) &&
             pairp(tail(f0)) &&
             tail(tail(f0)).is_none() &&
-            al_truthy(&(xae_mod_field_texpr_p(head(tail(f0)), tpset, typmap)))) {
+            (al_truthy(&(xae_t21a_ntbase_p(head(tail(f0))))) ||
+                al_truthy(&(xae_mod_field_texpr_p(head(tail(f0)), tpset, typmap))))) {
             vec![f0]
         } else {
             f0
@@ -2607,11 +2608,13 @@ pub fn xae_mod_rw_type(texpr: Val, tpset: Val, env: Val) -> Val {
         None
     } else if symbolp(texpr) {
         let s = texpr.to_string();
-        if ((s.len() > 0) && (al_at(s, 0) == 33)) {
-            texpr
+        if ((s.len() > 0) && ((al_at(s, 0) == 33) || (al_at(s, 0) == 38))) {
+            xae_t21a_mod_rw_qual_sym(texpr, tpset, env)
         } else {
             xae_mod_rw_sym(texpr, tpset, true, env)
         }
+    } else if al_truthy(&(xae_t21a_ntbase_p(texpr))) {
+        vec![xae_t21a_ntbase_tag, xae_mod_rw_type(head(tail(texpr)), tpset, env)]
     } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
         texpr
     } else if al_truthy(&(xae_t18b_dyn_form_p(texpr))) {

@@ -2060,7 +2060,12 @@ export function xaBeX64NhrHardenSelftest(): unknown {
   const fnMap = xaBeX64StNhrFn("nhr_map", [xaBeX64StNhrIns(sym("call.rt"), "rt_b_map_get")]);
   const fnAr = xaBeX64StNhrFn("nhr_ar", [xaBeX64StNhrIns(sym("l.arena.enter"), null)]);
   const fnBadcall = xaBeX64StNhrFn("nhr_badcall", [xaBeX64StNhrIns(sym("call"), "nhr_eq")]);
-  const m = xaBeX64ComputeNhrFns([fnPure, fnOkcall, fnSbuf, fnEq, fnMap, fnAr, fnBadcall]);
+  const fnDot = xaBeX64StNhrFn("nhr_dot", [
+    xaBeX64StNhrIns(sym("call.rt"), "rt_b_f64_vec_dot_u"),
+    xaBeX64StNhrIns(sym("call.rt"), "rt_b_f64_vec_sum_u")
+  ]);
+  const fnAxpy = xaBeX64StNhrFn("nhr_axpy", [xaBeX64StNhrIns(sym("call.rt"), "rt_fbip_f64_vec_axpy_u")]);
+  const m = xaBeX64ComputeNhrFns([fnPure, fnOkcall, fnSbuf, fnEq, fnMap, fnAr, fnBadcall, fnDot, fnAxpy]);
   if ((al_truthy(m) &&
     m.has("nhr_pure") &&
     m.has("nhr_okcall") &&
@@ -2068,7 +2073,9 @@ export function xaBeX64NhrHardenSelftest(): unknown {
     (!m.has("nhr_eq")) &&
     (!m.has("nhr_map")) &&
     (!m.has("nhr_ar")) &&
-    (!m.has("nhr_badcall")))) {
+    (!m.has("nhr_badcall")) &&
+    m.has("nhr_dot") &&
+    (!m.has("nhr_axpy")))) {
     return true;
   } else {
     throw new Error("x64 selftest: no-heap-regs hardening regression");

@@ -2626,6 +2626,8 @@ pub fn xa_mac_seed_metas_loop(ms: Val, seed_mods: Val, stbl: Val, alltp: Val) ->
             xa_mac_seed_metas_loop(tail(ms), seed_mods, xa_mac_seed_data_meta_vis(f, seed_mods, stbl), xa_str_list_to_avl(xa_mac_meta_tparams(f), alltp))
         } else if (pairp(f) && (head(f) == sym("__xa_data_base"))) {
             xa_mac_seed_metas_loop(tail(ms), seed_mods, xa_avl_put(concat("__data_base_pin:", string_downcase(nth(1, f))), nth(2, f), stbl), alltp)
+        } else if al_truthy(&(xa_nt_meta_form_p(f))) {
+            xa_mac_seed_metas_loop(tail(ms), seed_mods, xa_avl_put(concat("__typ_decl:", nth(1, f)), vec![None, nth(2, f), nth(3, f)], stbl), xa_str_list_to_avl(xa_nt_plain_tps(nth(3, f), None), alltp))
         } else {
             xa_mac_seed_metas_loop(tail(ms), seed_mods, stbl, alltp)
         }
@@ -2635,7 +2637,7 @@ pub fn xa_mac_seed_metas_loop(ms: Val, seed_mods: Val, stbl: Val, alltp: Val) ->
 /// Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
 /// `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
 pub fn xa_mac_seed_metas(ms: Val, stbl: Val, alltp: Val) -> Val {
-    xa_mac_seed_metas_loop(ms, xa_mod_ifm_mods(ms, None), stbl, alltp)
+    xa_nt_collect_bases(ms, xa_mac_seed_metas_loop(ms, xa_mod_ifm_mods(ms, None), stbl, alltp))
 }
 
 /// Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
@@ -2656,7 +2658,7 @@ pub fn xa_expand_macros_seeded_x(forms0: Val, ifm: Val, tgen: Val, privmap: Val,
         xa_tr_needs_p(forms0).is_none() &&
         xa_tr_ifm_needs_p(ifm).is_none() &&
         tgen.is_none()) {
-        cons(forms0, None)
+        cons(xa_nt_rw_forms(forms0, xa_mac_seed_metas(ifm, None, None)), None)
     } else {
         let pre = xa_expand_seeded_pre_b(forms0, ifm, (!tgen.is_none()));
         let res0 = head(pre);
@@ -2709,8 +2711,16 @@ pub fn xa_expand_seeded_pre_b(forms0: Val, ifm: Val, force_2: Val) -> Val {
         }
     };
     let st1 = xa_mac_collect_hdrs(forms, seed, alltp);
-    let stbl = xa_trat_mac_assoc_map(pa, xa_mac_collect_bodies(forms, st1));
-    cons(xa_mac_expand_top_loop(forms, stbl, cons(1, xa_mac_used_names(forms, None)), None), pa)
+    let stbl = xa_trat_mac_assoc_map(pa, xa_nt_collect_bodies(forms, xa_nt_collect_bases(forms, st1)));
+    cons(
+        xa_mac_expand_top_loop(
+            xa_nt_rw_forms(forms, stbl),
+            stbl,
+            cons(1, xa_mac_used_names(forms, None)),
+            None
+        ),
+        pa
+    )
 }
 
 /// Reserved stdlib names: a program may define xa-std-* only when it carries the
@@ -3775,7 +3785,7 @@ pub fn xa_fe_scan_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flag
         }
     } else if (al_truthy(&(istop)) &&
         ((hn == "defstruct") || (hn == "struct") || (hn == "data") || (hn == "type"))) {
-        let _dok = xa_chk_decl_loop(xa_chk_push_list(args, None));
+        let _dok = xa_chk_decl_loop(xa_chk_push_list(xa_nt_decl_args(hn, args), None));
         let f1 = xa_fe_flag_set(flags, 4, true);
         let f2 = xa_fe_flag_set(f1, 1, (if ((f1 & 1) == 0) { xa_nvl_has_vec(args) } else { None }));
         xa_fe_scan_loop(rem, f2)

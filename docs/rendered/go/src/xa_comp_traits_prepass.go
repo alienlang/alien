@@ -687,6 +687,15 @@ func xaScanPreMetasLoop(forms any, mod any, instd any, genleft any, strictP any)
 				func() any { if alTruthy(strictP) { return (2 + (2 * nf)) }; return 0 }(),
 				strictP,
 			)
+		} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_newtype_meta"))) {
+			m2 := func() any { if (alTruthy(strictP) && (instd == nil)) { return xaScanPreStCons(" ?user_types", nth(1, f), mod) }; return mod }()
+			return xaScanPreMetasLoop(
+				alTail(forms),
+				m2,
+				instd,
+				func() any { if alTruthy(strictP) { return xaNtGenfnCount(f, mod) }; return 0 }(),
+				strictP,
+			)
 		} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_data_meta"))) {
 			m1 := xaScanPreDataMeta(f, mod)
 			m2 := func() any { if (alTruthy(strictP) && (instd == nil)) { return xaScanPreStCons(" ?user_types", nth(1, f), m1) }; return m1 }()
@@ -788,7 +797,7 @@ func xaScanPreMetas(forms any, mod00 any) any {
 	}()
 	strictP := xaCmodStrictTypesP(mod)
 	mod0 := func() any { if alTruthy(strictP) { return xaScanPreMarkGen(mod) }; return mod }()
-	return xaScanPreMetasLoop(forms, mod0, nil, 0, strictP)
+	return xaScanPreMetasLoop(forms, xaNtScanSeed(forms, mod0), nil, 0, strictP)
 }
 
 // Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
@@ -880,7 +889,8 @@ func xaScanTopRaw(forms any, mod any) any {
 					alEqual(alHead(f), alSym("__xa_type_meta")) ||
 					alEqual(alHead(f), alSym("__xa_mod_priv_meta")) ||
 					alEqual(alHead(f), alSym("__xa_std_begin")) ||
-					alEqual(alHead(f), alSym("__xa_std_end")))) {
+					alEqual(alHead(f), alSym("__xa_std_end")) ||
+					alEqual(alHead(f), alSym("__xa_newtype_meta")))) {
 				return xaScanTopRaw(rem, mod)
 			} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_data_meta"))) {
 				return xaScanTopRaw(rem, mod)
@@ -984,6 +994,7 @@ func xaScanCbRewriteTop(f any) any {
 		alEq(alHead(f), alSym("__xa_struct_meta")) ||
 		alEq(alHead(f), alSym("__xa_type_meta")) ||
 		alEq(alHead(f), alSym("__xa_data_meta")) ||
+		alEq(alHead(f), alSym("__xa_newtype_meta")) ||
 		alEq(alHead(f), alSym("__xa_mod_priv_meta")) ||
 		alEq(alHead(f), alSym("__xa_std_begin")) ||
 		alEq(alHead(f), alSym("__xa_std_end"))) {

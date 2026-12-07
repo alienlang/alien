@@ -665,140 +665,156 @@ xa_scan_pre_metas_loop(Forms, Mod, Instd, Genleft, StrictP) ->
                                 end,
                                 StrictP
                             );
-                            false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= '__xa_data_meta')) of
-                                true -> M1_2 = xa_scan_pre_data_meta(F, Mod),
-                                M2_1 = case (al_truthy(StrictP) andalso (Instd =:= nil orelse Instd =:= [])) of
-                                    true -> xa_scan_pre_st_cons(" ?user_types", al_nth(1, F), M1_2);
-                                    false -> M1_2
-                                end,
-                                Vm = case al_pairp(al_cdr(al_cdr(al_cdr(F)))) of
-                                    true -> al_nth(3, F);
-                                    false -> nil
+                            false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= '__xa_newtype_meta')) of
+                                true -> M2_1 = case (al_truthy(StrictP) andalso (Instd =:= nil orelse Instd =:= [])) of
+                                    true -> xa_scan_pre_st_cons(" ?user_types", al_nth(1, F), Mod);
+                                    false -> Mod
                                 end,
                                 xa_scan_pre_metas_loop(
                                     al_cdr(Forms),
                                     M2_1,
                                     Instd,
                                     case al_truthy(StrictP) of
-                                        true -> (1 + xa_data_genfn_count(Vm, 0));
+                                        true -> xa_nt_genfn_count(F, Mod);
                                         false -> 0
                                     end,
                                     StrictP
                                 );
-                                false -> case ((is_list(F) andalso F =/= []) andalso
-                                    ((al_car(F) =:= defun) orelse (al_car(F) =:= 'defun-local'))) of
-                                    true -> Fn0 = case al_pairp(al_cdr(F)) of
-                                        true -> xa_def_hdr_name(al_nth(1, F));
+                                false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= '__xa_data_meta')) of
+                                    true -> M1_2 = xa_scan_pre_data_meta(F, Mod),
+                                    M2_2 = case (al_truthy(StrictP) andalso (Instd =:= nil orelse Instd =:= [])) of
+                                        true -> xa_scan_pre_st_cons(" ?user_types", al_nth(1, F), M1_2);
+                                        false -> M1_2
+                                    end,
+                                    Vm = case al_pairp(al_cdr(al_cdr(al_cdr(F)))) of
+                                        true -> al_nth(3, F);
                                         false -> nil
                                     end,
-                                    Mod0a = case (al_truthy(StrictP) andalso al_truthy(Instd) andalso (not (Fn0 =:= nil orelse Fn0 =:= []))) of
-                                        true -> xa_scan_pre_st_put((" ?std_fn:" ++ al_str(Fn0)), true, Mod);
-                                        false -> case (al_truthy(StrictP) andalso
-                                            (Instd =:= nil orelse Instd =:= []) andalso
-                                            (Genleft =:= 0) andalso
-                                            (not (Fn0 =:= nil orelse Fn0 =:= []))) of
-                                            true -> xa_scan_pre_st_put((" ?std_fn:" ++ al_str(Fn0)), nil, Mod);
-                                            false -> Mod
-                                        end
-                                    end,
-                                    Mod0b = case (al_truthy(StrictP) andalso (Genleft > 0) andalso (not (Fn0 =:= nil orelse Fn0 =:= []))) of
-                                        true -> xa_scan_pre_st_put((" ?genfn:" ++ al_str(Fn0)), true, Mod0a);
-                                        false -> case (al_truthy(StrictP) andalso
-                                            (Instd =:= nil orelse Instd =:= []) andalso
-                                            (Genleft =:= 0) andalso
-                                            (not (Fn0 =:= nil orelse Fn0 =:= []))) of
-                                            true -> xa_scan_pre_st_put((" ?genfn:" ++ al_str(Fn0)), nil, Mod0a);
-                                            false -> Mod0a
-                                        end
-                                    end,
-                                    Ngl = case (Genleft > 0) of
-                                        true -> (Genleft - 1);
-                                        false -> 0
-                                    end,
-                                    Mod1 = case ((Instd =:= nil orelse Instd =:= []) andalso
-                                        (not (Fn0 =:= nil orelse Fn0 =:= [])) andalso
-                                        al_truthy(xa_pub_std_name_p(al_str(Fn0)))) of
-                                        true -> xa_scan_pre_mark_user_std(al_str(Fn0), Mod0b);
-                                        false -> Mod0b
-                                    end,
-                                    Tt = xa_cmod_typtbl(Mod1),
-                                    St = case (Tt =:= nil orelse Tt =:= []) of
-                                        true -> nil;
-                                        false -> al_car(al_cdr(Tt))
-                                    end,
-                                    Hasg = case (not (St =:= nil orelse St =:= [])) of
-                                        true ->
-                                            xa_sb_has_p(" ?has_gen", St);
-                                        false -> nil
-                                    end,
-                                    Hasla = case (not (St =:= nil orelse St =:= [])) of
-                                        true ->
-                                            xa_sb_has_p(" ?has_let_ann", St);
-                                        false -> nil
-                                    end,
-                                    case (al_truthy(Hasg) andalso al_truthy(Hasla)) of
-                                        true -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod1, Instd, Ngl, StrictP);
-                                        false -> case ((Hasg =:= nil orelse Hasg =:= []) andalso al_truthy(xa_scan_pre_defun_has_param_p(F, St))) of
-                                            true -> Mod2 = xa_scan_pre_mark_gen(Mod1),
-                                            Mod3 = case ((Instd =:= nil orelse Instd =:= []) andalso
-                                                (Hasla =:= nil orelse Hasla =:= []) andalso
-                                                (xa_scan_pre_defun_ho(F) =:= 3)) of
-                                                true -> xa_scan_pre_mark_let_ann(Mod2);
-                                                false -> Mod2
-                                            end,
-                                            xa_scan_pre_metas_loop(al_cdr(Forms), Mod3, Instd, Ngl, StrictP);
-                                            false -> case (Instd =:= nil orelse Instd =:= []) of
-                                                true -> Hk = xa_scan_pre_defun_ho(F),
-                                                case (Hk =:= 3) of
-                                                    true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_let_ann(Mod1), Instd, Ngl, StrictP);
-                                                    false -> case al_truthy(Hasg) of
-                                                        true -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod1, Instd, Ngl, StrictP);
-                                                        false -> case (Hk =:= 2) of
-                                                            true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_ho_strong(Mod1), Instd, Ngl, StrictP);
-                                                            false -> case (Hk =:= 1) of
-                                                                true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_ho(Mod1), Instd, Ngl, StrictP);
-                                                                false -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod1, Instd, Ngl, StrictP)
+                                    xa_scan_pre_metas_loop(
+                                        al_cdr(Forms),
+                                        M2_2,
+                                        Instd,
+                                        case al_truthy(StrictP) of
+                                            true -> (1 + xa_data_genfn_count(Vm, 0));
+                                            false -> 0
+                                        end,
+                                        StrictP
+                                    );
+                                    false -> case ((is_list(F) andalso F =/= []) andalso
+                                        ((al_car(F) =:= defun) orelse (al_car(F) =:= 'defun-local'))) of
+                                        true -> Fn0 = case al_pairp(al_cdr(F)) of
+                                            true -> xa_def_hdr_name(al_nth(1, F));
+                                            false -> nil
+                                        end,
+                                        Mod0a = case (al_truthy(StrictP) andalso al_truthy(Instd) andalso (not (Fn0 =:= nil orelse Fn0 =:= []))) of
+                                            true -> xa_scan_pre_st_put((" ?std_fn:" ++ al_str(Fn0)), true, Mod);
+                                            false -> case (al_truthy(StrictP) andalso
+                                                (Instd =:= nil orelse Instd =:= []) andalso
+                                                (Genleft =:= 0) andalso
+                                                (not (Fn0 =:= nil orelse Fn0 =:= []))) of
+                                                true -> xa_scan_pre_st_put((" ?std_fn:" ++ al_str(Fn0)), nil, Mod);
+                                                false -> Mod
+                                            end
+                                        end,
+                                        Mod0b = case (al_truthy(StrictP) andalso (Genleft > 0) andalso (not (Fn0 =:= nil orelse Fn0 =:= []))) of
+                                            true -> xa_scan_pre_st_put((" ?genfn:" ++ al_str(Fn0)), true, Mod0a);
+                                            false -> case (al_truthy(StrictP) andalso
+                                                (Instd =:= nil orelse Instd =:= []) andalso
+                                                (Genleft =:= 0) andalso
+                                                (not (Fn0 =:= nil orelse Fn0 =:= []))) of
+                                                true -> xa_scan_pre_st_put((" ?genfn:" ++ al_str(Fn0)), nil, Mod0a);
+                                                false -> Mod0a
+                                            end
+                                        end,
+                                        Ngl = case (Genleft > 0) of
+                                            true -> (Genleft - 1);
+                                            false -> 0
+                                        end,
+                                        Mod1 = case ((Instd =:= nil orelse Instd =:= []) andalso
+                                            (not (Fn0 =:= nil orelse Fn0 =:= [])) andalso
+                                            al_truthy(xa_pub_std_name_p(al_str(Fn0)))) of
+                                            true -> xa_scan_pre_mark_user_std(al_str(Fn0), Mod0b);
+                                            false -> Mod0b
+                                        end,
+                                        Tt = xa_cmod_typtbl(Mod1),
+                                        St = case (Tt =:= nil orelse Tt =:= []) of
+                                            true -> nil;
+                                            false -> al_car(al_cdr(Tt))
+                                        end,
+                                        Hasg = case (not (St =:= nil orelse St =:= [])) of
+                                            true ->
+                                                xa_sb_has_p(" ?has_gen", St);
+                                            false -> nil
+                                        end,
+                                        Hasla = case (not (St =:= nil orelse St =:= [])) of
+                                            true ->
+                                                xa_sb_has_p(" ?has_let_ann", St);
+                                            false -> nil
+                                        end,
+                                        case (al_truthy(Hasg) andalso al_truthy(Hasla)) of
+                                            true -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod1, Instd, Ngl, StrictP);
+                                            false -> case ((Hasg =:= nil orelse Hasg =:= []) andalso al_truthy(xa_scan_pre_defun_has_param_p(F, St))) of
+                                                true -> Mod2 = xa_scan_pre_mark_gen(Mod1),
+                                                Mod3 = case ((Instd =:= nil orelse Instd =:= []) andalso
+                                                    (Hasla =:= nil orelse Hasla =:= []) andalso
+                                                    (xa_scan_pre_defun_ho(F) =:= 3)) of
+                                                    true -> xa_scan_pre_mark_let_ann(Mod2);
+                                                    false -> Mod2
+                                                end,
+                                                xa_scan_pre_metas_loop(al_cdr(Forms), Mod3, Instd, Ngl, StrictP);
+                                                false -> case (Instd =:= nil orelse Instd =:= []) of
+                                                    true -> Hk = xa_scan_pre_defun_ho(F),
+                                                    case (Hk =:= 3) of
+                                                        true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_let_ann(Mod1), Instd, Ngl, StrictP);
+                                                        false -> case al_truthy(Hasg) of
+                                                            true -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod1, Instd, Ngl, StrictP);
+                                                            false -> case (Hk =:= 2) of
+                                                                true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_ho_strong(Mod1), Instd, Ngl, StrictP);
+                                                                false -> case (Hk =:= 1) of
+                                                                    true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_ho(Mod1), Instd, Ngl, StrictP);
+                                                                    false -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod1, Instd, Ngl, StrictP)
+                                                                end
+                                                            end
+                                                        end
+                                                    end;
+                                                    false -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod1, Instd, Ngl, StrictP)
+                                                end
+                                            end
+                                        end;
+                                        false -> Tt_1 = xa_cmod_typtbl(Mod),
+                                        St_1 = case (Tt_1 =:= nil orelse Tt_1 =:= []) of
+                                            true -> nil;
+                                            false -> al_car(al_cdr(Tt_1))
+                                        end,
+                                        Hasg_1 = case (not (St_1 =:= nil orelse St_1 =:= [])) of
+                                            true ->
+                                                xa_sb_has_p(" ?has_gen", St_1);
+                                            false -> nil
+                                        end,
+                                        Hasla_1 = case (not (St_1 =:= nil orelse St_1 =:= [])) of
+                                            true ->
+                                                xa_sb_has_p(" ?has_let_ann", St_1);
+                                            false -> nil
+                                        end,
+                                        case ((Instd =:= nil orelse Instd =:= []) andalso
+                                            ((Hasg_1 =:= nil orelse Hasg_1 =:= []) orelse (Hasla_1 =:= nil orelse Hasla_1 =:= []))) of
+                                            true ->
+                                                Hk_1 = xa_scan_pre_ho_loop([[F]], 0),
+                                                case (Hk_1 =:= 3) of
+                                                    true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_let_ann(Mod), Instd, 0, StrictP);
+                                                    false -> case al_truthy(Hasg_1) of
+                                                        true -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod, Instd, 0, StrictP);
+                                                        false -> case (Hk_1 =:= 2) of
+                                                            true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_ho_strong(Mod), Instd, 0, StrictP);
+                                                            false -> case (Hk_1 =:= 1) of
+                                                                true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_ho(Mod), Instd, 0, StrictP);
+                                                                false -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod, Instd, 0, StrictP)
                                                             end
                                                         end
                                                     end
                                                 end;
-                                                false -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod1, Instd, Ngl, StrictP)
-                                            end
+                                            false -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod, Instd, 0, StrictP)
                                         end
-                                    end;
-                                    false -> Tt_1 = xa_cmod_typtbl(Mod),
-                                    St_1 = case (Tt_1 =:= nil orelse Tt_1 =:= []) of
-                                        true -> nil;
-                                        false -> al_car(al_cdr(Tt_1))
-                                    end,
-                                    Hasg_1 = case (not (St_1 =:= nil orelse St_1 =:= [])) of
-                                        true ->
-                                            xa_sb_has_p(" ?has_gen", St_1);
-                                        false -> nil
-                                    end,
-                                    Hasla_1 = case (not (St_1 =:= nil orelse St_1 =:= [])) of
-                                        true ->
-                                            xa_sb_has_p(" ?has_let_ann", St_1);
-                                        false -> nil
-                                    end,
-                                    case ((Instd =:= nil orelse Instd =:= []) andalso
-                                        ((Hasg_1 =:= nil orelse Hasg_1 =:= []) orelse (Hasla_1 =:= nil orelse Hasla_1 =:= []))) of
-                                        true ->
-                                            Hk_1 = xa_scan_pre_ho_loop([[F]], 0),
-                                            case (Hk_1 =:= 3) of
-                                                true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_let_ann(Mod), Instd, 0, StrictP);
-                                                false -> case al_truthy(Hasg_1) of
-                                                    true -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod, Instd, 0, StrictP);
-                                                    false -> case (Hk_1 =:= 2) of
-                                                        true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_ho_strong(Mod), Instd, 0, StrictP);
-                                                        false -> case (Hk_1 =:= 1) of
-                                                            true -> xa_scan_pre_metas_loop(al_cdr(Forms), xa_scan_pre_mark_ho(Mod), Instd, 0, StrictP);
-                                                            false -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod, Instd, 0, StrictP)
-                                                        end
-                                                    end
-                                                end
-                                            end;
-                                        false -> xa_scan_pre_metas_loop(al_cdr(Forms), Mod, Instd, 0, StrictP)
                                     end
                                 end
                             end
@@ -825,7 +841,7 @@ xa_scan_pre_metas(Forms, Mod00) ->
         true -> xa_scan_pre_mark_gen(Mod);
         false -> Mod
     end,
-    xa_scan_pre_metas_loop(Forms, Mod0, nil, 0, StrictP).
+    xa_scan_pre_metas_loop(Forms, xa_nt_scan_seed(Forms, Mod0), nil, 0, StrictP).
 
 %% Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
 xa_cflags_drop_strict(Cf) ->
@@ -919,7 +935,8 @@ xa_scan_top_raw(Forms, Mod) ->
                             (al_car(F) =:= '__xa_type_meta') orelse
                             (al_car(F) =:= '__xa_mod_priv_meta') orelse
                             (al_car(F) =:= '__xa_std_begin') orelse
-                            (al_car(F) =:= '__xa_std_end'))) of
+                            (al_car(F) =:= '__xa_std_end') orelse
+                            (al_car(F) =:= '__xa_newtype_meta'))) of
                         true -> xa_scan_top_raw(Rem, Mod);
                         false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= '__xa_data_meta')) of
                             true -> xa_scan_top_raw(Rem, Mod);
@@ -1032,6 +1049,7 @@ xa_scan_cb_rewrite_top(F) ->
                 (al_car(F) =:= '__xa_struct_meta') orelse
                 (al_car(F) =:= '__xa_type_meta') orelse
                 (al_car(F) =:= '__xa_data_meta') orelse
+                (al_car(F) =:= '__xa_newtype_meta') orelse
                 (al_car(F) =:= '__xa_mod_priv_meta') orelse
                 (al_car(F) =:= '__xa_std_begin') orelse
                 (al_car(F) =:= '__xa_std_end')) of

@@ -97,7 +97,8 @@
     ((wt/RespEmpty) "")
     ((wt/RespBytes b) b)
     ((wt/RespHtml d) (html/safehtml-bytes d))
-    ((wt/RespAssetId id) id)))
+    ((wt/RespAssetId id) id)
+    ((wt/RespHeadLen _) "")))
 
 ;; Run a filesystem cleanup helper ignoring errors.
 (def- safe-unlink ((p str)) -> bool (!fs !try)

@@ -3431,6 +3431,7 @@ func xarErlRenderCollectionCall(hn string, args any, n int64, env any, stbl any,
 			"u8-vec-make",
 		),
 		"al_vec_sum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
+		(xarT21aErlCallP(hn, env, stbl))(xarT21aErlCall(hn, args, env, stbl)),
 		(xarAdtCtorHeadP(hn, env, stbl))(
 			func() any {
 				_, _, vmem, _ := xarResolveAdtVar(hn, env, stbl)

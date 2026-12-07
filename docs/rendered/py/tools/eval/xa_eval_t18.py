@@ -265,7 +265,7 @@ def xae_t18_leaf_test(s: str, val):
 def xae_t18_builtin_leaf_p(s: str) -> bool:
     return pairp(xae_t18_leaf_test(s, None))
 
-# Tests `val` against a nominal struct or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
+# Tests `val` against a nominal struct, newtype, or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
 # local
 def xae_t18_nominal_test(nm, val, smap):
     st = xae_struct_lookup(nm, smap)
@@ -277,7 +277,9 @@ def xae_t18_nominal_test(nm, val, smap):
     else:
         low = string_downcase(str(nm))
         dt = smap.get(string_to_symbol(("__dtype:" + low)))
-        if (dt is None):
+        if al_truthy(xae_t21a_is_newtype_p(low, smap)):
+            return cons(sym("ok"), xae_t21a_type_pat_test(low, val, smap))
+        elif (dt is None):
             return sym("unknown")
         else:
             return cons(
@@ -512,14 +514,19 @@ def xae_t18_rt_type_valid_p(raw_ty, smap, tpset) -> bool:
         elif al_truthy(xae_t18_builtin_leaf_p(low)):
             return True
         elif ((not (xae_struct_lookup(ty, smap) is None)) or
+            al_truthy(xae_t21a_is_newtype_p(low, smap)) or
             (not (smap.get(string_to_symbol(("__dtype:" + low))) is None))):
             return True
         else:
             return xae_raise(("Match error: type pattern cannot test " + xae_format_sexp(raw_ty)))
     elif (pairp(ty) and symbolp(head(ty)) and (not (head(ty) is None))):
         return xae_t18_chk_compound_ty(ty, raw_ty, (lambda hs: (
-            al_bool((not (xae_struct_lookup(string_to_symbol(hs), smap) is None))) or
-            al_bool((not (smap.get(string_to_symbol(("__dtype:" + hs))) is None)))
+            True
+            if (not (xae_struct_lookup(string_to_symbol(hs), smap) is None))
+            else al_or(
+                xae_t21a_is_newtype_p(hs, smap),
+                lambda: al_bool((not (smap.get(string_to_symbol(("__dtype:" + hs))) is None)))
+            )
         )), (lambda x: xae_t12_refine_p(x, smap, tpset)), (lambda sub: xae_t18_rt_type_valid_p(sub, smap, tpset)))
     else:
         return xae_raise(("Match error: type pattern cannot test " + xae_format_sexp(raw_ty)))
@@ -545,18 +552,25 @@ def xae_t18_smv_type_valid_p(raw_ty, tbl, fntps) -> bool:
         elif ((not (tbl.get(("s:" + low)) is None)) or
             (not (tbl.get(("d:" + low)) is None)) or
             (not (xae_struct_lookup(ty, smap) is None)) or
+            al_truthy(xae_t21a_is_newtype_p(low, smap)) or
             (not (smap.get(string_to_symbol(("__dtype:" + low))) is None))):
             return True
         else:
             return xae_raise(("Match error: type pattern cannot test " + xae_format_sexp(raw_ty)))
     elif (pairp(ty) and symbolp(head(ty)) and (not (head(ty) is None))):
         return xae_t18_chk_compound_ty(ty, raw_ty, (lambda hs: (
-            al_bool((not (tbl.get(("s:" + hs)) is None))) or
-            (
-                al_bool((not (tbl.get(("d:" + hs)) is None))) or
-                (
-                    al_bool((not (xae_struct_lookup(string_to_symbol(hs), smap) is None))) or
-                    al_bool((not (smap.get(string_to_symbol(("__dtype:" + hs))) is None)))
+            True
+            if (not (tbl.get(("s:" + hs)) is None))
+            else (
+                True
+                if (not (tbl.get(("d:" + hs)) is None))
+                else (
+                    True
+                    if (not (xae_struct_lookup(string_to_symbol(hs), smap) is None))
+                    else al_or(
+                        xae_t21a_is_newtype_p(hs, smap),
+                        lambda: al_bool((not (smap.get(string_to_symbol(("__dtype:" + hs))) is None)))
+                    )
                 )
             )
         )), (lambda x: (xae_t12_refine_p(x, smap, fntps) if (al_len(smap) > 0) else None)), (lambda subt: xae_t18_smv_type_valid_p(subt, tbl, fntps)))

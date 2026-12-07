@@ -31,7 +31,7 @@
     dw-fast-direct-stripes-cs
     dw-fast-f64-range-m1m-slice
     dw-fast-col-nonnull-p
-    D2Q1Plan D2Q1Acc
+    D2Q1Plan D2Q1Acc d2q1acc-cnt d2q1acc-stax
     dw-fast-plan-d2-q1
     dw-fast-d2-q1-read-cols
     dw-fast-d2-q1-slice
@@ -1370,52 +1370,70 @@
       (cons (d2q1plan-g0 pl)
             (cons (d2q1plan-g1 pl) (if (fx< (d2q1plan-fcol pl) 0) tail (cons (d2q1plan-fcol pl) tail))))))
 
-  ;; Register-resident 1-pass fused row loop for TPC-H Q1 (i32 qty + i32 filter, 0 stack spill!).
+  ;; Advance the four adjacent floating accumulators for one group in row order.
+  (defmacro d2q1-add-prices (sums sl ep dp charge disc)
+    `(let* ((base# (fxshl ,sl 2))
+            (ep# (f64+ (f64-vec-ref ,sums base#) ,ep))
+            (dp# (f64+ (f64-vec-ref ,sums (fx+ base# 1)) ,dp))
+            (chg# (f64+ (f64-vec-ref ,sums (fx+ base# 2)) ,charge))
+            (disc# (f64+ (f64-vec-ref ,sums (fx+ base# 3)) ,disc)))
+       (f64-vec-set
+         (f64-vec-set (f64-vec-set (f64-vec-set ,sums base# ep#) (fx+ base# 1) dp#) (fx+ base# 2) chg#)
+         (fx+ base# 3) disc#)))
+
+  ;; Scan the boundary chunk, updating only rows that satisfy the remaining upper bound.
   (def- d2q1-row-q1-filt ((ctx D2Q1Ctx) (g0d i32-vec) (g1d i32-vec) (fd i32-vec) (fhi i64) (sp1 i64)
                           (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
                           (i i64) (n i64)
-                          (cnt !i64-vec) (sqi !i64-vec) (sep !f64-vec) (sdp !f64-vec)
-                          (schg !f64-vec) (sdisc !f64-vec)) -> D2Q1Acc
+                          (cnt !i64-vec) (sqi !i64-vec) (prices !f64-vec)) -> D2Q1Acc
     (cond
       ((fx>= i n)
        (d2q1-q1-chunks-lp (d2q1ctx-pl ctx) (d2q1ctx-work ctx) (fx+ (d2q1ctx-lo ctx) 1) (d2q1ctx-hi ctx)
-                          cnt sqi sep sdp schg sdisc))
+                          cnt sqi prices))
       ((fx<= (i32-vec-ref fd i) fhi)
        (let* ((sl (fx+ (fx* (i32-vec-ref g0d i) sp1) (i32-vec-ref g1d i)))
               (ep (f64-vec-ref ve i)) (d (f64-vec-ref vd i)) (dp (f64* ep (f64- 1.0 d))))
          (d2q1-row-q1-filt ctx g0d g1d fd fhi sp1 vq ve vd vt (fx+ i 1) n
                            (i64-vec-set cnt sl (fx+ (i64-vec-ref cnt sl) 1))
                            (i64-vec-set sqi sl (fx+ (i64-vec-ref sqi sl) (i32-vec-ref vq i)))
-                           (f64-vec-set sep sl (f64+ (f64-vec-ref sep sl) ep))
-                           (f64-vec-set sdp sl (f64+ (f64-vec-ref sdp sl) dp))
-                           (f64-vec-set schg sl (f64+ (f64-vec-ref schg sl) (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
-                           (f64-vec-set sdisc sl (f64+ (f64-vec-ref sdisc sl) d)))))
+                           (d2q1-add-prices prices sl ep dp (f64* dp (f64+ 1.0 (f64-vec-ref vt i))) d))))
       (t
-       (d2q1-row-q1-filt ctx g0d g1d fd fhi sp1 vq ve vd vt (fx+ i 1) n cnt sqi sep sdp schg sdisc))))
+       (d2q1-row-q1-filt ctx g0d g1d fd fhi sp1 vq ve vd vt (fx+ i 1) n cnt sqi prices))))
 
+  ;; Update every row of a proven fully matching chunk with three affine accumulators.
   (def- d2q1-row-q1-all ((ctx D2Q1Ctx) (g0d i32-vec) (g1d i32-vec) (sp1 i64)
                          (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
                          (i i64) (n i64)
-                         (cnt !i64-vec) (sqi !i64-vec) (sep !f64-vec) (sdp !f64-vec)
-                         (schg !f64-vec) (sdisc !f64-vec)) -> D2Q1Acc
+                         (cnt !i64-vec) (sqi !i64-vec) (prices !f64-vec)) -> D2Q1Acc
     (if (fx>= i n)
       (d2q1-q1-chunks-lp (d2q1ctx-pl ctx) (d2q1ctx-work ctx) (fx+ (d2q1ctx-lo ctx) 1) (d2q1ctx-hi ctx)
-                         cnt sqi sep sdp schg sdisc)
+                         cnt sqi prices)
       (let* ((sl (fx+ (fx* (i32-vec-ref g0d i) sp1) (i32-vec-ref g1d i)))
              (ep (f64-vec-ref ve i)) (d (f64-vec-ref vd i)) (dp (f64* ep (f64- 1.0 d))))
         (d2q1-row-q1-all ctx g0d g1d sp1 vq ve vd vt (fx+ i 1) n
                          (i64-vec-set cnt sl (fx+ (i64-vec-ref cnt sl) 1))
                          (i64-vec-set sqi sl (fx+ (i64-vec-ref sqi sl) (i32-vec-ref vq i)))
-                         (f64-vec-set sep sl (f64+ (f64-vec-ref sep sl) ep))
-                         (f64-vec-set sdp sl (f64+ (f64-vec-ref sdp sl) dp))
-                         (f64-vec-set schg sl (f64+ (f64-vec-ref schg sl) (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
-                         (f64-vec-set sdisc sl (f64+ (f64-vec-ref sdisc sl) d))))))
+                         (d2q1-add-prices prices sl ep dp (f64* dp (f64+ 1.0 (f64-vec-ref vt i))) d)))))
 
-  (def- d2q1-q1-chunks-lp ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
-                           (cnt !i64-vec) (sqi !i64-vec) (sep !f64-vec) (sdp !f64-vec)
-                           (schg !f64-vec) (sdisc !f64-vec)) -> D2Q1Acc
-    (if (fx>= lo hi)
+  ;; Restore the common accumulator layout once per slice, without adding or reordering sums.
+  (def- d2q1-unpack-prices ((cnt i64-vec) (sqi i64-vec) (prices f64-vec) (i i64) (n i64)
+                            (sep !f64-vec) (sdp !f64-vec) (schg !f64-vec) (sdisc !f64-vec)) -> D2Q1Acc
+    (if (fx>= i n)
       (make-d2q1acc cnt sqi (f64-vec-make 0 0.0) sep sdp schg sdisc (f64-vec-make 0 0.0))
+      (let ((b (fxshl i 2)))
+        (d2q1-unpack-prices cnt sqi prices (fx+ i 1) n
+                            (f64-vec-set sep i (f64-vec-ref prices b))
+                            (f64-vec-set sdp i (f64-vec-ref prices (fx+ b 1)))
+                            (f64-vec-set schg i (f64-vec-ref prices (fx+ b 2)))
+                            (f64-vec-set sdisc i (f64-vec-ref prices (fx+ b 3)))))))
+
+  ;; Carry the packed price totals across chunks before handing them to the common merge.
+  (def- d2q1-q1-chunks-lp ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                           (cnt !i64-vec) (sqi !i64-vec) (prices !f64-vec)) -> D2Q1Acc
+    (if (fx>= lo hi)
+      (let ((n (len cnt)))
+        (d2q1-unpack-prices cnt sqi prices 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                            (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
       (let* ((it (pvec-ref work lo)) (ch (car it)) (spred (cdr it)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch))
              (ctx (make-d2q1ctx pl work lo hi nil))
              (fc (if (or (fx< (d2q1plan-fcol pl) 0) (null spred)) nil (pvec-ref cols (d2q1plan-fcol pl)))))
@@ -1432,17 +1450,17 @@
                        (match (pvec-ref cols (d2q1plan-c-tax pl))
                          ((c/ChunkF64 vt _)
                           (if (null fc)
-                            (d2q1-row-q1-all ctx g0d g1d (d2q1plan-span1 pl) vq ve vd vt 0 nr cnt sqi sep sdp schg sdisc)
+                            (d2q1-row-q1-all ctx g0d g1d (d2q1plan-span1 pl) vq ve vd vt 0 nr cnt sqi prices)
                             (match fc
                               ((c/ChunkI32 fd _)
-                               (d2q1-row-q1-filt ctx g0d g1d fd (d2q1plan-fhi pl) (d2q1plan-span1 pl) vq ve vd vt 0 nr cnt sqi sep sdp schg sdisc))
-                              (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc)))))
-                         (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
-                      (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
-                   (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
-                (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
-             (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
-          (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))))
+                               (d2q1-row-q1-filt ctx g0d g1d fd (d2q1plan-fhi pl) (d2q1plan-span1 pl) vq ve vd vt 0 nr cnt sqi prices))
+                              (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi prices)))))
+                         (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi prices))))
+                      (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi prices))))
+                   (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi prices))))
+                (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi prices))))
+             (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi prices))))
+          (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi prices))))))
 
   (def- kinds-need-tax-p ((ks i64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil)
@@ -1577,6 +1595,7 @@
              (_ (d2q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sq sep sdp schg sdisc stax))))
           (_ (d2q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sq sep sdp schg sdisc stax))))))
 
+  ;; Choose a packed accumulator only for the narrow integer and upper-bound case.
   (def dw-fast-d2-q1-slice ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)) -> D2Q1Acc
     (let* ((sp (fx* (d2q1plan-span0 pl) (d2q1plan-span1 pl)))
            (ks (d2q1plan-out-kinds pl))
@@ -1588,8 +1607,7 @@
                          (not (kinds-need-tax-p ks 0 (i64-vec-len ks))))))
       (if fast-q1
         (d2q1-q1-chunks-lp pl work lo hi
-                           (i64-vec-make sp 0) (i64-vec-make sp 0) (f64-vec-make sp 0.0)
-                           (f64-vec-make sp 0.0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0))
+                           (i64-vec-make sp 0) (i64-vec-make sp 0) (f64-vec-make (fxshl sp 2) 0.0))
         (d2q1-chunks-lp pl work lo hi
                         (i64-vec-make sp 0) (i64-vec-make sp 0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0)
                         (f64-vec-make sp 0.0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0)))))

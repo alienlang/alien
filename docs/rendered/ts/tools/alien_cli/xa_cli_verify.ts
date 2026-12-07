@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 183 fns, 0 structs | 25 effectful]
+// [Alien pure view (ts) | 184 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2715,7 +2715,7 @@ export function xacPreludeThmP(tname: string): boolean {
                                                                       ? true
                                                                       : al_or(
                                                                         xacStrStartsWithP(tname, "__xal_inv_"),
-                                                                        () => al_or(xacPreludeT18AP(tname), () => xacPreludeT18BP(tname))
+                                                                        () => al_or(xacPreludeT18AP(tname), () => al_or(xacPreludeT18BP(tname), () => xacPreludeT21cP(tname)))
                                                                       )
                                                                   )
                                                               )
@@ -2734,6 +2734,60 @@ export function xacPreludeThmP(tname: string): boolean {
             )
           )
       )
+  );
+}
+
+/**
+ * Identify the Wave-T21C Lean 4 prelude length lemmas of the vector append/push/sub/take/drop/tail builtins,
+ * emitted into every extraction and so excluded from user theorem counts.
+ */
+// local
+function xacPreludeT21cP(tname: string): boolean {
+  return (
+    al_equal(tname, "aVecAppend_vec_len") ||
+    (
+      al_equal(tname, "aVecAppend_i64_len") ||
+      (
+        al_equal(tname, "aVecAppend_i32_len") ||
+        (
+          al_equal(tname, "aVecAppend_u8_len") ||
+          (
+            al_equal(tname, "aVecPush_vec_len") ||
+            (
+              al_equal(tname, "aVecPush_i64_len") ||
+              (
+                al_equal(tname, "aVecPush_i32_len") ||
+                (
+                  al_equal(tname, "aVecPush_u8_len") ||
+                  (
+                    al_equal(tname, "aVecSub_vec_len") ||
+                    (
+                      al_equal(tname, "aVecSub_i64_len") ||
+                      (
+                        al_equal(tname, "aVecAppendChecked_length") ||
+                        (
+                          al_equal(tname, "aVecPushChecked_length") ||
+                          (
+                            al_equal(tname, "aVecPushIntChecked_length") ||
+                            (
+                              al_equal(tname, "aVecSubChecked_length") ||
+                              (
+                                al_equal(tname, "aVecTakeChecked_length") ||
+                                (al_equal(tname, "aVecDropChecked_length") || al_equal(tname, "aVecTailChecked_length"))
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
   );
 }
 

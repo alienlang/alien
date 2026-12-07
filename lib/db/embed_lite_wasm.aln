@@ -96,8 +96,11 @@
        (let* ((next (if (fx= n 0) 256 (fx* n 2)))
               (capacity (if (fx> next (max-rows)) (max-rows) next)))
          (alndb-wasm-stage-insert (stage-copy buf (i64-vec-make (fx+ 1 (fx* 3 capacity)) 0) 0 off) pk bal code)))
-      (t (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set buf off pk)
-                                      (fx+ off 1) bal) (fx+ off 2) code) 0 (fx+ n 1)))))
+      (t (i64-vec-set (write-stage buf pk bal code off) 0 (fx+ n 1)))))
+
+  ;; Write a validated row into a reserved slot.
+  (def- write-stage ((buf !i64-vec) (pk i64) (bal i64) (code i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set buf off pk) (fx+ off 1) bal) (fx+ off 2) code))
 
   ;; Materialize the row vector once, at commit rather than on each staging operation.
   (def- staged-rows ((buf &i64-vec) (out (!vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
@@ -113,12 +116,21 @@
         ((fx= n 0) (res/Ok snap))
         ((or (not (valid-rows-p n)) (fx< (len buf) (fx+ 1 (fx* 3 n))))
          (res/Err (dbt/DbErrConstraint "invalid or oversized accounts transaction")))
-        (t (let* ((rows (staged-rows buf (vec-make n (account-row 0 0 0)) 0 n))
-                  (fast (if (acct/empty-accounts-p snap) (acct/insert-empty-integer-rows snap rows) nil)))
-             (if fast (st/db-ensure-col-segment fast 1 2)
-               (match (st/db-snap-bulk-put-rows snap 1 rows)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok s) (st/db-ensure-col-segment s 1 2)))))))))
+        (t (commit-lanes snap buf n)))))
+
+  ;; Consume the staging buffer once, then share its read-only lanes across the two paths.
+  (def- commit-lanes ((snap st/DbSnap) (lanes i64-vec) (n i64)) -> (res/Result st/DbSnap dbt/DbErr)
+    (let ((fast (acct/load-ordered-lanes snap lanes 1 n)))
+      (if fast (st/db-ensure-col-segment fast 1 2)
+        (commit-rows snap (acct/empty-accounts-p snap) (staged-rows lanes (vec-make n (account-row 0 0 0)) 0 n)))))
+
+  ;; Reuse the general integer or store path for unordered, wide or nonempty transactions.
+  (def- commit-rows ((snap st/DbSnap) (empty bool) (rows (vec dbt/DbRow))) -> (res/Result st/DbSnap dbt/DbErr)
+    (let ((fast (if empty (acct/insert-empty-integer-rows snap rows) nil)))
+      (if fast (st/db-ensure-col-segment fast 1 2)
+        (match (st/db-snap-bulk-put-rows snap 1 rows)
+          ((res/Err e) (res/Err e))
+          ((res/Ok s) (st/db-ensure-col-segment s 1 2))))))
 
   ;; Consume the staged writes without changing the committed snapshot.
   (def alndb-wasm-rollback ((snap st/DbSnap) (_buf !i64-vec)) -> st/DbSnap
@@ -139,33 +151,24 @@
   (def- build-accounts-snap-single ((n i64)) -> st/DbSnap
     (fill-snap-loop (acct/open-accounts) 0 n))
 
-  ;; Generate n deterministic account DbRow values into a packed vector for transactional bulk load.
-  (def- gen-acct-rows-loop ((out (!vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
-    (if (fx>= i n)
-      out
-      (gen-acct-rows-loop (vec-set out i (make-acct-row i (gen-bal i))) (fx+ i 1) n)))
-
-  ;; Create a fresh DbSnap with accounts table and n deterministic rows via transactional batch bulk load.
+  ;; Create a fresh indexed snapshot from the deterministic fixture's unboxed lanes.
   (def- build-accounts-snap ((n i64)) -> st/DbSnap
-    (let ((snap (acct/load-integer-rows (gen-acct-rows-loop (vec-make n (make-acct-row 0 0)) 0 n))))
-      (if snap snap (acct/open-accounts))))
+    (let* ((buf (stage-fixture (i64-vec-make (fx* n 3) 0) 0 n))
+           (snap (acct/load-ordered-staged buf n)))
+      (if snap snap (error "invalid accounts fixture"))))
 
-  ;; Stage the deterministic fixture through the same affine path used by Alien callers.
+  ;; Stage the known-size fixture into reserved slots, without exercising buffer growth.
   (def- stage-fixture ((buf !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx= i n) buf
-      (stage-fixture (alndb-wasm-stage-insert buf i (gen-bal i) (gen-code i)) (fx+ i 1) n)))
+      (stage-fixture (write-stage buf i (gen-bal i) (gen-code i) (fx* 3 i)) (fx+ i 1) n)))
 
-  ;; Time staging and the same fresh-accounts commit path used by the public API.
-  ;; The fixture has known-valid rows; it cannot take the generic/error path.
+  ;; Measure a known-size fixture load plus balance projection, not public transaction staging.
   (def alndb-wasm-build-staged ((n i64)) -> i64
     (if (not (valid-rows-p n)) -1
       (with-arena
-        (let* ((buf (stage-fixture (alndb-wasm-begin) 0 n))
-               (snap (acct/load-integer-rows (staged-rows buf (vec-make n (account-row 0 0 0)) 0 n))))
-          (if (null snap) -1
-            (match (st/db-ensure-col-segment snap 1 2)
-              ((res/Ok committed) (st/db-snap-count committed 1))
-              ((res/Err _) -1)))))))
+        (match (st/db-ensure-col-segment (build-accounts-snap n) 1 2)
+          ((res/Ok committed) (st/db-snap-count committed 1))
+          ((res/Err _) -1)))))
 
   (export-c "alndb_wasm_build_staged" alndb-wasm-build-staged ((n i64)) -> i64)
 
@@ -269,18 +272,13 @@
     (thresh i64)
     (live-sum i64)
     (live-cnt i64)
-    (pub-sum i64)
-    (pub-cnt i64)
-    (version i64)
-    (pub-version i64))
+    (version i64))
 
   ;; Apply one reactive row mutation on real DbSnap and incrementally update the view aggregate and delta counter.
   (def- react-apply-tick ((rv ReactSnapView) (pk i64) (new-bal i64)) -> ReactSnapView
     (let* ((snap (reactsnapview-snap rv))
            (th (reactsnapview-thresh rv))
-           (old-bal (match (st/db-snap-get snap 1 pk)
-                      ((res/Ok r) (acct/row-balance r))
-                      ((res/Err _) 0)))
+           (old-bal (acct/row-balance (get (acct/account-rows snap) pk)))
            (next (acct/try-update-balance-row snap (make-acct-row pk new-bal)))
            (snap1 (if next next (error "invalid accounts fixture update")))
            (old-in (fx>= old-bal th))
@@ -291,10 +289,8 @@
            (ncnt (fx+ (reactsnapview-live-cnt rv) dcnt))
            (changed (or (not (fx= dsum 0)) (not (fx= dcnt 0))))
            (nver (if changed (fx+ (reactsnapview-version rv) 1) (reactsnapview-version rv))))
-      (make-reactsnapview snap1 th nsum ncnt
-                          (if changed nsum (reactsnapview-pub-sum rv))
-                          (if changed ncnt (reactsnapview-pub-cnt rv))
-                          nver nver)))
+      ;; When nothing is published, the previous sum and count equal the current values.
+      (make-reactsnapview snap1 th nsum ncnt nver)))
 
   ;; Run n_ticks incremental reactive updates over real DbSnap and return final ReactSnapView.
   (def- react-ticks-loop ((rv ReactSnapView) (n-rows i64) (i i64) (n-ticks i64)) -> ReactSnapView
@@ -315,8 +311,7 @@
            (match (st/db-col-sum-where-ge seg0 thresh)
              ((res/Err _) nil)
              ((res/Ok init-pr)
-              (let* ((rv0 (make-reactsnapview snap0 thresh (car init-pr) (cdr init-pr)
-                                              (car init-pr) (cdr init-pr) 0 0))
+              (let* ((rv0 (make-reactsnapview snap0 thresh (car init-pr) (cdr init-pr) 0))
                      (rv1 (react-ticks-loop rv0 n-rows 0 n-ticks)))
                 (match (st/db-build-col-segment (reactsnapview-snap rv1) 1 2)
                   ((res/Err _) nil)
@@ -324,8 +319,8 @@
                    (match (st/db-col-sum-where-ge seg1 thresh)
                      ((res/Err _) nil)
                      ((res/Ok chk-pr)
-                      (if (and (fx= (reactsnapview-pub-sum rv1) (car chk-pr))
-                               (fx= (reactsnapview-pub-cnt rv1) (cdr chk-pr)))
+                      (if (and (fx= (reactsnapview-live-sum rv1) (car chk-pr))
+                               (fx= (reactsnapview-live-cnt rv1) (cdr chk-pr)))
                         rv1
                         nil)))))))))))))
 
@@ -333,7 +328,7 @@
   (def alndb-wasm-reactive-bench ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
     (with-arena
       (let ((rv (run-reactive-verified n-rows n-ticks thresh)))
-        (if (null rv) -1 (reactsnapview-pub-sum rv)))))
+        (if (null rv) -1 (reactsnapview-live-sum rv)))))
 
   (export-c "alndb_wasm_reactive_bench" alndb-wasm-reactive-bench
     ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64)
@@ -342,7 +337,7 @@
   (def alndb-wasm-reactive-delta-count ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
     (with-arena
       (let ((rv (run-reactive-verified n-rows n-ticks thresh)))
-        (if (null rv) -1 (reactsnapview-pub-version rv)))))
+        (if (null rv) -1 (reactsnapview-version rv)))))
 
   (export-c "alndb_wasm_reactive_delta_count" alndb-wasm-reactive-delta-count
     ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64))

@@ -3086,7 +3086,11 @@ func xalEmitStruct(srec any, smap any, dmap any) any {
 	}()
 	gpred := xalStructGuardPred(sn, srec)
 	fdefs := xalStructAccFns(sn, gpred, fields, ftypes, allowBig, tenvS, 1, nil)
-	return alCat(sdef, mkDef, pDef, fdefs, "\n")
+	if alTruthy(xalT21aNtSrecP(srec)) {
+		return alCat(sdef, xalT21aEmitNtAval(srec, smap, dmap))
+	} else {
+		return alCat(sdef, mkDef, pDef, fdefs, "\n")
+	}
 }
 
 // Formats an ADT variant's fields as Lean `(field : Type)` ctor params, renaming a binder that spells a type

@@ -1103,7 +1103,7 @@
 (def xae-mod-type-expr-p (expr typs aliases modmap tpset)
   (cond
     ((symbolp expr)
-     (let ((ls (xae-unbang-type-str expr)))
+     (let ((ls (if (xae-t21a-sym-amp-p expr) (sub (string-downcase (str expr)) 1 (len (str expr))) (xae-unbang-type-str expr))))
        (or (xae-atomic-type-sym-p expr)
            (and (xae-sym-bang-p expr) (xae-type-fbip-base-p ls))
            (has tpset (string-downcase (str expr)))
@@ -1130,6 +1130,10 @@
           (and (fx= n 2) (xae-mod-type-expr-list-p args typs aliases modmap tpset)))
          ((and is-bang (xae-typed-vec-head-p s))
           (and (fx= n 1) (xae-vec-len-ok-p (car args))))
+         ((and (or is-bang (xae-t21a-sym-amp-p hd))
+               (let ((ar (xae-mod-lookup-type-arity (sub raw-s 1 (len raw-s)) typs aliases modmap)))
+                 (and (not (null ar)) (fx> ar 0) (fx= n ar))))
+          (xae-mod-type-expr-list-p args typs aliases modmap tpset))
          (is-bang nil)
          ((equal s "vec")
           (and (or (fx= n 1) (and (fx= n 2) (xae-vec-len-ok-p (cadr args))))
@@ -1976,6 +1980,7 @@
 ;; (xa-mod-gen-sure-type-p).
 (def xae-mod-gen-sure-type-p (x hdr decls) -> bool
   (cond
+    ((xae-t21a-ntbase-p x) t)
     ((pairp x) (and (symbolp (car x)) (not (null (car x))) (xae-proper-list-p x)))
     ((and (symbolp x) (not (null x)))
      (let ((s (string-downcase (str x))))
@@ -2743,7 +2748,7 @@
                     (if (has al-seen nm)
                       (xae-raise (cat "Type error: duplicate type definition " nm))
                       (xae-prescan-collect-loop (cdr forms)
-                        (put smap (sym (cat "__typ_decl:" nm)) 0)
+                        (xae-t21a-prescan-carrier f nm nil (put smap (sym (cat "__typ_decl:" nm)) 0))
                         (put sd-seen nm t) al-seen al-names))))
                  ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))
                        (fx> (xae-proper-list-len-loop (cdr hdr) 0) 0))
@@ -2753,10 +2758,11 @@
                     (if (has al-seen nm)
                       (xae-raise (cat "Type error: duplicate type definition " nm))
                       (xae-prescan-collect-loop (cdr forms)
-                        (xae-smap-add-all-tparams
-                          (put (put smap (sym (cat "__typ_decl:" nm)) ar)
-                               (sym (cat "__typ_params:" nm)) (reverse tps))
-                          tps)
+                        (xae-t21a-prescan-carrier f nm (reverse tps)
+                          (xae-smap-add-all-tparams
+                            (put (put smap (sym (cat "__typ_decl:" nm)) ar)
+                                 (sym (cat "__typ_params:" nm)) (reverse tps))
+                            tps))
                         (put sd-seen nm t) al-seen al-names))))
                  (t (xae-prescan-collect-loop (cdr forms) smap sd-seen al-seen al-names)))))
             ((equal hn "type")
@@ -2810,4 +2816,4 @@
         (xae-alias-check-all al-names (map) sm1)
         (xae-prescan-validate-aliases al-names sm1))
       t)
-    sm1))
+    (xae-t21a-finalize-prescan (reverse (get-or sm1 '__nt_names nil)) sm1)))

@@ -1,13 +1,40 @@
 {
   "schema_version": 1,
   "meta": {
-    "source": "bench/dw/ (commit b7e096207)",
+    "source": "bench/dw/ (commit 7603543f3)",
     "platform": "Linux x86-64 (AMD EPYC Genoa, cores 0-7)",
     "rows": 1000000,
     "metric": "p50_ms",
     "checksum_parity_verified": true,
     "lean4_optimizer_proofs": 132,
     "lean4_proofs_commit": "b7e096207"
+  },
+  "parquet_lake": {
+    "source": "bench/dw/bench_w8b_parquet_lake.aln",
+    "platform": "Linux x86-64 (AMD EPYC Genoa)",
+    "affinity": "taskset -c 0-7",
+    "build": "stock -O2",
+    "rows": 6000000,
+    "row_groups": 60,
+    "threads": 8,
+    "process_runs_per_build": 20,
+    "timed_queries_per_process": 3,
+    "metric": "median of per-process p50_ms",
+    "all_result_bits_and_scan_stats_match": true,
+    "before_ms": {
+      "PQ1_FOOTER_META": 0.3746165,
+      "PQ2_PRUNED_5PCT": 2.9359405,
+      "PQ3_TPCH_Q6_DISK": 7.5729735,
+      "PQ4_TPCH_Q1_DISK": 37.846869,
+      "PQ5_ZSTD_PRUNED": 1.143249
+    },
+    "after_ms": {
+      "PQ1_FOOTER_META": 0.382654,
+      "PQ2_PRUNED_5PCT": 2.6517345,
+      "PQ3_TPCH_Q6_DISK": 7.61374,
+      "PQ4_TPCH_Q1_DISK": 33.5143565,
+      "PQ5_ZSTD_PRUNED": 1.1934495
+    }
   },
   "workloads": {
     "q1_scan_agg_t1": {
@@ -38,7 +65,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 2.08,
+        "aliendw": 1.98,
         "datafusion": 4.86,
         "duckdb": 5.32,
         "polars": 6.67
@@ -60,7 +87,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 2.35,
+        "aliendw": 2.05,
         "datafusion": 10.33,
         "duckdb": 10.76,
         "polars": 23.09
@@ -82,7 +109,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 1.76,
+        "aliendw": 1.68,
         "duckdb": 4.56,
         "datafusion": 4.82,
         "polars": 10.9
@@ -149,7 +176,7 @@
       "threads": 1,
       "unit": "ms",
       "results": {
-        "aliendw": 2.21,
+        "aliendw": 1.98,
         "datafusion": 2.48,
         "polars": 6.14,
         "duckdb": 9.97,

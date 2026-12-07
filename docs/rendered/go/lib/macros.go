@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 24 fns, 0 structs | 0 effectful]
 package macros
 
 // Alien semantics helpers used below
@@ -103,16 +103,6 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alSub(s any, i, j int64) any {
-	switch x := s.(type) {
-	case string:
-		return x[i:j]
-	case []any:
-		return x[i:j]
-	default:
-		return nil
-	}
-}
 func alStr(x any) string {
 	switch v := x.(type) {
 	case string:
@@ -149,7 +139,7 @@ func alUnquoteSplice(x any) any { return x }
 
 // module macros
 
-// export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
+// export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, do-with
 
 // Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists.
 // local
@@ -433,7 +423,7 @@ func validFnSymP(s any) any {
 		return ((!(alEqual(low, "_"))) &&
 			((stringFind(low, "|", 0) >= 0) ||
 				(stringFind(
-					"|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+					"|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/do-with|",
 					alCat("|", alCat(low, "|")),
 					0,
 				) < 0)))
@@ -537,126 +527,6 @@ func expandAndLet(bnds any, body any) any {
 			return []any{alSym("let"), []any{b}, []any{alSym("if"), var_, expandAndLet(rem, body), nil}}
 		}
 	}
-}
-
-// Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
-// local
-func validTypeIdentP(s any) any {
-	return alAnd(
-		validBinderP(s),
-		func() any {
-			return func() any {
-				low := stringDowncase(alStr(s))
-				return ((stringFind(low, "|", 0) >= 0) ||
-					(stringFind(
-						"|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
-						alCat("|", alCat(low, "|")),
-						0,
-					) < 0))
-			}()
-		},
-	)
-}
-
-// Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
-// local
-func checkNewtypeTparams(ps any, seen any) any {
-	if (ps == nil) {
-		return true
-	} else {
-		tp := alHead(ps)
-		low := func() any { if alTruthy(validTypeIdentP(tp)) { return stringDowncase(alStr(tp)) }; return func() any { panic(alCat("newtype: invalid type parameter ", formatSexp(tp))) }() }()
-		if alTruthy(member(low, seen)) {
-			panic(alCat("newtype: duplicate type parameter ", formatSexp(tp)))
-		} else {
-			return checkNewtypeTparams(alTail(ps), alCons(low, seen))
-		}
-	}
-}
-
-// Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params.
-// local
-func checkNewtypeHdr(hdr any) any {
-	if symbolp(hdr) {
-		if alTruthy(validTypeIdentP(hdr)) {
-			return true
-		} else {
-			panic(alCat("newtype: invalid type name ", formatSexp(hdr)))
-		}
-	} else if (pairp(hdr) && alTruthy(properListP(hdr)) && alTruthy(validTypeIdentP(alHead(hdr)))) {
-		if pairp(alTail(hdr)) {
-			return checkNewtypeTparams(alTail(hdr), []any{stringDowncase(alStr(alHead(hdr)))})
-		} else {
-			panic(alCat("newtype: generic type header expects at least 1 type parameter ", formatSexp(hdr)))
-		}
-	} else {
-		panic(alCat("newtype: invalid type header ", formatSexp(hdr)))
-	}
-}
-
-// Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
-// local
-func validTypeSymP(s any) any {
-	return alAnd(
-		symbolp(s),
-		func() any {
-			return func() any {
-				low := stringDowncase(alStr(s))
-				n := alLen(low)
-				return alAnd(
-					(n > 0),
-					func() any {
-						return alAnd(
-							(!(alEqual(low, "_"))),
-							func() any {
-								return alAnd(
-									(!(alAt(low, 0) == 47)),
-									func() any {
-										return alAnd(
-											(!(alAt(low, (n - 1)) == 47)),
-											func() any {
-												return func() any {
-													if (alAt(low, 0) == 33) {
-														return alAnd(
-															(n > 1),
-															func() any {
-																return func() any {
-																	base := alSub(low, 1, n)
-																	p := tryParseLisp(base)
-																	return alAnd(
-																		(!(alEqual(base, "_"))),
-																		func() any {
-																			return alAnd(
-																				(!(alAt(base, 0) == 47)),
-																				func() any {
-																					return alAnd(
-																						alEq(alAt(p, 0), alSym("ok")),
-																						func() any {
-																							return alAnd(alEqual(alAt(p, 1), []any{alSym(base)}), func() any { return validSymP(alSym(base)) })
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																}()
-															},
-														)
-													} else {
-														return validSymP(s)
-													}
-												}()
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			}()
-		},
-	)
 }
 
 // Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
@@ -828,41 +698,6 @@ func letResult(arg1 any, rest ...any) any {
 func letSome(arg1 any, rest ...any) any {
 	p := parseAdtLet(arg1, rest, "result/Some", "result/None", "let-some")
 	return expandLetSome(nth(2, p), nth(3, p), alQuasiquote(alSym("o#")), 0, nth(0, p), nth(1, p))
-}
-
-// Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
-// write (struct Name ((field BaseType))) directly since modules expand before user macros).
-// macro
-func newtype(hdr any, baseType any, rest ...any) any {
-	_h := checkNewtypeHdr(hdr)
-	_t := func() any {
-		if (alTruthy(validTypeSymP(baseType)) ||
-			(pairp(baseType) &&
-				alTruthy(properListP(baseType)) &&
-				alTruthy(validTypeSymP(alHead(baseType))) &&
-				pairp(alTail(baseType)))) {
-			return true
-		} else {
-			panic(alCat("newtype: invalid base type ", formatSexp(baseType)))
-		}
-	}()
-	field := func() any {
-		if (rest == nil) {
-			return alSym("val")
-		} else if (pairp(rest) && (alTail(rest) == nil)) {
-			f := alHead(rest)
-			if (alTruthy(validBinderP(f)) &&
-				(!(alEqual(alStr(f), "_"))) &&
-				(!(alEqual(stringDowncase(alStr(f)), "p")))) {
-				return f
-			} else {
-				panic(alCat("newtype: invalid field name ", formatSexp(f)))
-			}
-		} else {
-			panic("newtype: expected (newtype Name BaseType [field-name])")
-		}
-	}()
-	return alQuasiquote(alList(alSym("struct"), alUnquote(hdr), alList(alList(alUnquote(field), alUnquote(baseType)))))
 }
 
 // Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,

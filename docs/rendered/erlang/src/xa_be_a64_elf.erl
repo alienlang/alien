@@ -3348,7 +3348,8 @@ xa_be_a64_peephole_core_sv(IrList, SafeSlotMin, HasJtblP, CallUseM, SvM) ->
                 nil
             ),
             Ir2d = xa_be_a64_peep_strip_dead_blks(Ir2),
-            Ir3 = xa_be_a64_peep_dce_retarget(Ir2d, al_nth(1, Info), CallUseM),
+            FlagM2 = al_nth(1, xa_be_a64_peep_label_info_ex(Ir2d, #{}, #{}, #{}, #{}, #{})),
+            Ir3 = xa_be_a64_peep_dce_retarget(Ir2d, FlagM2, CallUseM),
             xa_be_a64_peep_mvclr_opt(Ir3, SvM)
     end.
 

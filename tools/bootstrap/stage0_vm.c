@@ -4209,7 +4209,7 @@ static bool is_thread_bad_head(const SymEntry *se) {
         "let", "let*", "par-let", "mv-let", "bind", "lambda", "progn", "and", "or",
         "def", "defun", "def-", "defun-local", "struct", "defstruct", "data",
         "module", "import", "export", "setq", "defvar", "while", "with-arena",
-        "catch-return", "return-val", "values", "future", "map", "->>", "pack-dyn"
+        "catch-return", "return-val", "values", "future", "map", "->>", "pack-dyn", "newtype"
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         if (se->len == strlen(bad[i]) && memcmp(se->name, bad[i], se->len) == 0) return true;
@@ -11131,6 +11131,13 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
     }
 }
 
+/* Wave-T21 Pillar A: `newtype` is a compiler declaration that compiler modules may not use; Stage-0 only reserves
+   the name (defmacro and `->>` mirrors) and rejects a reached declaration. */
+static bool s0_sym_is_newtype(const VM *vm, uint32_t sid) {
+    const SymEntry *se = &vm->syms[sid];
+    return se->len == 7 && memcmp(se->name, "newtype", 7) == 0;
+}
+
 static bool s0_is_reserved_macro_name(VM *vm, uint32_t sid) {
     SpecialSyms *ss = &vm->sp_syms;
     return sid == ss->t || sid == ss->quote || sid == ss->sym_quasiquote ||
@@ -11146,7 +11153,8 @@ static bool s0_is_reserved_macro_name(VM *vm, uint32_t sid) {
            sid == ss->sym_return_val || sid == ss->sym_xa_vec_lit ||
            sid == ss->sym_rest || sid == ss->sym_match || sid == ss->sym_recv_match ||
            s0_is_t18a_reserved_form(vm, sid) ||
-           sid == ss->sym_xam_mid || sid == ss->sym_s0_mg || sid == ss->sym_pack_dyn;
+           sid == ss->sym_xam_mid || sid == ss->sym_s0_mg || sid == ss->sym_pack_dyn ||
+           s0_sym_is_newtype(vm, sid);
 }
 
 static inline bool s0_is_bad_macro_param(VM *vm, uint32_t sid) {
@@ -11298,6 +11306,9 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
 
         if (is_pair(form) && is_sym(as_pair(form)->car)) {
             uint32_t fhid = sym_id(as_pair(form)->car);
+            if (s0_sym_is_newtype(vm, fhid)) {
+                vm_errorf(vm, "Stage-0: newtype is not supported (compiler modules may not use Wave-T21 forms)");
+            }
             if (fhid == ss->sym_defmacro) {
                 last = s0_register_defmacro(vm, form);
                 vm->roots[last_slot] = last;
