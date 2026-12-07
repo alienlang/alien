@@ -25,12 +25,13 @@
   (def scalar-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
   ;; Absolute value with no integer conversion.
   (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Inline magnitude for the hot lane scans, identical to absf.
+  (defmacro abs-f (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
   ;; Bounded input scan keeps products in local spatial algebra representable.
   (def- scan ((x f64-vec) (i i64) (n i64) (cap f64)) -> bool
     (or (fx= i n)
-      (and (not (f64> (absf (f64-vec-ref x i)) cap))
-        (f64= (f64- (f64-vec-ref x i) (f64-vec-ref x i)) 0.0)
-        (scan x (fx+ i 1) n cap))))
+      (let ((v (f64-vec-ref x i)))
+        (and (not (f64> (abs-f v) cap)) (f64= (f64- v v) 0.0) (scan x (fx+ i 1) n cap)))))
   ;; Accept finite input lanes of the required shape and numeric range.
   (def lanes-valid? ((x f64-vec) (n int)) -> bool
     (and (fixnump n) (fx= (f64-vec-len x) n) (scan x 0 n 1.0e40)))
@@ -127,16 +128,21 @@
   (def relative-pose ((a (f64-vec 12)) (b (f64-vec 12))) -> (f64-vec 12)
     (pose-columns (pose-unrotate a (column b 0)) (pose-unrotate a (column b 1)) (pose-unrotate a (column b 2))
       (pose-unrotate a (v3-sub (pose-position b) (pose-position a)))))
-  ;; Evaluate a rotation's Gram error and handedness within binary64 rounding tolerance.
-  (def- rotation-ok? ((a (f64-vec 12))) -> bool
-    (let ((x (column a 0)) (y (column a 1)) (z (column a 2)))
-      (and (f64< (absf (f64- (v3-dot x x) 1.0)) 2.0e-13)
-        (f64< (absf (f64- (v3-dot y y) 1.0)) 2.0e-13) (f64< (absf (f64- (v3-dot z z) 1.0)) 2.0e-13)
-        (f64< (absf (v3-dot x y)) 2.0e-13) (f64< (absf (v3-dot x z)) 2.0e-13) (f64< (absf (v3-dot y z)) 2.0e-13)
-        (f64< (absf (f64- (v3-dot (v3-cross x y) z) 1.0)) 3.0e-13))))
+  ;; Column dot product of the leading row-major rotation block, in the v3-dot order.
+  (defmacro cdot (a i j) `(f64+ (f64+ (f64* (f64-vec-ref ,a ,i) (f64-vec-ref ,a ,j)) (f64* (f64-vec-ref ,a ,(+ i 3)) (f64-vec-ref ,a ,(+ j 3))))
+                            (f64* (f64-vec-ref ,a ,(+ i 6)) (f64-vec-ref ,a ,(+ j 6)))))
+  ;; Evaluate a rotation's Gram error and handedness within binary64 rounding tolerance (lanes 0..8 of a pose or link).
+  (def- rotation-ok? ((a f64-vec)) -> bool
+    (let* ((x0 (f64-vec-ref a 0)) (x1 (f64-vec-ref a 3)) (x2 (f64-vec-ref a 6))
+           (y0 (f64-vec-ref a 1)) (y1 (f64-vec-ref a 4)) (y2 (f64-vec-ref a 7))
+           (cx (f64- (f64* x1 y2) (f64* x2 y1))) (cy (f64- (f64* x2 y0) (f64* x0 y2))) (cz (f64- (f64* x0 y1) (f64* x1 y0))))
+      (and (f64< (abs-f (f64- (cdot a 0 0) 1.0)) 2.0e-13)
+        (f64< (abs-f (f64- (cdot a 1 1) 1.0)) 2.0e-13) (f64< (abs-f (f64- (cdot a 2 2) 1.0)) 2.0e-13)
+        (f64< (abs-f (cdot a 0 1)) 2.0e-13) (f64< (abs-f (cdot a 0 2)) 2.0e-13) (f64< (abs-f (cdot a 1 2)) 2.0e-13)
+        (f64< (abs-f (f64- (f64+ (f64+ (f64* cx (f64-vec-ref a 2)) (f64* cy (f64-vec-ref a 5))) (f64* cz (f64-vec-ref a 8))) 1.0)) 3.0e-13))))
   ;; Refuse off-manifold placements, including reflections, without projecting them silently.
   (def pose-valid? ((a f64-vec)) -> bool
-    (and (lanes-valid? a 12) (rotation-ok? (unsafe-cast a))))
+    (and (lanes-valid? a 12) (rotation-ok? a)))
   ;; Pack a checked SO(3) matrix and a translation into a pose.
   (def robo-pose ((rot f64-vec) (p f64-vec)) -> (r/Result f64-vec str)
     (if (and (lanes-valid? rot 9) (lanes-valid? p 3))
@@ -292,18 +298,31 @@
         (not (f64< (f64- (f64* x w) (f64* en en)) 0.0))
         (not (f64< (f64- (f64* y w) (f64* fn fn)) 0.0))
         (not (f64< (symdet x y w (f64- 0.0 dn) (f64- 0.0 en) (f64- 0.0 fn)) 0.0)))))
+  ;; Checks the nine scanned tensor lanes at offset o: exact symmetry, positive diagonal and the scaled SPD/triangle tests.
+  (def- tensor-ok? ((ic f64-vec) (o i64)) -> bool
+    (let* ((a (f64-vec-ref ic o)) (b (f64-vec-ref ic (fx+ o 4))) (z (f64-vec-ref ic (fx+ o 8)))
+           (d (f64-vec-ref ic (fx+ o 1))) (e (f64-vec-ref ic (fx+ o 2))) (f (f64-vec-ref ic (fx+ o 5)))
+           (yz (if (f64> b z) b z)) (scale (if (f64> a yz) a yz)))
+      (and (f64= d (f64-vec-ref ic (fx+ o 3))) (f64= e (f64-vec-ref ic (fx+ o 6))) (f64= f (f64-vec-ref ic (fx+ o 7)))
+        (f64> a 0.0) (f64> b 0.0) (f64> z 0.0) (f64= (f64- scale scale) 0.0)
+        ;; An SPD off-diagonal cannot exceed the largest diagonal in magnitude.
+        (not (f64> (abs-f d) scale)) (not (f64> (abs-f e) scale)) (not (f64> (abs-f f) scale))
+        (scaled-inertia-ok? a b z d e f scale))))
+  ;; Accepts a finite mass inside the representable physical band.
+  (def- mass-ok? ((m f64)) -> bool (and (not (f64< m 1.0e-100)) (not (f64> m 1.0e100)) (f64= (f64- m m) 0.0)))
   ;; Check Ic SPD and PSD of tr(Ic)/2 I - Ic, equivalent to the principal-moment triangle inequalities.
   (def- inertia-ok? ((m f64) (c f64-vec) (ic f64-vec)) -> bool
-    (and (not (f64< m 1.0e-100)) (not (f64> m 1.0e100)) (scalar-finite? m)
-      (lanes-valid? c 3) (lanes-valid? ic 9)
-      (let* ((a (f64-vec-ref ic 0)) (b (f64-vec-ref ic 4)) (z (f64-vec-ref ic 8))
-             (d (f64-vec-ref ic 1)) (e (f64-vec-ref ic 2)) (f (f64-vec-ref ic 5))
-             (yz (if (f64> b z) b z)) (scale (if (f64> a yz) a yz)))
-        (and (f64= d (f64-vec-ref ic 3)) (f64= e (f64-vec-ref ic 6)) (f64= f (f64-vec-ref ic 7))
-          (f64> a 0.0) (f64> b 0.0) (f64> z 0.0) (scalar-finite? scale)
-          ;; An SPD off-diagonal cannot exceed the largest diagonal in magnitude.
-          (not (f64> (absf d) scale)) (not (f64> (absf e) scale)) (not (f64> (absf f) scale))
-          (scaled-inertia-ok? a b z d e f scale)))))
+    (and (mass-ok? m) (lanes-valid? c 3) (lanes-valid? ic 9) (tensor-ok? ic 0)))
+  ;; The scan predicate (finite, magnitude at most 1e40) on lanes i..n-1 of a fixed-shape link, unrolled at expansion
+  ;; time as branches: each bound rejects one infinity, the self-equality rejects NaN, exactly the absf/finite truth table.
+  (defmacro lanes-ok? (b i n)
+    (if (= i n) t
+      `(let ((v# (f64-vec-ref ,b ,i)))
+         (if (f64> v# 1.0e40) nil (if (f64< v# -1.0e40) nil (if (f64= v# v#) (lanes-ok? ,b ,(+ i 1) ,n) nil))))))
+  ;; Admits a packed link in place: placement lanes, SO(3) block, mass, COM and tensor, with no slices.
+  (def- link-ok? ((b (f64-vec 25))) -> bool
+    (and (lanes-ok? b 0 12) (rotation-ok? b) (mass-ok? (f64-vec-ref b 12))
+      (lanes-ok? b 13 16) (lanes-ok? b 16 25) (tensor-ok? b 16)))
   ;; Parallel-axis spatial inertia, preserving bitwise symmetry in every mirrored entry.
   (def- spatial-inertia ((m f64) (c f64-vec) (ic f64-vec)) -> (f64-vec 36)
     (let* ((x (f64-vec-ref c 0)) (y (f64-vec-ref c 1)) (z (f64-vec-ref c 2))
@@ -368,14 +387,22 @@
       (r/Err "robo: invalid limits")))
   ;; Count active joints while checking every unchecked element before conversion or indexing.
   (def- (links a) ((ps (vec a)) (js (vec a)) (bs (vec a)) (i i64) (n i64) (nd i64)) -> i64
-    (if (fx= i n) nd
-      (let ((p (at ps i)) (j (at js i)) (b (at bs i)))
-        (if (and (fixnump p) (fixnump j) (f64-vecp b) (fx>= p -1) (fx< p i)
-                 (or (fx= i 0) (fx>= p 0)) (fx>= j 0) (fx<= j 6) (fx= (f64-vec-len b) 25))
-          (let (((body (f64-vec 25)) (unsafe-cast b)))
-            (if (and (pose-valid? (body-pose body))
-                  (inertia-ok? (body-mass body) (body-com body) (slice-loop body 16 0 9 (f64-vec-make 9 0.0))))
-              (links ps js bs (fx+ i 1) n (if (fx= j 0) nd (fx+ nd 1))) -1))
+    (if (fx= i n)
+      nd
+      (let ((p (at ps i))
+            (j (at js i))
+            (b (at bs i)))
+        (if (and (fixnump p)
+              (fixnump j)
+              (f64-vecp b)
+              (fx>= p -1)
+              (fx< p i)
+              (or (fx= i 0) (fx>= p 0))
+              (fx>= j 0)
+              (fx<= j 6)
+              (fx= (f64-vec-len b) 25)
+              (link-ok? (unsafe-cast b)))
+          (links ps js bs (fx+ i 1) n (if (fx= j 0) nd (fx+ nd 1)))
           -1))))
   ;; Validate even parse-lisp-forged models before using a field or allocating a workspace.
   (def (robo-model-data a) ((m a)) -> (r/Result RoboData str)
@@ -404,5 +431,4 @@
       ((r/Err e) (r/Err e))
       ((r/Ok _)
        (let ((m (make-robomodel (unsafe-cast lim) ps js bs)))
-         (match (robo-model-data m) ((r/Err e) (r/Err e)) ((r/Ok _) (r/Ok m)))))))
-)
+         (match (robo-model-data m) ((r/Err e) (r/Err e)) ((r/Ok _) (r/Ok m))))))))
