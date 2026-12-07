@@ -133,10 +133,14 @@
     (if (fx>= i n) out
       (fill-span lo hi (fx+ i 1) n (f64-vec-set out i (f64- (f64-vec-ref hi i) (f64-vec-ref lo i))))))
 
-  ;; True iff every coordinate shares the same [lo0, hi0] box bounds.
+  ;; True iff two finite endpoints have identical value and sign bit (distinguishing -0.0 from +0.0).
+  (def- same-bound? ((a f64) (b f64)) -> bool
+    (and (f64= a b) (or (not (f64= a 0.0)) (f64= (f64/ 1.0 a) (f64/ 1.0 b)))))
+
+  ;; True iff every coordinate shares the same [lo0, hi0] box bounds, including signed-zero sign bits.
   (def- uniform-box? ((lo f64-vec) (hi f64-vec) (lo0 f64) (hi0 f64) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (and (f64= (f64-vec-ref lo i) lo0) (f64= (f64-vec-ref hi i) hi0)
+      (and (same-bound? (f64-vec-ref lo i) lo0) (same-bound? (f64-vec-ref hi i) hi0)
            (uniform-box? lo hi lo0 hi0 (fx+ i 1) n))))
 
   ;; Copies n f64 lanes from src[src-off..] to dst[dst-off..] with single-IV BCE.
