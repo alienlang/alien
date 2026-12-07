@@ -2017,48 +2017,25 @@ decimal_at(S, Off, V) ->
             end
     end.
 
-%% Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
-%% /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
-%% 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
-%% unsynced or local-time hardware RTCs).
-% !caps: !fs-ro
+%% Obtain current Unix epoch seconds via CLOCK_REALTIME (Linux vDSO under --acr, clock_gettime / OS PAL elsewhere);
+%% returns -1 on error so certificate and ticket validity checks fail closed.
+% !caps: !io
 % -spec x509_now_seconds() -> integer().
 x509_now_seconds() ->
-    Stat = read_file("/proc/stat"),
-    At = string_find(Stat, "btime ", 0),
-    Uptime = read_file("/proc/uptime"),
-    ProcNow = case (At < 0) of
-        true -> -1;
-        false -> al_wrap((decimal_at(Stat, al_wrap((At + 6)), 0) + decimal_at(Uptime, 0, 0)))
-    end,
-    case ((ProcNow < 0) orelse al_null(sys_stat("/sys/class/rtc/rtc0/since_epoch"))) of
-        true -> ProcNow;
-        false ->
-            RtcS = read_file("/sys/class/rtc/rtc0/since_epoch"),
-            case ((al_len(RtcS) > 0) andalso (al_at(RtcS, 0) >= 48) andalso (al_at(RtcS, 0) =< 57)) of
-                true ->
-                    Rtc = decimal_at(RtcS, 0, 0),
-                    Diff = al_wrap((Rtc - ProcNow)),
-                    case ((Diff >= -1) andalso (Diff =< 3)) of
-                        true -> Rtc;
-                        false -> ProcNow
-                    end;
-                false -> ProcNow
-            end
-    end.
+    sys_wall_seconds().
 
-%% Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
-%% true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
+%% Whole seconds of slack for cross-process certificate issuance within the same clock tick.
 % local
 % -spec x509_clock_slack() -> integer().
 x509_clock_slack() ->
     1.
 
-%% Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
-%% certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
+%% Return t if now is a valid non-negative Unix timestamp and cert's validity period contains [now, now + slack]
+%% (notAfter keeps the strict lower bound). Negative clock error sentinel (-1) fails closed even for notBefore == 0.
 % -spec x509_time_valid(x509certificate(), integer()) -> boolean().
 x509_time_valid(Cert, Now) ->
-    ((al_wrap((Now + x509_clock_slack())) >= x509certificate_not_before(Cert)) andalso
+    ((Now >= 0) andalso
+        (al_wrap((Now + x509_clock_slack())) >= x509certificate_not_before(Cert)) andalso
         (Now =< x509certificate_not_after(Cert))).
 
 %% Require current validity and CA/keyCertSign constraints for an issuing certificate.

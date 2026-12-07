@@ -1508,6 +1508,7 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
         115 => {
             if ((nm == "rt_b_sys_argv") ||
                 (nm == "rt_b_sys_time_ns") ||
+                (nm == "rt_b_sys_wall_seconds") ||
                 (nm == "rt_b_sys_getcwd") ||
                 (nm == "rt_b_self")) {
                 0
@@ -1905,7 +1906,8 @@ fn xav_amir_rt_arity_acr(nm: String) -> i64 {
         (nm == "rt_acr_poll") ||
         (nm == "rt_acr_recv") ||
         (nm == "rt_acr_self") ||
-        (nm == "rt_acr_sys_time_ns")) {
+        (nm == "rt_acr_sys_time_ns") ||
+        (nm == "rt_acr_sys_wall_seconds")) {
         0
     } else if ((nm == "rt_acr_demonitor") ||
         (nm == "rt_acr_force") ||

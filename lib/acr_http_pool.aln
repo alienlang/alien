@@ -868,7 +868,7 @@
            (hp/http-should-keep-alive-p ver hdrs))))
 
   ;; Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
-  (def- fresh-ticket-or-empty ((ticket str)) -> str !fs-ro
+  (def- fresh-ticket-or-empty ((ticket str)) -> str !io
     (if (fx<= (len ticket) 36)
       ""
       (let* ((now0 (asn1/x509-now-seconds))
@@ -884,7 +884,7 @@
 
   ;; Merge caller TLS options with optional validated PSK ticket and ALPN override.
   (def- build-tls-opts ((base (map sym str)) (override (? (map sym str))) (ticket str) (alpn str))
-      -> (map sym str) !fs-ro
+      -> (map sym str) !io
     (let* ((m0 (if (null override) base (merge-sym-map base override (map-keys override))))
            (m1 (if (fx> (len alpn) 0) (put m0 'alpn alpn) m0))
            (tkt (fresh-ticket-or-empty ticket)))

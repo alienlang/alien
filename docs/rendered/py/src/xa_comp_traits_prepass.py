@@ -1933,7 +1933,7 @@ def xa_op_required_cap(hname0):
             else:
                 return None
         elif al_equal(__xar_case_k, 115):
-            if (al_equal(nm, "sys-argv") or al_equal(nm, "sys-time-ns")):
+            if (al_equal(nm, "sys-argv") or al_equal(nm, "sys-time-ns") or al_equal(nm, "sys-wall-seconds")):
                 return "io"
             elif al_equal(nm, "sys-fd-read-bytes"):
                 return "io+fs-ro"

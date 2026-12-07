@@ -445,6 +445,7 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["sys_rename", 2],
         vec!["sys_unlink", 1],
         vec!["sys_time_ns", 0],
+        vec!["sys_wall_seconds", 0],
         vec!["sys_readdir", 1],
         vec!["sys_exec", 2],
         vec!["proc_spawn", 1],

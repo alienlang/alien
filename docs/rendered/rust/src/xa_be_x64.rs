@@ -951,6 +951,7 @@ pub fn xa_be_x64_rt_fixed_arity_b_hi(rt_name: Val, c5: Val) -> Val {
                 4
             } else if ((rt_name == "rt_b_sys_argv") ||
                 (rt_name == "rt_b_sys_time_ns") ||
+                (rt_name == "rt_b_sys_wall_seconds") ||
                 (rt_name == "rt_b_sys_getcwd") ||
                 (rt_name == "rt_b_self")) {
                 0

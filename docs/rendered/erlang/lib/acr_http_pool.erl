@@ -1353,7 +1353,7 @@ tls_resp_keep_alive_p(M, RestBuf, Method) ->
 
 %% Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
 % local
-% !caps: !fs-ro
+% !caps: !io
 % -spec fresh_ticket_or_empty(string()) -> string().
 fresh_ticket_or_empty(Ticket) ->
     case (al_len(Ticket) =< 36) of
@@ -1393,7 +1393,7 @@ merge_sym_map(Dst, Src, Ks) ->
 
 %% Merge caller TLS options with optional validated PSK ticket and ALPN override.
 % local
-% !caps: !fs-ro
+% !caps: !io
 % -spec build_tls_opts(#{atom() => string()}, #{atom() => string()} | nil, string(), string()) -> #{atom() => string()}.
 build_tls_opts(Base, Override, Ticket, Alpn) ->
     M0 = case (Override =:= nil orelse Override =:= []) of

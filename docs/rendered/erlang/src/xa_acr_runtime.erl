@@ -3089,7 +3089,9 @@ xa_acr_rt_expected_sigs_w9b() ->
         ["rt_acr_vdso_lookup", ["i64", "i64"], ["i64"]],
         ["rt_acr_vdso_init", nil, nil],
         ["rt_acr_now_ns", nil, ["i64"]],
-        ["rt_acr_sys_time_ns", nil, ["val"]]
+        ["rt_acr_sys_time_ns", nil, ["val"]],
+        ["rt_acr_wall_sec", nil, ["i64"]],
+        ["rt_acr_sys_wall_seconds", nil, ["val"]]
     ].
 
 %% Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.

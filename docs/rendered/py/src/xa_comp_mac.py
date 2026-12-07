@@ -1378,6 +1378,8 @@ def xa_builtin_info_sy(name):
         return [1, "rt_b_sys_unlink", "rt_clo_sys_unlink"]
     elif al_equal(name, "sys-time-ns"):
         return [0, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"]
+    elif al_equal(name, "sys-wall-seconds"):
+        return [0, "rt_b_sys_wall_seconds", "rt_clo_sys_wall_seconds"]
     elif al_equal(name, "sys-readdir"):
         return [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"]
     elif al_equal(name, "sys-exec"):
@@ -3238,7 +3240,7 @@ def xa_typ_struct_all_i64_p(st, mod):
 # Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 def xa_typ_builtin_ret_fix(hname, argc):
     if al_equal(argc, 0):
-        if al_equal(hname, "ffi-null-ptr"):
+        if (al_equal(hname, "ffi-null-ptr") or al_equal(hname, "sys-wall-seconds")):
             return 1
         else:
             return 0

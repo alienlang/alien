@@ -4833,7 +4833,9 @@ fn xa_acr_rt_expected_sigs_w9b() -> Val {
         vec!["rt_acr_vdso_lookup", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_vdso_init", None, None],
         vec!["rt_acr_now_ns", None, vec!["i64"]],
-        vec!["rt_acr_sys_time_ns", None, vec!["val"]]
+        vec!["rt_acr_sys_time_ns", None, vec!["val"]],
+        vec!["rt_acr_wall_sec", None, vec!["i64"]],
+        vec!["rt_acr_sys_wall_seconds", None, vec!["val"]]
     ]
 }
 
