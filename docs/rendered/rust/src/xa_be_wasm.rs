@@ -430,7 +430,8 @@ pub fn xa_be_wasm_intrinsic_sigs(m: Val) -> Val {
     let __th_4 = xa_sb_put("rt_wasm_host_write", vec!["i64"], __th_3);
     let __th_5 = xa_sb_put("rt_wasm_host_read", vec!["i64"], __th_4);
     let __th_6 = xa_sb_put("rt_wasm_host_exit", None, __th_5);
-    xa_sb_put("rt_wasm_clock_ns", vec!["i64"], __th_6)
+    let __th_7 = xa_sb_put("rt_wasm_clock_ns", vec!["i64"], __th_6);
+    xa_sb_put("rt_wasm_wall_ns", vec!["i64"], __th_7)
 }
 
 /// Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
@@ -863,7 +864,7 @@ pub fn xa_be_wasm_rt_override_routines() -> Val {
             vec![sym("call-void"), "rt_w1s_chk_cap", 1],
             vec![
                 sym("let"),
-                vec![vec![sym("ns"), sym("i64"), vec![sym("call"), "rt_wasm_clock_ns", 0]]],
+                vec![vec![sym("ns"), sym("i64"), vec![sym("call"), "rt_wasm_wall_ns"]]],
                 vec![sym("if"), vec![sym("<"), sym("ns"), 0], vec![sym("ret"), vec![sym("fix-word"), -8]]],
                 vec![
                     sym("let"),
@@ -2139,6 +2140,7 @@ pub fn xa_be_wasm_stub_specs() -> Val {
             vec!["rt_wasm_host_read", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
             vec!["rt_wasm_host_exit", vec!["i64"], None, vec![126], None],
             vec!["rt_wasm_clock_ns", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+            vec!["rt_wasm_wall_ns", None, vec!["i64"], None, vec![126]],
             vec!["rt_sb_longjmp", vec!["i64"], None, vec![126], None],
             vec![
                 "rt_jit_invoke_tramp",
@@ -2277,6 +2279,15 @@ pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
                 xa_be_wasm_asm(None, i32((scr + 48)), i32((scr + 48)), mem(41, 3, 0), i64(1000), op(124), mem(55, 3, 0), i32((scr + 48)), mem(41, 3, 0))
             ]
         }
+    ), "rt_wasm_wall_ns"(
+        vec![
+            None,
+            if al_truthy(&(wasi)) {
+                xa_be_wasm_asm(None, i32(0), i64(1), i32((scr + 48)), call_fn("wasi_clock_time_get", mc), if_(126), i64(-5), else_(), i32((scr + 48)), mem(41, 3, 0), end())
+            } else {
+                xa_obj_wasm_i64_const(-5, None)
+            }
+        ]
     ), "rt_wasm_oob_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", xa_be_wasm_msg_oob().len(), mc)]), "rt_wasm_stack_trap"(vec![None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", xa_be_wasm_msg_stk().len(), mc)]), "rt_wasm_reset_state"(vec![vec![127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"(vec![None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"(vec![vec![127], xa_be_wasm_host_return_body(mc)]), else_(xa_be_wasm_compact_stub_body(nm, mc)))
 }
 
