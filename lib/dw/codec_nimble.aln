@@ -1,4 +1,4 @@
-;;; lib/dw/codec_nimble.aln -- Pure zero-C Nimble-compatible columnar & jagged stream codec
+;;; lib/dw/codec_nimble.aln -- Pure zero-C Nimble-inspired columnar & jagged stream codec
 ;;; 100% pure (--caps none --strict-types, 0 !dyn). Implements the ALNNMB1 in-memory stripe
 ;;; stream buffer format with Trivial, RLE, Dictionary, Delta (ZigZag varint), and FixedBitWidth
 ;;; (1..32b) encodings, optional LZ4/ZSTD stream compression, NULL validity bitmaps, directory-
@@ -88,7 +88,7 @@
   (def COMP-TAG-LZ4 () -> i64 1)
   (def COMP-TAG-ZSTD () -> i64 2)
 
-  ;; Per-stream physical encoding selector.
+  ;; Per-stream physical encoding selector (EncDelta values/steps are bounded to +/-(2^58 - 1)).
   (data NimbleEncoding (EncTrivial) (EncRle) (EncDict) (EncDelta) (EncBitPack (width i64)))
 
   ;; Per-stream compression codec selector.
@@ -523,12 +523,14 @@
              (res/Ok (cat (bytes-u32 dcnt) dict-bytes (bytes-byte w) packed))))))
       (let* ((k (elem-key p i))
              (hit (map-get-or seen k -1)))
-        (if (fx>= hit 0)
-          (enc-dict-lp p (fx+ i 1) n seen dcnt dsb (i64-vec-set idxs i hit))
-          (if (fx>= dcnt (NIMBLE-MAX-DICT))
-            (res/Err (s/DwErrValueTooLarge "nimble: dictionary exceeds 65536 distinct entries"))
-            (enc-dict-lp p (fx+ i 1) n (map-put seen k dcnt) (fx+ dcnt 1)
-              (push-elem! p i dsb) (i64-vec-set idxs i dcnt)))))))
+        (cond
+          ((fx>= hit 0)
+           (enc-dict-lp p (fx+ i 1) n seen dcnt dsb (i64-vec-set idxs i hit)))
+          ((fx>= dcnt (NIMBLE-MAX-DICT))
+           (res/Err (s/DwErrValueTooLarge "nimble: dictionary exceeds 65536 distinct entries")))
+          (t
+           (enc-dict-lp p (fx+ i 1) n (map-put seen k dcnt) (fx+ dcnt 1)
+             (push-elem! p i dsb) (i64-vec-set idxs i dcnt)))))))
 
   ;; Encode payload using EncDict ([u32 dict_size][dict values][u8 idx_width][packed indices]).
   (def- encode-dict ((p NimbleStreamData)) -> (res/Result str s/DwErr)
@@ -1083,6 +1085,38 @@
         (res/Err (s/DwErrCorrupt "nimble: stream slice out of bounds"))
         (res/Ok (u8-vec-copy-str (u8-vec-make clen 0) 0 (bytes-from-tvec buf off clen))))))
 
+  ;; Estimate worst-case decoded bytes for one directory entry (max(data_bytes, uncomp_len) + validity + 64B).
+  (def- est-stream-decoded-bytes ((ent NimbleDirEntry)) -> (res/Result i64 s/DwErr)
+    (let* ((dtype (nimbledirentry-dtype ent))
+           (elem-w (cond
+                     ((or (fx= dtype (DTYPE-I32)) (fx= dtype (DTYPE-F32))) 4)
+                     ((or (fx= dtype (DTYPE-I64)) (fx= dtype (DTYPE-F64)) (fx= dtype (DTYPE-STR))) 8)
+                     ((fx= dtype (DTYPE-BOOL)) 1)
+                     (t 0))))
+      (if (fx= elem-w 0)
+        (res/Err (s/DwErrCorrupt "nimble: unknown stream dtype"))
+        (let* ((n (nimbledirentry-elem-count ent))
+               (data-bytes (fx* n elem-w))
+               (ulen (nimbledirentry-uncomp-len ent))
+               (bm-bytes (if (nimbledirentry-has-nulls ent) (fx* (c/dw-valid-words n) 8) 0))
+               (body-bytes (if (fx> data-bytes ulen) data-bytes ulen)))
+          (res/Ok (fx+ 64 (fx+ body-bytes bm-bytes)))))))
+
+  ;; Verify all requested stream indices are in bounds and aggregate decoded bytes fit within 32 MiB.
+  (def- check-proj-budget-lp ((dirs (pvec NimbleDirEntry)) (idxs (pvec i64)) (i i64) (k i64)
+                              (ns i64) (acc i64)) -> (res/Result i64 s/DwErr)
+    (if (fx>= i k)
+      (res/Ok acc)
+      (let ((si (pvec-ref idxs i)))
+        (if (or (fx< si 0) (fx>= si ns))
+          (res/Err (s/DwErrInvalidArg "nimble: projected stream index out of bounds"))
+          (match (est-stream-decoded-bytes (pvec-ref dirs si))
+            ((res/Err e) (res/Err e))
+            ((res/Ok est)
+             (if (fx> est (fx- (s/DW-MAX-STRIPE-UNCOMP) acc))
+               (res/Err (s/DwErrMemLimit "nimble: decoded stripe exceeds 32 MiB memory limit"))
+               (check-proj-budget-lp dirs idxs (fx+ i 1) k ns (fx+ acc est)))))))))
+
   ;; Decode only the requested stream indices directly from stripe buffer buf using directory dirs.
   (def- decode-proj-lp ((buf u8-vec) (dirs (pvec NimbleDirEntry)) (idxs (pvec i64)) (i i64) (k i64)
                         (ns i64) (acc (pvec NimbleStream))) -> (res/Result (pvec NimbleStream) s/DwErr)
@@ -1095,15 +1129,24 @@
             ((res/Err e) (res/Err e))
             ((res/Ok st) (decode-proj-lp buf dirs idxs (fx+ i 1) k ns (pvec-push acc st))))))))
 
+  ;; Validate projected indices and aggregate 32 MiB decoded-memory budget before allocating any stream.
+  (def- decode-proj-checked ((buf u8-vec) (nrows i64) (dirs (pvec NimbleDirEntry))
+                             (idxs (pvec i64))) -> (res/Result NimbleStripe s/DwErr)
+    (let ((ns (pvec-len dirs)) (k (pvec-len idxs)))
+      (if (fx> k (NIMBLE-MAX-STREAMS))
+        (res/Err (s/DwErrInvalidArg "nimble: projected stream count exceeds 4096 cap"))
+        (match (check-proj-budget-lp dirs idxs 0 k ns 0)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (res/result-map (decode-proj-lp buf dirs idxs 0 k ns (pvec-empty))
+             (lambda ((streams (pvec NimbleStream))) -> NimbleStripe (make-nimblestripe nrows ns streams))))))))
+
   ;; Decode ONLY the requested stream indices from an ALNNMB1 stripe buffer without touching unrequested payloads.
   (def dw-nimble-decode-projected ((buf u8-vec) (stream-indices (pvec i64)))
                                   -> (res/Result NimbleStripe s/DwErr)
     (match (dw-nimble-read-directory buf)
       ((res/Err e) (res/Err e))
-      ((res/Ok pr)
-       (let* ((nrows (car pr)) (dirs (cdr pr)) (ns (pvec-len dirs)))
-         (res/result-map (decode-proj-lp buf dirs stream-indices 0 (pvec-len stream-indices) ns (pvec-empty))
-           (lambda ((streams (pvec NimbleStream))) -> NimbleStripe (make-nimblestripe nrows ns streams)))))))
+      ((res/Ok pr) (decode-proj-checked buf (car pr) (cdr pr) stream-indices))))
 
   ;; Build identity index vector [0, 1, ..., n-1] for full stripe decode.
   (def- iota-pvec ((i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
@@ -1114,9 +1157,8 @@
     (match (dw-nimble-read-directory buf)
       ((res/Err e) (res/Err e))
       ((res/Ok pr)
-       (let* ((nrows (car pr)) (dirs (cdr pr)) (ns (pvec-len dirs)))
-         (res/result-map (decode-proj-lp buf dirs (iota-pvec 0 ns (pvec-empty)) 0 ns ns (pvec-empty))
-           (lambda ((streams (pvec NimbleStream))) -> NimbleStripe (make-nimblestripe nrows ns streams)))))))
+       (let* ((dirs (cdr pr)) (ns (pvec-len dirs)))
+         (decode-proj-checked buf (car pr) dirs (iota-pvec 0 ns (pvec-empty)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Jagged CSR Streams (List<i64> / Map<i32, f32>) & DwColChunk Bridge
