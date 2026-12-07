@@ -620,7 +620,7 @@
            (values v s1 (if (and want (fx= v 1)) (ann-props-add ann seen (fx>= addl 0)) ann) e1))))
       (_ (values 1 steps ann es))))
 
-;; A fused KObjReq run as its two keywords in order (the fast validator's tables are its only source).
+  ;; A fused KObjReq run as its two keywords in order (the fast validator's tables are its only source).
   (def- v-objreq ((cx VCx) (nd sc/Node) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
                   (req (vec str)) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ann Ann)) -> VRes
     (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-obj cx nd props names pats addl inst fr depth want steps es ann)

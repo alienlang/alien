@@ -101,7 +101,7 @@
        ((fx= ,kind 2) (sgs-inplace ,a ,diag (f64-vec-scale ,r 1.0)))
        (t (f64-vec-scale ,r 1.0))))
 
-;; Euclidean norm of a (possibly unique) vector without consuming it: the SIMD dot borrows it, and only a sum out
+  ;; Euclidean norm of a (possibly unique) vector without consuming it: the SIMD dot borrows it, and only a sum out
   ;; of the safe range pays for a copy handed to the scaled sc/vec-norm2.
   (defmacro norm-of (v)
     `(let ((norm-ss (f64-vec-dot ,v ,v)))
@@ -418,7 +418,7 @@
   (def- combine ((vs (list f64-vec)) (y f64-vec) (i i64) (k i64) (acc !f64-vec)) -> !f64-vec
     (if (or (null vs) (fx>= i k)) acc (combine (cdr vs) y (fx+ i 1) k (f64-vec-axpy (f64-vec-ref y i) (car vs) acc))))
 
-;; Overflow- and underflow-safe sqrt(a^2 + b^2) for the Givens rotations (the plain form when it is exact).
+  ;; Overflow- and underflow-safe sqrt(a^2 + b^2) for the Givens rotations (the plain form when it is exact).
   (def- hypot2 ((a f64) (b f64)) -> f64
     (let ((ss (f64+ (f64* a a) (f64* b b))))
       (if (and (sc/finite-p ss) (f64> ss 1.0e-280))

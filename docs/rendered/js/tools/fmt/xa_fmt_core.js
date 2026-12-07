@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -286,6 +286,18 @@ function xafStepMode(c) {
   }
 }
 
+/**
+ * True when s[i] starts the two-byte `,@` reader token before `end`. Like parse-lisp, the scanners consume it whole and
+ * stay at a token start, so `,@|a b|` opens a |symbol| literal (a lone `@` would instead begin a plain atom).
+ */
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {boolean} */
+function xafSpliceAtP(s, i, end) {
+  return (
+    al_bool((al_at(s, i) === 44n)) &&
+    (al_bool((al_wrap((i + 1n)) < end)) && al_bool((al_at(s, al_wrap((i + 1n))) === 64n)))
+  );
+}
+
 /** Mode after consuming s[i,end). A `;` outside a literal skips to the end of its line. Mode 1 never survives a line end. */
 function xafScanMode(s, i, end, m, esc) {
   if ((i >= end)) {
@@ -313,6 +325,8 @@ function xafScanMode(s, i, end, m, esc) {
       } else {
         return xafScanMode(s, nl, end, null, null);
       }
+    } else if (al_truthy(xafSpliceAtP(s, i, end))) {
+      return xafScanMode(s, al_wrap((i + 2n)), end, null, null);
     } else if ((al_eq(m, 1n) && (c === 124n))) {
       return xafScanMode(s, al_wrap((i + 1n)), end, 1n, null);
     } else {
@@ -339,6 +353,8 @@ function xafLineHasCmtLoop(s, i, n, m, esc) {
       }
     } else if ((c === 59n)) {
       return true;
+    } else if (al_truthy(xafSpliceAtP(s, i, n))) {
+      return xafLineHasCmtLoop(s, al_wrap((i + 2n)), n, null, null);
     } else if ((al_eq(m, 1n) && (c === 124n))) {
       return xafLineHasCmtLoop(s, al_wrap((i + 1n)), n, 1n, null);
     } else {
