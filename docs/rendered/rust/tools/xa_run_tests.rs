@@ -20,15 +20,15 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-use exp::str as s;
+use str as s;
 
-use exp::cli as cli;
+use cli as cli;
 
-use exp::sh as sh;
+use sh as sh;
 
-use exp::testkit as tk;
+use testkit as tk;
 
-use xa_run_tests_exp as exp_manifest;
+use xa_run_tests_lib as exp_manifest;
 
 /// List of string tokens (argv, lines, file paths, tool names).
 pub type XrtStrList = Vec<String>;
@@ -63,7 +63,7 @@ pub type XrtResMap = HashMap<i64, XrtJobRes>;
 /// Immutable runner configuration map.
 pub type XrtCfg = HashMap<String, Val>;
 
-/// Convert a dynamic exp.sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
+/// Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
 pub fn xrt_as_cmd_res(r: Vec<Val>) -> XrtCmdRes {
     vec![al_at(r, 0), al_at(r, 1), al_at(r, 2)]
 }
@@ -354,7 +354,7 @@ fn xrt_str_list_to_set(xs: XrtStrList, acc: XrtStrSet) -> XrtStrSet {
     }
 }
 
-/// Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+/// Read requested environment variables directly from /proc/self/environ without forking, falling back to sh/getenv-many.
 // local
 // !caps: (!fs-ro !exec !try)
 fn xrt_getenv_many(names: XrtStrList) -> HashMap<String, String> {
@@ -429,7 +429,7 @@ pub fn xrt_build_config(argv0: Val) -> Val {
     ])
 }
 
-/// Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
+/// Declare CLI option specs parsed by cli (keeping jobs as string for strict 1..9999 validation).
 pub fn xrt_cli_specs() -> Val {
     vec![
         vec!["jobs", sym("str"), "-j", None, "Max parallel jobs (1..9999; default auto 1..8)"],
@@ -440,7 +440,7 @@ pub fn xrt_cli_specs() -> Val {
     ]
 }
 
-/// Format the concise usage string plus exp.cli option details.
+/// Format the concise usage string plus cli option details.
 pub fn xrt_usage_text(prog: Val) -> Val {
     let p = (if (stringp(prog) && (prog.len() > 0)) { prog } else { "alien-runner" });
     concat("usage: ", p, " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n", cli::format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
@@ -693,7 +693,7 @@ fn xrt_detect_jobs_with(has_omp_env: bool) -> i64 {
     }
 }
 
-/// Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+/// Auto-detect default parallel job count honoring process CPU affinity (falling back to sh/nproc), clamped to 1..8.
 // !caps: (!fs-ro !exec !try)
 pub fn xrt_detect_jobs() -> Val {
     xrt_detect_jobs_with(None)
@@ -727,12 +727,12 @@ pub fn xrt_valid_cmd_p(cmd: Val) -> Val {
     )
 }
 
-/// System-path optional tools probed strictly via exp.sh/sys-which.
+/// System-path optional tools probed strictly via sh/sys-which.
 pub fn xrt_sys_tools() -> Val {
     vec!["as", "ld", "objdump", "ldd", "python3", "node", "gcc"]
 }
 
-/// PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64).
+/// PATH/user-dir optional tools probed via sh/which (with specialized probes for lean and qemu-aarch64).
 pub fn xrt_path_tools() -> Val {
     vec!["rustc", "cargo", "lean", "make", "timeout", "qemu-aarch64", "go", "erlc", "erl"]
 }
@@ -2256,7 +2256,7 @@ pub fn xrt_run_serial_list(st: XrtState, jobs: Vec<XrtJob>) -> XrtState {
     }
 }
 
-/// Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
+/// Test whether every job in jobs has kind 'cmd so the wave can delegate directly to sh/run-parallel.
 pub fn xrt_all_cmd_jobs_p(jobs: Vec<XrtJob>) -> bool {
     if jobs.is_none() {
         true
@@ -2267,7 +2267,7 @@ pub fn xrt_all_cmd_jobs_p(jobs: Vec<XrtJob>) -> bool {
     }
 }
 
-/// Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
+/// Convert a list of 'cmd jobs into sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
 pub fn xrt_jobs_to_sh_specs(jobs: Vec<XrtJob>, acc: Val) -> Val {
     if jobs.is_none() {
         reverse(acc)
@@ -2581,7 +2581,7 @@ pub fn xrt_run_wave_actors(st: XrtState, max_jobs: Val, jobs: Vec<XrtJob>) -> Xr
     }
 }
 
-/// Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
+/// Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to sh/run-parallel).
 // !caps: (!io !fs !exec !actors !try)
 pub fn xrt_run_wave(st: XrtState, max_jobs: Val, jobs: Vec<XrtJob>) -> XrtState {
     if jobs.is_none() {
@@ -2643,33 +2643,32 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
     let tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None);
     let tool_shard_fs = xrt_tool_shard_files(repo_root);
     let lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None);
-    let exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None);
-    let ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None);
+    let ml_fs = xrt_list_matching_files(repo_root, "lib/ml", "", ".aln", None);
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = exp_manifest::xrt_fmt_check_bench_files();
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = exp_manifest::xrt_fmt_check_test_files();
-    append(src_fs, tool_fs, tool_shard_fs, lib_fs, exp_fs, ml_fs, ex_fs, bench_fs, script_fs, test_fs)
+    append(src_fs, tool_fs, tool_shard_fs, lib_fs, ml_fs, ex_fs, bench_fs, script_fs, test_fs)
 }
 
-/// Turn pure experimental rows into ordinary runner command jobs, keeping submission order.
+/// Turn pure library rows into ordinary runner command jobs, keeping submission order.
 // local
-fn xrt_exp_cmd_jobs(repo: String, env_pairs: Val, cwd: Val, specs: Vec<exp_manifest::Xrtexpjobspec>, acc: Vec<XrtJob>) -> Vec<XrtJob> {
+fn xrt_lib_cmd_jobs(repo: String, env_pairs: Val, cwd: Val, specs: Vec<exp_manifest::Xrtlibjobspec>, acc: Vec<XrtJob>) -> Vec<XrtJob> {
     if specs.is_none() {
         reverse(acc)
     } else {
         let spec = head(specs);
         let job = xrt_cmd_job(al_at(spec, 0), "", xrt_aln_script(repo, al_at(spec, 1), al_at(spec, 2)), env_pairs, cwd, None);
-        xrt_exp_cmd_jobs(repo, env_pairs, cwd, tail(specs), cons(job, acc))
+        xrt_lib_cmd_jobs(repo, env_pairs, cwd, tail(specs), cons(job, acc))
     }
 }
 
-/// Add the experimental compression gates after the regular test wave.
+/// Add the library compression gates after the regular test wave.
 pub fn xrt_compression_jobs(cfg: Val) -> Val {
     let repo = cfg.get("repo");
     let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
     let env = vec![cons("PATH", cfg.get("script-path"))];
-    xrt_exp_cmd_jobs(repo, env, wd, exp_manifest::xrt_compression_manifest(), None)
+    xrt_lib_cmd_jobs(repo, env, wd, exp_manifest::xrt_compression_manifest(), None)
 }
 
 /// Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
@@ -2839,7 +2838,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
     append(
         xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b),
         append(
-            xrt_exp_cmd_jobs(repo, env_s, wd, exp_manifest::xrt_wave1_exp_jobs(), None),
+            xrt_lib_cmd_jobs(repo, env_s, wd, exp_manifest::xrt_wave1_lib_jobs(), None),
             xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, irv_log, fmt_files)
         )
     )

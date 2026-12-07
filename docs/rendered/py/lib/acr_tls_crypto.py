@@ -60,11 +60,11 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
-import exp.crypto_scalar25519
+import crypto_scalar25519
 
 import result as r
 
-import exp.x509_crypto as x509c
+import x509_crypto as x509c
 
 # Accumulate differences in four lanes where possible; the trip count depends only on length.
 # local
@@ -135,7 +135,7 @@ def acr_tls_crypto__u24_be_at(s: str, i: int) -> int:
     return (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
 
 # Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
-# (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
+# (strict typing has no BigInt type; secret Ed25519 scalars use crypto_scalar25519 instead).
 def acr_tls_crypto__decimal_to_le32(dec: str) -> str:
     number = al_int(dec)
     radix = 18446744073709551616
@@ -360,7 +360,7 @@ def acr_tls_crypto__ed_expand_secret(seed: str) -> tuple[str, str]:
     return cons(a, al_sub(h, 32, 64))
 
 # Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
-# exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
+# crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
 def acr_tls_crypto__ed_hash_to_scalar(h: str) -> str:
     return ed_reduce64_ct(h)
 
@@ -581,12 +581,12 @@ def acr_tls_crypto__ecdsa_p256_verify_impl(public_key: str, msg: str, signature:
             )
 
 # A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
-# radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
+# radix-2^52 limbs by x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
 def acr_tls_crypto__p256_scalar_ok(d: str) -> bool:
     return x509c.p256_scalar_ok_p(d)
 
 # Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
-# with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
+# with the constant-time fixed-window Montgomery ladder of x509_crypto.
 def acr_tls_crypto__ecdsa_p256_public_key_impl(private_key: str) -> str | None:
     __xar_m = x509c.p256_public_key(private_key)
     if False:
@@ -607,7 +607,7 @@ def acr_tls_crypto__der_uint32_bytes(v: str, i: int) -> str:
         return acr_tls_crypto__der_wrap(2, al_sub(v, i, 32))
 
 # Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
-# 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
+# 1 <= d < n. The secret scalars d, k, k^-1 and s stay in x509_crypto fixed-limb Montgomery arithmetic.
 def acr_tls_crypto__ecdsa_p256_sign_impl(private_key: str, msg: str) -> str | None:
     __xar_m = x509c.p256_sign(private_key, msg)
     if False:

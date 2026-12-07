@@ -59,11 +59,11 @@ import * as w from "./acr_quic_wire";
 
 import * as res from "./result";
 
-import * as kem from "./exp/crypto_mlkem";
+import * as kem from "./crypto_mlkem";
 
-import * as aesct from "./exp/crypto_aes_ct";
+import * as aesct from "./crypto_aes_ct";
 
-import * as pqc from "./exp/x509_pqc";
+import * as pqc from "./x509_pqc";
 
 export namespace acr_quic_crypto {
   // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
@@ -185,7 +185,7 @@ export namespace acr_quic_crypto {
   }
 
   /**
-   * AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+   * AES-256 single block on the constant-time bitsliced crypto_aes_ct (no table lookups, no secret
    * branches); other key or block lengths are fatal.
    */
   export function aes256EcbBlock(key: string, block: string): string {
@@ -618,7 +618,7 @@ export namespace acr_quic_crypto {
 
   /**
    * Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
-   * ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+   * ML-DSA signature with x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
    */
   export function quicMldsaCert(level: bigint, xi: string): [string, string] | null {
     const __xar_m = pqc.mldsaKeyFromSeed(level, xi);
@@ -1400,7 +1400,7 @@ export namespace acr_quic_crypto {
 
   /**
    * True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
-   * constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+   * constant time; crypto already rejects low-order points, this guards the combined value too).
    */
   // local
   function hybridSsOk(ss: string): boolean {

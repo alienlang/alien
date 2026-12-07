@@ -63,11 +63,11 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import result as res
 
-// import exp.crypto_mlkem as kem
+// import crypto_mlkem as kem
 
-// import exp.crypto_aes_ct as aesct
+// import crypto_aes_ct as aesct
 
-// import exp.x509_pqc as pqc
+// import x509_pqc as pqc
 
 /** RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301). */
 /** @returns {bigint} */
@@ -208,7 +208,7 @@ function acr_quic_crypto__aes128EcbBlock(key, block) {
 }
 
 /**
- * AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+ * AES-256 single block on the constant-time bitsliced crypto_aes_ct (no table lookups, no secret
  * branches); other key or block lengths are fatal.
  */
 /** @param {string} key @param {string} block @returns {string} */
@@ -688,7 +688,7 @@ function acr_quic_crypto__quicEd25519Cert(seed, pub) {
 
 /**
  * Self-signed X.509 v3 ML-DSA-level (44, 65, 87) certificate for the FIPS 204 seed xi (CN=localhost, pure
- * ML-DSA signature with exp.x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
+ * ML-DSA signature with x509_pqc) as (cert-der . public-key), or nil for a bad level or seed.
  */
 /** @param {bigint} level @param {string} xi @returns {([string, string] | null)} */
 function acr_quic_crypto__quicMldsaCert(level, xi) {
@@ -1525,7 +1525,7 @@ function acr_quic_crypto__kexDerive(priv, label, n) {
 
 /**
  * True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
- * constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+ * constant time; crypto already rejects low-order points, this guards the combined value too).
  */
 // local
 /** @param {string} ss @returns {boolean} */

@@ -1871,7 +1871,7 @@ pub fn xae_norm_sym_type(s: Val) -> Val {
 
 /// Normalizes an atomic type name in a program's declaration scope. An explicit user `struct` or `data`
 /// declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
-/// alias already does and as the compiler and `lib/exp/semver.aln` expect; every other name is unaffected.
+/// alias already does and as the compiler and `lib/semver.aln` expect; every other name is unaffected.
 pub fn xae_norm_sym_type_in(s: String, smap: Val) -> Val {
     if (((s == "num") || (s == "number")) &&
         (!(smap.get(string_to_symbol(concat("__typ_decl:", s)))).is_none())) {

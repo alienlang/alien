@@ -190,15 +190,15 @@ func alDel(m any, k any) map[any]any {
 }
 func alRecv() any { return nil }
 
-// import exp.str as s
+// import str as s
 
-// import exp.cli as cli
+// import cli as cli
 
-// import exp.sh as sh
+// import sh as sh
 
-// import exp.testkit as tk
+// import testkit as tk
 
-// import xa_run_tests_exp as exp-manifest
+// import xa_run_tests_lib as exp-manifest
 
 // List of string tokens (argv, lines, file paths, tool names).
 type XrtStrList = []string
@@ -233,7 +233,7 @@ type XrtResMap = map[int64]XrtJobRes
 // Immutable runner configuration map.
 type XrtCfg = map[string]any
 
-// Convert a dynamic exp.sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
+// Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
 func xrtAsCmdRes(r []any) XrtCmdRes {
 	return []any{alAt(r, 0), alAt(r, 1), alAt(r, 2)}
 }
@@ -527,7 +527,7 @@ func xrtStrListToSet(xs XrtStrList, acc XrtStrSet) XrtStrSet {
 	}
 }
 
-// Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+// Read requested environment variables directly from /proc/self/environ without forking, falling back to sh/getenv-many.
 // local
 // !caps: (!fs-ro !exec !try)
 func xrtGetenvMany(names XrtStrList) map[string]string {
@@ -598,7 +598,7 @@ func xrtBuildConfig(argv0 any) any {
 	}
 }
 
-// Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
+// Declare CLI option specs parsed by cli (keeping jobs as string for strict 1..9999 validation).
 func xrtCliSpecs() any {
 	return []any{
 		[]any{"jobs", alSym("str"), "-j", nil, "Max parallel jobs (1..9999; default auto 1..8)"},
@@ -609,7 +609,7 @@ func xrtCliSpecs() any {
 	}
 }
 
-// Format the concise usage string plus exp.cli option details.
+// Format the concise usage string plus cli option details.
 func xrtUsageText(prog any) any {
 	p := func() any { if (stringp(prog) && (alLen(prog) > 0)) { return prog }; return "alien-runner" }()
 	return alCat("usage: ", p, " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n", cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()))
@@ -859,7 +859,7 @@ func xrtDetectJobsWith(hasOmpEnv bool) int64 {
 	}
 }
 
-// Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+// Auto-detect default parallel job count honoring process CPU affinity (falling back to sh/nproc), clamped to 1..8.
 // !caps: (!fs-ro !exec !try)
 func xrtDetectJobs() any {
 	return xrtDetectJobsWith(nil)
@@ -888,12 +888,12 @@ func xrtValidCmdP(cmd any) any {
 		alEqual(cmd, "summary-selftest"))
 }
 
-// System-path optional tools probed strictly via exp.sh/sys-which.
+// System-path optional tools probed strictly via sh/sys-which.
 func xrtSysTools() any {
 	return []any{"as", "ld", "objdump", "ldd", "python3", "node", "gcc"}
 }
 
-// PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64).
+// PATH/user-dir optional tools probed via sh/which (with specialized probes for lean and qemu-aarch64).
 func xrtPathTools() any {
 	return []any{"rustc", "cargo", "lean", "make", "timeout", "qemu-aarch64", "go", "erlc", "erl"}
 }
@@ -2492,7 +2492,7 @@ func xrtRunSerialList(st XrtState, jobs []XrtJob) XrtState {
 	}
 }
 
-// Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
+// Test whether every job in jobs has kind 'cmd so the wave can delegate directly to sh/run-parallel.
 func xrtAllCmdJobsP(jobs []XrtJob) bool {
 	if (jobs == nil) {
 		return true
@@ -2503,7 +2503,7 @@ func xrtAllCmdJobsP(jobs []XrtJob) bool {
 	}
 }
 
-// Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
+// Convert a list of 'cmd jobs into sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
 func xrtJobsToShSpecs(jobs []XrtJob, acc any) any {
 	if (jobs == nil) {
 		return reverse(acc)
@@ -2807,7 +2807,7 @@ func xrtRunWaveActors(st XrtState, maxJobs any, jobs []XrtJob) XrtState {
 	}
 }
 
-// Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
+// Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to sh/run-parallel).
 // !caps: (!io !fs !exec !actors !try)
 func xrtRunWave(st XrtState, maxJobs any, jobs []XrtJob) XrtState {
 	if (jobs == nil) {
@@ -2874,18 +2874,17 @@ func xrtFmtCheckFiles(repoRoot any) any {
 	toolFs := xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", nil)
 	toolShardFs := xrtToolShardFiles(repoRoot)
 	libFs := xrtListMatchingFiles(repoRoot, "lib", "", ".aln", nil)
-	expFs := xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", nil)
-	mlFs := xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", nil)
+	mlFs := xrtListMatchingFiles(repoRoot, "lib/ml", "", ".aln", nil)
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := expManifest.xrtFmtCheckBenchFiles()
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := expManifest.xrtFmtCheckTestFiles()
-	return append(srcFs, toolFs, toolShardFs, libFs, expFs, mlFs, exFs, benchFs, scriptFs, testFs)
+	return append(srcFs, toolFs, toolShardFs, libFs, mlFs, exFs, benchFs, scriptFs, testFs)
 }
 
-// Turn pure experimental rows into ordinary runner command jobs, keeping submission order.
+// Turn pure library rows into ordinary runner command jobs, keeping submission order.
 // local
-func xrtExpCmdJobs(repo string, envPairs any, cwd any, specs []expManifest.Xrtexpjobspec, acc []XrtJob) []XrtJob {
+func xrtLibCmdJobs(repo string, envPairs any, cwd any, specs []expManifest.Xrtlibjobspec, acc []XrtJob) []XrtJob {
 	if (specs == nil) {
 		return reverse(acc)
 	} else {
@@ -2898,16 +2897,16 @@ func xrtExpCmdJobs(repo string, envPairs any, cwd any, specs []expManifest.Xrtex
 			cwd,
 			nil,
 		)
-		return xrtExpCmdJobs(repo, envPairs, cwd, alTail(specs), alCons(job, acc))
+		return xrtLibCmdJobs(repo, envPairs, cwd, alTail(specs), alCons(job, acc))
 	}
 }
 
-// Add the experimental compression gates after the regular test wave.
+// Add the library compression gates after the regular test wave.
 func xrtCompressionJobs(cfg any) any {
 	repo := alGet(cfg, "repo")
 	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
 	env := []any{alCons("PATH", alGet(cfg, "script-path"))}
-	return xrtExpCmdJobs(repo, env, wd, expManifest.xrtCompressionManifest(), nil)
+	return xrtLibCmdJobs(repo, env, wd, expManifest.xrtCompressionManifest(), nil)
 }
 
 // Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
@@ -3334,7 +3333,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 	return append(
 		xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b),
 		append(
-			xrtExpCmdJobs(repo, envS, wd, expManifest.xrtWave1ExpJobs(), nil),
+			xrtLibCmdJobs(repo, envS, wd, expManifest.xrtWave1LibJobs(), nil),
 			xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles),
 		),
 	)

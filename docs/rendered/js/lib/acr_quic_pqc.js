@@ -22,7 +22,7 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 
 // import acr_quic_crypto as qc
 
-// import exp.crypto_secret as cs
+// import crypto_secret as cs
 
 // export: quic-mldsa-server-config, quic-new-mldsa-server-config, quic-secret-vault, quic-ku-vault-next!, quic-vault-packet-keys, quic-vault-scrub-all!
 
