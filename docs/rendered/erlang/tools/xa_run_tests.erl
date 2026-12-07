@@ -2737,6 +2737,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/sph_xpbd/alien_arm.aln",
+        "bench/sph_xpbd/run.aln",
         "bench/color_cie/alien_arm.aln",
         "bench/color_cie/run.aln",
         "bench/mvg/alien_arm.aln",
@@ -2948,6 +2950,8 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_sph_xpbd_test.aln",
+        "tests/exp_sph_xpbd_edge_test.aln",
         "tests/exp_color_cie_test.aln",
         "tests/exp_color_cie_edge_test.aln",
         "tests/exp_mvg_sfm_test.aln",
@@ -4068,6 +4072,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 % local
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
+        xrt_cmd_job(
+            "exp-sph-xpbd-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sph_xpbd"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job(
             "exp-color-cie-test",
             "",
