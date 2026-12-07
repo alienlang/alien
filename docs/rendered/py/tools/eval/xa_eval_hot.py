@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -486,22 +488,23 @@ def xae_recv_match_first_arm_d(pcls, msg, menv, lenv, genv, is_adt, sk_rev, q, q
         if (res is None):
             return xae_recv_match_first_arm_d(tail(pcls), msg, menv, lenv, genv, is_adt, sk_rev, q, q0ok, d)
         else:
+            alenv, ng0 = xae_t18_finish_arm_d(tail(res), lenv, genv, d)
             mg = (
-                map_put(genv, 16, 1)
-                if (al_num_eq(xae_genv_hot_redef(genv), 0) and al_truthy(xae_lenv_has_hot_bi_p(tail(res), lenv)))
-                else genv
+                map_put(ng0, 16, 1)
+                if (al_num_eq(xae_genv_hot_redef(ng0), 0) and al_truthy(xae_lenv_has_hot_bi_p(alenv, lenv)))
+                else ng0
             )
             if (not al_truthy(hasg)):
-                return (cons(tail(res), body), mg, sk_rev, q, None, q0ok)
+                return (cons(alenv, body), mg, sk_rev, q, None, q0ok)
             else:
                 saved = xae_rev_append(sk_rev, cons(menv, q))
                 __xa_recv_stash_put(saved)
-                gv, ng = xae_eval_nt_d(guard, tail(res), mg, d)
+                gv, ng = xae_eval_nt_d(guard, alenv, mg, d)
                 post = __xa_recv_stash_take()
                 nq0ok = (q0ok if al_eq(post, saved) else None)
                 nsk, nq, stolen = xae_recv_reconcile(post, saved, menv, sk_rev, q)
                 if al_truthy(gv):
-                    return (cons(tail(res), body), ng, nsk, nq, stolen, nq0ok)
+                    return (cons(alenv, body), ng, nsk, nq, stolen, nq0ok)
                 elif al_truthy(stolen):
                     return (None, ng, nsk, nq, True, nq0ok)
                 else:
@@ -1130,9 +1133,10 @@ def xae_eval_match_d(args, lenv, genv, d: int):
     else:
         scrut, ng1 = xae_eval_nt_d(head(args), lenv, genv, d)
         cls = tail(args)
-        is_adt = xae_is_adt_match_p(cls, xae_genv_structs(ng1))
-        xae_validate_match_clauses(cls, ng1, is_adt)
-        return xae_eval_match_clauses_d(scrut, cls, lenv, ng1, is_adt, d)
+        smap = xae_genv_structs(ng1)
+        mode = (sym("typed") if al_truthy(xae_t18_typed_match_p(cls, smap)) else xae_is_adt_match_p(cls, smap))
+        xae_validate_match_clauses(cls, ng1, mode, xae_t18_lenv_tpset(lenv))
+        return xae_eval_match_clauses_d(scrut, cls, lenv, ng1, mode, d)
 
 # Dispatch internal builtin names after evaluating operands in order.
 # local
@@ -1316,6 +1320,10 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_eval_match_d(args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("recv-match")):
         return xae_eval_recv_match_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, sym("if-some")) or al_equal(__xar_case_k, sym("when-some")):
+        return xae_t18_eval_some_d(string_downcase(str(hd)), args, lenv, genv, d)
+    elif al_equal(__xar_case_k, sym("if-match")) or al_equal(__xar_case_k, sym("when-match")):
+        return xae_t18_eval_ifmatch_d(string_downcase(str(hd)), args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("module")):
         return xae_raise("Module error: module must be at top level")
     elif al_equal(__xar_case_k, sym("import")):
@@ -1541,62 +1549,74 @@ def xae_thread_bad_head_p(hn):
                                             (
                                                 al_equal(hn, "recv-match") or
                                                 (
-                                                    al_equal(hn, "let") or
+                                                    al_equal(hn, "if-some") or
                                                     (
-                                                        al_equal(hn, "let*") or
+                                                        al_equal(hn, "when-some") or
                                                         (
-                                                            al_equal(hn, "par-let") or
+                                                            al_equal(hn, "if-match") or
                                                             (
-                                                                al_equal(hn, "mv-let") or
+                                                                al_equal(hn, "when-match") or
                                                                 (
-                                                                    al_equal(hn, "bind") or
+                                                                    al_equal(hn, "let") or
                                                                     (
-                                                                        al_equal(hn, "lambda") or
+                                                                        al_equal(hn, "let*") or
                                                                         (
-                                                                            al_equal(hn, "progn") or
+                                                                            al_equal(hn, "par-let") or
                                                                             (
-                                                                                al_equal(hn, "and") or
+                                                                                al_equal(hn, "mv-let") or
                                                                                 (
-                                                                                    al_equal(hn, "or") or
+                                                                                    al_equal(hn, "bind") or
                                                                                     (
-                                                                                        al_equal(hn, "def") or
+                                                                                        al_equal(hn, "lambda") or
                                                                                         (
-                                                                                            al_equal(hn, "defun") or
+                                                                                            al_equal(hn, "progn") or
                                                                                             (
-                                                                                                al_equal(hn, "def-") or
+                                                                                                al_equal(hn, "and") or
                                                                                                 (
-                                                                                                    al_equal(hn, "defun-local") or
+                                                                                                    al_equal(hn, "or") or
                                                                                                     (
-                                                                                                        al_equal(hn, "struct") or
+                                                                                                        al_equal(hn, "def") or
                                                                                                         (
-                                                                                                            al_equal(hn, "defstruct") or
+                                                                                                            al_equal(hn, "defun") or
                                                                                                             (
-                                                                                                                al_equal(hn, "data") or
+                                                                                                                al_equal(hn, "def-") or
                                                                                                                 (
-                                                                                                                    al_equal(hn, "module") or
+                                                                                                                    al_equal(hn, "defun-local") or
                                                                                                                     (
-                                                                                                                        al_equal(hn, "trait") or
+                                                                                                                        al_equal(hn, "struct") or
                                                                                                                         (
-                                                                                                                            al_equal(hn, "impl") or
+                                                                                                                            al_equal(hn, "defstruct") or
                                                                                                                             (
-                                                                                                                                al_equal(hn, "import") or
+                                                                                                                                al_equal(hn, "data") or
                                                                                                                                 (
-                                                                                                                                    al_equal(hn, "export") or
+                                                                                                                                    al_equal(hn, "module") or
                                                                                                                                     (
-                                                                                                                                        al_equal(hn, "setq") or
+                                                                                                                                        al_equal(hn, "trait") or
                                                                                                                                         (
-                                                                                                                                            al_equal(hn, "defvar") or
+                                                                                                                                            al_equal(hn, "impl") or
                                                                                                                                             (
-                                                                                                                                                al_equal(hn, "while") or
+                                                                                                                                                al_equal(hn, "import") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(hn, "with-arena") or
+                                                                                                                                                    al_equal(hn, "export") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(hn, "catch-return") or
+                                                                                                                                                        al_equal(hn, "setq") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(hn, "return-val") or
+                                                                                                                                                            al_equal(hn, "defvar") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(hn, "values") or
-                                                                                                                                                                (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>")))
+                                                                                                                                                                al_equal(hn, "while") or
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(hn, "with-arena") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(hn, "catch-return") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(hn, "return-val") or
+                                                                                                                                                                            (
+                                                                                                                                                                                al_equal(hn, "values") or
+                                                                                                                                                                                (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>")))
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
                                                                                                                                                     )

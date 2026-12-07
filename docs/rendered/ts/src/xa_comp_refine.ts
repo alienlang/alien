@@ -3104,7 +3104,7 @@ export function xaRefDesugarIf(forms: unknown, ifm: unknown): unknown {
   } else {
     const bt = xaRefBuildTabs(forms, ft);
     const top = xaRefRwTop(forms, nth(0n, bt), nth(1n, bt), null);
-    return xaRefCtrAddHelpers(xaRefRwLams(top, nth(0n, bt), nth(1n, bt), null));
+    return xaMpatRefMark(xaRefCtrAddHelpers(xaRefRwLams(top, nth(0n, bt), nth(1n, bt), null)), nth(0n, bt));
   }
 }
 

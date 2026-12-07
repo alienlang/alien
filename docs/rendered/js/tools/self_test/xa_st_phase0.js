@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 108 fns, 0 structs | 11 effectful]
+// [Alien pure view (js) | 117 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1676,6 +1676,145 @@ function xatPhase0ModlistSync(root) {
   }
 }
 
+/**
+ * Wave-T18 Stage-0 source guard: compiler modules may not use record or type patterns, the four optional binding
+ * forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
+ */
+/** @caps !fs-ro */
+function xatPhase0T18Selfcheck(root) {
+  if ((!(al_truthy(xatStatExists(xatPathJoin(root, "Makefile")))))) {
+    return null;
+  } else {
+    return xatT18ModsLoop(root, xatCompilerModules());
+  }
+}
+
+/** Scans each compiler module in turn for a Wave-T18 form. */
+// local
+/** @caps !fs-ro */
+function xatT18ModsLoop(root, mods) {
+  if ((mods === null)) {
+    return null;
+  } else {
+    const rel = ("src/" + head(mods) + ".aln");
+    const hit = xatT18Scan(xaStdParseLisp(readFile(xatPathJoin(root, rel))), 0n);
+    if ((hit === null)) {
+      return xatT18ModsLoop(root, tail(mods));
+    } else {
+      return (rel + ": " + hit);
+    }
+  }
+}
+
+/** True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use. */
+// local
+/** @param {string} s @returns {boolean} */
+function xatT18BadSymP(s) {
+  return xatMemberStrP(s, [
+    "if-some",
+    "when-some",
+    "if-match",
+    "when-match",
+    "pack-dyn",
+    "&vec",
+    "&map",
+    "&record",
+    "&strbuf",
+    "&i64-vec",
+    "&f64-vec",
+    "&f32-vec",
+    "&i32-vec",
+    "&u8-vec"
+  ]);
+}
+
+/** True when `s` is `equal` to an element of `xs`. */
+// local
+/** @param {string} s @param {readonly string[]} xs @returns {boolean} */
+function xatMemberStrP(s, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(s, head(xs))) {
+    return true;
+  } else {
+    return xatMemberStrP(s, tail(xs));
+  }
+}
+
+/** Lowercased head name of a list form, or "". */
+// local
+function xatT18Head(x) {
+  if ((pairp(x) && symbolp(head(x)) && (!(head(x) === null)))) {
+    return stringDowncase(al_str(head(x)));
+  } else {
+    return "";
+  }
+}
+
+/** True when a `match` clause list holds a record or type pattern at any depth of a clause pattern. */
+// local
+function xatT18ClsRichP(cls) {
+  if ((pairp(cls) === null)) {
+    return null;
+  } else if ((pairp(head(cls)) && al_truthy(xatT18PatRichP([head(head(cls))])))) {
+    return true;
+  } else {
+    return xatT18ClsRichP(tail(cls));
+  }
+}
+
+/** Explicit-stack scan of patterns for a `record` or `:` head (quoted data skipped). */
+// local
+function xatT18PatRichP(stk) {
+  if ((stk === null)) {
+    return null;
+  } else if ((pairp(head(stk)) === null)) {
+    return xatT18PatRichP(tail(stk));
+  } else if (al_truthy(xatMemberStrP(xatT18Head(head(stk)), ["record", ":"]))) {
+    return true;
+  } else if (al_truthy(xatMemberStrP(xatT18Head(head(stk)), ["quote", "__xa_vec_lit"]))) {
+    return xatT18PatRichP(tail(stk));
+  } else {
+    return xatT18PatRichP(xatT18Push(tail(head(stk)), tail(stk)));
+  }
+}
+
+/** Pushes the elements of a (possibly dotted) list. */
+// local
+function xatT18Push(xs, stk) {
+  if (pairp(xs)) {
+    return xatT18Push(tail(xs), cons(head(xs), stk));
+  } else if ((xs === null)) {
+    return stk;
+  } else {
+    return cons(xs, stk);
+  }
+}
+
+/** Explicit-stack scan of forms: a banned symbol anywhere outside quoted data, or a rich `match` clause pattern. */
+// local
+function xatT18Scan(stk, n) {
+  if ((stk === null)) {
+    return null;
+  } else if (symbolp(head(stk))) {
+    if (((!(head(stk) === null)) && al_truthy(xatT18BadSymP(stringDowncase(al_str(head(stk))))))) {
+      return ("Wave-T18 form " + al_str(head(stk)) + " is not allowed in a Stage-0 compiler module");
+    } else {
+      return xatT18Scan(tail(stk), n);
+    }
+  } else if ((pairp(head(stk)) === null)) {
+    return xatT18Scan(tail(stk), n);
+  } else if (al_truthy(xatMemberStrP(xatT18Head(head(stk)), ["quote", "__xa_vec_lit"]))) {
+    return xatT18Scan(tail(stk), n);
+  } else if ((al_equal(xatT18Head(head(stk)), "match") &&
+    pairp(tail(head(stk))) &&
+    al_truthy(xatT18ClsRichP(tail(tail(head(stk))))))) {
+    return "a record or type pattern is not allowed in a Stage-0 compiler module";
+  } else {
+    return xatT18Scan(xatT18Push(head(stk), tail(stk)), (n + 1n));
+  }
+}
+
 /** Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text. */
 // local
 function xatSlRt(maxw, files, funcs) {
@@ -2088,7 +2227,7 @@ function xatRunPhase0(cfg) {
               ? null
               : xatPhase0ModlistSync(root)
           );
-          const sizeErr = (
+          const t18Err = (
             (al_truthy(dups) ||
               al_truthy(w12Sc) ||
               al_truthy(t7Sc) ||
@@ -2101,6 +2240,23 @@ function xatRunPhase0(cfg) {
               al_truthy(embedErr) ||
               al_truthy(rgErr) ||
               al_truthy(mlErr))
+              ? null
+              : xatPhase0T18Selfcheck(root)
+          );
+          const sizeErr = (
+            (al_truthy(dups) ||
+              al_truthy(w12Sc) ||
+              al_truthy(t7Sc) ||
+              al_truthy(t9aSc) ||
+              al_truthy(t9bSc) ||
+              al_truthy(t9cSc) ||
+              al_truthy(t11Sc) ||
+              al_truthy(slSc) ||
+              al_truthy(objErr) ||
+              al_truthy(embedErr) ||
+              al_truthy(rgErr) ||
+              al_truthy(mlErr) ||
+              al_truthy(t18Err))
               ? null
               : xatPhase0SizeLint(root)
           );
@@ -2118,6 +2274,7 @@ function xatRunPhase0(cfg) {
               al_truthy(embedErr) ||
               al_truthy(rgErr) ||
               al_truthy(mlErr) ||
+              al_truthy(t18Err) ||
               al_truthy(sizeErr))
               ? null
               : xatPhase0InitPrefix(comp)
@@ -2147,6 +2304,8 @@ function xatRunPhase0(cfg) {
             return ("Phase 0 regress corpus lint: " + rgErr);
           } else if (al_truthy(mlErr)) {
             return ("Phase 0 compiler module-list parity: " + mlErr);
+          } else if (al_truthy(t18Err)) {
+            return ("Phase 0 Wave-T18 Stage-0 source guard: " + t18Err);
           } else if (al_truthy(sizeErr)) {
             return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + sizeErr);
           } else if (stringp(ip)) {

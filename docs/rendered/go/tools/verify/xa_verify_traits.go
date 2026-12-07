@@ -4548,7 +4548,8 @@ func xanT9cRmapSops(keys any, sops any, rmap any) any {
 func xanPrepareForms(rawForms0 any) any {
 	structForms := xanNormStructForms(rawForms0, nil)
 	return xanLetOk(
-		(nforms(func() any { if alTruthy(xanMnormNeededP(structForms, nil)) { return xanMnormEval(structForms, nil) }; return alCons(true, structForms) }()))(
+		t18f(xanT18aDesugar(structForms))(
+			nforms(func() any { if alTruthy(xanMnormNeededP(t18f, nil)) { return xanMnormEval(t18f, nil) }; return alCons(true, t18f) }()),
 			flat(xanFlattenModules(nforms)),
 			threaded(xanExpandThreadForms(flat)),
 			t15f(xanT15Desugar(threaded)),

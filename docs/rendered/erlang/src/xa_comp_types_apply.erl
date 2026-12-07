@@ -2075,9 +2075,10 @@ xa_gtyp_eval_discard_args(Args, Env, Kstk, State, Dyn) ->
     end.
 
 %% `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
-%% emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+%% emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 xa_gtyp_mfld_spec(Args) ->
     case ((is_list(Args) andalso Args =/= []) andalso
+        al_null(xa_mty_marker_spec(Args)) andalso
         al_null(al_car(Args)) andalso
         al_pairp(al_cdr(Args)) andalso
         al_pairp(al_cdr(al_cdr(Args))) andalso
@@ -2146,93 +2147,96 @@ xa_gtyp_eval_mfld(Rhs, Spec, Env, Kstk, State, Dyn) ->
 %% Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 %% preserving parameter static types across contract snapshot wrappers.
 xa_gtyp_eval_uniq(Args, Env, Kstk, State, Dyn) ->
-    case al_truthy(xa_gtyp_mfld_spec(Args)) of
-        true -> xa_gtyp_eval_mfld(al_nth(1, Args), xa_gtyp_mfld_spec(Args), Env, Kstk, State, Dyn);
-        false -> case (al_pairp(al_cdr(Args)) andalso
-            al_pairp(al_cdr(al_cdr(Args))) andalso
-            al_truthy(xa_cc_copy_tag_p(al_nth(2, Args)))) of
-            true -> xa_gtyp_eval(al_nth(1, al_nth(2, Args)), Env, Kstk, State, Dyn);
+    case al_truthy(xa_mty_marker_spec(Args)) of
+        true -> xa_mty_eval(xa_mty_marker_spec(Args), Args, Env, Kstk, State, Dyn);
+        false -> case al_truthy(xa_gtyp_mfld_spec(Args)) of
+            true -> xa_gtyp_eval_mfld(al_nth(1, Args), xa_gtyp_mfld_spec(Args), Env, Kstk, State, Dyn);
             false -> case (al_pairp(al_cdr(Args)) andalso
                 al_pairp(al_cdr(al_cdr(Args))) andalso
-                al_pairp(al_nth(2, Args)) andalso
-                (al_car(al_nth(2, Args)) =:= quote) andalso
-                al_pairp(al_cdr(al_nth(2, Args)))) of
-                true -> Rawt = al_nth(1, al_nth(2, Args)),
-                Declt = xa_gtyp_raw_eval(Rawt, al_at(State, 7), al_at(State, 3), nil),
-                Rhs = al_nth(1, Args),
-                case ((is_list(Declt) andalso Declt =/= []) andalso
-                    (al_car(Declt) =:= "fn") andalso
-                    (is_list(Rhs) andalso Rhs =/= []) andalso
-                    is_atom(al_car(Rhs)) andalso
-                    (al_str(al_car(Rhs)) =:= "lambda") andalso
-                    al_pairp(al_cdr(Rhs))) of
-                    true -> Lh = xa_parse_lambda_hdr(al_cdr(Rhs)),
-                    Rawps = al_nth(0, Lh),
-                    Hasret = al_nth(2, Lh),
-                    Rawret = al_nth(3, Lh),
-                    Lbody = al_nth(4, Lh),
-                    Fps = al_nth(1, Declt),
-                    Fret = al_nth(2, Declt),
-                    Deff = xa_gtyp_fn_eff(Declt),
-                    case (not (xa_list_len(Rawps) =:= xa_list_len(Fps))) of
-                        true -> error(("Type error in " ++ (al_at(State, 0) ++ (": let binding expected " ++ (xa_gtyp_fmt_eval(Declt, al_car(Dyn), nil) ++ (", got " ++ (al_str(xa_list_len(Rawps)) ++ "-arg lambda")))))));
-                        false ->
-                            Br = xa_gtyp_bind_lam_expected(Rawps, Fps, Env, State, Dyn),
-                            Nenv = al_car(Br),
-                            Dyn0 = al_cdr(Br),
-                            Leff = xa_gtyp_lam_eff_body(Lbody, Nenv, State, al_car(Dyn0)),
-                            _Efchk = case ((not (Deff =:= nil orelse Deff =:= [])) andalso (not al_truthy(xa_gtyp_eff_sub_p(Leff, Deff)))) of
-                                true -> error(("Capability error in " ++ (al_at(State, 0) ++ (": function effect " ++ (xa_gtyp_fmt_eff(Leff) ++ (" exceeds expected " ++ xa_gtyp_fmt_eff(Deff)))))));
-                                false -> true
-                            end,
-                            Dyn1 = case al_truthy(Hasret) of
-                                true ->
-                                    _Rv = xa_gtyp_validate_body_type(Rawret, State),
-                                    Dret = xa_gtyp_raw_eval(Rawret, al_at(State, 7), al_at(State, 3), nil),
-                                    D1 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(Lbody, Nenv, Dret, nil), State, Dyn0),
-                                    Ur = xa_gtyp_unify_one(Dret, Fret, D1),
-                                    case al_truthy(al_car(Ur)) of
-                                        true -> al_cdr(Ur);
-                                        false -> error(("Type error in " ++ (al_at(State, 0) ++ (": let binding expected return " ++ (xa_gtyp_fmt_eval(Fret, al_car(D1), nil) ++ (", got " ++ xa_gtyp_fmt_eval(Dret, al_car(D1), nil)))))))
-                                    end;
-                                false -> xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(Lbody, Nenv, Fret, nil), State, Dyn0)
-                            end,
-                            xa_gtyp_cont(xa_gtyp_resolve_eval(Declt, al_car(Dyn1), nil), Env, Kstk, State, Dyn1)
-                    end;
-                    false -> case ((is_list(Declt) andalso Declt =/= []) andalso
+                al_truthy(xa_cc_copy_tag_p(al_nth(2, Args)))) of
+                true -> xa_gtyp_eval(al_nth(1, al_nth(2, Args)), Env, Kstk, State, Dyn);
+                false -> case (al_pairp(al_cdr(Args)) andalso
+                    al_pairp(al_cdr(al_cdr(Args))) andalso
+                    al_pairp(al_nth(2, Args)) andalso
+                    (al_car(al_nth(2, Args)) =:= quote) andalso
+                    al_pairp(al_cdr(al_nth(2, Args)))) of
+                    true -> Rawt = al_nth(1, al_nth(2, Args)),
+                    Declt = xa_gtyp_raw_eval(Rawt, al_at(State, 7), al_at(State, 3), nil),
+                    Rhs = al_nth(1, Args),
+                    case ((is_list(Declt) andalso Declt =/= []) andalso
                         (al_car(Declt) =:= "fn") andalso
-                        al_truthy(xa_gtyp_tail_lambda_p([Rhs]))) of
-                        true -> Dyn1_1 = xa_gtyp_chk_loop([[Rhs, Env, Declt]], State, Dyn),
-                        xa_gtyp_cont(xa_gtyp_resolve_eval(Declt, al_car(Dyn1_1), nil), Env, Kstk, State, Dyn1_1);
-                        false -> case ((not (Declt =:= nil orelse Declt =:= [])) andalso
-                            (is_list(Rhs) andalso Rhs =/= []) andalso
-                            is_atom(al_car(Rhs)) andalso
-                            al_null(xa_gtrec_top_rec_p(Declt, al_car(Dyn))) andalso
-                            (al_truthy(xa_str_in(al_str(al_car(Rhs)), "if", "cond", "case", "progn", "let", "let*", "mv-let")) orelse
-                                ((al_str(al_car(Rhs)) =:= "lambda") andalso
-                                    al_truthy(begin
-                                        U = xa_gtyp_unwrap_opt(Declt, al_car(Dyn)),
-                                        ((is_list(U) andalso U =/= []) andalso (al_car(U) =:= "fn"))
-                                    end)) orelse
-                                ((al_str(al_car(Rhs)) =:= "vec") andalso
-                                    al_truthy(begin
-                                        U_1 = xa_gtyp_unwrap_opt(Declt, al_car(Dyn)),
-                                        ((is_list(U_1) andalso U_1 =/= []) andalso
-                                            (al_car(U_1) =:= "g") andalso
-                                            (al_nth(1, U_1) =:= "tuple"))
-                                    end)) orelse
-                                ((al_str(al_car(Rhs)) =:= "values") andalso
-                                    (is_list(Declt) andalso Declt =/= []) andalso
-                                    (al_car(Declt) =:= "values")))) of
-                            true -> Dyn1_2 = xa_gtyp_chk_loop([[Rhs, Env, Declt]], State, Dyn),
-                            xa_gtyp_cont(xa_gtyp_resolve_eval(Declt, al_car(Dyn1_2), nil), Env, Kstk, State, Dyn1_2);
-                            false -> xa_gtyp_eval(Rhs, Env, al_cons(al_vec([11, Declt, Env, Rhs]), Kstk), State, Dyn)
+                        (is_list(Rhs) andalso Rhs =/= []) andalso
+                        is_atom(al_car(Rhs)) andalso
+                        (al_str(al_car(Rhs)) =:= "lambda") andalso
+                        al_pairp(al_cdr(Rhs))) of
+                        true -> Lh = xa_parse_lambda_hdr(al_cdr(Rhs)),
+                        Rawps = al_nth(0, Lh),
+                        Hasret = al_nth(2, Lh),
+                        Rawret = al_nth(3, Lh),
+                        Lbody = al_nth(4, Lh),
+                        Fps = al_nth(1, Declt),
+                        Fret = al_nth(2, Declt),
+                        Deff = xa_gtyp_fn_eff(Declt),
+                        case (not (xa_list_len(Rawps) =:= xa_list_len(Fps))) of
+                            true -> error(("Type error in " ++ (al_at(State, 0) ++ (": let binding expected " ++ (xa_gtyp_fmt_eval(Declt, al_car(Dyn), nil) ++ (", got " ++ (al_str(xa_list_len(Rawps)) ++ "-arg lambda")))))));
+                            false ->
+                                Br = xa_gtyp_bind_lam_expected(Rawps, Fps, Env, State, Dyn),
+                                Nenv = al_car(Br),
+                                Dyn0 = al_cdr(Br),
+                                Leff = xa_gtyp_lam_eff_body(Lbody, Nenv, State, al_car(Dyn0)),
+                                _Efchk = case ((not (Deff =:= nil orelse Deff =:= [])) andalso (not al_truthy(xa_gtyp_eff_sub_p(Leff, Deff)))) of
+                                    true -> error(("Capability error in " ++ (al_at(State, 0) ++ (": function effect " ++ (xa_gtyp_fmt_eff(Leff) ++ (" exceeds expected " ++ xa_gtyp_fmt_eff(Deff)))))));
+                                    false -> true
+                                end,
+                                Dyn1 = case al_truthy(Hasret) of
+                                    true ->
+                                        _Rv = xa_gtyp_validate_body_type(Rawret, State),
+                                        Dret = xa_gtyp_raw_eval(Rawret, al_at(State, 7), al_at(State, 3), nil),
+                                        D1 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(Lbody, Nenv, Dret, nil), State, Dyn0),
+                                        Ur = xa_gtyp_unify_one(Dret, Fret, D1),
+                                        case al_truthy(al_car(Ur)) of
+                                            true -> al_cdr(Ur);
+                                            false -> error(("Type error in " ++ (al_at(State, 0) ++ (": let binding expected return " ++ (xa_gtyp_fmt_eval(Fret, al_car(D1), nil) ++ (", got " ++ xa_gtyp_fmt_eval(Dret, al_car(D1), nil)))))))
+                                        end;
+                                    false -> xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(Lbody, Nenv, Fret, nil), State, Dyn0)
+                                end,
+                                xa_gtyp_cont(xa_gtyp_resolve_eval(Declt, al_car(Dyn1), nil), Env, Kstk, State, Dyn1)
+                        end;
+                        false -> case ((is_list(Declt) andalso Declt =/= []) andalso
+                            (al_car(Declt) =:= "fn") andalso
+                            al_truthy(xa_gtyp_tail_lambda_p([Rhs]))) of
+                            true -> Dyn1_1 = xa_gtyp_chk_loop([[Rhs, Env, Declt]], State, Dyn),
+                            xa_gtyp_cont(xa_gtyp_resolve_eval(Declt, al_car(Dyn1_1), nil), Env, Kstk, State, Dyn1_1);
+                            false -> case ((not (Declt =:= nil orelse Declt =:= [])) andalso
+                                (is_list(Rhs) andalso Rhs =/= []) andalso
+                                is_atom(al_car(Rhs)) andalso
+                                al_null(xa_gtrec_top_rec_p(Declt, al_car(Dyn))) andalso
+                                (al_truthy(xa_str_in(al_str(al_car(Rhs)), "if", "cond", "case", "progn", "let", "let*", "mv-let")) orelse
+                                    ((al_str(al_car(Rhs)) =:= "lambda") andalso
+                                        al_truthy(begin
+                                            U = xa_gtyp_unwrap_opt(Declt, al_car(Dyn)),
+                                            ((is_list(U) andalso U =/= []) andalso (al_car(U) =:= "fn"))
+                                        end)) orelse
+                                    ((al_str(al_car(Rhs)) =:= "vec") andalso
+                                        al_truthy(begin
+                                            U_1 = xa_gtyp_unwrap_opt(Declt, al_car(Dyn)),
+                                            ((is_list(U_1) andalso U_1 =/= []) andalso
+                                                (al_car(U_1) =:= "g") andalso
+                                                (al_nth(1, U_1) =:= "tuple"))
+                                        end)) orelse
+                                    ((al_str(al_car(Rhs)) =:= "values") andalso
+                                        (is_list(Declt) andalso Declt =/= []) andalso
+                                        (al_car(Declt) =:= "values")))) of
+                                true -> Dyn1_2 = xa_gtyp_chk_loop([[Rhs, Env, Declt]], State, Dyn),
+                                xa_gtyp_cont(xa_gtyp_resolve_eval(Declt, al_car(Dyn1_2), nil), Env, Kstk, State, Dyn1_2);
+                                false -> xa_gtyp_eval(Rhs, Env, al_cons(al_vec([11, Declt, Env, Rhs]), Kstk), State, Dyn)
+                            end
                         end
+                    end;
+                    false -> case al_pairp(al_cdr(Args)) of
+                        true -> xa_gtyp_eval(al_nth(1, Args), Env, Kstk, State, Dyn);
+                        false -> xa_gtyp_cont(nil, Env, Kstk, State, Dyn)
                     end
-                end;
-                false -> case al_pairp(al_cdr(Args)) of
-                    true -> xa_gtyp_eval(al_nth(1, Args), Env, Kstk, State, Dyn);
-                    false -> xa_gtyp_cont(nil, Env, Kstk, State, Dyn)
                 end
             end
         end

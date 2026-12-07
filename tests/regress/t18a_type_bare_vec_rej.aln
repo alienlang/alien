@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: A bare vec member is no subtype of (vec str): narrowing any to vec, then to (vec str), is rejected.
+(def bad ((v any)) -> str
+  (match v
+    ((: v1 vec) (match v1 ((: xs (vec str)) (cat (at xs 0) "!"))))
+    (_ "ok")))
+(def main () -> str (bad (vec 12345)))

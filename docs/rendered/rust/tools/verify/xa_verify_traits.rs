@@ -4022,13 +4022,14 @@ pub fn xan_t9c_rmap_sops(keys: Val, sops: Val, rmap: Val) -> Val {
 pub fn xan_prepare_forms(raw_forms0: Val) -> Val {
     let struct_forms = xan_norm_struct_forms(raw_forms0, None);
     xan_let_ok(
-        (nforms(
-            if al_truthy(&(xan_mnorm_needed_p(struct_forms, None))) {
-                xan_mnorm_eval(struct_forms, None)
-            } else {
-                cons(true, struct_forms)
-            }
-        ))(
+        t18f(xan_t18a_desugar(struct_forms))(
+            nforms(
+                if al_truthy(&(xan_mnorm_needed_p(t18f, None))) {
+                    xan_mnorm_eval(t18f, None)
+                } else {
+                    cons(true, t18f)
+                }
+            ),
             flat(xan_flatten_modules(nforms)),
             threaded(xan_expand_thread_forms(flat)),
             t15f(xan_t15_desugar(threaded)),

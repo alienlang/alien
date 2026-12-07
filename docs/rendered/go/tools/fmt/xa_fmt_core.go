@@ -959,6 +959,10 @@ func xafThreadBadHeadP(hn any) any {
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||
+		alEqual(hn, "if-some") ||
+		alEqual(hn, "when-some") ||
+		alEqual(hn, "if-match") ||
+		alEqual(hn, "when-match") ||
 		alEqual(hn, "let") ||
 		alEqual(hn, "let*") ||
 		alEqual(hn, "par-let") ||

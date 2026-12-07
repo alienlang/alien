@@ -3005,7 +3005,21 @@ export function xalCheckMatchDupsLoop(stk: unknown, tenv: unknown): unknown {
         } else {
           const hadt = xalMatchHasAdtP(cls, vmap);
           return xalLetOk(
-            (wfr(xalCheckAdtPatWf(tail(er), hadt, vmap, smap)))(exr(xalMatchExhaustStep(tail(er), hadt, null, null, null, null, null, null, null, new Map(), null, true, tenv))),
+            (wfr(
+              (
+                al_truthy(xalT18aTypedClsP(cls))
+                  ? cons(true, null)
+                  : xalCheckAdtPatWf(tail(er), hadt, vmap, smap)
+              )
+            ))(
+              exr(
+                (
+                  al_truthy(xalT18aTypedClsP(cls))
+                    ? cons(true, null)
+                    : xalMatchExhaustStep(tail(er), hadt, null, null, null, null, null, null, null, new Map(), null, true, tenv)
+                )
+              )
+            ),
             (() => {
               const stk1 = cons(head(tail(expr)), rem);
               return xalLetOk(

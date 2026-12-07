@@ -1116,7 +1116,9 @@ func xarKtRenderCond(expr any, env any, stbl any) string {
 	local := (!(alGet(xarEnvRmap(env), hn) == nil))
 	args := func() any { if pairp(expr) { return alTail(expr) }; return nil }()
 	n := xarProperListLen(args)
-	if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
+	if alTruthy(xarT18PredicateP(expr)) {
+		return xarT18Expr(expr, env, stbl, "kotlin")
+	} else if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
 		inner := alHead(args)
 		if (pairp(inner) &&
 			symbolp(alHead(inner)) &&
@@ -1743,7 +1745,9 @@ func xarKtRenderBuiltinExpr(expr any, env any, stbl any) string {
 
 // Render any Alien expression in value position to an idiomatic Kotlin expression string.
 func xarKtRenderExpr(expr any, env any, stbl any) string {
-	if (expr == nil) {
+	if alTruthy(xarT18MarkerP(expr)) {
+		return xarT18Expr(expr, env, stbl, "kotlin")
+	} else if (expr == nil) {
 		return "null"
 	} else if (alEq(expr, true) && (alGet(xarEnvRmap(env), "t") == nil)) {
 		return "true"

@@ -683,6 +683,10 @@ func xafEmitListNode(src any, nd any, col any) any {
 			return xafT15EmitRecord(src, nd, hdS, args, trail, col)
 		} else if alEq(alVecGetOr(nd, 6, nil), alSym("t15-where-hdr")) {
 			return xafT15EmitWhereHdr(src, nd, col)
+		} else if alEq(alVecGetOr(nd, 6, nil), alSym("t18-ty-pat")) {
+			return xafT18EmitTyPat(src, nd, hdS, args, trail, col)
+		} else if alEq(alVecGetOr(nd, 6, nil), alSym("t18-bind-form")) {
+			return xafT18EmitBindForm(src, nd, hdS, hn, args, trail, col)
 		} else {
 			return xafEmitListDefault(src, nd, hdS, args, trail, col)
 		}
