@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 12 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1689,6 +1689,18 @@ func xaObjNoLoopVecFns(fns any, acc any) any {
 	}
 }
 
+// Test hook (`--call xa-obj-wasm-nosimd-check-cli -- IN.air`): compile every function of the AIR-L module in IN.air
+// with the wasm32 backend under --wasm-no-simd, so an explicit SIMD op or a v128 value must fail closed.
+// !caps: (!io !fs-ro)
+func xaObjWasmNosimdCheckCli() any {
+	pr := xaAirParseMod(alHead(xaStdParseLisp(readFile(alHead(xaObjCliAfterDd(sysArgv()))))))
+	m := func() any { if alTruthy(xaAirErrP(pr)) { return func() any { panic(alTail(pr)) }() }; return alTail(pr) }()
+	mc := alPut(alPut(alPut(map[any]any{}, "nogc", map[any]any{}), "fns", map[any]any{}), "wo", alPut(map[any]any{}, "no-simd", true))
+	xaBeWasmCompileFns(xaAirModFuncs(m), nil, nil, true, mc, nil)
+	print("wasm32 --wasm-no-simd: compiled without SIMD")
+	return 0
+}
+
 // Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nurseryBytes any) any {
 	isa := xaTgtIsa(td)
@@ -1906,8 +1918,9 @@ func xaObjCliParse(av any, opts any) any {
 	}
 }
 
-// Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
-// --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+// Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+// --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
+// five, minimal pages unless set).
 func xaObjCliWasmOpt(a any, rest any, opts any) any {
 	wo := func() any {
 		m := alGet(opts, "wasm")
@@ -1920,7 +1933,7 @@ func xaObjCliWasmOpt(a any, rest any, opts any) any {
 	k := alSub(a, 7, alLen(a))
 	if alEqual(k, "min-pages") {
 		raw := func() any { if (rest == nil) { return "" }; return alHead(rest) }()
-		n := func() any { if ((alLen(raw) == 0) || (alLen(raw) > 4)) { return nil }; return xaParseUintUntil(alCat(raw, ":"), 0, alWrap((alLen(raw) + 1)), 58, 0, nil) }()
+		n := func() any { if ((alLen(raw) == 0) || (alLen(raw) > 4) || (!(alEqual(stringFind(raw, ":", 0), -1)))) { return nil }; return xaParseUintUntil(alCat(raw, ":"), 0, alWrap((alLen(raw) + 1)), 58, 0, nil) }()
 		if ((n == nil) || (n < 1) || (n > 4095)) {
 			panic(alCat("--wasm-min-pages expects a page count from 1 to 4095, got: ", raw))
 		} else {
@@ -1929,16 +1942,20 @@ func xaObjCliWasmOpt(a any, rest any, opts any) any {
 	} else if alEqual(k, "embedded") {
 		return xaObjCliParse(
 			rest,
-			alPut(opts, "wasm", alPut(alPut(alPut(alPut(alPut(wo, "min-pages", func() any {
+			alPut(opts, "wasm", alPut(alPut(alPut(alPut(alPut(alPut(wo, "min-pages", func() any {
 				n := alGet(wo, "min-pages")
 				if (n == nil) {
 					return 1
 				} else {
 					return n
 				}
-			}()), "no-eh", true), "no-simd", true), "compact", true), "strip", true)),
+			}()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true)),
 		)
-	} else if (alEqual(k, "no-eh") || alEqual(k, "no-simd") || alEqual(k, "compact") || alEqual(k, "strip")) {
+	} else if (alEqual(k, "no-eh") ||
+		alEqual(k, "no-simd") ||
+		alEqual(k, "no-tail-call") ||
+		alEqual(k, "compact") ||
+		alEqual(k, "strip")) {
 		return xaObjCliParse(rest, alPut(opts, "wasm", alPut(wo, k, true)))
 	} else {
 		panic(alCat("xa-compile-air-obj-cli: unknown option: ", a))
