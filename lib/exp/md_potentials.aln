@@ -1,0 +1,471 @@
+;;; Orthorhombic periodic classical mechanics in consistent user-selected units.
+;;; Packed xyz positions can be unwrapped; periodic bonded terms use local images.
+(module exp.md_potentials
+  (export MdLimits md-limits md-default-limits md-limits-valid? md-lanes md-steps
+          MdModel md-model md-lj-model md-cell-forces md-direct-forces
+          md-box-valid? md-input-valid? md-finite-vector? md-distance-squared)
+  (import result :as r)
+  (import exp.raster_math :as rm)
+  (import exp.ml.math_pure :as math)
+  (import exp.specfn_other :as sf)
+
+  ;; Each workspace and trajectory work count has an explicit hard ceiling.
+  (struct MdLimits (lanes int) (steps int))
+
+  ;; Validate the policy before it can be used to form any allocation size.
+  (def md-limits ((lanes int) (steps int)) -> (r/Result MdLimits str)
+    (if (and (fixnump lanes) (fixnump steps) (fx>= lanes 23) (fx<= lanes 33554432)
+             (fx>= steps 0) (fx<= steps 33554432))
+      (r/Ok (make-mdlimits lanes steps)) (r/Err "md: invalid limits")))
+
+  ;; The default allows 349,518 atoms and bounds every packed vector separately.
+  (def md-default-limits () -> MdLimits (make-mdlimits 1048576 100000))
+
+  ;; Check even hand-built vectors before any typed access to their fields.
+  (def (md-limits-valid? a) ((x a)) -> bool
+    (and (vecp x) (fx= (len x) 3) (eq (at x 0) '__struct_exp.md_potentials/mdlimits)
+         (let ((l (at x 1)) (s (at x 2)))
+           (and (fixnump l) (fixnump s) (fx>= l 23) (fx<= l 33554432) (fx>= s 0) (fx<= s 33554432)))))
+
+  ;; Reify a generic value only after a runtime predicate certifies the field.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Safe lane limit; zero denotes a malformed policy.
+  (def (md-lanes a) ((x a)) -> int
+    (if (and (vecp x) (md-limits-valid? x)) (narrow (at x 1)) 0))
+
+  ;; Safe step limit; callers distinguish a malformed policy with md-limits-valid?.
+  (def (md-steps a) ((x a)) -> int
+    (if (and (vecp x) (md-limits-valid? x)) (narrow (at x 2)) 0))
+
+  ;; The boxed record allows shape and field-kind checks before use on parsed data.
+  (struct MdModel (params f64-vec) (charges f64-vec) (indices i32-vec) (coefficients f64-vec))
+
+  ;; Inline packed floating-lane load in the pair loop.
+  (defmacro lane (v i) `(f64-vec-ref ,v ,i))
+
+  ;; Inline squaring preserves the arithmetic order of both pair enumerators.
+  (defmacro sq (x) `(f64* ,x ,x))
+
+  ;; No compiler-dependent floating-to-bits conversion is needed for finite lanes.
+  (defmacro finite (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Slow fallback distinguishes cancellation from true non-finite input.
+  (def- finite-lanes? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (finite (lane v i)) (finite-lanes? v (fx+ i 1) n))))
+
+  ;; A finite SIMD sum certifies all lanes; scan if the sum itself overflowed.
+  (def md-finite-vector? ((v f64-vec)) -> bool
+    (or (finite (f64-vec-sum v)) (finite-lanes? v 0 (len v))))
+
+  ;; Require representable volume and leave headroom for squared distances.
+  (def md-box-valid? ((box f64-vec)) -> bool
+    (and (fx= (len box) 3)
+         (let ((x (lane box 0)) (y (lane box 1)) (z (lane box 2)))
+           (and (f64> x 1.0e-90) (f64> y 1.0e-90) (f64> z 1.0e-90)
+                (f64< x 1.0e90) (f64< y 1.0e90) (f64< z 1.0e90)))))
+
+  ;; Limit image counts so reducing an unwrapped coordinate preserves useful precision.
+  (def- coordinates? ((q f64-vec) (box f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (let ((x (lane q i)) (y (lane q (fx+ i 1))) (z (lane q (fx+ i 2))))
+          (and (f64< (rm/f64-abs x) (f64* 1.0e12 (lane box 0)))
+               (f64< (rm/f64-abs y) (f64* 1.0e12 (lane box 1)))
+               (f64< (rm/f64-abs z) (f64* 1.0e12 (lane box 2)))
+               (finite x) (finite y) (finite z)
+               (coordinates? q box (fx+ i 3) n)))))
+
+  ;; Shared position boundary leaves room for energy, virial and compensation.
+  (def (md-input-valid? a) ((q f64-vec) (box f64-vec) (lim a)) -> bool
+    (let ((n (len q)) (cap (md-lanes lim)))
+      (and (fixnump cap) (fx> n 0) (fx= (fxmod n 3) 0) (fx<= (fx+ n 20) cap)
+           (md-box-valid? box) (coordinates? q box 0 n))))
+
+  ;; Precondition: distance comes from two coordinates already in [0,L).
+  (defmacro image (a b l)
+    `(let* ((d# (f64- ,a ,b)) (l# ,l) (half# (f64* 0.5 l#)))
+       (cond ((f64> d# half#) (f64- d# l#))
+             ((f64< d# (f64* -1.0 half#)) (f64+ d# l#)) (t d#))))
+
+  ;; Avoid a quotient on the common wrapped path; normalize exact upper boundaries.
+  (def- wrap ((x f64) (l f64)) -> f64
+    (cond ((and (not (f64< x 0.0)) (f64< x l)) x)
+          (t (let ((y (f64- x (f64* l (rm/f64-floor (f64/ x l))))))
+               (cond ((f64< y 0.0) (let ((r (f64+ y l))) (if (f64< r l) r 0.0)))
+                     ((f64< y l) y) (t 0.0))))))
+
+  ;; Wrap only the force workspace, keeping trajectories unwrapped for MSD.
+  (def- wrap-all ((q f64-vec) (box f64-vec) (i i64) (n i64) (w !f64-vec)) -> f64-vec
+    (if (fx= i n) w
+      (let* ((j (fx+ i 1)) (k (fx+ i 2))
+             (x (wrap (lane q i) (lane box 0))) (y (wrap (lane q j) (lane box 1)))
+             (z (wrap (lane q k) (lane box 2))))
+        (wrap-all q box (fx+ i 3) n (f64-vec-set (f64-vec-set (f64-vec-set w i x) j y) k z)))))
+
+  ;; Squared separation, shared by the RDF; validate shape and indices before reading.
+  (def md-distance-squared ((q f64-vec) (box f64-vec) (i int) (j int)) -> (r/Result f64 str)
+    (if (not (and (fixnump i) (fixnump j) (fx= (fxmod (len q) 3) 0)
+                  (fx>= i 0) (fx>= j 0) (fx< i (fx/ (len q) 3))
+                  (fx< j (fx/ (len q) 3)) (md-box-valid? box))) (r/Err "md: invalid distance indices or box")
+      (let* ((a (fx* i 3)) (b (fx* j 3)) (lx (lane box 0)) (ly (lane box 1)) (lz (lane box 2))
+             (x (lane q a)) (y (lane q (fx+ a 1))) (z (lane q (fx+ a 2)))
+             (u (lane q b)) (v (lane q (fx+ b 1))) (w (lane q (fx+ b 2))))
+        (if (and (finite x) (finite y) (finite z) (finite u) (finite v) (finite w)
+                 (f64< (rm/f64-abs x) (f64* 1.0e12 lx)) (f64< (rm/f64-abs u) (f64* 1.0e12 lx))
+                 (f64< (rm/f64-abs y) (f64* 1.0e12 ly)) (f64< (rm/f64-abs v) (f64* 1.0e12 ly))
+                 (f64< (rm/f64-abs z) (f64* 1.0e12 lz)) (f64< (rm/f64-abs w) (f64* 1.0e12 lz)))
+          (let ((dx (image (wrap x lx) (wrap u lx) lx)) (dy (image (wrap y ly) (wrap v ly) ly))
+                (dz (image (wrap z lz) (wrap w lz) lz)))
+            (r/Ok (f64+ (f64+ (sq dx) (sq dy)) (sq dz))))
+          (r/Err "md: invalid distance coordinates")))))
+
+  ;; Check parameter lanes before potential constants or topology arithmetic are formed.
+  (def- model-data? ((p f64-vec) (q f64-vec) (ix i32-vec) (coeff f64-vec) (cap i64)) -> bool
+    (and (fx= (len p) 5) (fx<= (len q) cap) (fx<= (len ix) cap) (fx<= (len coeff) cap)
+         (fx= (fxmod (len ix) 5) 0) (fx= (len coeff) (fx* 2 (fx/ (len ix) 5)))
+         (let ((rc (lane p 0)) (sig (lane p 1)) (eps (lane p 2)) (a (lane p 3)) (c (lane p 4)))
+           (and (f64> rc 1.0e-90) (f64< rc 1.0e90) (f64> sig 0.0) (finite sig)
+                (finite eps) (not (f64< eps 0.0)) (finite a) (not (f64< a 0.0))
+                (finite c) (not (f64< c 0.0))))
+         (md-finite-vector? q) (md-finite-vector? coeff)))
+
+  ;; Build a force field from rows (i,j,k,l,period) and coefficient rows (strength,target).
+  ;; k=l=-1 selects a bond; l=-1 selects an angle (period=0 harmonic, -1 cosine).
+  (def (md-model a) ((cutoff f64) (sigma f64) (epsilon f64) (alpha f64) (coulomb f64)
+                    (charges f64-vec) (indices i32-vec) (coefficients f64-vec) (lim a)) -> (r/Result MdModel str)
+    (let ((cap (md-lanes lim)))
+      (if (and (fixnump cap) (fx>= cap 23))
+        (let ((p (f64-vec-from-list (list cutoff sigma epsilon alpha coulomb))))
+          (if (model-data? p charges indices coefficients cap)
+            (r/Ok (make-mdmodel p charges indices coefficients)) (r/Err "md: invalid force-field data")))
+        (r/Err "md: invalid limits"))))
+
+  ;; A neutral monatomic force field with no bonded interactions.
+  (def md-lj-model ((cutoff f64) (sigma f64) (epsilon f64)) -> (r/Result MdModel str)
+    (let ((e (f64-vec-make 0 0.0)))
+      (md-model cutoff sigma epsilon 0.0 0.0 e (i32-vec-make 0 0) e (md-default-limits))))
+
+  ;; Standard pair constants; u and f are potential and radial force at the cutoff.
+  (struct PairData (rc f64) (rc2 f64) (sig2 f64) (eps4 f64) (alpha f64) (c f64)
+                   (ul f64) (fl f64) (uw f64) (fw f64))
+
+  ;; Compute erfc without losing small positive tails to subtraction from one.
+  (def- erfc-pos ((x f64)) -> f64
+    (cond ((f64> x 27.0) 0.0)
+          ((f64< x 0.5) (f64- 1.0 (math/erf x)))
+          (t (match (sf/specfn-erfcx x)
+               ((r/Ok e) (f64* e (math/exp (f64* -1.0 (sq x)))))
+               ((r/Err _) (f64/ 0.0 0.0))))))
+
+  ;; Bare Wolf radial force per unit charge product.
+  (def- wolf-force ((ar f64) (e f64) (a f64) (ir f64)) -> f64
+    (if (f64> ar 27.0) 0.0
+      (f64* ir (f64+ (f64* e ir) (f64* 1.1283791670955126 (f64* a (math/exp (f64* -1.0 (sq ar)))))))))
+
+  ;; Precompute the linear shifts shared by all pairs and both enumerators.
+  (def- pair-data ((p f64-vec) (charged bool)) -> PairData
+    (let* ((rc (lane p 0)) (ir (f64/ 1.0 rc)) (rc2 (sq rc)) (sig (lane p 1))
+           (s2 (sq sig)) (e4 (f64* 4.0 (lane p 2))) (a (lane p 3))
+           (c (if charged (lane p 4) 0.0)) (ar (f64* a rc))
+           (ratio (if (f64= e4 0.0) 0.0 (f64/ s2 rc2))) (q (f64* (sq ratio) ratio))
+           (e (if (f64= c 0.0) 0.0 (erfc-pos ar))))
+      (make-pairdata rc rc2 s2 e4 a c (f64* (f64* e4 q) (f64- q 1.0))
+        (f64* (f64* (f64* 6.0 e4) ir) (f64* q (f64- (f64* 2.0 q) 1.0)))
+        (f64* e ir) (if (f64= c 0.0) 0.0 (wolf-force ar e a ir)))))
+
+  ;; Add to a unique buffer without copying the rest of the force lanes.
+  (defmacro add-lane (w i x)
+    `(let* ((i# ,i) (a# (lane ,w i#)) (b# ,x)) (f64-vec-set ,w i# (f64+ a# b#))))
+
+  ;; Kahan accumulation makes the energy and tensor insensitive to cell traversal order.
+  (defmacro add-observable (w i x)
+    `(let* ((i# ,i) (c# (fx+ i# 10)) (old# (lane ,w i#))
+            (y# (f64- ,x (lane ,w c#))) (new# (f64+ old# y#)))
+       (f64-vec-set (f64-vec-set ,w i# new#) c# (f64- (f64- new# old#) y#))))
+
+  ;; Update one full virial row from an outer product r (x) F.
+  (def- virial-row ((w !f64-vec) (o i64) (d f64) (x f64) (y f64) (z f64)) -> !f64-vec
+    (let* (((w1 !f64-vec) (add-observable w o (f64* d x)))
+           ((w2 !f64-vec) (add-observable w1 (fx+ o 1) (f64* d y))))
+      (add-observable w2 (fx+ o 2) (f64* d z))))
+
+  ;; Materialize all nine entries, including the off-diagonal shear terms.
+  (def- virial ((w !f64-vec) (o i64) (dx f64) (dy f64) (dz f64) (x f64) (y f64) (z f64)) -> !f64-vec
+    (virial-row (virial-row (virial-row w o dx x y z) (fx+ o 3) dy x y z) (fx+ o 6) dz x y z))
+
+  ;; Add a Cartesian force to one endpoint.
+  (def- force-add ((w !f64-vec) (i i64) (x f64) (y f64) (z f64)) -> !f64-vec
+    (let* (((w1 !f64-vec) (add-lane w i x)) ((w2 !f64-vec) (add-lane w1 (fx+ i 1) y)))
+      (add-lane w2 (fx+ i 2) z)))
+
+  ;; Apply a single radial interaction with exactly opposite endpoint increments.
+  (def- radial ((w !f64-vec) (n i64) (i i64) (j i64) (dx f64) (dy f64) (dz f64) (s f64) (energy f64)) -> !f64-vec
+    (let* ((x (f64* s dx)) (y (f64* s dy)) (z (f64* s dz))
+           ((w1 !f64-vec) (force-add w i x y z))
+           ((w2 !f64-vec) (force-add w1 j (f64* -1.0 x) (f64* -1.0 y) (f64* -1.0 z)))
+           ((w3 !f64-vec) (add-observable w2 n energy)))
+      (virial w3 (fx+ n 1) dx dy dz x y z)))
+
+  ;; LJ and Wolf use U(r)-U(rc)+(r-rc)F(rc) and F(r)-F(rc).
+  (def- pair-inside ((w !f64-vec) (data PairData) (charge f64-vec) (n i64) (i i64) (j i64)
+                     (x f64) (y f64) (z f64) (d2 f64)) -> !f64-vec
+    (let* ((rad (f64sqrt d2)) (ir (f64/ 1.0 rad)) (dr (f64- rad (pairdata-rc data)))
+           (eps (pairdata-eps4 data)) (c (pairdata-c data))
+           (p (if (f64= eps 0.0) 0.0 (f64/ (pairdata-sig2 data) d2))) (q (f64* (sq p) p))
+           (ul (f64+ (f64- (f64* (f64* eps q) (f64- q 1.0)) (pairdata-ul data)) (f64* dr (pairdata-fl data))))
+           (fl (f64- (f64* (f64* (f64* 6.0 eps) ir) (f64* q (f64- (f64* 2.0 q) 1.0))) (pairdata-fl data))))
+      (if (f64= c 0.0) (radial w n i j x y z (f64* ir fl) ul)
+        (let* ((qq (f64* c (f64* (lane charge (fx/ i 3)) (lane charge (fx/ j 3)))))
+               (ar (f64* (pairdata-alpha data) rad)) (e (erfc-pos ar))
+               (uw (f64+ (f64- (f64* e ir) (pairdata-uw data)) (f64* dr (pairdata-fw data))))
+               (fw (f64- (wolf-force ar e (pairdata-alpha data) ir) (pairdata-fw data))))
+          (radial w n i j x y z (f64* ir (f64+ fl (f64* qq fw))) (f64+ ul (f64* qq uw)))))))
+
+  ;; The shared minimum-image pair kernel rejects distinct coincident atoms even in neutral models.
+  (def- pair-update ((pos f64-vec) (box f64-vec) (data PairData) (charge f64-vec)
+                     (n i64) (i i64) (j i64) (w !f64-vec)) -> !f64-vec
+    (let* ((x (image (lane pos i) (lane pos j) (lane box 0)))
+           (y (image (lane pos (fx+ i 1)) (lane pos (fx+ j 1)) (lane box 1)))
+           (z (image (lane pos (fx+ i 2)) (lane pos (fx+ j 2)) (lane box 2)))
+           (d2 (f64+ (f64+ (sq x) (sq y)) (sq z))))
+      (cond ((f64= d2 0.0) (f64-vec-make 0 0.0))
+            ((f64< d2 (pairdata-rc2 data)) (pair-inside w data charge n i j x y z d2))
+            (t w))))
+
+  ;; Dense reference visits unordered pairs in lexicographic atom order.
+  (def- direct-loop ((q f64-vec) (box f64-vec) (p PairData) (charge f64-vec)
+                     (n i64) (i i64) (j i64) (w !f64-vec)) -> !f64-vec
+    (cond ((or (fx>= i n) (fx= (len w) 0)) w)
+          ((fx= j n) (direct-loop q box p charge n (fx+ i 3) (fx+ i 6) w))
+          (t (direct-loop q box p charge n i (fx+ j 3) (pair-update q box p charge n i j w)))))
+
+  ;; Coarsen the longest dimension only as needed, preserving thin-box resolution.
+  (def- grid-cap ((nx i64) (ny i64) (nz i64) (n i64)) -> (tuple i64 i64 i64)
+    (cond ((fx<= nx (fx/ (fx/ n ny) nz)) (vec nx ny nz))
+          ((and (fx>= nx ny) (fx>= nx nz)) (grid-cap (fx/ (fx+ nx 1) 2) ny nz n))
+          ((fx>= ny nz) (grid-cap nx (fx/ (fx+ ny 1) 2) nz n))
+          (t (grid-cap nx ny (fx/ (fx+ nz 1) 2) n))))
+
+  ;; One dimension may be shorter than three bins; neighbor enumeration handles aliasing.
+  (def- bins ((l f64) (rc f64) (cap i64)) -> i64
+    (if (not (f64< (f64/ l rc) (f64 cap))) cap (f64->int (f64/ l rc))))
+
+  ;; Scale into the cell range, clamping rounding at the upper boundary.
+  (def- bin-of ((x f64) (l f64) (n i64)) -> i64
+    (let ((i (f64->int (f64* (f64/ x l) (f64 n))))) (if (fx< i n) i (fx- n 1))))
+
+  ;; A single affine directory holds head pointers followed by one next pointer per atom.
+  (def- link-cells ((q f64-vec) (box f64-vec) (nx i64) (ny i64) (nz i64)
+                     (nc i64) (i i64) (g !i32-vec)) -> i32-vec
+    (if (fx< i 0) g
+      (let* ((o (fx* 3 i)) (x (bin-of (lane q o) (lane box 0) nx))
+             (y (bin-of (lane q (fx+ o 1)) (lane box 1) ny)) (z (bin-of (lane q (fx+ o 2)) (lane box 2) nz))
+             (id (fx+ x (fx* nx (fx+ y (fx* ny z))))) (old (i32-vec-ref g id)))
+        (link-cells q box nx ny nz nc (fx- i 1) (i32-vec-set (i32-vec-set g (fx+ nc i) old) id i)))))
+
+  ;; Wrap the self, +1, and -1 cell offsets, using only the first two for n=2.
+  (def- neighbor ((i i64) (d i64) (n i64)) -> i64
+    (case d (0 i) (1 (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))
+      (else (if (fx= i 0) (fx- n 1) (fx- i 1)))))
+
+  ;; Traverse a single neighbor list and count an unordered pair only at i<j.
+  (def- cell-pairs ((q f64-vec) (box f64-vec) (p PairData) (charge f64-vec) (g i32-vec)
+                    (nc i64) (n i64) (i i64) (j i64) (w !f64-vec)) -> !f64-vec
+    (cond ((or (fx< j 0) (fx= (len w) 0)) w)
+          (t (let ((off (fx* j 3)))
+               (cell-pairs q box p charge g nc n i (i32-vec-ref g (fx+ nc j))
+                 (if (fx< i off) (pair-update q box p charge n i off w) w))))))
+
+  ;; Carry grid geometry together through the two traversal loops.
+  (struct Grid (nx i64) (ny i64) (nz i64) (nc i64) (sx i64) (sy i64) (sz i64) (list i32-vec))
+
+  ;; Enumerate the distinct periodic neighbor cells of an atom's home cell.
+  (def- near-cells ((q f64-vec) (box f64-vec) (p PairData) (charge f64-vec) (g Grid)
+                     (n i64) (i i64) (home i64) (d i64) (w !f64-vec)) -> !f64-vec
+    (let* ((sx (grid-sx g)) (sy (grid-sy g)) (sz (grid-sz g)) (ss (fx* sx sy)))
+      (if (or (fx= d (fx* ss sz)) (fx= (len w) 0)) w
+        (let* ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g)) (yz (fx/ home nx))
+               (x (neighbor (fxmod home nx) (fxmod d sx) nx))
+               (y (neighbor (fxmod yz ny) (fxmod (fx/ d sx) sy) ny))
+               (z (neighbor (fx/ yz ny) (fx/ d ss) nz)) (at-cell (fx+ x (fx* nx (fx+ y (fx* ny z)))))
+               (links (grid-list g)))
+          (near-cells q box p charge g n i home (fx+ d 1)
+            (cell-pairs q box p charge links (grid-nc g) n i (i32-vec-ref links at-cell) w))))))
+
+  ;; Each atom is assigned to one cell and examines at most 27 neighbor lists.
+  (def- cell-loop ((q f64-vec) (box f64-vec) (p PairData) (charge f64-vec) (g Grid)
+                    (n i64) (i i64) (w !f64-vec)) -> !f64-vec
+    (if (or (fx= i n) (fx= (len w) 0)) w
+      (let* ((nx (grid-nx g)) (ny (grid-ny g))
+             (x (bin-of (lane q i) (lane box 0) nx)) (y (bin-of (lane q (fx+ i 1)) (lane box 1) ny))
+             (z (bin-of (lane q (fx+ i 2)) (lane box 2) (grid-nz g)))
+             (home (fx+ x (fx* nx (fx+ y (fx* ny z))))))
+        (cell-loop q box p charge g n (fx+ i 3) (near-cells q box p charge g n i home 0 w)))))
+
+  ;; Directory size plus links is at most 2N, below the 3N+10 force limit.
+  (def- cell-start ((q f64-vec) (box f64-vec) (p PairData) (charge f64-vec) (n i64) (w !f64-vec)) -> !f64-vec
+    (let* ((atoms (fx/ n 3)) (rc (pairdata-rc p))
+           (dims (grid-cap (bins (lane box 0) rc atoms) (bins (lane box 1) rc atoms) (bins (lane box 2) rc atoms) atoms))
+           (nx (at dims 0)) (ny (at dims 1)) (nz (at dims 2))
+           (nc (fx* nx (fx* ny nz))) (g (link-cells q box nx ny nz nc (fx- atoms 1) (i32-vec-make (fx+ nc atoms) -1))))
+      (cell-loop q box p charge (make-grid nx ny nz nc (if (fx< nx 3) nx 3) (if (fx< ny 3) ny 3)
+                                           (if (fx< nz 3) nz 3) g) n 0 w)))
+
+  ;; Local vectors are trusted internal values formed from a certified periodic frame.
+  (struct V3 (x f64) (y f64) (z f64))
+
+  ;; Use Cartesian vectors for the smaller bonded topology workload.
+  (def- delta ((q f64-vec) (box f64-vec) (a i64) (b i64)) -> V3
+    (make-v3 (image (lane q a) (lane q b) (lane box 0))
+             (image (lane q (fx+ a 1)) (lane q (fx+ b 1)) (lane box 1))
+             (image (lane q (fx+ a 2)) (lane q (fx+ b 2)) (lane box 2))))
+
+  ;; Inner product used for projection and squared norms.
+  (def- dot ((u V3) (v V3)) -> f64
+    (f64+ (f64+ (f64* (v3-x u) (v3-x v)) (f64* (v3-y u) (v3-y v))) (f64* (v3-z u) (v3-z v))))
+
+  ;; Oriented normal to a local bond plane.
+  (def- cross ((u V3) (v V3)) -> V3
+    (make-v3 (f64- (f64* (v3-y u) (v3-z v)) (f64* (v3-z u) (v3-y v)))
+             (f64- (f64* (v3-z u) (v3-x v)) (f64* (v3-x u) (v3-z v)))
+             (f64- (f64* (v3-x u) (v3-y v)) (f64* (v3-y u) (v3-x v)))))
+
+  ;; Multiply a local displacement or gradient by a scalar.
+  (def- scale ((a f64) (u V3)) -> V3 (make-v3 (f64* a (v3-x u)) (f64* a (v3-y u)) (f64* a (v3-z u))))
+
+  ;; Add two local vectors without periodic re-imaging.
+  (def- plus ((u V3) (v V3)) -> V3 (make-v3 (f64+ (v3-x u) (v3-x v)) (f64+ (v3-y u) (v3-y v)) (f64+ (v3-z u) (v3-z v))))
+
+  ;; Transmit a bonded local force through the same accumulator as pair forces.
+  (def- apply-force ((w !f64-vec) (i i64) (f V3)) -> !f64-vec (force-add w i (v3-x f) (v3-y f) (v3-z f)))
+
+  ;; Multi-body virial uses positions relative to the same anchor as the local gradients.
+  (def- apply-virial ((w !f64-vec) (o i64) (d V3) (f V3)) -> !f64-vec
+    (virial w o (v3-x d) (v3-y d) (v3-z d) (v3-x f) (v3-y f) (v3-z f)))
+
+  ;; Harmonic bond k(r-r0)^2 without a factor of one half.
+  (def- bond ((w !f64-vec) (n i64) (i i64) (j i64) (d V3) (k f64) (r0 f64)) -> !f64-vec
+    (let* ((rr (f64sqrt (dot d d))) (dr (f64- rr r0)))
+      (if (f64> rr 0.0)
+        (radial w n i j (v3-x d) (v3-y d) (v3-z d) (f64/ (f64* (f64* -2.0 k) dr) rr) (f64* k (sq dr)))
+        (f64-vec-make 0 0.0))))
+
+  ;; Apply angle forces on both arms, with the central atom balancing their sum.
+  (def- angle-apply ((w !f64-vec) (n i64) (i i64) (j i64) (k i64) (u V3) (v V3)
+                      (fu V3) (fv V3) (e f64)) -> !f64-vec
+    (let* (((w1 !f64-vec) (apply-force w i fu)) ((w2 !f64-vec) (apply-force w1 k fv))
+           ((w3 !f64-vec) (apply-force w2 j (scale -1.0 (plus fu fv))))
+           ((w4 !f64-vec) (add-observable w3 n e)) (o (fx+ n 1)))
+      (apply-virial (apply-virial w4 o u fu) o v fv)))
+
+  ;; Harmonic in theta or in cos(theta); only the former is singular at collinear arms.
+  (def- angle ((w !f64-vec) (n i64) (i i64) (j i64) (k i64) (u V3) (v V3)
+                 (strength f64) (theta0 f64) (cosine bool)) -> !f64-vec
+    (let ((ru (f64sqrt (dot u u))) (rv (f64sqrt (dot v v))))
+      (if (not (and (f64> ru 0.0) (f64> rv 0.0))) (f64-vec-make 0 0.0)
+        (let* ((a (scale (f64/ 1.0 ru) u)) (b (scale (f64/ 1.0 rv) v))
+               (c (dot a b)) (normal (cross a b)) (s (f64sqrt (dot normal normal))))
+          (if (and (not cosine) (not (f64> s 1.0e-12))) (f64-vec-make 0 0.0)
+            (let* ((err (if cosine (f64- c (math/cos theta0)) (f64- (rm/f64-atan2 s c) theta0)))
+                   (g (f64* (f64* 2.0 strength) err)) (f (if cosine (f64* -1.0 g) (f64/ g s)))
+                   (fu (scale (f64/ f ru) (plus b (scale (f64* -1.0 c) a))))
+                   (fv (scale (f64/ f rv) (plus a (scale (f64* -1.0 c) b)))))
+              (angle-apply w n i j k u v fu fv (f64* strength (sq err)))))))))
+
+  ;; Accumulate four forces and the translation-invariant virial anchored at atom j.
+  (def- torsion-apply ((w !f64-vec) (n i64) (i i64) (j i64) (k i64) (l i64)
+                        (b1 V3) (b2 V3) (b3 V3) (fi V3) (fj V3) (fl V3) (e f64)) -> !f64-vec
+    (let* ((fk (scale -1.0 (plus (plus fi fj) fl)))
+           ((w1 !f64-vec) (apply-force (apply-force w i fi) j fj))
+           ((w2 !f64-vec) (apply-force (apply-force w1 k fk) l fl))
+           ((w3 !f64-vec) (add-observable w2 n e)) (o (fx+ n 1)))
+      (apply-virial (apply-virial (apply-virial w3 o (scale -1.0 b1) fi) o b2 fk) o (plus b2 b3) fl)))
+
+  ;; Use unit bond directions, so neither distances to the fourth power nor their inverses enter.
+  (def- torsion ((w !f64-vec) (n i64) (i i64) (j i64) (k i64) (l i64) (period i64)
+                   (b1 V3) (b2 V3) (b3 V3) (strength f64) (phase f64)) -> !f64-vec
+    (let ((ra (f64sqrt (dot b1 b1))) (rb (f64sqrt (dot b2 b2))) (rc (f64sqrt (dot b3 b3))))
+      (if (not (and (f64> ra 0.0) (f64> rb 0.0) (f64> rc 0.0))) (f64-vec-make 0 0.0)
+        (let* ((a (scale (f64/ 1.0 ra) b1)) (b (scale (f64/ 1.0 rb) b2)) (c (scale (f64/ 1.0 rc) b3))
+               (u (cross a b)) (v (cross b c)) (uu (dot u u)) (vv (dot v v)))
+          (if (not (and (f64> uu 1.0e-24) (f64> vv 1.0e-24))) (f64-vec-make 0 0.0)
+            (let* ((su (f64sqrt uu)) (sv (f64sqrt vv))
+                   (au (scale (f64/ 1.0 su) u)) (av (scale (f64/ 1.0 sv) v))
+                   (phi (rm/f64-atan2 (dot (cross au av) b) (dot au av)))
+                   (arg (f64- (f64* (f64 period) phi) phase))
+                   (g (f64* (f64* (f64 period) strength) (math/sin arg)))
+                   (fi (scale (f64/ (f64/ (f64* -1.0 g) ra) su) au))
+                   (fl (scale (f64/ (f64/ g rc) sv) av))
+                   (mid (f64/ g rb))
+                   (fj (plus (scale -1.0 fi)
+                         (plus (scale (f64* mid (f64/ (dot a b) su)) au)
+                               (scale (f64* mid (f64/ (dot c b) sv)) av)))))
+              (torsion-apply w n i j k l b1 b2 b3 fi fj fl (f64* strength (f64+ 1.0 (math/cos arg))))))))))
+
+  ;; Validate every topology row before using any vertex index in a load.
+  (def- valid-term? ((i i64) (j i64) (k i64) (l i64) (p i64) (atoms i64) (a f64) (b f64)) -> bool
+    (and (fx>= i 0) (fx>= j 0) (fx< i atoms) (fx< j atoms) (not (fx= i j))
+         (not (f64< a 0.0))
+         (cond ((fx= k -1) (and (fx= l -1) (fx= p 0) (not (f64< b 0.0))))
+               ((or (fx< k 0) (fx>= k atoms) (fx= k i) (fx= k j)) nil)
+               ((fx= l -1) (and (or (fx= p 0) (fx= p -1)) (not (f64< b 0.0)) (not (f64> b 3.141592653589793))))
+               (t (and (fx>= l 0) (fx< l atoms) (not (fx= l i)) (not (fx= l j)) (not (fx= l k))
+                       (fx>= p 1) (fx<= p 1024) (not (f64> (rm/f64-abs b) 6.283185307179586)))))))
+
+  ;; Evaluate one validated topology row using a common periodic anchor.
+  (def- bond-term ((q f64-vec) (box f64-vec) (n i64) (i i64) (j i64) (k i64) (l i64) (p i64)
+                     (a f64) (b f64) (w !f64-vec)) -> !f64-vec
+    (let ((io (fx* i 3)) (jo (fx* j 3)))
+      (cond ((fx< k 0) (bond w n io jo (delta q box io jo) a b))
+            ((fx< l 0) (let ((ko (fx* k 3))) (angle w n io jo ko (delta q box io jo) (delta q box ko jo) a b (fx= p -1))))
+            (t (let ((ko (fx* k 3)) (lo (fx* l 3)))
+                 (torsion w n io jo ko lo p (delta q box jo io) (delta q box ko jo) (delta q box lo ko) a b))))))
+
+  ;; A zero-length workspace propagates an invalid row or singular geometry.
+  (def- bonded ((q f64-vec) (box f64-vec) (ix i32-vec) (coeff f64-vec) (n i64)
+                 (row i64) (o i64) (w !f64-vec)) -> f64-vec
+    (if (or (fx= row (len ix)) (fx= (len w) 0)) w
+      (let ((i (i32-vec-ref ix row)) (j (i32-vec-ref ix (fx+ row 1))) (k (i32-vec-ref ix (fx+ row 2)))
+            (l (i32-vec-ref ix (fx+ row 3))) (p (i32-vec-ref ix (fx+ row 4)))
+            (a (lane coeff o)) (b (lane coeff (fx+ o 1))))
+        (if (valid-term? i j k l p (fx/ n 3) a b)
+          (bonded q box ix coeff n (fx+ row 5) (fx+ o 2) (bond-term q box n i j k l p a b w))
+          (f64-vec-make 0 0.0)))))
+
+  ;; Strip private compensation lanes at the public boundary.
+  (def- output-copy ((src f64-vec) (i i64) (n i64) (dest !f64-vec)) -> f64-vec
+    (if (fx= i n) dest (output-copy src (fx+ i 1) n (f64-vec-set dest i (lane src i)))))
+
+  ;; After shape checks, calculate the common packed force, energy and virial output.
+  (def- evaluate ((q f64-vec) (box f64-vec) (raw f64-vec) (charge f64-vec) (ids i32-vec) (coef f64-vec)
+                    (cap i64) (direct bool)) -> (r/Result f64-vec str)
+    (let ((n (len q)))
+      (if (not (and (model-data? raw charge ids coef cap) (or (fx= (len charge) 0) (fx= (len charge) (fx/ n 3)))
+                    (f64< (lane raw 0) (f64* 0.5 (lane box 0)))
+                    (f64< (lane raw 0) (f64* 0.5 (lane box 1)))
+                    (f64< (lane raw 0) (f64* 0.5 (lane box 2))))) (r/Err "md: invalid force field or cutoff")
+        (let* ((p (pair-data raw (fx> (len charge) 0))) (xyz (wrap-all q box 0 n (f64-vec-make n 0.0)))
+               ((w !f64-vec) (f64-vec-make (fx+ n 20) 0.0))
+               ((f !f64-vec) (if direct (direct-loop xyz box p charge n 0 3 w) (cell-start xyz box p charge n w)))
+               (out (bonded xyz box ids coef n 0 0 f)))
+          (if (and (fx> (len out) 0) (md-finite-vector? out))
+            (r/Ok (output-copy out 0 (fx+ n 10) (f64-vec-make (fx+ n 10) 0.0)))
+            (r/Err "md: singular geometry, invalid topology or numerical overflow"))))))
+
+  ;; Check boxed-record kinds before reconstructing trusted typed parameters.
+  (def- (checked-forces a b) ((q f64-vec) (box f64-vec) (model a) (lim b) (direct bool)) -> (r/Result f64-vec str)
+    (let ((cap (md-lanes lim)))
+      (if (and (fixnump cap) (md-input-valid? q box lim) (vecp model) (fx= (len model) 5)
+               (eq (at model 0) '__struct_exp.md_potentials/mdmodel))
+        (let ((p (at model 1)) (c (at model 2)) (i (at model 3)) (a (at model 4)))
+          (if (and (f64-vecp p) (f64-vecp c) (i32-vecp i) (f64-vecp a))
+            (evaluate q box (narrow p) (narrow c) (narrow i) (narrow a) cap direct) (r/Err "md: invalid model fields")))
+        (r/Err "md: invalid positions, box, model or limits"))))
+
+  ;; Return xyz forces, total U, then the nine row-major components of sum(r tensor F).
+  (def (md-cell-forces a b) ((q f64-vec) (box f64-vec) (model a) (lim b)) -> (r/Result f64-vec str)
+    (checked-forces q box model lim nil))
+
+  ;; Quadratic reference with the same physical conventions and result layout.
+  (def (md-direct-forces a b) ((q f64-vec) (box f64-vec) (model a) (lim b)) -> (r/Result f64-vec str)
+    (checked-forces q box model lim t)))
