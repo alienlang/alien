@@ -25,12 +25,19 @@
   ;; Inline scalar squaring for the thermostat and diagnostics.
   (defmacro sq (x) `(f64* ,x ,x))
 
+  ;; Inline absolute value matching exp.raster_math/f64-abs (0.0 on NaN and signed zero).
+  (defmacro abs-f (x)
+    `(let ((v# ,x)) (cond ((f64< v# 0.0) (f64- 0.0 v#)) ((f64> v# 0.0) v#) (t 0.0))))
+
+  ;; Inline max matching exp.raster_math/f64-max (returns b if a is NaN).
+  (defmacro max-f (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
   ;; Reify a generic field only after its kind and enclosing record have been checked.
   (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Bound away from zero so inverse masses stay representable.
   (def- masses? ((m f64-vec) (i i64) (n i64)) -> bool
-    (or (fx= i n) (and (f64> (lane m i) 1.0e-150) (f64< (lane m i) 1.0e150) (masses? m (fx+ i 1) n))))
+    (or (fx>= i n) (and (f64> (lane m i) 1.0e-150) (f64< (lane m i) 1.0e150) (masses? m (fx+ i 1) n))))
 
   ;; Reject forged state fields before any typed use.
   (def- (state-shape? a) ((x a)) -> bool
@@ -73,25 +80,25 @@
   ;; Preserve a restartable RNG at the end of a vector of Gaussian draws.
   (struct Noise (samples f64-vec) (seed i64))
 
-  ;; Box-Muller consumes two open-interval uniforms per two independent lanes.
+  ;; Box-Muller consumes two open-interval uniforms per two independent lanes (unboxed math calls).
   (def- normals ((i i64) (n i64) (s i64) (w !f64-vec)) -> Noise
-    (if (fx= i n) (make-noise w s)
+    (if (fx>= i n) (make-noise w s)
       (let* ((a (next-seed s)) (b (next-seed a)) (j (fx+ i 1))
              (rad (f64sqrt (f64* -2.0 (math/log (f64* (f64 a) 4.656612875245797e-10)))))
              (arg (f64* (f64 b) 2.9258361598967696e-9))
              ((w1 !f64-vec) (f64-vec-set w i (f64* rad (math/cos arg)))))
-        (if (fx= j n) (make-noise w1 b)
+        (if (fx>= j n) (make-noise w1 b)
           (normals (fx+ j 1) n b (f64-vec-set w1 j (f64* rad (math/sin arg))))))))
 
   ;; Sample/propagate momenta with the exact Ornstein-Uhlenbeck substep variance.
   (def- thermalize ((v f64-vec) (g f64-vec) (m f64-vec) (c f64) (variance f64)
-                    (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (s (f64sqrt (f64/ variance (lane m (fx/ i 3)))))
+                    (i i64) (a i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (s (f64sqrt (f64/ variance (lane m a))))
              (x (f64+ (f64* c (lane v i)) (f64* s (lane g i))))
              (y (f64+ (f64* c (lane v j)) (f64* s (lane g j))))
              (z (f64+ (f64* c (lane v k)) (f64* s (lane g k)))))
-        (thermalize v g m c variance (fx+ i 3) n (f64-vec-set (f64-vec-set (f64-vec-set out i x) j y) k z)))))
+        (thermalize v g m c variance (fx+ i 3) (fx+ a 1) n (f64-vec-set (f64-vec-set (f64-vec-set out i x) j y) k z)))))
 
   ;; Guard seed narrowing consistently across stochastic entrypoints.
   (def- seed? ((s int)) -> bool (and (fixnump s) (fx> s 0) (fx< s 2147483647)))
@@ -102,131 +109,227 @@
       (if (and (fixnump cap) (fixnump seed) (seed? seed) (fx> n 0) (fx<= (fx+ nn 20) cap)
                (masses? mass 0 n) (f64> kt 0.0) (finite kt))
         (let* ((g (noise-samples (normals 0 nn seed (f64-vec-make nn 0.0))))
-               (v (thermalize g g mass 0.0 kt 0 nn (f64-vec-make nn 0.0))))
+               (v (thermalize g g mass 0.0 kt 0 0 nn (f64-vec-make nn 0.0))))
           (if (p/md-finite-vector? v) (r/Ok v) (r/Err "md: Maxwell variance overflow")))
         (r/Err "md: invalid Maxwell parameters"))))
 
-  ;; Twice the kinetic energy accumulated in atom order.
-  (def- k2 ((v f64-vec) (m f64-vec) (i i64) (n i64) (s f64)) -> f64
-    (if (fx= i n) s
+  ;; Twice the kinetic energy accumulated in atom order (borrowed so !f64-vec stays unique across steps).
+  (def- k2 ((v &f64-vec) (m f64-vec) (i i64) (a i64) (n i64) (s f64)) -> f64
+    (if (fx>= i n) (f64- s 0.0)
       (let* ((x (lane v i)) (y (lane v (fx+ i 1))) (z (lane v (fx+ i 2)))
-             (t2 (f64* (lane m (fx/ i 3)) (f64+ (f64+ (sq x) (sq y)) (sq z)))))
-        (k2 v m (fx+ i 3) n (f64+ s t2)))))
+             (t2 (f64* (lane m a) (f64+ (f64+ (sq x) (sq y)) (sq z)))))
+        (k2 v m (fx+ i 3) (fx+ a 1) n (f64+ s t2)))))
 
   ;; Check public kinetic energy inputs independently of the force field.
   (def md-kinetic-energy ((v f64-vec) (m f64-vec)) -> (r/Result f64 str)
     (if (and (fx= (len v) (fx* 3 (len m))) (masses? m 0 (len m)))
-      (let ((e (f64* 0.5 (k2 v m 0 (len v) 0.0))))
+      (let ((e (f64* 0.5 (k2 v m 0 0 (len v) 0.0))))
         (if (finite e) (r/Ok e) (r/Err "md: nonfinite kinetic energy")))
       (r/Err "md: invalid kinetic inputs")))
 
   ;; Accumulate momentum componentwise with no periodic wrapping.
-  (def- momentum ((v f64-vec) (m f64-vec) (i i64) (n i64) (x f64) (y f64) (z f64)) -> f64-vec
-    (if (fx= i n) (f64-vec-from-list (list x y z))
-      (let ((mass (lane m (fx/ i 3))))
-        (momentum v m (fx+ i 3) n (f64+ x (f64* mass (lane v i)))
+  (def- momentum ((v f64-vec) (m f64-vec) (i i64) (a i64) (n i64) (x f64) (y f64) (z f64)) -> f64-vec
+    (if (fx>= i n) (f64-vec-from-list (list x y z))
+      (let ((mass (lane m a)))
+        (momentum v m (fx+ i 3) (fx+ a 1) n (f64+ x (f64* mass (lane v i)))
           (f64+ y (f64* mass (lane v (fx+ i 1)))) (f64+ z (f64* mass (lane v (fx+ i 2))))))))
 
   ;; Return all three components of total linear momentum.
   (def md-momentum ((v f64-vec) (m f64-vec)) -> (r/Result f64-vec str)
     (if (and (fx= (len v) (fx* 3 (len m))) (masses? m 0 (len m)))
-      (let ((p (momentum v m 0 (len v) 0.0 0.0 0.0)))
+      (let ((p (momentum v m 0 0 (len v) 0.0 0.0 0.0)))
         (if (p/md-finite-vector? p) (r/Ok p) (r/Err "md: nonfinite momentum")))
       (r/Err "md: invalid momentum inputs")))
 
-  ;; Each kick uses the same per-atom mass on the three Cartesian lanes.
-  (def- kick ((v f64-vec) (f f64-vec) (m f64-vec) (h f64) (i i64) (n i64) (w !f64-vec)) -> f64-vec
-    (if (fx= i n) w
-      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (a (f64/ h (lane m (fx/ i 3))))
-             (x (f64+ (lane v i) (f64* a (lane f i)))) (y (f64+ (lane v j) (f64* a (lane f j))))
-             (z (f64+ (lane v k) (f64* a (lane f k)))))
-        (kick v f m h (fx+ i 3) n (f64-vec-set (f64-vec-set (f64-vec-set w i x) j y) k z)))))
+  ;; In-place velocity half-kick mutating v uniquely without allocating per step.
+  (def- kick! ((v !f64-vec) (f f64-vec) (m f64-vec) (h f64) (i i64) (a i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (sc (f64/ h (lane m a)))
+             (x (f64+ (lane v i) (f64* sc (lane f i)))) (y (f64+ (lane v j) (f64* sc (lane f j))))
+             (z (f64+ (lane v k) (f64* sc (lane f k)))))
+        (kick! (f64-vec-set (f64-vec-set (f64-vec-set v i x) j y) k z) f m h (fx+ i 3) (fx+ a 1) n))))
 
-  ;; Drift unwrapped coordinates; the force callback uses a separate wrapped workspace.
-  (def- drift ((q f64-vec) (v f64-vec) (h f64) (i i64) (n i64) (w !f64-vec)) -> f64-vec
-    (if (fx= i n) w
-      (drift q v h (fx+ i 1) n (f64-vec-set w i (f64+ (lane q i) (f64* h (lane v i)))))))
+  ;; Drift unwrapped coordinates into a fresh unique buffer (4x unrolled for 128-bit SLP).
+  (def- drift ((q f64-vec) (v &f64-vec) (h f64) (i i64) (n i64) (w !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((x0 (f64+ (lane q i) (f64* h (lane v i))))
+              (x1 (f64+ (lane q (fx+ i 1)) (f64* h (lane v (fx+ i 1)))))
+              (x2 (f64+ (lane q (fx+ i 2)) (f64* h (lane v (fx+ i 2)))))
+              (x3 (f64+ (lane q (fx+ i 3)) (f64* h (lane v (fx+ i 3))))))
+         (drift q v h (fx+ i 4) n
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w i x0) (fx+ i 1) x1) (fx+ i 2) x2) (fx+ i 3) x3))))
+      ((fx< i n) (drift q v h (fx+ i 1) n (f64-vec-set w i (f64+ (lane q i) (f64* h (lane v i))))))
+      (t w)))
 
-  ;; Store the three chain frictions internally; no parsed data is accepted for this type.
-  (struct Chain (x0 f64) (x1 f64) (x2 f64))
+  ;; In-place second half-drift for BAOAB, reusing q1 uniquely without a second allocation.
+  (def- drift! ((q !f64-vec) (v &f64-vec) (h f64) (i i64) (n i64)) -> f64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((x0 (f64+ (lane q i) (f64* h (lane v i))))
+              (x1 (f64+ (lane q (fx+ i 1)) (f64* h (lane v (fx+ i 1)))))
+              (x2 (f64+ (lane q (fx+ i 2)) (f64* h (lane v (fx+ i 2)))))
+              (x3 (f64+ (lane q (fx+ i 3)) (f64* h (lane v (fx+ i 3))))))
+         (drift! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q i x0) (fx+ i 1) x1) (fx+ i 2) x2) (fx+ i 3) x3)
+           v h (fx+ i 4) n)))
+      ((fx< i n) (drift! (f64-vec-set q i (f64+ (lane q i) (f64* h (lane v i)))) v h (fx+ i 1) n))
+      (t q)))
+
+  ;; Fused in-place Box-Muller + Ornstein-Uhlenbeck step for BAOAB, tail-calling baoab-finish with v uniquely owned.
+  (def- (baoab-ou! a b) ((q1 !f64-vec) (v !f64-vec) (m f64-vec) (box f64-vec) (model a) (lim b)
+                         (cfg RunCfg) (i i64) (n i64) (s i64) (step0 i64) (e0 f64) (drift0 f64) (km f64) (um f64))
+    -> (r/Result MdRun str)
+    (if (fx>= i n)
+      (baoab-finish q1 v m box model lim cfg s n step0 e0 drift0 km um)
+      (let* ((a (next-seed s)) (b (next-seed a)) (j (fx+ i 1))
+             (rad (f64sqrt (f64* -2.0 (math/log (f64* (f64 a) 4.656612875245797e-10)))))
+             (arg (f64* (f64 b) 2.9258361598967696e-9))
+             (c (runcfg-decay cfg)) (variance (runcfg-variance cfg))
+             (s0 (f64sqrt (f64/ variance (lane m (fx/ i 3)))))
+             (v0 (f64+ (f64* c (lane v i)) (f64* s0 (f64* rad (math/cos arg)))))
+             ((w1 !f64-vec) (f64-vec-set v i v0)))
+        (if (fx>= j n)
+          (baoab-finish q1 w1 m box model lim cfg b n step0 e0 drift0 km um)
+          (let* ((s1 (f64sqrt (f64/ variance (lane m (fx/ j 3)))))
+                 (v1 (f64+ (f64* c (lane w1 j)) (f64* s1 (f64* rad (math/sin arg))))))
+            (baoab-ou! q1 (f64-vec-set w1 j v1) m box model lim cfg (fx+ j 1) n b step0 e0 drift0 km um))))))
+
+  ;; Complete one BAOAB step after the OU substep: second half-drift, force refresh, second half-kick and diagnostics.
+  (def- (baoab-finish a b) ((q1 !f64-vec) (v2 !f64-vec) (m f64-vec) (box f64-vec) (model a) (lim b)
+                            (cfg RunCfg) (seed1 i64) (n i64) (i i64) (e0 f64) (drift0 f64) (km f64) (um f64))
+    -> (r/Result MdRun str)
+    (let* ((h (f64* 0.5 (runcfg-dt cfg))) (q2 (drift! q1 v2 h 0 n)))
+      (match (p/md-cell-forces q2 box model lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f1)
+         (let (((v3 !f64-vec) (kick! v2 f1 m h 0 0 n)))
+           (if (not (finite-vel? v3 n))
+             (r/Err "md: numerical overflow in thermostat or kick")
+             (let* ((k (f64* 0.5 (k2 v3 m 0 0 n 0.0))) (u (lane f1 n))
+                    (d (abs-f (f64- (f64+ k u) e0))) (step (fx+ i 1))
+                    (k1 (f64+ km (f64/ (f64- k km) (f64 step)))) (u1 (f64+ um (f64/ (f64- u um) (f64 step)))))
+               (if (and (finite d) (finite k1) (finite u1))
+                 (baoab-loop q2 v3 f1 m box model lim cfg seed1 n step e0 (max-f drift0 d) k1 u1)
+                 (r/Err "md: nonfinite energy")))))))))
+
+  ;; Scale unique velocity vector in place for Nosé-Hoover chain substeps (4x unrolled SLP).
+  (def- scale-vel! ((v !f64-vec) (sc f64) (i i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((x0 (f64* (lane v i) sc)) (x1 (f64* (lane v (fx+ i 1)) sc))
+              (x2 (f64* (lane v (fx+ i 2)) sc)) (x3 (f64* (lane v (fx+ i 3)) sc)))
+         (scale-vel! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i x0) (fx+ i 1) x1) (fx+ i 2) x2) (fx+ i 3) x3)
+           sc (fx+ i 4) n)))
+      ((fx< i n) (scale-vel! (f64-vec-set v i (f64* (lane v i) sc)) sc (fx+ i 1) n))
+      (t v)))
 
   ;; Carry dynamics controls without narrowing any public integer at use sites.
   (struct RunCfg (mode sym) (dt f64) (kt f64) (decay f64) (variance f64) (tau2 f64) (left i64))
 
   ;; Solve dxi/dt=g-eta*xi with a symmetric scale, kick, scale split.
   (def- chain-kick ((xi f64) (eta f64) (g f64) (h f64)) -> f64
-    (let ((e (math/exp (f64* (f64* -0.5 h) eta)))) (f64* e (f64+ (f64* e xi) (f64* h g)))))
+    (let ((e (f64* 1.0 (math/exp (f64* (f64* -0.5 h) eta))))) (f64* e (f64+ (f64* e xi) (f64* h g)))))
 
-  ;; Propagate a three-link Nosé-Hoover chain for half a physical time step.
-  (def- chain-half ((v f64-vec) (m f64-vec) (c Chain) (cfg RunCfg) (n i64)) -> (pair f64-vec Chain)
-    (let* ((h (f64* 0.25 (runcfg-dt cfg))) (kt (runcfg-kt cfg)) (tau2 (runcfg-tau2 cfg))
-           (temp (f64* (f64 n) kt)) (inv (f64/ 1.0 tau2))
-           (x0 (chain-x0 c)) (x1 (chain-x1 c)) (x2 (chain-x2 c))
-           (a2 (f64+ x2 (f64* h (f64- (sq x1) inv))))
-           (a1 (chain-kick x1 a2 (f64- (f64* (f64 n) (sq x0)) inv) h))
-           (a0 (chain-kick x0 a1 (f64* inv (f64- (f64/ (k2 v m 0 n 0.0) temp) 1.0)) h))
-           (vel (f64-vec-scale v (math/exp (f64* (f64* -2.0 h) a0))))
-           (b0 (chain-kick a0 a1 (f64* inv (f64- (f64/ (k2 vel m 0 n 0.0) temp) 1.0)) h))
-           (b1 (chain-kick a1 a2 (f64- (f64* (f64 n) (sq b0)) inv) h))
-           (b2 (f64+ a2 (f64* h (f64- (sq b1) inv)))))
-      (cons vel (make-chain b0 b1 b2))))
+  ;; Inline three-link Nosé-Hoover half-step keeping v uniquely owned and chain frictions in raw f64 registers.
+  (defmacro with-chain-half (v m x0 x1 x2 cfg n nv nx0 nx1 nx2 body)
+    `(let* ((h# (f64* 0.25 (runcfg-dt ,cfg))) (kt# (runcfg-kt ,cfg)) (tau2# (runcfg-tau2 ,cfg))
+            (temp# (f64* (f64 ,n) kt#)) (inv# (f64/ 1.0 tau2#))
+            (a2# (f64+ ,x2 (f64* h# (f64- (sq ,x1) inv#))))
+            (a1# (chain-kick ,x1 a2# (f64- (f64* (f64 ,n) (sq ,x0)) inv#) h#))
+            (a0# (chain-kick ,x0 a1# (f64* inv# (f64- (f64/ (k2 ,v ,m 0 0 ,n 0.0) temp#) 1.0)) h#))
+            ((,nv !f64-vec) (scale-vel! ,v (f64* 1.0 (math/exp (f64* (f64* -2.0 h#) a0#))) 0 ,n))
+            (,nx0 (chain-kick a0# a1# (f64* inv# (f64- (f64/ (k2 ,nv ,m 0 0 ,n 0.0) temp#) 1.0)) h#))
+            (,nx1 (chain-kick a1# a2# (f64- (f64* (f64 ,n) (sq ,nx0)) inv#) h#))
+            (,nx2 (f64+ a2# (f64* h# (f64- (sq ,nx1) inv#)))))
+       ,body))
 
-  ;; Current phase point and thermostat state, retained across the force refresh.
-  (struct Point (q f64-vec) (v f64-vec) (f f64-vec) (seed i64) (chain Chain))
+  ;; Check finite lanes on a borrowed vector via AVX2 sum shortcut without consuming uniqueness.
+  (def- finite-scan ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (finite (lane v i)) (finite-scan v (fx+ i 1) n))))
 
-  ;; Compute the drift and the central OU step for BAOAB; other modes use a single drift.
-  (def- move ((q f64-vec) (v f64-vec) (m f64-vec) (cfg RunCfg) (seed i64) (n i64)) -> (tuple f64-vec f64-vec i64)
-    (if (eq (runcfg-mode cfg) 'baoab)
-      (let* ((h (f64* 0.5 (runcfg-dt cfg))) (q1 (drift q v h 0 n (f64-vec-make n 0.0)))
-             (g (normals 0 n seed (f64-vec-make n 0.0)))
-             (v1 (thermalize v (noise-samples g) m (runcfg-decay cfg) (runcfg-variance cfg) 0 n (f64-vec-make n 0.0))))
-        (vec (drift q1 v1 h 0 n (f64-vec-make n 0.0)) v1 (noise-seed g)))
-      (vec (drift q v (runcfg-dt cfg) 0 n (f64-vec-make n 0.0)) v seed)))
+  ;; Certify finiteness of a uniquely owned velocity vector without escaping its reference.
+  (def- finite-vel? ((v &f64-vec) (n i64)) -> bool
+    (or (finite (f64-vec-sum v)) (finite-scan v 0 n)))
 
-  ;; Refresh forces once, between half kicks; the chain surrounds the Verlet kernel.
-  (def- (advance a b) ((pt Point) (m f64-vec) (box f64-vec) (model a) (lim b) (cfg RunCfg) (n i64)) -> (r/Result Point str)
-    (let* ((nh (eq (runcfg-mode cfg) 'nhc)) (h (f64* 0.5 (runcfg-dt cfg)))
-           (pre (if nh (chain-half (point-v pt) m (point-chain pt) cfg n) (cons (point-v pt) (point-chain pt))))
-           (v (kick (car pre) (point-f pt) m h 0 n (f64-vec-make n 0.0)))
-           (a (move (point-q pt) v m cfg (point-seed pt) n)) (q (at a 0)))
-      (match (p/md-cell-forces q box model lim)
-        ((r/Err e) (r/Err e))
-        ((r/Ok f)
-         (let* ((b (kick (at a 1) f m h 0 n (f64-vec-make n 0.0)))
-                (post (if nh (chain-half b m (cdr pre) cfg n) (cons b (cdr pre)))) (c (cdr post)))
-           (if (and (finite (chain-x0 c)) (finite (chain-x1 c)) (finite (chain-x2 c)) (p/md-finite-vector? (car post)))
-             (r/Ok (make-point q (car post) f (at a 2) c))
-             (r/Err "md: numerical overflow in thermostat or kick")))))))
+  ;; Specialized zero-overhead NVE velocity Verlet loop keeping v uniquely owned in place across all steps.
+  (def- (nve-loop a b) ((q f64-vec) (v !f64-vec) (f f64-vec) (m f64-vec) (box f64-vec) (model a) (lim b)
+                        (dt f64) (h f64) (n i64) (i i64) (steps i64) (e0 f64) (drift0 f64) (km f64) (um f64))
+    -> (r/Result MdRun str)
+    (if (fx>= i steps)
+      (r/Ok (make-mdrun (make-mdstate q v m) f e0 drift0 km um))
+      (let* (((v1 !f64-vec) (kick! v f m h 0 0 n))
+             (q1 (drift q v1 dt 0 n (f64-vec-make n 0.0))))
+        (match (p/md-cell-forces q1 box model lim)
+          ((r/Err e) (r/Err e))
+          ((r/Ok f1)
+           (let (((v2 !f64-vec) (kick! v1 f1 m h 0 0 n)))
+             (if (not (finite-vel? v2 n))
+               (r/Err "md: numerical overflow in thermostat or kick")
+               (let* ((k (f64* 0.5 (k2 v2 m 0 0 n 0.0))) (u (lane f1 n))
+                      (d (abs-f (f64- (f64+ k u) e0))) (step (fx+ i 1))
+                      (k1 (f64+ km (f64/ (f64- k km) (f64 step)))) (u1 (f64+ um (f64/ (f64- u um) (f64 step)))))
+                 (if (and (finite d) (finite k1) (finite u1))
+                   (nve-loop q1 v2 f1 m box model lim dt h n step steps e0 (max-f drift0 d) k1 u1)
+                   (r/Err "md: nonfinite energy"))))))))))
 
-  ;; Reuse forces and track the largest excursion, not only endpoint drift.
-  (def- (trajectory a b) ((pt Point) (m f64-vec) (box f64-vec) (model a) (lim b) (cfg RunCfg) (n i64)
-                         (i i64) (e0 f64) (drift0 f64) (km f64) (um f64)) -> (r/Result MdRun str)
-    (if (fx= i (runcfg-left cfg))
-      (r/Ok (make-mdrun (make-mdstate (point-q pt) (point-v pt) m) (point-f pt) e0 drift0 km um))
-      (match (advance pt m box model lim cfg n)
-        ((r/Err e) (r/Err e))
-        ((r/Ok next)
-         (let* ((k (f64* 0.5 (k2 (point-v next) m 0 n 0.0))) (u (lane (point-f next) n))
-                (d (rm/f64-abs (f64- (f64+ k u) e0))) (step (fx+ i 1))
-                (k1 (f64+ km (f64/ (f64- k km) (f64 step)))) (u1 (f64+ um (f64/ (f64- u um) (f64 step)))))
-           (if (and (finite d) (finite k1) (finite u1))
-             (trajectory next m box model lim cfg n step e0 (rm/f64-max drift0 d) k1 u1)
-             (r/Err "md: nonfinite energy")))))))
+  ;; Specialized BAOAB Langevin loop keeping v in place and fusing Box-Muller directly into the OU update.
+  (def- (baoab-loop a b) ((q f64-vec) (v !f64-vec) (f f64-vec) (m f64-vec) (box f64-vec) (model a) (lim b)
+                          (cfg RunCfg) (seed i64) (n i64) (i i64) (e0 f64) (drift0 f64) (km f64) (um f64))
+    -> (r/Result MdRun str)
+    (if (fx>= i (runcfg-left cfg))
+      (r/Ok (make-mdrun (make-mdstate q v m) f e0 drift0 km um))
+      (let* ((h (f64* 0.5 (runcfg-dt cfg)))
+             ((v1 !f64-vec) (kick! v f m h 0 0 n))
+             ((q1 !f64-vec) (drift q v1 h 0 n (f64-vec-make n 0.0))))
+        (baoab-ou! q1 v1 m box model lim cfg 0 n seed i e0 drift0 km um))))
+
+  ;; Reversible Nosé-Hoover chain loop keeping v uniquely owned and chain frictions unboxed across all steps.
+  (def- (nhc-loop a b) ((q f64-vec) (v !f64-vec) (f f64-vec) (x0 f64) (x1 f64) (x2 f64)
+                        (m f64-vec) (box f64-vec) (model a) (lim b)
+                        (cfg RunCfg) (n i64) (i i64) (e0 f64) (drift0 f64) (km f64) (um f64)) -> (r/Result MdRun str)
+    (if (fx>= i (runcfg-left cfg))
+      (r/Ok (make-mdrun (make-mdstate q v m) f e0 drift0 km um))
+      (let ((h (f64* 0.5 (runcfg-dt cfg))))
+        (with-chain-half v m x0 x1 x2 cfg n vp px0 px1 px2
+          (let* (((v1 !f64-vec) (kick! vp f m h 0 0 n))
+                 (q1 (drift q v1 (runcfg-dt cfg) 0 n (f64-vec-make n 0.0))))
+            (match (p/md-cell-forces q1 box model lim)
+              ((r/Err e) (r/Err e))
+              ((r/Ok f1)
+               (let (((v2 !f64-vec) (kick! v1 f1 m h 0 0 n)))
+                 (with-chain-half v2 m px0 px1 px2 cfg n v3 nx0 nx1 nx2
+                   (if (not (and (finite nx0) (finite nx1) (finite nx2) (finite-vel? v3 n)))
+                     (r/Err "md: numerical overflow in thermostat or kick")
+                     (let* ((k (f64* 0.5 (k2 v3 m 0 0 n 0.0))) (u (lane f1 n))
+                            (d (abs-f (f64- (f64+ k u) e0))) (step (fx+ i 1))
+                            (k1 (f64+ km (f64/ (f64- k km) (f64 step)))) (u1 (f64+ um (f64/ (f64- u um) (f64 step)))))
+                       (if (and (finite d) (finite k1) (finite u1))
+                         (nhc-loop q1 v3 f1 nx0 nx1 nx2 m box model lim cfg n step e0 (max-f drift0 d) k1 u1)
+                         (r/Err "md: nonfinite energy")))))))))))))
 
   ;; Validate state and initialize the cached force and diagnostics.
   (def- (run-checked a b) ((q f64-vec) (v f64-vec) (m f64-vec) (box f64-vec) (model a) (lim b)
                            (cfg RunCfg) (seed i64)) -> (r/Result MdRun str)
     (let ((n (len q)))
-      (if (not (state-data? q v m lim)) (r/Err "md: invalid trajectory state")
+      (if (not (state-data? q v m lim))
+        (r/Err "md: invalid trajectory state")
         (match (p/md-cell-forces q box model lim)
           ((r/Err e) (r/Err e))
           ((r/Ok f)
-           (let* ((k (f64* 0.5 (k2 v m 0 n 0.0))) (u (lane f n)) (e0 (f64+ k u))
-                  (zero (fx= (runcfg-left cfg) 0)))
-             (if (finite e0)
-               (trajectory (make-point q v f seed (make-chain 0.0 0.0 0.0)) m box model lim cfg n 0 e0 0.0
-                 (if zero k 0.0) (if zero u 0.0))
-               (r/Err "md: nonfinite initial energy"))))))))
+            (let* ((k (f64* 0.5 (k2 v m 0 0 n 0.0)))
+                   (u (lane f n))
+                   (e0 (f64+ k u))
+                   (steps (runcfg-left cfg))
+                   (zero (fx= steps 0)))
+              (cond
+                ((not (finite e0)) (r/Err "md: nonfinite initial energy"))
+                (zero (r/Ok (make-mdrun (make-mdstate q v m) f e0 0.0 k u)))
+                (t
+                 (let (((v0 !f64-vec) (f64-vec-scale v 1.0)) (mode (runcfg-mode cfg)))
+                   (cond
+                     ((eq mode 'nve) (nve-loop q v0 f m box model lim (runcfg-dt cfg) (f64* 0.5 (runcfg-dt cfg)) n 0 steps e0 0.0 0.0 0.0))
+                     ((eq mode 'baoab) (baoab-loop q v0 f m box model lim cfg seed n 0 e0 0.0 0.0 0.0))
+                     (t (nhc-loop q v0 f 0.0 0.0 0.0 m box model lim cfg n 0 e0 0.0 0.0 0.0))))))))))))
 
   ;; A common validation boundary prevents forged fields and wide counts from reaching arithmetic.
   (def- (run a b c) ((s a) (box f64-vec) (model b) (dt f64) (steps int) (lim c) (mode sym)
