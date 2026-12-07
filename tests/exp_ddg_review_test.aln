@@ -412,6 +412,85 @@
                           (close? (f64/ (f64-vec-ref p 18) (f64* 5.0 s)) 1.0 1.0e-12)))))))
     (and n1 n2 n-uv c160 g160 tw-ok)))
 
+;; Verifies ddg-curvatures avoids 1/mass reciprocal overflow on subnormal positive vertex masses across deg-7, deg-6, and irregular vertices.
+(def- subnormal-mass-curvature ((lim lap/DdgLimits)) -> bool
+  (let* ((r1 1.0e-155) (r2 (f64sqrt r1)) (r3 1.0) (s60 0.8660254037844386)
+         (m7 (surface
+               (f64-vec-from-list
+                 (list 0.0 0.0 0.0
+                       r1 0.0 0.0 (f64* 0.5 r1) (f64* s60 r1) 0.0 (f64* -0.5 r1) (f64* s60 r1) 0.0
+                       (f64- 0.0 r1) 0.0 0.0 (f64* -0.5 r1) (f64- 0.0 (f64* s60 r1)) 0.0 (f64* 0.5 r1) (f64- 0.0 (f64* s60 r1)) 0.0
+                       r2 0.0 0.0 (f64* 0.5 r2) (f64* s60 r2) 0.0 (f64* -0.5 r2) (f64* s60 r2) 0.0
+                       (f64- 0.0 r2) 0.0 0.0 (f64* -0.5 r2) (f64- 0.0 (f64* s60 r2)) 0.0 (f64* 0.5 r2) (f64- 0.0 (f64* s60 r2)) 0.0
+                       r3 0.0 0.0 (f64* 0.5 r3) (f64* s60 r3) 0.0 (f64* -0.5 r3) (f64* s60 r3) 0.0
+                       (f64- 0.0 r3) 0.0 0.0 (f64* -0.5 r3) (f64- 0.0 (f64* s60 r3)) 0.0 (f64* 0.5 r3) (f64- 0.0 (f64* s60 r3)) 0.0))
+               (i32-vec-from-list
+                 (list 0 1 2 0 2 3 0 3 4 0 4 5 0 5 6 0 6 1
+                       1 7 2 7 8 2 2 8 3 8 9 3 3 9 4 9 10 4 4 10 5 10 11 5 5 11 6 11 12 6 6 12 1 12 7 1
+                       7 13 8 13 14 8 8 14 9 14 15 9 9 15 10 15 16 10 10 16 11 16 17 11 11 17 12 17 18 12 12 18 7 18 13 7))))
+         (c1 0.30901699437494745) (s1 0.9510565162951535)
+         (c2 -0.8090169943749473) (s2 0.5877852522924732)
+         (c3 -0.8090169943749475) (s3 -0.587785252292473)
+         (c4 0.30901699437494723) (s4 -0.9510565162951536)
+         (m6 (surface
+               (f64-vec-from-list
+                 (list 0.0 0.0 0.0
+                       r1 0.0 0.0 (f64* c1 r1) (f64* s1 r1) 0.0 (f64* c2 r1) (f64* s2 r1) 0.0
+                       (f64* c3 r1) (f64* s3 r1) 0.0 (f64* c4 r1) (f64* s4 r1) 0.0
+                       r2 0.0 0.0 (f64* c1 r2) (f64* s1 r2) 0.0 (f64* c2 r2) (f64* s2 r2) 0.0
+                       (f64* c3 r2) (f64* s3 r2) 0.0 (f64* c4 r2) (f64* s4 r2) 0.0
+                       r3 0.0 0.0 (f64* c1 r3) (f64* s1 r3) 0.0 (f64* c2 r3) (f64* s2 r3) 0.0
+                       (f64* c3 r3) (f64* s3 r3) 0.0 (f64* c4 r3) (f64* s4 r3) 0.0))
+               (i32-vec-from-list
+                 (list 0 1 2 0 2 3 0 3 4 0 4 5 0 5 1
+                       1 6 2 6 7 2 2 7 3 7 8 3 3 8 4 8 9 4 4 9 5 9 10 5 5 10 1 10 6 1
+                       6 11 7 11 12 7 7 12 8 12 13 8 8 13 9 13 14 9 9 14 10 14 15 10 10 15 6 15 11 6))))
+         (m5 (surface
+               (f64-vec-from-list
+                 (list 0.0 0.0 0.0
+                       r1 0.0 0.0 0.0 r1 0.0 (f64- 0.0 r1) 0.0 0.0 0.0 (f64- 0.0 r1) 0.0
+                       r2 0.0 0.0 0.0 r2 0.0 (f64- 0.0 r2) 0.0 0.0 0.0 (f64- 0.0 r2) 0.0
+                       r3 0.0 0.0 0.0 r3 0.0 (f64- 0.0 r3) 0.0 0.0 0.0 (f64- 0.0 r3) 0.0))
+               (i32-vec-from-list
+                 (list 0 1 2 0 2 3 0 3 4 0 4 1
+                       1 5 2 5 6 2 2 6 3 6 7 3 3 7 4 7 8 4 4 8 1 8 5 1
+                       5 9 6 9 10 6 6 10 7 10 11 7 7 11 8 11 12 8 8 12 5 12 9 5))))
+         (ok7 (match (lap/ddg-curvatures m7 lim)
+                ((res/Err _) nil)
+                ((res/Ok c) (and (f64= (f64-vec-ref (lap/ddgcurvature-mean c) 0) 0.0)
+                                 (close? (f64-vec-ref (lap/ddgcurvature-mean c) 18) 1.5 1.0e-12)))))
+         (ok6 (match (lap/ddg-curvatures m6 lim)
+                ((res/Err _) nil)
+                ((res/Ok c) (mesh/f64-finite? (f64-vec-ref (lap/ddgcurvature-mean c) 0)))))
+         (ok5 (match (lap/ddg-curvatures m5 lim)
+                ((res/Err _) nil)
+                ((res/Ok c) (and (f64= (f64-vec-ref (lap/ddgcurvature-mean c) 0) 0.0)
+                                 (close? (f64-vec-ref (lap/ddgcurvature-mean c) 12) 2.0 1.0e-12))))))
+    (and ok7 ok6 ok5)))
+
+;; Verifies PCG r.(dinv*r) avoids premature r^2 underflow in both pcg-rz-tail (5x5) and pcg-rz-4 (8x8).
+(def- pcg-mixed-scale-rz ((lim lap/DdgLimits)) -> bool
+  (let* ((d0 1.0e100) (o0 2.0e99) (d1 1.0e-260) (o1 2.0e-261)
+         (a5 (sp/make-csrmatrix 5 5
+               (i32-vec-from-list (list 0 2 4 6 9 11))
+               (i32-vec-from-list (list 0 1 0 1 2 3 2 3 4 3 4))
+               (f64-vec-from-list (list d0 o0 o0 d0 d1 o1 o1 d1 o1 o1 d1))))
+         (b5 (f64-vec-from-list (list 1.0 2.0 1.0e-165 2.0e-165 3.0e-165)))
+         (a8 (sp/make-csrmatrix 8 8
+               (i32-vec-from-list (list 0 2 5 8 10 12 15 18 20))
+               (i32-vec-from-list (list 0 1 0 1 2 1 2 3 2 3 4 5 4 5 6 5 6 7 6 7))
+               (f64-vec-from-list (list d0 o0 o0 d0 o0 o0 d0 o0 o0 d0 d1 o1 o1 d1 o1 o1 d1 o1 o1 d1))))
+         (b8 (f64-vec-from-list (list 1.0 2.0 3.0 4.0 1.0e-165 2.0e-165 3.0e-165 4.0e-165)))
+         (ok5 (match (lap/ddg-solve a5 b5 (f64-vec-make 0 0.0) lim)
+                ((res/Err _) nil)
+                ((res/Ok x) (and (close? (f64/ (f64-vec-ref x 0) 6.25e-101) 1.0 1.0e-12)
+                                 (close? (f64/ (f64-vec-ref x 4) 2.7391304347826085e95) 1.0 1.0e-12)))))
+         (ok8 (match (lap/ddg-solve a8 b8 (f64-vec-make 0 0.0) lim)
+                ((res/Err _) nil)
+                ((res/Ok x) (and (close? (f64/ (f64-vec-ref x 0) 7.07803992740472e-101) 1.0 1.0e-12)
+                                 (close? (f64/ (f64-vec-ref x 4) 7.07803992740472e94) 1.0 1.0e-12))))))
+    (and ok5 ok8)))
+
 ;; Labels every result independently so the same binary source reports pre-fix and post-fix outcomes.
 (def- report ((name str) (ok bool)) -> str (cat name (if ok "=PASS\n" "=FAIL\n")))
 
@@ -425,7 +504,8 @@
          (n1 (dirichlet-missing-diag l)) (n2 (cache-validation l))
          (n3 (trusted-fastpath-validation l)) (n4 (tiny-scale-heat l))
          (s1 (extreme-energy l)) (s2 (extreme-uv l)) (s3 (extreme-curvature l))
-         (s4 (extreme-sliver l)) (s5 (extreme-flow-heat l)) (s6 (extreme-needle-and-scale l)))
+         (s4 (extreme-sliver l)) (s5 (extreme-flow-heat l)) (s6 (extreme-needle-and-scale l))
+         (r1 (subnormal-mass-curvature l)) (r2 (pcg-mixed-scale-rz l)))
     (cat (report "H1 obtuse heat" a) (report "H1 non-Delaunay UV" b) (report "H1 huge heat time" c)
          (report "H1 extreme centered flow" d) (report "H2 translated MCF" e) (report "H2 translated biharmonic" f)
          (report "M3 homogeneous SPD" g) (report "M3 homogeneous Dirichlet" h) (report "M4 sliver diagonal" i)
@@ -436,4 +516,5 @@
          (report "Scale curvature overflow and Vieta" s3) (report "Scale extreme mixed-edge sliver" s4)
          (report "Scale extreme heat flow and mass-shift" s5)
          (report "Scale axis-aligned needle prescale and component collapse" s6)
-         (if (and a b c d e f g h i j k m n1 n2 n3 n4 s1 s2 s3 s4 s5 s6) "ALL_TESTS_PASSED" "DDG_REVIEW_FAILED"))))
+         (report "Scale subnormal mass curvature" r1) (report "Scale PCG mixed-scale rz" r2)
+         (if (and a b c d e f g h i j k m n1 n2 n3 n4 s1 s2 s3 s4 s5 s6 r1 r2) "ALL_TESTS_PASSED" "DDG_REVIEW_FAILED"))))

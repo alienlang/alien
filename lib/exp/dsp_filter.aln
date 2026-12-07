@@ -197,6 +197,33 @@
              (m2 (f64- (f64* (f64-vec-ref c (fx+ o 8)) u) (f64* (f64-vec-ref c (fx+ o 11)) v))))
         (tdf2-fwd2 (f64-vec-set y i v) (fx+ i 1) n c o n1 n2 m1 m2))))
 
+  ;; One TDF-II section on input x with states (z1, z2), its coefficients [b0 b1 b2 a1 a2] at constant lanes
+  ;; o..o+4 of cf: binds the output y and the next states (n1, n2) in scipy's exact expression order.
+  (defmacro tdf2-step (cf o x z1 z2 y n1 n2 body)
+    `(let* ((x# ,x)
+            (,y (f64+ (f64* (f64-vec-ref ,cf ,o) x#) ,z1))
+            (,n1 (f64+ (f64- (f64* (f64-vec-ref ,cf ,(+ o 1)) x#) (f64* (f64-vec-ref ,cf ,(+ o 3)) ,y)) ,z2))
+            (,n2 (f64- (f64* (f64-vec-ref ,cf ,(+ o 2)) x#) (f64* (f64-vec-ref ,cf ,(+ o 4)) ,y))))
+       ,body))
+
+  ;; Four cascaded TDF-II sections per sample in place, their 20 coefficients packed in cf: each section's
+  ;; recurrence is that of tdf2-fwd, but the four serial state chains overlap in one pass instead of four.
+  (def- tdf2-fwd4 ((y !f64-vec) (i i64) (n i64) (cf f64-vec) (a1 f64) (a2 f64) (b1 f64) (b2 f64)
+                   (c1 f64) (c2 f64) (d1 f64) (d2 f64)) -> !f64-vec
+    (if (fx>= i n)
+      y
+      (tdf2-step cf 0 (f64-vec-ref y i) a1 a2 u na1 na2
+        (tdf2-step cf 5 u b1 b2 v nb1 nb2
+          (tdf2-step cf 10 v c1 c2 p nc1 nc2
+            (tdf2-step cf 15 p d1 d2 q nd1 nd2
+              (tdf2-fwd4 (f64-vec-set y i q) (fx+ i 1) n cf na1 na2 nb1 nb2 nc1 nc2 nd1 nd2)))))))
+
+  ;; Packs [b0 b1 b2 a1 a2] of sections s..s+3 of c (6 lanes each, a0 skipped) into 20 lanes from lane j.
+  (def- pack4 ((c f64-vec) (o i64) (j i64) (dst !f64-vec)) -> f64-vec
+    (if (fx= j 20) dst
+      (let ((k (fx+ o (fx+ (fx* 6 (fx/ j 5)) (case (fxmod j 5) ((0) 0) ((1) 1) ((2) 2) ((3) 4) (t 5))))))
+        (pack4 c o (fx+ j 1) (f64-vec-set dst j (f64-vec-ref c k))))))
+
   ;; One TDF-II section over y[i], y[i-1], .., y[0] in place (filtering the time-reversed signal).
   (def- tdf2-bwd ((y !f64-vec) (i i64) (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64) (z1 f64) (z2 f64)) -> !f64-vec
     (if (fx< i 0)
@@ -207,7 +234,11 @@
              (n2 (f64- (f64* b2 xi) (f64* a2 yi))))
         (tdf2-bwd (f64-vec-set y i yi) (fx- i 1) b0 b1 b2 a1 a2 n1 n2))))
 
-  ;; Runs sections s..ns of c over y in place, initial states zi[s] * x0 (zi empty: zero state); two at a time.
+  ;; Initial state lane k of the cascade: zi[k] * x0, or 0.0 for an empty zi (zero state).
+  (defmacro zi0 (zi k x0) `(if (fx> (f64-vec-len ,zi) 0) (f64* (f64-vec-ref ,zi ,k) ,x0) 0.0))
+
+  ;; Runs sections s..ns of c over y in place, initial states zi[s] * x0 (zi empty: zero state); four at a time,
+  ;; then two, then one.
   (def- cascade-fwd ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64)) -> !f64-vec
     (if (fx>= s ns)
       y
@@ -215,23 +246,57 @@
              (has-zi (fx> (f64-vec-len zi) 0))
              (z1 (if has-zi (f64* (f64-vec-ref zi (fx* s 2)) x0) 0.0))
              (z2 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 1)) x0) 0.0)))
-        (if (fx< (fx+ s 1) ns)
-          (let ((w1 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 2)) x0) 0.0))
-                (w2 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 3)) x0) 0.0)))
-            (cascade-fwd (tdf2-fwd2 y 0 n c o z1 z2 w1 w2) n c zi x0 (fx+ s 2) ns))
-          (cascade-fwd (tdf2-fwd y 0 n (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
-                                 (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5)) z1 z2)
-                       n c zi x0 (fx+ s 1) ns)))))
+        (if (fx< (fx+ s 3) ns)
+          (let ((k (fx* s 2)))
+            (cascade-fwd (tdf2-fwd4 y 0 n (pack4 c o 0 (f64-vec-make 20 0.0)) z1 z2 (zi0 zi (fx+ k 2) x0) (zi0 zi (fx+ k 3) x0) (zi0 zi (fx+ k 4) x0)
+                           (zi0 zi (fx+ k 5) x0) (zi0 zi (fx+ k 6) x0) (zi0 zi (fx+ k 7) x0))
+              n c zi x0 (fx+ s 4) ns))
+          (cascade-two y n c zi x0 s ns o z1 z2)))))
 
-  ;; Runs sections s..ns of c backwards over y in place from states zi[s] * x0.
+  ;; The two-section and one-section steps of cascade-fwd for the sections left after the groups of four.
+  (def- cascade-two ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64) (o i64) (z1 f64) (z2 f64))
+      -> !f64-vec
+    (let ((has-zi (fx> (f64-vec-len zi) 0)))
+      (if (fx< (fx+ s 1) ns)
+        (let ((w1 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 2)) x0) 0.0))
+              (w2 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 3)) x0) 0.0)))
+          (cascade-fwd (tdf2-fwd2 y 0 n c o z1 z2 w1 w2) n c zi x0 (fx+ s 2) ns))
+        (cascade-fwd (tdf2-fwd y 0 n (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
+                               (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5)) z1 z2)
+                     n c zi x0 (fx+ s 1) ns))))
+
+  ;; The backward form of tdf2-fwd4: four cascaded sections over y[i], y[i-1], .., y[0] in place.
+  (def- tdf2-bwd4 ((y !f64-vec) (i i64) (cf f64-vec) (a1 f64) (a2 f64) (b1 f64) (b2 f64) (c1 f64) (c2 f64) (d1 f64)
+                   (d2 f64)) -> !f64-vec
+    (if (fx< i 0)
+      y
+      (tdf2-step cf 0 (f64-vec-ref y i) a1 a2 u na1 na2
+        (tdf2-step cf 5 u b1 b2 v nb1 nb2
+          (tdf2-step cf 10 v c1 c2 p nc1 nc2
+            (tdf2-step cf 15 p d1 d2 q nd1 nd2
+              (tdf2-bwd4 (f64-vec-set y i q) (fx- i 1) cf na1 na2 nb1 nb2 nc1 nc2 nd1 nd2)))))))
+
+  ;; Runs sections s..ns of c backwards over y in place from states zi[s] * x0, four sections per pass while at
+  ;; least four remain.
   (def- cascade-bwd ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64)) -> !f64-vec
     (if (fx>= s ns)
       y
-      (let ((o (fx* s 6)))
-        (cascade-bwd (tdf2-bwd y (fx- n 1) (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
-                               (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5))
-                               (f64* (f64-vec-ref zi (fx* s 2)) x0) (f64* (f64-vec-ref zi (fx+ (fx* s 2) 1)) x0))
-                     n c zi x0 (fx+ s 1) ns))))
+      (let ((o (fx* s 6)) (k (fx* s 2)))
+        (if (fx< (fx+ s 3) ns)
+          (cascade-bwd (tdf2-bwd4 y (fx- n 1) (pack4 c o 0 (f64-vec-make 20 0.0)) (f64* (f64-vec-ref zi k) x0)
+                         (f64* (f64-vec-ref zi (fx+ k 1)) x0) (f64* (f64-vec-ref zi (fx+ k 2)) x0)
+                         (f64* (f64-vec-ref zi (fx+ k 3)) x0) (f64* (f64-vec-ref zi (fx+ k 4)) x0)
+                         (f64* (f64-vec-ref zi (fx+ k 5)) x0) (f64* (f64-vec-ref zi (fx+ k 6)) x0)
+                         (f64* (f64-vec-ref zi (fx+ k 7)) x0))
+            n c zi x0 (fx+ s 4) ns)
+          (cascade-bwd1 y n c zi x0 s ns o)))))
+
+  ;; One backward section of cascade-bwd, for the sections left after the groups of four.
+  (def- cascade-bwd1 ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64) (o i64)) -> !f64-vec
+    (cascade-bwd (tdf2-bwd y (fx- n 1) (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
+                           (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5))
+                           (f64* (f64-vec-ref zi (fx* s 2)) x0) (f64* (f64-vec-ref zi (fx+ (fx* s 2) 1)) x0))
+                 n c zi x0 (fx+ s 1) ns))
 
   ;; "" when sos and x can be filtered within lim (signal checks plus sections x samples work).
   (def- filter-check ((s Sos) (x f64-vec) (lim dc/DspLimits)) -> str

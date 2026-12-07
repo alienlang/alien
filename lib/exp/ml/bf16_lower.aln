@@ -1,0 +1,372 @@
+;;; lib/exp/ml/bf16_lower.aln -- BF16 / FP16 CAST lowering helpers and mixed-precision RecSys model graphs
+;;;
+;;; 100% pure (--caps none). Decides when a graph-level cast between f32 / f64 / bf16 / f16 lowers to the
+;;; daemon's native CAST verb (CPU, eager CUDA, PLAN_RUN and CUDA Graphs all run the bit-exact kernels of
+;;; ext/ml/rt_cuda_cast.h) instead of a generated PTX kernel, and builds full RecSys models (DLRM with a
+;;; 16-bit TBE table, a multi-task MMoE ranker, and a self-attention session ranker) under one precision
+;;; switch: 'f32 is the plain FP32 graph, 'bf16 / 'f16 follow the torch.autocast op policy (every GEMM and
+;;; BMM on Tensor Cores with f32 accumulation, embeddings in the 16-bit table dtype, bias, activations,
+;;; LayerNorm, softmax and losses in f32 on master weights), so infer and train compile through
+;;; ml-plan-compile! / ml-compile-fast and reverse-mode AD differentiates every cast (d cast(x) = cast(dy)).
+
+(module exp.ml.bf16_lower
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.graph :as gr)
+  (import exp.ml.shape :as sh)
+  (import exp.ml.fuse :as fu)
+  (import exp.ml.fuse_rt_util :as fru)
+  (import exp.ml.ops :as ops)
+  (import exp.ml.nn :as nn)
+  (import exp.ml.recsys :as rec)
+  (import exp.ml.mixed_precision :as mp)
+  (export half-dt-p float-dt-p cast-native-p cast-native-line wide-dt half-src-dt
+          half-native-node-p half-native-step-p native-cast-node-p half-fold-skips half-views-folded-p half-folded-p half-view-line half-matmul-line
+          t-to t-to-bf16 t-to-f16 t-to-f32
+          prec-ok-p prec-linear prec-matmul prec-mlp-fwd
+          dlrm-forward dlrm-loss init-mtml mtml-forward mtml-loss
+          init-session session-forward session-loss)
+
+  ;; ---------------------------------------------------------------------------
+  ;; CAST lowering decisions
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for the two 16-bit float dtypes.
+  (def half-dt-p ((dt sym)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True for the float dtypes the runtime CAST verb converts between.
+  (def float-dt-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64) (half-dt-p dt)))
+
+  ;; A cast lowers to the native CAST verb when both sides are floats and one is 16-bit: the CUDA daemon runs
+  ;; it in place of the f32 / f64-only generated cast kernels (eager, PLAN_RUN and CUDA Graph replay alike).
+  (def cast-native-p ((src sym) (dst sym)) -> bool
+    (and (float-dt-p src) (float-dt-p dst) (or (half-dt-p src) (half-dt-p dst))))
+
+  ;; The f32 compute dtype of a 16-bit elementwise op or reduction in a compiled CUDA plan (others unchanged).
+  (def wide-dt ((dt sym)) -> sym
+    (if (half-dt-p dt) 'f32 dt))
+
+  ;; The dtype of a node's first input ('none without inputs): the compute dtype of an elementwise op.
+  (def half-src-dt ((op sym) (ins (list gr/MlNode))) -> sym
+    (if (or (null ins) (eq op 'cast)) 'none (gr/mlnode-dtype (car ins))))
+
+  ;; The CAST verb line converting batch ref to dst.
+  (def cast-native-line ((dst sym) (ref str)) -> str
+    (cat "CAST " (str dst) " " ref))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 16-bit GEMM / BMM operand transpose folding for compiled CUDA plans
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for the view ops a compiled plan materializes with a strided copy.
+  (def- view-op-p ((op sym)) -> bool
+    (or (eq op 'transpose) (eq op 'permute) (eq op 'slice) (eq op 'expand)))
+
+  ;; True for a 16-bit matmul / bmm node (cuBLAS Tensor-Core GEMM_EX with f32 accumulation).
+  (def- half-matmul-p ((nd gr/MlNode)) -> bool
+    (and (half-dt-p (gr/mlnode-dtype nd)) (or (eq (gr/mlnode-op nd) 'matmul) (eq (gr/mlnode-op nd) 'bmm))))
+
+  ;; 16-bit nodes the CUDA compiled plan lowers to daemon verbs (GEMM / BMM / CAST / COPY_STRIDED or a folded
+  ;; view) instead of generated PTX, so the kernel preloader skips them.
+  (def half-native-node-p ((nd gr/MlNode)) -> bool
+    (and (half-dt-p (gr/mlnode-dtype nd)) (or (half-matmul-p nd) (view-op-p (gr/mlnode-op nd)))))
+
+  ;; half-native-node-p of a fused plan's 'rt-op step (fused-kernel, input and const steps are never native).
+  (def half-native-step-p ((step fu/FusedStep)) -> bool
+    (and (eq (fu/fusedstep-kind step) 'rt-op) (half-native-node-p (fu/fusedstep-rt-node step))))
+
+  ;; True for a cast node that lowers to the native CAST verb (ins: its bound input nodes).
+  (def native-cast-node-p ((nd gr/MlNode) (ins (list gr/MlNode))) -> bool
+    (and (eq (gr/mlnode-op nd) 'cast) (pairp ins) (cast-native-p (gr/mlnode-dtype (car ins)) (gr/mlnode-dtype nd))))
+
+  ;; True when a transpose of rank 2 or 3 swaps exactly the last two dims (negative dims allowed).
+  (def- last2-transpose-p ((nd gr/MlNode)) -> bool
+    (let ((r (length (gr/mlnode-shape nd)))
+          (a (gr/mlnode-attrs nd)))
+      (and (eq (gr/mlnode-op nd) 'transpose) (or (fx= r 2) (fx= r 3)) (pairp a) (pairp (cdr a))
+           (let ((d0 (if (fx< (car a) 0) (fx+ r (car a)) (car a)))
+                 (d1 (if (fx< (car (cdr a)) 0) (fx+ r (car (cdr a))) (car (cdr a)))))
+             (or (and (fx= d0 (fx- r 2)) (fx= d1 (fx- r 1))) (and (fx= d1 (fx- r 2)) (fx= d0 (fx- r 1))))))))
+
+  ;; True when half-matmul-line can read operand pos (0 = a, 1 = b) of an a-sh @ b-sh product transposed in
+  ;; place: a only without a batch broadcast, b also as the 2-D right operand of a flattened GEMM.
+  (def- fold-ok-p ((pos i64) (a-sh (list i64)) (b-sh (list i64))) -> bool
+    (let ((ra (length a-sh))
+          (rb (length b-sh)))
+      (or (and (fx= ra rb) (or (fx= ra 2) (and (fx= ra 3) (fx= (car a-sh) (car b-sh)))))
+          (and (fx= pos 1) (fx= rb 2)))))
+
+  ;; Records consumer (node . operand position) under each input index of every node.
+  (def- consumers ((nodes (list gr/MlNode)) (acc (map i64 any))) -> (map i64 any)
+    (if (null nodes)
+      acc
+      (consumers (cdr nodes) (consumers-of (car nodes) (gr/mlnode-input-idxs (car nodes)) 0 acc))))
+
+  ;; Tail loop of consumers over one node's inputs.
+  (def- consumers-of ((nd gr/MlNode) (ins (list i64)) (pos i64) (acc (map i64 any))) -> (map i64 any)
+    (if (null ins)
+      acc
+      (consumers-of nd (cdr ins) (fx+ pos 1) (put acc (car ins) (cons (cons nd pos) (get-or acc (car ins) nil))))))
+
+  ;; True when every consumer is a 16-bit matmul reading this node at a foldable operand position.
+  (def- all-fold-p ((uses any) (node-map any)) -> bool
+    (cond
+      ((null uses) t)
+      (t (let* ((nd (car (car uses)))
+                (ins (gr/mlnode-input-idxs nd)))
+           (and (half-matmul-p nd)
+                (fold-ok-p (cdr (car uses)) (gr/mlnode-shape (get node-map (car ins)))
+                           (gr/mlnode-shape (get node-map (car (cdr ins)))))
+                (all-fold-p (cdr uses) node-map))))))
+
+  ;; The set of 16-bit last-2-dim transposes, outside the graph outputs, whose every consumer is a 16-bit GEMM
+  ;; or BMM that reads the untransposed source with its ta / tb flag (exec_rt's cuBLAS folding, for plans).
+  (def half-fold-skips ((nodes (list gr/MlNode)) (node-map any) (out-idxs (list i64))) -> (map i64 bool)
+    (fold-skips-loop nodes (consumers nodes (map)) node-map out-idxs (map)))
+
+  ;; Tail loop of half-fold-skips.
+  (def- fold-skips-loop ((nodes (list gr/MlNode)) (uses (map i64 any)) (node-map any) (outs (list i64))
+                         (acc (map i64 bool))) -> (map i64 bool)
+    (if (null nodes)
+      acc
+      (let* ((nd (car nodes))
+             (i (gr/mlnode-idx nd))
+             (u (get-or uses i nil)))
+        (fold-skips-loop (cdr nodes) uses node-map outs
+                         (if (and (half-dt-p (gr/mlnode-dtype nd)) (last2-transpose-p nd) (not (null u))
+                                  (not (member i outs)) (all-fold-p u node-map))
+                           (put acc i t)
+                           acc)))))
+
+  ;; True when every 16-bit view node folds into a GEMM; otherwise the graph keeps eager BATCH_RUN execution,
+  ;; whose COPY_STRIDED copies 16-bit buffers on CUDA (PLAN_RUN's strided copy is f32-only).
+  (def half-views-folded-p ((nodes (list gr/MlNode)) (skips (map i64 bool))) -> bool
+    (cond
+      ((null nodes) t)
+      ((and (half-dt-p (gr/mlnode-dtype (car nodes))) (view-op-p (gr/mlnode-op (car nodes)))
+            (not (has skips (gr/mlnode-idx (car nodes)))))
+       nil)
+      (t (half-views-folded-p (cdr nodes) skips))))
+
+  ;; True for a 16-bit transpose folded into its GEMM (in the plan's \"__cuda:tskip\" set): it binds its source ref.
+  (def half-folded-p ((nd gr/MlNode) (sk any)) -> bool
+    (has (get-or sk "__cuda:tskip" (map)) (gr/mlnode-idx nd)))
+
+  ;; The native COPY_STRIDED line materializing a 16-bit view of the contiguous src node (BATCH_RUN graphs only).
+  (def half-view-line ((op sym) (src gr/MlNode) (attrs any) (ref str)) -> (pair sym str)
+    (let ((vl (fru/view-op-layout op (gr/mlnode-shape src) attrs)))
+      (if (eq (car vl) 'err)
+        vl
+        (let ((ns (at vl 1)))
+          (cons 'ok (fru/fmt-copy-strided ref (at vl 3) ns (at vl 2) (product ns) 0 (sh/shape-contiguous-strides ns)))))))
+
+  ;; The cuBLAS GEMM / BMM line of a 16-bit product of nodes ins with bound refs (a folded transpose is bound to
+  ;; its source and flagged by ta / tb): 2-D GEMM, [.., m, k] @ [k, n] flattened to one GEMM, or a BMM over
+  ;; equal batch dims. Returns (ok . line), or (err . message) without cuBLAS or for a broadcast batch.
+  (def half-matmul-line ((ins (list gr/MlNode)) (refs (list str)) (has-cublas bool) (sk any)) -> (pair sym str)
+    (let* ((a-sh (gr/mlnode-shape (car ins)))
+           (b-sh (gr/mlnode-shape (car (cdr ins))))
+           (ta (half-folded-p (car ins) sk))
+           (ra (length a-sh))
+           (rb (length b-sh))
+           (k (at a-sh (fx- ra 1)))
+           (tail (cat " " (str (at b-sh (fx- rb 1))) " " (str k) (if ta " 1" " 0")
+                      (if (half-folded-p (car (cdr ins)) sk) " 1" " 0")))
+           (ops (cat (car refs) " " (car (cdr refs)) " ")))
+      (cond
+        ((not has-cublas) (cons 'err "ml-exec-compiled!: CUDA 16-bit matmul needs cuBLAS"))
+        ((and (fx= ra 2) (fx= rb 2)) (cons 'ok (cat "GEMM " ops (str (car a-sh)) tail)))
+        ((and (fx= rb 2) (not ta)) (cons 'ok (cat "GEMM " ops (str (product-init a-sh)) tail)))
+        ((and (fx= ra 3) (fx= rb 3) (fx= (car a-sh) (car b-sh)))
+         (cons 'ok (cat "BMM " ops (str (car a-sh)) " " (str (at a-sh 1)) tail)))
+        (t (cons 'err "ml-compile-plan: CUDA 16-bit matmul needs equal batch dims or a 2-D right operand")))))
+
+  ;; Product of a shape's dims.
+  (def- product ((sh (list i64))) -> i64
+    (if (null sh) 1 (fx* (car sh) (product (cdr sh)))))
+
+  ;; Product of every dim but the last: the row count of a flattened [.., m, k] operand, defined when k = 0.
+  (def- product-init ((sh (list i64))) -> i64
+    (if (or (null sh) (null (cdr sh))) 1 (fx* (car sh) (product-init (cdr sh)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Graph-level casts
+  ;; ---------------------------------------------------------------------------
+
+  ;; Casts x to dt, or returns x unchanged when it already has dtype dt (no graph node).
+  (def t-to ((x ten/Tensor) (dt sym)) -> ten/Tensor
+    (if (eq (ten/tensor-dtype x) dt) x (ops/t-cast x dt)))
+
+  ;; Rounds x to bfloat16 (round to nearest even, NaN quieted keeping its payload).
+  (def t-to-bf16 ((x ten/Tensor)) -> ten/Tensor
+    (t-to x 'bf16))
+
+  ;; Rounds x to IEEE binary16 (round to nearest even, overflow to Inf, NaN quieted keeping its payload).
+  (def t-to-f16 ((x ten/Tensor)) -> ten/Tensor
+    (t-to x 'f16))
+
+  ;; Widens (or narrows) x to f32.
+  (def t-to-f32 ((x ten/Tensor)) -> ten/Tensor
+    (t-to x 'f32))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Precision-switched layers ('f32 = plain FP32, 'bf16 / 'f16 = autocast)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for a supported model precision.
+  (def prec-ok-p ((prec sym)) -> bool
+    (or (eq prec 'f32) (half-dt-p prec)))
+
+  ;; The autocast policy of a 16-bit precision.
+  (def- policy ((prec sym)) -> mp/AutocastPolicy
+    (if (eq prec 'f16) (mp/make-f16-policy) (mp/make-bf16-policy)))
+
+  ;; x @ w^T (+ b) in f32, or with 16-bit operands and an f32 result (the bias stays f32).
+  (def prec-linear ((prec sym) (x ten/Tensor) (w ten/Tensor) (b (? ten/Tensor))) -> ten/Tensor
+    (if (eq prec 'f32) (ops/t-linear x w b) (mp/autocast-linear (policy prec) x w b)))
+
+  ;; a @ b (batched by leading dims) in f32, or with 16-bit operands and an f32 result.
+  (def prec-matmul ((prec sym) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (if (eq prec 'f32)
+      (ops/t-matmul a b)
+      (t-to-f32 (ops/t-matmul (t-to a prec) (t-to b prec)))))
+
+  ;; RecSys MLP over <prefix>.<i>.{w,b} (activation after every layer but the last unless final-act-p).
+  (def prec-mlp-fwd ((prec sym) (params (map str ten/Tensor)) (prefix str) (n i64) (act sym)
+                     (final-act-p bool) (x ten/Tensor)) -> ten/Tensor
+    (if (eq prec 'f32)
+      (rec/mlp-fwd params prefix n act final-act-p x)
+      (mp/autocast-mlp-fwd (policy prec) params prefix n act final-act-p x)))
+
+  ;; Looks up a required parameter.
+  (def- pget ((params (map str ten/Tensor)) (k str)) -> ten/Tensor
+    (let ((v (map-get-or params k nil)))
+      (if (null v) (error (cat "bf16_lower: missing parameter " k)) v)))
+
+  ;; Mean binary cross-entropy of f32 logits against labels.
+  (def- bce ((logits ten/Tensor) (labels ten/Tensor)) -> ten/Tensor
+    (rec/bce-with-logits logits labels nil 'mean))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DLRM: one TBE_FWD over all tables (f32 or 16-bit resident table), dot interaction, two MLPs
+  ;; ---------------------------------------------------------------------------
+
+  ;; DLRM logits (B, 1): weights is the flat table in its storage dtype (TBE pools to f32), the dense and over
+  ;; arch MLPs follow prec, the dot interaction stays f32.
+  (def dlrm-forward ((prec sym) (cfg rec/DlrmCfg) (dense (map str ten/Tensor)) (weights ten/Tensor)
+                     (row-offs ten/Tensor) (indices ten/Tensor) (bag-offs ten/Tensor) (dense-x ten/Tensor)) -> ten/Tensor
+    (let* ((b (car (ten/tensor-shape dense-x)))
+           (nt (length (rec/dlrmcfg-table-names cfg)))
+           (embs (ops/t-tbe-fwd weights row-offs indices bag-offs nil b nt (rec/dlrmcfg-embedding-dim cfg)
+                                (rec/dlrmcfg-pooling-mode cfg)))
+           (bottom (prec-mlp-fwd prec dense "dense_arch" (length (rec/dlrmcfg-dense-arch-layers cfg)) 'relu t dense-x))
+           (inter (ops/t-dot-interact bottom embs)))
+      (prec-mlp-fwd prec dense "over_arch" (length (rec/dlrmcfg-over-arch-layers cfg)) 'relu nil inter)))
+
+  ;; DLRM mean BCE loss.
+  (def dlrm-loss ((prec sym) (cfg rec/DlrmCfg) (dense (map str ten/Tensor)) (weights ten/Tensor)
+                  (row-offs ten/Tensor) (indices ten/Tensor) (bag-offs ten/Tensor) (dense-x ten/Tensor)
+                  (labels ten/Tensor)) -> ten/Tensor
+    (bce (dlrm-forward prec cfg dense weights row-offs indices bag-offs dense-x) labels))
+
+  ;; ---------------------------------------------------------------------------
+  ;; MTML: shared bottom, n-exp expert MLPs, per-task softmax gates (MMoE) and towers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Adds the n MLPs <prefix><i> (layer sizes dims from in-dim) to params.
+  (def- init-mlps ((seed i64) (prefix str) (i i64) (n i64) (in-dim i64) (dims (list i64))
+                   (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (fx>= i n)
+      params
+      (init-mlps seed prefix (fx+ i 1) n in-dim dims
+                 (rec/init-mlp (cons seed (fx+ 100 i)) (cat prefix (str i)) in-dim dims params))))
+
+  ;; MTML parameters: bottom (in-dim -> h), n-exp experts (h -> e), n-task gates (h -> n-exp) and towers (e -> t -> 1).
+  (def init-mtml ((seed i64) (in-dim i64) (h i64) (e i64) (tw i64) (n-exp i64) (n-task i64)) -> (map str ten/Tensor)
+    (let* ((p0 (rec/init-mlp (cons seed 1) "bottom" in-dim (list h h) (map)))
+           (p1 (init-mlps (fx+ seed 7) "expert" 0 n-exp h (list e) p0))
+           (p2 (init-mlps (fx+ seed 13) "gate" 0 n-task h (list n-exp) p1)))
+      (init-mlps (fx+ seed 19) "tower" 0 n-task e (list tw 1) p2)))
+
+  ;; The n expert outputs stacked as (B, n, e).
+  (def- mtml-experts ((prec sym) (params (map str ten/Tensor)) (h ten/Tensor) (i i64) (n i64)
+                      (acc (list ten/Tensor))) -> ten/Tensor
+    (if (fx>= i n)
+      (ops/t-concat (reverse acc) 1)
+      (let ((y (prec-mlp-fwd prec params (cat "expert" (str i)) 1 'relu t h)))
+        (mtml-experts prec params h (fx+ i 1) n (cons (ten/t-unsqueeze y 1) acc)))))
+
+  ;; Task logits (B, 1) for tasks i .. n-task - 1: softmax gate over experts, gated BMM mix, tower.
+  (def- mtml-towers ((prec sym) (params (map str ten/Tensor)) (h ten/Tensor) (ex ten/Tensor) (i i64) (n i64)
+                     (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((g (ops/t-softmax (prec-mlp-fwd prec params (cat "gate" (str i)) 1 'relu nil h) -1))
+             (mix (prec-matmul prec (ten/t-unsqueeze g 1) ex))
+             (b (car (ten/tensor-shape h)))
+             (flat (ten/t-reshape mix (list b (car (cdr (cdr (ten/tensor-shape ex)))))))
+             (logit (prec-mlp-fwd prec params (cat "tower" (str i)) 2 'relu nil flat)))
+        (mtml-towers prec params h ex (fx+ i 1) n (cons logit acc)))))
+
+  ;; MTML task logits, one (B, 1) tensor per task.
+  (def mtml-forward ((prec sym) (params (map str ten/Tensor)) (n-exp i64) (n-task i64) (x ten/Tensor)) -> (list ten/Tensor)
+    (let* ((h (prec-mlp-fwd prec params "bottom" 2 'relu t x))
+           (ex (mtml-experts prec params h 0 n-exp nil)))
+      (mtml-towers prec params h ex 0 n-task nil)))
+
+  ;; Sum over tasks of the mean BCE against labels (B, n-task).
+  (def mtml-loss ((prec sym) (params (map str ten/Tensor)) (n-exp i64) (n-task i64) (x ten/Tensor)
+                  (labels ten/Tensor)) -> ten/Tensor
+    (let ((logits (mtml-forward prec params n-exp n-task x)))
+      (mtml-loss-sum (cdr logits) labels 1 (bce (car logits) (ten/t-slice labels 1 0 1)))))
+
+  ;; Adds the BCE terms of tasks i, i + 1, ... to acc.
+  (def- mtml-loss-sum ((logits (list ten/Tensor)) (labels ten/Tensor) (i i64) (acc ten/Tensor)) -> ten/Tensor
+    (if (null logits)
+      acc
+      (mtml-loss-sum (cdr logits) labels (fx+ i 1)
+                     (ops/t-add acc (bce (car logits) (ten/t-slice labels 1 i (fx+ i 1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session ranker: item embeddings + positions, LayerNorm, self-attention block, pooled MLP head
+  ;; ---------------------------------------------------------------------------
+
+  ;; Session ranker parameters: item table (V, d), positions (s, d), LayerNorm, q / k / v / o projections and a
+  ;; head MLP over [pooled (d) | user features (fu)].
+  (def init-session ((seed i64) (vocab i64) (s i64) (d i64) (fu i64) (hid i64)) -> (map str ten/Tensor)
+    (let* ((p0 (rec/init-mlp (cons seed 3) "proj" d (list d d d d) (map)))
+           (p1 (rec/init-mlp (cons seed 5) "head" (fx+ d fu) (list hid 1) p0))
+           (tab (nn/init-embedding (cons seed 9) vocab d))
+           (pos (nn/init-embedding (cons seed 11) s d)))
+      (put (put (put (put p1 "items" tab) "pos" pos)
+                "ln.w" (ten/tensor-full (list d) 'f32 1.0))
+           "ln.b" (ten/tensor-full (list d) 'f32 0.0))))
+
+  ;; One projection of the attention block (weight proj.<i>.w, bias proj.<i>.b) over (B, s, d).
+  (def- proj ((prec sym) (params (map str ten/Tensor)) (i i64) (x ten/Tensor)) -> ten/Tensor
+    (let ((base (cat "proj." (str i))))
+      (prec-linear prec x (pget params (cat base ".w")) (pget params (cat base ".b")))))
+
+  ;; Session ranker logits (B, 1) from item ids (B, s) and user features (B, fu).
+  (def session-forward ((prec sym) (params (map str ten/Tensor)) (ids ten/Tensor) (user ten/Tensor)) -> ten/Tensor
+    (let* ((sh (ten/tensor-shape ids))
+           (b (car sh))
+           (d (car (cdr (ten/tensor-shape (pget params "items")))))
+           (x0 (ops/t-add (ops/t-embedding (pget params "items") ids) (pget params "pos")))
+           (x (ops/t-layer-norm x0 (pget params "ln.w") (pget params "ln.b") 1.0e-5))
+           (q (proj prec params 0 x))
+           (k (proj prec params 1 x))
+           (v (proj prec params 2 x))
+           (sc (ops/t-mul (prec-matmul prec q (ten/t-transpose k 1 2))
+                          (ten/tensor-full '() 'f32 (f64/ 1.0 (f64sqrt (f64 d))))))
+           (att (prec-matmul prec (ops/t-softmax sc -1) v))
+           (y (ops/t-add x (proj prec params 3 att)))
+           (pooled (ops/t-mean y 1 nil))
+           (feat (ops/t-concat (list pooled user) 1)))
+      (prec-mlp-fwd prec params "head" 2 'relu nil feat)))
+
+  ;; Session ranker mean BCE loss.
+  (def session-loss ((prec sym) (params (map str ten/Tensor)) (ids ten/Tensor) (user ten/Tensor)
+                     (labels ten/Tensor)) -> ten/Tensor
+    (bce (session-forward prec params ids user) labels)))
