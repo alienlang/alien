@@ -2114,6 +2114,12 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-write-i32") ||
           al_equal(nm, "ffi-read-f64") ||
           al_equal(nm, "ffi-write-f64") ||
+          al_equal(nm, "ffi-read-f32") ||
+          al_equal(nm, "ffi-write-f32") ||
+          al_equal(nm, "ffi-read-u32-be") ||
+          al_equal(nm, "ffi-write-u32-be") ||
+          al_equal(nm, "ffi-read-u64-be") ||
+          al_equal(nm, "ffi-write-u64-be") ||
           al_equal(nm, "ffi-alloc-buf") ||
           al_equal(nm, "ffi-free-buf") ||
           al_equal(nm, "ffi-read-u8") ||

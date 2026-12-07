@@ -1464,10 +1464,13 @@ xa_be_a64_emit_jit(CodeForms, DataForms, ExtTbl, Jitvbase) ->
     Totbytes = (Dataoff + Datasz),
     [Totbytes, Dataoff, Initaddr, Expaddr, Gsaddr, Geaddr, Chunks].
 
-%% `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
-%% reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+%% `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+%% and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
 xa_be_a64_data_quote(Kind, Lbl, Payload, Cm) ->
-    case (Kind =:= "vec") of
+    case ((Kind =:= "vec") orelse
+        ((Kind =:= "f64") andalso
+            is_float(Payload) andalso
+            al_null(xa_be_a64_float_special_bits(al_str(Payload))))) of
         true ->
             Hit = xa_cmod_quote_lbl_get(Lbl, Payload, Cm),
             case (Hit =:= nil orelse Hit =:= []) of

@@ -2834,36 +2834,89 @@ func xaBeA64SelArmKind(op any, locMap any, vmap any, fr any) any {
 	}
 }
 
-// Emit an unrolled 16B (`ldp`/`stp`), 8B, 4B, 2B, 1B copy sequence for constant `l.memcpy` lengths <= 64 bytes.
+// Emit a load-all-before-store copy for constant `l.memcpy` <= 32B (using only x0..x3/x16/x17 already clobbered by
+// `l.memcpy` for cross-target overlap consistency), and unrolled 16B/8B/4B/2B/1B chunks for 33..64B.
 func xaBeA64EmitMemcpyUnroll(off any, rem any, st any) any {
 	if (rem <= 0) {
 		return st
-	} else if (rem >= 16) {
+	} else if (rem == 1) {
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldr-b"), 16, 1, off}, __th_1)
+		return xaBeA64Emit([]any{alSym("str-b"), 16, 0, off}, __th_2)
+	} else if (rem == 2) {
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldur-h"), 16, 1, off}, __th_1)
+		return xaBeA64Emit([]any{alSym("stur-h"), 16, 0, off}, __th_2)
+	} else if (rem == 3) {
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldur-h"), 16, 1, off}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("ldur-b"), 17, 1, alWrap((off + 2))}, __th_2)
+		__th_4 := xaBeA64Emit([]any{alSym("stur-h"), 16, 0, off}, __th_3)
+		return xaBeA64Emit([]any{alSym("stur-b"), 17, 0, alWrap((off + 2))}, __th_4)
+	} else if (rem == 4) {
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldur-w"), 16, 1, off}, __th_1)
+		return xaBeA64Emit([]any{alSym("stur-w"), 16, 0, off}, __th_2)
+	} else if (rem <= 7) {
+		t4 := alWrap((off + alWrap((rem - 4))))
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldur-w"), 16, 1, off}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("ldur-w"), 17, 1, t4}, __th_2)
+		__th_4 := xaBeA64Emit([]any{alSym("stur-w"), 16, 0, off}, __th_3)
+		return xaBeA64Emit([]any{alSym("stur-w"), 17, 0, t4}, __th_4)
+	} else if (rem == 8) {
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldr-x"), 16, 1, off}, __th_1)
+		return xaBeA64Emit([]any{alSym("str-x"), 16, 0, off}, __th_2)
+	} else if (rem <= 15) {
+		t8 := alWrap((off + alWrap((rem - 8))))
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldur-x"), 16, 1, off}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("ldur-x"), 17, 1, t8}, __th_2)
+		__th_4 := xaBeA64Emit([]any{alSym("stur-x"), 16, 0, off}, __th_3)
+		return xaBeA64Emit([]any{alSym("stur-x"), 17, 0, t8}, __th_4)
+	} else if (rem == 16) {
+		q := alDiv(off, 8)
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldp-off"), 16, 17, 1, q}, __th_1)
+		return xaBeA64Emit([]any{alSym("stp-off"), 16, 17, 0, q}, __th_2)
+	} else if (rem <= 24) {
+		q := alDiv(off, 8)
+		t8 := alWrap((off + alWrap((rem - 8))))
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldp-off"), 16, 17, 1, q}, __th_1)
+		__th_3 := xaBeA64Emit(
+			func() any { if (rem == 24) { return []any{alSym("ldr-x"), 2, 1, t8} }; return []any{alSym("ldur-x"), 2, 1, t8} }(),
+			__th_2,
+		)
+		__th_4 := xaBeA64Emit([]any{alSym("stp-off"), 16, 17, 0, q}, __th_3)
+		return xaBeA64Emit(
+			func() any { if (rem == 24) { return []any{alSym("str-x"), 2, 0, t8} }; return []any{alSym("stur-x"), 2, 0, t8} }(),
+			__th_4,
+		)
+	} else if (rem == 32) {
+		q := alDiv(off, 8)
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldp-off"), 16, 17, 1, q}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("ldp-off"), 2, 3, 1, alWrap((q + 2))}, __th_2)
+		__th_4 := xaBeA64Emit([]any{alSym("stp-off"), 16, 17, 0, q}, __th_3)
+		return xaBeA64Emit([]any{alSym("stp-off"), 2, 3, 0, alWrap((q + 2))}, __th_4)
+	} else if (rem <= 31) {
+		q := alDiv(off, 8)
+		t8 := alWrap((off + alWrap((rem - 8))))
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("ldp-off"), 16, 17, 1, q}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("ldr-x"), 2, 1, alWrap((off + 16))}, __th_2)
+		__th_4 := xaBeA64Emit([]any{alSym("ldur-x"), 3, 1, t8}, __th_3)
+		__th_5 := xaBeA64Emit([]any{alSym("stp-off"), 16, 17, 0, q}, __th_4)
+		__th_6 := xaBeA64Emit([]any{alSym("str-x"), 2, 0, alWrap((off + 16))}, __th_5)
+		return xaBeA64Emit([]any{alSym("stur-x"), 3, 0, t8}, __th_6)
+	} else {
 		q := alDiv(off, 8)
 		__th_1 := st
 		__th_2 := xaBeA64Emit([]any{alSym("ldp-off"), 16, 17, 1, q}, __th_1)
 		__th_3 := xaBeA64Emit([]any{alSym("stp-off"), 16, 17, 0, q}, __th_2)
 		return xaBeA64EmitMemcpyUnroll(alWrap((off + 16)), alWrap((rem - 16)), __th_3)
-	} else if (rem >= 8) {
-		__th_1 := st
-		__th_2 := xaBeA64Emit([]any{alSym("ldr-x"), 16, 1, off}, __th_1)
-		__th_3 := xaBeA64Emit([]any{alSym("str-x"), 16, 0, off}, __th_2)
-		return xaBeA64EmitMemcpyUnroll(alWrap((off + 8)), alWrap((rem - 8)), __th_3)
-	} else if (rem >= 4) {
-		__th_1 := st
-		__th_2 := xaBeA64Emit([]any{alSym("ldr-w"), 16, 1, off}, __th_1)
-		__th_3 := xaBeA64Emit([]any{alSym("str-w"), 16, 0, off}, __th_2)
-		return xaBeA64EmitMemcpyUnroll(alWrap((off + 4)), alWrap((rem - 4)), __th_3)
-	} else if (rem >= 2) {
-		__th_1 := st
-		__th_2 := xaBeA64Emit([]any{alSym("ldr-h"), 16, 1, off}, __th_1)
-		__th_3 := xaBeA64Emit([]any{alSym("str-h"), 16, 0, off}, __th_2)
-		return xaBeA64EmitMemcpyUnroll(alWrap((off + 2)), alWrap((rem - 2)), __th_3)
-	} else {
-		__th_1 := st
-		__th_2 := xaBeA64Emit([]any{alSym("ldr-b"), 16, 1, off}, __th_1)
-		__th_3 := xaBeA64Emit([]any{alSym("str-b"), 16, 0, off}, __th_2)
-		return xaBeA64EmitMemcpyUnroll(alWrap((off + 1)), alWrap((rem - 1)), __th_3)
 	}
 }
 

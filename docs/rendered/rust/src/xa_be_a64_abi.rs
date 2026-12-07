@@ -761,7 +761,9 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
                 (rt_name == "rt_b_map_get_sym_raw") ||
                 (rt_name == "rt_b_map_has_sym_raw")) {
                 2
-            } else if ((rt_name == "rt_b_bytes_find_byte") || (rt_name == "rt_b_bytes_patch_u32")) {
+            } else if ((rt_name == "rt_b_bytes_find_byte") ||
+                (rt_name == "rt_b_bytes_patch_u32") ||
+                (rt_name == "rt_ffi_f64_dot_ptr_u")) {
                 3
             } else if (rt_name == "rt_map_get_str_range") {
                 4
@@ -2378,7 +2380,14 @@ pub fn xa_be_a64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
                 xa_be_a64_emit(vec![sym("adr-ldr-x"), reg, lbl], st1)
             } else if (kind == "f64") {
                 let s = (if f64p(payload) { f64_to_str(payload) } else { payload.to_string() });
-                xa_be_a64_load_const_reg(vec![sym("imm-f"), s], reg, box_int_p, data_map, st)
+                if (al_truthy(&(box_int_p)) && f64p(payload) && xa_be_a64_float_special_bits(s).is_none()) {
+                    let pair = xa_be_a64_data_quote(kind, a1, payload, nth(2, st));
+                    let lbl = xa_obj_sym("xq_", head(pair), tail(pair));
+                    let st1 = vec![nth(0, st), nth(1, st), tail(pair)];
+                    xa_be_a64_emit(vec![sym("adr-ldr-x"), reg, lbl], st1)
+                } else {
+                    xa_be_a64_load_const_reg(vec![sym("imm-f"), s], reg, box_int_p, data_map, st)
+                }
             } else if ((kind == "u8-vec") || (kind == "i32-vec") || (kind == "i64-vec")) {
                 let lp = xa_be_a64_new_data_lbl("xba_dtv_", st);
                 let lbl = head(lp);

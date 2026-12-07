@@ -1110,7 +1110,8 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			return 2
 		} else if (alEqual(rtName, "rt_fbip_vec_set") ||
 			alEqual(rtName, "rt_fbip_map_put") ||
-			alEqual(rtName, "rt_fbip_ffi_read_f64_vec_into")) {
+			alEqual(rtName, "rt_fbip_ffi_read_f64_vec_into") ||
+			alEqual(rtName, "rt_ffi_f64_dot_ptr_u")) {
 			return 3
 		} else if (alEqual(rtName, "rt_ffi_leb128_dec_bmi2") || alEqual(rtName, "rt_ffi_leb128_enc_bmi2")) {
 			return 5
@@ -3100,7 +3101,20 @@ func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 				return xaBeX64Emit([]any{16, reg, lbl}, st1)
 			} else if alEqual(kind, "f64") {
 				s := func() any { if f64p(payload) { return alStr(payload) }; return alStr(payload) }()
-				return xaBeX64LoadConstReg([]any{alSym("imm-f"), s}, reg, boxIntP, dataMap, st)
+				if (f64p(payload) && (xaBeX64FloatSpecialBits(s) == nil)) {
+					pair := xaBeX64DataQuote(kind, a1, payload, nth(2, st))
+					lbl := xaObjSym("xq_", alHead(pair), alTail(pair))
+					st1 := []any{nth(0, st), nth(1, st), alTail(pair)}
+					if alTruthy(boxIntP) {
+						return xaBeX64Emit([]any{16, reg, lbl}, st1)
+					} else {
+						__th_1 := st1
+						__th_2 := xaBeX64Emit([]any{16, reg, lbl}, __th_1)
+						return xaBeX64Emit([]any{2, reg, reg, 3}, __th_2)
+					}
+				} else {
+					return xaBeX64LoadConstReg([]any{alSym("imm-f"), s}, reg, boxIntP, dataMap, st)
+				}
 			} else if (alEqual(kind, "u8-vec") || alEqual(kind, "i32-vec") || alEqual(kind, "i64-vec")) {
 				lp := xaBeX64NewDataLbl("xbx_dtv_", st)
 				lbl := alHead(lp)
