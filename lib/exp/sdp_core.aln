@@ -102,6 +102,79 @@
   (def- fmax ((a f64) (b f64)) -> f64
     (if (f64> a b) a b))
 
+  ;; True iff x is finite (not NaN or +-Inf); stays unboxed and module-private.
+  (def- f64-finite? ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; Overflow- and underflow-safe sqrt(a^2 + b^2) kept module-private for unboxed f64 CC.
+  (def- hypot-f64 ((a f64) (b f64)) -> f64
+    (let* ((ax (if (f64< a 0.0) (f64- 0.0 a) (f64+ a 0.0)))
+           (ay (if (f64< b 0.0) (f64- 0.0 b) (f64+ b 0.0))))
+      (cond
+        ((f64> ax ay)
+         (if (f64= ax 0.0)
+           0.0
+           (let ((r (f64/ ay ax))) (f64* ax (f64sqrt (f64+ 1.0 (f64* r r)))))))
+        ((f64= ay 0.0) 0.0)
+        (t (let ((r (f64/ ax ay))) (f64* ay (f64sqrt (f64+ 1.0 (f64* r r)))))))))
+
+  ;; Returns magnitude of a with the sign of b (unboxed module-private helper).
+  (def- copysign-f64 ((a f64) (b f64)) -> f64
+    (let ((ax (if (f64< a 0.0) (f64- 0.0 a) (f64+ a 0.0))))
+      (if (f64< b 0.0) (f64- 0.0 ax) ax)))
+
+  ;; Applies a two-step power-of-two scaling factor without cross-module boxing.
+  (def- scale-2step ((x f64) (s1 f64) (s2 f64)) -> f64
+    (f64* (f64* x s1) s2))
+
+  ;; Scales every lane of v by s1 then s2 in place when scaling is non-unit.
+  (def- scale-vec-2step-in ((v !f64-vec) (s1 f64) (s2 f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      v
+      (scale-vec-2step-in (f64-vec-set v i (f64* (f64* (f64-vec-ref v i) s1) s2)) s1 s2 (fx+ i 1) n)))
+
+  ;; 4x-unrolled check that every lane of v is finite (NaN/Inf propagates via y - y).
+  (def- vec-all-finite-loop ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((y0 (f64-vec-ref v i))
+             (y1 (f64-vec-ref v (fx+ i 1)))
+             (y2 (f64-vec-ref v (fx+ i 2)))
+             (y3 (f64-vec-ref v (fx+ i 3))))
+         (if (f64= (f64+ (f64+ (f64- y0 y0) (f64- y1 y1)) (f64+ (f64- y2 y2) (f64- y3 y3))) 0.0)
+           (vec-all-finite-loop v (fx+ i 4) n)
+           nil)))
+      ((fx< i n)
+       (let ((y (f64-vec-ref v i)))
+         (if (f64= (f64- y y) 0.0) (vec-all-finite-loop v (fx+ i 1) n) nil)))
+      (t t)))
+
+  ;; True iff every lane in packed vector v is finite (AVX2 f64-vec-sum fast path when sum does not overflow).
+  (def- vec-all-finite? ((v &f64-vec)) -> bool
+    (let ((s (f64-vec-sum v)))
+      (if (f64= (f64- s s) 0.0)
+        t
+        (vec-all-finite-loop v 0 (f64-vec-len v)))))
+
+  ;; Single-pass max-abs and finiteness scan: returns amax >= 0 if all finite, NaN if any non-finite.
+  (def- vec-max-abs-fin-loop ((v &f64-vec) (i i64) (n i64) (acc f64) (chk f64)) -> f64
+    (if (fx>= i n)
+      (f64+ acc chk)
+      (let* ((y (f64-vec-ref v i))
+             (a (if (f64< y 0.0) (f64- 0.0 y) y)))
+        (vec-max-abs-fin-loop v (fx+ i 1) n (if (f64> a acc) a acc) (f64+ chk (f64- y y))))))
+
+  ;; Single-pass max-abs scan preserving +Inf and propagating NaN for sdp-norm-inf / sdp-norm-fro.
+  (def- vec-max-abs-loop ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((y (f64-vec-ref v i))
+             (a (if (f64< y 0.0) (f64- 0.0 y) y)))
+        (cond
+          ((not (f64= y y)) y)
+          ((f64> a acc) (vec-max-abs-loop v (fx+ i 1) n a))
+          (t (vec-max-abs-loop v (fx+ i 1) n acc))))))
+
   ;; Restores a static type only after runtime predicates confirm the representation.
   (def- (unsafe-cast a b) ((x a)) -> b
     (let ((k 1)) (at (vec 0 x) k)))
@@ -156,49 +229,66 @@
 
   ;; Returns the maximum absolute entry of a packed vector (0.0 for empty).
   (def sdp-norm-inf ((v f64-vec)) -> f64
-    (lc/vec-max-abs v 0 (f64-vec-len v) 0.0))
+    (vec-max-abs-loop v 0 (f64-vec-len v) 0.0))
 
   ;; Overflow- and underflow-safe Frobenius / L2 norm of a finite f64-vec (AVX2 fast path in normal band).
   (def sdp-norm-fro ((v f64-vec)) -> f64
     (let ((n (f64-vec-len v)))
       (if (fx= n 0)
         0.0
-        (let ((amax (lc/vec-max-abs v 0 n 0.0)))
-          (cond
-            ((not (lc/f64-finite-p amax)) amax)
-            ((f64= amax 0.0) 0.0)
-            ((and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e60)))
-             (f64sqrt (f64-vec-dot v v)))
-            (t
-             (let* ((sf (lc/pow2-unit-factors amax))
-                    (vs (lc/scale-f64-vec-2step v (at sf 0) (at sf 1))))
-               (lc/scale-f64-2step (f64sqrt (f64-vec-dot vs vs)) (at sf 2) (at sf 3)))))))))
+        (let ((s2 (f64-vec-dot v v)))
+          (if (and (f64= (f64- s2 s2) 0.0) (not (f64< s2 1.0e-120)) (not (f64> s2 1.0e120)))
+            (f64sqrt s2)
+            (let ((amax (vec-max-abs-loop v 0 n 0.0)))
+              (cond
+                ((not (f64-finite? amax)) amax)
+                ((f64= amax 0.0) 0.0)
+                ((and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e60)))
+                 (f64sqrt s2))
+                (t
+                 (let* ((sf (lc/pow2-unit-factors amax))
+                        (vs (lc/scale-f64-vec-2step v (at sf 0) (at sf 1))))
+                   (scale-2step (f64sqrt (f64-vec-dot vs vs)) (at sf 2) (at sf 3)))))))))))
+
+  ;; Checks |A[i,j] - A[j,i]| <= tol along row i for j in [i+1..n-1] (single-IV loop for BCE).
+  (def- sym-pair-row ((mat &f64-vec) (n i64) (ibase i64) (i i64) (j i64) (tol f64)) -> bool
+    (if (fx>= j n)
+      t
+      (let* ((d (f64- (f64-vec-ref mat (fx+ ibase j)) (f64-vec-ref mat (fx+ (fx* j n) i))))
+             (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+        (if (f64> ad tol) nil (sym-pair-row mat n ibase i (fx+ j 1) tol)))))
 
   ;; Checks |A[i,j] - A[j,i]| <= tol for all upper-triangular pairs (i < j).
-  (def- sym-pair-loop ((mat f64-vec) (n i64) (i i64) (j i64) (tol f64)) -> bool
+  (def- sym-pair-loop ((mat &f64-vec) (n i64) (i i64) (tol f64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((fx>= j n) (sym-pair-loop mat n (fx+ i 1) (fx+ i 2) tol))
-      (t
-       (let ((aij (f64-vec-ref mat (fx+ (fx* i n) j)))
-             (aji (f64-vec-ref mat (fx+ (fx* j n) i))))
-         (if (f64> (fabs (f64- aij aji)) tol)
-           nil
-           (sym-pair-loop mat n i (fx+ j 1) tol))))))
+      ((sym-pair-row mat n (fx* i n) i (fx+ i 1) tol)
+       (sym-pair-loop mat n (fx+ i 1) tol))
+      (t nil)))
 
-  ;; Validates finite symmetric square matrix shape against limits before any allocation.
-  (def- check-sym-raw ((mat f64-vec) (n i64) (max-n i64) (max-lanes i64)) -> (r/Result bool str)
+  ;; Validates finite symmetric square matrix shape against limits and returns a positive normal-band
+  ;; representative or exact amax (AVX2 f64-vec-dot fast path avoids scalar max-abs on normal matrices).
+  (def- check-sym-raw ((mat f64-vec) (n i64) (max-n i64) (max-lanes i64)) -> (r/Result f64 str)
     (let ((nn (lc/checked-mul-max n n max-lanes)))
       (cond
         ((or (fx< n 1) (fx> n max-n) (fx< nn 0)) (r/Err "sdp: matrix dimension exceeds limits"))
         ((not (fx= (f64-vec-len mat) nn)) (r/Err "sdp: matrix length does not match n * n"))
-        ((not (lc/f64-vec-all-finite-p mat)) (r/Err "sdp: matrix contains non-finite values"))
         (t
-         (let* ((amax (lc/vec-max-abs mat 0 nn 0.0))
-                (tol (f64* 1.0e-12 amax)))
-           (if (sym-pair-loop mat n 0 1 tol)
-             (r/Ok t)
-             (r/Err "sdp: matrix is not symmetric")))))))
+         (let ((s2 (f64-vec-dot mat mat)))
+           (if (and (f64= (f64- s2 s2) 0.0) (not (f64< s2 1.0e-100)) (not (f64> s2 1.0e100)))
+             (let ((lb (f64sqrt (f64/ s2 (f64 nn)))))
+               (if (sym-pair-loop mat n 0 (f64* 1.0e-12 lb))
+                 (r/Ok lb)
+                 (let ((amax (vec-max-abs-fin-loop mat 0 nn 0.0 0.0)))
+                   (if (sym-pair-loop mat n 0 (f64* 1.0e-12 amax))
+                     (r/Ok amax)
+                     (r/Err "sdp: matrix is not symmetric")))))
+             (let ((amax (vec-max-abs-fin-loop mat 0 nn 0.0 0.0)))
+               (cond
+                 ((not (f64-finite? amax))
+                  (r/Err "sdp: matrix contains non-finite values"))
+                 ((sym-pair-loop mat n 0 (f64* 1.0e-12 amax)) (r/Ok amax))
+                 (t (r/Err "sdp: matrix is not symmetric"))))))))))
 
   ;; Validates that mat is a finite n x n symmetric matrix within lim.
   (def (sdp-check-symmetric a) ((mat f64-vec) (n int) (lim a)) -> (r/Result bool str)
@@ -207,7 +297,9 @@
       ((r/Ok caps)
        (if (not (fixnump n))
          (r/Err "sdp: non-fixnum matrix dimension")
-         (check-sym-raw mat n (at caps 0) (at caps 2))))))
+         (match (check-sym-raw mat n (at caps 0) (at caps 2))
+           ((r/Err e) (r/Err e))
+           ((r/Ok _) (r/Ok t)))))))
 
   ;; Returns the isometric svec dimension p = n * (n + 1) / 2 after checking fixnum bounds.
   (def sdp-svec-dim ((n int)) -> (r/Result int str)
@@ -215,16 +307,22 @@
       (r/Ok (fx/ (fx* n (fx+ n 1)) 2))
       (r/Err "sdp: invalid matrix dimension for svec")))
 
+  ;; Packs strictly upper-triangular entries of row i into out[k0..] using single IV d.
+  (def- svec-pack-row ((mat &f64-vec) (out !f64-vec) (n i64) (i i64) (ibase i64) (k0 i64) (d i64) (cnt i64) (rt2 f64)) -> !f64-vec
+    (if (fx>= d cnt)
+      out
+      (let* ((j (fx+ (fx+ i 1) d))
+             (avg (f64* 0.5 (f64+ (f64-vec-ref mat (fx+ ibase j)) (f64-vec-ref mat (fx+ (fx* j n) i))))))
+        (svec-pack-row mat (f64-vec-set out (fx+ k0 d) (f64* rt2 avg)) n i ibase k0 (fx+ d 1) cnt rt2))))
+
   ;; Packs the upper triangle of symmetric n x n mat into isometric svec out (off-diagonals * sqrt(2)).
-  (def- svec-pack-loop ((mat f64-vec) (out !f64-vec) (n i64) (i i64) (j i64) (k i64)) -> f64-vec
-    (cond
-      ((fx>= i n) out)
-      ((fx>= j n) (svec-pack-loop mat out n (fx+ i 1) (fx+ i 1) k))
-      ((fx= i j)
-       (svec-pack-loop mat (f64-vec-set out k (f64-vec-ref mat (fx+ (fx* i n) i))) n i (fx+ j 1) (fx+ k 1)))
-      (t
-       (let ((avg (f64* 0.5 (f64+ (f64-vec-ref mat (fx+ (fx* i n) j)) (f64-vec-ref mat (fx+ (fx* j n) i))))))
-         (svec-pack-loop mat (f64-vec-set out k (f64* (sdp-sqrt2) avg)) n i (fx+ j 1) (fx+ k 1))))))
+  (def- svec-pack-loop ((mat &f64-vec) (out !f64-vec) (n i64) (i i64) (k i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((ibase (fx* i n))
+             ((o1 !f64-vec) (f64-vec-set out k (f64-vec-ref mat (fx+ ibase i))))
+             (cnt (fx- (fx- n i) 1)))
+        (svec-pack-loop mat (svec-pack-row mat o1 n i ibase (fx+ k 1) 0 cnt (sdp-sqrt2)) n (fx+ i 1) (fx+ k (fx+ cnt 1))))))
 
   ;; Converts a validated symmetric n x n matrix to its isometric svec vector of length n*(n+1)/2.
   (def (sdp-svec a) ((mat f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
@@ -239,23 +337,29 @@
             (let ((p (fx/ (fx* n (fx+ n 1)) 2)))
               (if (fx> p (at caps 2))
                 (r/Err "sdp: svec buffer exceeds max-lanes")
-                (let ((out (svec-pack-loop mat (f64-vec-make p 0.0) n 0 0 0)))
-                  (if (lc/f64-vec-all-finite-p out)
+                (let ((out (svec-pack-loop mat (f64-vec-make p 0.0) n 0 0)))
+                  (if (vec-all-finite? out)
                     (r/Ok out)
                     (r/Err "sdp: numeric overflow in svec")))))))))))
 
+  ;; Unpacks strictly upper-triangular row i of svec v into symmetric row-major out using single IV d.
+  (def- smat-unpack-row ((v &f64-vec) (out !f64-vec) (n i64) (i i64) (ibase i64) (k0 i64) (d i64) (cnt i64) (irt2 f64)) -> !f64-vec
+    (if (fx>= d cnt)
+      out
+      (let* ((j (fx+ (fx+ i 1) d))
+             (val (f64* irt2 (f64-vec-ref v (fx+ k0 d)))))
+        (smat-unpack-row v
+          (f64-vec-set (f64-vec-set out (fx+ ibase j) val) (fx+ (fx* j n) i) val)
+          n i ibase k0 (fx+ d 1) cnt irt2))))
+
   ;; Unpacks isometric svec v of length n*(n+1)/2 into symmetric row-major n x n out.
-  (def- smat-unpack-loop ((v f64-vec) (out !f64-vec) (n i64) (i i64) (j i64) (k i64)) -> f64-vec
-    (cond
-      ((fx>= i n) out)
-      ((fx>= j n) (smat-unpack-loop v out n (fx+ i 1) (fx+ i 1) k))
-      ((fx= i j)
-       (smat-unpack-loop v (f64-vec-set out (fx+ (fx* i n) i) (f64-vec-ref v k)) n i (fx+ j 1) (fx+ k 1)))
-      (t
-       (let ((val (f64* (sdp-inv-sqrt2) (f64-vec-ref v k))))
-         (smat-unpack-loop v
-           (f64-vec-set (f64-vec-set out (fx+ (fx* i n) j) val) (fx+ (fx* j n) i) val)
-           n i (fx+ j 1) (fx+ k 1))))))
+  (def- smat-unpack-loop ((v &f64-vec) (out !f64-vec) (n i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((ibase (fx* i n))
+             ((o1 !f64-vec) (f64-vec-set out (fx+ ibase i) (f64-vec-ref v k)))
+             (cnt (fx- (fx- n i) 1)))
+        (smat-unpack-loop v (smat-unpack-row v o1 n i ibase (fx+ k 1) 0 cnt (sdp-inv-sqrt2)) n (fx+ i 1) (fx+ k (fx+ cnt 1))))))
 
   ;; Converts an isometric svec vector of length n*(n+1)/2 to a symmetric row-major n x n matrix.
   (def (sdp-smat a) ((v f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
@@ -268,8 +372,8 @@
            (cond
              ((or (fx< n 1) (fx> n (at caps 0)) (fx< nn 0)) (r/Err "sdp: smat dimension exceeds limits"))
              ((not (fx= (f64-vec-len v) (fx/ (fx* n (fx+ n 1)) 2))) (r/Err "sdp: svec length mismatch"))
-             ((not (lc/f64-vec-all-finite-p v)) (r/Err "sdp: svec contains non-finite values"))
-             (t (r/Ok (smat-unpack-loop v (f64-vec-make nn 0.0) n 0 0 0)))))))))
+             ((not (vec-all-finite? v)) (r/Err "sdp: svec contains non-finite values"))
+             (t (r/Ok (smat-unpack-loop v (f64-vec-make nn 0.0) n 0 0)))))))))
 
   ;; Validates every constraint matrix A_i (finite, n x n, symmetric) inside an untrusted vector.
   (def- (check-amats-loop a) ((amats (vec a)) (i i64) (m i64) (n i64) (max-n i64) (max-lanes i64)) -> (r/Result bool str)
@@ -299,7 +403,7 @@
         ((or (fx< nn 0) (fx< mp 0) (fx< mm2 0) (fx< mnn 0)) (r/Err "sdp: workspace exceeds max-lanes"))
         ((not (fx= (len amats) m)) (r/Err "sdp: constraint matrix count does not match m"))
         ((not (fx= (f64-vec-len b) m)) (r/Err "sdp: RHS vector length does not match m"))
-        ((not (lc/f64-vec-all-finite-p b)) (r/Err "sdp: RHS vector contains non-finite values"))
+        ((not (vec-all-finite? b)) (r/Err "sdp: RHS vector contains non-finite values"))
         (t
          (match (check-sym-raw c n mn ml)
            ((r/Err e) (r/Err e))
@@ -347,11 +451,11 @@
                           (pobj f64) (dobj f64) (pres f64) (dres f64) (gap f64) (comp f64)
                           (meig-x f64) (meig-s f64) (iters int)) -> (r/Result SdpSolution str)
     (if (and (or (eq status 'optimal) (eq status 'infeasible) (eq status 'unbounded))
-             (lc/f64-vec-all-finite-p x) (lc/f64-vec-all-finite-p y) (lc/f64-vec-all-finite-p s)
-             (lc/f64-finite-p pobj) (lc/f64-finite-p dobj)
-             (lc/f64-finite-p pres) (lc/f64-finite-p dres)
-             (lc/f64-finite-p gap) (lc/f64-finite-p comp)
-             (lc/f64-finite-p meig-x) (lc/f64-finite-p meig-s)
+             (vec-all-finite? x) (vec-all-finite? y) (vec-all-finite? s)
+             (f64-finite? pobj) (f64-finite? dobj)
+             (f64-finite? pres) (f64-finite? dres)
+             (f64-finite? gap) (f64-finite? comp)
+             (f64-finite? meig-x) (f64-finite? meig-s)
              (fixnump iters) (fx>= iters 0))
       (r/Ok (make-sdpsolution status x y s pobj dobj pres dres gap comp meig-x meig-s iters))
       (r/Err "sdp: invalid SdpSolution fields")))
@@ -360,35 +464,47 @@
   ;; In-Place Householder Tridiagonalization (TRED2) + Implicit QL (TQL2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Copies symmetric mat into a fresh exact-symmetrized flat buffer scaled by (s1, s2).
-  (def- sym-copy-scaled ((mat f64-vec) (dst !f64-vec) (n i64) (i i64) (j i64) (s1 f64) (s2 f64)) -> !f64-vec
-    (cond
-      ((fx>= i n) dst)
-      ((fx>= j n) (sym-copy-scaled mat dst n (fx+ i 1) (fx+ i 1) s1 s2))
-      ((fx= i j)
-       (let ((v (lc/scale-f64-2step (f64-vec-ref mat (fx+ (fx* i n) i)) s1 s2)))
-         (sym-copy-scaled mat (f64-vec-set dst (fx+ (fx* i n) i) v) n i (fx+ j 1) s1 s2)))
-      (t
-       (let* ((avg (f64* 0.5 (f64+ (f64-vec-ref mat (fx+ (fx* i n) j)) (f64-vec-ref mat (fx+ (fx* j n) i)))))
-              (v (lc/scale-f64-2step avg s1 s2)))
-         (sym-copy-scaled mat
-           (f64-vec-set (f64-vec-set dst (fx+ (fx* i n) j) v) (fx+ (fx* j n) i) v)
-           n i (fx+ j 1) s1 s2)))))
+  ;; Copies strictly upper-triangular row i of mat into symmetrized dst (unit scale, single-IV BCE).
+  (def- sym-copy-unit-row ((mat &f64-vec) (dst !f64-vec) (n i64) (i i64) (ibase i64) (j i64)) -> !f64-vec
+    (if (fx>= j n)
+      dst
+      (let* ((ij (fx+ ibase j))
+             (ji (fx+ (fx* j n) i))
+             (avg (f64* 0.5 (f64+ (f64-vec-ref mat ij) (f64-vec-ref mat ji)))))
+        (sym-copy-unit-row mat (f64-vec-set (f64-vec-set dst ij avg) ji avg) n i ibase (fx+ j 1)))))
 
-  ;; Computes L1 norm of row i prefix z[i, 0..l] for Householder scaling stability.
+  ;; Exact-symmetrizes flat n x n mat into dst without redundant scaling passes.
+  (def- sym-copy-unit ((mat &f64-vec) (dst !f64-vec) (n i64) (i i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((ibase (fx* i n))
+             (ii (fx+ ibase i))
+             ((d1 !f64-vec) (f64-vec-set dst ii (f64-vec-ref mat ii))))
+        (sym-copy-unit mat (sym-copy-unit-row mat d1 n i ibase (fx+ i 1)) n (fx+ i 1)))))
+
+  ;; Copies symmetric mat into a fresh exact-symmetrized flat buffer scaled by (s1, s2).
+  (def- sym-copy-scaled ((mat f64-vec) (dst !f64-vec) (n i64) (s1 f64) (s2 f64)) -> !f64-vec
+    (let (((d0 !f64-vec) (sym-copy-unit mat dst n 0)))
+      (if (and (f64= s1 1.0) (f64= s2 1.0))
+        d0
+        (scale-vec-2step-in d0 s1 s2 0 (fx* n n)))))
+
+  ;; Computes L1 norm of row i prefix z[ibase + 0..end-1] for Householder scaling stability.
   (def- row-l1-loop ((z &f64-vec) (base i64) (k i64) (end i64) (acc f64)) -> f64
     (if (fx>= k end)
       acc
-      (row-l1-loop z base (fx+ k 1) end (f64+ acc (fabs (f64-vec-ref z (fx+ base k)))))))
+      (let* ((v (f64-vec-ref z (fx+ base k)))
+             (av (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (row-l1-loop z base (fx+ k 1) end (f64+ acc av)))))
 
-  ;; Divides row i prefix z[i, 0..end-1] directly by sc in place (avoids 1/sc overflow on subnormals).
+  ;; Divides row i prefix z[base + 0..end-1] directly by sc in place (avoids 1/sc overflow on subnormals).
   (def- row-div-in ((z !f64-vec) (base i64) (k i64) (end i64) (sc f64)) -> !f64-vec
     (if (fx>= k end)
       z
       (let ((idx (fx+ base k)))
         (row-div-in (f64-vec-set z idx (f64/ (f64-vec-ref z idx) sc)) base (fx+ k 1) end sc))))
 
-  ;; Sums squares of row i prefix z[i, 0..end-1] for Householder reflector norm.
+  ;; Sums squares of row i prefix z[base + 0..end-1] for Householder reflector norm.
   (def- row-ss-loop ((z &f64-vec) (base i64) (k i64) (end i64) (ss f64)) -> f64
     (if (fx>= k end)
       ss
@@ -401,23 +517,24 @@
       e
       (zero-prefix (f64-vec-set e k 0.0) (fx+ k 1) end)))
 
-  ;; Inner loop of symmetric lower-triangle matvec using direct stepping cursors.
-  (def- tred2-mv-inner ((z &f64-vec) (e !f64-vec) (j0 i64) (i0 i64) (uj f64) (k i64) (j i64) (s f64)) -> !f64-vec
+  ;; Inner loop of symmetric lower-triangle matvec using one IV k for multi-affine BCE.
+  (def- tred2-mv-inner ((z &f64-vec) (e !f64-vec) (jbase i64) (ibase i64) (uj f64) (k i64) (j i64) (s f64)) -> !f64-vec
     (if (fx>= k j)
       (f64-vec-set e j (f64+ (f64-vec-ref e j) s))
-      (let ((ajk (f64-vec-ref z j0))
-            (uk (f64-vec-ref z i0)))
+      (let ((ajk (f64-vec-ref z (fx+ jbase k)))
+            (uk (f64-vec-ref z (fx+ ibase k))))
         (tred2-mv-inner z
           (f64-vec-set e k (f64+ (f64-vec-ref e k) (f64* ajk uj)))
-          (fx+ j0 1) (fx+ i0 1) uj (fx+ k 1) j (f64+ s (f64* ajk uk))))))
+          jbase ibase uj (fx+ k 1) j (f64+ s (f64* ajk uk))))))
 
-  ;; Applies one row of symmetric rank-2 update z[j0..] -= f*q[k] + g*u[i0..] using direct cursors.
-  (def- tred2-r2-inner ((z !f64-vec) (e &f64-vec) (j0 i64) (i0 i64) (fj f64) (gj f64) (k i64) (j i64))
+  ;; Applies one row of symmetric rank-2 update z[jbase+k] -= fj*e[k] + gj*z[ibase+k] using one IV k.
+  (def- tred2-r2-inner ((z !f64-vec) (e &f64-vec) (jbase i64) (ibase i64) (fj f64) (gj f64) (k i64) (end i64))
     -> !f64-vec
-    (if (fx> k j)
+    (if (fx>= k end)
       z
-      (let ((v (f64- (f64-vec-ref z j0) (f64+ (f64* fj (f64-vec-ref e k)) (f64* gj (f64-vec-ref z i0))))))
-        (tred2-r2-inner (f64-vec-set z j0 v) e (fx+ j0 1) (fx+ i0 1) fj gj (fx+ k 1) j))))
+      (let* ((idx (fx+ jbase k))
+             (v (f64- (f64-vec-ref z idx) (f64+ (f64* fj (f64-vec-ref e k)) (f64* gj (f64-vec-ref z (fx+ ibase k)))))))
+        (tred2-r2-inner (f64-vec-set z idx v) e jbase ibase fj gj (fx+ k 1) end))))
 
   ;; Outer loop computing e[0..l] = A_{0..l, 0..l} * u where u = z[i, 0..l].
   (def- tred2-mv-outer ((z &f64-vec) (e !f64-vec) (n i64) (ibase i64) (j i64) (end i64)) -> !f64-vec
@@ -434,7 +551,7 @@
       e
       (tred2-scale-p (f64-vec-set e k (f64* (f64-vec-ref e k) inv-h)) (fx+ k 1) end inv-h)))
 
-  ;; Computes dot(z[i, 0..end-1], e[0..end-1]) for Householder rank-2 shift hh.
+  ;; Computes dot(z[ibase + 0..end-1], e[0..end-1]) for Householder rank-2 shift hh.
   (def- tred2-dot-up ((z &f64-vec) (e &f64-vec) (ibase i64) (k i64) (end i64) (acc f64)) -> f64
     (if (fx>= k end)
       acc
@@ -455,7 +572,7 @@
       z
       (let ((fj (f64-vec-ref z (fx+ ibase j)))
             (gj (f64-vec-ref e j)))
-        (tred2-r2-outer (tred2-r2-inner z e (fx* j n) ibase fj gj 0 j) e n ibase (fx+ j 1) end))))
+        (tred2-r2-outer (tred2-r2-inner z e (fx* j n) ibase fj gj 0 (fx+ j 1)) e n ibase (fx+ j 1) end))))
 
   ;; Extracts diagonal d[k] = z[k*n + k] into fresh unique !f64-vec d.
   (def- tred2-extract-d ((z &f64-vec) (d !f64-vec) (n i64) (k i64)) -> !f64-vec
@@ -469,143 +586,674 @@
       (f64-vec-set e (fx- n 1) 0.0)
       (tred2-shift-e (f64-vec-set e k (f64-vec-ref e (fx+ k 1))) n (fx+ k 1))))
 
-  ;; Reduces symmetric n x n matrix z in place to tridiagonal form and runs TQL2 with zero copies.
-  (def- tred2-and-solve ((z !f64-vec) (e !f64-vec) (hs !f64-vec) (n i64) (i i64))
-    -> (r/Result (pair f64-vec f64-vec) str)
-    (if (fx<= i 1)
-      (let* (((e0 !f64-vec) (if (fx= i 1) (f64-vec-set e 1 (f64-vec-ref z n)) e))
-             ((hs0 !f64-vec) (if (fx= i 1) (f64-vec-set hs 1 0.0) hs))
-             ((d0 !f64-vec) (tred2-extract-d z (f64-vec-make n 0.0) n 0))
-             ((e1 !f64-vec) (tred2-shift-e e0 n 0))
-             ((qt0 !f64-vec) (tred2-build-qt (eye-fill (f64-vec-make (fx* n n) 0.0) n 0) z hs0 n 2)))
-        (tql2-outer d0 e1 qt0 0 0 n))
-      (let* ((ibase (fx* i n))
-             (l (fx- i 1))
-             (sc (row-l1-loop z ibase 0 i 0.0)))
-        (if (not (f64> sc 1.0e-300))
-          (tred2-and-solve z (f64-vec-set e i 0.0) (f64-vec-set hs i 0.0) n (fx- i 1))
-          (let* (((z1 !f64-vec) (row-div-in z ibase 0 i sc))
-                 (h0 (row-ss-loop z1 ibase 0 i 0.0))
-                 (f (f64-vec-ref z1 (fx+ ibase l)))
-                 (g (if (f64< f 0.0) (f64sqrt h0) (f64- 0.0 (f64sqrt h0))))
-                 (h (f64- h0 (f64* f g)))
-                 ((z2 !f64-vec) (f64-vec-set z1 (fx+ ibase l) (f64- f g)))
-                 ((e1 !f64-vec) (f64-vec-set (zero-prefix e 0 i) i (f64* sc g)))
-                 ((e2 !f64-vec) (tred2-mv-outer z2 e1 n ibase 0 i))
-                 ((e3 !f64-vec) (tred2-scale-p e2 0 i (f64/ 1.0 h)))
-                 (hh (f64/ (tred2-dot-up z2 e3 ibase 0 i 0.0) (f64* 2.0 h)))
-                 ((e4 !f64-vec) (tred2-shift-q z2 e3 ibase 0 i hh))
-                 ((z3 !f64-vec) (tred2-r2-outer z2 e4 n ibase 0 i)))
-            (tred2-and-solve z3 e4 (f64-vec-set hs i h) n (fx- i 1)))))))
-
-  ;; Initializes an n x n flat identity matrix in place.
-  (def- eye-fill ((dst !f64-vec) (n i64) (i i64)) -> !f64-vec
-    (if (fx>= i n)
-      dst
-      (eye-fill (f64-vec-set dst (fx+ (fx* i n) i) 1.0) n (fx+ i 1))))
-
-  ;; Computes dot(qt[j0..jend-1], z[i0..]) with direct stepping cursors.
-  (def- qt-row-dot ((qt &f64-vec) (z &f64-vec) (j0 i64) (i0 i64) (jend i64) (acc f64)) -> f64
-    (if (fx>= j0 jend)
-      acc
-      (qt-row-dot qt z (fx+ j0 1) (fx+ i0 1) jend
-        (f64+ acc (f64* (f64-vec-ref qt j0) (f64-vec-ref z i0))))))
-
-  ;; Updates qt[j0..jend-1] -= fac * z[i0..] in place with direct stepping cursors.
-  (def- qt-row-axpy ((qt !f64-vec) (z &f64-vec) (j0 i64) (i0 i64) (jend i64) (fac f64)) -> !f64-vec
-    (if (fx>= j0 jend)
-      qt
-      (qt-row-axpy
-        (f64-vec-set qt j0 (f64- (f64-vec-ref qt j0) (f64* fac (f64-vec-ref z i0))))
-        z (fx+ j0 1) (fx+ i0 1) jend fac)))
-
-  ;; Applies reflector P_i from the right to rows j = 0..i-1 of Q^T.
-  (def- qt-apply-rows ((qt !f64-vec) (z &f64-vec) (n i64) (ibase i64) (i i64) (j i64) (inv-h f64)) -> !f64-vec
-    (if (fx>= j i)
-      qt
-      (let* ((jbase (fx* j n))
-             (jend (fx+ jbase i))
-             (fac (f64* (qt-row-dot qt z jbase ibase jend 0.0) inv-h)))
-        (qt-apply-rows (qt-row-axpy qt z jbase ibase jend fac) z n ibase i (fx+ j 1) inv-h))))
-
-  ;; Accumulates Q^T = P_1 * P_2 * ... * P_{n-1} so row r of qt is eigenvector r.
-  (def- tred2-build-qt ((qt !f64-vec) (z &f64-vec) (hs &f64-vec) (n i64) (i i64)) -> !f64-vec
-    (if (fx>= i n)
-      qt
-      (let ((h (f64-vec-ref hs i)))
-        (if (f64= h 0.0)
-          (tred2-build-qt qt z hs n (fx+ i 1))
-          (tred2-build-qt (qt-apply-rows qt z n (fx* i n) i 0 (f64/ 1.0 h)) z hs n (fx+ i 1))))))
-
-  ;; Finds smallest m >= l where subdiagonal e[m] deflates relative to |d[m]| + |d[m+1]|.
+  ;; Finds smallest m >= l where subdiagonal e[m] deflates relative to |d[m]| + |d[m+1]| (leaf loop).
   (def- tql2-split ((d &f64-vec) (e &f64-vec) (m i64) (n1 i64)) -> i64
     (if (fx>= m n1)
       n1
-      (let ((dd (f64+ (fabs (f64-vec-ref d m)) (fabs (f64-vec-ref d (fx+ m 1)))))
-            (em (fabs (f64-vec-ref e m))))
-        (if (or (not (f64> em 1.0e-300)) (not (f64> em (f64* (sdp-eps) dd))))
+      (let* ((dm (f64-vec-ref d m))
+             (dm1 (f64-vec-ref d (fx+ m 1)))
+             (dd (f64+ (if (f64< dm 0.0) (f64- 0.0 dm) dm) (if (f64< dm1 0.0) (f64- 0.0 dm1) dm1)))
+             (ev (f64-vec-ref e m))
+             (em (if (f64< ev 0.0) (f64- 0.0 ev) ev)))
+        (if (not (f64> em (f64+ 1.0e-300 (f64* 2.220446049250313e-16 dd))))
           m
           (tql2-split d e (fx+ m 1) n1)))))
 
-  ;; Applies a Givens rotation in place to rows i and i+1 of Q^T with direct stepping cursors.
-  (def- qt-givens-rot ((qt !f64-vec) (i0 i64) (i1 i64) (end0 i64) (nc f64) (ns f64)) -> !f64-vec
-    (if (fx>= i0 end0)
-      qt
-      (let ((q0 (f64-vec-ref qt i0))
-            (q1 (f64-vec-ref qt i1)))
-        (qt-givens-rot
-          (f64-vec-set (f64-vec-set qt i0 (f64- (f64* nc q0) (f64* ns q1)))
-            i1 (f64+ (f64* ns q0) (f64* nc q1)))
-          (fx+ i0 1) (fx+ i1 1) end0 nc ns))))
+  ;; ---------------------------------------------------------------------------
+  ;; Row-Vector 256-Bit AVX2+FMA3 TRED2 + TQL2 + PSD Engine (n >= 8)
+  ;; ---------------------------------------------------------------------------
 
-  ;; Chases one implicit QL bulge from i = m-1 down to l, rotating Q^T rows in place.
-  (def- tql2-chase ((d !f64-vec) (e !f64-vec) (qt !f64-vec)
-                    (i i64) (l i64) (m i64) (s f64) (c f64) (p f64) (g f64)
-                    (iter i64) (n i64)) -> (r/Result (pair f64-vec f64-vec) str)
+  ;; Copies row i of flat symmetric mat into a fresh n-element row vector.
+  (def- flat-row-slice ((mat &f64-vec) (dst !f64-vec) (ibase i64) (k i64) (n i64)) -> f64-vec
+    (if (fx>= k n)
+      dst
+      (flat-row-slice mat (f64-vec-set dst k (f64-vec-ref mat (fx+ ibase k))) ibase (fx+ k 1) n)))
+
+  ;; Splits a symmetric flat n x n matrix into an n-element vector of n-lane row f64-vecs.
+  (def- flat-to-rows ((mat &f64-vec) (rows (!vec f64-vec)) (n i64) (i i64)) -> (!vec f64-vec)
+    (if (fx>= i n)
+      rows
+      (flat-to-rows mat (vec-set rows i (flat-row-slice mat (f64-vec-make n 0.0) (fx* i n) 0 n)) n (fx+ i 1))))
+
+  ;; Builds an n-element identity row-vector basis [e_0, ..., e_{n-1}].
+  (def- eye-rows ((rows (!vec f64-vec)) (n i64) (i i64)) -> (!vec f64-vec)
+    (if (fx>= i n)
+      rows
+      (eye-rows (vec-set rows i (f64-vec-set (f64-vec-make n 0.0) i 1.0)) n (fx+ i 1))))
+
+  ;; Scales prefix row[0..end-1] by 1/sc into a fresh n-lane vector with tail [end..n-1] zero.
+  (def- row-div-zero-tail ((src &f64-vec) (dst !f64-vec) (k i64) (end i64) (sc f64)) -> !f64-vec
+    (if (fx>= k end)
+      dst
+      (row-div-zero-tail src (f64-vec-set dst k (f64/ (f64-vec-ref src k) sc)) (fx+ k 1) end sc)))
+
+  ;; Computes p[j] = dot(zrows[j], u) for j in [0..end-1] via 256-bit AVX2+FMA3 f64-vec-dot.
+  (def- tred2-rows-mv ((zrows (&vec f64-vec)) (u &f64-vec) (p !f64-vec) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end)
+      p
+      (tred2-rows-mv zrows u (f64-vec-set p j (f64-vec-dot (vec-ref zrows j) u)) (fx+ j 1) end)))
+
+  ;; Applies rank-2 update zrows[j] -= u[j]*q + q[j]*u for j in [0..end-1] via AVX2+FMA3 axpy (2nd in place).
+  (def- tred2-rows-r2 ((zrows (!vec f64-vec)) (u &f64-vec) (q &f64-vec) (j i64) (end i64)) -> (!vec f64-vec)
+    (if (fx>= j end)
+      zrows
+      (let* ((uj (f64- 0.0 (f64-vec-ref u j)))
+             (qj (f64- 0.0 (f64-vec-ref q j)))
+             (zj (vec-ref zrows j))
+             ((t1 !f64-vec) (f64-vec-axpy uj q zj))
+             (zn (f64-vec-axpy qj u t1)))
+        (tred2-rows-r2 (vec-set zrows j zn) u q (fx+ j 1) end))))
+
+  ;; Applies reflector u to qrows[0..i-1] via AVX2+FMA3 f64-vec-dot and f64-vec-axpy.
+  (def- qrows-apply-ref ((qrows (!vec f64-vec)) (u &f64-vec) (inv-h f64) (j i64) (i i64)) -> (!vec f64-vec)
+    (if (fx>= j i)
+      qrows
+      (let* ((qj (vec-ref qrows j))
+             (fac (f64* (f64-vec-dot qj u) inv-h)))
+        (qrows-apply-ref (vec-set qrows j (f64-vec-axpy (f64- 0.0 fac) u qj)) u inv-h (fx+ j 1) i))))
+
+  ;; Accumulates Q^T rows = P_1 * ... * P_{n-1} using AVX2+FMA3 dot/axpy.
+  (def- build-qrows ((qrows (!vec f64-vec)) (zrows (&vec f64-vec)) (hs &f64-vec) (i i64) (n i64)) -> (!vec f64-vec)
+    (if (fx>= i n)
+      qrows
+      (let ((h (f64-vec-ref hs i)))
+        (if (f64= h 0.0)
+          (build-qrows qrows zrows hs (fx+ i 1) n)
+          (build-qrows (qrows-apply-ref qrows (vec-ref zrows i) (f64/ 1.0 h) 0 i) zrows hs (fx+ i 1) n)))))
+
+  ;; Chases one implicit QL bulge on row-vector Q^T (exact fallback when DSTEIN declines a block).
+  (def- tql2-rows-chase ((d !f64-vec) (e !f64-vec) (qrows (!vec f64-vec)) (acc-row f64-vec)
+                         (i i64) (l i64) (m i64) (s f64) (c f64) (p f64) (g f64)
+                         (iter i64) (n i64)) -> (r/Result (pair f64-vec (vec f64-vec)) str)
     (if (fx< i l)
-      (tql2-outer
+      (tql2-rows-outer
         (f64-vec-set d l (f64- (f64-vec-ref d l) p))
         (f64-vec-set (f64-vec-set e l g) m 0.0)
-        qt l (fx+ iter 1) n)
-      (let* ((ei (f64-vec-ref e i))
-             (f (f64* s ei))
-             (b (f64* c ei))
-             (r (lc/f64-hypot f g))
+        (vec-set qrows l acc-row) l (fx+ iter 1) n)
+      (let* ((f (f64* s (f64-vec-ref e i)))
+             (b (f64* c (f64-vec-ref e i)))
+             (r (if (and (f64> (f64+ (f64* f f) (f64* g g)) 1.0e-200) (f64< (f64+ (f64* f f) (f64* g g)) 1.0e200))
+                  (f64sqrt (f64+ (f64* f f) (f64* g g)))
+                  (hypot-f64 f g)))
              (i1 (fx+ i 1))
              ((e1 !f64-vec) (f64-vec-set e i1 r)))
         (if (f64= r 0.0)
-          (tql2-outer
+          (tql2-rows-outer
             (f64-vec-set d i1 (f64- (f64-vec-ref d i1) p))
             (f64-vec-set e1 m 0.0)
-            qt l (fx+ iter 1) n)
-          (let* ((ns (f64/ f r))
-                 (nc (f64/ g r))
+            (vec-set qrows i1 acc-row) l (fx+ iter 1) n)
+          (let* ((inv-r (f64/ 1.0 r))
+                 (ns (f64* f inv-r))
+                 (nc (f64* g inv-r))
                  (g1 (f64- (f64-vec-ref d i1) p))
-                 (di (f64-vec-ref d i))
-                 (r2 (f64+ (f64* (f64- di g1) ns) (f64* 2.0 (f64* nc b))))
+                 (r2 (f64+ (f64* (f64- (f64-vec-ref d i) g1) ns) (f64* 2.0 (f64* nc b))))
                  (np (f64* ns r2))
                  ((d1 !f64-vec) (f64-vec-set d i1 (f64+ g1 np)))
                  (ng (f64- (f64* nc r2) b))
-                 ((qt1 !f64-vec) (let ((b0 (fx* i n))) (qt-givens-rot qt b0 (fx+ b0 n) (fx+ b0 n) nc ns))))
-            (tql2-chase d1 e1 qt1 (fx- i 1) l m ns nc np ng iter n))))))
+                 (r0 (vec-ref qrows i))
+                 ((t1 !f64-vec) (f64-vec-scale acc-row nc))
+                 (r1-new (f64-vec-axpy ns r0 t1))
+                 ((t2 !f64-vec) (f64-vec-scale r0 nc))
+                 (acc-nxt (f64-vec-axpy (f64- 0.0 ns) acc-row t2)))
+            (tql2-rows-chase d1 e1 (vec-set qrows i1 r1-new) acc-nxt
+              (fx- i 1) l m ns nc np ng iter n))))))
 
-  ;; Outer Wilkinson-shift implicit QL loop converging eigenvalues l = 0..n-1, then sorting in place.
-  (def- tql2-outer ((d !f64-vec) (e !f64-vec) (qt !f64-vec) (l i64) (iter i64) (n i64))
-    -> (r/Result (pair f64-vec f64-vec) str)
+  ;; Sorts ascending eigenvalues and eigenvector row pointers in place (O(1) pointer swaps).
+  (def- sort-eig-qrows ((d !f64-vec) (qrows (!vec f64-vec)) (i i64) (n i64)) -> (pair f64-vec (vec f64-vec))
+    (if (fx>= i (fx- n 1))
+      (cons d qrows)
+      (let ((k (find-min-idx d (fx+ i 1) n i (f64-vec-ref d i))))
+        (if (fx= k i)
+          (sort-eig-qrows d qrows (fx+ i 1) n)
+          (let ((vi (f64-vec-ref d i))
+                (vk (f64-vec-ref d k))
+                (ri (vec-ref qrows i))
+                (rk (vec-ref qrows k)))
+            (sort-eig-qrows
+              (f64-vec-set (f64-vec-set d i vk) k vi)
+              (vec-set (vec-set qrows i rk) k ri)
+              (fx+ i 1) n))))))
+
+  ;; Outer Wilkinson-shift implicit QL fallback loop on row-vector Q^T.
+  (def- tql2-rows-outer ((d !f64-vec) (e !f64-vec) (qrows (!vec f64-vec))
+                         (l i64) (iter i64) (n i64))
+    -> (r/Result (pair f64-vec (vec f64-vec)) str)
     (if (fx>= l n)
-      (r/Ok (sort-eig-qt d qt 0 n))
+      (r/Ok (sort-eig-qrows d qrows 0 n))
       (let ((m (tql2-split d e l (fx- n 1))))
         (cond
-          ((fx= m l) (tql2-outer d e qt (fx+ l 1) 0 n))
+          ((fx= m l) (tql2-rows-outer d e qrows (fx+ l 1) 0 n))
           ((fx>= iter 80) (r/Err "sdp: symmetric eigensolver failed to converge"))
           (t
            (let* ((dl (f64-vec-ref d l))
                   (dl1 (f64-vec-ref d (fx+ l 1)))
                   (el (f64-vec-ref e l))
                   (g0 (f64/ (f64- dl1 dl) (f64* 2.0 el)))
-                  (r0 (lc/f64-hypot g0 1.0))
-                  (g (f64+ (f64- (f64-vec-ref d m) dl) (f64/ el (f64+ g0 (lc/f64-copysign r0 g0))))))
-             (tql2-chase d e qt (fx- m 1) l m 1.0 1.0 0.0 g iter n)))))))
+                  (r0 (hypot-f64 g0 1.0))
+                  (g (f64+ (f64- (f64-vec-ref d m) dl) (f64/ el (f64+ g0 (copysign-f64 r0 g0)))))
+                  (rm (vec-ref qrows m)))
+             (tql2-rows-chase d e qrows rm (fx- m 1) l m 1.0 1.0 0.0 g iter n)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Certified Tridiagonal Inverse Iteration (LAPACK DSTEIN) with TQL2 Fallback
+  ;; ---------------------------------------------------------------------------
+
+  ;; Branchless deflation scan on squared subdiagonals e2[m] <= eps^2 * (d[m]^2 + d[m+1]^2) + 1e-300.
+  (def- dsterf-split ((d &f64-vec) (e2 &f64-vec) (m i64) (n1 i64)) -> i64
+    (if (fx>= m n1)
+      n1
+      (let* ((dm (f64-vec-ref d m))
+             (dm1 (f64-vec-ref d (fx+ m 1)))
+             (dd2 (f64+ (f64* dm dm) (f64* dm1 dm1))))
+        (if (not (f64> (f64-vec-ref e2 m) (f64+ 1.0e-300 (f64* 4.930380657631324e-32 dd2))))
+          m
+          (dsterf-split d e2 (fx+ m 1) n1)))))
+
+  ;; Cold fallback step for Pal-Walker-Kahan DSTERF when p or r hits zero or extreme exponent.
+  (def- dsterf-step-cold ((d !f64-vec) (e2 !f64-vec) (step i64) (cnt i64) (top i64) (l i64) (m i64)
+                          (sigma f64) (c f64) (s f64) (gamma f64) (p f64) (iter i64) (n i64))
+    -> (r/Result f64-vec str)
+    (let* ((i (fx- top step))
+           (i1 (fx- m step))
+           (bb (f64-vec-ref e2 i))
+           (r (f64+ p bb))
+           ((e1 !f64-vec) (f64-vec-set e2 i1 (f64* s r)))
+           (alpha (f64-vec-ref d i)))
+      (if (f64= r 0.0)
+        (let* ((ngam (f64- alpha sigma))
+               ((d1 !f64-vec) (f64-vec-set d i1 (f64+ gamma (f64- alpha ngam)))))
+          (dsterf-chase d1 e1 (fx+ step 1) cnt top l m sigma 1.0 0.0 ngam (f64* ngam ngam) iter n))
+        (let* ((inv-r (f64/ 1.0 r))
+               (nc (f64* p inv-r))
+               (ns (f64* bb inv-r))
+               (ngam (if (f64= p 0.0)
+                       (f64- 0.0 (f64* ns gamma))
+                       (f64- (f64* nc (f64- alpha sigma)) (f64* ns gamma))))
+               ((d1 !f64-vec) (f64-vec-set d i1 (f64+ gamma (f64- alpha ngam))))
+               (np (if (f64= nc 0.0) (f64* c bb) (f64/ (f64* ngam ngam) nc))))
+          (dsterf-chase d1 e1 (fx+ step 1) cnt top l m sigma nc ns ngam np iter n)))))
+
+  ;; Square-root-free Pal-Walker-Kahan QL chase (LAPACK DSTERF): count-up #505 writable BCE, parallel 1/r & 1/p.
+  (def- dsterf-chase ((d !f64-vec) (e2 !f64-vec) (step i64) (cnt i64) (top i64) (l i64) (m i64)
+                      (sigma f64) (c f64) (s f64) (gamma f64) (p f64) (iter i64) (n i64))
+    -> (r/Result f64-vec str)
+    (if (fx>= step cnt)
+      (dsterf-outer (f64-vec-set d l (f64+ sigma gamma))
+        (f64-vec-set (f64-vec-set e2 l (f64* s p)) m 0.0) l (fx+ iter 1) n)
+      (let* ((i (fx- top step))
+             (bb (f64-vec-ref e2 i))
+             (r (f64+ p bb)))
+        (if (and (f64> p 1.0e-200) (f64< p 1.0e200) (f64> r 1.0e-200) (f64< r 1.0e200))
+          (let* ((i1 (fx- m step))
+                 ((e1 !f64-vec) (f64-vec-set e2 i1 (f64* s r)))
+                 (inv-r (f64/ 1.0 r))
+                 (inv-p (f64/ 1.0 p))
+                 (nc (f64* p inv-r))
+                 (ns (f64* bb inv-r))
+                 (alpha (f64-vec-ref d i))
+                 (goc (f64- (f64- alpha sigma) (f64* (f64* bb inv-p) gamma)))
+                 (ngam (f64* nc goc))
+                 ((d1 !f64-vec) (f64-vec-set d i1 (f64+ gamma (f64- alpha ngam))))
+                 (np (f64* ngam goc)))
+            (dsterf-chase d1 e1 (fx+ step 1) cnt top l m sigma nc ns ngam np iter n))
+          (dsterf-step-cold d e2 step cnt top l m sigma c s gamma p iter n)))))
+
+  ;; Outer Wilkinson-shift Pal-Walker-Kahan (DSTERF) loop on diagonal d and squared subdiagonal e2.
+  (def- dsterf-outer ((d !f64-vec) (e2 !f64-vec) (l i64) (iter i64) (n i64)) -> (r/Result f64-vec str)
+    (if (fx>= l n)
+      (if (vec-all-finite? d) (r/Ok d) (r/Err "dsterf: non-finite"))
+      (let ((m (dsterf-split d e2 l (fx- n 1))))
+        (cond
+          ((fx= m l) (dsterf-outer d e2 (fx+ l 1) 0 n))
+          ((fx>= iter 80) (r/Err "dsterf: max-iters"))
+          (t
+           (let* ((dl (f64-vec-ref d l))
+                  (e2l (f64-vec-ref e2 l))
+                  (h (f64* 0.5 (f64- (f64-vec-ref d (fx+ l 1)) dl)))
+                  (h2e (f64+ (f64* h h) e2l))
+                  (r0 (if (f64< h2e 1.0e200) (f64sqrt h2e) (hypot-f64 h (f64sqrt e2l))))
+                  (sh (f64+ h (copysign-f64 r0 h)))
+                  (sigma (if (f64= sh 0.0) dl (f64- dl (f64/ e2l sh))))
+                  (gam0 (f64- (f64-vec-ref d m) sigma)))
+             (dsterf-chase d e2 0 (fx- m l) (fx- m 1) l m sigma 1.0 0.0 gam0 (f64* gam0 gam0) iter n)))))))
+
+  ;; Computes eigenvalues of tridiagonal (d, e) via square-root-free DSTERF with exact TQL1 fallback.
+  (def- tql1-outer-fast ((d !f64-vec) (e !f64-vec) (l i64) (iter i64) (n i64)) -> (r/Result f64-vec str)
+    (let ((e2 (f64-vec-mul e e)))
+      (match (dsterf-outer (f64-vec-scale d 1.0) (f64-vec-scale e2 1.0) 0 0 n)
+        ((r/Ok res) (r/Ok res))
+        ((r/Err _) (tql1-outer d e l iter n)))))
+
+  ;; Sorts an f64-vec in ascending order in place.
+  (def- sort-f64-asc ((d !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i (fx- n 1))
+      d
+      (let ((k (find-min-idx d (fx+ i 1) n i (f64-vec-ref d i))))
+        (if (fx= k i)
+          (sort-f64-asc d (fx+ i 1) n)
+          (let ((vi (f64-vec-ref d i))
+                (vk (f64-vec-ref d k)))
+            (sort-f64-asc (f64-vec-set (f64-vec-set d i vk) k vi) (fx+ i 1) n))))))
+
+  ;; Copies slice src[off..off+len-1] into dst[dst-off..dst-off+len-1].
+  (def- copy-slice-in ((src &f64-vec) (soff i64) (dst !f64-vec) (doff i64) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt)
+      dst
+      (copy-slice-in src soff (f64-vec-set dst (fx+ doff k) (f64-vec-ref src (fx+ soff k))) doff (fx+ k 1) cnt)))
+
+  ;; Computes eigenvalues of every irreducible block of (d0, e0) via TQL1 and records block lengths.
+  (def- split-block-eigs ((d0 &f64-vec) (e0 &f64-vec) (evals !f64-vec) (blks !i64-vec) (b0 i64) (n i64))
+    -> (r/Result (pair f64-vec i64-vec) str)
+    (if (fx>= b0 n)
+      (r/Ok (cons evals blks))
+      (let* ((b1 (tql2-split d0 e0 b0 (fx- n 1)))
+             (bl (fx+ (fx- b1 b0) 1))
+             ((blks1 !i64-vec) (i64-vec-set blks b0 bl)))
+        (if (fx= bl 1)
+          (split-block-eigs d0 e0 (f64-vec-set evals b0 (f64-vec-ref d0 b0)) blks1 (fx+ b0 1) n)
+          (let* (((bd !f64-vec) (copy-slice-in d0 b0 (f64-vec-make bl 0.0) 0 0 bl))
+                 ((be !f64-vec) (copy-slice-in e0 b0 (f64-vec-make bl 0.0) 0 0 (fx- bl 1))))
+            (match (tql1-outer-fast bd be 0 0 bl)
+              ((r/Err err) (r/Err err))
+              ((r/Ok ev-raw)
+               (let* (((ev !f64-vec) (sort-f64-asc (f64-vec-scale ev-raw 1.0) 0 bl))
+                      ((evals1 !f64-vec) (copy-slice-in ev 0 evals b0 0 bl)))
+                 (split-block-eigs d0 e0 evals1 blks1 (fx+ b1 1) n)))))))))
+
+  ;; Computes 1-norm of irreducible tridiagonal block [b0..b0+bl-1].
+  (def- tridiag-1norm ((d0 &f64-vec) (e0 &f64-vec) (b0 i64) (bl i64) (k i64) (acc f64)) -> f64
+    (if (fx>= k bl)
+      acc
+      (let* ((dk (f64-vec-ref d0 (fx+ b0 k)))
+             (ad (if (f64< dk 0.0) (f64- 0.0 dk) dk))
+             (el (if (fx> k 0) (f64-vec-ref e0 (fx- (fx+ b0 k) 1)) 0.0))
+             (ael (if (f64< el 0.0) (f64- 0.0 el) el))
+             (er (if (fx< (fx+ k 1) bl) (f64-vec-ref e0 (fx+ b0 k)) 0.0))
+             (aer (if (f64< er 0.0) (f64- 0.0 er) er))
+             (s (f64+ ad (f64+ ael aer))))
+        (tridiag-1norm d0 e0 b0 bl (fx+ k 1) (if (f64> s acc) s acc)))))
+
+  ;; Factors tridiagonal (T_blk - mu*I) = P*L*U into interleaved lu[4*k..4*k+3] = (dl, 1/dm, du, du2) and piv.
+  (def- stein-lu-factor ((d0 &f64-vec) (e0 &f64-vec) (b0 i64) (bl i64) (bl1 i64) (mu f64) (eps-nrm f64)
+                         (lu !f64-vec) (piv !i64-vec) (k i64) (u0 f64) (u1 f64)) -> (pair f64-vec i64-vec)
+    (if (fx>= k bl1)
+      (let* ((dlast (if (f64= u0 0.0) eps-nrm u0))
+             (o (fx* 4 k)))
+        (cons (f64-vec-set lu (fx+ o 1) (f64/ 1.0 dlast)) piv))
+      (let* ((sub (f64-vec-ref e0 (fx+ b0 k)))
+             (dnext (f64- (f64-vec-ref d0 (fx+ (fx+ b0 k) 1)) mu))
+             (enext (if (fx< (fx+ k 2) bl) (f64-vec-ref e0 (fx+ (fx+ b0 k) 1)) 0.0))
+             (au0 (if (f64< u0 0.0) (f64- 0.0 u0) u0))
+             (asub (if (f64< sub 0.0) (f64- 0.0 sub) sub))
+             (o (fx* 4 k)))
+        (if (not (f64< au0 asub))
+          (let* ((dk (if (f64= u0 0.0) eps-nrm u0))
+                 (inv-dk (f64/ 1.0 dk))
+                 (mult (f64* sub inv-dk))
+                 ((lu1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set lu o mult)
+                                                            (fx+ o 1) inv-dk) (fx+ o 2) u1) (fx+ o 3) 0.0)))
+            (stein-lu-factor d0 e0 b0 bl bl1 mu eps-nrm lu1 (i64-vec-set piv k 0) (fx+ k 1)
+              (f64- dnext (f64* mult u1)) enext))
+          (let* ((inv-sub (f64/ 1.0 sub))
+                 (mult (f64* u0 inv-sub))
+                 ((lu1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set lu o mult)
+                                                            (fx+ o 1) inv-sub) (fx+ o 2) dnext) (fx+ o 3) enext)))
+            (stein-lu-factor d0 e0 b0 bl bl1 mu eps-nrm lu1 (i64-vec-set piv k 1) (fx+ k 1)
+              (f64- u1 (f64* mult dnext)) (f64- 0.0 (f64* mult enext))))))))
+
+  ;; Applies forward L pass of tridiagonal pivoted LU in place on y[0..bl-1] reading dl at lu[4*k].
+  (def- stein-fwd ((lu &f64-vec) (piv &i64-vec) (y !f64-vec) (k i64) (bl1 i64)) -> !f64-vec
+    (if (fx>= k bl1)
+      y
+      (let* ((k1 (fx+ k 1))
+             (yk (f64-vec-ref y k))
+             (yk1 (f64-vec-ref y k1))
+             (m (f64-vec-ref lu (fx* 4 k))))
+        (if (fx= (i64-vec-ref piv k) 0)
+          (stein-fwd lu piv (f64-vec-set y k1 (f64- yk1 (f64* m yk))) (fx+ k 1) bl1)
+          (stein-fwd lu piv (f64-vec-set (f64-vec-set y k yk1) k1 (f64- yk (f64* m yk1))) (fx+ k 1) bl1)))))
+
+  ;; Division-free backward U pass using precomputed reciprocal inv_dm at lu[4*k+1] (count-up -> #505 BCE).
+  (def- stein-bwd ((lu &f64-vec) (y !f64-vec) (step i64) (bl2 i64)) -> !f64-vec
+    (if (fx>= step bl2)
+      y
+      (let* ((k (fx- (fx- bl2 1) step))
+             (o (fx* 4 k))
+             (s (f64- (f64- (f64-vec-ref y k)
+                        (f64* (f64-vec-ref lu (fx+ o 2)) (f64-vec-ref y (fx+ k 1))))
+                  (f64* (f64-vec-ref lu (fx+ o 3)) (f64-vec-ref y (fx+ k 2))))))
+        (stein-bwd lu (f64-vec-set y k (f64* s (f64-vec-ref lu (fx+ o 1)))) (fx+ step 1) bl2))))
+
+  ;; Runs the full division-free 3-band upper triangular back-solve (peeled last two rows).
+  (def- stein-bwd-all ((lu &f64-vec) (y !f64-vec) (bl i64)) -> !f64-vec
+    (let* ((b1 (fx- bl 1))
+           (yb1 (f64* (f64-vec-ref y b1) (f64-vec-ref lu (fx+ (fx* 4 b1) 1))))
+           ((y1 !f64-vec) (f64-vec-set y b1 yb1)))
+      (if (fx<= bl 1)
+        y1
+        (let* ((b2 (fx- bl 2))
+               (o2 (fx* 4 b2))
+               (yb2 (f64* (f64- (f64-vec-ref y1 b2) (f64* (f64-vec-ref lu (fx+ o2 2)) yb1))
+                      (f64-vec-ref lu (fx+ o2 1))))
+               ((y2 !f64-vec) (f64-vec-set y1 b2 yb2)))
+          (if (fx<= bl 2)
+            y2
+            (stein-bwd lu y2 0 b2))))))
+
+  ;; Initializes deterministic equidistributed starting vector for inverse iteration (pure unboxed f64).
+  (def- stein-init-seed ((y !f64-vec) (k i64) (bl i64) (st f64)) -> !f64-vec
+    (if (fx>= k bl)
+      y
+      (let* ((s1 (f64+ st 0.6180339887498949))
+             (s2 (if (not (f64< s1 1.0)) (f64- s1 1.0) s1)))
+        (stein-init-seed (f64-vec-set y k (f64- s2 0.5)) (fx+ k 1) bl s2))))
+
+  ;; Normalizes y to unit 2-norm in place (safely rescaling by 1/max if s2 underflows/overflows); nil on fail.
+  (def- stein-normalize ((y !f64-vec) (bl i64)) -> (r/Result f64-vec bool)
+    (let ((s2 (f64-vec-dot y y)))
+      (if (and (f64= (f64- s2 s2) 0.0) (f64> s2 1.0e-200) (f64< s2 1.0e200))
+        (r/Ok (f64-vec-scale y (f64/ 1.0 (f64sqrt s2))))
+        (let ((amax (vec-max-abs-fin-loop y 0 bl 0.0 0.0)))
+          (if (or (not (f64-finite? amax)) (not (f64> amax 0.0)))
+            (r/Err nil)
+            (let* ((ys (f64-vec-scale y (f64/ 1.0 amax)))
+                   (s2b (f64-vec-dot ys ys)))
+              (if (and (f64-finite? s2b) (f64> s2b 0.0))
+                (r/Ok (f64-vec-scale ys (f64/ 1.0 (f64sqrt s2b))))
+                (r/Err nil))))))))
+
+  ;; Reorthogonalizes y against cluster basis vectors prev-vs[c..nprev-1] via AVX2 dot/axpy.
+  (def- stein-mgs-pass ((y !f64-vec) (prev-vs (&vec f64-vec)) (c i64) (nprev i64)) -> !f64-vec
+    (if (fx>= c nprev)
+      y
+      (let* ((pv (vec-ref prev-vs c))
+             (proj (f64-vec-dot y pv)))
+        (stein-mgs-pass (f64-vec-axpy (f64- 0.0 proj) pv y) prev-vs (fx+ c 1) nprev))))
+
+  ;; Computes branchless interior tridiagonal eigen-residual max for k in [1..bl-2] (100% #505 BCE).
+  (def- stein-res-mid ((d0 &f64-vec) (e0 &f64-vec) (b0 i64) (b0m1 i64) (lam f64) (y &f64-vec) (k i64) (end i64) (acc f64)) -> f64
+    (if (fx>= k end)
+      acc
+      (let* ((rv (f64+ (f64+ (f64* (f64- (f64-vec-ref d0 (fx+ b0 k)) lam) (f64-vec-ref y k))
+                         (f64* (f64-vec-ref e0 (fx+ b0m1 k)) (f64-vec-ref y (fx- k 1))))
+                   (f64* (f64-vec-ref e0 (fx+ b0 k)) (f64-vec-ref y (fx+ k 1)))))
+             (ar (if (f64< rv 0.0) (f64- 0.0 rv) rv)))
+        (stein-res-mid d0 e0 b0 b0m1 lam y (fx+ k 1) end (if (f64> ar acc) ar acc)))))
+
+  ;; Computes exact infinity-norm eigen-residual ||T_blk * y - lam * y||_inf (peeled endpoints + BCE interior).
+  (def- stein-res ((d0 &f64-vec) (e0 &f64-vec) (b0 i64) (bl i64) (lam f64) (y &f64-vec)) -> f64
+    (let* ((r0 (f64+ (f64* (f64- (f64-vec-ref d0 b0) lam) (f64-vec-ref y 0))
+                 (f64* (f64-vec-ref e0 b0) (f64-vec-ref y 1))))
+           (a0 (if (f64< r0 0.0) (f64- 0.0 r0) r0))
+           (bm1 (fx- bl 1))
+           (r1 (f64+ (f64* (f64- (f64-vec-ref d0 (fx+ b0 bm1)) lam) (f64-vec-ref y bm1))
+                 (f64* (f64-vec-ref e0 (fx+ b0 (fx- bm1 1))) (f64-vec-ref y (fx- bm1 1)))))
+           (a1 (if (f64< r1 0.0) (f64- 0.0 r1) r1))
+           (acc0 (if (f64> a1 a0) a1 a0)))
+      (stein-res-mid d0 e0 b0 (fx- b0 1) lam y 1 bm1 acc0)))
+
+  ;; Iterates tridiagonal inverse iteration up to 5 steps with cluster MGS and strict residual certification.
+  (def- stein-iter ((d0 &f64-vec) (e0 &f64-vec) (b0 i64) (bl i64) (lam f64) (tight-tol f64) (res-tol f64)
+                    (lu &f64-vec) (piv &i64-vec)
+                    (prev-vs (&vec f64-vec)) (cstart i64) (nprev i64) (y !f64-vec) (it i64) (min-it i64))
+    -> (r/Result f64-vec bool)
+    (let* (((y1 !f64-vec) (stein-fwd lu piv y 0 (fx- bl 1)))
+           ((y2 !f64-vec) (stein-bwd-all lu y1 bl)))
+      (match (stein-normalize y2 bl)
+        ((r/Err _) (r/Err nil))
+        ((r/Ok yn)
+         (let ((yo (if (fx< cstart nprev)
+                     (let* (((m1 !f64-vec) (stein-mgs-pass (f64-vec-scale yn 1.0) prev-vs cstart nprev))
+                            (nrm1 (f64-vec-dot m1 m1)))
+                       (if (f64< nrm1 0.01)
+                         (r/Err nil)
+                         (let (((m2 !f64-vec) (stein-mgs-pass m1 prev-vs cstart nprev)))
+                           (stein-normalize m2 bl))))
+                     (r/Ok yn))))
+           (match yo
+             ((r/Err _) (r/Err nil))
+             ((r/Ok v)
+              (if (fx< it min-it)
+                (stein-iter d0 e0 b0 bl lam tight-tol res-tol lu piv prev-vs cstart nprev
+                  (f64-vec-scale v 1.0) (fx+ it 1) min-it)
+                (let ((res (stein-res d0 e0 b0 bl lam v)))
+                  (cond
+                    ((not (f64> res tight-tol)) (r/Ok v))
+                    ((fx>= it 4) (if (not (f64> res res-tol)) (r/Ok v) (r/Err nil)))
+                    (t (stein-iter d0 e0 b0 bl lam tight-tol res-tol lu piv prev-vs cstart nprev
+                         (f64-vec-scale v 1.0) (fx+ it 1) min-it))))))))))))
+
+  ;; Finds first index in prev-lams[0..nprev-1] within sep-tol of lam.
+  (def- find-cluster-start ((prev-lams &f64-vec) (lam f64) (sep-tol f64) (idx i64)) -> i64
+    (cond
+      ((fx< idx 0) 0)
+      ((f64> (f64- lam (f64-vec-ref prev-lams idx)) sep-tol) (fx+ idx 1))
+      (t (find-cluster-start prev-lams lam sep-tol (fx- idx 1)))))
+
+  ;; Applies Householder reflectors P_i (i = start..n-1) in place to a single eigenvector via AVX2 dot/axpy.
+  (def- apply-house-vec ((v !f64-vec) (zrows (&vec f64-vec)) (hs &f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      v
+      (let ((h (f64-vec-ref hs i)))
+        (if (f64= h 0.0)
+          (apply-house-vec v zrows hs (fx+ i 1) n)
+          (let* ((u (vec-ref zrows i))
+                 (fac (f64/ (f64-vec-dot v u) h)))
+            (apply-house-vec (f64-vec-axpy (f64- 0.0 fac) u v) zrows hs (fx+ i 1) n))))))
+
+  ;; True when eigenvalue lam matches selection mode (0 = all, 1 = positive only, -1 = negative only).
+  (def- want-eig? ((want i64) (lam f64)) -> bool
+    (cond
+      ((fx= want 0) t)
+      ((fx> want 0) (f64> lam 0.0))
+      (t (f64< lam 0.0))))
+
+  ;; Computes certified selected eigenvectors for one irreducible block [b0..b0+bl-1] via compact DSTEIN LU.
+  (def- stein-block-loop ((d0 &f64-vec) (e0 &f64-vec) (zrows (&vec f64-vec)) (hs &f64-vec)
+                          (evals &f64-vec) (qrows (!vec f64-vec)) (n i64) (b0 i64) (bl i64) (want i64)
+                          (tnorm f64) (prev-vs (!vec f64-vec)) (prev-lams !f64-vec) (nprev i64)
+                          (r i64) (seed f64)) -> (r/Result (vec f64-vec) bool)
+    (if (fx>= r bl)
+      (r/Ok qrows)
+      (let* ((gidx (fx+ b0 r))
+             (lam (f64-vec-ref evals gidx)))
+        (if (not (want-eig? want lam))
+          (stein-block-loop d0 e0 zrows hs evals qrows n b0 bl want tnorm prev-vs prev-lams nprev (fx+ r 1) seed)
+          (let* ((sep-tol (f64* 1.0e-2 tnorm))
+                 (cstart (find-cluster-start prev-lams lam sep-tol (fx- nprev 1))))
+            (if (fx> (fx- nprev cstart) 4)
+              (r/Err nil)
+              (let* ((eps-nrm (if (f64> tnorm 0.0) (f64* 2.220446049250313e-16 tnorm) 1.0e-300))
+                     (mu (if (and (fx> nprev 0)
+                                  (f64< (f64- lam (f64-vec-ref prev-lams (fx- nprev 1))) (f64* 10.0 eps-nrm)))
+                           (f64+ (f64-vec-ref prev-lams (fx- nprev 1)) (f64* 10.0 eps-nrm))
+                           lam))
+                     (lu-p (stein-lu-factor d0 e0 b0 bl (fx- bl 1) mu eps-nrm
+                             (f64-vec-make (fx* 4 bl) 0.0) (i64-vec-make bl 0) 0
+                             (f64- (f64-vec-ref d0 b0) mu) (f64-vec-ref e0 b0)))
+                     ((y0 !f64-vec) (stein-init-seed (f64-vec-make bl 0.0) 0 bl seed)))
+                (match (stein-iter d0 e0 b0 bl lam (f64* 4.0 eps-nrm) (f64* 1.0e-13 tnorm)
+                         (car lu-p) (cdr lu-p) prev-vs cstart nprev y0 0 (if (fx= want 0) 1 0))
+                  ((r/Err _) (r/Err nil))
+                  ((r/Ok vb)
+                   (let* ((hstart (if (fx< (fx+ b0 1) 2) 2 (fx+ b0 1)))
+                          ((full-v !f64-vec) (copy-slice-in vb 0 (f64-vec-make n 0.0) b0 0 bl))
+                          (qv (apply-house-vec full-v zrows hs hstart n))
+                          (s1 (f64+ seed 0.3819660112501051))
+                          (seed1 (if (not (f64< s1 1.0)) (f64- s1 1.0) s1)))
+                     (stein-block-loop d0 e0 zrows hs evals (vec-set qrows gidx qv) n b0 bl want tnorm
+                       (vec-set prev-vs nprev vb) (f64-vec-set prev-lams nprev mu) (fx+ nprev 1)
+                       (fx+ r 1) seed1)))))))))))
+
+  ;; Walks all irreducible blocks assembling selected eigenvectors via DSTEIN + Householder.
+  (def- stein-all-blocks ((d0 &f64-vec) (e0 &f64-vec) (zrows (&vec f64-vec)) (hs &f64-vec)
+                          (evals &f64-vec) (blks &i64-vec) (qrows (!vec f64-vec)) (b0 i64) (n i64) (want i64))
+    -> (r/Result (vec f64-vec) bool)
+    (if (fx>= b0 n)
+      (r/Ok qrows)
+      (let ((bl (i64-vec-ref blks b0)))
+        (if (fx= bl 1)
+          (let ((lam (f64-vec-ref evals b0)))
+            (if (not (want-eig? want lam))
+              (stein-all-blocks d0 e0 zrows hs evals blks qrows (fx+ b0 1) n want)
+              (let* ((hstart (if (fx< (fx+ b0 1) 2) 2 (fx+ b0 1)))
+                     ((v0 !f64-vec) (f64-vec-set (f64-vec-make n 0.0) b0 1.0))
+                     (qv (apply-house-vec v0 zrows hs hstart n)))
+                (stein-all-blocks d0 e0 zrows hs evals blks (vec-set qrows b0 qv) (fx+ b0 1) n want))))
+          (let ((tnorm (tridiag-1norm d0 e0 b0 bl 0 0.0)))
+            (match (stein-block-loop d0 e0 zrows hs evals qrows n b0 bl want tnorm
+                     (vec-make bl (f64-vec-make 0 0.0)) (f64-vec-make bl 0.0) 0 0 0.1357913)
+              ((r/Err _) (r/Err nil))
+              ((r/Ok q1)
+               (stein-all-blocks d0 e0 zrows hs evals blks (vec-copy-mut q1) (fx+ b0 bl) n want))))))))
+
+  ;; Copies a shared vec of f64-vecs into a fresh unique !vec for mutation.
+  (def- vec-copy-mut-loop ((src (&vec f64-vec)) (dst (!vec f64-vec)) (i i64) (n i64)) -> (!vec f64-vec)
+    (if (fx>= i n)
+      dst
+      (vec-copy-mut-loop src (vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Creates a fresh unique !vec copy of a shared (vec f64-vec).
+  (def- vec-copy-mut ((src (vec f64-vec))) -> (!vec f64-vec)
+    (let ((n (vec-len src)))
+      (vec-copy-mut-loop src (vec-make n (f64-vec-make 0 0.0)) 0 n)))
+
+  ;; Solves tridiagonal (d0, e0) via block TQL1 + certified DSTEIN (sel-p computes only min(npos, nneg) vectors).
+  (def- solve-tridiag-rows ((zrows (&vec f64-vec)) (d0 f64-vec) (e0 f64-vec) (hs &f64-vec) (n i64) (sel-p bool)) -> (r/Result (pair f64-vec (vec f64-vec)) str)
+    (match (split-block-eigs d0 e0 (f64-vec-make n 0.0) (i64-vec-make n 0) 0 n)
+      ((r/Err err) (r/Err err))
+      ((r/Ok pr)
+        (let* ((evals (car pr))
+               (blks (cdr pr))
+               (npos (if sel-p (count-pos-eigs evals 0 n 0) 0)))
+          (if (and sel-p (or (fx= npos 0) (fx= npos n)))
+            (r/Ok (cons (sort-f64-asc (f64-vec-scale evals 1.0) 0 n) (vec-make 0 (f64-vec-make 0 0.0))))
+            (let ((want
+                    (cond
+                      ((not sel-p) 0)
+                      ((fx<= (fx* npos 2) n) 1)
+                      (t -1))))
+              (match (stein-all-blocks d0 e0 zrows hs evals blks (vec-make n (f64-vec-make 0 0.0)) 0 n want)
+                ((r/Ok qres)
+                 (r/Ok (sort-eig-qrows (f64-vec-scale evals 1.0) (vec-copy-mut qres) 0 n)))
+                ((r/Err _)
+                 (let* (((q0 (!vec f64-vec)) (eye-rows (vec-make n (f64-vec-make 0 0.0)) n 0))
+                        ((q1 (!vec f64-vec)) (build-qrows q0 zrows hs 2 n)))
+                   (tql2-rows-outer (f64-vec-scale d0 1.0) (f64-vec-scale e0 1.0) q1 0 0 n))))))))))
+
+  ;; Row-vector AVX2 Householder tridiagonalization (TRED2) + certified DSTEIN (with TQL2 fallback).
+  (def- tred2-rows-and-solve ((zrows (!vec f64-vec)) (d !f64-vec) (e !f64-vec) (hs !f64-vec) (n i64) (i i64) (sel-p bool))
+    -> (r/Result (pair f64-vec (vec f64-vec)) str)
+    (if (fx<= i 1)
+      (let* ((r0 (vec-ref zrows 0))
+             ((d1 !f64-vec) (f64-vec-set d 0 (f64-vec-ref r0 0)))
+             ((d2 !f64-vec) (if (fx= i 1) (f64-vec-set d1 1 (f64-vec-ref (vec-ref zrows 1) 1)) d1))
+             ((e0 !f64-vec) (if (fx= i 1) (f64-vec-set e 1 (f64-vec-ref (vec-ref zrows 1) 0)) e))
+             ((hs0 !f64-vec) (if (fx= i 1) (f64-vec-set hs 1 0.0) hs))
+             ((e1 !f64-vec) (tred2-shift-e e0 n 0)))
+        (solve-tridiag-rows zrows d2 e1 hs0 n sel-p))
+      (let* ((rowi (vec-ref zrows i))
+             ((d1 !f64-vec) (f64-vec-set d i (f64-vec-ref rowi i)))
+             (l (fx- i 1))
+             (sc (row-l1-loop rowi 0 0 i 0.0)))
+        (if (not (f64> sc 1.0e-300))
+          (tred2-rows-and-solve zrows d1 (f64-vec-set e i 0.0) (f64-vec-set hs i 0.0) n (fx- i 1) sel-p)
+          (let* (((u0 !f64-vec) (row-div-zero-tail rowi (f64-vec-make n 0.0) 0 i sc))
+                 (h0 (f64-vec-dot u0 u0))
+                 (f (f64-vec-ref u0 l))
+                 (g (if (f64< f 0.0) (f64sqrt h0) (f64- 0.0 (f64sqrt h0))))
+                 (h (f64- h0 (f64* f g)))
+                 (u (f64-vec-set u0 l (f64- f g)))
+                 ((z1 (!vec f64-vec)) (vec-set zrows i u))
+                 ((e1 !f64-vec) (f64-vec-set e i (f64* sc g)))
+                 ((p0 !f64-vec) (tred2-rows-mv z1 u (f64-vec-make n 0.0) 0 i))
+                 ((p1 !f64-vec) (f64-vec-scale p0 (f64/ 1.0 h)))
+                 (hh (f64/ (f64-vec-dot u p1) (f64* 2.0 h)))
+                 (q (f64-vec-axpy (f64- 0.0 hh) u p1))
+                 ((z2 (!vec f64-vec)) (tred2-rows-r2 z1 u q 0 i)))
+            (tred2-rows-and-solve z2 d1 e1 (f64-vec-set hs i h) n (fx- i 1) sel-p))))))
+
+  ;; Copies eigenvector row r of qrows into column r of flat row-major Q.
+  (def- qrows-col-copy ((row &f64-vec) (dst !f64-vec) (n i64) (r i64) (j i64)) -> !f64-vec
+    (if (fx>= j n)
+      dst
+      (qrows-col-copy row (f64-vec-set dst (fx+ (fx* n j) r) (f64-vec-ref row j)) n r (fx+ j 1))))
+
+  ;; Transposes row-vector qrows into flat row-major Q (columns = eigenvectors).
+  (def- qrows-to-q ((qrows (&vec f64-vec)) (dst !f64-vec) (n i64) (r i64)) -> f64-vec
+    (if (fx>= r n)
+      dst
+      (qrows-to-q qrows (qrows-col-copy (vec-ref qrows r) dst n r 0) n (fx+ r 1))))
+
+  ;; Accumulates row i of spectral part sum_{r} (lam_r * q_r[i]) * q_r via AVX2+FMA3 axpy.
+  (def- psd-qrows-acc-row ((d &f64-vec) (qrows (&vec f64-vec)) (row !f64-vec) (i i64) (r i64) (n i64) (pos-p bool)) -> !f64-vec
+    (if (fx>= r n)
+      row
+      (let ((lam (f64-vec-ref d r)))
+        (if (if pos-p (f64> lam 0.0) (f64< lam 0.0))
+          (let* ((qr (vec-ref qrows r))
+                 (w (f64* (if pos-p lam (f64- 0.0 lam)) (f64-vec-ref qr i))))
+            (psd-qrows-acc-row d qrows (f64-vec-axpy w qr row) i (fx+ r 1) n pos-p))
+          (psd-qrows-acc-row d qrows row i (fx+ r 1) n pos-p)))))
+
+  ;; Writes upper-triangular slice row[i..n-1] into row i and column i of flat symmetric dst.
+  (def- write-sym-row ((row &f64-vec) (dst !f64-vec) (n i64) (i i64) (ibase i64) (j i64)) -> !f64-vec
+    (if (fx>= j n)
+      dst
+      (let ((v (f64-vec-ref row j)))
+        (write-sym-row row (f64-vec-set (f64-vec-set dst (fx+ ibase j) v) (fx+ (fx* n j) i) v) n i ibase (fx+ j 1)))))
+
+  ;; Builds symmetric flat n x n spectral part from (d, qrows) reusing one AVX2 row buffer in place.
+  (def- psd-qrows-build-mat ((d &f64-vec) (qrows (&vec f64-vec)) (dst !f64-vec) (rbuf !f64-vec)
+                             (i i64) (n i64) (pos-p bool)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (let* (((row !f64-vec) (psd-qrows-acc-row d qrows (zero-prefix rbuf 0 n) i 0 n pos-p))
+             (ibase (fx* i n))
+             ((d1 !f64-vec) (f64-vec-set dst (fx+ ibase i) (f64-vec-ref row i)))
+             ((d2 !f64-vec) (write-sym-row row d1 n i ibase (fx+ i 1))))
+        (psd-qrows-build-mat d qrows d2 row (fx+ i 1) n pos-p))))
+
+  ;; Packs off-diagonal row[i+1..n-1] scaled by sqrt(2) into svec out[k0..] (add-p adds into out).
+  (def- pack-svec-off ((row &f64-vec) (out !f64-vec) (i1 i64) (k0 i64) (d i64) (cnt i64) (rt2 f64) (add-p bool)) -> !f64-vec
+    (if (fx>= d cnt)
+      out
+      (let* ((oi (fx+ k0 d))
+             (inc (f64* rt2 (f64-vec-ref row (fx+ i1 d))))
+             (nv (if add-p (f64+ (f64-vec-ref out oi) inc) inc)))
+        (pack-svec-off row (f64-vec-set out oi nv) i1 k0 (fx+ d 1) cnt rt2 add-p))))
+
+  ;; Builds isometric svec of PSD projection from (d, qrows) reusing one AVX2 row buffer in place.
+  (def- psd-qrows-build-svec ((d &f64-vec) (qrows (&vec f64-vec)) (out !f64-vec) (rbuf !f64-vec)
+                              (i i64) (k i64) (n i64) (pos-p bool) (add-p bool)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let* (((row !f64-vec) (psd-qrows-acc-row d qrows (zero-prefix rbuf 0 n) i 0 n pos-p))
+             (ri (f64-vec-ref row i))
+             ((o1 !f64-vec) (f64-vec-set out k (if add-p (f64+ (f64-vec-ref out k) ri) ri)))
+             (cnt (fx- (fx- n i) 1))
+             ((o2 !f64-vec) (pack-svec-off row o1 (fx+ i 1) (fx+ k 1) 0 cnt (sdp-sqrt2) add-p)))
+        (psd-qrows-build-svec d qrows o2 row (fx+ i 1) (fx+ k (fx+ cnt 1)) n pos-p add-p))))
+
+  ;; Core AVX2 row-vector symmetric eigensolver for all n >= 1 (sel-p computes only min(npos, nneg) vectors).
+  (def- sym-eig-qrows-buf ((asym &f64-vec) (n i64) (amax f64) (sel-p bool)) -> (r/Result (pair f64-vec (vec f64-vec)) str)
+    (cond
+      ((fx= n 1) (r/Ok (cons (f64-vec-make 1 (f64-vec-ref asym 0)) (vec (f64-vec-make 1 1.0)))))
+      ((f64= amax 0.0) (r/Ok (cons (f64-vec-make n 0.0) (eye-rows (vec-make n (f64-vec-make 0 0.0)) n 0))))
+      ((and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e60)))
+       (let (((zr (!vec f64-vec)) (flat-to-rows asym (vec-make n (f64-vec-make 0 0.0)) n 0)))
+         (tred2-rows-and-solve zr (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) n (fx- n 1) sel-p)))
+      (t
+       (let* ((sf (lc/pow2-unit-factors amax))
+              ((zs !f64-vec) (scale-vec-2step-in (f64-vec-scale asym 1.0) (at sf 0) (at sf 1) 0 (fx* n n)))
+              ((zr (!vec f64-vec)) (flat-to-rows zs (vec-make n (f64-vec-make 0 0.0)) n 0)))
+         (match (tred2-rows-and-solve zr (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) n (fx- n 1) sel-p)
+           ((r/Err e) (r/Err e))
+           ((r/Ok res)
+            (let ((vals (lc/scale-f64-vec-2step (car res) (at sf 2) (at sf 3))))
+              (if (vec-all-finite? vals)
+                (r/Ok (cons vals (cdr res)))
+                (r/Err "sdp: eigenvalue overflow")))))))))
 
   ;; Finds index in [j..n-1] holding the minimum eigenvalue.
   (def- find-min-idx ((d &f64-vec) (j i64) (n i64) (best-i i64) (best-v f64)) -> i64
@@ -616,57 +1264,6 @@
           (find-min-idx d (fx+ j 1) n j v)
           (find-min-idx d (fx+ j 1) n best-i best-v)))))
 
-  ;; Swaps rows i and k of flat row-major qt in place.
-  (def- swap-qt-rows ((qt !f64-vec) (b0 i64) (b1 i64) (c i64) (n i64)) -> !f64-vec
-    (if (fx>= c n)
-      qt
-      (let* ((idx0 (fx+ b0 c))
-             (idx1 (fx+ b1 c))
-             (v0 (f64-vec-ref qt idx0))
-             (v1 (f64-vec-ref qt idx1)))
-        (swap-qt-rows (f64-vec-set (f64-vec-set qt idx0 v1) idx1 v0) b0 b1 (fx+ c 1) n))))
-
-  ;; Sorts eigenvalues ascending in place together with their eigenvector rows in qt.
-  (def- sort-eig-qt ((d !f64-vec) (qt !f64-vec) (i i64) (n i64)) -> (pair f64-vec f64-vec)
-    (if (fx>= i (fx- n 1))
-      (cons d qt)
-      (let ((k (find-min-idx d (fx+ i 1) n i (f64-vec-ref d i))))
-        (if (fx= k i)
-          (sort-eig-qt d qt (fx+ i 1) n)
-          (let ((vi (f64-vec-ref d i))
-                (vk (f64-vec-ref d k)))
-            (sort-eig-qt
-              (f64-vec-set (f64-vec-set d i vk) k vi)
-              (swap-qt-rows qt (fx* i n) (fx* k n) 0 n)
-              (fx+ i 1) n))))))
-
-  ;; Transposes row-major qt (rows = eigenvectors) into row-major Q (columns = eigenvectors).
-  (def- transpose-square ((src f64-vec) (dst !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
-    (cond
-      ((fx>= i n) dst)
-      ((fx>= j n) (transpose-square src dst n (fx+ i 1) 0))
-      (t
-       (transpose-square src
-         (f64-vec-set dst (fx+ (fx* j n) i) (f64-vec-ref src (fx+ (fx* i n) j)))
-         n i (fx+ j 1)))))
-
-  ;; Core symmetric eigensolver returning ascending eigenvalues and Q^T (rows = eigenvectors).
-  (def- sym-eig-qt-core ((mat f64-vec) (n i64)) -> (r/Result (pair f64-vec f64-vec) str)
-    (if (fx= n 1)
-      (r/Ok (cons (f64-vec-make 1 (f64-vec-ref mat 0)) (f64-vec-make 1 1.0)))
-      (let ((amax (lc/vec-max-abs mat 0 (fx* n n) 0.0)))
-        (if (f64= amax 0.0)
-          (r/Ok (cons (f64-vec-make n 0.0) (eye-fill (f64-vec-make (fx* n n) 0.0) n 0)))
-          (let* ((sf (lc/pow2-scale-factors amax))
-                 ((z0 !f64-vec) (sym-copy-scaled mat (f64-vec-make (fx* n n) 0.0) n 0 0 (at sf 0) (at sf 1))))
-            (match (tred2-and-solve z0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) n (fx- n 1))
-              ((r/Err e) (r/Err e))
-              ((r/Ok res)
-               (let ((vals (lc/scale-f64-vec-2step (car res) (at sf 2) (at sf 3))))
-                 (if (lc/f64-vec-all-finite-p vals)
-                   (r/Ok (cons vals (cdr res)))
-                   (r/Err "sdp: eigenvalue overflow"))))))))))
-
   ;; Computes exact symmetric eigendecomposition A = Q * diag(d) * Q^T with ascending eigenvalues.
   (def (sdp-sym-eig a) ((mat f64-vec) (n int) (lim a)) -> (r/Result SdpEig str)
     (match (sdp-validate-limits lim)
@@ -676,22 +1273,22 @@
          (r/Err "sdp: non-fixnum sym-eig dimension")
          (match (check-sym-raw mat n (at caps 0) (at caps 2))
            ((r/Err e) (r/Err e))
-           ((r/Ok _)
-            (match (sym-eig-qt-core mat n)
-              ((r/Err e) (r/Err e))
-              ((r/Ok pr)
-               (r/Ok (make-sdpeig (car pr) (transpose-square (cdr pr) (f64-vec-make (fx* n n) 0.0) n 0 0)))))))))))
+           ((r/Ok amax)
+            (let ((asym (sym-copy-unit mat (f64-vec-make (fx* n n) 0.0) n 0)))
+              (match (sym-eig-qrows-buf asym n amax nil)
+                ((r/Err e) (r/Err e))
+                ((r/Ok pr)
+                 (r/Ok (make-sdpeig (car pr) (qrows-to-q (cdr pr) (f64-vec-make (fx* n n) 0.0) n 0))))))))))))
 
-  ;; Eigenvalues-only implicit QL bulge-chase sweep on tridiagonal (d, e) without eigenvector rotations.
+  ;; Eigenvalues-only implicit QL bulge-chase sweep on tridiagonal (d, e) with exact scaled hypot.
   (def- tql1-chase ((d !f64-vec) (e !f64-vec) (i i64) (l i64) (m i64) (g f64) (s f64) (c f64) (p f64)
                     (iter i64) (n i64)) -> (r/Result f64-vec str)
     (if (fx< i l)
       (tql1-outer (f64-vec-set d l (f64- (f64-vec-ref d l) p))
         (f64-vec-set (f64-vec-set e l g) m 0.0) l (fx+ iter 1) n)
-      (let* ((ei (f64-vec-ref e i))
-             (f (f64* s ei))
-             (b (f64* c ei))
-             (r (lc/f64-hypot f g))
+      (let* ((f (f64* s (f64-vec-ref e i)))
+             (b (f64* c (f64-vec-ref e i)))
+             (r (hypot-f64 f g))
              (i1 (fx+ i 1))
              ((e1 !f64-vec) (f64-vec-set e i1 r)))
         (if (f64= r 0.0)
@@ -718,7 +1315,7 @@
            (let* ((dl (f64-vec-ref d l))
                   (el (f64-vec-ref e l))
                   (g0 (f64/ (f64- (f64-vec-ref d (fx+ l 1)) dl) (f64* 2.0 el)))
-                  (r0 (lc/f64-hypot g0 1.0))
+                  (r0 (hypot-f64 g0 1.0))
                   (sh (if (f64< g0 0.0) (f64- g0 r0) (f64+ g0 r0)))
                   (g (f64+ (f64- (f64-vec-ref d m) dl) (f64/ el sh))))
              (tql1-chase d e (fx- m 1) l m g 1.0 1.0 0.0 iter n)))))))
@@ -729,7 +1326,7 @@
       (let* (((e0 !f64-vec) (if (fx= i 1) (f64-vec-set e 1 (f64-vec-ref z n)) e))
              ((d0 !f64-vec) (tred2-extract-d z (f64-vec-make n 0.0) n 0))
              ((e1 !f64-vec) (tred2-shift-e e0 n 0)))
-        (tql1-outer d0 e1 0 0 n))
+        (if (fx>= n 8) (tql1-outer-fast d0 e1 0 0 n) (tql1-outer d0 e1 0 0 n)))
       (let* ((ibase (fx* i n))
              (l (fx- i 1))
              (sc (row-l1-loop z ibase 0 i 0.0)))
@@ -756,22 +1353,25 @@
       (let ((v (f64-vec-ref d k)))
         (vec-min-val d (fx+ k 1) n (if (f64< v acc) v acc)))))
 
-  ;; Core eigenvalues-only minimum eigenvalue solver without allocating or rotating Q^T.
-  (def- sym-min-eig-core ((mat f64-vec) (n i64)) -> (r/Result f64 str)
-    (if (fx= n 1)
-      (r/Ok (f64-vec-ref mat 0))
-      (let ((amax (lc/vec-max-abs mat 0 (fx* n n) 0.0)))
-        (if (f64= amax 0.0)
-          (r/Ok 0.0)
-          (let* ((sf (lc/pow2-scale-factors amax))
-                 ((z0 !f64-vec) (sym-copy-scaled mat (f64-vec-make (fx* n n) 0.0) n 0 0 (at sf 0) (at sf 1))))
-            (match (tred1-and-solve z0 (f64-vec-make n 0.0) n (fx- n 1))
-              ((r/Err e) (r/Err e))
-              ((r/Ok d)
-               (let ((vals (lc/scale-f64-vec-2step d (at sf 2) (at sf 3))))
-                 (if (lc/f64-vec-all-finite-p vals)
-                   (r/Ok (vec-min-val vals 1 n (f64-vec-ref vals 0)))
-                   (r/Err "sdp: eigenvalue overflow"))))))))))
+  ;; Core eigenvalues-only minimum eigenvalue solver using precomputed amax without allocating Q^T.
+  (def- sym-min-eig-core ((mat f64-vec) (n i64) (amax f64)) -> (r/Result f64 str)
+    (cond
+      ((fx= n 1) (r/Ok (f64-vec-ref mat 0)))
+      ((f64= amax 0.0) (r/Ok 0.0))
+      ((and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e60)))
+       (match (tred1-and-solve (sym-copy-unit mat (f64-vec-make (fx* n n) 0.0) n 0) (f64-vec-make n 0.0) n (fx- n 1))
+         ((r/Err e) (r/Err e))
+         ((r/Ok d) (r/Ok (vec-min-val d 1 n (f64-vec-ref d 0))))))
+      (t
+       (let* ((sf (lc/pow2-unit-factors amax))
+              ((z0 !f64-vec) (sym-copy-scaled mat (f64-vec-make (fx* n n) 0.0) n (at sf 0) (at sf 1))))
+         (match (tred1-and-solve z0 (f64-vec-make n 0.0) n (fx- n 1))
+           ((r/Err e) (r/Err e))
+           ((r/Ok d)
+            (let ((vals (lc/scale-f64-vec-2step d (at sf 2) (at sf 3))))
+              (if (vec-all-finite? vals)
+                (r/Ok (vec-min-val vals 1 n (f64-vec-ref vals 0)))
+                (r/Err "sdp: eigenvalue overflow")))))))))
 
   ;; Computes the exact minimum eigenvalue of a validated symmetric n x n matrix (eigenvalues-only TRED1+TQL1).
   (def (sdp-min-eig a) ((mat f64-vec) (n int) (lim a)) -> (r/Result f64 str)
@@ -782,44 +1382,13 @@
          (r/Err "sdp: non-fixnum min-eig dimension")
          (match (check-sym-raw mat n (at caps 0) (at caps 2))
            ((r/Err e) (r/Err e))
-           ((r/Ok _) (sym-min-eig-core mat n)))))))
+           ((r/Ok amax) (sym-min-eig-core mat n amax)))))))
 
-  ;; Accumulates w * q_r[j] into upper triangle of out[i, j] with direct stepping cursors.
-  (def- psd-rank1-row ((qt &f64-vec) (out !f64-vec) (r0 i64) (o0 i64) (oend i64) (w f64)) -> !f64-vec
-    (if (fx>= o0 oend)
-      out
-      (psd-rank1-row qt
-        (f64-vec-set out o0 (f64+ (f64-vec-ref out o0) (f64* w (f64-vec-ref qt r0))))
-        (fx+ r0 1) (fx+ o0 1) oend w)))
-
-  ;; Accumulates lam * q_r * q_r^T into upper triangle of flat n x n out.
-  (def- psd-rank1-mat ((qt f64-vec) (out !f64-vec) (rbase i64) (lam f64) (i i64) (n i64)) -> !f64-vec
+  ;; Counts strictly positive eigenvalues in ascending d to pick the fewer-rank-1-updates branch.
+  (def- count-pos-eigs ((d f64-vec) (i i64) (n i64) (cnt i64)) -> i64
     (if (fx>= i n)
-      out
-      (let* ((w (f64* lam (f64-vec-ref qt (fx+ rbase i))))
-             (ibase (fx* i n)))
-        (psd-rank1-mat qt (psd-rank1-row qt out (fx+ rbase i) (fx+ ibase i) (fx+ ibase n) w) rbase lam (fx+ i 1) n))))
-
-  ;; Mirrors the upper triangle of out into the lower triangle to produce exact symmetry.
-  (def- mirror-upper ((out !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
-    (cond
-      ((fx>= i n) out)
-      ((fx>= j n) (mirror-upper out n (fx+ i 1) (fx+ i 2)))
-      (t
-       (mirror-upper
-         (f64-vec-set out (fx+ (fx* j n) i) (f64-vec-ref out (fx+ (fx* i n) j)))
-         n i (fx+ j 1)))))
-
-  ;; Builds either A_+ (positive-only = t) or A_- (positive-only = nil) from ascending (d, qt).
-  (def- psd-build-part ((d f64-vec) (qt f64-vec) (out !f64-vec) (r i64) (n i64) (pos-p bool)) -> f64-vec
-    (if (fx>= r n)
-      (mirror-upper out n 0 1)
-      (let ((lam (f64-vec-ref d r)))
-        (if (if pos-p (f64> lam 0.0) (f64< lam 0.0))
-          (psd-build-part d qt
-            (psd-rank1-mat qt out (fx* r n) (if pos-p lam (f64- 0.0 lam)) 0 n)
-            (fx+ r 1) n pos-p)
-          (psd-build-part d qt out (fx+ r 1) n pos-p)))))
+      cnt
+      (count-pos-eigs d (fx+ i 1) n (if (f64> (f64-vec-ref d i) 0.0) (fx+ cnt 1) cnt))))
 
   ;; Computes exact PSD cone projection A_+ = Pi_{S_+^n}(A) and Moreau dual A_- = A_+ - A.
   (def (sdp-project-psd a) ((mat f64-vec) (n int) (lim a)) -> (r/Result SdpPsdProj str)
@@ -830,65 +1399,30 @@
          (r/Err "sdp: non-fixnum PSD projection dimension")
          (match (check-sym-raw mat n (at caps 0) (at caps 2))
            ((r/Err e) (r/Err e))
-           ((r/Ok _)
-            (match (sym-eig-qt-core mat n)
-              ((r/Err e) (r/Err e))
-              ((r/Ok pr)
-               (let* ((d (car pr))
-                      (qt (cdr pr))
-                      (nn (fx* n n))
-                      (npos (count-pos-eigs d 0 n 0))
-                      (asym (sym-copy-scaled mat (f64-vec-make nn 0.0) n 0 0 1.0 1.0))
-                      (pair-pn
-                        (cond
-                          ((fx= npos 0) (cons (f64-vec-make nn 0.0) (f64-vec-scale asym -1.0)))
-                          ((fx= npos n) (cons asym (f64-vec-make nn 0.0)))
-                          ((fx<= (fx* npos 2) n)
-                           (let ((p0 (psd-build-part d qt (f64-vec-make nn 0.0) 0 n t)))
-                             (cons p0 (vec-sub-loop p0 asym (f64-vec-make nn 0.0) 0 nn))))
-                          (t
-                           (let ((ng (psd-build-part d qt (f64-vec-make nn 0.0) 0 n nil)))
-                             (cons (f64-vec-add asym ng) ng)))))
-                      (pos (car pair-pn))
-                      (neg (cdr pair-pn)))
-                 (if (and (lc/f64-vec-all-finite-p pos) (lc/f64-vec-all-finite-p neg))
-                   (r/Ok (make-sdppsdproj pos neg d))
-                   (r/Err "sdp: overflow in PSD projection")))))))))))
-
-  ;; Accumulates w * q_r[j] * scale directly into packed svec out for j in [i..n-1].
-  (def- psd-svec-row ((qt f64-vec) (out !f64-vec) (rbase i64) (w f64) (w2 f64) (i i64) (j i64) (n i64) (k i64))
-    -> !f64-vec
-    (if (fx>= j n)
-      out
-      (let ((inc (f64* (if (fx= j i) w w2) (f64-vec-ref qt (fx+ rbase j)))))
-        (psd-svec-row qt (f64-vec-set out k (f64+ (f64-vec-ref out k) inc))
-          rbase w w2 i (fx+ j 1) n (fx+ k 1)))))
-
-  ;; Accumulates lam * svec(q_r * q_r^T) directly into packed svec out.
-  (def- psd-svec-rank1 ((qt f64-vec) (out !f64-vec) (rbase i64) (lam f64) (i i64) (n i64) (k i64)) -> !f64-vec
-    (if (fx>= i n)
-      out
-      (let* ((w (f64* lam (f64-vec-ref qt (fx+ rbase i))))
-             (w2 (f64* (sdp-sqrt2) w)))
-        (psd-svec-rank1 qt (psd-svec-row qt out rbase w w2 i i n k) rbase lam (fx+ i 1) n (fx+ k (fx- n i))))))
-
-  ;; Counts strictly positive eigenvalues in ascending d to pick the fewer-rank-1-updates branch.
-  (def- count-pos-eigs ((d f64-vec) (i i64) (n i64) (cnt i64)) -> i64
-    (if (fx>= i n)
-      cnt
-      (count-pos-eigs d (fx+ i 1) n (if (f64> (f64-vec-ref d i) 0.0) (fx+ cnt 1) cnt))))
-
-  ;; Builds svec(Pi_{S_+^n}(A)) using either positive-part accumulation or A - negative-part.
-  (def- psd-svec-loop ((d f64-vec) (qt f64-vec) (out !f64-vec) (r i64) (n i64) (pos-p bool)) -> f64-vec
-    (if (fx>= r n)
-      out
-      (let ((lam (f64-vec-ref d r)))
-        (cond
-          ((and pos-p (f64> lam 0.0))
-           (psd-svec-loop d qt (psd-svec-rank1 qt out (fx* r n) lam 0 n 0) (fx+ r 1) n pos-p))
-          ((and (not pos-p) (f64< lam 0.0))
-           (psd-svec-loop d qt (psd-svec-rank1 qt out (fx* r n) (f64- 0.0 lam) 0 n 0) (fx+ r 1) n pos-p))
-          (t (psd-svec-loop d qt out (fx+ r 1) n pos-p))))))
+           ((r/Ok amax)
+            (let* ((nn (fx* n n))
+                   (asym (sym-copy-unit mat (f64-vec-make nn 0.0) n 0)))
+              (match (sym-eig-qrows-buf asym n amax t)
+                ((r/Err e) (r/Err e))
+                ((r/Ok pr)
+                 (let* ((d (car pr))
+                        (qrows (cdr pr))
+                        (npos (count-pos-eigs d 0 n 0))
+                        (pair-pn
+                          (cond
+                            ((fx= npos 0) (cons (f64-vec-make nn 0.0) (f64-vec-scale asym -1.0)))
+                            ((fx= npos n) (cons asym (f64-vec-make nn 0.0)))
+                            ((fx<= (fx* npos 2) n)
+                             (let ((p0 (psd-qrows-build-mat d qrows (f64-vec-make nn 0.0) (f64-vec-make n 0.0) 0 n t)))
+                               (cons p0 (f64-vec-axpy -1.0 asym p0))))
+                            (t
+                             (let ((ng (psd-qrows-build-mat d qrows (f64-vec-make nn 0.0) (f64-vec-make n 0.0) 0 n nil)))
+                               (cons (f64-vec-add asym ng) ng)))))
+                        (pos (car pair-pn))
+                        (neg (cdr pair-pn)))
+                   (if (and (vec-all-finite? pos) (vec-all-finite? neg))
+                     (r/Ok (make-sdppsdproj pos neg d))
+                     (r/Err "sdp: overflow in PSD projection"))))))))))))
 
   ;; Exact PSD projection operating directly in isometric svec coordinates (fast path for ADMM).
   (def (sdp-project-psd-svec a) ((v f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
@@ -901,24 +1435,31 @@
            (cond
              ((or (fx< n 1) (fx> n (at caps 0)) (fx< nn 0)) (r/Err "sdp: PSD svec dimension exceeds limits"))
              ((not (fx= (f64-vec-len v) (fx/ (fx* n (fx+ n 1)) 2))) (r/Err "sdp: svec length mismatch"))
-             ((not (lc/f64-vec-all-finite-p v)) (r/Err "sdp: svec contains non-finite values"))
              (t
-              (let ((mat (smat-unpack-loop v (f64-vec-make nn 0.0) n 0 0 0)))
-                (match (sym-eig-qt-core mat n)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok pr)
-                   (let* ((d (car pr))
-                          (qt (cdr pr))
-                          (p (f64-vec-len v))
-                          (npos (count-pos-eigs d 0 n 0))
-                          (out (cond
-                                 ((fx= npos 0) (f64-vec-make p 0.0))
-                                 ((fx= npos n) (f64-vec-scale v 1.0))
-                                 ((fx<= (fx* npos 2) n) (psd-svec-loop d qt (f64-vec-make p 0.0) 0 n t))
-                                 (t (psd-svec-loop d qt (f64-vec-scale v 1.0) 0 n nil)))))
-                     (if (lc/f64-vec-all-finite-p out)
-                       (r/Ok out)
-                       (r/Err "sdp: overflow in PSD svec projection")))))))))))))
+              (let* ((s2 (f64-vec-dot v v))
+                     (amax (if (and (f64= (f64- s2 s2) 0.0) (not (f64< s2 1.0e-100)) (not (f64> s2 1.0e100)))
+                             1.0
+                             (vec-max-abs-fin-loop v 0 (f64-vec-len v) 0.0 0.0))))
+                (if (not (f64-finite? amax))
+                  (r/Err "sdp: svec contains non-finite values")
+                  (let (((mat !f64-vec) (smat-unpack-loop v (f64-vec-make nn 0.0) n 0 0)))
+                    (match (sym-eig-qrows-buf mat n amax t)
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok pr)
+                       (let* ((d (car pr))
+                              (qrows (cdr pr))
+                              (p (f64-vec-len v))
+                              (npos (count-pos-eigs d 0 n 0))
+                              (out (cond
+                                     ((fx= npos 0) (f64-vec-make p 0.0))
+                                     ((fx= npos n) (f64-vec-scale v 1.0))
+                                     ((fx<= (fx* npos 2) n)
+                                      (psd-qrows-build-svec d qrows (f64-vec-make p 0.0) (f64-vec-make n 0.0) 0 0 n t nil))
+                                     (t
+                                      (psd-qrows-build-svec d qrows (f64-vec-scale v 1.0) (f64-vec-make n 0.0) 0 0 n nil t)))))
+                         (if (vec-all-finite? out)
+                           (r/Ok out)
+                           (r/Err "sdp: overflow in PSD svec projection")))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Dense Cholesky Factorization, Triangular Solves, and Congruence L^{-1} M L^{-T}
@@ -934,15 +1475,15 @@
   ;; Computes lower-triangular entries L[i, 0..i-1] and diagonal L[i, i] for row i.
   (def- chol-row-loop ((a f64-vec) (l !f64-vec) (n i64) (i i64) (j i64)) -> (r/Result f64-vec str)
     (let ((ibase (fx* i n)))
-      (if (fx= j i)
+      (if (fx>= j i)
         (let ((diag (f64- (f64-vec-ref a (fx+ ibase i)) (chol-row-dot l ibase ibase 0 i 0.0))))
-          (if (or (not (lc/f64-finite-p diag)) (not (f64> diag 0.0)))
+          (if (or (not (f64-finite? diag)) (not (f64> diag 0.0)))
             (r/Err "sdp: matrix is not positive definite")
             (chol-outer a (f64-vec-set l (fx+ ibase i) (f64sqrt diag)) n (fx+ i 1))))
         (let* ((jbase (fx* j n))
                (s (f64- (f64-vec-ref a (fx+ ibase j)) (chol-row-dot l ibase jbase 0 j 0.0)))
                (lij (f64/ s (f64-vec-ref l (fx+ jbase j)))))
-          (if (not (lc/f64-finite-p lij))
+          (if (not (f64-finite? lij))
             (r/Err "sdp: numeric overflow in Cholesky")
             (chol-row-loop a (f64-vec-set l (fx+ ibase j) lij) n i (fx+ j 1)))))))
 
@@ -973,7 +1514,7 @@
     (if (fx>= i n)
       t
       (let ((d (f64-vec-ref l (fx+ (fx* i n) i))))
-        (if (and (lc/f64-finite-p d) (f64> d 0.0))
+        (if (and (f64-finite? d) (f64> d 0.0))
           (chol-diag-ok? l n (fx+ i 1))
           nil))))
 
@@ -985,7 +1526,7 @@
              (s (f64- (f64-vec-ref y i) (dot-offset-loop l ibase y 0 0 i 0.0))))
         (chol-fwd-loop l (f64-vec-set y i (f64/ s (f64-vec-ref l (fx+ ibase i)))) n (fx+ i 1)))))
 
-  ;; Dot product of a[aoff + 0..len-1] and b[boff + 0..len-1].
+  ;; Dot product of a[aoff + 0..end-1] and b[boff + 0..end-1].
   (def- dot-offset-loop ((a &f64-vec) (aoff i64) (b &f64-vec) (boff i64) (k i64) (end i64) (acc f64)) -> f64
     (if (fx>= k end)
       acc
@@ -1018,27 +1559,50 @@
              ((or (fx< n 1) (fx> n (max-dim caps)) (fx< nn 0)) (r/Err "sdp: solve dimension exceeds limits"))
              ((or (not (fx= (f64-vec-len l-mat) nn)) (not (fx= (f64-vec-len rhs) n)))
               (r/Err "sdp: Cholesky solve buffer length mismatch"))
-             ((not (and (lc/f64-vec-all-finite-p l-mat) (lc/f64-vec-all-finite-p rhs) (chol-diag-ok? l-mat n 0)))
+             ((not (and (vec-all-finite? l-mat) (vec-all-finite? rhs) (chol-diag-ok? l-mat n 0)))
               (r/Err "sdp: invalid Cholesky factor or RHS"))
              (t
               (let ((sol (chol-bwd-loop l-mat (chol-fwd-loop l-mat (f64-vec-scale rhs 1.0) n 0) n (fx- n 1))))
-                (if (lc/f64-vec-all-finite-p sol)
+                (if (vec-all-finite? sol)
                   (r/Ok sol)
                   (r/Err "sdp: numeric overflow in Cholesky solve"))))))))))
 
-  ;; Writes column col of (L * L^T)^{-1} into row-major inv by solving L * L^T * e_col.
-  (def- chol-inv-col-copy ((col f64-vec) (inv !f64-vec) (n i64) (j i64) (i i64)) -> !f64-vec
+  ;; Forward substitution L * y = e_j in place starting at i = j (entries [0..j-1] stay 0.0).
+  (def- chol-fwd-from ((l &f64-vec) (y !f64-vec) (n i64) (i i64) (j0 i64)) -> !f64-vec
+    (if (fx>= i n)
+      y
+      (let* ((ibase (fx* i n))
+             (s (f64- (f64-vec-ref y i) (dot-offset-loop l ibase y 0 j0 i 0.0))))
+        (chol-fwd-from l (f64-vec-set y i (f64/ s (f64-vec-ref l (fx+ ibase i)))) n (fx+ i 1) j0))))
+
+  ;; Backward substitution L^T * x = y in place keeping unique !f64-vec ownership for reuse.
+  (def- chol-bwd-mut ((l &f64-vec) (x !f64-vec) (n i64) (i i64)) -> !f64-vec
+    (if (fx< i 0)
+      x
+      (let ((s (f64- (f64-vec-ref x i) (chol-bwd-dot l x n i (fx+ i 1) 0.0))))
+        (chol-bwd-mut l (f64-vec-set x i (f64/ s (f64-vec-ref l (fx+ (fx* i n) i)))) n (fx- i 1)))))
+
+  ;; Writes column col of (L * L^T)^{-1} into row-major inv.
+  (def- chol-inv-col-copy ((col &f64-vec) (inv !f64-vec) (n i64) (j i64) (i i64)) -> !f64-vec
     (if (fx>= i n)
       inv
       (chol-inv-col-copy col (f64-vec-set inv (fx+ (fx* i n) j) (f64-vec-ref col i)) n j (fx+ i 1))))
 
-  ;; Builds explicit inverse (L * L^T)^{-1} column by column.
-  (def- chol-inv-loop ((l f64-vec) (inv !f64-vec) (n i64) (j i64)) -> f64-vec
+  ;; Resets scratch vector to e_j in place (0.0 everywhere, 1.0 at index j).
+  (def- set-unit-vec ((v !f64-vec) (j i64) (k i64) (n i64)) -> !f64-vec
+    (if (fx>= k n)
+      v
+      (set-unit-vec (f64-vec-set v k (if (fx= k j) 1.0 0.0)) j (fx+ k 1) n)))
+
+  ;; Builds explicit inverse (L * L^T)^{-1} column by column reusing a single !f64-vec scratch buffer.
+  (def- chol-inv-loop ((l &f64-vec) (inv !f64-vec) (buf !f64-vec) (n i64) (j i64)) -> f64-vec
     (if (fx>= j n)
       inv
-      (let* (((ej !f64-vec) (f64-vec-set (f64-vec-make n 0.0) j 1.0))
-             (col (chol-bwd-loop l (chol-fwd-loop l ej n 0) n (fx- n 1))))
-        (chol-inv-loop l (chol-inv-col-copy col inv n j 0) n (fx+ j 1)))))
+      (let* (((b0 !f64-vec) (set-unit-vec buf j 0 n))
+             ((b1 !f64-vec) (chol-fwd-from l b0 n j j))
+             ((b2 !f64-vec) (chol-bwd-mut l b1 n (fx- n 1)))
+             ((inv1 !f64-vec) (chol-inv-col-copy b2 inv n j 0)))
+        (chol-inv-loop l inv1 b2 n (fx+ j 1)))))
 
   ;; Computes explicit symmetric inverse (L * L^T)^{-1} from a validated Cholesky factor L.
   (def (sdp-chol-inv a) ((l-mat f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
@@ -1051,36 +1615,29 @@
            (cond
              ((or (fx< n 1) (fx> n (max-dim caps)) (fx< nn 0)) (r/Err "sdp: inverse dimension exceeds limits"))
              ((not (fx= (f64-vec-len l-mat) nn)) (r/Err "sdp: Cholesky factor length mismatch"))
-             ((not (and (lc/f64-vec-all-finite-p l-mat) (chol-diag-ok? l-mat n 0)))
+             ((not (and (vec-all-finite? l-mat) (chol-diag-ok? l-mat n 0)))
               (r/Err "sdp: invalid Cholesky factor"))
              (t
-              (let ((inv (chol-inv-loop l-mat (f64-vec-make nn 0.0) n 0)))
-                (if (lc/f64-vec-all-finite-p inv)
+              (let ((inv (chol-inv-loop l-mat (f64-vec-make nn 0.0) (f64-vec-make n 0.0) n 0)))
+                (if (vec-all-finite? inv)
                   (r/Ok inv)
                   (r/Err "sdp: numeric overflow in Cholesky inverse"))))))))))
 
-  ;; Solves L * Y = B for one column col of row-major B, writing column col of Y into out.
-  (def- solve-l-col ((l &f64-vec) (b &f64-vec) (out !f64-vec) (n i64) (col i64) (i i64)) -> !f64-vec
+  ;; Solves L * y_c = col c of B storing y_c contiguously into row c of Y^T (exact dot order, unit stride).
+  (def- solve-l-col-into-row ((l &f64-vec) (b &f64-vec) (yt !f64-vec) (n i64) (col i64) (cbase i64) (i i64)) -> !f64-vec
     (if (fx>= i n)
-      out
-      (let ((s (f64- (f64-vec-ref b (fx+ (fx* i n) col))
-                 (solve-l-col-dot l out (fx* i n) n col 0 i 0.0))))
-        (solve-l-col l b
-          (f64-vec-set out (fx+ (fx* i n) col) (f64/ s (f64-vec-ref l (fx+ (fx* i n) i))))
-          n col (fx+ i 1)))))
+      yt
+      (let* ((ibase (fx* i n))
+             (s (f64- (f64-vec-ref b (fx+ ibase col)) (dot-offset-loop l ibase yt cbase 0 i 0.0))))
+        (solve-l-col-into-row l b
+          (f64-vec-set yt (fx+ cbase i) (f64/ s (f64-vec-ref l (fx+ ibase i))))
+          n col cbase (fx+ i 1)))))
 
-  ;; Accumulates sum_{k=0..i-1} L[i, k] * out[k, col].
-  (def- solve-l-col-dot ((l &f64-vec) (out &f64-vec) (ibase i64) (n i64) (col i64) (k i64) (i i64) (acc f64)) -> f64
-    (if (fx>= k i)
-      acc
-      (solve-l-col-dot l out ibase n col (fx+ k 1) i
-        (f64+ acc (f64* (f64-vec-ref l (fx+ ibase k)) (f64-vec-ref out (fx+ (fx* k n) col)))))))
-
-  ;; Solves L * Y = B for all columns col = 0..n-1.
-  (def- solve-l-mat ((l &f64-vec) (b &f64-vec) (out !f64-vec) (n i64) (col i64)) -> f64-vec
+  ;; Computes Y^T = (L^{-1} * B)^T directly with unit-stride dot products and zero transpose.
+  (def- solve-l-trans ((l &f64-vec) (b &f64-vec) (yt !f64-vec) (n i64) (col i64)) -> f64-vec
     (if (fx>= col n)
-      out
-      (solve-l-mat l b (solve-l-col l b out n col 0) n (fx+ col 1))))
+      yt
+      (solve-l-trans l b (solve-l-col-into-row l b yt n col (fx* col n) 0) n (fx+ col 1))))
 
   ;; Computes exact symmetric congruence L^{-1} * M * L^{-T} (used for IPM step-to-boundary).
   (def (sdp-cong-inv a) ((l-mat f64-vec) (m-mat f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
@@ -1094,14 +1651,13 @@
              ((or (fx< n 1) (fx> n (at caps 0)) (fx< nn 0)) (r/Err "sdp: congruence dimension exceeds limits"))
              ((or (not (fx= (f64-vec-len l-mat) nn)) (not (fx= (f64-vec-len m-mat) nn)))
               (r/Err "sdp: congruence buffer length mismatch"))
-             ((not (and (lc/f64-vec-all-finite-p l-mat) (lc/f64-vec-all-finite-p m-mat) (chol-diag-ok? l-mat n 0)))
+             ((not (and (vec-all-finite? l-mat) (vec-all-finite? m-mat) (chol-diag-ok? l-mat n 0)))
               (r/Err "sdp: invalid factor or matrix in congruence"))
              (t
-              (let* ((y (solve-l-mat l-mat m-mat (f64-vec-make nn 0.0) n 0))
-                     (yt (transpose-square y (f64-vec-make nn 0.0) n 0 0))
-                     (g0 (solve-l-mat l-mat yt (f64-vec-make nn 0.0) n 0))
-                     (g (sym-copy-scaled g0 (f64-vec-make nn 0.0) n 0 0 1.0 1.0)))
-                (if (lc/f64-vec-all-finite-p g)
+              (let* ((yt (solve-l-trans l-mat m-mat (f64-vec-make nn 0.0) n 0))
+                     (g0t (solve-l-trans l-mat yt (f64-vec-make nn 0.0) n 0))
+                     (g (sym-copy-unit g0t (f64-vec-make nn 0.0) n 0)))
+                (if (vec-all-finite? g)
                   (r/Ok g)
                   (r/Err "sdp: numeric overflow in congruence"))))))))))
 
@@ -1113,10 +1669,11 @@
   (def- kkt-primal-loop ((amats (vec f64-vec)) (b f64-vec) (x f64-vec) (i i64) (m i64) (acc f64)) -> f64
     (if (fx>= i m)
       acc
-      (let ((ri (fabs (f64- (dot-loop (at amats i) x 0 (f64-vec-len x) 0.0) (f64-vec-ref b i)))))
+      (let* ((d (f64- (dot-loop (at amats i) x 0 (f64-vec-len x) 0.0) (f64-vec-ref b i)))
+             (ri (if (f64< d 0.0) (f64- 0.0 d) d)))
         (kkt-primal-loop amats b x (fx+ i 1) m (fmax acc ri)))))
 
-  ;; Accumulates out[k] += scale * src[k] in place for k in [0..len-1].
+  ;; Accumulates out[k] += scale * src[k] in place for k in [0..n-1].
   (def- axpy-inplace ((out !f64-vec) (src f64-vec) (scale f64) (k i64) (n i64)) -> !f64-vec
     (if (fx>= k n)
       out
@@ -1150,33 +1707,33 @@
          (cond
            ((not (and (fx= (f64-vec-len x) nn) (fx= (f64-vec-len s) nn) (fx= (f64-vec-len y) m)))
             (r/Err "sdp: KKT candidate dimensions do not match problem"))
-           ((not (lc/f64-vec-all-finite-p y)) (r/Err "sdp: dual vector y contains non-finite values"))
+           ((not (vec-all-finite? y)) (r/Err "sdp: dual vector y contains non-finite values"))
            (t
-            (match (sdp-check-symmetric x n lim)
+            (match (sdp-validate-limits lim)
               ((r/Err e) (r/Err e))
-              ((r/Ok _)
-               (match (sdp-check-symmetric s n lim)
+              ((r/Ok caps)
+               (match (check-sym-raw x n (at caps 0) (at caps 2))
                  ((r/Err e) (r/Err e))
-                 ((r/Ok _)
-                  (match (sym-eig-qt-core x n)
+                 ((r/Ok ax)
+                  (match (check-sym-raw s n (at caps 0) (at caps 2))
                     ((r/Err e) (r/Err e))
-                    ((r/Ok ex)
-                     (match (sym-eig-qt-core s n)
+                    ((r/Ok as)
+                     (match (sym-min-eig-core x n ax)
                        ((r/Err e) (r/Err e))
-                       ((r/Ok es)
-                        (let* ((pres (kkt-primal-loop amats bv x 0 m 0.0))
-                               ((rd0 !f64-vec) (vec-sub-loop s c (f64-vec-make nn 0.0) 0 nn))
-                               (rd (kkt-dual-loop amats y rd0 0 m nn))
-                               (dres (sdp-norm-fro rd))
-                               (pobj (dot-loop c x 0 nn 0.0))
-                               (dobj (dot-loop bv y 0 m 0.0))
-                               (gap (fabs (f64- pobj dobj)))
-                               (comp (fabs (dot-loop x s 0 nn 0.0)))
-                               (meig-x (f64-vec-ref (car ex) 0))
-                               (meig-s (f64-vec-ref (car es) 0)))
-                          (if (and (lc/f64-finite-p pres) (lc/f64-finite-p dres)
-                                   (lc/f64-finite-p pobj) (lc/f64-finite-p dobj)
-                                   (lc/f64-finite-p gap) (lc/f64-finite-p comp))
-                            (r/Ok (make-sdpkkt pres dres pobj dobj gap comp meig-x meig-s))
-                            (r/Err "sdp: numeric overflow in KKT residuals")))))))))))))))))
-)
+                       ((r/Ok meig-x)
+                        (match (sym-min-eig-core s n as)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok meig-s)
+                           (let* ((pres (kkt-primal-loop amats bv x 0 m 0.0))
+                                  ((rd0 !f64-vec) (vec-sub-loop s c (f64-vec-make nn 0.0) 0 nn))
+                                  (rd (kkt-dual-loop amats y rd0 0 m nn))
+                                  (dres (sdp-norm-fro rd))
+                                  (pobj (dot-loop c x 0 nn 0.0))
+                                  (dobj (dot-loop bv y 0 m 0.0))
+                                  (gap (fabs (f64- pobj dobj)))
+                                  (comp (fabs (dot-loop x s 0 nn 0.0))))
+                             (if (and (f64-finite? pres) (f64-finite? dres)
+                                      (f64-finite? pobj) (f64-finite? dobj)
+                                      (f64-finite? gap) (f64-finite? comp))
+                               (r/Ok (make-sdpkkt pres dres pobj dobj gap comp meig-x meig-s))
+                               (r/Err "sdp: numeric overflow in KKT residuals"))))))))))))))))))))
