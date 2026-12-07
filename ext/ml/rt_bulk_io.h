@@ -863,6 +863,15 @@ static CUresult rt_bulk_cuda_batch(RtState *st, const RtBulkBatch *b, uint8_t *b
     return synced == CUDA_SUCCESS ? r : synced;
 }
 
+/* A small upload returns with its copies still queued on the compute stream, and bulk validation
+ * looks targets up without stamping them. Stamp them now, so an UPLOAD_MULTI_INTO_ARENA_OVERLAP
+ * of the same slot fences on that stream instead of landing first and being overwritten later. */
+static void rt_bulk_note_queued(RtState *st, const RtBulkBatch *b) {
+    uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
+    for (size_t i = 0; i < b->count; ++i)
+        if (b->entries[i].bytes) b->entries[i].slot->last_use_epoch = ep;
+}
+
 /* Pageable HtoD can return after the driver stages the bytes, before device DMA finishes.
  * Join the legacy stream before handing tensors back to a different, non-blocking stream. */
 static bool rt_bulk_join_pageable_upload(RtState *st) {
@@ -887,10 +896,13 @@ static const char *rt_bulk_copy(RtState *st, RtBulkBatch *b, uint8_t *buf, bool 
     if (device_only && upload && b->size <= RT_BULK_INLINE && st->cu.stream && rt_bulk_ring_prepare(st)) {
         bool queued = false;
         CUresult r = rt_bulk_small_async(st, b, buf, &queued);
-        /* Once the client has created user streams, another stream may read the tensors next with no
-         * ordering against this one: keep the joined contract there (one sync, still no staging).
-         * Internal copy streams (h2d_stream/d2h_stream) do not force small uploads to sync. */
-        if (r == CUDA_SUCCESS && (!st->has_user_streams || !queued || rt_cuda_sync(st) == CUDA_SUCCESS)) return NULL;
+        /* Once any client-visible stream feature exists (user streams, events, comm collectives), another
+         * stream may read the tensors next with no ordering against this one: keep the joined contract there
+         * (one sync, still no staging). Internal copy streams (h2d_stream/d2h_stream) do not force a sync. */
+        if (r == CUDA_SUCCESS && (!st->has_user_streams || !queued || rt_cuda_sync(st) == CUDA_SUCCESS)) {
+            if (queued && !st->has_user_streams) rt_bulk_note_queued(st, b);
+            return NULL;
+        }
         if (r == CUDA_SUCCESS) return "ERR_SESSION_POISONED bulk small upload join failed";
         bool joined = !queued || rt_cuda_sync(st) == CUDA_SUCCESS;
         if (!joined || (into && queued) || !rt_bulk_cuda_rejected(r)) st->poisoned = true;
@@ -1409,6 +1421,12 @@ static void rt_bulk_upload(RtState *st, int fd, uint64_t id, char **toks, int nt
     if (!rt_bulk_upload_args(lane, toks, ntoks, &size, &ticket, &upto, &ulbuf_id, &text)) {
         rt_bulk_stage_abort(st);
         rt_bulk_error(fd, id, "ERR_PARSE invalid bulk upload size or ticket");
+        return;
+    }
+    /* The overlap lane has no staged parts: a frame declared written only up to <upto> must not publish. */
+    if (overlap && upto < size) {
+        rt_bulk_stage_abort(st);
+        rt_bulk_error(fd, id, "ERR_PARSE overlap bulk upload takes no staged part");
         return;
     }
     if (!overlap && ulbuf_id == 0 && lane == RT_BULK_SHARED &&
