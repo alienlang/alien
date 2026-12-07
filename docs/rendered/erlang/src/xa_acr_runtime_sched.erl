@@ -4592,7 +4592,7 @@ xa_acr_rt_sched_dimg_store() ->
                     [[q, i64, [call, "rt_acr_dimg_scan", slots, tc, srsp, used, bm, nbw, lim, otop, act, 1]]],
                     [
                         'if',
-                        ['!=', q, 0],
+                        ['and', ['!=', q, 0], ['==', [shr, [load, i64, ['i64->ptr', blk], 56], 40], 0]],
                         [
                             'call-void',
                             "rt_acr_dimg_learn",
