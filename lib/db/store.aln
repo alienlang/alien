@@ -741,21 +741,25 @@
   ;; 4. Snapshot-Keyed Immutable Columnar Segment Projection & SIMD Scans
   ;; ---------------------------------------------------------------------------
 
-  ;; Populate affine packed i64-vec arrays for one integer column in canonical PK order.
-  (def- fill-colseg-loop ((rows (map i64 dbt/DbRow)) (ks (list bt/OrdKey)) (col-idx i64) (i i64)
-                          (pks !i64-vec) (vals !i64-vec) (valid !i64-vec)) -> (tuple i64-vec i64-vec i64-vec)
-    (if (null ks)
-      (vec pks vals valid)
-      (let* ((pk (bt/ordkey-pk (car ks)))
-             (row (get rows pk))
-             (dv (at (dbt/dbrow-vals row) col-idx)))
+  ;; Write each PK at its in-order rank, avoiding a temporary list of ordered keys.
+  (def- fill-colseg-pks ((tree bt/OrdTree) (out !i64-vec) (start i64)) -> !i64-vec
+    (match tree
+      (bt/OrdEmpty out)
+      ((bt/OrdNode _ _ key left right)
+       (let* ((mid (fx+ start (bt/ord-size left)))
+              ((next !i64-vec) (fill-colseg-pks left (i64-vec-set out mid (bt/ordkey-pk key)) start)))
+         (fill-colseg-pks right next (fx+ mid 1))))))
+
+  ;; Project the sorted PKs into the value and validity lanes. Non-integers stay zero-filled.
+  (def- fill-colseg-loop ((rows (map i64 dbt/DbRow)) (pks i64-vec) (col-idx i64) (i i64)
+                          (vals !i64-vec) (valid !i64-vec)) -> (tuple i64-vec i64-vec)
+    (if (fx= i (len pks))
+      (vec vals valid)
+      (let* ((row (get rows (at pks i))) (dv (at (dbt/dbrow-vals row) col-idx)))
         (match dv
           ((dbt/DbInt n)
-           (fill-colseg-loop rows (cdr ks) col-idx (fx+ i 1)
-                             (i64-vec-set pks i pk) (i64-vec-set vals i n) (i64-vec-set valid i 1)))
-          (_
-           (fill-colseg-loop rows (cdr ks) col-idx (fx+ i 1)
-                             (i64-vec-set pks i pk) (i64-vec-set vals i 0) (i64-vec-set valid i 0)))))))
+           (fill-colseg-loop rows pks col-idx (fx+ i 1) (i64-vec-set vals i n) (i64-vec-set valid i 1)))
+          (_ (fill-colseg-loop rows pks col-idx (fx+ i 1) vals valid))))))
 
   ;; Materialize an immutable ColSegment keyed by (db_uuid, tid, snap_tx_id) with col-idx bounds check.
   (def db-build-col-segment ((snap DbSnap) (tid i64) (col-idx i64)) -> (res/Result ColSegment dbt/DbErr)
@@ -765,12 +769,12 @@
         (let ((ncols (len (dbt/tableschema-cols (tabledata-schema td)))))
           (if (or (fx< col-idx 0) (fx>= col-idx ncols))
             (res/Err (dbt/DbErrRange (cat "col-idx out of bounds: " (str col-idx))))
-            (let* ((ks (bt/ord-to-list (tabledata-pk-ord td)))
-                   (n (len ks))
-                   (tri (fill-colseg-loop (tabledata-rows td) ks col-idx 0
-                                          (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0))))
+            (let* ((tree (tabledata-pk-ord td))
+                   (n (bt/ord-size tree))
+                   (pks (fill-colseg-pks tree (i64-vec-make n 0) 0))
+                   (lanes (fill-colseg-loop (tabledata-rows td) pks col-idx 0 (i64-vec-make n 0) (i64-vec-make n 0))))
               (res/Ok (make-colsegment (dbsnap-db-uuid snap) tid (dbsnap-tx-id snap) col-idx
-                                       (vec-ref tri 0) (vec-ref tri 1) (vec-ref tri 2)))))))))
+                                       pks (at lanes 0) (at lanes 1)))))))))
 
   ;; Materialize and cache ColSegment inside snap for subsequent zero-build SIMD scans.
   (def db-ensure-col-segment ((snap DbSnap) (tid i64) (col-idx i64)) -> (res/Result DbSnap dbt/DbErr)

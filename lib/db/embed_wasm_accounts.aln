@@ -1,7 +1,7 @@
 ;;; Shared pure accounts schema and bulk-load path for the Wasm embeddings.
 
 (module db.embed_wasm_accounts
-  (export max-rows valid-rows-p accounts-schema account-row load-account-rows load-integer-rows load-packed-rows load-ordered-staged
+  (export max-rows valid-rows-p accounts-schema account-row load-account-rows load-integer-rows load-packed-rows load-ordered-staged load-ordered-lanes
     open-accounts empty-accounts-p insert-empty-integer-rows insert-integer-row update-balance-row
     try-insert-integer-row try-update-balance-row account-rows index-tree row-balance code-balance batch-result)
   (import result :as res)
@@ -31,6 +31,15 @@
   (def- integer-row ((id i64) (code i64) (balance i64) (tier i64)) -> dbt/DbRow
     (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbInt code) (dbt/DbInt balance) (dbt/DbInt tier))))
 
+  ;; Share the immutable low tiers throughout an ordered load instead of boxing each row's tier.
+  (def- low-tiers () -> (vec dbt/DbVal)
+    (vec (dbt/DbInt 0) (dbt/DbInt 1) (dbt/DbInt 2) (dbt/DbInt 3)))
+
+  ;; Materialize only the row and boxes kept in the snapshot; arbitrary packed tiers are preserved.
+  (def- pooled-row ((id i64) (code i64) (balance i64) (tier i64) (tiers (vec dbt/DbVal))) -> dbt/DbRow
+    (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbInt code) (dbt/DbInt balance)
+      (if (fx< tier 4) (at tiers tier) (dbt/DbInt tier)))))
+
   ;; Keep the caller's code and derive tier from the primary key for staged rows.
   (def account-row ((id i64) (bal i64) (code i64)) -> dbt/DbRow
     (integer-row id code bal (fxand id 3)))
@@ -58,22 +67,6 @@
     (if (fx= i n) perm
       (let* ((code (at codes i)) (off (at bins code)))
         (scatter codes (i64-vec-set bins code (fx+ off 1)) (i64-vec-set perm off i) (fx+ i 1) n))))
-
-  ;; Fast path for ascending unique keys and compact integer codes. The caller creates the
-  ;; four integer fields; an unsupported key order or domain falls back to a general integer sort.
-  (def- collect ((rows (vec dbt/DbRow)) (i i64) (n i64) (prev i64)
-                 (rmap (!map i64 dbt/DbRow)) (codes !i64-vec) (bins !i64-vec) (end i64))
-      -> (? (pair (map i64 dbt/DbRow) i64-vec))
-    (if (fx= i n)
-      (cons rmap (scatter codes (prefix bins 0 end 0) (i64-vec-make n 0) 0 n))
-      (let* ((row (at rows i)) (pk (dbt/dbrow-pk row)))
-        (if (and (fx> i 0) (fx<= pk prev)) nil
-          (match (at (dbt/dbrow-vals row) 1)
-            ((dbt/DbInt code)
-             (if (or (fx< code 0) (fx>= code (len bins))) nil
-               (collect rows (fx+ i 1) n pk (put rmap pk row) (i64-vec-set codes i code)
-                 (i64-vec-set bins code (fx+ 1 (at bins code))) (if (fx>= code end) (fx+ code 1) end))))
-            (_ nil))))))
 
   ;; Read the PK map of a snapshot constructed by this module.
   (def account-rows ((snap st/DbSnap)) -> (map i64 dbt/DbRow)
@@ -165,22 +158,29 @@
         (fxor (fxand (fxshr word 2) (fxshl 127 14)) (fxand (fxshr word 3) (fxshl 127 21))))))
 
   ;; Read one row from the packed ABI after its caller has checked the entire span.
-  (def- decode-row ((buf str) (i i64)) -> dbt/DbRow
+  (def- decode-row ((buf str) (i i64) (tiers (vec dbt/DbVal))) -> dbt/DbRow
     (let ((off (fxshl i 4)))
-      (integer-row (packed-u28 buf off) (packed-u28 buf (fx+ off 4))
-        (packed-u28 buf (fx+ off 8)) (packed-u28 buf (fx+ off 12)))))
+      (pooled-row (packed-u28 buf off) (packed-u28 buf (fx+ off 4))
+        (packed-u28 buf (fx+ off 8)) (packed-u28 buf (fx+ off 12)) tiers)))
+
+  ;; Leave wide staged values to the caller's original validation path.
+  (def- decode-staged ((lanes i64-vec) (off i64) (tiers (vec dbt/DbVal))) -> (? dbt/DbRow)
+    (let* ((pk (at lanes off)) (bal (at lanes (fx+ off 1))) (code (at lanes (fx+ off 2))))
+      (if (and (fixnump pk) (fixnump bal) (fixnump code))
+        (pooled-row pk code bal (fxand pk 3) tiers)
+        nil)))
 
   ;; Sort scratch lanes without allocating a persistent tree version per row.
   ;; Either input encoding can take the fallback, including wide codes and arbitrary PK order.
   (def- load-unsorted ((snap st/DbSnap) (rows (vec dbt/DbRow)) (buf (? str)) (i i64) (n i64)
-                       (rmap (!map i64 dbt/DbRow)) (pks !i64-vec) (codes !i64-vec)) -> (? st/DbSnap)
+                       (rmap (!map i64 dbt/DbRow)) (pks !i64-vec) (codes !i64-vec) (tiers (vec dbt/DbVal))) -> (? st/DbSnap)
     (if (fx= i n)
       (install-unsorted snap rmap pks codes)
-      (let* ((row (if buf (decode-row buf i) (at rows i))) (pk (dbt/dbrow-pk row)))
+      (let* ((row (if buf (decode-row buf i tiers) (at rows i))) (pk (dbt/dbrow-pk row)))
         (if (has rmap pk) nil
           (match (at (dbt/dbrow-vals row) 1)
             ((dbt/DbInt code)
-             (load-unsorted snap rows buf (fx+ i 1) n (put rmap pk row) (i64-vec-set pks i pk) (i64-vec-set codes i code)))
+             (load-unsorted snap rows buf (fx+ i 1) n (put rmap pk row) (i64-vec-set pks i pk) (i64-vec-set codes i code) tiers))
             (_ nil))))))
 
   ;; Construct a fresh accounts snapshot; the index and column positions are fixed by the schema.
@@ -194,45 +194,48 @@
   (def- finish-ordered ((snap st/DbSnap) (rows (vec dbt/DbRow)) (rmap (map i64 dbt/DbRow)) (perm i64-vec) (n i64)) -> st/DbSnap
     (install snap rmap (build-tree rows nil 0 0 n) (build-tree rows perm 1 0 n)))
 
-  ;; Fuse decoding, PK insertion, and the secondary histogram on the ordered packed path.
-  ;; The fallback restarts from the immutable input if an unsupported row is encountered.
-  (def- collect-packed ((snap st/DbSnap) (buf str) (i i64) (n i64) (prev i64)
-                        (rows (!vec dbt/DbRow)) (rmap (!map i64 dbt/DbRow)) (codes !i64-vec) (bins !i64-vec) (end i64))
-      -> (? st/DbSnap)
+  ;; Fuse row decode, PK insertion, and histogram building for all ordered inputs.
+  ;; Only caller-supplied rows have a preexisting vector to reuse.
+  (def- collect ((snap st/DbSnap) (buf (? str)) (lanes (? i64-vec)) (start i64) (input (vec dbt/DbRow))
+                 (i i64) (n i64) (prev i64) (rows (!vec dbt/DbRow)) (rmap (!map i64 dbt/DbRow))
+                 (codes !i64-vec) (bins !i64-vec) (end i64) (tiers (vec dbt/DbVal))) -> (? st/DbSnap)
     (if (fx= i n)
-      (finish-ordered snap rows rmap (scatter codes (prefix bins 0 end 0) (i64-vec-make n 0) 0 n) n)
-      (let* ((off (fxshl i 4)) (id (packed-u28 buf off)) (code (packed-u28 buf (fx+ off 4))))
-        (if (or (and (fx> i 0) (fx<= id prev)) (fx>= code 8192)) nil
-          (let ((row (integer-row id code (packed-u28 buf (fx+ off 8)) (packed-u28 buf (fx+ off 12)))))
-            (collect-packed snap buf (fx+ i 1) n id (put rows i row) (put rmap id row) (i64-vec-set codes i code)
-              (i64-vec-set bins code (fx+ 1 (at bins code))) (if (fx>= code end) (fx+ code 1) end)))))))
+      (finish-ordered snap (if (or buf lanes) rows input) rmap
+        (scatter codes (prefix bins 0 end 0) (i64-vec-make n 0) 0 n) n)
+      (let* ((row (cond (buf (decode-row buf i tiers)) (lanes (decode-staged lanes (fx+ start (fx* i 3)) tiers))
+                    (t (at input i)))))
+        (if (null row) nil
+          (let ((pk (dbt/dbrow-pk row)))
+            (if (or (not (fixnump pk)) (and (fx> i 0) (fx<= pk prev))) nil
+              (match (at (dbt/dbrow-vals row) 1)
+                ((dbt/DbInt code)
+                 (if (or (not (fixnump code)) (fx< code 0) (fx>= code 8192)) nil
+                   (collect snap buf lanes start input (fx+ i 1) n pk (if (or buf lanes) (put rows i row) rows)
+                     (put rmap pk row) (i64-vec-set codes i code) (i64-vec-set bins code (fx+ 1 (at bins code)))
+                     (if (fx>= code end) (fx+ code 1) end) tiers)))
+                (_ nil))))))))
 
   ;; Decode the packed ABI into a real indexed snapshot; invalid counts and duplicate keys fail closed.
   (def load-packed-rows ((buf str) (n i64)) -> (? st/DbSnap)
     (if (or (not (valid-rows-p n)) (fx< (len buf) (fxshl n 4))) nil
-      (let* ((snap (open-accounts))
-             (fast (collect-packed snap buf 0 n 0 (vec-make n (account-row 0 0 0))
-                     (map) (i64-vec-make n 0) (i64-vec-make 8192 0) 0)))
-        (if fast fast (load-unsorted snap (vec) buf 0 n (map) (i64-vec-make n 0) (i64-vec-make n 0))))))
+      (let* ((snap (open-accounts)) (tiers (low-tiers)) (input (vec))
+             (fast (collect snap buf nil 0 input 0 n 0 (vec-make n (account-row 0 0 0))
+                     (map) (i64-vec-make n 0) (i64-vec-make 8192 0) 0 tiers)))
+        (if fast fast (load-unsorted snap input buf 0 n (map) (i64-vec-make n 0) (i64-vec-make n 0) tiers)))))
 
-  ;; Process the host's sorted three-lane records without a separate decode pass.
-  (def- collect-staged ((snap st/DbSnap) (lanes i64-vec) (i i64) (n i64) (prev i64)
-                        (rows (!vec dbt/DbRow)) (rmap (!map i64 dbt/DbRow)) (codes !i64-vec) (bins !i64-vec) (end i64))
-      -> (? st/DbSnap)
-    (if (fx= i n)
-      (finish-ordered snap rows rmap (scatter codes (prefix bins 0 end 0) (i64-vec-make n 0) 0 n) n)
-      (let* ((off (fx* i 3)) (id (at lanes off)) (balance (at lanes (fx+ off 1))) (code (at lanes (fx+ off 2))))
-        (if (or (not (and (fixnump id) (fixnump balance) (fixnump code)))
-                (and (fx> i 0) (fx<= id prev)) (fx< code 0) (fx>= code 8192)) nil
-          (let ((row (account-row id balance code)))
-            (collect-staged snap lanes (fx+ i 1) n id (put rows i row) (put rmap id row) (i64-vec-set codes i code)
-              (i64-vec-set bins code (fx+ 1 (at bins code))) (if (fx>= code end) (fx+ code 1) end)))))))
+  ;; Try the compact ordered path over a validated span of three-lane records.
+  (def- load-ordered-lanes-inner ((snap st/DbSnap) (lanes i64-vec) (start i64) (n i64)) -> (? st/DbSnap)
+    (if (or (not (valid-rows-p n)) (fx< start 0) (fx> start (fx- (len lanes) (fx* n 3)))) nil
+      (collect snap nil lanes start (vec) 0 n 0 (vec-make n (account-row 0 0 0)) (map)
+        (i64-vec-make n 0) (i64-vec-make 8192 0) 0 (low-tiers))))
 
-  ;; Try the compact ordered path; nil asks the host adapter to use its full-range decoder.
+  ;; Host-staged rows have no prefix, unlike the native transaction staging vector.
   (def load-ordered-staged ((lanes i64-vec) (n i64)) -> (? st/DbSnap)
-    (if (or (not (valid-rows-p n)) (fx< (len lanes) (fx* n 3))) nil
-      (collect-staged (open-accounts) lanes 0 n 0 (vec-make n (account-row 0 0 0)) (map)
-        (i64-vec-make n 0) (i64-vec-make 8192 0) 0)))
+    (load-ordered-lanes-inner (open-accounts) lanes 0 n))
+
+  ;; Preserve existing tables and reject snapshots whose accounts table cannot be replaced.
+  (def load-ordered-lanes ((snap st/DbSnap) (lanes i64-vec) (start i64) (n i64)) -> (? st/DbSnap)
+    (if (empty-accounts-p snap) (load-ordered-lanes-inner snap lanes start n) nil))
 
   ;; Only empty tables with the exact accounts layout may use the specialized transaction path.
   (def empty-accounts-p ((snap st/DbSnap)) -> bool
@@ -242,10 +245,9 @@
   ;; Load rows from the integer decoders, preserving other tables and rejecting duplicate keys.
   ;; Requires the empty accounts layout and four integer fields with id equal to PK.
   (def insert-empty-integer-rows ((snap st/DbSnap) (rows (vec dbt/DbRow))) -> (? st/DbSnap)
-    (let* ((n (len rows))
-           (fast (collect rows 0 n 0 (map) (i64-vec-make n 0) (i64-vec-make 8192 0) 0)))
-      (if fast (finish-ordered snap rows (car fast) (cdr fast) n)
-        (load-unsorted snap rows nil 0 n (map) (i64-vec-make n 0) (i64-vec-make n 0)))))
+    (let* ((n (len rows)) (tiers (low-tiers))
+           (fast (collect snap nil nil 0 rows 0 n 0 (vec) (map) (i64-vec-make n 0) (i64-vec-make 8192 0) 0 tiers)))
+      (if fast fast (load-unsorted snap rows nil 0 n (map) (i64-vec-make n 0) (i64-vec-make n 0) tiers))))
 
   ;; Open an accounts table for packed and host-row ingestion.
   (def load-integer-rows ((rows (vec dbt/DbRow))) -> (? st/DbSnap)
