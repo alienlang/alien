@@ -959,8 +959,13 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
     } else if (kind == "sbnew") {
         (xct_rg_put(xct_need_pub(c, a0, concat("capacity passed to ", name), where_), site, None, None, None, "sbuf"), xct_ptr_av(site, "sbuf"))
     } else if (kind == "vlist") {
-        let c1 = xct_need_pub(c, a0, concat("list pointer passed to ", name), where_);
-        (xct_rg_put(c1, site, None, xct_reach_secret_p(c1, a0), None, "i64vec"), xct_ptr_av(site, "i64vec"))
+        let c0 = xct_need_pub(c, a0, concat("list pointer passed to ", name), where_);
+        let c1 = if al_truthy(&(xct_reach_secret_p(c0, a0))) {
+            xct_viol(c0, concat(where_, ": secret list content passed to ", name, " (secret-dependent spine walk, allocation length and element tag dispatch)"))
+        } else {
+            c0
+        };
+        (xct_rg_put(c1, site, None, None, None, "i64vec"), xct_ptr_av(site, "i64vec"))
     } else if (kind == "alloc") {
         (xct_rg_put(xct_need_pub(c, a0, concat("allocation length passed to ", name), where_), site, None, None, None, "obj"), xct_ptr_av(site, "obj"))
     } else if (kind == "sbpush") {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 121 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1003,14 +1003,43 @@ pub fn xcb_tc_path_store(st: Val, off: i64, v: Val) -> Val {
 }
 
 /// Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
-/// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere.
+/// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+/// (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+/// read from it is widened to carry no known constant bits that could prune a reachable branch.
 pub fn xcb_tc_path_load(c: XaiCfgMap, st: Val, off: i64, where_: String) -> Val {
     let k = xcb_tc_key(off);
     let v = (if k.is_none() { None } else { (al_at(st, 0)).get(k) });
-    if (v.is_none() || al_truthy(&(xct_top_like_p(v)))) {
+    if ((!v.is_none()) && (!al_truthy(&(xct_top_like_p(v))))) {
+        (c, v)
+    } else if k.is_none() {
         xct_tc_load(c, off, where_)
     } else {
-        (c, v)
+        let (c1, gv) = xct_tc_load(c, off, where_);
+        (c1, xct_tc_widen(gv, xct_tc_val_slot_p(off)))
+    }
+}
+
+/// Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+/// value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+/// Every other known bit, non-negativity and object position is dropped.
+pub fn xct_tc_widen(v: Val, slot_p: bool) -> Val {
+    let rs = (if (!xct_so(v).is_none()) { xct_unk_rs() } else { (if al_truthy(&(slot_p)) { xct_rs(v) } else { None }) });
+    if (al_truthy(&(slot_p)) && al_truthy(&(xct_fixnum_p(v)))) {
+        xct_mk(xct_s(v), 7, 0, None, xct_fx(v), rs, None)
+    } else {
+        xct_mk(xct_s(v), 0, 0, None, (if al_truthy(&(slot_p)) { xct_fx(v) } else { None }), rs, None)
+    }
+}
+
+/// Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+/// its prologue reloads them exactly (the "gs" fallback is widened).
+pub fn xcb_seed_tc_args(st: Val, avs: Vec<Val>, i: i64, nreg: i64) -> Val {
+    if avs.is_none() {
+        st
+    } else if (i < nreg) {
+        xcb_seed_tc_args(st, tail(avs), al_wrap((i + 1)), nreg)
+    } else {
+        xcb_seed_tc_args(xcb_tc_path_store(st, al_wrap((512 + al_wrap((8 * al_wrap((i - nreg)))))), head(avs)), tail(avs), al_wrap((i + 1)), nreg)
     }
 }
 
@@ -1990,7 +2019,7 @@ pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr
         let c0 = xct_hp_init(xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", HashMap::new()), arch));
         let (c1a, avs) = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None);
         let c1 = xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch));
-        let viols = reverse((xcb_rounds(c1, lbl, (if (arch == "a64") { xca_entry_state(avs) } else { xcb_entry_state(avs) }), 0)).get("viol"));
+        let viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args((if (arch == "a64") { xca_entry_state(avs) } else { xcb_entry_state(avs) }), avs, 0, xcb_nreg(arch)), 0)).get("viol"));
         (viols.is_none(), (if viols.is_none() { "OK" } else { head(viols) }), viols)
     }
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 121 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 123 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1109,16 +1109,51 @@ function xcbTcPathStore(st, off, v) {
 
 /**
  * Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
- * the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere.
+ * the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+ * (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+ * read from it is widened to carry no known constant bits that could prune a reachable branch.
  */
 /** @param {XaiCfgMap} c @param {bigint} off @param {string} where */
 function xcbTcPathLoad(c, st, off, where) {
   const k = xcbTcKey(off);
   const v = ((k === null) ? null : ((al_at(st, 0n)).get(k) ?? null));
-  if (((v === null) || al_truthy(xctTopLikeP(v)))) {
+  if (((!(v === null)) && (!al_truthy(xctTopLikeP(v))))) {
+    return [c, v];
+  } else if ((k === null)) {
     return xctTcLoad(c, off, where);
   } else {
-    return [c, v];
+    const [c1, gv] = xctTcLoad(c, off, where);
+    return [c1, xctTcWiden(gv, xctTcValSlotP(off))];
+  }
+}
+
+/**
+ * Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+ * value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+ * Every other known bit, non-negativity and object position is dropped.
+ */
+/** @param {boolean} slotP */
+function xctTcWiden(v, slotP) {
+  const rs = ((!(xctSo(v) === null)) ? xctUnkRs() : (al_truthy(slotP) ? xctRs(v) : null));
+  if ((al_truthy(slotP) && al_truthy(xctFixnumP(v)))) {
+    return xctMk(xctS(v), 7n, 0n, null, xctFx(v), rs, null);
+  } else {
+    return xctMk(xctS(v), 0n, 0n, null, (al_truthy(slotP) ? xctFx(v) : null), rs, null);
+  }
+}
+
+/**
+ * Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+ * its prologue reloads them exactly (the "gs" fallback is widened).
+ */
+/** @param {readonly unknown[]} avs @param {bigint} i @param {bigint} nreg */
+function xcbSeedTcArgs(st, avs, i, nreg) {
+  if ((avs === null)) {
+    return st;
+  } else if ((i < nreg)) {
+    return xcbSeedTcArgs(st, tail(avs), al_wrap((i + 1n)), nreg);
+  } else {
+    return xcbSeedTcArgs(xcbTcPathStore(st, al_wrap((512n + al_wrap((8n * al_wrap((i - nreg)))))), head(avs)), tail(avs), al_wrap((i + 1n)), nreg);
   }
 }
 
@@ -2155,7 +2190,7 @@ function xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch) {
     const c0 = xctHpInit(xcbArchCtx(mapPut(mapPut(mapPut(mapPut(xctNewCtx(declass), "mfns", mfns), "mnames", mnames), "rt", rtTbls), "gs", new Map()), arch));
     const [c1a, avs] = xctEntryArgsLoop(c0, kinds, 0n, idxs, ovr, null);
     const c1 = xcbSeedExtraArgs(c1a, avs, 0n, xcbNreg(arch));
-    const viols = reverse(((xcbRounds(c1, lbl, (al_equal(arch, "a64") ? xcaEntryState(avs) : xcbEntryState(avs)), 0n)).get("viol") ?? null));
+    const viols = reverse(((xcbRounds(c1, lbl, xcbSeedTcArgs((al_equal(arch, "a64") ? xcaEntryState(avs) : xcbEntryState(avs)), avs, 0n, xcbNreg(arch)), 0n)).get("viol") ?? null));
     return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols];
   }
 }

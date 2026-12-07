@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 121 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 123 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_level_missing/3, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_tc_widen/2, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_level_missing/3, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -1286,7 +1286,9 @@ xcb_tc_path_store(St, Off, V) ->
     end.
 
 %% Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
-%% the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere.
+%% the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+%% (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+%% read from it is widened to carry no known constant bits that could prune a reachable branch.
 % -spec xcb_tc_path_load(xai_cfg_map(), any(), integer(), string()) -> any().
 xcb_tc_path_load(C, St, Off, Where) ->
     K = xcb_tc_key(Off),
@@ -1294,9 +1296,59 @@ xcb_tc_path_load(C, St, Off, Where) ->
         true -> nil;
         false -> maps:get(K, al_at(St, 0), nil)
     end,
-    case ((V =:= nil orelse V =:= []) orelse al_truthy(xct_top_like_p(V))) of
-        true -> xct_tc_load(C, Off, Where);
-        false -> {values, C, V}
+    case ((not (V =:= nil orelse V =:= [])) andalso (not al_truthy(xct_top_like_p(V)))) of
+        true -> {values, C, V};
+        false -> case (K =:= nil orelse K =:= []) of
+            true -> xct_tc_load(C, Off, Where);
+            false -> {values, C1, Gv} = xct_tc_load(C, Off, Where),
+            {values, C1, xct_tc_widen(Gv, xct_tc_val_slot_p(Off))}
+        end
+    end.
+
+%% Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+%% value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+%% Every other known bit, non-negativity and object position is dropped.
+% -spec xct_tc_widen(any(), boolean()) -> any().
+xct_tc_widen(V, SlotP) ->
+    Rs = case (not al_null(xct_so(V))) of
+        true -> xct_unk_rs();
+        false -> case al_truthy(SlotP) of
+            true -> xct_rs(V);
+            false -> nil
+        end
+    end,
+    case (al_truthy(SlotP) andalso al_truthy(xct_fixnum_p(V))) of
+        true -> xct_mk(xct_s(V), 7, 0, nil, xct_fx(V), Rs, nil);
+        false ->
+            xct_mk(
+                xct_s(V),
+                0,
+                0,
+                nil,
+                case al_truthy(SlotP) of
+                    true -> xct_fx(V);
+                    false -> nil
+                end,
+                Rs,
+                nil
+            )
+    end.
+
+%% Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+%% its prologue reloads them exactly (the "gs" fallback is widened).
+% -spec xcb_seed_tc_args(any(), list(), integer(), integer()) -> any().
+xcb_seed_tc_args(St, Avs, I, Nreg) ->
+    case (Avs =:= nil orelse Avs =:= []) of
+        true -> St;
+        false -> case (I < Nreg) of
+            true -> xcb_seed_tc_args(St, al_cdr(Avs), al_wrap((I + 1)), Nreg);
+            false -> xcb_seed_tc_args(
+                xcb_tc_path_store(St, al_wrap((512 + al_wrap((8 * al_wrap((I - Nreg)))))), al_car(Avs)),
+                al_cdr(Avs),
+                al_wrap((I + 1)),
+                Nreg
+            )
+        end
     end.
 
 %% True when v carries no more information than fail-closed top (what a join with a path lacking the key yields).
@@ -2363,10 +2415,15 @@ end, nil};
                     Viols = lists:reverse(maps:get("viol", xcb_rounds(
     C1,
     Lbl,
-    case (Arch =:= "a64") of
-        true -> xca_entry_state(Avs);
-        false -> xcb_entry_state(Avs)
-    end,
+    xcb_seed_tc_args(
+        case (Arch =:= "a64") of
+            true -> xca_entry_state(Avs);
+            false -> xcb_entry_state(Avs)
+        end,
+        Avs,
+        0,
+        xcb_nreg(Arch)
+    ),
     0
 ), nil)),
                     {values, (Viols =:= nil orelse Viols =:= []), case (Viols =:= nil orelse Viols =:= []) of
