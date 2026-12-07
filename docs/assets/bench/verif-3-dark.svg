@@ -2,7 +2,7 @@
   <title>Static Verification Hazards</title>
   <desc>7-language static verification hazard audit (mut, ptr, alloc, unsafe, FFI, UB).</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
-  <rect x="2.0" y="2.0" width="382.0" height="411.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="2.0" y="2.0" width="382.0" height="412.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">Static Verification Hazards</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Linear · Erlang as text (too small)</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien</text>

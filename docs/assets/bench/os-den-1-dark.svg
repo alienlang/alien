@@ -2,7 +2,7 @@
   <title>1,000 Domains: Launch Time (ms)</title>
   <desc>Time to launch 1,000 endpoints across AlienOS L2/L1, Go, C, and Linux.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
-  <rect x="2.0" y="2.0" width="382.0" height="371.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="2.0" y="2.0" width="382.0" height="372.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">1,000 Domains: Launch Time (ms)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Linear</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Linux processes as text (gap too large)</text>
