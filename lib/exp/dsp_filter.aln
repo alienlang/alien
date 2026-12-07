@@ -581,17 +581,23 @@
              (w (f64+ (f64+ (f64+ 0.0 a0) (f64* a1 (mp/cos f))) (if (f64= a2 0.0) 0.0 (f64* a2 (mp/cos (f64* 2.0 f)))))))
         (cos-window (f64-vec-set dst i w) (fx+ i 1) n step a0 a1 a2))))
 
-  ;; Symmetric Kaiser window lanes I0(beta sqrt(1 - ((i - alpha)/alpha)^2)) / I0(beta) (scaled beyond beta 700).
-  (def- kaiser-window ((dst !f64-vec) (i i64) (n i64) (alpha f64) (beta f64)) -> !f64-vec
+  ;; Symmetric Kaiser window lanes I0(beta sqrt(1 - ((i - alpha)/alpha)^2)) / I0(beta) (scaled beyond beta 700);
+  ;; den is the loop-invariant denominator, I0(beta) (i0e(beta) beyond 700), evaluated once by the caller.
+  (def- kaiser-window ((dst !f64-vec) (i i64) (n i64) (alpha f64) (beta f64) (den f64)) -> !f64-vec
     (if (fx>= i n)
       dst
       (let* ((r (f64/ (f64- (f64 i) alpha) alpha))
              (sq (f64- 1.0 (f64* r r)))
              (arg (f64* beta (f64sqrt (if (f64> sq 0.0) sq 0.0))))
              (w (if (f64> beta 700.0)
-                  (f64* (mp/exp (f64- arg beta)) (f64/ (dc/dsp-bessel-i0e arg) (dc/dsp-bessel-i0e beta)))
-                  (f64/ (dc/dsp-bessel-i0 arg) (dc/dsp-bessel-i0 beta)))))
-        (kaiser-window (f64-vec-set dst i w) (fx+ i 1) n alpha beta))))
+                  (f64* (mp/exp (f64- arg beta)) (f64/ (dc/dsp-bessel-i0e arg) den))
+                  (f64/ (dc/dsp-bessel-i0 arg) den))))
+        (kaiser-window (f64-vec-set dst i w) (fx+ i 1) n alpha beta den))))
+
+  ;; Kaiser window of n lanes for shape |beta| <= 1e4 (the I0 denominator evaluated once).
+  (def- kaiser-window-n ((n i64) (beta f64)) -> f64-vec
+    (kaiser-window (f64-vec-make n 0.0) 0 n (f64* 0.5 (f64 (fx- n 1))) beta
+                   (if (f64> beta 700.0) (dc/dsp-bessel-i0e beta) (dc/dsp-bessel-i0 beta))))
 
   ;; Symmetric window of n lanes: 'hann, 'hamming, 'blackman, 'boxcar or 'kaiser (shape beta, |beta| <= 1e4),
   ;; matching scipy.signal.get_window(..., fftbins=False).
@@ -604,7 +610,7 @@
        (err-v "dsp: kaiser beta must be finite and at most 1e4"))
       ((fx= n 1) (res/Ok (f64-vec-make 1 1.0)))
       ((eq kind 'boxcar) (res/Ok (f64-vec-make n 1.0)))
-      ((eq kind 'kaiser) (res/Ok (kaiser-window (f64-vec-make n 0.0) 0 n (f64* 0.5 (f64 (fx- n 1))) (dc/dsp-fabs beta))))
+      ((eq kind 'kaiser) (res/Ok (kaiser-window-n n (dc/dsp-fabs beta))))
       (t (let ((step (f64/ (f64* 2.0 (dc/dsp-pi)) (f64 (fx- n 1)))))
            (cond
              ((eq kind 'hann) (res/Ok (cos-window (f64-vec-make n 0.0) 0 n step 0.5 0.5 0.0)))
@@ -726,12 +732,51 @@
       ((fx< k nt) (fir-dot4 x h j (fx+ k 1) nt4 nt (f64+ s0 (f64* (f64-vec-ref h k) (f64-vec-ref x (fx- j k)))) s1 s2 s3))
       (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
 
-  ;; y[j] = sum over valid taps of h[k] x[j - k] for j in [j0, n).
+  ;; y[j] = sum over valid taps of h[k] x[j - k] for j in [j0, n): the edge outputs (j < nt - 1) and a lone last
+  ;; output take fir-dot4, every other pair of interior outputs one fir-dot4x2 pass (bit-identical to fir-dot4).
   (def- fir-loop ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (n i64) (nt i64)) -> !f64-vec
-    (if (fx>= j n)
-      y
-      (let* ((kk (if (fx< j (fx- nt 1)) (fx+ j 1) nt)))
-        (fir-loop x h (f64-vec-set y j (fir-dot4 x h j 0 (fx- kk (fxand kk 3)) kk 0.0 0.0 0.0 0.0)) (fx+ j 1) n nt))))
+    (cond
+      ((fx>= j n) y)
+      ((or (fx< j (fx- nt 1)) (fx>= (fx+ j 1) n))
+       (let* ((kk (if (fx< j (fx- nt 1)) (fx+ j 1) nt)))
+         (fir-loop x h (f64-vec-set y j (fir-dot4 x h j 0 (fx- kk (fxand kk 3)) kk 0.0 0.0 0.0 0.0)) (fx+ j 1) n nt)))
+      (t (fir-loop x h (fir-dot4x2 x h y j 0 (fx- (fx- nt (fxand nt 3)) 3) nt 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                   (fx+ j 2) n nt))))
+
+  ;; Interior outputs j and j + 1 (all nt taps valid) in one pass over taps [k, nt4 + 3) in steps of four: s0..s3
+  ;; and t0..t3 receive exactly the products of fir-dot4 for j and j + 1 in the same order, each tap and sample load
+  ;; feeds both outputs, and every product's first operand is on its last use (no register copies). The bound nt4m3
+  ;; (nt4 - 3) lets the loop optimizer prove k + 3 < len h; fir-rem2 adds the remaining taps and stores both outputs.
+  (def- fir-dot4x2 ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (k i64) (nt4m3 i64) (nt i64)
+                    (s0 f64) (s1 f64) (s2 f64) (s3 f64) (t0 f64) (t1 f64) (t2 f64) (t3 f64)) -> !f64-vec
+    (if (fx< k nt4m3)
+      (let* ((jk (fx- j k))
+             (h0 (f64-vec-ref h k))
+             (u0 (f64+ t0 (f64* (f64-vec-ref x (fx+ jk 1)) h0)))
+             (x0 (f64-vec-ref x jk))
+             (r0 (f64+ s0 (f64* h0 x0)))
+             (h1 (f64-vec-ref h (fx+ k 1)))
+             (u1 (f64+ t1 (f64* x0 h1)))
+             (x1 (f64-vec-ref x (fx- jk 1)))
+             (r1 (f64+ s1 (f64* h1 x1)))
+             (h2 (f64-vec-ref h (fx+ k 2)))
+             (u2 (f64+ t2 (f64* x1 h2)))
+             (x2 (f64-vec-ref x (fx- jk 2)))
+             (r2 (f64+ s2 (f64* h2 x2)))
+             (h3 (f64-vec-ref h (fx+ k 3)))
+             (u3 (f64+ t3 (f64* x2 h3)))
+             (r3 (f64+ s3 (f64* h3 (f64-vec-ref x (fx- jk 3))))))
+        (fir-dot4x2 x h y j (fx+ k 4) nt4m3 nt r0 r1 r2 r3 u0 u1 u2 u3))
+      (fir-rem2 x h y j k nt s0 s1 (f64+ s2 s3) t0 t1 (f64+ t2 t3))))
+
+  ;; Remainder taps [k, nt) of fir-dot4x2 into s0 and t0, then y[j] = (s0 + s1) + s23 and y[j + 1] = (t0 + t1) + t23.
+  (def- fir-rem2 ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (k i64) (nt i64) (s0 f64) (s1 f64) (s23 f64)
+                  (t0 f64) (t1 f64) (t23 f64)) -> !f64-vec
+    (if (fx< k nt)
+      (let ((hk (f64-vec-ref h k)) (jk (fx- j k)))
+        (fir-rem2 x h y j (fx+ k 1) nt (f64+ s0 (f64* hk (f64-vec-ref x jk))) s1 s23
+                  (f64+ t0 (f64* hk (f64-vec-ref x (fx+ jk 1)))) t1 t23))
+      (f64-vec-set (f64-vec-set y j (f64+ (f64+ s0 s1) s23)) (fx+ j 1) (f64+ (f64+ t0 t1) t23))))
 
   ;; Causal FIR filtering of x by taps h from zero state (output length = len x) under lim.
   (def dsp-fir-filter-lim ((h f64-vec) (x f64-vec) (lim dc/DspLimits)) -> (res/Result f64-vec str)
@@ -800,24 +845,79 @@
       (let* ((q (fx+ p down)) (advance (fx/ q up)) (next (fx- q (fx* advance up))))
         (step-table (i64-vec-set step p (fxor (fxshl advance 16) next)) (fx+ p 1) up down))))
 
-  ;; Writes outputs o in [o, cnt), stepping from phase p and newest input ip via the packed successor table.
+  ;; Writes outputs o in [o, cnt), stepping from phase p and newest input ip via the packed successor table. A
+  ;; block of 2 up outputs whose windows all lie inside x (ip at least the longest phase less one, ip + 2 dn below
+  ;; n-in, dn = down being the input advance of one phase cycle) goes to poly-block, which pairs outputs one cycle
+  ;; apart; the rest take fir-dot4 one at a time.
   (def- poly-run ((phases (vec f64-vec)) (x f64-vec) (y !f64-vec) (o i64) (cnt i64) (p i64) (ip i64) (n-in i64)
-                  (steps i64-vec)) -> !f64-vec
-    (if (fx>= o cnt)
+                  (steps i64-vec) (dn i64)) -> !f64-vec
+    (cond
+      ((fx>= o cnt) y)
+      ((and (fx<= (fx+ o (fxshl (vec-len phases) 1)) cnt) (fx>= (fx+ ip 1) (f64-vec-len (vec-ref phases 0)))
+            (fx< (fx+ ip (fxshl dn 1)) n-in))
+       (poly-run phases x (poly-block phases x y o 0 (vec-len phases) p ip dn steps) (fx+ o (fxshl (vec-len phases) 1))
+                 cnt p (fx+ ip (fxshl dn 1)) n-in steps dn))
+      (t (let* ((ph (vec-ref phases p))
+                (nt (f64-vec-len ph))
+                (t0 (if (fx>= ip n-in) (fx+ (fx- ip n-in) 1) 0))
+                (tn (if (fx< nt (fx+ ip 1)) nt (fx+ ip 1)))
+                (v (fir-dot4 x ph ip t0 (fx- tn (fxand (fx- tn t0) 3)) tn 0.0 0.0 0.0 0.0))
+                (step (i64-vec-ref steps p)))
+           (poly-run phases x (f64-vec-set y o v) (fx+ o 1) cnt (fxand step 65535) (fx+ ip (fxshr step 16)) n-in steps
+                     dn)))))
+
+  ;; Outputs o + i and o + i + up for i in [i, up) of an interior block: both use phase p, with windows ending at ip
+  ;; and ip + dn (dn = the input advance of one phase cycle), so one poly-dot4x2 pass per phase serves both.
+  (def- poly-block ((phases (vec f64-vec)) (x f64-vec) (y !f64-vec) (o i64) (i i64) (up i64) (p i64) (ip i64)
+                    (dn i64) (steps i64-vec)) -> !f64-vec
+    (if (fx>= i up)
       y
       (let* ((ph (vec-ref phases p))
              (nt (f64-vec-len ph))
-             (t0 (if (fx>= ip n-in) (fx+ (fx- ip n-in) 1) 0))
-             (tn (if (fx< nt (fx+ ip 1)) nt (fx+ ip 1)))
-             (v (fir-dot4 x ph ip t0 (fx- tn (fxand (fx- tn t0) 3)) tn 0.0 0.0 0.0 0.0))
              (step (i64-vec-ref steps p)))
-        (poly-run phases x (f64-vec-set y o v) (fx+ o 1) cnt (fxand step 65535) (fx+ ip (fxshr step 16)) n-in steps))))
+        (poly-block phases x
+                    (poly-dot4x2 x ph y ip (fx+ ip dn) 0 (fx- (fx- nt (fxand nt 3)) 3) (fx+ o i) up
+                                 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                    o (fx+ i 1) up (fxand step 65535) (fx+ ip (fxshr step 16)) dn steps))))
+
+  ;; Interior outputs y[o] (window ending at x[ja]) and y[o + up] (ending at x[jb]) of one phase h in one pass over
+  ;; taps [k, nt4m3 + 3) in steps of four: s0..s3 and t0..t3 receive exactly fir-dot4's products for each output in
+  ;; its order, every tap load feeds both, and each product's first operand is on its last use.
+  (def- poly-dot4x2 ((x f64-vec) (h f64-vec) (y !f64-vec) (ja i64) (jb i64) (k i64) (nt4m3 i64) (o i64) (up i64)
+                     (s0 f64) (s1 f64) (s2 f64) (s3 f64) (t0 f64) (t1 f64) (t2 f64) (t3 f64)) -> !f64-vec
+    (if (fx< k nt4m3)
+      (let* ((ka (fx- ja k))
+             (kb (fx- jb k))
+             (h0 (f64-vec-ref h k))
+             (r0 (f64+ s0 (f64* (f64-vec-ref x ka) h0)))
+             (u0 (f64+ t0 (f64* h0 (f64-vec-ref x kb))))
+             (h1 (f64-vec-ref h (fx+ k 1)))
+             (r1 (f64+ s1 (f64* (f64-vec-ref x (fx- ka 1)) h1)))
+             (u1 (f64+ t1 (f64* h1 (f64-vec-ref x (fx- kb 1)))))
+             (h2 (f64-vec-ref h (fx+ k 2)))
+             (r2 (f64+ s2 (f64* (f64-vec-ref x (fx- ka 2)) h2)))
+             (u2 (f64+ t2 (f64* h2 (f64-vec-ref x (fx- kb 2)))))
+             (h3 (f64-vec-ref h (fx+ k 3)))
+             (r3 (f64+ s3 (f64* (f64-vec-ref x (fx- ka 3)) h3)))
+             (u3 (f64+ t3 (f64* h3 (f64-vec-ref x (fx- kb 3))))))
+        (poly-dot4x2 x h y ja jb (fx+ k 4) nt4m3 o up r0 r1 r2 r3 u0 u1 u2 u3))
+      (poly-rem2 x h y ja jb k o up s0 s1 (f64+ s2 s3) t0 t1 (f64+ t2 t3))))
+
+  ;; Remainder taps [k, len h) of poly-dot4x2 into s0 and t0, then y[o] = (s0 + s1) + s23 and y[o + up] likewise.
+  (def- poly-rem2 ((x f64-vec) (h f64-vec) (y !f64-vec) (ja i64) (jb i64) (k i64) (o i64) (up i64)
+                   (s0 f64) (s1 f64) (s23 f64) (t0 f64) (t1 f64) (t23 f64)) -> !f64-vec
+    (if (fx< k (f64-vec-len h))
+      (let ((hk (f64-vec-ref h k)))
+        (poly-rem2 x h y ja jb (fx+ k 1) o up (f64+ s0 (f64* hk (f64-vec-ref x (fx- ja k)))) s1 s23
+                   (f64+ t0 (f64* hk (f64-vec-ref x (fx- jb k)))) t1 t23))
+      (f64-vec-set (f64-vec-set y o (f64+ (f64+ s0 s1) s23)) (fx+ o up) (f64+ (f64+ t0 t1) t23))))
 
   ;; Outputs [k0, k0 + cnt) of a prepared resampler (kept output k is upfirdn output k + pre).
   (def- poly-chunk ((pl Poly) (x f64-vec) (k0 i64) (cnt i64)) -> f64-vec
     (let* ((up (poly-up pl)) (down (poly-down pl)) (q (fx* (fx+ k0 (poly-pre pl)) down))
            (start (fx/ q up)))
-      (poly-run (poly-phases pl) x (f64-vec-make cnt 0.0) 0 cnt (fx- q (fx* start up)) start (poly-n-in pl) (poly-steps pl))))
+      (poly-run (poly-phases pl) x (f64-vec-make cnt 0.0) 0 cnt (fx- q (fx* start up)) start (poly-n-in pl) (poly-steps pl)
+                down)))
 
   ;; "" when x can be resampled by up/down (already reduced) with a filter of taps taps under lim.
   (def- resample-check ((x f64-vec) (up i64) (down i64) (taps i64) (lim dc/DspLimits)) -> str
