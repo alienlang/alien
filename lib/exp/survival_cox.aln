@@ -271,7 +271,8 @@
   (def (surv-cox-evaluate a) ((ts f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (ties sym) (ridge f64) (limits a)) -> (r/Result f64-vec str)
     (let ((p (f64-vec-len b)))
       (if (and (cox-valid? ts e x p ties ridge limits) (n/finite-vector? b))
-        (let ((v (eval-cox (make-coxdata ts e x (c/time-order ts (c/limits-cap limits)) p) b ties ridge (c/limits-cap limits))))
+        (let ((v (eval-cox (make-coxdata ts e (c/anchor-design ts e x p) (c/time-order ts (c/limits-cap limits)) p)
+                           b ties ridge (c/limits-cap limits))))
           (if (n/finite-vector? v) (r/Ok v) (r/Err "survival: non-finite Cox likelihood")))
         (r/Err "survival: invalid Cox evaluation inputs"))))
 
@@ -282,7 +283,7 @@
       (if (not (and (fixnump sweeps) (fx>= sweeps 1) (fx<= sweeps (c/limits-iterations limits))
                     (cox-valid? ts e x p ties ridge limits) (n/finite-vector? start)))
         (r/Err "survival: invalid fixed Cox fit inputs")
-        (let ((dat (make-coxdata ts e x (c/time-order ts (c/limits-cap limits)) p)))
+        (let ((dat (make-coxdata ts e (c/anchor-design ts e x p) (c/time-order ts (c/limits-cap limits)) p)))
           (c/fixed-newton (lambda ((b f64-vec)) -> f64-vec (eval-cox dat b ties ridge (c/limits-cap limits))) start sweeps limits)))))
 
   ;; Copies one span from a finite derivative slab or design summary.
@@ -337,7 +338,7 @@
 
   ;; Builds finite original-scale summaries and the mean-centered Breslow baseline.
   (def- finish-fit ((dat CoxData) (stats f64-vec) (ties sym) (b f64-vec) (v f64-vec) (lanes i64)
-                    (initial f64) (ridge f64)) -> (r/Result CoxFit str)
+                    (initial f64-vec) (ridge f64)) -> (r/Result CoxFit str)
     (let* ((p (coxdata-p dat)) (pp (fx* p p)) (size (f64-vec-len (coxdata-time dat)))
            (info (copy-data v (f64-vec-make pp 0.0) (fx+ p 1) 0 pp)))
       (match (c/inverse-info info p initial ridge)
@@ -455,17 +456,6 @@
           (if (fx> lanes (c/limits-cap limits)) (r/Err "survival: concordance tree exceeds workspace budget")
             (concordance ts e (c/time-order ts (c/limits-cap limits)) ranks (i64-vec-make lanes 0) size 0 0))))))
 
-  ;; Computes original-scale centered predictors without treating the model center as a covariate.
-  (def- centered-dot ((x f64-vec) (b f64-vec) (mu f64-vec) (off i64) (j i64) (p i64) (acc f64)) -> f64
-    (if (fx= j p) acc
-      (centered-dot x b mu off (fx+ j 1) p
-        (f64+ acc (f64* (f64- (f64-vec-ref x (fx+ off j)) (f64-vec-ref mu j)) (f64-vec-ref b j))))))
-
-  ;; Computes shifted model predictors for the Schoenfeld sweep.
-  (def- residual-eta ((x f64-vec) (b f64-vec) (mu f64-vec) (out !f64-vec) (i i64) (size i64) (p i64)) -> f64-vec
-    (if (fx= i size) out
-      (residual-eta x b mu (f64-vec-set out i (centered-dot x b mu (fx* i p) 0 p 0.0)) (fx+ i 1) size p)))
-
   ;; Adds only the weighted first moments needed by the residual sweep.
   (def- first-moment ((x f64-vec) (off i64) (j i64) (p i64) (w f64) (v !f64-vec)) -> !f64-vec
     (if (fx= j p) v
@@ -564,13 +554,14 @@
       (let* ((beta (at fit 1)) (centers (at fit 2)) (se (at fit 3)) (cov (at fit 6)) (ties (at fit 8))
              (p (f64-vec-len beta)) (size (f64-vec-len ts)))
         (if (not (cox-valid? ts e x p ties 0.0 limits)) (r/Err "survival: invalid Schoenfeld design")
+          ;; Residuals and risk-set means both use the design translated by the fit's centers, so offsets cancel once.
           (let* ((order (c/time-order ts (c/limits-cap limits))) (de (failure-count e order 0 size 0)) (lanes (fx* de (fx+ p 1)))
-                 (eta (residual-eta x beta centers (f64-vec-make size 0.0) 0 size p)))
+                 (xc (c/center-design x centers p)) (eta (predictors xc beta (f64-vec-make size 0.0) 0 size p)))
             (cond
               ((or (fx> lanes (c/limits-cap limits)) (fx> (fx* 2 p) (c/limits-cap limits)))
                (r/Err "survival: residuals exceed workspace budget"))
               ((not (n/finite-vector? eta)) (r/Err "survival: non-finite residual predictor"))
-              (t (let* ((data (make-coxdata ts e x order p))
+              (t (let* ((data (make-coxdata ts e xc order p))
                         (rows (residual-sweep data eta cov size 0.0 (f64-vec-make (fx+ p 1) 0.0)
                                 (f64-vec-make lanes 0.0) lanes (f64 de) (eq ties 'efron)))
                         (tests (ph-tests rows se (f64-vec-make (fx* 2 p) 0.0) 0 p (f64 de))))
