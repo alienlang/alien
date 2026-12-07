@@ -1,0 +1,118 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Sol-4 R85 (R84 MED-2): a unit whose concrete impl inherits a default method of an effect-polymorphic trait the
+;; same unit declares publishes the inherited helper as an `S` stub (`xa-trmp-inh-stubs`), which kept the trait's raw
+;; `!e`, so every sibling unit calling it failed under `alien-link` with "Unknown capability annotation: !e", while
+;; the whole-program build accepts the program and `docs/WAVE-T15-DESIGN.md` promises the stub instantiated at the
+;; impl's effect arguments. The stub's parameter types, result type and clause are now instantiated
+;; (`xa-tref-sig-tail`), the effect parameters read from the trait's header, which the type environment now skips (a
+;; header `(Lead !e s)` bound `!e` to the target and left `s` raw). Checks the unit's XIF1 stubs at `!fs`, pure and
+;; mixed `(!pure !fs)` impls (one- and two-parameter traits, two effect parameters, a leading effect parameter, a
+;; callback parameter and a `dyn` result), an x86-64 link run at the default and 64 KiB nurseries, an AArch64 link
+;; (run under qemu-aarch64 when it is installed) and the whole-program diagnostic of a pure caller of the `!fs` default.
+
+;; Trait and impl unit: effect-polymorphic traits with defaults, and the impls inheriting them.
+(def- r85l-src () -> str
+  (cat "(module s85lt (export Store get-key fetch-or Conv cv cv2 St2 g1 g2 both2 Sink run-cb run2 Source src-get Runner run-src pass\n"
+    (cat "                  Lead lk lk2 Disk make-disk Mem make-mem Two make-two)\n"
+      (cat "  (trait (Store s !e) (get-key ((x s) (k str)) -> (? str) !e)\n"
+        (cat "    (def fetch-or ((x s) (k str) (d str)) -> str !e (let ((v (get-key x k))) (if v (cat \"ok\" v) d))))\n"
+          (cat "  (trait (Conv a b !e) (cv ((x a)) -> b !e) (def cv2 ((x a)) -> (list b) !e (list (cv x) (cv x))))\n"
+            (cat "  (trait (St2 s !e !f) (g1 ((x s)) -> str !e) (g2 ((x s)) -> str !f) (def both2 ((x s)) -> str (!e !f) (cat (g1 x) (g2 x))))\n"
+              (cat "  (trait (Sink s !e) (run-cb ((x s) (f (fn () str !e))) -> str !e) (def run2 ((x s) (f (fn () str !e))) -> str !e (run-cb x f)))\n"
+                (cat "  (trait (Source s !e) (src-get ((x s)) -> str !e))\n"
+                  (cat "  (trait (Runner r !e) (run-src ((x r) (src (dyn (Source !e)))) -> str !e)\n"
+                    (cat "    (def pass ((x r) (src (dyn (Source !e)))) -> (dyn (Source !e)) src))\n"
+                    (cat "  (trait (Lead !e s) (lk ((x s)) -> str !e) (def lk2 ((x s)) -> str !e (cat (lk x) (lk x))))\n"
+                      (cat "  (struct Disk (dir str))\n  (struct Mem (m (map str str)))\n  (struct Two (dir str))\n"
+                        (cat "  (impl (Store Disk !fs) (def get-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) \"/\" k))))\n"
+                          (cat "  (impl (Store Mem) (def get-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n"
+                            (cat "  (impl (Conv Disk str !fs) (def cv ((x Disk)) -> str !fs (or (read-file (cat (Disk-dir x) \"/k\")) \"\")))\n"
+                              (cat "  (impl (St2 Two !pure !fs) (def g1 ((x Two)) -> str \"two\") (def g2 ((x Two)) -> str !fs (or (read-file (cat (Two-dir x) \"/k\")) \"\")))\n"
+                                (cat "  (impl (Sink Disk !fs) (def run-cb ((x Disk) (f (fn () str !fs))) -> str !fs (cat \"d:\" (funcall f))))\n"
+                                  (cat "  (impl (Sink Mem) (def run-cb ((x Mem) (f (fn () str !pure))) -> str (cat \"m:\" (funcall f))))\n"
+                                    (cat "  (impl (Source Disk !fs) (def src-get ((x Disk)) -> str !fs (or (read-file (cat (Disk-dir x) \"/k\")) \"\")))\n"
+                                      (cat "  (impl (Lead Disk !fs) (def lk ((x Disk)) -> str !fs (or (read-file (cat (Disk-dir x) \"/k\")) \"\")))\n"
+                                        "  (impl (Runner Two !fs) (def run-src ((x Two) (src (dyn (Source !fs)))) -> str !fs (src-get src))))\n")))))))))))))))))))))
+
+;; Valid program: every inherited default at !fs and mixed effects, and from pure code at the pure impl.
+(def- r85l-ok ((dir str)) -> str
+  (cat "(import s85lt :as s)\n"
+    (cat "(def rd () -> str !fs (or (read-file \"" (cat dir (cat "/k\") \"\"))\n(def pm () -> str \"p\")\n"
+      (cat "(def cvs ((d s/Disk)) -> (list str) !fs (s/cv2 d))\n"
+        (cat "(def pure-part ((m s/Mem)) -> str (cat (s/fetch-or m \"k\" \"dm\") (s/run2 m pm)))\n"
+          (cat "(def main () -> str !fs (let ((d (s/make-disk \"" (cat dir (cat "\")) (m (s/make-mem (map \"k\" \"m\"))) (w (s/make-two \""
+            (cat dir (cat "\")))\n  (let (((p (dyn (s/Source !fs))) (s/pass w (pack-dyn (s/Source !fs) d))))\n"
+              (cat "    (cat (s/fetch-or d \"k\" \"dd\") \"|\" (car (cvs d)) \"|\" (s/both2 w) \"|\" (s/run2 d rd) \"|\" (s/src-get p) \"|\""
+                " (pure-part m) \"|\" (s/lk2 d)))))\n")))))))))))))
+
+;; Invalid program: a pure function calling the default the !fs impl inherits.
+(def- r85l-bad () -> str
+  (cat "(import s85lt :as s)\n"
+    "(def pure-fn ((d s/Disk)) -> str (s/fetch-or d \"k\" \"d\"))\n(def main () -> str (pure-fn (s/make-disk \"/tmp\")))\n"))
+
+;; Runs a command, returning (status . stdout+stderr).
+(def- r85l-run ((cmd (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec cmd ""))) (cons (car r) (cat (nth 1 r) (nth 2 r)))))
+
+;; True when `needle` occurs in `hay`.
+(def- r85l-has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Fails the case with a labelled message.
+(def- r85l-fail ((label str) (got str)) -> bool (error (cat "r85 local effect defaults: " (cat label (cat ": " got)))))
+
+;; Links one manifest for a target with a private cache, returning (status . output).
+(def- r85l-link ((dir str) (mf str) (out str) (target str) (cache str)) -> (pair i64 str) !exec
+  (r85l-run (list "/usr/bin/timeout" "300" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" (cat dir "/key"))
+              "./build/alien-link" "--target" target "--compiler" "./build/alien-compiler" "--manifest" mf
+              "--out-elf" out "--cache-dir" (cat dir (cat "/" cache)) "--workers" "1")))
+
+;; Requires a successful run printing exactly `want`.
+(def- r85l-expect-run ((label str) (cmd (list str)) (want str)) -> bool !exec
+  (let ((r (r85l-run cmd)))
+    (if (and (fx= (car r) 0) (equal (cdr r) want)) t (r85l-fail label (cdr r)))))
+
+;; The unit's XIF1 stubs of the inherited defaults, both targets of the valid program and the pure caller's diagnostic.
+(def- r85l-check ((dir str)) -> bool (!io !fs !exec)
+  (let* ((src (cat dir "/s85lt.aln")) (okf (cat dir "/s85lm.aln")) (badf (cat dir "/s85lb.aln"))
+         (_w (progn (write-file src (r85l-src)) (write-file okf (r85l-ok dir)) (write-file badf (r85l-bad))
+                    (write-file (cat dir "/k") "v1")
+                    (write-file (cat dir "/ok.manifest") (cat src (cat "\n" (cat okf "\n"))))
+                    (write-file (cat dir "/bad.manifest") (cat src (cat "\n" (cat badf "\n"))))))
+         (iface (r85l-run (list "/usr/bin/timeout" "300" "./build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" src)))
+         (want "\"okv1|v1|twov1|d:v1|v1|okmm:p|v1v1\"\n")
+         (x64 (cat dir "/ok_x64")) (a64 (cat dir "/ok_a64"))
+         (q (r85l-run (list "/bin/sh" "-c" "command -v qemu-aarch64 || command -v qemu-aarch64-static")))
+         (qemu (if (fx= (car q) 0) (sub (cdr q) 0 (fx- (len (cdr q)) 1)) "")))
+    (and
+      (or (and (fx= (car iface) 0)
+               (r85l-has (cdr iface) "z2fdisk_fetchz2dor ((x s85lt/disk) (k str) (d str)) -> str !fs nil)")
+               (r85l-has (cdr iface) "z2fmem_fetchz2dor ((x s85lt/mem) (k str) (d str)) -> str nil)")
+               (r85l-has (cdr iface) "z2fdisk__str_cv2 ((x s85lt/disk)) -> (list str) !fs nil)")
+               (r85l-has (cdr iface) "z2ftwo_both2 ((x s85lt/two)) -> str !fs nil)")
+               (r85l-has (cdr iface) "z2fdisk_run2 ((x s85lt/disk) (f (fn nil str !fs))) -> str !fs nil)")
+               (r85l-has (cdr iface) "z2fmem_run2 ((x s85lt/mem) (f (fn nil str !pure))) -> str nil)")
+               (r85l-has (cdr iface) "z2ftwo_pass ((x s85lt/two) (src (dyn (s85lt/source !fs)))) -> (dyn (s85lt/source !fs)) nil)")
+               (r85l-has (cdr iface) "z2fdisk_lk2 ((x s85lt/disk)) -> str !fs nil)"))
+          (r85l-fail "XIF1 stubs of the inherited defaults" (cdr iface)))
+      (let ((r (r85l-link dir (cat dir "/ok.manifest") x64 "x86_64-linux" "cx"))) (or (fx= (car r) 0) (r85l-fail "x86-64 link" (cdr r))))
+      (r85l-expect-run "x86-64 run" (list x64 "--call" "main") want)
+      (r85l-expect-run "x86-64 GC64K run" (list x64 "--gc-size" "65536" "--call" "main") want)
+      (let ((r (r85l-link dir (cat dir "/ok.manifest") a64 "aarch64-linux" "ca"))) (or (fx= (car r) 0) (r85l-fail "aarch64 link" (cdr r))))
+      (if (equal qemu "")
+        (progn (print-err "[SKIP] r85 local effect defaults AArch64 run: qemu-aarch64 not found") t)
+        (r85l-expect-run "aarch64 run" (list qemu a64 "--gc-size" "65536" "--call" "main") want))
+      (let ((r (r85l-link dir (cat dir "/bad.manifest") (cat dir "/bad") "x86_64-linux" "cb")))
+        (or (and (not (fx= (car r) 0)) (r85l-has (cdr r) "Capability error in pure-fn: requires !fs-ro"))
+            (r85l-fail "pure caller of the inherited !fs default" (cdr r)))))))
+
+;; Builds the fixture in a private temporary directory and always removes it.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/s85_t18e_local_XXXXXX") ""))
+         (line (nth 1 mk)))
+    (if (not (fx= (car mk) 0))
+      (error (nth 2 mk))
+      (let* ((dir (sub line 0 (fx- (len line) 1)))
+             (_c (sys-exec (list "/bin/chmod" "700" dir) ""))
+             (r (xa-try (lambda () (r85l-check dir)))))
+        (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+        (if (eq (at r 0) 'ok) "ok" (error (str (at r 1))))))))

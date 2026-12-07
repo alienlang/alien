@@ -609,8 +609,8 @@ and impl keeps emitting today's records byte-for-byte, including the fifth const
   A that omits a defaulted method inherits it: Pass A of B generates the impl helper as a forwarding call of that
   template, which Pass B instantiates at the impl's types. This holds for `meta2` traits and for single-parameter
   traits in the old `__xa_trait_meta` shape alike, and the interface of B (and of a unit whose impl inherits a
-  default of its own trait) now lists the inherited helper in its impl record and as an `S` stub (its effects
-  instantiated at the impl's effect arguments), so a third unit
+  default of its own trait) now lists the inherited helper in its impl record and as an `S` stub (its effect clause
+  and the effects in its parameter and result types instantiated at the impl's effect arguments), so a third unit
   calls it. Privacy follows Wave-T14: private module helpers the templates call become linkable non-exported
   symbols, a caller may neither name them nor define them (or privately define a free name a template calls), and a
   template whose closure calls a private top-level helper, or a variadic or effect-polymorphic one, is published as

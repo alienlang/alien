@@ -239744,14 +239744,16 @@ mF U2 ^ !mF0 xA8w
     (t (xa-trmp-find-trait-form tlow (cdr fs)))))
 
 ;; Inherited-method `def`s of one concrete impl `f` (header `h`) of the trait form `tf`: the trait's parameters and
-;; the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type.
+;; the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type, and the
+;; trait's effect parameters are instantiated at the impl's effect arguments (`xa-tref-sig-tail`).
 (def xa-trmp-inh-stubs (f h tf)
   (let* ((tlow (string-downcase (str (car h))))
          (comp (xa-trmp-tuple-comp (cdr h) nil))
-         (env0 (xa-trmp-zip-avl (xa-tr-lows (cdr (nth 1 tf)) nil) (cdr h) nil))
+         (env0 (xa-trmp-zip-avl (xa-tr-lows (xa-tref-hdr-types (cdr (nth 1 tf)) nil) nil) (cdr h) nil))
          (env (xa-trmp-bind-env (xa-trmp-iface-binds (car (xa-trmp-split-assocs (cdr (cdr f)) nil nil)) nil) env0))
-         (have (xa-trmp-iface-methods (cdr (cdr f)) tlow comp nil nil)))
-    (if (null comp) nil (xa-trmp-inh-stub-loop (cdr (cdr tf)) have tlow comp env nil))))
+         (have (xa-trmp-iface-methods (cdr (cdr f)) tlow comp nil nil))
+         (sg (xa-trxu-impl-sigma f (xa-tref-hdr-evars (cdr (nth 1 tf)) nil))))
+    (if (null comp) nil (xa-trmp-inh-stub-loop (cdr (cdr tf)) have tlow comp env sg nil))))
 
 ;; Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
 (def xa-trmp-bind-env (bs env)
@@ -239761,7 +239763,7 @@ mF U2 ^ !mF0 xA8w
       (xa-avl-put (xa-tr-base-name (car (car bs))) (nth 1 (car bs)) (xa-avl-put (car (car bs)) (nth 1 (car bs)) env)))))
 
 ;; One `def` per default member of a trait body the impl does not define.
-(def xa-trmp-inh-stub-loop (ms have tlow comp env acc)
+(def xa-trmp-inh-stub-loop (ms have tlow comp env sg acc)
   (if (null (pairp ms))
     (reverse acc)
     (let* ((d (car ms))
@@ -239769,10 +239771,12 @@ mF U2 ^ !mF0 xA8w
                      (xa-trm-def-head-p (string-downcase (str (car d)))))
                  (xa-tr-base-name (string-downcase (str (xa-def-hdr-name (nth 1 d)))))
                  nil)))
-      (xa-trmp-inh-stub-loop (cdr ms) have tlow comp env
+      (xa-trmp-inh-stub-loop (cdr ms) have tlow comp env sg
         (if (or (null nm) (xa-trmp-ms-has-p nm have))
           acc
-          (cons (cons 'def (cons (sym (xa-tr-impl-name-c tlow comp nm)) (xa-tr-subst-env (cdr (cdr d)) env))) acc))))))
+          (cons (cons 'def (cons (sym (xa-tr-impl-name-c tlow comp nm))
+                             (xa-tref-sig-tail (xa-tr-subst-env (cdr (cdr d)) env) sg)))
+            acc))))))
 
 ;; `("<var>" "<trait>" ...)` entries of an impl's variable declarations, lowercased.
 (def xa-trmp-iface-ivars (ps acc)
@@ -241666,10 +241670,14 @@ mF U2 ^ !mF0 xA8w
 ;; Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
 ;; slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
 (def xa-trxu-xinh-sigma (f s)
-  (let ((eps (if (pairp s) (nth 1 s) nil)))
-    (if (pairp eps)
-      (xa-tref-mk-sigma eps (xa-tref-pad (xa-tref-meta-sets (xa-tref-impl-effargs f) nil) (xa-list-len eps) nil) nil)
-      nil)))
+  (xa-trxu-impl-sigma f (if (pairp s) (nth 1 s) nil)))
+
+;; Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
+;; order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
+(def xa-trxu-impl-sigma (f eps)
+  (if (pairp eps)
+    (xa-tref-mk-sigma eps (xa-tref-pad (xa-tref-meta-sets (xa-tref-impl-effargs f) nil) (xa-list-len eps) nil) nil)
+    nil))
 
 ;; One stub per published default method the impl does not define.
 (def xa-trxu-xinh-loop (ms dms have tlow comp env bm sg acc)
@@ -241682,18 +241690,21 @@ mF U2 ^ !mF0 xA8w
           (cons (xa-trxu-xinh-stub (car ms) (sym (xa-tr-impl-name-c tlow comp nm)) env bm sg) acc))))))
 
 ;; Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
-;; its effects instantiated at the impl's effect arguments (`sg`).
+;; the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
+;; and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
+;; helper the impl's unit compiles.
 (def xa-trxu-xinh-stub (mt nm env bm sg)
-  (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm nil))
+  (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm sg nil))
          (cap (xa-tr-default-caps (if (null sg) (nth 3 mt) (xa-tref-norm (nth 3 mt) sg))))
          (tail (if (null cap) (list nil) (list cap nil))))
-    (cons 'def (cons nm (cons ps (cons '-> (cons (xa-trxu-subst (nth 2 mt) env bm) tail)))))))
+    (cons 'def (cons nm (cons ps (cons '-> (cons (xa-tref-subst (xa-trxu-subst (nth 2 mt) env bm) sg) tail)))))))
 
 ;; Typed parameters `((x T) ...)` of a stub.
-(def xa-trxu-stub-params (ps env bm acc)
+(def xa-trxu-stub-params (ps env bm sg acc)
   (if (null (pairp ps))
     (reverse acc)
-    (xa-trxu-stub-params (cdr ps) env bm (cons (list (sym (nth 0 (car ps))) (xa-trxu-subst (nth 1 (car ps)) env bm)) acc))))
+    (xa-trxu-stub-params (cdr ps) env bm sg
+      (cons (list (sym (nth 0 (car ps))) (xa-tref-subst (xa-trxu-subst (nth 1 (car ps)) env bm) sg)) acc))))
 
 ;; Substitutes trait parameters (`env`) and associated type projections (`bm`, `(("<assoc>" T) ...)` matched by
 ;; base name) inside a published type expression.
@@ -242241,6 +242252,14 @@ mF U2 ^ !mF0 xA8w
     ((and (pairp (car xs)) (xa-sym-bang-p (car (car xs)))) (xa-tref-hdr-types (cdr xs) acc))
     (t (xa-tref-hdr-types (cdr xs) (cons (car xs) acc)))))
 
+;; Effect parameters `("!e" ...)` of a trait header read from the form alone (declaration-only: Pass A validates
+;; them with `xa-tref-hdr-eps`), so a unit's interface instantiates them without the trait record.
+(def xa-tref-hdr-evars (xs acc)
+  (cond
+    ((null (pairp xs)) (reverse acc))
+    ((xa-tref-evar-name (car xs)) (xa-tref-hdr-evars (cdr xs) (cons (string-downcase (str (car xs))) acc)))
+    (t (xa-tref-hdr-evars (cdr xs) acc))))
+
 ;; Tests whether a normalized effect name is acceptable in a method clause: a capability, `!pure` or a declared
 ;; effect parameter of the trait.
 (def xa-tref-eff-ok-p (e eps)
@@ -242452,6 +242471,18 @@ mF U2 ^ !mF0 xA8w
            (r4 (xa-tref-put-nth r3 4 (xa-tref-norm (nth 4 r) sigma) nil))
            (r7 (if (null (xa-nth-safe 7 r)) r4 (xa-tref-put-nth r4 7 (xa-tref-subst (nth 7 r) sigma) nil))))
       (xa-tref-sigma-recs (cdr recs) sigma (cons r7 acc)))))
+
+;; A `def` tail `(params [-> R] [clause] body ...)` instantiated at `sigma` as `xa-tref-sigma-recs` instantiates a
+;; method record: parameter and result types substituted, the clause in normal form (a pure one dropped, as a `def`
+;; may not spell `!pure`) and the body kept as written. A nil `sigma` keeps the tail unchanged.
+(def xa-tref-sig-tail (tl sigma)
+  (if (or (null sigma) (null (pairp tl)))
+    tl
+    (let* ((sig (xa-split-defun-sig (cdr tl)))
+           (set (if (nth 2 sig) (xa-tref-norm (nth 3 sig) sigma) nil))
+           (rest (if (null set) (nth 4 sig) (cons (xa-tref-render set) (nth 4 sig)))))
+      (cons (xa-tref-subst (car tl) sigma)
+        (if (car sig) (cons '-> (cons (xa-tref-subst (nth 1 sig) sigma) rest)) rest)))))
 
 ;; Builds the substitution AVL from parallel lists of effect parameter names and normal-form sets.
 (def xa-tref-mk-sigma (eps sets acc)

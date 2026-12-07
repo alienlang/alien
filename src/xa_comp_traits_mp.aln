@@ -1938,14 +1938,16 @@
     (t (xa-trmp-find-trait-form tlow (cdr fs)))))
 
 ;; Inherited-method `def`s of one concrete impl `f` (header `h`) of the trait form `tf`: the trait's parameters and
-;; the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type.
+;; the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type, and the
+;; trait's effect parameters are instantiated at the impl's effect arguments (`xa-tref-sig-tail`).
 (def xa-trmp-inh-stubs (f h tf)
   (let* ((tlow (string-downcase (str (car h))))
          (comp (xa-trmp-tuple-comp (cdr h) nil))
-         (env0 (xa-trmp-zip-avl (xa-tr-lows (cdr (nth 1 tf)) nil) (cdr h) nil))
+         (env0 (xa-trmp-zip-avl (xa-tr-lows (xa-tref-hdr-types (cdr (nth 1 tf)) nil) nil) (cdr h) nil))
          (env (xa-trmp-bind-env (xa-trmp-iface-binds (car (xa-trmp-split-assocs (cdr (cdr f)) nil nil)) nil) env0))
-         (have (xa-trmp-iface-methods (cdr (cdr f)) tlow comp nil nil)))
-    (if (null comp) nil (xa-trmp-inh-stub-loop (cdr (cdr tf)) have tlow comp env nil))))
+         (have (xa-trmp-iface-methods (cdr (cdr f)) tlow comp nil nil))
+         (sg (xa-trxu-impl-sigma f (xa-tref-hdr-evars (cdr (nth 1 tf)) nil))))
+    (if (null comp) nil (xa-trmp-inh-stub-loop (cdr (cdr tf)) have tlow comp env sg nil))))
 
 ;; Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
 (def xa-trmp-bind-env (bs env)
@@ -1955,7 +1957,7 @@
       (xa-avl-put (xa-tr-base-name (car (car bs))) (nth 1 (car bs)) (xa-avl-put (car (car bs)) (nth 1 (car bs)) env)))))
 
 ;; One `def` per default member of a trait body the impl does not define.
-(def xa-trmp-inh-stub-loop (ms have tlow comp env acc)
+(def xa-trmp-inh-stub-loop (ms have tlow comp env sg acc)
   (if (null (pairp ms))
     (reverse acc)
     (let* ((d (car ms))
@@ -1963,10 +1965,12 @@
                      (xa-trm-def-head-p (string-downcase (str (car d)))))
                  (xa-tr-base-name (string-downcase (str (xa-def-hdr-name (nth 1 d)))))
                  nil)))
-      (xa-trmp-inh-stub-loop (cdr ms) have tlow comp env
+      (xa-trmp-inh-stub-loop (cdr ms) have tlow comp env sg
         (if (or (null nm) (xa-trmp-ms-has-p nm have))
           acc
-          (cons (cons 'def (cons (sym (xa-tr-impl-name-c tlow comp nm)) (xa-tr-subst-env (cdr (cdr d)) env))) acc))))))
+          (cons (cons 'def (cons (sym (xa-tr-impl-name-c tlow comp nm))
+                             (xa-tref-sig-tail (xa-tr-subst-env (cdr (cdr d)) env) sg)))
+            acc))))))
 
 ;; `("<var>" "<trait>" ...)` entries of an impl's variable declarations, lowercased.
 (def xa-trmp-iface-ivars (ps acc)
