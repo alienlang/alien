@@ -1622,14 +1622,24 @@ xa_acr_reactor_tcp_accept_routines() ->
                         ['if', ['>=', saved, 0], [tailcall, "rt_acr_upb_accept_result", act, lh, lfd, ['+', saved, 1]]]
                     ],
                     [
-                        'let',
-                        [[rc, i64, [sys, accept4, lfd, 0, 0, 526336]]],
+                        'let*',
+                        [
+                            [epp, i64, ['if', ['==', tmo_ms, 0], 0, [call, "rt_acr_reactor_fdep_ptr", lfd]]],
+                            [
+                                tok,
+                                i64,
+                                [
+                                    'if',
+                                    ['u<', lfd, 65536],
+                                    ['+', ['if', ['==', epp, 0], 0, [zext, i64, ['load-acq', i32, ['i64->ptr', epp], 0]]], 1],
+                                    0
+                                ]
+                            ],
+                            [rc, i64, [sys, accept4, lfd, 0, 0, 526336]],
+                            [wdl, i64, -1]
+                        ],
                         ['if', ['==', rc, -4], [continue]],
-                        ['if', ['or', ['!=', rc, -11], ['==', tmo_ms, 0]], [ret, rc]]
-                    ],
-                    [
-                        'let',
-                        [[wdl, i64, -1]],
+                        ['if', ['or', ['!=', rc, -11], ['==', tmo_ms, 0]], [ret, rc]],
                         [
                             'if',
                             ['>', tmo_ms, 0],
@@ -1646,7 +1656,7 @@ xa_acr_reactor_tcp_accept_routines() ->
                             [
                                 'or',
                                 ['and', ['>', tmo_ms, 0], ['<', wdl, 0]],
-                                ['<=', [call, "rt_acr_reactor_wait_fd_dl", lfd, 1, wdl, ['+', lh, 1]], 0]
+                                ['<=', [call, "rt_acr_reactor_wait_fd_tok", lfd, 1, wdl, ['+', lh, 1], tok], 0]
                             ],
                             [ret, -11]
                         ]

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -180,6 +180,8 @@ func xaAcrRtDataConfigIr(acc any) any {
 		quadData(1),
 		label("acr_nursery_bytes"),
 		quadData(16384),
+		label("acr_nursery_max"),
+		quadData(0),
 		label("acr_slab_free"),
 		quadData(0),
 		label("acr_slab_lock"),
@@ -624,6 +626,7 @@ func xaAcrRtDataLabels() any {
 		"acr_steal_enabled",
 		"acr_slab_enabled",
 		"acr_nursery_bytes",
+		"acr_nursery_max",
 		"acr_slab_free",
 		"acr_slab_lock",
 		"acr_slab_cur",
@@ -886,7 +889,7 @@ func xaAcrRtStockAsmRefs() any {
 // Return static AIR (data ...) forms for ACR env keys, symbols, and diagnostics.
 // local
 func xaAcrRtDataForms() any {
-	return alQuasiquote(alList(alList(alSym("data"), "acr_d_env_workers", "raw", "ALIEN_ACR_WORKERS="), alList(alSym("data"), "acr_d_env_budget", "raw", "ALIEN_ACR_BUDGET="), alList(alSym("data"), "acr_d_env_stack_kb", "raw", "ALIEN_ACR_STACK_KB="), alList(alSym("data"), "acr_d_env_max_live", "raw", "ALIEN_ACR_MAX_LIVE="), alList(alSym("data"), "acr_d_env_max_mbox", "raw", "ALIEN_ACR_MAX_MBOX="), alList(alSym("data"), "acr_d_env_fsgsbase", "raw", "ALIEN_ACR_FSGSBASE="), alList(alSym("data"), "acr_d_env_pool_cap", "raw", "ALIEN_ACR_POOL_CAP="), alList(alSym("data"), "acr_d_env_work_steal", "raw", "ALIEN_ACR_WORK_STEAL="), alList(alSym("data"), "acr_d_env_slab", "raw", "ALIEN_ACR_SLAB="), alList(alSym("data"), "acr_d_env_guard_pages", "raw", "ALIEN_ACR_GUARD_PAGES="), alList(alSym("data"), "acr_d_env_nursery_kb", "raw", "ALIEN_ACR_NURSERY_KB="), alList(alSym("data"), "acr_d_env_sim_seed", "raw", "ALIEN_ACR_SIM_SEED="), alList(alSym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="), alList(alSym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="), alList(alSym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="), alList(alSym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="), alList(alSym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="), alList(alSym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="), alList(alSym("data"), "acr_d_wake_stat_names", "raw", alUnquote(alCat("ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n", "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n"))), alList(alSym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"), alList(alSym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"), alList(alSym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"), alList(alSym("data"), "acr_d_down_normal", "raw", alList(5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 6, 0, 0, 0, 110, 111, 114, 109, 97, 108)), alList(alSym("data"), "acr_d_down_error", "raw", alList(5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 101, 114, 114, 111, 114, 0)), alList(alSym("data"), "acr_d_sym_ok", "string", "ok"), alList(alSym("data"), "acr_d_sym_err", "string", "err"), alList(alSym("data"), "acr_d_sym_down", "string", "down"), alList(alSym("data"), "acr_d_sym_normal", "string", "normal"), alList(alSym("data"), "acr_d_sym_error", "string", "error"), alList(alSym("data"), "acr_d_sym_noproc", "string", "noproc"), alList(alSym("data"), "acr_d_msg_not_pid", "string", "Expected pid\n"), alList(alSym("data"), "acr_d_msg_sched_err", "string", "ACR scheduler initialization error\n"), alList(alSym("data"), "acr_d_msg_spawn_err", "string", "ACR actor spawn error\n"), alList(alSym("data"), "acr_d_spawn_list", "string", "spawn: expected proper list, got "), alList(alSym("data"), "acr_d_msg_max_live", "string", "ACR max live actors limit exceeded\n"), alList(alSym("data"), "acr_d_msg_cap_err", "string", "ACR actor capture copy error\n"), alList(alSym("data"), "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"), alList(alSym("data"), "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"), alList(alSym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"), alList(alSym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"), alList(alSym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"), alList(alSym("data"), "acr_d_msg_mv_timeout", "string", "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n"), alList(alSym("data"), "acr_d_msg_mv_kind", "string", "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n"), alList(alSym("data"), "acr_d_msg_mv_remap", "string", "ACR linear send: heap pages could not be restored after a failed remap"), alList(alSym("data"), "acr_d_msg_unser", "string", "Unserializable message value\n"), alList(alSym("data"), "acr_d_err_pfx", "string", "Error: "), alList(alSym("data"), "acr_d_nl", "string", "\n")))
+	return alQuasiquote(alList(alList(alSym("data"), "acr_d_env_workers", "raw", "ALIEN_ACR_WORKERS="), alList(alSym("data"), "acr_d_env_budget", "raw", "ALIEN_ACR_BUDGET="), alList(alSym("data"), "acr_d_env_stack_kb", "raw", "ALIEN_ACR_STACK_KB="), alList(alSym("data"), "acr_d_env_max_live", "raw", "ALIEN_ACR_MAX_LIVE="), alList(alSym("data"), "acr_d_env_max_mbox", "raw", "ALIEN_ACR_MAX_MBOX="), alList(alSym("data"), "acr_d_env_fsgsbase", "raw", "ALIEN_ACR_FSGSBASE="), alList(alSym("data"), "acr_d_env_pool_cap", "raw", "ALIEN_ACR_POOL_CAP="), alList(alSym("data"), "acr_d_env_work_steal", "raw", "ALIEN_ACR_WORK_STEAL="), alList(alSym("data"), "acr_d_env_slab", "raw", "ALIEN_ACR_SLAB="), alList(alSym("data"), "acr_d_env_guard_pages", "raw", "ALIEN_ACR_GUARD_PAGES="), alList(alSym("data"), "acr_d_env_nursery_kb", "raw", "ALIEN_ACR_NURSERY_KB="), alList(alSym("data"), "acr_d_env_nursery_max", "raw", "ALIEN_ACR_NURSERY_MAX="), alList(alSym("data"), "acr_d_env_sim_seed", "raw", "ALIEN_ACR_SIM_SEED="), alList(alSym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="), alList(alSym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="), alList(alSym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="), alList(alSym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="), alList(alSym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="), alList(alSym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="), alList(alSym("data"), "acr_d_wake_stat_names", "raw", alUnquote(alCat("ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n", "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n"))), alList(alSym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"), alList(alSym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"), alList(alSym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"), alList(alSym("data"), "acr_d_down_normal", "raw", alList(5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 6, 0, 0, 0, 110, 111, 114, 109, 97, 108)), alList(alSym("data"), "acr_d_down_error", "raw", alList(5, 4, 4, 0, 0, 0, 100, 111, 119, 110, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 5, 0, 0, 0, 101, 114, 114, 111, 114, 0)), alList(alSym("data"), "acr_d_sym_ok", "string", "ok"), alList(alSym("data"), "acr_d_sym_err", "string", "err"), alList(alSym("data"), "acr_d_sym_down", "string", "down"), alList(alSym("data"), "acr_d_sym_normal", "string", "normal"), alList(alSym("data"), "acr_d_sym_error", "string", "error"), alList(alSym("data"), "acr_d_sym_noproc", "string", "noproc"), alList(alSym("data"), "acr_d_msg_not_pid", "string", "Expected pid\n"), alList(alSym("data"), "acr_d_msg_sched_err", "string", "ACR scheduler initialization error\n"), alList(alSym("data"), "acr_d_msg_spawn_err", "string", "ACR actor spawn error\n"), alList(alSym("data"), "acr_d_spawn_list", "string", "spawn: expected proper list, got "), alList(alSym("data"), "acr_d_msg_max_live", "string", "ACR max live actors limit exceeded\n"), alList(alSym("data"), "acr_d_msg_cap_err", "string", "ACR actor capture copy error\n"), alList(alSym("data"), "acr_d_msg_net_err", "string", "Remote actor send is not supported in ACR mode\n"), alList(alSym("data"), "acr_d_msg_not_actor", "string", "Actor operation called from non-actor native thread\n"), alList(alSym("data"), "acr_d_msg_id_ovf", "string", "ACR local actor ID space exhausted\n"), alList(alSym("data"), "acr_d_msg_ref_ovf", "string", "ACR request reference space exhausted\n"), alList(alSym("data"), "acr_d_msg_mbox_full", "string", "ACR actor mailbox capacity exceeded\n"), alList(alSym("data"), "acr_d_msg_mv_timeout", "string", "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n"), alList(alSym("data"), "acr_d_msg_mv_kind", "string", "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n"), alList(alSym("data"), "acr_d_msg_mv_remap", "string", "ACR linear send: heap pages could not be restored after a failed remap"), alList(alSym("data"), "acr_d_msg_unser", "string", "Unserializable message value\n"), alList(alSym("data"), "acr_d_err_pfx", "string", "Error: "), alList(alSym("data"), "acr_d_nl", "string", "\n")))
 }
 
 // Emit minor-GC block transfer helper used by rt_acr_park_evac.
@@ -985,6 +988,209 @@ func xaAcrRtAbiParkGcMove() any {
 					[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 168, alSym("g3")},
 					[]any{alSym("ret"), alSym("written")},
 				},
+			},
+		},
+	}
+}
+
+// Emit nursery resizing for exhausted and cleanly parked slab actors.
+// local
+func xaAcrRtNurseryRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_acr_nursery_grow",
+			[]any{[]any{alSym("ns"), alSym("i64")}, []any{alSym("size"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
+					[]any{
+						alSym("cap"),
+						alSym("i64"),
+						[]any{
+							alSym("load-acq"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nursery_max"}},
+							0,
+						},
+					},
+					[]any{
+						alSym("base_size"),
+						alSym("i64"),
+						[]any{
+							alSym("load-acq"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nursery_bytes"}},
+							0,
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 122904},
+							0,
+						},
+						[]any{alSym("=="), alSym("ns"), 0},
+						[]any{alSym("u<"), alSym("size"), alSym("base_size")},
+						[]any{alSym("u>="), alSym("size"), alSym("cap")},
+						[]any{
+							alSym("u<"),
+							[]any{alSym("tc-load"), alSym("gc-bytes-alloc")},
+							[]any{alSym("shl"), alSym("size"), 2},
+						},
+						[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 0},
+						[]any{
+							alSym("=="),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 122896},
+							0,
+						},
+					},
+					[]any{alSym("ret"), 0},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("act"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 122888},
+						},
+						[]any{
+							alSym("stk"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), alSym("act"), 0},
+								0,
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 40},
+							},
+						},
+					},
+					[]any{alSym("if"), []any{alSym("=="), alSym("stk"), 0}, []any{alSym("ret"), 0}},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("cns"),
+								alSym("i64"),
+								[]any{
+									alSym("+"),
+									[]any{
+										alSym("+"),
+										alSym("stk"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 48},
+									},
+									3456,
+								},
+							},
+							[]any{
+								alSym("next"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("u<"), []any{alSym("shl"), alSym("size"), 1}, alSym("cap")},
+									[]any{alSym("shl"), alSym("size"), 1},
+									alSym("cap"),
+								},
+							},
+							[]any{
+								alSym("mem"),
+								alSym("i64"),
+								[]any{alSym("sys"), alSym("mmap"), 0, alSym("next"), 3, 34, -1, 0},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("or"), []any{alSym("<="), alSym("mem"), 0}, []any{alSym("u>"), alSym("mem"), -4096}},
+							[]any{alSym("ret"), 0},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("ns"), alSym("cns")},
+							[]any{
+								alSym("call-void"),
+								"rt_acr_madvise_inward",
+								alSym("ns"),
+								[]any{alSym("+"), alSym("ns"), alSym("size")},
+							},
+							[]any{alSym("sys-void"), alSym("munmap"), alSym("ns"), alSym("size")},
+						},
+						[]any{alSym("tc-store"), alSym("nursery-start"), alSym("mem")},
+						[]any{alSym("tc-store"), alSym("nursery-end"), []any{alSym("+"), alSym("mem"), alSym("next")}},
+						[]any{alSym("tc-store"), alSym("nursery-size"), alSym("next")},
+						[]any{alSym("ret"), alSym("mem")},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_nursery_unspill",
+			[]any{[]any{alSym("cns"), alSym("i64")}, []any{alSym("base_size"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("ns"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}}},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("=="), alSym("ns"), 0},
+						[]any{alSym("=="), alSym("ns"), alSym("cns")},
+					},
+					[]any{alSym("ret")},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("!="), []any{alSym("hp-get")}, alSym("ns")},
+						[]any{alSym("!="), []any{alSym("tc-load"), alSym("remset-count")}, 0},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}}},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 122904, 1},
+						[]any{alSym("call-void"), "rt_gc_entry"},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 122904, 0},
+					},
+				},
+				[]any{alSym("set!"), alSym("ns"), []any{alSym("tc-load"), alSym("nursery-start")}},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("=="), alSym("ns"), alSym("cns")},
+						[]any{alSym("!="), []any{alSym("hp-get")}, alSym("ns")},
+						[]any{alSym("!="), []any{alSym("tc-load"), alSym("remset-count")}, 0},
+					},
+					[]any{alSym("ret")},
+				},
+				[]any{
+					alSym("sys-void"),
+					alSym("munmap"),
+					alSym("ns"),
+					[]any{alSym("tc-load"), alSym("nursery-size")},
+				},
+				[]any{alSym("tc-store"), alSym("nursery-start"), alSym("cns")},
+				[]any{
+					alSym("tc-store"),
+					alSym("nursery-end"),
+					[]any{alSym("+"), alSym("cns"), alSym("base_size")},
+				},
+				[]any{alSym("tc-store"), alSym("nursery-size"), alSym("base_size")},
+				[]any{alSym("hp-set"), alSym("cns")},
+				[]any{alSym("hl-set"), []any{alSym("+"), alSym("cns"), alSym("base_size")}},
 			},
 		},
 	}
@@ -1198,16 +1404,6 @@ func xaAcrRtAbiParkEvac() any {
 							alSym("or"),
 							[]any{
 								alSym("!="),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 16},
-								alSym("cns"),
-							},
-							[]any{
-								alSym("!="),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 24},
-								[]any{alSym("+"), alSym("cns"), alSym("nsz")},
-							},
-							[]any{
-								alSym("!="),
 								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 120},
 								[]any{alSym("+"), alSym("cns"), alSym("nsz")},
 							},
@@ -1358,6 +1554,24 @@ func xaAcrRtAbiParkEvac() any {
 						},
 					},
 					[]any{
+						alSym("if"),
+						[]any{alSym("!="), []any{alSym("tc-load"), alSym("nursery-start")}, alSym("cns")},
+						[]any{alSym("call-void"), "rt_acr_nursery_unspill", alSym("cns"), alSym("nsz")},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("or"),
+							[]any{alSym("!="), []any{alSym("tc-load"), alSym("nursery-start")}, alSym("cns")},
+							[]any{
+								alSym("!="),
+								[]any{alSym("tc-load"), alSym("nursery-end")},
+								[]any{alSym("+"), alSym("cns"), alSym("nsz")},
+							},
+						},
+						[]any{alSym("ret")},
+					},
+					[]any{
 						alSym("let"),
 						[]any{
 							[]any{alSym("used"), alSym("i64"), []any{alSym("-"), []any{alSym("hp-get")}, alSym("cns")}},
@@ -1451,7 +1665,12 @@ func xaAcrRtAbiParkEvac() any {
 							[]any{
 								alSym("if"),
 								[]any{alSym("!="), alSym("os"), 0},
-								[]any{alSym("call-void"), "rt_gc_entry"},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 122904, 1},
+									[]any{alSym("call-void"), "rt_gc_entry"},
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tc")}, 122904, 0},
+								},
 								[]any{
 									alSym("let"),
 									[]any{
@@ -6137,6 +6356,7 @@ func xaAcrRtForms() any {
 			xaAcrRtCoreRoutines(),
 			xaAcrRtSchedRoutines(),
 			xaAcrRtAbiRoutines(),
+			xaAcrRtNurseryRoutines(),
 			xaAcrRtGateLinks(xaAcrLinksRoutines(), nil),
 			[]any{xaAirRtW1sRtGcRunFormFor(true)},
 		},
@@ -6169,6 +6389,8 @@ func xaAcrRtExpectedSigsW9b() any {
 		[]any{"rt_acr_old_pool_trim_idle", []any{"i64", "i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_old_pool_drain", nil, nil},
 		[]any{"rt_acr_gc_run", nil, nil},
+		[]any{"rt_acr_nursery_grow", []any{"i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_nursery_unspill", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_auxv_ehdr", nil, []any{"i64"}},
 		[]any{"rt_acr_vdso_cstr_eq", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_vdso_gnu_nsyms", []any{"i64"}, []any{"i64"}},
