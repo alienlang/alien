@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 87 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1239,6 +1239,23 @@ pub fn xa_ref_foreign_tabs(ifm: Val, lt: Val, ct: Val) -> Val {
     )
 }
 
+/// Type names (with arities) the sibling metas `ifm` declare, so the pass reads a foreign `Score` as a whole-program
+/// compile would: unseen, `(struct Wrap (x Score))` was spliced as two bare fields ("make-wrap expects 2 arguments").
+pub fn xa_ref_foreign_tnames(ifm: Val, acc: Val) -> Val {
+    if pairp(ifm).is_none() {
+        acc
+    } else {
+        let m = head(ifm);
+        let hd = if (pairp(m) && symbolp(head(m)) && pairp(tail(m)) && stringp(nth(1, m))) {
+            xa_ref_low(head(m))
+        } else {
+            ""
+        };
+        let ar = (if (hd == "__xa_type_meta") { xa_nth_safe(2, m) } else { (if al_truthy(&(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta"))) { (if numberp(xa_nth_safe(4, m)) { nth(4, m) } else { 0 }) } else { None }) });
+        xa_ref_foreign_tnames(tail(ifm), (if numberp(ar) { xa_avl_put(string_downcase(nth(1, m)), ar, acc) } else { acc }))
+    }
+}
+
 /// Copies every foreign alias's levels into the resolved table unless the unit resolved that name itself.
 pub fn xa_ref_add_foreign(names: Val, lt: Val, rtab: Val) -> Val {
     if names.is_none() {
@@ -1296,9 +1313,9 @@ pub fn xa_ref_foreign_split(names: Val, ct: Val, rec_p: Val, tnames: Val, acc: V
 /// every nested refined `let`, `bind` and `lambda` already lowered for the lambda pass, which never walks the checks it
 /// synthesizes. `tnr` is the type names carrying the raw record and container alias tables for the use-site hygiene walk
 /// (`xa-ref-hy-push-recal`), and `raw` the table with every predicate as written, which the unit's interface marks
-/// publish (`xa-ref-export-marks`).
-pub fn xa_ref_build_tabs(forms: Val, ft: Val) -> Val {
-    let tnames = xa_ref_collect_vars(forms, xa_ref_collect_tnames(forms, None));
+/// publish (`xa-ref-export-marks`). `ftn` seeds the type names with the sibling units' (`xa-ref-foreign-tnames`).
+pub fn xa_ref_build_tabs(forms: Val, ft: Val, ftn: Val) -> Val {
+    let tnames = xa_ref_collect_vars(forms, xa_ref_collect_tnames(forms, ftn));
     let col = xa_ref_collect_refs(forms, tnames, None, None, None);
     let lt = head(ft);
     let tab = (if lt.is_none() { nth(0, col) } else { xa_avl_put(" ?foreign", lt, nth(0, col)) });
@@ -1548,7 +1565,7 @@ pub fn xa_ref_export_marks(forms0: Val, ifm: Val) -> Val {
         (xa_ref_collect_ctr_aliases(forms0, None, None)).is_none()) {
         None
     } else {
-        let bt = xa_ref_build_tabs(forms0, ft);
+        let bt = xa_ref_build_tabs(forms0, ft, xa_ref_foreign_tnames(ifm, None));
         xa_ref_export_loop(forms0, nth(4, bt), nth(1, bt), None)
     }
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 26 effectful]
+// [Alien pure view (rust) | 48 fns, 0 structs | 27 effectful]
 // effects: sys-exec=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2465,6 +2465,65 @@ pub fn xat_check_p17a_xao_xif2(linker_bin: Val, comp: Val, td: Val) -> Val {
     )
 }
 
+/// Phase 17A XAO single-field checks for units the refinement pass rewrites (a sibling alias, a sibling refined alias,
+/// the unit's own refinement): a sibling-typed field stays one field and grouped `defstruct` lists are still unwrapped.
+// !caps: (!fs !exec)
+pub fn xat_check_p17a_xao_ref_fields(linker_bin: Val, comp: Val, td: Val) -> Val {
+    let xd = xat_path_join(td, "p17a_xao_ref_fields");
+    let u2 = xat_put_file(td, "p17a_ref_iface_u2.aln", "(struct Wrap (x Score))\n");
+    let its = xat_put_file(td, "p17a_ref_iface_items.aln", "((xif-meta (__xa_type_meta \"score\" 0 nil i64)))\n");
+    sys_mkdir(xd);
+    xat_first_err(
+        vec![
+            xat_checks(
+                _ok(
+                    comp("--call", "xa-xao-iface-with", "--aln-file-arg", u2, "--aln-file-arg", its, "--raw"),
+                    ("(__xa_struct_meta \"wrap\" 1 (1) 0 (i64) nil)")("S make-wrap 1 (def make-wrap ((x i64)) -> wrap nil)"),
+                    "Phase17A-xao-ref-iface-one-field"
+                )
+            ),
+            xat_p17ovr_case(linker_bin, comp, xd, "ref-foreign-fields", vec![
+                cons(
+                    "u1.aln",
+                    "(type Score i64)\n(struct Pt (x f64) (y f64))\n(data Sh (Circ (r i64)) (Sq (s i64)))\n(type Scs (vec i64))\n"
+                ),
+                cons(
+                    "u2.aln",
+                    concat("(struct H1 (p Pt))\n(struct H2 (s Sh))\n(defstruct H3 (x Score))\n(struct (H4 a) (x Score))\n(struct H5 (xs Scs))\n", "(def mk1 () -> H1 (make-h1 (make-pt 1.5 2.5)))\n(def mk2 () -> H2 (make-h2 (Circ 3)))\n(def mk3 () -> H3 (make-h3 4))\n", "(def mk4 () -> (H4 i64) (make-h4 5))\n(def mk5 () -> H5 (make-h5 (vec 1 2)))\n")
+                ),
+                cons(
+                    "u3.aln",
+                    "(def main () (list (pt-y (h1-p (mk1))) (match (h2-s (mk2)) ((Circ r) r) ((Sq s) s)) (h3-x (mk3)) (h4-x (mk4)) (len (h5-xs (mk5)))))\n"
+                )
+            ], None, "(2.5 3 4 5 2)"),
+            xat_p17ovr_case(linker_bin, comp, xd, "ref-foreign-refined", vec![
+                cons("u1.aln", "(type Pos (i64 p (> p 0)))\n(type Ps (vec (i64 p (> p 0))))\n"),
+                cons(
+                    "u2.aln",
+                    "(struct W (x Pos))\n(struct H (xs Ps))\n(def mk-w () -> W (make-w 5))\n(def mk-h () -> H (make-h (vec 1 2)))\n"
+                ),
+                cons("u3.aln", "(def main () (list (w-x (mk-w)) (len (h-xs (mk-h)))))\n")
+            ], None, "(5 2)"),
+            xat_p17ovr_case(linker_bin, comp, xd, "ref-local-foreign-struct", vec![
+                cons("u1.aln", "(struct Pt (x f64) (y f64))\n"),
+                cons(
+                    "u2.aln",
+                    "(struct Hold (p Pt))\n(def pos ((x (i64 q (> q 0)))) -> i64 x)\n(def mk-h () -> Hold (make-hold (make-pt 1.5 2.5)))\n"
+                ),
+                cons("u3.aln", "(def main () (pt-y (hold-p (mk-h))))\n")
+            ], None, "2.5"),
+            xat_p17ovr_case(linker_bin, comp, xd, "ref-grouped", vec![
+                cons("u1.aln", "(type Score i64)\n"),
+                cons(
+                    "u2.aln",
+                    "(defstruct R ((a Score) (b Score)))\n(defstruct P (x y))\n(def mk-r () -> R (make-r 1 2))\n(def mk-p () -> P (make-p 3 4))\n"
+                ),
+                cons("u3.aln", "(def main () (list (r-a (mk-r)) (r-b (mk-r)) (p-x (mk-p)) (p-y (mk-p))))\n")
+            ], None, "(1 2 3 4)")
+        ]
+    )
+}
+
 /// Check the installed macro definitions without embedding copies or relying on a later type error.
 // !caps: (!fs !exec)
 pub fn xat_check_p17_macro_validation(cli_bin: Val, comp: Val, libd: Val, td: Val) -> Val {
@@ -3081,6 +3140,7 @@ pub fn xat_run_phase17(cfg: Val, td: Val) -> Val {
                 xat_check_p16a_xao(linker_bin, comp, td),
                 xat_check_p17a_xao_ovr(linker_bin, comp, td),
                 xat_check_p17a_xao_xif2(linker_bin, comp, td),
+                xat_check_p17a_xao_ref_fields(linker_bin, comp, td),
                 xat_check_p17_neon_lib(cfg, cli_bin, comp, td),
                 xat_check_p16b(comp, td),
                 xat_check_o4r9_xao(cli_bin, comp, linker_bin, td),
@@ -3092,7 +3152,7 @@ pub fn xat_run_phase17(cfg: Val, td: Val) -> Val {
         || xat_pass(
             t0,
             "Phase 17",
-            concat("!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+", "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+", "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")
+            concat("!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02, refined-unit sibling-typed fields)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+", "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+", "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")
         )
     )
 }

@@ -3340,7 +3340,7 @@ def xa_ref_desugar_if(forms, ifm):
     if ((head(ft) is None) and (tail(ft) is None) and (xa_ref_needs_p(forms) is None)):
         return forms
     else:
-        bt = xa_ref_build_tabs(forms, ft)
+        bt = xa_ref_build_tabs(forms, ft, xa_ref_foreign_tnames(ifm, None))
         top = xa_ref_rw_top(forms, nth(0, bt), nth(1, bt), None)
         return xa_mpat_ref_mark(
             xa_ref_ctr_add_helpers(xa_ref_rw_lams(top, nth(2, bt), nth(3, bt), None)),
