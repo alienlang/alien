@@ -72,7 +72,7 @@ const GLYPH_MAP = {
 };
 const INSETS = [6, 3, 2, 1, 1, 0];
 
-function drawText3x5(buf32, x, y, sc, rgba, s) {
+function drawText3x5Clip(buf32, cx0, cy0, cx1, cy1, x, y, sc, rgba, s) {
   for (let i = 0; i < s.length; i++, x += sc * 4) {
     let ch = s.charCodeAt(i);
     if (ch >= 97 && ch <= 122) ch -= 32;
@@ -81,30 +81,34 @@ function drawText3x5(buf32, x, y, sc, rgba, s) {
     for (let r = 0; r < 5; r++)
       for (let c = 0; c < 3; c++)
         if ((m >> (14 - (r * 3 + c))) & 1)
-          fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x + c * sc, y + r * sc, x + (c + 1) * sc, y + (r + 1) * sc, rgba);
+          fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, x + c * sc, y + r * sc, x + (c + 1) * sc, y + (r + 1) * sc, rgba);
+  }
+}
+
+function paintFullFidelityRegion(buf32, cx0, cy0, cx1, cy1, cs) {
+  const body = "Deterministic Q4 grid layout and capability audit.";
+  fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, 0, 0, 1280, 720, 0xff16110e);
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i];
+    const x0 = c.x, y0 = c.y, x1 = x0 + c.w, y1 = y0 + c.h;
+    if (x1 <= cx0 || x0 >= cx1 || y1 <= cy0 || y0 >= cy1) continue;
+    fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, x0, y0 + 6, x1, y1 - 6, 0xff221b16);
+    for (let r = 0; r < 6; r++) {
+      const ins = INSETS[r];
+      fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, x0 + ins, y0 + r, x1 - ins, y0 + r + 1, 0xff221b16);
+      fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, x0 + ins, y1 - 1 - r, x1 - ins, y1 - r, 0xff221b16);
+    }
+    fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, x0, y0, x1, y0 + 1, 0xff3d3630);
+    fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, x0, y1 - 1, x1, y1, 0xff3d3630);
+    fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, x0, y0 + 1, x0 + 1, y1 - 1, 0xff3d3630);
+    fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, x1 - 1, y0 + 1, x1, y1 - 1, 0xff3d3630);
+    drawText3x5Clip(buf32, cx0, cy0, cx1, cy1, x0 + 10, y0 + 12, 2, 0xfff3ede6, c.title);
+    drawText3x5Clip(buf32, cx0, cy0, cx1, cy1, x0 + 10, y0 + 30, 2, 0xfff3ede6, body);
   }
 }
 
 function paintFullFidelity(buf32, cs) {
-  const body = "Deterministic Q4 grid layout and capability audit.";
-  fillRect(buf32, 1280, 720, 0, 0, 1280, 720, 0, 0, 1280, 720, 0xff16110e);
-  for (let i = 0; i < cs.length; i++) {
-    const c = cs[i];
-    const x0 = c.x, y0 = c.y, x1 = x0 + c.w, y1 = y0 + c.h;
-    if (x1 <= 0 || x0 >= 1280 || y1 <= 0 || y0 >= 720) continue;
-    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0, y0 + 6, x1, y1 - 6, 0xff221b16);
-    for (let r = 0; r < 6; r++) {
-      const ins = INSETS[r];
-      fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0 + ins, y0 + r, x1 - ins, y0 + r + 1, 0xff221b16);
-      fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0 + ins, y1 - 1 - r, x1 - ins, y1 - r, 0xff221b16);
-    }
-    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0, y0, x1, y0 + 1, 0xff3d3630);
-    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0, y1 - 1, x1, y1, 0xff3d3630);
-    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0, y0 + 1, x0 + 1, y1 - 1, 0xff3d3630);
-    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x1 - 1, y0 + 1, x1, y1 - 1, 0xff3d3630);
-    drawText3x5(buf32, x0 + 10, y0 + 12, 2, 0xfff3ede6, c.title);
-    drawText3x5(buf32, x0 + 10, y0 + 30, 2, 0xfff3ede6, body);
-  }
+  paintFullFidelityRegion(buf32, 0, 0, 1280, 720, cs);
 }
 
 function paintRegion(buf32, cx0, cy0, cx1, cy1, cs) {
@@ -163,6 +167,15 @@ for (let it = 0; it < 200; it++) {
 }
 const dDirty = Number(hr() - t3) / 200_000;
 
+const t3f = hr();
+for (let it = 0; it < 200; it++) {
+  for (let ty = 0; ty < 3; ty++)
+    for (let tx = 0; tx < 5; tx++)
+      if (th0[ty * 5 + tx] !== th1[ty * 5 + tx])
+        paintFullFidelityRegion(buf32, tx * 256, ty * 256, tx * 256 + 256, ty * 256 + 256, cards);
+}
+const dDirtyFull = Number(hr() - t3f) / 200_000;
+
 const t4 = hr();
 for (let it = 0; it < 50; it++) {
   const ctx = vm.createContext({ out: "" });
@@ -181,4 +194,4 @@ for (let it = 0; it < 10000; it++) {
 const dReact = Number(hr() - t5) / 10000;
 
 const rt = typeof Bun !== "undefined" ? "Bun-JSC" : "Node-V8";
-console.log(`${rt}: parse=${dParse.toFixed(0)} us | layout=${dLay.toFixed(0)} ns | paint720p=${dPaint.toFixed(0)} us | paintFull=${dPaintFull.toFixed(0)} us | dirtyTile=${dDirty.toFixed(0)} us | tabVmCtx=${dIso.toFixed(0)} us | reactive=${dReact.toFixed(0)} ns (sink=${sink})`);
+console.log(`${rt}: parse=${dParse.toFixed(0)} us | layout=${dLay.toFixed(0)} ns | paint720p=${dPaint.toFixed(0)} us | paintFull=${dPaintFull.toFixed(0)} us | dirtyTile=${dDirty.toFixed(0)} us | dirtyTileFull=${dDirtyFull.toFixed(0)} us | tabVmCtx=${dIso.toFixed(0)} us | reactive=${dReact.toFixed(0)} ns (sink=${sink})`);
