@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1360,6 +1360,36 @@ pub fn xa_be_wasm_shift(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -> Val 
     )
 }
 
+/// Detect signed overflow by shifting the wrapped product back, avoiding division for positive powers of two.
+pub fn xa_be_wasm_mul_pow2_ovf(ins: Val, k: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r = xa_be_wasm_op(head(xa_air_inst_args(ins)), 126, None, fx, mc, acc);
+    let ds = xa_air_inst_dsts(ins);
+    let x = fx.get("ta");
+    let p = fx.get("tc");
+    let a = xa_be_wasm_asm(head(r), ltee(x), i64(k), op(134), ltee(p), i64(k), op(135), lget(x), op(82));
+    let a1 = if tail(ds).is_none() {
+        xa_obj_wasm_drop(a)
+    } else {
+        xa_be_wasm_set(xa_air_v_dst_name(nth(1, ds)), 127, fx, a)
+    };
+    cons(xa_be_wasm_set(xa_air_v_dst_name(head(ds)), 126, fx, xa_obj_wasm_local_get(p, a1)), tail(r))
+}
+
+/// Avoid the generic multiply/divide overflow check for hot fixnum boxing and other constant shifts.
+pub fn xa_be_wasm_mul_ovf(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let b = nth(1, xa_air_inst_args(ins));
+    let k = if al_eq(xa_air_v_op_tag(b), sym("imm-i")) {
+        xa_air_opt_u64_pow2_exp(xa_air_v_op_arg1(b))
+    } else {
+        -1
+    };
+    if ((k > 0) && (k < 63)) {
+        xa_be_wasm_mul_pow2_ovf(ins, k, fx, mc, acc)
+    } else {
+        xa_be_wasm_ovf(ins, "mul", fx, mc, acc)
+    }
+}
+
 /// Lower overflow-checked and carry ops producing (result, flag).
 pub fn xa_be_wasm_ovf(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
@@ -2510,7 +2540,7 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
         "l.sar"(xa_be_wasm_shift(ins, "sar", fx, mc, acc)),
         "l.add.ovf"(xa_be_wasm_ovf(ins, "add", fx, mc, acc)),
         "l.sub.ovf"(xa_be_wasm_ovf(ins, "sub", fx, mc, acc)),
-        "l.mul.ovf"(xa_be_wasm_ovf(ins, "mul", fx, mc, acc)),
+        "l.mul.ovf"(xa_be_wasm_mul_ovf(ins, fx, mc, acc)),
         "l.add.c"(xa_be_wasm_ovf(ins, "addc", fx, mc, acc)),
         "l.sub.c"(xa_be_wasm_ovf(ins, "subc", fx, mc, acc)),
         "l.sdiv"(xa_be_wasm_divrem(ins, "sdiv", fx, mc, acc)),

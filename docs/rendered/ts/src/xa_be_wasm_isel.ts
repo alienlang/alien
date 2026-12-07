@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 222 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1387,6 +1387,28 @@ export function xaBeWasmShift(ins: unknown, kind: unknown, fx: unknown, mc: unkn
   return cons(xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaBeWasmWrap(dt, cons(opc, head(r1)))), tail(r1));
 }
 
+/** Detect signed overflow by shifting the wrapped product back, avoiding division for positive powers of two. */
+export function xaBeWasmMulPow2Ovf(ins: unknown, k: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
+  const r = xaBeWasmOp(head(xaAirInstArgs(ins)), 126n, null, fx, mc, acc);
+  const ds = xaAirInstDsts(ins);
+  const x = (fx.get("ta") ?? null);
+  const p = (fx.get("tc") ?? null);
+  const a = xaBeWasmAsm(head(r), ltee(x), i64(k), op(134n), ltee(p), i64(k), op(135n), lget(x), op(82n));
+  const a1 = ((tail(ds) === null) ? xaObjWasmDrop(a) : xaBeWasmSet(xaAirVDstName(nth(1n, ds)), 127n, fx, a));
+  return cons(xaBeWasmSet(xaAirVDstName(head(ds)), 126n, fx, xaObjWasmLocalGet(p, a1)), tail(r));
+}
+
+/** Avoid the generic multiply/divide overflow check for hot fixnum boxing and other constant shifts. */
+export function xaBeWasmMulOvf(ins: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
+  const b = nth(1n, xaAirInstArgs(ins));
+  const k = (al_eq(xaAirVOpTag(b), sym("imm-i")) ? xaAirOptU64Pow2Exp(xaAirVOpArg1(b)) : -1n);
+  if (((k > 0n) && (k < 63n))) {
+    return xaBeWasmMulPow2Ovf(ins, k, fx, mc, acc);
+  } else {
+    return xaBeWasmOvf(ins, "mul", fx, mc, acc);
+  }
+}
+
 /** Lower overflow-checked and carry ops producing (result, flag). */
 export function xaBeWasmOvf(ins: unknown, kind: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
@@ -2492,7 +2514,7 @@ export function xaBeWasmLowerInst(ins: unknown, bi: unknown, ii: unknown, fx: un
     "l.sar"(xaBeWasmShift(ins, "sar", fx, mc, acc)),
     "l.add.ovf"(xaBeWasmOvf(ins, "add", fx, mc, acc)),
     "l.sub.ovf"(xaBeWasmOvf(ins, "sub", fx, mc, acc)),
-    "l.mul.ovf"(xaBeWasmOvf(ins, "mul", fx, mc, acc)),
+    "l.mul.ovf"(xaBeWasmMulOvf(ins, fx, mc, acc)),
     "l.add.c"(xaBeWasmOvf(ins, "addc", fx, mc, acc)),
     "l.sub.c"(xaBeWasmOvf(ins, "subc", fx, mc, acc)),
     "l.sdiv"(xaBeWasmDivrem(ins, "sdiv", fx, mc, acc)),
