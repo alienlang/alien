@@ -12,6 +12,8 @@
 % -spec xrt_fmt_check_bench_files() -> list(string()).
 xrt_fmt_check_bench_files() ->
     [
+        "bench/mat_constit/alien_arm.aln",
+        "bench/mat_constit/run.aln",
         "bench/vib_rotor/alien_arm.aln",
         "bench/vib_rotor/run.aln",
         "bench/optics_ray/alien_arm.aln",
@@ -260,6 +262,8 @@ xrt_fmt_check_bench_files() ->
 % -spec xrt_fmt_check_test_files_a() -> list(any()).
 xrt_fmt_check_test_files_a() ->
     [
+        "tests/exp_mat_constit_test.aln",
+        "tests/exp_mat_constit_edge_test.aln",
         "tests/exp_vib_rotor_test.aln",
         "tests/exp_vib_rotor_edge_test.aln",
         "tests/exp_vib_rotor_review_test.aln",
@@ -814,6 +818,7 @@ xrt_wave1_exp_jobs_b() ->
         pkg_job("exp-sharm-optics-test", ["sharm_optics"]),
         pkg_job("exp-mvg-test", ["mvg"]),
         pkg_job("exp-mplan-test", ["mplan"]),
+        pkg_job("exp-mat-constit-test", ["mat_constit"]),
         pkg_job("exp-manifold-test", ["manifold"]),
         pkg_job("exp-bvp-colloc-test", ["bvp_colloc"]),
         pkg_job("exp-specfn-test", ["specfn"]),
