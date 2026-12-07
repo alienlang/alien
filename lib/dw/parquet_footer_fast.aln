@@ -72,15 +72,19 @@
                (if (fx< p1 0) -1 (skip-map s (skip-val s p1 end vt depth) end kt vt (fx- n 1) depth))))))
 
   (def- skip-struct ((s str) (p i64) (end i64) (prev i64) (depth i64)) -> i64
-    (if (or (fx< p 0) (fx>= p end) (fx<= depth 0)) -1
+    (if (or (fx< p 0) (fx>= p end) (fx<= depth 0))
+      -1
       (let ((h (byte s p)))
-        (if (fx= h 0) (fx+ p 1)
-          (let ((t0 (fxand h 15)) (d0 (fxshr h 4)))
-            (bind ((q i64) (fid i64)) (if (fx= d0 0) (rd-zz s (fx+ p 1) end) (values (fx+ p 1) (fx+ prev d0)))
-              (if (or (fx< q 0) (fx= t0 0)) -1
-                (if (or (fx= t0 1) (fx= t0 2))
-                  (skip-struct s q end fid depth)
-                  (skip-struct s (skip-val s q end t0 depth) end fid depth)))))))))
+        (if (fx= h 0)
+          (fx+ p 1)
+          (let ((t0 (fxand h 15))
+                (d0 (fxshr h 4)))
+            (bind ((q i64) (fid i64))
+              (if (fx= d0 0) (rd-zz s (fx+ p 1) end) (values (fx+ p 1) (fx+ prev d0)))
+              (cond
+                ((or (fx< q 0) (fx= t0 0)) -1)
+                ((or (fx= t0 1) (fx= t0 2)) (skip-struct s q end fid depth))
+                (t (skip-struct s (skip-val s q end t0 depth) end fid depth)))))))))
 
   ;; Read next struct field header -> (next-pos, field-id, wire-tag); wire-tag == 0 means STOP, next-pos < 0 error.
   (def- next-field ((s str) (p i64) (end i64) (prev i64)) -> (values i64 i64 i64)
@@ -175,9 +179,10 @@
         ((fx= tag 0)
          (let ((start (if (fx>= dict 0) (if (fx< dict doff) dict doff) doff)))
            (if (or (not (fx= pt (m/leaf-type leaf))) (fx< cod 0) (fx< cnt 0) (fx> cnt 1099511627776)
-                   (fx< csz 0) (and (fx> cnt 0) (fx= csz 0))
+                   (fx< rwsz 0) (fx< csz 0) (and (fx> cnt 0) (fx= csz 0))
                    (fx< start 4) (fx> start foff) (fx> csz (fx- foff start))
-                   (fx< doff start) (fx> (fx- doff start) csz))
+                   (fx< doff start) (fx> (fx- doff start) csz)
+                   (and (fx>= dict 0) (fx> (fx- dict start) csz)))
              (values -1 nil)
              (values q (m/make-chunk leaf cod cnt start (fx+ start csz) doff dict rwsz st nil -1)))))
         ((and (fx= fid 1) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz s q end) (parse-col-meta s q2 end fid leaf foff v cod cnt rwsz csz doff dict st)))
@@ -214,6 +219,13 @@
         (if (or (fx< q 0) (null ch)) (values -1 nil)
           (parse-rg-cols s q end (cdr ls) foff (cons ch acc))))))
 
+  ;; True when every non-repeated column chunk in `chs` declares exactly `rows` values.
+  (def- chunks-cnt-match-p ((chs (list m/Chunk)) (rows i64)) -> bool
+    (cond
+      ((null chs) t)
+      ((fx= (m/chunk-count (car chs)) rows) (chunks-cnt-match-p (cdr chs) rows))
+      (t nil)))
+
   ;; Parse RowGroup struct (fid 1=columns list, fid 2=total_byte_size, fid 3=num_rows).
   (def- parse-rg-fast ((s str) (p i64) (end i64) (prev i64) (ls (list m/Leaf)) (n-leaves i64) (foff i64)
                        (chs (list m/Chunk)) (has-chs bool) (rwsz i64) (rows i64)) -> (values i64 (? m/Group))
@@ -221,7 +233,8 @@
       (cond
         ((fx< q 0) (values -1 nil))
         ((fx= tag 0)
-         (if (or (not has-chs) (fx< rows 0) (fx> rows 1099511627776)) (values -1 nil)
+         (if (or (not has-chs) (fx< rows 0) (fx> rows 1099511627776) (fx< rwsz 0) (not (chunks-cnt-match-p chs rows)))
+           (values -1 nil)
            (values q (m/make-group rows (apply vec chs) rwsz))))
         ((and (fx= fid 1) (fx= tag 9))
          (if (fx>= q end) (values -1 nil)
@@ -271,16 +284,19 @@
                      (if (fx< q2 0) nil (parse-fmd-fast s q2 end fid foff ver root ls nl g0 t t1 cb)))))))))
         ((and (fx= fid 6) (fx= tag 8))
          (bind ((q2 i64) (cs (? str))) (rd-bin s q end)
-           (if (fx< q2 0) nil
+           (cond
+             ((fx< q2 0) nil)
              ;; Old parquet-mr < 1.2.9 needs PARQUET-816 pad -> defer to full parser!
-             (if (and (not (null cs)) (string-eq-at cs 0 "parquet-mr")) nil
-               (parse-fmd-fast s q2 end fid foff ver root ls nl gs has-gs tot cs)))))
+             ((and (not (null cs)) (string-eq-at cs 0 "parquet-mr")) nil)
+             (t
+              (parse-fmd-fast s q2 end fid foff ver root ls nl gs has-gs tot cs)))))
         ((or (fx= tag 1) (fx= tag 2)) (parse-fmd-fast s q end fid foff ver root ls nl gs has-gs tot cb))
         (t (parse-fmd-fast s (skip-val s q end tag 24) end fid foff ver root ls nl gs has-gs tot cb)))))
 
   ;; Fast zero-DOM Parquet footer parser (returns nil to seamlessly fall back to parquet_meta/open-footer-bytes).
   (def dw-pq-open-footer-fast ((footer str) (foff i64)) -> (? m/File)
-    (parse-fmd-fast footer 0 (len footer) 0 foff -1 nil nil 0 nil nil 0 nil))
+    (if (or (fx< foff 4) (fx<= (len footer) 0)) nil
+      (parse-fmd-fast footer 0 (len footer) 0 foff -1 nil nil 0 nil nil 0 nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Zero-Map Streaming V1 PageHeader + Direct Snappy/ZSTD PLAIN Column Decoder
@@ -331,10 +347,48 @@
          ((r/Err _) nil)))
       (t nil)))
 
+  ;; True when `ng` bit-width-1 bit-packed bytes at `buf[p..p+ng)` have all `rem` remaining bits set to 1.
+  (def- bp1-all-ones-p ((buf str) (p i64) (ng i64) (rem i64)) -> (values bool i64)
+    (cond
+      ((fx<= ng 0) (values t rem))
+      ((fx<= rem 0) (values nil 0))
+      ((fx>= rem 8)
+       (if (fx= (byte buf p) 255)
+         (bp1-all-ones-p buf (fx+ p 1) (fx- ng 1) (fx- rem 8))
+         (values nil 0)))
+      (t
+       (let ((mask (fx- (fxshl 1 rem) 1)))
+         (if (and (fx= ng 1) (fx= (fxand (byte buf p) mask) mask))
+           (values t 0)
+           (values nil 0))))))
+
+  ;; True when bit-width-1 RLE/bit-packed stream `buf[p..end)` proves all `rem` definition levels equal 1.
+  (def- rle1-all-ones-p ((buf str) (p i64) (end i64) (rem i64)) -> bool
+    (cond
+      ((fx<= rem 0) (fx= p end))
+      ((fx>= p end) nil)
+      (t
+       (bind ((q i64) (hdr i64)) (rd-uvar buf p end 0 0)
+         (cond
+           ((fx< q 0) nil)
+           ((fx= (fxand hdr 1) 0)
+            (let ((cnt (fxshr hdr 1)))
+              (if (and (fx> cnt 0) (fx<= cnt rem) (fx< q end) (fx= (byte buf q) 1))
+                (rle1-all-ones-p buf (fx+ q 1) end (fx- rem cnt))
+                nil)))
+           (t
+            (let ((ng (fxshr hdr 1)))
+              (if (or (fx<= ng 0) (fx> ng (fx- end q)))
+                nil
+                (bind ((ok bool) (rem2 i64)) (bp1-all-ones-p buf q ng rem)
+                  (if ok (rle1-all-ones-p buf (fx+ q ng) end rem2) nil))))))))))
+
   ;; Fast single-page V1 PLAIN non-null column chunk decoder (zero Thrift Map, zero page list, zero extra copy!).
-  ;; Returns nil if multi-page, dictionary, V2, CRC-checked, or non-PLAIN so caller falls back to full pqp/scan-chunk.
+  ;; Returns nil if multi-page, dictionary, V2, CRC-checked, nullable with nulls, or non-PLAIN so caller falls back to full pqp/scan-chunk.
   (def dw-pq-fast-decode-plain-chunk ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? c/DwColChunk)
-    (let* ((leaf (m/chunk-leaf ch)) (pty (m/leaf-type leaf)) (end (len raw-s))
+    (let* ((leaf (m/chunk-leaf ch))
+           (pty (m/leaf-type leaf))
+           (end (len raw-s))
            (elem-sz (cond
                       ((and (fx= pty 1) (match ty (s/DwI32 t) (s/DwDate32 t) (_ nil))) 4)
                       ((and (fx= pty 2) (match ty (s/DwI64 t) (_ nil))) 8)
@@ -344,22 +398,30 @@
               (not (fx= (m/leaf-rep leaf) 0)) (fx>= (m/chunk-dict ch) 0))
         nil
         (bind ((q i64) (kind i64) (raw i64) (csz i64) (nv i64) (enc i64) (de i64) (has-crc bool))
-              (parse-ph1 raw-s 0 end 0 -1 -1 -1 -1 -1 -1 nil)
+          (parse-ph1 raw-s 0 end 0 -1 -1 -1 -1 -1 -1 nil)
           (if (or (fx< q 0) has-crc (not (fx= kind 0)) (not (fx= enc 0)) (not (fx= nv rows))
                   (fx< csz 0) (fx> csz (fx- end q)) (fx< raw (fx* rows elem-sz)))
             nil
             (let ((ip (inflate-page-fast raw-s q (fx+ q csz) raw (m/chunk-codec ch))))
-              (if (null ip) nil
-                (let* ((buf (car ip)) (b0 (cdr ip)) (stop (fx+ b0 raw)) (ldef (m/leaf-def leaf))
+              (if (null ip)
+                nil
+                (let* ((buf (car ip))
+                       (b0 (cdr ip))
+                       (stop (fx+ b0 raw))
+                       (ldef (m/leaf-def leaf))
                        (vstart (cond
                                  ((fx= ldef 0) b0)
-                                 ((and (fx= de 3) (fx<= 4 (fx- stop b0)))
-                                  (let ((dl (bytes-u32-at buf b0)))
-                                    (if (fx<= dl (fx- stop (fx+ b0 4))) (fx+ (fx+ b0 4) dl) -1)))
+                                 ((and (fx= ldef 1) (fx= de 3) (fx<= 4 (fx- stop b0)))
+                                  (let ((dl (bytes-u32-at buf b0))
+                                        (d0 (fx+ b0 4)))
+                                    (if (and (fx<= dl (fx- stop d0))
+                                             (rle1-all-ones-p buf d0 (fx+ d0 dl) rows))
+                                      (fx+ d0 dl)
+                                      -1)))
                                  (t -1))))
-                  (if (or (fx< vstart 0) (not (fx= (fx- stop vstart) (fx* rows elem-sz))))
-                    nil
-                    (cond
-                      ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf vstart rows) nil))
-                      ((fx= pty 2) (c/ChunkI64 (bytes-to-i64-vec buf vstart rows) nil))
-                      (t (c/ChunkF64 (bytes-to-f64-vec buf vstart rows) nil)))))))))))))
+                  (cond
+                    ((or (fx< vstart 0) (not (fx= (fx- stop vstart) (fx* rows elem-sz))))
+                     nil)
+                    ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf vstart rows) nil))
+                    ((fx= pty 2) (c/ChunkI64 (bytes-to-i64-vec buf vstart rows) nil))
+                    (t (c/ChunkF64 (bytes-to-f64-vec buf vstart rows) nil))))))))))))

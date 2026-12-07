@@ -209,13 +209,34 @@
   (let ((j (string-find txt pat i)))
     (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
 
-;; Checks one function of the dump: `pat` occurs at least `lo` times, and `l.ult` exactly `ult` times (-1: any).
+;; True when block header line `hdr` belongs to a BCE-versioned fast loop or SIMD loop body (excluding `_lvd` dispatch).
+(def- fast-blk-p ((hdr str)) -> bool
+  (and (fx< (string-find hdr "_lvd" 0) 0)
+       (or (fx>= (string-find hdr "_lf" 0) 0) (fx>= (string-find hdr "_vec" 0) 0)
+           (fx>= (string-find hdr "_vb" 0) 0) (fx>= (string-find hdr "_ve" 0) 0))))
+
+;; Counts `(l.ult ` occurrences inside `_lf*` / `_vec*` / `_vb*` / `_ve*` blocks of AIR-L function text `ft`.
+(def- fast-loop-ults ((ft str) (pos i64) (acc i64)) -> i64
+  (let ((b (string-find ft "(block " pos)))
+    (if (fx< b 0)
+      acc
+      (let* ((nl (string-find ft "\n" b))
+             (nxt (string-find ft "(block " (fx+ b 7)))
+             (end (if (fx< nxt 0) (len ft) nxt))
+             (hdr (sub ft b (if (fx< nl 0) end nl)))
+             (n (if (fast-blk-p hdr) (count-of (sub ft b end) "(l.ult " 0 0) 0)))
+        (fast-loop-ults ft end (fx+ acc n))))))
+
+;; Checks one function of the dump: `pat` occurs >= `lo` times; `ult >= 0` checks total `l.ult` == `ult`,
+;; `ult == -2` checks fast/SIMD loop `l.ult` == 0, and `ult == -1` skips the `l.ult` count.
 (def- check-fn ((air str) (name str) (pat str) (lo i64) (ult i64) (label str)) -> i64 !io
   (let* ((ft (func-text air name))
          (n (count-of ft pat 0 0))
-         (u (count-of ft "(l.ult " 0 0)))
-    (report (and (fx>= n lo) (or (fx< ult 0) (fx= u ult))) (cat "ir: " label)
-            (cat (str n) (cat " x " (cat pat (cat ", l.ult x " (str u))))))))
+         (u (count-of ft "(l.ult " 0 0))
+         (fu (if (fx= ult -2) (fast-loop-ults ft 0 0) 0))
+         (uok (cond ((fx>= ult 0) (fx= u ult)) ((fx= ult -2) (fx= fu 0)) (t t))))
+    (report (and (fx>= n lo) uok) (cat "ir: " label)
+            (cat (str n) (cat " x " (cat pat (cat ", l.ult x " (cat (str u) (cat ", fast l.ult x " (str fu))))))))))
 
 ;; Emits the corpus AIR-L at -O2 and checks the per-loop shapes, then runs alien-ir-verify on the dump and source.
 (def- check-ir ((alien str) (irv str) (comp str) (src str) (work str)) -> i64 (!io !fs !exec)
@@ -224,12 +245,12 @@
     (if (not (fx= (at r 0) 0))
       (report nil "emit-air-l" (cat (at r 1) (at r 2)))
       (let ((air (read-file out)))
-        (fx+ (fx+ (check-fn air "vsum" "_lf0 (" 1 1 "vsum bounds check versioned away")
+        (fx+ (fx+ (check-fn air "vsum" "_lf0 (" 1 -2 "vsum bounds check versioned away")
                   (fx+ (check-fn air "vsumov" "_lf0 (" 1 1 "vsumov (overflow-checked +) versioned")
-                       (check-fn air "vfind" "_lf0 (" 1 1 "vfind early-exit loop versioned")))
-             (fx+ (fx+ (check-fn air "bscan" "_vec0 (" 1 -1 "bscan fast loop 16-wide SIMD vectorized")
+                       (check-fn air "vfind" "_lf0 (" 1 -2 "vfind early-exit loop versioned")))
+             (fx+ (fx+ (check-fn air "bscan" "_vec0 (" 1 -2 "bscan fast loop 16-wide SIMD vectorized")
                        (check-fn air "sumsq" "_lu3 (" 1 0 "sumsq unrolled 4x"))
-                  (fx+ (fx+ (check-fn air "strided" "lv_q_" 1 1 "strided index strength-reduced")
+                  (fx+ (fx+ (check-fn air "strided" "lv_q_" 1 -2 "strided index strength-reduced")
                             (check-fn air "wrapmul" "lv_q_" 1 0 "wrapping product strength-reduced"))
                        (check-irv irv comp out src))))))))
 

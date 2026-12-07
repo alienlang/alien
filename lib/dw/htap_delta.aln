@@ -40,12 +40,18 @@
                          (c/dwtable-total-rows base)
                          th)))
 
-  ;; Schema compatibility and row-length check between table schema and one chunk (fail-closed!).
+  ;; True when optional validity bitmap `bm` has enough 56-bit words to cover `rows`.
+  (def- valid-len-ok-p ((bm (? i64-vec)) (rows i64)) -> bool
+    (if (null bm) t (fx>= (i64-vec-len bm) (c/dw-valid-words rows))))
+
+  ;; Schema compatibility, bitmap bounds, and row-length check between table schema and one chunk (fail-closed!).
   (def- stripe-cols-match-p ((sc s/DwSchema) (ch c/DwChunk) (i i64) (nc i64)) -> bool
     (if (fx>= i nc) t
       (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) i)))
-            (cc (pvec-ref (c/dwchunk-cols ch) i)))
-        (let ((ok (and (fx= (c/dw-col-len cc) (c/dwchunk-rows ch))
+            (cc (pvec-ref (c/dwchunk-cols ch) i))
+            (rows (c/dwchunk-rows ch)))
+        (let ((ok (and (fx= (c/dw-col-len cc) rows)
+                       (valid-len-ok-p (c/dw-col-valid cc) rows)
                        (match ty
                          (s/DwI64 (match cc ((c/ChunkI64 _ _) t) (_ nil)))
                          (s/DwI32 (match cc ((c/ChunkI32 _ _) t) (_ nil)))
@@ -58,7 +64,11 @@
                          (s/DwStrDict (match cc ((c/ChunkStrDict _ _ _) t) (_ nil)))
                          (s/DwStrView (match cc ((c/ChunkStrView _ _ _ _) t) (_ nil)))
                          (s/DwBytes (match cc ((c/ChunkBytes _ _ _) t) (_ nil)))
-                         ((s/DwFixedF32 dim) (match cc ((c/ChunkFixedF32 d _ _) (fx= d dim)) (_ nil)))
+                         ((s/DwFixedF32 dim)
+                          (match cc
+                            ((c/ChunkFixedF32 d data _)
+                             (and (fx= d dim) (fx> dim 0) (fx= (f32-vec-len data) (fx* rows dim))))
+                            (_ nil)))
                          (s/DwListI64 (match cc ((c/ChunkListI64 _ _ _) t) (_ nil)))
                          (_ nil)))))
           (if ok (stripe-cols-match-p sc ch (fx+ i 1) nc) nil)))))
@@ -84,20 +94,54 @@
   (def- append-stripes-pv ((src (pvec c/DwStripe)) (i i64) (n i64) (dst (pvec c/DwStripe))) -> (pvec c/DwStripe)
     (if (fx>= i n) dst (append-stripes-pv src (fx+ i 1) n (pvec-push dst (pvec-ref src i)))))
 
+  ;; True when schema `sc` has any column type (`DwFixedF32`/`DwListI64`) without a row-major `DwVal` form.
+  (def- schema-has-nonrow-col-p ((sc s/DwSchema) (i i64) (nc i64)) -> bool
+    (if (fx>= i nc) nil
+      (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) i))))
+        (match ty
+          ((s/DwFixedF32 _) t)
+          (s/DwListI64 t)
+          (_ (schema-has-nonrow-col-p sc (fx+ i 1) nc))))))
+
+  ;; Append chunks[i..n) onto dst.
+  (def- append-chunks-pv ((chs (pvec c/DwChunk)) (i i64) (n i64) (dst (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= i n) dst (append-chunks-pv chs (fx+ i 1) n (pvec-push dst (pvec-ref chs i)))))
+
+  ;; Flatten all chunks across delta stripes[si..ns) into one chunk vector without row-major conversion.
+  (def- collect-delta-chunks ((sts (pvec c/DwStripe)) (si i64) (ns i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= si ns) acc
+      (let ((chs (c/dwstripe-chunks (pvec-ref sts si))))
+        (collect-delta-chunks sts (fx+ si 1) ns (append-chunks-pv chs 0 (pvec-len chs) acc)))))
+
+  ;; Slice chunks[lo..hi) into a new persistent vector.
+  (def- slice-chunks-pv ((chs (pvec c/DwChunk)) (lo i64) (hi i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= lo hi) acc (slice-chunks-pv chs (fx+ lo 1) hi (pvec-push acc (pvec-ref chs lo)))))
+
+  ;; Pack raw column chunks into <= 32-chunk stripes with refreshed zone maps, preserving non-row column types.
+  (def- pack-chunks->stripes ((tbl i64-vec) (sc s/DwSchema) (chs (pvec c/DwChunk)) (i i64) (n i64)
+                              (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+    (if (fx>= i n) acc
+      (let* ((end (let ((e (fx+ i 32))) (if (fx> e n) n e)))
+             (sub (slice-chunks-pv chs i end (pvec-empty))))
+        (pack-chunks->stripes tbl sc chs end n (pvec-push acc (c/dw-stripe-from-chunks tbl sc sub 0))))))
+
   ;; Convert a list of typed rows into a persistent vector for table construction.
   (def- rows-list->pvec ((rs (list (pvec s/DwVal))) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
     (if (null rs) acc (rows-list->pvec (cdr rs) (pvec-push acc (car rs)))))
 
-  ;; Compact all pending delta stripes by repacking rows cleanly through `dw-build-table-from-rows`
-  ;; (guarantees valid 2,048-row chunk layout & reconciled StrDict dictionaries for ALNDW1 persistence!).
+  ;; Compact all pending delta stripes into packed base stripes (row-repacking scalar/string tables for 2,048-row
+  ;; layout & reconciled StrDict dictionaries, and chunk-packing tables with FixedF32/ListI64 columns losslessly).
   (def dw-delta-compact ((dt DwDeltaTable)) -> DwDeltaTable
     (let ((ds (dwdeltatable-delta-stripes dt)))
       (if (fx= (pvec-len ds) 0) dt
         (let* ((sc (dwdeltatable-schema dt))
-               (delta-tb (c/dw-table-from-stripes sc ds))
-               (rows-pv (rows-list->pvec (re/dw-table->rows delta-tb) (pvec-empty)))
-               (packed-tb (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows-pv 0))
-               (packed (c/dwtable-stripes packed-tb))
+               (packed (if (schema-has-nonrow-col-p sc 0 (s/dw-schema-col-count sc))
+                         (let ((chs (collect-delta-chunks ds 0 (pvec-len ds) (pvec-empty))))
+                           (pack-chunks->stripes (s/dw-sbbf-make-table) sc chs 0 (pvec-len chs) (pvec-empty)))
+                         (let* ((delta-tb (c/dw-table-from-stripes sc ds))
+                                (rows-pv (rows-list->pvec (re/dw-table->rows delta-tb) (pvec-empty)))
+                                (packed-tb (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows-pv 0)))
+                           (c/dwtable-stripes packed-tb))))
                (merged (append-stripes-pv packed 0 (pvec-len packed) (dwdeltatable-base-stripes dt))))
           (make-dwdeltatable sc merged (pvec-empty)
                              (dwdeltatable-watermark-lsn dt)
@@ -135,27 +179,28 @@
                                 (if (fx> (c/dwstripe-rows st) 0) (pvec-push ds st) ds)
                                 (fx+ added (c/dwstripe-rows st)))))))
 
-  (def dw-delta-ingest-rows ((dt DwDeltaTable) (new-lsn i64) (rows (list (pvec s/DwVal))))
-                            -> (res/Result DwDeltaTable s/DwErr)
-    (if (fx<= new-lsn (dwdeltatable-watermark-lsn dt))
-      (res/Err (s/DwErrInvalidArg "htap_delta: non-monotonic LSN"))
-      (if (null rows)
-        (res/Ok (make-dwdeltatable (dwdeltatable-schema dt) (dwdeltatable-base-stripes dt)
-                                   (dwdeltatable-delta-stripes dt) new-lsn
-                                   (dwdeltatable-total-rows dt) (dwdeltatable-compact-thresh dt)))
-        (let* ((sc (dwdeltatable-schema dt))
-               (tb (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (rows-list->pvec rows (pvec-empty)) 0))
-               (ss (c/dwtable-stripes tb)))
-          (match (append-valid-stripes sc ss 0 (pvec-len ss) (dwdeltatable-delta-stripes dt) 0)
-            ((res/Err e) (res/Err e))
-            ((res/Ok pr)
-             (let* ((ds1 (car pr))
-                    (dt1 (make-dwdeltatable sc (dwdeltatable-base-stripes dt) ds1 new-lsn
-                                            (fx+ (dwdeltatable-total-rows dt) (cdr pr))
-                                            (dwdeltatable-compact-thresh dt))))
-               (res/Ok (if (fx>= (pvec-len ds1) (dwdeltatable-compact-thresh dt))
-                         (dw-delta-compact dt1)
-                         dt1)))))))))
+  (def dw-delta-ingest-rows ((dt DwDeltaTable) (new-lsn i64) (rows (list (pvec s/DwVal)))) -> (res/Result DwDeltaTable s/DwErr)
+    (cond
+      ((fx<= new-lsn (dwdeltatable-watermark-lsn dt))
+       (res/Err (s/DwErrInvalidArg "htap_delta: non-monotonic LSN")))
+      ((null rows)
+       (res/Ok (make-dwdeltatable (dwdeltatable-schema dt) (dwdeltatable-base-stripes dt)
+                                  (dwdeltatable-delta-stripes dt) new-lsn
+                                  (dwdeltatable-total-rows dt) (dwdeltatable-compact-thresh dt))))
+      (t
+       (let* ((sc (dwdeltatable-schema dt))
+              (tb (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (rows-list->pvec rows (pvec-empty)) 0))
+              (ss (c/dwtable-stripes tb)))
+         (match (append-valid-stripes sc ss 0 (pvec-len ss) (dwdeltatable-delta-stripes dt) 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let* ((ds1 (car pr))
+                   (dt1 (make-dwdeltatable sc (dwdeltatable-base-stripes dt) ds1 new-lsn
+                                           (fx+ (dwdeltatable-total-rows dt) (cdr pr))
+                                           (dwdeltatable-compact-thresh dt))))
+              (res/Ok (if (fx>= (pvec-len ds1) (dwdeltatable-compact-thresh dt))
+                        (dw-delta-compact dt1)
+                        dt1)))))))))
 
   ;; O(1) immutable analytical snapshot combining base + delta stripes pinned at `watermark-lsn`!
   (def dw-delta-snapshot ((dt DwDeltaTable)) -> c/DwTable

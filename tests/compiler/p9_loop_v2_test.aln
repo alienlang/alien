@@ -204,13 +204,34 @@
   (let ((j (string-find txt pat i)))
     (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
 
-;; Checks one function of the AIR-L dump: `pat` occurs >= `lo` times and `l.ult` == `ult` (-1: any).
+;; True when block header line `hdr` belongs to a BCE-versioned fast loop or SIMD loop body (excluding `_lvd` dispatch).
+(def- fast-blk-p ((hdr str)) -> bool
+  (and (fx< (string-find hdr "_lvd" 0) 0)
+       (or (fx>= (string-find hdr "_lf" 0) 0) (fx>= (string-find hdr "_vec" 0) 0)
+           (fx>= (string-find hdr "_vb" 0) 0) (fx>= (string-find hdr "_ve" 0) 0))))
+
+;; Counts `(l.ult ` occurrences inside `_lf*` / `_vec*` / `_vb*` / `_ve*` blocks of AIR-L function text `ft`.
+(def- fast-loop-ults ((ft str) (pos i64) (acc i64)) -> i64
+  (let ((b (string-find ft "(block " pos)))
+    (if (fx< b 0)
+      acc
+      (let* ((nl (string-find ft "\n" b))
+             (nxt (string-find ft "(block " (fx+ b 7)))
+             (end (if (fx< nxt 0) (len ft) nxt))
+             (hdr (sub ft b (if (fx< nl 0) end nl)))
+             (n (if (fast-blk-p hdr) (count-of (sub ft b end) "(l.ult " 0 0) 0)))
+        (fast-loop-ults ft end (fx+ acc n))))))
+
+;; Checks one function of the AIR-L dump: `pat` occurs >= `lo` times; `ult >= 0` checks total `l.ult` == `ult`,
+;; `ult == -2` checks fast/SIMD loop `l.ult` == 0, and `ult == -1` skips the `l.ult` count.
 (def- check-fn ((air str) (name str) (pat str) (lo i64) (ult i64) (label str)) -> i64 !io
   (let* ((ft (func-text air name))
          (n (count-of ft pat 0 0))
-         (u (count-of ft "(l.ult " 0 0)))
-    (report (and (fx>= n lo) (or (fx< ult 0) (fx= u ult))) (cat "ir: " label)
-            (cat (str n) (cat " x " (cat pat (cat ", l.ult x " (str u))))))))
+         (u (count-of ft "(l.ult " 0 0))
+         (fu (if (fx= ult -2) (fast-loop-ults ft 0 0) 0))
+         (uok (cond ((fx>= ult 0) (fx= u ult)) ((fx= ult -2) (fx= fu 0)) (t t))))
+    (report (and (fx>= n lo) uok) (cat "ir: " label)
+            (cat (str n) (cat " x " (cat pat (cat ", l.ult x " (cat (str u) (cat ", fast l.ult x " (str fu))))))))))
 
 ;; Emits -O2 AIR-L and checks affine BCE + 128-bit SIMD IR shapes, plus alien-ir-verify.
 (def- check-ir ((alien str) (irv str) (comp str) (src str) (work str)) -> i64 (!io !fs !exec)
@@ -220,22 +241,22 @@
       (report nil "emit-air-l" (cat (at r 1) (at r 2)))
       (let ((air (read-file out)))
         (fx+
-          (fx+ (check-fn air "stencil" "_lf0 (" 1 3 "stencil i-1/i/i+1 all 3 BCE versioned")
-               (fx+ (check-fn air "revsum" "_lf0 (" 1 1 "revsum n-1-i BCE versioned")
-                    (fx+ (check-fn air "stride4" "_lf0 (" 1 1 "stride4 i*4+k BCE versioned")
-                         (check-fn air "mat-row" "_lf0 (" 1 1 "mat-row r*cols+c BCE versioned"))))
-          (fx+ (fx+ (check-fn air "isum" "(v.add " 1 1 "isum 2-wide v2i64 SIMD")
-                    (fx+ (check-fn air "ixor" "(v.xor " 1 1 "ixor 2-wide v2i64 SIMD")
-                         (fx+ (check-fn air "iand" "(v.and " 1 1 "iand 2-wide v2i64 SIMD")
-                              (check-fn air "ior" "(v.or " 1 1 "ior 2-wide v2i64 SIMD"))))
-               (fx+ (fx+ (check-fn air "bcount" "(v.cmpeq " 1 -1 "bcount 16-wide v16i8 SIMD")
-                         (fx+ (check-fn air "fadd-m" "(v.add " 1 -1 "fadd-m 2-wide v2f64 SIMD")
-                              (fx+ (check-fn air "fsub-m" "(v.sub " 1 -1 "fsub-m 2-wide v2f64 SIMD")
-                                   (check-fn air "fmul-m" "(v.mul " 1 -1 "fmul-m 2-wide v2f64 SIMD"))))
-                    (fx+ (fx+ (check-fn air "faxpy-m" "(v.mul " 1 -1 "faxpy-m 2-wide v2f64 SIMD")
-                              (fx+ (check-fn air "bxor-m" "(v.xor " 1 -1 "bxor-m 16-wide v16i8 SIMD")
-                                   (fx+ (check-fn air "band-m" "(v.and " 1 -1 "band-m 16-wide v16i8 SIMD")
-                                        (check-fn air "bor-m" "(v.or " 1 -1 "bor-m 16-wide v16i8 SIMD"))))
+          (fx+ (check-fn air "stencil" "_lf0 (" 1 -2 "stencil i-1/i/i+1 all 3 BCE versioned")
+               (fx+ (check-fn air "revsum" "_lf0 (" 1 -2 "revsum n-1-i BCE versioned")
+                    (fx+ (check-fn air "stride4" "_lf0 (" 1 -2 "stride4 i*4+k BCE versioned")
+                         (check-fn air "mat-row" "_lf0 (" 1 -2 "mat-row r*cols+c BCE versioned"))))
+          (fx+ (fx+ (check-fn air "isum" "(v.add " 1 -2 "isum 2-wide v2i64 SIMD")
+                    (fx+ (check-fn air "ixor" "(v.xor " 1 -2 "ixor 2-wide v2i64 SIMD")
+                         (fx+ (check-fn air "iand" "(v.and " 1 -2 "iand 2-wide v2i64 SIMD")
+                              (check-fn air "ior" "(v.or " 1 -2 "ior 2-wide v2i64 SIMD"))))
+               (fx+ (fx+ (check-fn air "bcount" "(v.cmpeq " 1 -2 "bcount 16-wide v16i8 SIMD")
+                         (fx+ (check-fn air "fadd-m" "(v.add " 1 -2 "fadd-m 2-wide v2f64 SIMD")
+                              (fx+ (check-fn air "fsub-m" "(v.sub " 1 -2 "fsub-m 2-wide v2f64 SIMD")
+                                   (check-fn air "fmul-m" "(v.mul " 1 -2 "fmul-m 2-wide v2f64 SIMD"))))
+                    (fx+ (fx+ (check-fn air "faxpy-m" "(v.mul " 1 -2 "faxpy-m 2-wide v2f64 SIMD")
+                              (fx+ (check-fn air "bxor-m" "(v.xor " 1 -2 "bxor-m 16-wide v16i8 SIMD")
+                                   (fx+ (check-fn air "band-m" "(v.and " 1 -2 "band-m 16-wide v16i8 SIMD")
+                                        (check-fn air "bor-m" "(v.or " 1 -2 "bor-m 16-wide v16i8 SIMD"))))
                          (fx+ (report (fx= (count-of (func-text air "hdr-fx") "(v.add " 0 0) 0)
                                       "ir: hdr-fx impure header not vectorized" "unexpected v.add in hdr-fx")
                               (check-irv irv comp out src))))))))))
