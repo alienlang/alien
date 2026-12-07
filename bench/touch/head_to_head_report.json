@@ -52,7 +52,20 @@
     "alienpic_ambc_gzip_bytes": 9910,
     "app_glue_css_gzip_bytes": 5945,
     "cold_shell_total_gzip_bytes": 79025,
-    "wasm_static_stack_audit_bytes": 12688
+    "wasm_static_stack_audit_bytes": 12688,
+    "direct_wasm32_aot": {
+      "compiler": "lib/exp/touch/aot_wasm32.aln (zero clang, --caps none --strict-types)",
+      "aot_core_wasm_raw_bytes": 72617,
+      "aot_core_wasm_gzip9_bytes": 32338,
+      "alienpic_aot_wasm_raw_bytes": 61677,
+      "alienpic_aot_wasm_gzip9_bytes": 16093,
+      "combined_core_plus_alienpic_gzip9_bytes": 48431,
+      "counter_aot_wasm_gzip9_bytes": 1222,
+      "node_v24_ambp_parity": "5/5 exact + 6/6 WebAssembly.validate",
+      "bun_1_3_ambp_parity": "5/5 exact + 6/6 WebAssembly.validate",
+      "node_v24_alienpic_speedup_vs_wasm_vm": 1.43,
+      "node_v24_counter_speedup_vs_wasm_vm": 1.53
+    }
   },
   "direct_arm64_aot": {
     "in_process_macho_p50_us": 11,
