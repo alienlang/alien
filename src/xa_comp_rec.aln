@@ -917,7 +917,7 @@
         ((xa-rec-type-p x) (xa-rec-ref-scan-loop (xa-rec-ref-scan-items (cdr x) (cdr stk)) (+ n 1)))
         ((and (pairp x) (xa-proper-list-p x) (equal (xa-list-len x) 2) (xa-rec-sym-is-p (car x) "?"))
          (xa-rec-ref-scan-loop (cons (nth 1 x) (cdr stk)) (+ n 1)))
-        ((and (pairp x) (xa-proper-list-p x) (>= (xa-list-len x) 3) (> n 0)) t)
+        ((and (> n 0) (xa-ref-spec-maybe-p x)) t)
         (t (xa-rec-ref-scan-loop (cdr stk) (+ n 1)))))))
 
 ;; Pushes the field type of every `(:k T)` / `(:k :opt T)` item of a record form onto `stk`.

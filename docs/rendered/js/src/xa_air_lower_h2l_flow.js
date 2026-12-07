@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 219 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -283,13 +283,22 @@ function xaAirH2lMpEdgesArityP(edges, np) {
   }
 }
 
+/** Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing. */
+function xaAirH2lMpEdgesVecs(edges, acc) {
+  if ((edges === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirH2lMpEdgesVecs(tail(edges), cons(xaAirListToVec(tail(head(edges))), acc));
+  }
+}
+
 /**
- * Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
- * that no instruction operand names and whose recorded edges all pass one argument per param.
+ * Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
+ * non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
  */
 function xaAirH2lMpCands(blocks, b, nb, emap, irefs, acc) {
   if ((b >= nb)) {
-    return acc;
+    return reverse(acc);
   } else {
     const blk = al_vec_ref(blocks, b);
     const bname = xaAirBlkName(blk);
@@ -308,7 +317,7 @@ function xaAirH2lMpCands(blocks, b, nb, emap, irefs, acc) {
         )
         : null
     );
-    return xaAirH2lMpCands(blocks, al_wrap((b + 1n)), nb, emap, irefs, (al_truthy(ok) ? cons([bname, ps, edges], acc) : acc));
+    return xaAirH2lMpCands(blocks, al_wrap((b + 1n)), nb, emap, irefs, (al_truthy(ok) ? cons([bname, ps, xaAirH2lMpEdgesVecs(edges, null)], acc) : acc));
   }
 }
 
@@ -407,12 +416,15 @@ function xaAirH2lMpArgKind(a, kindMap, cset, pk) {
       } else {
         return ck;
       }
-    } else if (al_truthy(xaSbHasP(vn, pk))) {
-      return xaSbGetVal(vn, pk);
-    } else if (al_truthy(xaSbHasP(vn, cset))) {
-      return sym("top");
     } else {
-      return sym("none");
+      const p = xaSbGetVal(vn, pk);
+      if ((!(p === null))) {
+        return p;
+      } else if (al_truthy(xaSbHasP(vn, cset))) {
+        return sym("top");
+      } else {
+        return sym("none");
+      }
     }
   } else {
     return sym("none");
@@ -441,18 +453,18 @@ function xaAirH2lMpMeet(acc, k) {
   }
 }
 
-/** Meet of argument j over every edge. */
+/** Meet of argument j over every edge argument vector. */
 function xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, acc) {
   if (((edges === null) || al_eq(acc, sym("none")))) {
     return acc;
   } else {
-    return xaAirH2lMpEdgesMeet(tail(edges), j, kindMap, cset, pk, xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(nth(j, tail(head(edges))), kindMap, cset, pk)));
+    return xaAirH2lMpEdgesMeet(tail(edges), j, kindMap, cset, pk, xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(al_vec_ref(head(edges), j), kindMap, cset, pk)));
   }
 }
 
 /**
  * Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
- * kind -> none).
+ * kind -> none), so params already at `'none` are skipped immediately.
  */
 function xaAirH2lMpUpdateParams(ps, j, edges, kindMap, cset, pk, changed) {
   if ((ps === null)) {
@@ -462,12 +474,17 @@ function xaAirH2lMpUpdateParams(ps, j, edges, kindMap, cset, pk, changed) {
     if ((!(al_truthy(xaSbHasP(pnm, cset))))) {
       return xaAirH2lMpUpdateParams(tail(ps), al_wrap((j + 1n)), edges, kindMap, cset, pk, changed);
     } else {
-      const cur = (al_truthy(xaSbHasP(pnm, pk)) ? xaSbGetVal(pnm, pk) : sym("top"));
-      const nk = xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, sym("top"));
-      if ((al_eq(nk, sym("top")) || al_equal(nk, cur))) {
+      const cur0 = xaSbGetVal(pnm, pk);
+      if (al_eq(cur0, sym("none"))) {
         return xaAirH2lMpUpdateParams(tail(ps), al_wrap((j + 1n)), edges, kindMap, cset, pk, changed);
       } else {
-        return xaAirH2lMpUpdateParams(tail(ps), al_wrap((j + 1n)), edges, kindMap, cset, xaSbPut(pnm, nk, pk), true);
+        const cur = ((cur0 === null) ? sym("top") : cur0);
+        const nk = xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, sym("top"));
+        if ((al_eq(nk, sym("top")) || al_equal(nk, cur))) {
+          return xaAirH2lMpUpdateParams(tail(ps), al_wrap((j + 1n)), edges, kindMap, cset, pk, changed);
+        } else {
+          return xaAirH2lMpUpdateParams(tail(ps), al_wrap((j + 1n)), edges, kindMap, cset, xaSbPut(pnm, nk, pk), true);
+        }
       }
     }
   }

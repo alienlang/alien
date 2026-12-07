@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -500,7 +500,7 @@ func xaBorBuildExt(ks any, globs any, funs any, utbl0 any, utbl any) any {
 		return utbl
 	} else {
 		k := alHead(ks)
-		if (stringp(k) && (alLen(k) >= 6) && alEqual(alSub(k, 0, 5), " ?xb ")) {
+		if (stringp(k) && (alLen(k) >= 6) && alTruthy(stringEqAt(k, 0, " ?xb "))) {
 			nm := alSub(k, 5, alLen(k))
 			vhit := xaSbGet(k, globs)
 			bmask := func() any { if (vhit == nil) { return 0 }; return alTail(vhit) }()
@@ -644,7 +644,7 @@ func xaBorCollectBchk(ks any, globs any, acc any) any {
 		return acc
 	} else {
 		k := alHead(ks)
-		if (stringp(k) && (alLen(k) >= 6) && alEqual(alSub(k, 0, 5), " ?xb ")) {
+		if (stringp(k) && (alLen(k) >= 6) && alTruthy(stringEqAt(k, 0, " ?xb "))) {
 			vhit := xaSbGet(k, globs)
 			bm := func() any { if (vhit == nil) { return 0 }; return alTail(vhit) }()
 			return xaBorCollectBchk(
@@ -743,6 +743,31 @@ func xaBorExpParamTys(ps any, ctx any, acc any) any {
 			ctx,
 			func() any { if pairp(p) { return alCons(xaTrExpTy(alTail(p), nil, ctx), acc) }; return acc }(),
 		)
+	}
+}
+
+// 60-bit borrow mask of `fname` in uniqueness table `ut` (0 when `ut` is nil or `fname` has no `&` parameters).
+func xaBorUtblBmask(fname any, ut any) any {
+	if (ut == nil) {
+		return 0
+	} else {
+		uhit := xaUqUtblGet(fname, ut)
+		if (pairp(uhit) && pairp(alTail(uhit)) && pairp(alHead(alTail(uhit)))) {
+			return xaBorMask(alHead(alTail(uhit)), 0, 0)
+		} else {
+			return 0
+		}
+	}
+}
+
+// Returns `cmod` with cross-unit ` ?xu`/` ?xb` masks merged into its uniqueness table (a no-op when absent).
+func xaBorCmodWithExt(cmod any) any {
+	ut0 := xaCmodUtbl(cmod)
+	ut1 := xaUqBuildTbl(xaCmodXcmfuns(cmod), ut0, xaCmodXcmglobs(cmod))
+	if alEq(ut1, ut0) {
+		return cmod
+	} else {
+		return xaCmodSetUtbl(cmod, ut1)
 	}
 }
 

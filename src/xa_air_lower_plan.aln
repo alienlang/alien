@@ -858,7 +858,9 @@
         (st0 (cdr cvr))
         (callee-rty (if (null rcc) "val" (cdr rcc)))
         (rty-ok (equal callee-rty (xa-air-l-rcc-cur-rty st0)))
-        (tg (xa-air-l-tail-retguard-kind st0)))
+        (tg (xa-air-l-tail-retguard-kind st0))
+        (bm (xa-bor-utbl-bmask fname (xa-air-l-nth-or-nil (xa-air-l-st-fbip st0) 5)))
+        (battrs (if (fx> bm 0) (list (list "bmask" bm)) nil)))
    (cond
      ((fx> (xa-list-len vnames) 1030)
       (xa-air-l-cont (list 'err "Too many call arguments (max 1030)") kstk st0))
@@ -897,24 +899,26 @@
                    st0)))
         (xa-air-l-cont (list 'term) kstk st1)))
      ((fx= retcnt 0)
-      (let ((st1 (xa-air-l-emit-0 "call" (cons (list 'imm-sym fname) vargs) st0)))
+      (let ((st1 (if (null battrs)
+                   (xa-air-l-emit-0 "call" (cons (list 'imm-sym fname) vargs) st0)
+                   (xa-air-l-emit-inst (xa-air-mk-inst nil "call" (cons (list 'imm-sym fname) vargs) nil nil battrs) st0))))
         (xa-air-l-return (list 'mv nil) in-tail want-mv kstk st1)))
      ((and (fx= retcnt 1) (equal callee-rty "f64"))
       ;; Raw `f64` result: box it for the caller (H->L lowering elides the box for f64 consumers).
-      (let* ((r (xa-air-l-emit1 "rf" "f64" "call" (cons (list 'imm-sym fname) vargs) st0))
+      (let* ((r (xa-air-l-emit1-attrs "rf" "f64" "call" (cons (list 'imm-sym fname) vargs) battrs st0))
              (b (xa-air-l-emit1-facts "r" "val" "h.f64.box" (list (list 'var (car r))) (list (list "kind" "f64")) (cdr r))))
         (xa-air-l-return (list 'ok (car b)) in-tail want-mv kstk (cdr b))))
      ((fx= retcnt 1)
       ;; A callee with a single-value return guard checks every value it returns (tail calls are only emitted when
       ;; the target's guards cover the caller's), so its single result carries the verifier-valid return fact.
       (let* ((rg0 (if (and (pairp callee-rg) (null (cdr callee-rg))) (car callee-rg) nil))
-             (r (xa-air-l-emit-call1 fname vargs rg0 st0)))
+             (r (xa-air-l-emit-call1-attrs fname vargs rg0 battrs st0)))
         (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (xa-air-l-sacc-note (car r) rg0 (cdr r)))))
      (t
       ;; `mv-exact`: the callee returns exactly `retcnt` values on every path (xa-air-l-exact-mv-loop).
       (let ((r (xa-air-l-emit-mv "r" (xa-air-l-retcnt-capacity retcnt)
                  "call" (cons (list 'imm-sym fname) vargs)
-                 (if (and (nth 6 data) (fx>= retcnt 2)) (list (list "mv-exact" t)) nil)
+                 (if (and (nth 6 data) (fx>= retcnt 2)) (cons (list "mv-exact" t) battrs) battrs)
                  st0)))
         (xa-air-l-return (list 'mv (car r) nil (if (fx< retcnt 0) "call" nil)) in-tail want-mv kstk (cdr r)))))))
 
@@ -942,12 +946,26 @@
        (t nil)))
     (t nil)))
 
+;; Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves, plus `attrs`.
+(def xa-air-l-emit-call1-attrs (fname vargs rg0 attrs st)
+  (let* ((rfact (xa-air-l-retguard-fact rg0))
+         (cargs (cons (list 'imm-sym fname) vargs)))
+    (cond
+      ((null attrs)
+       (if (null rfact)
+         (xa-air-l-emit1 "r" "val" "call" cargs st)
+         (xa-air-l-emit1-facts "r" "val" "call" cargs (list rfact) st)))
+      ((null rfact)
+       (xa-air-l-emit1-attrs "r" "val" "call" cargs attrs st))
+      (t
+       (let* ((vr (xa-air-l-fresh-val-loop "r" (xa-air-l-st-vid st) (xa-air-l-st-used st)))
+              (vn (car vr))
+              (ins (xa-air-mk-inst (list (list vn "val")) "call" cargs (list rfact) nil attrs)))
+         (cons vn (xa-air-l-st-set-vid-inst st (cdr vr) ins)))))))
+
 ;; Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
 (def xa-air-l-emit-call1 (fname vargs rg0 st)
-  (let ((rfact (xa-air-l-retguard-fact rg0)))
-    (if (null rfact)
-      (xa-air-l-emit1 "r" "val" "call" (cons (list 'imm-sym fname) vargs) st)
-      (xa-air-l-emit1-facts "r" "val" "call" (cons (list 'imm-sym fname) vargs) (list rfact) st))))
+  (xa-air-l-emit-call1-attrs fname vargs rg0 nil st))
 
 ;; Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
 (def xa-air-l-sacc-key (v)

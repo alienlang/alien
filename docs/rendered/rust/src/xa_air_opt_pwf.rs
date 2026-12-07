@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2080,8 +2080,70 @@ pub fn xa_air_sbf_class(wl: Val, cls: Val, defs: Val, uses: Val, pin: Val, block
     }
 }
 
+/// True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
+/// direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
+pub fn xa_air_sbf_borrow_args_ok_p(m: Val, xs: Val, j: Val, bm: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else {
+        let a = head(xs);
+        if (pairp(a) && al_eq(head(a), sym("var")) && pairp(tail(a)) && tail(tail(a)).is_none()) {
+            if (nth(1, a) == m) {
+                if (j < 60) {
+                    if (!((bm & al_wrap((1 << (j & 63)))) == 0)) {
+                        xa_air_sbf_borrow_args_ok_p(m, tail(xs), al_wrap((j + 1)), bm)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                xa_air_sbf_borrow_args_ok_p(m, tail(xs), al_wrap((j + 1)), bm)
+            }
+        } else if al_truthy(&(xa_air_sbf_names_p(m, vec![a]))) {
+            None
+        } else {
+            xa_air_sbf_borrow_args_ok_p(m, tail(xs), al_wrap((j + 1)), bm)
+        }
+    }
+}
+
+/// True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
+/// operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
+pub fn xa_air_sbf_borrow_call_p(m: Val, ins: Val) -> Val {
+    if (!(xa_air_pwf_op(ins) == "call")) {
+        None
+    } else {
+        let bh = xa_air_v_get_attr(xa_air_inst_attrs(ins), "bmask");
+        let args = xa_air_inst_args(ins);
+        if pairp(bh) {
+            if numberp(tail(bh)) {
+                if (tail(bh) > 0) {
+                    if pairp(args) {
+                        if (!(al_truthy(&(xa_air_sbf_names_p(m, vec![head(args)]))))) {
+                            xa_air_sbf_borrow_args_ok_p(m, tail(args), 0, tail(bh))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
 /// True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
-/// operand) nor only reads its value (the builder length, predicate and both to-str calls, identity and nil tests).
+/// operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
+/// verified `&` borrow slot of a direct `call`).
 pub fn xa_air_sbf_escape_p(m: Val, u: Val) -> Val {
     let k = nth(2, u);
     if al_eq(k, sym("arg")) {
@@ -2099,7 +2161,8 @@ pub fn xa_air_sbf_escape_p(m: Val, u: Val) -> Val {
             (rtn == "rt_b_strbuf_len") ||
             (rtn == "rt_b_strbufp") ||
             (rtn == "rt_b_strbuf_to_str") ||
-            (rtn == "rt_fbip_strbuf_to_str")))
+            (rtn == "rt_fbip_strbuf_to_str") ||
+            al_truthy(&(xa_air_sbf_borrow_call_p(m, ins)))))
     }
 }
 

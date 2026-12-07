@@ -508,7 +508,7 @@ xa_mac_bnd_names_avl(Bnds, Acc) ->
             )
     end.
 
-%% Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set.
+%% Adds every symbol of a pattern (any of them may be a pattern variable, including `:kw` puns) to an AVL set.
 xa_mac_pat_syms_avl(Stk, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -517,7 +517,13 @@ xa_mac_pat_syms_avl(Stk, Acc) ->
             case (is_list(P) andalso P =/= []) of
                 true -> xa_mac_pat_syms_avl([al_car(P) | al_cons(al_cdr(P), al_cdr(Stk))], Acc);
                 false -> case (is_atom(P) andalso (not (P =:= nil orelse P =:= []))) of
-                    true -> xa_mac_pat_syms_avl(al_cdr(Stk), xa_avl_put(string:lowercase(al_str(P)), true, Acc));
+                    true -> S = string:lowercase(al_str(P)),
+                    Acc1 = xa_avl_put(S, true, Acc),
+                    Acc2 = case ((al_len(S) >= 2) andalso (al_at(S, 0) =:= 58)) of
+                        true -> xa_avl_put(al_sub(S, 1, al_len(S)), true, Acc1);
+                        false -> Acc1
+                    end,
+                    xa_mac_pat_syms_avl(al_cdr(Stk), Acc2);
                     false -> xa_mac_pat_syms_avl(al_cdr(Stk), Acc)
                 end
             end
@@ -571,13 +577,22 @@ xa_mac_body_binders(Stk, Acc) ->
                                                 end,
                                                 xa_mac_param_names_avl([al_car(Args)], Acc)
                                             );
-                                            false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar")) of
+                                            false -> case ((Hn =:= "setq") orelse (Hn =:= "__xa_setq") orelse (Hn =:= "defvar")) of
                                                 true -> xa_mac_param_names_avl([al_car(Args)], Acc);
-                                                false -> case (Hn =:= "match") of
-                                                    true -> xa_mac_cls_pat_syms_avl(al_cdr(Args), Acc);
-                                                    false -> case (Hn =:= "recv-match") of
-                                                        true -> xa_mac_cls_pat_syms_avl(Args, Acc);
-                                                        false -> Acc
+                                                false -> case ((Hn =:= "if-some") orelse
+                                                    (Hn =:= "when-some") orelse
+                                                    (Hn =:= "if-match") orelse
+                                                    (Hn =:= "when-match") orelse
+                                                    (Hn =:= "for") orelse
+                                                    (Hn =:= "dotimes") orelse
+                                                    (Hn =:= "dolist")) of
+                                                    true -> xa_mac_pat_syms_avl([al_car(Args)], Acc);
+                                                    false -> case (Hn =:= "match") of
+                                                        true -> xa_mac_cls_pat_syms_avl(al_cdr(Args), Acc);
+                                                        false -> case (Hn =:= "recv-match") of
+                                                            true -> xa_mac_cls_pat_syms_avl(Args, Acc);
+                                                            false -> Acc
+                                                        end
                                                     end
                                                 end
                                             end

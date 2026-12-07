@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -307,7 +307,7 @@ def xa_bor_build_ext(ks, globs, funs, utbl0, utbl):
         return utbl
     else:
         k = head(ks)
-        if (stringp(k) and (al_len(k) >= 6) and al_equal(al_sub(k, 0, 5), " ?xb ")):
+        if (stringp(k) and (al_len(k) >= 6) and al_truthy(string_eq_at(k, 0, " ?xb "))):
             nm = al_sub(k, 5, al_len(k))
             vhit = xa_sb_get(k, globs)
             bmask = (0 if (vhit is None) else tail(vhit))
@@ -414,7 +414,7 @@ def xa_bor_collect_bchk(ks, globs, acc):
         return acc
     else:
         k = head(ks)
-        if (stringp(k) and (al_len(k) >= 6) and al_equal(al_sub(k, 0, 5), " ?xb ")):
+        if (stringp(k) and (al_len(k) >= 6) and al_truthy(string_eq_at(k, 0, " ?xb "))):
             vhit = xa_sb_get(k, globs)
             bm = (0 if (vhit is None) else tail(vhit))
             return xa_bor_collect_bchk(tail(ks), globs, (cons(cons(al_sub(k, 5, al_len(k)), bm), acc) if (numberp(bm) and (bm > 0)) else acc))
@@ -475,4 +475,24 @@ def xa_bor_exp_param_tys(ps, ctx, acc):
     else:
         p = head(ps)
         return xa_bor_exp_param_tys(tail(ps), ctx, (cons(xa_tr_exp_ty(tail(p), None, ctx), acc) if pairp(p) else acc))
+
+# 60-bit borrow mask of `fname` in uniqueness table `ut` (0 when `ut` is nil or `fname` has no `&` parameters).
+def xa_bor_utbl_bmask(fname, ut):
+    if (ut is None):
+        return 0
+    else:
+        uhit = xa_uq_utbl_get(fname, ut)
+        if (pairp(uhit) and pairp(tail(uhit)) and pairp(head(tail(uhit)))):
+            return xa_bor_mask(head(tail(uhit)), 0, 0)
+        else:
+            return 0
+
+# Returns `cmod` with cross-unit ` ?xu`/` ?xb` masks merged into its uniqueness table (a no-op when absent).
+def xa_bor_cmod_with_ext(cmod):
+    ut0 = xa_cmod_utbl(cmod)
+    ut1 = xa_uq_build_tbl(xa_cmod_xcmfuns(cmod), ut0, xa_cmod_xcmglobs(cmod))
+    if al_eq(ut1, ut0):
+        return cmod
+    else:
+        return xa_cmod_set_utbl(cmod, ut1)
 

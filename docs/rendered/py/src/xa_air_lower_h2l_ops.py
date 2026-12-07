@@ -2472,11 +2472,17 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
             (not (xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0) is None))):
             return xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0), dsts, args, nth(2, meta), st0)
         elif (al_truthy(string_eq_at(op, 0, "l.")) or al_equal(op, "call") or al_equal(op, "call.clo")):
+            a0 = nth(2, meta)
+            a1 = (
+                xa_air_h2l_drop_attr(a0, "bmask")
+                if (al_equal(op, "call") and (not (xa_air_v_get_attr(a0, "bmask") is None)))
+                else a0
+            )
             return xa_air_h2l_emit_inst(
                 (
                     ins
-                    if al_eq(args, orig_args)
-                    else xa_air_mk_inst(dsts, op0, args, head(meta), src, nth(2, meta))
+                    if (al_eq(args, orig_args) and al_eq(a1, a0))
+                    else xa_air_mk_inst(dsts, op0, args, head(meta), src, a1)
                 ),
                 st0
             )

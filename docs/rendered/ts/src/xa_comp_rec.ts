@@ -1499,7 +1499,7 @@ export function xaRecRefScanLoop(stk: unknown, n: unknown): unknown {
       al_equal(xaListLen(x), 2n) &&
       al_truthy(xaRecSymIsP(head(x), "?")))) {
       return xaRecRefScanLoop(cons(nth(1n, x), tail(stk)), (n + 1n));
-    } else if ((pairp(x) && al_truthy(xaProperListP(x)) && (xaListLen(x) >= 3n) && (n > 0n))) {
+    } else if (((n > 0n) && al_truthy(xaRefSpecMaybeP(x)))) {
       return true;
     } else {
       return xaRecRefScanLoop(tail(stk), (n + 1n));

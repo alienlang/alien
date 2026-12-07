@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -340,9 +340,7 @@ pub fn xa_bor_build_ext(ks: Val, globs: Val, funs: Val, utbl0: Val, utbl: Val) -
         utbl
     } else {
         let k = head(ks);
-        if (stringp(k) &&
-            (k.len() >= 6) &&
-            ((&k[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == " ?xb ")) {
+        if (stringp(k) && (k.len() >= 6) && al_truthy(&(string_eq_at(k, 0, " ?xb ")))) {
             let nm = (&k[5..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let vhit = xa_sb_get(k, globs);
             let bmask = (if vhit.is_none() { 0 } else { tail(vhit) });
@@ -479,9 +477,7 @@ pub fn xa_bor_collect_bchk(ks: Val, globs: Val, acc: Val) -> Val {
         acc
     } else {
         let k = head(ks);
-        if (stringp(k) &&
-            (k.len() >= 6) &&
-            ((&k[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == " ?xb ")) {
+        if (stringp(k) && (k.len() >= 6) && al_truthy(&(string_eq_at(k, 0, " ?xb ")))) {
             let vhit = xa_sb_get(k, globs);
             let bm = (if vhit.is_none() { 0 } else { tail(vhit) });
             xa_bor_collect_bchk(tail(ks), globs, if (numberp(bm) && (bm > 0)) {
@@ -566,6 +562,31 @@ pub fn xa_bor_exp_param_tys(ps: Val, ctx: Val, acc: Val) -> Val {
     } else {
         let p = head(ps);
         xa_bor_exp_param_tys(tail(ps), ctx, (if pairp(p) { cons(xa_tr_exp_ty(tail(p), None, ctx), acc) } else { acc }))
+    }
+}
+
+/// 60-bit borrow mask of `fname` in uniqueness table `ut` (0 when `ut` is nil or `fname` has no `&` parameters).
+pub fn xa_bor_utbl_bmask(fname: Val, ut: Val) -> Val {
+    if ut.is_none() {
+        0
+    } else {
+        let uhit = xa_uq_utbl_get(fname, ut);
+        if (pairp(uhit) && pairp(tail(uhit)) && pairp(head(tail(uhit)))) {
+            xa_bor_mask(head(tail(uhit)), 0, 0)
+        } else {
+            0
+        }
+    }
+}
+
+/// Returns `cmod` with cross-unit ` ?xu`/` ?xb` masks merged into its uniqueness table (a no-op when absent).
+pub fn xa_bor_cmod_with_ext(cmod: Val) -> Val {
+    let ut0 = xa_cmod_utbl(cmod);
+    let ut1 = xa_uq_build_tbl(xa_cmod_xcmfuns(cmod), ut0, xa_cmod_xcmglobs(cmod));
+    if al_eq(ut1, ut0) {
+        cmod
+    } else {
+        xa_cmod_set_utbl(cmod, ut1)
     }
 }
 
