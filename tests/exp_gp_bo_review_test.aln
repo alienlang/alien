@@ -2,6 +2,7 @@
 (import result :as r)
 (import exp.gp_kernel :as k)
 (import exp.gp_fit :as g)
+(import exp.gp_bo :as b)
 (import exp.ml.math_pure :as m)
 
 ;; Uses the same evenly spaced training design for each response-scale reproducer.
@@ -118,9 +119,33 @@
          (ulp (rbf-max-ulp 0 2048 g y 0)))
     (if (and m2-ok (fx<= ulp 4)) "R16_OK" (cat "R16_FAIL m2=" (str m2-ok) " ulp=" (str ulp)))))
 
+;; Absolute relative error of got against a nonzero reference.
+(def- rel-err ((got f64) (want f64)) -> f64
+  (let ((d (f64/ (f64- got want) want))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Relative error of the unit-variance PI at z (mean z, incumbent 0) against a reference value.
+(def- pi-err ((z f64) (want f64)) -> f64
+  (match (b/gp-pi z 1.0 0.0) ((r/Ok v) (rel-err v want)) ((r/Err _) 1.0e99)))
+
+;; Relative error of the unit-variance Log-EI at z (mean z, incumbent 0) against a reference value.
+(def- log-ei-err ((z f64) (want f64)) -> f64
+  (match (b/gp-log-ei z 1.0 0.0) ((r/Ok v) (rel-err v want)) ((r/Err _) 1.0e99)))
+
+;; Pins 50-digit references for Phi(z) and log(phi(z) + z Phi(z)) on the Mills-ratio tail branch: a 38-term
+;; continued fraction near x = 3 and 24 terms at x = 4.5 left up to 2.2e-14 (PI) and 2.9e-14 (Log-EI) relative error.
+(def main-r104 () -> str
+  (let ((ep (max-error (list (pi-err -3.001 0.0013454728250849664) (pi-err -3.004 0.001332276625009612)
+                             (pi-err -3.01 0.0013062384487694686) (pi-err -3.05 0.0011442068310226997)
+                             (pi-err -3.2 0.0006871379379158481) (pi-err -4.5 3.3976731247300603e-06)) 0.0))
+        (el (max-error (list (log-ei-err -3.001 -7.873218837326243) (log-ei-err -3.004 -7.883822453332212)
+                             (log-ei-err -3.01 -7.90505346225658) (log-ei-err -3.05 -8.047404386485544)
+                             (log-ei-err -3.2 -8.593821567167343) (log-ei-err -4.5 -14.18048838186834)) 0.0)))
+    (if (and (f64< ep 2.0e-15) (f64< el 5.0e-16)) "R104_OK"
+      (cat "R104_FAIL pi_relative_error=" (str ep) " log_ei_relative_error=" (str el)))))
+
 ;; Reports an exact, portable transcript after all regression assertions pass.
 (def main () -> str
-  (let ((a (main-h1)) (b (main-h2)) (c (main-m3)) (d (main-r16)))
+  (let ((a (main-h1)) (b (main-h2)) (c (main-m3)) (d (main-r16)) (e (main-r104)))
     (if (and (string-eq-at a 0 "H1_OK") (string-eq-at b 0 "H2_OK")
-             (string-eq-at c 0 "M3_OK") (string-eq-at d 0 "R16_OK"))
-      "GP_BO_REVIEW_OK H1 H2 M3 ALL_TESTS_PASSED" (cat a " | " b " | " c " | " d))))
+             (string-eq-at c 0 "M3_OK") (string-eq-at d 0 "R16_OK") (string-eq-at e 0 "R104_OK"))
+      "GP_BO_REVIEW_OK H1 H2 M3 R104 ALL_TESTS_PASSED" (cat a " | " b " | " c " | " d " | " e))))
