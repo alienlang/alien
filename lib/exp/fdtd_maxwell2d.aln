@@ -134,10 +134,19 @@
   (def fdtd-bc-em? ((b sym)) -> bool
     (or (eq b 'pec) (eq b 'periodic) (eq b 'cpml)))
 
-  ;; Tight inner loop copying src[s0 + i .. s0 + end) into dst[d0 + i .. d0 + end).
+  ;; Tight 4x-unrolled two-latch SLP loop copying src[s0 + i .. s0 + end) into dst[d0 + i .. d0 + end).
   (def- copy-slice-loop ((src f64-vec) (dst !f64-vec) (s0 i64) (d0 i64) (i i64) (end i64)) -> !f64-vec
-    (if (fx>= i end) dst
-      (copy-slice-loop src (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ s0 i))) s0 d0 (fx+ i 1) end)))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let ((s (fx+ s0 i)) (d (fx+ d0 i)))
+         (copy-slice-loop src
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d (f64-vec-ref src s))
+             (fx+ d 1) (f64-vec-ref src (fx+ s 1))) (fx+ d 2) (f64-vec-ref src (fx+ s 2)))
+             (fx+ d 3) (f64-vec-ref src (fx+ s 3)))
+           s0 d0 (fx+ i 4) end)))
+      ((fx< i end)
+       (copy-slice-loop src (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ s0 i))) s0 d0 (fx+ i 1) end))
+      (t dst)))
 
   ;; Safely copy up to count contiguous f64 lanes from src[s0..] into dst[d0..] (clamped, zero raises).
   (def fdtd-copy-slice ((src f64-vec) (dst !f64-vec) (s0 int) (d0 int) (i int) (count int)) -> !f64-vec
@@ -556,14 +565,26 @@
                     (maxwell2d-cpml-x s) (maxwell2d-cpml-y s) (maxwell2d-limits s))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Operator-split flat Yee + decoupled CPML kernels (3 flat calls/step, 0 alloc)
+  ;; Operator-split flat Yee + decoupled CPML kernels (4x SLP + col4 BCE, 0 alloc)
   ;; ---------------------------------------------------------------------------
 
-  ;; Pure flat Yee Hx update on contiguous slice [k..end): hx[k] -= chy * (ez[k+nx] - ez[k]).
+  ;; One Yee Hx update lane: hx[k] - chy * (ez[k+nx] - ez[k]).
+  (defmacro hx-yee-lane (hx ez nx chy k)
+    `(f64- (f64-vec-ref ,hx ,k) (f64* ,chy (f64- (f64-vec-ref ,ez (fx+ ,k ,nx)) (f64-vec-ref ,ez ,k)))))
+
+  ;; Pure flat Yee Hx update on contiguous slice [k..end) using 4x-unrolled two-latch SLP.
   (def- hx-flat-yee ((hx !f64-vec) (ez &f64-vec) (nx i64) (chy f64) (k i64) (end i64)) -> !f64-vec
-    (if (fx>= k end) hx
-      (let ((v (f64- (f64-vec-ref hx k) (f64* chy (f64- (f64-vec-ref ez (fx+ k nx)) (f64-vec-ref ez k))))))
-        (hx-flat-yee (f64-vec-set hx k v) ez nx chy (fx+ k 1) end))))
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let ((v0 (hx-yee-lane hx ez nx chy k))
+             (v1 (hx-yee-lane hx ez nx chy (fx+ k 1)))
+             (v2 (hx-yee-lane hx ez nx chy (fx+ k 2)))
+             (v3 (hx-yee-lane hx ez nx chy (fx+ k 3))))
+         (hx-flat-yee
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hx k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           ez nx chy (fx+ k 4) end)))
+      ((fx< k end) (hx-flat-yee (f64-vec-set hx k (hx-yee-lane hx ez nx chy k)) ez nx chy (fx+ k 1) end))
+      (t hx)))
 
   ;; Periodic-y wrap Hx update on serial row j=ny-1 reading ez[0..nx).
   (def- hx-row-wrap ((hx !f64-vec) (ez &f64-vec) (chy f64) (row i64) (i i64) (end i64)) -> !f64-vec
@@ -572,21 +593,68 @@
              (v (f64- (f64-vec-ref hx k) (f64* chy (f64- (f64-vec-ref ez i) (f64-vec-ref ez k))))))
         (hx-row-wrap (f64-vec-set hx k v) ez chy row (fx+ i 1) end))))
 
-  ;; Update psi_hx_y along a single y-PML row [k..end).
-  (def- psi-hx-row ((psi !f64-vec) (ez &f64-vec) (nx i64) (inv-dy f64) (bh f64) (ah f64)
-                    (k i64) (end i64) (pk i64)) -> !f64-vec
-    (if (fx>= k end) psi
-      (let* ((dez (f64* inv-dy (f64- (f64-vec-ref ez (fx+ k nx)) (f64-vec-ref ez k))))
-             (np (f64+ (f64* bh (f64-vec-ref psi pk)) (f64* ah dez))))
-        (psi-hx-row (f64-vec-set psi pk np) ez nx inv-dy bh ah (fx+ k 1) end (fx+ pk 1)))))
+  ;; One psi_hx_y row lane: bh * psi[pk] + ah_d * (ez[k+nx] - ez[k]).
+  (defmacro psi-hx-lane (psi ez nx bh ah-d k pk)
+    `(f64+ (f64* ,bh (f64-vec-ref ,psi ,pk)) (f64* ,ah-d (f64- (f64-vec-ref ,ez (fx+ ,k ,nx)) (f64-vec-ref ,ez ,k)))))
 
-  ;; Apply CPML-y correction to Hx on a y-PML row: hx[k] -= c0_dt * ((khi - 1) * dez + psi).
-  (def- hx-row-corr ((hx !f64-vec) (psi &f64-vec) (ez &f64-vec) (nx i64) (inv-dy f64) (c0-dt f64)
-                     (dk f64) (k i64) (end i64) (pk i64)) -> !f64-vec
-    (if (fx>= k end) hx
-      (let* ((dez (f64* inv-dy (f64- (f64-vec-ref ez (fx+ k nx)) (f64-vec-ref ez k))))
+  ;; Update psi_hx_y along a single y-PML row [k0..k0+cnt) via 4x two-latch SLP.
+  (def- psi-hx-row ((psi !f64-vec) (ez &f64-vec) (nx i64) (bh f64) (ah-d f64)
+                    (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+              (v0 (psi-hx-lane psi ez nx bh ah-d k pk))
+              (v1 (psi-hx-lane psi ez nx bh ah-d (fx+ k 1) (fx+ pk 1)))
+              (v2 (psi-hx-lane psi ez nx bh ah-d (fx+ k 2) (fx+ pk 2)))
+              (v3 (psi-hx-lane psi ez nx bh ah-d (fx+ k 3) (fx+ pk 3))))
+         (psi-hx-row
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set psi pk v0) (fx+ pk 1) v1) (fx+ pk 2) v2) (fx+ pk 3) v3)
+           ez nx bh ah-d k0 p0 (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (psi-hx-row (f64-vec-set psi (fx+ p0 j) (psi-hx-lane psi ez nx bh ah-d (fx+ k0 j) (fx+ p0 j)))
+         ez nx bh ah-d k0 p0 (fx+ j 1) cnt))
+      (t psi)))
+
+  ;; One Hx y-PML correction lane: hx[k] - c0_dt * (dk_d * (ez[k+nx] - ez[k]) + psi[pk]).
+  (defmacro hx-corr-lane (hx psi ez nx c0-dt dk-d k pk)
+    `(f64- (f64-vec-ref ,hx ,k)
+       (f64* ,c0-dt (f64+ (f64* ,dk-d (f64- (f64-vec-ref ,ez (fx+ ,k ,nx)) (f64-vec-ref ,ez ,k))) (f64-vec-ref ,psi ,pk)))))
+
+  ;; Apply CPML-y correction to Hx on a y-PML row [k0..k0+cnt) via 4x two-latch SLP.
+  (def- hx-row-corr ((hx !f64-vec) (psi &f64-vec) (ez &f64-vec) (nx i64) (c0-dt f64)
+                     (dk-d f64) (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+              (v0 (hx-corr-lane hx psi ez nx c0-dt dk-d k pk))
+              (v1 (hx-corr-lane hx psi ez nx c0-dt dk-d (fx+ k 1) (fx+ pk 1)))
+              (v2 (hx-corr-lane hx psi ez nx c0-dt dk-d (fx+ k 2) (fx+ pk 2)))
+              (v3 (hx-corr-lane hx psi ez nx c0-dt dk-d (fx+ k 3) (fx+ pk 3))))
+         (hx-row-corr
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hx k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           psi ez nx c0-dt dk-d k0 p0 (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (hx-row-corr (f64-vec-set hx (fx+ k0 j) (hx-corr-lane hx psi ez nx c0-dt dk-d (fx+ k0 j) (fx+ p0 j)))
+         psi ez nx c0-dt dk-d k0 p0 (fx+ j 1) cnt))
+      (t hx)))
+
+  ;; General-spacing exact-order psi_hx_y row update: bh * psi + ah * (inv_dy * (ez[k+nx] - ez[k])).
+  (def- psi-hx-row-gen ((psi !f64-vec) (ez &f64-vec) (nx i64) (inv-dy f64) (bh f64) (ah f64)
+                        (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) psi
+      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+             (dez (f64* inv-dy (f64- (f64-vec-ref ez (fx+ k nx)) (f64-vec-ref ez k))))
+             (np (f64+ (f64* bh (f64-vec-ref psi pk)) (f64* ah dez))))
+        (psi-hx-row-gen (f64-vec-set psi pk np) ez nx inv-dy bh ah k0 p0 (fx+ j 1) cnt))))
+
+  ;; General-spacing exact-order Hx y-PML correction row: hx -= c0_dt * (dk * (inv_dy * dez) + psi).
+  (def- hx-row-corr-gen ((hx !f64-vec) (psi &f64-vec) (ez &f64-vec) (nx i64) (inv-dy f64) (c0-dt f64)
+                         (dk f64) (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) hx
+      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+             (dez (f64* inv-dy (f64- (f64-vec-ref ez (fx+ k nx)) (f64-vec-ref ez k))))
              (v (f64- (f64-vec-ref hx k) (f64* c0-dt (f64+ (f64* dk dez) (f64-vec-ref psi pk))))))
-        (hx-row-corr (f64-vec-set hx k v) psi ez nx inv-dy c0-dt dk (fx+ k 1) end (fx+ pk 1)))))
+        (hx-row-corr-gen (f64-vec-set hx k v) psi ez nx inv-dy c0-dt dk k0 p0 (fx+ j 1) cnt))))
 
   ;; Sweep psi_hx_y over active y-PML rows within [ly..ly-end).
   (def- sweep-psi-hx ((phx-y !f64-vec) (ez &f64-vec) (cy &f64-vec) (nx i64) (ny i64) (py i64)
@@ -595,9 +663,12 @@
       (let ((gy (fx+ gy0 ly)))
         (if (and (fx< gy (fx- ny 1)) (or (fx< gy py) (fx>= gy (fx- (fx- ny 1) py))))
           (let* ((row (fx* ly nx)) (pr (if (fx< gy py) gy (fx+ py (fx- gy (fx- (fx- ny 1) py)))))
-                 (bh (f64-vec-ref cy (fx+ (fx* 3 ny) gy))) (ah (f64-vec-ref cy (fx+ (fx* 4 ny) gy))))
-            (sweep-psi-hx (psi-hx-row phx-y ez nx inv-dy bh ah (fx+ row xlo) (fx+ row xhi) (fx+ (fx* pr nx) xlo))
-              ez cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
+                 (bh (f64-vec-ref cy (fx+ (fx* 3 ny) gy))) (ah (f64-vec-ref cy (fx+ (fx* 4 ny) gy)))
+                 (k0 (fx+ row xlo)) (p0 (fx+ (fx* pr nx) xlo)) (cnt (fx- xhi xlo))
+                 ((p1 !f64-vec) (if (f64= inv-dy 1.0)
+                                  (psi-hx-row phx-y ez nx bh ah k0 p0 0 cnt)
+                                  (psi-hx-row-gen phx-y ez nx inv-dy bh ah k0 p0 0 cnt))))
+            (sweep-psi-hx p1 ez cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
           (sweep-psi-hx phx-y ez cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0)))))
 
   ;; Apply CPML-y Hx corrections over active y-PML rows within [ly..ly-end).
@@ -607,9 +678,12 @@
       (let ((gy (fx+ gy0 ly)))
         (if (and (fx< gy (fx- ny 1)) (or (fx< gy py) (fx>= gy (fx- (fx- ny 1) py))))
           (let* ((row (fx* ly nx)) (pr (if (fx< gy py) gy (fx+ py (fx- gy (fx- (fx- ny 1) py)))))
-                 (dk (f64- (f64-vec-ref cy (fx+ (fx* 5 ny) gy)) 1.0)))
-            (corr-hx-y (hx-row-corr hx phx-y ez nx inv-dy c0-dt dk (fx+ row xlo) (fx+ row xhi) (fx+ (fx* pr nx) xlo))
-              phx-y ez cy nx ny py inv-dy c0-dt xlo xhi (fx+ ly 1) ly-end gy0))
+                 (dk (f64- (f64-vec-ref cy (fx+ (fx* 5 ny) gy)) 1.0))
+                 (k0 (fx+ row xlo)) (p0 (fx+ (fx* pr nx) xlo)) (cnt (fx- xhi xlo))
+                 ((h1 !f64-vec) (if (f64= inv-dy 1.0)
+                                  (hx-row-corr hx phx-y ez nx c0-dt dk k0 p0 0 cnt)
+                                  (hx-row-corr-gen hx phx-y ez nx inv-dy c0-dt dk k0 p0 0 cnt))))
+            (corr-hx-y h1 phx-y ez cy nx ny py inv-dy c0-dt xlo xhi (fx+ ly 1) ly-end gy0))
           (corr-hx-y hx phx-y ez cy nx ny py inv-dy c0-dt xlo xhi (fx+ ly 1) ly-end gy0)))))
 
   ;; Full Hx step on local rows [ly..ly-end): 1 flat Yee pass + optional y-PML correction rows.
@@ -629,11 +703,23 @@
           (corr-hx-y h2 phx-y ez (ctx2d-cpml-y c) nx ny py (ctx2d-inv-dy c) (ctx2d-c0-dt c) xlo xhi ly ly-end gy0))
         h2)))
 
-  ;; Pure flat Yee Hy update on contiguous slice [k..end): hy[k] += chx * (ez[k+1] - ez[k]).
+  ;; One Yee Hy update lane: hy[k] + chx * (ez[k+1] - ez[k]).
+  (defmacro hy-yee-lane (hy ez chx k)
+    `(f64+ (f64-vec-ref ,hy ,k) (f64* ,chx (f64- (f64-vec-ref ,ez (fx+ ,k 1)) (f64-vec-ref ,ez ,k)))))
+
+  ;; Pure flat Yee Hy update on contiguous slice [k..end) using 4x-unrolled two-latch SLP.
   (def- hy-flat-yee ((hy !f64-vec) (ez &f64-vec) (chx f64) (k i64) (end i64)) -> !f64-vec
-    (if (fx>= k end) hy
-      (let ((v (f64+ (f64-vec-ref hy k) (f64* chx (f64- (f64-vec-ref ez (fx+ k 1)) (f64-vec-ref ez k))))))
-        (hy-flat-yee (f64-vec-set hy k v) ez chx (fx+ k 1) end))))
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let ((v0 (hy-yee-lane hy ez chx k))
+             (v1 (hy-yee-lane hy ez chx (fx+ k 1)))
+             (v2 (hy-yee-lane hy ez chx (fx+ k 2)))
+             (v3 (hy-yee-lane hy ez chx (fx+ k 3))))
+         (hy-flat-yee
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hy k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           ez chx (fx+ k 4) end)))
+      ((fx< k end) (hy-flat-yee (f64-vec-set hy k (hy-yee-lane hy ez chx k)) ez chx (fx+ k 1) end))
+      (t hy)))
 
   ;; Fix periodic-x wrap column i=nx-1 for Hy over local rows [ly..ly-end).
   (def- hy-wrap-x ((hy !f64-vec) (ez &f64-vec) (nx i64) (chx f64) (ly i64) (ly-end i64)) -> !f64-vec
@@ -642,43 +728,138 @@
              (v (f64+ (f64-vec-ref hy last) (f64* chx (f64- (f64-vec-ref ez row) (f64-vec-ref ez last))))))
         (hy-wrap-x (f64-vec-set hy last v) ez nx chx (fx+ ly 1) ly-end))))
 
-  ;; Update one x-PML segment of psi_hy_x along a row with unit stride +1 (100% cache-hot + loop BCE).
-  (def- psi-hy-seg ((psi !f64-vec) (ez &f64-vec) (cx &f64-vec) (inv-dx f64)
-                    (k0 i64) (p0 i64) (bh0 i64) (ah0 i64) (j i64) (cnt i64)) -> !f64-vec
-    (if (fx>= j cnt) psi
-      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
-             (dez (f64* inv-dx (f64- (f64-vec-ref ez (fx+ k 1)) (f64-vec-ref ez k))))
-             (np (f64+ (f64* (f64-vec-ref cx (fx+ bh0 j)) (f64-vec-ref psi pk))
-                       (f64* (f64-vec-ref cx (fx+ ah0 j)) dez))))
-        (psi-hy-seg (f64-vec-set psi pk np) ez cx inv-dx k0 p0 bh0 ah0 (fx+ j 1) cnt))))
+  ;; Update 4 adjacent columns of psi_hy_x across cnt rows with hoisted coefficients (multi-affine BCE).
+  (def- psi-hy-col4 ((psi !f64-vec) (ez &f64-vec) (nx i64) (px2 i64)
+                     (bh0 f64) (ah0 f64) (bh1 f64) (ah1 f64) (bh2 f64) (ah2 f64) (bh3 f64) (ah3 f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (e0 (f64-vec-ref ez k)) (e1 (f64-vec-ref ez (fx+ k 1))) (e2 (f64-vec-ref ez (fx+ k 2)))
+             (e3 (f64-vec-ref ez (fx+ k 3))) (e4 (f64-vec-ref ez (fx+ k 4)))
+             (n0 (f64+ (f64* bh0 (f64-vec-ref psi pk)) (f64* ah0 (f64- e1 e0))))
+             (n1 (f64+ (f64* bh1 (f64-vec-ref psi (fx+ pk 1))) (f64* ah1 (f64- e2 e1))))
+             (n2 (f64+ (f64* bh2 (f64-vec-ref psi (fx+ pk 2))) (f64* ah2 (f64- e3 e2))))
+             (n3 (f64+ (f64* bh3 (f64-vec-ref psi (fx+ pk 3))) (f64* ah3 (f64- e4 e3)))))
+        (psi-hy-col4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set psi pk n0) (fx+ pk 1) n1) (fx+ pk 2) n2) (fx+ pk 3) n3)
+          ez nx px2 bh0 ah0 bh1 ah1 bh2 ah2 bh3 ah3 k0 p0 (fx+ r 1) cnt))))
 
-  ;; Sweep psi_hy_x over rows [ly..hi) in cache-friendly unit-stride row order.
+  ;; Update 1 tail column of psi_hy_x across cnt rows with hoisted coefficients.
+  (def- psi-hy-col1 ((psi !f64-vec) (ez &f64-vec) (nx i64) (px2 i64) (bh f64) (ah f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (np (f64+ (f64* bh (f64-vec-ref psi pk)) (f64* ah (f64- (f64-vec-ref ez (fx+ k 1)) (f64-vec-ref ez k))))))
+        (psi-hy-col1 (f64-vec-set psi pk np) ez nx px2 bh ah k0 p0 (fx+ r 1) cnt))))
+
+  ;; General-spacing exact-order column update for psi_hy_x across cnt rows.
+  (def- psi-hy-col1-gen ((psi !f64-vec) (ez &f64-vec) (nx i64) (px2 i64) (inv-dx f64) (bh f64) (ah f64)
+                         (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (dez (f64* inv-dx (f64- (f64-vec-ref ez (fx+ k 1)) (f64-vec-ref ez k))))
+             (np (f64+ (f64* bh (f64-vec-ref psi pk)) (f64* ah dez))))
+        (psi-hy-col1-gen (f64-vec-set psi pk np) ez nx px2 inv-dx bh ah k0 p0 (fx+ r 1) cnt))))
+
+  ;; Sweep one x-PML band of psi_hy_x across cnt rows (unit-dx col4 fast path, general exact-order fallback).
+  (def- psi-hy-band ((psi !f64-vec) (ez &f64-vec) (cx &f64-vec) (nx i64) (px2 i64) (inv-dx f64)
+                     (k-base i64) (p-base i64) (b3 i64) (b4 i64) (q i64) (w i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((f64= inv-dx 1.0)
+       (cond
+         ((fx<= (fx+ q 4) w)
+          (let* ((bh0 (f64-vec-ref cx (fx+ b3 q))) (ah0 (f64-vec-ref cx (fx+ b4 q)))
+                 (bh1 (f64-vec-ref cx (fx+ b3 (fx+ q 1)))) (ah1 (f64-vec-ref cx (fx+ b4 (fx+ q 1))))
+                 (bh2 (f64-vec-ref cx (fx+ b3 (fx+ q 2)))) (ah2 (f64-vec-ref cx (fx+ b4 (fx+ q 2))))
+                 (bh3 (f64-vec-ref cx (fx+ b3 (fx+ q 3)))) (ah3 (f64-vec-ref cx (fx+ b4 (fx+ q 3))))
+                 ((p1 !f64-vec) (psi-hy-col4 psi ez nx px2 bh0 ah0 bh1 ah1 bh2 ah2 bh3 ah3 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-hy-band p1 ez cx nx px2 inv-dx k-base p-base b3 b4 (fx+ q 4) w cnt)))
+         ((fx< q w)
+          (let* ((bh (f64-vec-ref cx (fx+ b3 q))) (ah (f64-vec-ref cx (fx+ b4 q)))
+                 ((p1 !f64-vec) (psi-hy-col1 psi ez nx px2 bh ah (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-hy-band p1 ez cx nx px2 inv-dx k-base p-base b3 b4 (fx+ q 1) w cnt)))
+         (t psi)))
+      ((fx>= q w) psi)
+      (t
+       (let* ((bh (f64-vec-ref cx (fx+ b3 q))) (ah (f64-vec-ref cx (fx+ b4 q)))
+              ((p1 !f64-vec) (psi-hy-col1-gen psi ez nx px2 inv-dx bh ah (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+         (psi-hy-band p1 ez cx nx px2 inv-dx k-base p-base b3 b4 (fx+ q 1) w cnt)))))
+
+  ;; Sweep both left and right x-PML bands of psi_hy_x over rows [ly..hi).
   (def- sweep-psi-hy-rows ((psi !f64-vec) (ez &f64-vec) (cx &f64-vec) (nx i64) (px i64) (px2 i64)
                            (rstart i64) (inv-dx f64) (ly i64) (hi i64)) -> !f64-vec
-    (if (fx>= ly hi) psi
-      (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b3 (fx* 3 nx)) (b4 (fx* 4 nx))
-             ((p1 !f64-vec) (psi-hy-seg psi ez cx inv-dx row prow b3 b4 0 px))
-             ((p2 !f64-vec) (psi-hy-seg p1 ez cx inv-dx (fx+ row rstart) (fx+ prow px) (fx+ b3 rstart) (fx+ b4 rstart) 0 px)))
-        (sweep-psi-hy-rows p2 ez cx nx px px2 rstart inv-dx (fx+ ly 1) hi))))
+    (let ((cnt (fx- hi ly)))
+      (if (fx<= cnt 0) psi
+        (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b3 (fx* 3 nx)) (b4 (fx* 4 nx))
+               ((p1 !f64-vec) (psi-hy-band psi ez cx nx px2 inv-dx row prow b3 b4 0 px cnt)))
+          (psi-hy-band p1 ez cx nx px2 inv-dx (fx+ row rstart) (fx+ prow px) (fx+ b3 rstart) (fx+ b4 rstart) 0 px cnt)))))
 
-  ;; Apply CPML-x correction to one segment of Hy along a row with unit stride +1.
-  (def- hy-corr-seg ((hy !f64-vec) (psi &f64-vec) (ez &f64-vec) (cx &f64-vec) (inv-dx f64) (c0-dt f64)
-                     (k0 i64) (p0 i64) (kh0 i64) (j i64) (cnt i64)) -> !f64-vec
-    (if (fx>= j cnt) hy
-      (let* ((k (fx+ k0 j))
+  ;; Apply CPML-x correction to 4 adjacent columns of Hy across cnt rows with hoisted coefficients (multi-affine BCE).
+  (def- hy-corr-col4 ((hy !f64-vec) (psi &f64-vec) (ez &f64-vec) (nx i64) (px2 i64) (c0-dt f64)
+                      (dk0 f64) (dk1 f64) (dk2 f64) (dk3 f64)
+                      (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) hy
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (e0 (f64-vec-ref ez k)) (e1 (f64-vec-ref ez (fx+ k 1))) (e2 (f64-vec-ref ez (fx+ k 2)))
+             (e3 (f64-vec-ref ez (fx+ k 3))) (e4 (f64-vec-ref ez (fx+ k 4)))
+             (v0 (f64+ (f64-vec-ref hy k) (f64* c0-dt (f64+ (f64* dk0 (f64- e1 e0)) (f64-vec-ref psi pk)))))
+             (v1 (f64+ (f64-vec-ref hy (fx+ k 1)) (f64* c0-dt (f64+ (f64* dk1 (f64- e2 e1)) (f64-vec-ref psi (fx+ pk 1))))))
+             (v2 (f64+ (f64-vec-ref hy (fx+ k 2)) (f64* c0-dt (f64+ (f64* dk2 (f64- e3 e2)) (f64-vec-ref psi (fx+ pk 2))))))
+             (v3 (f64+ (f64-vec-ref hy (fx+ k 3)) (f64* c0-dt (f64+ (f64* dk3 (f64- e4 e3)) (f64-vec-ref psi (fx+ pk 3)))))))
+        (hy-corr-col4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hy k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+          psi ez nx px2 c0-dt dk0 dk1 dk2 dk3 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Apply CPML-x correction to 1 tail column of Hy across cnt rows with hoisted coefficient.
+  (def- hy-corr-col1 ((hy !f64-vec) (psi &f64-vec) (ez &f64-vec) (nx i64) (px2 i64) (c0-dt f64) (dk f64)
+                      (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) hy
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (v (f64+ (f64-vec-ref hy k)
+                  (f64* c0-dt (f64+ (f64* dk (f64- (f64-vec-ref ez (fx+ k 1)) (f64-vec-ref ez k))) (f64-vec-ref psi pk))))))
+        (hy-corr-col1 (f64-vec-set hy k v) psi ez nx px2 c0-dt dk k0 p0 (fx+ r 1) cnt))))
+
+  ;; General-spacing exact-order CPML-x Hy correction column across cnt rows.
+  (def- hy-corr-col1-gen ((hy !f64-vec) (psi &f64-vec) (ez &f64-vec) (nx i64) (px2 i64)
+                          (inv-dx f64) (c0-dt f64) (dk f64) (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) hy
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
              (dez (f64* inv-dx (f64- (f64-vec-ref ez (fx+ k 1)) (f64-vec-ref ez k))))
-             (dk (f64- (f64-vec-ref cx (fx+ kh0 j)) 1.0))
-             (v (f64+ (f64-vec-ref hy k) (f64* c0-dt (f64+ (f64* dk dez) (f64-vec-ref psi (fx+ p0 j)))))))
-        (hy-corr-seg (f64-vec-set hy k v) psi ez cx inv-dx c0-dt k0 p0 kh0 (fx+ j 1) cnt))))
+             (v (f64+ (f64-vec-ref hy k) (f64* c0-dt (f64+ (f64* dk dez) (f64-vec-ref psi pk))))))
+        (hy-corr-col1-gen (f64-vec-set hy k v) psi ez nx px2 inv-dx c0-dt dk k0 p0 (fx+ r 1) cnt))))
 
-  ;; Apply CPML-x Hy corrections over rows [ly..hi) in unit-stride row order.
+  ;; Apply CPML-x Hy corrections across one x-PML band (unit-dx col4 fast path, general exact-order fallback).
+  (def- hy-corr-band ((hy !f64-vec) (psi &f64-vec) (ez &f64-vec) (cx &f64-vec) (nx i64) (px2 i64)
+                      (inv-dx f64) (c0-dt f64) (k-base i64) (p-base i64) (b5 i64) (q i64) (w i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((f64= inv-dx 1.0)
+       (cond
+         ((fx<= (fx+ q 4) w)
+          (let* ((dk0 (f64- (f64-vec-ref cx (fx+ b5 q)) 1.0))
+                 (dk1 (f64- (f64-vec-ref cx (fx+ b5 (fx+ q 1))) 1.0))
+                 (dk2 (f64- (f64-vec-ref cx (fx+ b5 (fx+ q 2))) 1.0))
+                 (dk3 (f64- (f64-vec-ref cx (fx+ b5 (fx+ q 3))) 1.0))
+                 ((h1 !f64-vec) (hy-corr-col4 hy psi ez nx px2 c0-dt dk0 dk1 dk2 dk3 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (hy-corr-band h1 psi ez cx nx px2 inv-dx c0-dt k-base p-base b5 (fx+ q 4) w cnt)))
+         ((fx< q w)
+          (let* ((dk (f64- (f64-vec-ref cx (fx+ b5 q)) 1.0))
+                 ((h1 !f64-vec) (hy-corr-col1 hy psi ez nx px2 c0-dt dk (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (hy-corr-band h1 psi ez cx nx px2 inv-dx c0-dt k-base p-base b5 (fx+ q 1) w cnt)))
+         (t hy)))
+      ((fx>= q w) hy)
+      (t
+       (let* ((dk (f64- (f64-vec-ref cx (fx+ b5 q)) 1.0))
+              ((h1 !f64-vec) (hy-corr-col1-gen hy psi ez nx px2 inv-dx c0-dt dk (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+         (hy-corr-band h1 psi ez cx nx px2 inv-dx c0-dt k-base p-base b5 (fx+ q 1) w cnt)))))
+
+  ;; Apply CPML-x Hy corrections over rows [ly..hi) across left and right bands.
   (def- corr-hy-rows ((hy !f64-vec) (psi &f64-vec) (ez &f64-vec) (cx &f64-vec) (nx i64) (px i64) (px2 i64)
                       (rstart i64) (inv-dx f64) (c0-dt f64) (ly i64) (hi i64)) -> !f64-vec
-    (if (fx>= ly hi) hy
-      (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b5 (fx* 5 nx))
-             ((h1 !f64-vec) (hy-corr-seg hy psi ez cx inv-dx c0-dt row prow b5 0 px))
-             ((h2 !f64-vec) (hy-corr-seg h1 psi ez cx inv-dx c0-dt (fx+ row rstart) (fx+ prow px) (fx+ b5 rstart) 0 px)))
-        (corr-hy-rows h2 psi ez cx nx px px2 rstart inv-dx c0-dt (fx+ ly 1) hi))))
+    (let ((cnt (fx- hi ly)))
+      (if (fx<= cnt 0) hy
+        (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b5 (fx* 5 nx))
+               ((h1 !f64-vec) (hy-corr-band hy psi ez cx nx px2 inv-dx c0-dt row prow b5 0 px cnt)))
+          (hy-corr-band h1 psi ez cx nx px2 inv-dx c0-dt (fx+ row rstart) (fx+ prow px) (fx+ b5 rstart) 0 px cnt)))))
 
   ;; Compute clamped non-PEC active row interval [lo..hi) within [ly..ly-end).
   (def- active-y-span ((ly i64) (ly-end i64) (gy0 i64) (ny i64) (per-y bool)) -> (values i64 i64)
@@ -693,7 +874,7 @@
       (let ((row (fx* r nx)))
         (hy-per-x-rows (hy-flat-yee hy ez chx row (fx+ row (fx- nx 1))) ez nx chx (fx+ r 1) hi))))
 
-  ;; Full Hy step on local rows [ly..ly-end): 1 flat Yee pass + optional x-PML row corrections.
+  ;; Full Hy step on local rows [ly..ly-end): 1 flat Yee pass + optional x-PML column-tile corrections.
   (def- step-hy ((hy !f64-vec) (phy-x &f64-vec) (ez &f64-vec) (c Ctx2D) (ly i64) (ly-end i64) (gy0 i64)) -> !f64-vec
     (let* ((nx (ctx2d-nx c))
            (ny (ctx2d-ny c))
@@ -713,32 +894,123 @@
                  (ctx2d-inv-dx c) (ctx2d-c0-dt c) lo hi)
                h1)))))))
 
-  ;; Update one x-PML segment of psi_ez_x along a row with unit stride +1.
-  (def- psi-ez-x-seg ((psi !f64-vec) (hy &f64-vec) (cx &f64-vec) (inv-dx f64)
-                      (k0 i64) (p0 i64) (be0 i64) (ae0 i64) (j i64) (cnt i64)) -> !f64-vec
-    (if (fx>= j cnt) psi
-      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
-             (dhy (f64* inv-dx (f64- (f64-vec-ref hy k) (f64-vec-ref hy (fx- k 1)))))
-             (np (f64+ (f64* (f64-vec-ref cx (fx+ be0 j)) (f64-vec-ref psi pk))
-                       (f64* (f64-vec-ref cx (fx+ ae0 j)) dhy))))
-        (psi-ez-x-seg (f64-vec-set psi pk np) hy cx inv-dx k0 p0 be0 ae0 (fx+ j 1) cnt))))
+  ;; Update 4 adjacent columns of psi_ez_x across cnt rows with hoisted coefficients (multi-affine BCE).
+  (def- psi-ez-col4 ((psi !f64-vec) (hy &f64-vec) (nx i64) (px2 i64)
+                     (be0 f64) (ae0 f64) (be1 f64) (ae1 f64) (be2 f64) (ae2 f64) (be3 f64) (ae3 f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (hm (f64-vec-ref hy (fx- k 1))) (h0 (f64-vec-ref hy k)) (h1 (f64-vec-ref hy (fx+ k 1)))
+             (h2 (f64-vec-ref hy (fx+ k 2))) (h3 (f64-vec-ref hy (fx+ k 3)))
+             (n0 (f64+ (f64* be0 (f64-vec-ref psi pk)) (f64* ae0 (f64- h0 hm))))
+             (n1 (f64+ (f64* be1 (f64-vec-ref psi (fx+ pk 1))) (f64* ae1 (f64- h1 h0))))
+             (n2 (f64+ (f64* be2 (f64-vec-ref psi (fx+ pk 2))) (f64* ae2 (f64- h2 h1))))
+             (n3 (f64+ (f64* be3 (f64-vec-ref psi (fx+ pk 3))) (f64* ae3 (f64- h3 h2)))))
+        (psi-ez-col4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set psi pk n0) (fx+ pk 1) n1) (fx+ pk 2) n2) (fx+ pk 3) n3)
+          hy nx px2 be0 ae0 be1 ae1 be2 ae2 be3 ae3 k0 p0 (fx+ r 1) cnt))))
 
-  ;; Sweep psi_ez_x over rows [ly..hi) in unit-stride row order (skipping PEC outer columns 0 and nx-1).
+  ;; Update 3 adjacent columns of psi_ez_x across cnt rows with hoisted coefficients (eliminates col1 tail for pm1=11).
+  (def- psi-ez-col3 ((psi !f64-vec) (hy &f64-vec) (nx i64) (px2 i64)
+                     (be0 f64) (ae0 f64) (be1 f64) (ae1 f64) (be2 f64) (ae2 f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (hm (f64-vec-ref hy (fx- k 1))) (h0 (f64-vec-ref hy k))
+             (h1 (f64-vec-ref hy (fx+ k 1))) (h2 (f64-vec-ref hy (fx+ k 2)))
+             (n0 (f64+ (f64* be0 (f64-vec-ref psi pk)) (f64* ae0 (f64- h0 hm))))
+             (n1 (f64+ (f64* be1 (f64-vec-ref psi (fx+ pk 1))) (f64* ae1 (f64- h1 h0))))
+             (n2 (f64+ (f64* be2 (f64-vec-ref psi (fx+ pk 2))) (f64* ae2 (f64- h2 h1)))))
+        (psi-ez-col3
+          (f64-vec-set (f64-vec-set (f64-vec-set psi pk n0) (fx+ pk 1) n1) (fx+ pk 2) n2)
+          hy nx px2 be0 ae0 be1 ae1 be2 ae2 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Update 1 tail column of psi_ez_x across cnt rows with hoisted coefficients.
+  (def- psi-ez-col1 ((psi !f64-vec) (hy &f64-vec) (nx i64) (px2 i64) (be f64) (ae f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (np (f64+ (f64* be (f64-vec-ref psi pk)) (f64* ae (f64- (f64-vec-ref hy k) (f64-vec-ref hy (fx- k 1)))))))
+        (psi-ez-col1 (f64-vec-set psi pk np) hy nx px2 be ae k0 p0 (fx+ r 1) cnt))))
+
+  ;; General-spacing exact-order column update for psi_ez_x across cnt rows.
+  (def- psi-ez-col1-gen ((psi !f64-vec) (hy &f64-vec) (nx i64) (px2 i64) (inv-dx f64) (be f64) (ae f64)
+                         (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (dhy (f64* inv-dx (f64- (f64-vec-ref hy k) (f64-vec-ref hy (fx- k 1)))))
+             (np (f64+ (f64* be (f64-vec-ref psi pk)) (f64* ae dhy))))
+        (psi-ez-col1-gen (f64-vec-set psi pk np) hy nx px2 inv-dx be ae k0 p0 (fx+ r 1) cnt))))
+
+  ;; Sweep one x-PML band of psi_ez_x across cnt rows (unit-dx col4/col3 fast path, general exact-order fallback).
+  (def- psi-ez-band ((psi !f64-vec) (hy &f64-vec) (cx &f64-vec) (nx i64) (px2 i64) (inv-dx f64)
+                     (k-base i64) (p-base i64) (be0 i64) (ae0 i64) (q i64) (w i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((f64= inv-dx 1.0)
+       (cond
+         ((fx<= (fx+ q 4) w)
+          (let* ((b0 (f64-vec-ref cx (fx+ be0 q))) (a0 (f64-vec-ref cx (fx+ ae0 q)))
+                 (b1 (f64-vec-ref cx (fx+ be0 (fx+ q 1)))) (a1 (f64-vec-ref cx (fx+ ae0 (fx+ q 1))))
+                 (b2 (f64-vec-ref cx (fx+ be0 (fx+ q 2)))) (a2 (f64-vec-ref cx (fx+ ae0 (fx+ q 2))))
+                 (b3 (f64-vec-ref cx (fx+ be0 (fx+ q 3)))) (a3 (f64-vec-ref cx (fx+ ae0 (fx+ q 3))))
+                 ((p1 !f64-vec) (psi-ez-col4 psi hy nx px2 b0 a0 b1 a1 b2 a2 b3 a3 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-ez-band p1 hy cx nx px2 inv-dx k-base p-base be0 ae0 (fx+ q 4) w cnt)))
+         ((fx<= (fx+ q 3) w)
+          (let* ((b0 (f64-vec-ref cx (fx+ be0 q))) (a0 (f64-vec-ref cx (fx+ ae0 q)))
+                 (b1 (f64-vec-ref cx (fx+ be0 (fx+ q 1)))) (a1 (f64-vec-ref cx (fx+ ae0 (fx+ q 1))))
+                 (b2 (f64-vec-ref cx (fx+ be0 (fx+ q 2)))) (a2 (f64-vec-ref cx (fx+ ae0 (fx+ q 2))))
+                 ((p1 !f64-vec) (psi-ez-col3 psi hy nx px2 b0 a0 b1 a1 b2 a2 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-ez-band p1 hy cx nx px2 inv-dx k-base p-base be0 ae0 (fx+ q 3) w cnt)))
+         ((fx< q w)
+          (let* ((be (f64-vec-ref cx (fx+ be0 q))) (ae (f64-vec-ref cx (fx+ ae0 q)))
+                 ((p1 !f64-vec) (psi-ez-col1 psi hy nx px2 be ae (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-ez-band p1 hy cx nx px2 inv-dx k-base p-base be0 ae0 (fx+ q 1) w cnt)))
+         (t psi)))
+      ((fx>= q w) psi)
+      (t
+       (let* ((be (f64-vec-ref cx (fx+ be0 q))) (ae (f64-vec-ref cx (fx+ ae0 q)))
+              ((p1 !f64-vec) (psi-ez-col1-gen psi hy nx px2 inv-dx be ae (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+         (psi-ez-band p1 hy cx nx px2 inv-dx k-base p-base be0 ae0 (fx+ q 1) w cnt)))))
+
+  ;; Sweep psi_ez_x over rows [ly..hi) in col4 tiles (skipping PEC outer columns 0 and nx-1).
   (def- sweep-psi-ez-x-rows ((psi !f64-vec) (hy &f64-vec) (cx &f64-vec) (nx i64) (px i64) (px2 i64)
                              (rstart i64) (inv-dx f64) (ly i64) (hi i64)) -> !f64-vec
-    (if (fx>= ly hi) psi
-      (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (pm1 (fx- px 1))
-             ((p1 !f64-vec) (psi-ez-x-seg psi hy cx inv-dx (fx+ row 1) (fx+ prow 1) 1 (fx+ nx 1) 0 pm1))
-             ((p2 !f64-vec) (psi-ez-x-seg p1 hy cx inv-dx (fx+ row rstart) (fx+ prow px) rstart (fx+ nx rstart) 0 pm1)))
-        (sweep-psi-ez-x-rows p2 hy cx nx px px2 rstart inv-dx (fx+ ly 1) hi))))
+    (let ((cnt (fx- hi ly)) (pm1 (fx- px 1)))
+      (if (or (fx<= cnt 0) (fx<= pm1 0)) psi
+        (let* ((row (fx* ly nx)) (prow (fx* ly px2))
+               ((p1 !f64-vec) (psi-ez-band psi hy cx nx px2 inv-dx (fx+ row 1) (fx+ prow 1) 1 (fx+ nx 1) 0 pm1 cnt)))
+          (psi-ez-band p1 hy cx nx px2 inv-dx (fx+ row rstart) (fx+ prow px) rstart (fx+ nx rstart) 0 pm1 cnt)))))
 
-  ;; Update psi_ez_y along a single y-PML row [k..end).
-  (def- psi-ez-y-row ((psi !f64-vec) (hx &f64-vec) (nx i64) (inv-dy f64) (be f64) (ae f64)
-                      (k i64) (end i64) (pk i64)) -> !f64-vec
-    (if (fx>= k end) psi
-      (let* ((dhx (f64* inv-dy (f64- (f64-vec-ref hx k) (f64-vec-ref hx (fx- k nx)))))
+  ;; One psi_ez_y row lane: be * psi[pk] + ae_d * (hx[k] - hx[k-nx]).
+  (defmacro psi-ez-y-lane (psi hx nx be ae-d k pk)
+    `(f64+ (f64* ,be (f64-vec-ref ,psi ,pk)) (f64* ,ae-d (f64- (f64-vec-ref ,hx ,k) (f64-vec-ref ,hx (fx- ,k ,nx))))))
+
+  ;; Update psi_ez_y along a single y-PML row [k0..k0+cnt) via 4x two-latch SLP.
+  (def- psi-ez-y-row ((psi !f64-vec) (hx &f64-vec) (nx i64) (be f64) (ae-d f64)
+                      (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+              (v0 (psi-ez-y-lane psi hx nx be ae-d k pk))
+              (v1 (psi-ez-y-lane psi hx nx be ae-d (fx+ k 1) (fx+ pk 1)))
+              (v2 (psi-ez-y-lane psi hx nx be ae-d (fx+ k 2) (fx+ pk 2)))
+              (v3 (psi-ez-y-lane psi hx nx be ae-d (fx+ k 3) (fx+ pk 3))))
+         (psi-ez-y-row
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set psi pk v0) (fx+ pk 1) v1) (fx+ pk 2) v2) (fx+ pk 3) v3)
+           hx nx be ae-d k0 p0 (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (psi-ez-y-row (f64-vec-set psi (fx+ p0 j) (psi-ez-y-lane psi hx nx be ae-d (fx+ k0 j) (fx+ p0 j)))
+         hx nx be ae-d k0 p0 (fx+ j 1) cnt))
+      (t psi)))
+
+  ;; General-spacing exact-order psi_ez_y row update: be * psi + ae * (inv_dy * (hx[k] - hx[k-nx])).
+  (def- psi-ez-y-row-gen ((psi !f64-vec) (hx &f64-vec) (nx i64) (inv-dy f64) (be f64) (ae f64)
+                          (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) psi
+      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+             (dhx (f64* inv-dy (f64- (f64-vec-ref hx k) (f64-vec-ref hx (fx- k nx)))))
              (np (f64+ (f64* be (f64-vec-ref psi pk)) (f64* ae dhx))))
-        (psi-ez-y-row (f64-vec-set psi pk np) hx nx inv-dy be ae (fx+ k 1) end (fx+ pk 1)))))
+        (psi-ez-y-row-gen (f64-vec-set psi pk np) hx nx inv-dy be ae k0 p0 (fx+ j 1) cnt))))
 
   ;; Sweep psi_ez_y over active y-PML rows within [ly..ly-end).
   (def- sweep-psi-ez-y ((pez-y !f64-vec) (hx &f64-vec) (cy &f64-vec) (nx i64) (ny i64) (py i64)
@@ -747,19 +1019,52 @@
       (let ((gy (fx+ gy0 ly)))
         (if (and (fx> gy 0) (fx< gy (fx- ny 1)) (or (fx< gy py) (fx>= gy (fx- ny py))))
           (let* ((row (fx* ly nx)) (pr (if (fx< gy py) gy (fx+ py (fx- gy (fx- ny py)))))
-                 (be (f64-vec-ref cy gy)) (ae (f64-vec-ref cy (fx+ ny gy))))
-            (sweep-psi-ez-y (psi-ez-y-row pez-y hx nx inv-dy be ae (fx+ row xlo) (fx+ row xhi) (fx+ (fx* pr nx) xlo))
-              hx cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
+                 (be (f64-vec-ref cy gy)) (ae (f64-vec-ref cy (fx+ ny gy)))
+                 (k0 (fx+ row xlo)) (p0 (fx+ (fx* pr nx) xlo)) (cnt (fx- xhi xlo))
+                 ((p1 !f64-vec) (if (f64= inv-dy 1.0)
+                                  (psi-ez-y-row pez-y hx nx be ae k0 p0 0 cnt)
+                                  (psi-ez-y-row-gen pez-y hx nx inv-dy be ae k0 p0 0 cnt))))
+            (sweep-psi-ez-y p1 hx cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
           (sweep-psi-ez-y pez-y hx cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0)))))
 
-  ;; Pure lossless flat Yee Ez update on contiguous slice [k..end) (1 call per step!).
+  ;; One lossless Ez update lane for unit cell spacing (inv_dx == inv_dy == 1.0, bit-exact).
+  (defmacro ez-unit-lane (ez hx hy cb nx k)
+    `(f64+ (f64-vec-ref ,ez ,k)
+       (f64* (f64-vec-ref ,cb ,k)
+         (f64- (f64- (f64-vec-ref ,hy ,k) (f64-vec-ref ,hy (fx- ,k 1)))
+               (f64- (f64-vec-ref ,hx ,k) (f64-vec-ref ,hx (fx- ,k ,nx)))))))
+
+  ;; Pure lossless flat Yee Ez update for unit spacing via 4x two-latch SLP (100% bit-exact).
+  (def- ez-flat-lossless-unit ((ez !f64-vec) (hx &f64-vec) (hy &f64-vec) (cb &f64-vec)
+                               (nx i64) (k i64) (end i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let ((v0 (ez-unit-lane ez hx hy cb nx k))
+             (v1 (ez-unit-lane ez hx hy cb nx (fx+ k 1)))
+             (v2 (ez-unit-lane ez hx hy cb nx (fx+ k 2)))
+             (v3 (ez-unit-lane ez hx hy cb nx (fx+ k 3))))
+         (ez-flat-lossless-unit
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ez k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           hx hy cb nx (fx+ k 4) end)))
+      ((fx< k end)
+       (ez-flat-lossless-unit (f64-vec-set ez k (ez-unit-lane ez hx hy cb nx k)) hx hy cb nx (fx+ k 1) end))
+      (t ez)))
+
+  ;; Pure lossless flat Yee Ez update on contiguous slice [k..end) for general spacing.
   (def- ez-flat-lossless ((ez !f64-vec) (hx &f64-vec) (hy &f64-vec) (cb &f64-vec)
                           (nx i64) (inv-dx f64) (inv-dy f64) (k i64) (end i64)) -> !f64-vec
+    (if (and (f64= inv-dx 1.0) (f64= inv-dy 1.0))
+      (ez-flat-lossless-unit ez hx hy cb nx k end)
+      (ez-flat-lossless-gen ez hx hy cb nx inv-dx inv-dy k end)))
+
+  ;; General-spacing lossless flat Yee Ez update on contiguous slice [k..end).
+  (def- ez-flat-lossless-gen ((ez !f64-vec) (hx &f64-vec) (hy &f64-vec) (cb &f64-vec)
+                              (nx i64) (inv-dx f64) (inv-dy f64) (k i64) (end i64)) -> !f64-vec
     (if (fx>= k end) ez
       (let* ((dhy (f64* inv-dx (f64- (f64-vec-ref hy k) (f64-vec-ref hy (fx- k 1)))))
              (dhx (f64* inv-dy (f64- (f64-vec-ref hx k) (f64-vec-ref hx (fx- k nx)))))
              (v (f64+ (f64-vec-ref ez k) (f64* (f64-vec-ref cb k) (f64- dhy dhx)))))
-        (ez-flat-lossless (f64-vec-set ez k v) hx hy cb nx inv-dx inv-dy (fx+ k 1) end))))
+        (ez-flat-lossless-gen (f64-vec-set ez k v) hx hy cb nx inv-dx inv-dy (fx+ k 1) end))))
 
   ;; General conductive flat Yee Ez update on contiguous slice [k..end).
   (def- ez-flat-lossy ((ez !f64-vec) (hx &f64-vec) (hy &f64-vec) (ca &f64-vec) (cb &f64-vec)
@@ -795,32 +1100,125 @@
                       (f64* (f64-vec-ref cb row) (f64- dhy dhx)))))
         (ez-wrap-x (f64-vec-set ez row v) hx hy ca cb hs nx inv-dx inv-dy (fx+ ly 1) ly-end))))
 
-  ;; Apply CPML-x correction to one x-PML segment of Ez along a row with unit stride +1.
-  (def- ez-corr-x-seg ((ez !f64-vec) (psi &f64-vec) (hy &f64-vec) (cb &f64-vec) (cx &f64-vec)
-                       (inv-dx f64) (k0 i64) (p0 i64) (ke0 i64) (j i64) (cnt i64)) -> !f64-vec
-    (if (fx>= j cnt) ez
-      (let* ((k (fx+ k0 j))
-             (dhy (f64* inv-dx (f64- (f64-vec-ref hy k) (f64-vec-ref hy (fx- k 1)))))
-             (dk (f64- (f64-vec-ref cx (fx+ ke0 j)) 1.0))
-             (v (f64+ (f64-vec-ref ez k) (f64* (f64-vec-ref cb k) (f64+ (f64* dk dhy) (f64-vec-ref psi (fx+ p0 j)))))))
-        (ez-corr-x-seg (f64-vec-set ez k v) psi hy cb cx inv-dx k0 p0 ke0 (fx+ j 1) cnt))))
+  ;; Apply CPML-x correction to 4 adjacent columns of Ez across cnt rows with hoisted coefficients (multi-affine BCE).
+  (def- ez-corr-col4 ((ez !f64-vec) (psi &f64-vec) (hy &f64-vec) (cb &f64-vec) (nx i64) (px2 i64)
+                      (dk0 f64) (dk1 f64) (dk2 f64) (dk3 f64)
+                      (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) ez
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (hm (f64-vec-ref hy (fx- k 1))) (h0 (f64-vec-ref hy k)) (h1 (f64-vec-ref hy (fx+ k 1)))
+             (h2 (f64-vec-ref hy (fx+ k 2))) (h3 (f64-vec-ref hy (fx+ k 3)))
+             (v0 (f64+ (f64-vec-ref ez k) (f64* (f64-vec-ref cb k) (f64+ (f64* dk0 (f64- h0 hm)) (f64-vec-ref psi pk)))))
+             (v1 (f64+ (f64-vec-ref ez (fx+ k 1)) (f64* (f64-vec-ref cb (fx+ k 1)) (f64+ (f64* dk1 (f64- h1 h0)) (f64-vec-ref psi (fx+ pk 1))))))
+             (v2 (f64+ (f64-vec-ref ez (fx+ k 2)) (f64* (f64-vec-ref cb (fx+ k 2)) (f64+ (f64* dk2 (f64- h2 h1)) (f64-vec-ref psi (fx+ pk 2))))))
+             (v3 (f64+ (f64-vec-ref ez (fx+ k 3)) (f64* (f64-vec-ref cb (fx+ k 3)) (f64+ (f64* dk3 (f64- h3 h2)) (f64-vec-ref psi (fx+ pk 3)))))))
+        (ez-corr-col4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ez k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+          psi hy cb nx px2 dk0 dk1 dk2 dk3 k0 p0 (fx+ r 1) cnt))))
 
-  ;; Apply CPML-x Ez corrections across all active x-PML rows [ly..hi) in unit-stride row order.
+  ;; Apply CPML-x correction to 3 adjacent columns of Ez across cnt rows with hoisted coefficients.
+  (def- ez-corr-col3 ((ez !f64-vec) (psi &f64-vec) (hy &f64-vec) (cb &f64-vec) (nx i64) (px2 i64)
+                      (dk0 f64) (dk1 f64) (dk2 f64) (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) ez
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (hm (f64-vec-ref hy (fx- k 1))) (h0 (f64-vec-ref hy k))
+             (h1 (f64-vec-ref hy (fx+ k 1))) (h2 (f64-vec-ref hy (fx+ k 2)))
+             (v0 (f64+ (f64-vec-ref ez k) (f64* (f64-vec-ref cb k) (f64+ (f64* dk0 (f64- h0 hm)) (f64-vec-ref psi pk)))))
+             (v1 (f64+ (f64-vec-ref ez (fx+ k 1)) (f64* (f64-vec-ref cb (fx+ k 1)) (f64+ (f64* dk1 (f64- h1 h0)) (f64-vec-ref psi (fx+ pk 1))))))
+             (v2 (f64+ (f64-vec-ref ez (fx+ k 2)) (f64* (f64-vec-ref cb (fx+ k 2)) (f64+ (f64* dk2 (f64- h2 h1)) (f64-vec-ref psi (fx+ pk 2)))))))
+        (ez-corr-col3
+          (f64-vec-set (f64-vec-set (f64-vec-set ez k v0) (fx+ k 1) v1) (fx+ k 2) v2)
+          psi hy cb nx px2 dk0 dk1 dk2 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Apply CPML-x correction to 1 tail column of Ez across cnt rows with hoisted coefficient.
+  (def- ez-corr-col1 ((ez !f64-vec) (psi &f64-vec) (hy &f64-vec) (cb &f64-vec) (nx i64) (px2 i64) (dk f64)
+                      (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) ez
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (v (f64+ (f64-vec-ref ez k)
+                  (f64* (f64-vec-ref cb k) (f64+ (f64* dk (f64- (f64-vec-ref hy k) (f64-vec-ref hy (fx- k 1)))) (f64-vec-ref psi pk))))))
+        (ez-corr-col1 (f64-vec-set ez k v) psi hy cb nx px2 dk k0 p0 (fx+ r 1) cnt))))
+
+  ;; General-spacing exact-order CPML-x Ez correction column across cnt rows.
+  (def- ez-corr-col1-gen ((ez !f64-vec) (psi &f64-vec) (hy &f64-vec) (cb &f64-vec) (nx i64) (px2 i64)
+                          (inv-dx f64) (dk f64) (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) ez
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (dhy (f64* inv-dx (f64- (f64-vec-ref hy k) (f64-vec-ref hy (fx- k 1)))))
+             (v (f64+ (f64-vec-ref ez k) (f64* (f64-vec-ref cb k) (f64+ (f64* dk dhy) (f64-vec-ref psi pk))))))
+        (ez-corr-col1-gen (f64-vec-set ez k v) psi hy cb nx px2 inv-dx dk k0 p0 (fx+ r 1) cnt))))
+
+  ;; Apply CPML-x Ez corrections across one x-PML band (unit-dx col4/col3 fast path, general exact-order fallback).
+  (def- ez-corr-band ((ez !f64-vec) (psi &f64-vec) (hy &f64-vec) (cb &f64-vec) (cx &f64-vec) (nx i64) (px2 i64)
+                      (inv-dx f64) (k-base i64) (p-base i64) (ke0 i64) (q i64) (w i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((f64= inv-dx 1.0)
+       (cond
+         ((fx<= (fx+ q 4) w)
+          (let* ((dk0 (f64- (f64-vec-ref cx (fx+ ke0 q)) 1.0))
+                 (dk1 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 1))) 1.0))
+                 (dk2 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 2))) 1.0))
+                 (dk3 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 3))) 1.0))
+                 ((e1 !f64-vec) (ez-corr-col4 ez psi hy cb nx px2 dk0 dk1 dk2 dk3 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (ez-corr-band e1 psi hy cb cx nx px2 inv-dx k-base p-base ke0 (fx+ q 4) w cnt)))
+         ((fx<= (fx+ q 3) w)
+          (let* ((dk0 (f64- (f64-vec-ref cx (fx+ ke0 q)) 1.0))
+                 (dk1 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 1))) 1.0))
+                 (dk2 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 2))) 1.0))
+                 ((e1 !f64-vec) (ez-corr-col3 ez psi hy cb nx px2 dk0 dk1 dk2 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (ez-corr-band e1 psi hy cb cx nx px2 inv-dx k-base p-base ke0 (fx+ q 3) w cnt)))
+         ((fx< q w)
+          (let* ((dk (f64- (f64-vec-ref cx (fx+ ke0 q)) 1.0))
+                 ((e1 !f64-vec) (ez-corr-col1 ez psi hy cb nx px2 dk (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (ez-corr-band e1 psi hy cb cx nx px2 inv-dx k-base p-base ke0 (fx+ q 1) w cnt)))
+         (t ez)))
+      ((fx>= q w) ez)
+      (t
+       (let* ((dk (f64- (f64-vec-ref cx (fx+ ke0 q)) 1.0))
+              ((e1 !f64-vec) (ez-corr-col1-gen ez psi hy cb nx px2 inv-dx dk (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+         (ez-corr-band e1 psi hy cb cx nx px2 inv-dx k-base p-base ke0 (fx+ q 1) w cnt)))))
+
+  ;; Apply CPML-x Ez corrections across all active x-PML rows [ly..hi) in col4 tiles.
   (def- corr-ez-x-rows ((ez !f64-vec) (psi &f64-vec) (hy &f64-vec) (cb &f64-vec) (cx &f64-vec)
                         (nx i64) (px i64) (px2 i64) (rstart i64) (inv-dx f64) (ly i64) (hi i64)) -> !f64-vec
-    (if (fx>= ly hi) ez
-      (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b2 (fx* 2 nx)) (pm1 (fx- px 1))
-             ((e1 !f64-vec) (ez-corr-x-seg ez psi hy cb cx inv-dx (fx+ row 1) (fx+ prow 1) (fx+ b2 1) 0 pm1))
-             ((e2 !f64-vec) (ez-corr-x-seg e1 psi hy cb cx inv-dx (fx+ row rstart) (fx+ prow px) (fx+ b2 rstart) 0 pm1)))
-        (corr-ez-x-rows e2 psi hy cb cx nx px px2 rstart inv-dx (fx+ ly 1) hi))))
+    (let ((cnt (fx- hi ly)) (pm1 (fx- px 1)))
+      (if (or (fx<= cnt 0) (fx<= pm1 0)) ez
+        (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b2 (fx* 2 nx))
+               ((e1 !f64-vec) (ez-corr-band ez psi hy cb cx nx px2 inv-dx (fx+ row 1) (fx+ prow 1) (fx+ b2 1) 0 pm1 cnt)))
+          (ez-corr-band e1 psi hy cb cx nx px2 inv-dx (fx+ row rstart) (fx+ prow px) (fx+ b2 rstart) 0 pm1 cnt)))))
 
-  ;; Apply CPML-y correction along one y-PML row of Ez [k..end): ez[k] -= cb[k] * ((kei - 1)*dhx + psi).
-  (def- ez-corr-y-row ((ez !f64-vec) (psi &f64-vec) (hx &f64-vec) (cb &f64-vec) (nx i64) (inv-dy f64)
-                       (dk f64) (k i64) (end i64) (pk i64)) -> !f64-vec
-    (if (fx>= k end) ez
-      (let* ((dhx (f64* inv-dy (f64- (f64-vec-ref hx k) (f64-vec-ref hx (fx- k nx)))))
+  ;; One Ez y-PML correction lane: ez[k] - cb[k] * (dk_d * (hx[k] - hx[k-nx]) + psi[pk]).
+  (defmacro ez-corr-y-lane (ez psi hx cb nx dk-d k pk)
+    `(f64- (f64-vec-ref ,ez ,k)
+       (f64* (f64-vec-ref ,cb ,k)
+         (f64+ (f64* ,dk-d (f64- (f64-vec-ref ,hx ,k) (f64-vec-ref ,hx (fx- ,k ,nx)))) (f64-vec-ref ,psi ,pk)))))
+
+  ;; Apply CPML-y correction along one y-PML row of Ez [k0..k0+cnt) via 4x two-latch SLP.
+  (def- ez-corr-y-row ((ez !f64-vec) (psi &f64-vec) (hx &f64-vec) (cb &f64-vec) (nx i64)
+                       (dk-d f64) (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+              (v0 (ez-corr-y-lane ez psi hx cb nx dk-d k pk))
+              (v1 (ez-corr-y-lane ez psi hx cb nx dk-d (fx+ k 1) (fx+ pk 1)))
+              (v2 (ez-corr-y-lane ez psi hx cb nx dk-d (fx+ k 2) (fx+ pk 2)))
+              (v3 (ez-corr-y-lane ez psi hx cb nx dk-d (fx+ k 3) (fx+ pk 3))))
+         (ez-corr-y-row
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ez k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           psi hx cb nx dk-d k0 p0 (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (ez-corr-y-row (f64-vec-set ez (fx+ k0 j) (ez-corr-y-lane ez psi hx cb nx dk-d (fx+ k0 j) (fx+ p0 j)))
+         psi hx cb nx dk-d k0 p0 (fx+ j 1) cnt))
+      (t ez)))
+
+  ;; General-spacing exact-order CPML-y Ez correction row: ez -= cb * (dk * (inv_dy * dhx) + psi).
+  (def- ez-corr-y-row-gen ((ez !f64-vec) (psi &f64-vec) (hx &f64-vec) (cb &f64-vec) (nx i64)
+                           (inv-dy f64) (dk f64) (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) ez
+      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+             (dhx (f64* inv-dy (f64- (f64-vec-ref hx k) (f64-vec-ref hx (fx- k nx)))))
              (v (f64- (f64-vec-ref ez k) (f64* (f64-vec-ref cb k) (f64+ (f64* dk dhx) (f64-vec-ref psi pk))))))
-        (ez-corr-y-row (f64-vec-set ez k v) psi hx cb nx inv-dy dk (fx+ k 1) end (fx+ pk 1)))))
+        (ez-corr-y-row-gen (f64-vec-set ez k v) psi hx cb nx inv-dy dk k0 p0 (fx+ j 1) cnt))))
 
   ;; Apply CPML-y Ez corrections over active y-PML rows within [ly..ly-end).
   (def- corr-ez-y ((ez !f64-vec) (pez-y &f64-vec) (hx &f64-vec) (cb &f64-vec) (cy &f64-vec)
@@ -830,9 +1228,12 @@
       (let ((gy (fx+ gy0 ly)))
         (if (and (fx> gy 0) (fx< gy (fx- ny 1)) (or (fx< gy py) (fx>= gy (fx- ny py))))
           (let* ((row (fx* ly nx)) (pr (if (fx< gy py) gy (fx+ py (fx- gy (fx- ny py)))))
-                 (dk (f64- (f64-vec-ref cy (fx+ (fx* 2 ny) gy)) 1.0)))
-            (corr-ez-y (ez-corr-y-row ez pez-y hx cb nx inv-dy dk (fx+ row xlo) (fx+ row xhi) (fx+ (fx* pr nx) xlo))
-              pez-y hx cb cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
+                 (dk (f64- (f64-vec-ref cy (fx+ (fx* 2 ny) gy)) 1.0))
+                 (k0 (fx+ row xlo)) (p0 (fx+ (fx* pr nx) xlo)) (cnt (fx- xhi xlo))
+                 ((e1 !f64-vec) (if (f64= inv-dy 1.0)
+                                  (ez-corr-y-row ez pez-y hx cb nx dk k0 p0 0 cnt)
+                                  (ez-corr-y-row-gen ez pez-y hx cb nx inv-dy dk k0 p0 0 cnt))))
+            (corr-ez-y e1 pez-y hx cb cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
           (corr-ez-y ez pez-y hx cb cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0)))))
 
   ;; Run flat Yee Ez interior rows [lo..hi) when per-x is true (updating columns 1..nx-1 per row, then wrap i=0).
