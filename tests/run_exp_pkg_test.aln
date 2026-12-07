@@ -5861,7 +5861,7 @@
         "(import exp.stiff_radau :as r)\n(def main () (r/make-radaustep 0.0 1.0 nil nil nil nil))\n" "not exported")
       (run-modes repo-dir alien "stiff ODE and DAE numerical oracles" suite flags "STIFF_DAE_OK SHA256=" (all-modes))
       (transcript-parity repo-dir alien tmp-dir "stiff_dae" suite)
-      (run-modes repo-dir alien "stiff numerical review: seven reproducers" "tests/exp_stiff_dae_review_test.aln"
+      (run-modes repo-dir alien "stiff numerical review: eleven reproducers" "tests/exp_stiff_dae_review_test.aln"
         flags "STIFF_DAE_REVIEW_OK" (all-modes))
       (run-pure-a64-marker repo-dir alien tmp-dir "exp_stiff_dae_review" "tests/exp_stiff_dae_review_test.aln" "STIFF_DAE_REVIEW_OK")
       (run-peak-live-modes repo-dir alien "stiff ODE and DAE 51,200 validation trials"
