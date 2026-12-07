@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 214 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_str_in_p/2, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_pvec_kind_p/1, xa_air_opt_licm_sandbox_tc_p/2, xa_air_opt_licm_vec_len_args_p/2, xa_air_opt_licm_str_kind_p/1, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_push_preds/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/7, xa_air_opt_licm_mk_cx/12, xa_air_opt_licm_resolve/3, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_fconst_p/1, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/4, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/9, xa_air_opt_licm_optional/3, xa_air_opt_licm_optional_loop/3, xa_air_opt_licm_need_set/2, xa_air_opt_licm_commit/7, xa_air_opt_licm_loops/9, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_param_vars/2, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_mod/1, xa_air_opt_licm_fns/2, xa_air_opt_licm_dd_key/1, xa_air_opt_licm_dedupe/5, xa_air_opt_licm_dst_names/3, xa_air_opt_licm_name_set/2, xa_air_opt_licm_move_names/3, xa_air_opt_licm_merge_kept/3, xa_air_opt_licm_merge_dups/3, xa_air_opt_licm_gp_cap/0, xa_air_opt_licm_fp_cap/0, xa_air_opt_licm_rclass/1, xa_air_opt_licm_term_vars/2, xa_air_opt_licm_moved_p/2, xa_air_opt_licm_dst_list/2, xa_air_opt_licm_lv_insts/7, xa_air_opt_licm_lv_add_uses/4, xa_air_opt_licm_lv_blk/7, xa_air_opt_licm_lv_split/4, xa_air_opt_licm_lv_sums/8, xa_air_opt_licm_lv_exits/7, xa_air_opt_licm_lv_union/4, xa_air_opt_licm_lv_out/5, xa_air_opt_licm_lv_pass/4, xa_air_opt_licm_lv_fix/4, xa_air_opt_licm_pk_add/4, xa_air_opt_licm_pk_kill/3, xa_air_opt_licm_pk_mark/1, xa_air_opt_licm_pk_back/6, xa_air_opt_licm_pk_blks/10, xa_air_opt_licm_pressure/8, xa_air_opt_licm_victims/8, xa_air_opt_licm_reads_p/2, xa_air_opt_licm_facts_read_p/2, xa_air_opt_licm_uses_dropped_p/2, xa_air_opt_licm_drop_idx/5, xa_air_opt_licm_budget/7, xa_air_opt_licm_small_p/4, xa_air_opt_licm_drop_opt/4, xa_air_opt_licm_budget_measure/7, xa_air_opt_licm_loop_reads/6, xa_air_opt_licm_reads_insts/6, xa_air_opt_licm_merge_subst/2, xa_air_opt_licm_merge_subst_loop/3, xa_air_opt_licm_st_check/2, xa_air_opt_licm_st_fails/2, xa_air_opt_licm_st_find_fn_loop/2, xa_air_opt_licm_st_find_fn/2, xa_air_opt_licm_st_insts_def_p/4, xa_air_opt_licm_st_def_loop/4, xa_air_opt_licm_st_def_blk/2, xa_air_opt_licm_st_pos_src/0, xa_air_opt_licm_st_neg_src/0, xa_air_opt_licm_st_r2_src/0, xa_air_opt_licm_st_r3_src/0, xa_air_opt_licm_st_press_src/0, xa_air_opt_licm_st_r3_checks/1, xa_air_opt_licm_st_r4_src/0, xa_air_opt_licm_st_chain/3, xa_air_opt_licm_st_fdup_src/0, xa_air_opt_licm_st_r4_checks/1, xa_air_opt_licm_st_gvn_src/0, xa_air_opt_licm_gvn_selftest/0, xa_air_opt_licm_st_mod/0, xa_air_opt_licm_st_at_p/4, xa_air_opt_licm_st_r2_checks/1, xa_air_opt_licm_selftest/0, xa_air_opt_l_sbpos_try_split_hdr/8]).
+-export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_str_in_p/2, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_pvec_kind_p/1, xa_air_opt_licm_sandbox_tc_p/2, xa_air_opt_licm_vec_len_args_p/2, xa_air_opt_licm_str_kind_p/1, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_push_preds/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/7, xa_air_opt_licm_mk_cx/12, xa_air_opt_licm_resolve/3, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_fconst_p/1, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/4, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/9, xa_air_opt_licm_optional/3, xa_air_opt_licm_optional_loop/3, xa_air_opt_licm_need_set/2, xa_air_opt_licm_commit/7, xa_air_opt_licm_loops/9, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_param_vars/2, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_mod/1, xa_air_opt_licm_fns/2, xa_air_opt_licm_dd_key/1, xa_air_opt_licm_dedupe/5, xa_air_opt_licm_dst_names/3, xa_air_opt_licm_name_set/2, xa_air_opt_licm_move_names/3, xa_air_opt_licm_merge_kept/3, xa_air_opt_licm_merge_dups/3, xa_air_opt_licm_gp_cap/0, xa_air_opt_licm_fp_cap/0, xa_air_opt_licm_rclass/1, xa_air_opt_licm_term_vars/2, xa_air_opt_licm_moved_p/2, xa_air_opt_licm_dst_list/2, xa_air_opt_licm_lv_insts/7, xa_air_opt_licm_lv_add_uses/4, xa_air_opt_licm_lv_blk/7, xa_air_opt_licm_lv_split/4, xa_air_opt_licm_lv_sums/8, xa_air_opt_licm_lv_exits/7, xa_air_opt_licm_lv_union/4, xa_air_opt_licm_lv_out/5, xa_air_opt_licm_lv_pass/4, xa_air_opt_licm_lv_fix/4, xa_air_opt_licm_pk_add/4, xa_air_opt_licm_pk_kill/3, xa_air_opt_licm_pk_mark/1, xa_air_opt_licm_pk_back/6, xa_air_opt_licm_pk_blks/10, xa_air_opt_licm_pressure/8, xa_air_opt_licm_victims/8, xa_air_opt_licm_reads_p/2, xa_air_opt_licm_facts_read_p/2, xa_air_opt_licm_uses_dropped_p/2, xa_air_opt_licm_drop_idx/5, xa_air_opt_licm_budget/7, xa_air_opt_licm_small_p/4, xa_air_opt_licm_drop_opt/4, xa_air_opt_licm_budget_measure/7, xa_air_opt_licm_loop_reads/6, xa_air_opt_licm_reads_insts/6, xa_air_opt_licm_merge_subst/2, xa_air_opt_licm_merge_subst_loop/3, xa_air_opt_licm_sink_var_is_p/2, xa_air_opt_licm_sink_imm_is_p/2, xa_air_opt_licm_sink_dst/1, xa_air_opt_licm_sink_box_at/3, xa_air_opt_licm_sink_bad_op_p/1, xa_air_opt_licm_sink_pdefs/3, xa_air_opt_licm_sink_scan_insts/5, xa_air_opt_licm_sink_alloc_op_p/1, xa_air_opt_licm_sink_has_box_insts_p/3, xa_air_opt_licm_sink_has_box_p/3, xa_air_opt_licm_sink_young_params_p/1, xa_air_opt_licm_sink_scan/4, xa_air_opt_licm_sink_fact_ops/2, xa_air_opt_licm_sink_ops/6, xa_air_opt_licm_sink_use_insts/7, xa_air_opt_licm_sink_uses/6, xa_air_opt_licm_sink_pfact_ops/2, xa_air_opt_licm_sink_nca/5, xa_air_opt_licm_sink_cyc_p/6, xa_air_opt_licm_sink_target/8, xa_air_opt_licm_sink_ptr_ok_p/2, xa_air_opt_licm_sink_entry_ok_p/2, xa_air_opt_licm_sink_avoid_p/6, xa_air_opt_licm_sink_ret_p/1, xa_air_opt_licm_sink_rm_add/4, xa_air_opt_licm_sink_targets/10, xa_air_opt_licm_sink_leaders/1, xa_air_opt_licm_sink_leaders_loop/5, xa_air_opt_licm_sink_tmaps/4, xa_air_opt_licm_sink_batch_of/4, xa_air_opt_licm_sink_batch_with_p/3, xa_air_opt_licm_sink_colder_p/4, xa_air_opt_licm_sink_batch_ok_p/6, xa_air_opt_licm_sink_plan/6, xa_air_opt_licm_sink_pfx/3, xa_air_opt_licm_sink_rw_insts/7, xa_air_opt_licm_sink_push_tris/2, xa_air_opt_licm_sink_rw_blk/3, xa_air_opt_licm_sink_apply/6, xa_air_opt_licm_sink_want/2, xa_air_opt_licm_sink_xmap/3, xa_air_opt_licm_sink_unbox_of/2, xa_air_opt_licm_sink_fwd_insts/6, xa_air_opt_licm_sink_fwd/5, xa_air_opt_licm_sink_fwd_counts/2, xa_air_opt_licm_sink_fwd_plan/5, xa_air_opt_licm_sink_clean_cands/5, xa_air_opt_licm_sink_run/5, xa_air_opt_licm_sink_finish/8, xa_air_opt_licm_sink_fn/1, xa_air_opt_licm_st_check/2, xa_air_opt_licm_st_fails/2, xa_air_opt_licm_st_find_fn_loop/2, xa_air_opt_licm_st_find_fn/2, xa_air_opt_licm_st_insts_def_p/4, xa_air_opt_licm_st_def_loop/4, xa_air_opt_licm_st_def_blk/2, xa_air_opt_licm_st_pos_src/0, xa_air_opt_licm_st_neg_src/0, xa_air_opt_licm_st_r2_src/0, xa_air_opt_licm_st_r3_src/0, xa_air_opt_licm_st_press_src/0, xa_air_opt_licm_st_r3_checks/1, xa_air_opt_licm_st_r4_src/0, xa_air_opt_licm_st_chain/3, xa_air_opt_licm_st_fdup_src/0, xa_air_opt_licm_st_r4_checks/1, xa_air_opt_licm_st_gvn_src/0, xa_air_opt_licm_gvn_selftest/0, xa_air_opt_licm_st_mod/0, xa_air_opt_licm_st_at_p/4, xa_air_opt_licm_st_r2_checks/1, xa_air_opt_licm_selftest/0, xa_air_opt_licm_st_sink_src/0, xa_air_opt_licm_st_sink_src_a/0, xa_air_opt_licm_st_sink_src_b/0, xa_air_opt_licm_st_sink_src_c/0, xa_air_opt_licm_st_sink_src_d/0, xa_air_opt_licm_st_sink_mod/1, xa_air_opt_licm_st_sink_fns/2, xa_air_opt_licm_st_no_def_p/3, xa_air_opt_licm_sink_selftest/0, xa_air_opt_l_sbpos_try_split_hdr/8]).
 
 %% Normalizes an AIR opcode (string or symbol) to its string spelling.
 xa_air_opt_licm_opstr(Op) ->
@@ -2339,6 +2339,1050 @@ xa_air_opt_licm_merge_subst_loop(Ks, Subst, M) ->
             )
     end.
 
+%% True when an operand is `(var name)`.
+xa_air_opt_licm_sink_var_is_p(Op, Name) ->
+    ((xa_air_v_op_tag(Op) =:= var) andalso (xa_air_v_op_arg1(Op) =:= Name)).
+
+%% True when an operand is the integer immediate `(i k)`.
+xa_air_opt_licm_sink_imm_is_p(Op, K) ->
+    ((xa_air_v_op_tag(Op) =:= 'imm-i') andalso (xa_air_v_op_arg1(Op) =:= K)).
+
+%% Single destination `(name type ...)` of an instruction, or nil.
+xa_air_opt_licm_sink_dst(Ins) ->
+    Ds = xa_air_inst_dsts(Ins),
+    case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+        true -> al_car(Ds);
+        false -> nil
+    end.
+
+%% Box triple starting at insts[j] (see the section header): returns `(R . P)`, the box and its raw pointer, or nil.
+% -spec xa_air_opt_licm_sink_box_at(list(), integer(), integer()) -> any().
+xa_air_opt_licm_sink_box_at(Insts, J, N) ->
+    A = case (al_wrap((J + 3)) > N) of
+        true -> nil;
+        false -> al_at(Insts, J)
+    end,
+    Ad = case (A =:= nil orelse A =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_sink_dst(A)
+    end,
+    Aa = case (Ad =:= nil orelse Ad =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(A)
+    end,
+    case (not ((not (Ad =:= nil orelse Ad =:= [])) andalso
+        (xa_air_opt_licm_opstr(xa_air_inst_op(A)) =:= "l.alloc") andalso
+        (al_str(xa_air_v_dst_type(Ad)) =:= "ptr") andalso
+        al_null(xa_air_inst_facts(A)) andalso
+        (xa_list_len(Aa) =:= 2) andalso
+        al_truthy(xa_air_opt_licm_sink_imm_is_p(al_car(Aa), 16)) andalso
+        al_truthy(xa_air_opt_licm_sink_imm_is_p(al_nth(1, Aa), 4312)))) of
+        true -> nil;
+        false ->
+            P = xa_air_v_dst_name(Ad),
+            S = al_at(Insts, al_wrap((J + 1))),
+            Sa = xa_air_inst_args(S),
+            Tg = al_at(Insts, al_wrap((J + 2))),
+            Td = xa_air_opt_licm_sink_dst(Tg),
+            Ta = xa_air_inst_args(Tg),
+            case ((xa_air_opt_licm_opstr(xa_air_inst_op(S)) =:= "l.store") andalso
+                al_null(xa_air_inst_dsts(S)) andalso
+                (xa_list_len(Sa) =:= 4) andalso
+                (xa_air_v_op_tag(al_car(Sa)) =:= 'imm-type') andalso
+                (al_str(xa_air_v_op_arg1(al_car(Sa))) =:= "f64") andalso
+                al_truthy(xa_air_opt_licm_sink_var_is_p(al_nth(1, Sa), P)) andalso
+                al_truthy(xa_air_opt_licm_sink_imm_is_p(al_nth(2, Sa), 8)) andalso
+                (not (Td =:= nil orelse Td =:= [])) andalso
+                (xa_air_opt_licm_opstr(xa_air_inst_op(Tg)) =:= "l.tag") andalso
+                (al_str(xa_air_v_dst_type(Td)) =:= "val") andalso
+                (xa_list_len(Ta) =:= 2) andalso
+                al_truthy(xa_air_opt_licm_sink_var_is_p(al_car(Ta), P)) andalso
+                al_truthy(xa_air_opt_licm_sink_imm_is_p(al_nth(1, Ta), 5))) of
+                true -> al_cons(xa_air_v_dst_name(Td), P);
+                false -> nil
+            end
+    end.
+
+%% True for an op that opens, closes or dispatches a region the sinking pass must not cross (`h.case`, catch, arena).
+xa_air_opt_licm_sink_bad_op_p(Opstr) ->
+    case string_eq_at(Opstr, 0, "h.case") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case string_eq_at(Opstr, 0, "h.catch") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    string_eq_at(Opstr, 0, "h.arena")
+            end
+    end.
+
+%% Adds every `ptr`-typed destination of dsts to pm (name -> defining block b).
+% -spec xa_air_opt_licm_sink_pdefs(any(), integer(), any()) -> any().
+xa_air_opt_licm_sink_pdefs(Dsts, B, Pm) ->
+    case (not (is_list(Dsts) andalso Dsts =/= [])) of
+        true -> Pm;
+        false -> case (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "ptr") of
+            true -> xa_air_opt_licm_sink_pdefs(al_cdr(Dsts), B, al_put(Pm, xa_air_v_dst_name(al_car(Dsts)), B));
+            false -> xa_air_opt_licm_sink_pdefs(al_cdr(Dsts), B, Pm)
+        end
+    end.
+
+%% Scan of insts[i..n) of block b; st = `(cands bad pm)`: prepends `(R P b j)` for each box triple to cands, records
+%% `ptr` definitions in pm, and sets bad on a region op or a `young` fact.
+% -spec xa_air_opt_licm_sink_scan_insts(list(), integer(), integer(), integer(), any()) -> any().
+xa_air_opt_licm_sink_scan_insts(Insts, I, N, B, St) ->
+    case ((I >= N) orelse al_truthy(al_nth(1, St))) of
+        true -> St;
+        false ->
+            Ins = al_at(Insts, I),
+            Opstr = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
+            Bx = case al_truthy(xa_air_opt_licm_sink_alloc_op_p(Opstr)) of
+                true -> xa_air_opt_licm_sink_box_at(Insts, I, N);
+                false -> nil
+            end,
+            xa_air_opt_licm_sink_scan_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                [
+                    case (Bx =:= nil orelse Bx =:= []) of
+                        true -> al_nth(0, St);
+                        false -> al_cons([al_car(Bx), al_cdr(Bx), B, I], al_nth(0, St))
+                    end,
+                    case case (al_len(Opstr) > 2) of
+                        true ->
+                            case (al_at(Opstr, 0) =:= 104) of true -> xa_air_opt_licm_sink_bad_op_p(Opstr); false -> nil end;
+                        false -> nil
+                    end of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_air_opt_licm_tag_p(xa_air_inst_facts(Ins), "young")
+                    end,
+                    xa_air_opt_licm_sink_pdefs(xa_air_inst_dsts(Ins), B, al_nth(2, St))
+                ]
+            )
+    end.
+
+%% True for the `l.alloc` opcode, tested by length and third character before the string comparison.
+xa_air_opt_licm_sink_alloc_op_p(Opstr) ->
+    ((al_len(Opstr) =:= 7) andalso (al_at(Opstr, 2) =:= 97) andalso (Opstr =:= "l.alloc")).
+
+%% True when insts[i..n) hold a box triple (see xa-air-opt-licm-sink-box-at).
+% -spec xa_air_opt_licm_sink_has_box_insts_p(list(), integer(), integer()) -> any().
+xa_air_opt_licm_sink_has_box_insts_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case (al_truthy(xa_air_opt_licm_sink_alloc_op_p(xa_air_opt_licm_opstr(xa_air_inst_op(al_at(Insts, I))))) andalso
+            (not al_null(xa_air_opt_licm_sink_box_at(Insts, I, N)))) of
+            true -> true;
+            false -> xa_air_opt_licm_sink_has_box_insts_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% True when some block of blocks[b..nb) holds a box triple: the cheap gate before the full scan.
+% -spec xa_air_opt_licm_sink_has_box_p(list(), integer(), integer()) -> any().
+xa_air_opt_licm_sink_has_box_p(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            xa_air_opt_licm_sink_has_box_insts_p(Insts, 0, al_len(Insts))
+        end) of
+            true -> true;
+            false -> xa_air_opt_licm_sink_has_box_p(Blocks, al_wrap((B + 1)), Nb)
+        end
+    end.
+
+%% True when a parameter list carries a `young` fact.
+xa_air_opt_licm_sink_young_params_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_opt_licm_tag_p(xa_air_v_param_facts(al_car(Ps)), "young")) of
+            true -> true;
+            false -> xa_air_opt_licm_sink_young_params_p(al_cdr(Ps))
+        end
+    end.
+
+%% Function-wide scan of blocks[b..nb) (see xa-air-opt-licm-sink-scan-insts); block parameters add `ptr`
+%% definitions and `young` facts.
+% -spec xa_air_opt_licm_sink_scan(list(), integer(), integer(), any()) -> any().
+xa_air_opt_licm_sink_scan(Blocks, B, Nb, St) ->
+    case ((B >= Nb) orelse al_truthy(al_nth(1, St))) of
+        true -> St;
+        false ->
+            Blk = al_at(Blocks, B),
+            Ps = xa_air_blk_params(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            St1 = [
+                al_nth(0, St),
+                xa_air_opt_licm_sink_young_params_p(Ps),
+                xa_air_opt_licm_sink_pdefs(Ps, B, al_nth(2, St))
+            ],
+            xa_air_opt_licm_sink_scan(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_opt_licm_sink_scan_insts(Insts, 0, al_len(Insts), B, St1)
+            )
+    end.
+
+%% Operands naming the referents of the `len-of` facts of a fact list, prepended to acc.
+xa_air_opt_licm_sink_fact_ops(Facts, Acc) ->
+    case (not (is_list(Facts) andalso Facts =/= [])) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Facts)) andalso
+            (al_str(al_car(al_car(Facts))) =:= "len-of") andalso
+            al_pairp(al_cdr(al_car(Facts)))) of
+            true -> xa_air_opt_licm_sink_fact_ops(al_cdr(Facts), al_cons([var, al_nth(1, al_car(Facts))], Acc));
+            false -> xa_air_opt_licm_sink_fact_ops(al_cdr(Facts), Acc)
+        end
+    end.
+
+%% Records the reads in block b of the names of `want` among operands ops (nested `blk-ref` and `sw-arm` arguments
+%% included) into um (name -> list of reading blocks), and flags a `ptr` of pm read outside its defining block.
+%% Returns `(um . bad)`.
+% -spec xa_air_opt_licm_sink_ops(any(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_licm_sink_ops(Ops, B, Want, Pm, Um, Bad) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> al_cons(Um, Bad);
+        false ->
+            Op = al_car(Ops),
+            case (not (is_list(Op) andalso Op =/= [])) of
+                true -> xa_air_opt_licm_sink_ops(al_cdr(Ops), B, Want, Pm, Um, Bad);
+                false -> case (al_car(Op) =:= var) of
+                    true -> V = al_nth(1, Op),
+                    xa_air_opt_licm_sink_ops(
+                        al_cdr(Ops),
+                        B,
+                        Want,
+                        Pm,
+                        case maps:is_key(V, Want) of
+                            true -> al_put(Um, V, al_cons(B, maps:get(V, Um, nil)));
+                            false -> Um
+                        end,
+                        case Bad of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                (maps:is_key(V, Pm) andalso (not (maps:get(V, Pm, nil) =:= B)))
+                        end
+                    );
+                    false -> case (al_car(Op) =:= 'blk-ref') of
+                        true -> xa_air_opt_licm_sink_ops(xa_rev_prepend(al_nth(2, Op), al_cdr(Ops)), B, Want, Pm, Um, Bad);
+                        false -> case (al_car(Op) =:= 'sw-arm') of
+                            true -> xa_air_opt_licm_sink_ops(al_cons(al_nth(2, Op), al_cdr(Ops)), B, Want, Pm, Um, Bad);
+                            false -> xa_air_opt_licm_sink_ops(al_cdr(Ops), B, Want, Pm, Um, Bad)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% xa-air-opt-licm-sink-ops over the operands and `len-of` facts of insts[i..n) of block b; st = `(um . bad)`.
+% -spec xa_air_opt_licm_sink_use_insts(list(), integer(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_opt_licm_sink_use_insts(Insts, I, N, B, Want, Pm, St) ->
+    case ((I >= N) orelse al_truthy(al_cdr(St))) of
+        true -> St;
+        false ->
+            Ins = al_at(Insts, I),
+            xa_air_opt_licm_sink_use_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                Want,
+                Pm,
+                xa_air_opt_licm_sink_ops(
+                    xa_air_opt_licm_sink_fact_ops(xa_air_inst_facts(Ins), xa_air_inst_args(Ins)),
+                    B,
+                    Want,
+                    Pm,
+                    al_car(St),
+                    nil
+                )
+            )
+    end.
+
+%% Reads of the `want` names over every block's parameter facts, instructions and terminator; st = `(um . bad)`.
+% -spec xa_air_opt_licm_sink_uses(list(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_opt_licm_sink_uses(Blocks, B, Nb, Want, Pm, St) ->
+    case ((B >= Nb) orelse al_truthy(al_cdr(St))) of
+        true -> St;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            St1 = xa_air_opt_licm_sink_use_insts(
+                Insts,
+                0,
+                al_len(Insts),
+                B,
+                Want,
+                Pm,
+                xa_air_opt_licm_sink_ops(
+                    xa_air_opt_licm_sink_pfact_ops(xa_air_blk_params(Blk), nil),
+                    B,
+                    Want,
+                    Pm,
+                    al_car(St),
+                    nil
+                )
+            ),
+            St2 = case (al_truthy(al_cdr(St1)) orelse (Term =:= nil orelse Term =:= [])) of
+                true -> St1;
+                false -> xa_air_opt_licm_sink_ops(xa_air_term_args(Term), B, Want, Pm, al_car(St1), nil)
+            end,
+            xa_air_opt_licm_sink_uses(Blocks, al_wrap((B + 1)), Nb, Want, Pm, St2)
+    end.
+
+%% Operands naming the `len-of` referents of a parameter list's facts, prepended to acc.
+xa_air_opt_licm_sink_pfact_ops(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_opt_licm_sink_pfact_ops(
+                al_cdr(Ps),
+                xa_air_opt_licm_sink_fact_ops(xa_air_v_param_facts(al_car(Ps)), Acc)
+            )
+    end.
+
+%% Nearest common dominator of block d and the blocks of us (all reachable), or -1.
+% -spec xa_air_opt_licm_sink_nca(integer(), any(), any(), any(), integer()) -> integer().
+xa_air_opt_licm_sink_nca(D, Us, Idom, Rn, Fuel) ->
+    case ((Us =:= nil orelse Us =:= []) orelse (D < 0)) of
+        true -> D;
+        false -> case al_null(xa_air_opt_rn_get(Rn, al_car(Us))) of
+            true -> -1;
+            false -> xa_air_opt_licm_sink_nca(
+                xa_air_opt_jt_isect(D, al_car(Us), Idom, Rn, Fuel),
+                al_cdr(Us),
+                Idom,
+                Rn,
+                Fuel
+            )
+        end
+    end.
+
+%% True when a worklist walk over successors from wl reaches block d without entering block b: some cycle through d
+%% avoids b.
+% -spec xa_air_opt_licm_sink_cyc_p(any(), integer(), integer(), any(), list(), any()) -> any().
+xa_air_opt_licm_sink_cyc_p(Wl, D, B, Seen, Blocks, Blkidx) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> nil;
+        false -> case (al_car(Wl) =:= D) of
+            true -> true;
+            false -> case ((al_car(Wl) =:= B) orelse maps:is_key(al_car(Wl), Seen)) of
+                true -> xa_air_opt_licm_sink_cyc_p(al_cdr(Wl), D, B, Seen, Blocks, Blkidx);
+                false -> xa_air_opt_licm_sink_cyc_p(
+                    xa_rev_prepend(xa_air_opt_blk_succs_opt(al_at(Blocks, al_car(Wl)), Blkidx, nil), al_cdr(Wl)),
+                    D,
+                    B,
+                    al_put(Seen, al_car(Wl), true),
+                    Blocks,
+                    Blkidx
+                )
+            end
+        end
+    end.
+
+%% Sink target of box candidate c = `(R P b j)` under the use map um: the nearest common dominator D of R's reading
+%% blocks when P has exactly its store and tag reads, D lies strictly below b, D can take the box at its top (no raw
+%% pointer bits live there: D is not in the set unsafe, see xa-air-pwf-gc-unsafe), some hot path from b avoids
+%% D, and every cycle through D passes through b; else -1.
+% -spec xa_air_opt_licm_sink_target(any(), any(), any(), any(), list(), any(), integer(), any()) -> integer().
+xa_air_opt_licm_sink_target(C, Um, Idom, Rn, Blocks, Blkidx, Fuel, Unsafe) ->
+    Us = maps:get(al_nth(0, C), Um, nil),
+    B = al_nth(2, C),
+    D = case ((Us =:= nil orelse Us =:= []) orelse
+        (not al_truthy(xa_air_opt_licm_sink_ptr_ok_p(C, Um))) orelse
+        al_null(xa_air_opt_rn_get(Rn, al_car(Us)))) of
+        true -> -1;
+        false -> xa_air_opt_licm_sink_nca(al_car(Us), al_cdr(Us), Idom, Rn, Fuel)
+    end,
+    case ((D < 0) orelse
+        (D =:= B) orelse
+        al_null(xa_air_opt_rn_get(Rn, B)) orelse
+        maps:is_key(D, Unsafe)) of
+        true -> -1;
+        false -> case (not al_truthy(xa_air_opt_jt_dom_p(B, D, Idom, Fuel))) of
+            true -> -1;
+            false -> case (not al_truthy(xa_air_opt_licm_sink_entry_ok_p(al_at(Blocks, D), al_nth(0, C)))) of
+                true -> -1;
+                false -> case (not al_truthy(xa_air_opt_licm_sink_avoid_p(
+                    xa_air_opt_blk_succs_opt(al_at(Blocks, B), Blkidx, nil),
+                    D,
+                    B,
+                    #{},
+                    Blocks,
+                    Blkidx
+                ))) of
+                    true -> -1;
+                    false -> case al_truthy(xa_air_opt_licm_sink_cyc_p(
+                        xa_air_opt_blk_succs_opt(al_at(Blocks, D), Blkidx, nil),
+                        D,
+                        B,
+                        #{},
+                        Blocks,
+                        Blkidx
+                    )) of
+                        true -> -1;
+                        false -> D
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when the raw pointer of candidate c has exactly its two reads (the store and the tag), both in c's block.
+xa_air_opt_licm_sink_ptr_ok_p(C, Um) ->
+    Pu = maps:get(al_nth(1, C), Um, nil),
+    ((xa_list_len(Pu) =:= 2) andalso
+        (al_car(Pu) =:= al_nth(2, C)) andalso
+        (al_nth(1, Pu) =:= al_nth(2, C))).
+
+%% True when block blk can receive box r at its top: no parameter fact and no instruction of its pinned `h.refine`
+%% prefix reads r (the triple goes after that prefix).
+xa_air_opt_licm_sink_entry_ok_p(Blk, R) ->
+    Insts = xa_air_blk_insts(Blk),
+    K = xa_air_opt_licm_sink_pfx(Insts, 0, al_len(Insts)),
+    W = al_put(#{}, R, true),
+    (al_null(maps:get(R, al_car(xa_air_opt_licm_sink_ops(
+            xa_air_opt_licm_sink_pfact_ops(xa_air_blk_params(Blk), nil),
+            0,
+            W,
+            #{},
+            #{},
+            nil
+        )), nil)) andalso
+        al_null(maps:get(R, al_car(xa_air_opt_licm_sink_use_insts(Insts, 0, K, 0, W, #{}, [#{}])), nil))).
+
+%% True when some hot path from the successors wl of block b avoids block d and either returns to b or leaves the
+%% function through a `ret` or tail call: only then does moving b's box into d save allocations. `cold` blocks and
+%% paths ending in a trap do not count, since they rarely run; when every hot path from b passes through d, the box
+%% is still made on (nearly) every run of b, and moving it would only reorder the code.
+% -spec xa_air_opt_licm_sink_avoid_p(any(), integer(), integer(), any(), list(), any()) -> any().
+xa_air_opt_licm_sink_avoid_p(Wl, D, B, Seen, Blocks, Blkidx) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> nil;
+        false -> case (al_car(Wl) =:= B) of
+            true -> true;
+            false -> case ((al_car(Wl) =:= D) orelse maps:is_key(al_car(Wl), Seen)) of
+                true -> xa_air_opt_licm_sink_avoid_p(al_cdr(Wl), D, B, Seen, Blocks, Blkidx);
+                false -> Blk = al_at(Blocks, al_car(Wl)),
+                Ss = case al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "cold")) of
+                    true -> nil;
+                    false -> xa_air_opt_blk_succs_opt(Blk, Blkidx, nil)
+                end,
+                case ((Ss =:= nil orelse Ss =:= []) andalso
+                    (not al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "cold"))) andalso
+                    al_truthy(xa_air_opt_licm_sink_ret_p(Blk))) of
+                    true -> true;
+                    false -> xa_air_opt_licm_sink_avoid_p(
+                        xa_rev_prepend(Ss, al_cdr(Wl)),
+                        D,
+                        B,
+                        al_put(Seen, al_car(Wl), true),
+                        Blocks,
+                        Blkidx
+                    )
+                end
+            end
+        end
+    end.
+
+%% True when a block leaves the function normally (`ret` or a tail call), not through a trap.
+xa_air_opt_licm_sink_ret_p(Blk) ->
+    Term = xa_air_blk_term(Blk),
+    Top = case (Term =:= nil orelse Term =:= []) of
+        true -> "";
+        false -> al_str(xa_air_term_op(Term))
+    end,
+    case (Top =:= "ret") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            string_eq_at(Top, 0, "tailcall")
+    end.
+
+%% rm (block -> index -> count of instructions removed from that index) with n instructions removed at block b, index i.
+% -spec xa_air_opt_licm_sink_rm_add(any(), integer(), integer(), integer()) -> any().
+xa_air_opt_licm_sink_rm_add(Rm, B, I, N) ->
+    al_put(Rm, B, al_put(begin
+    Bm = maps:get(B, Rm, nil),
+    case (Bm =:= nil orelse Bm =:= []) of
+        true -> #{};
+        false -> Bm
+    end
+end, I, N)).
+
+%% Targets of the candidates, in order: `(c . d)` with d the block c's box moves to, -2 when the box is deleted (each
+%% of its reads is a forwarded unboxing read, set fw, or it has none) and -1 when it stays.
+% -spec xa_air_opt_licm_sink_targets(any(), any(), any(), any(), any(), list(), any(), integer(), any(), any()) -> any().
+xa_air_opt_licm_sink_targets(Cands, Um, Fw, Idom, Rn, Blocks, Blkidx, Fuel, Unsafe, Acc) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            C = al_car(Cands),
+            R = al_nth(0, C),
+            D = case ((maps:is_key(R, Fw) orelse al_null(maps:get(R, Um, nil))) andalso
+                al_truthy(xa_air_opt_licm_sink_ptr_ok_p(C, Um))) of
+                true -> -2;
+                false -> case maps:is_key(R, Fw) of
+                    true -> -1;
+                    false -> xa_air_opt_licm_sink_target(C, Um, Idom, Rn, Blocks, Blkidx, Fuel, Unsafe)
+                end
+            end,
+            xa_air_opt_licm_sink_targets(
+                al_cdr(Cands),
+                Um,
+                Fw,
+                Idom,
+                Rn,
+                Blocks,
+                Blkidx,
+                Fuel,
+                Unsafe,
+                al_cons(al_cons(C, D), Acc)
+            )
+    end.
+
+%% Allocation index -> batch leader index of the coalesced allocation runs of insts (xa-air-opt-l-scan-coalesce): the
+%% allocations of one batch share one heap-limit check. An allocation outside every batch has no entry.
+% -spec xa_air_opt_licm_sink_leaders(list()) -> any().
+xa_air_opt_licm_sink_leaders(Insts) ->
+    N = al_len(Insts),
+    xa_air_opt_licm_sink_leaders_loop(
+        0,
+        N,
+        xa_air_opt_l_scan_coalesce(Insts, 0, N, -1, nil, 0, nil),
+        -1,
+        #{}
+    ).
+
+%% Tail-recursive walk backing xa-air-opt-licm-sink-leaders over the batch map bm (leader -> size, follower -> member).
+% -spec xa_air_opt_licm_sink_leaders_loop(integer(), integer(), any(), integer(), any()) -> any().
+xa_air_opt_licm_sink_leaders_loop(I, N, Bm, Ld, Acc) ->
+    V = case ((Bm =:= nil orelse Bm =:= []) orelse (I >= N)) of
+        true -> nil;
+        false -> maps:get(I, Bm, nil)
+    end,
+    case (I >= N) of
+        true -> Acc;
+        false -> case (V =:= nil orelse V =:= []) of
+            true -> xa_air_opt_licm_sink_leaders_loop(al_wrap((I + 1)), N, Bm, Ld, Acc);
+            false -> case (V =:= member) of
+                true -> xa_air_opt_licm_sink_leaders_loop(al_wrap((I + 1)), N, Bm, Ld, al_put(Acc, I, Ld));
+                false -> xa_air_opt_licm_sink_leaders_loop(al_wrap((I + 1)), N, Bm, I, al_put(Acc, I, I))
+            end
+        end
+    end.
+
+%% Per-block maps of the targets tg: `(tm . lms)`, tm block -> allocation index -> target and lms block -> batch
+%% leaders (xa-air-opt-licm-sink-leaders).
+% -spec xa_air_opt_licm_sink_tmaps(any(), list(), any(), any()) -> any().
+xa_air_opt_licm_sink_tmaps(Tg, Blocks, Tm, Lms) ->
+    case (Tg =:= nil orelse Tg =:= []) of
+        true -> al_cons(Tm, Lms);
+        false ->
+            C = al_car(al_car(Tg)),
+            B = al_nth(2, C),
+            Bm = maps:get(B, Tm, nil),
+            xa_air_opt_licm_sink_tmaps(
+                al_cdr(Tg),
+                Blocks,
+                al_put(Tm, B, al_put(case (Bm =:= nil orelse Bm =:= []) of
+                    true -> #{};
+                    false -> Bm
+                end, al_nth(3, C), al_cdr(al_car(Tg)))),
+                case maps:is_key(B, Lms) of
+                    true -> Lms;
+                    false -> al_put(Lms, B, xa_air_opt_licm_sink_leaders(xa_air_blk_insts(al_at(Blocks, B))))
+                end
+            )
+    end.
+
+%% Allocation indices among ks whose batch leader in lm is ld, prepended to acc.
+% -spec xa_air_opt_licm_sink_batch_of(any(), any(), integer(), any()) -> any().
+xa_air_opt_licm_sink_batch_of(Ks, Lm, Ld, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> case (maps:get(al_car(Ks), Lm, nil) =:= Ld) of
+            true -> xa_air_opt_licm_sink_batch_of(al_cdr(Ks), Lm, Ld, al_cons(al_car(Ks), Acc));
+            false -> xa_air_opt_licm_sink_batch_of(al_cdr(Ks), Lm, Ld, Acc)
+        end
+    end.
+
+%% True when every allocation index of ks is a candidate box that is deleted or also moves to d (index -> target map bt).
+% -spec xa_air_opt_licm_sink_batch_with_p(any(), integer(), any()) -> any().
+xa_air_opt_licm_sink_batch_with_p(Ks, D, Bt) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            X = maps:get(al_car(Ks), Bt, nil),
+            ((not (X =:= nil orelse X =:= [])) andalso ((X =:= D) orelse (X =:= -2)))
+        end) of
+            true -> xa_air_opt_licm_sink_batch_with_p(al_cdr(Ks), D, Bt);
+            false -> nil
+        end
+    end.
+
+%% True when block d surely runs less often than block b: d is `cold`, ends in a trap, or lies off every cycle while b
+%% is on one (a loop exit; every cycle through d would pass through b).
+% -spec xa_air_opt_licm_sink_colder_p(integer(), integer(), list(), any()) -> any().
+xa_air_opt_licm_sink_colder_p(B, D, Blocks, Blkidx) ->
+    Blk = al_at(Blocks, D),
+    case xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "cold") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (al_null(xa_air_opt_blk_succs_opt(Blk, Blkidx, nil)) andalso
+                (not al_truthy(xa_air_opt_licm_sink_ret_p(Blk)))) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case al_truthy(xa_air_opt_licm_sink_cyc_p(
+                        xa_air_opt_blk_succs_opt(al_at(Blocks, B), Blkidx, nil),
+                        B,
+                        -1,
+                        #{},
+                        Blocks,
+                        Blkidx
+                    )) of
+                        true ->
+                            (not al_truthy(xa_air_opt_licm_sink_cyc_p(xa_air_opt_blk_succs_opt(Blk, Blkidx, nil), D, -1, #{}, Blocks, Blkidx)));
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Batch rule for moving candidate c's box to d: kept when the box is not coalesced with another allocation of its
+%% block (leaders lm), when d surely runs less often (xa-air-opt-licm-sink-colder-p), or when its whole batch is deleted
+%% or moves to d (block target map bt). Otherwise the move would split the batch: the block keeps its heap-limit check
+%% and d pays a second one on each run that still takes it.
+% -spec xa_air_opt_licm_sink_batch_ok_p(any(), integer(), any(), any(), list(), any()) -> any().
+xa_air_opt_licm_sink_batch_ok_p(C, D, Lm, Bt, Blocks, Blkidx) ->
+    Ld = maps:get(al_nth(3, C), Lm, nil),
+    Ks = case (Ld =:= nil orelse Ld =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_sink_batch_of(maps:keys(Lm), Lm, Ld, nil)
+    end,
+    case al_null(al_cdr(Ks)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_air_opt_licm_sink_colder_p(al_nth(2, C), D, Blocks, Blkidx) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_air_opt_licm_sink_batch_with_p(Ks, D, Bt)
+            end
+    end.
+
+%% Plan of the moves and deletions over the targets tg: `(rm . ins)`, rm removing each moved or deleted triple (see
+%% xa-air-opt-licm-sink-rm-add) and ins mapping each target block to its reversed list of arriving triples (allocation
+%% marks stripped), in candidate order; tms = `(tm . lms)` from xa-air-opt-licm-sink-tmaps.
+% -spec xa_air_opt_licm_sink_plan(any(), any(), list(), any(), any(), any()) -> any().
+xa_air_opt_licm_sink_plan(Tg, Tms, Blocks, Blkidx, Rm, Ins) ->
+    case (Tg =:= nil orelse Tg =:= []) of
+        true -> al_cons(Rm, Ins);
+        false ->
+            C = al_car(al_car(Tg)),
+            D = al_cdr(al_car(Tg)),
+            B = al_nth(2, C),
+            J = al_nth(3, C),
+            case (D =:= -2) of
+                true -> xa_air_opt_licm_sink_plan(
+                    al_cdr(Tg),
+                    Tms,
+                    Blocks,
+                    Blkidx,
+                    xa_air_opt_licm_sink_rm_add(Rm, B, J, 3),
+                    Ins
+                );
+                false -> case ((D < 0) orelse
+                    (not al_truthy(xa_air_opt_licm_sink_batch_ok_p(
+                        C,
+                        D,
+                        maps:get(B, al_cdr(Tms), nil),
+                        maps:get(B, al_car(Tms), nil),
+                        Blocks,
+                        Blkidx
+                    )))) of
+                    true -> xa_air_opt_licm_sink_plan(al_cdr(Tg), Tms, Blocks, Blkidx, Rm, Ins);
+                    false -> Insts = xa_air_blk_insts(al_at(Blocks, B)),
+                    Tri = [
+                        xa_air_opt_l_clear_batch_inst(al_at(Insts, J)),
+                        al_at(Insts, al_wrap((J + 1))),
+                        al_at(Insts, al_wrap((J + 2)))
+                    ],
+                    xa_air_opt_licm_sink_plan(
+                        al_cdr(Tg),
+                        Tms,
+                        Blocks,
+                        Blkidx,
+                        xa_air_opt_licm_sink_rm_add(Rm, B, J, 3),
+                        al_put(Ins, D, al_cons(Tri, maps:get(D, Ins, nil)))
+                    )
+                end
+            end
+    end.
+
+%% Number of leading pinned `h.refine` instructions of insts[i..n).
+% -spec xa_air_opt_licm_sink_pfx(list(), integer(), integer()) -> integer().
+xa_air_opt_licm_sink_pfx(Insts, I, N) ->
+    case ((I < N) andalso (xa_air_opt_licm_opstr(xa_air_inst_op(al_at(Insts, I))) =:= "h.refine")) of
+        true -> xa_air_opt_licm_sink_pfx(Insts, al_wrap((I + 1)), N);
+        false -> I
+    end.
+
+%% insts[i..n), reversed onto acc, without the instructions bm (index -> count) removes and with the triples tris (in
+%% order) placed at index k (after the refinement prefix). Allocation marks are stripped for recoalescing.
+% -spec xa_air_opt_licm_sink_rw_insts(list(), integer(), integer(), any(), integer(), any(), any()) -> any().
+xa_air_opt_licm_sink_rw_insts(Insts, I, N, Bm, K, Tris, Acc) ->
+    Cnt = case ((Bm =:= nil orelse Bm =:= []) orelse (I >= N)) of
+        true -> nil;
+        false -> maps:get(I, Bm, nil)
+    end,
+    case (I =:= K) of
+        true -> xa_air_opt_licm_sink_rw_insts(Insts, I, N, Bm, -1, nil, xa_air_opt_licm_sink_push_tris(Tris, Acc));
+        false -> case (I >= N) of
+            true -> Acc;
+            false -> case (not (Cnt =:= nil orelse Cnt =:= [])) of
+                true -> xa_air_opt_licm_sink_rw_insts(Insts, al_wrap((I + Cnt)), N, Bm, K, Tris, Acc);
+                false -> xa_air_opt_licm_sink_rw_insts(
+                    Insts,
+                    al_wrap((I + 1)),
+                    N,
+                    Bm,
+                    K,
+                    Tris,
+                    al_cons(xa_air_opt_l_clear_batch_inst(al_at(Insts, I)), Acc)
+                )
+            end
+        end
+    end.
+
+%% Prepends the instructions of the triples tris, in order, to the reversed list acc.
+xa_air_opt_licm_sink_push_tris(Tris, Acc) ->
+    case (Tris =:= nil orelse Tris =:= []) of
+        true -> Acc;
+        false ->
+            T3 = al_car(Tris),
+            xa_air_opt_licm_sink_push_tris(
+                al_cdr(Tris),
+                [al_nth(2, T3) | [al_nth(1, T3) | al_cons(al_nth(0, T3), Acc)]]
+            )
+    end.
+
+%% Rewritten block: the instructions bm removes dropped, arriving triples placed after its refinement prefix, and its
+%% allocation batches recomputed.
+xa_air_opt_licm_sink_rw_blk(Blk, Bm, Tris) ->
+    Insts = xa_air_blk_insts(Blk),
+    N = al_len(Insts),
+    K = case (Tris =:= nil orelse Tris =:= []) of
+        true -> -1;
+        false -> xa_air_opt_licm_sink_pfx(Insts, 0, N)
+    end,
+    Ni = xa_air_list_to_vec(lists:reverse(xa_air_opt_licm_sink_rw_insts(Insts, 0, N, Bm, K, Tris, nil))),
+    al_car(xa_air_opt_l_coalesce_blk(
+    xa_air_mk_blk(
+        xa_air_blk_id(Blk),
+        xa_air_blk_name(Blk),
+        xa_air_blk_params(Blk),
+        Ni,
+        xa_air_blk_term(Blk),
+        xa_air_blk_attrs(Blk)
+    )
+)).
+
+%% Applies `(rm . ins)` to blocks[b..nb): only the blocks losing or gaining instructions change.
+% -spec xa_air_opt_licm_sink_apply(list(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_opt_licm_sink_apply(Blocks, B, Nb, Rm, Ins, Acc) ->
+    case (B >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Blk = al_at(Blocks, B),
+            Bm = maps:get(B, Rm, nil),
+            Tris = lists:reverse(maps:get(B, Ins, nil)),
+            xa_air_opt_licm_sink_apply(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Rm,
+                Ins,
+                al_cons(case ((not (Bm =:= nil orelse Bm =:= [])) orelse (not (Tris =:= nil orelse Tris =:= []))) of
+                    true -> xa_air_opt_licm_sink_rw_blk(Blk, Bm, Tris);
+                    false -> Blk
+                end, Acc)
+            )
+    end.
+
+%% Name set of the boxes and raw pointers of the candidates.
+xa_air_opt_licm_sink_want(Cands, Acc) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_opt_licm_sink_want(
+                al_cdr(Cands),
+                al_put(al_put(Acc, al_nth(0, al_car(Cands)), true), al_nth(1, al_car(Cands)), true)
+            )
+    end.
+
+%% Box -> raw payload operand map of the candidates whose stored value is an SSA variable.
+% -spec xa_air_opt_licm_sink_xmap(any(), list(), any()) -> any().
+xa_air_opt_licm_sink_xmap(Cands, Blocks, Acc) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> Acc;
+        false ->
+            C = al_car(Cands),
+            X = al_nth(3, xa_air_inst_args(al_at(xa_air_blk_insts(al_at(Blocks, al_nth(2, C))), al_wrap((al_nth(3, C) + 1))))),
+            xa_air_opt_licm_sink_xmap(
+                al_cdr(Cands),
+                Blocks,
+                case (xa_air_v_op_tag(X) =:= var) of
+                    true -> al_put(Acc, al_nth(0, C), X);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Box R of xm an instruction unboxes, `(= (U f64) (l.load (type f64) R (i 3)))` (or `l.load.imm`), or nil.
+xa_air_opt_licm_sink_unbox_of(Ins, Xm) ->
+    Ds = xa_air_opt_licm_sink_dst(Ins),
+    Args = case (Ds =:= nil orelse Ds =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    Op = case (Ds =:= nil orelse Ds =:= []) of
+        true -> "";
+        false -> xa_air_opt_licm_opstr(xa_air_inst_op(Ins))
+    end,
+    case (((Op =:= "l.load") orelse (Op =:= "l.load.imm")) andalso
+        (al_str(xa_air_v_dst_type(Ds)) =:= "f64") andalso
+        (xa_list_len(Args) =:= 3) andalso
+        (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type') andalso
+        (al_str(xa_air_v_op_arg1(al_car(Args))) =:= "f64") andalso
+        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+        al_truthy(xa_air_opt_licm_sink_imm_is_p(al_nth(2, Args), 3)) andalso
+        maps:is_key(xa_air_v_op_arg1(al_nth(1, Args)), Xm)) of
+        true -> xa_air_v_op_arg1(al_nth(1, Args));
+        false -> nil
+    end.
+
+%% Unboxing-read scan of insts[i..n) of block b: prepends `(R U b i)` to acc for each read U of a box R of xm.
+% -spec xa_air_opt_licm_sink_fwd_insts(list(), integer(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_licm_sink_fwd_insts(Insts, I, N, B, Xm, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            R = xa_air_opt_licm_sink_unbox_of(Ins, Xm),
+            xa_air_opt_licm_sink_fwd_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                Xm,
+                case (R =:= nil orelse R =:= []) of
+                    true -> Acc;
+                    false -> al_cons([R, xa_air_v_dst_name(xa_air_opt_licm_sink_dst(Ins)), B, I], Acc)
+                end
+            )
+    end.
+
+%% xa-air-opt-licm-sink-fwd-insts over blocks[b..nb).
+% -spec xa_air_opt_licm_sink_fwd(list(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_licm_sink_fwd(Blocks, B, Nb, Xm, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            xa_air_opt_licm_sink_fwd(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Xm,
+                xa_air_opt_licm_sink_fwd_insts(Insts, 0, al_len(Insts), B, Xm, Acc)
+            )
+    end.
+
+%% Number of reads of each box among the unboxing reads rs, as a box -> count map.
+xa_air_opt_licm_sink_fwd_counts(Rs, Acc) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_opt_licm_sink_fwd_counts(
+                al_cdr(Rs),
+                al_put(Acc, al_car(al_car(Rs)), begin
+                    K = maps:get(al_car(al_car(Rs)), Acc, nil),
+                    case (K =:= nil orelse K =:= []) of
+                        true -> 1;
+                        false -> al_wrap((K + 1))
+                    end
+                end)
+            )
+    end.
+
+%% Forwarding plan over the unboxing reads rs: `(fw subst rm)`. A box every read of which (per the use map um) is an
+%% unboxing read joins fw; each of its reads is removed in rm and its result maps to the raw payload in subst (exact:
+%% the box is immutable and holds those very bits), so the box itself becomes dead. A box with any other read keeps its
+%% reads: forwarding them would only stretch the raw value's live range, across calls included.
+xa_air_opt_licm_sink_fwd_plan(Rs, Cnt, Um, Xm, St) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> St;
+        false ->
+            R = al_car(Rs),
+            Box = al_nth(0, R),
+            xa_air_opt_licm_sink_fwd_plan(
+                al_cdr(Rs),
+                Cnt,
+                Um,
+                Xm,
+                case (maps:get(Box, Cnt, nil) =:= xa_list_len(maps:get(Box, Um, nil))) of
+                    true ->
+                        [
+                            al_put(al_nth(0, St), Box, true),
+                            al_put(al_nth(1, St), al_nth(1, R), maps:get(Box, Xm, nil)),
+                            xa_air_opt_licm_sink_rm_add(al_nth(2, St), al_nth(2, R), al_nth(3, R), 1)
+                        ];
+                    false -> St
+                end
+            )
+    end.
+
+%% Candidates whose raw pointer has exactly its store and tag reads (xa-air-opt-licm-sink-ptr-ok-p) and whose payload
+%% is not tainted: only such a box holds its payload for good and has no alias, so it may move, die or be forwarded.
+% -spec xa_air_opt_licm_sink_clean_cands(any(), any(), any(), list(), any()) -> any().
+xa_air_opt_licm_sink_clean_cands(Cands, Um, Tm, Blocks, Acc) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            C = al_car(Cands),
+            X = al_nth(3, xa_air_inst_args(al_at(xa_air_blk_insts(al_at(Blocks, al_nth(2, C))), al_wrap((al_nth(3, C) + 1))))),
+            xa_air_opt_licm_sink_clean_cands(
+                al_cdr(Cands),
+                Um,
+                Tm,
+                Blocks,
+                case (al_truthy(xa_air_opt_licm_sink_ptr_ok_p(C, Um)) andalso
+                    (not al_truthy(xa_air_pwf_gc_tainted_opnd_p(X, Tm)))) of
+                    true -> al_cons(C, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Analysis and rewrite of a function with box candidates (see the section header). Only clean candidates count
+%% (xa-air-opt-licm-sink-clean-cands); memo edges that need not carry a box pass nil (xa-air-pwf-memo-run), then
+%% xa-air-opt-licm-sink-finish forwards, deletes and moves boxes. No new allocation lands where raw pointer bits are
+%% live (xa-air-pwf-gc-unsafe).
+% -spec xa_air_opt_licm_sink_run(any(), list(), integer(), any(), any()) -> any().
+xa_air_opt_licm_sink_run(Fn, Blocks0, Nb, Cands0, Pm) ->
+    Blkidx = xa_air_fn_blkidx(Fn),
+    Us0 = xa_air_opt_licm_sink_uses(Blocks0, 0, Nb, xa_air_opt_licm_sink_want(Cands0, #{}), Pm, [#{}]),
+    case al_truthy(al_cdr(Us0)) of
+        true -> Fn;
+        false ->
+            Valtbl = xa_air_fn_valtbl(Fn),
+            Pri = xa_air_opt_blks_pri(Blocks0, Blkidx),
+            Tm = xa_air_pwf_gc_taint(Blocks0, Nb, xa_air_pwf_gc_np_blks(Blocks0, 0, Nb, #{}), Valtbl, Blkidx, #{}),
+            Unsafe = case (al_len(Tm) =:= 0) of
+                true -> #{};
+                false -> xa_air_pwf_gc_unsafe(al_nth(1, Pri), Blocks0, Blkidx, Tm)
+            end,
+            Cands = xa_air_opt_licm_sink_clean_cands(Cands0, al_car(Us0), Tm, Blocks0, nil),
+            Blocks = case (Cands =:= nil orelse Cands =:= []) of
+                true -> Blocks0;
+                false -> xa_air_pwf_memo_run(Blocks0, Nb, Cands, Blkidx, Valtbl, Unsafe)
+            end,
+            Us = case (Blocks =:= Blocks0) of
+                true -> Us0;
+                false -> xa_air_opt_licm_sink_uses(Blocks, 0, Nb, xa_air_opt_licm_sink_want(Cands, #{}), Pm, [#{}])
+            end,
+            case ((Cands =:= nil orelse Cands =:= []) orelse al_truthy(al_cdr(Us))) of
+                true -> Fn;
+                false ->
+                    xa_air_opt_licm_sink_finish(
+                        Fn,
+                        Blocks,
+                        (not (Blocks =:= Blocks0)),
+                        Nb,
+                        Cands,
+                        al_car(Us),
+                        Pri,
+                        Unsafe
+                    )
+            end
+    end.
+
+%% Rewrite stage of xa-air-opt-licm-sink-run over blocks (memo edges already applied, memo-p when that changed
+%% them) and the use map um: a box read only by unboxing reads is deleted with its reads forwarded to the raw payload
+%% (xa-air-opt-licm-sink-fwd-plan), then the other boxes are deleted (no read) or moved. The rewrite is kept only when
+%% every reachable use is still dominated by its definition (xa-air-opt-loop-fn-ok-p, a structural net).
+% -spec xa_air_opt_licm_sink_finish(any(), list(), any(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_licm_sink_finish(Fn, Blocks, MemoP, Nb, Cands, Um, Pri, Unsafe) ->
+    Blkidx = xa_air_fn_blkidx(Fn),
+    Xm = xa_air_opt_licm_sink_xmap(Cands, Blocks, #{}),
+    Rs = xa_air_opt_licm_sink_fwd(Blocks, 0, Nb, Xm, nil),
+    Fp = xa_air_opt_licm_sink_fwd_plan(Rs, xa_air_opt_licm_sink_fwd_counts(Rs, #{}), Um, Xm, [#{}, #{}, #{}]),
+    Rn = xa_air_opt_build_rpo_num(al_nth(1, Pri), 0, #{}),
+    Tg = xa_air_opt_licm_sink_targets(
+        Cands,
+        Um,
+        al_nth(0, Fp),
+        al_nth(2, Pri),
+        Rn,
+        Blocks,
+        Blkidx,
+        al_wrap((Nb + 2)),
+        Unsafe,
+        nil
+    ),
+    Pl = xa_air_opt_licm_sink_plan(
+        Tg,
+        xa_air_opt_licm_sink_tmaps(Tg, Blocks, #{}, #{}),
+        Blocks,
+        Blkidx,
+        al_nth(2, Fp),
+        #{}
+    ),
+    case ((al_len(al_car(Pl)) =:= 0) andalso (not al_truthy(MemoP))) of
+        true -> Fn;
+        false ->
+            Nfn = xa_air_opt_rebuild_fn_bi(
+                Fn,
+                xa_air_opt_apply_subst_blks(
+                    xa_air_opt_licm_sink_apply(Blocks, 0, Nb, al_car(Pl), al_cdr(Pl), nil),
+                    0,
+                    Nb,
+                    al_nth(1, Fp),
+                    nil
+                ),
+                Blkidx
+            ),
+            case al_truthy(xa_air_opt_loop_fn_ok_p(Nfn)) of
+                true -> Nfn;
+                false -> Fn
+            end
+    end.
+
+%% Public cold-path `f64` box sinking over one function (see the section header): returns the rewritten function,
+%% or fn itself when it is not `loop-opt`, has no box triple, or nothing changes.
+xa_air_opt_licm_sink_fn(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+        true -> al_len(Blocks);
+        false -> 0
+    end,
+    St = case ((Nb =< 1) orelse
+        al_null(xa_air_fn_blkidx(Fn)) orelse
+        (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(Fn), "loop-opt"))) orelse
+        (not al_truthy(xa_air_opt_licm_sink_has_box_p(Blocks, 0, Nb)))) of
+        true -> nil;
+        false -> xa_air_opt_licm_sink_scan(Blocks, 0, Nb, [nil, nil, #{}])
+    end,
+    case ((St =:= nil orelse St =:= []) orelse
+        al_null(al_nth(0, St)) orelse
+        al_truthy(al_nth(1, St)) orelse
+        al_truthy(xa_air_opt_has_handler_p(Blocks, 0, Nb))) of
+        true -> Fn;
+        false -> xa_air_opt_licm_sink_run(Fn, Blocks, Nb, lists:reverse(al_nth(0, St)), al_nth(2, St))
+    end.
+
 %% Self-test assertion: nil on pass, the check name on failure.
 xa_air_opt_licm_st_check(Ok, Name) ->
     case al_truthy(Ok) of
@@ -2688,7 +3732,137 @@ xa_air_opt_licm_selftest() ->
             (xa_air_opt_licm_st_fails(
     (Checks ++ (xa_air_opt_licm_st_r2_checks(M) ++ (xa_air_opt_licm_st_r3_checks(M) ++ xa_air_opt_licm_st_r4_checks(M)))),
     nil
-) ++ xa_air_opt_licm_gvn_selftest())
+) ++ (xa_air_opt_licm_gvn_selftest() ++ xa_air_opt_licm_sink_selftest()))
+    end.
+
+%% Box-sinking fixtures: a loop box read only by an error trap, a do-while box read only after the loop, a box read only
+%% by a cold call, a box read only by an unboxing load (forwarded, then deleted), a loop memo box read only on a rare
+%% path (its common back edge then passes nil), and boxes that must stay: one read at a join every path reaches, one
+%% read inside a loop it dominates from outside, and one its own block reads.
+xa_air_opt_licm_st_sink_src() ->
+    ("(air-module licm_sink_st\n" ++ xa_air_opt_licm_st_sink_src_a() ++ xa_air_opt_licm_st_sink_src_b() ++ xa_air_opt_licm_st_sink_src_c() ++ xa_air_opt_licm_st_sink_src_d() ++ ")\n").
+
+%% First half of the box-sinking fixture functions (xa-air-opt-licm-st-sink-src): error trap, loop exit, cold call,
+%% forwarded unboxing read.
+xa_air_opt_licm_st_sink_src_a() ->
+    ("  (func sk_err ((n i64) (x f64)) -> (f64)\n" ++ "    (attrs (effects write alloc move hp trap div noreturn) loop-opt)\n" ++ "    (block entry ((n i64) (x f64))\n" ++ "      (jump (hdr (i 0) x)))\n" ++ "    (block hdr ((i i64) (acc f64))\n" ++ "      (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (a2 f64) (l.fadd acc acc))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) a2)\n" ++ "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))\n" ++ "      (= (big b1) (l.fcmp (sym ogt) a2 x))\n" ++ "      (br big bad next))\n" ++ "    (block bad ()\n" ++ "      (trap (sym user) r))\n" ++ "    (block next ()\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a2)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ "  (func sk_exit ((n i64) (x f64)) -> (val)\n" ++ "    (attrs (effects write alloc move hp div) loop-opt)\n" ++ "    (block entry ((n i64) (x f64))\n" ++ "      (jump (body (i 0) x)))\n" ++ "    (block body ((i i64) (acc f64))\n" ++ "      (attrs loop-header)\n" ++ "      (= (a2 f64) (l.fadd acc x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) a2)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (= (c b1) (l.lt i2 n))\n" ++ "      (br c (body i2 a2) done))\n" ++ "    (block done ()\n" ++ "      (ret r)))\n" ++ "  (func sk_cold ((x f64) (f b1)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((x f64) (f b1))\n" ++ "      (= (y f64) (l.fmul x x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) y)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (br f hot cold))\n" ++ "    (block hot ()\n" ++ "      (= (z val) (h.const nil))\n" ++ "      (ret z))\n" ++ "    (block cold ()\n" ++ "      (attrs cold)\n" ++ "      (= (s val) (call.rt (sym rt_b_str) r))\n" ++ "      (ret s)))\n" ++ "  (func sk_fwd ((x f64) (f b1)) -> (f64)\n" ++ "    (attrs (effects read write alloc move hp) loop-opt)\n" ++ "    (block entry ((x f64) (f b1))\n" ++ "      (= (y f64) (l.fmul x x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) y)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (br f a b))\n" ++ "    (block a ()\n" ++ "      (jump (j x)))\n" ++ "    (block b ()\n" ++ "      (jump (j y)))\n" ++ "    (block j ((w f64))\n" ++ "      (= (u f64) (l.load (type f64) r (i 3)))\n" ++ "      (= (s f64) (l.fadd u w))\n" ++ "      (ret s)))\n").
+
+%% Second half of the box-sinking fixture functions (xa-air-opt-licm-st-sink-src): a join every path reaches, an
+%% inner loop, a loop memo, a memo box still read after its join (it must stay), a box its own block reads.
+xa_air_opt_licm_st_sink_src_b() ->
+    ("  (func sk_join ((x f64) (f b1)) -> (val)\n" ++ "    (attrs (effects write alloc move hp) loop-opt)\n" ++ "    (block entry ((x f64) (f b1))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (br f a b))\n" ++ "    (block a ()\n" ++ "      (jump j))\n" ++ "    (block b ()\n" ++ "      (jump j))\n" ++ "    (block j ()\n" ++ "      (ret r)))\n" ++ "  (func sk_inner ((n i64) (x f64)) -> (val)\n" ++ "    (attrs (effects write alloc move hp div) loop-opt)\n" ++ "    (block entry ((n i64) (x f64))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (= (z val) (h.const nil))\n" ++ "      (jump (hdr (i 0) z)))\n" ++ "    (block hdr ((i i64) (acc val))\n" ++ "      (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) q (i 8) r)\n" ++ "      (l.store (type val) q (i 16) acc)\n" ++ "      (= (cell val) (l.tag q (i 1)))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 cell)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ "  (func sk_memo ((n i64) (x f64)) -> (val)\n" ++ "    (attrs (effects write alloc move hp div) loop-opt)\n" ++ "    (block entry ((n i64) (x f64))\n" ++ "      (= (z val) (h.const nil))\n" ++ "      (jump (hdr (i 0) x z z)))\n" ++ "    (block hdr ((i i64) (acc f64) (log val) (m val))\n" ++ "      (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body ex))\n" ++ "    (block ex ()\n" ++ "      (= (w i64) (l.val.bits m))\n" ++ "      (= (e b1) (l.eq w (i 7)))\n" ++ "      (br e mk (out m)))\n" ++ "    (block mk ()\n" ++ "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p0 (i 8) acc)\n" ++ "      (= (r0 val) (l.tag p0 (i 5)))\n" ++ "      (jump (out r0)))\n" ++ "    (block out ((v val))\n" ++ "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) q (i 8) v)\n" ++ "      (l.store (type val) q (i 16) log)\n" ++ "      (= (cell val) (l.tag q (i 1)))\n" ++ "      (ret cell))\n" ++ "    (block body ()\n" ++ "      (= (a2 f64) (l.fadd acc x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) a2)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (= (k i64) (l.and i (i 1023)))\n" ++ "      (= (rare b1) (l.eq k (i 0)))\n" ++ "      (br rare keep skip))\n" ++ "    (block keep ()\n" ++ "      (= (q2 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) q2 (i 8) r)\n" ++ "      (l.store (type val) q2 (i 16) log)\n" ++ "      (= (cell2 val) (l.tag q2 (i 1)))\n" ++ "      (jump (hdr i2 a2 cell2 r)))\n" ++ "    (block skip ()\n" ++ "      (jump (hdr i2 a2 log r))))\n" ++ "  (func sk_live ((x f64) (c1 b1) (c2 b1)) -> (val)\n" ++ "    (attrs (effects write alloc move hp) loop-opt)\n" ++ "    (block entry ((x f64) (c1 b1) (c2 b1))\n" ++ "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" ++ "      (= (z val) (h.const nil))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (br c1 (ja x r) (ja two z)))\n" ++ "    (block ja ((va f64) (ma val))\n" ++ "      (= (wa i64) (l.val.bits ma))\n" ++ "      (= (ea b1) (l.eq wa (i 7)))\n" ++ "      (br ea mka (oa ma)))\n" ++ "    (block mka ()\n" ++ "      (= (pa ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) pa (i 8) va)\n" ++ "      (= (ra val) (l.tag pa (i 5)))\n" ++ "      (jump (oa ra)))\n" ++ "    (block oa ((ba val))\n" ++ "      (br c2 (ob ba r) (ob ba z)))\n" ++ "    (block ob ((bb val) (mb val))\n" ++ "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) q (i 8) bb)\n" ++ "      (l.store (type val) q (i 16) mb)\n" ++ "      (= (cell val) (l.tag q (i 1)))\n" ++ "      (ret cell)))\n" ++ "  (func sk_same ((x f64) (f b1)) -> (val)\n" ++ "    (attrs (effects write alloc move hp) loop-opt)\n" ++ "    (block entry ((x f64) (f b1))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (br f (a r) (b r)))\n" ++ "    (block a ((ra val))\n" ++ "      (ret ra))\n" ++ "    (block b ((rb val))\n" ++ "      (ret rb)))\n").
+
+%% Review fixtures of box sinking (part 1): a box whose only reader block is entered with raw pointer bits live (it must
+%% stay), the same with only the tag bits live (it moves), and a box whose pointer is stored to again (its unboxing
+%% read must stay).
+xa_air_opt_licm_st_sink_src_c() ->
+    ("  (func sk_gcbits ((x f64) (v val) (v2 val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((x f64) (v val) (v2 val))\n" ++ "      (= (a2 f64) (l.fadd x x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) a2)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (= (w i64) (l.val.bits v))\n" ++ "      (= (c b1) (l.eq w (i 7)))\n" ++ "      (br c nul cmp))\n" ++ "    (block nul ()\n" ++ "      (= (z val) (h.const nil))\n" ++ "      (ret z))\n" ++ "    (block cmp ()\n" ++ "      (= (w2 i64) (l.val.bits v2))\n" ++ "      (= (e b1) (l.eq w w2))\n" ++ "      (br e same diff))\n" ++ "    (block same ()\n" ++ "      (ret r))\n" ++ "    (block diff ()\n" ++ "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) q (i 8) r)\n" ++ "      (l.store (type val) q (i 16) r)\n" ++ "      (= (cell val) (l.tag q (i 1)))\n" ++ "      (ret cell)))\n" ++ "  (func sk_gctag ((x f64) (v val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((x f64) (v val))\n" ++ "      (= (a2 f64) (l.fadd x x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) a2)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (= (w i64) (l.val.bits v))\n" ++ "      (= (wt i64) (l.and w (i 7)))\n" ++ "      (= (c b1) (l.eq wt (i 7)))\n" ++ "      (br c nul cmp))\n" ++ "    (block nul ()\n" ++ "      (= (z val) (h.const nil))\n" ++ "      (ret z))\n" ++ "    (block cmp ()\n" ++ "      (= (e b1) (l.eq wt (i 1)))\n" ++ "      (br e same diff))\n" ++ "    (block same ()\n" ++ "      (ret r))\n" ++ "    (block diff ()\n" ++ "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) q (i 8) r)\n" ++ "      (l.store (type val) q (i 16) r)\n" ++ "      (= (cell val) (l.tag q (i 1)))\n" ++ "      (ret cell)))\n" ++ "  (func sk_fwdmut ((x f64) (y f64) (f b1)) -> (f64)\n" ++ "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((x f64) (y f64) (f b1))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (l.store (type f64) p (i 8) y)\n" ++ "      (br f a b))\n" ++ "    (block a ()\n" ++ "      (jump j))\n" ++ "    (block b ()\n" ++ "      (jump j))\n" ++ "    (block j ()\n" ++ "      (= (u f64) (l.load (type f64) r (i 3)))\n" ++ "      (ret u)))\n").
+
+%% Review fixtures of box sinking (part 2), memo loops whose edges must keep their box: one edge passes the memo back
+%% with a new raw value, one box has an alias (a second tag), and one memo parameter carries a fact.
+xa_air_opt_licm_st_sink_src_d() ->
+    ("  (func sk_memokeep ((n i64) (x f64)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((n i64) (x f64))\n" ++ "      (= (z val) (h.const nil))\n" ++ "      (jump (hdr (i 0) x z)))\n" ++ "    (block hdr ((i i64) (acc f64) (m val))\n" ++ "      (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body ex))\n" ++ "    (block ex ()\n" ++ "      (= (w i64) (l.val.bits m))\n" ++ "      (= (e b1) (l.eq w (i 7)))\n" ++ "      (br e mk (out m)))\n" ++ "    (block mk ()\n" ++ "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p0 (i 8) acc)\n" ++ "      (= (r0 val) (l.tag p0 (i 5)))\n" ++ "      (jump (out r0)))\n" ++ "    (block out ((v val))\n" ++ "      (ret v))\n" ++ "    (block body ()\n" ++ "      (= (a2 f64) (l.fadd acc x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) a2)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (= (first b1) (l.eq i (i 0)))\n" ++ "      (br first keep skip))\n" ++ "    (block keep ()\n" ++ "      (jump (hdr i2 a2 r)))\n" ++ "    (block skip ()\n" ++ "      (jump (hdr i2 a2 m))))\n" ++ "  (func sk_alias ((n i64) (x f64)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((n i64) (x f64))\n" ++ "      (= (z val) (h.const nil))\n" ++ "      (jump (hdr (i 0) x z z)))\n" ++ "    (block hdr ((i i64) (acc f64) (sv val) (m val))\n" ++ "      (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body ex))\n" ++ "    (block ex ()\n" ++ "      (= (w i64) (l.val.bits m))\n" ++ "      (= (e b1) (l.eq w (i 7)))\n" ++ "      (br e mk (out m)))\n" ++ "    (block mk ()\n" ++ "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p0 (i 8) acc)\n" ++ "      (= (r0 val) (l.tag p0 (i 5)))\n" ++ "      (jump (out r0)))\n" ++ "    (block out ((v val))\n" ++ "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) q (i 8) v)\n" ++ "      (l.store (type val) q (i 16) sv)\n" ++ "      (= (cell val) (l.tag q (i 1)))\n" ++ "      (ret cell))\n" ++ "    (block body ()\n" ++ "      (= (a2 f64) (l.fadd acc x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) a2)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (= (r2 val) (l.tag p (i 5)))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a2 r2 r))))\n" ++ "  (func sk_mfacts ((n i64) (x f64)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((n i64) (x f64))\n" ++ "      (= (p1 ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p1 (i 8) x)\n" ++ "      (= (b0 val) (l.tag p1 (i 5)))\n" ++ "      (jump (hdr (i 0) x b0)))\n" ++ "    (block hdr ((i i64) (acc f64) (m val ((kind f64))))\n" ++ "      (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body ex))\n" ++ "    (block ex ()\n" ++ "      (= (w i64) (l.val.bits m))\n" ++ "      (= (e b1) (l.eq w (i 7)))\n" ++ "      (br e mk (out m)))\n" ++ "    (block mk ()\n" ++ "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p0 (i 8) acc)\n" ++ "      (= (r0 val) (l.tag p0 (i 5)))\n" ++ "      (jump (out r0)))\n" ++ "    (block out ((v val))\n" ++ "      (ret v))\n" ++ "    (block body ()\n" ++ "      (= (a2 f64) (l.fadd acc x))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) a2)\n" ++ "      (= (r val) (l.tag p (i 5)))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a2 r))))\n").
+
+%% Applies xa-air-opt-licm-sink-fn to every function of an AIR module.
+xa_air_opt_licm_st_sink_mod(M) ->
+    xa_air_mk_mod(
+        xa_air_mod_name(M),
+        xa_air_mod_data(M),
+        xa_air_opt_licm_st_sink_fns(xa_air_mod_funcs(M), nil),
+        xa_air_mod_attrs(M)
+    ).
+
+%% xa-air-opt-licm-sink-fn over a function list.
+xa_air_opt_licm_st_sink_fns(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_opt_licm_st_sink_fns(al_cdr(Fns), al_cons(xa_air_opt_licm_sink_fn(al_car(Fns)), Acc))
+    end.
+
+%% True when function fname of module m exists and defines no value named dn.
+xa_air_opt_licm_st_no_def_p(M, Fname, Dn) ->
+    F = xa_air_opt_licm_st_find_fn(M, Fname),
+    ((not (F =:= nil orelse F =:= [])) andalso al_null(xa_air_opt_licm_st_def_blk(F, Dn))).
+
+%% Box-sinking self-test: the fixture and its rewrite verify, each box lands where expected, the forwarded box is gone
+%% and the boxes that must stay keep their block. Returns the failing check names.
+xa_air_opt_licm_sink_selftest() ->
+    Pr = xa_air_parse_str(xa_air_opt_licm_st_sink_src()),
+    M0 = case al_truthy(xa_air_err_p(Pr)) of
+        true -> nil;
+        false -> al_cdr(Pr)
+    end,
+    M = case (M0 =:= nil orelse M0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_st_sink_mod(M0)
+    end,
+    Fw = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_st_find_fn(M, "sk_fwd")
+    end,
+    case (M =:= nil orelse M =:= []) of
+        true -> ["licm-sink-parse"];
+        false ->
+            xa_air_opt_licm_st_fails(
+                [
+                    xa_air_opt_licm_st_check((not al_null(al_car(xa_air_verify_mod(M0)))), "licm-sink-fixture-verify"),
+                    xa_air_opt_licm_st_check((not al_null(al_car(xa_air_verify_mod(M)))), "licm-sink-out-verify"),
+                    xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "sk_err", "r", "bad"), "licm-sink-error-path"),
+                    xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "sk_exit", "r", "done"), "licm-sink-loop-exit"),
+                    xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "sk_cold", "r", "cold"), "licm-sink-cold-call"),
+                    xa_air_opt_licm_st_check(
+                        ((not (Fw =:= nil orelse Fw =:= [])) andalso
+                            (xa_air_opt_st_count_op(Fw, "l.alloc") =:= 0) andalso
+                            (xa_air_opt_st_count_op(Fw, "l.load") =:= 0)),
+                        "licm-sink-unbox-forwarded"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_at_p(M, "sk_memo", "r", "keep"),
+                        "licm-sink-memo-edge-nil"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_no_def_p(M, "sk_live", "kn_0"),
+                        "licm-sink-memo-live-box-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_at_p(M, "sk_join", "r", "entry"),
+                        "licm-sink-join-stays"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_at_p(M, "sk_inner", "r", "entry"),
+                        "licm-sink-inner-loop-stays"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_at_p(M, "sk_same", "r", "entry"),
+                        "licm-sink-own-block-stays"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_at_p(M, "sk_gcbits", "r", "entry"),
+                        "licm-sink-raw-bits-live-stays"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_at_p(M, "sk_gctag", "r", "cmp"),
+                        "licm-sink-tag-bits-moves"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_at_p(M, "sk_fwdmut", "u", "j"),
+                        "licm-sink-stored-again-no-fwd"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_no_def_p(M, "sk_memokeep", "kn_0"),
+                        "licm-sink-memo-raw-changed-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_no_def_p(M, "sk_alias", "kn_0"),
+                        "licm-sink-memo-alias-kept"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        xa_air_opt_licm_st_no_def_p(M, "sk_mfacts", "kn_0"),
+                        "licm-sink-memo-fact-kept"
+                    )
+                ],
+                nil
+            )
     end.
 
 %% True if every instruction in pure header `insts` is a single-dst trap-free scalar op safe to duplicate on entry.

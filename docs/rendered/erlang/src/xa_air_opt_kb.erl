@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 172 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 208 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_kb_two64/0, xa_air_opt_kb_two63/0, xa_air_opt_kb_pow2/1, xa_air_opt_kb_wrap/1, xa_air_opt_kb_u64/1, xa_air_opt_kb_word_p/1, xa_air_opt_kb_bits_slow/3, xa_air_opt_kb_and/2, xa_air_opt_kb_or/2, xa_air_opt_kb_not/1, xa_air_opt_kb_sub_p/2, xa_air_opt_kb_shl/2, xa_air_opt_kb_sar/2, xa_air_opt_kb_shr/2, xa_air_opt_kb_cover/1, xa_air_opt_kb_cover_loop/2, xa_air_opt_kb_tz/1, xa_air_opt_kb_tz_loop/2, xa_air_opt_kb_high_mask/1, xa_air_opt_kb_shcount/1, xa_air_opt_kb_imm32_p/1, xa_air_opt_kb_src/1, xa_air_opt_kb_s/1, xa_air_opt_kb_m/1, xa_air_opt_kb_lo/1, xa_air_opt_kb_hi/1, xa_air_opt_kb_const/1, xa_air_opt_kb_k/1, xa_air_opt_kb_mk/5, xa_air_opt_kb_bf/2, xa_air_opt_kb_lo2/2, xa_air_opt_kb_hi2/2, xa_air_opt_kb_join/2, xa_air_opt_kb_opnd/2, xa_air_opt_kb_opnd_bf/2, xa_air_opt_kb_word/3, xa_air_opt_kb_and_c/2, xa_air_opt_kb_and_vv/2, xa_air_opt_kb_shl_c/2, xa_air_opt_kb_sar_c/2, xa_air_opt_kb_shr_c/2, xa_air_opt_kb_shift_var/2, xa_air_opt_kb_rng_addsub/3, xa_air_opt_kb_rng_mul/2, xa_air_opt_kb_arith/3, xa_air_opt_kb_orxor/3, xa_air_opt_kb_binop/4, xa_air_opt_kb_width/1, xa_air_opt_kb_ext/3, xa_air_opt_kb_load/2, xa_air_opt_kb_hconst/1, xa_air_opt_kb_xfer/6, xa_air_opt_kb_cmp_lt/3, xa_air_opt_kb_cmp_ult/3, xa_air_opt_kb_cmp_eq/2, xa_air_opt_kb_cmp/3, xa_air_opt_kb_attr_int/2, xa_air_opt_kb_mark_refs/3, xa_air_opt_kb_int_op_p/1, xa_air_opt_kb_imm_p/2, xa_air_opt_kb_const_form_p/2, xa_air_opt_kb_link_src/2, xa_air_opt_kb_cand_p/4, xa_air_opt_kb_step_l/8, xa_air_opt_kb_step_h/9, xa_air_opt_kb_insts/10, xa_air_opt_kb_arg_avs/5, xa_air_opt_kb_edge/7, xa_air_opt_kb_edges_all/7, xa_air_opt_kb_edges/8, xa_air_opt_kb_any_top_p/1, xa_air_opt_kb_join_heads/2, xa_air_opt_kb_tails/2, xa_air_opt_kb_params/3, xa_air_opt_kb_back_args/5, xa_air_opt_kb_spec_insts/5, xa_air_opt_kb_spec_scan/4, xa_air_opt_kb_back/5, xa_air_opt_kb_walk/13, xa_air_opt_kb_count_insts/5, xa_air_opt_kb_count/5, xa_air_opt_kb_sweep_insts/4, xa_air_opt_kb_sweep/5, xa_air_opt_kb_link_cost/2, xa_air_opt_kb_old_cost/4, xa_air_opt_kb_plan/3, xa_air_opt_kb_emit/6, xa_air_opt_kb_rw_int/6, xa_air_opt_kb_rw_insts/7, xa_air_opt_kb_rw_blks/7, xa_air_opt_kb_link_shape_p/2, xa_air_opt_kb_def_of/3, xa_air_opt_kb_near_ins/3, xa_air_opt_kb_op_of/1, xa_air_opt_kb_chain_p/3, xa_air_opt_kb_const_len_load_p/3, xa_air_opt_kb_range_op_p/1, xa_air_opt_kb_near_def/4, xa_air_opt_kb_near_av/5, xa_air_opt_kb_near_args/6, xa_air_opt_kb_tag_test_p/3, xa_air_opt_kb_def_av/3, xa_air_opt_kb_cmp_decided_p/5, xa_air_opt_kb_cmp_op_p/2, xa_air_opt_kb_scan_insts/6, xa_air_opt_kb_scan/5, xa_air_opt_kb_apply/6, xa_air_opt_kb_fn/1, xa_air_opt_kb_st_check/2, xa_air_opt_kb_st_conc/3, xa_air_opt_kb_st_abs/3, xa_air_opt_kb_st_run/3, xa_air_opt_kb_st_member_p/3, xa_air_opt_kb_st_chains/4, xa_air_opt_kb_st_xs/4, xa_air_opt_kb_st_chain_list/0, xa_air_opt_kb_st_words/0, xa_air_opt_kb_st_src/0, xa_air_opt_kb_st_src2/0, xa_air_opt_kb_st_src3/0, xa_air_opt_kb_st_src4/0, xa_air_opt_kb_st_long_links/3, xa_air_opt_kb_st_count_op/5, xa_air_opt_kb_st_count_insts/5, xa_air_opt_kb_st_ops/3, xa_air_opt_kb_st_kb_mod/1, xa_air_opt_kb_st_kb_fns/2, xa_air_opt_kb_st_def/3, xa_air_opt_kb_st_folded_p/3, xa_air_opt_kb_st_blk_reads_p/4, xa_air_opt_kb_st_blks_read_p/4, xa_air_opt_kb_st_insts_read_p/3, xa_air_opt_kb_st_has_var_p/2, xa_air_opt_kb_st_review_checks/3, xa_air_opt_kb_selftest/0, xa_air_opt_l_xor64/2, xa_air_opt_l_eval_bin64/3, xa_air_opt_l_sr_record_bit_def/8, xa_air_opt_l_match_bit_reassoc/7, xa_air_opt_l_match_ctz_bit/5, xa_air_opt_l_cse_imm64_fn/1, xa_air_opt_l_unswitch_fn/1]).
+-export([xa_air_opt_kb_two64/0, xa_air_opt_kb_two63/0, xa_air_opt_kb_pow2/1, xa_air_opt_kb_wrap/1, xa_air_opt_kb_u64/1, xa_air_opt_kb_word_p/1, xa_air_opt_kb_bits_slow/3, xa_air_opt_kb_and/2, xa_air_opt_kb_or/2, xa_air_opt_kb_not/1, xa_air_opt_kb_sub_p/2, xa_air_opt_kb_shl/2, xa_air_opt_kb_sar/2, xa_air_opt_kb_shr/2, xa_air_opt_kb_cover/1, xa_air_opt_kb_cover_loop/2, xa_air_opt_kb_tz/1, xa_air_opt_kb_tz_loop/2, xa_air_opt_kb_high_mask/1, xa_air_opt_kb_shcount/1, xa_air_opt_kb_imm32_p/1, xa_air_opt_kb_src/1, xa_air_opt_kb_s/1, xa_air_opt_kb_m/1, xa_air_opt_kb_lo/1, xa_air_opt_kb_hi/1, xa_air_opt_kb_const/1, xa_air_opt_kb_k/1, xa_air_opt_kb_mk/5, xa_air_opt_kb_bf/2, xa_air_opt_kb_lo2/2, xa_air_opt_kb_hi2/2, xa_air_opt_kb_join/2, xa_air_opt_kb_opnd/2, xa_air_opt_kb_opnd_bf/2, xa_air_opt_kb_word/3, xa_air_opt_kb_and_c/2, xa_air_opt_kb_and_vv/2, xa_air_opt_kb_shl_c/2, xa_air_opt_kb_sar_c/2, xa_air_opt_kb_shr_c/2, xa_air_opt_kb_shift_var/2, xa_air_opt_kb_rng_addsub/3, xa_air_opt_kb_rng_mul/2, xa_air_opt_kb_arith/3, xa_air_opt_kb_orxor/3, xa_air_opt_kb_binop/4, xa_air_opt_kb_width/1, xa_air_opt_kb_ext/3, xa_air_opt_kb_load/2, xa_air_opt_kb_hconst/1, xa_air_opt_kb_xfer/6, xa_air_opt_kb_cmp_lt/3, xa_air_opt_kb_cmp_ult/3, xa_air_opt_kb_cmp_eq/2, xa_air_opt_kb_cmp/3, xa_air_opt_kb_attr_int/2, xa_air_opt_kb_mark_refs/3, xa_air_opt_kb_int_op_p/1, xa_air_opt_kb_imm_p/2, xa_air_opt_kb_const_form_p/2, xa_air_opt_kb_link_src/2, xa_air_opt_kb_cand_p/4, xa_air_opt_kb_step_l/8, xa_air_opt_kb_step_h/9, xa_air_opt_kb_insts/10, xa_air_opt_kb_arg_avs/5, xa_air_opt_kb_edge/7, xa_air_opt_kb_edges_all/7, xa_air_opt_kb_edges/8, xa_air_opt_kb_any_top_p/1, xa_air_opt_kb_join_heads/2, xa_air_opt_kb_tails/2, xa_air_opt_kb_params/3, xa_air_opt_kb_back_args/5, xa_air_opt_kb_spec_insts/5, xa_air_opt_kb_spec_scan/4, xa_air_opt_kb_back/5, xa_air_opt_kb_walk/13, xa_air_opt_kb_count_insts/5, xa_air_opt_kb_count/5, xa_air_opt_kb_sweep_insts/4, xa_air_opt_kb_sweep/5, xa_air_opt_kb_link_cost/2, xa_air_opt_kb_old_cost/4, xa_air_opt_kb_plan/3, xa_air_opt_kb_emit/6, xa_air_opt_kb_rw_int/6, xa_air_opt_kb_rw_insts/7, xa_air_opt_kb_rw_blks/7, xa_air_opt_kb_link_shape_p/2, xa_air_opt_kb_def_of/3, xa_air_opt_kb_near_ins/3, xa_air_opt_kb_op_of/1, xa_air_opt_kb_chain_p/3, xa_air_opt_kb_const_len_load_p/3, xa_air_opt_kb_range_op_p/1, xa_air_opt_kb_near_def/4, xa_air_opt_kb_near_av/5, xa_air_opt_kb_near_args/6, xa_air_opt_kb_tag_test_p/3, xa_air_opt_kb_def_av/3, xa_air_opt_kb_cmp_decided_p/5, xa_air_opt_kb_cmp_op_p/2, xa_air_opt_kb_scan_insts/6, xa_air_opt_kb_scan/5, xa_air_opt_kb_apply/6, xa_air_opt_kb_fn/1, xa_air_opt_kb_st_check/2, xa_air_opt_kb_st_conc/3, xa_air_opt_kb_st_abs/3, xa_air_opt_kb_st_run/3, xa_air_opt_kb_st_member_p/3, xa_air_opt_kb_st_chains/4, xa_air_opt_kb_st_xs/4, xa_air_opt_kb_st_chain_list/0, xa_air_opt_kb_st_words/0, xa_air_opt_kb_st_src/0, xa_air_opt_kb_st_src2/0, xa_air_opt_kb_st_src3/0, xa_air_opt_kb_st_src4/0, xa_air_opt_kb_st_long_links/3, xa_air_opt_kb_st_count_op/5, xa_air_opt_kb_st_count_insts/5, xa_air_opt_kb_st_ops/3, xa_air_opt_kb_st_kb_mod/1, xa_air_opt_kb_st_kb_fns/2, xa_air_opt_kb_st_def/3, xa_air_opt_kb_st_folded_p/3, xa_air_opt_kb_st_blk_reads_p/4, xa_air_opt_kb_st_blks_read_p/4, xa_air_opt_kb_st_insts_read_p/3, xa_air_opt_kb_st_has_var_p/2, xa_air_opt_kb_st_review_checks/3, xa_air_opt_kb_selftest/0, xa_air_opt_kb_selftest_core/0, xa_air_opt_l_xor64/2, xa_air_opt_l_eval_bin64/3, xa_air_opt_l_sr_record_bit_def/8, xa_air_opt_l_match_bit_reassoc/7, xa_air_opt_l_match_ctz_bit/5, xa_air_opt_l_cse_imm64_fn/1, xa_air_opt_l_unswitch_fn/1, xa_air_opt_kb_f64_two_bits/0, xa_air_opt_kb_f64_p52/0, xa_air_opt_kb_f64_fields/1, xa_air_opt_kb_f64_of_bits/1, xa_air_opt_kb_f64_recip_pow2/1, xa_air_opt_kb_f64_result/1, xa_air_opt_kb_f64_bin/3, xa_air_opt_kb_f64_sqrt/1, xa_air_opt_kb_f64_cmp/3, xa_air_opt_kb_f64_opnd/2, xa_air_opt_kb_f64_const_of/2, xa_air_opt_kb_f64_op_p/1, xa_air_opt_kb_f64_scan_insts/5, xa_air_opt_kb_f64_scan/5, xa_air_opt_kb_f64_const_inst/3, xa_air_opt_kb_f64_rw_bin/10, xa_air_opt_kb_f64_rw/6, xa_air_opt_kb_f64_rw_insts/9, xa_air_opt_kb_f64_cc_p/4, xa_air_opt_kb_f64_rw_blks/7, xa_air_opt_kb_f64_fn/1, xa_air_opt_kb_f64_st_pats/0, xa_air_opt_kb_f64_st_nans/0, xa_air_opt_kb_f64_st_rt/1, xa_air_opt_kb_f64_st_nan_p/1, xa_air_opt_kb_f64_st_pow2/2, xa_air_opt_kb_f64_st_ident_p/3, xa_air_opt_kb_f64_st_recip_p/2, xa_air_opt_kb_f64_st_src/0, xa_air_opt_kb_f64_st_ops/3, xa_air_opt_kb_f64_st_bits/3, xa_air_opt_kb_f64_st_mul_by_p/3, xa_air_opt_kb_f64_st_mul_insts_p/5, xa_air_opt_kb_f64_selftest/0, xa_air_opt_kb_f64_st_fns/2]).
 
 %% Modulus 2^64 of AIR-L integer arithmetic.
 xa_air_opt_kb_two64() ->
@@ -2766,6 +2766,10 @@ xa_air_opt_kb_st_review_checks(M0, Mk, M) ->
 %% to the expected shapes, and both the fixture and the optimized module pass the AIR verifier. Returns the failing
 %% check names.
 xa_air_opt_kb_selftest() ->
+    (xa_air_opt_kb_selftest_core() ++ xa_air_opt_kb_f64_selftest()).
+
+%% Known-bits fixture checks of xa-air-opt-kb-selftest (transfer agreement, fixture rewrites, review checks).
+xa_air_opt_kb_selftest_core() ->
     Tr = xa_air_opt_kb_st_chains(
         xa_air_opt_kb_st_chain_list(),
         xa_air_opt_kb_st_words(),
@@ -3938,6 +3942,749 @@ xa_air_opt_l_unswitch_fn(Fn) ->
             end
     end.
 
+%% Bit pattern of the binary64 constant 2.0, the multiplier that `l.fmul x 2.0` -> `l.fadd x x` removes.
+xa_air_opt_kb_f64_two_bits() ->
+    4611686018427387904.
+
+%% 2^52, the weight of the lowest biased-exponent bit of a binary64 pattern.
+xa_air_opt_kb_f64_p52() ->
+    4503599627370496.
+
+%% Fields `(neg e m)` of a signed 64-bit binary64 pattern: the sign flag, the biased exponent 0..2047 and the 52
+%% significand bits.
+xa_air_opt_kb_f64_fields(B) ->
+    Neg = (B < 0),
+    Mag = case al_truthy(Neg) of
+        true -> (B + xa_air_opt_kb_two63());
+        false -> B
+    end,
+    E = al_div(Mag, xa_air_opt_kb_f64_p52()),
+    [Neg, E, (Mag - (E * xa_air_opt_kb_f64_p52()))].
+
+%% Exact binary64 value of a signed 64-bit pattern, or nil for a NaN pattern. Only power-of-two scaling of an integer
+%% below 2^53 is used (xa-be-a64-f64-ldexp), and every intermediate value is representable, so no step rounds.
+xa_air_opt_kb_f64_of_bits(B) ->
+    Fl = xa_air_opt_kb_f64_fields(B),
+    E = al_nth(1, Fl),
+    M = al_nth(2, Fl),
+    case ((E == 2047) andalso (not (M == 0))) of
+        true -> nil;
+        false ->
+            V = case (E == 2047) of
+                true -> al_f64("inf");
+                false -> case (E == 0) of
+                    true -> xa_be_a64_f64_ldexp(al_f64(M), -1074);
+                    false -> xa_be_a64_f64_ldexp(al_f64((M + xa_air_opt_kb_f64_p52())), (E - 1075))
+                end
+            end,
+            case al_truthy(al_nth(0, Fl)) of
+                true -> (V * -1.0);
+                false -> V
+            end
+    end.
+
+%% Pattern of 1/c for a constant pattern c = +-2^k with -1022 <= k <= 1022 (zero significand, biased exponent e in
+%% 1..2045, so 1/c = +-2^-k has biased exponent 2046 - e and is normal too), or nil for any other pattern.
+xa_air_opt_kb_f64_recip_pow2(B) ->
+    Fl = xa_air_opt_kb_f64_fields(B),
+    E = al_nth(1, Fl),
+    case ((not (al_nth(2, Fl) == 0)) orelse (E < 1) orelse (E > 2045)) of
+        true -> nil;
+        false ->
+            R = ((2046 - E) * xa_air_opt_kb_f64_p52()),
+            case al_truthy(al_nth(0, Fl)) of
+                true -> (R - xa_air_opt_kb_two63());
+                false -> R
+            end
+    end.
+
+%% Pattern of a folded result, or nil when it is a NaN (whose sign is target-specific).
+xa_air_opt_kb_f64_result(R) ->
+    case (R == R) of
+        true -> xa_be_a64_f64_to_bits(R);
+        false -> nil
+    end.
+
+%% Folds `l.fadd`/`l.fsub`/`l.fmul`/`l.fdiv` over two constant patterns with the compiler's IEEE-754 arithmetic, or
+%% nil when an operand or the result is a NaN.
+xa_air_opt_kb_f64_bin(Opstr, Ba, Bb) ->
+    X = xa_air_opt_kb_f64_of_bits(Ba),
+    Y = xa_air_opt_kb_f64_of_bits(Bb),
+    case ((X =:= nil orelse X =:= []) orelse (Y =:= nil orelse Y =:= [])) of
+        true -> nil;
+        false -> case (Opstr =:= "l.fadd") of
+            true -> xa_air_opt_kb_f64_result((X + Y));
+            false -> case (Opstr =:= "l.fsub") of
+                true -> xa_air_opt_kb_f64_result((X - Y));
+                false -> case (Opstr =:= "l.fmul") of
+                    true -> xa_air_opt_kb_f64_result((X * Y));
+                    false -> xa_air_opt_kb_f64_result((X / Y))
+                end
+            end
+        end
+    end.
+
+%% Folds `l.fsqrt` of a constant pattern (correctly rounded on every host; sqrt(-0) = -0), or nil for a NaN operand or
+%% a negative one (NaN result).
+xa_air_opt_kb_f64_sqrt(Ba) ->
+    X = xa_air_opt_kb_f64_of_bits(Ba),
+    case (X =:= nil orelse X =:= []) of
+        true -> nil;
+        false -> xa_air_opt_kb_f64_result(f64sqrt(X))
+    end.
+
+%% Truth ('true or 'false) of `l.fcmp pred` over two non-NaN constant patterns, or nil for a NaN operand or an unknown
+%% predicate. With no NaN, every ordered and unordered predicate reduces to the plain comparison (x <= y is not y < x).
+xa_air_opt_kb_f64_cmp(Pred, Ba, Bb) ->
+    X = xa_air_opt_kb_f64_of_bits(Ba),
+    Y = xa_air_opt_kb_f64_of_bits(Bb),
+    case ((X =:= nil orelse X =:= []) orelse (Y =:= nil orelse Y =:= [])) of
+        true -> nil;
+        false -> case ((Pred =:= "olt") orelse (Pred =:= "lt")) of
+            true -> case (X < Y) of
+                true -> '$alien:sym:true';
+                false -> '$alien:sym:false'
+            end;
+            false -> case ((Pred =:= "ogt") orelse (Pred =:= "gt")) of
+                true -> case (Y < X) of
+                    true -> '$alien:sym:true';
+                    false -> '$alien:sym:false'
+                end;
+                false -> case ((Pred =:= "ole") orelse (Pred =:= "le")) of
+                    true -> case (Y < X) of
+                        true -> '$alien:sym:false';
+                        false -> '$alien:sym:true'
+                    end;
+                    false -> case ((Pred =:= "oge") orelse (Pred =:= "ge")) of
+                        true -> case (X < Y) of
+                            true -> '$alien:sym:false';
+                            false -> '$alien:sym:true'
+                        end;
+                        false -> case ((Pred =:= "oeq") orelse (Pred =:= "eq") orelse (Pred =:= "ueq")) of
+                            true -> case (X == Y) of
+                                true -> '$alien:sym:true';
+                                false -> '$alien:sym:false'
+                            end;
+                            false -> case ((Pred =:= "one") orelse (Pred =:= "une") orelse (Pred =:= "ne")) of
+                                true -> case (X == Y) of
+                                    true -> '$alien:sym:false';
+                                    false -> '$alien:sym:true'
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Constant pattern of an operand under the constant map cm (an `f64` SSA name -> its pattern), or nil.
+xa_air_opt_kb_f64_opnd(Op, Cm) ->
+    case (xa_air_v_op_tag(Op) =:= var) of
+        true -> maps:get(xa_air_v_op_arg1(Op), Cm, nil);
+        false -> nil
+    end.
+
+%% Pattern an instruction defines when it is an `f64` constant `(l.bitcast (type f64) (i BITS))`, or nil.
+xa_air_opt_kb_f64_const_of(Ins, Opstr) ->
+    Args = xa_air_inst_args(Ins),
+    Ds = xa_air_inst_dsts(Ins),
+    case ((Opstr =:= "l.bitcast") andalso
+        (is_list(Ds) andalso Ds =/= []) andalso
+        al_null(al_cdr(Ds)) andalso
+        (al_str(xa_air_v_dst_type(al_car(Ds))) =:= "f64") andalso
+        (is_list(Args) andalso Args =/= []) andalso
+        al_pairp(al_cdr(Args)) andalso
+        al_null(al_cdr(al_cdr(Args))) andalso
+        (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type') andalso
+        (al_str(xa_air_v_op_arg1(al_car(Args))) =:= "f64") andalso
+        (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
+        is_number(xa_air_v_op_arg1(al_nth(1, Args))) andalso
+        (not is_float(xa_air_v_op_arg1(al_nth(1, Args)))) andalso
+        al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(al_nth(1, Args))))) of
+        true -> xa_air_v_op_arg1(al_nth(1, Args));
+        false -> nil
+    end.
+
+%% True for the float ops this section rewrites.
+xa_air_opt_kb_f64_op_p(Opstr) ->
+    ((Opstr =:= "l.fdiv") orelse
+        (Opstr =:= "l.fmul") orelse
+        (Opstr =:= "l.fadd") orelse
+        (Opstr =:= "l.fsub") orelse
+        (Opstr =:= "l.fsqrt") orelse
+        (Opstr =:= "l.fcmp")).
+
+%% Scan of insts[i..n) adding every `f64` constant to cm and setting the flag once a rewritable float op appears;
+%% returns `(cm . flag)`.
+% -spec xa_air_opt_kb_f64_scan_insts(list(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_kb_f64_scan_insts(Insts, I, N, Cm, Flag) ->
+    case (I >= N) of
+        true -> al_cons(Cm, Flag);
+        false ->
+            Ins = al_at(Insts, I),
+            Op = xa_air_inst_op(Ins),
+            Opstr = case is_list(Op) of
+                true -> Op;
+                false -> al_str(Op)
+            end,
+            C = case ((al_len(Opstr) < 4) orelse (not (al_at(Opstr, 2) =:= 98))) of
+                true -> nil;
+                false -> xa_air_opt_kb_f64_const_of(Ins, Opstr)
+            end,
+            xa_air_opt_kb_f64_scan_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case (C =:= nil orelse C =:= []) of
+                    true -> Cm;
+                    false -> al_put(Cm, xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins))), C)
+                end,
+                case Flag of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case (al_len(Opstr) >= 5) of
+                            true ->
+                                case (al_at(Opstr, 2) =:= 102) of true -> xa_air_opt_kb_f64_op_p(Opstr); false -> nil end;
+                            false -> nil
+                        end
+                end
+            )
+    end.
+
+%% xa-air-opt-kb-f64-scan-insts over blocks[b..nb).
+% -spec xa_air_opt_kb_f64_scan(list(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_kb_f64_scan(Blocks, B, Nb, Cm, Flag) ->
+    case (B >= Nb) of
+        true -> al_cons(Cm, Flag);
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            R = xa_air_opt_kb_f64_scan_insts(Insts, 0, al_len(Insts), Cm, Flag),
+            xa_air_opt_kb_f64_scan(Blocks, al_wrap((B + 1)), Nb, al_car(R), al_cdr(R))
+    end.
+
+%% `f64` constant instruction defining dsts as the pattern bits, keeping the replaced instruction's source.
+xa_air_opt_kb_f64_const_inst(Dsts, Bits, Isrc) ->
+    xa_air_mk_inst(Dsts, "l.bitcast", [['imm-type', "f64"], ['imm-i', Bits]], nil, Isrc, nil).
+
+%% Rewrite of one binary `f64` op (dst d, operands a and b): a folded constant (outside loops, lp nil), `x / 2^k` as
+%% `x * 2^-k` (with a fresh constant from tmp) or `x * 2.0` as `x + x`. Returns `(acc cm tmp)` with the replacement
+%% prepended to the reversed list acc, or nil when the instruction stays.
+xa_air_opt_kb_f64_rw_bin(Ins, Opstr, D, A, B, Cm, Valtbl, Tmp, Acc, Lp) ->
+    Ca = xa_air_opt_kb_f64_opnd(A, Cm),
+    Cb = xa_air_opt_kb_f64_opnd(B, Cm),
+    Dsts = xa_air_inst_dsts(Ins),
+    Isrc = xa_air_inst_src(Ins),
+    Fv = case (al_truthy(Lp) orelse (Ca =:= nil orelse Ca =:= []) orelse (Cb =:= nil orelse Cb =:= [])) of
+        true -> nil;
+        false -> xa_air_opt_kb_f64_bin(Opstr, Ca, Cb)
+    end,
+    Rb = case ((not (Fv =:= nil orelse Fv =:= [])) orelse
+        (Cb =:= nil orelse Cb =:= []) orelse
+        (not (Opstr =:= "l.fdiv"))) of
+        true -> nil;
+        false -> xa_air_opt_kb_f64_recip_pow2(Cb)
+    end,
+    case (not (Fv =:= nil orelse Fv =:= [])) of
+        true -> [al_cons(xa_air_opt_kb_f64_const_inst(Dsts, Fv, Isrc), Acc), al_put(Cm, D, Fv), Tmp];
+        false -> case (not (Rb =:= nil orelse Rb =:= [])) of
+            true -> Fr = xa_air_opt_fresh_var("kf_", Tmp, Valtbl),
+            [
+                [xa_air_mk_inst(
+                    Dsts,
+                    "l.fmul",
+                    [A, [var, al_car(Fr)]],
+                    xa_air_inst_facts(Ins),
+                    Isrc,
+                    xa_air_inst_attrs(Ins)
+                ) | al_cons(xa_air_opt_kb_f64_const_inst([[al_car(Fr), "f64"]], Rb, Isrc), Acc)],
+                Cm,
+                al_cdr(Fr)
+            ];
+            false -> case (not (Opstr =:= "l.fmul")) of
+                true -> nil;
+                false -> case ((not (Cb =:= nil orelse Cb =:= [])) andalso (Cb == xa_air_opt_kb_f64_two_bits())) of
+                    true -> [
+                        al_cons(xa_air_mk_inst(Dsts, "l.fadd", [A, A], xa_air_inst_facts(Ins), Isrc, xa_air_inst_attrs(Ins)), Acc),
+                        Cm,
+                        Tmp
+                    ];
+                    false -> case ((not (Ca =:= nil orelse Ca =:= [])) andalso (Ca == xa_air_opt_kb_f64_two_bits())) of
+                        true -> [
+                            al_cons(xa_air_mk_inst(Dsts, "l.fadd", [B, B], xa_air_inst_facts(Ins), Isrc, xa_air_inst_attrs(Ins)), Acc),
+                            Cm,
+                            Tmp
+                        ];
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rewrite of one instruction (see xa-air-opt-kb-f64-rw-bin; `l.fsqrt` folds outside loops, `l.fcmp` anywhere).
+%% Returns `(acc cm tmp)` or nil when the instruction stays.
+xa_air_opt_kb_f64_rw(Ins, Cm, Valtbl, Tmp, Acc, Lp) ->
+    Ds = xa_air_inst_dsts(Ins),
+    Dn = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+        true -> xa_air_v_dst_name(al_car(Ds));
+        false -> nil
+    end,
+    Dty = case (Dn =:= nil orelse Dn =:= []) of
+        true -> "";
+        false -> al_str(xa_air_v_dst_type(al_car(Ds)))
+    end,
+    Op = xa_air_inst_op(Ins),
+    Opstr = case is_list(Op) of
+        true -> Op;
+        false -> al_str(Op)
+    end,
+    Args = xa_air_inst_args(Ins),
+    Na = xa_list_len(Args),
+    case ((Dn =:= nil orelse Dn =:= []) orelse
+        (al_len(Opstr) < 6) orelse
+        (not (al_at(Opstr, 2) =:= 102)) orelse
+        (not al_truthy(xa_air_opt_kb_f64_op_p(Opstr)))) of
+        true -> nil;
+        false -> case (Opstr =:= "l.fcmp") of
+            true -> Tv = case ((Dty =:= "b1") andalso
+                (Na =:= 3) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
+                (not al_null(xa_air_opt_kb_f64_opnd(al_nth(1, Args), Cm))) andalso
+                (not al_null(xa_air_opt_kb_f64_opnd(al_nth(2, Args), Cm)))) of
+                true ->
+                    xa_air_opt_kb_f64_cmp(
+                        al_str(xa_air_v_op_arg1(al_car(Args))),
+                        xa_air_opt_kb_f64_opnd(al_nth(1, Args), Cm),
+                        xa_air_opt_kb_f64_opnd(al_nth(2, Args), Cm)
+                    );
+                false -> nil
+            end,
+            case (Tv =:= nil orelse Tv =:= []) of
+                true -> nil;
+                false ->
+                    [
+                        al_cons(xa_air_opt_l_b1_fold_inst(
+                            Ds,
+                            xa_air_inst_src(Ins),
+                            xa_air_inst_attrs(Ins),
+                            (Tv =:= '$alien:sym:true')
+                        ), Acc),
+                        Cm,
+                        Tmp
+                    ]
+            end;
+            false -> case (not (Dty =:= "f64")) of
+                true -> nil;
+                false -> case (Opstr =:= "l.fsqrt") of
+                    true -> Ca = case ((Na =:= 1) andalso (not al_truthy(Lp))) of
+                        true -> xa_air_opt_kb_f64_opnd(al_car(Args), Cm);
+                        false -> nil
+                    end,
+                    Fv = case (Ca =:= nil orelse Ca =:= []) of
+                        true -> nil;
+                        false -> xa_air_opt_kb_f64_sqrt(Ca)
+                    end,
+                    case (Fv =:= nil orelse Fv =:= []) of
+                        true -> nil;
+                        false -> [al_cons(xa_air_opt_kb_f64_const_inst(Ds, Fv, xa_air_inst_src(Ins)), Acc), al_put(Cm, Dn, Fv), Tmp]
+                    end;
+                    false -> case (Na =:= 2) of
+                        true -> xa_air_opt_kb_f64_rw_bin(Ins, Opstr, Dn, al_car(Args), al_nth(1, Args), Cm, Valtbl, Tmp, Acc, Lp);
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rewrites insts[i..n) under cm (lp: the block lies on a cycle); returns `(insts-or-nil cm tmp)`, the new vector
+%% being nil when nothing changed.
+% -spec xa_air_opt_kb_f64_rw_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_kb_f64_rw_insts(Insts, I, N, Cm, Valtbl, Tmp, Acc, Chg, Lp) ->
+    case (I >= N) of
+        true ->
+            [
+                case al_truthy(Chg) of
+                    true -> xa_air_list_to_vec(lists:reverse(Acc));
+                    false -> nil
+                end,
+                Cm,
+                Tmp
+            ];
+        false ->
+            Ins = al_at(Insts, I),
+            R = xa_air_opt_kb_f64_rw(Ins, Cm, Valtbl, Tmp, Acc, Lp),
+            case (R =:= nil orelse R =:= []) of
+                true -> xa_air_opt_kb_f64_rw_insts(Insts, al_wrap((I + 1)), N, Cm, Valtbl, Tmp, al_cons(Ins, Acc), Chg, Lp);
+                false ->
+                    xa_air_opt_kb_f64_rw_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        al_nth(1, R),
+                        Valtbl,
+                        al_nth(2, R),
+                        al_car(R),
+                        true,
+                        Lp
+                    )
+            end
+    end.
+
+%% True when insts[i..n) hold an `f64` arithmetic op or square root whose operands are all constants under cm (a
+%% fold candidate).
+% -spec xa_air_opt_kb_f64_cc_p(list(), integer(), integer(), any()) -> any().
+xa_air_opt_kb_f64_cc_p(Insts, I, N, Cm) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Insts, I),
+            Opstr = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            case (al_truthy(xa_air_opt_kb_f64_op_p(Opstr)) andalso
+                (not (Opstr =:= "l.fcmp")) andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (not al_null(xa_air_opt_kb_f64_opnd(al_car(Args), Cm))) andalso
+                (al_null(al_cdr(Args)) orelse (not al_null(xa_air_opt_kb_f64_opnd(al_nth(1, Args), Cm))))) of
+                true -> true;
+                false -> xa_air_opt_kb_f64_cc_p(Insts, al_wrap((I + 1)), N, Cm)
+            end
+    end.
+
+%% Rewrites the reachable blocks in reverse post-order, so a constant folded in a dominator feeds its users; returns
+%% the block index -> rewritten block map. Arithmetic folds only in blocks off every cycle: inside a loop, LICM already
+%% computes an invariant constant expression once in the preheader, while a folded constant becomes an optional move
+%% that LICM's register-pressure budget may keep in the loop, rematerialized on every iteration.
+% -spec xa_air_opt_kb_f64_rw_blks(any(), list(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_kb_f64_rw_blks(Rpo, Blocks, Blkidx, Cm, Valtbl, Tmp, BlksM) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> BlksM;
+        false ->
+            B = al_car(Rpo),
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Lp = case al_truthy(xa_air_opt_kb_f64_cc_p(Insts, 0, al_len(Insts), Cm)) of
+                true ->
+                    xa_air_opt_licm_sink_cyc_p(xa_air_opt_blk_succs_opt(Blk, Blkidx, nil), B, -1, #{}, Blocks, Blkidx);
+                false -> nil
+            end,
+            R = xa_air_opt_kb_f64_rw_insts(Insts, 0, al_len(Insts), Cm, Valtbl, Tmp, nil, nil, Lp),
+            xa_air_opt_kb_f64_rw_blks(
+                al_cdr(Rpo),
+                Blocks,
+                Blkidx,
+                al_nth(1, R),
+                Valtbl,
+                al_nth(2, R),
+                case al_null(al_car(R)) of
+                    true -> BlksM;
+                    false ->
+                        al_put(BlksM, al_car(Rpo), xa_air_mk_blk(
+                    xa_air_blk_id(Blk),
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    al_car(R),
+                    xa_air_blk_term(Blk),
+                    xa_air_blk_attrs(Blk)
+                ))
+                end
+            )
+    end.
+
+%% Exact f64 constant folding and strength reduction over one `loop-opt` function (see the section header): returns
+%% the rebuilt function, or fn itself when it has no `f64` constant feeding a rewritable float op.
+xa_air_opt_kb_f64_fn(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+        true -> al_len(Blocks);
+        false -> 0
+    end,
+    Sc = case ((Nb =:= 0) orelse (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(Fn), "loop-opt")))) of
+        true -> nil;
+        false -> xa_air_opt_kb_f64_scan(Blocks, 0, Nb, #{}, nil)
+    end,
+    case ((Sc =:= nil orelse Sc =:= []) orelse al_null(al_cdr(Sc)) orelse (al_len(al_car(Sc)) =:= 0)) of
+        true -> Fn;
+        false ->
+            Blkidx = xa_air_fn_blkidx(Fn),
+            Rpo = al_car(xa_air_opt_blks_rpo_opt(Blocks, Blkidx, xa_air_opt_has_handler_p(Blocks, 0, Nb))),
+            Bm = xa_air_opt_kb_f64_rw_blks(Rpo, Blocks, Blkidx, al_car(Sc), xa_air_fn_valtbl(Fn), 0, #{}),
+            case (al_len(Bm) =:= 0) of
+                true -> Fn;
+                false -> xa_air_opt_rebuild_fn_bi(Fn, xa_air_opt_h_merge_blks(Blocks, 0, Nb, Bm, nil), Blkidx)
+            end
+    end.
+
+%% Non-NaN bit patterns the f64 self-test round-trips: both zeros, the smallest and largest positive subnormals,
+%% the smallest normal, +-1.0, 0.1, 1e-300, 2^1023, +-DBL_MAX, both infinities and the smallest negative subnormal.
+xa_air_opt_kb_f64_st_pats() ->
+    [
+        0,
+        -9223372036854775808,
+        1,
+        4503599627370495,
+        4503599627370496,
+        4607182418800017408,
+        -4616189618054758400,
+        4591870180066957722,
+        118622047889322841,
+        9214364837600034816,
+        9218868437227405311,
+        -4503599627370497,
+        9218868437227405312,
+        -4503599627370496,
+        -9223372036854775807
+    ].
+
+%% NaN bit patterns (quiet, signaling, negative quiet, all ones): none may decode or fold.
+xa_air_opt_kb_f64_st_nans() ->
+    [9221120237041090560, 9218868437227405313, -2251799813685248, -1].
+
+%% Failing pattern of a list whose decode and re-encode is not the identity, or nil.
+xa_air_opt_kb_f64_st_rt(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            V = xa_air_opt_kb_f64_of_bits(al_car(Ps)),
+            ((not (V =:= nil orelse V =:= [])) andalso (xa_be_a64_f64_to_bits(V) == al_car(Ps)))
+        end) of
+            true -> xa_air_opt_kb_f64_st_rt(al_cdr(Ps));
+            false -> al_car(Ps)
+        end
+    end.
+
+%% True when no pattern of the list decodes (all are NaNs).
+xa_air_opt_kb_f64_st_nan_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_null(xa_air_opt_kb_f64_of_bits(al_car(Ps))) of
+            true -> xa_air_opt_kb_f64_st_nan_p(al_cdr(Ps));
+            false -> nil
+        end
+    end.
+
+%% Pattern of +-2^k for -1074 <= k <= 1023 (negative when neg).
+% -spec xa_air_opt_kb_f64_st_pow2(integer(), any()) -> any().
+xa_air_opt_kb_f64_st_pow2(K, Neg) ->
+    M = case (K >= -1022) of
+        true -> (al_wrap((K + 1023)) * xa_air_opt_kb_f64_p52());
+        false -> xa_air_opt_kb_pow2(al_wrap((K + 1074)))
+    end,
+    case al_truthy(Neg) of
+        true -> (M - xa_air_opt_kb_two63());
+        false -> M
+    end.
+
+%% True when, for every x pattern, x / c and x * c' have equal bits, x * 2 equals x + x, and c' is 1/c for c = +-2^k.
+xa_air_opt_kb_f64_st_ident_p(Xs, C, Rc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> X = xa_air_opt_kb_f64_of_bits(al_car(Xs)),
+        Cv = xa_air_opt_kb_f64_of_bits(C),
+        Rv = xa_air_opt_kb_f64_of_bits(Rc),
+        case (xa_be_a64_f64_to_bits((X / Cv)) == xa_be_a64_f64_to_bits((X * Rv))) of
+            true ->
+                case (xa_be_a64_f64_to_bits((X * 2.0)) == xa_be_a64_f64_to_bits((X + X))) of
+                    true ->
+                        xa_air_opt_kb_f64_st_ident_p(al_cdr(Xs), C, Rc);
+                    false -> nil
+                end;
+            false -> nil
+        end
+    end.
+
+%% True when every exponent k of ks (and -k) has a reciprocal pattern 2^-k that also satisfies the identities.
+xa_air_opt_kb_f64_st_recip_p(Ks, Neg) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false -> C = xa_air_opt_kb_f64_st_pow2(al_car(Ks), Neg),
+        Rc = xa_air_opt_kb_f64_recip_pow2(C),
+        case (not (Rc =:= nil orelse Rc =:= [])) of
+            true ->
+                case (Rc == xa_air_opt_kb_f64_st_pow2(al_wrap((0 - al_car(Ks))), Neg)) of
+                    true ->
+                        case al_truthy(xa_air_opt_kb_f64_st_ident_p(xa_air_opt_kb_f64_st_pats(), C, Rc)) of
+                            true ->
+                                xa_air_opt_kb_f64_st_recip_p(al_cdr(Ks), Neg);
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end
+    end.
+
+%% Fixture functions of the f64 folding self-test: reducible and irreducible divisions, doubling, constant folds
+%% (finite, subnormal, overflowing, signed-zero) and NaN-producing operations that must stay, and a folded compare.
+xa_air_opt_kb_f64_st_src() ->
+    ("(air-module kbf_st\n" ++ "  (func kbf_div ((x f64)) -> (f64)\n" ++ "    (attrs loop-opt)\n" ++ "    (block entry ((x f64))\n" ++ "      (= (c2 f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" ++ "      (= (q1 f64) (l.fdiv x c2))\n" ++ "      (= (cq f64) (l.bitcast (type f64) (i -4625196817309499392)))\n" ++ "      (= (q2 f64) (l.fdiv q1 cq))\n" ++ "      (= (c3 f64) (l.bitcast (type f64) (i 4613937818241073152)))\n" ++ "      (= (q3 f64) (l.fdiv q2 c3))\n" ++ "      (= (cb f64) (l.bitcast (type f64) (i 9214364837600034816)))\n" ++ "      (= (q4 f64) (l.fdiv q3 cb))\n" ++ "      (= (cs f64) (l.bitcast (type f64) (i 2251799813685248)))\n" ++ "      (= (q5 f64) (l.fdiv q4 cs))\n" ++ "      (= (cz f64) (l.bitcast (type f64) (i -9223372036854775808)))\n" ++ "      (= (q6 f64) (l.fdiv q5 cz))\n" ++ "      (= (q7 f64) (l.fdiv c2 q6))\n" ++ "      (ret q7)))\n" ++ "  (func kbf_mul ((x f64)) -> (f64)\n" ++ "    (attrs loop-opt)\n" ++ "    (block entry ((x f64))\n" ++ "      (= (c2 f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" ++ "      (= (m1 f64) (l.fmul x c2))\n" ++ "      (= (m2 f64) (l.fmul c2 m1))\n" ++ "      (= (c3 f64) (l.bitcast (type f64) (i 4613937818241073152)))\n" ++ "      (= (m3 f64) (l.fmul m2 c3))\n" ++ "      (ret m3)))\n" ++ "  (func kbf_fold () -> (f64)\n" ++ "    (attrs loop-opt)\n" ++ "    (block entry ()\n" ++ "      (= (a f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" ++ "      (= (b f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" ++ "      (= (c f64) (l.bitcast (type f64) (i 4613937818241073152)))\n" ++ "      (= (p f64) (l.fmul b c))\n" ++ "      (= (s f64) (l.fadd a p))\n" ++ "      (= (o1 f64) (l.bitcast (type f64) (i 4591870180066957722)))\n" ++ "      (= (o2 f64) (l.bitcast (type f64) (i 4596373779694328218)))\n" ++ "      (= (o3 f64) (l.fadd o1 o2))\n" ++ "      (= (g f64) (l.bitcast (type f64) (i 4612248968380809216)))\n" ++ "      (= (sq f64) (l.fsqrt g))\n" ++ "      (= (d f64) (l.fdiv s sq))\n" ++ "      (= (e f64) (l.fsub d o3))\n" ++ "      (ret e)))\n" ++ "  (func kbf_edge () -> (f64)\n" ++ "    (attrs loop-opt)\n" ++ "    (block entry ()\n" ++ "      (= (mn f64) (l.bitcast (type f64) (i 4503599627370496)))\n" ++ "      (= (c4 f64) (l.bitcast (type f64) (i 4616189618054758400)))\n" ++ "      (= (sn f64) (l.fdiv mn c4))\n" ++ "      (= (h f64) (l.bitcast (type f64) (i 9094988921128908188)))\n" ++ "      (= (ov f64) (l.fmul h h))\n" ++ "      (= (nz f64) (l.bitcast (type f64) (i -9223372036854775808)))\n" ++ "      (= (zz f64) (l.fadd nz nz))\n" ++ "      (= (z f64) (l.bitcast (type f64) (i 0)))\n" ++ "      (= (nn f64) (l.fdiv z z))\n" ++ "      (= (iv f64) (l.bitcast (type f64) (i 9218868437227405312)))\n" ++ "      (= (ni f64) (l.fsub iv iv))\n" ++ "      (= (m1 f64) (l.bitcast (type f64) (i -4616189618054758400)))\n" ++ "      (= (sr f64) (l.fsqrt m1))\n" ++ "      (= (qn f64) (l.bitcast (type f64) (i 9221120237041090561)))\n" ++ "      (= (pn f64) (l.fadd qn z))\n" ++ "      (= (t1 f64) (l.fadd sn ov))\n" ++ "      (= (t2 f64) (l.fadd t1 zz))\n" ++ "      (= (t3 f64) (l.fadd t2 nn))\n" ++ "      (= (t4 f64) (l.fadd t3 ni))\n" ++ "      (= (t5 f64) (l.fadd t4 sr))\n" ++ "      (= (t6 f64) (l.fadd t5 pn))\n" ++ "      (ret t6)))\n" ++ "  (func kbf_cmp () -> (i64)\n" ++ "    (attrs loop-opt)\n" ++ "    (block entry ()\n" ++ "      (= (a f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" ++ "      (= (b f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" ++ "      (= (k1 b1) (l.fcmp (sym olt) a b))\n" ++ "      (= (k2 b1) (l.fcmp (sym oge) a b))\n" ++ "      (= (one i64) (l.add (i 1) (i 0)))\n" ++ "      (= (two i64) (l.add (i 2) (i 0)))\n" ++ "      (br k1 yes no))\n" ++ "    (block yes () (ret one))\n" ++ "    (block no () (ret two))))\n").
+
+%% Number of instructions of function fname in module m whose op is op, after xa-air-opt-kb-f64-fn.
+% -spec xa_air_opt_kb_f64_st_ops(any(), any(), any()) -> integer().
+xa_air_opt_kb_f64_st_ops(M, Fname, Op) ->
+    Fn = xa_air_opt_licm_st_find_fn(M, Fname),
+    case (Fn =:= nil orelse Fn =:= []) of
+        true -> -1;
+        false ->
+            Bs = xa_air_fn_blocks(Fn),
+            xa_air_opt_kb_st_count_op(Bs, 0, al_len(Bs), Op, 0)
+    end.
+
+%% Constant pattern now defining dn in function fname of module m, or nil when dn is not an `f64` constant.
+xa_air_opt_kb_f64_st_bits(M, Fname, Dn) ->
+    Ins = xa_air_opt_kb_st_def(M, Fname, Dn),
+    case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_opt_kb_f64_const_of(Ins, al_str(xa_air_inst_op(Ins)))
+    end.
+
+%% True when an instruction of function fname multiplies by an `f64` constant of pattern bits.
+xa_air_opt_kb_f64_st_mul_by_p(M, Fname, Bits) ->
+    Fn = xa_air_opt_licm_st_find_fn(M, Fname),
+    case (not (Fn =:= nil orelse Fn =:= [])) of
+        true ->
+            xa_air_opt_kb_f64_st_mul_insts_p(
+                xa_air_blk_insts(al_at(xa_air_fn_blocks(Fn), 0)),
+                0,
+                M,
+                Fname,
+                Bits
+            );
+        false -> nil
+    end.
+
+%% xa-air-opt-kb-f64-st-mul-by-p over insts[i..].
+% -spec xa_air_opt_kb_f64_st_mul_insts_p(list(), integer(), any(), any(), any()) -> any().
+xa_air_opt_kb_f64_st_mul_insts_p(Insts, I, M, Fname, Bits) ->
+    case (I >= al_len(Insts)) of
+        true -> nil;
+        false -> case ((al_str(xa_air_inst_op(al_at(Insts, I))) =:= "l.fmul") andalso
+            al_truthy(begin
+                A1 = al_nth(1, xa_air_inst_args(al_at(Insts, I))),
+                ((xa_air_v_op_tag(A1) =:= var) andalso
+                    (xa_air_opt_kb_f64_st_bits(M, Fname, xa_air_v_op_arg1(A1)) =:= Bits))
+            end)) of
+            true -> true;
+            false -> xa_air_opt_kb_f64_st_mul_insts_p(Insts, al_wrap((I + 1)), M, Fname, Bits)
+        end
+    end.
+
+%% f64 folding self-test: exact pattern decoding, the reciprocal rule and its identities on the host's own IEEE-754
+%% arithmetic (signed zeros, subnormals, DBL_MAX and infinities included), and the fixture's rewrites. Returns the
+%% failing check names.
+xa_air_opt_kb_f64_selftest() ->
+    Pr = xa_air_parse_str(xa_air_opt_kb_f64_st_src()),
+    M0 = case al_truthy(xa_air_err_p(Pr)) of
+        true -> nil;
+        false -> al_cdr(Pr)
+    end,
+    M = case (M0 =:= nil orelse M0 =:= []) of
+        true -> nil;
+        false ->
+            xa_air_mk_mod(
+                xa_air_mod_name(M0),
+                xa_air_mod_data(M0),
+                xa_air_opt_kb_f64_st_fns(xa_air_mod_funcs(M0), nil),
+                xa_air_mod_attrs(M0)
+            )
+    end,
+    Ks = [1, 2, 3, 100, 1022, 0],
+    case (M =:= nil orelse M =:= []) of
+        true -> ["kbf-parse"];
+        false ->
+            xa_air_opt_licm_st_fails(
+                [
+                    xa_air_opt_kb_st_check(
+                        al_null(xa_air_opt_kb_f64_st_rt(xa_air_opt_kb_f64_st_pats())),
+                        "kbf-roundtrip"
+                    ),
+                    xa_air_opt_kb_st_check(xa_air_opt_kb_f64_st_nan_p(xa_air_opt_kb_f64_st_nans()), "kbf-nan-no-decode"),
+                    xa_air_opt_kb_st_check(
+                        case al_truthy(xa_air_opt_kb_f64_st_recip_p(Ks, nil)) of
+                            true ->
+                                case al_truthy(xa_air_opt_kb_f64_st_recip_p(Ks, true)) of
+                                    true ->
+                                        case al_truthy(xa_air_opt_kb_f64_st_recip_p([-1, -3, -100, -1022], nil)) of
+                                            true ->
+                                                xa_air_opt_kb_f64_st_recip_p([-1, -3, -100, -1022], true);
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        "kbf-recip-identities"
+                    ),
+                    xa_air_opt_kb_st_check(
+                        (al_null(xa_air_opt_kb_f64_recip_pow2(9214364837600034816)) andalso
+                            al_null(xa_air_opt_kb_f64_recip_pow2(2251799813685248)) andalso
+                            al_null(xa_air_opt_kb_f64_recip_pow2(4613937818241073152)) andalso
+                            al_null(xa_air_opt_kb_f64_recip_pow2(-9223372036854775808)) andalso
+                            al_null(xa_air_opt_kb_f64_recip_pow2(9218868437227405312))),
+                        "kbf-recip-rejects"
+                    ),
+                    xa_air_opt_kb_st_check((not al_null(al_car(xa_air_verify_mod(M0)))), "kbf-fixture-verify"),
+                    xa_air_opt_kb_st_check((not al_null(al_car(xa_air_verify_mod(M)))), "kbf-out-verify"),
+                    xa_air_opt_kb_st_check(
+                        case (xa_air_opt_kb_f64_st_ops(M, "kbf_div", "l.fdiv") =:= 5) of
+                            true ->
+                                case (xa_air_opt_kb_f64_st_ops(M, "kbf_div", "l.fmul") =:= 2) of
+                                    true ->
+                                        case al_truthy(xa_air_opt_kb_f64_st_mul_by_p(M, "kbf_div", 4602678819172646912)) of
+                                            true ->
+                                                xa_air_opt_kb_f64_st_mul_by_p(M, "kbf_div", -4607182418800017408);
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        "kbf-div-pow2"
+                    ),
+                    xa_air_opt_kb_st_check(
+                        ((xa_air_opt_kb_f64_st_ops(M, "kbf_mul", "l.fadd") =:= 2) andalso
+                            (xa_air_opt_kb_f64_st_ops(M, "kbf_mul", "l.fmul") =:= 1)),
+                        "kbf-mul2-add"
+                    ),
+                    xa_air_opt_kb_st_check(
+                        ((xa_air_opt_kb_f64_st_bits(M, "kbf_fold", "s") =:= 4620130267728707584) andalso
+                            (xa_air_opt_kb_f64_st_bits(M, "kbf_fold", "o3") =:= 4599075939470750516) andalso
+                            (xa_air_opt_kb_f64_st_bits(M, "kbf_fold", "sq") =:= 4609434218613702656) andalso
+                            (xa_air_opt_kb_f64_st_bits(M, "kbf_fold", "e") =:= 4616977747989548237)),
+                        "kbf-fold-chain"
+                    ),
+                    xa_air_opt_kb_st_check(
+                        ((xa_air_opt_kb_f64_st_bits(M, "kbf_edge", "sn") =:= 1125899906842624) andalso
+                            (xa_air_opt_kb_f64_st_bits(M, "kbf_edge", "ov") =:= 9218868437227405312) andalso
+                            (xa_air_opt_kb_f64_st_bits(M, "kbf_edge", "zz") =:= -9223372036854775808) andalso
+                            al_null(xa_air_opt_kb_f64_st_bits(M, "kbf_edge", "nn")) andalso
+                            al_null(xa_air_opt_kb_f64_st_bits(M, "kbf_edge", "ni")) andalso
+                            al_null(xa_air_opt_kb_f64_st_bits(M, "kbf_edge", "sr")) andalso
+                            al_null(xa_air_opt_kb_f64_st_bits(M, "kbf_edge", "pn"))),
+                        "kbf-fold-edges"
+                    ),
+                    xa_air_opt_kb_st_check(
+                        case al_truthy(xa_air_opt_kb_st_folded_p(M, "kbf_cmp", "k1")) of
+                            true ->
+                                xa_air_opt_kb_st_folded_p(M, "kbf_cmp", "k2");
+                            false -> nil
+                        end,
+                        "kbf-fcmp-fold"
+                    )
+                ],
+                nil
+            )
+    end.
+
+%% xa-air-opt-kb-f64-fn over a function list.
+xa_air_opt_kb_f64_st_fns(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_opt_kb_f64_st_fns(al_cdr(Fns), al_cons(xa_air_opt_kb_f64_fn(al_car(Fns)), Acc))
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -4012,6 +4759,27 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_int(X) when is_integer(X) -> X;
+al_int(X) when is_float(X) -> trunc(X);
+al_int(S) when is_list(S) ->
+    case string:to_integer(string:trim(S, leading)) of
+        {N, _} when is_integer(N) -> N;
+        _ -> 0
+    end.
+
+al_f64(X) when is_float(X) -> X;
+al_f64(X) when is_integer(X) ->
+    try float(X)
+    catch
+        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;
+        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end
+    end;
+al_f64(S) when is_list(S) ->
+    case string:to_float(S) of
+        {F, _} when is_float(F) -> F;
+        _ -> al_f64(al_int(S))
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

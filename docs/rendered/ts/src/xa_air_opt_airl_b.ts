@@ -4414,21 +4414,22 @@ export function xaAirOptLKindGuardFold(fn: unknown): unknown {
  * Public AIR-L Entry Points
  * Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
  * folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
- * merge when edges changed, pruning, DCE, and alloc coalescing, then branchless f64 min/max fusion
- * (xa-air-opt-l-fminmax-fn), natural-loop invariant code motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`)
- * functions the counted-loop pass (xa-air-opt-loop-fn), and, last, writable-flag threading between chained in-place
- * FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
+ * merge when edges changed, pruning, DCE, and alloc coalescing, then on `-O2` (`loop-opt`) functions cold-path f64
+ * box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
+ * invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn),
+ * and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
  */
 export function xaAirOptLFn(fn0: unknown): unknown {
-  return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLFnCore(fn0)))))));
+  return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))))))));
 }
 
 /**
- * The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
- * (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
+ * The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
+ * strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
+ * reduction folds the branches they decide.
  */
 export function xaAirOptLFnCore(fn0: unknown): unknown {
-  const fn = xaAirOptLDomPropFn(xaAirOptKbFn(xaAirOptLKindGuardFold(fn0)));
+  const fn = xaAirOptLDomPropFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))));
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);
   const blkidx0 = xaAirFnBlkidx(fn);
