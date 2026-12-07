@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6291,6 +6291,307 @@ fn xav_a64_w93_pos_cases() -> Vec<Val> {
     ]
 }
 
+/// Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
+/// x9 closure-environment read.
+// local
+fn xav_a64_isr_x9_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-isr-x9-save-reload",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64p1a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64p1a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64p1b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64p1b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64p1b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("movz"), 9, 0, 0],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
+/// and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+// local
+fn xav_a64_isr_x9_neg_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-isr-x9-mid-reload",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n1a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n1a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n1b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n1b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n1b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldur-x"), 0, 29, -16],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-sp-ldpoff",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n2a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n2a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n2b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n2b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n2b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldp-off"), 0, 1, 31, 0],
+                            vec![sym("ldur-x"), 2, 0, 36],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-sp-ldrw",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n3a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n3a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n3b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n3b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n3b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldr-w"), 0, 31, 0],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-add-ext-sp",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n4a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n4a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n4b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n4b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n4b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("movz"), 1, 0, 0],
+                            vec![sym("add-ext"), 0, 31, 1],
+                            vec![sym("ldur-x"), 2, 0, 0],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-ldp-post-sp",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n5a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n5a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n5b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n5b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n5b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldp-post"), 0, 1, 31, 2],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ]
+    ]
+}
+
 /// Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 fn xav_a64_run_pos_loop(cases: Vec<Val>, rt_a: Vec<Val>, rt_b: Vec<Val>, cnt: i64) -> (bool, i64, Option<String>) {
@@ -6682,7 +6983,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                                 xav_a64_neg_w87_cases(),
                                                                                 append(
                                                                                     xav_a64_neg_r85b_cases(),
-                                                                                    append(xav_a64_neg_w93_entry_cases(), xav_a64_neg_w93_alloc_cases())
+                                                                                    append(
+                                                                                        xav_a64_neg_w93_entry_cases(),
+                                                                                        append(xav_a64_neg_w93_alloc_cases(), xav_a64_isr_x9_neg_cases())
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )
@@ -6711,7 +7015,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                 xav_a64_w6_pos_cases(),
                 append(
                     xav_a64_w7_fuel_pos_cases(),
-                    append(xav_a64_w8_pos_cases(), append(xav_a64_w87_pos_cases(), xav_a64_w93_pos_cases()))
+                    append(
+                        xav_a64_w8_pos_cases(),
+                        append(xav_a64_w87_pos_cases(), append(xav_a64_w93_pos_cases(), xav_a64_isr_x9_pos_cases()))
+                    )
                 )
             )
         )

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -581,16 +581,253 @@ function xavAmirXferArgUse(imap: XaiInstVec, ins: readonly unknown[], idx: bigin
   }
 }
 
+/** True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`. */
+// local
+function xavAmirIsrEpiTailP(imap: XaiInstVec, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    if ((al_equal(ins, [1n, 4n, 5n]) &&
+      (al_wrap((i + 2n)) < n) &&
+      al_equal(al_at(imap, al_wrap((i + 1n))), [19n, 5n]) &&
+      al_equal(al_at(imap, al_wrap((i + 2n))), [21n]))) {
+      return true;
+    } else if (((op === 2n) && al_equal(xavI2(ins), 5n))) {
+      return xavAmirIsrEpiTailP(imap, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to negative slots distinct
+ * from `slot`.
+ */
+// local
+function xavAmirIsrProSavesP(imap: XaiInstVec, i: bigint, saveIdx: bigint, slot: bigint): boolean {
+  if ((i >= saveIdx)) {
+    return true;
+  } else {
+    const ins = al_at(imap, i);
+    return (
+      (head(ins) === 3n)
+        ? (
+          al_equal(xavI1(ins), 5n)
+            ? (
+              al_truthy(fixnump(xavI2(ins)))
+                ? (
+                  (xavI2(ins) <= -16n)
+                    ? ((!(xavI2(ins) === slot)) ? xavAmirIsrProSavesP(imap, al_wrap((i + 1n)), saveIdx, slot) : null)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * True when `imap[0..save-idx)` matches the exact uncounted ISR prologue: entry label(s) `(0 lbl)`, `push rbp`,
+ * `mov rbp, rsp`, `push tag`, `sub rsp, frame` covering `[rbp + slot]`, and contiguous prologue saves.
+ */
+// local
+function xavAmirIsrProOkP(imap: XaiInstVec, i: bigint, saveIdx: bigint, slot: bigint): boolean {
+  if (((slot > -16n) || (!((slot & 7n) === 0n)))) {
+    return null;
+  } else if (((i < saveIdx) && (head(al_at(imap, i)) === 0n))) {
+    return xavAmirIsrProOkP(imap, al_wrap((i + 1n)), saveIdx, slot);
+  } else if (((i === 0n) || (al_wrap((saveIdx - i)) < 4n))) {
+    return null;
+  } else {
+    const i0 = al_at(imap, i);
+    const i1 = al_at(imap, al_wrap((i + 1n)));
+    const i2 = al_at(imap, al_wrap((i + 2n)));
+    const i3 = al_at(imap, al_wrap((i + 3n)));
+    return (
+      al_equal(i0, [18n, 5n])
+        ? (
+          al_equal(i1, [1n, 5n, 4n])
+            ? (
+              (head(i2) === 20n)
+                ? (
+                  al_truthy(fixnump(xavI1(i2)))
+                    ? (
+                      (head(i3) === 12n)
+                        ? (
+                          al_equal(xavI1(i3), 4n)
+                            ? (
+                              al_truthy(fixnump(xavI2(i3)))
+                                ? (
+                                  (xavI2(i3) >= al_wrap((al_wrap((0n - slot)) - 8n)))
+                                    ? xavAmirIsrProSavesP(imap, al_wrap((i + 4n)), saveIdx, slot)
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** True when `op` is a modelled zero-GPR-mask x86-64 MIR op that touches neither `rsp`/`rbp` nor stack memory. */
+// local
+function xavAmirIsrZeroRwOkP(op: bigint): boolean {
+  switch (op) {
+    case 0n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 8n:
+    case 9n:
+    case 21n:
+    case 46n:
+    case 47n:
+    case 48n:
+    case 49n:
+    case 50n:
+    case 51n:
+    case 75n:
+    case 105n:
+    case 186n:
+    case 191n:
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when `imap[i..n)` after an exact ISR prologue save at `save-idx` never escapes `rbp` or aliases `[rbp + slot]`
+ * via `rsp`, never runs stack/TLS/string/syscall/indirect/unmodelled ops, only accesses `[rbp + slot]` via epilogue
+ * reloads into `reg`, and sees at least one such epilogue reload (`seen-reload`). Only sound for the 8 caller-saved
+ * GPRs (mask 4038), never `rax`.
+ */
+// local
+function xavAmirIsrSlotOkP(imap: XaiInstVec, i: bigint, n: bigint, saveIdx: bigint, slot: bigint, reg: bigint, seenReload: boolean): boolean {
+  if ((i >= n)) {
+    return seenReload;
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    if (((op === 70n) ||
+      (op === 71n) ||
+      (op === 150n) ||
+      (op === 18n) ||
+      (op === 20n) ||
+      (op === 53n) ||
+      (op === 54n) ||
+      (op === 55n) ||
+      (op === 59n) ||
+      (op === 60n) ||
+      (op === 103n) ||
+      (op === 104n))) {
+      return null;
+    } else if ((op === 19n)) {
+      return (
+        al_equal(ins, [19n, 5n])
+          ? (
+            (i > 0n)
+              ? (
+                al_equal(al_at(imap, al_wrap((i - 1n))), [1n, 4n, 5n])
+                  ? (
+                    (al_wrap((i + 1n)) < n)
+                      ? (
+                        al_equal(al_at(imap, al_wrap((i + 1n))), [21n])
+                          ? xavAmirIsrSlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, reg, seenReload)
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    } else if (al_equal(ins, [1n, 4n, 5n])) {
+      return (
+        (al_wrap((i + 2n)) < n)
+          ? (
+            al_equal(al_at(imap, al_wrap((i + 1n))), [19n, 5n])
+              ? (
+                al_equal(al_at(imap, al_wrap((i + 2n))), [21n])
+                  ? xavAmirIsrSlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, reg, seenReload)
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    } else if (((op === 2n) && al_equal(xavI2(ins), 5n) && al_truthy(fixnump(xavI3(ins))))) {
+      const o = xavI3(ins);
+      if (((o < al_wrap((slot + 8n))) && (al_wrap((o + 8n)) > slot))) {
+        return (
+          (o === slot)
+            ? (
+              al_equal(xavI1(ins), reg)
+                ? (
+                  al_truthy(xavAmirIsrEpiTailP(imap, al_wrap((i + 1n)), n))
+                    ? xavAmirIsrSlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, reg, true)
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      } else {
+        return xavAmirIsrSlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, reg, seenReload);
+      }
+    } else if (((op === 3n) && al_equal(xavI1(ins), 5n) && al_truthy(fixnump(xavI2(ins))))) {
+      const o = xavI2(ins);
+      if (((o < al_wrap((slot + 8n))) && (al_wrap((o + 8n)) > slot))) {
+        return null;
+      } else {
+        return xavAmirIsrSlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, reg, seenReload);
+      }
+    } else if (al_truthy(xavAmirIsrZeroRwOkP(op))) {
+      return xavAmirIsrSlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, reg, seenReload);
+    } else {
+      const [rm, wm, xr, xw] = xavAmirRwMasks(ins);
+      if (((!(((rm | wm) & 48n) === 0n)) || ((rm === 0n) && (wm === 0n) && (xr === 0n) && (xw === 0n)))) {
+        return null;
+      } else {
+        return xavAmirIsrSlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, reg, seenReload);
+      }
+    }
+  }
+}
+
 /**
  * Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
  * `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
  * block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, partial and implicit
- * writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) is no use. A multi-value count store
- * `(71 216 r)` or `(150 216 K)` uses the rdx/rcx/r8 registers its count returns (all three when the count is not an
- * adjacent constant), since a caller reads them as values after the call.
+ * writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue callee-save
+ * restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+ * rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
+ * them as values after the call.
  */
 // local
-function xavAmirBlkArgSum(imap: XaiInstVec, idx: bigint, end: bigint, l2b: XaiStrIntMap, isJtbl: boolean, trapSucc: boolean, used: bigint, defd: bigint, callees: readonly unknown[]): unknown {
+function xavAmirBlkArgSum(imap: XaiInstVec, idx: bigint, end: bigint, l2b: XaiStrIntMap, isJtbl: boolean, trapSucc: boolean, entryP: boolean, used: bigint, defd: bigint, callees: readonly unknown[]): unknown {
   if ((idx >= end)) {
     return [used, defd, callees];
   } else {
@@ -604,27 +841,27 @@ function xavAmirBlkArgSum(imap: XaiInstVec, idx: bigint, end: bigint, l2b: XaiSt
       case 8n:
       {
         if (l2b.has(xavLblKey((((op === 5n) || (op === 6n)) ? xavI2(ins) : xavI1(ins))))) {
-          return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, used, defd, callees);
+          return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, entryP, used, defd, callees);
         } else {
-          return xavAmirBlkArgXfer(imap, ins, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+          return xavAmirBlkArgXfer(imap, ins, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
         }
       }
       case 9n:
       case 59n:
       case 60n:
       {
-        return xavAmirBlkArgXfer(imap, ins, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+        return xavAmirBlkArgXfer(imap, ins, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
       }
       case 21n:
       {
-        return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, (used | (1n & avail)), defd, callees);
+        return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, entryP, (used | (1n & avail)), defd, callees);
       }
       case 18n:
       {
         if (((al_wrap((idx + 20n)) === end) && al_truthy(xavAmirCatchArenaUnwindP(imap, idx, end)))) {
           return [(used | (512n & avail)), defd, callees];
         } else {
-          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
         }
       }
       case 4n:
@@ -634,7 +871,7 @@ function xavAmirBlkArgSum(imap: XaiInstVec, idx: bigint, end: bigint, l2b: XaiSt
           const rm = ((k >= 4n) ? 902n : ((k === 3n) ? 646n : 644n));
           return [(used | (rm & avail)), defd, callees];
         } else {
-          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
         }
       }
       case 71n:
@@ -648,9 +885,9 @@ function xavAmirBlkArgSum(imap: XaiInstVec, idx: bigint, end: bigint, l2b: XaiSt
               : 4n
           );
           const rm = (xavBitm(r) | xavAmirMvNeedMask(k));
-          return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, (used | (rm & avail)), defd, callees);
+          return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, entryP, (used | (rm & avail)), defd, callees);
         } else {
-          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
         }
       }
       case 150n:
@@ -658,31 +895,38 @@ function xavAmirBlkArgSum(imap: XaiInstVec, idx: bigint, end: bigint, l2b: XaiSt
         if (al_equal(xavI1(ins), 216n)) {
           const iv = xavI2(ins);
           const rm = xavAmirMvNeedMask((al_truthy(fixnump(iv)) ? iv : 4n));
-          return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, (used | (rm & avail)), defd, callees);
+          return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, entryP, (used | (rm & avail)), defd, callees);
         } else {
-          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
         }
       }
       case 140n:
       {
         if (((al_wrap((idx + 1n)) < end) &&
           al_truthy(xavAmirSetccZextP(al_at(imap, al_wrap((idx + 1n))), ins)))) {
-          return xavAmirBlkArgSum(imap, al_wrap((idx + 2n)), end, l2b, isJtbl, trapSucc, used, (defd | (xavBitm(xavI2(ins)) & 53199n)), callees);
+          return xavAmirBlkArgSum(imap, al_wrap((idx + 2n)), end, l2b, isJtbl, trapSucc, entryP, used, (defd | (xavBitm(xavI2(ins)) & 53199n)), callees);
         } else {
-          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
         }
       }
       case 3n:
       {
-        if ((al_truthy(trapSucc) && al_equal(xavI1(ins), 5n))) {
-          return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, used, defd, callees);
+        if ((al_equal(xavI1(ins), 5n) &&
+          (al_truthy(trapSucc) ||
+            (al_truthy(entryP) &&
+              al_truthy(fixnump(xavI2(ins))) &&
+              al_truthy(fixnump(xavI3(ins))) &&
+              (!((xavBitm(xavI3(ins)) & 4038n) === 0n)) &&
+              al_truthy(xavAmirIsrProOkP(imap, 0n, idx, xavI2(ins))) &&
+              al_truthy(xavAmirIsrSlotOkP(imap, al_wrap((idx + 1n)), al_len(imap), idx, xavI2(ins), xavI3(ins), null)))))) {
+          return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, entryP, used, defd, callees);
         } else {
-          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
         }
       }
       default:
       {
-        return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, used, defd, callees, avail);
+        return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
       }
     }
   }
@@ -693,9 +937,9 @@ function xavAmirBlkArgSum(imap: XaiInstVec, idx: bigint, end: bigint, l2b: XaiSt
  * definitions and user callee edge.
  */
 // local
-function xavAmirBlkArgXfer(imap: XaiInstVec, ins: readonly unknown[], idx: bigint, end: bigint, l2b: XaiStrIntMap, isJtbl: boolean, trapSucc: boolean, used: bigint, defd: bigint, callees: readonly unknown[], avail: bigint): unknown {
+function xavAmirBlkArgXfer(imap: XaiInstVec, ins: readonly unknown[], idx: bigint, end: bigint, l2b: XaiStrIntMap, isJtbl: boolean, trapSucc: boolean, entryP: boolean, used: bigint, defd: bigint, callees: readonly unknown[], avail: bigint): unknown {
   const [rm, dm, callee] = xavAmirXferArgUse(imap, ins, idx, isJtbl);
-  return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, (used | (rm & avail)), (defd | (dm & 53199n)), ((callee === null) ? callees : cons(cons(callee, avail), callees)));
+  return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, entryP, (used | (rm & avail)), (defd | (dm & 53199n)), ((callee === null) ? callees : cons(cons(callee, avail), callees)));
 }
 
 /**
@@ -703,10 +947,10 @@ function xavAmirBlkArgXfer(imap: XaiInstVec, ins: readonly unknown[], idx: bigin
  * setcc, bsf/bsr or syscall) defines its destination.
  */
 // local
-function xavAmirBlkArgPlain(imap: XaiInstVec, ins: readonly unknown[], op: bigint, idx: bigint, end: bigint, l2b: XaiStrIntMap, isJtbl: boolean, trapSucc: boolean, used: bigint, defd: bigint, callees: readonly unknown[], avail: bigint): unknown {
+function xavAmirBlkArgPlain(imap: XaiInstVec, ins: readonly unknown[], op: bigint, idx: bigint, end: bigint, l2b: XaiStrIntMap, isJtbl: boolean, trapSucc: boolean, entryP: boolean, used: bigint, defd: bigint, callees: readonly unknown[], avail: bigint): unknown {
   const [rm, wm, _xr, _xw] = xavAmirRwMasks(ins);
   const fullW = al_bool((!((op === 76n) || (op === 140n) || (op === 78n) || (op === 139n) || (op === 53n))));
-  return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, (used | (rm & avail)), (al_truthy(fullW) ? (defd | (wm & 53199n)) : defd), callees);
+  return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, entryP, (used | (rm & avail)), (al_truthy(fullW) ? (defd | (wm & 53199n)) : defd), callees);
 }
 
 /**
@@ -738,7 +982,7 @@ function xavAmirFnArgBlks(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiInstV
           )
           : null
       );
-      const [u, d, cs] = xavAmirBlkArgSum(imap, head(br), tail(br), l2b, isJtbl, trapSucc, 0n, 0n, null);
+      const [u, d, cs] = xavAmirBlkArgSum(imap, head(br), tail(br), l2b, isJtbl, trapSucc, al_bool((b === 0n)), 0n, 0n, null);
       return xavAmirFnArgBlks(al_wrap((b + 1n)), nb, bmap, imap, llist, l2b, fnName, hasJtbl, jtblMap, mapPut(acc, b, [u, d, succs, cs]), (al_truthy(acyc) ? xavAmirSuccsAfterP(succs, b) : null), (() => {
         const cl1 = ((cs === null) ? cl : xavAmirCsTgts(cs, cl));
         if (al_truthy(xavAmirHasBlkP(succs, 0n))) {
@@ -3208,18 +3452,281 @@ function xavA64Names910P(xs: unknown): boolean {
   }
 }
 
+/** True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`. */
+// local
+function xavA64X9EpiTailP(imap: readonly unknown[], i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    if ((al_eq(op, sym("mov-rr")) &&
+      al_equal(xavI1(ins), 31n) &&
+      al_equal(xavI2(ins), 29n) &&
+      (al_wrap((i + 2n)) < n) &&
+      al_equal(al_at(imap, al_wrap((i + 1n))), [sym("ldp-post"), 29n, 30n, 31n, 2n]) &&
+      al_equal(al_at(imap, al_wrap((i + 2n))), [sym("ret")]))) {
+      return true;
+    } else if (((al_eq(op, sym("ldp-off")) ||
+        al_eq(op, sym("ldp-d-off")) ||
+        al_eq(op, sym("ldur-x")) ||
+        al_eq(op, sym("ldr-x")) ||
+        al_eq(op, sym("ldur-d")) ||
+        al_eq(op, sym("ldr-d"))) &&
+      al_equal(((al_eq(op, sym("ldp-off")) || al_eq(op, sym("ldp-d-off"))) ? xavI3(ins) : xavI2(ins)), 29n))) {
+      return xavA64X9EpiTailP(imap, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when `ins` is a load from x29-relative `slot` exclusively into `x9` (and not aliasing `x9` with another reg). */
+// local
+function xavA64X9SlotReloadP(ins: readonly unknown[], slot: bigint): boolean {
+  const op = head(ins);
+  if (((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) &&
+    al_equal(xavI1(ins), 9n) &&
+    al_equal(xavI2(ins), 29n) &&
+    al_equal(xavI3(ins), slot))) {
+    return true;
+  } else if ((al_eq(op, sym("ldp-off")) &&
+    al_equal(xavI3(ins), 29n) &&
+    al_truthy(fixnump(xavI4(ins))) &&
+    (!(al_equal(xavI1(ins), xavI2(ins)))))) {
+    return (
+      (al_equal(xavI1(ins), 9n) && al_bool((al_wrap((8n * xavI4(ins))) === slot))) ||
+      (al_equal(xavI2(ins), 9n) && al_bool((al_wrap((al_wrap((8n * xavI4(ins))) + 8n)) === slot)))
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Base GPR index for any instruction matched by `xav-a64-any-mem-p`, or -1 for non-memory ops. */
+// local
+function xavA64AnyMemBase(ins: readonly unknown[]): bigint {
+  const op = head(ins);
+  switch (op) {
+    case sym("ldp-post"):
+    case sym("ldp-off"):
+    case sym("ldp-d-off"):
+    case sym("ldp-q-off"):
+    case sym("stp-pre"):
+    case sym("stp-off"):
+    case sym("stp-d-off"):
+    case sym("stp-q-off"):
+    case sym("stlxr-x"):
+    case sym("stlxr-w"):
+    case sym("stlxr-h"):
+    case sym("stlxr-b"):
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
+    {
+      return xavI3(ins);
+    }
+    case sym("ldr-x"):
+    case sym("ldr-w"):
+    case sym("ldrsw-x"):
+    case sym("ldr-h"):
+    case sym("ldrsh-x"):
+    case sym("ldr-b"):
+    case sym("ldrsb-x"):
+    case sym("ldr-d"):
+    case sym("ldr-s"):
+    case sym("ldr-q"):
+    case sym("ldur-x"):
+    case sym("ldur-w"):
+    case sym("ldursw-x"):
+    case sym("ldur-h"):
+    case sym("ldursh-x"):
+    case sym("ldur-b"):
+    case sym("ldursb-x"):
+    case sym("ldur-d"):
+    case sym("ldur-s"):
+    case sym("ldur-q"):
+    case sym("ldr-rx"):
+    case sym("ldr-rw"):
+    case sym("ldrsw-rx"):
+    case sym("ldr-rh"):
+    case sym("ldrsh-rx"):
+    case sym("ldr-rb"):
+    case sym("ldrsb-rx"):
+    case sym("ldr-rd"):
+    case sym("ldr-rs"):
+    case sym("ldr-rq"):
+    case sym("str-x"):
+    case sym("str-w"):
+    case sym("str-h"):
+    case sym("str-b"):
+    case sym("str-d"):
+    case sym("str-s"):
+    case sym("str-q"):
+    case sym("stur-x"):
+    case sym("stur-w"):
+    case sym("stur-h"):
+    case sym("stur-b"):
+    case sym("stur-d"):
+    case sym("stur-s"):
+    case sym("stur-q"):
+    case sym("str-rx"):
+    case sym("str-rw"):
+    case sym("str-rh"):
+    case sym("str-rb"):
+    case sym("str-rd"):
+    case sym("str-rs"):
+    case sym("str-rq"):
+    case sym("ldar-x"):
+    case sym("ldar-w"):
+    case sym("ldar-h"):
+    case sym("ldar-b"):
+    case sym("ldaxr-x"):
+    case sym("ldaxr-w"):
+    case sym("ldaxr-h"):
+    case sym("ldaxr-b"):
+    case sym("stlr-x"):
+    case sym("stlr-w"):
+    case sym("stlr-h"):
+    case sym("stlr-b"):
+    {
+      return xavI2(ins);
+    }
+    default:
+    {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * True when `imap[i..n)` never escapes `x29` or aliases `[x29 + slot]` via `sp`, only accesses `[x29 + slot]`
+ * via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
+ * `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
+ * Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
+ */
+// local
+function xavA64X9SlotOkP(imap: readonly unknown[], i: bigint, n: bigint, saveIdx: bigint, slot: bigint, seenReload: boolean, depth: bigint): boolean {
+  if ((i >= n)) {
+    return (al_truthy(seenReload) ? al_bool((depth === 0n)) : null);
+  } else if ((i === saveIdx)) {
+    return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    const rng = xavA64X29SlotRange(ins);
+    if ((!(rng === null))) {
+      if (((head(rng) < al_wrap((slot + 8n))) && (tail(rng) > slot))) {
+        return (
+          al_truthy(xavA64X9SlotReloadP(ins, slot))
+            ? (
+              al_truthy(xavA64X9EpiTailP(imap, al_wrap((i + 1n)), n))
+                ? xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, true, depth)
+                : null
+            )
+            : null
+        );
+      } else {
+        return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+      }
+    } else if (al_eq(op, sym("lbl"))) {
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+    } else if (((i < saveIdx) &&
+      (al_equal(ins, [sym("stp-pre"), 29n, 30n, 31n, -2n]) ||
+        al_equal(ins, [sym("mov-rr"), 29n, 31n]) ||
+        ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12")) || al_eq(op, sym("sub-ext"))) &&
+          al_equal(xavI1(ins), 31n) &&
+          al_equal(xavI2(ins), 31n))))) {
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+    } else if (((i > saveIdx) &&
+      al_equal(ins, [sym("mov-rr"), 31n, 29n]) &&
+      (al_wrap((i + 2n)) < n) &&
+      al_equal(al_at(imap, al_wrap((i + 1n))), [sym("ldp-post"), 29n, 30n, 31n, 2n]) &&
+      al_equal(al_at(imap, al_wrap((i + 2n))), [sym("ret")]))) {
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+    } else if (((i > saveIdx) &&
+      al_equal(ins, [sym("ldp-post"), 29n, 30n, 31n, 2n]) &&
+      (i > 0n) &&
+      al_equal(al_at(imap, al_wrap((i - 1n))), [sym("mov-rr"), 31n, 29n]) &&
+      (al_wrap((i + 1n)) < n) &&
+      al_equal(al_at(imap, al_wrap((i + 1n))), [sym("ret")]))) {
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+    } else if (((i > saveIdx) &&
+      al_eq(op, sym("stp-pre")) &&
+      al_equal(xavI3(ins), 31n) &&
+      al_equal(xavI4(ins), -2n) &&
+      (!(al_equal(xavI1(ins), 29n))) &&
+      (!(al_equal(xavI2(ins), 29n))) &&
+      (!(al_equal(xavI1(ins), 31n))) &&
+      (!(al_equal(xavI2(ins), 31n))))) {
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, al_wrap((depth + 1n)));
+    } else if (((i > saveIdx) &&
+      (depth > 0n) &&
+      al_eq(op, sym("ldp-post")) &&
+      al_equal(xavI3(ins), 31n) &&
+      al_equal(xavI4(ins), 2n) &&
+      (!(al_equal(xavI1(ins), 29n))) &&
+      (!(al_equal(xavI2(ins), 29n))) &&
+      (!(al_equal(xavI1(ins), 31n))) &&
+      (!(al_equal(xavI2(ins), 31n))))) {
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, al_wrap((depth - 1n)));
+    } else if ((al_eq(op, sym("stp-pre")) || al_eq(op, sym("ldp-post")))) {
+      return null;
+    } else if (al_truthy(xavA64AnyMemP(ins))) {
+      const b = xavA64AnyMemBase(ins);
+      if (((b === 29n) || (b === 31n) || al_truthy(xavA64OpHasRegP(tail(ins), 29n)))) {
+        return null;
+      } else {
+        return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+      }
+    } else if ((al_truthy(xavA64OpHasRegP(tail(ins), 29n)) ||
+      (!((xavA64GprValReadMask(ins) & (xavBit(29n) | xavBit(31n))) === 0n)) ||
+      (!((xavA64GprWriteMask(ins) & xavBit(29n)) === 0n)) ||
+      (al_eq(op, sym("mov-rr")) && al_equal(xavI1(ins), 31n)))) {
+      return null;
+    } else {
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+    }
+  }
+}
+
+/** True when operand list `xs` contains register number `reg`. */
+// local
+function xavA64OpHasRegP(xs: unknown, reg: bigint): boolean {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_equal(head(xs), reg)) {
+    return true;
+  } else {
+    return xavA64OpHasRegP(tail(xs), reg);
+  }
+}
+
 /**
  * x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
  * (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
- * 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block is treated
- * as a pass-through (jumping past the matching reload so any subsequent read of x9 is still detected).
+ * 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block (or an ISR
+ * prologue callee-save in block 0 restored only in epilogue tails) is treated as a pass-through.
  */
 // local
-function xavA64X9BlkEff(imap: readonly unknown[], i: bigint, e: bigint, env: XaiStrSet, x10e: boolean): bigint {
+function xavA64X9BlkEff(imap: readonly unknown[], i: bigint, e: bigint, env: XaiStrSet, x10e: boolean, entryP: boolean): bigint {
   if ((i >= e)) {
     return 0n;
   } else if ((!(al_truthy(xavA64X9CandP(al_at(imap, i)))))) {
-    return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, x10e);
+    return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, x10e, entryP);
   } else {
     const ins = al_at(imap, i);
     const op = head(ins);
@@ -3227,7 +3734,12 @@ function xavA64X9BlkEff(imap: readonly unknown[], i: bigint, e: bigint, env: Xai
     const sl = xavA64X9SpillSlot(ins);
     const ri = ((sl >= -4096n) ? xavA64X9RestoreIdx(imap, al_wrap((i + 1n)), e, sl, env) : -1n);
     if ((ri >= 0n)) {
-      return xavA64X9BlkEff(imap, al_wrap((ri + 1n)), e, env, x10e);
+      return xavA64X9BlkEff(imap, al_wrap((ri + 1n)), e, env, x10e, entryP);
+    } else if ((al_truthy(entryP) &&
+      (sl >= -4096n) &&
+      (sl <= -8n) &&
+      al_truthy(xavA64X9SlotOkP(imap, 0n, al_len(imap), i, sl, null, 0n)))) {
+      return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, x10e, null);
     } else if ((al_truthy(xavA64X9ReadP(ins, env)) ||
       (al_truthy(x10e) &&
         (al_eq(op, sym("b")) || al_eq(op, sym("bl"))) &&
@@ -3236,7 +3748,7 @@ function xavA64X9BlkEff(imap: readonly unknown[], i: bigint, e: bigint, env: Xai
     } else if ((!((wm & 512n) === 0n))) {
       return 2n;
     } else {
-      return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, ((al_eq(op, sym("adr-lbl")) && al_equal(xavI1(ins), 10n)) ? xavA64EnvFnP(xavI2(ins), env) : ((!((wm & 1024n) === 0n)) ? null : x10e)));
+      return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, ((al_eq(op, sym("adr-lbl")) && al_equal(xavI1(ins), 10n)) ? xavA64EnvFnP(xavI2(ins), env) : ((!((wm & 1024n) === 0n)) ? null : x10e)), entryP);
     }
   }
 }
@@ -3348,7 +3860,11 @@ function xavA64X9Pass(cfg: readonly unknown[], b: bigint, env: XaiStrSet, live: 
     const l2b = nth(3n, cfg);
     const addr = nth(4n, cfg);
     const jt = nth(5n, cfg);
-    const eff = (live.has(b) ? 3n : xavA64X9BlkEff(imap, head(al_at(bmap, b)), tail(al_at(bmap, b)), env, null));
+    const eff = (
+      live.has(b)
+        ? 3n
+        : xavA64X9BlkEff(imap, head(al_at(bmap, b)), tail(al_at(bmap, b)), env, null, al_bool((b === 0n)))
+    );
     const on = (
       (eff === 1n)
         ? true

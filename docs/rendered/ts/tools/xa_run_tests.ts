@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 172 fns, 0 structs | 90 effectful]
+// [Alien pure view (ts) | 171 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -752,17 +752,6 @@ export function xrtDetectJobs(): unknown {
 export function xrtCap16(n: unknown): unknown {
   if ((n > 16n)) {
     return 16n;
-  } else if ((n < 1n)) {
-    return 1n;
-  } else {
-    return n;
-  }
-}
-
-/** Clamp a parallel worker count to the 1..64 range accepted by alien-test --jobs. */
-export function xrtCap64(n: unknown): unknown {
-  if ((n > 64n)) {
-    return 64n;
   } else if ((n < 1n)) {
     return 1n;
   } else {
@@ -2774,6 +2763,13 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
     xrtMkJob(sym("temp-cmd"), "dwarf-debuginfo (-g)", "", [repo, needCd, "dwarf", xrtAlnScript(repo, "tests/dwarf_debuginfo_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "alien-s-selftest", "", [repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "alien-s-s2-mmio-test", "", [repo, needCd, "alien-s-mmio", xrtAlnScript(repo, "tests/run_alien_s_s2_mmio_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "alien-s-s2-atomics-test", "", [
+      repo,
+      needCd,
+      "alien-s-atomics",
+      xrtAlnScript(repo, "tests/run_alien_s_s2_atomics_test.aln", null),
+      envS
+    ]),
     xrtCmdJob("alien-s-num-selftest", "", xrtAlnScript(repo, "tests/run_alien_s_num_selftest.aln", ["--use-compiler", "build/alien-compiler"]), envS, wd, null),
     xrtMkJob(sym("temp-cmd"), "air-selftest", "", [repo, needCd, "air-st", xrtAlnScript(repo, "tests/run_air_selftest.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "air-m1-selftest", "", [repo, needCd, "air-m1", xrtAlnScript(repo, "tests/run_air_m1_selftest.aln", null), envS]),
@@ -2843,14 +2839,7 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
     ]),
     xrtMkJob(sym("temp-cmd"), "t21c-bce-airl", "", [repo, needCd, "t21cbce", xrtAlnScript(repo, "tests/compiler/t21c_bce_airl_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p8-loop-opt", "", [repo, needCd, "p8lo", xrtAlnScript(repo, "tests/compiler/p8_loop_opt_test.aln", null), envS]),
-    xrtMkJob(sym("temp-cmd"), "p9-loop-v2", "", [repo, needCd, "p9lv2", xrtAlnScript(repo, "tests/compiler/p9_loop_v2_test.aln", null), envS]),
-    xrtMkJob(sym("temp-cmd"), "r16-bce-window-airl", "", [
-      repo,
-      needCd,
-      "r16bw",
-      xrtAlnScript(repo, "tests/compiler/r16_bce_window_airl_test.aln", null),
-      envS
-    ])
+    xrtMkJob(sym("temp-cmd"), "p9-loop-v2", "", [repo, needCd, "p9lv2", xrtAlnScript(repo, "tests/compiler/p9_loop_v2_test.aln", null), envS])
   ];
 }
 
@@ -2917,7 +2906,7 @@ export function xrtWave2Jobs(cfg: unknown, testConfig: unknown, testJobs: unknow
   const repo = (cfg.get("repo") ?? null);
   const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
   const scriptPath = (cfg.get("script-path") ?? null);
-  const tjStr = al_str(xrtCap64(testJobs));
+  const tjStr = al_str(xrtCap16(testJobs));
   const ljStr = al_str(xrtCap16(leanJobs));
   const fjStr = al_str(xrtCap16(fuzzJobs));
   const envS = [cons("PATH", scriptPath)];

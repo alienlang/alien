@@ -1637,8 +1637,10 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 	totalAllocaBytes := alHead(allocaScan)
 	allocaOffsMap := alTail(allocaScan)
 	hasAlloca := (totalAllocaBytes > 0)
+	isrP := xaAirVHasAttrP(xaAirFnAttrs(airFn), "isr")
 	canFramelessBase := ((!alTruthy(forceFrameP)) &&
 		(!alTruthy(effCounted)) &&
+		(!alTruthy(isrP)) &&
 		(!alTruthy(hasCall)) &&
 		(!alTruthy(hasSimd)) &&
 		(savedRoots == nil) &&
@@ -1669,7 +1671,36 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 		}
 	}()
 	rmap0 := func() any { if (n16 > 0) { return xaBeA64Map16bSlots(s16, xaBeA64AlignUp(topUsed, 16), map[any]any{}) }; return map[any]any{} }()
-	savedRawRegs := func() any { if alTruthy(effCounted) { return nil }; return savedRoots }()
+	savedRawRegs := func() any {
+		if alTruthy(effCounted) {
+			return nil
+		} else if alTruthy(isrP) {
+			return xaAppendFast(
+				savedRoots,
+				[]any{
+					"x16",
+					"x17",
+					"x1",
+					"x2",
+					"x3",
+					"x4",
+					"x5",
+					"x6",
+					"x7",
+					"x8",
+					"x9",
+					"x10",
+					"x11",
+					"x12",
+					"x13",
+					"x14",
+					"x15",
+				},
+			)
+		} else {
+			return savedRoots
+		}
+	}()
 	savedRawOffs := xaBeA64MapSavedRegs(savedRawRegs, posAfter16, nil)
 	posAfterRr := alWrap((posAfter16 + alWrap((8 * xaListLen(savedRawRegs)))))
 	savedRawsaveOffs := xaBeA64MapSavedRegs(savedRawsave, posAfterRr, nil)

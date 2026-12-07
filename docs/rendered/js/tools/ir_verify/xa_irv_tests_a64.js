@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 54 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6207,6 +6207,313 @@ function xavA64W93PosCases() {
   ];
 }
 
+/**
+ * Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
+ * x9 closure-environment read.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64IsrX9PosCases() {
+  return [
+    [
+      "a64-pos-isr-x9-save-reload",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64p1a",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64p1a"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("movz"), 9n, 4096n, 0n],
+              [sym("bl"), "xfn_isr_a64p1b"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_isr_a64p1b",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64p1b"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("movz"), 9n, 0n, 0n],
+              [sym("movz"), 0n, 7n, 0n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/**
+ * Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
+ * and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64IsrX9NegCases() {
+  return [
+    [
+      "a64-neg-isr-x9-mid-reload",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64n1a",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n1a"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("movz"), 9n, 4096n, 0n],
+              [sym("bl"), "xfn_isr_a64n1b"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_isr_a64n1b",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n1b"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("ldur-x"), 0n, 29n, -16n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-isr-x9-sp-ldpoff",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64n2a",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n2a"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("movz"), 9n, 4096n, 0n],
+              [sym("bl"), "xfn_isr_a64n2b"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_isr_a64n2b",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n2b"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("ldp-off"), 0n, 1n, 31n, 0n],
+              [sym("ldur-x"), 2n, 0n, 36n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-isr-x9-sp-ldrw",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64n3a",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n3a"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("movz"), 9n, 4096n, 0n],
+              [sym("bl"), "xfn_isr_a64n3b"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_isr_a64n3b",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n3b"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("ldr-w"), 0n, 31n, 0n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-isr-x9-add-ext-sp",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64n4a",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n4a"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("movz"), 9n, 4096n, 0n],
+              [sym("bl"), "xfn_isr_a64n4b"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_isr_a64n4b",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n4b"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("movz"), 1n, 0n, 0n],
+              [sym("add-ext"), 0n, 31n, 1n],
+              [sym("ldur-x"), 2n, 0n, 0n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-isr-x9-ldp-post-sp",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64n5a",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n5a"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("movz"), 9n, 4096n, 0n],
+              [sym("bl"), "xfn_isr_a64n5b"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_isr_a64n5b",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n5b"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("ldp-post"), 0n, 1n, 31n, 2n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ]
+  ];
+}
+
 /** Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked). */
 // local
 /** @param {readonly unknown[]} cases @param {readonly unknown[]} rtA @param {readonly unknown[]} rtB @param {bigint} cnt @returns {[boolean, bigint, (string | null)]} */
@@ -6607,7 +6914,10 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                                       xavA64NegW8r2Cases(),
                                       append(
                                         xavA64NegW87Cases(),
-                                        append(xavA64NegR85bCases(), append(xavA64NegW93EntryCases(), xavA64NegW93AllocCases()))
+                                        append(
+                                          xavA64NegR85bCases(),
+                                          append(xavA64NegW93EntryCases(), append(xavA64NegW93AllocCases(), xavA64IsrX9NegCases()))
+                                        )
                                       )
                                     )
                                   )
@@ -6635,7 +6945,10 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
         xavA64W6PosCases(),
         append(
           xavA64W7FuelPosCases(),
-          append(xavA64W8PosCases(), append(xavA64W87PosCases(), xavA64W93PosCases()))
+          append(
+            xavA64W8PosCases(),
+            append(xavA64W87PosCases(), append(xavA64W93PosCases(), xavA64IsrX9PosCases()))
+          )
         )
       )
     )

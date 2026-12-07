@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 90 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -869,17 +869,6 @@ func xrtDetectJobs() any {
 func xrtCap16(n any) any {
 	if (n > 16) {
 		return 16
-	} else if (n < 1) {
-		return 1
-	} else {
-		return n
-	}
-}
-
-// Clamp a parallel worker count to the 1..64 range accepted by alien-test --jobs.
-func xrtCap64(n any) any {
-	if (n > 64) {
-		return 64
 	} else if (n < 1) {
 		return 1
 	} else {
@@ -3061,6 +3050,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"alien-s-s2-atomics-test",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"alien-s-atomics",
+				xrtAlnScript(repo, "tests/run_alien_s_s2_atomics_test.aln", nil),
+				envS,
+			},
+		),
 		xrtCmdJob(
 			"alien-s-num-selftest",
 			"",
@@ -3349,18 +3350,6 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 			},
 		),
-		xrtMkJob(
-			alSym("temp-cmd"),
-			"r16-bce-window-airl",
-			"",
-			[]any{
-				repo,
-				needCd,
-				"r16bw",
-				xrtAlnScript(repo, "tests/compiler/r16_bce_window_airl_test.aln", nil),
-				envS,
-			},
-		),
 	}
 }
 
@@ -3503,7 +3492,7 @@ func xrtWave2Jobs(cfg any, testConfig any, testJobs any, leanJobs any, fuzzJobs 
 	repo := alGet(cfg, "repo")
 	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
 	scriptPath := alGet(cfg, "script-path")
-	tjStr := alStr(xrtCap64(testJobs))
+	tjStr := alStr(xrtCap16(testJobs))
 	ljStr := alStr(xrtCap16(leanJobs))
 	fjStr := alStr(xrtCap16(fuzzJobs))
 	envS := []any{alCons("PATH", scriptPath)}

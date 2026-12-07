@@ -2036,47 +2036,67 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         if al_num_eq(((17 if (fscan_fl is None) else fscan_fl) & 17), 0)
         else xa_be_x64_collect_fn_arities(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, {})
     )
-    ir_peep = xa_be_x64_peephole_sv(
-        ir_raw,
-        fr,
-        has_sw,
-        has_fp_get,
-        cmod1,
-        nth(2, st3),
-        cold_first,
-        call_ar_m,
-        sv_m
+    isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr")
+    ir_peep = (
+        ir_raw
+        if al_truthy(isr_p)
+        else xa_be_x64_peephole_sv(
+            ir_raw,
+            fr,
+            has_sw,
+            has_fp_get,
+            cmod1,
+            nth(2, st3),
+            cold_first,
+            call_ar_m,
+            sv_m
+        )
     )
-    ir_rcs = xa_be_x64_remap_callee_saved(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m)
-    ir_gcd = xa_be_x64_gcd(xa_be_x64_trim_frame(ir_rcs, fr), fr, cmod1, nth(2, st3), gcd_cold_m)
-    ccw_res = xa_be_x64_cold_call_wrap(
-        ir_gcd,
-        air_l_fn,
-        fr,
-        gcd_cold_m,
-        clo_self_vids,
-        has_sw,
-        has_fp_get,
-        call_ar_m,
-        nth(2, st3)
+    ir_rcs = (
+        ir_peep
+        if al_truthy(isr_p)
+        else xa_be_x64_remap_callee_saved(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m)
     )
-    sw_res = xa_be_x64_shrink_wrap_ex(
-        head(ccw_res),
-        air_l_fn,
-        fr,
-        fn_lbl,
-        noguard_p,
-        sv_m,
-        use_cnt_m,
-        tail(ccw_res)
+    ir_gcd = (
+        xa_be_x64_trim_frame(ir_rcs, fr)
+        if al_truthy(isr_p)
+        else xa_be_x64_gcd(xa_be_x64_trim_frame(ir_rcs, fr), fr, cmod1, nth(2, st3), gcd_cold_m)
+    )
+    ccw_res = (
+        cons(ir_gcd, nth(2, st3))
+        if al_truthy(isr_p)
+        else xa_be_x64_cold_call_wrap(
+            ir_gcd,
+            air_l_fn,
+            fr,
+            gcd_cold_m,
+            clo_self_vids,
+            has_sw,
+            has_fp_get,
+            call_ar_m,
+            nth(2, st3)
+        )
+    )
+    sw_res = (
+        ccw_res
+        if al_truthy(isr_p)
+        else xa_be_x64_shrink_wrap_ex(
+            head(ccw_res),
+            air_l_fn,
+            fr,
+            fn_lbl,
+            noguard_p,
+            sv_m,
+            use_cnt_m,
+            tail(ccw_res)
+        )
     )
     fx_res = xa_be_x64_fix_ext_jcc(head(sw_res), fr, tail(sw_res), al_bool((not al_eq(ir_rcs, ir_peep))))
-    ir_clean = xa_be_x64_compact_raw_frame(
-        xa_be_x64_drop_dead_blks(head(fx_res), None),
-        air_l_fn,
-        fr,
-        noguard_p,
-        has_fp_get
+    ir_dead = xa_be_x64_drop_dead_blks(head(fx_res), None)
+    ir_clean = (
+        ir_dead
+        if al_truthy(isr_p)
+        else xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get)
     )
     return cons(
         xa_dws_x64_label(xa_be_x64_guard_sink(ir_clean, tail(fx_res)), dbg_m, fn_lbl),

@@ -1402,7 +1402,11 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         al_equal(hd, "xa-s-load-u64") ||
         al_equal(hd, "xa-s-byte-put") ||
         al_equal(hd, "xa-s-mmio-load") ||
-        al_equal(hd, "xa-s-mmio-put"))) {
+        al_equal(hd, "xa-s-mmio-put") ||
+        al_equal(hd, "xa-s-atomic-load") ||
+        al_equal(hd, "xa-s-atomic-store") ||
+        al_equal(hd, "xa-s-atomic-cas") ||
+        al_equal(hd, "xa-s-atomic-xadd"))) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, cons("rt_prim_oob", acc));
       } else if ((al_equal(hd, "xa-s-load-w") || al_equal(hd, "xa-s-put-w"))) {
         const mode = xaAirRtKwStr(nth(3n, form));
