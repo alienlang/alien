@@ -628,8 +628,8 @@
       (_ nil)))
 
   ;; Per-connection cache of the last validated response head prefix, keyed by status and header list identity,
-  ;; with the check flags it passed under, plus a 2-slot validated HTTP/1.1 header-block cache (hm0, hm1) and
-  ;; exact request memoization keyed by the complete request bytes.
+  ;; with the check flags it passed under, plus a 2-slot validated HTTP/1.1 header-block cache (hm0, hm1),
+  ;; exact request memoization keyed by the complete request bytes, and kernel-verified peer address.
   (struct HdrCache
     (hs (list (pair str str)))
     (status i64)
@@ -640,7 +640,8 @@
     (bodyless bool)
     (hm0 (? HdrBlockMemo))
     (hm1 (? HdrBlockMemo))
-    (req-memo (? (pair str wt/WebReq))))
+    (req-memo (? (pair str wt/WebReq)))
+    (peer-addr str))
 
   ;; Return the validated head prefix for resp as a (possibly reused) cache entry. check-resp-hdrs is monotone in its
   ;; flags (disallowing HTML or requiring a Content-Type only adds failures), so an identical (eq) immutable list with
@@ -651,7 +652,7 @@
     (match resp
       ((wt/WebResp st hs _ body raw-html)
        (match hc
-         ((HdrCache chs cst _ jmax c-html c-ct _ hm0 hm1 memo)
+         ((HdrCache chs cst _ jmax c-html c-ct _ hm0 hm1 memo peer)
           (if (and (pairp hs) (eq hs chs) (fx= st cst)
                    (or (not c-html) (body-allows-html-p body raw-html)) (or c-ct (not (body-needs-ct-p body))))
             hc
@@ -660,7 +661,7 @@
               (cond
                 ((not (wt/resp-status-final-p st)) nil)
                 ((not (null (check-resp-hdrs hs a n 0))) nil)
-                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) hm0 hm1 memo))))))))))
+                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) hm0 hm1 memo peer))))))))))
 
   ;; Append a validated head prefix and the authoritative Content-Length / Connection framing to the batch
   ;; (no Content-Length for a bodyless status).
@@ -803,7 +804,7 @@
       ((H1Head method path raw-q _ authority hdrs cl _ _ ka _ body-start)
        (let* ((req (wt/make-webreq (wt/ProtoH1) method path raw-q authority
                      hdrs #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes (sub raw body-start next)))
-                     "" "" 0 ""))
+                     (hdrcache-peer-addr hc) "" 0 ""))
               (hc1 (if (reusable-head-p hd off (len raw)) (hdrcache-with-req-memo hc (cons raw req)) hc)))
          (dispatch-http fd raw next req ka handled wall-off-s opts handler sb rb hc1)))))
 
@@ -856,7 +857,7 @@
            handler))
         (t
          (match hc1
-           ((HdrCache _ _ prefix jmax _ _ bodyless _ _ _)
+           ((HdrCache _ _ prefix jmax _ _ bodyless _ _ _ _)
             (let* ((bv (response-bytes resp))
                    (blen (len bv))
                    (omit (or head bodyless))
@@ -961,7 +962,7 @@
     (match hd
       ((H1Head _ _ _ ver authority hdrs cl has-cl chunked ka exp100 _)
        (match hc
-         ((HdrCache hs st prefix jmax a n bl hm0 hm1 memo)
+         ((HdrCache hs st prefix jmax a n bl hm0 hm1 memo peer)
           (cond
             ((or (and (not (null hm0)) (eq hdrs (hdrblockmemo-hdrs hm0)))
                  (and (not (null hm1)) (eq hdrs (hdrblockmemo-hdrs hm1))))
@@ -974,7 +975,7 @@
                (if (or (fx< le off) (fx< blen 0) (fx> blen 512))
                  hc
                  (make-hdrcache hs st prefix jmax a n bl
-                   (make-hdrblockmemo (sub raw pos hend) authority hdrs cl has-cl ka) hm0 memo))))))))))
+                   (make-hdrblockmemo (sub raw pos hend) authority hdrs cl has-cl ka) hm0 memo peer))))))))))
 
   ;; The exact-head reuse path never matches a prefix, partial head, body or pipelined buffer.
   (def- (handle-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
@@ -1097,8 +1098,9 @@
                   (acceptor-loop lfd am2 cap wall-off-s join-max opts handler))
                 (let (((p (pid sym))
                        (spawn (lambda ()
-                                (conn-loop cfd "" 0 0 wall-off-s opts handler (strbuf-new 512) (strbuf-new 512)
-                                  (make-hdrcache nil 0 "" join-max t nil nil nil nil nil) 0))
+                                (let ((peer (or (net/acr-tcp-peer-addr cfd) "")))
+                                  (conn-loop cfd "" 0 0 wall-off-s opts handler (strbuf-new 512) (strbuf-new 512)
+                                    (make-hdrcache nil 0 "" join-max t nil nil nil nil nil peer) 0)))
                               nil)))
                   (monitor p)
                   (acceptor-loop lfd (put am2 p cfd) cap wall-off-s join-max opts handler)))))))))

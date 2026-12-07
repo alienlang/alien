@@ -237,7 +237,8 @@
 
   ;; Convert an acr_h3 request into a WebReq (ProtoH3, :authority falling back to host). Only an origin-form :path
   ;; (starting with '/') is split into path and query at '?'; any other :path stays whole in path, so admission
-  ;; judges "*?x=1" or "?x=1" as sent rather than as "*" or "".
+  ;; judges "*?x=1" or "?x=1" as sent rather than as "*" or "". Peer-addr stays "" (fail-closed) because
+  ;; acr_h3/H3Request does not yet expose the QUIC peer socket address.
   (def h3-to-webreq ((r h3/H3Request)) -> wt/WebReq
     (let* ((raw (h3/h3request-path r))
            (qp (if (and (fx> (len raw) 0) (fx= (byte raw 0) 47)) (bytes-find-byte raw 0 63) -1))

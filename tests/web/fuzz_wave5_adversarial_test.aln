@@ -135,7 +135,9 @@
         ((res/Ok p) (and (proxy/ip-in-prefix-p (proxy/IpV6 4294967295 1 2 3) p)
                          (not (proxy/ip-in-prefix-p (proxy/IpV4 1) p))))
         ((res/Err _) nil)))
-    (chk "mapped-v4-not-trusted-as-v4" (not (proxy/ip-trusted-p "::ffff:10.0.0.1" (proxy/trusted-proxy-private-cfg 4))))
+    (chk "mapped-v4-trusted-as-v4"
+      (and (proxy/ip-trusted-p "::ffff:10.0.0.1" (proxy/trusted-proxy-private-cfg 4))
+           (not (proxy/ip-trusted-p "::ffff:198.51.100.1" (proxy/trusted-proxy-private-cfg 4)))))
     (chk "trust-cfg-bad-hops" (err-p (proxy/trusted-proxy-cfg-build (list "10.0.0.0/8") 65)))
     (chk "trust-cfg-bad-cidr-fails-closed" (err-p (proxy/trusted-proxy-cfg-build (list "10.0.0.0/8" "nope") 4)))
     16))
