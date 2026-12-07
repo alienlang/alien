@@ -1691,7 +1691,9 @@ fn xa_acr_reactor_rt_dep_sigs(sigs: Val) -> Val {
     let __th_27 = xa_sb_put("rt_acr_signal_sleeping_peer", None, __th_26);
     let __th_28 = xa_sb_put("rt_acr_wake_batch_on_worker", vec!["i64"], __th_27);
     let __th_29 = xa_sb_put("rt_acr_dio_stat_fd", vec!["i64"], __th_28);
-    xa_sb_put("rt_acr_dio_detach_cstr", vec!["i64", "i64"], __th_29)
+    let __th_30 = xa_sb_put("rt_acr_dio_detach_cstr", vec!["i64", "i64"], __th_29);
+    let __th_31 = xa_sb_put("rt_acr_pagesz", vec!["i64"], __th_30);
+    xa_sb_put("rt_acr_madvise", vec!["i64"], __th_31)
 }
 
 /// Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,

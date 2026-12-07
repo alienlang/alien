@@ -8892,8 +8892,10 @@ func xaAcrUpbZcWriteRoutines() any {
 								alSym("or"),
 								[]any{alSym("=="), alSym("rc"), -1000},
 								[]any{alSym("=="), alSym("rc"), -11},
+								[]any{alSym("=="), alSym("rc"), -12},
 								[]any{alSym("=="), alSym("rc"), -22},
 								[]any{alSym("=="), alSym("rc"), -95},
+								[]any{alSym("=="), alSym("rc"), -105},
 							},
 							[]any{
 								alSym("progn"),
