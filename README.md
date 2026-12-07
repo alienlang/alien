@@ -21,9 +21,9 @@ Before you dive in, check out our browser-based demos (zero server, running clie
 
 - **[Full-Stack Dev Playground](https://yariv.github.io/alien/playground/)** ([source](examples/alienpic/playground/README.md)): Zero-server Wasm IDE with AlienOS, AlienTouch UI, AlienDB, AlienDW, Alien-ML training, and Mini-GPT.
 - **[AlienPic Photo App](https://yariv.github.io/alien/alienpic/)** ([source](examples/alienpic/README.md)): 10,000-photo editorial app compiled to Wasm from the same pure bytecode as native iOS and Android.
-- **[AlienBrowser Playground](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)**: Wasm canvas browser with live hit-testing, 256x256 dirty-tile heatmap, Safe Reader Mode, and zero-cap PDF.
-- **[AlienOS Web Microkernel](examples/alien_os/README.md)**: Interactive Wasm32 capability microkernel terminal and 4-tab kernel inspector (also builds as a single-file HTML bundle).
-- **[AlienTouch Web/PWA Host](examples/touch/README.md)**: Cross-platform AlienTouch UI demos in the browser over the same binary patch protocol as native iOS and Android.
+- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`2.47 MB`, 15 exports) with live hit-testing, 256x256 dirty-tile heatmap, Safe Reader Mode, multi-tab shell, and zero-cap PDF.
+- **[AlienOS Web Microkernel](https://yariv.github.io/alien/os/)** ([source](examples/alien_os/README.md)): Zero-import Wasm32 capability microkernel (`538 KiB`) with live processes, capabilities, IPC, VFS, and interactive shell running 100% client-side.
+- **[AlienTouch Direct-Wasm32 Showcase](https://yariv.github.io/alien/touch/)** ([source](examples/touch/README.md)): Standalone Direct-Wasm32-AOT interactive apps (`counter`, `pulse_feed`, `studio`) compiled directly to compact `.wasm` binaries in the browser.
 
 ### The 8 Pillars at a Glance
 
@@ -315,7 +315,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
 - **Machine-checked safety & crash resilience:**
   - **316 public proofs** (**10** extracted + **306** sealed Lean 4.36.0 theorems, **0 `sorry`**; [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean)).
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer plans, branch merges, the pager write buffer, the Wasm WAL, rolling membership, distributed AQL merges, and live HTAP deltas.
-  - Stress-tested across **9,100** trials in four chaos swarms (the latest: **3,000/3,000**, zero lingering processes), **4,700+** fuzz seeds, and live `kill -9` Raft/2PC/Jepsen runs.
+  - Stress-tested across **9,100** trials in four chaos swarms (the latest: **3,000** passing trials, zero lingering processes), **4,700+** fuzz seeds, and live `kill -9` Raft/2PC/Jepsen runs.
 - **Engine capabilities:**
   - Cost-based `aql_opt` optimizer (**515.6x** over a bad join order) and live Zero-ETL HTAP into AlienDW (**38.8x** faster than a full rebuild for 100 mutations).
   - **7.36 ns** O(1) copy-on-write `branch` forks (at **100k** rows) with time travel and 3-way merge.
@@ -398,7 +398,7 @@ $$;
   - **1.11x-1.27x** faster durable WAL commits than LevelDB.
 - **Search, JSONB, RPC & Wasm ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
   - **2.23x-2.34x** faster JSONB `@>` than SQLite (**734 ns**), **55x** faster BM25 than FTS5, and **1.39x** faster vector search than `hnswlib`.
-  - **1.59x-1.71x** PostgreSQL 17.2 TPCB (**14,323 TPS** with `fsync`) and **48x-66x** faster Wasm PK lookups than `sql.js` (5/5 sweep on Node and Bun).
+  - **1.59x-1.71x** PostgreSQL 17.2 TPCB (**14,323 TPS** with `fsync`) and **48x-66x** faster Wasm PK lookups than `sql.js` (faster across all 5 workloads on Node and Bun).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-1-light.svg"><img src="docs/assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
