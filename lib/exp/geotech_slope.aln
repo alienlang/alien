@@ -200,14 +200,15 @@
             (scalar-sum a fs janbu (fx+ i 11) (f64+ acc q) (f64+ derivative (f64* q rate))))
           (values nil 0.0 0.0)))))
 
-  ;; Use Newton only inside the sign bracket, otherwise bisect. Stop only on a small equation residual.
+  ;; Use Newton only inside the sign bracket, otherwise bisect. Stop on a small equation residual, or when the
+  ;; sign change is pinned between adjacent floats (a steep root next to an m_alpha pole may have no residual that small).
   (def- bracket-root ((a f64-vec) (d f64) (j bool) (lo f64) (hi f64) (x f64) (left i64)) -> f64
     (bind (ok sum df) (scalar-sum a x j 0 0.0 0.0)
       (let* ((f (f64- d sum)) (eps (f64* d 2e-15)))
         (cond ((not ok) 0.0) ((f64<= (ab f) eps) x) ((fx= left 0) 0.0)
               (else (let* ((l (if (f64< f 0.0) x lo)) (h (if (f64> f 0.0) x hi)) (nx (f64- x (f64/ f df)))
                            (y (if (and (f64> df 0.0) (f64> nx l) (f64< nx h)) nx (f64+ l (f64* 0.5 (f64- h l))))))
-                      (if (f64= y x) 0.0 (f64+ 0.0 (bracket-root a d j l h y (fx- left 1))))))))))
+                      (if (f64= y x) x (f64+ 0.0 (bracket-root a d j l h y (fx- left 1))))))))))
 
   ;; Grow a finite upper bound without crossing a negative-m_alpha pole.
   (def- upper-root ((a f64-vec) (d f64) (j bool) (lo f64) (hi f64) (seed f64) (left i64)) -> f64
