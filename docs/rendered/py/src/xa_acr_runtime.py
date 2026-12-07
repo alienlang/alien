@@ -144,8 +144,6 @@ def xa_acr_rt_data_config_ir(acc):
         quad_data(0),
         label("acr_tcp_cur"),
         quad_data(0),
-        label("acr_tcp_end"),
-        quad_data(0),
         label("acr_tcp_batches"),
         quad_data(0),
         label("acr_tc_cache"),
@@ -595,7 +593,6 @@ def xa_acr_rt_data_labels():
         "acr_tcp_lock",
         "acr_tcp_free",
         "acr_tcp_cur",
-        "acr_tcp_end",
         "acr_tcp_batches",
         "acr_tc_attached",
         "acr_tc_cache",
@@ -899,7 +896,7 @@ def xa_acr_rt_nursery_routines():
         [
             sym("routine"),
             "rt_acr_nursery_grow",
-            [[sym("ns"), sym("i64")], [sym("size"), sym("i64")]],
+            [[sym("ns"), sym("i64")], [sym("size"), sym("i64")], [sym("large"), sym("i64")]],
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
@@ -908,9 +905,14 @@ def xa_acr_rt_nursery_routines():
                 [
                     [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
                     [
-                        sym("cap"),
+                        sym("policy"),
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nursery_max"]], 0]
+                    ],
+                    [
+                        sym("cap"),
+                        sym("i64"),
+                        [sym("if"), [sym("<"), sym("policy"), 0], [sym("-"), 0, sym("policy")], sym("policy")]
                     ],
                     [
                         sym("base_size"),
@@ -935,6 +937,40 @@ def xa_acr_rt_nursery_routines():
                 [
                     sym("let*"),
                     [
+                        [
+                            sym("target"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("u<"), [sym("shl"), sym("size"), 1], sym("cap")],
+                                [sym("shl"), sym("size"), 1],
+                                sym("cap")
+                            ]
+                        ],
+                        [
+                            sym("next"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("<"), sym("policy"), 0],
+                                    [sym("u>"), sym("target"), 65536],
+                                    [sym("=="), sym("large"), 0],
+                                    [
+                                        sym("u>"),
+                                        [
+                                            sym("*"),
+                                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0],
+                                            sym("target")
+                                        ],
+                                        4194304
+                                    ]
+                                ],
+                                65536,
+                                sym("target")
+                            ]
+                        ],
                         [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122888]],
                         [
                             sym("stk"),
@@ -947,7 +983,11 @@ def xa_acr_rt_nursery_routines():
                             ]
                         ]
                     ],
-                    [sym("if"), [sym("=="), sym("stk"), 0], [sym("ret"), 0]],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("=="), sym("stk"), 0], [sym("u>="), sym("size"), sym("next")]],
+                        [sym("ret"), 0]
+                    ],
                     [
                         sym("let*"),
                         [
@@ -958,16 +998,6 @@ def xa_acr_rt_nursery_routines():
                                     sym("+"),
                                     [sym("+"), sym("stk"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 48]],
                                     3456
-                                ]
-                            ],
-                            [
-                                sym("next"),
-                                sym("i64"),
-                                [
-                                    sym("if"),
-                                    [sym("u<"), [sym("shl"), sym("size"), 1], sym("cap")],
-                                    [sym("shl"), sym("size"), 1],
-                                    sym("cap")
                                 ]
                             ],
                             [sym("mem"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("next"), 3, 34, -1, 0]]
@@ -4515,6 +4545,7 @@ def xa_acr_rt_forms():
 # local
 def xa_acr_rt_expected_sigs_w9b():
     return [
+        ["rt_acr_tc_bump", ["i64"], ["i64"]],
         ["rt_acr_tc_get_ex", None, ["i64", "i64"]],
         ["rt_acr_tc_alloc_ex", None, ["i64", "i64"]],
         ["rt_acr_cap_pgz", None, ["i64"]],
@@ -4537,7 +4568,7 @@ def xa_acr_rt_expected_sigs_w9b():
         ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], None],
         ["rt_acr_old_pool_drain", None, None],
         ["rt_acr_gc_run", None, None],
-        ["rt_acr_nursery_grow", ["i64", "i64"], ["i64"]],
+        ["rt_acr_nursery_grow", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_nursery_unspill", ["i64", "i64"], None],
         ["rt_acr_auxv_ehdr", None, ["i64"]],
         ["rt_acr_vdso_cstr_eq", ["i64", "i64"], ["i64"]],

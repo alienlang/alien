@@ -612,21 +612,21 @@ end ++ [['set!', ne, [call, "rt_w1s_nursery_next_end", ns, ne, ['-', new_ob, sca
 % local
 xa_air_rt_w1s_acr_grow_young() ->
     [
-        'if',
+        'let',
+        [[large, i64, ['if', ['and', ['u>=', maj_req, [shr, nsz, 1]], ['u<=', maj_req, 131072]], 1, 0]]],
         [
-            'and',
-            ['==', alt_s, 0],
-            ['u>=', nsz, 16384],
+            'if',
             [
-                'or',
-                ['u>=', used_n, [shr, nsz, 1]],
-                ['and', ['u>=', maj_req, [shr, nsz, 1]], ['u<=', maj_req, 131072]]
+                'and',
+                ['==', alt_s, 0],
+                ['u>=', nsz, 16384],
+                ['or', ['u>=', used_n, [shr, nsz, 1]], ['!=', large, 0]]
+            ],
+            [
+                'let',
+                [[next, i64, [call, "rt_acr_nursery_grow", ns, nsz, large]]],
+                ['if', ['!=', next, 0], [progn, ['set!', ns, next], ['set!', ne, ['tc-load', 'nursery-end']]]]
             ]
-        ],
-        [
-            'let',
-            [[next, i64, [call, "rt_acr_nursery_grow", ns, nsz]]],
-            ['if', ['!=', next, 0], [progn, ['set!', ns, next], ['set!', ne, ['tc-load', 'nursery-end']]]]
         ]
     ].
 

@@ -88772,11 +88772,11 @@
 ;; Move an emptied ACR nursery only after all roots and weak objects have been processed.
 (def- xa-air-rt-w1s-acr-grow-young ()
   ;; A large allocation sent directly to old space can drive repeated major collections even when young is sparse.
-  '(if (and (== alt_s 0) (u>= nsz 16384)
-            (or (u>= used_n (shr nsz 1)) (and (u>= maj_req (shr nsz 1)) (u<= maj_req 131072))))
-     (let ((next i64 (call "rt_acr_nursery_grow" ns nsz)))
-       (if (!= next 0)
-         (progn (set! ns next) (set! ne (tc-load nursery-end)))))))
+  '(let ((large i64 (if (and (u>= maj_req (shr nsz 1)) (u<= maj_req 131072)) 1 0)))
+     (if (and (== alt_s 0) (u>= nsz 16384) (or (u>= used_n (shr nsz 1)) (!= large 0)))
+       (let ((next i64 (call "rt_acr_nursery_grow" ns nsz large)))
+         (if (!= next 0)
+           (progn (set! ns next) (set! ne (tc-load nursery-end))))))))
 
 ;; Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 (def- xa-air-rt-w1s-rt-gc-run-path-c-alloc (acr-pool-p)
@@ -327148,7 +327148,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (quad-data 0)
     (label "acr_slab_batches")
     (quad-data 0)
-    ;; Pooled 128 KiB TCs for slab actors: freelist, bump chunk and 32-node batch stack (all under acr_tcp_lock),
+    ;; Pooled 128 KiB TCs for slab actors: locked freelist and batch stack, atomic chunk cursor (base | slot),
     ;; the number of TCs attached to green actors, and the attached-TC count above which recv-parked actors
     ;; detach their TC into their compact in-slot block (ALIEN_ACR_TC_CACHE).
     (label "acr_tcp_lock")
@@ -327156,8 +327156,6 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (label "acr_tcp_free")
     (quad-data 0)
     (label "acr_tcp_cur")
-    (quad-data 0)
-    (label "acr_tcp_end")
     (quad-data 0)
     (label "acr_tcp_batches")
     (quad-data 0)
@@ -327363,7 +327361,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     "acr_reactor_wshards" "acr_reactor_nwshards"
     "acr_sarg_lock" "acr_sarg_free" "acr_sarg_ptr" "acr_sarg_end"
     "acr_desc_batches" "acr_sarg_batches" "acr_slab_batches"
-    "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_end" "acr_tcp_batches"
+    "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_batches"
     "acr_tc_attached" "acr_tc_cache"
     "acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" "acr_cblk_batches"
     "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap"
@@ -327611,20 +327609,26 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
   '(
     ;; At the GC safepoint the running actor alone owns its TC and every survivor has been promoted.
     ;; Use the allocation count to distinguish sustained churn and leave the embedded slab range mapped.
-    (routine "rt_acr_nursery_grow" ((ns i64) (size i64)) -> (i64)
+    (routine "rt_acr_nursery_grow" ((ns i64) (size i64) (large i64)) -> (i64)
       (attrs noguard)
       (let* ((tc i64 (tc-load base))
-             (cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0))
+             (policy i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0))
+             (cap i64 (if (< policy 0) (- 0 policy) policy))
              (base_size i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
         ;; A collection evacuating a recv park must not allocate an external nursery.
         (if (or (!= (load i64 (i64->ptr tc) 122904) 0) (== ns 0) (u< size base_size) (u>= size cap)
                 (u< (tc-load gc-bytes-alloc) (shl size 2)) (!= (tc-load sandbox) 0)
                 (== (load i64 (i64->ptr tc) 122896) 0)) (ret 0))
-        (let* ((act i64 (load i64 (i64->ptr tc) 122888))
+        (let* ((target i64 (if (u< (shl size 1) cap) (shl size 1) cap))
+               ;; Use the proposed size, including non-power-of-two initial nurseries. This is only an estimate:
+               ;; parked actors may have no nursery, and large direct-to-old requests bypass the estimate.
+               (next i64 (if (and (< policy 0) (u> target 65536) (== large 0)
+                                  (u> (* (load-acq i64 (i64->ptr (sym-addr "acr_live_actors")) 0) target) 4194304))
+                           65536 target))
+               (act i64 (load i64 (i64->ptr tc) 122888))
                (stk i64 (if (== act 0) 0 (load i64 (i64->ptr act) 40))))
-          (if (== stk 0) (ret 0))
+          (if (or (== stk 0) (u>= size next)) (ret 0))
           (let* ((cns i64 (+ (+ stk (load i64 (i64->ptr act) 48)) 3456))
-                 (next i64 (if (u< (shl size 1) cap) (shl size 1) cap))
                  (mem i64 (sys mmap 0 next 3 34 -1 0)))
             (if (or (<= mem 0) (u> mem -4096)) (ret 0))
             (if (== ns cns)
@@ -329159,6 +329163,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;; Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 (def- xa-acr-rt-expected-sigs-w9b ()
   (list
+    (list "rt_acr_tc_bump" (list "i64") (list "i64"))
     (list "rt_acr_tc_get_ex" nil (list "i64" "i64"))
     (list "rt_acr_tc_alloc_ex" nil (list "i64" "i64"))
     (list "rt_acr_cap_pgz" nil (list "i64"))
@@ -329178,7 +329183,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_drain" nil nil)
     (list "rt_acr_gc_run" nil nil)
-    (list "rt_acr_nursery_grow" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_nursery_grow" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_nursery_unspill" (list "i64" "i64") nil)
     (list "rt_acr_auxv_ehdr" nil (list "i64"))
     (list "rt_acr_vdso_cstr_eq" (list "i64" "i64") (list "i64"))
@@ -329894,33 +329899,46 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         (store i64 (i64->ptr fp) 0 (load i64 (i64->ptr (+ b link)) 0))
         (ret b)))
 
-    ;; Pop a slab TC from the worker magazine (+124088 on its scheduler TC) or a locked global batch,
-    ;; returning (tc, is_fresh) where is_fresh == 1 iff tc is a brand-new demand-zero chunk slice.
+    ;; Claim a demand-zero slice without locking. The chunk base is page-aligned; the low bits encode the slot
+    ;; index (32 means exhausted), so one CAS validates both chunk and index. Chunks live until shutdown.
+    (routine "rt_acr_tc_bump" ((cp i64)) -> (i64)
+      (attrs noguard)
+      (while (== 0 0)
+        (let* ((cur i64 (load-acq i64 (i64->ptr cp) 0))
+               (slot i64 (and cur 63)))
+          (if (or (== cur 0) (== slot 32)) (ret 0))
+          (let-mv ((_old i64) (ok b1)) (cas i64 (i64->ptr cp) 0 cur (+ cur 1))
+            (if ok (ret (+ (- cur slot) (* slot 135168)))))))
+      (ret 0))
+
+    ;; Reuse a TC or claim a fresh slice; take the pool lock for global recycling and chunk rollover only.
     (routine "rt_acr_tc_get_ex" () -> (i64 i64)
       (attrs noguard)
       (let ((lk i64 (sym-addr "acr_tcp_lock"))
             (fp i64 (sym-addr "acr_tcp_free"))
             (batches i64 (sym-addr "acr_tcp_batches"))
+            (cp i64 (sym-addr "acr_tcp_cur"))
             (mslot i64 (call "rt_acr_mag_slot" 124088)))
         (if (!= mslot 0)
           (let ((tc i64 (call "rt_acr_mag_pop" mslot 122944 122952 lk batches)))
             (if (!= tc 0) (ret tc 0))))
+        (if (and (== (load-acq i64 (i64->ptr fp) 0) 0) (== (load-acq i64 (i64->ptr batches) 0) 0))
+          (let ((tc i64 (call "rt_acr_tc_bump" cp)))
+            (if (!= tc 0) (ret tc 1))))
         (call-void "rt_spin_lock" lk)
         (let ((tc i64 (call "rt_acr_glob_pop" fp batches 122944 122952)))
           (if (!= tc 0)
             (progn (call-void "rt_spin_unlock" lk) (ret tc 0))))
-        (let ((cur i64 (load i64 (i64->ptr (sym-addr "acr_tcp_cur")) 0))
-              (end i64 (load i64 (i64->ptr (sym-addr "acr_tcp_end")) 0)))
-          (if (== cur end)
-            (let ((m i64 (sys mmap 0 4325376 3 34 -1 0)))
-              (if (or (<= m 0) (u> m -4096))
-                (progn (call-void "rt_spin_unlock" lk) (ret 0 0)))
-              (set! cur m)
-              (impl (acr-lib (call-void "rt_acr_lib_track" m (or 4325376 (shl 1 62)))))
-              (store i64 (i64->ptr (sym-addr "acr_tcp_end")) 0 (+ m 4325376))))
-          (store i64 (i64->ptr (sym-addr "acr_tcp_cur")) 0 (+ cur 135168))
+        (let ((tc i64 (call "rt_acr_tc_bump" cp)))
+          (if (!= tc 0)
+            (progn (call-void "rt_spin_unlock" lk) (ret tc 1))))
+        (let ((m i64 (sys mmap 0 4325376 3 34 -1 0)))
+          (if (or (<= m 0) (u> m -4096))
+            (progn (call-void "rt_spin_unlock" lk) (ret 0 0)))
+          (impl (acr-lib (call-void "rt_acr_lib_track" m (or 4325376 (shl 1 62)))))
+          (store-rel i64 (i64->ptr cp) 0 (+ m 1))
           (call-void "rt_spin_unlock" lk)
-          (ret cur 1))))
+          (ret m 1))))
 
     ;; Legacy single-return wrapper over rt_acr_tc_get_ex.
     (routine "rt_acr_tc_get" () -> (i64)
@@ -333401,27 +333419,35 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               ;; the snapshot, then recv checks the kill flag before touching mail or user code.
               (if (!= detach 0) (store i64 (i64->ptr act) 32 0))
               (if (!= sdet 0) (store i64 (i64->ptr act) 40 0))
-              (call-void "rt_spin_lock" w)
-              (if (or (!= (load i64 (i64->ptr act) 168) 0)
-                      (== (load-acq i64 (i64->ptr act) 192) 2))
-                (progn
-                  (call-void "rt_acr_timer_remove_locked" w act)
-                  (store i64 (i64->ptr act) 16 0)
-                  (store i64 (i64->ptr act) 128 0)
-                  (call-void "rt_acr_runq_push_locked" w act)
-                  (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
-                    (set! wake_p 1)))
-                (progn
-                  (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
-                  (store-rel i64 (i64->ptr act) 16 4)
-                  ;; rt_acr_park_timer_locked keys an absolute deadline in the heap or queues a relative one
-                  ;; unarmed; 0 = no heap memory: requeue instead, so recv rechecks it and never oversleeps.
-                  (if (== (call "rt_acr_park_timer_locked" w act park_dl) 0)
-                    (progn
-                      (store i64 (i64->ptr act) 16 0)
-                      (store i64 (i64->ptr act) 128 0)
-                      (call-void "rt_acr_runq_push_locked" w act)))))
-              (call-void "rt_spin_unlock" w)
+              ;; A timer-free park changes no worker-owned queue. The mailbox lock still serializes wake and kill
+              ;; with publication of the off-stack actor. Never skip the worker lock for an existing heap member.
+              (let ((ready i64 (if (or (!= (load i64 (i64->ptr act) 168) 0)
+                                       (== (load-acq i64 (i64->ptr act) 192) 2)) 1 0)))
+                (if (and (> park_dl -2) (<= park_dl 0) (== ready 0) (== (load i64 (i64->ptr act) 144) 0))
+                  (progn
+                    (store i64 (i64->ptr act) 128 0)
+                    (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+                    (store-rel i64 (i64->ptr act) 16 4))
+                  (progn
+                    (call-void "rt_spin_lock" w)
+                    (if (!= ready 0)
+                      (progn
+                        (call-void "rt_acr_timer_remove_locked" w act)
+                        (store i64 (i64->ptr act) 16 0)
+                        (store i64 (i64->ptr act) 128 0)
+                        (call-void "rt_acr_runq_push_locked" w act)
+                        (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
+                          (set! wake_p 1)))
+                      (progn
+                        (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+                        (store-rel i64 (i64->ptr act) 16 4)
+                        ;; On timer allocation failure, requeue so recv rechecks the clock.
+                        (if (== (call "rt_acr_park_timer_locked" w act park_dl) 0)
+                          (progn
+                            (store i64 (i64->ptr act) 16 0)
+                            (store i64 (i64->ptr act) 128 0)
+                            (call-void "rt_acr_runq_push_locked" w act)))))
+                    (call-void "rt_spin_unlock" w))))
               (call-void "rt_spin_unlock" mlk)
               (if (!= detach 0) (call-void "rt_acr_tc_put" atc))
               (if (!= sdet 0)
@@ -333958,10 +333984,14 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               (store i64 (i64->ptr (sym-addr "acr_sim_tc_oom")) 0 fail_reattach)))
           (store-rel i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0 slab_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0 nur_bytes)
-          (let* ((max_nur i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 262144 0 262144))
+          ;; A negative cap selects the automatic nursery growth policy; an explicit cap selects size alone.
+          (let* ((raw_nur i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 -1 0 262144))
+                 (max_nur i64 (if (< raw_nur 0) 262144 raw_nur))
                  (main_nur i64 (tc-load nursery-size))
-                 (cap i64 (if (and (> main_nur 0) (< main_nur max_nur)) main_nur max_nur)))
-            (store-rel i64 (i64->ptr (sym-addr "acr_nursery_max")) 0 (if (== slab_en 0) 0 (and cap -16384))))
+                 (cap i64 (if (and (> main_nur 0) (< main_nur max_nur)) main_nur max_nur))
+                 (aligned i64 (and cap -16384)))
+            (store-rel i64 (i64->ptr (sym-addr "acr_nursery_max")) 0
+              (if (== slab_en 0) 0 (if (< raw_nur 0) (- 0 aligned) aligned))))
           (store-rel i64 (i64->ptr (sym-addr "acr_tc_cache")) 0 tc_cache)
           (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ msg_cap 1))
           (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ old_cap 1))
@@ -353854,7 +353884,6 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (store-rel i64 (i64->ptr (sym-addr "acr_sarg_batches")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tcp_free")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tcp_cur")) 0 0)
-      (store-rel i64 (i64->ptr (sym-addr "acr_tcp_end")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tcp_batches")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_cblk_ptr")) 0 0)
