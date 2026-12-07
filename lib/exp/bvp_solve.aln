@@ -186,14 +186,61 @@
   ;; sign branch that mispredicts on mixed-sign data (-0.0 maps to +0.0: callers only compare or scale it).
   (defmacro abs-f64 (x) `(let* ((bs-a# ,x) (bs-n# (f64- 0.0 bs-a#))) (if (f64> bs-a# bs-n#) bs-a# bs-n#)))
 
+  ;; Private unboxed maximum for hot loops, expanded inline.
+  (defmacro max-f64 (a b) `(let ((bs-l# ,a) (bs-r# ,b)) (if (f64> bs-l# bs-r#) bs-l# bs-r#)))
+
+  ;; Private unboxed minimum for hot loops, expanded inline.
+  (defmacro min-f64 (a b) `(let ((bs-l# ,a) (bs-r# ,b)) (if (f64< bs-l# bs-r#) bs-l# bs-r#)))
+
+  ;; Private unboxed <= comparison for hot loops, expanded inline (false if either operand is NaN).
+  (defmacro le-f64? (a b) `(let ((bs-l# ,a) (bs-r# ,b)) (or (f64< bs-l# bs-r#) (f64= bs-l# bs-r#))))
+
+  ;; Returns the residual vector from a CollocEval freshly certified by bvp_lobatto.
+  (def- cert-eval-res ((ev lob/CollocEval)) -> f64-vec (abd/bvp-narrow (at ev 1)))
+
+  ;; Returns node derivatives from a CollocEval freshly certified by bvp_lobatto.
+  (def- cert-eval-fnodes ((ev lob/CollocEval)) -> f64-vec (abd/bvp-narrow (at ev 2)))
+
+  ;; Returns midpoint derivatives from a CollocEval freshly certified by bvp_lobatto.
+  (def- cert-eval-fmid ((ev lob/CollocEval)) -> f64-vec (abd/bvp-narrow (at ev 4)))
+
+  ;; 4x-unrolled #505-BCE scan of v[i..end4) for maximum absolute value.
+  (def- vec-max-abs-4 ((v f64-vec) (i i64) (end4 i64) (acc f64)) -> f64
+    (if (fx>= i end4) acc
+      (let* ((a0 (abs-f64 (f64-vec-ref v i)))
+             (a1 (abs-f64 (f64-vec-ref v (fx+ i 1))))
+             (a2 (abs-f64 (f64-vec-ref v (fx+ i 2))))
+             (a3 (abs-f64 (f64-vec-ref v (fx+ i 3))))
+             (m0 (if (f64> a0 acc) a0 acc))
+             (m1 (if (f64> a1 m0) a1 m0))
+             (m2 (if (f64> a2 m1) a2 m1)))
+        (vec-max-abs-4 v (fx+ i 4) end4 (if (f64> a3 m2) a3 m2)))))
+
+  ;; Scalar tail scan of v[i..end) for maximum absolute value.
+  (def- vec-max-abs-1 ((v f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc
+      (let ((ax (abs-f64 (f64-vec-ref v i))))
+        (vec-max-abs-1 v (fx+ i 1) end (if (f64> ax acc) ax acc)))))
+
   ;; Scans v[i..end-1] for maximum absolute value without cross-module f64 boxing.
   (def- vec-max-abs ((v f64-vec) (i i64) (end i64) (acc f64)) -> f64
-    (if (fx>= i end) acc
-      (let* ((x (f64-vec-ref v i))
-             (ax (abs-f64 x)))
-        (vec-max-abs v (fx+ i 1) end (if (f64> ax acc) ax acc)))))
+    (let* ((cnt (fx- end i)) (e4 (fx+ i (fxand cnt -4)))
+           (a1 (if (fx> e4 i) (vec-max-abs-4 v i e4 acc) acc)))
+      (if (fx< e4 end) (vec-max-abs-1 v e4 end a1) a1)))
 
-  ;; Accumulates sum of (v[i] / scale)^2 for overflow-safe Euclidean norm calculation.
+  ;; 4x-unrolled #505-BCE scaled sum of squares preserving exact left-to-right IEEE-754 summation order.
+  (def- scaled-sq-4 ((v f64-vec) (i i64) (end4 i64) (inv-s f64) (acc f64)) -> f64
+    (if (fx>= i end4) acc
+      (let* ((q0 (f64* (f64-vec-ref v i) inv-s))
+             (q1 (f64* (f64-vec-ref v (fx+ i 1)) inv-s))
+             (q2 (f64* (f64-vec-ref v (fx+ i 2)) inv-s))
+             (q3 (f64* (f64-vec-ref v (fx+ i 3)) inv-s))
+             (a1 (f64+ acc (f64* q0 q0)))
+             (a2 (f64+ a1 (f64* q1 q1)))
+             (a3 (f64+ a2 (f64* q2 q2))))
+        (scaled-sq-4 v (fx+ i 4) end4 inv-s (f64+ a3 (f64* q3 q3))))))
+
+  ;; Scalar tail accumulating (v[i] * inv-s)^2 for overflow-safe Euclidean norm calculation.
   (def- scaled-sq-sum ((v f64-vec) (i i64) (end i64) (inv-s f64) (acc f64)) -> f64
     (if (fx>= i end) acc
       (let ((q (f64* (f64-vec-ref v i) inv-s)))
@@ -204,21 +251,25 @@
     (let* ((len-v (f64-vec-len v))
            (s (vec-max-abs v 0 len-v 0.0)))
       (if (f64= s 0.0) 0.0
-        (f64* s (f64sqrt (scaled-sq-sum v 0 len-v (f64/ 1.0 s) 0.0))))))
+        (let* ((inv-s (f64/ 1.0 s)) (n4 (fxand len-v -4))
+               (s0 (if (fx> n4 0) (scaled-sq-4 v 0 n4 inv-s 0.0) 0.0))
+               (s1 (if (fx< n4 len-v) (scaled-sq-sum v n4 len-v inv-s s0) s0)))
+          (f64* s (f64sqrt s1))))))
 
-  ;; Computes max scaled midpoint collocation residual |(3/(2h))*Phi| / (1 + |f_m|) across all intervals.
-  (def- max-colloc-err ((x f64-vec) (res f64-vec) (fm f64-vec) (blk i64) (j i64) (m i64) (n i64) (acc f64)) -> f64
-    (cond
-      ((fx>= blk m) acc)
-      ((fx>= j n) (max-colloc-err x res fm (fx+ blk 1) 0 m n acc))
-      (t (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-                (idx (fx+ (fx* blk n) j))
-                (fmj (f64-vec-ref fm idx))
-                (afm (abs-f64 fmj))
-                (rj (f64* 1.5 (f64-vec-ref res idx)))
-                (arj (abs-f64 rj))
-                (err (f64/ arj (f64* h (f64+ 1.0 afm)))))
-           (max-colloc-err x res fm blk (fx+ j 1) m n (if (f64> err acc) err acc))))))
+  ;; Computes max scaled midpoint collocation residual over components [j..n) for one interval with hoisted h.
+  (def- max-colloc-j ((res f64-vec) (fm f64-vec) (base i64) (h f64) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (let* ((idx (fx+ base j))
+             (afm (abs-f64 (f64-vec-ref fm idx)))
+             (arj (abs-f64 (f64* 1.5 (f64-vec-ref res idx))))
+             (err (f64/ arj (f64* h (f64+ 1.0 afm)))))
+        (max-colloc-j res fm base h (fx+ j 1) n (if (f64> err acc) err acc)))))
+
+  ;; Computes max scaled midpoint collocation residual |(3/(2h))*Phi| / (1 + |f_m|) across all intervals [0..m).
+  (def- max-colloc-err ((x f64-vec) (res f64-vec) (fm f64-vec) (blk i64) (m i64) (n i64) (acc f64)) -> f64
+    (if (fx>= blk m) acc
+      (let ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk))))
+        (max-colloc-err x res fm (fx+ blk 1) m n (max-colloc-j res fm (fx* blk n) h 0 n acc)))))
 
   ;; Computes infinity norm of boundary residual res[m*n .. m*n + n + k - 1].
   (def- max-bc-err ((res f64-vec) (start i64) (end i64)) -> f64
@@ -226,32 +277,46 @@
 
   ;; Computes target collocation midpoint tolerance well below the outer Lobatto RMS tolerance.
   (def- newton-col-tol ((tol f64)) -> f64
-    (abd/bvp-max 1.0e-13 (abd/bvp-min 1.0e-4 (f64* 0.05 tol))))
+    (max-f64 1.0e-13 (min-f64 1.0e-4 (f64* 0.05 tol))))
 
-  ;; Returns t iff both midpoint collocation residual and BC residual meet Newton tolerances.
+  ;; Returns t iff both midpoint collocation residual and BC residual of certified eval meet tolerances.
   (def- newton-converged? ((x f64-vec) (eval lob/CollocEval) (m i64) (n i64) (k i64)
                            (col-tol f64) (bc-tol f64)) -> bool
-    (match (lob/bvp-colloc-res eval)
-      ((r/Err _) nil)
-      ((r/Ok res)
-       (match (lob/bvp-colloc-fmid eval)
-         ((r/Err _) nil)
-         ((r/Ok fm)
-          (and (abd/bvp-f64-le? (max-colloc-err x res fm 0 0 m n 0.0) col-tol)
-            (abd/bvp-f64-le? (max-bc-err res (fx* m n) (fx+ (fx* m n) (fx+ n k))) bc-tol)))))))
+    (let ((res (cert-eval-res eval)) (fm (cert-eval-fmid eval)))
+      (and (le-f64? (max-colloc-err x res fm 0 m n 0.0) col-tol)
+        (le-f64? (max-bc-err res (fx* m n) (fx+ (fx* m n) (fx+ n k))) bc-tol))))
 
   ;; Negates a residual vector into rhs = -res for solving J * dz = -res.
   (def- negate-vec ((v f64-vec)) -> f64-vec
     (f64-vec-scale v -1.0))
 
+  ;; 4x-unrolled #505-BCE trial slice out[i..+4) = base[i..+4) + alpha * dz[dz-off+i..+4).
+  (def- axpy-slice-4 ((base f64-vec) (dz f64-vec) (dz-off i64) (alpha f64)
+                      (out !f64-vec) (i i64) (end4 i64)) -> !f64-vec
+    (if (fx>= i end4) out
+      (let* ((d0 (fx+ dz-off i))
+             ((o1 !f64-vec) (f64-vec-set out i (f64+ (f64-vec-ref base i) (f64* alpha (f64-vec-ref dz d0)))))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ i 1) (f64+ (f64-vec-ref base (fx+ i 1)) (f64* alpha (f64-vec-ref dz (fx+ d0 1))))))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ i 2) (f64+ (f64-vec-ref base (fx+ i 2)) (f64* alpha (f64-vec-ref dz (fx+ d0 2)))))))
+        (axpy-slice-4 base dz dz-off alpha
+          (f64-vec-set o3 (fx+ i 3) (f64+ (f64-vec-ref base (fx+ i 3)) (f64* alpha (f64-vec-ref dz (fx+ d0 3)))))
+          (fx+ i 4) end4))))
+
+  ;; Scalar tail trial slice out[i..count) = base[i..count) + alpha * dz[dz-off+i..).
+  (def- axpy-slice-1 ((base f64-vec) (dz f64-vec) (dz-off i64) (alpha f64)
+                      (out !f64-vec) (i i64) (count i64)) -> f64-vec
+    (if (fx>= i count) out
+      (let ((val (f64+ (f64-vec-ref base i) (f64* alpha (f64-vec-ref dz (fx+ dz-off i))))))
+        (axpy-slice-1 base dz dz-off alpha (f64-vec-set out i val) (fx+ i 1) count))))
+
   ;; Forms trial slice out[i] = base[i] + alpha * dz[dz-off + i] in place.
   (def- axpy-slice ((base f64-vec) (dz f64-vec) (dz-off i64) (alpha f64)
                     (out !f64-vec) (i i64) (count i64)) -> f64-vec
-    (if (fx>= i count) out
-      (let ((val (f64+ (f64-vec-ref base i) (f64* alpha (f64-vec-ref dz (fx+ dz-off i))))))
-        (axpy-slice base dz dz-off alpha (f64-vec-set out i val) (fx+ i 1) count))))
+    (let* ((c4 (fxand count -4))
+           ((o1 !f64-vec) (if (fx> c4 i) (axpy-slice-4 base dz dz-off alpha out i c4) out)))
+      (if (fx< c4 count) (axpy-slice-1 base dz dz-off alpha o1 c4 count) o1)))
 
-  ;; Assembles and factors the collocation ABD Jacobian at (x, y, p, eval).
+  ;; Assembles and factors the collocation ABD Jacobian at (x, y, p, eval) without 6x redundant jac validation.
   (def- build-and-factor ((ctx SolveCtx) (x f64-vec) (y f64-vec) (p f64-vec)
                           (eval lob/CollocEval) (m i64) (k i64)) -> (r/Result abd/AbdFactor str)
     (let* ((n (solvectx-n ctx)) (lim (solvectx-limits ctx))
@@ -261,30 +326,13 @@
       (match jac-res
         ((r/Err e) (r/Err e))
         ((r/Ok jac)
-         (match (lob/bvp-jac-a jac)
-           ((r/Err e) (r/Err e))
-           ((r/Ok a)
-            (match (lob/bvp-jac-b jac)
-              ((r/Err e) (r/Err e))
-              ((r/Ok b)
-               (match (lob/bvp-jac-c jac)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok c)
-                  (match (lob/bvp-jac-ga jac)
-                    ((r/Err e) (r/Err e))
-                    ((r/Ok ga)
-                     (match (lob/bvp-jac-gb jac)
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok gb)
-                        (match (lob/bvp-jac-gp jac)
-                          ((r/Err e) (r/Err e))
-                          ((r/Ok gp) (abd/bvp-abd-factor a b c ga gb gp m n k lim)))))))))))))))))
+         (abd/bvp-abd-factor (abd/bvp-narrow (at jac 1)) (abd/bvp-narrow (at jac 2))
+           (abd/bvp-narrow (at jac 3)) (abd/bvp-narrow (at jac 4))
+           (abd/bvp-narrow (at jac 5)) (abd/bvp-narrow (at jac 6)) m n k lim)))))
 
-  ;; Solves J * dz = -res from a certified CollocEval and AbdFactor.
+  ;; Solves J * dz = -res from a freshly certified CollocEval and AbdFactor.
   (def- solve-neg-res ((fac abd/AbdFactor) (eval lob/CollocEval) (lim abd/BvpLimits)) -> (r/Result f64-vec str)
-    (match (lob/bvp-colloc-res eval)
-      ((r/Err e) (r/Err e))
-      ((r/Ok res) (abd/bvp-abd-solve fac (negate-vec res) lim))))
+    (abd/bvp-abd-solve fac (negate-vec (cert-eval-res eval)) lim))
 
   ;; Armijo natural-monotonicity backtracking loop trying alpha = 1, 1/2, ..., 1/128.
   (def- damp-loop ((ctx SolveCtx) (x f64-vec) (y f64-vec) (p f64-vec) (eval lob/CollocEval)
@@ -308,18 +356,24 @@
               (damp-retry ctx x y p eval fac dz cost0 state-norm alpha try-idx jac-fresh reuse-cnt iter m k col-tol))
              ((r/Ok dz-sim)
               (let* ((cost1 (vec-norm2 dz-sim))
-                     (sn-new (abd/bvp-max (vec-norm2 y-new) (vec-norm2 p-new)))
-                     (step-small (abd/bvp-f64-le? cost1 (abd/bvp-max 1.0e-30 (f64* tol sn-new))))
-                     (conv-ok (and (newton-converged? x ev-new m n k col-tol bc-tol) step-small))
-                     (roundoff-ok (and (f64= alpha 1.0)
-                                    (abd/bvp-f64-le? cost1 (f64* 1.0e-13 (abd/bvp-max 1.0e-30 sn-new)))
-                                    (newton-converged? x ev-new m n k tol bc-tol)))
+                     (sn-new (max-f64 (vec-norm2 y-new) (vec-norm2 p-new)))
+                     (step-small (le-f64? cost1 (max-f64 1.0e-30 (f64* tol sn-new))))
+                     (ro-step (and (f64= alpha 1.0) (le-f64? cost1 (f64* 1.0e-13 (max-f64 1.0e-30 sn-new)))))
+                     (done-ok
+                       (if (or step-small ro-step)
+                         (let* ((rv (cert-eval-res ev-new)) (fm (cert-eval-fmid ev-new))
+                                (bc-ok (le-f64? (max-bc-err rv (fx* m n) (fx+ (fx* m n) (fx+ n k))) bc-tol)))
+                           (if bc-ok
+                             (let ((ce (max-colloc-err x rv fm 0 m n 0.0)))
+                               (or (and step-small (le-f64? ce col-tol)) (and ro-step (le-f64? ce tol))))
+                             nil))
+                         nil))
                      (mono-ok (f64< cost1 (f64* (f64- 1.0 (f64* 0.1 alpha)) cost0))))
                 (cond
-                  ((or conv-ok roundoff-ok)
+                  (done-ok
                    (r/Ok (make-newtonout y-new p-new ev-new t (fx+ iter 1))))
                   (mono-ok
-                   (if (and (f64= alpha 1.0) (abd/bvp-f64-le? cost1 (f64* 0.5 cost0)) (fx< reuse-cnt 4))
+                   (if (and (f64= alpha 1.0) (le-f64? cost1 (f64* 0.5 cost0)) (fx< reuse-cnt 4))
                      (newton-loop ctx x y-new p-new ev-new (r/Some fac) (r/Some dz-sim)
                        nil (fx+ reuse-cnt 1) (fx+ iter 1) m k col-tol)
                      (newton-loop ctx x y-new p-new ev-new (r/None) (r/None)
@@ -358,7 +412,7 @@
                (match (solve-neg-res fac eval lim)
                  ((r/Err e) (r/Err e))
                  ((r/Ok dz)
-                  (let ((c0 (vec-norm2 dz)) (sn (abd/bvp-max (vec-norm2 y) (vec-norm2 p))))
+                  (let ((c0 (vec-norm2 dz)) (sn (max-f64 (vec-norm2 y) (vec-norm2 p))))
                     (if (f64= c0 0.0)
                       (r/Ok (make-newtonout y p eval
                               (newton-converged? x eval m n k col-tol (solvectx-bc-tol ctx)) (fx+ iter 1)))
@@ -367,7 +421,7 @@
             (match step-opt
               ((r/None) (newton-loop ctx x y p eval (r/None) (r/None) nil 0 iter m k col-tol))
               ((r/Some dz)
-               (let ((c0 (vec-norm2 dz)) (sn (abd/bvp-max (vec-norm2 y) (vec-norm2 p))))
+               (let ((c0 (vec-norm2 dz)) (sn (max-f64 (vec-norm2 y) (vec-norm2 p))))
                  (if (f64= c0 0.0)
                    (if (newton-converged? x eval m n k col-tol (solvectx-bc-tol ctx))
                      (r/Ok (make-newtonout y p eval t (fx+ iter 1)))
@@ -378,14 +432,12 @@
   (def- make-checked-solution ((x f64-vec) (y f64-vec) (eval lob/CollocEval) (p f64-vec)
                                (rms f64-vec) (converged bool) (iters i64) (n i64))
       -> (r/Result BvpSolution str)
-    (match (lob/bvp-colloc-fnodes eval)
-      ((r/Err e) (r/Err e))
-      ((r/Ok fn)
-       (let ((mres (vec-max-abs rms 0 (f64-vec-len rms) 0.0)))
-         (if (and (abd/bvp-vec-finite? x) (abd/bvp-vec-finite? y) (abd/bvp-vec-finite? fn)
-               (abd/bvp-vec-finite? p) (abd/bvp-vec-finite? rms) (abd/bvp-finite? mres))
-           (r/Ok (make-bvpsolution x y fn p rms mres converged iters n))
-           (r/Err "bvp: nonfinite solution output"))))))
+    (let* ((fn (cert-eval-fnodes eval))
+           (mres (vec-max-abs rms 0 (f64-vec-len rms) 0.0)))
+      (if (and (abd/bvp-vec-finite? x) (abd/bvp-vec-finite? y) (abd/bvp-vec-finite? fn)
+            (abd/bvp-vec-finite? p) (abd/bvp-vec-finite? rms) (abd/bvp-finite? mres))
+        (r/Ok (make-bvpsolution x y fn p rms mres converged iters n))
+        (r/Err "bvp: nonfinite solution output"))))
 
   ;; Outer adaptive mesh refinement loop alternating Newton solves with 5-point Lobatto refinement.
   (def- mesh-loop ((ctx SolveCtx) (x f64-vec) (y f64-vec) (p f64-vec)
@@ -405,25 +457,22 @@
                 ((r/Err e) (r/Err e))
                 ((r/Ok rms)
                  (let* ((mres (vec-max-abs rms 0 (f64-vec-len rms) 0.0))
-                        (bc-ok (match (lob/bvp-colloc-res ev1)
-                                 ((r/Err _) nil)
-                                 ((r/Ok rv) (abd/bvp-f64-le? (max-bc-err rv (fx* m n) (fx+ (fx* m n) (fx+ n k))) bc-tol)))))
+                        (rv (cert-eval-res ev1))
+                        (bc-ok (le-f64? (max-bc-err rv (fx* m n) (fx+ (fx* m n) (fx+ n k))) bc-tol)))
                    (cond
-                     ((and n-conv bc-ok (abd/bvp-f64-le? mres tol))
+                     ((and n-conv bc-ok (le-f64? mres tol))
                       (make-checked-solution x y1 ev1 p1 rms t tot1 n))
                      ((or (not n-conv) (fx>= mesh-iter (solvectx-max-mesh ctx))
                         (fx>= tot1 (abd/bvp-limits-max-iter lim)))
                       (make-checked-solution x y1 ev1 p1 rms nil tot1 n))
                      (t
-                      (match (lob/bvp-colloc-fnodes ev1)
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok fn1)
-                         (match (lob/bvp-refine-mesh x y1 fn1 rms n tol (solvectx-max-nodes ctx) lim)
-                           ((r/Err _e) (make-checked-solution x y1 ev1 p1 rms nil tot1 n))
-                           ((r/Ok ref)
-                            (if (fx<= (abd/bvp-narrow (at ref 2)) 0)
-                              (make-checked-solution x y1 ev1 p1 rms nil tot1 n)
-                              (mesh-loop ctx (at ref 0) (at ref 1) p1 (fx+ mesh-iter 1) tot1))))))))))))))))))
+                      (let ((fn1 (cert-eval-fnodes ev1)))
+                        (match (lob/bvp-refine-mesh x y1 fn1 rms n tol (solvectx-max-nodes ctx) lim)
+                          ((r/Err _e) (make-checked-solution x y1 ev1 p1 rms nil tot1 n))
+                          ((r/Ok ref)
+                           (if (fx<= (abd/bvp-narrow (at ref 2)) 0)
+                             (make-checked-solution x y1 ev1 p1 rms nil tot1 n)
+                             (mesh-loop ctx (at ref 0) (at ref 1) p1 (fx+ mesh-iter 1) tot1)))))))))))))))))
 
   ;; Placeholder analytic ODE Jacobian callback used when solving with finite differences.
   (def- dummy-fjac ((_x f64) (_y f64-vec) (_p f64-vec)) -> (pair f64-vec f64-vec)
