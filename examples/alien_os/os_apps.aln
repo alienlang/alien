@@ -34,22 +34,23 @@
                          (os/os-exit 0 "app-cat: RO write and traversal denied")
                          (os/os-exit 2 "app-cat: PROOF FAILED"))))))))))
 
-  ;; Second half of app-pipe: the worker receives and reads, then main proves its handle is dead.
+  ;; Second half of app-pipe: the worker receives and reads using its own console grant, then main proves its handle is dead.
   (def- pipe-worker ((wctx os/AppCtx) (con any) (tx any) (f any)) -> os/OsProg
-    (let ((rx (os/os-bag-rx wctx "rx")))
-      (if (null rx) (no-grant "rx")
-        (os/os-let ((g (os/os-recv rx)))
-          (if (null g) (os/os-exit 2 "app-pipe: worker received nothing")
-            (os/os-let ((txt (os/os-read-frame g))
-                        (_ (os/os-println con (cat "  worker[" (os/appctx-role wctx) "] received " (os/framecap-handle g) ": " txt)))
-                        (_ (os/os-switch-role "main")))
-              (os/os-try (r1 (os/os-read-frame f))
-                (os/os-try (r2 (os/os-send-move tx f))
-                  (os/os-let ((_ (os/os-println con (cat "  sender re-read " (os/framecap-handle f) ": " (if (os/osres-ok r1) "ALLOWED" (os/osres-err r1)))))
-                              (_ (os/os-println con (cat "  sender re-send: " (if (os/osres-ok r2) "ALLOWED" (os/osres-err r2))))))
-                    (if (and (denied-p r1 "ERR_MOVED") (denied-p r2 "ERR_MOVED"))
-                      (os/os-exit 0 "app-pipe: use-after-move trapped")
-                      (os/os-exit 2 "app-pipe: PROOF FAILED")))))))))))
+    (let ((rx (os/os-bag-rx wctx "rx")) (wcon (os/os-bag-console wctx "console")))
+      (cond ((null rx) (no-grant "rx"))
+            ((null wcon) (no-grant "console"))
+            (t (os/os-let ((g (os/os-recv rx)))
+                 (if (null g) (os/os-exit 2 "app-pipe: worker received nothing")
+                   (os/os-let ((txt (os/os-read-frame g))
+                               (_ (os/os-println wcon (cat "  worker[" (os/appctx-role wctx) "] received " (os/framecap-handle g) ": " txt)))
+                               (_ (os/os-switch-role "main")))
+                     (os/os-try (r1 (os/os-read-frame f))
+                       (os/os-try (r2 (os/os-send-move tx f))
+                         (os/os-let ((_ (os/os-println con (cat "  sender re-read " (os/framecap-handle f) ": " (if (os/osres-ok r1) "ALLOWED" (os/osres-err r1)))))
+                                     (_ (os/os-println con (cat "  sender re-send: " (if (os/osres-ok r2) "ALLOWED" (os/osres-err r2))))))
+                           (if (and (denied-p r1 "ERR_MOVED") (denied-p r2 "ERR_MOVED"))
+                             (os/os-exit 0 "app-pipe: use-after-move trapped")
+                             (os/os-exit 2 "app-pipe: PROOF FAILED"))))))))))))
 
   ;; app-pipe: move a linear frame from the main role to the worker role across domains.
   (def- pipe-main ((ctx os/AppCtx)) -> os/OsProg
@@ -73,10 +74,20 @@
   (def- rows-list ((v any) (i i64) (acc (list any))) -> (list any)
     (if (or (not (vecp v)) (fx>= i (len v))) (reverse acc) (rows-list v (fx+ i 1) (cons (at v i) acc))))
 
-  ;; Parse the tick argument (1..1000000, default 25).
+  ;; Parse a bounded decimal integer in 1..1000000 without BigInt allocation, returning -1 on error.
+  (def- parse-ticks-loop ((a str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) (if (fx>= acc 1) acc -1)
+      (let ((d (fx- (byte a i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (let ((next (fx+ (fx* acc 10) d)))
+            (if (fx> next 1000000) -1 (parse-ticks-loop a (fx+ i 1) n next)))))))
+
+  ;; Parse the optional tick argument (1..1000000, default 25 when omitted, -1 when invalid).
   (def- ticks-arg ((ctx os/AppCtx)) -> i64
-    (let* ((a (os/os-arg-or ctx 0 "25")) (n (if (s/digits-p a) (string-to-number a) 0)))
-      (if (and (fixnump n) (fx>= n 1) (fx<= n 1000000)) n 25)))
+    (let ((xs (os/appctx-args ctx)))
+      (if (null xs) 25
+        (let ((a (car xs)))
+          (if (fx= (len a) 0) -1 (parse-ticks-loop a 0 (len a) 0))))))
 
   ;; app-monitor: domain lifecycle health, virtual clock and a timer, through ClockCap + InspectCap + ConsoleCap.
   (def- monitor-main ((ctx os/AppCtx)) -> os/OsProg
@@ -85,6 +96,7 @@
       (cond ((null clock) (no-grant "clock"))
             ((null insp) (no-grant "inspect"))
             ((null con) (no-grant "console"))
+            ((fx< n 1) (os/os-exit 1 (cat "ERR_ARG: ticks must be an integer in 1..1000000 (got " (os/os-arg-or ctx 0 "") ")")))
             (t (os/os-let ((rows (os/os-inspect-domains insp))
                            (t0 (os/os-now clock))
                            (tm (os/os-timer clock n))

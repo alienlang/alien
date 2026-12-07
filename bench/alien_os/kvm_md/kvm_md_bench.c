@@ -125,9 +125,11 @@ static void load_aos(const char *elf, const char *offsets) {
     Elf64_Ehdr eh;
     Elf64_Phdr ph;
     if (pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh || memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
-        eh.e_machine != EM_X86_64 || eh.e_phoff != sizeof eh ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_X86_64 || eh.e_phnum == 0 ||
+        eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phoff != sizeof eh ||
         pread(fd, &ph, sizeof ph, (off_t)eh.e_phoff) != (ssize_t)sizeof ph || ph.p_type != PT_LOAD ||
-        ph.p_offset != 0 || ph.p_filesz > (uint64_t)st.st_size || ph.p_filesz > G_AOS_HI - G_AOS) {
+        ph.p_offset != 0 || ph.p_filesz == 0 || ph.p_filesz > (uint64_t)st.st_size ||
+        ph.p_filesz > G_AOS_HI - G_AOS) {
         fprintf(stderr, "kvm_md_bench: bad Alien-S image %s\n", elf);
         exit(1);
     }
@@ -254,11 +256,38 @@ typedef struct {
     int kvm, vm, vcpu[2];
     uint8_t *mem;
     struct kvm_run *run[2];
+    size_t run_size;
     uint64_t tsc_khz;
     int pcid, invpcid, smep;
 } VM;
-static VM vmg;
+static VM vmg = {-1, -1, {-1, -1}, NULL, {NULL, NULL}, 0, 0, 0, 0, 0};
 static const char *kvm_skip_reason;
+
+static void guest_close(VM *g) {
+    for (int c = 0; c < 2; ++c) {
+        if (g->run[c] && g->run[c] != MAP_FAILED) munmap(g->run[c], g->run_size);
+        if (g->vcpu[c] >= 0) close(g->vcpu[c]);
+        g->run[c] = NULL;
+        g->vcpu[c] = -1;
+    }
+    if (g->vm >= 0) close(g->vm), g->vm = -1;
+    if (g->mem && g->mem != MAP_FAILED) munmap(g->mem, G_MEM_SIZE), g->mem = NULL;
+    if (g->kvm >= 0) close(g->kvm), g->kvm = -1;
+    g->run_size = 0;
+}
+
+static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd) {
+    for (uint32_t n = 128; n <= 4096; n *= 2) {
+        struct kvm_cpuid2 *cpuid = calloc(1, sizeof *cpuid + n * sizeof(struct kvm_cpuid_entry2));
+        if (!cpuid) die("calloc");
+        cpuid->nent = n;
+        if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, cpuid) == 0) return cpuid;
+        if (errno != E2BIG) die("KVM_GET_SUPPORTED_CPUID");
+        free(cpuid);
+    }
+    fprintf(stderr, "kvm_md_bench: KVM_GET_SUPPORTED_CPUID exceeds 4096 entries\n");
+    exit(1);
+}
 
 typedef struct {
     uint32_t status, dfsel, drvsel, qsel, qnum, ready, isr;
@@ -372,8 +401,9 @@ static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
     g->vcpu[c] = ioctl(g->vm, KVM_CREATE_VCPU, c);
     if (g->vcpu[c] < 0) return kvm_skip_reason = "KVM_CREATE_VCPU failed (need 2 vCPUs)", -1;
     int msz = ioctl(g->kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-    if (msz <= 0) die("KVM_GET_VCPU_MMAP_SIZE");
-    g->run[c] = mmap(NULL, (size_t)msz, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu[c], 0);
+    if (msz <= 0 || (size_t)msz < sizeof(*g->run[c])) die("KVM_GET_VCPU_MMAP_SIZE");
+    g->run_size = (size_t)msz;
+    g->run[c] = mmap(NULL, g->run_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu[c], 0);
     if (g->run[c] == MAP_FAILED) die("mmap kvm_run");
     if (ioctl(g->vcpu[c], KVM_SET_CPUID2, cpuid)) die("KVM_SET_CPUID2");
     vcpu_sregs(g, c, 0);
@@ -403,29 +433,41 @@ static int vcpu_setup(VM *g, int c, struct kvm_cpuid2 *cpuid, uint64_t xcr0) {
 
 static int guest_open(VM *g) {
     memset(g, 0, sizeof *g);
+    g->kvm = g->vm = g->vcpu[0] = g->vcpu[1] = -1;
     if (KMD_SANITIZED) return kvm_skip_reason = "sanitizer build (Ring-0 code cannot call the sanitizer runtime)", -1;
     if ((uintptr_t)kmd_kstart0 < G_IMG_LO || (uintptr_t)kmd_kstart0 >= G_IMG_HI)
         return kvm_skip_reason = "executable not linked -no-pie at 0x400000", -1;
     if (__stop_guest_user - __start_guest_user > 8192) return kvm_skip_reason = "user code exceeds 2 pages", -1;
     g->kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
     if (g->kvm < 0) return kvm_skip_reason = "/dev/kvm not available", -1;
-    if (ioctl(g->kvm, KVM_GET_API_VERSION, 0) != 12) return kvm_skip_reason = "KVM API version != 12", -1;
-    if (ioctl(g->kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0)
-        return kvm_skip_reason = "KVM_CAP_IRQCHIP unavailable", -1;
+    if (ioctl(g->kvm, KVM_GET_API_VERSION, 0) != 12) {
+        kvm_skip_reason = "KVM API version != 12";
+        goto skip;
+    }
+    if (ioctl(g->kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0) {
+        kvm_skip_reason = "KVM_CAP_IRQCHIP unavailable";
+        goto skip;
+    }
     g->vm = ioctl(g->kvm, KVM_CREATE_VM, 0);
-    if (g->vm < 0) return kvm_skip_reason = "KVM_CREATE_VM failed", -1;
+    if (g->vm < 0) {
+        kvm_skip_reason = "KVM_CREATE_VM failed";
+        goto skip;
+    }
     g->mem = mmap(NULL, G_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
     if (g->mem == MAP_FAILED) die("mmap guest memory");
     struct kvm_userspace_memory_region region = {0, 0, 0, G_MEM_SIZE, (uint64_t)(uintptr_t)g->mem};
     if (ioctl(g->vm, KVM_SET_USER_MEMORY_REGION, &region)) die("KVM_SET_USER_MEMORY_REGION");
-    if (ioctl(g->vm, KVM_CREATE_IRQCHIP, 0)) return kvm_skip_reason = "KVM_CREATE_IRQCHIP failed", -1;
-    if (guest_image(g->mem)) return kvm_skip_reason = "executable segments outside the guest image window", -1;
+    if (ioctl(g->vm, KVM_CREATE_IRQCHIP, 0)) {
+        kvm_skip_reason = "KVM_CREATE_IRQCHIP failed";
+        goto skip;
+    }
+    if (guest_image(g->mem)) {
+        kvm_skip_reason = "executable segments outside the guest image window";
+        goto skip;
+    }
     memcpy(g->mem + G_AOS, aos.bytes, aos.size);
     guest_static(g->mem);
-    struct kvm_cpuid2 *cpuid = calloc(1, sizeof *cpuid + 256 * sizeof(struct kvm_cpuid_entry2));
-    if (!cpuid) die("calloc");
-    cpuid->nent = 256;
-    if (ioctl(g->kvm, KVM_GET_SUPPORTED_CPUID, cpuid)) die("KVM_GET_SUPPORTED_CPUID");
+    struct kvm_cpuid2 *cpuid = get_supported_cpuid(g->kvm);
     uint64_t xcr0 = 3;
     int strip_pcid = getenv("KMD_NO_PCID") && *getenv("KMD_NO_PCID") == '1'; /* test aid: a CPU without PCID */
     for (uint32_t i = 0; i < cpuid->nent; ++i) {
@@ -437,11 +479,17 @@ static int guest_open(VM *g) {
         if (e->function == 7 && e->index == 0) g->invpcid = (e->ebx >> 10) & 1, g->smep = (e->ebx >> 7) & 1;
     }
     for (int c = 0; c < 2; ++c)
-        if (vcpu_setup(g, c, cpuid, xcr0)) return free(cpuid), -1;
+        if (vcpu_setup(g, c, cpuid, xcr0)) {
+            free(cpuid);
+            goto skip;
+        }
     free(cpuid);
     long khz = ioctl(g->vcpu[0], KVM_GET_TSC_KHZ, 0);
     g->tsc_khz = khz > 0 ? (uint64_t)khz : 0;
     return 0;
+skip:
+    guest_close(g);
+    return -1;
 }
 
 /* ---- Virtio-mmio block device (version 2, one queue, 64 sectors of RAM disk) ---- */
@@ -601,17 +649,21 @@ static void vcpu_start(int c, uint64_t rip, uint64_t rdi, uint64_t rsi) {
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    int cpu, pending, done;
+    int cpu, pending, done, quit;
     uint64_t rip, rdi;
     Exit x;
-} t1 = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, {{0}, {0}, 0}};
+} t1 = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, 0, {{0}, {0}, 0}};
 
 static void *vcpu1_main(void *arg) {
     (void)arg;
     pin_self(t1.cpu);
     for (;;) {
         pthread_mutex_lock(&t1.mu);
-        while (!t1.pending) pthread_cond_wait(&t1.cv, &t1.mu);
+        while (!t1.pending && !t1.quit) pthread_cond_wait(&t1.cv, &t1.mu);
+        if (t1.quit) {
+            pthread_mutex_unlock(&t1.mu);
+            break;
+        }
         t1.pending = 0;
         uint64_t rip = t1.rip, rdi = t1.rdi;
         pthread_mutex_unlock(&t1.mu);
@@ -626,6 +678,13 @@ static void *vcpu1_main(void *arg) {
         pthread_mutex_unlock(&t1.mu);
     }
     return NULL;
+}
+
+static void t1_stop(void) {
+    pthread_mutex_lock(&t1.mu);
+    t1.quit = 1;
+    pthread_cond_broadcast(&t1.cv);
+    pthread_mutex_unlock(&t1.mu);
 }
 
 static void t1_launch(uint64_t rip, uint64_t rdi) {
@@ -786,10 +845,10 @@ static Exit guest_exec(const Run *rn, int64_t n, uint64_t *wall_ns) {
     if (is_smp(rn->w)) {
         if (rn->w == W_SMP_POLL) t1_launch((uint64_t)(uintptr_t)kmd_pollsrv1, XD(7));
         else t1_launch((uint64_t)(uintptr_t)kmd_kstart1, G_TCB_A2);
-        volatile uint64_t *ready = (volatile uint64_t *)(vmg.mem + (rn->w == W_SMP_POLL ? G_PCPU1 + PC_DESC
-                                                                                         : FRAME(F_ADATA) + 64));
+        uint64_t *ready = (uint64_t *)(vmg.mem + (rn->w == W_SMP_POLL ? G_PCPU1 + PC_DESC
+                                                                      : FRAME(F_ADATA) + 64));
         int64_t t0 = now_ns();
-        while (*ready == 0)
+        while (__atomic_load_n(ready, __ATOMIC_ACQUIRE) == 0)
             if (now_ns() - t0 > 5000000000LL) {
                 fprintf(stderr, "kvm_md_bench: vCPU 1 did not start\n");
                 exit(1);
@@ -1262,5 +1321,13 @@ int main(int argc, char **argv) {
             emit("linux", linux_arms[l].workload, linux_arms[l].name, round, ln, linux_arms[l].ops, r);
         }
     }
+    if (kvm_ok) {
+        t1_stop();
+        if (pthread_join(th, NULL)) die("pthread_join");
+        guest_close(&vmg);
+    }
+    free(sip_mem);
+    free(sip_pool);
+    munmap(aos.bytes, aos.size);
     return 0;
 }
