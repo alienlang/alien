@@ -5,6 +5,7 @@
 
 (module exp.touch.aot_arm64_opt
   (import exp.touch.fe :as fe)
+  (import exp.touch.proto_ids :as p)
   (export fold-expr expr-has-self-tail? expr-has-call? pow2-shift)
 
   ;; Return shift k in 1..12 iff v == 2^k, else -1.
@@ -35,15 +36,20 @@
   (def- small-const? ((v i64)) -> bool
     (and (>= v -1073741823) (<= v 1073741823)))
 
+  ;; Folds a small-operand arithmetic result only inside I_MOB: an out-of-range product such as
+  ;; (* 536870912 536870912) stays a runtime op so it still traps AM_ERR_OVERFLOW like the VM.
+  (def- fold-arith ((v i64) (op str) (l fe/MirExpr) (r fe/MirExpr)) -> fe/MirExpr
+    (if (p/am-i-mob-in-range v) (fe/MEInt v) (fe/MEBinOp op l r)))
+
   (def- fold-binop ((op str) (l fe/MirExpr) (r fe/MirExpr)) -> fe/MirExpr
     (match l
       ((fe/MEInt a)
        (match r
          ((fe/MEInt b)
           (cond
-            ((and (equal op "+") (small-const? a) (small-const? b)) (fe/MEInt (+ a b)))
-            ((and (equal op "-") (small-const? a) (small-const? b)) (fe/MEInt (- a b)))
-            ((and (equal op "*") (small-const? a) (small-const? b)) (fe/MEInt (* a b)))
+            ((and (equal op "+") (small-const? a) (small-const? b)) (fold-arith (+ a b) op l r))
+            ((and (equal op "-") (small-const? a) (small-const? b)) (fold-arith (- a b) op l r))
+            ((and (equal op "*") (small-const? a) (small-const? b)) (fold-arith (* a b) op l r))
             ((equal op "<") (fe/MEBool (< a b)))
             ((equal op "<=") (fe/MEBool (<= a b)))
             ((equal op ">") (fe/MEBool (> a b)))
