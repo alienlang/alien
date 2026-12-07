@@ -368,14 +368,33 @@
 ;; Remove a previous output or MIR dump before emitting so a failed build never leaves stale files.
 (def xa-os-kmd-clear-file ((path str)) -> nil (!fs-ro !fs-rw)
   (if (sys-lstat path)
-    (progn
-      (sys-unlink path)
-      (if (sys-lstat path) (error (cat "cannot remove stale file: " path)))))
+    (if (or (not (eq (sys-unlink path) t)) (sys-lstat path))
+      (error (cat "cannot remove stale file: " path))))
   nil)
 
+;; Unlink all K3 emitter outputs so a failed run never leaves partial artifacts behind.
+(def xa-os-kmd-clear-outputs ((out str) (offsets str)) -> nil (!fs-ro !fs-rw)
+  (xa-os-kmd-clear-file out)
+  (xa-os-kmd-clear-file offsets)
+  (xa-os-kmd-clear-file (cat out ".x64.mir"))
+  (xa-os-kmd-clear-file (cat out ".a64.mir"))
+  (xa-os-kmd-clear-file (cat out ".map"))
+  (xa-os-kmd-clear-file (cat out ".S"))
+  nil)
+
+;; Return the trailing path component after the last slash for scratch-local .incbin directives.
+(def xa-os-kmd-basename-loop (path idx last)
+  (if (>= idx (len path))
+    (sub path (+ last 1) (len path))
+    (xa-os-kmd-basename-loop path (+ idx 1) (if (= (byte path idx) 47) idx last))))
+
+;; Extract the file basename from a full or relative path.
+(def xa-os-kmd-basename (path)
+  (xa-os-kmd-basename-loop path 0 -1))
+
 ;; Fail unless the bounded strict verifier checks every routine in the freshly emitted target dump.
-(def xa-os-kmd-verify-dump ((path str) (count i64)) -> nil !exec
-  (let* ((r (sys-exec (list "timeout" "-k" "2" "120" "./build/alien-ir-verify" "--air-file" path "--strict-unpriv") ""))
+(def xa-os-kmd-verify-dump ((verifier str) (path str) (count i64)) -> nil !exec
+  (let* ((r (sys-exec (list "timeout" "-k" "2" "120" verifier "--air-file" path "--strict-unpriv") ""))
          (marker (cat " air-file=" path " air_fns=0 mir_fns=" (str count) " mir_insts=")))
     (if (or (not (= (at r 0) 0)) (not (= (string-find (at r 1) "IR-VERIFY PASS (" 0) 0))
           (< (string-find (at r 1) marker 0) 0))
@@ -539,17 +558,40 @@
     m))
 
 ;; Gate the executable on every routine from its own MIR and the corresponding AArch64 module.
-(def xa-os-kmd-check-mir (out routines labels dump) (!fs-ro !fs-rw !exec)
+(def xa-os-kmd-check-mir (out routines labels dump verifier) (!fs-ro !fs-rw !exec)
   (let* ((x64 (cat out ".x64.mir"))
          (a64 (cat out ".a64.mir"))
          (n (xa-list-len routines)))
     (xa-os-kmd-clear-file x64)
     (xa-os-kmd-clear-file a64)
-    (if (not (sys-stat "./build/alien-ir-verify")) (error "build/alien-ir-verify not found"))
+    (if (not (sys-stat verifier)) (error (cat "K3 verifier not found: " verifier)))
     (write-file x64 dump)
     (xa-os-s-dump-a64-mir (xa-os-kmd-opt-a64 routines) labels a64)
-    (xa-os-kmd-verify-dump x64 n)
-    (xa-os-kmd-verify-dump a64 n)))
+    (xa-os-kmd-verify-dump verifier x64 n)
+    (xa-os-kmd-verify-dump verifier a64 n)))
+
+;; Emit .globl/.type/.set wrapper stanzas for every K3 leaf with strictly increasing in-blob offsets.
+(def xa-os-kmd-leaf-symbols (routines labels prev end acc)
+  (if (null routines)
+    acc
+    (let* ((name (car (xa-air-rt-parse-routine-hdr (car routines))))
+           (addr (xa-lbl-get-val name labels)))
+      (if (or (null addr) (<= addr prev) (>= addr end))
+        (error (cat "K3 leaf missing or out of order in ELF text: " name))
+        (xa-os-kmd-leaf-symbols (cdr routines) labels addr end
+          (cat acc ".globl " name "\n.type " name ", @function\n.set " name
+               ", .Lkmd_typed_blob + " (str (- addr 4194304)) "\n"))))))
+
+;; Emit the authoritative leaf symbol-offset map in exact codegen order with strictly increasing offsets.
+(def xa-os-kmd-leaf-map (routines labels prev end acc)
+  (if (null routines)
+    acc
+    (let* ((name (car (xa-air-rt-parse-routine-hdr (car routines))))
+           (addr (xa-lbl-get-val name labels)))
+      (if (or (null addr) (<= addr prev) (>= addr end))
+        (error (cat "K3 leaf missing or out of order in ELF map: " name))
+        (xa-os-kmd-leaf-map (cdr routines) labels addr end
+          (cat acc name " " (str (- addr 4194304)) "\n"))))))
 
 ;; Import the shared CapSlot declaration, not the unrelated S1 self-test routines.
 (def xa-os-kmd-cap-layout (forms)
@@ -558,23 +600,41 @@
     ((and (eq (caar forms) 'struct-layout) (eq (cadr (car forms)) 'CapSlot)) (car forms))
     (t (xa-os-kmd-cap-layout (cdr forms)))))
 
-;; Emit the verified multi-domain kernel image and the offsets used to bind its handlers.
-(def xa-os-kmd-emit (out offsets mode) (!fs-ro !fs-rw !exec)
+;; Emit the verified multi-domain kernel image, authoritative .map/.S wrapper, and handler offsets.
+(def xa-os-kmd-emit-verified (out offsets mode verifier) (!fs-ro !fs-rw !exec !try)
   (if (not (equal mode "inline-opt-align")) (error "K3 requires the inline-opt-align runner mode"))
-  (xa-os-kmd-clear-file out)
-  (xa-os-kmd-clear-file offsets)
-  (xa-os-kmd-clear-file (cat out ".x64.mir"))
-  (xa-os-kmd-clear-file (cat out ".a64.mir"))
-  (let* ((src (cons (xa-os-kmd-cap-layout (xa-os-s-kernel-mod-src)) (xa-os-kmd-handlers)))
-         (routines (xa-air-rt-s-expand-mod src))
-         (m (xa-os-kvm-build-mod routines mode))
-         (labels (xa-os-s-build-labels routines (map)))
-         (compiled (xa-os-kmd-compile-x64 m labels))
-         (_ (xa-os-kmd-check-mir out routines labels (cdr compiled)))
-         (ir (xa-os-kvm-flatten (car compiled) t nil))
-         (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
-         (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
-         (core (xa-emit-elf-core (append entry ir trap) nil 0)))
-    (xa-write-elf-raw out (cons (nth 1 core) (car core)))
-    (write-file offsets (xa-os-kvm-offsets routines (nth 4 core) ""))
-    "ok"))
+  (xa-os-kmd-clear-outputs out offsets)
+  (let ((res (xa-try (lambda ()
+                       (let* ((src (cons (xa-os-kmd-cap-layout (xa-os-s-kernel-mod-src)) (xa-os-kmd-handlers)))
+                              (routines (xa-air-rt-s-expand-mod src))
+                              (m (xa-os-kvm-build-mod routines mode))
+                              (labels (xa-os-s-build-labels routines (map)))
+                              (compiled (xa-os-kmd-compile-x64 m labels))
+                              (_ (xa-os-kmd-check-mir out routines labels (cdr compiled) verifier))
+                              (ir (xa-os-kvm-flatten (car compiled) t nil))
+                              (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+                              (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
+                              (core (xa-emit-elf-core (append entry ir trap) nil 0))
+                              (ftbl (nth 4 core))
+                              (first (xa-lbl-get-val "_start" ftbl))
+                              (end (xa-lbl-get-val "rt_prim_oob" ftbl))
+                              (syms (xa-os-kmd-leaf-symbols routines ftbl first end ""))
+                              (lmap (xa-os-kmd-leaf-map routines ftbl first end ""))
+                              (bname (xa-os-kmd-basename out)))
+                         (xa-write-elf-raw out (cons (nth 1 core) (car core)))
+                         (write-file offsets (xa-os-kvm-offsets routines ftbl ""))
+                         (write-file (cat out ".map") lmap)
+                         (write-file (cat out ".S")
+                           (cat ".section .kmd_typed,\"ax\",@progbits\n.p2align 5\n.Lkmd_typed_blob:\n"
+                                ".incbin \"" bname "\"\n" syms
+                                ".section .note.GNU-stack,\"\",@progbits\n"))
+                         "ok")))))
+    (if (eq (at res 0) 'ok)
+      (at res 1)
+      (progn
+        (xa-os-kmd-clear-outputs out offsets)
+        (error (at res 1))))))
+
+;; Emit the verified multi-domain kernel image using the default repository-root verifier path.
+(def xa-os-kmd-emit (out offsets mode) (!fs-ro !fs-rw !exec !try)
+  (xa-os-kmd-emit-verified out offsets mode "./build/alien-ir-verify"))
