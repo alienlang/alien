@@ -3178,7 +3178,7 @@ pub fn xrt_compression_jobs(cfg: Val) -> Val {
     ]
 }
 
-/// Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+/// Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
 pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
     let repo = cfg.get("repo");
     let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
