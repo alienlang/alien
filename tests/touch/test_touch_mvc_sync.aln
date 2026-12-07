@@ -143,6 +143,309 @@
     (let ((sse (next-client-sse cid db-gen)))
       (drain-n cid (- n 1) db-gen (apply-sse st sse)))))
 
+;; True iff ev is SyncInvalid.
+(def- sync-invalid-p ((ev mmvc/TouchSyncEvent)) -> bool
+  (match ev ((mmvc/SyncInvalid _) t) (_ nil)))
+
+;; True iff ev is SyncKeepalive.
+(def- sync-keepalive-p ((ev mmvc/TouchSyncEvent)) -> bool
+  (match ev ((mmvc/SyncKeepalive) t) (_ nil)))
+
+;; True iff ev is SyncRevoked.
+(def- sync-revoked-p ((ev mmvc/TouchSyncEvent)) -> bool
+  (match ev ((mmvc/SyncRevoked) t) (_ nil)))
+
+;; True iff ev is SyncResync matching channel ch and min-seq ms.
+(def- sync-resync-eq-p ((ev mmvc/TouchSyncEvent) (ch str) (ms i64)) -> bool
+  (match ev ((mmvc/SyncResync c m) (and (equal c ch) (fx= m ms))) (_ nil)))
+
+;; True iff ev is SyncOp matching all six wire fields.
+(def- sync-op-eq-p ((ev mmvc/TouchSyncEvent) (ch str) (sq i64) (gn i64) (act str) (tgt str) (pl str)) -> bool
+  (match ev
+    ((mmvc/SyncOp c s g a t0 h)
+     (and (equal c ch) (fx= s sq) (fx= g gn) (equal a act) (equal t0 tgt) (equal h pl)))
+    (_ nil)))
+
+;; Verify CRLF/LF valid framing and reject malformed CR, blank-line, duplicate-header, and NUL frames.
+(def- test-sse-framing-adversarial () -> bool
+  (let* ((op-json "{\"ch\":\"alienpic:feed\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"ok\"}")
+         (crlf-op (cat "event: mvc-op\r\nid: 1-1\r\ndata: " op-json "\r\n\r\n"))
+         (crlf-rs "event: mvc-resync\r\ndata: {\"ch\":\"alienpic:feed\",\"min_seq\":7}\r\n\r\n")
+         (crlf-rv "event: mvc-revoked\r\ndata: {}\r\n\r\n")
+         (crlf-ka ": keepalive\r\n\r\n")
+         (multiline-op
+           (cat "event:mvc-op\r\nretry: 3000\r\nid:1-1\r\n"
+                "data: {\"ch\":\"alienpic:feed\",\"seq\":1,\"gen\":1,\r\n"
+                "data: \"a\":\"update\",\"t\":\"u-1\",\"h\":\"ok\"}\r\n\r\n"))
+         (ok-valid
+           (and (chk "valid CRLF mvc-op"
+                     (sync-op-eq-p (mmvc/parse-mvc-sse-frame crlf-op) "alienpic:feed" 1 1 "update" "u-1" "ok"))
+                (chk "valid CRLF mvc-resync"
+                     (sync-resync-eq-p (mmvc/parse-mvc-sse-frame crlf-rs) "alienpic:feed" 7))
+                (chk "valid CRLF mvc-revoked" (sync-revoked-p (mmvc/parse-mvc-sse-frame crlf-rv)))
+                (chk "valid CRLF keepalive" (sync-keepalive-p (mmvc/parse-mvc-sse-frame crlf-ka)))
+                (chk "valid multiline data + retry + no-space"
+                     (sync-op-eq-p (mmvc/parse-mvc-sse-frame multiline-op) "alienpic:feed" 1 1 "update" "u-1" "ok"))))
+         (bad-frames
+           (list
+             (cons "empty frame" "")
+             (cons "blank lines only" "\n\n")
+             (cons "bare CR line endings" "event: mvc-revoked\rdata: {}\r\r")
+             (cons "truncated final CRLF" "event: mvc-revoked\r\ndata: {}\r\n\r")
+             (cons "double CR before LF" "event: mvc-revoked\r\r\ndata: {}\r\n\r\n")
+             (cons "reversed LF+CR" "event: mvc-revoked\n\rdata: {}\n\n")
+             (cons "embedded bare CR smuggling" "event: mvc-revoked\ndata: {}\rgarbage\n\n")
+             (cons "missing blank terminator LF" "event: mvc-revoked\ndata: {}\n")
+             (cons "missing blank terminator CRLF" "event: mvc-revoked\r\ndata: {}\r\n")
+             (cons "unterminated frame no EOL" "event: mvc-revoked\ndata: {}")
+             (cons "unterminated keepalive" ": keepalive\n")
+             (cons "internal blank line" "event: mvc-revoked\n\ndata: {}\n\n")
+             (cons "leading blank line" "\nevent: mvc-revoked\ndata: {}\n\n")
+             (cons "extra trailing blank line" "event: mvc-revoked\ndata: {}\n\n\n")
+             (cons "multi-frame smuggling" (cat "event: mvc-op\nid: 1-1\ndata: " op-json "\n\nevent: mvc-revoked\ndata: {}\n\n"))
+             (cons "duplicate event header" "event: mvc-op\nevent: mvc-revoked\ndata: {}\n\n")
+             (cons "duplicate id header" (cat "event: mvc-op\nid: 1-1\nid: 1-1\ndata: " op-json "\n\n"))
+             (cons "mismatched SSE id vs gen-seq" (cat "event: mvc-op\nid: 1-99\ndata: " op-json "\n\n"))
+             (cons "unknown SSE field" "event: mvc-revoked\nfoo: bar\ndata: {}\n\n")
+             (cons "negative retry field" "event: mvc-revoked\nretry: -5\ndata: {}\n\n")
+             (cons "mvc-revoked missing data line" "event: mvc-revoked\n\n")
+             (cons "raw NUL byte in frame" (cat "event: mvc-revoked\ndata: {}\n" (bytes-byte 0) "\n"))
+             (cons "invalid UTF-8 in frame" (cat ": " (bytes-byte 255) "\n\n"))
+             (cons "invalid mvc-op action"
+                   "event: mvc-op\nid: 1-1\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1,\"gen\":1,\"a\":\"eval\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "extra JSON key in mvc-revoked" "event: mvc-revoked\ndata: {\"x\":1}\n\n"))))
+    (and ok-valid (check-all-invalid-frames bad-frames))))
+
+;; Verify every labeled malformed SSE frame yields SyncInvalid.
+(def- check-all-invalid-frames ((xs (list (pair str str)))) -> bool
+  (if (null xs)
+    t
+    (let ((item (car xs)))
+      (and (chk (cat "reject SSE: " (car item)) (sync-invalid-p (mmvc/parse-mvc-sse-frame (cdr item))))
+           (check-all-invalid-frames (cdr xs))))))
+
+;; Verify every labeled malformed AlienPicDelta payload yields res/None.
+(def- check-all-bad-deltas ((xs (list (pair str str)))) -> bool
+  (if (null xs)
+    t
+    (let ((item (car xs)))
+      (and (chk (cat "reject delta: " (car item)) (res/none-p (mmvc/decode-alienpic-delta (cdr item))))
+           (check-all-bad-deltas (cdr xs))))))
+
+;; Verify escaped quotes/backslashes/HTML entities round-trip cleanly and truncated/malformed JSON fails closed.
+(def- test-json-escapes-and-truncation () -> bool
+  (let* ((tricky-body "It's \"quoted\" \\path\\n\t&quot;&amp;&lt;tag&gt;</span> \"k\":\"evil\",\"v\":999")
+         (d-tricky (mmvc/make-alienpicdelta "comment" 13 4 -1 tricky-body))
+         (raw-rt (mmvc/decode-alienpic-delta (mmvc/encode-alienpic-delta d-tricky)))
+         (sse-rt (ms/stream-op->sse-bytes (make-delta-op 1 d-tricky) 1))
+         (ev-rt (mmvc/parse-mvc-sse-frame sse-rt))
+         (frag-rt (match ev-rt ((mmvc/SyncOp _ _ _ _ _ pl) (mmvc/decode-alienpic-delta pl)) (_ (res/None))))
+         ;; Escaped backslash immediately before closing quote and literal \\u0000 (not NUL).
+         (bs-json "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":0,\"b\":\"trail\\\\ and \\\\u0000\"}")
+         (bs-dec (mmvc/decode-alienpic-delta bs-json))
+         ;; Key-spoofing inside string field before real keys + unicode escapes.
+         (spoof-json "{\"b\":\"\\\"k\\\":\\\"evil\\\",\\\"v\\\":999 \\u003c\\uD83D\\uDE80\",\"k\":\"comment\",\"p\":7,\"u\":9,\"v\":2}")
+         (spoof-dec (mmvc/decode-alienpic-delta spoof-json))
+         (bad-deltas
+           (list
+             (cons "truncated string EOF" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"abc")
+             (cons "escaped quote at EOF" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"abc\\\"")
+             (cons "trailing backslash at EOF" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"abc\\")
+             (cons "triple backslash quote EOF" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"abc\\\\\\\"")
+             (cons "missing closing brace" "{\"k\":\"like\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"\"")
+             (cons "trailing garbage after object" "{\"k\":\"like\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"\"}xyz")
+             (cons "duplicate JSON keys" "{\"k\":\"like\",\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"\"}")
+             (cons "unknown escape \\x" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"\\x41\"}")
+             (cons "invalid \\uZZZZ escape" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"\\uZZZZ\"}")
+             (cons "lone high surrogate" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"\\uD83D\"}")
+             (cons "escaped NUL \\u0000" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"a\\u0000b\"}")
+             (cons "raw newline in string" "{\"k\":\"comment\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"a\nb\"}")
+             (cons "over-deep nesting" "{\"k\":\"like\",\"p\":1,\"u\":2,\"v\":1,\"b\":[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]}")
+             (cons "extra JSON key" "{\"k\":\"like\",\"p\":1,\"u\":2,\"v\":1,\"b\":\"\",\"x\":0}")
+             (cons "HTML tag injection in span"
+                   "<span>{&quot;k&quot;:&quot;like&quot;,&quot;p&quot;:1,&quot;u&quot;:2,&quot;v&quot;:1,&quot;b&quot;:&quot;&quot;}</span><script>x</script><span></span>")
+             (cons "truncated HTML span JSON" "<span>{&quot;k&quot;:&quot;like</span>")))
+         (bad-sse-json
+           (list
+             (cons "SSE truncated string"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"abc\\\"\n\n")
+             (cons "SSE duplicate key"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1,\"seq\":2,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "SSE escaped NUL in h"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"a\\u0000b\"}\n\n")
+             (cons "SSE raw newline in string"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"a\ndata: b\"}\n\n"))))
+    (and (chk "raw JSON delta round-trip with quotes/backslashes/entities/apostrophe"
+              (match raw-rt
+                ((res/Some d)
+                 (and (equal (mmvc/alienpicdelta-kind d) "comment")
+                      (fx= (mmvc/alienpicdelta-value d) -1)
+                      (equal (mmvc/alienpicdelta-body d) tricky-body)))
+                ((res/None) nil)))
+         (chk "SafeHtmlFragment + SSE round-trip preserves apostrophe &#x27; & escapes"
+              (match frag-rt
+                ((res/Some d) (equal (mmvc/alienpicdelta-body d) tricky-body))
+                ((res/None) nil)))
+         (chk "trailing double backslash + literal \\u0000 decoded cleanly"
+              (match bs-dec
+                ((res/Some d) (equal (mmvc/alienpicdelta-body d) "trail\\ and \\u0000"))
+                ((res/None) nil)))
+         (chk "key-spoofing inside string body ignored + surrogate pair decoded"
+              (let ((expected-spoof
+                      (cat "\"k\":\"evil\",\"v\":999 <"
+                           (bytes-concat (list (bytes-byte 240) (bytes-byte 159)
+                                               (bytes-byte 154) (bytes-byte 128))))))
+                (match spoof-dec
+                  ((res/Some d)
+                   (and (equal (mmvc/alienpicdelta-kind d) "comment")
+                        (fx= (mmvc/alienpicdelta-photo-id d) 7)
+                        (fx= (mmvc/alienpicdelta-value d) 2)
+                        (equal (mmvc/alienpicdelta-body d) expected-spoof)))
+                  ((res/None) nil))))
+         (check-all-bad-deltas bad-deltas)
+         (check-all-invalid-frames bad-sse-json))))
+
+;; Verify integer overflow, negative/zero bounds, floats, and BigInts fail closed across SSE, delta, and cursor.
+(def- test-integer-overflow-adversarial () -> bool
+  (let* ((max-s (mmvc/TOUCH-SYNC-MAX-SEQ))
+         (max-str (str max-s))
+         (ok-max-sse
+           (cat "event: mvc-op\nid: " max-str "-" max-str "\ndata: {\"ch\":\"alienpic:feed\",\"seq\":"
+                max-str ",\"gen\":" max-str ",\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n"))
+         (bad-sse-ints
+           (list
+             (cons "seq == 0"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":0,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "seq < 0"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":-1,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "seq == 2^52 overflow"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":4503599627370496,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "seq == 2^60 fixnum overflow"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1152921504606846976,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "seq == INT64_MAX"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":9223372036854775807,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "seq == BigInt"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":99999999999999999999999999999,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "seq float 1.5"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1.5,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "seq leading zero 01"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":01,\"gen\":1,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "gen == 0"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1,\"gen\":0,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "gen overflow"
+                   "event: mvc-op\ndata: {\"ch\":\"alienpic:feed\",\"seq\":1,\"gen\":4503599627370496,\"a\":\"update\",\"t\":\"u-1\",\"h\":\"\"}\n\n")
+             (cons "min_seq negative"
+                   "event: mvc-resync\ndata: {\"ch\":\"alienpic:feed\",\"min_seq\":-1}\n\n")
+             (cons "min_seq BigInt"
+                   "event: mvc-resync\ndata: {\"ch\":\"alienpic:feed\",\"min_seq\":99999999999999999999999999}\n\n")))
+         (bad-delta-ints
+           (list
+             (cons "like-count +2^52 overflow" "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":4503599627370496,\"b\":\"\"}")
+             (cons "like-count -2^52 overflow" "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":-4503599627370496,\"b\":\"\"}")
+             (cons "like-count INT64_MAX" "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":9223372036854775807,\"b\":\"\"}")
+             (cons "like-count INT64_MIN" "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":-9223372036854775808,\"b\":\"\"}")
+             (cons "like-count BigInt" "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":99999999999999999999999999,\"b\":\"\"}")
+             (cons "like-count float" "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":1.5,\"b\":\"\"}")
+             (cons "like-count string" "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":\"1\",\"b\":\"\"}")
+             (cons "photo-id negative" "{\"k\":\"like\",\"p\":-1,\"u\":1,\"v\":1,\"b\":\"\"}")
+             (cons "photo-id overflow" "{\"k\":\"like\",\"p\":4503599627370496,\"u\":1,\"v\":1,\"b\":\"\"}")
+             (cons "user-id negative" "{\"k\":\"like\",\"p\":1,\"u\":-1,\"v\":1,\"b\":\"\"}")
+             (cons "user-id overflow" "{\"k\":\"like\",\"p\":1,\"u\":4503599627370496,\"v\":1,\"b\":\"\"}")))
+         (ok-delta-max (mmvc/decode-alienpic-delta
+                         (cat "{\"k\":\"like\",\"p\":" max-str ",\"u\":" max-str ",\"v\":-" max-str ",\"b\":\"\"}")))
+         ;; Cursor arithmetic boundary at TOUCH-SYNC-MAX-SEQ and corrupted I61-MAX cursor.
+         (c-near (mmvc/sync-cursor-init "alienpic:feed" (fx- max-s 1) 1))
+         (adv-max (mmvc/sync-cursor-advance c-near (mmvc/SyncOp "alienpic:feed" max-s 1 "update" "u-1" "")))
+         (adv-dup-max (mmvc/sync-cursor-advance (car adv-max) (mmvc/SyncOp "alienpic:feed" max-s 1 "update" "u-1" "")))
+         (adv-over (mmvc/sync-cursor-advance (car adv-max) (mmvc/SyncOp "alienpic:feed" (fx+ max-s 1) 1 "update" "u-1" "")))
+         (c-i61 (mmvc/make-touchsynccursor "alienpic:feed" 1152921504606846975 1 nil))
+         (adv-i61 (mmvc/sync-cursor-advance c-i61 (mmvc/SyncOp "alienpic:feed" 1 1 "update" "u-1" "")))
+         (c-bad-init (mmvc/sync-cursor-init "alienpic:feed" -1 1)))
+    (and (chk "exact MAX-SEQ SSE op accepted"
+              (sync-op-eq-p (mmvc/parse-mvc-sse-frame ok-max-sse) "alienpic:feed" max-s max-s "update" "u-1" ""))
+         (check-all-invalid-frames bad-sse-ints)
+         (check-all-bad-deltas bad-delta-ints)
+         (chk "exact +/-MAX-SEQ AlienPicDelta accepted"
+              (match ok-delta-max
+                ((res/Some d) (and (fx= (mmvc/alienpicdelta-photo-id d) max-s)
+                                   (fx= (mmvc/alienpicdelta-value d) (fx- 0 max-s))))
+                ((res/None) nil)))
+         (chk "cursor advances cleanly to MAX-SEQ"
+              (and (cdr adv-max) (fx= (mmvc/touchsynccursor-last-seq (car adv-max)) max-s)))
+         (chk "cursor drops duplicate at MAX-SEQ without resync"
+              (and (not (cdr adv-dup-max)) (not (mmvc/touchsynccursor-needs-resync (car adv-dup-max)))))
+         (chk "cursor fails closed on MAX-SEQ + 1 without overflow"
+              (and (not (cdr adv-over)) (mmvc/touchsynccursor-needs-resync (car adv-over))))
+         (chk "corrupted I61-MAX cursor fails closed without (+ last 1) overflow"
+              (and (not (cdr adv-i61)) (mmvc/touchsynccursor-needs-resync (car adv-i61))))
+         (chk "sync-cursor-init with negative seq starts fail-closed"
+              (mmvc/touchsynccursor-needs-resync c-bad-init)))))
+
+;; Verify gap, db-gen mismatch, SyncInvalid, and SyncRevoked fail closed and recover monotonically.
+(def- test-gap-and-revocation-recovery () -> bool
+  (let* ((c0 (mmvc/sync-cursor-init "alienpic:feed" 3 1))
+         ;; Cross-channel resync & op must not disturb our cursor.
+         (x-rs (mmvc/sync-cursor-advance c0 (mmvc/SyncResync "other:chan" 10)))
+         (x-op (mmvc/sync-cursor-advance (car x-rs) (mmvc/SyncOp "other:chan" 99 9 "update" "u-1" "")))
+         ;; SyncInvalid transitions live cursor to needs-resync=t (prevents silent tail-loss).
+         (inv-adv (mmvc/sync-cursor-advance c0 (mmvc/SyncInvalid "corrupt frame")))
+         ;; db-gen regression (gen 0/stale) and db-gen jump (gen 2) both trigger resync without apply.
+         (c-g2 (mmvc/sync-cursor-init "alienpic:feed" 3 2))
+         (reg-adv (mmvc/sync-cursor-advance c-g2 (mmvc/SyncOp "alienpic:feed" 4 1 "update" "u-1" "")))
+         (jmp-adv (mmvc/sync-cursor-advance c0 (mmvc/SyncOp "alienpic:feed" 4 2 "update" "u-1" "")))
+         ;; Gap locks cursor; even contiguous seq=4 stays blocked until explicit recovery.
+         (gap-adv (mmvc/sync-cursor-advance c0 (mmvc/SyncOp "alienpic:feed" 9 1 "update" "u-1" "")))
+         (blk-adv (mmvc/sync-cursor-advance (car gap-adv) (mmvc/SyncOp "alienpic:feed" 4 1 "update" "u-1" "")))
+         ;; Gap recovery: reject wrong channel, stale seq, stale gen, overflow; accept snapshot (9, 1).
+         (rec-bad-ch (mmvc/sync-cursor-recover (car gap-adv) "other:chan" 9 1))
+         (rec-bad-seq (mmvc/sync-cursor-recover (car gap-adv) "alienpic:feed" 2 1))
+         (rec-bad-gen (mmvc/sync-cursor-recover c-g2 "alienpic:feed" 9 1))
+         (rec-bad-ov (mmvc/sync-cursor-recover (car gap-adv) "alienpic:feed" (fx+ (mmvc/TOUCH-SYNC-MAX-SEQ) 1) 1))
+         (rec-ok (mmvc/sync-cursor-recover (car gap-adv) "alienpic:feed" 9 1))
+         (post-gap
+           (match rec-ok
+             ((res/None) nil)
+             ((res/Some c1)
+              (let ((a10 (mmvc/sync-cursor-advance c1 (mmvc/SyncOp "alienpic:feed" 10 1 "update" "u-1" ""))))
+                (and (not (mmvc/touchsynccursor-needs-resync c1))
+                     (cdr a10)
+                     (fx= (mmvc/touchsynccursor-last-seq (car a10)) 10))))))
+         ;; Revocation locks cursor; recover via bumped generation (seq=0, gen=2) and resume seq=1.
+         (c10 (mmvc/sync-cursor-init "alienpic:feed" 10 1))
+         (rev-adv (mmvc/sync-cursor-advance c10 (mmvc/SyncRevoked)))
+         (rev-blk (mmvc/sync-cursor-advance (car rev-adv) (mmvc/SyncOp "alienpic:feed" 11 1 "update" "u-1" "")))
+         (rev-stale (mmvc/sync-cursor-recover (car rev-adv) "alienpic:feed" 5 1))
+         (rev-rec (mmvc/sync-cursor-recover (car rev-adv) "alienpic:feed" 0 2))
+         (post-rev
+           (match rev-rec
+             ((res/None) nil)
+             ((res/Some c2)
+              (let* ((a1 (mmvc/sync-cursor-advance c2 (mmvc/SyncOp "alienpic:feed" 1 2 "update" "u-1" "")))
+                     (old-g (mmvc/sync-cursor-advance (car a1) (mmvc/SyncOp "alienpic:feed" 2 1 "update" "u-1" ""))))
+                (and (cdr a1)
+                     (fx= (mmvc/touchsynccursor-last-seq (car a1)) 1)
+                     (fx= (mmvc/touchsynccursor-db-gen (car a1)) 2)
+                     (not (cdr old-g))
+                     (mmvc/touchsynccursor-needs-resync (car old-g))))))))
+    (and (chk "cross-channel events preserve cursor"
+              (and (not (cdr x-op)) (not (mmvc/touchsynccursor-needs-resync (car x-op)))))
+         (chk "SyncInvalid sets needs-resync fail-closed"
+              (and (not (cdr inv-adv)) (mmvc/touchsynccursor-needs-resync (car inv-adv))))
+         (chk "db-gen regression triggers resync"
+              (and (not (cdr reg-adv)) (mmvc/touchsynccursor-needs-resync (car reg-adv))))
+         (chk "db-gen jump triggers resync"
+              (and (not (cdr jmp-adv)) (mmvc/touchsynccursor-needs-resync (car jmp-adv))))
+         (chk "contiguous op blocked while gapped"
+              (and (not (cdr blk-adv)) (mmvc/touchsynccursor-needs-resync (car blk-adv))))
+         (chk "gap recovery rejects wrong channel, stale seq/gen, and overflow"
+              (and (res/none-p rec-bad-ch) (res/none-p rec-bad-seq)
+                   (res/none-p rec-bad-gen) (res/none-p rec-bad-ov)))
+         (chk "gap recovery resumes contiguous ops cleanly" post-gap)
+         (chk "revoked cursor blocks live ops and stale rollback recovery"
+              (and (not (cdr rev-blk)) (mmvc/touchsynccursor-needs-resync (car rev-blk))
+                   (res/none-p rev-stale)))
+         (chk "revocation recovery on bumped gen=2 resumes & rejects old gen=1" post-rev))))
+
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((ddb0 (match (mig/disk-db-create "" "1122334455667788" (mig/DurableMemory) 0)
                  ((res/Ok d) d)
@@ -231,6 +534,10 @@
                        (= (clientstate-follows s-late) 1)
                        (= (mmvc/touchsynccursor-last-seq (clientstate-cur s-late)) 3)))
              (chk "session revoke delivered SyncRevoked"
-                  (mmvc/touchsynccursor-needs-resync (clientstate-cur s-web-rev))))
-      (progn (print "[PASS] test_touch_mvc_sync: MvcRepo + StreamBroker + 3-platform SSE sync OK") 42)
+                  (mmvc/touchsynccursor-needs-resync (clientstate-cur s-web-rev)))
+             (test-sse-framing-adversarial)
+             (test-json-escapes-and-truncation)
+             (test-integer-overflow-adversarial)
+             (test-gap-and-revocation-recovery))
+      (progn (print "[PASS] test_touch_mvc_sync: MvcRepo + StreamBroker + 3-platform SSE sync + adversarial fuzz OK") 42)
       1)))

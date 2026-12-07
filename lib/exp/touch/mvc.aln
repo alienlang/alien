@@ -14,6 +14,7 @@
   (import exp.touch.dsl :as dsl)
   (import exp.touch.codec :as cod)
   (import exp.json :as json)
+  (import exp.json_scan :as jscan)
   (import exp.mvc.core :as mvcc)
   (import exp.mvc.changeset :as mvcs)
   (import exp.mvc.schema :as mvcsch)
@@ -28,10 +29,11 @@
           touchroute-pres-kind touchroute-nav-transition touchroute-title
           RouteMatch make-routematch routematch-p routematch-route routematch-params
           match-touch-route route-param-str route-param-i64 build-route-path
+          TOUCH-SYNC-MAX-SEQ
           TouchSyncEvent SyncOp SyncResync SyncRevoked SyncKeepalive SyncInvalid
           TouchSyncCursor make-touchsynccursor touchsynccursor-p
           touchsynccursor-channel touchsynccursor-last-seq touchsynccursor-db-gen
-          touchsynccursor-needs-resync sync-cursor-init sync-cursor-advance
+          touchsynccursor-needs-resync sync-cursor-init sync-cursor-advance sync-cursor-recover
           parse-mvc-sse-frame
           AlienPicDelta make-alienpicdelta alienpicdelta-p
           alienpicdelta-kind alienpicdelta-photo-id alienpicdelta-user-id
@@ -181,14 +183,18 @@
          (split-segs path (+ i 1) n (+ i 1) acc1)))
       (t (split-segs path (+ i 1) n start acc))))
 
-  ;; Parse non-negative base-10 integer string strictly (empty or non-digit -> None).
+  ;; Parse non-negative base-10 integer string strictly within 61-bit fixnum range (overflow -> None).
   (def- parse-uint-loop ((src str) (i i64) (n i64) (acc i64)) -> (res/Option i64)
-    (if (>= i n)
+    (if (fx>= i n)
       (res/Some acc)
       (let ((b (byte src i)))
-        (if (or (< b 48) (> b 57) (> acc 900000000000000000))
+        (if (or (fx< b 48) (fx> b 57))
           (res/None)
-          (parse-uint-loop src (+ i 1) n (+ (* acc 10) (- b 48)))))))
+          (let ((d (fx- b 48)))
+            (if (or (fx> acc 115292150460684697)
+                    (and (fx= acc 115292150460684697) (fx> d 5)))
+              (res/None)
+              (parse-uint-loop src (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
 
   ;; Parse a strictly non-negative integer segment.
   (def- parse-uint ((src str)) -> (res/Option i64)
@@ -280,6 +286,18 @@
   ;; 4. Pure AlienMVC StreamBroker SSE & Delta Sync (exp.mvc.stream wire-exact)
   ;; ---------------------------------------------------------------------------
 
+  ;; Cross-platform exact integer ceiling (2^52 - 1): prevents fixnum overflow in (+ last 1)
+  ;; and matches exp.mvc.sync/SYNC-MAX-SEQ across Alien, AlienTouch, Web, and AlienOS.
+  (def TOUCH-SYNC-MAX-SEQ () -> i64 4503599627370495)
+  ;; Maximum byte length accepted for one SSE frame or AlienPicDelta payload (72 KiB).
+  (def- TOUCH-SYNC-MAX-FRAME-BYTES () -> i64 73728)
+  ;; Maximum JSON container nesting depth allowed inside SSE and delta payloads.
+  (def- TOUCH-SYNC-MAX-JSON-DEPTH () -> i64 16)
+  ;; Upper signed bound for AlienPicDelta value (like/follow counts and deltas).
+  (def- ALIENPIC-MAX-VAL () -> i64 4503599627370495)
+  ;; Lower signed bound for AlienPicDelta value (like/follow counts and deltas).
+  (def- ALIENPIC-MIN-VAL () -> i64 -4503599627370495)
+
   ;; Typed live stream event parsed from exp.mvc.stream SSE wire frames.
   (data TouchSyncEvent
     (SyncOp (channel str) (seq i64) (gen i64) (action str) (target str) (payload str))
@@ -303,22 +321,25 @@
     (value i64)
     (body str))
 
-  ;; Initialize a clean mobile sync cursor at (channel, after-seq, db-gen).
+  ;; Initialize a mobile sync cursor at (channel, after-seq, db-gen); out-of-range inputs fail closed with needs-resync=t.
   (def sync-cursor-init ((channel str) (after-seq i64) (db-gen i64)) -> TouchSyncCursor
-    (make-touchsynccursor channel after-seq db-gen nil))
+    (let ((ok (and (fx> (len channel) 0)
+                   (fx>= after-seq 0) (fx<= after-seq (TOUCH-SYNC-MAX-SEQ))
+                   (fx>= db-gen 1) (fx<= db-gen (TOUCH-SYNC-MAX-SEQ)))))
+      (make-touchsynccursor channel after-seq db-gen (not ok))))
 
   ;; Advance cursor with one incoming TouchSyncEvent.
   ;; Returns (new-cursor . should-apply-op?):
-  ;;   - contiguous seq == last-seq + 1 on matching channel & gen >= db-gen -> apply (t)
-  ;;   - duplicate seq <= last-seq -> idempotent drop (nil)
-  ;;   - gap seq > last-seq + 1, db-gen regression, SyncResync, or SyncRevoked -> fail-closed resync (nil)
+  ;;   - contiguous seq == last-seq + 1 on matching channel & gen == db-gen within bounds -> apply (t)
+  ;;   - duplicate 1 <= seq <= last-seq on matching channel & gen == db-gen -> idempotent drop (nil)
+  ;;   - gap, overflow, db-gen mismatch (regression or jump), SyncResync, SyncRevoked, or SyncInvalid -> fail-closed resync (nil)
   (def sync-cursor-advance ((cur TouchSyncCursor) (ev TouchSyncEvent)) -> (pair TouchSyncCursor bool)
     (let ((ch (touchsynccursor-channel cur))
           (last (touchsynccursor-last-seq cur))
           (gen (touchsynccursor-db-gen cur)))
       (match ev
         ((SyncKeepalive) (cons cur nil))
-        ((SyncInvalid _) (cons cur nil))
+        ((SyncInvalid _) (cons (make-touchsynccursor ch last gen t) nil))
         ((SyncRevoked) (cons (make-touchsynccursor ch last gen t) nil))
         ((SyncResync rch _)
          (if (equal rch ch)
@@ -328,157 +349,264 @@
          (cond
            ((not (equal ech ch)) (cons cur nil))
            ((touchsynccursor-needs-resync cur) (cons cur nil))
-           ((or (< egen gen) (> seq (+ last 1)))
+           ((or (fx< last 0) (fx> last (TOUCH-SYNC-MAX-SEQ))
+                (fx< gen 1) (fx> gen (TOUCH-SYNC-MAX-SEQ))
+                (fx< seq 1) (fx> seq (TOUCH-SYNC-MAX-SEQ))
+                (fx< egen 1) (fx> egen (TOUCH-SYNC-MAX-SEQ)))
             (cons (make-touchsynccursor ch last gen t) nil))
-           ((<= seq last) (cons cur nil))
-           (t (cons (make-touchsynccursor ch seq egen nil) t)))))))
+           ((not (fx= egen gen))
+            (cons (make-touchsynccursor ch last gen t) nil))
+           ((fx<= seq last) (cons cur nil))
+           ((and (fx< last (TOUCH-SYNC-MAX-SEQ)) (fx= seq (fx+ last 1)))
+            (cons (make-touchsynccursor ch seq egen nil) t))
+           (t (cons (make-touchsynccursor ch last gen t) nil)))))))
 
-  ;; True iff src begins with prefix pfx.
-  (def- str-starts-with? ((src str) (pfx str)) -> bool
-    (let ((ns (len src))
-          (np (len pfx)))
-      (and (>= ns np) (equal (sub src 0 np) pfx))))
+  ;; Recover a gapped or revoked cursor from an authoritative snapshot (snap-channel, snap-seq, snap-gen).
+  ;; Enforces channel match, bounds [0..MAX-SEQ] / [1..MAX-SEQ], and monotonic non-rollback across generations.
+  (def sync-cursor-recover ((cur TouchSyncCursor) (snap-channel str)
+                            (snap-seq i64) (snap-gen i64)) -> (res/Option TouchSyncCursor)
+    (let ((ch (touchsynccursor-channel cur))
+          (last (touchsynccursor-last-seq cur))
+          (gen (touchsynccursor-db-gen cur)))
+      (cond
+        ((or (fx= (len ch) 0) (not (equal snap-channel ch))) (res/None))
+        ((or (fx< snap-seq 0) (fx> snap-seq (TOUCH-SYNC-MAX-SEQ))
+             (fx< snap-gen 1) (fx> snap-gen (TOUCH-SYNC-MAX-SEQ)))
+         (res/None))
+        ((fx< snap-gen gen) (res/None))
+        ((and (fx= snap-gen gen) (fx< snap-seq last)) (res/None))
+        (t (res/Some (make-touchsynccursor ch snap-seq snap-gen nil))))))
 
-  ;; Trim leading ASCII space (0x20) and trailing CR (0x0D) from one SSE line.
-  (def- trim-sse-val ((s str)) -> str
-    (let* ((n (len s))
-           (e (if (and (> n 0) (= (byte s (- n 1)) 13)) (- n 1) n))
-           (b (if (and (> e 0) (= (byte s 0) 32)) 1 0)))
-      (sub s b e)))
+  ;; Strip at most one leading ASCII space (0x20) per WHATWG SSE field-value syntax.
+  (def- trim-one-space ((s str)) -> str
+    (if (and (fx> (len s) 0) (fx= (byte s 0) 32)) (sub s 1 (len s)) s))
 
-  ;; Split raw SSE block into lines on LF (0x0A).
-  (def- split-lines ((src str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  ;; True iff s[i..n) contains no raw NUL (0x00) byte.
+  (def- no-nul-p ((s str) (i i64) (n i64)) -> bool
     (cond
-      ((>= i n)
-       (let ((acc1 (if (> i start) (cons (sub src start i) acc) acc)))
-         (reverse acc1)))
-      ((= (byte src i) 10)
-       (split-lines src (+ i 1) n (+ i 1) (cons (sub src start i) acc)))
-      (t (split-lines src (+ i 1) n start acc))))
+      ((fx>= i n) t)
+      ((fx= (byte s i) 0) nil)
+      (t (no-nul-p s (fx+ i 1) n))))
 
+  ;; Reject both raw NUL (0x00) and JSON escaped NUL (\u0000 / \U0000) inside JSON strings.
+  (def- no-esc-nul-p ((s str) (i i64) (n i64) (in-str bool) (esc bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 0) nil)
+          ((not in-str) (no-esc-nul-p s (fx+ i 1) n (fx= b 34) nil))
+          (esc
+           (if (and (or (fx= b 117) (fx= b 85)) (fx<= (fx+ i 5) n)
+                    (fx= (byte s (fx+ i 1)) 48) (fx= (byte s (fx+ i 2)) 48)
+                    (fx= (byte s (fx+ i 3)) 48) (fx= (byte s (fx+ i 4)) 48))
+             nil
+             (no-esc-nul-p s (fx+ i 1) n t nil)))
+          ((fx= b 92) (no-esc-nul-p s (fx+ i 1) n t t))
+          ((fx= b 34) (no-esc-nul-p s (fx+ i 1) n nil nil))
+          (t (no-esc-nul-p s (fx+ i 1) n t nil))))))
+
+  ;; Pre-scan JSON string balance and container nesting depth <= max-d before parsing.
+  (def- json-depth-loop ((s str) (i i64) (n i64) (in-str bool) (esc bool)
+                         (depth i64) (max-d i64)) -> bool
+    (if (fx>= i n)
+      (and (not in-str) (not esc) (fx= depth 0))
+      (let ((b (byte s i)))
+        (cond
+          (in-str
+           (cond
+             (esc (json-depth-loop s (fx+ i 1) n t nil depth max-d))
+             ((fx= b 92) (json-depth-loop s (fx+ i 1) n t t depth max-d))
+             ((fx= b 34) (json-depth-loop s (fx+ i 1) n nil nil depth max-d))
+             (t (json-depth-loop s (fx+ i 1) n t nil depth max-d))))
+          ((fx= b 34) (json-depth-loop s (fx+ i 1) n t nil depth max-d))
+          ((or (fx= b 123) (fx= b 91))
+           (let ((d1 (fx+ depth 1)))
+             (if (fx> d1 max-d) nil (json-depth-loop s (fx+ i 1) n nil nil d1 max-d))))
+          ((or (fx= b 125) (fx= b 93))
+           (if (fx<= depth 0) nil (json-depth-loop s (fx+ i 1) n nil nil (fx- depth 1) max-d)))
+          (t (json-depth-loop s (fx+ i 1) n nil nil depth max-d))))))
+
+  ;; True iff s[i..n) consists solely of ASCII decimal digits '0'..'9'.
+  (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Split raw SSE frame on LF or CRLF; returns None on any bare CR (0x0D not followed by 0x0A)
+  ;; or missing final EOL so truncated CRLF and CR-smuggling frames fail closed.
+  (def- split-sse-lines ((src str) (i i64) (n i64) (st i64) (acc (list str))) -> (res/Option (list str))
+    (cond
+      ((fx>= i n)
+       (if (fx> i st) (res/None) (res/Some (reverse acc))))
+      ((fx= (byte src i) 10)
+       (split-sse-lines src (fx+ i 1) n (fx+ i 1) (cons (sub src st i) acc)))
+      ((fx= (byte src i) 13)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 10))
+         (split-sse-lines src (fx+ i 2) n (fx+ i 2) (cons (sub src st i) acc))
+         (res/None)))
+      (t (split-sse-lines src (fx+ i 1) n st acc))))
+
+  ;; Accumulated SSE frame fields and framing-violation flags during line scanning.
   (struct SseScan
     (ev str)
-    (data str)
-    (cmt bool))
+    (ev-cnt i64)
+    (id str)
+    (id-cnt i64)
+    (datas (list str))
+    (cmt bool)
+    (saw-content bool)
+    (blank-cnt i64)
+    (bad bool))
 
-  ;; Extract (event-name, data-lines, saw-comment?) from SSE frame lines.
-  (def- scan-sse-lines ((ls (list str)) (ev-nm str) (datas (list str)) (saw-cmt bool)) -> SseScan
-    (if (null ls)
-      (make-ssescan ev-nm (if (null datas) "" (bytes-concat (reverse datas))) saw-cmt)
-      (let* ((line (car ls))
-             (n (len line))
-             (e (if (and (> n 0) (= (byte line (- n 1)) 13)) (- n 1) n))
-             (clean (sub line 0 e)))
+  ;; Fail-closed SseScan sentinel used when any framing invariant is violated.
+  (def- sse-scan-bad () -> SseScan
+    (make-ssescan "" 0 "" 0 nil nil nil 0 t))
+
+  ;; Scan SSE lines strictly: rejects duplicate event:/id:, internal/leading/extra blank lines,
+  ;; invalid retry: values, and unknown/garbage non-comment lines.
+  (def- scan-sse-lines ((ls (list str)) (a SseScan)) -> SseScan
+    (if (or (null ls) (ssescan-bad a))
+      a
+      (let* ((ln (car ls))
+             (n (len ln))
+             (ev (ssescan-ev a))
+             (evc (ssescan-ev-cnt a))
+             (id (ssescan-id a))
+             (idc (ssescan-id-cnt a))
+             (ds (ssescan-datas a))
+             (cmt (ssescan-cmt a))
+             (sc (ssescan-saw-content a))
+             (bc (ssescan-blank-cnt a)))
         (cond
-          ((= (len clean) 0) (scan-sse-lines (cdr ls) ev-nm datas saw-cmt))
-          ((= (byte clean 0) 58) (scan-sse-lines (cdr ls) ev-nm datas t))
-          ((str-starts-with? clean "event:")
-           (scan-sse-lines (cdr ls) (trim-sse-val (sub clean 6 (len clean))) datas saw-cmt))
-          ((str-starts-with? clean "data:")
-           (let* ((v (trim-sse-val (sub clean 5 (len clean))))
-                  (d1 (if (null datas) (list v) (cons v (cons "\n" datas)))))
-             (scan-sse-lines (cdr ls) ev-nm d1 saw-cmt)))
-          (t (scan-sse-lines (cdr ls) ev-nm datas saw-cmt))))))
+          ((fx= n 0)
+           (if (or (not sc) (fx> bc 0))
+             (sse-scan-bad)
+             (scan-sse-lines (cdr ls)
+               (make-ssescan ev evc id idc ds cmt sc (fx+ bc 1) nil))))
+          ((fx> bc 0) (sse-scan-bad))
+          ((fx= (byte ln 0) 58)
+           (scan-sse-lines (cdr ls)
+             (make-ssescan ev evc id idc ds t t bc nil)))
+          ((and (fx>= n 6) (string-eq-at ln 0 "event:"))
+           (let ((v (trim-one-space (sub ln 6 n)))
+                 (c1 (fx+ evc 1)))
+             (if (or (fx> c1 1) (fx= (len v) 0))
+               (sse-scan-bad)
+               (scan-sse-lines (cdr ls)
+                 (make-ssescan v c1 id idc ds cmt t bc nil)))))
+          ((and (fx>= n 3) (string-eq-at ln 0 "id:"))
+           (let ((v (trim-one-space (sub ln 3 n)))
+                 (c1 (fx+ idc 1)))
+             (if (fx> c1 1)
+               (sse-scan-bad)
+               (scan-sse-lines (cdr ls)
+                 (make-ssescan ev evc v c1 ds cmt t bc nil)))))
+          ((and (fx>= n 5) (string-eq-at ln 0 "data:"))
+           (let* ((v (trim-one-space (sub ln 5 n)))
+                  (d1 (if (null ds) (list v) (cons v (cons "\n" ds)))))
+             (scan-sse-lines (cdr ls)
+               (make-ssescan ev evc id idc d1 cmt t bc nil))))
+          ((and (fx>= n 6) (string-eq-at ln 0 "retry:"))
+           (let ((v (trim-one-space (sub ln 6 n))))
+             (if (and (fx>= (len v) 1) (fx<= (len v) 10) (all-digits-p v 0 (len v)))
+               (scan-sse-lines (cdr ls)
+                 (make-ssescan ev evc id idc ds cmt t bc nil))
+               (sse-scan-bad))))
+          (t (sse-scan-bad))))))
 
-  ;; Unescape a JSON string token value from a flat JSON object field ("key":"..." or "key":123).
-  (def- find-sub-from ((hay str) (needle str) (i i64)) -> i64
-    (let ((nh (len hay))
-          (nn (len needle)))
+  ;; Extract a strict string field from a parsed RFC 8259 JSON object map.
+  (def- (json-strict-str v) ((m (map str v)) (k str)) -> (? str)
+    (if (not (has m k))
+      nil
+      (let ((val (get m k)))
+        (if (stringp val) (str val) nil))))
+
+  ;; Extract a strict bounded fixnum field from a parsed JSON object map (rejects floats, BigInts, strings).
+  (def- (json-strict-i64 v) ((m (map str v)) (k str) (lo i64) (hi i64)) -> (? i64)
+    (if (not (has m k))
+      nil
+      (let ((val (get m k)))
+        (if (not (fixnump val))
+          nil
+          (let ((n (mvcc/parse-i64-strict (str val))))
+            (if (and (not (null n)) (fx>= n lo) (fx<= n hi)) n nil))))))
+
+  ;; True iff act is one of the five canonical exp.mvc.stream StreamAction wire names.
+  (def- stream-action-valid-p ((act str)) -> bool
+    (or (equal act "append") (equal act "prepend") (equal act "replace")
+        (equal act "update") (equal act "remove")))
+
+  ;; Validate a parsed JSON object for mvc-op and verify optional SSE id: <gen>-<seq> binding.
+  (def- (parse-sse-op-obj v) ((id-s str) (id-cnt i64) (obj (map str v))) -> TouchSyncEvent
+    (let ((ch (json-strict-str obj "ch"))
+          (sq (json-strict-i64 obj "seq" 1 (TOUCH-SYNC-MAX-SEQ)))
+          (gn (json-strict-i64 obj "gen" 1 (TOUCH-SYNC-MAX-SEQ)))
+          (act (json-strict-str obj "a"))
+          (tgt (json-strict-str obj "t"))
+          (pl (json-strict-str obj "h")))
       (cond
-        ((> (+ i nn) nh) -1)
-        ((equal (sub hay i (+ i nn)) needle) i)
-        (t (find-sub-from hay needle (+ i 1))))))
+        ((not (fx= (len (map-keys obj)) 6)) (SyncInvalid "mvc-op: unexpected field count"))
+        ((or (null ch) (fx= (len ch) 0)) (SyncInvalid "mvc-op: missing or empty ch"))
+        ((null sq) (SyncInvalid "mvc-op: missing or out-of-range seq"))
+        ((null gn) (SyncInvalid "mvc-op: missing or out-of-range gen"))
+        ((or (null act) (not (stream-action-valid-p act))) (SyncInvalid "mvc-op: invalid action"))
+        ((or (null tgt) (fx= (len tgt) 0)) (SyncInvalid "mvc-op: missing or empty t"))
+        ((null pl) (SyncInvalid "mvc-op: missing h"))
+        ((and (fx= id-cnt 1) (not (equal id-s (cat (str gn) "-" (str sq)))))
+         (SyncInvalid "mvc-op: sse id does not match gen-seq"))
+        (t (SyncOp ch sq gn act tgt pl)))))
 
-  ;; Extract a JSON string value starting at opening quote index q, unescaping \", \\, \n, \r, \t.
-  (def- unescape-json-str ((s str) (i i64) (n i64) (acc (list str))) -> (res/Option str)
-    (if (>= i n)
-      (res/None)
-      (let ((b (byte s i)))
-        (cond
-          ((= b 34) (res/Some (bytes-concat (reverse acc))))
-          ((and (= b 92) (< (+ i 1) n))
-           (let ((nx (byte s (+ i 1))))
-             (cond
-               ((= nx 34) (unescape-json-str s (+ i 2) n (cons "\"" acc)))
-               ((= nx 92) (unescape-json-str s (+ i 2) n (cons "\\" acc)))
-               ((= nx 110) (unescape-json-str s (+ i 2) n (cons "\n" acc)))
-               ((= nx 114) (unescape-json-str s (+ i 2) n (cons "\r" acc)))
-               ((= nx 116) (unescape-json-str s (+ i 2) n (cons "\t" acc)))
-               (t (unescape-json-str s (+ i 2) n (cons (sub s (+ i 1) (+ i 2)) acc))))))
-          (t (unescape-json-str s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))))
-
-  ;; Read signed base-10 integer from JSON scalar starting at index i.
-  (def- parse-json-i64-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> (res/Option i64)
-    (if (>= i n)
-      (if (> digits 0) (res/Some acc) (res/None))
-      (let ((b (byte s i)))
-        (cond
-          ((and (>= b 48) (<= b 57))
-           (parse-json-i64-loop s (+ i 1) n (+ (* acc 10) (- b 48)) (+ digits 1)))
-          ((> digits 0) (res/Some acc))
-          (t (res/None))))))
-
-  (def- parse-json-i64-at ((s str) (i i64)) -> (res/Option i64)
-    (let ((n (len s)))
-      (if (and (< i n) (= (byte s i) 45))
-        (match (parse-json-i64-loop s (+ i 1) n 0 0)
-          ((res/None) (res/None))
-          ((res/Some v) (res/Some (- 0 v))))
-        (parse-json-i64-loop s i n 0 0))))
-
-  ;; Extract flat string field "k" from canonical JSON object emitted by exp.mvc.stream.
-  (def- jfield-str ((raw str) (key str)) -> (res/Option str)
-    (let* ((pat (cat "\"" key "\":\""))
-           (idx (find-sub-from raw pat 0)))
-      (if (< idx 0)
-        (res/None)
-        (unescape-json-str raw (+ idx (len pat)) (len raw) nil))))
-
-  ;; Extract flat i64 field "k" from canonical JSON object emitted by exp.mvc.stream.
-  (def- jfield-i64 ((raw str) (key str)) -> (res/Option i64)
-    (let* ((pat (cat "\"" key "\":"))
-           (idx (find-sub-from raw pat 0)))
-      (if (< idx 0)
-        (res/None)
-        (parse-json-i64-at raw (+ idx (len pat))))))
+  ;; Dispatch validated JSON object for mvc-revoked, mvc-resync, or mvc-op SSE events.
+  (def- (parse-sse-data-obj v) ((ev str) (id-s str) (id-cnt i64) (obj (map str v))) -> TouchSyncEvent
+    (cond
+      ((equal ev "mvc-revoked")
+       (if (fx= (len (map-keys obj)) 0)
+         (SyncRevoked)
+         (SyncInvalid "mvc-revoked: unexpected fields")))
+      ((equal ev "mvc-resync")
+       (let ((ch (json-strict-str obj "ch"))
+             (ms (json-strict-i64 obj "min_seq" 0 (TOUCH-SYNC-MAX-SEQ))))
+         (if (and (fx= (len (map-keys obj)) 2) (not (null ch)) (fx> (len ch) 0) (not (null ms)))
+           (SyncResync ch ms)
+           (SyncInvalid "mvc-resync: invalid fields"))))
+      ((equal ev "mvc-op") (parse-sse-op-obj id-s id-cnt obj))
+      (t (SyncInvalid (cat "unknown sse event " ev)))))
 
   ;; Parse one SSE frame produced by exp.mvc.stream (mvc-op, mvc-resync, mvc-revoked, keepalive).
   (def parse-mvc-sse-frame ((raw str)) -> TouchSyncEvent
-    (let* ((ls (split-lines raw 0 (len raw) 0 nil))
-           (sc (scan-sse-lines ls "" nil nil))
-           (ev (ssescan-ev sc))
-           (data (ssescan-data sc))
-           (cmt (ssescan-cmt sc)))
-      (cond
-        ((and (equal ev "") (equal data "") cmt) (SyncKeepalive))
-        ((equal ev "mvc-revoked") (SyncRevoked))
-        ((equal ev "mvc-resync")
-         (match (jfield-str data "ch")
-           ((res/None) (SyncInvalid "missing ch"))
-           ((res/Some ch)
-            (match (jfield-i64 data "min_seq")
-              ((res/None) (SyncInvalid "missing min_seq"))
-              ((res/Some ms) (SyncResync ch ms))))))
-        ((equal ev "mvc-op")
-         (match (jfield-str data "ch")
-           ((res/None) (SyncInvalid "missing ch"))
-           ((res/Some ch)
-            (match (jfield-i64 data "seq")
-              ((res/None) (SyncInvalid "missing seq"))
-              ((res/Some sq)
-               (match (jfield-i64 data "gen")
-                 ((res/None) (SyncInvalid "missing gen"))
-                 ((res/Some gn)
-                  (match (jfield-str data "a")
-                    ((res/None) (SyncInvalid "missing a"))
-                    ((res/Some act)
-                     (match (jfield-str data "t")
-                       ((res/None) (SyncInvalid "missing t"))
-                       ((res/Some tgt)
-                        (match (jfield-str data "h")
-                          ((res/None) (SyncInvalid "missing h"))
-                          ((res/Some pl) (SyncOp ch sq gn act tgt pl))))))))))))))
-        (t (SyncInvalid (cat "unknown sse event " ev))))))
+    (cond
+      ((fx= (len raw) 0) (SyncInvalid "empty sse frame"))
+      ((fx> (len raw) (TOUCH-SYNC-MAX-FRAME-BYTES)) (SyncInvalid "sse frame exceeds max size"))
+      ((not (jscan/valid-utf8-p raw)) (SyncInvalid "invalid utf-8 in sse frame"))
+      ((not (no-nul-p raw 0 (len raw))) (SyncInvalid "nul byte in sse frame"))
+      (t
+       (match (split-sse-lines raw 0 (len raw) 0 nil)
+         ((res/None) (SyncInvalid "malformed crlf or unterminated sse frame"))
+         ((res/Some ls)
+          (let ((sc (scan-sse-lines ls (make-ssescan "" 0 "" 0 nil nil nil 0 nil))))
+            (cond
+              ((ssescan-bad sc) (SyncInvalid "malformed sse framing or header"))
+              ((not (fx= (ssescan-blank-cnt sc) 1)) (SyncInvalid "missing terminating blank line"))
+              ((and (fx= (ssescan-ev-cnt sc) 0) (null (ssescan-datas sc))
+                    (fx= (ssescan-id-cnt sc) 0) (ssescan-cmt sc))
+               (SyncKeepalive))
+              ((or (fx= (ssescan-ev-cnt sc) 0) (null (ssescan-datas sc)))
+               (SyncInvalid "incomplete sse frame"))
+              (t
+               (let ((data (bytes-concat (reverse (ssescan-datas sc)))))
+                 (cond
+                   ((not (no-esc-nul-p data 0 (len data) nil nil))
+                    (SyncInvalid "escaped nul in sse data"))
+                   ((not (json-depth-loop data 0 (len data) nil nil 0 (TOUCH-SYNC-MAX-JSON-DEPTH)))
+                    (SyncInvalid "unbalanced or over-deep json in sse data"))
+                   (t
+                    (let ((pr (json/parse-unique data)))
+                      (if (or (not (car pr)) (not (mapp (cdr pr))))
+                        (SyncInvalid "malformed or duplicate-key json data")
+                        (parse-sse-data-obj (ssescan-ev sc) (ssescan-id sc)
+                          (ssescan-id-cnt sc) (cdr pr)))))))))))))))
 
   ;; Encode one canonical AlienPic real-time domain delta JSON payload.
   (def encode-alienpic-delta ((d AlienPicDelta)) -> str
@@ -488,46 +616,76 @@
          ",\"v\":" (str (alienpicdelta-value d))
          ",\"b\":" (json/quote-str (alienpicdelta-body d)) "}"))
 
-  ;; Unescape HTML entities (&quot;, &amp;, &lt;, &gt;, &#39;) from exp.mvc.stream SafeHtmlFragment text.
-  (def- unescape-html-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  ;; True iff s[i..n) contains any raw '<' (60) or '>' (62) tag delimiter.
+  (def- has-angle-p ((s str) (i i64) (n i64)) -> bool
     (cond
-      ((>= i n) (bytes-concat (reverse acc)))
-      ((= (byte s i) 38)
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx= b 60) (fx= b 62))) t)
+      (t (has-angle-p s (fx+ i 1) n))))
+
+  ;; Single-pass HTML entity decoder (&quot;, &amp;, &lt;, &gt;, &#x27;, &#X27;, &#39;, &apos;) into !strbuf.
+  (def- unescape-html-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str sb))
+      ((fx= (byte s i) 38)
        (cond
-         ((and (<= (+ i 6) n) (equal (sub s i (+ i 6)) "&quot;"))
-          (unescape-html-loop s (+ i 6) n (cons "\"" acc)))
-         ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "&amp;"))
-          (unescape-html-loop s (+ i 5) n (cons "&" acc)))
-         ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&lt;"))
-          (unescape-html-loop s (+ i 4) n (cons "<" acc)))
-         ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&gt;"))
-          (unescape-html-loop s (+ i 4) n (cons ">" acc)))
-         ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "&#39;"))
-          (unescape-html-loop s (+ i 5) n (cons "'" acc)))
-         (t (unescape-html-loop s (+ i 1) n (cons "&" acc)))))
-      (t (unescape-html-loop s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))
+         ((and (fx<= (fx+ i 6) n) (string-eq-at s i "&quot;"))
+          (unescape-html-loop s (fx+ i 6) n (strbuf-push-byte! sb 34)))
+         ((and (fx<= (fx+ i 5) n) (string-eq-at s i "&amp;"))
+          (unescape-html-loop s (fx+ i 5) n (strbuf-push-byte! sb 38)))
+         ((and (fx<= (fx+ i 4) n) (string-eq-at s i "&lt;"))
+          (unescape-html-loop s (fx+ i 4) n (strbuf-push-byte! sb 60)))
+         ((and (fx<= (fx+ i 4) n) (string-eq-at s i "&gt;"))
+          (unescape-html-loop s (fx+ i 4) n (strbuf-push-byte! sb 62)))
+         ((and (fx<= (fx+ i 6) n)
+               (or (string-eq-at s i "&#x27;") (string-eq-at s i "&#X27;")
+                   (string-eq-at s i "&apos;")))
+          (unescape-html-loop s (fx+ i 6) n (strbuf-push-byte! sb 39)))
+         ((and (fx<= (fx+ i 5) n) (string-eq-at s i "&#39;"))
+          (unescape-html-loop s (fx+ i 5) n (strbuf-push-byte! sb 39)))
+         (t (unescape-html-loop s (fx+ i 1) n (strbuf-push-byte! sb 38)))))
+      (t (unescape-html-loop s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
 
-  ;; Decode one AlienPic domain delta JSON payload from a StreamOp SafeHtmlFragment body.
+  ;; Unwrap optional <span>...</span> SafeHtmlFragment envelope (single-pass HTML unescape) or pass raw JSON.
+  (def- extract-delta-json ((payload str)) -> (res/Option str)
+    (let ((n (len payload)))
+      (cond
+        ((or (fx= n 0) (fx> n (TOUCH-SYNC-MAX-FRAME-BYTES))) (res/None))
+        ((and (fx>= n 13) (string-eq-at payload 0 "<span>") (str-ends-with? payload "</span>"))
+         (let ((inner (sub payload 6 (fx- n 7))))
+           (if (has-angle-p inner 0 (len inner))
+             (res/None)
+             (res/Some (unescape-html-loop inner 0 (len inner) (strbuf-new (len inner)))))))
+        (t (res/Some payload)))))
+
+  ;; Decode validated 5-field AlienPicDelta from a parsed RFC 8259 JSON object map.
+  (def- (decode-alienpic-obj v) ((obj (map str v))) -> (res/Option AlienPicDelta)
+    (let ((k (json-strict-str obj "k"))
+          (pid (json-strict-i64 obj "p" 0 (TOUCH-SYNC-MAX-SEQ)))
+          (uid (json-strict-i64 obj "u" 0 (TOUCH-SYNC-MAX-SEQ)))
+          (val (json-strict-i64 obj "v" (ALIENPIC-MIN-VAL) (ALIENPIC-MAX-VAL)))
+          (body (json-strict-str obj "b")))
+      (if (and (fx= (len (map-keys obj)) 5)
+               (not (null k)) (fx> (len k) 0) (fx<= (len k) 64)
+               (not (null pid)) (not (null uid)) (not (null val)) (not (null body)))
+        (res/Some (make-alienpicdelta k pid uid val body))
+        (res/None))))
+
+  ;; Decode one AlienPic domain delta JSON payload from a StreamOp SafeHtmlFragment body or raw JSON.
   (def decode-alienpic-delta ((payload str)) -> (res/Option AlienPicDelta)
-    (let ((raw (unescape-html-text payload)))
-      (match (jfield-str raw "k")
-        ((res/None) (res/None))
-        ((res/Some k)
-         (match (jfield-i64 raw "p")
-           ((res/None) (res/None))
-           ((res/Some pid)
-            (match (jfield-i64 raw "u")
-              ((res/None) (res/None))
-              ((res/Some uid)
-               (match (jfield-i64 raw "v")
-                 ((res/None) (res/None))
-                 ((res/Some v)
-                  (match (jfield-str raw "b")
-                    ((res/None) (res/None))
-                    ((res/Some body) (res/Some (make-alienpicdelta k pid uid v body))))))))))))))
-
-  (def- unescape-html-text ((s str)) -> str
-    (unescape-html-loop s 0 (len s) nil))
+    (match (extract-delta-json payload)
+      ((res/None) (res/None))
+      ((res/Some raw)
+       (cond
+         ((or (fx= (len raw) 0) (fx> (len raw) (TOUCH-SYNC-MAX-FRAME-BYTES))) (res/None))
+         ((not (jscan/valid-utf8-p raw)) (res/None))
+         ((not (no-esc-nul-p raw 0 (len raw) nil nil)) (res/None))
+         ((not (json-depth-loop raw 0 (len raw) nil nil 0 (TOUCH-SYNC-MAX-JSON-DEPTH))) (res/None))
+         (t
+          (let ((pr (json/parse-unique raw)))
+            (if (or (not (car pr)) (not (mapp (cdr pr))))
+              (res/None)
+              (decode-alienpic-obj (cdr pr)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Flat :keyword S-Expression View Macro (aligned with exp.mvc.view §3.1)
