@@ -14,6 +14,7 @@
       "bench/flight_dyn/alien_arm.aln" "bench/flight_dyn/run.aln"
       "bench/mat_constit/alien_arm.aln" "bench/mat_constit/run.aln"
       "bench/vib_rotor/alien_arm.aln" "bench/vib_rotor/run.aln"
+      "bench/proc_eng/alien_arm.aln" "bench/proc_eng/run.aln"
     "bench/optics_ray/alien_arm.aln"
     "bench/optics_ray/run.aln" "bench/plasma_mhd/alien_arm.aln"
       "bench/plasma_mhd/run.aln" "bench/echem_battery/alien_arm.aln" "bench/echem_battery/run.aln"
@@ -298,7 +299,9 @@
       "tests/exp_nbody_test.aln" "tests/exp_nbody_edge_test.aln" "tests/exp_md_thermo_test.aln"
       "tests/exp_md_thermo_edge_test.aln" "tests/exp_md_thermo_review_test.aln"
       "tests/exp_chem_kinetics_test.aln" "tests/exp_chem_kinetics_edge_test.aln"
-      "tests/exp_chem_kinetics_review_test.aln" "tests/exp_ann_test.aln" "tests/exp_ann_edge_test.aln"
+      "tests/exp_chem_kinetics_review_test.aln" "tests/exp_proc_eng_test.aln" "tests/exp_proc_eng_edge_test.aln"
+      "tests/exp_proc_eng_review_test.aln"
+      "tests/exp_ann_test.aln" "tests/exp_ann_edge_test.aln"
       "tests/exp_binfmt_test.aln" "tests/exp_binfmt_hostile_test.aln" "tests/exp_binfmt_oracle_test.aln"
       "tests/exp_audio_test.aln" "tests/exp_audio_hostile_test.aln" "tests/exp_audio_oracle_test.aln"
       "tests/exp_audio_regress_test.aln" "tests/exp_audio_mem_test.aln"
@@ -483,6 +486,7 @@
       (pkg-job "exp-nbody-test" (list "nbody"))
       (pkg-job "exp-md-thermo-test" (list "md_thermo"))
       (pkg-job "exp-chem-kinetics-test" (list "chem_kinetics"))
+      (pkg-job "exp-proc-eng-test" (list "proc_eng"))
       (pkg-job "exp-cone-test" (list "cone"))
       (pkg-job "exp-sdp-test" (list "sdp"))
       (pkg-job "exp-ann-test" (list "ann"))
