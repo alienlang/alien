@@ -10,6 +10,7 @@
 (import exp.db.vector :as vec)
 (import exp.db.fts :as fts)
 (import exp.db.jsonb :as jb)
+(import exp.db.jsonb_gin :as jg)
 
 ;; Return absolute difference between two f64 values.
 (def- f64-abs-diff ((a f64) (b f64)) -> f64
@@ -269,12 +270,12 @@
       (gen-gin-docs (fx+ i 1) n (cons (must-jsonb s) acc)))))
 
 ;; Check GIN containment parity across a list of JSON query strings.
-(def- check-gin-queries ((gin jb/JsonbGinIndex) (docs (vec jb/Jsonb)) (qs (list str)) (fails i64)) -> i64 !io
+(def- check-gin-queries ((gin jg/JsonbGinIdx) (docs (vec jb/Jsonb)) (qs (list str)) (fails i64)) -> i64 !io
   (if (null qs)
     fails
     (let* ((q (car qs))
            (nd (must-jsonb q))
-           (got (jb/jsonb-gin-contains gin nd))
+           (got (jg/jsonb-gin-contains gin nd))
            (exp (linear-contains docs 0 (len docs) nd nil))
            (f (check (cat "gin-parity: " q) (equal got exp))))
       (check-gin-queries gin docs (cdr qs) (+ fails f)))))
@@ -282,7 +283,7 @@
 ;; Test 5: JsonbGinIndex 100% parity with linear scan (including array-object correlation edge case).
 (def- test-jsonb-gin-parity () -> i64 !io
   (let* ((docs (gen-gin-docs 0 300 nil))
-         (gin (jb/jsonb-gin-build docs))
+         (gin (jg/jsonb-gin-build docs))
          (qs (list
                "{}"
                "{\"cat\":\"c3\"}"
@@ -297,8 +298,8 @@
                "{\"extra\":1}"))
          (f1 (check-gin-queries gin docs qs 0))
          (f2 (check "gin-has-key-parity"
-               (equal (jb/jsonb-gin-has-key gin "extra") (linear-has-key docs 0 300 "extra" nil))))
-         (f3 (check "gin-doc-count" (fx= (jb/jsonb-gin-doc-count gin) 300))))
+               (equal (jg/jsonb-gin-has-key gin "extra") (linear-has-key docs 0 300 "extra" nil))))
+         (f3 (check "gin-doc-count" (fx= (jg/jsonb-gin-doc-count gin) 300))))
     (+ f1 f2 f3)))
 
 ;; Append a valid Castagnoli CRC32C trailer to a crafted AFTS body string.
@@ -381,26 +382,26 @@
                      (must-jsonb "{\"b\":9007199254740992.0}")
                      (must-jsonb "{\"c\":10000000000000000}")
                      (must-jsonb "{\"c\":1e16}")))
-         (gin (jb/jsonb-gin-build gdocs))
-         (g-int (jb/jsonb-gin-contains gin (must-jsonb "{\"a\":1}")))
-         (g-flt (jb/jsonb-gin-contains gin (must-jsonb "{\"a\":1.0}")))
-         (g-negz (jb/jsonb-gin-contains gin (must-jsonb "{\"z\":-0.0}")))
-         (g-posz (jb/jsonb-gin-contains gin (must-jsonb "{\"z\":0.0}")))
-         (g-zero (jb/jsonb-gin-contains gin (must-jsonb "{\"z\":0}")))
-         (g-hask (jb/jsonb-gin-has-key gin "k"))
+         (gin (jg/jsonb-gin-build gdocs))
+         (g-int (jg/jsonb-gin-contains gin (must-jsonb "{\"a\":1}")))
+         (g-flt (jg/jsonb-gin-contains gin (must-jsonb "{\"a\":1.0}")))
+         (g-negz (jg/jsonb-gin-contains gin (must-jsonb "{\"z\":-0.0}")))
+         (g-posz (jg/jsonb-gin-contains gin (must-jsonb "{\"z\":0.0}")))
+         (g-zero (jg/jsonb-gin-contains gin (must-jsonb "{\"z\":0}")))
+         (g-hask (jg/jsonb-gin-has-key gin "k"))
          (l-hask (linear-has-key gdocs 0 10 "k" nil))
          ;; MEDIUM-1: Exact numeric parity for >= 2^53
          (q-b-int (must-jsonb "{\"b\":9007199254740993}"))
          (q-b-flt (must-jsonb "{\"b\":9007199254740992.0}"))
          (q-c-int (must-jsonb "{\"c\":10000000000000000}"))
          (q-c-flt (must-jsonb "{\"c\":1e16}"))
-         (gb-int (jb/jsonb-gin-contains gin q-b-int))
+         (gb-int (jg/jsonb-gin-contains gin q-b-int))
          (lb-int (linear-contains gdocs 0 10 q-b-int nil))
-         (gb-flt (jb/jsonb-gin-contains gin q-b-flt))
+         (gb-flt (jg/jsonb-gin-contains gin q-b-flt))
          (lb-flt (linear-contains gdocs 0 10 q-b-flt nil))
-         (gc-int (jb/jsonb-gin-contains gin q-c-int))
+         (gc-int (jg/jsonb-gin-contains gin q-c-int))
          (lc-int (linear-contains gdocs 0 10 q-c-int nil))
-         (gc-flt (jb/jsonb-gin-contains gin q-c-flt))
+         (gc-flt (jg/jsonb-gin-contains gin q-c-flt))
          (lc-flt (linear-contains gdocs 0 10 q-c-flt nil)))
     (+ (check "ajnb-reject-self-ref" (is-err? (jb/jsonb-from-u8-vec p-self-ref)))
        (check "ajnb-reject-huge-count" (is-err? (jb/jsonb-from-u8-vec p-huge-cnt)))
@@ -616,7 +617,7 @@
                     (must-jsonb "\"foo\"")
                     (must-jsonb "[[\"foo\"]]")
                     bigj))
-         (gin (jb/jsonb-gin-build docs))
+         (gin (jg/jsonb-gin-build docs))
          (q-id (must-jsonb "{\"id\":1234567890123456789}"))
          (q-big (must-jsonb "{\"id\":4611686018427387904}"))
          (q-foo (must-jsonb "\"foo\""))
@@ -634,16 +635,16 @@
        (check "r70-i64-min-exact" (equal (r70-json "-9223372036854775808") "-9223372036854775808"))
        (check "r70-2p63-still-parses" (not (equal (r70-json "9223372036854775808") "ERR")))
        (check "r70-big-ids-distinct" (not (jb/jsonb-contains? (at docs 0) (at docs 1))))
-       (check "r70-big-id-gin" (equal (jb/jsonb-gin-contains gin q-id) (list 0)))
+       (check "r70-big-id-gin" (equal (jg/jsonb-gin-contains gin q-id) (list 0)))
        (check "r70-bigint-from-u8" (res/ok-p big))
        (check "r70-bigint-contains-self" (jb/jsonb-contains? bigj bigj))
-       (check "r70-bigint-int-eq-float-gin" (equal (jb/jsonb-gin-contains gin q-big) (list 2 3)))
+       (check "r70-bigint-int-eq-float-gin" (equal (jg/jsonb-gin-contains gin q-big) (list 2 3)))
        (check "r70-bigint-int-eq-float-scan" (equal (linear-contains docs 0 8 q-big nil) (list 2 3)))
        (check "r70-raw-scalar-in-array" (jb/jsonb-contains? (at docs 4) q-foo))
        (check "r70-scalar-not-contains-array" (not (jb/jsonb-contains? q-foo (at docs 4))))
-       (check "r70-raw-scalar-gin" (equal (jb/jsonb-gin-contains gin q-foo) (list 4 5)))
-       (check "r70-raw-scalar-gin-scan" (equal (jb/jsonb-gin-contains gin q-foo) (linear-contains docs 0 8 q-foo nil)))
-       (check "r70-bigint-scalar-gin" (equal (jb/jsonb-gin-contains gin q-bigs) (linear-contains docs 0 8 q-bigs nil)))
+       (check "r70-raw-scalar-gin" (equal (jg/jsonb-gin-contains gin q-foo) (list 4 5)))
+       (check "r70-raw-scalar-gin-scan" (equal (jg/jsonb-gin-contains gin q-foo) (linear-contains docs 0 8 q-foo nil)))
+       (check "r70-bigint-scalar-gin" (equal (jg/jsonb-gin-contains gin q-bigs) (linear-contains docs 0 8 q-bigs nil)))
        (check "r70-reject-invalid-utf8" (is-err? (jb/jsonb-parse (cat "\"a" (bytes-byte 255) "\""))))
        (check "r70-reject-invalid-utf8-key" (is-err? (jb/jsonb-parse (cat "{\"k" (bytes-byte 192) "\":1}"))))
        (check "r70-reject-invalid-utf8-escaped" (is-err? (jb/jsonb-parse (cat "\"\\n" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\""))))
