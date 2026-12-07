@@ -150,7 +150,7 @@
 (def- core-lite-modules () -> (list str)
   (list "exp.db.types" "exp.db.btree" "exp.db.cidx" "exp.db.store" "exp.db.dense"
         "exp.db.dsl" "exp.db.ssi" "exp.db.wal" "exp.db.storage" "exp.db.pager"
-        "exp.db.pager_wb" "exp.db.pager_mmap" "exp.db.aql" "exp.db.aql_opt"
+        "exp.db.pager_wb" "exp.db.pager_gap" "exp.db.pager_inline" "exp.db.pager_mmap" "exp.db.pager_schema" "exp.db.wal_fast" "exp.db.aql" "exp.db.aql_opt"
         "exp.db.pitr" "exp.db.embed_c" "exp.db.embed_reactive"
         "exp.db.embed_wasm_accounts" "exp.db.embed_lite_wasm" "exp.db.embed_lite_c" "exp.db.acr_alnr_srv"))
 

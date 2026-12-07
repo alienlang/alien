@@ -68,9 +68,21 @@
     (if (fx>= i n) dst (unpack (i64-vec-set dst i (fxand (i64-vec-ref src i) m)) src (fx+ i 1) n m)))
 
   ;; Batch indices 0..n-1 in ascending key order, equal keys in index order (stable), for n = len keys >= 1 fixnum
-  ;; keys. Returns an empty vector when (key - min) and the index do not fit one fixnum together (keys spread over
+  ;; keys (the identity, without sorting, when they already ascend). Returns an empty vector when (key - min) and the index do not fit one fixnum together (keys spread over
   ;; more than about 2^59 / n), and the caller then applies the batch in index order instead (same result).
   (def pager-batch-order ((keys i64-vec)) -> i64-vec
+    (if (asc-p keys 1 (i64-vec-len keys)) (iota (i64-vec-make (i64-vec-len keys) 0) 0 (i64-vec-len keys)) (radix-order keys)))
+
+  ;; True when keys[i-1] <= keys[i] for every i in [i, n) (already in stable order).
+  (def- asc-p ((keys i64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fx> (i64-vec-ref keys (fx- i 1)) (i64-vec-ref keys i)) nil) (t (asc-p keys (fx+ i 1) n))))
+
+  ;; v[i] = i for i in [i, n).
+  (def- iota ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) v (iota (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; pager-batch-order of keys that are not already ascending: the packed radix sort.
+  (def- radix-order ((keys i64-vec)) -> i64-vec
     (let* ((n (i64-vec-len keys))
            (lo (if (fx> n 0) (key-min keys 1 n (i64-vec-ref keys 0)) 0))
            (hi (if (fx> n 0) (key-max keys 1 n (i64-vec-ref keys 0)) 0))
