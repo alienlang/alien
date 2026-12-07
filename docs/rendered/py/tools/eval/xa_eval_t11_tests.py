@@ -55,11 +55,20 @@ def xae_test_t11_fix():
                         (
                             (
                                 (
-                                    xae_assert_run(
-                                        "t11-fix-impl-ret-refinement",
-                                        "(trait (Sc a) (sc ((x a)) -> i64))\n       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))\n       (sc 1)",
-                                        7,
-                                        xae_make_env_ct()
+                                    (
+                                        xae_assert_err_msg(
+                                            "t11-fix-impl-ret-refinement-sig",
+                                            "(trait (Sc a) (sc ((x a)) -> i64))\n       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))\n       (sc 1)",
+                                            "Impl error: method sc of trait sc for i64 must return i64",
+                                            xae_make_env_ct()
+                                        )
+                                        if al_truthy(xae_assert_run(
+                                            "t11-fix-impl-ret-refinement",
+                                            "(trait (Sc a) (sc ((x a)) -> (i64 (>= result 0))))\n       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))\n       (sc 1)",
+                                            7,
+                                            xae_make_env_ct()
+                                        ))
+                                        else None
                                     )
                                     if al_truthy(xae_assert_err_msg(
                                         "t11-fix-impl-param-refinement-enforced",

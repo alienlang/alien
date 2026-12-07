@@ -944,7 +944,9 @@ func xaeExpandType(texpr any, smap any, tpset any, submap any, visiting any) any
 }
 
 // Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
+// The written annotation alone is also checked for a refinement binder naming a type parameter (`xae-t12-chk-binder-tp-own`).
 func xaeValidateAndExpandTypeOpts(texpr any, smap any, tpset any, effset any, allowVal any) any {
+	xaeT12ChkBinderTpOwn(texpr, smap, tpset)
 	xaeValidateTypeExpr(texpr, smap, tpset, effset, nil, allowVal)
 	et := xaeExpandType(texpr, smap, tpset, map[any]any{}, map[any]any{})
 	xaeValidateTypeExpr(et, smap, tpset, effset, nil, allowVal)
@@ -1572,17 +1574,20 @@ func xaeOrTypeExprP(p0 any, smap any, tpset any) bool {
 }
 
 // Separates a declared return type from an optional refinement predicate attached to a -> annotation: a Wave-T12
-// refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape.
+// refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape,
+// whose refined alias base contributes its own predicates too.
 func xaeSplitRetRefinement(rawret any, smap any, tpset any) any {
 	t12 := xaeT12RetRefine(rawret, smap, tpset)
 	if (t12 == nil) {
-		return xaeSplitRetRefinementTp(rawret, smap, tpset)
+		return xaeT12RetAlias2(xaeSplitRetRefinementTp(rawret, smap, tpset), smap, tpset)
 	} else {
 		return t12
 	}
 }
 
-// Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
+// Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. A quoted
+// datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it, and neither is
+// an element type reaching a refinement spec (`xae-t12-ctr-spec-p`), even one reading `result`.
 func xaeSplitRetRefinementTp(rawret any, smap any, tpset any) any {
 	if (pairp(rawret) && (xaeProperListLenLoop(rawret, 0) == 2)) {
 		t0 := alHead(rawret)
@@ -1617,7 +1622,7 @@ func xaeSplitRetRefinementTp(rawret any, smap any, tpset any) any {
 			(!alTruthy(t0NonAtomic)) &&
 			alEq(p0, alSym("result"))) {
 			return alCons(t0, p0)
-		} else if (!pairp(p0)) {
+		} else if ((!pairp(p0)) || alTruthy(xaeT12QuoteTypeP(p0))) {
 			return alCons(rawret, nil)
 		} else if (symbolp(t0) && (!(t0 == nil))) {
 			ts := stringDowncase(alStr(t0))
@@ -1636,8 +1641,9 @@ func xaeSplitRetRefinementTp(rawret any, smap any, tpset any) any {
 				alEqual(ts, "!map") ||
 				alEqual(ts, "pair") ||
 				alEqual(ts, "future")) {
-				if (alTruthy(hasRes) ||
-					(alTruthy(xaeRetPredHeadP(p0)) && (!(alTruthy(xaeOrTypeExprP(p0, smap, tpset)))))) {
+				if ((alTruthy(hasRes) ||
+						(alTruthy(xaeRetPredHeadP(p0)) && (!(alTruthy(xaeOrTypeExprP(p0, smap, tpset)))))) &&
+					(!(alTruthy(xaeT12CtrSpecP(rawret, smap, tpset))))) {
 					return alCons(t0, p0)
 				} else {
 					return alCons(rawret, nil)
@@ -3010,8 +3016,9 @@ func xaeChkReservedName(nm AlSym) bool {
 }
 
 // Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
-// `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `nv` parameter.
-func xaeDefstructFieldsLoop(nstr any, fields any, idx any, genv any, pts any, cpts any, rawi64 any, fupds any) any {
+// `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `__xa_snv` parameter, and
+// `tsc` is the generic struct's type scope those invariants are checked under (`xae-t12-tscope`).
+func xaeDefstructFieldsLoop(nstr any, fields any, idx any, genv any, pts any, cpts any, rawi64 any, fupds any, tsc any) any {
 	if (fields == nil) {
 		return genv
 	} else {
@@ -3040,9 +3047,9 @@ func xaeDefstructFieldsLoop(nstr any, fields any, idx any, genv any, pts any, cp
 		g2 := xaeEnvDefineGlobal(
 			updsym,
 			xaeMakeCloT(
-				[]any{alSym("v"), alSym("nv")},
-				[]any{[]any{alSym("__xae_b_vec-set"), alSym("v"), idx, alSym("nv")}},
-				nil,
+				[]any{alSym("__xa_sv"), alSym("__xa_snv")},
+				[]any{[]any{alSym("__xae_b_vec-set"), alSym("__xa_sv"), idx, alSym("__xa_snv")}},
+				tsc,
 				g1,
 				alStr(updsym),
 				func() any { if pairp(fupds) { return alHead(fupds) }; return nil }(),
@@ -3062,6 +3069,7 @@ func xaeDefstructFieldsLoop(nstr any, fields any, idx any, genv any, pts any, cp
 			alTail(cpts),
 			rawi64,
 			func() any { if pairp(fupds) { return alTail(fupds) }; return nil }(),
+			tsc,
 		)
 	}
 }
@@ -3186,7 +3194,7 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 					return xaeMakeCloT(
 						fields,
 						[]any{alCons(alSym("__xae_b_vec"), alCons([]any{alSym("quote"), tag}, fields))},
-						nil,
+						xaeT12Tscope(tpset),
 						g1,
 						alStr(mksym),
 						freqs,
@@ -3234,7 +3242,7 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 			),
 			g2,
 		)
-		g4 := xaeDefstructFieldsLoop(nstr, fields, 1, g3, pts, cpts, rawi64, fupds)
+		g4 := xaeDefstructFieldsLoop(nstr, fields, 1, g3, pts, cpts, rawi64, fupds, xaeT12Tscope(tpset))
 		return sname, g4
 	}
 }
@@ -3488,8 +3496,9 @@ func xaeDataValidateLoop(tstr any, variants any, k any, smap any, seen any, acc 
 	}
 }
 
-// Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors.
-func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any, tpt any) (any, any) {
+// Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors; `tsc`
+// is the generic ADT's type scope its constructors check field invariants under (`xae-t12-tscope`).
+func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any, tpt any, tsc any) (any, any) {
 	if (vspecs == nil) {
 		return reverse(aritiesRev), genv
 	} else {
@@ -3514,7 +3523,7 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 			xaeMakeCloT(
 				fields,
 				[]any{ctorBody},
-				nil,
+				tsc,
 				g1,
 				vlow,
 				alAt(spec, 3),
@@ -3547,7 +3556,15 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 			g2,
 		)
 		g4 := xaeDataFieldsLoop(vlow, fields, 1, nf, vtag, g3, fpts, tpt)
-		return xaeDataCommitLoop(alTail(vspecs), baseTag, alWrap((k + 1)), g4, alCons(nf, aritiesRev), tpt)
+		return xaeDataCommitLoop(
+			alTail(vspecs),
+			baseTag,
+			alWrap((k + 1)),
+			g4,
+			alCons(nf, aritiesRev),
+			tpt,
+			tsc,
+		)
 	}
 }
 
@@ -3601,7 +3618,15 @@ func xaeEvalData(args any, genv any) (any, any) {
 					}
 				}(),
 			)
-			arities, g2 := xaeDataCommitLoop(vspecs, baseTag, 0, g1, nil, xaeStructPt(tlow))
+			arities, g2 := xaeDataCommitLoop(
+	vspecs,
+	baseTag,
+	0,
+	g1,
+	nil,
+	xaeStructPt(tlow),
+	xaeT12Tscope(xaeTparamSet(alAt(hinfo, 2), map[any]any{})),
+)
 			nv := xaeProperListLenLoop(arities, 0)
 			g3 := func() any {
 				if (nv == 0) {

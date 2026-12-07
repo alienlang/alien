@@ -660,13 +660,14 @@ def xae_t15_mod_add_assocs_loop(items, ar: int, typmap):
         else:
             return xae_t15_mod_add_assocs_loop(tail(items), ar, typmap)
 
-# Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening.
-def xae_t15_mod_rw_record(texpr, tpset, env):
-    return cons(head(texpr), xae_t15_mod_rw_rec_args(tail(texpr), tpset, env, None))
+# Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening, each through
+# `xae-mod-rw-type-lex` under the lexical scope `lex` the record's own check sees (a parameter `lim` stays the local).
+def xae_t15_mod_rw_record(texpr, tpset, env, lex):
+    return cons(head(texpr), xae_t15_mod_rw_rec_args(tail(texpr), tpset, env, lex, None))
 
 # Rewrites each record field entry while leaving keyword names, `:opt`, `&open`, and row variables unqualified.
 # local
-def xae_t15_mod_rw_rec_args(args, tpset, env, acc):
+def xae_t15_mod_rw_rec_args(args, tpset, env, lex, acc):
     if (not pairp(args)):
         return reverse(acc)
     else:
@@ -674,15 +675,15 @@ def xae_t15_mod_rw_rec_args(args, tpset, env, acc):
         if (pairp(a) and al_truthy(xae_proper_list_p(a))):
             n = xae_proper_list_len_loop(a, 0)
             if al_num_eq(n, 2):
-                return xae_t15_mod_rw_rec_args(tail(args), tpset, env, cons([head(a), xae_mod_rw_type(head(tail(a)), tpset, env)], acc))
+                return xae_t15_mod_rw_rec_args(tail(args), tpset, env, lex, cons([head(a), xae_mod_rw_type_lex(head(tail(a)), tpset, env, lex)], acc))
             elif (al_num_eq(n, 3) and
                 symbolp(head(tail(a))) and
                 al_equal(string_downcase(str(head(tail(a)))), ":opt")):
-                return xae_t15_mod_rw_rec_args(tail(args), tpset, env, cons([head(a), head(tail(a)), xae_mod_rw_type(nth(2, a), tpset, env)], acc))
+                return xae_t15_mod_rw_rec_args(tail(args), tpset, env, lex, cons([head(a), head(tail(a)), xae_mod_rw_type_lex(nth(2, a), tpset, env, lex)], acc))
             else:
-                return xae_t15_mod_rw_rec_args(tail(args), tpset, env, cons(a, acc))
+                return xae_t15_mod_rw_rec_args(tail(args), tpset, env, lex, cons(a, acc))
         else:
-            return xae_t15_mod_rw_rec_args(tail(args), tpset, env, cons(a, acc))
+            return xae_t15_mod_rw_rec_args(tail(args), tpset, env, lex, cons(a, acc))
 
 # Rewrites a trait associated-type declaration `(:type Name Bound ...)` in module scope.
 def xae_t15_mod_rw_assoc_decl(m, curmod, env, tdisp: str):
