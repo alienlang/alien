@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 14 structs | 85 effectful]
+# [Alien pure view (python) | 154 fns, 14 structs | 86 effectful]
 # effects: spawn=11
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1042,18 +1042,44 @@ def acr_raft__proxy_shutdown(store: Pid[rs.Raftstoremsg], back: Pid[AcrRaft__Raf
     send(back, AcrRaft__RouterStoreDone(tok, ok))
     return sym("done")
 
+# Discard stale NodeTick messages queued while a replica was blocked on synchronous disk I/O
+# so a slow fsync cannot trigger an immediate burst of election ticks right after returning.
+# local
+# !caps: !actors
+def acr_raft__drain_stale_ticks(rem: int) -> bool:
+    if (rem <= 0):
+        return True
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return True
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrRaft__NodeTick():
+                    return acr_raft__drain_stale_ticks(al_wrap((rem - 1)))
+
 # Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages.
 # local
 # !caps: !actors
 def acr_raft__await_node_store(tok: int) -> rs.Raftstorereply:
-    __xar_msg = recv_timeout(10000)  # recv-match
-    if __xar_msg is None:
-        return rs.storeack(None, "store reply timeout")
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrRaft__NodeStoreDone(t0, rep) if al_num_eq(t0, tok):
-                return rep
+    rep = (
+        lambda __xar_msg:
+            (
+                rs.storeack(None, "store reply timeout")
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda t0, rep: rep)(__xar_m.tok, __xar_m.rep)
+                            if (isinstance(__xar_m, AcrRaft__NodeStoreDone) and (lambda t0, rep: al_num_eq(t0, tok))(__xar_m.tok, __xar_m.rep))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(10000))
+    acr_raft__drain_stale_ticks(256)
+    return rep
 
 # Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout).
 # local
