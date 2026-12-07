@@ -26,6 +26,7 @@ xal_thread_bad_head_p(Hn) ->
         (Hn =:= "defun-local") orelse
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
+        (Hn =:= "newtype") orelse
         (Hn =:= "data") orelse
         (Hn =:= "module") orelse
         (Hn =:= "import") orelse
@@ -1150,7 +1151,7 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
                     false -> [true]
                 end
             end
-        ))(rf0(xal_t21_refine_desugar(Forms0)), t18f(xal_t18a_desugar(xal_mv_box_forms(rf0))), nforms(
+        ))(t21af(xal_t21a_desugar(Forms0)), rf0(xal_t21_refine_desugar(t21af)), t18f(xal_t18a_desugar(xal_mv_box_forms(rf0))), nforms(
             case al_truthy(xal_mnorm_needed_p(t18f, nil)) of
                 true -> xal_mnorm_eval(t18f, nil);
                 false -> al_cons(true, t18f)
@@ -1163,7 +1164,8 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
         ), pinfo(xal_verify_purity_and_parse(forms))),
         begin
             Parsed = al_cdr(pinfo),
-            {values, Defuns, Tdecls, Laws, DefMap, Tenv0, TopOther} = xal_collect_parsed_loop(Parsed, nil, nil, nil, nil, #{}, #{}, #{}, #{}, #{}),
+            {values, Defuns, Tdecls0, Laws, DefMap, Tenv00, TopOther} = xal_collect_parsed_loop(Parsed, nil, nil, nil, nil, #{}, #{}, #{}, #{}, #{}),
+            {values, Tdecls, Tenv0} = xal_t21a_resolve_tenv(Tdecls0, Tenv00),
             Tenv = xal_tenv_with_rmap(Tenv0, al_at(t15, 2)),
             Vres = begin
                 % with-arena
@@ -3666,7 +3668,7 @@ xal_t9c_mts_sfields(Fs, Acc) ->
                 is_atom(al_car(al_car(Fs))) andalso
                 (not al_null(al_car(al_car(Fs)))))) of
                 true -> [nil];
-                false -> xal_t9c_mts_sfields(al_cdr(Fs), al_cons(al_nth(1, al_car(Fs)), Acc))
+                false -> xal_t9c_mts_sfields(al_cdr(Fs), al_cons(xal_t21a_strip_ntbase(al_nth(1, al_car(Fs))), Acc))
             end
         end
     end.
@@ -3679,7 +3681,7 @@ xal_t9c_flat_fields(Fs, Acc) ->
         true -> lists:reverse(Acc);
         false -> case (al_pairp(al_car(Fs)) andalso al_pairp(al_car(al_car(Fs)))) of
             true -> xal_t9c_flat_fields(al_cdr(Fs), xal_rev_append(xal_t9c_flat_fields(al_car(Fs), nil), Acc));
-            false -> xal_t9c_flat_fields(al_cdr(Fs), al_cons(al_car(Fs), Acc))
+            false -> xal_t9c_flat_fields(al_cdr(Fs), al_cons(xal_t21a_flat_field(al_car(Fs)), Acc))
         end
     end.
 

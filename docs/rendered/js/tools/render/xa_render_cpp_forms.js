@@ -2401,7 +2401,8 @@ function xarCppScopeLastDefs(forms, idx, env, stbl, lastVal, lastTy, allTys, raw
         return xarCppScopeLastDefs(rem, al_wrap((idx + 1n)), env, stbl, mapPut(lastVal, vn, idx), lastTy, allTys, mapPut(rawVals, raw, true));
       } else if (((al_truthy(xarStrEq2(hn, "struct", "defstruct")) ||
           al_truthy(xarStrEq2(hn, "data", "deftype")) ||
-          al_equal(hn, "type")) &&
+          al_equal(hn, "type") ||
+          al_equal(hn, "newtype")) &&
         (flen >= 2n) &&
         (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {
         const [_ts, traw, _tps] = xarSplitTypeHdr(head(tail(f)));
@@ -2484,7 +2485,7 @@ function xarCppTypeDeclFormP(f) {
                   : null
               ),
               () => (
-                al_equal(hn, "type") &&
+                (al_equal(hn, "type") || al_equal(hn, "newtype")) &&
                 (
                   al_bool((flen >= 3n)) &&
                   (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))
@@ -2549,7 +2550,7 @@ function xarCppFindFwdTypes(forms, idx, lastTy, allTys, defined, env, stbl, need
         const refs = (al_truthy(xarStrEq2(hn, "struct", "defstruct")) ? (() => {
           const fields = xarStructFieldsCtx(f, stbl, new Map(), xarEnvToModCtx(env));
           return xarCppCollectFieldsTyRefs(fields, allTys, new Map());
-        })() : (al_truthy(xarStrEq2(hn, "data", "deftype")) ? xarCppCollectVariantsTyRefs(tail(tail(f)), allTys, new Map()) : (al_equal(hn, "type") ? xarCppCollectTyRefs(head(tail(tail(f))), allTys, new Map()) : new Map())));
+        })() : (al_truthy(xarStrEq2(hn, "data", "deftype")) ? xarCppCollectVariantsTyRefs(tail(tail(f)), allTys, new Map()) : ((al_equal(hn, "type") || al_equal(hn, "newtype")) ? xarCppCollectTyRefs(head(tail(tail(f))), allTys, new Map()) : new Map())));
         const nf2 = xarCppMarkUndefRefs(mapKeys(refs), defined, tlow, needFwd);
         return xarCppFindFwdTypes(rem, al_wrap((idx + 1n)), lastTy, allTys, mapPut(defined, tlow, true), env, stbl, nf2);
       }
@@ -2755,7 +2756,7 @@ function xarCppRenderPass1(items, lastTy, allTys, fwdTypes, defined, splitMods, 
         return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, acc);
       } else {
         const undefSet = xarCppDiffSets(mapKeys(allTys), defined, new Map());
-        const code = (al_truthy(xarStrEq2(hn, "struct", "defstruct")) ? xarCppRenderDefstructEnv(f, env, stbl, fwdTypes, undefSet) : (al_truthy(xarStrEq2(hn, "data", "deftype")) ? xarCppRenderDataEnv(f, env, stbl, fwdTypes, undefSet) : xarCppRenderTypeAliasEnv(f, env, stbl)));
+        const code = (al_truthy(xarStrEq2(hn, "struct", "defstruct")) ? xarCppRenderDefstructEnv(f, env, stbl, fwdTypes, undefSet) : (al_truthy(xarStrEq2(hn, "data", "deftype")) ? xarCppRenderDataEnv(f, env, stbl, fwdTypes, undefSet) : (al_equal(hn, "newtype") ? xarT21aRenderCppDecl(f, env, stbl) : xarCppRenderTypeAliasEnv(f, env, stbl))));
         const ann = (al_truthy(annotate) ? xarCppAnnotateLine(f) : "");
         const doc = xarCppRenderDocblockFor(f, docmap, docPfx, idx);
         return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, mapPut(defined, tlow, true), splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(doc, cons(ann, acc))));

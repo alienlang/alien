@@ -1,0 +1,304 @@
+;;; xa_eval_t21a_tests.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) self-test suite for alien-eval.
+;;; Exercises compiler-native newtype declarations, module exports, macros compatibility, erased helper
+;;; semantics, refined bases under --check-contracts, and Section 2.10 diagnostics 1-9, 10, 16, and 17.
+
+;; Part 1: basic, generic, phantom, effect-param, affine, chained, and module-scoped newtypes with erased semantics.
+(def- xae-test-t21a-core () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env)))
+    (and
+      (xae-assert-run "t21a-basic-erased-values"
+        "(newtype UserId i64)
+         (newtype Price f64 amount)
+         (newtype (Id a) i64)
+         (newtype (Tagged a) a)
+         (newtype Scores (vec i64))
+         (let ((u (make-userid 42))
+               (p (make-price 3.5))
+               (id (make-id 7))
+               (tg (make-tagged \"hi\"))
+               (sc (make-scores (vec 10 20))))
+           (list u (vecp u) (equal u 42)
+                 (userid-val u) (userid-with-val u 99) (userid-p u) (userid-p \"bad\")
+                 (price-amount p) (price-with-amount p 1.25) (price-p 2.5) (price-p 1)
+                 (id-val id) (id-p 9) (id-p \"x\")
+                 (tagged-val tg) (tagged-p \"any\") (tagged-p 123) (tagged-p nil)
+                 (at (scores-val sc) 1)))"
+        (list 42 nil t 42 99 t nil 3.5 1.25 t nil 7 t nil "hi" t t t 20)
+        env)
+      (xae-assert-run "t21a-effparam-and-affine"
+        "(newtype (Cb !e) (fn (i64) i64 !e))
+         (newtype Buf (!vec i64))
+         (newtype (Ids a) (!vec a))
+         (def- peek ((b &Buf)) -> i64 (vec-ref (buf-val b) 0))
+         (def- fill ((b !Buf)) -> Buf (make-buf (vec-set (buf-val b) 0 9)))
+         (def- id-buf ((b Buf)) -> Buf b)
+         (def- peek-ids ((x (&Ids i64))) -> i64 (vec-ref (ids-val x) 0))
+         (def- keep-ids ((x (!Ids i64))) -> (Ids i64) x)
+         (def run ((c (Cb !pure)) (b !Buf)) -> i64
+           (let (((b2 !Buf) (id-buf b))
+                 ((ids (!Ids i64)) (keep-ids (make-ids (vec 3 4)))))
+             (+ (funcall (cb-val c) 10) (+ (peek b2) (+ (peek (fill b2)) (peek-ids ids))))))
+         (run (make-cb (lambda ((x i64)) -> i64 (+ x 5))) (make-buf (vec 7 8)))"
+        34
+        env)
+      (xae-assert-run "t21a-module-borrow-unique-newtype"
+        "(module bm
+           (export Buf make-buf buf-val peek)
+           (newtype Buf (!vec i64))
+           (def peek ((b &Buf)) -> i64 (vec-ref (buf-val b) 0)))
+         (import bm :as m)
+         (def- read-m ((b &m/Buf)) -> i64 (m/peek b))
+         (def- pass-m ((b !m/Buf)) -> m/Buf b)
+         (read-m (pass-m (m/make-buf (vec 42 1))))"
+        42
+        env)
+      (xae-assert-run "t21a-chain-and-reverse-order"
+        "(newtype Outer Inner)
+         (newtype Inner i64)
+         (def f ((x Outer)) -> i64 (outer-val x))
+         (list (f (make-outer (make-inner 55))) (outer-p 55) (outer-p \"no\"))"
+        (list 55 t nil)
+        env)
+      (xae-assert-run "t21a-module-newtype"
+        "(module acct
+           (export UserId make-userid userid-val userid-with-val userid-p)
+           (newtype UserId i64))
+         (import acct :as a)
+         (def f ((u a/UserId)) -> i64 (a/userid-val (a/userid-with-val u (+ (a/userid-val u) 1))))
+         (list (f (a/make-userid 41)) (a/userid-p 41) (a/userid-p \"x\"))"
+        (list 42 t nil)
+        env)
+      (xae-assert-run "t21a-struct-with-newtype-fields"
+        "(newtype Meters f64)
+         (struct Pt (x Meters) (y Meters))
+         (let ((p (make-pt (make-meters 1.5) (make-meters 2.5))))
+           (f64+ (meters-val (pt-x p)) (meters-val (pt-y p))))"
+        4.0
+        env)
+      (xae-assert-run "t21a-macros-import-compat"
+        "(import macros)
+         (newtype Score i64)
+         (score-val (make-score 42))"
+        42
+        env)
+      (xae-assert-run "t21a-macros-qualified-compat"
+        "(import macros :as m)
+         (m/newtype Score i64)
+         (macros/newtype Bonus i64 pts)
+         (+ (score-val (make-score 40)) (bonus-pts (make-bonus 2)))"
+        42
+        env)
+      (xae-assert-run "t21a-type-patterns"
+        "(newtype UserId i64)
+         (newtype Outer UserId)
+         (newtype Flag bool)
+         (newtype (Id a) i64)
+         (newtype (Tagged a) a)
+         (module pm (export Key make-key key-val) (newtype Key i64))
+         (import pm :as p)
+         (def f ((x (or UserId str))) -> i64
+           (match x ((: u UserId) (userid-val u)) ((: s str) (len s))))
+         (def f-chain ((x (or Outer str))) -> i64
+           (match x ((: u Outer) (userid-val (outer-val u))) ((: s str) 0)))
+         (def f-opt ((x (? UserId))) -> i64
+           (match x ((: u (? UserId)) (if (null u) -1 (userid-val u))) (_ -2)))
+         (def f-or ((x any)) -> i64
+           (match x ((: u (or UserId str)) (if (stringp u) 100 (userid-val u))) (_ -9)))
+         (def f-gen ((x (or (Id str) str))) -> i64
+           (match x ((: u (Id str)) (id-val u)) ((: s str) 0)))
+         (def f-any ((x any)) -> bool
+           (match x ((: u (Tagged i64)) t) (_ nil)))
+         (def f-bool ((x (or Flag i64))) -> i64
+           (match x ((: b Flag) (if (flag-val b) 1 0)) ((: n i64) n)))
+         (def f-mod ((x (or p/Key str))) -> i64
+           (match x ((: k p/Key) (p/key-val k)) ((: s str) 0)))
+         (list (f (make-userid 42)) (f \"abc\")
+               (f-chain (make-outer (make-userid 7))) (f-chain \"no\")
+               (f-opt (make-userid 9)) (f-opt nil)
+               (f-or (make-userid 11)) (f-or \"hi\") (f-or 3.5)
+               (f-gen (make-id 5)) (f-gen \"x\")
+               (f-any \"anything\") (f-any nil)
+               (f-bool (make-flag t)) (f-bool (make-flag nil)) (f-bool 88)
+               (f-mod (p/make-key 19)) (f-mod \"z\"))"
+        (list 42 3 7 0 9 -1 11 100 -9 5 0 t t 1 0 88 19 0)
+        env)
+      (xae-assert-run "t21a-newtype-as-binder-and-param"
+        "(def f ((newtype i64)) -> i64 (+ newtype 1))
+         (def g () -> i64
+           (let ((newtype 5))
+             (let* ((newtype (+ newtype 10))
+                    (fn-nt (lambda ((newtype i64)) -> i64 (+ newtype 2))))
+               (+ (funcall fn-nt newtype) (f 41)))))
+         (let ((newtype (lambda ((x i64)) -> i64 (+ x 3))))
+           (list (f 41) (g) (newtype 10)))"
+        (list 42 59 13)
+        env)
+      (xae-assert-run "t21a-macro-generated-newtype"
+        "(defmacro def-nt (n) `(newtype ,n i64))
+         (def-nt GenId)
+         (genid-val (make-genid 77))"
+        77
+        env))))
+
+;; Part 2: runtime representation guards on helpers and refined newtypes under --check-contracts.
+(def- xae-test-t21a-guards-and-contracts () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env))
+        (env-ct (xae-make-env-ct)))
+    (and
+      (xae-assert-err-msg "t21a-guard-make-bigint-overflow"
+        "(newtype UserId i64) (make-userid 9999999999999999999999)"
+        "i64 overflow"
+        env)
+      (xae-assert-err-msg "t21a-guard-make-mismatch"
+        "(newtype UserId i64) (make-userid \"bad\")"
+        "Type error: expected i64, got str"
+        env)
+      (xae-assert-err-msg "t21a-guard-acc-mismatch"
+        "(newtype UserId i64) (userid-val \"bad\")"
+        "Type error: expected i64, got str"
+        env)
+      (xae-assert-err-msg "t21a-guard-with-first-mismatch"
+        "(newtype UserId i64) (userid-with-val \"bad\" 10)"
+        "Type error: expected i64, got str"
+        env)
+      (xae-assert-err-msg "t21a-guard-with-second-mismatch"
+        "(newtype UserId i64) (userid-with-val (make-userid 1) \"bad\")"
+        "Type error: expected i64, got str"
+        env)
+      (xae-assert-err-msg "t21a-guard-f64-mismatch"
+        "(newtype Price f64 amount) (make-price \"bad\")"
+        "Runtime type error"
+        env)
+      (xae-assert-run "t21a-refined-unchecked"
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+         (list (port-val (make-port 0)) (port-p 0) (port-p \"bad\"))"
+        (list 0 t nil)
+        env)
+      (xae-assert-run "t21a-refined-checked-ok"
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+         (let ((p (make-port 80)))
+           (list (port-val p) (port-val (port-with-val p 443)) (port-p 0)))"
+        (list 80 443 t)
+        env-ct)
+      (xae-assert-err-msg "t21a-refined-checked-make-trap"
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+         (make-port 0)"
+        "Contract violation (requires) in make-port"
+        env-ct)
+      (xae-assert-err-msg "t21a-refined-checked-with-trap"
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+         (port-with-val (make-port 80) 70000)"
+        "Contract violation (requires) in port-with-val"
+        env-ct))))
+
+;; Part 3: exact Section 2.10 diagnostics 1-9, 10 (reserved defmacro), 16 (cycles), 17 (length param), and ->>.
+(def- xae-test-t21a-diagnostics () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env)))
+    (and
+      (xae-assert-err-msg "t21a-diag-1-invalid-type-name"
+        "(newtype or i64)"
+        "newtype: invalid type name or"
+        env)
+      (xae-assert-err-msg "t21a-diag-2-invalid-type-header"
+        "(newtype 123 i64)"
+        "newtype: invalid type header 123"
+        env)
+      (xae-assert-err-msg "t21a-diag-3-empty-generic-header"
+        "(newtype (Box) i64)"
+        "newtype: generic type header expects at least 1 type parameter (box)"
+        env)
+      (xae-assert-err-msg "t21a-diag-4-invalid-type-param"
+        "(newtype (Box tuple) (list tuple))"
+        "newtype: invalid type parameter tuple"
+        env)
+      (xae-assert-err-msg "t21a-diag-5-dup-type-param"
+        "(newtype (Bad a a) a)"
+        "newtype: duplicate type parameter a"
+        env)
+      (xae-assert-err-msg "t21a-diag-6-invalid-base-nil"
+        "(newtype Bad !nil)"
+        "newtype: invalid base type !nil"
+        env)
+      (xae-assert-err-msg "t21a-diag-6-invalid-base-123"
+        "(newtype Bad !123)"
+        "newtype: invalid base type !123"
+        env)
+      (xae-assert-err-msg "t21a-diag-7-invalid-field-p"
+        "(newtype Bad i64 p)"
+        "newtype: invalid field name p"
+        env)
+      (xae-assert-err-msg "t21a-diag-7-invalid-field-underscore"
+        "(newtype Bad i64 _)"
+        "newtype: invalid field name _"
+        env)
+      (xae-assert-err-msg "t21a-diag-8-arity-short"
+        "(newtype Bad)"
+        "newtype: expected (newtype Name BaseType [field-name])"
+        env)
+      (xae-assert-err-msg "t21a-diag-8-arity-extra"
+        "(newtype Bad i64 val extra)"
+        "newtype: expected (newtype Name BaseType [field-name])"
+        env)
+      (xae-assert-err-msg "t21a-diag-9-nested"
+        "(def f () (newtype Bad i64) 1) (f)"
+        "newtype: a newtype declaration is only allowed at top level or directly inside a module"
+        env)
+      (xae-assert-err-msg "t21a-diag-9-nested-let"
+        "(let ((x 1)) (newtype Foo i64) x)"
+        "newtype: a newtype declaration is only allowed at top level or directly inside a module"
+        env)
+      (xae-assert-err-msg "t21a-diag-10-defmacro-reserved"
+        "(defmacro newtype (x) x)"
+        "Cannot define defmacro with reserved name: newtype"
+        env)
+      (xae-assert-err-msg "t21a-diag-14-bang-non-fbip"
+        "(newtype UserId i64) (def f ((u !UserId)) -> i64 0) 1"
+        "Type error: !userid is not a unique type: newtype userid erases to i64, which has no unique form"
+        env)
+      (xae-assert-err-msg "t21a-diag-15-amp-non-fbip"
+        "(newtype UserId i64) (def f ((u &UserId)) -> i64 0) 1"
+        "Type error: &userid is not a borrow type: newtype userid erases to i64, which has no borrowed form"
+        env)
+      (xae-assert-err-msg "t21a-diag-14-bang-param-non-fbip"
+        "(newtype (Id a) i64) (def f ((u (!Id str))) -> i64 0) 1"
+        "Type error: !id is not a unique type: newtype id erases to i64, which has no unique form"
+        env)
+      (xae-assert-err-msg "t21a-diag-15-amp-param-non-fbip"
+        "(newtype (Id a) i64) (def f ((u (&Id str))) -> i64 0) 1"
+        "Type error: &id is not a borrow type: newtype id erases to i64, which has no borrowed form"
+        env)
+      (xae-assert-err-msg "t21a-diag-14-bang-f64-non-fbip"
+        "(newtype Price f64 amount) (def f ((p !Price)) -> i64 0) 1"
+        "Type error: !price is not a unique type: newtype price erases to f64, which has no unique form"
+        env)
+      (xae-assert-err-msg "t21a-diag-15-amp-f64-non-fbip"
+        "(newtype Price f64 amount) (def f ((p &Price)) -> i64 0) 1"
+        "Type error: &price is not a borrow type: newtype price erases to f64, which has no borrowed form"
+        env)
+      (xae-assert-err-msg "t21a-diag-16-cycle-2"
+        "(newtype A B) (newtype B A) 1"
+        "newtype: cyclic newtype definition a -> b -> a"
+        env)
+      (xae-assert-err-msg "t21a-diag-16-cycle-self"
+        "(newtype A A) 1"
+        "newtype: cyclic newtype definition a -> a"
+        env)
+      (xae-assert-err-msg "t21a-diag-17-len-param-vec"
+        "(newtype (Buf N) (vec i64 N)) 1"
+        "newtype: length parameter n is not supported in a newtype header"
+        env)
+      (xae-assert-err-msg "t21a-diag-17-len-param-f64vec"
+        "(newtype (Buf N) (f64-vec N)) 1"
+        "newtype: length parameter n is not supported in a newtype header"
+        env)
+      (xae-assert-err-msg "t21a-thread-bad-head"
+        "(->> 1 (newtype UserId))"
+        "Invalid ->> step"
+        env))))
+
+;; Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
+(def xae-test-t21a () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-test-t21a-core)
+    (xae-test-t21a-guards-and-contracts)
+    (xae-test-t21a-diagnostics)))

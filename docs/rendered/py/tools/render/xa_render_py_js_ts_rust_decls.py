@@ -2450,22 +2450,25 @@ def xar_top_decl_form_p(f):
                             if (al_equal(hn, "type") and
                                 (flen >= 3) and
                                 (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f)))))))
-                            else (
-                                True
-                                if al_equal(hn, "export")
-                                else (
+                            else al_or(
+                                xar_t21a_newtype_form_p(f),
+                                lambda: (
                                     True
-                                    if al_equal(hn, "import")
+                                    if al_equal(hn, "export")
                                     else (
                                         True
-                                        if al_equal(hn, "extern-c")
+                                        if al_equal(hn, "import")
                                         else (
                                             True
-                                            if al_equal(hn, "export-c")
+                                            if al_equal(hn, "extern-c")
                                             else (
                                                 True
-                                                if (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f))))
-                                                else al_or(xar_trait_form_p(f), lambda: xar_impl_form_p(f))
+                                                if al_equal(hn, "export-c")
+                                                else (
+                                                    True
+                                                    if (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f))))
+                                                    else al_or(xar_trait_form_p(f), lambda: xar_impl_form_p(f))
+                                                )
                                             )
                                         )
                                     )
@@ -2506,6 +2509,8 @@ def xar_render_top_form_env(f, env, stbl, lang, annotate, docmap, doc_pfx, idx):
             (flen >= 3) and
             (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
             return xar_render_type_alias_env(f, env, stbl, lang)
+        elif al_truthy(xar_t21a_newtype_form_p(f)):
+            return xar_t21a_render_pjtr_decl(f, env, stbl, lang)
         elif al_equal(hn, "export"):
             return xar_render_export(tail(f), lang)
         elif al_equal(hn, "extern-c"):

@@ -1816,7 +1816,13 @@ pub fn xan_vc_cond_eq_brs(brs: Val, tacc: Val, facc: Val) -> Val {
             (al_eq(xan_t12_sym_view(xan_strip_utd(ka)), sym("sym")) &&
                 al_eq(xan_t12_sym_view(kb), sym("sym"))) ||
             (al_eq(xan_t12_sym_view(ka), sym("sym")) &&
-                al_eq(xan_t12_sym_view(xan_strip_utd(kb)), sym("sym")))) {
+                al_eq(xan_t12_sym_view(xan_strip_utd(kb)), sym("sym"))) ||
+            (pairp(ka) &&
+                al_eq(head(ka), sym("tparam")) &&
+                (al_eq(kb, sym("bool")) || al_eq(kb, sym("null")) || al_eq(xan_t12_sym_view(kb), sym("sym")))) ||
+            (pairp(kb) &&
+                al_eq(head(kb), sym("tparam")) &&
+                (al_eq(ka, sym("bool")) || al_eq(ka, sym("null")) || al_eq(xan_t12_sym_view(ka), sym("sym"))))) {
             xan_vc_cond_eq_brs(tail(brs), cons(xan_st_add_teq(st0, a, v2), tacc), cons(xan_st_add_tne(st0, a, v2), facc))
         } else {
             cons(
@@ -2385,6 +2391,7 @@ pub fn xan_vc_cond_list_pred(op: Val, brs: Val, tacc: Val, facc: Val) -> Val {
                 xan_vc_cond_list_pred(op, tail(brs), cons(ge1, tacc), cons(eq0, facc))
             }
         } else if (al_truthy(&(xan_union_kind_p(xan_strip_utd(k)))) ||
+            (pairp(xan_strip_utd(k)) && al_eq(head(xan_strip_utd(k)), sym("tparam"))) ||
             (al_eq(op, sym("pairp")) &&
                 (al_truthy(&(xan_opt_kind_p(xan_strip_utd(k)))) ||
                     al_truthy(&(xan_nonnull_validated_kind_p(xan_strip_utd(k))))))) {

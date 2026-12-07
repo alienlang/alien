@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Impls for a newtype and its base coexist with zero runtime dispatch.
+(newtype UserId i64)
+(trait (Describe a) (describe ((x a)) -> str))
+(impl (Describe UserId) (def describe ((x UserId)) -> str (cat "user-" (str (userid-val x)))))
+(impl (Describe i64) (def describe ((x i64)) -> str (cat "int-" (str x))))
+(def main () (list (describe (make-userid 7)) (describe 7)))

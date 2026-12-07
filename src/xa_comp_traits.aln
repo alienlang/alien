@@ -832,7 +832,7 @@
                     ((symbolp fl) (string-downcase (str fl)))
                     ((and (pairp fl) (symbolp (car fl))) (string-downcase (str (car fl))))
                     (t nil)))
-           (fty (if (and (pairp fl) (pairp (cdr fl))) (xa-tr-exp-ty (nth 1 fl) tvs ctx) nil))
+           (fty (if (and (pairp fl) (pairp (cdr fl))) (xa-tr-exp-ty (xa-nt-strip-marker (nth 1 fl)) tvs ctx) nil))
            (ctx1 (if (null fname) ctx (xa-avl-put (cat "acc:" (cat owner (cat "-" fname))) fty ctx))))
       (xa-tr-add-fields owner (cdr fields) tvs ctx1))))
 

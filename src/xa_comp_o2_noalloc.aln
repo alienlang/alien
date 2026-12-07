@@ -2376,6 +2376,8 @@
        (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop)))
     ((not (null (xa-sb-has-p hn lex)))
      (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop))
+    ((and (xa-nt-cast-head-p hn) (equal argc 2))
+     (xa-o2-pre-loop (xa-push-exprs-with lex rem (cdr args)) funs globs cspec intop))
     ((xa-o2-pre-special-call-p hn argc)
      (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop))
     (t

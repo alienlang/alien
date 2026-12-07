@@ -734,86 +734,91 @@ xa_mac_expand_top_counted(Forms, Stbl, Gid, Acc, Lim, Cnt) ->
             Rem = al_cdr(Forms),
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
                 true -> Hn = al_str(al_car(F)),
-                case ((Hn =:= "defstruct") orelse (Hn =:= "struct")) of
-                    true -> R = xa_mac_rw_gen_preds(xa_mac_expand_defstruct(F, Stbl, Acc), Acc, Stbl, Gid, nil),
+                case al_truthy(xa_nt_carrier_p(F)) of
+                    true -> R = xa_mac_rw_gen_preds(xa_nt_expand_decl(F, Stbl, Acc), Acc, Stbl, Gid, nil),
                     xa_mac_top_next(Rem, Stbl, al_cdr(R), al_car(R), Acc, Lim, Cnt);
-                    false -> case (Hn =:= "data") of
-                        true -> R_1 = xa_mac_rw_gen_preds(xa_mac_expand_data(F, Stbl, Acc), Acc, Stbl, Gid, nil),
+                    false -> case ((Hn =:= "defstruct") orelse (Hn =:= "struct")) of
+                        true -> R_1 = xa_mac_rw_gen_preds(xa_mac_expand_defstruct(F, Stbl, Acc), Acc, Stbl, Gid, nil),
                         xa_mac_top_next(Rem, Stbl, al_cdr(R_1), al_car(R_1), Acc, Lim, Cnt);
-                        false -> case ((Hn =:= "export") orelse
-                            (Hn =:= "extern-c") orelse
-                            (Hn =:= "export-c") orelse
-                            (Hn =:= "__xa_mod_priv_meta") orelse
-                            (Hn =:= "__xa_struct_meta") orelse
-                            (Hn =:= "__xa_data_meta") orelse
-                            (Hn =:= "__xa_type_meta")) of
-                            true -> xa_mac_top_next(Rem, Stbl, Gid, al_cons(F, Acc), Acc, Lim, Cnt);
-                            false -> case (Hn =:= "__xa_mod_top") of
-                                true -> Inner = al_nth(2, F),
-                                case al_null(xa_mac_has_match_loop([Inner])) of
-                                    true -> xa_mac_top_next(Rem, Stbl, Gid, al_cons(F, Acc), Acc, Lim, Cnt);
-                                    false ->
-                                        Rw = xa_mac_rw_eval(Inner, nil, xa_mac_mod_top_stbl(Inner, Stbl), Gid),
-                                        xa_mac_top_next(
-                                            Rem,
-                                            Stbl,
-                                            al_cdr(Rw),
-                                            al_cons(['__xa_mod_top', al_nth(1, F), al_car(Rw)], Acc),
-                                            Acc,
-                                            Lim,
-                                            Cnt
-                                        )
-                                end;
-                                false -> case ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) of
-                                    true -> Normhd = case ((Hn =:= "def") orelse (Hn =:= "defun")) of
-                                        true -> defun;
-                                        false -> 'defun-local'
-                                    end,
-                                    Hdr = al_nth(1, F),
-                                    Fnstbl = case (is_list(Hdr) andalso Hdr =/= []) of
-                                        true ->
-                                            Hi = xa_parse_fn_hdr(Hdr, "Function error"),
-                                            xa_avl_put("__fn_tparams", xa_str_list_to_avl(al_nth(2, Hi), nil), Stbl);
-                                        false -> Stbl
-                                    end,
-                                    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
-                                    Hasret = al_nth(0, Sig),
-                                    Rawret = al_nth(1, Sig),
-                                    Hascap = al_nth(2, Sig),
-                                    Rawcap = al_nth(3, Sig),
-                                    Body = al_nth(4, Sig),
-                                    BodyNeeds = xa_mac_has_match_loop(Body),
-                                    case ((BodyNeeds =:= nil orelse BodyNeeds =:= []) andalso
-                                        al_null(xa_mac_params_need_p(al_nth(2, F))) andalso
-                                        al_null(xa_mac_ret_needs_p(Hasret, Rawret))) of
-                                        true ->
-                                            Nf = case ((Hn =:= "def") orelse (Hn =:= "def-")) of
-                                                true -> al_cons(Normhd, al_cdr(F));
-                                                false -> F
-                                            end,
-                                            xa_mac_top_next(Rem, Stbl, Gid, al_cons(Nf, Acc), Acc, Lim, Cnt);
-                                        false ->
-                                            Rwp = xa_mac_rw_param_preds(al_nth(2, F), Fnstbl, Gid, nil),
-                                            Rwr = xa_mac_rw_ret_pred(Hasret, Rawret, Fnstbl, al_cdr(Rwp)),
-                                            Rw_1 = case al_truthy(BodyNeeds) of
-                                                true -> xa_mac_rw_list(Body, nil, xa_mac_def_scope_stbl(al_nth(2, F), Body, Fnstbl), al_cdr(Rwr));
-                                                false -> al_cons(Body, al_cdr(Rwr))
-                                            end,
-                                            Withcap = case al_truthy(Hascap) of
-                                                true -> al_cons(Rawcap, al_car(Rw_1));
-                                                false -> al_car(Rw_1)
-                                            end,
-                                            Nrest = case al_truthy(Hasret) of
-                                                true -> ['->' | al_cons(al_car(Rwr), Withcap)];
-                                                false -> Withcap
-                                            end,
-                                            Nf_1 = [Normhd | [Hdr | al_cons(al_car(Rwp), Nrest)]],
-                                            xa_mac_top_next(Rem, Stbl, al_cdr(Rw_1), al_cons(Nf_1, Acc), Acc, Lim, Cnt)
-                                    end;
-                                    false -> case al_null(xa_mac_has_match_loop([F])) of
+                        false -> case (Hn =:= "data") of
+                            true -> R_2 = xa_mac_rw_gen_preds(xa_mac_expand_data(F, Stbl, Acc), Acc, Stbl, Gid, nil),
+                            xa_mac_top_next(Rem, Stbl, al_cdr(R_2), al_car(R_2), Acc, Lim, Cnt);
+                            false -> case ((Hn =:= "export") orelse
+                                (Hn =:= "extern-c") orelse
+                                (Hn =:= "export-c") orelse
+                                (Hn =:= "__xa_mod_priv_meta") orelse
+                                (Hn =:= "__xa_struct_meta") orelse
+                                (Hn =:= "__xa_data_meta") orelse
+                                (Hn =:= "__xa_type_meta") orelse
+                                (Hn =:= "__xa_newtype_meta")) of
+                                true -> xa_mac_top_next(Rem, Stbl, Gid, al_cons(F, Acc), Acc, Lim, Cnt);
+                                false -> case (Hn =:= "__xa_mod_top") of
+                                    true -> Inner = al_nth(2, F),
+                                    case al_null(xa_mac_has_match_loop([Inner])) of
                                         true -> xa_mac_top_next(Rem, Stbl, Gid, al_cons(F, Acc), Acc, Lim, Cnt);
-                                        false -> Rw_2 = xa_mac_rw_eval(F, nil, Stbl, Gid),
-                                        xa_mac_top_next(Rem, Stbl, al_cdr(Rw_2), al_cons(al_car(Rw_2), Acc), Acc, Lim, Cnt)
+                                        false ->
+                                            Rw = xa_mac_rw_eval(Inner, nil, xa_mac_mod_top_stbl(Inner, Stbl), Gid),
+                                            xa_mac_top_next(
+                                                Rem,
+                                                Stbl,
+                                                al_cdr(Rw),
+                                                al_cons(['__xa_mod_top', al_nth(1, F), al_car(Rw)], Acc),
+                                                Acc,
+                                                Lim,
+                                                Cnt
+                                            )
+                                    end;
+                                    false -> case ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) of
+                                        true -> Normhd = case ((Hn =:= "def") orelse (Hn =:= "defun")) of
+                                            true -> defun;
+                                            false -> 'defun-local'
+                                        end,
+                                        Hdr = al_nth(1, F),
+                                        Fnstbl = case (is_list(Hdr) andalso Hdr =/= []) of
+                                            true ->
+                                                Hi = xa_parse_fn_hdr(Hdr, "Function error"),
+                                                xa_avl_put("__fn_tparams", xa_str_list_to_avl(al_nth(2, Hi), nil), Stbl);
+                                            false -> Stbl
+                                        end,
+                                        Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+                                        Hasret = al_nth(0, Sig),
+                                        Rawret = al_nth(1, Sig),
+                                        Hascap = al_nth(2, Sig),
+                                        Rawcap = al_nth(3, Sig),
+                                        Body = al_nth(4, Sig),
+                                        BodyNeeds = xa_mac_has_match_loop(Body),
+                                        case ((BodyNeeds =:= nil orelse BodyNeeds =:= []) andalso
+                                            al_null(xa_mac_params_need_p(al_nth(2, F))) andalso
+                                            al_null(xa_mac_ret_needs_p(Hasret, Rawret))) of
+                                            true ->
+                                                Nf = case ((Hn =:= "def") orelse (Hn =:= "def-")) of
+                                                    true -> al_cons(Normhd, al_cdr(F));
+                                                    false -> F
+                                                end,
+                                                xa_mac_top_next(Rem, Stbl, Gid, al_cons(Nf, Acc), Acc, Lim, Cnt);
+                                            false ->
+                                                Rwp = xa_mac_rw_param_preds(al_nth(2, F), Fnstbl, Gid, nil),
+                                                Rwr = xa_mac_rw_ret_pred(Hasret, Rawret, Fnstbl, al_cdr(Rwp)),
+                                                Rw_1 = case al_truthy(BodyNeeds) of
+                                                    true -> xa_mac_rw_list(Body, nil, xa_mac_def_scope_stbl(al_nth(2, F), Body, Fnstbl), al_cdr(Rwr));
+                                                    false -> al_cons(Body, al_cdr(Rwr))
+                                                end,
+                                                Withcap = case al_truthy(Hascap) of
+                                                    true -> al_cons(Rawcap, al_car(Rw_1));
+                                                    false -> al_car(Rw_1)
+                                                end,
+                                                Nrest = case al_truthy(Hasret) of
+                                                    true -> ['->' | al_cons(al_car(Rwr), Withcap)];
+                                                    false -> Withcap
+                                                end,
+                                                Nf_1 = [Normhd | [Hdr | al_cons(al_car(Rwp), Nrest)]],
+                                                xa_mac_top_next(Rem, Stbl, al_cdr(Rw_1), al_cons(Nf_1, Acc), Acc, Lim, Cnt)
+                                        end;
+                                        false -> case al_null(xa_mac_has_match_loop([F])) of
+                                            true -> xa_mac_top_next(Rem, Stbl, Gid, al_cons(F, Acc), Acc, Lim, Cnt);
+                                            false -> Rw_2 = xa_mac_rw_eval(F, nil, Stbl, Gid),
+                                            xa_mac_top_next(Rem, Stbl, al_cdr(Rw_2), al_cons(al_car(Rw_2), Acc), Acc, Lim, Cnt)
+                                        end
                                     end
                                 end
                             end
@@ -879,7 +884,13 @@ xa_internal_op_name_p(Hn) ->
         "__xa_future",
         "__xa_par_vec",
         "__xa_par_ref",
-        "__xa_ffi_cb"
+        "__xa_ffi_cb",
+        "__xa_ntbase",
+        "__xa_ntu",
+        "__xa_ntb",
+        "__xa_ntwrap",
+        "__xa_ntunwrap",
+        "__xa_newtype_meta"
     ).
 
 %% Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
@@ -2073,7 +2084,7 @@ xa_chk_internal_form_b(Hd, Hn, Args, Istop, Rem, AllowStash) ->
                                                                 end;
                                                                 false -> case (al_truthy(Istop) andalso
                                                                     ((Hn =:= "defstruct") orelse (Hn =:= "struct") orelse (Hn =:= "data") orelse (Hn =:= "type"))) of
-                                                                    true -> _Dok_1 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                                                    true -> _Dok_1 = xa_chk_decl_loop(xa_chk_push_list(xa_nt_decl_args(Hn, Args), nil)),
                                                                     xa_check_internal_loop(Rem, AllowStash);
                                                                     false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
                                                                         true -> xa_check_internal_loop(xa_chk_syms_or_exprs(Args, nil, Rem), AllowStash);
@@ -2176,7 +2187,7 @@ xa_chk_int_syms_loop(Stk, AllowStash) ->
                                     end;
                                     false -> case al_truthy(xa_chk_bad_op_head_opts(Hn, AllowStash)) of
                                         true -> error(("Forbidden internal compiler op in user code: " ++ al_str(Hd)));
-                                        false -> xa_chk_int_syms_loop(xa_chk_push_list(Tl, Rem), AllowStash)
+                                        false -> xa_chk_int_syms_loop(xa_chk_push_list(xa_nt_decl_args(Hn, Tl), Rem), AllowStash)
                                     end
                                 end
                             end;
@@ -3062,6 +3073,7 @@ xa_pure_top_skip_p(Hn) ->
         (Hn =:= "__xa_struct_meta") orelse
         (Hn =:= "__xa_data_meta") orelse
         (Hn =:= "__xa_type_meta") orelse
+        (Hn =:= "__xa_newtype_meta") orelse
         (Hn =:= "__xa_mod_priv_meta")).
 
 %% Explicit-stack `--pure` syntax gate rejecting imperative forms (`defvar`, `setq`, `while`) and typed

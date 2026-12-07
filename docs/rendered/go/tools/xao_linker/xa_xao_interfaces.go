@@ -2410,7 +2410,10 @@ func xalXifValidMetaP(m string) bool {
 														)
 													},
 												)
-											} else if alTruthy(xalT15MemberP(h, []any{"__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"})) {
+											} else if alTruthy(xalT15MemberP(
+												h,
+												[]any{"__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat", "__xa_newtype_meta"},
+											)) {
 												return xalXifValidMeta2P(h, m, f)
 											} else if alTruthy(xalXuHeadP(h)) {
 												return xalXuValidP(h, m, f)
@@ -3018,6 +3021,7 @@ func xalIfaceHeadKwP(tok string) bool {
 		alEqual(tok, "module") ||
 		alEqual(tok, "struct") ||
 		alEqual(tok, "defstruct") ||
+		alEqual(tok, "newtype") ||
 		alEqual(tok, "data") ||
 		alEqual(tok, "trait") ||
 		alEqual(tok, "impl") ||
@@ -3324,6 +3328,7 @@ func xalIfaceHdrAtom(s string, i int64, n int64, depth int64, bdepth int64, mode
 			return alValues(nil, true)
 		} else if (alEqual(tok, "struct") ||
 			alEqual(tok, "defstruct") ||
+			alEqual(tok, "newtype") ||
 			alEqual(tok, "data") ||
 			alEqual(tok, "type") ||
 			alEqual(tok, "export") ||
@@ -4009,9 +4014,14 @@ func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any,
 							xalXifSdNeedsRefineP(idx, rec, ictx),
 							func() any {
 								return alOr(
-									alAnd(hasIface, func() any { return (alLen(alAt(sum, 6)) > 0) }),
+									xalT21aNeedsRefineP(idx, rec, ictx),
 									func() any {
-										return xalXifTgenRetryP(alAt(rec, 1))
+										return alOr(
+											alAnd(hasIface, func() any { return (alLen(alAt(sum, 6)) > 0) }),
+											func() any {
+												return xalXifTgenRetryP(alAt(rec, 1))
+											},
+										)
 									},
 								)
 							},
@@ -4381,6 +4391,8 @@ func xalXifMetaName(m string) any {
 func xalXifMetaDupKey(m string) any {
 	if alTruthy(xalT15MemberP(xalT15MetaHead(m), []any{"__xa_impl_meta2", "__xa_xif_feat"})) {
 		return nil
+	} else if alEqual(xalT15MetaHead(m), "__xa_newtype_meta") {
+		return xalT21aDupKey(m)
 	} else if alTruthy(xalXuHeadP(xalT15MetaHead(m))) {
 		return xalXuDupKey(m)
 	} else {
@@ -4438,21 +4450,20 @@ func xalXifDupKindMsg(kind string) string {
 
 // Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
 // reject cross-file module, type, or (trait, type) impl collisions.
-func xalXifDupMetas(ms XalStrlist, idx int64, paths XalStrlist, seen XalIntmap) struct{ Head any; Tail XalIntmap } {
+func xalXifDupMetas(ms XalStrlist, idx int64, paths XalStrlist, seen map[string]any) struct{ Head any; Tail map[string]any } {
 	if (ms == nil) {
-		return struct{ Head any; Tail XalIntmap }{Head: nil, Tail: seen}
+		return struct{ Head any; Tail map[string]any }{Head: nil, Tail: seen}
 	} else {
 		m := alHead(ms)
 		kn := xalXifMetaDupKey(m)
 		if (kn == nil) {
 			return xalXifDupMetas(alTail(ms), idx, paths, seen)
 		} else {
-			key := alCat(alHead(kn), ":", alTail(kn))
-			prev := alGet(seen, key)
-			if ((!(prev == nil)) && (!(prev == idx))) {
-				return struct{ Head any; Tail XalIntmap }{Head: alCat(xalXifDupKindMsg(alHead(kn)), alTail(kn), " defined in both ", nth(prev, paths), " and ", nth(idx, paths)), Tail: seen}
+			r := xalT21aDupStep(m, kn, idx, paths, seen)
+			if alTruthy(alHead(r)) {
+				return r
 			} else {
-				return xalXifDupMetas(alTail(ms), idx, paths, alPut(seen, key, idx))
+				return xalXifDupMetas(alTail(ms), idx, paths, alTail(r))
 			}
 		}
 	}
@@ -4933,7 +4944,7 @@ func xalImportedDescs(names XalStrlist, tname string, acc []any) []any {
 }
 
 // Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
-func xalXifDupCheck(i int64, n int64, imap XalIdxvecmap, paths XalStrlist, seen XalIntmap) any {
+func xalXifDupCheck(i int64, n int64, imap XalIdxvecmap, paths XalStrlist, seen map[string]any) any {
 	if (i >= n) {
 		return xalXuCoherence(n, imap, paths)
 	} else {
@@ -4984,18 +4995,10 @@ func xalXifIndexLoop(i int64, n int64, imap XalIdxvecmap, tmap map[string]XalInt
 	}
 }
 
-// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
+// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-info
 func xalXifContext(imap XalIdxvecmap, n int64, ovr XalStrset) []any {
 	ix := xalXifIndexLoop(0, n, imap, map[any]any{}, map[any]any{}, map[any]any{})
-	return []any{
-		imap,
-		alAt(ix, 0),
-		alAt(ix, 1),
-		alAt(ix, 2),
-		ovr,
-		nil,
-		xalT21StatusMap(imap, mapKeys(imap), map[any]any{}),
-	}
+	return []any{imap, alAt(ix, 0), alAt(ix, 1), alAt(ix, 2), ovr, nil, xalT21aBuildInfo(imap)}
 }
 
 // Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
@@ -5062,11 +5065,11 @@ func xalXifAddIdxs(idxs XalIntlist, self int64, mods XalIdxset) XalIdxset {
 	}
 }
 
-// Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+// Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer's t21 marker.
 func xalXifAddSig(nm string, self int64, ictx []any, sigs XalStrset) XalStrset {
 	rec := alGet(alAt(ictx, 2), nm)
 	if (alTruthy(rec) && (!(alAt(rec, 0) == self))) {
-		_chk := xalT21ChkProducerCtx(alAt(rec, 0), ictx)
+		xalT21aChkProducer(alAt(rec, 0), ictx)
 		return alNarrow[XalStrset](alPut(sigs, nm, true))
 	} else {
 		return sigs
@@ -5145,13 +5148,17 @@ func xalXifScanImports(ibin string, pos int64, n int64, self int64, ictx []any, 
 	}
 }
 
-// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
-func xalXifMetaItems(idxs XalIntlist, imap XalIdxvecmap, acc XalStrlist) XalStrlist {
+// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer.
+func xalXifMetaItems(idxs XalIntlist, ictx []any, acc XalStrlist) XalStrlist {
 	if (idxs == nil) {
 		return acc
 	} else {
-		_chk := xalT21ChkProducer(alHead(idxs), imap)
-		return xalXifMetaItems(alTail(idxs), imap, xalXifMetaItemsOne(alAt(alGet(imap, alHead(idxs)), 1), acc))
+		xalT21aChkProducer(alHead(idxs), ictx)
+		return xalXifMetaItems(
+			alTail(idxs),
+			ictx,
+			xalXifMetaItemsOne(alAt(alGet(alAt(ictx, 0), alHead(idxs)), 1), acc),
+		)
 	}
 }
 
@@ -5514,7 +5521,7 @@ func xalXifUnionKeys(xs XalStrlist, set XalStrset) XalStrset {
 
 // Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 func xalXifMetaTextFor(self int64, cbin string, pbin string, ibin string, ictx []any) string {
-	return xalT21MetaTextFor(alAt(xalXifModsFor(self, cbin, pbin, ibin, ictx), 0), ictx)
+	return xalT21aMetaTextFor(alAt(xalXifModsFor(self, cbin, pbin, ibin, ictx), 0), ictx)
 }
 
 // Interface item text for module `self` (or "" when it references no sibling interface names)
@@ -5530,7 +5537,7 @@ func xalXifTextOf(ms []any, cbin string, ictx []any) string {
 	if ((xalListLen(mapKeys(mods)) == 0) && (snames == nil) && (xalListLen(mapKeys(ustd)) == 0)) {
 		return ""
 	} else {
-		return xalT21TextOf(mods, snames, xalXifUstdItems(xalSortStrList(mapKeys(ustd)), nil), ictx)
+		return xalT21aTextOf(mods, snames, ustd, ictx)
 	}
 }
 

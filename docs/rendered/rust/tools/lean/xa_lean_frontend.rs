@@ -2535,14 +2535,18 @@ pub fn xal_struct_raw_f64_p(srec: Val) -> Val {
 
 /// Emits the Lean `AVal -> Bool` runtime type-guard predicate matching AOT's subtag check for struct `sn` (152/120/104).
 pub fn xal_struct_guard_pred(sn: Val, srec: Val) -> Val {
-    let tag = xal_lean_str(concat("__struct_", sn.to_string()));
-    let nf = (xal_proper_list_len(al_at(srec, 1))).to_string();
-    if al_truthy(&(xal_struct_raw_i64_p(srec))) {
-        concat("(aIsRawStruct 0 ", tag, " ", nf, ")")
-    } else if al_truthy(&(xal_struct_raw_f64_p(srec))) {
-        concat("(aIsRawStruct 1 ", tag, " ", nf, ")")
+    if al_truthy(&(xal_t21a_nt_srec_p(srec))) {
+        xal_t21a_nt_guard_pred(srec)
     } else {
-        concat("(aIsBoxedStruct ", tag, " ", nf, ")")
+        let tag = xal_lean_str(concat("__struct_", sn.to_string()));
+        let nf = (xal_proper_list_len(al_at(srec, 1))).to_string();
+        if al_truthy(&(xal_struct_raw_i64_p(srec))) {
+            concat("(aIsRawStruct 0 ", tag, " ", nf, ")")
+        } else if al_truthy(&(xal_struct_raw_f64_p(srec))) {
+            concat("(aIsRawStruct 1 ", tag, " ", nf, ")")
+        } else {
+            concat("(aIsBoxedStruct ", tag, " ", nf, ")")
+        }
     }
 }
 
@@ -3958,13 +3962,18 @@ pub fn xal_parse_defstruct_form_with(f: Val, tmap: Val) -> Val {
             let eparams = al_at(hdr, 3);
             let r2 = tail(tail(f));
             let raw = xal_defstruct_raw_fields_with(r2, tmap, tparams);
-            let pres = xal_parse_param_list(raw);
-            if (head(pres).is_none() || (!(al_at(tail(pres), 3)).is_none())) {
-                None
+            let nt_sr = xal_t21a_parse_nt_struct(sn, raw, tparams, eparams, all_params);
+            if (!nt_sr.is_none()) {
+                nt_sr
             } else {
-                let info = tail(pres);
-                let has_t = al_or(al_at(info, 2), || (!all_params.is_none()));
-                vec![sn, al_at(info, 0), al_at(info, 1), has_t, tparams, eparams, all_params]
+                let pres = xal_parse_param_list(raw);
+                if (head(pres).is_none() || (!(al_at(tail(pres), 3)).is_none())) {
+                    None
+                } else {
+                    let info = tail(pres);
+                    let has_t = al_or(al_at(info, 2), || (!all_params.is_none()));
+                    vec![sn, al_at(info, 0), al_at(info, 1), has_t, tparams, eparams, all_params]
+                }
             }
         }
     } else {

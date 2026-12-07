@@ -66,6 +66,7 @@ def xan_run_self_test():
     p30 = xan_st_t18a_patterns()
     pt18c = xan_st_t18c_borrows()
     pt21 = xan_st_t21_dyn_refines()
+    pt21a = xan_st_t21a_newtypes()
     ok = (
         (
             (
@@ -94,7 +95,15 @@ def xan_run_self_test():
                                                                                                         (
                                                                                                             (
                                                                                                                 (
-                                                                                                                    (((pt21 if al_truthy(pt18c) else None) if al_truthy(p30) else None) if al_truthy(p29) else None)
+                                                                                                                    (
+                                                                                                                        (
+                                                                                                                            ((pt21a if al_truthy(pt21) else None) if al_truthy(pt18c) else None)
+                                                                                                                            if al_truthy(p30)
+                                                                                                                            else None
+                                                                                                                        )
+                                                                                                                        if al_truthy(p29)
+                                                                                                                        else None
+                                                                                                                    )
                                                                                                                     if al_truthy(p28)
                                                                                                                     else None
                                                                                                                 )

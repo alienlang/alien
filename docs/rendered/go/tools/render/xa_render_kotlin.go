@@ -1733,6 +1733,8 @@ func xarKtRenderBuiltinExpr(expr any, env any, stbl any) string {
 		std := xarKtRenderStdBuiltin(hn, args, n, env, stbl)
 		if (!(std == nil)) {
 			return std
+		} else if alTruthy(xarT21aCallP(hn, env, stbl)) {
+			return xarT21aKtCall(hn, args, env, stbl)
 		} else {
 			sa := xarKtTryStructOrAdtCall(hn, args, n, env, stbl)
 			if (!(sa == nil)) {

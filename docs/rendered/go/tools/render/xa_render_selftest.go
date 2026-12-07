@@ -3792,7 +3792,13 @@ func xarStContainersAndHelpers(td any) any {
 						)
 						okT15 := xarT15TestRun(td)
 						okT18b := xarT18bTestRun(td)
-						return alAnd(okOrig, func() any { return alAnd(okT15, func() any { return okT18b }) })
+						okT21a := xarT21aTestRun(td)
+						return alAnd(
+							okOrig,
+							func() any {
+								return alAnd(okT15, func() any { return alAnd(okT18b, func() any { return okT21a }) })
+							},
+						)
 					}(),
 				)
 			}(),

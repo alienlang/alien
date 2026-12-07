@@ -628,6 +628,8 @@ fn xaf_emit_list_node(src: Val, nd: Val, col: Val) -> Val {
             } else {
                 xaf_emit_list_default(src, nd, hd_s, args, trail, col)
             }
+        } else if al_eq(al_vec_get_or(nd, 6, None), sym("t21a-newtype")) {
+            xaf_t21a_emit_newtype(src, nd, hd_s, args, trail, col)
         } else {
             xaf_emit_list_default(src, nd, hd_s, args, trail, col)
         }
@@ -1089,6 +1091,7 @@ fn xaf_stream_prescan(src: String, i: i64, n: i64, decls: Vec<Vec<Val>>, ldefs: 
                         (hn == "struct") ||
                         (hn == "defstruct") ||
                         (hn == "data") ||
+                        (hn == "newtype") ||
                         (hn == "trait") ||
                         (hn == "impl")) {
                         xaf_prescan_decl(src, p, n, decls, ldefs, has_uq)

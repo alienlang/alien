@@ -2540,7 +2540,11 @@ fn xar_scan_decl_cases_loop(src: String, idx: i64, n: i64, depth: i64, kind: i64
             let end = (if (end0 <= p) { al_wrap((p + 1)) } else { end0 });
             if ((depth == d_top) && (kind == 1)) {
                 let low = string_downcase((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                let nk = (if (low == "data") { 2 } else { (if ((low == "struct") || (low == "defstruct") || (low == "type") || (low == "trait")) { 3 } else { (if ((depth == 1) && (low == "module")) { 10 } else { 0 }) }) });
+                let nk = (if (low == "data") { 2 } else { (if ((low == "struct") ||
+                    (low == "defstruct") ||
+                    (low == "type") ||
+                    (low == "newtype") ||
+                    (low == "trait")) { 3 } else { (if ((depth == 1) && (low == "module")) { 10 } else { 0 }) }) });
                 if (nk == 0) {
                     xar_scan_decl_cases_loop(src, xar_fast_skip_sexpr(src, end, n, 1), n, (if al_truthy(&(inmod)) { 1 } else { 0 }), (if al_truthy(&(inmod)) { 11 } else { 0 }), inmod, None, cases)
                 } else {
@@ -3433,6 +3437,8 @@ pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Va
                 let st1 = (if tps.is_none() { st0 } else { map_put(st0, concat("__type_tparams_", key), tps) });
                 let st2 = xar_mod_put_def(st1, mod_pfx, tlow);
                 xar_prescan_type_hdrs_loop(rem, st2, cases, mod_pfx)
+            } else if al_truthy(&(xar_t21a_newtype_form_p(f))) {
+                xar_prescan_type_hdrs_loop(rem, xar_t21a_prescan_newtype(f, stbl, cases, mod_pfx), cases, mod_pfx)
             } else if (al_truthy(&(xar_str_eq2(hn, "defstruct", "struct"))) &&
                 pairp(tail(f)) &&
                 al_truthy(&(xar_core_m_type_hdr_p(head(tail(f)))))) {
@@ -4061,6 +4067,19 @@ pub fn xar_render_banner(stats: Val, lang: Val) -> Val {
     } else {
         ""
     };
-    concat(head_2, eff_line, int_line, py_dc, py_gen, py_ann, py_lit, py_tr)
+    let py_nt = if ((lang == "py") && (!stbl.is_none()) && stbl.contains_key("__has_newtype")) {
+        concat(if ((st > 0) ||
+                al_truthy(&(has_gen)) ||
+                (py_ann.len() > 0) ||
+                (py_lit.len() > 0) ||
+                (py_tr.len() > 0)) {
+            ""
+        } else {
+            "from __future__ import annotations\n"
+        }, "from typing import Any, NewType\n")
+    } else {
+        ""
+    };
+    concat(head_2, eff_line, int_line, py_dc, py_gen, py_ann, py_lit, py_tr, py_nt)
 }
 

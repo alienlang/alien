@@ -1134,6 +1134,7 @@ xal_scan_atom_head(S, E, N, Depth, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOr
                                 );
                                 false -> case ((Tok =:= "struct") orelse
                                     (Tok =:= "defstruct") orelse
+                                    (Tok =:= "newtype") orelse
                                     (Tok =:= "data") orelse
                                     (Tok =:= "type") orelse
                                     (Tok =:= "trait") orelse

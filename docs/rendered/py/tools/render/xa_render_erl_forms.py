@@ -684,7 +684,7 @@ def xar_erl_collect_type_aliases_loop(forms, env, stbl, pos_pfx, idx, builtins, 
                 menv = xar_erl_env_with_mod(env, mlow, {}, {})
                 sub_entries, seen1 = xar_erl_collect_type_aliases_loop(tail(tail(f)), menv, stbl, cpfx, 0, builtins, seen, None)
                 return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen1, xar_rev_append(sub_entries, acc))
-            elif (al_equal(hn, "type") and
+            elif ((al_equal(hn, "type") or al_equal(hn, "newtype")) and
                 (flen >= 3) and
                 (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
                 _tsym, traw, tparams0 = xar_split_type_hdr(head(tail(f)))
@@ -696,10 +696,16 @@ def xar_erl_collect_type_aliases_loop(forms, env, stbl, pos_pfx, idx, builtins, 
                 ta_key = (tatom + "/" + str(arity))
                 pos_key = (pos_pfx + str(idx))
                 dup_tp = xar_erl_tparams_dup_p(tparams, {})
+                raw_tgt = head(tail(tail(f)))
+                tgt = (
+                    (lambda bc, _a: bc)(*(xar_t21a_unwrap_base(raw_tgt, stbl, xar_env_to_mod_ctx(env))))
+                    if al_equal(hn, "newtype")
+                    else raw_tgt
+                )
                 if (al_truthy(dup_tp) or (ta_key in seen) or (ta_key in builtins)):
                     return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen, acc)
                 else:
-                    return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, map_put(seen, ta_key, True), cons([ta_key, pos_key, tparams, head(tail(tail(f))), env, tparams0], acc))
+                    return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, map_put(seen, ta_key, True), cons([ta_key, pos_key, tparams, tgt, env, tparams0], acc))
             else:
                 return xar_erl_collect_type_aliases_loop(rem, env, stbl, pos_pfx, nidx, builtins, seen, acc)
 
@@ -840,6 +846,9 @@ def xar_erl_render_forms_loop(forms, env, stbl, docs, doc_pfx, pos_pfx, idx, ann
                 (flen >= 3) and
                 (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
                 tdecl = xar_erl_render_type_alias(f, env, stbl, doc, annotate, (pos_pfx + str(idx)))
+                return xar_erl_render_forms_loop(rem, env, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, cons(tdecl, type_acc), fn_acc, top_acc)
+            elif al_truthy(xar_t21a_newtype_form_p(f)):
+                tdecl = xar_t21a_render_erl_decl(f, env, stbl, doc, annotate, (pos_pfx + str(idx)))
                 return xar_erl_render_forms_loop(rem, env, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, cons(tdecl, type_acc), fn_acc, top_acc)
             elif (al_equal(hn, "defvar") and (flen >= 2) and symbolp(head(tail(f)))):
                 raw = str(head(tail(f)))

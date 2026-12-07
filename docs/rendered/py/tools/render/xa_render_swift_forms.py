@@ -1431,6 +1431,8 @@ def xar_sw_render_top_form(f, lvl: int, in_mod: bool, env, stbl, annotate, docma
             (flen >= 3) and
             (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
             return xar_sw_render_type_alias_env(f, lvl, env, stbl)
+        elif al_truthy(xar_t21a_newtype_form_p(f)):
+            return xar_t21a_render_sw_decl(f, lvl, env, stbl)
         elif (al_equal(hn, "defvar") and (flen >= 2) and symbolp(head(tail(f)))):
             vnm = xar_sw_sanitize_ident(str(head(tail(f))), xar_env_kw(env))
             vval = (xar_sw_render_expr(head(tail(tail(f))), env, stbl) if (flen >= 3) else "nil")

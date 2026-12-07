@@ -331,7 +331,9 @@ function xaeValidateTypeExpr(texpr, smap, tpset, effset, intarg, allowVal) {
   } else if (symbolp(texpr)) {
     const s = stringDowncase(al_str(texpr));
     if (al_truthy(xaeSymBangP(texpr))) {
-      if (al_truthy(intarg)) {
+      if (((al_len(s) > 1n) && smap.has(stringToSymbol(("__nt_erased:" + al_sub(s, 1n, al_len(s))))))) {
+        return xaeT21aValidateQualSym(null, al_sub(s, 1n, al_len(s)), smap, intarg);
+      } else if (al_truthy(intarg)) {
         return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level");
       } else if (al_equal(s, "!record")) {
         return xaeRaise("Type error: !record must be applied as (!record (:k T) ...)");
@@ -339,6 +341,9 @@ function xaeValidateTypeExpr(texpr, smap, tpset, effset, intarg, allowVal) {
         xaeCheckBangType(texpr);
         return true;
       }
+    } else if ((al_truthy(xaeT21aSymAmpP(texpr)) &&
+      smap.has(stringToSymbol(("__nt_erased:" + al_sub(s, 1n, al_len(s))))))) {
+      return xaeT21aValidateQualSym(true, al_sub(s, 1n, al_len(s)), smap, intarg);
     } else if (al_truthy(xaeAtomicTypeSymP(texpr))) {
       if ((al_truthy(intarg) && (al_equal(s, "t") || al_equal(s, "nil") || al_equal(s, "_")))) {
         return xaeRaise(("Type error: invalid type argument " + s));
@@ -365,10 +370,22 @@ function xaeValidateTypeExpr(texpr, smap, tpset, effset, intarg, allowVal) {
     } else {
       const hd = head(texpr);
       const args = tail(texpr);
+      const rawH = stringDowncase(al_str(hd));
       const isb = xaeSymBangP(hd);
-      const s = (al_truthy(isb) ? xaeCheckBangType(hd) : stringDowncase(al_str(hd)));
+      const isa = xaeT21aSymAmpP(hd);
+      const isQnt = (
+        al_truthy((al_truthy(isb) ? isb : isa))
+          ? (
+            al_bool((al_len(rawH) > 1n)) &&
+            al_bool(smap.has(stringToSymbol(("__nt_erased:" + al_sub(rawH, 1n, al_len(rawH))))))
+          )
+          : null
+      );
+      const s = (al_truthy(isQnt) ? al_sub(rawH, 1n, al_len(rawH)) : (al_truthy(isb) ? xaeCheckBangType(hd) : rawH));
       const n = xaeProperListLenLoop(args, 0n);
-      if (al_truthy(xaeT12QuoteTypeP(texpr))) {
+      if (al_truthy(isQnt)) {
+        return xaeT21aValidateQualApp(isa, s, args, smap, tpset, effset, intarg);
+      } else if (al_truthy(xaeT12QuoteTypeP(texpr))) {
         xaeT12ChkSingleton(texpr);
         return true;
       } else if (al_truthy(xaeT15RecordHeadP(s))) {
@@ -762,7 +779,7 @@ function xaeExpandTypeIn(texpr, smap, tpset, submap, visiting, budget) {
         }
       } else if (al_equal(hs, "dyn")) {
         return xaeT18bExpandDynIn(texpr, smap, tpset, submap, visiting, b0);
-      } else if (al_truthy(xaeEffArgShapeP(hd))) {
+      } else if ((al_truthy(xaeEffArgShapeP(hd)) && (!(al_truthy(xaeT21aQualNtHeadP(hd, smap)))))) {
         const se = xaeSubstEffElems(texpr, submap, null);
         const sz = (pairp(se) ? al_wrap((1n + xaeProperListLenLoop(se, 0n))) : 1n);
         if ((budget < sz)) {
@@ -1168,7 +1185,11 @@ function xaeTypeExprListP(xs, smap, tpset) {
 /** Recognizes valid type expressions so return-type refinements (T pred) are not confused with parameterized types. */
 function xaeTypeExprP(expr, smap, tpset) {
   if (symbolp(expr)) {
-    const s = xaeUnbangTypeStr(expr);
+    const s = (
+      al_truthy(xaeT21aSymAmpP(expr))
+        ? al_sub(stringDowncase(al_str(expr)), 1n, al_len(al_str(expr)))
+        : xaeUnbangTypeStr(expr)
+    );
     return al_or(
       xaeAtomicTypeSymP(expr),
       () => al_or(
@@ -1210,6 +1231,15 @@ function xaeTypeExprP(expr, smap, tpset) {
       return ((n === 2n) ? xaeTypeExprListP(args, smap, tpset) : null);
     } else if ((al_truthy(isBang) && al_truthy(xaeTypedVecHeadP(s)))) {
       return ((n === 1n) ? xaeVecLenOkP(head(args)) : null);
+    } else if (((al_truthy(isBang) || al_truthy(xaeT21aSymAmpP(hd))) &&
+      al_truthy(xaeT21aQualNtHeadP(hd, smap)))) {
+      const nt = al_sub(rawS, 1n, al_len(rawS));
+      const ar = xaeLookupTdeclArity(nt, smap);
+      return (
+        (!(ar === null))
+          ? ((ar > 0n) ? ((n === ar) ? xaeTargListP(args, smap, tpset) : null) : null)
+          : null
+      );
     } else if (al_truthy(isBang)) {
       return null;
     } else if (al_equal(s, "vec")) {
@@ -1965,7 +1995,9 @@ function xaeNormSymType(s) {
  */
 /** @param {string} s */
 function xaeNormSymTypeIn(s, smap) {
-  if (((al_equal(s, "num") || al_equal(s, "number")) &&
+  if (smap.has(stringToSymbol(("__nt_erased:" + s)))) {
+    return (smap.get(stringToSymbol(("__nt_erased:" + s))) ?? null);
+  } else if (((al_equal(s, "num") || al_equal(s, "number")) &&
     (!((smap.get(stringToSymbol(("__typ_decl:" + s))) ?? null) === null)))) {
     return xaeStructPt(s);
   } else {
@@ -2115,7 +2147,10 @@ function xaeNormType(typ0, tpset, smap) {
     return 0n;
   } else if (symbolp(typ)) {
     const s = stringDowncase(al_str(typ));
-    if (((al_len(s) > 1n) && (al_at(s, 0n) === 33n))) {
+    if (((al_len(s) > 1n) &&
+      ((al_at(s, 0n) === 33n) ||
+        ((al_at(s, 0n) === 38n) &&
+          smap.has(stringToSymbol(("__nt_erased:" + al_sub(s, 1n, al_len(s))))))))) {
       return xaeNormSymTypeIn(al_sub(s, 1n, al_len(s)), smap);
     } else if (tpset.has(s)) {
       return 0n;
@@ -2183,6 +2218,11 @@ function xaeNormType(typ0, tpset, smap) {
       return xaeStructPt(stringDowncase(al_str(head(tail(typ)))));
     } else if (al_equal(hs, "dyn")) {
       return xaeT18bNormDyn(typ, smap);
+    } else if (smap.has(stringToSymbol(("__nt_erased:" + hs)))) {
+      return (smap.get(stringToSymbol(("__nt_erased:" + hs))) ?? null);
+    } else if ((al_truthy(xaeT21aSymAmpP(head(typ))) &&
+      smap.has(stringToSymbol(("__nt_erased:" + al_sub(hs, 1n, al_len(hs))))))) {
+      return (smap.get(stringToSymbol(("__nt_erased:" + al_sub(hs, 1n, al_len(hs))))) ?? null);
     } else {
       return xaeStructPt(hs);
     }
@@ -2833,6 +2873,8 @@ function xaeFieldTexprP(texpr, tpset, smap) {
 function xaeDefstructRawFields(r2, tpset, smap) {
   if ((r2 === null)) {
     return null;
+  } else if (al_truthy(xaeT21aCarrierR2P(r2))) {
+    return xaeT21aUnwrapCarrierR2(r2);
   } else if (((tail(r2) === null) && ((head(r2) === null) || pairp(head(r2))))) {
     const f0 = head(r2);
     if ((f0 === null)) {
@@ -3077,6 +3119,8 @@ function xaeChkStructRedecl(nstr, smap) {
 function xaeEvalDefstruct(args, genv) {
   if ((!pairp(args))) {
     return xaeRaise("defstruct requires struct name");
+  } else if (al_truthy(xaeT21aCarrierArgsP(args))) {
+    return xaeT21aEvalNewtype(args, genv);
   } else {
     const hinfo = xaeParseTypeHdr(head(args), "Struct error");
     const nstr = al_at(hinfo, 0n);

@@ -1545,7 +1545,8 @@ export function xaMacTopNeedsP(forms: unknown): unknown {
         al_equal(hn, "export-c") ||
         al_equal(hn, "__xa_type_meta") ||
         al_equal(hn, "__xa_struct_meta") ||
-        al_equal(hn, "__xa_data_meta"))) {
+        al_equal(hn, "__xa_data_meta") ||
+        al_equal(hn, "__xa_newtype_meta"))) {
         return xaMacTopNeedsP(tail(forms));
       } else if ((al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
@@ -1939,6 +1940,9 @@ export function xaMacCollectHdrs(forms: unknown, stbl: unknown, alltp: unknown):
         const tparams = (pairp(tail(tail(tail(tail(tail(tail(f))))))) ? nth(6n, f) : null);
         const st1 = xaAvlPut(("__typ_decl:" + nstr), [null, ntparams, tparams], stbl);
         return xaMacCollectHdrs(tail(forms), st1, xaStrListToAvl(tparams, alltp));
+      } else if ((al_equal(hn, "__xa_newtype_meta") && al_truthy(xaNtMetaFormP(f)))) {
+        const st1 = xaAvlPut(("__typ_decl:" + nth(1n, f)), [null, nth(2n, f), nth(3n, f)], stbl);
+        return xaMacCollectHdrs(tail(forms), st1, xaStrListToAvl(xaNtPlainTps(nth(3n, f), null), alltp));
       } else if (al_equal(hn, "__xa_data_meta")) {
         const tname = nth(1n, f);
         const ntparams = ((pairp(tail(tail(tail(tail(f))))) && numberp(nth(4n, f))) ? nth(4n, f) : 0n);
@@ -1962,7 +1966,9 @@ export function xaMacCollectBodies(forms: unknown, stbl: unknown): unknown {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
       const hn = al_str(head(f));
-      if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
+      if (al_truthy(xaNtCarrierP(f))) {
+        return xaMacCollectBodies(tail(forms), stbl);
+      } else if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
         const _pchk = (
           (al_truthy(xaProperListP(f)) && pairp(tail(f)))
             ? true
@@ -2011,7 +2017,7 @@ export function xaMacCollectBodies(forms: unknown, stbl: unknown): unknown {
 /** Two-pass entry point collecting all `defstruct`/`struct`/`data` declarations before macro expansion. */
 export function xaMacCollectStructs(forms: unknown, stbl: unknown): unknown {
   const st1 = xaMacCollectHdrs(forms, stbl, null);
-  return xaMacCollectBodies(forms, st1);
+  return xaNtCollectBodies(forms, xaNtCollectBases(forms, st1));
 }
 
 /** Extracts the ordered list of field name symbols from a struct or variant field-spec list. */
@@ -2038,11 +2044,18 @@ export function xaMacStructMkParams(fields: unknown, acc: unknown): unknown {
  * Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
  * which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
  */
-export function xaMacStructUpdateFields(i: unknown, count: unknown, updated: unknown, refop: unknown, acc: unknown): unknown {
+export function xaMacStructUpdateFields(i: unknown, count: unknown, updated: unknown, refop: unknown, fts: unknown, stbl: unknown, acc: unknown): unknown {
   if ((i > count)) {
     return reverse(acc);
   } else {
-    return xaMacStructUpdateFields((i + 1n), count, updated, refop, cons((al_equal(i, updated) ? sym("__xa_snv") : [refop, sym("__xa_sv"), i]), acc));
+    return xaMacStructUpdateFields((i + 1n), count, updated, refop, (pairp(fts) ? tail(fts) : null), stbl, cons(
+      (
+        al_equal(i, updated)
+          ? sym("__xa_snv")
+          : xaNtRawRead(refop, i, (pairp(fts) ? head(fts) : null), stbl)
+      ),
+      acc
+    ));
   }
 }
 
@@ -2108,7 +2121,7 @@ export function xaMacGenDefunPure(sym0: unknown, tpsyms: unknown, params: unknow
  * Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
  * ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
  */
-export function xaMacStructFieldFns(nstr: unknown, ptsym: unknown, tpsyms: unknown, fields: unknown, idx: unknown, accop: unknown, mkop: unknown, tag: unknown, nf: unknown, acc: unknown): unknown {
+export function xaMacStructFieldFns(nstr: unknown, ptsym: unknown, tpsyms: unknown, fields: unknown, idx: unknown, accop: unknown, mkop: unknown, tag: unknown, nf: unknown, allf: unknown, stbl: unknown, acc: unknown): unknown {
   if ((fields === null)) {
     return acc;
   } else {
@@ -2119,10 +2132,10 @@ export function xaMacStructFieldFns(nstr: unknown, ptsym: unknown, tpsyms: unkno
     const hastyp = (pairp(sp) && pairp(tail(sp)));
     const accfn = (
       al_truthy(hastyp)
-        ? xaMacGenDefunPure(accsym, tpsyms, [[sym("__xa_sv"), ptsym]], xaRefAccRet(sp), [accop, sym("__xa_sv"), idx])
+        ? xaMacGenDefunPure(accsym, tpsyms, [[sym("__xa_sv"), ptsym]], xaRefAccRet(sp), xaNtRawRead(accop, idx, sp, stbl))
         : [sym("defun"), xaMacGenHdr(accsym, tpsyms), [[sym("__xa_sv"), ptsym]], [accop, sym("__xa_sv"), idx]]
     );
-    const updBody = cons(mkop, cons([sym("quote"), tag], xaMacStructUpdateFields(1n, nf, idx, accop, null)));
+    const updBody = cons(mkop, cons([sym("quote"), tag], xaMacStructUpdateFields(1n, nf, idx, accop, allf, stbl, null)));
     const updfn = (
       al_truthy(hastyp)
         ? xaMacGenDefun(updsym, tpsyms, [[sym("__xa_sv"), ptsym], xaRefUpdParam(sp, sym("__xa_snv"))], ptsym, updBody)
@@ -2135,7 +2148,7 @@ export function xaMacStructFieldFns(nstr: unknown, ptsym: unknown, tpsyms: unkno
           updBody
         ]
     );
-    return xaMacStructFieldFns(nstr, ptsym, tpsyms, tail(fields), (idx + 1n), accop, mkop, tag, nf, cons(updfn, cons(accfn, acc)));
+    return xaMacStructFieldFns(nstr, ptsym, tpsyms, tail(fields), (idx + 1n), accop, mkop, tag, nf, allf, stbl, cons(updfn, cons(accfn, acc)));
   }
 }
 
@@ -2180,7 +2193,7 @@ export function xaMacExpandDefstruct(form: unknown, stbl: unknown, acc: unknown)
     ]
   ]));
   const predfn = [sym("defun"), predsym, [sym("v")], sym("->"), sym("bool"), predbody];
-  return xaMacStructFieldFns(nstr, ptsym, tpsyms, fields, 1n, accop, mkop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))));
+  return xaMacStructFieldFns(nstr, ptsym, tpsyms, fields, 1n, accop, mkop, tag, nf, fields, stbl, cons(predfn, cons(mkfn, cons(metafn, acc))));
 }
 
 /** Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant. */

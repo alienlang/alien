@@ -1278,12 +1278,14 @@
 
 ;; Emits the Lean `AVal -> Bool` runtime type-guard predicate matching AOT's subtag check for struct `sn` (152/120/104).
 (def xal-struct-guard-pred (sn srec)
-  (let ((tag (xal-lean-str (cat "__struct_" (str sn))))
-        (nf (str (xal-proper-list-len (at srec 1)))))
-    (cond
-      ((xal-struct-raw-i64-p srec) (cat "(aIsRawStruct 0 " tag " " nf ")"))
-      ((xal-struct-raw-f64-p srec) (cat "(aIsRawStruct 1 " tag " " nf ")"))
-      (t (cat "(aIsBoxedStruct " tag " " nf ")")))))
+  (if (xal-t21a-nt-srec-p srec)
+    (xal-t21a-nt-guard-pred srec)
+    (let ((tag (xal-lean-str (cat "__struct_" (str sn))))
+          (nf (str (xal-proper-list-len (at srec 1)))))
+      (cond
+        ((xal-struct-raw-i64-p srec) (cat "(aIsRawStruct 0 " tag " " nf ")"))
+        ((xal-struct-raw-f64-p srec) (cat "(aIsRawStruct 1 " tag " " nf ")"))
+        (t (cat "(aIsBoxedStruct " tag " " nf ")"))))))
 
 ;; Strips one or more leading `(? ...)` nullable wrappers, returning `(cons is-opt inner-type)`.
 (def xal-unwrap-opt-type (ty is-opt)
@@ -2124,12 +2126,15 @@
                (eparams (at hdr 3))
                (r2 (cddr f))
                (raw (xal-defstruct-raw-fields-with r2 tmap tparams))
-               (pres (xal-parse-param-list raw)))
-          (if (or (null (car pres)) (not (null (at (cdr pres) 3))))
-            nil
-            (let* ((info (cdr pres))
-                   (has-t (or (at info 2) (not (null all-params)))))
-              (vec sn (at info 0) (at info 1) has-t tparams eparams all-params))))))
+               (nt-sr (xal-t21a-parse-nt-struct sn raw tparams eparams all-params)))
+          (if (not (null nt-sr))
+            nt-sr
+            (let ((pres (xal-parse-param-list raw)))
+              (if (or (null (car pres)) (not (null (at (cdr pres) 3))))
+                nil
+                (let* ((info (cdr pres))
+                       (has-t (or (at info 2) (not (null all-params)))))
+                  (vec sn (at info 0) (at info 1) has-t tparams eparams all-params))))))))
     nil))
 
 ;; Parses a defstruct/struct declaration without an external user-type map.

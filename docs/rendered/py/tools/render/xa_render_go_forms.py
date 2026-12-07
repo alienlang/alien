@@ -1424,10 +1424,13 @@ def xar_go_render_top_form(f, env, stbl, annotate, docmap, doc_pfx, idx):
             (flen >= 2) and
             (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
             return xar_go_render_data_env(f, env, stbl)
-        elif (al_equal(hn, "type") and
+        elif ((al_equal(hn, "type") or al_equal(hn, "newtype")) and
             (flen >= 3) and
             (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
-            return xar_go_render_type_alias_env(f, env, stbl)
+            if al_equal(hn, "newtype"):
+                return xar_t21a_render_go_decl(f, env, stbl)
+            else:
+                return xar_go_render_type_alias_env(f, env, stbl)
         elif (al_equal(hn, "defvar") and (flen >= 2) and symbolp(head(tail(f)))):
             vnm = xar_go_sanitize_ident(str(head(tail(f))), xar_env_kw(env))
             vval = (xar_go_render_expr(head(tail(tail(f))), env, stbl) if (flen >= 3) else "nil")

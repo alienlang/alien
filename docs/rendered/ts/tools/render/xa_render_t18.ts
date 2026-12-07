@@ -1174,6 +1174,7 @@ function xarT18Walk(e: unknown, index: ReadonlyMap<unknown, unknown>, used: Read
       al_eq(h, sym("struct")) ||
       al_eq(h, sym("defstruct")) ||
       al_eq(h, sym("data")) ||
+      al_eq(h, sym("newtype")) ||
       al_eq(h, sym("import")) ||
       al_eq(h, sym("export")))) {
       return e;

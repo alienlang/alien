@@ -1247,6 +1247,7 @@
 ;; Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix.
 (def xa-type-is-unique-p (typ)
   (cond
+    ((xa-nt-ntu-p typ) t)
     ((or (symbolp typ) (stringp typ))
      (let ((s (if (stringp typ) typ (str typ))))
        (and (> (len s) 0) (equal (at s 0) 33))))
@@ -1258,6 +1259,7 @@
 ;; Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations.
 (def xa-type-unique-base (typ)
   (cond
+    ((xa-nt-ntu-p typ) (xa-type-unique-base (nth 2 typ)))
     ((or (symbolp typ) (stringp typ))
      (let* ((s (if (stringp typ) typ (str typ)))
             (base (if (> (len s) 1) (string-downcase (sub s 1 (len s))) "")))
@@ -1738,6 +1740,8 @@
            (intarg (cdr (car stk)))
            (rem (cdr stk)))
       (cond
+        ((and (null intarg) (or (xa-nt-ntu-p expr) (xa-nt-marker-p expr)))
+         (xa-is-type-expr-loop (cons (cons (nth 1 expr) nil) rem) stbl isstypes tpset allow_alltp strict))
         ((and (null intarg) (xa-bor-type-p expr))
          (xa-is-type-expr-loop (cons (cons (xa-bor-erase expr) nil) rem) stbl isstypes tpset allow_alltp strict))
         ((symbolp expr)
@@ -1932,6 +1936,11 @@
          (td (xa-lookup-tdecl-info hs stbl isstypes))
          (got (xa-list-len args)))
     (cond
+      ((equal hs "__xa_ntbase")
+       (xa-norm-type-validate-core (cons (cons (car args) nil) rem) stbl isstypes tpset allow_alltp partial pending))
+      ((and intarg (xa-str-in hs "__xa_ntu" "__xa_ntb"))
+       (error (if (equal hs "__xa_ntb") (xa-bor-pos-msg) "Type error: uniqueness annotation ! is only allowed at top level")))
+      ((xa-str-in hs "__xa_ntu" "__xa_ntb") (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
       ((xa-bor-type-p expr)
        (let ((_bb (if intarg (error (xa-bor-pos-msg)) (xa-bor-base expr))))
          (xa-norm-type-validate-core (cons (cons (xa-bor-erase expr) nil) rem) stbl isstypes tpset allow_alltp partial pending)))
@@ -2129,6 +2138,9 @@
     (cond
       ((or (null resolved) (null typ)) 0)
       ((or (equal typ 0) (equal typ 1)) typ)
+      ((xa-nt-marker-p typ) (xa-norm-type-in (nth 1 typ) stbl isstypes tpset allow_alltp))
+      ((or (xa-nt-ntu-p typ) (xa-nt-ntb-p typ)) (xa-norm-type-in (nth 1 typ) stbl isstypes tpset allow_alltp))
+      ((not (null (xa-nt-code-of-raw typ stbl))) (xa-nt-norm-code typ stbl))
       ((xa-bor-type-p typ) (xa-norm-type-in (xa-bor-erase typ) stbl isstypes tpset allow_alltp))
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
@@ -2213,6 +2225,7 @@
   (cond
     ((equal typ 0) "any")
     ((equal typ 1) "i64")
+    ((xa-nt-code-p typ) (xa-nt-code-name typ))
     ((stringp typ) (if (xa-sym-lit-p typ) (xa-sym-disp typ) typ))
     ((pairp typ) (xa-typ-desc-name typ))
     (t "any")))
@@ -2339,7 +2352,7 @@
 (def xa-typ-all-f64-fields-loop (ftypes cnt)
   (cond
     ((null ftypes) (and (> cnt 0) (<= cnt 6)))
-    ((equal (car ftypes) "f64")
+    ((or (equal (car ftypes) "f64") (and (xa-nt-code-p (car ftypes)) (equal (xa-nt-code-cls (car ftypes)) "f")))
      (if (>= cnt 6) nil (xa-typ-all-f64-fields-loop (cdr ftypes) (+ cnt 1))))
     (t nil)))
 
@@ -2378,7 +2391,8 @@
 (def xa-typ-all-i64-fields-loop (ftypes cnt)
   (cond
     ((null ftypes) (and (> cnt 0) (<= cnt 6)))
-    ((or (equal (car ftypes) 1) (equal (car ftypes) "i64"))
+    ((or (equal (car ftypes) 1) (equal (car ftypes) "i64")
+       (and (xa-nt-code-p (car ftypes)) (equal (xa-nt-code-cls (car ftypes)) "i")))
      (if (>= cnt 6) nil (xa-typ-all-i64-fields-loop (cdr ftypes) (+ cnt 1))))
     (t nil)))
 

@@ -810,6 +810,7 @@ xao_mg_decl_head_p(Hd) ->
                 (Hd =:= defstruct) orelse
                 (Hd =:= struct) orelse
                 (Hd =:= data) orelse
+                (Hd =:= newtype) orelse
                 (Hd =:= type) orelse
                 (Hd =:= module) orelse
                 (Hd =:= import) orelse

@@ -804,7 +804,10 @@ func xaoT15RegAssoc(forms any, mpfx string, aliases any) any {
 // local
 func xaoT15SpaceDeclP(f any) bool {
 	return (pairp(f) &&
-		alTruthy(member(alHead(f), []any{alSym("struct"), alSym("defstruct"), alSym("data"), alSym("type")})) &&
+		alTruthy(member(
+			alHead(f),
+			[]any{alSym("struct"), alSym("defstruct"), alSym("data"), alSym("type"), alSym("newtype")},
+		)) &&
 		pairp(alTail(f)) &&
 		alTruthy(func() any {
 			h := func() any { if pairp(alHead(alTail(f))) { return alHead(alHead(alTail(f))) }; return alHead(alTail(f)) }()

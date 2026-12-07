@@ -898,6 +898,7 @@ func xaoMgDeclHeadP(hd AlSym) bool {
 		alEq(hd, alSym("defstruct")) ||
 		alEq(hd, alSym("struct")) ||
 		alEq(hd, alSym("data")) ||
+		alEq(hd, alSym("newtype")) ||
 		alEq(hd, alSym("type")) ||
 		alEq(hd, alSym("module")) ||
 		alEq(hd, alSym("import")) ||

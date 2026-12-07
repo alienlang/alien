@@ -272,7 +272,7 @@ fn xae_t18_builtin_leaf_p(s: String) -> bool {
     pairp(xae_t18_leaf_test(s, None))
 }
 
-/// Tests `val` against a nominal struct or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
+/// Tests `val` against a nominal struct, newtype, or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
 // local
 fn xae_t18_nominal_test(nm: Val, val: Val, smap: Val) -> Val {
     let st = xae_struct_lookup(nm, smap);
@@ -281,7 +281,9 @@ fn xae_t18_nominal_test(nm: Val, val: Val, smap: Val) -> Val {
     } else {
         let low = string_downcase(nm.to_string());
         let dt = smap.get(string_to_symbol(concat("__dtype:", low)));
-        if dt.is_none() {
+        if al_truthy(&(xae_t21a_is_newtype_p(low, smap))) {
+            cons(sym("ok"), xae_t21a_type_pat_test(low, val, smap))
+        } else if dt.is_none() {
             sym("unknown")
         } else {
             cons(
@@ -533,6 +535,7 @@ pub fn xae_t18_rt_type_valid_p(raw_ty: Val, smap: Val, tpset: Val) -> bool {
         } else if al_truthy(&(xae_t18_builtin_leaf_p(low))) {
             true
         } else if ((!(xae_struct_lookup(ty, smap)).is_none()) ||
+            al_truthy(&(xae_t21a_is_newtype_p(low, smap))) ||
             (!(smap.get(string_to_symbol(concat("__dtype:", low)))).is_none())) {
             true
         } else {
@@ -540,10 +543,14 @@ pub fn xae_t18_rt_type_valid_p(raw_ty: Val, smap: Val, tpset: Val) -> bool {
         }
     } else if (pairp(ty) && symbolp(head(ty)) && (!head(ty).is_none())) {
         xae_t18_chk_compound_ty(ty, raw_ty, (|hs| {
-            (
-                (!(xae_struct_lookup(string_to_symbol(hs), smap)).is_none()) ||
-                (!(smap.get(string_to_symbol(concat("__dtype:", hs)))).is_none())
-            )
+            if (!(xae_struct_lookup(string_to_symbol(hs), smap)).is_none()) {
+                true
+            } else {
+                al_or(
+                    xae_t21a_is_newtype_p(hs, smap),
+                    || (!(smap.get(string_to_symbol(concat("__dtype:", hs)))).is_none())
+                )
+            }
         }), (|x| {
             xae_t12_refine_p(x, smap, tpset)
         }), (|sub| {
@@ -575,6 +582,7 @@ pub fn xae_t18_smv_type_valid_p(raw_ty: Val, tbl: Val, fntps: Val) -> bool {
         } else if ((!(tbl.get(concat("s:", low))).is_none()) ||
             (!(tbl.get(concat("d:", low))).is_none()) ||
             (!(xae_struct_lookup(ty, smap)).is_none()) ||
+            al_truthy(&(xae_t21a_is_newtype_p(low, smap))) ||
             (!(smap.get(string_to_symbol(concat("__dtype:", low)))).is_none())) {
             true
         } else {
@@ -582,16 +590,22 @@ pub fn xae_t18_smv_type_valid_p(raw_ty: Val, tbl: Val, fntps: Val) -> bool {
         }
     } else if (pairp(ty) && symbolp(head(ty)) && (!head(ty).is_none())) {
         xae_t18_chk_compound_ty(ty, raw_ty, (|hs| {
-            (
-                (!(tbl.get(concat("s:", hs))).is_none()) ||
-                (
-                    (!(tbl.get(concat("d:", hs))).is_none()) ||
-                    (
-                        (!(xae_struct_lookup(string_to_symbol(hs), smap)).is_none()) ||
-                        (!(smap.get(string_to_symbol(concat("__dtype:", hs)))).is_none())
-                    )
-                )
-            )
+            if (!(tbl.get(concat("s:", hs))).is_none()) {
+                true
+            } else {
+                if (!(tbl.get(concat("d:", hs))).is_none()) {
+                    true
+                } else {
+                    if (!(xae_struct_lookup(string_to_symbol(hs), smap)).is_none()) {
+                        true
+                    } else {
+                        al_or(
+                            xae_t21a_is_newtype_p(hs, smap),
+                            || (!(smap.get(string_to_symbol(concat("__dtype:", hs)))).is_none())
+                        )
+                    }
+                }
+            }
         }), (|x| {
             (if (smap.len() > 0) { xae_t12_refine_p(x, smap, fntps) } else { None })
         }), (|subt| {

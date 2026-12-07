@@ -1057,7 +1057,11 @@ xar_st_neon_r1_r9(Td) ->
                                     false -> sys_exec([Nodeb, "-"], ('r8-js' ++ "\nconsole.log(main().map(String).join(','));\n"))
                                 end,
                                 Ok8j = ((al_car(Jr8) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr8))) =:= "2,2.5")),
-                                TxtOk = case al_truthy(xar_str_contains_p(R2Rs, "pub fn al_toplevel()")) of
+                                TxtOk = case al_truthy(xar_st_m_chk(
+                                    R2Rs,
+                                    a__has("#[repr(transparent)]", "pub struct Score(pub i64);"),
+                                    a__no("newtype(", "al_toplevel")
+                                )) of
                                     true ->
                                         case al_truthy(xar_str_contains_p(R2Erl, "[quasiquote, ['+', [unquote, X], 1]]")) of
                                             true ->

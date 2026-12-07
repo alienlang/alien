@@ -1596,7 +1596,7 @@ xa_trmp_field_tys(Fs, Tvs, Adt, Ctx, Acc) ->
                 al_cons(case ((is_list(F) andalso F =/= []) andalso
                     al_pairp(al_cdr(F)) andalso
                     ((Adt =:= nil orelse Adt =:= []) orelse al_null(xa_trmp_field_ty_head_p(al_car(F), Ctx)))) of
-                    true -> xa_tr_exp_ty(al_nth(1, F), Tvs, Ctx);
+                    true -> xa_tr_exp_ty(xa_nt_strip_marker(al_nth(1, F)), Tvs, Ctx);
                     false -> case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F))) of
                         true -> xa_tr_exp_ty(F, Tvs, Ctx);
                         false -> case (al_truthy(Adt) andalso

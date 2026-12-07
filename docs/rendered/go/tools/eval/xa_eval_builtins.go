@@ -2410,7 +2410,8 @@ func xaeModRawStructFields(r2 any, tpset any, typmap any) any {
 		} else if (symbolp(alHead(f0)) &&
 			pairp(alTail(f0)) &&
 			(alTail(alTail(f0)) == nil) &&
-			alTruthy(xaeModFieldTexprP(alHead(alTail(f0)), tpset, typmap))) {
+			(alTruthy(xaeT21aNtbaseP(alHead(alTail(f0)))) ||
+				alTruthy(xaeModFieldTexprP(alHead(alTail(f0)), tpset, typmap)))) {
 			return []any{f0}
 		} else {
 			return f0
@@ -3324,11 +3325,13 @@ func xaeModRwType(texpr any, tpset any, env any) any {
 		return nil
 	} else if symbolp(texpr) {
 		s := alStr(texpr)
-		if ((alLen(s) > 0) && (alAt(s, 0) == 33)) {
-			return texpr
+		if ((alLen(s) > 0) && ((alAt(s, 0) == 33) || (alAt(s, 0) == 38))) {
+			return xaeT21aModRwQualSym(texpr, tpset, env)
 		} else {
 			return xaeModRwSym(texpr, tpset, true, env)
 		}
+	} else if alTruthy(xaeT21aNtbaseP(texpr)) {
+		return []any{xaeT21aNtbaseTag, xaeModRwType(alHead(alTail(texpr)), tpset, env)}
 	} else if alTruthy(xaeT12QuoteTypeP(texpr)) {
 		return texpr
 	} else if alTruthy(xaeT18bDynFormP(texpr)) {
